@@ -213,7 +213,7 @@ struct AgentWriteResult {
     undo_journal_id: String,
 }
 
-const EVENT_AUTHORITY_FIELDS: &[&str] = &[
+pub(crate) const EVENT_AUTHORITY_FIELDS: &[&str] = &[
     "/title",
     "/note",
     "/detail",
@@ -811,6 +811,52 @@ enum AgentFieldAuthorityAction {
     Record,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentFieldAccess {
+    Unprotected,
+    Human,
+    Locked,
+}
+
+pub(crate) fn agent_field_access(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    entity_kind: &str,
+    entity_id: &str,
+    path: &str,
+    check_legacy_value: bool,
+) -> anyhow::Result<AgentFieldAccess> {
+    anyhow::ensure!(
+        path.starts_with('/') && !path.contains('*') && !path.ends_with('/'),
+        "NEX_FIELD_AUTHORITY_PATH_INVALID: Native derived an invalid field path"
+    );
+    let owned: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT owner_kind, explicit_lock
+               FROM narrative_field_authority
+              WHERE project_id = ?1 AND entity_kind = ?2
+                AND entity_id = ?3 AND field_path = ?4",
+            rusqlite::params![project_id, entity_kind, entity_id, path],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let legacy_human = check_legacy_value
+        && owned.is_none()
+        && crate::narrative_extraction::legacy_value_present(
+            conn,
+            project_id,
+            entity_kind,
+            entity_id,
+            path,
+        )?;
+    Ok(match owned.as_ref() {
+        Some((_, lock)) if *lock != 0 => AgentFieldAccess::Locked,
+        Some((owner, _)) if owner == "human" => AgentFieldAccess::Human,
+        _ if legacy_human => AgentFieldAccess::Human,
+        _ => AgentFieldAccess::Unprotected,
+    })
+}
+
 fn validate_or_record_agent_field_authority_for_entity(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -828,35 +874,16 @@ fn validate_or_record_agent_field_authority_for_entity(
         return Ok(());
     }
     for path in paths {
+        let access = agent_field_access(
+            conn,
+            project_id,
+            entity_kind,
+            entity_id,
+            path,
+            check_legacy_value,
+        )?;
         anyhow::ensure!(
-            path.starts_with('/') && !path.contains('*') && !path.ends_with('/'),
-            "NEX_FIELD_AUTHORITY_PATH_INVALID: Native derived an invalid field path"
-        );
-        let owned: Option<(String, i64)> = conn
-            .query_row(
-                "SELECT owner_kind, explicit_lock
-                   FROM narrative_field_authority
-                  WHERE project_id = ?1 AND entity_kind = ?2
-                    AND entity_id = ?3 AND field_path = ?4",
-                rusqlite::params![project_id, entity_kind, entity_id, path],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let legacy_human = check_legacy_value
-            && owned.is_none()
-            && crate::narrative_extraction::legacy_value_present(
-                conn,
-                project_id,
-                entity_kind,
-                entity_id,
-                path,
-            )?;
-        let denied = owned
-            .as_ref()
-            .is_some_and(|(owner, lock)| owner == "human" || *lock != 0)
-            || legacy_human;
-        anyhow::ensure!(
-            !denied,
+            access == AgentFieldAccess::Unprotected,
             "NEX_FIELD_AUTHORITY_DENIED: '{}' on {} '{}' is human-owned or locked",
             path,
             entity_kind,
@@ -4989,7 +5016,7 @@ fn event_replay_snapshot_raw<'a>(
     }
 }
 
-fn event_snapshot_related_ids(snap: &Value) -> Vec<String> {
+pub(crate) fn event_snapshot_related_ids(snap: &Value) -> Vec<String> {
     let mut related = std::collections::BTreeSet::new();
     for key in ["asCause", "asEffect"] {
         if let Some(relations) = snap["relations"][key].as_array() {
@@ -6314,7 +6341,7 @@ pub(crate) fn collect_event_snapshot(
     }))
 }
 
-fn collect_event_snapshot_optional(
+pub(crate) fn collect_event_snapshot_optional(
     conn: &rusqlite::Connection,
     project_id: &str,
     event_id: &str,
@@ -8185,6 +8212,7 @@ struct EventUpdateFields {
     param_idx: usize,
     fields: Vec<&'static str>,
     authority_paths: Vec<String>,
+    changed_values: Vec<Value>,
 }
 
 fn derive_event_update_fields(
@@ -8194,6 +8222,26 @@ fn derive_event_update_fields(
     touches_chronicle_date: bool,
     repair: Option<crate::chronicle_date_migration::DateRepair>,
 ) -> anyhow::Result<EventUpdateFields> {
+    derive_event_update_fields_with_snapshot(
+        payload,
+        current,
+        canonical,
+        touches_chronicle_date,
+        repair,
+        None,
+    )
+}
+
+fn derive_event_update_fields_with_snapshot(
+    payload: &AgentEventUpdatePayload,
+    current: &CurrentChronicleRange,
+    canonical: ChronicleDateRange<'_>,
+    touches_chronicle_date: bool,
+    repair: Option<crate::chronicle_date_migration::DateRepair>,
+    stored: Option<&Value>,
+) -> anyhow::Result<EventUpdateFields> {
+    use rusqlite::types::Value as SqlValue;
+
     let ChronicleDateRange {
         start: canonical_start,
         end: canonical_end,
@@ -8202,134 +8250,134 @@ fn derive_event_update_fields(
     let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
     let mut param_idx = 3;
     let mut fields: Vec<&'static str> = Vec::new();
+    let mut changed_values = Vec::new();
+    let mut set_field = |column: &str, field: &'static str, value: SqlValue, inline_null: bool| {
+        if let Some(stored) = stored {
+            let new = match &value {
+                SqlValue::Null => Value::Null,
+                SqlValue::Text(v) => json!(v),
+                SqlValue::Integer(v) => json!(v),
+                _ => unreachable!("event updates use only integer, text and NULL"),
+            };
+            if stored.get(field) == Some(&new) {
+                return;
+            }
+            changed_values.push(new);
+        }
 
-    if let Some(ref v) = payload.title {
-        sets.push(format!("title = ?{param_idx}"));
-        params.push(Box::new(v.clone()));
-        param_idx += 1;
-        fields.push("title");
+        if inline_null && value == SqlValue::Null {
+            sets.push(format!("{column} = NULL"));
+        } else {
+            sets.push(format!("{column} = ?{param_idx}"));
+            params.push(Box::new(value));
+            param_idx += 1;
+        }
+        fields.push(field);
+    };
+
+    for (column, field, value) in [
+        ("title", "title", payload.title.as_deref()),
+        ("note", "note", payload.note.as_deref()),
+        ("detail", "detail", payload.detail.as_deref()),
+        ("ordinal", "ordinal", payload.ordinal.as_deref()),
+    ] {
+        if let Some(value) = value {
+            set_field(column, field, SqlValue::Text(value.to_owned()), false);
+        }
     }
-    if let Some(ref v) = payload.note {
-        sets.push(format!("note = ?{param_idx}"));
-        params.push(Box::new(v.clone()));
-        param_idx += 1;
-        fields.push("note");
-    }
-    if let Some(ref v) = payload.detail {
-        sets.push(format!("detail = ?{param_idx}"));
-        params.push(Box::new(v.clone()));
-        param_idx += 1;
-        fields.push("detail");
-    }
-    if let Some(ref v) = payload.ordinal {
-        sets.push(format!("ordinal = ?{param_idx}"));
-        params.push(Box::new(v.clone()));
-        param_idx += 1;
-        fields.push("ordinal");
-    }
-    if let Some(ref v) = payload.primary_codex_id {
-        // 空文字は NULL（未割当へ戻す）に正規化。Option<String> では null と
-        // 未指定を区別できないため、UI は未割当化に "" を送る（reveal_scene_id と同流儀）。
-        let val: Option<String> = if v.is_empty() { None } else { Some(v.clone()) };
-        sets.push(format!("primary_codex_id = ?{param_idx}"));
-        params.push(Box::new(val));
-        param_idx += 1;
-        fields.push("primaryCodexId");
-    }
-    if let Some(ref v) = payload.lane_group {
-        // 空文字は NULL（既定の未割当レーンへ）に正規化。
-        let val: Option<String> = if v.is_empty() { None } else { Some(v.clone()) };
-        sets.push(format!("lane_group = ?{param_idx}"));
-        params.push(Box::new(val));
-        param_idx += 1;
-        fields.push("laneGroup");
-    }
-    if let Some(ref v) = payload.location_codex_id {
-        // 空文字は NULL（場所なし）に正規化。
-        let val: Option<String> = if v.is_empty() { None } else { Some(v.clone()) };
-        sets.push(format!("location_codex_id = ?{param_idx}"));
-        params.push(Box::new(val));
-        param_idx += 1;
-        fields.push("locationCodexId");
+    for (column, field, value) in [
+        (
+            "primary_codex_id",
+            "primaryCodexId",
+            payload.primary_codex_id.as_deref(),
+        ),
+        ("lane_group", "laneGroup", payload.lane_group.as_deref()),
+        (
+            "location_codex_id",
+            "locationCodexId",
+            payload.location_codex_id.as_deref(),
+        ),
+    ] {
+        if let Some(value) = value {
+            let value = if value.is_empty() {
+                SqlValue::Null
+            } else {
+                SqlValue::Text(value.to_owned())
+            };
+            set_field(column, field, value, false);
+        }
     }
     if touches_chronicle_date || repair.is_some() {
-        if canonical_start.day != current.start_time {
-            if let Some(v) = canonical_start.day {
-                sets.push(format!("start_time = ?{param_idx}"));
-                params.push(Box::new(v));
-                param_idx += 1;
-            } else {
-                sets.push("start_time = NULL".to_string());
+        for (column, field, value, previous) in [
+            (
+                "start_time",
+                "startTime",
+                canonical_start.day,
+                current.start_time,
+            ),
+            ("end_time", "endTime", canonical_end.day, current.end_time),
+            (
+                "start_minute",
+                "startMinute",
+                canonical_start.minute,
+                current.start_minute,
+            ),
+            (
+                "end_minute",
+                "endMinute",
+                canonical_end.minute,
+                current.end_minute,
+            ),
+        ] {
+            if value != previous {
+                set_field(
+                    column,
+                    field,
+                    value.map_or(SqlValue::Null, SqlValue::Integer),
+                    true,
+                );
             }
-            fields.push("startTime");
-        }
-        if canonical_end.day != current.end_time {
-            if let Some(v) = canonical_end.day {
-                sets.push(format!("end_time = ?{param_idx}"));
-                params.push(Box::new(v));
-                param_idx += 1;
-            } else {
-                sets.push("end_time = NULL".to_string());
-            }
-            fields.push("endTime");
-        }
-        if canonical_start.minute != current.start_minute {
-            if let Some(v) = canonical_start.minute {
-                sets.push(format!("start_minute = ?{param_idx}"));
-                params.push(Box::new(v));
-                param_idx += 1;
-            } else {
-                sets.push("start_minute = NULL".to_string());
-            }
-            fields.push("startMinute");
-        }
-        if canonical_end.minute != current.end_minute {
-            if let Some(v) = canonical_end.minute {
-                sets.push(format!("end_minute = ?{param_idx}"));
-                params.push(Box::new(v));
-                param_idx += 1;
-            } else {
-                sets.push("end_minute = NULL".to_string());
-            }
-            fields.push("endMinute");
         }
     }
     if payload.start_granularity.is_some()
         || canonical_start.granularity != current.start_granularity
     {
-        sets.push(format!("start_granularity = ?{param_idx}"));
-        params.push(Box::new(canonical_start.granularity.to_string()));
-        param_idx += 1;
-        fields.push("startGranularity");
+        set_field(
+            "start_granularity",
+            "startGranularity",
+            SqlValue::Text(canonical_start.granularity.to_owned()),
+            false,
+        );
     }
     if payload.end_granularity.is_some() || canonical_end.granularity != current.end_granularity {
-        sets.push(format!("end_granularity = ?{param_idx}"));
-        params.push(Box::new(canonical_end.granularity.to_string()));
-        param_idx += 1;
-        fields.push("endGranularity");
+        set_field(
+            "end_granularity",
+            "endGranularity",
+            SqlValue::Text(canonical_end.granularity.to_owned()),
+            false,
+        );
     }
     if let Some(v) = repair
         .and_then(|repair| repair.precision())
         .or(payload.precision.as_deref())
     {
-        sets.push(format!("precision = ?{param_idx}"));
-        params.push(Box::new(v.to_owned()));
-        param_idx += 1;
-        fields.push("precision");
+        set_field(
+            "precision",
+            "precision",
+            SqlValue::Text(v.to_owned()),
+            false,
+        );
     }
     if let Some(ref v) = payload.kind {
-        sets.push(format!("kind = ?{param_idx}"));
-        params.push(Box::new(v.clone()));
-        param_idx += 1;
-        fields.push("kind");
+        set_field("kind", "kind", SqlValue::Text(v.clone()), false);
     }
     if let Some(ref v) = payload.reveal_scene_id {
-        // 空文字は NULL（自動導出/恒久秘匿）に正規化。
-        let val: Option<String> = if v.is_empty() { None } else { Some(v.clone()) };
-        sets.push(format!("reveal_scene_id = ?{param_idx}"));
-        params.push(Box::new(val));
-        param_idx += 1;
-        fields.push("revealSceneId");
+        let value = if v.is_empty() {
+            SqlValue::Null
+        } else {
+            SqlValue::Text(v.clone())
+        };
+        set_field("reveal_scene_id", "revealSceneId", value, false);
     }
 
     let mut authority_paths = fields
@@ -8342,7 +8390,7 @@ fn derive_event_update_fields(
                 })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    if repair.is_some() {
+    if repair.is_some() && stored.is_none() {
         authority_paths.retain(|path| {
             !crate::narrative_extraction::TEMPORAL_FIELD_PATHS.contains(&path.as_str())
         });
@@ -8354,7 +8402,229 @@ fn derive_event_update_fields(
         param_idx,
         fields,
         authority_paths,
+        changed_values,
     })
+}
+
+fn load_current_chronicle_range(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    event_id: &str,
+) -> anyhow::Result<Option<CurrentChronicleRange>> {
+    Ok(conn
+        .query_row(
+            "SELECT version, start_time, end_time, start_minute, end_minute,
+                    start_granularity, end_granularity, precision
+             FROM events WHERE id = ?1 AND project_id = ?2",
+            rusqlite::params![event_id, project_id],
+            |row| {
+                Ok(CurrentChronicleRange {
+                    version: row.get(0)?,
+                    start_time: row.get(1)?,
+                    end_time: row.get(2)?,
+                    start_minute: row.get(3)?,
+                    end_minute: row.get(4)?,
+                    start_granularity: row.get(5)?,
+                    end_granularity: row.get(6)?,
+                    precision: row.get(7)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn prepare_event_update_range<'a>(
+    conn: &rusqlite::Connection,
+    payload: &'a AgentEventUpdatePayload,
+    current: &'a CurrentChronicleRange,
+    repair_forward: bool,
+) -> anyhow::Result<(
+    ChronicleDateRange<'a>,
+    bool,
+    Option<crate::chronicle_date_migration::DateRepair>,
+)> {
+    let start_granularity = resolve_chronicle_granularity(
+        payload.start_granularity.as_deref(),
+        &current.start_granularity,
+        payload.start_time.is_some() && payload.start_time != current.start_time,
+        payload.start_minute.is_some() && payload.start_minute != current.start_minute,
+    );
+    let end_granularity = resolve_chronicle_granularity(
+        payload.end_granularity.as_deref(),
+        &current.end_granularity,
+        payload.end_time.is_some() && payload.end_time != current.end_time,
+        payload.end_minute.is_some() && payload.end_minute != current.end_minute,
+    );
+    let merged_start = ChronicleTimestamp {
+        day: payload.start_time.or(current.start_time),
+        minute: payload.start_minute.or(current.start_minute),
+        granularity: start_granularity,
+    };
+    let merged_end = ChronicleTimestamp {
+        day: payload.end_time.or(current.end_time),
+        minute: payload.end_minute.or(current.end_minute),
+        granularity: end_granularity,
+    };
+    let touches_chronicle_date = merged_start.day != current.start_time
+        || merged_start.minute != current.start_minute
+        || merged_start.granularity != current.start_granularity
+        || merged_end.day != current.end_time
+        || merged_end.minute != current.end_minute
+        || merged_end.granularity != current.end_granularity;
+    let repair = if repair_forward {
+        crate::chronicle_date_migration::date_repair_if_needed(
+            conn,
+            &payload.project_id,
+            &payload.event_id,
+            touches_chronicle_date,
+            merged_start,
+            payload.precision.as_deref(),
+            &current.precision,
+        )?
+    } else {
+        None
+    };
+    let (canonical_start, canonical_end) = if let Some(repair) = repair {
+        let range = repair.range(merged_end);
+        (range.start, range.end)
+    } else if touches_chronicle_date {
+        require_event_date(merged_start.day, merged_start.granularity)?;
+        let start = normalize_chronicle_timestamp(merged_start);
+        let end = normalize_chronicle_timestamp(merged_end);
+        validate_canonical_chronicle_date_range(ChronicleDateRange { start, end })?;
+        (start, end)
+    } else {
+        // Legacy rows may carry a minute at a coarse granularity. An
+        // unrelated update must not wedge them, but still retains the
+        // established range/minute safety checks.
+        if require_event_date(merged_start.day, merged_start.granularity).is_ok() {
+            validate_chronicle_date_range(ChronicleDateRange {
+                start: merged_start,
+                end: merged_end,
+            })?;
+        }
+        (merged_start, merged_end)
+    };
+    Ok((
+        ChronicleDateRange {
+            start: canonical_start,
+            end: canonical_end,
+        },
+        touches_chronicle_date,
+        repair,
+    ))
+}
+
+pub(crate) fn derive_changed_event_update_fields(
+    conn: &rusqlite::Connection,
+    payload: &AgentEventUpdatePayload,
+    stored: &Value,
+) -> anyhow::Result<Vec<(String, Value)>> {
+    let current = load_current_chronicle_range(conn, &payload.project_id, &payload.event_id)?
+        .ok_or_else(|| anyhow::anyhow!("event update snapshot has no event row"))?;
+    validate_event_update_references(conn, payload)?;
+    let (range, touches_date, _) = prepare_event_update_range(conn, payload, &current, false)?;
+    let mut derived = derive_event_update_fields_with_snapshot(
+        payload,
+        &current,
+        range,
+        touches_date,
+        None,
+        Some(stored),
+    )?;
+
+    // An empty patch must not initiate a legacy date repair.
+    if !derived.fields.is_empty()
+        && require_event_date(current.start_time, &current.start_granularity).is_err()
+    {
+        let (range, touches_date, repair) =
+            prepare_event_update_range(conn, payload, &current, true)?;
+        if repair.is_some() {
+            derived = derive_event_update_fields_with_snapshot(
+                payload,
+                &current,
+                range,
+                touches_date,
+                repair,
+                Some(stored),
+            )?;
+        }
+    }
+    Ok(derived
+        .authority_paths
+        .into_iter()
+        .zip(derived.changed_values)
+        .collect())
+}
+
+fn validate_event_update_references(
+    conn: &rusqlite::Connection,
+    payload: &AgentEventUpdatePayload,
+) -> anyhow::Result<()> {
+    // Scalar FKs are globally keyed, so SQLite can prove existence but
+    // not project ownership. Validate non-empty patch values before any
+    // row, journal, or change-event mutation. Empty strings remain the
+    // existing explicit "clear to NULL" convention.
+    if let Some(codex_id) = payload.primary_codex_id.as_deref() {
+        if !codex_id.is_empty() {
+            ensure_codex_in_project(conn, &payload.project_id, codex_id)?;
+        }
+    }
+    if let Some(codex_id) = payload.location_codex_id.as_deref() {
+        if !codex_id.is_empty() {
+            ensure_codex_in_project(conn, &payload.project_id, codex_id)?;
+        }
+    }
+    if let Some(scene_id) = payload.reveal_scene_id.as_deref() {
+        if !scene_id.is_empty() {
+            ensure_scene_in_project(conn, &payload.project_id, scene_id)?;
+        }
+    }
+
+    if !matches!(payload.surface.as_deref(), Some("manual" | "import"))
+        && (payload.primary_codex_id.is_some() || payload.location_codex_id.is_some())
+    {
+        let (current_primary, current_location): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT primary_codex_id, location_codex_id
+                 FROM events WHERE id = ?1 AND project_id = ?2",
+                rusqlite::params![payload.event_id, payload.project_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+        let hidden_sql = codex_entry_hidden_for_surface_sql(payload.surface.as_deref());
+        let is_hidden = |codex_id: &str| -> anyhow::Result<bool> {
+            let sql = format!(
+                "SELECT EXISTS(
+                    SELECT 1 FROM codex_entries c
+                    WHERE c.id = ?1 AND c.project_id = ?2 AND ({hidden_sql})
+                )"
+            );
+            Ok(conn.query_row(
+                &sql,
+                rusqlite::params![codex_id, payload.project_id],
+                |row| row.get(0),
+            )?)
+        };
+        if let (Some(requested), Some(current)) = (
+            payload.primary_codex_id.as_deref(),
+            current_primary.as_deref(),
+        ) {
+            let requested = (!requested.is_empty()).then_some(requested);
+            if requested != Some(current) && is_hidden(current)? {
+                anyhow::bail!("primaryCodexId cannot be changed on this event");
+            }
+        }
+        if let (Some(requested), Some(current)) = (
+            payload.location_codex_id.as_deref(),
+            current_location.as_deref(),
+        ) {
+            let requested = (!requested.is_empty()).then_some(requested);
+            if requested != Some(current) && is_hidden(current)? {
+                anyhow::bail!("locationCodexId cannot be changed on this event");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn agent_event_update_with_request_and_authority_impl(
@@ -8393,8 +8663,6 @@ fn agent_event_update_with_request_and_authority_impl(
     let timestamp = chrono::Utc::now().timestamp_millis();
 
     db.with_conn(|conn| {
-        use rusqlite::OptionalExtension;
-
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> anyhow::Result<AgentWriteResult> {
@@ -8409,26 +8677,7 @@ fn agent_event_update_with_request_and_authority_impl(
                 &payload.event_id,
                 payload.surface.as_deref(),
             )?;
-            let current: Option<CurrentChronicleRange> = conn
-                .query_row(
-                    "SELECT version, start_time, end_time, start_minute, end_minute,
-                            start_granularity, end_granularity, precision
-                     FROM events WHERE id = ?1 AND project_id = ?2",
-                    rusqlite::params![payload.event_id, payload.project_id],
-                    |row| {
-                        Ok(CurrentChronicleRange {
-                            version: row.get(0)?,
-                            start_time: row.get(1)?,
-                            end_time: row.get(2)?,
-                            start_minute: row.get(3)?,
-                            end_minute: row.get(4)?,
-                            start_granularity: row.get(5)?,
-                            end_granularity: row.get(6)?,
-                            precision: row.get(7)?,
-                        })
-                    },
-                )
-                .optional()?;
+            let current = load_current_chronicle_range(conn, &payload.project_id, &payload.event_id)?;
             let Some(current) = current else {
                 anyhow::bail!(
                     "event '{}' not found in project '{}'",
@@ -8445,128 +8694,19 @@ fn agent_event_update_with_request_and_authority_impl(
                     current.version
                 );
             }
-            let start_granularity = resolve_chronicle_granularity(
-                payload.start_granularity.as_deref(),
-                &current.start_granularity,
-                payload.start_time.is_some() && payload.start_time != current.start_time,
-                payload.start_minute.is_some() && payload.start_minute != current.start_minute,
-            );
-            let end_granularity = resolve_chronicle_granularity(
-                payload.end_granularity.as_deref(),
-                &current.end_granularity,
-                payload.end_time.is_some() && payload.end_time != current.end_time,
-                payload.end_minute.is_some() && payload.end_minute != current.end_minute,
-            );
-            let merged_start = ChronicleTimestamp {
-                day: payload.start_time.or(current.start_time),
-                minute: payload.start_minute.or(current.start_minute),
-                granularity: start_granularity,
-            };
-            let merged_end = ChronicleTimestamp {
-                day: payload.end_time.or(current.end_time),
-                minute: payload.end_minute.or(current.end_minute),
-                granularity: end_granularity,
-            };
-            let touches_chronicle_date = merged_start.day != current.start_time
-                || merged_start.minute != current.start_minute
-                || merged_start.granularity != current.start_granularity
-                || merged_end.day != current.end_time
-                || merged_end.minute != current.end_minute
-                || merged_end.granularity != current.end_granularity;
-            let repair = if is_forward_chronicle_edit(renderer_context.as_ref()) {
-                crate::chronicle_date_migration::date_repair_if_needed(
-                    conn, &payload.project_id, &payload.event_id, touches_chronicle_date,
-                    merged_start, payload.precision.as_deref(), &current.precision,
-                )?
-            } else {
-                None
-            };
-            let (canonical_start, canonical_end) = if let Some(repair) = repair {
-                let range = repair.range(merged_end);
-                (range.start, range.end)
-            } else if touches_chronicle_date {
-                require_event_date(merged_start.day, merged_start.granularity)?;
-                let start = normalize_chronicle_timestamp(merged_start);
-                let end = normalize_chronicle_timestamp(merged_end);
-                validate_canonical_chronicle_date_range(ChronicleDateRange { start, end })?;
-                (start, end)
-            } else {
-                // Legacy rows may carry a minute at a coarse granularity. An
-                // unrelated update must not wedge them, but still retains the
-                // established range/minute safety checks.
-                if require_event_date(merged_start.day, merged_start.granularity).is_ok() {
-                    validate_chronicle_date_range(ChronicleDateRange {
-                        start: merged_start,
-                        end: merged_end,
-                    })?;
-                }
-                (merged_start, merged_end)
-            };
+            let (canonical, touches_chronicle_date, repair) = prepare_event_update_range(
+                conn,
+                &payload,
+                &current,
+                is_forward_chronicle_edit(renderer_context.as_ref()),
+            )?;
+            let ChronicleDateRange {
+                start: canonical_start,
+                end: canonical_end,
+            } = canonical;
             let result_version = base_version + 1;
 
-            // Scalar FKs are globally keyed, so SQLite can prove existence but
-            // not project ownership. Validate non-empty patch values before any
-            // row, journal, or change-event mutation. Empty strings remain the
-            // existing explicit "clear to NULL" convention.
-            if let Some(codex_id) = payload.primary_codex_id.as_deref() {
-                if !codex_id.is_empty() {
-                    ensure_codex_in_project(conn, &payload.project_id, codex_id)?;
-                }
-            }
-            if let Some(codex_id) = payload.location_codex_id.as_deref() {
-                if !codex_id.is_empty() {
-                    ensure_codex_in_project(conn, &payload.project_id, codex_id)?;
-                }
-            }
-            if let Some(scene_id) = payload.reveal_scene_id.as_deref() {
-                if !scene_id.is_empty() {
-                    ensure_scene_in_project(conn, &payload.project_id, scene_id)?;
-                }
-            }
-
-            if !matches!(payload.surface.as_deref(), Some("manual" | "import"))
-                && (payload.primary_codex_id.is_some() || payload.location_codex_id.is_some())
-            {
-                let (current_primary, current_location): (Option<String>, Option<String>) = conn
-                    .query_row(
-                        "SELECT primary_codex_id, location_codex_id
-                         FROM events WHERE id = ?1 AND project_id = ?2",
-                        rusqlite::params![payload.event_id, payload.project_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )?;
-                let hidden_sql = codex_entry_hidden_for_surface_sql(payload.surface.as_deref());
-                let is_hidden = |codex_id: &str| -> anyhow::Result<bool> {
-                    let sql = format!(
-                        "SELECT EXISTS(
-                            SELECT 1 FROM codex_entries c
-                            WHERE c.id = ?1 AND c.project_id = ?2 AND ({hidden_sql})
-                        )"
-                    );
-                    Ok(conn.query_row(
-                        &sql,
-                        rusqlite::params![codex_id, payload.project_id],
-                        |row| row.get(0),
-                    )?)
-                };
-                if let (Some(requested), Some(current)) = (
-                    payload.primary_codex_id.as_deref(),
-                    current_primary.as_deref(),
-                ) {
-                    let requested = (!requested.is_empty()).then_some(requested);
-                    if requested != Some(current) && is_hidden(current)? {
-                        anyhow::bail!("primaryCodexId cannot be changed on this event");
-                    }
-                }
-                if let (Some(requested), Some(current)) = (
-                    payload.location_codex_id.as_deref(),
-                    current_location.as_deref(),
-                ) {
-                    let requested = (!requested.is_empty()).then_some(requested);
-                    if requested != Some(current) && is_hidden(current)? {
-                        anyhow::bail!("locationCodexId cannot be changed on this event");
-                    }
-                }
-            }
+            validate_event_update_references(conn, &payload)?;
 
             let before = collect_event_snapshot(conn, &payload.event_id)?.to_string();
 
@@ -8576,13 +8716,11 @@ fn agent_event_update_with_request_and_authority_impl(
                 param_idx,
                 fields,
                 authority_paths,
+                ..
             } = derive_event_update_fields(
                 &payload,
                 &current,
-                ChronicleDateRange {
-                    start: canonical_start,
-                    end: canonical_end,
-                },
+                canonical,
                 touches_chronicle_date,
                 repair,
             )?;
