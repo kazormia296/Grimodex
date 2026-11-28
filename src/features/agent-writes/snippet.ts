@@ -11,6 +11,7 @@ import {
 } from "./authorshipSpans";
 import { markCodexContentAsAi } from "./codex";
 import { pushCommittedWriteHistory } from "./committedWriteHistory";
+import { snippetStickyKeys } from "@/features/editor/stickies/ownerStickyMemory";
 import type { Snippet } from "@/features/snippets/api";
 import {
   createCanonicalWriteContext,
@@ -61,6 +62,7 @@ export async function projectSnippetWrite(
         useSnippetStore
           .getState()
           .loadEntries({ afterWrite: isProjectCurrent }),
+      () => snippetStickyKeys(entityId),
     );
   };
   // The verified Native journal remains undoable even if this view cannot refresh.
