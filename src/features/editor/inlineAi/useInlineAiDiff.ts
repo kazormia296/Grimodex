@@ -158,15 +158,20 @@ export function useInlineAiDiff(
    * 生成中のチャンクを履歴に残さない形で挿入する。
    * `addToHistory:false` によって Undo スタックを汚染せず、Accept 時の
    * 1トランザクションのみが Undo 1 ステップになる。
+   *
+   * 戻り値は挿入した内容の終わりの位置。段落の外（文書の末尾など）への挿入は
+   * 段落が作られ、`pos + chunk.length` より後ろになる。
    */
   const insertChunkHistoryLess = useCallback(
-    (ed: Editor, pos: number, chunk: string) => {
+    (ed: Editor, pos: number, chunk: string): number => {
       const { tr } = ed.state;
       tr.insertText(chunk, pos);
+      const insertedEnd = tr.mapping.map(pos, 1);
       tr.setMeta("addToHistory", false);
       tr.setMeta("inlineAiInsert", true);
       tr.setMeta("programmaticInsert", true);
       ed.view.dispatch(tr);
+      return insertedEnd;
     },
     [],
   );
@@ -602,8 +607,7 @@ export function useInlineAiDiff(
       let insertedTo = insertedFrom;
 
       if (text) {
-        insertChunkHistoryLess(editor, insertedTo, text);
-        insertedTo += text.length;
+        insertedTo = insertChunkHistoryLess(editor, insertedTo, text);
       }
 
       useInlineAiStore.getState().setGeneratedRange({
