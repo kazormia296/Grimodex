@@ -8168,6 +8168,195 @@ pub fn agent_event_update_with_authority_impl(
     )
 }
 
+struct CurrentChronicleRange {
+    version: i64,
+    start_time: Option<i64>,
+    end_time: Option<i64>,
+    start_minute: Option<i64>,
+    end_minute: Option<i64>,
+    start_granularity: String,
+    end_granularity: String,
+    precision: String,
+}
+
+struct EventUpdateFields {
+    sets: Vec<String>,
+    params: Vec<Box<dyn rusqlite::types::ToSql>>,
+    param_idx: usize,
+    fields: Vec<&'static str>,
+    authority_paths: Vec<String>,
+}
+
+fn derive_event_update_fields(
+    payload: &AgentEventUpdatePayload,
+    current: &CurrentChronicleRange,
+    canonical: ChronicleDateRange<'_>,
+    touches_chronicle_date: bool,
+    repair: Option<crate::chronicle_date_migration::DateRepair>,
+) -> anyhow::Result<EventUpdateFields> {
+    let ChronicleDateRange {
+        start: canonical_start,
+        end: canonical_end,
+    } = canonical;
+    let mut sets = vec!["updated_at = ?1".to_string(), "version = ?2".to_string()];
+    let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+    let mut param_idx = 3;
+    let mut fields: Vec<&'static str> = Vec::new();
+
+    if let Some(ref v) = payload.title {
+        sets.push(format!("title = ?{param_idx}"));
+        params.push(Box::new(v.clone()));
+        param_idx += 1;
+        fields.push("title");
+    }
+    if let Some(ref v) = payload.note {
+        sets.push(format!("note = ?{param_idx}"));
+        params.push(Box::new(v.clone()));
+        param_idx += 1;
+        fields.push("note");
+    }
+    if let Some(ref v) = payload.detail {
+        sets.push(format!("detail = ?{param_idx}"));
+        params.push(Box::new(v.clone()));
+        param_idx += 1;
+        fields.push("detail");
+    }
+    if let Some(ref v) = payload.ordinal {
+        sets.push(format!("ordinal = ?{param_idx}"));
+        params.push(Box::new(v.clone()));
+        param_idx += 1;
+        fields.push("ordinal");
+    }
+    if let Some(ref v) = payload.primary_codex_id {
+        // 空文字は NULL（未割当へ戻す）に正規化。Option<String> では null と
+        // 未指定を区別できないため、UI は未割当化に "" を送る（reveal_scene_id と同流儀）。
+        let val: Option<String> = if v.is_empty() { None } else { Some(v.clone()) };
+        sets.push(format!("primary_codex_id = ?{param_idx}"));
+        params.push(Box::new(val));
+        param_idx += 1;
+        fields.push("primaryCodexId");
+    }
+    if let Some(ref v) = payload.lane_group {
+        // 空文字は NULL（既定の未割当レーンへ）に正規化。
+        let val: Option<String> = if v.is_empty() { None } else { Some(v.clone()) };
+        sets.push(format!("lane_group = ?{param_idx}"));
+        params.push(Box::new(val));
+        param_idx += 1;
+        fields.push("laneGroup");
+    }
+    if let Some(ref v) = payload.location_codex_id {
+        // 空文字は NULL（場所なし）に正規化。
+        let val: Option<String> = if v.is_empty() { None } else { Some(v.clone()) };
+        sets.push(format!("location_codex_id = ?{param_idx}"));
+        params.push(Box::new(val));
+        param_idx += 1;
+        fields.push("locationCodexId");
+    }
+    if touches_chronicle_date || repair.is_some() {
+        if canonical_start.day != current.start_time {
+            if let Some(v) = canonical_start.day {
+                sets.push(format!("start_time = ?{param_idx}"));
+                params.push(Box::new(v));
+                param_idx += 1;
+            } else {
+                sets.push("start_time = NULL".to_string());
+            }
+            fields.push("startTime");
+        }
+        if canonical_end.day != current.end_time {
+            if let Some(v) = canonical_end.day {
+                sets.push(format!("end_time = ?{param_idx}"));
+                params.push(Box::new(v));
+                param_idx += 1;
+            } else {
+                sets.push("end_time = NULL".to_string());
+            }
+            fields.push("endTime");
+        }
+        if canonical_start.minute != current.start_minute {
+            if let Some(v) = canonical_start.minute {
+                sets.push(format!("start_minute = ?{param_idx}"));
+                params.push(Box::new(v));
+                param_idx += 1;
+            } else {
+                sets.push("start_minute = NULL".to_string());
+            }
+            fields.push("startMinute");
+        }
+        if canonical_end.minute != current.end_minute {
+            if let Some(v) = canonical_end.minute {
+                sets.push(format!("end_minute = ?{param_idx}"));
+                params.push(Box::new(v));
+                param_idx += 1;
+            } else {
+                sets.push("end_minute = NULL".to_string());
+            }
+            fields.push("endMinute");
+        }
+    }
+    if payload.start_granularity.is_some()
+        || canonical_start.granularity != current.start_granularity
+    {
+        sets.push(format!("start_granularity = ?{param_idx}"));
+        params.push(Box::new(canonical_start.granularity.to_string()));
+        param_idx += 1;
+        fields.push("startGranularity");
+    }
+    if payload.end_granularity.is_some() || canonical_end.granularity != current.end_granularity {
+        sets.push(format!("end_granularity = ?{param_idx}"));
+        params.push(Box::new(canonical_end.granularity.to_string()));
+        param_idx += 1;
+        fields.push("endGranularity");
+    }
+    if let Some(v) = repair
+        .and_then(|repair| repair.precision())
+        .or(payload.precision.as_deref())
+    {
+        sets.push(format!("precision = ?{param_idx}"));
+        params.push(Box::new(v.to_owned()));
+        param_idx += 1;
+        fields.push("precision");
+    }
+    if let Some(ref v) = payload.kind {
+        sets.push(format!("kind = ?{param_idx}"));
+        params.push(Box::new(v.clone()));
+        param_idx += 1;
+        fields.push("kind");
+    }
+    if let Some(ref v) = payload.reveal_scene_id {
+        // 空文字は NULL（自動導出/恒久秘匿）に正規化。
+        let val: Option<String> = if v.is_empty() { None } else { Some(v.clone()) };
+        sets.push(format!("reveal_scene_id = ?{param_idx}"));
+        params.push(Box::new(val));
+        param_idx += 1;
+        fields.push("revealSceneId");
+    }
+
+    let mut authority_paths = fields
+        .iter()
+        .map(|field| {
+            authority_path_for_field("event", field, EVENT_AUTHORITY_FIELDS)
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("event update derived an unknown authority field '{field}'")
+                })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    if repair.is_some() {
+        authority_paths.retain(|path| {
+            !crate::narrative_extraction::TEMPORAL_FIELD_PATHS.contains(&path.as_str())
+        });
+    }
+
+    Ok(EventUpdateFields {
+        sets,
+        params,
+        param_idx,
+        fields,
+        authority_paths,
+    })
+}
+
 fn agent_event_update_with_request_and_authority_impl(
     db: &Database,
     payload: AgentEventUpdatePayload,
@@ -8180,16 +8369,6 @@ fn agent_event_update_with_request_and_authority_impl(
     if let Some(context) = renderer_context.as_ref() {
         let request_id = request_id.ok_or_else(|| anyhow::anyhow!("requestId is required"))?;
         validate_renderer_chronicle_context(request_id, context)?;
-    }
-    struct CurrentChronicleRange {
-        version: i64,
-        start_time: Option<i64>,
-        end_time: Option<i64>,
-        start_minute: Option<i64>,
-        end_minute: Option<i64>,
-        start_granularity: String,
-        end_granularity: String,
-        precision: String,
     }
 
     let request_hash = request_id
@@ -8250,17 +8429,7 @@ fn agent_event_update_with_request_and_authority_impl(
                     },
                 )
                 .optional()?;
-            let Some(CurrentChronicleRange {
-                version: current_version,
-                start_time: current_start_time,
-                end_time: current_end_time,
-                start_minute: current_start_minute,
-                end_minute: current_end_minute,
-                start_granularity: current_start_granularity,
-                end_granularity: current_end_granularity,
-                precision: current_precision,
-            }) = current
-            else {
+            let Some(current) = current else {
                 anyhow::bail!(
                     "event '{}' not found in project '{}'",
                     payload.event_id,
@@ -8268,46 +8437,46 @@ fn agent_event_update_with_request_and_authority_impl(
                 );
             };
             let base_version = payload.base_version;
-            if current_version != base_version {
+            if current.version != base_version {
                 anyhow::bail!(
                     "event '{}' version conflict: expected {}, found {}",
                     payload.event_id,
                     base_version,
-                    current_version
+                    current.version
                 );
             }
             let start_granularity = resolve_chronicle_granularity(
                 payload.start_granularity.as_deref(),
-                &current_start_granularity,
-                payload.start_time.is_some() && payload.start_time != current_start_time,
-                payload.start_minute.is_some() && payload.start_minute != current_start_minute,
+                &current.start_granularity,
+                payload.start_time.is_some() && payload.start_time != current.start_time,
+                payload.start_minute.is_some() && payload.start_minute != current.start_minute,
             );
             let end_granularity = resolve_chronicle_granularity(
                 payload.end_granularity.as_deref(),
-                &current_end_granularity,
-                payload.end_time.is_some() && payload.end_time != current_end_time,
-                payload.end_minute.is_some() && payload.end_minute != current_end_minute,
+                &current.end_granularity,
+                payload.end_time.is_some() && payload.end_time != current.end_time,
+                payload.end_minute.is_some() && payload.end_minute != current.end_minute,
             );
             let merged_start = ChronicleTimestamp {
-                day: payload.start_time.or(current_start_time),
-                minute: payload.start_minute.or(current_start_minute),
+                day: payload.start_time.or(current.start_time),
+                minute: payload.start_minute.or(current.start_minute),
                 granularity: start_granularity,
             };
             let merged_end = ChronicleTimestamp {
-                day: payload.end_time.or(current_end_time),
-                minute: payload.end_minute.or(current_end_minute),
+                day: payload.end_time.or(current.end_time),
+                minute: payload.end_minute.or(current.end_minute),
                 granularity: end_granularity,
             };
-            let touches_chronicle_date = merged_start.day != current_start_time
-                || merged_start.minute != current_start_minute
-                || merged_start.granularity != current_start_granularity
-                || merged_end.day != current_end_time
-                || merged_end.minute != current_end_minute
-                || merged_end.granularity != current_end_granularity;
+            let touches_chronicle_date = merged_start.day != current.start_time
+                || merged_start.minute != current.start_minute
+                || merged_start.granularity != current.start_granularity
+                || merged_end.day != current.end_time
+                || merged_end.minute != current.end_minute
+                || merged_end.granularity != current.end_granularity;
             let repair = if is_forward_chronicle_edit(renderer_context.as_ref()) {
                 crate::chronicle_date_migration::date_repair_if_needed(
                     conn, &payload.project_id, &payload.event_id, touches_chronicle_date,
-                    merged_start, payload.precision.as_deref(), &current_precision,
+                    merged_start, payload.precision.as_deref(), &current.precision,
                 )?
             } else {
                 None
@@ -8401,155 +8570,22 @@ fn agent_event_update_with_request_and_authority_impl(
 
             let before = collect_event_snapshot(conn, &payload.event_id)?.to_string();
 
-            let mut sets = vec!["updated_at = ?1".to_string(), "version = ?2".to_string()];
-            let mut params: Vec<Box<dyn rusqlite::types::ToSql>> =
-                vec![Box::new(now.clone()), Box::new(result_version)];
-            let mut param_idx = 3;
-            let mut fields: Vec<&str> = Vec::new();
-
-            if let Some(ref v) = payload.title {
-                sets.push(format!("title = ?{param_idx}"));
-                params.push(Box::new(v.clone()));
-                param_idx += 1;
-                fields.push("title");
-            }
-            if let Some(ref v) = payload.note {
-                sets.push(format!("note = ?{param_idx}"));
-                params.push(Box::new(v.clone()));
-                param_idx += 1;
-                fields.push("note");
-            }
-            if let Some(ref v) = payload.detail {
-                sets.push(format!("detail = ?{param_idx}"));
-                params.push(Box::new(v.clone()));
-                param_idx += 1;
-                fields.push("detail");
-            }
-            if let Some(ref v) = payload.ordinal {
-                sets.push(format!("ordinal = ?{param_idx}"));
-                params.push(Box::new(v.clone()));
-                param_idx += 1;
-                fields.push("ordinal");
-            }
-            if let Some(ref v) = payload.primary_codex_id {
-                // 空文字は NULL（未割当へ戻す）に正規化。Option<String> では null と
-                // 未指定を区別できないため、UI は未割当化に "" を送る（reveal_scene_id と同流儀）。
-                let val: Option<String> = if v.is_empty() { None } else { Some(v.clone()) };
-                sets.push(format!("primary_codex_id = ?{param_idx}"));
-                params.push(Box::new(val));
-                param_idx += 1;
-                fields.push("primaryCodexId");
-            }
-            if let Some(ref v) = payload.lane_group {
-                // 空文字は NULL（既定の未割当レーンへ）に正規化。
-                let val: Option<String> = if v.is_empty() { None } else { Some(v.clone()) };
-                sets.push(format!("lane_group = ?{param_idx}"));
-                params.push(Box::new(val));
-                param_idx += 1;
-                fields.push("laneGroup");
-            }
-            if let Some(ref v) = payload.location_codex_id {
-                // 空文字は NULL（場所なし）に正規化。
-                let val: Option<String> = if v.is_empty() { None } else { Some(v.clone()) };
-                sets.push(format!("location_codex_id = ?{param_idx}"));
-                params.push(Box::new(val));
-                param_idx += 1;
-                fields.push("locationCodexId");
-            }
-            if touches_chronicle_date || repair.is_some() {
-                if canonical_start.day != current_start_time {
-                    if let Some(v) = canonical_start.day {
-                        sets.push(format!("start_time = ?{param_idx}"));
-                        params.push(Box::new(v));
-                        param_idx += 1;
-                    } else {
-                        sets.push("start_time = NULL".to_string());
-                    }
-                    fields.push("startTime");
-                }
-                if canonical_end.day != current_end_time {
-                    if let Some(v) = canonical_end.day {
-                        sets.push(format!("end_time = ?{param_idx}"));
-                        params.push(Box::new(v));
-                        param_idx += 1;
-                    } else {
-                        sets.push("end_time = NULL".to_string());
-                    }
-                    fields.push("endTime");
-                }
-                if canonical_start.minute != current_start_minute {
-                    if let Some(v) = canonical_start.minute {
-                        sets.push(format!("start_minute = ?{param_idx}"));
-                        params.push(Box::new(v));
-                        param_idx += 1;
-                    } else {
-                        sets.push("start_minute = NULL".to_string());
-                    }
-                    fields.push("startMinute");
-                }
-                if canonical_end.minute != current_end_minute {
-                    if let Some(v) = canonical_end.minute {
-                        sets.push(format!("end_minute = ?{param_idx}"));
-                        params.push(Box::new(v));
-                        param_idx += 1;
-                    } else {
-                        sets.push("end_minute = NULL".to_string());
-                    }
-                    fields.push("endMinute");
-                }
-            }
-            if payload.start_granularity.is_some()
-                || canonical_start.granularity != current_start_granularity
-            {
-                sets.push(format!("start_granularity = ?{param_idx}"));
-                params.push(Box::new(canonical_start.granularity.to_string()));
-                param_idx += 1;
-                fields.push("startGranularity");
-            }
-            if payload.end_granularity.is_some()
-                || canonical_end.granularity != current_end_granularity
-            {
-                sets.push(format!("end_granularity = ?{param_idx}"));
-                params.push(Box::new(canonical_end.granularity.to_string()));
-                param_idx += 1;
-                fields.push("endGranularity");
-            }
-            if let Some(v) = repair.and_then(|repair| repair.precision()).or(payload.precision.as_deref()) {
-                sets.push(format!("precision = ?{param_idx}"));
-                params.push(Box::new(v.to_owned()));
-                param_idx += 1;
-                fields.push("precision");
-            }
-            if let Some(ref v) = payload.kind {
-                sets.push(format!("kind = ?{param_idx}"));
-                params.push(Box::new(v.clone()));
-                param_idx += 1;
-                fields.push("kind");
-            }
-            if let Some(ref v) = payload.reveal_scene_id {
-                // 空文字は NULL（自動導出/恒久秘匿）に正規化。
-                let val: Option<String> = if v.is_empty() { None } else { Some(v.clone()) };
-                sets.push(format!("reveal_scene_id = ?{param_idx}"));
-                params.push(Box::new(val));
-                param_idx += 1;
-                fields.push("revealSceneId");
-            }
-
-            let mut authority_paths = fields
-                .iter()
-                .map(|field| {
-                    authority_path_for_field("event", field, EVENT_AUTHORITY_FIELDS)
-                        .map(str::to_string)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "event update derived an unknown authority field '{field}'"
-                            )
-                        })
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            if repair.is_some() {
-                authority_paths.retain(|path| !crate::narrative_extraction::TEMPORAL_FIELD_PATHS.contains(&path.as_str()));
-            }
+            let EventUpdateFields {
+                sets,
+                params: field_params,
+                param_idx,
+                fields,
+                authority_paths,
+            } = derive_event_update_fields(
+                &payload,
+                &current,
+                ChronicleDateRange {
+                    start: canonical_start,
+                    end: canonical_end,
+                },
+                touches_chronicle_date,
+                repair,
+            )?;
             if payload.surface.as_deref() == Some("mcp") && authority_paths.is_empty()
                 && !(repair.is_some() && (payload.precision.is_some() || payload.start_granularity.is_some()
                     || payload.end_granularity.is_some() || payload.start_time.is_some() || payload.end_time.is_some()
@@ -8574,6 +8610,9 @@ fn agent_event_update_with_request_and_authority_impl(
                 param_idx + 1,
                 param_idx + 2
             );
+            let mut params: Vec<Box<dyn rusqlite::types::ToSql>> =
+                vec![Box::new(now.clone()), Box::new(result_version)];
+            params.extend(field_params);
             params.push(Box::new(payload.event_id.clone()));
             params.push(Box::new(payload.project_id.clone()));
             params.push(Box::new(base_version));
@@ -8658,9 +8697,9 @@ fn agent_event_update_with_request_and_authority_impl(
                             return true;
                         }
                         match *path {
-                            "/startGranularity" => canonical_start.granularity != current_start_granularity,
-                            "/endGranularity" => canonical_end.granularity != current_end_granularity,
-                            "/precision" => payload.precision.as_ref().is_some_and(|p| p != &current_precision),
+                            "/startGranularity" => canonical_start.granularity != current.start_granularity,
+                            "/endGranularity" => canonical_end.granularity != current.end_granularity,
+                            "/precision" => payload.precision.as_ref().is_some_and(|p| p != &current.precision),
                             _ => authority_paths.iter().any(|changed| changed.as_str() == *path),
                         }
                     })
@@ -16630,6 +16669,48 @@ mod tests {
                 version: 1,
             }
         );
+    }
+
+    #[test]
+    fn event_update_fields_include_explicit_granularity_but_skip_unchanged_day_and_minute() {
+        let current = CurrentChronicleRange {
+            version: 1,
+            start_time: Some(10),
+            end_time: None,
+            start_minute: Some(60),
+            end_minute: None,
+            start_granularity: "time".to_string(),
+            end_granularity: "none".to_string(),
+            precision: "exact".to_string(),
+        };
+        let canonical = ChronicleDateRange {
+            start: ChronicleTimestamp {
+                day: current.start_time,
+                minute: current.start_minute,
+                granularity: &current.start_granularity,
+            },
+            end: ChronicleTimestamp {
+                day: current.end_time,
+                minute: current.end_minute,
+                granularity: &current.end_granularity,
+            },
+        };
+        let mut patch = empty_update("p1", "e1");
+        patch.start_time = current.start_time;
+        patch.start_minute = current.start_minute;
+        patch.start_granularity = Some(current.start_granularity.clone());
+        patch.precision = Some(current.precision.clone());
+
+        let derived = derive_event_update_fields(&patch, &current, canonical, false, None)
+            .expect("derive update fields");
+        assert_eq!(derived.fields, ["startGranularity", "precision"]);
+        assert_eq!(derived.authority_paths, ["/startGranularity", "/precision"]);
+
+        let empty =
+            derive_event_update_fields(&empty_update("p1", "e1"), &current, canonical, false, None)
+                .expect("derive empty update fields");
+        assert!(empty.fields.is_empty());
+        assert!(empty.authority_paths.is_empty());
     }
 
     #[test]
