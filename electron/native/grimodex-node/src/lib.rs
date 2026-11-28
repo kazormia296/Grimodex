@@ -15009,6 +15009,31 @@ impl Backend {
         .await
     }
 
+    /// Resolves surface-binding rules for the supplied project and scene contexts.
+    #[napi]
+    pub async fn identity_correction_resolve_surfaces(
+        &self,
+        project_id: String,
+        inputs: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let inputs: Vec<grimodex_db::identity_correction_resolve::SurfaceInput> =
+                from_wire("inputs", inputs)?;
+            with_db_state(&state.ws, |db| {
+                let result = db.with_conn(|conn| {
+                    grimodex_db::identity_correction_resolve::resolve_surfaces(
+                        conn,
+                        &project_id,
+                        &inputs,
+                    )
+                })?;
+                Ok(serde_json::to_string(&result)?)
+            })
+        })
+        .await
+    }
+
     // ─────────────────────── foreshadow (Phase 3 バッチ1 — grimodex-db の
     // foreshadow モジュールを Tauri と共用。commands/foreshadow.rs の写像) ──
     //
@@ -16194,6 +16219,20 @@ impl Backend {
             "payload",
             payload,
             narrative_extraction::narrative_extraction_append_revision_with_control,
+        )
+        .await
+    }
+
+    #[napi]
+    pub async fn identity_correction_extraction_apply(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        foreground_commit_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            narrative_extraction::identity_correction_extraction_apply_with_control,
         )
         .await
     }

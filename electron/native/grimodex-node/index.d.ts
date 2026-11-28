@@ -987,6 +987,8 @@ export declare class Backend {
   identityCorrectionRuleSupersede(previousRevisionId: string, payload: any): Promise<string>
   identityCorrectionRuleRetire(payload: any): Promise<string>
   identityCorrectionRulesList(projectId: string): Promise<string>
+  /** Resolves surface-binding rules for the supplied project and scene contexts. */
+  identityCorrectionResolveSurfaces(projectId: string, inputs: any): Promise<string>
   /**
    * 伏線作成 (load_bearing 検証を含む)。`payload` は camelCase の
    * ForeshadowCreatePayload。返り値: 作成行 (snake_case) の JSON 文字列。
@@ -1165,6 +1167,7 @@ export declare class Backend {
   narrativeExtractionCreateHumanDerivedRevision(payload: any): Promise<string>
   narrativeExtractionGetRunReviewBundle(payload: any): Promise<string>
   narrativeExtractionAppendRevision(payload: any): Promise<string>
+  identityCorrectionExtractionApply(payload: any): Promise<string>
   narrativeExtractionAppendDecision(payload: any): Promise<string>
   /**
    * Human review has a separate Native endpoint so an AI/automation

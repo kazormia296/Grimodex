@@ -36,6 +36,7 @@ mod foreshadow_operations;
 mod foreshadow_undo;
 mod inbox_read_model;
 mod incremental_freshness;
+mod identity_correction_apply;
 mod legacy_backfill;
 pub mod maintenance_contracts;
 mod maintenance_lifecycle;
@@ -550,6 +551,11 @@ pub use models::{
     SaveProposalSetPayload, TrustedHumanDerivationScope, TrustedRevealBasis, TrustedScopeBoundary,
     TrustedScopeInterval, TrustedUnresolvedConstraint, UndoCommitPayload,
     VerifyNarrativeDependencyGraphPayload,
+};
+pub use identity_correction_apply::{
+    identity_correction_extraction_apply,
+    identity_correction_extraction_apply_with_control,
+    IdentityCorrectionExtractionApplyPayload,
 };
 pub use repository::ensure_test_schema;
 pub use scope_authority_runtime::{

@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "note": "訂正の規則で結ぶ版の形。TS の bindPayloadToRuleEntry と Native の照合（identity_correction_apply.rs）が同じ形を扱うことを固定する。値は架空。",
+  "entityRef": "K0001",
+  "entryId": "entry-1",
+  "parent": {
+    "version": 1,
+    "reviewPayload": {
+      "narrativeEntityId": "ne-1",
+      "canonicalName": "Mira",
+      "aliases": [{ "surface": "Mira", "status": "explicit" }],
+      "coarseClass": "person",
+      "typeResolution": { "status": "resolved", "typeRef": "T0001" },
+      "binding": {
+        "kind": "create-new",
+        "entry": { "name": "Mira", "aliases": ["Mira"], "summary": null }
+      }
+    },
+    "compiledOperation": null
+  },
+  "applied": {
+    "version": 1,
+    "reviewPayload": {
+      "narrativeEntityId": "ne-1",
+      "canonicalName": "Mira",
+      "aliases": [{ "surface": "Mira", "status": "explicit" }],
+      "coarseClass": "person",
+      "typeResolution": { "status": "resolved", "typeRef": "T0001" },
+      "binding": {
+        "kind": "bind-existing",
+        "entityRef": "K0001",
+        "enrichment": { "aliasesToAdd": [], "summary": { "kind": "leave" } }
+      }
+    },
+    "compiledOperation": null
+  }
+}
