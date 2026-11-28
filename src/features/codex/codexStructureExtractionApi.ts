@@ -137,6 +137,17 @@ import { relationalTermKind } from "./extraction/relationalTerms";
 import { loadDismissedCandidateKeys } from "./codexCandidateDismissals";
 import { candidateKey } from "./codexCandidates";
 import {
+  applyIdentityCorrectionExtraction,
+  resolveIdentityCorrectionSurfaces,
+} from "./identityCorrectionApi";
+import {
+  catalogRefForEntry,
+  bindPayloadToRuleEntry,
+  isBoundToRef,
+  summarizeRuleOutcome,
+  type IdentityCorrectionRuleSummary,
+} from "./extraction/identityCorrectionBinding";
+import {
   BUILTIN_CODEX_RELATION_VOCABULARY,
   buildCodexRelationSemanticKey,
   normalizeRelationLabel,
@@ -1520,6 +1531,15 @@ async function resyncReviewAfterEditFailure(
       ...(current?.dismissalsUnavailable
         ? { dismissalsUnavailable: true as const }
         : {}),
+      ...(current?.identityCorrectionsUnavailable
+        ? { identityCorrectionsUnavailable: true as const }
+        : {}),
+      ...(current?.identityCorrectionRulesWithoutCatalogEntry
+        ? {
+            identityCorrectionRulesWithoutCatalogEntry:
+              current.identityCorrectionRulesWithoutCatalogEntry,
+          }
+        : {}),
     });
   } catch {
     // Leave local state untouched; do not resurrect a cleared/foreign projection.
@@ -1575,6 +1595,14 @@ export async function startCodexStructureExtraction(
   const skippedRelationalTerms: CodexStructureSkippedRelationalTerm[] = [];
   const foldedDismissedSurfaces: CodexStructureFoldedDismissedSurface[] = [];
   let dismissalsUnavailable = false;
+  let identityCorrectionsUnavailable = false;
+  let identityCorrectionRulesWithoutCatalogEntry = 0;
+  const seedIdentityCorrectionBindings: {
+    readonly summary: IdentityCorrectionRuleSummary | null;
+    readonly entityRef: string | null;
+    /** 規則を読んだときの場面（適用で Native が解き直すのに使う）。 */
+    readonly sceneIds: readonly string[];
+  }[] = [];
   let coverageDocumentCount = request.sceneIds.length;
   let coverageWindowCount = Math.max(1, request.sceneIds.length);
   let snapshotDigest: string | null = null;
@@ -1663,37 +1691,86 @@ export async function startCodexStructureExtraction(
     });
     seeds = [];
     if (prepass.status === "complete") {
-      for (const seed of prepass.seeds) {
+      const identityCorrectionInputs = prepass.seeds.map((seed) => ({
+        surface: seed.surface,
+        sceneIds: [
+          ...new Set(
+            seed.occurrences.flatMap((occurrence) => {
+              const sceneId = documentScenesByRef.get(
+                occurrence.evidence.documentRef,
+              )?.sceneId;
+              return sceneId ? [sceneId] : [];
+            }),
+          ),
+        ],
+      }));
+      const identityCorrectionResolutions: Awaited<
+        ReturnType<typeof resolveIdentityCorrectionSurfaces>
+      >["resolutions"][number][] = [];
+      try {
+        // 読み取りの IPC は 1 回 2,000 表記まで（ipcContract.ts）。
+        for (let at = 0; at < identityCorrectionInputs.length; at += 2_000) {
+          const batch = await resolveIdentityCorrectionSurfaces(
+            request.projectId,
+            identityCorrectionInputs.slice(at, at + 2_000),
+          );
+          identityCorrectionResolutions.push(...batch.resolutions);
+        }
+      } catch {
+        identityCorrectionsUnavailable = true;
+      }
+      const identityCorrectionBindingsBySeed = prepass.seeds.map(
+        (_seed, index) => {
+          const sceneIds = identityCorrectionInputs[index]!.sceneIds;
+          const summary = identityCorrectionsUnavailable
+            ? null
+            : summarizeRuleOutcome(
+                identityCorrectionResolutions[index]?.byScene ?? [],
+              );
+          if (summary?.kind !== "rule") {
+            return { summary, entityRef: null, sceneIds };
+          }
+          const entityRef = catalogRefForEntry(
+            catalogSnapshot,
+            summary.entryId,
+          );
+          if (!entityRef) {
+            identityCorrectionRulesWithoutCatalogEntry += 1;
+            return { summary: null, entityRef: null, sceneIds };
+          }
+          return { summary, entityRef, sceneIds };
+        },
+      );
+
+      for (const [seedIndex, seed] of prepass.seeds.entries()) {
+        const identityCorrectionBinding =
+          identityCorrectionBindingsBySeed[seedIndex]!;
         const existingResolution = matchExistingEntity(
           { surfaces: [seed.surface] },
           existingCatalog,
         );
-        // 関係の呼び名（姉ちゃん・あなた 等）は名簿に当たらなければ新規の人物の提案にしない。
-        // 作者が名前・別名に入れた語は上の照合で resolved／ambiguous になり、ここでは落とさない。
-        // 黙って消さず、件数と表記を run の診断に残す。
-        const relationalKind =
-          existingResolution.status === "none"
-            ? relationalTermKind(seed.surface)
-            : null;
-        if (relationalKind) {
-          skippedRelationalTerms.push({
-            surface: seed.surface,
-            kind: relationalKind,
-          });
-          continue;
-        }
-        // 名簿にまったく当たらない表記だけを畳む（敬称・接頭・部分一致で当たるものは畳まない）。
-        // 黙って消さず、表記を run に残して画面から戻せるようにする。
-        const surfaceKey = candidateKey(seed.surface);
+        // 規則が当たる表記（場面で分かれる・食い違う場合も）は落とさず、確認待ちに出す。
         if (
-          existingResolution.status === "none" &&
-          dismissedKeys.has(surfaceKey)
+          !identityCorrectionBinding.summary &&
+          existingResolution.status === "none"
         ) {
-          foldedDismissedSurfaces.push({
-            surface: seed.surface,
-            key: surfaceKey,
-          });
-          continue;
+          // 関係の呼び名と見送り済み表記は、通常どおり名簿に当たらなければ落とす。
+          const relationalKind = relationalTermKind(seed.surface);
+          if (relationalKind) {
+            skippedRelationalTerms.push({
+              surface: seed.surface,
+              kind: relationalKind,
+            });
+            continue;
+          }
+          const surfaceKey = candidateKey(seed.surface);
+          if (dismissedKeys.has(surfaceKey)) {
+            foldedDismissedSurfaces.push({
+              surface: seed.surface,
+              key: surfaceKey,
+            });
+            continue;
+          }
         }
         const typeResolution = resolveEntityType({
           existingResolution,
@@ -1720,6 +1797,7 @@ export async function startCodexStructureExtraction(
             documentScenesByRef,
           ),
         );
+        seedIdentityCorrectionBindings.push(identityCorrectionBinding);
         seeds.push({
           surface: seed.surface,
           form: seed.features.appearsAsProperName ? "proper-name" : "alias",
@@ -1741,6 +1819,13 @@ export async function startCodexStructureExtraction(
       }
     }
   } else {
+    seedIdentityCorrectionBindings.push(
+      ...(seeds ?? []).map(() => ({
+        summary: null,
+        entityRef: null,
+        sceneIds: [],
+      })),
+    );
     for (const seed of seeds) {
       if (seed.evidence?.length) {
         evidenceBySurface.set(seed.surface, [...seed.evidence]);
@@ -1780,6 +1865,20 @@ export async function startCodexStructureExtraction(
   const hypotheses = (seeds ?? []).map((seed, index) =>
     buildHeuristicEntityHypothesis(seed, index, createId),
   );
+  const identityCorrectionByHypothesisId = new Map<
+    string,
+    (typeof seedIdentityCorrectionBindings)[number]
+  >();
+  hypotheses.forEach((hypothesis, index) => {
+    identityCorrectionByHypothesisId.set(
+      hypothesis.hypothesisId,
+      seedIdentityCorrectionBindings[index] ?? {
+        summary: null,
+        entityRef: null,
+        sceneIds: [],
+      },
+    );
+  });
 
   const planned = planBindCodexEntityProposals({
     hypotheses,
@@ -2347,6 +2446,160 @@ export async function startCodexStructureExtraction(
         };
       });
 
+      const correctionRuleCounts = {
+        applied: 0,
+        unchanged: 0,
+        conflict: 0,
+        sceneSplit: 0,
+        stale: 0,
+        failed: 0,
+        entryMissing: identityCorrectionRulesWithoutCatalogEntry,
+        resolveUnavailable: identityCorrectionsUnavailable ? 1 : 0,
+      };
+      type CorrectionApplyItem = Parameters<
+        typeof applyIdentityCorrectionExtraction
+      >[2][number];
+      const correctionItems: CorrectionApplyItem[] = [];
+      for (const proposal of finalProposals) {
+        const binding = identityCorrectionByHypothesisId.get(
+          proposal.proposalKey,
+        );
+        const summary = binding?.summary;
+        if (!summary || !proposal.revisionId) continue;
+        const baseItem = {
+          proposalId: proposal.proposalId,
+          expectedRevisionId: proposal.revisionId,
+          surface: proposal.proposal.payload.canonicalName,
+          sceneIds: binding.sceneIds,
+          ruleRevisionIds: summary.ruleRevisionIds,
+        };
+        if (summary.kind === "rule") {
+          if (!binding.entityRef) continue;
+          if (isBoundToRef(proposal.proposal.payload, binding.entityRef)) {
+            correctionItems.push({
+              ...baseItem,
+              outcome: "unchanged",
+              reasonCode: "already-bound",
+            });
+          } else if (!proposal.reconciliationEnvelopeDigest) {
+            correctionRuleCounts.failed += 1;
+          } else {
+            correctionItems.push({
+              ...baseItem,
+              outcome: "applied",
+              reasonCode: "rule-bound",
+              payloadJson: buildCodexReviewRevisionEnvelope({
+                reviewPayload: bindPayloadToRuleEntry(
+                  proposal.proposal.payload,
+                  binding.entityRef,
+                ),
+              }) as unknown as Record<string, unknown>,
+              inheritReconciliationEnvelope: {
+                parentRevisionId: proposal.revisionId,
+                expectedEnvelopeDigest: proposal.reconciliationEnvelopeDigest,
+              },
+            });
+          }
+        } else {
+          correctionItems.push({
+            ...baseItem,
+            outcome: summary.kind,
+            reasonCode:
+              summary.kind === "conflict" ? "rule-conflict" : "scene-split",
+          });
+        }
+      }
+
+      for (let at = 0; at < correctionItems.length; at += 2_000) {
+        const batch = correctionItems.slice(at, at + 2_000);
+        try {
+          const outcome = await runAuthoritativeMutation(
+            request.authority,
+            () =>
+              applyIdentityCorrectionExtraction(
+                request.projectId,
+                runId,
+                batch,
+              ),
+          );
+          if (outcome.status !== "current") {
+            correctionRuleCounts.failed += batch.length;
+            continue;
+          }
+          const result = outcome.value;
+          correctionRuleCounts.applied += result.outcomeCounts.applied;
+          correctionRuleCounts.unchanged += result.outcomeCounts.unchanged;
+          correctionRuleCounts.conflict += result.outcomeCounts.conflict;
+          correctionRuleCounts.sceneSplit +=
+            result.outcomeCounts["scene-split"];
+          correctionRuleCounts.stale += result.outcomeCounts.stale;
+          const resultByProposalId = new Map(
+            result.items.map((item) => [item.proposalId, item] as const),
+          );
+          finalProposals = finalProposals.map((proposal) => {
+            const applied = resultByProposalId.get(proposal.proposalId);
+            const entityRef = identityCorrectionByHypothesisId.get(
+              proposal.proposalKey,
+            )?.entityRef;
+            if (applied?.outcome !== "applied" || !entityRef) return proposal;
+
+            const payload = bindPayloadToRuleEntry(
+              proposal.proposal.payload,
+              entityRef,
+            );
+            const nextProposal = bindExistingCodexEntityProposal(payload, {
+              proposalId: proposal.proposal.proposalId,
+              dependencies: proposal.proposal.dependencies,
+            });
+            const evidenceResolved = hasResolvedReviewEvidence(
+              proposal.evidence,
+            );
+            const applicability = evidenceResolved
+              ? ("applicable" as const)
+              : ("blocked" as const);
+            return {
+              ...proposal,
+              proposal: nextProposal,
+              revisionId: applied.revisionId,
+              reconciliationEnvelopeDigest:
+                applied.reconciliationEnvelopeDigest,
+              status: "unreviewed",
+              applicability,
+              blockedReason: evidenceResolved
+                ? undefined
+                : BLOCKED_REASON_EVIDENCE_UNRESOLVED,
+              safety: buildCodexEntityProposalSafetyFlags({
+                bindingKind: payload.binding.kind,
+                typeStatus: payload.typeResolution.status,
+                evidenceMethods: proposal.evidence.map((row) => row.method),
+                hasExistingCandidates: true,
+                hasProperNameMention: true,
+                aliasesAllExplicit: payload.aliases.every(
+                  (alias) => alias.status === "explicit",
+                ),
+              }),
+              compiledOperation: null,
+              application: null,
+            };
+          });
+        } catch {
+          correctionRuleCounts.failed += batch.length;
+        }
+      }
+
+      // 結び先が変わったときだけ関係を引き直す。規則が無ければ抽出の結果は変わらない。
+      if (correctionRuleCounts.applied > 0) {
+        finalRelations = [
+          ...rematchCodexRelationProposals({
+            entities: finalProposals,
+            relations: finalRelations,
+            projectId: request.projectId,
+            existingRelations,
+            catalog: catalogSnapshot,
+          }),
+        ];
+      }
+
       // Terminal "適用不要" decisions so already-satisfied rows leave resumable
       // unreviewed queues and survive cold-start without Apply attempts.
       for (const proposal of finalRelations) {
@@ -2417,6 +2670,13 @@ export async function startCodexStructureExtraction(
             relationProposalCount: finalRelations.length,
             baseDetailProposalCount: finalBaseDetailProposals.length,
             phaseProposalCount: finalPhaseProposals.length,
+            // 規則が関わらなかった抽出では、保存する出力を変えない。
+            ...(correctionItems.length > 0 ||
+            correctionRuleCounts.failed > 0 ||
+            correctionRuleCounts.entryMissing > 0 ||
+            correctionRuleCounts.resolveUnavailable > 0
+              ? { correctionRules: correctionRuleCounts }
+              : {}),
           },
           artifacts: [reviewDraft.artifactInput],
         },
@@ -2518,6 +2778,12 @@ export async function startCodexStructureExtraction(
     ...(skippedRelationalTerms.length > 0 ? { skippedRelationalTerms } : {}),
     ...(foldedDismissedSurfaces.length > 0 ? { foldedDismissedSurfaces } : {}),
     ...(dismissalsUnavailable ? { dismissalsUnavailable: true as const } : {}),
+    ...(identityCorrectionsUnavailable
+      ? { identityCorrectionsUnavailable: true as const }
+      : {}),
+    ...(identityCorrectionRulesWithoutCatalogEntry > 0
+      ? { identityCorrectionRulesWithoutCatalogEntry }
+      : {}),
     ...counts,
   };
 

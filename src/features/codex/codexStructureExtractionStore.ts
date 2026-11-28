@@ -316,6 +316,10 @@ export interface CodexStructureExtractionReviewProjection {
   readonly foldedDismissedSurfaces?: readonly CodexStructureFoldedDismissedSurface[];
   /** 見送りの記録を読めず、畳まずに全件を出した run（live の診断）。 */
   readonly dismissalsUnavailable?: true;
+  /** 訂正規則を読めず、規則なしとして処理した run（live の診断）。 */
+  readonly identityCorrectionsUnavailable?: true;
+  /** 規則の結び先が抽出名簿に無く、規則なしとして処理した表記数。 */
+  readonly identityCorrectionRulesWithoutCatalogEntry?: number;
 }
 /** 新規作成の一括承認の条件（従来どおり）。 */
 export function isSafeCreateNewForCodexEntityBulkApprove(

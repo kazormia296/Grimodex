@@ -13,6 +13,7 @@ const buildSnapshotMock = vi.hoisted(() => vi.fn());
 const runPrepassMock = vi.hoisted(() => vi.fn());
 const getProjectSettingMock = vi.hoisted(() => vi.fn());
 const captureCodexCatalogRevisionMock = vi.hoisted(() => vi.fn());
+const resolveIdentityCorrectionSurfacesMock = vi.hoisted(() => vi.fn());
 
 vi.mock("./codexCatalogRevision", () => ({
   captureCodexCatalogRevision: captureCodexCatalogRevisionMock,
@@ -22,6 +23,9 @@ vi.mock("@/application/narrative-extraction/projectSnapshotAdapter", () => ({
 }));
 vi.mock("./extraction/entityCandidatePrepass", () => ({
   runEntityCandidatePrepass: runPrepassMock,
+}));
+vi.mock("./identityCorrectionApi", () => ({
+  resolveIdentityCorrectionSurfaces: resolveIdentityCorrectionSurfacesMock,
 }));
 vi.mock("@/features/settings/api", async (importOriginal) => {
   const actual =
@@ -204,6 +208,21 @@ describe("startCodexStructureExtraction: 見送り済みの表記を畳む（打
         sourceKey: `project:codex-catalog:${input.projectId}`,
         revisionToken:
           "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      }),
+    );
+    resolveIdentityCorrectionSurfacesMock.mockReset();
+    resolveIdentityCorrectionSurfacesMock.mockImplementation(
+      async (
+        _projectId: string,
+        inputs: readonly { readonly sceneIds: readonly string[] }[],
+      ) => ({
+        resolutions: inputs.map(({ sceneIds }) => ({
+          byScene: (sceneIds.length > 0 ? sceneIds : [null]).map((sceneId) => ({
+            sceneId,
+            outcome: { kind: "none" as const },
+          })),
+        })),
+        unmatchedRuleCounts: { deletedEntry: 0, otherProjectEntry: 0 },
       }),
     );
   });
