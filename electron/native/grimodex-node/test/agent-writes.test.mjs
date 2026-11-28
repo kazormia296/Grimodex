@@ -1138,3 +1138,113 @@ test("版の列が無い関係の書き込みは、N-API 越しでも期待状�
   );
   assert.equal((await link()).length, 1);
 });
+
+test("出来事の削除は、N-API 越しでも参加者・紐付け・関係の期待状態を照らす", async () => {
+  const agent = (requestId, payload) => ({
+    ...canonical(requestId, "ai-apply"),
+    ...payload,
+  });
+  const sceneId = "napi-delete-scene";
+  await backend.treeNodeCreate({
+    ...canonical(`tree-create:${sceneId}`, "human"),
+    id: sceneId,
+    projectId: PROJECT,
+    parentId: null,
+    nodeType: "scene",
+    title: "Delete expected scene",
+    sortOrder: "z-delete-expected",
+    content: "{}",
+  });
+  const codex = JSON.parse(
+    await backend.agentCodexCreate(
+      agent("agent-tool:delete-codex", {
+        entryId: "napi-delete-codex",
+        typeSlug: "character",
+        name: "participant",
+        summary: null,
+        content: "{}",
+        authorshipSpans: [],
+      }),
+    ),
+  );
+  const createEvent = async (eventId) =>
+    JSON.parse(
+      await backend.agentEventCreate(
+        agent(`agent-tool:${eventId}`, {
+          eventId,
+          startTime: 0,
+          title: eventId,
+        }),
+      ),
+    );
+  const target = await createEvent("napi-delete-target");
+  const effect = await createEvent("napi-delete-effect");
+  const withParticipant = JSON.parse(
+    await backend.agentEventSetParticipants(
+      agent("agent-tool:delete-participants", {
+        eventId: target.entityId,
+        baseVersion: target.version,
+        codexEntryIds: [codex.entityId],
+        participantRoles: [null],
+      }),
+    ),
+  );
+  await backend.agentSceneEventLink(
+    agent("agent-tool:delete-stamp", {
+      sceneId,
+      eventId: target.entityId,
+    }),
+  );
+  await backend.agentEventRelationAdd(
+    agent("agent-tool:delete-relation", {
+      causeEventId: target.entityId,
+      effectEventId: effect.entityId,
+    }),
+  );
+  const [link] = await rows(
+    "SELECT incarnation_token FROM scene_events WHERE event_id = ?",
+    [target.entityId],
+  );
+  const expected = {
+    participants: [{ codexEntryId: codex.entityId, role: null }],
+    sceneLinks: [{ sceneId, linkIncarnation: link.incarnation_token }],
+    effectEventIds: [effect.entityId],
+    causeEventIds: [],
+  };
+  const remains = async () =>
+    (
+      await rows("SELECT COUNT(*) AS n FROM events WHERE id = ?", [
+        target.entityId,
+      ])
+    )[0].n;
+  const remove = (requestId, state) =>
+    backend.agentEventDelete(
+      agent(requestId, {
+        eventId: target.entityId,
+        baseVersion: withParticipant.version,
+        expected: state,
+      }),
+    );
+
+  await assert.rejects(
+    remove("agent-tool:delete-stale", { ...expected, effectEventIds: [] }),
+    /version conflict: relations/,
+  );
+  const withoutRole = {
+    ...expected,
+    participants: [{ codexEntryId: codex.entityId }],
+  };
+  for (const [index, malformed] of [
+    {},
+    withoutRole,
+    { ...expected, extra: [] },
+  ].entries()) {
+    await assert.rejects(
+      remove(`agent-tool:delete-shape-${index}`, malformed),
+      /missing field|unknown field/,
+    );
+  }
+  assert.equal(await remains(), 1);
+  await remove("agent-tool:delete-matching", expected);
+  assert.equal(await remains(), 0);
+});
