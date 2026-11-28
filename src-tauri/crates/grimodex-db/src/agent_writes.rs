@@ -6144,6 +6144,81 @@ pub struct AgentEventIdPayload {
     pub event_id: String,
     /// Version observed when the caller loaded this Event aggregate.
     pub base_version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<AgentEventDeleteExpected>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentEventDeleteParticipantExpected {
+    pub codex_entry_id: String,
+    #[serde(deserialize_with = "deserialize_required_nullable_string")]
+    pub role: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentEventDeleteSceneLinkExpected {
+    pub scene_id: String,
+    pub link_incarnation: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentEventDeleteExpected {
+    pub participants: Vec<AgentEventDeleteParticipantExpected>,
+    pub scene_links: Vec<AgentEventDeleteSceneLinkExpected>,
+    pub effect_event_ids: Vec<String>,
+    pub cause_event_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AgentEventDeleteExpectedInput {
+    participants: Vec<AgentEventDeleteParticipantExpected>,
+    scene_links: Vec<AgentEventDeleteSceneLinkExpected>,
+    effect_event_ids: Vec<String>,
+    cause_event_ids: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for AgentEventDeleteExpected {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let input = AgentEventDeleteExpectedInput::deserialize(deserializer)?;
+        if has_repeated_event_delete_value(
+            input
+                .participants
+                .iter()
+                .map(|participant| &participant.codex_entry_id),
+        ) || has_repeated_event_delete_value(input.scene_links.iter().map(|link| &link.scene_id))
+            || has_repeated_event_delete_value(input.effect_event_ids.iter())
+            || has_repeated_event_delete_value(input.cause_event_ids.iter())
+        {
+            return Err(<D::Error as serde::de::Error>::custom(
+                "duplicate event delete expected item",
+            ));
+        }
+        Ok(Self {
+            participants: input.participants,
+            scene_links: input.scene_links,
+            effect_event_ids: input.effect_event_ids,
+            cause_event_ids: input.cause_event_ids,
+        })
+    }
+}
+
+fn deserialize_required_nullable_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
+}
+
+fn has_repeated_event_delete_value<T: Ord>(values: impl IntoIterator<Item = T>) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    values.into_iter().any(|value| !seen.insert(value))
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -6330,6 +6405,104 @@ fn collect_event_snapshot_optional(
     owned
         .then(|| collect_event_snapshot(conn, event_id))
         .transpose()
+}
+
+fn event_delete_snapshot_relation_ids(
+    snapshot: &Value,
+    direction: &str,
+    related_id_key: &str,
+) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    snapshot
+        .get("relations")
+        .and_then(|relations| relations.get(direction))
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("event snapshot relations missing"))?
+        .iter()
+        .map(|relation| {
+            relation
+                .get(related_id_key)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| anyhow::anyhow!("event snapshot relation id missing"))
+        })
+        .collect()
+}
+
+fn event_delete_expected_mismatches(
+    expected: &AgentEventDeleteExpected,
+    snapshot: &Value,
+) -> anyhow::Result<Vec<&'static str>> {
+    let actual_participants = snapshot
+        .get("participants")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("event snapshot participants missing"))?
+        .iter()
+        .map(|participant| {
+            let codex_entry_id = participant
+                .get("codexEntryId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("event snapshot participant id missing"))?;
+            let role = match participant.get("role") {
+                Some(Value::Null) => None,
+                Some(Value::String(role)) => Some(role.clone()),
+                _ => anyhow::bail!("event snapshot participant role missing"),
+            };
+            Ok((codex_entry_id.to_string(), role))
+        })
+        .collect::<anyhow::Result<std::collections::BTreeSet<_>>>()?;
+    let expected_participants = expected
+        .participants
+        .iter()
+        .map(|participant| (participant.codex_entry_id.clone(), participant.role.clone()))
+        .collect::<std::collections::BTreeSet<_>>();
+
+    let actual_scene_links = snapshot
+        .get("sceneLinks")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow::anyhow!("event snapshot scene links missing"))?
+        .iter()
+        .map(|link| {
+            let scene_id = link
+                .get("sceneId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("event snapshot scene id missing"))?;
+            let incarnation = link
+                .get("incarnationToken")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("event snapshot scene incarnation missing"))?;
+            Ok((scene_id.to_string(), incarnation.to_string()))
+        })
+        .collect::<anyhow::Result<std::collections::BTreeSet<_>>>()?;
+    let expected_scene_links = expected
+        .scene_links
+        .iter()
+        .map(|link| (link.scene_id.clone(), link.link_incarnation.clone()))
+        .collect::<std::collections::BTreeSet<_>>();
+
+    let expected_effects = expected
+        .effect_event_ids
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    let expected_causes = expected
+        .cause_event_ids
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    let actual_effects = event_delete_snapshot_relation_ids(snapshot, "asCause", "effectEventId")?;
+    let actual_causes = event_delete_snapshot_relation_ids(snapshot, "asEffect", "causeEventId")?;
+
+    let mut mismatches = Vec::new();
+    if expected_participants != actual_participants {
+        mismatches.push("participants");
+    }
+    if expected_scene_links != actual_scene_links {
+        mismatches.push("scene links");
+    }
+    if expected_effects != actual_effects || expected_causes != actual_causes {
+        mismatches.push("relations");
+    }
+    Ok(mismatches)
 }
 
 pub(crate) fn chronicle_event_feed_input(
@@ -8814,6 +8987,12 @@ fn agent_event_delete_with_request_and_authority_impl(
             // Capture the full cascade snapshot BEFORE the DELETE fires the
             // ON DELETE CASCADE on participants / scene_events / relations.
             let before_value = collect_event_snapshot(conn, &payload.event_id)?;
+            if let Some(expected) = payload.expected.as_ref() {
+                let mismatches = event_delete_expected_mismatches(expected, &before_value)?;
+                if !mismatches.is_empty() {
+                    anyhow::bail!("event version conflict: {}", mismatches.join(", "));
+                }
+            }
             let title = before_value["eventData"]["title"]
                 .as_str()
                 .unwrap_or("")
@@ -10292,6 +10471,7 @@ mod tests {
                 surface: Some("in-app-agent".to_string()),
                 event_id: event_id.clone(),
                 base_version: version,
+                expected: None,
             },
             renderer_agent_context("legacy-event-delete", "legacy-event-delete:event"),
         )
@@ -15157,6 +15337,7 @@ mod tests {
             surface: None,
             event_id: delete_event_id,
             base_version: 1,
+            expected: None,
         };
         let first_delete =
             agent_event_delete_with_request_impl(&db, delete.clone(), Some("event-delete-retry"))
@@ -15305,6 +15486,172 @@ mod tests {
         assert_eq!(table_count(&db, "change_events"), changes_before);
     }
 
+    fn event_delete_fixture() -> (Database, String, String) {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let codex_a = insert_codex(&db, &project_id, "Delete participant A");
+        let codex_b = insert_codex(&db, &project_id, "Delete participant B");
+        let scene_a = insert_scene(&db, &project_id);
+        let scene_b = insert_scene(&db, &project_id);
+        let (event_id, _) = create_event(
+            &db,
+            &project_id,
+            "Expected delete",
+            vec![codex_a.clone(), codex_b.clone()],
+            vec![scene_a, scene_b],
+        );
+        replace_event_delete_fixture_participants(
+            &db,
+            &project_id,
+            &event_id,
+            vec![
+                AgentEventDeleteParticipantExpected {
+                    codex_entry_id: codex_a,
+                    role: Some("hero".to_string()),
+                },
+                AgentEventDeleteParticipantExpected {
+                    codex_entry_id: codex_b,
+                    role: None,
+                },
+            ],
+        );
+        for name in ["Effect A", "Effect B"] {
+            let (effect_id, _) = create_event(&db, &project_id, name, vec![], vec![]);
+            agent_event_relation_mutate_impl(
+                &db,
+                relation_payload(&project_id, &event_id, &effect_id),
+                true,
+            )
+            .expect("seed effect relation");
+        }
+        for name in ["Cause A", "Cause B"] {
+            let (cause_id, _) = create_event(&db, &project_id, name, vec![], vec![]);
+            agent_event_relation_mutate_impl(
+                &db,
+                relation_payload(&project_id, &cause_id, &event_id),
+                true,
+            )
+            .expect("seed cause relation");
+        }
+        (db, project_id, event_id)
+    }
+
+    fn replace_event_delete_fixture_participants(
+        db: &Database,
+        project_id: &str,
+        event_id: &str,
+        participants: Vec<AgentEventDeleteParticipantExpected>,
+    ) {
+        agent_event_set_participants_impl(
+            db,
+            AgentEventParticipantsPayload {
+                project_id: project_id.to_string(),
+                session_id: "delete-expected-test".to_string(),
+                surface: None,
+                event_id: event_id.to_string(),
+                base_version: event_version(db, event_id),
+                codex_entry_ids: participants
+                    .iter()
+                    .map(|participant| participant.codex_entry_id.clone())
+                    .collect(),
+                participant_roles: Some(
+                    participants
+                        .iter()
+                        .map(|participant| participant.role.clone())
+                        .collect(),
+                ),
+            },
+        )
+        .expect("replace delete fixture participants");
+    }
+
+    fn event_delete_expected_from_snapshot(
+        db: &Database,
+        event_id: &str,
+    ) -> AgentEventDeleteExpected {
+        let snapshot = db
+            .with_conn(|conn| collect_event_snapshot(conn, event_id))
+            .expect("collect event snapshot");
+        let scene_links = snapshot["sceneLinks"]
+            .as_array()
+            .expect("scene links")
+            .iter()
+            .map(|link| {
+                json!({
+                    "sceneId": link["sceneId"].clone(),
+                    "linkIncarnation": link["incarnationToken"].clone(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let effect_event_ids = snapshot["relations"]["asCause"]
+            .as_array()
+            .expect("relations as cause")
+            .iter()
+            .map(|relation| relation["effectEventId"].clone())
+            .collect::<Vec<_>>();
+        let cause_event_ids = snapshot["relations"]["asEffect"]
+            .as_array()
+            .expect("relations as effect")
+            .iter()
+            .map(|relation| relation["causeEventId"].clone())
+            .collect::<Vec<_>>();
+        serde_json::from_value(json!({
+            "participants": snapshot["participants"].clone(),
+            "sceneLinks": scene_links,
+            "effectEventIds": effect_event_ids,
+            "causeEventIds": cause_event_ids,
+        }))
+        .expect("deserialize event delete expected state")
+    }
+
+    fn event_delete_side_effect_counts(db: &Database) -> [i64; 7] {
+        [
+            "events",
+            "event_participants",
+            "scene_events",
+            "event_relations",
+            "undo_journal",
+            "change_events",
+            "narrative_proposal_decisions",
+        ]
+        .map(|table| table_count(db, table))
+    }
+
+    fn assert_event_delete_mismatch(
+        expected_kind: &str,
+        mutate: impl FnOnce(&Database, &str, &str, &AgentEventDeleteExpected),
+    ) {
+        let (db, project_id, event_id) = event_delete_fixture();
+        let expected = event_delete_expected_from_snapshot(&db, &event_id);
+        mutate(&db, &project_id, &event_id, &expected);
+        let base_version = event_version(&db, &event_id);
+        let before_snapshot = db
+            .with_conn(|conn| collect_event_snapshot(conn, &event_id))
+            .expect("snapshot before rejected delete");
+        let before_counts = event_delete_side_effect_counts(&db);
+        let error = agent_event_delete_impl(
+            &db,
+            AgentEventIdPayload {
+                project_id,
+                session_id: "delete-expected-test".to_string(),
+                surface: None,
+                event_id: event_id.clone(),
+                base_version,
+                expected: Some(expected),
+            },
+        )
+        .expect_err("stale expected event state must reject delete");
+        assert_eq!(
+            error.to_string(),
+            format!("event version conflict: {expected_kind}")
+        );
+        let after_snapshot = db
+            .with_conn(|conn| collect_event_snapshot(conn, &event_id))
+            .expect("snapshot after rejected delete");
+        assert_eq!(after_snapshot, before_snapshot);
+        assert_eq!(event_delete_side_effect_counts(&db), before_counts);
+    }
+
     #[test]
     fn association_expected_state_rejects_missing_and_unknown_fields() {
         let parse_scene = |expected: serde_json::Value| {
@@ -15331,6 +15678,287 @@ mod tests {
             json!({ "related": false, "causeVersion": 1, "effectVersion": 1, "x": 1 })
         )
         .is_err());
+    }
+
+    #[test]
+    fn event_delete_expected_requires_all_fields_and_rejects_unknown_or_duplicate_items() {
+        let parse = |expected: serde_json::Value| {
+            serde_json::from_value::<AgentEventDeleteExpected>(expected)
+        };
+        let empty = json!({
+            "participants": [],
+            "sceneLinks": [],
+            "effectEventIds": [],
+            "causeEventIds": [],
+        });
+        assert!(parse(empty.clone()).is_ok());
+        for field in [
+            "participants",
+            "sceneLinks",
+            "effectEventIds",
+            "causeEventIds",
+        ] {
+            let mut missing = empty.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(parse(missing).is_err(), "missing {field}");
+        }
+        assert!(parse(json!({
+            "participants": [{ "codexEntryId": "codex" }],
+            "sceneLinks": [], "effectEventIds": [], "causeEventIds": [],
+        }))
+        .is_err());
+        assert!(parse(json!({
+            "participants": [{ "codexEntryId": "codex", "role": null, "extra": 1 }],
+            "sceneLinks": [], "effectEventIds": [], "causeEventIds": [],
+        }))
+        .is_err());
+        assert!(parse(json!({
+            "participants": [],
+            "sceneLinks": [{ "sceneId": "scene", "linkIncarnation": "inc", "extra": 1 }],
+            "effectEventIds": [], "causeEventIds": [],
+        }))
+        .is_err());
+        let mut unknown = empty.clone();
+        unknown["unexpected"] = json!(true);
+        assert!(parse(unknown).is_err());
+        assert!(parse(json!({
+            "participants": [
+                { "codexEntryId": "codex", "role": null },
+                { "codexEntryId": "codex", "role": "hero" }
+            ],
+            "sceneLinks": [], "effectEventIds": [], "causeEventIds": [],
+        }))
+        .is_err());
+        assert!(parse(json!({
+            "participants": [],
+            "sceneLinks": [
+                { "sceneId": "scene", "linkIncarnation": "one" },
+                { "sceneId": "scene", "linkIncarnation": "two" }
+            ],
+            "effectEventIds": [], "causeEventIds": [],
+        }))
+        .is_err());
+        for field in ["effectEventIds", "causeEventIds"] {
+            let mut duplicate = empty.clone();
+            duplicate[field] = json!(["event", "event"]);
+            assert!(parse(duplicate).is_err(), "duplicate {field}");
+        }
+    }
+
+    #[test]
+    fn event_delete_expected_matches_full_state_without_ordering_requirements() {
+        let (db, project_id, event_id) = event_delete_fixture();
+        let mut expected = event_delete_expected_from_snapshot(&db, &event_id);
+        assert_eq!(expected.participants.len(), 2);
+        assert_eq!(expected.scene_links.len(), 2);
+        assert_eq!(expected.effect_event_ids.len(), 2);
+        assert_eq!(expected.cause_event_ids.len(), 2);
+        expected.participants.reverse();
+        expected.scene_links.reverse();
+        expected.effect_event_ids.reverse();
+        expected.cause_event_ids.reverse();
+
+        agent_event_delete_impl(
+            &db,
+            AgentEventIdPayload {
+                project_id,
+                session_id: "delete-expected-test".to_string(),
+                surface: None,
+                event_id: event_id.clone(),
+                base_version: event_version(&db, &event_id),
+                expected: Some(expected),
+            },
+        )
+        .expect("matching expected state deletes event");
+        assert_eq!(event_count(&db, &event_id), 0);
+    }
+
+    #[test]
+    fn event_delete_expected_mismatches_reject_without_mutation() {
+        assert_event_delete_mismatch("participants", |db, project_id, event_id, expected| {
+            let mut participants = expected.participants.clone();
+            participants.push(AgentEventDeleteParticipantExpected {
+                codex_entry_id: insert_codex(db, project_id, "Added participant"),
+                role: None,
+            });
+            replace_event_delete_fixture_participants(db, project_id, event_id, participants);
+        });
+        assert_event_delete_mismatch("participants", |db, project_id, event_id, expected| {
+            let mut participants = expected.participants.clone();
+            participants.remove(0);
+            replace_event_delete_fixture_participants(db, project_id, event_id, participants);
+        });
+        assert_event_delete_mismatch("participants", |db, project_id, event_id, expected| {
+            let mut participants = expected.participants.clone();
+            participants[0].role = Some("changed role".to_string());
+            replace_event_delete_fixture_participants(db, project_id, event_id, participants);
+        });
+
+        assert_event_delete_mismatch("scene links", |db, project_id, event_id, _| {
+            let scene_id = insert_scene(db, project_id);
+            agent_scene_event_mutate_impl(db, scene_payload(project_id, &scene_id, event_id), true)
+                .expect("add scene link");
+        });
+        assert_event_delete_mismatch("scene links", |db, project_id, event_id, expected| {
+            let scene_id = &expected.scene_links[0].scene_id;
+            agent_scene_event_mutate_impl(db, scene_payload(project_id, scene_id, event_id), false)
+                .expect("remove scene link");
+        });
+        assert_event_delete_mismatch("scene links", |db, project_id, event_id, expected| {
+            let scene_id = &expected.scene_links[0].scene_id;
+            agent_scene_event_mutate_impl(db, scene_payload(project_id, scene_id, event_id), false)
+                .expect("remove scene link before reattach");
+            agent_scene_event_mutate_impl(db, scene_payload(project_id, scene_id, event_id), true)
+                .expect("reattach scene link");
+        });
+
+        assert_event_delete_mismatch("relations", |db, project_id, event_id, _| {
+            let (effect_id, _) = create_event(db, project_id, "Added effect", vec![], vec![]);
+            agent_event_relation_mutate_impl(
+                db,
+                relation_payload(project_id, event_id, &effect_id),
+                true,
+            )
+            .expect("add effect relation");
+        });
+        assert_event_delete_mismatch("relations", |db, project_id, event_id, expected| {
+            let effect_id = &expected.effect_event_ids[0];
+            agent_event_relation_mutate_impl(
+                db,
+                relation_payload(project_id, event_id, effect_id),
+                false,
+            )
+            .expect("remove effect relation");
+        });
+        assert_event_delete_mismatch("relations", |db, project_id, event_id, _| {
+            let (cause_id, _) = create_event(db, project_id, "Added cause", vec![], vec![]);
+            agent_event_relation_mutate_impl(
+                db,
+                relation_payload(project_id, &cause_id, event_id),
+                true,
+            )
+            .expect("add cause relation");
+        });
+        assert_event_delete_mismatch("relations", |db, project_id, event_id, expected| {
+            let cause_id = &expected.cause_event_ids[0];
+            agent_event_relation_mutate_impl(
+                db,
+                relation_payload(project_id, cause_id, event_id),
+                false,
+            )
+            .expect("remove cause relation");
+        });
+    }
+
+    #[test]
+    fn event_delete_expected_rejects_child_cascade_after_codex_delete_without_event_version_change()
+    {
+        let (db, project_id, event_id) = event_delete_fixture();
+        let expected = event_delete_expected_from_snapshot(&db, &event_id);
+        let codex_id = expected.participants[0].codex_entry_id.clone();
+        let event_version_before = event_version(&db, &event_id);
+        agent_codex_delete_impl(
+            &db,
+            AgentCodexDeletePayload {
+                project_id: project_id.clone(),
+                session_id: "delete-expected-test".to_string(),
+                surface: None,
+                entry_id: codex_id.clone(),
+                base_version: 1,
+            },
+        )
+        .expect("delete participant Codex entry through its writer");
+        assert_eq!(event_version(&db, &event_id), event_version_before);
+        assert!(!participant_has(&db, &event_id, &codex_id));
+
+        let before_snapshot = db
+            .with_conn(|conn| collect_event_snapshot(conn, &event_id))
+            .expect("snapshot after Codex cascade");
+        let before_counts = event_delete_side_effect_counts(&db);
+        let error = agent_event_delete_impl(
+            &db,
+            AgentEventIdPayload {
+                project_id,
+                session_id: "delete-expected-test".to_string(),
+                surface: None,
+                event_id: event_id.clone(),
+                base_version: event_version_before,
+                expected: Some(expected),
+            },
+        )
+        .expect_err("stale participant snapshot rejects delete");
+        assert_eq!(error.to_string(), "event version conflict: participants");
+        assert_eq!(
+            db.with_conn(|conn| collect_event_snapshot(conn, &event_id))
+                .expect("snapshot after rejected delete"),
+            before_snapshot
+        );
+        assert_eq!(event_delete_side_effect_counts(&db), before_counts);
+    }
+
+    #[test]
+    fn event_delete_expected_is_optional_and_participates_in_idempotency() {
+        let no_expected = AgentEventIdPayload {
+            project_id: "project".to_string(),
+            session_id: "session".to_string(),
+            surface: None,
+            event_id: "event".to_string(),
+            base_version: 7,
+            expected: None,
+        };
+        let serialized = serde_json::to_value(&no_expected).expect("serialize delete payload");
+        assert!(serialized.get("expected").is_none());
+        let legacy_hash = idempotency_hash(
+            "agent_event_delete",
+            &json!({
+                "projectId": "project",
+                "sessionId": "",
+                "surface": null,
+                "eventId": "event",
+                "baseVersion": 7,
+            }),
+        )
+        .expect("legacy request hash");
+        assert_eq!(
+            event_delete_request_hash(&no_expected).unwrap(),
+            legacy_hash
+        );
+
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let (event_id, _) = create_event(&db, &project_id, "Idempotent delete", vec![], vec![]);
+        let expected = event_delete_expected_from_snapshot(&db, &event_id);
+        let payload = AgentEventIdPayload {
+            project_id,
+            session_id: "delete-expected-test".to_string(),
+            surface: None,
+            event_id,
+            base_version: 1,
+            expected: Some(expected.clone()),
+        };
+        let request_id = "event-delete-expected-replay";
+        let first = agent_event_delete_with_request_impl(&db, payload.clone(), Some(request_id))
+            .expect("first expected delete");
+        assert_eq!(
+            agent_event_delete_with_request_impl(&db, payload.clone(), Some(request_id))
+                .expect("same expected delete replays"),
+            first
+        );
+        let mut changed_payload = payload;
+        changed_payload
+            .expected
+            .as_mut()
+            .unwrap()
+            .effect_event_ids
+            .push("changed-only-in-expected".to_string());
+        let error = agent_event_delete_with_request_impl(&db, changed_payload, Some(request_id))
+            .expect_err("changed expected state conflicts with idempotency receipt");
+        assert!(
+            error
+                .to_string()
+                .contains("AGENT_EVENT_DELETE_IDEMPOTENCY_CONFLICT"),
+            "{error:#}"
+        );
     }
 
     #[test]
@@ -18052,6 +18680,7 @@ mod tests {
                 surface: None,
                 event_id: main_id.clone(),
                 base_version: event_version(&db, &main_id),
+                expected: None,
             },
         )
         .unwrap();
@@ -18118,6 +18747,7 @@ mod tests {
                 surface: None,
                 event_id: event_id.clone(),
                 base_version: 1,
+                expected: None,
             },
         )
         .expect("delete event");
@@ -18174,6 +18804,7 @@ mod tests {
                 surface: None,
                 event_id: event_id.clone(),
                 base_version: 2,
+                expected: None,
             },
         )
         .expect("delete event");
@@ -18212,6 +18843,7 @@ mod tests {
                 surface: None,
                 event_id: event_id.clone(),
                 base_version: 1,
+                expected: None,
             },
         )
         .expect("delete event");
@@ -18257,6 +18889,7 @@ mod tests {
                 surface: None,
                 event_id: event_id.clone(),
                 base_version: 1,
+                expected: None,
             },
         )
         .expect_err("stale delete");
