@@ -216,6 +216,7 @@ fn ai_and_mcp_cannot_delete_a_human_approved_import() -> anyhow::Result<()> {
         event_id: "event-one".into(),
         base_version: version,
         surface,
+        expected: None,
     };
     let context = serde_json::from_value(json!({
         "requestId":"agent-delete","eventUid":"agent-delete-event","origin":"ai-apply",
@@ -526,6 +527,7 @@ fn screen_delete_in_project(
                 surface: Some("manual".into()),
                 event_id: ids[0].into(),
                 base_version: 1,
+                expected: None,
             },
             context,
         )

@@ -1028,6 +1028,7 @@ pub async fn delete_event(
             surface: Some("mcp".to_string()),
             event_id,
             base_version: params.base_version,
+            expected: None,
         },
         Some(request_id),
     )
