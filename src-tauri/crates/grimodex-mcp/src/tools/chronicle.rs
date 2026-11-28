@@ -730,7 +730,7 @@ pub struct CreateEventParams {
     #[serde(default)]
     #[schemars(skip)]
     pub secret: Option<bool>,
-    /// Optional scene id where readers learn of this event; chronicle read tools mark it so earlier scenes aren't written as if readers knew. It does not hide the event. Omit or pass empty for none.
+    /// Optional scene ID to save as the event's disclosure scene. Omit or pass an empty string to leave it unset.
     pub reveal_scene_id: Option<String>,
     /// Participant codex ids to attach (optional).
     pub participant_codex_ids: Option<Vec<String>>,
@@ -871,7 +871,7 @@ pub struct UpdateEventParams {
     #[serde(default)]
     #[schemars(skip)]
     pub secret: Option<bool>,
-    /// Optional scene id where readers learn of this event; chronicle read tools mark it so earlier scenes aren't written as if readers knew. It does not hide the event. Omit to leave unchanged; pass an empty string to clear.
+    /// Optional scene ID to save as the event's disclosure scene. Omit to leave unchanged or pass an empty string to clear.
     pub reveal_scene_id: Option<String>,
 }
 
@@ -979,6 +979,7 @@ pub async fn update_event(
             human_approval: None,
         },
         Some(request_id),
+        server.event_write_exemption(),
     )
     .map_err(|error| {
         use grimodex_core::chronicle_time::ChronicleDateRangeError;
@@ -1279,14 +1280,20 @@ mod tests {
     use crate::db::tests::make_simple_db;
     use rusqlite::params;
 
+    const FULL_POLICY: &str = r#"{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}"#;
+
     /// Writable (or readonly) server over the shared fixture with projects
     /// p1 (active) and p2 (the XPROJ "other" project) use an explicit full
     /// policy; licensing is off in tests.
     fn make_server(readonly: bool) -> GrimodexServer {
+        make_server_with_scope(readonly, false)
+    }
+
+    fn make_server_with_scope(readonly: bool, all_projects: bool) -> GrimodexServer {
         let conn = make_simple_db();
         conn.execute(
             "INSERT INTO projects (id, title, ai_policy) VALUES ('p1', 'Novel', ?1)",
-            [r#"{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}"#],
+            [FULL_POLICY],
         )
         .unwrap();
         conn.execute(
@@ -1300,7 +1307,7 @@ mod tests {
         GrimodexServer::new(
             conn,
             "p1".to_string(),
-            false,
+            all_projects,
             readonly,
             "sess-mcp".to_string(),
             policy,
@@ -2687,6 +2694,280 @@ mod tests {
             assert_eq!(snapshot["eventData"]["detail"], "rich-detail");
             assert_eq!(snapshot["eventData"]["laneGroup"], "lane-a");
         }
+    }
+
+    #[tokio::test]
+    async fn update_event_pinned_preserves_author_ownership_and_audits_only_overrides() {
+        use grimodex_db::agent_event_write_probe::{
+            agent_event_write_probe, AgentEventWriteProbeResult,
+        };
+        use serde_json::{json, Value};
+
+        let server = GrimodexServer::new(
+            rusqlite::Connection::open_in_memory().unwrap(),
+            "p1".into(),
+            false,
+            false,
+            "session".into(),
+            grimodex_core::policy::parse_policy_json(FULL_POLICY).toggles,
+        );
+        server.conn.migrate().unwrap();
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO projects (id, ai_policy) VALUES ('p1', ?1)",
+                [FULL_POLICY],
+            )
+            .unwrap();
+        seed_scene(&server, "p1", "reveal");
+        seed_event(&server, "p1", "author", "Before", "a0");
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE events SET start_time = 5, start_granularity = 'day', secret = 1
+              WHERE id = 'author';
+             DELETE FROM narrative_field_authority WHERE entity_id = 'author'
+               AND field_path IN ('/title', '/revealSceneId');",
+            )
+            .unwrap();
+
+        for (input, path, version) in [
+            (
+                json!({
+                    "request_id": "set-reveal", "event_id": "author", "base_version": 0,
+                    "reveal_scene_id": "reveal",
+                }),
+                "/revealSceneId",
+                1,
+            ),
+            (
+                json!({
+                    "request_id": "author-update", "event_id": "author", "base_version": 1,
+                    "title": "After", "note": "AI note", "secret": false,
+                }),
+                "/title",
+                2,
+            ),
+        ] {
+            let updated = update_event(&server, serde_json::from_value(input).unwrap())
+                .await
+                .unwrap();
+            let result = result_json(&updated);
+            assert_eq!(result["version"], version);
+            let audit: String = server
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT payload FROM change_events WHERE event_uid = ?1",
+                    [result["changeEventUid"].as_str().unwrap()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let audit: Value = serde_json::from_str(&audit).unwrap();
+            assert_eq!(audit["humanFieldOverride"], "mcp-no-approval");
+            assert_eq!(audit["paths"], json!([path]));
+        }
+        {
+            let conn = server.conn.lock().unwrap();
+            let state: (String, String, i64) = conn
+                .query_row(
+                    "SELECT title, reveal_scene_id, secret FROM events WHERE id = 'author'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(state, ("After".to_owned(), "reveal".to_owned(), 1));
+            for (path, expected) in [
+                ("/title", "human"),
+                ("/revealSceneId", "human"),
+                ("/note", "ai"),
+            ] {
+                let owner: String = conn
+                    .query_row(
+                        "SELECT owner_kind FROM narrative_field_authority
+                      WHERE project_id = 'p1' AND entity_kind = 'event'
+                        AND entity_id = 'author' AND field_path = ?1",
+                        [path],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(owner, expected, "{path}");
+            }
+        }
+
+        assert!(matches!(
+            agent_event_write_probe(
+                &server.conn,
+                json!({
+                    "projectId": "p1", "eventId": "author", "tool": "update_event",
+                    "payload": {"title": "In-app edit"},
+                })
+            ),
+            AgentEventWriteProbeResult::NeedsApproval { .. }
+        ));
+        update_event(
+            &server,
+            serde_json::from_value(json!({
+                "request_id": "clear-reveal", "event_id": "author", "base_version": 2,
+                "reveal_scene_id": "",
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            scalar(
+                &server,
+                "SELECT reveal_scene_id IS NULL FROM events WHERE id = ?1",
+                "author"
+            ),
+            1
+        );
+        let before = event_write_counts(&server);
+        let error = delete_event(
+            &server,
+            EventIdParams {
+                request_id: "delete-author".into(),
+                event_id: "author".into(),
+                base_version: 3,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.message, "internal error");
+        assert_eq!(event_write_counts(&server), before);
+    }
+
+    #[tokio::test]
+    async fn update_event_all_projects_never_gets_override_even_after_select() {
+        use serde_json::json;
+
+        let server = make_server_with_scope(false, true);
+        seed_event(&server, "p1", "author-1", "One", "a0");
+        seed_event(&server, "p2", "author-2", "Two", "a0");
+        server.conn.lock().unwrap().execute_batch(
+            "UPDATE projects SET ai_policy = (SELECT ai_policy FROM projects WHERE id = 'p1')
+              WHERE id = 'p2';
+             UPDATE events SET start_time = 5, start_granularity = 'day';
+             UPDATE narrative_field_authority SET owner_kind = 'human' WHERE field_path = '/title';",
+        ).unwrap();
+        let before = event_write_counts(&server);
+
+        for (project, event) in [("p1", "author-1"), ("p2", "author-2")] {
+            if project == "p2" {
+                crate::tools::project::select_project(
+                    &server,
+                    crate::tools::project::SelectProjectParams {
+                        project_id: project.into(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(server.project_id(), project);
+            assert!(server.event_write_exemption().is_none());
+            let error = update_event(
+                &server,
+                serde_json::from_value(json!({
+                    "request_id": format!("update-{event}"), "event_id": event,
+                    "base_version": 0, "title": "Denied",
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.message, "internal error");
+            let error = delete_event(
+                &server,
+                EventIdParams {
+                    request_id: format!("delete-{event}"),
+                    event_id: event.into(),
+                    base_version: 0,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.message, "internal error");
+            assert_eq!(
+                scalar(&server, "SELECT version FROM events WHERE id = ?1", event),
+                0
+            );
+        }
+        assert_eq!(event_write_counts(&server), before);
+    }
+
+    #[tokio::test]
+    async fn update_event_pinned_override_is_project_bound_and_respects_locks() {
+        use grimodex_db::agent_writes::agent_event_update_with_request_impl;
+        use serde_json::json;
+
+        assert!(make_server(true).event_write_exemption().is_none());
+        let server = make_server(false);
+        seed_event(&server, "p1", "locked", "Locked", "a0");
+        seed_event(&server, "p2", "foreign", "Foreign", "a0");
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE events SET start_time = 5, start_granularity = 'day';
+             UPDATE narrative_field_authority SET owner_kind = 'human',
+                explicit_lock = (entity_id = 'locked') WHERE field_path = '/title';",
+            )
+            .unwrap();
+        let before = event_write_counts(&server);
+        let params = |event| {
+            serde_json::from_value(json!({
+                "request_id": "denied", "event_id": event, "base_version": 0, "title": "Denied",
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            update_event(&server, params("locked"))
+                .await
+                .unwrap_err()
+                .message,
+            "internal error"
+        );
+        for event in ["foreign", "missing"] {
+            assert_eq!(
+                update_event(&server, params(event))
+                    .await
+                    .unwrap_err()
+                    .message,
+                "event not found"
+            );
+        }
+        let error = agent_event_update_with_request_impl(
+            &server.conn,
+            serde_json::from_value(json!({
+                "projectId": "p2", "sessionId": "session", "surface": "mcp",
+                "eventId": "foreign", "baseVersion": 0, "title": "Denied",
+            }))
+            .unwrap(),
+            Some("mismatched-override"),
+            server.event_write_exemption(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("exemption binding mismatch"));
+        let error = agent_event_update_with_request_impl(
+            &server.conn,
+            serde_json::from_value(json!({
+                "projectId": "p1", "sessionId": "session", "surface": "mcp",
+                "eventId": "foreign", "baseVersion": 0, "title": "Denied",
+            }))
+            .unwrap(),
+            Some("foreign-event"),
+            server.event_write_exemption(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("not found in project"));
+        assert_eq!(event_write_counts(&server), before);
     }
 
     #[tokio::test]
