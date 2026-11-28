@@ -146,6 +146,8 @@ describe("createOwnerStickyMemory", () => {
 
     expect(at(databaseKey).map((row) => row.id)).toEqual(["on-file"]);
     expect(at(fileKey)).toEqual([]);
+    // 移した元の一覧も読み直す。
+    expect(h.reload).toHaveBeenCalledWith("p1", fileKey);
   });
 
   it("reads the latest stickies on every capture", async () => {

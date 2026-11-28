@@ -94,15 +94,18 @@ export function createOwnerStickyMemory(projectId: string) {
       { key: DocumentKey; stickies: EditorSticky[] }
     >();
     const target = (key: DocumentKey) => {
-      const next = remapKey(key);
-      const encoded = encodeDocumentKey(next);
-      const found = targets.get(encoded) ?? { key: next, stickies: [] };
+      const encoded = encodeDocumentKey(key);
+      const found = targets.get(encoded) ?? { key, stickies: [] };
       targets.set(encoded, found);
       return found;
     };
-    memory.keys.forEach(target);
+    // 元の key も読み直す（移した後に、古い一覧が残らないように）。
+    for (const key of memory.keys) {
+      target(key);
+      target(remapKey(key));
+    }
     for (const sticky of memory.stickies ?? []) {
-      target(sticky.documentKey).stickies.push(sticky);
+      target(remapKey(sticky.documentKey)).stickies.push(sticky);
     }
 
     for (const { key, stickies } of targets.values()) {
