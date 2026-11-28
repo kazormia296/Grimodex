@@ -3,6 +3,7 @@ import i18next from "i18next";
 import { invoke } from "@/lib/tauri";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { getCurrentProjectId } from "@/features/project/projectStore";
+import { createOwnerStickyMemory } from "@/features/editor/stickies/ownerStickyMemory";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useChronicleStore } from "@/features/chronicle/chronicleStore";
@@ -174,6 +175,12 @@ export async function uiMutateChronicleBulk(
   });
   const inFlight = inFlightBulkMutations.get(requestKey);
   if (inFlight) return inFlight;
+  const eventDeletes = stableOperations.filter(
+    (operation) => operation.kind === "eventDelete",
+  );
+  const ownerStickies = eventDeletes.length
+    ? createOwnerStickyMemory(authority.projectId)
+    : undefined;
   const pending = pendingBulkMutations.acquire(
     requestKey,
     signature,
@@ -189,6 +196,13 @@ export async function uiMutateChronicleBulk(
   const execution = (async (): Promise<ChronicleBulkMutationResult> => {
     let nativeMutationCommitted = false;
     try {
+      if (!useGlobalHistoryStore.getState().isReplaying) {
+        for (const operation of eventDeletes) {
+          await ownerStickies?.capture(operation.eventId, [
+            { kind: "chronicle-event", id: operation.eventId },
+          ]);
+        }
+      }
       const outcome = await runAuthoritativeMutation(authority, () =>
         invoke<ChronicleBulkMutationResult>("chronicle_bulk_mutate", {
           payload: pending.payload,
@@ -223,12 +237,24 @@ export async function uiMutateChronicleBulk(
           );
           let nativeReplayCommitted = false;
           try {
+            if (direction === "redo") {
+              for (const operation of eventDeletes) {
+                await ownerStickies?.capture(operation.eventId, [
+                  { kind: "chronicle-event", id: operation.eventId },
+                ]);
+              }
+            }
             await applyUndoJournal(
               result.undoJournalId,
               direction,
               replayRequest.payload.requestId,
             );
             nativeReplayCommitted = true;
+            if (direction === "undo") {
+              for (const operation of eventDeletes) {
+                await ownerStickies?.restore(operation.eventId);
+              }
+            }
             await refreshSceneProjections(
               stableOperations,
               authority.projectId,
