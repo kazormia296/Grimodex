@@ -2713,10 +2713,10 @@
     {
       "id": "identity-correction.application.extraction",
       "authorityRoute": "interpreter-projection",
-      "controls": ["proposal-revision","source-basis-occ","typed-writer","change-event","change-feed"],
+      "controls": ["proposal-revision","decision","prepared-commit","application-id","source-basis-occ","field-authority","typed-writer","change-event","change-feed"],
       "feedPolicy": "required",
       "coverageStatus": "verified",
-      "reason": "Applying correction rules to extraction proposals appends review revisions and records which rule revision grounded them. The feed rows carry the application ID and kind only.",
+      "reason": "Applying correction rules to extraction proposals appends review revisions and records which rule revision grounded them. The feed rows carry the application ID and kind only. Controls list the interpreter-projection route as the other staging operations do: this writer records no decision and writes nothing to canon; the human decision and the prepared commit stay with the later commit operations.",
       "implementation": {
         "module": "src-tauri/crates/grimodex-db/src/narrative_extraction/identity_correction_apply.rs",
         "symbol": "identity_correction_extraction_apply"
