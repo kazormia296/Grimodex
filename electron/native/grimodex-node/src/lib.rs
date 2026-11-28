@@ -15566,6 +15566,23 @@ impl Backend {
     }
 
     #[napi]
+    pub async fn agent_event_write_probe(&self, payload: serde_json::Value) -> Result<String> {
+        use grimodex_db::agent_event_write_probe::{
+            agent_event_write_probe, AgentEventWriteDenial, AgentEventWriteProbeResult,
+        };
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let result = with_db_state(&state.ws, |db| Ok(agent_event_write_probe(db, payload)))
+                .unwrap_or(AgentEventWriteProbeResult::Denied {
+                    reason: AgentEventWriteDenial::InvalidInput,
+                });
+            serde_json::to_string(&result).map_err(|error| AppError::Anyhow(error.into()))
+        })
+        .await
+    }
+
+    #[napi]
     pub async fn agent_event_delete(&self, payload: serde_json::Value) -> Result<String> {
         canonical_agent_write_cmd(
             Arc::clone(&self.state),

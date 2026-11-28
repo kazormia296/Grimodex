@@ -976,6 +976,7 @@ pub async fn update_event(
             kind: params.kind,
             secret: None,
             reveal_scene_id: params.reveal_scene_id,
+            human_approval: None,
         },
         Some(request_id),
     )
