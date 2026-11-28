@@ -862,6 +862,7 @@ pub(crate) fn agent_field_access(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_or_record_agent_field_authority_for_entity(
     conn: &rusqlite::Connection,
     project_id: &str,
