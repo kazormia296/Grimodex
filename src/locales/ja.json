@@ -3934,6 +3934,7 @@
   "editor": {
     "placeholder": "ここに書き始める…",
     "loadingContent": "読み込み中…",
+    "stickyRestoreFailed": "一部の付箋を元に戻せませんでした",
     "beat": {
       "label": "Beat",
       "collapse": "折りたたむ",

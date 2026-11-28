@@ -3943,6 +3943,7 @@
   "editor": {
     "placeholder": "Start writing here…",
     "loadingContent": "Loading…",
+    "stickyRestoreFailed": "Some sticky notes couldn't be restored",
     "beat": {
       "label": "Beat",
       "collapse": "Collapse",

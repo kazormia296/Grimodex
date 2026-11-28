@@ -24,6 +24,10 @@ import {
 import { notifyIfWorkspaceQuarantined } from "@/features/concurrency/notifyWorkspaceQuarantined";
 import { applyUndoJournal } from "@/features/agent-writes/undoJournal";
 import type { CanonicalWriteReceipt } from "@/features/native-writes/writeContext";
+import {
+  createOwnerStickyMemory,
+  snippetStickyKeys,
+} from "@/features/editor/stickies/ownerStickyMemory";
 import type {
   TimelapseDocumentRef,
   TimelapseOwnSaveCapture,
@@ -268,12 +272,17 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
         const captured = { ...created };
         const journalId = created.__writeReceipt.undoJournalId;
         if (journalId) {
+          const stickies = createOwnerStickyMemory(captured.projectId);
           useGlobalHistoryStore.getState().push({
             kind: "snippets",
             label: i18next.t("history.snippets.created"),
             operationId: journalId,
             entityId: captured.id,
             async undo() {
+              await stickies.capture(
+                captured.id,
+                snippetStickyKeys(captured.id),
+              );
               await applyUndoJournal(journalId, "undo");
               set((state) => ({
                 entries: state.entries.filter((e) => e.id !== captured.id),
@@ -285,6 +294,7 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
             },
             async redo() {
               await applyUndoJournal(journalId, "redo");
+              await stickies.restore(captured.id);
               const restored = await snippetApi.getSnippet(
                 captured.projectId,
                 captured.id,
@@ -418,6 +428,10 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
 
   remove: async (id) => {
     const before = get().entries.find((e) => e.id === id);
+    const stickies = createOwnerStickyMemory(getCurrentProjectId());
+    if (before && !useGlobalHistoryStore.getState().isReplaying) {
+      await stickies.capture(id, snippetStickyKeys(id));
+    }
     let deletionReceipt: CanonicalWriteReceipt | undefined;
     try {
       deletionReceipt = await snippetApi.deleteSnippet(
@@ -455,6 +469,7 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
       async undo() {
         cancelPendingTrash(trashTempId);
         await applyUndoJournal(journalId, "undo");
+        await stickies.restore(captured.id);
         const restored = await snippetApi.getSnippet(
           captured.projectId,
           captured.id,
@@ -470,6 +485,7 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
         }));
       },
       async redo() {
+        await stickies.capture(captured.id, snippetStickyKeys(captured.id));
         await applyUndoJournal(journalId, "redo");
         set((state) => ({
           entries: state.entries.filter((e) => e.id !== captured.id),

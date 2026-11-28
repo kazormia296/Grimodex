@@ -61,6 +61,8 @@ import {
   type CanonicalHistoryWriteLease,
   type CanonicalWriteReceipt,
 } from "@/features/native-writes/writeContext";
+import { createOwnerStickyMemory } from "@/features/editor/stickies/ownerStickyMemory";
+import { codexStickyKeys } from "./codexStickyKeys";
 
 export type CodexSortOrder =
   | "category"
@@ -495,11 +497,13 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         const receipt = entry.__writeReceipt;
         const undoWrite = codexHistoryWriteLease("undo", receipt);
         const redoWrite = codexHistoryWriteLease("redo", receipt);
+        const stickies = createOwnerStickyMemory(projectId);
         useGlobalHistoryStore.getState().push({
           kind: "codex",
           label: i18next.t("codex.history.created"),
           entityId: captured.id,
           async undo() {
+            await stickies.capture(captured.id, codexStickyKeys(captured.id));
             await deleteCodexEntry(captured.projectId, captured.id, {
               writeContext: undoWrite.acquire(),
               baseVersion: captured.version,
@@ -538,6 +542,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
                 writeContext: redoWrite.acquire(),
               },
             );
+            await stickies.restore(captured.id);
             redoWrite.committed();
             if (!isCurrentMutationAuthority(authority)) return;
             const { filterType } = get();
@@ -990,6 +995,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
 
   remove: async (id) => {
     const before = get().entries.find((e) => e.id === id);
+    const stickies = createOwnerStickyMemory(getCurrentProjectId());
+    if (before && !useGlobalHistoryStore.getState().isReplaying) {
+      await stickies.capture(id, codexStickyKeys(id));
+    }
     let deletionReceipt: CanonicalWriteReceipt | undefined;
     try {
       deletionReceipt = await deleteCodexEntry(getCurrentProjectId(), id);
@@ -1047,9 +1056,11 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           );
           redoBaseVersion = restored.version;
           undoWrite.committed();
+          await stickies.restore(captured.id);
           await get().loadEntries();
         },
         async redo() {
+          await stickies.capture(captured.id, codexStickyKeys(captured.id));
           await deleteCodexEntry(captured.projectId, captured.id, {
             baseVersion: redoBaseVersion,
             writeContext: redoWrite.acquire(),

@@ -12,7 +12,9 @@ import {
 import {
   loadEditorStickies,
   reloadEditorStickies,
+  reloadLoadedEditorStickies,
   resetEditorStickyStoreForTests,
+  settleEditorStickyMutations,
   useEditorStickyStore,
 } from "./editorStickyStore";
 
@@ -518,5 +520,50 @@ describe("editor sticky document store", () => {
     expect(
       useEditorStickyStore.getState().getForDocument("project-1", key),
     ).toEqual([]);
+  });
+
+  it("lets a delete of the owner wait for a save that is still running", async () => {
+    vi.mocked(listEditorStickies).mockResolvedValue([sticky]);
+    await loadEditorStickies("project-1", key);
+    const saving = deferred<EditorSticky>();
+    vi.mocked(updateEditorSticky).mockReturnValue(saving.promise);
+    const update = useEditorStickyStore
+      .getState()
+      .update(sticky.id, "project-1", key, { body: "saved" });
+
+    let settled = false;
+    const settle = settleEditorStickyMutations("project-1", key).then(() => {
+      settled = true;
+    });
+    // 別の document の保存は待たない。
+    await settleEditorStickyMutations("project-1", {
+      kind: "tree",
+      id: "scene-10",
+      storage: "database",
+    });
+    expect(settled).toBe(false);
+
+    saving.resolve({ ...sticky, body: "saved", version: 1 });
+    await settle;
+    await update;
+    expect(settled).toBe(true);
+  });
+
+  it("re-reads a loaded document so rows cached before a delete are replaced", async () => {
+    vi.mocked(listEditorStickies).mockResolvedValueOnce([sticky]);
+    await loadEditorStickies("project-1", key);
+    vi.mocked(listEditorStickies).mockResolvedValueOnce([]);
+
+    await reloadLoadedEditorStickies("project-1", key);
+
+    expect(
+      useEditorStickyStore.getState().getForDocument("project-1", key),
+    ).toEqual([]);
+  });
+
+  it("does not read a document that was never loaded", async () => {
+    await reloadLoadedEditorStickies("project-1", key);
+
+    expect(listEditorStickies).not.toHaveBeenCalled();
   });
 });

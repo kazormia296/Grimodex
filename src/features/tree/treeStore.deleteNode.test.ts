@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
+import {
+  toDatabaseTreeKey,
+  treeStickyKeys,
+} from "@/features/editor/stickies/ownerStickyMemory";
 import { useTreeStore } from "./treeStore";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import {
@@ -72,6 +76,22 @@ vi.mock("@/features/codex/phaseStore", () => ({
     getState: () => ({ recomputeSceneOrder: mockRecomputeSceneOrder }),
   },
 }));
+
+// 付箋の読み戻し自体は ownerStickyMemory.test.ts。ここでは呼ぶ順序だけを見る。
+const stickyMemory = vi.hoisted(() => ({
+  capture: vi.fn(async (_id: string, _keys: unknown) => undefined),
+  restore: vi.fn(async (_id: string, _remap?: unknown) => undefined),
+}));
+vi.mock(
+  "@/features/editor/stickies/ownerStickyMemory",
+  async (importOriginal) => ({
+    ...(await importOriginal<object>()),
+    createOwnerStickyMemory: () => stickyMemory,
+  }),
+);
+
+const order = (mock: { mock: { invocationCallOrder: number[] } }) =>
+  mock.mock.invocationCallOrder.at(-1)!;
 
 const baseNode = {
   projectId: "proj-1",
@@ -525,5 +545,43 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     expect(vi.mocked(api.createNode).mock.calls[0]![0]).toMatchObject({
       content: '{"type":"doc","edited":"again"}',
     });
+  });
+
+  it("reads the stickies before each delete and restores them after the re-create", async () => {
+    useTreeStore.setState({ nodes: [noteNode] });
+    await useTreeStore.getState().deleteNode(noteNode.id);
+    expect(stickyMemory.capture).toHaveBeenLastCalledWith(
+      noteNode.id,
+      treeStickyKeys(noteNode.id),
+    );
+    expect(order(stickyMemory.capture)).toBeLessThan(
+      order(vi.mocked(api.deleteNode)),
+    );
+
+    const command = useGlobalHistoryStore.getState().past.at(-1)!;
+    await command.undo();
+    expect(stickyMemory.restore).toHaveBeenLastCalledWith(
+      noteNode.id,
+      undefined,
+    );
+    expect(order(stickyMemory.restore)).toBeGreaterThan(
+      order(vi.mocked(api.createNode)),
+    );
+
+    stickyMemory.capture.mockClear();
+    await command.redo();
+    expect(stickyMemory.capture).toHaveBeenCalledTimes(1);
+    expect(order(stickyMemory.capture)).toBeLessThan(
+      order(vi.mocked(api.deleteNode)),
+    );
+  });
+
+  it("moves the stickies to the database body when the file link is not restored", async () => {
+    vi.mocked(api.findNodeIdBySourceUri).mockResolvedValue("reconciled-node");
+    await deleteAndUndo([sceneNode]);
+    expect(stickyMemory.restore).toHaveBeenLastCalledWith(
+      sceneNode.id,
+      toDatabaseTreeKey,
+    );
   });
 });

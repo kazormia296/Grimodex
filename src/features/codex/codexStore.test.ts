@@ -78,6 +78,26 @@ vi.mock("./api", () => ({
   listCodexEntriesByMessageId: vi.fn(),
 }));
 
+// 付箋の読み戻し自体は ownerStickyMemory.test.ts。ここでは呼ぶ順序だけを見る。
+const stickyMemory = vi.hoisted(() => ({
+  capture: vi.fn(async (_id: string, _keys: unknown) => undefined),
+  restore: vi.fn(async (_id: string, _remap?: unknown) => undefined),
+}));
+vi.mock(
+  "@/features/editor/stickies/ownerStickyMemory",
+  async (importOriginal) => ({
+    ...(await importOriginal<object>()),
+    createOwnerStickyMemory: () => stickyMemory,
+  }),
+);
+vi.mock("./codexStickyKeys", () => ({
+  codexStickyKeys: vi.fn(async (id: string) => [
+    { kind: "codex", id, phaseId: null },
+  ]),
+}));
+const order = (mock: { mock: { invocationCallOrder: number[] } }) =>
+  mock.mock.invocationCallOrder.at(-1)!;
+
 vi.mock("./search", () => ({
   searchCodexEntries: vi.fn(),
 }));
@@ -1247,6 +1267,55 @@ describe("codexStore", () => {
       expect(mockDeleteCodexEntry).toHaveBeenCalledWith(
         "default-project",
         "codex-1",
+      );
+    });
+  });
+
+  describe("editor stickies across history", () => {
+    it("reads before a delete, restores after its undo, and re-reads before the redo", async () => {
+      useCodexStore.setState({ entries: [mockEntry] });
+      mockDeleteCodexEntry.mockResolvedValue(TEST_WRITE_RECEIPT);
+      mockCreateCodexEntry.mockResolvedValue(mockEntry);
+      mockListCodexEntries.mockResolvedValue([]);
+
+      await useCodexStore.getState().remove("codex-1");
+      expect(stickyMemory.capture).toHaveBeenCalledTimes(1);
+      expect(order(stickyMemory.capture)).toBeLessThan(
+        order(mockDeleteCodexEntry),
+      );
+
+      const command = useGlobalHistoryStore.getState().past.at(-1)!;
+      await command.undo();
+      expect(stickyMemory.restore).toHaveBeenCalledWith("codex-1");
+      expect(order(stickyMemory.restore)).toBeGreaterThan(
+        order(mockCreateCodexEntry),
+      );
+
+      stickyMemory.capture.mockClear();
+      await command.redo();
+      expect(order(stickyMemory.capture)).toBeLessThan(
+        order(mockDeleteCodexEntry),
+      );
+    });
+
+    it("reads before a create is undone and restores after the redo", async () => {
+      mockCreateCodexEntry.mockResolvedValue(mockEntry);
+      mockDeleteCodexEntry.mockResolvedValue(TEST_WRITE_RECEIPT);
+      await useCodexStore
+        .getState()
+        .create({ type: "character", name: "アリス" });
+      const command = useGlobalHistoryStore.getState().past.at(-1)!;
+      expect(stickyMemory.capture).not.toHaveBeenCalled();
+
+      await command.undo();
+      expect(order(stickyMemory.capture)).toBeLessThan(
+        order(mockDeleteCodexEntry),
+      );
+
+      await command.redo();
+      expect(stickyMemory.restore).toHaveBeenCalledWith(mockEntry.id);
+      expect(order(stickyMemory.restore)).toBeGreaterThan(
+        order(mockCreateCodexEntry),
       );
     });
   });
