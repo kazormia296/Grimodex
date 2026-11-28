@@ -50,6 +50,29 @@ AWA/1 の起案（確認 141・142）の後に、次が確定した。起案の�
 3. **版が上がらない変化の扱い。** 出し直しのときの「提案の後の変更」（問 29）を、A4 の指紋が覆う参加者・場面との結び付き・関係についてどう見つけるか。削除で `/relations` が変わる他の出来事を `target_basis` に載せるか。A2・A3 に合わせる PR で決める。
 4. 「AWA/1 を A2 の交換と A3 の記録に合わせる PR」は、年表の持ち分（統合の割り当て、2026-11-29）。着手は 1・2 の回答の後。A2 の交換や port の型を変える前に、統合に知らせる。
 
+## DR-AWA-4　2 本目の入り方：承認の免除は 4 本目まで閉じる（2026-11-29、技術判断）
+
+更新の承認には旗（O1・O2 は削除の旗）が無い。2 本目で Native が payload の承認の欄（`humanApproval`）を読むようになると、main が renderer の持ち込みを拒む（A8 (3)。4 本目）までは、画面の層が自分で承認の欄を付けて、作者の欄を書ける形になる。2 本目は Native の閉じた定数（`AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED = false`）を置き、閉じている間は `humanApproval` を持つ更新を拒む。試験だけが開いた形を呼ぶ。4 本目（main の承認と、持ち込みの拒み）で開ける。受入れ 2 のうち、2 本目が固定するのは Native の層だけ。
+
+## DR-AWA-5　値が変わる欄だけ・0 件の拒みを掛ける経路（2026-11-29、技術判断）
+
+更新の writer の本体は、画面の手の編集・元に戻す／やり直し・取り込み・MCP も通る。F9（値が変わる欄だけ、0 件は拒む）は、起案が名指す AI の経路（`interactive-agent-command` と surface=mcp）にだけ掛ける。`human-direct`・`history-replay`・`import-apply`・`restore-or-migration` は今のまま（同値でも成功し、版が上がり、journal と記録が今と同じ）。0 件の拒みは、同じ requestId の再送の判定の後に置く。MCP の今の例外（日付の補い）は残す。
+
+見える変化（4・5 本目の前から出る）：AI と MCP の、値が同じだけの更新は失敗になる（今は版が上がって成功する）。AI と MCP が、作者の欄を同じ値のまま添えて別の欄を直す更新は、通るようになる（今は拒まれる）。
+
+## DR-AWA-6　2 本目で触らない範囲（2026-11-29）
+
+- 削除の payload と削除の writer（M3 が問 43 の照合を足している。7 本目で扱い、M3 の照合の補助を使う）。
+- `electron/main/ipc.ts`・`electron/shared/ipcContract.ts`（4 本目）。probe の N-API は呼び手なしで、IPC の一覧に載せない。
+- MCP の免除（3 本目）、manifest、renderer、日英の文言。
+
+## DR-AWA-7　2 本目の実装で決めたこと（2026-11-29、技術判断）
+
+- 承認の記録（R1）は、変更記録の最後の段（`change_events` の authorityEvidence を文脈から作り直す段）に、Native の writer だけが文脈へ足す欄（`nativeHumanApproval`）で渡す。N-API の入口と renderer の文脈の型は変えない。renderer の文脈は型を通るので、この欄を持ち込めない。
+- 日付の補い（CED/1）の扱いは変えない。補いで入る日時の欄は、持ち主の検査と probe の承認の欄に含めず、system の持ち主で記録する。AI の経路で、値が変わらない呼び出しは補いも始めない。
+- 気づいたが、この PR では直さないこと：`agent_event_update` を `history-replay` の Undo で呼ぶと、変更記録の連続性の検査（`NARRATIVE_CHANGE_FEED_DISCONTINUITY`）で拒まれる（この PR の前から。renderer に呼び手は見当たらず、画面の元に戻すは undo journal の適用を使う）。
+
 ## 信頼境界
 
 この PR は文書と方針の JSON だけで、製品の挙動を変えない。承認の仕組みの実装（Native の probe、main の承認の状態、renderer のカード）は PR 2〜6、AI の削除を開ける旗（O1）は PR 7（SRD/1 の X の後）。
+2 本目（Native）は probe と更新の承認の検査・免除を足すが、承認は定数で閉じ、probe に呼び手は無い。変わる挙動は、AI と MCP の値が同じだけの更新が失敗になることと、作者の欄を同じ値で添えた更新が通ることだけである（DR-AWA-5）。
