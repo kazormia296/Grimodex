@@ -79,6 +79,10 @@ pub(crate) fn without_renderer_authority_context<T>(operation: impl FnOnce() -> 
     })
 }
 
+/// Native の writer が検証を通した承認だけを置く欄。renderer の文脈は型
+/// （`RendererCanonicalWriteContext`）を通るので、この欄を持ち込めない。
+pub(crate) const NATIVE_HUMAN_APPROVAL_KEY: &str = "nativeHumanApproval";
+
 fn authority_evidence(context: &Value) -> Value {
     let route = context
         .get("authorityRoute")
@@ -118,6 +122,9 @@ fn authority_evidence(context: &Value) -> Value {
     }
     if let Some(authority_session_id) = context.get("authoritySessionId") {
         evidence["authoritySessionId"] = authority_session_id.clone();
+    }
+    if let Some(approval) = context.get(NATIVE_HUMAN_APPROVAL_KEY) {
+        evidence["humanApproval"] = approval.clone();
     }
     evidence
 }

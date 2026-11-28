@@ -35,7 +35,7 @@ pub enum AgentEventWriteDenial {
     InvalidInput,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentEventWriteProbeField {
     pub event_id: String,
@@ -136,9 +136,6 @@ fn probe_in_snapshot(
         return Ok(NotFound);
     };
     let event = &snapshot["eventData"];
-    let access_for =
-        |id: &str, path: &str| agent_field_access(conn, project_id, "event", id, path, true);
-
     let mut changes = Vec::new();
     let mut related = Vec::new();
     let mut touched_fields = Vec::new();
@@ -188,35 +185,16 @@ fn probe_in_snapshot(
         }
     }
 
-    let mut approval_fields = Vec::new();
-    for field in &touched_fields {
-        match access_for(&field.event_id, &field.path)? {
-            AgentFieldAccess::Locked => return Ok(Denied { reason: Locked }),
-            AgentFieldAccess::Human => approval_fields.push(field.clone()),
-            AgentFieldAccess::Unprotected => {}
-        }
-    }
-
-    let mut author_event = approval_fields
-        .iter()
-        .any(|field| &field.event_id == event_id);
-    // F1 protects disclosure on author events even if this field is empty or AI-owned.
-    if let Some(reveal) = touched_fields
-        .iter()
-        .find(|field| field.path == "/revealSceneId")
-    {
-        if !author_event && matches!(request.tool, Tool::UpdateEvent) {
-            for path in EVENT_AUTHORITY_FIELDS {
-                if access_for(event_id, path)? != AgentFieldAccess::Unprotected {
-                    author_event = true;
-                    break;
-                }
-            }
-        }
-        if author_event && !approval_fields.contains(reveal) {
-            approval_fields.push(reveal.clone());
-        }
-    }
+    let Some((approval_fields, author_event)) = event_write_approval_fields(
+        conn,
+        project_id,
+        event_id,
+        &touched_fields,
+        matches!(request.tool, Tool::UpdateEvent),
+    )?
+    else {
+        return Ok(Denied { reason: Locked });
+    };
 
     if approval_fields.is_empty() {
         return Ok(Allow);
@@ -228,7 +206,7 @@ fn probe_in_snapshot(
     }
 
     let event_version = serde_json::from_value(event["version"].clone())?;
-    let event_fingerprint = grimodex_core::canonical_json_digest(&snapshot)?;
+    let event_fingerprint = event_snapshot_fingerprint(&snapshot)?;
     let target = json!({
         "eventId": event_id,
         "title": event["title"],
@@ -284,6 +262,52 @@ fn probe_in_snapshot(
         event_fingerprint,
         card,
     })
+}
+
+pub(crate) fn event_snapshot_fingerprint(snapshot: &Value) -> anyhow::Result<String> {
+    Ok(grimodex_core::canonical_json_digest(snapshot)?)
+}
+
+/// A locked field prevents approval of the entire write.
+pub(crate) fn event_write_approval_fields(
+    conn: &Connection,
+    project_id: &str,
+    event_id: &str,
+    touched_fields: &[AgentEventWriteProbeField],
+    is_update: bool,
+) -> anyhow::Result<Option<(Vec<AgentEventWriteProbeField>, bool)>> {
+    let access_for =
+        |id: &str, path: &str| agent_field_access(conn, project_id, "event", id, path, true);
+    let mut approval_fields = Vec::new();
+    for field in touched_fields {
+        match access_for(&field.event_id, &field.path)? {
+            AgentFieldAccess::Locked => return Ok(None),
+            AgentFieldAccess::Human => approval_fields.push(field.clone()),
+            AgentFieldAccess::Unprotected => {}
+        }
+    }
+
+    let mut author_event = approval_fields
+        .iter()
+        .any(|field| field.event_id == event_id);
+    // F1 protects disclosure on author events even if this field is empty or AI-owned.
+    if let Some(reveal) = touched_fields
+        .iter()
+        .find(|field| field.path == "/revealSceneId")
+    {
+        if !author_event && is_update {
+            for path in EVENT_AUTHORITY_FIELDS {
+                if access_for(event_id, path)? != AgentFieldAccess::Unprotected {
+                    author_event = true;
+                    break;
+                }
+            }
+        }
+        if author_event && !approval_fields.contains(reveal) {
+            approval_fields.push(reveal.clone());
+        }
+    }
+    Ok(Some((approval_fields, author_event)))
 }
 
 fn reveal_anchor(scenes: &[crate::chronicle_read::ChronicleScene], value: &Value) -> Value {

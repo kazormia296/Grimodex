@@ -17,6 +17,9 @@ use grimodex_core::chronicle_time::{
 // 実装本体は src-tauri/src/commands/agent_writes.rs から本クレートへ移動した
 // (Electron 移行 Phase 3 バッチ1 — napi Backend と Tauri コマンドで共用)。
 // grimodex-db は grimodex-core に依存済みなので tracked write / undo_journal を直接呼べる。
+use crate::agent_event_write_probe::{
+    event_snapshot_fingerprint, event_write_approval_fields, AgentEventWriteProbeField,
+};
 use crate::change_events::{append_change_events_in_tx, AppendChangeEvent};
 use crate::idempotency::{
     insert_idempotent_response, load_idempotent_response, IdempotencyRequest,
@@ -783,6 +786,7 @@ pub(crate) fn record_agent_field_authority_for_entity(
         paths,
         updated_at,
         AgentFieldAuthorityAction::Record,
+        None,
     )
 }
 
@@ -803,6 +807,7 @@ fn validate_agent_field_authority_for_entity_with_legacy_check(
         paths,
         updated_at,
         AgentFieldAuthorityAction::Validate { check_legacy_value },
+        None,
     )
 }
 
@@ -865,6 +870,7 @@ fn validate_or_record_agent_field_authority_for_entity(
     paths: &[String],
     updated_at: &str,
     action: AgentFieldAuthorityAction,
+    exemption: Option<&EventWriteExemption<'_>>,
 ) -> anyhow::Result<()> {
     let (check_legacy_value, record) = match action {
         AgentFieldAuthorityAction::Validate { check_legacy_value } => (check_legacy_value, false),
@@ -883,7 +889,14 @@ fn validate_or_record_agent_field_authority_for_entity(
             check_legacy_value,
         )?;
         anyhow::ensure!(
-            access == AgentFieldAccess::Unprotected,
+            access == AgentFieldAccess::Unprotected
+                || (access == AgentFieldAccess::Human
+                    && exemption.is_some_and(|value| value.covers(
+                        project_id,
+                        entity_kind,
+                        entity_id,
+                        path
+                    ))),
             "NEX_FIELD_AUTHORITY_DENIED: '{}' on {} '{}' is human-owned or locked",
             path,
             entity_kind,
@@ -898,14 +911,30 @@ fn validate_or_record_agent_field_authority_for_entity(
             "INSERT INTO narrative_field_authority
                 (project_id, entity_kind, entity_id, field_path, owner_kind,
                  explicit_lock, version, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 'ai', 0, 0, ?5)
+             VALUES (?1, ?2, ?3, ?4, ?6, 0, 0, ?5)
              ON CONFLICT(project_id, entity_kind, entity_id, field_path)
              DO UPDATE SET owner_kind = CASE
                     WHEN narrative_field_authority.owner_kind = 'human'
-                    THEN 'human' ELSE 'ai' END,
+                    THEN 'human' ELSE excluded.owner_kind END,
                  version = narrative_field_authority.version + 1,
                  updated_at = excluded.updated_at",
-            rusqlite::params![project_id, entity_kind, entity_id, path, updated_at],
+            rusqlite::params![
+                project_id,
+                entity_kind,
+                entity_id,
+                path,
+                updated_at,
+                if exemption.is_some_and(|value| value.covers(
+                    project_id,
+                    entity_kind,
+                    entity_id,
+                    path
+                )) {
+                    "human"
+                } else {
+                    "ai"
+                }
+            ],
         )?;
     }
     Ok(())
@@ -954,6 +983,7 @@ fn record_agent_field_authority(
     project_id: &str,
     event: &AppendChangeEvent,
     paths: &[String],
+    exemption: Option<&EventWriteExemption<'_>>,
 ) -> anyhow::Result<()> {
     let Some(entity_type) = event.entity_type.as_deref() else {
         anyhow::ensure!(
@@ -972,13 +1002,15 @@ fn record_agent_field_authority(
     let updated_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(event.timestamp)
         .unwrap_or_else(chrono::Utc::now)
         .to_rfc3339();
-    record_agent_field_authority_for_entity(
+    validate_or_record_agent_field_authority_for_entity(
         conn,
         project_id,
         authority_entity_kind(entity_type),
         entity_id,
         paths,
         &updated_at,
+        AgentFieldAuthorityAction::Record,
+        exemption,
     )
 }
 
@@ -1099,7 +1131,11 @@ fn append_agent_forward_change_result_in_tx(
     narrative_events: Option<Vec<NarrativeChangeEventInput>>,
     renderer_context: Option<&RendererCanonicalWriteContext>,
     author_paths: Option<&[String]>,
+    exemption: Option<&EventWriteExemption<'_>>,
 ) -> anyhow::Result<AppendCanonicalNarrativeChangeResult> {
+    let is_event_update = canonical_event.op_type == "event.update"
+        && canonical_event.entity_type.as_deref() == Some("event");
+    let exemption = exemption.filter(|_| is_event_update);
     let mut events = match narrative_events {
         Some(events) => events,
         None => {
@@ -1125,6 +1161,7 @@ fn append_agent_forward_change_result_in_tx(
                 project_id,
                 canonical_event,
                 &affected_authority_paths,
+                exemption,
             )?;
         }
         let mut annotated = canonical_event.clone();
@@ -1140,7 +1177,13 @@ fn append_agent_forward_change_result_in_tx(
         // preflight above protects human/locked fields and successful MCP
         // writes must establish AI ownership for their changed paths.
         let affected_authority_paths = affected_authority_paths();
-        record_agent_field_authority(conn, project_id, canonical_event, &affected_authority_paths)?;
+        record_agent_field_authority(
+            conn,
+            project_id,
+            canonical_event,
+            &affected_authority_paths,
+            None,
+        )?;
         if matches!(
             canonical_event.op_type.as_str(),
             "event.relation_add" | "event.relation_remove"
@@ -1230,6 +1273,7 @@ fn append_agent_forward_change_in_tx(
         canonical_event,
         narrative_events,
         renderer_context,
+        None,
         None,
     )?
     .narrative
@@ -3754,6 +3798,7 @@ fn agent_codex_update_internal(
                 Some(narrative_events),
                 renderer_context.as_ref(),
                 None,
+                None,
             )?;
             if append_body_snapshot {
                 crate::timelapse::append_timelapse_body_snapshots_in_tx(
@@ -6159,6 +6204,55 @@ pub struct AgentEventUpdatePayload {
     pub secret: Option<bool>,
     /// 読む順の開示アンカー（set-if-present・空文字は NULL=自動導出へ戻す）。
     pub reveal_scene_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_event_update_approval"
+    )]
+    pub human_approval: Option<AgentEventUpdateApproval>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentEventUpdateApproval {
+    pub approval_id: String,
+    pub operation: String,
+    pub project_id: String,
+    pub event_id: String,
+    pub approved_paths: Vec<AgentEventWriteProbeField>,
+    pub event_version: i64,
+    pub event_fingerprint: String,
+    pub tool_call_id: String,
+    /// Approval time from the main process, in Unix milliseconds.
+    pub approved_at: i64,
+}
+
+fn deserialize_event_update_approval<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<AgentEventUpdateApproval>, D::Error> {
+    AgentEventUpdateApproval::deserialize(deserializer).map(Some)
+}
+
+enum EventWriteExemption<'a> {
+    Approved(&'a AgentEventUpdateApproval),
+}
+
+impl EventWriteExemption<'_> {
+    fn applies_to(&self, operation: &str, entity_type: &str) -> bool {
+        let Self::Approved(approval) = self;
+        operation == approval.operation && entity_type == "event"
+    }
+
+    fn covers(&self, project_id: &str, entity_type: &str, entity_id: &str, path: &str) -> bool {
+        let Self::Approved(approval) = self;
+        self.applies_to("event.update", entity_type)
+            && approval.project_id == project_id
+            && approval.event_id == entity_id
+            && approval
+                .approved_paths
+                .iter()
+                .any(|field| field.path == path)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -8178,7 +8272,13 @@ pub fn agent_event_update_with_request_impl(
     payload: AgentEventUpdatePayload,
     request_id: Option<&str>,
 ) -> anyhow::Result<Value> {
-    agent_event_update_with_request_and_authority_impl(db, payload, request_id, None)
+    agent_event_update_with_request_and_authority_impl(
+        db,
+        payload,
+        request_id,
+        None,
+        AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED,
+    )
 }
 
 pub fn agent_event_update_with_authority_impl(
@@ -8192,6 +8292,7 @@ pub fn agent_event_update_with_authority_impl(
         payload,
         Some(&request_id),
         Some(context),
+        AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED,
     )
 }
 
@@ -8390,10 +8491,15 @@ fn derive_event_update_fields_with_snapshot(
                 })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    if repair.is_some() && stored.is_none() {
-        authority_paths.retain(|path| {
-            !crate::narrative_extraction::TEMPORAL_FIELD_PATHS.contains(&path.as_str())
-        });
+    if repair.is_some() {
+        let is_authority_path =
+            |path: &String| !crate::narrative_extraction::TEMPORAL_FIELD_PATHS.contains(&path.as_str());
+        changed_values = authority_paths
+            .iter()
+            .zip(changed_values)
+            .filter_map(|(path, value)| is_authority_path(path).then_some(value))
+            .collect();
+        authority_paths.retain(is_authority_path);
     }
 
     Ok(EventUpdateFields {
@@ -8523,10 +8629,28 @@ pub(crate) fn derive_changed_event_update_fields(
     let current = load_current_chronicle_range(conn, &payload.project_id, &payload.event_id)?
         .ok_or_else(|| anyhow::anyhow!("event update snapshot has no event row"))?;
     validate_event_update_references(conn, payload)?;
-    let (range, touches_date, _) = prepare_event_update_range(conn, payload, &current, false)?;
+    let (derived, _, _) = derive_interactive_event_update(conn, payload, &current, stored)?;
+    Ok(derived
+        .authority_paths
+        .into_iter()
+        .zip(derived.changed_values)
+        .collect())
+}
+
+fn derive_interactive_event_update<'a>(
+    conn: &rusqlite::Connection,
+    payload: &'a AgentEventUpdatePayload,
+    current: &'a CurrentChronicleRange,
+    stored: &Value,
+) -> anyhow::Result<(
+    EventUpdateFields,
+    ChronicleDateRange<'a>,
+    Option<crate::chronicle_date_migration::DateRepair>,
+)> {
+    let (range, touches_date, _) = prepare_event_update_range(conn, payload, current, false)?;
     let mut derived = derive_event_update_fields_with_snapshot(
         payload,
-        &current,
+        current,
         range,
         touches_date,
         None,
@@ -8538,23 +8662,20 @@ pub(crate) fn derive_changed_event_update_fields(
         && require_event_date(current.start_time, &current.start_granularity).is_err()
     {
         let (range, touches_date, repair) =
-            prepare_event_update_range(conn, payload, &current, true)?;
+            prepare_event_update_range(conn, payload, current, true)?;
         if repair.is_some() {
             derived = derive_event_update_fields_with_snapshot(
                 payload,
-                &current,
+                current,
                 range,
                 touches_date,
                 repair,
                 Some(stored),
             )?;
+            return Ok((derived, range, repair));
         }
     }
-    Ok(derived
-        .authority_paths
-        .into_iter()
-        .zip(derived.changed_values)
-        .collect())
+    Ok((derived, range, None))
 }
 
 fn validate_event_update_references(
@@ -8627,12 +8748,20 @@ fn validate_event_update_references(
     Ok(())
 }
 
+const AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED: bool = false;
+
 fn agent_event_update_with_request_and_authority_impl(
     db: &Database,
     payload: AgentEventUpdatePayload,
     request_id: Option<&str>,
     renderer_context: Option<RendererCanonicalWriteContext>,
+    approval_enabled: bool,
 ) -> anyhow::Result<Value> {
+    let approval = payload.human_approval.as_ref();
+    anyhow::ensure!(
+        approval_enabled || approval.is_none(),
+        "NEX_FIELD_AUTHORITY_DENIED: event update approval is closed"
+    );
     if payload.secret.is_some() {
         anyhow::bail!("secret is no longer supported: events cannot be hidden from the AI");
     }
@@ -8640,6 +8769,10 @@ fn agent_event_update_with_request_and_authority_impl(
         let request_id = request_id.ok_or_else(|| anyhow::anyhow!("requestId is required"))?;
         validate_renderer_chronicle_context(request_id, context)?;
     }
+    let is_interactive = renderer_context
+        .as_ref()
+        .is_some_and(|context| context.authority_route == "interactive-agent-command");
+    let is_mcp = renderer_context.is_none() && payload.surface.as_deref() == Some("mcp");
 
     let request_hash = request_id
         .map(|_| event_update_request_hash(&payload))
@@ -8666,6 +8799,23 @@ fn agent_event_update_with_request_and_authority_impl(
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> anyhow::Result<AgentWriteResult> {
+            if let Some(approval) = approval {
+                let tool_call_id = renderer_context
+                    .as_ref()
+                    .and_then(|context| context.provenance.as_ref())
+                    .and_then(|provenance| provenance.tool_call_id.as_deref());
+                anyhow::ensure!(
+                    is_interactive
+                        && matches!(payload.surface.as_deref(), None | Some("in-app-agent"))
+                        && !approval.approval_id.trim().is_empty()
+                        && !approval.tool_call_id.trim().is_empty()
+                        && tool_call_id == Some(approval.tool_call_id.as_str())
+                        && approval.operation == "event.update"
+                        && approval.project_id == payload.project_id
+                        && approval.event_id == payload.event_id,
+                    "NEX_FIELD_AUTHORITY_DENIED: event update approval binding mismatch"
+                );
+            }
             if let Some(request) = request.as_ref() {
                 if let Some(existing) = load_idempotent_response(conn, request)? {
                     return serde_json::from_value(existing).map_err(Into::into);
@@ -8679,6 +8829,10 @@ fn agent_event_update_with_request_and_authority_impl(
             )?;
             let current = load_current_chronicle_range(conn, &payload.project_id, &payload.event_id)?;
             let Some(current) = current else {
+                anyhow::ensure!(
+                    approval.is_none(),
+                    "NEX_FIELD_AUTHORITY_DENIED: event update approval target not found"
+                );
                 anyhow::bail!(
                     "event '{}' not found in project '{}'",
                     payload.event_id,
@@ -8687,6 +8841,10 @@ fn agent_event_update_with_request_and_authority_impl(
             };
             let base_version = payload.base_version;
             if current.version != base_version {
+                anyhow::ensure!(
+                    approval.is_none(),
+                    "NEX_APPROVAL_STALE: event update base version changed"
+                );
                 anyhow::bail!(
                     "event '{}' version conflict: expected {}, found {}",
                     payload.event_id,
@@ -8694,21 +8852,40 @@ fn agent_event_update_with_request_and_authority_impl(
                     current.version
                 );
             }
-            let (canonical, touches_chronicle_date, repair) = prepare_event_update_range(
-                conn,
-                &payload,
-                &current,
-                is_forward_chronicle_edit(renderer_context.as_ref()),
-            )?;
+            let before = collect_event_snapshot(conn, &payload.event_id)?;
+            if let Some(approval) = approval {
+                anyhow::ensure!(
+                    current.version == approval.event_version
+                        && event_snapshot_fingerprint(&before)? == approval.event_fingerprint,
+                    "NEX_APPROVAL_STALE: event update version or fingerprint changed"
+                );
+            }
+            let stored = &before["eventData"];
+            let (derived, canonical, repair) = if is_interactive {
+                validate_event_update_references(conn, &payload)?;
+                derive_interactive_event_update(conn, &payload, &current, stored)?
+            } else {
+                let (canonical, touches_date, repair) = prepare_event_update_range(
+                    conn,
+                    &payload,
+                    &current,
+                    is_forward_chronicle_edit(renderer_context.as_ref()),
+                )?;
+                validate_event_update_references(conn, &payload)?;
+                let derived = if is_mcp {
+                    derive_event_update_fields_with_snapshot(
+                        &payload, &current, canonical, touches_date, repair, Some(stored),
+                    )?
+                } else {
+                    derive_event_update_fields(&payload, &current, canonical, touches_date, repair)?
+                };
+                (derived, canonical, repair)
+            };
             let ChronicleDateRange {
                 start: canonical_start,
                 end: canonical_end,
             } = canonical;
             let result_version = base_version + 1;
-
-            validate_event_update_references(conn, &payload)?;
-
-            let before = collect_event_snapshot(conn, &payload.event_id)?.to_string();
 
             let EventUpdateFields {
                 sets,
@@ -8717,30 +8894,69 @@ fn agent_event_update_with_request_and_authority_impl(
                 fields,
                 authority_paths,
                 ..
-            } = derive_event_update_fields(
-                &payload,
-                &current,
-                canonical,
-                touches_chronicle_date,
-                repair,
-            )?;
-            if payload.surface.as_deref() == Some("mcp") && authority_paths.is_empty()
-                && !(repair.is_some() && (payload.precision.is_some() || payload.start_granularity.is_some()
-                    || payload.end_granularity.is_some() || payload.start_time.is_some() || payload.end_time.is_some()
-                    || payload.start_minute.is_some() || payload.end_minute.is_some())) {
-                anyhow::bail!("MCP event update must change at least one field");
+            } = derived;
+            if payload.surface.as_deref() == Some("mcp")
+                && authority_paths.is_empty()
+                && !(repair.is_some()
+                    && (payload.precision.is_some()
+                        || payload.start_granularity.is_some()
+                        || payload.end_granularity.is_some()
+                        || payload.start_time.is_some()
+                        || payload.end_time.is_some()
+                        || payload.start_minute.is_some()
+                        || payload.end_minute.is_some()))
+            {
+                anyhow::bail!("NEX_EVENT_UPDATE_NO_CHANGE: event update must change at least one field");
             }
-
-            preflight_agent_field_authority(
-                conn,
-                &payload.project_id,
-                "event",
-                &payload.event_id,
-                &authority_paths,
-                &now,
-                payload.surface.as_deref(),
-                renderer_context.as_ref(),
-            )?;
+            if is_interactive && fields.is_empty() {
+                anyhow::ensure!(
+                    approval.is_none(),
+                    "NEX_FIELD_AUTHORITY_DENIED: approved event update must touch a field"
+                );
+                anyhow::bail!("NEX_EVENT_UPDATE_NO_CHANGE: event update must change at least one field");
+            }
+            let exemption = if is_interactive {
+                let touched: Vec<_> = authority_paths
+                    .iter()
+                    .map(|path| AgentEventWriteProbeField {
+                        event_id: payload.event_id.clone(),
+                        path: path.clone(),
+                    })
+                    .collect();
+                let Some((required, _)) = event_write_approval_fields(
+                    conn, &payload.project_id, &payload.event_id, &touched, true,
+                )? else {
+                    anyhow::bail!("NEX_FIELD_AUTHORITY_DENIED: event update touches a locked field");
+                };
+                if let Some(approval) = approval {
+                    anyhow::ensure!(
+                        required.iter().all(|field| approval.approved_paths.contains(field))
+                            && approval.approved_paths.iter().all(|field| touched.contains(field)),
+                        "NEX_FIELD_AUTHORITY_DENIED: event update approval does not cover the required fields"
+                    );
+                    Some(EventWriteExemption::Approved(approval))
+                } else {
+                    anyhow::ensure!(
+                        required.is_empty(),
+                        "NEX_FIELD_AUTHORITY_DENIED: event update touches a human-owned field"
+                    );
+                    None
+                }
+            } else {
+                None
+            };
+            if is_interactive {
+                validate_or_record_agent_field_authority_for_entity(
+                    conn, &payload.project_id, "event", &payload.event_id, &authority_paths,
+                    &now, AgentFieldAuthorityAction::Validate { check_legacy_value: true },
+                    exemption.as_ref(),
+                )?;
+            } else {
+                preflight_agent_field_authority(
+                    conn, &payload.project_id, "event", &payload.event_id, &authority_paths,
+                    &now, payload.surface.as_deref(), renderer_context.as_ref(),
+                )?;
+            }
 
             let sql = format!(
                 "UPDATE events SET {} WHERE id = ?{param_idx} AND project_id = ?{} AND version = ?{}",
@@ -8778,7 +8994,7 @@ fn agent_event_update_with_request_and_authority_impl(
                     entity_kind: "event",
                     entity_id: &payload.event_id,
                     op_kind: "update",
-                    before_json: Some(&before),
+                    before_json: Some(&before.to_string()),
                     after_json: Some(&after),
                     base_version,
                     result_version,
@@ -8796,18 +9012,40 @@ fn agent_event_update_with_request_and_authority_impl(
                 payload: json!({ "fields": fields }).to_string(),
                 timestamp,
             };
-            append_agent_forward_change_result_in_tx(
-                conn,
-                &payload.project_id,
-                &payload.session_id,
-                payload.surface.as_deref(),
-                request_id,
-                &undo_id,
-                &canonical_event,
-                None,
-                renderer_context.as_ref(),
-                repair.map(|_| authority_paths.as_slice()),
-            )?;
+            let append_change = || {
+                append_agent_forward_change_result_in_tx(
+                    conn,
+                    &payload.project_id,
+                    &payload.session_id,
+                    payload.surface.as_deref(),
+                    request_id,
+                    &undo_id,
+                    &canonical_event,
+                    None,
+                    renderer_context.as_ref(),
+                    (is_interactive || is_mcp || repair.is_some())
+                        .then_some(authority_paths.as_slice()),
+                    exemption.as_ref(),
+                )
+            };
+            match (exemption.as_ref(), renderer_context.as_ref()) {
+                (Some(EventWriteExemption::Approved(approval)), Some(context)) => {
+                    // 検証を通った承認だけを、Native が文脈に足す。renderer の文脈は型を通すので、
+                    // この欄を持ち込めない。変更記録の最後の段が authorityEvidence に写す（R1）。
+                    let mut authority = serde_json::to_value(context)?;
+                    authority[crate::change_events::NATIVE_HUMAN_APPROVAL_KEY] = json!({
+                        "approvalId": approval.approval_id,
+                        "approvedPaths": approval.approved_paths,
+                        "approvedAt": approval.approved_at,
+                        "eventFingerprint": approval.event_fingerprint,
+                        "eventVersion": approval.event_version,
+                    });
+                    crate::change_events::with_renderer_authority_context(authority, append_change)?;
+                }
+                _ => {
+                    append_change()?;
+                }
+            }
 
             if let Some(repair) = repair {
                 repair.record_authority(conn, &payload.project_id, &payload.event_id, &now)?;
@@ -14833,6 +15071,7 @@ mod tests {
             kind: None,
             secret: None,
             reveal_scene_id: None,
+            human_approval: None,
         }
     }
 
@@ -15273,15 +15512,431 @@ mod tests {
         let error =
             agent_event_update_with_request_impl(&db, update, Some("mcp-empty-event-update"))
                 .expect_err("MCP empty event updates must not create an ownership claim");
-        assert!(error
-            .to_string()
-            .contains("MCP event update must change at least one field"));
+        assert!(error.to_string().contains("NEX_EVENT_UPDATE_NO_CHANGE"));
         assert_eq!(event_version(&db, &event_id), 1);
         assert_eq!(
             event_title(&db, &event_id).as_deref(),
             Some("Legacy MCP event")
         );
         assert_eq!(table_count(&db, "narrative_field_authority"), 0);
+    }
+
+    #[test]
+    fn event_update_without_approval_keeps_the_previous_request_hash() {
+        let payload: AgentEventUpdatePayload = serde_json::from_value(json!({
+            "projectId": "project", "sessionId": "sess", "surface": "mcp",
+            "eventId": "event", "baseVersion": 1, "title": "after",
+        }))
+        .unwrap();
+        assert_eq!(
+            event_update_request_hash(&payload).unwrap(),
+            "24d6ae98461547145cdc4f9f2371048508cec3c8734861ec28da3c101d62ff61"
+        );
+    }
+
+    fn event_update_state(db: &Database, event_id: &str) -> (Value, Vec<String>, [i64; 4]) {
+        let (event, authority) = db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT json_array(field_path, owner_kind, explicit_lock, version, updated_at)
+                       FROM narrative_field_authority
+                      WHERE entity_kind = 'event' AND entity_id = ?1 ORDER BY field_path",
+                )?;
+                let rows = stmt
+                    .query_map([event_id], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok((collect_event_snapshot(conn, event_id)?, rows))
+            })
+            .unwrap();
+        let counts = [
+            "undo_journal",
+            "change_events",
+            "narrative_change_transactions",
+            "idempotency_requests",
+        ]
+        .map(|table| table_count(db, table));
+        (event, authority, counts)
+    }
+
+    fn update_with_probe_approval(
+        db: &Database,
+        mut payload: AgentEventUpdatePayload,
+        tool_call_id: &str,
+    ) -> AgentEventUpdatePayload {
+        use crate::agent_event_write_probe::{agent_event_write_probe, AgentEventWriteProbeResult};
+
+        let mut effective = serde_json::to_value(&payload).unwrap();
+        effective
+            .as_object_mut()
+            .unwrap()
+            .retain(|_, value| !value.is_null());
+        let AgentEventWriteProbeResult::NeedsApproval {
+            approval_fields,
+            event_version,
+            event_fingerprint,
+            ..
+        } = agent_event_write_probe(
+            db,
+            json!({"projectId": payload.project_id, "eventId": payload.event_id,
+                   "tool": "update_event", "payload": effective}),
+        )
+        else {
+            panic!("expected an approval from the probe");
+        };
+        payload.human_approval = Some(AgentEventUpdateApproval {
+            approval_id: "approval".into(),
+            operation: "event.update".into(),
+            project_id: payload.project_id.clone(),
+            event_id: payload.event_id.clone(),
+            approved_paths: approval_fields,
+            event_version,
+            event_fingerprint,
+            tool_call_id: tool_call_id.into(),
+            approved_at: 1_700_000_000_000,
+        });
+        payload
+    }
+
+    #[test]
+    fn event_update_legacy_date_repair_is_system_owned_and_excluded_from_approval() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let event = "legacy";
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO events (id, project_id, title, start_granularity, precision, version)
+                 VALUES (?1, ?2, 'Before', 'none', 'exact', 1)",
+                rusqlite::params![event, project],
+            )?;
+            conn.execute(
+                "INSERT INTO narrative_field_authority
+                    (project_id, entity_kind, entity_id, field_path, owner_kind, updated_at)
+                 VALUES (?1, 'event', ?2, '/precision', 'human', 'fixture')",
+                rusqlite::params![project, event],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let mut payload = empty_update(&project, event);
+        payload.title = Some("After".into());
+        let payload = update_with_probe_approval(&db, payload, "repair-title:tool");
+        assert_eq!(
+            payload.human_approval.as_ref().unwrap().approved_paths,
+            vec![AgentEventWriteProbeField {
+                event_id: event.into(),
+                path: "/title".into(),
+            }]
+        );
+        agent_event_update_with_request_and_authority_impl(
+            &db,
+            payload,
+            Some("repair-title"),
+            Some(renderer_agent_context("repair-title", "repair-title:event")),
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(event_title(&db, event).as_deref(), Some("After"));
+        assert_eq!(event_start(&db, event), Some(0));
+        db.with_conn(|conn| {
+            for path in crate::narrative_extraction::TEMPORAL_FIELD_PATHS {
+                let owner: String = conn.query_row(
+                    "SELECT owner_kind FROM narrative_field_authority
+                      WHERE project_id = ?1 AND entity_kind = 'event' AND entity_id = ?2
+                        AND field_path = ?3",
+                    rusqlite::params![project, event, path],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(owner, "system", "{path}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn event_update_approval_records_human_ownership_and_audit_evidence() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let (event, _) = create_event(&db, &project, "Before", vec![], vec![]);
+        let scene = insert_scene(&db, &project);
+        let mut payload = empty_update(&project, &event);
+        payload.title = Some("After".into());
+        payload.reveal_scene_id = Some(scene.clone());
+        // The legacy title has no authority row and the reveal field has no old value.
+        let before = event_update_state(&db, &event);
+        assert!(before.1.is_empty());
+        let context = renderer_agent_context("approved", "approved:event");
+        assert!(
+            agent_event_update_with_authority_impl(&db, payload.clone(), context.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("NEX_FIELD_AUTHORITY_DENIED")
+        );
+        assert_eq!(event_update_state(&db, &event), before);
+
+        let payload = update_with_probe_approval(&db, payload, "approved:tool");
+        let wire = serde_json::to_value(payload).unwrap();
+        assert_eq!(wire["humanApproval"]["toolCallId"], "approved:tool");
+        let payload: AgentEventUpdatePayload = serde_json::from_value(wire).unwrap();
+        let approval = payload.human_approval.as_ref().unwrap();
+        let expected_evidence = json!({
+            "approvalId": "approval", "approvedPaths": approval.approved_paths,
+            "approvedAt": approval.approved_at, "eventFingerprint": approval.event_fingerprint,
+            "eventVersion": 1,
+        });
+        let result = agent_event_update_with_request_and_authority_impl(
+            &db,
+            payload,
+            Some("approved"),
+            Some(context),
+            true,
+        )
+        .unwrap();
+        assert_eq!(result["version"], 2);
+        assert_eq!(event_title(&db, &event).as_deref(), Some("After"));
+        assert_eq!(event_scalar_references(&db, &event).2, Some(scene));
+        db.with_conn(|conn| {
+            for path in ["/title", "/revealSceneId"] {
+                assert!(
+                    agent_field_access(conn, &project, "event", &event, path, false)?
+                        == AgentFieldAccess::Human
+                );
+            }
+            let audit: String = conn.query_row(
+                "SELECT payload FROM change_events WHERE event_uid = 'approved:event'",
+                [],
+                |row| row.get(0),
+            )?;
+            let audit: Value = serde_json::from_str(&audit)?;
+            assert_eq!(
+                audit["authorityEvidence"]["humanApproval"],
+                expected_evidence
+            );
+            // 承認の記録は、N-API の経路と同じ「文脈から作る authorityEvidence」に載る。
+            // その段は affectedAuthorityPaths を持たない（この変更の前からの形）。
+            assert_eq!(
+                audit["authorityEvidence"]["authorityRoute"],
+                json!("interactive-agent-command")
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        let mut clear = empty_update(&project, &event);
+        clear.base_version = 2;
+        clear.reveal_scene_id = Some(String::new());
+        let context = renderer_agent_context("clear", "clear:event");
+        let before = event_update_state(&db, &event);
+        assert!(
+            agent_event_update_with_authority_impl(&db, clear.clone(), context.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("NEX_FIELD_AUTHORITY_DENIED")
+        );
+        assert_eq!(event_update_state(&db, &event), before);
+        let clear = update_with_probe_approval(&db, clear, "clear:tool");
+        agent_event_update_with_request_and_authority_impl(
+            &db,
+            clear,
+            Some("clear"),
+            Some(context),
+            true,
+        )
+        .unwrap();
+        assert_eq!(event_scalar_references(&db, &event).2, None);
+    }
+
+    #[test]
+    fn event_update_rejects_invalid_approvals_without_writing() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let mut seed = empty_create(&project, "Before");
+        seed.note = Some("Author note".into());
+        let created = agent_event_create_impl(&db, seed).unwrap();
+        let event = created["entityId"].as_str().unwrap();
+        let mut original = empty_update(&project, event);
+        original.title = Some("After".into());
+        let original = update_with_probe_approval(&db, original, "approval-check:tool");
+        let context = renderer_agent_context("approval-check", "approval-check:event");
+        let before = event_update_state(&db, event);
+        let closed = agent_event_update_with_authority_impl(&db, original.clone(), context.clone())
+            .unwrap_err()
+            .to_string();
+        assert!(closed.contains("NEX_FIELD_AUTHORITY_DENIED") && closed.contains("closed"));
+        assert_eq!(event_update_state(&db, event), before);
+
+        for case in [
+            "base version",
+            "approval version",
+            "fingerprint",
+            "tool",
+            "project",
+            "event",
+            "operation",
+            "outside approval",
+            "approval field identity",
+            "no change",
+        ] {
+            let mut payload = original.clone();
+            let approval = payload.human_approval.as_mut().unwrap();
+            match case {
+                "base version" => payload.base_version += 1,
+                "approval version" => approval.event_version += 1,
+                "fingerprint" => approval.event_fingerprint = "other snapshot".into(),
+                "tool" => approval.tool_call_id = "other tool".into(),
+                "project" => approval.project_id = "other project".into(),
+                "event" => approval.event_id = "other event".into(),
+                "operation" => approval.operation = "event.delete".into(),
+                "outside approval" => payload.note = Some("Changed without approval".into()),
+                "approval field identity" => approval.approved_paths[0].event_id = "other".into(),
+                "no change" => payload.title = Some("Before".into()),
+                _ => unreachable!(),
+            }
+            let expected = match case {
+                "base version" | "approval version" | "fingerprint" => "NEX_APPROVAL_STALE",
+                _ => "NEX_FIELD_AUTHORITY_DENIED",
+            };
+            let error = agent_event_update_with_request_and_authority_impl(
+                &db,
+                payload,
+                Some("approval-check"),
+                Some(context.clone()),
+                true,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(expected), "{case}: {error}");
+            assert_eq!(event_update_state(&db, event), before, "{case}");
+        }
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO narrative_field_authority
+                    (project_id, entity_kind, entity_id, field_path, owner_kind, explicit_lock, updated_at)
+                 VALUES (?1, 'event', ?2, '/title', 'human', 1, 'locked-after-probe')",
+                rusqlite::params![project, event],
+            )?;
+            Ok(())
+        }).unwrap();
+        let before = event_update_state(&db, event);
+        let error = agent_event_update_with_request_and_authority_impl(
+            &db,
+            original,
+            Some("approval-check"),
+            Some(context),
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("NEX_FIELD_AUTHORITY_DENIED") && error.contains("locked"));
+        assert_eq!(event_update_state(&db, event), before);
+    }
+
+    #[test]
+    fn event_update_ai_and_mcp_skip_equal_fields_and_replay_before_no_change() {
+        for is_mcp in [false, true] {
+            let db = test_db();
+            let project = insert_project(&db);
+            let (event, _) = create_event(&db, &project, "Same title", vec![], vec![]);
+            let mut payload = empty_update(&project, &event);
+            payload.title = Some("Same title".into());
+            let write = |mut payload: AgentEventUpdatePayload, request_id: &str| {
+                if is_mcp {
+                    payload.surface = Some("mcp".into());
+                    agent_event_update_with_request_impl(&db, payload, Some(request_id))
+                } else {
+                    let context = renderer_agent_context(request_id, request_id);
+                    agent_event_update_with_authority_impl(&db, payload, context)
+                }
+            };
+            let before = event_update_state(&db, &event);
+            for patch in [empty_update(&project, &event), payload.clone()] {
+                let error = write(patch, "no-change").unwrap_err().to_string();
+                assert!(error.contains("NEX_EVENT_UPDATE_NO_CHANGE"), "{error}");
+                assert_eq!(event_update_state(&db, &event), before);
+            }
+            payload.note = Some("AI note".into());
+            let first = write(payload.clone(), "changed").unwrap();
+            let after = event_update_state(&db, &event);
+            assert_eq!(after.1.len(), 1);
+            let owner: Value = serde_json::from_str(&after.1[0]).unwrap();
+            assert_eq!(owner[0], "/note");
+            assert_eq!(owner[1], "ai");
+            assert_eq!(write(payload.clone(), "changed").unwrap(), first);
+            assert_eq!(event_update_state(&db, &event), after);
+            payload.base_version = 2;
+            let error = write(payload, "after").unwrap_err().to_string();
+            assert!(error.contains("NEX_EVENT_UPDATE_NO_CHANGE"), "{error}");
+            assert_eq!(event_update_state(&db, &event), after);
+        }
+    }
+
+    #[test]
+    fn event_update_non_agent_routes_keep_equal_value_writes() {
+        for (route, caller, origin) in [
+            ("human-direct", "human-ui", NarrativeChangeOrigin::Human),
+            // history-replay の Undo はこの writer では変更記録の連続性の検査で拒まれる
+            // （この変更の前から。画面の元に戻すは undo journal の適用を使う）。
+            (
+                "history-replay",
+                "history-controller",
+                NarrativeChangeOrigin::Redo,
+            ),
+            (
+                "import-apply",
+                "import-session",
+                NarrativeChangeOrigin::Import,
+            ),
+            (
+                "restore-or-migration",
+                "migration-runner",
+                NarrativeChangeOrigin::Migration,
+            ),
+        ] {
+            let db = test_db();
+            let project = insert_project(&db);
+            let (event, journal) = create_event(&db, &project, "Same title", vec![], vec![]);
+            let mut context = renderer_agent_context("same", "same:event");
+            (context.authority_route, context.caller, context.controls) =
+                renderer_authority_fields(route, caller);
+            context.origin = origin;
+            context.provenance = None;
+            if route == "history-replay" {
+                context.original_transaction_id = db
+                    .with_conn(|conn| transaction_id_for_undo_journal(conn, &project, &journal))
+                    .unwrap();
+                context.undo_journal_id = Some(journal);
+            }
+            let before = event_update_state(&db, &event);
+            let mut payload = empty_update(&project, &event);
+            payload.title = Some("Same title".into());
+            let result = agent_event_update_with_authority_impl(&db, payload, context)
+                .unwrap_or_else(|error| panic!("{route}: {error}"));
+            let after = event_update_state(&db, &event);
+            assert_eq!(result["version"], 2, "{route}");
+            assert_eq!(after.0["eventData"]["version"], 2, "{route}");
+            assert_eq!(after.0["eventData"]["title"], "Same title", "{route}");
+            assert_eq!(after.2, before.2.map(|count| count + 1), "{route}");
+            if route == "history-replay" {
+                db.with_conn(|conn| {
+                    let (cause_kind, before_version, after_version): (String, i64, i64) = conn
+                        .query_row(
+                            "SELECT t.cause_kind, e.before_version, e.after_version
+                               FROM narrative_change_events e
+                               JOIN narrative_change_transactions t ON t.id = e.transaction_id
+                              WHERE e.project_id = ?1 AND e.canonical_change_event_uid = 'same:event'",
+                            [&project],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )?;
+                    assert_eq!(
+                        (cause_kind.as_str(), before_version, after_version),
+                        (origin.as_str(), 1, 2)
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }
     }
 
     #[test]
@@ -17761,13 +18416,19 @@ mod tests {
             same_value.surface = Some(surface.to_string());
             same_value.base_version = 2;
             set_event_codex_patch(&mut same_value, field, Some(hidden.clone()));
-            let unchanged = agent_event_update_impl(&db, same_value)
-                .expect("same hidden reference is not a change");
-            assert_eq!(unchanged["version"], 3, "surface {surface}, field {field}");
+            let unchanged = agent_event_update_impl(&db, same_value);
+            let base_version = if surface == "mcp" {
+                let error = unchanged.expect_err("MCP must reject an unchanged hidden reference");
+                assert!(error.to_string().contains("NEX_EVENT_UPDATE_NO_CHANGE"));
+                2
+            } else {
+                assert_eq!(unchanged.unwrap()["version"], 3);
+                3
+            };
 
             let mut title_only = empty_update(&project_id, &event_id);
             title_only.surface = Some(surface.to_string());
-            title_only.base_version = 3;
+            title_only.base_version = base_version;
             title_only.title = Some("Title updated".to_string());
             agent_event_update_impl(&db, title_only)
                 .expect("title-only update leaves hidden reference untouched");
@@ -17775,7 +18436,7 @@ mod tests {
                 event_title(&db, &event_id).as_deref(),
                 Some("Title updated")
             );
-            assert_eq!(event_version(&db, &event_id), 4);
+            assert_eq!(event_version(&db, &event_id), base_version + 1);
             assert_eq!(
                 if field == "primaryCodexId" {
                     event_primary_codex(&db, &event_id)
