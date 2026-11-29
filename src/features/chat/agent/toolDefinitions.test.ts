@@ -127,6 +127,9 @@ describe("toolDefinitions", () => {
       "update_event",
       "update_foreshadow",
     ]);
+    expect(AGENT_TOOLS.map((tool) => tool.name)).not.toContain(
+      "identity_correction_extraction_apply",
+    );
   });
 
   it("snapshotAgentTools returns deep clone independent of source", () => {

@@ -102,6 +102,25 @@ test("the startup status publishes policy version 3 as closed / read-open / read
   }
 });
 
+test("typed identity correction surface resolution reads the Native-only rule table", async () => {
+  const rig = await restrictedRig("identity-correction-resolution");
+  try {
+    const result = JSON.parse(
+      await rig.backend.identityCorrectionResolveSurfaces("project-1", [
+        { surface: "Mika", sceneIds: [] },
+      ]),
+    );
+    assert.deepEqual(result, {
+      resolutions: [
+        { byScene: [{ sceneId: null, outcome: { kind: "none" } }] },
+      ],
+      unmatchedRuleCounts: { deletedEntry: 0, otherProjectEntry: 0 },
+    });
+  } finally {
+    await rig.close();
+  }
+});
+
 test("closed tables and DML on the ledger are rejected whatever the classification", async () => {
   const rig = await restrictedRig("closed");
   try {

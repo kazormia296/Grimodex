@@ -654,6 +654,23 @@ pub(crate) fn validate_envelope_source_tokens_with_control(
     envelope: &Value,
     control: &mut dyn GraphWorkControl,
 ) -> anyhow::Result<()> {
+    validate_envelope_source_tokens_with_memo(conn, project_id, run_id, envelope, control, None)
+}
+
+/// `codex-catalog` tokens already resolved in the current write transaction, by
+/// sourceKey. Resolving the catalog token reads every Codex row, so a writer
+/// appending many revisions reuses it. Only valid while that transaction writes
+/// no Codex data.
+pub(crate) type CatalogTokenMemo = std::collections::HashMap<String, String>;
+
+pub(crate) fn validate_envelope_source_tokens_with_memo(
+    conn: &mut Connection,
+    project_id: &str,
+    run_id: &str,
+    envelope: &Value,
+    control: &mut dyn GraphWorkControl,
+    mut catalog_tokens: Option<&mut CatalogTokenMemo>,
+) -> anyhow::Result<()> {
     if envelope_schema_version(envelope) == Some(2) {
         let source_basis = envelope
             .pointer("/effectiveMaterialBasis/sourceBasis")
@@ -716,20 +733,33 @@ pub(crate) fn validate_envelope_source_tokens_with_control(
             _ => kind,
         });
         let expected = required_string(object, "revisionToken")?;
-        let current = resolve_source_revision_with_control(
-            conn,
-            project_id,
-            run_id,
-            source_kind,
-            input_ref,
-            control,
-        )?;
+        let memo = catalog_tokens
+            .as_deref_mut()
+            .filter(|_| source_kind == "codex-catalog");
+        let current = match memo.as_deref().and_then(|memo| memo.get(input_ref)) {
+            Some(token) => token.clone(),
+            None => {
+                let token = resolve_source_revision_with_control(
+                    conn,
+                    project_id,
+                    run_id,
+                    source_kind,
+                    input_ref,
+                    control,
+                )?
+                .revision_token;
+                if let Some(memo) = memo {
+                    memo.insert(input_ref.to_owned(), token.clone());
+                }
+                token
+            }
+        };
         anyhow::ensure!(
-            current.revision_token == expected,
+            current == expected,
             "NEX_READ_SET_STALE: input '{}' expected '{}' but found '{}'",
             input_ref,
             expected,
-            current.revision_token
+            current
         );
     }
     Ok(())

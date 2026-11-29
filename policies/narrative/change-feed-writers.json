@@ -2711,6 +2711,34 @@
       "canonical": { "origin": "renderer", "opType": "rule.revise" }
     },
     {
+      "id": "identity-correction.application.extraction",
+      "authorityRoute": "interpreter-projection",
+      "controls": ["proposal-revision","decision","prepared-commit","application-id","source-basis-occ","field-authority","typed-writer","change-event","change-feed"],
+      "feedPolicy": "required",
+      "coverageStatus": "verified",
+      "reason": "Applying correction rules to extraction proposals appends review revisions and records which rule revision grounded them. The feed rows carry the application ID and kind only. Controls list the interpreter-projection route as the other staging operations do: this writer records no decision and writes nothing to canon; the human decision and the prepared commit stay with the later commit operations.",
+      "implementation": {
+        "module": "src-tauri/crates/grimodex-db/src/narrative_extraction/identity_correction_apply.rs",
+        "symbol": "identity_correction_extraction_apply"
+      },
+      "routes": [
+        {
+          "surface": "electron-ipc",
+          "name": "identity_correction_extraction_apply",
+          "module": "electron/shared/ipcContract.ts"
+        },
+        {
+          "surface": "napi",
+          "name": "identity_correction_extraction_apply",
+          "module": "electron/native/grimodex-node/src/lib.rs"
+        }
+      ],
+      "writerIds": ["identity-correction.application", "narrative.authority", "narrative.revision-envelope"],
+      "scope": "project",
+      "requiredIdentities": ["projectId", "requestId", "sessionId", "eventUid", "transactionId"],
+      "canonical": { "origin": "narrative", "opType": "identity-correction.application" }
+    },
+    {
       "id": "foreshadow.update.renderer",
       "authorityRoute": "human-direct",
       "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],

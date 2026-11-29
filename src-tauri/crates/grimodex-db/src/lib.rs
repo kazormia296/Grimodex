@@ -938,6 +938,7 @@ pub mod editor_stickies;
 mod execute;
 pub mod foreshadow;
 pub mod identity_correction;
+pub mod identity_correction_resolve;
 pub mod fs_replace;
 mod fts;
 mod idempotency;

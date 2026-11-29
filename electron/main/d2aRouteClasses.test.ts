@@ -97,7 +97,10 @@ const OWN_DATA_READ_BY_GROUP = {
     "foreshadow_get",
     "foreshadow_list_linked_codex",
   ],
-  identityCorrection: ["identity_correction_rules_list"],
+  identityCorrection: [
+    "identity_correction_rules_list",
+    "identity_correction_resolve_surfaces",
+  ],
   plot: ["plot_thread_list", "plot_thread_list_links"],
   lint: [
     "lint_ignore_list",
@@ -207,15 +210,23 @@ describe("own-data-read ledger (K3/2 区分の構成)", () => {
     expect(route(command), command).toBe("own-data-read");
   });
 
-  it("holds exactly the 45 confirmed commands, each a real NAPI command", () => {
+  it("classifies identity correction surface resolution as own-data-read", () => {
+    const command = "identity_correction_resolve_surfaces";
     const ledgers = d2aRouteLedgersForTest();
-    expect(OWN_DATA_READ_COMMANDS).toHaveLength(45);
-    expect(new Set(OWN_DATA_READ_COMMANDS).size).toBe(45);
+    expect(ledgers.ownDataRead, command).toContain(command);
+    expect(ledgers.internal, command).not.toContain(command);
+    expect(route(command), command).toBe("own-data-read");
+  });
+
+  it("holds exactly the 46 confirmed commands, each a real NAPI command", () => {
+    const ledgers = d2aRouteLedgersForTest();
+    expect(OWN_DATA_READ_COMMANDS).toHaveLength(46);
+    expect(new Set(OWN_DATA_READ_COMMANDS).size).toBe(46);
     expect([...ledgers.ownDataRead].sort()).toEqual(
       [...OWN_DATA_READ_COMMANDS].sort(),
     );
     expect(Object.values(OWN_DATA_READ_BY_GROUP).map((g) => g.length)).toEqual([
-      7, 3, 9, 1, 2, 3, 2, 6, 12,
+      7, 3, 9, 2, 2, 3, 2, 6, 12,
     ]);
     for (const command of OWN_DATA_READ_COMMANDS) {
       expect(Object.hasOwn(NAPI_COMMANDS, command), command).toBe(true);
@@ -353,6 +364,23 @@ describe("own-data-read ledger (K3/2 区分の構成)", () => {
     expect(ledgers.internal, command).toContain(command);
     expect(route(command), command).toBe("internal");
     expect(d2aRouteDecision("internal", restricted).allow, command).toBe(true);
+  });
+
+  it("classifies identity correction extraction application as internal", () => {
+    const command = "identity_correction_extraction_apply";
+    const ledgers = d2aRouteLedgersForTest();
+    expect(Object.hasOwn(NAPI_COMMANDS, command)).toBe(true);
+    expect(ledgers.internal, command).toContain(command);
+    expect(route(command)).toBe("internal");
+    for (const other of [
+      "denied",
+      "licenseControl",
+      "ownDataRead",
+      "nir1Publication",
+      "nir1RestrictedOnly",
+    ] as const) {
+      expect(ledgers[other], `${other} / ${command}`).not.toContain(command);
+    }
   });
 
   it("holds the seven NIR commands in nir1-publication and the six local generation commands in nir1-restricted-only", () => {

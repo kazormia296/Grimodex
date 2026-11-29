@@ -395,6 +395,9 @@ describe("the runtime tool allow-list (DR-MP3-14, layer 2)", () => {
       ),
     ).toBe(false);
     expect(MASTRA_AGENT_TOOL_ALLOWLIST).not.toContain(
+      "identity_correction_extraction_apply",
+    );
+    expect(MASTRA_AGENT_TOOL_ALLOWLIST).not.toContain(
       "narrative_extraction_list_redecidable_proposals",
     );
     expect(MASTRA_AGENT_TOOL_ALLOWLIST).not.toContain(
@@ -404,6 +407,9 @@ describe("the runtime tool allow-list (DR-MP3-14, layer 2)", () => {
       assertAgentToolsAllowed([
         "narrative_extraction_reapprove_applied_proposals",
       ]),
+    ).toThrow(MastraAgentToolNotAllowedError);
+    expect(() =>
+      assertAgentToolsAllowed(["identity_correction_extraction_apply"]),
     ).toThrow(MastraAgentToolNotAllowedError);
     expect(() => assertAgentToolsAllowed([])).not.toThrow();
     expect(() => assertAgentToolsAllowed(["not_allowed"])).toThrow(

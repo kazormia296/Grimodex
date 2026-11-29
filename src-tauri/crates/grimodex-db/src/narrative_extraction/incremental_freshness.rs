@@ -3935,6 +3935,12 @@ fn source_identity_for_event(
             required("ruleId")?;
             None
         }
+        // Application records are review metadata. No Dependency, Revision or
+        // Index reads them as a Source.
+        "identity-correction-application" => {
+            required("applicationId")?;
+            None
+        }
         "temporal-projection" => Some(format!("projection:{}", required("projectionId")?)),
         "codex-entry"
         | "codex-relation"

@@ -240,6 +240,11 @@ test("一括承認の旗の出どころ：renderer は製品の関数で safe �
 
 // ---- seed を落とす経路（#894・#906）--------------------------------------------------------------
 
+// 落とすのは、訂正の規則が当たらず（summary が無い）、名簿に当たらない表記だけ。規則が当たる表記は落とさず確認待ちに出す
+// （DR-M3-41）。測定の道具は規則の無い DB で走るので、「提案の集合 ＝ seed の集合 − 落とした表記」の式は変わらない。
+const SEED_DROP_GUARD =
+  /if \(\s*!identityCorrectionBinding\.summary &&\s*existingResolution\.status === "none"\s*\) \{/u;
+
 test("seed を落とす経路：呼び名と却下済みの表記だけを、planner の前段で落として projection に残す。planner は seed を飛ばさない", () => {
   const api = product("codex/codexStructureExtractionApi.ts");
   const body = functionBody(api, "startCodexStructureExtraction");
@@ -247,14 +252,15 @@ test("seed を落とす経路：呼び名と却下済みの表記だけを、pla
   const iDismissed = body.indexOf("foldedDismissedSurfaces.push(");
   const iSeed = body.indexOf("seeds.push(");
   assert.ok(iRelational > 0 && iDismissed > iRelational && iSeed > iDismissed);
-  // 落とす条件：呼び名は「名簿に当たらない」、却下は「名簿に当たらず、却下集合に有る」。
+  // 落とす条件：規則が当たらず名簿にも当たらない表記のうち、呼び名か、却下集合に有るもの。
+  const guarded = insideAfter(body, SEED_DROP_GUARD, "{");
   assert.match(
-    body,
-    /existingResolution\.status === "none"\s*\?\s*relationalTermKind\(seed\.surface\)/u,
+    guarded,
+    /const relationalKind = relationalTermKind\(seed\.surface\);\s*if \(relationalKind\) \{\s*skippedRelationalTerms\.push\(/u,
   );
   assert.match(
-    body,
-    /existingResolution\.status === "none" &&\s*dismissedKeys\.has\(surfaceKey\)/u,
+    guarded,
+    /if \(dismissedKeys\.has\(surfaceKey\)\) \{\s*foldedDismissedSurfaces\.push\(/u,
   );
   assert.match(body, /const surfaceKey = candidateKey\(seed\.surface\);/u);
   // 落とした表記は projection に残る（道具が読む欄）。
@@ -407,7 +413,7 @@ test("seed を落とす経路：製品の seed の loop で seed を捨てるの
   const body = functionBody(api, "startCodexStructureExtraction");
   const loop = insideAfter(
     body,
-    /for \(const seed of prepass\.seeds\) \{/u,
+    /for \(const \[seedIndex, seed\] of prepass\.seeds\.entries\(\)\) \{/u,
     "{",
   )
     .replace(/\/\*[\s\S]*?\*\//gu, "")
@@ -421,14 +427,30 @@ test("seed を落とす経路：製品の seed の loop で seed を捨てるの
     loop,
     /foldedDismissedSurfaces\.push\(\{[^}]*\}\);\s*continue;/u,
   );
-  // if は落とす 2 つの条件だけ（条件を足した continue・push の包みを許さない）。
+  // if は、落とす対象を絞る 1 つと、落とす 2 つの条件だけ（条件を足した continue・push の包みを許さない）。
   const conditions = [...loop.matchAll(/\bif \(/gu)].map((m) =>
     flat(inside(loop, m.index + 3)),
   );
   assert.deepEqual(conditions, [
+    '!identityCorrectionBinding.summary&&existingResolution.status==="none"',
     "relationalKind",
-    'existingResolution.status==="none"&&dismissedKeys.has(surfaceKey)',
+    "dismissedKeys.has(surfaceKey)",
   ]);
+  // 2 つの continue はどちらも絞りの中にある（規則が当たる表記と名簿に当たる表記は落ちない）。
+  assert.equal(
+    insideAfter(loop, SEED_DROP_GUARD, "{").match(/\bcontinue\b/gu).length,
+    2,
+  );
+  // 規則の結果は添字で提案に対応づける：落とさなかった seed 1 件につき、seeds と同じ順で 1 つ積む。
+  assert.match(loop, /identityCorrectionBindingsBySeed\[seedIndex\]!;/u);
+  assert.equal(
+    loop.match(/seedIdentityCorrectionBindings\.push\(/gu).length,
+    1,
+  );
+  assert.match(
+    loop,
+    /seedIdentityCorrectionBindings\.push\(identityCorrectionBinding\);\s*seeds\.push\(\{/u,
+  );
   // seeds.push は loop の本体の最上位の 1 文（条件・短絡の中に入れない）。
   const iPush = loop.indexOf("seeds.push(");
   assert.ok(iPush > 0);

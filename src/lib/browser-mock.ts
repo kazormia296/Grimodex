@@ -29207,6 +29207,10 @@ export async function createBrowserMock(
         return "" as T;
       case "external_mount_scan":
         return { dirs: [], files: [] } as T;
+      case "identity_correction_rules_list":
+      case "identity_correction_resolve_surfaces":
+      case "identity_correction_extraction_apply":
+        throw new Error(`[browser-mock] Unknown Tauri command: ${cmd}`);
       default:
         throw new Error(`[browser-mock] Unknown Tauri command: ${cmd}`);
     }

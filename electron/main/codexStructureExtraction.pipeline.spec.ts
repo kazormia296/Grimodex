@@ -509,4 +509,191 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     expect(aliasRestoredProposal.safety.explicitProperName).toBe(true);
     expect(isBulkSafe(aliasRestoredProposal.safety)).toBe(true);
   });
+
+  // 訂正の規則（ERM PR 3、DR-M3-41）：Native は申告を解き直し、版の根拠の場面・
+  // 保存名簿・payload の形を照合する。Native を mock した単体の試験では形の食い違いが
+  // 見えないので、実 Native で適用まで通す。
+  it("訂正の規則で結んだ版を実 Native が受け付け、復元と一致する", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "grimodex-codex-rule-"));
+    roots.push(root);
+    const appData = path.join(realpathSync(root), "app-data");
+    mkdirSync(appData, { recursive: true });
+    const route = await startMain(appData);
+    const seeded = ok<{ path: string; projectId: string }>(
+      await route("seed_sample_workspace", {
+        language: "ja",
+        aiPolicy: '{"preset":"full"}',
+      }),
+    );
+    ok(await route("open_workspace", { path: seeded.path }));
+    const projectId = seeded.projectId;
+    const rows = async <T = Record<string, unknown>>(
+      sql: string,
+      params: unknown[] = [],
+    ): Promise<T[]> =>
+      ok<{ rows: T[] }>(
+        await route("db_execute", { sql, params, method: "all" }),
+      ).rows;
+
+    installRendererBridge(route);
+    const { setCurrentWorkspaceIdentity } = await renderer(
+      "@/runtime/workspaceIdentity",
+    );
+    const { setCurrentRuntimeProjectId } = await renderer(
+      "@/runtime/projectIdentity",
+    );
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const { getCurrentProjectId, useProjectStore } = await renderer(
+      "@/features/project/projectStore",
+    );
+    const workspace = { path: seeded.path, openRevision: 1 };
+    setCurrentWorkspaceIdentity(workspace);
+    publishCurrentProjectId(projectId);
+    setCurrentRuntimeProjectId(projectId);
+    useProjectStore.setState({ currentProjectId: projectId });
+
+    const { captureMutationAuthority } = await renderer(
+      "@/features/concurrency/mutationAuthority",
+    );
+    const { listCodexEntries, createCodexEntry } = await renderer(
+      "@/features/codex/api",
+    );
+    const { listCodexTypes } = await renderer("@/features/codex/typeApi");
+    const {
+      createIdentityCorrectionRule,
+      supersedeIdentityCorrectionRule,
+      retireIdentityCorrectionRule,
+    } = await renderer("@/features/codex/identityCorrectionApi");
+    const api = await renderer("@/features/codex/codexStructureExtractionApi");
+    const { useCodexStructureExtractionStore } = await renderer(
+      "@/features/codex/codexStructureExtractionStore",
+    );
+
+    const nodes = await rows<{
+      id: string;
+      parentId: string | null;
+      nodeType: string;
+    }>(
+      `SELECT id, parent_id AS parentId, node_type AS nodeType
+         FROM tree_nodes
+        WHERE project_id = ? AND archived_at IS NULL`,
+      [projectId],
+    );
+    const scenesByFolder = new Map<string, string[]>();
+    for (const node of nodes) {
+      if (node.nodeType !== "scene" || !node.parentId) continue;
+      scenesByFolder.set(node.parentId, [
+        ...(scenesByFolder.get(node.parentId) ?? []),
+        node.id,
+      ]);
+    }
+    const [folderId, sceneIds] = [...scenesByFolder.entries()].sort(
+      (a, b) => b[1].length - a[1].length,
+    )[0]!;
+
+    const extract = async () => {
+      const entries = await listCodexEntries(projectId);
+      const catalogs = api.buildCodexStructureCatalogs({
+        entries,
+        projectTypes: await listCodexTypes(projectId),
+      });
+      useCodexStructureExtractionStore.getState().clearProjection();
+      return api.startCodexStructureExtraction({
+        projectId,
+        folderId,
+        sceneIds,
+        authority: captureMutationAuthority(projectId, getCurrentProjectId),
+        workspacePath: workspace.path,
+        openRevision: workspace.openRevision,
+        useAi: false,
+        existingEntries: catalogs.existingCatalog,
+        typeCatalog: catalogs.typeCatalog,
+        existingRelations: [],
+      });
+    };
+
+    type Proposal = {
+      proposalId: string;
+      revisionId: string;
+      displayTitle: string;
+      applicability: string;
+      evidence: { method: string; blocked: boolean }[];
+      proposal: {
+        payload: { binding: { kind: string; entityRef?: string } };
+      };
+    };
+    const first = await extract();
+    const target = (first.proposals as Proposal[]).find(
+      (proposal) =>
+        proposal.proposal.payload.binding.kind === "create-new" &&
+        proposal.evidence.some((row) => row.method === "exact" && !row.blocked),
+    )!;
+    expect(target).toBeTruthy();
+
+    await createCodexEntry({
+      id: "csx-rule-target",
+      projectId,
+      type: "character",
+      name: "規則の結び先（架空）",
+    });
+    const ruleFields = {
+      kind: "must-link-surface",
+      scopeKind: "any",
+      surfaceText: target.displayTitle,
+      entryId: "csx-rule-target",
+    };
+    const rule = await createIdentityCorrectionRule(projectId, ruleFields);
+
+    const live = await extract();
+    const corrected = (live.proposals as Proposal[]).find(
+      (proposal) => proposal.displayTitle === target.displayTitle,
+    )!;
+    const binding = corrected.proposal.payload.binding;
+    expect(binding.kind).toBe("bind-existing");
+    expect(
+      api.resolveCodexEntitySourceKey(binding.entityRef, live.catalog),
+    ).toBe("csx-rule-target");
+
+    const tasks = await rows<{ output: string | null }>(
+      `SELECT output_json AS output FROM narrative_extraction_tasks WHERE run_id = ?`,
+      [live.runId],
+    );
+    const counts = tasks
+      .map((task) => JSON.parse(task.output ?? "null")?.correctionRules)
+      .find(Boolean);
+    expect(counts).toMatchObject({ applied: 1, stale: 0, failed: 0 });
+
+    useCodexStructureExtractionStore.getState().clearProjection();
+    const restored = await api.restoreCodexStructureExtractionReview({
+      projectId,
+      workspacePath: workspace.path,
+      openRevision: workspace.openRevision,
+      folderId,
+    });
+    expect(restored.runId).toBe(live.runId);
+    const restoredCorrected = (restored.proposals as Proposal[]).find(
+      (proposal) => proposal.proposalId === corrected.proposalId,
+    )!;
+    expect(restoredCorrected.revisionId).toBe(corrected.revisionId);
+    expect(restoredCorrected.proposal.payload).toEqual(
+      corrected.proposal.payload,
+    );
+    expect(restoredCorrected.applicability).toBe(corrected.applicability);
+
+    // 置き換えと撤回も同じ書き込み契約で、実 IPC（main の束縛）を通る。
+    const next = await supersedeIdentityCorrectionRule(
+      projectId,
+      rule.id,
+      ruleFields,
+    );
+    await retireIdentityCorrectionRule(projectId, next.id);
+    const afterRetire = await extract();
+    expect(
+      (afterRetire.proposals as Proposal[]).find(
+        (proposal) => proposal.displayTitle === target.displayTitle,
+      )!.proposal.payload.binding.kind,
+    ).toBe("create-new");
+  });
 });

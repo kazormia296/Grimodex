@@ -116,6 +116,33 @@ describe("createBrowserMock", () => {
     });
   });
 
+  it("keeps identity correction commands native-only", async () => {
+    await expect(
+      mock.invoke("identity_correction_rules_list", {
+        projectId: "default-project",
+      }),
+    ).rejects.toThrow(
+      "[browser-mock] Unknown Tauri command: identity_correction_rules_list",
+    );
+    await expect(
+      mock.invoke("identity_correction_resolve_surfaces", {
+        projectId: "default-project",
+        inputs: [],
+      }),
+    ).rejects.toThrow(
+      "[browser-mock] Unknown Tauri command: identity_correction_resolve_surfaces",
+    );
+    await expect(
+      mock.invoke("identity_correction_extraction_apply", {
+        projectId: "default-project",
+        runId: "run-1",
+        items: [],
+      }),
+    ).rejects.toThrow(
+      "[browser-mock] Unknown Tauri command: identity_correction_extraction_apply",
+    );
+  });
+
   describe("map_write_bundle", () => {
     it("persists a renderer SQL-free board aggregate", async () => {
       const now = new Date().toISOString();
