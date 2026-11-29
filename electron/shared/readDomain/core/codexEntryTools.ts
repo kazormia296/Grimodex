@@ -1,5 +1,6 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 
+import type { AnalysisReadBasisEntryV1 } from "../../agentRunTypes.js";
 import type { CoreCodexEntryContext } from "../../mastraRead/ports.js";
 import {
   codexDetailDefinitions,
@@ -18,17 +19,20 @@ import type { CoreToolResult } from "./toolResult.js";
 
 type CodexEntryIdentity = Pick<
   typeof codexEntries.$inferSelect,
-  "id" | "name" | "type" | "aliases"
+  "id" | "name" | "type" | "aliases" | "version"
 >;
 type CodexEntryDefinition = Pick<
   CodexDetailDefinition,
-  "id" | "name" | "includeInContext"
+  "id" | "name" | "includeInContext" | "version"
 >;
-type CodexEntryValue = Pick<CodexDetailValue, "definitionId" | "value">;
+type CodexEntryValue = Pick<
+  CodexDetailValue,
+  "id" | "definitionId" | "value" | "version"
+>;
 type CodexEntryChild = Pick<
   typeof codexEntries.$inferSelect,
   "id" | "name" | "type" | "summary"
->;
+> & { version?: number };
 
 function entryNotFound(): CoreToolResult {
   return {
@@ -47,15 +51,34 @@ export function assembleCodexEntry(
   values: readonly CodexEntryValue[],
   children: readonly CodexEntryChild[],
   ctx: Pick<CoreCodexEntryContext, "countTokens" | "extractPlainText">,
+  includeSourceBasis = false,
 ): CoreToolResult {
   if (!text) return entryNotFound();
   if (text.released && !text.detailValues) {
     throw new Error("released Codex entry is missing resolved detail values");
   }
 
+  const sourceBasis: AnalysisReadBasisEntryV1[] | undefined = includeSourceBasis
+    ? []
+    : undefined;
+  function recordSource(
+    sourceKind: string,
+    row: { id: string; version?: number },
+  ) {
+    if (!sourceBasis) return;
+    if (row.version === undefined)
+      throw new Error("Missing Codex source version");
+    sourceBasis.push({
+      sourceKind,
+      sourceId: row.id,
+      version: String(row.version),
+    });
+  }
+  recordSource("codex_entry", entry);
   const details = definitions
     .filter((definition) => definition.includeInContext)
     .map((definition) => {
+      recordSource("codex_detail_definition", definition);
       if (text.released) {
         return {
           field: definition.name,
@@ -65,6 +88,7 @@ export function assembleCodexEntry(
       const value = values.find(
         (candidate) => candidate.definitionId === definition.id,
       );
+      if (value) recordSource("codex_detail_value", value);
       return { field: definition.name, value: value?.value ?? null };
     });
   const result = {
@@ -75,12 +99,15 @@ export function assembleCodexEntry(
     summary: text.summary ?? "",
     body: text.content ? ctx.extractPlainText(text.content) : "",
     details,
-    children: children.map((child) => ({
-      id: child.id,
-      name: child.name,
-      type: child.type,
-      summary: child.summary ?? "",
-    })),
+    children: children.map((child) => {
+      recordSource("codex_entry", child);
+      return {
+        id: child.id,
+        name: child.name,
+        type: child.type,
+        summary: child.summary ?? "",
+      };
+    }),
   };
   const json = JSON.stringify(result);
   return {
@@ -88,6 +115,7 @@ export function assembleCodexEntry(
     content: result,
     summary: `${entry.name} (${entry.type})`,
     tokensUsed: ctx.countTokens(json),
+    ...(sourceBasis && { sourceBasis }),
   };
 }
 
@@ -108,10 +136,11 @@ export async function getCodexEntry(
 
   const projectId = requireCoreProjectId(ctx);
   const db = ctx.getDb();
-  const [entry] = await db
-    .select()
-    .from(codexEntries)
-    .where(and(eq(codexEntries.id, id), eq(codexEntries.projectId, projectId)));
+  const entryScope = and(
+    eq(codexEntries.id, id),
+    eq(codexEntries.projectId, projectId),
+  );
+  const [entry] = await db.select().from(codexEntries).where(entryScope);
   if (!entry) return entryNotFound();
 
   const { texts } = await resolveCodexAiVisibilityWithDetails(ctx, {
@@ -135,45 +164,44 @@ export async function getCodexEntry(
   const values = await db
     .select()
     .from(codexDetailValues)
-    .where(eq(codexDetailValues.entryId, id));
+    .where(
+      includeSourceBasis
+        ? inArray(
+            codexDetailValues.entryId,
+            db
+              .select({ id: codexEntries.id })
+              .from(codexEntries)
+              .where(entryScope),
+          )
+        : eq(codexDetailValues.entryId, id),
+    );
   const childRows = await db
     .select({
       id: codexEntries.id,
       name: codexEntries.name,
       type: codexEntries.type,
       summary: codexEntries.summary,
+      ...(includeSourceBasis && { version: codexEntries.version }),
     })
     .from(codexEntries)
-    .where(eq(codexEntries.parentId, id));
+    .where(
+      and(
+        eq(codexEntries.parentId, id),
+        includeSourceBasis ? eq(codexEntries.projectId, projectId) : undefined,
+      ),
+    );
   const children = await dropHiddenCodexRows(ctx, childRows, {
     projectId,
     sceneId: ctx.getTreeState().activeSceneId,
   });
 
-  const result = assembleCodexEntry(
-    {
-      id: entry.id,
-      name: entry.name,
-      type: entry.type,
-      aliases: entry.aliases,
-    },
+  return assembleCodexEntry(
+    entry,
     text,
     definitions,
     values,
     children,
     ctx,
+    includeSourceBasis,
   );
-  if (!includeSourceBasis) return result;
-  // This version identifies the visible entry row whose identity fields were read.
-  // A phase or a child has its own revision; the stamp grants no write authority.
-  return {
-    ...result,
-    sourceBasis: [
-      {
-        sourceKind: "codex_entry",
-        sourceId: entry.id,
-        version: String(entry.version),
-      },
-    ],
-  };
 }

@@ -2215,6 +2215,18 @@ describe("Main adapter 上の5つ目の Codex entry tool", () => {
           reads[fixtureCase]!.map((call) => normalizeInListParams(call)),
         );
       }
+
+      const { sourceBasis, ...withVersions } = await executors.get_codex_entry(
+        golden.params,
+        true,
+      );
+      expect(JSON.stringify(withVersions), label).toBe(JSON.stringify(actual));
+      expect(
+        sourceBasis
+          ?.filter((row) => row.sourceKind === "codex_entry")
+          .map((row) => row.sourceId),
+        label,
+      ).toEqual([golden.params.id, ...children.map((child) => child.id)]);
     }
   });
 });
