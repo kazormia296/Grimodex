@@ -371,16 +371,16 @@ describe("Mastra memory adapters against the real Native addon", () => {
     expect(
       await storage.getObservationalMemoryHistory(threadId, resourceId),
     ).toEqual([initial]);
-    // A full-record import with an earlier timestamp still becomes the newer generation.
-    await storage.insertObservationalMemoryRecord({
+    const reflected = {
       ...initial,
       id: "reflected",
-      originType: "reflection",
+      originType: "reflection" as const,
       generationCount: 1,
       activeObservations: "Existing generation",
       createdAt: new Date(0),
-      updatedAt: new Date(0),
-    });
+      updatedAt: new Date(initial.updatedAt.getTime() + 1000),
+    };
+    await storage.insertObservationalMemoryRecord(reflected);
     expect((await first.getOrCreateRecord(threadId, resourceId)).id).toBe(
       "reflected",
     );
@@ -395,6 +395,25 @@ describe("Mastra memory adapters against the real Native addon", () => {
       id: "reflected",
       activeObservations: "Existing generation",
     });
+    // Full-record writes can share a timestamp. Native reads then sort by ID descending.
+    const tied = {
+      ...reflected,
+      id: "reflected-b",
+      activeObservations: "Tied generation",
+    };
+    await storage.insertObservationalMemoryRecord(tied);
+    const latest = await storage.getObservationalMemory(threadId, resourceId);
+    expect(latest).toMatchObject({
+      id: tied.id,
+      activeObservations: tied.activeObservations,
+    });
+    expect(await first.getOrCreateRecord(threadId, resourceId)).toEqual(latest);
+    expect(await initialize()).toEqual(latest);
+    expect(
+      (await storage.getObservationalMemoryHistory(threadId, resourceId)).map(
+        (row) => row.id,
+      ),
+    ).toEqual([tied.id, reflected.id, initial.id]);
     const resourceOm = new ObservationalMemory({ storage, scope: "resource" });
     const independent = await resourceOm.getOrCreateRecord(
       threadId,

@@ -1648,32 +1648,29 @@ const OM_COLUMNS: &[(&str, &str)] = &[
     ("metadata", "metadata_json"),
 ];
 
-fn om_scope_predicate(scope: &str) -> &'static str {
-    if scope == "thread" {
-        "scope='thread' AND thread_id=?1 AND resource_id=?2"
-    } else {
-        "scope='resource' AND project_id=?1 AND resource_id=?2"
-    }
-}
-
-fn om_head(
+/// Keep single-record reads, history and initialization in the same Native order.
+fn recent_om_records(
     conn: &Connection,
     scope: &str,
     owner: Option<&str>,
     resource_id: &str,
-) -> Result<Option<Value>> {
-    // Mastra chooses the highest generation, then the earliest creation and ID.
-    // Updating a retired record must not make it the head again.
+    limit: i64,
+) -> Result<Vec<Value>> {
+    let predicate = if scope == "thread" {
+        "scope='thread' AND thread_id=?1 AND resource_id=?2"
+    } else {
+        "scope='resource' AND project_id=?1 AND resource_id=?2"
+    };
     let sql = format!(
-        "SELECT {} FROM mastra_observational_memory WHERE {}
-         ORDER BY generation_count DESC, julianday(created_at) ASC, id ASC LIMIT 1",
+        "SELECT {} FROM mastra_observational_memory WHERE {predicate}
+         ORDER BY updated_at DESC,id DESC LIMIT ?3",
         om_json_select(),
-        om_scope_predicate(scope),
     );
-    let raw: Option<String> = conn
-        .query_row(&sql, params![owner, resource_id], |row| row.get(0))
-        .optional()?;
-    Ok(raw.map(|value| serde_json::from_str(&value)).transpose()?)
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![owner, resource_id, limit], |row| {
+        row.get::<_, String>(0)
+    })?;
+    rows.map(|raw| Ok(serde_json::from_str(&raw?)?)).collect()
 }
 
 pub fn observational_memory_read(
@@ -1681,41 +1678,28 @@ pub fn observational_memory_read(
     request: ObservationalMemoryReadCommand,
 ) -> Result<Value> {
     db.with_conn(|conn| {
-        let (thread_id, resource_id, history_limit) = match request {
+        let (thread_id, resource_id, limit, history) = match request {
             ObservationalMemoryReadCommand::Get {
                 thread_id,
                 resource_id,
-            } => (thread_id, resource_id, None),
+            } => (thread_id, resource_id, 1, false),
             ObservationalMemoryReadCommand::History {
                 thread_id,
                 resource_id,
                 limit,
-            } => (thread_id, resource_id, Some(limit.unwrap_or(100).min(1000))),
+            } => (thread_id, resource_id, limit.unwrap_or(100).min(1000), true),
         };
         let (scope, thread, project) =
             observational_scope(conn, thread_id.as_deref(), &resource_id)?;
         let owner = thread.as_deref().or(project.as_deref());
-        let Some(limit) = history_limit else {
-            return Ok(om_head(conn, &scope, owner, &resource_id)?.unwrap_or(Value::Null));
-        };
-        let limit = i64::try_from(limit).map_err(|_| anyhow::Error::new(MemoryRefusal::InvalidRequest))?;
-        let sql = format!(
-            "SELECT {} FROM mastra_observational_memory WHERE {}
-            ORDER BY updated_at DESC,id DESC LIMIT ?3",
-            om_json_select(),
-            om_scope_predicate(&scope)
-        );
-        let rows = conn
-            .prepare(&sql)?
-            .query_map(params![owner, resource_id, limit], |row| {
-                row.get::<_, String>(0)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let values = rows
-            .into_iter()
-            .map(|raw| serde_json::from_str(&raw))
-            .collect::<std::result::Result<Vec<Value>, _>>()?;
-        Ok(Value::Array(values))
+        let limit =
+            i64::try_from(limit).map_err(|_| anyhow::Error::new(MemoryRefusal::InvalidRequest))?;
+        let records = recent_om_records(conn, &scope, owner, &resource_id, limit)?;
+        if history {
+            Ok(Value::Array(records))
+        } else {
+            Ok(records.into_iter().next().unwrap_or(Value::Null))
+        }
     })
 }
 
@@ -1729,7 +1713,7 @@ struct InitialObservationalMemory {
     observed_timezone: Option<String>,
 }
 
-/// The SDK's initialize request has no record ID. Resolve the current head
+/// The SDK's initialize request has no record ID. Reuse the latest record
 /// and create generation zero, if needed, under one SQLite write reservation.
 fn initialize_observational_memory(db: &Database, record: Value) -> Result<Value> {
     let input: InitialObservationalMemory = serde_json::from_value(record)
@@ -1742,8 +1726,8 @@ fn initialize_observational_memory(db: &Database, record: Value) -> Result<Value
             return refuse(MemoryRefusal::ScopeMismatch);
         }
         let owner = thread.as_deref().or(project.as_deref());
-        if let Some(head) = om_head(conn, &scope, owner, &input.resource_id)? {
-            return Ok(head);
+        if let Some(record) = recent_om_records(conn, &scope, owner, &input.resource_id, 1)?.pop() {
+            return Ok(record);
         }
         let sql = format!(
             "INSERT INTO mastra_observational_memory
