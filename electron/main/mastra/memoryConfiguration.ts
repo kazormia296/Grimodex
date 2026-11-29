@@ -1,3 +1,4 @@
+import type { MastraDBMessage } from "@mastra/core/agent";
 import type { Memory } from "@mastra/memory";
 
 import type { NapiMemoryBackendLike } from "./napiMemoryBackend.js";
@@ -47,6 +48,38 @@ export function resolveMemoryModel(
   return resolved;
 }
 
+function beforeObservation({ messages }: { messages: MastraDBMessage[] }) {
+  const observed = messages.flatMap((message) => {
+    if (message.type === "tool-call" || message.type === "tool-result")
+      return [];
+    const { content } = message;
+    // Older stored content may consist solely of a text or toolInvocations field.
+    const sourceParts = Array.isArray(content.parts) ? content.parts : [];
+    if (
+      !content.toolInvocations?.length &&
+      !sourceParts.some((part) =>
+        ["tool-invocation", "tool-call", "tool-result"].includes(part.type),
+      )
+    ) {
+      return [message];
+    }
+    // Rebuild mixed messages from observer-visible parts. The SDK can also read
+    // legacy content when parts is empty, or a tool's provider-specific output.
+    const parts = sourceParts.filter((part) =>
+      ["text", "reasoning", "file", "image"].includes(part.type),
+    );
+    if (!parts.length) return [];
+    return [
+      {
+        ...message,
+        content: { format: content.format, parts, metadata: content.metadata },
+      },
+    ];
+  });
+  // The Observer's token counter annotates both messages and their parts.
+  return { messages: structuredClone(observed) };
+}
+
 export function createMastraMemoryConfiguration(
   input: MemoryConfigurationInput,
 ): NonNullable<ConstructorParameters<typeof Memory>[0]> | null {
@@ -85,6 +118,7 @@ export function createMastraMemoryConfiguration(
     observationalMemory: {
       model: resolveMemoryModel(input.primaryModel, input.memoryModel),
       retrieval: false,
+      hooks: { beforeObservation },
       observation: {
         bufferTokens: false,
         observeAttachments: false,
