@@ -149,6 +149,7 @@ vi.mock("@/features/codex/prosemirrorTextExtractor", () => ({
   extractPlainText: vi.fn(),
 }));
 vi.mock("../contextBuilder", () => ({
+  ensureTokenizer: async () => {},
   countTokens: (s: string) => (s ? s.length : 0),
 }));
 // propose_setting_change の本体は settingProposalTools.test.ts で検証する。ここは dispatch だけ。
@@ -168,6 +169,8 @@ import {
   MUTATING_EXECUTORS,
 } from "./toolExecutors";
 import { MUTATING_TOOL_NAMES } from "../toolProtocolParse";
+import { runAgentLoop, type AgentLoopOptions } from "./agentLoop";
+import { AGENT_TOOL_MANIFEST } from "./toolManifest";
 import {
   getDeterministicAgentTools,
   READ_ONLY_TOOL_NAMES,
@@ -177,6 +180,20 @@ import { invalidateChronicleToolCache } from "./chronicleToolCache";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
 
 const TOOL_TEST_WORKSPACE_PATH = "/workspace/tool-executors-test";
+const mainGrant = {
+  capability: "main-capability",
+  chatMessageId: "assistant-1",
+  executionId: "execution-1",
+  mainOwnedProvenanceId: "provenance-1",
+};
+
+function executeWithGrant(
+  name: string,
+  toolCallId: string,
+  params: Record<string, unknown>,
+) {
+  return executeTool(name, toolCallId, params, mainGrant);
+}
 
 beforeEach(() => {
   mockProjectId.mockReturnValue("project-1");
@@ -191,6 +208,97 @@ beforeEach(() => {
 afterEach(() => {
   setCurrentWorkspaceIdentity(null);
   useProseStagingStore.getState().clear();
+});
+
+describe("executeTool — main authorization for protected writes", () => {
+  it("the legacy loop dispatches only the tool call named by the main grant", async () => {
+    const name = "create_snippet";
+    const sendToLLM = vi
+      .fn<AgentLoopOptions["sendToLLM"]>()
+      .mockResolvedValueOnce({
+        blocks: [
+          { type: "tool_use", id: "first", name, input: { title: "Skipped" } },
+          { type: "tool_use", id: "second", name, input: { title: "Kept" } },
+        ],
+        stopReason: "tool_use",
+        agentAuthorityCapabilities: { second: mainGrant },
+      })
+      .mockResolvedValueOnce({ blocks: [], stopReason: "end_turn" });
+    mockAgentCreateSnippet
+      .mockReset()
+      .mockResolvedValue({ id: "snippet-1", title: "Kept" });
+
+    await runAgentLoop({
+      messages: [{ role: "user", content: "Save a note" }],
+      tools: getDeterministicAgentTools().filter((tool) => tool.name === name),
+      tokenBudget: 4000,
+      sendToLLM,
+      executeTool,
+      onProgress: vi.fn(),
+      onTextChunk: vi.fn(),
+      callLimitMessage: "Call limit reached",
+      tokenBudgetMessage: "Token limit reached",
+    });
+
+    expect(mockAgentCreateSnippet).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ title: "Kept" }),
+      mainGrant.chatMessageId,
+      expect.objectContaining({
+        toolCallId: "second",
+        agentAuthorityCapability: mainGrant.capability,
+      }),
+    );
+    expect(sendToLLM.mock.calls[1]![0]).toContainEqual({
+      role: "tool_result",
+      toolUseId: "first",
+      content: "Error: Tool execution requires authorization.",
+      isError: true,
+    });
+  });
+  const protectedTools = AGENT_TOOL_MANIFEST.filter(
+    ({ effect }) => effect === "mutate" || effect === "destructive",
+  );
+  it.each(protectedTools)(
+    "refuses $name before dispatch without a grant",
+    async ({ name }) => {
+      mockProjectId.mockClear();
+      mockInvoke.mockClear();
+      const result = await executeTool(name, "call-1", {
+        approved: true,
+        resolution: "approved",
+        authorization: mainGrant,
+      });
+      expect(result).toEqual({
+        toolCallId: "call-1",
+        name,
+        error: "Tool execution requires authorization.",
+        summary: "Error: Tool execution requires authorization.",
+        tokensUsed: 0,
+        content: null,
+      });
+      expect(mockProjectId).not.toHaveBeenCalled();
+      expect(mockInvoke).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { capability: "main-capability" },
+    { ...mainGrant, capability: " " },
+    { ...mainGrant, executionId: "" },
+    { ...mainGrant, chatMessageId: "" },
+    { ...mainGrant, mainOwnedProvenanceId: "" },
+    { ...mainGrant, toolCallId: "other-call" },
+  ])("refuses an incomplete or mismatched grant", async (authorization) => {
+    mockAgentCreateSnippet.mockClear();
+    const result = await executeTool(
+      "create_snippet",
+      "call-1",
+      { title: "Note" },
+      authorization,
+    );
+    expect(result.error).toBe("Tool execution requires authorization.");
+    expect(mockAgentCreateSnippet).not.toHaveBeenCalled();
+  });
 });
 
 describe("executeTool — propose_scene_body staging", () => {
@@ -522,14 +630,14 @@ describe("foreshadow write executors", () => {
   });
 
   it("create_foreshadow requires title (error result, no write)", async () => {
-    const result = await executeTool("create_foreshadow", "call-f1", {});
+    const result = await executeWithGrant("create_foreshadow", "call-f1", {});
     expect(result.error).toBeTruthy();
     expect(mockAgentCreateForeshadow).not.toHaveBeenCalled();
   });
 
   it("create_foreshadow rejects secret=true, string, number, and null without writing", async () => {
     for (const secret of [true, "true", 1, null]) {
-      const result = await executeTool("create_foreshadow", "call-f2", {
+      const result = await executeWithGrant("create_foreshadow", "call-f2", {
         title: "刻印の謎",
         secret,
       });
@@ -548,7 +656,7 @@ describe("foreshadow write executors", () => {
         title: "刻印の謎",
         secret: false,
       });
-      const result = await executeTool("create_foreshadow", "call-f2", {
+      const result = await executeWithGrant("create_foreshadow", "call-f2", {
         title: "刻印の謎",
         intent: "後で回収",
         loadBearing: "critical",
@@ -567,6 +675,9 @@ describe("foreshadow write executors", () => {
           loadBearing: "critical",
           secret: false,
         }),
+        expect.objectContaining({
+          agentAuthorityCapability: mainGrant.capability,
+        }),
       );
     },
   );
@@ -575,7 +686,7 @@ describe("foreshadow write executors", () => {
     mockAgentCreateForeshadow.mockRejectedValue(
       new Error("knowledgeWrite policy is off"),
     );
-    const result = await executeTool("create_foreshadow", "call-f3", {
+    const result = await executeWithGrant("create_foreshadow", "call-f3", {
       title: "x",
     });
     expect(result.error).toBe("knowledgeWrite policy is off");
@@ -586,7 +697,7 @@ describe("foreshadow write executors", () => {
     mockAgentCreateForeshadow.mockRejectedValue(
       new AiPolicyWriteBlockedError("knowledgeWrite"),
     );
-    const result = await executeTool("create_foreshadow", "call-f3b", {
+    const result = await executeWithGrant("create_foreshadow", "call-f3b", {
       title: "x",
     });
     expect(mockStopText).toHaveBeenCalledWith("knowledgeWrite");
@@ -595,7 +706,7 @@ describe("foreshadow write executors", () => {
   });
 
   it("update_foreshadow requires id (error result, no write)", async () => {
-    const result = await executeTool("update_foreshadow", "call-f4", {
+    const result = await executeWithGrant("update_foreshadow", "call-f4", {
       title: "renamed",
     });
     expect(result.error).toBeTruthy();
@@ -609,7 +720,7 @@ describe("foreshadow write executors", () => {
       payoffConfirmed: true,
       abandoned: false,
     });
-    const result = await executeTool("update_foreshadow", "call-f5", {
+    const result = await executeWithGrant("update_foreshadow", "call-f5", {
       id: "f1",
       baseVersion: 3,
       payoffConfirmed: true,
@@ -622,6 +733,9 @@ describe("foreshadow write executors", () => {
         baseVersion: 3,
         payoffConfirmed: true,
       }),
+      expect.objectContaining({
+        agentAuthorityCapability: mainGrant.capability,
+      }),
     );
     expect(mockAgentUpdateForeshadow.mock.calls[0]?.[0]).not.toHaveProperty(
       "secret",
@@ -631,7 +745,7 @@ describe("foreshadow write executors", () => {
   it.each([true, false])(
     "update_foreshadow rejects the secret key with value %s without writing",
     async (secret) => {
-      const result = await executeTool("update_foreshadow", "call-f6", {
+      const result = await executeWithGrant("update_foreshadow", "call-f6", {
         id: "f1",
         baseVersion: 3,
         secret,
@@ -658,7 +772,7 @@ describe("Codex and Snippet rich-text write executors", () => {
       type: "character",
     });
 
-    const result = await executeTool("create_codex_entry", "call-c1", {
+    const result = await executeWithGrant("create_codex_entry", "call-c1", {
       type: "character",
       name: "Akane",
       content: "# Profile\n\nMain character.",
@@ -681,7 +795,7 @@ describe("Codex and Snippet rich-text write executors", () => {
   });
 
   it("rejects malformed aliases without calling a Codex writer", async () => {
-    const result = await executeTool("update_codex_entry", "call-c2", {
+    const result = await executeWithGrant("update_codex_entry", "call-c2", {
       id: "entry-1",
       aliases: ["valid", 42],
     });
@@ -691,7 +805,7 @@ describe("Codex and Snippet rich-text write executors", () => {
   });
 
   it("rejects excessive aliases without calling a Codex writer", async () => {
-    const result = await executeTool("create_codex_entry", "call-c3", {
+    const result = await executeWithGrant("create_codex_entry", "call-c3", {
       type: "character",
       name: "Akane",
       aliases: Array.from({ length: 101 }, (_, index) => `alias-${index}`),
@@ -707,7 +821,7 @@ describe("Codex and Snippet rich-text write executors", () => {
       title: "Opening",
     });
 
-    const result = await executeTool("create_snippet", "call-s1", {
+    const result = await executeWithGrant("create_snippet", "call-s1", {
       title: "Opening",
       content: "**Storm** at midnight.",
     });
@@ -803,8 +917,8 @@ describe("durable mutation tool request identity", () => {
 
     const requestIds = new Set<string>();
     for (const { name, params, writer } of cases) {
-      await executeTool(name, "stable-tool-call", params);
-      await executeTool(name, "stable-tool-call", params);
+      await executeWithGrant(name, "stable-tool-call", params);
+      await executeWithGrant(name, "stable-tool-call", params);
 
       const firstRequestId = writer.mock.calls[0]![0].requestId as string;
       const retryRequestId = writer.mock.calls[1]![0].requestId as string;
@@ -816,7 +930,7 @@ describe("durable mutation tool request identity", () => {
     expect(requestIds.size).toBe(cases.length);
 
     mockProjectId.mockReturnValue("project-2");
-    await executeTool("create_codex_entry", "stable-tool-call", {
+    await executeWithGrant("create_codex_entry", "stable-tool-call", {
       type: "character",
       name: "Akane",
     });
@@ -824,7 +938,7 @@ describe("durable mutation tool request identity", () => {
       mockAgentCreateCodexEntry.mock.calls[0]![0].requestId,
     );
 
-    await executeTool("create_codex_entry", "different-tool-call", {
+    await executeWithGrant("create_codex_entry", "different-tool-call", {
       type: "character",
       name: "Akane",
     });
@@ -844,23 +958,17 @@ describe("durable mutation tool request identity", () => {
       secret: true,
     });
 
-    const commonAuthorization = {
-      capability: "main-capability",
-      chatMessageId: "assistant-1",
-      executionId: "execution-1",
-      mainOwnedProvenanceId: "provenance-1",
-    };
     await executeTool(
       "create_event",
       "event-call",
       { title: "Arrival", startTime: 1, precision: "exact" },
-      { ...commonAuthorization, expectedEntityId: "event-from-main" },
+      { ...mainGrant, expectedEntityId: "event-from-main" },
     );
     await executeTool(
       "create_foreshadow",
       "foreshadow-call",
       { title: "The seal" },
-      { ...commonAuthorization, expectedEntityId: "foreshadow-from-main" },
+      { ...mainGrant, expectedEntityId: "foreshadow-from-main" },
     );
 
     expect(mockAgentCreateEvent).toHaveBeenCalledWith(
@@ -941,8 +1049,16 @@ describe("durable mutation tool request identity", () => {
 
     const requestIds = new Set<string>();
     for (const { name, params, writer, requestIdAt } of cases) {
-      const first = await executeTool(name, "stable-chronicle-call", params);
-      const retry = await executeTool(name, "stable-chronicle-call", params);
+      const first = await executeWithGrant(
+        name,
+        "stable-chronicle-call",
+        params,
+      );
+      const retry = await executeWithGrant(
+        name,
+        "stable-chronicle-call",
+        params,
+      );
       expect(first.error).toBeUndefined();
       expect(retry.error).toBeUndefined();
       const firstRequestId = requestIdAt(writer.mock.calls[0] as unknown[]);
@@ -972,7 +1088,7 @@ describe("durable mutation tool request identity", () => {
     });
 
     try {
-      const pending = executeTool("create_codex_entry", "stale-call", {
+      const pending = executeWithGrant("create_codex_entry", "stale-call", {
         type: "character",
         name: "Stale",
       });
