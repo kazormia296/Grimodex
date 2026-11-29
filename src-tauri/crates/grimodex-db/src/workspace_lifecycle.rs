@@ -9,7 +9,7 @@ use crate::nir1_generation::history_context::DurableWorkspaceIdentity;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
 use thiserror::Error;
@@ -380,6 +380,15 @@ impl Drop for CoreStateGuard<'_> {
         ) else {
             return;
         };
+        // Publish the exact Ready instance before releasing the Core lock.
+        // This hint lets queued calls detect a change without retaining a DB.
+        let ready_instance = match &edge {
+            LifecycleEdge::ReadyPublished { binding, .. } if !self.locked.shutdown_requested => {
+                binding.authority_instance
+            }
+            _ => 0,
+        };
+        self.inner.ready_instance.store(ready_instance, Ordering::Release);
         // A poisoned registry cannot prove which observers exist; observers
         // are fail-closed and treat a missed edge as staying closed.
         let observers = match self.inner.observers.lock() {
@@ -1680,6 +1689,7 @@ fn quarantines_open_target(
 
 struct CoreInner {
     state: Mutex<CoreState>,
+    ready_instance: AtomicU64,
     /// This atomic is the legacy `switching` projection only. Native lifecycle
     /// code should use `snapshot()` and transition methods; the flag exists so
     /// old DB entry points fail closed while C2/C4 migrate them.
@@ -1757,6 +1767,7 @@ impl WorkspaceLifecycleCore {
         Self {
             inner: Arc::new(CoreInner {
                 state: Mutex::new(CoreState::default()),
+                ready_instance: AtomicU64::new(0),
                 compatibility_switching: AtomicBool::new(false),
                 observers: Mutex::new(Vec::new()),
             }),
@@ -1767,6 +1778,16 @@ impl WorkspaceLifecycleCore {
         WorkspaceLifecycleCompatibilityView {
             inner: Arc::clone(&self.inner),
         }
+    }
+
+    /// Nonblocking hint for a queued command, never an admission. Actual DB
+    /// access must acquire a workspace snapshot and match its authority.
+    pub fn queued_workspace_instance(&self) -> Option<u64> {
+        if self.inner.compatibility_switching.load(Ordering::Acquire) {
+            return None;
+        }
+        let instance = self.inner.ready_instance.load(Ordering::Acquire);
+        (instance != 0).then_some(instance)
     }
 
     pub fn snapshot(&self) -> Result<LifecycleSnapshot, LifecycleError> {

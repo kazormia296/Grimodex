@@ -28,6 +28,7 @@ import {
   readOpenForeshadowWire,
 } from "@/features/foreshadow/api";
 import type { AgentToolAuthorization, ToolResult } from "./agentTypes";
+import { PROTECTED_TOOLS, writeGrantFailure } from "./toolWriteAuthorization";
 import type {
   ChatReadOnlyToolRunContext,
   ChatToolRunContext,
@@ -1297,20 +1298,7 @@ export const EXECUTORS: Record<string, Executor> = {
 Object.freeze(EXECUTORS);
 
 const DURABLE_MUTATION_TOOLS: ReadonlySet<string> = new Set([
-  "create_codex_entry",
-  "update_codex_entry",
-  "create_snippet",
-  "create_foreshadow",
-  "update_foreshadow",
-  "create_event",
-  "update_event",
-  "delete_event",
-  "stamp_scene_event",
-  "unstamp_scene_event",
-  "set_event_participants",
-  "add_event_relation",
-  "remove_event_relation",
-  "apply_ai_tree_plan",
+  ...PROTECTED_TOOLS.keys(),
   "propose_scene_body",
 ]);
 
@@ -1359,6 +1347,11 @@ export async function executeTool(
     };
   }
   try {
+    const denied = writeGrantFailure(name, toolCallId, authorization);
+    if (denied) return denied;
+    const boundAuthorization = authorization
+      ? { ...authorization, toolCallId }
+      : undefined;
     const mutationAuthority = DURABLE_MUTATION_TOOLS.has(name)
       ? captureMutationAuthority(getCurrentProjectId(), getCurrentProjectId)
       : null;
@@ -1377,7 +1370,7 @@ export async function executeTool(
     const result = await executor(
       params,
       requestId,
-      authorization ? { ...authorization, toolCallId } : undefined,
+      boundAuthorization,
       context,
     );
     return { toolCallId, ...result };
