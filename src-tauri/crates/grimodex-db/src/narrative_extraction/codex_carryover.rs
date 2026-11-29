@@ -17,15 +17,13 @@ const MAX_RUNS: usize = 20;
 const MAX_PROPOSALS: usize = 2_000;
 
 /// Proposals that can hold an author judgment: any decision, or a revision
-/// written by the review screen or by a carryover. Not correlated, so each of
-/// the two tables is scanned once.
+/// after the first one. Not correlated. Both columns come before the stored
+/// JSON in their rows, so the scan does not walk the payload pages.
 const MAY_HOLD_JUDGMENT: &str = "
     SELECT proposal_id FROM narrative_proposal_decisions
     UNION
     SELECT proposal_id FROM narrative_proposal_revisions
-     WHERE created_by IN ('codex-structure-extract',
-                          'codex-structure-extract-dialog',
-                          'codex-structure-carryover')
+     WHERE revision_number > 1
 ";
 
 const SCOPED_RUNS: &str = "

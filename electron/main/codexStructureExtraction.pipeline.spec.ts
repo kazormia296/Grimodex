@@ -1172,7 +1172,8 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     });
     await api.decideCodexStructureProposal({
       proposalId: held!.proposalId,
-      status: "held",
+      // 画面の「保留」ボタンが渡す値。
+      status: "deferred",
     });
     const renamed = `${edited!.proposal.payload.canonicalName}（直し・架空）`;
     await api.reviseCodexStructureProposal({
@@ -1248,7 +1249,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       source: own(rejected!.proposalId),
     });
     expect(byProposal.get(held!.proposalId)).toMatchObject({
-      decision: "held",
+      decision: "deferred",
       edits: {},
     });
     expect(byProposal.get(edited!.proposalId)).toMatchObject({
