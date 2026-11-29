@@ -242,15 +242,17 @@ export class NativeMemoryStorage extends MemoryStorage {
     await this.backend.memoryMessageDelete({ messageIds: args[0] });
   }
 
-  async getResourceById(args: Parameters<MemoryStorage["getResourceById"]>[0]) {
-    const resource = decode<
-      Awaited<ReturnType<MemoryStorage["getResourceById"]>>
-    >(
+  async getProjectResource() {
+    return decode<Awaited<ReturnType<MemoryStorage["getResourceById"]>>>(
       await this.backend.memoryResourceRead({
         operation: "get",
         projectId: this.projectId,
       }),
     );
+  }
+
+  async getResourceById(args: Parameters<MemoryStorage["getResourceById"]>[0]) {
+    const resource = await this.getProjectResource();
     return resource?.id === args.resourceId ? resource : null;
   }
 
