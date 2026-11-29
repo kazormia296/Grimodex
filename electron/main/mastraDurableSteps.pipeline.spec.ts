@@ -22,8 +22,15 @@ import type {
 } from "../test-fixtures/mastraDurableStepTurn.js";
 import type { AgentWireArgs } from "./mastra/agentWire.js";
 import {
+  lostReplyError,
+  missingSceneId,
   replayToolOnlyHistory,
+  snippetCallId,
+  snippetRequestId,
+  snippetTitle,
+  snippetTool,
   type ObservedCall,
+  type WriteScenario,
 } from "../test-fixtures/mastraDurableStepProtocol.js";
 
 const runChild = promisify(execFile);
@@ -43,7 +50,11 @@ async function readLines<T>(file: string): Promise<T[]> {
     .map((line) => JSON.parse(line) as T);
 }
 
-async function runTurn(root: string, mode: "continuous" | "interrupt") {
+async function runTurn(
+  root: string,
+  mode: "continuous" | "interrupt",
+  scenario: "read" | WriteScenario = "read",
+) {
   const dir = path.join(root, mode);
   await mkdir(dir);
   const fixture = path.join(
@@ -51,10 +62,14 @@ async function runTurn(root: string, mode: "continuous" | "interrupt") {
     "../test-fixtures",
     "mastraDurableStepTurn.ts",
   );
-  await runChild(process.execPath, ["--import", "tsx", fixture, dir, mode], {
-    timeout: 45_000,
-    killSignal: "SIGKILL",
-  });
+  await runChild(
+    process.execPath,
+    ["--import", "tsx", fixture, dir, mode, scenario],
+    {
+      timeout: 45_000,
+      killSignal: "SIGKILL",
+    },
+  );
   return {
     dir,
     scope: JSON.parse(
@@ -65,6 +80,32 @@ async function runTurn(root: string, mode: "continuous" | "interrupt") {
       path.join(dir, "effects.jsonl"),
     ),
   };
+}
+
+function inspectSnippetEffects(file: string, projectId: string) {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    return db
+      .prepare(
+        `SELECT
+        (SELECT COUNT(*) FROM snippets WHERE project_id = :projectId AND title = :title) AS snippets,
+        (SELECT COUNT(*) FROM undo_journal WHERE project_id = :projectId AND id = :requestId) AS journals,
+        (SELECT COUNT(*) FROM change_events WHERE project_id = :projectId AND event_uid = :requestId) AS changes,
+        (SELECT COUNT(*) FROM narrative_change_transactions WHERE project_id = :projectId AND request_id = :requestId) AS transactions,
+        (SELECT COUNT(*) FROM narrative_change_events WHERE project_id = :projectId AND canonical_change_event_uid = :requestId) AS feedEvents`,
+      )
+      .get({ projectId, title: snippetTitle, requestId: snippetRequestId });
+  } finally {
+    db.close();
+  }
+}
+
+// Each real send has its own execution identity. Everything else, including key order, must match.
+function requestBytes(request: AgentWireArgs) {
+  return JSON.stringify({
+    ...request,
+    auditContext: { ...request.auditContext, executionId: undefined },
+  });
 }
 
 function inspectDatabase(file: string, runId: string) {
@@ -220,13 +261,12 @@ it("reproduces the continuous tool-only request from durable batches after proce
     expect(replay.executions).toBe(0);
     expect(replay.external).toEqual([]);
     expect(replay.requests).toHaveLength(1);
-    const bytes = (request: AgentWireArgs) =>
-      JSON.stringify({
-        ...request,
-        auditContext: { ...request.auditContext, executionId: undefined },
-      });
-    expect(bytes(replay.requests[0])).toBe(bytes(reference.request));
-    expect(bytes(cut.sends.at(-1)!.request)).toBe(bytes(reference.request));
+    expect(requestBytes(replay.requests[0])).toBe(
+      requestBytes(reference.request),
+    );
+    expect(requestBytes(cut.sends.at(-1)!.request)).toBe(
+      requestBytes(reference.request),
+    );
     expect(
       cut.sends.map((s) => s.request.auditContext.executionId),
     ).not.toContain(replay.requests[0].auditContext.executionId);
@@ -277,3 +317,90 @@ it("reproduces the continuous tool-only request from durable batches after proce
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it.each([
+  { scenario: "missing-scene", count: 0 },
+  { scenario: "lost-reply", count: 1 },
+] as const)(
+  "replays the saved $scenario write error with $count committed snippet and no writer retry",
+  async ({ scenario, count }) => {
+    const root = await mkdtemp(
+      path.join(os.tmpdir(), "grimodex-write-replay-"),
+    );
+    try {
+      const continuous = await runTurn(root, "continuous", scenario);
+      const cut = await runTurn(root, "interrupt", scenario);
+      const expectedEffects = {
+        snippets: count,
+        journals: count,
+        changes: count,
+        transactions: count,
+        feedEvents: count,
+      };
+      for (const fixture of [continuous, cut]) {
+        expect(fixture.effects).toEqual([
+          { toolCallId: snippetCallId, id: snippetRequestId },
+        ]);
+        expect(fixture.sends.map((send) => send.completed.length)).toEqual([
+          0, 1,
+        ]);
+        expect(
+          inspectSnippetEffects(
+            path.join(fixture.scope.workspacePath, "grimodex.db"),
+            fixture.scope.projectId,
+          ),
+        ).toEqual(expectedEffects);
+      }
+      const { workspacePath, projectId, turnId, runId } = cut.scope;
+      const file = path.join(workspacePath, "grimodex.db");
+      const recovered = inspectDatabase(file, runId);
+      expect(recovered.run).toMatchObject({ status: "running", resumable: 0 });
+      expect(recovered.steps).toEqual(cut.sends[1].completed);
+      const args = {
+        title: snippetTitle,
+        ...(scenario === "missing-scene" ? { sceneId: missingSceneId } : {}),
+      };
+      const expectedError =
+        scenario === "missing-scene"
+          ? expect.stringContaining("snippet scene is not in project")
+          : lostReplyError;
+      expect(recovered.steps[0].calls).toEqual([
+        {
+          toolCallId: snippetCallId,
+          toolName: snippetTool.name,
+          args,
+          result: { type: "error-text", value: expectedError },
+        },
+      ]);
+      const reference = continuous.sends[1].request;
+      expect(
+        reference.messages.filter((message) => message.role === "tool_result"),
+      ).toMatchObject([
+        {
+          toolUseId: snippetCallId,
+          isError: true,
+          content:
+            "Error: " +
+            (recovered.steps[0].calls[0].result as { value: string }).value,
+        },
+      ]);
+      const replay = await replayToolOnlyHistory(
+        recovered.steps,
+        projectId,
+        turnId,
+        snippetTool,
+      );
+      expect(replay.requests).toHaveLength(1);
+      expect(requestBytes(replay.requests[0])).toBe(requestBytes(reference));
+      expect(requestBytes(cut.sends[1].request)).toBe(requestBytes(reference));
+      expect(replay.requests[0].auditContext.executionId).not.toBe(
+        cut.sends[1].request.auditContext.executionId,
+      );
+      expect(replay.executions).toBe(0);
+      expect(replay.external).toEqual([]);
+      expect(inspectSnippetEffects(file, projectId)).toEqual(expectedEffects);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);

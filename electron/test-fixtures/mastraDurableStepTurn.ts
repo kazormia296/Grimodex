@@ -3,14 +3,23 @@ import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { NapiBackendLike } from "../shared/ipcContract.js";
+import {
+  bindCanonicalAuthorityContext,
+  type NapiBackendLike,
+} from "../shared/ipcContract.js";
 import { loadMastraForTest } from "../main/mastra/agentModel.testSupport.js";
 import type { AgentWireArgs } from "../main/mastra/agentWire.js";
 import {
   fixtureAudit,
   instructions,
+  lostReplyError,
+  missingSceneId,
   question,
   route,
+  snippetCallId,
+  snippetRequestId,
+  snippetTitle,
+  snippetTool,
   tool,
 } from "./mastraDurableStepProtocol.js";
 import { MemoryRuntimeOwner } from "../main/mastra/memoryRuntimeOwner.js";
@@ -25,6 +34,7 @@ export type FixtureBackend = NativeMemoryBackend &
     Pick<
       NapiBackendLike,
       | "agentRunStart"
+      | "agentSnippetCreate"
       | "agentRunFinishWithoutMessages"
       | "agentRunGetStatus"
       | "seedSampleWorkspace"
@@ -42,8 +52,11 @@ export interface SendObservation {
   completed: MemoryStepInput[];
 }
 
-const [root, mode] = process.argv.slice(2);
+const [root, mode, scenario = "read"] = process.argv.slice(2);
 assert.ok(root && (mode === "continuous" || mode === "interrupt"));
+assert.ok(["read", "missing-scene", "lost-reply"].includes(scenario));
+const definition = scenario === "read" ? tool : snippetTool;
+const finalSend = scenario === "read" ? 2 : 1;
 const appData = path.join(root, "app-data");
 mkdirSync(appData, { recursive: true });
 const addon = fileURLToPath(
@@ -150,13 +163,46 @@ try {
         signal,
         tokenBudget: 1000,
         countTokens: (text) => text.length,
-        toolDefinitions: [tool],
+        toolDefinitions: [definition],
         bindings: [
           {
-            name: tool.name,
-            description: tool.description,
+            name: definition.name,
+            description: definition.description,
             async execute(args, { toolCallId, includeSourceBasis }) {
               assert.equal(includeSourceBasis, true);
+              if (scenario !== "read") {
+                assert.equal(toolCallId, snippetCallId);
+                const { title, sceneId } = args as {
+                  title: string;
+                  sceneId?: string;
+                };
+                const payload = bindCanonicalAuthorityContext(
+                  {
+                    projectId,
+                    sessionId: chatSessionId,
+                    requestId: snippetRequestId,
+                    toolCallId,
+                    executionId: "mp9-write-execution",
+                    mainOwnedProvenanceId: "mp9-write-provenance",
+                    title,
+                    ...(sceneId ? { sceneId } : {}),
+                    authorshipSpans: [],
+                  },
+                  "interactive-agent-command",
+                );
+                appendFileSync(
+                  path.join(root, "effects.jsonl"),
+                  JSON.stringify({ toolCallId, id: snippetRequestId }) + "\n",
+                );
+                // A missing scene fails inside the Native transaction. Otherwise cut the
+                // reply at this binding, after receiving the committed Native receipt.
+                const receipt = JSON.parse(
+                  await native.agentSnippetCreate(payload),
+                );
+                assert.equal(receipt.undoJournalId, snippetRequestId);
+                assert.ok(receipt.entityId);
+                throw new Error(lostReplyError);
+              }
               const { id } = args as { id: string };
               appendFileSync(
                 path.join(root, "effects.jsonl"),
@@ -208,13 +254,31 @@ try {
               /MASTRA_STEP_SCOPE_MISMATCH/,
             );
           }
-          if (sends++ === 2) {
+          if (sends++ === finalSend) {
             // Stop inside the next send, before the SDK or the owner can finalize this Run.
             assert.deepEqual(guard.external(), []);
             if (mode === "interrupt") process.exit(0);
             return {
               blocks: [{ type: "text", content: "finished" }],
               stopReason: "end_turn",
+            };
+          }
+          if (scenario !== "read") {
+            return {
+              blocks: [
+                {
+                  type: "tool_use",
+                  id: snippetCallId,
+                  name: snippetTool.name,
+                  input: {
+                    title: snippetTitle,
+                    ...(scenario === "missing-scene"
+                      ? { sceneId: missingSceneId }
+                      : {}),
+                  },
+                },
+              ],
+              stopReason: "tool_use",
             };
           }
           const ids = sends === 1 ? ["alpha", "beta"] : ["gamma"];
@@ -231,7 +295,7 @@ try {
       });
     },
   );
-  assert.equal(sends, 3);
+  assert.equal(sends, finalSend + 1);
   const finished = JSON.parse(
     await native.agentRunFinishWithoutMessages({
       runId,

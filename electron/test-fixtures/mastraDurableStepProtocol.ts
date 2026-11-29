@@ -10,6 +10,7 @@ import type {
   AgentWireToolDefinition,
 } from "../main/mastra/agentWire.js";
 import type { MemoryStepCall } from "../main/mastra/napiMemoryBackend.js";
+import { createMastraWriteToolDefinitions } from "../shared/mastraWriteToolDefinitions.js";
 
 export const instructions = "fixture system";
 export const question = { role: "user" as const, content: "fixture question" };
@@ -25,6 +26,15 @@ export const tool = {
     required: ["id", "chapter"],
   },
 } satisfies AgentWireToolDefinition;
+export const snippetTool = createMastraWriteToolDefinitions().find(
+  ({ name }) => name === "create_snippet",
+)!;
+export type WriteScenario = "missing-scene" | "lost-reply";
+export const snippetCallId = "mp9-snippet-call";
+export const snippetRequestId = "agent-tool:" + snippetCallId;
+export const snippetTitle = "MP9 write replay";
+export const missingSceneId = "mp9-missing-scene";
+export const lostReplyError = "fixture lost the committed snippet reply";
 export const route: AgentRoute = {
   provider: "anthropic",
   model: "fixture",
@@ -59,11 +69,27 @@ export function fixtureAudit(projectId: string, turnId: string) {
 
 export type ObservedCall = Omit<MemoryStepCall, "args"> & { args: unknown };
 
-/** Tool-only successful batches. No A3 claim, live Native owner or resumed product dispatch. */
+function replayOutput(result: unknown) {
+  if (typeof result === "string")
+    return { type: "text" as const, value: result };
+  if (
+    result &&
+    typeof result === "object" &&
+    "type" in result &&
+    result.type === "error-text" &&
+    "value" in result &&
+    typeof result.value === "string"
+  )
+    return { type: "error-text" as const, value: result.value };
+  throw new Error("expected a persisted text or error-text tool result");
+}
+
+/** Tool-only batches. No A3 claim, live Native owner or resumed product dispatch. */
 export async function replayToolOnlyHistory(
   steps: readonly { calls: readonly ObservedCall[] }[],
   projectId: string,
   turnId: string,
+  definition: AgentWireToolDefinition = tool,
 ) {
   const { Agent, createTool, jsonSchema, guard } = await loadMastraForTest();
   try {
@@ -78,18 +104,15 @@ export async function replayToolOnlyHistory(
         if (
           !call.args ||
           typeof call.args !== "object" ||
-          Array.isArray(call.args) ||
-          typeof call.result !== "string"
+          Array.isArray(call.args)
         ) {
-          throw new Error(
-            "expected a persisted successful tool call and string result",
-          );
+          throw new Error("expected persisted tool call arguments");
         }
         return {
           id: call.toolCallId,
           name: call.toolName,
           input: call.args as Record<string, unknown>,
-          output: call.result,
+          output: replayOutput(call.result),
         };
       });
       priorToolUses.push(
@@ -111,7 +134,7 @@ export async function replayToolOnlyHistory(
             type: "tool-result",
             toolCallId: id,
             toolName: name,
-            output: { type: "text", value: output },
+            output,
           })),
         },
       );
@@ -119,7 +142,7 @@ export async function replayToolOnlyHistory(
     const requests: AgentWireArgs[] = [];
     let executions = 0;
     const { model } = createAgentLanguageModel({
-      originalTools: [tool],
+      originalTools: [definition],
       priorToolUses,
       audit: fixtureAudit(projectId, turnId),
       send: async (args) => {
@@ -137,10 +160,13 @@ export async function replayToolOnlyHistory(
       model,
       ...AGENT_NO_RETRY_CONFIG,
       tools: {
-        [tool.name]: createTool({
-          id: tool.name,
-          description: tool.description,
-          inputSchema: jsonSchema<Record<string, unknown>>(tool.inputSchema),
+        [definition.name]: createTool({
+          id: definition.name,
+          description: definition.description,
+          inputSchema: jsonSchema<Record<string, unknown>>({
+            type: "object",
+            additionalProperties: true,
+          }),
           execute: async () => {
             executions++;
             throw new Error("a completed tool was executed again");
