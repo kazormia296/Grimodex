@@ -145,6 +145,27 @@ export function normalizeAgentEventDeleteExpected(
   };
 }
 
+export function agentApprovalRequiresBodyWrite(
+  toolName: string,
+  modelInput: Record<string, unknown>,
+): boolean {
+  if (toolName !== "apply_ai_tree_plan") return false;
+  const ops = modelInput.ops;
+  return (
+    Array.isArray(ops) &&
+    ops.some(
+      (op) =>
+        op !== null &&
+        typeof op === "object" &&
+        "op" in op &&
+        op.op === "create" &&
+        "synopsis" in op &&
+        typeof op.synopsis === "string" &&
+        op.synopsis.trim() !== "",
+    )
+  );
+}
+
 export interface AgentApprovalObservation {
   readonly basis: readonly AnalysisReadBasisEntryV1[] | null;
   readonly baseVersions:

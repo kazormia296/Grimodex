@@ -296,7 +296,9 @@ export interface MastraTurnOwnerOptions {
     command: string,
     payload: CommandArgs,
     senderId: number,
-  ) => CommandArgs | null;
+    backend: MastraTurnBackend,
+    identity: MainIssuedCallerIdentity,
+  ) => CommandArgs | null | Promise<CommandArgs | null>;
   readonly sendWriteCompleted?: (
     webContentsId: number,
     payload: unknown,
@@ -390,7 +392,7 @@ interface Turn {
   readonly writerSessionId: string;
   readonly currentSceneId: string | null;
   readonly chatMessageId: string;
-  readonly identity: unknown;
+  readonly identity: MainIssuedCallerIdentity;
   readonly controller: AbortController;
   sink: MainAgentAuditSink;
   handle: MainAgentAuditHandle | null;
@@ -1339,7 +1341,7 @@ export function createMastraTurnOwner(
       writerSessionId: request.writerSessionId,
       currentSceneId: request.currentSceneId,
       chatMessageId: request.chatMessageId,
-      identity: callerIdentity,
+      identity: callerIdentity as MainIssuedCallerIdentity,
       controller: new AbortController(),
       sink,
       handle: null,
@@ -1602,7 +1604,9 @@ export function createMastraTurnOwner(
                 const content = result.content as Record<string, unknown>;
                 const targetId = ["createdIds", "movedIds", "renamedIds"]
                   .flatMap((key) =>
-                    Array.isArray(content?.[key]) ? content[key] as unknown[] : [],
+                    Array.isArray(content?.[key])
+                      ? (content[key] as unknown[])
+                      : [],
                   )
                   .find((id): id is string => typeof id === "string");
                 sendWriteCompleted(turn.senderId, {
@@ -1671,13 +1675,16 @@ export function createMastraTurnOwner(
               mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
               agentAuthorityCapability: grant.capability,
             };
-            const bound = options.bindWriteCapability(
+            const bound = await options.bindWriteCapability(
               command,
               payload,
               turn.senderId,
+              backend,
+              turn.identity,
             );
             if (!bound)
               throw new Error("MASTRA_AGENT_WRITE_CAPABILITY_INVALID");
+            assertLive(turn);
             const content = await spec.run(
               backend,
               { payload: bound },

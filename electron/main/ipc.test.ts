@@ -274,6 +274,23 @@ function prepareApprovalCapability(
   };
 }
 
+function policyRow(structureWrite: boolean, bodyWrite: boolean) {
+  return nativeDbReadResult([
+    {
+      ai_policy: JSON.stringify({
+        preset: "custom",
+        toggles: {
+          chat: true,
+          analysis: true,
+          knowledgeWrite: true,
+          structureWrite,
+          bodyWrite,
+        },
+      }),
+    },
+  ]);
+}
+
 beforeEach(() => {
   mocks.handlers.clear();
   vi.clearAllMocks();
@@ -287,6 +304,174 @@ afterEach(() => {
 });
 
 describe("Agent approval capability exchange helpers", () => {
+  it.each([
+    ["structureWrite", null, false],
+    ["bodyWrite", "Opening scene", false],
+    ["bodyWrite", null, true],
+    ["none", "Opening scene", true],
+    ["unreadable", null, false],
+    ["expires during read", null, false],
+  ] as const)(
+    "rechecks current policy at IPC consumption, restriction=%s synopsis=%j",
+    async (restriction, synopsis, allowed) => {
+      const dbExecute = vi.fn(async () => policyRow(true, true));
+      const aiTreePlanApply = vi.fn(async () =>
+        JSON.stringify({ createdIds: ["scene-1"] }),
+      );
+      registerIpcRouter({
+        dbExecute,
+        aiTreePlanApply,
+      } as unknown as NapiBackendLike);
+      const op = {
+        op: "create",
+        tempId: "tmp:scene",
+        parentRef: null,
+        nodeType: "scene",
+        title: "Opening",
+        ...(synopsis === null ? {} : { synopsis }),
+      };
+      const modelInput = { kind: "scaffold", ops: [op] };
+      const grant = prepareApprovalCapability(
+        "apply_ai_tree_plan",
+        modelInput,
+        null,
+      );
+      const payload = agentCapabilityPayload(grant, {
+        ...modelInput,
+        sessionId: "session",
+        surface: "in-app-agent",
+        updatedAt: "2026-11-29T00:00:00Z",
+        model: "gpt-test",
+        traceId: null,
+        creates: [
+          {
+            tempId: op.tempId,
+            id: "scene-1",
+            nodeType: op.nodeType,
+            title: op.title,
+            sortOrder: "a0",
+            synopsis,
+            parentId: null,
+          },
+        ],
+        updates: [],
+        redo: false,
+        undoJournalId: null,
+        originalTransactionId: null,
+      });
+      const invoke = () =>
+        invokeHandler()({ sender: { id: 719 } }, "ai_tree_plan_apply", {
+          payload,
+        });
+
+      if (restriction === "unreadable") {
+        dbExecute.mockRejectedValue(new Error("policy read unavailable"));
+      } else if (restriction === "expires during read") {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        dbExecute.mockImplementationOnce(async () => {
+          await Promise.resolve();
+          vi.setSystemTime(Date.now() + AGENT_APPROVAL_CAPABILITY_TTL_MS + 1);
+          return policyRow(true, true);
+        });
+      } else {
+        dbExecute.mockResolvedValue(
+          policyRow(
+            restriction !== "structureWrite",
+            restriction !== "bodyWrite",
+          ),
+        );
+      }
+      expect((await invoke()).ok).toBe(allowed);
+      expect(dbExecute).toHaveBeenCalledTimes(1);
+      expect(aiTreePlanApply).toHaveBeenCalledTimes(allowed ? 1 : 0);
+
+      dbExecute.mockResolvedValue(policyRow(true, true));
+      expect((await invoke()).ok).toBe(false);
+      expect(aiTreePlanApply).toHaveBeenCalledTimes(allowed ? 1 : 0);
+    },
+  );
+
+  it.each(["sender", "window", "workspace"] as const)(
+    "refuses a grant when the %s changes during its policy read",
+    async (changed) => {
+      const { BrowserWindow } = await import("electron");
+      let senderDestroyed = false;
+      let windowDestroyed = false;
+      const sender = { id: 719, isDestroyed: () => senderDestroyed };
+      const dbExecute = vi.fn(async () => policyRow(true, true));
+      const agentForeshadowCreate = vi.fn(async () =>
+        JSON.stringify({ entityId: "foreshadow", undoJournalId: "journal" }),
+      );
+      const backend = {
+        dbExecute,
+        agentForeshadowCreate,
+        initializeProfileEgress: async () =>
+          JSON.stringify({
+            profileId: "profile",
+            callerEpoch: 1,
+            restricted: false,
+            handlesInvalidated: false,
+            inFlightStopped: true,
+            sqlPolicy: nativeSqlPolicyV3(),
+          }),
+        registerProfileEgressCaller: vi.fn(),
+        invalidateProfileEgressCallers: vi.fn(),
+      } as unknown as NapiBackendLike;
+      const gate = await createProfileEgressGate(backend);
+      gate.observeBackendEvent?.("workspace:opened", { path: "/first" });
+      const original = gate.issueCallerIdentity(sender.id);
+      registerIpcRouter(backend, {}, undefined, undefined, undefined, gate);
+      const input = { title: "Opening clue" };
+      const grant = prepareApprovalCapability(
+        "create_foreshadow",
+        input,
+        null,
+        sender.id,
+      );
+      const payload = agentCapabilityPayload(grant, {
+        ...input,
+        sessionId: "session",
+        foreshadowId: grant.expectedEntityId,
+        originalTransactionId: null,
+        undoJournalId: null,
+      });
+      const invoke = () =>
+        invokeHandler()({ sender }, "agent_foreshadow_create", { payload });
+      let returnPolicy!: (value: string) => void;
+      const policy = new Promise<string>((resolve) => {
+        returnPolicy = resolve;
+      });
+      dbExecute.mockReturnValueOnce(policy);
+      const fromWebContents = vi.mocked(BrowserWindow.fromWebContents);
+      const previous = fromWebContents.getMockImplementation() ?? (() => null);
+      try {
+        fromWebContents.mockReturnValue({
+          isDestroyed: () => windowDestroyed,
+        } as InstanceType<typeof BrowserWindow>);
+        const first = invoke();
+        await vi.waitFor(() => expect(dbExecute).toHaveBeenCalledOnce());
+        if (changed === "workspace") {
+          gate.observeBackendEvent?.("workspace:opened", { path: "/second" });
+          expect(gate.isIssuedCallerIdentity(original)).toBe(false);
+        } else if (changed === "sender") {
+          senderDestroyed = true;
+        } else {
+          windowDestroyed = true;
+        }
+        returnPolicy(policyRow(true, true));
+        expect((await first).ok).toBe(false);
+        expect(agentForeshadowCreate).not.toHaveBeenCalled();
+
+        senderDestroyed = false;
+        windowDestroyed = false;
+        expect((await invoke()).ok).toBe(false);
+        expect(agentForeshadowCreate).not.toHaveBeenCalled();
+      } finally {
+        fromWebContents.mockImplementation(previous);
+      }
+    },
+  );
+
   it("pins the 14 protected tools to both main commands and the manifest effects", () => {
     const protectedTools = [...AGENT_APPROVAL_PROTECTED_TOOLS].sort();
     expect(protectedTools).toHaveLength(14);
@@ -1931,7 +2116,7 @@ describe("registerIpcRouter fail-soft logging", () => {
       foreshadowId: grant.expectedEntityId,
     });
     expect(
-      consumeAndBindAgentAuthorityCapability(
+      await consumeAndBindAgentAuthorityCapability(
         "agent_foreshadow_create",
         { payload },
         Number.NaN,

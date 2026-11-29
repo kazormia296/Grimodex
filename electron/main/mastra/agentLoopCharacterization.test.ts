@@ -8,6 +8,7 @@ vi.mock("../../../src/features/chat/agent/toolTurnCache", () => ({
   beginAgentToolTurn: () => undefined,
 }));
 
+import type { AiAuditEventInput } from "../../shared/aiAuditEvents.js";
 import type { NapiBackendLike } from "../../shared/ipcContract.js";
 import { createMainAgentAuditSink } from "./agentAuditSink.js";
 import {
@@ -71,19 +72,18 @@ const TOOL_SNAPSHOT: AgentWireToolDefinition = {
 };
 
 function auditHarness(snapshotEvents = false) {
-  const events: unknown[] = [];
+  const events: AiAuditEventInput[] = [];
   const backend = {
     async aiAuditAppendBatch(
       _path: string,
       _project: string | null,
       batch: unknown,
     ) {
-      const appended = batch as unknown[];
+      const appended = batch as AiAuditEventInput[];
       events.push(...(snapshotEvents ? structuredClone(appended) : appended));
       return "{}";
     },
   } as unknown as Pick<NapiBackendLike, "aiAuditAppendBatch">;
-  let id = 0;
   const audit = createMainAgentAuditSink({
     backend,
     appVersion: "test",
@@ -91,7 +91,6 @@ function auditHarness(snapshotEvents = false) {
     expectedWorkspacePath: "/workspace",
     operationId: "characterization",
     now: () => 1,
-    randomUUID: () => `event-${id++}`,
   });
   return { audit, events };
 }
@@ -267,8 +266,10 @@ describe("4c-1 loop characterization", () => {
     checkReplay("step limit"));
   it("replays a completed tool step after abort and sends the same next request", () =>
     checkReplay("abort"));
+  it("replays the last completed tool step after the next send was dispatched and aborted in flight", () =>
+    checkReplay("in flight"));
 
-  async function checkReplay(boundary: "step limit" | "abort") {
+  async function checkReplay(boundary: "step limit" | "abort" | "in flight") {
     const kit = await loadMastraForTest();
     const user = { role: "user" as const, content: "start" };
     // 入れ子の各階層で、辞書順と異なる順序を wire に載せる。
@@ -285,7 +286,9 @@ describe("4c-1 loop characterization", () => {
         required: ["scope", "filter"],
       },
     };
-    const execute = vi.fn(async () => "found in chapter 2");
+    const execute = vi.fn(
+      async (args: typeof input) => `found in chapter ${args.scope.chapter}`,
+    );
     const options = {
       ...AGENT_CALL_OPTIONS,
       providerOptions: grimodexProviderOptions({
@@ -300,6 +303,7 @@ describe("4c-1 loop characterization", () => {
         observeResponse?: AgentObserveResponse;
         priorToolUses?: readonly AgentWireToolUse[];
       } = {},
+      sendAfterTool?: AgentSend,
     ) {
       const requests: AgentWireArgs[] = [];
       const { audit, events } = auditHarness(true);
@@ -307,10 +311,12 @@ describe("4c-1 loop characterization", () => {
         originalTools: [definition],
         audit,
         ...hooks,
-        send: async (args) => {
+        send: async (args, context) => {
           requests.push(structuredClone(args));
           if (args.messages.at(-1)?.role === "tool_result") {
-            return response("end_turn");
+            return sendAfterTool
+              ? sendAfterTool(args, context)
+              : response("end_turn");
           }
           return {
             blocks: [{ type: "tool_use", id: "call-1", name: "lookup", input }],
@@ -340,7 +346,22 @@ describe("4c-1 loop characterization", () => {
     await continuous.agent.generate([user], { ...options, maxSteps: 2 });
     expect(continuous.requests).toHaveLength(2);
     expect(execute).toHaveBeenCalledTimes(1);
+    const continuousInput = structuredClone(execute.mock.calls[0]![0]);
+    expect(continuousInput).toEqual(input);
     const next = continuous.requests[1]!;
+    function auditFor(events: AiAuditEventInput[], request: AgentWireArgs) {
+      return events
+        .filter((row) => row.executionId === request.auditContext.executionId)
+        .map(({ eventId: _eventId, executionId: _executionId, ...row }) => row);
+    }
+    const nextAudit = auditFor(continuous.events, next);
+    expect(nextAudit.map((row) => row.eventType)).toEqual([
+      "execution.started",
+      "request.prepared",
+      "request.dispatched",
+      "response.completed",
+      "execution.succeeded",
+    ]);
     expect(next.messages.slice(-2)).toEqual([
       {
         role: "assistant",
@@ -357,7 +378,17 @@ describe("4c-1 loop characterization", () => {
 
     execute.mockClear();
     const observeResponse = vi.fn<AgentObserveResponse>();
-    const firstStep = freshAgent({ observeResponse });
+    let rejectInFlight!: (error: Error) => void;
+    const pendingSend = vi.fn<AgentSend>(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectInFlight = reject;
+        }),
+    );
+    const firstStep = freshAgent(
+      { observeResponse },
+      boundary === "in flight" ? pendingSend : undefined,
+    );
     async function completedHistory() {
       if (boundary === "step limit") {
         const step = await firstStep.agent.generate([user], {
@@ -370,26 +401,58 @@ describe("4c-1 loop characterization", () => {
       const onAbort = vi.fn();
       type Step = Awaited<ReturnType<typeof firstStep.agent.generate>>;
       const finished: Step["response"]["messages"][] = [];
-      await firstStep.agent.generate([user], {
+      const generation = firstStep.agent.generate([user], {
         ...options,
         maxSteps: 2,
         abortSignal: controller.signal,
         onStepFinish(step) {
           // 完了した段の SDK 履歴を、generate の終端を待たずに取得する。
           finished.push(structuredClone(step.response.messages));
-          controller.abort();
+          if (boundary === "abort") controller.abort();
         },
         onAbort,
       });
+      if (boundary === "in flight") {
+        await vi.waitFor(() => expect(pendingSend).toHaveBeenCalledTimes(1));
+        const [attempt, { signal }] = pendingSend.mock.calls[0]!;
+        const rows = () => auditFor(firstStep.events, attempt);
+        expect(JSON.stringify(rows())).toBe(
+          JSON.stringify(nextAudit.slice(0, 3)),
+        );
+        expect(finished).toHaveLength(1);
+        expect(JSON.stringify(withoutExecutionId(attempt))).toBe(
+          JSON.stringify(withoutExecutionId(next)),
+        );
+        controller.abort();
+        expect(signal?.aborted).toBe(true);
+        // Native の送信は Stop と独立して settle する。この合成送信は応答を返す前に失敗する。
+        rejectInFlight(
+          new Error("synthetic transport closed without a response"),
+        );
+        await vi.waitFor(() =>
+          expect(rows().map((row) => row.eventType)).toEqual([
+            "execution.started",
+            "request.prepared",
+            "request.dispatched",
+            "execution.failed",
+          ]),
+        );
+      }
+      await generation;
       expect(onAbort).toHaveBeenCalledTimes(1);
       expect(finished).toHaveLength(1);
       return finished[0];
     }
     const history = await completedHistory();
-    expect(firstStep.requests).toHaveLength(1);
-    expect(eventCount(firstStep.events, "request.prepared")).toBe(1);
+    const oldAttempts = boundary === "in flight" ? 2 : 1;
+    expect(firstStep.requests).toHaveLength(oldAttempts);
+    expect(eventCount(firstStep.events, "request.prepared")).toBe(oldAttempts);
     expect(observeResponse).toHaveBeenCalledTimes(1);
     expect(execute).toHaveBeenCalledTimes(1);
+    expect(execute.mock.calls[0]![0]).toEqual(continuousInput);
+    expect(auditFor(firstStep.events, firstStep.requests[0]!)).toEqual(
+      auditFor(continuous.events, continuous.requests[0]!),
+    );
     expect(history?.map((message) => message.role)).toEqual([
       "assistant",
       "tool",
@@ -418,6 +481,15 @@ describe("4c-1 loop characterization", () => {
       expect(JSON.stringify(prepared?.messages)).toBe(
         JSON.stringify(resumed.requests[0]!.messages),
       );
+      if (restoreOrder) {
+        const retried = resumed.requests[0]!;
+        expect(
+          firstStep.requests.map((request) => request.auditContext.executionId),
+        ).not.toContain(retried.auditContext.executionId);
+        expect(JSON.stringify(auditFor(resumed.events, retried))).toBe(
+          JSON.stringify(nextAudit),
+        );
+      }
       return resumed.requests[0]!;
     }
     function withoutExecutionId(request: AgentWireArgs) {

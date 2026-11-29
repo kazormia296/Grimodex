@@ -14,6 +14,7 @@ import {
   type AgentApprovalExpected,
   type AgentApprovalObservation,
   agentApprovalExpectedKind,
+  agentApprovalRequiresBodyWrite,
   agentTreePlanRequiresVersion,
   normalizeAgentEventDeleteExpected,
 } from "./agentApprovalProtectedTools.js";
@@ -347,24 +348,6 @@ function hasExpectedTarget(
   return expected.kind === "delete_event";
 }
 
-function hasSynopsis(request: AgentApprovalRequest): boolean {
-  if (request.toolName !== "apply_ai_tree_plan") return false;
-  const ops = request.modelInput.ops;
-  return (
-    Array.isArray(ops) &&
-    ops.some(
-      (op) =>
-        op !== null &&
-        typeof op === "object" &&
-        "op" in op &&
-        op.op === "create" &&
-        "synopsis" in op &&
-        typeof op.synopsis === "string" &&
-        op.synopsis.trim() !== "",
-    )
-  );
-}
-
 function summaryBytes(value: string): number {
   return new TextEncoder().encode(value).byteLength;
 }
@@ -456,7 +439,7 @@ export function createAgentApprovalExchange<
     try {
       if (!(await dependencies.isPolicyAllowed(request))) return false;
       return (
-        !hasSynopsis(request) ||
+        !agentApprovalRequiresBodyWrite(request.toolName, request.modelInput) ||
         (await dependencies.isPolicyAllowed(request, "bodyWrite"))
       );
     } catch {
