@@ -560,6 +560,14 @@ GDV/1が許さないもの: この確認は PUB-G・Graph の公開・新しい 
 
 承認の範囲と効力: 範囲の正本は、draftの§2〜§4（規則、残る制限、脅威モデル）である。この確認は、PUB-Gの公開、凍結、閾値・Gold・評価の規則の変更、新しい送信先、保存する列・表の追加を許可しない。
 
+2026-11-29補足（K3/2の区分の構成への追加。構造抽出の引き継ぎの読み取り）: 次の1行が、ユーザーの構造化質問（AskUserQuestion）への回答で記録された。確認の日時は2026-11-29（JST。正確な受信時刻は会話記録のtimestamp）。質問と回答の原文は確認の記録による（`claude/nir1-contracts` の commit `d650396d294e0c67a69ce937e3a2498a54f89718`、追記33）。実装は、訂正の規則の当て直し（ERM PR 3の3本目）のmergeの後。
+
+| # | draftRef#contractId（略称） | 取り込んだdraft | SHA-256 |
+| - | --------------------------- | --------------- | ------- |
+| K3/2CR-1 | `nir1-d2a-codex-carryover-read-proposal/1#caller-profile-egress`（K3/2の区分の構成の `own-data-read` へのcommand 1件の追加） | [nir1-d2a-codex-carryover-read-proposal-1-draft.md](nir1-d2a-codex-carryover-read-proposal-1-draft.md) | `879d8066c3eacd1015d25a981dea46e83d6110fa9e9c98effc69732c8ee0858a` |
+
+承認の範囲と効力: 範囲の正本はdraftの§1と§2で、台帳は別の列挙を持たない。draftのStatus行は確認前の版のままにする（確認したbytesを変えないため。効力はこの行と確認の記録による）。この確認は、新しい送信先、保存範囲の拡大、閾値の緩和、公開を許可しない。
+
 ### R0 security contract proposal (draft)
 
 `draftRef`: R0でmerge済みのproposal/3五つのcontract rowと、PR #579で記録したOption Bのtyped rowは、それぞれのscopeだけを記録する。typed rowはexact user confirmationにより明示批准済み・契約として有効である。`graph-limited-binding` のproposal/5も、既存proposal/3の確認済みscopeを置き換えず、容量境界のmaterial deltaとして同じexact user confirmationにより明示確認済み・契約として有効である。2026-10-12には、`graph-limited-binding` のproposal/6（proposal/5の資源の値と受入れだけの改訂）と、新しい七つ目の `nir1-defensive-resource-limits` rowも、それぞれのexact user confirmationにより明示確認済み・契約として有効になった。proposal/5の節は確認時点の文面に戻した履歴で、資源の値はproposal/6の節が置き換える。これはレビューとユーザー確認のためのboundedな提案であり、新しいauthority、保存表、IPC、policy、runtime、consumer、activationを追加しない。L0〜L5の `nir1-product-tm/1` の範囲は変更しない。六つ目のrowは各contractIdのscopeだけを確認し、downstream threat modelはdraftのままとする。trusted／untrusted actor、攻撃範囲、防御、保存・保持、データ分類、endpoint、acceptance conditionのmaterial changeは再確認を要する。以下の「確認後に開くlane」は実装着手を意味せず、runtime／consumer activationは別途未完了のままとする。
