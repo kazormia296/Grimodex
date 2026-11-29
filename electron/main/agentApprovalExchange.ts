@@ -13,7 +13,9 @@ import {
   AGENT_APPROVAL_VERSIONED_TOOLS,
   type AgentApprovalExpected,
   type AgentApprovalObservation,
+  agentApprovalExpectedKind,
   agentTreePlanRequiresVersion,
+  normalizeAgentEventDeleteExpected,
 } from "./agentApprovalProtectedTools.js";
 
 export const AGENT_APPROVAL_WAIT_TIMEOUT_MS = 30 * 60 * 1000;
@@ -142,8 +144,14 @@ function cloneFrozenJson<T>(value: T): T {
   return cloned;
 }
 
-function snapshotTarget(target: AgentApprovalTarget): AgentApprovalTarget {
-  return cloneFrozenJson(target);
+function snapshotObservation<T extends AgentApprovalObservation>(
+  observation: T,
+): T {
+  if (observation.expected?.kind !== "delete_event")
+    return cloneFrozenJson(observation);
+  const expected = normalizeAgentEventDeleteExpected(observation.expected);
+  if (!expected) throw new Error("invalid event delete observation");
+  return cloneFrozenJson({ ...observation, expected });
 }
 
 function canonicalBasis(
@@ -211,42 +219,24 @@ function sameExpected(
   left: AgentApprovalExpected | null,
   right: AgentApprovalExpected | null,
 ): boolean {
-  const key = (expected: AgentApprovalExpected | null) =>
-    expected === null
-      ? null
-      : expected.kind === "scene_event_link"
-        ? [expected.kind, expected.linkIncarnation, expected.eventVersion]
-        : [
-            expected.kind,
-            expected.related,
-            expected.causeVersion,
-            expected.effectVersion,
-          ];
-  return JSON.stringify(key(left)) === JSON.stringify(key(right));
-}
-
-function sameTarget(
-  left: AgentApprovalTarget,
-  right: AgentApprovalTarget,
-): boolean {
-  const expectedKey = (expected: AgentApprovalExpected | null) => {
-    if (!expected) return null;
-    return expected.kind === "scene_event_link"
-      ? [expected.kind, expected.linkIncarnation, expected.eventVersion]
-      : [
+  const key = (expected: AgentApprovalExpected | null) => {
+    if (expected === null) return null;
+    switch (expected.kind) {
+      case "delete_event":
+        // Both snapshots have the canonical child sets and field order.
+        return expected;
+      case "scene_event_link":
+        return [expected.kind, expected.linkIncarnation, expected.eventVersion];
+      case "event_relation":
+        return [
           expected.kind,
           expected.related,
           expected.causeVersion,
           expected.effectVersion,
         ];
+    }
   };
-  return (
-    sameBasis(left.basis, right.basis) &&
-    canonicalVersions(left.baseVersions) ===
-      canonicalVersions(right.baseVersions) &&
-    JSON.stringify(expectedKey(left.expected)) ===
-      JSON.stringify(expectedKey(right.expected))
-  );
+  return JSON.stringify(key(left)) === JSON.stringify(key(right));
 }
 
 function targetVersion(
@@ -331,13 +321,12 @@ function hasExpectedTarget(
   request: AgentApprovalRequest,
   target: AgentApprovalTarget,
 ): boolean {
-  if (
-    request.toolName === "stamp_scene_event" ||
-    request.toolName === "unstamp_scene_event"
-  ) {
-    const expected = target.expected;
+  const kind = agentApprovalExpectedKind(request.toolName);
+  const expected = target.expected;
+  if (expected === null) return kind === null;
+  if (expected.kind !== kind) return false;
+  if (expected.kind === "scene_event_link") {
     return (
-      expected?.kind === "scene_event_link" &&
       // '' は schema 16 より前の紐付けの行で「関係がある」。null だけが「関係が無い」。
       (expected.linkIncarnation === null ||
         typeof expected.linkIncarnation === "string") &&
@@ -345,13 +334,8 @@ function hasExpectedTarget(
       expected.eventVersion >= 0
     );
   }
-  if (
-    request.toolName === "add_event_relation" ||
-    request.toolName === "remove_event_relation"
-  ) {
-    const expected = target.expected;
+  if (expected.kind === "event_relation") {
     return (
-      expected?.kind === "event_relation" &&
       typeof expected.related === "boolean" &&
       Number.isSafeInteger(expected.causeVersion) &&
       expected.causeVersion >= 0 &&
@@ -359,7 +343,8 @@ function hasExpectedTarget(
       expected.effectVersion >= 0
     );
   }
-  return target.expected === null;
+  // snapshotObservation already validated the complete delete_event child sets.
+  return expected.kind === "delete_event";
 }
 
 function hasSynopsis(request: AgentApprovalRequest): boolean {
@@ -592,14 +577,14 @@ export function createAgentApprovalExchange<
     let target: AgentApprovalTarget | null;
     try {
       const resolved = await dependencies.readTarget(request);
-      target = resolved === null ? null : snapshotTarget(resolved);
+      target = resolved === null ? null : snapshotObservation(resolved);
     } catch {
       target = null;
     }
     let targetMatches = false;
     if (target !== null) {
       try {
-        targetMatches = sameTarget(originalTarget, target);
+        targetMatches = sameObservation(originalTarget, target);
       } catch {
         targetMatches = false;
       }
@@ -700,7 +685,8 @@ export function createAgentApprovalExchange<
         modelInput = cloneFrozenJson(input.modelInput);
         if (!Object.hasOwn(input, "observed"))
           throw new Error("observed missing");
-        observed = cloneFrozenJson(input.observed);
+        observed =
+          input.observed === null ? null : snapshotObservation(input.observed);
       } catch {
         return { kind: "refused", reason: "input_unsupported" };
       }
@@ -730,7 +716,7 @@ export function createAgentApprovalExchange<
       let target: AgentApprovalTarget | null;
       try {
         const resolved = await dependencies.readTarget(captured);
-        target = resolved === null ? null : snapshotTarget(resolved);
+        target = resolved === null ? null : snapshotObservation(resolved);
       } catch {
         target = null;
       }

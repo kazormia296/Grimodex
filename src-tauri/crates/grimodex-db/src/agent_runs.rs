@@ -175,12 +175,15 @@ fn insert_run(tx: &Transaction<'_>, run: &RunStart<'_>) -> Result<()> {
         |row| row.get(0),
     )?;
     ensure!(belongs, "AGENT_RUN_SESSION_PROJECT_MISMATCH");
+    // DR-A3-8: Mastra runs cannot resume until MP-9 re-entry is supported.
+    let reason =
+        (run.route == RunRoute::Mastra).then_some(NotResumableReason::RouteUnsupported.sql());
     tx.execute(
         "INSERT INTO agent_runs
             (run_id,root_run_id,project_id,chat_session_id,turn_id,route,
              origin_user_message_id,origin_assistant_message_id,model_provider_id,model_id,
-             endpoint_hash,execution_owner,status)
-         VALUES (?1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'running')",
+             endpoint_hash,execution_owner,status,resumable,not_resumable_reason)
+         VALUES (?1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'running',?12,?13)",
         params![
             run.run_id,
             run.project_id,
@@ -192,7 +195,9 @@ fn insert_run(tx: &Transaction<'_>, run: &RunStart<'_>) -> Result<()> {
             run.model_provider_id,
             run.model_id,
             run.endpoint_hash,
-            run.execution_owner
+            run.execution_owner,
+            reason.is_none(),
+            reason
         ],
     )?;
     Ok(())
@@ -432,6 +437,9 @@ pub struct RunStatus {
 
 impl RunStatus {
     fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let resumable: bool = row.get(6)?;
+        // Older workspaces could store a Mastra run with the schema default, resumable=1.
+        let unsupported = resumable && row.get::<_, String>(12)? == RunRoute::Mastra.sql();
         Ok(Self {
             run_id: row.get(0)?,
             project_id: row.get(1)?,
@@ -439,10 +447,14 @@ impl RunStatus {
             execution_owner: row.get(3)?,
             status: row.get(4)?,
             version: row.get(5)?,
-            resumable: row.get(6)?,
+            resumable: resumable && !unsupported,
             terminal_reason: row.get(7)?,
             interrupt_reason: row.get(8)?,
-            not_resumable_reason: row.get(9)?,
+            not_resumable_reason: if unsupported {
+                Some(NotResumableReason::RouteUnsupported.sql().into())
+            } else {
+                row.get(9)?
+            },
             resume_block_detail: row.get(10)?,
             finalizing_target_reason: row.get(11)?,
         })
@@ -455,7 +467,7 @@ pub fn get_run_status(db: &Database, run_id: &str) -> Result<Option<RunStatus>> 
             .query_row(
                 "SELECT run_id,project_id,chat_session_id,execution_owner,status,version,resumable,
                     terminal_reason,interrupt_reason,not_resumable_reason,resume_block_detail,
-                    finalizing_target_reason
+                    finalizing_target_reason,route
                    FROM agent_runs WHERE run_id=?1",
                 [run_id],
                 RunStatus::from_row,
@@ -467,7 +479,7 @@ pub fn get_run_status(db: &Database, run_id: &str) -> Result<Option<RunStatus>> 
 pub(crate) const UNFINISHED_RUN_FOR_SESSION_SQL: &str =
     "SELECT run_id,project_id,chat_session_id,execution_owner,status,version,resumable,
             terminal_reason,interrupt_reason,not_resumable_reason,resume_block_detail,
-            finalizing_target_reason
+            finalizing_target_reason,route
        FROM agent_runs WHERE chat_session_id=?1
         AND status IN ('running','waiting_user','waiting_approval','finalizing','interrupted')";
 
@@ -716,10 +728,10 @@ fn require_claim_target(
 ) -> Result<(String, String, String)> {
     let target = conn
         .query_row(
-            "SELECT project_id,root_run_id,chat_session_id,resumable
+            "SELECT project_id,root_run_id,chat_session_id,resumable AND route<>?4
                FROM agent_runs WHERE run_id=?1 AND execution_owner=?2
                 AND status='interrupted' AND version=?3",
-            params![run_id, owner, version],
+            params![run_id, owner, version, RunRoute::Mastra.sql()],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -774,11 +786,17 @@ pub fn claim_run(db: &Database, claim: ClaimRequest<'_>) -> Result<Option<ClaimR
             immediate(db, |tx| {
                 if let Some(response) = load_idempotent_response(tx, &request)? {
                     let result: ClaimResult = serde_json::from_value(response)?;
-                    ensure!(
-                        matches!(read_owned_state(tx, run_id)?, Some((owner, state))
-                            if owner == new_owner && state == result),
-                        "AGENT_RUN_CLAIM_REPLAY_STALE"
-                    );
+                    ensure!(result.run_id == run_id, "AGENT_RUN_CLAIM_REPLAY_STALE");
+                    let route: String = tx
+                        .query_row(
+                            "SELECT route FROM agent_runs WHERE run_id=?1 AND execution_owner=?2
+                          AND version=?3 AND status=?4",
+                            params![run_id, new_owner, result.version, result.status],
+                            |row| row.get(0),
+                        )
+                        .optional()?
+                        .context("AGENT_RUN_CLAIM_REPLAY_STALE")?;
+                    ensure!(route != RunRoute::Mastra.sql(), "AGENT_RUN_NOT_RESUMABLE");
                     return Ok(Some(result));
                 }
                 let (project_id, root_run_id, chat_session_id) =

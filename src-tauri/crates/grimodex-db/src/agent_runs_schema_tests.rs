@@ -894,7 +894,7 @@ fn schema_leaves_extensible_vocabulary_unchecked() {
 }
 
 #[test]
-fn run_routes_persist_canonical_values() {
+fn run_routes_persist_canonical_values_and_resume_support() {
     let db = current_schema_memory().expect("schema");
     let routes = [
         (RunRoute::Legacy, "legacy"),
@@ -907,17 +907,128 @@ fn run_routes_persist_canonical_values() {
         let mut run = start(name, name, "owner");
         run.route = route;
         agent_runs::start_run(&db, &run).expect("start");
-        let stored: String = db
+        let (stored, resumable, reason): (String, bool, Option<String>) = db
             .with_conn(|conn| {
                 Ok(conn.query_row(
-                    "SELECT route FROM agent_runs WHERE run_id=?1",
+                    "SELECT route,resumable,not_resumable_reason FROM agent_runs WHERE run_id=?1",
                     [name],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?)
             })
             .expect("read route");
         assert_eq!(stored, name);
+        assert_eq!(resumable, route != RunRoute::Mastra);
+        assert_eq!(
+            reason.as_deref(),
+            (route == RunRoute::Mastra).then_some("route_unsupported")
+        );
     }
+}
+
+#[test]
+fn older_mastra_run_is_not_offered_or_claimed() {
+    let db = current_schema_memory().expect("schema");
+    seed(&db, &["s"]);
+    agent_runs::start_run(&db, &start("r", "s", "old")).expect("start");
+    // A v50 row written before DR-A3-8 was enforced has resumable=1 and no reason.
+    db.with_conn(|conn| {
+        conn.execute("UPDATE agent_runs SET route='mastra' WHERE run_id='r'", [])?;
+        Ok(())
+    })
+    .expect("seed historical Mastra route");
+    agent_runs::interrupt_run(
+        &db,
+        "r",
+        "old",
+        ActiveStatus::Running,
+        0,
+        InterruptReason::AppShutdown,
+    )
+    .expect("interrupt");
+    let status = agent_runs::get_run_status(&db, "r")
+        .expect("get status")
+        .expect("run");
+    assert!(!status.resumable);
+    assert_eq!(
+        status.not_resumable_reason.as_deref(),
+        Some("route_unsupported")
+    );
+    for gate in [
+        ResumeGate::Allowed,
+        ResumeGate::Blocked(ResumeBlockReason::AiPolicy),
+    ] {
+        let claim = ClaimRequest {
+            run_id: "r",
+            old_owner: "old",
+            new_owner: "new",
+            expected_version: 1,
+            request_id: "claim",
+            gate,
+            answer: None,
+        };
+        assert_eq!(
+            agent_runs::claim_run(&db, claim).unwrap_err().to_string(),
+            "AGENT_RUN_NOT_RESUMABLE"
+        );
+    }
+    assert_eq!(
+        agent_runs::get_unfinished_run_for_session(&db, "s").expect("read unfinished"),
+        Some(status)
+    );
+    agent_runs::mark_not_resumable(
+        &db,
+        "r",
+        "old",
+        "interrupted",
+        NotResumableReason::HiddenSourceRead,
+    )
+    .expect("persist a specific reason");
+    assert_eq!(
+        agent_runs::get_run_status(&db, "r")
+            .unwrap()
+            .unwrap()
+            .not_resumable_reason
+            .as_deref(),
+        Some("hidden_source_read")
+    );
+}
+
+#[test]
+fn older_successful_mastra_claim_cannot_be_replayed() {
+    let db = current_schema_memory().expect("schema");
+    seed(&db, &["s"]);
+    agent_runs::start_run(&db, &start("r", "s", "old")).expect("start");
+    agent_runs::interrupt_run(
+        &db,
+        "r",
+        "old",
+        ActiveStatus::Running,
+        0,
+        InterruptReason::AppShutdown,
+    )
+    .expect("interrupt");
+    let claim = || ClaimRequest {
+        run_id: "r",
+        old_owner: "old",
+        new_owner: "new",
+        expected_version: 1,
+        request_id: "existing-claim",
+        gate: ResumeGate::Allowed,
+        answer: None,
+    };
+    agent_runs::claim_run(&db, claim())
+        .expect("seed historical claim")
+        .expect("claim result");
+    db.with_conn(|conn| {
+        conn.execute("UPDATE agent_runs SET route='mastra' WHERE run_id='r'", [])?;
+        Ok(())
+    })
+    .expect("seed historical Mastra route");
+    assert_eq!(
+        agent_runs::claim_run(&db, claim()).unwrap_err().to_string(),
+        "AGENT_RUN_NOT_RESUMABLE"
+    );
+    assert_eq!(run_state(&db, "r"), ("running".into(), 2, "new".into()));
 }
 
 #[test]
