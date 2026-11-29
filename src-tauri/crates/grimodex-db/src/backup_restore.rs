@@ -2221,14 +2221,14 @@ mod tests {
         source
             .execute_batch("CREATE TABLE content(body TEXT); INSERT INTO content VALUES ('work')")
             .expect("write content");
-        let offset: usize = source.query_row(
+        let offset: i64 = source.query_row(
             "SELECT (rootpage - 1) * page_size FROM sqlite_schema, pragma_page_size WHERE name='content'",
             [], |row| row.get(0),
         ).expect("offset of content B-tree page");
         drop(source);
         let mut bytes = std::fs::read(&live).expect("source pages");
         // An invalid page type leaves the schema and SQLite header readable.
-        bytes[offset] = 0xff;
+        bytes[usize::try_from(offset).expect("valid table page offset")] = 0xff;
         std::fs::write(&live, &bytes).expect("damage table page");
 
         drop(capture_live_snapshot(&live).expect("page-level backup still succeeds"));
