@@ -87,3 +87,9 @@ MP-8 は `grimodex-node`／shared IPC contract の command、Rust DB、main adap
 - OM adapter は observational-memory の read／write command に写す。OM capability は true、partial thread update は true、run fencing と atomic WM merge は false。WM は Mastra API が文字列 callback で Rust merge が JSON object patch のため、atomic を宣言しない。`dangerouslyClearAll` は専用 clear command が無いため拒否を維持。
 - Vector index は project ID で namespace 化する。upsert は metadata の `messageId` を Rust の `message_id` に写し、Rust が同一 project の非 restricted message であることを検証する。`deleteVectors` は ID と `message_id.$in` の両方を扱い、message delete の FK cascade を実 N-API pipeline で確認する。
 - 新しい保存表・送信先・provider dispatch は加えない。既存の Mastra 脅威モデルと M closed の範囲内で、main-only adapter の試験を追加した。実 Mastra の呼び順は本変更では検証していない。
+
+### M を閉じた段階での W1・W8 の確認
+
+- M の試験入口では、main の turn owner が有効な間だけ、SDK の storage／vector adapter にその世代の Native コマンドを渡す。workspace 切替・profile 制限・quit では既存 participant が受付を閉じる。終了済み turn の新規呼出しと、旧世代の戻り値を拒む。
+- 待ち時間を超えても、開始済みのコマンドは Native の Promise が確定するまで数える。切替の lease を戻した後も、その前の世代のコマンドが残る間は次の M turn を受け付けない。profile 制限と quit の受付は再開しない。製品の main は M の participant を渡していない。
+- Native 側の [#1259](https://github.com/kazormia296/Grimodex/pull/1259) は、`memory_*` を受け付けた時点の workspace を記録し、worker が SQL を実行する前に同じ世代かを照合する。main の受付と Native の照合を組み合わせることで、切替前のコマンドが切替後の DB に書き込むことを防ぐ。背景モデルの終了、監査の終端、Native の終了証跡をそろえる作業は残る。

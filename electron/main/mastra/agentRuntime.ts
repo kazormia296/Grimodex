@@ -41,15 +41,13 @@ import type {
   AgentSend,
   AgentWireToolDefinition,
 } from "./agentWire.js";
-import type {
-  NapiMemoryBackendLike,
-  NapiMemoryVectorBackendLike,
-} from "./napiMemoryBackend.js";
+import type { ScopedMemoryBackend } from "./napiMemoryBackend.js";
 import { NativeMemoryStorage } from "./nativeMemoryStorage.js";
 import { NativeMemoryVector } from "./nativeMemoryVector.js";
 import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "../../shared/mastraWriteToolDefinitions.js";
 
 export type { MastraAgentToolBinding } from "./agentToolAdapter.js";
+export type { MemoryRuntimeOwner } from "./memoryRuntimeOwner.js";
 
 /** M4 read and MP-5 UI tools; the bundle test pins these names to shared definitions. */
 export const MASTRA_AGENT_TOOL_ALLOWLIST: readonly string[] = Object.freeze([
@@ -115,7 +113,7 @@ export interface MastraAgentTurnInput {
   }[];
   /** Omitted while flag M is closed; supplied only by its journey seam. */
   readonly memory?: {
-    readonly backend: NapiMemoryBackendLike & NapiMemoryVectorBackendLike;
+    readonly backend: ScopedMemoryBackend;
     readonly projectId: string;
     readonly chatSessionId: string;
   };

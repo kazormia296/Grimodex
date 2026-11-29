@@ -30,6 +30,7 @@ import {
   type MastraAgentTurnInput,
 } from "./agentRuntime.js";
 import { NativeMemoryVector } from "./nativeMemoryVector.js";
+import { MemoryRuntimeOwner } from "./memoryRuntimeOwner.js";
 
 const ROUTE = {
   thinking: null,
@@ -109,8 +110,12 @@ describe("Mastra Memory flag M seam", () => {
   });
 
   it("uses the Native adapters when flag M is open", async () => {
-    await createMastraAgentRuntime().runTurn(
-      turn({ backend: mockBackend(), projectId: "p1", chatSessionId: "s1" }),
+    await new MemoryRuntimeOwner(mockBackend()).withTurn(
+      () => {},
+      (backend) =>
+        createMastraAgentRuntime().runTurn(
+          turn({ backend, projectId: "p1", chatSessionId: "s1" }),
+        ),
     );
 
     const memory = mocks.configs[0]?.memory;
