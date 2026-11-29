@@ -150,6 +150,11 @@ import {
   buildUserPrompt as buildInlineUserPrompt,
 } from "@/features/editor/inlineAi/inlineAiApi";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
+import { registerEditorDocument } from "@/features/editor/inlineAi/editorDocumentRegistry";
+import {
+  isInlineAiPeerLocked,
+  peerPersistedBindingDisposition,
+} from "@/features/editor/inlineAi/inlineAiPeerGuard";
 import type { InlineAiCommand } from "@/features/editor/inlineAi/inlineAiTypes";
 import { resolvePhoneEditorGroup } from "@/features/editor/phoneEditorGroup";
 import { useTabStore } from "@/features/editor/tabStore";
@@ -554,6 +559,10 @@ export function EditorPane({
   } = useEditorDocumentSession();
   const activeLoadedDocumentKey =
     loadedDocumentKey?.id === nodeId ? loadedDocumentKey : null;
+  const sceneDocumentKey =
+    activeNode?.nodeType === "scene" && activeLoadedDocumentKey?.kind === "tree"
+      ? activeLoadedDocumentKey
+      : null;
   const documentTargetKey = useMemo<DocumentKey | null>(
     () =>
       isEntryMode
@@ -922,19 +931,93 @@ export function EditorPane({
       editorInstanceId,
       recoveryProvider,
     );
+    const encodedSceneKey =
+      sceneDocumentKey && encodeDocumentKey(sceneDocumentKey);
+    let deferredInlineAiPeerWrite: {
+      editor: NonNullable<typeof editorRef.current>;
+      projectionKey: string;
+    } | null = null;
+    let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
+    const unsubscribeInlineAi = sceneDocumentKey
+      ? useInlineAiStore.subscribe((ai, previous) => {
+          if (
+            !deferredInlineAiPeerWrite ||
+            ai.status !== "idle" ||
+            previous.status === "idle"
+          ) {
+            return;
+          }
+          clearTimeout(reconcileTimer);
+          // Accept/Reject dispatch the final deletion or marks after reset().
+          reconcileTimer = setTimeout(() => {
+            const deferred = deferredInlineAiPeerWrite;
+            if (!deferred) return;
+            if (
+              editorRef.current !== deferred.editor ||
+              deferred.editor.isDestroyed ||
+              !inputProjectionReadyRef.current ||
+              inputProjectionKeyRef.current !== deferred.projectionKey ||
+              loadedDocumentKeyRef.current !== sceneDocumentKey
+            ) {
+              deferredInlineAiPeerWrite = null;
+              return;
+            }
+            const activeAi = useInlineAiStore.getState();
+            if (
+              activeAi.status !== "idle" &&
+              activeAi.activeDocumentKey === encodedSceneKey
+            ) {
+              return;
+            }
+            deferredInlineAiPeerWrite = null;
+            const external = useExternalWriteStore.getState();
+            // Reload is shared by both panes, so protect drafts in either pane.
+            if (
+              isDirtyRef.current ||
+              useEditorSessionStore.getState().isDocumentDirty(sceneDocumentKey)
+            ) {
+              external.pushConflict({
+                documentKey: sceneDocumentKey,
+                sceneId: sceneDocumentKey.id,
+                domain: "editor",
+                opType: "doc.step",
+                entityId: sceneDocumentKey.id,
+              });
+            } else {
+              external.bumpReloadNonce(sceneDocumentKey);
+            }
+          }, 0);
+        })
+      : undefined;
     const persistedBindingHandler = (
       binding: Parameters<typeof mutationGate.advancePeerSave>[0],
       persistedContent?: object,
     ) => {
-      if (!inputProjectionReadyRef.current || isDirtyRef.current) return;
+      if (!inputProjectionReadyRef.current) return;
       const currentBinding = mutationGate.captureSave()?.binding;
-      if (
-        !currentBinding ||
-        binding.loadedVersion < currentBinding.loadedVersion
-      ) {
+      const currentEditor = editorRef.current;
+      const ai = useInlineAiStore.getState();
+      const disposition = peerPersistedBindingDisposition({
+        currentVersion: currentBinding?.loadedVersion,
+        incomingVersion: binding.loadedVersion,
+        dirty: isDirtyRef.current,
+        ownsInlineAiDiff:
+          sceneDocumentKey !== null &&
+          currentEditor !== null &&
+          isInlineAiSaveBlocked({
+            inlineAiStatus: ai.status,
+            activeEditor: ai.activeEditor,
+            editor: currentEditor,
+          }),
+      });
+      if (disposition === "ignore") return;
+      if (disposition === "defer" && currentEditor) {
+        deferredInlineAiPeerWrite = {
+          editor: currentEditor,
+          projectionKey: inputProjectionKeyRef.current,
+        };
         return;
       }
-      const currentEditor = editorRef.current;
       if (persistedContent && currentEditor && !currentEditor.isDestroyed) {
         // 自分の autosave は editor を read-only にしないので、peer の保存の通知が
         // 日本語の変換中に届きうる。変換中の setContent は入力を乱すので、変換が
@@ -979,6 +1062,8 @@ export function EditorPane({
     );
     persistedBindingHandlerRef.current = persistedBindingHandler;
     return () => {
+      unsubscribeInlineAi?.();
+      clearTimeout(reconcileTimer);
       if (persistedBindingHandlerRef.current === persistedBindingHandler) {
         persistedBindingHandlerRef.current = null;
       }
@@ -1010,6 +1095,7 @@ export function EditorPane({
     mutationGate,
     runProgrammaticProjectionUpdate,
     saveFn,
+    sceneDocumentKey,
   ]);
 
   // Sync isDirty to the tab store for unsaved-changes detection
@@ -1404,6 +1490,22 @@ export function EditorPane({
   );
 
   const editorViewReady = useEditorViewReady(editor);
+  const isLockedByPeerDiff = useInlineAiStore(
+    (s) =>
+      editor !== null &&
+      sceneDocumentKey !== null &&
+      isInlineAiPeerLocked(s, editor, encodeDocumentKey(sceneDocumentKey)),
+  );
+  useLayoutEffect(() => {
+    if (!editor || !sceneDocumentKey) return;
+    const encoded = encodeDocumentKey(sceneDocumentKey);
+    return registerEditorDocument(editor, () =>
+      inputProjectionReadyRef.current &&
+      loadedDocumentKeyRef.current === sceneDocumentKey
+        ? encoded
+        : null,
+    );
+  }, [editor, sceneDocumentKey]);
   // Preserve the historical variable name at the editor-admission boundary,
   // but make it the committed loaded key.  The render-time target above is
   // still used for external reload/conflict routing only.
@@ -2220,6 +2322,14 @@ export function EditorPane({
         // local dirty draft or advance its OCC baseline from a queued peer
         // snapshot; the local writer must resolve the conflict explicitly.
         if (isDirtyRef.current) return;
+        const ai = useInlineAiStore.getState();
+        if (
+          sceneDocumentKey &&
+          ai.status !== "idle" &&
+          ai.activeEditor === editor
+        ) {
+          return;
+        }
         const finishExternalUpdate = beginApplyingExternalUpdate();
         try {
           mutationGate.runProgrammatic(() => {
@@ -2244,6 +2354,7 @@ export function EditorPane({
     isDirtyRef,
     mutationGate,
     runProgrammaticProjectionUpdate,
+    sceneDocumentKey,
   ]);
 
   // Subscribe to unplaced beats changes → mark dirty and schedule save,
@@ -3343,6 +3454,7 @@ export function EditorPane({
           documentKey={activeLoadedDocumentKey}
           editorInstanceId={editorInstanceIdRef.current}
           onKeepExternalEdit={handleKeepExternalEdit}
+          isLockedByPeerDiff={isLockedByPeerDiff}
           onReloadExternalEdit={handleReloadExternalEdit}
         />
         <EditorPaneViewport

@@ -1,5 +1,6 @@
 import type { Editor } from "@tiptap/core";
 import { blockIfUnlicensed } from "@/features/license/gate";
+import { isEditorLockedByInlineAiPeer } from "../inlineAi/inlineAiPeerGuard";
 // ライセンスゲートは本モジュールの各関数先頭で一括 enforcement する。
 // TipTap の editable:false はユーザー DOM 入力しか止めず、commands/dispatch に
 // よるプログラム的書き込み（配置ボタン・D&D・SceneBeatNodeView）は素通りする
@@ -80,6 +81,7 @@ export function convertBeatToText(editor: Editor, beatId: string): boolean {
  * The caller should then invoke generate() to stream new content.
  */
 export function replaceBeatBlock(editor: Editor, beatId: string): boolean {
+  if (isEditorLockedByInlineAiPeer(editor)) return false;
   if (blockIfUnlicensed()) return false;
   const block = findGeneratedBlockForBeat(editor, beatId);
   if (!block) return false;
@@ -140,7 +142,7 @@ export function clearBeatContent(editor: Editor, beatId: string): boolean {
  * Insert an Unplaced beat as a sceneBeat node at the end of the document,
  * then remove it from the unplacedBeatsStore.
  *
- * Returns true always (insertContentAt is a fire-and-forget command).
+ * Returns false if placement is blocked.
  */
 export function placeBeatAtEnd(
   editor: Editor,
@@ -153,6 +155,7 @@ export function placeBeatAtEnd(
     content: { type?: string; text?: string; [key: string]: unknown }[];
   },
 ): boolean {
+  if (isEditorLockedByInlineAiPeer(editor)) return false;
   if (blockIfUnlicensed()) return false;
   const beatJSON = {
     type: "sceneBeat",
@@ -180,6 +183,7 @@ export function unplaceBeat(
   beatId: string,
   sceneId: string,
 ): boolean {
+  if (isEditorLockedByInlineAiPeer(editor)) return false;
   if (blockIfUnlicensed()) return false;
   const beat = findBeatById(editor, beatId);
   if (!beat) return false;

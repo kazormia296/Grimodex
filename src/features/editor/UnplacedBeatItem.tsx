@@ -79,8 +79,7 @@ export function UnplacedBeatItem({
 
   const handlePlaceAtEndAndGenerate = useCallback(() => {
     setMenuOpen(false);
-    if (!mainEditor) return;
-    placeBeatAtEnd(mainEditor, sceneId, beat);
+    if (!mainEditor || !placeBeatAtEnd(mainEditor, sceneId, beat)) return;
     void generateBeatOnce(mainEditor, beat.id, sceneId);
   }, [mainEditor, sceneId, beat]);
 

@@ -4332,6 +4332,7 @@
     "generateFailed": "生成に失敗しました",
     "proposalAlreadyFinalized": "このAI提案は別の経路で処理済みだったため、古いプレビューを閉じました",
     "pendingBlocked": "未確定のAI生成があります。Tab で反映 / Esc で破棄してから操作できます",
+    "peerLocked": "AI の差分を表示している間は、こちらでは編集できません",
     "additionalPrompt": "追加の指示（省略可）",
     "commands": {
       "continue": {
