@@ -122,6 +122,12 @@ describe("Mastra Memory flag M seam", () => {
 
     const memory = mocks.configs[0]?.memory;
     expect(memory).toBeInstanceOf(Memory);
+    expect((memory as Memory).getMergedThreadConfig()).toMatchObject({
+      generateTitle: false,
+      workingMemory: { enabled: false },
+      observationalMemory: false,
+      semanticRecall: false,
+    });
     expect((memory as Memory).storage).toBeInstanceOf(MastraCompositeStore);
     expect((memory as Memory).storage.stores?.memory).toBeInstanceOf(
       NativeMemoryStorage,

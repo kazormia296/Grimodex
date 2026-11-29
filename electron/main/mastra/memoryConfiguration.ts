@@ -115,6 +115,7 @@ export function createMastraMemoryConfiguration(
     },
   };
   const options: ExplicitMemoryOptions = {
+    generateTitle: false,
     observationalMemory: {
       model: resolveMemoryModel(input.primaryModel, input.memoryModel),
       retrieval: false,
@@ -122,12 +123,15 @@ export function createMastraMemoryConfiguration(
       observation: {
         bufferTokens: false,
         observeAttachments: false,
+        manageWorkingMemory: false,
+        threadTitle: false,
         bufferOnIdle: false,
       },
     },
     semanticRecall: { scope: "thread" },
     workingMemory: {
-      enabled: true,
+      // Keep author preferences out of model input until the manual editor is available.
+      enabled: false,
       scope: "resource",
       agentManaged: false,
       template:

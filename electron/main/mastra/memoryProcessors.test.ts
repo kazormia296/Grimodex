@@ -49,6 +49,22 @@ function toolResult(toolCallId: string, result: string) {
   } as const;
 }
 
+async function seedAuthorPreference(memory: import("@mastra/memory").Memory) {
+  const scope = { threadId: "session", resourceId: "project" };
+  const store = await memory.storage.getStore("memory");
+  if (!store) throw new Error("expected memory storage");
+  const preference = "The author prefers short paragraphs.";
+  await store.saveResource({
+    resource: {
+      id: scope.resourceId,
+      workingMemory: preference,
+      createdAt: new Date(0),
+      updatedAt: new Date(0),
+    },
+  });
+  return { scope, store, preference };
+}
+
 afterAll(async () => {
   const { guard } = await loadMastraForTest();
   try {
@@ -62,14 +78,27 @@ describe("Mastra memory processors", () => {
   it("X5 exposes working memory as context without an agent update tool", async () => {
     const { Memory, config } = await memoryFixture();
     const memory = new Memory(config);
-    const scope = { threadId: "session", resourceId: "project" };
-    const preference = "The author prefers short paragraphs.";
-    await memory.updateWorkingMemory({ ...scope, workingMemory: preference });
-
-    expect(memory.listTools()).not.toHaveProperty("updateWorkingMemory");
-    const instruction = await memory.getSystemMessage(scope);
+    const { scope, preference } = await seedAuthorPreference(memory);
+    // Explicit inspection only. Agent turns use the factory defaults.
+    const memoryConfig = {
+      workingMemory: {
+        enabled: true,
+        scope: "resource" as const,
+        agentManaged: false,
+      },
+      readOnly: true,
+    };
+    expect(memory.listTools(memoryConfig)).not.toHaveProperty(
+      "updateWorkingMemory",
+    );
+    const instruction = await memory.getSystemMessage({
+      ...scope,
+      memoryConfig,
+    });
     expect(instruction).toContain(preference);
-    expect(instruction).not.toContain("updateWorkingMemory");
+    expect(instruction).not.toMatch(
+      /updateWorkingMemory|updated automatically/i,
+    );
 
     const agentManaged = {
       workingMemory: { enabled: true, agentManaged: true },
@@ -77,6 +106,83 @@ describe("Mastra memory processors", () => {
     expect(memory.listTools(agentManaged)).toHaveProperty(
       "updateWorkingMemory",
     );
+  });
+
+  it("keeps an existing author preference out of the turn and skips automatic titles while the manual editor is pending", async () => {
+    const reply = "A synthetic reply.";
+    const { Memory, config, kit } = await memoryFixture();
+    const { MockLanguageModelV4 } = await import("ai/test");
+    const model = new MockLanguageModelV4({
+      doGenerate: {
+        content: [{ type: "text", text: reply }],
+        finishReason: { unified: "stop", raw: "end_turn" },
+        usage: {
+          inputTokens: { total: 7, noCache: 7, cacheRead: 0, cacheWrite: 0 },
+          outputTokens: { total: 6, text: 6, reasoning: 0 },
+        },
+        warnings: [],
+      },
+    });
+    const memory = new Memory(config);
+    const { scope, store, preference } = await seedAuthorPreference(memory);
+    await memory.createThread({ ...scope, title: "" });
+    const agent = new kit.Agent({
+      id: "author-memory-test",
+      name: "Author memory test",
+      instructions: "Reply to the user.",
+      memory,
+      model,
+    });
+    const input = "Describe the library.";
+    const finishTasks: Promise<unknown>[] = [];
+    const result = await agent.generate(input, {
+      memory: { thread: scope.threadId, resource: scope.resourceId },
+      serverless: {
+        waitUntil: (task) => {
+          finishTasks.push(task);
+        },
+      },
+    });
+    await Promise.all(finishTasks);
+    expect(result.text).toBe(reply);
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(model.doStreamCalls).toHaveLength(0);
+    const request = model.doGenerateCalls[0]!;
+    const prompt = JSON.stringify(request.prompt);
+    expect(prompt).toContain(input);
+    expect(prompt).not.toMatch(
+      /WORKING_MEMORY_SYSTEM_INSTRUCTION|updated automatically/i,
+    );
+    expect(prompt).not.toContain(preference);
+    for (const name of [
+      "updateWorkingMemory",
+      "manageWorkingMemory",
+      "setWorkingMemory",
+    ]) {
+      expect(memory.listTools()).not.toHaveProperty(name);
+      expect(request.tools?.map((tool) => tool.name) ?? []).not.toContain(name);
+    }
+    expect(await memory.getSystemMessage(scope)).toBeNull();
+    expect((await memory.getThreadById(scope))?.title).toBe("");
+    expect(
+      await memory.getWorkingMemory({
+        ...scope,
+        memoryConfig: { workingMemory: { enabled: true, scope: "resource" } },
+      }),
+    ).toBe(preference);
+    const history = await store.listMessages({ threadId: scope.threadId });
+    expect(history.messages.map((message) => message.role)).toEqual([
+      "user",
+      "assistant",
+    ]);
+    expect(
+      await store.getObservationalMemory(scope.threadId, scope.resourceId),
+    ).toMatchObject(scope);
+    const om = await memory.omEngine;
+    if (!om) throw new Error("expected observational memory");
+    expect(
+      om.getObservationConfig().extractors.map((extractor) => extractor.slug),
+    ).not.toContain("working-memory");
   });
 
   it.each([false, true])(
@@ -128,6 +234,12 @@ describe("Mastra memory processors", () => {
         stop,
       );
       expect(stream).toHaveBeenCalledTimes(1);
+      const observer = stream.mock.contexts[0];
+      if (!(observer instanceof kit.Agent))
+        throw new Error("expected observer agent");
+      const instructions = await observer.getInstructions();
+      expect(instructions).toEqual(expect.stringContaining("observations"));
+      expect(instructions).not.toContain("thread-title");
       const request = stream.mock.calls[0]![0];
       const serialized = JSON.stringify(request);
       expect(serialized).toContain(text);

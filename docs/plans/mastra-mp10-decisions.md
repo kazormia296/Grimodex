@@ -50,6 +50,10 @@ D5 に4 route と route ごとの begin 強制・契約試験を反映する。W
 
 MP-10 の memory factory は固定 SDK の `beforeObservation` で観測用のコピーを作る。通常の本文と添付の設定を保ち、同じ turn の tool 呼出しと結果、provider 向け結果の別表現、エラー、承認の拒否理由、MP-9 の途中段の tool 結果を観測入力から除く。tool だけの組では observer を呼ばない。`electron/main/mastra/memoryProcessors.test.ts` は実 SDK の `Agent.stream` に渡る入力と元メッセージを照合する。題名の経路については第 7 節の判断に従う。
 
+問45(6)に従い、MP-12 の手入力画面を用意するまで、準備用の memory factory は `workingMemory.enabled:false` と `observation.manageWorkingMemory:false` を指定する。作者が既に入力した嗜好・文体は作品の resource から明示的に読める。通常の生成にはメモの本文、自動更新をうたう指示、メモの更新ツールを渡さない。会話履歴の保存と OM の処理は続けられる。作者が入力したメモをモデルの応答に使う経路は MP-12 の残作業とする。
+
+SDK による題名生成は準備用 factory と実行時の履歴用 Memory の両方で `generateTitle:false`。factory は観測役による題名提案も `observation.threadTitle:false` とする。実 SDK の合成テストでは、観測役への入力に題名の提案指示が含まれず、題名のない会話の通常応答に使うモデル呼出しが1回、題名生成用の呼出しが0回であることを確かめる。
+
 ## 7. ユーザーに確認する点
 
 2026-11-29 更新（問 45 の 3・4・7〜9）。U-14 の実測は手元の Anthropic keyring を使い、合成の日本語の小説の会話に限定する。再送は 0 回とし、累計入力が 150 万 token に達する前に止める。U-15 の同意は使い始めに取り、アプリ本体に記録する。provider・接続先・方針の版が変わったときは取り直し、有効な同意がある場合だけ背景送信する。要約とメモは利用者が消すまで保持する。観測の prompt は当面同梱の文面に日本語向けの指示を加え、最終版は手元での品質測定後に決める。以下に以前の回答と当初の問いを残す。
