@@ -47,6 +47,7 @@ import { NativeMemoryVector } from "./nativeMemoryVector.js";
 import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "../../shared/mastraWriteToolDefinitions.js";
 
 export type { MastraAgentToolBinding } from "./agentToolAdapter.js";
+export type { MemoryRuntimeOwner } from "./memoryRuntimeOwner.js";
 
 /** M4 read and MP-5 UI tools; the bundle test pins these names to shared definitions. */
 export const MASTRA_AGENT_TOOL_ALLOWLIST: readonly string[] = Object.freeze([

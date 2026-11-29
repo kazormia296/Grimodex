@@ -120,8 +120,8 @@ import type {
   MastraAgentRuntime,
   MastraAgentRuntimeModule,
   MastraAgentTurnInput,
+  MemoryRuntimeOwner,
 } from "./mastra/agentRuntime.js";
-import type { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
 import type {
   MastraAgentTurnSender,
   MastraAgentTurnWindow,
