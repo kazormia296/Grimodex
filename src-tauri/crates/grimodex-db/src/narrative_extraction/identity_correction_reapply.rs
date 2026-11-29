@@ -2162,6 +2162,8 @@ mod tests {
     fn applied_and_rejected_proposals_are_neither_counted_nor_touched() {
         let db = fixture();
         db.with_conn(|conn| {
+            // 確認待ちが 1 件ある run にする。適用済みと拒否だけの run は対象の run に入らない。
+            insert_fresh_proposal(conn, RUN_ONE, "open-one")?;
             insert_fresh_proposal(conn, RUN_ONE, "applied-one")?;
             mark_applied(conn, "applied-one")?;
             insert_fresh_proposal(conn, RUN_ONE, "rejected-one")?;
@@ -2176,12 +2178,13 @@ mod tests {
 
         let result = reapply(&db, "rule-current").expect("skip excluded proposals");
 
-        assert_eq!(total_counts(&result), 0);
+        assert_eq!(result["counts"]["bound"], 1);
+        assert_eq!(total_counts(&result), 1);
         assert_eq!(
             ["applied-one", "rejected-one"].map(|id| proposal_state(&db, id)),
             before
         );
-        assert_eq!(reapply_application_count(&db), 0);
+        assert_eq!(reapply_application_count(&db), 1);
     }
 
     #[test]
