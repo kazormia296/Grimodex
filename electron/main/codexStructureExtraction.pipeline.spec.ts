@@ -508,6 +508,42 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     );
     expect(aliasRestoredProposal.safety.explicitProperName).toBe(true);
     expect(isBulkSafe(aliasRestoredProposal.safety)).toBe(true);
+
+    // --- 解析の後に本文が変わると承認は拒まれ、画面はその拒否を見分ける ---
+    // 画面の判定（codexStructureSaveFailure）は Native の文面に依るので、実機の文で固定する。
+    const { isCodexStructureSourceStale } = await renderer(
+      "@/features/codex/codexStructureSaveFailure",
+    );
+    // 画面と同じに、読み直した review を store に置く。
+    useCodexStructureExtractionStore.getState().setProjection(aliasRestored);
+    const approvalRefusal = async () => {
+      try {
+        await api.decideCodexStructureProposal({
+          proposalId: aliasRestoredProposal.proposalId,
+          status: "approved",
+          kind: "entity",
+        });
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
+      throw new Error("expected the approval to be refused");
+    };
+    // Codex の項目を足す（無関係な項目でも、作品全体の Codex の印が変わる）。
+    await createCodexEntry({
+      id: "csx-added-before-approval",
+      projectId,
+      type: "character",
+      name: "承認の前に足した項目",
+    });
+    const changed = await approvalRefusal();
+    expect(changed).toContain("NEX_READ_SET_STALE:");
+    expect(isCodexStructureSourceStale(changed)).toBe(true);
+    // 解析した場面を消す。
+    const { deleteNode } = await renderer("@/features/tree/api");
+    await deleteNode(sceneIds[0]);
+    const removed = await approvalRefusal();
+    expect(removed).toContain("NEX_SOURCE_MISSING:");
+    expect(isCodexStructureSourceStale(removed)).toBe(true);
   });
 
   // 訂正の規則（ERM PR 3、DR-M3-41）：Native は申告を解き直し、版の根拠の場面・

@@ -2386,6 +2386,7 @@
       "staleBind": "結び先が編集されたため、今の版で承認し直してください",
       "staleBindTargetMissing": "結び先の Entry が見つかりません。この結び付けは取り込めないので、却下してください",
       "errorSave": "承認の保存に失敗しました",
+      "sourceStale": "解析の後に本文か Codex が変わったため、保存できませんでした。もう一度「解析」してください。",
       "applyExcluded": "{{count}} 件の結び付け（{{names}}）は、承認の後に結び先が変わったため取り込まず、保留に戻しました。構造抽出を開き直すと、今の版で承認し直せます",
       "boundList": {
         "title": "一括で通した結び付け（{{count}}）",
@@ -2477,7 +2478,8 @@
         "details": "詳細",
         "selectProposal": "提案を選択してください",
         "appliedReadonly": "適用済みのため編集できません",
-        "alreadySatisfiedReadonly": "既存Relationと一致するため編集できません"
+        "alreadySatisfiedReadonly": "既存Relationと一致するため編集できません",
+        "saveFailed": "関係の保存に失敗しました"
       },
       "relationCard": {
         "directionality": { "directed": "一方向", "symmetric": "双方向" },
