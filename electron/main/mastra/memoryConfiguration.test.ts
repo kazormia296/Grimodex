@@ -37,12 +37,9 @@ describe("Mastra memory configuration", () => {
     expect(resolveMemoryModel(primary, { modelId: "memory" })).toEqual({
       modelId: "memory",
     });
-    if (false) {
-      // @ts-expect-error model ids are rejected by the typed API.
-      resolveMemoryModel(primary, "provider/model");
-    }
     expect(() =>
-      resolveMemoryModel(primary, "provider/model" as never),
+      // @ts-expect-error The typed API rejects model ids, as does the runtime.
+      resolveMemoryModel(primary, "provider/model"),
     ).toThrow("Mastra memory model must be a model object");
   });
 
@@ -61,6 +58,7 @@ describe("Mastra memory configuration", () => {
 
   it("sets the active memory options explicitly", () => {
     const options = memoryConfig("ja").options!;
+    expect(options.generateTitle).toBe(false);
     expect(options.observationalMemory).toMatchObject({
       model: { modelId: "primary" },
       retrieval: false,
@@ -68,11 +66,13 @@ describe("Mastra memory configuration", () => {
         bufferTokens: false,
         bufferOnIdle: false,
         observeAttachments: false,
+        manageWorkingMemory: false,
+        threadTitle: false,
       },
     });
     expect(options.semanticRecall).toMatchObject({ scope: "thread" });
     expect(options.workingMemory).toMatchObject({
-      enabled: true,
+      enabled: false,
       scope: "resource",
       agentManaged: false,
       template: expect.stringMatching(/Preferences and writing style/),
