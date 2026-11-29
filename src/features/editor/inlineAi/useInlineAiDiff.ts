@@ -24,13 +24,14 @@ import type { GroupIndex } from "@/features/editor/tabStore";
 import { META_SKIP } from "@/features/editor/TrashBinCapturePlugin";
 import type { DocumentKey } from "../document/documentKey";
 import {
+  areSplitInlineAiDocumentsEqual,
+  isSplitInlineAiSnapshotCurrent,
   needsSplitInlineAiPreparation,
   notifySplitInlineAiFailure,
   prepareSplitInlineAi,
 } from "./prepareSplitInlineAi";
 import {
   captureEditorSendSnapshot,
-  isEditorSendSnapshotCurrent,
   type EditorSendSnapshot,
 } from "./sendWhenFresh";
 
@@ -290,8 +291,12 @@ export function useInlineAiDiff(
             isProjectionCurrent(projection, projectionKey) &&
             isProjectionWritable(projection),
           () =>
-            isEditorSendSnapshotCurrent(editor, inputSnapshot) &&
-            (!retrySnapshot || editor.state.doc.eq(retrySnapshot.doc)) &&
+            isSplitInlineAiSnapshotCurrent(editor, inputSnapshot) &&
+            (!retrySnapshot ||
+              areSplitInlineAiDocumentsEqual(
+                editor.state.doc,
+                retrySnapshot.doc,
+              )) &&
             !isAiFeatureBlockedByPolicy("bodyWrite") &&
             !isWriteRestrictedByLicense(),
           start,
@@ -604,7 +609,7 @@ export function useInlineAiDiff(
         !isProjectionCurrent(projection, projectionKey) ||
         (retryInput &&
           (editor.isDestroyed ||
-            !isEditorSendSnapshotCurrent(editor, retryInput)))
+            !isSplitInlineAiSnapshotCurrent(editor, retryInput)))
       ) {
         if (splitRetry) notifySplitInlineAiFailure("changed");
         return;
@@ -734,16 +739,21 @@ export function useInlineAiDiff(
           opts.isCurrent?.() !== false,
         () =>
           (fromStaging
-            ? // 置換は座標で当てるので、保存の間に本文が少しでも変わったら
+            ? // 置換は座標で当てるので、保存の間に本文が変わったら
               // 始めない（同じ語が前に足されると別の箇所を置き換える）。
               !originalRange ||
               (originalText !== null &&
-                editor.state.doc.eq(snapshot.doc) &&
+                areSplitInlineAiDocumentsEqual(
+                  editor.state.doc,
+                  snapshot.doc,
+                ) &&
                 validRange(editor.state.doc.content.size))
-            : editor.state.doc.eq(snapshot.doc) &&
-              (!usesSelection ||
-                isEditorSendSnapshotCurrent(editor, snapshot)) &&
-              validRange(snapshot.doc.content.size)) &&
+            : (usesSelection
+                ? isSplitInlineAiSnapshotCurrent(editor, snapshot)
+                : areSplitInlineAiDocumentsEqual(
+                    editor.state.doc,
+                    snapshot.doc,
+                  )) && validRange(snapshot.doc.content.size)) &&
           opts.isCurrent?.() !== false &&
           allowsWrite(),
         start,

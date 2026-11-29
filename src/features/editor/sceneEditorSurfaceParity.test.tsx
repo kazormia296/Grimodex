@@ -23,7 +23,7 @@ type Surface = "tab" | "linear";
 
 interface AutoSaveController {
   scheduleCalls: number;
-  schedule: () => void;
+  schedule: () => boolean;
   cancel: () => void;
   pause: () => void;
   resume: () => void;
@@ -118,12 +118,24 @@ vi.mock("@tiptap/react", async (importOriginal) => {
 });
 
 vi.mock("@/features/editor/extensions", async () => {
-  const [{ default: StarterKit }, { SceneBeatNode }] = await Promise.all([
+  const [
+    { default: StarterKit },
+    { SceneBeatNode },
+    { ForeshadowSetupMark },
+    { ForeshadowPayoffMark },
+  ] = await Promise.all([
     import("@tiptap/starter-kit"),
     import("@/features/editor/SceneBeatNode"),
+    import("@/features/foreshadow/marks/ForeshadowSetupMark"),
+    import("@/features/foreshadow/marks/ForeshadowPayoffMark"),
   ]);
   return {
-    getEditorExtensions: () => [StarterKit, SceneBeatNode],
+    getEditorExtensions: () => [
+      StarterKit,
+      SceneBeatNode,
+      ForeshadowSetupMark,
+      ForeshadowPayoffMark,
+    ],
   };
 });
 
@@ -154,6 +166,7 @@ vi.mock("@/hooks/useAutoSave", async (importOriginal) => {
           schedule() {
             controller.scheduleCalls += 1;
             pendingRef.current = true;
+            return true;
           },
           cancel() {
             pendingRef.current = false;
@@ -184,6 +197,10 @@ vi.mock("@/features/timelapse/recorder", async (importOriginal) => {
     },
   };
 });
+
+vi.mock("@/features/revision/autoRevisionScheduler", () => ({
+  scheduleAutoRevision: vi.fn(),
+}));
 
 vi.mock("@/features/editor/document/loadEditorDocument", () => ({
   targetFromTab: (
@@ -837,6 +854,84 @@ it("cancels a split A/B adoption when its comparison closes during save", async 
     unregisterSaveHandler(DOCUMENT_KEY, id, save);
   }
 });
+
+it.each(["before adoption", "during preparation"])(
+  "starts split A/B adoption when a save refreshes foreshadow versions %s",
+  async (when) => {
+    seedWritableProject();
+    const marks = [
+      {
+        type: "foreshadowSetup",
+        attrs: { setupId: "setup-1", foreshadowId: "f-1", baseVersion: 0 },
+      },
+      {
+        type: "foreshadowPayoff",
+        attrs: { foreshadowId: "f-1", baseVersion: 0 },
+      },
+    ];
+    harness.sceneContent = {
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [{ type: "text", text: "alpha", marks }],
+        },
+      ],
+    };
+    const { view, left } = await openSplitPanes();
+    const pane = within(view.getByTestId("left-pane"));
+    act(() => {
+      left.view.dispatch(left.state.tr.insertText("追", 1));
+      left.commands.setTextSelection({ from: 1, to: 2 });
+    });
+    expect(useEditorSessionStore.getState().isDocumentDirty(DOCUMENT_KEY)).toBe(
+      true,
+    );
+    fireEvent.click(pane.getByText("Open comparison"));
+    const adopt = await pane.findByText("Adopt result");
+    vi.mocked(saveEditorDocument).mockImplementationOnce(
+      async (binding, doc) => ({
+        binding: { ...binding, loadedVersion: 1 },
+        persistedSceneBody: {
+          contentJson: JSON.stringify(doc.toJSON()),
+          contentVersion: 1,
+          contentUpdatedAt: "2100-01-01T00:00:00.000Z",
+          foreshadowRows: [
+            {
+              id: "f-1",
+              projectId: "project-1",
+              title: "伏線",
+              intent: null,
+              notes: null,
+              payoffSceneId: SCENE_ID,
+              payoffFromPos: 2,
+              payoffToPos: 7,
+              payoffConfirmed: false,
+              abandoned: false,
+              secret: false,
+              loadBearing: null,
+              version: 1,
+              createdAt: new Date(0),
+              updatedAt: new Date(0),
+            },
+          ],
+        },
+      }),
+    );
+    if (when === "before adoption") {
+      await act(async () => harness.autoSave.tab[0].flush());
+    }
+    await act(async () => {
+      fireEvent.click(adopt);
+      await harness.adoption;
+    });
+    expect(left.state.doc.firstChild?.lastChild?.marks).toMatchObject(
+      marks.map(({ attrs }) => ({ attrs: { ...attrs, baseVersion: 1 } })),
+    );
+    expect(useInlineAiStore.getState().status).toBe("diffShown");
+    expect(useInlineAiStore.getState().activeEditor).toBe(left);
+  },
+);
 
 // ノートも場面と同じ守りに入る（差分の間はもう片側を読むだけにする）。
 it.each([

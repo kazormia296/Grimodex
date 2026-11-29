@@ -156,6 +156,7 @@ import {
   registerEditorDocument,
 } from "@/features/editor/inlineAi/editorDocumentRegistry";
 import {
+  areSplitInlineAiDocumentsEqual,
   needsSplitInlineAiPreparation,
   notifySplitInlineAiFailure,
 } from "@/features/editor/inlineAi/prepareSplitInlineAi";
@@ -3436,7 +3437,12 @@ export function EditorPane({
         inputProjectionReadyRef.current &&
         editorWritableRef.current &&
         abInline.projectionKey === inputProjectionKeyRef.current &&
-        editor.state.doc.eq(abInline.documentSnapshot);
+        (needsSplitInlineAiPreparation(editor, sceneDocumentKey)
+          ? areSplitInlineAiDocumentsEqual(
+              editor.state.doc,
+              abInline.documentSnapshot,
+            )
+          : editor.state.doc.eq(abInline.documentSnapshot));
       if (!abInline || !isCurrent()) {
         if (editor && needsSplitInlineAiPreparation(editor, sceneDocumentKey)) {
           notifySplitInlineAiFailure("changed");

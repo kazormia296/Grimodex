@@ -1,4 +1,5 @@
 import type { Editor } from "@tiptap/core";
+import { Fragment, type Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { toast } from "sonner";
 import i18next from "i18next";
 import { encodeDocumentKey, type DocumentKey } from "../document/documentKey";
@@ -8,6 +9,7 @@ import { isEditorComposing } from "../pendingForeshadowRefresh";
 import { hasPendingOrFailedAutoSaveForDocument } from "@/hooks/useAutoSave";
 import { getSplitSceneEditors } from "./editorDocumentRegistry";
 import { useInlineAiStore } from "./inlineAiStore";
+import type { EditorSendSnapshot } from "./sendWhenFresh";
 
 type StartFailure = "changed" | "busy" | "composition" | "save";
 
@@ -42,6 +44,50 @@ export function needsSplitInlineAiPreparation(
   if (!key) return false;
   const panes = getSplitSceneEditors(encodeDocumentKey(key));
   return panes.length > 1 && panes.includes(editor);
+}
+
+function withoutForeshadowBaseVersions(node: ProseMirrorNode): ProseMirrorNode {
+  const marks = node.marks.map((mark) =>
+    (mark.type.name === "foreshadowSetup" ||
+      mark.type.name === "foreshadowPayoff") &&
+    mark.attrs.baseVersion !== null
+      ? mark.type.create({ ...mark.attrs, baseVersion: null })
+      : mark,
+  );
+  const normalized = marks.some((mark, index) => mark !== node.marks[index])
+    ? node.mark(marks)
+    : node;
+  const children = node.children.map(withoutForeshadowBaseVersions);
+  // 隣接する文字列に版だけの境界があれば、同じマークの文字列に戻す。
+  return children.some((child, index) => child !== node.child(index))
+    ? normalized.copy(Fragment.fromArray(children))
+    : normalized;
+}
+
+export function areSplitInlineAiDocumentsEqual(
+  doc: ProseMirrorNode,
+  snapshot: ProseMirrorNode,
+): boolean {
+  return (
+    doc.content.size === snapshot.content.size &&
+    (doc.eq(snapshot) ||
+      withoutForeshadowBaseVersions(doc).eq(
+        withoutForeshadowBaseVersions(snapshot),
+      ))
+  );
+}
+
+export function isSplitInlineAiSnapshotCurrent(
+  editor: Editor,
+  snapshot: EditorSendSnapshot,
+): boolean {
+  const { doc, selection } = editor.state;
+  const { from, to } = selection;
+  return (
+    from === snapshot.from &&
+    to === snapshot.to &&
+    areSplitInlineAiDocumentsEqual(doc, snapshot.doc)
+  );
 }
 
 const MAX_RETRIES = 3;
