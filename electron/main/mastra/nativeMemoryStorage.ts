@@ -1,5 +1,5 @@
 import { MemoryStorage, type StorageOrderBy } from "@mastra/core/storage";
-import { instantEpochMilliseconds } from "../../shared/readDomain/lib/time.js";
+import { parseStoredInstant } from "../../shared/parseStoredInstant.js";
 import type { NapiMemoryBackendLike } from "./napiMemoryBackend.js";
 
 type RecordKind = "record" | "threads" | "messages" | "observations";
@@ -20,7 +20,9 @@ function reviveDates(row: Record<string, unknown>, fields: readonly string[]) {
   for (const field of fields) {
     const value = row[field];
     if (typeof value === "string")
-      row[field] = new Date(instantEpochMilliseconds(value) ?? value);
+      row[field] = new Date(
+        parseStoredInstant(value)?.epochMilliseconds ?? value,
+      );
   }
 }
 

@@ -139,8 +139,8 @@ describe("NativeMemoryStorage", () => {
       extractedValues,
     };
     const row = {
-      createdAt: "2026-11-27 12:34:56",
-      updatedAt: timestamp,
+      createdAt: " 2026-11-27 12:34:56.000000000 ",
+      updatedAt: "2016-12-31T23:59:60.125Z",
       lastObservedAt: timestamp,
       lastBufferedAtTime: timestamp,
       bufferedObservationChunks: [chunk],
@@ -157,7 +157,7 @@ describe("NativeMemoryStorage", () => {
     const expected = {
       ...row,
       createdAt: date,
-      updatedAt: date,
+      updatedAt: new Date("2016-12-31T23:59:59.125Z"),
       lastObservedAt: date,
       lastBufferedAtTime: date,
       bufferedObservationChunks: [
