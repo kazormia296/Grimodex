@@ -655,6 +655,28 @@ export interface IdentityCorrectionExtractionApplyResult {
   };
 }
 
+export interface IdentityCorrectionRuleReapplyPayload {
+  readonly projectId: string;
+  readonly ruleRevisionId: string;
+}
+
+export interface IdentityCorrectionRuleReapplyResult {
+  readonly counts: {
+    readonly bound: number;
+    readonly restored: number;
+    readonly unchanged: number;
+    readonly conflict: number;
+    readonly sceneSplit: number;
+    readonly stale: number;
+    readonly authorEdited: number;
+    readonly heldByAuthor: number;
+    readonly approved: number;
+    readonly relatedDecided: number;
+    readonly entryUnavailable: number;
+    readonly unsupported: number;
+  };
+}
+
 export interface NapiBackendLike {
   // Main-only AgentRun storage (DR-A3-19). These methods return JSON strings.
   agentRunStart?(payload: unknown): Promise<string>;
@@ -1317,6 +1339,9 @@ export interface NapiBackendLike {
   ): Promise<string>;
   identityCorrectionExtractionApply?(
     payload: IdentityCorrectionExtractionApplyRequest,
+  ): Promise<string>;
+  identityCorrectionRuleReapply?(
+    payload: IdentityCorrectionRuleReapplyPayload,
   ): Promise<string>;
   foreshadowListWithLabels(projectId: string): Promise<string>;
   foreshadowListOpenForContext(projectId: string): Promise<string>;
@@ -2884,6 +2909,17 @@ function requireIdentityCorrectionExtractionApply(
   });
 
   return { projectId, runId, items: normalizedItems };
+}
+
+function requireIdentityCorrectionRuleReapply(
+  args: CommandArgs,
+): IdentityCorrectionRuleReapplyPayload {
+  const command = "identity_correction_rule_reapply";
+  requireExactKeys(args, ["projectId", "ruleRevisionId"], command);
+  return {
+    projectId: requireNonEmptyString(args, "projectId", command),
+    ruleRevisionId: requireNonEmptyString(args, "ruleRevisionId", command),
+  };
 }
 
 function requireForeshadowMutationIdentity(
@@ -11743,6 +11779,16 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b.identityCorrectionExtractionApply,
           "identityCorrectionExtractionApply",
         )(requireIdentityCorrectionExtractionApply(a)),
+      ),
+  },
+  identity_correction_rule_reapply: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.identityCorrectionRuleReapply,
+          "identityCorrectionRuleReapply",
+        )(requireIdentityCorrectionRuleReapply(a)),
       ),
   },
   // foreshadow 20 コマンド（Phase 3 バッチ1 — grimodex-db::foreshadow を Tauri と

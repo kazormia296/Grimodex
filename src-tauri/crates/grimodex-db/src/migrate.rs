@@ -463,7 +463,7 @@ impl Database {
     }
 
     fn migrate_impl(&self, force_full: bool) -> anyhow::Result<()> {
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
         const SCHEMA_VERSION: i32 = grimodex_core::SCHEMA_VERSION;
         let current: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         anyhow::ensure!(
@@ -1608,6 +1608,26 @@ impl Database {
               SELECT 'default-project', 'Untitled Project', 'ja', datetime('now'), datetime('now')
                WHERE NOT EXISTS (SELECT 1 FROM projects);",
         )?;
+
+        // The v51 child can survive in a partial or Web handoff image without
+        // its named UNIQUE parent keys. Older migrations check FKs before the
+        // v51 installer. chat_sessions now exists; a missing agent_runs is
+        // created by v50 and receives its key in the following v51 installer.
+        let has_mastra_step_fk: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list('mastra_message_parts')
+                            WHERE \"table\" = 'agent_runs')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_mastra_step_fk {
+            let repair = conn.savepoint()?;
+            for &(parent, _, ddl) in grimodex_core::workspace_schema::MASTRA_STEP_PARENT_INDEXES {
+                if Self::table_exists_for_v28(&repair, parent)? {
+                    Self::install_mastra_step_index(&repair, ddl)?;
+                }
+            }
+            repair.commit()?;
+        }
 
         // Foreshadow register tables (added post-initial schema)
         conn.execute_batch(
@@ -6531,11 +6551,16 @@ impl Database {
         Ok(())
     }
 
+    fn install_mastra_step_index(conn: &Connection, ddl: &str) -> anyhow::Result<()> {
+        conn.execute_batch(&ddl.replacen("INDEX ", "INDEX IF NOT EXISTS ", 1))?;
+        Ok(())
+    }
+
     // The caller owns the schema savepoint. Only the v50 shape needs a
     // rebuild. No chat rows, inferred Run owners, or step bodies are created.
     fn install_mastra_step_storage(conn: &Connection) -> anyhow::Result<()> {
         use grimodex_core::workspace_schema::{
-            MASTRA_MESSAGE_PARTS_V51_DDL, MASTRA_STEP_SCOPE_INDEXES,
+            MASTRA_MESSAGE_PARTS_V51_DDL, MASTRA_STEP_PARENT_INDEXES, MASTRA_STEP_PART_INDEXES,
         };
         Self::add_column_if_missing(
             conn,
@@ -6563,8 +6588,11 @@ impl Database {
         if !has_step {
             conn.execute_batch(MASTRA_MESSAGE_PARTS_V51_DDL)?;
         }
-        for &(_, ddl) in MASTRA_STEP_SCOPE_INDEXES {
-            conn.execute_batch(&ddl.replacen("INDEX ", "INDEX IF NOT EXISTS ", 1))?;
+        for &(_, _, ddl) in MASTRA_STEP_PARENT_INDEXES
+            .iter()
+            .chain(MASTRA_STEP_PART_INDEXES)
+        {
+            Self::install_mastra_step_index(conn, ddl)?;
         }
         if exists && !has_step {
             conn.execute_batch(

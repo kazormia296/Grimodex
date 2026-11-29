@@ -383,6 +383,23 @@ describe("own-data-read ledger (K3/2 区分の構成)", () => {
     }
   });
 
+  it("classifies identity correction rule reapplication as internal", () => {
+    const command = "identity_correction_rule_reapply";
+    const ledgers = d2aRouteLedgersForTest();
+    expect(Object.hasOwn(NAPI_COMMANDS, command)).toBe(true);
+    expect(ledgers.internal, command).toContain(command);
+    expect(route(command)).toBe("internal");
+    for (const other of [
+      "denied",
+      "licenseControl",
+      "ownDataRead",
+      "nir1Publication",
+      "nir1RestrictedOnly",
+    ] as const) {
+      expect(ledgers[other], `${other} / ${command}`).not.toContain(command);
+    }
+  });
+
   it("holds the seven NIR commands in nir1-publication and the six local generation commands in nir1-restricted-only", () => {
     const ledgers = d2aRouteLedgersForTest();
     expect([...ledgers.nir1Publication].sort()).toEqual(

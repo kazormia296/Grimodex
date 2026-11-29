@@ -29210,6 +29210,7 @@ export async function createBrowserMock(
       case "identity_correction_rules_list":
       case "identity_correction_resolve_surfaces":
       case "identity_correction_extraction_apply":
+      case "identity_correction_rule_reapply":
         throw new Error(`[browser-mock] Unknown Tauri command: ${cmd}`);
       default:
         throw new Error(`[browser-mock] Unknown Tauri command: ${cmd}`);

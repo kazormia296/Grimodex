@@ -3,6 +3,7 @@ import { invoke } from "@/lib/tauri";
 import type {
   IdentityCorrectionExtractionApplyItemInput,
   IdentityCorrectionExtractionApplyResult,
+  IdentityCorrectionRuleReapplyResult,
   IdentityCorrectionSurfaceInput,
   IdentityCorrectionSurfaceResolveResult,
 } from "../../../electron/shared/ipcContract";
@@ -67,6 +68,16 @@ export function applyIdentityCorrectionExtraction(
   return invoke<IdentityCorrectionExtractionApplyResult>(
     "identity_correction_extraction_apply",
     { projectId, runId, items },
+  );
+}
+
+export function reapplyIdentityCorrectionRule(
+  projectId: string,
+  ruleRevisionId: string,
+): Promise<IdentityCorrectionRuleReapplyResult> {
+  return invoke<IdentityCorrectionRuleReapplyResult>(
+    "identity_correction_rule_reapply",
+    { projectId, ruleRevisionId },
   );
 }
 

@@ -221,6 +221,7 @@ const WRITER_TO_MODULES = {
   ],
   "identity-correction.application": [
     "src-tauri/crates/grimodex-db/src/narrative_extraction/identity_correction_apply.rs",
+    "src-tauri/crates/grimodex-db/src/narrative_extraction/identity_correction_reapply.rs",
   ],
   "foreshadow.aggregate": [
     "src-tauri/crates/grimodex-db/src/foreshadow.rs",

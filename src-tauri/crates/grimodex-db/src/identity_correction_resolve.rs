@@ -240,7 +240,7 @@ fn applies_to_scene(rule: &Rule, scene_id: Option<&str>) -> bool {
     }
 }
 
-fn normalize_surface(surface: &str) -> String {
+pub(crate) fn normalize_surface(surface: &str) -> String {
     surface
         .trim_matches(is_ecmascript_trim_char)
         .nfc()
