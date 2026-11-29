@@ -12,9 +12,9 @@ Status: 確認前（起案 2026-11-29）。確認後はこの bytes の SHA-256 
 
 ## 1. 確認する内容
 
-- **許すこと**：読み取り専用の command `narrative_extraction_codex_carryover_source` を 1 件足し、`own-data-read` の区分に入れる。作者が「解析」を押した時と構造抽出の画面を開き直した時に、同じ workspace・作品で、保存されたフォルダが一致する前の構造抽出の解析から、下の §2 の欄だけを、呼び出した画面（renderer）への応答として返す。外部送信の制限（restricted）を有効にしている作者にも、`own-data-read` の条件（Main が発行した caller identity がある、activation の途中でも unavailable でもない）を満たす時は返す。
+- **許すこと**：読み取り専用の command `narrative_extraction_codex_carryover_source` を 1 件足し、`own-data-read` の区分に入れる。作者が「解析」を押した時と構造抽出の画面を開き直した時に、同じ workspace・作品で、保存されたフォルダが一致する前の構造抽出の解析から、下の §2 の欄だけを、呼び出した画面（renderer）への応答として返す。外部送信の制限（restricted）を有効にしている作者にも、`own-data-read` の条件（Main が発行した caller identity がある、activation の途中でも unavailable でもない）を満たす時は返す。restricted では解析の保存が `narrative_extraction_claim_task`（`plaintext-publication`、`electron/main/profileEgress.ts:318`）の拒否で止まるので、解析と引き継ぎの写しは起きない。restricted でこの読み取りを使うのは、開き直し（直近の解析の特定と印）の時である。
 - **許さないこと**：書き込み（関数の本体に書き込みを置かない）。AI への送信、Packing、履歴、書き出し、audit に載せること。新しい送信先、保存範囲の拡大。根拠の引用と本文の欄を読んで返すこと。現行・保存時のどちらの目録（catalog）からも、Codex の項目の名前や別名を転記すること。汎用 SQL や表の区分（closed／read-open）を変えること。ほかの command の区分を変えること。
-- **条件**：実装で、返す欄が §2 の通りであることと、本体に書き込みが無いことを試験で固定する。欄を増やす場合は、新しい draftRef にする。
+- **条件**：実装で、返す欄が §2 の通りであることと、本体に書き込みが無いことを試験で固定する。欄を増やす場合は、新しい draftRef にする。実装の前の確認で、版や決定の中身が §2 の想定と食い違うことが分かった場合は、実装を止めて改めて伺う。
 
 ## 2. 返す欄と返さない欄
 
@@ -26,12 +26,12 @@ Status: 確認前（起案 2026-11-29）。確認後はこの bytes の SHA-256 
 
 作者の判断として数えるもの（由来が確定できないものは返さない）：
 
-- **決定**：その提案の**今の版に付いた最新の決定だけ**（決定の `revision_id` が `current_revision_id` と一致するもの。版を足すと提案は未確認に戻るので、古い版の決定は数えない）。`actor_kind='human'` で `decisionJson.reason` が `stale-bind`・`already-satisfied` でないもの、または引き継ぎが写した決定（`decisionJson.source='carryover'`）。
+- **決定**：その提案の**今の版に付いた最新の決定だけ**（決定の `revision_id` が `current_revision_id` と一致するもの。版を足すと提案は未確認に戻るので、古い版の決定は数えない）。`actor_kind='human'` で `decisionJson.reason` が `stale-bind`・`already-satisfied` でないもの、または引き継ぎが写した決定（`decisionJson.source='carryover'`。この機能の画面の PR で入れる予定の印）。
 - **直し**：版と**その直前の版との差**のうち、版の種類（`created_by`）ごとに次の欄だけ。
   - 結び先の選び直し（`codex-structure-extract`）：結び方と結び先だけ。選び直しで自動で入る結び付けの中の別名・要約（`reviewEditPayload.ts` の `resolveBindCodexEntityPayload`）は数えない。
   - 画面の直し（`codex-structure-extract-dialog`）：名前・要約・種類・別名・「別名として足す」。名前を直した版で自動で外れる「別名として足す」は数えない。
-  - 引き継ぎが写した版（`codex-structure-carryover`）：写した欄だけ。
-- 最初の版（`system`）と、訂正の規則の版（`identity_correction_applications` の output。`identity-correction-extraction`／`-reapply`）の差は数えない。
+  - 引き継ぎが写した版（`codex-structure-carryover`。この機能の画面の PR で入れる予定の名前）：写した欄だけ。
+- 最初の版（`system`）と、訂正の規則の版（`identity_correction_applications` の output。`identity-correction-extraction`。`identity-correction-reapply` は未 merge の当て直しの PR の予定の名前）の差は数えない。
 
 返す欄と、読む場所（すべて `reviewPayload` の下）：
 
@@ -41,7 +41,7 @@ Status: 確認前（起案 2026-11-29）。確認後はこの bytes の SHA-256 
 | 名前の直し           | `canonicalName`                                                                                                                                                | 文字列                                                           |
 | 要約の直し           | 新規作成は `binding.entry.summary`（消すと `null`）、既存への結び付けは `binding.enrichment.summary` の `fill-if-empty` の `value`（空欄の入力は保存されない） | 文字列か `null`                                                  |
 | 種類                 | `typeResolution`（確定の参照、候補の参照、未確定）                                                                                                             | 保存時の目録で解決した**種類の slug**（参照番号は返さない）      |
-| 別名の直し           | `aliases[]` の `status='explicit'` の `surface`                                                                                                                | 文字列の列                                                       |
+| 別名の直し           | `aliases[]` の `status='explicit'` の `surface`。直しは一覧を丸ごと置き換えるので、作者が残した本文由来の別名も含む                                            | 文字列の列                                                       |
 | 「別名として足す」   | 既存への結び付けで、`canonicalName` が空でなく、`binding.enrichment.aliasesToAdd` にあり、明示の別名でない（`hasSurfaceAlias` と同じ条件）                     | 真偽だけ（一覧は返さない）                                       |
 | 結び方と結び先       | `binding.kind`、既存への結び付けは `binding.entityRef`、未解決は `binding.candidates[]` の参照                                                                 | 保存時の目録で解決した **Codex 項目の ID**（未解決は ID の集合） |
 
@@ -58,7 +58,7 @@ Status: 確認前（起案 2026-11-29）。確認後はこの bytes の SHA-256 
 
 本文や非表示（hidden）の項目の名前が混じる経路：
 
-- 表記（最初の版の名前）は本文から取った文字列。作者が直した名前・要約・別名は作者の入力で、作者が本文を貼れば本文の一部が返る。どれも非表示の項目の名前と同じ文字列を含み得る。
+- 表記（最初の版の名前）は本文から取った文字列。作者が直した名前・要約は作者の入力で、直した別名の一覧には本文から取った別名も残る。作者が本文を貼れば本文の一部が返る。どれも非表示の項目の名前と同じ文字列を含み得る。
 - 結び先の ID は、非表示の項目のものも返す（ID だけ。名前は返さない）。
 - 目録（現行・保存時）の名前と別名は読んで返さない。
 
@@ -87,4 +87,4 @@ Status: 確認前（起案 2026-11-29）。確認後はこの bytes の SHA-256 
 ## 7. 未確認
 
 - 実装の前なので、読み取りの時間は測っていない。
-- 版や決定の表の中身に、この draft が想定しない欄（例：作者以外の経路の版）がある場合の扱いは、実装の前に確かめる。
+- 版や決定の表の中身に、この draft が想定しない値（例：ほかの経路の `created_by`）があるかは、実装の前に確かめる（食い違えば §1 の条件）。
