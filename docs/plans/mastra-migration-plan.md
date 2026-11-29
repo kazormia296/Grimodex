@@ -163,8 +163,8 @@
 | 5   | main→renderer の RPC と UI tool（7 本。help 2 本を含む）— 完了（#1157・#1160・#1161・#1164・#1168） | renderer、IPC、main   | L 閉 | revert                  |
 | 6   | write 15 本の binding と完了通知の受け手は実装済み（#1170・#1189・#1190・#1199・#1237）。AWA/1 と A2 の製品経路での照合は残る | main、renderer        | L 閉 | revert                  |
 | 7   | **schema の migration**、Rust の memory 書込み、N-API `memory_*`、D2a 台帳 — 完了（schema 47、#1173・#1175・#1178） | Rust、N-API、main     | M 閉 | **schema は戻らない**   |
-| 8   | TS の storage／vector adapter、`MemoryRuntimeOwner`、実 Mastra の呼び順の観測 — 完了（#1184・#1194） | main                  | M 閉 | revert（schema は残る） |
-| 9   | 履歴の持ち主と保存の main への移動 — 着手（判断 #1182、実装中）              | renderer、main        | M 閉 | revert                  |
+| 8   | storage／vector adapter を実装（#1184・#1194）。実 Mastra の tool 1 往復の保存順と、別接続の書込み競合を確認。`MemoryRuntimeOwner`（W1・W8）は未実装 | main                  | M 閉 | revert（schema は残る） |
+| 9   | 履歴の持ち主と保存の main への移動 — [閉じた旗の下で既存会話の 2 turn を検証](../../electron/main/mastraMemory.pipeline.spec.ts)。製品の保存経路への接続と段ごとの保存は未完了              | renderer、main        | M 閉 | revert                  |
 | 10  | 背景 LLM の route 4 本、embedding、OM 構成 — 実装中（route #1180・#1183、N-API #1187。OM 構成） | main、N-API、registry | M 閉 | revert                  |
 | 11  | lifecycle（closure、quit、削除時の purge）、`T_quit`                          | main、Rust            | M 閉 | revert                  |
 | 12  | 設定・WM の UI・開示・consent                                                 | renderer、IPC、main   | M 閉 | revert                  |
@@ -743,6 +743,7 @@ A3 は同じ Run の再開判断と未解決の Interaction を持ち、MP-9 は
 ### 8.5 並行性（MP-8、MP-11）
 
 - 接続は Rust の 1 本の `Mutex<Connection>`（C-1。設計 §1.2）。adapter の呼出しは同じ接続を使うので、競合は待ち行列になる。**推測**。
+- 別接続の試験では、実ファイルの WAL で前景の transaction が message を削除し、commit 前に型付き OM 保存と vector 書込みを呼んだ。試験用接続の待ち時間を 0 にすると両方が `SQLITE_BUSY` を返した。前景の rollback 後に同じ ID の保存を繰り返しても重複しない。削除を commit した場合は、削除済み message を含む vector の一括更新が全体で戻り、孤児も残らなかった。[Rust 試験](../../src-tauri/crates/grimodex-db/src/mastra_memory.rs)
 - 試験：
   - 複数 session・複数 window の同時の turn、同じ session の二重 send の拒否。
   - 背景の書込み（observer、vector）と前景の transaction の重なり。`SQLITE_BUSY_SNAPSHOT` の件数と待ちの分布。
@@ -774,7 +775,7 @@ X1〜X23 の「未確認」のセルは、R-8（通信）、R-13〜R-17、R-35�
 | R-1  | packaged の build（asar、署名、公証、`import.meta`）                                                                     | 未確認       | S2 未確認 1                   | MP-1、MP-3、MP-13       |
 | R-2  | 実 Mastra の呼び順（保存回数、行分割、`signal`、stream、`messageHistory.maxTokens`）                                     | [generate 1・2 往復と stream 2 往復で、終端時 1 回・2 行の保存を確認](mastra-mp9-decisions.md#2-確かめた事実) | S-M3、S-M10 | MP-8、MP-9 |
 | R-3  | clock の増加が Graph／IR の失効に与える影響                                                                              | 未確認       | S-M14                         | MP-7、MP-8、MP-9        |
-| R-4  | 並行性（別接続、WAL、busy、背景と前景の重なり）                                                                          | 未確認       | S-M14                         | MP-8、MP-11             |
+| R-4  | 並行性（別接続、WAL、busy、背景と前景の重なり）                                                                          | [別接続の競合を一部確認](#85-並行性mp-8mp-11) | S-M14                         | MP-8、MP-11             |
 | R-5  | `agentAuthorityCapabilities` が adapter で落ちる                                                                         | 事実（読解） | S6                            | MP-2、MP-6              |
 | R-6  | wire の bytes                                                                                                            | 未測定       | S6                            | MP-2                    |
 | R-7  | 実 provider の遅延と `T_quit`                                                                                            | 未測定       | P11                           | MP-10、MP-11、MP-13     |

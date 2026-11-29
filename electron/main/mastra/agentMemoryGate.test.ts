@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   configs: [] as Record<string, unknown>[],
+  generate: vi.fn(),
 }));
 
 vi.mock("@mastra/core/agent", () => ({
@@ -13,7 +14,7 @@ vi.mock("@mastra/core/agent", () => ({
     async listTools() {
       return {};
     }
-    async generate() {}
+    generate = mocks.generate;
   },
 }));
 
@@ -62,13 +63,15 @@ function turn(
 function mockBackend(): NapiMemoryBackendLike & NapiMemoryVectorBackendLike {
   return {
     memoryEmbedTexts: vi.fn(),
-    memoryThreadRead: vi.fn(),
+    memoryThreadRead: vi
+      .fn()
+      .mockResolvedValue('{"id":"s1","resourceId":"r1"}'),
     memoryThreadWrite: vi.fn(),
     memoryThreadDelete: vi.fn(),
     memoryMessageRead: vi.fn(),
     memoryMessageWrite: vi.fn(),
     memoryMessageDelete: vi.fn(),
-    memoryResourceRead: vi.fn(),
+    memoryResourceRead: vi.fn().mockResolvedValue('{"id":"r1"}'),
     memoryResourceWrite: vi.fn(),
     memoryObservationalMemoryRead: vi.fn(),
     memoryObservationalMemoryWrite: vi.fn(),
@@ -87,17 +90,27 @@ function mockBackend(): NapiMemoryBackendLike & NapiMemoryVectorBackendLike {
 describe("Mastra Memory flag M seam", () => {
   beforeEach(() => {
     mocks.configs.length = 0;
+    mocks.generate.mockClear();
   });
 
   it("leaves Agent memory unset while flag M is closed", async () => {
-    await createMastraAgentRuntime().runTurn(turn());
+    const messages = [
+      { role: "user", content: "earlier" },
+      { role: "assistant", content: "answer" },
+      { role: "user", content: "hello" },
+    ] as const;
+    await createMastraAgentRuntime().runTurn({ ...turn(), messages });
 
     expect(mocks.configs[0]).not.toHaveProperty("memory");
+    expect(mocks.generate).toHaveBeenCalledWith(
+      messages,
+      expect.not.objectContaining({ memory: expect.anything() }),
+    );
   });
 
   it("uses the Native adapters when flag M is open", async () => {
     await createMastraAgentRuntime().runTurn(
-      turn({ backend: mockBackend(), projectId: "p1" }),
+      turn({ backend: mockBackend(), projectId: "p1", chatSessionId: "s1" }),
     );
 
     const memory = mocks.configs[0]?.memory;
@@ -107,5 +120,9 @@ describe("Mastra Memory flag M seam", () => {
       NativeMemoryStorage,
     );
     expect((memory as Memory).vector).toBeInstanceOf(NativeMemoryVector);
+    expect(mocks.generate).toHaveBeenCalledWith(
+      [{ role: "user", content: "hello" }],
+      expect.objectContaining({ memory: { thread: "s1", resource: "r1" } }),
+    );
   });
 });

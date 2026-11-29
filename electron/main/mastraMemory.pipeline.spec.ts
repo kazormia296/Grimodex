@@ -29,6 +29,7 @@ import {
   loadMastraForTest,
   type MastraTestKit,
 } from "./mastra/agentModel.testSupport.js";
+import type { MastraAgentTurnInput } from "./mastra/agentRuntime.js";
 import {
   AGENT_CALL_OPTIONS,
   AGENT_NO_RETRY_CONFIG,
@@ -144,6 +145,173 @@ async function openSampleWorkspace() {
 }
 
 describe("Mastra memory adapters against the real Native addon", () => {
+  it("reloads only the bound session across two runTurn calls through the closed-M journey seam", async () => {
+    const ws = await openSampleWorkspace();
+    const { createMastraAgentRuntime } =
+      await import("./mastra/agentRuntime.js");
+    const now = new Date();
+    const otherProjectId = "journey-other-project";
+    await ws.backend.projectCreate!({
+      projectId: otherProjectId,
+      requestId: "create-project",
+      sessionId: "fixture",
+      eventUid: "create-project-event",
+      origin: "human",
+      title: "Other project",
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    });
+    async function setupProject(projectId: string, threadIds: string[]) {
+      const storage = new NativeMemoryStorage(ws.backend, projectId);
+      const resourceId = `resource-for-${projectId}`;
+      await storage.saveResource({
+        resource: { id: resourceId, createdAt: now, updatedAt: now },
+      });
+      for (const id of threadIds) {
+        await storage.saveThread({
+          thread: { id, resourceId, title: id, createdAt: now, updatedAt: now },
+        });
+      }
+      return { storage, resourceId };
+    }
+    const first = await setupProject(ws.projectId, ["journey", "peer"]);
+    await setupProject(otherProjectId, ["other-project-thread"]);
+    const user = (content: string) => ({ role: "user", content }) as const;
+    const assistant = (content: string) =>
+      ({ role: "assistant", content }) as const;
+    const system = { role: "system", content: "system" };
+    const requests: AgentWireMessage[][] = [];
+    async function run(
+      projectId: string,
+      chatSessionId: string,
+      messages: MastraAgentTurnInput["messages"],
+      reply: string,
+      signal = new AbortController().signal,
+    ) {
+      // A fresh runtime for each call makes SQLite the only source of earlier turns.
+      await createMastraAgentRuntime().runTurn({
+        instructions: system.content,
+        messages,
+        memory: { backend: ws.backend, projectId, chatSessionId },
+        route: {
+          provider: "anthropic",
+          model: "fixture",
+          apiVariant: null,
+          endpointId: null,
+          expectedOllamaEndpoint: null,
+          thinking: null,
+          effort: null,
+          reasoningEnabled: null,
+          reasoningEffort: null,
+          webSearch: null,
+        },
+        systemCacheSegments: null,
+        systemVolatileTail: null,
+        signal,
+        audit: createRecordingAudit({
+          expectedWorkspacePath: "/fixture",
+          projectId,
+          operationId: chatSessionId,
+          parentExecutionId: null,
+          pathId: "journey",
+        }),
+        send: async ({ messages }) => {
+          requests.push(messages);
+          return {
+            blocks: [{ type: "text", content: reply }],
+            stopReason: "end_turn",
+          };
+        },
+      });
+    }
+    await run(ws.projectId, "journey", [user("first")], "one");
+    // The memory seam must not replay history supplied by a renderer.
+    await run(
+      ws.projectId,
+      "peer",
+      [user("first"), assistant("one"), user("peer only")],
+      "peer reply",
+    );
+    await run(
+      otherProjectId,
+      "other-project-thread",
+      [user("other only")],
+      "other reply",
+    );
+    await run(ws.projectId, "journey", [user("second")], "two");
+    expect(requests).toEqual([
+      [system, user("first")],
+      [system, user("peer only")],
+      [system, user("other only")],
+      [system, user("first"), assistant("one"), user("second")],
+    ]);
+    const messages = (
+      await first.storage.listMessages({
+        threadId: "journey",
+        resourceId: first.resourceId,
+        perPage: false,
+      })
+    ).messages;
+    expect(
+      messages.map(({ role, content }) => ({ role, content: content.content })),
+    ).toEqual([
+      user("first"),
+      assistant("one"),
+      user("second"),
+      assistant("two"),
+    ]);
+    for (const thread of ["other-project-thread", "missing-thread"]) {
+      await expect(
+        run(ws.projectId, thread, [user("wrong scope")], "unreachable"),
+      ).rejects.toThrow("MASTRA_AGENT_MEMORY_THREAD_UNAVAILABLE");
+    }
+    await expect(
+      run(ws.projectId, "journey", [assistant("no new user")], "unreachable"),
+    ).rejects.toThrow("MASTRA_AGENT_MEMORY_USER_MESSAGE_REQUIRED");
+    expect(requests).toHaveLength(4);
+    // Abort once the Native thread lookup succeeds, before the SDK starts its run.
+    const controller = new AbortController();
+    const stopped = new Error("fixture stopped during scope lookup");
+    const storage = NativeMemoryStorage.prototype;
+    const saveThread = vi.spyOn(storage, "saveThread");
+    const saveMessages = vi.spyOn(storage, "saveMessages");
+    const original = storage.getThreadById;
+    const readThread = vi
+      .spyOn(storage, "getThreadById")
+      .mockImplementationOnce(async function (this: NativeMemoryStorage, args) {
+        const thread = await original.call(this, args);
+        controller.abort(stopped);
+        return thread;
+      });
+    try {
+      await expect(
+        run(
+          ws.projectId,
+          "journey",
+          [user("cancelled")],
+          "unreachable",
+          controller.signal,
+        ),
+      ).rejects.toBe(stopped);
+      expect(saveThread).not.toHaveBeenCalled();
+      expect(saveMessages).not.toHaveBeenCalled();
+    } finally {
+      readThread.mockRestore();
+      saveThread.mockRestore();
+      saveMessages.mockRestore();
+    }
+    expect(requests).toHaveLength(4);
+    expect(
+      (
+        await first.storage.listMessages({
+          threadId: "journey",
+          resourceId: first.resourceId,
+          perPage: false,
+        })
+      ).messages,
+    ).toEqual(messages);
+  });
+
   it("round-trips resource dates and OM, and cascades vector chunks with message deletion", async () => {
     const ws = await openSampleWorkspace();
     const storage = new NativeMemoryStorage(

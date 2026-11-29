@@ -2442,6 +2442,123 @@ mod tests {
     }
 
     #[test]
+    fn separate_wal_writer_contends_with_observation_and_vector_transactions() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("grimodex-mastra-wal-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("workspace.db");
+        let memory = Database::new(&path)?;
+        memory.migrate()?;
+        let foreground = Database::new(&path)?;
+        memory.with_conn(|conn| {
+            let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+            assert_eq!(mode, "wal");
+            // Only this fixture fails immediately when the other connection holds its lock.
+            conn.busy_timeout(std::time::Duration::ZERO)?;
+            conn.execute_batch(
+                "INSERT INTO projects(id) VALUES ('p');
+                 INSERT INTO mastra_resources(id,project_id) VALUES ('r','p');
+                 INSERT INTO chat_sessions(id,project_id) VALUES ('s','p');
+                 INSERT INTO chat_messages(id,session_id,role,content) VALUES
+                   ('kept','s','assistant','one'), ('removed','s','assistant','two');",
+            )?;
+            Ok(())
+        })?;
+        vector_create_index(&memory, "p:memory", 2)?;
+        let save_om = || {
+            observational_memory_write(
+                &memory,
+                ObservationalMemoryWriteCommand::Save {
+                    record: om_record("observation", "r", Some("s")),
+                },
+            )
+        };
+        let save_vectors = |revision| {
+            let batch = ["kept", "removed"].map(|id| MemoryVectorInput {
+                id: format!("v-{id}"),
+                vector: vec![1.0, 0.0],
+                metadata: Some(json!({"revision": revision})),
+                message_id: id.into(),
+                project_id: "p".into(),
+            });
+            vector_upsert(&memory, "p:memory", &batch)
+        };
+        let assert_busy = |error: anyhow::Error| {
+            assert_eq!(
+                error
+                    .downcast_ref::<rusqlite::Error>()
+                    .and_then(|e| e.sqlite_error())
+                    .map(|e| e.extended_code),
+                Some(rusqlite::ffi::SQLITE_BUSY),
+                "{error:#}",
+            );
+        };
+        // The open foreground transaction itself synchronizes the two connections.
+        // No scheduling delay is needed to hit the typed writers' BEGIN IMMEDIATE.
+        foreground.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            assert_eq!(
+                tx.execute("DELETE FROM chat_messages WHERE id='removed'", [])?,
+                1
+            );
+            assert_busy(save_om().unwrap_err());
+            assert_busy(save_vectors(1).unwrap_err());
+            let rows: (i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM mastra_observational_memory),
+                        (SELECT count(*) FROM mastra_memory_vectors)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(rows, (0, 0));
+            tx.rollback()?;
+            Ok(())
+        })?;
+
+        // Retrying the same IDs after rollback must commit just one copy.
+        for _ in 0..2 {
+            save_om()?;
+            assert_eq!(save_vectors(1)?, ["v-kept", "v-removed"]);
+        }
+        foreground.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let rows: (String, i64, i64) = tx.query_row(
+                "SELECT active_observations, (SELECT count(*) FROM mastra_observational_memory),
+                        (SELECT count(*) FROM mastra_memory_vectors)
+                 FROM mastra_observational_memory WHERE id='observation' AND resource_id='r' AND thread_id='s'",
+                [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(rows, ("memory".into(), 1, 2));
+            assert_eq!(tx.execute("DELETE FROM chat_messages WHERE id='removed'", [])?, 1);
+            assert_busy(save_vectors(2).unwrap_err());
+            tx.commit()?;
+            Ok(())
+        })?;
+
+        // The deleted message makes the second item stale. The first update
+        // must roll back with it, even though the first message still exists.
+        assert_eq!(
+            save_vectors(2).unwrap_err().downcast_ref::<MemoryRefusal>(),
+            Some(&MemoryRefusal::ScopeMismatch),
+        );
+        memory.with_conn(|conn| {
+            assert!(conn.is_autocommit(), "failed batch left its transaction open");
+            // Inspect the table directly; vector_query's join would hide orphans.
+            let mut stmt = conn.prepare(
+                "SELECT id, message_id, json_extract(metadata_json, '$.revision') FROM mastra_memory_vectors",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(rows, [("v-kept".into(), "kept".into(), 1)]);
+            assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
+            Ok(())
+        })?;
+        drop(foreground);
+        drop(memory);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn vector_index_dimension_query_cascade_and_bulk_delete() {
         let db = db();
         db.with_conn(|conn| {
