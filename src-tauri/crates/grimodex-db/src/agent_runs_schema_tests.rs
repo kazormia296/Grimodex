@@ -3659,10 +3659,14 @@ fn owner_lock_blocks_second_holder_and_releases_on_drop() {
 #[test]
 fn schema_50_upgrades_49_and_installs_write_clock_triggers() {
     let db = current_schema_memory().expect("current schema");
+    seed(&db, &["s"]);
     db.with_conn(|conn| {
         conn.execute_batch(
-            "DROP TABLE agent_run_interactions;
+            "INSERT INTO chat_messages(id,session_id,role,content) VALUES ('m','s','assistant','history');
+             INSERT INTO mastra_message_parts(message_id,parts_json) VALUES ('m','[]');
+             DROP TABLE agent_run_interactions;
              DROP TABLE agent_runs;
+             DROP INDEX idx_chat_sessions_step_scope;
              PRAGMA user_version = 49;",
         )?;
         Ok(())
@@ -3673,6 +3677,12 @@ fn schema_50_upgrades_49_and_installs_write_clock_triggers() {
         let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         assert_eq!(version, grimodex_core::SCHEMA_VERSION);
         assert!(grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants(conn)?);
+        let history: String = conn.query_row(
+            "SELECT parts_json FROM mastra_message_parts WHERE message_id='m'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(history, "[]");
         for table in ["agent_runs", "agent_run_interactions"] {
             let triggers: i64 = conn.query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name=?1

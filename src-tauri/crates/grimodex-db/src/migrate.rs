@@ -515,25 +515,6 @@ impl Database {
             }
         }
 
-        // A v51 image may already have the child table with the composite FKs
-        // but lack their named UNIQUE parent indexes (Web handoff strips all
-        // supplied indexes). Older migrations run foreign_key_check before
-        // the v51 installer. Restore the trusted parent keys first.
-        let has_mastra_step_fk: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list('mastra_message_parts')
-                            WHERE \"table\" = 'agent_runs')",
-            [],
-            |row| row.get(0),
-        )?;
-        if has_mastra_step_fk {
-            let repair = conn.savepoint()?;
-            Self::install_mastra_step_indexes(
-                &repair,
-                grimodex_core::workspace_schema::MASTRA_STEP_PARENT_INDEXES,
-            )?;
-            repair.commit()?;
-        }
-
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS projects (
                 id                     TEXT PRIMARY KEY,
@@ -1627,6 +1608,26 @@ impl Database {
               SELECT 'default-project', 'Untitled Project', 'ja', datetime('now'), datetime('now')
                WHERE NOT EXISTS (SELECT 1 FROM projects);",
         )?;
+
+        // The v51 child can survive in a partial or Web handoff image without
+        // its named UNIQUE parent keys. Older migrations check FKs before the
+        // v51 installer. chat_sessions now exists; a missing agent_runs is
+        // created by v50 and receives its key in the following v51 installer.
+        let has_mastra_step_fk: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list('mastra_message_parts')
+                            WHERE \"table\" = 'agent_runs')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_mastra_step_fk {
+            let repair = conn.savepoint()?;
+            for &(parent, _, ddl) in grimodex_core::workspace_schema::MASTRA_STEP_PARENT_INDEXES {
+                if Self::table_exists_for_v28(&repair, parent)? {
+                    Self::install_mastra_step_index(&repair, ddl)?;
+                }
+            }
+            repair.commit()?;
+        }
 
         // Foreshadow register tables (added post-initial schema)
         conn.execute_batch(
@@ -6550,13 +6551,8 @@ impl Database {
         Ok(())
     }
 
-    fn install_mastra_step_indexes(
-        conn: &Connection,
-        indexes: &[(&str, &str)],
-    ) -> anyhow::Result<()> {
-        for &(_, ddl) in indexes {
-            conn.execute_batch(&ddl.replacen("INDEX ", "INDEX IF NOT EXISTS ", 1))?;
-        }
+    fn install_mastra_step_index(conn: &Connection, ddl: &str) -> anyhow::Result<()> {
+        conn.execute_batch(&ddl.replacen("INDEX ", "INDEX IF NOT EXISTS ", 1))?;
         Ok(())
     }
 
@@ -6592,8 +6588,12 @@ impl Database {
         if !has_step {
             conn.execute_batch(MASTRA_MESSAGE_PARTS_V51_DDL)?;
         }
-        Self::install_mastra_step_indexes(conn, MASTRA_STEP_PARENT_INDEXES)?;
-        Self::install_mastra_step_indexes(conn, MASTRA_STEP_PART_INDEXES)?;
+        for &(_, _, ddl) in MASTRA_STEP_PARENT_INDEXES
+            .iter()
+            .chain(MASTRA_STEP_PART_INDEXES)
+        {
+            Self::install_mastra_step_index(conn, ddl)?;
+        }
         if exists && !has_step {
             conn.execute_batch(
                 "INSERT INTO mastra_message_parts (message_id, parts_json)
