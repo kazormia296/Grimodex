@@ -1525,8 +1525,26 @@ async function resyncReviewAfterEditFailure(
     // Native から組み直した projection には live の診断が無いので、同じ run の分を引き継ぐ。
     const skippedRelationalTerms = current?.skippedRelationalTerms;
     const foldedDismissedSurfaces = current?.foldedDismissedSurfaces;
+    // 引き継ぎの印は、版も状態も変わっていない提案に残す。
+    const carried = new Map(
+      current?.proposals
+        .filter((proposal) => proposal.carriedOver)
+        .map((proposal) => [proposal.proposalId, proposal] as const),
+    );
     useCodexStructureExtractionStore.getState().setProjection({
       ...refreshed,
+      ...(carried.size > 0
+        ? {
+            proposals: refreshed.proposals.map((proposal) => {
+              const before = carried.get(proposal.proposalId);
+              return before?.revisionId === proposal.revisionId &&
+                before.status === proposal.status
+                ? { ...proposal, carriedOver: true }
+                : proposal;
+            }),
+          }
+        : {}),
+      ...(current?.carryover ? { carryover: current.carryover } : {}),
       ...(skippedRelationalTerms && skippedRelationalTerms.length > 0
         ? { skippedRelationalTerms }
         : {}),
@@ -2607,6 +2625,7 @@ export async function startCodexStructureExtraction(
           correctionItems.map((item) => item.proposalId),
         ),
         catalog: catalogSnapshot,
+        refresh: withRefreshedEntityState,
         canAddSurfaceAlias: async (review, proposals) =>
           surfaceAliasVerdictForReview(
             review,
@@ -2825,6 +2844,44 @@ export async function startCodexStructureExtraction(
   return refreshEntityBindSafety(
     await withStoredCarriedProposals(projection, carriedProposalIds),
   );
+}
+
+/** 中身を直した提案の適用可否と安全の印を、今の中身で決め直す（関係の引き直しが読む）。 */
+function withRefreshedEntityState(
+  review: CodexEntityReviewProposal,
+): CodexEntityReviewProposal {
+  const payload = review.proposal.payload;
+  const bindingKind = payload.binding.kind;
+  const typeStatus = payload.typeResolution.status;
+  const evidenceResolved = hasResolvedReviewEvidence(review.evidence);
+  const blockedReason = !evidenceResolved
+    ? BLOCKED_REASON_EVIDENCE_UNRESOLVED
+    : bindingKind === "unresolved"
+      ? review.blockedReason
+      : bindingKind === "create-new" && typeStatus !== "resolved"
+        ? "Codex Type が未解決です"
+        : undefined;
+  return {
+    ...review,
+    applicability:
+      !evidenceResolved ||
+      bindingKind === "unresolved" ||
+      (bindingKind === "create-new" && typeStatus !== "resolved")
+        ? "blocked"
+        : "applicable",
+    blockedReason,
+    safety: buildCodexEntityProposalSafetyFlags({
+      bindingKind,
+      typeStatus,
+      evidenceMethods: review.evidence.map((item) => item.method),
+      hasExistingCandidates: bindingKind === "unresolved",
+      hasProperNameMention: review.safety.explicitProperName,
+      aliasesAllExplicit: payload.aliases.every(
+        (alias) => alias.status === "explicit",
+      ),
+      hasRelationDeps: !review.safety.noRelationDeps,
+    }),
+  };
 }
 
 /**

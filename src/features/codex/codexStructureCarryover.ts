@@ -74,6 +74,10 @@ export async function carryOverCodexJudgments(args: {
   /** 訂正の規則が当たった提案には何も写さない。 */
   readonly ruleProposalIds: ReadonlySet<string>;
   readonly catalog: CodexStructureCatalogSnapshot;
+  /** 写した後の中身で、適用可否と安全の印を決め直す。 */
+  readonly refresh: (
+    review: CodexEntityReviewProposal,
+  ) => CodexEntityReviewProposal;
   /** 「別名として足す」を写してよいか（今の Codex で確かめる）。 */
   readonly canAddSurfaceAlias: (
     review: CodexEntityReviewProposal,
@@ -189,13 +193,14 @@ export async function carryOverCodexJudgments(args: {
       ) {
         bindingChanged = true;
       }
-      proposals[index] = {
+      const written: CodexEntityReviewProposal = {
         ...next,
         revisionId: outcome.value,
         displayTitle: next.proposal.payload.canonicalName,
         status: decision ?? "unreviewed",
         carriedOver: true,
       };
+      proposals[index] = nextPayload ? args.refresh(written) : written;
       carriedProposalIds.add(action.proposalId);
       applied += 1;
     } catch {

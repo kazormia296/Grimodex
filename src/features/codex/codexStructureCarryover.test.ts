@@ -65,6 +65,7 @@ const run = (
     proposals,
     ruleProposalIds: new Set(),
     catalog: { entities: [], types: [] },
+    refresh: (value) => value,
     canAddSurfaceAlias,
   });
 

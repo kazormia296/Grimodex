@@ -1398,6 +1398,11 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     type Review = {
       runId: string;
       proposals: Proposal[];
+      relationProposals?: {
+        proposalId: string;
+        status: string;
+        applicability: string;
+      }[];
       catalog: {
         types: { ref: string; slug: string }[];
         entities: { ref: string; sourceKey: string; name: string }[];
@@ -1438,6 +1443,8 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       store().setProjection(restored);
       return restored;
     };
+    const readSource = () =>
+      readCarryoverSource(route, workspace.path, projectId, folderId);
     const named = (review: Review, name: string) =>
       review.proposals.find(
         (proposal) => proposal.proposal.payload.canonicalName === name,
@@ -1456,8 +1463,8 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
         proposal.proposal.payload.binding.kind === "bind-existing",
     );
     // 敬称の形の別名が作れる人物は 5 番目。
-    const [rejected, deferred, edited, approved, aliased] = bound;
-    expect(aliased).toBeTruthy();
+    const [rejected, deferred, edited, approved, aliased, both] = bound;
+    expect(both).toBeTruthy();
     const unresolved = first.proposals.find(
       (proposal) => proposal.proposal.payload.binding.kind === "unresolved",
     )!;
@@ -1468,6 +1475,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       aliased: aliased!.proposal.payload.canonicalName,
       approved: approved!.proposal.payload.canonicalName,
       unresolved: unresolved.proposal.payload.canonicalName,
+      both: both!.proposal.payload.canonicalName,
     };
     const otherType = first.catalog.types.find(
       (type) => type.ref !== edited!.proposal.payload.typeResolution.typeRef,
@@ -1506,6 +1514,15 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       proposalId: approved!.proposalId,
       status: "approved",
     });
+    // 直しと保留の両方（版と決定を 1 回で写す経路）。
+    await api.reviseCodexStructureProposal({
+      proposalId: both!.proposalId,
+      patch: { aliases: ["直して保留した別名（架空）"] },
+    });
+    await api.decideCodexStructureProposal({
+      proposalId: both!.proposalId,
+      status: "deferred",
+    });
     await api.resolveCodexStructureBinding({
       proposalId: unresolved.proposalId,
       resolution: { kind: "bind-existing", entityRef: chosenRef },
@@ -1515,7 +1532,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     const second = await extract();
     expect(second.runId).not.toBe(first.runId);
     expect(second.carryover).toEqual({
-      applied: 5,
+      applied: 6,
       skipped: 0,
       truncated: false,
     });
@@ -1581,6 +1598,29 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       fromProposalId: rejected!.proposalId,
     });
 
+    const secondBoth = named(second, names.both);
+    expect(secondBoth).toMatchObject({
+      status: "deferred",
+      carriedOver: true,
+    });
+    expect(
+      await rows(
+        `SELECT r.created_by AS revisionBy, d.actor_kind AS actorKind,
+                json_extract(d.decision_json, '$.source') AS source
+           FROM narrative_proposals p
+           JOIN narrative_proposal_revisions r ON r.id = p.current_revision_id
+           JOIN narrative_proposal_decisions d ON d.revision_id = r.id
+          WHERE p.id = ?`,
+        [secondBoth.proposalId],
+      ),
+    ).toEqual([
+      {
+        revisionBy: "codex-structure-carryover",
+        actorKind: "ai",
+        source: "carryover",
+      },
+    ]);
+
     // --- 開き直し：直近の解析が出て、中身も印も解析の直後と同じ ---
     const live = new Map(
       second.proposals.map((p) => [p.proposalId, shape(p)] as const),
@@ -1590,6 +1630,13 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     for (const proposal of reopened.proposals) {
       expect(shape(proposal)).toEqual(live.get(proposal.proposalId));
     }
+    const relations = (review: Review) =>
+      (review.relationProposals ?? []).map((relation) => [
+        relation.proposalId,
+        relation.status,
+        relation.applicability,
+      ]);
+    expect(relations(reopened)).toEqual(relations(second));
 
     // 作者が手を加えた提案は印が外れる（開き直しても）。
     await api.decideCodexStructureProposal({
@@ -1614,6 +1661,16 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       carriedOver: true,
     });
     expect(named(third, honorific)).toMatchObject({ carriedOver: true });
+    expect(named(third, names.both)).toMatchObject({
+      status: "deferred",
+      carriedOver: true,
+    });
+    expect(
+      (await readSource()).judgments.find(
+        (judgment) =>
+          judgment.source.proposalId === named(third, names.both).proposalId,
+      ),
+    ).toMatchObject({ decision: "deferred", source: { carried: true } });
 
     // --- 直しを写した提案は、規則の当て直しで結び先が変わらない ---
     const otherEntry = third.catalog.entities.find(
