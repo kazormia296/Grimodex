@@ -16255,6 +16255,20 @@ impl Backend {
     }
 
     #[napi]
+    pub async fn identity_correction_rule_reapply(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        foreground_commit_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            narrative_extraction::identity_correction_rule_reapply_with_control,
+        )
+        .await
+    }
+
+    #[napi]
     pub async fn narrative_extraction_append_decision(
         &self,
         payload: serde_json::Value,

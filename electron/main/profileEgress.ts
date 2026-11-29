@@ -445,6 +445,7 @@ const INTERNAL_COMMANDS = new Set([
   "foreshadow_update",
   "foreshadow_update_setup",
   "identity_correction_extraction_apply",
+  "identity_correction_rule_reapply",
   "identity_correction_rule_create",
   "identity_correction_rule_supersede",
   "identity_correction_rule_retire",

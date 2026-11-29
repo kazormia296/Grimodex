@@ -1,3 +1,4 @@
+use grimodex_db::agent_runs::{persist_mastra_step, start_run, RunRoute, RunStart};
 use grimodex_db::narrative_extraction::{
     C2_ZC_CUTOVER_CONTRACT_VERSION, C2_ZC_CUTOVER_MIGRATION_ID,
 };
@@ -604,6 +605,109 @@ fn rejects_non_empty_semantic_epoch_before_publishing_and_cleans_candidate() {
     assert_eq!(unpublished_workspace_count(&root), 0);
 
     std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn rejects_native_mastra_turn_admission_and_private_steps_before_publishing() {
+    let root = temp_dir("native-mastra");
+    for (with_step, table) in [(false, "agent_runs"), (true, "mastra_message_parts")] {
+        let dir = root.join(table);
+        browser_database(&dir, "project", "Book");
+        let path = dir.join("browser.db");
+        let db = Database::new(&path).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO chat_sessions(id,project_id) VALUES ('s','project')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        start_run(
+            &db,
+            &RunStart {
+                run_id: "run",
+                project_id: "project",
+                chat_session_id: "s",
+                turn_id: "turn",
+                route: RunRoute::Mastra,
+                mastra_memory_turn: true,
+                execution_owner: "owner",
+                origin_user_message_id: "user",
+                origin_assistant_message_id: None,
+                model_provider_id: "provider",
+                model_id: "model",
+                endpoint_hash: "endpoint",
+            },
+        )
+        .unwrap();
+        if with_step {
+            let step = serde_json::from_value(json!({
+                "runId":"run", "projectId":"project", "chatSessionId":"s", "turnId":"turn",
+                "stepNumber":1, "sdkMessageId":"sdk-message",
+                "calls":[{"toolCallId":"read","toolName":"get_scene","args":{},"result":"text"}]
+            }))
+            .unwrap();
+            persist_mastra_step(&db, "owner", step).unwrap();
+        }
+        drop(db);
+        let error = import_web_editor_workspace(
+            &settings_path(&root),
+            &handoff_json(&std::fs::read(path).unwrap(), "project", "Book"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("MASTRA_WEB_EDITOR_HANDOFF_AUTHORITY_REJECTED"),
+            "{error}"
+        );
+        assert!(error.contains(table), "{error}");
+        assert_eq!(unpublished_workspace_count(&root), 0);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn imports_browser_sessions_without_mastra_tables_and_preserves_v50_message_parts() {
+    let root = temp_dir("mastra-history");
+    for v50_history in [false, true] {
+        let dir = root.join(if v50_history { "v50" } else { "browser" });
+        let source = mutate_browser_database(&dir, "project", "Book", |conn| {
+            // BrowserMock also omits the insert triggers for Native-only FTS tables.
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS chat_messages_fts_ai;
+                 DROP TRIGGER IF EXISTS chat_messages_fts_en_ai;
+                 DROP TABLE mastra_message_parts;
+                 DROP TABLE agent_run_interactions;
+                 DROP TABLE agent_runs;
+                 INSERT INTO chat_sessions(id,project_id) VALUES ('s','project');
+                 INSERT INTO chat_messages(id,session_id,role,content) VALUES ('m','s','assistant','original');",
+            )?;
+            if v50_history {
+                conn.execute_batch(
+                    "CREATE TABLE mastra_message_parts (
+                         message_id TEXT PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,
+                         parts_json TEXT NOT NULL CHECK(json_valid(parts_json))
+                     );
+                     INSERT INTO mastra_message_parts(message_id,parts_json) VALUES ('m','[]');",
+                )?;
+            }
+            Ok(())
+        });
+        let result = import_web_editor_workspace(
+            &settings_path(&root),
+            &handoff_json(&source, "project", "Book"),
+        )
+        .unwrap();
+        let imported = Connection::open(Path::new(&result.path).join("grimodex.db")).unwrap();
+        let (content, parts): (String, Option<String>) = imported.query_row(
+            "SELECT m.content, p.parts_json FROM chat_messages m LEFT JOIN mastra_message_parts p ON p.message_id=m.id WHERE m.id='m'",
+            [], |row| Ok((row.get(0)?, row.get(1)?))
+        ).unwrap();
+        assert_eq!(content, "original");
+        assert_eq!(parts.as_deref(), v50_history.then_some("[]"));
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

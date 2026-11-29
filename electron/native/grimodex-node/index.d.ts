@@ -1172,6 +1172,7 @@ export declare class Backend {
   narrativeExtractionGetRunReviewBundle(payload: any): Promise<string>
   narrativeExtractionAppendRevision(payload: any): Promise<string>
   identityCorrectionExtractionApply(payload: any): Promise<string>
+  identityCorrectionRuleReapply(payload: any): Promise<string>
   narrativeExtractionAppendDecision(payload: any): Promise<string>
   /**
    * Human review has a separate Native endpoint so an AI/automation
