@@ -47,7 +47,7 @@ pub struct IdentityCorrectionExtractionApplyPayload {
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-enum Outcome {
+pub(super) enum Outcome {
     Applied,
     Unchanged,
     Conflict,
@@ -56,7 +56,7 @@ enum Outcome {
 }
 
 impl Outcome {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Applied => "applied",
             Self::Unchanged => "unchanged",
@@ -66,7 +66,7 @@ impl Outcome {
         }
     }
 
-    fn reason_code(self) -> &'static str {
+    pub(super) fn reason_code(self) -> &'static str {
         match self {
             Self::Applied => "rule-bound",
             Self::Unchanged => "already-bound",
@@ -332,29 +332,20 @@ pub fn identity_correction_extraction_apply_with_control(
                     .expect("all Native outcomes have a count") += 1;
                 let input_revision_id = item.expected_revision_id.clone();
                 for rule_revision_id in &item.rule_revision_ids {
-                    let application_id = Uuid::new_v4().to_string();
-                    conn.execute(
-                        "INSERT INTO identity_correction_applications
-                            (id, project_id, origin_proposal_revision_id,
-                             input_proposal_revision_id, output_proposal_revision_id,
-                             rule_revision_id, route, outcome, reason_code,
-                             reapply_batch_id, created_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                        params![
-                            application_id,
-                            payload.project_id,
-                            lineage.origin_revision_id,
-                            input_revision_id,
-                            revision_id,
+                    application_ids.push(insert_application_record(
+                        conn,
+                        &ApplicationRecord {
+                            project_id: &payload.project_id,
+                            origin_proposal_revision_id: &lineage.origin_revision_id,
+                            input_proposal_revision_id: &input_revision_id,
+                            output_proposal_revision_id: revision_id.as_deref(),
                             rule_revision_id,
-                            APPLICATION_ROUTE,
-                            outcome.as_str(),
-                            stale_reason.unwrap_or_else(|| outcome.reason_code()),
-                            payload.run_id,
-                            Utc::now().to_rfc3339(),
-                        ],
-                    )?;
-                    application_ids.push(application_id);
+                            route: APPLICATION_ROUTE,
+                            outcome,
+                            reason_code: stale_reason.unwrap_or_else(|| outcome.reason_code()),
+                            reapply_batch_id: &payload.run_id,
+                        },
+                    )?);
                 }
 
                 results.push(ItemResult {
@@ -666,7 +657,10 @@ fn require_evidence_scenes(
     Ok(())
 }
 
-fn proposal_set_summary(conn: &Connection, proposal_set_id: &str) -> anyhow::Result<Value> {
+pub(super) fn proposal_set_summary(
+    conn: &Connection,
+    proposal_set_id: &str,
+) -> anyhow::Result<Value> {
     let summary: Option<String> = conn.query_row(
         "SELECT summary_json FROM narrative_proposal_sets WHERE id = ?1",
         [proposal_set_id],
@@ -698,10 +692,11 @@ fn require_binding_to_rule_entry(
                 == Some("bind-existing")
         })
         .context("identity correction binding must be bind-existing")?;
-    let bound_entry = set_summary
+    let entities = set_summary
         .pointer("/catalog/entities")
         .and_then(Value::as_array)
-        .context("proposal set has no saved catalog")?
+        .context("proposal set has no saved catalog")?;
+    let bound_entry = entities
         .iter()
         .find(|entity| entity.get("ref").and_then(Value::as_str) == Some(entity_ref))
         .and_then(|entity| entity.get("sourceKey"))
@@ -711,17 +706,8 @@ fn require_binding_to_rule_entry(
         "identity correction binding does not name the rule entry"
     );
     if item.payload_json.is_some() {
-        let mut review = expected
-            .get("reviewPayload")
-            .filter(|value| value.is_object())
-            .cloned()
+        let replaced = bind_payload_to_rule_entry(expected, entity_ref)
             .context("expected revision has no reviewPayload")?;
-        review["binding"] = json!({
-            "kind": "bind-existing",
-            "entityRef": entity_ref,
-            "enrichment": {"aliasesToAdd": [], "summary": {"kind": "leave"}},
-        });
-        let replaced = json!({"version": 1, "reviewPayload": review, "compiledOperation": null});
         anyhow::ensure!(
             next == &replaced,
             "identity correction payload may only replace the binding of the expected revision"
@@ -730,7 +716,79 @@ fn require_binding_to_rule_entry(
     Ok(())
 }
 
-fn is_stale_append_error(error: &anyhow::Error) -> bool {
+/// The exact binding rewrite shared with `bindPayloadToRuleEntry` in TypeScript.
+pub(super) fn bind_payload_to_rule_entry(
+    payload: &Value,
+    entity_ref: &str,
+) -> Option<Value> {
+    let mut review = payload
+        .get("reviewPayload")
+        .filter(|value| value.is_object())
+        .cloned()?;
+    review["binding"] = json!({
+        "kind": "bind-existing",
+        "entityRef": entity_ref,
+        "enrichment": {"aliasesToAdd": [], "summary": {"kind": "leave"}},
+    });
+    Some(json!({"version": 1, "reviewPayload": review, "compiledOperation": null}))
+}
+
+pub(super) fn saved_catalog_ref_for_entry<'a>(
+    set_summary: &'a Value,
+    entry_id: &str,
+) -> Option<&'a str> {
+    set_summary
+        .pointer("/catalog/entities")?
+        .as_array()?
+        .iter()
+        .find(|entity| entity.get("sourceKey").and_then(Value::as_str) == Some(entry_id))?
+        .get("ref")?
+        .as_str()
+}
+
+/// `identity_correction_applications` の 1 行。同じ型の ID が並ぶので名前で渡す。
+pub(super) struct ApplicationRecord<'a> {
+    pub(super) project_id: &'a str,
+    pub(super) origin_proposal_revision_id: &'a str,
+    pub(super) input_proposal_revision_id: &'a str,
+    pub(super) output_proposal_revision_id: Option<&'a str>,
+    pub(super) rule_revision_id: &'a str,
+    pub(super) route: &'a str,
+    pub(super) outcome: Outcome,
+    pub(super) reason_code: &'a str,
+    pub(super) reapply_batch_id: &'a str,
+}
+
+pub(super) fn insert_application_record(
+    conn: &Connection,
+    record: &ApplicationRecord<'_>,
+) -> anyhow::Result<String> {
+    let application_id = Uuid::new_v4().to_string();
+    conn.execute(
+        "INSERT INTO identity_correction_applications
+            (id, project_id, origin_proposal_revision_id,
+             input_proposal_revision_id, output_proposal_revision_id,
+             rule_revision_id, route, outcome, reason_code,
+             reapply_batch_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            application_id,
+            record.project_id,
+            record.origin_proposal_revision_id,
+            record.input_proposal_revision_id,
+            record.output_proposal_revision_id,
+            record.rule_revision_id,
+            record.route,
+            record.outcome.as_str(),
+            record.reason_code,
+            record.reapply_batch_id,
+            Utc::now().to_rfc3339(),
+        ],
+    )?;
+    Ok(application_id)
+}
+
+pub(super) fn is_stale_append_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         let message = cause.to_string();
         message.contains("NEX_PROPOSAL_REVISION_CONFLICT:")
@@ -738,7 +796,7 @@ fn is_stale_append_error(error: &anyhow::Error) -> bool {
     })
 }
 
-fn append_application_change_feed(
+pub(super) fn append_application_change_feed(
     conn: &Connection,
     project_id: &str,
     run_id: &str,

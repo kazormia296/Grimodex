@@ -7396,6 +7396,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "identity_correction_extraction_apply",
       "identity_correction_resolve_surfaces",
       "identity_correction_rule_create",
+      "identity_correction_rule_reapply",
       "identity_correction_rule_retire",
       "identity_correction_rule_supersede",
       "identity_correction_rules_list",
@@ -9947,6 +9948,52 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       expect(invalid).toMatchObject({ ok: false });
     }
     expect(apply).toHaveBeenCalledTimes(1);
+  });
+
+  it("identity correction rule reapplication validates its exact Native payload", async () => {
+    const result = {
+      counts: {
+        bound: 1,
+        restored: 2,
+        unchanged: 3,
+        conflict: 4,
+        sceneSplit: 5,
+        stale: 6,
+        authorEdited: 7,
+        heldByAuthor: 8,
+        approved: 9,
+        relatedDecided: 10,
+        entryUnavailable: 11,
+        unsupported: 12,
+      },
+    };
+    const reapply = vi.fn(async () => JSON.stringify(result));
+    const { backend } = fakeBackend({
+      identityCorrectionRuleReapply: reapply,
+    });
+    const args = { projectId: "project-1", ruleRevisionId: "rule-r2" };
+    expect(
+      await dispatchInvoke("identity_correction_rule_reapply", args, {
+        backend,
+        shell: noShell,
+      }),
+    ).toEqual({ ok: true, value: result });
+    expect(reapply).toHaveBeenCalledWith(args);
+
+    for (const invalidArgs of [
+      { ...args, extra: true },
+      { ...args, projectId: "" },
+      { ...args, ruleRevisionId: "" },
+      { projectId: "project-1" },
+    ]) {
+      expect(
+        await dispatchInvoke("identity_correction_rule_reapply", invalidArgs, {
+          backend,
+          shell: noShell,
+        }),
+      ).toMatchObject({ ok: false });
+    }
+    expect(reapply).toHaveBeenCalledTimes(1);
   });
 
   // ── foreshadow 20 コマンド（Phase 3 バッチ1） ──────────────────────────

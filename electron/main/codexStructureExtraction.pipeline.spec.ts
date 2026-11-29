@@ -732,4 +732,192 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       )!.proposal.payload.binding.kind,
     ).toBe("create-new");
   });
+
+  it("確認待ちの提案に、後から保存した規則を当て直し、撤回で戻る", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "grimodex-codex-reapply-"));
+    roots.push(root);
+    const appData = path.join(realpathSync(root), "app-data");
+    mkdirSync(appData, { recursive: true });
+    const route = await startMain(appData);
+    const seeded = ok<{ path: string; projectId: string }>(
+      await route("seed_sample_workspace", {
+        language: "ja",
+        aiPolicy: '{"preset":"full"}',
+      }),
+    );
+    ok(await route("open_workspace", { path: seeded.path }));
+    const projectId = seeded.projectId;
+    installRendererBridge(route);
+    const { setCurrentWorkspaceIdentity } = await renderer(
+      "@/runtime/workspaceIdentity",
+    );
+    const { setCurrentRuntimeProjectId } = await renderer(
+      "@/runtime/projectIdentity",
+    );
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const { getCurrentProjectId, useProjectStore } = await renderer(
+      "@/features/project/projectStore",
+    );
+    const workspace = { path: seeded.path, openRevision: 1 };
+    setCurrentWorkspaceIdentity(workspace);
+    publishCurrentProjectId(projectId);
+    setCurrentRuntimeProjectId(projectId);
+    useProjectStore.setState({ currentProjectId: projectId });
+
+    const { captureMutationAuthority } = await renderer(
+      "@/features/concurrency/mutationAuthority",
+    );
+    const { listCodexEntries } = await renderer("@/features/codex/api");
+    const { listCodexTypes } = await renderer("@/features/codex/typeApi");
+    const {
+      createIdentityCorrectionRule,
+      retireIdentityCorrectionRule,
+      reapplyIdentityCorrectionRule,
+    } = await renderer("@/features/codex/identityCorrectionApi");
+    const api = await renderer("@/features/codex/codexStructureExtractionApi");
+    const { useCodexStructureExtractionStore } = await renderer(
+      "@/features/codex/codexStructureExtractionStore",
+    );
+    const nodes = ok<{
+      rows: { id: string; parentId: string | null; nodeType: string }[];
+    }>(
+      await route("db_execute", {
+        sql: `SELECT id, parent_id AS parentId, node_type AS nodeType
+                FROM tree_nodes
+               WHERE project_id = ? AND archived_at IS NULL`,
+        params: [projectId],
+        method: "all",
+      }),
+    ).rows;
+    const scenesByFolder = new Map<string, string[]>();
+    for (const node of nodes) {
+      if (node.nodeType !== "scene" || !node.parentId) continue;
+      scenesByFolder.set(node.parentId, [
+        ...(scenesByFolder.get(node.parentId) ?? []),
+        node.id,
+      ]);
+    }
+    const [folderId, sceneIds] = [...scenesByFolder.entries()].sort(
+      (a, b) => b[1].length - a[1].length,
+    )[0]!;
+    const entries = await listCodexEntries(projectId);
+    const catalogs = api.buildCodexStructureCatalogs({
+      entries,
+      projectTypes: await listCodexTypes(projectId),
+    });
+    useCodexStructureExtractionStore.getState().clearProjection();
+    const live = await api.startCodexStructureExtraction({
+      projectId,
+      folderId,
+      sceneIds,
+      authority: captureMutationAuthority(projectId, getCurrentProjectId),
+      workspacePath: workspace.path,
+      openRevision: workspace.openRevision,
+      useAi: false,
+      existingEntries: catalogs.existingCatalog,
+      typeCatalog: catalogs.typeCatalog,
+      existingRelations: [],
+    });
+    type Proposal = {
+      proposalId: string;
+      status: string;
+      displayTitle: string;
+      applicability: string;
+      evidence: { method: string; blocked: boolean }[];
+      proposal: { payload: { binding: { kind: string; entityRef?: string } } };
+    };
+    const target = (live.proposals as Proposal[]).find(
+      (proposal) =>
+        proposal.status === "unreviewed" &&
+        proposal.applicability === "applicable" &&
+        proposal.proposal.payload.binding.kind === "create-new" &&
+        proposal.evidence.some((row) => row.method === "exact" && !row.blocked),
+    )!;
+    const existingEntry = (
+      live.catalog.entities as { name: string; sourceKey: string }[]
+    ).find((entry) => entry.name.trim().length > 0)!;
+    expect(target).toBeTruthy();
+    expect(existingEntry).toBeTruthy();
+    const originalBinding = target.proposal.payload.binding;
+    const rule = await createIdentityCorrectionRule(projectId, {
+      kind: "must-link-surface",
+      scopeKind: "any",
+      surfaceText: target.displayTitle,
+      entryId: existingEntry.sourceKey,
+    });
+
+    const bound = await reapplyIdentityCorrectionRule(projectId, rule.id);
+    expect(bound.counts).toEqual({
+      bound: 1,
+      restored: 0,
+      unchanged: 0,
+      conflict: 0,
+      sceneSplit: 0,
+      stale: 0,
+      authorEdited: 0,
+      heldByAuthor: 0,
+      approved: 0,
+      relatedDecided: 0,
+      entryUnavailable: 0,
+      unsupported: 0,
+    });
+    const targetName = existingEntry.name;
+    expect(JSON.stringify(bound.counts)).not.toContain(target.displayTitle);
+    expect(JSON.stringify(bound.counts)).not.toContain(targetName);
+
+    useCodexStructureExtractionStore.getState().clearProjection();
+    const boundReview = await api.restoreCodexStructureExtractionReview({
+      projectId,
+      workspacePath: workspace.path,
+      openRevision: workspace.openRevision,
+      folderId,
+    });
+    const boundProposal = (boundReview.proposals as Proposal[]).find(
+      (proposal) => proposal.proposalId === target.proposalId,
+    )!;
+    expect(boundProposal.status).toBe("unreviewed");
+    expect(boundProposal.proposal.payload.binding.kind).toBe(
+      "bind-existing",
+    );
+    expect(
+      api.resolveCodexEntitySourceKey(
+        boundProposal.proposal.payload.binding.entityRef,
+        boundReview.catalog,
+      ),
+    ).toBe(existingEntry.sourceKey);
+
+    const retired = await retireIdentityCorrectionRule(projectId, rule.id);
+    const restored = await reapplyIdentityCorrectionRule(projectId, retired.id);
+    expect(restored.counts).toEqual({
+      bound: 0,
+      restored: 1,
+      unchanged: 0,
+      conflict: 0,
+      sceneSplit: 0,
+      stale: 0,
+      authorEdited: 0,
+      heldByAuthor: 0,
+      approved: 0,
+      relatedDecided: 0,
+      entryUnavailable: 0,
+      unsupported: 0,
+    });
+    expect(JSON.stringify(restored.counts)).not.toContain(target.displayTitle);
+    expect(JSON.stringify(restored.counts)).not.toContain(targetName);
+
+    useCodexStructureExtractionStore.getState().clearProjection();
+    const restoredReview = await api.restoreCodexStructureExtractionReview({
+      projectId,
+      workspacePath: workspace.path,
+      openRevision: workspace.openRevision,
+      folderId,
+    });
+    const restoredProposal = (restoredReview.proposals as Proposal[]).find(
+      (proposal) => proposal.proposalId === target.proposalId,
+    )!;
+    expect(restoredProposal.status).toBe("unreviewed");
+    expect(restoredProposal.proposal.payload.binding).toEqual(originalBinding);
+  });
 });
