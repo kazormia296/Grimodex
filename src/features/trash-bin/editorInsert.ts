@@ -6,6 +6,7 @@
  * 構造アイテム (scene/codex/snippet/etc) はテキスト化したうえで挿入する。
  */
 import type { Editor } from "@tiptap/core";
+import type { Transaction } from "@tiptap/pm/state";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
 import type {
   CodexEntryPayload,
@@ -122,19 +123,28 @@ export function insertTrashItemIntoEditor(
   item: TrashItemData,
 ): number {
   const insert = (content: InsertContent[]) => {
-    const before = editor.state.doc;
+    // TipTap の run() は ProseMirror に拒否された transaction でも true を返し、
+    // 拒否された transaction は通知されない。送ったものが適用されたかを通知で
+    // 確かめる（同じ内容への置き換えは本文が変わらないので、本文では比べない）。
+    let sent: Transaction | null = null;
+    let applied = false;
+    const onTransaction = ({ transaction }: { transaction: Transaction }) => {
+      if (transaction === sent) applied = true;
+    };
+    editor.on("transaction", onTransaction);
     const ran = editor
       .chain()
       .focus()
       .command(({ tr }) => {
+        sent = tr;
         tr.setMeta("programmaticInsert", true);
         tr.setMeta("trashBin.skip", true); // 再キャプチャ防止
         return true;
       })
       .insertContent(content)
       .run();
-    // TipTap の run() は ProseMirror に拒否された transaction でも true を返す。
-    if (!ran || editor.state.doc.eq(before)) return 0;
+    editor.off("transaction", onTransaction);
+    if (!ran || !applied) return 0;
     return content.reduce((n, c) => n + [...c.text].length, 0);
   };
   if (item.kind === "text-fragment") {

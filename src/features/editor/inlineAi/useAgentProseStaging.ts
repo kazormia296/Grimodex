@@ -268,7 +268,8 @@ export function useAgentProseStaging(
         const unsaved = hasUnsaved();
         const recovered = failed.unsaved && !unsaved;
         failed.unsaved = unsaved;
-        if (!recovered && editor.state.doc.eq(failed.doc)) return;
+        // 保存が失敗し続ける間は、打つたびに保存し直さない。
+        if (!recovered && (unsaved || editor.state.doc.eq(failed.doc))) return;
       }
       attempting = true;
       const started = showProvidedText(

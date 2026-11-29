@@ -245,8 +245,9 @@ describe("split inline-AI start", () => {
     [
       { mode: "replace", originalRange: { from: 1, to: 3 } },
       "<p>本文が伸びた</p>",
-      true,
-      "本文追加が伸びた",
+      // 置換は座標で当てるので、保存の間に本文が変わったら始めない。
+      false,
+      "本文が伸びた",
     ],
     [
       { mode: "replace", originalRange: { from: 1, to: 3 } },

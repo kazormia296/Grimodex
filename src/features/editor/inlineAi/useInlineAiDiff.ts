@@ -734,10 +734,12 @@ export function useInlineAiDiff(
           opts.isCurrent?.() !== false,
         () =>
           (fromStaging
-            ? !originalRange ||
+            ? // 置換は座標で当てるので、保存の間に本文が少しでも変わったら
+              // 始めない（同じ語が前に足されると別の箇所を置き換える）。
+              !originalRange ||
               (originalText !== null &&
-                validRange(editor.state.doc.content.size) &&
-                editor.state.doc.textBetween(from, to) === originalText)
+                editor.state.doc.eq(snapshot.doc) &&
+                validRange(editor.state.doc.content.size))
             : editor.state.doc.eq(snapshot.doc) &&
               (!usesSelection ||
                 isEditorSendSnapshotCurrent(editor, snapshot)) &&

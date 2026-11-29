@@ -50,6 +50,18 @@ export function isUnplacedBeatEditingLocked(
   );
 }
 
+/** 未配置ビートの停止が解けるまで待つ（生成の結果を捨てないため）。 */
+export function waitForUnplacedBeatUnlock(sceneId: string): Promise<void> {
+  if (!isUnplacedBeatEditingLocked(sceneId)) return Promise.resolve();
+  return new Promise((resolve) => {
+    const unsubscribe = useInlineAiStore.subscribe((ai) => {
+      if (isUnplacedBeatEditingLocked(sceneId, ai)) return;
+      unsubscribe();
+      resolve();
+    });
+  });
+}
+
 export function blockUnplacedBeatEditing(sceneId: string): boolean {
   if (!isUnplacedBeatEditingLocked(sceneId)) return false;
   toast.info(i18next.t("inlineAi.unplacedBeatsLocked"));
