@@ -164,7 +164,7 @@
 | 6   | write tool、capability、write 後処理 — 実装中（PR①〜③：#1170・#1189・#1190。残り 2 tool と renderer の完了処理） | main、renderer        | L 閉 | revert                  |
 | 7   | **schema の migration**、Rust の memory 書込み、N-API `memory_*`、D2a 台帳 — 完了（schema 47、#1173・#1175・#1178） | Rust、N-API、main     | M 閉 | **schema は戻らない**   |
 | 8   | storage／vector adapter を実装（#1184・#1194）。実 Mastra の tool 1 往復の保存順と、別接続の書込み競合を確認。`MemoryRuntimeOwner`（W1・W8）は未実装 | main                  | M 閉 | revert（schema は残る） |
-| 9   | 履歴の持ち主と保存の main への移動 — 着手（判断 #1182、実装中）              | renderer、main        | M 閉 | revert                  |
+| 9   | 履歴の持ち主と保存の main への移動 — [閉じた旗の下で既存会話の 2 turn を検証](../../electron/main/mastraMemory.pipeline.spec.ts)。製品の保存経路への接続と段ごとの保存は未完了              | renderer、main        | M 閉 | revert                  |
 | 10  | 背景 LLM の route 4 本、embedding、OM 構成 — 実装中（route #1180・#1183、N-API #1187。OM 構成） | main、N-API、registry | M 閉 | revert                  |
 | 11  | lifecycle（closure、quit、削除時の purge）、`T_quit`                          | main、Rust            | M 閉 | revert                  |
 | 12  | 設定・WM の UI・開示・consent                                                 | renderer、IPC、main   | M 閉 | revert                  |
