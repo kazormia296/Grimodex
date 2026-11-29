@@ -138,17 +138,25 @@ export const useSceneContentStore = create<SceneContentState>()((set) => ({
  * @param sceneId - the scene/note/snippet/codex id to mirror
  * @param ownGroupIndex - the caller's source-group sentinel; matching events
  *                        are ignored (own broadcast)
- * @param apply - invoked at most once per frame with the latest content
+ * @param apply - invoked at most once per frame with the latest content.
+ *   `droppedPaneMirror` is true when the latest write has no version reader but
+ *   an earlier write coalesced into the same frame came from an EditorPane.
  * @returns an unsubscribe function that also cancels any pending frame
  */
 export function subscribeLiveContentRafCoalesced(
   document: DocumentReference,
   ownSource: LiveContentSource,
-  apply: (content: object, senderVersion?: LiveMirrorVersionReader) => void,
+  apply: (
+    content: object,
+    senderVersion?: LiveMirrorVersionReader,
+    droppedPaneMirror?: boolean,
+  ) => void,
 ): () => void {
   let pending: {
     content: object;
     senderVersion?: LiveMirrorVersionReader;
+    /** この frame に、版の読み手を持つ写し（EditorPane 発）が 1 つでもあった。 */
+    fromPane: boolean;
   } | null = null;
   let frame: number | null = null;
   const flush = () => {
@@ -157,13 +165,15 @@ export function subscribeLiveContentRafCoalesced(
     pending = null;
     if (next == null) return;
     if (next.senderVersion) apply(next.content, next.senderVersion);
+    else if (next.fromPane) apply(next.content, undefined, true);
     else apply(next.content);
   };
   const unsubscribe = useSceneContentStore
     .getState()
     .subscribe(document, (content, source, senderVersion) => {
       if (source === ownSource) return;
-      pending = { content, senderVersion };
+      const fromPane = !!senderVersion || !!pending?.fromPane;
+      pending = { content, senderVersion, fromPane };
       if (frame === null) frame = requestAnimationFrame(flush);
     });
   return () => {

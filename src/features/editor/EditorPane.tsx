@@ -192,6 +192,7 @@ import {
   createSenderVersionReader,
   isStaleLiveMirror,
 } from "@/features/editor/document/liveMirrorVersion";
+import { resetHistory } from "@/features/editor/document/historyReset";
 import { shouldAutoDraftTransition } from "@/features/editor/autoStatusTransition";
 import { shouldPromptSynopsis } from "@/features/editor/synopsisSuggestion";
 import { useSynopsisSuggestionStore } from "@/features/editor/synopsisSuggestionStore";
@@ -1106,12 +1107,17 @@ export function EditorPane({
         try {
           mutationGate.runProgrammatic(() => {
             runProgrammaticProjectionUpdate(() => {
-              currentEditor.commands.setContent(persistedContent, {
-                emitUpdate: false,
-                ...((binding.kind === "tree" || binding.kind === "codex") && {
-                  errorOnInvalidContent: true,
-                }),
-              });
+              // 届くのは同じ文書を開いた別の editor の本文なので、記録を空にする。
+              currentEditor
+                .chain()
+                .command(({ tr }) => resetHistory(tr))
+                .setContent(persistedContent, {
+                  emitUpdate: false,
+                  ...((binding.kind === "tree" || binding.kind === "codex") && {
+                    errorOnInvalidContent: true,
+                  }),
+                })
+                .run();
             });
           });
           // doc が peer の最新の本文で置き換わったので、古い pending で
@@ -2388,7 +2394,7 @@ export function EditorPane({
     return subscribeLiveContentRafCoalesced(
       activeLoadedDocumentKey,
       editorInstanceIdRef.current,
-      (next, senderVersion) => {
+      (next, senderVersion, droppedPaneMirror) => {
         if (
           !inputProjectionReadyRef.current ||
           inputProjectionKeyRef.current !== subscribedProjectionKey ||
@@ -2412,15 +2418,29 @@ export function EditorPane({
         ) {
           return;
         }
+        // 本文が同じ写しは当てない（記録と caret を保つ）。
+        try {
+          if (editor.state.doc.eq(editor.schema.nodeFromJSON(next))) return;
+        } catch {
+          // setContent 側の既存の変換に任せる。
+        }
         const finishExternalUpdate = beginApplyingExternalUpdate();
         try {
           mutationGate.runProgrammatic(() => {
             markStart("editor.externalSync.setContent");
             runProgrammaticProjectionUpdate(() => {
-              editor.commands.setContent(
-                next as Parameters<typeof editor.commands.setContent>[0],
-                { emitUpdate: false },
-              );
+              const chain = editor
+                .chain()
+                .setContent(
+                  next as Parameters<typeof editor.commands.setContent>[0],
+                  { emitUpdate: false },
+                );
+              // 版の読み手を渡すのは分割の相手の EditorPane だけ。AI の反映、改名、
+              // 小さい編集欄の写しは、今まで通り記録に積む。
+              if (senderVersion || droppedPaneMirror) {
+                chain.command(({ tr }) => resetHistory(tr));
+              }
+              chain.run();
             });
             markEnd("editor.externalSync.setContent");
           });

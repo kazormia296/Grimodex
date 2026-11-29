@@ -53,6 +53,7 @@ import { reorderUiKey } from "./reorderUiKey";
 import {
   beginReorderHistorySession,
   commitReorderHistorySession,
+  rebaseReorderHistorySession,
   stampReorderHistoryExclusion,
   type ReorderHistorySession,
 } from "./reorderHistorySession";
@@ -666,10 +667,12 @@ export const ReorderInteractionExtension = Extension.create({
               meta && "drag" in meta ? (meta.drag ?? null) : prev.drag;
             let freeze =
               meta && "freeze" in meta ? (meta.freeze ?? null) : prev.freeze;
-            const historySession =
+            const historySession = rebaseReorderHistorySession(
               meta && "historySession" in meta
                 ? (meta.historySession ?? null)
-                : prev.historySession;
+                : prev.historySession,
+              tr,
+            );
 
             if (mode !== "altShift") {
               freeze = null;
