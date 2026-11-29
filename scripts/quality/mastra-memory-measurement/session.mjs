@@ -1,17 +1,14 @@
+import { createHash } from "node:crypto";
 import process from "node:process";
+import { fixtureReference, referenceHash } from "./fixture-reference.mjs";
 import { ReadableStream } from "node:stream/web";
+
+import instruction from "../../../electron/main/mastra/observationInstructionJa.json" with { type: "json" };
 
 const MESSAGE_TOKENS = 30_000;
 const OBSERVATION_TOKENS = 40_000;
 const START = Date.UTC(2026, 4, 1);
 
-const casts = [
-  ["澪奈", "遠矢", "潮灯文庫"],
-  ["千弦", "沙帆", "白波観測所"],
-  ["杏珠", "冬彦", "雲雀製本所"],
-  ["汐音", "一葉", "夕凪標本室"],
-  ["紗紀", "夏生", "月舟公会堂"],
-];
 const scenes = ["桟橋", "渡し場", "水門", "石段", "坂道", "屋根裏", "展望台"];
 const clues = [
   "水位の目盛り",
@@ -30,9 +27,6 @@ const actions = [
   "持ち主に返す",
   "読み方を尋ねる",
 ];
-const landmarks = ["朝鐘", "昼舟", "宵灯"];
-const instruction =
-  "日本語の創作小説の記録です。要約本文は日本語で書き、登場人物の固有名、物語中の出来事の順序、舞台の設定を正確に残してください。SDK指定のタグ名は変更しないでください。";
 
 // The observer sees manuscript conversations. The reflector sees synthetic notes from
 // the same story, as if earlier observation cycles had already committed them.
@@ -50,8 +44,9 @@ function scene(index, row, cast) {
 }
 
 function makeFixture(role, index, counter, threadId, resourceId) {
-  const cast = casts[index % casts.length];
-  const [first, second, setting] = cast;
+  const reference = fixtureReference(index);
+  const [first, second] = reference.names;
+  const cast = [first, second, reference.setting];
   const messages = [];
   const notes = [];
   const target = role === "observer" ? MESSAGE_TOKENS : OBSERVATION_TOKENS;
@@ -73,10 +68,7 @@ function makeFixture(role, index, counter, threadId, resourceId) {
       notes.push(`* 🟡 ${text}`);
     }
   }
-  append(
-    "user",
-    `舞台は海図を保管する${setting}。最初の「朝鐘」で${first}が青い鍵を預かります。`,
-  );
+  append("user", reference.events[0]);
   let middle = false;
   let row = 0;
   // Count with the same SDK counter that decides whether to fire. Check every batch
@@ -94,21 +86,18 @@ function makeFixture(role, index, counter, threadId, resourceId) {
     if (role === "reflector")
       estimated = counter.countObservations(notes.join("\n"));
     if (!middle && estimated >= target / 2) {
-      append("user", `次の「昼舟」で${second}が水路の見取り図を届けます。`);
+      append("user", reference.events[1]);
       middle = true;
     }
   } while (estimated <= target);
-  append(
-    "user",
-    `最後の「宵灯」で${first}と${second}は${setting}に集まり、見取り図と青い鍵で書庫を開きました。`,
-  );
+  append("user", reference.events[2]);
   const observations = notes.join("\n");
   const tokens =
     role === "observer"
       ? counter.countMessages(messages)
       : counter.countObservations(observations);
   if (tokens < target) throw new Error("SESSION_FIXTURE_TOO_SMALL");
-  return { cast, messages, observations, tokens };
+  return { reference, messages, observations, tokens };
 }
 
 function textRequest(prompt, max_tokens) {
@@ -185,6 +174,8 @@ export async function runSessionSample({
   model,
   send,
   maxTokens,
+  comparisonArm,
+  expectedInputHash,
 }) {
   if (
     (role !== "observer" && role !== "reflector") ||
@@ -194,7 +185,10 @@ export async function runSessionSample({
     !model ||
     !Number.isSafeInteger(maxTokens) ||
     maxTokens < 1 ||
-    typeof send !== "function"
+    typeof send !== "function" ||
+    (comparisonArm !== undefined &&
+      comparisonArm !== "japanese" &&
+      comparisonArm !== "sdk")
   ) {
     throw new Error("SESSION_INVALID_INPUT");
   }
@@ -213,10 +207,40 @@ export async function runSessionSample({
       import("@mastra/core/storage"),
       import("@mastra/core/mastra"),
     ]);
+  let comparisonMismatch = false;
   try {
     const store = new InMemoryStore();
     const storage = await store.getStore("memory");
-    const bridge = measuredModel(model, maxTokens, send);
+    let inputHash;
+    let output;
+    const bridge = measuredModel(
+      model,
+      maxTokens,
+      comparisonArm
+        ? async (request) => {
+            // Compare the effective SDK request after removing only the known Japanese addition.
+            // A changed SDK wrapper must be verified before the request is sent.
+            const suffix = "\n\n=== CUSTOM INSTRUCTIONS ===\n\n" + instruction;
+            let system = request.system;
+            if (comparisonArm === "japanese") {
+              if (!system.endsWith(suffix)) {
+                comparisonMismatch = true;
+                throw new Error("COMPARISON_INPUT_MISMATCH");
+              }
+              system = system.slice(0, -suffix.length);
+            }
+            inputHash = createHash("sha256")
+              .update(JSON.stringify({ ...request, system }))
+              .digest("hex");
+            if (comparisonArm === "sdk" && inputHash !== expectedInputHash) {
+              comparisonMismatch = true;
+              throw new Error("COMPARISON_INPUT_MISMATCH");
+            }
+            output = await send(request);
+            return output;
+          }
+        : send,
+    );
     const om = new ObservationalMemory({
       storage,
       mastra: new Mastra({ storage: store, logger: false }),
@@ -229,13 +253,13 @@ export async function runSessionSample({
         observeAttachments: false,
         maxRetries: 0,
         modelSettings: { maxOutputTokens: maxTokens },
-        instruction,
+        instruction: comparisonArm === "sdk" ? undefined : instruction,
       },
       reflection: {
         observationTokens: OBSERVATION_TOKENS,
         maxRetries: 0,
         modelSettings: { maxOutputTokens: maxTokens },
-        instruction,
+        instruction: comparisonArm === "sdk" ? undefined : instruction,
       },
     });
     const threadId = `session-${role}-${index}`;
@@ -286,17 +310,39 @@ export async function runSessionSample({
     await om.settled();
     if (bridge.calls() !== 1) throw new Error("SESSION_MODEL_CALL_COUNT");
     const text = result.activeObservations;
-    const [first, second, setting] = fixture.cast;
-    const [morning, noon, evening] = landmarks.map((label) =>
+    const {
+      names: [first, second],
+      setting,
+      chronology,
+    } = fixture.reference;
+    const [morning, noon, evening] = chronology.map((label) =>
       text.indexOf(label),
     );
-    return {
+    const matches = {
       names: text.includes(first) && text.includes(second),
       chronology: morning >= 0 && morning < noon && noon < evening,
       setting: text.includes(setting),
     };
+    if (!comparisonArm) return matches;
+    return {
+      ...matches,
+      comparison: {
+        role,
+        index,
+        model,
+        arm: comparisonArm,
+        inputHash,
+        output,
+        matches,
+        referenceHash: referenceHash(fixture.reference),
+      },
+    };
   } catch {
     // SDK parsing errors can include a sample of the model's text. The fixture is transient.
-    throw new Error("SESSION_SAMPLE_FAILED");
+    throw new Error(
+      comparisonMismatch
+        ? "COMPARISON_INPUT_MISMATCH"
+        : "SESSION_SAMPLE_FAILED",
+    );
   }
 }

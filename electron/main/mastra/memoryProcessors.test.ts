@@ -1,26 +1,43 @@
 import type { MastraDBMessage } from "@mastra/core/agent";
+import type { ObservationalMemory } from "@mastra/memory/processors";
+import type { MockLanguageModelV3 } from "ai/test";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { loadMastraForTest } from "./agentModel.testSupport.js";
 import { createMastraMemoryConfiguration } from "./memoryConfiguration.js";
 
-async function memoryFixture() {
+async function memoryFixture(
+  language = "en",
+  doStream?: MockLanguageModelV3["doStream"],
+) {
   const kit = await loadMastraForTest();
   const { InMemoryStore } = await import("@mastra/core/storage");
   const { Memory } = await import("@mastra/memory");
   const { MockLanguageModelV3 } = await import("ai/test");
-  const model = new MockLanguageModelV3();
+  const model = new MockLanguageModelV3({ doStream });
   const config = createMastraMemoryConfiguration({
     enabled: true,
     primaryModel: model,
     storage: new InMemoryStore(),
     vector: false,
     backend: { memoryEmbedTexts: vi.fn() },
-    language: "en",
+    language,
   })!;
   // Isolate the two processors under test from semantic recall and embedding.
   config.options = { ...config.options, semanticRecall: false };
   return { kit, Memory, model, config };
+}
+
+function callSummaryRole(
+  engine: ObservationalMemory,
+  role: "observer" | "reflector",
+) {
+  const text = "The blue notebook is in the north office.";
+  return role === "observer"
+    ? engine.observer.call(undefined, [
+        assistantMessage("note", [{ type: "text", text }]),
+      ])
+    : engine.reflector.call(text);
 }
 
 function assistantMessage(
@@ -75,6 +92,97 @@ afterAll(async () => {
 });
 
 describe("Mastra memory processors", () => {
+  // This is the exact instruction used in the first local Japanese measurement.
+  const measuredInstruction =
+    "日本語の創作小説の記録です。要約本文は日本語で書き、登場人物の固有名、物語中の出来事の順序、舞台の設定を正確に残してください。SDK指定のタグ名は変更しないでください。";
+
+  it.each(["ja", "en", "other"])(
+    "resolves both summary role options for %s",
+    async (language) => {
+      const { Memory, config } = await memoryFixture(language);
+      const engine = await new Memory(config).omEngine;
+      if (!engine) throw new Error("expected observational memory");
+      for (const role of [
+        engine.getObservationConfig(),
+        engine.getReflectionConfig(),
+      ]) {
+        expect(role.maxRetries).toBe(0);
+        expect(role.instruction).toBe(
+          language === "ja" ? measuredInstruction : undefined,
+        );
+      }
+    },
+  );
+
+  it.each(["observer", "reflector"] as const)(
+    "passes the measured Japanese instruction to the %s model and propagates an ordinary failure after one call",
+    async (role) => {
+      const { Memory, config, model } = await memoryFixture("ja", async () => {
+        throw Object.assign(new Error("synthetic model failure"), {
+          statusCode: 503,
+        });
+      });
+      const engine = await new Memory(config).omEngine;
+      if (!engine) throw new Error("expected observational memory");
+      await expect(callSummaryRole(engine, role)).rejects.toThrow(
+        "synthetic model failure",
+      );
+      expect(model.doStreamCalls).toHaveLength(1);
+      expect(model.doGenerateCalls).toHaveLength(0);
+      expect(model.doStreamCalls[0]!.prompt).toContainEqual({
+        role: "system",
+        content: expect.stringContaining(measuredInstruction),
+      });
+    },
+  );
+
+  it.each([
+    ["observer", 2],
+    ["reflector", 4],
+  ] as const)(
+    "counts the %s SDK's separate attempts for a repeatedly degenerate output",
+    async (role, attempts) => {
+      const repeated =
+        "- Repeated synthetic observation number one.\n- Repeated synthetic observation number two.\n".repeat(
+          25,
+        );
+      const { Memory, config, model } = await memoryFixture("ja", async () => ({
+        stream: new ReadableStream({
+          start(controller) {
+            controller.enqueue({ type: "text-start", id: "reply" });
+            controller.enqueue({
+              type: "text-delta",
+              id: "reply",
+              delta: `<observations>\n${repeated}\n</observations>`,
+            });
+            controller.enqueue({ type: "text-end", id: "reply" });
+            controller.enqueue({
+              type: "finish",
+              finishReason: { unified: "stop", raw: "end_turn" },
+              usage: {
+                inputTokens: {
+                  total: 7,
+                  noCache: 7,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                },
+                outputTokens: { total: 6, text: 6, reasoning: 0 },
+              },
+            });
+            controller.close();
+          },
+        }),
+      }));
+      const engine = await new Memory(config).omEngine;
+      if (!engine) throw new Error("expected observational memory");
+      await expect(callSummaryRole(engine, role)).rejects.toThrow(
+        /degenerate output|empty output/i,
+      );
+      expect(model.doStreamCalls).toHaveLength(attempts);
+      expect(model.doGenerateCalls).toHaveLength(0);
+    },
+  );
+
   it("X5 exposes working memory as context without an agent update tool", async () => {
     const { Memory, config } = await memoryFixture();
     const memory = new Memory(config);

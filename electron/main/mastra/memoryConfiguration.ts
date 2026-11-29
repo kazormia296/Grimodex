@@ -2,6 +2,7 @@ import type { MastraDBMessage } from "@mastra/core/agent";
 import type { Memory } from "@mastra/memory";
 
 import type { NapiMemoryBackendLike } from "./napiMemoryBackend.js";
+import observationInstructionJa from "./observationInstructionJa.json" with { type: "json" };
 
 // Match the local ONNX models in grimodex-semantic/src/spec.rs.
 const nativeEmbeddingDimensions = new Map<string, number>([
@@ -9,10 +10,16 @@ const nativeEmbeddingDimensions = new Map<string, number>([
   ["en", 384],
 ]);
 
-// dist/src-BkElV36S.js reads config.observation?.bufferOnIdle ?? false; the public type omits it.
-type ExplicitMemoryOptions = NonNullable<
+type MemoryOptions = NonNullable<
   NonNullable<ConstructorParameters<typeof Memory>[0]>["options"]
-> & {
+>;
+type ObservationalMemoryOptions = Exclude<
+  MemoryOptions["observationalMemory"],
+  boolean | undefined
+>;
+
+// dist/src-BkElV36S.js reads config.observation?.bufferOnIdle ?? false; the public type omits it.
+type ExplicitMemoryOptions = MemoryOptions & {
   observationalMemory: object & {
     observation: object & { bufferOnIdle: false };
   };
@@ -114,6 +121,11 @@ export function createMastraMemoryConfiguration(
       return { embeddings: result.vectors };
     },
   };
+  const summaryOptions = {
+    maxRetries: 0,
+    instruction: language === "ja" ? observationInstructionJa : undefined,
+  } satisfies ObservationalMemoryOptions["observation"] &
+    ObservationalMemoryOptions["reflection"];
   const options: ExplicitMemoryOptions = {
     generateTitle: false,
     observationalMemory: {
@@ -121,12 +133,14 @@ export function createMastraMemoryConfiguration(
       retrieval: false,
       hooks: { beforeObservation },
       observation: {
+        ...summaryOptions,
         bufferTokens: false,
         observeAttachments: false,
         manageWorkingMemory: false,
         threadTitle: false,
         bufferOnIdle: false,
       },
+      reflection: summaryOptions,
     },
     semanticRecall: { scope: "thread" },
     workingMemory: {

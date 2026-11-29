@@ -1,6 +1,5 @@
 // Explicit local CLI. SDK diagnostics run in a keyless worker with captured output.
 import { mkdirSync } from "node:fs";
-import { userInfo } from "node:os";
 import path from "node:path";
 import process from "node:process";
 import {
@@ -9,13 +8,29 @@ import {
   parentPort,
   workerData,
 } from "node:worker_threads";
+import { comparisonCapture, stateDirectory } from "./compare-local.mjs";
 import { checkModel, anthropicTransport } from "./anthropic.mjs";
 import { openLedger, previousStop, report, runCampaign } from "./campaign.mjs";
 
-export function isolatedSample({ send, role, index, model, maxTokens }) {
+export function isolatedSample({
+  send,
+  role,
+  index,
+  model,
+  maxTokens,
+  comparisonArm,
+  expectedInputHash,
+}) {
   return new Promise((resolve, reject) => {
     const worker = new Worker(new globalThis.URL(import.meta.url), {
-      workerData: { role, index, model, maxTokens },
+      workerData: {
+        role,
+        index,
+        model,
+        maxTokens,
+        comparisonArm,
+        expectedInputHash,
+      },
       env: { MASTRA_OFFLINE: "true", MASTRA_TELEMETRY_DISABLED: "1" },
       execArgv: [],
       stdout: true,
@@ -28,6 +43,8 @@ export function isolatedSample({ send, role, index, model, maxTokens }) {
     worker.on("exit", fail);
     worker.on("message", async (msg) => {
       if (msg.kind === "done") return resolve(msg.facts);
+      if (msg.kind === "comparison-mismatch" && comparisonArm)
+        return reject(new Error("COMPARISON_INPUT_MISMATCH"));
       if (msg.kind !== "send") return fail();
       try {
         const text = await send(msg.payload);
@@ -59,18 +76,25 @@ if (!isMainThread) {
         }),
     });
     parentPort.postMessage({ kind: "done", facts });
-  } catch {
-    parentPort.postMessage({ kind: "failed" });
+  } catch (error) {
+    parentPort.postMessage({
+      kind:
+        error?.message === "COMPARISON_INPUT_MISMATCH"
+          ? "comparison-mismatch"
+          : "failed",
+    });
   } finally {
     parentPort.close();
   }
 } else if (import.meta.main) {
   const [action, name, ...extra] = process.argv.slice(2);
+  const saveOutputs =
+    extra.length === 1 && extra[0] === "--save-synthetic-comparison";
   let db;
   try {
     if (
       action !== "--local-keyring" ||
-      extra.length ||
+      (extra.length && !saveOutputs) ||
       !process.stdin.isTTY ||
       process.env.CI ||
       process.env.GITHUB_ACTIONS
@@ -78,16 +102,10 @@ if (!isMainThread) {
       throw new Error();
     checkModel(name);
     process.umask(0o077);
-    const directory = path.join(
-      userInfo().homedir,
-      ".local",
-      "state",
-      "grimodex",
-      "mastra-mp10-u14",
-    );
+    const directory = stateDirectory();
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     db = openLedger(path.join(directory, "campaign.sqlite"));
-    const stop = previousStop(db);
+    const stop = previousStop(db, name);
     let summary;
     if (stop) {
       summary = report(db, stop);
@@ -104,6 +122,7 @@ if (!isMainThread) {
         limits,
         generate: transport.generate,
         runSessionSample: isolatedSample,
+        ...(saveOutputs && { capture: comparisonCapture(directory) }),
       });
     }
     process.stdout.write(JSON.stringify(summary) + "\n");
