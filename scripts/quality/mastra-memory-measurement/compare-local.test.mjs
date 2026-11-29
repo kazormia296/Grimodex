@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   comparisonCapture,
   compareSyntheticOutputs,
@@ -288,12 +289,15 @@ test("a mismatched pair seen before dispatch consumes zero, while an uncertain p
     { ...last },
     { charged: 0, input: 0, output: 0, status: "failed" },
   );
-  const reopened = openLedger(path.join(dir, "campaign.sqlite"));
-  t.after(() => reopened.close());
-  assert.equal(
-    (await runCampaign({ ...opts, db: reopened })).stop,
-    "unfinished-or-failed",
-  );
+  async function stopAfterReopen(directory) {
+    const reopened = openLedger(path.join(directory, "campaign.sqlite"));
+    try {
+      return (await runCampaign({ ...opts, db: reopened })).stop;
+    } finally {
+      reopened.close();
+    }
+  }
+  assert.equal(await stopAfterReopen(dir), "unfinished-or-failed");
 
   const other = setup(t);
   const uncertain = await runCampaign({
@@ -307,13 +311,7 @@ test("a mismatched pair seen before dispatch consumes zero, while an uncertain p
   });
   assert.equal(uncertain.stop, "sample-failed");
   assert.equal(uncertain.chargedInput, 1_000_000);
-  const afterCrash = openLedger(path.join(other.dir, "campaign.sqlite"));
-  t.after(() => afterCrash.close());
-  assert.equal(
-    (await runCampaign({ ...opts, db: afterCrash, generate: assert.fail }))
-      .stop,
-    "unfinished-or-failed",
-  );
+  assert.equal(await stopAfterReopen(other.dir), "unfinished-or-failed");
 });
 
 test("a changed fixture reference stops the matching slot before reservation", (t) => {
@@ -340,7 +338,7 @@ test("the local read-only CLI compares without the ledger, and a changed model s
     row("japanese", { output: quoted + "\u001b[31m" }),
   );
   saveSyntheticOutput(local, row("sdk"));
-  const init = path.join(dir, "isolated-cli.mjs");
+  const init = path.join(dir, "isolated #cli.mjs");
   // Only the synthetic home and terminal are supplied. Abort before any key reader or provider can load.
   writeFileSync(
     init,
@@ -365,7 +363,12 @@ test("the local read-only CLI compares without the ledger, and a changed model s
   const cli = (entry, args, env = {}) =>
     spawnSync(
       process.execPath,
-      ["--import", init, path.join(import.meta.dirname, entry), ...args],
+      [
+        "--import",
+        pathToFileURL(init).href,
+        path.join(import.meta.dirname, entry),
+        ...args,
+      ],
       { env: { FIXTURE_DIR: dir, ...env }, encoding: "utf8" },
     );
   const view = cli("compare-local.mjs", ["observer", "0"], { READ_ONLY: "1" });

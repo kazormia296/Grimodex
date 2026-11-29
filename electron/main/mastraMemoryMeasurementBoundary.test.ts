@@ -37,6 +37,8 @@ describe("MP-10 local measurement", () => {
       process.execPath,
       [
         "--test",
+        "--test-reporter=spec",
+        "--test-reporter-destination=stderr",
         directory + "/campaign.test.mjs",
         directory + "/session.test.mjs",
         directory + "/compare-local.test.mjs",
