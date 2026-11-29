@@ -168,12 +168,8 @@ export async function runAgentLoop(
   let limitReason: Exclude<AgentStoppedReason, "completed" | "aborted"> | null =
     null;
 
-  // このターンで宣言したツール名の集合。プロバイダが返した tool_use を dispatch
-  // する前にこの集合と照合し、未宣言ツールの実行を拒否する。executeTool は
-  // EXECUTORS メンバーシップだけで dispatch するため、宣言していなくても
-  // EXECUTORS に存在するツールは実行されてしまう。read-only な現状では無害だが、
-  // 将来 mutating executor が追加されたときに「宣言ターン以外では発火しない」
-  // ことを構造的に保証するためのゲート（security review F-2）。
+  // このターンで宣言した tool_use だけを dispatch する（security review F-2）。
+  // 書き込みの Capability は、個々の呼び出しについて executeTool が別途検査する。
   const declaredToolNames = new Set(tools.map((t) => t.name));
 
   // Web 検索 (RAG) の引用・コスト・トークンを全レスポンスにまたがって蓄積する。
