@@ -481,13 +481,6 @@ describe("Agent approval capability exchange helpers", () => {
       "event-1",
     ],
     [
-      "delete_event",
-      "agent_event_delete",
-      { eventId: "event-1" },
-      { eventId: "event-1", baseVersion: 99 },
-      "event-1",
-    ],
-    [
       "set_event_participants",
       "agent_event_set_participants",
       { eventId: "event-1", codexEntryIds: ["entry-1"] },
@@ -512,6 +505,123 @@ describe("Agent approval capability exchange helpers", () => {
       expect(bound.baseVersion).toBe(42);
     },
   );
+
+  it("uses the approved event version and frozen child snapshot for deletion", () => {
+    const input = { eventId: "event-1" };
+    const children = {
+      participants: [{ codexEntryId: "p", role: null }],
+      sceneLinks: [{ sceneId: "s", linkIncarnation: "" }],
+      effectEventIds: ["effect"],
+      causeEventIds: ["cause"],
+    };
+    const snapshot = structuredClone(children);
+    const grant = prepareApprovalCapability(
+      "delete_event",
+      input,
+      [{ id: input.eventId, version: 42 }],
+      719,
+      { kind: "delete_event", ...children },
+    );
+    children.participants[0]!.codexEntryId = "changed";
+    children.effectEventIds.length = 0;
+    const bound = bindRendererAuthorityForIpc(
+      "agent_event_delete",
+      {
+        payload: agentCapabilityPayload(grant, {
+          ...input,
+          baseVersion: 99,
+          expected: { participants: [] },
+        }),
+      },
+      719,
+    ).payload as Record<string, unknown>;
+    expect(bound.authorityRoute).toBe("interactive-agent-command");
+    expect(bound.baseVersion).toBe(42);
+    expect(bound.expected).toStrictEqual(snapshot);
+  });
+
+  it.each([
+    null,
+    {
+      kind: "event_relation",
+      related: false,
+      causeVersion: 1,
+      effectVersion: 2,
+    },
+    {
+      kind: "delete_event",
+      participants: [],
+      sceneLinks: [],
+      causeEventIds: [],
+    },
+  ])(
+    "refuses an event deletion with incomplete or unrelated approval evidence",
+    (expected) => {
+      const input = { eventId: "event-1" };
+      const grant = prepareApprovalCapability(
+        "delete_event",
+        input,
+        [{ id: input.eventId, version: 42 }],
+        719,
+        expected as AgentApprovalExpected | null,
+      );
+      const bound = bindRendererAuthorityForIpc(
+        "agent_event_delete",
+        {
+          payload: agentCapabilityPayload(grant, input),
+        },
+        719,
+      ).payload as Record<string, unknown>;
+      expect(bound.authorityRoute).toBe("");
+    },
+  );
+
+  it("discards renderer-provided deletion expectations on the response-time path", async () => {
+    const input = { eventId: "event-1" };
+    const grant = await issueAgentCapability("delete_event", input, 722);
+    const bound = bindRendererAuthorityForIpc(
+      "agent_event_delete",
+      {
+        payload: agentCapabilityPayload(grant, {
+          ...input,
+          baseVersion: 1,
+          expected: { sceneLinks: [] },
+        }),
+      },
+      722,
+    ).payload as Record<string, unknown>;
+    expect(bound.authorityRoute).toBe("interactive-agent-command");
+    expect(bound).not.toHaveProperty("expected");
+  });
+
+  it.each([
+    "event_delete",
+    "scene_event_link",
+    "scene_event_unlink",
+    "event_relation_add",
+    "event_relation_remove",
+  ])("omits approval-only expectations on the manual %s path", (command) => {
+    const payload = {
+      projectId: "p1",
+      origin: "human",
+      eventId: "event-1",
+      requestId: "r1",
+      baseVersion: 3,
+    };
+    const clean = bindRendererAuthorityForIpc(command, { payload }, 731);
+    const fromRenderer = bindRendererAuthorityForIpc(
+      command,
+      {
+        payload: { ...payload, expected: { forged: true } },
+      },
+      731,
+    );
+    expect(clean.payload).toMatchObject({
+      authorityRoute: "human-direct",
+      baseVersion: 3,
+    });
+    expect(fromRenderer.payload).toEqual(clean.payload);
+  });
 
   it("replaces every tree update baseVersion with its approved version", () => {
     const ops = [{ op: "rename", nodeId: "node-1", title: "Renamed" }];
@@ -1080,6 +1190,14 @@ describe("Agent approval capability exchange helpers", () => {
       "delete_event",
       { eventId: "event-1" },
       [{ id: "event-1", version: 1.5 }],
+      719,
+      {
+        kind: "delete_event",
+        participants: [],
+        sceneLinks: [],
+        effectEventIds: [],
+        causeEventIds: [],
+      },
     );
     const invalidBound = bindRendererAuthorityForIpc(
       "agent_event_delete",

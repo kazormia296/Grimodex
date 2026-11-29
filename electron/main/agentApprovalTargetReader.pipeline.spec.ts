@@ -315,6 +315,7 @@ describe("agent approval target reader through the real Native addon", () => {
         eventId: `approval-target-event-cause-${projectId}`,
         startTime: 0,
         title: "Approval target cause",
+        participantCodexIds: [codexEntry.entityId],
       }),
     );
     const effect = writerResult<{ entityId: string; version: number }>(
@@ -521,6 +522,19 @@ describe("agent approval target reader through the real Native addon", () => {
     });
     if (!stamp?.expected || stamp.expected.kind !== "scene_event_link")
       throw new Error("missing scene event expectation for stamp");
+    const readDelete = (eventId: string) =>
+      readTarget({
+        projectId,
+        toolName: "delete_event",
+        modelInput: { eventId },
+      });
+    const beforeLink = await readDelete(cause.entityId);
+    if (beforeLink?.expected?.kind !== "delete_event")
+      throw new Error("missing deletion expectation before linking");
+    expect(beforeLink.expected).toMatchObject({
+      participants: [{ codexEntryId: codexEntry.entityId, role: null }],
+      sceneLinks: [],
+    });
     await backend.agentSceneEventLink({
       ...agentWriteContext(projectId, requestId("stamp")),
       sceneId,
@@ -530,6 +544,21 @@ describe("agent approval target reader through the real Native addon", () => {
     const linkedRows = await sceneLinkRows(cause.entityId);
     expect(linkedRows).toHaveLength(1);
     expect(typeof linkedRows[0]?.[0]).toBe("string");
+    const afterLink = await readDelete(cause.entityId);
+    expect(afterLink?.expected).toMatchObject({
+      sceneLinks: [{ sceneId, linkIncarnation: linkedRows[0]![0] }],
+    });
+    expect(afterLink?.baseVersions).toEqual(beforeLink.baseVersions);
+    expect(afterLink?.basis).not.toEqual(beforeLink.basis);
+    await expect(
+      backend.agentEventDelete({
+        ...agentWriteContext(projectId, requestId("delete-stale-children")),
+        eventId: cause.entityId,
+        baseVersion: beforeLink.baseVersions![0]!.version,
+        expected: withoutExpectedKind(beforeLink.expected),
+      }),
+    ).rejects.toThrow(/version conflict: scene links/i);
+    expect(await readDelete(cause.entityId)).toEqual(afterLink);
 
     const staleUnstamp = await readTarget({
       projectId,
@@ -617,6 +646,14 @@ describe("agent approval target reader through the real Native addon", () => {
       expected: withoutExpectedKind(add.expected),
     });
     expect(await relationRows()).toEqual([[cause.entityId, effect.entityId]]);
+    expect((await readDelete(cause.entityId))?.expected).toMatchObject({
+      effectEventIds: [effect.entityId],
+      causeEventIds: [],
+    });
+    expect((await readDelete(effect.entityId))?.expected).toMatchObject({
+      effectEventIds: [],
+      causeEventIds: [cause.entityId],
+    });
 
     const staleRemove = await readTarget({
       projectId,
@@ -707,6 +744,16 @@ describe("agent approval target reader through the real Native addon", () => {
       eventRows,
       afterEventUpdate,
     );
+    const currentDelete = await readDelete(cause.entityId);
+    if (currentDelete?.expected?.kind !== "delete_event")
+      throw new Error("missing current deletion expectation");
+    await backend.agentEventDelete({
+      ...agentWriteContext(projectId, requestId("delete-current-children")),
+      eventId: cause.entityId,
+      baseVersion: currentDelete.baseVersions![0]!.version,
+      expected: withoutExpectedKind(currentDelete.expected),
+    });
+    expect(await readDelete(cause.entityId)).toBeNull();
 
     const rename = {
       op: "rename",

@@ -7,7 +7,9 @@ import type {
 import {
   AGENT_APPROVAL_PROTECTED_TOOLS,
   agentTreePlanRequiresVersion,
+  normalizeAgentEventDeleteExpected,
   type AgentApprovalExpected,
+  type AgentEventDeleteExpected,
 } from "./agentApprovalProtectedTools.js";
 import type { CoreReadDbClient } from "../shared/mastraRead/ports.js";
 import type { AnalysisReadBasisEntryV1 } from "../shared/agentRunTypes.js";
@@ -120,6 +122,104 @@ function firstRow(rows: unknown[][]): unknown[] | null {
   return rows.length === 1 ? rows[0]! : null;
 }
 
+async function readEventDeleteTarget(
+  readDb: CoreReadDbClient,
+  projectId: string,
+  eventId: string,
+): Promise<AgentApprovalTarget | null> {
+  // 子を別々の時点で読まない。相手が同じ作品に見つからない行も残し、
+  // その ID が null なら、部分的な集合で承認を開かず全体を拒む。
+  const { rows } = await readDb(
+    `SELECT kind, id, value, COUNT(*) OVER () AS total FROM (
+      SELECT 'event' AS kind, e.id AS id, e.version AS value
+        FROM events AS e WHERE e.project_id = ?1 AND e.id = ?2
+      UNION ALL
+      SELECT 'participant', c.id, CASE WHEN c.id IS NOT NULL THEN p.role END
+        FROM events AS e JOIN event_participants AS p ON p.event_id = e.id
+        LEFT JOIN codex_entries AS c ON c.id = p.codex_entry_id AND c.project_id = e.project_id
+        WHERE e.project_id = ?1 AND e.id = ?2
+      UNION ALL
+      SELECT 'scene', s.id, CASE WHEN s.id IS NOT NULL THEN l.incarnation_token END
+        FROM events AS e JOIN scene_events AS l ON l.event_id = e.id
+        LEFT JOIN tree_nodes AS s ON s.id = l.scene_id AND s.project_id = e.project_id
+        WHERE e.project_id = ?1 AND e.id = ?2
+      UNION ALL
+      SELECT 'effect', other.id, NULL
+        FROM events AS e JOIN event_relations AS r ON r.cause_event_id = e.id
+        LEFT JOIN events AS other ON other.id = r.effect_event_id
+          AND other.project_id = e.project_id AND r.project_id = e.project_id
+        WHERE e.project_id = ?1 AND e.id = ?2
+      UNION ALL
+      SELECT 'cause', other.id, NULL
+        FROM events AS e JOIN event_relations AS r ON r.effect_event_id = e.id
+        LEFT JOIN events AS other ON other.id = r.cause_event_id
+          AND other.project_id = e.project_id AND r.project_id = e.project_id
+        WHERE e.project_id = ?1 AND e.id = ?2
+    )`,
+    [projectId, eventId],
+    "all",
+  );
+  let version: number | null = null;
+  const participants: Array<AgentEventDeleteExpected["participants"][number]> =
+    [];
+  const sceneLinks: Array<AgentEventDeleteExpected["sceneLinks"][number]> = [];
+  const effectEventIds: string[] = [];
+  const causeEventIds: string[] = [];
+  for (const [kind, id, value, total] of rows) {
+    if (total !== rows.length || !isId(id)) return null;
+    switch (kind) {
+      case "event":
+        if (version !== null || id !== eventId || !isVersion(value))
+          return null;
+        version = value;
+        break;
+      case "participant":
+        if (value !== null && typeof value !== "string") return null;
+        participants.push({ codexEntryId: id, role: value });
+        break;
+      case "scene":
+        if (typeof value !== "string") return null;
+        sceneLinks.push({ sceneId: id, linkIncarnation: value });
+        break;
+      case "effect":
+      case "cause":
+        if (value !== null) return null;
+        (kind === "effect" ? effectEventIds : causeEventIds).push(id);
+        break;
+      default:
+        return null;
+    }
+  }
+  if (version === null) return null;
+  const expected = normalizeAgentEventDeleteExpected({
+    kind: "delete_event",
+    participants,
+    sceneLinks,
+    effectEventIds,
+    causeEventIds,
+  });
+  if (!expected) return null;
+  return target(
+    "delete_event",
+    [{ kind: "event", id: eventId }],
+    [
+      { sourceKind: "event", sourceId: eventId, version: String(version) },
+      {
+        sourceKind: "event_delete_children",
+        sourceId: eventId,
+        contentHash: contentHash({
+          participants: expected.participants,
+          sceneLinks: expected.sceneLinks,
+          effectEventIds: expected.effectEventIds,
+          causeEventIds: expected.causeEventIds,
+        }),
+      },
+    ],
+    [{ id: eventId, version }],
+    expected,
+  );
+}
+
 export function createAgentApprovalTargetReader({
   readDb,
 }: {
@@ -172,9 +272,14 @@ export function createAgentApprovalTargetReader({
           : null;
       }
 
+      if (toolName === "delete_event") {
+        const id = modelInput.eventId;
+        if (!isId(id)) return null;
+        return await readEventDeleteTarget(readDb, projectId, id);
+      }
+
       if (
         toolName === "update_event" ||
-        toolName === "delete_event" ||
         toolName === "set_event_participants"
       ) {
         const id = modelInput.eventId;

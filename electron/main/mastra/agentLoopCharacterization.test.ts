@@ -16,7 +16,6 @@ import {
   type AgentPrepareSend,
   createAgentLanguageModel,
   grimodexProviderOptions,
-  restoreToolInputOrder,
 } from "./agentLanguageModel.js";
 import {
   AGENT_CALL_OPTIONS,
@@ -264,7 +263,12 @@ async function runTwoSendToolTurn(
 }
 
 describe("4c-1 loop characterization", () => {
-  it("replays a completed tool step and restores the original wire key order before audit", async () => {
+  it("replays a completed tool step and restores the original wire key order before audit", () =>
+    checkReplay("step limit"));
+  it("replays a completed tool step after abort and sends the same next request", () =>
+    checkReplay("abort"));
+
+  async function checkReplay(boundary: "step limit" | "abort") {
     const kit = await loadMastraForTest();
     const user = { role: "user" as const, content: "start" };
     // 入れ子の各階層で、辞書順と異なる順序を wire に載せる。
@@ -294,11 +298,11 @@ describe("4c-1 loop characterization", () => {
     function freshAgent(
       hooks: {
         observeResponse?: AgentObserveResponse;
-        prepareSend?: AgentPrepareSend;
+        priorToolUses?: readonly AgentWireToolUse[];
       } = {},
     ) {
       const requests: AgentWireArgs[] = [];
-      const { audit } = auditHarness();
+      const { audit, events } = auditHarness(true);
       const { model } = createAgentLanguageModel({
         originalTools: [definition],
         audit,
@@ -319,6 +323,7 @@ describe("4c-1 loop characterization", () => {
         name: "reentry",
         instructions: "system",
         model,
+        ...AGENT_NO_RETRY_CONFIG,
         tools: {
           lookup: kit.createTool({
             id: definition.name,
@@ -328,7 +333,7 @@ describe("4c-1 loop characterization", () => {
           }),
         },
       });
-      return { agent, requests };
+      return { agent, requests, events };
     }
 
     const continuous = freshAgent();
@@ -353,13 +358,38 @@ describe("4c-1 loop characterization", () => {
     execute.mockClear();
     const observeResponse = vi.fn<AgentObserveResponse>();
     const firstStep = freshAgent({ observeResponse });
-    const step = await firstStep.agent.generate([user], {
-      ...options,
-      maxSteps: 1,
-    });
+    async function completedHistory() {
+      if (boundary === "step limit") {
+        const step = await firstStep.agent.generate([user], {
+          ...options,
+          maxSteps: 1,
+        });
+        return step.response.messages;
+      }
+      const controller = new AbortController();
+      const onAbort = vi.fn();
+      type Step = Awaited<ReturnType<typeof firstStep.agent.generate>>;
+      const finished: Step["response"]["messages"][] = [];
+      await firstStep.agent.generate([user], {
+        ...options,
+        maxSteps: 2,
+        abortSignal: controller.signal,
+        onStepFinish(step) {
+          // 完了した段の SDK 履歴を、generate の終端を待たずに取得する。
+          finished.push(structuredClone(step.response.messages));
+          controller.abort();
+        },
+        onAbort,
+      });
+      expect(onAbort).toHaveBeenCalledTimes(1);
+      expect(finished).toHaveLength(1);
+      return finished[0];
+    }
+    const history = await completedHistory();
     expect(firstStep.requests).toHaveLength(1);
+    expect(eventCount(firstStep.events, "request.prepared")).toBe(1);
+    expect(observeResponse).toHaveBeenCalledTimes(1);
     expect(execute).toHaveBeenCalledTimes(1);
-    const history = step.response.messages;
     expect(history?.map((message) => message.role)).toEqual([
       "assistant",
       "tool",
@@ -375,36 +405,19 @@ describe("4c-1 loop characterization", () => {
         history: NonNullable<typeof history>;
       };
       const resumed = freshAgent({
-        prepareSend: restoreOrder
-          ? (request) => ({
-              ...request,
-              messages: request.messages.map((message) => {
-                if (message.role !== "assistant" || !message.toolUses)
-                  return message;
-                return {
-                  ...message,
-                  toolUses: message.toolUses.map((use) =>
-                    use.id === saved.call.id && use.name === saved.call.name
-                      ? {
-                          ...use,
-                          input: restoreToolInputOrder(
-                            use.input,
-                            saved.call.input,
-                          ),
-                        }
-                      : use,
-                  ),
-                };
-              }),
-            })
-          : undefined,
+        priorToolUses: restoreOrder ? [saved.call] : [],
       });
-      await resumed.agent.generate([user, ...saved.history], {
+      const result = await resumed.agent.generate([user, ...saved.history], {
         ...options,
         maxSteps: 2,
       });
+      expect(result.text).toBe("done");
       expect(resumed.requests).toHaveLength(1);
       expect(execute).toHaveBeenCalledTimes(1);
+      const prepared = findPreparedRequest(resumed.events);
+      expect(JSON.stringify(prepared?.messages)).toBe(
+        JSON.stringify(resumed.requests[0]!.messages),
+      );
       return resumed.requests[0]!;
     }
     function withoutExecutionId(request: AgentWireArgs) {
@@ -423,7 +436,7 @@ describe("4c-1 loop characterization", () => {
     expect(JSON.stringify(sdkOnly)).not.toBe(JSON.stringify(reference));
     const withOriginalOrder = withoutExecutionId(await replay(true));
     expect(JSON.stringify(withOriginalOrder)).toBe(JSON.stringify(reference));
-  });
+  }
 
   it("K-1 A: runTurn messages are visible identically in request.prepared and send", async () => {
     const { audit, events } = auditHarness();

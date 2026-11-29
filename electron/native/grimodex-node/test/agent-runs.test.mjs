@@ -11,6 +11,7 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import process from "node:process";
 import { test } from "node:test";
 
 const { Backend } = createRequire(import.meta.url)("../grimodex-node.node");
@@ -418,6 +419,62 @@ test("AgentRun reads the unfinished run by session", async (t) => {
     }),
     /unknown field `owner`/,
   );
+});
+
+test("Mastra AgentRuns can record, supersede and finish while resume is unavailable", async (t) => {
+  const backend = await openWorkspace(t);
+  const mastra = { ...startPayload, route: "mastra" };
+  const assertUnavailable = async (id) => {
+    const status = JSON.parse(await backend.agentRunGetStatus({ runId: id }));
+    assert.equal(status.resumable, false);
+    assert.equal(status.notResumableReason, "route_unsupported");
+    assert.deepEqual(
+      JSON.parse(
+        await backend.agentRunGetUnfinishedForSession({ chatSessionId }),
+      ),
+      status,
+    );
+  };
+  await backend.agentRunStart(mastra);
+  await assertUnavailable(runId);
+  await backend.agentRunAppendToolCalls({ runId, entries: [ledgerEntry] });
+  await backend.agentRunInterrupt({
+    runId,
+    expectedStatus: "running",
+    version: 0,
+    reason: "renderer_lost",
+  });
+  await assert.rejects(
+    backend.agentRunClaim({
+      runId,
+      expectedVersion: 1,
+      requestId: "mastra-claim",
+      gate: { kind: "allowed" },
+    }),
+    /AGENT_RUN_NOT_RESUMABLE/,
+  );
+  const next = { ...mastra, runId: "next-run", turnId: "next-turn" };
+  const replacement = JSON.parse(
+    await backend.agentRunStartSuperseding({
+      oldRunId: runId,
+      oldVersion: 1,
+      newRun: next,
+    }),
+  );
+  assert.deepEqual(replacement.discarded, runState(2, "discarded"));
+  await assertUnavailable(next.runId);
+  const stopped = JSON.parse(
+    await backend.agentRunFinishWithoutMessages({
+      runId: next.runId,
+      expectedVersion: 0,
+      target: "user_stop",
+    }),
+  );
+  assert.deepEqual(stopped, {
+    runId: next.runId,
+    status: "cancelled",
+    version: 1,
+  });
 });
 
 test("AgentRun records a blocked gate and marks an interrupted run under its old owner", async (t) => {

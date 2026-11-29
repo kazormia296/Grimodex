@@ -42,6 +42,7 @@ import {
   type AgentWireArgs,
   type AgentWireResponse,
   type AgentWireToolDefinition,
+  type AgentWireToolUse,
 } from "./agentWire.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -139,6 +140,7 @@ interface Harness {
 /** `script` を順に返す send。関数なら呼出しごとに評価する（投げる試験用）。 */
 function harness(
   script: (AgentWireResponse | (() => AgentWireResponse))[],
+  priorToolUses?: readonly AgentWireToolUse[],
 ): Harness {
   const sends: AgentWireArgs[] = [];
   const signals: (AbortSignal | undefined)[] = [];
@@ -166,6 +168,7 @@ function harness(
   let call = 0;
   const created = createAgentLanguageModel({
     originalTools: TOOLS,
+    priorToolUses,
     audit,
     send: async (args, context) => {
       order.push("send");
@@ -1460,6 +1463,54 @@ describe("citations と未宣言の tool", () => {
 });
 
 describe("再現性（tool_use の input の key 順）", () => {
+  it("同じ呼出しだけ元の順に戻し、不一致・重複があれば SDK の引数を送る", async () => {
+    const original = { query: "a", limit: 1 };
+    const sdk = { limit: 1, query: "a" };
+    const changed = { limit: 1, query: "b" };
+    const previous = [
+      "matched",
+      "renamed",
+      "changed",
+      "duplicate",
+      "duplicate",
+      "duplicate-in-history",
+    ].map((id) => ({ id, name: "search_events", input: original }));
+    const h = harness([endStep()], previous);
+    original.query = "modified after model creation";
+    const uses = [
+      { id: "matched", name: "search_events", input: sdk },
+      { id: "new-id", name: "search_events", input: sdk },
+      { id: "renamed", name: "other_tool", input: sdk },
+      { id: "changed", name: "search_events", input: changed },
+      { id: "duplicate", name: "search_events", input: sdk },
+      { id: "duplicate-in-history", name: "search_events", input: sdk },
+      { id: "duplicate-in-history", name: "search_events", input: sdk },
+    ];
+    await h.model.doGenerate({
+      prompt: [
+        {
+          role: "assistant",
+          content: uses.map(({ id, name, input }) => ({
+            type: "tool-call",
+            toolCallId: id,
+            toolName: name,
+            input,
+          })),
+        },
+      ],
+      providerOptions: providerOptions(),
+    });
+    const assistant = h.sends[0]!.messages[0];
+    expect(
+      JSON.stringify(assistant?.role === "assistant" && assistant.toolUses),
+    ).toBe(
+      JSON.stringify([
+        { ...uses[0], input: { query: "a", limit: 1 } },
+        ...uses.slice(1),
+      ]),
+    );
+  });
+
   it("Rust が返した key 順で次の step に戻す。Mastra が内容を変えたときは変えた後を送る", async () => {
     const h = harness([toolStep("call_k"), endStep()]);
     await makeAgent(h).generate(USER, {

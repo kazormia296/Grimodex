@@ -70,6 +70,8 @@ import {
 import { chatAgentIrGateRefusal } from "./chatAgentIr.js";
 import {
   AGENT_APPROVAL_VERSIONED_TOOLS,
+  agentApprovalExpectedKind,
+  normalizeAgentEventDeleteExpected,
   type AgentApprovalApprovedTarget,
   agentTreePlanRequiresVersion,
 } from "./agentApprovalProtectedTools.js";
@@ -522,9 +524,7 @@ export function prepareAgentAuthorityCapability(
                 id: entry.id,
                 version: entry.version,
               })) ?? null,
-            expected: input.approvedTarget.expected
-              ? { ...input.approvedTarget.expected }
-              : null,
+            expected: structuredClone(input.approvedTarget.expected),
           },
         }
       : {}),
@@ -1045,39 +1045,22 @@ function bindApprovedAgentTarget(
   bound: CommandArgs,
   capability: AgentAuthorityCapabilityRecord,
 ): boolean {
+  delete bound.expected;
   if (capability.origin !== "approval-exchange") return true;
   const approvedTarget = capability.approvedTarget;
   if (!approvedTarget) return false;
   const expected = approvedTarget.expected;
-  delete bound.expected;
+  const kind = expected === null ? null : expected.kind;
+  if (kind !== agentApprovalExpectedKind(capability.toolName)) return false;
   if (expected !== null) {
-    if (
-      ((capability.toolName === "stamp_scene_event" ||
-        capability.toolName === "unstamp_scene_event") &&
-        expected.kind !== "scene_event_link") ||
-      ((capability.toolName === "add_event_relation" ||
-        capability.toolName === "remove_event_relation") &&
-        expected.kind !== "event_relation") ||
-      !(
-        capability.toolName === "stamp_scene_event" ||
-        capability.toolName === "unstamp_scene_event" ||
-        capability.toolName === "add_event_relation" ||
-        capability.toolName === "remove_event_relation"
-      )
-    ) {
-      return false;
-    }
-    // Native の期待状態の欄だけを渡す。kind は main の中の区別で、Native は未知の欄を拒む。
-    const nativeExpected: Record<string, unknown> = { ...expected };
-    delete nativeExpected.kind;
+    const checked =
+      expected.kind === "delete_event"
+        ? normalizeAgentEventDeleteExpected(expected)
+        : expected;
+    if (!checked) return false;
+    // Native accepts the snapshot fields only. The discriminant belongs to main.
+    const { kind: _kind, ...nativeExpected } = checked;
     bound.expected = nativeExpected;
-  } else if (
-    capability.toolName === "stamp_scene_event" ||
-    capability.toolName === "unstamp_scene_event" ||
-    capability.toolName === "add_event_relation" ||
-    capability.toolName === "remove_event_relation"
-  ) {
-    return false;
   }
   const versions = approvedTarget.baseVersions;
   const treePlanVersionRequirement =
@@ -1735,6 +1718,8 @@ export function bindRendererAuthorityForIpc(
     rendererAuthoritySessions.set(senderId, authoritySession);
   }
   const boundPayload = bindCanonicalAuthorityContext(payloadForBinding, route);
+  // The approval exchange owns Native's optional expected snapshot.
+  if (RENDERER_CHRONICLE_COMMANDS.has(cmd)) delete boundPayload.expected;
   if (HISTORY_REPLAY_COMMANDS.has(cmd)) {
     // The replay direction is part of the typed request, but the route,
     // caller, and controls are Main-owned. This prevents a renderer from
