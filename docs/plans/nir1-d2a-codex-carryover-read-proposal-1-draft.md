@@ -12,7 +12,7 @@ Status: 確認前（起案 2026-11-29）。確認後はこの bytes の SHA-256 
 
 ## 1. 確認する内容
 
-- **許すこと**：読み取り専用の command `narrative_extraction_codex_carryover_source` を 1 件足し、`own-data-read` の区分に入れる。作者が「解析」を押した時と構造抽出の画面を開き直した時に、同じ workspace・作品で、保存されたフォルダが一致する前の構造抽出の解析から、下の §2 の欄だけを、呼び出した画面（renderer）への応答として返す。外部送信の制限（restricted）を有効にしている作者にも、`own-data-read` の条件（Main が発行した caller identity がある、activation の途中でも unavailable でもない）を満たす時は返す。restricted では解析の提案と結果の保存が `narrative_extraction_claim_task`（`plaintext-publication`、`electron/main/profileEgress.ts:318`）の拒否で止まる（その前に作られた run は取り消される）ので、引き継ぎの写しは起きない。restricted でこの読み取りを使うのは、開き直し（直近の解析の特定と印）の時である。
+- **許すこと**：読み取り専用の command `narrative_extraction_codex_carryover_source` を 1 件足し、`own-data-read` の区分に入れる。作者が「解析」を押した時と構造抽出の画面を開き直した時に、同じ workspace・作品で、保存されたフォルダが一致する前の構造抽出の解析から、下の §2 の欄だけを、呼び出した画面（renderer）への応答として返す。外部送信の制限（restricted）を有効にしている作者にも、`own-data-read` の条件（Main が発行した caller identity がある、activation の途中でも unavailable でもない）を満たす時は返す。restricted では解析の提案と結果の保存が `narrative_extraction_claim_task`（`plaintext-publication`、`electron/main/profileEgress.ts:318`）の拒否で止まる（その前に作られた run は取り消しを試みる）ので、引き継ぎの写しは起きない。restricted でこの読み取りを使うのは、開き直し（直近の解析の特定と印）の時である。
 - **許さないこと**：書き込み（関数の本体に書き込みを置かない）。AI への送信、Packing、履歴、書き出し、audit に載せること。新しい送信先、保存範囲の拡大。根拠の引用と本文の欄を読んで返すこと。現行・保存時のどちらの目録（catalog）からも、Codex の項目の名前や別名を転記すること。汎用 SQL や表の区分（closed／read-open）を変えること。ほかの command の区分を変えること。
 - **条件**：実装で、返す欄が §2 の通りであることと、本体に書き込みが無いことを試験で固定する。欄を増やす場合は、新しい draftRef にする。実装の前の確認で、版や決定の中身が §2 の想定と食い違うことが分かった場合は、実装を止めて改めて伺う。
 
@@ -47,7 +47,7 @@ Status: 確認前（起案 2026-11-29）。確認後はこの bytes の SHA-256 
 
 そのほかに返すもの：
 
-- `latestRunId`：対象の run のうち、提案の組が保存されている直近の run の ID（全件拒否した解析を含む。提案の無い run と取り消した run は除く）。
+- `latestRunId`：対象の run のうち、提案の組と、開き直しに必要な根拠の成果物が保存されている直近の run の ID（全件拒否した解析を含む。提案の無い run と取り消した run は除く）。
 - 判断は、鍵（最初の版の表記・結び方・種類）ごとに最新の作者の判断を 1 件。決定（拒否・保留・承認・なし）、上の直し、由来（run の ID、提案の ID、写しかどうか）。直していない欄は返さない。
 - 解決できない参照を含む判断は返さない。
 - 打ち切りの印。run と提案の上限の値は実装で決める（返す欄ではない）。
