@@ -321,6 +321,123 @@ describe("Mastra memory adapters against the real Native addon", () => {
     ).toEqual(messages);
   });
 
+  it("initializes one Native observation generation through independent SDK owners", async () => {
+    const { ObservationalMemory } = await import("@mastra/memory/processors");
+    const ws = await openSampleWorkspace();
+    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const resourceId = "observation-resource";
+    const threadId = "observation-thread";
+    const now = new Date();
+    await storage.saveResource({
+      resource: { id: resourceId, createdAt: now, updatedAt: now },
+    });
+    await storage.saveThread({
+      thread: {
+        id: threadId,
+        resourceId,
+        title: "Conversation",
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    const first = new ObservationalMemory({ storage, scope: "thread" });
+    const second = new ObservationalMemory({ storage, scope: "thread" });
+    const [initial, same] = await Promise.all([
+      first.getOrCreateRecord(threadId, resourceId),
+      second.getOrCreateRecord(threadId, resourceId),
+    ]);
+    expect(same).toEqual(initial);
+    expect(initial).toMatchObject({
+      id: expect.any(String),
+      threadId,
+      resourceId,
+      scope: "thread",
+      originType: "initial",
+      generationCount: 0,
+      activeObservations: "",
+      createdAt: expect.any(Date),
+      updatedAt: expect.any(Date),
+      config: { scope: "thread" },
+      observedTimezone: expect.any(String),
+      isObserving: false,
+      isReflecting: false,
+      isBufferingObservation: false,
+      isBufferingReflection: false,
+      totalTokensObserved: 0,
+      observationTokenCount: 0,
+      pendingMessageTokens: 0,
+      metadata: {},
+    });
+    expect(
+      await storage.getObservationalMemoryHistory(threadId, resourceId),
+    ).toEqual([initial]);
+    // A full-record import with an earlier timestamp still becomes the newer generation.
+    await storage.insertObservationalMemoryRecord({
+      ...initial,
+      id: "reflected",
+      originType: "reflection",
+      generationCount: 1,
+      activeObservations: "Existing generation",
+      createdAt: new Date(0),
+      updatedAt: new Date(0),
+    });
+    expect((await first.getOrCreateRecord(threadId, resourceId)).id).toBe(
+      "reflected",
+    );
+    const initialize = () =>
+      storage.initializeObservationalMemory({
+        scope: "thread",
+        threadId,
+        resourceId,
+        config: {},
+      });
+    expect(await initialize()).toMatchObject({
+      id: "reflected",
+      activeObservations: "Existing generation",
+    });
+    const resourceOm = new ObservationalMemory({ storage, scope: "resource" });
+    const independent = await resourceOm.getOrCreateRecord(
+      threadId,
+      resourceId,
+    );
+    expect(independent).toMatchObject({
+      scope: "resource",
+      threadId: null,
+      resourceId,
+    });
+    await first.clear(threadId, resourceId);
+    const replacement = await first.getOrCreateRecord(threadId, resourceId);
+    expect(replacement.id).not.toEqual(initial.id);
+    expect(replacement).toMatchObject({
+      originType: "initial",
+      generationCount: 0,
+      activeObservations: "",
+    });
+    expect(await resourceOm.getRecord(threadId, resourceId)).toEqual(
+      independent,
+    );
+    await expect(
+      storage.initializeObservationalMemory({
+        scope: "thread",
+        threadId,
+        resourceId: "missing",
+        config: {},
+      }),
+    ).rejects.toThrow(/scope-mismatch/);
+    await expect(
+      ws.backend.memoryObservationalMemoryWrite({
+        operation: "save",
+        record: {
+          scope: "thread",
+          threadId,
+          resourceId,
+          config: {},
+          activeObservations: "invalid initializer",
+        },
+      }),
+    ).rejects.toThrow(/invalid-request/);
+  });
+
   it("round-trips resource dates and OM, and cascades vector chunks with message deletion", async () => {
     const ws = await openSampleWorkspace();
     const storage = new NativeMemoryStorage(
