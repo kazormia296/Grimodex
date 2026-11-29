@@ -1,6 +1,8 @@
 import process from "node:process";
 import { ReadableStream } from "node:stream/web";
 
+import instruction from "../../../electron/main/mastra/observationInstructionJa.json" with { type: "json" };
+
 const MESSAGE_TOKENS = 30_000;
 const OBSERVATION_TOKENS = 40_000;
 const START = Date.UTC(2026, 4, 1);
@@ -31,8 +33,6 @@ const actions = [
   "読み方を尋ねる",
 ];
 const landmarks = ["朝鐘", "昼舟", "宵灯"];
-const instruction =
-  "日本語の創作小説の記録です。要約本文は日本語で書き、登場人物の固有名、物語中の出来事の順序、舞台の設定を正確に残してください。SDK指定のタグ名は変更しないでください。";
 
 // The observer sees manuscript conversations. The reflector sees synthetic notes from
 // the same story, as if earlier observation cycles had already committed them.

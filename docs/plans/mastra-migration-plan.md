@@ -728,7 +728,7 @@ M turn の DB 契約では、2 段・3 件の tool 呼び出しが確定した�
 ### 8.3 実 provider の遅延と P11（MP-10、MP-11、MP-13）
 
 - 測るもの：observer、reflector、題名、embedding の P50／P95。quit 時に ambiguous になる件数の割合。
-- **事実**：spike の遅延は fake（`settled()` が 613 ms で解決。S-M6）。実測は無い（P11）。
+- 2026-11-30 に利用者が合成データで要約 9 回・整理 2 回の応答時間を実測した。開発用 Linux では同梱モデルの埋め込み呼び出しも測定した。利用者端末での題名・埋め込みと終了時の `ambiguous` の割合は未測定。先行する spike では合成の `settled()` が 613 ms で解決した（S-M6）。[測定結果](mastra-mp10-decisions.md#2026-11-30-の手元測定)
 - 手順：測定の可否を先に伺う（U-14）。実施するときは、Rust 経由で利用者の provider を使い、費用を記録する。
 - `T_quit` は暫定 5 秒（案 C）のまま MP-11 まで進め、MP-13 の前に、測定の結果を添えて改めて伺う（P11）。
   既存の 30 秒の予算（`narrativeMaintenanceShutdown.ts:59`、`profileEgress.ts:80`）の内側に収める。
@@ -780,7 +780,7 @@ X1〜X23 の「未確認」のセルは、R-8（通信）、R-13〜R-17、R-35�
 | R-4  | 並行性（別接続、WAL、busy、背景と前景の重なり）                                                                          | [別接続の競合を一部確認](#85-並行性mp-8mp-11) | S-M14                         | MP-8、MP-11             |
 | R-5  | `agentAuthorityCapabilities` が adapter で落ちる                                                                         | 事実（読解） | S6                            | MP-2、MP-6              |
 | R-6  | wire の bytes                                                                                                            | 未測定       | S6                            | MP-2                    |
-| R-7  | 実 provider の遅延と `T_quit`                                                                                            | 未測定       | P11                           | MP-10、MP-11、MP-13     |
+| R-7  | 実 provider の遅延と `T_quit`                                                                                            | [要約・整理を実測](mastra-mp10-decisions.md#2026-11-30-の手元測定)。終了時の割合は未測定| P11                           | MP-10、MP-11、MP-13     |
 | R-8  | hook の盲点、15 分間隔の telemetry、gateway、ee の bridge、`child_process` の全 call site                                | 未確認       | S3 訂正 2〜4、6、X19、X20     | MP-3、MP-13             |
 | R-9  | M13(a) の key あり                                                                                                       | 未確認       | S-M8                          | MP-1（ダミー）、U-18    |
 | R-10 | URL 画像の download、user の file part（添付）                                                                           | 未確認       | M13、X12、S6                  | MP-3、MP-10             |

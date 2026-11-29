@@ -1,7 +1,12 @@
 import type { MastraDBMessage } from "@mastra/core/agent";
 import type { Memory } from "@mastra/memory";
+import type {
+  ObservationConfig,
+  ReflectionConfig,
+} from "@mastra/memory/processors";
 
 import type { NapiMemoryBackendLike } from "./napiMemoryBackend.js";
+import observationInstructionJa from "./observationInstructionJa.json" with { type: "json" };
 
 // Match the local ONNX models in grimodex-semantic/src/spec.rs.
 const nativeEmbeddingDimensions = new Map<string, number>([
@@ -114,16 +119,22 @@ export function createMastraMemoryConfiguration(
       return { embeddings: result.vectors };
     },
   };
+  const summaryOptions = {
+    maxRetries: 0,
+    instruction: language === "ja" ? observationInstructionJa : undefined,
+  } satisfies ObservationConfig & ReflectionConfig;
   const options: ExplicitMemoryOptions = {
     observationalMemory: {
       model: resolveMemoryModel(input.primaryModel, input.memoryModel),
       retrieval: false,
       hooks: { beforeObservation },
       observation: {
+        ...summaryOptions,
         bufferTokens: false,
         observeAttachments: false,
         bufferOnIdle: false,
       },
+      reflection: summaryOptions,
     },
     semanticRecall: { scope: "thread" },
     workingMemory: {

@@ -15,7 +15,21 @@
 - 送信先は利用者の provider を Rust adapter 経由に限定し、Mastra の既定 provider／router は使わない（`docs/plans/mastra-migration-threat-model.md:35-38`）。
 - memory factory は `bufferTokens:false`、`bufferOnIdle:false`、`agentManaged:false`、`observeAttachments:false` を明示する（`electron/main/mastra/memoryConfiguration.ts`）。
 - SDK の既定では tool 本文が同 turn の step 間 observer と題名 prompt に入る場合がある。MP-10 の memory factory では observer に渡す直前に除外する（第 6 節）。同意・保持・prompt の要件は第 7 節の 2026-11-29 更新を参照。
-- 実 provider の遅延は未測定。既存の 613 ms は fake の `settled()`（`docs/plans/mastra-migration-plan.md:696-701`）。
+
+### 2026-11-30 の手元測定
+
+利用者の手元で `claude-haiku-5-5` に合成の日本語データを送り、要約（observer）と整理（reflector）の provider 応答時間と使用量を測った。再送は 0 回。[測定手順](../../scripts/quality/mastra-memory-measurement/README.md)
+
+| 処理 | 回数 | 応答時間 | 入力 token | 出力 token |
+| --- | ---: | --- | ---: | ---: |
+| 要約 | 9 | 中央値 11,157 ms、最小 7,088 ms、最大 15,797 ms | 407,478 | 21,521 |
+| 整理 | 2 | 6,147 ms、6,307 ms | 122,868 | 2,664 |
+
+課金入力の合計は 530,346 token。予算 1,500,000 token の残り 969,654 token が、次の要求の予約に必要なモデル最大入力（約 100 万 token）を下回り、`input-budget` で停止した。同じ台帳ではモデルを切り替えられない（`model-changed`）。追加の送信には利用者の確認が必要。
+
+固定検査は 11/11 件で部分一致と順序を確認した。今回の測定では出力本文を保存していないため、日本語の要約の質は未判定。品質の判定には、同じ合成入力とモデルについて日本語の追記あり・なしの出力を手元で読み比べ、固有名詞・時系列・設定の保持を確認する。利用者端末での題名・埋め込みの遅延と、終了時に `ambiguous` になった呼び出しの割合は未測定。P11 の `T_quit` は暫定 5 秒を継続する。
+
+別途、開発用 Linux（AMD EPYC 9V74、Node 22.18）で同梱 ONNX モデルの `memoryEmbedTexts` を測った。各言語につき合成の短文 1 件を用い、同じプロセスでモデルの初回と、その後の同一入力 20 回を測った。日本語（46 文字、256 次元）は初回 952.73 ms、以降の中央値 4.57 ms・P95 5.54 ms。英語（114 文字、384 次元）は初回 235.89 ms、以降の中央値 5.05 ms・P95 10.46 ms。区間は N-API 呼び出しから応答までで、監査の記録と索引の書き込みは区間外。P95 は小さい順で 19 番目。
 
 ## 3. 判断案（DR）
 
@@ -68,4 +82,4 @@ MP-10 の memory factory は固定 SDK の `beforeObservation` で観測用の�
 - M を開いて通常経路で先行測定：U-14 の測定は手元の試験専用入口で行う。
 - Mastra の OM 既定値に委ねる：版更新で構成が変わり得る（`docs/plans/mastra-migration-plan.md:513`）。
 
-引き続き未確認なのは、指定 survey 出力の内容、題名の prompt 経路での tool 本文の扱い、実 provider の遅延と費用。`bufferOnIdle:false` は固定 SDK への契約試験、`agentManaged:false` と画像・PDF の除外は実 SDK の processor 試験で検証している。
+引き続き未確認なのは、指定 survey 出力の内容、題名の prompt 経路での tool 本文の扱い、利用者端末での題名・埋め込みの遅延、終了時の `ambiguous` の割合と実際の請求額。`bufferOnIdle:false` は固定 SDK への契約試験、`agentManaged:false` と画像・PDF の除外は実 SDK の processor 試験で検証している。
