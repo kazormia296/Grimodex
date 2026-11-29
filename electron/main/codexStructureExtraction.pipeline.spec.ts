@@ -1535,11 +1535,13 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     // --- 解析し直す：拒否・保留・直し・結び先を写し、承認は写さない ---
     const second = await extract();
     expect(second.runId).not.toBe(first.runId);
-    expect(second.carryover).toEqual({
+    const carriedCounts = {
       applied: 6,
       skipped: 0,
+      failed: 0,
       truncated: false,
-    });
+    };
+    expect(second.carryover).toEqual(carriedCounts);
     expect(named(second, names.rejected)).toMatchObject({
       status: "rejected",
       carriedOver: true,
@@ -1635,6 +1637,8 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     );
     const reopened = await reopen();
     expect(reopened.runId).toBe(second.runId);
+    // 件数の知らせは解析の記録に残り、開き直しても同じものが出る。
+    expect(reopened.carryover).toEqual(carriedCounts);
     for (const proposal of reopened.proposals) {
       expect(shape(proposal)).toEqual(live.get(proposal.proposalId));
     }
@@ -1710,6 +1714,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
         fourth.catalog,
       ),
     ).toBe(otherEntry);
-    expect(fourth.carryover).toMatchObject({ skipped: 1 });
+    // 直前の解析の判断のうち、規則が当たって写せない 1 件を数える。
+    expect(fourth.carryover).toMatchObject({ skipped: 1, failed: 0 });
   });
 });

@@ -37,7 +37,10 @@ export interface CodexCarryoverAction {
 
 export interface CodexCarryoverPlan {
   readonly actions: readonly CodexCarryoverAction[];
-  /** 写す内容があったのに、同じ提案が無いか中身が変わったため写さない判断の数。 */
+  /**
+   * 直前の解析にあった判断のうち、同じ提案が無いか中身が変わったため写さないものの数。
+   * それより古い判断は、写せなくても数えない（解析のたびに同じ知らせを出さない）。
+   */
   readonly skipped: number;
 }
 
@@ -194,6 +197,7 @@ export function planCodexCarryover({
   proposals,
   ruleProposalIds,
   catalog,
+  countRunId,
 }: {
   readonly judgments: readonly CodexCarryoverJudgment[];
   readonly proposals: readonly {
@@ -203,6 +207,8 @@ export function planCodexCarryover({
   /** 訂正の規則が当たった提案。何も写さない。 */
   readonly ruleProposalIds: ReadonlySet<string>;
   readonly catalog: CodexStructureCatalogSnapshot;
+  /** 直前の解析の run。 */
+  readonly countRunId: string | null;
 }): CodexCarryoverPlan {
   const entryIds = new Map(
     catalog.entities.map(({ ref, sourceKey }) => [ref, sourceKey]),
@@ -225,6 +231,9 @@ export function planCodexCarryover({
   const actions: CodexCarryoverAction[] = [];
   const seen = new Set<string>();
   let skipped = 0;
+  const skip = (judgment: CodexCarryoverJudgment) => {
+    if (judgment.source.runId === countRunId) skipped++;
+  };
   for (const judgment of judgments) {
     const { decision: previousDecision, edits } = judgment;
     const decision = previousDecision === "approved" ? null : previousDecision;
@@ -232,20 +241,20 @@ export function planCodexCarryover({
 
     const row = matches.get(judgmentKey(judgment.key));
     if (!row) {
-      skipped++;
+      skip(judgment);
       continue;
     }
     const { proposalId, proposal } = row;
     if (seen.has(proposalId)) continue;
     seen.add(proposalId);
     if (ruleProposalIds.has(proposalId)) {
-      skipped++;
+      skip(judgment);
       continue;
     }
 
     const payload = applyEdits(proposal, judgment, catalog);
     if (payload === null) {
-      skipped++;
+      skip(judgment);
       continue;
     }
     const original = proposal.payload;

@@ -101,7 +101,13 @@ function plan(
   proposals = [proposal()],
   ruleProposalIds: ReadonlySet<string> = new Set(),
 ) {
-  return planCodexCarryover({ judgments, proposals, ruleProposalIds, catalog });
+  return planCodexCarryover({
+    judgments,
+    proposals,
+    ruleProposalIds,
+    catalog,
+    countRunId: "old-run",
+  });
 }
 
 describe("carryoverSurfaceKey", () => {
@@ -113,6 +119,26 @@ describe("carryoverSurfaceKey", () => {
 });
 
 describe("planCodexCarryover", () => {
+  it("counts only the previous analysis among judgments it cannot carry", () => {
+    const lost = {
+      key: {
+        surface: "gone",
+        binding: { kind: "create-new" as const },
+        type: { status: "unresolved" as const },
+      },
+      decision: "rejected" as const,
+      edits: {},
+    };
+    const from = (runId: string) => ({
+      ...lost,
+      source: { runId, proposalId: `${runId}-p`, carried: false },
+    });
+    expect(plan([from("old-run"), from("older-run")], [])).toEqual({
+      actions: [],
+      skipped: 1,
+    });
+  });
+
   it("承認だけや決定も直しもない判断は数えない", () => {
     expect(plan([judgment({ decision: "approved" }), judgment()], [])).toEqual({
       actions: [],

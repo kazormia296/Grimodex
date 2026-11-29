@@ -103,6 +103,8 @@ export async function carryOverCodexJudgments(args: {
       })),
       ruleProposalIds: args.ruleProposalIds,
       catalog: args.catalog,
+      // 解析中の run はまだ直近に数えないので、これは直前の解析。
+      countRunId: source.latestRunId,
     });
   } catch {
     // 引き継ぎの失敗で解析を失わない。何も写していないことは画面に出す。
@@ -110,12 +112,19 @@ export async function carryOverCodexJudgments(args: {
       proposals,
       carriedProposalIds,
       bindingChanged,
-      notice: { applied: 0, skipped: 0, truncated: false, unavailable: true },
+      notice: {
+        applied: 0,
+        skipped: 0,
+        failed: 0,
+        truncated: false,
+        unavailable: true,
+      },
     };
   }
 
   let applied = 0;
-  let skipped = plan.skipped;
+  // 保存の失敗や別名の安全確認で写せなかった分は、直前の解析に限らず数える。
+  let failed = 0;
   for (const action of plan.actions) {
     const index = proposals.findIndex(
       (review) => review.proposalId === action.proposalId,
@@ -123,7 +132,7 @@ export async function carryOverCodexJudgments(args: {
     const review = proposals[index];
     const revisionId = review?.revisionId;
     if (!review || !revisionId) {
-      skipped += 1;
+      failed += 1;
       continue;
     }
     try {
@@ -135,7 +144,7 @@ export async function carryOverCodexJudgments(args: {
         action.addsSurfaceAlias &&
         !(await args.canAddSurfaceAlias(next, proposals))
       ) {
-        skipped += 1;
+        failed += 1;
         continue;
       }
       const decisionJson = {
@@ -183,7 +192,7 @@ export async function carryOverCodexJudgments(args: {
         },
       );
       if (outcome.status !== "current") {
-        skipped += 1;
+        failed += 1;
         continue;
       }
       if (
@@ -204,7 +213,7 @@ export async function carryOverCodexJudgments(args: {
       carriedProposalIds.add(action.proposalId);
       applied += 1;
     } catch {
-      skipped += 1;
+      failed += 1;
     }
   }
 
@@ -213,8 +222,13 @@ export async function carryOverCodexJudgments(args: {
     carriedProposalIds,
     bindingChanged,
     notice:
-      applied > 0 || skipped > 0 || source.truncated
-        ? { applied, skipped, truncated: source.truncated }
+      applied > 0 || plan.skipped > 0 || failed > 0 || source.truncated
+        ? {
+            applied,
+            skipped: plan.skipped,
+            failed,
+            truncated: source.truncated,
+          }
         : undefined,
   };
 }

@@ -117,8 +117,10 @@ export interface CodexReviewProposalApplication {
 export interface CodexStructureCarryoverNotice {
   /** 写した提案の数。 */
   readonly applied: number;
-  /** 写す内容があったのに、同じ提案が無いか中身が変わったなどで写さなかった判断の数。 */
+  /** 直前の解析の判断のうち、同じ提案が無いか中身が変わったため写さなかった数。 */
   readonly skipped: number;
+  /** 保存の失敗や別名の安全確認で写せなかった数。 */
+  readonly failed: number;
   /** 古い解析の判断を上限で読み残した。 */
   readonly truncated: boolean;
   /** 前の解析を読めず、何も写していない。 */
@@ -337,7 +339,7 @@ export interface CodexStructureExtractionReviewProjection {
   readonly identityCorrectionsUnavailable?: true;
   /** 規則の結び先が抽出名簿に無く、規則なしとして処理した表記数。 */
   readonly identityCorrectionRulesWithoutCatalogEntry?: number;
-  /** 解析の直後に前の解析の判断を写した結果（live の通知で、native へは保存しない）。 */
+  /** 解析の直後に前の解析の判断を写した結果。件数と印だけを解析の記録に残す。 */
   readonly carryover?: CodexStructureCarryoverNotice;
 }
 /** 新規作成の一括承認の条件（従来どおり）。 */

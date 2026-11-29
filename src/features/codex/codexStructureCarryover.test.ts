@@ -152,7 +152,12 @@ describe("carryOverCodexJudgments", () => {
     ]);
     expect(result.proposals[1]!.displayTitle).toBe("renamed");
     expect(result.bindingChanged).toBe(true);
-    expect(result.notice).toEqual({ applied: 3, skipped: 0, truncated: false });
+    expect(result.notice).toEqual({
+      applied: 3,
+      skipped: 0,
+      failed: 0,
+      truncated: false,
+    });
   });
 
   it("counts a failed write or a refused alias as not carried and goes on", async () => {
@@ -176,7 +181,12 @@ describe("carryOverCodexJudgments", () => {
     );
 
     expect(mocks.reviseAndDecide).not.toHaveBeenCalled();
-    expect(result.notice).toEqual({ applied: 1, skipped: 4, truncated: false });
+    expect(result.notice).toEqual({
+      applied: 1,
+      skipped: 2,
+      failed: 2,
+      truncated: false,
+    });
     expect([...result.carriedProposalIds]).toEqual(["ok"]);
     expect(result.proposals[0]).toEqual(review("fails"));
   });
@@ -189,6 +199,7 @@ describe("carryOverCodexJudgments", () => {
     expect((await run([review("a")])).notice).toEqual({
       applied: 0,
       skipped: 0,
+      failed: 0,
       truncated: true,
     });
   });
@@ -201,6 +212,7 @@ describe("carryOverCodexJudgments", () => {
     expect(result.notice).toEqual({
       applied: 0,
       skipped: 0,
+      failed: 0,
       truncated: false,
       unavailable: true,
     });

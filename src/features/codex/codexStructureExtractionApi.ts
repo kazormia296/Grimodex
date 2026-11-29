@@ -130,6 +130,7 @@ import {
   type CodexStructureCatalogSnapshot,
   type CodexStructureExtractionCoverage,
   type CodexStructureExtractionReviewProjection,
+  type CodexStructureCarryoverNotice,
   type CodexStructureFoldedDismissedSurface,
   type CodexStructureSkippedRelationalTerm,
   type StartCodexStructureExtractionRequest,
@@ -275,6 +276,8 @@ interface CodexStructureReviewArtifactPayload {
    */
   readonly baseDetailProposals?: readonly CodexBaseDetailReviewProposal[];
   readonly phaseProposals?: readonly CodexPhaseReviewProposal[];
+  /** 前の解析の判断の引き継ぎの件数と印（本文や名前は入れない）。 */
+  readonly carryover?: CodexStructureCarryoverNotice;
 }
 
 export interface CodexStructureExtractionHeuristicSeed {
@@ -2713,6 +2716,8 @@ export async function startCodexStructureExtraction(
           relationLabelsByProposalId,
           baseDetailProposals: finalBaseDetailProposals,
           phaseProposals: finalPhaseProposals,
+          // 引き継ぎが関わらなかった解析では、保存する形を変えない。
+          ...(carryoverNotice ? { carryover: carryoverNotice } : {}),
         } as unknown as Record<string, unknown>,
       );
 
@@ -3183,6 +3188,30 @@ function assertReviewEvidenceComplete(args: {
   void args;
 }
 
+function parseCarryoverNotice(
+  value: unknown,
+): CodexStructureCarryoverNotice | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  const count = (key: "applied" | "skipped" | "failed") => {
+    const found = record[key];
+    return typeof found === "number" && Number.isInteger(found) && found >= 0
+      ? found
+      : null;
+  };
+  const applied = count("applied");
+  const skipped = count("skipped");
+  const failed = count("failed");
+  if (applied === null || skipped === null || failed === null) return undefined;
+  return {
+    applied,
+    skipped,
+    failed,
+    truncated: record.truncated === true,
+    ...(record.unavailable === true ? { unavailable: true as const } : {}),
+  };
+}
+
 function parseEvidenceArtifact(
   raw: CodexStructureReviewArtifactPayload | null,
 ): {
@@ -3197,6 +3226,7 @@ function parseEvidenceArtifact(
   >;
   readonly baseDetailProposals: readonly CodexBaseDetailReviewProposal[];
   readonly phaseProposals: readonly CodexPhaseReviewProposal[];
+  readonly carryover?: CodexStructureCarryoverNotice;
 } {
   const evidenceByProposalId = new Map<
     string,
@@ -3247,6 +3277,7 @@ function parseEvidenceArtifact(
   return {
     proposalSetId:
       typeof raw.proposalSetId === "string" ? raw.proposalSetId : undefined,
+    carryover: parseCarryoverNotice(raw.carryover),
     evidenceByProposalId,
     relationLabelsByProposalId,
     baseDetailProposals: Array.isArray(raw.baseDetailProposals)
@@ -3885,6 +3916,7 @@ export async function getCodexStructureExtractionReview(
     phaseProposals,
   );
   const projection: CodexStructureExtractionReviewProjection = {
+    ...(artifact.carryover ? { carryover: artifact.carryover } : {}),
     runId,
     projectId: scope.projectId,
     workspacePath: scope.workspacePath ?? null,
