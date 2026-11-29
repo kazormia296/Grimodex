@@ -26,7 +26,8 @@ describe("MP-10 local measurement", () => {
       const source = readFileSync(path.join(repo, file), "utf8");
       expect(
         source.includes("mastra-memory-measurement") ||
-          source.includes("--local-keyring"),
+          source.includes("--local-keyring") ||
+          source.includes("--save-synthetic-comparison"),
         file,
       ).toBe(false);
     }
@@ -38,6 +39,7 @@ describe("MP-10 local measurement", () => {
         "--test",
         directory + "/campaign.test.mjs",
         directory + "/session.test.mjs",
+        directory + "/compare-local.test.mjs",
       ],
       {
         cwd: repo,

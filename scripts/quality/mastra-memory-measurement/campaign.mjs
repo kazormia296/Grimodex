@@ -26,12 +26,14 @@ function rows(db) {
   return db.prepare("SELECT * FROM samples ORDER BY slot").all();
 }
 
-export function previousStop(db, samples = rows(db)) {
+export function previousStop(db, model, samples = rows(db)) {
   if (samples.some((row) => row.status !== "ok")) return "unfinished-or-failed";
   if (samples.length === schedule.length) return "complete";
+  if (model && samples.some((row) => row.model !== model))
+    return "model-changed";
 }
 
-function reserve(db, model, maximum) {
+function reserve(db, model, maximum, capture) {
   if (!Number.isSafeInteger(maximum) || maximum <= 0)
     throw new Error("INVALID_MAXIMUM");
   db.exec("BEGIN IMMEDIATE");
@@ -39,19 +41,28 @@ function reserve(db, model, maximum) {
     const samples = rows(db);
     const slot = samples.length;
     const charged = samples.reduce((sum, row) => sum + row.charged, 0);
-    let stop = previousStop(db, samples);
-    if (!stop && samples.some((r) => r.model !== model)) stop = "model-changed";
+    let stop = previousStop(db, model, samples);
     if (!stop && maximum >= INPUT_BUDGET - charged) stop = "input-budget";
     if (stop) {
       db.exec("COMMIT");
       return { stop };
     }
     const role = schedule[slot];
+    const sample = {
+      slot,
+      role,
+      index: samples.filter((r) => r.role === role).length,
+    };
+    const planned = capture ? capture.prepare(sample, model) : sample;
+    if (planned.stop) {
+      db.exec("COMMIT");
+      return planned;
+    }
     db.prepare(
       "INSERT INTO samples(slot,role,model,status,charged) VALUES(?,?,?,'reserved',?)",
     ).run(slot, role, model, maximum);
     db.exec("COMMIT");
-    return { slot, role, index: samples.filter((r) => r.role === role).length };
+    return planned;
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;
@@ -113,17 +124,19 @@ export async function runCampaign({
   limits,
   generate,
   runSessionSample,
+  capture,
   now = () => performance.now(),
 }) {
   for (;;) {
-    const sample = reserve(db, limits.model, limits.maxInput);
+    const sample = reserve(db, limits.model, limits.maxInput, capture);
     if (sample.stop) return report(db, sample.stop);
     const start = now();
     let sent = false;
     let usage;
+    let facts;
     let providerMs = null;
     try {
-      const facts = await runSessionSample({
+      facts = await runSessionSample({
         ...sample,
         model: limits.model,
         maxTokens: limits.maxOutput,
@@ -176,7 +189,12 @@ export async function runCampaign({
         +facts.setting,
         sample.slot,
       );
-    } catch {
+    } catch (error) {
+      const inputMismatch =
+        !sent &&
+        sample.comparisonArm &&
+        error?.message === "COMPARISON_INPUT_MISMATCH";
+      if (inputMismatch) usage = { input: 0, output: 0, estimatedUsd: 0 };
       // An interrupted/ambiguous POST can have incurred the whole reservation.
       // Mark this sample terminal without issuing another provider request.
       db.prepare(
@@ -190,7 +208,18 @@ export async function runCampaign({
         Math.round(now() - start),
         sample.slot,
       );
-      return report(db, "sample-failed");
+      return report(
+        db,
+        inputMismatch ? "comparison-input-mismatch" : "sample-failed",
+      );
+    }
+    if (capture) {
+      try {
+        capture.record(facts);
+      } catch {
+        // The successful paid slot has already been settled. Never rerun it for a missing file.
+        return report(db, "output-save-failed");
+      }
     }
   }
 }
