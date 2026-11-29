@@ -26,6 +26,7 @@ mod lifecycle_failure_diagnostics;
 mod legacy_keyring;
 mod license_mode;
 mod main_grant;
+mod memory_task;
 mod narrative_maintenance;
 mod nir1_generation;
 mod nir1_generation_owner;
@@ -59,6 +60,7 @@ mod sqlite_compile_options_tests;
 mod typed_writers;
 mod workspace_lifecycle_view;
 use lifecycle_failure_diagnostics::{FailureClass, Producer};
+use memory_task::{run_memory_operation, run_memory_payload};
 use nir1_graph_commit_gate::FreshnessAdmission;
 
 use std::io::Write;
@@ -2914,32 +2916,6 @@ where
         .await
         .map_err(join_err_to_napi)?
         .map_err(app_err_to_napi)
-}
-
-async fn run_memory_operation<T, F>(state: Arc<AppState>, operation: F) -> Result<String>
-where
-    T: serde::Serialize + Send + 'static,
-    F: FnOnce(&Database) -> anyhow::Result<T> + Send + 'static,
-{
-    run_blocking(move || with_db_state(&state.ws, |db| Ok(serde_json::to_string(&operation(db)?)?)))
-        .await
-}
-
-async fn run_memory_payload<P, T, F>(
-    state: Arc<AppState>,
-    payload: serde_json::Value,
-    operation: F,
-) -> Result<String>
-where
-    P: serde::de::DeserializeOwned + Send + 'static,
-    T: serde::Serialize + Send + 'static,
-    F: FnOnce(&Database, P) -> anyhow::Result<T> + Send + 'static,
-{
-    run_blocking(move || {
-        let request = from_wire("payload", payload)?;
-        with_db_state(&state.ws, |db| Ok(serde_json::to_string(&operation(db, request)?)?))
-    })
-    .await
 }
 
 fn emit_workspace_lifecycle_view(state: &AppState, view: &WorkspaceLifecycleView) {
@@ -10969,189 +10945,230 @@ impl Backend {
     }
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi]
-    pub async fn memory_thread_read(&self, payload: serde_json::Value) -> Result<String> {
-        run_memory_payload(Arc::clone(&self.state), payload, memory::thread_read).await
-    }
-
-    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi]
-    pub async fn memory_thread_write(&self, payload: serde_json::Value) -> Result<String> {
-        run_memory_payload(Arc::clone(&self.state), payload, memory::thread_write).await
-    }
-
-    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi]
-    pub async fn memory_thread_delete(&self, payload: serde_json::Value) -> Result<String> {
-        run_memory_payload(Arc::clone(&self.state), payload, memory::thread_delete).await
-    }
-
-    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi]
-    pub async fn memory_message_read(&self, payload: serde_json::Value) -> Result<String> {
-        run_memory_payload(Arc::clone(&self.state), payload, memory::message_read).await
-    }
-
-    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi]
-    pub async fn memory_message_write(&self, payload: serde_json::Value) -> Result<String> {
-        run_memory_payload(Arc::clone(&self.state), payload, memory::message_write).await
-    }
-
-    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi]
-    pub async fn memory_message_delete(&self, payload: serde_json::Value) -> Result<String> {
-        run_memory_payload(Arc::clone(&self.state), payload, memory::message_delete).await
-    }
-
-    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi]
-    pub async fn memory_resource_read(&self, payload: serde_json::Value) -> Result<String> {
-        run_memory_payload(Arc::clone(&self.state), payload, memory::resource_read).await
-    }
-
-    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi]
-    pub async fn memory_resource_write(&self, payload: serde_json::Value) -> Result<String> {
-        run_memory_payload(Arc::clone(&self.state), payload, memory::resource_write).await
-    }
-
-    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi]
-    pub async fn memory_observational_memory_read(
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_thread_read(
         &self,
+        env: Env,
         payload: serde_json::Value,
-    ) -> Result<String> {
-        run_memory_payload(
-            Arc::clone(&self.state),
-            payload,
-            memory::observational_memory_read,
-        )
-        .await
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::thread_read)
     }
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi]
-    pub async fn memory_observational_memory_write(
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_thread_write(
         &self,
+        env: Env,
         payload: serde_json::Value,
-    ) -> Result<String> {
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::thread_write)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_thread_delete(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::thread_delete)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_message_read(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::message_read)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_message_write(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::message_write)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_message_delete(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::message_delete)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_resource_read(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::resource_read)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_resource_write(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::resource_write)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_observational_memory_read(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::observational_memory_read)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_observational_memory_write(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
         run_memory_payload(
-            Arc::clone(&self.state),
+            env,
+            &self.state,
             payload,
             memory::observational_memory_write,
         )
-        .await
     }
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi]
-    pub async fn memory_vector_create_index(
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_create_index(
         &self,
+        env: Env,
         index_name: String,
         dimension: u32,
-    ) -> Result<String> {
-        run_memory_operation(Arc::clone(&self.state), move |db| {
+    ) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, move |db| {
             memory::vector_create_index(db, &index_name, dimension as usize)
         })
-        .await
     }
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi]
-    pub async fn memory_vector_upsert(
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_upsert(
         &self,
+        env: Env,
         index_name: String,
         vectors: serde_json::Value,
-    ) -> Result<String> {
+    ) -> Result<napi::JsObject> {
         run_memory_payload(
-            Arc::clone(&self.state),
+            env,
+            &self.state,
             vectors,
             move |db, vectors: Vec<MemoryVectorInput>| {
                 memory::vector_upsert(db, &index_name, &vectors)
             },
         )
-        .await
     }
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi]
-    pub async fn memory_vector_query(
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_query(
         &self,
+        env: Env,
         index_name: String,
         query: Vec<f64>,
         top_k: u32,
-    ) -> Result<String> {
-        let query = query.into_iter().map(|value| value as f32).collect::<Vec<_>>();
-        run_memory_operation(Arc::clone(&self.state), move |db| {
+    ) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, move |db| {
+            let query = query
+                .into_iter()
+                .map(|value| value as f32)
+                .collect::<Vec<_>>();
             memory::vector_query(db, &index_name, &query, top_k as usize)
         })
-        .await
     }
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi]
-    pub async fn memory_vector_list_indexes(&self) -> Result<String> {
-        run_memory_operation(Arc::clone(&self.state), memory::vector_list_indexes).await
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_list_indexes(&self, env: Env) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, memory::vector_list_indexes)
     }
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi]
-    pub async fn memory_vector_describe_index(&self, index_name: String) -> Result<String> {
-        run_memory_operation(Arc::clone(&self.state), move |db| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_describe_index(
+        &self,
+        env: Env,
+        index_name: String,
+    ) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, move |db| {
             memory::vector_describe_index(db, &index_name)
         })
-        .await
     }
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi]
-    pub async fn memory_vector_delete_index(&self, index_name: String) -> Result<String> {
-        run_memory_operation(Arc::clone(&self.state), move |db| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_delete_index(
+        &self,
+        env: Env,
+        index_name: String,
+    ) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, move |db| {
             memory::vector_delete_index(db, &index_name)
         })
-        .await
     }
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi]
-    pub async fn memory_vector_update(
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_update(
         &self,
+        env: Env,
         index_name: String,
         id: String,
         vector: Option<Vec<f64>>,
         metadata: Option<serde_json::Value>,
-    ) -> Result<String> {
-        let vector: Option<Vec<f32>> =
-            vector.map(|values| values.into_iter().map(|value| value as f32).collect());
-        run_memory_operation(Arc::clone(&self.state), move |db| {
+    ) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, move |db| {
+            let vector: Option<Vec<f32>> =
+                vector.map(|values| values.into_iter().map(|value| value as f32).collect());
             memory::vector_update(db, &index_name, &id, vector.as_deref(), metadata.as_ref())
         })
-        .await
     }
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi]
-    pub async fn memory_vector_delete(&self, index_name: String, id: String) -> Result<String> {
-        run_memory_operation(Arc::clone(&self.state), move |db| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_delete(
+        &self,
+        env: Env,
+        index_name: String,
+        id: String,
+    ) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, move |db| {
             memory::vector_delete(db, &index_name, &id)
         })
-        .await
     }
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi]
-    pub async fn memory_vector_delete_many(
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_delete_many(
         &self,
+        env: Env,
         index_name: String,
         request: serde_json::Value,
-    ) -> Result<String> {
-        run_memory_payload(
-            Arc::clone(&self.state),
-            request,
-            move |db, request| memory::vector_delete_many_request(db, &index_name, request),
-        )
-        .await
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, request, move |db, request| {
+            memory::vector_delete_many_request(db, &index_name, request)
+        })
     }
 
     /// DA-2b CW (DR-DA2-50): delete messages of one chat session. Typed
