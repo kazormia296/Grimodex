@@ -296,6 +296,39 @@ afterEach(async () => {
 const startDoc = { type: "doc", content: [paragraph("start")] };
 
 describe("分割表示の反対側の本文を受けた画面の元に戻す（実 Chromium）", () => {
+  it("記録が空の画面でも、Mod-z と redo のキーは browser の元に戻すへ渡さない", async () => {
+    const { left, right } = await openSplit(startDoc);
+    await type(left, "LL");
+    await waitSaved("startLL");
+    await settle();
+    expect(undoDepth(right.state)).toBe(0);
+    expect(redoDepth(right.state)).toBe(0);
+
+    const prevented: boolean[] = [];
+    // editor の keymap より後（window の bubble）で、受け止められたかを見る。
+    const record = (event: KeyboardEvent) => {
+      if (event.key.toLowerCase() === "z" || event.key.toLowerCase() === "y") {
+        prevented.push(event.defaultPrevented);
+      }
+    };
+    window.addEventListener("keydown", record);
+    try {
+      await pressUndo(right);
+      await pressRedo(right);
+      await focus(right);
+      await userEvent.keyboard("{Control>}y{/Control}");
+      await frames();
+    } finally {
+      window.removeEventListener("keydown", record);
+    }
+    await settle();
+
+    expect(prevented).toEqual([true, true, true]);
+    expect(dbText()).toBe("startLL");
+    expect(text(left)).toBe("startLL");
+    expect(text(right)).toBe("startLL");
+  }, 40_000);
+
   it("左で打って保存した後、触っていない右の Mod-z は何も変えない", async () => {
     const { left, right } = await openSplit(startDoc);
     await type(left, "LL");
