@@ -107,6 +107,14 @@ export function CodexEntityProposalCard({
                 : t("codex.structureReview.staleBind")}
             </span>
           )}
+          {proposal.carriedOver && (
+            <span
+              className="block text-[10px] text-muted-foreground"
+              data-testid="codex-entity-carryover-note"
+            >
+              {t("codex.structureReview.carryover.mark")}
+            </span>
+          )}
           {safeHint && (
             <span className="block text-[10px] text-emerald-700 dark:text-emerald-400">
               {proposal.proposal.payload.binding.kind === "bind-existing"

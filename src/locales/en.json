@@ -2388,6 +2388,13 @@
       "staleBindTargetMissing": "The bound entry was not found. This binding cannot be applied; reject it",
       "errorSave": "Could not save the approval",
       "sourceStale": "Could not save because the manuscript or Codex changed after the analysis. Run Analyze again.",
+      "carryover": {
+        "mark": "Carried over from the previous analysis",
+        "applied": "Carried over {{count}} judgment(s) from the previous analysis.",
+        "skipped": "{{count}} judgment(s) were not carried over because there is no matching proposal or its content changed.",
+        "truncated": "Some judgments from older analyses were not carried over.",
+        "unavailable": "Could not carry over judgments from the previous analysis."
+      },
       "applyExcluded": "{{count}} binding(s) ({{names}}) were not applied because the bound entry changed after approval. They were set back to deferred; reopen the structure extraction to approve them again against the current version",
       "boundList": {
         "title": "Bindings approved in bulk ({{count}})",
