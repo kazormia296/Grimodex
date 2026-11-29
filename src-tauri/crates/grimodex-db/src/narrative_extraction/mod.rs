@@ -37,6 +37,7 @@ mod foreshadow_undo;
 mod inbox_read_model;
 mod incremental_freshness;
 mod identity_correction_apply;
+mod identity_correction_reapply;
 mod legacy_backfill;
 pub mod maintenance_contracts;
 mod maintenance_lifecycle;
@@ -556,6 +557,10 @@ pub use identity_correction_apply::{
     identity_correction_extraction_apply,
     identity_correction_extraction_apply_with_control,
     IdentityCorrectionExtractionApplyPayload,
+};
+pub use identity_correction_reapply::{
+    identity_correction_rule_reapply, identity_correction_rule_reapply_with_control,
+    IdentityCorrectionRuleReapplyCounts, IdentityCorrectionRuleReapplyPayload,
 };
 pub use repository::ensure_test_schema;
 pub use scope_authority_runtime::{
