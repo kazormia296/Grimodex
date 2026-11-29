@@ -713,7 +713,7 @@ fn thread_row(conn: &Connection, thread_id: &str) -> Result<Option<Value>> {
 }
 
 pub fn thread_read(db: &Database, request: ThreadReadCommand) -> Result<Value> {
-    db.with_conn(|conn| match request {
+    db.with_read_transaction(|conn| match request {
         ThreadReadCommand::Get {
             thread_id,
             resource_id,
@@ -1268,7 +1268,7 @@ fn sort_messages(messages: &mut [Value], direction: SortDirection) {
 }
 
 pub fn message_read(db: &Database, request: MessageReadCommand) -> Result<Value> {
-    db.with_conn(|conn| {
+    db.with_read_transaction(|conn| {
         let (mut messages, page, limit, direction) = match request {
             MessageReadCommand::List {
                 thread_id,
@@ -1897,6 +1897,104 @@ mod tests {
     use super::*;
     use rusqlite::Connection;
     use std::path::Path;
+
+    // Commit through a separate WAL connection between ID selection and record
+    // materialization. The authorizer is called before preparing the latter SELECT.
+    fn update_at_record_read(
+        reader: &Database,
+        path: &Path,
+        table: &'static str,
+        column: &'static str,
+        update: &'static str,
+    ) -> Result<std::sync::mpsc::Receiver<rusqlite::Result<usize>>> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let writer = Connection::open(path)?;
+        let (send, done) = std::sync::mpsc::channel();
+        let mut pending = Some((writer, send));
+        reader.with_conn_mut(|conn| {
+            conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                if matches!(ctx.action, AuthAction::Read { table_name, column_name }
+                    if table_name == table && column_name == column)
+                {
+                    if let Some((writer, send)) = pending.take() {
+                        let _ = send.send(writer.execute(update, []));
+                    }
+                }
+                Authorization::Allow
+            }))?;
+            Ok(())
+        })?;
+        Ok(done)
+    }
+
+    #[test]
+    fn scoped_reads_keep_the_same_snapshot_through_ordering_and_pagination() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("mastra-read-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::new(&path)?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects(id,title) VALUES ('p','Project');
+                 INSERT INTO mastra_resources(id,project_id) VALUES ('r','p');
+                 INSERT INTO chat_sessions(id,project_id,title) VALUES ('s','p','Original');
+                 INSERT INTO chat_messages(id,session_id,role,content,created_at) VALUES
+                    ('a','s','assistant','first','2026-11-01T00:00:00Z'),
+                    ('b','s','assistant','second','2026-11-02T00:00:00Z');",
+            )?;
+            Ok(())
+        })?;
+
+        let threads = || {
+            thread_read(
+                &db,
+                serde_json::from_value(json!({
+                    "operation":"list", "resourceId":"r", "perPage":1,
+                }))?,
+            )
+        };
+        let done = update_at_record_read(
+            &db,
+            &path,
+            "chat_sessions",
+            "title",
+            "UPDATE chat_sessions SET title='Revised' WHERE id='s'",
+        )?;
+        let page = threads()?;
+        assert_eq!(done.try_recv()??, 1);
+        assert_eq!(page["threads"][0]["title"], "Original");
+        assert_eq!(threads()?["threads"][0]["title"], "Revised");
+
+        let messages = || {
+            message_read(
+                &db,
+                serde_json::from_value(json!({
+                    "operation":"list", "threadId":"s", "resourceId":"r", "page":1, "perPage":1,
+                    "orderBy":{"field":"createdAt","direction":"asc"},
+                }))?,
+            )
+        };
+        let done = update_at_record_read(
+            &db,
+            &path,
+            "chat_messages",
+            "content",
+            "UPDATE chat_messages SET content='revised second' WHERE id='b'",
+        )?;
+        let page = messages()?;
+        assert_eq!(done.try_recv()??, 1);
+        assert_eq!(page["messages"][0]["id"], "b");
+        assert_eq!(page["messages"][0]["content"]["content"], "second");
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["page"], 1);
+        assert_eq!(page["hasMore"], false);
+        assert_eq!(
+            messages()?["messages"][0]["content"]["content"],
+            "revised second"
+        );
+        drop(db);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 
     const CREATED: &str = "2026-11-01T00:00:00.000Z";
 
