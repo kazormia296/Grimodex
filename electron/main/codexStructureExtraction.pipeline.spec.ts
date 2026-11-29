@@ -835,9 +835,9 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
         proposal.proposal.payload.binding.kind === "create-new" &&
         proposal.evidence.some((row) => row.method === "exact" && !row.blocked),
     )!;
-    const existingEntry = live.catalog.entities.find(
-      (entry) => entry.name.trim().length > 0,
-    )!;
+    const existingEntry = (
+      live.catalog.entities as { name: string; sourceKey: string }[]
+    ).find((entry) => entry.name.trim().length > 0)!;
     expect(target).toBeTruthy();
     expect(existingEntry).toBeTruthy();
     const originalBinding = target.proposal.payload.binding;
