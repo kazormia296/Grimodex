@@ -161,7 +161,7 @@
 | 3   | loop の骨格（tool 0・memory 0）、gate L、lifecycle、audit owner、typed IPC    | renderer、IPC、main   | L 閉 | revert                  |
 | 4   | tool 基盤、loop 規則の同値移植、read tool の main 化                          | main、（N-API）       | L 閉 | revert                  |
 | 5   | main→renderer の RPC と UI tool（7 本。help 2 本を含む）— 完了（#1157・#1160・#1161・#1164・#1168） | renderer、IPC、main   | L 閉 | revert                  |
-| 6   | write tool、capability、write 後処理 — 実装中（PR①〜③：#1170・#1189・#1190。残り 2 tool と renderer の完了処理） | main、renderer        | L 閉 | revert                  |
+| 6   | write 15 本の binding と完了通知の受け手は実装済み（#1170・#1189・#1190・#1199・#1237）。AWA/1 と A2 の製品経路での照合は残る | main、renderer        | L 閉 | revert                  |
 | 7   | **schema の migration**、Rust の memory 書込み、N-API `memory_*`、D2a 台帳 — 完了（schema 47、#1173・#1175・#1178） | Rust、N-API、main     | M 閉 | **schema は戻らない**   |
 | 8   | TS の storage／vector adapter、`MemoryRuntimeOwner`、実 Mastra の呼び順の観測 — 完了（#1184・#1194） | main                  | M 閉 | revert（schema は残る） |
 | 9   | 履歴の持ち主と保存の main への移動 — 着手（判断 #1182、実装中）              | renderer、main        | M 閉 | revert                  |
@@ -173,7 +173,7 @@
 | 14  | legacy 経路の撤去                                                             | -                     | -    | この計画の外            |
 
 依存の骨格：1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10 → 11 → 12 → 13。
-状態・順序の更新（master、2026-11-27）：2026-11-26 の決定で MP-7〜MP-10 は MP-5 と並行し、U-10・U-11・U-12 は回答済み。目的欄は取り下げ済み（MP-9 範囲参照）。Gate A（A1・A2）は Mastra lane が MP-6 の後に持ち、A3 は別 lane（2026-11-27 決定）。MP-5 は #1157・#1160・#1161・#1164・#1168 で完了。MP-6 は PR①〜③（#1170・#1189・#1190）まで実装中で、`propose_scene_body`・`apply_ai_tree_plan` と renderer の完了処理が残る。4c-2 は #1185 で準備、PR①は実装中。
+状態・順序の更新（2026-11-29）：MP-7〜MP-10 は MP-5 と並行し、U-10・U-11・U-12 は回答済み。目的欄は取り下げ済み（MP-9 範囲参照）。Gate A（A1・A2）は Mastra lane が MP-6 の後に持ち、A3 は別 lane。MP-6 の `propose_scene_body`・`apply_ai_tree_plan` は #1199、完了通知を受けて画面のデータを更新する処理は #1237 で入った。4c-2 は #1221 で renderer の engine 分岐、#1237 で停止の配線が入り、③の途中本文の逐次表示は保留中。
 
 ただし 13a（旗 L）は、MP-6 の後に前倒しできる（schema の変更を伴わない）。2026-11-28 の条件（MP-13 の節、問 42）を満たした後に限る。
 
@@ -596,7 +596,11 @@ A3 は同じ Run の再開判断と未解決の Interaction を持ち、MP-9 は
 
 実 SDK と合成 provider で、tool が 1 回終わった段から新しい Agent に入り直した。1 段で停止した場合と、SDK の `onStepFinish` で履歴を受け取って次の送信前に `AbortSignal` で中断した場合を試した。どちらも main の adapter に観測済みの tool 引数を渡すと、呼び出しと結果の対が保たれ、監査用 `executionId` を除く次の要求の JSON が中断なしの回とバイト単位で一致した。完了済みの tool の再実行は両方で 0 回だった。[再入の比較試験](../../electron/main/mastra/agentLoopCharacterization.test.ts)
 
-製品の DB から元の順序を含む履歴と計数を復元する処理は未実装。次の要求を送信した後の中断、書き込みが確定する前後でのアプリ再起動、承認の出し直し、実 provider は別に検証する。
+次の要求を送信した後、合成 provider の応答待ちで中断する場合も照合した。中断した送信には失敗の終端が 1 件残り、再入後の要求と成功時の監査は試行ごとの ID を除いて連続実行と一致した。完了済み tool の再実行は 0 回だった。実 provider が中断直前の要求を処理したかは未測定。[送信中の中断試験](../../electron/main/mastra/agentLoopCharacterization.test.ts)
+
+`delete_event` では、書き込み前・子の変更で書き込みが拒否された後・確定後の 3 通りで Native を閉じ、別プロセスで同じ workspace を開いた。応答を引き継がずに台帳から request ID を求めると、削除の記録は順に 0 件・0 件・1 件で、確定側の変更記録は元の provenance と一致した。この照合は結合試験が DB を読んだ結果で、製品の再開処理から writer を呼んだ結果ではない。[Native 再起動の試験](../../electron/main/agentRunRecorder.pipeline.spec.ts)
+
+製品の DB から元の順序を含む履歴と計数を復元して同じ Run に入る処理、承認待ちの出し直し、実 provider での照合は未完了。
 
 ### MP-14 legacy 経路の撤去
 
@@ -768,7 +772,7 @@ X1〜X23 の「未確認」のセルは、R-8（通信）、R-13〜R-17、R-35�
 | ID   | 内容                                                                                                                     | 区分         | 出典                          | 割当て                  |
 | ---- | ------------------------------------------------------------------------------------------------------------------------ | ------------ | ----------------------------- | ----------------------- |
 | R-1  | packaged の build（asar、署名、公証、`import.meta`）                                                                     | 未確認       | S2 未確認 1                   | MP-1、MP-3、MP-13       |
-| R-2  | 実 Mastra の呼び順（保存回数、行分割、`signal`、stream、`messageHistory.maxTokens`）                                     | [tool 1 往復の保存回数・行分割を確認](mastra-mp9-decisions.md#2-確かめた事実) | S-M3、S-M10 | MP-8、MP-9 |
+| R-2  | 実 Mastra の呼び順（保存回数、行分割、`signal`、stream、`messageHistory.maxTokens`）                                     | [generate 1・2 往復と stream 2 往復で、終端時 1 回・2 行の保存を確認](mastra-mp9-decisions.md#2-確かめた事実) | S-M3、S-M10 | MP-8、MP-9 |
 | R-3  | clock の増加が Graph／IR の失効に与える影響                                                                              | 未確認       | S-M14                         | MP-7、MP-8、MP-9        |
 | R-4  | 並行性（別接続、WAL、busy、背景と前景の重なり）                                                                          | 未確認       | S-M14                         | MP-8、MP-11             |
 | R-5  | `agentAuthorityCapabilities` が adapter で落ちる                                                                         | 事実（読解） | S6                            | MP-2、MP-6              |
@@ -780,7 +784,7 @@ X1〜X23 の「未確認」のセルは、R-8（通信）、R-13〜R-17、R-35�
 | R-11 | ee：stub が `undefined` を返す名前を、非 ee 側が呼ぶ箇所（版ごとに変わりうる）                                           | 未確認       | S2 訂正 11                    | MP-1、第 11 節          |
 | R-12 | `server.fga` を使う構成では stub が合わない                                                                              | 事実         | S2                            | 使わない（第 11 節）    |
 | R-13 | tool 本文が題名と同 turn の observer に入る                                                                              | 未確認       | S-M7                          | MP-10                   |
-| R-14 | `agentManaged:false`、PDF の `observeAttachments:false`                                                                  | 未実行       | X5、P6                        | MP-10                   |
+| R-14 | `agentManaged:false`、PDF の `observeAttachments:false`                                                                  | [実 SDK で WM 更新 tool の除外と、観測入力から PDF・画像本体の除外を確認](../../electron/main/mastra/memoryProcessors.test.ts)。添付の種類・任意のファイル名はテキストに残る | X5、P6 | MP-10 |
 | R-15 | vector の `message_id` の食い違い（削除の保証）                                                                          | 原因は未確定 | S-M9 追補、S-M12              | MP-8、U-13              |
 | R-16 | OM の部分削除の方式、WM の扱い                                                                                           | 未設計       | P4、X10                       | MP-11、U-13             |
 | R-17 | 題名・embedder の計数、背景 reflector の abort、`settled()` の timeout、flag の stale 判定                               | 未確認       | S-M5、S-M6、脅威モデル第 4 節 | MP-11                   |
@@ -792,7 +796,7 @@ X1〜X23 の「未確認」のセルは、R-8（通信）、R-13〜R-17、R-35�
 | R-23 | NIR-1 の capture の作成順                                                                                                | 未試験       | S-M14                         | MP-9                    |
 | R-24 | 並行 lane（chat IR S1、model-caps）が agent 経路を触っている                                                             | 事実         | 第 2 節                       | MP-3〜MP-6 の順序       |
 | R-25 | `chat_agent_ir_select` の脅威モデルが renderer の loop 前提                                                              | 事実         | survey §4                     | 延期（IR を開ける lane。MP-4 は静的試験で閉を固定。2026-11-21 決定） |
-| R-26 | embedding の言語ごとの model と次元、model 未 download                                                                   | 未確認       | S-M9                          | MP-10                   |
+| R-26 | embedding の言語ごとの model と次元、model 未 download                                                                   | 同梱モデルで日本語 256 次元・英語 384 次元を実測。未 download 時の製品経路は未確認 | S-M9 | MP-10 |
 | R-27 | 同梱の observer／reflector／題名の prompt の質（日本語の小説）                                                           | 未確認       | -                             | MP-10（U-15）           |
 | R-28 | 旗 off で env の固定が子 process に及ぶ                                                                                  | 事実         | 第 4.3 節                     | MP-1（U-5）             |
 | R-29 | 旗を再び on にするときの OM の seed                                                                                      | 事実         | S-M5、X9                      | MP-9、第 10.2 節        |

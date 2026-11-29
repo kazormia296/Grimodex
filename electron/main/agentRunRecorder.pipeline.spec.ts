@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -76,9 +78,11 @@ afterEach(async () => {
 const fixtureDigest = "a".repeat(64);
 
 async function openFixture({
+  route = "legacy",
   readPersistence = false,
   toolInputDigest = () => fixtureDigest,
 }: {
+  route?: TurnFixture["route"];
   readPersistence?: boolean;
   toolInputDigest?: typeof agentToolInputDigest;
 } = {}) {
@@ -99,7 +103,7 @@ async function openFixture({
     projectId,
     chatSessionId: "chat",
     operationId: "turn",
-    route: "legacy",
+    route,
     userMessageId: "user-message",
     assistantMessageId: "assistant-message",
     providerId: "fixture-provider",
@@ -155,6 +159,7 @@ async function openFixture({
     JSON.parse(await native.agentRunGetStatus({ runId }));
   return {
     native,
+    appData,
     openResult,
     workspacePath,
     recorder,
@@ -258,6 +263,89 @@ async function readLedger(native: NativeBackendInstance, runId: string) {
     ),
   ) as { rows: { tool_call_ledger: string }[] };
   return JSON.parse(rows[0].tool_call_ledger) as AgentRunLedgerEntry[];
+}
+
+async function checkReopenedDeletion(
+  { native, appData, workspacePath, turn, runId }: Fixture,
+  eventId: string,
+  committed: boolean,
+) {
+  expect(JSON.parse(await native.shutdownWorkspaceLifecycle()).status).toBe(
+    "closed",
+  );
+  backend = undefined;
+  // execFile resolves only after the reopened Native backend closes, the
+  // child exits successfully and its output streams have ended.
+  const probe = path.resolve(
+    __dirname,
+    "../test-fixtures/inspect-reopened-event-deletion.cjs",
+  );
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    [probe, ADDON, appData, workspacePath, turn.chatSessionId, eventId],
+    { timeout: 30_000, killSignal: "SIGKILL" },
+  );
+  const {
+    run: unfinished,
+    ledger,
+    receipts,
+    counts,
+  } = JSON.parse(stdout) as {
+    run: { runId: string; projectId: string; resumable: boolean };
+    ledger: AgentRunLedgerEntry[];
+    receipts: {
+      requestId: string;
+      receipt: string;
+      changePayload: string | null;
+    }[];
+    counts: { remaining: number; deletions: number };
+  };
+  expect(unfinished).toMatchObject({
+    runId,
+    projectId: turn.projectId,
+    resumable: false,
+  });
+  expect(ledger).toHaveLength(1);
+  const [call] = ledger;
+  if (!call) throw new Error("missing tool call after reopening");
+  expect(call).toMatchObject({
+    name: "delete_event",
+    canonicalArgs: { eventId },
+    executionState: "pending",
+    mainOwnedProvenanceId: expect.stringMatching(/\S/),
+  });
+  // Rebuild the request ID from the reopened ledger. The one-shot grant,
+  // writer response and payload from the old Backend are not recovery inputs.
+  const requestId = agentAuthorityRequestId(
+    call.name,
+    unfinished.projectId,
+    call.toolCallId,
+  );
+  const matching = receipts.filter((row) => row.requestId === requestId);
+  if (committed) {
+    expect(matching).toHaveLength(1);
+    const proof = matching[0]!;
+    expect(JSON.parse(proof.receipt)).toMatchObject({
+      entityId: eventId,
+      undoJournalId: requestId,
+    });
+    expect(JSON.parse(proof.changePayload ?? "null")).toMatchObject({
+      authorityEvidence: {
+        validated: true,
+        provenance: {
+          requestId,
+          mainOwnedProvenanceId: call.mainOwnedProvenanceId,
+          toolCallId: call.toolCallId,
+          executionId: call.executionId,
+        },
+      },
+    });
+  } else {
+    expect(matching).toEqual([]);
+  }
+  expect(counts).toEqual(
+    committed ? { remaining: 0, deletions: 1 } : { remaining: 1, deletions: 0 },
+  );
 }
 
 async function saveTurnMessages(
@@ -372,8 +460,25 @@ describe("AgentRun recorder against the real Native addon", () => {
       outcome: "preserves the event when a child changes",
     },
     { changeRelation: false, outcome: "deletes once and replays the receipt" },
-  ])("approved delete_event $outcome", async ({ changeRelation }) => {
+    {
+      interruptAt: "before",
+      outcome:
+        "leaves the event intact when the workspace closes before dispatch",
+    },
+    {
+      interruptAt: "rollback",
+      changeRelation: true,
+      outcome: "keeps a rolled-back deletion unapplied after reopening",
+    },
+    {
+      interruptAt: "after",
+      outcome:
+        "retains proof of a committed deletion when the writer result is lost",
+    },
+  ])("approved delete_event $outcome", async (testCase) => {
+    const { changeRelation, interruptAt } = testCase;
     const fixture = await openFixture({
+      route: interruptAt ? "mastra" : "legacy",
       toolInputDigest: agentToolInputDigest,
     });
     const { native, recorder, turn, openResult, workspacePath } = fixture;
@@ -544,15 +649,21 @@ describe("AgentRun recorder against the real Native addon", () => {
         mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
         agentAuthorityCapability: grant.capability,
       };
-      const bound = consumeAndBindAgentAuthorityCapability(
+      const bound = await consumeAndBindAgentAuthorityCapability(
         command,
         payload,
         senderId,
+        native,
       );
       expect(bound?.expected).toEqual(children);
       expect(bound?.baseVersion).toBe(1);
       expect(
-        consumeAndBindAgentAuthorityCapability(command, payload, senderId),
+        await consumeAndBindAgentAuthorityCapability(
+          command,
+          payload,
+          senderId,
+          native,
+        ),
       ).toBeNull();
       if (!bound) throw new Error("expected a Main-bound deletion");
       const write = (args: typeof bound) =>
@@ -561,6 +672,18 @@ describe("AgentRun recorder against the real Native addon", () => {
           { payload: args },
           { backend: native, shell: {} },
         );
+      if (interruptAt) {
+        // After a commit the writer reply is deliberately discarded. No
+        // tool result reaches the recorder before the old workspace closes.
+        if (interruptAt === "after") await write(bound);
+        if (interruptAt === "rollback") {
+          await expect(write(bound)).rejects.toThrow(
+            /version conflict: relations/,
+          );
+        }
+        await checkReopenedDeletion(fixture, eventId, interruptAt === "after");
+        return;
+      }
       const state = async () =>
         JSON.parse(
           await native.dbExecute(
