@@ -4,6 +4,7 @@ import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
+import { ForeshadowSetupMark } from "@/features/foreshadow/marks/ForeshadowSetupMark";
 import {
   hasPendingOrFailedAutoSaveForDocument,
   useAutoSave,
@@ -56,7 +57,7 @@ const cleanup: Array<() => void> = [];
 
 function openPane(save = vi.fn(async () => {})) {
   const editor = new Editor({
-    extensions: [StarterKit],
+    extensions: [StarterKit, ForeshadowSetupMark],
     content: "<p>本文</p>",
   });
   const unregister = registerEditorDocument(
@@ -72,6 +73,10 @@ function openPane(save = vi.fn(async () => {})) {
     editor.destroy();
   });
   return { editor, save };
+}
+
+function setupMark(text: string, version: number, setupId = "setup-1") {
+  return `<span data-foreshadow-setup data-fs-id="f-1" data-fs-setup-id="${setupId}" data-fs-base-version="${version}">${text}</span>`;
 }
 
 beforeEach(() => {
@@ -135,6 +140,53 @@ describe("split inline-AI start", () => {
     expect(useInlineAiStore.getState().status).toBe("generating");
     expect(save).not.toHaveBeenCalled();
     await generation;
+  });
+
+  it("generates and retries across foreshadow version refreshes", async () => {
+    const { editor } = openPane();
+    editor.commands.setContent(`<p>${setupMark("本文", 0)}</p>`);
+    let version = 0;
+    const refreshVersion = () => {
+      const { tr, schema } = editor.state;
+      const mark = schema.marks.foreshadowSetup.create({
+        setupId: "setup-1",
+        foreshadowId: "f-1",
+        baseVersion: ++version,
+      });
+      editor.view.dispatch(tr.addMark(1, 3, mark));
+    };
+    const { save } = openPane(vi.fn(async () => refreshVersion()));
+    const hook = renderHook(() => useInlineAiDiff(editor, 0, undefined, key));
+    cleanup.push(hook.unmount);
+    await act(async () => {
+      await hook.result.current.generate(
+        {
+          id: "continue",
+          label: "Continue",
+          description: "",
+          mode: "insert",
+          needsSelection: false,
+        },
+        {
+          projectTitle: "Project",
+          sceneTitle: "Scene",
+          sceneText: "本文",
+          codexSummaries: "",
+        },
+      );
+    });
+    expect(useInlineAiStore.getState().status).toBe("diffShown");
+    const firstSession = useInlineAiStore.getState().sessionId;
+
+    await act(async () => {
+      await hook.result.current.retry();
+      refreshVersion();
+    });
+    await waitFor(() => {
+      expect(save).toHaveBeenCalledTimes(2);
+      expect(useInlineAiStore.getState().status).toBe("diffShown");
+      expect(useInlineAiStore.getState().sessionId).not.toBe(firstSession);
+    });
   });
 
   it("waits for peer composition and both saves before starting", async () => {
@@ -233,6 +285,47 @@ describe("split inline-AI start", () => {
     expect(editor.getText()).toBe("本文");
     expect(toast.error).toHaveBeenCalledOnce();
   });
+
+  it.each([
+    ["only foreshadow versions change", setupMark("本文", 2), true],
+    ["one character changes", setupMark("本字", 2), false],
+    ["another mark changes", `<strong>${setupMark("本文", 2)}</strong>`, false],
+    ["a foreshadow range changes", `本${setupMark("文", 2)}`, false],
+    ["a foreshadow mark is removed", "本文", false],
+    [
+      "another foreshadow attribute changes",
+      setupMark("本文", 2, "other"),
+      false,
+    ],
+  ] as const)(
+    "checks staged replacements after saving when %s",
+    async (_change, saved, starts) => {
+      const { editor } = openPane();
+      editor.commands.setContent(
+        `<p>${setupMark("本", 0)}${setupMark("文", 1)}</p>`,
+      );
+      const { save } = openPane(
+        vi.fn(async () => {
+          editor.commands.setContent(`<p>${saved}</p>`);
+        }),
+      );
+      const hook = renderHook(() => useInlineAiDiff(editor, 0, undefined, key));
+      cleanup.push(hook.unmount);
+      await act(async () => {
+        await expect(
+          hook.result.current.showProvidedText("置換", {
+            mode: "replace",
+            originalRange: { from: 1, to: 3 },
+            stagingId: "proposal",
+          }),
+        ).resolves.toBe(starts);
+      });
+      expect(save).toHaveBeenCalledOnce();
+      expect(useInlineAiStore.getState().status).toBe(
+        starts ? "diffShown" : "idle",
+      );
+    },
+  );
 
   it.each([
     [
