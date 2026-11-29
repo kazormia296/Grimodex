@@ -9,9 +9,9 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::chat_typed_writes::{self, DeleteMessagesByIdsRequest, DeleteSessionRequest};
+use crate::mastra_tool_result::digest_value;
 use crate::Database;
 
 const NIR1_LOCAL_PREFIX: &str = "nir1-local-";
@@ -946,11 +946,6 @@ fn text_content(content: &Value) -> String {
         })
 }
 
-fn digest_value(value: &Value) -> String {
-    let bytes = serde_json::to_vec(value).unwrap_or_default();
-    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
-}
-
 fn redact_tool_result(value: &mut Value, in_tool_result: bool) {
     match value {
         Value::Array(items) => {
@@ -1001,6 +996,18 @@ fn sanitized_content(mut content: Value) -> Result<Value> {
                 Some("image" | "file")
             )
         });
+        for part in parts {
+            if part["type"] == "tool-invocation"
+                && part["toolInvocation"]["state"] == "output-error"
+            {
+                if let Some(error) = part["toolInvocation"]
+                    .get_mut("errorText")
+                    .filter(|v| v.is_string())
+                {
+                    *error = Value::String(digest_value(error));
+                }
+            }
+        }
     }
     redact_tool_result(&mut content, false);
     Ok(content)
@@ -1087,6 +1094,16 @@ fn write_message(conn: &Connection, message: MemoryMessageInput) -> Result<Optio
         if session_id != &message.thread_id || role != &message.role {
             return refuse(MemoryRefusal::ScopeMismatch);
         }
+    }
+    let conflicts_with_step: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mastra_message_parts
+            WHERE sdk_message_id=?1 AND run_id IS NOT NULL
+              AND (chat_session_id<>?2 OR ?3<>'assistant'))",
+        params![message.id, message.thread_id, message.role],
+        |r| r.get(0),
+    )?;
+    if conflicts_with_step {
+        return refuse(MemoryRefusal::ScopeMismatch);
     }
     let captured = captured_message(conn, &message.id)?;
     if !captured {

@@ -136,6 +136,7 @@ export class NativeMemoryStorage extends MemoryStorage {
   constructor(
     private readonly backend: NapiMemoryBackendLike,
     private readonly projectId: string,
+    private readonly assertMessagesCanBeSaved?: () => void,
   ) {
     super();
   }
@@ -249,6 +250,7 @@ export class NativeMemoryStorage extends MemoryStorage {
   }
 
   async saveMessages(args: Parameters<MemoryStorage["saveMessages"]>[0]) {
+    this.assertMessagesCanBeSaved?.();
     return decode<Awaited<ReturnType<MemoryStorage["saveMessages"]>>>(
       await this.backend.memoryMessageWrite({
         operation: "save",

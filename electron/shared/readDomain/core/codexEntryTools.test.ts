@@ -201,6 +201,22 @@ describe("get_codex_entry の共有 core", () => {
     ]);
   });
 
+  it("returns an entry version only for the visible row and keeps it out of model text", async () => {
+    const normal = await getCodexEntry(harness().ctx, { id: "e-public" });
+    const recorded = await getCodexEntry(
+      harness().ctx,
+      { id: "e-public" },
+      true,
+    );
+    expect(normal.sourceBasis).toBeUndefined();
+    expect(recorded.content).toEqual(normal.content);
+    expect(recorded.sourceBasis).toEqual([
+      { sourceKind: "codex_entry", sourceId: "e-public", version: "0" },
+    ]);
+    const hidden = await getCodexEntry(harness().ctx, { id: "e-hidden" }, true);
+    expect(hidden.sourceBasis).toBeUndefined();
+  });
+
   it("released の本文と詳細だけを使い、hidden・missing は詳細表を読まない", async () => {
     const released = harness();
     const result = await getCodexEntry(released.ctx, { id: "e-release" });

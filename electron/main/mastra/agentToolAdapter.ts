@@ -1,5 +1,6 @@
 import { jsonSchema } from "ai";
 import { createTool } from "@mastra/core/tools";
+import type { AnalysisReadBasisEntryV1 } from "../../shared/agentRunTypes.js";
 
 import { formatToolResult } from "./agentLoopRules.js";
 
@@ -8,12 +9,17 @@ export interface MastraAgentToolBinding {
   readonly description: string;
   readonly execute: (
     args: unknown,
-    ctx: { toolCallId: string; signal: AbortSignal },
+    ctx: {
+      toolCallId: string;
+      signal: AbortSignal;
+      includeSourceBasis?: boolean;
+    },
   ) => Promise<{
     /** JSON-serialized core content, or its summary for a null result. */
     text: string;
     tokensUsed: number;
     summary: string;
+    sourceBasis?: readonly AnalysisReadBasisEntryV1[];
   }>;
 }
 
@@ -46,6 +52,11 @@ export function createMastraAgentTools(input: {
   readonly signal: AbortSignal;
   readonly isToolDeclared?: (name: string) => boolean;
   readonly isTurnStopped?: () => boolean;
+  readonly onSourceBasis?: (
+    toolCallId: string,
+    toolName: string,
+    basis: readonly AnalysisReadBasisEntryV1[],
+  ) => void;
   readonly onToolStart?: (event: {
     readonly toolCallId: string;
     readonly toolName: string;
@@ -111,6 +122,7 @@ export function createMastraAgentTools(input: {
               result = await binding.execute(args, {
                 toolCallId,
                 signal: context.abortSignal ?? input.signal,
+                ...(input.onSourceBasis ? { includeSourceBasis: true } : {}),
               });
             } catch (error) {
               if (isStopped()) return TURN_STOPPED_RESULT;
@@ -134,6 +146,8 @@ export function createMastraAgentTools(input: {
 
             if (isStopped()) return TURN_STOPPED_RESULT;
 
+            if (result.sourceBasis)
+              input.onSourceBasis?.(toolCallId, name, result.sourceBasis);
             const formatted = formatToolResult(
               { text: result.text, summary: result.summary },
               input.tokenBudget,

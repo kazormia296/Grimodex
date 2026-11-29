@@ -13,12 +13,12 @@ use grimodex_db::agent_runs::{
     RunRoute, RunStart, RunState, RunStatus, TerminalOutcome, ToolCallUpdate, UnfinishedRun,
 };
 use grimodex_db::{state::active_workspace_snapshot, Database};
-use napi::Result;
+use napi::{Env, JsObject, Result};
 use napi_derive::napi;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{from_wire, run_blocking, Backend};
+use crate::{from_wire, memory_task::pending_memory_work, run_blocking, Backend};
 
 pub(crate) struct WorkspaceOwner {
     path: PathBuf,
@@ -71,6 +71,27 @@ impl WorkspaceOwner {
 }
 
 impl Backend {
+    fn mastra_step_operation<P, T>(
+        &self,
+        env: Env,
+        payload: Value,
+        operation: impl FnOnce(&Database, &str, P) -> anyhow::Result<T> + Send + 'static,
+    ) -> Result<JsObject>
+    where
+        P: DeserializeOwned + Send + 'static,
+        T: Serialize + Send + 'static,
+    {
+        let state = Arc::clone(&self.state);
+        env.spawn_future(pending_memory_work(
+            &self.state,
+            move || from_wire("payload", payload),
+            move |workspace, payload| {
+                let owner = WorkspaceOwner::acquire(&state.agent_run_owner, workspace.path())?;
+                operation(workspace.db(), &owner.id, payload)
+            },
+        ))
+    }
+
     async fn agent_run_operation<P, T, F>(&self, payload: Value, operation: F) -> Result<String>
     where
         P: DeserializeOwned,
@@ -116,6 +137,8 @@ struct StartPayload {
     turn_id: String,
     #[serde(with = "RunRouteWire")]
     route: RunRoute,
+    #[serde(default)]
+    mastra_memory_turn: bool,
     origin_user_message_id: String,
     origin_assistant_message_id: Option<String>,
     model_provider_id: String,
@@ -131,6 +154,7 @@ impl StartPayload {
             chat_session_id: &self.chat_session_id,
             turn_id: &self.turn_id,
             route: self.route,
+            mastra_memory_turn: self.mastra_memory_turn,
             origin_user_message_id: &self.origin_user_message_id,
             origin_assistant_message_id: self.origin_assistant_message_id.as_deref(),
             model_provider_id: &self.model_provider_id,
@@ -652,6 +676,18 @@ struct EmptyPayload {}
 
 #[napi]
 impl Backend {
+    /// Persist one Mastra step under the pinned workspace and its AgentRun owner.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_step_persist(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.mastra_step_operation(env, payload, db_runs::persist_mastra_step)
+    }
+
+    /// Read one Mastra step under the pinned workspace and its AgentRun owner.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_step_read(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.mastra_step_operation(env, payload, db_runs::read_mastra_step)
+    }
+
     #[napi]
     pub async fn agent_run_start(&self, payload: Value) -> Result<String> {
         self.agent_run_operation(payload, |db, owner, input: StartPayload| {
