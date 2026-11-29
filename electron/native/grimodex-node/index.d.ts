@@ -1151,6 +1151,12 @@ export declare class Backend {
    * the captured extraction workspace authority (DR-CSX-1).
    */
   narrativeExtractionResolveCodexCatalogRevision(payload: any, workspaceBinding: any): Promise<string>
+  /**
+   * Read-only: what the author decided on earlier Codex structure extraction
+   * Runs of one Project and folder, for carrying it over to a new Run.
+   * confirmedRef=nir1-d2a-codex-carryover-read-proposal/1#caller-profile-egress
+   */
+  narrativeExtractionCodexCarryoverSource(payload: any, workspaceBinding: any): Promise<string>
   narrativeExtractionGetRun(payload: any): Promise<string>
   narrativeExtractionListResumableRuns(payload: any): Promise<string>
   /**

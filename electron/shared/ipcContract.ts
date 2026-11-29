@@ -1418,6 +1418,10 @@ export interface NapiBackendLike {
     payload: unknown,
     workspaceBinding: unknown,
   ): Promise<string>;
+  narrativeExtractionCodexCarryoverSource?(
+    payload: unknown,
+    workspaceBinding: unknown,
+  ): Promise<string>;
   narrativeExtractionListResumableRuns(payload: unknown): Promise<string>;
   narrativeExtractionIsRunResumableForReview?(
     payload: unknown,
@@ -1979,6 +1983,43 @@ function requireResolveCodexCatalogRevisionArgs(
     );
   }
   return [{ projectId }, workspaceBinding];
+}
+
+/**
+ * `narrative_extraction_codex_carryover_source`: read-only. The payload names
+ * the Project and the Codex folder; Native chooses the earlier structure
+ * extraction Runs itself, so the renderer cannot ask for any other record.
+ * confirmedRef=nir1-d2a-codex-carryover-read-proposal/1#caller-profile-egress
+ */
+function requireCodexCarryoverSourceArgs(
+  args: CommandArgs,
+): readonly [CommandArgs, CommandArgs] {
+  const command = "narrative_extraction_codex_carryover_source";
+  const [, workspaceBinding] = requireNarrativeExtractionBoundMutation(
+    args,
+    command,
+  );
+  const payload = requireRecord(args, "payload", command);
+  for (const key of Object.keys(payload)) {
+    if (key !== "projectId" && key !== "folderId") {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  const exact = (key: "projectId" | "folderId"): string => {
+    const value = requireNonEmptyString(payload, key, command);
+    if (value.trim() !== value) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected a non-empty exact string`,
+      );
+    }
+    return value;
+  };
+  return [
+    { projectId: exact("projectId"), folderId: exact("folderId") },
+    workspaceBinding,
+  ];
 }
 
 function requireNarrativeExtractionCaptureWorkspacePath(
@@ -12437,6 +12478,18 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b,
           b.narrativeExtractionResolveCodexCatalogRevision,
           "narrativeExtractionResolveCodexCatalogRevision",
+        )(payload, workspaceBinding),
+      );
+    },
+  },
+  narrative_extraction_codex_carryover_source: {
+    run: async (b, a) => {
+      const [payload, workspaceBinding] = requireCodexCarryoverSourceArgs(a);
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeExtractionCodexCarryoverSource,
+          "narrativeExtractionCodexCarryoverSource",
         )(payload, workspaceBinding),
       );
     },

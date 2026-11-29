@@ -217,7 +217,7 @@ const OWN_DATA_READ_COMMANDS = [
   "list_scene_lens_for_project",
   "list_annotations_for_scene",
   "list_annotations_for_project",
-  // Extraction review and maintenance inbox (12)
+  // Extraction review and maintenance inbox (13)
   "narrative_extraction_get_run",
   "narrative_extraction_get_run_review_bundle",
   "narrative_extraction_list_resumable_runs",
@@ -227,6 +227,8 @@ const OWN_DATA_READ_COMMANDS = [
   "narrative_extraction_list_scene_proposals",
   // confirmedRef=nir1-chronicle-scene-review-apply-delta/1#caller-profile-egress
   "narrative_extraction_list_redecidable_proposals",
+  // confirmedRef=nir1-d2a-codex-carryover-read-proposal/1#caller-profile-egress
+  "narrative_extraction_codex_carryover_source",
   "narrative_maintenance_inbox_list",
   "narrative_maintenance_health_summary",
   "narrative_maintenance_stale_proposal_count",

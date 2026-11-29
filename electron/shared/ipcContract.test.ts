@@ -1318,6 +1318,67 @@ describe("dispatchInvoke", () => {
     ]);
   });
 
+  it("Codex carryover read forwards only the Project, folder and workspace binding", async () => {
+    const calls: unknown[] = [];
+    const { backend } = fakeBackend();
+    backend.narrativeExtractionCodexCarryoverSource = async (
+      payload: unknown,
+      workspaceBinding: unknown,
+    ) => {
+      calls.push([payload, workspaceBinding]);
+      return JSON.stringify({
+        latestRunId: null,
+        judgments: [],
+        truncated: false,
+      });
+    };
+    const payload = { projectId: "p1", folderId: "f1" };
+    const result = await dispatchInvoke(
+      "narrative_extraction_codex_carryover_source",
+      { payload, workspaceBinding: extractionWorkspaceBinding },
+      { backend, shell: noShell },
+    );
+    expect(result).toEqual({
+      ok: true,
+      value: { latestRunId: null, judgments: [], truncated: false },
+    });
+    expect(calls).toEqual([[payload, extractionWorkspaceBinding]]);
+
+    for (const args of [
+      { workspaceBinding: extractionWorkspaceBinding },
+      { payload },
+      {
+        payload: { projectId: "p1" },
+        workspaceBinding: extractionWorkspaceBinding,
+      },
+      {
+        payload: { projectId: "p1", folderId: "" },
+        workspaceBinding: extractionWorkspaceBinding,
+      },
+      {
+        payload: { projectId: " p1", folderId: "f1" },
+        workspaceBinding: extractionWorkspaceBinding,
+      },
+      {
+        payload: { ...payload, runId: "r1" },
+        workspaceBinding: extractionWorkspaceBinding,
+      },
+      {
+        payload,
+        workspaceBinding: extractionWorkspaceBinding,
+        extra: true,
+      },
+    ]) {
+      const rejected = await dispatchInvoke(
+        "narrative_extraction_codex_carryover_source",
+        args,
+        { backend, shell: noShell },
+      );
+      expect(rejected.ok).toBe(false);
+    }
+    expect(calls).toHaveLength(1);
+  });
+
   it("Codex catalog revision rejects malformed payloads, bindings and backend skew", async () => {
     const { backend, calls } = fakeBackend();
     for (const args of [
@@ -7437,6 +7498,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "narrative_extraction_capture_workspace_binding",
       "narrative_extraction_chronicle_bulk_approve",
       "narrative_extraction_claim_task",
+      "narrative_extraction_codex_carryover_source",
       "narrative_extraction_create_human_derived_revision",
       "narrative_extraction_create_run",
       "narrative_extraction_fail_task",
