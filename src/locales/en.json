@@ -2392,6 +2392,7 @@
         "mark": "Carried over from the previous analysis",
         "applied": "Carried over {{count}} judgment(s) from the previous analysis.",
         "skipped": "{{count}} judgment(s) were not carried over because there is no matching proposal or its content changed.",
+        "failed": "{{count}} judgment(s) were not carried over because they could not be saved or the alias safety check did not pass.",
         "truncated": "Some judgments from older analyses were not carried over.",
         "unavailable": "Could not carry over judgments from the previous analysis."
       },

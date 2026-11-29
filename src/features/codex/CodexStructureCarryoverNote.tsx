@@ -12,14 +12,15 @@ export function CodexStructureCarryoverNote({
   if (notice.unavailable) {
     lines.push(t("codex.structureReview.carryover.unavailable"));
   } else {
-    if (notice.applied > 0 || notice.skipped > 0) {
+    if (notice.applied > 0 || notice.skipped > 0 || notice.failed > 0) {
       lines.push(
         t("codex.structureReview.carryover.applied", { count: notice.applied }),
+        t("codex.structureReview.carryover.skipped", { count: notice.skipped }),
       );
     }
-    if (notice.skipped > 0) {
+    if (notice.failed > 0) {
       lines.push(
-        t("codex.structureReview.carryover.skipped", { count: notice.skipped }),
+        t("codex.structureReview.carryover.failed", { count: notice.failed }),
       );
     }
     if (notice.truncated) {

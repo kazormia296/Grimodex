@@ -21,24 +21,32 @@ const show = (
 };
 
 describe("CodexStructureCarryoverNote", () => {
-  it("tells how many judgments were carried and how many were not", () => {
-    expect(show({ applied: 5, skipped: 2, truncated: false })).toEqual([
+  const counts = { applied: 0, skipped: 0, failed: 0, truncated: false };
+
+  it("tells how many judgments were carried and how many were not, zero included", () => {
+    expect(show({ ...counts, applied: 5, skipped: 2 })).toEqual([
       "前の解析の判断を 5 件引き継ぎました。",
       "2 件は、同じ提案が無いか中身が変わったため、引き継いでいません。",
     ]);
-    expect(show({ applied: 3, skipped: 0, truncated: false })).toEqual([
+    expect(show({ ...counts, applied: 3 })).toEqual([
       "前の解析の判断を 3 件引き継ぎました。",
+      "0 件は、同じ提案が無いか中身が変わったため、引き継いでいません。",
+    ]);
+    expect(show({ ...counts, failed: 1 })).toEqual([
+      "前の解析の判断を 0 件引き継ぎました。",
+      "0 件は、同じ提案が無いか中身が変わったため、引き継いでいません。",
+      "1 件は、保存できなかったか、別名の安全確認を通らなかったため、引き継いでいません。",
     ]);
   });
 
   it("tells when older judgments were left unread or nothing could be read", () => {
-    expect(show({ applied: 0, skipped: 0, truncated: true })).toEqual([
+    expect(show({ ...counts, truncated: true })).toEqual([
       "古い解析の判断は一部引き継いでいません。",
     ]);
-    expect(
-      show({ applied: 0, skipped: 0, truncated: false, unavailable: true }),
-    ).toEqual(["前の解析の判断を引き継げませんでした。"]);
-    expect(show({ applied: 0, skipped: 0, truncated: false })).toEqual([]);
+    expect(show({ ...counts, unavailable: true })).toEqual([
+      "前の解析の判断を引き継げませんでした。",
+    ]);
+    expect(show(counts)).toEqual([]);
   });
 });
 
