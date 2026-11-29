@@ -1503,6 +1503,10 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       patch: { typeRef: otherType.ref },
     });
     await api.reviseCodexStructureProposal({
+      proposalId: edited!.proposalId,
+      patch: { summary: "作者が足した要約（架空）" },
+    });
+    await api.reviseCodexStructureProposal({
       proposalId: aliased!.proposalId,
       patch: { canonicalName: honorific },
     });
@@ -1548,6 +1552,10 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     expect(secondEdited).toMatchObject({
       status: "unreviewed",
       carriedOver: true,
+    });
+    expect(secondEdited.proposal.payload.binding.enrichment!.summary).toEqual({
+      kind: "fill-if-empty",
+      value: "作者が足した要約（架空）",
     });
     expect(secondEdited.proposal.payload.aliases).toEqual([
       { surface: "作者が足した別名（架空）", status: "explicit" },

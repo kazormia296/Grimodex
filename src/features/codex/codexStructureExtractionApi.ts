@@ -2621,8 +2621,15 @@ export async function startCodexStructureExtraction(
         workspaceBinding,
         authority: request.authority,
         proposals: finalProposals,
+        // 適用の記録に載らなかった提案（結び先が名簿に無いなど）も、規則が当たった扱いにする。
         ruleProposalIds: new Set(
-          correctionItems.map((item) => item.proposalId),
+          finalProposals
+            .filter(
+              (proposal) =>
+                identityCorrectionByHypothesisId.get(proposal.proposalKey)
+                  ?.summary,
+            )
+            .map((proposal) => proposal.proposalId),
         ),
         catalog: catalogSnapshot,
         refresh: withRefreshedEntityState,
