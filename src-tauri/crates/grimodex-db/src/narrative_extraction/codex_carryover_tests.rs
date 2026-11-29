@@ -889,6 +889,61 @@ fn untouched_proposals_and_runs_do_not_use_up_the_limits() {
 }
 
 #[test]
+fn copies_carried_into_older_runs_do_not_use_up_the_limits() {
+    let db = fixture(|conn| {
+        // 作者が 1 回判断し、その後の解析は引き継ぎの写しだけ。
+        target_run(conn, "run-00", "2026-01-01T00:00:00.000Z", true)?;
+        entity(
+            conn,
+            "run-00",
+            "author",
+            OLD,
+            &payload("Same", create_new(Value::Null)),
+        )?;
+        decide(
+            conn,
+            "author",
+            1,
+            (OLD, "a"),
+            "rejected",
+            "human",
+            json!({}),
+        )?;
+        for index in 1..=25 {
+            let run = format!("run-{index:02}");
+            let id = format!("copy-{index:02}");
+            target_run(
+                conn,
+                &run,
+                &format!("2026-01-01T00:{index:02}:00.000Z"),
+                true,
+            )?;
+            entity(
+                conn,
+                &run,
+                &id,
+                OLD,
+                &payload("Same", create_new(Value::Null)),
+            )?;
+            decide(
+                conn,
+                &id,
+                1,
+                (OLD, "a"),
+                "rejected",
+                "ai",
+                json!({"source":"carryover"}),
+            )?;
+        }
+        Ok(())
+    });
+    let result = output(&db);
+    assert_eq!(result["truncated"], false);
+    assert_eq!(proposal_ids(&result), ["copy-25"]);
+    assert_eq!(result["judgments"][0]["source"]["carried"], true);
+}
+
+#[test]
 fn detects_run_and_proposal_n_plus_one_with_stable_order() {
     let db = fixture(|conn| {
         for id in ["a-run", "z-run"] {
