@@ -55,6 +55,9 @@ export class NativeMemoryVector extends MastraVector {
   }
 
   async query(args: Parameters<MastraVector["query"]>[0]) {
+    if (args.filter && Object.keys(args.filter).length > 0) {
+      throw new Error("Mastra vector query filters are unsupported");
+    }
     return decode<Awaited<ReturnType<MastraVector["query"]>>>(
       await this.backend.memoryVectorQuery(
         this.scopedIndex(args.indexName),
