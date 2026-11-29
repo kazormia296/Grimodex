@@ -58,7 +58,8 @@ export function createReadExecutors(
     get_thread_scenes: (params) => getThreadScenes(ctx, params),
     get_scene: (params, includeSourceBasis) =>
       getScene(ctx, params, includeSourceBasis),
-    search_scenes: (params) => searchScenes(ctx, params),
+    search_scenes: (params, includeSourceBasis) =>
+      searchScenes(ctx, params, includeSourceBasis),
     search_snippets: (params) => searchSnippets(ctx, params),
     list_open_foreshadows: (params) => listOpenForeshadows(ctx, params),
     get_foreshadow_detail: (params) => getForeshadowDetail(ctx, params),

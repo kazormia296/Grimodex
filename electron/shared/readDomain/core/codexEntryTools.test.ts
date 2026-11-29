@@ -28,6 +28,7 @@ function harness(
   options: {
     readonly projectId?: string;
     readonly scenes?: readonly (string | null)[];
+    readonly afterRead?: (sqlite: DatabaseSync, sql: string) => void;
   } = {},
 ) {
   const sqlite = new DatabaseSync(":memory:");
@@ -87,12 +88,9 @@ function harness(
   const sent: Array<{ sql: string; params: unknown }> = [];
   const client: CoreReadDbClient = async (sql, params) => {
     sent.push({ sql, params });
-    return {
-      rows: sqlite
-        .prepare(sql)
-        .all(...(params as never[]))
-        .map((row) => Object.values(row as object)),
-    };
+    const rows = sqlite.prepare(sql).all(...(params as never[]));
+    options.afterRead?.(sqlite, sql);
+    return { rows: rows.map((row) => Object.values(row as object)) };
   };
   const db = createCoreReadDb(client);
   const inputs = buildReadInputs({
@@ -131,7 +129,7 @@ function harness(
     countTokens: (text) => text.length,
     extractPlainText,
   };
-  return { ctx, sent, treeReads: () => treeReads };
+  return { ctx, sqlite, sent, treeReads: () => treeReads };
 }
 
 describe("get_codex_entry の共有 core", () => {
@@ -201,7 +199,7 @@ describe("get_codex_entry の共有 core", () => {
     ]);
   });
 
-  it("returns an entry version only for the visible row and keeps it out of model text", async () => {
+  it("可視の項目と表示した詳細の版をモデル本文の外に返す", async () => {
     const normal = await getCodexEntry(harness().ctx, { id: "e-public" });
     const recorded = await getCodexEntry(
       harness().ctx,
@@ -212,9 +210,130 @@ describe("get_codex_entry の共有 core", () => {
     expect(recorded.content).toEqual(normal.content);
     expect(recorded.sourceBasis).toEqual([
       { sourceKind: "codex_entry", sourceId: "e-public", version: "0" },
+      {
+        sourceKind: "codex_detail_definition",
+        sourceId: "d-age",
+        version: "0",
+      },
+      { sourceKind: "codex_detail_value", sourceId: "v-public", version: "0" },
     ]);
     const hidden = await getCodexEntry(harness().ctx, { id: "e-hidden" }, true);
     expect(hidden.sourceBasis).toBeUndefined();
+  });
+
+  it("表示した子・定義・値を読み取った時点の版で記録する", async () => {
+    function seeded(afterRead?: (sqlite: DatabaseSync, sql: string) => void) {
+      const h = harness({ scenes: ["n-s1"], afterRead });
+      h.sqlite.exec(`
+        UPDATE codex_entries SET version = 11 WHERE id = 'e-child';
+        INSERT INTO codex_entries (id, project_id, parent_id, type, name, context_mode, version)
+          VALUES ('child-two', 'p-main', 'e-public', 'character', '二人目', 'mentioned', 12),
+          ('private-child', 'p-main', 'e-public', 'character', '非公開', 'hidden', 20),
+          ('foreign-child', 'p-other', 'e-public', 'character', '別作品', 'mentioned', 21);
+        UPDATE codex_detail_definitions SET version = 7 WHERE id = 'd-age';
+        INSERT INTO codex_detail_definitions (id, project_id, type_slug, name, include_in_context, version)
+          VALUES ('no-value', 'p-main', 'character', '未設定', 1, 4);
+        UPDATE codex_detail_values SET version = 9 WHERE id = 'v-public';
+        INSERT INTO codex_detail_values (id, entry_id, definition_id, value, version)
+          VALUES ('private-value', 'e-public', 'd-private', 'private', 10);
+      `);
+      return h;
+    }
+    const params = { id: "e-public" };
+    const normal = seeded();
+    const legacy = await getCodexEntry(normal.ctx, params);
+    const durable = seeded((sqlite, sql) => {
+      // A subsequent query would see the new revisions. The result used the original rows.
+      if (sql.includes('from "codex_detail_definitions"')) {
+        sqlite.exec(
+          "UPDATE codex_detail_definitions SET version = 70 WHERE id = 'd-age'",
+        );
+      } else if (sql.includes('from "codex_detail_values"')) {
+        sqlite.exec(
+          "UPDATE codex_detail_values SET version = 90 WHERE id = 'v-public'",
+        );
+      } else if (sql.includes('"parent_id" = ?')) {
+        sqlite.exec(
+          "UPDATE codex_entries SET version = 110 WHERE id = 'e-child'",
+        );
+      }
+    });
+    const { sourceBasis, ...result } = await getCodexEntry(
+      durable.ctx,
+      params,
+      true,
+    );
+    expect(JSON.stringify(result)).toBe(JSON.stringify(legacy));
+    expect(durable.sent).toHaveLength(normal.sent.length);
+    const childRead = durable.sent.find(({ sql }) =>
+      sql.includes('"parent_id" = ?'),
+    );
+    expect(childRead?.params).toEqual(["e-public", "p-main"]);
+    expect(
+      durable.sqlite
+        .prepare(childRead!.sql)
+        .all("e-public", "p-main")
+        .map((row) => row.id),
+    ).toEqual(["e-child", "child-two", "private-child"]);
+    expect(sourceBasis).toEqual([
+      { sourceKind: "codex_entry", sourceId: "e-public", version: "0" },
+      {
+        sourceKind: "codex_detail_definition",
+        sourceId: "d-age",
+        version: "7",
+      },
+      { sourceKind: "codex_detail_value", sourceId: "v-public", version: "9" },
+      {
+        sourceKind: "codex_detail_definition",
+        sourceId: "no-value",
+        version: "4",
+      },
+      { sourceKind: "codex_entry", sourceId: "e-child", version: "11" },
+      { sourceKind: "codex_entry", sourceId: "child-two", version: "12" },
+    ]);
+  });
+
+  it("詳細読み取り前に項目の所属が変わると別作品の値を使わない", async () => {
+    const h = harness({
+      afterRead(sqlite, sql) {
+        if (sql.includes('from "codex_detail_definitions"')) {
+          sqlite.exec(
+            "UPDATE codex_entries SET project_id = 'p-other' WHERE id = 'e-public'",
+          );
+        }
+      },
+    });
+    const recorded = await getCodexEntry(h.ctx, { id: "e-public" }, true);
+    expect(recorded.content).toMatchObject({
+      details: [{ field: "年齢", value: null }],
+    });
+    expect(recorded.sourceBasis).toEqual([
+      { sourceKind: "codex_entry", sourceId: "e-public", version: "0" },
+      {
+        sourceKind: "codex_detail_definition",
+        sourceId: "d-age",
+        version: "0",
+      },
+    ]);
+  });
+
+  it("phase で公開された詳細に古い base 値や候補 phase の版を付けない", async () => {
+    const recorded = await getCodexEntry(
+      harness().ctx,
+      { id: "e-release" },
+      true,
+    );
+    expect(recorded.content).toMatchObject({
+      details: [{ field: "年齢", value: "Phase 解決後の年齢" }],
+    });
+    expect(recorded.sourceBasis).toEqual([
+      { sourceKind: "codex_entry", sourceId: "e-release", version: "0" },
+      {
+        sourceKind: "codex_detail_definition",
+        sourceId: "d-age",
+        version: "0",
+      },
+    ]);
   });
 
   it("released の本文と詳細だけを使い、hidden・missing は詳細表を読まない", async () => {
@@ -270,7 +389,13 @@ describe("get_codex_entry の共有 core", () => {
 });
 
 describe("assembleCodexEntry の fail-closed", () => {
-  const entry = { id: "e", name: "項目", type: "character", aliases: null };
+  const entry = {
+    id: "e",
+    name: "項目",
+    type: "character",
+    aliases: null,
+    version: 0,
+  };
   const ctx = { countTokens: (text: string) => text.length, extractPlainText };
 
   it("判定 text が無ければ not-found を返す", () => {
@@ -288,8 +413,15 @@ describe("assembleCodexEntry の fail-closed", () => {
       assembleCodexEntry(
         entry,
         { summary: "公開文", content: "{}", released: true, mode: "mentioned" },
-        [{ id: "d", name: "詳細", includeInContext: 1 }],
-        [{ definitionId: "d", value: "SECRET-BASE-DETAIL" }],
+        [{ id: "d", name: "詳細", includeInContext: 1, version: 0 }],
+        [
+          {
+            id: "v",
+            definitionId: "d",
+            value: "SECRET-BASE-DETAIL",
+            version: 0,
+          },
+        ],
         [],
         ctx,
       ),
