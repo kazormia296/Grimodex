@@ -129,6 +129,36 @@ function renderer(specifier: string): Promise<RendererModule> {
   return import(/* @vite-ignore */ specifier) as Promise<RendererModule>;
 }
 
+type CarryoverSource = {
+  latestRunId: string | null;
+  truncated: boolean;
+  judgments: {
+    key: { surface: string; binding: unknown };
+    decision: string | null;
+    edits: Record<string, unknown>;
+    source: { runId: string; proposalId: string; carried: boolean };
+  }[];
+};
+
+/** 前の解析の判断の読み取り（引き継ぎ）を、実 IPC で呼ぶ。 */
+async function readCarryoverSource(
+  route: Route,
+  workspacePath: string,
+  projectId: string,
+  folderId: string,
+): Promise<CarryoverSource> {
+  const { captureNarrativeExtractionWorkspaceBinding } = await renderer(
+    "@/application/narrative-extraction/nativeApi",
+  );
+  return ok<CarryoverSource>(
+    await route("narrative_extraction_codex_carryover_source", {
+      payload: { projectId, folderId },
+      workspaceBinding:
+        await captureNarrativeExtractionWorkspaceBinding(workspacePath),
+    }),
+  );
+}
+
 function installRendererBridge(route: Route): void {
   (globalThis as Record<string, unknown>).window = {
     grimodex: {
@@ -718,6 +748,40 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     );
     expect(restoredCorrected.applicability).toBe(corrected.applicability);
 
+    // 抽出の時に規則が当たった提案も引き継ぎの読み取りに出る。鍵は規則の前の最初の版で、
+    // 規則の版の差は直しに数えない。
+    useCodexStructureExtractionStore.getState().setProjection(restored);
+    await api.reviseCodexStructureProposal({
+      proposalId: corrected.proposalId,
+      patch: { summary: "規則の後に作者が足した要約（架空）" },
+    });
+    await api.decideCodexStructureProposal({
+      proposalId: corrected.proposalId,
+      status: "rejected",
+    });
+    const afterRule = await readCarryoverSource(
+      route,
+      workspace.path,
+      projectId,
+      folderId,
+    );
+    expect(
+      afterRule.judgments.find(
+        (j) => j.source.proposalId === corrected.proposalId,
+      ),
+    ).toMatchObject({
+      key: { surface: target.displayTitle, binding: { kind: "create-new" } },
+      decision: "rejected",
+      edits: { summary: "規則の後に作者が足した要約（架空）" },
+    });
+    expect(
+      Object.keys(
+        afterRule.judgments.find(
+          (j) => j.source.proposalId === corrected.proposalId,
+        )!.edits,
+      ),
+    ).toEqual(["summary"]);
+
     // 置き換えと撤回も同じ書き込み契約で、実 IPC（main の束縛）を通る。
     const next = await supersedeIdentityCorrectionRule(
       projectId,
@@ -919,6 +983,28 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     )!;
     expect(restoredProposal.status).toBe("unreviewed");
     expect(restoredProposal.proposal.payload.binding).toEqual(originalBinding);
+
+    // 当て直しの版が 2 つ積まれた提案も読める。規則の版の差は直しに数えない。
+    useCodexStructureExtractionStore.getState().setProjection(restoredReview);
+    await api.decideCodexStructureProposal({
+      proposalId: target.proposalId,
+      status: "rejected",
+    });
+    const afterReapply = await readCarryoverSource(
+      route,
+      workspace.path,
+      projectId,
+      folderId,
+    );
+    expect(
+      afterReapply.judgments.find(
+        (j) => j.source.proposalId === target.proposalId,
+      ),
+    ).toMatchObject({
+      key: { surface: target.displayTitle, binding: { kind: "create-new" } },
+      decision: "rejected",
+      edits: {},
+    });
   });
 
   it("前の解析で作者がした判断を、引き継ぎの読み取りが返す", async () => {
@@ -966,9 +1052,6 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
 
     const { captureMutationAuthority } = await renderer(
       "@/features/concurrency/mutationAuthority",
-    );
-    const { captureNarrativeExtractionWorkspaceBinding } = await renderer(
-      "@/application/narrative-extraction/nativeApi",
     );
     const { listCodexEntries, createCodexEntry } = await renderer(
       "@/features/codex/api",
@@ -1022,25 +1105,8 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       });
     };
 
-    type Source = {
-      latestRunId: string | null;
-      truncated: boolean;
-      judgments: {
-        key: { surface: string };
-        decision: string | null;
-        edits: Record<string, unknown>;
-        source: { runId: string; proposalId: string; carried: boolean };
-      }[];
-    };
-    const readSource = async (): Promise<Source> =>
-      ok<Source>(
-        await route("narrative_extraction_codex_carryover_source", {
-          payload: { projectId, folderId },
-          workspaceBinding: await captureNarrativeExtractionWorkspaceBinding(
-            workspace.path,
-          ),
-        }),
-      );
+    const readSource = () =>
+      readCarryoverSource(route, workspace.path, projectId, folderId);
 
     type Proposal = {
       proposalId: string;

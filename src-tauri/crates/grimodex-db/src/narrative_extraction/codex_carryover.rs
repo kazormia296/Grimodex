@@ -3,7 +3,7 @@ use std::collections::{hash_map::Entry, HashMap, HashSet};
 use grimodex_core::contract_string::{
     is_contract_trimmed_non_empty, is_contract_whitespace_code_point,
 };
-use rusqlite::{params, Connection, OptionalExtension, Statement};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
@@ -15,6 +15,18 @@ const ENTITY_PROPOSAL_KIND: &str = "codex.entity.bind";
 const REVIEW_ARTIFACT_KIND: &str = "codex.structure.review-projection@1";
 const MAX_RUNS: usize = 20;
 const MAX_PROPOSALS: usize = 2_000;
+
+/// Proposals that can hold an author judgment: any decision, or a revision
+/// written by the review screen or by a carryover. Not correlated, so each of
+/// the two tables is scanned once.
+const MAY_HOLD_JUDGMENT: &str = "
+    SELECT proposal_id FROM narrative_proposal_decisions
+    UNION
+    SELECT proposal_id FROM narrative_proposal_revisions
+     WHERE created_by IN ('codex-structure-extract',
+                          'codex-structure-extract-dialog',
+                          'codex-structure-carryover')
+";
 
 const SCOPED_RUNS: &str = "
     SELECT r.id, r.created_at
@@ -169,96 +181,82 @@ fn read_snapshot(
         )
         .optional()?;
 
-    let mut runs_stmt = conn.prepare(&format!(
+    // The limits count only Proposals that can carry an author judgment, so the
+    // Runs the author never touched (including the one just analyzed) do not
+    // use them up. Both limits are applied after the scope, with one row beyond
+    // to tell whether anything was left unread.
+    let mut judged = conn.prepare(&format!(
         "WITH scoped_runs AS ({SCOPED_RUNS})
-         SELECT r.id FROM scoped_runs r
-         WHERE EXISTS (
-             SELECT 1 FROM narrative_proposal_sets s
-             JOIN narrative_proposals p ON p.proposal_set_id = s.id
-             WHERE s.run_id = r.id AND s.project_id = ?1 AND s.set_kind = ?3 AND p.kind = ?4
-         )
-         ORDER BY r.created_at DESC, r.id DESC LIMIT ?5"
+         SELECT r.id, p.id, p.current_revision_id, s.id
+         FROM scoped_runs r
+         JOIN narrative_proposal_sets s
+           ON s.run_id = r.id AND s.project_id = ?1 AND s.set_kind = ?3
+         JOIN narrative_proposals p ON p.proposal_set_id = s.id AND p.kind = ?4
+         WHERE p.id IN ({MAY_HOLD_JUDGMENT})
+         ORDER BY r.created_at DESC, r.id DESC, p.created_at ASC, p.id ASC
+         LIMIT ?5"
     ))?;
-    let run_ids = runs_stmt
+    let rows = judged
         .query_map(
             params![
                 payload.project_id,
                 payload.folder_id,
                 REVIEW_SET_KIND,
                 ENTITY_PROPOSAL_KIND,
-                (max_runs + 1) as i64,
+                (max_proposals + 1) as i64,
             ],
-            |row| row.get::<_, String>(0),
+            |row| {
+                Ok(JudgedProposal {
+                    run_id: row.get(0)?,
+                    proposal_id: row.get(1)?,
+                    current_revision_id: row.get(2)?,
+                    set_id: row.get(3)?,
+                })
+            },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    let mut truncated = run_ids.len() > max_runs;
-    let mut remaining = max_proposals;
+    let mut truncated = false;
+    let mut runs: HashSet<&str> = HashSet::new();
+    let mut selected = Vec::new();
+    for row in &rows {
+        runs.insert(row.run_id.as_str());
+        if runs.len() > max_runs || selected.len() == max_proposals {
+            truncated = true;
+            break;
+        }
+        selected.push(row);
+    }
+
+    let ids = serde_json::to_string(
+        &selected
+            .iter()
+            .map(|row| row.proposal_id.as_str())
+            .collect::<Vec<_>>(),
+    )?;
+    let mut catalogs = read_catalogs(conn, &selected)?;
+    let mut decisions = read_decisions(conn, &ids, &selected)?;
+    let mut histories = read_histories(conn, &ids)?;
+
     let mut used_keys = HashSet::new();
     let mut judgments = Vec::new();
-
-    let mut proposals = conn.prepare(
-        "SELECT p.id, p.current_revision_id, s.id
-         FROM narrative_proposal_sets s
-         JOIN narrative_proposals p ON p.proposal_set_id = s.id
-         WHERE s.run_id = ?1 AND s.project_id = ?2 AND s.set_kind = ?3 AND p.kind = ?4
-         ORDER BY p.created_at ASC, p.id ASC LIMIT ?5",
-    )?;
-    let mut catalogs =
-        conn.prepare("SELECT summary_json FROM narrative_proposal_sets WHERE id = ?1")?;
-    let mut revisions = conn.prepare(
-        "SELECT revision_number, created_by, payload_json
-         FROM narrative_proposal_revisions WHERE proposal_id = ?1 ORDER BY revision_number ASC",
-    )?;
-    let mut decisions = conn.prepare(
-        "SELECT revision_id, decision, actor_kind, decision_json
-         FROM narrative_proposal_decisions WHERE proposal_id = ?1 ORDER BY created_at DESC, id DESC",
-    )?;
-
-    for run_id in run_ids.into_iter().take(max_runs) {
-        let mut proposals = proposals.query(params![
-            run_id,
-            payload.project_id,
-            REVIEW_SET_KIND,
-            ENTITY_PROPOSAL_KIND,
-            (remaining + 1) as i64,
-        ])?;
-        let mut run_catalogs = HashMap::new();
-        while let Some(row) = proposals.next()? {
-            if remaining == 0 {
-                truncated = true;
-                break;
-            }
-            remaining -= 1;
-            let proposal_id: String = row.get(0)?;
-            let current_revision_id: Option<String> = row.get(1)?;
-            let set_id: String = row.get(2)?;
-            let decision =
-                read_decision(&mut decisions, &proposal_id, current_revision_id.as_deref())?;
-            let catalog = match run_catalogs.entry(set_id) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    let catalog = catalogs.query_row([entry.key()], |row| {
-                        Ok(row
-                            .get_ref(0)?
-                            .as_str()
-                            .ok()
-                            .map_or_else(Catalog::default, Catalog::from_summary))
-                    })?;
-                    entry.insert(catalog)
-                }
-            };
-            let Some((key, edits)) = read_revisions(&mut revisions, &proposal_id, catalog)? else {
-                continue;
-            };
-            if let Some(judgment) =
-                collect_judgment(key, edits, decision, &mut used_keys, &run_id, proposal_id)
-            {
-                judgments.push(judgment);
-            }
-        }
-        if remaining == 0 && truncated {
-            break;
+    for row in selected {
+        let catalog = catalogs.entry(row.set_id.clone()).or_default();
+        let Some(history) = histories.remove(&row.proposal_id) else {
+            continue;
+        };
+        let Some((key, edits)) = read_revisions(history, catalog) else {
+            continue;
+        };
+        if let Some(judgment) = collect_judgment(
+            key,
+            edits,
+            decisions.remove(&row.proposal_id),
+            &mut used_keys,
+            &row.run_id,
+            row.proposal_id.clone(),
+        ) {
+            judgments.push(judgment);
         }
     }
 
@@ -269,53 +267,142 @@ fn read_snapshot(
     })
 }
 
-#[derive(Deserialize)]
-struct DecisionMetadata {
-    source: Option<Value>,
-    reason: Option<Value>,
+struct JudgedProposal {
+    run_id: String,
+    proposal_id: String,
+    current_revision_id: Option<String>,
+    set_id: String,
 }
 
-fn read_decision(
-    stmt: &mut Statement<'_>,
-    proposal_id: &str,
-    current_revision_id: Option<&str>,
-) -> rusqlite::Result<Option<(Decision, bool)>> {
-    let mut rows = stmt.query([proposal_id])?;
-    let mut latest = None;
+/// The latest decision on each Proposal's current revision. It is picked first
+/// and judged afterwards, so an older decision never comes back.
+fn read_decisions(
+    conn: &Connection,
+    ids: &str,
+    selected: &[&JudgedProposal],
+) -> rusqlite::Result<HashMap<String, (Decision, bool)>> {
+    let current: HashMap<&str, &str> = selected
+        .iter()
+        .filter_map(|row| {
+            Some((
+                row.proposal_id.as_str(),
+                row.current_revision_id.as_deref()?,
+            ))
+        })
+        .collect();
+    let mut stmt = conn.prepare(
+        "SELECT proposal_id, revision_id, decision, actor_kind, decision_json
+         FROM narrative_proposal_decisions
+         WHERE proposal_id IN (SELECT value FROM json_each(?1))
+         ORDER BY proposal_id ASC, created_at DESC, id DESC",
+    )?;
+    let mut rows = stmt.query([ids])?;
+    let mut seen = HashSet::new();
+    let mut decisions = HashMap::new();
     while let Some(row) = rows.next()? {
-        if latest.is_none() && Some(row.get::<_, String>(0)?.as_str()) == current_revision_id {
-            let metadata = row
-                .get_ref(3)?
-                .as_str()
-                .ok()
-                .and_then(|json| serde_json::from_str(json).ok());
-            latest = Some((row.get::<_, String>(1)?, row.get::<_, String>(2)?, metadata));
+        let proposal_id: String = row.get(0)?;
+        let revision_id: String = row.get(1)?;
+        if current.get(proposal_id.as_str()) != Some(&revision_id.as_str())
+            || !seen.insert(proposal_id.clone())
+        {
+            continue;
+        }
+        let decision: String = row.get(2)?;
+        let actor: String = row.get(3)?;
+        let metadata = row
+            .get_ref(4)?
+            .as_str()
+            .ok()
+            .and_then(|json| serde_json::from_str::<Value>(json).ok());
+        if let Some(judged) = judge_decision(&decision, &actor, metadata.as_ref()) {
+            decisions.insert(proposal_id, judged);
         }
     }
-    Ok(latest.and_then(|(decision, actor, metadata)| {
-        let metadata: DecisionMetadata = metadata?;
-        let carried = metadata.source.as_ref().and_then(Value::as_str) == Some("carryover");
-        let automatic = matches!(
-            metadata.reason.as_ref().and_then(Value::as_str),
-            Some("stale-bind" | "already-satisfied")
-        );
-        if !carried && (actor != "human" || automatic) {
-            return None;
-        }
-        let decision = match decision.as_str() {
-            "approved" => Decision::Approved,
-            "rejected" => Decision::Rejected,
-            "deferred" => Decision::Deferred,
-            "held" => Decision::Held,
-            _ => return None,
-        };
-        Some((decision, carried))
-    }))
+    Ok(decisions)
 }
 
-#[derive(Deserialize)]
-struct CatalogSummary {
-    catalog: SavedCatalog,
+fn judge_decision(
+    decision: &str,
+    actor: &str,
+    metadata: Option<&Value>,
+) -> Option<(Decision, bool)> {
+    let metadata = metadata?.as_object()?;
+    let text = |key: &str| metadata.get(key).and_then(Value::as_str);
+    let carried = text("source") == Some("carryover");
+    let automatic = matches!(text("reason"), Some("stale-bind" | "already-satisfied"));
+    if !carried && (actor != "human" || automatic) {
+        return None;
+    }
+    let decision = match decision {
+        "approved" => Decision::Approved,
+        "rejected" => Decision::Rejected,
+        "deferred" => Decision::Deferred,
+        "held" => Decision::Held,
+        _ => return None,
+    };
+    Some((decision, carried))
+}
+
+fn read_catalogs(
+    conn: &Connection,
+    selected: &[&JudgedProposal],
+) -> rusqlite::Result<HashMap<String, Catalog>> {
+    let mut stmt = conn.prepare(
+        "SELECT CASE WHEN json_valid(summary_json)
+                     THEN json_extract(summary_json, '$.catalog') END
+         FROM narrative_proposal_sets WHERE id = ?1",
+    )?;
+    let mut catalogs = HashMap::new();
+    for row in selected {
+        if let Entry::Vacant(entry) = catalogs.entry(row.set_id.clone()) {
+            let catalog = stmt.query_row([row.set_id.as_str()], |value| {
+                Ok(value
+                    .get_ref(0)?
+                    .as_str()
+                    .ok()
+                    .map_or_else(Catalog::default, Catalog::from_json))
+            })?;
+            entry.insert(catalog);
+        }
+    }
+    Ok(catalogs)
+}
+
+struct StoredRevision {
+    revision_number: i64,
+    created_by: String,
+    review_payload: Option<String>,
+}
+
+/// Only `reviewPayload` leaves the database: the compiled operation stored in
+/// the same envelope is never read into this process.
+fn read_histories(
+    conn: &Connection,
+    ids: &str,
+) -> rusqlite::Result<HashMap<String, Vec<StoredRevision>>> {
+    let mut stmt = conn.prepare(
+        "SELECT proposal_id, revision_number, created_by,
+                CASE WHEN json_valid(payload_json) THEN
+                  CASE WHEN json_type(payload_json, '$.reviewPayload') = 'object'
+                       THEN json_extract(payload_json, '$.reviewPayload') END
+                END
+         FROM narrative_proposal_revisions
+         WHERE proposal_id IN (SELECT value FROM json_each(?1))
+         ORDER BY proposal_id ASC, revision_number ASC",
+    )?;
+    let mut rows = stmt.query([ids])?;
+    let mut histories: HashMap<String, Vec<StoredRevision>> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        histories
+            .entry(row.get(0)?)
+            .or_default()
+            .push(StoredRevision {
+                revision_number: row.get(1)?,
+                created_by: row.get(2)?,
+                review_payload: row.get(3)?,
+            });
+    }
+    Ok(histories)
 }
 
 #[derive(Deserialize)]
@@ -346,8 +433,8 @@ struct Catalog {
 }
 
 impl Catalog {
-    fn from_summary(json: &str) -> Self {
-        let Ok(CatalogSummary { catalog }) = serde_json::from_str::<CatalogSummary>(json) else {
+    fn from_json(json: &str) -> Self {
+        let Ok(catalog) = serde_json::from_str::<SavedCatalog>(json) else {
             return Self::default();
         };
         Self {
@@ -363,12 +450,6 @@ impl Catalog {
                 .collect(),
         }
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReviewEnvelope {
-    review_payload: ReviewPayload,
 }
 
 #[derive(Deserialize)]
@@ -646,41 +727,29 @@ impl TrackedEdits {
 }
 
 fn read_revisions(
-    stmt: &mut Statement<'_>,
-    proposal_id: &str,
+    history: Vec<StoredRevision>,
     catalog: &Catalog,
-) -> rusqlite::Result<Option<(JudgmentKey, TrackedEdits)>> {
-    let mut rows = stmt.query([proposal_id])?;
+) -> Option<(JudgmentKey, TrackedEdits)> {
     let mut key = None;
-    let mut previous = None;
+    let mut previous: Option<RevisionFields> = None;
     let mut edits = TrackedEdits::default();
-    let mut valid = true;
-    while let Some(row) = rows.next()? {
-        let payload = row
-            .get_ref(2)?
-            .as_str()
-            .ok()
-            .and_then(|json| serde_json::from_str(json).ok());
-        let Some(ReviewEnvelope { review_payload }) = payload else {
-            valid = false;
-            continue;
-        };
-        let fields = RevisionFields::from_payload(review_payload, catalog);
+    for revision in history {
+        // A revision without a readable envelope drops the whole Proposal.
+        let payload: ReviewPayload =
+            serde_json::from_str(revision.review_payload.as_deref()?).ok()?;
+        let fields = RevisionFields::from_payload(payload, catalog);
         if let Some(previous) = &previous {
-            let created_by: String = row.get(1)?;
-            edits.compare(previous, &fields, &created_by);
-        } else if row.get::<_, i64>(0)? == 1 {
-            key = (|| {
-                Some(JudgmentKey {
-                    surface: fields.canonical_name.clone(),
-                    binding: fields.binding.clone().into_resolved()?,
-                    type_resolution: fields.type_resolution.clone().into_resolved()?,
-                })
-            })();
+            edits.compare(previous, &fields, &revision.created_by);
+        } else if revision.revision_number == 1 {
+            key = Some(JudgmentKey {
+                surface: fields.canonical_name.clone(),
+                binding: fields.binding.clone().into_resolved()?,
+                type_resolution: fields.type_resolution.clone().into_resolved()?,
+            });
         }
         previous = Some(fields);
     }
-    Ok(key.filter(|_| valid).map(|key| (key, edits)))
+    Some((key?, edits))
 }
 
 fn collect_judgment(

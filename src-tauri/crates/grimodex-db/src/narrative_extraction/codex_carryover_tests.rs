@@ -858,6 +858,37 @@ fn treats_ambiguous_type_candidates_as_a_set_when_comparing_keys() {
 }
 
 #[test]
+fn untouched_proposals_and_runs_do_not_use_up_the_limits() {
+    let db = fixture(|conn| {
+        target_run(conn, "old", OLD, true)?;
+        target_run(conn, "new", NEW, true)?;
+        entity(
+            conn,
+            "old",
+            "judged",
+            OLD,
+            &payload("Judged", create_new(Value::Null)),
+        )?;
+        decide(
+            conn,
+            "judged",
+            1,
+            (OLD, "a"),
+            "rejected",
+            "human",
+            json!({}),
+        )?;
+        for id in ["untouched-1", "untouched-2", "untouched-3"] {
+            entity(conn, "new", id, OLD, &payload(id, create_new(Value::Null)))?;
+        }
+        Ok(())
+    });
+    let result = serde_json::to_value(read_source(&db, &input(), 1, 1).unwrap()).unwrap();
+    assert_eq!(proposal_ids(&result), ["judged"]);
+    assert_eq!(result["truncated"], false);
+}
+
+#[test]
 fn detects_run_and_proposal_n_plus_one_with_stable_order() {
     let db = fixture(|conn| {
         for id in ["a-run", "z-run"] {
