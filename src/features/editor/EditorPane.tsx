@@ -579,8 +579,11 @@ export function EditorPane({
   } = useEditorDocumentSession();
   const activeLoadedDocumentKey =
     loadedDocumentKey?.id === nodeId ? loadedDocumentKey : null;
+  // 分割の AI 差分の守り（もう片側の停止・版の防御・開始前の保存）の対象。
+  // 場面と同じく tree の本文であるノートも含める。
   const sceneDocumentKey =
-    activeNode?.nodeType === "scene" && activeLoadedDocumentKey?.kind === "tree"
+    (activeNode?.nodeType === "scene" || activeNode?.nodeType === "note") &&
+    activeLoadedDocumentKey?.kind === "tree"
       ? activeLoadedDocumentKey
       : null;
   const usesSplitSceneInlineAi =

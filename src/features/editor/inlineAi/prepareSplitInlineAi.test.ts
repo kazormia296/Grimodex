@@ -305,7 +305,7 @@ describe("split inline-AI start", () => {
     expect(save).not.toHaveBeenCalled();
   });
 
-  it("does not retry a replace proposal after the document changes", async () => {
+  it("drops a replace proposal that could not start, so it cannot reappear", async () => {
     const primary = openPane();
     const secondary = openPane(
       vi.fn(async () => {}).mockRejectedValueOnce(new Error("save failed")),
@@ -345,7 +345,16 @@ describe("split inline-AI start", () => {
     });
     expect(secondary.save).toHaveBeenCalledOnce();
     expect(useInlineAiStore.getState().status).toBe("idle");
-    expect(useProseStagingStore.getState().pending).toBe(proposal);
+    // 手放すので、画面の切替や分割の終わりでも出し直されない。
+    expect(useProseStagingStore.getState().pending).toBeNull();
+    await act(async () => {
+      useTabStore.setState({ activeGroupIndex: 0 });
+    });
+    await act(async () => {
+      useTabStore.setState({ secondaryGroupOpen: false });
+    });
+    expect(useInlineAiStore.getState().status).toBe("idle");
+    expect(primary.editor.getText()).toBe("本文");
     expect(secondary.editor.getText()).toBe("本文も本文");
   });
 

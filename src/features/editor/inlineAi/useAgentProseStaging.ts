@@ -246,6 +246,11 @@ export function useAgentProseStaging(
       if (started && useProseStagingStore.getState().pending === pending) {
         failedAttempt.current = null;
         clearPending();
+      } else if (!started && originalRange) {
+        // 置換は座標で当てるので、本文が変わった後に出し直すと別の箇所を指す。
+        // ここで手放し、場面を開き直したときに読み直す。画面の切替や分割の
+        // 終わりでも出し直さない。
+        if (useProseStagingStore.getState().pending === pending) clearPending();
       } else if (!started && isCurrent()) {
         failedAttempt.current = {
           editor,
@@ -265,9 +270,6 @@ export function useAgentProseStaging(
       }
       const failed = failedAttempt.current;
       if (failed?.editor === editor && failed.pending === pending) {
-        // 置換は座標で当てる。始められなかった後は出し直さない（本文が
-        // 変わった後の座標は別の箇所を指しうる）。開き直した時に出る。
-        if (originalRange) return;
         const unsaved = hasUnsaved();
         const recovered = failed.unsaved && !unsaved;
         failed.unsaved = unsaved;

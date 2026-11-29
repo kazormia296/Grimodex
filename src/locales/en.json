@@ -4344,12 +4344,12 @@
       "changed": "The text, selection, or editor state changed. The AI diff could not start.",
       "busy": "Another AI diff is already in progress.",
       "composition": "The AI diff could not start while text composition was still in progress.",
-      "save": "The AI diff could not start because saving did not complete in every pane."
+      "save": "The AI diff could not start because both panes could not be saved."
     },
     "proposalAlreadyFinalized": "This AI proposal was already applied or discarded elsewhere. The outdated preview has been dismissed.",
     "pendingBlocked": "You have an unconfirmed AI generation. Press Tab to accept or Esc to discard before continuing.",
     "peerLocked": "This pane is read-only while the other pane is showing an AI diff.",
-    "unplacedBeatsLocked": "Unplaced beats can’t be changed while this scene is open in both panes and an AI diff is active.",
+    "unplacedBeatsLocked": "Unplaced beats can’t be changed in either pane while an AI diff is shown.",
     "additionalPrompt": "Additional instructions (optional)",
     "commands": {
       "continue": {
