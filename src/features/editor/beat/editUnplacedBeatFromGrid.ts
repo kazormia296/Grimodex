@@ -7,6 +7,7 @@ import {
   type GridBeatWriteSnapshot,
 } from "./addUnplacedBeatFromGrid";
 import { runGridBeatMutation } from "./gridBeatMutationQueue";
+import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 
 export function beatToPlainText(beat: UnplacedBeat): string {
   return (beat.content ?? [])
@@ -53,6 +54,9 @@ export async function editUnplacedBeatFromGrid(
   await runGridBeatMutation(sceneId, async () => {
     const trimmed = newText.trim();
     const { writeSnapshot } = await hydrateIfEmpty(sceneId);
+    if (blockUnplacedBeatEditing(sceneId)) {
+      throw new Error("Unplaced beats are locked by an inline AI diff");
+    }
 
     const store = useUnplacedBeatsStore.getState();
     const prevBeats = store.getBeats(sceneId);

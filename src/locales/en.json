@@ -4349,6 +4349,7 @@
     "proposalAlreadyFinalized": "This AI proposal was already applied or discarded elsewhere. The outdated preview has been dismissed.",
     "pendingBlocked": "You have an unconfirmed AI generation. Press Tab to accept or Esc to discard before continuing.",
     "peerLocked": "This pane is read-only while the other pane is showing an AI diff.",
+    "unplacedBeatsLocked": "Unplaced beats can’t be changed while this scene is open in both panes and an AI diff is active.",
     "additionalPrompt": "Additional instructions (optional)",
     "commands": {
       "continue": {

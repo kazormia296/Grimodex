@@ -7,6 +7,7 @@ import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { isBeatType, type BeatType } from "./beatTypes";
 import { getPromptCatalog } from "@/prompts/index";
 import i18next from "@/lib/i18n";
+import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 import {
   assertAiOperationAuthorityCurrent,
   captureAiOperationAuthority,
@@ -70,7 +71,9 @@ export async function generateBeatsFromSynopsis(
   // 生成したビートは場面の文書に保存されるので、本文の提案（bodyWrite）の門を通す。
   // 読込みと生成の待ちの間にオフになり得るため、呼び出し前と保存前にも読む。
   const stopped = () => {
-    if (!blockIfPolicyOff("bodyWrite")) return false;
+    if (!blockIfPolicyOff("bodyWrite") && !blockUnplacedBeatEditing(sceneId)) {
+      return false;
+    }
     callbacks?.onDone?.();
     return true;
   };

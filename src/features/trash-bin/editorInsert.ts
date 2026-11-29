@@ -121,16 +121,9 @@ export function insertTrashItemIntoEditor(
   editor: Editor,
   item: TrashItemData,
 ): number {
-  if (item.kind === "text-fragment") {
-    const payload = item.payload as TextFragmentPayload;
-    const content = spansToContent(payload.spans ?? []);
-    if (content.length === 0) {
-      // spans が空 (純テキスト保持のみ) → previewText を fallback で挿入
-      const text = payload.text ?? item.previewText;
-      if (!text) return 0;
-      content.push(humanContent(text));
-    }
-    editor
+  const insert = (content: InsertContent[]) => {
+    const before = editor.state.doc;
+    const ran = editor
       .chain()
       .focus()
       .command(({ tr }) => {
@@ -140,21 +133,24 @@ export function insertTrashItemIntoEditor(
       })
       .insertContent(content)
       .run();
+    // TipTap の run() は ProseMirror に拒否された transaction でも true を返す。
+    if (!ran || editor.state.doc.eq(before)) return 0;
     return content.reduce((n, c) => n + [...c.text].length, 0);
+  };
+  if (item.kind === "text-fragment") {
+    const payload = item.payload as TextFragmentPayload;
+    const content = spansToContent(payload.spans ?? []);
+    if (content.length === 0) {
+      // spans が空 (純テキスト保持のみ) → previewText を fallback で挿入
+      const text = payload.text ?? item.previewText;
+      if (!text) return 0;
+      content.push(humanContent(text));
+    }
+    return insert(content);
   }
 
   // 構造アイテム → テキスト化
   const text = structureItemToText(item);
   if (!text) return 0;
-  editor
-    .chain()
-    .focus()
-    .command(({ tr }) => {
-      tr.setMeta("programmaticInsert", true);
-      tr.setMeta("trashBin.skip", true);
-      return true;
-    })
-    .insertContent([humanContent(text)])
-    .run();
-  return [...text].length;
+  return insert([humanContent(text)]);
 }

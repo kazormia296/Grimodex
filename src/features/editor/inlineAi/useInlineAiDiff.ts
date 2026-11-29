@@ -41,6 +41,7 @@ export interface ProvidedTextOptions {
   stagingId?: string;
   originalRange?: { from: number; to: number };
   insertPos?: number;
+  appendAtEnd?: boolean;
   model?: string;
   isCurrent?: () => boolean;
 }
@@ -663,10 +664,16 @@ export function useInlineAiDiff(
 
       const originalRange =
         opts.mode === "replace" ? (opts.originalRange ?? null) : null;
-      const insertPos = originalRange
+      const initialInsertPos = originalRange
         ? null
         : (opts.insertPos ?? editor.state.selection.from);
       const start = () => {
+        const insertPos =
+          silent && !originalRange
+            ? opts.appendAtEnd
+              ? editor.state.doc.content.size
+              : (opts.insertPos ?? editor.state.selection.from)
+            : initialInsertPos;
         const started = useInlineAiStore.getState().startGeneration({
           commandId: "agent-prose",
           mode: originalRange ? "replace" : "insert",
@@ -706,23 +713,35 @@ export function useInlineAiDiff(
       if (!splitKey) return start();
       const snapshot = captureEditorSendSnapshot(editor);
       const usesSelection = !originalRange && opts.insertPos == null;
-      const from = originalRange?.from ?? insertPos ?? 0;
+      const from = originalRange?.from ?? initialInsertPos ?? 0;
       const to = originalRange?.to ?? from;
+      const validRange = (size: number) =>
+        Number.isInteger(from) &&
+        Number.isInteger(to) &&
+        from >= 0 &&
+        from <= to &&
+        to <= size;
+      const originalText =
+        originalRange && validRange(snapshot.doc.content.size)
+          ? snapshot.doc.textBetween(from, to)
+          : null;
       return prepareSplitInlineAi(
         editor,
         splitKey,
         () =>
           isProjectionCurrent(projection, projectionKey) &&
           isProjectionWritable(projection) &&
-          (!fromStaging || opts.isCurrent?.() !== false),
+          opts.isCurrent?.() !== false,
         () =>
-          editor.state.doc.eq(snapshot.doc) &&
-          (!usesSelection || isEditorSendSnapshotCurrent(editor, snapshot)) &&
-          Number.isInteger(from) &&
-          Number.isInteger(to) &&
-          from >= 0 &&
-          from <= to &&
-          to <= snapshot.doc.content.size &&
+          (fromStaging
+            ? !originalRange ||
+              (originalText !== null &&
+                validRange(editor.state.doc.content.size) &&
+                editor.state.doc.textBetween(from, to) === originalText)
+            : editor.state.doc.eq(snapshot.doc) &&
+              (!usesSelection ||
+                isEditorSendSnapshotCurrent(editor, snapshot)) &&
+              validRange(snapshot.doc.content.size)) &&
           opts.isCurrent?.() !== false &&
           allowsWrite(),
         start,

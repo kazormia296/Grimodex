@@ -547,7 +547,18 @@ export function EditorPane({
   const [palettePreselect, setPalettePreselect] =
     useState<InlineAiCommand | null>(null);
   // A/B 比較 (③): インライン AI を 2 構成で並列生成して見比べるモーダル。
-  const [abInline, setAbInline] = useState<AbInlineState | null>(null);
+  const [abInline, setAbInlineState] = useState<AbInlineState | null>(null);
+  const abInlineRef = useRef<AbInlineState | null>(null);
+  const setAbInline = useCallback((next: AbInlineState | null) => {
+    abInlineRef.current = next;
+    setAbInlineState(next);
+  }, []);
+  useLayoutEffect(
+    () => () => {
+      abInlineRef.current = null;
+    },
+    [],
+  );
   const [mentionPopup, setMentionPopupState] =
     useState<CodexMentionPopupState | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -1065,6 +1076,16 @@ export function EditorPane({
         return;
       }
       if (persistedContent && currentEditor && !currentEditor.isDestroyed) {
+        try {
+          const persistedDoc =
+            currentEditor.schema.nodeFromJSON(persistedContent);
+          if (currentEditor.state.doc.eq(persistedDoc)) {
+            mutationGate.advancePeerSave(binding);
+            return;
+          }
+        } catch {
+          // setContent 側の既存の変換とエラー処理に任せる。
+        }
         // 自分の autosave は editor を read-only にしないので、peer の保存の通知が
         // 日本語の変換中に届きうる。変換中の setContent は入力を乱すので、変換が
         // 終わった後（compositionend／blur）に同じ通知を処理し直す。版は進めない
@@ -1586,7 +1607,7 @@ export function EditorPane({
     if (ai.activeEditor === editor && ai.status !== "idle") {
       rollbackInlineAiSession(editor, inlineAiProjection, ai.sessionId);
     }
-    setAbInline((current) => (current ? null : current));
+    setAbInline(null);
     setPaletteOpen(false);
     setPalettePreselect(null);
   }, [
@@ -1595,6 +1616,7 @@ export function EditorPane({
     inlineAiProjection,
     inputProjectionReady,
     inputTargetProjectionKey,
+    setAbInline,
   ]);
   const inputReadyMarkedDocumentRef = useRef<string | null>(null);
   useEffect(() => {
@@ -3396,13 +3418,18 @@ export function EditorPane({
         },
       });
     },
-    [editor, nodeId],
+    [editor, nodeId, setAbInline],
   );
+
+  const closeAbInline = useCallback(() => {
+    if (abInlineRef.current === abInline) setAbInline(null);
+  }, [abInline, setAbInline]);
 
   const handleAdoptAb = useCallback(
     (text: string) => {
       const isCurrent = () =>
         abInline !== null &&
+        abInlineRef.current === abInline &&
         inputProjectionReadyRef.current &&
         editorWritableRef.current &&
         abInline.projectionKey === inputProjectionKeyRef.current &&
@@ -3411,7 +3438,7 @@ export function EditorPane({
         if (editor && needsSplitInlineAiPreparation(editor, sceneDocumentKey)) {
           notifySplitInlineAiFailure("changed");
         }
-        setAbInline(null);
+        closeAbInline();
         return;
       }
       const started = showProvidedText(text, {
@@ -3423,15 +3450,15 @@ export function EditorPane({
       // 画面が 1 つのときは同期で返り、今までどおり閉じる。分割のときは両側の
       // 保存を待つので、始められなければ閉じずに残す。
       if (typeof started === "boolean") {
-        setAbInline(null);
+        closeAbInline();
         return;
       }
       return started.then((ok) => {
-        if (ok) setAbInline(null);
+        if (ok) closeAbInline();
         return ok;
       });
     },
-    [abInline, editor, sceneDocumentKey, showProvidedText],
+    [abInline, closeAbInline, editor, sceneDocumentKey, showProvidedText],
   );
 
   const handleStatusChange = useCallback(
@@ -3551,7 +3578,7 @@ export function EditorPane({
           onSubmitPalette={handlePaletteSubmit}
           onSubmitPaletteAb={handlePaletteSubmitAb}
           abInline={abInline}
-          onCloseAb={() => setAbInline(null)}
+          onCloseAb={closeAbInline}
           onAdoptAb={handleAdoptAb}
           onAccept={acceptWithStaging}
           onReject={rejectWithStaging}

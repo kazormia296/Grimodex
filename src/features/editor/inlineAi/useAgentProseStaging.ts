@@ -1,5 +1,6 @@
 import { useEffect, useCallback, useRef } from "react";
 import type { Editor } from "@tiptap/core";
+import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
@@ -15,9 +16,18 @@ import {
 } from "@/features/agent-writes/autoAcceptGate";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
+import { documentKeyForEditor } from "@/features/editor/document/documentKey";
+import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import {
+  hasPendingOrFailedAutoSaveForDocument,
+  subscribeAutoSaveUnsavedState,
+} from "@/hooks/useAutoSave";
 import { useTabStore, type GroupIndex } from "@/features/editor/tabStore";
 import { debugLog, errorDetail } from "@/lib/debugLog";
-import { isSceneDisplayedInGroup } from "./editorDocumentRegistry";
+import {
+  isSceneDisplayedInBothGroups,
+  isSceneDisplayedInGroup,
+} from "./editorDocumentRegistry";
 import { useInlineAiStore } from "./inlineAiStore";
 import type { ProvidedTextOptions } from "./useInlineAiDiff";
 
@@ -51,10 +61,10 @@ function acceptsStaging(
   tabs: Parameters<typeof proseStagingRecipient>[1],
 ): boolean {
   if (groupIndex === undefined) return true;
-  const both =
-    isSceneDisplayedInGroup(sceneId, 0, tabs) &&
-    isSceneDisplayedInGroup(sceneId, 1, tabs);
-  return !both || proseStagingRecipient(sceneId, tabs) === groupIndex;
+  return (
+    !isSceneDisplayedInBothGroups(sceneId, tabs) ||
+    proseStagingRecipient(sceneId, tabs) === groupIndex
+  );
 }
 
 /**
@@ -89,7 +99,18 @@ export function useAgentProseStaging(
   const enqueue = useProseStagingStore((s) => s.enqueue);
   const { showProvidedText } = diffApi;
   const idle = useInlineAiStore((s) => s.status === "idle");
-  const failedStagingId = useRef<string | null>(null);
+  const failedAttempt = useRef<{
+    editor: Editor;
+    pending: NonNullable<typeof pending>;
+    doc: ProseMirrorNode;
+    unsaved: boolean;
+  } | null>(null);
+  const isSplit = useTabStore(
+    (s) =>
+      groupIndex !== undefined &&
+      sceneId !== null &&
+      isSceneDisplayedInBothGroups(sceneId, s),
+  );
   const isRecipient = useTabStore(
     (s) => sceneId !== null && acceptsStaging(sceneId, groupIndex, s),
   );
@@ -179,69 +200,112 @@ export function useAgentProseStaging(
   }, [sceneId, surfaceLatestProposal]);
 
   useEffect(() => {
-    failedStagingId.current = null;
-  }, [editor, sceneId]);
-
-  useEffect(() => {
-    if (
-      !editor ||
-      !sceneId ||
-      pending?.sceneId !== sceneId ||
-      !isRecipient ||
-      !idle ||
-      failedStagingId.current === pending.stagingId
-    ) {
+    if (!editor || !sceneId || pending?.sceneId !== sceneId || !isRecipient) {
       return;
     }
-    if (useInlineAiStore.getState().status !== "idle") return;
+    if (!idle || useInlineAiStore.getState().status !== "idle") return;
 
     const { stagingId, text, mode, replaceFrom, replaceTo } = pending;
+    const originalRange =
+      mode === "replace" && replaceFrom != null && replaceTo != null
+        ? { from: replaceFrom, to: replaceTo }
+        : null;
+    if (!isSplit) {
+      failedAttempt.current = null;
+      clearPending();
+      void showProvidedText(
+        text,
+        originalRange
+          ? { mode: "replace", stagingId, originalRange }
+          : {
+              mode: "insert",
+              stagingId,
+              insertPos:
+                mode === "insert"
+                  ? editor.state.selection.from
+                  : editor.state.doc.content.size,
+            },
+      );
+      return;
+    }
+
+    const key = documentKeyForEditor("scene", sceneId);
+    const hasUnsaved = () =>
+      useEditorSessionStore.getState().isDocumentDirty(key) ||
+      hasPendingOrFailedAutoSaveForDocument(key);
     let cancelled = false;
+    let attempting = false;
     const isCurrent = () =>
       !cancelled &&
+      !editor.isDestroyed &&
       useProseStagingStore.getState().pending === pending &&
-      acceptsStaging(sceneId, groupIndex, useTabStore.getState());
-    const opts: ProvidedTextOptions =
-      mode === "replace" && replaceFrom != null && replaceTo != null
-        ? {
-            mode: "replace",
-            stagingId,
-            isCurrent,
-            originalRange: { from: replaceFrom, to: replaceTo },
-          }
-        : {
-            mode: "insert",
-            stagingId,
-            isCurrent,
-            insertPos:
-              mode === "insert" ? undefined : editor.state.doc.content.size,
-          };
+      isSceneDisplayedInBothGroups(sceneId, useTabStore.getState()) &&
+      useTabStore.getState().activeGroupIndex === groupIndex;
     const finish = (started: boolean) => {
+      attempting = false;
       if (started && useProseStagingStore.getState().pending === pending) {
+        failedAttempt.current = null;
         clearPending();
-      } else if (
-        !started &&
-        isCurrent() &&
-        useInlineAiStore.getState().status === "idle"
-      ) {
-        failedStagingId.current = stagingId;
+      } else if (!started && isCurrent()) {
+        failedAttempt.current = {
+          editor,
+          pending,
+          doc: editor.state.doc,
+          unsaved: hasUnsaved(),
+        };
       }
     };
-    const started = showProvidedText(text, opts);
-    if (typeof started === "boolean") {
-      finish(started);
-    } else {
-      void started.then(finish).catch((error: unknown) => {
-        finish(false);
-        debugLog.warn(
-          "proseStaging",
-          "proposal の表示に失敗",
-          errorDetail(error),
-        );
-      });
-    }
+    const tryShow = () => {
+      if (
+        attempting ||
+        !isCurrent() ||
+        useInlineAiStore.getState().status !== "idle"
+      ) {
+        return;
+      }
+      const failed = failedAttempt.current;
+      if (failed?.editor === editor && failed.pending === pending) {
+        const unsaved = hasUnsaved();
+        const recovered = failed.unsaved && !unsaved;
+        failed.unsaved = unsaved;
+        if (!recovered && editor.state.doc.eq(failed.doc)) return;
+      }
+      attempting = true;
+      const started = showProvidedText(
+        text,
+        originalRange
+          ? { mode: "replace", stagingId, isCurrent, originalRange }
+          : {
+              mode: "insert",
+              stagingId,
+              isCurrent,
+              appendAtEnd: mode !== "insert",
+            },
+      );
+      if (typeof started === "boolean") {
+        finish(started);
+      } else {
+        void started.then(finish).catch((error: unknown) => {
+          finish(false);
+          debugLog.warn(
+            "proseStaging",
+            "proposal の表示に失敗",
+            errorDetail(error),
+          );
+        });
+      }
+    };
+    // 保存・transaction の処理中に、別の保存や差分を開始しない。
+    const retry = () => queueMicrotask(tryShow);
+    editor.on("transaction", retry);
+    const unsubscribeDirty = useEditorSessionStore.subscribe(retry);
+    const unsubscribeAutoSave = subscribeAutoSaveUnsavedState(retry);
+    tryShow();
     return () => {
       cancelled = true;
+      editor.off("transaction", retry);
+      unsubscribeDirty();
+      unsubscribeAutoSave();
     };
   }, [
     editor,
@@ -252,6 +316,7 @@ export function useAgentProseStaging(
     groupIndex,
     idle,
     isRecipient,
+    isSplit,
   ]);
 
   // 単一スロット pending は同一シーン複数 blocked のうち 1 件しか保持

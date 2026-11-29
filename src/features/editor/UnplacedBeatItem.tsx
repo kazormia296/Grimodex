@@ -1,5 +1,7 @@
 import { useRef, useState, useCallback } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
+import { Extension } from "@tiptap/core";
+import { Plugin } from "@tiptap/pm/state";
 import { GripVertical, MoreVertical } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useSortable } from "@dnd-kit/sortable";
@@ -14,12 +16,14 @@ import { BEAT_TYPES } from "@/features/editor/beat/beatTypes";
 import type { CodexMentionPopupState } from "@/features/codex/CodexMentionExtension";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { useLicenseEditableSync } from "@/features/license/useLicenseEditableSync";
+import { blockUnplacedBeatEditing } from "./inlineAi/inlineAiPeerGuard";
 
 interface UnplacedBeatItemProps {
   sceneId: string;
   beat: UnplacedBeat;
   mainEditor: TiptapEditor | null;
   setMentionPopup: (state: CodexMentionPopupState | null) => void;
+  locked?: boolean;
 }
 
 export function UnplacedBeatItem({
@@ -27,6 +31,7 @@ export function UnplacedBeatItem({
   beat,
   mainEditor,
   setMentionPopup,
+  locked = false,
 }: UnplacedBeatItemProps) {
   const { t } = useTranslation();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -63,14 +68,25 @@ export function UnplacedBeatItem({
   const extensions = createUnplacedBeatExtensions(setMentionPopup);
 
   const editor = useEditor({
-    extensions,
+    extensions: [
+      ...extensions,
+      Extension.create({
+        name: "unplacedBeatEditingLock",
+        addProseMirrorPlugins: () => [
+          new Plugin({
+            filterTransaction: (tr) =>
+              !tr.docChanged || !blockUnplacedBeatEditing(sceneId),
+          }),
+        ],
+      }),
+    ],
     content: beat.content?.length
       ? { type: "doc", content: [{ type: "paragraph", content: beat.content }] }
       : { type: "doc", content: [{ type: "paragraph" }] },
     onUpdate: handleUpdate,
   });
 
-  useLicenseEditableSync(editor);
+  useLicenseEditableSync(editor, locked);
 
   const handlePlaceAtEnd = useCallback(() => {
     if (mainEditor) placeBeatAtEnd(mainEditor, sceneId, beat);
@@ -104,6 +120,7 @@ export function UnplacedBeatItem({
   } = useSortable({
     id: beat.id,
     data: { beat, sceneId },
+    disabled: locked,
   });
 
   const sortableStyle: React.CSSProperties = {
@@ -123,6 +140,7 @@ export function UnplacedBeatItem({
         type="button"
         ref={setActivatorNodeRef}
         aria-label={t("editor.beat.unplacedDragHandle")}
+        disabled={locked}
         className="inline-flex h-4 cursor-grab items-center justify-center rounded px-0.5 text-muted-foreground/40 opacity-0 hover:bg-muted hover:text-muted-foreground group-hover:opacity-100 active:cursor-grabbing"
         {...attributes}
         {...listeners}
@@ -136,13 +154,14 @@ export function UnplacedBeatItem({
           type="button"
           data-testid={`unplaced-beat-type-chip-${beat.id}`}
           data-beat-type={beat.beatType}
+          disabled={locked}
           onClick={() => setTypeMenuOpen((v) => !v)}
           className="inline-flex h-4 items-center rounded bg-muted px-1 text-[10px] uppercase leading-none tracking-wide hover:bg-muted/80"
         >
           {t(`editor.beat.types.${beat.beatType}`, beat.beatType)}
         </button>
         <AnimatedDropdown
-          open={typeMenuOpen}
+          open={!locked && typeMenuOpen}
           onClose={() => setTypeMenuOpen(false)}
           containerRef={typeMenuRef}
           className="absolute left-0 top-5 z-50 min-w-[110px] rounded-md border border-border bg-popover py-1 shadow-md"
@@ -179,13 +198,14 @@ export function UnplacedBeatItem({
         <button
           type="button"
           data-testid={`beat-item-menu-${beat.id}`}
+          disabled={locked}
           onClick={() => setMenuOpen((v) => !v)}
           className="rounded p-0.5 opacity-0 hover:bg-muted group-hover:opacity-100"
         >
           <MoreVertical className="h-3 w-3" />
         </button>
         <AnimatedDropdown
-          open={menuOpen}
+          open={!locked && menuOpen}
           onClose={() => setMenuOpen(false)}
           containerRef={menuContainerRef}
           className="absolute right-0 top-5 z-50 min-w-[160px] rounded-md border border-border bg-popover py-1 shadow-md"

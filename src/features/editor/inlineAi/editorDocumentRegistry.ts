@@ -66,3 +66,13 @@ export function isSceneDisplayedInGroup(
     )
   );
 }
+
+export function isSceneDisplayedInBothGroups(
+  sceneId: string,
+  tabs: SceneTabs,
+): boolean {
+  return (
+    isSceneDisplayedInGroup(sceneId, 0, tabs) &&
+    isSceneDisplayedInGroup(sceneId, 1, tabs)
+  );
+}

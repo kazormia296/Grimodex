@@ -1,6 +1,15 @@
 import type { Editor } from "@tiptap/core";
-import type { EncodedDocumentKey } from "../document/documentKey";
-import { getEditorDocumentKey } from "./editorDocumentRegistry";
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
+import {
+  documentKeyForEditor,
+  encodeDocumentKey,
+  type EncodedDocumentKey,
+} from "../document/documentKey";
+import {
+  getEditorDocumentKey,
+  getSplitSceneEditors,
+} from "./editorDocumentRegistry";
 import { useInlineAiStore } from "./inlineAiStore";
 
 type InlineAiOwner = Pick<
@@ -27,6 +36,24 @@ export function isEditorLockedByInlineAiPeer(
   ai = useInlineAiStore.getState(),
 ): boolean {
   return isInlineAiPeerLocked(ai, editor, getEditorDocumentKey(editor));
+}
+
+export function isUnplacedBeatEditingLocked(
+  sceneId: string,
+  ai = useInlineAiStore.getState(),
+): boolean {
+  const key = encodeDocumentKey(documentKeyForEditor("scene", sceneId));
+  return (
+    ai.status !== "idle" &&
+    ai.activeDocumentKey === key &&
+    getSplitSceneEditors(key).length > 1
+  );
+}
+
+export function blockUnplacedBeatEditing(sceneId: string): boolean {
+  if (!isUnplacedBeatEditingLocked(sceneId)) return false;
+  toast.info(i18next.t("inlineAi.unplacedBeatsLocked"));
+  return true;
 }
 
 export function peerPersistedBindingDisposition({

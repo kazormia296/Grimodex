@@ -1,6 +1,9 @@
 import type { Editor } from "@tiptap/core";
 import { blockIfUnlicensed } from "@/features/license/gate";
-import { isEditorLockedByInlineAiPeer } from "../inlineAi/inlineAiPeerGuard";
+import {
+  blockUnplacedBeatEditing,
+  isEditorLockedByInlineAiPeer,
+} from "../inlineAi/inlineAiPeerGuard";
 // ライセンスゲートは本モジュールの各関数先頭で一括 enforcement する。
 // TipTap の editable:false はユーザー DOM 入力しか止めず、commands/dispatch に
 // よるプログラム的書き込み（配置ボタン・D&D・SceneBeatNodeView）は素通りする
@@ -155,6 +158,7 @@ export function placeBeatAtEnd(
     content: { type?: string; text?: string; [key: string]: unknown }[];
   },
 ): boolean {
+  if (blockUnplacedBeatEditing(sceneId)) return false;
   if (isEditorLockedByInlineAiPeer(editor)) return false;
   if (blockIfUnlicensed()) return false;
   const beatJSON = {
@@ -183,6 +187,7 @@ export function unplaceBeat(
   beatId: string,
   sceneId: string,
 ): boolean {
+  if (blockUnplacedBeatEditing(sceneId)) return false;
   if (isEditorLockedByInlineAiPeer(editor)) return false;
   if (blockIfUnlicensed()) return false;
   const beat = findBeatById(editor, beatId);
