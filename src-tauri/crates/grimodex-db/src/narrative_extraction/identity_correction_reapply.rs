@@ -195,8 +195,16 @@ pub fn identity_correction_rule_reapply_with_control(
 
             let mut candidates = load_candidates(conn, &payload.project_id)?;
             let target_surfaces = target_surfaces.into_iter().collect::<HashSet<_>>();
+            // 名前を直した提案は、直す前（最初の版）の表記でも対象にする（版は足さない）。
             candidates.retain(|candidate| {
-                target_surfaces.contains(&normalize_surface(&candidate.surface))
+                let original = candidate
+                    .origin_payload
+                    .as_ref()
+                    .and_then(|payload| payload.pointer("/reviewPayload/canonicalName"))
+                    .and_then(Value::as_str);
+                std::iter::once(candidate.surface.as_str())
+                    .chain(original)
+                    .any(|surface| target_surfaces.contains(&normalize_surface(surface)))
             });
             let batch_id = Uuid::new_v4().to_string();
             let context = ReapplyContext {
@@ -221,6 +229,12 @@ pub fn identity_correction_rule_reapply_with_control(
                     && !candidate.current_is_rule_bound_output
                 {
                     counts.held_by_author += 1;
+                    continue;
+                }
+                // 今の版の名前が規則の表記でない提案は名前を直したもの。結び先を変えず、
+                // 手を加えた側に数える。
+                if !target_surfaces.contains(&normalize_surface(&candidate.surface)) {
+                    counts.author_edited += 1;
                     continue;
                 }
                 if candidate.status == "unreviewed"
@@ -2279,5 +2293,73 @@ mod tests {
         let error = reapply(&db, "no-such-rule-revision").expect_err("unknown rule revision");
 
         assert_eq!(format!("{error:#}"), "identity correction reapply failed");
+    }
+
+    /// 今の版の名前を直した状態を作る（版 2 を足して指す）。
+    fn rename_proposal(conn: &Connection, proposal_id: &str) -> anyhow::Result<()> {
+        let revision_id = format!("{proposal_id}-r2");
+        let payload = bound_to("Someone else", "K0001").to_string();
+        conn.execute(
+            "INSERT INTO narrative_proposal_revisions
+                (id, proposal_id, revision_number, payload_json, origin_kind,
+                 reconciliation_envelope_json, reconciliation_envelope_digest,
+                 created_at, created_by)
+             SELECT ?1, proposal_id, 2, ?2, origin_kind, reconciliation_envelope_json,
+                    reconciliation_envelope_digest, created_at, created_by
+               FROM narrative_proposal_revisions WHERE id = ?3",
+            params![revision_id, payload, format!("{proposal_id}-r1")],
+        )?;
+        conn.execute(
+            "UPDATE narrative_proposals SET current_revision_id = ?1, payload_json = ?2
+              WHERE id = ?3",
+            params![revision_id, payload, proposal_id],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn renamed_proposals_are_counted_by_their_original_surface_and_left_unchanged() {
+        let ids = [
+            "renamed-open",
+            "renamed-approved",
+            "renamed-held",
+            "renamed-output",
+        ];
+        let db = fixture();
+        db.with_conn(|conn| {
+            for id in ids {
+                insert_fresh_proposal(conn, RUN_ONE, id)?;
+                rename_proposal(conn, id)?;
+            }
+            for (id, status) in [("renamed-approved", "approved"), ("renamed-held", "held")] {
+                conn.execute(
+                    "UPDATE narrative_proposals SET status = ?1 WHERE id = ?2",
+                    params![status, id],
+                )?;
+            }
+            // 今の版が適用の記録の output でも、名前が違えば結び先を変えない。
+            conn.execute(
+                "INSERT INTO identity_correction_applications
+                    (id, project_id, origin_proposal_revision_id, input_proposal_revision_id,
+                     output_proposal_revision_id, rule_revision_id, route, outcome, reason_code,
+                     reapply_batch_id, created_at)
+                 VALUES ('seed-renamed-output', ?1, 'renamed-output-r1', 'renamed-output-r1',
+                         'renamed-output-r2', 'rule-current', 'extraction', 'applied',
+                         'rule-bound', 'seed-batch', ?2)",
+                params![PROJECT_ID, NOW],
+            )?;
+            Ok(())
+        })
+        .expect("seed renamed proposals");
+        let before = ids.map(|id| proposal_state(&db, id));
+
+        let result = reapply(&db, "rule-current").expect("count renamed proposals");
+
+        assert_eq!(result["counts"]["authorEdited"], 2);
+        assert_eq!(result["counts"]["approved"], 1);
+        assert_eq!(result["counts"]["heldByAuthor"], 1);
+        assert_eq!(total_counts(&result), 4);
+        assert_eq!(ids.map(|id| proposal_state(&db, id)), before);
+        assert_eq!(reapply_application_count(&db), 0);
     }
 }
