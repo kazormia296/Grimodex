@@ -40,10 +40,16 @@ function decode<T>(wire: string, kind: RecordKind = "record"): T {
   for (const row of Array.isArray(records) ? records : [records]) {
     if (!isRecord(row)) continue;
     reviveDates(row, dateFields[kind]);
-    if (
-      kind === "observations" &&
-      Array.isArray(row.bufferedObservationChunks)
-    ) {
+    if (kind === "observations") {
+      for (const flag of [
+        "isObserving",
+        "isReflecting",
+        "isBufferingObservation",
+        "isBufferingReflection",
+      ]) {
+        if (row[flag] === 0 || row[flag] === 1) row[flag] = row[flag] === 1;
+      }
+      if (!Array.isArray(row.bufferedObservationChunks)) continue;
       for (const chunk of row.bufferedObservationChunks) {
         if (isRecord(chunk))
           reviveDates(chunk, ["createdAt", "lastObservedAt"]);
