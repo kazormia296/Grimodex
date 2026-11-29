@@ -243,6 +243,7 @@ export async function getSceneTimelineNeighbors(
 export async function getScene(
   ctx: CoreReadContext,
   params: Record<string, unknown>,
+  includeSourceBasis = false,
 ): Promise<CoreToolResult> {
   const id = String(params["id"] ?? "").trim();
   if (!id)
@@ -256,20 +257,32 @@ export async function getScene(
   const projectId = requireCoreProjectId(ctx);
   const db = ctx.getDb();
 
-  const [node] = await db
-    .select({
-      id: treeNodes.id,
-      title: treeNodes.title,
-      nodeType: treeNodes.nodeType,
-    })
-    .from(treeNodes)
-    .where(
-      and(
-        eq(treeNodes.id, id),
-        eq(treeNodes.projectId, projectId),
-        isNull(treeNodes.archivedAt),
-      ),
-    );
+  const fields = {
+    id: treeNodes.id,
+    title: treeNodes.title,
+    nodeType: treeNodes.nodeType,
+  };
+  const scope = and(
+    eq(treeNodes.id, id),
+    eq(treeNodes.projectId, projectId),
+    isNull(treeNodes.archivedAt),
+  );
+  // For a durable main read, body and OCC version must come from the same SQLite row.
+  // The renderer still goes through its pending editor-write barrier.
+  type Node = typeof treeNodes.$inferSelect;
+  type Scene = Pick<Node, "id" | "title" | "nodeType"> &
+    Partial<Pick<Node, "content" | "version">>;
+  const [node]: Scene[] =
+    includeSourceBasis && ctx.body.barrier === "none"
+      ? await db
+          .select({
+            ...fields,
+            content: treeNodes.content,
+            version: treeNodes.version,
+          })
+          .from(treeNodes)
+          .where(and(scope, eq(treeNodes.nodeType, "scene")))
+      : await db.select(fields).from(treeNodes).where(scope);
 
   if (!node || node.nodeType !== "scene") {
     return {
@@ -280,13 +293,27 @@ export async function getScene(
     };
   }
 
-  const rawContent = await ctx.body.readSceneBody(id);
+  const rawContent =
+    node.version === undefined
+      ? await ctx.body.readSceneBody(id)
+      : (node.content ?? "");
   const markdown = prosemirrorToText(rawContent);
   const content = { id, title: node.title, content: markdown };
   const json = JSON.stringify(content);
   return {
     name: "get_scene",
     content,
+    ...(node.version === undefined
+      ? {}
+      : {
+          sourceBasis: [
+            {
+              sourceKind: "tree_node",
+              sourceId: node.id,
+              version: String(node.version),
+            },
+          ],
+        }),
     summary: `Scene '${node.title}' (${markdown.length} chars)`,
     tokensUsed: ctx.countTokens(json),
   };

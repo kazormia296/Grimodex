@@ -11,6 +11,7 @@ export function createCodexEntryExecutors(
   ctx: CoreCodexEntryContext,
 ): Readonly<Record<CodexEntryToolName, CoreReadExecutor>> {
   return Object.freeze({
-    get_codex_entry: (params) => getCodexEntry(ctx, params),
+    get_codex_entry: (params, includeSourceBasis) =>
+      getCodexEntry(ctx, params, includeSourceBasis),
   });
 }

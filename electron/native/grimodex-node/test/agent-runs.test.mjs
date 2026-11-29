@@ -421,6 +421,77 @@ test("AgentRun reads the unfinished run by session", async (t) => {
   );
 });
 
+const memoryRun = { ...startPayload, route: "mastra", mastraMemoryTurn: true };
+const stepKey = {
+  runId,
+  projectId,
+  chatSessionId,
+  turnId: startPayload.turnId,
+  stepNumber: 1,
+};
+const memoryStep = {
+  ...stepKey,
+  sdkMessageId: "sdk-assistant",
+  calls: [
+    {
+      toolCallId: "call-read",
+      toolName: "get_scene",
+      args: { id: "scene" },
+      result: "Scene read result",
+      sourceBasis: [{ sourceKind: "scene", sourceId: "scene", version: "1" }],
+    },
+  ],
+};
+const stepReceipt = {
+  runId,
+  stepNumber: 1,
+  sdkMessageId: memoryStep.sdkMessageId,
+};
+
+test("Mastra step reads and writes use the Native AgentRun owner and exact turn", async (t) => {
+  const backend = await openWorkspace(t);
+  await backend.agentRunStart(memoryRun);
+  assert.equal(JSON.parse(await backend.memoryStepRead(stepKey)), null);
+  assert.deepEqual(
+    JSON.parse(await backend.memoryStepPersist(memoryStep)),
+    stepReceipt,
+  );
+  assert.deepEqual(
+    JSON.parse(await backend.memoryStepRead(stepKey)),
+    memoryStep,
+  );
+  await assert.rejects(
+    backend.memoryStepRead({ ...stepKey, turnId: "other-turn" }),
+    /MASTRA_STEP_SCOPE_MISMATCH/,
+  );
+  await assert.rejects(
+    backend.memoryStepPersist({ ...memoryStep, owner: "caller-owner" }),
+    /unknown field `owner`/,
+  );
+});
+
+test("a second process cannot read or overwrite the live owner's Mastra step", async (t) => {
+  const root = tempRoot();
+  const observer = await openWorkspace(t, root);
+  await withOwnerProcess(
+    root,
+    "memoryStepPersist",
+    memoryStep,
+    async (receipt) => {
+      assert.deepEqual(receipt, stepReceipt);
+      await assert.rejects(
+        observer.memoryStepRead(stepKey),
+        /AGENT_RUN_OWNER_MISMATCH/,
+      );
+      await assert.rejects(
+        observer.memoryStepPersist(memoryStep),
+        /AGENT_RUN_OWNER_MISMATCH/,
+      );
+    },
+    memoryRun,
+  );
+});
+
 test("Mastra AgentRuns can record, supersede and finish while resume is unavailable", async (t) => {
   const backend = await openWorkspace(t);
   const mastra = { ...startPayload, route: "mastra" };
@@ -436,6 +507,10 @@ test("Mastra AgentRuns can record, supersede and finish while resume is unavaila
     );
   };
   await backend.agentRunStart(mastra);
+  await assert.rejects(
+    backend.memoryStepRead(stepKey),
+    /MASTRA_STEP_SCOPE_MISMATCH/,
+  );
   await assertUnavailable(runId);
   await backend.agentRunAppendToolCalls({ runId, entries: [ledgerEntry] });
   await backend.agentRunInterrupt({

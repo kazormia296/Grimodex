@@ -1,6 +1,34 @@
 // Main 専用。renderer の command の契約（electron/shared/ipcContract.ts）には載せない（rendererIsolation の静的試験）。
+import type { AnalysisReadBasisEntryV1 } from "../../shared/agentRunTypes.js";
+
+export interface MemoryStepIdentity {
+  readonly runId: string;
+  readonly projectId: string;
+  readonly chatSessionId: string;
+  readonly turnId: string;
+}
+
+export interface MemoryStepCall {
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly args: Record<string, unknown>;
+  readonly result: unknown;
+  readonly sourceBasis?: readonly AnalysisReadBasisEntryV1[];
+}
+
+export interface MemoryStepRead extends MemoryStepIdentity {
+  readonly stepNumber: number;
+}
+
+export interface MemoryStepInput extends MemoryStepRead {
+  readonly sdkMessageId: string;
+  readonly calls: readonly MemoryStepCall[];
+}
+
 /** Main-only typed Mastra memory commands exposed by the Native backend. */
 export interface NapiMemoryBackendLike {
+  memoryStepPersist(payload: MemoryStepInput): Promise<string>;
+  memoryStepRead(payload: MemoryStepRead): Promise<string>;
   memoryEmbedTexts(language: string, texts: string[]): Promise<string>;
   memoryThreadRead(payload: unknown): Promise<string>;
   memoryThreadWrite(payload: unknown): Promise<string>;
@@ -16,9 +44,16 @@ export interface NapiMemoryBackendLike {
 
 /** Main-only typed Mastra vector commands exposed by the Native backend. */
 export interface NapiMemoryVectorBackendLike {
-  memoryVectorCreateIndex(indexName: string, dimension: number): Promise<string>;
+  memoryVectorCreateIndex(
+    indexName: string,
+    dimension: number,
+  ): Promise<string>;
   memoryVectorUpsert(indexName: string, vectors: unknown): Promise<string>;
-  memoryVectorQuery(indexName: string, query: number[], topK: number): Promise<string>;
+  memoryVectorQuery(
+    indexName: string,
+    query: number[],
+    topK: number,
+  ): Promise<string>;
   memoryVectorListIndexes(): Promise<string>;
   memoryVectorDescribeIndex(indexName: string): Promise<string>;
   memoryVectorDeleteIndex(indexName: string): Promise<string>;
@@ -50,6 +85,8 @@ export function scopeMemoryBackend(
       run(() => method.apply(backend, args));
   return {
     [memoryScope]: true,
+    memoryStepPersist: bind(backend.memoryStepPersist),
+    memoryStepRead: bind(backend.memoryStepRead),
     memoryEmbedTexts: bind(backend.memoryEmbedTexts),
     memoryThreadRead: bind(backend.memoryThreadRead),
     memoryThreadWrite: bind(backend.memoryThreadWrite),

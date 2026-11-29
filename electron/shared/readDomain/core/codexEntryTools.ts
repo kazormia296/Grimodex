@@ -94,6 +94,7 @@ export function assembleCodexEntry(
 export async function getCodexEntry(
   ctx: CoreCodexEntryContext,
   params: Record<string, unknown>,
+  includeSourceBasis = false,
 ): Promise<CoreToolResult> {
   const id = String(params["id"] ?? "").trim();
   if (!id) {
@@ -149,7 +150,7 @@ export async function getCodexEntry(
     sceneId: ctx.getTreeState().activeSceneId,
   });
 
-  return assembleCodexEntry(
+  const result = assembleCodexEntry(
     {
       id: entry.id,
       name: entry.name,
@@ -162,4 +163,17 @@ export async function getCodexEntry(
     children,
     ctx,
   );
+  if (!includeSourceBasis) return result;
+  // This version identifies the visible entry row whose identity fields were read.
+  // A phase or a child has its own revision; the stamp grants no write authority.
+  return {
+    ...result,
+    sourceBasis: [
+      {
+        sourceKind: "codex_entry",
+        sourceId: entry.id,
+        version: String(entry.version),
+      },
+    ],
+  };
 }

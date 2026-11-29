@@ -225,6 +225,85 @@ function fixture(
 }
 
 describe("AgentRun recorder", () => {
+  it("binds memory only to the admitted live Mastra Run for this sender, turn and conversation", async () => {
+    for (const input of [turn, { ...turn, route: "mastra" as const }]) {
+      const { recorder } = fixture();
+      await recorder.start(input);
+      expect(recorder.resolveMastraMemoryRun(turn)).toBeUndefined();
+    }
+    const { recorder, backend } = fixture();
+    expect(await recorder.start({ ...turn, mastraMemoryTurn: true })).toEqual({
+      kind: "unrecorded",
+    });
+    expect(backend.agentRunStart).not.toHaveBeenCalled();
+    const key = { ...turn, operationId: "admitted" };
+    await recorder.start({ ...key, route: "mastra", mastraMemoryTurn: true });
+    expect(backend.agentRunStart).toHaveBeenCalledWith(
+      expect.objectContaining({ mastraMemoryTurn: true }),
+    );
+    expect(recorder.resolveMastraMemoryRun(key)).toBe("run-1");
+    for (const change of [
+      { senderId: 88 },
+      { operationId: "other" },
+      { projectId: "other" },
+      { chatSessionId: "other" },
+      { assistantMessageId: "other" },
+    ]) {
+      expect(
+        recorder.resolveMastraMemoryRun({ ...key, ...change }),
+      ).toBeUndefined();
+    }
+    await recorder.interrupt(key, "renderer_lost");
+    expect(recorder.resolveMastraMemoryRun(key)).toBeUndefined();
+  });
+
+  it("withholds the M Run while a state change is pending or its receipt is unknown", async () => {
+    const { recorder, backend } = fixture();
+    const key = { ...turn, route: "mastra" as const, mastraMemoryTurn: true };
+    await recorder.start(key);
+    expect(recorder.resolveMastraMemoryRun(key)).toBe("run-1");
+    const receipt = defer();
+    backend.agentRunInterrupt.mockImplementationOnce(async () => {
+      await receipt.promise;
+      throw new Error("lost receipt");
+    });
+    const interrupted = recorder.interrupt(key, "renderer_lost");
+    expect(recorder.resolveMastraMemoryRun(key)).toBeUndefined();
+    receipt.release();
+    await expect(interrupted).rejects.toThrow();
+    // Cached status still says running, but the recorder must first refresh it.
+    expect(recorder.resolveMastraMemoryRun(key)).toBeUndefined();
+    expect(backend.agentRunGetStatus).not.toHaveBeenCalled();
+    await recorder.interrupt(key, "renderer_lost");
+    expect(backend.agentRunGetStatus).toHaveBeenCalledWith({ runId: "run-1" });
+    expect(recorder.resolveMastraMemoryRun(key)).toBeUndefined();
+  });
+
+  it("keeps a pending lookup read-only and recognizes only the matching waiting state", async () => {
+    const { recorder, backend } = fixture();
+    const key = { ...turn, route: "mastra" as const, mastraMemoryTurn: true };
+    await recorder.start(key);
+    const receipt = defer();
+    backend.agentRunGetPendingApproval.mockImplementationOnce(async () => {
+      await receipt.promise;
+      return "null";
+    });
+    const read = recorder.getPendingApproval("run-1");
+    expect(recorder.resolveMastraMemoryRun(key)).toBe("run-1");
+    receipt.release();
+    await read;
+    const opening = recorder.openApproval({ ...approval, expectedVersion: 0 });
+    expect(recorder.resolveMastraMemoryRun(key)).toBeUndefined();
+    await opening;
+    expect(recorder.resolveMastraMemoryRun(key)).toBeUndefined();
+    expect(
+      recorder.resolveMastraMemoryRun(key, "waiting_user"),
+    ).toBeUndefined();
+    expect(recorder.resolveMastraMemoryRun(key, "waiting_approval")).toBe(
+      "run-1",
+    );
+  });
+
   it("makes no Native call with the flag closed, including through existing handles", async () => {
     const { backend, recorder, recordedRun, disable } = fixture();
     const { transact } = await recordedRun();

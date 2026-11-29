@@ -64,6 +64,8 @@ function turn(
 function mockBackend(): NapiMemoryBackendLike & NapiMemoryVectorBackendLike {
   return {
     memoryEmbedTexts: vi.fn(),
+    memoryStepPersist: vi.fn(),
+    memoryStepRead: vi.fn(),
     memoryThreadRead: vi
       .fn()
       .mockResolvedValue('{"id":"s1","resourceId":"r1"}'),
