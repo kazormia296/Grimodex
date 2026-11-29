@@ -16,6 +16,7 @@ use crate::{
 use super::{
     identity_correction_apply::{
         append_application_change_feed, bind_payload_to_rule_entry, insert_application_record,
+        ApplicationRecord,
         is_stale_append_error, proposal_set_summary, saved_catalog_ref_for_entry, Outcome,
     },
     models::{AppendRevisionPayload, ReconciliationEnvelopeInheritance},
@@ -54,6 +55,24 @@ pub struct IdentityCorrectionRuleReapplyCounts {
     pub related_decided: usize,
     pub entry_unavailable: usize,
     pub unsupported: usize,
+}
+
+/// 1 回の命令で変わらない値。
+struct ReapplyContext<'a> {
+    project_id: &'a str,
+    batch_id: &'a str,
+}
+
+/// 依存する関係の今の状態。
+struct RelatedRow {
+    status: String,
+    current_revision_id: String,
+    payload_json: Option<String>,
+    origin_revision_id: Option<String>,
+    envelope_digest: Option<String>,
+    decision_json: Option<String>,
+    is_applied: bool,
+    origin_kind: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -171,7 +190,7 @@ pub fn identity_correction_rule_reapply_with_control(
             let target_surfaces =
                 trigger_rule_surfaces(conn, &payload.project_id, &payload.rule_revision_id)?;
             if target_surfaces.is_empty() {
-                return Ok(to_value(IdentityCorrectionRuleReapplyCounts::default())?);
+                return to_value(IdentityCorrectionRuleReapplyCounts::default());
             }
 
             let mut candidates = load_candidates(conn, &payload.project_id)?;
@@ -180,6 +199,10 @@ pub fn identity_correction_rule_reapply_with_control(
                 target_surfaces.contains(&normalize_surface(&candidate.surface))
             });
             let batch_id = Uuid::new_v4().to_string();
+            let context = ReapplyContext {
+                project_id: &payload.project_id,
+                batch_id: &batch_id,
+            };
             let mut counts = IdentityCorrectionRuleReapplyCounts::default();
             let mut catalog_tokens = CatalogTokenMemo::new();
             let mut application_ids_by_run = BTreeMap::<String, Vec<String>>::new();
@@ -324,12 +347,11 @@ pub fn identity_correction_rule_reapply_with_control(
                     increment_count(&mut counts, kind);
                     record_without_revision(
                         conn,
-                        &payload.project_id,
+                        &context,
                         &candidate,
                         &rule_revision_ids,
                         outcome,
                         reason,
-                        &batch_id,
                         &mut application_ids_by_run,
                     )?;
                     continue;
@@ -373,20 +395,18 @@ pub fn identity_correction_rule_reapply_with_control(
                 );
                 match appended {
                     Ok(output_revision_ids) => {
-                        let (outcome, reason_code, count_kind) = match restore_reason {
-                            Some(reason) => (Outcome::Applied, reason.reason_code(), "restored"),
-                            None => (Outcome::Applied, Outcome::Applied.reason_code(), "bound"),
+                        let (reason_code, count_kind) = match restore_reason {
+                            Some(reason) => (reason.reason_code(), "restored"),
+                            None => (Outcome::Applied.reason_code(), "bound"),
                         };
                         let mut new_application_ids = record_revision_outputs(
                             conn,
-                            &payload.project_id,
+                            &context,
                             &candidate,
                             &related,
                             &rule_revision_ids,
                             &output_revision_ids,
-                            outcome,
                             reason_code,
-                            &batch_id,
                         )?;
                         conn.execute_batch(&format!("RELEASE SAVEPOINT {APPEND_SAVEPOINT}"))?;
                         application_ids_by_run
@@ -402,12 +422,11 @@ pub fn identity_correction_rule_reapply_with_control(
                         counts.stale += 1;
                         record_without_revision(
                             conn,
-                            &payload.project_id,
+                            &context,
                             &candidate,
                             &rule_revision_ids,
                             Outcome::Stale,
                             Outcome::Stale.reason_code(),
-                            &batch_id,
                             &mut application_ids_by_run,
                         )?;
                     }
@@ -699,16 +718,7 @@ fn related_proposals(
     relation_ids.dedup();
     let mut auto_satisfied = Vec::new();
     for relation_id in relation_ids {
-        let row: Option<(
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            bool,
-            Option<String>,
-        )> = conn
+        let row: Option<RelatedRow> = conn
             .query_row(
                 "SELECT p.status, p.current_revision_id, current_revision.payload_json,
                         origin_revision.id, current_revision.reconciliation_envelope_digest,
@@ -731,29 +741,29 @@ fn related_proposals(
                     AND ps.run_id = ?3 AND p.kind = 'codex.relation.create'",
                 params![relation_id, proposal_set_id, run_id],
                 |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                        row.get(7)?,
-                    ))
+                    Ok(RelatedRow {
+                        status: row.get(0)?,
+                        current_revision_id: row.get(1)?,
+                        payload_json: row.get(2)?,
+                        origin_revision_id: row.get(3)?,
+                        envelope_digest: row.get(4)?,
+                        decision_json: row.get(5)?,
+                        is_applied: row.get(6)?,
+                        origin_kind: row.get(7)?,
+                    })
                 },
             )
             .optional()?;
-        let Some((
+        let Some(RelatedRow {
             status,
             current_revision_id,
             payload_json,
             origin_revision_id,
-            digest,
-            raw_decision_json,
+            envelope_digest: digest,
+            decision_json: raw_decision_json,
             is_applied,
             origin_kind,
-        )) = row
+        }) = row
         else {
             continue;
         };
@@ -863,12 +873,11 @@ fn appended_revision_id(result: Value) -> anyhow::Result<String> {
 
 fn record_without_revision(
     conn: &Connection,
-    project_id: &str,
+    context: &ReapplyContext<'_>,
     candidate: &Candidate,
     rule_revision_ids: &[String],
     outcome: Outcome,
     reason_code: &str,
-    batch_id: &str,
     application_ids_by_run: &mut BTreeMap<String, Vec<String>>,
 ) -> anyhow::Result<()> {
     let origin_revision_id = candidate
@@ -881,15 +890,17 @@ fn record_without_revision(
             .or_default()
             .push(insert_application_record(
                 conn,
-                project_id,
-                origin_revision_id,
-                &candidate.current_revision_id,
-                None,
-                rule_revision_id,
-                APPLICATION_ROUTE,
-                outcome,
-                reason_code,
-                batch_id,
+                &ApplicationRecord {
+                    project_id: context.project_id,
+                    origin_proposal_revision_id: origin_revision_id,
+                    input_proposal_revision_id: &candidate.current_revision_id,
+                    output_proposal_revision_id: None,
+                    rule_revision_id,
+                    route: APPLICATION_ROUTE,
+                    outcome,
+                    reason_code,
+                    reapply_batch_id: context.batch_id,
+                },
             )?);
     }
     Ok(())
@@ -897,14 +908,12 @@ fn record_without_revision(
 
 fn record_revision_outputs(
     conn: &Connection,
-    project_id: &str,
+    context: &ReapplyContext<'_>,
     candidate: &Candidate,
     related: &[ReapplyRelation],
     rule_revision_ids: &[String],
     output_revision_ids: &[String],
-    outcome: Outcome,
     reason_code: &str,
-    batch_id: &str,
 ) -> anyhow::Result<Vec<String>> {
     anyhow::ensure!(
         output_revision_ids.len() == related.len() + 1,
@@ -930,15 +939,17 @@ fn record_revision_outputs(
         for rule_revision_id in rule_revision_ids {
             application_ids.push(insert_application_record(
                 conn,
-                project_id,
-                origin_id,
-                input_revision_id,
-                Some(output_revision_id),
-                rule_revision_id,
-                APPLICATION_ROUTE,
-                outcome,
-                reason_code,
-                batch_id,
+                &ApplicationRecord {
+                    project_id: context.project_id,
+                    origin_proposal_revision_id: origin_id,
+                    input_proposal_revision_id: input_revision_id,
+                    output_proposal_revision_id: Some(output_revision_id),
+                    rule_revision_id,
+                    route: APPLICATION_ROUTE,
+                    outcome: Outcome::Applied,
+                    reason_code,
+                    reapply_batch_id: context.batch_id,
+                },
             )?);
         }
     }
@@ -1069,6 +1080,7 @@ mod tests {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)] // 試験の行を並べる補助
     fn insert_rule(
         conn: &Connection,
         revision_id: &str,
@@ -1192,6 +1204,7 @@ mod tests {
         Ok((validated.canonical_json, validated.digest))
     }
 
+    #[allow(clippy::too_many_arguments)] // 試験の行を並べる補助
     fn insert_entity(
         conn: &Connection,
         run_id: &str,
@@ -1358,7 +1371,9 @@ mod tests {
             |row| row.get(0),
         )?;
         let mut summary: Value = serde_json::from_str(&raw)?;
-        summary["relationDependencies"] = json!({});
+        if summary.get("relationDependencies").is_none() {
+            summary["relationDependencies"] = json!({});
+        }
         summary["relationDependencies"][relation_id] = json!([{"proposalId": proposal_id}]);
         conn.execute(
             "UPDATE narrative_proposal_sets SET summary_json = ?1 WHERE id = ?2",
@@ -1366,6 +1381,19 @@ mod tests {
         )?;
         Ok(())
     }
+
+    /// 適用の記録の 1 行（project、origin、input、output、規則の版、route、outcome、理由、batch）。
+    type ApplicationRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    );
 
     fn reapply(db: &Database, rule_revision_id: &str) -> anyhow::Result<Value> {
         identity_correction_rule_reapply(
@@ -1919,17 +1947,7 @@ mod tests {
         assert_eq!(result["counts"]["bound"], 1);
         let records = db
             .with_conn(|conn| {
-                let rows: Vec<(
-                    String,
-                    String,
-                    String,
-                    String,
-                    String,
-                    String,
-                    String,
-                    String,
-                    String,
-                )> = conn
+                let rows: Vec<ApplicationRow> = conn
                     .prepare(
                         "SELECT project_id, origin_proposal_revision_id, input_proposal_revision_id,
                                 output_proposal_revision_id, rule_revision_id, route, outcome,
@@ -2006,5 +2024,257 @@ mod tests {
             proposal_state(&db, "new-surface").3["reviewPayload"]["binding"]["entityRef"],
             "K0002"
         );
+    }
+
+    fn insert_fresh_proposal(
+        conn: &Connection,
+        run_id: &str,
+        proposal_id: &str,
+    ) -> anyhow::Result<()> {
+        insert_entity(
+            conn,
+            run_id,
+            proposal_id,
+            "Mira",
+            "unreviewed",
+            create_new("Mira")["reviewPayload"]["binding"].clone(),
+            Value::Null,
+            1,
+            false,
+            "enveloped",
+            &["scene-1"],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn leaves_other_surfaces_closed_runs_and_other_projects_untouched() {
+        const OTHER_PATH_RUN: &str = "reapply-run-other-path";
+        const CLOSED_RUN: &str = "reapply-run-closed";
+        const OTHER_PROJECT_RUN: &str = "reapply-run-other-project";
+        let outside = ["other-path", "closed-run", "other-project-run"];
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, title) VALUES ('other-project', 'Other')",
+                [],
+            )?;
+            for run_id in [OTHER_PATH_RUN, CLOSED_RUN, OTHER_PROJECT_RUN] {
+                create_run(conn, run_id, "running")?;
+            }
+            insert_fresh_proposal(conn, RUN_ONE, "in-scope")?;
+            insert_fresh_proposal(conn, OTHER_PATH_RUN, outside[0])?;
+            insert_fresh_proposal(conn, CLOSED_RUN, outside[1])?;
+            insert_fresh_proposal(conn, OTHER_PROJECT_RUN, outside[2])?;
+            conn.execute(
+                "UPDATE narrative_extraction_runs SET surface_path_id = 'chronicle/extract'
+                  WHERE id = ?1",
+                [OTHER_PATH_RUN],
+            )?;
+            conn.execute(
+                "UPDATE narrative_extraction_runs SET status = 'cancelled' WHERE id = ?1",
+                [CLOSED_RUN],
+            )?;
+            conn.execute(
+                "UPDATE narrative_proposal_sets SET project_id = 'other-project' WHERE run_id = ?1",
+                [OTHER_PROJECT_RUN],
+            )?;
+            conn.execute(
+                "UPDATE narrative_extraction_runs SET project_id = 'other-project' WHERE id = ?1",
+                [OTHER_PROJECT_RUN],
+            )?;
+            Ok(())
+        })
+        .expect("seed proposals outside the target");
+        let before = outside.map(|proposal_id| proposal_state(&db, proposal_id));
+
+        let result = reapply(&db, "rule-current").expect("reapply inside the target only");
+
+        assert_eq!(result["counts"]["bound"], 1);
+        let total: u64 = result["counts"]
+            .as_object()
+            .expect("counts object")
+            .values()
+            .filter_map(Value::as_u64)
+            .sum();
+        assert_eq!(total, 1);
+        assert_eq!(outside.map(|proposal_id| proposal_state(&db, proposal_id)), before);
+        assert_eq!(reapply_application_count(&db), 1);
+    }
+
+    #[test]
+    fn repeating_the_same_command_appends_no_revision() {
+        let db = fixture();
+        db.with_conn(|conn| insert_fresh_proposal(conn, RUN_ONE, "repeated"))
+            .expect("seed proposal");
+        let revision_count = |db: &Database| -> i64 {
+            db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM narrative_proposal_revisions",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("count revisions")
+        };
+
+        let first = reapply(&db, "rule-current").expect("first reapply");
+        assert_eq!(first["counts"]["bound"], 1);
+        let state = proposal_state(&db, "repeated");
+        let revisions = revision_count(&db);
+
+        let second = reapply(&db, "rule-current").expect("second reapply");
+        assert_eq!(second["counts"]["bound"], 0);
+        assert_eq!(second["counts"]["unchanged"], 1);
+        assert_eq!(second["counts"]["authorEdited"], 0);
+        assert_eq!(proposal_state(&db, "repeated"), state);
+        assert_eq!(revision_count(&db), revisions);
+        // 版を足さない行の記録は、呼ぶたびに 1 行増える。
+        assert_eq!(reapply_application_count(&db), 2);
+    }
+
+    fn mark_applied(conn: &Connection, proposal_id: &str) -> anyhow::Result<()> {
+        conn.execute(
+            "INSERT INTO narrative_proposal_applications
+                (id, commit_id, proposal_id, revision_id, applied_entity_kind,
+                 applied_entity_id, created_at)
+             VALUES (?1, 'test-commit', ?2, ?3, 'codex-entry', 'entry-1', ?4)",
+            params![
+                format!("applied-{proposal_id}"),
+                proposal_id,
+                format!("{proposal_id}-r1"),
+                NOW
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn total_counts(result: &Value) -> u64 {
+        result["counts"]
+            .as_object()
+            .expect("counts object")
+            .values()
+            .filter_map(Value::as_u64)
+            .sum()
+    }
+
+    #[test]
+    fn applied_and_rejected_proposals_are_neither_counted_nor_touched() {
+        let db = fixture();
+        db.with_conn(|conn| {
+            insert_fresh_proposal(conn, RUN_ONE, "applied-one")?;
+            mark_applied(conn, "applied-one")?;
+            insert_fresh_proposal(conn, RUN_ONE, "rejected-one")?;
+            conn.execute(
+                "UPDATE narrative_proposals SET status = 'rejected' WHERE id = 'rejected-one'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed excluded proposals");
+        let before = ["applied-one", "rejected-one"].map(|id| proposal_state(&db, id));
+
+        let result = reapply(&db, "rule-current").expect("skip excluded proposals");
+
+        assert_eq!(total_counts(&result), 0);
+        assert_eq!(
+            ["applied-one", "rejected-one"].map(|id| proposal_state(&db, id)),
+            before
+        );
+        assert_eq!(reapply_application_count(&db), 0);
+    }
+
+    #[test]
+    fn decided_or_applied_dependents_block_reapply() {
+        let kinds = ["approved", "rejected", "held", "applied", "decided"];
+        let db = fixture();
+        db.with_conn(|conn| {
+            for kind in kinds {
+                let entity = format!("entity-{kind}");
+                let relation = format!("relation-{kind}");
+                insert_fresh_proposal(conn, RUN_ONE, &entity)?;
+                let status = match kind {
+                    "approved" | "rejected" | "held" => kind,
+                    _ => "unreviewed",
+                };
+                // "decided" は、状態は確認待ちのまま今の版に作者の決定が残る場合。
+                let reason = (kind == "decided").then_some("author-decided");
+                insert_relation(conn, RUN_ONE, &relation, status, reason)?;
+                if kind == "applied" {
+                    mark_applied(conn, &relation)?;
+                }
+                add_relation_dependency(conn, RUN_ONE, &relation, &entity)?;
+            }
+            Ok(())
+        })
+        .expect("seed decided dependencies");
+
+        let result = reapply(&db, "rule-current").expect("keep decided dependencies");
+
+        assert_eq!(result["counts"]["relatedDecided"], 5);
+        assert_eq!(total_counts(&result), 5);
+        for kind in kinds {
+            assert_eq!(
+                proposal_state(&db, &format!("entity-{kind}")).1,
+                format!("entity-{kind}-r1"),
+                "{kind}"
+            );
+        }
+        assert_eq!(reapply_application_count(&db), 0);
+    }
+
+    #[test]
+    fn an_unavailable_entry_rule_only_counts_when_no_other_rule_binds() {
+        let db = fixture();
+        db.with_conn(|conn| {
+            for (rule, surface) in [("mira-gone", "Mira"), ("gone-only", "Gone")] {
+                insert_rule(
+                    conn,
+                    rule,
+                    rule,
+                    1,
+                    None,
+                    "active",
+                    "any",
+                    None,
+                    surface,
+                    "deleted-entry",
+                )?;
+            }
+            insert_fresh_proposal(conn, RUN_ONE, "bindable")?;
+            insert_entity(
+                conn,
+                RUN_ONE,
+                "unbindable",
+                "Gone",
+                "unreviewed",
+                create_new("Gone")["reviewPayload"]["binding"].clone(),
+                Value::Null,
+                1,
+                false,
+                "enveloped",
+                &["scene-1"],
+            )?;
+            Ok(())
+        })
+        .expect("seed unavailable entry rules");
+
+        let bindable = reapply(&db, "rule-current").expect("bind through the usable rule");
+        assert_eq!(bindable["counts"]["bound"], 1);
+        assert_eq!(bindable["counts"]["entryUnavailable"], 0);
+
+        let unbindable = reapply(&db, "gone-only").expect("count the unusable rule");
+        assert_eq!(unbindable["counts"]["entryUnavailable"], 1);
+        assert_eq!(total_counts(&unbindable), 1);
+        assert_eq!(proposal_state(&db, "unbindable").1, "unbindable-r1");
+    }
+
+    #[test]
+    fn failures_are_folded_into_a_fixed_message() {
+        let db = fixture();
+
+        let error = reapply(&db, "no-such-rule-revision").expect_err("unknown rule revision");
+
+        assert_eq!(format!("{error:#}"), "identity correction reapply failed");
     }
 }

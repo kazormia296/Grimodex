@@ -334,15 +334,17 @@ pub fn identity_correction_extraction_apply_with_control(
                 for rule_revision_id in &item.rule_revision_ids {
                     application_ids.push(insert_application_record(
                         conn,
-                        &payload.project_id,
-                        &lineage.origin_revision_id,
-                        &input_revision_id,
-                        revision_id.as_deref(),
-                        rule_revision_id,
-                        APPLICATION_ROUTE,
-                        outcome,
-                        stale_reason.unwrap_or_else(|| outcome.reason_code()),
-                        &payload.run_id,
+                        &ApplicationRecord {
+                            project_id: &payload.project_id,
+                            origin_proposal_revision_id: &lineage.origin_revision_id,
+                            input_proposal_revision_id: &input_revision_id,
+                            output_proposal_revision_id: revision_id.as_deref(),
+                            rule_revision_id,
+                            route: APPLICATION_ROUTE,
+                            outcome,
+                            reason_code: stale_reason.unwrap_or_else(|| outcome.reason_code()),
+                            reapply_batch_id: &payload.run_id,
+                        },
                     )?);
                 }
 
@@ -744,17 +746,22 @@ pub(super) fn saved_catalog_ref_for_entry<'a>(
         .as_str()
 }
 
+/// `identity_correction_applications` の 1 行。同じ型の ID が並ぶので名前で渡す。
+pub(super) struct ApplicationRecord<'a> {
+    pub(super) project_id: &'a str,
+    pub(super) origin_proposal_revision_id: &'a str,
+    pub(super) input_proposal_revision_id: &'a str,
+    pub(super) output_proposal_revision_id: Option<&'a str>,
+    pub(super) rule_revision_id: &'a str,
+    pub(super) route: &'a str,
+    pub(super) outcome: Outcome,
+    pub(super) reason_code: &'a str,
+    pub(super) reapply_batch_id: &'a str,
+}
+
 pub(super) fn insert_application_record(
     conn: &Connection,
-    project_id: &str,
-    origin_proposal_revision_id: &str,
-    input_proposal_revision_id: &str,
-    output_proposal_revision_id: Option<&str>,
-    rule_revision_id: &str,
-    route: &str,
-    outcome: Outcome,
-    reason_code: &str,
-    reapply_batch_id: &str,
+    record: &ApplicationRecord<'_>,
 ) -> anyhow::Result<String> {
     let application_id = Uuid::new_v4().to_string();
     conn.execute(
@@ -766,15 +773,15 @@ pub(super) fn insert_application_record(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             application_id,
-            project_id,
-            origin_proposal_revision_id,
-            input_proposal_revision_id,
-            output_proposal_revision_id,
-            rule_revision_id,
-            route,
-            outcome.as_str(),
-            reason_code,
-            reapply_batch_id,
+            record.project_id,
+            record.origin_proposal_revision_id,
+            record.input_proposal_revision_id,
+            record.output_proposal_revision_id,
+            record.rule_revision_id,
+            record.route,
+            record.outcome.as_str(),
+            record.reason_code,
+            record.reapply_batch_id,
             Utc::now().to_rfc3339(),
         ],
     )?;
