@@ -355,6 +355,19 @@ async function waitForSaved() {
   await nextFrame();
 }
 
+/**
+ * `type` の間だけ時計（Date）を止める。editor の scheduler は期限を `Date.now()` で
+ * 判定するので、打鍵が遅くても debounce（300 ms）は切れない。timer は本物のまま。
+ */
+async function typeWithFrozenClock(type: () => Promise<void>) {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    await type();
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
 const KEY = { kind: "tree", id: SCENE_ID, storage: "database" } as const;
 const isDirty = () => useEditorSessionStore.getState().isDocumentDirty(KEY);
 
@@ -365,7 +378,7 @@ describe("LinearSceneBlock の autosave と editor focus（実 Chromium）", () 
     editor.commands.focus("end");
     await nextFrame();
     expect(document.activeElement).toBe(pm);
-    await userEvent.keyboard("AB");
+    await typeWithFrozenClock(() => userEvent.keyboard("AB"));
     await waitForSaved();
     expect(h.saves).toHaveLength(1);
     expect(h.saves[0]).toMatchObject({ editable: true });

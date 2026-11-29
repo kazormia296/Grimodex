@@ -409,6 +409,19 @@ async function waitForSaved() {
   await nextFrame();
 }
 
+/**
+ * `type` の間だけ時計（Date）を止める。editor の scheduler は期限を `Date.now()` で
+ * 判定するので、打鍵が遅くても debounce（300 ms）は切れない。timer は本物のまま。
+ */
+async function typeWithFrozenClock(type: () => Promise<void>) {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    await type();
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
 async function typeAndSave(
   mode: "electron" | "web",
 ): Promise<{ editor: TiptapEditor; pm: HTMLElement }> {
@@ -418,7 +431,7 @@ async function typeAndSave(
   await nextFrame();
   // 前提：focus は editor にあり、実キー入力が本文に入る。
   expect(document.activeElement).toBe(pm);
-  await userEvent.keyboard("AB");
+  await typeWithFrozenClock(() => userEvent.keyboard("AB"));
   expect(editor.state.doc.textContent).toBe("startAB");
   return { editor, pm };
 }
@@ -460,7 +473,7 @@ describe("EditorPane の autosave と editor focus（実 Chromium）", () => {
     await waitForSaved();
     for (const chunk of ["CD", "EF"]) {
       expect(document.activeElement).toBe(pm);
-      await userEvent.keyboard(chunk);
+      await typeWithFrozenClock(() => userEvent.keyboard(chunk));
       await waitForSaved();
     }
     expect(document.activeElement).toBe(pm);
@@ -513,11 +526,19 @@ describe("EditorPane の autosave と editor focus（実 Chromium）", () => {
     editor.commands.focus("end");
     await nextFrame();
     // 300 ms の debounce より短い間隔で打ち続ける（1 打ごとに timer が再武装される）。
-    for (const ch of "ABCDEFGH") {
-      await userEvent.keyboard(ch);
-      await sleep(120);
+    // 時計（Date）は止めて 1 打ごとに 120 ms だけ進める。打鍵が実時間で遅れても間隔は
+    // 変わらない。timer は本物なので sleep の間に発火し、再武装されていなければ保存が走る。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      for (const ch of "ABCDEFGH") {
+        await userEvent.keyboard(ch);
+        await sleep(120);
+        vi.setSystemTime(Date.now() + 120);
+      }
+      expect(h.saves).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
     }
-    expect(h.saves).toHaveLength(0);
     expect(document.activeElement).toBe(pm);
     expect(editor.state.doc.textContent).toBe("startABCDEFGH");
     // 手を止めると autosave が走る。editor は writable のままで focus も残る。
@@ -783,9 +804,11 @@ describe("EAR-25：手動保存（Ctrl+S）の flush は editor を閉じない�
     const { editor } = await mountPane();
     editor.commands.focus("end");
     await nextFrame();
-    await userEvent.keyboard("AB");
     // debounce（300 ms）の前に手動保存する。flush が保存を始めて応答を待つ。
-    await userEvent.keyboard("{Control>}s{/Control}");
+    await typeWithFrozenClock(async () => {
+      await userEvent.keyboard("AB");
+      await userEvent.keyboard("{Control>}s{/Control}");
+    });
     await waitFor(() => expect(h.saves).toHaveLength(1), { timeout: 5_000 });
     await userEvent.keyboard("XY");
     expect(isDirty()).toBe(true);
