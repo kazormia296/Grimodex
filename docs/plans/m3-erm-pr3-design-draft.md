@@ -103,3 +103,12 @@ Status: 草稿（起案者 WrokLayer/M3、2026-11-27）。ADR 015（Proposed）�
 - **時間**：版の追加は参照元の token を毎回解き直すので、適用の transaction の中だけ codex-catalog の token を使い回す。参照元が codex-catalog 1 件だけの版では 1,000 項目・100 件が 24 秒→0.56 秒（debug build）。実際の版は全場面と snapshot も参照元に持ち、その形は未測定。
 - **残る限界**：DR-M3-41。
 
+## 12. 3 本目の実装（2026-11-29、DR-M3-42）
+
+当て直しは別の命令 `identity_correction_rule_reapply` にした。規則の writer の transaction には入れない。判断・限界・検証は DR-M3-42。§4 の草案から決めた点は次のとおり。
+
+- 呼び手は、規則の保存・置き換え・撤回の直後にこの命令を呼ぶ（画面の PR）。入力は project と規則の版の ID だけ、応答は理由ごとの件数だけ。
+- 対象は版の lineage の全表記と、`codex/structure-extract` の再開できる run すべての項目の提案。確認待ちと、規則で結んだ版のまま保留にした提案に当てる。名前を直した提案は元の表記でも対象に選び、変えずに数える。
+- 規則は書き込みの中で解き直し、結び先が変わる時だけ版を足す。撤回・食い違い・場面の分かれは規則の前の結び先に戻す。
+- 版の追加が古い場合は、その提案を savepoint で戻して「古い」に数える。全体は 1 つの transaction。
+- 件数の上限は無い。時間の実測と、版を足す処理の全走査（`narrative_proposals.current_revision_id` に索引が無い）は DR-M3-42 の限界 (7)。

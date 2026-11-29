@@ -14,6 +14,7 @@ import {
   applyIdentityCorrectionExtraction,
   createIdentityCorrectionRule,
   listIdentityCorrectionRules,
+  reapplyIdentityCorrectionRule,
   resolveIdentityCorrectionSurfaces,
   retireIdentityCorrectionRule,
   supersedeIdentityCorrectionRule,
@@ -160,6 +161,18 @@ describe("identityCorrectionApi", () => {
     expect(invokeMock).toHaveBeenCalledWith(
       "identity_correction_extraction_apply",
       { projectId: "project-1", runId: "run-1", items },
+    );
+  });
+
+  it("maps rule reapplication to the Native writer", async () => {
+    const result = { counts: { bound: 1 } };
+    invokeMock.mockResolvedValueOnce(result);
+    await expect(
+      reapplyIdentityCorrectionRule("project-1", "rule-revision-2"),
+    ).resolves.toEqual(result);
+    expect(invokeMock).toHaveBeenCalledWith(
+      "identity_correction_rule_reapply",
+      { projectId: "project-1", ruleRevisionId: "rule-revision-2" },
     );
   });
 });
