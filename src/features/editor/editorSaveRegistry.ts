@@ -456,6 +456,23 @@ export async function saveDocumentsForKind(
 }
 
 /**
+ * Whether an editor that saveScene(nodeId) can flush is still dirty. Detail
+ * fields that mark themselves dirty without a save handler are not counted.
+ */
+export function hasDirtyRegisteredEditor(
+  nodeId: string,
+  dirtyEditorInstances: Readonly<Record<string, ReadonlySet<string>>>,
+): boolean {
+  return [...handlers].some(
+    ([encoded, bucket]) =>
+      bucket.documentId === nodeId &&
+      [...bucket.handlers.keys()].some((instanceId) =>
+        dirtyEditorInstances[encoded]?.has(instanceId),
+      ),
+  );
+}
+
+/**
  * IDs of every node with a live, flushable editor (tab panes and mounted
  * linear blocks alike). Callers that need "flush all open editors so the DB
  * reflects unsaved edits" should iterate this — a tab list misses linear-mode

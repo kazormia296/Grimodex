@@ -188,6 +188,10 @@ import {
   hasOtherLiveContentSubscriber,
   subscribeLiveContentRafCoalesced,
 } from "@/features/editor/sceneContentStore";
+import {
+  createSenderVersionReader,
+  isStaleLiveMirror,
+} from "@/features/editor/document/liveMirrorVersion";
 import { shouldAutoDraftTransition } from "@/features/editor/autoStatusTransition";
 import { shouldPromptSynopsis } from "@/features/editor/synopsisSuggestion";
 import { useSynopsisSuggestionStore } from "@/features/editor/synopsisSuggestionStore";
@@ -1480,6 +1484,7 @@ export function EditorPane({
                 documentKey,
                 e.getJSON(),
                 editorInstanceIdRef.current,
+                createSenderVersionReader(mutationGate),
               );
             markEnd("editor.setLiveContent");
           }
@@ -2383,7 +2388,7 @@ export function EditorPane({
     return subscribeLiveContentRafCoalesced(
       activeLoadedDocumentKey,
       editorInstanceIdRef.current,
-      (next) => {
+      (next, senderVersion) => {
         if (
           !inputProjectionReadyRef.current ||
           inputProjectionKeyRef.current !== subscribedProjectionKey ||
@@ -2397,6 +2402,8 @@ export function EditorPane({
         // local dirty draft or advance its OCC baseline from a queued peer
         // snapshot; the local writer must resolve the conflict explicitly.
         if (isDirtyRef.current) return;
+        // 版の古い送り手の全文は、保存済みの本文を消すので当てない。
+        if (isStaleLiveMirror(senderVersion, mutationGate)) return;
         const ai = useInlineAiStore.getState();
         if (
           sceneDocumentKey &&
