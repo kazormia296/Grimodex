@@ -748,7 +748,9 @@ describe("EAR-23：分割表示（同じ場面を 2 つの EditorPane で開く�
     const { a, b } = await mountSplit();
     a.commands.focus("end");
     await nextFrame();
-    await userEvent.keyboard("AB");
+    // 1 回目の保存が `startAB` までを持つように、2 打鍵の間は時計を止める
+    // （打鍵の間で保存が始まると、下の `not.toContain("startAB")` が何も確かめなくなる）。
+    await typeWithFrozenClock(() => userEvent.keyboard("AB"));
     await waitFor(() => expect(h.saves).toHaveLength(1), { timeout: 5_000 });
     await userEvent.keyboard("XY");
     expect(a.state.doc.textContent).toBe("startABXY");
