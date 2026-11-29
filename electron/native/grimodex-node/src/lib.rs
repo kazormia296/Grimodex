@@ -26,6 +26,8 @@ mod lifecycle_failure_diagnostics;
 mod legacy_keyring;
 mod license_mode;
 mod main_grant;
+#[cfg(test)]
+mod mastra_memory_measurement;
 mod memory_task;
 mod narrative_maintenance;
 mod nir1_generation;

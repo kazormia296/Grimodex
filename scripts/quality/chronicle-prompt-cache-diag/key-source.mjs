@@ -39,7 +39,7 @@ function electronCommand(args) {
   return ["xvfb-run", ["-a", electron, ...args]];
 }
 
-async function keyFromProductStore(store) {
+export async function keyFromProductStore(store = DEFAULT_PRODUCT_KEY_STORE) {
   const { fifo, cleanup } = makeKeyFifo(os.tmpdir());
   const abort = new globalThis.AbortController();
   const lines = [];

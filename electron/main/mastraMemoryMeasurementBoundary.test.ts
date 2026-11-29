@@ -1,0 +1,52 @@
+import { execFile } from "node:child_process";
+import { globSync, readFileSync } from "node:fs";
+import path from "node:path";
+import process from "node:process";
+import { promisify } from "node:util";
+import { describe, expect, it } from "vitest";
+
+const repo = path.resolve(import.meta.dirname, "../..");
+const directory = "scripts/quality/mastra-memory-measurement";
+
+describe("MP-10 local measurement", () => {
+  it("keeps the measurement and keyring launcher outside the product", () => {
+    const files = globSync(
+      [
+        "electron/{main,preload,shared}/**/*.{ts,js,mjs}",
+        "src/**/*.{ts,tsx,js,mjs}",
+      ],
+      { cwd: repo },
+    );
+    expect(files).toContain(
+      path.join("electron", "main", "mastra", "agentRuntime.ts"),
+    );
+    expect(files).toContain(path.join("electron", "main", "index.ts"));
+    for (const file of files) {
+      if (/\.(?:test|spec)\.|\.testSupport\./u.test(file)) continue;
+      const source = readFileSync(path.join(repo, file), "utf8");
+      expect(
+        source.includes("mastra-memory-measurement") ||
+          source.includes("--local-keyring"),
+        file,
+      ).toBe(false);
+    }
+  });
+  it("runs the diagnostic contract with synthetic transport only", async () => {
+    await promisify(execFile)(
+      process.execPath,
+      [
+        "--test",
+        directory + "/campaign.test.mjs",
+        directory + "/session.test.mjs",
+      ],
+      {
+        cwd: repo,
+        env: {
+          MASTRA_OFFLINE: "true",
+          MASTRA_TELEMETRY_DISABLED: "1",
+          CI: "true",
+        },
+      },
+    );
+  }, 60_000);
+});

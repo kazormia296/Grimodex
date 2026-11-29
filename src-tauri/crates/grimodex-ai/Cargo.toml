@@ -30,6 +30,8 @@ keyring = { version = "3", features = [
 ], optional = true }
 
 [features]
+# Opted into by the Native test harness only.
+local-memory-measurement = []
 # OS セキュアストレージ経由の API キー保管（save/get/delete_api_key + keyring_user*）。
 # Tauri ビルドが有効化する。napi ビルドは無効のまま（safeStorage を使う）。
 keyring = ["dep:keyring"]
