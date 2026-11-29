@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { getPromptCatalog } from "./index";
+import { getPromptCatalog, loadPostEffectPrompts } from "./index";
 import { EN_CHAT_SYSTEM } from "./en/chatSystem";
 import { EN_AGENT_CONTROL } from "./en/agentControl";
 import { buildBeatSystemPromptEn } from "./en/beat";
@@ -77,15 +77,20 @@ describe("getPromptCatalog en wiring", () => {
     );
   });
 
-  it("postEffect resolves per language (en gets the English kouetsu prompts)", () => {
-    // The kouetsu views now call getPromptCatalog(lang).postEffect, so the en
-    // catalog must expose the English postEffect set while ja stays Japanese.
+  it("postEffect resolves per language (en gets the English kouetsu prompts)", async () => {
+    // 校閲の実行は loadPostEffectPrompts(lang) で指示文を使う時に読む。en は英語の組、
+    // ja は日本語の組を、中身を変えずにそのまま返す。
     // EN_POST_EFFECT is a *separate* object from JA_POST_EFFECT so ja annotation
     // caches (input_hash is project-scoped and does not see the prompt body)
     // stay valid — never collapse these back to one shared object.
-    expect(en.postEffect).toBe(EN_POST_EFFECT);
-    expect(getPromptCatalog("ja").postEffect).toBe(JA_POST_EFFECT);
-    expect(en.postEffect).not.toBe(JA_POST_EFFECT);
+    const loadedEn = await loadPostEffectPrompts("en");
+    expect(loadedEn).toBe(EN_POST_EFFECT);
+    expect(await loadPostEffectPrompts("ja")).toBe(JA_POST_EFFECT);
+    expect(loadedEn).not.toBe(JA_POST_EFFECT);
+  });
+
+  it("未知の言語の postEffect は、目録と同じに ja へ戻る", async () => {
+    expect(await loadPostEffectPrompts("fr")).toBe(JA_POST_EFFECT);
   });
 
   it("every en postEffect prompt contains the JSON delimiter verbatim", () => {

@@ -23,7 +23,7 @@ import {
   stableStringify,
 } from "@/features/post-effect/canonicalize";
 import { IMPACT_REVIEW_PROMPT_VERSION } from "@/features/post-effect/consistencyPayloadBuilder";
-import { getPromptCatalog } from "@/prompts/index";
+import { loadPostEffectPrompts } from "@/prompts/index";
 import { getCurrentProjectLanguage } from "@/features/project/projectStore";
 import { useAiSettingsStore } from "@/features/chat/store";
 import {
@@ -532,7 +532,7 @@ export async function runImpactReview(
   const ov = resolveRoleSendOverride("post_effect_impact_review");
   const model =
     ov.model ?? useAiSettingsStore.getState().settings?.model ?? "gpt-4o-mini";
-  const systemPrompt = getPromptCatalog(lang).postEffect.impactReviewSystem;
+  const systemPrompt = (await loadPostEffectPrompts(lang)).impactReviewSystem;
 
   const inputHash = await computeInputHash({
     promptVersion: IMPACT_REVIEW_PROMPT_VERSION,

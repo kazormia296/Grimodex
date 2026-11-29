@@ -24,7 +24,7 @@ vi.mock("@/features/chat/contextBuilder", () => ({
   countTokens: (s: string) => (s ? s.length : 0),
 }));
 
-import { getPromptCatalog } from "@/prompts/index";
+import { loadPostEffectPrompts } from "@/prompts/index";
 import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import {
   liveApiKey,
@@ -107,7 +107,7 @@ describe.skipIf(!KEY)(`impact-review live E2E (${liveModel()})`, () => {
         changes,
       };
 
-      const system = getPromptCatalog("ja").postEffect.impactReviewSystem;
+      const system = (await loadPostEffectPrompts("ja")).impactReviewSystem;
       // call_post_effect_api と同じ [Codex]/[Scene] フレーミング。
       const user = `[Codex]\n${JSON.stringify(diffPayload)}\n\n[Scene]\n${SCENE}`;
 

@@ -20,7 +20,7 @@ vi.mock("@/features/post-effect/consistencyPayloadBuilder", () => ({
   IMPACT_REVIEW_PROMPT_VERSION: "impact_review_v1.1",
 }));
 vi.mock("@/prompts/index", () => ({
-  getPromptCatalog: () => ({ postEffect: { impactReviewSystem: "SYS" } }),
+  loadPostEffectPrompts: async () => ({ impactReviewSystem: "SYS" }),
 }));
 vi.mock("@/features/project/projectStore", () => ({
   getCurrentProjectLanguage: () => "ja",
