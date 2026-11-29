@@ -4,7 +4,15 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import type {
   NapiMemoryBackendLike,
@@ -19,6 +27,7 @@ import {
 import {
   createRecordingAudit,
   loadMastraForTest,
+  type MastraTestKit,
 } from "./mastra/agentModel.testSupport.js";
 import {
   AGENT_CALL_OPTIONS,
@@ -73,6 +82,19 @@ const { Backend: NativeBackend } = require(ADDON) as {
 };
 let backend: NativeBackendInstance | undefined;
 let workspaceRoot: string | undefined;
+let kit: MastraTestKit;
+
+beforeAll(async () => {
+  kit = await loadMastraForTest();
+});
+
+afterAll(() => {
+  try {
+    expect(kit.guard.external()).toEqual([]);
+  } finally {
+    kit.guard.restore();
+  }
+});
 
 afterEach(async () => {
   if (backend) await backend.shutdownWorkspaceLifecycle!();
@@ -239,7 +261,10 @@ describe("Mastra memory adapters against the real Native addon", () => {
     await vector.upsert({
       indexName: "memory",
       ids: ["second-chunk", "kept-chunk"],
-      vectors: [[1, 0], [0, 1]],
+      vectors: [
+        [1, 0],
+        [0, 1],
+      ],
       metadata: [{ message_id: messageId }, { message_id: keptMessageId }],
     });
     await vector.deleteVectors({
@@ -266,8 +291,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
   it.each(r2Cases)("R-2 $method, $rounds tool rounds", async (scenario) => {
     const { method, rounds } = scenario;
     const ws = await openSampleWorkspace();
-    const { Agent, createTool, jsonSchema, guard } = await loadMastraForTest();
-    onTestFinished(() => guard.restore());
+    const { Agent, createTool, jsonSchema, guard } = kit;
     const { Memory } = await import("@mastra/memory");
     const { MastraCompositeStore } = await import("@mastra/core/storage");
     const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
@@ -456,6 +480,15 @@ describe("Mastra memory adapters against the real Native addon", () => {
       );
       expect(JSON.stringify(rows)).not.toContain(toolResult);
     }
-    expect(guard.external()).toEqual([]);
+    // An already-aborted loopback request reaches the guard without opening a socket.
+    const recordCount = guard.records.length;
+    await expect(
+      fetch("http://127.0.0.1/", { signal: AbortSignal.abort() }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(guard.records.slice(recordCount)).toContainEqual({
+      kind: "fetch",
+      target: "127.0.0.1",
+      local: true,
+    });
   });
 });

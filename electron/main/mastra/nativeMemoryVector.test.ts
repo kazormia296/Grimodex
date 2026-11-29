@@ -95,6 +95,7 @@ describe("NativeMemoryVector", () => {
     const { vector, calls } = mockVector();
     const byMessage = { message_id: { $in: ["m1"] } };
     for (const selector of [
+      { ids: { message_ids: ["m1"] } as unknown as string[] },
       { ids: ["v1"], filter: byMessage },
       { filter: { ...byMessage, thread_id: "t2" } },
       { filter: { message_id: { $in: ["m1"], $ne: "m1" } } },

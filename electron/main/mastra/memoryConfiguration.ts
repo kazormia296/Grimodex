@@ -23,8 +23,12 @@ export interface MemoryConfigurationInput {
   readonly memoryModel?: object | "" | null;
   readonly backend: Pick<NapiMemoryBackendLike, "memoryEmbedTexts">;
   readonly language: string;
-  readonly storage: NonNullable<ConstructorParameters<typeof Memory>[0]>["storage"];
-  readonly vector: NonNullable<ConstructorParameters<typeof Memory>[0]>["vector"];
+  readonly storage: NonNullable<
+    ConstructorParameters<typeof Memory>[0]
+  >["storage"];
+  readonly vector: NonNullable<
+    ConstructorParameters<typeof Memory>[0]
+  >["vector"];
 }
 
 export function resolveMemoryModel(
@@ -35,7 +39,8 @@ export function resolveMemoryModel(
   primaryModel: unknown,
   memoryModel?: unknown,
 ): object {
-  const resolved = memoryModel === "" || memoryModel == null ? primaryModel : memoryModel;
+  const resolved =
+    memoryModel === "" || memoryModel == null ? primaryModel : memoryModel;
   if (typeof resolved !== "object" || resolved === null) {
     throw new TypeError("Mastra memory model must be a model object");
   }
@@ -91,7 +96,8 @@ export function createMastraMemoryConfiguration(
       enabled: true,
       scope: "resource",
       agentManaged: false,
-      template: "# Preferences and writing style\n- Preferences:\n- Writing style:",
+      template:
+        "# Preferences and writing style\n- Preferences:\n- Writing style:",
     },
   } as ExplicitMemoryOptions;
   return {

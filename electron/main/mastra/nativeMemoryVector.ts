@@ -119,7 +119,11 @@ export class NativeMemoryVector extends MastraVector {
 
   async deleteVectors(args: Parameters<MastraVector["deleteVectors"]>[0]) {
     let request: string[] | { message_ids: string[] };
-    if (args.ids !== undefined && args.filter === undefined) {
+    if (
+      Array.isArray(args.ids) &&
+      args.ids.every((id) => typeof id === "string") &&
+      args.filter === undefined
+    ) {
       request = args.ids;
     } else {
       const filter = args.filter;
