@@ -2817,7 +2817,7 @@ export async function startCodexStructureExtraction(
     finalBaseDetailProposals,
     finalPhaseProposals,
   );
-  const projection: CodexStructureExtractionReviewProjection = {
+  const analyzed: CodexStructureExtractionReviewProjection = {
     runId,
     projectId: request.projectId,
     workspacePath: request.workspacePath,
@@ -2851,11 +2851,14 @@ export async function startCodexStructureExtraction(
     ...(carryoverNotice ? { carryover: carryoverNotice } : {}),
     ...counts,
   };
+  // 引き継ぎで写した提案は、保存した内容に置き換える。
+  const projection = await withStoredCarriedProposals(
+    analyzed,
+    carriedProposalIds,
+  );
 
   // Intentionally do not setProjection — Dialog publishes after generation checks.
-  return refreshEntityBindSafety(
-    await withStoredCarriedProposals(projection, carriedProposalIds),
-  );
+  return refreshEntityBindSafety(projection);
 }
 
 /** 中身を直した提案の適用可否と安全の印を、今の中身で決め直す（関係の引き直しが読む）。 */
