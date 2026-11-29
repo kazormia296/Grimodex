@@ -119,6 +119,8 @@ import type {
 import type {
   MastraAgentRuntime,
   MastraAgentRuntimeModule,
+  MastraAgentTurnInput,
+  MemoryRuntimeOwner,
 } from "./mastra/agentRuntime.js";
 import type {
   MastraAgentTurnSender,
@@ -251,6 +253,8 @@ export interface MastraTurnProfile {
 export type MastraTurnBackend = NapiBackendLike;
 
 export interface MastraTurnOwnerOptions {
+  /** Main's optional M journey participant. The app does not supply it while M is closed. */
+  readonly memoryOwner?: MemoryRuntimeOwner;
   /** Whether the journey seam opened Main's gate. A closed owner loads nothing. */
   readonly open: boolean;
   readonly backend: MastraTurnBackend | null;
@@ -691,14 +695,15 @@ export function createMastraTurnOwner(
     !turn.finished || turn.forcedCause !== null || turn.nativeInFlight > 0;
 
   /**
-   * The reads Native still holds, over `turns`: `settled` resolves once every
-   * turn has none left (never rejects). `release` takes the waiters out and
+   * The reads Native still holds and the optional memory participant. The read wait
+   * ends once each covered turn has none left. `release` takes the waiters out and
    * resolves it, for a wait the bound cut (an unsettled read would otherwise
    * leave one waiter behind per wait).
    */
-  const readDrains = (
+  const nativeCommandDrains = (
     turns: Turn[],
   ): { settled: Promise<void>; release: () => void } => {
+    const memoryDrain = options.memoryOwner?.waitForIdle();
     const waiters: { turn: Turn; resolve: () => void }[] = [];
     const settled = Promise.all(
       turns.map((turn) =>
@@ -711,8 +716,11 @@ export function createMastraTurnOwner(
       ),
     ).then(() => undefined);
     return {
-      settled,
+      settled: memoryDrain
+        ? Promise.all([settled, memoryDrain.settled]).then(() => undefined)
+        : settled,
       release: () => {
+        memoryDrain?.release();
         for (const { turn, resolve } of waiters) {
           turn.readIdleWaiters = turn.readIdleWaiters.filter(
             (waiter) => waiter !== resolve,
@@ -1209,7 +1217,8 @@ export function createMastraTurnOwner(
     request: MastraAgentTurnStartRequest,
   ): MastraAgentTurnStartResult | null => {
     const { sender } = context;
-    if (switchDepth > 0) return refusal("busy");
+    if (switchDepth > 0 || options.memoryOwner?.accepting === false)
+      return refusal("busy");
     if (
       attached.has(request.turnId) ||
       bySession.has(sessionKeyOf(sender.id, request.chatSessionId)) ||
@@ -1731,7 +1740,7 @@ export function createMastraTurnOwner(
         ...uiToolBindings,
         ...writeToolBindings,
       ];
-      const run = runtime.runTurn({
+      const runtimeInput: MastraAgentTurnInput = {
         instructions: split.instructions,
         messages: split.messages,
         route: request.route as unknown as AgentRoute,
@@ -1979,7 +1988,22 @@ export function createMastraTurnOwner(
           }
         },
         signal: turn.controller.signal,
-      });
+      };
+      const run = options.memoryOwner
+        ? options.memoryOwner.withTurn(
+            () => assertReadLive(turn),
+            (backend) =>
+              runtime.runTurn({
+                ...runtimeInput,
+                memory: {
+                  backend,
+                  projectId: turn.projectId,
+                  chatSessionId: turn.chatSessionId,
+                },
+              }),
+            () => options.profile.isIssuedCallerIdentity(turn.identity),
+          )
+        : runtime.runTurn(runtimeInput);
       // A turn the owner stopped waiting on keeps running in the background
       // until its send settles; its late rejection is dropped.
       run.catch(() => undefined);
@@ -2120,8 +2144,9 @@ export function createMastraTurnOwner(
       // Admission first, and for good (a restricted or unavailable profile
       // does not reopen until the process restarts).
       closed ??= "profile";
+      options.memoryOwner?.close();
       const turns = coveredTurns();
-      if (turns.length === 0) return;
+      if (turns.length === 0 && !options.memoryOwner?.inFlight) return;
       const inNative = turns.some((turn) => turn.nativeInFlight > 0);
       const terminals = turns
         .filter(needsAbort)
@@ -2135,16 +2160,18 @@ export function createMastraTurnOwner(
       // bound (no timer here): a read that never settles ends as the gate's
       // participant timeout, the same fail-closed end as a terminal that never
       // lands. `Promise.all` keeps a failed terminal failing the quiesce.
-      const drains = readDrains(turns);
+      const drains = nativeCommandDrains(turns);
       profileDrains.add(drains.release);
       try {
         await Promise.all([...terminals, drains.settled]);
       } finally {
+        drains.release();
         profileDrains.delete(drains.release);
       }
     },
 
     forceStopForProfileEgress() {
+      options.memoryOwner?.close();
       for (const turn of attachedTurns()) void forceAbort(turn, "restricted");
       // The gate's bound ran out: its wait is over, so the read waiters go too.
       for (const release of [...profileDrains]) release();
@@ -2152,20 +2179,22 @@ export function createMastraTurnOwner(
 
     async quiesceForWorkspaceSwitch() {
       switchDepth += 1;
+      const resumeMemory = options.memoryOwner?.beginSwitch();
       let resumed = false;
       const lease: MastraTurnSwitchLease = {
         async resume() {
           if (resumed) return;
           resumed = true;
           switchDepth = Math.max(0, switchDepth - 1);
+          resumeMemory?.();
         },
       };
       const turns = coveredTurns();
-      if (turns.length === 0) return lease;
+      if (turns.length === 0 && !options.memoryOwner?.inFlight) return lease;
       const terminals = turns
         .filter(needsAbort)
         .map((turn) => forceAbort(turn, "workspace-switch"));
-      const drains = readDrains(turns);
+      const drains = nativeCommandDrains(turns);
       let timer: ReturnType<typeof setTimeout> | null = null;
       const bound = new Promise<"timeout">((resolve) => {
         timer = setTimeout(() => resolve("timeout"), forcedBoundMs);
@@ -2192,19 +2221,20 @@ export function createMastraTurnOwner(
     shutdown() {
       if (shutdownPromise !== null) return shutdownPromise;
       closed = "quit";
+      options.memoryOwner?.close();
       shutdownPromise = (async () => {
         let timer: ReturnType<typeof setTimeout> | null = null;
-        let drains: ReturnType<typeof readDrains> | null = null;
+        let drains: ReturnType<typeof nativeCommandDrains> | null = null;
         try {
           const turns = coveredTurns();
-          if (turns.length === 0) return;
+          if (turns.length === 0 && !options.memoryOwner?.inFlight) return;
           const terminals = turns.filter(needsAbort).map((turn) =>
             forceAbort(turn, "quit").then(
               () => undefined,
               () => undefined,
             ),
           );
-          drains = readDrains(turns);
+          drains = nativeCommandDrains(turns);
           const bound = new Promise<void>((resolve) => {
             timer = setTimeout(resolve, quitBoundMs);
           });
@@ -2232,6 +2262,7 @@ export function createMastraTurnOwner(
       }
       // Only a replaced identity ends a turn (a lifecycle event that changes
       // nothing does not): the profile gate has already observed the event.
+      options.memoryOwner?.observeWorkspaceChange();
       for (const turn of attachedTurns()) {
         if (!options.profile.isIssuedCallerIdentity(turn.identity)) {
           void forceAbort(turn, "workspace-switch");
