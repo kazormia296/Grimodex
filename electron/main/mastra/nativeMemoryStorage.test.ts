@@ -1,4 +1,5 @@
 import { InMemoryMemory } from "@mastra/core/storage";
+import { MessageList, type MastraDBMessage } from "@mastra/core/agent";
 import { describe, expect, it, vi } from "vitest";
 import type { NapiMemoryBackendLike } from "./napiMemoryBackend.js";
 import { NativeMemoryStorage } from "./nativeMemoryStorage.js";
@@ -35,6 +36,150 @@ function mockedStorage() {
 }
 
 describe("NativeMemoryStorage", () => {
+  it("preserves tool arguments, results and metadata bytes when rebuilding the next SDK prompt", async () => {
+    const { storage, backend } = mockedStorage();
+    const message: MastraDBMessage = {
+      id: "m1",
+      role: "assistant",
+      threadId: "t1",
+      createdAt: new Date("2026-11-27T00:00:00Z"),
+      content: {
+        format: 2,
+        metadata: { updatedAt: "draft" },
+        parts: [
+          {
+            type: "tool-invocation",
+            createdAt: 123,
+            updatedAt: 456,
+            toolInvocation: {
+              state: "result",
+              toolName: "lookup",
+              toolCallId: "call-1",
+              args: {
+                createdAt: "before publication",
+                nested: [{ updatedAt: "2026-11-27" }],
+              },
+              result: { updatedAt: "draft result" },
+            },
+          },
+        ],
+      },
+    };
+    const page = json({ messages: [message] });
+    vi.mocked(backend.memoryMessageRead).mockResolvedValue(page);
+    vi.mocked(backend.memoryMessageWrite)
+      .mockResolvedValueOnce(page)
+      .mockResolvedValueOnce(json([message]));
+    const batches = [
+      (await storage.listMessages({ threadId: "t1" })).messages,
+      (await storage.listMessagesById({ messageIds: ["m1"] })).messages,
+      (await storage.saveMessages({ messages: [message] })).messages,
+      await storage.updateMessages({
+        messages: [{ id: "m1", content: message.content }],
+      }),
+    ];
+    async function nextPrompt(rows: MastraDBMessage[]) {
+      return json(
+        await new MessageList().add(rows, "memory").get.all.aiV7.llmPrompt(),
+      );
+    }
+    const expected = await nextPrompt([message]);
+    expect(expected).toContain("before publication");
+    expect(expected).toContain("draft result");
+    for (const rows of batches) {
+      expect(rows[0]?.createdAt).toEqual(message.createdAt);
+      expect(rows[0]?.content).toStrictEqual(message.content);
+      expect(await nextPrompt(rows)).toBe(expected);
+    }
+  });
+
+  it("preserves thread and resource metadata including the SDK string cursor", async () => {
+    const { storage, backend } = mockedStorage();
+    const timestamp = "2026-11-27T00:00:00.000Z";
+    const metadata = {
+      mastra: {
+        om: { lastObservedMessageCursor: { id: "m1", createdAt: timestamp } },
+      },
+      updatedAt: "draft",
+    };
+    const row = {
+      id: "r1",
+      metadata,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    };
+    vi.mocked(backend.memoryThreadRead)
+      .mockResolvedValueOnce(json(row))
+      .mockResolvedValueOnce(json({ threads: [row] }));
+    vi.mocked(backend.memoryResourceRead).mockResolvedValue(json(row));
+    const results = [
+      await storage.getThreadById({ threadId: "r1" }),
+      (await storage.listThreads({})).threads[0],
+      await storage.getResourceById({ resourceId: "r1" }),
+    ];
+    for (const result of results) {
+      expect(result).toEqual({
+        ...row,
+        createdAt: new Date(timestamp),
+        updatedAt: new Date(timestamp),
+      });
+    }
+  });
+
+  it("revives observational memory cursors and chunk dates and preserves extracted JSON", async () => {
+    const { storage, backend } = mockedStorage();
+    const timestamp = "2026-11-27T12:34:56.000Z";
+    const extractedValues = {
+      createdAt: "rough draft",
+      nested: [{ updatedAt: timestamp }],
+    };
+    const chunk = {
+      createdAt: timestamp,
+      lastObservedAt: timestamp,
+      extractedValues,
+    };
+    const row = {
+      createdAt: "2026-11-27 12:34:56",
+      updatedAt: timestamp,
+      lastObservedAt: timestamp,
+      lastBufferedAtTime: timestamp,
+      bufferedObservationChunks: [chunk],
+      metadata: extractedValues,
+      config: extractedValues,
+    };
+    vi.mocked(backend.memoryObservationalMemoryRead)
+      .mockResolvedValueOnce(json(row))
+      .mockResolvedValueOnce(json([{ ...row, lastBufferedAtTime: null }]));
+    vi.mocked(backend.memoryObservationalMemoryWrite).mockResolvedValue(
+      json(row),
+    );
+    const date = new Date(timestamp);
+    const expected = {
+      ...row,
+      createdAt: date,
+      updatedAt: date,
+      lastObservedAt: date,
+      lastBufferedAtTime: date,
+      bufferedObservationChunks: [
+        { ...chunk, createdAt: date, lastObservedAt: date },
+      ],
+    };
+    expect(await storage.getObservationalMemory(null, "r1")).toStrictEqual(
+      expected,
+    );
+    expect(
+      await storage.getObservationalMemoryHistory(null, "r1"),
+    ).toStrictEqual([{ ...expected, lastBufferedAtTime: null }]);
+    expect(
+      await storage.initializeObservationalMemory({
+        threadId: null,
+        resourceId: "r1",
+        scope: "resource",
+        config: {},
+      }),
+    ).toStrictEqual(expected);
+  });
+
   it.each([
     ["ASC", "asc"],
     ["DESC", "desc"],

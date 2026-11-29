@@ -2,6 +2,12 @@ import type { Memory } from "@mastra/memory";
 
 import type { NapiMemoryBackendLike } from "./napiMemoryBackend.js";
 
+// Match the local ONNX models in grimodex-semantic/src/spec.rs.
+const nativeEmbeddingDimensions = new Map<string, number>([
+  ["ja", 256],
+  ["en", 384],
+]);
+
 // dist/src-BkElV36S.js reads config.observation?.bufferOnIdle ?? false; the public type omits it.
 type ExplicitMemoryOptions = NonNullable<
   NonNullable<ConstructorParameters<typeof Memory>[0]>["options"]
@@ -15,7 +21,7 @@ export interface MemoryConfigurationInput {
   readonly enabled: boolean;
   readonly primaryModel: object;
   readonly memoryModel?: object | "" | null;
-  readonly backend: NapiMemoryBackendLike;
+  readonly backend: Pick<NapiMemoryBackendLike, "memoryEmbedTexts">;
   readonly language: string;
   readonly storage: NonNullable<ConstructorParameters<typeof Memory>[0]>["storage"];
   readonly vector: NonNullable<ConstructorParameters<typeof Memory>[0]>["vector"];
@@ -40,17 +46,34 @@ export function createMastraMemoryConfiguration(
   input: MemoryConfigurationInput,
 ): NonNullable<ConstructorParameters<typeof Memory>[0]> | null {
   if (!input.enabled) return null;
+  const { language } = input;
+  const embeddingDimension = nativeEmbeddingDimensions.get(language);
   const embedder = {
     specificationVersion: "v2" as const,
     provider: "grimodex",
-    modelId: `grimodex-local-memory-${input.language}`,
+    modelId: `grimodex-local-memory-${language}`,
     maxEmbeddingsPerCall: 64,
     supportsParallelCalls: false,
     async doEmbed({ values }: { values: string[] }) {
+      if (embeddingDimension === undefined)
+        throw new Error("MEMORY_EMBED_INVALID_LANGUAGE");
       const result = JSON.parse(
-        await input.backend.memoryEmbedTexts(input.language, values),
-      ) as { embeddings: number[][] };
-      return { embeddings: result.embeddings };
+        await input.backend.memoryEmbedTexts(language, values),
+      ) as { dimension?: unknown; vectors?: unknown } | null;
+      if (
+        result?.dimension !== embeddingDimension ||
+        !Array.isArray(result.vectors) ||
+        result.vectors.length !== values.length ||
+        !result.vectors.every(
+          (row): row is number[] =>
+            Array.isArray(row) &&
+            row.length === embeddingDimension &&
+            row.every(Number.isFinite),
+        )
+      ) {
+        throw new Error("MEMORY_EMBED_INVALID_RESPONSE");
+      }
+      return { embeddings: result.vectors };
     },
   };
   const options: ExplicitMemoryOptions = {
@@ -71,5 +94,11 @@ export function createMastraMemoryConfiguration(
       template: "# Preferences and writing style\n- Preferences:\n- Writing style:",
     },
   } as ExplicitMemoryOptions;
-  return { storage: input.storage, vector: input.vector, options, embedder };
+  return {
+    storage: input.storage,
+    vector: input.vector,
+    options,
+    embedder,
+    embeddingDimension,
+  };
 }

@@ -86,9 +86,24 @@ describe("NativeMemoryVector", () => {
       ["describeIndex", "p1:memory"],
       ["update", "p1:memory", "v1", undefined, { tag: "x" }],
       ["delete", "p1:memory", "v1"],
-      ["deleteMany", "p1:memory", { messageIds: ["m1"] }],
+      ["deleteMany", "p1:memory", { message_ids: ["m1"] }],
       ["deleteIndex", "p1:memory"],
     ]);
+  });
+
+  it("refuses deletion when Native cannot apply the full selector", async () => {
+    const { vector, calls } = mockVector();
+    const byMessage = { message_id: { $in: ["m1"] } };
+    for (const selector of [
+      { ids: ["v1"], filter: byMessage },
+      { filter: { ...byMessage, thread_id: "t2" } },
+      { filter: { message_id: { $in: ["m1"], $ne: "m1" } } },
+    ]) {
+      await expect(
+        vector.deleteVectors({ indexName: "memory", ...selector }),
+      ).rejects.toThrow("requires ids or message_id.$in");
+    }
+    expect(calls).toEqual([]);
   });
 
   it("keeps an InMemory comparison frame for vector upsert, query, and delete", async () => {

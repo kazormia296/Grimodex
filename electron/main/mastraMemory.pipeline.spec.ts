@@ -220,14 +220,51 @@ describe("Mastra memory adapters against the real Native addon", () => {
     await expect(
       vector.query({ indexName: "memory", queryVector: [1, 0], topK: 1 }),
     ).resolves.toHaveLength(1);
-    await storage.deleteMessages([messageId]);
+    const keptMessageId = `${messageId}-kept`;
+    await storage.saveMessages({
+      messages: [
+        {
+          id: keptMessageId,
+          threadId,
+          resourceId,
+          role: "user",
+          createdAt: now,
+          content: {
+            format: 2,
+            parts: [{ type: "text", text: "another message" }],
+          },
+        },
+      ],
+    });
+    await vector.upsert({
+      indexName: "memory",
+      ids: ["second-chunk", "kept-chunk"],
+      vectors: [[1, 0], [0, 1]],
+      metadata: [{ message_id: messageId }, { message_id: keptMessageId }],
+    });
+    await vector.deleteVectors({
+      indexName: "memory",
+      filter: { message_id: { $in: [messageId] } },
+    });
+    const remaining = await vector.query({
+      indexName: "memory",
+      queryVector: [1, 0],
+    });
+    expect(remaining.map((row) => row.id)).toEqual(["kept-chunk"]);
+    await storage.deleteMessages([keptMessageId]);
     await expect(
       vector.query({ indexName: "memory", queryVector: [1, 0], topK: 1 }),
     ).resolves.toEqual([]);
     await vector.deleteIndex({ indexName: "memory" });
   });
 
-  it("characterizes R-2 for one tool round trip against Native message storage", async () => {
+  const r2Cases = [
+    { method: "generate", rounds: 1 },
+    { method: "generate", rounds: 2 },
+    { method: "stream", rounds: 2 },
+  ] as const;
+  it.each(r2Cases)("R-2 $method, $rounds tool rounds", async (scenario) => {
+    const { method, rounds } = scenario;
     const ws = await openSampleWorkspace();
     const { Agent, createTool, jsonSchema, guard } = await loadMastraForTest();
     onTestFinished(() => guard.restore());
@@ -261,18 +298,22 @@ describe("Mastra memory adapters against the real Native addon", () => {
     const readMessages = async () =>
       (await reader.listMessages({ threadId, resourceId, perPage: false }))
         .messages;
-    const toolResult = "synthetic tool result";
+    const inputSchema = {
+      type: "object" as const,
+      properties: { step: { type: "integer" as const } },
+      required: ["step"],
+    };
     const sends: Array<{
       messages: AgentWireMessage[];
       saved: Awaited<ReturnType<typeof readMessages>>;
       saveCount: number;
     }> = [];
-    const { model } = createAgentLanguageModel({
+    const { model, stats } = createAgentLanguageModel({
       originalTools: [
         {
           name: "probe",
           description: "probe",
-          inputSchema: { type: "object", properties: {}, required: [] },
+          inputSchema,
         },
       ],
       audit: createRecordingAudit({
@@ -288,10 +329,16 @@ describe("Mastra memory adapters against the real Native addon", () => {
           saved: await readMessages(),
           saveCount: saves.mock.calls.length,
         });
-        if (sends.length === 1) {
+        const step = sends.length;
+        if (step <= rounds) {
           return {
             blocks: [
-              { type: "tool_use", id: "call-r2", name: "probe", input: {} },
+              {
+                type: "tool_use",
+                id: `call-r2-${step}`,
+                name: "probe",
+                input: { step },
+              },
             ],
             stopReason: "tool_use",
           };
@@ -313,17 +360,14 @@ describe("Mastra memory adapters against the real Native addon", () => {
         probe: createTool({
           id: "probe",
           description: "probe",
-          inputSchema: jsonSchema<Record<string, never>>({
-            type: "object",
-            properties: {},
-          }),
-          execute: async () => toolResult,
+          inputSchema: jsonSchema<{ step: number }>(inputSchema),
+          execute: async ({ step }) => `synthetic tool result ${step}`,
         }),
       },
     });
-    const result = await agent.generate("synthetic input", {
+    const options = {
       ...AGENT_CALL_OPTIONS,
-      maxSteps: 2,
+      maxSteps: rounds + 1,
       memory: { thread: threadId, resource: resourceId },
       providerOptions: grimodexProviderOptions({
         route: {
@@ -341,30 +385,36 @@ describe("Mastra memory adapters against the real Native addon", () => {
         systemCacheSegments: null,
         systemVolatileTail: null,
       }),
-    });
+    };
+    let resultText: string;
+    if (method === "stream") {
+      const result = await agent.stream("synthetic input", options);
+      for await (const chunk of result.fullStream) void chunk;
+      resultText = await result.text;
+    } else {
+      resultText = (await agent.generate("synthetic input", options)).text;
+    }
     await memory.settled();
-    expect(result.text).toBe("finished");
-    expect(sends.map(({ saved, saveCount }) => ({ saved, saveCount }))).toEqual(
-      [
-        { saved: [], saveCount: 0 },
-        { saved: [], saveCount: 0 },
-      ],
-    );
-    expect(sends[1]?.messages).toContainEqual({
-      role: "tool_result",
-      toolUseId: "call-r2",
-      content: toolResult,
-      isError: false,
+    expect(resultText).toBe("finished");
+    expect(stats).toEqual({
+      doGenerateCalls: method === "generate" ? rounds + 1 : 0,
+      doStreamCalls: method === "stream" ? rounds + 1 : 0,
     });
+    expect(sends).toHaveLength(rounds + 1);
+    for (const { saved, saveCount } of sends) {
+      expect(saved).toEqual([]);
+      expect(saveCount).toBe(0);
+    }
     expect(
       saves.mock.calls.map(([args]) =>
         args.messages.map((message) => message.role),
       ),
     ).toEqual([["user", "assistant"]]);
     const rows = await readMessages();
-    const digest = createHash("sha256")
-      .update(JSON.stringify(toolResult))
-      .digest("hex");
+    // These are the SDK's message IDs. This fixture has no A3 Run or checkpoint.
+    expect(rows.map((row) => row.id)).toEqual(
+      saves.mock.calls[0][0].messages.map((message) => message.id),
+    );
     expect(rows).toMatchObject([
       {
         threadId,
@@ -376,24 +426,36 @@ describe("Mastra memory adapters against the real Native addon", () => {
         threadId,
         resourceId,
         role: "assistant",
-        content: {
-          content: "finished",
-          parts: expect.arrayContaining([
-            expect.objectContaining({
-              type: "tool-invocation",
-              toolInvocation: {
-                state: "result",
-                args: {},
-                toolCallId: "call-r2",
-                toolName: "probe",
-                result: `sha256:${digest}`,
-              },
-            }),
-          ]),
-        },
+        content: { content: "finished" },
       },
     ]);
-    expect(JSON.stringify(rows)).not.toContain(toolResult);
+    const storedParts = rows[1].content.parts;
+    for (let step = 1; step <= rounds; step++) {
+      const toolResult = `synthetic tool result ${step}`;
+      const toolCallId = `call-r2-${step}`;
+      expect(sends[step]?.messages).toContainEqual({
+        role: "tool_result",
+        toolUseId: toolCallId,
+        content: toolResult,
+        isError: false,
+      });
+      const digest = createHash("sha256")
+        .update(JSON.stringify(toolResult))
+        .digest("hex");
+      expect(storedParts).toContainEqual(
+        expect.objectContaining({
+          type: "tool-invocation",
+          toolInvocation: {
+            state: "result",
+            args: { step },
+            toolCallId,
+            toolName: "probe",
+            result: `sha256:${digest}`,
+          },
+        }),
+      );
+      expect(JSON.stringify(rows)).not.toContain(toolResult);
+    }
     expect(guard.external()).toEqual([]);
   });
 });

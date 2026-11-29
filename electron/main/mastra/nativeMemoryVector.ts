@@ -118,24 +118,36 @@ export class NativeMemoryVector extends MastraVector {
   }
 
   async deleteVectors(args: Parameters<MastraVector["deleteVectors"]>[0]) {
-    const messageIds = (args.filter as Record<string, unknown> | undefined)
-      ?.message_id;
-    const values =
-      messageIds && typeof messageIds === "object"
-        ? (messageIds as { $in?: unknown }).$in
-        : undefined;
-    const request =
-      args.ids ??
-      (Array.isArray(values) &&
-      values.every((value) => typeof value === "string")
-        ? { messageIds: values }
-        : undefined);
-    if (!request)
-      throw new Error("Mastra vector deletion requires ids or message_id.$in");
+    let request: string[] | { message_ids: string[] };
+    if (args.ids !== undefined && args.filter === undefined) {
+      request = args.ids;
+    } else {
+      const filter = args.filter;
+      const predicate =
+        filter && "message_id" in filter ? filter.message_id : undefined;
+      const values =
+        predicate && typeof predicate === "object" && "$in" in predicate
+          ? predicate.$in
+          : undefined;
+      if (
+        args.ids !== undefined ||
+        !filter ||
+        Object.keys(filter).length !== 1 ||
+        !predicate ||
+        Object.keys(predicate).length !== 1 ||
+        !Array.isArray(values) ||
+        !values.every((id) => typeof id === "string")
+      ) {
+        throw new Error(
+          "Mastra vector deletion requires ids or message_id.$in",
+        );
+      }
+      request = { message_ids: values };
+    }
     return decode<Awaited<ReturnType<MastraVector["deleteVectors"]>>>(
       await this.backend.memoryVectorDeleteMany(
         this.scopedIndex(args.indexName),
-        request as never,
+        request,
       ),
     );
   }
