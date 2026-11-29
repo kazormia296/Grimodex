@@ -12,12 +12,38 @@ import type { InlineAiCommand, InlineAiContext } from "./inlineAiTypes";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getProject } from "@/features/project/api";
 import { insertGenerationLog } from "@/features/attribution/generationLogApi";
-import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
-import { blockIfUnlicensed } from "@/features/license/gate";
+import {
+  blockIfPolicyOff,
+  isAiFeatureBlockedByPolicy,
+} from "@/features/ai-policy/policyGuard";
+import {
+  blockIfUnlicensed,
+  isWriteRestrictedByLicense,
+} from "@/features/license/gate";
 import type { GroupIndex } from "@/features/editor/tabStore";
 import { META_SKIP } from "@/features/editor/TrashBinCapturePlugin";
+import type { DocumentKey } from "../document/documentKey";
+import {
+  needsSplitInlineAiPreparation,
+  notifySplitInlineAiFailure,
+  prepareSplitInlineAi,
+} from "./prepareSplitInlineAi";
+import {
+  captureEditorSendSnapshot,
+  isEditorSendSnapshotCurrent,
+  type EditorSendSnapshot,
+} from "./sendWhenFresh";
 
 const DEFAULT_MODEL = "claude-sonnet-4-6";
+
+export interface ProvidedTextOptions {
+  mode: "insert" | "replace";
+  stagingId?: string;
+  originalRange?: { from: number; to: number };
+  insertPos?: number;
+  model?: string;
+  isCurrent?: () => boolean;
+}
 
 export interface InlineAiProjectionAuthority {
   keyRef: { current: string };
@@ -120,6 +146,7 @@ export function useInlineAiDiff(
   editor: Editor | null,
   activeEditorGroup: GroupIndex | null = null,
   projection?: InlineAiProjectionAuthority,
+  splitSceneKey?: DocumentKey | null,
 ) {
   const lastCallRef = useRef<{
     command: InlineAiCommand;
@@ -129,6 +156,7 @@ export function useInlineAiDiff(
     ownerEditor: Editor;
     projectionKey: string | null;
     sessionId: string;
+    splitSnapshot?: EditorSendSnapshot;
     /** Full prompt sent to the model, captured on a successful generation so
      * the process-disclosure export can show it. Set after generateInlineAi
      * resolves; absent on abort/error. */
@@ -183,7 +211,11 @@ export function useInlineAiDiff(
   );
 
   const generate = useCallback(
-    async (command: InlineAiCommand, context: InlineAiContext) => {
+    async (
+      command: InlineAiCommand,
+      context: InlineAiContext,
+      retrySnapshot?: EditorSendSnapshot,
+    ) => {
       if (!editor) return;
       // Defense: bodyWrite がポリシーで OFF なら本文生成を弾く。UI の hide とは
       // 独立した実アクションのゲートで、slash / palette からの直接発火経路を
@@ -196,48 +228,81 @@ export function useInlineAiDiff(
       ) {
         return;
       }
+      const splitKey = needsSplitInlineAiPreparation(editor, splitSceneKey)
+        ? splitSceneKey
+        : null;
       const existingState = useInlineAiStore.getState();
       if (existingState.status !== "idle") {
         existingState.requestAttention();
+        if (splitKey) notifySplitInlineAiFailure("busy");
         return;
       }
       const projectionKey = projection?.keyRef.current ?? null;
       const sessionId = crypto.randomUUID();
       const traceId = crypto.randomUUID();
-      const sceneNodeId = useTreeStore.getState().activeSceneId || null;
-      lastCallRef.current = {
-        command,
-        context,
-        traceId,
-        sceneNodeId,
-        ownerEditor: editor,
-        projectionKey,
-        sessionId,
-      };
-
-      const { from, to } = editor.state.selection;
+      const sceneNodeId =
+        splitKey?.id ?? (useTreeStore.getState().activeSceneId || null);
+      const inputSnapshot = splitKey
+        ? captureEditorSendSnapshot(editor)
+        : undefined;
+      const splitSnapshot = splitKey
+        ? (retrySnapshot ?? inputSnapshot)
+        : undefined;
+      const { from, to } = splitSnapshot ?? editor.state.selection;
       const isReplace = command.mode === "replace" && from !== to;
       const originalText = isReplace
-        ? editor.state.doc.textBetween(from, to)
+        ? (splitSnapshot?.doc ?? editor.state.doc).textBetween(from, to)
         : "";
       const originalRange = isReplace ? { from, to } : null;
       const insertPos = isReplace ? null : from;
 
       const abortController = new AbortController();
-      const started = useInlineAiStore.getState().startGeneration({
-        commandId: command.id,
-        mode: isReplace ? "replace" : "insert",
-        originalRange,
-        originalText,
-        insertPos,
-        abortController,
-        activeEditor: editor,
-        activeEditorGroup,
-        projectionKey,
-        sessionId,
-      });
-      if (!started) return;
-
+      const start = () => {
+        lastCallRef.current = {
+          command,
+          context,
+          traceId,
+          sceneNodeId,
+          ownerEditor: editor,
+          projectionKey,
+          sessionId,
+          splitSnapshot,
+        };
+        return useInlineAiStore.getState().startGeneration({
+          commandId: command.id,
+          mode: isReplace ? "replace" : "insert",
+          originalRange,
+          originalText,
+          insertPos,
+          abortController,
+          activeEditor: editor,
+          activeEditorGroup,
+          projectionKey,
+          sessionId,
+        });
+      };
+      if (splitKey && inputSnapshot) {
+        const failure = await prepareSplitInlineAi(
+          editor,
+          splitKey,
+          () =>
+            isProjectionCurrent(projection, projectionKey) &&
+            isProjectionWritable(projection),
+          () =>
+            isEditorSendSnapshotCurrent(editor, inputSnapshot) &&
+            (!retrySnapshot || editor.state.doc.eq(retrySnapshot.doc)) &&
+            !isAiFeatureBlockedByPolicy("bodyWrite") &&
+            !isWriteRestrictedByLicense(),
+          start,
+        );
+        if (failure) {
+          notifySplitInlineAiFailure(failure);
+          return;
+        }
+        if (useInlineAiStore.getState().sessionId !== sessionId) return;
+      } else if (!start()) {
+        return;
+      }
       try {
         // 置換モードでは元テキストを残したまま選択末尾の直後に生成テキストを
         // 挿入していく。こうすることで設計書1089-1100 の「元=赤取消 / 新=緑」
@@ -361,6 +426,7 @@ export function useInlineAiDiff(
       insertChunkHistoryLess,
       projection,
       rollback,
+      splitSceneKey,
     ],
   );
 
@@ -523,99 +589,147 @@ export function useInlineAiDiff(
     if (
       lastCall.ownerEditor !== editor ||
       lastCall.projectionKey !== projectionKey ||
+      (lastCall.splitSnapshot && state.sessionId !== lastCall.sessionId) ||
       !isSessionOwnedByEditor(editor, projection, projectionKey) ||
       state.projectionKey !== projectionKey
     ) {
       return;
     }
     reject();
+    const splitRetry = needsSplitInlineAiPreparation(editor, splitSceneKey);
+    const retryInput = splitRetry ? captureEditorSendSnapshot(editor) : null;
     setTimeout(() => {
-      if (!isProjectionCurrent(projection, projectionKey)) return;
+      if (
+        !isProjectionCurrent(projection, projectionKey) ||
+        (retryInput &&
+          (editor.isDestroyed ||
+            !isEditorSendSnapshotCurrent(editor, retryInput)))
+      ) {
+        if (splitRetry) notifySplitInlineAiFailure("changed");
+        return;
+      }
       const current = useInlineAiStore.getState();
       if (
         current.status !== "idle" ||
         current.activeEditor !== null ||
         current.projectionKey !== null
       ) {
+        if (splitRetry) notifySplitInlineAiFailure("busy");
         return;
       }
-      void generate(lastCall.command, lastCall.context);
+      void generate(lastCall.command, lastCall.context, lastCall.splitSnapshot);
     }, 50);
-  }, [editor, generate, projection, reject]);
+  }, [editor, generate, projection, reject, splitSceneKey]);
 
   /**
    * Show pre-generated agent/MCP text in the diff UI (no streaming).
    */
   const showProvidedText = useCallback(
-    (
-      text: string,
-      opts: {
-        mode: "insert" | "replace";
-        stagingId?: string;
-        originalRange?: { from: number; to: number };
-        insertPos?: number;
-        model?: string;
-      },
-    ) => {
-      if (!editor) return;
-      if (blockIfPolicyOff("bodyWrite")) return;
-      if (blockIfUnlicensed()) return;
+    (text: string, opts: ProvidedTextOptions): boolean | Promise<boolean> => {
+      if (!editor) return false;
+      const fromStaging = opts.stagingId != null;
+      const splitKey = needsSplitInlineAiPreparation(editor, splitSceneKey)
+        ? splitSceneKey
+        : null;
+      // 分割で届いた提案は、始められなくても知らせずに残す。
+      const silent = fromStaging && splitKey !== null;
+      const allowsWrite = () =>
+        !isAiFeatureBlockedByPolicy("bodyWrite") &&
+        !isWriteRestrictedByLicense();
+      if (
+        silent
+          ? !allowsWrite()
+          : blockIfPolicyOff("bodyWrite") || blockIfUnlicensed()
+      ) {
+        return false;
+      }
       if (
         (projection && !projection.readyRef.current) ||
-        !isProjectionWritable(projection)
+        !isProjectionWritable(projection) ||
+        opts.isCurrent?.() === false
       ) {
-        return;
+        return false;
       }
       const existingState = useInlineAiStore.getState();
       if (existingState.status !== "idle") {
-        existingState.requestAttention();
-        return;
+        if (!silent) {
+          existingState.requestAttention();
+          if (splitKey) notifySplitInlineAiFailure("busy");
+        }
+        return false;
       }
       const projectionKey = projection?.keyRef.current ?? null;
       const sessionId = crypto.randomUUID();
 
-      const isReplace = opts.mode === "replace" && opts.originalRange != null;
-      const originalRange = isReplace ? opts.originalRange! : null;
-      const originalText =
-        isReplace && originalRange
-          ? editor.state.doc.textBetween(originalRange.from, originalRange.to)
-          : "";
-      const insertPos = isReplace
+      const originalRange =
+        opts.mode === "replace" ? (opts.originalRange ?? null) : null;
+      const insertPos = originalRange
         ? null
         : (opts.insertPos ?? editor.state.selection.from);
+      const start = () => {
+        const started = useInlineAiStore.getState().startGeneration({
+          commandId: "agent-prose",
+          mode: originalRange ? "replace" : "insert",
+          originalRange,
+          originalText: originalRange
+            ? editor.state.doc.textBetween(originalRange.from, originalRange.to)
+            : "",
+          insertPos,
+          abortController: new AbortController(),
+          activeEditor: editor,
+          activeEditorGroup,
+          projectionKey,
+          sessionId,
+        });
+        if (!started) return false;
+        if (opts.stagingId) {
+          useInlineAiStore.setState({ stagingId: opts.stagingId });
+        }
 
-      const started = useInlineAiStore.getState().startGeneration({
-        commandId: "agent-prose",
-        mode: isReplace ? "replace" : "insert",
-        originalRange,
-        originalText,
-        insertPos,
-        abortController: new AbortController(),
-        activeEditor: editor,
-        activeEditorGroup,
-        projectionKey,
-        sessionId,
+        const insertedFrom =
+          originalRange?.to ?? insertPos ?? editor.state.selection.from;
+        const insertedTo = text
+          ? insertChunkHistoryLess(editor, insertedFrom, text)
+          : insertedFrom;
+
+        useInlineAiStore.getState().setGeneratedRange({
+          from: insertedFrom,
+          to: insertedTo,
+        });
+        useInlineAiStore
+          .getState()
+          .finishGeneration(opts.model ?? DEFAULT_MODEL);
+        dispatchDiffUpdate(editor);
+        return true;
+      };
+
+      if (!splitKey) return start();
+      const snapshot = captureEditorSendSnapshot(editor);
+      const usesSelection = !originalRange && opts.insertPos == null;
+      const from = originalRange?.from ?? insertPos ?? 0;
+      const to = originalRange?.to ?? from;
+      return prepareSplitInlineAi(
+        editor,
+        splitKey,
+        () =>
+          isProjectionCurrent(projection, projectionKey) &&
+          isProjectionWritable(projection) &&
+          (!fromStaging || opts.isCurrent?.() !== false),
+        () =>
+          editor.state.doc.eq(snapshot.doc) &&
+          (!usesSelection || isEditorSendSnapshotCurrent(editor, snapshot)) &&
+          Number.isInteger(from) &&
+          Number.isInteger(to) &&
+          from >= 0 &&
+          from <= to &&
+          to <= snapshot.doc.content.size &&
+          opts.isCurrent?.() !== false &&
+          allowsWrite(),
+        start,
+      ).then((failure) => {
+        if (failure && !fromStaging) notifySplitInlineAiFailure(failure);
+        return failure === null;
       });
-      if (!started) return;
-      if (opts.stagingId) {
-        useInlineAiStore.setState({ stagingId: opts.stagingId });
-      }
-
-      const insertedFrom = isReplace
-        ? (originalRange?.to ?? editor.state.selection.to)
-        : (insertPos ?? editor.state.selection.from);
-      let insertedTo = insertedFrom;
-
-      if (text) {
-        insertedTo = insertChunkHistoryLess(editor, insertedTo, text);
-      }
-
-      useInlineAiStore.getState().setGeneratedRange({
-        from: insertedFrom,
-        to: insertedTo,
-      });
-      useInlineAiStore.getState().finishGeneration(opts.model ?? DEFAULT_MODEL);
-      dispatchDiffUpdate(editor);
     },
     [
       activeEditorGroup,
@@ -623,6 +737,7 @@ export function useInlineAiDiff(
       dispatchDiffUpdate,
       insertChunkHistoryLess,
       projection,
+      splitSceneKey,
     ],
   );
 

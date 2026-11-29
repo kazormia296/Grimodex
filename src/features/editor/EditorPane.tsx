@@ -58,7 +58,8 @@ import {
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
-import { useAutoSave } from "@/hooks/useAutoSave";
+import { useAutoSave, type AutoSaveSaveOptions } from "@/hooks/useAutoSave";
+import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import {
   defaultEditorDocumentServices,
   saveEditorDocument,
@@ -150,7 +151,14 @@ import {
   buildUserPrompt as buildInlineUserPrompt,
 } from "@/features/editor/inlineAi/inlineAiApi";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
-import { registerEditorDocument } from "@/features/editor/inlineAi/editorDocumentRegistry";
+import {
+  isSceneDisplayedInGroup,
+  registerEditorDocument,
+} from "@/features/editor/inlineAi/editorDocumentRegistry";
+import {
+  needsSplitInlineAiPreparation,
+  notifySplitInlineAiFailure,
+} from "@/features/editor/inlineAi/prepareSplitInlineAi";
 import {
   isInlineAiPeerLocked,
   peerPersistedBindingDisposition,
@@ -354,6 +362,7 @@ export function EditorPane({
   const [isSceneContentLoading, setIsSceneContentLoading] = useState(true);
   const workspaceViewportProfile = useWorkspaceViewportProfile();
   const phoneWorkspace = workspaceViewportProfile === "phone";
+  const zenMode = useCursorSettingsStore((s) => s.zenMode);
   const activeMobileSurface = useCompactNavigationStore(
     (state) => state.activeSurface,
   );
@@ -563,6 +572,8 @@ export function EditorPane({
     activeNode?.nodeType === "scene" && activeLoadedDocumentKey?.kind === "tree"
       ? activeLoadedDocumentKey
       : null;
+  const usesSplitSceneInlineAi =
+    inputProjectionAuthority === "workspace" && !phoneWorkspace && !zenMode;
   const documentTargetKey = useMemo<DocumentKey | null>(
     () =>
       isEntryMode
@@ -888,16 +899,25 @@ export function EditorPane({
     [coreSave, mutationGate, runForeshadowRefresh, setIsDirtyRef, setIsSaving],
   );
   const saveFn = useCallback(
-    async (context?: DocumentSaveContext) => {
+    async (context?: AutoSaveSaveOptions) => {
       const saveKey = activeLoadedDocumentKey ?? loadedDocumentKeyRef.current;
+      const canSave = context?.canSaveBeforeInlineAi;
+      const saveLatest = canSave
+        ? (saveContext?: DocumentSaveContext) => {
+            if (loadedDocumentKeyRef.current !== saveKey || !canSave()) {
+              throw new SaveDeferredError();
+            }
+            return saveLatestFn({ ...saveContext, background: true });
+          }
+        : saveLatestFn;
       if (!saveKey) {
-        const result = await saveLatestFn(context);
+        const result = await saveLatest(context);
         if (!result.persisted && isDirtyRef.current) {
           throw new Error("Cannot save an editor document before it is loaded");
         }
         return;
       }
-      const result = await runCoordinatedDocumentSave(saveKey, saveLatestFn, {
+      const result = await runCoordinatedDocumentSave(saveKey, saveLatest, {
         session: documentSaveSession,
         didPersist: (attempt) => attempt.persisted,
         ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
@@ -910,13 +930,39 @@ export function EditorPane({
     [activeLoadedDocumentKey, documentSaveSession, isDirtyRef, saveLatestFn],
   );
 
+  const editorSettings = useEditorSettings();
+  const { schedule, cancel, pause, resume, flush } = useAutoSave(
+    saveFn,
+    editorSettings.autoSaveDelay,
+    {
+      onActivate: documentSaveSession.activate,
+      onRetire: () => documentSaveSession.retire(loadedDocumentKeyRef.current),
+      documentKey: () => loadedDocumentKeyRef.current,
+    },
+  );
+
   // Register this pane's save function so external callers (tab context menu,
   // agent writes, rename cascade, …) can flush it. dirty ゲート付き:
   // clean な editor への外部 flush は no-op (詳細は dirtyGatedSaveHandler)。
   useEffect(() => {
     if (!activeLoadedDocumentKey) return;
     const editorInstanceId = editorInstanceIdRef.current;
-    const handler = dirtyGatedSaveHandler(() => isDirtyRef.current, saveFn);
+    const saveIfDirty = dirtyGatedSaveHandler(() => isDirtyRef.current, saveFn);
+    const saveStateKey = externalDocumentStateKey(activeLoadedDocumentKey);
+    const handler = async (canSave?: () => boolean) => {
+      if (!canSave) return saveIfDirty();
+      const canSaveThisPane = () =>
+        loadedDocumentKeyRef.current === activeLoadedDocumentKey &&
+        !hasExternalEditConflictForStateKey(saveStateKey) &&
+        canSave();
+      if (!canSaveThisPane()) return;
+      // A direct save leaves the debounce timer (or failed attempt) armed.
+      if (isDirtyRef.current && !schedule()) return;
+      await flush({
+        editorStaysOpen: true,
+        canSaveBeforeInlineAi: canSaveThisPane,
+      });
+    };
     registerSaveHandler(activeLoadedDocumentKey, editorInstanceId, handler);
     const recoveryProvider = () => {
       const editor = editorRef.current;
@@ -1096,6 +1142,8 @@ export function EditorPane({
     runProgrammaticProjectionUpdate,
     saveFn,
     sceneDocumentKey,
+    flush,
+    schedule,
   ]);
 
   // Sync isDirty to the tab store for unsaved-changes detection
@@ -1110,17 +1158,6 @@ export function EditorPane({
         .getState()
         .setDocumentDirty(activeLoadedDocumentKey, false, editorInstanceId);
   }, [activeLoadedDocumentKey, isDirty]);
-
-  const editorSettings = useEditorSettings();
-  const { schedule, cancel, pause, resume, flush } = useAutoSave(
-    saveFn,
-    editorSettings.autoSaveDelay,
-    {
-      onActivate: documentSaveSession.activate,
-      onRetire: () => documentSaveSession.retire(loadedDocumentKeyRef.current),
-      documentKey: () => loadedDocumentKeyRef.current,
-    },
-  );
 
   // "Close without saving" is the one lifecycle path allowed to destroy a
   // dirty/conflicted EditorPane. Cancel its queued AutoSave synchronously
@@ -1499,13 +1536,24 @@ export function EditorPane({
   useLayoutEffect(() => {
     if (!editor || !sceneDocumentKey) return;
     const encoded = encodeDocumentKey(sceneDocumentKey);
-    return registerEditorDocument(editor, () =>
-      inputProjectionReadyRef.current &&
-      loadedDocumentKeyRef.current === sceneDocumentKey
-        ? encoded
-        : null,
+    return registerEditorDocument(
+      editor,
+      () =>
+        inputProjectionReadyRef.current &&
+        loadedDocumentKeyRef.current === sceneDocumentKey
+          ? encoded
+          : null,
+      usesSplitSceneInlineAi
+        ? () =>
+            !useCursorSettingsStore.getState().zenMode &&
+            isSceneDisplayedInGroup(
+              sceneDocumentKey.id,
+              groupIndex,
+              useTabStore.getState(),
+            )
+        : undefined,
     );
-  }, [editor, sceneDocumentKey]);
+  }, [editor, groupIndex, sceneDocumentKey, usesSplitSceneInlineAi]);
   // Preserve the historical variable name at the editor-admission boundary,
   // but make it the committed loaded key.  The render-time target above is
   // still used for external reload/conflict routing only.
@@ -1942,7 +1990,6 @@ export function EditorPane({
   useFocusMode(editor);
   const typewriterMode = useCursorSettingsStore((s) => s.typewriterMode);
   const focusMode = useCursorSettingsStore((s) => s.focusMode);
-  const zenMode = useCursorSettingsStore((s) => s.zenMode);
   const storedShowForeshadowMarks = useCursorSettingsStore(
     (s) => s.showForeshadowMarks,
   );
@@ -2098,6 +2145,7 @@ export function EditorPane({
     dbNativeEditor,
     groupIndex,
     inlineAiProjection,
+    usesSplitSceneInlineAi ? sceneDocumentKey : null,
   );
   const { generate, retry, showProvidedText } = inlineAiDiff;
   // 分割ビューで両ペインが同じツールバーを二重表示しないよう、pending セッションを
@@ -2109,6 +2157,7 @@ export function EditorPane({
     dbNativeEditor,
     nodeId,
     inlineAiDiff,
+    usesSplitSceneInlineAi && !isEntryMode ? groupIndex : undefined,
   );
   // inline-AI がこのペインで生成/プレビュー中 (非 idle = 未 accept のテキスト
   // が doc に入っている) は、arm 済みの autosave タイマーも解除する。
@@ -3352,24 +3401,37 @@ export function EditorPane({
 
   const handleAdoptAb = useCallback(
     (text: string) => {
-      if (
-        !abInline ||
-        !inputProjectionReadyRef.current ||
-        !editorWritableRef.current ||
-        abInline.projectionKey !== inputProjectionKeyRef.current ||
-        !editor.state.doc.eq(abInline.documentSnapshot)
-      ) {
+      const isCurrent = () =>
+        abInline !== null &&
+        inputProjectionReadyRef.current &&
+        editorWritableRef.current &&
+        abInline.projectionKey === inputProjectionKeyRef.current &&
+        editor.state.doc.eq(abInline.documentSnapshot);
+      if (!abInline || !isCurrent()) {
+        if (editor && needsSplitInlineAiPreparation(editor, sceneDocumentKey)) {
+          notifySplitInlineAiFailure("changed");
+        }
         setAbInline(null);
         return;
       }
-      showProvidedText(text, {
+      const started = showProvidedText(text, {
         mode: abInline.mode,
         originalRange: abInline.originalRange ?? undefined,
         insertPos: abInline.insertPos ?? undefined,
+        isCurrent,
       });
-      setAbInline(null);
+      // 画面が 1 つのときは同期で返り、今までどおり閉じる。分割のときは両側の
+      // 保存を待つので、始められなければ閉じずに残す。
+      if (typeof started === "boolean") {
+        setAbInline(null);
+        return;
+      }
+      return started.then((ok) => {
+        if (ok) setAbInline(null);
+        return ok;
+      });
     },
-    [abInline, editor?.state.doc, showProvidedText],
+    [abInline, editor, sceneDocumentKey, showProvidedText],
   );
 
   const handleStatusChange = useCallback(

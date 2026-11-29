@@ -1,4 +1,4 @@
-import { useEffect, useCallback } from "react";
+import { useEffect, useCallback, useRef } from "react";
 import type { Editor } from "@tiptap/core";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
@@ -15,23 +15,46 @@ import {
 } from "@/features/agent-writes/autoAcceptGate";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
+import { useTabStore, type GroupIndex } from "@/features/editor/tabStore";
 import { debugLog, errorDetail } from "@/lib/debugLog";
+import { isSceneDisplayedInGroup } from "./editorDocumentRegistry";
 import { useInlineAiStore } from "./inlineAiStore";
+import type { ProvidedTextOptions } from "./useInlineAiDiff";
 
 interface InlineAiDiffApi {
   showProvidedText: (
     text: string,
-    opts: {
-      mode: "insert" | "replace";
-      stagingId?: string;
-      originalRange?: { from: number; to: number };
-      insertPos?: number;
-      model?: string;
-    },
-  ) => void;
+    opts: ProvidedTextOptions,
+  ) => boolean | Promise<boolean>;
   accept: () => void;
   rejectOrAbort: () => void;
   getActiveStagingId: () => string | null;
+}
+
+export function proseStagingRecipient(
+  sceneId: string,
+  tabs: Parameters<typeof isSceneDisplayedInGroup>[2] & {
+    activeGroupIndex: GroupIndex;
+  },
+): GroupIndex | null {
+  const primary = isSceneDisplayedInGroup(sceneId, 0, tabs);
+  const secondary = isSceneDisplayedInGroup(sceneId, 1, tabs);
+  if (primary && secondary) return tabs.activeGroupIndex;
+  if (primary) return 0;
+  return secondary ? 1 : null;
+}
+
+/** 2 画面が同じ場面を出しているときだけ、受け取る画面を 1 つに絞る。 */
+function acceptsStaging(
+  sceneId: string,
+  groupIndex: GroupIndex | undefined,
+  tabs: Parameters<typeof proseStagingRecipient>[1],
+): boolean {
+  if (groupIndex === undefined) return true;
+  const both =
+    isSceneDisplayedInGroup(sceneId, 0, tabs) &&
+    isSceneDisplayedInGroup(sceneId, 1, tabs);
+  return !both || proseStagingRecipient(sceneId, tabs) === groupIndex;
 }
 
 /**
@@ -59,10 +82,17 @@ export function useAgentProseStaging(
   editor: Editor | null,
   sceneId: string | null,
   diffApi: InlineAiDiffApi,
+  groupIndex?: GroupIndex,
 ) {
   const pending = useProseStagingStore((s) => s.pending);
   const clearPending = useProseStagingStore((s) => s.clear);
   const enqueue = useProseStagingStore((s) => s.enqueue);
+  const { showProvidedText } = diffApi;
+  const idle = useInlineAiStore((s) => s.status === "idle");
+  const failedStagingId = useRef<string | null>(null);
+  const isRecipient = useTabStore(
+    (s) => sceneId !== null && acceptsStaging(sceneId, groupIndex, s),
+  );
 
   /**
    * シーンの最新 proposed 行を diff UI へ乗せる。mount 時と accept/reject
@@ -123,6 +153,13 @@ export function useAgentProseStaging(
       if (isCancelled?.() || !fresh || fresh.stagingId !== proposal.stagingId) {
         return;
       }
+      if (
+        useProseStagingStore.getState().pending?.stagingId ===
+          fresh.stagingId ||
+        useInlineAiStore.getState().stagingId === fresh.stagingId
+      ) {
+        return;
+      }
       enqueue(fresh);
     },
     [enqueue],
@@ -142,32 +179,80 @@ export function useAgentProseStaging(
   }, [sceneId, surfaceLatestProposal]);
 
   useEffect(() => {
-    if (!editor || !sceneId || !pending || pending.sceneId !== sceneId) return;
+    failedStagingId.current = null;
+  }, [editor, sceneId]);
+
+  useEffect(() => {
+    if (
+      !editor ||
+      !sceneId ||
+      pending?.sceneId !== sceneId ||
+      !isRecipient ||
+      !idle ||
+      failedStagingId.current === pending.stagingId
+    ) {
+      return;
+    }
     if (useInlineAiStore.getState().status !== "idle") return;
 
     const { stagingId, text, mode, replaceFrom, replaceTo } = pending;
-    clearPending();
-
-    if (mode === "replace" && replaceFrom != null && replaceTo != null) {
-      diffApi.showProvidedText(text, {
-        mode: "replace",
-        stagingId,
-        originalRange: { from: replaceFrom, to: replaceTo },
+    let cancelled = false;
+    const isCurrent = () =>
+      !cancelled &&
+      useProseStagingStore.getState().pending === pending &&
+      acceptsStaging(sceneId, groupIndex, useTabStore.getState());
+    const opts: ProvidedTextOptions =
+      mode === "replace" && replaceFrom != null && replaceTo != null
+        ? {
+            mode: "replace",
+            stagingId,
+            isCurrent,
+            originalRange: { from: replaceFrom, to: replaceTo },
+          }
+        : {
+            mode: "insert",
+            stagingId,
+            isCurrent,
+            insertPos:
+              mode === "insert" ? undefined : editor.state.doc.content.size,
+          };
+    const finish = (started: boolean) => {
+      if (started && useProseStagingStore.getState().pending === pending) {
+        clearPending();
+      } else if (
+        !started &&
+        isCurrent() &&
+        useInlineAiStore.getState().status === "idle"
+      ) {
+        failedStagingId.current = stagingId;
+      }
+    };
+    const started = showProvidedText(text, opts);
+    if (typeof started === "boolean") {
+      finish(started);
+    } else {
+      void started.then(finish).catch((error: unknown) => {
+        finish(false);
+        debugLog.warn(
+          "proseStaging",
+          "proposal の表示に失敗",
+          errorDetail(error),
+        );
       });
-      return;
     }
-
-    const insertPos =
-      mode === "insert"
-        ? editor.state.selection.from
-        : editor.state.doc.content.size;
-
-    diffApi.showProvidedText(text, {
-      mode: "insert",
-      stagingId,
-      insertPos,
-    });
-  }, [editor, sceneId, pending, clearPending, diffApi]);
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    editor,
+    sceneId,
+    pending,
+    clearPending,
+    showProvidedText,
+    groupIndex,
+    idle,
+    isRecipient,
+  ]);
 
   // 単一スロット pending は同一シーン複数 blocked のうち 1 件しか保持
   // できない。accept/reject 完了後に次の proposed 行をチェーンで surface し、
