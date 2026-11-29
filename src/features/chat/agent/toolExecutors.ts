@@ -28,10 +28,7 @@ import {
   readOpenForeshadowWire,
 } from "@/features/foreshadow/api";
 import type { AgentToolAuthorization, ToolResult } from "./agentTypes";
-import {
-  PROTECTED_TOOL_NAMES,
-  writeGrantFailure,
-} from "./toolWriteAuthorization";
+import { PROTECTED_TOOLS, writeGrantFailure } from "./toolWriteAuthorization";
 import type {
   ChatReadOnlyToolRunContext,
   ChatToolRunContext,
@@ -1301,7 +1298,7 @@ export const EXECUTORS: Record<string, Executor> = {
 Object.freeze(EXECUTORS);
 
 const DURABLE_MUTATION_TOOLS: ReadonlySet<string> = new Set([
-  ...PROTECTED_TOOL_NAMES,
+  ...PROTECTED_TOOLS.keys(),
   "propose_scene_body",
 ]);
 

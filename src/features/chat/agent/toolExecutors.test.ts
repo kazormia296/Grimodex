@@ -103,6 +103,7 @@ vi.mock("@/features/ai-policy/policyGuard", async (importOriginal) => ({
     typeof import("@/features/ai-policy/policyGuard")
   >()),
   aiPolicyStopText: mockStopText,
+  cachedAiPolicyWriteFailure: () => null,
 }));
 
 vi.mock("@/features/foreshadow/api", () => ({

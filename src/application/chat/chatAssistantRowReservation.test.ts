@@ -7,6 +7,12 @@ vi.mock("@/features/license/gate", () => ({
 vi.mock("@/application/lifecycle/quiescenceLease", () => ({
   canScheduleQuiescenceMutation: () => gates.quiescent,
 }));
+vi.mock("@/features/ai-policy/policyGuard", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/ai-policy/policyGuard")
+  >()),
+  cachedAiPolicyWriteFailure: () => null,
+}));
 import {
   createAssistantRowReservation,
   sendableHistory,
