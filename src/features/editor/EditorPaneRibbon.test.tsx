@@ -23,7 +23,7 @@ vi.mock("@/features/editor/NoteContextControls", () => ({
 
 import { EditorPaneRibbon } from "./EditorPaneRibbon";
 
-function renderRibbon() {
+function renderRibbon(isLockedByPeerDiff = false) {
   return render(
     <EditorPaneRibbon
       nodeId="scene-1"
@@ -39,6 +39,7 @@ function renderRibbon() {
       chronicleEventTitle="事件"
       documentKey={{ kind: "tree", id: "scene-1", storage: "database" }}
       editorInstanceId={createEditorInstanceId("ribbon-test")}
+      isLockedByPeerDiff={isLockedByPeerDiff}
     />,
   );
 }
@@ -62,4 +63,22 @@ describe("EditorPaneRibbon Zen visibility", () => {
       screen.queryByText("editor.ribbon.chronicleEventEditing"),
     ).toBeNull();
   });
+});
+
+describe("EditorPaneRibbon peer diff notice", () => {
+  it.each([false, true])(
+    "shows why the pane is read-only (zen: %s)",
+    (zenMode) => {
+      useCursorSettingsStore.setState({ zenMode });
+      const unlocked = renderRibbon();
+      expect(screen.queryByRole("status")).toBeNull();
+      unlocked.unmount();
+
+      renderRibbon(true);
+      expect(screen.getByRole("status").textContent).toBe(
+        "inlineAi.peerLocked",
+      );
+      useCursorSettingsStore.setState({ zenMode: false });
+    },
+  );
 });

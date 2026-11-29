@@ -13,7 +13,7 @@ import {
 } from "./document/documentKey";
 import type { LoadedEditorBinding } from "./document/types";
 
-type SaveHandler = () => Promise<void>;
+type SaveHandler = (canSaveBeforeInlineAi?: () => boolean) => Promise<void>;
 type DiscardHandler = () => void;
 type DocumentReference = string | DocumentKey;
 type PersistedBindingHandler = (
@@ -410,10 +410,22 @@ export async function saveScene(nodeId: string): Promise<void> {
 }
 
 /** Save only instances that display the exact canonical document. */
-export async function saveDocument(key: DocumentKey): Promise<void> {
+export async function saveDocument(
+  key: DocumentKey,
+  canSaveBeforeInlineAi?: () => boolean,
+): Promise<void> {
   const bucket = handlers.get(encodeDocumentKey(key));
   if (!bucket) return;
-  await Promise.all([...bucket.handlers.values()].map((fn) => fn()));
+  if (!canSaveBeforeInlineAi) {
+    await Promise.all([...bucket.handlers.values()].map((fn) => fn()));
+    return;
+  }
+  const results = await Promise.allSettled(
+    [...bucket.handlers.values()].map(async (fn) => fn(canSaveBeforeInlineAi)),
+  );
+  for (const result of results) {
+    if (result.status === "rejected") throw result.reason;
+  }
 }
 
 /** Save every mounted variant of one entity without crossing document kinds. */

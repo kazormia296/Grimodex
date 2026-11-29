@@ -34,6 +34,8 @@ interface EditorPaneRibbonProps {
   editorInstanceId: EditorInstanceId;
   onKeepExternalEdit?: () => void | Promise<void>;
   onReloadExternalEdit?: () => void | Promise<void>;
+  /** 同じ本文のもう片側が AI の差分を出していて、この画面は読むだけ。 */
+  isLockedByPeerDiff?: boolean;
 }
 
 /** Render-only context banners above the editor body. */
@@ -53,14 +55,26 @@ export function EditorPaneRibbon({
   editorInstanceId,
   onKeepExternalEdit,
   onReloadExternalEdit,
+  isLockedByPeerDiff = false,
 }: EditorPaneRibbonProps) {
   const { t } = useTranslation();
   const zenMode = useCursorSettingsStore((state) => state.zenMode);
+
+  // 打っても入らない理由が分かるよう、Zen でも出す。
+  const peerDiffNotice = isLockedByPeerDiff ? (
+    <div
+      role="status"
+      className="border-b border-amber-500/30 bg-amber-500/10 px-3 py-1 text-xs text-amber-600 dark:text-amber-400"
+    >
+      {t("inlineAi.peerLocked")}
+    </div>
+  ) : null;
 
   if (zenMode) {
     return (
       <>
         <LicenseRestrictionBanner />
+        {peerDiffNotice}
         <ExternalEditConflictBanner
           nodeId={nodeId}
           documentKey={documentKey}
@@ -75,6 +89,7 @@ export function EditorPaneRibbon({
   return (
     <>
       <LicenseRestrictionBanner />
+      {peerDiffNotice}
       {isFileBacked && !isEntryMode && <FileBackedSceneBanner />}
       <ExternalEditConflictBanner
         nodeId={nodeId}

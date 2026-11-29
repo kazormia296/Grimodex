@@ -4,6 +4,7 @@ import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 import { insertTrashItemIntoEditor } from "./editorInsert";
+import { Plugin } from "@tiptap/pm/state";
 import type { TrashItemData } from "./types";
 
 function createTestEditor(content = "<p></p>"): Editor {
@@ -59,6 +60,15 @@ describe("insertTrashItemIntoEditor — text-fragment", () => {
     editor = createTestEditor("<p></p>");
   });
   afterEach(() => editor.destroy());
+
+  it("reports no insertion when ProseMirror rejects the command", () => {
+    editor.registerPlugin(
+      new Plugin({ filterTransaction: (tr) => !tr.docChanged }),
+    );
+    const item = makeTextFragmentItem([{ text: "削除済み", source: "human" }]);
+    expect(insertTrashItemIntoEditor(editor, item)).toBe(0);
+    expect(editor.getText()).toBe("");
+  });
 
   it("inserts spans with authorship marks preserved", () => {
     const item = makeTextFragmentItem([

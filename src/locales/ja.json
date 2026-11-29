@@ -4330,8 +4330,16 @@
     "accept": "反映",
     "reject": "破棄",
     "generateFailed": "生成に失敗しました",
+    "splitStartFailed": {
+      "changed": "本文や選択範囲、編集状態が変わったため、AIの差分を開始できませんでした",
+      "busy": "別のAI差分が進行中のため、開始できませんでした",
+      "composition": "文字変換が続いているため、AIの差分を開始できませんでした",
+      "save": "左右の画面の保存が終わらなかったため、AIの差分を開始できませんでした"
+    },
     "proposalAlreadyFinalized": "このAI提案は別の経路で処理済みだったため、古いプレビューを閉じました",
     "pendingBlocked": "未確定のAI生成があります。Tab で反映 / Esc で破棄してから操作できます",
+    "peerLocked": "AI の差分を表示している間は、こちらでは編集できません",
+    "unplacedBeatsLocked": "AI の差分を表示している間は、左右どちらでも未配置ビートを編集できません",
     "additionalPrompt": "追加の指示（省略可）",
     "commands": {
       "continue": {
