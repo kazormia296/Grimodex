@@ -21,6 +21,7 @@ import {
   snippetTitle,
   snippetTool,
   tool,
+  type WriteCrashPoint,
 } from "./mastraDurableStepProtocol.js";
 import { MemoryRuntimeOwner } from "../main/mastra/memoryRuntimeOwner.js";
 import type {
@@ -37,6 +38,8 @@ export type FixtureBackend = NativeMemoryBackend &
       | "agentSnippetCreate"
       | "agentRunFinishWithoutMessages"
       | "agentRunGetStatus"
+      | "agentRunRecover"
+      | "agentRunClaim"
       | "seedSampleWorkspace"
       | "openWorkspace"
       | "shutdownWorkspaceLifecycle"
@@ -54,7 +57,15 @@ export interface SendObservation {
 
 const [root, mode, scenario = "read"] = process.argv.slice(2);
 assert.ok(root && (mode === "continuous" || mode === "interrupt"));
-assert.ok(["read", "missing-scene", "lost-reply"].includes(scenario));
+assert.ok(
+  [
+    "read",
+    "missing-scene",
+    "lost-reply",
+    "before-native-write",
+    "after-native-commit",
+  ].includes(scenario),
+);
 const definition = scenario === "read" ? tool : snippetTool;
 const finalSend = scenario === "read" ? 2 : 1;
 const appData = path.join(root, "app-data");
@@ -71,6 +82,15 @@ const { NativeMemoryStorage } =
   await import("../main/mastra/nativeMemoryStorage.js");
 const { createMastraAgentRuntime } =
   await import("../main/mastra/agentRuntime.js");
+
+function waitForParentToKill(point: WriteCrashPoint): Promise<never> {
+  assert.deepEqual(guard.external(), []);
+  assert.ok(process.send, "the crash fixture needs a parent IPC channel");
+  process.once("disconnect", () => process.exit(1));
+  process.send(point);
+  // Keep the tool unresolved. Only the parent observing this point may kill us.
+  return new Promise<never>(() => {});
+}
 
 try {
   const { path: workspacePath, projectId } = JSON.parse(
@@ -127,6 +147,7 @@ try {
     path.join(root, "run.json"),
     JSON.stringify({ ...scope, workspacePath }),
   );
+  writeFileSync(path.join(root, "effects.jsonl"), "");
   const time = new Date();
   const storage = new NativeMemoryStorage(native, projectId);
   const resourceId = "mp9-resource";
@@ -190,6 +211,8 @@ try {
                   },
                   "interactive-agent-command",
                 );
+                if (scenario === "before-native-write")
+                  return waitForParentToKill(scenario);
                 appendFileSync(
                   path.join(root, "effects.jsonl"),
                   JSON.stringify({ toolCallId, id: snippetRequestId }) + "\n",
@@ -201,6 +224,8 @@ try {
                 );
                 assert.equal(receipt.undoJournalId, snippetRequestId);
                 assert.ok(receipt.entityId);
+                if (scenario === "after-native-commit")
+                  return waitForParentToKill(scenario);
                 throw new Error(lostReplyError);
               }
               const { id } = args as { id: string };

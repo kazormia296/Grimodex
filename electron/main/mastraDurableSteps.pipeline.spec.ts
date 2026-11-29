@@ -1,5 +1,6 @@
-import { execFile } from "node:child_process";
+import { execFile, fork } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import {
   mkdir,
   mkdtemp,
@@ -43,11 +44,8 @@ const { Backend } = createRequire(import.meta.url)(addon) as {
   Backend: new (appData: string) => FixtureBackend;
 };
 async function readLines<T>(file: string): Promise<T[]> {
-  const text = await readFile(file, "utf8");
-  return text
-    .trimEnd()
-    .split("\n")
-    .map((line) => JSON.parse(line) as T);
+  const text = (await readFile(file, "utf8")).trimEnd();
+  return text ? text.split("\n").map((line) => JSON.parse(line) as T) : [];
 }
 
 async function runTurn(
@@ -62,14 +60,32 @@ async function runTurn(
     "../test-fixtures",
     "mastraDurableStepTurn.ts",
   );
-  await runChild(
-    process.execPath,
-    ["--import", "tsx", fixture, dir, mode, scenario],
-    {
+  if (
+    scenario === "before-native-write" ||
+    scenario === "after-native-commit"
+  ) {
+    const child = fork(fixture, [dir, mode, scenario], {
+      execArgv: ["--import", "tsx"],
       timeout: 45_000,
       killSignal: "SIGKILL",
-    },
-  );
+    });
+    let killedAtBoundary = false;
+    child.once("message", (point) => {
+      if (point === scenario) killedAtBoundary = child.kill("SIGKILL");
+    });
+    const [code, signal] = await once(child, "exit");
+    expect({ killedAtBoundary, code, signal }).toEqual({
+      killedAtBoundary: true,
+      code: null,
+      signal: "SIGKILL",
+    });
+  } else {
+    await runChild(
+      process.execPath,
+      ["--import", "tsx", fixture, dir, mode, scenario],
+      { timeout: 45_000, killSignal: "SIGKILL" },
+    );
+  }
   return {
     dir,
     scope: JSON.parse(
@@ -398,6 +414,80 @@ it.each([
       );
       expect(replay.executions).toBe(0);
       expect(replay.external).toEqual([]);
+      expect(inspectSnippetEffects(file, projectId)).toEqual(expectedEffects);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each([
+  { point: "before-native-write", count: 0 },
+  { point: "after-native-commit", count: 1 },
+] as const)(
+  "recovers after SIGKILL $point with $count committed write and no SDK result step",
+  async ({ point, count }) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "grimodex-write-crash-"));
+    try {
+      const cut = await runTurn(root, "interrupt", point);
+      const { projectId, runId, workspacePath } = cut.scope;
+      const file = path.join(workspacePath, "grimodex.db");
+      const expectedEffects = {
+        snippets: count,
+        journals: count,
+        changes: count,
+        transactions: count,
+        feedEvents: count,
+      };
+      expect(cut.sends.map((send) => send.completed)).toEqual([[]]);
+      expect(cut.effects).toEqual(
+        count ? [{ toolCallId: snippetCallId, id: snippetRequestId }] : [],
+      );
+      expect(inspectDatabase(file, runId)).toEqual({
+        run: { status: "running", resumable: 0, reason: "route_unsupported" },
+        steps: [],
+      });
+      expect(inspectSnippetEffects(file, projectId)).toEqual(expectedEffects);
+
+      const reopened = new Backend(path.join(cut.dir, "app-data"));
+      try {
+        await reopened.openWorkspace(workspacePath);
+        const recovered = JSON.parse(
+          await reopened.agentRunRecover({
+            minActivityAgeSecs: 0,
+            finalizingEvidence: [],
+          }),
+        );
+        expect(recovered).toEqual([
+          {
+            outcome: "recovered",
+            results: [{ runId, version: 1, outcome: "interrupted" }],
+          },
+        ]);
+        const status = JSON.parse(await reopened.agentRunGetStatus({ runId }));
+        expect(status).toMatchObject({
+          runId,
+          status: "interrupted",
+          version: 1,
+          ownedByCaller: false,
+          resumable: false,
+          notResumableReason: "route_unsupported",
+        });
+        await expect(
+          reopened.agentRunClaim({
+            runId,
+            expectedVersion: status.version,
+            requestId: "write-crash-claim",
+            gate: { kind: "allowed" },
+          }),
+        ).rejects.toThrow("AGENT_RUN_NOT_RESUMABLE");
+        expect(JSON.parse(await reopened.agentRunGetStatus({ runId }))).toEqual(
+          status,
+        );
+      } finally {
+        await reopened.shutdownWorkspaceLifecycle();
+      }
+      expect(inspectDatabase(file, runId).steps).toEqual([]);
       expect(inspectSnippetEffects(file, projectId)).toEqual(expectedEffects);
     } finally {
       await rm(root, { recursive: true, force: true });

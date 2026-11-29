@@ -29,7 +29,8 @@ export const tool = {
 export const snippetTool = createMastraWriteToolDefinitions().find(
   ({ name }) => name === "create_snippet",
 )!;
-export type WriteScenario = "missing-scene" | "lost-reply";
+export type WriteCrashPoint = "before-native-write" | "after-native-commit";
+export type WriteScenario = "missing-scene" | "lost-reply" | WriteCrashPoint;
 export const snippetCallId = "mp9-snippet-call";
 export const snippetRequestId = "agent-tool:" + snippetCallId;
 export const snippetTitle = "MP9 write replay";
