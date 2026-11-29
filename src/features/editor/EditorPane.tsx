@@ -2394,7 +2394,7 @@ export function EditorPane({
     return subscribeLiveContentRafCoalesced(
       activeLoadedDocumentKey,
       editorInstanceIdRef.current,
-      (next, senderVersion) => {
+      (next, senderVersion, droppedPaneMirror) => {
         if (
           !inputProjectionReadyRef.current ||
           inputProjectionKeyRef.current !== subscribedProjectionKey ||
@@ -2437,7 +2437,9 @@ export function EditorPane({
                 );
               // 版の読み手を渡すのは分割の相手の EditorPane だけ。AI の反映、改名、
               // 小さい編集欄の写しは、今まで通り記録に積む。
-              if (senderVersion) chain.command(({ tr }) => resetHistory(tr));
+              if (senderVersion || droppedPaneMirror) {
+                chain.command(({ tr }) => resetHistory(tr));
+              }
               chain.run();
             });
             markEnd("editor.externalSync.setContent");

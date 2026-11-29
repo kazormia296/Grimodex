@@ -760,6 +760,23 @@ describe(
       expect(text(left)).toBe("start.R1L1");
     });
 
+    it("相手の写しと版の読み手の無い写しが同じ frame に重なっても、受けた画面の undo は相手の文を消さない", async () => {
+      const { left, right } = await openPanes();
+      const releaseFrames = holdFrames();
+      act(() => {
+        left.commands.insertContentAt(end(left), "L1");
+        useSceneContentStore
+          .getState()
+          .setLiveContent(SCENE_KEY, paragraphDoc("start.L1"), -1);
+      });
+      releaseFrames();
+      await waitDbText("start.L1");
+      await settle();
+
+      await undoIn(right);
+      expectAll("start.L1", left, right);
+    });
+
     it("画面が 1 つの時、版の読み手の無い写し（AI の反映の形）は今まで通り undo で戻る", async () => {
       const { left } = await openPanes({ panes: 1 });
       await typeAndSave(left, "A1", "start.A1");
