@@ -1,3 +1,5 @@
+import type { AnalysisReadBasisEntryV1 } from "../../agentRunTypes.js";
+
 /**
  * What a read executor of the shared core returns (Mastra migration MP-4b,
  * DR-MP4-3). The renderer's `ToolResult` is this plus the tool call id; the
@@ -13,9 +15,12 @@ export interface CoreToolResult {
   readonly content: unknown;
   readonly summary: string;
   readonly tokensUsed: number;
+  /** Native row versions observed while producing this result for an M step. */
+  readonly sourceBasis?: readonly AnalysisReadBasisEntryV1[];
 }
 
 /** A read executor: the model's parameters in, one result out. */
 export type CoreReadExecutor = (
   params: Record<string, unknown>,
+  includeSourceBasis?: boolean,
 ) => Promise<CoreToolResult>;

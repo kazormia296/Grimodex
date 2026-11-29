@@ -50,6 +50,8 @@ interface RunBinding extends RunKey {
 
 interface StartInput extends RunBinding {
   route: "legacy" | "mastra";
+  /** Main marks only turns admitted to the Mastra memory route. */
+  mastraMemoryTurn?: boolean;
   userMessageId: string;
   assistantMessageId: string;
   providerId: string;
@@ -100,9 +102,11 @@ type Recovery = Pick<AgentRunState, "runId" | "version"> &
 
 interface TrackedRun {
   binding: RunBinding;
+  mastraMemoryTurn: boolean;
   persistenceKey: TurnPersistenceKey;
   state: AgentRunState;
   dirty: boolean;
+  pendingTransitions: number;
 }
 
 interface Operation {
@@ -141,8 +145,17 @@ function createWorkspace() {
 }
 
 type Workspace = ReturnType<typeof createWorkspace>;
+type RunOperation = "checked" | "unchecked" | "transition";
 
-interface AgentRunRecorder extends AgentRunApprovalPort, AgentRunResolver {
+export interface MastraMemoryRunLookup {
+  resolveMastraMemoryRun(
+    key: RunBinding & { assistantMessageId: string },
+    waiting?: "waiting_user" | "waiting_approval",
+  ): string | undefined;
+}
+
+interface AgentRunRecorder
+  extends AgentRunApprovalPort, AgentRunResolver, MastraMemoryRunLookup {
   start(input: StartInput): Promise<StartResult>;
   recordResponse(input: ResponseInput): Promise<ResponseResult>;
   recordSubagentExecution(input: ExecutionInput): Promise<void>;
@@ -321,11 +334,32 @@ export function createAgentRunRecorder({
     return result;
   }
 
+  // A pending lifecycle/approval transition can already have committed in Native.
+  // Reads and ledger appends leave the last confirmed Run status usable.
+  function scheduleRun<T>(
+    scope: Workspace,
+    run: TrackedRun,
+    operation: RunOperation,
+    work: () => Promise<T>,
+    schedule: typeof enqueue<T>,
+  ) {
+    const result = schedule(
+      scope,
+      operation === "unchecked" ? run.state.runId : run,
+      work,
+    );
+    if (operation !== "transition") return result;
+    run.pendingTransitions += 1;
+    return result.finally(() => {
+      run.pendingTransitions -= 1;
+    });
+  }
+
   async function byOperation<T>(
     scope: Workspace,
     key: RunKey & { projectId?: string },
     op: (run: TrackedRun) => Promise<T>,
-    prepareRun = true,
+    access: RunOperation = "checked",
   ): Promise<T> {
     const operation = scope.operations.get(operationKey(key));
     if (
@@ -337,7 +371,7 @@ export function createAgentRunRecorder({
     }
     const schedule = (run: TrackedRun | undefined) => {
       if (!run) throw new Error("AGENT_RUN_NOT_FOUND");
-      return enqueue(scope, prepareRun ? run : run.state.runId, () => op(run));
+      return scheduleRun(scope, run, access, () => op(run), enqueue);
     };
     return operation.run
       ? schedule(operation.run)
@@ -386,13 +420,13 @@ export function createAgentRunRecorder({
   async function fromPort<T>(
     runId: string,
     op: (scope: Workspace, run: TrackedRun) => Promise<T>,
-    prepareRun = true,
+    access: RunOperation = "checked",
   ): Promise<T> {
     const scope = workspace;
     assertAdmission(scope);
     const run = scope.runs.get(runId);
     if (!run) throw new Error("AGENT_RUN_NOT_FOUND");
-    return queuePort(scope, prepareRun ? run : runId, () => op(scope, run));
+    return scheduleRun(scope, run, access, () => op(scope, run), queuePort);
   }
 
   async function startRun(
@@ -401,6 +435,8 @@ export function createAgentRunRecorder({
     binding: RunBinding,
   ): Promise<TrackedRun> {
     assertAvailable(scope);
+    if (input.mastraMemoryTurn && input.route !== "mastra")
+      throw new Error("MASTRA_MEMORY_RUN_MISMATCH");
     const runId = newRunId();
     const payload = {
       runId,
@@ -408,6 +444,7 @@ export function createAgentRunRecorder({
       chatSessionId: binding.chatSessionId,
       turnId: binding.operationId,
       route: input.route,
+      ...(input.mastraMemoryTurn ? { mastraMemoryTurn: true } : {}),
       originUserMessageId: input.userMessageId,
       originAssistantMessageId: input.assistantMessageId,
       modelProviderId: input.providerId,
@@ -454,6 +491,7 @@ export function createAgentRunRecorder({
     }
     const run = {
       binding,
+      mastraMemoryTurn: input.mastraMemoryTurn === true,
       persistenceKey: {
         projectId: binding.projectId,
         chatSessionId: binding.chatSessionId,
@@ -462,6 +500,7 @@ export function createAgentRunRecorder({
       },
       state,
       dirty: false,
+      pendingTransitions: 0,
     };
     scope.runs.set(runId, run);
     return run;
@@ -541,7 +580,7 @@ export function createAgentRunRecorder({
     const scope = workspace;
     if (!scope.quiescing && !isEnabled()) return;
     assertAdmission(scope);
-    return byOperation(scope, key, (run) => op(scope, run));
+    return byOperation(scope, key, (run) => op(scope, run), "transition");
   }
 
   async function interruptRun(
@@ -612,8 +651,12 @@ export function createAgentRunRecorder({
             const run = operation.run ?? (await operation.ready);
             if (!run || terminalStatuses.has(run.state.status)) return;
             try {
-              const state = await enqueue(scope, run, () =>
-                interruptRun(scope, run, reason),
+              const state = await scheduleRun(
+                scope,
+                run,
+                "transition",
+                () => interruptRun(scope, run, reason),
+                enqueue,
               );
               if (state.status === "finalizing") return state.runId;
             } catch {
@@ -641,6 +684,21 @@ export function createAgentRunRecorder({
   }
 
   return {
+    resolveMastraMemoryRun(key, waiting) {
+      if (!isEnabled() || workspace.quiescing) return undefined;
+      const run = workspace.operations.get(operationKey(key))?.run;
+      if (
+        !run?.mastraMemoryTurn ||
+        run.dirty ||
+        run.pendingTransitions > 0 ||
+        (run.state.status !== "running" && run.state.status !== waiting) ||
+        run.binding.projectId !== key.projectId ||
+        run.binding.chatSessionId !== key.chatSessionId ||
+        run.persistenceKey.assistantMessageId !== key.assistantMessageId
+      )
+        return undefined;
+      return run.state.runId;
+    },
     async start(input) {
       const scope = workspace;
       if (scope.quiescing) return { kind: "unrecorded" };
@@ -746,7 +804,7 @@ export function createAgentRunRecorder({
             }
             return result;
           },
-          false,
+          "unchecked",
         );
       } catch {
         return "failed";
@@ -844,43 +902,55 @@ export function createAgentRunRecorder({
     },
 
     openApproval(input) {
-      return fromPort(input.runId, (scope, run) =>
-        writeState<AgentRunState & { interactionVersion: number }>(
-          scope,
-          run,
-          "agentRunOpenApproval",
-          input,
-        ),
+      return fromPort(
+        input.runId,
+        (scope, run) =>
+          writeState<AgentRunState & { interactionVersion: number }>(
+            scope,
+            run,
+            "agentRunOpenApproval",
+            input,
+          ),
+        "transition",
       );
     },
 
     decideApproval({ expectedVersion, ...input }) {
-      return fromPort(input.runId, (scope, run) =>
-        writeState(scope, run, "agentRunDecideApproval", {
-          ...input,
-          runVersion: expectedVersion,
-        }),
+      return fromPort(
+        input.runId,
+        (scope, run) =>
+          writeState(scope, run, "agentRunDecideApproval", {
+            ...input,
+            runVersion: expectedVersion,
+          }),
+        "transition",
       );
     },
 
     invalidateApproval({ expectedVersion, outcome, ...input }) {
-      return fromPort(input.runId, (scope, run) =>
-        writeState(scope, run, "agentRunInvalidateApproval", {
-          ...input,
-          runVersion: expectedVersion,
-          invalidation: outcome,
-        }),
+      return fromPort(
+        input.runId,
+        (scope, run) =>
+          writeState(scope, run, "agentRunInvalidateApproval", {
+            ...input,
+            runVersion: expectedVersion,
+            invalidation: outcome,
+          }),
+        "transition",
       );
     },
 
     interruptForApprovalTimeout({ runId, expectedVersion }) {
-      return fromPort(runId, (scope, run) =>
-        writeState(scope, run, "agentRunInterrupt", {
-          runId,
-          version: expectedVersion,
-          expectedStatus: "waiting_approval",
-          reason: "approval_timeout",
-        }),
+      return fromPort(
+        runId,
+        (scope, run) =>
+          writeState(scope, run, "agentRunInterrupt", {
+            runId,
+            version: expectedVersion,
+            expectedStatus: "waiting_approval",
+            reason: "approval_timeout",
+          }),
+        "transition",
       );
     },
 
@@ -900,7 +970,11 @@ export function createAgentRunRecorder({
     },
 
     async appendToolCalls(runId, entries) {
-      await fromPort(runId, (scope, run) => append(scope, run, entries), false);
+      await fromPort(
+        runId,
+        (scope, run) => append(scope, run, entries),
+        "unchecked",
+      );
     },
 
     updateToolCall(

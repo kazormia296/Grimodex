@@ -6,17 +6,17 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use grimodex_db::state::active_workspace_snapshot;
+use grimodex_db::state::{active_workspace_snapshot, WorkspaceAuthority};
 use grimodex_db::{AppError, AppResult, Database};
 use napi::{Env, JsObject, Result};
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::{convert::from_wire, run_blocking, state::AppState};
 
-fn pending_memory_work<P, T>(
+pub(super) fn pending_memory_work<P, T>(
     state: &Arc<AppState>,
     decode: impl FnOnce() -> AppResult<P> + Send + 'static,
-    operation: impl FnOnce(&Database, P) -> anyhow::Result<T> + Send + 'static,
+    operation: impl FnOnce(&WorkspaceAuthority, P) -> anyhow::Result<T> + Send + 'static,
 ) -> impl Future<Output = Result<String>> + Send + 'static
 where
     P: Send + 'static,
@@ -32,7 +32,7 @@ where
         if Some(snapshot.authority.identity()) != expected {
             return Err(AppError::WorkspaceSwitching);
         }
-        let value = operation(snapshot.authority.db(), payload)?;
+        let value = operation(&snapshot.authority, payload)?;
         Ok(serde_json::to_string(&value).map_err(anyhow::Error::from)?)
     })
 }
@@ -48,7 +48,7 @@ where
     env.spawn_future(pending_memory_work(
         state,
         || Ok(()),
-        move |db, ()| operation(db),
+        move |workspace, ()| operation(workspace.db()),
     ))
 }
 
@@ -65,7 +65,7 @@ where
     env.spawn_future(pending_memory_work(
         state,
         move || from_wire("payload", payload),
-        operation,
+        move |workspace, payload| operation(workspace.db(), payload),
     ))
 }
 
@@ -102,14 +102,14 @@ mod tests {
             pending_memory_work(
                 &backend.state,
                 || Ok(()),
-                |db, ()| mastra_memory::vector_list_indexes(db),
+                |workspace, ()| mastra_memory::vector_list_indexes(workspace.db()),
             )
         };
         let queued_read = read_indexes();
         let queued_write = pending_memory_work(
             &backend.state,
             || Ok(()),
-            |db, ()| mastra_memory::vector_delete_index(db, "private-index"),
+            |workspace, ()| mastra_memory::vector_delete_index(workspace.db(), "private-index"),
         );
         let opener = Arc::clone(&backend);
         let open = tokio::spawn(async move {
@@ -125,7 +125,7 @@ mod tests {
         let create_private_index = pending_memory_work(
             &backend.state,
             || Ok(()),
-            |db, ()| mastra_memory::vector_create_index(db, "private-index", 3),
+            |workspace, ()| mastra_memory::vector_create_index(workspace.db(), "private-index", 3),
         );
         create_private_index.await.unwrap();
 

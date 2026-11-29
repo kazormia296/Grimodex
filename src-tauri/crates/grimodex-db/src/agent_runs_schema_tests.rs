@@ -42,6 +42,7 @@ fn start<'a>(run_id: &'a str, session: &'a str, owner: &'a str) -> RunStart<'a> 
         chat_session_id: session,
         turn_id: "turn",
         route: RunRoute::Legacy,
+        mastra_memory_turn: false,
         origin_user_message_id: "user-message",
         origin_assistant_message_id: None,
         model_provider_id: "provider",
@@ -3249,20 +3250,63 @@ fn live_finalizing_recovery_checks_version_and_applies_message_evidence() {
     }
 }
 
-const SNAPSHOT_BODY_MARKERS: [&str; 5] = [
+const SNAPSHOT_STEP_RESULT: &str = "mp9-unfinished-step-result-marker";
+const SNAPSHOT_STEP_ARG: &str = "mp9-unfinished-tool-argument-marker";
+const FINISHED_STEP_ARG: &str = "mp9-finished-tool-argument-marker";
+const FINISHED_STEP_RESULT: &str = "mp9-finished-step-result-marker";
+const SNAPSHOT_BODY_MARKERS: [&str; 7] = [
     "a3-copy-checkpoint-marker",
     "a3-copy-ledger-marker",
     "a3-copy-request-marker",
     "a3-copy-resolution-marker",
     "a3-copy-target-basis-marker",
+    SNAPSHOT_STEP_RESULT,
+    SNAPSHOT_STEP_ARG,
 ];
 const MASTRA_ASSISTANT_TEXT: &str = "The sample scene was read.";
 const MASTRA_TOOL_RESULT: &str = "sample-mastra-tool-result-for-copy-check";
 
+fn persist_snapshot_step(db: &Database, run_id: &str, number: i64, scene_id: &str, result: &str) {
+    let step = serde_json::from_value(json!({
+        "runId": run_id, "projectId": "p", "chatSessionId": run_id, "turnId": "turn",
+        "stepNumber": number, "sdkMessageId": format!("sdk-{run_id}-{number}"),
+        "calls": [{
+            "toolCallId": format!("call-{number}"), "toolName": "get_scene",
+            "args": {"id": scene_id}, "result": result,
+            "sourceBasis": [{"sourceKind": "scene", "sourceId": "scene", "version": "1"}]
+        }]
+    }))
+    .expect("step input");
+    agent_runs::persist_mastra_step(db, "owner", step).expect("save run step");
+}
+
 pub(crate) fn seed_snapshot_contents(path: &Path) -> Database {
     let db = Database::new(path).expect("db");
     db.migrate().expect("migrate");
-    seed(&db, &["s"]);
+    seed(&db, &["s", "mastra-active", "mastra-finished"]);
+    for (run_id, arg, result) in [
+        ("mastra-active", SNAPSHOT_STEP_ARG, SNAPSHOT_STEP_RESULT),
+        ("mastra-finished", FINISHED_STEP_ARG, FINISHED_STEP_RESULT),
+    ] {
+        agent_runs::start_run(
+            &db,
+            &RunStart {
+                route: RunRoute::Mastra,
+                mastra_memory_turn: true,
+                ..start(run_id, run_id, "owner")
+            },
+        )
+        .expect("start Mastra run");
+        persist_snapshot_step(&db, run_id, 1, arg, result);
+    }
+    agent_runs::finish_run_without_messages(
+        &db,
+        "mastra-finished",
+        "owner",
+        0,
+        TerminalOutcome::Completed,
+    )
+    .expect("finish Mastra run");
     message_write(
         &db,
         MessageWriteCommand::Save {
@@ -3371,6 +3415,34 @@ pub(crate) fn assert_scrubbed_snapshot(path: &Path) {
     let digest = format!("sha256:{}", hex::encode(Sha256::digest(result_json)));
     assert_eq!(text, MASTRA_ASSISTANT_TEXT);
     assert_eq!(content["parts"][0]["toolInvocation"]["result"], digest);
+    assert_eq!(
+        content["parts"][0]["toolInvocation"]["args"],
+        json!({"id": "scene"})
+    );
+    let (rows, status, reason, resumable): (i64, String, String, bool) = conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM mastra_message_parts WHERE run_id=r.run_id),
+                status,not_resumable_reason,resumable FROM agent_runs r WHERE run_id='mastra-active'",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).expect("read copied unfinished run");
+    assert_eq!(
+        (rows, status.as_str(), reason.as_str(), resumable),
+        (0, "interrupted", "restored_from_copy", false)
+    );
+    let terminal_parts: String = conn.query_row(
+        "SELECT parts_json FROM mastra_message_parts WHERE run_id='mastra-finished' AND step_number=1",
+        [], |row| row.get(0),
+    ).expect("read terminal step");
+    let terminal: serde_json::Value = serde_json::from_str(&terminal_parts).expect("terminal JSON");
+    for (key, original) in [
+        ("args", json!({"id": FINISHED_STEP_ARG})),
+        ("result", json!(FINISHED_STEP_RESULT)),
+    ] {
+        let hash = Sha256::digest(serde_json::to_vec(&original).expect("encode original JSON"));
+        assert_eq!(
+            terminal["parts"][0]["toolInvocation"][key],
+            format!("sha256:{}", hex::encode(hash))
+        );
+    }
     assert_eq!(content["parts"][1]["text"], MASTRA_ASSISTANT_TEXT);
     let row: (String, Option<String>, i64, Option<String>, bool) = conn
         .query_row(
@@ -3458,13 +3530,97 @@ fn snapshot_scrub_skips_vacuum_without_agent_run_changes() {
 }
 
 #[test]
+fn snapshot_scrub_preserves_pre_mp9_message_parts() {
+    let dir = temp_workspace();
+    let copy = dir.join("pre-mp9.db");
+    let db = Database::new(&copy).expect("legacy fixture");
+    db.migrate().expect("create fixture");
+    seed(&db, &["s"]);
+    agent_runs::start_run(&db, &start("r", "s", "owner")).expect("legacy run");
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            r#"DROP TABLE mastra_message_parts;
+         CREATE TABLE mastra_message_parts (
+            message_id TEXT PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,
+            parts_json TEXT NOT NULL CHECK(json_valid(parts_json))
+         );
+         INSERT INTO chat_messages(id,session_id,role,content) VALUES ('m','s','assistant','saved');
+         INSERT INTO mastra_message_parts VALUES ('m','{"format":2,"parts":[]}');
+         PRAGMA user_version=50;"#,
+        )?)
+    })
+    .expect("install pre-MP-9 table shape");
+    drop(db);
+    agent_runs::scrub_snapshot_copy(&copy).expect("scrub older image before migration");
+    let conn = Connection::open(&copy).expect("reopen older image");
+    let history: String = conn
+        .query_row(
+            "SELECT parts_json FROM mastra_message_parts WHERE message_id='m'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("message retained");
+    assert_eq!(history, r#"{"format":2,"parts":[]}"#);
+    let resumable: bool = conn
+        .query_row(
+            "SELECT resumable FROM agent_runs WHERE run_id='r'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("scrubbed older run");
+    assert!(!resumable);
+    drop(conn);
+    std::fs::remove_dir_all(dir).expect("clean pre-MP-9 fixture");
+}
+
+#[test]
 fn agent_runs_backup_scrubs_copy() {
     let dir = temp_workspace();
-    let db = seed_snapshot_contents(&dir.join("live.db"));
-    let backup = dir.join("backup.db");
-    db.backup_to(&backup).expect("backup");
+    let live = dir.join("live.db");
+    let db = seed_snapshot_contents(&live);
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0")?)
+    })
+    .expect("seal preceding writes");
+    let body = "mp9-committed-only-in-wal";
+    persist_snapshot_step(&db, "mastra-active", 2, SNAPSHOT_STEP_ARG, body);
+    db.with_conn(|conn| {
+        Ok(conn.execute(
+            "INSERT INTO app_settings(key,value) VALUES ('copy-wal-witness','keep')",
+            [],
+        )?)
+    })
+    .expect("write user setting to WAL");
+    let has_body = |path: &Path| {
+        std::fs::read(path)
+            .expect("read SQLite file")
+            .windows(body.len())
+            .any(|bytes| bytes == body.as_bytes())
+    };
+    assert!(!has_body(&live));
+    assert!(has_body(&dir.join("live.db-wal")));
+
+    let gzip = dir.join("backup.db.gz");
+    db.backup_to(&gzip).expect("compressed backup");
+    let backup = dir.join("unpacked.db");
+    crate::gunzip_file(&gzip, &backup).expect("read compressed backup");
     assert_scrubbed_snapshot(&backup);
+    assert!(!has_body(&backup));
+    let saved: String = Connection::open(&backup)
+        .expect("copy")
+        .query_row(
+            "SELECT value FROM app_settings WHERE key='copy-wal-witness'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("ordinary WAL-backed data survives backup");
+    assert_eq!(saved, "keep");
     assert_eq!(run_state(&db, "r").0, "running");
+    let live_step: String = db.with_conn(|conn| Ok(conn.query_row(
+        "SELECT json_extract(parts_json,'$.parts[0].toolInvocation.result') FROM mastra_message_parts
+          WHERE run_id='mastra-active' AND step_number=2", [], |row| row.get(0),
+    )?)).expect("original step");
+    assert_eq!(live_step, body);
     drop(db);
     std::fs::remove_dir_all(dir).expect("clean backup fixture");
 }
@@ -3512,10 +3668,10 @@ fn schema_50_upgrades_49_and_installs_write_clock_triggers() {
         Ok(())
     })
     .expect("prepare schema 49");
-    db.migrate().expect("upgrade to 50");
+    db.migrate().expect("upgrade schema 49");
     db.with_conn(|conn| {
         let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        assert_eq!(version, 50);
+        assert_eq!(version, grimodex_core::SCHEMA_VERSION);
         assert!(grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants(conn)?);
         for table in ["agent_runs", "agent_run_interactions"] {
             let triggers: i64 = conn.query_row(

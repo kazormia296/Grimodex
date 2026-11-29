@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
 
-use crate::backup_restore::{list_backups_in, BackupInfo};
+use crate::backup_restore::{list_backups_in, BackupInfo, PendingSnapshot};
 use crate::error::{AppError, AppResult};
 use crate::workspace_lease::{self, WorkspaceLease};
 use crate::Database;
@@ -922,9 +922,9 @@ fn create_migration_snapshot(
     let snap_path = migrations_dir.join(format!("{base}.db"));
     let manifest_path = migrations_dir.join(format!("{base}.json"));
 
-    // Prefer VACUUM INTO for a consistent snapshot. Do not run slim_backup_copy:
-    // legacy schemas may lack derived tables that slim expects.
-    {
+    let pending = PendingSnapshot::create(&snap_path)?;
+    // A pre-migration copy keeps derived tables that older schemas may lack.
+    let snapshot = {
         let conn = rusqlite::Connection::open(db_path)?;
         let (busy, _, _): (i64, i64, i64) =
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
@@ -935,21 +935,16 @@ fn create_migration_snapshot(
                 "MIGRATION_WAL_SEAL_FAILED: snapshot checkpoint busy={busy}"
             )));
         }
-        if snap_path.exists() {
-            fs::remove_file(&snap_path)?;
-        }
-        let snap_str = snap_path
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("snapshot path is not valid UTF-8"))?;
-        conn.execute("VACUUM INTO ?1", rusqlite::params![snap_str])?;
-    }
-    crate::agent_runs::scrub_snapshot_copy(&snap_path)?;
-    if let Some(error) = Database::new(&snap_path)?.quick_check()? {
+        crate::SnapshotCopy::capture(&conn)?
+    };
+    snapshot.write_scrubbed(&pending.path)?;
+    if let Some(error) = Database::new(&pending.path)?.quick_check()? {
         return Err(MigrationSupervisorError::Message(format!(
             "MIGRATION_SOURCE_INTEGRITY_FAILED: snapshot quick_check failed: {error}"
         )));
     }
 
+    pending.publish(&snap_path)?;
     let sha256 = sha256_file(&snap_path)?;
     let size_bytes = fs::metadata(&snap_path)?.len();
     let identity = workspace_identity(workspace);
@@ -970,7 +965,6 @@ fn create_migration_snapshot(
         migration_id: migration_id.clone(),
     };
     write_json_atomic(&manifest_path, &manifest)?;
-    sync_file(&snap_path)?;
 
     Ok(SnapshotArtifacts {
         db_path: snap_path,

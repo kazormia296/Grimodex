@@ -14,6 +14,12 @@ use crate::idempotency::{
 };
 use crate::Database;
 
+mod mastra_steps;
+pub use mastra_steps::{
+    persist_mastra_step, read_mastra_step, MastraStepCall, MastraStepRead, MastraStepReceipt,
+    MastraStepWrite,
+};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActiveStatus {
     Running,
@@ -156,6 +162,7 @@ pub struct RunStart<'a> {
     pub chat_session_id: &'a str,
     pub turn_id: &'a str,
     pub route: RunRoute,
+    pub mastra_memory_turn: bool,
     pub origin_user_message_id: &'a str,
     pub origin_assistant_message_id: Option<&'a str>,
     pub model_provider_id: &'a str,
@@ -182,8 +189,8 @@ fn insert_run(tx: &Transaction<'_>, run: &RunStart<'_>) -> Result<()> {
         "INSERT INTO agent_runs
             (run_id,root_run_id,project_id,chat_session_id,turn_id,route,
              origin_user_message_id,origin_assistant_message_id,model_provider_id,model_id,
-             endpoint_hash,execution_owner,status,resumable,not_resumable_reason)
-         VALUES (?1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'running',?12,?13)",
+             endpoint_hash,execution_owner,status,resumable,not_resumable_reason,mastra_memory_turn)
+         VALUES (?1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'running',?12,?13,?14)",
         params![
             run.run_id,
             run.project_id,
@@ -197,7 +204,8 @@ fn insert_run(tx: &Transaction<'_>, run: &RunStart<'_>) -> Result<()> {
             run.endpoint_hash,
             run.execution_owner,
             reason.is_none(),
-            reason
+            reason,
+            run.mastra_memory_turn
         ],
     )?;
     Ok(())
@@ -278,9 +286,9 @@ pub(crate) const CLEAR_TERMINAL_INTERACTIONS_SQL: &str =
             status=CASE WHEN status='pending' THEN 'cancelled' ELSE status END
       WHERE run_id=?1";
 
-fn clear_terminal_interactions(tx: &Transaction<'_>, run_id: &str) -> Result<()> {
+fn clear_terminal_payloads(tx: &Transaction<'_>, run_id: &str) -> Result<()> {
     tx.execute(CLEAR_TERMINAL_INTERACTIONS_SQL, [run_id])?;
-    Ok(())
+    mastra_steps::digest_finished_steps(tx, run_id)
 }
 
 pub fn interrupt_run(
@@ -560,7 +568,7 @@ fn finish_finalizing_in_tx(
         )
         .optional()?;
     let status = require_match(tx, run_id, owner, status)?;
-    clear_terminal_interactions(tx, run_id)?;
+    clear_terminal_payloads(tx, run_id)?;
     Ok(RunState::new(run_id, version + 1, &status))
 }
 
@@ -610,7 +618,7 @@ fn finish_without_messages_in_tx(
             params![status, reason, run_id, owner, expected, version],
         )?,
     )?;
-    clear_terminal_interactions(tx, run_id)?;
+    clear_terminal_payloads(tx, run_id)?;
     Ok(RunState::new(run_id, version + 1, status))
 }
 
@@ -1101,7 +1109,7 @@ pub fn write_checkpoint(
         let changed = tx.execute(
             "UPDATE agent_runs SET checkpoint=?1,checkpoint_digest=?2,checkpoint_step=?3,
                     activity_at=datetime('now')
-              WHERE run_id=?4 AND execution_owner=?5 AND checkpoint_step<?3 AND status IN
+              WHERE run_id=?4 AND execution_owner=?5 AND mastra_memory_turn=0 AND checkpoint_step<?3 AND status IN
                 ('running','waiting_user','waiting_approval','finalizing','interrupted')",
             params![
                 serde_json::to_string(checkpoint)?,
@@ -1889,6 +1897,24 @@ pub(crate) fn scrub_snapshot_copy_on_connection(conn: &mut Connection) -> Result
           WHERE request != '' OR resolution IS NOT '' OR target_basis IS NOT NULL",
         [],
     )?;
+    // Pre-MP-9 images may have only the message-owned parts table, or no
+    // parts table at all. Both can still pass through pre-migration snapshots.
+    let has_run_parts: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('mastra_message_parts') WHERE name='run_id')",
+        [],
+        |row| row.get(0),
+    )?;
+    let steps = if has_run_parts {
+        // Every nonterminal run in this copy is now interrupted. Keep final
+        // digests and ordinary history; only the unfinished step rows go.
+        tx.execute(
+            "DELETE FROM mastra_message_parts
+              WHERE run_id IN (SELECT run_id FROM agent_runs WHERE status='interrupted')",
+            [],
+        )?
+    } else {
+        0
+    };
     tx.commit()?;
-    Ok(runs != 0 || interactions != 0)
+    Ok(runs != 0 || interactions != 0 || steps != 0)
 }

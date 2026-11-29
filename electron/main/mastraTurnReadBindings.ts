@@ -132,7 +132,7 @@ export async function createTurnReadBindings(options: {
     return {
       name,
       description: definition.description,
-      async execute(args) {
+      async execute(args, context) {
         if (
           name === "get_codex_entry" &&
           typeof args === "object" &&
@@ -150,7 +150,10 @@ export async function createTurnReadBindings(options: {
             };
           }
         }
-        const result = await execute(args as Record<string, unknown>);
+        const result = await execute(
+          args as Record<string, unknown>,
+          context?.includeSourceBasis,
+        );
         if (
           "error" in result &&
           result.error !== undefined &&
@@ -163,6 +166,7 @@ export async function createTurnReadBindings(options: {
             result.content == null
               ? result.summary || "No result (not found)."
               : JSON.stringify(result.content)!,
+          ...(result.sourceBasis ? { sourceBasis: result.sourceBasis } : {}),
           tokensUsed: result.tokensUsed,
           summary: result.summary,
         };

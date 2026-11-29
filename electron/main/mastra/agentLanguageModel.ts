@@ -259,6 +259,10 @@ function canonical(value: unknown): string {
   });
 }
 
+export function sameJsonValue(left: unknown, right: unknown): boolean {
+  return canonical(left) === canonical(right);
+}
+
 function toolOutputToContent(
   output: Prompt[number] extends infer M
     ? M extends { role: "tool"; content: (infer P)[] }
@@ -388,7 +392,7 @@ export function promptToWireMessages(
       use &&
       original &&
       use.name === original.name &&
-      canonical(use.input) === canonical(original.input)
+      sameJsonValue(use.input, original.input)
     ) {
       use.input = structuredClone(original.input);
     }

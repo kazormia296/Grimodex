@@ -42,6 +42,7 @@ import type {
   AgentWireToolDefinition,
 } from "./agentWire.js";
 import type { ScopedMemoryBackend } from "./napiMemoryBackend.js";
+import { createDurableMemorySteps } from "./durableMemorySteps.js";
 import { NativeMemoryStorage } from "./nativeMemoryStorage.js";
 import { NativeMemoryVector } from "./nativeMemoryVector.js";
 import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "../../shared/mastraWriteToolDefinitions.js";
@@ -116,6 +117,7 @@ export interface MastraAgentTurnInput {
     readonly backend: ScopedMemoryBackend;
     readonly projectId: string;
     readonly chatSessionId: string;
+    readonly durableRun?: { readonly runId: string; readonly turnId: string };
   };
   /** renderer が解決した route（`AgentRoute` と同形）。 */
   readonly route: AgentRoute;
@@ -224,6 +226,7 @@ async function createAgent(
   logger: MastraLogger,
   tools?: ReturnType<typeof createMastraAgentTools>,
   memoryInput?: MastraAgentTurnInput["memory"],
+  assertMessagesCanBeSaved?: () => void,
 ) {
   const config: ConstructorParameters<typeof Agent>[0] = {
     id: "grimodex-main-agent",
@@ -238,7 +241,11 @@ async function createAgent(
   let threadOptions: { memory?: { thread: string; resource: string } } = {};
   if (memoryInput) {
     const { backend, projectId, chatSessionId } = memoryInput;
-    const storage = new NativeMemoryStorage(backend, projectId);
+    const storage = new NativeMemoryStorage(
+      backend,
+      projectId,
+      assertMessagesCanBeSaved,
+    );
     const resource = await storage.getProjectResource();
     const thread =
       resource &&
@@ -276,6 +283,18 @@ export function createMastraAgentRuntime(
   const logger = createMastraLogger(options.log ?? (() => undefined));
   return {
     async runTurn(input) {
+      const memory = input.memory;
+      const steps =
+        memory?.durableRun &&
+        createDurableMemorySteps(
+          memory.backend,
+          {
+            ...memory.durableRun,
+            projectId: memory.projectId,
+            chatSessionId: memory.chatSessionId,
+          },
+          input.signal,
+        );
       const bindings = input.bindings ?? [];
       const bindingNames = bindings.map(({ name }) => name);
       assertAgentToolsAllowed(bindingNames);
@@ -332,6 +351,7 @@ export function createMastraAgentRuntime(
               isTurnStopped: input.isTurnStopped,
               onToolStart: input.onToolStart,
               onToolResult: input.onToolResult,
+              onSourceBasis: steps?.recordSource,
             })
           : undefined;
       const { model } = createAgentLanguageModel({
@@ -339,8 +359,18 @@ export function createMastraAgentRuntime(
         audit: input.audit,
         originalTools: toolDefinitions,
         prepareSend,
-        assertSendAllowed: input.assertSendAllowed,
-        observeResponse: input.observeResponse,
+        assertSendAllowed: steps
+          ? async (context) => {
+              steps.assertReady();
+              await input.assertSendAllowed?.(context);
+            }
+          : input.assertSendAllowed,
+        observeResponse: steps
+          ? (response) => {
+              steps.observeResponse(response);
+              input.observeResponse?.(response);
+            }
+          : input.observeResponse,
       });
       let messages = input.messages;
       if (input.memory) {
@@ -357,6 +387,7 @@ export function createMastraAgentRuntime(
         logger,
         tools,
         input.memory,
+        steps?.assertReady,
       );
       assertAgentToolsAllowed(Object.keys(await agent.listTools()));
       if (input.memory) input.signal.throwIfAborted();
@@ -374,6 +405,12 @@ export function createMastraAgentRuntime(
         {
           ...AGENT_CALL_OPTIONS,
           ...threadOptions,
+          ...(steps && memory?.durableRun
+            ? {
+                runId: memory.durableRun.runId,
+                onIterationComplete: steps.finish,
+              }
+            : {}),
           maxSteps:
             bindings.length === 0
               ? 1
@@ -388,6 +425,7 @@ export function createMastraAgentRuntime(
           }),
         },
       );
+      steps?.assertReady();
     },
   };
 }

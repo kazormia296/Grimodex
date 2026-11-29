@@ -1,6 +1,6 @@
 # Mastra 移行 MP-9 判断記録（草稿）
 
-状態：未確認。2026-11-27 の U-12 回答を反映した判断案。第 7 節の新しい契約は利用者確認後に確定し、実装する。
+状態：2026-11-27 の U-12 回答と、2026-11-29 の M turn の段保存の承認を第 7 節に記録した。旗 M は閉じている。
 
 ## 1. 範囲
 
@@ -9,7 +9,7 @@
 ## 2. 確かめた事実
 
 - R-2 の基準値。実 Mastra と一時 DB で、`generate` の tool 1・2 往復と `stream` の 2 往復を測った。各 tool の結果本文は次のモデル呼び出しに届いた。どの呼び出しの直前も、別の adapter で同じ thread を読み戻すと 0 行で、`saveMessages` も 0 回だった。完了時に 1 回の保存で user と assistant が 1 行ずつ残り、両方の ID が SDK の保存要求と一致した。各 tool の呼び出し ID、引数、結果の SHA-256 は同じ assistant 行に残った。[Native 結合試験](../../electron/main/mastraMemory.pipeline.spec.ts)
-- DR-MP9-9 の段ごとの保存は、次のモデル呼び出しに入る前に、確定した tool の呼び出しと結果本文を DB から読み戻せれば合格とする。現行 adapter はこの条件を満たしていない。R-2 の試験は A3 の Run や checkpoint を作成しておらず、SDK のメッセージ ID と Run・段の対応は未検証。
+- DR-MP9-9 の段ごとの保存は、次のモデル呼び出しに入る前に、確定した tool の呼び出しと結果本文を DB から読み戻せれば合格とする。SDK の終端保存だけではこの条件を満たさない。R-2 は通常履歴の保存を測る。A3 の Run と段の対応は、第 7 節の DR-MP9-10 で扱う。
 - Mastra が履歴を持ち、renderer は新規 user message を渡す案。既存保存との二重化を避ける（`docs/plans/mastra-migration-plan.md:481-484`）。
 - 要約・過去会話・pin は system／context で渡し、cache の volatile tail に置く案（`docs/plans/mastra-migration-plan.md:482`）。
 - MP-7 案の表は全て closed。`mastra_message_parts`、`mastra_thread_metadata`、`mastra_resources`、`mastra_observational_memory`、`mastra_memory_vectors`（`docs/plans/mastra-migration-plan.md:428-431`）。
@@ -48,6 +48,19 @@ MP-8 adapter を基点として、その後に MP-9 の PR を積む。MP-8 に�
 ## 7. 利用者に確認する点
 
 回答（2026-11-27）：(a) pin は **Mastra を正本にする**（作者の pin の操作を adapter が Mastra の memory に同期し、画面もその記録から表示する）。(b) prompt の控えは **Mastra に保存して表示**（Mastra の turn で実際に送った確定の prompt）。(c) 埋め込みは **Mastra の索引だけ**（Mastra の turn は mastra_memory_vectors だけ。今の経路の chat_message_chunks は MP-14 まで残す）。どれも旗 M の turn の扱いで、旗の閉じた今の経路は変えない。
+
+### DR-MP9-10　段の保存と Run の対応（2026-11-29、利用者の承認）
+
+旗 M の turn について、SDK の assistant message ID、A3 の Run、その作品・会話・段番号を同じ DB transaction で結び付ける。main が開始した Run と turn の対応を用いる。段には確定した tool の呼出しと返り値を実行順に保存し、次の provider 要求の前に commit を待つ。場面や Codex 項目の読み取りで得た版は、その行の出典として段に記録する。承認の交換は従来の Gate A が判断する。
+
+| 操作 | 持ち主と受入れ条件 |
+| --- | --- |
+| 段を保存する | main で現在の M turn と workspace を確かめ、Native が所有する Run、作品、会話、turn を照合する。同じ段と内容の再試行は1件となる。異なる内容、順序の飛び、失効した所有者を拒む。 |
+| Run を終える | 確定・破棄・別 turn による置換・回収の各経路で、終端と同じ transaction で呼出しと結果の本文を DR-MP8-4 のダイジェストにする。 |
+| コピーを作る | バックアップ、復元前の論理コピー、移行前 snapshot から途中本文を除き、復元した中断 Run を続行不可にする。破損で DB を読めない際の生の控えには、問 35 で承認された [A3 第 5.1 節の例外](a3-durable-agentrun-decisions.md) を適用する。 |
+| 切替・中断・再起動 | 受付停止と開始済みの Native 操作は W1・W8 の有限待ちに従う。A3 の再開権は既存の claim に委ねる。 |
+
+再開時に読み取り元を照合するには、検索・一覧に含まれる各行、注入済み Codex 項目、子や phase についても、実際に読んだ時点の版が要る。今回の出典記録は `get_scene` の場面行と `get_codex_entry` の表示対象の項目行まで。製品で承認待ちを出し直す操作と、生成途中からの次の要求・副作用の実証には A3 の開始・終端・再開の接続が必要である。L 単独時の保存と 13a の開放条件は保留する。
 
 ### (a) pin の編集と参照
 

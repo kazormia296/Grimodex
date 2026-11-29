@@ -851,11 +851,6 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_chat_messages_session
                 ON chat_messages(session_id, created_at);
 
-            CREATE TABLE IF NOT EXISTS mastra_message_parts (
-                message_id TEXT PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,
-                parts_json TEXT NOT NULL CHECK(json_valid(parts_json))
-            );
-
             CREATE TABLE IF NOT EXISTS mastra_thread_metadata (
                 session_id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,
                 metadata_json TEXT NOT NULL DEFAULT '{}'
@@ -4949,6 +4944,7 @@ impl Database {
                         ON agent_run_interactions(root_run_id) WHERE status = 'pending';
                     CREATE INDEX IF NOT EXISTS idx_agent_run_interactions_run_id ON agent_run_interactions(run_id);",
             )?;
+            Self::install_mastra_step_storage(&conn)?;
             // SCHEMA 46 / DR-DBC-3: the write clock, its lineage row and the
             // per-table triggers. Idempotent and last, so every table the
             // passes above created is covered; inside the same savepoint as
@@ -6532,6 +6528,51 @@ impl Database {
             foreign_key_errors == 0,
             "SCHEMA 22 Change Feed origin migration left foreign key violations"
         );
+        Ok(())
+    }
+
+    // The caller owns the schema savepoint. Only the v50 shape needs a
+    // rebuild. No chat rows, inferred Run owners, or step bodies are created.
+    fn install_mastra_step_storage(conn: &Connection) -> anyhow::Result<()> {
+        use grimodex_core::workspace_schema::{
+            MASTRA_MESSAGE_PARTS_V51_DDL, MASTRA_STEP_SCOPE_INDEXES,
+        };
+        Self::add_column_if_missing(
+            conn,
+            "agent_runs",
+            "mastra_memory_turn",
+            grimodex_core::workspace_schema::MASTRA_MEMORY_TURN_COLUMN,
+        )?;
+        conn.execute_batch(
+            &grimodex_core::workspace_schema::MASTRA_MEMORY_TURN_GUARD.replacen(
+                "TRIGGER ",
+                "TRIGGER IF NOT EXISTS ",
+                1,
+            ),
+        )?;
+        let (exists, has_step): (bool, bool) = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='mastra_message_parts'),
+                    EXISTS(SELECT 1 FROM pragma_table_info('mastra_message_parts') WHERE name='run_id')",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if exists && !has_step {
+            conn.execute_batch(
+                "ALTER TABLE mastra_message_parts RENAME TO mastra_message_parts_v50",
+            )?;
+        }
+        if !has_step {
+            conn.execute_batch(MASTRA_MESSAGE_PARTS_V51_DDL)?;
+        }
+        for &(_, ddl) in MASTRA_STEP_SCOPE_INDEXES {
+            conn.execute_batch(&ddl.replacen("INDEX ", "INDEX IF NOT EXISTS ", 1))?;
+        }
+        if exists && !has_step {
+            conn.execute_batch(
+                "INSERT INTO mastra_message_parts (message_id, parts_json)
+                    SELECT message_id, parts_json FROM mastra_message_parts_v50;
+                 DROP TABLE mastra_message_parts_v50;",
+            )?;
+        }
         Ok(())
     }
 

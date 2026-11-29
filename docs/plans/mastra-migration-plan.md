@@ -164,7 +164,7 @@
 | 6   | write 15 本の binding と完了通知の受け手は実装済み（#1170・#1189・#1190・#1199・#1237）。AWA/1 と A2 の製品経路での照合は残る | main、renderer        | L 閉 | revert                  |
 | 7   | **schema の migration**、Rust の memory 書込み、N-API `memory_*`、D2a 台帳 — 完了（schema 47、#1173・#1175・#1178） | Rust、N-API、main     | M 閉 | **schema は戻らない**   |
 | 8   | storage／vector adapter を実装（#1184・#1194）。実 Mastra の保存順と別接続の書込み競合を確認。M の試験入口で [W1・W8 の受付停止と進行中の Native 操作の計数](mastra-mp8-decisions.md) を実装。背景処理の終了証跡は未完了 | main                  | M 閉 | revert（schema は残る） |
-| 9   | 履歴の持ち主と保存の main への移動 — [閉じた旗の下で既存会話の 2 turn を検証](../../electron/main/mastraMemory.pipeline.spec.ts)。製品の保存経路への接続と段ごとの保存は未完了              | renderer、main        | M 閉 | revert                  |
+| 9   | 履歴の持ち主と保存の main への移動 — [閉じた旗の下で既存会話の 2 turn を検証](../../electron/main/mastraMemory.pipeline.spec.ts)。[M turn の段と Run の保存契約](mastra-mp9-decisions.md)を追加。製品での A3 の開始・再開への接続は未完了              | renderer、main        | M 閉 | revert                  |
 | 10  | 背景 LLM の route 4 本、embedding、OM 構成 — 実装中（route #1180・#1183、N-API #1187。OM 構成） | main、N-API、registry | M 閉 | revert                  |
 | 11  | lifecycle（closure、quit、削除時の purge）、`T_quit`                          | main、Rust            | M 閉 | revert                  |
 | 12  | 設定・WM の UI・開示・consent                                                 | renderer、IPC、main   | M 閉 | revert                  |
@@ -595,6 +595,8 @@ A3 は同じ Run の再開判断と未解決の Interaction を持ち、MP-9 は
    - 別のケースで、読んだ資料の版を変えてから再開し、次の要求で該当する結果だけが差し替わることを確かめる。読んだ資料を非公開にした場合や接続先が変わった場合は provider への再送が 0 件。書き込みが確定する前後でそれぞれ中断した場合は、対象の最終状態で重複適用が 0 件であることを確かめる。
 
 実 SDK と合成 provider で、tool が 1 回終わった段から新しい Agent に入り直した。1 段で停止した場合と、SDK の `onStepFinish` で履歴を受け取って次の送信前に `AbortSignal` で中断した場合を試した。どちらも main の adapter に観測済みの tool 引数を渡すと、呼び出しと結果の対が保たれ、監査用 `executionId` を除く次の要求の JSON が中断なしの回とバイト単位で一致した。完了済みの tool の再実行は両方で 0 回だった。[再入の比較試験](../../electron/main/mastra/agentLoopCharacterization.test.ts)
+
+M turn の DB 契約では、2 段・3 件の tool 呼び出しが確定したあと、次の応答を返す前にプロセスを終了した。別プロセスの試験で SQLite から読み戻した引数と結果を新しい SDK Agent に渡すと、合成 provider への次の要求は監査用 `executionId` を除いて連続実行とバイト単位で一致し、3 件の再実行は 0 回だった。この試験の履歴は tool 呼び出しと結果だけで、製品の A3 claim は介していない。[プロセス終了後の DB と SDK の比較試験](../../electron/main/mastraDurableSteps.pipeline.spec.ts)
 
 次の要求を送信した後、合成 provider の応答待ちで中断する場合も照合した。中断した送信には失敗の終端が 1 件残り、再入後の要求と成功時の監査は試行ごとの ID を除いて連続実行と一致した。完了済み tool の再実行は 0 回だった。実 provider が中断直前の要求を処理したかは未測定。[送信中の中断試験](../../electron/main/mastra/agentLoopCharacterization.test.ts)
 

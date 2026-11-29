@@ -1284,6 +1284,7 @@ export async function issueAgentAuthorityCapabilitiesForSender(
   response: unknown,
   backend: NapiBackendLike | null,
   callerIdentity?: MainIssuedCallerIdentity,
+  deferActivation?: (activate: () => void) => void,
 ): Promise<unknown> {
   if (!backend || !isRecord(args.auditContext)) return response;
   if (args.auditContext.pathId !== "chat_agent_main") return response;
@@ -1339,7 +1340,8 @@ export async function issueAgentAuthorityCapabilitiesForSender(
       ttlMs: AGENT_AUTHORITY_CAPABILITY_TTL_MS,
     });
     if (!prepared) continue;
-    prepared.activate();
+    if (deferActivation) deferActivation(prepared.activate);
+    else prepared.activate();
     issued[toolCallId] = prepared.grant;
   }
   if (Object.keys(issued).length === 0 || !isRecord(response)) return response;

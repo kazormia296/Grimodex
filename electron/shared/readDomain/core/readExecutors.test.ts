@@ -366,6 +366,31 @@ describe("createReadExecutors", () => {
     expect(result.summary).toBe("Scene 'Scene 1' (6 chars)");
   });
 
+  it("reads the durable scene body and its source version in one project-scoped statement", async () => {
+    const doc = JSON.stringify({
+      type: "doc",
+      content: [
+        { type: "paragraph", content: [{ type: "text", text: "Hello" }] },
+      ],
+    });
+    const { ctx, readSceneBody, captured } = makeCtx({
+      answers: { tree_nodes: [["n1", "Scene 1", "scene", doc, 23]] },
+    });
+    const result = await createReadExecutors(ctx).get_scene({ id: "n1" }, true);
+    expect(result.content).toEqual({
+      id: "n1",
+      title: "Scene 1",
+      content: "Hello\n",
+    });
+    expect(result.sourceBasis).toEqual([
+      { sourceKind: "tree_node", sourceId: "n1", version: "23" },
+    ]);
+    expect(readSceneBody).not.toHaveBeenCalled();
+    expect(captured).toHaveLength(1);
+    expect(captured[0]!.params).toEqual(["n1", "p1", "scene"]);
+    expect(captured[0]!.sql).toContain('"tree_nodes"."archived_at" is null');
+  });
+
   it("get_scene: an archived or non-scene node is not found and its body is not read", async () => {
     const { ctx, readSceneBody } = makeCtx({
       answers: { tree_nodes: [["n1", "Folder", "folder"]] },

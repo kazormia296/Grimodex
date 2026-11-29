@@ -56,7 +56,7 @@ describe("narrative maintenance Change Feed schema (SCHEMA 22)", () => {
     // table (CED/1 I5, DR-CED-22). SCHEMA 50 adds the closed AgentRun tables
     // and their cascade edges (DR-A3-1). Keep this exact guard so each schema
     // bump revisits the contract assertions below.
-    expect(contractJson.schemaVersion).toBe(50);
+    expect(contractJson.schemaVersion).toBe(51);
     expect(
       contractJson.tables.narrative_change_transactions.columns
         .source_change_event_uid,

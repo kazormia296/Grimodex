@@ -78,7 +78,8 @@ const REPO_ROOT = path.resolve(
 // authority. No new semantic interpreter or concern-matrix entry is introduced.
 // SCHEMA_VERSION 50 adds two Native-closed AgentRun tables (DR-A3). They do
 // not add a semantic interpreter or a renderer write route.
-export const EXPECTED_SCHEMA_VERSION = 50;
+// SCHEMA_VERSION 51 extends the closed Mastra parts with Run-owned steps.
+export const EXPECTED_SCHEMA_VERSION = 51;
 
 // The manifest may add narrower roots as the architecture evolves, but it
 // may not remove the roots that currently contain semantic interpreters,
