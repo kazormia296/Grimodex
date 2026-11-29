@@ -3946,6 +3946,7 @@
     "placeholder": "Start writing here…",
     "loadingContent": "Loading…",
     "stickyRestoreFailed": "Some sticky notes couldn't be restored",
+    "linearBlockedUnsaved": "Couldn't switch to linear view because some text isn't saved.",
     "beat": {
       "label": "Beat",
       "collapse": "Collapse",

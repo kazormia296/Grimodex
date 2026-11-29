@@ -325,7 +325,7 @@ function reduceTabs(state: TabState, action: TabAction): TabReducerState {
   return reduceTabState(tabReducerState(state), action);
 }
 
-function activeDocumentHasExternalConflict(
+export function activeDocumentHasExternalConflict(
   state: TabState,
   group: GroupIndex,
 ): boolean {

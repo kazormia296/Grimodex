@@ -1,9 +1,14 @@
 import { create } from "zustand";
 import { encodeDocumentKey, type DocumentKey } from "./document/documentKey";
+import type { LiveMirrorVersionReader } from "./document/liveMirrorVersion";
 
 type DocumentReference = string | DocumentKey;
 type LiveContentSource = number | string;
-type ContentCallback = (content: object, source: LiveContentSource) => void;
+type ContentCallback = (
+  content: object,
+  source: LiveContentSource,
+  senderVersion?: LiveMirrorVersionReader,
+) => void;
 
 function contentKey(reference: DocumentReference): string {
   return typeof reference === "string"
@@ -20,11 +25,14 @@ interface SceneContentState {
    * @param sceneId - the scene/note node ID
    * @param content - TipTap getJSON() result
    * @param sourceGroupIndex - which editor group emitted this update (0 or 1)
+   * @param senderVersion - reads the emitter's persisted base version at the
+   *                        time a receiver applies (see liveMirrorVersion)
    */
   setLiveContent: (
     document: DocumentReference,
     content: object,
     source: LiveContentSource,
+    senderVersion?: LiveMirrorVersionReader,
   ) => void;
 
   /** Remove cached content when a scene is no longer open in any pane */
@@ -78,7 +86,7 @@ export const useSceneContentStore = create<SceneContentState>()((set) => ({
     set({ liveContent: {} });
   },
 
-  setLiveContent(document, content, source) {
+  setLiveContent(document, content, source, senderVersion) {
     const key = contentKey(document);
     set((state) => ({
       liveContent: { ...state.liveContent, [key]: content },
@@ -87,7 +95,9 @@ export const useSceneContentStore = create<SceneContentState>()((set) => ({
     const cbs = subscribers.get(key);
     if (cbs) {
       for (const cb of cbs) {
-        cb(content, source);
+        // 版を持たない呼び手の通知は、引数の形も今までと同じにする。
+        if (senderVersion) cb(content, source, senderVersion);
+        else cb(content, source);
       }
     }
   },
@@ -134,22 +144,26 @@ export const useSceneContentStore = create<SceneContentState>()((set) => ({
 export function subscribeLiveContentRafCoalesced(
   document: DocumentReference,
   ownSource: LiveContentSource,
-  apply: (content: object) => void,
+  apply: (content: object, senderVersion?: LiveMirrorVersionReader) => void,
 ): () => void {
-  let pending: object | null = null;
+  let pending: {
+    content: object;
+    senderVersion?: LiveMirrorVersionReader;
+  } | null = null;
   let frame: number | null = null;
   const flush = () => {
     frame = null;
     const next = pending;
     pending = null;
     if (next == null) return;
-    apply(next);
+    if (next.senderVersion) apply(next.content, next.senderVersion);
+    else apply(next.content);
   };
   const unsubscribe = useSceneContentStore
     .getState()
-    .subscribe(document, (content, source) => {
+    .subscribe(document, (content, source, senderVersion) => {
       if (source === ownSource) return;
-      pending = content;
+      pending = { content, senderVersion };
       if (frame === null) frame = requestAnimationFrame(flush);
     });
   return () => {
