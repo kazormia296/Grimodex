@@ -265,6 +265,9 @@ export function useAgentProseStaging(
       }
       const failed = failedAttempt.current;
       if (failed?.editor === editor && failed.pending === pending) {
+        // 置換は座標で当てる。始められなかった後は出し直さない（本文が
+        // 変わった後の座標は別の箇所を指しうる）。開き直した時に出る。
+        if (originalRange) return;
         const unsaved = hasUnsaved();
         const recovered = failed.unsaved && !unsaved;
         failed.unsaved = unsaved;

@@ -305,6 +305,50 @@ describe("split inline-AI start", () => {
     expect(save).not.toHaveBeenCalled();
   });
 
+  it("does not retry a replace proposal after the document changes", async () => {
+    const primary = openPane();
+    const secondary = openPane(
+      vi.fn(async () => {}).mockRejectedValueOnce(new Error("save failed")),
+    );
+    useTabStore.setState({
+      tabs: [tab],
+      secondaryTabs: [tab],
+      activeTabId: key.id,
+      secondaryActiveTabId: key.id,
+      secondaryGroupOpen: true,
+      activeGroupIndex: 1,
+    });
+    const primaryHook = renderHook(() => {
+      const diff = useInlineAiDiff(primary.editor, 0, undefined, key);
+      return useAgentProseStaging(primary.editor, key.id, diff, 0);
+    });
+    cleanup.push(primaryHook.unmount);
+    const recipient = renderHook(() => {
+      const diff = useInlineAiDiff(secondary.editor, 1, undefined, key);
+      return useAgentProseStaging(secondary.editor, key.id, diff, 1);
+    });
+    cleanup.push(recipient.unmount);
+    const proposal = {
+      stagingId: "replace-proposal",
+      sceneId: key.id,
+      text: "置換",
+      mode: "replace",
+      replaceFrom: 1,
+      replaceTo: 3,
+    } as const;
+    vi.spyOn(toast, "error").mockImplementation(() => "");
+    await act(async () => useProseStagingStore.getState().enqueue(proposal));
+    expect(secondary.save).toHaveBeenCalledOnce();
+
+    await act(async () => {
+      secondary.editor.commands.setContent("<p>本文も本文</p>");
+    });
+    expect(secondary.save).toHaveBeenCalledOnce();
+    expect(useInlineAiStore.getState().status).toBe("idle");
+    expect(useProseStagingStore.getState().pending).toBe(proposal);
+    expect(secondary.editor.getText()).toBe("本文も本文");
+  });
+
   it.each(["save recovery", "document change"] as const)(
     "retries a failed split proposal only after %s",
     async (recovery) => {
