@@ -270,6 +270,25 @@ fn schema_51_upgrades_history_and_isolates_run_steps() {
     })
     .expect("prepare v50 fixture");
     db.migrate().expect("upgrade v50");
+    // A current image may retain the child FK while losing either named
+    // parent key. The full repair must restore the key before older FK checks.
+    for drop_parent_key in [
+        "DROP INDEX idx_agent_runs_step_scope",
+        "DROP INDEX idx_chat_sessions_step_scope",
+    ] {
+        db.with_conn(|conn| {
+            conn.execute_batch(drop_parent_key)?;
+            assert!(!has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })
+        .unwrap();
+        db.migrate().expect("repair v51 FK parent key");
+        db.with_conn(|conn| {
+            assert!(has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })
+        .unwrap();
+    }
     db.with_conn(|conn| {
         assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?, 51);
         assert!(has_current_schema_checkpoint_invariants(conn)?);

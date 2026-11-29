@@ -438,15 +438,18 @@ pub(crate) struct PendingSnapshot {
 
 impl PendingSnapshot {
     pub(crate) fn create(destination: &Path) -> anyhow::Result<Self> {
-        let (path, file) = create_unique_sidecar(destination, "snapshot")?;
-        let pending = Self { path };
+        let mut options = OpenOptions::new();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-        drop(file);
-        Ok(pending)
+        // SQLite also appends journal suffixes. Keep the staging name independent
+        // of the final name, which can already contain a migration ID.
+        let (path, _file) = reserve_unique_file(&mut options, || {
+            destination.with_file_name(format!("{}.tmp", uuid::Uuid::new_v4().simple()))
+        })?;
+        Ok(Self { path })
     }
 
     pub(crate) fn publish(self, destination: &Path) -> anyhow::Result<()> {
@@ -482,7 +485,9 @@ pub fn create_persistent_live_safety_artifact(
         capture_live_snapshot(db_path).and_then(|snapshot| snapshot.write_scrubbed(&pending.path));
     match logical_result {
         Ok(()) => {
-            verify_sqlite_ok(&pending.path)?;
+            // SQLite skips loading CHECK expressions for a read-only B-tree.
+            // Include those checks on our private output before publication.
+            verify_sqlite_with_flags(&pending.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
             pending.publish(&logical)?;
             Ok(LiveSafetyArtifact::LogicalDb { path: logical })
         }
@@ -1695,9 +1700,19 @@ fn cleanup_path_best_effort(path: &Path) {
 /// Reserve an unpredictable sibling path with create_new, closing the fixed
 /// name/dangling-symlink escape that existed in the legacy implementation.
 pub(crate) fn create_unique_sidecar(db_path: &Path, purpose: &str) -> AppResult<(PathBuf, File)> {
+    reserve_unique_file(&mut OpenOptions::new(), || {
+        sidecar(db_path, &format!(".{purpose}-{}.tmp", uuid::Uuid::new_v4()))
+    })
+}
+
+fn reserve_unique_file(
+    options: &mut OpenOptions,
+    next_path: impl Fn() -> PathBuf,
+) -> AppResult<(PathBuf, File)> {
+    options.write(true).create_new(true);
     for _ in 0..16 {
-        let path = sidecar(db_path, &format!(".{purpose}-{}.tmp", uuid::Uuid::new_v4()));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        let path = next_path();
+        match options.open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
@@ -1957,9 +1972,22 @@ pub(crate) fn parse_backup_file_name(name: &str) -> Option<(bool, Option<String>
 }
 
 pub(crate) fn verify_sqlite_ok(path: &Path) -> AppResult<()> {
-    let conn =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| anyhow::anyhow!("バックアップを開けません: {e}"))?;
+    verify_sqlite_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+}
+
+fn verify_sqlite_with_flags(path: &Path, flags: rusqlite::OpenFlags) -> AppResult<()> {
+    let conn = rusqlite::Connection::open_with_flags(path, flags)
+        .map_err(|e| anyhow::anyhow!("バックアップを開けません: {e}"))?;
+    // SQLITE_OPEN_READ_WRITE can fall back to a read-only file handle.
+    if flags.contains(rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        && conn
+            .is_readonly(rusqlite::MAIN_DB)
+            .map_err(anyhow::Error::from)?
+    {
+        return Err(anyhow::anyhow!("RESTORE_SAFETY_COPY_READ_ONLY").into());
+    }
+    conn.pragma_update(None, "query_only", true)
+        .map_err(anyhow::Error::from)?;
     let first: String = conn
         .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
         .map_err(|e| anyhow::anyhow!("バックアップの整合性チェックに失敗しました: {e}"))?;
@@ -2001,6 +2029,58 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn migration_snapshot_staging_fits_within_final_path() {
+        let dir = crate::agent_runs_schema_tests::temp_workspace();
+        let migrations = dir.join("backups/migrations");
+        std::fs::create_dir_all(&migrations).unwrap();
+        let destination = migrations.join(format!(
+            "migration-20261129-123456789-schema-50-to-51-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let pending = PendingSnapshot::create(&destination).unwrap();
+        let concurrent = PendingSnapshot::create(&destination).unwrap();
+        assert_ne!(pending.path, concurrent.path);
+        assert_eq!(pending.path.parent(), destination.parent());
+        assert_eq!(pending.path.extension().unwrap(), "tmp");
+        // On Windows SQLite needs space for its journal within MAX_PATH too.
+        assert!(
+            sidecar(&pending.path, "-journal").as_os_str().len() <= destination.as_os_str().len()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                pending.path.metadata().unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+        drop(concurrent);
+
+        let source = rusqlite::Connection::open_in_memory().unwrap();
+        source
+            .execute_batch(
+                "CREATE TABLE older_settings(value); INSERT INTO older_settings VALUES (17)",
+            )
+            .unwrap();
+        crate::SnapshotCopy::capture(&source)
+            .unwrap()
+            .write_scrubbed(&pending.path)
+            .unwrap();
+        assert!(!destination.exists());
+        pending.publish(&destination).unwrap();
+        let copy = rusqlite::Connection::open(&destination).unwrap();
+        assert_eq!(
+            copy.query_row("SELECT value FROM older_settings", [], |row| row
+                .get::<_, i32>(0))
+                .unwrap(),
+            17
+        );
+        drop(copy);
+        assert_eq!(std::fs::read_dir(&migrations).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn fixture(label: &str) -> (PathBuf, WorkspaceState) {
         let dir = std::env::temp_dir().join(format!(
@@ -2179,7 +2259,15 @@ mod tests {
         // The source is readable and a logical copy can be made. Its CHECK
         // violation is reported by the verifier after writing the clean copy.
         assert!(!source_corruption_confirmed(&live));
-        assert!(create_persistent_live_safety_artifact(&dir, &live).is_err());
+        let error = create_persistent_live_safety_artifact(&dir, &live)
+            .err()
+            .expect("reject the logical copy without creating a forensic bundle");
+        assert!(
+            error
+                .to_string()
+                .contains("CHECK constraint failed in older_settings"),
+            "{error}"
+        );
         assert_eq!(
             std::fs::read_dir(dir.join("backups"))
                 .expect("backups")
@@ -2192,6 +2280,18 @@ mod tests {
             .expect("user setting");
         assert_eq!(value, "retired");
         std::fs::remove_dir_all(dir).expect("clean legacy workspace");
+    }
+
+    #[test]
+    fn snapshot_scrub_refuses_a_read_only_output_handle() {
+        // SQLite successfully opens this read-only B-tree even when the caller
+        // requested read-write flags. The URI avoids OS permission differences.
+        let error = verify_sqlite_with_flags(
+            Path::new("file::memory:?mode=ro"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .expect_err("a read-only B-tree cannot verify the private output's CHECK constraints");
+        assert!(error.to_string().contains("RESTORE_SAFETY_COPY_READ_ONLY"));
     }
 
     #[test]

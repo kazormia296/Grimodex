@@ -463,7 +463,7 @@ impl Database {
     }
 
     fn migrate_impl(&self, force_full: bool) -> anyhow::Result<()> {
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
         const SCHEMA_VERSION: i32 = grimodex_core::SCHEMA_VERSION;
         let current: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         anyhow::ensure!(
@@ -513,6 +513,25 @@ impl Database {
                     ConvergedPreviousFinalize::NeedsFullMigration => {}
                 }
             }
+        }
+
+        // A v51 image may already have the child table with the composite FKs
+        // but lack their named UNIQUE parent indexes (Web handoff strips all
+        // supplied indexes). Older migrations run foreign_key_check before
+        // the v51 installer. Restore the trusted parent keys first.
+        let has_mastra_step_fk: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list('mastra_message_parts')
+                            WHERE \"table\" = 'agent_runs')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_mastra_step_fk {
+            let repair = conn.savepoint()?;
+            Self::install_mastra_step_indexes(
+                &repair,
+                grimodex_core::workspace_schema::MASTRA_STEP_PARENT_INDEXES,
+            )?;
+            repair.commit()?;
         }
 
         conn.execute_batch(
@@ -6531,11 +6550,21 @@ impl Database {
         Ok(())
     }
 
+    fn install_mastra_step_indexes(
+        conn: &Connection,
+        indexes: &[(&str, &str)],
+    ) -> anyhow::Result<()> {
+        for &(_, ddl) in indexes {
+            conn.execute_batch(&ddl.replacen("INDEX ", "INDEX IF NOT EXISTS ", 1))?;
+        }
+        Ok(())
+    }
+
     // The caller owns the schema savepoint. Only the v50 shape needs a
     // rebuild. No chat rows, inferred Run owners, or step bodies are created.
     fn install_mastra_step_storage(conn: &Connection) -> anyhow::Result<()> {
         use grimodex_core::workspace_schema::{
-            MASTRA_MESSAGE_PARTS_V51_DDL, MASTRA_STEP_SCOPE_INDEXES,
+            MASTRA_MESSAGE_PARTS_V51_DDL, MASTRA_STEP_PARENT_INDEXES, MASTRA_STEP_PART_INDEXES,
         };
         Self::add_column_if_missing(
             conn,
@@ -6563,9 +6592,8 @@ impl Database {
         if !has_step {
             conn.execute_batch(MASTRA_MESSAGE_PARTS_V51_DDL)?;
         }
-        for &(_, ddl) in MASTRA_STEP_SCOPE_INDEXES {
-            conn.execute_batch(&ddl.replacen("INDEX ", "INDEX IF NOT EXISTS ", 1))?;
-        }
+        Self::install_mastra_step_indexes(conn, MASTRA_STEP_PARENT_INDEXES)?;
+        Self::install_mastra_step_indexes(conn, MASTRA_STEP_PART_INDEXES)?;
         if exists && !has_step {
             conn.execute_batch(
                 "INSERT INTO mastra_message_parts (message_id, parts_json)

@@ -1051,11 +1051,13 @@ pub const MASTRA_MESSAGE_PARTS_V51_DDL: &str = "CREATE TABLE mastra_message_part
     )
 )";
 
-pub const MASTRA_STEP_SCOPE_INDEXES: &[(&str, &str)] = &[
+pub const MASTRA_STEP_PARENT_INDEXES: &[(&str, &str)] = &[
     ("idx_agent_runs_step_scope",
      "CREATE UNIQUE INDEX idx_agent_runs_step_scope ON agent_runs(run_id, project_id, chat_session_id)"),
     ("idx_chat_sessions_step_scope",
      "CREATE UNIQUE INDEX idx_chat_sessions_step_scope ON chat_sessions(id, project_id)"),
+];
+pub const MASTRA_STEP_PART_INDEXES: &[(&str, &str)] = &[
     ("idx_mastra_parts_step_sdk",
      "CREATE INDEX idx_mastra_parts_step_sdk ON mastra_message_parts(sdk_message_id, run_id)
         WHERE run_id IS NOT NULL"),
@@ -1081,7 +1083,10 @@ fn has_v51_mastra_step_storage(conn: &Connection) -> anyhow::Result<bool> {
     if !guard.is_some_and(|sql| compact_sql(&sql) == compact_sql(MASTRA_MEMORY_TURN_GUARD)) {
         return Ok(false);
     }
-    for &(name, ddl) in MASTRA_STEP_SCOPE_INDEXES {
+    for &(name, ddl) in MASTRA_STEP_PARENT_INDEXES
+        .iter()
+        .chain(MASTRA_STEP_PART_INDEXES)
+    {
         let sql: Option<String> = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE type='index' AND name=?1",
