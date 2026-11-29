@@ -364,6 +364,7 @@ const RELATED_SCENES_MUTATION_WAKE_COMMANDS = new Set([
   "narrative_extraction_create_human_derived_revision",
   "narrative_extraction_append_revision",
   "identity_correction_extraction_apply",
+  "identity_correction_rule_reapply",
   "narrative_extraction_append_decision",
   "narrative_extraction_append_human_decision",
   "narrative_extraction_chronicle_bulk_approve",

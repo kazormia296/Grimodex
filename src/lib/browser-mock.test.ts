@@ -141,6 +141,14 @@ describe("createBrowserMock", () => {
     ).rejects.toThrow(
       "[browser-mock] Unknown Tauri command: identity_correction_extraction_apply",
     );
+    await expect(
+      mock.invoke("identity_correction_rule_reapply", {
+        projectId: "default-project",
+        ruleRevisionId: "rule-r1",
+      }),
+    ).rejects.toThrow(
+      "[browser-mock] Unknown Tauri command: identity_correction_rule_reapply",
+    );
   });
 
   describe("map_write_bundle", () => {

@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
@@ -960,6 +960,7 @@ fn increment_count(counts: &mut IdentityCorrectionRuleReapplyCounts, kind: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use anyhow::Context;
     use sha2::{Digest, Sha256};
 

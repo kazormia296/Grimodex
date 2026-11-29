@@ -674,7 +674,7 @@ pub(super) fn proposal_set_summary(
 /// by a bind-existing to the rule entry (no alias or summary write, no compiled
 /// operation). `unchanged`: the expected revision already binds that entry.
 /// The entry is resolved through the catalog saved with the proposal set.
-pub(super) fn require_binding_to_rule_entry(
+fn require_binding_to_rule_entry(
     item: &ApplyItem,
     expected: &Value,
     set_summary: &Value,
