@@ -70,6 +70,7 @@ import {
 import {
   narrativeExtractionClaimTask,
   captureNarrativeExtractionWorkspaceBinding,
+  narrativeExtractionCodexCarryoverSource,
   narrativeExtractionFailTask,
   narrativeExtractionFinishTask,
   type ClaimTaskResult,
@@ -129,6 +130,7 @@ import {
   type CodexStructureCatalogSnapshot,
   type CodexStructureExtractionCoverage,
   type CodexStructureExtractionReviewProjection,
+  type CodexStructureCarryoverNotice,
   type CodexStructureFoldedDismissedSurface,
   type CodexStructureSkippedRelationalTerm,
   type StartCodexStructureExtractionRequest,
@@ -140,6 +142,10 @@ import {
   applyIdentityCorrectionExtraction,
   resolveIdentityCorrectionSurfaces,
 } from "./identityCorrectionApi";
+import {
+  carryOverCodexJudgments,
+  markCarriedOverProposals,
+} from "./codexStructureCarryover";
 import {
   catalogRefForEntry,
   bindPayloadToRuleEntry,
@@ -270,6 +276,8 @@ interface CodexStructureReviewArtifactPayload {
    */
   readonly baseDetailProposals?: readonly CodexBaseDetailReviewProposal[];
   readonly phaseProposals?: readonly CodexPhaseReviewProposal[];
+  /** 前の解析の判断の引き継ぎの件数と印（本文や名前は入れない）。 */
+  readonly carryover?: CodexStructureCarryoverNotice;
 }
 
 export interface CodexStructureExtractionHeuristicSeed {
@@ -1520,8 +1528,26 @@ async function resyncReviewAfterEditFailure(
     // Native から組み直した projection には live の診断が無いので、同じ run の分を引き継ぐ。
     const skippedRelationalTerms = current?.skippedRelationalTerms;
     const foldedDismissedSurfaces = current?.foldedDismissedSurfaces;
+    // 引き継ぎの印は、版も状態も変わっていない提案に残す。
+    const carried = new Map(
+      current?.proposals
+        .filter((proposal) => proposal.carriedOver)
+        .map((proposal) => [proposal.proposalId, proposal] as const),
+    );
     useCodexStructureExtractionStore.getState().setProjection({
       ...refreshed,
+      ...(carried.size > 0
+        ? {
+            proposals: refreshed.proposals.map((proposal) => {
+              const before = carried.get(proposal.proposalId);
+              return before?.revisionId === proposal.revisionId &&
+                before.status === proposal.status
+                ? { ...proposal, carriedOver: true }
+                : proposal;
+            }),
+          }
+        : {}),
+      ...(current?.carryover ? { carryover: current.carryover } : {}),
       ...(skippedRelationalTerms && skippedRelationalTerms.length > 0
         ? { skippedRelationalTerms }
         : {}),
@@ -2152,6 +2178,9 @@ export async function startCodexStructureExtraction(
   let runId = createId();
   let proposalSetId: string | null = `proposal-set-${runId}`;
   let finalProposals: CodexEntityReviewProposal[];
+  // 前の解析の判断の引き継ぎ（画面の通知と印だけで、native の出力には足さない）。
+  let carryoverNotice: CodexStructureExtractionReviewProjection["carryover"];
+  let carriedProposalIds: ReadonlySet<string> = new Set();
   let finalRelations: CodexRelationReviewProposal[];
   let finalBaseDetailProposals: CodexBaseDetailReviewProposal[];
   let finalPhaseProposals: CodexPhaseReviewProposal[];
@@ -2587,8 +2616,41 @@ export async function startCodexStructureExtraction(
         }
       }
 
-      // 結び先が変わったときだけ関係を引き直す。規則が無ければ抽出の結果は変わらない。
-      if (correctionRuleCounts.applied > 0) {
+      // 前の解析で作者がした判断を写す（訂正の規則の後。規則が当たった提案には写さない）。
+      const carried = await carryOverCodexJudgments({
+        projectId: request.projectId,
+        folderId: request.folderId,
+        runId,
+        workspaceBinding,
+        authority: request.authority,
+        proposals: finalProposals,
+        // 適用の記録に載らなかった提案（結び先が名簿に無いなど）も、規則が当たった扱いにする。
+        ruleProposalIds: new Set(
+          finalProposals
+            .filter(
+              (proposal) =>
+                identityCorrectionByHypothesisId.get(proposal.proposalKey)
+                  ?.summary,
+            )
+            .map((proposal) => proposal.proposalId),
+        ),
+        catalog: catalogSnapshot,
+        refresh: withRefreshedEntityState,
+        canAddSurfaceAlias: async (review, proposals) =>
+          surfaceAliasVerdictForReview(
+            review,
+            { proposals, catalog: catalogSnapshot },
+            await readCurrentCodexEntries(request.projectId).catch(
+              () => undefined,
+            ),
+          ).ok,
+      });
+      finalProposals = carried.proposals;
+      carryoverNotice = carried.notice;
+      carriedProposalIds = carried.carriedProposalIds;
+
+      // 結び先が変わったときだけ関係を引き直す。規則も写しも無ければ抽出の結果は変わらない。
+      if (correctionRuleCounts.applied > 0 || carried.bindingChanged) {
         finalRelations = [
           ...rematchCodexRelationProposals({
             entities: finalProposals,
@@ -2654,6 +2716,8 @@ export async function startCodexStructureExtraction(
           relationLabelsByProposalId,
           baseDetailProposals: finalBaseDetailProposals,
           phaseProposals: finalPhaseProposals,
+          // 引き継ぎが関わらなかった解析では、保存する形を変えない。
+          ...(carryoverNotice ? { carryover: carryoverNotice } : {}),
         } as unknown as Record<string, unknown>,
       );
 
@@ -2753,7 +2817,7 @@ export async function startCodexStructureExtraction(
     finalBaseDetailProposals,
     finalPhaseProposals,
   );
-  const projection: CodexStructureExtractionReviewProjection = {
+  const analyzed: CodexStructureExtractionReviewProjection = {
     runId,
     projectId: request.projectId,
     workspacePath: request.workspacePath,
@@ -2784,11 +2848,100 @@ export async function startCodexStructureExtraction(
     ...(identityCorrectionRulesWithoutCatalogEntry > 0
       ? { identityCorrectionRulesWithoutCatalogEntry }
       : {}),
+    ...(carryoverNotice ? { carryover: carryoverNotice } : {}),
     ...counts,
   };
+  // 引き継ぎで写した提案は、保存した内容に置き換える。
+  const projection = await withStoredCarriedProposals(
+    analyzed,
+    carriedProposalIds,
+  );
 
   // Intentionally do not setProjection — Dialog publishes after generation checks.
   return refreshEntityBindSafety(projection);
+}
+
+/** 中身を直した提案の適用可否と安全の印を、今の中身で決め直す（関係の引き直しが読む）。 */
+function withRefreshedEntityState(
+  review: CodexEntityReviewProposal,
+): CodexEntityReviewProposal {
+  const payload = review.proposal.payload;
+  const bindingKind = payload.binding.kind;
+  const typeStatus = payload.typeResolution.status;
+  const evidenceResolved = hasResolvedReviewEvidence(review.evidence);
+  const blockedReason = !evidenceResolved
+    ? BLOCKED_REASON_EVIDENCE_UNRESOLVED
+    : bindingKind === "unresolved"
+      ? review.blockedReason
+      : bindingKind === "create-new" && typeStatus !== "resolved"
+        ? "Codex Type が未解決です"
+        : undefined;
+  return {
+    ...review,
+    applicability:
+      !evidenceResolved ||
+      bindingKind === "unresolved" ||
+      (bindingKind === "create-new" && typeStatus !== "resolved")
+        ? "blocked"
+        : "applicable",
+    blockedReason,
+    safety: buildCodexEntityProposalSafetyFlags({
+      bindingKind,
+      typeStatus,
+      evidenceMethods: review.evidence.map((item) => item.method),
+      hasExistingCandidates: bindingKind === "unresolved",
+      hasProperNameMention: review.safety.explicitProperName,
+      aliasesAllExplicit: payload.aliases.every(
+        (alias) => alias.status === "explicit",
+      ),
+      hasRelationDeps: !review.safety.noRelationDeps,
+    }),
+  };
+}
+
+/**
+ * 写した提案は、開き直した時と同じになるように、保存した内容から組み直す。
+ * 組み直せなくても解析は失わない（手元の内容に印を付けたまま返す）。
+ */
+async function withStoredCarriedProposals(
+  projection: CodexStructureExtractionReviewProjection,
+  carriedProposalIds: ReadonlySet<string>,
+): Promise<CodexStructureExtractionReviewProjection> {
+  if (carriedProposalIds.size === 0) return projection;
+  let stored: CodexStructureExtractionReviewProjection;
+  try {
+    stored = await getCodexStructureExtractionReview(
+      projection.runId,
+      {
+        projectId: projection.projectId,
+        workspacePath: projection.workspacePath ?? undefined,
+        openRevision: projection.openRevision ?? undefined,
+        folderId: projection.folderId ?? undefined,
+      },
+      { forceNative: true },
+    );
+  } catch {
+    return projection;
+  }
+  const byId = new Map(
+    stored.proposals.map((proposal) => [proposal.proposalId, proposal]),
+  );
+  const proposals = projection.proposals.map((proposal) => {
+    const saved = carriedProposalIds.has(proposal.proposalId)
+      ? byId.get(proposal.proposalId)
+      : undefined;
+    return saved ? { ...saved, carriedOver: true } : proposal;
+  });
+  return {
+    ...projection,
+    proposals,
+    ...recountProjection(
+      proposals,
+      projection.relationProposals,
+      projection.baseDetailProposals,
+      projection.phaseProposals,
+    ),
+  };
 }
 
 export function getCodexStructureReview(): CodexStructureExtractionReviewProjection | null {
@@ -3038,6 +3191,30 @@ function assertReviewEvidenceComplete(args: {
   void args;
 }
 
+function parseCarryoverNotice(
+  value: unknown,
+): CodexStructureCarryoverNotice | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  const count = (key: "applied" | "skipped" | "failed") => {
+    const found = record[key];
+    return typeof found === "number" && Number.isInteger(found) && found >= 0
+      ? found
+      : null;
+  };
+  const applied = count("applied");
+  const skipped = count("skipped");
+  const failed = count("failed");
+  if (applied === null || skipped === null || failed === null) return undefined;
+  return {
+    applied,
+    skipped,
+    failed,
+    truncated: record.truncated === true,
+    ...(record.unavailable === true ? { unavailable: true as const } : {}),
+  };
+}
+
 function parseEvidenceArtifact(
   raw: CodexStructureReviewArtifactPayload | null,
 ): {
@@ -3052,6 +3229,7 @@ function parseEvidenceArtifact(
   >;
   readonly baseDetailProposals: readonly CodexBaseDetailReviewProposal[];
   readonly phaseProposals: readonly CodexPhaseReviewProposal[];
+  readonly carryover?: CodexStructureCarryoverNotice;
 } {
   const evidenceByProposalId = new Map<
     string,
@@ -3102,6 +3280,7 @@ function parseEvidenceArtifact(
   return {
     proposalSetId:
       typeof raw.proposalSetId === "string" ? raw.proposalSetId : undefined,
+    carryover: parseCarryoverNotice(raw.carryover),
     evidenceByProposalId,
     relationLabelsByProposalId,
     baseDetailProposals: Array.isArray(raw.baseDetailProposals)
@@ -3740,6 +3919,7 @@ export async function getCodexStructureExtractionReview(
     phaseProposals,
   );
   const projection: CodexStructureExtractionReviewProjection = {
+    ...(artifact.carryover ? { carryover: artifact.carryover } : {}),
     runId,
     projectId: scope.projectId,
     workspacePath: scope.workspacePath ?? null,
@@ -3783,6 +3963,22 @@ export async function restoreCodexStructureExtractionReview(scope: {
     current.folderId === scope.folderId
   ) {
     return current;
+  }
+
+  // 直近の解析を開く（全件を拒否した解析も含む）。読めない時は開き直せる解析の一覧に戻る。
+  try {
+    const source = await narrativeExtractionCodexCarryoverSource(
+      { projectId: scope.projectId, folderId: scope.folderId },
+      await captureNarrativeExtractionWorkspaceBinding(scope.workspacePath),
+    );
+    if (source.latestRunId) {
+      return markCarriedOverProposals(
+        await getCodexStructureExtractionReview(source.latestRunId, scope),
+        source,
+      );
+    }
+  } catch {
+    // 下の経路で探す。
   }
 
   try {
@@ -4044,6 +4240,7 @@ async function excludeStaleEntityApprovals(
                 bulkApprovedExactBind: false,
                 staleBind: true,
                 staleBindCause: item.reason,
+                carriedOver: false,
               }
             : row,
         );
@@ -4888,6 +5085,7 @@ export async function decideCodexStructureProposal(args: {
                   args.status === "approved" && args.bulkExactBind === true,
                 staleBind: false,
                 staleBindCause: undefined,
+                carriedOver: false,
               }
             : item,
         ),
@@ -5217,6 +5415,7 @@ export async function reviseCodexStructureProposal(args: {
               bulkApprovedExactBind: false,
               staleBind: false,
               staleBindCause: undefined,
+              carriedOver: false,
             }
           : proposal,
       ),

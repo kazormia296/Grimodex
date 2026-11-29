@@ -1283,10 +1283,438 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     expect(byProposal.has(untouched!.proposalId)).toBe(false);
     expect(source.judgments).toHaveLength(6);
 
-    // 何も判断していない解析を足すと、直近の解析だけが進み、判断は前の解析から返る。
+    // 解析し直すと判断が写り、直近の解析の写しとして返る。承認は写さないので前のまま。
     const third = await extract();
     const later = await readSource();
     expect(later.latestRunId).toBe(third.runId);
-    expect(later.judgments).toEqual(source.judgments);
+    const content = (judgments: typeof source.judgments) =>
+      judgments
+        .map((j) => [j.key.surface, j.decision, j.edits] as const)
+        .sort((a, b) => a[0].localeCompare(b[0]));
+    expect(content(later.judgments)).toEqual(content(source.judgments));
+    for (const judgment of later.judgments) {
+      expect(judgment.source).toMatchObject(
+        judgment.decision === "approved"
+          ? { runId: second.runId, carried: false }
+          : { runId: third.runId, carried: true },
+      );
+    }
+  });
+
+  it("解析し直すと前の解析の判断を写し、開き直しても同じになる", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "grimodex-codex-carried-"));
+    roots.push(root);
+    const appData = path.join(realpathSync(root), "app-data");
+    mkdirSync(appData, { recursive: true });
+    const route = await startMain(appData);
+    const seeded = ok<{ path: string; projectId: string }>(
+      await route("seed_sample_workspace", {
+        language: "ja",
+        aiPolicy: '{"preset":"full"}',
+      }),
+    );
+    ok(await route("open_workspace", { path: seeded.path }));
+    const projectId = seeded.projectId;
+    const rows = async <T = Record<string, unknown>>(
+      sql: string,
+      params: unknown[] = [],
+    ): Promise<T[]> =>
+      ok<{ rows: T[] }>(
+        await route("db_execute", { sql, params, method: "all" }),
+      ).rows;
+
+    installRendererBridge(route);
+    const { setCurrentWorkspaceIdentity } = await renderer(
+      "@/runtime/workspaceIdentity",
+    );
+    const { setCurrentRuntimeProjectId } = await renderer(
+      "@/runtime/projectIdentity",
+    );
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const { getCurrentProjectId, useProjectStore } = await renderer(
+      "@/features/project/projectStore",
+    );
+    const workspace = { path: seeded.path, openRevision: 1 };
+    setCurrentWorkspaceIdentity(workspace);
+    publishCurrentProjectId(projectId);
+    setCurrentRuntimeProjectId(projectId);
+    useProjectStore.setState({ currentProjectId: projectId });
+    const { captureMutationAuthority } = await renderer(
+      "@/features/concurrency/mutationAuthority",
+    );
+    const { listCodexEntries } = await renderer("@/features/codex/api");
+    const { listCodexTypes } = await renderer("@/features/codex/typeApi");
+    const { createIdentityCorrectionRule, reapplyIdentityCorrectionRule } =
+      await renderer("@/features/codex/identityCorrectionApi");
+    const api = await renderer("@/features/codex/codexStructureExtractionApi");
+    const { useCodexStructureExtractionStore } = await renderer(
+      "@/features/codex/codexStructureExtractionStore",
+    );
+    const store = () => useCodexStructureExtractionStore.getState();
+
+    const nodes = await rows<{
+      id: string;
+      parentId: string | null;
+      nodeType: string;
+    }>(
+      `SELECT id, parent_id AS parentId, node_type AS nodeType
+         FROM tree_nodes
+        WHERE project_id = ? AND archived_at IS NULL`,
+      [projectId],
+    );
+    const scenesByFolder = new Map<string, string[]>();
+    for (const node of nodes) {
+      if (node.nodeType !== "scene" || !node.parentId) continue;
+      scenesByFolder.set(node.parentId, [
+        ...(scenesByFolder.get(node.parentId) ?? []),
+        node.id,
+      ]);
+    }
+    const [folderId, sceneIds] = [...scenesByFolder.entries()].sort(
+      (a, b) => b[1].length - a[1].length,
+    )[0]!;
+
+    type Proposal = {
+      proposalId: string;
+      status: string;
+      applicability: string;
+      carriedOver?: boolean;
+      proposal: {
+        payload: {
+          canonicalName: string;
+          aliases: { surface: string; status: string }[];
+          typeResolution: { status: string; typeRef?: string };
+          binding: {
+            kind: string;
+            entityRef?: string;
+            candidates?: { ref: string }[];
+            enrichment?: { aliasesToAdd: string[]; summary: unknown };
+          };
+        };
+      };
+    };
+    type Review = {
+      runId: string;
+      proposals: Proposal[];
+      relationProposals?: {
+        proposalId: string;
+        status: string;
+        applicability: string;
+      }[];
+      catalog: {
+        types: { ref: string; slug: string }[];
+        entities: { ref: string; sourceKey: string; name: string }[];
+      };
+      carryover?: unknown;
+    };
+    const extract = async (): Promise<Review> => {
+      const entries = await listCodexEntries(projectId);
+      const catalogs = api.buildCodexStructureCatalogs({
+        entries,
+        projectTypes: await listCodexTypes(projectId),
+      });
+      store().clearProjection();
+      const next = await api.startCodexStructureExtraction({
+        projectId,
+        folderId,
+        sceneIds,
+        authority: captureMutationAuthority(projectId, getCurrentProjectId),
+        workspacePath: workspace.path,
+        openRevision: workspace.openRevision,
+        useAi: false,
+        existingEntries: catalogs.existingCatalog,
+        typeCatalog: catalogs.typeCatalog,
+        existingRelations: [],
+      });
+      // 画面（Dialog）と同じく、結果を画面の状態に載せる。
+      store().setProjection(next);
+      return next;
+    };
+    const reopen = async (): Promise<Review> => {
+      store().clearProjection();
+      const restored = await api.restoreCodexStructureExtractionReview({
+        projectId,
+        workspacePath: workspace.path,
+        openRevision: workspace.openRevision,
+        folderId,
+      });
+      store().setProjection(restored);
+      return restored;
+    };
+    const readSource = () =>
+      readCarryoverSource(route, workspace.path, projectId, folderId);
+    const named = (review: Review, name: string) =>
+      review.proposals.find(
+        (proposal) => proposal.proposal.payload.canonicalName === name,
+      )!;
+    const shape = (proposal: Proposal) => ({
+      status: proposal.status,
+      carriedOver: proposal.carriedOver === true,
+      payload: proposal.proposal.payload,
+    });
+
+    const first = await extract();
+    expect(first.carryover).toBeUndefined();
+    const bound = first.proposals.filter(
+      (proposal) =>
+        proposal.applicability === "applicable" &&
+        proposal.proposal.payload.binding.kind === "bind-existing",
+    );
+    // 敬称の形の別名が作れる人物は 5 番目。
+    const [rejected, deferred, edited, approved, aliased, both] = bound;
+    expect(both).toBeTruthy();
+    const unresolved = first.proposals.find(
+      (proposal) => proposal.proposal.payload.binding.kind === "unresolved",
+    )!;
+    const names = {
+      rejected: rejected!.proposal.payload.canonicalName,
+      deferred: deferred!.proposal.payload.canonicalName,
+      edited: edited!.proposal.payload.canonicalName,
+      aliased: aliased!.proposal.payload.canonicalName,
+      approved: approved!.proposal.payload.canonicalName,
+      unresolved: unresolved.proposal.payload.canonicalName,
+      both: both!.proposal.payload.canonicalName,
+    };
+    const otherType = first.catalog.types.find(
+      (type) => type.ref !== edited!.proposal.payload.typeResolution.typeRef,
+    )!;
+    const chosenRef = unresolved.proposal.payload.binding.candidates![0]!.ref;
+    const chosenEntry = first.catalog.entities.find(
+      (entity) => entity.ref === chosenRef,
+    )!.sourceKey;
+    const honorific = `${names.aliased}さん`;
+
+    await api.decideCodexStructureProposal({
+      proposalId: rejected!.proposalId,
+      status: "rejected",
+    });
+    await api.decideCodexStructureProposal({
+      proposalId: deferred!.proposalId,
+      status: "deferred",
+    });
+    await api.reviseCodexStructureProposal({
+      proposalId: edited!.proposalId,
+      patch: { aliases: ["作者が足した別名（架空）"] },
+    });
+    await api.reviseCodexStructureProposal({
+      proposalId: edited!.proposalId,
+      patch: { typeRef: otherType.ref },
+    });
+    await api.reviseCodexStructureProposal({
+      proposalId: edited!.proposalId,
+      patch: { summary: "作者が足した要約（架空）" },
+    });
+    await api.reviseCodexStructureProposal({
+      proposalId: aliased!.proposalId,
+      patch: { canonicalName: honorific },
+    });
+    await api.reviseCodexStructureProposal({
+      proposalId: aliased!.proposalId,
+      patch: { addSurfaceAlias: true },
+    });
+    await api.decideCodexStructureProposal({
+      proposalId: approved!.proposalId,
+      status: "approved",
+    });
+    // 直しと保留の両方（版と決定を 1 回で写す経路）。
+    await api.reviseCodexStructureProposal({
+      proposalId: both!.proposalId,
+      patch: { aliases: ["直して保留した別名（架空）"] },
+    });
+    await api.decideCodexStructureProposal({
+      proposalId: both!.proposalId,
+      status: "deferred",
+    });
+    await api.resolveCodexStructureBinding({
+      proposalId: unresolved.proposalId,
+      resolution: { kind: "bind-existing", entityRef: chosenRef },
+    });
+
+    // --- 解析し直す：拒否・保留・直し・結び先を写し、承認は写さない ---
+    const second = await extract();
+    expect(second.runId).not.toBe(first.runId);
+    const carriedCounts = {
+      applied: 6,
+      skipped: 0,
+      failed: 0,
+      truncated: false,
+    };
+    expect(second.carryover).toEqual(carriedCounts);
+    expect(named(second, names.rejected)).toMatchObject({
+      status: "rejected",
+      carriedOver: true,
+    });
+    expect(named(second, names.deferred)).toMatchObject({
+      status: "deferred",
+      carriedOver: true,
+    });
+    const secondEdited = named(second, names.edited);
+    expect(secondEdited).toMatchObject({
+      status: "unreviewed",
+      carriedOver: true,
+    });
+    expect(secondEdited.proposal.payload.binding.enrichment!.summary).toEqual({
+      kind: "fill-if-empty",
+      value: "作者が足した要約（架空）",
+    });
+    expect(secondEdited.proposal.payload.aliases).toEqual([
+      { surface: "作者が足した別名（架空）", status: "explicit" },
+    ]);
+    expect(
+      api.resolveCodexTypeSlug(
+        secondEdited.proposal.payload.typeResolution.typeRef,
+        second.catalog,
+      ),
+    ).toBe(otherType.slug);
+    const secondAliased = named(second, honorific);
+    expect(secondAliased).toMatchObject({ carriedOver: true });
+    expect(
+      secondAliased.proposal.payload.binding.enrichment!.aliasesToAdd,
+    ).toContain(honorific);
+    expect(named(second, names.approved)).toMatchObject({
+      status: "unreviewed",
+    });
+    expect(named(second, names.approved).carriedOver).toBeFalsy();
+    const secondResolved = named(second, names.unresolved);
+    expect(secondResolved).toMatchObject({ carriedOver: true });
+    expect(
+      api.resolveCodexEntitySourceKey(
+        secondResolved.proposal.payload.binding.entityRef,
+        second.catalog,
+      ),
+    ).toBe(chosenEntry);
+
+    // 保存の形：写しの版は由来の名前を持ち、写しの決定は自動の名義で印を持つ。
+    const stored = await rows<{ createdBy: string }>(
+      `SELECT r.created_by AS createdBy
+         FROM narrative_proposals p
+         JOIN narrative_proposal_revisions r ON r.id = p.current_revision_id
+        WHERE p.id = ?`,
+      [secondEdited.proposalId],
+    );
+    expect(stored).toEqual([{ createdBy: "codex-structure-carryover" }]);
+    const decisions = await rows<{ actorKind: string; json: string }>(
+      `SELECT actor_kind AS actorKind, decision_json AS json
+         FROM narrative_proposal_decisions WHERE proposal_id = ?`,
+      [named(second, names.rejected).proposalId],
+    );
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]!.actorKind).toBe("ai");
+    expect(JSON.parse(decisions[0]!.json)).toEqual({
+      source: "carryover",
+      fromRunId: first.runId,
+      fromProposalId: rejected!.proposalId,
+    });
+
+    const secondBoth = named(second, names.both);
+    expect(secondBoth).toMatchObject({
+      status: "deferred",
+      carriedOver: true,
+    });
+    expect(
+      await rows(
+        `SELECT r.created_by AS revisionBy, d.actor_kind AS actorKind,
+                json_extract(d.decision_json, '$.source') AS source
+           FROM narrative_proposals p
+           JOIN narrative_proposal_revisions r ON r.id = p.current_revision_id
+           JOIN narrative_proposal_decisions d ON d.revision_id = r.id
+          WHERE p.id = ?`,
+        [secondBoth.proposalId],
+      ),
+    ).toEqual([
+      {
+        revisionBy: "codex-structure-carryover",
+        actorKind: "ai",
+        source: "carryover",
+      },
+    ]);
+
+    // --- 開き直し：直近の解析が出て、中身も印も解析の直後と同じ ---
+    const live = new Map(
+      second.proposals.map((p) => [p.proposalId, shape(p)] as const),
+    );
+    const reopened = await reopen();
+    expect(reopened.runId).toBe(second.runId);
+    // 件数の知らせは解析の記録に残り、開き直しても同じものが出る。
+    expect(reopened.carryover).toEqual(carriedCounts);
+    for (const proposal of reopened.proposals) {
+      expect(shape(proposal)).toEqual(live.get(proposal.proposalId));
+    }
+    const relations = (review: Review) =>
+      (review.relationProposals ?? []).map((relation) => [
+        relation.proposalId,
+        relation.status,
+        relation.applicability,
+      ]);
+    expect(relations(reopened)).toEqual(relations(second));
+
+    // 作者が手を加えた提案は印が外れる（開き直しても）。
+    await api.decideCodexStructureProposal({
+      proposalId: named(reopened, names.rejected).proposalId,
+      status: "deferred",
+    });
+    expect(
+      named(store().projection as Review, names.rejected).carriedOver,
+    ).toBeFalsy();
+    const touched = await reopen();
+    expect(named(touched, names.rejected).carriedOver).toBeFalsy();
+    expect(named(touched, names.deferred).carriedOver).toBe(true);
+
+    // --- もう一度解析：作者の最新の判断と、写しの判断が続けて写る ---
+    const third = await extract();
+    expect(named(third, names.rejected)).toMatchObject({
+      status: "deferred",
+      carriedOver: true,
+    });
+    expect(named(third, names.deferred)).toMatchObject({
+      status: "deferred",
+      carriedOver: true,
+    });
+    expect(named(third, honorific)).toMatchObject({ carriedOver: true });
+    expect(named(third, names.both)).toMatchObject({
+      status: "deferred",
+      carriedOver: true,
+    });
+    expect(
+      (await readSource()).judgments.find(
+        (judgment) =>
+          judgment.source.proposalId === named(third, names.both).proposalId,
+      ),
+    ).toMatchObject({ decision: "deferred", source: { carried: true } });
+
+    // --- 直しを写した提案は、規則の当て直しで結び先が変わらない ---
+    const otherEntry = third.catalog.entities.find(
+      (entity) => entity.sourceKey !== chosenEntry,
+    )!.sourceKey;
+    const rule = await createIdentityCorrectionRule(projectId, {
+      kind: "must-link-surface",
+      scopeKind: "any",
+      surfaceText: names.unresolved,
+      entryId: otherEntry,
+    });
+    await reapplyIdentityCorrectionRule(projectId, rule.id);
+    const afterReapply = await reopen();
+    expect(
+      api.resolveCodexEntitySourceKey(
+        named(afterReapply, names.unresolved).proposal.payload.binding
+          .entityRef,
+        afterReapply.catalog,
+      ),
+    ).toBe(chosenEntry);
+
+    // --- 規則が当たった新しい提案には何も写さず、件数に数える ---
+    const fourth = await extract();
+    const ruled = named(fourth, names.unresolved);
+    expect(ruled.carriedOver).toBeFalsy();
+    expect(
+      api.resolveCodexEntitySourceKey(
+        ruled.proposal.payload.binding.entityRef,
+        fourth.catalog,
+      ),
+    ).toBe(otherEntry);
+    // 直前の解析の判断のうち、規則が当たって写せない 1 件を数える。
+    expect(fourth.carryover).toMatchObject({ skipped: 1, failed: 0 });
   });
 });
