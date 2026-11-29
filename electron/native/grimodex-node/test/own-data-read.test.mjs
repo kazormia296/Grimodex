@@ -121,6 +121,30 @@ test("typed identity correction surface resolution reads the Native-only rule ta
   }
 });
 
+test("typed Codex carryover read works for a restricted profile and returns only its fields", async () => {
+  const rig = await restrictedRig("codex-carryover");
+  try {
+    const binding = JSON.parse(
+      await rig.backend.narrativeExtractionCaptureWorkspaceBinding(
+        join(rig.root, "workspace"),
+      ),
+    );
+    const result = JSON.parse(
+      await rig.backend.narrativeExtractionCodexCarryoverSource(
+        { projectId: "project-1", folderId: "folder-1" },
+        binding,
+      ),
+    );
+    assert.deepEqual(result, {
+      latestRunId: null,
+      judgments: [],
+      truncated: false,
+    });
+  } finally {
+    await rig.close();
+  }
+});
+
 test("closed tables and DML on the ledger are rejected whatever the classification", async () => {
   const rig = await restrictedRig("closed");
   try {

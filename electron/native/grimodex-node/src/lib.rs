@@ -15996,6 +15996,29 @@ impl Backend {
         .await
     }
 
+    /// Read-only: what the author decided on earlier Codex structure extraction
+    /// Runs of one Project and folder, for carrying it over to a new Run.
+    /// confirmedRef=nir1-d2a-codex-carryover-read-proposal/1#caller-profile-egress
+    #[napi]
+    pub async fn narrative_extraction_codex_carryover_source(
+        &self,
+        payload: serde_json::Value,
+        workspace_binding: serde_json::Value,
+    ) -> Result<String> {
+        narrative_extraction_bound_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            workspace_binding,
+            |db, dto| {
+                Ok(serde_json::to_value(
+                    narrative_extraction::narrative_extraction_codex_carryover_source(db, dto)?,
+                )?)
+            },
+        )
+        .await
+    }
+
     #[napi]
     pub async fn narrative_extraction_get_run(&self, payload: serde_json::Value) -> Result<String> {
         let state = Arc::clone(&self.state);

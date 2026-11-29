@@ -17,6 +17,11 @@ pub mod c2zc_restore_fixture;
 pub mod change_feed;
 mod chronicle_approval_date;
 mod chronicle_operations;
+mod codex_carryover;
+pub use codex_carryover::{
+    narrative_extraction_codex_carryover_source, CodexCarryoverSourcePayload,
+    CodexCarryoverSourceResult,
+};
 mod codex_operations;
 mod codex_snapshots;
 mod codex_undo;
