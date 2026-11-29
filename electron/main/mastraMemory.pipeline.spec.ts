@@ -30,6 +30,7 @@ import {
   type MastraTestKit,
 } from "./mastra/agentModel.testSupport.js";
 import type { MastraAgentTurnInput } from "./mastra/agentRuntime.js";
+import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
 import {
   AGENT_CALL_OPTIONS,
   AGENT_NO_RETRY_CONFIG,
@@ -147,6 +148,7 @@ async function openSampleWorkspace() {
 describe("Mastra memory adapters against the real Native addon", () => {
   it("reloads only the bound session across two runTurn calls through the closed-M journey seam", async () => {
     const ws = await openSampleWorkspace();
+    const memoryOwner = new MemoryRuntimeOwner(ws.backend);
     const { createMastraAgentRuntime } =
       await import("./mastra/agentRuntime.js");
     const now = new Date();
@@ -189,10 +191,9 @@ describe("Mastra memory adapters against the real Native addon", () => {
       signal = new AbortController().signal,
     ) {
       // A fresh runtime for each call makes SQLite the only source of earlier turns.
-      await createMastraAgentRuntime().runTurn({
+      const input: MastraAgentTurnInput = {
         instructions: system.content,
         messages,
-        memory: { backend: ws.backend, projectId, chatSessionId },
         route: {
           provider: "anthropic",
           model: "fixture",
@@ -222,7 +223,15 @@ describe("Mastra memory adapters against the real Native addon", () => {
             stopReason: "end_turn",
           };
         },
-      });
+      };
+      await memoryOwner.withTurn(
+        () => signal.throwIfAborted(),
+        (backend) =>
+          createMastraAgentRuntime().runTurn({
+            ...input,
+            memory: { backend, projectId, chatSessionId },
+          }),
+      );
     }
     await run(ws.projectId, "journey", [user("first")], "one");
     // The memory seam must not replay history supplied by a renderer.

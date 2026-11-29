@@ -68,6 +68,11 @@ import {
 import { AgentModelError } from "./mastra/agentModelPolicy.js";
 import { createMastraAgentTools } from "./mastra/agentToolAdapter.js";
 import { runNativeRead } from "./mastraRead/nativeCall.js";
+import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
+import type {
+  NativeMemoryBackend,
+  ScopedMemoryBackend,
+} from "./mastra/napiMemoryBackend.js";
 import type {
   MastraAgentRuntimeModule,
   MastraAgentTurnInput,
@@ -3326,7 +3331,16 @@ describe("restricted: the egress participant (DR-MP3-11)", () => {
   });
 
   it("a terminal that cannot be written fails the quiesce (the activation fails closed)", async () => {
-    const h = harness({ native: "hold" });
+    const held = deferred<string>();
+    const memoryOwner = new MemoryRuntimeOwner({
+      memoryMessageWrite: () => held.promise,
+    } as unknown as NativeMemoryBackend);
+    const wait = vi.spyOn(memoryOwner, "waitForIdle");
+    const pending = memoryOwner.withTurn(
+      () => {},
+      (backend) => backend.memoryMessageWrite({}),
+    );
+    const h = harness({ native: "hold", memoryOwner });
     const c = h.newContext();
     const started = h.owner.start(c.context, startRequest(TURN_A));
     started.catch(() => undefined);
@@ -3335,6 +3349,12 @@ describe("restricted: the egress participant (DR-MP3-11)", () => {
     await expect(
       h.owner.quiesceForProfileEgress({ abortNativeInFlight: () => true }),
     ).rejects.toThrow();
+    // Terminal failure releases the quiesce's wait, not the Native command.
+    await expect(wait.mock.results[0]!.value.settled).resolves.toBeUndefined();
+    expect(memoryOwner.inFlight).toBe(1);
+    held.resolve("late");
+    await expect(pending).rejects.toThrow("ADAPTER_CLOSED");
+    expect(memoryOwner.inFlight).toBe(0);
   });
 
   it("the profile gate's own state also stops a send: a turn that began is ended at the send", async () => {
@@ -3351,6 +3371,170 @@ describe("restricted: the egress participant (DR-MP3-11)", () => {
     h.appendBehavior.hang.resolve();
     expect(await outcome).toMatch(/ABORTED: restricted/);
     expect(h.sends).toHaveLength(0);
+  });
+});
+
+describe("workspace lifecycle with the optional M participant", () => {
+  it.each(["switch", "profile", "quit"] as const)(
+    "refuses old commands and waits for Native on %s",
+    async (cause) => {
+      const held = deferred<string>();
+      const started = deferred<ScopedMemoryBackend>();
+      const memoryRead = vi.fn(() => held.promise);
+      const memoryWrite = vi.fn();
+      const memoryOwner = new MemoryRuntimeOwner({
+        memoryResourceRead: memoryRead,
+        memoryMessageWrite: memoryWrite,
+      } as unknown as NativeMemoryBackend);
+      const lateRead = deferred<unknown>();
+      const h = harness({
+        memoryOwner,
+        runTurn: async (input) => {
+          const memory = input.memory!;
+          started.resolve(memory.backend);
+          await memory.backend
+            .memoryResourceRead({
+              operation: "get",
+              projectId: memory.projectId,
+            })
+            .then(lateRead.resolve, lateRead.resolve);
+        },
+      });
+      const first = h.newContext();
+      const outcome = h.owner
+        .start(first.context, startRequest(TURN_A))
+        .catch((e: Error) => e);
+      const old = await started.promise;
+      expect(memoryRead).toHaveBeenCalledOnce();
+      const transition =
+        cause === "switch"
+          ? h.owner.quiesceForWorkspaceSwitch()
+          : cause === "profile"
+            ? h.owner.quiesceForProfileEgress()
+            : h.owner.shutdown();
+      let settled = false;
+      void transition.then(() => {
+        settled = true;
+      });
+      await expect(old.memoryMessageWrite({})).rejects.toThrow(
+        "ADAPTER_CLOSED",
+      );
+      expect(memoryWrite).not.toHaveBeenCalled();
+      expect(settled).toBe(false);
+      expect(memoryOwner.inFlight).toBe(1);
+      held.resolve("old workspace result");
+      expect(await lateRead.promise).toEqual(new Error("ADAPTER_CLOSED"));
+      const lease = await transition;
+      expect(await outcome).toBeInstanceOf(Error);
+      expect(memoryOwner.inFlight).toBe(0);
+      expect(memoryOwner.accepting).toBe(false);
+      if (lease) {
+        await lease.resume(true);
+        expect(memoryOwner.accepting).toBe(true);
+        await expect(old.memoryMessageWrite({})).rejects.toThrow(
+          "ADAPTER_CLOSED",
+        );
+      }
+    },
+  );
+
+  it("checks the workspace binding of an outstanding Native call after the SDK turn returns", async () => {
+    const held = deferred<string>();
+    const nativeResult = deferred<unknown>();
+    const nativeRead = vi.fn(() => held.promise);
+    const memoryOwner = new MemoryRuntimeOwner({
+      memoryThreadRead: nativeRead,
+    } as unknown as NativeMemoryBackend);
+    const h = harness({
+      native: "immediate",
+      memoryOwner,
+      runTurn: async (input) => {
+        void input
+          .memory!.backend.memoryThreadRead({})
+          .then(nativeResult.resolve, nativeResult.resolve);
+        await driveOwnerLoop(input);
+      },
+    });
+    const old = h.newContext();
+    completed(await h.owner.start(old.context, startRequest(TURN_A)));
+    expect(h.owner.activeTurnCount()).toBe(0);
+    h.owner.handleBackendEvent("workspace:lifecycle-state", {});
+    expect(memoryOwner.accepting).toBe(true);
+    h.issued.delete(old.identity);
+    h.owner.handleBackendEvent("workspace:opened", {});
+    const fresh = h.newContext();
+    expect(
+      refusalReason(await h.owner.start(fresh.context, startRequest(uuid()))),
+    ).toBe("busy");
+    expect(nativeRead).toHaveBeenCalledOnce();
+    held.resolve("old");
+    expect(await nativeResult.promise).toEqual(new Error("ADAPTER_CLOSED"));
+    expect(memoryOwner.accepting).toBe(true);
+  });
+
+  it("refuses a Native write when the profile becomes restricted before the participant runs", async () => {
+    const ready = deferred<void>();
+    const proceed = deferred<void>();
+    const memoryWrite = vi.fn();
+    const memoryOwner = new MemoryRuntimeOwner({
+      memoryMessageWrite: memoryWrite,
+    } as unknown as NativeMemoryBackend);
+    const h = harness({
+      memoryOwner,
+      runTurn: async (input) => {
+        ready.resolve();
+        await proceed.promise;
+        await input.memory!.backend.memoryMessageWrite({});
+      },
+    });
+    const turn = h.owner
+      .start(h.newContext().context, startRequest(TURN_A))
+      .catch((e: Error) => e);
+    await ready.promise;
+    h.profile.restricted = true;
+    proceed.resolve();
+    expect(await turn).toBeInstanceOf(Error);
+    expect(memoryWrite).not.toHaveBeenCalled();
+    expect(memoryOwner.inFlight).toBe(0);
+  });
+
+  it("keeps the next M turn closed after the existing switch bound until Native settles", async () => {
+    vi.useFakeTimers();
+    const held = deferred<string>();
+    const memoryRead = vi
+      .fn()
+      .mockReturnValueOnce(held.promise)
+      .mockResolvedValue("new");
+    const memoryOwner = new MemoryRuntimeOwner({
+      memoryResourceRead: memoryRead,
+    } as unknown as NativeMemoryBackend);
+    const h = harness({
+      memoryOwner,
+      native: "immediate",
+      runTurn: async (input) => {
+        await input.memory!.backend.memoryResourceRead({});
+        await driveOwnerLoop(input);
+      },
+    });
+    const c = h.newContext();
+    const first = h.owner
+      .start(c.context, startRequest(TURN_A))
+      .catch((e: Error) => e);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(memoryRead).toHaveBeenCalledTimes(1);
+    const switching = h.owner.quiesceForWorkspaceSwitch();
+    await vi.advanceTimersByTimeAsync(MASTRA_TURN_FORCED_BOUND_MS);
+    await (await switching).resume(true);
+    expect(
+      refusalReason(await h.owner.start(c.context, startRequest(uuid()))),
+    ).toBe("busy");
+    expect(memoryRead).toHaveBeenCalledTimes(1);
+    held.resolve("old");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await first).toBeInstanceOf(Error);
+    completed(await h.owner.start(c.context, startRequest(uuid())));
+    expect(memoryRead).toHaveBeenCalledTimes(2);
+    expect(h.sends).toHaveLength(1);
   });
 });
 

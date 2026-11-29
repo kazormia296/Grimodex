@@ -41,10 +41,7 @@ import type {
   AgentSend,
   AgentWireToolDefinition,
 } from "./agentWire.js";
-import type {
-  NapiMemoryBackendLike,
-  NapiMemoryVectorBackendLike,
-} from "./napiMemoryBackend.js";
+import type { ScopedMemoryBackend } from "./napiMemoryBackend.js";
 import { NativeMemoryStorage } from "./nativeMemoryStorage.js";
 import { NativeMemoryVector } from "./nativeMemoryVector.js";
 import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "../../shared/mastraWriteToolDefinitions.js";
@@ -115,7 +112,7 @@ export interface MastraAgentTurnInput {
   }[];
   /** Omitted while flag M is closed; supplied only by its journey seam. */
   readonly memory?: {
-    readonly backend: NapiMemoryBackendLike & NapiMemoryVectorBackendLike;
+    readonly backend: ScopedMemoryBackend;
     readonly projectId: string;
     readonly chatSessionId: string;
   };
