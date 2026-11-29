@@ -60,7 +60,9 @@ MP-8 adapter を基点として、その後に MP-9 の PR を積む。MP-8 に�
 | コピーを作る | バックアップ、復元前の論理コピー、移行前 snapshot から途中本文を除き、復元した中断 Run を続行不可にする。破損で DB を読めない際の生の控えには、問 35 で承認された [A3 第 5.1 節の例外](a3-durable-agentrun-decisions.md) を適用する。 |
 | 切替・中断・再起動 | 受付停止と開始済みの Native 操作は W1・W8 の有限待ちに従う。A3 の再開権は既存の claim に委ねる。 |
 
-`get_scene` は場面行の版を持つ。`get_codex_entry` は表示した項目と子項目の識別情報、結果に出した詳細定義、base から実際に採用した詳細値について、読んだ行の ID と版を記録する。値を phase で解決した詳細には、表示した定義の版を記録する。個々の phase の寄与、検索・一覧の各行、注入済み Codex 項目の版の記録は残る。[Codex の読み取り試験](../../electron/shared/readDomain/core/codexEntryTools.test.ts)
+`get_scene` は場面行の版を持つ。`search_scenes` は全文検索・短語検索のどちらでも、返した場面の ID と版を表示順に記録する。[場面検索の試験](../../electron/shared/readDomain/core/searchTools.test.ts)
+
+`get_codex_entry` は表示した項目と子項目の識別情報、結果に出した詳細定義、base から実際に採用した詳細値について、読んだ行の ID と版を記録する。値を phase で解決した詳細には、表示した定義の版を記録する。個々の phase の寄与、場面検索以外の検索・一覧の各行、注入済み Codex 項目の版の記録は残る。[Codex の読み取り試験](../../electron/shared/readDomain/core/codexEntryTools.test.ts)
 
 製品で承認待ちを出し直す操作と、生成途中からの次の要求・副作用の実証には A3 の開始・終端・再開の接続が必要である。L 単独時の保存と 13a の開放条件は保留する。
 

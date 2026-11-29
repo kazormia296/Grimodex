@@ -40,6 +40,7 @@ const SEARCH_SNIPPETS_LIMIT = 10;
 export async function searchScenes(
   ctx: CoreReadContext,
   params: Record<string, unknown>,
+  includeSourceBasis = false,
 ): Promise<CoreToolResult> {
   const query = String(params["query"] ?? "").trim();
   if (!query)
@@ -58,7 +59,18 @@ export async function searchScenes(
   const allTrigramFriendly =
     tokens.length > 0 && tokens.every((t) => codepointLength(t) >= 3);
 
-  let rows: Array<{ id: string; title: string; content: string }>;
+  const fields = {
+    id: treeNodes.id,
+    title: treeNodes.title,
+    content: treeNodes.content,
+    ...(includeSourceBasis && { version: treeNodes.version }),
+  };
+  let rows: Array<{
+    id: string;
+    title: string;
+    content: string;
+    version?: number;
+  }>;
   if (allTrigramFriendly) {
     // Native's `scenes_live` scope already leaves archived scenes out. The
     // condition stays in the statement below as well: the in-browser mock's
@@ -79,11 +91,7 @@ export async function searchScenes(
     } else {
       rows = orderByIds(
         await db
-          .select({
-            id: treeNodes.id,
-            title: treeNodes.title,
-            content: treeNodes.content,
-          })
+          .select(fields)
           .from(treeNodes)
           .where(
             and(
@@ -98,11 +106,7 @@ export async function searchScenes(
     }
   } else {
     rows = await db
-      .select({
-        id: treeNodes.id,
-        title: treeNodes.title,
-        content: treeNodes.content,
-      })
+      .select(fields)
       .from(treeNodes)
       .where(
         and(
@@ -129,6 +133,18 @@ export async function searchScenes(
     content,
     summary: `${content.length} scenes found`,
     tokensUsed: ctx.countTokens(json),
+    ...(includeSourceBasis &&
+      rows.length > 0 && {
+        sourceBasis: rows.map(({ id, version }) => {
+          if (version === undefined)
+            throw new Error("Missing scene source version");
+          return {
+            sourceKind: "tree_node",
+            sourceId: id,
+            version: String(version),
+          };
+        }),
+      }),
   };
 }
 

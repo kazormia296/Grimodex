@@ -753,7 +753,12 @@ describe("main's typed reads against the real Native addon: the shape the later 
   });
 
   it("search_scenes does not show the archived scene (Native's scenes_live leaves it out, and the tool keeps its own condition), search_snippets follows the real fts order", async () => {
-    const ws = await startSeededWorkspace();
+    const ws = await startSeededWorkspace([
+      {
+        sql: "UPDATE tree_nodes SET version = 7 WHERE project_id = ?",
+        params: [MAIN],
+      },
+    ]);
     const reads = createMainTypedReads({
       backend: ws.backend,
       identity: ws.identity,
@@ -792,6 +797,28 @@ describe("main's typed reads against the real Native addon: the shape the later 
     const scenes = await executors.search_scenes({ query: "外部ファイル" });
     expect(scenes.content).toEqual([]);
     expect(scenes.summary).toBe("0 scenes found");
+    const archived = await executors.search_scenes(
+      { query: "外部ファイル" },
+      true,
+    );
+    expect(archived).toEqual(scenes);
+    for (const query of ["アリア", "魔法"]) {
+      const legacy = await executors.search_scenes({ query });
+      const { sourceBasis, ...recorded } = await executors.search_scenes(
+        { query },
+        true,
+      );
+      expect(JSON.stringify(recorded)).toBe(JSON.stringify(legacy));
+      const visible = legacy.content as Array<{ id: string }>;
+      expect(visible.length).toBeGreaterThan(0);
+      expect(sourceBasis).toEqual(
+        visible.map(({ id }) => ({
+          sourceKind: "tree_node",
+          sourceId: id,
+          version: "7",
+        })),
+      );
+    }
     // A snippet found by the real index comes back with its tags and preview.
     const snippets = await executors.search_snippets({ query: "老魔術師" });
     expect(
