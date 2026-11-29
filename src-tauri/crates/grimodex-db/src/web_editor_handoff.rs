@@ -267,13 +267,7 @@ fn reject_untrusted_c2zc_boundary(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_staged_sqlite(path: &Path) -> anyhow::Result<()> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    harden_untrusted_connection(&conn)?;
-    reject_untrusted_c2zc_boundary(&conn)?;
+fn reject_native_mastra_turn_data(conn: &Connection) -> anyhow::Result<()> {
     // Only the Native turn owner admits an M Run and writes its private steps.
     // Pre-v51 images can contain ordinary message parts without either column.
     for (table, column, has_rows_sql) in [
@@ -299,6 +293,17 @@ fn validate_staged_sqlite(path: &Path) -> anyhow::Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+fn validate_staged_sqlite(path: &Path) -> anyhow::Result<()> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    harden_untrusted_connection(&conn)?;
+    reject_untrusted_c2zc_boundary(&conn)?;
+    reject_native_mastra_turn_data(&conn)?;
     let quick_check: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
     if quick_check != "ok" {
         anyhow::bail!("Web Editor SQLite integrity check failed: {quick_check}");
@@ -537,6 +542,8 @@ fn import_web_editor_workspace_inner(
         anyhow::bail!("Web Editor SQLite integrity check failed: {report}");
     }
     validate_manifest_project(&database, &handoff.project_id, &handoff.title)?;
+    // Check the rows on the schema and indexes that will actually be published.
+    database.with_conn(reject_native_mastra_turn_data)?;
     drop(database);
 
     workspace::ensure_workspace_meta(
