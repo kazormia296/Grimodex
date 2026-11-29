@@ -12,36 +12,46 @@ Status: 確認前（起案 2026-11-29）。確認後はこの bytes の SHA-256 
 
 ## 1. 確認する内容
 
-- **許すこと**：読み取り専用の command を 1 件（仮名 `narrative_extraction_codex_carryover_source`）足し、`own-data-read` の区分に入れる。作者が「解析」を押した時と構造抽出の画面を開き直した時に、同じ作品・同じフォルダの前の構造抽出の解析から、下の §2 の欄だけを画面（renderer）へ返す。外部送信の制限（restricted）を有効にしている作者にも、`own-data-read` の条件（Main が発行した caller identity がある、activation の途中でも unavailable でもない）を満たす時は返す。
-- **許さないこと**：書き込み（関数の本体に書き込みを置かない）。AI への送信、Packing、履歴、書き出し、audit に載せること。新しい送信先、保存範囲の拡大。根拠の引用や本文、Codex の項目の名前を返すこと。汎用 SQL や表の区分（closed／read-open）を変えること。ほかの command の区分を変えること。
+- **許すこと**：読み取り専用の command を 1 件（仮名 `narrative_extraction_codex_carryover_source`）足し、`own-data-read` の区分に入れる。作者が「解析」を押した時と構造抽出の画面を開き直した時に、同じ workspace・作品で、保存されたフォルダが一致する前の構造抽出の解析から、下の §2 の欄だけを、呼び出した画面（renderer）への応答として返す。外部送信の制限（restricted）を有効にしている作者にも、`own-data-read` の条件（Main が発行した caller identity がある、activation の途中でも unavailable でもない）を満たす時は返す。
+- **許さないこと**：書き込み（関数の本体に書き込みを置かない）。AI への送信、Packing、履歴、書き出し、audit に載せること。新しい送信先、保存範囲の拡大。根拠の引用と本文の欄を読んで返すこと。現行・保存時のどちらの目録（catalog）からも、Codex の項目の名前や別名を転記すること。汎用 SQL や表の区分（closed／read-open）を変えること。ほかの command の区分を変えること。
 - **条件**：実装で、返す欄が §2 の通りであることと、本体に書き込みが無いことを試験で固定する。欄を増やす場合は、新しい draftRef にする。
 
 ## 2. 返す欄と返さない欄
 
 入力は `{ projectId, folderId }` と workspace の binding（DR-CSX-1 の読み取りと同じ固定の形）。
 
+対象の run：workspace・作品・保存されたフォルダ（`scopeJson.folderId`）がすべて一致する構造抽出の run だけ。フォルダが分からない run は、`latestRunId` と判断の両方から除く（今の画面の開き直しは候補に残すが、この読み取りは残さない）。
+
+作者の判断として数えるもの（由来が確定できないものは返さない）：
+- 決定：`actor_kind='human'` で `decisionJson.reason` が `stale-bind`・`already-satisfied` でないもの。または引き継ぎが写した決定（`decisionJson.source='carryover'`）。その決定が付いた版を対象にする。
+- 直し：`created_by` が `codex-structure-extract-dialog`・`codex-structure-extract`・`codex-structure-carryover` の版と、**その直前の版との差**だけ。最初の版（`system`）と訂正の規則の版（`identity_correction_applications` の output。`identity-correction-extraction`／`-reapply`）の差は数えない。
+
 返す欄：
-- `latestRunId`：範囲の直近の構造抽出の run の ID（全件拒否した解析を含む）。
+- `latestRunId`：対象の直近の run の ID（全件拒否した解析を含む）。
 - `judgments[]`（表記と提案の形ごとに最新の作者の判断を 1 件）：
-  - 鍵：提案の最初の版の表記、結び方（新規作成／結び先の Codex 項目の ID／未解決なら候補の ID の集合）、種類（種類の参照値／候補の集合／未確定）
+  - 鍵：提案の最初の版の表記、結び方（新規作成／結び先の Codex 項目の ID／未解決なら候補の ID の集合）、種類（種類の slug／候補の slug の集合／未確定）。ID と slug は**その run の保存時の目録で解決した値**を返し、run 内の参照番号（`T0001` など。目録の並びで付く）は返さない。解決できない参照を含む判断は返さない。
   - 判断：決定（拒否・保留・承認・なし）
-  - 作者が直した項目：結び先の ID、名前、要約、種類の参照値、別名、「別名として足す」の指定（直していない項目は返さない）
+  - 作者が直した項目：結び先の ID、名前、要約、種類の slug、別名、「別名として足す」の指定（直していない項目は返さない）
   - 由来：run の ID、提案の ID、写しかどうかの印
 - 打ち切りの印（上限：新しい順に run 20 件、提案 2,000 件）。
 
-返さない欄：根拠の引用と本文、reconciliation envelope、Codex の項目の名前（ID だけ）、AI の応答や prompt。
+返さない欄：根拠の引用と本文の欄、reconciliation envelope、目録の名前や別名、AI の応答や prompt。
 
-非表示（hidden）の扱い：返す表記・名前・要約・別名は、提案の中身（本文から取った表記と、作者が入力した直し）なので、Codex の非表示の項目の名前と同じ文字列を含むことはある。同じ中身は、今の提案の読み出し（`narrative_extraction_get_run_review_bundle`、`own-data-read`。`electron/main/profileEgress.ts:222`）でも返している。この command は Codex の表の名前の欄を読んで返すことはしない。
+本文や非表示（hidden）の項目の名前が混じる経路：
+- 表記（最初の版の名前）は本文から取った文字列。作者が直した名前・要約・別名は作者の入力で、作者が本文を貼れば本文の一部が返る。どれも非表示の項目の名前と同じ文字列を含み得る。
+- 結び先の ID は、非表示の項目のものも返す（ID だけ。名前は返さない）。
+- 目録（現行・保存時）の名前と別名は読んで返さない。
 
 ## 3. 区分と受け付けの条件
 
 - `electron/main/profileEgress.ts` の `OWN_DATA_READ_COMMANDS`（`:177`）に 1 件足し、`electron/main/d2aRouteClasses.test.ts` の固定の件数（`:221`、現行 46）と組の数を合わせる。
-- `own-data-read` の条件は K3/2 の表のとおり（`docs/plans/nir1-d2a-activation-proposal-2-draft.md:427`）。typed の読取に Native の再認可は課さない（Q-1。ほかの typed の読取と同じ）。
+- `own-data-read` の条件は K3/2 の表のとおり（`docs/plans/nir1-d2a-activation-proposal-2-draft.md:427`）。条件は invoke の時点で検査し、受け付けた typed の読取は、その後に activation が始まっても返る（完了時の再照合は無い）。typed の読取に Native の再認可は課さない（Q-1。ほかの typed の読取と同じ）。
+- 結果は呼び出し元の invoke への応答としてだけ返し、平文を含む event を窓へ送らない（同 `:437`）。
 - `internal` にしない理由：`internal` は restricted と unavailable でも通り、平文の作者の提案を返すこの読み取りには当たらない。
 
 ## 4. 現行の一覧についての事実
 
-現行の `own-data-read` の 46 件のうち、`identity_correction_rules_list`（#1207）と `identity_correction_resolve_surfaces`（#1250）の 2 件は、足した時の draftRef と利用者の確認の記録が見つからない（担当 M3 の調査。M3 が利用者に扱いを伺っている）。この draft は、その 2 件の扱いを決めない。
+現行の `own-data-read` の 46 件のうち、`identity_correction_rules_list`（#1207）と `identity_correction_resolve_surfaces`（#1250）の 2 件は、足した時に draftRef と確認が無かった。2026-11-29 に利用者が「このまま認める」と回答した（原文 `fusion-eval-data/handoff/m3-user-answers-20261129b.md`）。この回答はその 2 件だけで、この draft の command は含まない。
 
 ## 5. 変わるものと変わらないもの
 
