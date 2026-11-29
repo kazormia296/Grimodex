@@ -93,6 +93,7 @@ vi.mock(
 
 import { EditorPane } from "./EditorPane";
 import { appendBeatChunk, ensureGeneratedBlock } from "./beat/insertBeatStream";
+import { reorderUiKey } from "./reorder/reorderUiKey";
 import { useTreeStore, type TreeNodeData } from "../tree/treeStore";
 import { useProjectStore } from "../project/projectStore";
 import { useEditorSessionStore } from "./editorSessionStore";
@@ -335,6 +336,34 @@ describe("分割表示の反対側の本文を受けた画面の元に戻す（�
     await waitSaved("startRRLL");
     expect(text(left)).toBe("startRRLL");
     expect(text(right)).toBe("startRRLL");
+  }, 40_000);
+
+  it("右で Alt+Shift を押している間に左の本文が届いても、離した後の右の Mod-z は相手の文を消さない", async () => {
+    const { left, right } = await openSplit(startDoc);
+    await focus(right);
+    await userEvent.keyboard("{Alt>}{Shift>}");
+    // 押下が効いて、右が押した時点の起点を持っていること。
+    expect(reorderUiKey.getState(right.state)?.historySession).toBeTruthy();
+
+    // 実キーで左に打つと focus が移るので、左の本文は command で足す。
+    left.commands.insertContentAt(left.state.doc.content.size - 1, "LL");
+    await waitSaved("startLL");
+    await waitFor(() => expect(text(right)).toBe("startLL"));
+    await settle();
+    expect(document.activeElement).toBe(right.view.dom);
+
+    await userEvent.keyboard("{/Shift}{/Alt}");
+    await frames();
+    expect(reorderUiKey.getState(right.state)?.historySession).toBeNull();
+    const saves = h.saves.length;
+
+    await pressUndo(right);
+    await settle();
+
+    expect(dbText()).toBe("startLL");
+    expect(text(left)).toBe("startLL");
+    expect(text(right)).toBe("startLL");
+    expect(h.saves).toHaveLength(saves);
   }, 40_000);
 
   it("AI の流し込みを受けて plugin が step を追記しても、受け手の記録は空のまま", async () => {
