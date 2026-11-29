@@ -1,9 +1,11 @@
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import { CodexExtractionEvidencePane } from "./CodexExtractionEvidencePane";
 import { CodexRelationEditor } from "./CodexRelationEditor";
 import { CodexRelationProposalCard } from "./CodexRelationProposalCard";
 import { decideCodexStructureProposal } from "./codexStructureExtractionApi";
+import { isCodexStructureSourceStale } from "./codexStructureSaveFailure";
 import {
   reviseCodexStructureRelation,
   swapCodexStructureRelationEndpoints,
@@ -34,6 +36,13 @@ export function CodexRelationProposalReview({
   boundToStore = true,
 }: CodexRelationProposalReviewProps) {
   const { t } = useTranslation();
+  const reportSaveFailure = (error: unknown) => {
+    toast.error(
+      isCodexStructureSourceStale(error)
+        ? t("codex.structureReview.sourceStale")
+        : t("codex.structureReview.relationReview.saveFailed"),
+    );
+  };
   const storeProjection = useCodexStructureExtractionStore((s) => s.projection);
   const storeSelected = useCodexStructureExtractionStore(
     (s) => s.selectedRelationProposalId,
@@ -102,7 +111,7 @@ export function CodexRelationProposalReview({
                     proposalId: proposal.proposalId,
                     status,
                     kind: "relation",
-                  });
+                  }).catch(reportSaveFailure);
                 }}
               />
             ))
@@ -129,12 +138,12 @@ export function CodexRelationProposalReview({
                     void reviseCodexStructureRelation({
                       proposalId: selected.proposalId,
                       patch,
-                    })
+                    }).catch(reportSaveFailure)
                   }
                   onSwapEndpoints={() =>
                     void swapCodexStructureRelationEndpoints({
                       proposalId: selected.proposalId,
-                    })
+                    }).catch(reportSaveFailure)
                   }
                 />
               )}

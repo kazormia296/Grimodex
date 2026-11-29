@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { CodexExtractionEvidencePane } from "./CodexExtractionEvidencePane";
 import { CodexEntityProposalCard } from "./CodexEntityProposalCard";
 import { CodexEntityResolutionPicker } from "./CodexEntityResolutionPicker";
+import { isCodexStructureSourceStale } from "./codexStructureSaveFailure";
 import {
   catalogEntityDisplayName,
   bulkApproveSafeCodexStructureProposals,
@@ -223,6 +224,14 @@ export function CodexEntityProposalReview({
     };
   })();
 
+  // 解析の後に本文か Codex が変わった拒否は、内部の文の代わりに直し方を出す。
+  const saveFailureMessage = (error: unknown, fallback: string) => {
+    if (isCodexStructureSourceStale(error)) {
+      return t("codex.structureReview.sourceStale");
+    }
+    return error instanceof Error ? error.message : fallback;
+  };
+
   const surfaceAliasErrorMessage = (error: unknown) => {
     if (error instanceof CodexSurfaceAliasNotAllowedError) {
       return t(
@@ -231,9 +240,10 @@ export function CodexEntityProposalReview({
         }`,
       );
     }
-    return error instanceof Error
-      ? error.message
-      : t("codex.structureReview.surfaceAlias.saveFailed");
+    return saveFailureMessage(
+      error,
+      t("codex.structureReview.surfaceAlias.saveFailed"),
+    );
   };
 
   return (
@@ -260,6 +270,15 @@ export function CodexEntityProposalReview({
                         t("codex.structureReview.entityReview.approveFailed", {
                           count: result.failed.length,
                         }),
+                        result.failed.some((item) =>
+                          isCodexStructureSourceStale(item.error),
+                        )
+                          ? {
+                              description: t(
+                                "codex.structureReview.sourceStale",
+                              ),
+                            }
+                          : undefined,
                       );
                     }
                     if (result.approvedBindExisting > 0) {
@@ -304,11 +323,12 @@ export function CodexEntityProposalReview({
                   })
                   .catch((error) => {
                     toast.error(
-                      error instanceof Error
-                        ? error.message
-                        : t(
-                            "codex.structureReview.entityReview.bulkApproveFailed",
-                          ),
+                      saveFailureMessage(
+                        error,
+                        t(
+                          "codex.structureReview.entityReview.bulkApproveFailed",
+                        ),
+                      ),
                     );
                   })
                   .finally(() => {
@@ -373,9 +393,10 @@ export function CodexEntityProposalReview({
                     toast.error(
                       error instanceof CodexSurfaceAliasNotAllowedError
                         ? surfaceAliasErrorMessage(error)
-                        : error instanceof Error
-                          ? error.message
-                          : t("codex.structureReview.errorSave"),
+                        : saveFailureMessage(
+                            error,
+                            t("codex.structureReview.errorSave"),
+                          ),
                     );
                   });
                 }}
@@ -450,11 +471,12 @@ export function CodexEntityProposalReview({
                   })
                     .catch((error) => {
                       toast.error(
-                        error instanceof Error
-                          ? error.message
-                          : t(
-                              "codex.structureReview.entityReview.saveNameFailed",
-                            ),
+                        saveFailureMessage(
+                          error,
+                          t(
+                            "codex.structureReview.entityReview.saveNameFailed",
+                          ),
+                        ),
                       );
                     })
                     .finally(() => setDraftName(null));
@@ -477,11 +499,12 @@ export function CodexEntityProposalReview({
                   })
                     .catch((error) => {
                       toast.error(
-                        error instanceof Error
-                          ? error.message
-                          : t(
-                              "codex.structureReview.entityReview.saveSummaryFailed",
-                            ),
+                        saveFailureMessage(
+                          error,
+                          t(
+                            "codex.structureReview.entityReview.saveSummaryFailed",
+                          ),
+                        ),
                       );
                     })
                     .finally(() => setDraftSummary(null));
@@ -508,11 +531,12 @@ export function CodexEntityProposalReview({
                         patch: { typeRef },
                       }).catch((error) => {
                         toast.error(
-                          error instanceof Error
-                            ? error.message
-                            : t(
-                                "codex.structureReview.entityReview.saveTypeFailed",
-                              ),
+                          saveFailureMessage(
+                            error,
+                            t(
+                              "codex.structureReview.entityReview.saveTypeFailed",
+                            ),
+                          ),
                         );
                       });
                     }}
@@ -541,11 +565,12 @@ export function CodexEntityProposalReview({
                     resolution: { kind: "create-new" },
                   }).catch((error) => {
                     toast.error(
-                      error instanceof Error
-                        ? error.message
-                        : t(
-                            "codex.structureReview.entityReview.resolveBindingFailed",
-                          ),
+                      saveFailureMessage(
+                        error,
+                        t(
+                          "codex.structureReview.entityReview.resolveBindingFailed",
+                        ),
+                      ),
                     );
                   })
                 }
@@ -555,11 +580,12 @@ export function CodexEntityProposalReview({
                     resolution: { kind: "bind-existing", entityRef },
                   }).catch((error) => {
                     toast.error(
-                      error instanceof Error
-                        ? error.message
-                        : t(
-                            "codex.structureReview.entityReview.resolveBindingFailed",
-                          ),
+                      saveFailureMessage(
+                        error,
+                        t(
+                          "codex.structureReview.entityReview.resolveBindingFailed",
+                        ),
+                      ),
                     );
                   })
                 }
