@@ -57,7 +57,7 @@
     },
     {
       "path": "electron/native/grimodex-node/Cargo.toml",
-      "sha256": "e253ce65b420ebdfa1c262ce8002f464e911996aef4212f58791563e1e2bcb8d"
+      "sha256": "627130901880af04db574489237c3d0841def2a378b75a03028094c55a8317ae"
     },
     {
       "path": "electron/native/grimodex-node/Cargo.lock",
