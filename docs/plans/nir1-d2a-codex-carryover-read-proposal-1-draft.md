@@ -24,7 +24,10 @@ Status: 確認前（起案 2026-11-29）。確認後はこの bytes の SHA-256 
 
 作者の判断として数えるもの（由来が確定できないものは返さない）：
 - 決定：`actor_kind='human'` で `decisionJson.reason` が `stale-bind`・`already-satisfied` でないもの。または引き継ぎが写した決定（`decisionJson.source='carryover'`）。その決定が付いた版を対象にする。
-- 直し：`created_by` が `codex-structure-extract-dialog`・`codex-structure-extract`・`codex-structure-carryover` の版と、**その直前の版との差**だけ。最初の版（`system`）と訂正の規則の版（`identity_correction_applications` の output。`identity-correction-extraction`／`-reapply`）の差は数えない。
+- 直し：下の版と**その直前の版との差**のうち、版の種類ごとに次の欄だけ（自動で書き換わる欄を数えないため）。
+  - 結び先の選び直しの版（`created_by = codex-structure-extract`）：結び方と結び先の ID だけ。選び直しで自動で入る結び付けの中の別名・要約（`reviewEditPayload.ts:100-137`）は数えない。
+  - 画面の直しの版（`codex-structure-extract-dialog`）：名前・要約・種類・提案の別名の欄・「別名として足す」の指定。名前を直した版で自動で外れる「別名として足す」は数えない。結び付けの中の別名の一覧は読まない。
+  - 引き継ぎが写した版（`codex-structure-carryover`）：写した欄だけ。最初の版（`system`）と訂正の規則の版（`identity_correction_applications` の output。`identity-correction-extraction`／`-reapply`）の差は数えない。
 
 返す欄：
 - `latestRunId`：対象の直近の run の ID（全件拒否した解析を含む）。
