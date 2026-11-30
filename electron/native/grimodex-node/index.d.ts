@@ -337,7 +337,7 @@ export declare class Backend {
   /** Main-only typed Mastra memory access. This is intentionally absent from renderer IPC. */
   memoryVectorUpsert(indexName: string, vectors: any): Promise<string>
   /** Main-only typed Mastra memory access. This is intentionally absent from renderer IPC. */
-  memoryVectorQuery(indexName: string, query: Array<number>, topK: number): Promise<string>
+  memoryVectorQuery(indexName: string, query: Array<number>, topK: number, scope?: { projectId: string, resourceId: string, currentThreadId: string, minScore: number }): Promise<string>
   /** Main-only typed Mastra memory access. This is intentionally absent from renderer IPC. */
   memoryVectorListIndexes(): Promise<string>
   /** Main-only typed Mastra memory access. This is intentionally absent from renderer IPC. */

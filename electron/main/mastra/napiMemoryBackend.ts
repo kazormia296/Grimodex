@@ -42,6 +42,14 @@ export interface NapiMemoryBackendLike {
   memoryObservationalMemoryWrite(payload: unknown): Promise<string>;
 }
 
+/** Derived from the current test turn by Main, never from vector metadata. */
+export interface MemoryRecallQueryScope {
+  readonly projectId: string;
+  readonly resourceId: string;
+  readonly currentThreadId: string;
+  readonly minScore: number;
+}
+
 /** Main-only typed Mastra vector commands exposed by the Native backend. */
 export interface NapiMemoryVectorBackendLike {
   memoryVectorCreateIndex(
@@ -53,6 +61,7 @@ export interface NapiMemoryVectorBackendLike {
     indexName: string,
     query: number[],
     topK: number,
+    scope?: MemoryRecallQueryScope,
   ): Promise<string>;
   memoryVectorListIndexes(): Promise<string>;
   memoryVectorDescribeIndex(indexName: string): Promise<string>;

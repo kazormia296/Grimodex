@@ -844,6 +844,122 @@ describe("Mastra memory adapters against the real Native addon", () => {
     }
   });
 
+  it("selects other-thread candidates in the bound project before topK, using real message owners", async () => {
+    const { backend, projectId } = await openSampleWorkspace();
+    const createdAt = "2026-11-30T00:00:00.000Z";
+    const otherProject = "recall-foreign";
+    await backend.projectCreate!({
+      projectId: otherProject,
+      title: otherProject,
+      requestId: "recall-create",
+      sessionId: "fixture",
+      eventUid: "recall-created",
+      origin: "human",
+      createdAt,
+      updatedAt: createdAt,
+    });
+    const resourceId = "recall-book";
+    const foreignResource = "recall-other-book";
+    for (const [project, id] of [
+      [projectId, resourceId],
+      [otherProject, foreignResource],
+    ]) {
+      await backend.memoryResourceWrite({
+        operation: "save",
+        id,
+        projectId: project,
+      });
+    }
+    const currentThreadId = "recall-current";
+    for (const [id, resource] of [
+      [currentThreadId, resourceId],
+      ["recall-past", resourceId],
+      ["recall-foreign-thread", foreignResource],
+    ]) {
+      await backend.memoryThreadWrite({
+        operation: "save",
+        thread: { id, resourceId: resource, title: id },
+      });
+    }
+    const index = projectId + ":recall";
+    await backend.memoryVectorCreateIndex(index, 2);
+    const inputs = [
+      { id: "current", threadId: currentThreadId, projectId, vector: [1, 0] },
+      {
+        id: "other-book",
+        threadId: "recall-foreign-thread",
+        projectId: otherProject,
+        vector: [1, 0],
+      },
+      { id: "past", threadId: "recall-past", projectId, vector: [4, 3] },
+      { id: "low", threadId: "recall-past", projectId, vector: [0, 1] },
+    ];
+    for (const { id, threadId, projectId: owner, vector } of inputs) {
+      await backend.memoryMessageWrite({
+        operation: "save",
+        messages: [
+          {
+            id,
+            threadId,
+            role: "user",
+            createdAt,
+            content: { format: 2, parts: [{ type: "text", text: id }] },
+          },
+        ],
+      });
+      // Even mixed-index rows and incorrect optional metadata cannot pick the owner.
+      await backend.memoryVectorUpsert(index, [
+        {
+          id: "v-" + id,
+          messageId: id,
+          projectId: owner,
+          vector,
+          metadata: {
+            message_id: "other-book",
+            thread_id: currentThreadId,
+            resource_id: foreignResource,
+            chunk: "old text",
+          },
+        },
+      ]);
+    }
+    const scope = { resourceId, currentThreadId, minScore: 0.8 };
+    const vector = new NativeMemoryVector(backend, projectId, scope);
+    const query = {
+      indexName: "recall",
+      queryVector: [1, 0],
+      filter: { resource_id: resourceId },
+    };
+    const candidates = [
+      {
+        id: "v-past",
+        messageId: "past",
+        score: expect.closeTo(0.8),
+        metadata: {
+          message_id: "past",
+          thread_id: "recall-past",
+          resource_id: resourceId,
+        },
+      },
+    ];
+    for (const topK of [1, 4]) {
+      await expect(vector.query({ ...query, topK })).resolves.toEqual(
+        candidates,
+      );
+    }
+    for (const mismatched of [
+      { ...scope, currentThreadId: "recall-foreign-thread" },
+      { ...scope, resourceId: foreignResource },
+    ]) {
+      await expect(
+        backend.memoryVectorQuery(index, [1, 0], 1, {
+          ...mismatched,
+          projectId,
+        }),
+      ).rejects.toThrow("scope-mismatch");
+    }
+  });
+
   it("initializes one Native observation generation through independent SDK owners", async () => {
     const { ObservationalMemory } = await import("@mastra/memory/processors");
     const ws = await openSampleWorkspace();

@@ -11096,21 +11096,30 @@ impl Backend {
     }
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi(ts_return_type = "Promise<string>")]
+    #[napi(
+        ts_args_type = "indexName: string, query: Array<number>, topK: number, scope?: { projectId: string, resourceId: string, currentThreadId: string, minScore: number }",
+        ts_return_type = "Promise<string>"
+    )]
     pub fn memory_vector_query(
         &self,
         env: Env,
         index_name: String,
         query: Vec<f64>,
         top_k: u32,
+        scope: Option<serde_json::Value>,
     ) -> Result<napi::JsObject> {
-        run_memory_operation(env, &self.state, move |db| {
-            let query = query
-                .into_iter()
-                .map(|value| value as f32)
-                .collect::<Vec<_>>();
-            memory::vector_query(db, &index_name, &query, top_k as usize)
-        })
+        run_memory_payload(
+            env,
+            &self.state,
+            scope.unwrap_or(serde_json::Value::Null),
+            move |db, scope: Option<memory::MemoryRecallQueryScope>| {
+                let query = query
+                    .into_iter()
+                    .map(|value| value as f32)
+                    .collect::<Vec<_>>();
+                memory::vector_query(db, &index_name, &query, top_k as usize, scope.as_ref())
+            },
+        )
     }
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.

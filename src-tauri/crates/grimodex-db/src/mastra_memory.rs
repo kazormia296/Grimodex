@@ -361,33 +361,117 @@ pub fn vector_upsert(
     })
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MemoryRecallQueryScope {
+    pub project_id: String,
+    pub resource_id: String,
+    pub current_thread_id: String,
+    pub min_score: f64,
+}
+
 pub fn vector_query(
     db: &Database,
     index_name: &str,
     query: &[f32],
     top_k: usize,
+    scope: Option<&MemoryRecallQueryScope>,
 ) -> Result<Vec<MemoryVectorResult>> {
     require_id(index_name)?;
     valid_vector(query)?;
     if top_k == 0 || top_k > MAX_VECTOR_ROWS {
         return refuse(MemoryRefusal::InvalidRequest);
     }
-    db.with_conn(|conn| {
-        let dimension: usize = conn.query_row("SELECT dimension FROM mastra_memory_vector_indexes WHERE index_name = ?1", [index_name], |row| sql_usize(row, 0)).optional()?.ok_or_else(|| anyhow::Error::new(MemoryRefusal::NotFound))?;
-        if query.len() != dimension { return refuse(MemoryRefusal::InvalidRequest); }
-        let mut statement = conn.prepare("SELECT v.id, v.vector, v.metadata_json, v.message_id FROM mastra_memory_vectors v JOIN chat_messages m ON m.id = v.message_id JOIN chat_sessions s ON s.id = m.session_id WHERE v.index_name = ?1 AND s.id NOT LIKE 'nir1-local-%' LIMIT ?2")?;
-        let mut rows = statement.query(params![index_name, MAX_VECTOR_ROWS as i64 + 1])?;
-        let mut results = Vec::new();
-        while let Some(row) = rows.next()? {
-            if results.len() == MAX_VECTOR_ROWS { return refuse(MemoryRefusal::InvalidRequest); }
-            let vector = vector_values(&row.get::<_, Vec<u8>>(1)?)?;
-            if vector.len() != dimension { return refuse(MemoryRefusal::InvalidRequest); }
-            let dot: f64 = query.iter().zip(&vector).map(|(a,b)| f64::from(*a)*f64::from(*b)).sum();
-            let qn = query.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>().sqrt(); let vn = vector.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>().sqrt();
-            let score = if qn == 0.0 || vn == 0.0 { 0.0 } else { (dot / (qn * vn)) as f32 };
-            results.push(MemoryVectorResult { id: row.get(0)?, score, metadata: serde_json::from_str(&row.get::<_, String>(2)?)?, message_id: row.get(3)? });
+    db.with_read_transaction(|conn| {
+        if let Some(scope) = scope {
+            require_id(&scope.project_id)?;
+            if !(0.0..=1.0).contains(&scope.min_score) {
+                return refuse(MemoryRefusal::InvalidRequest);
+            }
+            if !index_name.starts_with(&format!("{}:", scope.project_id))
+                || resource_project(conn, &scope.resource_id)? != scope.project_id
+                || session_project(conn, &scope.current_thread_id)?.as_deref()
+                    != Some(scope.project_id.as_str())
+            {
+                return refuse(MemoryRefusal::ScopeMismatch);
+            }
         }
-        results.sort_by(|a,b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id))); results.truncate(top_k); Ok(results)
+        let dimension = conn
+            .query_row(
+                "SELECT dimension FROM mastra_memory_vector_indexes WHERE index_name = ?1",
+                [index_name],
+                |row| sql_usize(row, 0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::Error::new(MemoryRefusal::NotFound))?;
+        if query.len() != dimension {
+            return refuse(MemoryRefusal::InvalidRequest);
+        }
+
+        // Build the SDK candidate identity from the message's actual owner. A scoped
+        // query returns only these identifiers, even if an old chunk has stale metadata.
+        let mut statement = conn.prepare(
+            "SELECT v.id, v.vector, v.message_id,
+                    CASE WHEN ?3 IS NULL THEN v.metadata_json
+                    ELSE json_object('message_id', m.id, 'thread_id', s.id, 'resource_id', ?5) END
+             FROM mastra_memory_vectors v
+             JOIN chat_messages m ON m.id = v.message_id
+             JOIN chat_sessions s ON s.id = m.session_id
+             WHERE v.index_name = ?1 AND s.id NOT LIKE 'nir1-local-%'
+               AND (?3 IS NULL OR (s.project_id = ?3 AND s.id <> ?4))
+             LIMIT ?2",
+        )?;
+        let mut rows = statement.query(params![
+            index_name,
+            MAX_VECTOR_ROWS as i64 + 1,
+            scope.map(|s| &s.project_id),
+            scope.map(|s| &s.current_thread_id),
+            scope.map(|s| &s.resource_id),
+        ])?;
+        let mut results = Vec::new();
+        let query_norm = query
+            .iter()
+            .map(|n| f64::from(*n).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let mut scanned = 0;
+        while let Some(row) = rows.next()? {
+            if scanned == MAX_VECTOR_ROWS {
+                return refuse(MemoryRefusal::InvalidRequest);
+            }
+            scanned += 1;
+            let vector = vector_values(&row.get::<_, Vec<u8>>(1)?)?;
+            if vector.len() != dimension {
+                return refuse(MemoryRefusal::InvalidRequest);
+            }
+            let dot: f64 = query
+                .iter()
+                .zip(&vector)
+                .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                .sum();
+            let vector_norm = vector
+                .iter()
+                .map(|n| f64::from(*n).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let score = if query_norm == 0.0 || vector_norm == 0.0 {
+                0.0
+            } else {
+                (dot / (query_norm * vector_norm)) as f32
+            };
+            if scope.is_some_and(|scope| f64::from(score) < scope.min_score) {
+                continue;
+            }
+            results.push(MemoryVectorResult {
+                id: row.get(0)?,
+                score,
+                message_id: row.get(2)?,
+                metadata: serde_json::from_str(&row.get::<_, String>(3)?)?,
+            });
+        }
+        results.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        results.truncate(top_k);
+        Ok(results)
     })
 }
 
@@ -3086,7 +3170,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let results = vector_query(&db, "memory", &[0.9, 0.1], 2).unwrap();
+        let results = vector_query(&db, "memory", &[0.9, 0.1], 2, None).unwrap();
         assert_eq!(results[0].id, "v1");
         let wrong_project = vector_upsert(
             &db,
@@ -3162,7 +3246,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(vector_query(&db, "memory", &[1.0, 0.0], 10)
+        assert!(vector_query(&db, "memory", &[1.0, 0.0], 10, None)
             .unwrap()
             .is_empty());
     }
@@ -3190,10 +3274,10 @@ mod tests {
         )
         .unwrap();
 
-        let tied = vector_query(&db, "memory", &[1.0, 0.0], 3).unwrap();
+        let tied = vector_query(&db, "memory", &[1.0, 0.0], 3, None).unwrap();
         assert_eq!(tied.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["v-a", "v-b", "v-zero"]);
         assert_eq!(tied[2].score, 0.0);
-        let zero_query = vector_query(&db, "memory", &[0.0, 0.0], 3).unwrap();
+        let zero_query = vector_query(&db, "memory", &[0.0, 0.0], 3, None).unwrap();
         assert!(zero_query.iter().all(|row| row.score == 0.0));
         assert_eq!(zero_query[0].id, "v-a");
     }
