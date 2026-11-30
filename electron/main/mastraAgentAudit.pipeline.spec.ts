@@ -320,6 +320,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
     request: MastraAgentTurnStartRequest,
   ) => Promise<MastraAgentTurnStartResult>;
   let send: SendAgentMessage;
+  let nativeWrites = 0;
 
   beforeAll(async () => {
     const seeded = await seededWorkspace();
@@ -383,6 +384,11 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
         if (name === "sendAgentMessage")
           return (...args: Parameters<SendAgentMessage>) => send(...args);
         const value = Reflect.get(target, name);
+        if (name === "agentSnippetCreate" || name === "agentCodexCreate")
+          return (payload: unknown) => {
+            nativeWrites++;
+            return target[name](payload);
+          };
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
@@ -463,19 +469,30 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
         "SELECT id,source_chat_message_id FROM codex_entries WHERE project_id=? AND name='Fixture character'",
     },
   ] as const;
-  it.each(
-    writers.flatMap((writer) =>
-      [false, true].map((reserved) => ({ ...writer, reserved })),
+  it.each([
+    ...writers.flatMap((writer) =>
+      [false, true].map((reserved) => ({
+        ...writer,
+        reserved,
+        knowledgeWrite: true,
+      })),
     ),
-  )(
-    "$name with reserved=$reserved",
-    async ({ name, input, query, reserved }) => {
+    { ...writers[0], reserved: true, knowledgeWrite: false },
+  ])(
+    "$name with reserved=$reserved and knowledgeWrite=$knowledgeWrite",
+    async ({ name, input, query, reserved, knowledgeWrite }) => {
+      const writesBefore = nativeWrites;
+      const committed = reserved && knowledgeWrite;
       const projectId = randomUUID();
       const chatSessionId = randomUUID();
       const chatMessageId = randomUUID();
       db.prepare(
         "INSERT INTO projects(id, title, ai_policy) SELECT ?, ?, ai_policy FROM projects WHERE id=?",
       ).run(projectId, "Synthetic project", sampleProjectId);
+      if (!knowledgeWrite)
+        db.prepare(
+          "UPDATE projects SET ai_policy=json_set(ai_policy,'$.toggles.knowledgeWrite',json('false')) WHERE id=?",
+        ).run(projectId);
       db.prepare("INSERT INTO chat_sessions(id, project_id) VALUES (?, ?)").run(
         chatSessionId,
         projectId,
@@ -499,21 +516,24 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
           expect.objectContaining({
             role: "tool_result",
             toolUseId: "call-create",
-            isError: !reserved,
+            isError: !committed,
           }),
         );
-        if (!reserved) {
+        if (!committed) {
           const failure = sent[1]!.messages.find(
             (message) => message.role === "tool_result",
           );
           expect(failure?.content).toMatch(
-            name === "create_snippet"
-              ? /snippet source chat message is not in project/i
-              : /foreign key constraint failed/i,
+            !knowledgeWrite
+              ? /MASTRA_AGENT_WRITE_CAPABILITY_MISSING/
+              : name === "create_snippet"
+                ? /snippet source chat message is not in project/i
+                : /foreign key constraint failed/i,
           );
         }
+        expect(nativeWrites - writesBefore).toBe(knowledgeWrite ? 1 : 0);
         expect(entity.all(projectId)).toEqual(
-          reserved
+          committed
             ? [
                 {
                   id: expect.any(String),
@@ -548,7 +568,7 @@ describe("closed-L writer turn through Main, Mastra and Native", () => {
       const undo = db
         .prepare("SELECT id, entity_id FROM undo_journal WHERE project_id=?")
         .all(projectId);
-      if (reserved) {
+      if (committed) {
         expect(record?.undoId).toEqual(expect.any(String));
         expect(undo).toEqual([
           { id: record?.undoId, entity_id: entity.get(projectId)?.id },
