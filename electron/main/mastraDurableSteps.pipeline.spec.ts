@@ -15,13 +15,15 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { gunzipSync } from "node:zlib";
-import { expect, it, vi } from "vitest";
+import { afterAll, expect, it, vi } from "vitest";
 import type {
   FixtureBackend,
   FixtureRun,
   SendObservation,
 } from "../test-fixtures/mastraDurableStepTurn.js";
 import type { AgentWireArgs } from "./mastra/agentWire.js";
+import { loadMastraForTest } from "./mastra/agentModel.testSupport.js";
+import type { SavedMastraStep } from "./mastra/durableMemoryHistory.js";
 import {
   lostReplyError,
   missingSceneId,
@@ -35,6 +37,9 @@ import {
 } from "../test-fixtures/mastraDurableStepProtocol.js";
 
 const runChild = promisify(execFile);
+afterAll(async () => {
+  (await loadMastraForTest()).guard.restore();
+});
 const addon = path.resolve(
   __dirname,
   "../native/grimodex-node",
@@ -135,8 +140,13 @@ function inspectDatabase(file: string, runId: string) {
       JOIN agent_runs r ON r.run_id=p.run_id WHERE r.run_id=? ORDER BY p.step_number`,
       )
       .all(runId);
-    const steps = rows.map(({ parts, ...identity }) => ({
-      ...identity,
+    const steps: SavedMastraStep[] = rows.map(({ parts, ...identity }) => ({
+      runId: String(identity.runId),
+      turnId: String(identity.turnId),
+      projectId: String(identity.projectId),
+      chatSessionId: String(identity.chatSessionId),
+      sdkMessageId: String(identity.sdkMessageId),
+      stepNumber: Number(identity.stepNumber),
       calls: (
         JSON.parse(String(parts)) as {
           parts: {
@@ -153,7 +163,7 @@ function inspectDatabase(file: string, runId: string) {
       steps,
       run: db
         .prepare(
-          "SELECT status, resumable, not_resumable_reason AS reason FROM agent_runs WHERE run_id=?",
+          "SELECT status, resumable, not_resumable_reason AS reason, checkpoint_step AS lastCompletedStep FROM agent_runs WHERE run_id=?",
         )
         .get(runId),
     };
@@ -269,11 +279,12 @@ it("reproduces the continuous tool-only request from durable batches after proce
     const recovered = inspectDatabase(file, identity.runId);
     expect(recovered.steps).toEqual(observed);
     // Rehydrate the fresh SDK solely from the observed database rows and fixed fixture configuration.
-    const replay = await replayToolOnlyHistory(
-      recovered.steps,
-      identity.projectId,
-      identity.turnId,
-    );
+    const input = {
+      steps: recovered.steps,
+      scope: identity,
+      lastCompletedStep: Number(recovered.run?.lastCompletedStep),
+    };
+    const replay = await replayToolOnlyHistory(input);
     expect(replay.executions).toBe(0);
     expect(replay.external).toEqual([]);
     expect(replay.requests).toHaveLength(1);
@@ -286,6 +297,33 @@ it("reproduces the continuous tool-only request from durable batches after proce
     expect(
       cut.sends.map((s) => s.request.auditContext.executionId),
     ).not.toContain(replay.requests[0].auditContext.executionId);
+
+    const changed = await replayToolOnlyHistory({
+      ...input,
+      evaluate: async (call) =>
+        call.toolCallId === "call-beta" ? "changed" : "current",
+    });
+    expect(changed.executions).toBe(0);
+    expect(changed.external).toEqual([]);
+    expect(changed.requests).toHaveLength(1);
+    expect(changed.requests[0].messages).toEqual(
+      reference.request.messages.map((message) => {
+        if (message.role === "tool_result" && message.toolUseId === "call-beta")
+          return {
+            ...message,
+            content: expect.stringContaining("source changed"),
+          };
+        return message;
+      }),
+    );
+    expect(requestBytes(changed.requests[0])).not.toContain("body for beta");
+    await expect(
+      replayToolOnlyHistory({
+        ...input,
+        evaluate: async (call) =>
+          call.toolCallId === "call-beta" ? "hidden" : "current",
+      }),
+    ).rejects.toThrow("MASTRA_MEMORY_REENTRY_HIDDEN_SOURCE");
 
     expect(recovered.run).toMatchObject({ status: "running", resumable: 0 });
     const terminal = inspectDatabase(
@@ -367,7 +405,7 @@ it.each([
           ),
         ).toEqual(expectedEffects);
       }
-      const { workspacePath, projectId, turnId, runId } = cut.scope;
+      const { workspacePath, projectId, runId } = cut.scope;
       const file = path.join(workspacePath, "grimodex.db");
       const recovered = inspectDatabase(file, runId);
       expect(recovered.run).toMatchObject({ status: "running", resumable: 0 });
@@ -400,12 +438,12 @@ it.each([
             (recovered.steps[0].calls[0].result as { value: string }).value,
         },
       ]);
-      const replay = await replayToolOnlyHistory(
-        recovered.steps,
-        projectId,
-        turnId,
-        snippetTool,
-      );
+      const replay = await replayToolOnlyHistory({
+        steps: recovered.steps,
+        scope: cut.scope,
+        lastCompletedStep: Number(recovered.run?.lastCompletedStep),
+        definition: snippetTool,
+      });
       expect(replay.requests).toHaveLength(1);
       expect(requestBytes(replay.requests[0])).toBe(requestBytes(reference));
       expect(requestBytes(cut.sends[1].request)).toBe(requestBytes(reference));
@@ -444,7 +482,12 @@ it.each([
         count ? [{ toolCallId: snippetCallId, id: snippetRequestId }] : [],
       );
       expect(inspectDatabase(file, runId)).toEqual({
-        run: { status: "running", resumable: 0, reason: "route_unsupported" },
+        run: {
+          status: "running",
+          resumable: 0,
+          reason: "route_unsupported",
+          lastCompletedStep: 0,
+        },
         steps: [],
       });
       expect(inspectSnippetEffects(file, projectId)).toEqual(expectedEffects);
