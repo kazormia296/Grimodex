@@ -1335,7 +1335,7 @@ fn prepare_observation_message(
             return Ok(ObservationMessageWrite::Keep(existing));
         }
         // The typed metadata writer updates chat_messages without rewriting the SDK
-        // parts. A delayed SDK snapshot cannot replace newer author metadata.
+        // parts. A delayed SDK snapshot cannot overwrite newer author metadata.
         let metadata: Option<String> = conn.query_row(
             "SELECT metadata FROM chat_messages WHERE id=?1",
             [id],
