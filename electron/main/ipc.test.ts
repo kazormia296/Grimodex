@@ -1,3 +1,4 @@
+import type { LegacyRunRecording } from "./ipc.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -1817,6 +1818,170 @@ describe("registerIpcRouter fail-soft logging", () => {
     expect((bound.payload as { authorityRoute?: string }).authorityRoute).toBe(
       "",
     );
+  });
+
+  it("records the Native legacy reply before issuing capabilities and preserves the reply on recording failure", async () => {
+    const blocks = [
+      { type: "text", text: "reply" },
+      { type: "tool_use", id: "r", name: "get_scene", input: { id: "s" } },
+      {
+        type: "tool_use",
+        id: "w",
+        name: "create_foreshadow",
+        input: { title: "clue" },
+      },
+    ];
+    const response = { blocks, stopReason: "tool_use" };
+    const sendAgentMessage = vi.fn(async () => JSON.stringify(response));
+    const dbExecute = vi.fn(async () =>
+      nativeDbReadResult([
+        {
+          ai_policy:
+            '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}',
+        },
+      ]),
+    );
+    const recorder = {
+      recordResponse:
+        vi.fn<
+          Extract<
+            LegacyRunRecording,
+            { enabled: true }
+          >["recorder"]["recordResponse"]
+        >(),
+      recordSubagentExecution: vi.fn(async () => {}),
+    };
+    const nativeRunCalls = vi.fn();
+    const backend = new Proxy(
+      {
+        sendAgentMessage,
+        dbExecute,
+        getAiSettings: async () =>
+          JSON.stringify({ provider: "openai", model: "settings-model" }),
+      },
+      {
+        get(target, method, receiver) {
+          if (typeof method === "string" && method.startsWith("agentRun"))
+            return nativeRunCalls;
+          return Reflect.get(target, method, receiver);
+        },
+      },
+    );
+    const register = (gate: LegacyRunRecording) =>
+      registerIpcRouter(
+        backend as unknown as NapiBackendLike,
+        {},
+        {
+          resolveApiKeyForRequest: () => "test-key",
+          getApiKeyForRequest: () => null,
+        },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        gate,
+      );
+    const request = (pathId = "chat_agent_main", model: string | null = null) =>
+      invokeHandler()({ sender: { id: 704 } }, "send_agent_message", {
+        tools: [],
+        messages: [],
+        chatMessageId: "assistant-a",
+        model,
+        auditContext: {
+          expectedWorkspacePath: "/tmp/workspace",
+          projectId: "p",
+          operationId: "turn",
+          executionId: "execution",
+          parentExecutionId:
+            pathId === "agent_research_subagent" ? "parent" : null,
+          pathId,
+        },
+      });
+    register({ enabled: false });
+    expect(await request()).toMatchObject({
+      ok: true,
+      value: {
+        ...response,
+        agentAuthorityCapabilities: { w: expect.anything() },
+      },
+    });
+    expect(nativeRunCalls).not.toHaveBeenCalled();
+    register({ enabled: true, recorder });
+    dbExecute.mockClear();
+    let finish!: (status: "recorded") => void;
+    recorder.recordResponse.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const pending = request();
+    await vi.waitFor(() =>
+      expect(recorder.recordResponse).toHaveBeenCalledOnce(),
+    );
+    expect(dbExecute).not.toHaveBeenCalled();
+    expect(recorder.recordResponse).toHaveBeenCalledWith({
+      senderId: 704,
+      projectId: "p",
+      operationId: "turn",
+      executionId: "execution",
+      chatMessageId: "assistant-a",
+      model: "settings-model",
+      toolUses: blocks
+        .slice(1)
+        .map(({ id, name, input }) => ({ id, name, input })),
+    });
+    finish("recorded");
+    expect(await pending).toMatchObject({
+      ok: true,
+      value: {
+        ...response,
+        agentAuthorityCapabilities: { w: expect.anything() },
+      },
+    });
+    dbExecute.mockClear();
+    for (const result of [
+      "marked_not_resumable",
+      "failed",
+      "not_recording",
+    ] as const) {
+      recorder.recordResponse.mockResolvedValueOnce(result);
+      expect(await request("chat_agent_main", "request-model")).toEqual({
+        ok: true,
+        value: response,
+      });
+    }
+    expect(recorder.recordResponse).toHaveBeenLastCalledWith(
+      expect.objectContaining({ model: "request-model" }),
+    );
+    expect(dbExecute).not.toHaveBeenCalled();
+    recorder.recordResponse.mockRejectedValueOnce(
+      new Error("storage unavailable"),
+    );
+    expect(await request()).toEqual({ ok: true, value: response });
+    recorder.recordResponse.mockClear();
+    expect(await request("agent_research_subagent")).toEqual({
+      ok: true,
+      value: response,
+    });
+    expect(recorder.recordSubagentExecution).toHaveBeenCalledExactlyOnceWith({
+      senderId: 704,
+      operationId: "turn",
+      projectId: "p",
+      executionId: "execution",
+    });
+    expect(await request("context_creator")).toEqual({
+      ok: true,
+      value: response,
+    });
+    expect(recorder.recordResponse).not.toHaveBeenCalled();
+    expect(recorder.recordSubagentExecution).toHaveBeenCalledOnce();
   });
 
   it("issues a tool-scoped capability only for the main chat-agent turn", async () => {

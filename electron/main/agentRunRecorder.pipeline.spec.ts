@@ -30,6 +30,7 @@ import {
   consumeAndBindAgentAuthorityCapability,
   isAgentToolPolicyAllowed,
   prepareAgentAuthorityCapability,
+  recordLegacyAgentResponse,
 } from "./ipc.js";
 import { createMainReadDb } from "./mastraRead/db.js";
 import { createProfileEgressGate } from "./profileEgress.js";
@@ -729,6 +730,71 @@ describe("AgentRun recorder against the real Native addon", () => {
       controller.abort();
       await request;
     }
+  });
+
+  it("writes the observed legacy response and only a child research execution ID to the real ledger", async () => {
+    const { native, recorder, turn, runId } = await openFixture();
+    const call = {
+      type: "tool_use",
+      id: "read",
+      name: "get_scene",
+      input: { sceneId: "s" },
+    };
+    const auditContext = {
+      operationId: turn.operationId,
+      projectId: turn.projectId,
+      executionId: "primary",
+      pathId: "chat_agent_main",
+    };
+    const reply = {
+      blocks: [{ type: "text", text: "assistant text" }, call],
+      stopReason: "tool_use",
+    };
+    expect(
+      await recordLegacyAgentResponse(
+        recorder,
+        turn.senderId,
+        { auditContext, chatMessageId: turn.assistantMessageId },
+        reply,
+        "model",
+      ),
+    ).toBe(true);
+    expect(await readLedger(native, runId)).toEqual([
+      expect.objectContaining({
+        executionId: "primary",
+        toolCallId: "read",
+        name: "get_scene",
+        canonicalArgs: call.input,
+        model: "model",
+      }),
+    ]);
+    expect(
+      await recordLegacyAgentResponse(
+        recorder,
+        turn.senderId,
+        {
+          auditContext: {
+            ...auditContext,
+            pathId: "agent_research_subagent",
+            executionId: "child",
+          },
+        },
+        reply,
+        "model",
+      ),
+    ).toBe(true);
+    expect(await readLedger(native, runId)).toHaveLength(1);
+    const wire = JSON.parse(
+      await native.dbExecute(
+        "SELECT audit_execution_ids FROM agent_runs WHERE run_id = ?",
+        [runId],
+        "all",
+      ),
+    );
+    expect(JSON.parse(wire.rows[0].audit_execution_ids)).toEqual([
+      "primary",
+      "child",
+    ]);
   });
 
   it("records a response, approves its tool, updates the ledger and finalizes", async () => {
