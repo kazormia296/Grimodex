@@ -8,6 +8,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { useEditor } from "@tiptap/react";
+import type { Editor as TiptapEditor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { createEditorProjectionGuardExtension } from "@/features/editor/editorProjectionGuard";
@@ -182,17 +183,25 @@ import {
   unregisterDiscardHandler,
   unregisterRecoveryDraftProvider,
   dirtyGatedSaveHandler,
+  type PersistedPeerContext,
 } from "@/features/editor/editorSaveRegistry";
 import {
   useSceneContentStore,
   hasOtherLiveContentSubscriber,
   subscribeLiveContentRafCoalesced,
 } from "@/features/editor/sceneContentStore";
+import { applyPeerDocument, resetPeerUndo } from "./document/applyPeerDocument";
+import {
+  createSplitLineage,
+  isOlderMirror,
+  joinLiveMirror,
+  mayUnsavedApplyMirror,
+  peerSaveStep,
+} from "./document/splitLineage";
 import {
   createSenderVersionReader,
   isStaleLiveMirror,
 } from "@/features/editor/document/liveMirrorVersion";
-import { resetHistory } from "@/features/editor/document/historyReset";
 import { shouldAutoDraftTransition } from "@/features/editor/autoStatusTransition";
 import { shouldPromptSynopsis } from "@/features/editor/synopsisSuggestion";
 import { useSynopsisSuggestionStore } from "@/features/editor/synopsisSuggestionStore";
@@ -689,15 +698,21 @@ export function EditorPane({
   const inlineAiProjectionKeySeenRef = useRef("");
 
   const saveSceneIdRef = useRef(nodeId);
+  // 分割の相手の本文を含むかを判定する、本文の由来（document/splitLineage）。
+  const [splitLineage] = useState(() =>
+    createSplitLineage(editorInstanceIdRef.current),
+  );
   // 変換中に届いた peer の保存の通知（変換が終わったら処理し直す）。
   const deferredPeerPersistRef = useRef<{
     binding: Parameters<typeof mutationGate.advancePeerSave>[0];
-    persistedContent: object;
+    persistedContent: object | undefined;
+    context?: PersistedPeerContext;
   } | null>(null);
   const persistedBindingHandlerRef = useRef<
     | ((
         binding: Parameters<typeof mutationGate.advancePeerSave>[0],
         persistedContent?: object,
+        context?: PersistedPeerContext,
       ) => void)
     | null
   >(null);
@@ -833,9 +848,15 @@ export function EditorPane({
         throw new AlreadyNotifiedSaveError(INLINE_AI_SAVE_BLOCKED_MESSAGE);
       }
       setIsSaving(true);
+      // 本文（doc）と同じ同期区間で取る。保存の完了後の表は、後の打鍵を含む。
+      const savedLineage = splitLineage.current();
       let result: Awaited<ReturnType<typeof coreSave>>;
       try {
         result = await coreSave(snapshot, doc, context);
+        splitLineage.noteSaveResult(true);
+      } catch (error) {
+        splitLineage.noteSaveResult(false);
+        throw error;
       } finally {
         setIsSaving(false);
       }
@@ -859,6 +880,7 @@ export function EditorPane({
         // the new baseVersion on the coalesced follow-up save.
         committed = mutationGate.commitSave(snapshot, result.binding);
         if (committed) {
+          splitLineage.markSaved();
           setIsDirtyRef.current(false);
           useEditorSessionStore
             .getState()
@@ -878,6 +900,12 @@ export function EditorPane({
           editorInstanceIdRef.current,
           result.binding,
           committed ? doc.toJSON() : undefined,
+          savedLineage && {
+            baseVersion: snapshot.binding.loadedVersion,
+            lineage: savedLineage,
+            savedDoc: doc,
+            foreshadowRows: persistedForeshadows,
+          },
         );
       } finally {
         markEnd("editor.save.durableComplete");
@@ -916,7 +944,14 @@ export function EditorPane({
       }
       return { persisted: true, committed };
     },
-    [coreSave, mutationGate, runForeshadowRefresh, setIsDirtyRef, setIsSaving],
+    [
+      coreSave,
+      mutationGate,
+      runForeshadowRefresh,
+      setIsDirtyRef,
+      setIsSaving,
+      splitLineage,
+    ],
   );
   const saveFn = useCallback(
     async (context?: AutoSaveSaveOptions) => {
@@ -1055,18 +1090,43 @@ export function EditorPane({
           }, 0);
         })
       : undefined;
+    // 相手の保存した本文を持った後：伏線の版を取り込み、失敗した保存は予約し直す。
+    // 版の取込みは本文の編集ではない。保存済みの受け手を未保存にすると、写しがまだ
+    // 届いていない古い本文を発行・保存する道になるので、外からの反映として当てる。
+    const adoptPeerForeshadows = (
+      currentEditor: TiptapEditor,
+      context: PersistedPeerContext | undefined,
+    ) => {
+      deferForeshadowRefresh(currentEditor, context?.foreshadowRows ?? []);
+      const finishExternalUpdate = beginApplyingExternalUpdate();
+      try {
+        applyPendingForeshadowRefresh(currentEditor, runForeshadowRefresh);
+      } finally {
+        finishExternalUpdate();
+      }
+      if (splitLineage.takeSaveFailed() && isDirtyRef.current) schedule();
+    };
     const persistedBindingHandler = (
       binding: Parameters<typeof mutationGate.advancePeerSave>[0],
       persistedContent?: object,
+      context?: PersistedPeerContext,
     ) => {
       if (!inputProjectionReadyRef.current) return;
       const currentBinding = mutationGate.captureSave()?.binding;
       const currentEditor = editorRef.current;
       const ai = useInlineAiStore.getState();
+      const unsaved = isDirtyRef.current;
+      const step = peerSaveStep({
+        mine: splitLineage.current(),
+        saved: context?.lineage,
+        baseVersion: context?.baseVersion,
+        ownVersion: currentBinding?.loadedVersion,
+        unsaved,
+      });
       const disposition = peerPersistedBindingDisposition({
         currentVersion: currentBinding?.loadedVersion,
         incomingVersion: binding.loadedVersion,
-        dirty: isDirtyRef.current,
+        dirty: step === "ignore",
         ownsInlineAiDiff:
           sceneDocumentKey !== null &&
           currentEditor !== null &&
@@ -1084,12 +1144,32 @@ export function EditorPane({
         };
         return;
       }
-      if (persistedContent && currentEditor && !currentEditor.isDestroyed) {
+      // 本文の無い通知で版を進めるのは、保存した本文を持つ（advance）か当てる（adopt）
+      // 時だけ。古い本文のまま版だけ進めると、次の保存が相手の保存済みの文を消す。
+      // 付記の無い通知（読込み時の埋め戻し、改名など）は今までどおり版を進める。
+      if (
+        step === "clean" &&
+        !persistedContent &&
+        context &&
+        splitLineage.current()
+      ) {
+        return;
+      }
+      const content =
+        step === "advance"
+          ? undefined
+          : step === "adopt"
+            ? context!.savedDoc.toJSON()
+            : persistedContent;
+      if (content && currentEditor && !currentEditor.isDestroyed) {
         try {
-          const persistedDoc =
-            currentEditor.schema.nodeFromJSON(persistedContent);
+          const persistedDoc = currentEditor.schema.nodeFromJSON(content);
           if (currentEditor.state.doc.eq(persistedDoc)) {
-            mutationGate.advancePeerSave(binding);
+            if (!mutationGate.advancePeerSave(binding)) return;
+            if (context && splitLineage.adopt(context.lineage)) {
+              resetPeerUndo(currentEditor);
+            }
+            adoptPeerForeshadows(currentEditor, context);
             return;
           }
         } catch {
@@ -1100,7 +1180,11 @@ export function EditorPane({
         // 終わった後（compositionend／blur）に同じ通知を処理し直す。版は進めない
         // （古い本文のまま版だけ進めて、後の保存が peer の編集を上書きするのを防ぐ）。
         if (isEditorComposing(currentEditor)) {
-          deferredPeerPersistRef.current = { binding, persistedContent };
+          deferredPeerPersistRef.current = {
+            binding,
+            persistedContent,
+            context,
+          };
           return;
         }
         const finishExternalUpdate = beginApplyingExternalUpdate();
@@ -1108,16 +1192,11 @@ export function EditorPane({
           mutationGate.runProgrammatic(() => {
             runProgrammaticProjectionUpdate(() => {
               // 届くのは同じ文書を開いた別の editor の本文なので、記録を空にする。
-              currentEditor
-                .chain()
-                .command(({ tr }) => resetHistory(tr))
-                .setContent(persistedContent, {
-                  emitUpdate: false,
-                  ...((binding.kind === "tree" || binding.kind === "codex") && {
-                    errorOnInvalidContent: true,
-                  }),
-                })
-                .run();
+              applyPeerDocument(currentEditor, content, {
+                strict: binding.kind === "tree" || binding.kind === "codex",
+                resetUndo: true,
+                asSent: true,
+              });
             });
           });
           // doc が peer の最新の本文で置き換わったので、古い pending で
@@ -1134,7 +1213,19 @@ export function EditorPane({
           finishExternalUpdate();
         }
       }
-      mutationGate.advancePeerSave(binding);
+      if (!mutationGate.advancePeerSave(binding)) return;
+      // 保存済みの受け手に残った予約に書くものは無い。残すと、両方を直接保存した後の
+      // linear などで、外れる時の flush が「古い下書き」の失敗になる。
+      if (context && !unsaved) cancel();
+      if (!currentEditor || currentEditor.isDestroyed) return;
+      // 本文を当てた時だけ、回数表を当てた本文のものにする。
+      if (content) splitLineage.adopt(context?.lineage);
+      // 未保存の印と保存の予約は残す。保存中なら、その保存で「保存済み」にしない。
+      if (step === "adopt" && unsaved) {
+        setIsDirtyRef.current(true);
+        schedule();
+      }
+      adoptPeerForeshadows(currentEditor, context);
     };
     registerPersistedBindingHandler(
       activeLoadedDocumentKey,
@@ -1179,6 +1270,10 @@ export function EditorPane({
     sceneDocumentKey,
     flush,
     schedule,
+    runForeshadowRefresh,
+    setIsDirtyRef,
+    splitLineage,
+    cancel,
   ]);
 
   // Sync isDirty to the tab store for unsaved-changes detection
@@ -1433,6 +1528,11 @@ export function EditorPane({
         schedule();
         markEnd("editor.onUpdate.schedule");
         markStart("editor.onUpdate.setDirty");
+        // 伏線の印の版の取込みは本文の変更に数えない。画面ごとに起きるので、
+        // 数えると同じ本文の 2 画面が互いを含まなくなる。
+        if (!transaction.getMeta("foreshadowVersionRefresh")) {
+          splitLineage.edited();
+        }
         setIsDirtyRef.current(true);
         const dirtyDocumentKey = loadedDocumentKeyRef.current;
         if (dirtyDocumentKey) {
@@ -1490,7 +1590,7 @@ export function EditorPane({
                 documentKey,
                 e.getJSON(),
                 editorInstanceIdRef.current,
-                createSenderVersionReader(mutationGate),
+                createSenderVersionReader(mutationGate, splitLineage.current()),
               );
             markEnd("editor.setLiveContent");
           }
@@ -2266,8 +2366,10 @@ export function EditorPane({
         "The editor document changed while resolving the conflict",
       );
     }
+    // 残した本文は外部の版に含まれないので、自分の変更として数える。
+    splitLineage.edited();
     schedule();
-  }, [mutationGate, schedule]);
+  }, [mutationGate, schedule, splitLineage]);
 
   const handleReloadExternalEdit = useCallback(() => {
     cancel();
@@ -2286,6 +2388,7 @@ export function EditorPane({
         persistedBindingHandlerRef.current?.(
           deferred.binding,
           deferred.persistedContent,
+          deferred.context,
         );
       }
     });
@@ -2391,7 +2494,7 @@ export function EditorPane({
     if (!editor || !activeLoadedDocumentKey) return;
     const subscribedProjectionKey = inputProjectionKeyRef.current;
     const subscribedDocumentKey = encodeDocumentKey(activeLoadedDocumentKey);
-    return subscribeLiveContentRafCoalesced(
+    const unsubscribe = subscribeLiveContentRafCoalesced(
       activeLoadedDocumentKey,
       editorInstanceIdRef.current,
       (next, senderVersion, droppedPaneMirror) => {
@@ -2407,9 +2510,29 @@ export function EditorPane({
         // Full-document peer sync is only a mirror update. Never replace a
         // local dirty draft or advance its OCC baseline from a queued peer
         // snapshot; the local writer must resolve the conflict explicitly.
-        if (isDirtyRef.current) return;
-        // 版の古い送り手の全文は、保存済みの本文を消すので当てない。
-        if (isStaleLiveMirror(senderVersion, mutationGate)) return;
+        // 例外：本文を自分で変えていない（未配置ビートだけの）未保存の側。
+        const unsaved = isDirtyRef.current;
+        const origin = {
+          mine: splitLineage.current(),
+          sent: senderVersion?.lineage,
+          senderVersion: senderVersion?.(),
+          ownVersion: mutationGate.captureSave()?.binding.loadedVersion,
+        };
+        if (
+          unsaved &&
+          (splitLineage.bodyEdited() ||
+            isEditorComposing(editor) ||
+            !mayUnsavedApplyMirror(origin))
+        ) {
+          return;
+        }
+        // 版の古い送り手や遅れて届いた古い写しは、保存済みの本文を消すので当てない。
+        if (
+          isStaleLiveMirror(senderVersion, mutationGate) ||
+          isOlderMirror(origin)
+        ) {
+          return;
+        }
         const ai = useInlineAiStore.getState();
         if (
           sceneDocumentKey &&
@@ -2418,9 +2541,15 @@ export function EditorPane({
         ) {
           return;
         }
-        // 本文が同じ写しは当てない（記録と caret を保つ）。
+        // 本文が同じ写しは当てない（caret を保つ）。本文は相手と同じなので、由来は
+        // 相手の画面のものを引き継ぐ。相手が打っていた分があれば記録は空にする。
         try {
-          if (editor.state.doc.eq(editor.schema.nodeFromJSON(next))) return;
+          if (editor.state.doc.eq(editor.schema.nodeFromJSON(next))) {
+            if (senderVersion && splitLineage.adopt(senderVersion.lineage)) {
+              resetPeerUndo(editor);
+            }
+            return;
+          }
         } catch {
           // setContent 側の既存の変換に任せる。
         }
@@ -2429,26 +2558,56 @@ export function EditorPane({
           mutationGate.runProgrammatic(() => {
             markStart("editor.externalSync.setContent");
             runProgrammaticProjectionUpdate(() => {
-              const chain = editor
-                .chain()
-                .setContent(
-                  next as Parameters<typeof editor.commands.setContent>[0],
-                  { emitUpdate: false },
-                );
               // 版の読み手を渡すのは分割の相手の EditorPane だけ。AI の反映、改名、
               // 小さい編集欄の写しは、今まで通り記録に積む。
-              if (senderVersion || droppedPaneMirror) {
-                chain.command(({ tr }) => resetHistory(tr));
-              }
-              chain.run();
+              applyPeerDocument(editor, next, {
+                resetUndo: !!senderVersion || !!droppedPaneMirror,
+                asSent: !!senderVersion,
+              });
             });
             markEnd("editor.externalSync.setContent");
           });
         } finally {
           finishExternalUpdate();
         }
+        splitLineage.adopt(senderVersion?.lineage);
+        // 未保存の印と保存の予約は残す。保存中なら、その保存で「保存済み」にしない。
+        if (unsaved) {
+          setIsDirtyRef.current(true);
+          schedule();
+        }
       },
     );
+    // 後から開いた側は DB の本文を読むので、未保存の側に今の本文を写し直してもらう。
+    const leave = joinLiveMirror(activeLoadedDocumentKey, () => {
+      const lineage = splitLineage.current();
+      if (!lineage || !isDirtyRef.current || !inputProjectionReadyRef.current) {
+        return;
+      }
+      // 未採用の AI の文は発行しない（onUpdate と同じ条件）。
+      const ai = useInlineAiStore.getState();
+      if (
+        isInlineAiSaveBlocked({
+          inlineAiStatus: ai.status,
+          activeEditor: ai.activeEditor,
+          editor,
+        })
+      ) {
+        return;
+      }
+      useSceneContentStore
+        .getState()
+        .setLiveContent(
+          activeLoadedDocumentKey,
+          editor.getJSON(),
+          editorInstanceIdRef.current,
+          createSenderVersionReader(mutationGate, lineage),
+        );
+    });
+    return () => {
+      leave();
+      unsubscribe();
+    };
   }, [
     activeLoadedDocumentKey,
     beginApplyingExternalUpdate,
@@ -2457,6 +2616,9 @@ export function EditorPane({
     mutationGate,
     runProgrammaticProjectionUpdate,
     sceneDocumentKey,
+    schedule,
+    setIsDirtyRef,
+    splitLineage,
   ]);
 
   // Subscribe to unplaced beats changes → mark dirty and schedule save,
@@ -2602,6 +2764,7 @@ export function EditorPane({
         // old binding remains valid only until the pre-switch flush completes.
         loadStarted = true;
         mutationGate.beginLoad();
+        splitLineage.reset();
         // 再ロードする doc は DB の現在の version を持つ。古い pending の
         // baseVersion で巻き戻さない。変換中に届いた peer の通知も無効。
         if (editorRef.current)
@@ -2728,6 +2891,7 @@ export function EditorPane({
             loadedBinding.kind === "codex" ? loadedBinding.phaseId : null,
           );
           mutationGate.commitLoad(loadedBinding);
+          splitLineage.load(loadedBinding.kind);
           const committedProjectId = loaded.projectId ?? loadProjectId;
           loadedTimelapseDescriptorRef.current =
             createLoadedTimelapseDescriptor(committedProjectId, loadedBinding);
@@ -3026,6 +3190,7 @@ export function EditorPane({
     runProgrammaticProjectionUpdate,
     setIsDirtyRef,
     setLoadedPhaseId,
+    splitLineage,
   ]);
 
   const isNote = !isEntryMode && activeNode?.nodeType === "note";

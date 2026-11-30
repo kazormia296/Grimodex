@@ -9,7 +9,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, waitFor } from "@testing-library/react";
 import { userEvent } from "vitest/browser";
-import type { Editor as TiptapEditor } from "@tiptap/core";
+import {
+  Editor,
+  type Editor as TiptapEditor,
+  type JSONContent,
+} from "@tiptap/core";
 
 const SCENE_ID = "scene-split";
 const PROJECT_ID = "project-1";
@@ -20,6 +24,9 @@ const h = vi.hoisted(() => ({
   saves: [] as { baseVersion: number | undefined; ok: boolean }[],
   requests: 0,
   hold: null as Promise<void> | null,
+  /** 止めた保存を流す。afterEach が呼ぶ。 */
+  releases: [] as (() => void)[],
+  autoSaveDelay: 300,
   /** 保存の確定（autosave の後続）と、右への写しの適用を起きた順に積む。 */
   log: [] as string[],
 }));
@@ -84,16 +91,23 @@ vi.mock(
       ...actual,
       useEditorSettings: () => ({
         ...actual.useEditorSettings(),
-        autoSaveDelay: 300,
+        autoSaveDelay: h.autoSaveDelay,
       }),
     };
   },
 );
 
 import { EditorPane } from "./EditorPane";
+import { announcePersistedBinding } from "./editorSaveRegistry";
+import { createEditorInstanceId } from "./document/documentKey";
+import type { Lineage } from "./document/splitLineage";
+import { getEditorExtensions } from "./extensions";
+import { BEAT_STREAM_META } from "./GeneratedProseBlockNode";
+import { areSplitInlineAiDocumentsEqual } from "./inlineAi/prepareSplitInlineAi";
 import { useTreeStore, type TreeNodeData } from "../tree/treeStore";
 import { useProjectStore } from "../project/projectStore";
 import { useEditorSessionStore } from "./editorSessionStore";
+import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
 import { useSceneContentStore } from "./sceneContentStore";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -122,6 +136,12 @@ const SCENE: TreeNodeData = {
   createdAt: "2026-07-28T00:00:00.000Z",
   updatedAt: "2026-07-28T00:00:00.000Z",
 };
+
+const DOCUMENT_KEY = {
+  kind: "tree",
+  id: SCENE_ID,
+  storage: "database",
+} as const;
 
 const nextFrame = () =>
   new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -185,6 +205,7 @@ function holdSaves() {
   let release!: () => void;
   h.hold = new Promise<void>((resolve) => {
     release = resolve;
+    h.releases.push(resolve);
   });
   return () => {
     h.hold = null;
@@ -205,7 +226,7 @@ function holdFrames() {
   };
 }
 
-async function openSplit() {
+async function openSplit(startText = "start") {
   const view = render(
     <>
       {([0, 1] as const).map((group) => (
@@ -225,7 +246,7 @@ async function openSplit() {
     const editor = (h.editors as TiptapEditor[]).find(
       (e) => !e.isDestroyed && pane.contains(e.view.dom),
     );
-    if (!editor?.isEditable || editor.state.doc.textContent !== "start") {
+    if (!editor?.isEditable || editor.state.doc.textContent !== startText) {
       throw new Error(`pane ${group} is not loaded`);
     }
     return editor;
@@ -254,6 +275,7 @@ beforeEach(() => {
   h.log.length = 0;
   h.requests = 0;
   h.hold = null;
+  h.autoSaveDelay = 300;
   h.row = {
     content: JSON.stringify({
       type: "doc",
@@ -280,7 +302,10 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  // 試験が途中で落ちても、止めた rAF と保存を次へ持ち越さない。
   vi.restoreAllMocks();
+  h.hold = null;
+  for (const release of h.releases.splice(0)) release();
   discardAllAutoSaves();
   cleanup();
   await nextFrame();
@@ -325,28 +350,327 @@ describe("分割表示の同じ場面の live mirror（実 Chromium）", () => {
   }, 40_000);
 
   it("衝突の後に古い側が打っても、保存済みの文は画面からも DB からも消えない", async () => {
+    // 左の予約が先に走る順を固定する（打鍵の間に保存が始まらない長さ）。
+    h.autoSaveDelay = 1500;
     const { left, right } = await openSplit();
-    const releaseSave = holdSaves();
     await type(left, "AA");
-    await waitFor(() => expect(h.requests).toBe(1), { timeout: 8_000 });
-    await type(right, "BB");
-    releaseSave();
-    await waitSaves(2);
-    expect(h.saves.map((save) => save.ok)).toEqual([true, false]);
+    // 写し（rAF）を待たずに左右の両方へ打つ。これは自動で混ぜない食い違い。
+    left.commands.insertContentAt(left.state.doc.content.size - 1, "XX");
+    right.commands.insertContentAt(right.state.doc.content.size - 1, "BB");
+    await waitFor(() => expect(dbText()).toBe("startAAXX"), { timeout: 8_000 });
+    await waitFor(() => expect(h.saves.some((save) => !save.ok)).toBe(true), {
+      timeout: 8_000,
+    });
+    await frames();
 
     await type(right, "CC");
-    expect(left.state.doc.textContent).toBe("startAA");
+    expect(left.state.doc.textContent).toBe("startAAXX");
 
     await type(left, "DD");
-    await waitFor(() => expect(dbText()).toBe("startAADD"), { timeout: 8_000 });
+    await waitFor(() => expect(dbText()).toBe("startAAXXDD"), {
+      timeout: 8_000,
+    });
     await frames();
     await type(right, "EE");
-    expect(left.state.doc.textContent).toBe("startAADD");
+    expect(left.state.doc.textContent).toBe("startAAXXDD");
 
     await type(left, "FF");
-    await waitFor(() => expect(dbText()).toBe("startAADDFF"), {
+    await waitFor(() => expect(dbText()).toBe("startAAXXDDFF"), {
       timeout: 8_000,
     });
     expect(right.state.doc.textContent).toBe("startAABBCCEE");
+  }, 40_000);
+});
+
+/** 製品の拡張一式の node と mark を一通り含む doc。末尾の段落は "start"。 */
+const text = (value: string, ...marks: NonNullable<JSONContent["marks"]>) => ({
+  type: "text",
+  text: value,
+  ...(marks.length ? { marks } : {}),
+});
+const paragraph = (...content: object[]) => ({ type: "paragraph", content });
+const RICH_DOC: JSONContent = {
+  type: "doc",
+  content: [
+    { type: "heading", attrs: { level: 2 }, content: [text("見出し")] },
+    paragraph(
+      text("印", {
+        type: "foreshadowSetup",
+        attrs: { setupId: "s1", foreshadowId: "f1", baseVersion: 1 },
+      }),
+      text("傍点", { type: "emphasisDots" }),
+      text("12", { type: "tcy" }),
+      text("AI の文", { type: "authorship", attrs: { source: "ai" } }),
+      text("太字", { type: "bold" }),
+      { type: "ruby", attrs: { base: "漢字", annotation: "かんじ" } },
+      { type: "hardBreak" },
+      text("改行の後"),
+    ),
+    { type: "sceneBreak" },
+    {
+      type: "sceneBeat",
+      attrs: { id: "beat-1", beatType: "free", pov: null, collapsed: false },
+      content: [text("構成の意図")],
+    },
+    {
+      type: "generatedProseBlock",
+      attrs: { beatId: "beat-1", modified: false },
+      content: [paragraph(text("生成された文"))],
+    },
+    {
+      type: "bulletList",
+      content: [{ type: "listItem", content: [paragraph(text("項目"))] }],
+    },
+    { type: "blockquote", content: [paragraph(text("引用"))] },
+    paragraph(text("start")),
+  ],
+};
+
+const savedDoc = (receiver: TiptapEditor) =>
+  receiver.schema.nodeFromJSON(JSON.parse(h.row.content));
+
+/** 受け手の本文と保存した本文の一致（伏線の baseVersion を除く）。 */
+const expectSameAsSaved = (receiver: TiptapEditor) => {
+  const saved = savedDoc(receiver);
+  expect(receiver.state.doc.toJSON()).toEqual(saved.toJSON());
+  expect(areSplitInlineAiDocumentsEqual(receiver.state.doc, saved)).toBe(true);
+};
+
+const richStartText = () => {
+  const { content } = JSON.parse(h.row.content) as { content: unknown[] };
+  expect(content).toHaveLength(RICH_DOC.content!.length);
+  const probe = new Editor({
+    extensions: getEditorExtensions(),
+    content: RICH_DOC,
+  });
+  const value = probe.state.doc.textContent;
+  probe.destroy();
+  return value;
+};
+
+describe("分割表示の同じ場面：左で打って右で打つ（製品の拡張一式）", () => {
+  beforeEach(() => {
+    h.row = { content: JSON.stringify(RICH_DOC), version: 0 };
+    // 読込み時の配置ビートの preview の埋め戻しは、この試験の対象ではない。
+    useTreeStore.setState({
+      nodePreviews: { [SCENE_ID]: { placed: "[]", unplaced: null } },
+    });
+  });
+
+  it("打鍵が写しより後の順：写しは保存した本文と一致し、両方の文が保存される", async () => {
+    const { left, right } = await openSplit(richStartText());
+    const releaseSave = holdSaves();
+    // 改行、青空文庫のルビ、括弧の補完を通る打鍵。
+    await type(left, "AA{Enter}｜青空《あおぞら》「");
+    // 本文の中ほどの生成された文にも打つ（受け手の appendTransaction を通る）。
+    let inside = -1;
+    left.state.doc.descendants((node, pos) => {
+      if (node.isText && node.text === "生成された文") inside = pos;
+    });
+    left.commands.insertContentAt(inside, "手直し");
+    await frames();
+    expect(right.state.doc.toJSON()).toEqual(left.state.doc.toJSON());
+    await waitFor(() => expect(h.requests).toBe(1), { timeout: 8_000 });
+    await type(right, "BB");
+    releaseSave();
+
+    await waitFor(() => expect(h.row.content).toContain("BB"), {
+      timeout: 8_000,
+    });
+    await frames();
+    await waitFor(() => {
+      expectSameAsSaved(left);
+      expectSameAsSaved(right);
+    });
+    expect(h.saves.every((save) => save.ok)).toBe(true);
+  }, 40_000);
+
+  it("打鍵が写しより先の順：食い違いは混ぜず、どちらの文も消えない", async () => {
+    const start = richStartText();
+    const { left, right } = await openSplit(start);
+    const releaseFrames = holdFrames();
+    left.commands.insertContentAt(left.state.doc.content.size - 1, "AA");
+    right.commands.insertContentAt(right.state.doc.content.size - 1, "BB");
+    releaseFrames();
+    await waitFor(() => expect(h.saves.some((save) => !save.ok)).toBe(true), {
+      timeout: 8_000,
+    });
+    await frames();
+
+    expect(h.saves[0]!.ok).toBe(true);
+    expect(h.row.content).toContain("AA");
+    expect(h.row.content).not.toContain("BB");
+    expect(left.state.doc.textContent).toBe(`${start}AA`);
+    expect(right.state.doc.textContent).toBe(`${start}BB`);
+    expect(h.saves.slice(1).map((save) => [save.baseVersion, save.ok])).toEqual(
+      h.saves.slice(1).map(() => [0, false]),
+    );
+  }, 40_000);
+});
+
+/** AI の流し込みと同じ形（BEAT_STREAM_META）で、生成された文の中に足す。 */
+function streamIntoGeneratedBlock(editor: TiptapEditor, value: string) {
+  let at = -1;
+  editor.state.doc.descendants((node, pos) => {
+    if (node.isText && node.text?.startsWith("生成された文")) {
+      at = pos + node.nodeSize;
+    }
+  });
+  expect(at).toBeGreaterThan(0);
+  const tr = editor.state.tr.insertText(value, at);
+  tr.setMeta(BEAT_STREAM_META, true);
+  editor.view.dispatch(tr);
+}
+
+const modifiedFlags = (editor: TiptapEditor) => {
+  const flags: boolean[] = [];
+  editor.state.doc.descendants((node) => {
+    if (node.type.name === "generatedProseBlock") {
+      flags.push(!!node.attrs.modified);
+    }
+  });
+  return flags;
+};
+
+describe("分割表示の同じ場面：写しの適用と undo（製品の拡張一式）", () => {
+  beforeEach(() => {
+    h.autoSaveDelay = 60_000;
+    h.row = { content: JSON.stringify(RICH_DOC), version: 0 };
+    useTreeStore.setState({
+      nodePreviews: { [SCENE_ID]: { placed: "[]", unplaced: null } },
+    });
+  });
+
+  it("保存済みの受け手は、AI の流し込みを受けても modified を立てない", async () => {
+    const { left, right } = await openSplit(richStartText());
+    streamIntoGeneratedBlock(left, "追記");
+    await frames();
+
+    expect(modifiedFlags(left)).toEqual([false]);
+    expect(modifiedFlags(right)).toEqual([false]);
+    expect(right.state.doc.toJSON()).toEqual(left.state.doc.toJSON());
+  }, 40_000);
+
+  it("AI の文の中へ受けた写しは、帰属の印を落とさない", async () => {
+    const { left, right } = await openSplit(richStartText());
+    let at = -1;
+    left.state.doc.descendants((node, pos) => {
+      if (node.isText && node.text === "AI の文") at = pos + 2;
+    });
+    // 相手の画面で、AI の帰属を持つ文字を AI の文の中に足す（貼り付けや採用と同じ形）。
+    const mark = left.schema.marks.authorship!.create({ source: "ai" });
+    const tr = left.state.tr.insert(at, left.schema.text("追加", [mark]));
+    tr.setMeta("programmaticInsert", true);
+    left.view.dispatch(tr);
+    await frames();
+
+    expect(right.state.doc.toJSON()).toEqual(left.state.doc.toJSON());
+  }, 40_000);
+
+  it("写しを受けてすぐ打っても、undo 1 回は打った文だけを戻し、相手の文は残る", async () => {
+    const start = richStartText();
+    const { left, right } = await openSplit(start);
+    left.commands.insertContentAt(left.state.doc.content.size - 1, "AA");
+    await frames();
+    expect(right.state.doc.textContent).toBe(`${start}AA`);
+    right.commands.insertContentAt(right.state.doc.content.size - 1, "BB");
+    expect(right.state.doc.textContent).toBe(`${start}AABB`);
+    right.commands.undo();
+
+    expect(right.state.doc.textContent).toBe(`${start}AA`);
+    expect(right.state.doc.toJSON()).toEqual(left.state.doc.toJSON());
+  }, 40_000);
+});
+
+describe("分割表示の同じ場面：相手の本文を当てる追いつきは、変換中は待つ", () => {
+  it("ビートだけで未保存の画面にも、変換中は写しを当てない", async () => {
+    h.autoSaveDelay = 60_000;
+    const { left } = await openSplit();
+    // 本文は変えずに、未配置ビートの変更だけで未保存にする。
+    useUnplacedBeatsStore.getState().addBeat(SCENE_ID, {
+      id: "beat-unplaced",
+      beatType: "free",
+      pov: null,
+      collapsed: false,
+      content: [{ type: "text", text: "beat" }],
+    });
+    await frames();
+    const send = async () => {
+      useSceneContentStore.getState().setLiveContent(
+        DOCUMENT_KEY,
+        { type: "doc", content: [paragraph(text("sent"))] },
+        "other-sender",
+        Object.assign(() => 0, { lineage: { other: 1 } }),
+      );
+      await frames();
+    };
+    left.view.dom.dispatchEvent(
+      new CompositionEvent("compositionstart", { data: "" }),
+    );
+    expect(left.view.composing).toBe(true);
+    await send();
+    expect(left.state.doc.textContent).toBe("start");
+
+    left.view.dom.dispatchEvent(
+      new CompositionEvent("compositionend", { data: "" }),
+    );
+    await waitFor(() => expect(left.view.composing).toBe(false));
+    await send();
+    expect(left.state.doc.textContent).toBe("sent");
+  }, 40_000);
+
+  it("変換中は本文も版も変えず、変換が終わった後に当てて版を進める", async () => {
+    h.autoSaveDelay = 1500;
+    const { left } = await openSplit();
+    left.commands.focus("end");
+    await nextFrame();
+    // 左を未保存にする。相手の保存した本文は、左のこの打鍵を含む。
+    let mine: Lineage | undefined;
+    const unsubscribe = useSceneContentStore
+      .getState()
+      .subscribe(DOCUMENT_KEY, (_content, _source, reader) => {
+        mine = reader?.lineage ?? mine;
+      });
+    left.commands.insertContentAt(left.state.doc.content.size - 1, "AA");
+    await frames();
+    unsubscribe();
+    expect(mine).toBeDefined();
+    const persisted = {
+      type: "doc",
+      content: [paragraph(text("startAAZZ"))],
+    };
+    left.view.dom.dispatchEvent(
+      new CompositionEvent("compositionstart", { data: "" }),
+    );
+    expect(left.view.composing).toBe(true);
+    h.row = { content: JSON.stringify(persisted), version: 5 };
+    announcePersistedBinding(
+      DOCUMENT_KEY,
+      createEditorInstanceId("other"),
+      {
+        kind: "tree",
+        id: SCENE_ID,
+        nodeType: "scene",
+        storage: "database",
+        loadedVersion: 5,
+      },
+      undefined,
+      {
+        baseVersion: 0,
+        lineage: { ...mine, other: 1 },
+        savedDoc: left.schema.nodeFromJSON(persisted),
+      },
+    );
+    await frames();
+    expect(left.state.doc.textContent).toBe("startAA");
+
+    left.view.dom.dispatchEvent(
+      new CompositionEvent("compositionend", { data: "" }),
+    );
+    await waitFor(() => expect(left.state.doc.textContent).toBe("startAAZZ"));
+    await waitFor(() => expect(h.saves.length).toBeGreaterThan(0), {
+      timeout: 8_000,
+    });
+    expect(h.saves[0]).toEqual({ baseVersion: 5, ok: true });
   }, 40_000);
 });

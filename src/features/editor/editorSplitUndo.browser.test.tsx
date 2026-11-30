@@ -399,7 +399,7 @@ describe("分割表示の反対側の本文を受けた画面の元に戻す（�
     expect(h.saves).toHaveLength(saves);
   }, 40_000);
 
-  it("AI の流し込みを受けて plugin が step を追記しても、受け手の記録は空のまま", async () => {
+  it("AI の流し込みを受けた画面は「手で直した」の印を立てず、記録は空のまま", async () => {
     const doc = {
       type: "doc",
       content: [
@@ -440,10 +440,6 @@ describe("分割表示の反対側の本文を受けた画面の元に戻す（�
       });
       return out;
     };
-    let appendedSteps = 0;
-    right.on("transaction", ({ appendedTransactions }) => {
-      for (const tr of appendedTransactions) appendedSteps += tr.steps.length;
-    });
     const expectEmptyHistory = () => {
       expect(undoDepth(right.state)).toBe(0);
       expect(redoDepth(right.state)).toBe(0);
@@ -470,11 +466,10 @@ describe("分割表示の反対側の本文を受けた画面の元に戻す（�
       await frames();
     }
 
-    // 写しを受けた直後。受け手の plugin が step を追記している（modified を立てる）。
+    // 写しを受けた直後。受け手は送り手の本文のまま持つ。
     expect(text(right)).toBe("startbeatAIPROSEend");
     expect(modified(left)).toEqual([false]);
-    expect(modified(right)).toEqual([true]);
-    expect(appendedSteps).toBeGreaterThan(0);
+    expect(modified(right)).toEqual([false]);
     // 帰属の印は送り手と同じ。
     expect(marks(left)).toEqual(["AIPROSE:ai"]);
     expect(marks(right)).toEqual(["AIPROSE:ai"]);

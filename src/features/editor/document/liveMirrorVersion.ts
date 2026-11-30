@@ -7,9 +7,15 @@
  */
 import { documentKeyFromBinding, encodeDocumentKey } from "./documentKey";
 import type { EditorMutationGate } from "./mutationGate";
+import type { Lineage } from "./splitLineage";
 
-/** 呼んだ時点の、送り手の基準の版。 */
-export type LiveMirrorVersionReader = () => number | undefined;
+/**
+ * 呼んだ時点の、送り手の基準の版。`lineage` は逆に発行した時点の本文の回数表で、
+ * 本文と組で運ぶ（splitLineage）。
+ */
+export type LiveMirrorVersionReader = (() => number | undefined) & {
+  readonly lineage?: Lineage;
+};
 
 type BindingSource = Pick<EditorMutationGate, "captureSave">;
 
@@ -28,14 +34,16 @@ function loadedKey(gate: BindingSource) {
  */
 export function createSenderVersionReader(
   sender: BindingSource,
+  lineage?: Lineage,
 ): LiveMirrorVersionReader {
   const published = loadedKey(sender);
-  return () => {
+  const read = () => {
     const current = loadedKey(sender);
     return current && current.key === published?.key
       ? current.version
       : published?.version;
   };
+  return Object.assign(read, { lineage });
 }
 
 /** 送り手の版が受け手の版より古い写しは当てない。版を持たない送り手の写しは当てる。 */

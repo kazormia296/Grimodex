@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 // prosemirror-history の内部の meta に依存するので、その形が変わるとここが落ちる。
-import { Editor } from "@tiptap/core";
+import { Editor, Extension } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import {
   closeHistory,
@@ -8,7 +8,7 @@ import {
   redoDepth,
   undoDepth,
 } from "@tiptap/pm/history";
-import type { Transaction } from "@tiptap/pm/state";
+import { Plugin, type Transaction } from "@tiptap/pm/state";
 import { afterEach, describe, expect, it } from "vitest";
 import { HISTORY_RESET_META, resetHistory } from "./historyReset";
 
@@ -72,5 +72,39 @@ describe("resetHistory", () => {
     expect(redoDepth(editor.state)).toBe(0);
     expect(editor.commands.undo()).toBe(false);
     expect(text()).toBe("peer");
+  });
+
+  it("差し替えに plugin が step を追記しても、記録は空のまま", () => {
+    const appending = Extension.create({
+      name: "appendingForTest",
+      addProseMirrorPlugins: () => [
+        new Plugin({
+          appendTransaction: (transactions, _old, state) =>
+            transactions.some((tr) => tr.docChanged) &&
+            !state.doc.textContent.endsWith("!")
+              ? state.tr.insertText("!", state.doc.content.size - 1)
+              : null,
+        }),
+      ],
+    });
+    editor = new Editor({
+      extensions: [StarterKit, appending],
+      content: "<p>a</p>",
+    });
+    type("b");
+    expect(undoDepth(editor.state)).toBe(1);
+
+    editor
+      .chain()
+      .setContent("<p>peer</p>", { emitUpdate: false })
+      .command(({ tr }) => resetHistory(tr))
+      .run();
+
+    expect(text()).toBe("peer!");
+    expect(undoDepth(editor.state)).toBe(0);
+    expect(redoDepth(editor.state)).toBe(0);
+    expect(editor.commands.undo()).toBe(false);
+    expect(editor.commands.redo()).toBe(false);
+    expect(text()).toBe("peer!");
   });
 });
