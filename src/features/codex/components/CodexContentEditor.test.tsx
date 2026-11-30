@@ -38,9 +38,20 @@ vi.mock("@tiptap/react", () => ({
   useEditor: (config: EditorConfigMock & { content?: unknown }) => {
     contentEditorMocks.capturedContent(config.content);
     contentEditorMocks.latestEditorConfig.current = config;
+    // 写しと preview は chain().setMeta().setContent().run() で当てる。
+    const chain = {
+      setMeta: () => chain,
+      setContent: (...args: unknown[]) => {
+        contentEditorMocks.setContent(...args);
+        return chain;
+      },
+      run: () => true,
+    };
     return {
       getHTML: () => "",
-      commands: { setContent: contentEditorMocks.setContent },
+      chain: () => chain,
+      // 写しを受けた後に元に戻すの記録を空にする。
+      commands: { command: () => true },
       setEditable: vi.fn(),
       destroy: vi.fn(),
     };
@@ -53,14 +64,6 @@ vi.mock("@/features/timelapse/recorder", () => ({
   breakTimelapseDocumentCapture: vi.fn(),
   isTimelapseReplacementFenceActiveForDocument: vi.fn(() => false),
   subscribeTimelapseReplacementFence: vi.fn(() => () => {}),
-}));
-
-vi.mock("@tiptap/starter-kit", () => ({
-  default: { configure: () => ({}) },
-}));
-
-vi.mock("@/features/attribution/AuthorshipMark", () => ({
-  AuthorshipMark: {},
 }));
 
 vi.mock("@/features/attribution/useAttribution", () => ({
