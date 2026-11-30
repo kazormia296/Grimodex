@@ -161,8 +161,7 @@ fn deletion_retires_an_empty_initial_head_before_a_late_observer_can_publish() {
     assert_eq!(state(&db, "u"), other);
 }
 
-#[test]
-fn purge_removes_only_sdk_markers_from_the_surviving_threads_normal_history() {
+fn check_history_marker_purge(manual_clear: bool) {
     let db = fixture();
     let marker = json!({"type":"data-om-observation-end","data":{"operationType":"observation"}});
     let retained = vec![
@@ -194,9 +193,24 @@ fn purge_removes_only_sdk_markers_from_the_surviving_threads_normal_history() {
         })
         .unwrap()
     };
-    assert_eq!(delete(&db, "new").unwrap(), 1);
     assert_eq!(parts("keep"), input);
-    assert_eq!(delete(&db, "old").unwrap(), 1);
+    if manual_clear {
+        use crate::mastra_memory::author::{execute, Command};
+        execute(
+            &db,
+            "p",
+            Command::ClearObservations {
+                thread_id: "t".into(),
+            },
+            |tx| Ok(tx.commit()?),
+        )
+        .unwrap();
+    } else {
+        assert_eq!(delete(&db, "new").unwrap(), 1);
+        assert_eq!(parts("keep"), input);
+        assert_eq!(delete(&db, "old").unwrap(), 1);
+    }
+    assert_purged(&db);
     assert_eq!(
         serde_json::from_str::<Value>(&parts("keep")).unwrap(),
         json!({
@@ -204,4 +218,14 @@ fn purge_removes_only_sdk_markers_from_the_surviving_threads_normal_history() {
         })
     );
     assert_eq!(parts("other"), input);
+}
+
+#[test]
+fn purge_removes_only_sdk_markers_from_the_surviving_threads_normal_history() {
+    check_history_marker_purge(false);
+}
+
+#[test]
+fn manual_clear_preserves_message_text_metadata_and_another_threads_markers() {
+    check_history_marker_purge(true);
 }

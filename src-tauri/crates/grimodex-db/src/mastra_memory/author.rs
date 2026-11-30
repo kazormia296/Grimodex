@@ -127,19 +127,7 @@ fn observations_clear(conn: &Connection, project_id: &str, thread_id: &str) -> R
         session_project(conn, thread_id)?.as_deref() == Some(project_id),
         MemoryRefusal::ScopeMismatch
     );
-    conn.execute(
-        "DELETE FROM mastra_observational_memory WHERE scope='thread' AND thread_id=?1",
-        [thread_id],
-    )?;
-    // @mastra/core also reads cursors and extracted values from this thread
-    // metadata key. Preserve all non-OM metadata, including other SDK keys.
-    conn.execute(
-        "UPDATE mastra_thread_metadata
-         SET metadata_json=json_remove(metadata_json,'$.mastra.om')
-         WHERE session_id=?1 AND json_type(metadata_json,'$.mastra.om') IS NOT NULL",
-        [thread_id],
-    )?;
-    Ok(())
+    crate::chat_typed_writes::clear_thread_observations(conn, thread_id)
 }
 
 pub enum Command {

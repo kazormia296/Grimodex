@@ -20,6 +20,7 @@
 //! the workspace before calling in here.
 
 mod observations;
+pub(crate) use observations::clear_thread_observations;
 
 use std::collections::BTreeSet;
 use std::fmt;

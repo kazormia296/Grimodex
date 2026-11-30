@@ -419,14 +419,15 @@ describe("Mastra memory adapters against the real Native addon", () => {
     },
   );
 
-  it("makes the surviving history available to the next SDK turn after a typed message deletion", async () => {
+  const resetActions = ["message deletion", "manual clear"] as const;
+  async function checkNextTurn(action: (typeof resetActions)[number]) {
     const ws = await openSampleWorkspace();
     const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
     const threadId = "purged-observation-thread";
     const resourceId = "purged-observation-resource";
     const now = new Date("2026-01-01T00:00:00.000Z");
     const survivingText = "Keep the chapter outline for the next reply.";
-    const deletedText = "A draft that the author removed.";
+    const draftText = "An earlier draft in the same conversation.";
     const staleSummary = "An observation based on the removed draft.";
     await storage.saveResource({
       resource: { id: resourceId, createdAt: now, updatedAt: now },
@@ -448,7 +449,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
           resourceId,
           role: "user",
           createdAt: now,
-          content: { format: 2, parts: [{ type: "text", text: deletedText }] },
+          content: { format: 2, parts: [{ type: "text", text: draftText }] },
         },
         {
           id: "surviving-outline",
@@ -491,13 +492,20 @@ describe("Mastra memory adapters against the real Native addon", () => {
         expect.objectContaining({ type: "data-om-observation-end" }),
       ]),
     );
-    await ws.route("chat_messages_delete", {
-      payload: {
+    if (action === "message deletion") {
+      await ws.route("chat_messages_delete", {
+        payload: {
+          ...ws.scope,
+          sessionId: threadId,
+          messageIds: ["deleted-draft"],
+        },
+      });
+    } else {
+      await ws.route("author_memory_observations_clear", {
         ...ws.scope,
-        sessionId: threadId,
-        messageIds: ["deleted-draft"],
-      },
-    });
+        threadId,
+      });
+    }
     expect(
       await storage.getObservationalMemoryHistory(threadId, resourceId),
     ).toEqual([]);
@@ -571,10 +579,12 @@ describe("Mastra memory adapters against the real Native addon", () => {
     expect(sent).toHaveLength(1);
     const prompt = JSON.stringify(sent[0].messages);
     expect(prompt).toContain(survivingText);
-    expect(prompt).not.toContain(deletedText);
+    if (action === "message deletion") expect(prompt).not.toContain(draftText);
+    else expect(prompt).toContain(draftText);
     expect(prompt).not.toContain(staleSummary);
     expect(summarySend).not.toHaveBeenCalled();
-  });
+  }
+  it.each(resetActions)("the next turn sees history after %s", checkNextTurn);
 
   it("round-trips project settings and handwritten notes through the real IPC router", async () => {
     const { route, backend, scope } = await openSampleWorkspace();

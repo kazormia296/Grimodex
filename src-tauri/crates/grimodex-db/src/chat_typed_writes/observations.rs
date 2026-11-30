@@ -71,6 +71,11 @@ pub(super) fn purge_if_affected<T: AsRef<str>>(
         }
     }
     drop(rows);
+    clear_thread_observations(conn, session)
+}
+
+/// The author can clear a whole thread directly, or a covered source deletion can clear it.
+pub(crate) fn clear_thread_observations(conn: &Connection, session: &str) -> Result<()> {
     conn.execute(
         "DELETE FROM mastra_observational_memory WHERE scope='thread' AND thread_id=?1",
         [session],
