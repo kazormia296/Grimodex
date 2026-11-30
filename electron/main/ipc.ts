@@ -1293,7 +1293,7 @@ export async function recordLegacyAgentResponse(
   senderId: number,
   args: CommandArgs,
   response: unknown,
-  settingsModel: unknown,
+  model: unknown,
 ): Promise<boolean> {
   const audit = args.auditContext;
   if (!isRecord(audit)) return false;
@@ -1317,11 +1317,6 @@ export async function recordLegacyAgentResponse(
     }
     const { chatMessageId } = args;
     if (!isNonEmptyTrimmedString(chatMessageId)) return false;
-    // apply_provider_override uses the same request override and settings snapshot.
-    const model =
-      typeof args.model === "string" && args.model !== ""
-        ? args.model
-        : settingsModel;
     if (
       typeof model !== "string" ||
       !isRecord(response) ||
@@ -2275,13 +2270,13 @@ export function registerIpcRouter(
               secrets,
               broadcast,
               recordLegacyAgentResponse: legacyRunRecording.enabled
-                ? (args, response, settingsModel) =>
+                ? (args, response, model) =>
                     recordLegacyAgentResponse(
                       legacyRunRecording.recorder,
                       event.sender.id,
                       args,
                       response,
-                      settingsModel,
+                      model,
                     )
                 : undefined,
               issueAgentAuthorityCapabilities: (agentArgs, response) =>

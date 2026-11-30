@@ -1938,12 +1938,37 @@ describe("registerIpcRouter fail-soft logging", () => {
         .map(({ id, name, input }) => ({ id, name, input })),
     });
     finish("recorded");
-    expect(await pending).toMatchObject({
+    const recorded = await pending;
+    expect(recorded).toMatchObject({
       ok: true,
       value: {
         ...response,
         agentAuthorityCapabilities: { w: expect.anything() },
       },
+    });
+    if (!recorded.ok) throw new Error("Expected a recorded reply");
+    const { w: grant } = (
+      recorded.value as {
+        agentAuthorityCapabilities: {
+          w: Awaited<ReturnType<typeof issueAgentCapability>>;
+        };
+      }
+    ).agentAuthorityCapabilities;
+    expect(
+      consumeAgentAuthorityCapability(
+        "agent_foreshadow_create",
+        agentCapabilityPayload(grant, {
+          projectId: "p",
+          requestId: agentAuthorityRequestId("create_foreshadow", "p", "w"),
+          toolCallId: "w",
+          title: "clue",
+        }),
+        704,
+      ),
+    ).toMatchObject({
+      model: "settings-model",
+      executionId: "execution",
+      chatMessageId: "assistant-a",
     });
     dbExecute.mockClear();
     for (const result of [
