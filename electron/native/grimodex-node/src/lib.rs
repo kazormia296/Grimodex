@@ -12914,6 +12914,93 @@ impl Backend {
         .await
     }
 
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn author_memory_settings_get(
+        &self,
+        env: Env,
+        expected_workspace_path: String,
+        project_id: String,
+    ) -> Result<napi::JsObject> {
+        memory_task::run_author_memory(
+            env,
+            &self.state,
+            expected_workspace_path,
+            project_id,
+            move || Ok(memory::author::Command::GetSettings),
+        )
+    }
+
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn author_memory_setting_set(
+        &self,
+        env: Env,
+        expected_workspace_path: String,
+        project_id: String,
+        change: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        memory_task::run_author_memory(
+            env,
+            &self.state,
+            expected_workspace_path,
+            project_id,
+            move || {
+                Ok(memory::author::Command::SetSetting(convert::from_wire(
+                    "change", change,
+                )?))
+            },
+        )
+    }
+
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn author_memory_note_get(
+        &self,
+        env: Env,
+        expected_workspace_path: String,
+        project_id: String,
+    ) -> Result<napi::JsObject> {
+        memory_task::run_author_memory(
+            env,
+            &self.state,
+            expected_workspace_path,
+            project_id,
+            move || Ok(memory::author::Command::GetNote),
+        )
+    }
+
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn author_memory_note_set(
+        &self,
+        env: Env,
+        expected_workspace_path: String,
+        project_id: String,
+        note: Option<String>,
+    ) -> Result<napi::JsObject> {
+        memory_task::run_author_memory(
+            env,
+            &self.state,
+            expected_workspace_path,
+            project_id,
+            move || Ok(memory::author::Command::SetNote(note)),
+        )
+    }
+
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn author_memory_observations_clear(
+        &self,
+        env: Env,
+        expected_workspace_path: String,
+        project_id: String,
+        thread_id: String,
+    ) -> Result<napi::JsObject> {
+        memory_task::run_author_memory(
+            env,
+            &self.state,
+            expected_workspace_path,
+            project_id,
+            move || Ok(memory::author::Command::ClearObservations { thread_id }),
+        )
+    }
+
     /// Set `timelapse.enabled` under the same exact workspace binding used by
     /// the protected timelapse writers. This prevents a switch from redirecting
     /// an enable/rollback to a project with the same id in another database.

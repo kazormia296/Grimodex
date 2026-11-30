@@ -321,6 +321,11 @@ const DENIED_COMMANDS = new Map<string, D2aRoute>([
   ["vivliostyle_detect", "external-url"],
   ["get_mcp_config", "old-external-ai"],
   ["narrative_extraction_claim_task", "plaintext-publication"],
+  ["author_memory_settings_get", "plaintext-publication"],
+  ["author_memory_setting_set", "plaintext-publication"],
+  ["author_memory_note_get", "plaintext-publication"],
+  ["author_memory_note_set", "plaintext-publication"],
+  ["author_memory_observations_clear", "plaintext-publication"],
   ["nir1_pack_context", "plaintext-publication"],
   // chat IR (DR-CHATIR-S1-27): the approved IR of a chat turn is plaintext a
   // restricted profile does not publish. The route is closed in every launch

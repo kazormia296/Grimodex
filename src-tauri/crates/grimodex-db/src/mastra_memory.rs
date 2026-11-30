@@ -1,6 +1,8 @@
 //! Typed persistence for Mastra memory. Its tables stay closed to generic
 //! SQL; all access in this module is scoped and validated here.
 
+pub mod author;
+
 use std::fmt;
 
 use anyhow::Result;

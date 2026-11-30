@@ -27,6 +27,10 @@ import {
   containsAgentSettingKey,
   findInvalidAgentSettingChanges,
 } from "./agentSettingCatalog.js";
+import {
+  isAuthorMemorySettingChange,
+  type AuthorMemorySettingChange,
+} from "./authorMemorySettings.js";
 import { MODEL_CAPABILITY_SNAPSHOT_COMMAND } from "./modelCapabilitySnapshotWire.js";
 import {
   MASTRA_AGENT_TURN_ANSWER_COMMAND,
@@ -904,6 +908,29 @@ export interface NapiBackendLike {
   timelapseHistoryPurge?(
     expectedWorkspacePath: string,
     projectId: string,
+  ): Promise<string>;
+  authorMemorySettingsGet?(
+    expectedWorkspacePath: string,
+    projectId: string,
+  ): Promise<string>;
+  authorMemorySettingSet?(
+    expectedWorkspacePath: string,
+    projectId: string,
+    change: AuthorMemorySettingChange,
+  ): Promise<string>;
+  authorMemoryNoteGet?(
+    expectedWorkspacePath: string,
+    projectId: string,
+  ): Promise<string>;
+  authorMemoryNoteSet?(
+    expectedWorkspacePath: string,
+    projectId: string,
+    note: string | null,
+  ): Promise<string>;
+  authorMemoryObservationsClear?(
+    expectedWorkspacePath: string,
+    projectId: string,
+    threadId: string,
   ): Promise<string>;
   /** Set timelapse.enabled under the exact workspace binding. */
   timelapseEnabledSet?(
@@ -3432,6 +3459,26 @@ function requireTimelapseHistoryPurgeArgs(args: CommandArgs): {
     );
   }
   return { expectedWorkspacePath, projectId };
+}
+
+function authorMemoryScope(
+  args: CommandArgs,
+  command: string,
+  extra?: string,
+): [string, string] {
+  const keys = extra
+    ? ["expectedWorkspacePath", "projectId", extra]
+    : ["expectedWorkspacePath", "projectId"];
+  if (
+    Object.keys(args).length !== keys.length ||
+    !keys.every((key) => Object.hasOwn(args, key))
+  ) {
+    throw new Error(`invalid args for command \`${command}\``);
+  }
+  return [
+    requireNonEmptyString(args, "expectedWorkspacePath", command),
+    requireNonEmptyString(args, "projectId", command),
+  ];
 }
 
 function requireTimelapseEnabledSetArgs(args: CommandArgs): {
@@ -10689,6 +10736,79 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b.timelapseHistoryPurge,
           "timelapseHistoryPurge",
         )(input.expectedWorkspacePath, input.projectId),
+      );
+    },
+  },
+  author_memory_settings_get: {
+    run: async (b, a) => {
+      const scope = authorMemoryScope(a, "author_memory_settings_get");
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.authorMemorySettingsGet,
+          "authorMemorySettingsGet",
+        )(...scope),
+      );
+    },
+  },
+  author_memory_setting_set: {
+    run: async (b, a) => {
+      const scope = authorMemoryScope(a, "author_memory_setting_set", "change");
+      if (!isAuthorMemorySettingChange(a.change))
+        throw new Error("invalid author memory setting");
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.authorMemorySettingSet,
+          "authorMemorySettingSet",
+        )(...scope, a.change),
+      );
+    },
+  },
+  author_memory_note_get: {
+    run: async (b, a) => {
+      const scope = authorMemoryScope(a, "author_memory_note_get");
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.authorMemoryNoteGet,
+          "authorMemoryNoteGet",
+        )(...scope),
+      );
+    },
+  },
+  author_memory_note_set: {
+    run: async (b, a) => {
+      const scope = authorMemoryScope(a, "author_memory_note_set", "note");
+      if (a.note !== null && typeof a.note !== "string")
+        throw new Error("invalid author memory note");
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.authorMemoryNoteSet,
+          "authorMemoryNoteSet",
+        )(...scope, a.note),
+      );
+    },
+  },
+  author_memory_observations_clear: {
+    run: async (b, a) => {
+      const scope = authorMemoryScope(
+        a,
+        "author_memory_observations_clear",
+        "threadId",
+      );
+      const threadId = requireNonEmptyString(
+        a,
+        "threadId",
+        "author_memory_observations_clear",
+      );
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.authorMemoryObservationsClear,
+          "authorMemoryObservationsClear",
+        )(...scope, threadId),
       );
     },
   },

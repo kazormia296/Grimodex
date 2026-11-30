@@ -142,10 +142,242 @@ async function openSampleWorkspace() {
       '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}',
   });
   await route("open_workspace", { path: seeded.path });
-  return { backend, projectId: seeded.projectId as string };
+  const scope = {
+    expectedWorkspacePath: seeded.path as string,
+    projectId: seeded.projectId as string,
+  };
+  return { backend, projectId: scope.projectId, scope, route, gate };
 }
 
 describe("Mastra memory adapters against the real Native addon", () => {
+  it("round-trips project settings and handwritten notes through the real IPC router", async () => {
+    const { route, backend, scope } = await openSampleWorkspace();
+    const { getAuthorMemorySettings } =
+      await import("./mastra/authorMemorySettings.js");
+    const { DEFAULT_AUTHOR_MEMORY_SETTINGS: defaults } =
+      await import("../shared/authorMemorySettings.js");
+    expect(await route("author_memory_settings_get", scope)).toEqual(defaults);
+    await Promise.all([
+      route("author_memory_setting_set", {
+        ...scope,
+        change: { key: "workingMemory", value: true },
+      }),
+      route("author_memory_setting_set", {
+        ...scope,
+        change: { key: "memoryModel", value: "author-selected-id" },
+      }),
+    ]);
+    const persisted = {
+      ...defaults,
+      workingMemory: true,
+      memoryModel: "author-selected-id",
+    };
+    expect(
+      await getAuthorMemorySettings(
+        backend,
+        scope.expectedWorkspacePath,
+        scope.projectId,
+      ),
+    ).toEqual(persisted);
+    await expect(
+      route("author_memory_setting_set", {
+        ...scope,
+        expectedWorkspacePath: path.dirname(scope.expectedWorkspacePath),
+        change: { key: "semanticRecall", value: true },
+      }),
+    ).rejects.toThrow("AUTHOR_MEMORY_WORKSPACE_CHANGED");
+    expect(await route("author_memory_settings_get", scope)).toEqual(persisted);
+    await expect(
+      route("author_memory_note_set", {
+        ...scope,
+        projectId: "missing",
+        note: "unused",
+      }),
+    ).rejects.toThrow("scope-mismatch");
+    const storage = new NativeMemoryStorage(backend, scope.projectId);
+    expect(await storage.getProjectResource()).toBeNull();
+    await route("author_memory_note_set", { ...scope, note: null });
+    expect(await storage.getProjectResource()).toBeNull();
+    expect(await route("author_memory_note_get", scope)).toBeNull();
+    const note = " 改行を残す\n作者の手書きメモ。 ";
+    await route("author_memory_note_set", { ...scope, note });
+    const created = await storage.getProjectResource();
+    expect(created?.workingMemory).toBe(note);
+    await storage.updateResource({
+      resourceId: created!.id,
+      metadata: { other: true },
+    });
+    await route("author_memory_note_set", { ...scope, note: "修正したメモ" });
+    expect(await route("author_memory_note_get", scope)).toBe("修正したメモ");
+    await route("author_memory_setting_set", {
+      ...scope,
+      change: { key: "workingMemory", value: false },
+    });
+    expect(await route("author_memory_note_get", scope)).toBe("修正したメモ");
+    await route("author_memory_note_set", { ...scope, note: null });
+    expect(await route("author_memory_note_get", scope)).toBeNull();
+    expect(await storage.getProjectResource()).toMatchObject({
+      id: created!.id,
+      metadata: { other: true },
+    });
+    expect(
+      await route("author_memory_setting_set", {
+        ...scope,
+        change: { key: "memoryModel", value: "" },
+      }),
+    ).toEqual(defaults);
+  });
+
+  it("denies every author command through the restricted Main router and Native backend", async () => {
+    const { backend, gate, route, scope } = await openSampleWorkspace();
+    const { activateThroughMain } =
+      await import("./profileActivation.test.support.js");
+    await route("author_memory_note_set", {
+      ...scope,
+      note: "retained author note",
+    });
+    expect(await activateThroughMain(backend, gate)).toEqual({
+      status: "activated",
+    });
+    for (const [command, args] of [
+      ["author_memory_settings_get", scope],
+      [
+        "author_memory_setting_set",
+        { ...scope, change: { key: "workingMemory", value: true } },
+      ],
+      ["author_memory_note_get", scope],
+      ["author_memory_note_set", { ...scope, note: null }],
+      ["author_memory_observations_clear", { ...scope, threadId: "unused" }],
+    ] as const) {
+      await expect(route(command, args)).rejects.toThrow(
+        "D2A_EGRESS_DENIED: plaintext-publication",
+      );
+    }
+    await expect(
+      backend.authorMemoryNoteGet!(
+        scope.expectedWorkspacePath,
+        scope.projectId,
+      ),
+    ).rejects.toThrow("D2A_EGRESS_DENIED");
+    await expect(
+      backend.authorMemoryNoteSet!(
+        scope.expectedWorkspacePath,
+        scope.projectId,
+        null,
+      ),
+    ).rejects.toThrow("D2A_EGRESS_DENIED");
+  });
+
+  it("manually clears every generation and SDK cursor for just the selected conversation", async () => {
+    const { route, backend, scope } = await openSampleWorkspace();
+    const storage = new NativeMemoryStorage(backend, scope.projectId);
+    const resourceId = "existing-resource";
+    const now = new Date();
+    await storage.saveResource({
+      resource: {
+        id: resourceId,
+        createdAt: now,
+        updatedAt: now,
+        metadata: { legacy: 1 },
+      },
+    });
+    await route("author_memory_note_set", { ...scope, note: "作者のメモ" });
+    expect(await storage.getProjectResource()).toMatchObject({
+      id: resourceId,
+      workingMemory: "作者のメモ",
+      metadata: { legacy: 1 },
+    });
+    const metadata = {
+      keep: 2,
+      mastra: {
+        sibling: true,
+        om: { extracted: { currentTask: "合成の観測" } },
+      },
+    };
+    for (const threadId of ["chosen", "peer"]) {
+      await storage.saveThread({
+        thread: {
+          id: threadId,
+          resourceId,
+          title: threadId,
+          createdAt: now,
+          updatedAt: now,
+          metadata,
+        },
+      });
+      const initial = await storage.initializeObservationalMemory({
+        scope: "thread",
+        threadId,
+        resourceId,
+        config: {},
+      });
+      await storage.insertObservationalMemoryRecord({
+        ...initial,
+        id: `${threadId}-reflection`,
+        originType: "reflection",
+        generationCount: 1,
+      });
+      expect(
+        await storage.getObservationalMemoryHistory(threadId, resourceId),
+      ).toHaveLength(2);
+    }
+    const otherProject = "other-project";
+    await backend.projectCreate!({
+      projectId: otherProject,
+      requestId: "p",
+      sessionId: "p",
+      eventUid: "pe",
+      origin: "human",
+      title: "Other",
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    });
+    await expect(
+      route("author_memory_observations_clear", {
+        ...scope,
+        projectId: otherProject,
+        threadId: "chosen",
+      }),
+    ).rejects.toThrow("scope-mismatch");
+    await expect(
+      route("author_memory_observations_clear", {
+        ...scope,
+        threadId: "nir1-local-test",
+      }),
+    ).rejects.toThrow("scope-mismatch");
+    expect(
+      await storage.getObservationalMemoryHistory("chosen", resourceId),
+    ).toHaveLength(2);
+    await route("author_memory_observations_clear", {
+      ...scope,
+      threadId: "chosen",
+    });
+    await route("author_memory_observations_clear", {
+      ...scope,
+      threadId: "chosen",
+    });
+    expect(
+      await storage.getObservationalMemoryHistory("chosen", resourceId),
+    ).toEqual([]);
+    expect(
+      await storage.getObservationalMemoryHistory("peer", resourceId),
+    ).toHaveLength(2);
+    expect(
+      (await storage.getThreadById({ threadId: "chosen", resourceId }))
+        ?.metadata,
+    ).toEqual({ keep: 2, mastra: { sibling: true } });
+    expect(
+      (await storage.getThreadById({ threadId: "peer", resourceId }))?.metadata,
+    ).toEqual(metadata);
+    expect(await route("author_memory_note_get", scope)).toBe("作者のメモ");
+    expect(
+      await route("author_memory_note_get", {
+        ...scope,
+        projectId: otherProject,
+      }),
+    ).toBeNull();
+  });
+
   it("reloads only the bound session across two runTurn calls through the closed-M journey seam", async () => {
     const ws = await openSampleWorkspace();
     const memoryOwner = new MemoryRuntimeOwner(ws.backend);

@@ -588,6 +588,11 @@ export declare class Backend {
    * count hidden by the new cutoff and the snapshots deleted.
    */
   timelapseHistoryPurge(expectedWorkspacePath: string, projectId: string): Promise<string>
+  authorMemorySettingsGet(expectedWorkspacePath: string, projectId: string): Promise<string>
+  authorMemorySettingSet(expectedWorkspacePath: string, projectId: string, change: any): Promise<string>
+  authorMemoryNoteGet(expectedWorkspacePath: string, projectId: string): Promise<string>
+  authorMemoryNoteSet(expectedWorkspacePath: string, projectId: string, note?: string | undefined | null): Promise<string>
+  authorMemoryObservationsClear(expectedWorkspacePath: string, projectId: string, threadId: string): Promise<string>
   /**
    * Set `timelapse.enabled` under the same exact workspace binding used by
    * the protected timelapse writers. This prevents a switch from redirecting
