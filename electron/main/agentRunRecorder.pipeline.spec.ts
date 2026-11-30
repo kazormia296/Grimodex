@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
@@ -14,6 +15,7 @@ import {
 } from "../shared/ipcContract.js";
 import {
   AGENT_APPROVAL_CAPABILITY_TTL_MS,
+  AGENT_APPROVAL_WAIT_TIMEOUT_MS,
   createAgentApprovalExchange,
   type AgentApprovalPendingInfo,
 } from "./agentApprovalExchange.js";
@@ -1285,6 +1287,214 @@ describe("AgentRun approval port contract against Native", () => {
       interactionId: approval.interactionId,
       version: 0,
     });
+  });
+
+  it("reclaims the same timed-out legacy approval without issuing a grant or changing its Codex entry", async () => {
+    const fixture = await openFixture({
+      route: "legacy",
+      toolInputDigest: agentToolInputDigest,
+    });
+    const {
+      native,
+      recorder,
+      turn,
+      runId,
+      workspacePath,
+      appData,
+      openResult,
+    } = fixture;
+    const { senderId, projectId } = turn;
+    const {
+      rows: [entry],
+    } = JSON.parse(
+      await native.dbExecute(
+        "SELECT id,name,version FROM codex_entries WHERE project_id=? ORDER BY id LIMIT 1",
+        [projectId],
+        "all",
+      ),
+    );
+    if (
+      !entry ||
+      typeof entry.id !== "string" ||
+      typeof entry.version !== "number"
+    )
+      throw new Error("missing sample Codex entry");
+    const modelInput = { id: entry.id, name: "Pending legacy rename" };
+    const call = {
+      senderId,
+      projectId,
+      toolName: "update_codex_entry",
+      toolCallId: "pending-update",
+      executionId: "update-execution",
+      chatMessageId: turn.assistantMessageId,
+      model: turn.modelId,
+      modelInput,
+    };
+    const requestId = agentAuthorityRequestId(
+      call.toolName,
+      projectId,
+      call.toolCallId,
+    );
+    const probe = path.resolve(
+      __dirname,
+      "../test-fixtures/reclaim-legacy-pending-approval.mjs",
+    );
+    const { readWriterState } = (await import(pathToFileURL(probe).href)) as {
+      readWriterState(
+        db: NativeBackendInstance,
+        projectId: string,
+        entryId: string,
+        requestId: string,
+      ): Promise<unknown>;
+    };
+    const before = await readWriterState(
+      native,
+      projectId,
+      entry.id,
+      requestId,
+    );
+    expect(before).toMatchObject({
+      name: entry.name,
+      version: entry.version,
+      receipts: 0,
+    });
+    await recordToolCall(fixture, call, modelInput);
+    const run = recorder.resolveRun(call);
+    if (run.kind !== "recorded") throw new Error("expected a recorded Run");
+    const profile = await createProfileEgressGate(native);
+    profile.observeWorkspaceOpenResult?.(openResult, workspacePath);
+    const interactionId = "pending-legacy-approval";
+    let notify!: (info: AgentApprovalPendingInfo) => void;
+    const pending = new Promise<AgentApprovalPendingInfo>((resolve) => {
+      notify = resolve;
+    });
+    let expire!: () => void;
+    const exchange = createMainAgentApprovalExchange(
+      {
+        backend: native,
+        projectId,
+        profile,
+        identity: profile.issueCallerIdentity(senderId),
+        sender: { id: senderId, isDestroyed: () => false },
+      },
+      {
+        port: recorder,
+        onPending: notify,
+        newId: () => interactionId,
+        setTimer(ms, callback) {
+          expect(ms).toBe(AGENT_APPROVAL_WAIT_TIMEOUT_MS);
+          expire = callback;
+          return () => {};
+        },
+      },
+    );
+    const open = await exchange.observeResponse(call);
+    if (!open) throw new Error("missing response observation");
+    const controller = new AbortController();
+    const outcome = open(run, controller.signal);
+    try {
+      expect(await Promise.race([pending, outcome])).toMatchObject({
+        interactionId,
+        executionId: call.executionId,
+        toolCallId: call.toolCallId,
+      });
+      expire();
+      expect(await outcome).toEqual({ kind: "timeout" });
+    } finally {
+      controller.abort();
+      await outcome;
+    }
+
+    const interruptedBeforeClose = JSON.parse(
+      await native.agentRunGetStatus({ runId }),
+    );
+    expect(interruptedBeforeClose).toMatchObject({
+      runId,
+      projectId,
+      chatSessionId: turn.chatSessionId,
+      status: "interrupted",
+      interruptReason: "approval_timeout",
+      ownedByCaller: true,
+      resumable: true,
+      version: 2,
+    });
+    expect(
+      await readWriterState(native, projectId, entry.id, requestId),
+    ).toEqual(before);
+    const original = await recorder.getPendingApproval(runId);
+    expect(original).toMatchObject({
+      interactionId,
+      version: 0,
+      executionId: call.executionId,
+      toolCallId: call.toolCallId,
+      toolName: call.toolName,
+      argsDigest: agentToolInputDigest(call.toolName, modelInput),
+      targetBasis: [
+        {
+          sourceKind: "codex_entry",
+          sourceId: entry.id,
+          version: String(entry.version),
+        },
+      ],
+    });
+    const answer = {
+      projectId,
+      senderId,
+      interactionId,
+      decision: "approved",
+    } as const;
+    expect(exchange.resolve(answer)).toBe("unknown");
+
+    expect(JSON.parse(await native.shutdownWorkspaceLifecycle()).status).toBe(
+      "closed",
+    );
+    backend = undefined;
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [
+        probe,
+        ADDON,
+        appData,
+        workspacePath,
+        turn.chatSessionId,
+        entry.id,
+        requestId,
+      ],
+      { timeout: 30_000, killSignal: "SIGKILL" },
+    );
+    const proof = JSON.parse(stdout);
+    expect(proof.interrupted).toEqual({
+      ...interruptedBeforeClose,
+      ownedByCaller: false,
+    });
+    expect(proof.answerError).toBe("AGENT_RUN_APPROVAL_ANSWER_NOT_ALLOWED");
+    expect(proof.afterAnswer).toEqual(proof.interrupted);
+    expect(proof.claimed).toEqual({
+      runId,
+      status: "waiting_approval",
+      version: interruptedBeforeClose.version + 1,
+    });
+    expect(proof.replay).toEqual(proof.claimed);
+    expect(proof.finalStatus).toMatchObject({
+      ...proof.claimed,
+      ownedByCaller: true,
+    });
+    const { interactionVersion, ...pendingAfterClaim } = proof.pending;
+    expect({ ...pendingAfterClaim, version: interactionVersion }).toEqual(
+      original,
+    );
+    expect(proof.interaction).toEqual({ status: "pending", resolution: null });
+    expect(proof.ledger).toEqual([
+      expect.objectContaining({
+        executionId: call.executionId,
+        toolCallId: call.toolCallId,
+        canonicalArgs: modelInput,
+        capabilityState: "awaiting_approval",
+        executionState: "pending",
+        mainOwnedProvenanceId: "",
+      }),
+    ]);
+    expect(proof.writer).toEqual(before);
   });
 
   it("cancels and scrubs a pending approval and ledger when the run stops", async () => {
