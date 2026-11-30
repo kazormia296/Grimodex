@@ -656,10 +656,11 @@ function recheckApprovedAgentPolicy(
 
 /** Reads the tool's current policy axis and fails closed when the tool is unknown. */
 export async function isAgentToolPolicyAllowed(
-  backend: NapiBackendLike,
+  backend: Pick<NapiBackendLike, "dbExecute">,
   projectId: string,
   toolName: string,
   callerIdentity?: MainIssuedCallerIdentity,
+  requireBodyWrite = false,
 ): Promise<boolean> {
   const definition = AGENT_TOOL_COMMANDS[toolName];
   return definition
@@ -668,6 +669,7 @@ export async function isAgentToolPolicyAllowed(
         projectId,
         definition.policy,
         callerIdentity,
+        requireBodyWrite,
       )
     : false;
 }
