@@ -146,6 +146,129 @@ async function openSampleWorkspace() {
 }
 
 describe("Mastra memory adapters against the real Native addon", () => {
+  it("pages Native threads through the SDK without advertising observation history search", async () => {
+    const ws = await openSampleWorkspace();
+    const { AgentController } = await import("@mastra/core/agent-controller");
+    const { MastraCompositeStore } = await import("@mastra/core/storage");
+    const { noopObserve } = await import("@mastra/core/tools");
+    const { Memory } = await import("@mastra/memory");
+    const { MockLanguageModelV4 } = await import("ai/test");
+    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const resourceId = "capability-resource";
+    const threadId = "visible-thread";
+    const now = new Date();
+    await storage.saveResource({
+      resource: { id: resourceId, createdAt: now, updatedAt: now },
+    });
+    await storage.saveThread({
+      thread: {
+        id: threadId,
+        resourceId,
+        title: "Visible thread",
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    // Fill the pinned SDK's first page with threads its caller excludes.
+    for (let index = 1; index <= 50; index++) {
+      const later = new Date(now.getTime() + index * 1000);
+      await storage.saveThread({
+        thread: {
+          id: `forked-thread-${index}`,
+          resourceId,
+          title: `Forked thread ${index}`,
+          createdAt: later,
+          updatedAt: later,
+          metadata: { forkedSubagent: true },
+        },
+      });
+    }
+
+    const store = new MastraCompositeStore({
+      id: "capabilities",
+      domains: { memory: storage },
+    });
+    const controller = new AgentController({
+      id: "read-only",
+      storage: store,
+      modes: [{ id: "read" }],
+    });
+    const listThreads = vi.spyOn(storage, "listThreads");
+    expect(storage.listThreadsPaginatesInMemory).toBe(false);
+    const threads = await controller.queryThreads({ resourceId, limit: 1 });
+    expect(threads.map((thread) => thread.id)).toEqual([threadId]);
+    expect(listThreads.mock.calls.map(([request]) => request)).toEqual(
+      [50, 100].map((perPage) => ({
+        filter: { resourceId },
+        page: 0,
+        perPage,
+        orderBy: { field: "updatedAt", direction: "DESC" },
+      })),
+    );
+
+    const initial = await storage.initializeObservationalMemory({
+      scope: "thread",
+      threadId,
+      resourceId,
+      config: {},
+    });
+    const history = vi.spyOn(storage, "getObservationalMemoryHistory");
+    expect(
+      await storage.getObservationalMemoryHistory(threadId, resourceId, 1),
+    ).toMatchObject([{ id: initial.id, threadId }]);
+    history.mockClear();
+
+    const model = new MockLanguageModelV4();
+    const doEmbed = vi.fn(async () => {
+      throw new Error("Observation history grouping does not use embeddings");
+    });
+    const memory = new Memory({
+      storage: store,
+      vector: new NativeMemoryVector(ws.backend, ws.projectId),
+      embedder: {
+        specificationVersion: "v2",
+        provider: "fixture",
+        modelId: "fixture-embedder",
+        maxEmbeddingsPerCall: 1,
+        supportsParallelCalls: false,
+        doEmbed,
+      },
+      options: {
+        semanticRecall: false,
+        observationalMemory: {
+          scope: "thread",
+          model,
+          retrieval: { scope: "thread", vector: true },
+        },
+      },
+    });
+    const recall = memory.listTools().recall?.execute;
+    if (!recall) throw new Error("Expected the SDK recall tool");
+    const context = {
+      memory,
+      observe: noopObserve,
+      agent: {
+        agentId: "read-only",
+        toolCallId: "group-paging",
+        messages: [],
+        suspend: vi.fn<() => Promise<void>>().mockResolvedValue(undefined),
+        threadId,
+        resourceId,
+      },
+    };
+    expect(storage.supportsObservationalMemoryHistorySearch).toBe(false);
+    await expect(
+      recall({ mode: "observations", groupId: "synthetic-group" }, context),
+    ).resolves.toMatchObject({
+      count: 0,
+      results: expect.stringContaining("supporting observation history search"),
+    });
+    expect(history).not.toHaveBeenCalled();
+    expect(doEmbed).not.toHaveBeenCalled();
+    expect(model.doGenerateCalls).toEqual([]);
+    expect(model.doStreamCalls).toEqual([]);
+  });
+
   it("reloads only the bound session across two runTurn calls through the closed-M journey seam", async () => {
     const ws = await openSampleWorkspace();
     const memoryOwner = new MemoryRuntimeOwner(ws.backend);
