@@ -1273,16 +1273,25 @@ fn ordinary_reply_body(content: &Value) -> Value {
     body
 }
 
+struct ObservationMessageHints<'a> {
+    cycles: &'a HashMap<String, String>,
+    previously_stored: bool,
+    expected_seed_digest: Option<&'a str>,
+}
+
 fn prepare_observation_message(
     conn: &Connection,
     id: &str,
     thread_id: &str,
     role: &str,
     content: &mut Value,
-    cycles: &HashMap<String, String>,
-    previously_stored: bool,
-    expected_seed_digest: Option<&str>,
+    hints: ObservationMessageHints<'_>,
 ) -> Result<ObservationMessageWrite> {
+    let ObservationMessageHints {
+        cycles,
+        previously_stored,
+        expected_seed_digest,
+    } = hints;
     let parts = content["parts"].as_array();
     let has_marker = parts.is_some_and(|parts| parts.iter().any(is_observation_marker));
     if !has_marker && expected_seed_digest.is_none() {
@@ -1389,9 +1398,11 @@ fn write_message(conn: &Connection, message: MemoryMessageInput) -> Result<Optio
         &message.thread_id,
         &message.role,
         &mut content,
-        &message.observation_cycles,
-        message.previously_stored,
-        message.expected_seed_digest.as_deref(),
+        ObservationMessageHints {
+            cycles: &message.observation_cycles,
+            previously_stored: message.previously_stored,
+            expected_seed_digest: message.expected_seed_digest.as_deref(),
+        },
     )? {
         ObservationMessageWrite::Write(digest) => digest,
         ObservationMessageWrite::Keep(current) => return Ok(current),
@@ -1474,9 +1485,11 @@ fn patch_message(conn: &Connection, message: MemoryMessagePatch) -> Result<Optio
         thread_id,
         existing["role"].as_str().unwrap_or_default(),
         &mut content,
-        &message.observation_cycles,
-        true,
-        message.expected_seed_digest.as_deref(),
+        ObservationMessageHints {
+            cycles: &message.observation_cycles,
+            previously_stored: true,
+            expected_seed_digest: message.expected_seed_digest.as_deref(),
+        },
     )? {
         ObservationMessageWrite::Write(digest) => digest,
         ObservationMessageWrite::Keep(current) => return Ok(current),
