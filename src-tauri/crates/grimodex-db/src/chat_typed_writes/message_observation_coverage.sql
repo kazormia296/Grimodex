@@ -1,6 +1,7 @@
 -- Collect source IDs and time cursors only. The different rows can cover different batches.
 WITH generations AS (
-    SELECT observed_message_ids_json, last_observed_at, buffered_message_ids_json,
+    SELECT (origin_type='initial' AND generation_count=0 AND superseded_by IS NULL) AS initial_head,
+           observed_message_ids_json, last_observed_at, buffered_message_ids_json,
            last_buffered_at_time, buffered_observation_chunks_json,
            (active_observations<>'' OR observation_token_count>0 OR total_tokens_observed>0
                OR COALESCE(buffered_reflection,'')<>'') AS has_observations,
@@ -29,7 +30,13 @@ WITH generations AS (
     ) c
     UNION ALL
     SELECT NULL, NULL FROM generations
-    WHERE in_progress
+    -- The synchronous observer does not set is_observing before its first send.
+    -- Its empty initial head must disappear so a late commit cannot publish to it.
+    WHERE in_progress OR (initial_head AND NOT has_observations AND NOT has_legacy_buffer
+        AND last_observed_at IS NULL AND last_buffered_at_time IS NULL
+        AND COALESCE(json(observed_message_ids_json),'[]')='[]'
+        AND COALESCE(json(buffered_message_ids_json),'[]')='[]'
+        AND COALESCE(json(buffered_observation_chunks_json),'[]')='[]')
     UNION ALL
     SELECT CASE WHEN json_type(metadata_json,'$.mastra.om.lastObservedMessageCursor.id')='text'
                 THEN json_array(json_extract(metadata_json,'$.mastra.om.lastObservedMessageCursor.id')) END,

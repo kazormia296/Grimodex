@@ -133,3 +133,75 @@ fn a_refused_message_deletion_rolls_back_the_purge() {
     assert!(delete(&db, "other").is_err());
     assert_eq!(state(&db, "t"), before);
 }
+
+#[test]
+fn deletion_retires_an_empty_initial_head_before_a_late_observer_can_publish() {
+    let db = fixture();
+    let other = state(&db, "u");
+    db.with_conn(|c| {
+        Ok(c.execute_batch(
+            "DELETE FROM mastra_observational_memory WHERE id='t-1';
+         UPDATE mastra_observational_memory SET active_observations='',last_observed_at=NULL,
+           observed_message_ids_json=NULL WHERE id='t-0';
+         UPDATE mastra_thread_metadata SET metadata_json=json_remove(metadata_json,'$.mastra.om')
+           WHERE session_id='t';",
+        )?)
+    })
+    .unwrap();
+    assert_eq!(delete(&db, "missing").unwrap(), 0);
+    assert_eq!(state(&db, "t").0, 1);
+    assert_eq!(delete(&db, "new").unwrap(), 1);
+    assert_purged(&db);
+    let changed = db.with_conn(|c| Ok(c.execute(
+        "UPDATE mastra_observational_memory SET active_observations='late response'
+         WHERE id='t-0' AND generation_count=0 AND active_observations='' AND superseded_by IS NULL",
+        [],
+    )?)).unwrap();
+    assert_eq!(changed, 0);
+    assert_eq!(state(&db, "u"), other);
+}
+
+#[test]
+fn purge_removes_only_sdk_markers_from_the_surviving_threads_normal_history() {
+    let db = fixture();
+    let marker = json!({"type":"data-om-observation-end","data":{"operationType":"observation"}});
+    let retained = vec![
+        json!({"type":"text","text":"before"}),
+        json!({"type":"data-custom","data":{"type":"data-om-observation-end"}}),
+        json!({"type":"text","text":"after"}),
+    ];
+    let input = json!({"format":2,"metadata":{"untouched":"data-om-status"},"parts":[
+        retained[0],marker,retained[1],{"type":"data-om-status","data":{}},retained[2]
+    ]})
+    .to_string();
+    db.with_conn(|c| {
+        for id in ["keep", "other"] {
+            c.execute(
+                "INSERT INTO mastra_message_parts(message_id,parts_json) VALUES(?1,?2)",
+                params![id, input],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let parts = |id: &str| {
+        db.with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT parts_json FROM mastra_message_parts WHERE message_id=?1",
+                [id],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap()
+    };
+    assert_eq!(delete(&db, "new").unwrap(), 1);
+    assert_eq!(parts("keep"), input);
+    assert_eq!(delete(&db, "old").unwrap(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&parts("keep")).unwrap(),
+        json!({
+            "format":2,"metadata":{"untouched":"data-om-status"},"parts":retained
+        })
+    );
+    assert_eq!(parts("other"), input);
+}

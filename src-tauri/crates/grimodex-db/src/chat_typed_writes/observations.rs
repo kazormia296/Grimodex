@@ -80,6 +80,7 @@ pub(super) fn purge_if_affected<T: AsRef<str>>(
          WHERE session_id=?1 AND json_type(metadata_json,'$.mastra.om') IS NOT NULL",
         [session],
     )?;
+    conn.execute(include_str!("remove_observation_markers.sql"), [session])?;
     Ok(())
 }
 
