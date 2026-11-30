@@ -148,12 +148,14 @@ vi.mock("@/features/editor/extensions", async () => {
     { ForeshadowSetupMark },
     { ForeshadowPayoffMark },
     { AuthorshipMark },
+    { GeneratedProseBlockNode },
   ] = await Promise.all([
     import("@tiptap/starter-kit"),
     import("@/features/editor/SceneBeatNode"),
     import("@/features/foreshadow/marks/ForeshadowSetupMark"),
     import("@/features/foreshadow/marks/ForeshadowPayoffMark"),
     import("@/features/attribution/AuthorshipMark"),
+    import("@/features/editor/GeneratedProseBlockNode"),
   ]);
   return {
     getEditorExtensions: () => [
@@ -162,6 +164,7 @@ vi.mock("@/features/editor/extensions", async () => {
       ForeshadowSetupMark,
       ForeshadowPayoffMark,
       AuthorshipMark,
+      GeneratedProseBlockNode,
     ],
   };
 });
@@ -3037,4 +3040,75 @@ describe("分割表示の同じ場面：写しを受けた画面の undo・redo"
     },
     30_000,
   );
+});
+
+describe("分割表示の同じ場面：相手の本文の当て方", () => {
+  it("相手の写しと版の読み手の無い写しが同じ frame に重なった画面は、保存の通知の前でも記録が空", async () => {
+    harness.autoSaveDelay = 60_000;
+    const split = await openSplit();
+    const releaseFrames = holdMirrorFrames();
+    await typeIn(split.left, split.right, "[L]");
+    act(() => {
+      useSceneContentStore
+        .getState()
+        .setLiveContent(SPLIT_KEY, split.left.getJSON(), "version-less");
+    });
+    await releaseFrames();
+
+    expect(split.right.state.doc.textContent).toBe("start.[L]");
+    expect(undoDepth(split.right.state)).toBe(0);
+  }, 30_000);
+
+  it("保存の通知の本文を当てた画面は、生成ブロックに「手で直した」の印を立てない", async () => {
+    const generated = (text: string) =>
+      JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "sceneBeat",
+            attrs: { id: "b1", beatType: "free", pov: null, collapsed: false },
+            content: [{ type: "text", text: "beat" }],
+          },
+          {
+            type: "generatedProseBlock",
+            attrs: { beatId: "b1", modified: false },
+            content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+          },
+        ],
+      });
+    harness.autoSaveDelay = 60_000;
+    harness.rows[SCENE_ID] = { content: generated("ai"), version: 0 };
+    // 読込み時の配置ビートの preview の埋め戻しは、この試験の対象ではない。
+    useTreeStore.setState({
+      nodePreviews: { [SCENE_ID]: { placed: "[]", unplaced: null } },
+    });
+    const split = await openSplit({ text: "beatai" });
+    const saved = split.right.schema.nodeFromJSON(
+      JSON.parse(generated("ai の続き")),
+    );
+    act(() => {
+      announcePersistedBinding(
+        SPLIT_KEY,
+        createEditorInstanceId("other"),
+        {
+          kind: "tree",
+          id: SCENE_ID,
+          nodeType: "scene",
+          storage: "database",
+          loadedVersion: 1,
+        },
+        saved.toJSON(),
+        { baseVersion: 0, lineage: { other: 1 }, savedDoc: saved },
+      );
+    });
+
+    expect(split.right.state.doc.textContent).toBe("beatai の続き");
+    const flags: unknown[] = [];
+    split.right.state.doc.descendants((node) => {
+      if (node.type.name === "generatedProseBlock") {
+        flags.push(node.attrs.modified);
+      }
+    });
+    expect(flags).toEqual([false]);
+  }, 30_000);
 });
