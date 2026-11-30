@@ -16,14 +16,24 @@ const REVIEW_ARTIFACT_KIND: &str = "codex.structure.review-projection@1";
 const MAX_RUNS: usize = 20;
 const MAX_PROPOSALS: usize = 2_000;
 
-/// Proposals that can hold an author judgment: any decision, or a revision
-/// after the first one. Not correlated. Both columns come before the stored
-/// JSON in their rows, so the scan does not walk the payload pages.
-const MAY_HOLD_JUDGMENT: &str = "
-    SELECT proposal_id FROM narrative_proposal_decisions
-    UNION
-    SELECT proposal_id FROM narrative_proposal_revisions
-     WHERE revision_number > 1
+/// Proposals worth reading. An author's own decision or edit counts from any
+/// Run. A copy written by a carryover counts only in the latest Run, whose
+/// proposals the review marks: an older copy repeats a judgment that is still
+/// read from its author or from a newer copy, and counting it would use up the
+/// limits just by analyzing again. Each table is read once, and only rows after
+/// the first revision reach the author column behind the stored JSON.
+const JUDGED_CTES: &str = "
+    later AS MATERIALIZED (
+        SELECT proposal_id,
+               MAX(created_by IN ('codex-structure-extract',
+                                  'codex-structure-extract-dialog')) AS by_author
+          FROM narrative_proposal_revisions
+         WHERE revision_number > 1
+         GROUP BY proposal_id),
+    decided AS MATERIALIZED (
+        SELECT proposal_id, MAX(actor_kind = 'human') AS by_author
+          FROM narrative_proposal_decisions
+         GROUP BY proposal_id)
 ";
 
 const SCOPED_RUNS: &str = "
@@ -184,13 +194,17 @@ fn read_snapshot(
     // use them up. Both limits are applied after the scope, with one row beyond
     // to tell whether anything was left unread.
     let mut judged = conn.prepare(&format!(
-        "WITH scoped_runs AS ({SCOPED_RUNS})
+        "WITH scoped_runs AS ({SCOPED_RUNS}), {JUDGED_CTES}
          SELECT r.id, p.id, p.current_revision_id, s.id
          FROM scoped_runs r
          JOIN narrative_proposal_sets s
            ON s.run_id = r.id AND s.project_id = ?1 AND s.set_kind = ?3
          JOIN narrative_proposals p ON p.proposal_set_id = s.id AND p.kind = ?4
-         WHERE p.id IN ({MAY_HOLD_JUDGMENT})
+         WHERE p.id IN (SELECT proposal_id FROM later WHERE by_author
+                        UNION SELECT proposal_id FROM decided WHERE by_author)
+            OR (r.id = ?6
+                AND p.id IN (SELECT proposal_id FROM later
+                             UNION SELECT proposal_id FROM decided))
          ORDER BY r.created_at DESC, r.id DESC, p.created_at ASC, p.id ASC
          LIMIT ?5"
     ))?;
@@ -202,6 +216,7 @@ fn read_snapshot(
                 REVIEW_SET_KIND,
                 ENTITY_PROPOSAL_KIND,
                 (max_proposals + 1) as i64,
+                latest_run_id,
             ],
             |row| {
                 Ok(JudgedProposal {
