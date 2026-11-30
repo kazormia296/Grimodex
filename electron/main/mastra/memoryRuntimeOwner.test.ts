@@ -146,6 +146,103 @@ describe("MemoryRuntimeOwner", () => {
     await expect(owner.withTurn(live, work, live, scope)).resolves.toBe("done");
   });
 
+  it.each(["switch", "event"] as const)(
+    "a %s that replaces the binding releases only stale SDK work from the conversation",
+    async (boundary) => {
+      const { owner, write } = fixture();
+      const scope = {
+        workspaceId: "same-path",
+        projectId: "p",
+        threadId: "thread",
+      };
+      let oldIdentityCurrent = true;
+      const live = () => true;
+      const oldModel = deferred<void>();
+      const newModel = deferred<void>();
+      const clear = vi.fn(async () => "cleared");
+      let oldBackend!: ScopedMemoryBackend;
+      const oldTurn = owner.withTurn(
+        live,
+        async (backend) => {
+          oldBackend = backend;
+          await oldModel.promise;
+        },
+        () => oldIdentityCurrent,
+        scope,
+      );
+      owner.observeWorkspaceChange();
+      await expect(
+        owner.withObservationClear(scope, live, clear),
+      ).rejects.toThrow("MEMORY_ADMISSION_CLOSED");
+      expect(owner.inFlight).toBe(0);
+      if (boundary === "switch") {
+        const resume = owner.beginSwitch();
+        resume();
+      } else {
+        oldIdentityCurrent = false;
+        owner.observeWorkspaceChange();
+      }
+      await expect(
+        owner.withObservationClear(scope, live, clear),
+      ).resolves.toBe("cleared");
+      await expect(oldBackend.memoryMessageWrite({})).rejects.toThrow(
+        "ADAPTER_CLOSED",
+      );
+      expect(write).not.toHaveBeenCalled();
+
+      const newTurn = owner.withTurn(live, () => newModel.promise, live, scope);
+      owner.observeWorkspaceChange();
+      oldModel.resolve();
+      await expect(oldTurn).rejects.toThrow("ADAPTER_CLOSED");
+      await expect(
+        owner.withObservationClear(scope, live, clear),
+      ).rejects.toThrow("MEMORY_ADMISSION_CLOSED");
+      newModel.resolve();
+      await newTurn;
+      await expect(
+        owner.withObservationClear(scope, live, clear),
+      ).resolves.toBe("cleared");
+    },
+  );
+
+  it("an old-generation Native write blocks a clear until it settles, even if the old model is still pending", async () => {
+    const { owner, write } = fixture();
+    const scope = {
+      workspaceId: "same-path",
+      projectId: "p",
+      threadId: "thread",
+    };
+    const native = deferred<string>();
+    const model = deferred<void>();
+    const live = () => true;
+    let oldIdentityCurrent = true;
+    let writeResult!: Promise<string>;
+    write.mockReturnValueOnce(native.promise);
+    const oldTurn = owner.withTurn(
+      live,
+      async (backend) => {
+        writeResult = backend.memoryMessageWrite({});
+        await model.promise;
+      },
+      () => oldIdentityCurrent,
+      scope,
+    );
+    oldIdentityCurrent = false;
+    owner.observeWorkspaceChange();
+    const clear = vi.fn(async () => "cleared");
+    await expect(
+      owner.withObservationClear(scope, live, clear),
+    ).rejects.toThrow("MEMORY_ADMISSION_CLOSED");
+    expect(clear).not.toHaveBeenCalled();
+    native.resolve("committed");
+    await expect(writeResult).rejects.toThrow("ADAPTER_CLOSED");
+    await expect(owner.withObservationClear(scope, live, clear)).resolves.toBe(
+      "cleared",
+    );
+    model.resolve();
+    await expect(oldTurn).rejects.toThrow("ADAPTER_CLOSED");
+  });
+
   it("keeps overlapping switches and permanent closure independent of a repeated resume", async () => {
     const { owner, write, save } = fixture();
     const first = owner.beginSwitch();

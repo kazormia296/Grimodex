@@ -2274,6 +2274,7 @@ export function createMastraTurnOwner(
             workspaceId: workspacePath,
             projectId: turn.projectId,
             threadId: turn.chatSessionId,
+            signal: turn.controller.signal,
           },
         );
       })();

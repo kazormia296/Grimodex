@@ -10,6 +10,12 @@ export interface MemoryThreadScope {
   readonly threadId: string;
 }
 
+interface MemoryActivity {
+  readonly clearing?: true;
+  readonly threadKey?: string;
+  readonly workspaceIsCurrent?: () => boolean;
+}
+
 function threadKey(scope: MemoryThreadScope) {
   return JSON.stringify([scope.workspaceId, scope.projectId, scope.threadId]);
 }
@@ -19,9 +25,8 @@ export class MemoryRuntimeOwner {
   private generation = 0;
   private closed = false;
   private switches = 0;
-  private readonly pending = new Set<{ workspaceIsCurrent?: () => boolean }>();
-  private readonly threadTurns = new Map<string, number>();
-  private readonly clearing = new Set<string>();
+  private readonly pending = new Set<MemoryActivity>();
+  private readonly currentTurns = new Set<MemoryActivity>();
   private drainingOldGeneration = false;
   private readonly waiters = new Set<() => void>();
 
@@ -49,21 +54,24 @@ export class MemoryRuntimeOwner {
     )
       throw new Error("MEMORY_ADMISSION_CLOSED");
     const key = threadKey(scope);
-    if (this.threadTurns.has(key) || this.clearing.has(key))
-      throw new Error("MEMORY_ADMISSION_CLOSED");
-    this.clearing.add(key);
-    try {
-      return await this.runNative(clear, workspaceIsCurrent);
-    } finally {
-      this.clearing.delete(key);
+    for (const work of this.memoryActivity()) {
+      if (work.threadKey === key) throw new Error("MEMORY_ADMISSION_CLOSED");
     }
+    return this.runNative(clear, {
+      clearing: true,
+      threadKey: key,
+      workspaceIsCurrent,
+    });
   }
 
-  private async runNative<T>(
-    start: () => Promise<T>,
-    workspaceIsCurrent?: () => boolean,
-  ) {
-    const command = { workspaceIsCurrent };
+  private *memoryActivity() {
+    yield* this.currentTurns;
+    yield* this.pending;
+  }
+
+  private async runNative<T>(start: () => Promise<T>, source: MemoryActivity) {
+    // Each Native invocation remains distinct, including concurrent calls from one turn.
+    const command = { ...source };
     this.pending.add(command);
     try {
       return await start();
@@ -81,12 +89,15 @@ export class MemoryRuntimeOwner {
     assertTurnLive: () => void,
     work: (backend: ScopedMemoryBackend, assertScope: () => void) => Promise<T>,
     workspaceIsCurrent?: () => boolean,
-    thread?: MemoryThreadScope,
+    thread?: MemoryThreadScope & { readonly signal?: AbortSignal },
   ): Promise<T> {
     const generation = this.generation;
     let ended = false;
     const valid = () =>
-      !ended && generation === this.generation && this.accepting;
+      !ended &&
+      !thread?.signal?.aborted &&
+      generation === this.generation &&
+      this.accepting;
     const assertScope = (error = "ADAPTER_CLOSED") => {
       if (!valid()) throw new Error(error);
       assertTurnLive();
@@ -95,51 +106,48 @@ export class MemoryRuntimeOwner {
     };
     assertScope("MEMORY_ADMISSION_CLOSED");
     const key = thread && threadKey(thread);
-    if (key && this.clearing.has(key))
-      throw new Error("MEMORY_ADMISSION_CLOSED");
-    if (key) this.threadTurns.set(key, (this.threadTurns.get(key) ?? 0) + 1);
-    let commands = 0;
-    // A detached Native write may settle after the SDK has returned. The
-    // conversation stays occupied until both the last command and SDK settle.
-    const releaseTurnIfIdle = () => {
-      if (!key || !ended || commands !== 0) return;
-      const turns = this.threadTurns.get(key)!;
-      if (turns === 1) this.threadTurns.delete(key);
-      else this.threadTurns.set(key, turns - 1);
+    if (key) {
+      for (const command of this.pending) {
+        if (command.clearing && command.threadKey === key)
+          throw new Error("MEMORY_ADMISSION_CLOSED");
+      }
+    }
+    const turn = { threadKey: key, workspaceIsCurrent };
+    this.currentTurns.add(turn);
+    const forgetTurn = () => {
+      this.currentTurns.delete(turn);
     };
+    thread?.signal?.addEventListener("abort", forgetTurn, { once: true });
     try {
       const scoped = scopeMemoryBackend(this.backend, async (start) => {
         assertScope();
-        commands++;
-        try {
-          return await this.runNative(async () => {
-            const result = await start();
-            assertScope();
-            return result;
-          }, workspaceIsCurrent);
-        } finally {
-          commands--;
-          releaseTurnIfIdle();
-        }
+        return this.runNative(async () => {
+          const result = await start();
+          assertScope();
+          return result;
+        }, turn);
       });
       const result = await work(scoped, assertScope);
       assertScope();
       return result;
     } finally {
       ended = true;
-      releaseTurnIfIdle();
+      thread?.signal?.removeEventListener("abort", forgetTurn);
+      forgetTurn();
     }
   }
 
   private invalidateGeneration() {
     this.generation++;
+    // Revoked adapters cannot start another Native call. Calls they already
+    // issued remain in pending until Native actually settles.
+    this.currentTurns.clear();
     this.drainingOldGeneration = this.pending.size > 0;
   }
 
   observeWorkspaceChange() {
-    // A call can outlive its turn (and the turn owner's attached-turn table).
-    for (const command of this.pending) {
-      if (command.workspaceIsCurrent?.() === false) {
+    for (const work of this.memoryActivity()) {
+      if (work.workspaceIsCurrent?.() === false) {
         this.invalidateGeneration();
         return;
       }

@@ -3578,6 +3578,58 @@ describe("workspace lifecycle with the optional M participant", () => {
     ).resolves.toBe("cleared");
   });
 
+  it.each([false, true])(
+    "sender loss releases the SDK scope while preserving an issued Native write (%s)",
+    async (hasNativeWrite) => {
+      const model = deferred<void>();
+      const entered = deferred<ScopedMemoryBackend>();
+      const native = deferred<string>();
+      const write = vi.fn(() => native.promise);
+      const h = harness({
+        memoryOwner: new MemoryRuntimeOwner({
+          memoryMessageWrite: write,
+        } as unknown as NativeMemoryBackend),
+        runTurn: async (input) => {
+          entered.resolve(input.memory!.backend);
+          await model.promise;
+        },
+      });
+      const first = h.newContext();
+      const peer = h.newContext().context;
+      const request = startRequest(TURN_A);
+      const started = h.owner.start(first.context, request);
+      const backend = await entered.promise;
+      const pending = hasNativeWrite
+        ? backend.memoryMessageWrite({})
+        : undefined;
+      first.sender.emit("destroyed");
+      await expect(started).rejects.toThrow("sender-gone");
+      const clear = vi.fn(async () => "cleared");
+      const clearFromPeer = () =>
+        h.owner.withObservationClear!(
+          peer.callerIdentity,
+          request.projectId,
+          request.chatSessionId,
+          clear,
+        );
+      try {
+        if (pending) {
+          await expect(clearFromPeer()).rejects.toThrow(
+            "MEMORY_ADMISSION_CLOSED",
+          );
+          expect(clear).not.toHaveBeenCalled();
+          native.resolve("old write committed");
+          await expect(pending).rejects.toThrow();
+        }
+        await expect(clearFromPeer()).resolves.toBe("cleared");
+        await expect(backend.memoryMessageWrite({})).rejects.toThrow();
+        expect(write).toHaveBeenCalledTimes(hasNativeWrite ? 1 : 0);
+      } finally {
+        model.resolve();
+      }
+    },
+  );
+
   it.each(["prepare", "policy", "send", "reply", "issuer"] as const)(
     "stops a superseded M turn at the %s boundary",
     async (phase) => {
