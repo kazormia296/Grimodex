@@ -119,6 +119,7 @@ export async function saveUnplacedBeatDraftFromGrid(
     handOffSceneVersion(sceneId, {
       from: writeSnapshot.baseVersion,
       to: contentVersion,
+      unplacedBeatsDoc,
     });
     useTreeStore
       .getState()
