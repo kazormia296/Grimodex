@@ -236,6 +236,7 @@ const READ_ONLY_COMMAND_TIMEOUTS = new Map<string, number>([
   ["get_global_settings", IPC_TIMEOUT_MS],
   ["author_memory_settings_get", IPC_TIMEOUT_MS],
   ["author_memory_note_get", IPC_TIMEOUT_MS],
+  ["mastra_memory_consent_status", IPC_TIMEOUT_MS],
   // モデル能力の registry の写し（PR-C2）：main が file を読んで返すだけの読み取り専用。
   // 載せないと mutation 扱いになり、timeout が無く、workspace 切替・終了の静止を待たせる。
   ["get_model_capability_snapshot", IPC_TIMEOUT_MS],
