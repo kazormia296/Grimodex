@@ -16,6 +16,10 @@ import {
   restoreDurableMastraHistory,
   type SavedMastraStep,
 } from "../main/mastra/durableMemoryHistory.js";
+import {
+  bindCanonicalAuthorityContext,
+  type NapiBackendLike,
+} from "../shared/ipcContract.js";
 import { createMastraWriteToolDefinitions } from "../shared/mastraWriteToolDefinitions.js";
 
 export const instructions = "fixture system";
@@ -75,6 +79,33 @@ export function fixtureAudit(projectId: string, turnId: string) {
 }
 
 export type ObservedCall = Omit<MemoryStepCall, "args"> & { args: unknown };
+
+export function fixtureTreeMutation(projectId: string, requestId: string) {
+  return bindCanonicalAuthorityContext(
+    {
+      projectId,
+      requestId,
+      sessionId: `${requestId}:session`,
+      eventUid: `${requestId}:event`,
+    },
+    "human-direct",
+  );
+}
+
+export async function readFixtureScene(
+  backend: Required<Pick<NapiBackendLike, "dbExecute">>,
+  projectId: string,
+  id: string,
+) {
+  const { rows } = JSON.parse(
+    await backend.dbExecute(
+      "SELECT title, version FROM tree_nodes WHERE project_id = ? AND id = ? AND node_type = 'scene'",
+      [projectId, id],
+      "all",
+    ),
+  ) as { rows: { title: string; version: number }[] };
+  return rows.at(0);
+}
 
 /** Tool-only batches, using the test provider after the saved prefix is accepted. */
 export async function replayToolOnlyHistory(input: {

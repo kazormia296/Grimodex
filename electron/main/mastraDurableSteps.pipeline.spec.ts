@@ -25,8 +25,10 @@ import type { AgentWireArgs } from "./mastra/agentWire.js";
 import { loadMastraForTest } from "./mastra/agentModel.testSupport.js";
 import type { SavedMastraStep } from "./mastra/durableMemoryHistory.js";
 import {
+  fixtureTreeMutation,
   lostReplyError,
   missingSceneId,
+  readFixtureScene,
   replayToolOnlyHistory,
   snippetCallId,
   snippetRequestId,
@@ -56,7 +58,7 @@ async function readLines<T>(file: string): Promise<T[]> {
 async function runTurn(
   root: string,
   mode: "continuous" | "interrupt",
-  scenario: "read" | WriteScenario = "read",
+  scenario: "read" | "scene-revision" | WriteScenario = "read",
 ) {
   const dir = path.join(root, mode);
   await mkdir(dir);
@@ -367,6 +369,91 @@ it("reproduces the continuous tool-only request from durable batches after proce
     expect(await readLines(path.join(cut.dir, "sends.jsonl"))).toEqual(
       cut.sends,
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("uses current Native scene revisions to remove changed and deleted results from the next request", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "grimodex-scene-replay-"));
+  try {
+    const cut = await runTurn(root, "interrupt", "scene-revision");
+    const { workspacePath, ...scope } = cut.scope;
+    const reference = cut.sends.at(-1)!.request;
+    const recovered = inspectDatabase(
+      path.join(workspacePath, "grimodex.db"),
+      scope.runId,
+    );
+    const reopened = new Backend(path.join(cut.dir, "app-data"));
+    try {
+      await reopened.openWorkspace(workspacePath);
+      const evaluate = async ({
+        sourceBasis,
+      }: ObservedCall): Promise<"current" | "changed"> => {
+        const source = sourceBasis?.[0];
+        if (source?.sourceKind !== "tree_node" || !("version" in source))
+          throw new Error("missing the fixture scene revision");
+        const scene = await readFixtureScene(
+          reopened,
+          scope.projectId,
+          source.sourceId,
+        );
+        return scene && String(scene.version) === source.version
+          ? "current"
+          : "changed";
+      };
+      const input = {
+        scope,
+        steps: recovered.steps,
+        lastCompletedStep: Number(recovered.run?.lastCompletedStep),
+        evaluate,
+      };
+      const replay = await replayToolOnlyHistory(input);
+      expect(replay.executions).toBe(0);
+      expect(replay.external).toEqual([]);
+      expect(replay.requests).toHaveLength(1);
+      expect(requestBytes(replay.requests[0])).toBe(requestBytes(reference));
+
+      await reopened.treeNodePatch({
+        ...fixtureTreeMutation(scope.projectId, "mp9-change-beta"),
+        nodeId: "beta",
+        patch: { title: "Changed beta" },
+        baseVersion: 0,
+        bumpVersion: true,
+        updatedAt: new Date().toISOString(),
+      });
+      await reopened.treeNodeDelete({
+        ...fixtureTreeMutation(scope.projectId, "mp9-delete-gamma"),
+        nodeId: "gamma",
+      });
+
+      const changed = await replayToolOnlyHistory(input);
+      expect(changed.executions).toBe(0);
+      expect(changed.external).toEqual([]);
+      expect(changed.requests).toHaveLength(1);
+      expect(changed.requests[0].messages).toEqual(
+        reference.messages.map((message) => {
+          if (
+            message.role === "tool_result" &&
+            (message.toolUseId === "call-beta" ||
+              message.toolUseId === "call-gamma")
+          )
+            return {
+              ...message,
+              content: expect.stringContaining("source changed"),
+            };
+          return message;
+        }),
+      );
+      expect(requestBytes(changed.requests[0])).not.toContain("body for beta");
+      expect(requestBytes(changed.requests[0])).not.toContain("body for gamma");
+    } finally {
+      expect(
+        JSON.parse(await reopened.shutdownWorkspaceLifecycle()),
+      ).toMatchObject({
+        status: "closed",
+      });
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
