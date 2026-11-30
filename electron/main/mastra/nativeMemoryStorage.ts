@@ -1,4 +1,8 @@
-import { MemoryStorage, type StorageOrderBy } from "@mastra/core/storage";
+import {
+  assertActiveObservationsApplied,
+  MemoryStorage,
+  type StorageOrderBy,
+} from "@mastra/core/storage";
 import { parseStoredInstant } from "../../shared/parseStoredInstant.js";
 import type { NapiMemoryBackendLike } from "./napiMemoryBackend.js";
 
@@ -392,18 +396,29 @@ export class NativeMemoryStorage extends MemoryStorage {
     >;
   }
   async updateActiveObservations(
-    ...args: Parameters<MemoryStorage["updateActiveObservations"]>
+    input: Parameters<MemoryStorage["updateActiveObservations"]>[0],
   ): ReturnType<MemoryStorage["updateActiveObservations"]> {
-    return this.updateObservationalMemory(args) as ReturnType<
-      MemoryStorage["updateActiveObservations"]
-    >;
+    assertActiveObservationsApplied(
+      await this.commitActiveObservations(input),
+      input.id,
+    );
   }
   async commitActiveObservations(
-    ...args: Parameters<MemoryStorage["commitActiveObservations"]>
+    input: Parameters<MemoryStorage["commitActiveObservations"]>[0],
   ): ReturnType<MemoryStorage["commitActiveObservations"]> {
-    return this.updateObservationalMemory(args) as ReturnType<
-      MemoryStorage["commitActiveObservations"]
-    >;
+    return JSON.parse(
+      await this.backend.memoryObservationalMemoryWrite({
+        operation: "observe",
+        projectId: this.projectId,
+        id: input.id,
+        observations: input.observations,
+        tokenCount: input.tokenCount,
+        lastObservedAt: input.lastObservedAt.toISOString(),
+        expectedActiveObservations: input.expectedActiveObservations,
+        observedMessageIds: input.observedMessageIds,
+        observedTimezone: input.observedTimezone,
+      }),
+    ) as Awaited<ReturnType<MemoryStorage["commitActiveObservations"]>>;
   }
   async updateBufferedObservations(
     ...args: Parameters<MemoryStorage["updateBufferedObservations"]>

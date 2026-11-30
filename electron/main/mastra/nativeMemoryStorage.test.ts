@@ -18,6 +18,11 @@ function mockedStorage() {
   const method = (name: string) =>
     vi.fn(async (payload: unknown) => {
       calls.push([name, payload]);
+      if (
+        name === "omWrite" &&
+        (payload as { operation?: string }).operation === "observe"
+      )
+        return json({ applied: true });
       return json(result);
     });
   const backend = {
@@ -419,8 +424,10 @@ describe("NativeMemoryStorage", () => {
     } as never);
     await storage.updateActiveObservations({
       id: "om1",
-      activeObservations: "active",
-    } as never);
+      observations: "active",
+      tokenCount: 5,
+      lastObservedAt: new Date(0),
+    });
     await storage.setObservingFlag("om1", true as never);
     await storage.clearObservationalMemory(null, "r1");
     expect(calls).toEqual([
@@ -443,9 +450,15 @@ describe("NativeMemoryStorage", () => {
       [
         "omWrite",
         {
-          operation: "update",
+          operation: "observe",
+          projectId: "p1",
           id: "om1",
-          fields: { activeObservations: "active" },
+          observations: "active",
+          tokenCount: 5,
+          lastObservedAt: new Date(0).toISOString(),
+          expectedActiveObservations: undefined,
+          observedMessageIds: undefined,
+          observedTimezone: undefined,
         },
       ],
       [
@@ -472,14 +485,17 @@ describe("NativeMemoryStorage", () => {
       resourceId: "r1",
       config: {},
     });
-    await storage.updateActiveObservations({
+    const observation = {
       id: "om1",
-      activeObservations: "a",
-    } as never);
-    await storage.commitActiveObservations({
-      id: "om1",
-      activeObservations: "a",
-    } as never);
+      observations: "a",
+      tokenCount: 1,
+      lastObservedAt: new Date(0),
+      expectedActiveObservations: "",
+    };
+    await storage.updateActiveObservations(observation);
+    expect(await storage.commitActiveObservations(observation)).toEqual({
+      applied: true,
+    });
     await storage.updateBufferedObservations({
       id: "om1",
       bufferedObservations: "b",

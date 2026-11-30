@@ -184,6 +184,63 @@ async function openSampleWorkspace(withMemoryOwner = false) {
   };
 }
 
+async function syntheticSummaryEngine(
+  backend: NativeBackendInstance,
+  storage: NativeMemoryStorage,
+  reply: (prompt: string) => Promise<string>,
+) {
+  const { Memory } = await import("@mastra/memory");
+  const { MastraCompositeStore } = await import("@mastra/core/storage");
+  const { createMastraMemoryConfiguration } =
+    await import("./mastra/memoryConfiguration.js");
+  const { MockLanguageModelV3, convertArrayToReadableStream } =
+    await import("ai/test");
+  const model = new MockLanguageModelV3({
+    doStream: async ({ prompt }) => {
+      const summary = await reply(JSON.stringify(prompt));
+      return {
+        stream: convertArrayToReadableStream([
+          { type: "text-start", id: "reply" },
+          {
+            type: "text-delta",
+            id: "reply",
+            delta: "<observations>\n" + summary + "\n</observations>",
+          },
+          { type: "text-end", id: "reply" },
+          {
+            type: "finish",
+            finishReason: { unified: "stop", raw: "end_turn" },
+            usage: {
+              inputTokens: {
+                total: 20,
+                noCache: 20,
+                cacheRead: 0,
+                cacheWrite: 0,
+              },
+              outputTokens: { total: 7, text: 7, reasoning: 0 },
+            },
+          },
+        ]),
+      };
+    },
+  });
+  const config = createMastraMemoryConfiguration({
+    enabled: true,
+    language: "en",
+    primaryModel: model,
+    storage: new MastraCompositeStore({
+      id: "test",
+      domains: { memory: storage },
+    }),
+    vector: false,
+    backend,
+  })!;
+  config.options = { ...config.options, semanticRecall: false };
+  const om = await new Memory(config).omEngine;
+  if (!om) throw new Error("Expected observational memory");
+  return { om, model };
+}
+
 describe("Mastra memory adapters against the real Native addon", () => {
   it.each([false, true])(
     "includes stored author and observation context once in the primary request (cached=%s)",
@@ -1194,15 +1251,137 @@ describe("Mastra memory adapters against the real Native addon", () => {
     ).rejects.toThrow(/invalid-request/);
   });
 
+  it("commits a synchronous SDK observation with its cursor and rejects competing or erased observations", async () => {
+    const ws = await openSampleWorkspace();
+    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const resourceId = "observer-resource";
+    const threadId = "observer-thread";
+    const now = new Date("2026-01-01T00:00:00Z");
+    await storage.saveResource({
+      resource: { id: resourceId, createdAt: now, updatedAt: now },
+    });
+    await storage.saveThread({
+      thread: {
+        id: threadId,
+        resourceId,
+        title: "Notes",
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    const text = "The brass key is in the cellar.";
+    const hiddenTool = "synthetic-tool-body";
+    const summary = "* 🟡 The cellar holds the brass key.";
+    const { om, model } = await syntheticSummaryEngine(
+      ws.backend,
+      storage,
+      async (prompt) => {
+        expect(prompt).toContain(text);
+        expect(prompt).not.toContain(hiddenTool);
+        return summary;
+      },
+    );
+    const result = await om.observe({
+      force: true,
+      threadId,
+      resourceId,
+      messages: [
+        {
+          id: "author-note",
+          role: "user",
+          threadId,
+          resourceId,
+          createdAt: now,
+          content: { format: 2, parts: [{ type: "text", text }] },
+        },
+        {
+          id: "tool",
+          role: "assistant",
+          threadId,
+          resourceId,
+          createdAt: now,
+          content: {
+            format: 2,
+            parts: [
+              {
+                type: "tool-invocation",
+                toolInvocation: {
+                  state: "result",
+                  toolCallId: "call",
+                  toolName: "synthetic",
+                  args: {},
+                  result: hiddenTool,
+                },
+              },
+            ],
+          },
+        },
+      ],
+    });
+    expect(model.doStreamCalls).toHaveLength(1);
+    expect(result.observed).toBe(true);
+    const saved = await om.getRecord(threadId, resourceId);
+    if (!saved) throw new Error("Missing saved observation");
+    expect(saved.activeObservations).toContain(summary);
+    expect(saved.activeObservations).not.toContain(hiddenTool);
+    expect(saved.lastObservedAt).toEqual(now);
+    expect(saved.observedMessageIds).toContain("author-note");
+    expect(saved.observationTokenCount).toBeGreaterThan(0);
+    expect(saved.totalTokensObserved).toBe(saved.observationTokenCount);
+    expect(saved.pendingMessageTokens).toBe(0);
+
+    const input = {
+      id: saved.id,
+      expectedActiveObservations: saved.activeObservations,
+      observations: "updated observation",
+      tokenCount: 5,
+      lastObservedAt: new Date(0),
+    };
+    const competing = await Promise.all([
+      storage.commitActiveObservations(input),
+      storage.commitActiveObservations(input),
+    ]);
+    expect(competing).toEqual(
+      expect.arrayContaining([
+        { applied: true },
+        { applied: false, reason: "conflict" },
+      ]),
+    );
+    const updated = await om.getRecord(threadId, resourceId);
+    if (!updated) throw new Error("Missing updated observation");
+    expect(updated.totalTokensObserved).toBe(saved.totalTokensObserved + 5);
+    expect(updated.lastObservedAt).toEqual(now);
+    expect(updated.observedMessageIds).toEqual(saved.observedMessageIds);
+    const reflected = await storage.createReflectionGeneration({
+      currentRecord: updated,
+      reflection: "reflected",
+      tokenCount: 2,
+      newRecordId: "next-generation",
+    });
+    expect(await storage.commitActiveObservations(input)).toEqual({
+      applied: false,
+      reason: "retired",
+    });
+    await expect(storage.updateActiveObservations(input)).rejects.toThrow(
+      /superseded/,
+    );
+    expect(await om.getRecord(threadId, resourceId)).toEqual(reflected);
+    const outside = new NativeMemoryStorage(ws.backend, "another-project");
+    await expect(
+      outside.commitActiveObservations({ ...input, id: reflected.id }),
+    ).rejects.toThrow();
+    await om.clear(threadId, resourceId);
+    await expect(
+      storage.commitActiveObservations({ ...input, id: reflected.id }),
+    ).rejects.toThrow(/not-found/);
+    expect(
+      await storage.getObservationalMemoryHistory(threadId, resourceId),
+    ).toEqual([]);
+  });
+
   it("commits a synchronous SDK reflection once and preserves observations appended during its model call", async () => {
     const ws = await openSampleWorkspace();
     const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
-    const { Memory } = await import("@mastra/memory");
-    const { MastraCompositeStore } = await import("@mastra/core/storage");
-    const { createMastraMemoryConfiguration } =
-      await import("./mastra/memoryConfiguration.js");
-    const { MockLanguageModelV3, convertArrayToReadableStream } =
-      await import("ai/test");
     const resourceId = "reflect-resource";
     const threadId = "reflect-thread";
     const now = new Date("2026-01-01T00:00:00Z");
@@ -1242,8 +1421,10 @@ describe("Mastra memory adapters against the real Native addon", () => {
     };
     const tail = "The tower door is locked.";
     const summary = "The telescope is upstairs.";
-    const model = new MockLanguageModelV3({
-      doStream: async () => {
+    const { om, model } = await syntheticSummaryEngine(
+      ws.backend,
+      storage,
+      async () => {
         await storage.insertObservationalMemoryRecord({
           ...snapshot,
           isReflecting: true,
@@ -1259,46 +1440,9 @@ describe("Mastra memory adapters against the real Native addon", () => {
           bufferedReflection: "Superseded preparation",
           isBufferingReflection: true,
         });
-        return {
-          stream: convertArrayToReadableStream([
-            { type: "text-start", id: "reply" },
-            {
-              type: "text-delta",
-              id: "reply",
-              delta: "<observations>\n" + summary + "\n</observations>",
-            },
-            { type: "text-end", id: "reply" },
-            {
-              type: "finish",
-              finishReason: { unified: "stop", raw: "end_turn" },
-              usage: {
-                inputTokens: {
-                  total: 20,
-                  noCache: 20,
-                  cacheRead: 0,
-                  cacheWrite: 0,
-                },
-                outputTokens: { total: 7, text: 7, reasoning: 0 },
-              },
-            },
-          ]),
-        };
+        return summary;
       },
-    });
-    const config = createMastraMemoryConfiguration({
-      enabled: true,
-      language: "en",
-      primaryModel: model,
-      storage: new MastraCompositeStore({
-        id: "test",
-        domains: { memory: storage },
-      }),
-      vector: false,
-      backend: ws.backend,
-    })!;
-    config.options = { ...config.options, semanticRecall: false };
-    const om = await new Memory(config).omEngine;
-    if (!om) throw new Error("Expected observational memory");
+    );
     const result = await om.reflect(threadId, resourceId);
     expect(model.doStreamCalls).toHaveLength(1);
     expect(result.reflected).toBe(true);

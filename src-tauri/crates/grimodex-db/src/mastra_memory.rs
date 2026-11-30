@@ -1620,6 +1620,7 @@ pub enum ObservationalMemoryWriteCommand {
         record: Value,
     },
     Reflect(ReflectionGeneration),
+    Observe(ActiveObservationCommit),
     Update {
         id: String,
         fields: Map<String, Value>,
@@ -1641,6 +1642,19 @@ pub struct ReflectionGeneration {
     reflection: String,
     token_count: i64,
     new_record_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ActiveObservationCommit {
+    id: String,
+    project_id: String,
+    observations: String,
+    token_count: i64,
+    last_observed_at: String,
+    expected_active_observations: Option<String>,
+    observed_message_ids: Option<Vec<String>>,
+    observed_timezone: Option<String>,
 }
 
 pub fn resource_read(db: &Database, request: ResourceReadCommand) -> Result<Value> {
@@ -1957,6 +1971,79 @@ fn om_json_select() -> String {
     format!("json_object({props})")
 }
 
+fn commit_active_observations(db: &Database, input: ActiveObservationCommit) -> Result<Value> {
+    require_id(&input.id)?;
+    require_id(&input.project_id)?;
+    if input.token_count < 0 {
+        return refuse(MemoryRefusal::InvalidRequest);
+    }
+    let new_cursor = normalized_time(&input.last_observed_at)?;
+    let new_cursor_ms = parsed_time(&new_cursor).ok_or(MemoryRefusal::InvalidRequest)?;
+    let ids = input
+        .observed_message_ids
+        .map(serde_json::to_value)
+        .transpose()?;
+    with_immediate_transaction(db, |conn| {
+        let (thread, resource): (Option<String>, String) = conn
+            .query_row(
+                "SELECT m.thread_id,m.resource_id FROM mastra_observational_memory m
+             JOIN mastra_resources r ON m.resource_id=r.id WHERE m.id=?1 AND r.project_id=?2",
+                params![input.id, input.project_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(MemoryRefusal::NotFound)?;
+        let (scope, thread, project) = observational_scope(conn, thread.as_deref(), &resource)?;
+        let owner = thread.as_deref().or(project.as_deref());
+        let head = recent_om_records(conn, &scope, owner, &resource, 1, false)?.pop();
+        let Some(head) = head.filter(|head| head["id"] == input.id) else {
+            return Ok(json!({"applied":false,"reason":"retired"}));
+        };
+        if input
+            .expected_active_observations
+            .as_deref()
+            .is_some_and(|expected| head["activeObservations"] != expected)
+        {
+            return Ok(json!({"applied":false,"reason":"conflict"}));
+        }
+        let cursor = match head["lastObservedAt"].as_str() {
+            Some(stored)
+                if parsed_time(stored).ok_or(MemoryRefusal::InvalidRequest)? >= new_cursor_ms =>
+            {
+                stored
+            }
+            _ => &new_cursor,
+        };
+        if head["activeObservations"] == input.observations
+            && head["observationTokenCount"] == input.token_count
+            && head["lastObservedAt"] == cursor
+            && head["pendingMessageTokens"] == 0
+            && ids
+                .as_ref()
+                .is_none_or(|ids| head["observedMessageIds"] == *ids)
+            && input
+                .observed_timezone
+                .as_deref()
+                .is_none_or(|tz| head["observedTimezone"] == tz)
+        {
+            return Ok(json!({"applied": true}));
+        }
+        let total = head["totalTokensObserved"]
+            .as_i64()
+            .and_then(|n| n.checked_add(input.token_count))
+            .ok_or(MemoryRefusal::InvalidRequest)?;
+        conn.execute(
+            "UPDATE mastra_observational_memory SET active_observations=?2, observation_token_count=?3,
+             total_tokens_observed=?4, pending_message_tokens=0, last_observed_at=?5, updated_at=?6,
+             observed_message_ids_json=coalesce(?7,observed_message_ids_json),
+             observed_timezone=coalesce(?8,observed_timezone) WHERE id=?1",
+            params![input.id,input.observations,input.token_count,total,cursor,now_iso(),
+                    ids.as_ref().map(serde_json::to_string).transpose()?,input.observed_timezone],
+        )?;
+        Ok(json!({"applied":true}))
+    })
+}
+
 fn reflect_observations(db: &Database, input: ReflectionGeneration) -> Result<Value> {
     require_id(&input.id)?;
     require_id(&input.resource_id)?;
@@ -2059,6 +2146,7 @@ pub fn observational_memory_write(
 ) -> Result<Value> {
     match request {
         ObservationalMemoryWriteCommand::Reflect(input) => reflect_observations(db, input),
+        ObservationalMemoryWriteCommand::Observe(input) => commit_active_observations(db, input),
         ObservationalMemoryWriteCommand::Save { record } => {
             if !record.is_object() {
                 return refuse(MemoryRefusal::InvalidRequest);
