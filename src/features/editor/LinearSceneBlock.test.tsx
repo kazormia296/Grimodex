@@ -1273,6 +1273,8 @@ describe("LinearSceneBlock: 未配置ビートだけの変更", () => {
       expect(lastEditor().isEditable).toBe(true);
       expect(getDocText(lastEditor().state.doc)).toContain("主人公は");
     });
+    // 模擬は描画中に編集可能にするので、受け手と購読を登録する effect まで待つ。
+    await act(async () => {});
     return utils;
   }
 
@@ -1653,6 +1655,8 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
       expect(lastEditor().isEditable).toBe(true);
       expect(getDocText(lastEditor().state.doc)).toContain("主人公は");
     });
+    // 模擬は描画中に編集可能にするので、受け手と購読を登録する effect まで待つ。
+    await act(async () => {});
     return utils;
   }
   const gridAdd = async () => {
