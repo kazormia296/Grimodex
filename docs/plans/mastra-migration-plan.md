@@ -566,6 +566,7 @@
 - 条件：
   - `add-electron-command` の手順と `ipcContract` の試験。main で引数を再検証。restricted で拒否。
   - consent が無いと背景の route が動かない試験。
+  - MCP の会話一覧・全履歴・アンカー履歴は、本番 schema に同じ作品のメモ・要約・vector がある状態でも、通常の会話情報だけを返す。[読み取り処理の回帰試験](../../src-tauri/crates/grimodex-mcp/src/tools/chat.rs)
   - `buildArchive.ts`／`chatSerializer.ts` が、OM・WM の表（`mastra_resources`、`mastra_observational_memory`）を出さない試験。
     vector の扱いは U-19。
 - 旗：M 閉。
