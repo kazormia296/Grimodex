@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { describe, expect, it, vi } from "vitest";
 import { loadEditorDocument, targetFromTab } from "./loadEditorDocument";
 
@@ -91,7 +92,12 @@ describe("loadEditorDocument", () => {
     );
 
     expect(getSnippet).toHaveBeenCalledWith("project-1", "snippet-1");
-    expect(loaded.content).toBe("<p>snippet</p>");
+    expect(loaded.content).toMatchObject({
+      type: "doc",
+      content: [
+        { type: "paragraph", content: [{ type: "text", text: "snippet" }] },
+      ],
+    });
     expect(loaded.binding).toEqual({
       kind: "snippet",
       id: "snippet-1",
