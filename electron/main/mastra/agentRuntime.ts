@@ -300,7 +300,8 @@ async function createAgent(
       const reflector = createSummaryModel(summary.reflector);
       config.memory = new Memory(
         createMastraMemoryConfiguration({
-          ...persistence,
+          storage: persistence.storage,
+          vector: persistence.vector,
           enabled: true,
           language: summary.language,
           primaryModel: observer,
@@ -316,7 +317,8 @@ async function createAgent(
       );
     } else {
       config.memory = new Memory({
-        ...persistence,
+        storage: persistence.storage,
+        vector: persistence.vector,
         options: {
           generateTitle: false,
           semanticRecall: false,
