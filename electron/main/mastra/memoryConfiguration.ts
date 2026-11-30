@@ -10,6 +10,8 @@ const nativeEmbeddingDimensions = new Map<string, number>([
   ["en", 384],
 ]);
 
+export const MEMORY_RECENT_MESSAGES = 10;
+
 type MemoryOptions = NonNullable<
   NonNullable<ConstructorParameters<typeof Memory>[0]>["options"]
 >;
@@ -130,40 +132,54 @@ export function createMastraMemoryConfiguration(
   };
   const summaryOptions = {
     maxRetries: 0,
+    continuationHints: true,
     instruction: language === "ja" ? observationInstructionJa : undefined,
   } satisfies ObservationalMemoryOptions["observation"] &
     ObservationalMemoryOptions["reflection"];
   const options: ExplicitMemoryOptions = {
+    lastMessages: MEMORY_RECENT_MESSAGES,
     generateTitle: false,
     observationalMemory: {
       ...(input.summaryModels
         ? {}
         : { model: resolveMemoryModel(input.primaryModel, input.memoryModel) }),
       retrieval: false,
+      scope: "thread",
+      shareTokenBudget: false,
       hooks: { beforeObservation },
       observation: {
         ...summaryOptions,
+        messageTokens: 30_000,
+        maxTokensPerBatch: 10_000,
         bufferTokens: false,
         observeAttachments: false,
+        observeOnContextOverflow: true,
         manageWorkingMemory: false,
         threadTitle: false,
         bufferOnIdle: false,
         ...(input.summaryModels ? { model: input.summaryModels.observer } : {}),
-        ...(input.summaryModels?.observerAvailable === false
-          ? { failurePolicy: "continue" as const }
-          : {}),
+        failurePolicy:
+          input.summaryModels?.observerAvailable === false
+            ? "continue"
+            : "abort",
       },
       reflection: {
         ...summaryOptions,
+        observationTokens: 40_000,
         ...(input.summaryModels
           ? { model: input.summaryModels.reflector }
           : {}),
-        ...(input.summaryModels?.reflectorAvailable === false
-          ? { failurePolicy: "continue" as const }
-          : {}),
+        failurePolicy:
+          input.summaryModels?.reflectorAvailable === false
+            ? "continue"
+            : "abort",
       },
     },
-    semanticRecall: input.semanticRecall ?? { scope: "thread" },
+    semanticRecall: input.semanticRecall ?? {
+      scope: "thread",
+      topK: 4,
+      messageRange: { before: 1, after: 1 },
+    },
     workingMemory: {
       // Keep author preferences out of model input until the manual editor is available.
       enabled: false,

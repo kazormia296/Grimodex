@@ -58,19 +58,38 @@ describe("Mastra memory configuration", () => {
 
   it("sets the active memory options explicitly", () => {
     const options = memoryConfig("ja").options!;
+    expect(options.lastMessages).toBe(10);
     expect(options.generateTitle).toBe(false);
     expect(options.observationalMemory).toMatchObject({
       model: { modelId: "primary" },
       retrieval: false,
+      scope: "thread",
+      shareTokenBudget: false,
       observation: {
+        messageTokens: 30_000,
+        maxTokensPerBatch: 10_000,
         bufferTokens: false,
         bufferOnIdle: false,
         observeAttachments: false,
+        observeOnContextOverflow: true,
         manageWorkingMemory: false,
         threadTitle: false,
+        maxRetries: 0,
+        continuationHints: true,
+        failurePolicy: "abort",
+      },
+      reflection: {
+        observationTokens: 40_000,
+        maxRetries: 0,
+        continuationHints: true,
+        failurePolicy: "abort",
       },
     });
-    expect(options.semanticRecall).toMatchObject({ scope: "thread" });
+    expect(options.semanticRecall).toEqual({
+      scope: "thread",
+      topK: 4,
+      messageRange: { before: 1, after: 1 },
+    });
     expect(options.workingMemory).toMatchObject({
       enabled: false,
       scope: "resource",

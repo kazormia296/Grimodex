@@ -44,7 +44,10 @@ import type {
 } from "./agentWire.js";
 import type { ScopedMemoryBackend } from "./napiMemoryBackend.js";
 import { createDurableMemorySteps } from "./durableMemorySteps.js";
-import { createMastraMemoryConfiguration } from "./memoryConfiguration.js";
+import {
+  createMastraMemoryConfiguration,
+  MEMORY_RECENT_MESSAGES,
+} from "./memoryConfiguration.js";
 import { NativeMemoryStorage } from "./nativeMemoryStorage.js";
 import { NativeMemoryVector } from "./nativeMemoryVector.js";
 import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "../../shared/mastraWriteToolDefinitions.js";
@@ -320,6 +323,7 @@ async function createAgent(
         storage: persistence.storage,
         vector: persistence.vector,
         options: {
+          lastMessages: MEMORY_RECENT_MESSAGES,
           generateTitle: false,
           semanticRecall: false,
           observationalMemory: false,
