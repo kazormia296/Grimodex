@@ -468,6 +468,7 @@ describe("NativeMemoryStorage", () => {
     await storage.getObservationalMemoryHistory(null, "r1", 10);
     const initial = await storage.initializeObservationalMemory({
       scope: "resource",
+      threadId: null,
       resourceId: "r1",
       config: {},
     });

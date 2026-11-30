@@ -1139,6 +1139,16 @@ describe("Mastra memory adapters against the real Native addon", () => {
       ),
     ).toEqual(result.record);
     expect(await om.getRecord(threadId, resourceId)).toEqual(result.record);
+    const [left, right] = await Promise.all([
+      reflectAgain(result.record, "parallel-left"),
+      reflectAgain(result.record, "parallel-right"),
+    ]);
+    expect(left).toEqual(right);
+    expect(["parallel-left", "parallel-right"]).toContain(left.id);
+    expect(left.generationCount).toBe(2);
+    expect(
+      await storage.getObservationalMemoryHistory(threadId, resourceId),
+    ).toHaveLength(3);
     await om.clear(threadId, resourceId);
     expect(await reflectAgain(result.record, "cleared")).toEqual(result.record);
     expect(

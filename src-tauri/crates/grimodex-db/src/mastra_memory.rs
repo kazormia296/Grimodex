@@ -2129,17 +2129,17 @@ pub fn observational_memory_write(
                     };
                 };
                 let current: Value = serde_json::from_str(&raw)?;
+                observational_scope(
+                    conn,
+                    current.get("threadId").and_then(Value::as_str),
+                    current["resourceId"].as_str().unwrap_or_default(),
+                )?;
                 if !current["supersededBy"].is_null() {
                     if releasing_reflector {
                         return Ok(current);
                     }
                     return refuse(MemoryRefusal::InvalidRequest);
                 }
-                observational_scope(
-                    conn,
-                    current.get("threadId").and_then(Value::as_str),
-                    current["resourceId"].as_str().unwrap_or_default(),
-                )?;
                 let mut assignments = Vec::new();
                 let mut values = Vec::new();
                 for (key, value) in fields {
