@@ -54,7 +54,20 @@ const stableEditor = {
   getHTML: () => editorHtml,
   getJSON: () => ({}),
   getText: () => "",
-  commands: { setContent: setContentMock },
+  // 写しと再読込は chain().setMeta().setContent().run() で当てる。
+  chain: () => {
+    const chain = {
+      setMeta: () => chain,
+      setContent: (...args: unknown[]) => {
+        setContentMock(...args);
+        return chain;
+      },
+      run: () => true,
+    };
+    return chain;
+  },
+  // 写しを受けた後に元に戻すの記録を空にする。
+  commands: { command: () => true },
   on: onMock,
   off: offMock,
   setEditable: vi.fn(),
@@ -75,14 +88,6 @@ vi.mock("@/features/timelapse/recorder", () => ({
   breakTimelapseDocumentCapture: vi.fn(),
   isTimelapseReplacementFenceActiveForDocument: vi.fn(() => false),
   subscribeTimelapseReplacementFence: vi.fn(() => () => {}),
-}));
-
-vi.mock("@tiptap/starter-kit", () => ({
-  default: { configure: () => ({}) },
-}));
-
-vi.mock("@/features/attribution/AuthorshipMark", () => ({
-  AuthorshipMark: {},
 }));
 
 vi.mock("@/features/attribution/useAttribution", () => ({

@@ -284,6 +284,7 @@ export async function autoApplyProseProposal(
     from: version,
     to: persisted.contentVersion,
     content: nextDoc.toJSON(),
+    unplacedBeatsDoc,
   });
 
   // If any live editor shows this scene (tab pane or linear-mode block),

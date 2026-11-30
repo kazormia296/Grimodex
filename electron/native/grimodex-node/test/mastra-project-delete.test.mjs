@@ -47,7 +47,7 @@ function storedMemory(workspace, projects) {
   );
 }
 
-test("project deletion removes its stored memory rows and preserves the other project's search", async (t) => {
+async function projectsWithMemory(t) {
   const root = mkdtempSync(join(tmpdir(), "grimodex-mastra-project-delete-"));
   const backend = new Backend(join(root, "app-data"));
   const workspace = join(root, "workspace");
@@ -143,6 +143,20 @@ test("project deletion removes its stored memory rows and preserves the other pr
     );
   }
 
+  return {
+    backend,
+    workspace,
+    projects,
+    removed,
+    retained,
+    removedBefore,
+    retainedBefore,
+  };
+}
+
+test("project deletion removes its stored memory rows and preserves the other project's search", async (t) => {
+  const { backend, workspace, projects, removed, retained, retainedBefore } =
+    await projectsWithMemory(t);
   await backend.projectDelete({ projectId: removed });
   const [removedAfter, retainedAfter] = storedMemory(workspace, projects);
   assert.deepEqual(removedAfter, []);
@@ -161,4 +175,55 @@ test("project deletion removes its stored memory rows and preserves the other pr
   assert.deepEqual(hits, [
     { id: `chunk-${retained}`, score: 1, messageId, metadata: { messageId } },
   ]);
+});
+
+test("clearing a project's chat history removes conversation memory and keeps the author's project notes", async (t) => {
+  const {
+    backend,
+    workspace,
+    projects,
+    removed,
+    retainedBefore,
+    removedBefore,
+  } = await projectsWithMemory(t);
+  await backend.memoryThreadWrite({
+    operation: "save",
+    thread: {
+      id: "second-conversation",
+      resourceId: `resource-${removed}`,
+      title: "Another conversation",
+    },
+  });
+  const sessionIds = async () =>
+    JSON.parse(
+      await backend.dbExecute(
+        "SELECT id FROM chat_sessions WHERE project_id=? ORDER BY id",
+        [removed],
+        "all",
+      ),
+    ).rows.map(({ id }) => id);
+  assert.deepEqual(await sessionIds(), [
+    "second-conversation",
+    `thread-${removed}`,
+  ]);
+  assert.deepEqual(
+    JSON.parse(
+      await backend.chatProjectHistoryClear({
+        expectedWorkspacePath: workspace,
+        projectId: removed,
+      }),
+    ),
+    { deletedSessions: 2 },
+  );
+  assert.deepEqual(await sessionIds(), []);
+  const [cleared, other] = storedMemory(workspace, projects);
+  assert.deepEqual(
+    cleared,
+    removedBefore.filter(({ kind }) => kind === "resource"),
+  );
+  assert.deepEqual(other, retainedBefore);
+  assert.deepEqual(
+    JSON.parse(await backend.memoryVectorQuery(`${removed}:memory`, [0, 1], 1)),
+    [],
+  );
 });
