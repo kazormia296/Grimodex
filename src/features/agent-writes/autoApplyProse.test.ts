@@ -32,7 +32,7 @@ const h = vi.hoisted(() => ({
         origin?: "human" | "ai-apply";
         timelapseSteps?: readonly unknown[];
       },
-    ) => {},
+    ) => ({ contentVersion: 1 }),
   ),
   agentAcceptProseStage: vi.fn(async () => ({})),
   setLiveContent: vi.fn(),
@@ -174,6 +174,7 @@ describe("autoApplyProseProposal — append", () => {
     });
     h.persistSceneBody.mockImplementation(async () => {
       order.push("persist");
+      return { contentVersion: 1 };
     });
     await autoApplyProseProposal(proposal());
     expect(order).toEqual(["accept", "persist"]);

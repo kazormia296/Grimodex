@@ -54,6 +54,7 @@ import {
 } from "@/features/editor/editorSaveRegistry";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { subscribeLiveContentRafCoalesced } from "@/features/editor/sceneContentStore";
+import { onSceneVersionHandoff } from "@/features/editor/sceneVersionHandoff";
 import {
   externalDocumentStateKey,
   useExternalWriteStore,
@@ -695,6 +696,55 @@ function MountedSceneBlock({
       markUnsaved();
     });
   }, [inputProjectionReady, markUnsaved, sceneId]);
+
+  // Grid や AI の反映が画面を通さず場面を書いた後の版を引き継ぐ。受け手の版が書き手の
+  // 基点と同じ時だけ。本文もある時は、未保存・変換中でなければ本文を当ててから版を進める
+  // （版だけ先に進めると、次の保存が反映された本文を上書きする）。
+  useEffect(() => {
+    if (!inputProjectionReady) return;
+    return onSceneVersionHandoff(sceneId, ({ from, to, content }) => {
+      const currentEditor = editorRef.current;
+      if (loadFailedRef.current || sceneVersionRef.current !== from) return;
+      if (content) {
+        if (
+          !currentEditor ||
+          currentEditor.isDestroyed ||
+          isDirtyRef.current ||
+          isEditorComposing(currentEditor)
+        ) {
+          return;
+        }
+        const finishExternalUpdate = beginApplyingExternalUpdate();
+        try {
+          runProgrammaticProjectionUpdate(() => {
+            currentEditor.commands.setContent(content, {
+              emitUpdate: false,
+              errorOnInvalidContent: true,
+            });
+          });
+          discardPendingForeshadowRefresh(currentEditor);
+        } catch (error) {
+          debugLog.error(
+            "LinearSceneBlock",
+            `version handoff failed ${sceneId.slice(0, 8)}`,
+            errorDetail(error),
+          );
+          return;
+        } finally {
+          finishExternalUpdate();
+        }
+        const count = getDocText(currentEditor.state.doc).length;
+        setCharCount(count);
+        useTreeStore.getState().setCharCount(sceneId, count);
+      }
+      sceneVersionRef.current = to;
+    });
+  }, [
+    beginApplyingExternalUpdate,
+    inputProjectionReady,
+    runProgrammaticProjectionUpdate,
+    sceneId,
+  ]);
 
   const loadedFenceDocumentKey = inputProjectionReady ? documentKey : null;
   const loadedFenceProjectId = inputProjectionReady ? loadedProjectId : null;

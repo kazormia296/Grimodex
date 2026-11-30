@@ -5,6 +5,7 @@ import { getEditorExtensions } from "@/features/editor/extensions";
 import { loadSceneFull } from "@/features/tree/api";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { persistSceneBody } from "@/features/editor/persistSceneBody";
+import { handOffSceneVersion } from "@/features/editor/sceneVersionHandoff";
 import { agentAcceptProseStage } from "@/features/agent-writes/prose";
 import { useTreeStore } from "@/features/tree/treeStore";
 import {
@@ -273,10 +274,16 @@ export async function autoApplyProseProposal(
   // + Narrative Change Feed are one atomic SQLite transaction.
   // 版（baseVersion）は付けない。提案の確定が書込みより先なので、版で拒まれると
   // 「確定済みなのに未反映」になる。
-  await persistSceneBody(sceneId, nextDoc, {
+  const persisted = await persistSceneBody(sceneId, nextDoc, {
     origin: "ai-apply",
     timelapseSteps: tr.steps.map((step) => step.toJSON()),
     unplacedBeatsDoc,
+  });
+  // linear の画面は、下の写しでは版が進まない。本文と版を一緒に引き継ぐ。
+  handOffSceneVersion(sceneId, {
+    from: version,
+    to: persisted.contentVersion,
+    content: nextDoc.toJSON(),
   });
 
   // If any live editor shows this scene (tab pane or linear-mode block),
