@@ -4,10 +4,11 @@
 - 改訂の記録（2026-11-27、ユーザー確認済み、4c-2）：Q5 の停止通知までの窓と、会話・表示対象・model／接続先・scene の変更中も開始時の値で継続する条件を追記。
 - 改訂の記録（2026-11-21、ユーザー確認済み）：[MP-4 の判断](mastra-mp4-decisions.md)の決定 3 と回答 3 により、T13・D16・W11 と残るリスクの 1 行を足し、chat IR の文言を「IR を開ける lane まで閉（MP-4 を含む）」に揃えた。
 - 改訂の記録（2026-11-26、ユーザー確認済み）：[MP-5 の判断](mastra-mp5-decisions.md)の Q2 により、W12 を足した。
+- 改訂の記録（2026-11-29、問 45 の 2）：X10 と D10 に、発言削除時に対象会話の要約全世代を消去する条件と、手入力メモの保持を反映した。
 - 同時の回答：
   - 残るリスクのうち、次の 3 つを、旗を開ける前の受入れの条件に上げる。
     - P5(c)：tool の本文を observer と題名から絞る。
-    - X10：message の削除で、由来する OM の部分を消す。
+    - X10：message 削除時の OM の消去を確かめる。方式は 2026-11-29 の問 45 の 2 で決定した。
     - X13：実 key で、token 数の POST が起きないことを測る。実在の provider へ送る測定で、U-18 として承認された。
   - 選ばれなかった残るリスクは、開示して受け入れる。
   - 旗 L・M の新しい `PrePublicationEntry`（closed gate。開けられるのは journey の seam だけ）は、U-3 の承認に含める。
@@ -52,7 +53,7 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 | X7  | semantic recall の索引（vector の保存）          | 無し                                            | `mastra_memory_vectors`（新）       | T4、T7、T12     |
 | X8  | observer への attachment（画像・PDF）            | 利用者の provider                               | 同上（X1）                          | T12             |
 | X9  | 既存 session への OM の初回投入                  | 利用者の provider                               | `mastra_observational_memory`       | T2              |
-| X10 | message 削除後の OM・WM・索引の消去／再構築      | 利用者の provider（再構築する場合）             | OM、WM、vector                      | T2、T7          |
+| X10 | 発言削除時の OM と索引の消去、手入力 WM の保持    | 端末内                                           | OM、WM、vector                      | T2、T7          |
 | X11 | 画像 URL の直接 GET（`probe-image-size`）        | 画像 URL のホスト（第三者）                     | 無し                                | T1              |
 | X12 | core の asset download（`fetch`）                | 画像 URL のホスト                               | 無し                                | T1              |
 | X13 | provider 3 社への attachment の token 数の POST  | `api.openai.com` ほか 2 社                      | 無し                                | T1、T10         |
@@ -124,7 +125,7 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 - データ：**message 本文（chunk）が vector の metadata `content` に入る**（実行。S-M9）。
 - 削除：`deleteVectors({filter:{message_id:{$in:[…]}}})` は呼ばれたが、対応する vector が無く検証できなかった（実行。S-M12）。
   **assistant の vector の message_id が storage の統合行の id と食い違い、hit が orphan になりうる**（実行。S-M9 追補。原因の確定は未了）。
-- 決定：metadata に本文が入ることを許し、削除・export・backup の範囲に含める（2026-11-18）。削除の保証は message_id の対応づけが前提（R-15、U-13）。
+- 決定：metadata に本文が入ることを許す（2026-11-18）。vector とその metadata は削除と自動バックアップの対象とし、作品 ZIP から除く（問 45 の 10）。削除の保証は message_id の対応づけが前提（R-15、P3）。
 - 根拠：S-M9、S-M12。
 
 **X8 observer への attachment（画像・PDF）**
@@ -139,12 +140,11 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 - 止め方：`commitActiveObservations({observedMessageIds:[全 id]})` で record を seed すると observer 呼出しは 0 回（実行。S-M5）。seed の実装は未。
 - 根拠：S-M5。
 
-**X10 message 削除後の OM・WM・索引の消去／再構築**
+**X10 発言削除時の OM と索引の消去、手入力 WM の保持**
 
-- 事実：`deleteMessages` 後も OM の `activeObservations`・`observedMessageIds`・WM が残り、adapter に OM／WM の無効化は届かない。
+- spike の結果：`deleteMessages` 後も OM の `activeObservations`・`observedMessageIds`・WM が残り、adapter に OM／WM の無効化は届かない。
   `deleteThread` では OM record は消え、WM（resource）は残る（実行。S-M12）。
-- 決定：由来する OM の部分だけ消し、再構築しない（P4）。project 削除では WM と OM を必ず消す（P3）。
-  部分削除の方式と、WM の扱いは**未設計**（R-16、U-13）。再構築の起動・取消し・終了証跡も未設計。
+- 決定（問 45 の 2）：要約済みの発言を削除した場合や、要約済みか判定できない場合は、対象会話の OM 全世代と付随するメタデータを消去する。発言が未要約と確認できた場合は OM を保持する。発言削除時は手入力の WM を保持する。消去時の要約の初期投入は行わず、残った発言を通常の観測へ渡す。project 削除は P3 に従う。
 - 根拠：S-M12、設計 §13。
 
 ### 2.3 B. 直接通信（Rust を経由しない）と、止める手当て（X11〜X20）
@@ -292,7 +292,7 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 | D7  | resource＝project。WM は嗜好・文体の template だけ。recall と OM は thread scope（P13）。OM の `retrieval` は off 固定。`workingMemory.agentManaged:false`（P15）                                                                                                                              | T4、T9  | 10                         |
 | D8  | ee：`@mastra/core` の ee 由来のコードは、stub と build の検査で配布物に入れない。version を上げるたびに検査する（P10）                                                                                                                                                                         | T8      | 1、3、13、計画書の第 11 節 |
 | D9  | adapter の書込み規則（P9）：`ON CONFLICT DO UPDATE`。`REPLACE` 禁止。role='signal' を除外。差し込みを user で INSERT しない（system／`context` で渡す）。`parts_json` だけ更新。別 session の id 衝突は失敗。typed refusal。新表の台帳登録（P18＝`closed`）                                    | T6      | 7、8                       |
-| D10 | 削除：message 削除で由来する OM の部分を消す（P4）。project 削除で WM・OM を必ず消す（P3）。vector は削除・export・backup の範囲                                                                                                                                                               | T7      | 11、12                     |
+| D10 | 発言削除時の OM 消去と手入力 WM の保持は X10・P4 に従う。project 削除で WM・OM・vector を消す。vector は削除と自動バックアップの対象とし、作品 ZIP から除く（P3、問 45 の 10）。                                                                                                                 | T7      | 11、12                     |
 | D11 | lifecycle：admission closure、inflight 計数、audit の terminal と Native の terminal receipt を終了証跡にする。`settled()` は証跡にしない。届かない仕事は ambiguous の audit 行で閉じる（X21、X22）                                                                                            | T5      | 3、11                      |
 | D12 | 通信の観測：packaged の main で、起動から終了まで OS 側の捕捉（P1(b)）。hook の自己試験を毎回付ける。15 分間隔の telemetry を含む長さと、終了時                                                                                                                                                | T1      | 1、3、10、13               |
 | D13 | capability の維持（one-shot、`senderId`・projectId・入力 digest の束縛）。chat IR S1 の確認済み脅威モデルの再確認（U-4(f)）は、**IR を開ける lane まで閉（MP-4 を含む）**。再確認はその lane で行い、MP-4 は静的試験で閉を固定する（2026-11-21 のユーザー決定）                                                     | T11     | 3、6                       |
@@ -464,7 +464,7 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 | bounded wait                      | `settled()` は 613 ms で解決した例のみ（fake）                                                                                                                                           | `T_settle`、`T_title`、`T_embed` などは未導出（記号のまま）                       |
 | 実際の終了証跡                    | `settled()` は証跡にならない（X22）。inflight 計数・audit の terminal・Native の terminal receipt が必要                                                                                 | 実 Rust での terminal receipt との結合（spike は fake backend）                   |
 | error／timeout／onClosed の所有   | 同期 observer の abort は reject せず `finishReason:"other"`（S-M6）。flag の解除は adapter の finally（設計）                                                                           | observer・reflector・題名の失敗時の Mastra の挙動（再試行・伝播）                 |
-| 永続 restart state                | process 死亡後の flag は再起動で回復し、未完の buffering の結果は失われる（S-M5）                                                                                                        | 削除後の再構築（X10）の途中で落ちた場合の state（未設計）                         |
+| 永続 restart state                | process 死亡後の flag は再起動で回復し、未完の buffering の結果は失われる（S-M5）                                                                                                        | 発言削除と OM 消去の同一トランザクションでの実行を #1306 で検証                         |
 
 ### 4.3 待ち時間の値
 
@@ -482,13 +482,13 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 - **通信の観測の限界**（X19、X20、R-8）：hook の盲点。packaged の OS 側の捕捉（D12）で補うが、15 分間隔の telemetry、gateway、ee の bridge、`child_process` の全 call site は未確認。
 - **key ありの token 数の POST**（X13、R-9）：実測なし。止める条件を要件にしただけ。ダミー key の対照は MP-1、実 key は U-18。
 - **tool 結果の本文が、題名と同 turn の step 間の observer に入る**（X1、X4、P5(c)、R-13）：暫定で開示して許容。絞る手当てを確かめたら要件に昇格する。
-- **vector の削除の保証**（X7、R-15）：message_id の食い違いの原因は未確定。成り立たなければ U-13。
-- **OM の部分削除の方式と、WM の扱い**（X10、R-16）：未設計。決まるまで、message 削除後も OM・WM に内容が残りうる。
+- **vector の削除の保証**（X7、R-15）：message_id の食い違いの原因は未確定。P3 と R-15 で削除の保証を確かめる。
+- **発言削除と要約の書込みの競合**（X10、R-16）：削除済みの発言に由来する世代や付随するメタデータが、並行処理から書き戻されないことを [#1306](https://github.com/kazormia296/Grimodex/pull/1306) で確かめる。手入力の WM の保持は問 45 の 2 の決定に従う。
 - **背景仕事の取りこぼし**（X21、X22、R-17）：AbortSignal が届かない仕事は、quit で ambiguous の audit 行になりうる。件数は MP-11 で audit から数える。`T_quit` は暫定。
 - **4c-2 の停止の合図が届くまでの窓**（2026-11-27、Q5 のうち確定文書への追記を確認した部分）：workspace・project・AI policy・license の変化から cancel が main に届くまで、もう 1 回の送信か tool 呼出しが進みうる（AI policy の store の変更が DB に永続化されるまでの窓を含む。license の変化は画面の watcher だけが検知する）。Q5 のほかの時間差（DB が古い間の解除のずれ、本文を読む時点、途中の並び替えを再計算しないこと、年表の cache）は判断記録 `mastra-mp4-decisions.md` の Q5（2026-11-24 受容）にあり、この文書に足すかは旗 L を開ける前に改めて確認する。
 - **4c-2 開始時 context の継続**（2026-11-27）：会話・表示対象・model／接続先・scene の変更では停止せず、開始時の会話・model・scene で処理を続け、応答は開始時の会話へ保存する。送信の後に、より前の scene へ移ると、その scene の位置では hidden になる情報を含む応答が見える可能性がある（開示は送信時点の scene で計算する。閲覧者は作者本人）。
 - **背景仕事の失敗時の挙動**（X1、X3、X5、X6、X9、R-35）：未確認。縮退の実行の裏付けが無い（P12）。
-- **clock の増加と Graph／IR の失効**（T6、R-3）：1 turn で clock は +10（chat と NIR-1 だけなら +6）。模型の通しの値で、実 Mastra の保存回数で増える。失効への影響は未測定。閾値は緩めない。
+- **clock の増加と Graph／IR の失効**（T6、R-3）：固定 SDK と実 Native を使った合成試験で clock の増分を測定した。Graph／IR の失効率と閾値の比較は未測定。[計画書 §8.4](mastra-migration-plan.md#84-clock-と失効mp-7mp-8mp-9)
 - **adapter が模型であること**（T6、P9）：全 schema の試験は模型の adapter。製品の adapter で、MP-7・MP-8 でやり直す。
 - **並行性**（R-4）：別接続の書込み、WAL、busy、背景と前景の重なりは未測定。
 - **file 書込み**（X18、R-36）：読解のみ。実行での確認は MP-1。
@@ -501,7 +501,7 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 2. actor（信頼する／しない）と、範囲外（第 1 節、第 3.2 節）。
 3. T1〜T12 に過不足がないか。**T7、T8、T11、T12 は、spike の脅威モデルに無く、この文書で足した**（第 3.1 節の「出所」）。T6 は設計 Q10 に由来する。
 4. 必須の防御 D1〜D15 を要件にすること。特に、D3（provider 名の中立。3 provider 対応で必須）、D4（URL 画像と attachment を通さない）、D11（届かない仕事は ambiguous で閉じる）。
-5. 残るリスク（第 5 節）のうち、受け入れるものと、MP の受入れ条件に昇格させるもの。特に、P5(c)（tool 本文が observer と題名に入る）、X13 の key あり、X10 の部分削除。
+5. 残るリスク（第 5 節）のうち、受け入れるものと、MP の受入れ条件に昇格させるもの。特に、P5(c)（tool 本文が observer と題名に入る）、X13 の key あり、X10 の発言削除時の消去。
 6. W 表を spike の結果で変えた点（W3 の保存の束ね方、W4・W6・W7 の取消し、W10 の `T_quit`）が、決定済み（P11、X21）の範囲に収まるか。
 7. 付随して残る点：新しい `PrePublicationEntry`（旗 L・M）が新しい authority に当たるか（計画書の第 7.1 節 U-3）。
    chat IR S1 の確認済み脅威モデルの再確認（U-4(f)）は、**IR を開ける lane まで閉（MP-4 を含む）**（2026-11-21 のユーザー決定）。再確認はその lane で行う。
