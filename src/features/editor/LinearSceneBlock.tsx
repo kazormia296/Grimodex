@@ -54,12 +54,14 @@ import {
 } from "@/features/editor/editorSaveRegistry";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { subscribeLiveContentRafCoalesced } from "@/features/editor/sceneContentStore";
+import { onSceneVersionHandoff } from "@/features/editor/sceneVersionHandoff";
 import {
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
+import { isGridBeatMutationRunning } from "@/features/editor/beat/gridBeatMutationQueue";
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { useCodexHighlight } from "@/features/editor/useCodexHighlight";
 import { useCursorOverlay } from "@/features/editor/useCursorOverlay";
@@ -515,6 +517,16 @@ function MountedSceneBlock({
     cancel();
   }, [cancel]);
 
+  /** 保存の予約と未保存の印。本文の編集と未配置ビートの変更が同じものを立てる。 */
+  const markUnsaved = useCallback(() => {
+    schedule();
+    editGenerationRef.current += 1;
+    isDirtyRef.current = true;
+    useEditorSessionStore
+      .getState()
+      .setDocumentDirty(documentKey, true, editorInstanceIdRef.current);
+  }, [documentKey, schedule]);
+
   const editor = useEditor(
     {
       extensions: editorExtensions,
@@ -592,17 +604,12 @@ function MountedSceneBlock({
           );
           return;
         }
-        schedule();
         // 未保存編集の検出は dirtyTabIds が正本 (external-mount の conflict
         // 検出・post-effect/チャットの flush 列挙が参照する)。リニアはタブを
         // 持たないが、この Set に乗らないと外部変更が未保存編集をサイレントに
         // 上書きする。解除は coreSave 成功時と unmount cleanup。
         // 世代カウンタは dirty 立てと同時に ++ (coreSave の条件付き解除用)。
-        editGenerationRef.current += 1;
-        isDirtyRef.current = true;
-        useEditorSessionStore
-          .getState()
-          .setDocumentDirty(documentKey, true, editorInstanceIdRef.current);
+        markUnsaved();
 
         // Auto-transition outline → draft: wasEmptyRef が true の間だけ
         // 全文 walk する (EditorPane.onUpdate と同じ制限 — 一度本文を観測
@@ -662,6 +669,82 @@ function MountedSceneBlock({
 
   editorRef.current = editor;
   const editorViewReady = useEditorViewReady(editor);
+
+  // 未配置ビートの追加などは共有の置き場だけを変え、editor の update は起きない。
+  // 自分の場面の変更を購読して onUpdate と同じ条件で保存を予約する（EditorPane と
+  // 同じ）。購読先は project の入れ替えで消えるので、読込み完了ごとに張り直す。
+  useEffect(() => {
+    if (!inputProjectionReady) return;
+    return useUnplacedBeatsStore.getState().subscribe(sceneId, () => {
+      const currentEditor = editorRef.current;
+      const aiState = useInlineAiStore.getState();
+      if (
+        !currentEditor ||
+        !editorWritableRef.current ||
+        loadFailedRef.current ||
+        // Grid は自分で DB に書く。ここで予約すると、古い版の保存が失敗する。
+        isGridBeatMutationRunning(sceneId) ||
+        // 未採用の AI の文を持つ間は保存しない。
+        isInlineAiSaveBlocked({
+          inlineAiStatus: aiState.status,
+          activeEditor: aiState.activeEditor,
+          editor: currentEditor,
+        })
+      ) {
+        return;
+      }
+      markUnsaved();
+    });
+  }, [inputProjectionReady, markUnsaved, sceneId]);
+
+  // Grid や AI の反映が画面を通さず場面を書いた後の版を引き継ぐ。受け手の版が書き手の
+  // 基点と同じ時だけ。本文もある時は、未保存・変換中でなければ本文を当ててから版を進める
+  // （版だけ先に進めると、次の保存が反映された本文を上書きする）。
+  useEffect(() => {
+    if (!inputProjectionReady) return;
+    return onSceneVersionHandoff(sceneId, ({ from, to, content }) => {
+      const currentEditor = editorRef.current;
+      if (loadFailedRef.current || sceneVersionRef.current !== from) return;
+      if (content) {
+        if (
+          !currentEditor ||
+          currentEditor.isDestroyed ||
+          isDirtyRef.current ||
+          isEditorComposing(currentEditor)
+        ) {
+          return;
+        }
+        const finishExternalUpdate = beginApplyingExternalUpdate();
+        try {
+          runProgrammaticProjectionUpdate(() => {
+            currentEditor.commands.setContent(content, {
+              emitUpdate: false,
+              errorOnInvalidContent: true,
+            });
+          });
+          discardPendingForeshadowRefresh(currentEditor);
+        } catch (error) {
+          debugLog.error(
+            "LinearSceneBlock",
+            `version handoff failed ${sceneId.slice(0, 8)}`,
+            errorDetail(error),
+          );
+          return;
+        } finally {
+          finishExternalUpdate();
+        }
+        const count = getDocText(currentEditor.state.doc).length;
+        setCharCount(count);
+        useTreeStore.getState().setCharCount(sceneId, count);
+      }
+      sceneVersionRef.current = to;
+    });
+  }, [
+    beginApplyingExternalUpdate,
+    inputProjectionReady,
+    runProgrammaticProjectionUpdate,
+    sceneId,
+  ]);
 
   const loadedFenceDocumentKey = inputProjectionReady ? documentKey : null;
   const loadedFenceProjectId = inputProjectionReady ? loadedProjectId : null;

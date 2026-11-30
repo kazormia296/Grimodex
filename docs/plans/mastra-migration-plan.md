@@ -45,7 +45,7 @@
 - **画像 URL**：memory の message に画像 URL を通さない（直接の GET と asset download を起こさない）。
   asset download は memory でなく core の系統なので、agent への入力全体に URL 画像を通さない（X11、X12。決定 2026-11-18）。
 - **閉じた後に残る仕事**：AbortSignal が届かない仕事は、ambiguous の audit 行で閉じる（X21、X22。決定 2026-11-18）。
-- **vector の metadata**：message の本文（chunk）が入ることを許し、削除・export・backup の範囲に含める（P3、X7。決定 2026-11-18）。
+- **vector の metadata**：message の本文（chunk）が入ることを許し、削除と自動バックアップの対象とし、作品 ZIP からは除く（P3、X7、問 45 の 10）。
 
 ### 1.1 2026-11-19 のユーザーの決定
 
@@ -561,15 +561,16 @@
   - typed IPC と renderer（P8(a)）：memory の機能ごとの on／off、`memoryModel`、WM の閲覧・編集・消去、観測の消去。
   - 開示と consent（GDX-AI-CONSENT-001）：policy version、route、provider、実際の接続先に束縛。送る内容、保存、費用、制御、spoiler（設計 §4.4）。
   - 縮退の事実を UI に出す（P12(a)）。
-  - MCP に出さない（P17(a)）。zip export に OM・WM を含めない（P3(a)）。backup には自動で含まれる。
+  - MCP に Mastra の記憶を出さない（P17(a)）。作品 ZIP は会話の pin を保持し、OM・WM・vector を除外する。この 3 種は自動バックアップの対象とする（P3、問 45 の 10）。
 - 層：renderer、IPC、main、N-API。
 - 条件：
   - `add-electron-command` の手順と `ipcContract` の試験。main で引数を再検証。restricted で拒否。
   - consent が無いと背景の route が動かない試験。
-  - `buildArchive.ts`／`chatSerializer.ts` が、OM・WM の表（`mastra_resources`、`mastra_observational_memory`）を出さない試験。
-    vector の扱いは U-19。
+  - MCP の会話一覧・全履歴・アンカー履歴と作品検索は、同じ作品にメモ・要約・vector を追加しても応答が変わらない。作品全体と会話に限定した検索では、通常の発言を検索でき、記憶だけにある語の結果は 0 件になる。[会話と作品検索の試験](../../src-tauri/crates/grimodex-mcp/src/tools/chat.rs)
+  - 作品 ZIP の会話には、通常の発言と作者の手動 pin が含まれる。メモ・要約・vector とその索引定義を追加しても、ZIP 内のファイル名と内容は変わらない。[作品 ZIP の試験](../../src/features/export/zipExport/buildArchive.memory.test.ts)
+  - 自動バックアップから復元すると、作品のメモ、会話の観測記録、該当メッセージのベクトル検索結果を再び読み取れる。[Native の復元試験](../../electron/native/grimodex-node/test/backup-restore.test.mjs)
 - 旗：M 閉。
-- 確認：U-15、U-19。
+- 確認：U-15。U-19 は問 45 の 10 で決定。
 
 ### MP-13 旗を開ける
 
@@ -631,7 +632,7 @@ M turn の DB 契約では、2 段・3 件の tool 呼び出しが確定した�
 | U-16 | 13      | 旗を開ける                                            | 公開                | なし             |
 | U-17 | 13      | SPEC の「Vercel AI SDK」の修正                        | 公開                | なし             |
 | U-18 | 13      | 実 key での M13(a)（**承認 2026-11-19、受入れ条件**） | 送信先              | -                |
-| U-19 | 12      | vector の export の範囲                               | 保存                | なし             |
+| U-19 | 12      | 作品 ZIP は vector を除き pin を保持（**決定：問 45 の 10**） | 保存                | -                |
 
 - **注**：P2 の回答は(a)「実測なしで、止める条件を要件にする」。
   鍵ありの M13(a) の測定は、実在の provider へ送る行為になりうる。
@@ -693,9 +694,7 @@ M turn の DB 契約では、2 段・3 件の tool 呼び出しが確定した�
 - **U-16**：旗を開ける（製品公開）。既定 on か opt-in か。L の単独出荷の可否。
 - **U-17**：SPEC と設計書の「Vercel AI SDK」の記述の修正の方針（`docs/SPEC.md:21`、`:233-240`、`docs/Grimodex_AIエージェント設計書.md:9`、`:634` ほか）。
 - **U-18**：実 key での M13(a) の測定（P2(c)）。やる場合のみ。
-- **U-19**：vector の「export に含める」（P3、X7 の決定）が zip export を指すか（**未確認**）。
-  - 指すなら、`buildArchive.ts`／`chatSerializer.ts` に vector を出す実装が要る。vector の metadata には message の本文（chunk）が入る。
-  - OM・WM は zip export に含めない（P3(a)）。
+- **U-19（問 45 の 10 で決定）**：vector とその索引定義は作品 ZIP に含めない。OM・WM も ZIP から除く。vector は自動バックアップと削除の対象とし、作者の pin は保存元が Mastra に移った後も ZIP に含める。
 
 ## 8. 検証と測定
 
@@ -806,7 +805,7 @@ X1〜X23 の「未確認」のセルは、R-8（通信）、R-13〜R-17、R-35�
 | R-30 | `new Mastra` の "in-memory" の警告。domain を `false` にする構成                                                         | 事実         | S-M3                          | MP-8                    |
 | R-31 | tokenizer（`countTokens`）が main で動くか（plain Node の probe は動作、約 163 ms。Electron main・asar・配布は未確認）    | 未確認       | survey §4、mp4-decisions DR-MP4-18 | MP-4                    |
 | R-32 | `data-om-*` の part と assistant の 2 行分割の読み手                                                                     | 推測         | S-M2、設計 §1.4               | MP-9                    |
-| R-33 | vector の「export」が zip export を指すか                                                                                | 未確認       | P3、X7                        | MP-12（U-19）           |
+| R-33 | 作品 ZIP から vector と索引定義を除き、pin を保持すること | 確認済み | P3、X7、問 45 の 10 | MP-12（U-19）           |
 | R-34 | Mastra／AI SDK の `doGenerate` の自動の再試行と model の fallback                                                        | 未確認       | S-M6、脅威モデル第 4 節       | MP-2、MP-3              |
 | R-35 | 背景仕事の失敗時（observer、reflector、題名、embedding、WM の更新）の挙動                                                | 未確認       | X1、X3、X5、X6、X9            | MP-10、MP-11            |
 | R-36 | file 書込み（`OM_DEBUG`、`OM_REPRO_CAPTURE`、cwd 相対）                                                                  | 読解のみ     | X18、M14                      | MP-1、MP-3（第 8.2 節） |
@@ -874,7 +873,7 @@ pin は exact。自動更新（Dependabot など）の対象から外し、手�
 | --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------ | --------------------------------------------------------------- |
 | P1  | (b) env の固定と、packaged の通信観測を受入れ条件に                                                                                                                                                                                              | 1、3、13           | 第 8.2 節                                                       |
 | P2  | (a) 実測なしで、止める条件（model・embedder は object のみ、文字列 id 禁止、attachment を memory に通さない）を要件に                                                                                                                            | 1、10              | 文字列 id の禁止、ダミー key の対照                             |
-| P3  | vector：削除・export・backup に含める（決定済み）。OM・WM：backup（自動）にだけ含め、zip export には含めない。project 削除で WM・OM を必ず消す                                                                                                   | 7、8、11、12       | cascade、OM・WM の表が zip に出ない、vector の id（R-15）、U-19 |
+| P3  | vector・OM・WM は自動バックアップに含め、作品 ZIP から除く。ZIP には pin を保持する（問 45 の 10）。project 削除で WM・OM・vector を消す                                                                                                   | 7、8、11、12       | cascade、OM・WM の表が zip に出ない、vector の id（R-15）、U-19 |
 | P4  | (a) 削除した範囲に由来する OM の部分だけ消す。再構築しない                                                                                                                                                                                       | 11                 | 方式は U-13（R-16）                                             |
 | P5  | (c) 暫定は開示して許容。絞る手当てを確かめたら要件に                                                                                                                                                                                             | 8、10、12          | 保存は digest だけ。題名・observer（R-13）                      |
 | P6  | (a) attachment を送らない。PDF の確認を受入れ条件に                                                                                                                                                                                              | 10                 | PDF の `observeAttachments:false`（R-14）                       |

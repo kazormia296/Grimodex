@@ -846,7 +846,10 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   const workerOnly = { ...defaults, canonical_profile: "c-query-workers" };
   assert.deepEqual(admitted(workerOnly), ["nir1-c-query-worker"]);
   assert.equal(workers["runs-on"], "${{ matrix.os }}");
-  assert.equal(workers["timeout-minutes"], 45);
+  assert.equal(
+    workers["timeout-minutes"],
+    "${{ matrix.os == 'macos-latest' && 60 || 45 }}",
+  );
   const workerSelection = workers.steps[0];
   assert.equal(workerSelection.name, "Validate standalone C-query worker selection");
   assert.equal(workerSelection.if, "inputs.canonical_profile");
