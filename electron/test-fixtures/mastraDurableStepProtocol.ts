@@ -93,62 +93,45 @@ export async function replayToolOnlyHistory(input: {
     definition = tool,
     evaluate = async () => "current",
   } = input;
+  const signal = new AbortController().signal;
   const { messages, priorToolUses } = await restoreDurableMastraHistory({
     scope,
     steps,
     lastCompletedStep,
     toolNames: new Set([definition.name]),
-    signal: new AbortController().signal,
+    signal,
     evaluate,
   });
-  const { Agent, createTool, jsonSchema, guard } = await loadMastraForTest();
-  const { createAgentLanguageModel, grimodexProviderOptions } =
-    await import("../main/mastra/agentLanguageModel.js");
-  const { AGENT_CALL_OPTIONS, AGENT_NO_RETRY_CONFIG } =
-    await import("../main/mastra/agentModelPolicy.js");
+  const { guard } = await loadMastraForTest();
+  const { createClosedMReentryProbe } =
+    await import("../main/mastra/agentRuntime.js");
   const requests: AgentWireArgs[] = [];
   let executions = 0;
-  const { model } = createAgentLanguageModel({
-    originalTools: [definition],
-    priorToolUses,
-    audit: fixtureAudit(scope.projectId, scope.turnId),
-    send: async (args) => {
-      requests.push(structuredClone(args));
-      return {
-        blocks: [{ type: "text", content: "finished" }],
-        stopReason: "end_turn",
-      };
-    },
-  });
-  const agent = new Agent({
-    id: "mp9-replay",
-    name: "mp9-replay",
+  const runProbe = createClosedMReentryProbe(
+    { messages, priorToolUses },
+    (request) => requests.push(structuredClone(request)),
+  );
+  await runProbe({
     instructions,
-    model,
-    ...AGENT_NO_RETRY_CONFIG,
-    tools: {
-      [definition.name]: createTool({
-        id: definition.name,
+    messages: [question],
+    route,
+    systemCacheSegments: null,
+    systemVolatileTail: null,
+    signal,
+    toolDefinitions: [definition],
+    bindings: [
+      {
+        name: definition.name,
         description: definition.description,
-        inputSchema: jsonSchema<Record<string, unknown>>({
-          type: "object",
-          additionalProperties: true,
-        }),
         execute: async () => {
           executions++;
           throw new Error("a completed tool was executed again");
         },
-      }),
-    },
-  });
-  await agent.generate([question, ...messages], {
-    ...AGENT_CALL_OPTIONS,
-    maxSteps: 2,
-    providerOptions: grimodexProviderOptions({
-      route,
-      systemCacheSegments: null,
-      systemVolatileTail: null,
-    }),
+      },
+    ],
+    tokenBudget: 1000,
+    countTokens: (text) => text.length,
+    audit: fixtureAudit(scope.projectId, scope.turnId),
   });
   return { requests, executions, external: guard.external() };
 }
