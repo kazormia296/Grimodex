@@ -1,6 +1,7 @@
 //! Typed persistence for Mastra memory. Its tables stay closed to generic
 //! SQL; all access in this module is scoped and validated here.
 
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 use anyhow::Result;
@@ -573,6 +574,8 @@ pub enum MessageReadCommand {
     List {
         thread_id: IdList,
         resource_id: Option<String>,
+        #[serde(default)]
+        include: Vec<IncludedMessage>,
         page: Option<usize>,
         per_page: Option<PageLimit>,
         order_by: Option<SortOrder<MessageSortField>>,
@@ -590,6 +593,17 @@ pub enum MessageReadCommand {
         date_range: Option<DateRange>,
         metadata: Option<Map<String, Value>>,
     },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IncludedMessage {
+    id: String,
+    thread_id: Option<String>,
+    #[serde(default)]
+    with_previous_messages: usize,
+    #[serde(default)]
+    with_next_messages: usize,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1216,29 +1230,20 @@ fn date_matches(value: &str, filter: Option<&DateRange>) -> Result<bool> {
     Ok(true)
 }
 
-fn message_metadata(message: &Value) -> &Value {
-    &message["content"]["metadata"]
+struct MessagePosition {
+    id: String,
+    thread_id: String,
+    timestamp: Option<i64>,
+    matches_filter: bool,
 }
 
-fn message_matches_metadata(message: &Value, filter: Option<&Map<String, Value>>) -> bool {
-    filter.is_none_or(|filter| {
-        filter.iter().all(|(key, expected)| {
-            message_metadata(message)
-                .get(key)
-                .is_some_and(|actual| scalar_equal(actual, expected))
-        })
-    })
-}
-
-fn list_messages_for_sessions(
+// Select positions without materializing message bodies in Rust.
+fn message_positions(
     conn: &Connection,
     session_ids: &[String],
     date_range: Option<&DateRange>,
-    metadata: Option<&Map<String, Value>>,
-) -> Result<Vec<Value>> {
-    for id in session_ids {
-        require_public_session(id)?;
-    }
+    metadata_filter: Option<&Map<String, Value>>,
+) -> Result<Vec<MessagePosition>> {
     if session_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -1246,29 +1251,76 @@ fn list_messages_for_sessions(
         .map(|i| format!("?{i}"))
         .collect::<Vec<_>>()
         .join(",");
+    // message_value reads metadata from parts when present, otherwise from the chat row.
+    let (join, metadata) = if metadata_filter.is_some() {
+        (
+            "LEFT JOIN mastra_message_parts mp ON mp.message_id = m.id",
+            "CASE WHEN json_valid(mp.parts_json) THEN mp.parts_json -> '$.metadata' ELSE m.metadata END",
+        )
+    } else {
+        ("", "NULL")
+    };
     let query = format!(
-        "SELECT m.id FROM chat_messages m JOIN chat_sessions s ON s.id = m.session_id
-          WHERE s.id NOT LIKE 'nir1-local-%' AND m.session_id IN ({placeholders})"
+        "SELECT m.id, m.session_id, m.created_at, {metadata}
+           FROM chat_messages m JOIN chat_sessions s ON s.id = m.session_id {join}
+          WHERE s.id NOT LIKE 'nir1-local-%' AND s.id IN ({placeholders})"
     );
     let mut statement = conn.prepare(&query)?;
-    let ids = statement
-        .query_map(params_from_iter(session_ids.iter()), |row| {
-            row.get::<_, String>(0)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut messages = Vec::new();
-    for id in ids {
-        if let Some(message) = message_value(conn, &id)? {
-            if date_matches(
-                message["createdAt"].as_str().unwrap_or_default(),
-                date_range,
-            )? && message_matches_metadata(&message, metadata)
-            {
-                messages.push(message);
-            }
-        }
+    let mut rows = statement.query(params_from_iter(session_ids))?;
+    let mut positions = Vec::new();
+    while let Some(row) = rows.next()? {
+        let created_at: String = row.get(2)?;
+        let metadata: Option<String> = row.get(3)?;
+        let metadata = metadata.and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let matches_filter = date_matches(&created_at, date_range)?
+            && metadata_filter.is_none_or(|filter| {
+                filter.iter().all(|(key, expected)| {
+                    metadata
+                        .as_ref()
+                        .and_then(|v| v.get(key))
+                        .is_some_and(|v| scalar_equal(v, expected))
+                })
+            });
+        positions.push(MessagePosition {
+            id: row.get(0)?,
+            thread_id: row.get(1)?,
+            timestamp: parsed_time(&created_at),
+            matches_filter,
+        });
     }
-    Ok(messages)
+    positions.sort_unstable_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
+    Ok(positions)
+}
+
+fn add_included_positions(
+    rows: &[MessagePosition],
+    include: &[IncludedMessage],
+    selected: &mut BTreeSet<usize>,
+) -> Result<()> {
+    let mut by_thread: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_id = HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        let in_thread = by_thread.entry(&row.thread_id).or_default();
+        by_id.insert(row.id.as_str(), (row.thread_id.as_str(), in_thread.len()));
+        in_thread.push(index);
+    }
+    for item in include {
+        require_id(&item.id)?;
+        let Some(&(thread_id, at)) = by_id.get(item.id.as_str()) else {
+            continue;
+        };
+        if item.thread_id.as_deref().is_some_and(|id| id != thread_id) {
+            continue;
+        }
+        let in_thread = &by_thread[thread_id];
+        let start = at.saturating_sub(item.with_previous_messages);
+        let end = at
+            .saturating_add(item.with_next_messages)
+            .saturating_add(1)
+            .min(in_thread.len());
+        selected.extend(&in_thread[start..end]);
+    }
+    Ok(())
 }
 
 fn sort_messages(messages: &mut [Value], direction: SortDirection) {
@@ -1286,10 +1338,11 @@ fn sort_messages(messages: &mut [Value], direction: SortDirection) {
 
 pub fn message_read(db: &Database, request: MessageReadCommand) -> Result<Value> {
     db.with_read_transaction(|conn| {
-        let (mut messages, page, limit, direction) = match request {
+        let (session_ids, page, per_page, order_by, date_range, metadata, include) = match request {
             MessageReadCommand::List {
                 thread_id,
                 resource_id,
+                include,
                 page,
                 per_page,
                 order_by,
@@ -1311,10 +1364,7 @@ pub fn message_read(db: &Database, request: MessageReadCommand) -> Result<Value>
                         }
                     }
                 }
-                let mut messages = list_messages_for_sessions(conn, &ids, date_range.as_ref(), metadata.as_ref())?;
-                let direction = order_by.and_then(|sort| sort.direction).unwrap_or(SortDirection::Asc);
-                sort_messages(&mut messages, direction);
-                (messages, page.unwrap_or(0), per_page.map(|v| v.resolve(40)).transpose()?.unwrap_or(Some(40)), direction)
+                (ids, page, per_page, order_by, date_range, metadata, include)
             }
             MessageReadCommand::ById { message_ids } => {
                 let mut messages = Vec::new();
@@ -1325,7 +1375,9 @@ pub fn message_read(db: &Database, request: MessageReadCommand) -> Result<Value>
                     }
                 }
                 sort_messages(&mut messages, SortDirection::Asc);
-                (messages, 0, None, SortDirection::Asc)
+                let mut output = pagination(0, None, messages.len());
+                output["messages"] = json!(messages);
+                return Ok(output);
             }
             MessageReadCommand::ByResource {
                 resource_id,
@@ -1342,23 +1394,59 @@ pub fn message_read(db: &Database, request: MessageReadCommand) -> Result<Value>
                 let ids = statement
                     .query_map(params![project_id], |row| row.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                let mut messages = list_messages_for_sessions(conn, &ids, date_range.as_ref(), metadata.as_ref())?;
-                let direction = order_by.and_then(|sort| sort.direction).unwrap_or(SortDirection::Asc);
-                sort_messages(&mut messages, direction);
-                (messages, page.unwrap_or(0), per_page.map(|v| v.resolve(40)).transpose()?.unwrap_or(Some(40)), direction)
+                for id in &ids {
+                    require_public_session(id)?;
+                }
+                (ids, page, per_page, order_by, date_range, metadata, Vec::new())
             }
         };
-        let _ = direction;
-        let total = messages.len();
+        let page = page.unwrap_or(0);
+        let limit = per_page
+            .map(|value| value.resolve(40))
+            .transpose()?
+            .unwrap_or(Some(40));
+        let direction = order_by
+            .and_then(|sort| sort.direction)
+            .unwrap_or(SortDirection::Asc);
         let (offset, count) = page_window(page, limit)?;
-        messages = messages.into_iter().skip(offset).take(count).collect();
-        if limit.is_none() {
-            Ok(json!({ "messages": messages, "total": total, "page": page, "perPage": false, "hasMore": false }))
+        let metadata = metadata.filter(|filter| !filter.is_empty());
+        let rows = message_positions(conn, &session_ids, date_range.as_ref(), metadata.as_ref())?;
+        let mut matching: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| row.matches_filter.then_some(i))
+            .collect();
+        let total = if count == 0 && !include.is_empty() {
+            0
         } else {
-            let mut output = pagination(page, limit, total);
-            output["messages"] = json!(messages);
-            Ok(output)
+            matching.len()
+        };
+        if matches!(direction, SortDirection::Desc) {
+            matching.reverse();
         }
+        let mut selected: BTreeSet<usize> = matching.into_iter().skip(offset).take(count).collect();
+        let mut output = pagination(page, limit, total);
+        if !include.is_empty() {
+            add_included_positions(&rows, &include, &mut selected)?;
+            // With an include, the SDK also considers which history rows are
+            // already returned, except when a metadata filter owns pagination.
+            if metadata.is_none()
+                && selected.iter().filter(|&&i| rows[i].matches_filter).count() >= total
+            {
+                output["hasMore"] = json!(false);
+            }
+        }
+        let mut messages = Vec::with_capacity(selected.len());
+        for i in selected {
+            if let Some(message) = message_value(conn, &rows[i].id)? {
+                messages.push(message);
+            }
+        }
+        if matches!(direction, SortDirection::Desc) {
+            messages.reverse();
+        }
+        output["messages"] = json!(messages);
+        Ok(output)
     })
 }
 
@@ -2527,6 +2615,70 @@ mod tests {
     }
 
     #[test]
+    fn unfiltered_context_window_reads_body_and_parts_only_for_returned_messages() -> Result<()> {
+        use rusqlite::functions::FunctionFlags;
+        use std::sync::{Arc, Mutex};
+
+        let db = db();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<255)
+                 INSERT INTO chat_messages(id,session_id,role,content,created_at)
+                 SELECT printf('m%04d',i),'s1','assistant','body','2026-11-01T00:00:00Z' FROM seq;
+                 INSERT INTO mastra_message_parts(message_id,parts_json)
+                 SELECT id,json_object('format',2,'parts',json_array(json_object('type','text','text',content)))
+                 FROM chat_messages;",
+            )?;
+            let reads = Arc::clone(&reads);
+            conn.create_scalar_function(
+                "record_message_read",
+                3,
+                FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
+                move |ctx| {
+                    let key = (ctx.get::<String>(0)?, ctx.get::<String>(1)?);
+                    reads.lock().unwrap().push(key);
+                    ctx.get::<String>(2)
+                },
+            )?;
+            // SQLite evaluates the recording function only when a payload column is read.
+            conn.execute_batch(
+                "CREATE TEMP VIEW chat_messages AS
+                 SELECT id,session_id,role,record_message_read('body',id,content) AS content,metadata,created_at
+                 FROM main.chat_messages;
+                 CREATE TEMP VIEW mastra_message_parts AS
+                 SELECT message_id,record_message_read('parts',message_id,parts_json) AS parts_json
+                 FROM main.mastra_message_parts;",
+            )?;
+            Ok(())
+        })?;
+        let result = message_read(
+            &db,
+            serde_json::from_value(json!({
+                "operation":"list", "threadId":"s1", "perPage":2,
+                "include":[{"id":"m0128","withPreviousMessages":1,"withNextMessages":1}],
+            }))?,
+        )?;
+        let expected = ["m0000", "m0001", "m0127", "m0128", "m0129"];
+        let ids: Vec<_> = result["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected);
+        let mut actual_reads = reads.lock().unwrap().clone();
+        actual_reads.sort();
+        let expected_reads: Vec<_> = ["body", "parts"]
+            .iter()
+            .flat_map(|column| expected.map(|id| (column.to_string(), id.to_string())))
+            .collect();
+        assert_eq!(actual_reads, expected_reads);
+        assert_eq!(result["total"], 256);
+        Ok(())
+    }
+
+    #[test]
     fn message_reads_tie_break_by_id_and_never_expose_local_sessions() {
         let db = db();
         db.with_conn(|conn| { conn.execute("INSERT INTO chat_messages (id,session_id,role,content,created_at) VALUES ('private','nir1-local-private','user','secret',?1)", [CREATED])?; Ok(()) }).unwrap();
@@ -2545,6 +2697,7 @@ mod tests {
             MessageReadCommand::List {
                 thread_id: IdList::One("s1".into()),
                 resource_id: None,
+                include: Vec::new(),
                 page: None,
                 per_page: None,
                 order_by: None,

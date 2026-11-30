@@ -146,6 +146,136 @@ async function openSampleWorkspace() {
 }
 
 describe("Mastra memory adapters against the real Native addon", () => {
+  it("returns the requested neighbours and history page within their thread", async () => {
+    const { backend, projectId } = await openSampleWorkspace();
+    const native = new NativeMemoryStorage(backend, projectId);
+    const { InMemoryDB, InMemoryMemory } = await import("@mastra/core/storage");
+    const sdk = new InMemoryMemory({ db: new InMemoryDB() });
+    const threadId = "range-thread";
+    const resourceId = "range-resource";
+    const createdAt = new Date("2026-11-29T00:00:00.000Z");
+    for (const store of [native, sdk]) {
+      await store.saveResource({
+        resource: { id: resourceId, createdAt, updatedAt: createdAt },
+      });
+      for (const id of [threadId, "range-other-thread"]) {
+        await store.saveThread({
+          thread: {
+            id,
+            title: id,
+            resourceId,
+            createdAt,
+            updatedAt: createdAt,
+          },
+        });
+      }
+      await store.saveMessages({
+        messages: ["a", "b", "other", "c", "d", "e", "f"].map((id, i) => ({
+          id,
+          threadId: id === "other" ? "range-other-thread" : threadId,
+          resourceId,
+          role: "assistant",
+          createdAt: new Date(createdAt.getTime() + i * 1000),
+          content: {
+            format: 2,
+            parts: [{ type: "text", text: id }],
+            metadata: { picked: id === "f" },
+          },
+        })),
+      });
+    }
+    const aroundB = {
+      id: "b",
+      threadId,
+      withPreviousMessages: 1,
+      withNextMessages: 1,
+    };
+    async function compare(
+      options: Omit<
+        Parameters<typeof native.listMessages>[0],
+        "threadId" | "resourceId"
+      >,
+      ids: string[],
+    ) {
+      const request = { threadId, resourceId, ...options };
+      const [result, expected] = await Promise.all([
+        native.listMessages(request),
+        sdk.listMessages(request),
+      ]);
+      expect(result.messages.map((m) => m.id)).toEqual(ids);
+      expect(result).toMatchObject({
+        messages: expected.messages.map((m) => ({
+          id: m.id,
+          threadId: m.threadId,
+          content: m.content,
+        })),
+        total: expected.total,
+        page: expected.page,
+        perPage: expected.perPage,
+        hasMore: expected.hasMore,
+      });
+    }
+    await compare({}, ["a", "b", "c", "d", "e", "f"]);
+    await compare({ perPage: 2, page: 1 }, ["c", "d"]);
+    await compare(
+      {
+        perPage: 0,
+        include: [aroundB, { ...aroundB, id: "c" }, { id: "missing" }],
+      },
+      ["a", "b", "c", "d"],
+    );
+    await compare(
+      {
+        perPage: 0,
+        include: [
+          { id: "a", withPreviousMessages: 99 },
+          { id: "f", withNextMessages: 99 },
+        ],
+      },
+      ["a", "f"],
+    );
+    await compare(
+      {
+        perPage: 1,
+        page: 1,
+        orderBy: { field: "createdAt", direction: "DESC" },
+        include: [aroundB],
+      },
+      ["e", "c", "b", "a"],
+    );
+    for (const filter of [undefined, { metadata: {} }]) {
+      await compare(
+        {
+          perPage: 1,
+          filter,
+          include: [
+            { id: "c", withPreviousMessages: 99, withNextMessages: 99 },
+          ],
+        },
+        ["a", "b", "c", "d", "e", "f"],
+      );
+    }
+    await compare(
+      {
+        perPage: 1,
+        filter: { metadata: { picked: true } },
+        include: [aroundB],
+      },
+      ["a", "b", "c", "f"],
+    );
+    // An include can add neighbours only from a thread named in the request.
+    const foreign = await native.listMessages({
+      threadId,
+      resourceId,
+      perPage: 0,
+      include: [
+        { ...aroundB, id: "other", threadId: "range-other-thread" },
+        { ...aroundB, threadId: "range-other-thread" },
+      ],
+    });
+    expect(foreign).toMatchObject({ messages: [], total: 0, hasMore: false });
+  });
+
   it("reloads only the bound session across two runTurn calls through the closed-M journey seam", async () => {
     const ws = await openSampleWorkspace();
     const memoryOwner = new MemoryRuntimeOwner(ws.backend);
