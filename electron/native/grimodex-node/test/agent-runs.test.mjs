@@ -113,6 +113,7 @@ async function withOwnerProcess(
   payload,
   check,
   run = startPayload,
+  toolCalls = [],
 ) {
   // The owner file stays open for the Backend's lifetime. Process exit releases it deterministically.
   const child = spawn(
@@ -126,7 +127,10 @@ async function withOwnerProcess(
     const { Backend } = createRequire(${JSON.stringify(import.meta.url)})("../grimodex-node.node");
     const backend = new Backend(${JSON.stringify(join(root, "owner-app-data"))});
     await backend.openWorkspace(${JSON.stringify(join(root, "workspace"))});
-    await backend.agentRunStart(${JSON.stringify(run)});
+    const input = ${JSON.stringify(run)};
+    await backend.agentRunStart(input);
+    const entries = ${JSON.stringify(toolCalls)};
+    if (entries.length) await backend.agentRunAppendToolCalls({ runId: input.runId, entries });
     const run = await backend[${JSON.stringify(method)}](${JSON.stringify(payload)});
     process.send(JSON.parse(run));
   `,
@@ -490,6 +494,134 @@ test("a second process cannot read or overwrite the live owner's Mastra step", a
     },
     memoryRun,
   );
+});
+
+test("recovery retains the pending Mastra approval and rejects its decision while resume is unavailable", async (t) => {
+  const root = tempRoot();
+  const observer = await openWorkspace(t, root);
+  const toolName = "create_codex_entry";
+  const claimRequestId = "mastra-pending-claim";
+  const modelInput = { type: "location", name: "Synthetic location" };
+  const approval = {
+    ...interaction,
+    toolName,
+    request: "Create this Codex entry?",
+    targetBasis: null,
+  };
+  const pending = {
+    interactionId: interaction.interactionId,
+    interactionVersion: 0,
+    executionId: interaction.executionId,
+    toolCallId: interaction.toolCallId,
+    toolName,
+    argsDigest: interaction.argsDigest,
+    targetBasis: null,
+  };
+  const readPending = async () =>
+    JSON.parse(await observer.agentRunGetPendingApproval({ runId }));
+  const readRun = async () =>
+    JSON.parse(await observer.agentRunGetStatus({ runId }));
+  const recover = async () =>
+    JSON.parse(
+      await observer.agentRunRecover({
+        minActivityAgeSecs: 0,
+        finalizingEvidence: [],
+      }),
+    );
+  await withOwnerProcess(
+    root,
+    "agentRunOpenApproval",
+    approval,
+    async (ready) => {
+      assert.deepEqual(ready, {
+        ...runState(1, "waiting_approval"),
+        interactionVersion: 0,
+      });
+      assert.deepEqual(await readPending(), pending);
+      assert.deepEqual(
+        (await recover()).flatMap(({ results }) => results),
+        [],
+      );
+      assert.equal((await readRun()).status, "waiting_approval");
+    },
+    memoryRun,
+    [{ ...ledgerEntry, name: toolName, canonicalArgs: modelInput }],
+  );
+
+  assert.deepEqual(await recover(), [
+    {
+      outcome: "recovered",
+      results: [{ runId, version: 2, outcome: "interrupted" }],
+    },
+  ]);
+  const interrupted = await readRun();
+  assert.deepEqual(
+    {
+      status: interrupted.status,
+      interruptReason: interrupted.interruptReason,
+      ownedByCaller: interrupted.ownedByCaller,
+      resumable: interrupted.resumable,
+      notResumableReason: interrupted.notResumableReason,
+    },
+    {
+      status: "interrupted",
+      interruptReason: "app_shutdown",
+      ownedByCaller: false,
+      resumable: false,
+      notResumableReason: "route_unsupported",
+    },
+  );
+  assert.deepEqual(await readPending(), pending);
+  await assert.rejects(
+    observer.agentRunClaim({
+      runId,
+      expectedVersion: interrupted.version,
+      requestId: claimRequestId,
+      gate: { kind: "allowed" },
+    }),
+    /AGENT_RUN_NOT_RESUMABLE/,
+  );
+  await assert.rejects(
+    observer.agentRunDecideApproval({
+      runId,
+      runVersion: interrupted.version,
+      interactionId: pending.interactionId,
+      interactionVersion: pending.interactionVersion,
+      decision: "approved",
+    }),
+    /AGENT_RUN_OWNER_MISMATCH/,
+  );
+  assert.deepEqual(await readRun(), interrupted);
+  assert.deepEqual(await readPending(), pending);
+  const { rows } = JSON.parse(
+    await observer.dbExecute(
+      `SELECT i.status AS approvalStatus, i.request, i.resolution,
+              json_extract(r.tool_call_ledger, '$[0].capabilityState') AS capabilityState,
+              (SELECT COUNT(*) FROM codex_entries WHERE project_id = ? AND name = ?) AS entries,
+              (SELECT COUNT(*) FROM idempotency_requests
+                WHERE domain = 'agent_run_claim' AND request_id = ?) AS claimReceipts
+         FROM agent_run_interactions i JOIN agent_runs r USING (run_id)
+        WHERE r.run_id = ? AND i.interaction_id = ?`,
+      [
+        projectId,
+        modelInput.name,
+        claimRequestId,
+        runId,
+        pending.interactionId,
+      ],
+      "all",
+    ),
+  );
+  assert.deepEqual(rows, [
+    {
+      approvalStatus: "pending",
+      request: approval.request,
+      resolution: null,
+      capabilityState: "not_issued",
+      entries: 0,
+      claimReceipts: 0,
+    },
+  ]);
 });
 
 test("Mastra AgentRuns can record, supersede and finish while resume is unavailable", async (t) => {
