@@ -6,6 +6,13 @@
 //
 // The real addon is needed, so only `vitest.electron-native.config.ts` runs it.
 // It is written without a built addon at hand (3b): run it before relying on it.
+import { once } from "node:events";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
+import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -150,6 +157,7 @@ async function seededWorkspace(): Promise<{
     backend,
     workspacePath: seeded.path,
     projectId: seeded.projectId,
+    callerIdentity: gate.issueCallerIdentity(event.sender.id),
   };
 }
 
@@ -171,6 +179,156 @@ async function ledger(
 }
 
 describe("the main agent audit sink against the real audit ledger", () => {
+  it.each(["memory_observer", "memory_reflector"] as const)(
+    "retains the quit terminal for %s while Native waits for its loopback response before Closed",
+    async (pathId) => {
+      const { backend, workspacePath, projectId, callerIdentity } =
+        await seededWorkspace();
+      const server = createServer();
+      await new Promise<void>((resolve, reject) =>
+        server.once("error", reject).listen(0, "127.0.0.1", resolve),
+      );
+      try {
+        const address = server.address();
+        if (!address || typeof address === "string")
+          throw new Error("missing test port");
+        const base = `http://127.0.0.1:${address.port}`;
+        const selection = { provider: "ollama", model: "synthetic" };
+        const settings = {
+          ...JSON.parse(await backend.getAiSettings!()),
+          ...selection,
+          ollamaEndpoint: base,
+        };
+        await backend.saveAiSettings!(settings);
+        const { identity } = JSON.parse(
+          await backend.mastraMemoryConsentStatus!(pathId, selection),
+        );
+        expect(identity.destination).toBe(base + "/v1/chat/completions");
+        await backend.mastraMemoryConsentAccept!(pathId, selection, identity);
+        const sink = createMainAgentAuditSink({
+          backend: {
+            aiAuditAppendBatch: (workspace, _project, events) =>
+              backend.mastraMemoryAppendAuditBatch!(
+                workspace,
+                projectId,
+                events,
+                selection,
+              ),
+          },
+          appVersion: "test",
+          expectedWorkspacePath: workspacePath,
+          projectId,
+          pathId,
+        });
+        const request = {
+          ...REQUEST,
+          ...selection,
+          expectedOllamaEndpoint: base,
+        };
+        const handle = await sink.begin(request);
+        await sink.dispatched(handle);
+        const received = once(server, "request", {
+          signal: AbortSignal.timeout(5000),
+        });
+        const sending = backend.sendChatMessage(
+          { ...request, auditContext: handle.auditContext, callerIdentity },
+          settings,
+          "",
+        );
+        const [incoming, response] = (await Promise.race([
+          received,
+          sending.then(() => {
+            throw new Error("send returned before loopback request");
+          }),
+        ])) as [IncomingMessage, ServerResponse];
+        const bodyReceived = once(incoming, "end", {
+          signal: AbortSignal.timeout(5000),
+        });
+        incoming.resume();
+        await bodyReceived;
+        expect([incoming.method, incoming.url]).toEqual([
+          "POST",
+          "/v1/chat/completions",
+        ]);
+
+        // Main's supported turn providers have fixed external destinations. Drive
+        // its production quit sink explicitly while this admitted Native send is live.
+        await sink.ambiguous(handle, { cause: "quit" });
+        const before = (await ledger(backend, workspacePath, projectId)).filter(
+          (event) => event.executionId === handle.executionId,
+        );
+        const kinds = before.map((event) => event.eventType);
+        expect(before.every((event) => event.pathId === pathId)).toBe(true);
+        expect(kinds.filter((type) => type !== "request.prepared")).toEqual([
+          "execution.started",
+          "request.dispatched",
+          "transport.attempt.started",
+          "execution.failed",
+        ]);
+        expect(before.at(-1)?.payload).toMatchObject({
+          remoteOutcome: "unknown",
+          conservative: true,
+          captureState: "partial",
+          responseObserved: false,
+        });
+
+        const closing = backend.shutdownWorkspaceLifecycle!().then(
+          (wire: string) => {
+            expect(response.writableEnded).toBe(true);
+            return JSON.parse(wire);
+          },
+        );
+        await Promise.race([
+          closing,
+          vi.waitFor(
+            async () => {
+              expect(
+                JSON.parse(await backend.getWorkspaceLifecycleView!()).status,
+              ).toBe("transition");
+            },
+            { timeout: 5000 },
+          ),
+        ]);
+        expect(response.destroyed).toBe(false);
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: "stop",
+                message: { role: "assistant", content: "synthetic" },
+              },
+            ],
+            usage: { prompt_tokens: 1, completion_tokens: 1 },
+          }),
+        );
+        // A late transport receipt cannot append after the forced terminal.
+        await expect(sending).rejects.toThrow(
+          /transport[.]attempt[.]finished.*already reached terminal event execution[.]failed/,
+        );
+        await sink.ambiguous(handle, { cause: "quit" });
+        await expect(closing).resolves.toMatchObject({ status: "closed" });
+
+        const db = new DatabaseSync(path.join(workspacePath, "grimodex.db"), {
+          readOnly: true,
+        });
+        try {
+          const rows = db
+            .prepare(
+              "SELECT event_type FROM ai_audit_events WHERE project_id=? AND path_id=? AND execution_id=? ORDER BY sequence",
+            )
+            .all(projectId, pathId, handle.executionId);
+          expect(rows.map((row) => row.event_type)).toEqual(kinds);
+        } finally {
+          db.close();
+        }
+      } finally {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    },
+  );
+
   it("Native accepts the begin in two batches, the three terminals and the kept path ID, and the chain verifies", async () => {
     const { backend, workspacePath, projectId } = await seededWorkspace();
     const sink = createMainAgentAuditSink({

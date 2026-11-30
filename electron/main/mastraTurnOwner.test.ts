@@ -66,6 +66,7 @@ import {
   ALREADY_INJECTED_CODEX_ENTRY_SUMMARY,
   alreadyInjectedCodexEntryContent,
 } from "../shared/readDomain/features/codex/alreadyInjectedEntry.js";
+import { createAgentLanguageModel } from "./mastra/agentLanguageModel.js";
 import { AgentModelError } from "./mastra/agentModelPolicy.js";
 import { createMastraAgentTools } from "./mastra/agentToolAdapter.js";
 import { runNativeRead } from "./mastraRead/nativeCall.js";
@@ -3487,6 +3488,106 @@ describe("workspace lifecycle with the optional M participant", () => {
         expect(append).not.toHaveBeenCalled();
         expect(send).not.toHaveBeenCalled();
       }
+    },
+  );
+
+  it.each(["observer", "reflector"] as const)(
+    "quit closes a dispatched %s send exactly once before its response returns",
+    async (name) => {
+      const dispatched = deferred<void>();
+      const response = deferred<string>();
+      const runtimeSettled = deferred<unknown>();
+      const rows: AiAuditEventInput[] = [];
+      const h = harness({
+        ...memoryRun(),
+        nativeMemoryMethods: {
+          authorMemorySettingsGet: async () =>
+            JSON.stringify({
+              observationalMemory: true,
+              semanticRecall: false,
+              workingMemory: false,
+              memoryModel: "",
+            }),
+          mastraMemoryAuthorizeSend: async () => undefined,
+          async mastraMemoryAppendAuditBatch(_workspace, _project, events) {
+            const batch = events as AiAuditEventInput[];
+            rows.push(...batch);
+            return JSON.stringify({ insertedCount: batch.length });
+          },
+          sendChatMessage: () => {
+            dispatched.resolve();
+            return response.promise;
+          },
+        },
+        async runTurn(input) {
+          try {
+            const role = input.memory?.summary?.[name];
+            if (!role) throw new Error("expected summary model");
+            const { model } = createAgentLanguageModel({
+              audit: role.audit,
+              send: role.send,
+              assertSendAllowed: role.assertSendAllowed,
+              originalTools: [],
+              fixedRequestOptions: {
+                route: role.route,
+                systemCacheSegments: null,
+                systemVolatileTail: null,
+              },
+            });
+            await model.doGenerate({
+              prompt: [
+                {
+                  role: "user",
+                  content: [{ type: "text", text: "synthetic" }],
+                },
+              ],
+              abortSignal: input.signal,
+            });
+            runtimeSettled.resolve(null);
+          } catch (error) {
+            runtimeSettled.resolve(error);
+            throw error;
+          }
+        },
+      });
+      const turn = h.owner.start(h.newContext().context, startRequest(TURN_A));
+      const ended = turn.catch((error: Error) => error.message);
+      try {
+        await Promise.race([
+          dispatched.promise,
+          ended.then((value) => {
+            throw new Error(
+              "turn ended before the send: " + JSON.stringify(value),
+            );
+          }),
+        ]);
+        await h.owner.shutdown();
+        expect(await ended).toContain("ABORTED: quit");
+        expect(rows.map((row) => row.eventType)).toEqual([
+          "execution.started",
+          "request.prepared",
+          "request.dispatched",
+          "execution.failed",
+        ]);
+        expect(
+          rows.every(
+            (row) =>
+              row.pathId === `memory_${name}` &&
+              row.executionId === rows[0]!.executionId,
+          ),
+        ).toBe(true);
+        expect(rows.at(-1)?.payload).toMatchObject({
+          remoteOutcome: "unknown",
+          responseObserved: false,
+        });
+      } finally {
+        response.resolve(JSON.stringify(RESPONSE));
+      }
+      expect(await runtimeSettled.promise).toMatchObject({
+        kind: "send-failed",
+        origin: { message: "MASTRA_AGENT_TURN_ABORTED: quit" },
+      });
+      expect(rows).toHaveLength(4);
     },
   );
 
