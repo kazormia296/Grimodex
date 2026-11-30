@@ -3,12 +3,14 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { execPath } from "node:process";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
+const here = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
-const { Backend } = require("../grimodex-node.node");
+const { Backend } = require(join(here, "..", "grimodex-node.node"));
 
 // Native holds the WAL locks, so read SQLite in a separate process.
 // Read each table directly so an orphaned row remains visible.
