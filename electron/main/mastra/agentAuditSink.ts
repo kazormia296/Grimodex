@@ -109,6 +109,7 @@ export interface MainAgentAuditSink extends AgentAuditSink<MainAgentAuditHandle>
 
 export interface MainAgentAuditSinkOptions {
   readonly backend: Pick<NapiBackendLike, "aiAuditAppendBatch">;
+  readonly pathId?: "memory_observer" | "memory_reflector";
   /** `app.getVersion()` (the renderer reads `package.json`; the two agree). */
   readonly appVersion: string;
   /** The turn's project (`null` records in the workspace chain). */
@@ -305,7 +306,7 @@ export function createMainAgentAuditSink(
         operationId,
         executionId,
         parentExecutionId: null,
-        pathId: MAIN_AGENT_AUDIT_PATH_ID,
+        pathId: options.pathId ?? MAIN_AGENT_AUDIT_PATH_ID,
       };
       const handle: MainAgentAuditHandle = {
         auditContext,

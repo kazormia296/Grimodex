@@ -29,6 +29,13 @@ export interface MemoryConfigurationInput {
   readonly enabled: boolean;
   readonly primaryModel: object;
   readonly memoryModel?: object | "" | null;
+  readonly summaryModels?: {
+    readonly observer: object;
+    readonly reflector: object;
+    readonly observerAvailable?: boolean;
+    readonly reflectorAvailable?: boolean;
+  };
+  readonly semanticRecall?: false;
   readonly backend: Pick<NapiMemoryBackendLike, "memoryEmbedTexts">;
   readonly language: string;
   readonly storage: NonNullable<
@@ -129,7 +136,9 @@ export function createMastraMemoryConfiguration(
   const options: ExplicitMemoryOptions = {
     generateTitle: false,
     observationalMemory: {
-      model: resolveMemoryModel(input.primaryModel, input.memoryModel),
+      ...(input.summaryModels
+        ? {}
+        : { model: resolveMemoryModel(input.primaryModel, input.memoryModel) }),
       retrieval: false,
       hooks: { beforeObservation },
       observation: {
@@ -139,10 +148,22 @@ export function createMastraMemoryConfiguration(
         manageWorkingMemory: false,
         threadTitle: false,
         bufferOnIdle: false,
+        ...(input.summaryModels ? { model: input.summaryModels.observer } : {}),
+        ...(input.summaryModels?.observerAvailable === false
+          ? { failurePolicy: "continue" as const }
+          : {}),
       },
-      reflection: summaryOptions,
+      reflection: {
+        ...summaryOptions,
+        ...(input.summaryModels
+          ? { model: input.summaryModels.reflector }
+          : {}),
+        ...(input.summaryModels?.reflectorAvailable === false
+          ? { failurePolicy: "continue" as const }
+          : {}),
+      },
     },
-    semanticRecall: { scope: "thread" },
+    semanticRecall: input.semanticRecall ?? { scope: "thread" },
     workingMemory: {
       // Keep author preferences out of model input until the manual editor is available.
       enabled: false,

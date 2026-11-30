@@ -14,6 +14,7 @@ import {
   vi,
 } from "vitest";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
+import { finalizeTurnPayload } from "../shared/turnPayloadFinalizer.js";
 import type {
   NapiMemoryBackendLike,
   NapiMemoryVectorBackendLike,
@@ -35,7 +36,7 @@ import {
   AGENT_CALL_OPTIONS,
   AGENT_NO_RETRY_CONFIG,
 } from "./mastra/agentModelPolicy.js";
-import type { AgentWireMessage } from "./mastra/agentWire.js";
+import type { AgentWireArgs, AgentWireMessage } from "./mastra/agentWire.js";
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -150,6 +151,183 @@ async function openSampleWorkspace() {
 }
 
 describe("Mastra memory adapters against the real Native addon", () => {
+  it.each([false, true])(
+    "includes stored author and observation context once in the primary request (cached=%s)",
+    async (cached) => {
+      const ws = await openSampleWorkspace();
+      const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+      const now = new Date();
+      const resourceId = "memory-context-resource";
+      const chatSessionId = "memory-context-thread";
+      const observation = "The silver telescope is locked in the west gallery.";
+      const preference = "Use short paragraphs and a restrained voice.";
+      const instructions = "Respond to the author.";
+      await storage.saveResource({
+        resource: {
+          id: resourceId,
+          workingMemory: preference,
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+      await storage.saveThread({
+        thread: {
+          id: chatSessionId,
+          resourceId,
+          title: "Notes",
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+      const initial = await storage.initializeObservationalMemory({
+        threadId: chatSessionId,
+        resourceId,
+        scope: "thread",
+        config: {},
+      });
+      await storage.insertObservationalMemoryRecord({
+        ...initial,
+        id: "stored-observation",
+        activeObservations: `- ${observation}`,
+        observationTokenCount: 14,
+        updatedAt: new Date(initial.updatedAt.getTime() + 1000),
+      });
+
+      const { createMastraAgentRuntime } =
+        await import("./mastra/agentRuntime.js");
+      const route = {
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+        apiVariant: null,
+        endpointId: null,
+        expectedOllamaEndpoint: null,
+        thinking: null,
+        effort: null,
+        reasoningEnabled: null,
+        reasoningEffort: null,
+        webSearch: null,
+      } satisfies MastraAgentTurnInput["route"];
+      const audit = createRecordingAudit({
+        expectedWorkspacePath: "/fixture",
+        projectId: ws.projectId,
+        operationId: chatSessionId,
+        parentExecutionId: null,
+        pathId: "fixture",
+      });
+      const summarySend = vi.fn(async () => {
+        throw new Error("stored context should not require summary generation");
+      });
+      const summaryRole = {
+        admittedAtTurnStart: true,
+        route,
+        audit,
+        send: summarySend,
+        assertSendAllowed: () => undefined,
+      };
+      const requests: AgentWireArgs[] = [];
+      const owner = new MemoryRuntimeOwner(ws.backend);
+      await owner.withTurn(
+        () => undefined,
+        (backend) =>
+          createMastraAgentRuntime().runTurn({
+            instructions,
+            messages: [{ role: "user", content: "Where is it?" }],
+            memory: {
+              backend,
+              projectId: ws.projectId,
+              chatSessionId,
+              authorWorkingMemoryEnabled: true,
+              summary: {
+                language: "en",
+                observer: summaryRole,
+                reflector: summaryRole,
+              },
+            },
+            route,
+            systemCacheSegments: cached ? [instructions] : null,
+            systemVolatileTail: null,
+            signal: new AbortController().signal,
+            audit,
+            prepareSend(request, context) {
+              const system = {
+                fallback: context.effectiveSystem ?? "",
+                cacheSegments: request.systemCacheSegments ?? undefined,
+                volatileTail: request.systemVolatileTail ?? undefined,
+              };
+              const payload = {
+                route: {
+                  surface: "agent" as const,
+                  provider: "anthropic" as const,
+                  model: route.model,
+                  apiVariant: null,
+                  toolProtocol: "native" as const,
+                  contextWindow: 10_000,
+                  wireOutputTokens: 1,
+                },
+                system,
+                messages: request.messages,
+              };
+              const count = (text: string) => text.length;
+              const result = finalizeTurnPayload(payload, count);
+              expect(result.usage.systemTokens).toBeGreaterThan(
+                instructions.length + preference.length + observation.length,
+              );
+              const withoutObservation = finalizeTurnPayload(
+                {
+                  ...payload,
+                  system: {
+                    ...system,
+                    fallback: system.fallback.replace(observation, ""),
+                    volatileTail: system.volatileTail?.replace(observation, ""),
+                  },
+                },
+                count,
+              );
+              expect(() =>
+                finalizeTurnPayload(
+                  {
+                    ...payload,
+                    route: {
+                      ...payload.route,
+                      contextWindow:
+                        withoutObservation.usage.reservedTotalTokens,
+                    },
+                  },
+                  count,
+                ),
+              ).toThrow(/context window exceeded/);
+              return {
+                ...request,
+                systemCacheSegments:
+                  result.transport.systemCacheSegments ?? null,
+                systemVolatileTail: result.transport.systemVolatileTail ?? null,
+              };
+            },
+            async send(request) {
+              requests.push(request);
+              return {
+                blocks: [{ type: "text", content: "A synthetic reply." }],
+                stopReason: "end_turn",
+              };
+            },
+          }),
+      );
+      expect(summarySend).not.toHaveBeenCalled();
+      expect(requests).toHaveLength(1);
+      const sent = requests[0]!;
+      const systemMessages = sent.messages.filter(
+        (message) => message.role === "system",
+      );
+      expect(systemMessages).toHaveLength(1);
+      expect(Boolean(sent.systemCacheSegments)).toBe(cached);
+      const delivered = cached
+        ? sent.systemVolatileTail!
+        : systemMessages[0]!.content;
+      expect(delivered.split(preference)).toHaveLength(2);
+      expect(delivered.split(observation)).toHaveLength(2);
+    },
+  );
+
   it("round-trips project settings and handwritten notes through the real IPC router", async () => {
     const { route, backend, scope } = await openSampleWorkspace();
     const { getAuthorMemorySettings } =

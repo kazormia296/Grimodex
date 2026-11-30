@@ -261,6 +261,7 @@ function harness(
     /** Runs in the turn after the dispatch row and before the send (a tool's read, as PR-4 will). */
     runRead?: (owner: MastraTurnOwner) => Promise<unknown>;
     runTurn?: (input: MastraAgentTurnInput) => Promise<void>;
+    beforeModel?: (input: MastraAgentTurnInput) => Promise<void>;
     readDbExecute?: NapiBackendLike["dbExecute"];
     policyDbExecute?: NapiBackendLike["dbExecute"];
     nativeReadMethods?: Partial<
@@ -280,6 +281,15 @@ function harness(
         | "agentEventCreate"
         | "agentEventUpdate"
         | "eventGetVersion"
+      >
+    >;
+    nativeMemoryMethods?: Partial<
+      Pick<
+        NapiBackendLike,
+        | "authorMemorySettingsGet"
+        | "mastraMemoryAuthorizeSend"
+        | "mastraMemoryAppendAuditBatch"
+        | "sendChatMessage"
       >
     >;
   } = {},
@@ -358,12 +368,14 @@ function harness(
     },
     ...overrides.nativeReadMethods,
     ...overrides.nativeWriterMethods,
+    ...overrides.nativeMemoryMethods,
   } as unknown as NapiBackendLike;
 
   const runtimeModule: MastraAgentRuntimeModule = {
     createMastraAgentRuntime: () => ({
       async runTurn(input: MastraAgentTurnInput) {
         if (overrides.runTurn) return overrides.runTurn(input);
+        await overrides.beforeModel?.(input);
         const request = auditRequestFor(input);
         const preparedRequest = input.prepareSend
           ? input.prepareSend(request, { sendIndex: 0, previous: null })
@@ -3387,6 +3399,169 @@ describe("workspace lifecycle with the optional M participant", () => {
       },
     };
   }
+
+  it.each(["missing", "revoked", "observer-only", "current"] as const)(
+    "admits scoped background sends only with current consent (%s)",
+    async (consent) => {
+      let allowed = consent !== "missing";
+      const authorize = vi.fn(async (role: string) => {
+        if (
+          !allowed ||
+          (consent === "observer-only" && role === "memory_reflector")
+        )
+          throw new Error("MASTRA_MEMORY_CONSENT_REQUIRED");
+      });
+      const append = vi.fn(async () => JSON.stringify({ insertedCount: 1 }));
+      const send = vi.fn(async () => JSON.stringify(RESPONSE));
+      const h = harness({
+        ...memoryRun(),
+        nativeMemoryMethods: {
+          authorMemorySettingsGet: vi.fn(async () =>
+            JSON.stringify({
+              observationalMemory: true,
+              semanticRecall: false,
+              workingMemory: true,
+              memoryModel: "background-model",
+            }),
+          ),
+          mastraMemoryAuthorizeSend: authorize,
+          mastraMemoryAppendAuditBatch: append,
+          sendChatMessage: send,
+        },
+        async beforeModel(input) {
+          expect(input.memory?.authorWorkingMemoryEnabled).toBe(true);
+          const summary = input.memory?.summary;
+          if (consent === "missing") {
+            expect(summary).toBeUndefined();
+            return;
+          }
+          if (!summary) throw new Error("expected summary models");
+          if (consent === "revoked") allowed = false;
+          for (const [name, role] of [
+            ["observer", summary.observer],
+            ["reflector", summary.reflector],
+          ] as const) {
+            const context = { sendIndex: 0, previous: null };
+            if (
+              consent === "revoked" ||
+              (consent === "observer-only" && name === "reflector")
+            ) {
+              await expect(role.assertSendAllowed(context)).rejects.toThrow();
+              continue;
+            }
+            await role.assertSendAllowed(context);
+            const request = auditRequestFor({ ...input, route: role.route });
+            const handle = await role.audit.begin(request);
+            expect(handle.auditContext.pathId).toBe(`memory_${name}`);
+            await role.audit.dispatched(handle);
+            const response = await role.send(
+              { ...request, auditContext: handle.auditContext },
+              { signal: input.signal },
+            );
+            await role.audit.complete(handle, {
+              response,
+              usage: {
+                inputTokens: 1,
+                outputTokens: 1,
+                cacheReadTokens: null,
+                cacheWriteTokens: null,
+                cost: null,
+                stopReason: response.stopReason,
+              },
+            });
+          }
+        },
+      });
+      const { context, identity } = h.newContext();
+      completed(await h.owner.start(context, startRequest(TURN_A)));
+
+      expect(h.sends).toHaveLength(1);
+      if (consent === "current" || consent === "observer-only") {
+        const expectedSends = consent === "current" ? 2 : 1;
+        expect(append).toHaveBeenCalledTimes(3 * expectedSends);
+        expect(send).toHaveBeenCalledTimes(expectedSends);
+        expect(send).toHaveBeenCalledWith(
+          expect.objectContaining({
+            model: "background-model",
+            callerIdentity: identity,
+            auditContext: expect.objectContaining({
+              pathId: "memory_observer",
+              projectId: PROJECT_ID,
+              expectedWorkspacePath: WORKSPACE,
+            }),
+          }),
+          { provider: "anthropic" },
+          "key-1",
+        );
+        expect(authorize).toHaveBeenCalledWith(
+          "memory_reflector",
+          expect.objectContaining({ model: "background-model" }),
+        );
+      } else {
+        expect(append).not.toHaveBeenCalled();
+        expect(send).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("keeps both terminal writes owned when the chat append fails during a forced stop", async () => {
+    const begun = deferred<void>();
+    const finishRuntime = deferred<void>();
+    const finishBackgroundTerminal = deferred<void>();
+    const writingBackgroundTerminal = deferred<void>();
+    const h = harness({
+      ...memoryRun(),
+      nativeMemoryMethods: {
+        authorMemorySettingsGet: async () =>
+          JSON.stringify({
+            observationalMemory: true,
+            semanticRecall: false,
+            workingMemory: false,
+            memoryModel: "",
+          }),
+        mastraMemoryAuthorizeSend: async () => undefined,
+        async mastraMemoryAppendAuditBatch(_workspace, _project, events) {
+          if (
+            (events as AiAuditEventInput[]).some(
+              (e) => e.eventType === "execution.failed",
+            )
+          ) {
+            writingBackgroundTerminal.resolve();
+            await finishBackgroundTerminal.promise;
+          }
+          return JSON.stringify({ insertedCount: 1 });
+        },
+      },
+      async runTurn(input) {
+        const summary = input.memory?.summary;
+        if (!summary) throw new Error("expected summary models");
+        await input.audit.begin(auditRequestFor(input));
+        await summary.observer.audit.begin(auditRequestFor(input));
+        begun.resolve();
+        await finishRuntime.promise;
+      },
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(context, startRequest(TURN_A));
+    const ended = started.catch((error: Error) => error.message);
+    await begun.promise;
+    h.appendBehavior.fail = true;
+    const quiesce = h.owner.quiesceForProfileEgress();
+    const outcome = quiesce.catch((error: Error) => error.message);
+    try {
+      await writingBackgroundTerminal.promise;
+      finishRuntime.resolve();
+      const settled = vi.fn();
+      void outcome.then(settled);
+      await flush();
+      expect(settled).not.toHaveBeenCalled();
+    } finally {
+      finishRuntime.resolve();
+      finishBackgroundTerminal.resolve();
+    }
+    expect(await outcome).toContain("append failed");
+    expect(await ended).toContain("ABORTED: restricted");
+  });
 
   it.each(["prepare", "policy", "send", "reply", "issuer"] as const)(
     "stops a superseded M turn at the %s boundary",

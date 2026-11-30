@@ -107,6 +107,12 @@ import {
   type MainAgentAuditSink,
 } from "./mastra/agentAuditSink.js";
 import { projectAiChatPolicyAllows } from "./mastraChatPolicy.js";
+import { authorizeBackgroundMemorySend } from "./mastraBackgroundConsent.js";
+import type {
+  BackgroundMemoryRole,
+  BackgroundMemorySelection,
+} from "../shared/mastraBackgroundConsent.js";
+import { getAuthorMemorySettings } from "./mastra/authorMemorySettings.js";
 import type { MastraMemoryRunLookup } from "./agentRunRecorder.js";
 import type {
   AgentAuditCompletion,
@@ -121,6 +127,7 @@ import type {
   MastraAgentRuntime,
   MastraAgentRuntimeModule,
   MastraAgentTurnInput,
+  MastraSummaryRoleInput,
   MemoryRuntimeOwner,
 } from "./mastra/agentRuntime.js";
 import type {
@@ -407,6 +414,10 @@ interface Turn {
   sink: MainAgentAuditSink;
   handle: MainAgentAuditHandle | null;
   beginPromise: Promise<unknown> | null;
+  readonly backgroundExecutions: Map<
+    Promise<MainAgentAuditHandle>,
+    MainAgentAuditSink
+  >;
   userStop: boolean;
   /** A guard ended the turn as cancelled (the user's stop before the dispatch). */
   cancelObserved: boolean;
@@ -446,6 +457,12 @@ interface PendingQuestion {
 
 function sessionKeyOf(senderId: number, chatSessionId: string): string {
   return `${senderId}\u0000${chatSessionId}`;
+}
+
+function backgroundSelection(route: AgentRoute): BackgroundMemorySelection {
+  const { provider, model, endpointId, apiVariant, expectedOllamaEndpoint } =
+    route;
+  return { provider, model, endpointId, apiVariant, expectedOllamaEndpoint };
 }
 
 function refusal(
@@ -647,16 +664,25 @@ export function createMastraTurnOwner(
     closeTurnQuestions(turn, new MastraTurnAborted(cause));
     turn.controller.abort();
     turn.rejectForced(new MastraTurnAborted(cause));
+    const backgroundTerminals = [...turn.backgroundExecutions].map(
+      async ([begin, sink]) => {
+        const handle = await begin.catch(() => null);
+        if (handle) await sink.ambiguous(handle, { cause });
+      },
+    );
     const terminal = (async (): Promise<void> => {
-      if (turn.beginPromise !== null) {
-        await turn.beginPromise.then(
-          () => undefined,
-          () => undefined,
-        );
-      }
-      if (turn.handle !== null) {
-        await turn.sink.ambiguous(turn.handle, { cause });
-      }
+      const mainTerminal = async () => {
+        await turn.beginPromise?.catch(() => undefined);
+        if (turn.handle !== null) {
+          await turn.sink.ambiguous(turn.handle, { cause });
+        }
+      };
+      const results = await Promise.allSettled([
+        mainTerminal(),
+        ...backgroundTerminals,
+      ]);
+      const failure = results.find((result) => result.status === "rejected");
+      if (failure) throw failure.reason;
     })();
     // The turn's own caller never awaits it: a failure is logged, and the
     // callers that bound it (quiesce, lease, shutdown) read the same promise.
@@ -931,6 +957,22 @@ export function createMastraTurnOwner(
   // The turn's send: Native's `send_agent_message`, through Main's own closure.
   // -------------------------------------------------------------------------
 
+  const trackNativeSend = (turn: Turn, invoke: () => Promise<string>) => {
+    turn.nativeInFlight += 1;
+    const settled = (): void => {
+      turn.nativeInFlight -= 1;
+      releaseSlotIfIdle(turn);
+    };
+    try {
+      const pending = Promise.resolve(invoke());
+      pending.then(settled, settled);
+      return pending;
+    } catch (error) {
+      settled();
+      throw error;
+    }
+  };
+
   const sendFor = (
     turn: Turn,
     backend: MastraTurnBackend,
@@ -949,24 +991,10 @@ export function createMastraTurnOwner(
       // Settings and the key were resolved once, before the turn began
       // (`start`): a run that cannot be sent is never begun (DR-MP3-13).
       const { settings, apiKey } = credentials;
-      turn.nativeInFlight += 1;
-      let pending: Promise<string>;
-      try {
-        pending = Promise.resolve(
-          send.call(backend, nativeArgs, settings, apiKey),
-        );
-      } catch (error) {
-        turn.nativeInFlight -= 1;
-        releaseSlotIfIdle(turn);
-        throw error;
-      }
       // The slot is held until Native's own settle, whoever stopped waiting.
-      const settled = (): void => {
-        turn.nativeInFlight -= 1;
-        releaseSlotIfIdle(turn);
-      };
-      pending.then(settled, settled);
-      const raw = await pending;
+      const raw = await trackNativeSend(turn, () =>
+        send.call(backend, nativeArgs, settings, apiKey),
+      );
       const response = JSON.parse(raw) as AgentWireResponse;
       if (turn.assertCurrentMemoryRun) assertActionLive(turn);
       // An M run can change while the issuer reads policy for each tool. Keep
@@ -999,6 +1027,145 @@ export function createMastraTurnOwner(
         }
       }
       return withCapabilities as AgentWireResponse;
+    };
+  };
+
+  const summaryRole = (
+    turn: Turn,
+    backend: MastraTurnBackend,
+    credentials: { readonly settings: unknown; readonly apiKey: string },
+    expectedWorkspacePath: string,
+    role: BackgroundMemoryRole,
+    route: AgentRoute,
+    admittedAtTurnStart: boolean,
+  ): MastraSummaryRoleInput => {
+    const append = backend.mastraMemoryAppendAuditBatch;
+    if (!append) throw new Error("MASTRA_MEMORY_AUDIT_UNAVAILABLE");
+    const selection = backgroundSelection(route);
+    const sink = createMainAgentAuditSink({
+      backend: {
+        aiAuditAppendBatch: (workspace, _project, events) =>
+          append.call(backend, workspace, turn.projectId, events, selection),
+      },
+      appVersion: options.appVersion,
+      projectId: turn.projectId,
+      expectedWorkspacePath,
+      pathId: role,
+      randomUUID,
+    });
+    const executions = new Map<string, Promise<MainAgentAuditHandle>>();
+    const forget = (handle: MainAgentAuditHandle) => {
+      const begin = executions.get(handle.executionId);
+      if (begin) turn.backgroundExecutions.delete(begin);
+      executions.delete(handle.executionId);
+    };
+    return {
+      admittedAtTurnStart,
+      route,
+      async assertSendAllowed() {
+        await assertTurnAuthority(turn, backend);
+        if (!admittedAtTurnStart)
+          throw new Error("MASTRA_MEMORY_CONSENT_REQUIRED");
+        await authorizeBackgroundMemorySend(backend, role, selection);
+        assertActionLive(turn);
+      },
+      audit: {
+        async begin(request) {
+          assertActionLive(turn);
+          const begin = sink.begin(request);
+          turn.backgroundExecutions.set(begin, sink);
+          try {
+            const handle = await begin;
+            executions.set(handle.executionId, begin);
+            return handle;
+          } catch (error) {
+            turn.backgroundExecutions.delete(begin);
+            throw error;
+          }
+        },
+        async dispatched(handle: MainAgentAuditHandle) {
+          assertActionLive(turn);
+          await sink.dispatched(handle);
+        },
+        async complete(handle: MainAgentAuditHandle, completion) {
+          if (turn.forcedCause !== null) return;
+          await sink.complete(handle, completion);
+          forget(handle);
+        },
+        async fail(handle: MainAgentAuditHandle, error) {
+          if (turn.forcedCause !== null) {
+            await sink.ambiguous(handle, { cause: turn.forcedCause });
+          } else if (error instanceof MastraTurnCancelled) {
+            await sink.cancel(handle, { reason: "user-stop" });
+          } else {
+            await sink.fail(handle, error);
+          }
+          forget(handle);
+        },
+      },
+      async send(request) {
+        assertActionLive(turn);
+        const raw = await trackNativeSend(turn, () =>
+          backend.sendChatMessage(
+            { ...request, callerIdentity: turn.identity },
+            credentials.settings,
+            credentials.apiKey,
+          ),
+        );
+        if (turn.forcedCause !== null)
+          throw new MastraTurnAborted(turn.forcedCause);
+        return JSON.parse(raw) as AgentWireResponse;
+      },
+    };
+  };
+
+  const admittedMemorySummary = async (
+    turn: Turn,
+    backend: MastraTurnBackend,
+    credentials: { readonly settings: unknown; readonly apiKey: string },
+    expectedWorkspacePath: string,
+    request: MastraAgentTurnStartRequest,
+    model: string,
+  ): Promise<NonNullable<MastraAgentTurnInput["memory"]>["summary"]> => {
+    if (!backend.mastraMemoryAppendAuditBatch) return undefined;
+    const route: AgentRoute = {
+      provider: request.route.provider,
+      model,
+      endpointId: request.route.endpointId,
+      expectedOllamaEndpoint: request.route.expectedOllamaEndpoint,
+      apiVariant:
+        model === request.route.model ? request.route.apiVariant : null,
+      thinking: null,
+      effort: null,
+      reasoningEnabled: null,
+      reasoningEffort: null,
+      webSearch: null,
+    };
+    const selection = backgroundSelection(route);
+    const [observer, reflector] = await Promise.allSettled([
+      authorizeBackgroundMemorySend(backend, "memory_observer", selection),
+      authorizeBackgroundMemorySend(backend, "memory_reflector", selection),
+    ]);
+    if (observer.status === "rejected" && reflector.status === "rejected")
+      return undefined;
+    assertActionLive(turn);
+    const role = (
+      name: BackgroundMemoryRole,
+      result: PromiseSettledResult<void>,
+    ) =>
+      summaryRole(
+        turn,
+        backend,
+        credentials,
+        expectedWorkspacePath,
+        name,
+        route,
+        result.status === "fulfilled",
+      );
+    return {
+      language: request.loop.language,
+      observer: role("memory_observer", observer),
+      reflector: role("memory_reflector", reflector),
     };
   };
 
@@ -1412,6 +1579,7 @@ export function createMastraTurnOwner(
       sink,
       handle: null,
       beginPromise: null,
+      backgroundExecutions: new Map(),
       userStop: false,
       cancelObserved: false,
       forcedCause: null,
@@ -1887,7 +2055,7 @@ export function createMastraTurnOwner(
                 wireOutputTokens: request.loop.requestMaxOutputTokens,
               },
               system: {
-                fallback: request.loop.fallbackSystem,
+                fallback: ctx.effectiveSystem ?? request.loop.fallbackSystem,
                 cacheSegments:
                   requestToFinalize.systemCacheSegments === null
                     ? undefined
@@ -2056,18 +2224,38 @@ export function createMastraTurnOwner(
             assertReadLive(turn);
             turn.assertCurrentMemoryRun?.();
           },
-          (backend) =>
-            runtime.runTurn({
+          async (scopedBackend) => {
+            const settings = await getAuthorMemorySettings(
+              backend,
+              workspacePath,
+              turn.projectId,
+            );
+            assertActionLive(turn);
+            const summary = settings.observationalMemory
+              ? await admittedMemorySummary(
+                  turn,
+                  backend,
+                  credentials,
+                  workspacePath,
+                  request,
+                  settings.memoryModel || model,
+                )
+              : undefined;
+            assertActionLive(turn);
+            await runtime.runTurn({
               ...runtimeInput,
               memory: {
-                backend,
+                backend: scopedBackend,
                 projectId: turn.projectId,
                 chatSessionId: turn.chatSessionId,
+                authorWorkingMemoryEnabled: settings.workingMemory,
+                ...(summary ? { summary } : {}),
                 ...(memoryRunId
                   ? { durableRun: { runId: memoryRunId, turnId: turn.turnId } }
                   : {}),
               },
-            }),
+            });
+          },
           () => options.profile.isIssuedCallerIdentity(turn.identity),
         );
       })();
