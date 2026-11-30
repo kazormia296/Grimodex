@@ -370,7 +370,12 @@ export function createMastraTurnAttempt(
     preflight,
 
     recoverAssistant(current, responseText, model, metadata) {
-      if (current || !admitted || !responseText || !recoveryContext) {
+      if (
+        current ||
+        !admitted ||
+        responseText === undefined ||
+        !recoveryContext
+      ) {
         return current;
       }
       return {

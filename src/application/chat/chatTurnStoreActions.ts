@@ -1286,12 +1286,24 @@ function createChatTurnStoreActions(
           // 実際に使用したモデル（xprov / agent ロール / chat 一時 override）を
           // 完了payloadへ固定し、retryでも同じID・同じ値を使用する。
           const agentModel = currentModel || undefined;
+          const assistantForPersistence =
+            mastraTurnAdmitted &&
+            transportStarted &&
+            !stoppedAgentTurnCanFinalize
+              ? (mastraTurnAttempt?.recoverAssistant(
+                  lastMsg,
+                  agentLoopResult.finalText ||
+                    (outputTruncated ? "" : undefined),
+                  agentModel,
+                  finalAgentMetadata,
+                ) ?? lastMsg)
+              : lastMsg;
           const recoverableAgentAssistant =
-            lastMsg?.role === "assistant" &&
-            (lastMsg.content || outputTruncated) &&
+            assistantForPersistence?.role === "assistant" &&
+            (assistantForPersistence.content || outputTruncated) &&
             sessionIdForPersist
               ? {
-                  ...lastMsg,
+                  ...assistantForPersistence,
                   sessionId: sessionIdForPersist,
                   model: agentModel ?? null,
                   tokensIn: agentTokensIn ?? null,
@@ -1308,7 +1320,7 @@ function createChatTurnStoreActions(
             model: currentModel || null,
             route: turnRoute,
             assistantRow,
-            lastMessage: lastMsg,
+            lastMessage: assistantForPersistence,
             agentModel,
             agentTokensIn,
             agentTokensOut,
