@@ -24,6 +24,7 @@ export function ResearchTab({
           </span>
         </label>
         <CodexContentEditor
+          basic
           content={notes}
           onContentChange={onNotesChange}
           readOnly={readOnly}
