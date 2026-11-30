@@ -2004,7 +2004,10 @@ export function registerIpcRouter(
         }
         // Background memory transport is Main-owned. The same Native transport
         // remains available to Main's model adapter through dispatchInvoke.
-        if (cmd === "send_chat_message" && rendererClaimsBackgroundMemory(args)) {
+        if (
+          cmd === "send_chat_message" &&
+          rendererClaimsBackgroundMemory(args)
+        ) {
           return { ok: false, error: "MASTRA_MEMORY_MAIN_TRANSPORT_REQUIRED" };
         }
         // Main's gate of the local generation route comes first: while it is
