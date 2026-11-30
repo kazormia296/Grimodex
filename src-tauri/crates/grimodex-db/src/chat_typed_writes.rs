@@ -19,6 +19,8 @@
 //! receives counts. The Electron Native entry checks the caller identity and
 //! the workspace before calling in here.
 
+mod observations;
+
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -209,6 +211,25 @@ fn project_has_pending_attempt(conn: &Connection, project_id: &str) -> Result<bo
     )?)
 }
 
+/// The writer has checked scope and pending generation for every affected thread.
+fn delete_session_messages<T: AsRef<str>>(
+    conn: &Connection,
+    session_id: &str,
+    message_ids: &[T],
+) -> Result<usize> {
+    if !message_ids.is_empty() {
+        observations::purge_if_affected(conn, session_id, message_ids)?;
+    }
+    let mut deleted = 0;
+    for id in message_ids {
+        deleted += conn.execute(
+            "DELETE FROM chat_messages WHERE id = ?1 AND session_id = ?2",
+            params![id.as_ref(), session_id],
+        )?;
+    }
+    Ok(deleted)
+}
+
 /// Delete the named messages of one session (K3/2 row 4). Ids absent from
 /// the database are not counted, as with the current generic DELETE; an id
 /// of another session, or a session of another project, deletes nothing.
@@ -250,13 +271,7 @@ pub fn delete_messages(db: &Database, request: DeleteMessagesRequest) -> Result<
         if session_project.is_some() && session_has_pending_attempt(conn, &request.session_id)? {
             return refuse(ChatWriteRefusal::GenerationPending);
         }
-        let mut deleted = 0;
-        for id in present {
-            deleted += conn.execute(
-                "DELETE FROM chat_messages WHERE id = ?1 AND session_id = ?2",
-                params![id, request.session_id],
-            )?;
-        }
+        let deleted = delete_session_messages(conn, &request.session_id, &present)?;
         Ok(DeletedCount { deleted })
     })
 }
@@ -288,7 +303,10 @@ pub fn delete_messages_by_ids(
                 )
                 .optional()?;
             if let Some((session_id, project_id)) = owner {
-                by_session.entry((session_id, project_id)).or_default().push(id);
+                by_session
+                    .entry((session_id, project_id))
+                    .or_default()
+                    .push(id);
             }
         }
         for (session_id, _) in by_session.keys() {
@@ -298,12 +316,7 @@ pub fn delete_messages_by_ids(
         }
         let mut deleted = 0;
         for ((session_id, _), ids) in by_session {
-            for id in ids {
-                deleted += conn.execute(
-                    "DELETE FROM chat_messages WHERE id = ?1 AND session_id = ?2",
-                    params![id, session_id],
-                )?;
-            }
+            deleted += delete_session_messages(conn, &session_id, &ids)?;
         }
         Ok(DeletedCount { deleted })
     })
