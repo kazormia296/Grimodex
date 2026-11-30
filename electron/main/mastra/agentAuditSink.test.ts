@@ -132,14 +132,26 @@ async function begun(sink: MainAgentAuditSink) {
 
 describe("begin and dispatched", () => {
   it.each(["memory_observer", "memory_reflector"] as const)(
-    "records the Native chat command dispatched by %s",
+    "records every audit event and the Native chat command under %s",
     async (pathId) => {
       const { sink, calls } = makeSink(undefined, { pathId });
-      await begun(sink);
+      const handle = await begun(sink);
+      await sink.complete(handle, COMPLETION);
+
+      expect(handle.auditContext.pathId).toBe(pathId);
+      expect(calls.map(types)).toEqual([
+        ["execution.started", "request.prepared"],
+        ["request.dispatched"],
+        ["response.completed", "execution.succeeded"],
+      ]);
+      for (const event of calls.flatMap((call) => call.events)) {
+        expect(event).toMatchObject({
+          pathId,
+          executionId: handle.executionId,
+        });
+      }
       expect(calls[1].events).toMatchObject([
         {
-          eventType: "request.dispatched",
-          pathId,
           payload: { command: "send_chat_message" },
         },
       ]);
