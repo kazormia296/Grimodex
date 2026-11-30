@@ -26,6 +26,7 @@ mod lifecycle_failure_diagnostics;
 mod legacy_keyring;
 mod license_mode;
 mod main_grant;
+mod mastra_background_consent;
 #[cfg(test)]
 mod mastra_memory_measurement;
 mod memory_task;
@@ -6407,6 +6408,18 @@ impl grimodex_ai::HttpRetryObserver for NativeAiHttpAuditObserver {
 }
 
 fn pin_native_ai_audit_workspace(
+    state: &AppState,
+    context: &NativeAiAuditContext,
+) -> std::result::Result<ActiveWorkspaceSnapshot, AppError> {
+    if mastra_background_consent::Role::from_path(&context.path_id).is_some() {
+        return Err(AppError::Anyhow(anyhow::anyhow!(
+            "MASTRA_MEMORY_SINGLE_SHOT_REQUIRED"
+        )));
+    }
+    pin_chat_audit_workspace(state, context)
+}
+
+fn pin_chat_audit_workspace(
     state: &AppState,
     context: &NativeAiAuditContext,
 ) -> std::result::Result<ActiveWorkspaceSnapshot, AppError> {
@@ -12947,6 +12960,140 @@ impl Backend {
         .await
     }
 
+    /// Read the exact disclosure tuple for Main's author confirmation.
+    #[napi]
+    pub async fn mastra_memory_consent_status(
+        &self,
+        role: String,
+        selection: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let permit = state.profile_egress.begin_legacy_provider_dispatch(None)?;
+            let role = mastra_background_consent::require_role(&role)?;
+            let selection = from_wire("selection", selection)?;
+            let status = state.mastra_memory_consent.status(role, &selection)?;
+            permit.ensure_open()?;
+            Ok(serde_json::to_string(&status).map_err(anyhow::Error::from)?)
+        })
+        .await
+    }
+
+    /// Main-only: the renderer can request the author confirmation, but cannot publish a grant.
+    #[napi]
+    pub async fn mastra_memory_consent_accept(
+        &self,
+        role: String,
+        selection: serde_json::Value,
+        displayed: serde_json::Value,
+    ) -> Result<()> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let permit = state.profile_egress.begin_legacy_provider_dispatch(None)?;
+            let role = mastra_background_consent::require_role(&role)?;
+            let selection = from_wire("selection", selection)?;
+            let displayed = from_wire("displayed", displayed)?;
+            state
+                .mastra_memory_consent
+                .accept_if(role, &selection, &displayed, || permit.ensure_open())?;
+            Ok(())
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn mastra_memory_consent_revoke(&self, role: String) -> Result<()> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let _permit = state.profile_egress.begin_legacy_provider_dispatch(None)?;
+            state
+                .mastra_memory_consent
+                .revoke(mastra_background_consent::require_role(&role)?)?;
+            Ok(())
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn mastra_memory_authorize_send(
+        &self,
+        role: String,
+        selection: serde_json::Value,
+    ) -> Result<()> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let permit = state.profile_egress.begin_legacy_provider_dispatch(None)?;
+            let role = mastra_background_consent::require_role(&role)?;
+            let selection = from_wire("selection", selection)?;
+            state
+                .mastra_memory_consent
+                .when_authorized(role, &selection, None, |_, _| permit.ensure_open())?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Only Main's background sink uses this entry. A terminal event still closes an admitted attempt after consent is revoked.
+    #[napi]
+    pub async fn mastra_memory_append_audit_batch(
+        &self,
+        expected_workspace_path: String,
+        project_id: String,
+        events: serde_json::Value,
+        selection: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let events: Vec<AppendAiAuditEvent> = from_wire("events", events)?;
+            let (first, _) = events
+                .split_first()
+                .ok_or_else(|| anyhow::anyhow!("MASTRA_MEMORY_AUDIT_INVALID_BATCH"))?;
+            let role = mastra_background_consent::require_role(&first.path_id)?;
+            if !events.iter().all(|event| {
+                event.path_id == first.path_id && event.execution_id == first.execution_id
+            }) {
+                return Err(AppError::Anyhow(anyhow::anyhow!(
+                    "MASTRA_MEMORY_AUDIT_INVALID_BATCH"
+                )));
+            }
+            let workspace = active_workspace_snapshot(&state.ws)?;
+            validate_ai_audit_workspace(&workspace, &expected_workspace_path)?;
+            let append = || {
+                workspace
+                    .db()
+                    .append_mastra_background_audit_events(&project_id, &events)
+            };
+            let result = if events.iter().any(|event| {
+                matches!(
+                    event.event_type.as_str(),
+                    "execution.started" | "request.prepared" | "request.dispatched"
+                )
+            }) {
+                let permit = state.profile_egress.begin_legacy_provider_dispatch(None)?;
+                let selection = from_wire("selection", selection)?;
+                state
+                    .mastra_memory_consent
+                    .when_authorized(role, &selection, None, |_, effective| {
+                        let provider = effective.provider.to_string();
+                        for event in events.iter().filter(|e| e.event_type == "request.prepared") {
+                            let request = &event.payload["request"];
+                            anyhow::ensure!(
+                                request["provider"].as_str() == Some(provider.as_str())
+                                    && request["model"].as_str() == Some(effective.model.as_str()),
+                                "MASTRA_MEMORY_AUDIT_SELECTION_CHANGED"
+                            );
+                        }
+                        permit.ensure_open()?;
+                        append()
+                    })?
+            } else {
+                append()?
+            };
+            Ok(serde_json::to_string(&result).map_err(anyhow::Error::from)?)
+        })
+        .await
+    }
+
     /// Append a durable batch to the complete AI-use audit ledger. The
     /// renderer snapshots `expected_workspace_path` before dispatch; every
     /// subsequent event must still target that exact workspace. A workspace
@@ -12962,6 +13109,14 @@ impl Backend {
         let state = Arc::clone(&self.state);
         run_blocking(move || {
             let events: Vec<AppendAiAuditEvent> = from_wire("events", events)?;
+            if events
+                .iter()
+                .any(|event| mastra_background_consent::Role::from_path(&event.path_id).is_some())
+            {
+                return Err(AppError::Anyhow(anyhow::anyhow!(
+                    "MASTRA_MEMORY_MAIN_AUDIT_REQUIRED"
+                )));
+            }
             let workspace = active_workspace_snapshot(&state.ws)?;
             validate_ai_audit_workspace(&workspace, &expected_workspace_path)?;
             // 外部送信の経路。`request.dispatched` を含む送信前の batch は WAL を fsync して
@@ -17411,9 +17566,9 @@ impl Backend {
             from_wire("settings", settings).map_err(app_err_to_napi)?;
         let state = Arc::clone(&self.state);
         run_blocking(move || {
-            state.profile_egress.with_route_update(|| {
-                grimodex_ai::write_ai_settings(&state.ai_settings_path, &settings)
-            })?;
+            state
+                .profile_egress
+                .with_route_update(|| state.mastra_memory_consent.write_ai_settings(&settings))?;
             Ok(())
         })
         .await
@@ -17435,8 +17590,16 @@ impl Backend {
         let req: ChatRequest = from_wire("args", args).map_err(app_err_to_napi)?;
         let dispatch = begin_profile_egress_dispatch(&self.state, req.caller_identity.as_ref())?;
         let audit_context = req.audit_context.clone();
+        let background = mastra_background_consent::Role::from_path(&audit_context.path_id);
+        let background_selection = mastra_background_consent::Selection {
+            provider: req.provider.clone(),
+            model: req.model.clone(),
+            endpoint_id: req.endpoint_id.clone(),
+            api_variant: req.api_variant.clone(),
+            expected_ollama_endpoint: req.expected_ollama_endpoint.clone(),
+        };
         let audit_workspace =
-            pin_native_ai_audit_workspace(&self.state, &audit_context).map_err(app_err_to_napi)?;
+            pin_chat_audit_workspace(&self.state, &audit_context).map_err(app_err_to_napi)?;
         let settings: grimodex_ai::AiSettings =
             from_wire("settings", settings).map_err(app_err_to_napi)?;
         let settings_for_call = grimodex_ai::apply_provider_override(
@@ -17453,9 +17616,44 @@ impl Backend {
         .map_err(native_ai_error_to_napi)?;
         let variant = req.api_variant.as_deref();
         let extra_body = grimodex_ai::build_ai_novelist_extra_body(&settings_for_call, variant);
-        let retry_429 = grimodex_ai::should_retry_429(&settings_for_call);
+        let retry_429 = background.is_none() && grimodex_ai::should_retry_429(&settings_for_call);
         let resolved_variant =
             grimodex_ai::resolve_api_variant(variant, &settings_for_call, &settings_for_call.model);
+        let background_changes = if let Some(role) = background {
+            let actual = mastra_background_consent::Identity::from_effective(
+                role,
+                &settings_for_call,
+                resolved_variant.as_deref(),
+            )
+            .map_err(native_ai_error_to_napi)?;
+            let project = audit_context
+                .project_id
+                .as_deref()
+                .ok_or_else(|| Error::from_reason("MASTRA_MEMORY_PROJECT_REQUIRED"))?;
+            let changes = self
+                .state
+                .mastra_memory_consent
+                .when_authorized(role, &background_selection, Some(&actual), |changes, effective| {
+                    anyhow::ensure!(
+                        effective.model == settings_for_call.model,
+                        "MASTRA_MEMORY_AUDIT_SELECTION_CHANGED"
+                    );
+                    audit_workspace.db().with_conn(|conn| {
+                        let policy = grimodex_core::policy::load_policy(conn, project)?;
+                        anyhow::ensure!(
+                            policy.state != grimodex_core::policy::AiPolicyState::Invalid
+                                && policy.toggles.chat,
+                            "MASTRA_MEMORY_PROJECT_POLICY_DENIED"
+                        );
+                        Ok(())
+                    })?;
+                    Ok(changes)
+                })
+                .map_err(native_ai_error_to_napi)?;
+            Some(changes)
+        } else {
+            None
+        };
         let mut params = grimodex_ai::build_chat_params(
             &settings_for_call,
             &api_key,
@@ -17486,8 +17684,19 @@ impl Backend {
         dispatch
             .ensure_open()
             .map_err(|error| Error::from_reason(format!("{error:#}")))?;
+        let transport = async {
+            if let Some(mut changes) = background_changes {
+                tokio::select! {
+                    biased;
+                    _ = changes.changed() => anyhow::bail!("MASTRA_MEMORY_CONSENT_REQUIRED"),
+                    response = grimodex_ai::send_background_memory_chat(&params, &msgs) => response,
+                }
+            } else {
+                grimodex_ai::send_chat(&params, &msgs).await
+            }
+        };
         let result = dispatch
-            .until_cancelled(grimodex_ai::send_chat(&params, &msgs))
+            .until_cancelled(transport)
             .await
             .map_err(|error| Error::from_reason(format!("{error:#}")))?
             .map_err(native_ai_error_to_napi)?;

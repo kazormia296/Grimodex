@@ -7,6 +7,11 @@
  * - 送信元窓の解決（保存ダイアログなど窓単位コマンドへの束縛）
  * - fail-soft outcome の main 側ログ（A6 監査の集計ポイント）
  */
+import {
+  backgroundMemoryConsentHandlers,
+  rendererClaimsBackgroundMemory,
+  type ConfirmBackgroundMemory,
+} from "./mastraBackgroundConsent.js";
 import { app, BrowserWindow, ipcMain } from "electron";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -1920,6 +1925,10 @@ export function registerIpcRouter(
    * the workspace switch's lease.
    */
   mastraTurnOwner?: MastraTurnOwner,
+  confirmBackgroundMemory?: (
+    win: BrowserWindow,
+    ...args: Parameters<ConfirmBackgroundMemory>
+  ) => Promise<boolean>,
 ): void {
   // NIR-1 local generation (DD-1b): Main's gate is open only when the journey
   // seam opened Native's gate at this registration (DR-DD1B-3, DR-DD1B-4).
@@ -1992,6 +2001,11 @@ export function registerIpcRouter(
             ok: false,
             error: "IPC_INVALID_REQUEST: command name must be a string",
           };
+        }
+        // Background memory transport is Main-owned. The same Native transport
+        // remains available to Main's model adapter through dispatchInvoke.
+        if (cmd === "send_chat_message" && rendererClaimsBackgroundMemory(args)) {
+          return { ok: false, error: "MASTRA_MEMORY_MAIN_TRANSPORT_REQUIRED" };
         }
         // Main's gate of the local generation route comes first: while it is
         // closed nothing of the invoke (identity, D2a, key store, Native) is
@@ -2186,6 +2200,22 @@ export function registerIpcRouter(
               shell: {
                 ...buildShellCommandHandlers(win),
                 ...injectedHandlers,
+                ...(cmd.startsWith("mastra_memory_consent_")
+                  ? backgroundMemoryConsentHandlers(
+                      backend,
+                      () =>
+                        Boolean(
+                          win &&
+                          event.senderFrame &&
+                          event.senderFrame === event.sender.mainFrame &&
+                          !event.senderFrame.detached &&
+                          approvalOwnerIsCurrent(),
+                        ),
+                      win && confirmBackgroundMemory
+                        ? (identity) => confirmBackgroundMemory(win, identity)
+                        : undefined,
+                    )
+                  : {}),
                 ...(isMastraAgentTurnCommand(cmd) ||
                 cmd === MASTRA_AGENT_TURN_ANSWER_COMMAND
                   ? mastraAgentTurn.handlersFor({

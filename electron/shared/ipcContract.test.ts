@@ -14028,8 +14028,15 @@ describe("Mastra agent turn contract (MP-3b and MP-5a)", () => {
       "mastra_agent_turn_answer",
     ]);
     expect(
-      SHELL_COMMAND_NAMES.filter((name) => name.startsWith("mastra_")),
-    ).toHaveLength(3);
+      SHELL_COMMAND_NAMES.filter((name) => name.startsWith("mastra_")).sort(),
+    ).toEqual([
+      "mastra_agent_turn_answer",
+      "mastra_agent_turn_cancel",
+      "mastra_agent_turn_start",
+      "mastra_memory_consent_request",
+      "mastra_memory_consent_revoke",
+      "mastra_memory_consent_status",
+    ]);
   });
 
   it("dispatches to the Main handler and wraps its value; without a handler it is unimplemented", async () => {

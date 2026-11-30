@@ -918,6 +918,12 @@ export interface NapiBackendLike {
     payload: unknown,
     expectedAnchorSequence: number | null,
   ): Promise<string>;
+  /** Main-only: no consent publication or background audit entry is exposed to the renderer. */
+  mastraMemoryConsentStatus?(role: string, selection: unknown): Promise<string>;
+  mastraMemoryConsentAccept?(role: string, selection: unknown, displayed: unknown): Promise<void>;
+  mastraMemoryConsentRevoke?(role: string): Promise<void>;
+  mastraMemoryAuthorizeSend?(role: string, selection: unknown): Promise<void>;
+  mastraMemoryAppendAuditBatch?(expectedWorkspacePath: string, projectId: string, events: unknown, selection: unknown): Promise<string>;
   aiAuditAppendBatch(
     expectedWorkspacePath: string,
     projectId: string | null,
@@ -13661,6 +13667,9 @@ export type ShellCommandHandlers = Readonly<
  * 到達不能だった旧 external_mount_list は両ランタイムから撤去済み。
  */
 export const SHELL_COMMAND_NAMES: readonly string[] = [
+  "mastra_memory_consent_status",
+  "mastra_memory_consent_request",
+  "mastra_memory_consent_revoke",
   "export_save_text",
   "export_save_bytes",
   "open_log_dir",

@@ -600,6 +600,14 @@ export declare class Backend {
    * and checks the optional observed canonical tail.
    */
   timelapseLayoutSnapshotRecord(expectedWorkspacePath: string, projectId: string, payload: any, expectedAnchorSequence?: number | undefined | null): Promise<string>
+  /** Read the exact disclosure tuple for Main's author confirmation. */
+  mastraMemoryConsentStatus(role: string, selection: any): Promise<string>
+  /** Main-only: the renderer can request the author confirmation, but cannot publish a grant. */
+  mastraMemoryConsentAccept(role: string, selection: any, displayed: any): Promise<void>
+  mastraMemoryConsentRevoke(role: string): Promise<void>
+  mastraMemoryAuthorizeSend(role: string, selection: any): Promise<void>
+  /** Only Main's background sink uses this entry. A terminal event still closes an admitted attempt after consent is revoked. */
+  mastraMemoryAppendAuditBatch(expectedWorkspacePath: string, projectId: string, events: any, selection: any): Promise<string>
   /**
    * Append a durable batch to the complete AI-use audit ledger. The
    * renderer snapshots `expected_workspace_path` before dispatch; every
