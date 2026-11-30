@@ -327,6 +327,7 @@ const ALIEN_CONTENT = JSON.stringify({
   content: [{ type: "node-from-the-future" }],
 });
 
+import { runGridBeatMutation } from "./beat/gridBeatMutationQueue";
 import { useLinearEditorStore } from "./linearEditorStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
@@ -334,6 +335,10 @@ import { useSceneContentStore } from "@/features/editor/sceneContentStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { useProjectStore } from "@/features/project/projectStore";
+import {
+  useUnplacedBeatsStore,
+  type UnplacedBeat,
+} from "@/features/editor/beat/unplacedBeatsStore";
 
 const TEST_PROJECT_ID = "project-1";
 
@@ -1215,5 +1220,345 @@ describe("LinearSceneBlock: 文字数同期の debounce (perf 契約)", () => {
       vi.useRealTimers();
       useTreeStore.setState({ setCharCount: origSetCharCount as never });
     }
+  });
+});
+
+// 未配置ビートは本文とは別の列。追加ボタンなどは共有の置き場だけを変え、editor の
+// update は起きないので、置き場の変更でも未保存の印と保存の予約が要る。
+describe("LinearSceneBlock: 未配置ビートだけの変更", () => {
+  const SCENE_ID = "scene-0001";
+
+  const beat = (id: string): UnplacedBeat => ({
+    id,
+    beatType: "free",
+    pov: null,
+    collapsed: false,
+    content: [{ type: "text", text: id }],
+  });
+  const store = () => useUnplacedBeatsStore.getState();
+  const addBeat = (id = "beat-1") =>
+    act(() => store().addBeat(SCENE_ID, beat(id)));
+
+  /** persistSceneBody と同じく、呼ばれた時点の置き場の値を「保存した値」にする。 */
+  let savedBeatsDocs: string[] = [];
+
+  beforeEach(() => {
+    store().resetForProject();
+    savedBeatsDocs = [];
+    mockPersist.mockImplementation(async (sceneId: string) => {
+      savedBeatsDocs.push(JSON.stringify(store().getBeats(sceneId)));
+      return {
+        placedBeatPreview: null,
+        unplacedBeatPreview: null,
+        contentVersion: 1,
+        contentUpdatedAt: "2026-08-11T00:00:00.000Z",
+        dbTransactionCount: 1,
+        foreshadowRows: [],
+      };
+    });
+  });
+
+  async function renderLoaded(unplacedBeatsDoc = "[]") {
+    mockLoadSceneFull.mockResolvedValue(
+      sceneFull(MENTION_CONTENT, unplacedBeatsDoc),
+    );
+    const utils = renderBlock();
+    await waitFor(() => {
+      expect(lastEditor().isEditable).toBe(true);
+      expect(getDocText(lastEditor().state.doc)).toContain("主人公は");
+    });
+    return utils;
+  }
+
+  /** 未保存の印も保存の予約も立っていないことを、flush と外からの保存で確かめる。 */
+  async function expectNothingToSave() {
+    expect(mockDirtyTabIds.has(SCENE_ID)).toBe(false);
+    await autoSaveCtl.last!.flush();
+    await saveScene(SCENE_ID);
+    expect(mockPersist).not.toHaveBeenCalled();
+  }
+
+  it("未保存の印が立ち、予約した自動保存で保存される", async () => {
+    const { unmount } = await renderLoaded();
+
+    addBeat();
+
+    expect(mockDirtyTabIds.has(SCENE_ID)).toBe(true);
+    // flush は予約済みの保存がある時だけ書く。
+    await autoSaveCtl.last!.flush();
+    expect(savedBeatsDocs).toEqual([JSON.stringify([beat("beat-1")])]);
+    expect(mockDirtyTabIds.has(SCENE_ID)).toBe(false);
+    unmount();
+  });
+
+  it("遅延の timer だけで自動保存される", async () => {
+    const { unmount } = await renderLoaded();
+    vi.useFakeTimers();
+    try {
+      addBeat();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600_000 + 5_000);
+      });
+      expect(savedBeatsDocs).toEqual([JSON.stringify([beat("beat-1")])]);
+    } finally {
+      vi.useRealTimers();
+    }
+    unmount();
+  });
+
+  it("Grid の書込み中の変化では予約せず、終わった後の変更は保存される", async () => {
+    const { unmount } = await renderLoaded();
+    let finish!: () => void;
+    const writing = runGridBeatMutation(SCENE_ID, async () => {
+      // Grid は列の中で置き場を変えてから、自分で DB に書く。
+      store().addBeat(SCENE_ID, beat("grid"));
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(store().getBeats(SCENE_ID)).toHaveLength(1);
+    await expectNothingToSave();
+
+    await act(async () => {
+      finish();
+      await writing;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    addBeat("beat-1");
+    await saveScene(SCENE_ID);
+
+    expect(savedBeatsDocs).toEqual([
+      JSON.stringify([beat("grid"), beat("beat-1")]),
+    ]);
+    unmount();
+  });
+
+  it("外からの saveScene で保存される", async () => {
+    const { unmount } = await renderLoaded();
+
+    addBeat();
+    await saveScene(SCENE_ID);
+
+    expect(savedBeatsDocs).toEqual([JSON.stringify([beat("beat-1")])]);
+    unmount();
+  });
+
+  it("画面を外す時の flush で保存される", async () => {
+    const { unmount } = await renderLoaded();
+
+    addBeat();
+    unmount();
+
+    await waitFor(() =>
+      expect(savedBeatsDocs).toEqual([JSON.stringify([beat("beat-1")])]),
+    );
+  });
+
+  it.each([
+    [
+      "書き換え",
+      () => store().updateBeat(SCENE_ID, "beat-1", { collapsed: true }),
+    ],
+    ["削除", () => store().removeBeat(SCENE_ID, "beat-1")],
+    ["並べ替え", () => store().reorder(SCENE_ID, 0, 1)],
+  ])("未配置ビートの%sでも保存される", async (_name, mutate) => {
+    const { unmount } = await renderLoaded(
+      JSON.stringify([beat("beat-1"), beat("beat-2")]),
+    );
+
+    act(mutate);
+
+    expect(mockDirtyTabIds.has(SCENE_ID)).toBe(true);
+    await saveScene(SCENE_ID);
+    expect(savedBeatsDocs).toEqual([
+      JSON.stringify(store().getBeats(SCENE_ID)),
+    ]);
+    unmount();
+  });
+
+  it("保存した未配置ビートは、同じ場面を開き直した後も残る", async () => {
+    const first = await renderLoaded();
+    addBeat();
+    first.unmount();
+    await waitFor(() => expect(savedBeatsDocs).toHaveLength(1));
+    // 置き場を空にして、保存された値だけから開き直す。
+    store().resetForProject();
+
+    const second = await renderLoaded(savedBeatsDocs[0]);
+
+    expect(store().getBeats(SCENE_ID)).toEqual([beat("beat-1")]);
+    second.unmount();
+  });
+
+  it("読込み直し（外部の Reload）の間は立たず、完了後に購読を張り直す", async () => {
+    const { unmount } = await renderLoaded();
+    let finishLoad: ((value: ReturnType<typeof sceneFull>) => void) | null =
+      null;
+    mockLoadSceneFull.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishLoad = resolve;
+        }),
+    );
+    act(() => {
+      useExternalWriteStore.getState().bumpReloadNonce({
+        kind: "tree",
+        id: SCENE_ID,
+        storage: "database",
+      });
+    });
+    await waitFor(() => expect(finishLoad).not.toBeNull());
+
+    addBeat("while-loading");
+    expect(mockDirtyTabIds.has(SCENE_ID)).toBe(false);
+    // 置き場の購読先は project の入れ替えで消える。読込み完了で張り直す。
+    store().resetForProject();
+    await act(async () => finishLoad!(sceneFull(MENTION_CONTENT)));
+    await waitFor(() => expect(lastEditor().isEditable).toBe(true));
+    addBeat();
+    await autoSaveCtl.last!.flush();
+
+    expect(savedBeatsDocs).toEqual([JSON.stringify([beat("beat-1")])]);
+    unmount();
+  });
+
+  it("読込み（load）の値の反映では立たない", async () => {
+    const { unmount } = await renderLoaded();
+
+    act(() => store().setBeats(SCENE_ID, [beat("beat-1")], "load"));
+
+    await expectNothingToSave();
+    unmount();
+  });
+
+  it("読込み前の変更では立たない", async () => {
+    mockLoadSceneFull.mockReturnValue(new Promise(() => {}));
+    const { unmount } = renderBlock();
+    await waitFor(() => expect(createdEditors.length).toBeGreaterThan(0));
+
+    addBeat();
+
+    await expectNothingToSave();
+    unmount();
+  });
+
+  it("読込みに失敗した場面の変更では立たない", async () => {
+    mockLoadSceneFull.mockResolvedValue(sceneFull(ALIEN_CONTENT));
+    const { unmount } = renderBlock();
+    await waitFor(() => expect(mockToastError).toHaveBeenCalled());
+
+    addBeat();
+
+    await expectNothingToSave();
+    unmount();
+  });
+
+  it("書込みできない（license の読取り専用）間の変更では立たない", async () => {
+    mockUseLicenseEditableSync.mockImplementation((editor) => {
+      editor?.setEditable(false, false);
+      return true as unknown as void;
+    });
+    try {
+      mockLoadSceneFull.mockResolvedValue(sceneFull(MENTION_CONTENT));
+      const { unmount } = renderBlock();
+      await waitFor(() =>
+        expect(getDocText(lastEditor().state.doc)).toContain("主人公は"),
+      );
+      await act(async () => {});
+
+      addBeat();
+
+      await expectNothingToSave();
+      unmount();
+    } finally {
+      mockUseLicenseEditableSync.mockImplementation((editor, forceReadOnly) => {
+        editor?.setEditable(!forceReadOnly, false);
+      });
+    }
+  });
+
+  it("外部の書き換えとの競合で止めている間は自動保存しない", async () => {
+    const { unmount } = await renderLoaded();
+    const documentKey = {
+      kind: "tree" as const,
+      id: SCENE_ID,
+      storage: "database" as const,
+    };
+    act(() => {
+      useExternalWriteStore.getState().pushConflict({
+        documentKey,
+        sceneId: SCENE_ID,
+        domain: "prose",
+        opType: "prose.stale",
+        entityId: "stage-1",
+      });
+    });
+    vi.useFakeTimers();
+    try {
+      addBeat();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600_000 + 5_000);
+      });
+      expect(mockPersist).not.toHaveBeenCalled();
+      // 本文の編集と同じく、未保存の印は付けて保存を持ち越す。
+      expect(mockDirtyTabIds.has(SCENE_ID)).toBe(true);
+      await act(async () => {
+        useExternalWriteStore.getState().shiftConflict(documentKey);
+        await vi.advanceTimersByTimeAsync(600_000 + 5_000);
+      });
+      expect(savedBeatsDocs).toEqual([JSON.stringify([beat("beat-1")])]);
+    } finally {
+      vi.useRealTimers();
+    }
+    unmount();
+  });
+
+  const startInlineAi = (activeEditor: Editor | null) =>
+    act(() => {
+      useInlineAiStore.getState().startGeneration({
+        commandId: "continue",
+        mode: "insert",
+        originalRange: null,
+        originalText: "",
+        insertPos: 0,
+        abortController: new AbortController(),
+        activeEditor,
+      });
+    });
+
+  it("このブロックが AI の差分の持ち主の間は立たない", async () => {
+    const { unmount } = await renderLoaded();
+    startInlineAi(lastEditor());
+
+    addBeat();
+
+    expect(mockDirtyTabIds.has(SCENE_ID)).toBe(false);
+    await autoSaveCtl.last!.flush();
+    expect(mockPersist).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  it("別の editor が AI の差分の持ち主なら保存される", async () => {
+    const { unmount } = await renderLoaded();
+    startInlineAi(null);
+
+    addBeat();
+    await autoSaveCtl.last!.flush();
+
+    expect(savedBeatsDocs).toEqual([JSON.stringify([beat("beat-1")])]);
+    unmount();
+  });
+
+  it("別の場面の変更では立たない", async () => {
+    const { unmount } = await renderLoaded();
+
+    act(() => store().addBeat("scene-0002", beat("beat-1")));
+
+    await expectNothingToSave();
+    unmount();
   });
 });

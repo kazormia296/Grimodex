@@ -17,8 +17,12 @@ const h = vi.hoisted(() => ({
     liveSubscribers: [] as string[],
     fileBacked: false,
   },
-  loadSceneContent: vi.fn(async () => h.state.sceneContent),
-  getSceneVersion: vi.fn(async () => h.state.sceneVersion),
+  loadSceneFull: vi.fn(async () => ({
+    content: h.state.sceneContent,
+    unplacedBeatsDoc: "[]",
+    projectId: "project-1",
+    version: h.state.sceneVersion,
+  })),
   saveScene: vi.fn(async (_id: string) => {}),
   persistSceneBody: vi.fn(
     async (
@@ -35,8 +39,7 @@ const h = vi.hoisted(() => ({
 }));
 
 vi.mock("@/features/tree/api", () => ({
-  loadSceneContent: h.loadSceneContent,
-  getSceneVersion: h.getSceneVersion,
+  loadSceneFull: h.loadSceneFull,
 }));
 vi.mock("@/features/editor/editorSaveRegistry", () => ({
   saveScene: h.saveScene,
@@ -133,6 +136,7 @@ describe("autoApplyProseProposal — append", () => {
     expect(options).toEqual({
       origin: "ai-apply",
       timelapseSteps: expect.arrayContaining([expect.any(Object)]),
+      unplacedBeatsDoc: "[]",
     });
     expect(doc.textContent).toContain("World");
     expect(doc.textContent).toContain("Hello");
@@ -211,7 +215,7 @@ describe("autoApplyProseProposal — authority", () => {
       applied: false,
       reason: "authority-changed",
     });
-    expect(h.loadSceneContent).not.toHaveBeenCalled();
+    expect(h.loadSceneFull).not.toHaveBeenCalled();
     expect(h.agentAcceptProseStage).not.toHaveBeenCalled();
     expect(h.persistSceneBody).not.toHaveBeenCalled();
   });
@@ -247,9 +251,14 @@ describe("autoApplyProseProposal — unsaved live-edit flush", () => {
     h.saveScene.mockImplementationOnce(async () => {
       order.push("flush");
     });
-    h.loadSceneContent.mockImplementationOnce(async () => {
+    h.loadSceneFull.mockImplementationOnce(async () => {
       order.push("load");
-      return h.state.sceneContent;
+      return {
+        content: h.state.sceneContent,
+        unplacedBeatsDoc: "[]",
+        projectId: "project-1",
+        version: h.state.sceneVersion,
+      };
     });
     const result = await autoApplyProseProposal(proposal());
     expect(result.applied).toBe(true);
@@ -449,28 +458,30 @@ describe("autoApplyProseProposal — stale base_version 検知", () => {
     expect(useExternalWriteStore.getState().conflicts).toEqual([]);
   });
 
-  it("version の読み取りは flush → loadSceneContent の後 (直前の flush 分も検知)", async () => {
+  it("version は flush の後の 1 回の読みで取る (直前の flush 分も検知)", async () => {
     const order: string[] = [];
     h.saveScene.mockImplementationOnce(async () => {
       order.push("flush");
     });
-    h.loadSceneContent.mockImplementationOnce(async () => {
+    h.loadSceneFull.mockImplementationOnce(async () => {
       order.push("load");
-      return h.state.sceneContent;
-    });
-    h.getSceneVersion.mockImplementationOnce(async () => {
-      order.push("version");
-      return 0;
+      return {
+        content: h.state.sceneContent,
+        unplacedBeatsDoc: "[]",
+        projectId: "project-1",
+        version: 0,
+      };
     });
     await autoApplyProseProposal(proposal({ baseVersion: 0 }));
-    expect(order).toEqual(["flush", "load", "version"]);
+    expect(order).toEqual(["flush", "load"]);
+    expect(h.loadSceneFull).toHaveBeenCalledTimes(1);
   });
 
   it("baseVersion 未指定 (DB 由来でない proposal) → 比較せず従来動作", async () => {
     h.state.sceneVersion = 99;
     const result = await autoApplyProseProposal(proposal());
     expect(result.applied).toBe(true);
-    expect(h.getSceneVersion).not.toHaveBeenCalled();
+    expect(useExternalWriteStore.getState().conflicts).toEqual([]);
   });
 });
 
