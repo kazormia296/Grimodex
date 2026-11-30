@@ -1,6 +1,6 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { createHook } from "node:async_hooks";
+import { assertQueuedWorkspaceRefusal } from "./workspace-queue-helper.mjs";
 import { createRequire } from "node:module";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -91,51 +91,8 @@ test("all typed Mastra memory commands roundtrip through the main-only N-API", a
 
 test("a queued N-API memory write cannot create an index in the next workspace", async () => {
   await backend.openWorkspace(join(root, "source"));
-  const sourceBinding = backend.getNarrativeMaintenanceWorkspaceBinding();
-  assert.ok(sourceBinding);
-  const pause = new Int32Array(new SharedArrayBuffer(4));
-  let opening;
-  let hookError;
-  let entered = false;
-  let sawTarget = false;
-  const hook = createHook({
-    init(_id, type) {
-      if (type !== "PROMISE" || entered) return;
-      entered = true;
-      // napi-rs creates its JS Promise before it puts the future on Tokio.
-      // Open uses Native workers, so it can publish the target while the
-      // originating JS call is still paused in Promise creation.
-      hook.disable();
-      try {
-        opening = backend.openWorkspace(join(root, "target"));
-        const until = performance.now() + 10_000;
-        while (performance.now() < until) {
-          const current = backend.getNarrativeMaintenanceWorkspaceBinding();
-          if (current && current !== sourceBinding) {
-            sawTarget = true;
-            break;
-          }
-          Atomics.wait(pause, 0, 0, 1);
-        }
-      } catch (error) {
-        // Throwing from an async hook terminates the Node test process.
-        hookError = error;
-      }
-    },
-  });
-
-  let write;
-  hook.enable();
-  try {
-    write = backend.memoryVectorCreateIndex("source-only", 3);
-  } finally {
-    hook.disable();
-  }
-  const [written, opened] = await Promise.allSettled([write, opening]);
-  assert.ifError(hookError);
-  assert.ok(sawTarget, "Native must publish the target before the queued write runs");
-  assert.equal(opened.status, "fulfilled");
-  assert.equal(written.status, "rejected");
-  assert.match(written.reason.message, /WORKSPACE_SWITCHING/u);
+  await assertQueuedWorkspaceRefusal(backend, join(root, "target"), () =>
+    backend.memoryVectorCreateIndex("source-only", 3),
+  );
   assert.ok(!JSON.parse(await backend.memoryVectorListIndexes()).includes("source-only"));
 });
