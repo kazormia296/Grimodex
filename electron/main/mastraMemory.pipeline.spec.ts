@@ -1845,6 +1845,172 @@ describe("Mastra memory adapters against the real Native addon", () => {
     expect(fresh.messages[0].content.parts).toEqual([custom, normal]);
   });
 
+  it("recovers a persisted reflection flag at the next turn and preserves a live reflection", async () => {
+    const ws = await openSampleWorkspace();
+    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const threadId = "reflection-restart-thread";
+    const resourceId = "reflection-restart-resource";
+    const now = new Date("2026-01-01T00:00:00Z");
+    await storage.saveResource({
+      resource: { id: resourceId, createdAt: now, updatedAt: now },
+    });
+    await storage.saveThread({
+      thread: {
+        id: threadId,
+        resourceId,
+        title: "Notes",
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    const initial = await storage.initializeObservationalMemory({
+      scope: "thread",
+      threadId,
+      resourceId,
+      config: {},
+    });
+    // A previous process ended with this generation still marked busy.
+    await storage.insertObservationalMemoryRecord({
+      ...initial,
+      activeObservations: "- A brass key is kept under the window.",
+      observationTokenCount: 50_000,
+      isReflecting: true,
+      isObserving: true,
+      isBufferingObservation: true,
+      isBufferingReflection: true,
+    });
+    const readObservation = () =>
+      storage.getObservationalMemory(threadId, resourceId);
+    expect(await readObservation()).toMatchObject({
+      id: initial.id,
+      isReflecting: true,
+      isObserving: true,
+      isBufferingObservation: true,
+      isBufferingReflection: true,
+    });
+
+    const { createMastraAgentRuntime } =
+      await import("./mastra/agentRuntime.js");
+    const runtime = createMastraAgentRuntime();
+    const route: MastraAgentTurnInput["route"] = {
+      provider: "anthropic",
+      model: "fixture-model",
+      apiVariant: null,
+      endpointId: null,
+      expectedOllamaEndpoint: null,
+      thinking: null,
+      effort: null,
+      reasoningEnabled: null,
+      reasoningEffort: null,
+      webSearch: null,
+    };
+    const owner = new MemoryRuntimeOwner(ws.backend);
+    const reflecting = deferred<void>();
+    const releaseReflection = deferred<void>();
+    const summary = "The brass key is below the window.";
+    const reflector = vi.fn<MastraAgentTurnInput["send"]>(async () => {
+      reflecting.resolve();
+      await releaseReflection.promise;
+      return {
+        blocks: [
+          {
+            type: "text",
+            content: `<observations>\n${summary}\n</observations>`,
+          },
+        ],
+        stopReason: "end_turn",
+      };
+    });
+    const observer = vi.fn(async () => {
+      throw new Error("unexpected observation call");
+    });
+    const send = vi.fn<MastraAgentTurnInput["send"]>(async () => ({
+      blocks: [{ type: "text", content: "I will check the window." }],
+      stopReason: "end_turn",
+    }));
+    const audit = createRecordingAudit({
+      expectedWorkspacePath: ws.workspacePath,
+      projectId: ws.projectId,
+      operationId: threadId,
+      parentExecutionId: null,
+      pathId: "fixture",
+    });
+    const role = {
+      admittedAtTurnStart: true,
+      route,
+      audit,
+      assertSendAllowed: () => undefined,
+    };
+    const duplicate = await syntheticSummaryEngine(
+      ws.backend,
+      new NativeMemoryStorage(ws.backend, ws.projectId),
+      async () => {
+        throw new Error("a second reflector must not start");
+      },
+    );
+    const flagWrites = vi.spyOn(
+      NativeMemoryStorage.prototype,
+      "setReflectingFlag",
+    );
+    const turn = owner.withTurn(
+      () => undefined,
+      (backend) =>
+        runtime.runTurn({
+          instructions: "Continue the conversation.",
+          messages: [
+            { role: "user", content: "Check where the key is stored." },
+          ],
+          memory: {
+            backend,
+            projectId: ws.projectId,
+            chatSessionId: threadId,
+            summary: {
+              language: "en",
+              observer: { ...role, send: observer },
+              reflector: { ...role, send: reflector },
+            },
+          },
+          route,
+          systemCacheSegments: null,
+          systemVolatileTail: null,
+          signal: new AbortController().signal,
+          audit,
+          send,
+        }),
+    );
+    try {
+      await Promise.race([reflecting.promise, turn]);
+      expect(reflector).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+      expect(flagWrites.mock.calls).toEqual([
+        [initial.id, false],
+        [initial.id, true],
+      ]);
+
+      const skipped = await duplicate.om.reflect(threadId, resourceId);
+      expect(skipped.reflected).toBe(false);
+      expect(duplicate.model.doStreamCalls).toHaveLength(0);
+      expect(flagWrites).toHaveBeenCalledTimes(2);
+      expect(await readObservation()).toMatchObject({
+        id: initial.id,
+        generationCount: 0,
+        isReflecting: true,
+      });
+    } finally {
+      flagWrites.mockRestore();
+      releaseReflection.resolve();
+      await turn;
+    }
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(reflector).toHaveBeenCalledTimes(1);
+    expect(observer).not.toHaveBeenCalled();
+    expect(await readObservation()).toMatchObject({
+      generationCount: 1,
+      activeObservations: summary,
+      isReflecting: false,
+    });
+  });
+
   it("commits a synchronous SDK reflection once and preserves observations appended during its model call", async () => {
     const ws = await openSampleWorkspace();
     const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
