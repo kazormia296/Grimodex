@@ -1487,6 +1487,46 @@ describe("Mastra memory adapters against the real Native addon", () => {
     expect(saved.totalTokensObserved).toBe(saved.observationTokenCount);
     expect(saved.pendingMessageTokens).toBe(0);
 
+    // A new observation reads a durable, newer message. Deleting it during the model call
+    // leaves the settled summary intact and prevents the in-flight text from joining it.
+    const doomed = {
+      id: "newer-message",
+      role: "user" as const,
+      threadId,
+      resourceId,
+      createdAt: new Date(now.getTime() + 1000),
+      content: {
+        format: 2 as const,
+        parts: [
+          { type: "text" as const, text: "The garden letter was misplaced." },
+        ],
+      },
+    };
+    await new NativeMemoryStorage(ws.backend, ws.projectId).saveMessages({
+      messages: [doomed],
+    });
+    const { messages } = await storage.listMessagesById({
+      messageIds: [doomed.id],
+    });
+    const pending = await syntheticSummaryEngine(
+      ws.backend,
+      storage,
+      async (prompt) => {
+        expect(prompt).toContain(doomed.content.parts[0].text);
+        await storage.deleteMessages([doomed.id]);
+        return "* 🟡 The garden letter was lost.";
+      },
+    );
+    const discarded = await pending.om.observe({
+      force: true,
+      threadId,
+      resourceId,
+      messages,
+    });
+    expect(pending.model.doStreamCalls).toHaveLength(1);
+    expect(discarded.observed).toBe(false);
+    expect(await om.getRecord(threadId, resourceId)).toEqual(saved);
+
     const input = {
       id: saved.id,
       expectedActiveObservations: saved.activeObservations,

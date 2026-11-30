@@ -1655,6 +1655,15 @@ pub struct ActiveObservationCommit {
     expected_active_observations: Option<String>,
     observed_message_ids: Option<Vec<String>>,
     observed_timezone: Option<String>,
+    #[serde(default)]
+    stored_sources: Vec<StoredObservationSource>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StoredObservationSource {
+    id: String,
+    thread_id: String,
 }
 
 pub fn resource_read(db: &Database, request: ResourceReadCommand) -> Result<Value> {
@@ -1999,6 +2008,21 @@ fn commit_active_observations(db: &Database, input: ActiveObservationCommit) -> 
         let Some(head) = head.filter(|head| head["id"] == input.id) else {
             return Ok(json!({"applied":false,"reason":"retired"}));
         };
+        if !input.stored_sources.is_empty() {
+            // The observer may have been awaiting its model while a message was deleted.
+            // Compare only sources the adapter actually obtained from durable storage.
+            let missing: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM json_each(?1) w
+                 WHERE (?2 IS NULL OR w.value->>'$.threadId'=?2)
+                   AND NOT EXISTS (SELECT 1 FROM chat_messages m JOIN chat_sessions s ON m.session_id=s.id
+                       WHERE m.id=w.value->>'$.id' AND m.session_id=w.value->>'$.threadId' AND s.project_id=?3))",
+                params![serde_json::to_string(&input.stored_sources)?,thread,input.project_id],
+                |row| row.get(0),
+            )?;
+            if missing {
+                return Ok(json!({"applied":false,"reason":"conflict"}));
+            }
+        }
         if input
             .expected_active_observations
             .as_deref()

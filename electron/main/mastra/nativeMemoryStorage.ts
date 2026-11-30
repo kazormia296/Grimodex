@@ -35,7 +35,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** Convert only SDK record timestamps, leaving tool content and metadata as JSON. */
-function decode<T>(wire: string, kind: RecordKind = "record"): T {
+function decode<T>(
+  wire: string,
+  kind: RecordKind = "record",
+  onRecord?: (row: Record<string, unknown>) => void,
+): T {
   const result: unknown = JSON.parse(wire);
   const records =
     (kind === "messages" || kind === "threads") && isRecord(result)
@@ -43,6 +47,7 @@ function decode<T>(wire: string, kind: RecordKind = "record"): T {
       : result;
   for (const row of Array.isArray(records) ? records : [records]) {
     if (!isRecord(row)) continue;
+    onRecord?.(row);
     reviveDates(row, dateFields[kind]);
     if (kind === "observations") {
       for (const flag of [
@@ -132,6 +137,17 @@ export class NativeMemoryStorage extends MemoryStorage {
   readonly supportsObservationalMemory = true;
   readonly supportsPartialThreadUpdate = true;
   readonly supportsAtomicWorkingMemoryMerge = false;
+
+  // Each M turn owns its adapter. Only IDs returned by a completed Native read or write
+  // are durable sources. The SDK also observes live messages it has not saved yet.
+  private readonly storedMessageThreads = new Map<string, string>();
+
+  private decodeMessages<T>(wire: string): T {
+    return decode<T>(wire, "messages", (row) => {
+      if (typeof row.id === "string" && typeof row.threadId === "string")
+        this.storedMessageThreads.set(row.id, row.threadId);
+    });
+  }
 
   supportsRunFencing(): false {
     return false;
@@ -240,7 +256,7 @@ export class NativeMemoryStorage extends MemoryStorage {
       orderBy?.direction === "DESC" &&
       typeof perPage === "number"
     ) {
-      const { historyUnavailable, ...result } = decode<
+      const { historyUnavailable, ...result } = this.decodeMessages<
         Page & { historyUnavailable?: true }
       >(
         await this.backend.memoryMessageRead({
@@ -251,12 +267,13 @@ export class NativeMemoryStorage extends MemoryStorage {
           page: page ?? 0,
           perPage,
         }),
-        "messages",
       );
       if (historyUnavailable === true) this.turnHistory.onUnavailable();
       return result;
     }
-    return decode<Awaited<ReturnType<MemoryStorage["listMessages"]>>>(
+    return this.decodeMessages<
+      Awaited<ReturnType<MemoryStorage["listMessages"]>>
+    >(
       await this.backend.memoryMessageRead({
         operation: "list",
         threadId,
@@ -271,22 +288,22 @@ export class NativeMemoryStorage extends MemoryStorage {
           ? {}
           : { metadata: filter.metadata }),
       }),
-      "messages",
     );
   }
 
   async listMessagesById(
     args: Parameters<MemoryStorage["listMessagesById"]>[0],
   ) {
-    return decode<Awaited<ReturnType<MemoryStorage["listMessagesById"]>>>(
-      await this.backend.memoryMessageRead({ operation: "byId", ...args }),
-      "messages",
-    );
+    return this.decodeMessages<
+      Awaited<ReturnType<MemoryStorage["listMessagesById"]>>
+    >(await this.backend.memoryMessageRead({ operation: "byId", ...args }));
   }
 
   async saveMessages(args: Parameters<MemoryStorage["saveMessages"]>[0]) {
     this.assertMessagesCanBeSaved?.();
-    return decode<Awaited<ReturnType<MemoryStorage["saveMessages"]>>>(
+    return this.decodeMessages<
+      Awaited<ReturnType<MemoryStorage["saveMessages"]>>
+    >(
       await this.backend.memoryMessageWrite({
         operation: "save",
         messages: args.messages.map((message) => {
@@ -303,17 +320,17 @@ export class NativeMemoryStorage extends MemoryStorage {
           };
         }),
       }),
-      "messages",
     );
   }
 
   async updateMessages(args: Parameters<MemoryStorage["updateMessages"]>[0]) {
-    return decode<Awaited<ReturnType<MemoryStorage["updateMessages"]>>>(
+    return this.decodeMessages<
+      Awaited<ReturnType<MemoryStorage["updateMessages"]>>
+    >(
       await this.backend.memoryMessageWrite({
         operation: "update",
         messages: args.messages.map(({ id, content }) => ({ id, content })),
       }),
-      "messages",
     );
   }
 
@@ -406,9 +423,14 @@ export class NativeMemoryStorage extends MemoryStorage {
   async commitActiveObservations(
     input: Parameters<MemoryStorage["commitActiveObservations"]>[0],
   ): ReturnType<MemoryStorage["commitActiveObservations"]> {
+    const storedSources = (input.observedMessageIds ?? []).flatMap((id) => {
+      const threadId = this.storedMessageThreads.get(id);
+      return threadId === undefined ? [] : [{ id, threadId }];
+    });
     return JSON.parse(
       await this.backend.memoryObservationalMemoryWrite({
         operation: "observe",
+        ...(storedSources.length ? { storedSources } : {}),
         projectId: this.projectId,
         id: input.id,
         observations: input.observations,
