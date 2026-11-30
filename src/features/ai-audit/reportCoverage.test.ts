@@ -155,6 +155,51 @@ describe("AI audit report coverage", () => {
     ).toBe(0);
   });
 
+  it("counts only matching observer and reflector quit records as background memory", () => {
+    const error = {
+      name: "AgentTurnAmbiguousOutcome",
+      message:
+        "main agent turn ended without an observed provider outcome: quit",
+    };
+    const start = stored(1, "memory-run", "execution.started");
+    const terminal = stored(2, "memory-run", "execution.failed", "partial", {
+      responseObserved: false,
+      conservative: true,
+      remoteOutcome: "unknown",
+      error,
+    });
+    function coverage(startPath: string, terminalPath: string) {
+      return calculateAiAuditCoverage([
+        { ...terminal, pathId: terminalPath },
+        { ...start, pathId: startPath },
+      ]);
+    }
+    for (const path of ["memory_observer", "memory_reflector"]) {
+      expect(coverage(path, path)).toMatchObject({
+        backgroundMemoryQuitAmbiguousExecutionCount: 1,
+        mainAgentQuitAmbiguousExecutionCount: 0,
+        ambiguousExecutionCount: 0,
+      });
+      expect(
+        coverage("chat_agent_main", path)
+          .backgroundMemoryQuitAmbiguousExecutionCount,
+      ).toBe(0);
+    }
+    expect(
+      coverage("memory_observer", "memory_reflector")
+        .backgroundMemoryQuitAmbiguousExecutionCount,
+    ).toBe(0);
+    for (const path of [
+      "chat_agent_main",
+      "memory_title",
+      "memory_embedding",
+    ]) {
+      expect(
+        coverage(path, path).backgroundMemoryQuitAmbiguousExecutionCount,
+      ).toBe(0);
+    }
+  });
+
   it("does not invent legacy coverage when no event exists", () => {
     const report = calculateAiAuditCoverage([]);
     expect(report.eventCount).toBe(0);

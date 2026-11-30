@@ -25,6 +25,8 @@ export interface AiAuditCoverageReport {
   readonly ambiguousExecutionCount: number;
   /** Started main-agent executions whose sole terminal records quit and an unknown outcome. */
   readonly mainAgentQuitAmbiguousExecutionCount: number;
+  /** Observer and reflector executions with a recorded unknown outcome at quit. */
+  readonly backgroundMemoryQuitAmbiguousExecutionCount: number;
   readonly multipleTerminalExecutionCount: number;
   /** Ledger events whose sequence is greater than an execution's first terminal. */
   readonly postTerminalEventCount: number;
@@ -93,24 +95,30 @@ const CAPTURE_STATES: readonly AiAuditCaptureState[] = [
 
 interface ExecutionState {
   started: boolean;
-  mainAgentStartSequence: number | null;
-  mainAgentQuitTerminalSequence: number | null;
+  hasQuitAmbiguousTerminal: boolean;
   terminals: AiAuditTerminalEventType[];
   events: Array<{
     sequence: number;
     eventType: AiAuditEventType;
+    pathId: string;
   }>;
   affected: Set<AiAuditCaptureState>;
   requestPreparedCount: number;
   requestDispatchedCount: number;
 }
 
+const QUIT_AUDIT_PATHS = new Set([
+  "chat_agent_main",
+  "memory_observer",
+  "memory_reflector",
+]);
+
 // DR-MP3-10. The cause is stored in the diagnostic of the existing failed
 // or cancelled terminal. A start without a terminal carries no quit cause.
-function isMainAgentQuitAmbiguousTerminal(event: AiAuditStoredEvent): boolean {
+function isQuitAmbiguousTerminal(event: AiAuditStoredEvent): boolean {
   const { payload } = event;
   if (
-    event.pathId !== "chat_agent_main" ||
+    !QUIT_AUDIT_PATHS.has(event.pathId) ||
     payload.remoteOutcome !== "unknown" ||
     payload.conservative !== true ||
     payload.responseObserved !== false ||
@@ -238,8 +246,7 @@ export class AiAuditCoverageAccumulator {
 
     const execution = this.executions.get(event.executionId) ?? {
       started: false,
-      mainAgentStartSequence: null,
-      mainAgentQuitTerminalSequence: null,
+      hasQuitAmbiguousTerminal: false,
       terminals: [],
       events: [],
       affected: new Set<AiAuditCaptureState>(),
@@ -249,15 +256,10 @@ export class AiAuditCoverageAccumulator {
     execution.events.push({
       sequence: event.sequence,
       eventType: event.eventType,
+      pathId: event.pathId,
     });
     if (event.eventType === "execution.started") {
       execution.started = true;
-      if (event.pathId === "chat_agent_main") {
-        execution.mainAgentStartSequence = Math.min(
-          event.sequence,
-          execution.mainAgentStartSequence ?? event.sequence,
-        );
-      }
     }
     if (
       AI_AUDIT_TERMINAL_EVENT_TYPES.includes(
@@ -265,9 +267,8 @@ export class AiAuditCoverageAccumulator {
       )
     ) {
       execution.terminals.push(event.eventType as AiAuditTerminalEventType);
-      if (isMainAgentQuitAmbiguousTerminal(event)) {
-        execution.mainAgentQuitTerminalSequence = event.sequence;
-      }
+      if (isQuitAmbiguousTerminal(event))
+        execution.hasQuitAmbiguousTerminal = true;
     }
     const captureState = event.payload.captureState;
     if (
@@ -355,6 +356,7 @@ export class AiAuditCoverageAccumulator {
     let startedExecutionCount = 0;
     let ambiguousExecutionCount = 0;
     let mainAgentQuitAmbiguousExecutionCount = 0;
+    let backgroundMemoryQuitAmbiguousExecutionCount = 0;
     let multipleTerminalExecutionCount = 0;
     let postTerminalEventCount = 0;
     let postTerminalExecutionCount = 0;
@@ -395,14 +397,20 @@ export class AiAuditCoverageAccumulator {
       if (execution.started && execution.terminals.length === 0) {
         ambiguousExecutionCount += 1;
       }
+      const terminal = eventsBySequence[firstTerminalIndex];
       if (
         execution.terminals.length === 1 &&
-        execution.mainAgentStartSequence !== null &&
-        execution.mainAgentQuitTerminalSequence !== null &&
-        execution.mainAgentStartSequence <
-          execution.mainAgentQuitTerminalSequence
+        execution.hasQuitAmbiguousTerminal &&
+        eventsBySequence.some(
+          (event) =>
+            event.eventType === "execution.started" &&
+            event.pathId === terminal.pathId &&
+            event.sequence < terminal.sequence,
+        )
       ) {
-        mainAgentQuitAmbiguousExecutionCount += 1;
+        if (terminal.pathId === "chat_agent_main")
+          mainAgentQuitAmbiguousExecutionCount++;
+        else backgroundMemoryQuitAmbiguousExecutionCount++;
       }
       if (execution.terminals.length > 1) {
         multipleTerminalExecutionCount += 1;
@@ -458,6 +466,7 @@ export class AiAuditCoverageAccumulator {
       terminalExecutions,
       ambiguousExecutionCount,
       mainAgentQuitAmbiguousExecutionCount,
+      backgroundMemoryQuitAmbiguousExecutionCount,
       multipleTerminalExecutionCount,
       postTerminalEventCount,
       postTerminalExecutionCount,
