@@ -158,7 +158,7 @@ describe("chat feedback for a denied write", () => {
       await expect(
         executeTool("create_snippet", "shape", { ...params, extra: true }),
       ).resolves.toMatchObject({
-        summary: "The tool input contains unsupported fields.",
+        summary: "The tool input format or fields are unsupported.",
       });
       expect(toast.error).not.toHaveBeenCalled();
 
@@ -214,7 +214,7 @@ describe("chat feedback for a denied write", () => {
       currentPolicy();
       const result = await executeTool(name, "fix", params);
       expect(result).toMatchObject({
-        summary: "ツールの入力に使えない項目があります。",
+        summary: "ツールの入力形式または項目に問題があります。",
         error,
       });
       expect(toast.error).not.toHaveBeenCalled();
@@ -222,62 +222,78 @@ describe("chat feedback for a denied write", () => {
     },
   );
 
-  it("keeps a localized chat row separate from the model's correction", async () => {
-    currentPolicy();
-    const tool = TOOL_MAP.get("create_event")!;
-    const sendToLLM = vi
-      .fn<AgentLoopOptions["sendToLLM"]>()
-      .mockResolvedValueOnce({
-        blocks: [
-          {
-            type: "tool_use",
-            id: "event",
-            name: tool.name,
-            input: { title: "Event", secret: true },
-          },
-        ],
-        stopReason: "tool_use",
-      })
-      .mockResolvedValueOnce({ blocks: [], stopReason: "end_turn" });
-    const beforeExecute = vi.fn();
-    const writer = vi.fn(executeTool);
-    const onToolComplete = vi.fn();
-    await runAgentLoop({
-      messages: [{ role: "user", content: "Create an event" }],
-      tools: [tool],
-      tokenBudget: 4000,
-      sendToLLM,
-      executeTool: createGuardedExecuteTool({
-        executeTool: writer,
-        assertTurnAuthority: () => {},
-        handleAskUserTool: () => null,
-        runResearchSubagent: () => null,
-        beforeExecute,
-        fullyInjectedIds: new Set(),
-        chatMessageId: "message",
-      }),
-      onProgress: vi.fn(),
-      onTextChunk: vi.fn(),
-      onToolComplete,
-      callLimitMessage: "Call limit reached",
-      tokenBudgetMessage: "Token limit reached",
-    });
-    expect(onToolComplete).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({
-        resultSummary: "ツールの入力に使えない項目があります。",
-      }),
-    );
-    expect(sendToLLM.mock.calls[1]?.[0]).toContainEqual({
-      role: "tool_result",
-      toolUseId: "event",
-      content:
-        "Error: secret is no longer supported: events cannot be hidden from the AI. Omit it.",
-      isError: true,
-    });
-    expect(toast.error).not.toHaveBeenCalled();
-    expect(beforeExecute).not.toHaveBeenCalled();
-    expect(writer).not.toHaveBeenCalled();
-  });
+  it.each([
+    [
+      { title: "Event", secret: true },
+      "secret is no longer supported: events cannot be hidden from the AI. Omit it.",
+    ],
+    [
+      null,
+      "The tool input must be an object. Send a JSON object with fields from the tool schema.",
+    ],
+    [
+      ["synthetic"],
+      "The tool input must be an object. Send a JSON object with fields from the tool schema.",
+    ],
+  ])(
+    "keeps a localized chat row separate from the correction for %j",
+    async (input, correction) => {
+      currentPolicy();
+      const tool = TOOL_MAP.get("create_event")!;
+      const sendToLLM = vi
+        .fn<AgentLoopOptions["sendToLLM"]>()
+        .mockResolvedValueOnce({
+          blocks: [
+            {
+              type: "tool_use",
+              id: "event",
+              name: tool.name,
+              input: input as Record<string, unknown>,
+            },
+          ],
+          stopReason: "tool_use",
+        })
+        .mockResolvedValueOnce({ blocks: [], stopReason: "end_turn" });
+      const beforeExecute = vi.fn();
+      const writer = vi.fn(executeTool);
+      const onToolComplete = vi.fn();
+      await runAgentLoop({
+        messages: [{ role: "user", content: "Create an event" }],
+        tools: [tool],
+        tokenBudget: 4000,
+        sendToLLM,
+        executeTool: createGuardedExecuteTool({
+          executeTool: writer,
+          assertTurnAuthority: () => {},
+          handleAskUserTool: () => null,
+          runResearchSubagent: () => null,
+          beforeExecute,
+          fullyInjectedIds: new Set(),
+          chatMessageId: "message",
+        }),
+        onProgress: vi.fn(),
+        onTextChunk: vi.fn(),
+        onToolComplete,
+        callLimitMessage: "Call limit reached",
+        tokenBudgetMessage: "Token limit reached",
+      });
+      expect(onToolComplete).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          params: input,
+          resultSummary: "ツールの入力形式または項目に問題があります。",
+        }),
+      );
+      expect(sendToLLM.mock.calls[1]?.[0]).toContainEqual({
+        role: "tool_result",
+        toolUseId: "event",
+        content: `Error: ${correction}`,
+        isError: true,
+      });
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(beforeExecute).not.toHaveBeenCalled();
+      expect(writer).not.toHaveBeenCalled();
+    },
+  );
 
   it("keeps the authorization requirement for supported legacy secret=false inputs", async () => {
     currentPolicy();

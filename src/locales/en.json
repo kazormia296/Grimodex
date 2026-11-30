@@ -1995,7 +1995,7 @@
   },
   "chat": {
     "toolAuthorizationRequired": "Tool execution requires authorization.",
-    "toolInputUnsupported": "The tool input contains unsupported fields.",
+    "toolInputUnsupported": "The tool input format or fields are unsupported.",
     "title": "AI Chat",
     "generating": "Generating…",
     "agentContinue": "Continue",

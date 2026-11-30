@@ -9,8 +9,10 @@ export const UNSUPPORTED_FORESHADOW_SECRET_ERROR =
 
 export function unsupportedWriteToolInput(
   name: string,
-  params: Record<string, unknown>,
+  params: unknown,
 ): string | null {
+  if (params === null || typeof params !== "object" || Array.isArray(params))
+    return "The tool input must be an object. Send a JSON object with fields from the tool schema.";
   if (!isAgentEventSecretInputSupported(name, params))
     return UNSUPPORTED_EVENT_SECRET_ERROR;
   if (!isAgentForeshadowSecretInputSupported(name, params))

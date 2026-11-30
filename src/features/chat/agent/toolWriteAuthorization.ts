@@ -45,7 +45,7 @@ export function writeGrantFailure(
   if (
     !policyFailure &&
     name === "apply_ai_tree_plan" &&
-    (params.kind === "scaffold" || params.kind === "reorganize") &&
+    (params?.kind === "scaffold" || params?.kind === "reorganize") &&
     hasCreateSynopsis(params.ops)
   )
     policyFailure = cachedAiPolicyWriteFailure("bodyWrite");
