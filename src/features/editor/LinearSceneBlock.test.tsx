@@ -1666,6 +1666,50 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
     });
   const save = () => act(() => saveScene(SCENE_ID));
 
+  /** 書込みより前に出た読込みが、書込みの前の値を置き場に戻してから使える状態になる順。 */
+  it("読込みが置き場を書込みの前に戻した時は引き継がず、足した分は消えない", async () => {
+    let releaseLoad!: () => void;
+    mockLoadSceneFull.mockImplementationOnce(() => {
+      const read = { ...db, projectId: TEST_PROJECT_ID };
+      return new Promise((resolve) => {
+        releaseLoad = () => resolve(read);
+      });
+    });
+    let releaseWrite!: () => void;
+    const write = mockSaveBeatsOnly.getMockImplementation()!;
+    mockSaveBeatsOnly.mockImplementationOnce(async (...args: unknown[]) => {
+      await new Promise<void>((resolve) => {
+        releaseWrite = resolve;
+      });
+      return write(...args);
+    });
+    const { unmount } = renderBlock();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    const { saveUnplacedBeatDraftFromGrid } =
+      await import("@/features/editor/beat/addUnplacedBeatFromGrid");
+    let writing!: Promise<void>;
+    await act(async () => {
+      writing = saveUnplacedBeatDraftFromGrid(SCENE_ID, "grid", "grid");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    await act(async () => {
+      releaseLoad();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    await waitFor(() => expect(lastEditor().isEditable).toBe(true));
+    await act(async () => {
+      releaseWrite();
+      await writing;
+    });
+    await typeBody();
+
+    await expect(save()).rejects.toThrow("conflict");
+    expect(dbBeats()).toEqual(["grid"]);
+    unmount();
+  });
+
   it("Grid で足した後に、直接足したビートを保存できる", async () => {
     const { unmount } = await renderLoaded();
     await gridAdd();
@@ -1762,6 +1806,7 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
         from: db.version - 1,
         to: db.version,
         content: JSON.parse(db.content) as object,
+        unplacedBeatsDoc: db.unplacedBeatsDoc,
       });
       lastEditor().commands.insertContentAt(1, "追記");
     });
@@ -1783,6 +1828,7 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
         from: db.version - 1,
         to: db.version,
         content: JSON.parse(applied) as object,
+        unplacedBeatsDoc: db.unplacedBeatsDoc,
       });
     });
 
