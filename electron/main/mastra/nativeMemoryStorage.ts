@@ -78,6 +78,24 @@ function isoDate(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : value;
 }
 
+function encodeObservationalFields(fields: Record<string, unknown>) {
+  const stored = { ...fields };
+  if (isRecord(stored.config)) {
+    const config = { ...stored.config };
+    for (const role of ["observation", "reflection"]) {
+      const options = config[role];
+      if (!isRecord(options)) continue;
+      // SDK records carry the live models and extractors. Persist data settings only.
+      const { model, extractors: _extractors, ...settings } = options;
+      config[role] =
+        typeof model === "string" ? { ...settings, model } : settings;
+    }
+    stored.config = config;
+  }
+  // N-API's generic object conversion does not turn Date objects into ISO strings.
+  return JSON.parse(JSON.stringify(stored)) as Record<string, unknown>;
+}
+
 function nativeOrderBy(orderBy: StorageOrderBy) {
   switch (orderBy.direction) {
     case undefined:
@@ -562,7 +580,10 @@ export class NativeMemoryStorage extends MemoryStorage {
         ? (record as { record: unknown }).record
         : record;
     return this.backend
-      .memoryObservationalMemoryWrite({ operation: "save", record: value })
+      .memoryObservationalMemoryWrite({
+        operation: "save",
+        record: isRecord(value) ? encodeObservationalFields(value) : value,
+      })
       .then((wire) => decode(wire, "observations"));
   }
 
@@ -574,7 +595,11 @@ export class NativeMemoryStorage extends MemoryStorage {
     if (field && !Object.hasOwn(fields, field))
       fields[field] = value ?? args[1];
     return this.backend
-      .memoryObservationalMemoryWrite({ operation: "update", id, fields })
+      .memoryObservationalMemoryWrite({
+        operation: "update",
+        id,
+        fields: encodeObservationalFields(fields),
+      })
       .then((wire) => decode(wire, "observations"));
   }
 
