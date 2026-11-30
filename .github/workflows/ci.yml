@@ -2127,7 +2127,9 @@ jobs:
         # event, a tag push) keep the three-OS matrix.
         os: ${{ fromJSON(github.event_name == 'schedule' && '["macos-latest","windows-latest"]' || ((inputs.canonical_profile == 'c-query-practical' || inputs.canonical_profile == 'c-query-lifecycle' || github.event_name == 'pull_request' || needs.changes.outputs.cquery_cross_os == 'false') && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]')) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # The macOS leg spends most of its time in the release build; it took 43 to
+    # 45 minutes and once ran out of time (2026-11-29). Only macOS gets 60.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 60 || 45 }}
     steps:
       - name: Validate standalone C-query worker selection
         if: inputs.canonical_profile
