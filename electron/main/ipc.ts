@@ -2227,6 +2227,15 @@ export function registerIpcRouter(
               },
               secrets,
               broadcast,
+              withObservationClear: mastraTurnOwner?.withObservationClear
+                ? (projectId, threadId, clear) =>
+                    mastraTurnOwner.withObservationClear!(
+                      callerIdentity,
+                      projectId,
+                      threadId,
+                      clear,
+                    )
+                : undefined,
               issueAgentAuthorityCapabilities: (agentArgs, response) =>
                 issueAgentAuthorityCapabilitiesForSender(
                   event.sender.id,

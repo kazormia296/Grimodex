@@ -1,3 +1,4 @@
+import { deferred } from "../test-fixtures/deferred.js";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -107,7 +108,7 @@ afterEach(async () => {
   workspaceRoot = undefined;
 });
 
-async function openSampleWorkspace() {
+async function openSampleWorkspace(withMemoryOwner = false) {
   const root = mkdtempSync(path.join(os.tmpdir(), "grimodex-mp8b-native-"));
   workspaceRoot = root;
   const appData = path.join(realpathSync(root), "app-data");
@@ -117,6 +118,22 @@ async function openSampleWorkspace() {
   const { registerIpcRouter } = await import("./ipc.js");
   const { IPC } = await import("../shared/ipcContract.js");
   const gate = await createProfileEgressGate(backend as NapiBackendLike);
+  const memoryOwner = withMemoryOwner
+    ? new MemoryRuntimeOwner(backend)
+    : undefined;
+  const { createMastraTurnOwner } = await import("./mastraTurnOwner.js");
+  const turnOwner =
+    memoryOwner &&
+    createMastraTurnOwner({
+      open: false,
+      backend,
+      memoryOwner,
+      profile: gate,
+      appVersion: "test",
+      loadRuntime: async () => {
+        throw new Error("closed test gate");
+      },
+    });
   registerIpcRouter(
     backend as NapiBackendLike,
     {} as never,
@@ -124,6 +141,14 @@ async function openSampleWorkspace() {
     undefined,
     { active: false } as never,
     gate,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    turnOwner,
   );
   const handler = mocks.handlers.get(IPC.invoke) as (
     event: unknown,
@@ -155,6 +180,7 @@ async function openSampleWorkspace() {
     scope,
     route,
     gate,
+    memoryOwner,
   };
 }
 
@@ -455,7 +481,8 @@ describe("Mastra memory adapters against the real Native addon", () => {
   });
 
   it("manually clears every generation and SDK cursor for just the selected conversation", async () => {
-    const { route, backend, scope } = await openSampleWorkspace();
+    const { route, backend, scope, memoryOwner } =
+      await openSampleWorkspace(true);
     const storage = new NativeMemoryStorage(backend, scope.projectId);
     const resourceId = "existing-resource";
     const now = new Date();
@@ -534,14 +561,85 @@ describe("Mastra memory adapters against the real Native addon", () => {
     expect(
       await storage.getObservationalMemoryHistory("chosen", resourceId),
     ).toHaveLength(2);
+    // The SDK writes its thread cursor in a later await after saving observations.
+    // Hold that boundary with the real scoped storage and the real SQLite update.
+    const thread = {
+      threadId: "chosen",
+      projectId: scope.projectId,
+      workspaceId: scope.expectedWorkspacePath,
+    };
+    const cursorRead = deferred<void>();
+    const resumeUpdate = deferred<void>();
+    const lateCursor = {
+      ...metadata,
+      mastra: {
+        ...metadata.mastra,
+        om: {
+          ...metadata.mastra.om,
+          lastObservedMessageCursor: {
+            createdAt: now.toISOString(),
+            id: "late-sdk-cursor",
+          },
+        },
+      },
+    };
+    const turn = memoryOwner!.withTurn(
+      () => {},
+      async (scoped) => {
+        const sdkStorage = new NativeMemoryStorage(scoped, scope.projectId);
+        const observed = await sdkStorage.getThreadById({
+          threadId: thread.threadId,
+          resourceId,
+        });
+        expect(observed?.metadata).toEqual(metadata);
+        cursorRead.resolve();
+        await resumeUpdate.promise;
+        await sdkStorage.patchThread({
+          id: thread.threadId,
+          metadata: lateCursor,
+        });
+        return sdkStorage;
+      },
+      () => true,
+      thread,
+    );
+    await Promise.race([cursorRead.promise, turn]);
+    try {
+      // Native accepts this spelling of the current workspace; the Main lock
+      // uses its issued workspace binding and therefore covers aliases too.
+      await expect(
+        route("author_memory_observations_clear", {
+          ...scope,
+          expectedWorkspacePath: scope.expectedWorkspacePath + "/.",
+          threadId: thread.threadId,
+        }),
+      ).rejects.toThrow("MEMORY_ADMISSION_CLOSED");
+      await expect(
+        route("author_memory_observations_clear", {
+          ...scope,
+          threadId: "missing-peer",
+        }),
+      ).rejects.toThrow("scope-mismatch");
+    } finally {
+      resumeUpdate.resolve();
+    }
+    const oldStorage = await turn;
+    expect(
+      (await storage.getThreadById({ threadId: thread.threadId, resourceId }))
+        ?.metadata,
+    ).toEqual(lateCursor);
     await route("author_memory_observations_clear", {
       ...scope,
+      expectedWorkspacePath: scope.expectedWorkspacePath + "/.",
       threadId: "chosen",
     });
     await route("author_memory_observations_clear", {
       ...scope,
       threadId: "chosen",
     });
+    await expect(
+      oldStorage.patchThread({ id: thread.threadId, metadata: lateCursor }),
+    ).rejects.toThrow("ADAPTER_CLOSED");
     expect(
       await storage.getObservationalMemoryHistory("chosen", resourceId),
     ).toEqual([]);

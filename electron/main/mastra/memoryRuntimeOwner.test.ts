@@ -1,3 +1,4 @@
+import { deferred } from "../../test-fixtures/deferred.js";
 import { describe, expect, it, vi } from "vitest";
 
 import { MemoryRuntimeOwner } from "./memoryRuntimeOwner.js";
@@ -72,6 +73,77 @@ describe("MemoryRuntimeOwner", () => {
     expect(idle).toHaveBeenCalledOnce();
     expect(owner.inFlight).toBe(0);
     await expect(save()).resolves.toBe("saved");
+  });
+
+  it("keeps an admitted conversation occupied across SDK awaits and detached Native commands", async () => {
+    const { owner, write } = fixture();
+    const scope = { workspaceId: "w", projectId: "p", threadId: "thread" };
+    const live = () => true;
+    const native = deferred<string>();
+    const otherTurn = deferred<string>();
+    write.mockReturnValueOnce(native.promise);
+    const clear = vi.fn(async () => "cleared");
+    let detached!: Promise<string>;
+    await owner.withTurn(
+      live,
+      async (backend) => {
+        detached = backend.memoryMessageWrite({});
+      },
+      live,
+      scope,
+    );
+    const active = owner.withTurn(live, () => otherTurn.promise, live, scope);
+    await expect(
+      owner.withObservationClear(scope, live, clear),
+    ).rejects.toThrow("MEMORY_ADMISSION_CLOSED");
+    otherTurn.resolve("done");
+    await active;
+    await expect(
+      owner.withObservationClear(scope, live, clear),
+    ).rejects.toThrow("MEMORY_ADMISSION_CLOSED");
+    expect(clear).not.toHaveBeenCalled();
+    for (const peer of [
+      { ...scope, workspaceId: "other-workspace" },
+      { ...scope, projectId: "other-project" },
+      { ...scope, threadId: "other-thread" },
+    ]) {
+      await expect(owner.withObservationClear(peer, live, clear)).resolves.toBe(
+        "cleared",
+      );
+    }
+    native.resolve("old write committed");
+    await expect(detached).rejects.toThrow("ADAPTER_CLOSED");
+    await expect(owner.withObservationClear(scope, live, clear)).resolves.toBe(
+      "cleared",
+    );
+  });
+
+  it("a pending clear excludes this conversation until Native settles, including a rejected clear", async () => {
+    const { owner } = fixture();
+    const scope = { workspaceId: "w", projectId: "p", threadId: "thread" };
+    const native = deferred<string>();
+    const live = () => true;
+    const work = vi.fn(async () => "done");
+    const clearing = owner.withObservationClear(
+      scope,
+      live,
+      () => native.promise,
+    );
+    expect(owner.inFlight).toBe(1);
+    await expect(owner.withTurn(live, work, live, scope)).rejects.toThrow(
+      "MEMORY_ADMISSION_CLOSED",
+    );
+    await expect(owner.withObservationClear(scope, live, work)).rejects.toThrow(
+      "MEMORY_ADMISSION_CLOSED",
+    );
+    expect(work).not.toHaveBeenCalled();
+    await expect(
+      owner.withTurn(live, work, live, { ...scope, threadId: "peer" }),
+    ).resolves.toBe("done");
+    native.reject(new Error("Native failure"));
+    await expect(clearing).rejects.toThrow("Native failure");
+    expect(owner.inFlight).toBe(0);
+    await expect(owner.withTurn(live, work, live, scope)).resolves.toBe("done");
   });
 
   it("keeps overlapping switches and permanent closure independent of a repeated resume", async () => {

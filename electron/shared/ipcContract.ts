@@ -10792,7 +10792,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     },
   },
   author_memory_observations_clear: {
-    run: async (b, a) => {
+    run: async (b, a, d) => {
       const scope = authorMemoryScope(
         a,
         "author_memory_observations_clear",
@@ -10803,12 +10803,16 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "threadId",
         "author_memory_observations_clear",
       );
-      return parseWire(
-        await requireNapiMethod(
+      const clear = () =>
+        requireNapiMethod(
           b,
           b.authorMemoryObservationsClear,
           "authorMemoryObservationsClear",
-        )(...scope, threadId),
+        )(...scope, threadId);
+      return parseWire(
+        await (d.withObservationClear
+          ? d.withObservationClear(scope[1], threadId, clear)
+          : clear()),
       );
     },
   },
@@ -13869,6 +13873,12 @@ export const SHELL_COMMAND_NAMES: readonly string[] = [
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface DispatchDeps {
+  /** Main's optional memory participant serializes a clear with this conversation's SDK turns. */
+  withObservationClear?: (
+    projectId: string,
+    threadId: string,
+    clear: () => Promise<string>,
+  ) => Promise<string>;
   /** .node ロード失敗時は null（fail-soft: 明示エラー envelope を返す）。 */
   backend: NapiBackendLike | null;
   shell: ShellCommandHandlers;

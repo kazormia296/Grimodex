@@ -332,6 +332,12 @@ export interface MastraTurnSwitchLease {
 }
 
 export interface MastraTurnOwner {
+  withObservationClear?(
+    identity: unknown,
+    projectId: string,
+    threadId: string,
+    clear: () => Promise<string>,
+  ): Promise<string>;
   /** Whether Main's gate is open for this launch: the one reading the router uses too. */
   readonly open: boolean;
   /** The route's `MastraAgentTurnOwnerPort` (it takes the invoke's real Electron objects). */
@@ -2264,6 +2270,11 @@ export function createMastraTurnOwner(
             });
           },
           () => options.profile.isIssuedCallerIdentity(turn.identity),
+          {
+            workspaceId: workspacePath,
+            projectId: turn.projectId,
+            threadId: turn.chatSessionId,
+          },
         );
       })();
       // A turn the owner stopped waiting on keeps running in the background
@@ -2394,6 +2405,22 @@ export function createMastraTurnOwner(
 
   return {
     open: options.open,
+    withObservationClear: options.memoryOwner
+      ? async (identity, projectId, threadId, clear) => {
+          // Take the workspace from the same Main binding as the SDK turn.
+          // Native checks the author's expected path (including aliases).
+          const workspaceId = (
+            identity as { workspaceId?: unknown } | undefined
+          )?.workspaceId;
+          if (typeof workspaceId !== "string" || !workspaceId)
+            throw new Error("MEMORY_ADMISSION_CLOSED");
+          return options.memoryOwner!.withObservationClear(
+            { workspaceId, projectId, threadId },
+            () => options.profile.isIssuedCallerIdentity(identity),
+            clear,
+          );
+        }
+      : undefined,
     start: (context, request) => start(context, request),
     cancel: (context, request) => cancel(context, request),
     requestUiTool,

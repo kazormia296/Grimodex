@@ -1,3 +1,4 @@
+import { deferred, type Deferred } from "../test-fixtures/deferred.js";
 // MP-3c (DR-MP3-4, -5, -6, -7, -10, -11, -12, -13): Main's turn owner. The
 // runtime here is a stand-in that makes the adapter's calls in the adapter's
 // order (begin, dispatched, send, complete or fail) against Main's real audit
@@ -121,21 +122,6 @@ class FakeWindow extends EventEmitter {
   isDestroyed(): boolean {
     return this.destroyed;
   }
-}
-
-interface Deferred<T> {
-  readonly promise: Promise<T>;
-  resolve(value: T): void;
-  reject(error: unknown): void;
-}
-function deferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
 }
 
 const flush = async (): Promise<void> => {
@@ -3561,6 +3547,35 @@ describe("workspace lifecycle with the optional M participant", () => {
     }
     expect(await outcome).toContain("append failed");
     expect(await ended).toContain("ABORTED: restricted");
+  });
+
+  it("the admitted SDK turn holds this conversation against an author clear from another window", async () => {
+    const h = harness({ native: "hold", ...memoryRun() });
+    const context = h.newContext().context;
+    const otherWindow = h.newContext().context;
+    const request = startRequest(TURN_A);
+    const turn = h.owner.start(context, request);
+    await vi.waitFor(() => expect(h.nativeSends).toHaveLength(1));
+    const clear = vi.fn(async () => "cleared");
+    await expect(
+      h.owner.withObservationClear!(
+        otherWindow.callerIdentity,
+        request.projectId,
+        request.chatSessionId,
+        clear,
+      ),
+    ).rejects.toThrow("MEMORY_ADMISSION_CLOSED");
+    expect(clear).not.toHaveBeenCalled();
+    h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
+    await expect(turn).resolves.toMatchObject({ status: "completed" });
+    await expect(
+      h.owner.withObservationClear!(
+        otherWindow.callerIdentity,
+        request.projectId,
+        request.chatSessionId,
+        clear,
+      ),
+    ).resolves.toBe("cleared");
   });
 
   it.each(["prepare", "policy", "send", "reply", "issuer"] as const)(
