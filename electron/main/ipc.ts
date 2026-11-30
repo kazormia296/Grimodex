@@ -9,6 +9,10 @@
  */
 import { app, BrowserWindow, ipcMain } from "electron";
 import { createHash, randomUUID } from "node:crypto";
+import {
+  LegacyAgentTransportTracker,
+  type LegacyTransportScope,
+} from "./legacyAgentTransport.js";
 
 import {
   bindCanonicalAuthorityContext,
@@ -1280,12 +1284,69 @@ function bindMainOwnedAgentMutation(
 
 type LegacyReplyRecorder = Pick<
   ReturnType<typeof import("./agentRunRecorder.js").createAgentRunRecorder>,
-  "recordResponse" | "recordSubagentExecution"
+  "recordResponse" | "recordSubagentExecution" | "resolveLegacyTransportRun"
 >;
 
 export type LegacyRunRecording =
   | { readonly enabled: false }
-  | { readonly enabled: true; readonly recorder: LegacyReplyRecorder };
+  | {
+      readonly enabled: true;
+      readonly recorder: LegacyReplyRecorder;
+      readonly onLostNativeSendSettled: (scope: LegacyTransportScope) => void;
+    };
+
+function isRecordedLegacyPath(audit: unknown) {
+  return (
+    isRecord(audit) &&
+    (audit.pathId === "chat_agent_main" ||
+      audit.pathId === "agent_research_subagent")
+  );
+}
+
+function observeLegacySend(
+  recording: Extract<LegacyRunRecording, { enabled: true }>,
+  tracker: LegacyAgentTransportTracker,
+  sender: Parameters<LegacyAgentTransportTracker["observe"]>[0] & {
+    id: number;
+  },
+  args: CommandArgs,
+) {
+  const audit = args.auditContext;
+  if (
+    !isRecord(audit) ||
+    !isNonEmptyTrimmedString(audit.operationId) ||
+    !isNonEmptyTrimmedString(audit.projectId) ||
+    !isNonEmptyTrimmedString(audit.executionId)
+  )
+    return;
+  const { pathId, projectId, executionId, operationId } = audit;
+  if (!isRecordedLegacyPath(audit)) return;
+  const key = {
+    senderId: sender.id,
+    projectId,
+    operationId,
+    ...(pathId === "chat_agent_main" &&
+    isNonEmptyTrimmedString(args.chatMessageId)
+      ? { assistantMessageId: args.chatMessageId }
+      : {}),
+  };
+  if (pathId === "chat_agent_main" && !key.assistantMessageId) return;
+  const binding = recording.recorder.resolveLegacyTransportRun(key);
+  if (!binding) return;
+  return tracker.observe(
+    sender,
+    binding,
+    {
+      senderId: sender.id,
+      projectId,
+      operationId,
+      executionId,
+      runId: binding.runId,
+    },
+    () => recording.recorder.resolveLegacyTransportRun(key) === binding,
+    recording.onLostNativeSendSettled,
+  );
+}
 
 /** DR-A3-23: only the legacy provider loop passes through this hook. */
 export async function recordLegacyAgentResponse(
@@ -1297,11 +1358,7 @@ export async function recordLegacyAgentResponse(
 ): Promise<boolean> {
   const audit = args.auditContext;
   if (!isRecord(audit)) return false;
-  if (
-    audit.pathId !== "chat_agent_main" &&
-    audit.pathId !== "agent_research_subagent"
-  )
-    return true;
+  if (!isRecordedLegacyPath(audit)) return true;
   const { operationId, projectId, executionId } = audit;
   if (
     !isNonEmptyTrimmedString(operationId) ||
@@ -1993,6 +2050,9 @@ export function registerIpcRouter(
   mastraTurnOwner?: MastraTurnOwner,
   legacyRunRecording: LegacyRunRecording = { enabled: false },
 ): void {
+  const legacyTransports = legacyRunRecording.enabled
+    ? new LegacyAgentTransportTracker()
+    : undefined;
   // NIR-1 local generation (DD-1b): Main's gate is open only when the journey
   // seam opened Native's gate at this registration (DR-DD1B-3, DR-DD1B-4).
   const nir1LocalGeneration = createNir1LocalGenerationRoute({
@@ -2248,6 +2308,17 @@ export function registerIpcRouter(
           return { ok: true, value: { status: "refused", reason: "invalid" } };
         }
         const dispatch = async (args = dispatchArgs): Promise<Envelope> => {
+          const flight =
+            cmd === "send_agent_message" &&
+            legacyRunRecording.enabled &&
+            legacyTransports
+              ? observeLegacySend(
+                  legacyRunRecording,
+                  legacyTransports,
+                  event.sender,
+                  args,
+                )
+              : undefined;
           // D-10 (DR-DA2-18): an admitted stream is recorded until its invoke
           // settles, so stage 2 can send it a typed terminal.
           const releaseStream =
@@ -2269,26 +2340,46 @@ export function registerIpcRouter(
               },
               secrets,
               broadcast,
+              observeLegacyNativeSend: flight?.send,
               recordLegacyAgentResponse: legacyRunRecording.enabled
-                ? (args, response, model) =>
-                    recordLegacyAgentResponse(
+                ? async (args, response, model) =>
+                    (flight
+                      ? flight.current()
+                      : !isRecordedLegacyPath(args.auditContext)) &&
+                    (await recordLegacyAgentResponse(
                       legacyRunRecording.recorder,
                       event.sender.id,
                       args,
                       response,
                       model,
-                    )
+                    ))
                 : undefined,
-              issueAgentAuthorityCapabilities: (agentArgs, response) =>
-                issueAgentAuthorityCapabilitiesForSender(
+              issueAgentAuthorityCapabilities: async (agentArgs, response) => {
+                if (!flight)
+                  return issueAgentAuthorityCapabilitiesForSender(
+                    event.sender.id,
+                    agentArgs,
+                    response,
+                    backend,
+                    callerIdentity,
+                  );
+                if (!flight.current()) return response;
+                const activations: Array<() => void> = [];
+                const result = await issueAgentAuthorityCapabilitiesForSender(
                   event.sender.id,
                   agentArgs,
                   response,
                   backend,
                   callerIdentity,
-                ),
+                  (activate) => activations.push(activate),
+                );
+                if (!flight.current()) return response;
+                for (const activate of activations) activate();
+                return result;
+              },
             });
           } finally {
+            flight?.release();
             releaseStream?.();
           }
         };

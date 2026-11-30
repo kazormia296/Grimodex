@@ -101,6 +101,7 @@ type Recovery = Pick<AgentRunState, "runId" | "version"> &
   );
 
 interface TrackedRun {
+  legacyTransport?: { readonly runId: string };
   binding: RunBinding;
   mastraMemoryTurn: boolean;
   persistenceKey: TurnPersistenceKey;
@@ -156,6 +157,9 @@ export interface MastraMemoryRunLookup {
 
 interface AgentRunRecorder
   extends AgentRunApprovalPort, AgentRunResolver, MastraMemoryRunLookup {
+  resolveLegacyTransportRun(
+    key: RunKey & { projectId: string; assistantMessageId?: string },
+  ): TrackedRun["legacyTransport"];
   start(input: StartInput): Promise<StartResult>;
   recordResponse(input: ResponseInput): Promise<ResponseResult>;
   recordSubagentExecution(input: ExecutionInput): Promise<void>;
@@ -490,6 +494,7 @@ export function createAgentRunRecorder({
       );
     }
     const run = {
+      legacyTransport: input.route === "legacy" ? { runId } : undefined,
       binding,
       mastraMemoryTurn: input.mastraMemoryTurn === true,
       persistenceKey: {
@@ -684,6 +689,21 @@ export function createAgentRunRecorder({
   }
 
   return {
+    resolveLegacyTransportRun(key) {
+      if (!isEnabled() || workspace.quiescing) return undefined;
+      const run = workspace.operations.get(operationKey(key))?.run;
+      if (
+        !run ||
+        run.dirty ||
+        run.pendingTransitions ||
+        run.state.status !== "running" ||
+        run.binding.projectId !== key.projectId ||
+        (key.assistantMessageId !== undefined &&
+          key.assistantMessageId !== run.persistenceKey.assistantMessageId)
+      )
+        return undefined;
+      return run.legacyTransport;
+    },
     resolveMastraMemoryRun(key, waiting) {
       if (!isEnabled() || workspace.quiescing) return undefined;
       const run = workspace.operations.get(operationKey(key))?.run;

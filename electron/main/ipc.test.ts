@@ -1,6 +1,7 @@
 import type { LegacyRunRecording } from "./ipc.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { getSchema } from "@tiptap/core";
 import { Node as ProseMirrorNode } from "@tiptap/pm/model";
@@ -1841,6 +1842,7 @@ describe("registerIpcRouter fail-soft logging", () => {
         },
       ]),
     );
+    const acceptedRun = { runId: "recorded-run" };
     const recorder = {
       recordResponse:
         vi.fn<
@@ -1850,11 +1852,15 @@ describe("registerIpcRouter fail-soft logging", () => {
           >["recorder"]["recordResponse"]
         >(),
       recordSubagentExecution: vi.fn(async () => {}),
+      resolveLegacyTransportRun: vi.fn(
+        (): typeof acceptedRun | undefined => acceptedRun,
+      ),
     };
     const nativeRunCalls = vi.fn();
     const backend = new Proxy(
       {
         sendAgentMessage,
+        abortChatStream: vi.fn(async () => true),
         dbExecute,
         getAiSettings: async () =>
           JSON.stringify({ provider: "openai", model: "settings-model" }),
@@ -1888,8 +1894,12 @@ describe("registerIpcRouter fail-soft logging", () => {
         undefined,
         gate,
       );
+    const sender = Object.assign(new EventEmitter(), {
+      id: 704,
+      isDestroyed: () => false,
+    });
     const request = (pathId = "chat_agent_main", model: string | null = null) =>
-      invokeHandler()({ sender: { id: 704 } }, "send_agent_message", {
+      invokeHandler()({ sender }, "send_agent_message", {
         tools: [],
         messages: [],
         chatMessageId: "assistant-a",
@@ -1913,7 +1923,8 @@ describe("registerIpcRouter fail-soft logging", () => {
       },
     });
     expect(nativeRunCalls).not.toHaveBeenCalled();
-    register({ enabled: true, recorder });
+    const onLostNativeSendSettled = vi.fn();
+    register({ enabled: true, recorder, onLostNativeSendSettled });
     dbExecute.mockClear();
     let finish!: (status: "recorded") => void;
     recorder.recordResponse.mockReturnValueOnce(
@@ -2007,6 +2018,82 @@ describe("registerIpcRouter fail-soft logging", () => {
     });
     expect(recorder.recordResponse).not.toHaveBeenCalled();
     expect(recorder.recordSubagentExecution).toHaveBeenCalledOnce();
+    let release!: (reply: string) => void;
+    sendAgentMessage.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    const inFlight = request();
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    const duplicate = await request();
+    expect(duplicate).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("AGENT_RUN_EXECUTION_IN_FLIGHT"),
+    });
+    sender.emit("did-start-navigation", { isMainFrame: false });
+    sender.emit("did-start-navigation", {
+      isMainFrame: true,
+      isSameDocument: true,
+    });
+    expect(
+      await invokeHandler()({ sender }, "abort_chat_stream", {
+        streamId: "execution",
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        abortCommandAcknowledged: true,
+        transportTerminationObserved: true,
+      },
+    });
+    sender.emit("render-process-gone");
+    sender.emit("destroyed");
+    expect(onLostNativeSendSettled).not.toHaveBeenCalled();
+    release(JSON.stringify(response));
+    expect(await inFlight).toEqual({ ok: true, value: response });
+    expect(recorder.recordResponse).not.toHaveBeenCalled();
+    expect(onLostNativeSendSettled).toHaveBeenCalledExactlyOnceWith({
+      senderId: 704,
+      runId: "recorded-run",
+      projectId: "p",
+      operationId: "turn",
+      executionId: "execution",
+    });
+    expect(sender.listenerCount("destroyed")).toBe(0);
+    const nativeSendCount = sendAgentMessage.mock.calls.length;
+    expect(await request()).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("AGENT_RUN_TRANSPORT_SCOPE_LOST"),
+    });
+    expect(sendAgentMessage).toHaveBeenCalledTimes(nativeSendCount);
+    recorder.resolveLegacyTransportRun.mockReturnValue(undefined);
+    expect(await request()).toEqual({ ok: true, value: response });
+    expect(recorder.recordResponse).not.toHaveBeenCalled();
+    recorder.resolveLegacyTransportRun.mockReturnValue({ runId: "new-run" });
+    recorder.recordResponse.mockResolvedValueOnce("recorded");
+    const policy = await dbExecute();
+    let releasePolicy!: () => void;
+    dbExecute.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releasePolicy = () => resolve(policy);
+        }),
+    );
+    const policyPending = request();
+    await vi.waitFor(() => expect(releasePolicy).toBeTypeOf("function"));
+    // Native already settled; the replacement document cannot receive grants from this response.
+    sender.emit("did-start-navigation", {
+      isMainFrame: true,
+      isSameDocument: false,
+    });
+    expect(onLostNativeSendSettled).toHaveBeenLastCalledWith(
+      expect.objectContaining({ runId: "new-run" }),
+    );
+    releasePolicy();
+    expect(await policyPending).toEqual({ ok: true, value: response });
+    expect(onLostNativeSendSettled).toHaveBeenCalledTimes(2);
   });
 
   it("issues a tool-scoped capability only for the main chat-agent turn", async () => {

@@ -225,6 +225,35 @@ function fixture(
 }
 
 describe("AgentRun recorder", () => {
+  it("admits only the live legacy run and its bound parent message or research subagent", async () => {
+    const { recorder } = fixture();
+    expect(recorder.resolveLegacyTransportRun(turn)).toBeUndefined();
+    await recorder.start(turn);
+    const binding = recorder.resolveLegacyTransportRun(turn);
+    expect(binding).toEqual({ runId: "run-1" });
+    expect(
+      recorder.resolveLegacyTransportRun({
+        senderId: turn.senderId,
+        operationId: turn.operationId,
+        projectId: turn.projectId,
+      }),
+    ).toBe(binding);
+    for (const change of [
+      { senderId: 9 },
+      { operationId: "other" },
+      { projectId: "other" },
+      { assistantMessageId: "other" },
+    ]) {
+      expect(
+        recorder.resolveLegacyTransportRun({ ...turn, ...change }),
+      ).toBeUndefined();
+    }
+    await recorder.interrupt(turn, "renderer_lost");
+    expect(recorder.resolveLegacyTransportRun(turn)).toBeUndefined();
+    const mastra = fixture().recorder;
+    await mastra.start({ ...turn, route: "mastra" });
+    expect(mastra.resolveLegacyTransportRun(turn)).toBeUndefined();
+  });
   it("binds memory only to the admitted live Mastra Run for this sender, turn and conversation", async () => {
     for (const input of [turn, { ...turn, route: "mastra" as const }]) {
       const { recorder } = fixture();

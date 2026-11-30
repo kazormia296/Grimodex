@@ -13383,7 +13383,13 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         d,
         "send_agent_message",
       );
-      const response = parseWire(await sendAgentMessage(a, settings, apiKey));
+      const response = parseWire(
+        await (d.observeLegacyNativeSend
+          ? d.observeLegacyNativeSend(() =>
+              sendAgentMessage(a, settings, apiKey),
+            )
+          : sendAgentMessage(a, settings, apiKey)),
+      );
       let authorityArgs = a;
       if (d.recordLegacyAgentResponse) {
         // Match Native apply_provider_override using the settings captured for this send.
@@ -13767,6 +13773,8 @@ export interface DispatchDeps {
    * 呼出元以外のZustand storeにも即時反映するために使う。
    */
   broadcast?: (channel: string, payload: unknown) => void;
+  /** Main observes the promise returned by Native after request validation and key resolution. */
+  observeLegacyNativeSend?: (start: () => Promise<string>) => Promise<string>;
   /** Only the legacy send records before Main considers issuing tool capabilities. */
   recordLegacyAgentResponse?: (
     args: CommandArgs,
