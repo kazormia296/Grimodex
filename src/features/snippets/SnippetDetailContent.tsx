@@ -19,13 +19,18 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { toast } from "sonner";
 import { useEditor, EditorContent } from "@tiptap/react";
-import StarterKit from "@tiptap/starter-kit";
-import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 import { useAttribution } from "@/features/attribution/useAttribution";
 import { useCodexHighlight } from "@/features/editor/useCodexHighlight";
 import { useTrashBinCapture } from "@/features/editor/useTrashBinCapture";
 import { CodexPopover } from "@/features/editor/CodexPopover";
-import { tiptapContentFromDb } from "@/lib/prosemirror";
+import { resetPeerUndo } from "@/features/editor/document/applyPeerDocument";
+import {
+  checkDetailDocument,
+  getDetailEditorExtensions,
+  readDetailContent,
+} from "@/features/editor/detailEditorExtensions";
+import { useDetailContentGuard } from "@/features/editor/useDetailContentGuard";
+import { DetailUnreadableNotice } from "@/features/editor/DetailUnreadableNotice";
 import {
   copyWithAttribution,
   handleCopyWithAttribution,
@@ -254,10 +259,29 @@ export function SnippetDetailContent({
     loadedTimelapseAuthorityRef.current = null;
   }
 
+  const {
+    initialContent,
+    unreadable,
+    unreadableRef,
+    apply: applyDetailContent,
+  } = useDetailContentGuard(timelapseInstanceKey, () =>
+    readDetailContent(snippet.content),
+  );
+  // 読めない再読込で受けた原文。それ以外の読めない間は snippet.content が原文。
+  const reloadedContentRef = useRef<string | null>(null);
+  /** 読めない本文を受けたら、待ちの本文の保存を落とす（題名の保存は残す）。 */
+  const dropContentDraft = useCallback(() => {
+    contentDirtyRef.current = false;
+    if (titleDirtyRef.current) return;
+    useEditorSessionStore
+      .getState()
+      .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
+  }, [documentKey]);
+
   const editor = useEditor(
     {
-      extensions: [StarterKit.configure(), AuthorshipMark],
-      content: tiptapContentFromDb(snippet.content),
+      extensions: getDetailEditorExtensions(),
+      content: initialContent,
       onCreate: () => {
         loadedTimelapseAuthorityRef.current = timelapseAuthority;
         setLoadedTimelapseInstanceKey(timelapseInstanceKey);
@@ -270,7 +294,8 @@ export function SnippetDetailContent({
         recordMiniEditorTransaction({
           transaction,
           authority: loadedTimelapseAuthorityRef.current,
-          isApplyingExternalUpdate: isApplyingExternalUpdate.current,
+          isApplyingExternalUpdate:
+            isApplyingExternalUpdate.current || unreadableRef.current,
         });
       },
     },
@@ -294,11 +319,10 @@ export function SnippetDetailContent({
         titleDirtyRef.current = false;
         contentDirtyRef.current = false;
         setTitle(latest.title);
+        reloadedContentRef.current = latest.content;
         isApplyingExternalUpdate.current = true;
         try {
-          editor.commands.setContent(tiptapContentFromDb(latest.content), {
-            emitUpdate: false,
-          });
+          applyDetailContent(editor, readDetailContent(latest.content));
           resetEditorHistory(editor.view);
         } finally {
           isApplyingExternalUpdate.current = false;
@@ -323,7 +347,14 @@ export function SnippetDetailContent({
     return () => {
       cancelled = true;
     };
-  }, [documentKey, editor, externalReloadNonce, snippet.id, t]);
+  }, [
+    documentKey,
+    editor,
+    externalReloadNonce,
+    applyDetailContent,
+    snippet.id,
+    t,
+  ]);
 
   useAttribution(editor);
   const loadedFenceDocumentKey =
@@ -334,7 +365,7 @@ export function SnippetDetailContent({
       : null;
   useLicenseEditableSync(
     editor,
-    false,
+    unreadable,
     loadedFenceDocumentKey,
     loadedFenceProjectId,
   );
@@ -355,9 +386,8 @@ export function SnippetDetailContent({
     setTitle(snippet.title);
     isApplyingExternalUpdate.current = true;
     try {
-      editor?.commands.setContent(tiptapContentFromDb(snippet.content), {
-        emitUpdate: false,
-      });
+      if (editor)
+        applyDetailContent(editor, readDetailContent(snippet.content));
     } finally {
       isApplyingExternalUpdate.current = false;
     }
@@ -373,7 +403,9 @@ export function SnippetDetailContent({
   useEffect(() => {
     if (!editor) return;
     const handleUpdate = () => {
-      if (isApplyingExternalUpdate.current) return;
+      if (isApplyingExternalUpdate.current || unreadableRef.current) {
+        return;
+      }
       markDirty("content");
       scheduleAutoSaveRef.current();
       try {
@@ -392,7 +424,7 @@ export function SnippetDetailContent({
     return () => {
       editor.off("update", handleUpdate);
     };
-  }, [documentKey, editor, markDirty, snippet.id]);
+  }, [documentKey, editor, unreadableRef, markDirty, snippet.id]);
 
   // Receive live updates from the EditorPane snippet tab so typing there
   // shows up here in real time. Mirrors CodexContentEditor's pattern.
@@ -403,18 +435,22 @@ export function SnippetDetailContent({
       { kind: "snippet", id: snippet.id },
       SNIPPET_MINI_GROUP,
       (next) => {
+        const checked = checkDetailDocument(next);
+        if (!checked.readable) {
+          reloadedContentRef.current = null;
+          dropContentDraft();
+        }
         isApplyingExternalUpdate.current = true;
         try {
-          editor.commands.setContent(
-            next as Parameters<typeof editor.commands.setContent>[0],
-            { emitUpdate: false },
-          );
+          applyDetailContent(editor, checked);
+          // 相手の本文を受けた後の Mod-z で、相手の文を戻して保存しない（中央の分割と同じ）。
+          resetPeerUndo(editor);
         } finally {
           isApplyingExternalUpdate.current = false;
         }
       },
     );
-  }, [snippet.id, editor]);
+  }, [snippet.id, editor, dropContentDraft, applyDetailContent]);
 
   // Autosave via useAutoSave so the unmount-flush guarantees that pending
   // edits are persisted when SnippetPanel swaps to a different entry within
@@ -438,7 +474,9 @@ export function SnippetDetailContent({
       const content = editor?.getHTML() ?? snippet.content;
       const saveGeneration = editGenerationRef.current;
       const saveTitle = titleDirtyRef.current;
-      const saveContent = contentDirtyRef.current;
+      // 読めない本文の間は、editor の中身で原文を上書きしない。
+      const saveContent =
+        contentDirtyRef.current && !unreadableRef.current;
       const titleSnapshot = titleRef.current.trim() || snippet.title;
       const data: Partial<{ title: string; content: string }> = {};
       if (saveTitle) data.title = titleSnapshot;
@@ -539,6 +577,7 @@ export function SnippetDetailContent({
       snippet.content,
       editor,
       documentKey,
+      unreadableRef,
       onSave,
       shouldAutoRevision,
       recordAutoRevision,
@@ -567,7 +606,17 @@ export function SnippetDetailContent({
     cancelAutoSave();
   }, [cancelAutoSave]);
 
+  /** 履歴とコピーに渡す本文。読めない間は editor の中身ではなく原文。 */
+  function currentContent(read: (live: NonNullable<typeof editor>) => string) {
+    if (unreadableRef.current) {
+      return reloadedContentRef.current ?? snippet.content;
+    }
+    return editor ? read(editor) : snippet.content;
+  }
+
   function handleInsertAtCursor() {
+    // 読めない原文は本文へ挿し込めない（文字のまま入ってしまう）。
+    if (unreadableRef.current) return;
     const content = editor?.getHTML() ?? snippet.content;
     const source = (snippet.contentSource as "ai" | "human") ?? "human";
     const success = insertFromSnippet(
@@ -587,7 +636,7 @@ export function SnippetDetailContent({
   async function handleCopy() {
     try {
       await copyWithAttribution(
-        editor?.getText() ?? snippet.content,
+        currentContent((live) => live.getText()),
         (snippet.contentSource as AuthorshipSource) ?? "human",
       );
       toast.success(t("snippets.copied"));
@@ -637,7 +686,8 @@ export function SnippetDetailContent({
               type="button"
               data-testid="snippet-insert-at-cursor"
               onClick={handleInsertAtCursor}
-              className="rounded p-1.5 text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+              disabled={unreadable}
+              className="rounded p-1.5 text-muted-foreground hover:bg-accent hover:text-accent-foreground disabled:opacity-40"
               title={t("snippets.detail.insertAtCursor")}
             >
               <TextCursorInput className="h-3.5 w-3.5" />
@@ -666,7 +716,7 @@ export function SnippetDetailContent({
               type="button"
               data-testid="snippet-detail-history"
               onClick={() => {
-                const content = editor?.getHTML() ?? snippet.content;
+                const content = currentContent((live) => live.getHTML());
                 useRevisionStore
                   .getState()
                   .openHistory("snippet", snippet.id, content);
@@ -776,7 +826,8 @@ export function SnippetDetailContent({
             // contenteditable は spellcheck 属性を祖先から継承する
             spellCheck={spellCheck}
           >
-            <EditorContent editor={editor} />
+            {unreadable && <DetailUnreadableNotice />}
+            <EditorContent editor={editor} hidden={unreadable} />
           </div>
           <CodexPopover editor={editor} />
         </div>

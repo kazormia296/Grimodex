@@ -3953,6 +3953,7 @@
   "editor": {
     "placeholder": "Start writing here…",
     "loadingContent": "Loading…",
+    "detailUnreadable": "This text can't be shown in the detail field, so it can't be edited here.",
     "stickyRestoreFailed": "Some sticky notes couldn't be restored",
     "linearBlockedUnsaved": "Couldn't switch to linear view because some text isn't saved.",
     "beat": {
