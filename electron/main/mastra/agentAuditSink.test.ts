@@ -11,6 +11,7 @@ import {
   MAIN_AGENT_AUDIT_OWNER,
   MAIN_AGENT_AUDIT_PATH_ID,
   type MainAgentAuditSink,
+  type MainAgentAuditSinkOptions,
 } from "./agentAuditSink.js";
 import { AgentModelError } from "./agentModelPolicy.js";
 import type { AgentAuditCompletion, AgentAuditRequest } from "./agentWire.js";
@@ -79,13 +80,16 @@ function request(extra: Record<string, unknown> = {}): AgentAuditRequest {
 
 function makeSink(
   behavior?: (call: AppendCall, index: number) => void | Promise<void>,
-  options: { projectId?: string | null; chatMessageId?: string } = {},
+  options: Partial<
+    Pick<MainAgentAuditSinkOptions, "projectId" | "chatMessageId" | "pathId">
+  > = {},
 ) {
   const fake = fakeBackend(behavior);
   let uuid = 0;
   let clock = 1_000;
   const sink = createMainAgentAuditSink({
     backend: fake.backend,
+    pathId: options.pathId,
     appVersion: "9.9.9",
     projectId:
       options.projectId === undefined ? "project-1" : options.projectId,
@@ -127,6 +131,21 @@ async function begun(sink: MainAgentAuditSink) {
 }
 
 describe("begin and dispatched", () => {
+  it.each(["memory_observer", "memory_reflector"] as const)(
+    "records the Native chat command dispatched by %s",
+    async (pathId) => {
+      const { sink, calls } = makeSink(undefined, { pathId });
+      await begun(sink);
+      expect(calls[1].events).toMatchObject([
+        {
+          eventType: "request.dispatched",
+          pathId,
+          payload: { command: "send_chat_message" },
+        },
+      ]);
+    },
+  );
+
   it("writes started+prepared in one batch, then dispatched in a second, each awaited in order", async () => {
     const order: string[] = [];
     let release: () => void = () => undefined;

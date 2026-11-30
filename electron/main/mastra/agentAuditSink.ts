@@ -346,7 +346,9 @@ export function createMainAgentAuditSink(
         buildAiAuditDispatchedEvent(
           contextOf(handle),
           {
-            command: "send_agent_message",
+            command: options.pathId
+              ? "send_chat_message"
+              : "send_agent_message",
             runtimeTarget: "electron",
             dispatchBoundary: "before_electron_main_native_send",
             transportTarget: "electron-main-native",
