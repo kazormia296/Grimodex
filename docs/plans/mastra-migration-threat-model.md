@@ -124,8 +124,8 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 
 - データ：**message 本文（chunk）が vector の metadata `content` に入る**（実行。S-M9）。
 - 削除：`deleteVectors({filter:{message_id:{$in:[…]}}})` は呼ばれたが、対応する vector が無く検証できなかった（実行。S-M12）。
-  **assistant の vector の message_id が storage の統合行の id と食い違い、hit が orphan になりうる**（実行。S-M9 追補。原因の確定は未了）。
-- 固定 SDK と実 Native の合成試験で、発言保存前の自動索引は対象行の照合で拒否された。保存後に SDK から索引を保存した場合は、発言行と vector の `message_id` が一致し、発言の削除で vector も消えた。 [計画書 MP-8](mastra-migration-plan.md#mp-8-ts-の-storagevector-adapter)
+  **assistant の vector の message_id が storage の統合行の id と食い違い、hit が orphan になりうる**（実行。S-M9 追補）。
+- 固定 SDK と実 Native の合成試験で、発言保存前の自動索引は対象行の照合で拒否された。保存後に SDK から索引を保存した場合は、発言行と vector の `message_id` が一致し、発言の削除で vector も消えた。履歴保存を先にしても、2 段の生成では SDK の保存用に統合した ID と索引に渡す最終段の ID が食い違い、Native が拒否した。 [計画書 MP-8](mastra-migration-plan.md#mp-8-ts-の-storagevector-adapter)
 - 決定：metadata に本文が入ることを許す（2026-11-18）。vector とその metadata は削除と自動バックアップの対象とし、作品 ZIP から除く（問 45 の 10）。削除の保証は message_id の対応づけが前提（R-15、P3）。
 - 根拠：S-M9、S-M12。
 
@@ -483,7 +483,7 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 - **通信の観測の限界**（X19、X20、R-8）：hook の盲点。packaged の OS 側の捕捉（D12）で補うが、15 分間隔の telemetry、gateway、ee の bridge、`child_process` の全 call site は未確認。
 - **key ありの token 数の POST**（X13、R-9）：実測なし。止める条件を要件にしただけ。ダミー key の対照は MP-1、実 key は U-18。
 - **tool 結果の本文が、題名と同 turn の step 間の observer に入る**（X1、X4、P5(c)、R-13）：暫定で開示して許容。絞る手当てを確かめたら要件に昇格する。
-- **vector の削除の保証**（X7、R-15）：message_id の食い違いの原因は未確定。P3 と R-15 で削除の保証を確かめる。
+- **vector の削除の保証**（X7、R-15）：履歴保存の順と、複数段の生成で統合した発言 ID の対応づけを検証する。
 - **発言削除と要約の書込みの競合**（X10、R-16）：削除済みの発言に由来する世代や付随するメタデータが、並行処理から書き戻されないことを [#1306](https://github.com/kazormia296/Grimodex/pull/1306) で確かめる。手入力の WM の保持は問 45 の 2 の決定に従う。
 - **背景仕事の取りこぼし**（X21、X22、R-17）：AbortSignal が届かない仕事は、quit で ambiguous の audit 行になりうる。件数は MP-11 で audit から数える。`T_quit` は暫定。
 - **4c-2 の停止の合図が届くまでの窓**（2026-11-27、Q5 のうち確定文書への追記を確認した部分）：workspace・project・AI policy・license の変化から cancel が main に届くまで、もう 1 回の送信か tool 呼出しが進みうる（AI policy の store の変更が DB に永続化されるまでの窓を含む。license の変化は画面の watcher だけが検知する）。Q5 のほかの時間差（DB が古い間の解除のずれ、本文を読む時点、途中の並び替えを再計算しないこと、年表の cache）は判断記録 `mastra-mp4-decisions.md` の Q5（2026-11-24 受容）にあり、この文書に足すかは旗 L を開ける前に改めて確認する。
