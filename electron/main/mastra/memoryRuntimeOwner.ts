@@ -25,7 +25,7 @@ export class MemoryRuntimeOwner {
 
   async withTurn<T>(
     assertTurnLive: () => void,
-    work: (backend: ScopedMemoryBackend) => Promise<T>,
+    work: (backend: ScopedMemoryBackend, assertScope: () => void) => Promise<T>,
     workspaceIsCurrent?: () => boolean,
   ): Promise<T> {
     const generation = this.generation;
@@ -57,7 +57,7 @@ export class MemoryRuntimeOwner {
       }
     });
     try {
-      const result = await work(scoped);
+      const result = await work(scoped, assertScope);
       assertScope();
       return result;
     } finally {

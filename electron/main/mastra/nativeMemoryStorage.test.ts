@@ -36,6 +36,61 @@ function mockedStorage() {
 }
 
 describe("NativeMemoryStorage", () => {
+  it("only degrades the bound history list and keeps writes and other refusals terminal", async () => {
+    const { backend } = mockedStorage();
+    const onUnavailable = vi.fn();
+    const storage = new NativeMemoryStorage(backend, "p1", undefined, {
+      threadId: "t1",
+      onUnavailable,
+    });
+    const read = {
+      threadId: "t1",
+      resourceId: "r1",
+      includeTotal: false,
+      orderBy: { field: "createdAt", direction: "DESC" },
+    } as const;
+    const nativePage = {
+      messages: [],
+      page: 0,
+      perPage: 10,
+      total: 1,
+      hasMore: false,
+    };
+    const bounded = { ...read, perPage: 10 };
+    const refused = new Error("CHAT_WRITE_REFUSED:scope-mismatch");
+    vi.mocked(backend.memoryMessageRead).mockRejectedValue(refused);
+    for (const change of [
+      { threadId: "other" },
+      { resourceId: undefined },
+      { includeTotal: true },
+      { filter: { metadata: { pinned: true } } },
+    ]) {
+      await expect(
+        storage.listMessages({ ...bounded, ...change }),
+      ).rejects.toBe(refused);
+      expect(backend.memoryMessageRead).toHaveBeenLastCalledWith(
+        expect.objectContaining({ operation: "list" }),
+      );
+    }
+    await expect(storage.listMessages(bounded)).rejects.toBe(refused);
+    vi.mocked(backend.memoryMessageWrite).mockRejectedValue(refused);
+    await expect(storage.saveMessages({ messages: [] })).rejects.toBe(refused);
+    expect(onUnavailable).not.toHaveBeenCalled();
+    vi.mocked(backend.memoryMessageRead).mockResolvedValue(
+      json({ ...nativePage, historyUnavailable: true }),
+    );
+    await expect(storage.listMessages(bounded)).resolves.toEqual(nativePage);
+    expect(backend.memoryMessageRead).toHaveBeenLastCalledWith({
+      operation: "turnHistory",
+      projectId: "p1",
+      threadId: "t1",
+      resourceId: "r1",
+      page: 0,
+      perPage: 10,
+    });
+    expect(onUnavailable).toHaveBeenCalledExactlyOnceWith();
+  });
+
   it("preserves tool arguments, results and metadata bytes when rebuilding the next SDK prompt", async () => {
     const { storage, backend } = mockedStorage();
     const message: MastraDBMessage = {

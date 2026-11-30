@@ -581,6 +581,13 @@ pub enum MessageReadCommand {
         date_range: Option<DateRange>,
         metadata: Option<Map<String, Value>>,
     },
+    TurnHistory {
+        project_id: String,
+        thread_id: String,
+        resource_id: String,
+        page: usize,
+        per_page: usize,
+    },
     ById {
         message_ids: Vec<String>,
     },
@@ -1286,9 +1293,73 @@ fn sort_messages(messages: &mut [Value], direction: SortDirection) {
     });
 }
 
+fn unreadable_history_rows(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<rusqlite::Error>() {
+        Some(
+            rusqlite::Error::InvalidColumnType(..) | rusqlite::Error::FromSqlConversionFailure(..),
+        ) => true,
+        Some(rusqlite::Error::SqliteFailure(failure, _)) => matches!(
+            failure.code,
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+        ),
+        _ => false,
+    }
+}
+
+// Order before loading bodies: an unreadable message outside the requested
+// window must neither displace recent history nor mark this turn as degraded.
+fn turn_history_page(
+    conn: &Connection,
+    thread_id: &str,
+    page: usize,
+    per_page: usize,
+) -> Result<Value> {
+    let (offset, count) = page_window(page, Some(per_page))?;
+    let mut query = conn.prepare("SELECT id,created_at FROM chat_messages WHERE session_id=?1")?;
+    let mut keys = query
+        .query_map(params![thread_id], |row| {
+            let created_at: String = row.get(1)?;
+            Ok((parsed_time(&created_at), row.get::<_, String>(0)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Match sort_messages' parsed instant and ID tie-break, newest first.
+    keys.sort_unstable_by(|left, right| right.cmp(left));
+    let mut output = pagination(page, Some(per_page), keys.len());
+    let mut messages = Vec::new();
+    for (_, id) in keys.into_iter().skip(offset).take(count) {
+        match message_value(conn, &id) {
+            Ok(Some(message)) => messages.push(message),
+            Ok(None) => {}
+            Err(error) if unreadable_history_rows(&error) => {
+                output["historyUnavailable"] = json!(true);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    output["messages"] = Value::Array(messages);
+    Ok(output)
+}
+
 pub fn message_read(db: &Database, request: MessageReadCommand) -> Result<Value> {
     db.with_read_transaction(|conn| {
         let (mut messages, page, limit, direction) = match request {
+            MessageReadCommand::TurnHistory { project_id, thread_id, resource_id, page, per_page } => {
+                require_id(&project_id)?;
+                if resource_project(conn, &resource_id)? != project_id
+                    || session_project(conn, &thread_id)?.as_deref() != Some(project_id.as_str())
+                {
+                    return refuse(MemoryRefusal::ScopeMismatch);
+                }
+                return match turn_history_page(conn, &thread_id, page, per_page) {
+                    Err(error) if unreadable_history_rows(&error) => {
+                        let mut output = pagination(page, Some(per_page), 0);
+                        output["messages"] = json!([]);
+                        output["historyUnavailable"] = json!(true);
+                        Ok(output)
+                    }
+                    result => result,
+                };
+            }
             MessageReadCommand::List {
                 thread_id,
                 resource_id,
@@ -2592,6 +2663,64 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             error.downcast_ref::<MemoryRefusal>(),
+            Some(MemoryRefusal::ScopeMismatch)
+        ));
+    }
+
+    #[test]
+    fn turn_history_preserves_healthy_rows_and_only_marks_failures_in_its_window() {
+        let db = db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO chat_messages(id,session_id,role,content,created_at) VALUES
+                 ('older','s1','user',x'ff','2025-12-31T19:00:00-05:00'),
+                 ('b','s1','user','b','2026-01-01T02:00:00+01:00'),
+                 ('c','s1','assistant','c','2026-01-01 01:00:00');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let read = |project: &str, thread: &str, resource: &str, page, per_page| {
+            message_read(
+                &db,
+                MessageReadCommand::TurnHistory {
+                    project_id: project.to_owned(),
+                    thread_id: thread.to_owned(),
+                    resource_id: resource.to_owned(),
+                    page,
+                    per_page,
+                },
+            )
+        };
+        let newest = read("p1", "s1", "r1", 0, 2).unwrap();
+        assert_eq!(newest["messages"][0]["id"], "c");
+        assert_eq!(newest["messages"][1]["id"], "b");
+        assert_eq!(newest["total"], 3);
+        assert_eq!(newest["hasMore"], true);
+        assert!(newest.get("historyUnavailable").is_none());
+        let all = read("p1", "s1", "r1", 0, 3).unwrap();
+        assert_eq!(all["messages"], newest["messages"]);
+        assert_eq!(all["historyUnavailable"], true);
+        let tail = read("p1", "s1", "r1", 1, 2).unwrap();
+        assert_eq!(tail["messages"], json!([]));
+        assert_eq!(tail["historyUnavailable"], true);
+        assert_eq!(tail["hasMore"], false);
+        for (thread, resource) in [
+            ("s1", "r2"),
+            ("missing", "r1"),
+            ("nir1-local-private", "r1"),
+        ] {
+            assert!(matches!(
+                read("p1", thread, resource, 0, 2)
+                    .unwrap_err()
+                    .downcast_ref(),
+                Some(MemoryRefusal::ScopeMismatch)
+            ));
+        }
+        // This pair belongs together, but not to the accepted turn's project.
+        assert!(read("p2", "s3", "r2", 0, 2).is_ok());
+        assert!(matches!(
+            read("p1", "s3", "r2", 0, 2).unwrap_err().downcast_ref(),
             Some(MemoryRefusal::ScopeMismatch)
         ));
     }

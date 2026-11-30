@@ -1617,6 +1617,7 @@ export function createMastraTurnOwner(
     const citations: MastraAgentTurnCitation[] = [];
     let finalThinkingBlocks: MastraAgentTurnThinkingBlock[] = [];
     let terminalSent = false;
+    let historyUnavailableReported = false;
     let preparedSendProgress: {
       sendIndex: number;
       usage: ReturnType<typeof progressUsage>;
@@ -2224,7 +2225,7 @@ export function createMastraTurnOwner(
             assertReadLive(turn);
             turn.assertCurrentMemoryRun?.();
           },
-          async (scopedBackend) => {
+          async (scopedBackend, assertScope) => {
             const settings = await getAuthorMemorySettings(
               backend,
               workspacePath,
@@ -2246,6 +2247,12 @@ export function createMastraTurnOwner(
               ...runtimeInput,
               memory: {
                 backend: scopedBackend,
+                onHistoryUnavailable: () => {
+                  assertScope();
+                  if (historyUnavailableReported) return;
+                  historyUnavailableReported = true;
+                  progress.send({ kind: "memory-degraded", source: "history" });
+                },
                 projectId: turn.projectId,
                 chatSessionId: turn.chatSessionId,
                 authorWorkingMemoryEnabled: settings.workingMemory,

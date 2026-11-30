@@ -134,6 +134,7 @@ export interface MastraAgentTurnInput {
       readonly observer: MastraSummaryRoleInput;
       readonly reflector: MastraSummaryRoleInput;
     };
+    readonly onHistoryUnavailable?: () => void;
   };
   /** renderer が解決した route（`AgentRoute` と同形）。 */
   readonly route: AgentRoute;
@@ -262,6 +263,12 @@ async function createAgent(
       backend,
       projectId,
       assertMessagesCanBeSaved,
+      memoryInput.onHistoryUnavailable
+        ? {
+            threadId: chatSessionId,
+            onUnavailable: memoryInput.onHistoryUnavailable,
+          }
+        : undefined,
     );
     const resource = await storage.getProjectResource();
     const thread =

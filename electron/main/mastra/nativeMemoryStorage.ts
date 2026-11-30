@@ -137,6 +137,10 @@ export class NativeMemoryStorage extends MemoryStorage {
     private readonly backend: NapiMemoryBackendLike,
     private readonly projectId: string,
     private readonly assertMessagesCanBeSaved?: () => void,
+    private readonly turnHistory?: {
+      readonly threadId: string;
+      readonly onUnavailable: () => void;
+    },
   ) {
     super();
   }
@@ -221,6 +225,33 @@ export class NativeMemoryStorage extends MemoryStorage {
 
   async listMessages(args: Parameters<MemoryStorage["listMessages"]>[0]) {
     const { threadId, resourceId, page, perPage, orderBy, filter } = args;
+    type Page = Awaited<ReturnType<MemoryStorage["listMessages"]>>;
+    if (
+      this.turnHistory &&
+      threadId === this.turnHistory.threadId &&
+      resourceId !== undefined &&
+      filter === undefined &&
+      args.include === undefined &&
+      args.includeTotal === false &&
+      orderBy?.direction === "DESC" &&
+      typeof perPage === "number"
+    ) {
+      const { historyUnavailable, ...result } = decode<
+        Page & { historyUnavailable?: true }
+      >(
+        await this.backend.memoryMessageRead({
+          operation: "turnHistory",
+          projectId: this.projectId,
+          threadId,
+          resourceId,
+          page: page ?? 0,
+          perPage,
+        }),
+        "messages",
+      );
+      if (historyUnavailable === true) this.turnHistory.onUnavailable();
+      return result;
+    }
     return decode<Awaited<ReturnType<MemoryStorage["listMessages"]>>>(
       await this.backend.memoryMessageRead({
         operation: "list",

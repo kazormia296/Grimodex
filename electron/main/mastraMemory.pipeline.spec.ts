@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
+import { DatabaseSync } from "node:sqlite";
 import os from "node:os";
 import path from "node:path";
 
@@ -147,7 +148,14 @@ async function openSampleWorkspace() {
     expectedWorkspacePath: seeded.path as string,
     projectId: seeded.projectId as string,
   };
-  return { backend, projectId: scope.projectId, scope, route, gate };
+  return {
+    backend,
+    projectId: scope.projectId,
+    workspacePath: scope.expectedWorkspacePath,
+    scope,
+    route,
+    gate,
+  };
 }
 
 describe("Mastra memory adapters against the real Native addon", () => {
@@ -599,6 +607,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
       messages: MastraAgentTurnInput["messages"],
       reply: string,
       signal = new AbortController().signal,
+      onHistoryUnavailable?: () => void,
     ) {
       // A fresh runtime for each call makes SQLite the only source of earlier turns.
       const input: MastraAgentTurnInput = {
@@ -639,7 +648,12 @@ describe("Mastra memory adapters against the real Native addon", () => {
         (backend) =>
           createMastraAgentRuntime().runTurn({
             ...input,
-            memory: { backend, projectId, chatSessionId },
+            memory: {
+              backend,
+              projectId,
+              chatSessionId,
+              onHistoryUnavailable,
+            },
           }),
       );
     }
@@ -729,6 +743,105 @@ describe("Mastra memory adapters against the real Native addon", () => {
         })
       ).messages,
     ).toEqual(messages);
+
+    // SQLite can store a BLOB in this legacy column. The scoped message read
+    // rejects when it encounters the row while loading history as text.
+    const fixtureDb = new DatabaseSync(
+      path.join(ws.workspacePath, "grimodex.db"),
+    );
+    const onHistoryUnavailable = vi.fn();
+    try {
+      fixtureDb
+        .prepare(
+          "UPDATE chat_messages SET created_at=CAST(created_at AS BLOB) WHERE id=?",
+        )
+        .run(messages[0]!.id);
+      await run(
+        ws.projectId,
+        "journey",
+        [user("renderer history"), user("current")],
+        "saved",
+        undefined,
+        onHistoryUnavailable,
+      );
+      expect(requests.at(-1)).toEqual([system, user("current")]);
+      expect(onHistoryUnavailable).toHaveBeenCalledExactlyOnceWith();
+      await expect(
+        run(
+          ws.projectId,
+          "other-project-thread",
+          [user("must not send")],
+          "unreachable",
+          undefined,
+          onHistoryUnavailable,
+        ),
+      ).rejects.toThrow("MASTRA_AGENT_MEMORY_THREAD_UNAVAILABLE");
+      expect(requests).toHaveLength(5);
+      expect(onHistoryUnavailable).toHaveBeenCalledTimes(1);
+      fixtureDb
+        .prepare(
+          "UPDATE chat_messages SET created_at=CAST(created_at AS TEXT) WHERE id=?",
+        )
+        .run(messages[0]!.id);
+      const after = await first.storage.listMessages({
+        threadId: "journey",
+        resourceId: first.resourceId,
+        perPage: false,
+      });
+      expect(after.messages.map((row) => row.content.content)).toEqual([
+        "first",
+        "one",
+        "second",
+        "two",
+        "current",
+        "saved",
+      ]);
+
+      // The SDK's recent-message window holds ten messages. An older broken
+      // body is never loaded and cannot suppress the intact recent history.
+      const recent = Array.from({ length: 10 }, (_, i) => ({
+        id: `peer-recent-${i}`,
+        threadId: "peer",
+        role: i % 2 === 0 ? ("user" as const) : ("assistant" as const),
+        createdAt: new Date(Date.UTC(2021, 0, 1, 0, 0, i)),
+        content: {
+          format: 2 as const,
+          parts: [{ type: "text" as const, text: `recent ${i}` }],
+        },
+      }));
+      fixtureDb
+        .prepare("UPDATE chat_messages SET created_at=? WHERE session_id=?")
+        .run("2020-01-01T00:00:00.000Z", "peer");
+      const older = await first.storage.listMessages({
+        threadId: "peer",
+        resourceId: first.resourceId,
+      });
+      await first.storage.saveMessages({ messages: recent });
+      fixtureDb
+        .prepare(
+          "UPDATE chat_messages SET content=CAST(content AS BLOB) WHERE id=?",
+        )
+        .run(older.messages[0]!.id);
+      await run(
+        ws.projectId,
+        "peer",
+        [user("next")],
+        "done",
+        undefined,
+        onHistoryUnavailable,
+      );
+      expect(requests.at(-1)).toEqual([
+        system,
+        ...recent.map((row) => ({
+          role: row.role,
+          content: row.content.parts[0]!.text,
+        })),
+        user("next"),
+      ]);
+      expect(onHistoryUnavailable).toHaveBeenCalledTimes(1);
+    } finally {
+      fixtureDb.close();
+    }
   });
 
   it("initializes one Native observation generation through independent SDK owners", async () => {

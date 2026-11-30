@@ -3754,6 +3754,38 @@ describe("workspace lifecycle with the optional M participant", () => {
     expect(h.sends).toHaveLength(0);
   });
 
+  it("sends a body-free history failure once to this turn's window and rejects late reports", async () => {
+    const memory = memoryRun();
+    let report: (() => void) | undefined;
+    const h = harness({
+      ...memory,
+      runTurn: async (input) => {
+        report = input.memory!.onHistoryUnavailable!;
+        report();
+        report();
+        await driveOwnerLoop(input);
+      },
+    });
+    const context = h.newContext().context;
+    await h.owner.start(context, startRequest(TURN_A));
+    expect(() => report!()).toThrow("ADAPTER_CLOSED");
+    const events = progressDeliveries.filter(
+      ([, , raw]) =>
+        (raw as { event: { kind: string } }).event.kind === "memory-degraded",
+    );
+    expect(events).toEqual([
+      [
+        context.sender.id,
+        "mastra:agent-turn-progress",
+        {
+          turnId: TURN_A,
+          sequence: 1,
+          event: { kind: "memory-degraded", source: "history" },
+        },
+      ],
+    ]);
+  });
+
   it("uses only the recorder's Run for this turn and rejects a scope that outlives it", async () => {
     const memoryStepPersist = vi.fn();
     const memoryOwner = new MemoryRuntimeOwner({
