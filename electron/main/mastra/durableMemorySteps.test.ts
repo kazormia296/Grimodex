@@ -167,23 +167,29 @@ it.each(["result", "error"] as const)(
   },
 );
 
-it("rejects duplicate call IDs in a durable response before any tool executes", async () => {
-  const { run, memoryStepPersist, memoryMessageWrite, execute } =
-    durableTurnFixture();
-  const send = vi.fn(async () => ({
-    stopReason: "tool_use",
-    blocks: [
-      toolCall("distinct", "first"),
-      toolCall("repeated", "second"),
-      toolCall("repeated", "third"),
-    ],
-  }));
-  await expect(run(send)).rejects.toThrow("MASTRA_MEMORY_STEP_MISMATCH");
-  expect(send).toHaveBeenCalledTimes(1);
-  expect(execute).not.toHaveBeenCalled();
-  expect(memoryStepPersist).not.toHaveBeenCalled();
-  expect(memoryMessageWrite).not.toHaveBeenCalled();
-});
+it.each([
+  { condition: "a duplicate ID", second: "repeated", third: "repeated" },
+  { condition: "an empty ID", second: "", third: "last" },
+])(
+  "rejects $condition in a durable response before any tool executes",
+  async ({ second, third }) => {
+    const { run, memoryStepPersist, memoryMessageWrite, execute } =
+      durableTurnFixture();
+    const send = vi.fn(async () => ({
+      stopReason: "tool_use",
+      blocks: [
+        toolCall("distinct", "first"),
+        toolCall(second, "second"),
+        toolCall(third, "third"),
+      ],
+    }));
+    await expect(run(send)).rejects.toThrow("MASTRA_MEMORY_STEP_MISMATCH");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(execute).not.toHaveBeenCalled();
+    expect(memoryStepPersist).not.toHaveBeenCalled();
+    expect(memoryMessageWrite).not.toHaveBeenCalled();
+  },
+);
 
 it("admits reuse of a call ID in a later provider response", async () => {
   const {
