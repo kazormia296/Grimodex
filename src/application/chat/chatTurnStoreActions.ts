@@ -994,6 +994,7 @@ function createChatTurnStoreActions(
             });
           });
           let agentLoopResult!: Awaited<ReturnType<typeof runAgentLoop>>;
+          let outputTruncatedForContinuation: boolean | undefined;
           try {
             const mastraResult = mastraTurnAttempt
               ? await mastraTurnAttempt.run({
@@ -1056,6 +1057,8 @@ function createChatTurnStoreActions(
             if (mastraResult?.kind === "cancelled") return;
             if (mastraResult?.kind === "completed") {
               agentLoopResult = mastraResult.result;
+              outputTruncatedForContinuation =
+                mastraResult.outputTruncatedForContinuation;
             } else {
               agentLoopResult = await runAgentLoop({
                 messages: agentMsgs,
@@ -1216,7 +1219,11 @@ function createChatTurnStoreActions(
           }
 
           const reason = agentContinuationReason(
-            agentLoopResult,
+            {
+              outputTruncated:
+                outputTruncatedForContinuation ?? outputTruncated,
+              stoppedReason: agentLoopResult.stoppedReason,
+            },
             agentModeForThisSend && !stoppedAgentTurnCanFinalize,
           );
           if (reason) {

@@ -1,9 +1,10 @@
 import type { AgentLoopResult } from "@/features/chat/agent/agentLoop";
-import type {
-  AgentMessagePayload,
-  AgentToolDefinition,
-  SettingProposal,
-  ToolCallRecord,
+import {
+  isTruncatedStopReason,
+  type AgentMessagePayload,
+  type AgentToolDefinition,
+  type SettingProposal,
+  type ToolCallRecord,
 } from "@/features/chat/agent/agentTypes";
 import type { M4ReadToolName } from "@/../electron/shared/agentReadToolDefinitions";
 import type { MastraUiToolName } from "@/../electron/shared/mastraUiToolDefinitions";
@@ -164,7 +165,11 @@ export interface MastraTurnAttempt {
 }
 
 export type MastraTurnResult =
-  | { kind: "completed"; result: AgentLoopResult }
+  | {
+      kind: "completed";
+      result: AgentLoopResult;
+      outputTruncatedForContinuation: boolean;
+    }
   | { kind: "fallback" }
   | { kind: "cancelled" };
 
@@ -276,7 +281,9 @@ function toAgentLoopResult(
       (typeof response.outputTokens === "number"
         ? response.outputTokens
         : null),
-    outputTruncated: response.stopReason === "max_tokens",
+    outputTruncated:
+      typeof response.stopReason === "string" &&
+      isTruncatedStopReason(response.stopReason),
     stoppedReason: loopResult?.stoppedReason ?? "completed",
   };
 }
@@ -598,7 +605,13 @@ export function createMastraTurnAttempt(
             ),
           }));
         }
-        return { kind: "completed", result };
+        return {
+          kind: "completed",
+          result,
+          // Preserve the existing eligibility for the Continue action.
+          outputTruncatedForContinuation:
+            outcome.response.stopReason === "max_tokens",
+        };
       } catch (error) {
         if (!startInvoked) {
           admitted = false;
