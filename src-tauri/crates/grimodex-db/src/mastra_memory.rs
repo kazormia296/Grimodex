@@ -1535,6 +1535,7 @@ pub enum ObservationalMemoryWriteCommand {
     Save {
         record: Value,
     },
+    Reflect(ReflectionGeneration),
     Update {
         id: String,
         fields: Map<String, Value>,
@@ -1543,6 +1544,19 @@ pub enum ObservationalMemoryWriteCommand {
         thread_id: Option<String>,
         resource_id: String,
     },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReflectionGeneration {
+    id: String,
+    thread_id: Option<String>,
+    resource_id: String,
+    snapshot_observations: String,
+    snapshot_token_count: i64,
+    reflection: String,
+    token_count: i64,
+    new_record_id: Option<String>,
 }
 
 pub fn resource_read(db: &Database, request: ResourceReadCommand) -> Result<Value> {
@@ -1728,15 +1742,21 @@ fn recent_om_records(
     owner: Option<&str>,
     resource_id: &str,
     limit: i64,
+    include_history: bool,
 ) -> Result<Vec<Value>> {
     let predicate = if scope == "thread" {
         "scope='thread' AND thread_id=?1 AND resource_id=?2"
     } else {
         "scope='resource' AND project_id=?1 AND resource_id=?2"
     };
+    let live = if include_history {
+        ""
+    } else {
+        " AND superseded_by IS NULL"
+    };
     let sql = format!(
-        "SELECT {} FROM mastra_observational_memory WHERE {predicate}
-         ORDER BY updated_at DESC,id DESC LIMIT ?3",
+        "SELECT {} FROM mastra_observational_memory WHERE {predicate}{live}
+         ORDER BY generation_count DESC,updated_at DESC,id DESC LIMIT ?3",
         om_json_select(),
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -1767,7 +1787,7 @@ pub fn observational_memory_read(
         let owner = thread.as_deref().or(project.as_deref());
         let limit =
             i64::try_from(limit).map_err(|_| anyhow::Error::new(MemoryRefusal::InvalidRequest))?;
-        let records = recent_om_records(conn, &scope, owner, &resource_id, limit)?;
+        let records = recent_om_records(conn, &scope, owner, &resource_id, limit, history)?;
         if history {
             Ok(Value::Array(records))
         } else {
@@ -1799,7 +1819,9 @@ fn initialize_observational_memory(db: &Database, record: Value) -> Result<Value
             return refuse(MemoryRefusal::ScopeMismatch);
         }
         let owner = thread.as_deref().or(project.as_deref());
-        if let Some(record) = recent_om_records(conn, &scope, owner, &input.resource_id, 1)?.pop() {
+        if let Some(record) =
+            recent_om_records(conn, &scope, owner, &input.resource_id, 1, false)?.pop()
+        {
             return Ok(record);
         }
         let sql = format!(
@@ -1851,11 +1873,108 @@ fn om_json_select() -> String {
     format!("json_object({props})")
 }
 
+fn reflect_observations(db: &Database, input: ReflectionGeneration) -> Result<Value> {
+    require_id(&input.id)?;
+    require_id(&input.resource_id)?;
+    let next_id = input
+        .new_record_id
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    require_id(&next_id)?;
+    if next_id == input.id || input.snapshot_token_count < 0 || input.token_count < 0 {
+        return refuse(MemoryRefusal::InvalidRequest);
+    }
+    with_immediate_transaction(db, |conn| {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mastra_observational_memory
+             WHERE id=?1 AND thread_id IS ?2 AND resource_id=?3)",
+            params![input.id, input.thread_id, input.resource_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(Value::Null);
+        }
+        let (scope, thread, project) =
+            observational_scope(conn, input.thread_id.as_deref(), &input.resource_id)?;
+        let owner = thread.as_deref().or(project.as_deref());
+        let Some(head) =
+            recent_om_records(conn, &scope, owner, &input.resource_id, 1, false)?.pop()
+        else {
+            return Ok(Value::Null);
+        };
+        if head["id"] != input.id {
+            return Ok(head);
+        }
+        let stored = head["activeObservations"]
+            .as_str()
+            .ok_or(MemoryRefusal::InvalidRequest)?;
+        let Some(tail) = stored.strip_prefix(&input.snapshot_observations) else {
+            return Ok(head);
+        };
+        // ECMAScript trimStart includes the BOM and excludes NEL.
+        let tail = tail
+            .trim_start_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()));
+        let (observations, tokens) = if tail.is_empty() {
+            (input.reflection, input.token_count)
+        } else {
+            let stored_tokens = head["observationTokenCount"]
+                .as_i64()
+                .ok_or(MemoryRefusal::InvalidRequest)?;
+            let extra_tokens = stored_tokens
+                .saturating_sub(input.snapshot_token_count)
+                .max(0);
+            let tokens = input
+                .token_count
+                .checked_add(extra_tokens)
+                .ok_or(MemoryRefusal::InvalidRequest)?;
+            let observations = if input.reflection.is_empty() {
+                tail.to_owned()
+            } else {
+                format!("{}\n\n{tail}", input.reflection)
+            };
+            (observations, tokens)
+        };
+        let generation = head["generationCount"]
+            .as_i64()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(MemoryRefusal::InvalidRequest)?;
+        let now = now_iso();
+        // Only the committed cursor, observation buffers and durable settings carry over.
+        // Reflection buffers and in-progress flags start clear on the new generation.
+        let sql = format!(
+            "INSERT INTO mastra_observational_memory
+             (id,scope,thread_id,project_id,resource_id,created_at,updated_at,last_observed_at,
+              origin_type,generation_count,active_observations,observation_token_count,
+              buffered_observation_chunks_json,config_json,metadata_json,total_tokens_observed,
+              pending_message_tokens,is_buffering_observation,last_buffered_at_tokens,
+              last_buffered_at_time,observed_timezone)
+             SELECT ?2,scope,thread_id,project_id,resource_id,?3,?3,last_observed_at,
+                    'reflection',?4,?5,?6,
+                    buffered_observation_chunks_json,config_json,coalesce(metadata_json,'{{}}'),total_tokens_observed,
+                    pending_message_tokens,is_buffering_observation,last_buffered_at_tokens,
+                    last_buffered_at_time,observed_timezone
+             FROM mastra_observational_memory WHERE id=?1
+             RETURNING {}", om_json_select()
+        );
+        let raw: String = conn.query_row(
+            &sql,
+            params![input.id, next_id, now, generation, observations, tokens],
+            |row| row.get(0),
+        )?;
+        conn.execute(
+            "UPDATE mastra_observational_memory SET superseded_by=?2, updated_at=?3,
+             buffered_observation_chunks_json=NULL, is_reflecting=0 WHERE id=?1",
+            params![input.id, next_id, now],
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    })
+}
+
 pub fn observational_memory_write(
     db: &Database,
     request: ObservationalMemoryWriteCommand,
 ) -> Result<Value> {
     match request {
+        ObservationalMemoryWriteCommand::Reflect(input) => reflect_observations(db, input),
         ObservationalMemoryWriteCommand::Save { record } => {
             if !record.is_object() {
                 return refuse(MemoryRefusal::InvalidRequest);
@@ -1884,18 +2003,32 @@ pub fn observational_memory_write(
                 let (scope, thread, project) = observational_scope(conn, thread_id, resource_id)?;
                 let existing = conn
                     .query_row(
-                        "SELECT scope,thread_id,project_id,resource_id FROM mastra_observational_memory WHERE id=?1",
+                        "SELECT scope,thread_id,project_id,resource_id,superseded_by IS NOT NULL
+                         FROM mastra_observational_memory WHERE id=?1",
                         params![id],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, String>(3)?)),
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, Option<String>>(1)?,
+                                row.get::<_, Option<String>>(2)?,
+                                row.get::<_, String>(3)?,
+                                row.get::<_, bool>(4)?,
+                            ))
+                        },
                     )
                     .optional()?;
-                if let Some((old_scope, old_thread, old_project, old_resource)) = existing {
+                if let Some((old_scope, old_thread, old_project, old_resource, superseded)) =
+                    existing
+                {
                     if old_scope != scope
                         || old_thread != thread
                         || old_project != project
                         || old_resource != resource_id
                     {
                         return refuse(MemoryRefusal::ScopeMismatch);
+                    }
+                    if superseded {
+                        return refuse(MemoryRefusal::InvalidRequest);
                     }
                 }
                 let insert_cols = OM_COLUMNS
@@ -1974,7 +2107,11 @@ pub fn observational_memory_write(
         ObservationalMemoryWriteCommand::Update { id, fields } => {
             require_id(&id)?;
             with_immediate_transaction(db, |conn| {
-                let raw: String = conn
+                // The SDK releases this flag on the original ID in its finally block.
+                // A late release must not clear a new, independently running reflector.
+                let releasing_reflector = fields.len() == 1
+                    && fields.get("isReflecting").and_then(Value::as_bool) == Some(false);
+                let raw: Option<String> = conn
                     .query_row(
                         &format!(
                             "SELECT {} FROM mastra_observational_memory WHERE id=?1",
@@ -1983,9 +2120,21 @@ pub fn observational_memory_write(
                         params![id],
                         |row| row.get(0),
                     )
-                    .optional()?
-                    .ok_or_else(|| anyhow::Error::new(MemoryRefusal::NotFound))?;
+                    .optional()?;
+                let Some(raw) = raw else {
+                    return if releasing_reflector {
+                        Ok(Value::Null)
+                    } else {
+                        refuse(MemoryRefusal::NotFound)
+                    };
+                };
                 let current: Value = serde_json::from_str(&raw)?;
+                if !current["supersededBy"].is_null() {
+                    if releasing_reflector {
+                        return Ok(current);
+                    }
+                    return refuse(MemoryRefusal::InvalidRequest);
+                }
                 observational_scope(
                     conn,
                     current.get("threadId").and_then(Value::as_str),

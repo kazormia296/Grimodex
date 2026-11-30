@@ -980,6 +980,172 @@ describe("Mastra memory adapters against the real Native addon", () => {
     ).rejects.toThrow(/invalid-request/);
   });
 
+  it("commits a synchronous SDK reflection once and preserves observations appended during its model call", async () => {
+    const ws = await openSampleWorkspace();
+    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const { Memory } = await import("@mastra/memory");
+    const { MastraCompositeStore } = await import("@mastra/core/storage");
+    const { createMastraMemoryConfiguration } =
+      await import("./mastra/memoryConfiguration.js");
+    const { MockLanguageModelV3, convertArrayToReadableStream } =
+      await import("ai/test");
+    const resourceId = "reflect-resource";
+    const threadId = "reflect-thread";
+    const now = new Date("2026-01-01T00:00:00Z");
+    await storage.saveResource({
+      resource: { id: resourceId, createdAt: now, updatedAt: now },
+    });
+    await storage.saveThread({
+      thread: {
+        id: threadId,
+        resourceId,
+        title: "Notes",
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    const source = await storage.initializeObservationalMemory({
+      scope: "thread",
+      threadId,
+      resourceId,
+      config: {},
+    });
+    const snapshot = {
+      ...source,
+      activeObservations: "The telescope is in the tower.",
+      observationTokenCount: 16,
+    };
+    await storage.insertObservationalMemoryRecord(snapshot);
+    const chunk = {
+      id: "chunk",
+      cycleId: "cycle",
+      observations: "A note awaits activation.",
+      tokenCount: 5,
+      messageIds: ["m"],
+      messageTokens: 9,
+      lastObservedAt: now,
+      createdAt: now,
+    };
+    const tail = "The tower door is locked.";
+    const summary = "The telescope is upstairs.";
+    const model = new MockLanguageModelV3({
+      doStream: async () => {
+        await storage.insertObservationalMemoryRecord({
+          ...snapshot,
+          isReflecting: true,
+          activeObservations: snapshot.activeObservations + "\n" + tail,
+          observationTokenCount: 23,
+          totalTokensObserved: 71,
+          pendingMessageTokens: 19,
+          lastObservedAt: now,
+          lastBufferedAtTokens: 11,
+          lastBufferedAtTime: now,
+          bufferedObservationChunks: [chunk],
+          isBufferingObservation: true,
+          bufferedReflection: "Superseded preparation",
+          isBufferingReflection: true,
+        });
+        return {
+          stream: convertArrayToReadableStream([
+            { type: "text-start", id: "reply" },
+            {
+              type: "text-delta",
+              id: "reply",
+              delta: "<observations>\n" + summary + "\n</observations>",
+            },
+            { type: "text-end", id: "reply" },
+            {
+              type: "finish",
+              finishReason: { unified: "stop", raw: "end_turn" },
+              usage: {
+                inputTokens: {
+                  total: 20,
+                  noCache: 20,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                },
+                outputTokens: { total: 7, text: 7, reasoning: 0 },
+              },
+            },
+          ]),
+        };
+      },
+    });
+    const config = createMastraMemoryConfiguration({
+      enabled: true,
+      language: "en",
+      primaryModel: model,
+      storage: new MastraCompositeStore({
+        id: "test",
+        domains: { memory: storage },
+      }),
+      vector: false,
+      backend: ws.backend,
+    })!;
+    config.options = { ...config.options, semanticRecall: false };
+    const om = await new Memory(config).omEngine;
+    if (!om) throw new Error("Expected observational memory");
+    const result = await om.reflect(threadId, resourceId);
+    expect(model.doStreamCalls).toHaveLength(1);
+    expect(result.reflected).toBe(true);
+    expect(result.record).toMatchObject({
+      originType: "reflection",
+      generationCount: 1,
+      activeObservations: summary + "\n\n" + tail,
+      observationTokenCount:
+        om.getTokenCounter().countObservations(summary) + 7,
+      bufferedObservationChunks: [chunk],
+      lastObservedAt: now,
+      pendingMessageTokens: 19,
+      totalTokensObserved: 71,
+      isReflecting: false,
+      isBufferingObservation: true,
+      isBufferingReflection: false,
+      bufferedReflection: null,
+      lastBufferedAtTime: now,
+      lastBufferedAtTokens: 11,
+    });
+    const reflectAgain = (currentRecord: typeof source, newRecordId: string) =>
+      storage.createReflectionGeneration({
+        currentRecord,
+        reflection: "Late result",
+        tokenCount: 2,
+        newRecordId,
+      });
+    expect(await reflectAgain(snapshot, result.record.id)).toEqual(
+      result.record,
+    );
+    expect(await reflectAgain(snapshot, "losing-reflector")).toEqual(
+      result.record,
+    );
+    expect(await om.getRecord(threadId, resourceId)).toEqual(result.record);
+    expect(
+      await storage.getObservationalMemoryHistory(threadId, resourceId),
+    ).toMatchObject([
+      { id: result.record.id },
+      {
+        id: snapshot.id,
+        supersededBy: result.record.id,
+        bufferedObservationChunks: null,
+        activeObservations: snapshot.activeObservations + "\n" + tail,
+      },
+    ]);
+    // A collision cannot retire the live head, and a rewritten snapshot cannot replace it.
+    await expect(reflectAgain(result.record, snapshot.id)).rejects.toThrow();
+    expect(
+      await reflectAgain(
+        { ...result.record, activeObservations: "different" },
+        "rewrite",
+      ),
+    ).toEqual(result.record);
+    expect(await om.getRecord(threadId, resourceId)).toEqual(result.record);
+    await om.clear(threadId, resourceId);
+    expect(await reflectAgain(result.record, "cleared")).toEqual(result.record);
+    expect(
+      await storage.getObservationalMemoryHistory(threadId, resourceId),
+    ).toEqual([]);
+  });
+
   it("round-trips resource dates and OM, and cascades vector chunks with message deletion", async () => {
     const ws = await openSampleWorkspace();
     const storage = new NativeMemoryStorage(

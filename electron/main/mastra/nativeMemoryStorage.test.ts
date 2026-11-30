@@ -466,7 +466,11 @@ describe("NativeMemoryStorage", () => {
     const record = { id: "om1", resourceId: "r1" };
     await storage.getObservationalMemory(null, "r1");
     await storage.getObservationalMemoryHistory(null, "r1", 10);
-    await storage.initializeObservationalMemory(record as never);
+    const initial = await storage.initializeObservationalMemory({
+      scope: "resource",
+      resourceId: "r1",
+      config: {},
+    });
     await storage.updateActiveObservations({
       id: "om1",
       activeObservations: "a",
@@ -488,9 +492,16 @@ describe("NativeMemoryStorage", () => {
       activeObservations: "b",
     } as never);
     await storage.createReflectionGeneration({
-      id: "om1",
-      generationCount: 2,
-    } as never);
+      currentRecord: {
+        ...initial,
+        ...record,
+        activeObservations: "a",
+        observationTokenCount: 3,
+      },
+      reflection: "r",
+      tokenCount: 1,
+      newRecordId: "next",
+    });
     await storage.updateBufferedReflection({
       id: "om1",
       bufferedReflection: "r",
@@ -514,6 +525,20 @@ describe("NativeMemoryStorage", () => {
     expect(calls).toHaveLength(19);
     expect(calls.filter(([name]) => name === "omRead")).toHaveLength(2);
     expect(calls.filter(([name]) => name === "omWrite")).toHaveLength(17);
+    expect(calls).toContainEqual([
+      "omWrite",
+      {
+        operation: "reflect",
+        id: "om1",
+        resourceId: "r1",
+        threadId: undefined,
+        snapshotObservations: "a",
+        snapshotTokenCount: 3,
+        reflection: "r",
+        tokenCount: 1,
+        newRecordId: "next",
+      },
+    ]);
     expect(
       calls.every(([name]) => name === "omRead" || name === "omWrite"),
     ).toBe(true);

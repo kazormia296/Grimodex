@@ -427,11 +427,24 @@ export class NativeMemoryStorage extends MemoryStorage {
     >;
   }
   async createReflectionGeneration(
-    ...args: Parameters<MemoryStorage["createReflectionGeneration"]>
+    input: Parameters<MemoryStorage["createReflectionGeneration"]>[0],
   ): ReturnType<MemoryStorage["createReflectionGeneration"]> {
-    return this.updateObservationalMemory(args) as ReturnType<
-      MemoryStorage["createReflectionGeneration"]
-    >;
+    const { currentRecord, reflection, tokenCount, newRecordId } = input;
+    const wire = await this.backend.memoryObservationalMemoryWrite({
+      operation: "reflect",
+      id: currentRecord.id,
+      threadId: currentRecord.threadId,
+      resourceId: currentRecord.resourceId,
+      snapshotObservations: currentRecord.activeObservations,
+      snapshotTokenCount: currentRecord.observationTokenCount,
+      reflection,
+      tokenCount,
+      newRecordId,
+    });
+    // The SDK returns the original snapshot when it was cleared during reflection.
+    return (
+      decode<typeof currentRecord | null>(wire, "observations") ?? currentRecord
+    );
   }
   async updateBufferedReflection(
     ...args: Parameters<MemoryStorage["updateBufferedReflection"]>
