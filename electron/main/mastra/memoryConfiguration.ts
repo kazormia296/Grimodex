@@ -4,12 +4,6 @@ import type { Memory } from "@mastra/memory";
 import type { NapiMemoryBackendLike } from "./napiMemoryBackend.js";
 import observationInstructionJa from "./observationInstructionJa.json" with { type: "json" };
 
-// Match the local ONNX models in grimodex-semantic/src/spec.rs.
-const nativeEmbeddingDimensions = new Map<string, number>([
-  ["ja", 256],
-  ["en", 384],
-]);
-
 export const MEMORY_RECENT_MESSAGES = 10;
 
 type MemoryOptions = NonNullable<
@@ -101,18 +95,18 @@ export function createMastraMemoryConfiguration(
 ): NonNullable<ConstructorParameters<typeof Memory>[0]> | null {
   if (!input.enabled) return null;
   const { language } = input;
-  const embeddingDimension = nativeEmbeddingDimensions.get(language);
+  // Match spec_for_language in grimodex-semantic for both model selection and index dimensions.
+  const embeddingLanguage = language.startsWith("en") ? "en" : "ja";
+  const embeddingDimension = embeddingLanguage === "en" ? 384 : 256;
   const embedder = {
     specificationVersion: "v2" as const,
     provider: "grimodex",
-    modelId: `grimodex-local-memory-${language}`,
+    modelId: `grimodex-local-memory-${embeddingLanguage}`,
     maxEmbeddingsPerCall: 64,
     supportsParallelCalls: false,
     async doEmbed({ values }: { values: string[] }) {
-      if (embeddingDimension === undefined)
-        throw new Error("MEMORY_EMBED_INVALID_LANGUAGE");
       const result = JSON.parse(
-        await input.backend.memoryEmbedTexts(language, values),
+        await input.backend.memoryEmbedTexts(embeddingLanguage, values),
       ) as { dimension?: unknown; vectors?: unknown } | null;
       if (
         result?.dimension !== embeddingDimension ||
