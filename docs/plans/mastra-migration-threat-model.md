@@ -125,6 +125,7 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 - データ：**message 本文（chunk）が vector の metadata `content` に入る**（実行。S-M9）。
 - 削除：`deleteVectors({filter:{message_id:{$in:[…]}}})` は呼ばれたが、対応する vector が無く検証できなかった（実行。S-M12）。
   **assistant の vector の message_id が storage の統合行の id と食い違い、hit が orphan になりうる**（実行。S-M9 追補。原因の確定は未了）。
+- 固定 SDK と実 Native の合成試験で、発言保存前の自動索引は対象行の照合で拒否された。保存後に SDK から索引を保存した場合は、発言行と vector の `message_id` が一致し、発言の削除で vector も消えた。 [計画書 MP-8](mastra-migration-plan.md#mp-8-ts-の-storagevector-adapter)
 - 決定：metadata に本文が入ることを許す（2026-11-18）。vector とその metadata は削除と自動バックアップの対象とし、作品 ZIP から除く（問 45 の 10）。削除の保証は message_id の対応づけが前提（R-15、P3）。
 - 根拠：S-M9、S-M12。
 

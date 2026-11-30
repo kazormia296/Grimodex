@@ -470,6 +470,7 @@
   - tool 本文を保存前に digest にする（`stripBodies`。`providerMetadata.mastra.modelOutput` も除く。S-M7）。
   - `idGenerator`（assistant の応答は引数が空。S-M3）。
   - **vector の `message_id` が storage の統合行の id と食い違う**問題（S-M9 追補）の対処。削除の保証（P3 の vector）の前提。
+    - **R-15 の合成試験**（固定 SDK 1.41.2、実 Native、端末内 embedder の試験用代替）：1 回の生成で SDK の自動索引の `message_id` と後から保存された発言行の ID は一致した。自動索引は発言保存より先に実行され、対象行の照合で `CHAT_WRITE_REFUSED:scope-mismatch` となり、vector は 0 行だった。発言保存の後に SDK から索引を保存すると ID が一致し、発言の削除で vector は 1 行から 0 行になった。S-M9 の ID の食い違いの原因と、自動索引の書込み順の対応は引き続き確認する。 [#1306](https://github.com/kazormia296/Grimodex/pull/1306)
   - `MemoryRuntimeOwner` の W1・W8（admission、inflight 計数、closure で `ADAPTER_CLOSED`）。
   - turn 内の書込みの束ね方（W3）を、#940 の予約行と整合させる。
   - 1 turn の N-API 往復の削減（S-M2：`getThreadById`×17、`getObservationalMemory`×11、`saveMessages`×5）。turn 内の read cache など。
@@ -788,7 +789,7 @@ X1〜X23 の「未確認」のセルは、R-8（通信）、R-13〜R-17、R-35�
 | R-12 | `server.fga` を使う構成では stub が合わない                                                                              | 事実         | S2                            | 使わない（第 11 節）    |
 | R-13 | tool 本文が題名と同 turn の observer に入る                                                                              | 未確認       | S-M7                          | MP-10                   |
 | R-14 | `agentManaged:false`、PDF の `observeAttachments:false`                                                                  | [実 SDK で WM 更新 tool の除外と、観測入力から PDF・画像本体の除外を確認](../../electron/main/mastra/memoryProcessors.test.ts)。添付の種類・任意のファイル名はテキストに残る | X5、P6 | MP-10 |
-| R-15 | vector の `message_id` の食い違い（削除の保証）                                                                          | 原因は未確定 | S-M9 追補、S-M12              | MP-8、P3              |
+| R-15 | vector の `message_id` の食い違いと自動索引の書込み順（削除の保証） | 旧 ID 不一致の原因は未確定。発言保存前の自動索引の拒否を合成試験で確認 | MP-8 の合成試験、S-M9 追補、S-M12 | MP-8、P3 |
 | R-16 | 発言削除時の OM の全世代消去と WM の保持                                                                                  | 問 45 の 2 で決定、実装候補 #1306 | P4、X10                  | MP-11、U-13             |
 | R-17 | 題名・embedder の計数、背景 reflector の abort、`settled()` の timeout、flag の stale 判定                               | 未確認       | S-M5、S-M6、脅威モデル第 4 節 | MP-11                   |
 | R-18 | tool schema の変形後の入力検証、tool_result の null・truncation                                                          | 未測定       | S6 #1〜#2                     | MP-4                    |
