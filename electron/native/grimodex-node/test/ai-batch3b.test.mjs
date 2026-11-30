@@ -428,6 +428,93 @@ test("abortChatStream は実行中の agent request を切断し、次の送信�
   }
 });
 
+test("shutdown keeps an admitted agent request alive and waits for it before returning Closed", async () => {
+  const received = Promise.withResolvers();
+  const { server, baseUrl } = await startMockServer((req, res) => {
+    req.resume();
+    req.once("end", () => received.resolve(res));
+  });
+  let send;
+  let shutdown;
+  try {
+    const { backend, root } = makeBackend();
+    const args = await auditedArgs(
+      backend,
+      root,
+      {
+        messages: [{ role: "user", content: "wait" }],
+        tools: [],
+        provider: "openai-compatible",
+        model: "agent-model",
+        resolvedToolProtocol: "native",
+      },
+      "napi_agent_shutdown",
+    );
+    send = backend.sendAgentMessage(
+      args,
+      settingsWithEndpoints(baseUrl, baseUrl),
+      "",
+    );
+    const response = await withTimeout(
+      Promise.race([
+        received.promise,
+        send.then(() =>
+          assert.fail("send completed before the server received it"),
+        ),
+      ]),
+      "loopback request arrival",
+    );
+
+    shutdown = backend.shutdownWorkspaceLifecycle().then((wire) => {
+      assert.ok(
+        response.writableEnded,
+        "Closed while the provider response was held",
+      );
+      return JSON.parse(wire);
+    });
+    // The audited workspace was Ready. Observe Native's shutdown transition
+    // while the admitted request still holds its workspace participant.
+    const observeShutdown = async () => {
+      while (!response.destroyed) {
+        const { status } = JSON.parse(
+          await backend.getWorkspaceLifecycleView(),
+        );
+        if (status === "transition") return;
+        assert.equal(status, "ready");
+      }
+      assert.fail("shutdown broke the admitted connection");
+    };
+    await withTimeout(
+      Promise.race([observeShutdown(), shutdown]),
+      "Native shutdown transition",
+    );
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(
+      JSON.stringify({
+        choices: [{ finish_reason: "stop", message: { content: "done" } }],
+        usage: { prompt_tokens: 1, completion_tokens: 1 },
+      }),
+    );
+    assert.equal(
+      JSON.parse(await withTimeout(send, "agent completion")).blocks[0].content,
+      "done",
+    );
+    const closed = await withTimeout(shutdown, "Native Closed receipt");
+    assert.equal(closed.status, "closed");
+    const cached = await withTimeout(
+      backend.shutdownWorkspaceLifecycle(),
+      "cached Closed",
+    );
+    assert.deepEqual(JSON.parse(cached), closed);
+  } finally {
+    await closeServer(server);
+    await withTimeout(
+      Promise.allSettled([send, shutdown]),
+      "shutdown fixture cleanup",
+    );
+  }
+});
+
 test("先行するabortChatStream は後続 agent request を送信しない", async () => {
   let requestCount = 0;
   const { server, baseUrl } = await startMockServer((_req, res) => {
