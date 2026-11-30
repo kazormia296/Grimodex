@@ -109,6 +109,18 @@ function nativeOrderBy(orderBy: StorageOrderBy) {
   }
 }
 
+const generationMarkerTypes = new Set([
+  "data-om-observation-start",
+  "data-om-observation-end",
+  "data-om-observation-failed",
+  "data-om-buffering-start",
+  "data-om-buffering-end",
+  "data-om-buffering-failed",
+  "data-om-activation",
+  "data-om-status",
+  "data-om-thread-update",
+]);
+
 const OM_FIELDS = new Set([
   "updatedAt",
   "lastObservedAt",
@@ -159,9 +171,59 @@ export class NativeMemoryStorage extends MemoryStorage {
   // Each M turn owns its adapter. Only IDs returned by a completed Native read or write
   // are durable sources. The SDK also observes live messages it has not saved yet.
   private readonly storedMessageThreads = new Map<string, string>();
+  private readonly observedMessageGenerations = new Map<string, string>();
+  private readonly markerGenerations = new Map<string, string>();
+  private readonly replySeedDigests = new Map<string, string>();
+  private readonly cursorGenerations = new Map<string, string>();
+
+  private observationMessageHints(
+    messageId: string,
+    threadId: string | undefined,
+    content: unknown,
+  ) {
+    const hints: Record<string, string> = Object.create(null);
+    if (isRecord(content) && Array.isArray(content.parts)) {
+      for (const part of content.parts as unknown[]) {
+        if (
+          !isRecord(part) ||
+          typeof part.type !== "string" ||
+          !generationMarkerTypes.has(part.type) ||
+          !isRecord(part.data)
+        )
+          continue;
+        const { cycleId, recordId } = part.data;
+        if (typeof cycleId !== "string") continue;
+        if (typeof recordId === "string")
+          this.markerGenerations.set(cycleId, recordId);
+        else if (part.type === "data-om-thread-update") {
+          const generation =
+            this.markerGenerations.get(cycleId) ??
+            (threadId === undefined
+              ? undefined
+              : this.cursorGenerations.get(threadId));
+          if (generation !== undefined) {
+            this.markerGenerations.set(cycleId, generation);
+            hints[cycleId] = generation;
+          }
+        }
+      }
+    }
+    const expectedSeedDigest = this.replySeedDigests.get(messageId);
+    return {
+      ...(expectedSeedDigest === undefined ? {} : { expectedSeedDigest }),
+      ...(Object.keys(hints).length ? { observationCycles: hints } : {}),
+    };
+  }
 
   private decodeMessages<T>(wire: string): T {
     return decode<T>(wire, "messages", (row) => {
+      if (
+        typeof row.id === "string" &&
+        typeof row.observationSeedDigest === "string"
+      ) {
+        this.replySeedDigests.set(row.id, row.observationSeedDigest);
+        delete row.observationSeedDigest;
+      }
       if (typeof row.id === "string" && typeof row.threadId === "string")
         this.storedMessageThreads.set(row.id, row.threadId);
     });
@@ -213,10 +275,22 @@ export class NativeMemoryStorage extends MemoryStorage {
 
   async updateThread(args: Parameters<MemoryStorage["updateThread"]>[0]) {
     const { id, title, metadata } = args;
+    const mastra = metadata?.mastra;
+    const om = isRecord(mastra) ? mastra.om : undefined;
+    const cursor = isRecord(om) ? om.lastObservedMessageCursor : undefined;
+    const expectedObservationId =
+      isRecord(cursor) && typeof cursor.id === "string"
+        ? this.observedMessageGenerations.get(cursor.id)
+        : undefined;
+    if (expectedObservationId !== undefined)
+      this.cursorGenerations.set(id, expectedObservationId);
     return decode<Awaited<ReturnType<MemoryStorage["updateThread"]>>>(
       await this.backend.memoryThreadWrite({
         operation: "update",
         id,
+        ...(expectedObservationId === undefined
+          ? {}
+          : { expectedObservationId }),
         ...(title === undefined ? {} : { title }),
         ...(metadata === undefined ? {} : { metadata }),
       }),
@@ -334,6 +408,14 @@ export class NativeMemoryStorage extends MemoryStorage {
             role: message.role,
             createdAt: isoDate(message.createdAt),
             content: message.content,
+            ...this.observationMessageHints(
+              message.id,
+              message.threadId,
+              message.content,
+            ),
+            ...(this.storedMessageThreads.has(message.id)
+              ? { previouslyStored: true }
+              : {}),
             ...(isInjected === undefined ? {} : { isInjected }),
           };
         }),
@@ -347,7 +429,15 @@ export class NativeMemoryStorage extends MemoryStorage {
     >(
       await this.backend.memoryMessageWrite({
         operation: "update",
-        messages: args.messages.map(({ id, content }) => ({ id, content })),
+        messages: args.messages.map(({ id, content }) => ({
+          id,
+          content,
+          ...this.observationMessageHints(
+            id,
+            this.storedMessageThreads.get(id),
+            content,
+          ),
+        })),
       }),
     );
   }
@@ -445,7 +535,7 @@ export class NativeMemoryStorage extends MemoryStorage {
       const threadId = this.storedMessageThreads.get(id);
       return threadId === undefined ? [] : [{ id, threadId }];
     });
-    return JSON.parse(
+    const result = JSON.parse(
       await this.backend.memoryObservationalMemoryWrite({
         operation: "observe",
         ...(storedSources.length ? { storedSources } : {}),
@@ -459,6 +549,11 @@ export class NativeMemoryStorage extends MemoryStorage {
         observedTimezone: input.observedTimezone,
       }),
     ) as Awaited<ReturnType<MemoryStorage["commitActiveObservations"]>>;
+    if (result.applied) {
+      for (const messageId of input.observedMessageIds ?? [])
+        this.observedMessageGenerations.set(messageId, input.id);
+    }
+    return result;
   }
   async updateBufferedObservations(
     ...args: Parameters<MemoryStorage["updateBufferedObservations"]>

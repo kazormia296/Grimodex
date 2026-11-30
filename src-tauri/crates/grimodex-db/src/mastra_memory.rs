@@ -3,6 +3,7 @@
 
 pub mod author;
 
+use std::collections::HashMap;
 use std::fmt;
 
 use anyhow::Result;
@@ -633,6 +634,8 @@ pub enum ThreadWriteCommand {
         id: String,
         title: Option<String>,
         metadata: Option<Value>,
+        #[serde(rename = "expectedObservationId")]
+        expected_observation_id: Option<String>,
     },
 }
 
@@ -727,6 +730,11 @@ pub struct MemoryMessageInput {
     pub content: Value,
     #[serde(default)]
     pub is_injected: bool,
+    #[serde(default)]
+    pub previously_stored: bool,
+    #[serde(default)]
+    pub observation_cycles: HashMap<String, String>,
+    pub expected_seed_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -734,6 +742,9 @@ pub struct MemoryMessageInput {
 pub struct MemoryMessagePatch {
     pub id: String,
     pub content: Option<Value>,
+    #[serde(default)]
+    pub observation_cycles: HashMap<String, String>,
+    pub expected_seed_digest: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -962,11 +973,17 @@ fn update_thread_row(
     id: String,
     title: Option<String>,
     metadata: Option<Value>,
+    expected_observation_id: Option<String>,
 ) -> Result<Value> {
     require_public_session(&id)?;
     let Some(existing) = thread_row(conn, &id)? else {
         return refuse(MemoryRefusal::NotFound);
     };
+    if let Some(record_id) = expected_observation_id {
+        if !observation_generation_exists(conn, &id, &record_id)? {
+            return Ok(existing);
+        }
+    }
     if let Some(title) = title {
         conn.execute(
             "UPDATE chat_sessions SET title = ?1, updated_at = ?2
@@ -1001,7 +1018,8 @@ pub fn thread_write(db: &Database, request: ThreadWriteCommand) -> Result<Value>
             id,
             title,
             metadata,
-        } => update_thread_row(conn, id, title, metadata),
+            expected_observation_id,
+        } => update_thread_row(conn, id, title, metadata, expected_observation_id),
     })
 }
 
@@ -1161,6 +1179,186 @@ fn message_value(conn: &Connection, message_id: &str) -> Result<Option<Value>> {
     }))
 }
 
+fn observation_generation_exists(
+    conn: &Connection,
+    thread_id: &str,
+    record_id: &str,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mastra_observational_memory om
+            JOIN mastra_resources r ON r.id=om.resource_id
+            JOIN chat_sessions s ON s.id=?1 AND s.project_id=r.project_id
+            WHERE om.id=?2 AND ((om.scope='thread' AND om.thread_id=s.id)
+                OR (om.scope='resource' AND om.project_id=s.project_id)))",
+        params![thread_id, record_id],
+        |row| row.get(0),
+    )?)
+}
+
+fn marker_generation<'a>(part: &'a Value, cycles: &'a HashMap<String, String>) -> Option<&'a str> {
+    if !is_observation_marker(part) {
+        return None;
+    }
+    part.pointer("/data/recordId").and_then(Value::as_str).or_else(|| {
+        if part["type"] != "data-om-thread-update" {
+            return None;
+        }
+        part.pointer("/data/cycleId").and_then(Value::as_str)
+            .and_then(|id| cycles.get(id).map(String::as_str))
+    })
+}
+
+fn remove_expired_observation_markers(
+    conn: &Connection,
+    thread_id: &str,
+    content: &mut Value,
+    cycles: &HashMap<String, String>,
+) -> Result<bool> {
+    let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
+        return Ok(false);
+    };
+    let mut generations = HashMap::new();
+    for id in parts
+        .iter()
+        .filter_map(|part| marker_generation(part, cycles))
+    {
+        if !generations.contains_key(id) {
+            generations.insert(
+                id.to_owned(),
+                observation_generation_exists(conn, thread_id, id)?,
+            );
+        }
+    }
+    if generations.values().all(|live| *live) {
+        return Ok(false);
+    }
+    parts.retain(|part| {
+        marker_generation(part, cycles).and_then(|id| generations.get(id)) != Some(&false)
+    });
+    Ok(true)
+}
+
+enum ObservationMessageWrite {
+    Write(Option<String>),
+    Keep(Option<Value>),
+}
+
+fn is_observation_marker(part: &Value) -> bool {
+    matches!(
+        part["type"].as_str(),
+        Some(
+            "data-om-observation-start"
+                | "data-om-observation-end"
+                | "data-om-observation-failed"
+                | "data-om-buffering-start"
+                | "data-om-buffering-end"
+                | "data-om-buffering-failed"
+                | "data-om-activation"
+                | "data-om-status"
+                | "data-om-thread-update"
+        )
+    )
+}
+
+// A seed identifies the SDK's reply body. Author metadata has its own typed
+// writer and is carried forward from the authoritative chat row when appending.
+fn ordinary_reply_body(content: &Value) -> Value {
+    let mut body = content.clone();
+    if let Some(object) = body.as_object_mut() {
+        object.remove("metadata");
+        if let Some(parts) = object.get_mut("parts").and_then(Value::as_array_mut) {
+            parts.retain(|part| !is_observation_marker(part));
+        }
+    }
+    body
+}
+
+fn prepare_observation_message(
+    conn: &Connection,
+    id: &str,
+    thread_id: &str,
+    role: &str,
+    content: &mut Value,
+    cycles: &HashMap<String, String>,
+    previously_stored: bool,
+    expected_seed_digest: Option<&str>,
+) -> Result<ObservationMessageWrite> {
+    let parts = content["parts"].as_array();
+    let has_marker = parts.is_some_and(|parts| parts.iter().any(is_observation_marker));
+    if !has_marker && expected_seed_digest.is_none() {
+        return Ok(ObservationMessageWrite::Write(None));
+    }
+    let start = parts.is_some_and(|parts| {
+        parts.iter().any(|part| {
+            part["type"] == "data-om-observation-start"
+                && part
+                    .pointer("/data/recordId")
+                    .and_then(Value::as_str)
+                    .is_some()
+        })
+    });
+    let expired = remove_expired_observation_markers(conn, thread_id, content, cycles)?;
+    if !expired && !start && expected_seed_digest.is_none() {
+        return Ok(ObservationMessageWrite::Write(None));
+    }
+    let existing = message_value(conn, id)?;
+    let ordinary = ordinary_reply_body(content);
+    let previous = existing
+        .as_ref()
+        .map(|row| ordinary_reply_body(&row["content"]));
+    let matches_seed = expected_seed_digest
+        .zip(previous.as_ref())
+        .is_some_and(|(expected, body)| digest_value(body) == expected);
+    let parts = ordinary["parts"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let empty = parts.is_empty() && text_content(&ordinary).is_empty();
+    // Step zero creates an empty assistant reply. The real model response is later
+    // appended to that same ID, even if the observation between those writes expired.
+    if expired && (previous.is_some() || previously_stored || empty) {
+        let extends_seed = matches_seed
+            && previous
+                .as_ref()
+                .and_then(|body| body["parts"].as_array())
+                .is_some_and(|old| parts.len() > old.len() && parts.starts_with(old));
+        if !extends_seed {
+            return Ok(ObservationMessageWrite::Keep(existing));
+        }
+        // The typed metadata writer updates chat_messages without rewriting the SDK
+        // parts. A delayed SDK snapshot cannot replace newer author metadata.
+        let metadata: Option<String> = conn.query_row(
+            "SELECT metadata FROM chat_messages WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        match metadata {
+            Some(metadata) => content["metadata"] = serde_json::from_str(&metadata)?,
+            None => {
+                content
+                    .as_object_mut()
+                    .expect("sanitized message object")
+                    .remove("metadata");
+            }
+        }
+    }
+    let new_seed = !expired
+        && expected_seed_digest.is_none()
+        && role == "assistant"
+        && start
+        && empty
+        && previous.as_ref().is_none_or(|body| body == &ordinary);
+    let digest = (new_seed || matches_seed).then(|| digest_value(&ordinary));
+    Ok(ObservationMessageWrite::Write(digest))
+}
+
+fn with_seed_digest(mut message: Option<Value>, digest: Option<String>) -> Option<Value> {
+    if let (Some(row), Some(digest)) = (message.as_mut(), digest) {
+        row["observationSeedDigest"] = Value::String(digest);
+    }
+    message
+}
+
 fn write_message(conn: &Connection, message: MemoryMessageInput) -> Result<Option<Value>> {
     require_id(&message.id)?;
     require_public_session(&message.thread_id)?;
@@ -1170,10 +1368,7 @@ fn write_message(conn: &Connection, message: MemoryMessageInput) -> Result<Optio
         return Ok(None);
     }
     let created_at = normalized_time(&message.created_at)?;
-    let content = sanitized_content(message.content)?;
-    let content_json = serde_json::to_string(&content)?;
-    let body = text_content(&content);
-    let metadata = content.get("metadata").map(json_object).transpose()?;
+    let mut content = sanitized_content(message.content)?;
     let project_id = session_project(conn, &message.thread_id)?
         .ok_or_else(|| anyhow::Error::new(MemoryRefusal::ScopeMismatch))?;
     let existing = conn
@@ -1188,6 +1383,22 @@ fn write_message(conn: &Connection, message: MemoryMessageInput) -> Result<Optio
             return refuse(MemoryRefusal::ScopeMismatch);
         }
     }
+    let seed_digest = match prepare_observation_message(
+        conn,
+        &message.id,
+        &message.thread_id,
+        &message.role,
+        &mut content,
+        &message.observation_cycles,
+        message.previously_stored,
+        message.expected_seed_digest.as_deref(),
+    )? {
+        ObservationMessageWrite::Write(digest) => digest,
+        ObservationMessageWrite::Keep(current) => return Ok(current),
+    };
+    let content_json = serde_json::to_string(&content)?;
+    let body = text_content(&content);
+    let metadata = content.get("metadata").map(json_object).transpose()?;
     let conflicts_with_step: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM mastra_message_parts
             WHERE sdk_message_id=?1 AND run_id IS NOT NULL
@@ -1239,7 +1450,10 @@ fn write_message(conn: &Connection, message: MemoryMessageInput) -> Result<Optio
     if session_project(conn, &message.thread_id)?.as_deref() != Some(project_id.as_str()) {
         return refuse(MemoryRefusal::ScopeMismatch);
     }
-    message_value(conn, &message.id)
+    Ok(with_seed_digest(
+        message_value(conn, &message.id)?,
+        seed_digest,
+    ))
 }
 
 fn patch_message(conn: &Connection, message: MemoryMessagePatch) -> Result<Option<Value>> {
@@ -1250,7 +1464,23 @@ fn patch_message(conn: &Connection, message: MemoryMessagePatch) -> Result<Optio
     let Some(existing) = message_value(conn, &message.id)? else {
         return Ok(None);
     };
-    let content = sanitized_content(content)?;
+    let mut content = sanitized_content(content)?;
+    let thread_id = existing["threadId"]
+        .as_str()
+        .ok_or(MemoryRefusal::ScopeMismatch)?;
+    let seed_digest = match prepare_observation_message(
+        conn,
+        &message.id,
+        thread_id,
+        existing["role"].as_str().unwrap_or_default(),
+        &mut content,
+        &message.observation_cycles,
+        true,
+        message.expected_seed_digest.as_deref(),
+    )? {
+        ObservationMessageWrite::Write(digest) => digest,
+        ObservationMessageWrite::Keep(current) => return Ok(current),
+    };
     let encoded = serde_json::to_string(&content)?;
     if captured_message(conn, &message.id)? {
         conn.execute(
@@ -1275,7 +1505,10 @@ fn patch_message(conn: &Connection, message: MemoryMessagePatch) -> Result<Optio
             params![message.id, encoded],
         )?;
     }
-    message_value(conn, &message.id).map(|value| value.or(Some(existing)))
+    Ok(with_seed_digest(
+        message_value(conn, &message.id)?.or(Some(existing)),
+        seed_digest,
+    ))
 }
 
 fn date_matches(value: &str, filter: Option<&DateRange>) -> Result<bool> {
@@ -2565,6 +2798,9 @@ mod tests {
             created_at: CREATED.into(),
             content: json!({"format": 2, "content": content, "parts": [{"type":"text", "text":content}]}),
             is_injected: false,
+            previously_stored: false,
+            observation_cycles: Default::default(),
+            expected_seed_digest: None,
         }
     }
 

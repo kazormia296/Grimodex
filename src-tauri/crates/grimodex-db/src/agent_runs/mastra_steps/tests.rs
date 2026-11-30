@@ -198,6 +198,9 @@ fn both_verbs_require_live_m_admission_and_writes_reject_foreign_message_ids() {
                     created_at: "2026-11-29T00:00:00Z".into(),
                     content: json!({"format":2,"parts":[]}),
                     is_injected: false,
+                    previously_stored: false,
+                    observation_cycles: Default::default(),
+                    expected_seed_digest: None,
                 }],
             },
         );
@@ -343,6 +346,9 @@ fn normal_sdk_history_digests_a_failed_tool_output_without_rewriting_its_inputs(
                 created_at: "2026-11-29T00:00:00Z".into(),
                 content,
                 is_injected: false,
+                previously_stored: false,
+                observation_cycles: Default::default(),
+                expected_seed_digest: None,
             }],
         },
     )

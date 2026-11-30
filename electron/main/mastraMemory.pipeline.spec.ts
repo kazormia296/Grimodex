@@ -1586,6 +1586,265 @@ describe("Mastra memory adapters against the real Native addon", () => {
     ).toEqual([]);
   });
 
+  it.each(["edit", "delete"] as const)(
+    "keeps cleared observation cursors and markers from overwriting a concurrent %s",
+    async (action) => {
+      const ws = await openSampleWorkspace();
+      const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+      const threadId = "publication-thread";
+      const resourceId = "publication-resource";
+      const at = new Date("2026-01-01T00:00:00Z");
+      await storage.saveResource({
+        resource: { id: resourceId, createdAt: at, updatedAt: at },
+      });
+      await storage.saveThread({
+        thread: {
+          id: threadId,
+          resourceId,
+          title: "Notes",
+          createdAt: at,
+          updatedAt: at,
+          metadata: { authorTag: "keep" },
+        },
+      });
+      const { messages } = await storage.saveMessages({
+        messages: [
+          {
+            id: "deleted-input",
+            threadId,
+            resourceId,
+            role: "user",
+            createdAt: at,
+            content: {
+              format: 2,
+              parts: [{ type: "text", text: "The fountain is dry." }],
+            },
+          },
+          {
+            id: "kept-reply",
+            threadId,
+            resourceId,
+            role: "assistant",
+            createdAt: new Date(at.getTime() + 1000),
+            content: {
+              format: 2,
+              parts: [{ type: "text", text: "A bird is sheltering there." }],
+            },
+          },
+        ],
+      });
+      const { om, model } = await syntheticSummaryEngine(
+        ws.backend,
+        storage,
+        async () => "* 🟡 The dry fountain shelters a bird.",
+      );
+      const { MessageList } = await import("@mastra/core/agent");
+      const messageList = new MessageList().add(
+        structuredClone(messages),
+        "memory",
+      );
+      const commit = storage.commitActiveObservations.bind(storage);
+      let cycleId: string | undefined;
+      const edited = "The author revised the surviving response.";
+      let erased = false;
+      vi.spyOn(storage, "commitActiveObservations").mockImplementationOnce(
+        async (input) => {
+          const applied = await commit(input);
+          expect(applied).toEqual({ applied: true });
+          const assistant = (
+            await storage.listMessagesById({ messageIds: ["kept-reply"] })
+          ).messages[0];
+          for (const part of assistant.content.parts) {
+            if (part.type === "data-om-observation-start")
+              cycleId = (part.data as { cycleId: string }).cycleId;
+          }
+          await storage.deleteMessages(
+            action === "delete"
+              ? ["deleted-input", "kept-reply"]
+              : ["deleted-input"],
+          );
+          if (action === "edit")
+            await storage.updateMessages({
+              messages: [
+                {
+                  id: "kept-reply",
+                  content: {
+                    format: 2,
+                    parts: [{ type: "text", text: edited }],
+                  },
+                },
+              ],
+            });
+          erased = true;
+          return applied;
+        },
+      );
+      await om.observe({
+        force: true,
+        threadId,
+        resourceId,
+        messages,
+        messageList,
+      });
+      expect(erased).toBe(true);
+      expect(model.doStreamCalls).toHaveLength(1);
+      expect(cycleId).toBeTruthy();
+      // The SDK's title marker names its cycle without repeating the generation ID.
+      // A delayed marker must not restore either old titles or its old enclosing message.
+      await storage.saveMessages({
+        messages: [
+          {
+            ...messages[1],
+            content: {
+              ...messages[1].content,
+              parts: [
+                ...messages[1].content.parts,
+                {
+                  type: "data-om-thread-update",
+                  data: {
+                    cycleId,
+                    oldTitle: "Notes",
+                    newTitle: "Old proposal",
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      });
+      const thread = await storage.getThreadById({ threadId });
+      const kept = await storage.listMessagesById({
+        messageIds: ["deleted-input", "kept-reply"],
+      });
+      expect({
+        cursor: (thread?.metadata?.mastra as { om?: unknown } | undefined)?.om,
+        markers: kept.messages
+          .flatMap((m) =>
+            m.content.parts.filter((part) => part.type.startsWith("data-om-")),
+          )
+          .map((p) => p.type),
+        ids: kept.messages.map((m) => m.id),
+      }).toEqual({
+        cursor: undefined,
+        markers: [],
+        ids: action === "delete" ? [] : ["kept-reply"],
+      });
+      expect(thread?.metadata?.authorTag).toBe("keep");
+      if (action === "edit")
+        expect(kept.messages[0].content.parts).toEqual([
+          { type: "text", text: edited },
+        ]);
+    },
+  );
+
+  it("keeps new model text appended to its own empty SDK reply and preserves an independently edited reply", async () => {
+    const ws = await openSampleWorkspace();
+    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const author = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const resourceId = "empty-reply-resource",
+      threadId = "empty-reply-thread";
+    const at = new Date("2026-01-01T00:00:00Z");
+    await storage.saveResource({
+      resource: { id: resourceId, createdAt: at, updatedAt: at },
+    });
+    await storage.saveThread({
+      thread: {
+        id: threadId,
+        resourceId,
+        title: "Notes",
+        createdAt: at,
+        updatedAt: at,
+      },
+    });
+    const head = await storage.initializeObservationalMemory({
+      threadId,
+      resourceId,
+      scope: "thread",
+      config: {},
+    });
+    const message = (
+      id: string,
+      parts: import("@mastra/core/agent").MastraDBMessage["content"]["parts"],
+    ) => ({
+      id,
+      role: "assistant" as const,
+      threadId,
+      resourceId,
+      createdAt: at,
+      content: { format: 2 as const, parts },
+    });
+    const start = {
+      type: "data-om-observation-start" as const,
+      data: { cycleId: "cycle", recordId: head.id },
+    };
+    const end = {
+      type: "data-om-observation-end" as const,
+      data: { cycleId: "cycle", recordId: head.id },
+    };
+    const normal = {
+      type: "text" as const,
+      text: "The model completed its reply.",
+    };
+    const edited = {
+      type: "text" as const,
+      text: "The author replaced this reply.",
+    };
+    // The fixed SDK writes its step-zero assistant seed, then its end marker, then
+    // appends the primary model output to the very same message ID at turn end.
+    await storage.saveMessages({
+      messages: [message("seed", [start]), message("edited", [start])],
+    });
+    await storage.saveMessages({
+      messages: [
+        message("seed", [start, end]),
+        message("edited", [start, end]),
+      ],
+    });
+    await storage.clearObservationalMemory(threadId, resourceId);
+    await author.updateMessages({
+      messages: [{ id: "edited", content: { format: 2, parts: [edited] } }],
+    });
+    await ws.route("chat_message_metadata_record", {
+      payload: {
+        ...ws.scope,
+        messageId: "seed",
+        patch: { insertedToEditor: true },
+      },
+    });
+    const result = await storage.saveMessages({
+      messages: [
+        message("seed", [start, end, normal]),
+        message("edited", [start, end, normal]),
+      ],
+    });
+    expect(result.messages.map((row) => row.content.parts)).toEqual([
+      [normal],
+      [edited],
+    ]);
+    expect(result.messages[0].content.metadata).toMatchObject({
+      insertedToEditor: true,
+    });
+    const next = { type: "text" as const, text: "A second ordinary part." };
+    await storage.saveMessages({
+      messages: [message("seed", [start, end, normal, next])],
+    });
+    expect(
+      (await author.listMessagesById({ messageIds: ["seed"] })).messages[0]
+        .content,
+    ).toMatchObject({
+      parts: [normal, next],
+      metadata: { insertedToEditor: true },
+    });
+    const custom = {
+      type: "data-om-custom" as const,
+      data: { recordId: head.id },
+    };
+    const fresh = await storage.saveMessages({
+      messages: [message("new-reply", [end, custom, normal])],
+    });
+    expect(fresh.messages[0].content.parts).toEqual([custom, normal]);
+  });
+
   it("commits a synchronous SDK reflection once and preserves observations appended during its model call", async () => {
     const ws = await openSampleWorkspace();
     const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
