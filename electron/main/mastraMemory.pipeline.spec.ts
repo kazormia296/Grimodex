@@ -419,6 +419,163 @@ describe("Mastra memory adapters against the real Native addon", () => {
     },
   );
 
+  it("makes the surviving history available to the next SDK turn after a typed message deletion", async () => {
+    const ws = await openSampleWorkspace();
+    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const threadId = "purged-observation-thread";
+    const resourceId = "purged-observation-resource";
+    const now = new Date("2026-01-01T00:00:00.000Z");
+    const survivingText = "Keep the chapter outline for the next reply.";
+    const deletedText = "A draft that the author removed.";
+    const staleSummary = "An observation based on the removed draft.";
+    await storage.saveResource({
+      resource: { id: resourceId, createdAt: now, updatedAt: now },
+    });
+    await storage.saveThread({
+      thread: {
+        id: threadId,
+        resourceId,
+        title: "Notes",
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    await storage.saveMessages({
+      messages: [
+        {
+          id: "deleted-draft",
+          threadId,
+          resourceId,
+          role: "user",
+          createdAt: now,
+          content: { format: 2, parts: [{ type: "text", text: deletedText }] },
+        },
+        {
+          id: "surviving-outline",
+          threadId,
+          resourceId,
+          role: "assistant",
+          createdAt: new Date(now.getTime() + 1000),
+          content: {
+            format: 2,
+            parts: [
+              { type: "text", text: survivingText },
+              {
+                type: "data-om-observation-end",
+                data: { operationType: "observation", cycleId: "old-cycle" },
+              },
+            ],
+          },
+        },
+      ],
+    });
+    const initial = await storage.initializeObservationalMemory({
+      threadId,
+      resourceId,
+      scope: "thread",
+      config: {},
+    });
+    await storage.insertObservationalMemoryRecord({
+      ...initial,
+      id: "obsolete-observation",
+      activeObservations: staleSummary,
+      lastObservedAt: new Date(now.getTime() + 1000),
+      observationTokenCount: 10,
+      observedMessageIds: ["deleted-draft", "surviving-outline"],
+    });
+    const readOutline = async () =>
+      (await storage.listMessagesById({ messageIds: ["surviving-outline"] }))
+        .messages[0]?.content.parts;
+    expect(await readOutline()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: "data-om-observation-end" }),
+      ]),
+    );
+    await ws.route("chat_messages_delete", {
+      payload: {
+        ...ws.scope,
+        sessionId: threadId,
+        messageIds: ["deleted-draft"],
+      },
+    });
+    expect(
+      await storage.getObservationalMemoryHistory(threadId, resourceId),
+    ).toEqual([]);
+    expect(await readOutline()).toEqual([
+      { type: "text", text: survivingText },
+    ]);
+
+    const { createMastraAgentRuntime } =
+      await import("./mastra/agentRuntime.js");
+    const route: MastraAgentTurnInput["route"] = {
+      provider: "anthropic",
+      model: "fixture-model",
+      apiVariant: null,
+      endpointId: null,
+      expectedOllamaEndpoint: null,
+      thinking: null,
+      effort: null,
+      reasoningEnabled: null,
+      reasoningEffort: null,
+      webSearch: null,
+    };
+    const audit = createRecordingAudit({
+      expectedWorkspacePath: ws.workspacePath,
+      projectId: ws.projectId,
+      operationId: threadId,
+      parentExecutionId: null,
+      pathId: "fixture",
+    });
+    const summarySend = vi.fn(async () => {
+      throw new Error("unexpected observation call");
+    });
+    const summaryRole = {
+      admittedAtTurnStart: true,
+      route,
+      audit,
+      send: summarySend,
+      assertSendAllowed: () => undefined,
+    };
+    const sent: AgentWireArgs[] = [];
+    const owner = new MemoryRuntimeOwner(ws.backend);
+    await owner.withTurn(
+      () => undefined,
+      (backend) =>
+        createMastraAgentRuntime().runTurn({
+          instructions: "Continue the conversation.",
+          messages: [{ role: "user", content: "Continue the outline." }],
+          memory: {
+            backend,
+            projectId: ws.projectId,
+            chatSessionId: threadId,
+            summary: {
+              language: "en",
+              observer: summaryRole,
+              reflector: summaryRole,
+            },
+          },
+          route,
+          systemCacheSegments: null,
+          systemVolatileTail: null,
+          signal: new AbortController().signal,
+          audit,
+          send: async (request) => {
+            sent.push(request);
+            return {
+              blocks: [{ type: "text", content: "I will continue it." }],
+              stopReason: "end_turn",
+            };
+          },
+        }),
+    );
+    expect(sent).toHaveLength(1);
+    const prompt = JSON.stringify(sent[0].messages);
+    expect(prompt).toContain(survivingText);
+    expect(prompt).not.toContain(deletedText);
+    expect(prompt).not.toContain(staleSummary);
+    expect(summarySend).not.toHaveBeenCalled();
+  });
+
   it("round-trips project settings and handwritten notes through the real IPC router", async () => {
     const { route, backend, scope } = await openSampleWorkspace();
     const { getAuthorMemorySettings } =
