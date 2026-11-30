@@ -21,6 +21,7 @@ import path from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
+import type { MainIssuedCallerIdentity } from "./profileEgress.js";
 import { createMainAgentAuditSink } from "./mastra/agentAuditSink.js";
 import type { AgentAuditRequest } from "./mastra/agentWire.js";
 
@@ -115,6 +116,7 @@ async function seededWorkspace(): Promise<{
   backend: NativeBackendInstance;
   workspacePath: string;
   projectId: string;
+  callerIdentity: MainIssuedCallerIdentity;
 }> {
   const root = mkdtempSync(path.join(os.tmpdir(), "grimodex-mp3b-audit-"));
   roots.push(root);
