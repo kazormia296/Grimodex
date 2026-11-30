@@ -99,6 +99,62 @@ describe("AI audit report coverage", () => {
     });
   });
 
+  it("excludes missing and conflicting evidence when counting main-agent quit outcomes", () => {
+    const reason =
+      "main agent turn ended without an observed provider outcome: quit";
+    const marks = {
+      conservative: true,
+      responseObserved: false,
+      remoteOutcome: "unknown",
+    };
+    const start = {
+      ...stored(1, "one", "execution.started"),
+      pathId: "chat_agent_main",
+    };
+    const terminal = {
+      ...stored(2, "one", "execution.cancelled", "partial", {
+        ...marks,
+        reason,
+      }),
+      pathId: start.pathId,
+    };
+    const count = (...rows: AiAuditStoredEvent[]) =>
+      calculateAiAuditCoverage(rows).mainAgentQuitAmbiguousExecutionCount;
+    expect(count(start, terminal)).toBe(1);
+    expect(count(terminal, start)).toBe(1); // Compare ledger sequences, not arrival order.
+    expect(count({ ...start, sequence: 3 }, terminal)).toBe(0);
+    expect(count({ ...start, pathId: "review" }, terminal)).toBe(0);
+    expect(count(start)).toBe(0);
+    expect(count(terminal)).toBe(0);
+    expect(count(start, terminal, { ...terminal, sequence: 3 })).toBe(0);
+    expect(count(start, { ...terminal, pathId: "review" })).toBe(0);
+    const incomplete: AiAuditStoredEvent["payload"][] = [
+      { responseObserved: true },
+      { conservative: false },
+      { captureState: "complete" },
+      { remoteOutcome: "known" },
+      { reason: "quit" },
+    ];
+    for (const override of incomplete) {
+      expect(
+        count(start, {
+          ...terminal,
+          payload: { ...terminal.payload, ...override },
+        }),
+      ).toBe(0);
+    }
+    expect(
+      count(start, {
+        ...terminal,
+        eventType: "execution.failed",
+        payload: {
+          ...terminal.payload,
+          error: { name: "Error", message: reason },
+        },
+      }),
+    ).toBe(0);
+  });
+
   it("does not invent legacy coverage when no event exists", () => {
     const report = calculateAiAuditCoverage([]);
     expect(report.eventCount).toBe(0);

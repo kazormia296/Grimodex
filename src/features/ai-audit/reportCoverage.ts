@@ -23,6 +23,8 @@ export interface AiAuditCoverageReport {
     Record<AiAuditTerminalEventType, number>
   >;
   readonly ambiguousExecutionCount: number;
+  /** Started main-agent executions whose sole terminal records quit and an unknown outcome. */
+  readonly mainAgentQuitAmbiguousExecutionCount: number;
   readonly multipleTerminalExecutionCount: number;
   /** Ledger events whose sequence is greater than an execution's first terminal. */
   readonly postTerminalEventCount: number;
@@ -91,6 +93,8 @@ const CAPTURE_STATES: readonly AiAuditCaptureState[] = [
 
 interface ExecutionState {
   started: boolean;
+  mainAgentStartSequence: number | null;
+  mainAgentQuitTerminalSequence: number | null;
   terminals: AiAuditTerminalEventType[];
   events: Array<{
     sequence: number;
@@ -99,6 +103,34 @@ interface ExecutionState {
   affected: Set<AiAuditCaptureState>;
   requestPreparedCount: number;
   requestDispatchedCount: number;
+}
+
+// DR-MP3-10. The cause is stored in the diagnostic of the existing failed
+// or cancelled terminal. A start without a terminal carries no quit cause.
+function isMainAgentQuitAmbiguousTerminal(event: AiAuditStoredEvent): boolean {
+  const { payload } = event;
+  if (
+    event.pathId !== "chat_agent_main" ||
+    payload.remoteOutcome !== "unknown" ||
+    payload.conservative !== true ||
+    payload.responseObserved !== false ||
+    payload.captureState !== "partial"
+  ) {
+    return false;
+  }
+  const quit =
+    "main agent turn ended without an observed provider outcome: quit";
+  if (event.eventType === "execution.cancelled") return payload.reason === quit;
+  const { error } = payload;
+  return (
+    event.eventType === "execution.failed" &&
+    typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    error.name === "AgentTurnAmbiguousOutcome" &&
+    "message" in error &&
+    error.message === quit
+  );
 }
 
 function emptyCaptureCounts(): Record<AiAuditCaptureState, number> {
@@ -206,6 +238,8 @@ export class AiAuditCoverageAccumulator {
 
     const execution = this.executions.get(event.executionId) ?? {
       started: false,
+      mainAgentStartSequence: null,
+      mainAgentQuitTerminalSequence: null,
       terminals: [],
       events: [],
       affected: new Set<AiAuditCaptureState>(),
@@ -216,13 +250,24 @@ export class AiAuditCoverageAccumulator {
       sequence: event.sequence,
       eventType: event.eventType,
     });
-    if (event.eventType === "execution.started") execution.started = true;
+    if (event.eventType === "execution.started") {
+      execution.started = true;
+      if (event.pathId === "chat_agent_main") {
+        execution.mainAgentStartSequence = Math.min(
+          event.sequence,
+          execution.mainAgentStartSequence ?? event.sequence,
+        );
+      }
+    }
     if (
       AI_AUDIT_TERMINAL_EVENT_TYPES.includes(
         event.eventType as AiAuditTerminalEventType,
       )
     ) {
       execution.terminals.push(event.eventType as AiAuditTerminalEventType);
+      if (isMainAgentQuitAmbiguousTerminal(event)) {
+        execution.mainAgentQuitTerminalSequence = event.sequence;
+      }
     }
     const captureState = event.payload.captureState;
     if (
@@ -309,6 +354,7 @@ export class AiAuditCoverageAccumulator {
     };
     let startedExecutionCount = 0;
     let ambiguousExecutionCount = 0;
+    let mainAgentQuitAmbiguousExecutionCount = 0;
     let multipleTerminalExecutionCount = 0;
     let postTerminalEventCount = 0;
     let postTerminalExecutionCount = 0;
@@ -348,6 +394,15 @@ export class AiAuditCoverageAccumulator {
       else eventsWithoutStartExecutionCount += 1;
       if (execution.started && execution.terminals.length === 0) {
         ambiguousExecutionCount += 1;
+      }
+      if (
+        execution.terminals.length === 1 &&
+        execution.mainAgentStartSequence !== null &&
+        execution.mainAgentQuitTerminalSequence !== null &&
+        execution.mainAgentStartSequence <
+          execution.mainAgentQuitTerminalSequence
+      ) {
+        mainAgentQuitAmbiguousExecutionCount += 1;
       }
       if (execution.terminals.length > 1) {
         multipleTerminalExecutionCount += 1;
@@ -402,6 +457,7 @@ export class AiAuditCoverageAccumulator {
       startedExecutionCount,
       terminalExecutions,
       ambiguousExecutionCount,
+      mainAgentQuitAmbiguousExecutionCount,
       multipleTerminalExecutionCount,
       postTerminalEventCount,
       postTerminalExecutionCount,
