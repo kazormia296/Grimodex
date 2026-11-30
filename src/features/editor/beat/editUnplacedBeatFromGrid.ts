@@ -95,6 +95,7 @@ export async function editUnplacedBeatFromGrid(
     handOffSceneVersion(sceneId, {
       from: writeSnapshot.baseVersion,
       to: contentVersion,
+      unplacedBeatsDoc,
     });
 
     useTreeStore
