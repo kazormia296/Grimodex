@@ -126,6 +126,8 @@ export function createMastraMemoryConfiguration(
   };
   const summaryOptions = {
     maxRetries: 0,
+    // The supplied Native models own sampling and output limits.
+    modelSettings: {},
     continuationHints: true,
     instruction: language === "ja" ? observationInstructionJa : undefined,
   } satisfies ObservationalMemoryOptions["observation"] &

@@ -215,6 +215,7 @@ describe("Mastra memory processors", () => {
         engine.getReflectionConfig(),
       ]) {
         expect(role.maxRetries).toBe(0);
+        expect(role.modelSettings).toEqual({});
         expect(role.instruction).toBe(
           language === "ja" ? measuredInstruction : undefined,
         );
