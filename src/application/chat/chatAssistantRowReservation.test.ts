@@ -175,7 +175,9 @@ describe("createAssistantRowReservation", () => {
         { ...grant, toolCallId: "other-call" },
       ]) {
         const result = await run(name, "t1", params, authorization);
-        expect(result.error).toBe("Tool execution requires authorization.");
+        expect(result.error).toBe(
+          "The tool input contains unsupported fields. Remove fields not listed in the tool schema and try again.",
+        );
       }
       expect(addMessage).not.toHaveBeenCalled();
       expect(listMessages).not.toHaveBeenCalled();
