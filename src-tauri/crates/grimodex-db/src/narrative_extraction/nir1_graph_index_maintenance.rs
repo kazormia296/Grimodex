@@ -11,9 +11,11 @@
 //!   production route registry and the policy parity set, and its work kind is
 //!   never persisted as a Run.
 //! * [`Nir1GraphIndexBuildGate`] is closed by default. Only the validated,
-//!   unpackaged CI journey seam (`trigger = nir1-graph-index-build`) or a unit
-//!   test opens it. Database content never opens it. With the gate closed the
-//!   judgement executes no SQL and dispatch refuses before it acquires a
+//!   unpackaged CI journey seam (`trigger = nir1-graph-index-build`), the
+//!   product publication token ([`Nir1GraphProductPublication`], which exists
+//!   only while Native's `PRODUCT_GRAPH_PUBLISHED` constant is `true`) or a
+//!   unit test opens it. Database content never opens it. With the gate closed
+//!   the judgement executes no SQL and dispatch refuses before it acquires a
 //!   connection.
 //! * One dispatched work is one owned attempt (one B-close budget). Phase 1 is
 //!   a read transaction that re-judges the project and runs either the owned
@@ -75,10 +77,39 @@ const GRAPH_BINDING_SCHEMA_VERSION: i64 = 35;
 const JUDGEMENT_PROGRESS_INTERVAL: i32 = 1_000;
 const TRACE_TARGET: &str = "narrative.nir1_graph_index_build";
 
+/// Compile-time evidence that Native's `PRODUCT_GRAPH_PUBLISHED` constant is
+/// `true` (DR-PUBG-5-8, DR-PUBG-5-13).
+///
+/// The only constructor takes the constant as a const generic argument, so a
+/// runtime value, database content, an IPC value or an environment variable
+/// cannot produce it. It is deliberately not derived from the Graph owner's
+/// `publication_open()`, which an evaluation build or a unit test can open.
+/// A type cannot confine the argument to that one constant across crates;
+/// Native's tests pin the single construction site.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Nir1GraphProductPublication {
+    _private: (),
+}
+
+impl Nir1GraphProductPublication {
+    /// `Some` only when `PUBLISHED` is `true`. Product code passes
+    /// `{ PRODUCT_GRAPH_PUBLISHED }`; with the constant `false` this is
+    /// `None` and nothing downstream opens.
+    pub const fn from_const<const PUBLISHED: bool>() -> Option<Self> {
+        if PUBLISHED {
+            Some(Self { _private: () })
+        } else {
+            None
+        }
+    }
+}
+
 /// Activation gate for the pre-PUB-G Graph Index build route.
 ///
 /// The field is private and the only constructors are [`Self::closed`],
-/// [`Self::from_journey_seam`] and a unit-test constructor. No database
+/// [`Self::from_journey_seam`], [`Self::from_product_publication`] and a
+/// unit-test constructor. [`Self::for_launch`] only combines the first three
+/// (open when either the seam or the product token opens it). No database
 /// content, runtime policy, renderer or IPC value can open it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Nir1GraphIndexBuildGate {
@@ -101,6 +132,23 @@ impl Nir1GraphIndexBuildGate {
             Self { open: true }
         } else {
             Self::closed()
+        }
+    }
+
+    /// Open only while the product publication token exists (the Native
+    /// constant is `true`).
+    pub(crate) const fn from_product_publication(_token: Nir1GraphProductPublication) -> Self {
+        Self { open: true }
+    }
+
+    /// The gate of one launch: the journey seam's or the product token's.
+    pub(crate) fn for_launch(
+        config: Option<&NarrativeMaintenanceCiConfig>,
+        product: Option<Nir1GraphProductPublication>,
+    ) -> Self {
+        match product {
+            Some(token) => Self::from_product_publication(token),
+            None => Self::from_journey_seam(config),
         }
     }
 
@@ -178,11 +226,11 @@ struct GraphBuildHint {
 }
 
 /// Process-local scope of one judgement: the admitted runtime owner (the
-/// authority identity) and epoch, plus the connection the runtime is bound to.
+/// authority identity) and epoch. The authority identity is the whole binding:
+/// a replaced database gets a new authority (DR-DBC-5, C5 (a)).
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct RecordScope {
     owner: u64,
-    connection_epoch: String,
     runtime_epoch: u64,
 }
 
@@ -219,7 +267,6 @@ struct RecordEntry {
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct RecordKey {
     owner: u64,
-    connection_epoch: String,
     project_id: String,
 }
 
@@ -227,7 +274,6 @@ impl RecordKey {
     fn new(scope: &RecordScope, project_id: &str) -> Self {
         Self {
             owner: scope.owner,
-            connection_epoch: scope.connection_epoch.clone(),
             project_id: project_id.to_owned(),
         }
     }
@@ -290,7 +336,6 @@ fn read_build_hint(
     let Some((owner, runtime_epoch)) = runtime.admit_native_build(conn)? else {
         return Ok(HintRead::Skip(Nir1GraphIndexSkipReason::RuntimeUnavailable));
     };
-    let connection_epoch = crate::read_sqlite_source_revision(conn)?.connection_epoch;
     control.check(GraphWorkStage::Coverage)?;
     let metadata = conn
         .query_row(
@@ -386,7 +431,6 @@ fn read_build_hint(
     Ok(HintRead::Ready {
         scope: RecordScope {
             owner,
-            connection_epoch,
             runtime_epoch,
         },
         hint: Box::new(GraphBuildHint {
@@ -549,7 +593,9 @@ pub(crate) fn judge_graph_index_build(
         config,
         |conn, inner| {
             let mut chained = MaintenanceCycleGraphControl::new(inner, Some(control));
-            let tx = conn.unchecked_transaction()?;
+            let tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
+            #[cfg(test)]
+            test_hooks::fire(test_hooks::TestStage::BeforeJudgement, Some(&tx))?;
             let judged = match read_build_hint(&tx, project_id, runtime, &mut chained)? {
                 HintRead::Skip(reason) => skipped(reason),
                 HintRead::Ready { scope, hint } => {
@@ -582,9 +628,11 @@ pub(crate) struct GraphBuildPlan {
 impl GraphBuildPlan {
     /// A stale sealed binding (dirty, not current, or not yet validated by
     /// this process) is rebuilt or validated by its own producer before the
-    /// durable chain re-verifies the graph. Verify classifies every edge of a
-    /// non-validated declared binding as a manual defect, so re-verifying
-    /// first would halt the cycle instead of repairing a rebuildable binding.
+    /// durable chain re-verifies the graph. GDV/1: Verify no longer treats a
+    /// coherent but not-current binding as a manual defect (it is excluded and
+    /// reported); the preemption stays so the producer repairs it first, and
+    /// Verify then validates the repaired binding in full. An incoherent
+    /// binding is still a manual defect.
     /// A missing binding has no footprint and waits for the durable chain.
     pub(crate) fn preempts_durable_chain(&self) -> bool {
         self.work.is_some()
@@ -800,7 +848,7 @@ fn run_owned_attempt(
     let project_id = item.project_id.as_str();
     let observed = RefCell::new(None::<(RecordScope, GraphBuildHint)>);
     let phase_one = run_maintenance_graph_phase(db, control, |conn, graph_control| {
-        let tx = conn.unchecked_transaction()?;
+        let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
         let (scope, hint) = match read_build_hint(&tx, project_id, runtime, graph_control)? {
             HintRead::Skip(reason) => {
                 tx.rollback()?;
@@ -825,7 +873,7 @@ fn run_owned_attempt(
                 #[cfg(test)]
                 test_hooks::fire(test_hooks::TestStage::BeforeValidation, Some(&tx))?;
                 PhaseOne::Validated(cold_reopen_graph_index_with_control(
-                    &tx,
+                    &mut tx,
                     project_id,
                     graph_control,
                 )?)
@@ -837,7 +885,7 @@ fn run_owned_attempt(
                 #[cfg(test)]
                 test_hooks::fire(test_hooks::TestStage::BeforePrepare, Some(&tx))?;
                 PhaseOne::Prepared(Box::new(prepare_graph_index_build_with_control(
-                    &tx,
+                    &mut tx,
                     runtime,
                     project_id,
                     graph_control,
@@ -986,7 +1034,6 @@ pub(crate) fn recorded_outcome_for_test(
             };
             Ok(Some(RecordScope {
                 owner,
-                connection_epoch: crate::read_sqlite_source_revision(conn)?.connection_epoch,
                 runtime_epoch,
             }))
         })
@@ -1005,6 +1052,8 @@ pub(crate) mod test_hooks {
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) enum TestStage {
+        /// Inside the judgement's read transaction (GDV/1 case C-2 tests).
+        BeforeJudgement,
         BeforeValidation,
         BeforePrepare,
         BetweenPhases,

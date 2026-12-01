@@ -14,9 +14,11 @@ import { BrowserWindow, ipcMain } from "electron";
 
 import {
   IPC,
+  MASTRA_AGENT_WRITE_COMPLETED_EVENT,
   isAllowedBackendEventChannel,
   isAllowedMainEventChannel,
   isAllowedRendererEventChannel,
+  parseMastraAgentWriteCompletedEvent,
 } from "../shared/ipcContract.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import {
@@ -42,6 +44,14 @@ import {
 /** Native completion signal consumed by main only; never broadcast to a window. */
 export const NARRATIVE_MAINTENANCE_EPOCH_ROTATED_EVENT =
   "narrative-maintenance:epoch-rotated";
+
+/**
+ * Native's Graph owner asks main for a project's Graph Index build wake when a
+ * Graph demand met a refused registration (DR-PUBG-5-14). Main consumes it
+ * only: it is never broadcast to a window and is not a renderer channel.
+ */
+export const NARRATIVE_MAINTENANCE_GRAPH_INDEX_DEMAND_EVENT =
+  "narrative-maintenance:graph-index-demand";
 
 let profileEgressGate: ProfileEgressGate | null = null;
 let latestWorkspaceLifecycleView: WorkspaceLifecycleView | null = null;
@@ -276,11 +286,30 @@ export function sendAiStreamTerminalToWindow(
 
 /** Electron main 専用イベントを検証して配信する。 */
 export function broadcastMainEvent(channel: string, payload: unknown): void {
-  if (!isAllowedMainEventChannel(channel)) {
+  if (
+    channel === MASTRA_AGENT_WRITE_COMPLETED_EVENT ||
+    !isAllowedMainEventChannel(channel)
+  ) {
     console.warn(`[main:event] rejected non-main channel: ${String(channel)}`);
     return;
   }
   broadcastEvent(channel, payload);
+}
+
+/** Sends a validated, body-free write receipt only to the originating window. */
+export function sendMastraAgentWriteCompletedToWindow(
+  webContentsId: number,
+  payload: unknown,
+): boolean {
+  const parsed = parseMastraAgentWriteCompletedEvent(payload);
+  return (
+    parsed !== null &&
+    sendMainEventToWindow(
+      webContentsId,
+      MASTRA_AGENT_WRITE_COMPLETED_EVENT,
+      parsed,
+    )
+  );
 }
 
 /**
@@ -292,21 +321,23 @@ export function sendMainEventToWindow(
   webContentsId: number,
   channel: string,
   payload: unknown,
-): void {
+): boolean {
   if (!isAllowedMainEventChannel(channel)) {
     console.warn(`[main:event] rejected non-main channel: ${String(channel)}`);
-    return;
+    return false;
   }
   const target = BrowserWindow.getAllWindows().find(
     (win) => !win.isDestroyed() && win.webContents.id === webContentsId,
   );
-  if (!target) return;
+  if (!target) return false;
   try {
     target.webContents.send(IPC.event, channel, payload);
+    return true;
   } catch (cause) {
     console.warn(
       `[main:event] target ${webContentsId} became unavailable: ${cause instanceof Error ? cause.message : String(cause)}`,
     );
+    return false;
   }
 }
 
@@ -322,7 +353,9 @@ function handleBackendEvent(
   payloadJson: unknown,
   observer?: (channel: string, payload: unknown) => void,
 ): void {
-  const observerOnly = channel === NARRATIVE_MAINTENANCE_EPOCH_ROTATED_EVENT;
+  const observerOnly =
+    channel === NARRATIVE_MAINTENANCE_EPOCH_ROTATED_EVENT ||
+    channel === NARRATIVE_MAINTENANCE_GRAPH_INDEX_DEMAND_EVENT;
   if (
     typeof channel !== "string" ||
     (!observerOnly && !isAllowedBackendEventChannel(channel))

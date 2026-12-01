@@ -6,8 +6,8 @@ fn raw_wire_value<T: serde::Serialize>(value: &T) -> Result<Value> {
     Ok(serde_json::from_str(&serde_json::to_string(value)?)?)
 }
 
-/// `guard` is the start-time admission of a restricted profile's
-/// `nir1-publication` call (K3/2). The return-time recheck runs after the
+/// `guard` is the start-time admission of a `nir1-publication` call (K3/2;
+/// an unrestricted profile admits unchecked). The return-time recheck runs after the
 /// operation exists; when it fails the pending operation this call created is
 /// released here, so a discarded result leaves no owner or ticket behind.
 pub(crate) async fn begin(
@@ -132,6 +132,7 @@ fn begin_blocking(
             result: Mutex::new(OperationResult::default()),
             completed: Notify::new(),
             graph: graph::GraphState::default(),
+            join: graph::IrJoin::default(),
         };
         let ticket = lock(&state.related_scenes.registry)?.insert(
             &dto.owner_key,
@@ -147,10 +148,12 @@ fn begin_blocking(
     } else {
         None
     };
-    // The Graph starts once the IR operation exists, in parallel with it, and
-    // `begin` waits for neither: the owner call is wait-free and reads no
+    // The Graph query is handed over once the IR operation exists, and
+    // `begin` waits for nothing: the owner call is wait-free and reads no
     // database. A seedless request touches neither the owner nor the response.
-    let graph_wire = match dto.graph_seed_entity_id.as_deref() {
+    // CQ-DEFER: the owner holds the query until `graph_release` releases it
+    // below, after this begin's own audit commits (DR-CQD-6).
+    let (graph_wire, graph_release) = match dto.graph_seed_entity_id.as_deref() {
         Some(seed) => {
             let lease = match &ticket {
                 // A lock failure leaves no lease: `not-requested`, and the
@@ -162,15 +165,16 @@ fn begin_blocking(
                     .flatten(),
                 None => None,
             };
-            Some(graph::begin_graph(
+            let wire = graph::begin_graph(
                 &state,
                 lease.as_ref(),
                 &dto.project_id,
                 &dto.current_scene_id,
                 seed,
-            ))
+            );
+            (Some(wire), graph::DeferredRelease::new(lease))
         }
-        None => None,
+        None => (None, graph::DeferredRelease::new(None)),
     };
     // Exactly one audited query embedding serves both consumers. Raw uses the
     // same limit, scope and description mode as the previous entry point.
@@ -181,33 +185,46 @@ fn begin_blocking(
             source.query(),
             RAW_LIMIT,
         )?);
+        let mut scoring = None;
         if let Some(ticket) = &ticket {
             if let Some(lease) = state.related_scenes.owned(&dto.owner_key, ticket)? {
                 lock(&lease.data.result)?.query = Some(query.clone());
-                let ir_state = state.clone();
-                let ir_ticket = ticket.clone();
-                let ir_query = query.clone();
-                spawn.spawn_blocking(move || {
-                    let result = scoring::run(&ir_state, &lease, &ir_query);
-                    match result {
-                        Ok(result) => {
-                            if let Ok(mut slot) = lock(&lease.data.result) {
-                                *slot = result;
-                            }
-                        }
-                        Err(_) => {
-                            if let Ok(mut slot) = lock(&lease.data.result) {
-                                slot.response = Some(unavailable("failed"));
-                            }
-                        }
-                    }
-                    if !lease.is_live(Instant::now()) {
-                        let _ = invalidate(&ir_state, &ir_ticket, &lease);
-                    }
-                    lease.data.completed.notify_waiters();
-                });
+                scoring = Some((lease, ticket.clone()));
             }
         }
+        // DR-CP4-V-1 (P3): the IR scoring is launched only at the end of the
+        // Ok path below, after the Raw search and the source recheck (this
+        // begin's last participant read), so its first connection access
+        // follows them instead of sleeping on the connection mutex they hold.
+        // Every `?` before it leaves no scoring task; the operation is then
+        // released below.
+        let launch = || {
+            let Some((lease, ir_ticket)) = scoring else {
+                return;
+            };
+            let ir_state = state.clone();
+            let ir_query = query.clone();
+            spawn.spawn_blocking(move || {
+                let result = scoring::run(&ir_state, &lease, &ir_query);
+                match result {
+                    Ok(result) => {
+                        if let Ok(mut slot) = lock(&lease.data.result) {
+                            *slot = result;
+                        }
+                    }
+                    Err(_) => {
+                        if let Ok(mut slot) = lock(&lease.data.result) {
+                            slot.response = Some(unavailable("failed"));
+                        }
+                    }
+                }
+                if !lease.is_live(Instant::now()) {
+                    let _ = invalidate(&ir_state, &ir_ticket, &lease);
+                }
+                lease.data.completed.notify_waiters();
+                lease.data.join.notify();
+            });
+        };
         let hits = state
             .semantic
             .semantic_search_with_query(&query, RAW_LIMIT, None, None)?;
@@ -247,8 +264,28 @@ fn begin_blocking(
         if let Some(graph) = &graph_wire {
             value["graph"] = graph.clone();
         }
+        launch();
         Ok(value)
     })();
+    // CQ-DEFER: the outcome is decided, so every commit of this begin (the
+    // query embedding's audit) is over and the participant reads above are
+    // closed. Only now may the owner prepare a worker for the held Graph query;
+    // one prepared or queried earlier would drift on these very commits.
+    // - An `Err` outcome (the closure's own errors) drops the hold instead; the
+    //   operation's `release` below cancels it too, and if that `release` fails
+    //   (`?`) the hold is already cancelled.
+    // - On the `Ok` path the guard is spent once it released. A later `?` here
+    //   (`current_request`, `build::schedule`) returns `Err` without
+    //   cancelling the released query: Main never receives this operation, so
+    //   no one awaits or settles its Graph, its result is never cached (only an
+    //   `unused` declaration caches), and the sweep of its expired lease
+    //   cancels the ticket.
+    // - An unwind before this point drops the guard, which cancels.
+    if outcome.is_ok() {
+        graph_release.release();
+    } else {
+        drop(graph_release);
+    }
     if outcome.is_err() {
         if let Some(ticket) = &ticket {
             release(&state, &dto.owner_key, ticket)?;
@@ -263,6 +300,7 @@ fn begin_blocking(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn raw_scores_preserve_the_original_direct_f32_json_transport() {
         #[derive(serde::Serialize)]

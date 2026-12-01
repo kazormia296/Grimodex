@@ -2,9 +2,10 @@ import { getSchema } from "@tiptap/core";
 import { Node as ProseMirrorNode, type Schema } from "@tiptap/pm/model";
 import { EditorState } from "@tiptap/pm/state";
 import { getEditorExtensions } from "@/features/editor/extensions";
-import { loadSceneContent, getSceneVersion } from "@/features/tree/api";
+import { loadSceneFull } from "@/features/tree/api";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { persistSceneBody } from "@/features/editor/persistSceneBody";
+import { handOffSceneVersion } from "@/features/editor/sceneVersionHandoff";
 import { agentAcceptProseStage } from "@/features/agent-writes/prose";
 import { useTreeStore } from "@/features/tree/treeStore";
 import {
@@ -164,7 +165,13 @@ export async function autoApplyProseProposal(
   if (!isAuthoritative()) {
     return { applied: false, reason: "authority-changed" };
   }
-  const raw = await loadSceneContent(sceneId);
+  // 本文・未配置ビート・版は 1 回の読みで取る。未配置ビートは読んだ値をそのまま
+  // 書き戻す（画面の置き場は、読み込んでいない場面では空）。
+  const {
+    content: raw,
+    unplacedBeatsDoc,
+    version,
+  } = await loadSceneFull(sceneId);
 
   // Stale 検知: propose 時点の tree_nodes.version (prose_staging.base_version)
   // と現在の version を突き合わせる。saveSceneContent が本文書き込みごとに
@@ -188,14 +195,13 @@ export async function autoApplyProseProposal(
   // baseVersion の無い proposal (in-app 直接 enqueue = diff UI 専用) は比較
   // 不能なので従来動作を維持する。
   if (proposal.baseVersion !== undefined) {
-    const currentVersion = await getSceneVersion(sceneId);
     if (!isAuthoritative()) {
       return { applied: false, reason: "authority-changed" };
     }
-    if (currentVersion !== proposal.baseVersion) {
+    if (version !== proposal.baseVersion) {
       console.warn(
         `[autoApplyProse] stale base_version for scene ${sceneId}: ` +
-          `proposed at v${proposal.baseVersion}, scene is now v${currentVersion}; ` +
+          `proposed at v${proposal.baseVersion}, scene is now v${version}; ` +
           "leaving proposal for manual review",
       );
       useExternalWriteStore.getState().pushConflict({
@@ -266,9 +272,19 @@ export async function autoApplyProseProposal(
   // A live editor emits replay steps from onTransaction. This headless path
   // instead hands them to the Native body writer so body + canonical doc.step
   // + Narrative Change Feed are one atomic SQLite transaction.
-  await persistSceneBody(sceneId, nextDoc, {
+  // 版（baseVersion）は付けない。提案の確定が書込みより先なので、版で拒まれると
+  // 「確定済みなのに未反映」になる。
+  const persisted = await persistSceneBody(sceneId, nextDoc, {
     origin: "ai-apply",
     timelapseSteps: tr.steps.map((step) => step.toJSON()),
+    unplacedBeatsDoc,
+  });
+  // linear の画面は、下の写しでは版が進まない。本文と版を一緒に引き継ぐ。
+  handOffSceneVersion(sceneId, {
+    from: version,
+    to: persisted.contentVersion,
+    content: nextDoc.toJSON(),
+    unplacedBeatsDoc,
   });
 
   // If any live editor shows this scene (tab pane or linear-mode block),

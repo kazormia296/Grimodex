@@ -1,5 +1,7 @@
+import type { LegacyRunRecording } from "./ipc.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { getSchema } from "@tiptap/core";
 import { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
@@ -18,7 +20,17 @@ import {
   D2A_EGRESS_DENIED_MARKER,
 } from "./profileEgress.js";
 import { activateGateForTest } from "./profileActivation.test.support.js";
-import { nativeSqlPolicyV2 } from "./d2aSqlPolicyFixture.js";
+import { nativeSqlPolicyV3 } from "./d2aSqlPolicyFixture.js";
+import {
+  AGENT_APPROVAL_PROTECTED_TOOLS,
+  AGENT_APPROVAL_VERSIONED_TOOLS,
+} from "./agentApprovalProtectedTools.js";
+import type { AgentApprovalExpected } from "./agentApprovalProtectedTools.js";
+import {
+  AGENT_APPROVAL_CAPABILITY_TTL_MS,
+  createAgentApprovalExchange,
+} from "./agentApprovalExchange.js";
+import { FakeAgentRunApprovalPort } from "./agentRunApprovalPort.fake.js";
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<
@@ -67,10 +79,26 @@ vi.mock("./windows.js", () => ({
 
 const {
   applyMainOwnedAuthorshipMarks,
+  AGENT_TOOL_COMMANDS,
+  agentAuthorityRequestId,
+  agentToolInputDigest,
   bindRendererAuthorityForIpc,
+  consumeAgentAuthorityCapability,
+  consumeAndBindAgentAuthorityCapability,
+  isAgentToolPolicyAllowed,
+  prepareAgentAuthorityCapability,
   recordRendererHistoryJournalForIpc,
   registerIpcRouter,
 } = await import("./ipc.js");
+
+const AGENT_TOOL_MANIFEST = (
+  JSON.parse(
+    readFileSync(
+      new URL("../../agent-tool-manifest.json", import.meta.url),
+      "utf8",
+    ),
+  ) as { tools: Array<{ name: string; effect: string }> }
+).tools;
 
 function invokeHandler(): (
   event: { sender: unknown },
@@ -80,6 +108,16 @@ function invokeHandler(): (
   const handler = mocks.handlers.get(IPC.invoke);
   if (!handler) throw new Error("grim:invoke handler was not registered");
   return handler;
+}
+
+/**
+ * The raw `db_execute` result of Native (`serialize_profile_egress_db_result`
+ * in grimodex-node): every row is an object keyed by column name, with the
+ * internal result-kind marker still attached (Main strips it later, for the
+ * renderer only).
+ */
+function nativeDbReadResult(rows: Array<Record<string, unknown>>): string {
+  return JSON.stringify({ rows, __grimodexDbResultKind: "read" });
 }
 
 const activeNarrativeMaintenanceCiSeam: Extract<
@@ -103,11 +141,11 @@ async function issueAgentCapability(
   input: Record<string, unknown>,
   senderId: number,
 ): Promise<{
-  capability: string;
+  capability?: string;
   requestId: string;
-  chatMessageId: string;
-  executionId: string;
-  mainOwnedProvenanceId: string;
+  chatMessageId?: string;
+  executionId?: string;
+  mainOwnedProvenanceId?: string;
   expectedEntityId?: string;
 }> {
   const sendAgentMessage = vi.fn(async () =>
@@ -117,9 +155,12 @@ async function issueAgentCapability(
     }),
   );
   const dbExecute = vi.fn(async () =>
-    JSON.stringify({
-      rows: [[JSON.stringify({ preset: "full" })]],
-    }),
+    nativeDbReadResult([
+      {
+        ai_policy:
+          '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}',
+      },
+    ]),
   );
   registerIpcRouter(
     {
@@ -159,7 +200,7 @@ async function issueAgentCapability(
   if (!envelope.ok) throw new Error(envelope.error);
   const grant = (
     envelope.value as {
-      agentAuthorityCapabilities: Record<
+      agentAuthorityCapabilities?: Record<
         string,
         {
           capability: string;
@@ -170,7 +211,7 @@ async function issueAgentCapability(
         }
       >;
     }
-  ).agentAuthorityCapabilities["call-1"];
+  ).agentAuthorityCapabilities?.["call-1"];
   const requestId = `agent-tool:${createHash("sha256")
     .update(`${toolName}\0p1\0call-1`)
     .digest("hex")}`;
@@ -195,6 +236,62 @@ function agentCapabilityPayload(
   };
 }
 
+function prepareApprovalCapability(
+  toolName: string,
+  input: Record<string, unknown>,
+  approvedBaseVersions:
+    | readonly {
+        readonly id: string;
+        readonly version: number;
+      }[]
+    | null,
+  senderId = 719,
+  expected: AgentApprovalExpected | null = null,
+  includeApprovedTarget = true,
+) {
+  const canonicalInputDigest = agentToolInputDigest(toolName, input);
+  if (!canonicalInputDigest) throw new Error("unsupported test input");
+  const prepared = prepareAgentAuthorityCapability({
+    senderId,
+    projectId: "p1",
+    toolName,
+    toolCallId: "call-1",
+    executionId: `execution-${toolName}`,
+    chatMessageId: `assistant-${toolName}`,
+    model: "gpt-test",
+    modelInput: input,
+    canonicalInputDigest,
+    ttlMs: AGENT_APPROVAL_CAPABILITY_TTL_MS,
+    origin: "approval-exchange",
+    ...(includeApprovedTarget
+      ? { approvedTarget: { baseVersions: approvedBaseVersions, expected } }
+      : {}),
+  });
+  if (!prepared) throw new Error("could not prepare test capability");
+  prepared.activate();
+  return {
+    ...prepared.grant,
+    requestId: agentAuthorityRequestId(toolName, "p1", "call-1"),
+  };
+}
+
+function policyRow(structureWrite: boolean, bodyWrite: boolean) {
+  return nativeDbReadResult([
+    {
+      ai_policy: JSON.stringify({
+        preset: "custom",
+        toggles: {
+          chat: true,
+          analysis: true,
+          knowledgeWrite: true,
+          structureWrite,
+          bodyWrite,
+        },
+      }),
+    },
+  ]);
+}
+
 beforeEach(() => {
   mocks.handlers.clear();
   vi.clearAllMocks();
@@ -203,7 +300,1103 @@ beforeEach(() => {
 
 afterEach(() => {
   delete process.env.GRIMODEX_WORKSPACE_OPEN_TRACE;
+  vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+describe("Agent approval capability exchange helpers", () => {
+  it.each([
+    ["structureWrite", null, false],
+    ["bodyWrite", "Opening scene", false],
+    ["bodyWrite", null, true],
+    ["none", "Opening scene", true],
+    ["unreadable", null, false],
+    ["expires during read", null, false],
+  ] as const)(
+    "rechecks current policy at IPC consumption, restriction=%s synopsis=%j",
+    async (restriction, synopsis, allowed) => {
+      const dbExecute = vi.fn(async () => policyRow(true, true));
+      const aiTreePlanApply = vi.fn(async () =>
+        JSON.stringify({ createdIds: ["scene-1"] }),
+      );
+      registerIpcRouter({
+        dbExecute,
+        aiTreePlanApply,
+      } as unknown as NapiBackendLike);
+      const op = {
+        op: "create",
+        tempId: "tmp:scene",
+        parentRef: null,
+        nodeType: "scene",
+        title: "Opening",
+        ...(synopsis === null ? {} : { synopsis }),
+      };
+      const modelInput = { kind: "scaffold", ops: [op] };
+      const grant = prepareApprovalCapability(
+        "apply_ai_tree_plan",
+        modelInput,
+        null,
+      );
+      const payload = agentCapabilityPayload(grant, {
+        ...modelInput,
+        sessionId: "session",
+        surface: "in-app-agent",
+        updatedAt: "2026-11-29T00:00:00Z",
+        model: "gpt-test",
+        traceId: null,
+        creates: [
+          {
+            tempId: op.tempId,
+            id: "scene-1",
+            nodeType: op.nodeType,
+            title: op.title,
+            sortOrder: "a0",
+            synopsis,
+            parentId: null,
+          },
+        ],
+        updates: [],
+        redo: false,
+        undoJournalId: null,
+        originalTransactionId: null,
+      });
+      const invoke = () =>
+        invokeHandler()({ sender: { id: 719 } }, "ai_tree_plan_apply", {
+          payload,
+        });
+
+      if (restriction === "unreadable") {
+        dbExecute.mockRejectedValue(new Error("policy read unavailable"));
+      } else if (restriction === "expires during read") {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        dbExecute.mockImplementationOnce(async () => {
+          await Promise.resolve();
+          vi.setSystemTime(Date.now() + AGENT_APPROVAL_CAPABILITY_TTL_MS + 1);
+          return policyRow(true, true);
+        });
+      } else {
+        dbExecute.mockResolvedValue(
+          policyRow(
+            restriction !== "structureWrite",
+            restriction !== "bodyWrite",
+          ),
+        );
+      }
+      expect((await invoke()).ok).toBe(allowed);
+      expect(dbExecute).toHaveBeenCalledTimes(1);
+      expect(aiTreePlanApply).toHaveBeenCalledTimes(allowed ? 1 : 0);
+
+      dbExecute.mockResolvedValue(policyRow(true, true));
+      expect((await invoke()).ok).toBe(false);
+      expect(aiTreePlanApply).toHaveBeenCalledTimes(allowed ? 1 : 0);
+    },
+  );
+
+  it.each(["sender", "window", "workspace"] as const)(
+    "refuses a grant when the %s changes during its policy read",
+    async (changed) => {
+      const { BrowserWindow } = await import("electron");
+      let senderDestroyed = false;
+      let windowDestroyed = false;
+      const sender = { id: 719, isDestroyed: () => senderDestroyed };
+      const dbExecute = vi.fn(async () => policyRow(true, true));
+      const agentForeshadowCreate = vi.fn(async () =>
+        JSON.stringify({ entityId: "foreshadow", undoJournalId: "journal" }),
+      );
+      const backend = {
+        dbExecute,
+        agentForeshadowCreate,
+        initializeProfileEgress: async () =>
+          JSON.stringify({
+            profileId: "profile",
+            callerEpoch: 1,
+            restricted: false,
+            handlesInvalidated: false,
+            inFlightStopped: true,
+            sqlPolicy: nativeSqlPolicyV3(),
+          }),
+        registerProfileEgressCaller: vi.fn(),
+        invalidateProfileEgressCallers: vi.fn(),
+      } as unknown as NapiBackendLike;
+      const gate = await createProfileEgressGate(backend);
+      gate.observeBackendEvent?.("workspace:opened", { path: "/first" });
+      const original = gate.issueCallerIdentity(sender.id);
+      registerIpcRouter(backend, {}, undefined, undefined, undefined, gate);
+      const input = { title: "Opening clue" };
+      const grant = prepareApprovalCapability(
+        "create_foreshadow",
+        input,
+        null,
+        sender.id,
+      );
+      const payload = agentCapabilityPayload(grant, {
+        ...input,
+        sessionId: "session",
+        foreshadowId: grant.expectedEntityId,
+        originalTransactionId: null,
+        undoJournalId: null,
+      });
+      const invoke = () =>
+        invokeHandler()({ sender }, "agent_foreshadow_create", { payload });
+      let returnPolicy!: (value: string) => void;
+      const policy = new Promise<string>((resolve) => {
+        returnPolicy = resolve;
+      });
+      dbExecute.mockReturnValueOnce(policy);
+      const fromWebContents = vi.mocked(BrowserWindow.fromWebContents);
+      const previous = fromWebContents.getMockImplementation() ?? (() => null);
+      try {
+        fromWebContents.mockReturnValue({
+          isDestroyed: () => windowDestroyed,
+        } as InstanceType<typeof BrowserWindow>);
+        const first = invoke();
+        await vi.waitFor(() => expect(dbExecute).toHaveBeenCalledOnce());
+        if (changed === "workspace") {
+          gate.observeBackendEvent?.("workspace:opened", { path: "/second" });
+          expect(gate.isIssuedCallerIdentity(original)).toBe(false);
+        } else if (changed === "sender") {
+          senderDestroyed = true;
+        } else {
+          windowDestroyed = true;
+        }
+        returnPolicy(policyRow(true, true));
+        expect((await first).ok).toBe(false);
+        expect(agentForeshadowCreate).not.toHaveBeenCalled();
+
+        senderDestroyed = false;
+        windowDestroyed = false;
+        expect((await invoke()).ok).toBe(false);
+        expect(agentForeshadowCreate).not.toHaveBeenCalled();
+      } finally {
+        fromWebContents.mockImplementation(previous);
+      }
+    },
+  );
+
+  it("pins the 14 protected tools to both main commands and the manifest effects", () => {
+    const protectedTools = [...AGENT_APPROVAL_PROTECTED_TOOLS].sort();
+    expect(protectedTools).toHaveLength(14);
+    expect(protectedTools).toEqual(
+      Object.keys(AGENT_TOOL_COMMANDS)
+        .filter((toolName) => toolName !== "propose_scene_body")
+        .sort(),
+    );
+    expect([...AGENT_APPROVAL_VERSIONED_TOOLS].sort()).toEqual([
+      "apply_ai_tree_plan",
+      "delete_event",
+      "set_event_participants",
+      "update_codex_entry",
+      "update_event",
+      "update_foreshadow",
+    ]);
+    expect(protectedTools).toEqual(
+      AGENT_TOOL_MANIFEST.filter(
+        (tool) => tool.effect === "mutate" || tool.effect === "destructive",
+      )
+        .map((tool) => tool.name)
+        .sort(),
+    );
+  });
+
+  it("exports the tool policy lookup and secret-aware input digest", async () => {
+    const backend = {
+      dbExecute: vi.fn(async () =>
+        nativeDbReadResult([
+          {
+            ai_policy:
+              '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":false}}',
+          },
+        ]),
+      ),
+    } as unknown as NapiBackendLike;
+
+    expect(await isAgentToolPolicyAllowed(backend, "p1", "update_event")).toBe(
+      false,
+    );
+    expect(await isAgentToolPolicyAllowed(backend, "p1", "unknown_tool")).toBe(
+      false,
+    );
+    expect(backend.dbExecute).toHaveBeenCalledTimes(1);
+    expect(
+      agentToolInputDigest("create_event", { title: "event", secret: true }),
+    ).toBe(null);
+    expect(agentToolInputDigest("create_event", { title: "event" })).toEqual(
+      expect.any(String),
+    );
+  });
+
+  it("activates exchange capabilities only on demand and enforces their 60-second one-shot TTL", () => {
+    vi.useFakeTimers();
+    expect(AGENT_APPROVAL_CAPABILITY_TTL_MS).toBe(60_000);
+    const input = { title: "from model" };
+    const canonicalInputDigest = agentToolInputDigest(
+      "create_foreshadow",
+      input,
+    );
+    if (!canonicalInputDigest) throw new Error("test input rejected");
+    const prepare = (senderId: number, toolCallId: string) => {
+      const prepared = prepareAgentAuthorityCapability({
+        senderId,
+        projectId: "p1",
+        toolName: "create_foreshadow",
+        toolCallId,
+        executionId: `execution-${toolCallId}`,
+        chatMessageId: `assistant-${toolCallId}`,
+        model: "gpt-test",
+        modelInput: input,
+        canonicalInputDigest,
+        ttlMs: AGENT_APPROVAL_CAPABILITY_TTL_MS,
+        origin: "approval-exchange",
+        approvedTarget: { baseVersions: [], expected: null },
+      });
+      if (!prepared) throw new Error("test capability was not prepared");
+      const grant = {
+        ...prepared.grant,
+        requestId: agentAuthorityRequestId(
+          "create_foreshadow",
+          "p1",
+          toolCallId,
+        ),
+      };
+      return {
+        prepared,
+        payload: agentCapabilityPayload(grant, {
+          toolCallId,
+          title: "from model",
+        }),
+      };
+    };
+    const { prepared, payload } = prepare(720, "call-1");
+    expect(
+      consumeAgentAuthorityCapability("agent_foreshadow_create", payload, 720),
+    ).toBeNull();
+
+    prepared.activate();
+    expect(
+      consumeAgentAuthorityCapability("agent_foreshadow_create", payload, 720),
+    ).toMatchObject({
+      origin: "approval-exchange",
+      approvedTarget: { baseVersions: [], expected: null },
+    });
+    expect(
+      consumeAgentAuthorityCapability("agent_foreshadow_create", payload, 720),
+    ).toBeNull();
+
+    const within = prepare(721, "call-2");
+    within.prepared.activate();
+    vi.advanceTimersByTime(AGENT_APPROVAL_CAPABILITY_TTL_MS - 1);
+    expect(
+      consumeAgentAuthorityCapability(
+        "agent_foreshadow_create",
+        within.payload,
+        721,
+      ),
+    ).not.toBeNull();
+
+    const expires = prepare(722, "call-3");
+    expires.prepared.activate();
+    vi.advanceTimersByTime(60_000);
+    expect(
+      consumeAgentAuthorityCapability(
+        "agent_foreshadow_create",
+        expires.payload,
+        722,
+      ),
+    ).toBeNull();
+
+    const revoked = prepare(723, "call-4");
+    revoked.prepared.activate();
+    revoked.prepared.revoke();
+    expect(
+      consumeAgentAuthorityCapability(
+        "agent_foreshadow_create",
+        revoked.payload,
+        723,
+      ),
+    ).toBeNull();
+  });
+
+  it("keeps the existing response-time issuer at five minutes", async () => {
+    vi.useFakeTimers();
+    const grant = await issueAgentCapability(
+      "create_foreshadow",
+      { title: "from model" },
+      722,
+    );
+    const payload = agentCapabilityPayload(grant, { title: "from model" });
+    vi.advanceTimersByTime(5 * 60 * 1000 - 1);
+    expect(
+      consumeAgentAuthorityCapability("agent_foreshadow_create", payload, 722),
+    ).not.toBeNull();
+
+    const expired = await issueAgentCapability(
+      "create_foreshadow",
+      { title: "from model" },
+      723,
+    );
+    vi.advanceTimersByTime(5 * 60 * 1000);
+    expect(
+      consumeAgentAuthorityCapability(
+        "agent_foreshadow_create",
+        agentCapabilityPayload(expired, { title: "from model" }),
+        723,
+      ),
+    ).toBeNull();
+  });
+
+  it.each([
+    [
+      "update_codex_entry",
+      "agent_codex_update",
+      { id: "entry-1", summary: "edit" },
+      { entryId: "entry-1", baseVersion: 99, summary: "edit" },
+      "entry-1",
+    ],
+    [
+      "update_foreshadow",
+      "agent_foreshadow_update",
+      { id: "foreshadow-1", baseVersion: 3, title: "edit" },
+      { foreshadowId: "foreshadow-1", baseVersion: 3, title: "edit" },
+      "foreshadow-1",
+    ],
+    [
+      "update_event",
+      "agent_event_update",
+      { eventId: "event-1", title: "edit" },
+      { eventId: "event-1", baseVersion: 99, title: "edit" },
+      "event-1",
+    ],
+    [
+      "set_event_participants",
+      "agent_event_set_participants",
+      { eventId: "event-1", codexEntryIds: ["entry-1"] },
+      { eventId: "event-1", codexEntryIds: ["entry-1"], baseVersion: 99 },
+      "event-1",
+    ],
+  ] as const)(
+    "binds %s to the approved Native version",
+    (toolName, command, input, payloadFields, id) => {
+      const grant = prepareApprovalCapability(toolName, input, [
+        { id, version: 42 },
+      ]);
+      const bound = bindRendererAuthorityForIpc(
+        command,
+        {
+          payload: agentCapabilityPayload(grant, payloadFields),
+        },
+        719,
+      ).payload as Record<string, unknown>;
+
+      expect(bound.authorityRoute).toBe("interactive-agent-command");
+      expect(bound.baseVersion).toBe(42);
+    },
+  );
+
+  it("uses the approved event version and frozen child snapshot for deletion", () => {
+    const input = { eventId: "event-1" };
+    const children = {
+      participants: [{ codexEntryId: "p", role: null }],
+      sceneLinks: [{ sceneId: "s", linkIncarnation: "" }],
+      effectEventIds: ["effect"],
+      causeEventIds: ["cause"],
+    };
+    const snapshot = structuredClone(children);
+    const grant = prepareApprovalCapability(
+      "delete_event",
+      input,
+      [{ id: input.eventId, version: 42 }],
+      719,
+      { kind: "delete_event", ...children },
+    );
+    children.participants[0]!.codexEntryId = "changed";
+    children.effectEventIds.length = 0;
+    const bound = bindRendererAuthorityForIpc(
+      "agent_event_delete",
+      {
+        payload: agentCapabilityPayload(grant, {
+          ...input,
+          baseVersion: 99,
+          expected: { participants: [] },
+        }),
+      },
+      719,
+    ).payload as Record<string, unknown>;
+    expect(bound.authorityRoute).toBe("interactive-agent-command");
+    expect(bound.baseVersion).toBe(42);
+    expect(bound.expected).toStrictEqual(snapshot);
+  });
+
+  it.each([
+    null,
+    {
+      kind: "event_relation",
+      related: false,
+      causeVersion: 1,
+      effectVersion: 2,
+    },
+    {
+      kind: "delete_event",
+      participants: [],
+      sceneLinks: [],
+      causeEventIds: [],
+    },
+  ])(
+    "refuses an event deletion with incomplete or unrelated approval evidence",
+    (expected) => {
+      const input = { eventId: "event-1" };
+      const grant = prepareApprovalCapability(
+        "delete_event",
+        input,
+        [{ id: input.eventId, version: 42 }],
+        719,
+        expected as AgentApprovalExpected | null,
+      );
+      const bound = bindRendererAuthorityForIpc(
+        "agent_event_delete",
+        {
+          payload: agentCapabilityPayload(grant, input),
+        },
+        719,
+      ).payload as Record<string, unknown>;
+      expect(bound.authorityRoute).toBe("");
+    },
+  );
+
+  it("discards renderer-provided deletion expectations on the response-time path", async () => {
+    const input = { eventId: "event-1" };
+    const grant = await issueAgentCapability("delete_event", input, 722);
+    const bound = bindRendererAuthorityForIpc(
+      "agent_event_delete",
+      {
+        payload: agentCapabilityPayload(grant, {
+          ...input,
+          baseVersion: 1,
+          expected: { sceneLinks: [] },
+        }),
+      },
+      722,
+    ).payload as Record<string, unknown>;
+    expect(bound.authorityRoute).toBe("interactive-agent-command");
+    expect(bound).not.toHaveProperty("expected");
+  });
+
+  it.each([
+    "event_delete",
+    "scene_event_link",
+    "scene_event_unlink",
+    "event_relation_add",
+    "event_relation_remove",
+  ])("omits approval-only expectations on the manual %s path", (command) => {
+    const payload = {
+      projectId: "p1",
+      origin: "human",
+      eventId: "event-1",
+      requestId: "r1",
+      baseVersion: 3,
+    };
+    const clean = bindRendererAuthorityForIpc(command, { payload }, 731);
+    const fromRenderer = bindRendererAuthorityForIpc(
+      command,
+      {
+        payload: { ...payload, expected: { forged: true } },
+      },
+      731,
+    );
+    expect(clean.payload).toMatchObject({
+      authorityRoute: "human-direct",
+      baseVersion: 3,
+    });
+    expect(fromRenderer.payload).toEqual(clean.payload);
+  });
+
+  it("replaces every tree update baseVersion with its approved version", () => {
+    const ops = [{ op: "rename", nodeId: "node-1", title: "Renamed" }];
+    const grant = prepareApprovalCapability(
+      "apply_ai_tree_plan",
+      { kind: "reorganize", ops },
+      [{ id: "node-1", version: 27 }],
+    );
+    const bound = bindRendererAuthorityForIpc(
+      "ai_tree_plan_apply",
+      {
+        payload: agentCapabilityPayload(grant, {
+          kind: "reorganize",
+          ops,
+          creates: [],
+          updates: [
+            {
+              id: "node-1",
+              placement: null,
+              title: "Renamed",
+              baseVersion: 99,
+            },
+          ],
+          redo: false,
+        }),
+      },
+      719,
+    ).payload as {
+      authorityRoute?: string;
+      updates?: Array<{ baseVersion?: number }>;
+    };
+
+    expect(bound.authorityRoute).toBe("interactive-agent-command");
+    expect(bound.updates?.[0]?.baseVersion).toBe(27);
+  });
+
+  it.each([
+    ["move only", [{ op: "move", nodeId: "node-1" }], false],
+    [
+      "create and move",
+      [
+        {
+          op: "create",
+          tempId: "tmp:scene",
+          parentRef: null,
+          nodeType: "scene",
+          title: "Opening",
+        },
+        { op: "move", nodeId: "node-1" },
+      ],
+      false,
+    ],
+    [
+      "create and rename",
+      [
+        {
+          op: "create",
+          tempId: "tmp:scene",
+          parentRef: null,
+          nodeType: "scene",
+          title: "Opening",
+        },
+        { op: "rename", nodeId: "node-1" },
+      ],
+      false,
+    ],
+    ["unknown op", [{ op: "delete", nodeId: "node-1" }], false],
+    ["rename without nodeId", [{ op: "rename" }], false],
+    ["empty ops", [], false],
+    [
+      "create only",
+      [
+        {
+          op: "create",
+          tempId: "tmp:scene",
+          parentRef: null,
+          nodeType: "scene",
+          title: "Opening",
+        },
+      ],
+      true,
+    ],
+  ] as const)(
+    "tree plan capability version rule: %s",
+    (_label, ops, accepted) => {
+      const grant = prepareApprovalCapability(
+        "apply_ai_tree_plan",
+        { kind: "scaffold", ops },
+        null,
+      );
+      const creates = ops.some((op) => op.op === "create")
+        ? [
+            {
+              tempId: "tmp:scene",
+              id: "tree-node-1",
+              parentId: null,
+              nodeType: "scene",
+              title: "Opening",
+            },
+          ]
+        : [];
+      const bound = bindRendererAuthorityForIpc(
+        "ai_tree_plan_apply",
+        {
+          payload: agentCapabilityPayload(grant, {
+            kind: "scaffold",
+            ops,
+            creates,
+            updates: [],
+          }),
+        },
+        719,
+      ).payload as Record<string, unknown>;
+      expect(bound.authorityRoute).toBe(
+        accepted ? "interactive-agent-command" : "",
+      );
+    },
+  );
+
+  it("binds a create-only tree plan without versions and rejects unversioned updates", () => {
+    const ops = [
+      {
+        op: "create",
+        tempId: "tmp:scene",
+        parentRef: null,
+        nodeType: "scene",
+        title: "Opening",
+      },
+    ];
+    const createGrant = prepareApprovalCapability(
+      "apply_ai_tree_plan",
+      { kind: "scaffold", ops },
+      null,
+    );
+    const createBound = bindRendererAuthorityForIpc(
+      "ai_tree_plan_apply",
+      {
+        payload: agentCapabilityPayload(createGrant, {
+          kind: "scaffold",
+          ops,
+          creates: [
+            {
+              tempId: "tmp:scene",
+              id: "tree-node-1",
+              parentId: null,
+              nodeType: "scene",
+              title: "Opening",
+            },
+          ],
+          updates: [],
+        }),
+      },
+      719,
+    ).payload as { authorityRoute?: string };
+    expect(createBound.authorityRoute).toBe("interactive-agent-command");
+
+    const updateGrant = prepareApprovalCapability(
+      "apply_ai_tree_plan",
+      {
+        kind: "reorganize",
+        ops: [{ op: "rename", nodeId: "node-1", title: "Renamed" }],
+      },
+      null,
+    );
+    const updateBound = bindRendererAuthorityForIpc(
+      "ai_tree_plan_apply",
+      {
+        payload: agentCapabilityPayload(updateGrant, {
+          kind: "reorganize",
+          ops: [{ op: "rename", nodeId: "node-1", title: "Renamed" }],
+          creates: [],
+          updates: [{ id: "node-1", placement: null, title: "Renamed" }],
+        }),
+      },
+      719,
+    ).payload as { authorityRoute?: string };
+    expect(updateBound.authorityRoute).toBe("");
+  });
+
+  it("revokes the real IPC capability when Stop follows approval", async () => {
+    const port = new FakeAgentRunApprovalPort();
+    const control = prepareApprovalCapability(
+      "update_codex_entry",
+      { id: "entry-stop", summary: "Updated" },
+      [{ id: "entry-stop", version: 4 }],
+    );
+    expect(
+      consumeAgentAuthorityCapability(
+        "agent_codex_update",
+        agentCapabilityPayload(control, {
+          toolCallId: "call-1",
+          entryId: "entry-stop",
+          summary: "Updated",
+          baseVersion: 4,
+        }),
+        719,
+      ),
+    ).not.toBeNull();
+    port.createRunningRun("run-stop");
+    const modelInput = { id: "entry-stop", summary: "Updated" };
+    const target = {
+      summary: "Update entry",
+      basis: null,
+      baseVersions: [{ id: "entry-stop", version: 4 }],
+      expected: null,
+    } as const;
+    const run = {
+      runId: "run-stop",
+      transact: <T>(op: (version: number) => Promise<T>) =>
+        op(port.readRun("run-stop").version),
+    };
+    await port.appendToolCalls("run-stop", [
+      {
+        toolCallId: "call-stop",
+        name: "update_codex_entry",
+        canonicalArgs: modelInput,
+        argsDigest: agentToolInputDigest("update_codex_entry", modelInput)!,
+        executionId: "execution-stop",
+        chatMessageId: "message-stop",
+        mainOwnedProvenanceId: "",
+        model: "gpt-test",
+        capabilityState: "not_issued",
+        executionState: "pending",
+      },
+    ]);
+    const controller = new AbortController();
+    const exchange = createAgentApprovalExchange({
+      port,
+      isPolicyAllowed: () => true,
+      inputDigest: (name, input) => agentToolInputDigest(name, input),
+      readTarget: () => target,
+      prepareCapability: (request, approvedTarget) => {
+        const prepared = prepareAgentAuthorityCapability({
+          senderId: request.senderId,
+          projectId: request.projectId,
+          toolName: request.toolName,
+          toolCallId: request.toolCallId,
+          executionId: request.executionId,
+          chatMessageId: request.chatMessageId,
+          model: request.model,
+          modelInput: request.modelInput,
+          canonicalInputDigest: agentToolInputDigest(
+            request.toolName,
+            request.modelInput,
+          )!,
+          ttlMs: AGENT_APPROVAL_CAPABILITY_TTL_MS,
+          origin: "approval-exchange",
+          approvedTarget: {
+            baseVersions: approvedTarget.baseVersions,
+            expected: approvedTarget.expected,
+          },
+        });
+        return prepared;
+      },
+      onPending: () => {},
+      setTimer: () => () => {},
+      newId: () => "interaction-stop",
+    });
+    const request = {
+      senderId: 719,
+      projectId: "p1",
+      executionId: "execution-stop",
+      chatMessageId: "message-stop",
+      toolCallId: "call-stop",
+      toolName: "update_codex_entry",
+      model: "gpt-test",
+      modelInput,
+      observed: target,
+      run,
+      signal: controller.signal,
+    };
+    const completion = exchange.request(request);
+    await vi.waitFor(() =>
+      expect(port.readRun("run-stop").status).toBe("waiting_approval"),
+    );
+    exchange.resolve({
+      interactionId: "interaction-stop",
+      senderId: 719,
+      projectId: "p1",
+      decision: "approved",
+    });
+    const result = await completion;
+    expect(result.kind).toBe("approved");
+    if (result.kind !== "approved") return;
+    controller.abort();
+    const payload = agentCapabilityPayload(
+      {
+        ...result.grant,
+        requestId: agentAuthorityRequestId(
+          "update_codex_entry",
+          "p1",
+          "call-stop",
+        ),
+      },
+      {
+        toolCallId: "call-stop",
+        entryId: "entry-stop",
+        summary: "Updated",
+        baseVersion: 4,
+      },
+    );
+    expect(
+      consumeAgentAuthorityCapability("agent_codex_update", payload, 719),
+    ).toBeNull();
+
+    port.createRunningRun("run-failed");
+    await port.appendToolCalls("run-failed", [
+      {
+        toolCallId: "call-failed",
+        name: "update_codex_entry",
+        canonicalArgs: modelInput,
+        argsDigest: agentToolInputDigest("update_codex_entry", modelInput)!,
+        executionId: "execution-failed",
+        chatMessageId: "message-failed",
+        mainOwnedProvenanceId: "",
+        model: "gpt-test",
+        capabilityState: "not_issued",
+        executionState: "pending",
+      },
+    ]);
+    const secondExchange = createAgentApprovalExchange({
+      port,
+      isPolicyAllowed: () => true,
+      inputDigest: (name, input) => agentToolInputDigest(name, input),
+      readTarget: () => target,
+      prepareCapability: (inputRequest, approvedTarget) => {
+        const prepared = prepareAgentAuthorityCapability({
+          senderId: inputRequest.senderId,
+          projectId: inputRequest.projectId,
+          toolName: inputRequest.toolName,
+          toolCallId: inputRequest.toolCallId,
+          executionId: inputRequest.executionId,
+          chatMessageId: inputRequest.chatMessageId,
+          model: inputRequest.model,
+          modelInput: inputRequest.modelInput,
+          canonicalInputDigest: agentToolInputDigest(
+            inputRequest.toolName,
+            inputRequest.modelInput,
+          )!,
+          ttlMs: AGENT_APPROVAL_CAPABILITY_TTL_MS,
+          origin: "approval-exchange",
+          approvedTarget: {
+            baseVersions: approvedTarget.baseVersions,
+            expected: approvedTarget.expected,
+          },
+        });
+        return prepared;
+      },
+      onPending: () => {},
+      setTimer: () => () => {},
+      newId: () => "interaction-failed",
+    });
+    const failedRequest = {
+      ...request,
+      executionId: "execution-failed",
+      chatMessageId: "message-failed",
+      toolCallId: "call-failed",
+      run: {
+        runId: "run-failed",
+        transact: <T>(op: (version: number) => Promise<T>) =>
+          op(port.readRun("run-failed").version),
+      },
+      signal: new AbortController().signal,
+    };
+    const secondCompletion = secondExchange.request(failedRequest);
+    await vi.waitFor(() =>
+      expect(port.readRun("run-failed").status).toBe("waiting_approval"),
+    );
+    secondExchange.resolve({
+      interactionId: "interaction-failed",
+      senderId: 719,
+      projectId: "p1",
+      decision: "approved",
+    });
+    const failedResult = await secondCompletion;
+    expect(failedResult.kind).toBe("approved");
+    if (failedResult.kind !== "approved") return;
+    await secondExchange.recordExecution(
+      "run-failed",
+      "execution-failed",
+      "call-failed",
+      "failed",
+    );
+    expect(
+      consumeAgentAuthorityCapability(
+        "agent_codex_update",
+        agentCapabilityPayload(
+          {
+            ...failedResult.grant,
+            requestId: agentAuthorityRequestId(
+              "update_codex_entry",
+              "p1",
+              "call-failed",
+            ),
+          },
+          {
+            toolCallId: "call-failed",
+            entryId: "entry-stop",
+            summary: "Updated",
+            baseVersion: 4,
+          },
+        ),
+        719,
+      ),
+    ).toBeNull();
+  });
+
+  it.each([
+    [
+      "stamp_scene_event",
+      "agent_scene_event_link",
+      { sceneId: "scene-1", eventId: "event-1" },
+      {
+        kind: "scene_event_link",
+        linkIncarnation: "link-incarnation-1",
+        eventVersion: 9,
+      },
+    ],
+    [
+      "unstamp_scene_event",
+      "agent_scene_event_unlink",
+      { sceneId: "scene-1", eventId: "event-1" },
+      {
+        kind: "scene_event_link",
+        linkIncarnation: null,
+        eventVersion: 9,
+      },
+    ],
+    [
+      "unstamp_scene_event",
+      "agent_scene_event_unlink",
+      { sceneId: "scene-1", eventId: "event-1" },
+      {
+        kind: "scene_event_link",
+        linkIncarnation: "",
+        eventVersion: 9,
+      },
+    ],
+    [
+      "add_event_relation",
+      "agent_event_relation_add",
+      { causeEventId: "cause-1", effectEventId: "effect-1" },
+      {
+        kind: "event_relation",
+        related: false,
+        causeVersion: 5,
+        effectVersion: 7,
+      },
+    ],
+    [
+      "remove_event_relation",
+      "agent_event_relation_remove",
+      { causeEventId: "cause-1", effectEventId: "effect-1" },
+      {
+        kind: "event_relation",
+        related: true,
+        causeVersion: 5,
+        effectVersion: 7,
+      },
+    ],
+  ] as const)(
+    "binds %s expected state from the approved target",
+    (toolName, command, input, expected) => {
+      const grant = prepareApprovalCapability(
+        toolName,
+        input,
+        [],
+        719,
+        expected,
+      );
+      const bound = bindRendererAuthorityForIpc(
+        command,
+        {
+          payload: agentCapabilityPayload(grant, {
+            ...input,
+            expected: { forged: true },
+          }),
+        },
+        719,
+      ).payload as Record<string, unknown>;
+
+      expect(bound.authorityRoute).toBe("interactive-agent-command");
+      const { kind: _kind, ...nativeExpected } = expected;
+      expect(bound.expected).toStrictEqual(nativeExpected);
+    },
+  );
+
+  it("rejects exchange binding when any versioned tool lacks an approved target version", () => {
+    const missingVersionCases = [
+      [
+        "update_codex_entry",
+        "agent_codex_update",
+        { id: "entry-1", summary: "edit" },
+        { entryId: "entry-1", summary: "edit" },
+      ],
+      [
+        "update_foreshadow",
+        "agent_foreshadow_update",
+        { id: "foreshadow-1", baseVersion: 3, title: "edit" },
+        { foreshadowId: "foreshadow-1", baseVersion: 3, title: "edit" },
+      ],
+      [
+        "update_event",
+        "agent_event_update",
+        { eventId: "event-1", title: "edit" },
+        { eventId: "event-1", baseVersion: 99, title: "edit" },
+      ],
+      [
+        "delete_event",
+        "agent_event_delete",
+        { eventId: "event-1" },
+        { eventId: "event-1", baseVersion: 99 },
+      ],
+      [
+        "set_event_participants",
+        "agent_event_set_participants",
+        { eventId: "event-1", codexEntryIds: ["entry-1"] },
+        { eventId: "event-1", codexEntryIds: ["entry-1"], baseVersion: 99 },
+      ],
+      [
+        "apply_ai_tree_plan",
+        "ai_tree_plan_apply",
+        {
+          kind: "reorganize",
+          ops: [{ op: "rename", nodeId: "node-1", title: "Renamed" }],
+        },
+        {
+          kind: "reorganize",
+          ops: [{ op: "rename", nodeId: "node-1", title: "Renamed" }],
+          creates: [],
+          updates: [{ id: "node-1", placement: null, title: "Renamed" }],
+        },
+      ],
+    ] as const;
+    for (const [
+      toolName,
+      command,
+      input,
+      payloadFields,
+    ] of missingVersionCases) {
+      for (const [versions, includeApprovedTarget] of [
+        [[], true],
+        [null, true],
+        [[], false],
+      ] as const) {
+        const grant = prepareApprovalCapability(
+          toolName,
+          input,
+          versions,
+          719,
+          null,
+          includeApprovedTarget,
+        );
+        const bound = bindRendererAuthorityForIpc(
+          command,
+          {
+            payload: agentCapabilityPayload(grant, payloadFields),
+          },
+          719,
+        ).payload as { authorityRoute?: string };
+        expect(bound.authorityRoute).toBe("");
+      }
+    }
+
+    const invalidVersion = prepareApprovalCapability(
+      "delete_event",
+      { eventId: "event-1" },
+      [{ id: "event-1", version: 1.5 }],
+      719,
+      {
+        kind: "delete_event",
+        participants: [],
+        sceneLinks: [],
+        effectEventIds: [],
+        causeEventIds: [],
+      },
+    );
+    const invalidBound = bindRendererAuthorityForIpc(
+      "agent_event_delete",
+      {
+        payload: agentCapabilityPayload(invalidVersion, {
+          eventId: "event-1",
+          baseVersion: 99,
+        }),
+      },
+      719,
+    ).payload as { authorityRoute?: string };
+    expect(invalidBound.authorityRoute).toBe("");
+  });
 });
 
 describe("registerIpcRouter fail-soft logging", () => {
@@ -249,6 +1442,62 @@ describe("registerIpcRouter fail-soft logging", () => {
       "",
     );
   });
+
+  it("binds entity_tags_set to human-direct or import-apply only", () => {
+    const tagsPayload = (origin: string) => ({
+      payload: {
+        projectId: "p1",
+        requestId: `tags-${origin}`,
+        sessionId: "renderer-session",
+        eventUid: `tags-${origin}:event`,
+        origin,
+        originalTransactionId: null,
+        undoJournalId: null,
+        entityKind: "codex",
+        entityId: "entry-1",
+        tagIds: [],
+        updatedAt: null,
+      },
+    });
+    const routeOf = (origin: string) =>
+      (
+        bindRendererAuthorityForIpc("entity_tags_set", tagsPayload(origin))
+          .payload as { authorityRoute?: string }
+      ).authorityRoute;
+
+    expect(routeOf("human")).toBe("human-direct");
+    // The Codex import sets the imported entry's tags in its import session.
+    expect(routeOf("import")).toBe("import-apply");
+    // No other route is opened for the tag writer.
+    expect(routeOf("ai-apply")).toBe("");
+    expect(routeOf("restore")).toBe("");
+    expect(routeOf("migration")).toBe("");
+  });
+
+  it.each([
+    "identity_correction_rule_create",
+    "identity_correction_rule_supersede",
+    "identity_correction_rule_retire",
+  ] as const)(
+    "binds %s to human-direct and rejects agent origin",
+    (command) => {
+      const bind = (origin: string) =>
+        bindRendererAuthorityForIpc(command, {
+          payload: {
+            origin,
+            authorityRoute: "interactive-agent-command",
+          },
+        });
+
+      expect(
+        (bind("human").payload as { authorityRoute?: string }).authorityRoute,
+      ).toBe("human-direct");
+      expect(
+        (bind("ai-apply").payload as { authorityRoute?: string })
+          .authorityRoute,
+      ).toBe("");
+    },
+  );
 
   it("binds strict renderer authority from the main-owned command policy", () => {
     const bound = bindRendererAuthorityForIpc("tree_node_create", {
@@ -571,6 +1820,195 @@ describe("registerIpcRouter fail-soft logging", () => {
     );
   });
 
+  it("records the Native legacy reply before issuing capabilities and preserves the reply on recording failure", async () => {
+    const blocks = [
+      { type: "text", text: "reply" },
+      { type: "tool_use", id: "r", name: "get_scene", input: { id: "s" } },
+      {
+        type: "tool_use",
+        id: "w",
+        name: "create_foreshadow",
+        input: { title: "clue" },
+      },
+    ];
+    const response = { blocks, stopReason: "tool_use" };
+    const sendAgentMessage = vi.fn(async () => JSON.stringify(response));
+    const dbExecute = vi.fn(async () =>
+      nativeDbReadResult([
+        {
+          ai_policy:
+            '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}',
+        },
+      ]),
+    );
+    const recorder = {
+      recordResponse:
+        vi.fn<
+          Extract<
+            LegacyRunRecording,
+            { enabled: true }
+          >["recorder"]["recordResponse"]
+        >(),
+      recordSubagentExecution: vi.fn(async () => {}),
+    };
+    const nativeRunCalls = vi.fn();
+    const backend = new Proxy(
+      {
+        sendAgentMessage,
+        dbExecute,
+        getAiSettings: async () =>
+          JSON.stringify({ provider: "openai", model: "settings-model" }),
+      },
+      {
+        get(target, method, receiver) {
+          if (typeof method === "string" && method.startsWith("agentRun"))
+            return nativeRunCalls;
+          return Reflect.get(target, method, receiver);
+        },
+      },
+    );
+    const register = (gate: LegacyRunRecording) =>
+      registerIpcRouter(
+        backend as unknown as NapiBackendLike,
+        {},
+        {
+          resolveApiKeyForRequest: () => "test-key",
+          getApiKeyForRequest: () => null,
+        },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        gate,
+      );
+    const request = (pathId = "chat_agent_main", model: string | null = null) =>
+      invokeHandler()({ sender: { id: 704 } }, "send_agent_message", {
+        tools: [],
+        messages: [],
+        chatMessageId: "assistant-a",
+        model,
+        auditContext: {
+          expectedWorkspacePath: "/tmp/workspace",
+          projectId: "p",
+          operationId: "turn",
+          executionId: "execution",
+          parentExecutionId:
+            pathId === "agent_research_subagent" ? "parent" : null,
+          pathId,
+        },
+      });
+    register({ enabled: false });
+    expect(await request()).toMatchObject({
+      ok: true,
+      value: {
+        ...response,
+        agentAuthorityCapabilities: { w: expect.anything() },
+      },
+    });
+    expect(nativeRunCalls).not.toHaveBeenCalled();
+    register({ enabled: true, recorder });
+    dbExecute.mockClear();
+    let finish!: (status: "recorded") => void;
+    recorder.recordResponse.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const pending = request();
+    await vi.waitFor(() =>
+      expect(recorder.recordResponse).toHaveBeenCalledOnce(),
+    );
+    expect(dbExecute).not.toHaveBeenCalled();
+    expect(recorder.recordResponse).toHaveBeenCalledWith({
+      senderId: 704,
+      projectId: "p",
+      operationId: "turn",
+      executionId: "execution",
+      chatMessageId: "assistant-a",
+      model: "settings-model",
+      toolUses: blocks
+        .slice(1)
+        .map(({ id, name, input }) => ({ id, name, input })),
+    });
+    finish("recorded");
+    const recorded = await pending;
+    expect(recorded).toMatchObject({
+      ok: true,
+      value: {
+        ...response,
+        agentAuthorityCapabilities: { w: expect.anything() },
+      },
+    });
+    if (!recorded.ok) throw new Error("Expected a recorded reply");
+    const { w: grant } = (
+      recorded.value as {
+        agentAuthorityCapabilities: {
+          w: Awaited<ReturnType<typeof issueAgentCapability>>;
+        };
+      }
+    ).agentAuthorityCapabilities;
+    expect(
+      consumeAgentAuthorityCapability(
+        "agent_foreshadow_create",
+        agentCapabilityPayload(grant, {
+          projectId: "p",
+          requestId: agentAuthorityRequestId("create_foreshadow", "p", "w"),
+          toolCallId: "w",
+          title: "clue",
+        }),
+        704,
+      ),
+    ).toMatchObject({
+      model: "settings-model",
+      executionId: "execution",
+      chatMessageId: "assistant-a",
+    });
+    dbExecute.mockClear();
+    for (const result of [
+      "marked_not_resumable",
+      "failed",
+      "not_recording",
+    ] as const) {
+      recorder.recordResponse.mockResolvedValueOnce(result);
+      expect(await request("chat_agent_main", "request-model")).toEqual({
+        ok: true,
+        value: response,
+      });
+    }
+    expect(recorder.recordResponse).toHaveBeenLastCalledWith(
+      expect.objectContaining({ model: "request-model" }),
+    );
+    expect(dbExecute).not.toHaveBeenCalled();
+    recorder.recordResponse.mockRejectedValueOnce(
+      new Error("storage unavailable"),
+    );
+    expect(await request()).toEqual({ ok: true, value: response });
+    recorder.recordResponse.mockClear();
+    expect(await request("agent_research_subagent")).toEqual({
+      ok: true,
+      value: response,
+    });
+    expect(recorder.recordSubagentExecution).toHaveBeenCalledExactlyOnceWith({
+      senderId: 704,
+      operationId: "turn",
+      projectId: "p",
+      executionId: "execution",
+    });
+    expect(await request("context_creator")).toEqual({
+      ok: true,
+      value: response,
+    });
+    expect(recorder.recordResponse).not.toHaveBeenCalled();
+    expect(recorder.recordSubagentExecution).toHaveBeenCalledOnce();
+  });
+
   it("issues a tool-scoped capability only for the main chat-agent turn", async () => {
     const sendAgentMessage = vi.fn(async () =>
       JSON.stringify({
@@ -589,9 +2027,20 @@ describe("registerIpcRouter fail-soft logging", () => {
       JSON.stringify({ provider: "openai", model: "gpt-test" }),
     );
     const dbExecute = vi.fn(async () =>
-      JSON.stringify({
-        rows: [[JSON.stringify({ preset: "full", toggles: { chat: true } })]],
-      }),
+      nativeDbReadResult([
+        {
+          ai_policy: JSON.stringify({
+            preset: "full",
+            toggles: {
+              chat: true,
+              bodyWrite: true,
+              analysis: true,
+              structureWrite: true,
+              knowledgeWrite: true,
+            },
+          }),
+        },
+      ]),
     );
     registerIpcRouter(
       {
@@ -777,6 +2226,545 @@ describe("registerIpcRouter fail-soft logging", () => {
     }
   });
 
+  it("rejects missing, replayed, cross-project and changed-input write capabilities", async () => {
+    const bind = (payload: Record<string, unknown>) =>
+      bindRendererAuthorityForIpc("agent_foreshadow_create", { payload }, 711)
+        .payload as Record<string, unknown>;
+
+    const missingGrant = await issueAgentCapability(
+      "create_foreshadow",
+      { title: "from the model" },
+      711,
+    );
+    const { agentAuthorityCapability: _missing, ...withoutCapability } =
+      agentCapabilityPayload(missingGrant, { title: "from the model" });
+    expect(bind(withoutCapability)).toMatchObject({ authorityRoute: "" });
+
+    const replayGrant = await issueAgentCapability(
+      "create_foreshadow",
+      { title: "from the model" },
+      711,
+    );
+    const replayPayload = agentCapabilityPayload(replayGrant, {
+      title: "from the model",
+    });
+    expect(bind(replayPayload)).toMatchObject({
+      authorityRoute: "interactive-agent-command",
+    });
+    expect(bind(replayPayload)).toMatchObject({ authorityRoute: "" });
+
+    const projectGrant = await issueAgentCapability(
+      "create_foreshadow",
+      { title: "from the model" },
+      711,
+    );
+    const wrongProject = agentCapabilityPayload(projectGrant, {
+      title: "from the model",
+      projectId: "p2",
+    });
+    expect(bind(wrongProject)).toMatchObject({ authorityRoute: "" });
+
+    const digestGrant = await issueAgentCapability(
+      "create_foreshadow",
+      { title: "from the model" },
+      711,
+    );
+    expect(
+      bind(
+        agentCapabilityPayload(digestGrant, {
+          title: "changed after issue",
+        }),
+      ),
+    ).toMatchObject({ authorityRoute: "" });
+
+    const crossSenderGrant = await issueAgentCapability(
+      "create_foreshadow",
+      { title: "from the model" },
+      711,
+    );
+    expect(
+      bindRendererAuthorityForIpc(
+        "agent_foreshadow_create",
+        {
+          payload: agentCapabilityPayload(crossSenderGrant, {
+            title: "from the model",
+          }),
+        },
+        712,
+      ).payload,
+    ).toMatchObject({ authorityRoute: "" });
+  });
+
+  it("rejects a non-integer sender before consuming a write capability", async () => {
+    const grant = await issueAgentCapability(
+      "create_foreshadow",
+      { title: "from the model" },
+      713,
+    );
+    const payload = agentCapabilityPayload(grant, {
+      title: "from the model",
+      foreshadowId: grant.expectedEntityId,
+    });
+    expect(
+      await consumeAndBindAgentAuthorityCapability(
+        "agent_foreshadow_create",
+        { payload },
+        Number.NaN,
+      ),
+    ).toBeNull();
+    expect(
+      consumeAgentAuthorityCapability("agent_foreshadow_create", payload, 713),
+    ).not.toBeNull();
+  });
+
+  it("rejects a changed propose_scene_body capability input", async () => {
+    const grant = await issueAgentCapability(
+      "propose_scene_body",
+      { sceneId: "scene-1", text: "from the model", mode: "append" },
+      714,
+    );
+    const bound = bindRendererAuthorityForIpc(
+      "agent_propose_scene_body",
+      {
+        payload: agentCapabilityPayload(grant, {
+          sceneId: "scene-1",
+          proposedContent: "changed after issue",
+          mode: "append",
+          sourceSurface: "in-app-agent",
+        }),
+      },
+      714,
+    ).payload;
+    expect(bound).toMatchObject({ authorityRoute: "" });
+  });
+
+  it.each([[], ["p1", "forged"], "invalid", 1, null])(
+    "drops non-object propose_scene_body payload %j",
+    (payload) => {
+      const bound = bindRendererAuthorityForIpc(
+        "agent_propose_scene_body",
+        { payload },
+        714,
+      );
+      expect(bound).not.toHaveProperty("payload");
+    },
+  );
+
+  it("drops non-object payloads for authority commands and rejects them in dispatch", async () => {
+    const agentProposeSceneBody = vi.fn(async () => JSON.stringify({}));
+    registerIpcRouter({ agentProposeSceneBody } as unknown as NapiBackendLike);
+    for (const payload of [
+      [],
+      Object.assign([], { agentAuthorityCapability: "forged" }),
+      "invalid",
+      1,
+      null,
+    ]) {
+      const envelope = await invokeHandler()(
+        { sender: { id: 714 } },
+        "agent_propose_scene_body",
+        { payload },
+      );
+      expect(envelope.ok).toBe(false);
+    }
+    expect(agentProposeSceneBody).not.toHaveBeenCalled();
+  });
+
+  it("treats agent_codex_delete as capability-bound even though no tool issues one", () => {
+    const bound = bindRendererAuthorityForIpc(
+      "agent_codex_delete",
+      {
+        payload: {
+          authorityRoute: "interactive-agent-command",
+          origin: "ai-apply",
+          projectId: "p1",
+          entryId: "c1",
+        },
+      },
+      1,
+    );
+    expect(bound.payload).toMatchObject({ authorityRoute: "" });
+  });
+
+  it("drops non-object payloads across authority commands and preserves valid command shapes", () => {
+    const authorityCommands = [
+      "agent_codex_create",
+      "agent_codex_update",
+      "agent_foreshadow_create",
+      "agent_foreshadow_update",
+      "agent_snippet_create",
+      "agent_event_create",
+      "agent_event_update",
+      "agent_event_delete",
+      "agent_scene_event_link",
+      "agent_scene_event_unlink",
+      "agent_event_set_participants",
+      "agent_event_relation_add",
+      "agent_event_relation_remove",
+      "ai_tree_plan_apply",
+      "agent_propose_scene_body",
+      "agent_codex_mutate",
+      "agent_chronicle_bulk_mutate",
+      "agent_scene_event_link_batch",
+      "agent_apply_undo_journal",
+      "agent_codex_delete",
+      "codex_delete",
+      "codex_mutate",
+      "event_create",
+      "foreshadow_create",
+      "identity_correction_rule_create",
+      "project_delete",
+      "scan_staging_project_publish",
+      "snippet_create",
+      "tree_node_create",
+      "ai_tree_plan_undo",
+    ];
+    for (const command of authorityCommands) {
+      expect(
+        bindRendererAuthorityForIpc(command, { payload: [] }),
+        command,
+      ).not.toHaveProperty("payload");
+    }
+    for (const command of ["foreshadow_update", "foreshadow_update_setup"]) {
+      expect(
+        bindRendererAuthorityForIpc(command, { patch: [] }),
+        command,
+      ).not.toHaveProperty("patch");
+    }
+
+    const foreshadow = { origin: "human", id: "f1" };
+    expect(
+      bindRendererAuthorityForIpc("foreshadow_update", {
+        id: "f1",
+        patch: foreshadow,
+      }).patch,
+    ).toMatchObject({ authorityRoute: "human-direct" });
+    expect(
+      bindRendererAuthorityForIpc("foreshadow_setup_create_ai", {
+        origin: "ai-apply",
+        projectId: "p1",
+      }),
+    ).toMatchObject({ authorityRoute: "interactive-agent-command" });
+    expect(
+      bindRendererAuthorityForIpc("open_workspace", { path: "/tmp" }),
+    ).toEqual({
+      path: "/tmp",
+    });
+    const accepted = { proseStageId: "stage-1" };
+    expect(
+      bindRendererAuthorityForIpc("agent_accept_prose_stage", {
+        payload: accepted,
+      }).payload,
+    ).toBe(accepted);
+  });
+
+  it("rejects missing and replayed delete_event capabilities", async () => {
+    const grant = await issueAgentCapability(
+      "delete_event",
+      { eventId: "event-1" },
+      712,
+    );
+    const payload = agentCapabilityPayload(grant, { eventId: "event-1" });
+    const bind = (candidate: Record<string, unknown>) =>
+      bindRendererAuthorityForIpc(
+        "agent_event_delete",
+        { payload: candidate },
+        712,
+      ).payload as Record<string, unknown>;
+    const { agentAuthorityCapability: _missing, ...withoutCapability } =
+      payload;
+
+    expect(bind(withoutCapability)).toMatchObject({ authorityRoute: "" });
+    expect(bind(payload)).toMatchObject({
+      authorityRoute: "interactive-agent-command",
+    });
+    expect(bind(payload)).toMatchObject({ authorityRoute: "" });
+  });
+
+  describe("agent capability issuance reads the project ai_policy row", () => {
+    async function capabilitiesFor(
+      dbResult: string,
+      toolName = "create_foreshadow",
+      toolInput: Record<string, unknown> = { title: "from the model" },
+    ): Promise<unknown> {
+      const dbExecute = vi.fn(async () => dbResult);
+      registerIpcRouter(
+        {
+          dbExecute,
+          getAiSettings: vi.fn(async () =>
+            JSON.stringify({ provider: "openai", model: "gpt-test" }),
+          ),
+          sendAgentMessage: vi.fn(async () =>
+            JSON.stringify({
+              blocks: [
+                {
+                  type: "tool_use",
+                  id: "call-1",
+                  name: toolName,
+                  input: toolInput,
+                },
+              ],
+              stopReason: "tool_use",
+            }),
+          ),
+        } as unknown as NapiBackendLike,
+        {},
+        {
+          resolveApiKeyForRequest: vi.fn(() => "test-key"),
+          getApiKeyForRequest: vi.fn(() => null),
+        },
+      );
+      const envelope = await invokeHandler()(
+        { sender: { id: 710 } },
+        "send_agent_message",
+        {
+          messages: [{ role: "user", content: "write a clue" }],
+          tools: [{ name: toolName }],
+          provider: "openai",
+          chatMessageId: "assistant-policy",
+          auditContext: {
+            expectedWorkspacePath: "/tmp/workspace",
+            projectId: "p1",
+            operationId: "turn-policy",
+            executionId: "execution-policy",
+            parentExecutionId: null,
+            pathId: "chat_agent_main",
+          },
+        },
+      );
+      expect(envelope.ok).toBe(true);
+      if (!envelope.ok) throw new Error("send_agent_message failed");
+      return (envelope.value as Record<string, unknown>)
+        .agentAuthorityCapabilities;
+    }
+
+    // The literal `.default()` of `projects.ai_policy` (src/db/schema.ts) and the
+    // SQL DEFAULT of `grimodex-db` migrate.rs, copied verbatim.
+    const DB_DEFAULT_AI_POLICY =
+      '{"preset":"custom","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":false,"knowledgeWrite":false}}';
+    const policyWith = (
+      overrides: Record<string, boolean>,
+      preset = "custom",
+    ): string =>
+      JSON.stringify({
+        preset,
+        toggles: {
+          ...(
+            JSON.parse(DB_DEFAULT_AI_POLICY) as {
+              toggles: Record<string, boolean>;
+            }
+          ).toggles,
+          ...overrides,
+        },
+      });
+    const TREE_PLAN_INPUT = {
+      kind: "scaffold",
+      ops: [
+        {
+          op: "create",
+          tempId: "tmp:scene",
+          parentRef: null,
+          nodeType: "scene",
+          title: "Opening",
+        },
+      ],
+    };
+    const SCENE_BODY_INPUT = {
+      sceneId: "scene-1",
+      text: "proposed body",
+      mode: "append",
+    };
+    // tool, input, and the toggle that gates it (AGENT_TOOL_COMMANDS).
+    const GATED_TOOLS: ReadonlyArray<
+      readonly [string, Record<string, unknown>, string]
+    > = [
+      ["create_foreshadow", { title: "from the model" }, "knowledgeWrite"],
+      ["apply_ai_tree_plan", TREE_PLAN_INPUT, "structureWrite"],
+      ["propose_scene_body", SCENE_BODY_INPUT, "bodyWrite"],
+    ];
+
+    it("withholds knowledgeWrite tools for the real DB default policy", async () => {
+      const grants = await capabilitiesFor(
+        nativeDbReadResult([{ ai_policy: DB_DEFAULT_AI_POLICY }]),
+        "create_foreshadow",
+      );
+      expect(grants).toBeUndefined();
+    });
+
+    it("withholds structureWrite tools and issues bodyWrite tools for the real DB default policy", async () => {
+      mocks.handlers.clear();
+      const structure = await capabilitiesFor(
+        nativeDbReadResult([{ ai_policy: DB_DEFAULT_AI_POLICY }]),
+        "apply_ai_tree_plan",
+        TREE_PLAN_INPUT,
+      );
+      expect(structure).toBeUndefined();
+      mocks.handlers.clear();
+      const body = await capabilitiesFor(
+        nativeDbReadResult([{ ai_policy: DB_DEFAULT_AI_POLICY }]),
+        "propose_scene_body",
+        SCENE_BODY_INPUT,
+      );
+      expect(body).toMatchObject({
+        "call-1": { capability: expect.any(String) },
+      });
+    });
+
+    it("issues a knowledgeWrite tool once only knowledgeWrite is switched on", async () => {
+      const grants = await capabilitiesFor(
+        nativeDbReadResult([
+          { ai_policy: policyWith({ knowledgeWrite: true }) },
+        ]),
+        "create_foreshadow",
+      );
+      expect(grants).toMatchObject({
+        "call-1": { capability: expect.any(String) },
+      });
+    });
+
+    it.each(GATED_TOOLS)(
+      "gates %s on its own toggle (%s)",
+      async (toolName, input, toggle) => {
+        mocks.handlers.clear();
+        const off = await capabilitiesFor(
+          nativeDbReadResult([{ ai_policy: policyWith({ [toggle]: false }) }]),
+          toolName,
+          input,
+        );
+        expect(off).toBeUndefined();
+
+        mocks.handlers.clear();
+        const on = await capabilitiesFor(
+          nativeDbReadResult([{ ai_policy: policyWith({ [toggle]: true }) }]),
+          toolName,
+          input,
+        );
+        expect(on).toMatchObject({
+          "call-1": { capability: expect.any(String) },
+        });
+      },
+    );
+
+    it.each(GATED_TOOLS)(
+      "lets a false toggle override the full preset for %s (%s)",
+      async (toolName, input, toggle) => {
+        const grants = await capabilitiesFor(
+          nativeDbReadResult([
+            { ai_policy: policyWith({ [toggle]: false }, "full") },
+          ]),
+          toolName,
+          input,
+        );
+        expect(grants).toBeUndefined();
+      },
+    );
+
+    it("withholds every write capability for missing or wrong-type required toggles", async () => {
+      const invalidPolicies = [
+        JSON.stringify({ preset: "full" }),
+        JSON.stringify({
+          preset: "full",
+          toggles: { chat: true, bodyWrite: "true", analysis: true },
+        }),
+      ];
+      for (const aiPolicy of invalidPolicies) {
+        for (const [toolName, input] of GATED_TOOLS) {
+          mocks.handlers.clear();
+          const grants = await capabilitiesFor(
+            nativeDbReadResult([{ ai_policy: aiPolicy }]),
+            toolName,
+            input,
+          );
+          expect(grants, `${toolName}: ${aiPolicy}`).toBeUndefined();
+        }
+      }
+    });
+
+    it("withholds the capability for a toggle that turns the tool's policy off", async () => {
+      const grants = await capabilitiesFor(
+        nativeDbReadResult([
+          {
+            ai_policy: policyWith({ knowledgeWrite: false }, "full"),
+          },
+        ]),
+      );
+      expect(grants).toBeUndefined();
+    });
+
+    it("issues the capability for an object row with a valid full policy", async () => {
+      const grants = await capabilitiesFor(
+        nativeDbReadResult([
+          {
+            ai_policy:
+              '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}',
+          },
+        ]),
+      );
+      expect(grants).toMatchObject({
+        "call-1": { capability: expect.any(String) },
+      });
+    });
+
+    it("allows only bodyWrite for an object row with NULL policy", async () => {
+      for (const [toolName, input, toggle] of GATED_TOOLS) {
+        mocks.handlers.clear();
+        const grants = await capabilitiesFor(
+          nativeDbReadResult([{ ai_policy: null }]),
+          toolName,
+          input,
+        );
+        if (toggle === "bodyWrite") {
+          expect(grants).toMatchObject({
+            "call-1": { capability: expect.any(String) },
+          });
+        } else {
+          expect(grants).toBeUndefined();
+        }
+      }
+    });
+
+    it("rejects a two-row answer even where the NULL default would allow", async () => {
+      // The query is LIMIT 1, so two rows is a broken answer. bodyWrite is the
+      // one axis a NULL row allows, so only this tool can tell the two apart.
+      const bodyWriteTools = GATED_TOOLS.filter(
+        ([, , toggle]) => toggle === "bodyWrite",
+      );
+      expect(bodyWriteTools.length).toBeGreaterThan(0);
+      for (const [toolName, input] of bodyWriteTools) {
+        mocks.handlers.clear();
+        const grants = await capabilitiesFor(
+          nativeDbReadResult([{ ai_policy: null }, { ai_policy: null }]),
+          toolName,
+          input,
+        );
+        expect(grants, toolName).toBeUndefined();
+      }
+    });
+
+    it("still reads a positional array row", async () => {
+      const restrictive = await capabilitiesFor(
+        JSON.stringify({ rows: [[DB_DEFAULT_AI_POLICY]] }),
+      );
+      expect(restrictive).toBeUndefined();
+    });
+
+    it("fails closed for a row shape it cannot read", async () => {
+      for (const result of [
+        nativeDbReadResult([]),
+        nativeDbReadResult([
+          { other_column: JSON.stringify({ preset: "full" }) },
+        ]),
+        nativeDbReadResult([{}]),
+        JSON.stringify({ rows: [[]] }),
+        JSON.stringify({ rows: ["full"] }),
+        JSON.stringify({ rows: [null] }),
+      ]) {
+        mocks.handlers.clear();
+        expect(await capabilitiesFor(result), result).toBeUndefined();
+      }
+    });
+  });
+
   it("rejects Chronicle imports without an Agent capability", () => {
     const bound = bindRendererAuthorityForIpc(
       "agent_event_create",
@@ -809,7 +2797,7 @@ describe("registerIpcRouter fail-soft logging", () => {
   it("binds the main-issued identity for the normal create_event path", async () => {
     const grant = await issueAgentCapability(
       "create_event",
-      { title: "Arrival" },
+      { title: "Arrival", startTime: 4, precision: "approx" },
       710,
     );
     expect(grant.expectedEntityId).toEqual(expect.any(String));
@@ -819,6 +2807,8 @@ describe("registerIpcRouter fail-soft logging", () => {
       {
         payload: agentCapabilityPayload(grant, {
           title: "Arrival",
+          startTime: 4,
+          precision: "approx",
           eventId: grant.expectedEntityId,
         }),
       },
@@ -829,6 +2819,185 @@ describe("registerIpcRouter fail-soft logging", () => {
       authorityRoute: "interactive-agent-command",
       eventId: grant.expectedEntityId,
     });
+  });
+
+  it("rejects missing and replayed create_event capabilities", async () => {
+    const grant = await issueAgentCapability(
+      "create_event",
+      { title: "Arrival", startTime: 4, precision: "approx" },
+      715,
+    );
+    const payload = agentCapabilityPayload(grant, {
+      title: "Arrival",
+      startTime: 4,
+      precision: "approx",
+      eventId: grant.expectedEntityId,
+    });
+    const bind = (candidate: Record<string, unknown>) =>
+      bindRendererAuthorityForIpc(
+        "agent_event_create",
+        { payload: candidate },
+        715,
+      ).payload as Record<string, unknown>;
+    const { agentAuthorityCapability: _missing, ...withoutCapability } =
+      payload;
+
+    expect(bind(withoutCapability)).toMatchObject({ authorityRoute: "" });
+    expect(bind(payload)).toMatchObject({
+      authorityRoute: "interactive-agent-command",
+    });
+    expect(bind(payload)).toMatchObject({ authorityRoute: "" });
+  });
+
+  it("matches legacy create_event secret=false when the payload omits the retired field", async () => {
+    const grant = await issueAgentCapability(
+      "create_event",
+      { title: "Arrival", startTime: 4, precision: "unknown", secret: false },
+      711,
+    );
+    const bound = bindRendererAuthorityForIpc(
+      "agent_event_create",
+      {
+        payload: agentCapabilityPayload(grant, {
+          title: "Arrival",
+          startTime: 4,
+          precision: "unknown",
+          eventId: grant.expectedEntityId,
+        }),
+      },
+      711,
+    );
+
+    expect((bound.payload as { authorityRoute?: string }).authorityRoute).toBe(
+      "interactive-agent-command",
+    );
+    expect(bound.payload).not.toHaveProperty("secret");
+  });
+
+  it("matches legacy update_event secret=false when the payload omits the retired field", async () => {
+    const grant = await issueAgentCapability(
+      "update_event",
+      { eventId: "event-1", title: "Updated", secret: false },
+      712,
+    );
+    const bound = bindRendererAuthorityForIpc(
+      "agent_event_update",
+      {
+        payload: agentCapabilityPayload(grant, {
+          eventId: "event-1",
+          title: "Updated",
+        }),
+      },
+      712,
+    );
+
+    expect((bound.payload as { authorityRoute?: string }).authorityRoute).toBe(
+      "interactive-agent-command",
+    );
+    expect(bound.payload).not.toHaveProperty("secret");
+  });
+
+  it.each([
+    ["create_event", { title: "Arrival", secret: true }],
+    ["update_event", { eventId: "event-1", secret: true }],
+  ] as const)(
+    "does not issue a capability for %s secret=true",
+    async (toolName, input) => {
+      const grant = await issueAgentCapability(toolName, input, 713);
+      expect(grant.capability).toBeUndefined();
+    },
+  );
+
+  it("strips a legacy create_event secret=false before the Native payload", async () => {
+    const grant = await issueAgentCapability(
+      "create_event",
+      { title: "Arrival" },
+      714,
+    );
+    const bound = bindRendererAuthorityForIpc(
+      "agent_event_create",
+      {
+        payload: agentCapabilityPayload(grant, {
+          title: "Arrival",
+          eventId: grant.expectedEntityId,
+          secret: false,
+        }),
+      },
+      714,
+    );
+
+    expect((bound.payload as { authorityRoute?: string }).authorityRoute).toBe(
+      "interactive-agent-command",
+    );
+    expect(bound.payload).not.toHaveProperty("secret");
+  });
+
+  it.each([
+    { label: "omitted", input: { title: "Visible plant" } },
+    {
+      label: "false",
+      input: { title: "Visible plant", secret: false },
+    },
+  ])(
+    "projects create_foreshadow secret $label through the main default",
+    async ({ input }) => {
+      const grant = await issueAgentCapability("create_foreshadow", input, 715);
+      expect(grant.capability).toEqual(expect.any(String));
+
+      const bound = bindRendererAuthorityForIpc(
+        "agent_foreshadow_create",
+        {
+          payload: agentCapabilityPayload(grant, {
+            title: "Visible plant",
+            foreshadowId: grant.expectedEntityId,
+            secret: false,
+          }),
+        },
+        715,
+      );
+
+      expect(
+        (bound.payload as { authorityRoute?: string }).authorityRoute,
+      ).toBe("interactive-agent-command");
+    },
+  );
+
+  it.each([
+    ["create_foreshadow", { title: "Hidden plant", secret: true }],
+    ["update_foreshadow", { id: "f1", baseVersion: 0, secret: true }],
+    ["update_foreshadow", { id: "f1", baseVersion: 0, secret: false }],
+  ] as const)(
+    "does not issue a capability for %s with a retired secret input",
+    async (toolName, input) => {
+      const grant = await issueAgentCapability(toolName, input, 716);
+      expect(grant.capability).toBeUndefined();
+    },
+  );
+
+  it("allows update_foreshadow when secret is omitted", async () => {
+    const grant = await issueAgentCapability(
+      "update_foreshadow",
+      { id: "f1", baseVersion: 0, title: "Visible plant" },
+      717,
+    );
+    expect(grant.capability).toEqual(expect.any(String));
+
+    const bound = bindRendererAuthorityForIpc(
+      "agent_foreshadow_update",
+      {
+        payload: agentCapabilityPayload(grant, {
+          foreshadowId: "f1",
+          baseVersion: 0,
+          title: "Visible plant",
+          secret: null,
+        }),
+      },
+      717,
+    );
+
+    expect((bound.payload as { authorityRoute?: string }).authorityRoute).toBe(
+      "interactive-agent-command",
+    );
   });
 
   it("denies a capability when the renderer adds an unrequested Native field", async () => {
@@ -2104,16 +4273,26 @@ describe("registerIpcRouter workspace-open main trace", () => {
   it("joins Freshness then ACKs only the Open target recovery before Native Open", async () => {
     const order: string[] = [];
     let releaseFreshness!: () => void;
-    const freshnessDone = new Promise<void>((resolve) => { releaseFreshness = resolve; });
+    const freshnessDone = new Promise<void>((resolve) => {
+      releaseFreshness = resolve;
+    });
     let releaseAck!: () => void;
-    const ackDone = new Promise<void>((resolve) => { releaseAck = resolve; });
+    const ackDone = new Promise<void>((resolve) => {
+      releaseAck = resolve;
+    });
     const binding = { authorityId: "target-authority", generation: 1 };
-    const reconcileNarrativeMaintenanceRecovery = vi.fn()
+    const reconcileNarrativeMaintenanceRecovery = vi
+      .fn()
       .mockImplementationOnce(async (path: string) => {
         order.push(`recover:${path}`);
-        return { status: "reconciled", descriptorId: 81,
-          reason: "maintenance-recovery-complete", recoveredBinding: binding,
-          activeBinding: binding, reboundBinding: binding };
+        return {
+          status: "reconciled",
+          descriptorId: 81,
+          reason: "maintenance-recovery-complete",
+          recoveredBinding: binding,
+          activeBinding: binding,
+          reboundBinding: binding,
+        };
       })
       .mockResolvedValue({ status: "none" });
     const ackNarrativeMaintenanceRecovery = vi.fn(async () => {
@@ -2126,77 +4305,141 @@ describe("registerIpcRouter workspace-open main trace", () => {
       return JSON.stringify({ status: "ready" });
     });
     const scheduler = createNarrativeMaintenanceScheduler({
-      reconcileNarrativeMaintenanceRecovery, ackNarrativeMaintenanceRecovery,
+      reconcileNarrativeMaintenanceRecovery,
+      ackNarrativeMaintenanceRecovery,
     });
     const freshnessResume = vi.fn();
-    registerIpcRouter(backendWithOpenWorkspace(openWorkspace), {}, undefined,
-      undefined, undefined, undefined, undefined, scheduler, {
+    registerIpcRouter(
+      backendWithOpenWorkspace(openWorkspace),
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      scheduler,
+      {
         quiesceForWorkspaceSwitch: async () => {
           order.push("freshness");
           await freshnessDone;
           return { resume: freshnessResume };
         },
-      });
-    const invoke = invokeHandler()({ sender: {} }, "open_workspace", { path: "/target" });
+      },
+    );
+    const invoke = invokeHandler()({ sender: {} }, "open_workspace", {
+      path: "/target",
+    });
     await vi.waitFor(() => expect(order).toEqual(["freshness"]));
     expect(reconcileNarrativeMaintenanceRecovery).not.toHaveBeenCalled();
     releaseFreshness();
-    await vi.waitFor(() => expect(ackNarrativeMaintenanceRecovery).toHaveBeenCalledOnce());
+    await vi.waitFor(() =>
+      expect(ackNarrativeMaintenanceRecovery).toHaveBeenCalledOnce(),
+    );
     expect(openWorkspace).not.toHaveBeenCalled();
     expect(freshnessResume).not.toHaveBeenCalled();
     releaseAck();
     await expect(invoke).resolves.toMatchObject({ ok: true });
     expect(order).toEqual(["freshness", "recover:/target", "ack", "open"]);
-    expect(reconcileNarrativeMaintenanceRecovery.mock.calls).toEqual([["/target"], ["/target"]]);
+    expect(reconcileNarrativeMaintenanceRecovery.mock.calls).toEqual([
+      ["/target"],
+      ["/target"],
+    ]);
     expect(freshnessResume).toHaveBeenCalledOnce();
   });
 
-  it.each(["recovery", "descriptor-ack"])("does not Open when target %s fails", async (failure) => {
-    const binding = { authorityId: "target-authority", generation: 1 };
-    const reconcileNarrativeMaintenanceRecovery = vi.fn(async () => {
-      if (failure === "recovery") throw new Error("target recovery unavailable");
-      return { status: "reconciled", descriptorId: 82,
-        reason: "maintenance-recovery-complete", recoveredBinding: binding,
-        activeBinding: binding, reboundBinding: binding };
-    });
-    const ackNarrativeMaintenanceRecovery = vi.fn().mockRejectedValue(new Error("ACK unavailable"));
-    const scheduler = createNarrativeMaintenanceScheduler({
-      reconcileNarrativeMaintenanceRecovery, ackNarrativeMaintenanceRecovery,
-    });
-    const openWorkspace = vi.fn();
-    registerIpcRouter(backendWithOpenWorkspace(openWorkspace), {}, undefined,
-      undefined, undefined, undefined, undefined, scheduler);
-    await expect(invokeHandler()({ sender: {} }, "open_workspace", { path: "/target" }))
-      .resolves.toMatchObject({ ok: false });
-    expect(reconcileNarrativeMaintenanceRecovery).toHaveBeenCalledWith("/target");
-    expect(openWorkspace).not.toHaveBeenCalled();
-  });
+  it.each(["recovery", "descriptor-ack"])(
+    "does not Open when target %s fails",
+    async (failure) => {
+      const binding = { authorityId: "target-authority", generation: 1 };
+      const reconcileNarrativeMaintenanceRecovery = vi.fn(async () => {
+        if (failure === "recovery")
+          throw new Error("target recovery unavailable");
+        return {
+          status: "reconciled",
+          descriptorId: 82,
+          reason: "maintenance-recovery-complete",
+          recoveredBinding: binding,
+          activeBinding: binding,
+          reboundBinding: binding,
+        };
+      });
+      const ackNarrativeMaintenanceRecovery = vi
+        .fn()
+        .mockRejectedValue(new Error("ACK unavailable"));
+      const scheduler = createNarrativeMaintenanceScheduler({
+        reconcileNarrativeMaintenanceRecovery,
+        ackNarrativeMaintenanceRecovery,
+      });
+      const openWorkspace = vi.fn();
+      registerIpcRouter(
+        backendWithOpenWorkspace(openWorkspace),
+        {},
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        scheduler,
+      );
+      await expect(
+        invokeHandler()({ sender: {} }, "open_workspace", { path: "/target" }),
+      ).resolves.toMatchObject({ ok: false });
+      expect(reconcileNarrativeMaintenanceRecovery).toHaveBeenCalledWith(
+        "/target",
+      );
+      expect(openWorkspace).not.toHaveBeenCalled();
+    },
+  );
 
   it("opens W2 without attempting an unavailable unrelated W1 recovery", async () => {
-    const reconcileNarrativeMaintenanceRecovery = vi.fn(async (path?: string) => {
-      if (path !== "/W2") throw new Error("W1 recovery unavailable");
-      return { status: "none" };
+    const reconcileNarrativeMaintenanceRecovery = vi.fn(
+      async (path?: string) => {
+        if (path !== "/W2") throw new Error("W1 recovery unavailable");
+        return { status: "none" };
+      },
+    );
+    const scheduler = createNarrativeMaintenanceScheduler({
+      reconcileNarrativeMaintenanceRecovery,
     });
-    const scheduler = createNarrativeMaintenanceScheduler({ reconcileNarrativeMaintenanceRecovery });
-    const openWorkspace = vi.fn(async () => JSON.stringify({ status: "ready" }));
-    registerIpcRouter(backendWithOpenWorkspace(openWorkspace), {}, undefined,
-      undefined, undefined, undefined, undefined, scheduler);
-    await expect(invokeHandler()({ sender: {} }, "open_workspace", { path: "/W2" }))
-      .resolves.toMatchObject({ ok: true });
+    const openWorkspace = vi.fn(async () =>
+      JSON.stringify({ status: "ready" }),
+    );
+    registerIpcRouter(
+      backendWithOpenWorkspace(openWorkspace),
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      scheduler,
+    );
+    await expect(
+      invokeHandler()({ sender: {} }, "open_workspace", { path: "/W2" }),
+    ).resolves.toMatchObject({ ok: true });
     expect(reconcileNarrativeMaintenanceRecovery.mock.calls).toEqual([["/W2"]]);
     expect(openWorkspace).toHaveBeenCalledWith("/W2");
   });
 
   it.each([undefined, 42, "", " ", "/target\0invalid"])(
-    "rejects invalid Open path %j before quiescence or recovery", async (path) => {
+    "rejects invalid Open path %j before quiescence or recovery",
+    async (path) => {
       const quiesceForWorkspaceSwitch = vi.fn();
       const reconcileRecoveryBeforeWorkspaceOpen = vi.fn();
       const openWorkspace = vi.fn();
-      registerIpcRouter(backendWithOpenWorkspace(openWorkspace), {}, undefined,
-        undefined, undefined, undefined, undefined,
-        { quiesceForWorkspaceSwitch, reconcileRecoveryBeforeWorkspaceOpen });
-      await expect(invokeHandler()({ sender: {} }, "open_workspace", { path }))
-        .resolves.toMatchObject({ ok: false });
+      registerIpcRouter(
+        backendWithOpenWorkspace(openWorkspace),
+        {},
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { quiesceForWorkspaceSwitch, reconcileRecoveryBeforeWorkspaceOpen },
+      );
+      await expect(
+        invokeHandler()({ sender: {} }, "open_workspace", { path }),
+      ).resolves.toMatchObject({ ok: false });
       expect(quiesceForWorkspaceSwitch).not.toHaveBeenCalled();
       expect(reconcileRecoveryBeforeWorkspaceOpen).not.toHaveBeenCalled();
       expect(openWorkspace).not.toHaveBeenCalled();
@@ -2277,7 +4520,12 @@ describe("registerIpcRouter workspace-open main trace", () => {
       const manual = invokeHandler()(
         { sender: {} },
         "verify_narrative_dependency_graph",
-        { payload: { projectId: "project-manual", attemptId: "renderer-forged" } },
+        {
+          payload: {
+            projectId: "project-manual",
+            attemptId: "renderer-forged",
+          },
+        },
       );
       for (let index = 0; index < 5; index += 1) {
         await Promise.resolve();
@@ -2936,7 +5184,7 @@ describe("NIR-1 router sender binding", () => {
       restricted: false,
       handlesInvalidated: false,
       inFlightStopped: true,
-      sqlPolicy: nativeSqlPolicyV2(),
+      sqlPolicy: nativeSqlPolicyV3(),
     };
     const activatedStatus = {
       ...initialStatus,
@@ -3246,7 +5494,7 @@ describe("NIR-1 router sender binding", () => {
           restricted: true,
           handlesInvalidated: true,
           inFlightStopped: true,
-          sqlPolicy: nativeSqlPolicyV2(),
+          sqlPolicy: nativeSqlPolicyV3(),
         }),
       registerProfileEgressCaller: vi.fn(),
       invalidateProfileEgressCallers: vi.fn(),
@@ -3414,7 +5662,7 @@ describe("NIR-1 router sender binding", () => {
       restricted: true,
       handlesInvalidated: true,
       inFlightStopped: true,
-      sqlPolicy: nativeSqlPolicyV2(),
+      sqlPolicy: nativeSqlPolicyV3(),
     };
     const responses: string[] = [];
     const captureCurrentChatInput = vi.fn(async () => responses.shift()!);
@@ -3492,20 +5740,14 @@ describe("NIR-1 router sender binding", () => {
 
     const legacySubmission = submission("legacy-1");
     responses.push(JSON.stringify({ status: "unrestricted" }));
-    const legacy = await invokeHandler()(
-      event,
-      "capture_current_chat_input",
-      { submission: legacySubmission },
-    );
-    const protectedRead = await invokeHandler()(
-      event,
-      "db_execute",
-      {
-        sql: "SELECT id FROM chat_sessions WHERE id = ?",
-        params: ["session-1"],
-        method: "get",
-      },
-    );
+    const legacy = await invokeHandler()(event, "capture_current_chat_input", {
+      submission: legacySubmission,
+    });
+    const protectedRead = await invokeHandler()(event, "db_execute", {
+      sql: "SELECT id FROM chat_sessions WHERE id = ?",
+      params: ["session-1"],
+      method: "get",
+    });
     const legacyStream = await invokeHandler()(
       event,
       "send_chat_message_stream",
@@ -4088,6 +6330,55 @@ describe("NIR-1 router sender binding", () => {
     expect(calls[1]?.ownerKey).not.toBe(owner);
   });
 
+  it("re-evaluates Related Scenes after an applied proposal is reapproved", async () => {
+    vi.useFakeTimers();
+    try {
+      const relatedScenesBegin = vi.fn(async () =>
+        JSON.stringify({
+          ir: { status: "pending", operationTicket: "ticket-1" },
+        }),
+      );
+      const relatedScenesReconcile = vi
+        .fn()
+        .mockResolvedValue('{"activeOperations":1}');
+      const reapprove = vi
+        .fn()
+        .mockResolvedValue(
+          '{"approved":[],"skipped":[],"failed":[],"stopped":false}',
+        );
+      registerIpcRouter({
+        relatedScenesBegin,
+        relatedScenesReconcile,
+        narrativeExtractionReapproveAppliedProposals: reapprove,
+      } as unknown as NapiBackendLike);
+      const sender = { id: 97, isDestroyed: () => false, once: vi.fn() };
+
+      const begin = await invokeHandler()({ sender }, "related_scenes_begin", {
+        expectedWorkspacePath: "/workspace",
+        projectId: "p1",
+        currentSceneId: "s1",
+        query: "scene",
+      });
+      expect(begin.ok).toBe(true);
+      const result = await invokeHandler()(
+        { sender },
+        "narrative_extraction_reapprove_applied_proposals",
+        {
+          payload: {
+            projectId: "p1",
+            targets: [{ proposalId: "p1", revisionId: "v1" }],
+          },
+        },
+      );
+      expect(result.ok).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(relatedScenesReconcile).toHaveBeenCalledExactlyOnceWith(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("binds related_scenes_graph_continue to the same Main owner as begin, whatever the renderer sends", async () => {
     const begins: Array<Record<string, unknown>> = [];
     const graph: unknown[][] = [];
@@ -4160,7 +6451,9 @@ describe("DA-2 profile activation commands and stream terminals (DR-DA2-9, -16, 
     issueCallerIdentity: vi.fn(() => identity),
     // A failed caller registration: every non-stop command is refused here.
     assertInvoke: vi.fn(() => {
-      throw new Error("D2A_EGRESS_DENIED: unclassified: caller registration failed");
+      throw new Error(
+        "D2A_EGRESS_DENIED: unclassified: caller registration failed",
+      );
     }),
     assertPlaintextPublication: vi.fn(),
     allowsBackendEvent: vi.fn(() => false),
@@ -4231,8 +6524,11 @@ describe("DA-2 profile activation commands and stream terminals (DR-DA2-9, -16, 
     });
     expect(profileEgress.assertInvoke).not.toHaveBeenCalled();
     expect(
-      (backend as unknown as { profileActivationPreview: ReturnType<typeof vi.fn> })
-        .profileActivationPreview,
+      (
+        backend as unknown as {
+          profileActivationPreview: ReturnType<typeof vi.fn>;
+        }
+      ).profileActivationPreview,
     ).not.toHaveBeenCalled();
   });
 
@@ -4265,7 +6561,10 @@ describe("DA-2 profile activation commands and stream terminals (DR-DA2-9, -16, 
     registerIpcRouter(
       { sendChatMessageStream } as unknown as NapiBackendLike,
       {},
-      { resolveApiKeyForRequest: () => "k", getApiKeyForRequest: () => "k" } as never,
+      {
+        resolveApiKeyForRequest: () => "k",
+        getApiKeyForRequest: () => "k",
+      } as never,
       undefined,
       { active: false },
       undefined,
@@ -4297,7 +6596,7 @@ describe("DA-2 profile activation commands and stream terminals (DR-DA2-9, -16, 
       restricted: false,
       handlesInvalidated: false,
       inFlightStopped: true,
-      sqlPolicy: nativeSqlPolicyV2(),
+      sqlPolicy: nativeSqlPolicyV3(),
     };
     let resolveReply!: (value: unknown) => void;
     // A legacy AI route served by Main (old-external-ai): its result settles
@@ -4357,5 +6656,134 @@ describe("DA-2 profile activation commands and stream terminals (DR-DA2-9, -16, 
       }),
     );
     await expect(activation).resolves.toEqual({ state: "restricted" });
+  });
+});
+
+describe("get_model_capability_snapshot（PR-C2、読み取り専用の typed IPC）を実際の router で通す", () => {
+  beforeEach(() => {
+    mocks.handlers.clear();
+  });
+
+  async function setup(options: { restrict: boolean }) {
+    const { createModelCapabilityRuntime } =
+      await import("./modelCapabilityRuntime.js");
+    const support = await import("./modelCapability.testSupport.js");
+    const temp = support.makeTempDir();
+    const initialStatus = {
+      profileId: "profile-1",
+      callerEpoch: 4,
+      restricted: false,
+      handlesInvalidated: false,
+      inFlightStopped: true,
+      sqlPolicy: nativeSqlPolicyV3(),
+    };
+    let releaseCommit!: (value: string) => void;
+    const backend = {
+      initializeProfileEgress: vi.fn(async () => JSON.stringify(initialStatus)),
+      registerProfileEgressCaller: vi.fn(),
+      invalidateProfileEgressCallers: vi.fn(),
+      profileActivationCommit: vi.fn(
+        () =>
+          new Promise<string>((resolve) => {
+            releaseCommit = resolve;
+          }),
+      ),
+    };
+    const profileEgress = await createProfileEgressGate(
+      backend as unknown as NapiBackendLike,
+    );
+    const runtime = createModelCapabilityRuntime({
+      isPackaged: false,
+      userDataDir: temp.dir,
+      bundledPath: support.writeBundled(
+        temp.dir,
+        support.snapshotText(
+          support.makeModels(3),
+          support.BUNDLED_GENERATED_AT,
+        ),
+      ),
+      backend: null,
+      profile: profileEgress,
+      fetchImpl: vi.fn(async () => {
+        throw new Error("no network in this test");
+      }),
+      now: () => support.TEST_NOW,
+      log: () => undefined,
+    });
+    registerIpcRouter(
+      backend as unknown as NapiBackendLike,
+      runtime.handlers as never,
+      undefined,
+      undefined,
+      { active: false },
+      profileEgress,
+    );
+    if (options.restrict) {
+      const activation = activateGateForTest(profileEgress);
+      await vi.waitFor(() =>
+        expect(backend.profileActivationCommit).toHaveBeenCalledOnce(),
+      );
+      releaseCommit(
+        JSON.stringify({
+          ...initialStatus,
+          callerEpoch: 5,
+          restricted: true,
+          handlesInvalidated: true,
+        }),
+      );
+      await expect(activation).resolves.toEqual({ state: "restricted" });
+    }
+    return { temp, profileEgress };
+  }
+
+  it("renderer が引数なしで呼んでも成功し、採用済みの写しを返す（Main は列挙できる field を足さない）", async () => {
+    const { temp } = await setup({ restrict: false });
+    try {
+      for (const args of [undefined, {}]) {
+        const envelope = await invokeHandler()(
+          { sender: { id: 7 } },
+          "get_model_capability_snapshot",
+          args,
+        );
+        expect(envelope.ok).toBe(true);
+        if (envelope.ok) {
+          expect(envelope.value).toMatchObject({
+            origin: "bundled",
+            source: "grimodex",
+          });
+        }
+      }
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("restricted の profile でも読める（Q2。internal の route）", async () => {
+    const { temp, profileEgress } = await setup({ restrict: true });
+    try {
+      expect(profileEgress.restricted).toBe(true);
+      const envelope = await invokeHandler()(
+        { sender: { id: 7 } },
+        "get_model_capability_snapshot",
+        {},
+      );
+      expect(envelope.ok).toBe(true);
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it("renderer が値を載せたら拒否する（取得先・path は renderer から変えられない）", async () => {
+    const { temp } = await setup({ restrict: false });
+    try {
+      const envelope = await invokeHandler()(
+        { sender: { id: 7 } },
+        "get_model_capability_snapshot",
+        { url: "https://evil.example/x.json" },
+      );
+      expect(envelope.ok).toBe(false);
+    } finally {
+      temp.cleanup();
+    }
   });
 });

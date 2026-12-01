@@ -11,8 +11,11 @@ import type {
   Citation,
   AgentToolAuthorization,
 } from "./agentTypes";
+import { isTruncatedStopReason } from "./agentTypes";
 import { ensureTokenizer, countTokens } from "../contextBuilder";
 import { beginAgentToolTurn } from "./toolTurnCache";
+import { DEFAULT_MAX_USER_QUESTIONS } from "./agentLoopDefaults";
+export { DEFAULT_MAX_USER_QUESTIONS } from "./agentLoopDefaults";
 
 /**
  * データ取得ツール呼び出しの既定上限。呼び出し元が maxToolCalls を渡さない
@@ -26,13 +29,6 @@ const DEFAULT_MAX_TOOL_CALLS = 10;
  * 文脈窓を溢れさせない事前ガードとして個別結果を切り詰める。
  */
 const TOOL_RESULT_TOKEN_CAP_RATIO = 0.25;
-/**
- * ask_user（ユーザーへの質問）の 1 ターンあたり既定上限。データ取得ツールの
- * 上限とは別カウント。適応的な多段質問を許しつつ、質問の連打／無限ループを
- * 抑止する。呼び出し元が maxUserQuestions を渡せば上書きできる。
- */
-const DEFAULT_MAX_USER_QUESTIONS = 8;
-
 /** ユーザーへの質問ツール名（totalCalls から除外し別カウントする）。 */
 const ASK_USER_TOOL = "ask_user";
 
@@ -98,6 +94,8 @@ export interface AgentLoopResult {
   tokensIn: number | null;
   /** 全ターンの出力トークン合計（N4。取得不可なら null）。 */
   tokensOut: number | null;
+  /** 最後の provider 応答が出力上限で切られた。 */
+  outputTruncated: boolean;
   /**
    * ループがなぜ止まったか。"limit_*" のとき UI は「続行」ボタンを出し、
    * ユーザーが新しい予算でターンを再開できるようにする。
@@ -170,12 +168,8 @@ export async function runAgentLoop(
   let limitReason: Exclude<AgentStoppedReason, "completed" | "aborted"> | null =
     null;
 
-  // このターンで宣言したツール名の集合。プロバイダが返した tool_use を dispatch
-  // する前にこの集合と照合し、未宣言ツールの実行を拒否する。executeTool は
-  // EXECUTORS メンバーシップだけで dispatch するため、宣言していなくても
-  // EXECUTORS に存在するツールは実行されてしまう。read-only な現状では無害だが、
-  // 将来 mutating executor が追加されたときに「宣言ターン以外では発火しない」
-  // ことを構造的に保証するためのゲート（security review F-2）。
+  // このターンで宣言した tool_use だけを dispatch する（security review F-2）。
+  // 書き込みの Capability は、個々の呼び出しについて executeTool が別途検査する。
   const declaredToolNames = new Set(tools.map((t) => t.name));
 
   // Web 検索 (RAG) の引用・コスト・トークンを全レスポンスにまたがって蓄積する。
@@ -199,6 +193,7 @@ export async function runAgentLoop(
   const result = (
     finalText: string,
     finalThinkingBlocks: ThinkingBlock[],
+    outputTruncated = false,
   ): AgentLoopResult => ({
     finalText,
     toolCallRecords,
@@ -207,6 +202,8 @@ export async function runAgentLoop(
     cost,
     tokensIn,
     tokensOut,
+    // 停止を求められた turn の途中で切れた応答は、打ち切りとして扱わない。
+    outputTruncated: outputTruncated && !aborted && !options.shouldAbort?.(),
     stoppedReason: aborted ? "aborted" : (limitReason ?? "completed"),
   });
 
@@ -226,11 +223,9 @@ export async function runAgentLoop(
 
     const currentThinkingBlocks = extractThinkingBlocks(response.blocks);
 
-    if (
-      response.stopReason === "end_turn" ||
-      response.stopReason === "max_tokens"
-    ) {
-      return result(textContent, currentThinkingBlocks);
+    const truncated = isTruncatedStopReason(response.stopReason);
+    if (response.stopReason === "end_turn" || truncated) {
+      return result(textContent, currentThinkingBlocks, truncated);
     }
 
     if (response.stopReason !== "tool_use") {
@@ -329,6 +324,10 @@ export async function runAgentLoop(
         params: tu.input,
         resultSummary: toolRes.summary,
         tokensUsed: toolRes.tokensUsed,
+        ...(toolRes.undoId ? { undoId: toolRes.undoId } : {}),
+        ...(toolRes.settingProposal && !toolRes.error
+          ? { settingProposal: toolRes.settingProposal }
+          : {}),
       };
       toolCallRecords.push(record);
       onToolComplete?.(record);

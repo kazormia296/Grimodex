@@ -5,7 +5,11 @@
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { IPC } from "../shared/ipcContract.js";
+import {
+  IPC,
+  isAllowedBackendEventChannel,
+  isAllowedRendererEventChannel,
+} from "../shared/ipcContract.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 
 // ── electron モック ──────────────────────────────────────────────────────────
@@ -51,8 +55,13 @@ const {
   sendAiStreamTerminalToWindow,
   sendBackendEventToWindow,
   sendMainEventToWindow,
+  sendMastraAgentWriteCompletedToWindow,
   setBackendEventEgressGate,
 } = await import("./events.js");
+const { createMastraAgentTurnProgressSender } =
+  await import("./mastraAgentTurnEvents.js");
+const PROGRESS_TURN_ID = "8f14e45f-ceea-467e-a5d4-1b9c6d0e2f3a";
+const STOPPED_PROGRESS = { kind: "stopped", reason: "user-stop" } as const;
 
 function makeBackend(): NapiBackendLike & {
   capturedCallback: ((...args: unknown[]) => unknown) | null;
@@ -306,6 +315,60 @@ describe("registerEventBus: napi TSFn 配線", () => {
     expect(win.webContents.send).not.toHaveBeenCalled();
   });
 
+  it("DR-PUBG-5-14: Graph Index demand is observer-only, never reaches a BrowserWindow and is not a renderer channel", () => {
+    const backend = makeBackend();
+    const observer = vi.fn();
+    const win = makeWindow(1);
+    allWindows.push(win);
+    registerEventBus(backend, observer);
+
+    backend.capturedCallback?.(
+      "narrative-maintenance:graph-index-demand",
+      '{"projectId":"project-1"}',
+    );
+
+    expect(observer).toHaveBeenCalledWith(
+      "narrative-maintenance:graph-index-demand",
+      { projectId: "project-1" },
+    );
+    expect(win.webContents.send).not.toHaveBeenCalled();
+    // The renderer cannot raise it either: the renderer bus allowlist has no such channel.
+    for (const channel of [
+      "narrative-maintenance:graph-index-demand",
+      "narrative-maintenance:epoch-rotated",
+    ]) {
+      expect(isAllowedRendererEventChannel(channel)).toBe(false);
+      expect(isAllowedBackendEventChannel(channel)).toBe(false);
+    }
+  });
+
+  it("DR-PUBG-5-18: a validated workspace lifecycle view reaches the observer (the maintenance coordinator ends old demands by it); an invalid one does not", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const backend = makeBackend();
+    const observer = vi.fn();
+    registerEventBus(backend, observer);
+    const view = {
+      schemaVersion: 1,
+      revision: 900_001,
+      status: "ready",
+      bindingToken: "token-dr-pubg-5-18",
+      activation: "ready",
+    };
+    backend.capturedCallback?.(
+      "workspace:lifecycle-state",
+      JSON.stringify(view),
+    );
+    expect(observer).toHaveBeenCalledExactlyOnceWith(
+      "workspace:lifecycle-state",
+      view,
+    );
+    backend.capturedCallback?.(
+      "workspace:lifecycle-state",
+      JSON.stringify({ ...view, revision: 900_002, activation: "none" }),
+    );
+    expect(observer).toHaveBeenCalledOnce();
+  });
+
   it("napi 発でも allowlist 外チャネルは warn して破棄する（Phase 3 の更新漏れ検出）", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const backend = makeBackend();
@@ -376,6 +439,10 @@ describe("trusted event broadcast", () => {
 
     broadcastMainEvent("updater:download-progress", { downloaded: 1 });
     broadcastMainEvent("backend:ready", { fake: true });
+    broadcastMainEvent("mastra:agent-write-completed", {
+      targetId: "entry-1",
+      undoId: "undo-1",
+    });
 
     expect(w.webContents.send).toHaveBeenCalledExactlyOnceWith(
       IPC.event,
@@ -384,14 +451,42 @@ describe("trusted event broadcast", () => {
     );
   });
 
+  it("Mastra write completion は本文を拒否し、開始窓だけに送る", () => {
+    const owner = makeWindow(31);
+    const other = makeWindow(32);
+    allWindows.push(owner, other);
+
+    expect(
+      sendMastraAgentWriteCompletedToWindow(31, {
+        targetId: "entry-1",
+        undoId: "undo-1",
+        content: "private body",
+      }),
+    ).toBe(false);
+    expect(
+      sendMastraAgentWriteCompletedToWindow(31, {
+        targetId: "entry-1",
+        undoId: "undo-1",
+      }),
+    ).toBe(true);
+    expect(owner.webContents.send).toHaveBeenCalledExactlyOnceWith(
+      IPC.event,
+      "mastra:agent-write-completed",
+      { targetId: "entry-1", undoId: "undo-1" },
+    );
+    expect(other.webContents.send).not.toHaveBeenCalled();
+  });
+
   it("targeted main event は指定した main window だけへ配信する", () => {
     const main = makeWindow(21);
     const detachedPanel = makeWindow(22);
     allWindows.push(main, detachedPanel);
 
-    sendMainEventToWindow(21, "web-editor-handoff:requested", {
-      kind: "web-editor-handoff",
-    });
+    expect(
+      sendMainEventToWindow(21, "web-editor-handoff:requested", {
+        kind: "web-editor-handoff",
+      }),
+    ).toBe(true);
 
     expect(main.webContents.send).toHaveBeenCalledExactlyOnceWith(
       IPC.event,
@@ -406,7 +501,9 @@ describe("trusted event broadcast", () => {
     const main = makeWindow(21);
     allWindows.push(main);
 
-    sendMainEventToWindow(21, "backend:ready", { fake: true });
+    expect(sendMainEventToWindow(21, "backend:ready", { fake: true })).toBe(
+      false,
+    );
 
     expect(main.webContents.send).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("backend:ready"));
@@ -691,5 +788,87 @@ describe("NIR-1 Graph readiness notification (CP-3a)", () => {
       projectId: "project",
     });
     expect(window.webContents.send).not.toHaveBeenCalled();
+  });
+});
+
+describe("Mastra agent turn progress sender", () => {
+  it("binds the captured sender and emits consecutive sequences to that window only", () => {
+    const owner = makeWindow(21);
+    const other = makeWindow(22);
+    allWindows.push(owner, other);
+    const sender = { id: 21 };
+    const progress = createMastraAgentTurnProgressSender(
+      sender,
+      PROGRESS_TURN_ID,
+    );
+    sender.id = 22;
+
+    progress.send(STOPPED_PROGRESS);
+    progress.send(STOPPED_PROGRESS);
+
+    expect(owner.webContents.send).toHaveBeenNthCalledWith(
+      1,
+      IPC.event,
+      "mastra:agent-turn-progress",
+      { turnId: PROGRESS_TURN_ID, sequence: 1, event: STOPPED_PROGRESS },
+    );
+    expect(owner.webContents.send).toHaveBeenNthCalledWith(
+      2,
+      IPC.event,
+      "mastra:agent-turn-progress",
+      { turnId: PROGRESS_TURN_ID, sequence: 2, event: STOPPED_PROGRESS },
+    );
+    expect(other.webContents.send).not.toHaveBeenCalled();
+  });
+
+  it("drops invalid events and does not consume a sequence number", () => {
+    const owner = makeWindow(31);
+    allWindows.push(owner);
+    const progress = createMastraAgentTurnProgressSender(
+      owner.webContents,
+      PROGRESS_TURN_ID,
+    );
+    progress.send({ kind: "tool", toolName: "unlisted" } as never);
+    progress.send(STOPPED_PROGRESS);
+
+    expect(owner.webContents.send).toHaveBeenCalledExactlyOnceWith(
+      IPC.event,
+      "mastra:agent-turn-progress",
+      { turnId: PROGRESS_TURN_ID, sequence: 1, event: STOPPED_PROGRESS },
+    );
+  });
+
+  it("swallows a missing or disappearing target window", () => {
+    const gone = makeWindow(41);
+    gone.destroyed = true;
+    allWindows.push(gone);
+    const progress = createMastraAgentTurnProgressSender(
+      gone.webContents,
+      PROGRESS_TURN_ID,
+    );
+
+    expect(() => progress.send(STOPPED_PROGRESS)).not.toThrow();
+    expect(gone.webContents.send).not.toHaveBeenCalled();
+
+    const missing = createMastraAgentTurnProgressSender(
+      { id: 42 },
+      PROGRESS_TURN_ID,
+    );
+    expect(() => missing.send(STOPPED_PROGRESS)).not.toThrow();
+  });
+
+  it("swallows a target that disappears during send", () => {
+    const target = makeWindow(51);
+    allWindows.push(target);
+    target.webContents.send.mockImplementation(() => {
+      throw new Error("destroyed");
+    });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const progress = createMastraAgentTurnProgressSender(
+      target.webContents,
+      PROGRESS_TURN_ID,
+    );
+
+    expect(() => progress.send(STOPPED_PROGRESS)).not.toThrow();
   });
 });

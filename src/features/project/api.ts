@@ -11,6 +11,7 @@ import {
   scheduleImeExportRefresh,
 } from "@/features/ime/scheduler";
 import { removeImeProjectExportWithRetry } from "@/features/ime/api";
+import { purgeChatInputDrafts } from "@/features/chat/chatInputDraftPurge";
 import { getCurrentImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import { pendingCompletedTurnPersistence } from "@/application/chat/pendingCompletedTurnPersistence";
 import {
@@ -57,6 +58,10 @@ export async function createProject(
         | "targetReaders"
       >
     >,
+  // SDEF/1 R12 (DR-SDEF-28): the key is sent only when the creation screen
+  // asks for it. Without it (imports, the evaluation harness) the project has
+  // no Scene Scope default.
+  options?: { sceneScopeDefault?: "main-line" },
 ): Promise<Project> {
   const now = new Date().toISOString();
   const result = await invoke<
@@ -76,6 +81,9 @@ export async function createProject(
       targetReaders: data.targetReaders ?? null,
       createdAt: now,
       updatedAt: now,
+      ...(options?.sceneScopeDefault === "main-line"
+        ? { sceneScopeDefault: "main-line" }
+        : {}),
     },
   });
   const { __writeReceipt: _receipt, ...project } = result;
@@ -162,5 +170,7 @@ export async function deleteProject(id: string): Promise<void> {
   // Cancel again after the awaited DB work: another window/local mutation may
   // have scheduled while deletion was in flight.
   cancelScheduledImeExports(id);
+  // チャット入力の書きかけ（端末の localStorage）も Project と一緒に消す。
+  purgeChatInputDrafts(imeWorkspaceIdentity?.path ?? null, id, null, true);
   await removeImeProjectExportWithRetry(id, imeWorkspaceIdentity);
 }

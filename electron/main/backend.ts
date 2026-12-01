@@ -10,13 +10,22 @@ import path from "node:path";
 import { app, dialog } from "electron";
 
 import type { NapiBackendLike } from "../shared/ipcContract.js";
+import { mastraOriginalEnv } from "./mastraEnv.js";
 
 interface GrimodexNodeModule {
   Backend: new (
     appDataDir: string,
     semanticResourceRoot?: string | null,
     rerankerResourceRoot?: string | null,
+    graphWorkerPath?: string | null,
   ) => NapiBackendLike;
+}
+
+interface GraphWorkerResolution {
+  isPackaged: boolean;
+  resourcesPath?: string;
+  mainDir: string;
+  platform: NodeJS.Platform;
 }
 
 interface SemanticResourceResolution {
@@ -46,13 +55,47 @@ const STATE_FILE_UNREADABLE =
 /**
  * The closed reason of the last failed `initBackend`, when Native's Backend
  * constructor refused an unreadable profile state file (R-7). Only the code
- * is kept: the message (paths, the OS error) stays in the log and the error
- * box. `null` when the backend loaded or failed for another cause.
+ * is kept: the message (paths, the OS error) stays in the log only (the
+ * error box shows a fixed text, DR-PUBG-33-1). `null` when the backend loaded or failed for another cause.
  */
 export function getBackendConstructionFailure():
   | "state-file-unreadable"
   | null {
   return constructionFailure;
+}
+
+/**
+ * fail-soft の起動で Backend を作れなかったときの `dialog.showErrorBox` の文面
+ * （DR-PUBG-33-1）。Main に i18n の仕組みは無いので、`unsavedEditsGuard.ts` の
+ * 確認 dialog と同じく日本語と英語を 1 つの文面に併記する。Native の message、
+ * path、内部の code は含めない（診断は `console.error` の log にだけ残る）。
+ * 種類は閉じた code だけで分け、それ以外の原因は 1 つの汎用の文にまとめる。
+ */
+export function backendLoadFailureDialogText(
+  failure: "state-file-unreadable" | null,
+): { title: string; content: string } {
+  const title =
+    "Grimodex バックエンドの読み込みに失敗しました / Failed to load the Grimodex backend";
+  const cause =
+    failure === "state-file-unreadable"
+      ? [
+          "データの状態ファイルを読み込めませんでした。",
+          "Grimodex could not read its data state file.",
+        ]
+      : [
+          "バックエンドを読み込めませんでした。",
+          "Grimodex could not load its backend.",
+        ];
+  return {
+    title,
+    content: [
+      cause[0],
+      "DB を伴う機能は動作しません(起動は継続します)。Grimodex を終了して、もう一度起動してください。改善しない場合は、アプリのログを添えて報告してください。",
+      "",
+      cause[1],
+      "Features that use the database will not work (the app keeps running). Quit and restart Grimodex. If this continues, report it with the app log.",
+    ].join("\n"),
+  };
 }
 
 /**
@@ -86,7 +129,7 @@ export function resolveSemanticResourceRoot(
     resourcesPath: process.resourcesPath,
     mainDir: __dirname,
   },
-  env: NodeJS.ProcessEnv = process.env,
+  env: NodeJS.ProcessEnv = mastraOriginalEnv(),
 ): string {
   if (resolution.isPackaged) {
     return path.join(resolution.resourcesPath, "resources", "semantic");
@@ -127,7 +170,7 @@ export function resolveRerankerResourceRoot(
     resourcesPath: process.resourcesPath,
     mainDir: __dirname,
   },
-  env: NodeJS.ProcessEnv = process.env,
+  env: NodeJS.ProcessEnv = mastraOriginalEnv(),
 ): string | null {
   if (resolution.isPackaged) {
     return path.join(
@@ -157,6 +200,46 @@ export function resolveRerankerResourceRoot(
 }
 
 /**
+ * NIR-1 Graph の C-query worker（`nir1-c-query-worker`）の絶対 path（CP-2b）。
+ * package では electron-builder の `extraResources` が MCP と同じ
+ * `<resources>/bin` に置き、dev ではその `from`（`src-tauri/target/release`）を指す。
+ * path の出所は Main のこの解決だけで、env・argv・renderer・IPC からは受け取らない
+ * （実行する binary を差し替える入口を作らない。cp2b-decisions.md DR-CP2B-P1-1）。
+ * 存在や形の検証は Native の `ProcessGraphWorkerFactory::from_path` の 1 か所で行い、
+ * 失敗しても Backend は起動して Graph だけが使えない（DR-CP2B-P1-2）。
+ * 公開 gate（`PRODUCT_GRAPH_PUBLISHED`）が閉じている間、worker は起動しない。
+ */
+export function resolveGraphWorkerPath(
+  resolution: GraphWorkerResolution = {
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    mainDir: __dirname,
+    platform: process.platform,
+  },
+): string {
+  const pathApi = resolution.platform === "win32" ? path.win32 : path.posix;
+  const executableName =
+    resolution.platform === "win32"
+      ? "nir1-c-query-worker.exe"
+      : "nir1-c-query-worker";
+  if (resolution.isPackaged) {
+    return pathApi.join(
+      resolution.resourcesPath ?? process.resourcesPath,
+      "bin",
+      executableName,
+    );
+  }
+  return pathApi.join(
+    resolution.mainDir,
+    "..",
+    "src-tauri",
+    "target",
+    "release",
+    executableName,
+  );
+}
+
+/**
  * app ready 後に 1 回だけ呼ぶ。Backend コンストラクタには起動ロック前に
  * `configureAppUserData` が確定した `app.getPath("userData")` を明示注入する。
  * packaged版は既存Tauriのdata_dir、developmentはGrimodexElectronDevを使う。
@@ -171,6 +254,7 @@ export function initBackend({
 }: InitBackendOptions = {}): NapiBackendLike | null {
   const binaryPath = resolveNodeBinaryPath();
   const semanticResourceRoot = resolveSemanticResourceRoot();
+  const graphWorkerPath = resolveGraphWorkerPath();
   constructionFailure = null;
   try {
     const rerankerResourceRoot = resolveRerankerResourceRoot();
@@ -187,6 +271,7 @@ export function initBackend({
       app.getPath("userData"),
       semanticResourceRoot,
       rerankerResourceRoot,
+      graphWorkerPath,
     );
     console.log(`[grimodex-electron] napi backend loaded: ${binaryPath}`);
     return instance;
@@ -200,10 +285,10 @@ export function initBackend({
       instance = null;
       throw e instanceof Error ? e : new Error(message);
     }
-    dialog.showErrorBox(
-      "Grimodex バックエンドの読み込みに失敗しました",
-      `${message}\n\nDB を伴う機能は動作しません（fail-soft で起動は継続します）。`,
-    );
+    // Native の文（path・OS の error・内部の code）は log にだけ残し、
+    // dialog には出さない（DR-PUBG-33-1）。
+    const text = backendLoadFailureDialogText(constructionFailure);
+    dialog.showErrorBox(text.title, text.content);
     instance = null;
     return null;
   }

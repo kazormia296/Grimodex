@@ -15,13 +15,21 @@ import type {
   SceneTimeIndex,
   TemporalAnchor,
 } from "@/features/codex/phaseResolver";
-import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
+import {
+  buildSceneTimeIndex,
+  listScenesBeforeInReadingOrder,
+} from "@/features/codex/context/sceneTimeIndex";
+import { isCodexContextModeHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
 import {
   canExposeResolvedCodexIdentity,
   canIncludeResolvedCodexContext,
   materializeResolvedCodexContext,
   resolveCodexContexts,
 } from "@/features/codex/context/resolvedCodexContext";
+import {
+  closeResolvedCodexForUnresolvableScene,
+  listEntryIdsClosedForAi,
+} from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
 import {
   getDescendantsBFS,
   getChildrenFromArray,
@@ -81,6 +89,8 @@ import type {
   RecalledMessageForPromotion,
 } from "../contextPlannerDeps";
 import type { SceneTurnContextRequest } from "../turnContextRequest";
+import { CHAT_APPROVED_CODEX_RANK_ENABLED } from "../approvedCodexRankAvailability";
+import { loadApprovedCodexRanker } from "../approvedCodexRankReader";
 import {
   orderEntriesByIds,
   stripCodexContent,
@@ -358,7 +368,24 @@ async function resolveEntriesForContext(
     sceneTimeIndex,
     resolutionMode,
   });
-  return { resolved: result.resolvedById, phases: result.phasesByEntry };
+  // DR-MP4-41: a scene the reading order does not have (a note, an archived or
+  // deleted scene) applies no Phase, so an entry one of them hides is hidden.
+  // DR-MP4-46: so is an entry that has a hiding Phase whose anchor scene the
+  // resolver cannot place (null, deleted, archived), even at a scene the reading
+  // order has. Every consumer of this function (the index and the full bodies)
+  // reads the mode set here.
+  const closedIds = listEntryIdsClosedForAi({
+    anchor,
+    sceneTimeIndex,
+    phasesByEntry: result.phasesByEntry,
+  });
+  return {
+    resolved: closeResolvedCodexForUnresolvableScene(
+      result.resolvedById,
+      closedIds,
+    ),
+    phases: result.phasesByEntry,
+  };
 }
 
 async function enrichWithCustomDetails<T extends CodexContext>(
@@ -866,6 +893,13 @@ export async function collectSceneContext(
   );
   deps.markEnd("buildSceneCtx.enrichWithCustomDetails");
   const codexEntries = enrichedCodexEntries;
+  const approvedCodexRanker = CHAT_APPROVED_CODEX_RANK_ENABLED
+    ? await loadApprovedCodexRanker(
+        request.workspaceIdentity?.workspaceKey,
+        request.projectId,
+        codexEntries.slice(0, 64).map((entry) => entry.id),
+      )
+    : undefined;
 
   const buildPinnedContext = (
     entry: CodexContextEntry,
@@ -1017,16 +1051,11 @@ export async function collectSceneContext(
     }
     chapterOutlines.push(...path.reverse());
   }
+  // 読む順（木の DFS 順）で直前の、あらすじのある場面。
   const previousReadingNode = currentScene
-    ? allNodes
-        .filter(
-          (node) =>
-            node.nodeType === "scene" &&
-            node.id !== scene.id &&
-            cmpKeys(node.sortOrder, currentScene.sortOrder) < 0 &&
-            Boolean(node.synopsis?.trim()),
-        )
-        .sort((left, right) => cmpKeys(right.sortOrder, left.sortOrder))[0]
+    ? listScenesBeforeInReadingOrder(allNodes, scene.id)
+        .filter((node) => Boolean(node.synopsis?.trim()))
+        .at(-1)
     : undefined;
   const previousScene = previousReadingNode?.synopsis
     ? {
@@ -1451,14 +1480,33 @@ export async function collectSceneContext(
     request.projectId,
     scene.id,
   );
+  // V1/V2 (CPL/1): name the scene's POV character. The rule is narrower than the
+  // pending-beat POV gate (contextEligibleIds) on purpose: only an id absent from
+  // the Codex index, or whose Phase-resolved mode is hidden (or unreadable, which
+  // fails closed), is withheld. suppress, an author auto-exclusion and a missing
+  // explicit pin do not matter: the author chose this character as the POV, and
+  // only the name is passed (never summary or content). Anything the snapshot
+  // scene carried is replaced, never trusted.
+  const scenePovId =
+    currentScene?.nodeType === "scene"
+      ? (currentScene.povCharacterId ?? null)
+      : null;
+  const scenePovEntry =
+    scenePovId !== null ? effectiveIndexById.get(scenePovId) : undefined;
+  const scenePovName =
+    scenePovEntry && !isCodexContextModeHiddenFromAi(scenePovEntry.contextMode)
+      ? scenePovEntry.name?.trim() || undefined
+      : undefined;
   const sceneWithSemanticLinks = {
     ...scene,
     semanticLinks:
       eligibleSemanticLinks.length > 0 ? eligibleSemanticLinks : undefined,
+    povName: scenePovName,
   };
 
   const promptInput: BuildSystemPromptInput = {
     scene: sceneWithSemanticLinks,
+    approvedCodexRanker,
     contextTemporal,
     contextTemporalBySourceId,
     project: project ?? undefined,

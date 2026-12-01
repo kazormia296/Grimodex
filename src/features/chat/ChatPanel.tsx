@@ -13,7 +13,7 @@ import type { SlotPanelProps } from "@/features/layout/layoutTypes";
 import { useTranslation } from "react-i18next";
 import { motion } from "motion/react";
 import { Play } from "lucide-react";
-import { useReducedMotion } from "@/lib/animation";
+import { EASINGS, useReducedMotion } from "@/lib/animation";
 import type { Editor } from "@tiptap/core";
 import { toast } from "sonner";
 import {
@@ -43,6 +43,7 @@ import { ContextBar } from "./components/ContextBar";
 import { roleSettingKey, ROLE_PROVIDERS_KEY } from "./modelRouting";
 import { canAttemptContextCreator } from "./contextCreatorApi";
 import { resolvedChatTurnRouteAuthorityKey } from "./turn/resolveTurnRoute";
+import "./outputTruncationTranslations";
 import { computeSpotlightCandidates } from "./spotlightSuggestion";
 import { CodexPopover } from "@/features/editor/CodexPopover";
 import * as chatApi from "./chatApi";
@@ -85,6 +86,11 @@ import {
   useChatMessageActions,
   wholeMessageContent,
 } from "./useChatMessageActions";
+import { chatEgressClosureOf } from "./chatEgressClosure";
+import { visibleChatRows } from "./chatMessageRows";
+import { NIR1_LOCAL_GENERATION_UI_ENABLED } from "./nir1/nir1LocalGenerationAvailability";
+import { Nir1LocalGenerationSlot } from "./nir1/Nir1LocalGenerationSlot";
+import type { Nir1LocalAcceptedHandler } from "./nir1/Nir1LocalGenerationPanel";
 
 // D-10 (a), DR-DA2-34: the strings of the profile activation's AI terminals
 // live in this lazy chunk; the startup `aiFailureText` reads them.
@@ -408,12 +414,13 @@ function ChatMessageViewport({
   } = useChatMessageViewport({
     messages,
     isLoadingMessages,
+    isStreaming,
     activeSessionId,
     isViewportActive,
   });
   const transcriptMessages = useMemo(
-    () => messages.filter((message) => message.role !== "system"),
-    [messages],
+    () => visibleChatRows(messages, isStreaming),
+    [messages, isStreaming],
   );
   const transcriptPositionById = useMemo(
     () =>
@@ -437,7 +444,7 @@ function ChatMessageViewport({
       >
         {isLoadingMessages ? (
           <MessageBubbleSkeletonList testId="chat-messages-loading" />
-        ) : messages.length === 0 ? (
+        ) : transcriptMessages.length === 0 ? (
           <div className="mt-8 text-center">
             <p className="text-sm text-muted-foreground">
               {t("chat.noMessages")}
@@ -480,11 +487,7 @@ function ChatMessageViewport({
                       data-animate-in={animateIn || undefined}
                       initial={animateIn ? { opacity: 0, x: 20 } : false}
                       animate={{ opacity: 1, x: 0 }}
-                      transition={
-                        reduced
-                          ? { duration: 0 }
-                          : { type: "spring", stiffness: 260, damping: 22 }
-                      }
+                      transition={reduced ? { duration: 0 } : EASINGS.spring}
                     >
                       {renderMessage(message, isStreaming)}
                     </motion.div>
@@ -530,7 +533,10 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
   const runtimeCapabilities = useRuntimeCapabilities();
   const __perfStart = performance.now();
   const { t } = useTranslation();
-  const chatGate = useAiGate("chat");
+  // 外部送信の制限の閉鎖は下の 3 状態で自分で扱う（場面の会話の送信は開いたまま）。
+  const chatGate = useAiGate(
+    PROFILE_ACTIVATION_UI_ENABLED ? "chat-send" : "chat",
+  );
   const maximizedPanelId = useLayoutStore((s) => s.maximizedPanelId);
   const isMessageViewportActive =
     isActive && (maximizedPanelId === null || maximizedPanelId === "chat");
@@ -582,8 +588,15 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
   const activeProjectId = useChatStore((s) => s.activeProjectId);
   const chatScope = useChatStore((s) => s.chatScope);
   const [egressClosed, setEgressClosed] = useState(false);
-  // Only a scene's conversation can store input while restricted (capture).
-  const egressNonSceneClosed = egressClosed && chatScope !== "scene";
+  // Only a scene's conversation that exists can store input while restricted
+  // (capture). The three states of the send's closure (PUB-G 前の必須 4,
+  // DR-DA2B-R24); the scene predicate is capture's (`isSceneConversation`, R18).
+  const egressClosure = useChatStore((s) =>
+    chatEgressClosureOf(egressClosed, s),
+  );
+  const egressNonSceneClosed = egressClosure === "nonScene";
+  const egressSendClosed =
+    egressNonSceneClosed || egressClosure === "newConversation";
   const scopeAnchorId = useChatStore((s) => s.scopeAnchorId);
   const currentScopeAnchor =
     scopeAnchor &&
@@ -612,6 +625,9 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
   const codexApprovalsRef = useRef<CodexApproval[]>([]);
   const codexApprovalEpochRef = useRef(0);
   const sendPreparationRef = useRef(false);
+  // DD-1c (DR-DD1C-7): the lazy local generation screen's receiver of
+  // accepted sends. Only set while the constant is on.
+  const nir1LocalAcceptedRef = useRef<Nir1LocalAcceptedHandler | null>(null);
   const updateCodexApprovals = useCallback(
     (update: (current: CodexApproval[]) => CodexApproval[]) => {
       const next = update(codexApprovalsRef.current);
@@ -933,6 +949,10 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
         commandInstruction?: string;
       },
     ): Promise<boolean> => {
+      // PUB-G 前の必須 4（DR-DA2B-R24、R26）：Enter（keymap の onSubmit）は送信ボタンの
+      // 無効化を通らないので、送信の閉鎖をここでも見る。閉なら受け付けず、本文は入力欄に
+      // 残る。定数が false の間は分岐ごと消える。
+      if (PROFILE_ACTIVATION_UI_ENABLED && egressSendClosed) return false;
       const trimmed = markdown.trim();
       const liveChatState = useChatStore.getState();
       if (
@@ -969,9 +989,26 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
             resolve(result);
           };
         });
+        // DD-1c (DR-DD1C-7): the conversation and scene of this send, read
+        // now so an accepted capture starts the local generation for them.
+        const sendTarget = useChatStore.getState();
+        const nir1LocalSend =
+          NIR1_LOCAL_GENERATION_UI_ENABLED &&
+          sendTarget.activeSessionId &&
+          sendTarget.activeSceneId
+            ? {
+                conversationId: sendTarget.activeSessionId,
+                sceneId: sendTarget.activeSceneId,
+              }
+            : null;
         const send = sendMessage(trimmed, commandInstruction, {
           ...rest,
-          _onAccepted: () => settleAcceptance({ accepted: true }),
+          _onAccepted: () => {
+            settleAcceptance({ accepted: true });
+            if (NIR1_LOCAL_GENERATION_UI_ENABLED && nir1LocalSend) {
+              nir1LocalAcceptedRef.current?.(nir1LocalSend);
+            }
+          },
         });
         // Ollama selected-model preflight intentionally awaits before it can
         // publish placeholders. Wait for the explicit acceptance handshake,
@@ -1025,6 +1062,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
       scopeAnchorId,
       resetInputDismissed,
       t,
+      egressSendClosed,
     ],
   );
 
@@ -1358,7 +1396,11 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
               {t("chat.agentContinue")}
             </button>
             <p className="mt-1 text-[11px] text-muted-foreground">
-              {t("chat.agentContinueHint")}
+              {t(
+                agentContinuation.reason === "output"
+                  ? "chat.agentContinueOutputHint"
+                  : "chat.agentContinueHint",
+              )}
             </p>
           </div>
         )}
@@ -1390,6 +1432,16 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
               <ProfileEgressChatClosureProbe onChange={setEgressClosed} />
             </Suspense>
           )}
+          {NIR1_LOCAL_GENERATION_UI_ENABLED && (
+            <Nir1LocalGenerationSlot
+              conversationId={activeSessionId}
+              sceneId={chatSceneId}
+              acceptedRef={nir1LocalAcceptedRef}
+              onOpenConversation={(conversationId) =>
+                void selectSession(conversationId)
+              }
+            />
+          )}
           <QuickActionStrip hidden={inputHasText} />
           {PROFILE_ACTIVATION_UI_ENABLED && egressClosed && (
             <p
@@ -1400,7 +1452,9 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
               {t(
                 egressNonSceneClosed
                   ? "profileEgress.chat.sendClosed"
-                  : "profileEgress.chat.aiClosed",
+                  : egressClosure === "newConversation"
+                    ? "profileEgress.chat.newConversationClosed"
+                    : "profileEgress.chat.aiClosed",
               )}
             </p>
           )}
@@ -1409,7 +1463,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
             onSend={handleSend}
             disabled={isStreaming || isLoadingSessions || isLoadingMessages}
             policyDisabled={
-              chatGate.presentation !== "enabled" || egressNonSceneClosed
+              chatGate.presentation !== "enabled" || egressSendClosed
             }
             editorRef={chatEditorRef}
             onDetectedEntries={handleDetectedEntries}

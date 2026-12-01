@@ -23,6 +23,10 @@ import {
 } from "@/features/codex/context/resolvedCodexContext";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import {
+  closeResolvedCodexForUnresolvableScene,
+  listEntryIdsClosedForAi,
+} from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
+import {
   collectBudgetedDescendantIds,
   computeChildrenTokenBudget,
   getChildrenFromArray,
@@ -57,6 +61,8 @@ import {
   type ProjectContext,
 } from "../../contextBuilder";
 import type { NonSceneTurnContextRequest } from "../turnContextRequest";
+import { CHAT_APPROVED_CODEX_RANK_ENABLED } from "../approvedCodexRankAvailability";
+import { loadApprovedCodexRanker } from "../approvedCodexRankReader";
 import type { ContextDiagnostic } from "../contextPlannerDeps";
 import {
   orderEntriesByIds,
@@ -342,16 +348,33 @@ async function resolveEntriesForContext(
   const { sceneTimeIndex, resolutionMode } = deps.getTemporalResolution(
     request.projectId,
   );
+  const resolved = resolveCodexContexts({
+    entries,
+    phases,
+    phaseDetailOverrides: overrides,
+    baseDetailsByEntry,
+    anchor,
+    sceneTimeIndex,
+    resolutionMode,
+  });
+  // DR-MP4-41: when the current scene cannot be resolved (no scene, or an id the
+  // reading order does not have; the codex scope's latest is not one) the Phases
+  // were not applied, so an entry one of them hides is hidden. DR-MP4-46: an entry
+  // that has a hiding Phase whose anchor scene the resolver cannot place (null,
+  // deleted, archived) is hidden for every anchor, the codex scope's latest
+  // included, because the resolver skips such a Phase. Every consumer of this
+  // function (the index and the full bodies) reads the mode set here.
+  const closedIds = listEntryIdsClosedForAi({
+    anchor,
+    sceneTimeIndex,
+    phasesByEntry: resolved.phasesByEntry,
+  });
   return {
-    ...resolveCodexContexts({
-      entries,
-      phases,
-      phaseDetailOverrides: overrides,
-      baseDetailsByEntry,
-      anchor,
-      sceneTimeIndex,
-      resolutionMode,
-    }),
+    ...resolved,
+    resolvedById: closeResolvedCodexForUnresolvableScene(
+      resolved.resolvedById,
+      closedIds,
+    ),
     resolutionMode,
   };
 }
@@ -1203,6 +1226,13 @@ export async function collectNonSceneContext(
     resolvedContexts.resolvedById,
     deps,
   );
+  const approvedCodexRanker = CHAT_APPROVED_CODEX_RANK_ENABLED
+    ? await loadApprovedCodexRanker(
+        request.workspaceIdentity?.workspaceKey,
+        request.projectId,
+        globalCodexEntries.slice(0, 64).map((entry) => entry.id),
+      )
+    : undefined;
 
   const mapBoardMarkdown = await deps.loadMapBoardMarkdown(
     request,
@@ -1286,6 +1316,7 @@ export async function collectNonSceneContext(
 
   return {
     promptInput: {
+      approvedCodexRanker,
       scene:
         aggregatedScene && request.scope.kind !== "thread"
           ? aggregatedScene

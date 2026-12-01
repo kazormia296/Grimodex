@@ -3,7 +3,7 @@
 mod c_query_fixed_allocator;
 
 use anyhow::{ensure, Result};
-use c_query_fixed_allocator::WorkerAllocator;
+use c_query_fixed_allocator::{ProductAllocator, WorkerAllocator};
 #[cfg(feature = "nir1-c-query-test-seam")]
 use grimodex_db::narrative_extraction::nir1_graph::c_query_worker::FRAME_BYTES;
 use grimodex_db::narrative_extraction::nir1_graph::{
@@ -23,7 +23,8 @@ use std::{
 };
 
 #[global_allocator]
-static WORKER_ALLOCATOR: WorkerAllocator = WorkerAllocator::new();
+// SAFETY: the only allocator that uses the product slots.
+static WORKER_ALLOCATOR: ProductAllocator = unsafe { WorkerAllocator::new() };
 
 #[derive(Clone, Copy)]
 enum StartupStage {
@@ -208,12 +209,7 @@ fn run(startup_stage: &mut StartupStage) -> Result<()> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(std::time::Duration::ZERO)?;
-    conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;
-        CREATE TEMP TABLE grimodex_connection_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1),epoch TEXT NOT NULL);")?;
-    conn.execute(
-        "INSERT INTO temp.grimodex_connection_meta VALUES(1,?1)",
-        [uuid::Uuid::new_v4().to_string()],
-    )?;
+    conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;")?;
     conn.execute_batch("PRAGMA query_only=ON")?;
     let authority = Arc::new(WorkspaceAuthority::new(
         Database::from_connection(conn),

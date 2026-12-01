@@ -265,3 +265,53 @@ idempotency、race test、startup reconciliationを必要とする。
 - [Delta introduction](https://zed.dev/blog/introducing-delta)
 - [DeltaDB Early Access](https://zed.dev/deltadb)
 - [Zed parallel Agents](https://zed.dev/blog/parallel-agents)
+
+## 追補（2026-11-23）：MCP による作者の出来事の削除と、承認の要求の保持（AWA/1）
+
+2026-11-23 の確認 141（`nir1-agent-event-write-approval-proposal/1#agent-event-write-approval`）・確認 142（`nir1-agent-event-write-approval-proposal/1#mcp-author-event-write`）。
+
+本 ADR の本文は書き換えない。AWA/1 が確認されたので、本文の文との関係を、ここに記す。規則の正本は AWA/1 である。この追補は、本文のどの文がどう読み替わるかを示すだけで、規則を足さない。
+
+- 起案：AWA/1（[nir1-agent-event-write-approval-proposal-1-draft.md](../plans/nir1-agent-event-write-approval-proposal-1-draft.md)。draftRef `nir1-agent-event-write-approval-proposal/1`、下書きの SHA-256 `1dd0fdf64700393b0b8d6a9e5c7034f14edddf7be9dcf6dc87a4f8b31a650d0e`）。
+- 確認の記録：`claude/nir1-contracts` の commit `2778cf5abbbc25114b40c9ce8e1233543515ddc8` の `docs/plans/nir1-pubg-records/user-confirmation-2026-11-22-chronicle-scene-review-apply.md`。AWA/1-1（`#agent-event-write-approval`）は確認 141、AWA/1-2（`#mcp-author-event-write`）は確認 142。それぞれ、その行だけに掛かる。
+
+1. **「destructive、external、publish、credential、広範なstructure effectは常に明示的な人間承認を必要とする。」** この節は、Task の review を対象にし、MCP に触れない。MCP の削除は、ユーザーの選択により、承認なしである（設定で許した、1 つの作品に固定した接続だけ。AWA/1-2。確認 70・74・77・142）。MCP の削除は、SRD/1 の X（出来事が無くなったら承認を外す規則）が入ってから開ける。間に合わなければ、閉じたまま公開する。Task の review の文は、変えない。
+2. **保留中の承認の保持（§5 AgentRunInteraction）。** 「request payload、対象Session、status、OCC versionを永続化する」に対し、AWA/1 の承認の要求は、main のメモリだけに置く（再起動で消える）。型・指紋・交換の API は、後で永続にできる形にする。renderer を失った後の Evidence の保持は、満たさない。ADR 008 が許すメモリ置きの範囲である（ADR 008 の同日の追補を参照）。
+   - **2026-11-27 の改訂（問 22〜23。記録は contracts `2bb2083ee` の `docs/plans/nir1-pubg-records/user-confirmation-2026-11-26-integrator-s11-leftovers.md`）。** ユーザーが、Gate A で承認が要る書き換え系の tool の承認待ちを DB に記録し（問 22「記録する」）、AWA/1 の作者の出来事の更新・削除の承認にも同じ記録を及ぼす（問 23「及ぼす」）と決めた。この項目の「メモリだけに置く」は、この範囲で改める。承認待ちは A3 の `agent_run_interactions`（`kind=approval`、Run は `waiting_approval`）に記録し、再起動の後も承認待ちのカードを起点の会話に出し直して続けられる。保存した承認はそのまま認可に使わず、続けるとき（一回限りの capability に交換する時点）に main が確かめ直す。記録の中身は対象の要約と作者の判断で、Run の終端で承認・却下・期限切れの記録の中身を消す（行は Run の行と一緒に残る）。承認待ちの期限が切れたときは、承認待ちのまま残して Run を中断し、後から「続ける」で承認できる（DR-AWA-2）。承認してから使えなくなるまでの 60 秒と、承認の数の上限（確認 133 (3)）は変えない。型・指紋・交換の API は、この記録に合わせる。**その後の確定との関係（2026-11-29 の注）：** 記録には、提案した時点の対象の版（種類・ID・版か内容の照合値。本文なし）も保存する（問 29）。Mastra の経路の Run は当面、再起動の後に出し直せない（問 22・23 への注、[A2 の判断記録](../plans/gate-a2-approval-decisions.md)）。AWA/1 の起案と A2 の判断記録は、Stop・作品の切り替えの扱いと、承認待ちの期限（5 分と 30 分）が違う。どちらに寄せるかは未決で、この追補はどちらも決めない（DR-AWA-3）。
+
+## 追補（2026-11-26）：SessionTasks の評価の時期（DR-ST-6）
+
+判断の経緯は [SessionTasks の判断記録](../plans/session-tasks-decisions-2026-11.md)。利用者の回答（構造化質問、2026-11-26）による。
+
+1. **「SessionTasksは、永続planと回復性の問題が実運用で観測された後に、製品上の回答として評価する。」**（Consequences）Release B（SessionTasks）は、実運用での観測（Roadmap の Decision Gate A）を待たずに作る。Gate A の問いは、作った後の振り返りに使う。§6（自動計画と、重大な authority の変更だけの承認）、§5（durable interaction）、不変条件 12 は変えない。
+2. SessionTask の手順の完了の方針は、ADR 012 の同日の追補に従う。§6 の Agent が自動で行えることに、本文などの書き換え（ADR 008 の `mutate`・`destructive`）を伴わない手順の `done` への遷移を加える（DR-ST-3）。§2 の「AgentRun の成功は WorkTask の完了を意味しない」、§6 の明示の承認の対象、不変条件 12・15 は変えない。
+
+## 追補（2026-11-27）：中断した Run の途中再開（A3 の拡張）
+
+判断の経緯と規則の正本は [A3 の判断記録](../plans/a3-durable-agentrun-decisions.md)。利用者の回答（構造化質問、2026-11-27。contracts の問 11〜17 と、その後の 3 問）による。本 ADR の本文は書き換えない。本文のどの文がどう読み替わるかを、ここに記す。
+
+1. **§4「v1は孤児Runを`interrupted`へ遷移させ、透明なresumeを装わずretryを提供する。」**
+   - legacy の API の agent loop に、直列化した continuation の契約を入れる。§4 の最後の文（provider thread または serialized continuation 契約の後からの導入）が許す範囲である。
+   - 契約の中身：
+     - 中断した Run は `interrupted`（非終端）として残る。
+     - 作者が「続ける」を押すか、質問に答えたときに、保存した途中の状態から同じ Run を再開する。
+     - 再開の前に、通常の開始と同じ検査（license、AI policy、profile の egress、route、endpoint）を通す。
+     - 中断の間に版の変わった source の結果は、本文を置き換えて AI に知らせる。
+     - 中断の間に hidden にした source を読んでいた Run は、再開しない。
+   - 起動時に自動では再開しない。
+   - CLI と Codex App Server の Run、当面の Mastra の経路は、この契約の外で、今どおり再開しない。
+2. **§4「Native-owned SQLiteは、durable Run／Interaction状態、OCC version、idempotency、recovery dataを保持する。」**
+   - recovery data に、次のものを含める。
+     - 途中の状態（作者の発言、AI の出力、tool の結果の本文）。
+     - main が provider の応答から書く tool 呼出しの台帳。
+   - 保持は、Run の終端まで。`interrupted` の間は、作者が破棄するまで残る。
+   - 自動の backup の写しには入れない。
+   - system prompt と Codex の注入は保存しない。
+3. **§5「renderer loss後はdurable interactionをEvidenceとして保持するが、明示的なcontinuation契約がない限り元Runのcontinuationをliveとはみなさない。」**
+   - 上の 1 の契約がある Run では、保留中の質問を起点の Session に再表示する。
+   - 回答は、元の tool 呼出しの結果として、再開した同じ Run に渡す。
+   - 保存した回答は、認可の根拠にしない。
+4. **2026-11-23 の追補 2（承認の要求はメモリだけ）を改める**（利用者の回答、問 22・23）。承認待ちは `approval` の AgentRunInteraction として記録し、Run は `waiting_approval` になる。AWA/1 の承認にも及ぼす（その追補の改訂は AWA/1 の判断記録 DR-AWA-2）。承認・却下・期限切れの行は、Run の終端で中身を消す。保存した承認は認可に使わず、交換の時点で main が確かめ直す。
+5. **変えないもの。**
+   - 不変条件 7〜9（終端は 1 つ、pending は一度だけ resolve、renderer loss を成功として扱わない）。
+   - §3 の cancel の理由。ただし、legacy の API の agent loop では、workspace や profile の切替、quit による強制中断を、再開できる中断として記録する。Mastra の経路は、再開の実証まで「続けられない」中断として記録する。CLI と Codex App Server は、今どおり cancel として記録する。

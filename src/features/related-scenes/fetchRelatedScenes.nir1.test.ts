@@ -7,10 +7,19 @@ import type {
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { usePhaseStore } from "@/features/codex/phaseStore";
+import { useCodexStore } from "@/features/codex/codexStore";
+import type { CodexMatchRow } from "@/features/codex/codexMatchTargets";
+import { buildSparseQuery } from "./seedTerms";
 import type { SemanticSearchHit } from "@/features/semantic-search/api";
 import type { Nir1AdmittedScene } from "./nir1RelatedScenesResult";
 import type { Nir1RelatedScenesSession } from "./nir1RelatedScenesSession";
+import {
+  RELATED_SCENES_FOLLOW_UP_GRAPH_WINDOW_MS,
+  RELATED_SCENES_IR_EXTRA_WAIT_MS,
+} from "./relatedScenesConfig";
 
+/** Raw-ready（100）＋ D を過ぎた時刻。D の値に追随する（DR-IRW-1）。 */
+const AFTER_DEADLINE = 100 + RELATED_SCENES_IR_EXTRA_WAIT_MS + 5;
 const h = vi.hoisted(() => ({
   load: vi.fn(),
   semantic: vi.fn(),
@@ -123,6 +132,8 @@ function fetchHybrid(
     queryGeneration?: number;
     graphSeedEntityId?: string;
     rawOnly?: boolean;
+    refreshTrigger?: "graph-ready";
+    onBeginDecision?: (sendsBegin: boolean) => void;
   } = {},
 ) {
   const response = fetchRelatedPastScenes("current", {
@@ -157,6 +168,7 @@ beforeEach(() => {
     })),
   } as never);
   usePhaseStore.setState({ resolutionMode: "reading" });
+  useCodexStore.setState({ completionTargets: [] });
   h.load.mockResolvedValue(doc("保存された本文"));
   h.semantic.mockResolvedValue(hits);
   h.sparse.mockResolvedValue([]);
@@ -384,8 +396,8 @@ describe("NIR1 production fetch orchestration", () => {
     h.continue.mockReturnValue(ir.promise);
     const pending = fetchHybrid();
     await drain();
-    h.now = 120;
-    await vi.advanceTimersByTimeAsync(20);
+    h.now = AFTER_DEADLINE;
+    await vi.advanceTimersByTimeAsync(RELATED_SCENES_IR_EXTRA_WAIT_MS + 10);
     const response = await pending;
     expect(response.result).toMatchObject({
       kind: "raw",
@@ -413,7 +425,7 @@ describe("NIR1 production fetch orchestration", () => {
       h.continue.mockReturnValue(ir.promise);
       const pending = fetchHybrid();
       await drain();
-      h.now = 120;
+      h.now = AFTER_DEADLINE;
       if (kind === "reject") ir.reject(new Error("private error details"));
       else ir.resolve({ status: "unavailable", reason: "failed" });
       const response = await pending;
@@ -432,7 +444,7 @@ describe("NIR1 production fetch orchestration", () => {
     const original = fusion.fuseNir1RelatedScenes;
     vi.spyOn(fusion, "fuseNir1RelatedScenes").mockImplementation((raw, ir) => {
       const result = original(raw, ir);
-      if (result.kind === "fused") h.now = 120;
+      if (result.kind === "fused") h.now = AFTER_DEADLINE;
       return result;
     });
     const response = await fetchHybrid();
@@ -641,8 +653,8 @@ describe("NIR1 Graph join wiring (CP-3a)", () => {
     h.graphContinue.mockReturnValue(graph.promise);
     const pending = fetchHybrid(seeded());
     await drain();
-    h.now = 120;
-    await vi.advanceTimersByTimeAsync(20);
+    h.now = AFTER_DEADLINE;
+    await vi.advanceTimersByTimeAsync(RELATED_SCENES_IR_EXTRA_WAIT_MS + 10);
     const response = await pending;
     expect(response.graphOutcome).toBe("graph-late");
     expect(response).not.toHaveProperty("graph");
@@ -679,6 +691,20 @@ describe("NIR1 Graph join wiring (CP-3a)", () => {
     expect(h.graphSettle).toHaveBeenCalledExactlyOnceWith("ticket-a", "used");
   });
 
+  it("reports a Graph over the frontier limit as unavailable `limit` and keeps R+IR (PUB-G #48)", async () => {
+    h.begin.mockResolvedValue(pendingBegin());
+    h.graphContinue.mockResolvedValue({
+      status: "unavailable",
+      reason: "limit",
+    });
+    const response = await fetchHybrid(seeded());
+    expect(response.graphOutcome).toBe("graph-unavailable:limit");
+    // The whole Graph is refused: no partial attachments, no Graph-only rows.
+    expect(response).not.toHaveProperty("graph");
+    expect(response.result.kind).toBe("fused");
+    expect(h.graphSettle).toHaveBeenCalledExactlyOnceWith("ticket-a", "used");
+  });
+
   it("uses exact R and cancels the Graph ticket when IR is unavailable", async () => {
     h.begin.mockResolvedValue(pendingBegin());
     h.continue.mockResolvedValue({ status: "unavailable", reason: "failed" });
@@ -699,8 +725,8 @@ describe("NIR1 Graph join wiring (CP-3a)", () => {
     h.graphContinue.mockReturnValue(new Promise(() => {}));
     const pending = fetchHybrid(seeded());
     await drain();
-    h.now = 120;
-    await vi.advanceTimersByTimeAsync(20);
+    h.now = AFTER_DEADLINE;
+    await vi.advanceTimersByTimeAsync(RELATED_SCENES_IR_EXTRA_WAIT_MS + 10);
     const response = await pending;
     expect(response.result).toMatchObject({
       kind: "raw",
@@ -813,6 +839,239 @@ describe("NIR1 Graph join wiring (CP-3a)", () => {
       await fetchHybrid(seeded());
       await drain();
       expect(h.release).toHaveBeenCalledExactlyOnceWith("ticket-a");
+    });
+  });
+});
+// K6/4 の批准 12（DR-WF-2〜4）：契機が `graph-ready` の query の合流にだけ W_f を渡し、
+// 契機の印と渡した窓の値を `timing` に出す。
+describe("follow-up の子の Graph の窓と timing の印（K6/4 の批准 12）", () => {
+  const child = () => ({
+    ...seeded(),
+    refreshTrigger: "graph-ready" as const,
+  });
+
+  it("子は D の後、W_f の内に届いた Graph で公開し、印と W_f を timing に出す", async () => {
+    h.begin.mockResolvedValue(pendingBegin());
+    const graph = deferred<RelatedScenesGraphWaitResponse>();
+    h.graphContinue.mockReturnValue(graph.promise);
+    let returned = false;
+    const pending = fetchHybrid(child()).then((value) => {
+      returned = true;
+      return value;
+    });
+    await drain();
+    h.now = AFTER_DEADLINE;
+    await vi.advanceTimersByTimeAsync(RELATED_SCENES_IR_EXTRA_WAIT_MS + 10);
+    expect(returned).toBe(false);
+    expect(h.graphSettle).not.toHaveBeenCalled();
+    h.now = 150;
+    graph.resolve(graphWire());
+    const response = await pending;
+    expect(response.graphOutcome).toBe("graph-ready");
+    expect(response.graph?.pathAttachments).toEqual(
+      graphWire().pathAttachments,
+    );
+    expect(response.result.kind).toBe("fused");
+    expect(response.timing.refreshTrigger).toBe("graph-ready");
+    expect(response.timing.graphWindowMs).toBe(
+      RELATED_SCENES_FOLLOW_UP_GRAPH_WINDOW_MS,
+    );
+    expect(h.graphSettle).toHaveBeenCalledExactlyOnceWith("ticket-a", "used");
+  });
+
+  it("子は W_f の満了で graph-late を公開し、その後の Graph を混ぜない", async () => {
+    h.begin.mockResolvedValue(pendingBegin());
+    const graph = deferred<RelatedScenesGraphWaitResponse>();
+    h.graphContinue.mockReturnValue(graph.promise);
+    const pending = fetchHybrid(child());
+    await drain();
+    h.now = 200;
+    await vi.advanceTimersByTimeAsync(200);
+    const response = await pending;
+    expect(response.graphOutcome).toBe("graph-late");
+    expect(response).not.toHaveProperty("graph");
+    expect(response.timing.graphWindowMs).toBe(
+      RELATED_SCENES_FOLLOW_UP_GRAPH_WINDOW_MS,
+    );
+    expect(h.graphSettle).toHaveBeenCalledExactlyOnceWith("ticket-a", "unused");
+    graph.resolve(graphWire());
+    await drain();
+    expect(response).not.toHaveProperty("graph");
+    expect(h.graphSettle).toHaveBeenCalledOnce();
+  });
+
+  it("契機の無い query は D のままで、印は null、窓は D", async () => {
+    h.begin.mockResolvedValue(pendingBegin());
+    const graph = deferred<RelatedScenesGraphWaitResponse>();
+    h.graphContinue.mockReturnValue(graph.promise);
+    const pending = fetchHybrid(seeded());
+    await drain();
+    h.now = AFTER_DEADLINE;
+    await vi.advanceTimersByTimeAsync(RELATED_SCENES_IR_EXTRA_WAIT_MS + 10);
+    const response = await pending;
+    expect(response.graphOutcome).toBe("graph-late");
+    expect(response.timing.refreshTrigger).toBeNull();
+    expect(response.timing.graphWindowMs).toBe(RELATED_SCENES_IR_EXTRA_WAIT_MS);
+  });
+
+  it("子の IR の deadline は D のまま：IR が来なければ D で IR の timeout", async () => {
+    h.begin.mockResolvedValue(pendingBegin());
+    h.continue.mockReturnValue(new Promise(() => {}));
+    h.graphContinue.mockReturnValue(new Promise(() => {}));
+    const pending = fetchHybrid(child());
+    await drain();
+    h.now = AFTER_DEADLINE;
+    await vi.advanceTimersByTimeAsync(RELATED_SCENES_IR_EXTRA_WAIT_MS + 10);
+    const response = await pending;
+    expect(response.result).toMatchObject({
+      kind: "raw",
+      ir: { status: "unavailable", reason: "timeout" },
+    });
+    expect(response.completion?.outcome).toBe("timeout");
+    expect(h.graphSettle).toHaveBeenCalledExactlyOnceWith("ticket-a", "unused");
+  });
+
+  it("Graph の合流が無い query は窓を null にし、印はそのまま出す（begin の unavailable は合流を通る）", async () => {
+    const unseeded = await fetchHybrid({ refreshTrigger: "graph-ready" });
+    expect(unseeded.timing.refreshTrigger).toBe("graph-ready");
+    expect(unseeded.timing.graphWindowMs).toBeNull();
+    h.begin.mockResolvedValue({
+      ...beginResponse(),
+      graph: { status: "unavailable", reason: "not-activated" },
+    });
+    // begin で Graph が unavailable の子も合流は通る（窓は W_f のまま、待たずに公開）。
+    const unavailable = await fetchHybrid(child());
+    expect(unavailable.graphOutcome).toBe("graph-unavailable:not-activated");
+    expect(unavailable.timing.graphWindowMs).toBe(
+      RELATED_SCENES_FOLLOW_UP_GRAPH_WINDOW_MS,
+    );
+    h.begin.mockResolvedValue(beginResponse());
+    const plain = await fetchHybrid();
+    expect(plain.timing.refreshTrigger).toBeNull();
+    expect(plain.timing.graphWindowMs).toBeNull();
+  });
+});
+
+// LP-A1（DR-WF-9・10）：begin を送るかの印は、`beginRelatedScenes` を呼ぶ直前に同期で
+// 立てる。begin の引数は変えない。begin を送らない分岐では false を知らせる。
+describe("begin を送るかの印（LP-A1）", () => {
+  it("begin を呼ぶ直前に同期で true を 1 回知らせ、begin の引数は変えない", async () => {
+    const decisions: boolean[] = [];
+    h.begin.mockImplementation(async () => {
+      expect(decisions).toEqual([true]);
+      return beginResponse();
+    });
+    await fetchHybrid({ onBeginDecision: (value) => decisions.push(value) });
+    expect(decisions).toEqual([true]);
+    expect(h.begin).toHaveBeenCalledExactlyOnceWith({
+      expectedWorkspacePath: "/workspace/one",
+      projectId: "p1",
+      currentSceneId: "current",
+      query: "保存された本文",
+    });
+  });
+
+  it("listener が無い（listener-unavailable）と begin を送らず false を知らせる", async () => {
+    h.listenReady.mockRejectedValue(new Error("no bridge"));
+    const decisions: boolean[] = [];
+    h.semantic.mockImplementation(async () => {
+      expect(decisions).toEqual([false]);
+      return hits;
+    });
+    const response = await fetchHybrid({
+      onBeginDecision: (value) => decisions.push(value),
+    });
+    expect(h.begin).not.toHaveBeenCalled();
+    expect(decisions).toEqual([false]);
+    expect(response.status).toBe("completed");
+  });
+
+  it("Raw の取り直し（rawOnly）は begin を送らず false を知らせる", async () => {
+    const decisions: boolean[] = [];
+    await fetchHybrid({
+      rawOnly: true,
+      onBeginDecision: (value) => decisions.push(value),
+    });
+    expect(h.begin).not.toHaveBeenCalled();
+    expect(decisions).toEqual([false]);
+  });
+
+  it("begin の前に取り消された fetch は何も知らせない", async () => {
+    const controller = new AbortController();
+    const source = deferred<string>();
+    h.load.mockReturnValue(source.promise);
+    const decisions: boolean[] = [];
+    const pending = fetchHybrid({
+      signal: controller.signal,
+      onBeginDecision: (value) => decisions.push(value),
+    });
+    await drain();
+    controller.abort();
+    source.resolve(doc("保存された本文"));
+    expect((await pending).status).toBe("cancelled");
+    expect(h.begin).not.toHaveBeenCalled();
+    expect(decisions).toEqual([]);
+  });
+});
+
+// 設計 §6.2：hybrid の経路でも sparse（fts_search）は 1 回だけで、日本語は Codex の言及で組む。
+// begin の query（Native の query binding）は tail のままで、Codex の行は入らない（決定 (d)）。
+describe("NIR1 production fetch — sparse の query", () => {
+  const codexRow = (id: string, name: string): CodexMatchRow => ({
+    id,
+    name,
+    type: "item",
+    aliases: "[]",
+    excludedAliases: "[]",
+  });
+
+  it("日本語：Codex の言及で組み、begin の query は tail のまま", async () => {
+    h.load.mockResolvedValue(doc("長谷部は聖剣ルミナを抜いた。"));
+    useCodexStore.setState({
+      completionTargets: [
+        codexRow("e1", "長谷部"),
+        codexRow("e2", "聖剣ルミナ"),
+      ],
+    });
+    await fetchHybrid();
+    expect(h.sparse).toHaveBeenCalledExactlyOnceWith({
+      projectId: "p1",
+      query: "長谷部 聖剣ルミナ ルミナ",
+    });
+    expect(h.begin.mock.calls[0][0].query).toBe("長谷部は聖剣ルミナを抜いた。");
+  });
+
+  it("日本語で 3 字以上の語が無いときは従来の query で 1 回呼ぶ（Codex が非空でも）", async () => {
+    useCodexStore.setState({ completionTargets: [codexRow("e1", "長谷部")] });
+    await fetchHybrid();
+    expect(h.sparse).toHaveBeenCalledExactlyOnceWith({
+      projectId: "p1",
+      query: buildSparseQuery("保存された本文", "保存された本文\n"),
+    });
+    expect(h.sparse.mock.calls[0][0].query).toBe("保存された本文");
+  });
+
+  it("英語：Codex があっても従来の buildSparseQuery の文字列", async () => {
+    h.language = "en";
+    const text = "Aria met 長谷部 at Valdor.";
+    h.load.mockResolvedValue(doc(text));
+    useCodexStore.setState({ completionTargets: [codexRow("e1", "長谷部")] });
+    await fetchHybrid();
+    expect(h.sparse).toHaveBeenCalledExactlyOnceWith({
+      projectId: "p1",
+      query: buildSparseQuery(text, `${text}\n`),
+    });
+  });
+
+  it("IR の登録に失敗した Raw だけの経路でも、日本語の query で 1 回呼ぶ", async () => {
+    h.listenReady.mockRejectedValue(new Error("registration failed"));
+    h.load.mockResolvedValue(doc("長谷部は笑った。"));
+    useCodexStore.setState({ completionTargets: [codexRow("e1", "長谷部")] });
+    await fetchHybrid();
+    expect(h.begin).not.toHaveBeenCalled();
+    expect(h.sparse).toHaveBeenCalledExactlyOnceWith({
+      projectId: "p1",
+      query: "長谷部",
     });
   });
 });

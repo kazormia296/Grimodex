@@ -222,21 +222,37 @@ impl Fixture {
     }
 
     /// Warms the worker until the next query is accepted.
+    ///
+    /// A begin made while an earlier query still holds the slot (InUse, e.g. a
+    /// CQ-DEFER query, which retires its worker and leaves the slot Empty with no
+    /// rebuild) is answered Busy and starts nothing. So the begin is made again
+    /// whenever the slot is Empty, never when it is Ready (that would take it).
     fn warm(&self) {
-        let _ = self.state.nir1_graph.begin(&self.state, Self::query());
-        wait_until("READY", || {
-            self.state.nir1_graph.slot_kind_for_test() == GraphSlotKind::Ready
-        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let kind = self.state.nir1_graph.slot_kind_for_test();
+            if kind == GraphSlotKind::Ready {
+                break;
+            }
+            if kind == GraphSlotKind::Empty {
+                let _ = self.state.nir1_graph.begin(&self.state, Self::query());
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for READY (slot {kind:?})"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         wait_until("the READY notice", || !self.all_graph_events().is_empty());
         self.warm_notices
             .store(self.all_graph_events().len(), Ordering::SeqCst);
     }
 
-    /// A state that started a pending query.
+    /// A state that started a pending query, released as `begin` releases it.
     fn pending(&self) -> GraphState {
         self.warm();
         let graph = GraphState::default();
-        let wire = graph.start(&self.state, Self::query());
+        let wire = start_released(&graph, &self.state);
         assert_eq!(wire, json!({"status": "pending"}));
         graph
     }
@@ -276,12 +292,24 @@ impl Drop for Fixture {
 }
 
 /// Lets a held query go and waits until the worker has returned it, so what
-/// the ticket's end caused (a cache entry, a notice) has happened by then.
+/// the ticket's end caused (a cache entry, a notice) has happened by then. A
+/// released (CQ-DEFER) query's session ends Empty; a D-final one rebuilds.
 fn let_the_query_end(fixture: &Fixture) {
     fixture.plan.release.store(true, Ordering::SeqCst);
     wait_until("the query to leave the worker", || {
-        fixture.state.nir1_graph.slot_kind_for_test() != GraphSlotKind::InUse
+        matches!(
+            fixture.state.nir1_graph.slot_kind_for_test(),
+            GraphSlotKind::Empty | GraphSlotKind::Ready | GraphSlotKind::Closed
+        )
     });
+}
+
+/// What `begin` does with the Graph of a seeded request: hand the query over
+/// (held) and, once its own commits are over, release it (CQ-DEFER).
+fn start_released(graph: &GraphState, state: &Arc<AppState>) -> Value {
+    let wire = graph.start(state, Fixture::query());
+    graph.release_after_own_commits();
+    wire
 }
 
 fn live_ir(ir: IrState) -> impl Fn() -> LeaseProbe {
@@ -349,11 +377,54 @@ fn begin_with_seed_while_pub_g_is_closed_reports_not_activated_and_runs_no_query
 }
 
 #[test]
-fn an_unrestricted_profile_never_starts_a_query() {
+fn an_unrestricted_profile_starts_a_query_when_the_gate_is_open() {
+    // K3/2 (Graph row): the Graph is for the screen only, so an unrestricted
+    // profile gets it like a restricted one once PUB-G is open.
     let fixture = Fixture::with(true, false);
+    assert!(!fixture.state.profile_egress.status().restricted);
+    let graph = fixture.pending();
+    assert!(!graph.is_settled());
+    graph.set_dense_scene_ids(dense(&[]));
+    let plan = plan_of(graph.claim(&[]));
+    let outcome = await_graph(
+        &fixture.state,
+        &graph,
+        &plan,
+        Duration::from_secs(2),
+        live_ir(IrState::Available),
+    );
+    assert!(
+        matches!(outcome, GraphAwait::Ready(_)),
+        "the Graph reaches the join"
+    );
+    assert_eq!(fixture.plan.queries.load(Ordering::SeqCst), 1);
+    // The warm-up's worker and the held query's own.
+    assert_eq!(fixture.plan.creates.load(Ordering::SeqCst), 2);
+    assert_eq!(gate_reason(&fixture.state), None);
+    graph.declare(GraphTicketUse::Unused);
+    let_the_query_end(&fixture);
+}
+
+#[test]
+fn an_unrestricted_profile_with_a_closed_gate_is_still_not_activated() {
+    let fixture = Fixture::with(false, false);
     let graph = GraphState::default();
     let wire = graph.start(&fixture.state, Fixture::query());
-    assert_eq!(wire["reason"], "profile-not-restricted");
+    assert_eq!(wire["reason"], "not-activated");
+    assert_eq!(fixture.plan.creates.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_restricted_profile_before_its_stop_is_confirmed_starts_no_query() {
+    let fixture = Fixture::with(true, true);
+    fixture
+        .state
+        .profile_egress
+        .begin_startup_barrier()
+        .expect("barrier");
+    let graph = GraphState::default();
+    let wire = graph.start(&fixture.state, Fixture::query());
+    assert_eq!(wire["reason"], "not-activated");
     assert_eq!(fixture.plan.creates.load(Ordering::SeqCst), 0);
 }
 
@@ -384,7 +455,7 @@ fn a_cache_hit_answers_pending_and_waits_for_nothing() {
     first.declare(GraphTicketUse::Unused);
     assert_eq!(fixture.state.nir1_graph.cache_len_for_test(), 1);
     let second = GraphState::default();
-    let wire = second.start(&fixture.state, Fixture::query());
+    let wire = start_released(&second, &fixture.state);
     assert_eq!(wire, json!({"status": "pending"}));
     second.set_dense_scene_ids(dense(&[]));
     let plan = plan_of(second.claim(&[]));
@@ -400,6 +471,552 @@ fn a_cache_hit_answers_pending_and_waits_for_nothing() {
     assert!(started.elapsed() < Duration::from_millis(500));
 }
 
+/// LP-GATE (DR-CQD-GATE-6 (e)(g)(h)): a cache hit's slot carries the Graph
+/// window its answer was made in; the join ends it (`release_window`), and so
+/// does a declaration that settles the slot.
+#[test]
+fn a_cache_hit_keeps_its_window_until_the_join_or_a_declaration_ends_it() {
+    let fixture = Fixture::new();
+    let gate = fixture.state.nir1_graph.commit_gate();
+    gate.set_limits_for_test(crate::nir1_graph_commit_gate::GateLimits {
+        lease_max: Duration::from_secs(60),
+        ..Default::default()
+    });
+    let first = fixture.pending();
+    first.set_dense_scene_ids(dense(&[]));
+    let plan = plan_of(first.claim(&[]));
+    assert!(matches!(
+        await_graph(
+            &fixture.state,
+            &first,
+            &plan,
+            Duration::from_secs(2),
+            live_ir(IrState::Available),
+        ),
+        GraphAwait::Ready(_)
+    ));
+    assert_eq!(gate.live_for_test().0, 1, "the answer keeps its window");
+    first.declare(GraphTicketUse::Unused);
+    assert_eq!(gate.live_for_test().0, 1, "moved into the cache");
+    let second = GraphState::default();
+    start_released(&second, &fixture.state);
+    assert_eq!(gate.live_for_test().0, 1, "moved into the child's slot");
+    second.release_window();
+    assert_eq!(gate.live_for_test().0, 0, "the join ends it");
+    second.release_window();
+    // A declaration on a cache hit that still holds its window ends it too.
+    let third = fixture.pending();
+    third.set_dense_scene_ids(dense(&[]));
+    let plan = plan_of(third.claim(&[]));
+    let _ = await_graph(
+        &fixture.state,
+        &third,
+        &plan,
+        Duration::from_secs(2),
+        live_ir(IrState::Available),
+    );
+    third.declare(GraphTicketUse::Unused);
+    let fourth = GraphState::default();
+    start_released(&fourth, &fixture.state);
+    assert_eq!(gate.live_for_test().0, 1);
+    fourth.declare(GraphTicketUse::Cancelled);
+    assert_eq!(gate.live_for_test().0, 0);
+}
+
+/// LP-GATE: in `await_request` the window of a cache hit is put under a guard
+/// right after the claim and ended right after the live requalification
+/// (`assemble`), before the rest of the checks (source order, as the join
+/// itself is not reachable without the IPC registry).
+///
+/// Kept on purpose (review P3-5): no behavioural test reaches
+/// `await_request` (it needs the operation registry and an IR operation), and
+/// `release_window` itself is tested by behaviour above. A reformatting of
+/// these lines makes a `find` fail loudly here, never pass silently.
+#[test]
+fn the_join_ends_a_cache_hits_window_right_after_its_requalification() {
+    let source = include_str!("graph.rs");
+    let body = &source[source
+        .find("async fn await_request(")
+        .expect("await_request")..];
+    let body = &body[..body.find("\n}\n").expect("end of await_request")];
+    let claim = body.find("Claim::Await(plan) => plan,").expect("claim");
+    let guard = body
+        .find("let window = CachedWindowRelease(lease.clone());")
+        .expect("the guard");
+    let assemble = body
+        .find("graph_response::assemble(&state, &lease, &projection, &raw_scene_ids)")
+        .expect("assemble");
+    let release = body.find("drop(window);").expect("the release");
+    let classify = body
+        .find("let assembled = match assembled {")
+        .expect("classify");
+    assert!(claim < guard && guard < assemble && assemble < release && release < classify);
+}
+
+/// K6/7 (ii-b) (2-2): the evaluation build's three hooks in `await_request`
+/// sit where the record needs them (source order, for the same reason as the
+/// test above): the waiter is taken before the plan moves into the blocking
+/// join, the requalification is noted right after its result is in hand and
+/// before the result is classified, and `returned` is noted last, after the
+/// handle of the Graph-only row is kept and before the payload leaves.
+#[test]
+fn the_requalification_hooks_sit_at_the_result_and_at_the_return() {
+    let source = include_str!("graph.rs");
+    let body = &source[source
+        .find("async fn await_request(")
+        .expect("await_request")..];
+    let body = &body[..body.find("\n}\n").expect("end of await_request")];
+    let claim = body.find("Claim::Await(plan) => plan,").expect("claim");
+    let waiter = body
+        .find("let eval_waiter = eval_waiter_of(&plan);")
+        .expect("the waiter hook");
+    let join = body.find("tokio::task::spawn_blocking(move || {").expect("the join");
+    let assemble = body
+        .find("graph_response::assemble(&state, &lease, &projection, &raw_scene_ids)")
+        .expect("assemble");
+    let noted = body
+        .find("eval_note_requalification(eval_waiter.as_ref(), &assembled);")
+        .expect("the requalification hook");
+    let classify = body
+        .find("let assembled = match assembled {")
+        .expect("classify");
+    let kept = body
+        .find("graph_response::keep_click(&lease.data.graph, click);")
+        .expect("keep_click");
+    let returned = body
+        .find("eval_note_requalification_returned(eval_waiter.as_ref());")
+        .expect("the returned hook");
+    let leaves = body.find("Ok(wire)").expect("the payload");
+    assert!(claim < waiter && waiter < join);
+    assert!(assemble < noted && noted < classify);
+    assert!(kept < returned && returned < leaves);
+}
+
+/// K32R-4: the return-time recheck of the entry sits before the handle of a
+/// Graph-only row is kept (source order, for the same reason as above), the
+/// handle is kept nowhere else, and nothing that can fail follows the keeping
+/// in `await_request` (the entry's own `finish` is skipped once this ran).
+#[test]
+fn the_entry_recheck_comes_before_the_click_handle_is_kept() {
+    let source = include_str!("graph.rs");
+    let body = &source[source
+        .find("async fn await_request(")
+        .expect("await_request")..];
+    let body = &body[..body.find("\n}\n").expect("end of await_request")];
+    let recheck = body
+        .find("keep_once_returned(&state, guard, finished, || {")
+        .expect("the recheck");
+    let kept = body
+        .find("graph_response::keep_click(&lease.data.graph, click);")
+        .expect("keep_click");
+    assert!(recheck < kept);
+    assert_eq!(body.matches("keep_click(").count(), 1);
+    let after = &body[kept..];
+    let after = &after[after.find("})?;").expect("the end of the recheck") + 4..];
+    assert!(
+        !after.contains('?') && !after.contains("return "),
+        "no failing step after the handle is kept"
+    );
+    // `graph_continue` rechecks once: only when the keeping did not.
+    let wrapper = &source[source
+        .find("pub(crate) async fn graph_continue(")
+        .expect("graph_continue")..];
+    let wrapper = &wrapper[..wrapper.find("\n}\n").expect("end of graph_continue")];
+    assert_eq!(wrapper.matches("guard.finish(&state)").count(), 1);
+    assert!(wrapper.contains("if !finished.load(Ordering::SeqCst) {"));
+}
+
+/// K32R-4 / §3.5 (6): a payload discarded by the recheck because the profile
+/// was activated after an unrestricted admission keeps no handle, and a
+/// recheck that ran is recorded.
+#[test]
+fn a_payload_discarded_by_the_recheck_keeps_no_click_handle() {
+    let fixture = Fixture::with(true, false);
+    let guard = crate::publication_guard::PublicationGuard::admit(&fixture.state, None)
+        .expect("an unrestricted profile admits");
+    let finished = AtomicBool::new(false);
+    let mut kept = false;
+    keep_once_returned(&fixture.state, &guard, &finished, || kept = true)
+        .expect("nothing changed");
+    assert!(kept, "an unchanged profile keeps the handle");
+    assert!(finished.load(Ordering::SeqCst));
+    let guard = crate::publication_guard::PublicationGuard::admit(&fixture.state, None)
+        .expect("an unrestricted profile admits");
+    fixture
+        .state
+        .profile_egress
+        .activate_first_restricted_publication(
+            &crate::main_grant::ConsumedProfileActivation::for_test(),
+            true,
+        )
+        .expect("restricted profile");
+    let finished = AtomicBool::new(false);
+    let mut kept = false;
+    let error = keep_once_returned(&fixture.state, &guard, &finished, || kept = true)
+        .expect_err("the activation discards the payload");
+    assert!(format!("{error:#}").contains(crate::profile_egress::D2A_EGRESS_DENIED_MARKER));
+    assert!(!kept, "no handle is kept after a failed recheck");
+    assert!(!finished.load(Ordering::SeqCst));
+}
+
+// ---- K32R-8: the slot answers only the caller_epoch it was made under -------
+
+/// The first restricted activation, stop confirmed: `caller_epoch` moves.
+fn activate(fixture: &Fixture) {
+    fixture
+        .state
+        .profile_egress
+        .activate_first_restricted_publication(
+            &crate::main_grant::ConsumedProfileActivation::for_test(),
+            true,
+        )
+        .expect("restricted profile");
+}
+
+/// A delivered result of an unrestricted profile, declared unused (so it is
+/// the owner's next-query cache entry).
+fn cache_one_unrestricted_result(fixture: &Fixture) {
+    let first = fixture.pending();
+    first.set_dense_scene_ids(dense(&[]));
+    let plan = plan_of(first.claim(&[]));
+    let outcome = await_graph(
+        &fixture.state,
+        &first,
+        &plan,
+        Duration::from_secs(2),
+        live_ir(IrState::Available),
+    );
+    assert!(matches!(outcome, GraphAwait::Ready(_)));
+    first.declare(GraphTicketUse::Unused);
+    assert_eq!(fixture.state.nir1_graph.cache_len_for_test(), 1);
+}
+
+/// F1 (a): an unrestricted `begin` that hit the cache keeps the projection in
+/// its slot. After an activation, the restricted caller's continue gets
+/// `invalidated` and the projection is dropped, though the profile gate and
+/// the identity admission both pass.
+#[test]
+fn a_cache_hit_made_unrestricted_is_not_returned_after_an_activation() {
+    let fixture = Fixture::with(true, false);
+    cache_one_unrestricted_result(&fixture);
+    let second = GraphState::default();
+    assert_eq!(
+        start_released(&second, &fixture.state),
+        json!({"status": "pending"})
+    );
+    assert!(!second.is_settled());
+    second.set_dense_scene_ids(dense(&[]));
+    activate(&fixture);
+    assert_eq!(fixture.state.profile_egress.status().caller_epoch, 1);
+    // What the old defenses saw: nothing to refuse.
+    assert_eq!(gate_reason(&fixture.state), None);
+    // The await's order: claim, then the gate where the result leaves.
+    let plan = plan_of(second.claim(&[]));
+    assert_eq!(
+        graph_gate_reason(&fixture.state, &second),
+        Some(GraphUnavailable::Invalidated)
+    );
+    assert!(second.is_settled(), "the projection is dropped");
+    // The plan made before the discard no longer reaches the caller: the
+    // await sees a settled slot.
+    let outcome = await_graph(
+        &fixture.state,
+        &second,
+        &plan,
+        Duration::from_secs(2),
+        live_ir(IrState::Available),
+    );
+    assert!(matches!(
+        outcome,
+        GraphAwait::Unavailable(GraphUnavailable::Cancelled)
+    ));
+    // A second continue is refused as always.
+    assert!(matches!(
+        second.claim(&[]),
+        Claim::Reply(GraphUnavailable::Cancelled)
+    ));
+}
+
+/// F1 (b): a delivered ticket of epoch N is not handed to the caller of
+/// epoch N + 1, and it is cancelled, never cached.
+#[test]
+fn a_delivered_ticket_made_unrestricted_is_not_returned_after_an_activation() {
+    let fixture = Fixture::with(true, false);
+    let graph = fixture.pending();
+    graph.set_dense_scene_ids(dense(&[]));
+    let plan = plan_of(graph.claim(&[]));
+    let outcome = await_graph(
+        &fixture.state,
+        &graph,
+        &plan,
+        Duration::from_secs(2),
+        live_ir(IrState::Available),
+    );
+    assert!(matches!(outcome, GraphAwait::Ready(_)), "delivered");
+    activate(&fixture);
+    assert_eq!(gate_reason(&fixture.state), None);
+    assert_eq!(
+        graph_gate_reason(&fixture.state, &graph),
+        Some(GraphUnavailable::Invalidated)
+    );
+    assert!(graph.is_settled());
+    // The renderer's late `unused` after the discard caches nothing.
+    graph.declare(GraphTicketUse::Unused);
+    let_the_query_end(&fixture);
+    assert_eq!(fixture.state.nir1_graph.cache_len_for_test(), 0);
+    // Asked again, the slot is settled; nothing of it is waited for.
+    assert!(matches!(
+        graph.claim(&[]),
+        Claim::Reply(GraphUnavailable::Cancelled)
+    ));
+}
+
+/// F1 (d): without an activation the same steps return as before. An
+/// unrestricted profile stays unrestricted and a restricted profile keeps its
+/// epoch.
+#[test]
+fn a_slot_of_the_same_caller_epoch_is_returned_as_before() {
+    for restricted in [false, true] {
+        let fixture = Fixture::with(true, restricted);
+        let graph = fixture.pending();
+        graph.set_dense_scene_ids(dense(&[]));
+        let plan = plan_of(graph.claim(&[]));
+        assert_eq!(graph_gate_reason(&fixture.state, &graph), None);
+        let outcome = await_graph(
+            &fixture.state,
+            &graph,
+            &plan,
+            Duration::from_secs(2),
+            live_ir(IrState::Available),
+        );
+        assert!(matches!(outcome, GraphAwait::Ready(_)), "{restricted}");
+        assert_eq!(graph_gate_reason(&fixture.state, &graph), None);
+        assert!(!graph.is_settled(), "{restricted}");
+        graph.declare(GraphTicketUse::Used);
+        let_the_query_end(&fixture);
+    }
+}
+
+/// The binding is read before the hand-over, so it is never newer than the
+/// ticket's own epoch; a slot with no query keeps nothing to leak, and a
+/// slot made after the activation is bound to the new epoch.
+#[test]
+fn a_slot_made_after_the_activation_is_bound_to_the_new_epoch() {
+    let fixture = Fixture::with(true, false);
+    activate(&fixture);
+    let graph = fixture.pending();
+    assert_eq!(graph_gate_reason(&fixture.state, &graph), None);
+    assert!(!graph.discard_if_rebound(1));
+    assert!(graph.discard_if_rebound(0));
+    assert!(graph.is_settled());
+    let_the_query_end(&fixture);
+    assert_eq!(fixture.state.nir1_graph.cache_len_for_test(), 0);
+}
+
+/// F1 (c), the part that can be fixed in source: the click handle of a
+/// Graph-only row is used only through `graph_gate_reason` (the entry of
+/// `graph_response::click` and where its answer leaves), and the await uses
+/// it after the claim and at both places where the result leaves. A handle is
+/// not buildable in this crate (`ClickEntry` holds database-crate types), so
+/// the discard itself is checked by `discard_if_rebound` above.
+#[test]
+fn the_click_and_the_await_check_the_caller_epoch_binding() {
+    let response = include_str!("graph_response.rs");
+    let click = &response[response.find("pub(super) fn click(").expect("click")..];
+    let click = &click[..click.find("\n}\n").expect("end of click")];
+    assert!(click.contains("graph_gate_reason(state, &lease.data.graph)"));
+    assert!(!click.contains(" gate_reason("));
+    let entry = click.find("graph_gate_reason(").expect("entry gate");
+    assert!(entry < click.find("current_operation(").expect("current_operation"));
+    assert!(entry < click.find("click_in_workspace(").expect("the read"));
+    assert_eq!(click.matches("graph_gate_reason(").count(), 2);
+    let source = include_str!("graph.rs");
+    let body = &source[source
+        .find("async fn await_request(")
+        .expect("await_request")..];
+    let body = &body[..body.find("\n}\n").expect("end of await_request")];
+    assert_eq!(
+        body.matches("graph_gate_reason(&state, &lease.data.graph)")
+            .count(),
+        3
+    );
+    assert!(!body.contains(" gate_reason(&state)"));
+    let claimed = body.find("Claim::Await(plan) => plan,").expect("claim");
+    assert!(claimed < body.find("graph_gate_reason(").expect("first gate"));
+    // LP-GATE: every exit releases a cache hit's window, so the first gate
+    // comes after the window guard.
+    let guard = body
+        .find("let window = CachedWindowRelease(lease.clone());")
+        .expect("window guard");
+    assert!(guard < body.find("graph_gate_reason(").expect("first gate"));
+}
+
+// ---- RS-JOIN: the IR arrival and the IR continue (DR-RSJ-3, DR-RSJ-4) -------
+
+/// A `Cached` slot of a second operation, as the child query of H5 has.
+fn cached_plan(fixture: &Fixture) -> (GraphState, AwaitPlan) {
+    let first = fixture.pending();
+    first.set_dense_scene_ids(dense(&[]));
+    let plan = plan_of(first.claim(&[]));
+    let outcome = await_graph(
+        &fixture.state,
+        &first,
+        &plan,
+        Duration::from_secs(2),
+        live_ir(IrState::Available),
+    );
+    assert!(matches!(outcome, GraphAwait::Ready(_)));
+    first.declare(GraphTicketUse::Unused);
+    let second = GraphState::default();
+    start_released(&second, &fixture.state);
+    second.set_dense_scene_ids(dense(&[]));
+    let plan = plan_of(second.claim(&[]));
+    (second, plan)
+}
+
+/// A step far above the test's bound: only a wake can end the wait in time.
+const LONG_STEP: Duration = Duration::from_secs(10);
+const WAKE_BOUND: Duration = Duration::from_secs(5);
+
+#[test]
+fn the_graph_await_wakes_when_the_ir_arrives_instead_of_sleeping_a_step() {
+    let fixture = Fixture::new();
+    let (graph, plan) = cached_plan(&fixture);
+    let join = Arc::new(IrJoin::default());
+    let ir_set = Arc::new(AtomicBool::new(false));
+    let setter = {
+        let join = Arc::clone(&join);
+        let ir_set = Arc::clone(&ir_set);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            ir_set.store(true, Ordering::SeqCst);
+            join.notify();
+        })
+    };
+    let started = Instant::now();
+    let outcome = await_graph_joined(
+        &fixture.state,
+        &graph,
+        &plan,
+        LONG_STEP * 2,
+        LONG_STEP,
+        Some(&join),
+        || LeaseProbe {
+            live: true,
+            ir: if ir_set.load(Ordering::SeqCst) {
+                IrState::Available
+            } else {
+                IrState::Pending
+            },
+        },
+    );
+    setter.join().expect("setter");
+    assert!(matches!(outcome, GraphAwait::Ready(_)));
+    assert!(started.elapsed() >= Duration::from_millis(30));
+    assert!(started.elapsed() < WAKE_BOUND, "{:?}", started.elapsed());
+}
+
+#[test]
+fn the_graph_await_waits_for_an_ir_continue_of_its_operation_and_wakes_when_it_leaves() {
+    let fixture = Fixture::new();
+    let (graph, plan) = cached_plan(&fixture);
+    let join = Arc::new(IrJoin::default());
+    let in_flight = join.enter();
+    let finished = Arc::new(Mutex::new(None::<Instant>));
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let outcome = await_graph_joined(
+                &fixture.state,
+                &graph,
+                &plan,
+                LONG_STEP * 2,
+                LONG_STEP,
+                Some(&join),
+                || LeaseProbe {
+                    live: true,
+                    ir: ir_for_graph(IrState::Available, join.in_flight()),
+                },
+            );
+            *finished.lock().expect("finished") = Some(Instant::now());
+            outcome
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        // The IR is in the slot, but its continue has not rechecked it yet.
+        assert!(finished.lock().expect("finished").is_none());
+        let left = Instant::now();
+        drop(in_flight);
+        let outcome = waiter.join().expect("waiter");
+        assert!(matches!(outcome, GraphAwait::Ready(_)));
+        let at = finished.lock().expect("finished").expect("finished");
+        assert!(at >= left);
+        assert!(at - left < WAKE_BOUND, "{:?}", at - left);
+    });
+    assert!(!join.in_flight());
+}
+
+#[test]
+fn an_ir_continue_in_flight_never_hides_a_stopped_chronicle() {
+    assert_eq!(ir_for_graph(IrState::Available, true), IrState::Pending);
+    assert_eq!(ir_for_graph(IrState::Available, false), IrState::Available);
+    assert_eq!(ir_for_graph(IrState::Pending, true), IrState::Pending);
+    assert_eq!(
+        ir_for_graph(IrState::Unavailable, true),
+        IrState::Unavailable
+    );
+    // The await then stops at once, as without a continue (exact R).
+    let fixture = Fixture::new();
+    let (graph, plan) = cached_plan(&fixture);
+    let join = IrJoin::default();
+    let _in_flight = join.enter();
+    let started = Instant::now();
+    let outcome = await_graph_joined(
+        &fixture.state,
+        &graph,
+        &plan,
+        LONG_STEP * 2,
+        LONG_STEP,
+        Some(&join),
+        || LeaseProbe {
+            live: true,
+            ir: ir_for_graph(IrState::Unavailable, join.in_flight()),
+        },
+    );
+    assert!(matches!(
+        outcome,
+        GraphAwait::Unavailable(GraphUnavailable::Cancelled)
+    ));
+    assert!(started.elapsed() < WAKE_BOUND);
+}
+
+#[test]
+fn the_lease_probe_of_the_graph_await_hides_an_ir_while_its_continue_is_in_flight() {
+    // RS-JOIN P3-1: the production probe (`lease_probe`) is wired to the
+    // operation's own IR state and `IrJoin`, not only `ir_for_graph`.
+    let leases = Leases::new(Duration::from_secs(60));
+    let (_ticket, lease) = leases.idle(OWNER);
+    assert_eq!(lease_probe(&lease).ir, IrState::Pending);
+    lease.data.ir_available.store(true, Ordering::SeqCst);
+    assert_eq!(lease_probe(&lease).ir, IrState::Available);
+    let in_flight = lease.data.join.enter();
+    assert_eq!(lease_probe(&lease).ir, IrState::Pending);
+    drop(in_flight);
+    let probe = lease_probe(&lease);
+    assert!(probe.live);
+    assert_eq!(probe.ir, IrState::Available);
+}
+
+#[test]
+fn the_ir_continue_count_survives_nested_and_out_of_order_exits() {
+    let join = IrJoin::default();
+    let first = join.enter();
+    let second = join.enter();
+    assert!(join.in_flight());
+    drop(first);
+    assert!(join.in_flight());
+    drop(second);
+    assert!(!join.in_flight());
+}
+
 #[test]
 fn begin_never_waits_for_the_graph() {
     // N-4: the query holds, and `start` still returns at once.
@@ -408,7 +1025,7 @@ fn begin_never_waits_for_the_graph() {
     set_mode(&fixture.plan, QueryMode::Hold);
     let graph = GraphState::default();
     let started = Instant::now();
-    let wire = graph.start(&fixture.state, Fixture::query());
+    let wire = start_released(&graph, &fixture.state);
     assert!(started.elapsed() < Duration::from_millis(500));
     assert_eq!(wire, json!({"status": "pending"}));
     graph.cancel();
@@ -423,7 +1040,7 @@ fn cancelling_the_slot_cancels_the_ticket_and_never_caches_or_announces() {
     fixture.warm();
     set_mode(&fixture.plan, QueryMode::Hold);
     let graph = GraphState::default();
-    graph.start(&fixture.state, Fixture::query());
+    start_released(&graph, &fixture.state);
     graph.set_dense_scene_ids(dense(&["a"]));
     let plan = plan_of(graph.claim(&ids(&["a"])));
     graph.cancel();
@@ -454,7 +1071,7 @@ fn dropping_the_slot_cancels_a_running_query() {
     fixture.warm();
     set_mode(&fixture.plan, QueryMode::Hold);
     let graph = GraphState::default();
-    graph.start(&fixture.state, Fixture::query());
+    start_released(&graph, &fixture.state);
     drop(graph);
     let_the_query_end(&fixture);
     assert_eq!(fixture.state.nir1_graph.cache_len_for_test(), 0);
@@ -468,6 +1085,8 @@ fn dropping_the_slot_cancels_a_running_query() {
 struct FakeOperation {
     graph: GraphState,
     completed: Notify,
+    ir_available: AtomicBool,
+    join: IrJoin,
 }
 
 impl LeaseEnd for FakeOperation {
@@ -477,6 +1096,18 @@ impl LeaseEnd for FakeOperation {
 
     fn completed(&self) -> &Notify {
         &self.completed
+    }
+
+    fn ir_state(&self) -> IrState {
+        if self.ir_available.load(Ordering::SeqCst) {
+            IrState::Available
+        } else {
+            IrState::Pending
+        }
+    }
+
+    fn ir_join(&self) -> &IrJoin {
+        &self.join
     }
 }
 
@@ -524,6 +1155,7 @@ impl Leases {
     fn running(&self, owner: &str) -> (String, LeaseOf<FakeOperation>) {
         let (ticket, lease) = self.idle(owner);
         let wire = begin_graph(&self.fixture.state, Some(&lease), PROJECT, SCENE, SEED);
+        lease.data.graph.release_after_own_commits();
         assert_eq!(wire, graph_pending());
         assert!(!lease.data.graph.is_settled());
         (ticket, lease)
@@ -552,6 +1184,69 @@ impl Leases {
         );
         assert!(self.fixture.graph_events().is_empty(), "{path}");
     }
+}
+
+// ---- CQ-DEFER: the begin's hold (DR-CQD-6) ------------------------------------
+
+#[test]
+fn a_begin_that_fails_drops_its_hold_and_frees_the_slot_at_once() {
+    // N2: the `Err` exit of `begin` drops the guard without a release.
+    let leases = Leases::new(TTL);
+    let (_, lease) = leases.idle(OWNER);
+    let wire = begin_graph(&leases.fixture.state, Some(&lease), PROJECT, SCENE, SEED);
+    assert_eq!(wire, graph_pending());
+    let hold = DeferredRelease::new(Some(lease.clone()));
+    assert_eq!(
+        leases.fixture.state.nir1_graph.slot_kind_for_test(),
+        GraphSlotKind::Deferred
+    );
+    // The READY worker is retired; then the owner thread waits for the
+    // release, and the cancellation must wake it.
+    let owner = &leases.fixture.state.nir1_graph;
+    wait_until("the READY worker to retire", || {
+        owner.diagnostics().stale_ready_retired == 1
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let dropped_at = Instant::now();
+    drop(hold);
+    assert!(lease.data.graph.is_settled(), "the hold is cancelled");
+    wait_until("the slot to be free", || {
+        leases.fixture.state.nir1_graph.slot_kind_for_test() == GraphSlotKind::Empty
+    });
+    assert!(dropped_at.elapsed() < Duration::from_secs(1));
+    assert_eq!(leases.fixture.plan.queries.load(Ordering::SeqCst), 0);
+    assert_eq!(leases.fixture.state.nir1_graph.cache_len_for_test(), 0);
+    assert!(leases.fixture.graph_events().is_empty());
+}
+
+#[test]
+fn a_begin_that_succeeds_releases_its_hold_once() {
+    let leases = Leases::new(TTL);
+    let (_, lease) = leases.idle(OWNER);
+    begin_graph(&leases.fixture.state, Some(&lease), PROJECT, SCENE, SEED);
+    DeferredRelease::new(Some(lease.clone())).release();
+    wait_until("the released query to reach the worker", || {
+        leases.fixture.plan.queries.load(Ordering::SeqCst) == 1
+    });
+    assert!(!lease.data.graph.is_settled());
+    lease.data.graph.cancel();
+    let_the_query_end(&leases.fixture);
+    // A guard without a lease (a seedless begin) does nothing either way.
+    DeferredRelease::<FakeOperation>::new(None).release();
+    drop(DeferredRelease::<FakeOperation>::new(None));
+}
+
+/// The hold is counted from the begin's hand-over and bounds only a hold that
+/// is never released, so it is well above the await, which starts after the
+/// begin returned (a cold begin can take longer than the await by itself).
+#[test]
+fn the_owner_hold_limit_outlasts_a_begin_longer_than_the_await() {
+    let hold = crate::nir1_graph_product::DEFERRED_RELEASE_LIMIT;
+    assert!(hold >= GRAPH_AWAIT_LIMIT * 4, "{hold:?}");
+    assert!(
+        hold <= Duration::from_secs(30),
+        "a leak still ends: {hold:?}"
+    );
 }
 
 #[test]
@@ -713,7 +1408,7 @@ fn settle_unused_before_the_result_caches_and_announces_the_project_once() {
     fixture.warm();
     set_mode(&fixture.plan, QueryMode::Hold);
     let graph = GraphState::default();
-    graph.start(&fixture.state, Fixture::query());
+    start_released(&graph, &fixture.state);
     graph.declare(GraphTicketUse::Unused);
     // The declaration is first; a later one changes nothing.
     graph.declare(GraphTicketUse::Used);
@@ -721,6 +1416,11 @@ fn settle_unused_before_the_result_caches_and_announces_the_project_once() {
     fixture.plan.release.store(true, Ordering::SeqCst);
     wait_until("late cache", || {
         fixture.state.nir1_graph.cache_len_for_test() == 1
+    });
+    // The cache is filled before the notice is emitted.
+    wait_until("the late notice", || !fixture.graph_events().is_empty());
+    wait_until("the end of the session", || {
+        fixture.state.nir1_graph.slot_kind_for_test() == GraphSlotKind::Empty
     });
     assert_eq!(
         fixture.graph_events(),
@@ -735,7 +1435,7 @@ fn settle_used_and_cancelled_never_cache_or_announce() {
         fixture.warm();
         set_mode(&fixture.plan, QueryMode::Hold);
         let graph = GraphState::default();
-        graph.start(&fixture.state, Fixture::query());
+        start_released(&graph, &fixture.state);
         graph.declare(use_);
         let_the_query_end(&fixture);
         assert_eq!(fixture.state.nir1_graph.cache_len_for_test(), 0, "{use_:?}");
@@ -771,7 +1471,7 @@ fn settle_releases_an_outstanding_await_without_reading_anything() {
     fixture.warm();
     set_mode(&fixture.plan, QueryMode::Hold);
     let graph = Arc::new(GraphState::default());
-    graph.start(&fixture.state, Fixture::query());
+    start_released(&graph, &fixture.state);
     graph.set_dense_scene_ids(dense(&[]));
     let plan = plan_of(graph.claim(&[]));
     let state = Arc::clone(&fixture.state);
@@ -805,7 +1505,7 @@ fn the_await_is_bounded_and_returns_timeout() {
     fixture.warm();
     set_mode(&fixture.plan, QueryMode::Hold);
     let graph = GraphState::default();
-    graph.start(&fixture.state, Fixture::query());
+    start_released(&graph, &fixture.state);
     graph.set_dense_scene_ids(dense(&[]));
     let plan = plan_of(graph.claim(&[]));
     let started = Instant::now();
@@ -918,7 +1618,7 @@ fn a_graph_that_failed_is_reported_with_its_own_reason() {
         QueryMode::Unavailable(UnavailableReason::SeedNotFound),
     );
     let graph = GraphState::default();
-    graph.start(&fixture.state, Fixture::query());
+    start_released(&graph, &fixture.state);
     graph.set_dense_scene_ids(dense(&[]));
     let plan = plan_of(graph.claim(&[]));
     let outcome = await_graph(
@@ -937,6 +1637,50 @@ fn a_graph_that_failed_is_reported_with_its_own_reason() {
     }
 }
 
+/// PUB-G #48: a Graph over the frontier limit (more than 50 Entities, or more
+/// than 512 edges) is refused as a whole. The worker names the limit it met in
+/// its allowlisted reason, in the form the real worker emits it (the one that
+/// the `nir1_graph` star-49 and edges-513 shapes pin on the frame); the Native
+/// ticket then ends as exactly `limit`, the await is not `Ready` (no partial
+/// Graph reaches the join), and the wire answer is the closed `limit` reason.
+#[test]
+fn a_graph_over_the_frontier_limit_is_refused_whole_as_limit() {
+    use grimodex_db::narrative_extraction::nir1_graph::worker_frame::UnavailableReason;
+    for text in [
+        "query-worker-work-node-limit-pre-cleanup-work-failed-node-limit",
+        "query-worker-work-edge-limit-pre-cleanup-work-failed-edge-limit",
+        "query-worker-work-node-limit",
+        "query-worker-work-edge-limit",
+    ] {
+        let reason = UnavailableReason::parse(text).expect("allowlisted worker reason");
+        let fixture = Fixture::new();
+        fixture.warm();
+        set_mode(&fixture.plan, QueryMode::Unavailable(reason));
+        let graph = GraphState::default();
+        start_released(&graph, &fixture.state);
+        graph.set_dense_scene_ids(dense(&[]));
+        let plan = plan_of(graph.claim(&[]));
+        let outcome = await_graph(
+            &fixture.state,
+            &graph,
+            &plan,
+            Duration::from_secs(2),
+            live_ir(IrState::Available),
+        );
+        match outcome {
+            GraphAwait::Unavailable(reason) => {
+                assert_eq!(reason, GraphUnavailable::Limit, "{text}");
+                assert_eq!(
+                    graph_unavailable(reason),
+                    json!({"status": "unavailable", "reason": "limit"}),
+                    "{text}"
+                );
+            }
+            GraphAwait::Ready(_) => panic!("{text}: an over-limit Graph is not ready"),
+        }
+    }
+}
+
 #[test]
 fn shutdown_and_a_lifecycle_edge_end_the_await_in_finite_time() {
     // N-16: the epoch moves, the await returns invalidated within a step.
@@ -944,7 +1688,7 @@ fn shutdown_and_a_lifecycle_edge_end_the_await_in_finite_time() {
     fixture.warm();
     set_mode(&fixture.plan, QueryMode::Hold);
     let graph = Arc::new(GraphState::default());
-    graph.start(&fixture.state, Fixture::query());
+    start_released(&graph, &fixture.state);
     graph.set_dense_scene_ids(dense(&[]));
     let plan = plan_of(graph.claim(&[]));
     let state = Arc::clone(&fixture.state);
@@ -1186,11 +1930,27 @@ fn the_gate_is_rechecked_where_the_result_leaves() {
         gate_reason(&closed.state),
         Some(GraphUnavailable::NotActivated)
     );
+    // K3/2 (Graph row): an unrestricted profile is not closed by the profile
+    // gate; a restricted one is, until its stop barrier is confirmed.
     let unrestricted = Fixture::with(true, false);
+    assert_eq!(gate_reason(&unrestricted.state), None);
+    let barrier = Fixture::new();
+    assert_eq!(gate_reason(&barrier.state), None);
+    barrier
+        .state
+        .profile_egress
+        .begin_startup_barrier()
+        .expect("barrier");
     assert_eq!(
-        gate_reason(&unrestricted.state),
-        Some(GraphUnavailable::ProfileNotRestricted)
+        gate_reason(&barrier.state),
+        Some(GraphUnavailable::NotActivated)
     );
+    barrier
+        .state
+        .profile_egress
+        .confirm_in_flight_stopped()
+        .expect("stop confirmed");
+    assert_eq!(gate_reason(&barrier.state), None);
     let open = Fixture::new();
     assert_eq!(gate_reason(&open.state), None);
     open.state.nir1_graph.close_for_shutdown();

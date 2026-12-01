@@ -40,7 +40,7 @@ use super::reconciliation_envelope::SourceBasisRow;
 use super::semantic_epoch::{create_epoch_in_tx, get_current_epoch};
 use super::task_leases::with_immediate_transaction;
 use super::INCREMENTAL_FRESHNESS_CURSOR_CONSUMER_ID;
-use crate::{read_sqlite_source_revision, Database};
+use crate::{read_db_clock, Database};
 
 /// Durable activation marker for the C2-ZC Generic Consumer Freshness
 /// authority.  This is intentionally a data marker rather than a schema
@@ -109,16 +109,35 @@ pub struct CanonicalCutoverReceipt {
 
 const MAX_SCHEDULER_LIVENESS_AGE: Duration = Duration::from_secs(5);
 
+/// A successful Incremental Freshness cycle that reached heartbeat
+/// registration after `MAX_SCHEDULER_LIVENESS_AGE`. The cycle itself and the
+/// Database authority are intact; only its liveness attestation expired
+/// (DR-MPS-8). The N-API scheduler classifies this by type, never by message,
+/// and skips liveness and cutover for that one cycle instead of transferring
+/// the workspace to recovery. The age bound and the rejection are unchanged.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct SchedulerLivenessCycleStale;
+
+impl std::fmt::Display for SchedulerLivenessCycleStale {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "NEX_C2ZC_SCHEDULER_LIVENESS_CYCLE_STALE: completed Incremental Freshness cycle exceeded its monotonic age bound before heartbeat registration",
+        )
+    }
+}
+
+impl std::error::Error for SchedulerLivenessCycleStale {}
+
 struct LiveSchedulerReceipt {
     evidence: SchedulerLivenessEvidence,
     authority_id: String,
     generation: u64,
-    /// `Database` serializes access to one rusqlite connection.  The
-    /// connection-local epoch is minted when that Database opens, so an
-    /// authority A heartbeat cannot be replayed against authority B when both
-    /// databases happen to expose the same project ids or a pointer address is
-    /// later reused.
-    connection_epoch: String,
+    /// The database lineage the heartbeat was minted on (DR-DBC-5). A restore,
+    /// a shadow migration or a handoff mints a new lineage, so a heartbeat from
+    /// the replaced database cannot be replayed against the new one. The same
+    /// file reopened keeps its lineage: refusing that is the N-API revalidate's
+    /// job (approved C5 #5/#6), not this crate's.
+    lineage: String,
     registered_at: Instant,
 }
 
@@ -128,7 +147,7 @@ static LIVE_SCHEDULER_RECEIPT: OnceLock<Mutex<Option<LiveSchedulerReceipt>>> = O
 /// the DB-only cursor/run proof remains an `Incomplete` gate even when every
 /// durable row happens to be at the Feed head.
 pub fn inspect_workspace_cutover_readiness_with_liveness(
-    conn: &Connection,
+    conn: &mut Connection,
     evidence: Option<&SchedulerLivenessEvidence>,
 ) -> Result<CanonicalCutoverReadiness> {
     let durable = inspect_workspace_cutover_readiness(conn)?;
@@ -199,7 +218,7 @@ pub fn inspect_workspace_cutover_readiness_with_liveness(
 /// value.  The check and marker write occur under one immediate transaction;
 /// a blocked or malformed workspace cannot leave a partial activation.
 pub fn cut_over_workspace_freshness(
-    conn: &Connection,
+    conn: &mut Connection,
     evidence: &SchedulerLivenessEvidence,
 ) -> Result<CanonicalCutoverReceipt> {
     with_immediate_transaction(conn, |conn| {
@@ -584,20 +603,15 @@ pub fn record_live_scheduler_heartbeat(
         generation > 0 && generation <= NARRATIVE_MAINTENANCE_MAX_SAFE_GENERATION,
         "generation must be a safe non-zero integer"
     );
-    let (project_ids, connection_epoch) = db.with_conn(|conn| {
-        Ok((
-            workspace_project_ids(conn)?,
-            connection_epoch_identity(conn)?,
-        ))
-    })?;
+    let (project_ids, lineage) =
+        db.with_conn(|conn| Ok((workspace_project_ids(conn)?, lineage_identity(conn)?)))?;
     anyhow::ensure!(
-        successful_cycle.connection_epoch() == connection_epoch,
+        successful_cycle.lineage() == lineage,
         "NEX_C2ZC_SCHEDULER_LIVENESS_CYCLE_DATABASE_MISMATCH: completed Incremental Freshness cycle belongs to a different Database authority"
     );
-    anyhow::ensure!(
-        successful_cycle.is_fresh_for_liveness(MAX_SCHEDULER_LIVENESS_AGE),
-        "NEX_C2ZC_SCHEDULER_LIVENESS_CYCLE_STALE: completed Incremental Freshness cycle exceeded its monotonic age bound before heartbeat registration"
-    );
+    if !successful_cycle.is_fresh_for_liveness(MAX_SCHEDULER_LIVENESS_AGE) {
+        return Err(SchedulerLivenessCycleStale.into());
+    }
     anyhow::ensure!(
         !project_ids.is_empty(),
         "NEX_C2ZC_SCHEDULER_LIVENESS_SCOPE_MISSING: workspace has no project"
@@ -611,7 +625,7 @@ pub fn record_live_scheduler_heartbeat(
         evidence: evidence.clone(),
         authority_id: authority_id.to_string(),
         generation,
-        connection_epoch,
+        lineage,
         registered_at: Instant::now(),
     };
     let slot = LIVE_SCHEDULER_RECEIPT.get_or_init(|| Mutex::new(None));
@@ -1057,7 +1071,7 @@ fn validate_registered_scheduler_liveness(
         "NEX_C2ZC_SCHEDULER_LIVENESS_RECEIPT_INVALID: authority binding is invalid"
     );
     anyhow::ensure!(
-        receipt.connection_epoch == connection_epoch_identity(conn)?,
+        receipt.lineage == lineage_identity(conn)?,
         "NEX_C2ZC_SCHEDULER_LIVENESS_DATABASE_MISMATCH: receipt belongs to a different Database authority"
     );
     // The receipt is process-local and replaced on authority swap.  Reading
@@ -1071,8 +1085,8 @@ fn validate_registered_scheduler_liveness(
     Ok(())
 }
 
-fn connection_epoch_identity(conn: &Connection) -> Result<String> {
-    Ok(read_sqlite_source_revision(conn)?.connection_epoch)
+fn lineage_identity(conn: &Connection) -> Result<String> {
+    Ok(read_db_clock(conn)?.lineage)
 }
 
 fn project_gate_reasons(
@@ -1374,7 +1388,7 @@ mod tests {
     #[test]
     fn import_project_birth_rejects_a_canonical_event_with_mismatched_payload_target() {
         let db = migrated_db();
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             with_immediate_transaction(conn, |conn| {
                 Database::record_c2zc_cutover_marker(conn, "2026-08-25T00:00:00.000Z")?;
                 conn.execute(
@@ -1424,7 +1438,7 @@ mod tests {
     #[test]
     fn scan_publish_birth_requires_its_exact_canonical_event_payload() {
         let db = migrated_db();
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             with_immediate_transaction(conn, |conn| {
                 Database::record_c2zc_cutover_marker(conn, "2026-08-25T00:00:00.000Z")?;
                 conn.execute(

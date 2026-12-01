@@ -40,11 +40,13 @@ import { scheduleChatIndex } from "@/features/semantic-search/scheduler";
 import type { TurnToolProtocol } from "@/features/ai-context/finalizeTurnPayload";
 import type { AiProvider } from "./types";
 import { getCurrentImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
+import { isRetryCompatibleMetadata } from "./chatMessageRetryCompat";
 import { pendingCompletedTurnPersistence } from "@/application/chat/pendingCompletedTurnPersistence";
 import type { AiAuditTransportContext } from "@/features/ai-audit/transportContext";
 import type { AiAuditJsonObject } from "@/features/ai-audit/types";
 import {
   abortChatStream,
+  runStoppableAgentSend,
   loadAiAuditRuntime,
   loadSingleShotTransport,
   sendChatMessageStream,
@@ -151,6 +153,12 @@ import type {
   WebSearchConfig,
 } from "./agent/agentTypes";
 import type { ThinkingParams } from "./agent/modelLimits";
+import {
+  toChatMessageResult,
+  type ChatMessageResult,
+} from "./chatMessageResult";
+
+export type { ChatMessageResult };
 
 /** Send a tool-aware agent message and return a structured response. */
 export async function sendAgentMessage(
@@ -183,6 +191,7 @@ export async function sendAgentMessage(
   resolvedToolProtocol?: TurnToolProtocol | null,
   /** Ollama endpoint authority snapshot; backend compares but never trusts it as a URL. */
   expectedOllamaEndpoint?: string | null,
+  signal?: AbortSignal,
 ): Promise<AgentLLMResponse> {
   const auditRuntime = await loadAiAuditRuntime();
   const chatMessageId = auditContext.chatMessageId;
@@ -216,15 +225,9 @@ export async function sendAgentMessage(
     audit,
     auditRuntime.beforeIpcDispatchDetails("send_agent_message"),
   );
-  let response: AgentLLMResponse;
-  try {
-    response = await invoke<AgentLLMResponse>("send_agent_message", args);
-  } catch (error) {
-    await auditRuntime.failAiAuditExecution(audit, {
-      error: auditRuntime.auditErrorSnapshot(error),
-    });
-    throw error;
-  }
+  const response = await runStoppableAgentSend(signal, audit, () =>
+    invoke<AgentLLMResponse>("send_agent_message", args),
+  );
   await auditRuntime.completeAiAuditExecution(audit, {
     response: response as unknown as AiAuditJsonObject,
     usage: {
@@ -237,17 +240,6 @@ export async function sendAgentMessage(
     },
   });
   return response;
-}
-
-export interface ChatMessageResult {
-  text: string;
-  thinkingBlocks: Array<{
-    thinking: string;
-    summary?: string;
-    signature?: string;
-  }>;
-  inputTokens?: number;
-  outputTokens?: number;
 }
 
 /**
@@ -298,31 +290,7 @@ export async function sendChatMessageWithThinking(
     },
     auditContext,
   );
-  const text = response.blocks
-    .filter((b) => b.type === "text")
-    .map((b) => (b as { type: "text"; content: string }).content)
-    .join("\n");
-  const thinkingBlocks = response.blocks
-    .filter((b) => b.type === "thinking")
-    .map((b) => {
-      const tb = b as {
-        type: "thinking";
-        content: string;
-        summary?: string;
-        signature?: string;
-      };
-      return {
-        thinking: tb.content,
-        summary: tb.summary,
-        signature: tb.signature,
-      };
-    });
-  return {
-    text,
-    thinkingBlocks,
-    inputTokens: response.inputTokens,
-    outputTokens: response.outputTokens,
-  };
+  return toChatMessageResult(response);
 }
 
 export type { StreamCallbacks } from "./chatStreamTransport";
@@ -537,49 +505,6 @@ export async function listMessages(sessionId: string): Promise<ChatMessage[]> {
   return rows.map(toMessage);
 }
 
-function isJsonRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isJsonSubset(expected: unknown, actual: unknown): boolean {
-  if (Object.is(expected, actual)) {
-    return true;
-  }
-  if (Array.isArray(expected)) {
-    return (
-      Array.isArray(actual) &&
-      expected.length === actual.length &&
-      expected.every((value, index) => isJsonSubset(value, actual[index]))
-    );
-  }
-  if (!isJsonRecord(expected) || !isJsonRecord(actual)) {
-    return false;
-  }
-  return Object.entries(expected).every(
-    ([key, value]) =>
-      Object.hasOwn(actual, key) && isJsonSubset(value, actual[key]),
-  );
-}
-
-function isRetryCompatibleMetadata(
-  expected: string | null,
-  actual: string | null,
-): boolean {
-  if (expected === actual) {
-    return true;
-  }
-  try {
-    const actualValue = actual === null ? null : JSON.parse(actual);
-    if (expected === null) {
-      return isJsonRecord(actualValue);
-    }
-    return isJsonSubset(JSON.parse(expected), actualValue);
-  } catch {
-    // Legacy non-JSON metadata remains byte-for-byte only.
-    return false;
-  }
-}
-
 export async function addMessage(
   sessionId: string,
   role: MessageRole,
@@ -598,6 +523,10 @@ export async function addMessage(
      * durable write. Their retries disable the legacy insert-time capture.
      */
     recordTimelapse?: boolean;
+    /**
+     * 出典用に先に作った同じ session の未確定の assistant 行（空の本文、metadata なし）だけ更新する（無ければ INSERT。確定済みは下の照合へ）。
+     */
+    replaceReservedAssistant?: boolean;
   },
 ): Promise<ChatMessage> {
   const id = extra?.id ?? crypto.randomUUID();
@@ -615,11 +544,27 @@ export async function addMessage(
     metadata: extra?.metadata ?? null,
     createdAt,
   };
-  const rows = await db
-    .insert(chatMessages)
-    .values(values)
-    .onConflictDoNothing({ target: chatMessages.id })
-    .returning();
+  const insert = db.insert(chatMessages).values(values);
+  const rows = await (
+    extra?.replaceReservedAssistant && role === "assistant"
+      ? insert.onConflictDoUpdate({
+          target: chatMessages.id,
+          set: {
+            content: values.content,
+            model: values.model,
+            tokensIn: values.tokensIn,
+            tokensOut: values.tokensOut,
+            metadata: values.metadata,
+          },
+          setWhere: and(
+            eq(chatMessages.sessionId, sessionId),
+            eq(chatMessages.role, "assistant"),
+            eq(chatMessages.content, ""),
+            isNull(chatMessages.metadata),
+          ),
+        })
+      : insert.onConflictDoNothing({ target: chatMessages.id })
+  ).returning();
   const inserted = rows[0] !== undefined;
   let stored = rows[0];
   if (!stored) {

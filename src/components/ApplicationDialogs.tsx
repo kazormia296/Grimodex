@@ -1,6 +1,7 @@
 import { lazy, Suspense } from "react";
 
-import { EulaConsentDialog } from "@/features/legal/EulaConsentDialog";
+import { ChatStopConfirmHost } from "@/components/ChatStopConfirmHost";
+import { EulaConsentGate } from "@/features/legal/EulaConsentGate";
 import { ProfileEgressStatusSlot } from "@/features/profile-egress/ProfileEgressStatusSlot";
 import { useReleaseNotesStore } from "@/features/release-notes/releaseNotesStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
@@ -53,7 +54,8 @@ export function ApplicationDialogs({
           <WorkspaceTrustDialog />
         </Suspense>
       )}
-      <EulaConsentDialog />
+      <EulaConsentGate />
+      <ChatStopConfirmHost />
       {releaseNotesOpen && (
         <Suspense fallback={null}>
           <ReleaseNotesDialog />

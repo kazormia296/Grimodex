@@ -6,6 +6,7 @@
  * 構造アイテム (scene/codex/snippet/etc) はテキスト化したうえで挿入する。
  */
 import type { Editor } from "@tiptap/core";
+import type { Transaction } from "@tiptap/pm/state";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
 import type {
   CodexEntryPayload,
@@ -121,6 +122,31 @@ export function insertTrashItemIntoEditor(
   editor: Editor,
   item: TrashItemData,
 ): number {
+  const insert = (content: InsertContent[]) => {
+    // TipTap の run() は ProseMirror に拒否された transaction でも true を返し、
+    // 拒否された transaction は通知されない。送ったものが適用されたかを通知で
+    // 確かめる（同じ内容への置き換えは本文が変わらないので、本文では比べない）。
+    let sent: Transaction | null = null;
+    let applied = false;
+    const onTransaction = ({ transaction }: { transaction: Transaction }) => {
+      if (transaction === sent) applied = true;
+    };
+    editor.on("transaction", onTransaction);
+    const ran = editor
+      .chain()
+      .focus()
+      .command(({ tr }) => {
+        sent = tr;
+        tr.setMeta("programmaticInsert", true);
+        tr.setMeta("trashBin.skip", true); // 再キャプチャ防止
+        return true;
+      })
+      .insertContent(content)
+      .run();
+    editor.off("transaction", onTransaction);
+    if (!ran || !applied) return 0;
+    return content.reduce((n, c) => n + [...c.text].length, 0);
+  };
   if (item.kind === "text-fragment") {
     const payload = item.payload as TextFragmentPayload;
     const content = spansToContent(payload.spans ?? []);
@@ -130,31 +156,11 @@ export function insertTrashItemIntoEditor(
       if (!text) return 0;
       content.push(humanContent(text));
     }
-    editor
-      .chain()
-      .focus()
-      .command(({ tr }) => {
-        tr.setMeta("programmaticInsert", true);
-        tr.setMeta("trashBin.skip", true); // 再キャプチャ防止
-        return true;
-      })
-      .insertContent(content)
-      .run();
-    return content.reduce((n, c) => n + [...c.text].length, 0);
+    return insert(content);
   }
 
   // 構造アイテム → テキスト化
   const text = structureItemToText(item);
   if (!text) return 0;
-  editor
-    .chain()
-    .focus()
-    .command(({ tr }) => {
-      tr.setMeta("programmaticInsert", true);
-      tr.setMeta("trashBin.skip", true);
-      return true;
-    })
-    .insertContent([humanContent(text)])
-    .run();
-  return [...text].length;
+  return insert([humanContent(text)]);
 }

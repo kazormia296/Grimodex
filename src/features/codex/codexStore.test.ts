@@ -78,8 +78,31 @@ vi.mock("./api", () => ({
   listCodexEntriesByMessageId: vi.fn(),
 }));
 
+// 付箋の読み戻し自体は ownerStickyMemory.test.ts。ここでは呼ぶ順序だけを見る。
+const stickyMemory = vi.hoisted(() => ({
+  capture: vi.fn(async (_id: string, _keys: unknown) => undefined),
+  restore: vi.fn(async (_id: string, _remap?: unknown) => undefined),
+}));
+vi.mock(
+  "@/features/editor/stickies/ownerStickyMemory",
+  async (importOriginal) => ({
+    ...(await importOriginal<object>()),
+    createOwnerStickyMemory: () => stickyMemory,
+  }),
+);
+vi.mock("./codexStickyKeys", () => ({
+  codexStickyKeys: vi.fn(async (id: string) => [
+    { kind: "codex", id, phaseId: null },
+  ]),
+}));
+const order = (mock: { mock: { invocationCallOrder: number[] } }) =>
+  mock.mock.invocationCallOrder.at(-1)!;
+
 vi.mock("./search", () => ({
   searchCodexEntries: vi.fn(),
+}));
+vi.mock("./typeApi", () => ({
+  listCodexTypes: vi.fn(async () => []),
 }));
 
 vi.mock("@/features/timelapse/recorder", () => ({
@@ -226,6 +249,27 @@ describe("codexStore", () => {
       expect(useCodexStore.getState().completionTargets).toEqual(
         allCompletionTargets,
       );
+    });
+
+    it("refreshes the last search or type filter after a committed write and keeps selection", async () => {
+      useCodexStore.setState({ selectedEntry: mockEntry2 });
+      mockSearchCodexEntries.mockResolvedValue([mockEntry]);
+      await useCodexStore.getState().search("アリス");
+      await useCodexStore.getState().loadEntries({ afterWrite: () => true });
+      expect(mockSearchCodexEntries).toHaveBeenCalledTimes(2);
+      expect(useCodexStore.getState().entries).toEqual([mockEntry]);
+      mockListCodexEntries.mockResolvedValue([mockEntry2]);
+      await useCodexStore.getState().setFilterType("location");
+      await useCodexStore.getState().loadEntries({ afterWrite: () => true });
+      expect(mockListCodexEntries).toHaveBeenLastCalledWith(
+        "default-project",
+        "location",
+      );
+      expect(useCodexStore.getState()).toMatchObject({
+        entries: [mockEntry2],
+        searchQuery: "アリス",
+        selectedEntry: mockEntry2,
+      });
     });
 
     it("sets isLoading during load", async () => {
@@ -593,6 +637,78 @@ describe("codexStore", () => {
           .update("codex-1", { name: "競合" }, { baseVersion: 4 }),
       ).resolves.toEqual({ persisted: false });
       expect(conflictHandler).toHaveBeenCalledWith("codex-1");
+    });
+
+    it("returns the original error as cause and shows one sticky quarantine toast", async () => {
+      const { toast } = await import("sonner");
+      const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => 0);
+      try {
+        useCodexStore.setState({ entries: [{ ...mockEntry, version: 4 }] });
+        const quarantined = Object.assign(
+          new Error("WORKSPACE_QUARANTINED: fenced"),
+          { code: "WORKSPACE_QUARANTINED" },
+        );
+        mockUpdateCodexEntry.mockRejectedValueOnce(quarantined);
+
+        const outcome = await useCodexStore
+          .getState()
+          .update("codex-1", { name: "x" }, { baseVersion: 4 });
+        expect(outcome).toEqual({ persisted: false, cause: quarantined });
+        expect(toastSpy).toHaveBeenCalledTimes(1);
+        expect(toastSpy).toHaveBeenCalledWith(
+          expect.any(String),
+          expect.objectContaining({ id: "autosave-workspace-quarantined" }),
+        );
+
+        // A non-quarantine failure keeps the generic toast and carries its cause.
+        toastSpy.mockClear();
+        const boom = new Error("boom");
+        mockUpdateCodexEntry.mockRejectedValueOnce(boom);
+        await expect(
+          useCodexStore
+            .getState()
+            .update("codex-1", { name: "y" }, { baseVersion: 4 }),
+        ).resolves.toEqual({ persisted: false, cause: boom });
+        expect(toastSpy).toHaveBeenCalledTimes(1);
+        expect(toastSpy).toHaveBeenCalledWith(expect.any(String));
+      } finally {
+        toastSpy.mockRestore();
+      }
+    });
+
+    it("updateText also returns the original error as cause (quarantine and others)", async () => {
+      const { toast } = await import("sonner");
+      const toastSpy = vi.spyOn(toast, "error").mockImplementation(() => 0);
+      try {
+        useCodexStore.setState({ entries: [{ ...mockEntry, version: 4 }] });
+        const quarantined = Object.assign(
+          new Error("WORKSPACE_QUARANTINED: fenced"),
+          { code: "WORKSPACE_QUARANTINED" },
+        );
+        mockUpdateCodexEntry.mockRejectedValueOnce(quarantined);
+        await expect(
+          useCodexStore
+            .getState()
+            .updateText("codex-1", { notes: "n" }, { baseVersion: 4 }),
+        ).resolves.toEqual({ persisted: false, cause: quarantined });
+        expect(toastSpy).toHaveBeenCalledTimes(1);
+        expect(toastSpy).toHaveBeenCalledWith(
+          expect.any(String),
+          expect.objectContaining({ id: "autosave-workspace-quarantined" }),
+        );
+
+        toastSpy.mockClear();
+        const boom = new Error("boom");
+        mockUpdateCodexEntry.mockRejectedValueOnce(boom);
+        await expect(
+          useCodexStore
+            .getState()
+            .updateText("codex-1", { notes: "m" }, { baseVersion: 4 }),
+        ).resolves.toEqual({ persisted: false, cause: boom });
+        expect(toastSpy).toHaveBeenCalledWith(expect.any(String));
+      } finally {
+        toastSpy.mockRestore();
+      }
     });
 
     it("keeps a filtered-out selected entry current after a structural edit", async () => {
@@ -1151,6 +1267,55 @@ describe("codexStore", () => {
       expect(mockDeleteCodexEntry).toHaveBeenCalledWith(
         "default-project",
         "codex-1",
+      );
+    });
+  });
+
+  describe("editor stickies across history", () => {
+    it("reads before a delete, restores after its undo, and re-reads before the redo", async () => {
+      useCodexStore.setState({ entries: [mockEntry] });
+      mockDeleteCodexEntry.mockResolvedValue(TEST_WRITE_RECEIPT);
+      mockCreateCodexEntry.mockResolvedValue(mockEntry);
+      mockListCodexEntries.mockResolvedValue([]);
+
+      await useCodexStore.getState().remove("codex-1");
+      expect(stickyMemory.capture).toHaveBeenCalledTimes(1);
+      expect(order(stickyMemory.capture)).toBeLessThan(
+        order(mockDeleteCodexEntry),
+      );
+
+      const command = useGlobalHistoryStore.getState().past.at(-1)!;
+      await command.undo();
+      expect(stickyMemory.restore).toHaveBeenCalledWith("codex-1");
+      expect(order(stickyMemory.restore)).toBeGreaterThan(
+        order(mockCreateCodexEntry),
+      );
+
+      stickyMemory.capture.mockClear();
+      await command.redo();
+      expect(order(stickyMemory.capture)).toBeLessThan(
+        order(mockDeleteCodexEntry),
+      );
+    });
+
+    it("reads before a create is undone and restores after the redo", async () => {
+      mockCreateCodexEntry.mockResolvedValue(mockEntry);
+      mockDeleteCodexEntry.mockResolvedValue(TEST_WRITE_RECEIPT);
+      await useCodexStore
+        .getState()
+        .create({ type: "character", name: "アリス" });
+      const command = useGlobalHistoryStore.getState().past.at(-1)!;
+      expect(stickyMemory.capture).not.toHaveBeenCalled();
+
+      await command.undo();
+      expect(order(stickyMemory.capture)).toBeLessThan(
+        order(mockDeleteCodexEntry),
+      );
+
+      await command.redo();
+      expect(stickyMemory.restore).toHaveBeenCalledWith(mockEntry.id);
+      expect(order(stickyMemory.restore)).toBeGreaterThan(
+        order(mockCreateCodexEntry),
       );
     });
   });

@@ -14,23 +14,33 @@
 //! - エラーは `AppError` の Display 文字列をそのまま reason に載せる (§5.2 の
 //!   文字列ワイヤ契約。convert.rs 参照)。
 
+#[cfg(not(test))]
+mod agent_runs;
 mod body_declaration_entry;
 #[cfg(test)]
 mod body_declaration_entry_tests;
+mod chat_ir;
 mod convert;
 mod lifecycle_failure_diagnostics;
 #[cfg(feature = "legacy-keyring-migration")]
 mod legacy_keyring;
 mod license_mode;
 mod main_grant;
+#[cfg(test)]
+mod mastra_memory_measurement;
+mod memory_task;
 mod narrative_maintenance;
 mod nir1_generation;
 mod nir1_generation_owner;
 #[cfg(test)]
 mod nir1_graph_activation_tests;
+mod nir1_graph_commit_gate;
 mod nir1_graph_dfinal;
+#[cfg(feature = "nir1-graph-eval")]
+mod nir1_graph_eval;
 mod nir1_graph_product;
 mod nir1_local_attempt;
+mod nir1_local_entry;
 mod nir1_local_send_policy;
 mod nir1_local_transport;
 mod nir1_prepared_request;
@@ -47,16 +57,22 @@ mod related_scenes_registry;
 mod state;
 #[cfg(test)]
 mod test_link_stubs;
+#[cfg(test)]
+mod sqlite_compile_options_tests;
 mod typed_writers;
 mod workspace_lifecycle_view;
 use lifecycle_failure_diagnostics::{FailureClass, Producer};
+use memory_task::{run_memory_operation, run_memory_payload};
+use nir1_graph_commit_gate::FreshnessAdmission;
 
 use std::io::Write;
 use std::ops::{Deref, DerefMut};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, TryLockError};
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::ThreadSafeCallContext;
@@ -75,7 +91,7 @@ use grimodex_db::domain_writes::{
     self, ApplyAiTreePlanPayload, CodexRenameApplyPayload, CodexRenameUndoPayload,
     CreateScanStagingProjectPayload, ProjectCreatePayload, ProjectDeletePayload,
     ProjectPatchPayload, ReplaceAuthorshipLanePayload, ScanStagingProjectPublishPayload,
-    SetEntityTagsPayload, TreeNodeCreatePayload, TreeNodeDeletePayload, TreeNodePatchPayload,
+    SetEntityTagsPayload, TreeNodeCreateWire, TreeNodeDeletePayload, TreeNodePatchPayload,
     UndoAiTreePlanPayload,
 };
 use grimodex_db::editor_stickies;
@@ -94,6 +110,7 @@ use grimodex_db::lint_terms::{
     self, InsertPayload as LintTermInsertPayload, UpdatePayload as LintTermUpdatePayload,
 };
 use grimodex_db::map_writes::{self, MapWritePayload};
+use grimodex_db::mastra_memory::{self as memory, MemoryVectorInput};
 use grimodex_db::narrative_extraction::{
     self, is_transient_maintenance_preemption, AttentionDisposition, AutomaticRunKind,
     FreshnessLifecycleControl, GetNarrativeBackfillStatusPayload, GraphWorkControl, GraphWorkStage,
@@ -102,10 +119,11 @@ use grimodex_db::narrative_extraction::{
     MaintenanceCycleRequest, MaintenanceCycleStatus, MaintenanceWorkspaceBinding,
     NarrativeMaintenanceAttentionClearPayload, NarrativeMaintenanceAttentionSetPayload,
     NarrativeMaintenanceCiConfig, NarrativeMaintenanceCiFault, NarrativeMaintenanceCiTrigger,
-    NarrativeMaintenanceInboxListPayload, RebuildDerivedStateOutcome,
-    RebuildNarrativeDerivedStatePayload, RepairNarrativeDependencyDeclarationsPayload,
-    RetryNarrativeLegacyBackfillPayload, RunRefPayload, TemporalScenePatchPayload,
-    VerifyNarrativeDependencyGraphPayload, WorkKey,
+    NarrativeMaintenanceHealthSummaryPayload, NarrativeMaintenanceInboxListPayload,
+    NarrativeMaintenanceStaleProposalScenesPayload,
+    RebuildDerivedStateOutcome, RebuildNarrativeDerivedStatePayload,
+    RepairNarrativeDependencyDeclarationsPayload, RetryNarrativeLegacyBackfillPayload,
+    RunRefPayload, TemporalScenePatchPayload, VerifyNarrativeDependencyGraphPayload, WorkKey,
 };
 use grimodex_db::narrative_extraction::{validation_terminated, ValidationTerminationReason};
 use grimodex_db::open::{
@@ -586,6 +604,64 @@ mod narrative_extraction_workspace_binding_tests {
         })
     }
 
+    /// 「まとめて承認」の停止の確かめは、Ready の間は止めず、終了の要求と workspace の
+    /// lifecycle が Ready でなくなったときに止める。N-API の入口は、未知の項目を拒む。
+    #[tokio::test]
+    async fn chronicle_bulk_approve_stop_check_follows_the_lifecycle_and_shutdown() {
+        let root = test_root();
+        let resources = root.join("resources");
+        let (authority, _path) = workspace_authority(&root, "workspace-a", "clone-id");
+        let state = AppState::new(&root.to_string_lossy(), &resources.to_string_lossy())
+            .expect("app state");
+        assert!(
+            chronicle_bulk_approve_stop_requested(&state),
+            "no workspace: nothing to write to, stop"
+        );
+        install_test_workspace(&state, authority);
+        assert!(
+            !chronicle_bulk_approve_stop_requested(&state),
+            "a Ready workspace keeps the bulk approval running"
+        );
+        let backend = Backend {
+            state: Arc::new(state),
+        };
+        let unknown_field = backend
+            .narrative_extraction_chronicle_bulk_approve(serde_json::json!({
+                "projectId": "project-1",
+                "runId": "run-1",
+                "targets": [{"proposalId": "p", "revisionId": "r"}],
+                "secret": false,
+            }))
+            .await;
+        assert!(unknown_field.is_err(), "unknown payload fields are refused");
+        for unexpected in [
+            serde_json::json!({"projectId":"p","targets":[],"authorityRoute":"review"}),
+            serde_json::json!({"projectId":"p","targets":[{"proposalId":"p","revisionId":"r","actor":"human"}]}),
+        ] {
+            let error = backend
+                .narrative_extraction_reapprove_applied_proposals(unexpected)
+                .await
+                .expect_err("RA accepts only project and target identities");
+            assert!(
+                error.reason.starts_with("NEX_REAPPROVE_INVALID:"),
+                "{error}"
+            );
+        }
+        let unknown_run = backend
+            .narrative_extraction_chronicle_bulk_approve(serde_json::json!({
+                "projectId": "project-1",
+                "runId": "run-1",
+                "targets": [{"proposalId": "p", "revisionId": "r"}],
+            }))
+            .await;
+        assert!(unknown_run.is_err(), "a run that does not exist is an error, nothing is written");
+        backend.state.request_workspace_shutdown();
+        assert!(
+            chronicle_bulk_approve_stop_requested(&backend.state),
+            "a shutdown request stops the run between proposals"
+        );
+    }
+
     fn table_count(authority: &PinnedWorkspaceDb, table: &str) -> i64 {
         authority
             .db()
@@ -994,6 +1070,817 @@ mod narrative_freshness_restore_lock_tests {
         assert!(!root.exists(), "fixture must clean up");
     }
 
+    const RACE_PROJECT_ID: &str = "project-freshness-publish-race";
+    const RACE_SCENE_ID: &str = "scene-freshness-publish-race";
+
+    /// One Scene Source, one Dependency Edge on it and one canonical Change
+    /// Feed event: the smallest workspace whose next Freshness cycle
+    /// evaluates and publishes a guarded batch.
+    fn seed_freshness_publish_race_fixture(database: &Database) {
+        database
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO projects (id, title) VALUES (?1, 'Publish race')",
+                    [RACE_PROJECT_ID],
+                )?;
+                conn.execute(
+                    "INSERT INTO narrative_semantic_epochs
+                        (id, project_id, epoch_number, reason, created_at)
+                     VALUES ('epoch-publish-race', ?1, 0, 'initial', '2026-08-19T00:00:00.000Z')",
+                    [RACE_PROJECT_ID],
+                )?;
+                conn.execute(
+                    "INSERT INTO tree_nodes
+                        (id, project_id, node_type, title, content, version, updated_at)
+                     VALUES (?1, ?2, 'scene', 'Race scene', '{}', 2, '2026-08-19T00:00:02.000Z')",
+                    [RACE_SCENE_ID, RACE_PROJECT_ID],
+                )?;
+                conn.execute(
+                    "INSERT INTO narrative_extraction_runs
+                        (id, project_id, surface_path_id, scope_json, spec_json, spec_digest,
+                         status, coverage_json, created_at, completed_at, run_kind,
+                         semantic_epoch_id)
+                     VALUES ('consumer-run-publish-race', ?1, 'chronicle.extract', '{}', '{}',
+                             'consumer-run-publish-race', 'completed', '{}',
+                             '2026-08-19T00:00:00.000Z', '2026-08-19T00:00:00.000Z',
+                             'interpretation', 'epoch-publish-race')",
+                    [RACE_PROJECT_ID],
+                )?;
+                conn.execute(
+                    "INSERT INTO narrative_dependency_edges
+                        (id, project_id, consumer_kind, consumer_key, source_object_identity,
+                         read_set_json, generated_by_transaction_id, created_at, owning_run_id)
+                     VALUES ('edge-publish-race', ?1, 'narrative-extraction-run',
+                             'consumer-run-publish-race', ?2,
+                             '[\"v1@2026-08-19T00:00:01.000Z\"]', NULL,
+                             '2026-08-19T00:00:00.000Z', 'consumer-run-publish-race')",
+                    [RACE_PROJECT_ID, &format!("project:scene:{RACE_SCENE_ID}")],
+                )?;
+                conn.execute(
+                    "INSERT INTO change_events
+                        (event_uid, project_id, scene_id, domain, op_type, entity_type,
+                         entity_id, payload, session_id, sequence, timestamp, prev_hash, hash)
+                     VALUES ('canonical-publish-race', ?1, ?2, 'scene', 'scene.update', 'scene',
+                             ?2, '{}', 'publish-race', 1, 1787078400000,
+                             'fixture-prev', 'fixture-hash')",
+                    [RACE_PROJECT_ID, RACE_SCENE_ID],
+                )?;
+                conn.execute(
+                    "INSERT INTO narrative_change_transactions
+                        (id, project_id, request_id, source_domain, source_change_event_uid,
+                         source_change_event_sequence, cause_kind, origin, application_ids_json,
+                         payload_digest, created_at)
+                     VALUES ('transaction-publish-race', ?1, 'request-publish-race',
+                             'scene.update', 'canonical-publish-race', 1, 'forward', 'human',
+                             '[]', 'sha256:publish-race', '2026-08-19T00:00:00.000Z')",
+                    [RACE_PROJECT_ID],
+                )?;
+                conn.execute(
+                    "INSERT INTO narrative_change_events
+                        (id, project_id, transaction_id, canonical_change_event_uid,
+                         canonical_sequence, event_ordinal, object_key_json, change_kind,
+                         mutation_kind, before_version, before_digest, after_version,
+                         after_digest, changed_paths_json, text_impact_json,
+                         structural_impact_json, occurred_at)
+                     VALUES ('event-publish-race', ?1, 'transaction-publish-race',
+                             'canonical-publish-race', 1, 0, ?2, 'content', 'update',
+                             1, 'sha256:before', 2, 'sha256:after', '[\"/content\"]',
+                             '{\"normalizerVersion\":\"gdx-canonical-text/1\"}', NULL,
+                             '2026-08-19T00:00:00.000Z')",
+                    [
+                        RACE_PROJECT_ID,
+                        &format!("{{\"kind\":\"scene\",\"sceneId\":\"{RACE_SCENE_ID}\"}}"),
+                    ],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .expect("seed Freshness publish race fixture");
+    }
+
+    /// The foreground write that lands between the next cycle's evaluation
+    /// and its publication transaction.
+    fn arm_freshness_publish_race(
+        authority: &PinnedWorkspaceDb,
+    ) -> grimodex_db::narrative_extraction::incremental_freshness_publish_race_for_test::ArmedPublishRace
+    {
+        grimodex_db::narrative_extraction::incremental_freshness_publish_race_for_test::arm(
+            authority.db(),
+            |db| {
+                db.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE tree_nodes SET version = version + 1
+                          WHERE id = ?1 AND project_id = ?2",
+                        [RACE_SCENE_ID, RACE_PROJECT_ID],
+                    )?;
+                    Ok(())
+                })
+                .expect("foreground write racing the publication");
+            },
+        )
+    }
+
+    /// The same race as [`arm_freshness_publish_race`], recorded in the Change
+    /// Feed like a real foreground save: the Source changes and a canonical
+    /// Feed event is appended (sequence 2) in one write.
+    fn arm_freshness_publish_race_with_feed_write(
+        authority: &PinnedWorkspaceDb,
+    ) -> grimodex_db::narrative_extraction::incremental_freshness_publish_race_for_test::ArmedPublishRace
+    {
+        grimodex_db::narrative_extraction::incremental_freshness_publish_race_for_test::arm(
+            authority.db(),
+            |db| {
+                db.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE tree_nodes SET version = version + 1
+                          WHERE id = ?1 AND project_id = ?2",
+                        [RACE_SCENE_ID, RACE_PROJECT_ID],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO change_events
+                            (event_uid, project_id, scene_id, domain, op_type, entity_type,
+                             entity_id, payload, session_id, sequence, timestamp, prev_hash, hash)
+                         VALUES ('canonical-publish-race-2', ?1, ?2, 'scene', 'scene.update',
+                                 'scene', ?2, '{}', 'publish-race', 2, 1787078400001,
+                                 'fixture-prev-2', 'fixture-hash-2')",
+                        [RACE_PROJECT_ID, RACE_SCENE_ID],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO narrative_change_transactions
+                            (id, project_id, request_id, source_domain, source_change_event_uid,
+                             source_change_event_sequence, cause_kind, origin,
+                             application_ids_json, payload_digest, created_at)
+                         VALUES ('transaction-publish-race-2', ?1, 'request-publish-race-2',
+                                 'scene.update', 'canonical-publish-race-2', 2, 'forward',
+                                 'human', '[]', 'sha256:publish-race-2',
+                                 '2026-08-19T00:00:00.000Z')",
+                        [RACE_PROJECT_ID],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO narrative_change_events
+                            (id, project_id, transaction_id, canonical_change_event_uid,
+                             canonical_sequence, event_ordinal, object_key_json, change_kind,
+                             mutation_kind, before_version, before_digest, after_version,
+                             after_digest, changed_paths_json, text_impact_json,
+                             structural_impact_json, occurred_at)
+                         VALUES ('event-publish-race-2', ?1, 'transaction-publish-race-2',
+                                 'canonical-publish-race-2', 2, 0, ?2, 'content', 'update',
+                                 1, 'sha256:before', 2, 'sha256:after-2', '[\"/content\"]',
+                                 '{\"normalizerVersion\":\"gdx-canonical-text/1\"}', NULL,
+                                 '2026-08-19T00:00:00.000Z')",
+                        [
+                            RACE_PROJECT_ID,
+                            &format!("{{\"kind\":\"scene\",\"sceneId\":\"{RACE_SCENE_ID}\"}}"),
+                        ],
+                    )?;
+                    Ok(())
+                })
+                .expect("foreground write with a Feed event racing the publication");
+            },
+        )
+    }
+
+    fn race_cursor_and_attempt(
+        authority: &PinnedWorkspaceDb,
+    ) -> (i64, Option<String>, Option<String>) {
+        authority
+            .db()
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT
+                        (SELECT acknowledged_through_sequence FROM narrative_change_cursors
+                          WHERE project_id = ?1
+                            AND consumer_id = 'narrative-incremental-freshness/v1'),
+                        (SELECT failure_code FROM narrative_extraction_attempts
+                          ORDER BY rowid DESC LIMIT 1),
+                        (SELECT retry_disposition FROM narrative_extraction_attempts
+                          ORDER BY rowid DESC LIMIT 1)",
+                    [RACE_PROJECT_ID],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?)
+            })
+            .expect("cursor and latest Attempt")
+    }
+
+    fn freshness_publish_race_workspace(
+        label: &str,
+    ) -> (
+        TestRoot,
+        std::path::PathBuf,
+        Arc<AppState>,
+        PinnedWorkspaceDb,
+    ) {
+        let root = std::env::temp_dir().join(format!(
+            "grimodex-node-freshness-{label}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let cleanup = TestRoot(root.clone());
+        let workspace_path = root.join("workspace");
+        let resources = root.join("resources");
+        std::fs::create_dir_all(&workspace_path).expect("workspace directory");
+        let database = Database::new(&workspace_path.join("grimodex.db")).expect("database");
+        database.migrate().expect("database migration");
+        seed_freshness_publish_race_fixture(&database);
+        let authority = WorkspaceAuthority::from_database_for_test(database, workspace_path)
+            .expect("workspace authority");
+        let state = Arc::new(
+            AppState::new(&root.to_string_lossy(), &resources.to_string_lossy())
+                .expect("app state"),
+        );
+        install_test_workspace(&state, Arc::clone(&authority));
+        (cleanup, root, state, authority)
+    }
+
+    #[tokio::test]
+    async fn freshness_publish_race_requeues_without_recovery_or_switching() {
+        let (cleanup, root, state, authority) = freshness_publish_race_workspace("publish-race");
+        let backend = Backend {
+            state: Arc::clone(&state),
+        };
+
+        let _race = arm_freshness_publish_race(&authority);
+        let result = backend
+            .run_narrative_freshness_cycle()
+            .await
+            .expect("a publish race is not a scheduler failure")
+            .expect("a requeued cycle reports its backlog");
+        let result: serde_json::Value = serde_json::from_str(&result).expect("result JSON");
+        assert_eq!(result["requeued"], true, "{result}");
+        assert_eq!(
+            result["hasMore"], true,
+            "the scheduler retries soon: {result}"
+        );
+        assert_eq!(result["projectId"], RACE_PROJECT_ID);
+        assert!(
+            result.get("reason").is_none(),
+            "no recovery transfer: {result}"
+        );
+        assert!(
+            matches!(
+                state
+                    .workspace_lifecycle
+                    .lifecycle_snapshot()
+                    .expect("lifecycle")
+                    .state,
+                LifecycleState::Ready(_)
+            ),
+            "the workspace stays Ready"
+        );
+        let snapshot = active_workspace_snapshot(&state.ws)
+            .expect("ordinary DB access is never WORKSPACE_SWITCHING after a publish race");
+        assert_eq!(snapshot.authority.identity(), authority.identity());
+        drop(snapshot);
+        assert_eq!(
+            race_cursor_and_attempt(&authority),
+            (
+                0,
+                Some("NEX_INCREMENTAL_FRESHNESS_RETRYABLE".to_owned()),
+                Some("retryable".to_owned()),
+            ),
+            "the requeue is durable and the cursor has not moved yet"
+        );
+
+        let next = backend
+            .run_narrative_freshness_cycle()
+            .await
+            .expect("the next cycle")
+            .expect("the next cycle result");
+        let next: serde_json::Value = serde_json::from_str(&next).expect("next JSON");
+        assert_eq!(next["throughSequenceInclusive"], 1, "{next}");
+        assert_eq!(
+            race_cursor_and_attempt(&authority),
+            (1, None, None),
+            "the next cycle publishes the requeued range"
+        );
+
+        drop(authority);
+        let active = state.ws.inner.lock().expect("workspace state").take();
+        drop(active);
+        drop(backend);
+        drop(state);
+        drop(cleanup);
+        assert!(!root.exists(), "fixture must clean up");
+    }
+
+    // ---- LP-GATE (DR-CQD-GATE-2, 5, 7, 9): the cycle at the Graph window gate ----
+
+    /// Runs, Attempts and cursors: what a reservation or a publication writes.
+    fn race_runs(authority: &PinnedWorkspaceDb) -> (i64, i64, i64) {
+        authority
+            .db()
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT (SELECT COUNT(*) FROM narrative_extraction_runs),
+                            (SELECT COUNT(*) FROM narrative_extraction_attempts),
+                            (SELECT COUNT(*) FROM narrative_change_cursors)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?)
+            })
+            .expect("runs")
+    }
+
+    fn gate_limits(
+        admit_wait_ms: u64,
+        ceiling_ms: u64,
+    ) -> crate::nir1_graph_commit_gate::GateLimits {
+        crate::nir1_graph_commit_gate::GateLimits {
+            lease_max: Duration::from_secs(60),
+            admit_wait: Duration::from_millis(admit_wait_ms),
+            ceiling: Duration::from_millis(ceiling_ms),
+            ..Default::default()
+        }
+    }
+
+    fn cycle_json(result: Option<String>) -> serde_json::Value {
+        serde_json::from_str(&result.expect("a cycle result")).expect("result JSON")
+    }
+
+    #[tokio::test]
+    async fn freshness_is_deferred_before_any_work_while_a_graph_window_is_open() {
+        let (cleanup, root, state, authority) = freshness_publish_race_workspace("gate-defer");
+        let backend = Backend {
+            state: Arc::clone(&state),
+        };
+        let gate = state.nir1_graph.commit_gate();
+        gate.set_limits_for_test(gate_limits(30, 10_000));
+        let window = gate
+            .open_window(|| true)
+            .expect("an idle gate opens a window");
+        let before = race_runs(&authority);
+
+        let result = cycle_json(
+            backend
+                .run_narrative_freshness_cycle()
+                .await
+                .expect("a deferral is not a failure"),
+        );
+        assert_eq!(
+            result,
+            serde_json::json!({"hasMore": true, "noWrite": true, "deferred": "graph-window"})
+        );
+        assert_eq!(
+            race_runs(&authority),
+            before,
+            "a deferred cycle reserves, evaluates and publishes nothing"
+        );
+        assert!(matches!(
+            state
+                .workspace_lifecycle
+                .lifecycle_snapshot()
+                .expect("lifecycle")
+                .state,
+            LifecycleState::Ready(_)
+        ));
+        assert_eq!(state.nir1_graph.diagnostics().gate.deferred, 1);
+
+        drop(window);
+        let next = cycle_json(
+            backend
+                .run_narrative_freshness_cycle()
+                .await
+                .expect("the next cycle"),
+        );
+        assert_eq!(next["throughSequenceInclusive"], 1, "{next}");
+        assert_eq!(race_cursor_and_attempt(&authority).0, 1);
+
+        drop(authority);
+        let active = state.ws.inner.lock().expect("workspace state").take();
+        drop(active);
+        drop(backend);
+        drop(state);
+        drop(cleanup);
+        assert!(!root.exists(), "fixture must clean up");
+    }
+
+    #[tokio::test]
+    async fn freshness_enters_in_the_same_call_once_the_window_ends() {
+        let (cleanup, _root, state, authority) = freshness_publish_race_workspace("gate-wake");
+        let backend = Backend {
+            state: Arc::clone(&state),
+        };
+        let gate = state.nir1_graph.commit_gate();
+        gate.set_limits_for_test(gate_limits(20_000, 40_000));
+        let window = gate.open_window(|| true).expect("window");
+        let closer = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !gate.freshness_blocked_for_test() {
+                    assert!(Instant::now() < deadline, "Freshness never waited");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                drop(window);
+            })
+        };
+        let started = Instant::now();
+        let result = cycle_json(
+            backend
+                .run_narrative_freshness_cycle()
+                .await
+                .expect("the cycle"),
+        );
+        closer.join().expect("closer");
+        assert_eq!(result["throughSequenceInclusive"], 1, "{result}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let counters = state.nir1_graph.diagnostics().gate;
+        assert_eq!((counters.waited_admit, counters.deferred), (1, 0));
+        drop(authority);
+        let _ = state.ws.inner.lock().expect("workspace state").take();
+        drop(cleanup);
+    }
+
+    #[tokio::test]
+    async fn freshness_goes_on_at_the_ceiling_while_a_window_stays_open() {
+        let (cleanup, _root, state, authority) = freshness_publish_race_workspace("gate-ceiling");
+        let backend = Backend {
+            state: Arc::clone(&state),
+        };
+        let gate = state.nir1_graph.commit_gate();
+        // Review P2-2: the ceiling is far above one admit wait, so a slow
+        // first wake still defers at least once; each call defers after about
+        // 10 ms, so the ceiling comes after about 50 calls (bound: 1,000).
+        gate.set_limits_for_test(gate_limits(10, 500));
+        let _window = gate.open_window(|| true).expect("window");
+        let mut deferred = 0;
+        let processed = loop {
+            let result = cycle_json(
+                backend
+                    .run_narrative_freshness_cycle()
+                    .await
+                    .expect("the cycle"),
+            );
+            if result.get("deferred").is_some() {
+                deferred += 1;
+                assert!(deferred < 1_000, "the ceiling never came");
+                continue;
+            }
+            break result;
+        };
+        assert_eq!(processed["throughSequenceInclusive"], 1, "{processed}");
+        assert!(deferred >= 1);
+        assert_eq!(state.nir1_graph.diagnostics().gate.overridden, 1);
+        drop(authority);
+        let _ = state.ws.inner.lock().expect("workspace state").take();
+        drop(cleanup);
+    }
+
+    #[tokio::test]
+    async fn a_freshness_wait_stopped_by_shutdown_does_no_work() {
+        let (cleanup, _root, state, authority) = freshness_publish_race_workspace("gate-stop");
+        let backend = Backend {
+            state: Arc::clone(&state),
+        };
+        let gate = state.nir1_graph.commit_gate();
+        gate.set_limits_for_test(gate_limits(20_000, 40_000));
+        let _window = gate.open_window(|| true).expect("window");
+        state
+            .workspace_shutdown_requested
+            .store(true, std::sync::atomic::Ordering::Release);
+        let before = race_runs(&authority);
+        let result = backend
+            .run_narrative_freshness_cycle()
+            .await
+            .expect("a stopped wait is not a failure");
+        assert_eq!(result, None);
+        assert_eq!(race_runs(&authority), before);
+        assert_eq!(state.nir1_graph.diagnostics().gate.stopped, 1);
+        state
+            .workspace_shutdown_requested
+            .store(false, std::sync::atomic::Ordering::Release);
+        drop(authority);
+        let _ = state.ws.inner.lock().expect("workspace state").take();
+        drop(cleanup);
+    }
+
+    /// A window that would open while a cycle is between its evaluation and its
+    /// publication waits for the whole cycle (the section), so the publication
+    /// never lands inside it.
+    #[tokio::test]
+    async fn a_graph_window_waits_for_the_cycle_in_flight_to_publish() {
+        let (cleanup, _root, state, authority) = freshness_publish_race_workspace("gate-inflight");
+        let backend = Backend {
+            state: Arc::clone(&state),
+        };
+        let gate = state.nir1_graph.commit_gate();
+        gate.set_limits_for_test(crate::nir1_graph_commit_gate::GateLimits {
+            lease_max: Duration::from_secs(60),
+            graph_wait: Duration::from_secs(20),
+            ..Default::default()
+        });
+        let opened: Arc<std::sync::Mutex<Option<(Instant, i64)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let callback_ended: Arc<std::sync::Mutex<Option<Instant>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let graph_thread: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let _race = {
+            let gate = Arc::clone(&gate);
+            let opened = Arc::clone(&opened);
+            let callback_ended = Arc::clone(&callback_ended);
+            let graph_thread = Arc::clone(&graph_thread);
+            let reader = Arc::clone(&authority);
+            grimodex_db::narrative_extraction::incremental_freshness_publish_race_for_test::arm(
+                authority.db(),
+                move |_db| {
+                    // Between evaluation and publication: a Graph tries to open.
+                    let thread = {
+                        let gate = Arc::clone(&gate);
+                        let opened = Arc::clone(&opened);
+                        let reader = Arc::clone(&reader);
+                        std::thread::spawn(move || {
+                            let window = gate.open_window(|| true).expect("a window");
+                            let ack = race_cursor_and_attempt(&reader).0;
+                            *opened.lock().expect("opened") = Some((Instant::now(), ack));
+                            drop(window);
+                        })
+                    };
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while gate.graph_waiters_for_test() == 0 {
+                        assert!(Instant::now() < deadline, "the Graph never waited");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
+                    assert!(
+                        opened.lock().expect("opened").is_none(),
+                        "no window mid-cycle"
+                    );
+                    *callback_ended.lock().expect("ended") = Some(Instant::now());
+                    *graph_thread.lock().expect("thread") = Some(thread);
+                },
+            )
+        };
+        let result = cycle_json(
+            backend
+                .run_narrative_freshness_cycle()
+                .await
+                .expect("the cycle"),
+        );
+        assert_eq!(result["throughSequenceInclusive"], 1, "{result}");
+        let thread = graph_thread
+            .lock()
+            .expect("thread")
+            .take()
+            .expect("graph thread");
+        thread.join().expect("graph thread");
+        let (opened_at, ack_seen) = opened.lock().expect("opened").expect("the window opened");
+        assert!(opened_at > callback_ended.lock().expect("ended").expect("callback ran"));
+        assert_eq!(ack_seen, 1, "the window opened after the publication");
+        let counters = state.nir1_graph.diagnostics().gate;
+        assert_eq!((counters.graph_waited, counters.graph_wait_expired), (1, 0));
+        drop(_race);
+        drop(authority);
+        let _ = state.ws.inner.lock().expect("workspace state").take();
+        drop(cleanup);
+    }
+
+    fn race_run_reasons(authority: &PinnedWorkspaceDb) -> Vec<(String, Option<String>)> {
+        authority
+            .db()
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT status, terminal_reason_code
+                       FROM narrative_extraction_runs
+                      WHERE run_kind = 'freshness-evaluation'
+                      ORDER BY rowid",
+                )?;
+                let mut rows = Vec::new();
+                let mut cursor = statement.query([])?;
+                while let Some(row) = cursor.next()? {
+                    rows.push((row.get(0)?, row.get(1)?));
+                }
+                Ok(rows)
+            })
+            .expect("Freshness Runs")
+    }
+
+    /// DR-JF-9: the last attempt of a batch that loses the publication race
+    /// closes the Run and returns the reservation. The owner releases its
+    /// permit normally: no retire, no recovery, no `WORKSPACE_SWITCHING`.
+    #[tokio::test]
+    async fn freshness_publish_race_after_retry_exhaustion_closes_the_run_without_recovery() {
+        let (cleanup, root, state, authority) =
+            freshness_publish_race_workspace("publish-race-exhausted");
+        let backend = Backend {
+            state: Arc::clone(&state),
+        };
+        for attempt in 1..=2 {
+            let _race = arm_freshness_publish_race(&authority);
+            let result = backend
+                .run_narrative_freshness_cycle()
+                .await
+                .expect("retryable race")
+                .expect("requeue result");
+            let result: serde_json::Value = serde_json::from_str(&result).expect("JSON");
+            assert_eq!(result["requeued"], true, "attempt {attempt}: {result}");
+        }
+
+        let _race = arm_freshness_publish_race_with_feed_write(&authority);
+        let result = backend
+            .run_narrative_freshness_cycle()
+            .await
+            .expect("a contended close is not a scheduler failure")
+            .expect("a contended close reports its result");
+        let result: serde_json::Value = serde_json::from_str(&result).expect("JSON");
+        assert_eq!(result["contended"], true, "{result}");
+        assert_eq!(result["runClosed"], true, "{result}");
+        assert_eq!(
+            result["hasMore"], false,
+            "the contention waits for the next poll or a save's wake: {result}"
+        );
+        assert_eq!(result["projectId"], RACE_PROJECT_ID);
+        assert!(
+            result.get("reason").is_none() && result.get("status").is_none(),
+            "no recovery transfer: {result}"
+        );
+        assert!(
+            matches!(
+                state
+                    .workspace_lifecycle
+                    .lifecycle_snapshot()
+                    .expect("lifecycle")
+                    .state,
+                LifecycleState::Ready(_)
+            ),
+            "the workspace stays Ready"
+        );
+        let snapshot = active_workspace_snapshot(&state.ws)
+            .expect("ordinary DB access is never WORKSPACE_SWITCHING after a contended close");
+        assert_eq!(snapshot.authority.identity(), authority.identity());
+        drop(snapshot);
+        assert!(
+            authority.db().connection_reusable(),
+            "the connection is not retired"
+        );
+        assert_eq!(
+            race_cursor_and_attempt(&authority),
+            (
+                0,
+                Some("NEX_INCREMENTAL_FRESHNESS_PUBLISH_CONTENDED".to_owned()),
+                Some("terminal".to_owned()),
+            ),
+            "the Run is closed durably and the range is returned, not acknowledged"
+        );
+        assert_eq!(
+            race_run_reasons(&authority),
+            vec![(
+                "failed".to_owned(),
+                Some("NEX_INCREMENTAL_FRESHNESS_PUBLISH_CONTENDED".to_owned())
+            )]
+        );
+
+        let next = backend
+            .run_narrative_freshness_cycle()
+            .await
+            .expect("the next cycle")
+            .expect("the next cycle result");
+        let next: serde_json::Value = serde_json::from_str(&next).expect("next JSON");
+        assert_eq!(
+            next["throughSequenceInclusive"], 2,
+            "the new Run also covers the foreground write's Feed event: {next}"
+        );
+        assert_eq!(
+            race_cursor_and_attempt(&authority),
+            (2, None, None),
+            "a new Run publishes the returned range"
+        );
+        assert_eq!(race_run_reasons(&authority).len(), 2);
+
+        drop(authority);
+        let active = state.ws.inner.lock().expect("workspace state").take();
+        drop(active);
+        drop(backend);
+        drop(state);
+        drop(cleanup);
+        assert!(!root.exists(), "fixture must clean up");
+    }
+
+    /// A last-attempt failure that is not a publication guard race keeps the
+    /// recovery transfer (DR-JF-9 changes only the guard-race row).
+    #[tokio::test]
+    async fn freshness_non_race_failure_on_the_last_attempt_still_transfers_recovery() {
+        let (cleanup, root, state, authority) =
+            freshness_publish_race_workspace("publish-race-non-guard");
+        let backend = Backend {
+            state: Arc::clone(&state),
+        };
+        for attempt in 1..=2 {
+            let _race = arm_freshness_publish_race(&authority);
+            let result = backend
+                .run_narrative_freshness_cycle()
+                .await
+                .expect("retryable race")
+                .expect("requeue result");
+            let result: serde_json::Value = serde_json::from_str(&result).expect("JSON");
+            assert_eq!(result["requeued"], true, "attempt {attempt}: {result}");
+        }
+
+        // A publication failure that is not a guard race: the cursor
+        // acknowledgement is refused inside the publish transaction. The
+        // requeue only touches other cursor columns, so it still commits.
+        let _failpoint =
+            grimodex_db::narrative_extraction::incremental_freshness_publish_race_for_test::arm(
+                authority.db(),
+                |db| {
+                    db.with_conn(|conn| {
+                        conn.execute_batch(
+                            "CREATE TEMP TRIGGER freshness_non_guard_failpoint
+                         BEFORE UPDATE OF acknowledged_through_sequence ON narrative_change_cursors
+                         BEGIN SELECT RAISE(ABORT, 'test failpoint: not a guard race'); END;",
+                        )?;
+                        Ok(())
+                    })
+                    .expect("arm the non-guard failpoint");
+                },
+            );
+        let result = backend
+            .run_narrative_freshness_cycle()
+            .await
+            .expect("recovery transfer is reported as a result")
+            .expect("recovery result");
+        let result: serde_json::Value = serde_json::from_str(&result).expect("JSON");
+        assert_eq!(result["status"], "workspace-unavailable", "{result}");
+        assert_eq!(result["reason"], "freshness-recovery-required");
+        assert!(
+            matches!(
+                state
+                    .workspace_lifecycle
+                    .lifecycle_snapshot()
+                    .expect("lifecycle")
+                    .state,
+                LifecycleState::RecoveryRequired { .. }
+            ),
+            "a non-guard failure keeps the recovery transfer"
+        );
+        assert!(matches!(
+            active_workspace_snapshot(&state.ws),
+            Err(AppError::WorkspaceSwitching)
+        ));
+        // The retired connection refuses further reads; that the exhausted Run
+        // stays a dead-letter is pinned by the crate's own test.
+
+        drop(authority);
+        let active = state.ws.inner.lock().expect("workspace state").take();
+        drop(active);
+        drop(backend);
+        drop(state);
+        drop(cleanup);
+        assert!(!root.exists(), "fixture must clean up");
+    }
+
+    /// DR-JF-9: without a Change Feed advance during the last attempt there is
+    /// no evidence of a foreground write, so the guard race keeps the
+    /// recovery transfer and the dead-letter (a deterministic mismatch must
+    /// stay visible).
+    #[tokio::test]
+    async fn freshness_publish_race_without_a_feed_advance_on_the_last_attempt_keeps_recovery() {
+        let (cleanup, root, state, authority) =
+            freshness_publish_race_workspace("publish-race-no-feed");
+        let backend = Backend {
+            state: Arc::clone(&state),
+        };
+        for attempt in 1..=2 {
+            let _race = arm_freshness_publish_race(&authority);
+            let result = backend
+                .run_narrative_freshness_cycle()
+                .await
+                .expect("retryable race")
+                .expect("requeue result");
+            let result: serde_json::Value = serde_json::from_str(&result).expect("JSON");
+            assert_eq!(result["requeued"], true, "attempt {attempt}: {result}");
+        }
+
+        let _race = arm_freshness_publish_race(&authority);
+        let result = backend
+            .run_narrative_freshness_cycle()
+            .await
+            .expect("recovery transfer is reported as a result")
+            .expect("recovery result");
+        let result: serde_json::Value = serde_json::from_str(&result).expect("JSON");
+        assert_eq!(result["status"], "workspace-unavailable", "{result}");
+        assert_eq!(result["reason"], "freshness-recovery-required");
+        assert!(matches!(
+            state
+                .workspace_lifecycle
+                .lifecycle_snapshot()
+                .expect("lifecycle")
+                .state,
+            LifecycleState::RecoveryRequired { .. }
+        ));
+        assert!(matches!(
+            active_workspace_snapshot(&state.ws),
+            Err(AppError::WorkspaceSwitching)
+        ));
+
+        drop(authority);
+        let active = state.ws.inner.lock().expect("workspace state").take();
+        drop(active);
+        drop(backend);
+        drop(state);
+        drop(cleanup);
+        assert!(!root.exists(), "fixture must clean up");
+    }
+
     #[test]
     fn freshness_scheduler_keeps_not_ready_workspace_fail_soft() {
         let root = std::env::temp_dir().join(format!(
@@ -1033,6 +1920,72 @@ mod narrative_freshness_restore_lock_tests {
             serde_json::from_str(&result).expect("not-ready result JSON");
         assert_eq!(result["hasMore"], false);
         assert_eq!(result["cutoverNotReady"], true);
+
+        let active = state.ws.inner.lock().expect("workspace state").take();
+        drop(active);
+        drop(state);
+        drop(cleanup);
+        assert!(!root.exists(), "fixture must clean up");
+    }
+
+    #[test]
+    fn freshness_scheduler_defers_stale_liveness_without_recovery() {
+        // DR-MPS-8: a cycle that outlives the liveness bound before heartbeat
+        // registration keeps the workspace Ready instead of retiring it.
+        let root = std::env::temp_dir().join(format!(
+            "grimodex-node-freshness-stale-liveness-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let cleanup = TestRoot(root.clone());
+        let workspace_path = root.join("workspace");
+        let resources = root.join("resources");
+        std::fs::create_dir_all(&workspace_path).expect("workspace directory");
+
+        let database = Database::new(&workspace_path.join("grimodex.db")).expect("database");
+        database.migrate().expect("database migration");
+        database
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO projects (id, title) VALUES ('project-1', 'Project')",
+                    [],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .expect("seed project");
+
+        let authority = WorkspaceAuthority::from_database_for_test(database, workspace_path)
+            .expect("workspace authority");
+        let state = Arc::new(
+            AppState::new(&root.to_string_lossy(), &resources.to_string_lossy())
+                .expect("app state"),
+        );
+        install_test_workspace(&state, authority);
+
+        // The post-cycle revalidation hook runs between cycle completion and
+        // heartbeat registration, so sleeping here ages the capability past
+        // the unchanged 5 s bound.
+        let deferred = run_narrative_freshness_cycle_inner(&state, || {
+            std::thread::sleep(std::time::Duration::from_secs(6));
+        })
+        .expect("a stale liveness attestation is not a scheduler failure");
+        // An idle, non-CI cycle that skipped liveness returns no result: not
+        // the recovery transfer result and not a before-cutover signal.
+        assert!(
+            deferred.is_none(),
+            "a deferred idle cycle must stay silent, got {deferred:?}"
+        );
+        assert!(
+            state.ws.inner.lock().expect("workspace state").is_some(),
+            "a stale liveness attestation must not detach the authority"
+        );
+
+        // The next cycle mints liveness normally and reaches the cutover gate.
+        let next = run_narrative_freshness_cycle_inner(&state, || {})
+            .expect("the following cycle runs on the same authority")
+            .expect("not-ready cutover notifies the activation owner");
+        let next: serde_json::Value = serde_json::from_str(&next).expect("next result JSON");
+        assert_eq!(next["cutoverNotReady"], true);
 
         let active = state.ws.inner.lock().expect("workspace state").take();
         drop(active);
@@ -2629,12 +3582,37 @@ struct MaintenanceRecoveryReconciliation {
     rebound_binding: Option<MaintenanceWorkspaceBinding>,
 }
 
+/// Values-only evidence for a recovery-pump exit that returns without a
+/// result (DR-MPS-13). Only the unfiltered 1 s pump reports. The lifecycle
+/// evidence is read here, after any lifecycle lock was released; a failed
+/// read or write never changes the pump's outcome.
+fn note_recovery_pump_exit(
+    state: &AppState,
+    target: Option<&WorkspaceRecoveryTarget>,
+    exit: lifecycle_failure_diagnostics::PumpExit,
+    descriptor_id: Option<grimodex_db::workspace_lifecycle::RecoveryDescriptorId>,
+    code: Option<String>,
+) {
+    if target.is_some() {
+        return;
+    }
+    if let Some(evidence) = state.workspace_lifecycle.lifecycle_diagnostic() {
+        lifecycle_failure_diagnostics::recovery_pump_exit(
+            exit,
+            descriptor_id.map(|descriptor_id| descriptor_id.get()),
+            code,
+            evidence,
+        );
+    }
+}
+
 fn reconcile_maintenance_recovery_descriptor(
     state: &AppState,
     target: Option<&WorkspaceRecoveryTarget>,
 ) -> std::result::Result<Option<MaintenanceRecoveryReconciliation>, AppError> {
     let snapshot = state.workspace_lifecycle.lifecycle_snapshot()?;
     let transition_ticket = state.workspace_lifecycle.current_transition_ticket()?;
+    let recovery_required = matches!(snapshot.state, LifecycleState::RecoveryRequired { .. });
     let descriptor_ids = match snapshot.state {
         LifecycleState::RecoveryRequired { descriptor_id } => vec![descriptor_id],
         LifecycleState::Ready(_) => state.workspace_lifecycle.recovery_descriptor_ids()?,
@@ -2651,7 +3629,36 @@ fn reconcile_maintenance_recovery_descriptor(
             .and_then(|ticket| ticket.recovery_descriptor_id)
             .into_iter()
             .collect(),
-        _ => return Ok(None),
+        _ => {
+            // A Recover ticket for a maintenance descriptor that is left in a
+            // Transition is an orphan this pump cannot act on. An ordinary
+            // Open/Restore Transition stays silent.
+            if matches!(snapshot.state, LifecycleState::Transition { .. }) {
+                let orphan = transition_ticket
+                    .as_ref()
+                    .filter(|ticket| ticket.kind == AdmissionKind::Recover)
+                    .and_then(|ticket| ticket.recovery_descriptor_id)
+                    .filter(|descriptor_id| {
+                        state
+                            .workspace_lifecycle
+                            .recovery_descriptor(*descriptor_id)
+                            .is_ok_and(|descriptor| {
+                                descriptor.owner
+                                    == grimodex_db::workspace_lifecycle::RecoveryDescriptorOwner::Maintenance
+                            })
+                    });
+                if orphan.is_some() {
+                    note_recovery_pump_exit(
+                        state,
+                        target,
+                        lifecycle_failure_diagnostics::PumpExit::TransitionPending,
+                        orphan,
+                        None,
+                    );
+                }
+            }
+            return Ok(None);
+        }
     };
     let active_authority = state.workspace_lifecycle.recovery_authority(&state.ws)?;
     let mut selected: Option<(
@@ -2689,6 +3696,13 @@ fn reconcile_maintenance_recovery_descriptor(
                     "NEX_MAINTENANCE_RECOVERY_BINDING_MISSING"
                 )));
             }
+            note_recovery_pump_exit(
+                state,
+                target,
+                lifecycle_failure_diagnostics::PumpExit::BindingUnproven,
+                Some(descriptor_id),
+                None,
+            );
             continue;
         }
         // A failed close leaves the old SQLite handle and its shared lease in
@@ -2733,10 +3747,25 @@ fn reconcile_maintenance_recovery_descriptor(
                 break;
             }
             Err(error) if target.is_some() => return Err(error),
-            Err(_) => {}
+            Err(error) => note_recovery_pump_exit(
+                state,
+                target,
+                lifecycle_failure_diagnostics::PumpExit::AuthorityUnopened,
+                Some(descriptor_id),
+                lifecycle_failure_diagnostics::fixed_code(&error.to_string()),
+            ),
         }
     }
     let Some((descriptor_id, authority)) = selected else {
+        if recovery_required {
+            note_recovery_pump_exit(
+                state,
+                target,
+                lifecycle_failure_diagnostics::PumpExit::NoActionableDescriptor,
+                None,
+                None,
+            );
+        }
         return Ok(None);
     };
     // Resolution releases the descriptor responsibility only after the
@@ -2778,6 +3807,13 @@ fn reconcile_maintenance_recovery_descriptor(
                 // descriptor remains unresolved.  Keep the descriptor pending and
                 // let the next recovery pump retry after W2 has joined; do not
                 // enter a partial Transition that activation cannot complete.
+                note_recovery_pump_exit(
+                    state,
+                    target,
+                    lifecycle_failure_diagnostics::PumpExit::AdmissionPending,
+                    Some(descriptor_id),
+                    None,
+                );
                 return Ok(target.map(|_| MaintenanceRecoveryReconciliation {
                     descriptor_id,
                     reason: "maintenance-recovery-admission-pending".to_owned(),
@@ -3160,16 +4196,13 @@ async fn finish_workspace_shutdown(state: Arc<AppState>) -> Result<()> {
     // Keep the existing main-owned 30-second observation budget. Native retains
     // the owner until actual retirement; it does not release fences on timeout.
     state.wait_workspace_operations().await;
-    loop {
-        let participants = state
-            .workspace_lifecycle
-            .workspace_participant_count()
-            .map_err(|error| Error::from_reason(error.to_string()))?;
-        if participants == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // DR-IRB-3 (E7): a dedicated reader that has not stopped within 2 s is
+    // forced out of the count; other participants are awaited as before.
+    state
+        .workspace_lifecycle
+        .wait_participants_gone_for_shutdown(state.workspace_lifecycle.reader_stop_wait())
+        .await
+        .map_err(|error| Error::from_reason(error.to_string()))?;
     run_blocking(move || grimodex_db::open::shutdown_workspace_storage(&state.ws)).await
 }
 
@@ -4267,6 +5300,23 @@ fn pin_ime_workspace_request(
         if let Some(request) = register(&state.ime_request_gate, generation) {
             return Ok((workspace, request));
         }
+    }
+}
+
+/// 「まとめて承認」が提案と提案の間で確かめる停止の要求。`ForegroundValidationControl::check`
+/// と同じ印を見る：終了の要求、workspace の lifecycle が Transition（切り替え）・Closed・
+/// RecoveryRequired、または Ready でない（workspace 無し）。状態が読めないときも止める側に倒す。
+/// 通常の書き込みは Ready で走るので、Ready の間は止めない。
+fn chronicle_bulk_approve_stop_requested(state: &AppState) -> bool {
+    if state
+        .workspace_shutdown_requested
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return true;
+    }
+    match state.ws.switching.core().snapshot() {
+        Ok(snapshot) => !matches!(snapshot.state, LifecycleState::Ready(_)),
+        Err(_) => true,
     }
 }
 
@@ -5846,9 +6896,12 @@ fn revalidate_narrative_workspace_after_cycle<'a>(
         .map_err(|error| AppError::Anyhow(anyhow::anyhow!("{error}")))?;
     let current_authority = match active_database(&state.ws) {
         Ok(current_authority) => current_authority,
-        Err(AppError::NoWorkspace | AppError::WorkspaceSwitching | AppError::SafeModeActive) => {
-            return Ok(None)
-        }
+        Err(
+            AppError::NoWorkspace
+            | AppError::WorkspaceSwitching
+            | AppError::WorkspaceQuarantined
+            | AppError::SafeModeActive,
+        ) => return Ok(None),
         Err(error) if error.to_string().contains("NEX_WORKSPACE_BINDING_CHANGED") => {
             // A restore helper may have published the replacement authority
             // before the lifecycle supervisor has emitted its post-Join
@@ -5871,6 +6924,31 @@ fn revalidate_narrative_workspace_after_cycle<'a>(
     }))
 }
 
+/// LP-GATE: what stops a Freshness call waiting at the Graph window gate.
+/// Process atomics only (it is read under the gate's leaf mutex).
+fn narrative_freshness_gate_stopped(state: &AppState) -> bool {
+    state
+        .ws
+        .switching
+        .load(std::sync::atomic::Ordering::Acquire)
+        || state
+            .workspace_shutdown_requested
+            .load(std::sync::atomic::Ordering::Acquire)
+        || state.nir1_graph.is_closed()
+}
+
+/// LP-GATE (DR-CQD-GATE-7): a cycle deferred by the Graph window gate did no
+/// work. The shape is the requeue's: `hasMore` makes the Main scheduler retry
+/// after its backlog delay instead of its idle poll.
+fn narrative_freshness_deferred_result() -> String {
+    serde_json::json!({
+        "hasMore": true,
+        "noWrite": true,
+        "deferred": "graph-window",
+    })
+    .to_string()
+}
+
 fn run_narrative_freshness_cycle_body(
     state: &AppState,
     after_cycle: impl FnOnce(),
@@ -5878,9 +6956,12 @@ fn run_narrative_freshness_cycle_body(
     let ci_config = state.narrative_maintenance_ci_seam.config();
     let authority = match active_database(&state.ws) {
         Ok(authority) => authority,
-        Err(AppError::NoWorkspace | AppError::WorkspaceSwitching | AppError::SafeModeActive) => {
-            return Ok(None)
-        }
+        Err(
+            AppError::NoWorkspace
+            | AppError::WorkspaceSwitching
+            | AppError::WorkspaceQuarantined
+            | AppError::SafeModeActive,
+        ) => return Ok(None),
         // No DB work has started: shutdown between the supervisor's pin
         // and this admission is an ordinary stopped cycle, not recovery work.
         Err(AppError::Anyhow(error))
@@ -5925,7 +7006,77 @@ fn run_narrative_freshness_cycle_body(
                 .and_then(|config| config.freshness_hold_project_id.as_deref()),
             &mut lifecycle_control,
         );
-    let (cycle_outcome, successful_cycle) = cycle_result?;
+    let (cycle_outcome, successful_cycle) = match cycle_result {
+        Ok(cycle) => cycle,
+        Err(error) => {
+            // A foreground write that lands between evaluation and
+            // publication is expected concurrency. The shared crate returns
+            // this type only after the Attempt was durably requeued as
+            // retryable, so the authority is intact: release the permit
+            // normally (no retire, no recovery) and let the scheduler resume
+            // the same range at once. No liveness is minted for an
+            // incomplete cycle. Every other failure keeps the recovery path.
+            //
+            // This early return skips `revalidate_narrative_workspace_after_cycle`.
+            // If a workspace switch overlaps, the result names the old
+            // authority's project/run and `hasMore` makes the scheduler run
+            // once more on the new authority 10 ms later. That is harmless
+            // (the requeue is already durable in the old authority and the
+            // extra cycle only reads the new one), but it is asymmetric with
+            // the success path, which returns `None` after a switch.
+            if let Some(requeued) =
+                error.downcast_ref::<narrative_extraction::IncrementalFreshnessCycleRequeued>()
+            {
+                tracing::warn!(
+                    target: "narrative.maintenance",
+                    project_id = requeued.project_id(),
+                    run_id = requeued.run_id(),
+                    "freshness publication raced a foreground write; requeued for the next cycle"
+                );
+                return Ok(Some(
+                    serde_json::json!({
+                        "hasMore": true,
+                        "requeued": true,
+                        "projectId": requeued.project_id(),
+                        "runId": requeued.run_id(),
+                        "throughSequenceInclusive": requeued.through_sequence_inclusive(),
+                    })
+                    .to_string(),
+                ));
+            }
+            // The last Attempt of a batch lost the same race (DR-JF-9). The
+            // shared crate returns this type only after its transaction closed
+            // the Run as `NEX_INCREMENTAL_FRESHNESS_PUBLISH_CONTENDED` and
+            // returned the cursor reservation unacknowledged, so nothing is
+            // dead-lettered and the authority is intact: release the permit
+            // normally (no retire, no recovery). `hasMore` is false because the
+            // contention is ongoing evidence of a busy foreground; the next
+            // cycle (the idle poll, or a save's wake) makes a new Run for the
+            // same range. Same revalidation asymmetry as the requeue above.
+            if let Some(contended) =
+                error.downcast_ref::<narrative_extraction::IncrementalFreshnessCycleContended>()
+            {
+                tracing::warn!(
+                    target: "narrative.maintenance",
+                    project_id = contended.project_id(),
+                    run_id = contended.run_id(),
+                    "freshness publication lost the race on its last attempt; run closed for a new run"
+                );
+                return Ok(Some(
+                    serde_json::json!({
+                        "hasMore": false,
+                        "contended": true,
+                        "runClosed": true,
+                        "projectId": contended.project_id(),
+                        "runId": contended.run_id(),
+                        "throughSequenceInclusive": contended.through_sequence_inclusive(),
+                    })
+                    .to_string(),
+                ));
+            }
+            return Err(error.into());
+        }
+    };
     // A workspace swap may complete while the bounded cycle is
     // evaluating its pinned old authority. Re-resolve the active
     // authority before minting liveness so that a late old cycle can
@@ -5946,21 +7097,54 @@ fn run_narrative_freshness_cycle_body(
     // is fail-soft and will be retried by the next wake.  Marker/schema,
     // malformed evidence, or any other unexpected failure remains visible to
     // the scheduler caller instead of silently leaving a split authority.
-    let liveness_evidence = narrative_extraction::record_live_scheduler_heartbeat(
+    //
+    // DR-MPS-8: a successful cycle can reach heartbeat registration after the
+    // liveness age bound when foreground writes keep the connection busy (a
+    // bulk Scene import followed by extraction). The cycle already committed
+    // and the authority is intact, so that one stale attestation is skipped:
+    // no liveness, no cutover attempt, no recovery. The next scheduler wake
+    // runs a fresh cycle and retries both. The bound itself is unchanged.
+    let liveness_evidence = match narrative_extraction::record_live_scheduler_heartbeat(
         current_workspace.authority.db(),
         &binding.authority_id,
         binding.generation,
         successful_cycle,
-    )?;
-    let cutover_result = current_workspace.authority.db().with_conn(|conn| {
-        narrative_extraction::cut_over_workspace_freshness(conn, &liveness_evidence)
-    });
-    let mut cutover_not_ready = false;
-    if let Err(error) = cutover_result {
-        if !is_expected_c2zc_cutover_not_ready(&error) {
-            return Err(AppError::Anyhow(error));
+    ) {
+        Ok(evidence) => Some(evidence),
+        Err(error)
+            if error
+                .downcast_ref::<narrative_extraction::SchedulerLivenessCycleStale>()
+                .is_some() =>
+        {
+            tracing::warn!(
+                target: "narrative.maintenance",
+                "freshness cycle outlived its liveness bound before heartbeat; liveness and cutover deferred to the next cycle"
+            );
+            None
         }
-        cutover_not_ready = true;
+        Err(error) => return Err(AppError::Anyhow(error)),
+    };
+    let mut cutover_not_ready = false;
+    if let Some(liveness_evidence) = &liveness_evidence {
+        let cutover_result = current_workspace.authority.db().with_conn_mut(|conn| {
+            narrative_extraction::cut_over_workspace_freshness(conn, liveness_evidence)
+        });
+        if let Err(error) = cutover_result {
+            if !is_expected_c2zc_cutover_not_ready(&error) {
+                return Err(AppError::Anyhow(error));
+            }
+            cutover_not_ready = true;
+        }
+    } else {
+        // A deferred cycle did not pass the cutover gate. Only the CI hold
+        // result requires that fact to be explicit; ordinary results stay
+        // silent so a post-cutover workspace does not start a before-cutover
+        // maintenance chain on every busy cycle. A pre-cutover workspace gets
+        // the usual NOT_READY signal from the next cycle.
+        cutover_not_ready = matches!(
+            cycle_outcome,
+            narrative_extraction::IncrementalFreshnessCycleOutcome::Held(_)
+        );
     }
 
     // The quiescence state is an acceptance-only extension of the existing
@@ -6681,16 +7865,36 @@ pub(crate) async fn settle_profile_egress_bounded(
     )
 }
 
-#[napi]
 impl Backend {
-    /// `app_data_dir` は Electron main の `app.getPath("userData")` を明示注入
-    /// (§4.2 / §6.8 — Phase 2 は `GrimodexElectronDev` 名で動かし、Tauri の
-    /// com.miyakey.grimodex には触らない)。
-    #[napi(constructor)]
+    /// Rust だけの入口（試験と評価 harness）。NIR-1 Graph の worker を設定しない。
+    /// JS の constructor は `new_from_main`（CP-2b、cp2b-decisions.md DR-CP2B-P1-3）。
     pub fn new(
         app_data_dir: String,
         semantic_resource_root: Option<String>,
         reranker_resource_root: Option<String>,
+    ) -> Result<Backend> {
+        Self::new_from_main(
+            app_data_dir,
+            semantic_resource_root,
+            reranker_resource_root,
+            None,
+        )
+    }
+}
+
+#[napi]
+impl Backend {
+    /// `app_data_dir` は Electron main の `app.getPath("userData")` を明示注入
+    /// (§4.2 / §6.8 — Phase 2 は `GrimodexElectronDev` 名で動かし、Tauri の
+    /// com.miyakey.grimodex には触らない)。`graph_worker_path` は Main が解決した
+    /// NIR-1 C-query worker の絶対 path（CP-2b）。検証に落ちても Backend は作り、
+    /// Graph だけが worker-unavailable になる。公開 gate が閉じている間は起動しない。
+    #[napi(constructor)]
+    pub fn new_from_main(
+        app_data_dir: String,
+        semantic_resource_root: Option<String>,
+        reranker_resource_root: Option<String>,
+        graph_worker_path: Option<String>,
     ) -> Result<Backend> {
         // 旧 .node E2E / 外部callerとのconstructor互換を維持する。省略時はcwdや
         // build-time manifestへfallbackせず、必ず存在しないappData配下sentinelを使い、
@@ -6707,6 +7911,13 @@ impl Backend {
             reranker_resource_root.as_deref(),
         )
         .map_err(|e| Error::from_reason(format!("{e:#}")))?;
+        // CP-2b（DR-CP2B-P1-2）: 検証は Native の `from_path` の 1 か所。log には閉じた
+        // code だけを出し、path（利用者の home を含みうる）は出さない。
+        if let Some(path) = graph_worker_path {
+            if let Err(error) = state.nir1_graph.configure_worker_path(PathBuf::from(path)) {
+                tracing::warn!(code = %error, "nir1 graph worker path was not configured");
+            }
+        }
         // §7.1 の end-to-end 実証チャネルその 1。onEvent 登録前なので
         // EventQueue にバッファされ、登録時に flush される。schemaVersion は
         // スモークテストが PRAGMA user_version との一致検証に使う。
@@ -6714,9 +7925,10 @@ impl Backend {
             "backend:ready",
             serde_json::json!({ "schemaVersion": grimodex_core::SCHEMA_VERSION }),
         );
-        Ok(Backend {
-            state: Arc::new(state),
-        })
+        let state = Arc::new(state);
+        #[cfg(all(feature = "nir1-graph-eval", not(test)))]
+        nir1_graph_eval::register(&state);
+        Ok(Backend { state })
     }
 
     /// Main-only D2a startup status. A fresh profile remains unrestricted until
@@ -6920,6 +8132,7 @@ impl Backend {
             "licensing": cfg!(feature = "licensing"),
             "legacyKeyringMigration": cfg!(feature = "legacy-keyring-migration"),
             "nir1FinalRequestEval": cfg!(feature = "nir1-final-request-eval"),
+            "nir1GraphEval": cfg!(feature = "nir1-graph-eval"),
         })
         .to_string())
     }
@@ -7017,6 +8230,32 @@ impl Backend {
 
     async fn run_narrative_freshness_cycle_supervised(self) -> Result<Option<String>> {
         let state = Arc::clone(&self.state);
+        // LP-GATE (DR-CQD-GATE-2): the whole cycle, from the recovery
+        // reconciliation to the last write, is one section of the Graph window
+        // gate. While a held Related Scenes query's window is open the cycle
+        // waits (bounded) and is then deferred before any work: no database,
+        // permit or workspace operation is touched, and the scheduler retries
+        // after its backlog delay. The section is held here and by both
+        // blocking closures, so it ends when the last of them is done.
+        let section = {
+            let gate = state.nir1_graph.commit_gate();
+            let stop_state = Arc::clone(&state);
+            let admission = run_blocking(move || {
+                Ok(gate.enter_freshness(|| narrative_freshness_gate_stopped(&stop_state)))
+            })
+            .await?;
+            match admission {
+                FreshnessAdmission::Admitted(section) | FreshnessAdmission::Overridden(section) => {
+                    Arc::new(section)
+                }
+                FreshnessAdmission::Deferred => {
+                    return Ok(Some(narrative_freshness_deferred_result()))
+                }
+                // A switch or a shutdown: the same answer as a cycle that
+                // finds the workspace switching.
+                FreshnessAdmission::Stopped => return Ok(None),
+            }
+        };
         // Freshness can be the only scheduled producer after it transfers a
         // failed execution to a descriptor. Reconcile that exact root before
         // asking the shared core for a new maintenance permit; otherwise a
@@ -7025,8 +8264,12 @@ impl Backend {
         // recovery.
         let recovery_reconciliation = {
             let recovery_state = Arc::clone(&state);
-            run_blocking(move || reconcile_maintenance_recovery_with_open_lock(&recovery_state))
-                .await?
+            let recovery_section = Arc::clone(&section);
+            run_blocking(move || {
+                let _section = recovery_section;
+                reconcile_maintenance_recovery_with_open_lock(&recovery_state)
+            })
+            .await?
         };
         if recovery_reconciliation.is_some() {
             let snapshot = state
@@ -7083,7 +8326,9 @@ impl Backend {
         // Keep the permit in the async supervisor. A cancelled blocking task
         // therefore cannot consume it before JoinError is observed.
         let worker_state = Arc::clone(&state);
+        let worker_section = Arc::clone(&section);
         let worker_join = napi::tokio::task::spawn_blocking(move || {
+            let _section = worker_section;
             catch_unwind(AssertUnwindSafe(|| {
                 #[cfg(test)]
                 worker_state.narrative_maintenance_recovery_gate.observe_workspace_worker_probe();
@@ -7124,12 +8369,17 @@ impl Backend {
                                 .mark_connection_retired()
                                 .map_err(|error| Error::from_reason(error.to_string()))?;
                         }
+                        // Only the fixed `NEX_` code of the returned error is
+                        // kept for the values-only diagnostic (DR-MPS-12).
+                        let error_code =
+                            lifecycle_failure_diagnostics::fixed_code(&error.to_string());
                         let descriptor_id = lifecycle_permit
                             .transfer_to_recovery_diagnosed(|evidence| {
-                                lifecycle_failure_diagnostics::handoff(
+                                lifecycle_failure_diagnostics::handoff_with_code(
                                     Producer::Freshness,
                                     failure_class,
                                     evidence,
+                                    error_code,
                                 )
                             })
                             .map_err(|error| Error::from_reason(error.to_string()))?;
@@ -7233,7 +8483,10 @@ impl Backend {
         let workspace = match active_workspace_snapshot(&self.state.ws) {
             Ok(workspace) => workspace,
             Err(
-                AppError::NoWorkspace | AppError::WorkspaceSwitching | AppError::SafeModeActive,
+                AppError::NoWorkspace
+                | AppError::WorkspaceSwitching
+                | AppError::WorkspaceQuarantined
+                | AppError::SafeModeActive,
             ) => return Ok(None),
             Err(error) => return Err(app_err_to_napi(error)),
         };
@@ -7388,7 +8641,10 @@ impl Backend {
             let snapshot = match active_workspace_snapshot(&state.ws) {
                 Ok(snapshot) => snapshot,
                 Err(
-                    AppError::NoWorkspace | AppError::WorkspaceSwitching | AppError::SafeModeActive,
+                    AppError::NoWorkspace
+                    | AppError::WorkspaceSwitching
+                    | AppError::WorkspaceQuarantined
+                    | AppError::SafeModeActive,
                 ) => {
                     return Ok(serde_json::json!({
                         "status": "workspace-unavailable",
@@ -7410,7 +8666,10 @@ impl Backend {
             let current_snapshot = match active_workspace_snapshot(&state.ws) {
                 Ok(snapshot) => snapshot,
                 Err(
-                    AppError::NoWorkspace | AppError::WorkspaceSwitching | AppError::SafeModeActive,
+                    AppError::NoWorkspace
+                    | AppError::WorkspaceSwitching
+                    | AppError::WorkspaceQuarantined
+                    | AppError::SafeModeActive,
                 ) => {
                     return Ok(serde_json::json!({
                         "status": "workspace-unavailable",
@@ -7432,11 +8691,12 @@ impl Backend {
                 })
                 .to_string());
             }
-            let discovery = narrative_maintenance::discover_all(
+            let discovery = narrative_maintenance::discover_all_with_product(
                 snapshot.authority.db(),
                 binding,
                 wake_reason,
                 ci_config.as_ref(),
+                nir1_graph_product::maintenance_product_publication(),
             )
             .map_err(AppError::Anyhow)?;
             serde_json::to_string(&discovery).map_err(|error| AppError::Anyhow(error.into()))
@@ -7459,7 +8719,10 @@ impl Backend {
             let workspace = match active_workspace_snapshot(&state.ws) {
                 Ok(workspace) => workspace,
                 Err(
-                    AppError::NoWorkspace | AppError::WorkspaceSwitching | AppError::SafeModeActive,
+                    AppError::NoWorkspace
+                    | AppError::WorkspaceSwitching
+                    | AppError::WorkspaceQuarantined
+                    | AppError::SafeModeActive,
                 ) => return Ok("[]".to_string()),
                 Err(error) => return Err(error),
             };
@@ -7495,7 +8758,10 @@ impl Backend {
             let authority = match active_database(&state.ws) {
                 Ok(authority) => authority,
                 Err(
-                    AppError::NoWorkspace | AppError::WorkspaceSwitching | AppError::SafeModeActive,
+                    AppError::NoWorkspace
+                    | AppError::WorkspaceSwitching
+                    | AppError::WorkspaceQuarantined
+                    | AppError::SafeModeActive,
                 ) => {
                     return Ok(serde_json::json!({
                         "status": "workspace-unavailable",
@@ -7871,6 +9137,7 @@ impl Backend {
                         Err(
                             AppError::NoWorkspace
                             | AppError::WorkspaceSwitching
+                            | AppError::WorkspaceQuarantined
                             | AppError::SafeModeActive,
                         ) => {
                             return Ok(serde_json::json!({
@@ -7904,6 +9171,7 @@ impl Backend {
                         Err(
                             AppError::NoWorkspace
                             | AppError::WorkspaceSwitching
+                            | AppError::WorkspaceQuarantined
                             | AppError::SafeModeActive,
                         ) => {
                             return Ok(serde_json::json!({
@@ -8056,6 +9324,7 @@ impl Backend {
                                         Err(
                                             AppError::NoWorkspace
                                             | AppError::WorkspaceSwitching
+                                            | AppError::WorkspaceQuarantined
                                             | AppError::SafeModeActive,
                                         ) => {
                                             return Ok(serde_json::json!({
@@ -8308,6 +9577,9 @@ impl Backend {
                     };
                     let work_completed =
                 |item: &grimodex_db::narrative_extraction::DesiredWork| -> anyhow::Result<()> {
+                    // CP2a-D47: B's publish has committed; let a Suspended Graph
+                    // owner retry. Before the attempt bookkeeping, which can fail.
+                    state_for_control.nir1_graph.note_maintenance_work_completed(item);
                     if let Some(attempt_id) = attempt_id_for_control.as_deref() {
                         let work_key = item.canonical_key();
                         state_for_control
@@ -8493,8 +9765,10 @@ impl Backend {
                     let cycle_result = {
                         // The pinned authority's runtime lets the shared cycle own
                         // the gated NIR-1 Graph Index build. Its gate opens only for
-                        // the validated journey seam; product launches pass no seam.
-                        narrative_extraction::maintenance_runtime::run_system_work_cycle_with_nir1_graph_runtime(
+                        // the validated journey seam or the product publication token
+                        // (`PRODUCT_GRAPH_PUBLISHED`, false until PUB-G); product
+                        // launches pass no seam.
+                        narrative_extraction::maintenance_runtime::run_system_work_cycle_with_nir1_graph_runtime_and_product(
                     authority.db(),
                     &request,
                     |item| {
@@ -8506,6 +9780,7 @@ impl Backend {
                     foreground_owner.as_ref(),
                     Some(&attempt_control),
                     Some(authority.nir_chronicle_index_runtime()),
+                    nir1_graph_product::maintenance_product_publication(),
                 )
                     };
                     let result = match cycle_result {
@@ -8998,7 +10273,10 @@ impl Backend {
             let authority = match active_database(&state.ws) {
                 Ok(authority) => authority,
                 Err(
-                    AppError::NoWorkspace | AppError::WorkspaceSwitching | AppError::SafeModeActive,
+                    AppError::NoWorkspace
+                    | AppError::WorkspaceSwitching
+                    | AppError::WorkspaceQuarantined
+                    | AppError::SafeModeActive,
                 ) => {
                     return Ok(serde_json::json!({
                         "status": "workspace-unavailable",
@@ -9102,7 +10380,10 @@ impl Backend {
             let authority = match active_database(&state.ws) {
                 Ok(authority) => authority,
                 Err(
-                    AppError::NoWorkspace | AppError::WorkspaceSwitching | AppError::SafeModeActive,
+                    AppError::NoWorkspace
+                    | AppError::WorkspaceSwitching
+                    | AppError::WorkspaceQuarantined
+                    | AppError::SafeModeActive,
                 ) => {
                     return Ok(serde_json::json!({
                         "status": "workspace-unavailable",
@@ -9114,7 +10395,10 @@ impl Backend {
             let current_snapshot = match active_workspace_snapshot(&state.ws) {
                 Ok(snapshot) => snapshot,
                 Err(
-                    AppError::NoWorkspace | AppError::WorkspaceSwitching | AppError::SafeModeActive,
+                    AppError::NoWorkspace
+                    | AppError::WorkspaceSwitching
+                    | AppError::WorkspaceQuarantined
+                    | AppError::SafeModeActive,
                 ) => {
                     return Ok(serde_json::json!({
                         "status": "workspace-unavailable",
@@ -9195,7 +10479,10 @@ impl Backend {
             let latest_snapshot = match active_workspace_snapshot(&state.ws) {
                 Ok(snapshot) => snapshot,
                 Err(
-                    AppError::NoWorkspace | AppError::WorkspaceSwitching | AppError::SafeModeActive,
+                    AppError::NoWorkspace
+                    | AppError::WorkspaceSwitching
+                    | AppError::WorkspaceQuarantined
+                    | AppError::SafeModeActive,
                 ) => {
                     return Ok(serde_json::json!({
                         "status": "workspace-unavailable",
@@ -9278,7 +10565,10 @@ impl Backend {
             let authority = match active_database(&state.ws) {
                 Ok(authority) => authority,
                 Err(
-                    AppError::NoWorkspace | AppError::WorkspaceSwitching | AppError::SafeModeActive,
+                    AppError::NoWorkspace
+                    | AppError::WorkspaceSwitching
+                    | AppError::WorkspaceQuarantined
+                    | AppError::SafeModeActive,
                 ) => {
                     return Ok(serde_json::json!({
                         "status": "workspace-unavailable",
@@ -9290,7 +10580,10 @@ impl Backend {
             let current_snapshot = match active_workspace_snapshot(&state.ws) {
                 Ok(snapshot) => snapshot,
                 Err(
-                    AppError::NoWorkspace | AppError::WorkspaceSwitching | AppError::SafeModeActive,
+                    AppError::NoWorkspace
+                    | AppError::WorkspaceSwitching
+                    | AppError::WorkspaceQuarantined
+                    | AppError::SafeModeActive,
                 ) => {
                     return Ok(serde_json::json!({
                         "status": "workspace-unavailable",
@@ -9361,7 +10654,10 @@ impl Backend {
             let latest_snapshot = match active_workspace_snapshot(&state.ws) {
                 Ok(snapshot) => snapshot,
                 Err(
-                    AppError::NoWorkspace | AppError::WorkspaceSwitching | AppError::SafeModeActive,
+                    AppError::NoWorkspace
+                    | AppError::WorkspaceSwitching
+                    | AppError::WorkspaceQuarantined
+                    | AppError::SafeModeActive,
                 ) => {
                     return Ok(serde_json::json!({
                         "status": "workspace-unavailable",
@@ -9648,6 +10944,233 @@ impl Backend {
             with_db_state(&state.ws, |db| editor_stickies::delete(db, payload))
         })
         .await
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_thread_read(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::thread_read)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_thread_write(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::thread_write)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_thread_delete(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::thread_delete)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_message_read(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::message_read)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_message_write(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::message_write)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_message_delete(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::message_delete)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_resource_read(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::resource_read)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_resource_write(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::resource_write)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_observational_memory_read(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::observational_memory_read)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_observational_memory_write(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(
+            env,
+            &self.state,
+            payload,
+            memory::observational_memory_write,
+        )
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_create_index(
+        &self,
+        env: Env,
+        index_name: String,
+        dimension: u32,
+    ) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, move |db| {
+            memory::vector_create_index(db, &index_name, dimension as usize)
+        })
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_upsert(
+        &self,
+        env: Env,
+        index_name: String,
+        vectors: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(
+            env,
+            &self.state,
+            vectors,
+            move |db, vectors: Vec<MemoryVectorInput>| {
+                memory::vector_upsert(db, &index_name, &vectors)
+            },
+        )
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_query(
+        &self,
+        env: Env,
+        index_name: String,
+        query: Vec<f64>,
+        top_k: u32,
+    ) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, move |db| {
+            let query = query
+                .into_iter()
+                .map(|value| value as f32)
+                .collect::<Vec<_>>();
+            memory::vector_query(db, &index_name, &query, top_k as usize)
+        })
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_list_indexes(&self, env: Env) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, memory::vector_list_indexes)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_describe_index(
+        &self,
+        env: Env,
+        index_name: String,
+    ) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, move |db| {
+            memory::vector_describe_index(db, &index_name)
+        })
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_delete_index(
+        &self,
+        env: Env,
+        index_name: String,
+    ) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, move |db| {
+            memory::vector_delete_index(db, &index_name)
+        })
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_update(
+        &self,
+        env: Env,
+        index_name: String,
+        id: String,
+        vector: Option<Vec<f64>>,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, move |db| {
+            let vector: Option<Vec<f32>> =
+                vector.map(|values| values.into_iter().map(|value| value as f32).collect());
+            memory::vector_update(db, &index_name, &id, vector.as_deref(), metadata.as_ref())
+        })
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_delete(
+        &self,
+        env: Env,
+        index_name: String,
+        id: String,
+    ) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, move |db| {
+            memory::vector_delete(db, &index_name, &id)
+        })
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_delete_many(
+        &self,
+        env: Env,
+        index_name: String,
+        request: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, request, move |db, request| {
+            memory::vector_delete_many_request(db, &index_name, request)
+        })
     }
 
     /// DA-2b CW (DR-DA2-50): delete messages of one chat session. Typed
@@ -10084,8 +11607,8 @@ impl Backend {
             Arc::clone(&self.state),
             "payload",
             payload,
-            |db, payload: TreeNodeCreatePayload, context| {
-                domain_writes::tree_node_create_with_authority(db, payload, Some(context))
+            |db, wire: TreeNodeCreateWire, context| {
+                domain_writes::tree_node_create_wire_with_authority(db, wire, Some(context))
             },
         )
         .await
@@ -11441,9 +12964,11 @@ impl Backend {
             let events: Vec<AppendAiAuditEvent> = from_wire("events", events)?;
             let workspace = active_workspace_snapshot(&state.ws)?;
             validate_ai_audit_workspace(&workspace, &expected_workspace_path)?;
+            // 外部送信の経路。`request.dispatched` を含む送信前の batch は WAL を fsync して
+            // commit し、停電や OS の crash でも失われないようにする。
             let result = workspace
                 .db()
-                .append_ai_audit_events_for_scope(project_id.as_deref(), &events)?;
+                .append_external_ai_audit_events_for_scope(project_id.as_deref(), &events)?;
             Ok(serde_json::to_string(&result).map_err(anyhow::Error::from)?)
         })
         .await
@@ -12103,6 +13628,20 @@ impl Backend {
         Ok(result.to_string())
     }
 
+    /// chat IR S1-A (DR-CHATIR-S1-27). The approved Chronicle IR (summary and
+    /// quote) of Scenes before `currentSceneId`, for a query the chat agent
+    /// wrote. Closed: while the Native gate is closed this is an error
+    /// (`CHAT_IR_GATE_CLOSED`) before the payload is parsed, and nothing in the
+    /// product opens it. A call that ends is always the five keys
+    /// `{status, success, items, eventIds, excludedEventIds}` with a status of
+    /// the closed set; only a gate or a request-shape refusal is an error.
+    #[napi]
+    pub async fn chat_agent_ir_select(&self, payload: serde_json::Value) -> Result<String> {
+        chat_ir::select(Arc::clone(&self.state), payload)
+            .await
+            .map_err(|error| Error::from_reason(error.to_string()))
+    }
+
     #[napi]
     pub async fn related_scenes_continue(
         &self,
@@ -12122,8 +13661,9 @@ impl Backend {
 
     /// `nir1-publication` (K3/2). One command carries both the wait for the
     /// Graph and the renderer's settle declaration (CP-3a D5). The Graph is
-    /// handed out only when it is restricted, stopped and published (PUB-G),
-    /// and again here at return.
+    /// handed out only when the product gate is open (PUB-G) and the profile is
+    /// unrestricted or, if restricted, its stop barrier is confirmed; checked
+    /// again here at return (and before a Graph-only click handle is kept).
     #[napi]
     pub async fn related_scenes_graph_continue(
         &self,
@@ -12133,10 +13673,12 @@ impl Backend {
     ) -> Result<String> {
         let guard = publication_guard::PublicationGuard::admit(&self.state, caller_identity)
             .map_err(publication_err_to_napi)?;
-        let value = related_scenes::graph_continue(Arc::clone(&self.state), owner_key, request)
-            .await
-            .map_err(related_scenes_err_to_napi)?;
-        guard.finish(&self.state).map_err(publication_err_to_napi)?;
+        // The return-time recheck runs inside, once, before a Graph-only click
+        // handle is kept (K32R-4); there is none to run here.
+        let value =
+            related_scenes::graph_continue(Arc::clone(&self.state), owner_key, request, guard)
+                .await
+                .map_err(related_scenes_err_to_napi)?;
         Ok(value.to_string())
     }
 
@@ -12158,11 +13700,16 @@ impl Backend {
             .map_err(|_| Error::from_reason("RELATED_SCENES_UNAVAILABLE"))
     }
 
+    /// `periodic` is true only for Main's timer-driven rounds: such a round does
+    /// not wait for a busy database connection, so it cannot make a running
+    /// maintenance Verify hand the connection over (DR-MPS-15). Omitted is false.
     #[napi]
-    pub async fn related_scenes_reconcile(&self) -> Result<String> {
+    pub async fn related_scenes_reconcile(&self, periodic: Option<bool>) -> Result<String> {
         let state = Arc::clone(&self.state);
+        // Omitted means false: the caller waits for the connection as before.
+        let periodic = periodic.unwrap_or(false);
         napi::tokio::task::spawn_blocking(move || {
-            related_scenes::reconcile(&state).map(|value| value.to_string())
+            related_scenes::reconcile(&state, periodic).map(|value| value.to_string())
         })
         .await
         .map_err(join_err_to_napi)?
@@ -12286,6 +13833,77 @@ impl Backend {
             })?;
             let response =
                 narrative_extraction::nir1_entity_relation_revision_read_for_renderer(response)?;
+            let wire = serde_json::to_string(&response).map_err(anyhow::Error::from)?;
+            finish_publication_entry(&state, &guard)?;
+            Ok(wire)
+        })
+        .await
+    }
+
+    /// Filter caller-supplied Codex IDs through current, human-approved typed
+    /// Entity/Relation Revisions in the workspace pinned by Main.
+    #[napi]
+    pub async fn nir1_entity_relation_approved_codex_filter(
+        &self,
+        payload: serde_json::Value,
+        caller_identity: Option<String>,
+    ) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Request {
+            expected_workspace_path: String,
+            project_id: String,
+            codex_entry_ids: Vec<String>,
+        }
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let guard = admit_publication_entry(&state, caller_identity)?;
+            let request: Request = from_wire("payload", payload)?;
+            let workspace = active_workspace_snapshot(&state.ws)?;
+            validate_narrative_extraction_workspace(&workspace, &request.expected_workspace_path)?;
+            let response = workspace.authority.db().with_read_transaction(|conn| {
+                narrative_extraction::read_nir1_entity_relation_approved_codex_filter(
+                    conn,
+                    &request.project_id,
+                    &request.codex_entry_ids,
+                )
+            })?;
+            let wire = serde_json::to_string(&response).map_err(anyhow::Error::from)?;
+            finish_publication_entry(&state, &guard)?;
+            Ok(wire)
+        })
+        .await
+    }
+
+    /// Read the project-scoped typed change review without changing stored state.
+    #[napi]
+    pub async fn nir1_change_review_read(
+        &self,
+        payload: serde_json::Value,
+        caller_identity: Option<String>,
+    ) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Request {
+            expected_workspace_path: String,
+            project_id: String,
+            revision_id: String,
+        }
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let guard = admit_publication_entry(&state, caller_identity)?;
+            let request: Request = from_wire("payload", payload)?;
+            let workspace = active_workspace_snapshot(&state.ws)?;
+            validate_narrative_extraction_workspace(&workspace, &request.expected_workspace_path)?;
+            let response = workspace.authority.db().with_read_transaction(|conn| {
+                narrative_extraction::read_nir1_change_review(
+                    conn,
+                    &request.project_id,
+                    &request.revision_id,
+                )
+            })?;
             let wire = serde_json::to_string(&response).map_err(anyhow::Error::from)?;
             finish_publication_entry(&state, &guard)?;
             Ok(wire)
@@ -12544,6 +14162,70 @@ impl Backend {
         .await
     }
 
+    /// Read the project's Scene Scope default (SDEF/1 R1). The renderer
+    /// supplies identity only; Main's typed IPC and its re-validation are a
+    /// later change (PR-2). Same admission as the other Scope entries.
+    #[napi]
+    pub async fn narrative_scope_project_default_read(
+        &self,
+        payload: serde_json::Value,
+        caller_identity: Option<String>,
+    ) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Request {
+            expected_workspace_path: String,
+            project_id: String,
+        }
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            admit_publication_entry(&state, caller_identity)?;
+            let request: Request = from_wire("payload", payload)?;
+            let workspace = active_workspace_snapshot(&state.ws)?;
+            validate_narrative_extraction_workspace(&workspace, &request.expected_workspace_path)?;
+            let response = workspace.authority.db().with_read_transaction(|conn| {
+                narrative_extraction::read_narrative_scope_project_default(
+                    conn,
+                    &request.project_id,
+                )
+            })?;
+            Ok(serde_json::to_string(&response).map_err(anyhow::Error::from)?)
+        })
+        .await
+    }
+
+    /// Set or clear the project's Scene Scope default (SDEF/1 R3-R5, MD4) with
+    /// Native OCC, idempotency, closed-type and registry-membership checks. It
+    /// writes no binding, registry, authority token or narrative feed.
+    #[napi]
+    pub async fn narrative_scope_project_default_update(
+        &self,
+        payload: serde_json::Value,
+        caller_identity: Option<String>,
+    ) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Request {
+            expected_workspace_path: String,
+            payload: narrative_extraction::NarrativeScopeProjectDefaultUpdatePayload,
+        }
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            admit_publication_entry(&state, caller_identity)?;
+            let request: Request = from_wire("payload", payload)?;
+            let workspace = active_workspace_snapshot(&state.ws)?;
+            validate_narrative_extraction_workspace(&workspace, &request.expected_workspace_path)?;
+            let response = narrative_extraction::update_narrative_scope_project_default(
+                workspace.authority.db(),
+                request.payload,
+            )?;
+            Ok(serde_json::to_string(&response).map_err(anyhow::Error::from)?)
+        })
+        .await
+    }
+
     // ─────────────────────── semantic Phase 3 Batch 4 ───────────────────
     // 全DB commandはrun_semantic_wireがinvoke開始時のDB Arc + 4cache epochを
     // 一貫pinする。各closureは共有runtimeだけを呼び、workspaceを再解決しない。
@@ -12580,6 +14262,26 @@ impl Backend {
             });
         }
         serde_json::to_string(&status).map_err(|error| Error::from_reason(error.to_string()))
+    }
+
+    /// Embed arbitrary bounded text locally for main-process memory adapters.
+    #[napi]
+    pub async fn memory_embed_texts(&self, language: String, texts: Vec<String>) -> Result<String> {
+        if !(1..=64).contains(&texts.len())
+            || texts
+                .iter()
+                .any(|text| text.is_empty() || text.chars().count() > 16_384)
+        {
+            return Err(Error::from_reason("MEMORY_EMBED_INVALID_INPUT"));
+        }
+        let semantic = Arc::clone(&self.state.semantic);
+        run_blocking(move || {
+            let response = semantic
+                .memory_embed_texts(&language, &texts)
+                .map_err(anyhow::Error::from)?;
+            Ok(serde_json::to_string(&response).map_err(anyhow::Error::from)?)
+        })
+        .await
     }
 
     #[napi]
@@ -13253,6 +14955,104 @@ impl Backend {
         .await
     }
 
+    // ───────────────── identity correction rule revisions (ADR 015) ───────
+
+    #[napi]
+    pub async fn identity_correction_rule_create(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        canonical_agent_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            |db, payload: grimodex_db::identity_correction::RuleRevisionPayload, context| {
+                grimodex_db::identity_correction::create_rule_revision(db, payload, context)
+            },
+        )
+        .await
+    }
+
+    #[napi]
+    pub async fn identity_correction_rule_supersede(
+        &self,
+        previous_revision_id: String,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        canonical_agent_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            move |db, payload: grimodex_db::identity_correction::RuleRevisionPayload, context| {
+                grimodex_db::identity_correction::supersede_rule_revision(
+                    db,
+                    &previous_revision_id,
+                    payload,
+                    context,
+                )
+            },
+        )
+        .await
+    }
+
+    #[napi]
+    pub async fn identity_correction_rule_retire(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        canonical_agent_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            |db, payload: grimodex_db::identity_correction::RetireRuleRevisionPayload, context| {
+                grimodex_db::identity_correction::retire_rule_revision(db, payload, context)
+            },
+        )
+        .await
+    }
+
+    #[napi]
+    pub async fn identity_correction_rules_list(&self, project_id: String) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            with_db_state(&state.ws, |db| {
+                let rows = db.with_conn(|conn| {
+                    grimodex_db::identity_correction::list_current_rule_revisions(
+                        conn,
+                        &project_id,
+                    )
+                })?;
+                Ok(serde_json::to_string(&rows)?)
+            })
+        })
+        .await
+    }
+
+    /// Resolves surface-binding rules for the supplied project and scene contexts.
+    #[napi]
+    pub async fn identity_correction_resolve_surfaces(
+        &self,
+        project_id: String,
+        inputs: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let inputs: Vec<grimodex_db::identity_correction_resolve::SurfaceInput> =
+                from_wire("inputs", inputs)?;
+            with_db_state(&state.ws, |db| {
+                let result = db.with_conn(|conn| {
+                    grimodex_db::identity_correction_resolve::resolve_surfaces(
+                        conn,
+                        &project_id,
+                        &inputs,
+                    )
+                })?;
+                Ok(serde_json::to_string(&result)?)
+            })
+        })
+        .await
+    }
+
     // ─────────────────────── foreshadow (Phase 3 バッチ1 — grimodex-db の
     // foreshadow モジュールを Tauri と共用。commands/foreshadow.rs の写像) ──
     //
@@ -13810,6 +15610,23 @@ impl Backend {
     }
 
     #[napi]
+    pub async fn agent_event_write_probe(&self, payload: serde_json::Value) -> Result<String> {
+        use grimodex_db::agent_event_write_probe::{
+            agent_event_write_probe, AgentEventWriteDenial, AgentEventWriteProbeResult,
+        };
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let result = with_db_state(&state.ws, |db| Ok(agent_event_write_probe(db, payload)))
+                .unwrap_or(AgentEventWriteProbeResult::Denied {
+                    reason: AgentEventWriteDenial::InvalidInput,
+                });
+            serde_json::to_string(&result).map_err(|error| AppError::Anyhow(error.into()))
+        })
+        .await
+    }
+
+    #[napi]
     pub async fn agent_event_delete(&self, payload: serde_json::Value) -> Result<String> {
         canonical_agent_write_cmd(
             Arc::clone(&self.state),
@@ -14155,6 +15972,53 @@ impl Backend {
         .await
     }
 
+    /// Read-only: the Native `codex-catalog` Source revision token, pinned to
+    /// the captured extraction workspace authority (DR-CSX-1).
+    #[napi]
+    pub async fn narrative_extraction_resolve_codex_catalog_revision(
+        &self,
+        payload: serde_json::Value,
+        workspace_binding: serde_json::Value,
+    ) -> Result<String> {
+        narrative_extraction_bound_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            workspace_binding,
+            |db, dto| {
+                Ok(serde_json::to_value(
+                    narrative_extraction::narrative_extraction_resolve_codex_catalog_revision(
+                        db, dto,
+                    )?,
+                )?)
+            },
+        )
+        .await
+    }
+
+    /// Read-only: what the author decided on earlier Codex structure extraction
+    /// Runs of one Project and folder, for carrying it over to a new Run.
+    /// confirmedRef=nir1-d2a-codex-carryover-read-proposal/1#caller-profile-egress
+    #[napi]
+    pub async fn narrative_extraction_codex_carryover_source(
+        &self,
+        payload: serde_json::Value,
+        workspace_binding: serde_json::Value,
+    ) -> Result<String> {
+        narrative_extraction_bound_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            workspace_binding,
+            |db, dto| {
+                Ok(serde_json::to_value(
+                    narrative_extraction::narrative_extraction_codex_carryover_source(db, dto)?,
+                )?)
+            },
+        )
+        .await
+    }
+
     #[napi]
     pub async fn narrative_extraction_get_run(&self, payload: serde_json::Value) -> Result<String> {
         let state = Arc::clone(&self.state);
@@ -14184,6 +16048,46 @@ impl Backend {
             with_db_state(&state.ws, |db| {
                 Ok(serde_json::to_string(
                     &narrative_extraction::narrative_extraction_list_resumable_runs(db, dto)?,
+                )?)
+            })
+        })
+        .await
+    }
+
+    /// Read-only: the current revisions of the Chronicle Proposals that cite one
+    /// Scene as evidence, one page (SRA/1 R1-R3). Native checks the project
+    /// binding and caps the page size.
+    #[napi]
+    pub async fn narrative_extraction_list_scene_proposals(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let dto: narrative_extraction::ListSceneProposalsPayload =
+                from_wire("payload", payload)?;
+            with_db_state(&state.ws, |db| {
+                Ok(serde_json::to_string(
+                    &narrative_extraction::narrative_extraction_list_scene_proposals(db, dto)?,
+                )?)
+            })
+        })
+        .await
+    }
+
+    /// Read-only: list applied proposals eligible for reapproval in one project, one page.
+    #[napi]
+    pub async fn narrative_extraction_list_redecidable_proposals(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let dto: narrative_extraction::ListRedecidableProposalsPayload =
+                from_wire("payload", payload).map_err(|error| anyhow::anyhow!("NEX_REDECIDABLE_PROPOSALS_INPUT_INVALID: {error}"))?;
+            with_db_state(&state.ws, |db| {
+                Ok(serde_json::to_string(
+                    &narrative_extraction::narrative_extraction_list_redecidable_proposals(db, dto)?,
                 )?)
             })
         })
@@ -14362,6 +16266,34 @@ impl Backend {
     }
 
     #[napi]
+    pub async fn identity_correction_extraction_apply(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        foreground_commit_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            narrative_extraction::identity_correction_extraction_apply_with_control,
+        )
+        .await
+    }
+
+    #[napi]
+    pub async fn identity_correction_rule_reapply(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        foreground_commit_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            narrative_extraction::identity_correction_rule_reapply_with_control,
+        )
+        .await
+    }
+
+    #[napi]
     pub async fn narrative_extraction_append_decision(
         &self,
         payload: serde_json::Value,
@@ -14388,6 +16320,58 @@ impl Backend {
             payload,
             narrative_extraction::narrative_extraction_append_human_decision,
         )
+        .await
+    }
+
+    /// Chronicle "bulk approve" (BAO/1). Registered as a workspace operation
+    /// like the single approval. Native judges every target again; the renderer
+    /// supplies only the targets it showed. Between proposals the loop asks
+    /// whether shutdown or a workspace transition was requested and, if so,
+    /// stops and returns what was done so far.
+    #[napi]
+    pub async fn narrative_extraction_chronicle_bulk_approve(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let stop_state = Arc::clone(&self.state);
+        agent_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            move |db, dto: grimodex_db::narrative_extraction::ChronicleBulkApprovePayload| {
+                narrative_extraction::narrative_extraction_chronicle_bulk_approve(
+                    db,
+                    dto,
+                    &mut || chronicle_bulk_approve_stop_requested(&stop_state),
+                )
+            },
+        )
+        .await
+    }
+
+    /// Reapprove restored Chronicle events as the human reviewer, checking each target before writing.
+    #[napi]
+    pub async fn narrative_extraction_reapprove_applied_proposals(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let _workspace_operation = state
+                .begin_workspace_operation()
+                .map_err(AppError::Anyhow)?;
+            let dto = serde_json::from_value(payload)
+                .map_err(|e| AppError::Anyhow(anyhow::anyhow!("NEX_REAPPROVE_INVALID: {e}")))?;
+            with_db_state(&state.ws, |db| {
+                let result =
+                    narrative_extraction::narrative_extraction_reapprove_applied_proposals(
+                        db,
+                        dto,
+                        &mut || chronicle_bulk_approve_stop_requested(&state),
+                    )?;
+                Ok(serde_json::to_string(&result)?)
+            })
+        })
         .await
     }
 
@@ -14772,7 +16756,7 @@ impl Backend {
                         ))
                     })?
                     .id;
-                let plan = db.with_conn(|conn| {
+                let plan = db.with_conn_mut(|conn| {
                     narrative_extraction::seal_repair_plan(
                         conn,
                         &dto.project_id,
@@ -14901,6 +16885,73 @@ impl Backend {
                     narrative_extraction::build_maintenance_inbox(conn, &dto.project_id, &now)
                 })?;
                 Ok(serde_json::to_string(&entries)?)
+            })
+        })
+        .await
+    }
+
+    /// Read-only aggregate maintenance health counts for one project as of now.
+    #[napi]
+    pub async fn narrative_maintenance_health_summary(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let dto: NarrativeMaintenanceHealthSummaryPayload = from_wire("payload", payload)?;
+            with_db_state(&state.ws, |db| {
+                let now = grimodex_core::now_rfc3339_millis();
+                let summary = db.with_conn(|conn| {
+                    narrative_extraction::maintenance_health_summary(conn, &dto.project_id, &now)
+                })?;
+                Ok(serde_json::to_string(&summary)?)
+            })
+        })
+        .await
+    }
+
+    /// Read-only count of stale proposals for one project as of now.
+    #[napi]
+    pub async fn narrative_maintenance_stale_proposal_count(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let dto: NarrativeMaintenanceInboxListPayload = from_wire("payload", payload)?;
+            with_db_state(&state.ws, |db| {
+                let now = grimodex_core::now_rfc3339_millis();
+                let count = db.with_conn(|conn| {
+                    narrative_extraction::count_stale_proposals(conn, &dto.project_id, &now)
+                })?;
+                Ok(serde_json::to_string(&serde_json::json!({ "count": count }))?)
+            })
+        })
+        .await
+    }
+
+    /// Read-only scene counts for stale proposals in one project.
+    #[napi]
+    pub async fn narrative_maintenance_stale_proposal_scenes(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let dto: NarrativeMaintenanceStaleProposalScenesPayload =
+                from_wire("payload", payload)?;
+            with_db_state(&state.ws, |db| {
+                let now = grimodex_core::now_rfc3339_millis();
+                let page = db.with_conn(|conn| {
+                    narrative_extraction::stale_proposal_scenes(
+                        conn,
+                        &dto.project_id,
+                        &now,
+                        dto.cursor.as_deref(),
+                        dto.limit,
+                    )
+                })?;
+                Ok(serde_json::to_string(&page)?)
             })
         })
         .await
@@ -15217,6 +17268,129 @@ impl Backend {
         .await
     }
 
+    // ─────── NIR-1 local generation（DD-1a。K5/3 の「IPC の command」の 6 つ。
+    // PUB-L まで Native gate〔`PrePublicationEntry::LocalGeneration`〕で閉じる。
+    // caller identity は Main が注入する。応答は invoke への応答だけで、event で
+    // 配らない。IPC の登録〔`NAPI_COMMANDS`〕と Main の gate は DD-1b）───────
+
+    /// 生成の開始。`intent` は Main が検証した typed な intent（purpose、
+    /// conversationId、sceneId）、`main_verdict` は Main の key の判定
+    /// （endpointId、keyVerdict）。応答は `{status:"started",handle}` か
+    /// `{status:"unavailable",reason}`（typed）だけ。
+    #[napi]
+    pub async fn nir1_local_generation_start(
+        &self,
+        intent: serde_json::Value,
+        main_verdict: serde_json::Value,
+        caller_identity: String,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            Ok(nir1_local_entry::wire_generation_start(
+                &state,
+                intent,
+                main_verdict,
+                &caller_identity,
+            ))
+        })
+        .await
+    }
+
+    /// 出力の取得。起動した caller（sender と epoch を含む）にだけ、上限の内の
+    /// text と thinking の差分と状態を返す。
+    #[napi]
+    pub async fn nir1_local_generation_continue(
+        &self,
+        request: serde_json::Value,
+        caller_identity: String,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            Ok(nir1_local_entry::wire_generation_continue(
+                &state,
+                request,
+                &caller_identity,
+            ))
+        })
+        .await
+    }
+
+    /// 取消。owner の `cancel()` と既存の capture の writer を 1 command で行う。
+    #[napi]
+    pub async fn nir1_local_generation_cancel(
+        &self,
+        request: serde_json::Value,
+        caller_identity: String,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            Ok(nir1_local_entry::wire_generation_cancel(
+                &state,
+                request,
+                &caller_identity,
+            ))
+        })
+        .await
+    }
+
+    /// この route の会話の作成。ID と表示名（purpose と作成時刻）だけを返す。
+    #[napi]
+    pub async fn nir1_local_conversation_create(
+        &self,
+        request: serde_json::Value,
+        caller_identity: String,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            Ok(nir1_local_entry::wire_conversation_create(
+                &state,
+                request,
+                &caller_identity,
+            ))
+        })
+        .await
+    }
+
+    /// この route の会話の一覧（ID と表示名だけ）。
+    #[napi]
+    pub async fn nir1_local_conversation_list(&self, caller_identity: String) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            Ok(nir1_local_entry::wire_conversation_list(
+                &state,
+                &caller_identity,
+            ))
+        })
+        .await
+    }
+
+    /// この route の会話の読取（行の段の行だけ。上限の内）。
+    #[napi]
+    pub async fn nir1_local_conversation_read(
+        &self,
+        request: serde_json::Value,
+        caller_identity: String,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            Ok(nir1_local_entry::wire_conversation_read(
+                &state,
+                request,
+                &caller_identity,
+            ))
+        })
+        .await
+    }
+
+    /// Main 専用（`NAPI_COMMANDS` に載せない）。sender の destroyed／window の
+    /// close で、その sender が始めた生成の owner に `cancel()` を呼ぶ（取り下げ
+    /// でない停止なので capture は変えない）。届いた handle の数を返す。
+    #[napi]
+    pub fn main_nir1_local_generation_cancel_sender(&self, sender_id: u32) -> u32 {
+        let reached = nir1_local_entry::cancel_sender(&self.state, u64::from(sender_id));
+        u32::try_from(reached).unwrap_or(u32::MAX)
+    }
+
     /// AI 設定を読む (Tauri の get_ai_settings と同一 — ai-settings.json、キー非含有)。
     /// 返り値: `AiSettings` の JSON 文字列 (camelCase)。
     #[napi]
@@ -15440,11 +17614,14 @@ impl Backend {
     /// 未登録 ID は将来の同 ID 登録だけに効く bounded tombstone となり false を返す。
     #[napi]
     pub async fn abort_chat_stream(&self, stream_id: String) -> Result<bool> {
-        self.state
-            .chat_streams
-            .abort(&stream_id)
-            .await
-            .map_err(native_ai_error_to_napi)
+        // One execution ID can own either a chat stream or a non-stream agent send.
+        let (agent_aborted, chat_aborted) = tokio::join!(
+            self.state.agent_sends.abort(&stream_id),
+            self.state.chat_streams.abort(&stream_id),
+        );
+        let agent_aborted = agent_aborted.map_err(native_ai_error_to_napi)?;
+        let chat_aborted = chat_aborted.map_err(native_ai_error_to_napi)?;
+        Ok(agent_aborted || chat_aborted)
     }
 
     /// インライン AI のストリーミング送信。`inline-ai:stream-*` へ emit し、
@@ -15581,68 +17758,94 @@ impl Backend {
         api_key: String,
     ) -> Result<String> {
         let req: AgentRequest = from_wire("args", args).map_err(app_err_to_napi)?;
-        let dispatch = begin_profile_egress_dispatch(&self.state, req.caller_identity.as_ref())?;
-        let audit_context = req.audit_context.clone();
-        let audit_workspace =
-            pin_native_ai_audit_workspace(&self.state, &audit_context).map_err(app_err_to_napi)?;
-        let settings: grimodex_ai::AiSettings =
-            from_wire("settings", settings).map_err(app_err_to_napi)?;
-        let settings_for_call = grimodex_ai::apply_provider_override(
-            settings,
-            req.model.as_deref(),
-            req.provider,
-            req.endpoint_id.as_deref(),
-        );
-        grimodex_ai::validate_expected_ollama_endpoint(
-            &settings_for_call.provider,
-            &settings_for_call.ollama_endpoint,
-            req.expected_ollama_endpoint.as_deref(),
-        )
-        .map_err(native_ai_error_to_napi)?;
-        let variant = req.api_variant.as_deref();
-        let extra_body = grimodex_ai::build_ai_novelist_extra_body(&settings_for_call, variant);
-        let retry_429 = grimodex_ai::should_retry_429(&settings_for_call);
-        let resolved_variant =
-            grimodex_ai::resolve_api_variant(variant, &settings_for_call, &settings_for_call.model);
-        let mut params = grimodex_ai::build_chat_params(
-            &settings_for_call,
-            &api_key,
-            extra_body,
-            retry_429,
-            grimodex_ai::AiNovelistMode::Chat,
-            resolved_variant,
-            req.thinking,
-            req.effort,
-            req.reasoning_enabled,
-            req.reasoning_effort,
-            req.system_cache_segments,
-            req.system_volatile_tail,
-            req.web_search,
-        );
-        params.request_max_output_tokens = req.request_max_output_tokens;
-        if let Some(resolved_tool_protocol) = req.resolved_tool_protocol {
-            params.resolved_tool_protocol = resolved_tool_protocol;
-        }
-        attach_native_ai_http_observer(
-            &mut params,
-            &settings_for_call,
-            &audit_workspace,
-            audit_context,
-        );
-        dispatch
-            .ensure_open()
-            .map_err(|error| Error::from_reason(format!("{error:#}")))?;
-        let result = dispatch
-            .until_cancelled(grimodex_ai::send_chat_with_tools(
-                &params,
-                &req.messages,
-                &req.tools,
-            ))
-            .await
-            .map_err(|error| Error::from_reason(format!("{error:#}")))?
+        let execution_id = req.audit_context.execution_id.clone();
+        let cancellation = self
+            .state
+            .agent_sends
+            .register(&execution_id)
             .map_err(native_ai_error_to_napi)?;
-        serde_json::to_string(&result)
-            .map_err(|e| Error::from_reason(format!("failed to serialize ChatResponse: {e}")))
+        let outcome: Result<String> = async {
+            let dispatch =
+                begin_profile_egress_dispatch(&self.state, req.caller_identity.as_ref())?;
+            let audit_context = req.audit_context.clone();
+            let audit_workspace = pin_native_ai_audit_workspace(&self.state, &audit_context)
+                .map_err(app_err_to_napi)?;
+            let settings: grimodex_ai::AiSettings =
+                from_wire("settings", settings).map_err(app_err_to_napi)?;
+            let settings_for_call = grimodex_ai::apply_provider_override(
+                settings,
+                req.model.as_deref(),
+                req.provider,
+                req.endpoint_id.as_deref(),
+            );
+            grimodex_ai::validate_expected_ollama_endpoint(
+                &settings_for_call.provider,
+                &settings_for_call.ollama_endpoint,
+                req.expected_ollama_endpoint.as_deref(),
+            )
+            .map_err(native_ai_error_to_napi)?;
+            let variant = req.api_variant.as_deref();
+            let extra_body = grimodex_ai::build_ai_novelist_extra_body(&settings_for_call, variant);
+            let retry_429 = grimodex_ai::should_retry_429(&settings_for_call);
+            let resolved_variant = grimodex_ai::resolve_api_variant(
+                variant,
+                &settings_for_call,
+                &settings_for_call.model,
+            );
+            let mut params = grimodex_ai::build_chat_params(
+                &settings_for_call,
+                &api_key,
+                extra_body,
+                retry_429,
+                grimodex_ai::AiNovelistMode::Chat,
+                resolved_variant,
+                req.thinking,
+                req.effort,
+                req.reasoning_enabled,
+                req.reasoning_effort,
+                req.system_cache_segments,
+                req.system_volatile_tail,
+                req.web_search,
+            );
+            params.request_max_output_tokens = req.request_max_output_tokens;
+            if let Some(resolved_tool_protocol) = req.resolved_tool_protocol {
+                params.resolved_tool_protocol = resolved_tool_protocol;
+            }
+            attach_native_ai_http_observer(
+                &mut params,
+                &settings_for_call,
+                &audit_workspace,
+                audit_context,
+            );
+            dispatch
+                .ensure_open()
+                .map_err(|error| Error::from_reason(format!("{error:#}")))?;
+            let result = tokio::select! {
+                biased;
+                () = cancellation.wait_abort_requested() => {
+                    // 停止の障壁が同時に働いていれば、利用者の停止に隠さず拒否を返す。
+                    dispatch
+                        .ensure_open()
+                        .map_err(|error| Error::from_reason(format!("{error:#}")))?;
+                    return Err(Error::from_reason("AI_REQUEST_STOPPED_BY_USER".to_string()));
+                }
+                result = dispatch.until_cancelled(grimodex_ai::send_chat_with_tools(
+                    &params,
+                    &req.messages,
+                    &req.tools,
+                )) => {
+                    result.map_err(|error| Error::from_reason(format!("{error:#}")))?
+                        .map_err(native_ai_error_to_napi)?
+                }
+            };
+            serde_json::to_string(&result)
+                .map_err(|e| Error::from_reason(format!("failed to serialize ChatResponse: {e}")))
+        }
+        .await;
+        self.state
+            .agent_sends
+            .complete(&execution_id, &cancellation);
+        outcome
     }
 
     /// provider のモデル一覧を取得する。`settings` はmainが1回読んだsnapshot、
@@ -17846,6 +20049,156 @@ mod narrative_maintenance_admission_unwind_tests {
         let refusal = backend.timelapse_append_batch("diagnostic-project".into(), "diagnostic-session".into(), event())
             .await.expect_err("shutdown refusal");
         assert!(!refusal.to_string().contains("WORKSPACE_SWITCHING"));
+        drop(backend);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// DR-MPS-14: the Freshness tick pumps the descriptor directly
+    /// (`reconcile_maintenance_recovery_with_open_lock`) without the main
+    /// replay gate, so a second Freshness-originated recovery is not held by
+    /// the first, still-unACKed receipt.
+    #[tokio::test]
+    async fn freshness_pump_recovers_twice_without_an_intervening_ack() {
+        let (backend, root) = backend_with_active_workspace("freshness-recovery-twice");
+        let is_ready = || {
+            matches!(
+                backend
+                    .state
+                    .workspace_lifecycle
+                    .lifecycle_snapshot()
+                    .expect("snapshot")
+                    .state,
+                LifecycleState::Ready(_)
+            )
+        };
+        let first = retain_maintenance_descriptor(&backend);
+        let first_result = reconcile_maintenance_recovery_with_open_lock(&backend.state)
+            .expect("first Freshness pump")
+            .expect("first descriptor reconciled");
+        assert_eq!(first_result.descriptor_id, first);
+        assert_eq!(first_result.reason, "maintenance-recovery-complete");
+        assert!(is_ready(), "the first recovery returns to Ready");
+
+        let second = retain_maintenance_descriptor(&backend);
+        assert!(second > first, "descriptor ids only grow");
+        let second_result = reconcile_maintenance_recovery_with_open_lock(&backend.state)
+            .expect("second Freshness pump")
+            .expect("second descriptor reconciled without an ACK");
+        assert_eq!(second_result.descriptor_id, second);
+        assert_eq!(second_result.reason, "maintenance-recovery-complete");
+        assert!(is_ready(), "the second recovery returns to Ready");
+        assert!(backend
+            .state
+            .workspace_lifecycle
+            .recovery_descriptor_ids()
+            .expect("descriptors after the second recovery")
+            .is_empty());
+        assert_eq!(
+            backend
+                .state
+                .narrative_maintenance_recovery_receipts
+                .lock()
+                .expect("receipts")
+                .len(),
+            2,
+            "both proofs wait for main's ACK"
+        );
+        drop(backend);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// DR-MPS-14: two maintenance-descriptor recoveries in one process both
+    /// return to Ready through main's N-API pump. That entry replays an
+    /// unACKed receipt before it looks at a new descriptor, so through main
+    /// the second recovery is only reachable after the first ACK.
+    #[tokio::test]
+    async fn two_consecutive_maintenance_recoveries_return_to_ready() {
+        let (backend, root) = backend_with_active_workspace("recovery-twice");
+        let reconcile = || async {
+            serde_json::from_str::<serde_json::Value>(
+                &backend
+                    .reconcile_narrative_maintenance_recovery(None)
+                    .await
+                    .expect("pump reconciles"),
+            )
+            .expect("pump JSON")
+        };
+        let is_ready = || {
+            matches!(
+                backend
+                    .state
+                    .workspace_lifecycle
+                    .lifecycle_snapshot()
+                    .expect("snapshot")
+                    .state,
+                LifecycleState::Ready(_)
+            )
+        };
+
+        let first = retain_maintenance_descriptor(&backend);
+        let first_result = reconcile().await;
+        assert_eq!(first_result["reason"], "maintenance-recovery-complete");
+        assert_eq!(first_result["descriptorId"], first.get());
+        assert!(is_ready(), "the first recovery returns to Ready");
+        assert!(backend
+            .state
+            .workspace_lifecycle
+            .recovery_descriptor_ids()
+            .expect("descriptors after the first recovery")
+            .is_empty());
+
+        // The second failure happens while the first receipt is still unACKed
+        // (receipt capacity is 256, so the slot is not the constraint).
+        let second = retain_maintenance_descriptor(&backend);
+        assert!(second > first, "descriptor ids only grow");
+        let replay = reconcile().await;
+        assert_eq!(
+            replay["descriptorId"],
+            first.get(),
+            "an unACKed receipt is replayed before a new descriptor is taken"
+        );
+        assert_eq!(
+            backend
+                .state
+                .workspace_lifecycle
+                .recovery_descriptor_ids()
+                .expect("second descriptor still pending")
+                .len(),
+            1
+        );
+        backend
+            .ack_narrative_maintenance_recovery(first.to_string())
+            .expect("ACK the first proof");
+
+        let second_result = reconcile().await;
+        assert_eq!(second_result["reason"], "maintenance-recovery-complete");
+        assert_eq!(second_result["descriptorId"], second.get());
+        assert!(is_ready(), "the second recovery returns to Ready");
+        assert!(backend
+            .state
+            .workspace_lifecycle
+            .recovery_descriptor_ids()
+            .expect("descriptors after the second recovery")
+            .is_empty());
+        assert_eq!(
+            backend
+                .state
+                .narrative_maintenance_recovery_receipts
+                .lock()
+                .expect("receipts")
+                .len(),
+            1,
+            "only the second proof is left to ACK"
+        );
+        backend
+            .ack_narrative_maintenance_recovery(second.to_string())
+            .expect("ACK the second proof");
+        assert!(backend
+            .state
+            .narrative_maintenance_recovery_receipts
+            .lock()
+            .expect("receipts")
+            .is_empty());
         drop(backend);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -20252,6 +22605,63 @@ mod narrative_maintenance_foreground_release_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// DR-PUBG-5-19: the receipt for a project the live workspace does not have
+    /// is refused, and the message that reaches JavaScript starts with the exact
+    /// code main treats as terminal (`hasExactFailureCode`). Neither a wake nor a
+    /// delivery-failure record (the outbox) is written for it.
+    #[tokio::test]
+    async fn delivery_failure_receipt_for_a_missing_project_is_refused_with_the_exact_code() {
+        let (backend, root) = backend_with_workspace("delivery-failure-project-missing");
+        let binding: Value = serde_json::from_str(
+            &backend
+                .get_narrative_maintenance_workspace_binding()
+                .expect("read workspace binding")
+                .expect("active workspace binding"),
+        )
+        .expect("binding JSON");
+        for scope in ["wake", "work"] {
+            let mut payload = serde_json::json!({
+                "schemaVersion": 1,
+                "scope": scope,
+                "projectId": "project-the-workspace-does-not-have",
+                "workspaceBinding": binding.clone(),
+                "retryCount": 4,
+                "error": "FOREIGN KEY constraint failed",
+            });
+            if scope == "work" {
+                payload["runKind"] = serde_json::json!("dependency-verify");
+                payload["workKey"] = serde_json::json!("dependency-verify:epoch-1");
+                payload["semanticEpochId"] = serde_json::json!("epoch-1");
+            }
+            let error = backend
+                .record_narrative_maintenance_delivery_failure(payload)
+                .await
+                .expect_err("a receipt for a missing project is refused");
+            let message = error.to_string();
+            assert!(
+                message.contains("NEX_MAINTENANCE_DELIVERY_FAILURE_PROJECT_MISSING: project '"),
+                "{scope}: {message}"
+            );
+            assert!(
+                error
+                    .reason
+                    .starts_with("NEX_MAINTENANCE_DELIVERY_FAILURE_PROJECT_MISSING:"),
+                "{scope}: the JavaScript message must start with the code: {}",
+                error.reason
+            );
+        }
+        let listed: Vec<Value> = serde_json::from_str(
+            &backend
+                .list_narrative_maintenance_wake_outbox()
+                .await
+                .expect("list wakes"),
+        )
+        .expect("wake list JSON");
+        assert!(listed.is_empty(), "a refused receipt writes no wake");
+        drop(backend);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     async fn start_foreground_run(backend: &Backend) -> (String, PinnedWorkspaceDb) {
         configure_foreground_seam(backend);
         let authority = active_database(&backend.state.ws).expect("active authority");
@@ -21266,6 +23676,423 @@ mod narrative_maintenance_foreground_release_tests {
             replacement_spec.get("systemWork").is_none(),
             "restart replacement must be unmarked"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// DR-MP: an automatic adapter that has durably committed its terminal Run
+/// no longer owns that Run. A later ordinary failure or Main cancellation in
+/// the same cycle must keep its own result (or requeue) instead of retiring
+/// the clean workspace connection and publishing RecoveryRequired.
+#[cfg(test)]
+mod narrative_maintenance_post_commit_tests {
+    use super::*;
+    use grimodex_db::narrative_extraction::maintenance_runtime::post_commit_race_for_test;
+    use grimodex_db::state::{PinnedWorkspaceDb, WorkspaceAuthority};
+    use serde_json::Value;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn backend_with_project(label: &str) -> (Backend, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "grimodex-node-post-commit-{label}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let workspace_path = root.join("workspace");
+        let metadata_dir = workspace_path.join(".grimodex");
+        std::fs::create_dir_all(&metadata_dir).expect("workspace metadata directory");
+        std::fs::write(
+            metadata_dir.join("workspace.json"),
+            serde_json::json!({
+                "id": format!("workspace-{label}"),
+                "created_at": "2026-01-01T00:00:00.000Z"
+            })
+            .to_string(),
+        )
+        .expect("workspace metadata");
+        let database = Database::new(&workspace_path.join("grimodex.db")).expect("database");
+        database.migrate().expect("database migration");
+        database
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO projects (id, title) VALUES ('project-1', 'Project')",
+                    [],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .expect("seed project");
+        let authority = WorkspaceAuthority::from_database_for_test(database, workspace_path)
+            .expect("workspace authority");
+        let state = AppState::new(
+            &root.to_string_lossy(),
+            &root.join("resources").to_string_lossy(),
+        )
+        .expect("app state");
+        state
+            .narrative_maintenance_recovery_gate
+            .mark_workspace_swapped();
+        install_test_workspace(&state, authority);
+        (
+            Backend {
+                state: Arc::new(state),
+            },
+            root,
+        )
+    }
+
+    /// Backfill the project once (creating its first Semantic Epoch) so the
+    /// next automatic cycle dispatches a real Verify.
+    fn seed_completed_backfill(authority: &PinnedWorkspaceDb) -> String {
+        grimodex_db::narrative_extraction::bootstrap_legacy_dependency_backfill_for_project(
+            authority,
+            "project-1",
+        )
+        .expect("seed completed Backfill boundary");
+        authority
+            .db()
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT id FROM narrative_semantic_epochs WHERE project_id = 'project-1'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("current Semantic Epoch")
+    }
+
+    async fn begin_attempt(
+        backend: &Backend,
+        authority: &PinnedWorkspaceDb,
+        attempt_id: &str,
+    ) -> MaintenanceWorkspaceBinding {
+        let binding = narrative_maintenance_binding_for_authority(&backend.state, authority);
+        backend
+            .begin_narrative_maintenance_attempt(
+                attempt_id.to_owned(),
+                serde_json::to_value(&binding).expect("binding JSON"),
+            )
+            .await
+            .expect("begin Native attempt");
+        binding
+    }
+
+    fn cycle_payload(
+        attempt_id: &str,
+        binding: &MaintenanceWorkspaceBinding,
+        work: Value,
+    ) -> Value {
+        serde_json::json!({
+            "attemptId": attempt_id,
+            "work": [work],
+            "wakeProjectIds": [],
+            "workspaceBinding": binding,
+        })
+    }
+
+    fn verify_work(epoch: &str) -> Value {
+        serde_json::json!({
+            "projectId": "project-1",
+            "runKind": "dependency-verify",
+            "workKey": format!("dependency-verify:{epoch}"),
+            "semanticEpochId": epoch,
+            "reasons": ["workspace-opened"],
+        })
+    }
+
+    fn run_statuses(authority: &PinnedWorkspaceDb, run_kind: &str) -> Vec<String> {
+        authority
+            .db()
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT status FROM narrative_extraction_runs
+                      WHERE project_id = 'project-1' AND run_kind = ?1
+                      ORDER BY created_at ASC, id ASC",
+                )?;
+                let rows = statement
+                    .query_map([run_kind], |row| row.get::<_, String>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .expect("read Run statuses")
+    }
+
+    /// The workspace stays Ready on the same reusable authority and accepts
+    /// an ordinary DB command; no recovery descriptor was published.
+    fn assert_workspace_stays_ready(backend: &Backend, identity: u64) {
+        assert!(
+            backend
+                .state
+                .workspace_lifecycle
+                .recovery_descriptor_ids()
+                .expect("descriptor roots")
+                .is_empty(),
+            "a committed Run must not be transferred to recovery"
+        );
+        let snapshot = backend
+            .state
+            .workspace_lifecycle
+            .lifecycle_snapshot()
+            .expect("lifecycle snapshot");
+        assert!(
+            matches!(snapshot.state, LifecycleState::Ready(_)),
+            "lifecycle must stay Ready: {:?}",
+            snapshot.state
+        );
+        let authority = active_database(&backend.state.ws).expect("same Ready authority");
+        assert_eq!(authority.identity(), identity);
+        assert!(authority.db().connection_reusable());
+        let projects: i64 = authority
+            .db()
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM projects", [], |row| row.get(0))
+                    .map_err(Into::into)
+            })
+            .expect("ordinary DB command after the cycle");
+        assert!(projects >= 1);
+    }
+
+    #[tokio::test]
+    async fn verify_commit_then_ordinary_error_keeps_the_error_without_recovery() {
+        let (backend, root) = backend_with_project("verify-ordinary-error");
+        let authority = active_database(&backend.state.ws).expect("active authority");
+        let identity = authority.identity();
+        let epoch = seed_completed_backfill(&authority);
+        let attempt_id = "attempt-verify-ordinary-error";
+        let binding = begin_attempt(&backend, &authority, attempt_id).await;
+        let _race = post_commit_race_for_test::arm(authority.db(), |_| {
+            Err(anyhow::anyhow!(
+                "NEX_MAINTENANCE_TRANSIENT: injected after the Verify commit"
+            ))
+        });
+        let result = backend
+            .run_narrative_maintenance_cycle(cycle_payload(
+                attempt_id,
+                &binding,
+                verify_work(&epoch),
+            ))
+            .await;
+        assert_eq!(run_statuses(&authority, "dependency-verify"), ["completed"]);
+        let error = result.expect_err(
+            "an ordinary failure after the commit returns its own error to Main's retry policy",
+        );
+        assert!(
+            error.to_string().contains("NEX_MAINTENANCE_TRANSIENT"),
+            "Main must receive the original error: {error}"
+        );
+        drop(authority);
+        assert_workspace_stays_ready(&backend, identity);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn verify_commit_then_main_cancellation_releases_without_recovery() {
+        // Main's quiesce (workspace switch, app close) cancels the active
+        // attempt. When that lands just after the Verify commit, the cycle
+        // stops at its next boundary.
+        let (backend, root) = backend_with_project("verify-cancelled");
+        let authority = active_database(&backend.state.ws).expect("active authority");
+        let identity = authority.identity();
+        let epoch = seed_completed_backfill(&authority);
+        let attempt_id = "attempt-verify-cancelled";
+        let binding = begin_attempt(&backend, &authority, attempt_id).await;
+        let state = Arc::clone(&backend.state);
+        let _race = post_commit_race_for_test::arm(authority.db(), move |_| {
+            state
+                .narrative_maintenance_attempts
+                .request_cancel("attempt-verify-cancelled", "workspace-generation-changed")?;
+            Ok(())
+        });
+        let result = backend
+            .run_narrative_maintenance_cycle(cycle_payload(
+                attempt_id,
+                &binding,
+                verify_work(&epoch),
+            ))
+            .await;
+        assert_eq!(run_statuses(&authority, "dependency-verify"), ["completed"]);
+        let error = result.expect_err("the cancelled cycle returns its stop to Main");
+        let message = error.to_string();
+        assert!(
+            message.contains("NEX_MAINTENANCE_ATTEMPT_CANCELLED")
+                || message.contains("NEX_VALIDATION_TERMINATED:cancelled"),
+            "the stop stays a typed cancellation: {message}"
+        );
+        let receipt: Value = serde_json::from_str(
+            &backend
+                .cancel_narrative_maintenance_attempt(attempt_id.to_owned(), "closed".to_owned())
+                .await
+                .expect("terminal receipt"),
+        )
+        .expect("receipt JSON");
+        assert_eq!(receipt["state"], "interrupted");
+        assert_eq!(receipt["cleanup"]["status"], "clean");
+        assert_eq!(receipt["connectionReusable"], true);
+        drop(authority);
+        assert_workspace_stays_ready(&backend, identity);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn verify_commit_then_foreground_owner_requeues_without_recovery() {
+        // A foreground command holding the shared connection after the
+        // commit makes the follow-up discovery lose its no-wait acquisition.
+        let (backend, root) = backend_with_project("verify-foreground");
+        let authority = active_database(&backend.state.ws).expect("active authority");
+        let identity = authority.identity();
+        let epoch = seed_completed_backfill(&authority);
+        let attempt_id = "attempt-verify-foreground";
+        let binding = begin_attempt(&backend, &authority, attempt_id).await;
+        let holder_db = Arc::clone(&authority);
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = Arc::new(Mutex::new(None::<std::thread::JoinHandle<()>>));
+        let holder_slot = Arc::clone(&holder);
+        let _race = post_commit_race_for_test::arm(authority.db(), move |_| {
+            let handle = std::thread::spawn(move || {
+                holder_db
+                    .db()
+                    .with_conn(|_| {
+                        held_tx.send(()).expect("signal held connection");
+                        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                        Ok(())
+                    })
+                    .expect("foreground owner");
+            });
+            held_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("foreground owner holds the connection");
+            *holder_slot.lock().expect("holder slot") = Some(handle);
+            Ok(())
+        });
+        let result: Value = serde_json::from_str(
+            &backend
+                .run_narrative_maintenance_cycle(cycle_payload(
+                    attempt_id,
+                    &binding,
+                    verify_work(&epoch),
+                ))
+                .await
+                .expect("preempted cycle is an accepted requeue"),
+        )
+        .expect("cycle JSON");
+        release_tx.send(()).expect("release the foreground owner");
+        if let Some(handle) = holder.lock().expect("holder slot").take() {
+            handle.join().expect("foreground owner joins");
+        }
+        assert_eq!(result["status"], "accepted");
+        assert_eq!(result["hasMore"], true);
+        assert_eq!(result["preempted"], true);
+        assert_eq!(run_statuses(&authority, "dependency-verify"), ["completed"]);
+        drop(authority);
+        assert_workspace_stays_ready(&backend, identity);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn backfill_commit_then_ordinary_error_keeps_the_error_without_recovery() {
+        let (backend, root) = backend_with_project("backfill-ordinary-error");
+        let authority = active_database(&backend.state.ws).expect("active authority");
+        let identity = authority.identity();
+        let attempt_id = "attempt-backfill-ordinary-error";
+        let binding = begin_attempt(&backend, &authority, attempt_id).await;
+        let _race = post_commit_race_for_test::arm(authority.db(), |_| {
+            Err(anyhow::anyhow!(
+                "NEX_MAINTENANCE_TRANSIENT: injected after the Backfill commit"
+            ))
+        });
+        let result = backend
+            .run_narrative_maintenance_cycle(cycle_payload(
+                attempt_id,
+                &binding,
+                serde_json::json!({
+                    "projectId": "project-1",
+                    "runKind": "backfill",
+                    "workKey": grimodex_db::narrative_extraction::LEGACY_BACKFILL_WORK_KEY,
+                    "semanticEpochId": null,
+                    "reasons": ["workspace-opened"],
+                }),
+            ))
+            .await;
+        assert_eq!(run_statuses(&authority, "backfill"), ["completed"]);
+        let error = result.expect_err("the injected failure is returned to Main");
+        assert!(
+            error.to_string().contains("NEX_MAINTENANCE_TRANSIENT"),
+            "{error}"
+        );
+        drop(authority);
+        assert_workspace_stays_ready(&backend, identity);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn rebuild_commit_then_ordinary_error_keeps_the_error_without_recovery() {
+        // Verify -> Rebuild in one cycle; the error lands after the Rebuild
+        // commit, when both committed Runs were attached to this execution.
+        let (backend, root) = backend_with_project("rebuild-ordinary-error");
+        let authority = active_database(&backend.state.ws).expect("active authority");
+        let identity = authority.identity();
+        let epoch = seed_completed_backfill(&authority);
+        authority
+            .db()
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO narrative_dependency_edges
+                        (id, project_id, consumer_kind, consumer_key,
+                         source_object_identity, read_set_json, created_at)
+                     VALUES ('edge-rebuild-post-commit', 'project-1',
+                             'narrative-extraction-run', 'run-1',
+                             'project:scene:missing', '[]',
+                             '2026-01-01T00:00:00.000Z')",
+                    [],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .expect("seed Verify -> Rebuild follow-up");
+        let attempt_id = "attempt-rebuild-ordinary-error";
+        let binding = begin_attempt(&backend, &authority, attempt_id).await;
+        // The first commit (Verify) re-arms the hook for the second (Rebuild).
+        let rearmed = Arc::new(Mutex::new(
+            None::<post_commit_race_for_test::ArmedPostCommitRace>,
+        ));
+        let rearmed_slot = Arc::clone(&rearmed);
+        let _race = post_commit_race_for_test::arm(authority.db(), move |db| {
+            let armed = post_commit_race_for_test::arm(db, |_| {
+                Err(anyhow::anyhow!(
+                    "NEX_MAINTENANCE_TRANSIENT: injected after the Rebuild commit"
+                ))
+            });
+            *rearmed_slot.lock().expect("rearm slot") = Some(armed);
+            Ok(())
+        });
+        let result = backend
+            .run_narrative_maintenance_cycle(cycle_payload(
+                attempt_id,
+                &binding,
+                verify_work(&epoch),
+            ))
+            .await;
+        rearmed.lock().expect("rearm slot").take();
+        assert_eq!(run_statuses(&authority, "dependency-verify"), ["completed"]);
+        assert_eq!(
+            run_statuses(&authority, "semantic-index-rebuild"),
+            ["completed"]
+        );
+        let error = result.expect_err("the injected failure is returned to Main");
+        assert!(
+            error
+                .to_string()
+                .contains("injected after the Rebuild commit"),
+            "{error}"
+        );
+        drop(authority);
+        assert_workspace_stays_ready(&backend, identity);
+        drop(backend);
         let _ = std::fs::remove_dir_all(root);
     }
 }

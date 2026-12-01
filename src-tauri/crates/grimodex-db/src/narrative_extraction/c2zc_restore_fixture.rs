@@ -553,6 +553,7 @@ fn create_fixture_domain(db: &Database) -> Result<FixtureApplication> {
             target_readers: None,
             created_at: timestamp.clone(),
             updated_at: timestamp.clone(),
+            scene_scope_default: None,
         },
     )
     .context("creating fixture project through typed writer")?;
@@ -843,7 +844,7 @@ fn fixture_event_payload(event_id: &str) -> Value {
         "precision": "unknown",
         "placement": { "mode": "append-tail", "afterOrdinal": null },
         "secret": false,
-        "revealSceneId": SCENE_ID,
+        "revealSceneId": null,
         "detail": null,
         "primaryCodexId": null,
         "locationCodexId": null,

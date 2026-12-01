@@ -576,6 +576,13 @@ impl ProfileEgressState {
         })
     }
 
+    /// Test only: drop one sender's registration without revoking dispatch
+    /// permits, so a test can tell a Native stop from the permit's own stop.
+    #[cfg(test)]
+    pub(crate) fn forget_caller_for_test(&self, sender_id: u64) {
+        self.lock().registered_callers.remove(&sender_id);
+    }
+
     /// Invalidate every process-local registration when the trusted workspace
     /// binding changes. Old tuples must not remain usable until each sender
     /// happens to make a new invoke.
@@ -1470,7 +1477,7 @@ mod tests {
         let status = state.status();
         let policy = grimodex_db::profile_egress_policy::sql_policy_for_status();
         assert_eq!(status.sql_policy.version, policy.version);
-        assert_eq!(status.sql_policy.version, 2);
+        assert_eq!(status.sql_policy.version, 3);
         assert_eq!(status.sql_policy.closed_tables, policy.closed_tables);
         assert_eq!(status.sql_policy.read_open_tables, policy.read_open_tables);
         assert_eq!(

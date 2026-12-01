@@ -32,8 +32,8 @@ interface NativeProfileEgressStatus {
   sqlPolicy?: unknown;
 }
 
-/** Native `sqlPolicy` wire version (K3/2 "表の台帳"). Unknown versions are unavailable. */
-const PROFILE_EGRESS_POLICY_VERSION = 2;
+/** Native `sqlPolicy` wire version (K3/2 plus the MP-7 closed tables). */
+const PROFILE_EGRESS_POLICY_VERSION = 3;
 
 /**
  * Whether Electron main routes `own-data-read` (the read-open reading of the
@@ -167,7 +167,7 @@ export type D2aRoute =
 
 /**
  * `own-data-read` (K3/2): typed reads of the author's own data that publish
- * nothing outside the profile.  39 commands, each checked by K3/2 to have no
+ * nothing outside the profile.  46 commands, each checked by K3/2 to have no
  * write in its function body.  A command belongs here, in `DENIED_COMMANDS`,
  * in `INTERNAL_COMMANDS`, in the license ledger or in the typed-result
  * ledger, never two; adding or removing a command here needs a new draftRef.
@@ -197,6 +197,9 @@ const OWN_DATA_READ_COMMANDS = [
   "foreshadow_get_setup",
   "foreshadow_get",
   "foreshadow_list_linked_codex",
+  // Identity correction rules and resolution (2)
+  "identity_correction_rules_list",
+  "identity_correction_resolve_surfaces",
   // Plot (2)
   "plot_thread_list",
   "plot_thread_list_links",
@@ -214,14 +217,22 @@ const OWN_DATA_READ_COMMANDS = [
   "list_scene_lens_for_project",
   "list_annotations_for_scene",
   "list_annotations_for_project",
-  // Extraction review and maintenance inbox (7)
+  // Extraction review and maintenance inbox (13)
   "narrative_extraction_get_run",
   "narrative_extraction_get_run_review_bundle",
   "narrative_extraction_list_resumable_runs",
   "narrative_extraction_is_run_resumable_for_review",
   "narrative_extraction_list_chronicle_task_resume_candidates",
   "narrative_extraction_get_commit_status",
+  "narrative_extraction_list_scene_proposals",
+  // confirmedRef=nir1-chronicle-scene-review-apply-delta/1#caller-profile-egress
+  "narrative_extraction_list_redecidable_proposals",
+  // confirmedRef=nir1-d2a-codex-carryover-read-proposal/1#caller-profile-egress
+  "narrative_extraction_codex_carryover_source",
   "narrative_maintenance_inbox_list",
+  "narrative_maintenance_health_summary",
+  "narrative_maintenance_stale_proposal_count",
+  "narrative_maintenance_stale_proposal_scenes",
 ] as const satisfies readonly (keyof typeof NAPI_COMMANDS)[];
 
 /**
@@ -234,9 +245,14 @@ const OWN_DATA_READ_COMMANDS = [
  * `related_scenes_release_owner` carry no plaintext and stay `internal`.  The
  * Graph itself stays closed by Native's own gate (PUB-G), not by this ledger.
  *
- * `nir1-restricted-only` is empty here: K5's D-dispatch commands are added by
- * DD-1.  Both ledgers are `satisfies`-bound to `NAPI_COMMANDS`, and a command
- * is in at most one ledger (`d2aRouteLedgersForTest`).
+ * `nir1-restricted-only` (K3/2 D-dispatch, K5/3 "IPC の command"): the six
+ * commands of the local generation route, named by K5/3 (DD-1b). Refused
+ * while unrestricted; restricted needs a Main-issued identity outside an
+ * activation, and the result passes the same completion check as
+ * `nir1-publication`. The route stays closed by Main's gate and Native's gate
+ * until PUB-L (`nir1LocalGeneration.ts`), not by this ledger.  Both ledgers
+ * are `satisfies`-bound to `NAPI_COMMANDS`, and a command is in at most one
+ * ledger (`d2aRouteLedgersForTest`).
  */
 const NIR1_PUBLICATION_COMMANDS = [
   // Related Scenes R/IR and Evidence navigation
@@ -249,8 +265,14 @@ const NIR1_PUBLICATION_COMMANDS = [
   "nir1_entity_relation_revision_read_current",
   "nir1_entity_relation_revision_restore",
 ] as const satisfies readonly (keyof typeof NAPI_COMMANDS)[];
-const NIR1_RESTRICTED_ONLY_COMMANDS =
-  [] as const satisfies readonly (keyof typeof NAPI_COMMANDS)[];
+const NIR1_RESTRICTED_ONLY_COMMANDS = [
+  "nir1_local_generation_start",
+  "nir1_local_generation_continue",
+  "nir1_local_generation_cancel",
+  "nir1_local_conversation_create",
+  "nir1_local_conversation_list",
+  "nir1_local_conversation_read",
+] as const satisfies readonly (keyof typeof NAPI_COMMANDS)[];
 
 /**
  * `license-control` (K3/2 L-1): the three license mutations carry no
@@ -297,6 +319,17 @@ const DENIED_COMMANDS = new Map<string, D2aRoute>([
   ["get_mcp_config", "old-external-ai"],
   ["narrative_extraction_claim_task", "plaintext-publication"],
   ["nir1_pack_context", "plaintext-publication"],
+  // chat IR (DR-CHATIR-S1-27): the approved IR of a chat turn is plaintext a
+  // restricted profile does not publish. The route is closed in every launch
+  // regardless (Main's gate comes first); this is the restricted profile's own
+  // refusal, for the day the gate is opened.
+  ["chat_agent_ir_select", "plaintext-publication"],
+  // Mastra agent turn (MP-3b, DR-MP3-11): a turn sends the chat to the user's
+  // provider, as `send_agent_message` does, so a restricted profile refuses
+  // it. Main's gate L answers first and is closed in every product launch
+  // (`mastraAgentTurnGate.ts`); this is the restricted profile's own refusal,
+  // for the day the gate is opened.
+  ["mastra_agent_turn_start", "old-external-ai"],
 ]);
 
 const ALLOWED_STOP_COMMANDS = new Set([
@@ -305,6 +338,9 @@ const ALLOWED_STOP_COMMANDS = new Set([
   "abort_post_effect_run",
   "abort_cli_chat_stream",
   "codex_app_interrupt_turn",
+  // The cancel of a Mastra agent turn (DR-MP3-11): like `abort_chat_stream`, it
+  // stops work and publishes nothing, so a restricted profile lets it through.
+  "mastra_agent_turn_cancel",
 ]);
 
 // Every current non-egress command is classified explicitly. New commands
@@ -410,12 +446,21 @@ const INTERNAL_COMMANDS = new Set([
   "foreshadow_unlink_codex",
   "foreshadow_update",
   "foreshadow_update_setup",
+  "identity_correction_extraction_apply",
+  "identity_correction_rule_reapply",
+  "identity_correction_rule_create",
+  "identity_correction_rule_supersede",
+  "identity_correction_rule_retire",
   "fts_optimize",
   "fts_rebuild",
   "fts_rebuild_en",
   "get_ai_settings",
   "get_global_settings",
   "get_license_state",
+  // Read-only: the adopted model-capability snapshot (the cache, else the
+  // bundled copy). Public metadata only, no plaintext and no egress, so it
+  // stays available while restricted (Q2).
+  "get_model_capability_snapshot",
   "get_narrative_backfill_status",
   // DA-2 (DR-DA2-9): Main answers the closed state itself, before the invoke
   // check, so it also answers while unavailable or after a failed caller
@@ -442,6 +487,11 @@ const INTERNAL_COMMANDS = new Set([
   "list_backups",
   "list_recovery_candidates",
   "list_system_fonts",
+  // The cancel of a Mastra agent turn (DR-MP3-11): it also stops, see the stop
+  // ledger above; both ledgers list it by design (as `abort_chat_stream`).
+  "mastra_agent_turn_cancel",
+  // MP-5a answer carries a bounded UI-tool result and has no Native egress.
+  "mastra_agent_turn_answer",
   "map_write_bundle",
   "mozkey_download_and_install",
   "narrative_extraction_append_decision",
@@ -450,12 +500,18 @@ const INTERNAL_COMMANDS = new Set([
   "narrative_extraction_apply_commit",
   "narrative_extraction_cancel_run",
   "narrative_extraction_capture_workspace_binding",
+  "narrative_extraction_chronicle_bulk_approve",
   "narrative_extraction_create_human_derived_revision",
   "narrative_extraction_create_run",
   "narrative_extraction_fail_task",
   "narrative_extraction_finish_task",
   "narrative_extraction_prepare_commit",
+  "narrative_extraction_reapprove_applied_proposals",
   "narrative_extraction_redo_commit",
+  // DR-CSX-1: returns only the Native sha256 revision token of the author's own
+  // Codex catalog (no plaintext, no egress), pinned to the captured extraction
+  // workspace binding like the create/save commands around it.
+  "narrative_extraction_resolve_codex_catalog_revision",
   "narrative_extraction_revise_and_decide",
   "narrative_extraction_revise_and_decide_as_human",
   "narrative_extraction_save_proposal_set",
@@ -476,6 +532,12 @@ const INTERNAL_COMMANDS = new Set([
   "narrative_scene_scope_read",
   "narrative_scene_scope_registry_update",
   "narrative_scene_scope_update",
+  // Project Scene Scope default (SDEF/1 MD5, DR-SDEF-27): local DB only; the
+  // reader returns the closed default value and its version, never prose. Like
+  // the Scope commands above, Native's entry checks the registered caller and
+  // workspace while restricted, and no Main grant is needed.
+  "narrative_scope_project_default_read",
+  "narrative_scope_project_default_update",
   "nir1_entity_relation_revision_create",
   // Prepare resolves live identities and persists only a typed draft. The
   // renderer receives an opaque metadata receipt; qualified material is read
@@ -508,6 +570,10 @@ const INTERNAL_COMMANDS = new Set([
   "repair_integrity",
   "repair_narrative_dependency_declarations",
   "reply_to_annotation",
+  // PUB-G #36 (DR-PUBG-36-1): the renderer reports one boolean ("has unsaved
+  // edits") to Main for the fatal-exit confirmation. Main-local, carries no
+  // text, never forwarded to Native, and must keep working while restricted.
+  "report_unsaved_edits",
   // DA-2 (DR-DA2-16): Main's confirmation runs the activation; the renderer
   // receives a closed status code only. Never forwarded to Native.
   "request_profile_activation",
@@ -887,6 +953,19 @@ function denied(route: D2aRoute, detail: string): Error {
   return new Error(`${D2A_EGRESS_DENIED_MARKER} ${route}: ${detail}`);
 }
 
+/**
+ * What a main egress participant's `quiesce` is given (stage 3). A participant
+ * that has no use for it ignores the argument.
+ */
+export interface MainEgressParticipantContext {
+  /**
+   * Native's stop request for the AI in flight, valid while the activation holds
+   * its reservation (stage 3). It never throws and returns whether Native took
+   * it. Calling it again repeats the same request.
+   */
+  abortNativeInFlight(): boolean;
+}
+
 export interface ProfileEgressGate {
   readonly restricted: boolean;
   readonly unavailable: boolean;
@@ -927,7 +1006,7 @@ export interface ProfileEgressGate {
    */
   registerMainEgressParticipant(
     name: string,
-    quiesce: () => Promise<void>,
+    quiesce: (context: MainEgressParticipantContext) => Promise<void>,
     forceStop?: () => unknown,
   ): void;
   /**
@@ -993,7 +1072,7 @@ interface NativeBoundProfileEgressGateInit {
 }
 
 interface MainEgressParticipant {
-  readonly quiesce: () => Promise<void>;
+  readonly quiesce: (context: MainEgressParticipantContext) => Promise<void>;
   readonly forceStop: (() => unknown) | null;
 }
 
@@ -1360,7 +1439,7 @@ class NativeBoundProfileEgressGate implements ProductProfileEgressGate {
 
   registerMainEgressParticipant(
     name: string,
-    quiesce: () => Promise<void>,
+    quiesce: (context: MainEgressParticipantContext) => Promise<void>,
     forceStop?: () => unknown,
   ): void {
     if (name.trim() !== name || name.length === 0) {
@@ -1533,24 +1612,27 @@ class NativeBoundProfileEgressGate implements ProductProfileEgressGate {
    * failing call is logged and never stops the move to unavailable: Main
    * refuses every new class and every late result from here on either way.
    */
-  private requestNativeInFlightAbort(): void {
+  private requestNativeInFlightAbort(): boolean {
     const abort = this.abortInFlight;
     if (!abort) {
       console.error(
         "[grimodex-electron] D2a profile activation: Native cannot stop the AI in flight (no abort call)",
       );
-      return;
+      return false;
     }
     try {
       if (abort() !== true) {
         console.error(
           "[grimodex-electron] D2a profile activation: Native held no reservation to stop the AI in flight",
         );
+        return false;
       }
+      return true;
     } catch (error) {
       console.error(
         `[grimodex-electron] D2a profile activation: Native's stop request failed: ${error instanceof Error ? error.message : String(error)}`,
       );
+      return false;
     }
   }
 
@@ -1566,6 +1648,19 @@ class NativeBoundProfileEgressGate implements ProductProfileEgressGate {
   private async stopMainParticipants(): Promise<void> {
     const participants = [...this.mainEgressParticipants.entries()];
     if (participants.length === 0) return;
+    // The stop request Native offers while the activation holds its
+    // reservation (stage 3). The gate lends it to a participant whose work is
+    // in Native, so that work can end before the participant's own bound runs
+    // out. It is the request stage 5 (or a failed stage 4) makes anyway, made
+    // early; it opens and closes nothing.
+    // Valid only for stage 3: the stop request is lent while the reservation is
+    // held, and a call after the stage (a participant that kept the context)
+    // does nothing.
+    let participantContextValid = true;
+    const participantContext: MainEgressParticipantContext = {
+      abortNativeInFlight: () =>
+        participantContextValid ? this.requestNativeInFlightAbort() : false,
+    };
     const pending = new Set(participants.map(([name]) => name));
     let timer: ReturnType<typeof setTimeout> | null = null;
     const timeout = new Promise<"timeout">((resolve) => {
@@ -1574,7 +1669,7 @@ class NativeBoundProfileEgressGate implements ProductProfileEgressGate {
     const all = Promise.allSettled(
       participants.map(async ([name, participant]) => {
         try {
-          await participant.quiesce();
+          await participant.quiesce(participantContext);
         } catch (error) {
           throw new ProfileActivationStageError(
             "participant-failed",
@@ -1610,6 +1705,7 @@ class NativeBoundProfileEgressGate implements ProductProfileEgressGate {
       );
       if (failed) throw failed.reason;
     } finally {
+      participantContextValid = false;
       if (timer !== null) clearTimeout(timer);
     }
   }

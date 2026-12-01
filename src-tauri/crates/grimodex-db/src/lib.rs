@@ -12,20 +12,28 @@ use serde_json::Value;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicUsize, Ordering},
     Mutex, MutexGuard, TryLockError,
 };
 use std::time::Duration;
 
+pub(crate) mod background_checkpoint;
+mod connection_core;
+mod connection_deadline;
+pub(crate) use connection_core::ConnectionCore;
+pub(crate) mod hook_registration;
+#[cfg(test)]
+mod hook_registration_sources_tests;
+pub(crate) mod scoped_tx;
+pub use scoped_tx::ScopedTransaction;
 pub(crate) mod narrative_maintenance_connection;
 pub(crate) mod nir1_pinned_snapshot;
 pub use narrative_maintenance_connection::ParticipantSqlOperationBudget;
-use narrative_maintenance_connection::ConnectionHealth;
 
 /// Preserve the existing SQL owner while composing a full-set capacity
 /// budget and, in the opt-in binary, noncancelling diagnostic accounting.
 pub(crate) fn set_sqlite_progress_handler<F>(
-    conn: &Connection,
+    conn: &mut Connection,
     interval: i32,
     handler: Option<F>,
 ) -> rusqlite::Result<()>
@@ -36,7 +44,7 @@ where
 }
 
 fn install_sqlite_progress_handler<F>(
-    conn: &Connection,
+    conn: &mut Connection,
     interval: i32,
     handler: Option<F>,
 ) -> rusqlite::Result<()>
@@ -49,7 +57,19 @@ where
             conn, interval, handler,
         );
     }
-    conn.progress_handler(interval, handler)
+    hook_registration::set_progress_handler(conn, interval, handler)
+}
+
+/// `PRAGMA compile_options` of the bundled SQLite. The compile flags are part of
+/// the behaviour the audits assume (for example `ENABLE_MEMORY_MANAGEMENT`,
+/// DR-DBC-4), so the crates that build SQLite assert them through this.
+pub fn sqlite_compile_options() -> rusqlite::Result<Vec<String>> {
+    let conn = Connection::open_in_memory()?;
+    let mut statement = conn.prepare("PRAGMA compile_options")?;
+    let options = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(options)
 }
 
 /// Run a foreground maintenance command under the ordinary blocking
@@ -88,10 +108,14 @@ impl Drop for BackgroundConnectionPriorityGuard {
 #[must_use = "a maintenance no-wait guard must stay alive for the scoped work"]
 pub struct MaintenanceConnectionNoWaitGuard {
     _thread_affine: std::marker::PhantomData<*mut ()>,
+    /// 生きている guard の数（`ConnectionCore::maintenance_no_wait_guards`）。背景の先払いが、
+    /// 別 thread から「maintenance が cycle の中にいる」ことを見るために数える。
+    alive: std::sync::Arc<AtomicUsize>,
 }
 
 impl Drop for MaintenanceConnectionNoWaitGuard {
     fn drop(&mut self) {
+        self.alive.fetch_sub(1, Ordering::SeqCst);
         MAINTENANCE_NO_WAIT_DEPTH.with(|depth| {
             depth.set(depth.get().saturating_sub(1));
         });
@@ -127,14 +151,21 @@ pub struct BatchStatement {
 }
 
 pub struct Database {
-    conn: Mutex<Connection>,
-    /// Connections whose close returned the owned handle for an explicit
-    /// retry. They never re-enter normal access; the owner keeps them here
-    /// until a close succeeds and only then emits retirement proof.
-    retired_connections: Mutex<Vec<Connection>>,
-    foreground_connection_waiters: std::sync::Arc<AtomicUsize>,
-    maintenance_finalization_reserved: std::sync::Arc<AtomicBool>,
-    connection_health: ConnectionHealth,
+    core: std::sync::Arc<ConnectionCore>,
+    /// renderer の SQL で発火してよい clock の trigger 名の集合（接続ごとの cache）。
+    clock_accessor_cache: execute::ClockAccessorCache,
+    /// 本体の接続の WAL checkpoint を背景へ移す所有者（DR-DBC-1）。この field は
+    /// 必ず最後に置く：`Database::drop` が背景を止め、接続の close の後に解放する
+    /// （wal hook が指す `Shared` を、接続より長く生かすため）。
+    background_checkpoint: Mutex<Option<background_checkpoint::BackgroundCheckpointer>>,
+}
+
+impl std::ops::Deref for Database {
+    type Target = ConnectionCore;
+
+    fn deref(&self) -> &ConnectionCore {
+        &self.core
+    }
 }
 
 /// Process-local finalization reservation held for one exact terminal
@@ -150,34 +181,6 @@ impl Drop for MaintenanceFinalizationReservation<'_> {
             .maintenance_finalization_reserved
             .store(false, Ordering::SeqCst);
     }
-}
-
-/// Connection-local token used to prove that a renderer snapshot and a
-/// backend mutation were observed on the same SQLite connection state.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SqliteSourceRevision {
-    pub connection_epoch: String,
-    pub total_changes: u64,
-    pub data_version: u64,
-}
-
-/// Read all connection-local revision components in one SQLite statement.
-/// `total_changes` observes writes made through this connection, while
-/// `data_version` changes when another connection commits to the same DB.
-pub fn read_sqlite_source_revision(conn: &Connection) -> anyhow::Result<SqliteSourceRevision> {
-    let (connection_epoch, total_changes, data_version): (String, i64, i64) = conn.query_row(
-        "SELECT meta.epoch, total_changes(), version.data_version
-           FROM temp.grimodex_connection_meta AS meta
-           CROSS JOIN pragma_data_version AS version
-          WHERE meta.singleton = 1",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    Ok(SqliteSourceRevision {
-        connection_epoch,
-        total_changes: u64::try_from(total_changes)?,
-        data_version: u64::try_from(data_version)?,
-    })
 }
 
 /// `<path><suffix>` を組む（拡張子付与 / temp 名生成用）。
@@ -245,13 +248,40 @@ const SLIM_EN_FTS_TABLES: &[&str] = &[
     "post_effect_annotations_fts_en",
 ];
 
-/// `VACUUM INTO` 出力のコピー（never the live DB）を開き、再生成可能な派生データを削って
-/// 最後に `VACUUM` する。DELETE だけでは解放ページが freelist に残ってファイルが縮まず、
-/// 解放ページ上の埋め込み BLOB バイトが物理的に残って圧縮率を殺す（`secure_delete` は
-/// 既定 OFF）ため、`VACUUM` が必須。
-fn slim_backup_copy(path: &Path) -> anyhow::Result<()> {
-    // foreign_keys は既定 OFF のまま（チャンク表に FK は無いが cascade 事故を避ける）。
-    let conn = Connection::open(path)?;
+/// SQLite opens an empty filename as a private temporary database that can spill to disk.
+struct SnapshotCopy(Connection);
+
+impl SnapshotCopy {
+    fn capture(source: &Connection) -> anyhow::Result<Self> {
+        use rusqlite::backup::{Backup, StepResult};
+        let mut copy = Connection::open("")?;
+        let step = Backup::new(source, &mut copy)?.step(-1)?;
+        anyhow::ensure!(
+            matches!(step, StepResult::Done),
+            "SQLite snapshot is busy or incomplete"
+        );
+        // No rollback file is needed for a disposable scratch image. Any
+        // modification error discards it before a destination can be written.
+        copy.pragma_update(None, "journal_mode", "OFF")?;
+        Ok(Self(copy))
+    }
+
+    /// Named files contain only live, scrubbed rows, including after a crash
+    /// partway through writing. VACUUM INTO also omits source freelist pages.
+    fn write_scrubbed(mut self, destination: &Path) -> anyhow::Result<()> {
+        agent_runs::scrub_snapshot_copy_on_connection(&mut self.0).map_err(|error| {
+            let message = format!("AGENT_RUN_SNAPSHOT_SCRUB_FAILED: {error:#}");
+            error.context(message)
+        })?;
+        let path = destination
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("backup path is not valid UTF-8"))?;
+        self.0.execute("VACUUM INTO ?1", [path])?;
+        Ok(())
+    }
+}
+
+fn slim_backup_copy(conn: &Connection) -> anyhow::Result<()> {
     for table in SLIM_CHUNK_TABLES {
         conn.execute(&format!("DELETE FROM {table}"), [])?;
     }
@@ -271,7 +301,6 @@ fn slim_backup_copy(path: &Path) -> anyhow::Result<()> {
         "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('fts.slim_backup', '1')",
         [],
     )?;
-    conn.execute_batch("VACUUM")?;
     Ok(())
 }
 
@@ -284,11 +313,9 @@ impl Database {
     /// preserving the existing connection for all read tools.
     pub fn from_connection(conn: Connection) -> Self {
         Self {
-            conn: Mutex::new(conn),
-            retired_connections: Mutex::new(Vec::new()),
-            foreground_connection_waiters: std::sync::Arc::new(AtomicUsize::new(0)),
-            maintenance_finalization_reserved: std::sync::Arc::new(AtomicBool::new(false)),
-            connection_health: ConnectionHealth::new(),
+            core: std::sync::Arc::new(ConnectionCore::new(conn)),
+            clock_accessor_cache: execute::ClockAccessorCache::default(),
+            background_checkpoint: Mutex::new(None),
         }
     }
 
@@ -324,11 +351,14 @@ impl Database {
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DDL, false)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, false)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_WRITABLE_SCHEMA, false)?;
-        // synchronous=NORMAL is safe with WAL (committed txns survive crash;
-        // only the very last group commit can be lost on power loss). The
-        // SQLite default `FULL` issues an extra fsync per write — on WSL2 and
-        // some SSDs that adds 100s of ms per UPDATE, which dominated D&D
-        // commit latency in grid perf logs.
+        // synchronous=NORMAL is safe with WAL (committed txns survive a process
+        // crash; commits after the last WAL sync can be lost on power loss or an
+        // OS crash). The SQLite default `FULL` issues an extra fsync per write —
+        // on WSL2 and some SSDs that adds 100s of ms per UPDATE, which dominated
+        // D&D commit latency in grid perf logs.
+        // 例外：外部送信の前の AI 監査の commit（`request.dispatched` を含む batch と
+        // CLI の claim）だけは、その transaction の間だけ FULL にして WAL を fsync する
+        // （`ai_audit::PowerLossDurableCommitGuard`）。他の writer は NORMAL のまま。
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
@@ -346,28 +376,10 @@ impl Database {
              -- Cap the work `PRAGMA optimize` (restore / non-blocking open maintenance) does.
              PRAGMA analysis_limit=400;",
         )?;
-        // TEMP metadata is deliberately connection-local: open/restore creates
-        // a fresh Database and therefore a fresh epoch, while schema contracts
-        // and backups remain untouched. Impact Review includes this token in
-        // its source guard so a workspace swap cannot accidentally compare two
-        // unrelated total_changes/data_version counters.
-        conn.execute_batch(
-            "CREATE TEMP TABLE grimodex_connection_meta (
-                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                 epoch TEXT NOT NULL
-             );",
-        )?;
-        conn.execute(
-            "INSERT INTO temp.grimodex_connection_meta (singleton, epoch)
-             VALUES (1, ?1)",
-            rusqlite::params![uuid::Uuid::new_v4().to_string()],
-        )?;
         Ok(Self {
-            conn: Mutex::new(conn),
-            retired_connections: Mutex::new(Vec::new()),
-            foreground_connection_waiters: std::sync::Arc::new(AtomicUsize::new(0)),
-            maintenance_finalization_reserved: std::sync::Arc::new(AtomicBool::new(false)),
-            connection_health: ConnectionHealth::new(),
+            core: std::sync::Arc::new(ConnectionCore::new(conn)),
+            clock_accessor_cache: execute::ClockAccessorCache::default(),
+            background_checkpoint: Mutex::new(None),
         })
     }
 
@@ -377,6 +389,19 @@ impl Database {
         operation: impl FnOnce(&Connection) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         let conn = self.lock_conn()?;
+        self.with_busy_timeout_on(&conn, timeout, operation)
+    }
+}
+
+impl ConnectionCore {
+    /// 取得済みの接続の `busy_timeout` を `timeout` にして `operation` を行い、元へ戻す。
+    /// 戻せなかったら接続を quarantine する（`with_busy_timeout` と先払いが同じ規則を使う）。
+    pub(crate) fn with_busy_timeout_on<T>(
+        &self,
+        conn: &Connection,
+        timeout: Duration,
+        operation: impl FnOnce(&Connection) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         let original_timeout_ms: i64 =
             conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
         anyhow::ensure!(
@@ -384,7 +409,7 @@ impl Database {
             "SQLite returned a negative busy_timeout"
         );
         conn.busy_timeout(timeout)?;
-        let operation_result = operation(&conn);
+        let operation_result = operation(conn);
         let restore_result = conn.busy_timeout(Duration::from_millis(original_timeout_ms as u64));
 
         match (operation_result, restore_result) {
@@ -544,6 +569,72 @@ impl Database {
         }
     }
 
+    /// One waiter-free attempt at the connection mutex (DR-MPS-15), for
+    /// periodic work that can try again later. It never publishes a
+    /// foreground waiter, so a maintenance run holding the connection is not
+    /// asked to hand it over (the blocking path cancels it).
+    ///
+    /// `Ok(None)` means the connection is busy: the mutex is held, a
+    /// maintenance finalization is reserved, or a foreground caller is already
+    /// queued. The queued-caller and reservation checks are made before the
+    /// `try_lock` and not repeated after it succeeds, so "does not overtake"
+    /// holds only up to that moment: a waiter that arrives, or a reservation
+    /// that is made, between those checks and the lock is not seen (it gets
+    /// the next hand-off after this short read, as with any caller that holds
+    /// the mutex). A reservation is made by the maintenance owner only while it
+    /// holds the connection (an inference from the reservation protocol, not
+    /// separately verified), in which case the `try_lock` itself reports busy.
+    /// Acquisition and the busy answer are one `try_lock`, never a separate
+    /// probe. A quarantined or poisoned connection and a failing `check` are
+    /// errors, as in `lock_conn_with_check`. A worker already in maintenance
+    /// no-wait or background-priority mode never announces a waiter either, so
+    /// it keeps its own acquisition rules (never `None`).
+    pub(crate) fn try_lock_conn_with_check(
+        &self,
+        mut check: Option<&mut dyn FnMut() -> anyhow::Result<()>>,
+    ) -> anyhow::Result<Option<MutexGuard<'_, Connection>>> {
+        self.ensure_connection_reusable()?;
+        if let Some(check) = check.as_deref_mut() {
+            check()?;
+        }
+        if Self::maintenance_no_wait_active() || Self::background_connection_priority_active() {
+            return self.lock_conn_with_check(check).map(Some);
+        }
+        if self
+            .maintenance_finalization_reserved
+            .load(Ordering::SeqCst)
+            || self.foreground_connection_waiters.load(Ordering::SeqCst) > 0
+        {
+            return Ok(None);
+        }
+        let conn = match self.conn.try_lock() {
+            Ok(conn) => conn,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(error)) => return Err(anyhow::anyhow!("{error}")),
+        };
+        self.ensure_connection_reusable()?;
+        if let Some(check) = check {
+            check()?;
+        }
+        Ok(Some(conn))
+    }
+
+    /// Test only (DR-DBC-7). A wait-0 probe of the main connection: true when
+    /// it can be taken without waiting and is in autocommit. D-final's tests
+    /// use it to show the wait never holds the main connection (the parent's
+    /// freshness stamp, whose wait-0 read used to be that probe, is gone).
+    /// Never announces a waiter. No product caller; not in a release build.
+    #[cfg(any(test, feature = "workspace-maintenance-test-support"))]
+    #[doc(hidden)]
+    pub fn main_connection_is_free_for_test(&self) -> bool {
+        matches!(
+            self.try_lock_conn_with_check(None),
+            Ok(Some(conn)) if conn.is_autocommit()
+        )
+    }
+}
+
+impl Database {
     pub(crate) fn try_reserve_maintenance_finalization(
         &self,
     ) -> Option<MaintenanceFinalizationReservation<'_>> {
@@ -601,12 +692,18 @@ impl Database {
     /// its scheduler-owned ledger work.  The returned guard is the only
     /// authority exposed to that caller: it changes no database state and
     /// merely makes nested connection acquisition fail fast while it is alive.
+    /// The guard also counts itself in `ConnectionCore::maintenance_no_wait_guards`
+    /// so the background WAL restart prepay (DR-DBC-6) yields while a
+    /// maintenance cycle is inside its no-wait scope.
     pub fn enter_maintenance_connection_no_wait(&self) -> MaintenanceConnectionNoWaitGuard {
         MAINTENANCE_NO_WAIT_DEPTH.with(|depth| {
             depth.set(depth.get().saturating_add(1));
         });
+        self.maintenance_no_wait_guards
+            .fetch_add(1, Ordering::SeqCst);
         MaintenanceConnectionNoWaitGuard {
             _thread_affine: std::marker::PhantomData,
+            alive: std::sync::Arc::clone(&self.maintenance_no_wait_guards),
         }
     }
 
@@ -640,9 +737,8 @@ impl Database {
         Ok(())
     }
 
-    /// Write a consistent, compacted copy of the whole database to `dest` using
-    /// `VACUUM INTO`. This is the automatic-backup primitive — it runs against
-    /// the live connection (DB health audit 2026-07).
+    /// Back up a consistent snapshot of the live connection. Strip transient
+    /// data from the private copy before writing the first named SQLite file.
     ///
     /// - When `dest` ends in `.gz` the compacted copy is **gzip-compressed**
     ///   (backup restore Phase 2). SQLite pages of text/JSON typically shrink
@@ -655,26 +751,17 @@ impl Database {
     ///   live generation in `rotate_backups` (evicting a real one). Temp names end
     ///   in `.tmp`, invisible to `is_backup_file`.
     pub fn backup_to(&self, dest: &Path) -> anyhow::Result<()> {
-        // 1. `VACUUM INTO` a plain sqlite temp (consistent, compacted, no sidecars).
-        let sqlite_tmp = with_suffix(dest, ".sqlite.tmp");
-        {
+        let snapshot = {
             let conn = self.lock_conn()?;
+            SnapshotCopy::capture(&conn)?
+        };
+        let sqlite_tmp = with_suffix(dest, ".sqlite.tmp");
+        let result = (|| -> anyhow::Result<()> {
             if sqlite_tmp.exists() {
                 std::fs::remove_file(&sqlite_tmp)?;
             }
-            let s = sqlite_tmp
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("backup temp path is not valid UTF-8"))?;
-            conn.execute("VACUUM INTO ?1", rusqlite::params![s])?;
-            // Release the connection lock before the (possibly slow) gzip/rename.
-        }
-
-        // 2. Slim + materialize `dest`: strip recomputable derived data (embeddings
-        //    + FTS index) so each backup is ~half size before compression, then
-        //    gzip when `dest` ends in `.gz`, else plain rename. Writes to `<dest>.tmp`
-        //    first so a crash never leaves a partial `dest` (backup restore Phase 3).
-        let result = (|| -> anyhow::Result<()> {
-            slim_backup_copy(&sqlite_tmp)?;
+            slim_backup_copy(&snapshot.0)?;
+            snapshot.write_scrubbed(&sqlite_tmp)?;
             if dest.extension().and_then(|e| e.to_str()) == Some("gz") {
                 let gz_tmp = with_suffix(dest, ".tmp");
                 gzip_file(&sqlite_tmp, &gz_tmp)?;
@@ -808,11 +895,23 @@ impl Database {
     where
         F: FnOnce(&Connection) -> anyhow::Result<T>,
     {
-        let conn = self.lock_conn()?;
+        self.with_conn_mut(|conn| f(conn))
+    }
+
+    /// `with_conn` for a closure that registers or clears an SQLite hook
+    /// (authorizer, progress handler, commit hook, ...). rusqlite 0.41 takes
+    /// `&mut Connection` for every hook registration, so the closure borrows the
+    /// connection exclusively for exactly the span in which the mutex guard is
+    /// held (DR-DBC-4).
+    pub fn with_conn_mut<T, F>(&self, f: F) -> anyhow::Result<T>
+    where
+        F: FnOnce(&mut Connection) -> anyhow::Result<T>,
+    {
+        let mut conn = self.lock_conn()?;
         if narrative_extraction::nir1_capacity::attempt_active() {
-            narrative_maintenance_connection::with_capacity_connection(self, &conn, f)
+            narrative_maintenance_connection::with_capacity_connection(self, &mut conn, f)
         } else {
-            f(&conn)
+            f(&mut conn)
         }
     }
 
@@ -821,32 +920,41 @@ impl Database {
     /// Errors drop/roll back the transaction before releasing the DB lock.
     pub fn with_read_transaction<T, F>(&self, f: F) -> anyhow::Result<T>
     where
-        F: FnOnce(&Connection) -> anyhow::Result<T>,
+        F: FnOnce(&mut Connection) -> anyhow::Result<T>,
     {
-        self.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            let value = f(&tx)?;
+        self.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
+            let value = f(&mut tx)?;
             tx.commit()?;
             Ok(value)
         })
     }
 }
 
+pub mod agent_event_write_probe;
+pub mod agent_runs;
 pub mod agent_writes;
 pub mod ai_audit;
 pub mod backup_restore;
 pub(crate) mod canonical_feed_snapshots;
 pub mod change_events;
-#[cfg(feature = "native-current-human-capture")]
+#[cfg(any(test, feature = "native-current-human-capture"))]
 pub mod chat_typed_writes;
+#[cfg(any(test, feature = "native-current-human-capture"))]
+pub mod mastra_memory;
+mod mastra_tool_result;
 pub mod chronicle;
 pub mod chronicle_bulk;
+pub mod chronicle_date_migration;
+pub mod chronicle_read;
 pub mod codex_relation_keys;
 pub mod codex_writes;
 pub mod domain_writes;
 pub mod editor_stickies;
 mod execute;
 pub mod foreshadow;
+pub mod identity_correction;
+pub mod identity_correction_resolve;
 pub mod fs_replace;
 mod fts;
 mod idempotency;
@@ -888,6 +996,8 @@ pub(crate) mod open_wal;
 pub mod recovery;
 pub mod state;
 pub mod web_editor_handoff;
+pub mod write_clock;
+pub use write_clock::{read_db_clock, DbClock};
 pub mod workspace;
 pub mod workspace_lease;
 pub mod workspace_lifecycle;
@@ -927,8 +1037,8 @@ pub use workspace_lifecycle::{
     DeliverySequence, DurableRunHandle, ExecutionId, ExecutionMembership, ExecutionPhase,
     FenceOutcome, LifecycleError,
     LifecycleResult, LifecycleSnapshot, LifecycleState, LiveBinding, MaintenancePermit,
-    OperationId, PermitAdmission, PublicationPermit,
-    RecoveryDescriptor, RecoveryDescriptorId, ResponsibilityError, ResponsibilityKind,
+    OperationId, PermitAdmission, PublicationPermit, ReaderStopBoundedWait,
+    READER_STOP_BOUNDED_WAIT_MS, RecoveryDescriptor, RecoveryDescriptorId, ResponsibilityError, ResponsibilityKind,
     ResponsibilityReservation, RunCreationState, RunCreationTransactionOutcome, RunOwnership,
     StateRevision, TransitionStage,
     WorkspaceExclusive, WorkspaceLifecycleCompatibilityView, WorkspaceLifecycleCore,
@@ -941,6 +1051,12 @@ pub use state::{
     WorkspaceState,
 };
 
+#[cfg(test)]
+mod background_checkpoint_tests;
+#[cfg(test)]
+mod identity_correction_schema_tests;
+#[cfg(test)]
+mod agent_runs_schema_tests;
 #[cfg(test)]
 mod seed_schema_parity;
 #[cfg(test)]

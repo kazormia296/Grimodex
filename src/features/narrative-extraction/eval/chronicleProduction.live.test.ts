@@ -71,7 +71,7 @@ vi.mock("@/features/ai-usage/recordAiUsage", () => ({
 vi.mock("@/features/chat/modelRouting", () => ({
   resolveRoleSendOverride: () => ({
     apiVariant: undefined,
-    model: process.env.OPENROUTER_MODEL ?? "openai/gpt-5.6-luna",
+    model: process.env.OPENROUTER_MODEL ?? "openai/gpt-6-luna",
     provider: "openrouter",
     endpointId: undefined,
   }),
@@ -284,7 +284,7 @@ describeLive("Chronicle production OpenRouter live qualification", () => {
         !process.env.NARRATIVE_EVAL_LIMIT;
       const diagnosticOnly =
         suite.diagnosticOnly || attempt === 2 || !fullCertificationRun;
-      const model = process.env.OPENROUTER_MODEL ?? "openai/gpt-5.6-luna";
+      const model = process.env.OPENROUTER_MODEL ?? "openai/gpt-6-luna";
       const effort = reasoningEffort();
       const startedAt = new Date().toISOString();
       const runId =
@@ -520,7 +520,12 @@ describeLive("Chronicle production OpenRouter live qualification", () => {
                     "Synthesis diagnostic parseStatus disagreed with the canonical task callback",
                   );
                 }
-                if (diagnostic.output.acceptedCount !== hypotheses.length) {
+                // An invalid response (wrong cluster, unknown ref) yields no rows.
+                const expectedHypothesisCount =
+                  expectedParseStatus === "parsed"
+                    ? diagnostic.output.acceptedCount
+                    : 0;
+                if (expectedHypothesisCount !== hypotheses.length) {
                   throw new Error(
                     "Synthesis diagnostic output count disagreed with the canonical task result",
                   );

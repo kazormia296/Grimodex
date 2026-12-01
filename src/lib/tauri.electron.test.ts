@@ -6,6 +6,8 @@
  * ③ read-only allowlist だけに caller timeout が適用されること
  * ④ listen / emit のブリッジ写像
  */
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 type AnyWindow = Record<string, unknown>;
@@ -132,6 +134,62 @@ describe("envelope 解封 = typed error + legacy wire compatibility", () => {
     expect(String(caught)).toContain("WORKSPACE_SWITCHING");
   });
 
+  it("WORKSPACE_QUARANTINED は WORKSPACE_SWITCHING に丸めず、再試行不可の code にする", async () => {
+    installBridge({
+      invoke: vi.fn().mockResolvedValue({
+        ok: false,
+        error:
+          "WORKSPACE_QUARANTINED: workspace is quarantined; DB access is rejected until restart",
+      }),
+    });
+    const { invoke, IpcInvokeError } = await import("./tauri");
+    let caught: unknown = null;
+    try {
+      await invoke("db_execute", {
+        sql: "SELECT 1",
+        params: [],
+        method: "all",
+      });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(IpcInvokeError);
+    expect(caught).toMatchObject({
+      code: "WORKSPACE_QUARANTINED",
+      retryable: false,
+      outcome: "failed",
+    });
+    expect(String(caught)).not.toContain("WORKSPACE_SWITCHING");
+  });
+
+  it("NEX_EXISTENCE_SYNC_FAILED は Native が付ける符号と同じ文字列（SRD/1 HK2）", () => {
+    const native = readFileSync(
+      path.resolve(
+        process.cwd(),
+        "src-tauri/crates/grimodex-db/src/agent_writes.rs",
+      ),
+      "utf8",
+    );
+    expect(native).toContain('"NEX_EXISTENCE_SYNC_FAILED: ');
+  });
+
+  it("NEX_EXISTENCE_SYNC_FAILED は、履歴が保てるように専用の code にする", async () => {
+    installBridge({
+      invoke: vi.fn().mockResolvedValue({
+        ok: false,
+        error: "NEX_EXISTENCE_SYNC_FAILED: approval revocation was refused",
+      }),
+    });
+    const { invoke } = await import("./tauri");
+    await expect(
+      invoke("db_execute", { sql: "SELECT 1", params: [], method: "all" }),
+    ).rejects.toMatchObject({
+      code: "NEX_EXISTENCE_SYNC_FAILED",
+      retryable: true,
+      outcome: "failed",
+    });
+  });
+
   it("RERANKER_BUSYをretryableなtyped errorへ正規化する", async () => {
     installBridge({
       invoke: vi.fn().mockResolvedValue({
@@ -234,25 +292,221 @@ describe("caller timeout policy（electron 分岐）", () => {
     });
   });
 
-  it.each(["foreshadow_load_anchors_for_scene", "list_annotations_for_scene"])(
-    "%s は Editor sidecar read lane の10s枠を使う",
-    async (command) => {
-      vi.useFakeTimers();
-      installBridge({
-        invoke: vi.fn().mockReturnValue(new Promise(() => {})),
-      });
-      const { invoke } = await import("./tauri");
-      const caught = invoke(command).catch((error: unknown) => error);
+  it("chat_agent_ir_select (chat IR) は read lane で、caller timeout は 20s（終了の上限より長い）", async () => {
+    vi.useFakeTimers();
+    // A mutation that never settles must not hold the chat IR call back: it is
+    // a read, not a mutation.
+    const bridge = installBridge({
+      invoke: vi.fn().mockReturnValue(new Promise(() => {})),
+    });
+    const { invoke } = await import("./tauri");
+    void invoke("narrative_scene_body_declaration_declare").catch(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    const caught = invoke("chat_agent_ir_select", {
+      query: "q",
+      projectId: "p",
+      expectedWorkspacePath: "/w",
+      currentSceneId: "s",
+    }).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bridge.invoke).toHaveBeenCalledWith(
+      "chat_agent_ir_select",
+      expect.anything(),
+    );
+    // Not the ordinary 10 s: still running at 11 s.
+    let settled = false;
+    void caught.then(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(11_000);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await expect(caught).resolves.toMatchObject({
+      name: "IpcInvokeError",
+      code: "IPC_TIMEOUT",
+      command: "chat_agent_ir_select",
+      details: { timeoutMs: 20_000 },
+    });
+  });
 
-      await vi.advanceTimersByTimeAsync(11_000);
-      await expect(caught).resolves.toMatchObject({
-        name: "IpcInvokeError",
-        code: "IPC_TIMEOUT",
-        command,
-        details: { timeoutMs: 10_000 },
-      });
-    },
-  );
+  it("settles a withdrawn queued Mastra start locally before dispatch and lets audit export drain", async () => {
+    const releaseSlots: Array<() => void> = [];
+    const bridge = installBridge({
+      invoke: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            releaseSlots.push(() => resolve({ ok: true, value: null }));
+          }),
+      ),
+    });
+    const { invoke } = await import("./tauri");
+    const {
+      acquireAuditExportActualTaskFailureTracking,
+      awaitPendingIpcActualTasksForAuditExport,
+    } = await import("./ipcQueue");
+    const releaseTracking = acquireAuditExportActualTaskFailureTracking();
+    try {
+      const busy = Array.from({ length: 4 }, () => invoke("busy_mutation"));
+      await vi.waitFor(() => expect(bridge.invoke).toHaveBeenCalledTimes(4));
+      const controller = new AbortController();
+      const cancelled = Symbol();
+      const start = invoke(
+        "mastra_agent_turn_start",
+        { turnId: "waiting" },
+        {
+          allow: () => !controller.signal.aborted,
+          cancelledValue: cancelled,
+        },
+      );
+      controller.abort();
+      for (const release of releaseSlots) release();
+      await Promise.all(busy);
+      await expect(start).resolves.toBe(cancelled);
+      await expect(
+        awaitPendingIpcActualTasksForAuditExport(),
+      ).resolves.toBeUndefined();
+      expect(bridge.invoke).toHaveBeenCalledTimes(4);
+    } finally {
+      releaseTracking();
+    }
+  });
+
+  it("Mastra answer と cancel は全 queue slot が埋まっていても通り、drain の mutation として残る", async () => {
+    vi.useFakeTimers();
+    const pendingStarts: Array<(value: unknown) => void> = [];
+    const bridge = installBridge({
+      invoke: vi.fn().mockImplementation((command: string) => {
+        if (command === "mastra_agent_turn_answer") {
+          return Promise.resolve({
+            ok: true,
+            value: { status: "accepted", requestId: "req-1" },
+          });
+        }
+        if (command === "mastra_agent_turn_cancel") {
+          return Promise.resolve({
+            ok: true,
+            value: { status: "ok", turnId: "t", found: true },
+          });
+        }
+        return new Promise((resolve) => pendingStarts.push(resolve));
+      }),
+    });
+    const { invoke, invokeMastraAgentTurnControl } = await import("./tauri");
+    const starts = Array.from({ length: 4 }, (_, index) =>
+      invoke("mastra_agent_turn_start", { turnId: `t-${index}` }),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bridge.invoke).toHaveBeenCalledTimes(4);
+    await expect(
+      invokeMastraAgentTurnControl("mastra_agent_turn_answer", {
+        requestId: "req-1",
+        refusal: "authority-revoked",
+      }),
+    ).resolves.toEqual({ status: "accepted", requestId: "req-1" });
+    await expect(
+      invokeMastraAgentTurnControl("mastra_agent_turn_cancel", {
+        turnId: "t",
+      }),
+    ).resolves.toEqual({ status: "ok", turnId: "t", found: true });
+    expect(bridge.invoke).toHaveBeenCalledTimes(6);
+
+    let drained = false;
+    const { flushQuiescenceProviderStage } =
+      await import("./quiescenceProviders");
+    const drain = flushQuiescenceProviderStage("ipc-actual-tasks").then(() => {
+      drained = true;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(drained).toBe(false);
+
+    pendingStarts.forEach((resolve, index) =>
+      resolve({
+        ok: true,
+        value: { status: "completed", turnId: `t-${index}` },
+      }),
+    );
+    await Promise.all(starts);
+    await expect(drain).resolves.toBeUndefined();
+    expect(drained).toBe(true);
+  });
+
+  it("drain 開始後に来た Mastra answer も実際の応答完了まで待つ", async () => {
+    vi.useFakeTimers();
+    let resolveStart!: (value: { ok: true; value: unknown }) => void;
+    let resolveAnswer!: (value: { ok: true; value: unknown }) => void;
+    const bridge = installBridge({
+      invoke: vi.fn((command: string) => {
+        if (command === "mastra_agent_turn_start") {
+          return new Promise((resolve) => {
+            resolveStart = resolve;
+          });
+        }
+        if (command === "mastra_agent_turn_answer") {
+          return new Promise((resolve) => {
+            resolveAnswer = resolve;
+          });
+        }
+        return Promise.resolve({ ok: true, value: null });
+      }),
+    });
+    const { invoke, invokeMastraAgentTurnControl } = await import("./tauri");
+    const start = invoke("mastra_agent_turn_start", { turnId: "t-1" });
+    await vi.advanceTimersByTimeAsync(0);
+
+    let drained = false;
+    const { flushQuiescenceProviderStage } =
+      await import("./quiescenceProviders");
+    const drain = flushQuiescenceProviderStage("ipc-actual-tasks").then(() => {
+      drained = true;
+    });
+    const answer = invokeMastraAgentTurnControl("mastra_agent_turn_answer", {
+      requestId: "req-1",
+      refusal: "authority-revoked",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bridge.invoke).toHaveBeenCalledWith(
+      "mastra_agent_turn_answer",
+      expect.anything(),
+    );
+    expect(drained).toBe(false);
+
+    resolveStart({ ok: true, value: { status: "completed", turnId: "t-1" } });
+    await start;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(drained).toBe(false);
+    resolveAnswer({
+      ok: true,
+      value: { status: "accepted", requestId: "req-1" },
+    });
+    await expect(answer).resolves.toEqual({
+      status: "accepted",
+      requestId: "req-1",
+    });
+    await expect(drain).resolves.toBeUndefined();
+    expect(drained).toBe(true);
+  });
+
+  it.each([
+    "foreshadow_load_anchors_for_scene",
+    "list_annotations_for_scene",
+    // モデル能力の registry の写し（PR-C2）：読み取り専用の 1 本も同じ 10 秒枠。
+    "get_model_capability_snapshot",
+  ])("%s は Editor sidecar read lane の10s枠を使う", async (command) => {
+    vi.useFakeTimers();
+    installBridge({
+      invoke: vi.fn().mockReturnValue(new Promise(() => {})),
+    });
+    const { invoke } = await import("./tauri");
+    const caught = invoke(command).catch((error: unknown) => error);
+
+    await vi.advanceTimersByTimeAsync(11_000);
+    await expect(caught).resolves.toMatchObject({
+      name: "IpcInvokeError",
+      code: "IPC_TIMEOUT",
+      command,
+      details: { timeoutMs: 10_000 },
+    });
+  });
 
   it("narrative_scene_body_declaration_state (CB-3) は read lane の10s枠を使い、declare/revoke は使わない", async () => {
     vi.useFakeTimers();
@@ -427,9 +681,12 @@ describe("caller timeout policy（electron 分岐）", () => {
     "fts_search",
     "nir1_evidence_qualify",
     "nir1_entity_relation_revision_read",
+    "nir1_entity_relation_approved_codex_filter",
     "nir1_entity_relation_revision_read_current",
     "nir1_entity_relation_revision_restore",
+    "nir1_change_review_read",
     "narrative_scene_body_declaration_state",
+    "get_model_capability_snapshot",
   ])(
     "%s は lifecycle quiescence を保持せず read caller を cancel する",
     async (command) => {
@@ -828,6 +1085,7 @@ describe("caller timeout policy（electron 分岐）", () => {
   });
 
   it.each([
+    ["mastra_agent_turn_start", { turnId: "t-1" }, 10 * 60_000],
     ["open_workspace", { path: "/tmp/ws" }, 301_000],
     [
       "db_execute",
