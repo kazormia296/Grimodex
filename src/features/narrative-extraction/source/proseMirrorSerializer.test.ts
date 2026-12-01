@@ -262,9 +262,31 @@ describe("serializeProseMirrorDocument", () => {
     );
   });
 
-  it("rejects an empty top-level doc instead of sealing corrupt empty prose", () => {
-    expectFailClosed(documentWith());
+  it("rejects a doc without a content field instead of sealing corrupt empty prose", () => {
+    expectFailClosed('{"type":"doc"}');
   });
+
+  it.each(["database", "file-backed"] as const)(
+    "serializes an explicit empty doc as an empty paragraph in the %s schema",
+    (schemaKind) => {
+      const canonical = serializeSuccessfully(documentWith(), schemaKind);
+
+      expect(canonical.text).toBe("");
+      expect(canonical).toEqual(
+        serializeSuccessfully(documentWith({ type: "paragraph" }), schemaKind),
+      );
+    },
+  );
+
+  it.each(["database", "file-backed"] as const)(
+    "rejects an empty bullet list in the %s schema",
+    (schemaKind) => {
+      expectFailClosed(
+        documentWith({ type: "bulletList", content: [] }),
+        schemaKind,
+      );
+    },
+  );
 
   it("rejects a root-level inline image in the file-backed schema", () => {
     expectFailClosed(
