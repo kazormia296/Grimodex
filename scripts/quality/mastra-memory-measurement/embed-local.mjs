@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import {
   mkdir,
@@ -33,6 +34,10 @@ export async function measureEmbedding(
   now = () => performance.now(),
 ) {
   const { text, dimension } = fixtures[language];
+  const texts = [text];
+  const inputSha256 = createHash("sha256")
+    .update(JSON.stringify([language, texts]))
+    .digest("hex");
   const warm = [];
   let firstMs;
   let modelId;
@@ -60,7 +65,7 @@ export async function measureEmbedding(
       ["execution.started"],
       [
         "request.prepared",
-        { credentialsExcluded: true, request: { language, texts: [text] } },
+        { credentialsExcluded: true, request: { inputSha256 } },
       ],
     ]);
     await append([["request.dispatched"]]);
@@ -68,7 +73,13 @@ export async function measureEmbedding(
     let result;
     try {
       const start = now();
-      const raw = await backend.memoryEmbedTexts(language, [text]);
+      const raw = await backend.memoryEmbedTexts(language, texts, {
+        expectedWorkspacePath: workspace,
+        projectId: "default-project",
+        executionId,
+        operationId: executionId,
+        parentExecutionId: null,
+      });
       elapsed = now() - start;
       result = JSON.parse(raw);
       if (
