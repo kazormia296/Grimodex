@@ -22,7 +22,8 @@ export const isStoredHtml = (text: string): boolean =>
   STORED_HTML_START.test(text);
 
 let schema: Schema | null = null;
-const centralSchema = () => (schema ??= getSchema(getEditorExtensions()));
+export const centralSchema = () =>
+  (schema ??= getSchema(getEditorExtensions()));
 
 function plainTextDocument(text: string): JSONContent {
   return {

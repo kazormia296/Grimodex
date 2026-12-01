@@ -13,6 +13,7 @@ import type { CodexEntry } from "@/features/codex/api";
 import type { Snippet } from "@/features/snippets/api";
 import type { MapSticky, MapNodePosition } from "@/db/schema";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
+import { readSnippetBody } from "./snippetBodyReader";
 import { useTrashBinStore } from "./trashBinStore";
 import type {
   CodexEntryPayload,
@@ -247,11 +248,14 @@ export interface CaptureSnippetOpts {
 
 export function captureSnippetDeletion(opts: CaptureSnippetOpts): void {
   const { projectId, snippet, tempId } = opts;
-  const bodyText = extractPlainText(snippet.content ?? "");
+  const bodyText = readSnippetBody(snippet.content);
   // 本文が空の Snippet は保存しない。
   // タイトルはデフォルト名で常に埋まっているため判定に含めない。
   if (allBlank(bodyText)) return;
-  const bodyPreview = truncate(bodyText, BODY_PREVIEW_MAX);
+  const bodyPreview = truncate(
+    bodyText.replace(/\s+/g, " ").trim(),
+    BODY_PREVIEW_MAX,
+  );
   const previewText = truncate(snippet.title || bodyPreview, PREVIEW_TEXT_MAX);
 
   const payload: SnippetPayload = {
