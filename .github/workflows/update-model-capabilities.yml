@@ -57,6 +57,7 @@ jobs:
       # .ts の検証 module は Node 22.18 以降の型の除去で直接 import する。依存の install は要らない。
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
+          package-manager-cache: false
           node-version: 22
 
       - name: Fetch models.dev with byte and time limits
@@ -136,6 +137,7 @@ jobs:
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
+          package-manager-cache: false
           node-version: 22
 
       - name: Download the candidate snapshot
