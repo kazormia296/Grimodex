@@ -25,6 +25,10 @@ const h = vi.hoisted(() => ({
   /** true の間は項目の読込みを失敗させる。 */
   failRead: false,
   failPhaseRead: false,
+  /** true の間は要約とメモの保存を失敗させる。 */
+  failText: false,
+  /** 設定すると要約とメモの保存の応答を待たせる。 */
+  holdText: null as null | Promise<void>,
   /** 設定すると Phase の行の読込みの応答を待たせる。 */
   holdPhaseRead: null as null | Promise<void>,
   /** 設定すると本文の保存の応答を待たせる。 */
@@ -186,9 +190,22 @@ function installBridge() {
       }
       if (cmd === "codex_update") {
         const { content, summary, baseVersion } = args!.payload!;
+        const extra = args!.payload as {
+          notes?: string;
+          name?: string;
+          contextMode?: string;
+        };
         if (content !== undefined && h.hold) await h.hold;
+        if (
+          (summary !== undefined || extra.notes !== undefined) &&
+          h.holdText
+        ) {
+          await h.holdText;
+        }
         const version = Number(h.row!.version);
-        const failed = content !== undefined && h.failContent;
+        const failed =
+          (content !== undefined && h.failContent) ||
+          ((summary !== undefined || extra.notes !== undefined) && h.failText);
         const ok = !failed && Number(baseVersion) === version;
         h.saves.push({
           ...(content !== undefined ? { content: textOf(content) } : {}),
@@ -207,6 +224,11 @@ function installBridge() {
           ...h.row,
           ...(content !== undefined ? { content } : {}),
           ...(summary !== undefined ? { summary } : {}),
+          ...(extra.notes !== undefined ? { notes: extra.notes } : {}),
+          ...(extra.name !== undefined ? { name: extra.name } : {}),
+          ...(extra.contextMode !== undefined
+            ? { contextMode: extra.contextMode }
+            : {}),
           version: version + 1,
         };
         return {
@@ -257,6 +279,8 @@ async function setup(width: number, options: { phase?: boolean } = {}) {
   h.failContent = false;
   h.failRead = false;
   h.failPhaseRead = false;
+  h.failText = false;
+  h.holdText = null;
   h.holdPhaseRead = null;
   h.hold = null;
   h.phase = options.phase
@@ -1100,6 +1124,198 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
       }, SAVED);
       await sleep(1500);
       expect(h.saves.every((save) => save.ok)).toBe(true);
+    },
+    T,
+  );
+});
+
+describe("幅を切り替える直前に打った、遅れて保存する欄", () => {
+  type Setup = Awaited<ReturnType<typeof setup>>;
+  const field = (s: Setup, id: string) =>
+    s.view.getByTestId(id) as HTMLTextAreaElement;
+  const tab = (s: Setup, id: string) =>
+    userEvent.click(s.view.getByTestId(`detail-tab-${id}`));
+  const summaryState = (s: Setup) => ({
+    screen: field(s, "codex-detail-summary").value,
+    db: h.row!.summary,
+  });
+  /** ほかの項目の、その場で保存する操作。着地すると未保存の印が消える。 */
+  const changeContextMode = async (s: Setup) => {
+    await tab(s, "tracking");
+    await userEvent.selectOptions(
+      s.view.getByTestId("context-mode-selector"),
+      "suppress",
+    );
+    await waitFor(() => expect(h.row!.contextMode).toBe("suppress"), {
+      interval: 10,
+    });
+  };
+  const open = async (width: number) => {
+    const s = await setup(width);
+    if (width === WIDE) await s.centralReady("start.");
+    else await s.detailReady("start.");
+    return s;
+  };
+  const narrowed = async (s: Setup) => {
+    s.resize(NARROW);
+    await waitFor(() => expect(s.central()).toBeUndefined());
+    await sleep(500);
+  };
+  const widened = async (s: Setup) => {
+    s.resize(WIDE);
+    await s.centralReady("start.");
+  };
+
+  it(
+    "要約を打ってすぐ狭くしても、画面と DB に残る",
+    async () => {
+      const s = await open(WIDE);
+      await userEvent.type(field(s, "codex-detail-summary"), "S1");
+      await narrowed(s);
+      await sleep(2000);
+      expect(summaryState(s)).toEqual({ screen: "S1", db: "S1" });
+      expect(h.saves.every((save) => save.ok)).toBe(true);
+    },
+    T,
+  );
+
+  it.each(["広→狭", "狭→広"])(
+    "要約を打ち、ほかの項目を保存してすぐ%sにしても、要約が残る",
+    async (direction) => {
+      const s = await open(direction === "広→狭" ? WIDE : NARROW);
+      await userEvent.type(field(s, "codex-detail-summary"), "S1");
+      await changeContextMode(s);
+      await tab(s, "details");
+      if (direction === "広→狭") await narrowed(s);
+      else await widened(s);
+      await sleep(2000);
+      expect(summaryState(s)).toEqual({ screen: "S1", db: "S1" });
+      expect(h.saves.every((save) => save.ok)).toBe(true);
+    },
+    T,
+  );
+
+  it(
+    "メモを打ち、ほかの項目を保存してすぐ狭くしても、メモが残る",
+    async () => {
+      const s = await open(WIDE);
+      await tab(s, "research");
+      await waitFor(() => expect(s.detail()).toBeDefined());
+      await s.typeAtEnd(s.detail()!, "(M1)");
+      await changeContextMode(s);
+      await narrowed(s);
+      await sleep(2500);
+      await tab(s, "research");
+      await waitFor(() => expect(s.detail()).toBeDefined());
+      await sleep(300);
+      expect({
+        screen: s.detail()!.state.doc.textContent,
+        db: String(h.row!.notes).includes("(M1)"),
+      }).toEqual({ screen: "(M1)", db: true });
+    },
+    T,
+  );
+
+  it.each(["広い表示で打つ", "狭い表示で打って広くする"])(
+    "要約の保存が失敗したまま狭くしても、打った要約は欄に残る（%s）",
+    async (start) => {
+      const wideFirst = start === "広い表示で打つ";
+      const s = await open(wideFirst ? WIDE : NARROW);
+      h.failText = true;
+      await userEvent.type(field(s, "codex-detail-summary"), "S1");
+      await changeContextMode(s);
+      await tab(s, "details");
+      if (!wideFirst) await widened(s);
+      await narrowed(s);
+      await sleep(1500);
+      expect(summaryState(s)).toEqual({ screen: "S1", db: "" });
+      h.failText = false;
+      await userEvent.type(field(s, "codex-detail-summary"), "{End}S2");
+      await waitFor(() => expect(h.row!.summary).toBe("S1S2"), SAVED);
+    },
+    T,
+  );
+
+  it(
+    "読み直しの途中に打ち、ほかの項目を保存しても、打った要約は欄に残る",
+    async () => {
+      const s = await open(WIDE);
+      let release!: () => void;
+      h.holdPhaseRead = new Promise<void>((resolve) => (release = resolve));
+      s.resize(NARROW);
+      await sleep(300);
+      // 項目の行は読み終えている。ここからの保存は読んだ行に無い。
+      h.failText = true;
+      await userEvent.type(field(s, "codex-detail-summary"), "S1");
+      await changeContextMode(s);
+      await tab(s, "details");
+      h.holdPhaseRead = null;
+      release();
+      await sleep(1500);
+      expect(summaryState(s)).toEqual({ screen: "S1", db: "" });
+    },
+    T,
+  );
+
+  it(
+    "読む前の保存が遅い間に要約を打ち、ほかの項目を変えても、要約が残る",
+    async () => {
+      const s = await open(WIDE);
+      await tab(s, "research");
+      await waitFor(() => expect(s.detail()).toBeDefined());
+      await s.typeAtEnd(s.detail()!, "(M1)");
+      await tab(s, "details");
+      let release!: () => void;
+      h.holdText = new Promise<void>((resolve) => (release = resolve));
+      s.resize(NARROW);
+      await sleep(200);
+      // 要約の書き切りは済み、メモの保存を待っている間に打つ。ほかの項目の保存は
+      // この後に並び、着地すると未保存の印が消える。
+      await userEvent.type(field(s, "codex-detail-summary"), "S1");
+      await tab(s, "tracking");
+      await userEvent.selectOptions(
+        s.view.getByTestId("context-mode-selector"),
+        "suppress",
+      );
+      await tab(s, "details");
+      h.holdText = null;
+      release();
+      await sleep(2000);
+      expect(summaryState(s)).toEqual({ screen: "S1", db: "S1" });
+    },
+    T,
+  );
+
+  it(
+    "Phase の要約を打ってすぐ狭くしても、画面と DB に残る",
+    async () => {
+      const s = await setup(WIDE, { phase: true });
+      await s.centralReady("phase.");
+      const summary = () =>
+        s.view.getByPlaceholderText(
+          i18n.t("codex.detail.phaseSummaryPlaceholder"),
+        ) as HTMLTextAreaElement;
+      await userEvent.type(summary(), "P1");
+      await narrowed(s);
+      await sleep(2000);
+      expect({
+        screen: summary().value,
+        db: h.phase!.summaryOverride,
+      }).toEqual({ screen: "P1", db: "P1" });
+    },
+    T,
+  );
+
+  it(
+    "確定前の名前は、またぐと DB の名前に戻る",
+    async () => {
+      const s = await open(WIDE);
+      await userEvent.type(field(s, "codex-detail-name"), "X");
+      await narrowed(s);
+      expect({
+        name: field(s, "codex-detail-name").value,
+        saved: h.row!.name,
+      }).toEqual({ name: "N", saved: "N" });
     },
     T,
   );

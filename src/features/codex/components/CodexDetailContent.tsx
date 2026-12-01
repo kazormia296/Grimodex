@@ -681,6 +681,14 @@ export function CodexDetailContent({
         await writeTailRef.current;
       },
       loadBodyAfterCenter: async () => {
+        // 遅れて保存する欄を書き切ってから読む。未保存の印は、ほかの項目の保存が
+        // 着地すると消えるので当てにしない。
+        const generation = editGenerationRef.current;
+        const flushed = await Promise.allSettled([
+          flushSummarySave(),
+          flushNotesSave(),
+        ]);
+        await writeTailRef.current;
         const latest = await getCodexEntry(getCurrentProjectId(), entry.id);
         await usePhaseStore.getState().loadPhasesForEntry(entry.id);
         return () => {
@@ -692,7 +700,11 @@ export function CodexDetailContent({
             ];
           // 読んだ後にこの欄の保存が着地すると、読んだ行は版もほかの欄も古い。
           const outdated = latest.version < loadedVersionRef.current;
-          if (outdated || dirty?.has(editorInstanceIdRef.current)) {
+          // 書けなかった下書きと、読む間に打った分は DB に無い。
+          const unsaved =
+            flushed.some((result) => result.status === "rejected") ||
+            generation !== editGenerationRef.current;
+          if (unsaved || outdated || dirty?.has(editorInstanceIdRef.current)) {
             // 今の欄を残して本文だけ替える。版は保存の通知で進む。
             contentRef.current =
               !latest.content || latest.content === "{}" ? "" : latest.content;
