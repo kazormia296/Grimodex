@@ -17,6 +17,7 @@ import {
   createAgentApprovalExchange,
   type AgentApprovalPendingInfo,
 } from "./agentApprovalExchange.js";
+import { createMainAgentApprovalExchange } from "./agentApprovalMainReads.js";
 import { createAgentApprovalTargetReader } from "./agentApprovalTargetReader.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type {
@@ -30,6 +31,7 @@ import {
   consumeAndBindAgentAuthorityCapability,
   isAgentToolPolicyAllowed,
   prepareAgentAuthorityCapability,
+  recordLegacyAgentResponse,
 } from "./ipc.js";
 import { createMainReadDb } from "./mastraRead/db.js";
 import { createProfileEgressGate } from "./profileEgress.js";
@@ -455,6 +457,214 @@ describe("AgentRun recorder against the real Native addon", () => {
   });
 
   it.each([
+    "allowed",
+    "body disabled",
+    "invalid policy",
+    "target deleted",
+    "origin closed",
+    "workspace closed",
+    "closed before notification",
+  ])(
+    "rereads the originating project's policy and tree target on approval: %s",
+    async (scenario) => {
+      const fixture = await openFixture({
+        toolInputDigest: agentToolInputDigest,
+      });
+      const { native, recorder, turn, openResult, workspacePath } = fixture;
+      const { senderId, projectId } = turn;
+      const profile = await createProfileEgressGate(native);
+      profile.observeWorkspaceOpenResult?.(openResult, workspacePath);
+      const identity = profile.issueCallerIdentity(senderId);
+      const dbExecute = vi.fn(
+        (...args: Parameters<NapiBackendLike["dbExecute"]>) =>
+          native.dbExecute(...args),
+      );
+      const { rows } = JSON.parse(
+        await native.dbExecute(
+          "SELECT id, version FROM tree_nodes WHERE project_id = ? AND node_type='scene' ORDER BY id LIMIT 1",
+          [projectId],
+          "get",
+        ),
+      ) as { rows: { id: string; version: number }[] };
+      const node = rows[0]!;
+      const modelInput = {
+        kind: "reorganize",
+        ops: [
+          {
+            op: "create",
+            tempId: "tmp:new",
+            nodeType: "scene",
+            parentRef: null,
+            title: "Scene",
+            synopsis: "Synopsis",
+          },
+          { op: "rename", nodeId: node.id, title: "Revised" },
+        ],
+      };
+      const call = {
+        senderId,
+        projectId,
+        executionId: "tree-execution",
+        toolCallId: "tree-call",
+        toolName: "apply_ai_tree_plan",
+        modelInput,
+        chatMessageId: turn.assistantMessageId,
+        model: turn.modelId,
+      };
+      await recordToolCall(fixture, call, modelInput);
+      const run = recorder.resolveRun(call);
+      if (run.kind !== "recorded") throw new Error("expected a recorded Run");
+      let closed = false;
+      let notify!: (value: AgentApprovalPendingInfo) => void;
+      const pending = new Promise<AgentApprovalPendingInfo>((resolve) => {
+        notify = resolve;
+      });
+      if (scenario === "closed before notification") {
+        const originalOpen = recorder.openApproval.bind(recorder);
+        vi.spyOn(recorder, "openApproval").mockImplementation(
+          async (...args) => {
+            const opened = await originalOpen(...args);
+            closed = true;
+            return opened;
+          },
+        );
+      }
+      const exchange = createMainAgentApprovalExchange(
+        {
+          projectId,
+          profile,
+          identity,
+          sender: { id: senderId, isDestroyed: () => closed },
+          backend: { dbExecute },
+        },
+        {
+          port: recorder,
+          onPending: notify,
+          newId: () => "tree-approval",
+          setTimer: () => () => {},
+        },
+      );
+      expect(
+        await exchange.observeResponse({ ...call, projectId: "different" }),
+      ).toBeNull();
+      expect(
+        await exchange.observeResponse({ ...call, senderId: senderId + 1 }),
+      ).toBeNull();
+      expect(dbExecute).not.toHaveBeenCalled();
+      const openApproval = await exchange.observeResponse(call);
+      if (!openApproval) throw new Error("expected an observed tree target");
+      // Mutating the provider's object after the response must never change
+      // the policy axes or the arguments compared against the durable ledger.
+      modelInput.ops.splice(0, 1);
+      const controller = new AbortController();
+      const outcome = openApproval(run, controller.signal);
+      try {
+        if (scenario === "closed before notification") {
+          expect(await Promise.race([pending, outcome])).toEqual({
+            kind: "aborted",
+          });
+          return;
+        }
+        expect(await Promise.race([pending, outcome])).toMatchObject({
+          interactionId: "tree-approval",
+        });
+        if (scenario === "body disabled" || scenario === "invalid policy") {
+          const policy =
+            scenario === "invalid policy"
+              ? "{}"
+              : JSON.stringify({
+                  preset: "custom",
+                  toggles: {
+                    chat: true,
+                    bodyWrite: false,
+                    analysis: true,
+                    structureWrite: true,
+                    knowledgeWrite: true,
+                  },
+                });
+          const { rows } = JSON.parse(
+            await native.dbExecute(
+              "SELECT updated_at FROM projects WHERE id = ?",
+              [projectId],
+              "get",
+            ),
+          ) as { rows: { updated_at: string }[] };
+          await native.projectPatch!(
+            bindCanonicalAuthorityContext(
+              {
+                projectId,
+                requestId: "policy-change",
+                sessionId: "author",
+                writerSessionId: "author",
+                baseUpdatedAt: rows[0]!.updated_at,
+                updatedAt: new Date().toISOString(),
+                patch: { aiPolicy: policy },
+              },
+              "human-direct",
+            ),
+          );
+        } else if (scenario === "target deleted") {
+          await native.treeNodeDelete(
+            bindCanonicalAuthorityContext(
+              {
+                projectId,
+                sessionId: "author",
+                requestId: "author-deletes-target",
+                nodeId: node.id,
+              },
+              "human-direct",
+            ),
+          );
+        } else if (scenario === "origin closed") {
+          closed = true;
+        } else if (scenario === "workspace closed") {
+          await native.shutdownWorkspaceLifecycle();
+          profile.observeBackendEvent?.(
+            "workspace:lifecycle-state",
+            JSON.parse(await native.getWorkspaceLifecycleView!()),
+          );
+          expect(profile.isIssuedCallerIdentity(identity)).toBe(false);
+        }
+        const ownerLost = closed || scenario === "workspace closed";
+        expect(
+          exchange.resolve({
+            senderId,
+            projectId,
+            interactionId: "tree-approval",
+            decision: scenario === "workspace closed" ? "rejected" : "approved",
+          }),
+        ).toBe(ownerLost ? "unknown" : "accepted");
+        const kind = ownerLost
+          ? "aborted"
+          : scenario === "allowed"
+            ? "approved"
+            : "superseded";
+        const decision = await outcome;
+        expect(decision).toMatchObject({ kind });
+        if (decision.kind === "approved") {
+          expect(decision.grant).toMatchObject({
+            capability: expect.any(String),
+            executionId: call.executionId,
+          });
+        } else {
+          expect(decision).not.toHaveProperty("grant");
+        }
+        const policyReads = dbExecute.mock.calls.filter(([sql]) =>
+          sql.includes("SELECT ai_policy"),
+        );
+        expect(policyReads).toHaveLength(ownerLost ? 1 : 2);
+        for (const [, params, , caller] of policyReads) {
+          expect(params).toEqual([projectId]);
+          expect(caller).toBe(JSON.stringify(identity));
+        }
+      } finally {
+        controller.abort();
+        await outcome;
+      }
+    },
+  );
+
+  it.each([
     {
       changeRelation: true,
       outcome: "preserves the event when a child changes",
@@ -729,6 +939,71 @@ describe("AgentRun recorder against the real Native addon", () => {
       controller.abort();
       await request;
     }
+  });
+
+  it("writes the observed legacy response and only a child research execution ID to the real ledger", async () => {
+    const { native, recorder, turn, runId } = await openFixture();
+    const call = {
+      type: "tool_use",
+      id: "read",
+      name: "get_scene",
+      input: { sceneId: "s" },
+    };
+    const auditContext = {
+      operationId: turn.operationId,
+      projectId: turn.projectId,
+      executionId: "primary",
+      pathId: "chat_agent_main",
+    };
+    const reply = {
+      blocks: [{ type: "text", text: "assistant text" }, call],
+      stopReason: "tool_use",
+    };
+    expect(
+      await recordLegacyAgentResponse(
+        recorder,
+        turn.senderId,
+        { auditContext, chatMessageId: turn.assistantMessageId },
+        reply,
+        "model",
+      ),
+    ).toBe(true);
+    expect(await readLedger(native, runId)).toEqual([
+      expect.objectContaining({
+        executionId: "primary",
+        toolCallId: "read",
+        name: "get_scene",
+        canonicalArgs: call.input,
+        model: "model",
+      }),
+    ]);
+    expect(
+      await recordLegacyAgentResponse(
+        recorder,
+        turn.senderId,
+        {
+          auditContext: {
+            ...auditContext,
+            pathId: "agent_research_subagent",
+            executionId: "child",
+          },
+        },
+        reply,
+        "model",
+      ),
+    ).toBe(true);
+    expect(await readLedger(native, runId)).toHaveLength(1);
+    const wire = JSON.parse(
+      await native.dbExecute(
+        "SELECT audit_execution_ids FROM agent_runs WHERE run_id = ?",
+        [runId],
+        "all",
+      ),
+    );
+    expect(JSON.parse(wire.rows[0].audit_execution_ids)).toEqual([
+      "primary",
+      "child",
+    ]);
   });
 
   it("records a response, approves its tool, updates the ledger and finalizes", async () => {

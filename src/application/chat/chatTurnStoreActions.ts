@@ -994,6 +994,7 @@ function createChatTurnStoreActions(
             });
           });
           let agentLoopResult!: Awaited<ReturnType<typeof runAgentLoop>>;
+          let outputTruncatedForContinuation: boolean | undefined;
           try {
             const mastraResult = mastraTurnAttempt
               ? await mastraTurnAttempt.run({
@@ -1056,6 +1057,8 @@ function createChatTurnStoreActions(
             if (mastraResult?.kind === "cancelled") return;
             if (mastraResult?.kind === "completed") {
               agentLoopResult = mastraResult.result;
+              outputTruncatedForContinuation =
+                mastraResult.outputTruncatedForContinuation;
             } else {
               agentLoopResult = await runAgentLoop({
                 messages: agentMsgs,
@@ -1216,7 +1219,11 @@ function createChatTurnStoreActions(
           }
 
           const reason = agentContinuationReason(
-            agentLoopResult,
+            {
+              outputTruncated:
+                outputTruncatedForContinuation ?? outputTruncated,
+              stoppedReason: agentLoopResult.stoppedReason,
+            },
             agentModeForThisSend && !stoppedAgentTurnCanFinalize,
           );
           if (reason) {
@@ -1279,20 +1286,21 @@ function createChatTurnStoreActions(
           // 実際に使用したモデル（xprov / agent ロール / chat 一時 override）を
           // 完了payloadへ固定し、retryでも同じID・同じ値を使用する。
           const agentModel = currentModel || undefined;
-          const recoverableAgentAssistant =
-            lastMsg?.role === "assistant" &&
-            (lastMsg.content || outputTruncated) &&
-            sessionIdForPersist
-              ? {
-                  ...lastMsg,
-                  sessionId: sessionIdForPersist,
-                  model: agentModel ?? null,
-                  tokensIn: agentTokensIn ?? null,
-                  tokensOut: agentTokensOut ?? null,
-                  metadata: finalAgentMetadata,
-                }
-              : undefined;
-          const persistAgentTurn = recovery.createAgentTurnPersistence({
+          const assistantForPersistence =
+            mastraTurnAdmitted &&
+            transportStarted &&
+            !stoppedAgentTurnCanFinalize
+              ? (mastraTurnAttempt?.recoverAssistant(
+                  lastMsg,
+                  agentLoopResult.finalText ||
+                    (outputTruncated ? "" : undefined),
+                  agentModel,
+                  finalAgentMetadata,
+                ) ?? lastMsg)
+              : lastMsg;
+          // 表示先から消えた返信は保存用に復元する。
+          // 使用量と題名の確定には、従来どおり表示中の行を使う。
+          await recovery.persistAgentTurn({
             sessionId: sessionIdForPersist,
             userMetadata,
             promptSnapshot,
@@ -1301,7 +1309,7 @@ function createChatTurnStoreActions(
             model: currentModel || null,
             route: turnRoute,
             assistantRow,
-            lastMessage: lastMsg,
+            lastMessage: assistantForPersistence,
             agentModel,
             agentTokensIn,
             agentTokensOut,
@@ -1327,14 +1335,6 @@ function createChatTurnStoreActions(
                 contextPlanDigest: agentContextPlanDigest,
                 titleLanguage: projectCtx?.language ?? "ja",
               }),
-          });
-          await persistCompletedTurn({
-            retry: persistAgentTurn,
-            sessionId: sessionIdForPersist,
-            ...(userMetadata ? { userMetadata } : {}),
-            ...(recoverableAgentAssistant
-              ? { assistantMessage: recoverableAgentAssistant }
-              : {}),
           });
         } catch (caught) {
           let e: unknown = caught;

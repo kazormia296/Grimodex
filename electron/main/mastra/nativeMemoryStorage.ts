@@ -220,7 +220,8 @@ export class NativeMemoryStorage extends MemoryStorage {
   }
 
   async listMessages(args: Parameters<MemoryStorage["listMessages"]>[0]) {
-    const { threadId, resourceId, page, perPage, orderBy, filter } = args;
+    const { threadId, resourceId, page, perPage, orderBy, filter, include } =
+      args;
     return decode<Awaited<ReturnType<MemoryStorage["listMessages"]>>>(
       await this.backend.memoryMessageRead({
         operation: "list",
@@ -235,6 +236,7 @@ export class NativeMemoryStorage extends MemoryStorage {
         ...(filter?.metadata === undefined
           ? {}
           : { metadata: filter.metadata }),
+        ...(include?.length ? { include } : {}),
       }),
       "messages",
     );

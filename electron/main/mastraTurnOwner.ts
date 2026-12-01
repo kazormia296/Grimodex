@@ -936,6 +936,7 @@ export function createMastraTurnOwner(
     backend: MastraTurnBackend,
     credentials: { readonly settings: unknown; readonly apiKey: string },
     capabilities: Map<string, AgentWireCapabilityGrant>,
+    announceSendAccepted: () => void,
   ): AgentSend => {
     return async (args: AgentWireArgs) => {
       assertActionLive(turn);
@@ -949,6 +950,8 @@ export function createMastraTurnOwner(
       // Settings and the key were resolved once, before the turn began
       // (`start`): a run that cannot be sent is never begun (DR-MP3-13).
       const { settings, apiKey } = credentials;
+      // The adapter has finished the audit appends, and the turn is still live.
+      announceSendAccepted();
       turn.nativeInFlight += 1;
       let pending: Promise<string>;
       try {
@@ -1804,22 +1807,26 @@ export function createMastraTurnOwner(
         route: request.route as unknown as AgentRoute,
         systemCacheSegments: request.systemCacheSegments,
         systemVolatileTail: request.systemVolatileTail,
-        send: sendFor(turn, backend, credentials, writeCapabilities),
-        audit: guardedSink(turn),
-        assertSendAllowed: async ({ sendIndex }) => {
-          await assertTurnAuthority(turn, backend);
-          turn.assertCurrentMemoryRun?.();
+        send: sendFor(turn, backend, credentials, writeCapabilities, () => {
           const prepared = preparedSendProgress;
-          if (prepared?.sendIndex !== sendIndex) {
+          if (prepared === null) {
             throw new Error("MASTRA_AGENT_SEND_PROGRESS_MISSING");
           }
           preparedSendProgress = null;
           progress.send({
             kind: "send-accepted",
-            sendIndex: sendIndex + 1,
+            sendIndex: prepared.sendIndex + 1,
             usage: prepared.usage,
             cacheDowngradeReason: prepared.cacheDowngradeReason,
           });
+        }),
+        audit: guardedSink(turn),
+        assertSendAllowed: async ({ sendIndex }) => {
+          await assertTurnAuthority(turn, backend);
+          turn.assertCurrentMemoryRun?.();
+          if (preparedSendProgress?.sendIndex !== sendIndex) {
+            throw new Error("MASTRA_AGENT_SEND_PROGRESS_MISSING");
+          }
         },
         toolDefinitions,
         bindings: request.tools.map(
