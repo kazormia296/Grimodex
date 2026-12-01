@@ -250,3 +250,76 @@ export function pressHistoryKey(editor: Editor, key: "z" | "y"): void {
     }),
   );
 }
+
+/** 平文の本文と、その行（空の行は空の段落）。 */
+export const PLAIN_BODIES: ReadonlyArray<{
+  name: string;
+  raw: string;
+  lines: string[];
+}> = [
+  {
+    name: "単独の改行の地の文",
+    raw: "案は二つ。\n一つ目は雨の場面。\n二つ目は夜の場面。",
+    lines: ["案は二つ。", "一つ目は雨の場面。", "二つ目は夜の場面。"],
+  },
+  {
+    name: "空行区切り",
+    raw: "一段目\n\n二段目\n\n\n三段目",
+    lines: ["一段目", "", "二段目", "", "", "三段目"],
+  },
+  {
+    name: "Markdown の記号",
+    raw: "# 見出し\n- 項目\n\n**強調**",
+    lines: ["# 見出し", "- 項目", "", "**強調**"],
+  },
+  {
+    name: "独立した「[注]:」の行",
+    raw: "前の行\n\n[注]: これは注です\n\n後の行",
+    lines: ["前の行", "", "[注]: これは注です", "", "後の行"],
+  },
+  {
+    name: "「<英字」を含む行",
+    raw: "HP<MPの時は注意。\n<主人公>は逃げた。",
+    lines: ["HP<MPの時は注意。", "<主人公>は逃げた。"],
+  },
+  {
+    name: "字下げと連続する空白",
+    raw: "　全角の字下げ\n  半角の字下げ\n\tタブ  二つの空白  \n   ",
+    lines: ["　全角の字下げ", "  半角の字下げ", "\tタブ  二つの空白  ", "   "],
+  },
+  {
+    name: "CRLF と CR",
+    raw: "一行目\r\n二行目\r三行目\r\n",
+    lines: ["一行目", "二行目", "三行目", ""],
+  },
+  {
+    name: "{ で始まる壊れた JSON",
+    raw: "{壊れた本文",
+    lines: ["{壊れた本文"],
+  },
+  { name: "JSON の配列", raw: "[1]", lines: ["[1]"] },
+  {
+    name: "本文の doc でない JSON の object",
+    raw: '{"名前":"灯","役割":"主人公"}',
+    lines: ['{"名前":"灯","役割":"主人公"}'],
+  },
+  { name: "JSON として読める数", raw: "2026", lines: ["2026"] },
+  { name: "JSON として読める真偽値", raw: "true", lines: ["true"] },
+  {
+    name: "block でない開きタグ",
+    raw: "<pro>の話\n<br>改行",
+    lines: ["<pro>の話", "<br>改行"],
+  },
+];
+
+/** 本文の最上位の並び。段落は text node の列、段落でなければ node の名前。 */
+export function lineShape(json: JSONContent): Array<string[] | string> {
+  return (json.content ?? []).map((node) =>
+    node.type === "paragraph"
+      ? (node.content ?? []).map((child) => child.text ?? `(${child.type})`)
+      : (node.type ?? ""),
+  );
+}
+
+export const expectedShape = (lines: string[]): string[][] =>
+  lines.map((line) => (line ? [line] : []));
