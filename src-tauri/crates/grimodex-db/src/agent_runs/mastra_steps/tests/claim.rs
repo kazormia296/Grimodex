@@ -148,6 +148,129 @@ fn synthetic_memory_claim_transfers_the_committed_step_once() {
 }
 
 #[test]
+fn synthetic_memory_claim_preserves_pending_approval_on_reopen() {
+    use crate::agent_runs::{
+        get_pending_approval, immediate, open_approval, read_ledger, update_tool_call,
+        AnalysisReadBasisEntryV1, AnalysisReadBasisRevision, CapabilityState, ClaimAnswer,
+        ExecutionState, OpenApproval, ToolCallUpdate,
+    };
+    use crate::agent_runs_schema_tests::{approval, record_tools, temp_workspace};
+
+    let workspace = temp_workspace();
+    let path = workspace.join("grimodex.db");
+    let db = Database::new(&path).unwrap();
+    db.migrate().unwrap();
+    seed_sessions(&db);
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO tree_nodes(id,project_id,node_type,title,content,version)
+             VALUES('scene','p','scene','Scene','original',1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let run = run_start("approval-trial", "s", RunRoute::Mastra, true);
+    let admission = ResumeRoutes::SyntheticMemoryRun(run.run_id.into());
+    let lease = try_lock_owner(&workspace, run.execution_owner).unwrap();
+    start_run_with_routes(&db, &run, &admission).unwrap();
+    record_tools(&db, run.run_id, run.execution_owner, &["tool"]);
+    let basis = [AnalysisReadBasisEntryV1 {
+        source_kind: "scene".into(),
+        source_id: "scene".into(),
+        revision: AnalysisReadBasisRevision::Version("1".into()),
+    }];
+    let opening = OpenApproval {
+        target_basis: Some(&basis),
+        ..approval("pending", run.run_id, run.execution_owner, 0)
+    };
+    update_tool_call(
+        &db,
+        ToolCallUpdate {
+            run_id: run.run_id,
+            owner: run.execution_owner,
+            execution_id: opening.execution_id,
+            tool_call_id: opening.tool_call_id,
+            main_owned_provenance_id: None,
+            capability_state: Some(CapabilityState::AwaitingApproval),
+            execution_state: None,
+        },
+    )
+    .unwrap();
+    let waiting = open_approval(&db, &opening).unwrap();
+    assert_eq!(waiting.status, "waiting_approval");
+    let pending = get_pending_approval(&db, run.run_id).unwrap().unwrap();
+    assert_eq!(pending.interaction_id, opening.interaction_id);
+    assert_eq!(pending.target_basis.as_deref(), Some(basis.as_slice()));
+    drop(db);
+    drop(lease);
+
+    let db = Database::new(&path).unwrap();
+    let recovered = recover_owner(&db, &workspace, run.execution_owner, 0, &[]).unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].run_id, run.run_id);
+    assert_eq!(recovered[0].outcome, RecoveryOutcome::Interrupted);
+    let claim = || request(run.run_id, run.execution_owner, recovered[0].version);
+    let answer = ClaimAnswer {
+        interaction_id: &pending.interaction_id,
+        expected_version: pending.version,
+        resolution: "approved",
+    };
+    rejected(
+        claim_run_with_routes(
+            &db,
+            ClaimRequest {
+                answer: Some(&answer),
+                ..claim()
+            },
+            &admission,
+        ),
+        "AGENT_RUN_APPROVAL_ANSWER_NOT_ALLOWED",
+    );
+    let claimed = claim_run_with_routes(&db, claim(), &admission)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.run_id, run.run_id);
+    assert_eq!(claimed.status, "waiting_approval");
+    assert_eq!(claimed.version, recovered[0].version + 1);
+    assert_eq!(
+        get_pending_approval(&db, run.run_id).unwrap(),
+        Some(pending)
+    );
+    let ledger = immediate(&db, |tx| read_ledger(tx, run.run_id, "next", false)).unwrap();
+    assert_eq!(ledger.len(), 1);
+    assert!(matches!(
+        ledger[0].capability_state,
+        CapabilityState::AwaitingApproval
+    ));
+    assert!(matches!(ledger[0].execution_state, ExecutionState::Pending));
+    assert_eq!(
+        scalar::<i64>(
+            &db,
+            "SELECT count(*) FROM tree_nodes WHERE id='scene' AND project_id='p'
+            AND content='original' AND version=1"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar::<i64>(
+            &db,
+            "SELECT count(*) FROM undo_journal WHERE project_id='p'"
+        ),
+        0
+    );
+    assert_eq!(
+        scalar::<i64>(
+            &db,
+            "SELECT count(*) FROM change_events WHERE project_id='p'"
+        ),
+        0
+    );
+    drop(db);
+    std::fs::remove_dir_all(workspace).unwrap();
+}
+
+#[test]
 fn synthetic_memory_claim_keeps_l_only_released_and_scrubbed_runs_closed() {
     let db = fixture(); // "m" was started through normal admission.
     for (id, session, memory_turn) in [("only-l", "l-only", false), ("copy", "other", true)] {

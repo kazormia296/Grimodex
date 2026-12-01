@@ -69,7 +69,7 @@ fn ledger_entry(id: &str) -> LedgerEntry {
     }
 }
 
-fn record_tools(db: &Database, run_id: &str, owner: &str, ids: &[&str]) {
+pub(crate) fn record_tools(db: &Database, run_id: &str, owner: &str, ids: &[&str]) {
     agent_runs::append_tool_calls(
         db,
         run_id,
@@ -79,7 +79,7 @@ fn record_tools(db: &Database, run_id: &str, owner: &str, ids: &[&str]) {
     .expect("record tools before opening interaction");
 }
 
-fn approval<'a>(
+pub(crate) fn approval<'a>(
     interaction_id: &'a str,
     run_id: &'a str,
     owner: &'a str,
