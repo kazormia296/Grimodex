@@ -75,6 +75,7 @@ import {
 } from "@/features/editor/document/sceneSidecars";
 import { type SaveSnapshot } from "@/features/editor/document/mutationGate";
 import { useEditorDocumentSession } from "@/features/editor/document/useEditorDocumentSession";
+import { registerStandaloneKeepMine } from "@/features/editor/standaloneKeepMine";
 import {
   createEditorInstanceId,
   documentKeyFromBinding,
@@ -2375,6 +2376,15 @@ export function EditorPane({
   const handleReloadExternalEdit = useCallback(() => {
     cancel();
   }, [cancel]);
+
+  // Codex パネルの中央（standalone）は、詳細欄の帯の選択も受ける。
+  useEffect(() => {
+    if (phaseIdOverride === undefined || !activeLoadedDocumentKey) return;
+    return registerStandaloneKeepMine(
+      activeLoadedDocumentKey,
+      handleKeepExternalEdit,
+    );
+  }, [activeLoadedDocumentKey, handleKeepExternalEdit, phaseIdOverride]);
 
   // 変換（IME）が終わったとき・editor が blur したときに、変換中で遅らせた
   // 伏線 mark の baseVersion の更新と peer の保存の通知を適用する（EAR-7）。

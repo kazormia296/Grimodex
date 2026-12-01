@@ -1,0 +1,949 @@
+/**
+ * Codex パネルの広い表示（1200px 以上）で、同じ本文を中央と詳細欄の 2 か所から書かない。
+ *
+ * 実物：CodexManagementPanel、EditorPane、CodexDetailContent、DetailsTab、
+ * CodexContentEditor、store、api、useAutoSave、ResizeObserver（実 Chromium の幅）。
+ * 偽物：native の IPC（版の一致だけを見る）と、一覧側の報告 2 つ。
+ */
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { userEvent } from "vitest/browser";
+import type { Editor as TiptapEditor } from "@tiptap/core";
+import { getTableColumns } from "drizzle-orm";
+import i18next from "i18next";
+import { toast } from "sonner";
+
+const h = vi.hoisted(() => ({
+  editors: [] as unknown[],
+  row: null as null | Record<string, unknown>,
+  /** Phase の試験だけが持つ Phase の行。 */
+  phase: null as null | Record<string, unknown>,
+  /** codex_update の記録。 */
+  saves: [] as { content?: string; summary?: string; ok: boolean }[],
+  /** true の間は本文の保存を失敗させる。 */
+  failContent: false,
+  /** true の間は項目の読込みを失敗させる。 */
+  failRead: false,
+  failPhaseRead: false,
+  /** 設定すると本文の保存の応答を待たせる。 */
+  hold: null as null | Promise<void>,
+  seq: 0,
+}));
+
+vi.mock("@tiptap/react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@tiptap/react")>();
+  const { useEffect } = await import("react");
+  return {
+    ...actual,
+    useEditor: (config: Record<string, unknown>, deps?: unknown[]) => {
+      const editor = actual.useEditor(config as never, deps as never);
+      useEffect(() => {
+        if (editor && !h.editors.includes(editor)) h.editors.push(editor);
+      }, [editor]);
+      return editor;
+    },
+  };
+});
+
+// 本文と関係のない一覧側の報告は出さない。
+vi.mock("./CodexCandidatesReport", () => ({
+  CodexCandidatesReport: () => null,
+}));
+vi.mock("./CodexIntegrityReport", () => ({
+  CodexIntegrityReport: () => null,
+}));
+
+import { CodexManagementPanel } from "./CodexManagementPanel";
+import { useCodexStore } from "./codexStore";
+import type { CodexEntry } from "./api";
+import { codexEntries, codexEntryPhases } from "@/db/schema";
+import { usePhaseStore } from "./phaseStore";
+import { buildSceneTimeIndex } from "./context/sceneTimeIndex";
+import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import { useProjectStore } from "@/features/project/projectStore";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import { useSceneContentStore } from "@/features/editor/sceneContentStore";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { _resetDocumentSaveCoordinatorForTests } from "@/features/editor/document/documentSaveCoordinator";
+import { _resetRetainedEditorRecoveryDraftsForTests } from "@/features/editor/editorSaveRegistry";
+import { useFocusedContentEditorStore } from "@/store/focusedContentEditorStore";
+import i18n from "@/lib/i18n";
+
+const PROJECT_ID = "project-1";
+const WIDE = 1400;
+const NARROW = 800;
+
+const doc = (text: string) =>
+  JSON.stringify({
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+  });
+
+function textOf(content: unknown): string {
+  const walk = (n: { text?: string; content?: unknown[] }): string =>
+    n.text ?? (n.content ?? []).map((c) => walk(c as never)).join("");
+  return walk(JSON.parse(content as string));
+}
+const dbText = () => textOf(h.row!.content);
+const sleep = (ms: number) =>
+  act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  });
+
+function installBridge() {
+  (window as unknown as { grimodex: unknown }).grimodex = {
+    shell: "electron",
+    emit: async () => {},
+    listen: async () => () => {},
+    invoke: async (
+      cmd: string,
+      args?: {
+        sql?: string;
+        payload?: {
+          content?: string;
+          summary?: string;
+          baseVersion?: number;
+        };
+      },
+    ) => {
+      if (cmd === "db_execute") {
+        const sql = args?.sql ?? "";
+        const columns = Object.entries(getTableColumns(codexEntries));
+        if (/^select "project_id" from "codex_entries"/.test(sql)) {
+          return { ok: true, value: { rows: [{ project_id: PROJECT_ID }] } };
+        }
+        // 全列を読む問い合わせにだけ行を返す（値は列の順で対応する）。
+        if (
+          /from "codex_entries"/.test(sql) &&
+          columns.every(([, column]) => sql.includes(`"${column.name}"`)) &&
+          h.row
+        ) {
+          if (h.failRead) return { ok: false, error: "read failed" };
+          const row: Record<string, unknown> = {};
+          for (const [key, column] of columns) {
+            row[column.name] = key in h.row ? h.row[key] : null;
+          }
+          return { ok: true, value: { rows: [row] } };
+        }
+        const phaseColumns = Object.entries(getTableColumns(codexEntryPhases));
+        if (/from "codex_entry_phases"/.test(sql) && h.phase) {
+          if (h.failPhaseRead) return { ok: false, error: "read failed" };
+          const row: Record<string, unknown> = {};
+          for (const [key, column] of phaseColumns) {
+            row[column.name] = h.phase[key] ?? null;
+          }
+          return { ok: true, value: { rows: [row] } };
+        }
+        return { ok: true, value: { rows: [] } };
+      }
+      if (
+        cmd === "codex_mutate" &&
+        (args?.payload as { operation?: string }).operation ===
+          "phase.update" &&
+        h.phase
+      ) {
+        const { contentOverride, summaryOverride, baseVersion } = args!
+          .payload as {
+          contentOverride?: string;
+          summaryOverride?: string;
+          baseVersion?: number;
+        };
+        if (contentOverride !== undefined && h.hold) await h.hold;
+        const version = Number(h.phase.version);
+        const ok = Number(baseVersion) === version;
+        h.saves.push({
+          ...(contentOverride !== undefined
+            ? { content: textOf(contentOverride) }
+            : {}),
+          ...(summaryOverride !== undefined
+            ? { summary: summaryOverride }
+            : {}),
+          ok,
+        });
+        if (!ok) return { ok: false, error: "version conflict" };
+        h.phase = {
+          ...h.phase,
+          ...(contentOverride !== undefined ? { contentOverride } : {}),
+          ...(summaryOverride !== undefined ? { summaryOverride } : {}),
+          version: version + 1,
+        };
+        return { ok: true, value: null };
+      }
+      if (cmd === "timelapse_append_batch") {
+        h.seq += 1;
+        return { ok: true, value: { tailSequence: h.seq } };
+      }
+      if (cmd === "codex_update") {
+        const { content, summary, baseVersion } = args!.payload!;
+        if (content !== undefined && h.hold) await h.hold;
+        const version = Number(h.row!.version);
+        const failed = content !== undefined && h.failContent;
+        const ok = !failed && Number(baseVersion) === version;
+        h.saves.push({
+          ...(content !== undefined ? { content: textOf(content) } : {}),
+          ...(summary !== undefined ? { summary } : {}),
+          ok,
+        });
+        if (!ok) {
+          return {
+            ok: false,
+            error: failed
+              ? "disk I/O error"
+              : `version conflict: expected ${baseVersion} but database has ${version}`,
+          };
+        }
+        h.row = {
+          ...h.row,
+          ...(content !== undefined ? { content } : {}),
+          ...(summary !== undefined ? { summary } : {}),
+          version: version + 1,
+        };
+        return {
+          ok: true,
+          value: {
+            entityId: h.row.id,
+            version: version + 1,
+            changeEventUid: `ev-${version}`,
+            maintenanceTransactionId: `tx-${version}`,
+            undoJournalId: `undo-${version}`,
+          },
+        };
+      }
+      return { ok: true, value: null };
+    },
+  };
+}
+
+let counter = 0;
+
+async function setup(width: number, options: { phase?: boolean } = {}) {
+  counter += 1;
+  const stamp = "2026-01-01T00:00:00.000Z";
+  const row = {
+    id: `codex-wide-${counter}`,
+    projectId: PROJECT_ID,
+    type: "character",
+    name: "N",
+    summary: "",
+    content: doc("start."),
+    icon: null,
+    aliases: "[]",
+    excludedAliases: "[]",
+    readings: null,
+    tagsCache: null,
+    contextMode: "mentioned",
+    childrenBudget: "compact",
+    sourceChatMessageId: null,
+    notes: null,
+    parentId: null,
+    version: 0,
+    createdAt: stamp,
+    updatedAt: stamp,
+  };
+  h.row = row;
+  h.editors.length = 0;
+  h.saves.length = 0;
+  h.failContent = false;
+  h.failRead = false;
+  h.failPhaseRead = false;
+  h.hold = null;
+  h.phase = options.phase
+    ? {
+        id: `phase-${counter}`,
+        entryId: row.id,
+        anchorNodeId: "scene-1",
+        label: "P",
+        summaryOverride: null,
+        contentOverride: doc("phase."),
+        contextModeOverride: null,
+        createdAt: stamp,
+        updatedAt: stamp,
+        version: 0,
+      }
+    : null;
+  installBridge();
+  publishCurrentProjectId(PROJECT_ID);
+  setCurrentWorkspaceIdentity({ path: "/wide.gdx", openRevision: 1 });
+  useEditorSessionStore.getState().resetForProject();
+  useSceneContentStore.getState().resetForProject();
+  useProjectStore.setState({ currentProjectId: PROJECT_ID });
+  usePhaseStore.getState().resetForProject();
+  useTreeStore.setState({
+    activeSceneId: options.phase ? "scene-1" : undefined,
+  });
+  if (h.phase) {
+    usePhaseStore.setState({
+      sceneTimeIndex: buildSceneTimeIndex([
+        {
+          id: "scene-1",
+          projectId: PROJECT_ID,
+          parentId: null,
+          nodeType: "scene",
+          sortOrder: "a0",
+        } as unknown as TreeNodeData,
+      ]),
+      phasesByEntry: { [row.id]: [h.phase as never] },
+    });
+  }
+  useCodexStore.setState({
+    entries: [row as unknown as CodexEntry],
+    selectedEntry: row as unknown as CodexEntry,
+  });
+
+  const view = render(
+    <div data-testid="host" style={{ width, height: 700, display: "flex" }}>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <CodexManagementPanel />
+      </div>
+    </div>,
+  );
+  const host = view.getByTestId("host");
+  const editors = () =>
+    (h.editors as TiptapEditor[]).filter(
+      (e) => !e.isDestroyed && e.view.dom.isConnected,
+    );
+  const inDetail = (e: TiptapEditor) =>
+    !!e.view.dom.closest('[data-testid="codex-detail-panel"]');
+  const detail = () => editors().find(inDetail);
+  const central = () => editors().find((e) => !inDetail(e));
+  const detailVisible = () =>
+    !!detail() && detail()!.view.dom.getClientRects().length > 0;
+  const resize = (next: number) => {
+    act(() => {
+      host.style.width = `${next}px`;
+    });
+  };
+  const centralReady = async (expected: string) => {
+    await waitFor(
+      () => {
+        expect(central()?.isEditable).toBe(true);
+        expect(central()!.state.doc.textContent).toBe(expected);
+      },
+      { timeout: 10_000 },
+    );
+    await sleep(100);
+  };
+  const detailReady = async (expected: string) => {
+    await waitFor(
+      () => {
+        expect(detailVisible()).toBe(true);
+        expect(detail()!.state.doc.textContent).toBe(expected);
+      },
+      { timeout: 10_000 },
+    );
+  };
+  const typeAtEnd = async (editor: TiptapEditor, text: string) => {
+    await userEvent.click(editor.view.dom);
+    act(() => {
+      editor.commands.focus("end");
+    });
+    await userEvent.keyboard(text);
+  };
+  /** 画面から打てない欄への、プログラムからの本文の変更。 */
+  const insertInto = (editor: TiptapEditor, text: string) => {
+    act(() => {
+      editor.commands.insertContentAt(editor.state.doc.content.size - 1, text);
+    });
+  };
+  const contentSaves = () => h.saves.filter((s) => s.content !== undefined);
+
+  return {
+    view,
+    id: row.id,
+    central,
+    detail,
+    detailVisible,
+    resize,
+    centralReady,
+    detailReady,
+    typeAtEnd,
+    insertInto,
+    contentSaves,
+  };
+}
+
+afterEach(async () => {
+  discardAllAutoSaves();
+  cleanup();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  _resetDocumentSaveCoordinatorForTests();
+  _resetRetainedEditorRecoveryDraftsForTests();
+  useExternalWriteStore.setState({ conflicts: [] });
+  useCodexStore.setState({ entries: [], selectedEntry: null });
+  usePhaseStore.getState().resetForProject();
+  useTreeStore.setState({ activeSceneId: undefined });
+  useFocusedContentEditorStore.getState().setCurrent(null, null);
+  delete (window as unknown as { grimodex?: unknown }).grimodex;
+  publishCurrentProjectId(null);
+  setCurrentWorkspaceIdentity(null);
+});
+
+const T = 40_000;
+/** 自動保存（本文は 2 秒）を待つ上限。 */
+const SAVED = { timeout: 15_000 };
+
+describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
+  it(
+    "広い表示では本文欄だけが見えず、ほかの要素は残る",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      await waitFor(() => expect(s.detail()).toBeDefined());
+      expect(s.detailVisible()).toBe(false);
+      const panel = s.view.getByTestId("codex-detail-panel");
+      const openButton = [...panel.querySelectorAll("button")].find((b) =>
+        /エディタで開く|Open in editor/i.test(b.textContent ?? ""),
+      );
+      expect(openButton?.getClientRects().length).toBeGreaterThan(0);
+    },
+    T,
+  );
+
+  it(
+    "中央で打った後に詳細欄の本文が変わっても、中央の文が残り、詳細欄は保存しない",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      await waitFor(() => expect(s.detail()).toBeDefined());
+      await s.typeAtEnd(s.central()!, "(T1)");
+      // 中央の写しが詳細欄に届く前に、詳細欄の本文を変える（下調べの順）。
+      s.insertInto(s.detail()!, "(D1)");
+      await sleep(2800);
+      await waitFor(() => expect(dbText()).toContain("(T1)"), SAVED);
+      await s.typeAtEnd(s.central()!, "(T9)");
+      await waitFor(() => expect(dbText()).toBe("start.(T1)(T9)"), SAVED);
+      expect(s.contentSaves().every((save) => save.ok)).toBe(true);
+      expect(s.contentSaves().some((x) => x.content!.includes("(D1)"))).toBe(
+        false,
+      );
+    },
+    T,
+  );
+
+  it(
+    "隠している間は、詳細欄の本文の変更も focus も、保存と挿入先に出ない。閉じても出ない",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      await waitFor(() => expect(s.detail()).toBeDefined());
+      const detail = s.detail()!;
+      act(() => {
+        detail.view.dom.dispatchEvent(new FocusEvent("focus"));
+      });
+      expect(useFocusedContentEditorStore.getState().current).toBeNull();
+      s.insertInto(detail, "(D1)");
+      await sleep(2800);
+      expect(s.contentSaves()).toEqual([]);
+      s.insertInto(s.detail()!, "(D2)");
+      s.view.unmount();
+      await sleep(300);
+      expect(s.contentSaves()).toEqual([]);
+      expect(dbText()).toBe("start.");
+    },
+    T,
+  );
+
+  it(
+    "狭い表示で挿入先だった詳細欄は、広い表示になると挿入先から外れる",
+    async () => {
+      const s = await setup(NARROW);
+      await s.detailReady("start.");
+      await userEvent.click(s.detail()!.view.dom);
+      expect(useFocusedContentEditorStore.getState().current?.id).toBe(s.id);
+      s.resize(WIDE);
+      await s.centralReady("start.");
+      expect(useFocusedContentEditorStore.getState().current).toBeNull();
+    },
+    T,
+  );
+
+  it(
+    "狭い表示から広くすると、詳細欄の未保存を保存してから中央が読む。詳細欄は作り直さない",
+    async () => {
+      const s = await setup(NARROW);
+      await s.detailReady("start.");
+      const before = s.detail()!;
+      await s.typeAtEnd(before, "(D1)");
+      expect(s.contentSaves()).toEqual([]);
+      let release!: () => void;
+      h.hold = new Promise<void>((resolve) => (release = resolve));
+      s.resize(WIDE);
+      await sleep(400);
+      // 保存が終わるまで中央は無い。
+      expect(s.central()).toBeUndefined();
+      h.hold = null;
+      release();
+      await s.centralReady("start.(D1)");
+      expect(s.detail()).toBe(before);
+      expect(s.detailVisible()).toBe(false);
+      expect(dbText()).toBe("start.(D1)");
+    },
+    T,
+  );
+
+  it(
+    "要約の未保存も、中央が出る前に保存する",
+    async () => {
+      const s = await setup(NARROW);
+      await s.detailReady("start.");
+      await userEvent.type(s.view.getByTestId("codex-detail-summary"), "S1");
+      s.resize(WIDE);
+      await waitFor(() => expect(s.central()).toBeDefined(), {
+        interval: 10,
+      });
+      expect(h.row!.summary).toBe("S1");
+    },
+    T,
+  );
+
+  it(
+    "広くする時の保存が失敗すると狭い表示のままで、次に保存できたら広くなる",
+    async () => {
+      const s = await setup(NARROW);
+      await s.detailReady("start.");
+      await s.typeAtEnd(s.detail()!, "(D1)");
+      h.failContent = true;
+      s.resize(WIDE);
+      await waitFor(() => {
+        expect(s.contentSaves().some((save) => !save.ok)).toBe(true);
+        expect(s.detailVisible()).toBe(true);
+      }, SAVED);
+      expect(s.central()).toBeUndefined();
+      expect(s.detail()!.state.doc.textContent).toBe("start.(D1)");
+      h.failContent = false;
+      await s.typeAtEnd(s.detail()!, "(D2)");
+      await s.centralReady("start.(D1)(D2)");
+      expect(dbText()).toBe("start.(D1)(D2)");
+    },
+    T,
+  );
+
+  it(
+    "広い表示から狭くすると、詳細欄は中央の保存の後の本文を出し、続きを保存できる",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      await s.typeAtEnd(s.central()!, "(T1)");
+      let release!: () => void;
+      h.hold = new Promise<void>((resolve) => (release = resolve));
+      s.resize(NARROW);
+      await sleep(400);
+      // 中央の保存が終わるまで、本文欄は見せない。
+      expect(s.central()).toBeUndefined();
+      expect(s.detailVisible()).toBe(false);
+      h.hold = null;
+      release();
+      await s.detailReady("start.(T1)");
+      await s.typeAtEnd(s.detail()!, "(D1)");
+      await waitFor(() => expect(dbText()).toBe("start.(T1)(D1)"), SAVED);
+      expect(s.contentSaves().every((save) => save.ok)).toBe(true);
+    },
+    T,
+  );
+
+  it(
+    "詳細欄が別の tab にある間に中央が直した本文も、狭くした後の詳細欄に出る",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      await userEvent.click(s.view.getByTestId("detail-tab-tracking"));
+      await s.typeAtEnd(s.central()!, "(T1)");
+      await waitFor(() => expect(dbText()).toBe("start.(T1)"), SAVED);
+      await userEvent.click(s.view.getByTestId("detail-tab-details"));
+      s.resize(NARROW);
+      await s.detailReady("start.(T1)");
+    },
+    T,
+  );
+
+  it(
+    "狭くした後の要約欄は DB を出し、古い下書きを新しい版で書かない",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      // 詳細欄が知らないうちに、要約と版が進んだ。
+      h.row = { ...h.row, summary: "external", version: 1 };
+      s.resize(NARROW);
+      await s.detailReady("start.");
+      expect(
+        (s.view.getByTestId("codex-detail-summary") as HTMLTextAreaElement)
+          .value,
+      ).toBe("external");
+    },
+    T,
+  );
+
+  it(
+    "中央の保存が失敗したまま狭くすると、詳細欄は DB の本文を出す",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      h.failContent = true;
+      await s.typeAtEnd(s.central()!, "(T1)");
+      await sleep(200);
+      s.resize(NARROW);
+      await s.detailReady("start.");
+      h.failContent = false;
+      await s.typeAtEnd(s.detail()!, "(D1)");
+      await waitFor(() => expect(dbText()).toBe("start.(D1)"), SAVED);
+    },
+    T,
+  );
+
+  it(
+    "中央の保存が失敗したまま狭くした後に打っても、中央が保存した文は消えない",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      // 詳細欄が別の tab にある間は、中央の写しを受けない。
+      await userEvent.click(s.view.getByTestId("detail-tab-tracking"));
+      await s.typeAtEnd(s.central()!, "(T1)");
+      await waitFor(() => expect(dbText()).toBe("start.(T1)"), SAVED);
+      h.failContent = true;
+      await s.typeAtEnd(s.central()!, "(T2)");
+      await userEvent.click(s.view.getByTestId("detail-tab-details"));
+      await sleep(200);
+      s.resize(NARROW);
+      await waitFor(() => expect(s.detailVisible()).toBe(true), SAVED);
+      h.failContent = false;
+      await s.typeAtEnd(s.detail()!, "(D1)");
+      await waitFor(() => expect(dbText()).toContain("(D1)"), SAVED);
+      expect(dbText()).toContain("(T1)");
+    },
+    T,
+  );
+
+  it.each(["幅の往復", "再読込"])(
+    "狭くした時の読み直しが失敗したら書けないままにし、%sでやり直す",
+    async (retry) => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      // 詳細欄が別の tab にある間は、中央の写しを受けない。
+      await userEvent.click(s.view.getByTestId("detail-tab-tracking"));
+      await s.typeAtEnd(s.central()!, "(T1)");
+      await waitFor(() => expect(dbText()).toBe("start.(T1)"), SAVED);
+      await userEvent.click(s.view.getByTestId("detail-tab-details"));
+      await waitFor(() => expect(s.detail()).toBeDefined());
+      const toastError = vi.spyOn(toast, "error");
+      h.failRead = true;
+      s.resize(NARROW);
+      await sleep(800);
+      h.failRead = false;
+      expect(s.detailVisible()).toBe(false);
+      // 本文欄が無言で消えないこと。
+      expect(toastError).toHaveBeenCalledWith(
+        i18next.t("codex.store.loadFailed"),
+      );
+      toastError.mockRestore();
+      s.insertInto(s.detail()!, "(D1)");
+      await sleep(2800);
+      expect(dbText()).toBe("start.(T1)");
+      if (retry === "幅の往復") {
+        s.resize(WIDE);
+        await s.centralReady("start.(T1)");
+        s.resize(NARROW);
+      } else {
+        act(() => {
+          useExternalWriteStore.getState().bumpReloadNonce({
+            kind: "codex",
+            id: s.id,
+            phaseId: null,
+          });
+        });
+      }
+      await s.detailReady("start.(T1)");
+      await s.typeAtEnd(s.detail()!, "(D2)");
+      await waitFor(() => expect(dbText()).toBe("start.(T1)(D2)"), SAVED);
+    },
+    T,
+  );
+
+  it(
+    "Phase の行の読み直しが失敗しても、中央が保存した本文は消えない",
+    async () => {
+      const s = await setup(WIDE, { phase: true });
+      await s.centralReady("phase.");
+      await userEvent.click(s.view.getByTestId("detail-tab-tracking"));
+      await s.typeAtEnd(s.central()!, "(T1)");
+      await waitFor(
+        () => expect(textOf(h.phase!.contentOverride)).toBe("phase.(T1)"),
+        SAVED,
+      );
+      await userEvent.click(s.view.getByTestId("detail-tab-details"));
+      h.failPhaseRead = true;
+      s.resize(NARROW);
+      await sleep(800);
+      h.failPhaseRead = false;
+      if (s.detailVisible()) {
+        await s.typeAtEnd(s.detail()!, "(D1)");
+        await sleep(2800);
+      }
+      expect(textOf(h.phase!.contentOverride)).toContain("(T1)");
+    },
+    T,
+  );
+
+  it(
+    "狭と広を往復して打っても、版の拒否が無く両方の文が残る",
+    async () => {
+      const s = await setup(NARROW);
+      await s.detailReady("start.");
+      await s.typeAtEnd(s.detail()!, "(D1)");
+      s.resize(WIDE);
+      await s.centralReady("start.(D1)");
+      await s.typeAtEnd(s.central()!, "(T1)");
+      s.resize(NARROW);
+      await s.detailReady("start.(D1)(T1)");
+      await s.typeAtEnd(s.detail()!, "(D2)");
+      s.resize(WIDE);
+      await s.centralReady("start.(D1)(T1)(D2)");
+      await s.typeAtEnd(s.central()!, "(T2)");
+      s.resize(NARROW);
+      await s.detailReady("start.(D1)(T1)(D2)(T2)");
+      await s.typeAtEnd(s.detail()!, "(D3)");
+      await waitFor(
+        () => expect(dbText()).toBe("start.(D1)(T1)(D2)(T2)(D3)"),
+        SAVED,
+      );
+      expect(h.saves.every((save) => save.ok)).toBe(true);
+    },
+    T,
+  );
+
+  it(
+    "詳細欄の「自分の版を残す」は、広い表示では本文を書かず、中央の文が保存される",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      await s.typeAtEnd(s.central()!, "(T1)");
+      act(() => {
+        useExternalWriteStore.setState({
+          conflicts: [
+            {
+              sceneId: s.id,
+              documentKey: { kind: "codex", id: s.id, phaseId: null },
+            } as never,
+          ],
+        });
+      });
+      const panel = s.view.getByTestId("codex-detail-panel");
+      const keep = await waitFor(() => {
+        const button = panel.querySelector<HTMLElement>(
+          '[data-testid="external-edit-keep"]',
+        );
+        expect(button).not.toBeNull();
+        return button!;
+      });
+      // 詳細欄が写しを受けていない状態でも、本文を書かないことを見る。
+      s.insertInto(s.detail()!, "(D1)");
+      const before = s.contentSaves().length;
+      await userEvent.click(keep);
+      await waitFor(() => expect(dbText()).toBe("start.(T1)"), SAVED);
+      await sleep(2500);
+      const after = s.contentSaves().slice(before);
+      expect(after.some((x) => x.content!.includes("(D1)"))).toBe(false);
+      expect(after.every((x) => x.ok)).toBe(true);
+      expect(dbText()).toBe("start.(T1)");
+    },
+    T,
+  );
+
+  it(
+    "Phase の本文も、広くする前に保存し、狭くした後は中央の保存後の本文を出す",
+    async () => {
+      const s = await setup(NARROW, { phase: true });
+      await s.detailReady("phase.");
+      await s.typeAtEnd(s.detail()!, "(D1)");
+      s.resize(WIDE);
+      await s.centralReady("phase.(D1)");
+      expect(s.detailVisible()).toBe(false);
+      await s.typeAtEnd(s.central()!, "(T1)");
+      s.insertInto(s.detail()!, "(D2)");
+      await sleep(2800);
+      await waitFor(
+        () => expect(textOf(h.phase!.contentOverride)).toBe("phase.(D1)(T1)"),
+        SAVED,
+      );
+      await s.typeAtEnd(s.central()!, "(T2)");
+      s.resize(NARROW);
+      await s.detailReady("phase.(D1)(T1)(T2)");
+      await s.typeAtEnd(s.detail()!, "(D3)");
+      await waitFor(
+        () =>
+          expect(textOf(h.phase!.contentOverride)).toBe(
+            "phase.(D1)(T1)(T2)(D3)",
+          ),
+        SAVED,
+      );
+      expect(s.contentSaves().every((save) => save.ok)).toBe(true);
+      expect(dbText()).toBe("start.");
+    },
+    T,
+  );
+
+  it(
+    "中央の保存を待つ間（広→狭）も、詳細欄は本文を書かない",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      await s.typeAtEnd(s.central()!, "(T1)");
+      let release!: () => void;
+      h.hold = new Promise<void>((resolve) => (release = resolve));
+      s.resize(NARROW);
+      await sleep(300);
+      s.insertInto(s.detail()!, "(D1)");
+      await sleep(2500);
+      h.hold = null;
+      release();
+      await s.detailReady("start.(T1)");
+      await sleep(500);
+      expect(s.contentSaves().some((x) => x.content!.includes("(D1)"))).toBe(
+        false,
+      );
+      expect(dbText()).toBe("start.(T1)");
+    },
+    T,
+  );
+
+  it(
+    "狭くした時に詳細欄の要約が未保存なら、下書きを残して本文だけ読み直す",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      await s.typeAtEnd(s.central()!, "(T1)");
+      await waitFor(() => expect(dbText()).toBe("start.(T1)"), SAVED);
+      await userEvent.type(s.view.getByTestId("codex-detail-summary"), "S1");
+      s.resize(NARROW);
+      await s.detailReady("start.(T1)");
+      expect(
+        (s.view.getByTestId("codex-detail-summary") as HTMLTextAreaElement)
+          .value,
+      ).toBe("S1");
+      await waitFor(() => expect(h.row!.summary).toBe("S1"), SAVED);
+      // 版を進めない側の後も、本文を保存できる。
+      await s.typeAtEnd(s.detail()!, "(D1)");
+      await waitFor(() => expect(dbText()).toBe("start.(T1)(D1)"), SAVED);
+      expect(h.saves.every((save) => save.ok)).toBe(true);
+    },
+    T,
+  );
+
+  it(
+    "中央と要約がどちらも未保存で狭くしても、版の拒否が無く両方残る",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      await s.typeAtEnd(s.central()!, "(T1)");
+      await userEvent.type(s.view.getByTestId("codex-detail-summary"), "S1");
+      s.resize(NARROW);
+      await s.detailReady("start.(T1)");
+      await s.typeAtEnd(s.detail()!, "(D1)");
+      await waitFor(() => {
+        expect(dbText()).toBe("start.(T1)(D1)");
+        expect(h.row!.summary).toBe("S1");
+      }, SAVED);
+      expect(h.saves.every((save) => save.ok)).toBe(true);
+    },
+    T,
+  );
+
+  it(
+    "Phase の本文を別の tab へ移る時の保存中に広くしても、中央はその後に読む",
+    async () => {
+      const s = await setup(NARROW, { phase: true });
+      await s.detailReady("phase.");
+      await s.typeAtEnd(s.detail()!, "(D1)");
+      let release!: () => void;
+      h.hold = new Promise<void>((resolve) => (release = resolve));
+      await userEvent.click(s.view.getByTestId("detail-tab-tracking"));
+      s.resize(WIDE);
+      await sleep(500);
+      expect(s.central()).toBeUndefined();
+      h.hold = null;
+      release();
+      await s.centralReady("phase.(D1)");
+    },
+    T,
+  );
+
+  it(
+    "別の tab へ移った欄の保存が失敗したままでも、後で広くできる",
+    async () => {
+      const s = await setup(NARROW, { phase: true });
+      await s.detailReady("phase.");
+      await s.typeAtEnd(s.detail()!, "(D1)");
+      act(() => {
+        useExternalWriteStore.setState({
+          conflicts: [
+            {
+              sceneId: s.id,
+              documentKey: {
+                kind: "codex",
+                id: s.id,
+                phaseId: h.phase!.id,
+              },
+            } as never,
+          ],
+        });
+      });
+      await sleep(100);
+      // 保留した下書きを持つ欄が外れる（unmount の保存は失敗する）。
+      await userEvent.click(s.view.getByTestId("detail-tab-tracking"));
+      await sleep(100);
+      act(() => {
+        useExternalWriteStore.setState({ conflicts: [] });
+      });
+      s.resize(WIDE);
+      await s.centralReady("phase.");
+    },
+    T,
+  );
+
+  it(
+    "Phase の「自分の版を残す」を詳細欄で選ぶと、要約と中央の本文の両方が保存される",
+    async () => {
+      const s = await setup(WIDE, { phase: true });
+      await s.centralReady("phase.");
+      await s.typeAtEnd(s.central()!, "(T1)");
+      const panel = s.view.getByTestId("codex-detail-panel");
+      await userEvent.type(
+        s.view.getByPlaceholderText(
+          i18n.t("codex.detail.phaseSummaryPlaceholder"),
+        ),
+        "S1",
+      );
+      act(() => {
+        useExternalWriteStore.setState({
+          conflicts: [
+            {
+              sceneId: s.id,
+              documentKey: {
+                kind: "codex",
+                id: s.id,
+                phaseId: h.phase!.id,
+              },
+            } as never,
+          ],
+        });
+      });
+      const keep = await waitFor(() => {
+        const button = panel.querySelector<HTMLElement>(
+          '[data-testid="external-edit-keep"]',
+        );
+        expect(button).not.toBeNull();
+        return button!;
+      });
+      await userEvent.click(keep);
+      await waitFor(() => {
+        expect(textOf(h.phase!.contentOverride)).toBe("phase.(T1)");
+        expect(h.phase!.summaryOverride).toBe("S1");
+      }, SAVED);
+      await sleep(1500);
+      expect(h.saves.every((save) => save.ok)).toBe(true);
+    },
+    T,
+  );
+});
