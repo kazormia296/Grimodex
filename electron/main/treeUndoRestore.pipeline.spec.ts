@@ -917,7 +917,8 @@ describe("Trash restore brings back the owner's stickies (real Main + Native)", 
   });
 });
 
-// Opening a Project prunes its expired Trash before the list is read.
+// Opening a Project prunes its expired Trash. The open holds a quiescence lease
+// while it loads, so the prune must run after writes are admitted again.
 describe("Opening a Project prunes the expired Trash (real Main + Native)", () => {
   it("removes a record past the retention days and keeps a younger one", async () => {
     const w = await workspace();
@@ -928,8 +929,14 @@ describe("Opening a Project prunes the expired Trash (real Main + Native)", () =
     const { useSettingsStore } = await renderer(
       "@/features/settings/settingsStore",
     );
-    const { loadTrashForProject } = await renderer(
+    const { scheduledTrashPrune } = await renderer(
       "@/features/trash-bin/retention",
+    );
+    const { projectLifecycleParticipants } = await renderer(
+      "@/application/project/defaultProjectLifecycle",
+    );
+    const { acquireQuiescenceLease } = await renderer(
+      "@/application/lifecycle/quiescenceLease",
     );
     const daysAgo = (days: number): string =>
       new Date(Date.now() - days * 86_400_000).toISOString();
@@ -953,14 +960,35 @@ describe("Opening a Project prunes the expired Trash (real Main + Native)", () =
     await add("retention-young", daysAgo(1));
     await useSettingsStore.getState().loadAll(w.projectId);
 
-    await loadTrashForProject(w.projectId);
+    const left = async (): Promise<string[]> =>
+      (
+        await w.rows<{ id: string }>(
+          "SELECT id FROM trash_items WHERE id LIKE 'retention-%' ORDER BY id",
+        )
+      ).map((row) => row.id);
+    const trashLoad = (
+      projectLifecycleParticipants as {
+        id: string;
+        hydrateOptional?: (context: unknown) => Promise<void>;
+      }[]
+    ).find((participant) => participant.id === "trash-load")!;
 
-    const left = (
-      await w.rows<{ id: string }>(
-        "SELECT id FROM trash_items WHERE id LIKE 'retention-%' ORDER BY id",
-      )
-    ).map((row) => row.id);
-    expect(left).toEqual(["retention-young"]);
-    expect(useTrashBinStore.getState().items.has("retention-young")).toBe(true);
+    const lease = acquireQuiescenceLease("project-load");
+    lease.openTargetReadPhase();
+    try {
+      await trashLoad.hydrateOptional!({
+        projectId: w.projectId,
+        workspaceOpenRevision: 1,
+      });
+      expect(await left()).toEqual(["retention-expired", "retention-young"]);
+    } finally {
+      lease.release();
+    }
+    await scheduledTrashPrune();
+
+    expect(await left()).toEqual(["retention-young"]);
+    const listed = useTrashBinStore.getState().items;
+    expect(listed.has("retention-young")).toBe(true);
+    expect(listed.has("retention-expired")).toBe(false);
   });
 });

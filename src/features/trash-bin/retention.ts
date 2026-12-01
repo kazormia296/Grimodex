@@ -2,6 +2,7 @@
  * ゴミ箱の保持期限。期限と件数を超えた記録は、作品を開いた時と、ゴミ箱の画面を
  * 出している間（TrashBinPanel）に消す。
  */
+import { waitForQuiescenceMutationAdmission } from "@/application/lifecycle/quiescenceLease";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { pruneTrashItems } from "./api";
@@ -34,12 +35,28 @@ export async function pruneExpiredTrash(projectId: string): Promise<void> {
   await pruneTrashItems(projectId, resolveRetentionDays(), PRUNE_MAX_COUNT);
 }
 
-/** 作品を開いた時のゴミ箱の読み込み。掃除に失敗しても一覧は読む。 */
-export async function loadTrashForProject(projectId: string): Promise<void> {
-  try {
-    await pruneExpiredTrash(projectId);
-  } catch (error) {
-    debugLog.warn("trash-bin", "prune on open failed", errorDetail(error));
-  }
+async function pruneAfterOpen(projectId: string): Promise<void> {
+  // 作品を開く処理の間は書き込みを受け付けない。受付が開くまで待つ。
+  if (!(await waitForQuiescenceMutationAdmission())) return;
+  await pruneExpiredTrash(projectId);
+  // 消えた分を一覧から外す。
   await useTrashBinStore.getState().loadItems(projectId);
+}
+
+let scheduled: Promise<void> = Promise.resolve();
+
+/**
+ * 作品を開いた時のゴミ箱の読み込み。一覧はここで読み、期限切れの掃除は予約する。
+ * 作品を開く処理がこの関数を待つので、ここで掃除（受付の再開）を待ってはいけない。
+ */
+export async function loadTrashForProject(projectId: string): Promise<void> {
+  scheduled = pruneAfterOpen(projectId).catch((error) => {
+    debugLog.warn("trash-bin", "prune on open failed", errorDetail(error));
+  });
+  await useTrashBinStore.getState().loadItems(projectId);
+}
+
+/** 直近に予約した掃除の完了。試験が待つための口。 */
+export function scheduledTrashPrune(): Promise<void> {
+  return scheduled;
 }

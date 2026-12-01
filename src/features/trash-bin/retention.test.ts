@@ -11,8 +11,16 @@ vi.mock("./trashBinStore", () => ({
   useTrashBinStore: { getState: () => ({ loadItems: h.load }) },
 }));
 
+import {
+  _resetQuiescenceLeasesForTests,
+  acquireQuiescenceLease,
+} from "@/application/lifecycle/quiescenceLease";
 import { useSettingsStore } from "@/features/settings/settingsStore";
-import { loadTrashForProject, pruneExpiredTrash } from "./retention";
+import {
+  loadTrashForProject,
+  pruneExpiredTrash,
+  scheduledTrashPrune,
+} from "./retention";
 
 function settings(over: { days?: string; projectId?: string } = {}): void {
   useSettingsStore.setState({
@@ -24,6 +32,7 @@ function settings(over: { days?: string; projectId?: string } = {}): void {
 }
 
 beforeEach(() => {
+  _resetQuiescenceLeasesForTests();
   vi.clearAllMocks();
   h.order.length = 0;
   h.prune.mockImplementation(async () => {
@@ -58,20 +67,44 @@ describe("pruneExpiredTrash", () => {
 });
 
 describe("loadTrashForProject", () => {
-  it("prunes before it reads the list", async () => {
+  // 作品を開く処理は lease を持ち、その中でこの関数を待つ。
+  function openingProject() {
+    const lease = acquireQuiescenceLease("project-load");
+    lease.openTargetReadPhase();
+    return lease;
+  }
+
+  it("reads the list during the open and prunes once writes are admitted", async () => {
+    const lease = openingProject();
     await loadTrashForProject("p1");
-    expect(h.order).toEqual(["prune", "load"]);
-    expect(h.load).toHaveBeenCalledWith("p1");
+    expect(h.order).toEqual(["load"]);
+
+    lease.release();
+    await scheduledTrashPrune();
+    expect(h.order).toEqual(["load", "prune", "load"]);
+    expect(h.prune).toHaveBeenCalledWith("p1", 60, 10_500);
   });
 
-  it("still reads the list when the prune fails", async () => {
+  it("deletes nothing when another Project is open by then", async () => {
+    const lease = openingProject();
+    await loadTrashForProject("p1");
+    settings({ projectId: "p2" });
+
+    lease.release();
+    await scheduledTrashPrune();
+    expect(h.prune).not.toHaveBeenCalled();
+  });
+
+  it("keeps the list when the prune fails", async () => {
     h.prune.mockRejectedValueOnce(new Error("refused"));
     await loadTrashForProject("p1");
+    await expect(scheduledTrashPrune()).resolves.toBeUndefined();
     expect(h.load).toHaveBeenCalledWith("p1");
   });
 
   it("leaves a failed read to the caller", async () => {
     h.load.mockRejectedValueOnce(new Error("unreadable"));
     await expect(loadTrashForProject("p1")).rejects.toThrow("unreadable");
+    await scheduledTrashPrune();
   });
 });
