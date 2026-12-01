@@ -42,7 +42,7 @@ fn event_write_exemption_construction_is_limited_to_startup_and_the_update_write
         mcp_sites.extend(source.matches(mcp_constructor).map(|_| file.clone()));
         approved_sites.extend(source.matches(approved_variant).map(|_| file.clone()));
     }
-    assert_eq!(mcp_sites, [server_path.clone()]);
+    assert_eq!(mcp_sites, std::slice::from_ref(&server_path));
     // One construction in the writer and one pattern match in the field check.
     assert_eq!(approved_sites, [writer_path.clone(), writer_path.clone()]);
 
