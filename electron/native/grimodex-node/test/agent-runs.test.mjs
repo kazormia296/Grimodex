@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
 import { test } from "node:test";
+import { assertQueuedWorkspaceRefusal } from "./workspace-queue-helper.mjs";
 
 const { Backend } = createRequire(import.meta.url)("../grimodex-node.node");
 const startPayload = {
@@ -147,6 +148,42 @@ async function withOwnerProcess(
   }
   assert.deepEqual(await exited, [0, null]);
 }
+
+test("a queued AgentRun cannot attach its operation to a replacement workspace", async (t) => {
+  const root = tempRoot();
+  const backend = await openWorkspace(t, root);
+  const source = join(root, "workspace");
+  const target = join(root, "target");
+  await backend.openWorkspace(target);
+  await backend.dbExecute(
+    "INSERT INTO chat_sessions (id, project_id, title) VALUES (?, ?, ?)",
+    [chatSessionId, projectId, "Second workspace"],
+    "run",
+  );
+  await backend.openWorkspace(source);
+  await assertQueuedWorkspaceRefusal(backend, target, () =>
+    backend.agentRunStart(startPayload),
+  );
+  assert.equal(
+    JSON.parse(
+      await backend.agentRunGetUnfinishedForSession({ chatSessionId }),
+    ),
+    null,
+  );
+  assert.deepEqual(
+    JSON.parse(await backend.agentRunStart(startPayload)),
+    runState(0, "running"),
+  );
+  await assertQueuedWorkspaceRefusal(backend, source, () =>
+    backend.agentRunGetStatus({ runId }),
+  );
+  assert.equal(JSON.parse(await backend.agentRunGetStatus({ runId })), null);
+  await backend.openWorkspace(target);
+  assert.equal(
+    JSON.parse(await backend.agentRunGetStatus({ runId })).status,
+    "running",
+  );
+});
 
 test("AgentRun starts, answers a question, and completes finalization", async (t) => {
   const backend = await openWorkspace(t);

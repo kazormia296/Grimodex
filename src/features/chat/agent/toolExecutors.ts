@@ -49,6 +49,7 @@ import {
   type ChatIrToolContentResult,
 } from "./chatIrToolResult";
 import { toolFailureScreenText } from "./toolFailureScreenText";
+import { UNSUPPORTED_FORESHADOW_SECRET_ERROR } from "./toolWriteInputError";
 import {
   agentCreateCodexEntry,
   agentUpdateCodexEntry,
@@ -1053,9 +1054,6 @@ async function proposeSceneBodyTool(
   }
 }
 
-const UNSUPPORTED_FORESHADOW_SECRET_ERROR =
-  "secret is no longer supported: foreshadows cannot be hidden from the AI. Omit it.";
-
 async function createForeshadowTool(
   params: Record<string, unknown>,
   requestId?: string,
@@ -1347,7 +1345,7 @@ export async function executeTool(
     };
   }
   try {
-    const denied = writeGrantFailure(name, toolCallId, authorization);
+    const denied = writeGrantFailure(name, toolCallId, params, authorization);
     if (denied) return denied;
     const boundAuthorization = authorization
       ? { ...authorization, toolCallId }

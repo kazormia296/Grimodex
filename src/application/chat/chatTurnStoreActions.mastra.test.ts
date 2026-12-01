@@ -337,29 +337,42 @@ describe("Mastra turn wiring", () => {
     );
   });
 
-  it("reserves and closes the audit registry through the production engine", async () => {
-    _resetPendingAiAuditExecutionsForTests();
-    mastraMocks.start.mockReset().mockResolvedValue({
-      kind: "completed",
-      response: { blocks: [] },
-    });
-    mastraMocks.registerQuestion.mockReset().mockResolvedValue(vi.fn());
-    mastraMocks.listenProgress.mockReset().mockResolvedValue(vi.fn());
-    mastraMocks.flushSceneWrites.mockReset().mockResolvedValue(undefined);
-    const runtime = {
-      claimMastraTurn: vi.fn(() => true),
-      hasActiveMastraTurn: vi.fn(() => false),
-      releaseMastraTurn: vi.fn(),
-      setStreamCleanup: vi.fn(),
-      clearStreamCleanupIf: vi.fn(),
-    };
-    const attempt = createMastraTurnAttempt(admission, runtime as never)!;
-    await attempt.preflight;
-    await expect(attempt.run(executionContext())).resolves.toMatchObject({
-      kind: "completed",
-    });
-    expect(_pendingAiAuditExecutionCountForTests()).toBe(0);
-  });
+  it.each([
+    ["length", true, false],
+    ["max_tokens", true, true],
+    ["end_turn", false, false],
+    [undefined, false, false],
+  ] as const)(
+    "maps stop reason %s and closes its audit reservation",
+    async (stopReason, outputTruncated, outputTruncatedForContinuation) => {
+      _resetPendingAiAuditExecutionsForTests();
+      mastraMocks.start.mockReset().mockResolvedValue({
+        kind: "completed",
+        response: {
+          blocks: [{ type: "text", content: "answer" }],
+          stopReason,
+        },
+      });
+      mastraMocks.registerQuestion.mockReset().mockResolvedValue(vi.fn());
+      mastraMocks.listenProgress.mockReset().mockResolvedValue(vi.fn());
+      mastraMocks.flushSceneWrites.mockReset().mockResolvedValue(undefined);
+      const runtime = {
+        claimMastraTurn: vi.fn(() => true),
+        hasActiveMastraTurn: vi.fn(() => false),
+        releaseMastraTurn: vi.fn(),
+        setStreamCleanup: vi.fn(),
+        clearStreamCleanupIf: vi.fn(),
+      };
+      const attempt = createMastraTurnAttempt(admission, runtime as never)!;
+      await attempt.preflight;
+      await expect(attempt.run(executionContext())).resolves.toMatchObject({
+        kind: "completed",
+        result: { finalText: "answer", outputTruncated },
+        outputTruncatedForContinuation,
+      });
+      expect(_pendingAiAuditExecutionCountForTests()).toBe(0);
+    },
+  );
 });
 
 describe("Mastra attempt terminal cleanup", () => {

@@ -1221,10 +1221,17 @@ describe("per-send payload finalization (R2-b1)", () => {
         await sendPreparedRequest(input, request, 1);
       },
     });
+    const deliveriesAtDispatchAppend: number[] = [];
+    h.hooks.onAppend = (eventTypes) => {
+      if (eventTypes.includes("request.dispatched")) {
+        deliveriesAtDispatchAppend.push(progressDeliveries.length);
+      }
+    };
     const { context } = h.newContext();
     completed(await h.owner.start(context, startRequest(TURN_A)));
 
     expect(h.sends).toHaveLength(2);
+    expect(deliveriesAtDispatchAppend).toEqual([0, 1]);
     const events = progressDeliveries.map(
       ([, , payload]) =>
         payload as {
@@ -3031,7 +3038,7 @@ describe("re-entry and limits (DR-MP3-4)", () => {
 });
 
 describe("user-stop (a cancel; DR-MP3-6)", () => {
-  it("before the dispatch: no send, one `execution.cancelled` terminal with no ambiguous mark, and the start ends as cancelled", async () => {
+  it("during the begin append: no accepted progress or send, one unambiguous cancellation, and a cancelled start", async () => {
     const h = harness({ native: "hold" });
     const { context } = h.newContext();
     // The append of the begin batch is held so the cancel lands before the dispatch.
@@ -3047,6 +3054,7 @@ describe("user-stop (a cancel; DR-MP3-6)", () => {
     h.appendBehavior.hang.resolve();
     await expect(started).rejects.toThrow(/MASTRA_AGENT_TURN_CANCELLED/);
     expect(h.sends).toHaveLength(0);
+    expect(progressDeliveries).toEqual([]);
     expect(h.types()).toEqual([
       "execution.started",
       "request.prepared",

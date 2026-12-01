@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import type { ModelMessage } from "ai";
 import {
   createRecordingAudit,
   loadMastraForTest,
@@ -9,7 +8,18 @@ import type {
   AgentWireArgs,
   AgentWireToolDefinition,
 } from "../main/mastra/agentWire.js";
-import type { MemoryStepCall } from "../main/mastra/napiMemoryBackend.js";
+import type {
+  MemoryStepCall,
+  MemoryStepIdentity,
+} from "../main/mastra/napiMemoryBackend.js";
+import {
+  restoreDurableMastraHistory,
+  type SavedMastraStep,
+} from "../main/mastra/durableMemoryHistory.js";
+import {
+  bindCanonicalAuthorityContext,
+  type NapiBackendLike,
+} from "../shared/ipcContract.js";
 import { createMastraWriteToolDefinitions } from "../shared/mastraWriteToolDefinitions.js";
 
 export const instructions = "fixture system";
@@ -70,122 +80,89 @@ export function fixtureAudit(projectId: string, turnId: string) {
 
 export type ObservedCall = Omit<MemoryStepCall, "args"> & { args: unknown };
 
-function replayOutput(result: unknown) {
-  if (typeof result === "string")
-    return { type: "text" as const, value: result };
-  if (
-    result &&
-    typeof result === "object" &&
-    "type" in result &&
-    result.type === "error-text" &&
-    "value" in result &&
-    typeof result.value === "string"
-  )
-    return { type: "error-text" as const, value: result.value };
-  throw new Error("expected a persisted text or error-text tool result");
+export function fixtureTreeMutation(projectId: string, requestId: string) {
+  return bindCanonicalAuthorityContext(
+    {
+      projectId,
+      requestId,
+      sessionId: `${requestId}:session`,
+      eventUid: `${requestId}:event`,
+    },
+    "human-direct",
+  );
 }
 
-/** Tool-only batches. No A3 claim, live Native owner or resumed product dispatch. */
-export async function replayToolOnlyHistory(
-  steps: readonly { calls: readonly ObservedCall[] }[],
+export async function readFixtureScene(
+  backend: Required<Pick<NapiBackendLike, "dbExecute">>,
   projectId: string,
-  turnId: string,
-  definition: AgentWireToolDefinition = tool,
+  id: string,
 ) {
-  const { Agent, createTool, jsonSchema, guard } = await loadMastraForTest();
-  try {
-    const { createAgentLanguageModel, grimodexProviderOptions } =
-      await import("../main/mastra/agentLanguageModel.js");
-    const { AGENT_CALL_OPTIONS, AGENT_NO_RETRY_CONFIG } =
-      await import("../main/mastra/agentModelPolicy.js");
-    const history: ModelMessage[] = [question];
-    const priorToolUses = [];
-    for (const { calls } of steps) {
-      const invocations = calls.map((call) => {
-        if (
-          !call.args ||
-          typeof call.args !== "object" ||
-          Array.isArray(call.args)
-        ) {
-          throw new Error("expected persisted tool call arguments");
-        }
-        return {
-          id: call.toolCallId,
-          name: call.toolName,
-          input: call.args as Record<string, unknown>,
-          output: replayOutput(call.result),
-        };
-      });
-      priorToolUses.push(
-        ...invocations.map(({ id, name, input }) => ({ id, name, input })),
-      );
-      history.push(
-        {
-          role: "assistant",
-          content: invocations.map(({ id, name, input }) => ({
-            type: "tool-call",
-            toolCallId: id,
-            toolName: name,
-            input,
-          })),
+  const { rows } = JSON.parse(
+    await backend.dbExecute(
+      "SELECT title, version FROM tree_nodes WHERE project_id = ? AND id = ? AND node_type = 'scene'",
+      [projectId, id],
+      "all",
+    ),
+  ) as { rows: { title: string; version: number }[] };
+  return rows.at(0);
+}
+
+/** Tool-only batches, using the test provider after the saved prefix is accepted. */
+export async function replayToolOnlyHistory(input: {
+  readonly steps: readonly SavedMastraStep[];
+  readonly scope: MemoryStepIdentity;
+  readonly lastCompletedStep: number;
+  readonly definition?: AgentWireToolDefinition;
+  readonly evaluate?: Parameters<
+    typeof restoreDurableMastraHistory
+  >[0]["evaluate"];
+}) {
+  const {
+    steps,
+    scope,
+    lastCompletedStep,
+    definition = tool,
+    evaluate = async () => "current",
+  } = input;
+  const signal = new AbortController().signal;
+  const { messages, priorToolUses } = await restoreDurableMastraHistory({
+    scope,
+    steps,
+    lastCompletedStep,
+    toolNames: new Set([definition.name]),
+    signal,
+    evaluate,
+  });
+  const { guard } = await loadMastraForTest();
+  const { createClosedMReentryProbe } =
+    await import("../main/mastra/agentRuntime.js");
+  const requests: AgentWireArgs[] = [];
+  let executions = 0;
+  const runProbe = createClosedMReentryProbe(
+    { messages, priorToolUses },
+    (request) => requests.push(structuredClone(request)),
+  );
+  await runProbe({
+    instructions,
+    messages: [question],
+    route,
+    systemCacheSegments: null,
+    systemVolatileTail: null,
+    signal,
+    toolDefinitions: [definition],
+    bindings: [
+      {
+        name: definition.name,
+        description: definition.description,
+        execute: async () => {
+          executions++;
+          throw new Error("a completed tool was executed again");
         },
-        {
-          role: "tool",
-          content: invocations.map(({ id, name, output }) => ({
-            type: "tool-result",
-            toolCallId: id,
-            toolName: name,
-            output,
-          })),
-        },
-      );
-    }
-    const requests: AgentWireArgs[] = [];
-    let executions = 0;
-    const { model } = createAgentLanguageModel({
-      originalTools: [definition],
-      priorToolUses,
-      audit: fixtureAudit(projectId, turnId),
-      send: async (args) => {
-        requests.push(structuredClone(args));
-        return {
-          blocks: [{ type: "text", content: "finished" }],
-          stopReason: "end_turn",
-        };
       },
-    });
-    const agent = new Agent({
-      id: "mp9-replay",
-      name: "mp9-replay",
-      instructions,
-      model,
-      ...AGENT_NO_RETRY_CONFIG,
-      tools: {
-        [definition.name]: createTool({
-          id: definition.name,
-          description: definition.description,
-          inputSchema: jsonSchema<Record<string, unknown>>({
-            type: "object",
-            additionalProperties: true,
-          }),
-          execute: async () => {
-            executions++;
-            throw new Error("a completed tool was executed again");
-          },
-        }),
-      },
-    });
-    await agent.generate(history, {
-      ...AGENT_CALL_OPTIONS,
-      maxSteps: 2,
-      providerOptions: grimodexProviderOptions({
-        route,
-        systemCacheSegments: null,
-        systemVolatileTail: null,
-      }),
-    });
-    return { requests, executions, external: guard.external() };
-  } finally {
-    guard.restore();
-  }
+    ],
+    tokenBudget: 1000,
+    countTokens: (text) => text.length,
+    audit: fixtureAudit(scope.projectId, scope.turnId),
+  });
+  return { requests, executions, external: guard.external() };
 }

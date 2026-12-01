@@ -752,6 +752,55 @@ describe("main's typed reads against the real Native addon: the shape the later 
     expect(live).toEqual(scenes.filter((id) => id !== "n-arch"));
   });
 
+  it("records only the Native tree rows shown by chapter reads, in result order", async () => {
+    const ws = await startSeededWorkspace([
+      {
+        sql: "UPDATE tree_nodes SET version = 7 WHERE project_id = ?",
+        params: [MAIN],
+      },
+      {
+        sql: "UPDATE tree_nodes SET version = 8 WHERE project_id = ? AND id = ?",
+        params: [MAIN, "n-s3"],
+      },
+    ]);
+    const mainDb = createCoreReadDb(
+      createMainReadDb({ backend: ws.readBackend, identity: ws.identity }),
+    );
+    const executors = createReadExecutors({
+      getDb: () => mainDb,
+      getTreeState: () => ({ projectId: MAIN, nodes: [], activeSceneId: null }),
+      body: createDbSceneBodyReader(() => mainDb),
+      native: createMainTypedReads({
+        backend: ws.backend,
+        identity: ws.identity,
+      }),
+      countTokens: (text) => text.length,
+    });
+    for (const name of ["list_chapters", "get_chapter_summaries"] as const) {
+      const legacy = await executors[name]({});
+      const { sourceBasis, ...result } = await executors[name]({}, true);
+      expect(JSON.stringify(result)).toBe(JSON.stringify(legacy));
+      const shown = legacy.content as Array<{
+        id: string;
+        scenes?: { id: string }[];
+      }>;
+      const shownIds = shown.flatMap(({ id, scenes }) => [
+        id,
+        ...(scenes ?? []).map((scene) => scene.id),
+      ]);
+      expect(shownIds).toContain("n-s3");
+      expect(shownIds).not.toContain("n-arch");
+      expect(shownIds.every((id) => !id.startsWith("x-"))).toBe(true);
+      expect(sourceBasis).toEqual(
+        shownIds.map((id) => ({
+          sourceKind: "tree_node",
+          sourceId: id,
+          version: id === "n-s3" ? "8" : "7",
+        })),
+      );
+    }
+  });
+
   it("search_scenes does not show the archived scene (Native's scenes_live leaves it out, and the tool keeps its own condition), search_snippets follows the real fts order", async () => {
     const ws = await startSeededWorkspace([
       {
