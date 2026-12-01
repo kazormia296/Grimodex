@@ -19,7 +19,7 @@ use super::project_scope_authority::{load_live_project_scope_authority, LiveProj
 /// re-admit a nested maintenance operation.  The owner is never retained by a
 /// Source result.
 pub(crate) struct ValidationConnectionScope<'conn> {
-    connection: &'conn Connection,
+    connection: &'conn mut Connection,
 }
 
 pub(crate) struct ValidationContext<'conn, 'owner> {
@@ -47,27 +47,27 @@ impl super::nir1_entity_relation_index::GraphWorkControl for ForegroundValidatio
 }
 
 impl<'conn, 'owner> ValidationContext<'conn, 'owner> {
-    pub(crate) fn ensure_connection(&self, candidate: &Connection) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            std::ptr::eq(self.scope.connection, candidate),
-            "NEX_VALIDATION_CONTEXT_CONNECTION_MISMATCH: validation context must borrow the enclosing transaction"
-        );
-        Ok(())
-    }
-
-    pub(crate) fn control(
-        &mut self,
-    ) -> &mut dyn super::nir1_entity_relation_index::GraphWorkControl {
-        self.owner
-    }
-
-    pub(crate) fn connection(&self) -> &'conn Connection {
+    /// The borrowed connection. rusqlite 0.41 registers every hook through
+    /// `&mut Connection`, and the Graph reads that run under this context
+    /// install capacity hooks, so the context borrows it exclusively.
+    pub(crate) fn connection(&mut self) -> &mut Connection {
         self.scope.connection
+    }
+
+    /// The connection and the stop owner together (two disjoint fields), for a
+    /// read that needs both at once.
+    pub(crate) fn parts(
+        &mut self,
+    ) -> (
+        &mut Connection,
+        &mut dyn super::nir1_entity_relation_index::GraphWorkControl,
+    ) {
+        (&mut *self.scope.connection, &mut *self.owner)
     }
 }
 
 pub(crate) fn validation_context<'conn, 'owner>(
-    connection: &'conn Connection,
+    connection: &'conn mut Connection,
     owner: &'owner mut dyn super::nir1_entity_relation_index::GraphWorkControl,
 ) -> ValidationContext<'conn, 'owner> {
     ValidationContext {
@@ -160,7 +160,8 @@ pub fn validation_terminated(
 /// in one place so every reader makes the same distinction from routine
 /// Source absence/staleness.
 pub(crate) fn is_validation_capacity_exceeded(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<ValidationTerminated>()
+    error
+        .downcast_ref::<ValidationTerminated>()
         .is_some_and(|error| error.reason == ValidationTerminationReason::CapacityExceeded)
 }
 
@@ -234,12 +235,35 @@ pub(crate) fn resolve_source_revision(
 /// this variant binds the Graph eligibility Source to the caller's finite
 /// work owner so a cancellation cannot be normalized as missing or stale.
 pub(crate) fn resolve_source_revision_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     run_id: &str,
     source_kind: &str,
     source_key: &str,
     control: &mut dyn super::nir1_entity_relation_index::GraphWorkControl,
+) -> anyhow::Result<CurrentSourceRevision> {
+    resolve_source_revision_with_control_and_reads(
+        conn,
+        project_id,
+        run_id,
+        source_kind,
+        source_key,
+        control,
+        None,
+    )
+}
+
+/// [`resolve_source_revision_with_control`] that may share the reads of one
+/// Prepare's candidate loop (DR-IRB-6). `reads: None` is the ordinary path; the
+/// only Source kind that uses `Some` is the Scope dependency projection.
+pub(super) fn resolve_source_revision_with_control_and_reads(
+    conn: &mut Connection,
+    project_id: &str,
+    run_id: &str,
+    source_kind: &str,
+    source_key: &str,
+    control: &mut dyn super::nir1_entity_relation_index::GraphWorkControl,
+    reads: Option<&mut CandidateFreshnessReads>,
 ) -> anyhow::Result<CurrentSourceRevision> {
     control.check(super::nir1_entity_relation_index::GraphWorkStage::Source)?;
     if source_kind == super::nir1_entity_relation_index::SOURCE_KIND {
@@ -254,9 +278,9 @@ pub(crate) fn resolve_source_revision_with_control(
             "NEX_SOURCE_KEY_INVALID: Entity/Relation eligibility Source must belong to the exact project"
         );
         let source = if conn.is_autocommit() {
-            let tx = conn.unchecked_transaction()?;
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             super::nir1_entity_relation_index::read_eligibility_source_with_control(
-                &tx, project_id, control,
+                &mut tx, project_id, control,
             )?
         } else {
             super::nir1_entity_relation_index::read_eligibility_source_with_control(
@@ -292,7 +316,15 @@ pub(crate) fn resolve_source_revision_with_control(
     // canonical implementation. Re-check after it returns so a SQLite
     // interruption or a stop arriving during that read cannot be normalized
     // by a caller into an ordinary missing/stale diagnostic.
-    match resolve_source_revision(conn, project_id, run_id, source_kind, source_key) {
+    let resolved = match reads {
+        // Only inside a read transaction: an autocommit caller keeps the
+        // ordinary path, whose own savepoint establishes its snapshot.
+        Some(reads) if source_kind == SCOPE_DEPENDENCY_SOURCE_KIND && !conn.is_autocommit() => {
+            reads.resolve_scope_dependency(conn, project_id, run_id, source_key)
+        }
+        _ => resolve_source_revision(conn, project_id, run_id, source_kind, source_key),
+    };
+    match resolved {
         Ok(current) => {
             control.check(super::nir1_entity_relation_index::GraphWorkStage::Source)?;
             Ok(current)
@@ -316,15 +348,8 @@ pub(crate) fn resolve_source_revision_with_validation_context(
     source_kind: &str,
     source_key: &str,
 ) -> anyhow::Result<CurrentSourceRevision> {
-    let conn = context.scope.connection;
-    resolve_source_revision_with_control(
-        conn,
-        project_id,
-        run_id,
-        source_kind,
-        source_key,
-        context.control(),
-    )
+    let (conn, control) = context.parts();
+    resolve_source_revision_with_control(conn, project_id, run_id, source_kind, source_key, control)
 }
 
 /// Lazy-load-safe summary of a source's current state. Deliberately has no
@@ -378,51 +403,195 @@ pub(crate) fn resolve_current_source_state(
 /// the same missing/stale normalization as the ordinary reader while keeping
 /// `ValidationTerminated` errors intact.
 pub(crate) fn resolve_current_source_state_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     run_id: &str,
     source_kind: &str,
     source_key: &str,
     control: &mut dyn super::nir1_entity_relation_index::GraphWorkControl,
 ) -> anyhow::Result<CurrentSourceState> {
+    resolve_current_source_state_with_control_and_reads(
+        conn,
+        project_id,
+        run_id,
+        source_kind,
+        source_key,
+        control,
+        None,
+    )
+}
+
+/// [`resolve_current_source_state_with_control`] that may share the reads of
+/// one Prepare's candidate loop (DR-IRB-6).
+pub(super) fn resolve_current_source_state_with_control_and_reads(
+    conn: &mut Connection,
+    project_id: &str,
+    run_id: &str,
+    source_kind: &str,
+    source_key: &str,
+    control: &mut dyn super::nir1_entity_relation_index::GraphWorkControl,
+    reads: Option<&mut CandidateFreshnessReads>,
+) -> anyhow::Result<CurrentSourceState> {
     control.check(super::nir1_entity_relation_index::GraphWorkStage::Source)?;
     current_source_state_from_resolution(
         source_kind,
-        resolve_source_revision_with_control(
+        resolve_source_revision_with_control_and_reads(
             conn,
             project_id,
             run_id,
             source_kind,
             source_key,
             control,
+            reads,
         ),
     )
+}
+
+/// The reads one bounded, read-only edge batch shares (DR-CP4-V-5). The batch
+/// creates it empty (or with the roster digest its own complete check just
+/// observed in the same transaction) and drops it when it returns: nothing in
+/// it outlives the batch, crosses a write in the caller, or reaches another
+/// transaction, proof or Run binding.
+#[derive(Default)]
+pub(super) struct SourceBatchReads {
+    /// The batch's one project Scope read (authority and Scene bindings).
+    scope_read: Option<LiveProjectScopeRead>,
+    /// Sealed Run document bindings, once per (project, Run).
+    sealed_documents: super::scope_dependency_projection::SealedDocumentsMemo,
+    /// The Chronicle eligibility roster digest the caller read in this same
+    /// transaction for this batch's project (DR-CP4-V-5 (b)).
+    chronicle_eligibility_digest: Option<String>,
+}
+
+impl SourceBatchReads {
+    /// `digest` must be the result of
+    /// `nir1_chronicle_index::source::read_eligibility_source_with_control`
+    /// for the batch's project, read in the same transaction with no write
+    /// between that read and the batch.
+    pub(super) fn with_chronicle_eligibility_digest(digest: String) -> Self {
+        Self {
+            chronicle_eligibility_digest: Some(digest),
+            ..Self::default()
+        }
+    }
+}
+
+const SCOPE_DEPENDENCY_SOURCE_KIND: &str = "scope-dependency-projection-v1";
+
+/// The reads one Prepare shares across the candidates of its finalize loop
+/// (DR-IRB-6): the project's one Scope read (authority and Scene bindings) and
+/// the sealed Run document bindings, once per (project, Run), for the
+/// Scope-dependency Sources that each candidate's Freshness resolves.
+///
+/// The Prepare creates it as a local of the finalize loop inside its read
+/// transaction and drops it when the loop ends; it is never part of the
+/// `BuildSnapshot`. Only a successful read is kept, so a failing read is made
+/// again for the next candidate and fails the same way. Nothing else of a
+/// candidate's Freshness is shared: every other read, comparison and
+/// `control.check` runs as it does without it.
+///
+/// Contract: nothing writes to this connection while the reads are alive. The
+/// loop itself performs no write, and its `control.check` must only observe a
+/// stop and never write to this connection (the production control reads a
+/// stop flag). As a cheap guard against a control that breaks this, the reads
+/// remember the connection's `total_changes()` when they are first used and
+/// are discarded and read again as soon as it differs. That guard sees only the
+/// rows an INSERT, UPDATE or DELETE changes (what `total_changes()` counts), not
+/// schema or pragma changes, and not a transaction boundary on this connection
+/// (a COMMIT and a new BEGIN move the snapshot without changing
+/// `total_changes()`), so it narrows the contract and does not replace it.
+///
+/// The reads also belong to one project: they remember the `project_id` they
+/// were first used for, and a call for another project discards them and reads
+/// again (in production, too, not only under `debug_assert`).
+#[derive(Default)]
+pub(super) struct CandidateFreshnessReads {
+    reads: SourceBatchReads,
+    /// `conn.total_changes()` when the reads were first used (or last discarded).
+    changes: Option<u64>,
+    /// The project the reads were first used for (or last discarded for).
+    project: Option<String>,
+}
+
+impl CandidateFreshnessReads {
+    fn guard(&mut self, conn: &Connection, project_id: &str) {
+        let now = conn.total_changes();
+        let same_project = self.project.as_deref() == Some(project_id);
+        match self.changes {
+            Some(at) if at == now && same_project => {}
+            Some(_) => {
+                self.reads = SourceBatchReads::default();
+                self.changes = Some(now);
+                self.project = Some(project_id.to_owned());
+            }
+            None => {
+                self.changes = Some(now);
+                self.project = Some(project_id.to_owned());
+            }
+        }
+    }
+
+    /// The Scope dependency branch of the batch path: the same reads in the same
+    /// order (the project Scope read first, then the identity, the sealed
+    /// binding and the projection revision), with the Scope read and the sealed
+    /// bindings taken from, and kept in, this object.
+    fn resolve_scope_dependency(
+        &mut self,
+        conn: &Connection,
+        project_id: &str,
+        run_id: &str,
+        source_key: &str,
+    ) -> anyhow::Result<CurrentSourceRevision> {
+        self.guard(conn, project_id);
+        let SourceBatchReads {
+            scope_read,
+            sealed_documents,
+            ..
+        } = &mut self.reads;
+        let read = shared_scope_read(conn, project_id, scope_read)?;
+        ensure_non_empty_token(
+            super::scope_dependency_projection::resolve_with_authority_and_memo_in_tx(
+                conn,
+                project_id,
+                run_id,
+                source_key,
+                &read.authority,
+                sealed_documents,
+            )?,
+        )
+    }
 }
 
 /// Only the bounded, read-only edge batch owns this temporary authority.
 /// Each versioned Scope Source still verifies its sealed Run/document binding.
 /// Do not retain this state between batches or across a write in the caller.
 pub(super) fn resolve_current_source_state_in_batch_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     run_id: &str,
     source_kind: &str,
     source_key: &str,
-    scope_read: &mut Option<LiveProjectScopeRead>,
+    reads: &mut SourceBatchReads,
     control: &mut dyn super::nir1_entity_relation_index::GraphWorkControl,
 ) -> anyhow::Result<CurrentSourceState> {
     anyhow::ensure!(!conn.is_autocommit(), "Source batch requires a transaction");
     control.check(super::nir1_entity_relation_index::GraphWorkStage::Source)?;
+    let SourceBatchReads {
+        scope_read,
+        sealed_documents,
+        chronicle_eligibility_digest,
+    } = reads;
     let resolved = if source_kind == "scope-dependency-projection-v1" {
         (|| {
             let read = shared_scope_read(conn, project_id, scope_read)?;
             ensure_non_empty_token(
-                super::scope_dependency_projection::resolve_with_authority_in_tx(
+                super::scope_dependency_projection::resolve_with_authority_and_memo_in_tx(
                     conn,
                     project_id,
                     run_id,
                     source_key,
                     &read.authority,
+                    sealed_documents,
                 )?,
             )
         })()
@@ -436,6 +605,11 @@ pub(super) fn resolve_current_source_state_in_batch_with_control(
                 project_id, source_key, read,
             )?)
         })()
+    } else if let (true, Some(digest)) = (
+        source_kind == super::nir1_chronicle_index::SOURCE_KIND,
+        chronicle_eligibility_digest.as_deref(),
+    ) {
+        observed_chronicle_eligibility(project_id, source_key, digest, control)
     } else {
         resolve_source_revision_with_control(
             conn,
@@ -447,6 +621,30 @@ pub(super) fn resolve_current_source_state_in_batch_with_control(
         )
     };
     current_source_state_from_resolution(source_kind, resolved)
+}
+
+/// The Chronicle branch of [`resolve_source_revision_with_control`] with the
+/// roster digest already read in this transaction (DR-CP4-V-5 (b)). Only the
+/// roster read is shared: the owner check, the full-eligibility refusal and the
+/// exact project key check run for every edge, in the same order.
+fn observed_chronicle_eligibility(
+    project_id: &str,
+    source_key: &str,
+    digest: &str,
+    control: &mut dyn super::nir1_entity_relation_index::GraphWorkControl,
+) -> anyhow::Result<CurrentSourceRevision> {
+    control.check(super::nir1_entity_relation_index::GraphWorkStage::Source)?;
+    if !control.allows_full_eligibility() {
+        return Err(validation_terminated(
+            ValidationTerminationReason::ContextUnavailable,
+            "Chronicle eligibility requires a caller-owned validation context",
+        ));
+    }
+    anyhow::ensure!(
+        source_key == super::nir1_chronicle_index::source::source_key(project_id),
+        "NEX_SOURCE_KEY_INVALID: eligibility Source must belong to the exact project"
+    );
+    ensure_non_empty_token(digest.to_owned())
 }
 
 /// The batch's one project Scope read (authority and validated Scene
@@ -1401,6 +1599,59 @@ mod tests {
             Ok(())
         })
         .expect("compare Codex aggregate revisions");
+    }
+
+    /// DR-CSX-1: the renderer-facing read returns exactly the token the
+    /// ReadSet check resolves, and only for the named Project's catalog.
+    #[test]
+    fn codex_catalog_revision_read_matches_the_read_set_resolver() {
+        use super::super::{
+            narrative_extraction_resolve_codex_catalog_revision,
+            ResolveCodexCatalogRevisionPayload,
+        };
+        let db = test_db();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_entries (id, project_id, type, name, content, version)
+                 VALUES ('entry-1', 'p1', 'character', 'Laika', '{}', 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed Codex entry");
+        let read = narrative_extraction_resolve_codex_catalog_revision(
+            &db,
+            ResolveCodexCatalogRevisionPayload {
+                project_id: "p1".to_owned(),
+            },
+        )
+        .expect("read Codex catalog revision");
+        assert_eq!(read.source_kind, "codex-catalog");
+        assert_eq!(read.source_key, "project:codex-catalog:p1");
+        let resolved = db
+            .with_conn(|conn| {
+                resolve_source_revision(
+                    conn,
+                    "p1",
+                    "",
+                    "codex-catalog",
+                    "project:codex-catalog:p1",
+                )
+            })
+            .expect("resolve Codex catalog");
+        assert_eq!(read.revision_token, resolved.revision_token);
+        assert!(read.revision_token.starts_with("sha256:"));
+
+        for project_id in ["", " p1", "p1 "] {
+            let error = narrative_extraction_resolve_codex_catalog_revision(
+                &db,
+                ResolveCodexCatalogRevisionPayload {
+                    project_id: project_id.to_owned(),
+                },
+            )
+            .expect_err("a non-exact Project id must be rejected");
+            assert!(error.to_string().contains("NEX_SOURCE_KEY_INVALID"));
+        }
     }
 
     #[test]

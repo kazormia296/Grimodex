@@ -3,8 +3,28 @@ import {
   productJourneyNir1Observation,
   productJourneyNir1Synthesis,
 } from "./productJourneyNir1Ai.js";
+import {
+  productJourneyMultiWindowObservation,
+  productJourneyMultiWindowSynthesis,
+} from "./productJourneyMultiWindowAi.js";
 
 type JsonObject = Record<string, unknown>;
+// core の significance の列挙。fixture の行が持つ値はこの 2 つに限る。
+const FIXTURE_SIGNIFICANCES = ["major", "scene-level"] as const;
+type FixtureSignificance = (typeof FIXTURE_SIGNIFICANCES)[number];
+/** fixture の行の significance。省略時は "major"、列挙の外の値は拒む。 */
+function rowSignificance(row: {
+  key: string;
+  significance?: string;
+}): FixtureSignificance {
+  const value = row.significance ?? "major";
+  if (!(FIXTURE_SIGNIFICANCES as readonly string[]).includes(value)) {
+    throw new Error(
+      `Chronicle Journey fixture row has an invalid significance: ${row.key}`,
+    );
+  }
+  return value as FixtureSignificance;
+}
 type ContextSection = { contextId: string; inputRef: string; value: string };
 function object(value: unknown): JsonObject {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -70,6 +90,8 @@ function contextSections(args: JsonObject): ContextSection[] {
 function observationReply(sections: ContextSection[]): JsonObject {
   const nir1 = productJourneyNir1Observation(sections);
   if (nir1) return nir1 as JsonObject;
+  const multiWindow = productJourneyMultiWindowObservation(sections);
+  if (multiWindow) return multiWindow as JsonObject;
   const windows = sections.filter((row) =>
     row.contextId.startsWith("observation-citation-window:"),
   );
@@ -113,6 +135,8 @@ function observationReply(sections: ContextSection[]): JsonObject {
 function synthesisReply(sections: ContextSection[]): JsonObject {
   const nir1 = productJourneyNir1Synthesis(sections);
   if (nir1) return nir1 as JsonObject;
+  const multiWindow = productJourneyMultiWindowSynthesis(sections);
+  if (multiWindow) return multiWindow as JsonObject;
   const clusters = sections.filter((row) =>
     row.contextId.startsWith("event-cluster:"),
   );
@@ -157,7 +181,7 @@ function synthesisReply(sections: ContextSection[]): JsonObject {
       titleSuggestion: row.title,
       summary: row.summary,
       actuality: "actual",
-      significance: "major",
+      significance: rowSignificance(row),
     };
   });
   const mixed = seenKeys.has("mixed-actual");

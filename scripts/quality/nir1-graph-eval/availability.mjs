@@ -25,7 +25,6 @@
 //   followUp                              K6/4 R7 record (followup.mjs)
 //   a3AtStart: { eligible, reasons }      expected materials at start
 //   startSlot: { readyFresh }             owner slot was a new READY
-//   freshnessStamp: { result, matched, attemptedAtNs }
 //   recordRead: { startedAtNs, finishedAtNs } read-only record connection
 //                                         (*Ns: the evaluation Native clock,
 //                                         native-sample.mjs; never mixed with
@@ -37,7 +36,6 @@
 //   expectedMaterials                     trace queries only
 
 import { createHash } from "node:crypto";
-import { isNativeNs } from "./native-sample.mjs";
 import {
   AVAILABILITY_YARDSTICK,
   GRAPH_CASE_ARMS,
@@ -57,18 +55,17 @@ import {
   followUpFailureCategory,
   followUpLapses,
   mixedIntoDisplay,
+  nextGraphArmOf,
   recordRegime,
 } from "./followup.mjs";
 import {
   BOUNDARY_DISAGREEMENTS,
   FRESHNESS_REASONS,
   SETUP_DEFECT_REASONS,
-  STAMP_WITHOUT_COMPARISON,
   USER_OPERATION,
-  assertNoRetiredBusy,
   classifyJoin,
+  k62SteadyStateInWindow,
   lapseKind,
-  steadyStateInWindow,
 } from "./join.mjs";
 import { summarizeQ4 } from "./q4.mjs";
 import { distribution } from "./stats.mjs";
@@ -77,8 +74,8 @@ export {
   BOUNDARY_DISAGREEMENTS,
   classifyJoin,
   joinedWithinWindow,
+  k62SteadyStateInWindow,
   lapseKind,
-  steadyStateInWindow,
 } from "./join.mjs";
 
 /** The predeclared AB/BA order for one variant (K6/2 step 2, P schedule). */
@@ -176,7 +173,7 @@ function emptyX() {
  * The X counts are a breakdown in which one sample may appear under several
  * codes (DR-CP4-K64-4); `missed` counts each sample once.
  */
-function k64CaseBlock(measured) {
+function k64CaseBlock(measured, nexts) {
   const block = {
     n: measured.length,
     firstRender: 0,
@@ -189,11 +186,39 @@ function k64CaseBlock(measured) {
     q1: [],
     q2: [],
     q3: [],
+    // K6/6 変える点 5 (disclosure only): the parents whose join was in the D
+    // window, how many of them were not counted as a first render and under
+    // which R-6 / FR sub-condition (`a`, `b`, `c`, `FR1`〜`FR7`; one parent
+    // may appear under several), and the parents that brought a Graph into the
+    // display but were not counted (quality FAIL, 変える点 6).
+    firstRenderCandidates: 0,
+    firstRenderNotCounted: 0,
+    firstRenderNotCountedBy: {},
+    firstRenderNotCountedReasons: {},
+    contributedNotCounted: 0,
   };
   for (const row of measured) {
-    const result = classifyFollowUp(row, { context: "steady" });
+    const result = classifyFollowUp(row, {
+      context: "steady",
+      next: nexts.get(row),
+    });
     if (result.firstRender) block.firstRender += 1;
     else if (result.followUp) block.followUp += 1;
+    if (result.firstRender || result.firstRenderFails.length > 0)
+      block.firstRenderCandidates += 1;
+    if (result.firstRenderFails.length > 0) {
+      block.firstRenderNotCounted += 1;
+      for (const condition of new Set(
+        result.firstRenderFails.map((code) => code.split(":")[0]),
+      ))
+        block.firstRenderNotCountedBy[condition] =
+          (block.firstRenderNotCountedBy[condition] ?? 0) + 1;
+      for (const reason of result.firstRenderFails)
+        block.firstRenderNotCountedReasons[reason] =
+          (block.firstRenderNotCountedReasons[reason] ?? 0) + 1;
+    }
+    if (result.parentContributed && !result.firstRender)
+      block.contributedNotCounted += 1;
     if (result.displayed) block.displayed += 1;
     else {
       block.missed += 1;
@@ -244,8 +269,6 @@ export function summarizeSteadyStateCase(input) {
     outOfWindowRate: null,
     cacheOrigin: 0,
     notReadyAtStart: 0,
-    stampMismatch: 0,
-    stampWithoutComparison: 0,
     boundaryDisagreement: emptyDisagreement(),
     qualityHold: false,
   };
@@ -271,21 +294,22 @@ export function summarizeSteadyStateCase(input) {
     if (
       k64Era &&
       variant.kind !== "dev" &&
-      row.followUp?.child &&
-      row.followUp.child.contributionBasis !== F6_FORMAL_BASIS
+      ((row.followUp?.child &&
+        row.followUp.child.contributionBasis !== F6_FORMAL_BASIS) ||
+        (row.followUp?.parent?.contribution &&
+          row.followUp.parent.contribution.contributionBasis !==
+            F6_FORMAL_BASIS))
     )
       invalid.push(
         `DR-CP4-F-6: ${row.variantKey}#${row.repeat} matched F6 on another unit than the materials' Revisions`,
       );
-    assertNoRetiredBusy(row);
     const join = classifyJoin(row);
     if (join.disagreement) entry.boundaryDisagreement[join.disagreement] += 1;
-    if (steadyStateInWindow(row)) entry.inWindow += 1;
+    // K6/2's literal reading (disclosure under K6/6 変える点 5; it decides
+    // the K6/2-era summary, not the /6 first render — followup.mjs).
+    if (k62SteadyStateInWindow(row)) entry.inWindow += 1;
     if (row.graph.source === "cache") entry.cacheOrigin += 1;
     if (row.startSlot?.readyFresh !== true) entry.notReadyAtStart += 1;
-    if (row.freshnessStamp?.matched !== true) entry.stampMismatch += 1;
-    if (STAMP_WITHOUT_COMPARISON.has(row.freshnessStamp?.result))
-      entry.stampWithoutComparison += 1;
   }
   if (entry.n !== MEASURED_RUNS_PER_ARM)
     invalid.push(
@@ -295,7 +319,7 @@ export function summarizeSteadyStateCase(input) {
   entry.outOfWindowRate = ratio(entry.outOfWindow, entry.n);
   entry.qualityHold = entry.inPool && entry.inWindow === 0;
   if (k64Era && entry.inPool && invalid.length === 0) {
-    const block = k64CaseBlock(measured);
+    const block = k64CaseBlock(measured, nextGraphArmOf(rows));
     entry.k64 = {
       ...block,
       q1: distribution(block.q1),
@@ -304,6 +328,10 @@ export function summarizeSteadyStateCase(input) {
       // S1f: q4 (K6/4:133), disclosure only.
       q4: summarizeQ4(measured),
       missRate: ratio(block.missed, block.n),
+      // K6/6 変える点 5: the first-render window-out rate in the /6 reading
+      // (FR-1〜FR-8). `entry.outOfWindow(Rate)` stay K6/2's literal reading.
+      firstRenderOutOfWindow: block.n - block.firstRender,
+      firstRenderOutOfWindowRate: ratio(block.n - block.firstRender, block.n),
     };
   }
   return { entry, invalid };
@@ -450,8 +478,12 @@ function summarizeSteadyStateUnsealed(input) {
       pooled.some((entry) => entry.variantKey === row.variantKey),
   );
   const q = { q1: [], q2: [], q3: [] };
+  const pooledNexts = nextGraphArmOf(samples);
   for (const row of pooledSamples) {
-    const result = classifyFollowUp(row, { context: "steady" });
+    const result = classifyFollowUp(row, {
+      context: "steady",
+      next: pooledNexts.get(row),
+    });
     for (const name of ["q1", "q2", "q3"])
       if (result.q[name] !== null) q[name].push(result.q[name]);
   }
@@ -464,6 +496,11 @@ function summarizeSteadyStateUnsealed(input) {
       display: {
         n,
         firstRender: sum((row) => row.k64.firstRender),
+        firstRenderOutOfWindow: n - sum((row) => row.k64.firstRender),
+        firstRenderOutOfWindowRate: ratio(
+          n - sum((row) => row.k64.firstRender),
+          n,
+        ),
         followUp: sum((row) => row.k64.followUp),
         displayed,
         missed,
@@ -495,46 +532,25 @@ function summarizeSteadyStateUnsealed(input) {
         q3: distribution(q.q3),
       },
       q4: summarizeQ4(pooledSamples),
-      firstRenderOutOfWindowRate: base.pool.outOfWindowRate,
+      // K6/6 変える点 5: counted by the /6 first render (FR-1〜FR-8); the
+      // K6/2 literal reading stays disclosed as `k62OutOfWindowRate`.
+      firstRenderOutOfWindowRate: ratio(
+        n - sum((row) => row.k64.firstRender),
+        n,
+      ),
+      k62OutOfWindowRate: base.pool.outOfWindowRate,
     },
   };
 }
 
 /**
- * Rule 4 overlap: the stamp attempt against every record read of the trace
- * (any sample, including re-queries). A missing time anywhere makes the
- * overlap undecidable.
- */
-function busyOverlap(query, allQueries) {
-  // Both sides are evaluation Native ns (native-sample.mjs); nothing here is
-  // compared with the renderer ms of the window.
-  const attempted = query.freshnessStamp?.attemptedAtNs;
-  if (!isNativeNs(attempted)) return "overlap-record-missing";
-  for (const row of allQueries)
-    if (
-      !isNativeNs(row.recordRead?.startedAtNs) ||
-      !isNativeNs(row.recordRead?.finishedAtNs)
-    )
-      return "overlap-record-missing";
-  return allQueries.some(
-    (row) =>
-      row.recordRead.startedAtNs <= attempted &&
-      attempted <= row.recordRead.finishedAtNs,
-  )
-    ? "overlapped"
-    : "clear";
-}
-
-/**
  * Rule 4: lapse, then other, then freshness. Returns the category and the
  * reason name used for it. `setup-defect` reasons invalidate the run.
- * A stamp attempt without a comparison (the stamp read failed, or the READY
- * stamp was missing) is counted on its own and goes to "other", never to
- * freshness (DR-CP4-S1C1-8); its record-read overlap is still computed for
- * disclosure.
+ * K6/7 (変える点 7 (a)): the freshness stamp is gone (DR-DBC-7), so no stamp
+ * clause and no record-read overlap clause apply; a `graph-late` is read by
+ * the start slot alone (`readyFresh`).
  */
-export function outOfWindowCategory(query, allQueries, join) {
-  assertNoRetiredBusy(query);
+export function outOfWindowCategory(query, join) {
   const kind = lapseKind(query, false);
   if (kind && kind !== "iv-empty-contribution")
     return { category: "lapse", reason: kind };
@@ -544,22 +560,12 @@ export function outOfWindowCategory(query, allQueries, join) {
   const reason = graph.outcome === "graph-late" ? "graph-late" : graph.reason;
   if (SETUP_DEFECT_REASONS.has(reason))
     return { category: "setup-defect", reason };
-  const stampResult = query.freshnessStamp?.result;
-  if (STAMP_WITHOUT_COMPARISON.has(stampResult))
-    return {
-      category: "other",
-      reason: `freshness-stamp-${stampResult}:${busyOverlap(query, allQueries)}`,
-    };
   if (FRESHNESS_REASONS.has(reason)) return { category: "freshness", reason };
   if (reason === "busy")
     return { category: "other", reason: `busy:${graph.busyCause ?? "none"}` };
   if (reason === "graph-late") {
-    const fresh =
-      query.startSlot?.readyFresh === true &&
-      query.freshnessStamp?.matched === true;
-    const stale =
-      query.startSlot?.readyFresh === false ||
-      query.freshnessStamp?.matched === false;
+    const fresh = query.startSlot?.readyFresh === true;
+    const stale = query.startSlot?.readyFresh === false;
     if (fresh) return { category: "other", reason: "graph-late:fresh-start" };
     if (stale)
       return { category: "freshness", reason: "graph-late:stale-start" };
@@ -575,6 +581,25 @@ export function mainReason(categories, outOfWindow) {
     if ((categories[name] ?? 0) * 2 > outOfWindow) return name;
   return "none";
 }
+
+/**
+ * K6/7 変える点 7 (b): the main reason decided by rule 5 is read as "other"
+ * when it is "freshness" (under R1 a `graph-late` called "freshness" does not
+ * mean a real freshness problem, K6/6:91). Lapse, none and the rest are not
+ * read over. The record keeps both values.
+ */
+export function readMainReason(main) {
+  // An unset or unknown value is an artifact: reading it through would send
+  // rule 6's last branch (condition met) a main reason nobody decided. `null`
+  // is rule 5's "no out-of-window query" and stays.
+  if (main !== null && !MAIN_REASONS.has(main))
+    throw new Error(
+      `[artifact] the main reason is not one of lapse, other, freshness or none: ${String(main)}`,
+    );
+  return main === "freshness" ? "other" : main;
+}
+
+const MAIN_REASONS = new Set(["lapse", "other", "freshness", "none"]);
 
 function invalidTrace(trace, invalid, Q, requeries, violations = []) {
   return {
@@ -599,18 +624,18 @@ function emptyLapses() {
   };
 }
 
-function emptyStampWithoutComparison() {
+/**
+ * K6/7 変える点 7 (b): `mainReasonBeforeReading` is rule 5's majority as it
+ * stands (`freshness` possible); `mainReason` is the value rule 6 uses, with
+ * `freshness` read as `other`. The category counts (the `freshness` count
+ * included) stay in `categories`.
+ */
+function mainReasonRecord(categories, outOfWindow) {
+  const before = mainReason(categories, outOfWindow);
   return {
-    unavailable: { clear: 0, overlapped: 0, "overlap-record-missing": 0 },
-    "stamp0-missing": { clear: 0, overlapped: 0, "overlap-record-missing": 0 },
+    mainReasonBeforeReading: before,
+    mainReason: readMainReason(before),
   };
-}
-
-function countStamp(stampWithoutComparison, reason) {
-  const stamp = /^freshness-stamp-(unavailable|stamp0-missing):(.+)$/u.exec(
-    reason,
-  );
-  if (stamp) stampWithoutComparison[stamp[1]][stamp[2]] += 1;
 }
 
 /** The (b) values both regimes write (rule 8). */
@@ -642,9 +667,7 @@ function summarizeTraceK62(trace, counted, requeries) {
   const reasons = {};
   const boundaryDisagreement = emptyDisagreement();
   let inWindow = 0;
-  const stampWithoutComparison = emptyStampWithoutComparison();
   for (const query of counted) {
-    assertNoRetiredBusy(query);
     const join = classifyJoin(query);
     if (join.disagreement) boundaryDisagreement[join.disagreement] += 1;
     // Rule 2: only a query of U can be in-window.
@@ -653,16 +676,11 @@ function summarizeTraceK62(trace, counted, requeries) {
     const kind = lapseKind(query, inside);
     if (kind) lapses[kind] += 1;
     if (inside) continue;
-    const { category, reason } = outOfWindowCategory(
-      query,
-      trace.queries,
-      join,
-    );
+    const { category, reason } = outOfWindowCategory(query, join);
     if (category === "setup-defect")
       invalid.push(`${query.queryId} reported ${reason} (setup defect)`);
     else categories[category] += 1;
     reasons[reason] = (reasons[reason] ?? 0) + 1;
-    countStamp(stampWithoutComparison, reason);
   }
   if (invalid.length > 0) return invalidTrace(trace, invalid, Q, requeries);
   const U = usable.length;
@@ -687,10 +705,9 @@ function summarizeTraceK62(trace, counted, requeries) {
     categories,
     reasons,
     boundaryDisagreement,
-    stampWithoutComparison,
     ...traceDisclosure(counted),
     emptyContribution: lapses["iv-empty-contribution"],
-    mainReason: mainReason(categories, outOfWindow),
+    ...mainReasonRecord(categories, outOfWindow),
     requeryCount: requeries.length,
   };
 }
@@ -713,7 +730,6 @@ function summarizeTraceK64(trace, counted, requeries, results, regime) {
   const categories = { lapse: 0, other: 0, freshness: 0 };
   const reasons = {};
   const boundaryDisagreement = emptyDisagreement();
-  const stampWithoutComparison = emptyStampWithoutComparison();
   const x = emptyX();
   const followUpLapse = {};
   const violations = [];
@@ -747,20 +763,11 @@ function summarizeTraceK64(trace, counted, requeries, results, regime) {
     for (const question of followUp.questions)
       followUpLapse[question] = (followUpLapse[question] ?? 0) + 1;
     if (!kind && followUp.kind) lapses[followUp.kind] += 1;
-    const stampResult = query.freshnessStamp?.result;
-    const stampReason = STAMP_WITHOUT_COMPARISON.has(stampResult)
-      ? `freshness-stamp-${stampResult}:${busyOverlap(query, trace.queries)}`
-      : null;
-    const { category, reason } = followUpFailureCategory(
-      query,
-      result,
-      stampReason,
-    );
+    const { category, reason } = followUpFailureCategory(query, result);
     if (category === "setup-defect")
       invalid.push(`${query.queryId} reported ${reason} (setup defect)`);
     else categories[category] += 1;
     reasons[reason] = (reasons[reason] ?? 0) + 1;
-    countStamp(stampWithoutComparison, reason);
   });
   if (invalid.length > 0)
     return invalidTrace(trace, invalid, Q, requeries, violations);
@@ -797,10 +804,9 @@ function summarizeTraceK64(trace, counted, requeries, results, regime) {
       q3: distribution(q.q3),
     },
     boundaryDisagreement,
-    stampWithoutComparison,
     ...traceDisclosure(counted),
     emptyContribution: lapses["iv-empty-contribution"],
-    mainReason: mainReason(categories, outOfWindow),
+    ...mainReasonRecord(categories, outOfWindow),
     requeryCount: requeries.length,
   };
 }
@@ -1064,7 +1070,17 @@ export function decideCp4Availability(input) {
     regime: steadyState?.regime ?? null,
     steadyState: steadyState?.pool ?? null,
     display: steadyState?.k64?.display ?? null,
-    firstRenderOutOfWindowRate: steadyState?.pool?.outOfWindowRate ?? null,
+    // K6/6 変える点 5: the /6 reading when the steady state is K6/4-regime
+    // (it carries the first-render count); K6/2's literal rate is disclosed
+    // separately and still decides the K6/2-era summary.
+    firstRenderOutOfWindowRate:
+      steadyState?.k64?.firstRenderOutOfWindowRate ??
+      steadyState?.pool?.outOfWindowRate ??
+      null,
+    k62OutOfWindowRate:
+      steadyState?.k64?.k62OutOfWindowRate ??
+      steadyState?.pool?.outOfWindowRate ??
+      null,
     boundaryDisagreement: steadyState?.boundaryDisagreement ?? null,
     k64NotApplied: steadyState?.k64NotApplied ?? null,
     traces: (traces ?? []).map((trace) => ({
@@ -1241,10 +1257,45 @@ export function evaluateDiagnosticCondition(input) {
   const exceeding = traces.filter((trace) => traceExceeds(trace).outOfWindow);
   if (exceeding.length === 0)
     return { result: "condition-not-met", reason: "b-does-not-hold" };
-  const mains = exceeding.map((trace) => trace.mainReason);
+  // K6/7 変える点 7 (b): rule 6 reads the main reasons after "freshness" was
+  // read as "other"; the values before the reading stay in the record, and
+  // the last branch (every main reason "freshness") is no longer reached.
+  // The reading is applied here too (idempotent): a summary that carries a
+  // "freshness" main reason (a hand-built or older one) is read the same way
+  // and never reaches the last branch (K6/7 攻撃 33).
+  // A trace over the out-of-window yardstick has out-of-window queries, so its
+  // main reason is one of the four values; a missing or unknown one (or a
+  // `null`) is an artifact, never the last branch.
+  for (const trace of exceeding)
+    for (const value of [
+      trace.mainReason,
+      trace.mainReasonBeforeReading ?? trace.mainReason,
+    ])
+      if (!MAIN_REASONS.has(value))
+        throw new Error(
+          `[artifact] a trace over the out-of-window yardstick has no known main reason: ${String(value)}`,
+        );
+  const mainsBeforeReading = exceeding.map(
+    (trace) => trace.mainReasonBeforeReading ?? trace.mainReason,
+  );
+  const mains = exceeding.map((trace) => readMainReason(trace.mainReason));
   if (mains.some((main) => main === "lapse" || main === "none"))
-    return { result: "precheck", reason: "main-reason-lapse-or-none", mains };
+    return {
+      result: "precheck",
+      reason: "main-reason-lapse-or-none",
+      mains,
+      mainsBeforeReading,
+    };
   if (mains.some((main) => main === "other"))
-    return { result: "row-not-used", reason: "main-reason-other", mains };
-  return { result: "condition-met-confirmation-required", mains };
+    return {
+      result: "row-not-used",
+      reason: "main-reason-other",
+      mains,
+      mainsBeforeReading,
+    };
+  return {
+    result: "condition-met-confirmation-required",
+    mains,
+    mainsBeforeReading,
+  };
 }

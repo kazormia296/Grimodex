@@ -1207,7 +1207,7 @@ fn clock_stamp() -> String {
 }
 
 fn run_in(
-    conn: &Connection,
+    conn: &mut Connection,
     current: &CurrentHistoryContext,
     budget: &mut GenerationHistoryReadBudget,
     now_ms: i64,
@@ -3158,7 +3158,7 @@ fn the_in_snapshot_form_refuses_an_autocommit_connection() -> Result<()> {
         )?;
     let error = session
         .db()
-        .with_conn(|conn| {
+        .with_conn_mut(|conn| {
             assert!(conn.is_autocommit());
             run_in(
                 conn,
@@ -3308,7 +3308,7 @@ fn negative_snapshot_restore_without_body_moves_only_the_epoch() -> Result<()> {
             project_id: PROJECT.to_owned(),
             snapshot_id: "hc1-snapshot".to_owned(),
             scopes,
-            inserts,
+            inserts: inserts.inserts,
         },
     )?;
     let epochs: i64 = session.db().with_conn(|conn| {

@@ -18,7 +18,10 @@ import {
   isInlineAiPending,
 } from "@/features/editor/inlineAi/pendingGuard";
 import { markStart, markEnd } from "@/lib/perfLog";
-import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import {
+  useGlobalHistoryStore,
+  type HistoryCollector,
+} from "@/store/globalHistoryStore";
 import {
   cancelPendingTrash,
   captureSceneDeletion,
@@ -33,8 +36,16 @@ import { getCurrentProjectId } from "@/application/project/currentProjectAuthori
 import { cmpKeys, generateKeyBetween } from "./fractionalIndex";
 import { moveTreeNode } from "@/application/tree/moveTreeNode";
 import { createTreeNode } from "@/application/tree/createTreeNode";
-import { deleteTreeSubtree } from "@/application/tree/deleteTreeSubtree";
+import {
+  deleteTreeSubtree,
+  type TreeRestoredFields,
+} from "@/application/tree/deleteTreeSubtree";
 import { requestOpenEditorDocument } from "@/application/editor/editorNavigationRegistry";
+import {
+  createOwnerStickyMemory,
+  toDatabaseTreeKey,
+  treeStickyKeys,
+} from "@/features/editor/stickies/ownerStickyMemory";
 import {
   getCurrentWorkspaceIdentity,
   isCurrentWorkspaceIdentity,
@@ -795,6 +806,8 @@ interface TreeState {
     id: string,
     order: string | null,
     label?: string,
+    /** 複数の書き込みを 1 つの履歴にまとめるときの受け口。 */
+    history?: HistoryCollector,
   ) => Promise<void>;
 
   updatePovCharacter: (
@@ -1348,6 +1361,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       );
     };
     let forwardReceipt: ReturnType<typeof api.treeWriteReceipt>;
+    const stickies = createOwnerStickyMemory(projectId);
     return createTreeNode(
       { nodeType, parentId, afterId, title, interaction },
       {
@@ -1372,12 +1386,12 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           forwardReceipt = api.treeWriteReceipt(created);
           return toNodeData(created);
         },
-        deletePersisted: (id) =>
-          api
-            .deleteNode(id, projectId, {
-              writeContext: api.historyWriteContext("undo", forwardReceipt),
-            })
-            .then(() => {}),
+        deletePersisted: async (id) => {
+          await stickies.capture(id, treeStickyKeys(id));
+          await api.deleteNode(id, projectId, {
+            writeContext: api.historyWriteContext("undo", forwardReceipt),
+          });
+        },
         recreatePersisted: async (node) => {
           const recreated = await api.createNode(
             {
@@ -1394,6 +1408,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
               writeContext: api.historyWriteContext("redo", forwardReceipt),
             },
           );
+          await stickies.restore(node.id);
           return toNodeData(recreated);
         },
         tryAcquireCreationAuthority: tryAcquireTreeCreationAuthority,
@@ -1526,12 +1541,18 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
 
   async deleteNode(id) {
     let forwardReceipt: ReturnType<typeof api.treeWriteReceipt>;
+    const stickies = createOwnerStickyMemory(get().projectId);
     await deleteTreeSubtree(id, {
       guardPending: guardInlineAiPending,
       tryAcquireNavigationAuthority: tryAcquireTreeNavigationAuthority,
       getNodes: () => get().nodes,
       getActiveSceneId: () => get().activeSceneId,
       loadSceneContent: (nodeId) => api.loadSceneContent(nodeId),
+      // Undo のために削除の直前に読むもの。付箋は削除の cascade で消える。
+      loadRestoreSnapshot: async (nodeId) => {
+        await stickies.capture(nodeId, treeStickyKeys(nodeId));
+        return api.loadTreeNodeRestoreSnapshot(nodeId);
+      },
       deletePersisted: async (nodeId) => {
         const replaying = useGlobalHistoryStore.getState().isReplaying;
         const receipt = await api.deleteNode(nodeId, get().projectId, {
@@ -1541,8 +1562,26 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         });
         if (!replaying) forwardReceipt = receipt;
       },
-      restorePersisted: async (node, content) => {
-        await api.createNode(
+      restorePersisted: async (node, content, snapshot) => {
+        // The external-file link comes back only while no other node points at
+        // the same file: a reconcile between the delete and the Undo makes a
+        // node for a file that has none, and two Scenes on one file are refused
+        // by the mount's own check. When that cannot be determined the link is
+        // left off, which is what an Undo always did.
+        let restoreSource = false;
+        if (snapshot?.sourceUri != null) {
+          try {
+            restoreSource =
+              (await api.findNodeIdBySourceUri(
+                node.projectId,
+                snapshot.sourceUri,
+                node.id,
+              )) === null;
+          } catch {
+            restoreSource = false;
+          }
+        }
+        const created = await api.createNode(
           {
             id: node.id,
             projectId: node.projectId,
@@ -1552,12 +1591,57 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             synopsis: node.synopsis ?? undefined,
             sortOrder: node.sortOrder,
             status: node.status ?? undefined,
-            content,
+            // A note's body comes from the database row read before the
+            // delete; the store's copy is the value from when the note was
+            // opened and is stale after an edit.
+            content:
+              snapshot && node.nodeType === "note" ? snapshot.content : content,
+            ...(restoreSource && snapshot?.sourceUri != null
+              ? { sourceUri: snapshot.sourceUri }
+              : {}),
+            ...(restoreSource && snapshot?.sourceMtime != null
+              ? { sourceMtime: snapshot.sourceMtime }
+              : {}),
           },
           {
             writeContext: api.historyWriteContext("undo", forwardReceipt),
+            ...(snapshot ? { restoreState: snapshot.restoreState } : {}),
           },
         );
+        // The re-created row has a new OCC token, and a POV or place whose
+        // Codex entry was deleted in the meantime is NULL there. Mirror both
+        // in the store (only well-typed values).
+        const fields: TreeRestoredFields = {};
+        // The link was left off: the store must not keep a `sourceUri` the
+        // database row no longer has (two Scenes on one file in the store).
+        if (restoreSource && snapshot) {
+          // What went into the row is the database's value read before the
+          // delete; the store's node may be older.
+          fields.sourceUri = snapshot.sourceUri;
+          fields.sourceMtime = snapshot.sourceMtime ?? null;
+        } else if ((snapshot?.sourceUri ?? node.sourceUri) != null) {
+          fields.sourceUri = null;
+          fields.sourceMtime = null;
+        }
+        if (typeof created?.version === "number") {
+          fields.version = created.version;
+        }
+        if (typeof created?.updatedAt === "string") {
+          fields.updatedAt = created.updatedAt;
+        }
+        if (snapshot) {
+          if (created?.povCharacterId !== undefined) {
+            fields.povCharacterId = created.povCharacterId ?? null;
+          }
+          if (created?.locationId !== undefined) {
+            fields.locationId = created.locationId ?? null;
+          }
+        }
+        await stickies.restore(
+          node.id,
+          fields.sourceUri === null ? toDatabaseTreeKey : undefined,
+        );
+        return fields;
       },
       applyNodes: (nodes, activeSceneId) =>
         set({ nodes, scenes: computeScenes(nodes), activeSceneId }),
@@ -1768,7 +1852,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
     }
   },
 
-  async updateStoryTime(id, order, label) {
+  async updateStoryTime(id, order, label, history) {
     const node = get().nodes.find((n) => n.id === id);
     if (!node) return;
     const oldOrder = node.storyTimeOrder;
@@ -1795,7 +1879,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
     }));
     recomputeCodexSceneOrder(get().nodes);
     if (!useGlobalHistoryStore.getState().isReplaying) {
-      useGlobalHistoryStore.getState().push({
+      (history ?? useGlobalHistoryStore.getState()).push({
         kind: "scenes",
         label: i18next.t("tree.undo.storyTimeChanged"),
         entityId: id,

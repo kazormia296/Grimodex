@@ -1,21 +1,23 @@
-export interface StructureHealthPreviewModel {
-  readonly phase: "foundation-only";
-  readonly liveCountsAvailable: false;
-  readonly automaticRepairEnabled: false;
-  readonly idleSchedulerEnabled: false;
-  readonly backgroundAiEnabled: false;
-}
+import type { MaintenanceHealthSummary } from "@/application/narrative-extraction/nativeApi";
+
+/** Freshness values that make a proposal "stale" (everything except `fresh`). */
+export const STALE_BREAKDOWN_KEYS = [
+  "stale",
+  "source-missing",
+  "anchor-mismatch",
+  "read-set-drift",
+  "unknown",
+] as const;
+export type StaleBreakdownKey = (typeof STALE_BREAKDOWN_KEYS)[number];
 
 /**
- * Gate C0 exposes only a truthful soft entry. Feed consumers and live
- * freshness counts arrive in later gates, so this model must not invent data.
+ * True when nothing at all was counted. This is not "all is well": there may
+ * simply be nothing to check yet.
  */
-export function buildStructureHealthPreview(): StructureHealthPreviewModel {
-  return {
-    phase: "foundation-only",
-    liveCountsAvailable: false,
-    automaticRepairEnabled: false,
-    idleSchedulerEnabled: false,
-    backgroundAiEnabled: false,
-  };
+export function isNothingToInspect(summary: MaintenanceHealthSummary): boolean {
+  return (
+    summary.proposalsChecked === 0 &&
+    summary.maintenanceStopped === 0 &&
+    summary.unrecognized === 0
+  );
 }

@@ -5,6 +5,7 @@ import {
   useEffect,
   useRef,
   useState,
+  type ComponentType,
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
@@ -12,20 +13,68 @@ import { Loader2 } from "lucide-react";
 import { CollapsibleSection } from "@/features/layout/CollapsibleSection";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { debugLog } from "@/lib/debugLog";
+import { isElectron } from "@/lib/tauri";
 import { Nir1RelatedSceneRow } from "./Nir1RelatedSceneRow";
 import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
 import { isNir1GraphUiEnabled } from "./nir1GraphAvailability";
 import { useNir1RelatedScenes } from "./useNir1RelatedScenes";
 import type { Nir1RelatedScenesFetchResult } from "./nir1RelatedScenesFetchTypes";
 
-// The Graph view (CP-3b) is a lazy chunk requested only while the Graph UI
-// constant is on and the fetch carries a Graph payload, `restart-required` or
-// (with `PROFILE_ACTIVATION_UI_ENABLED` on too) `profile-not-restricted`
-// (DR-CP3B-7, DR-DA2-33). While the constant is false nothing below fetches it.
-const Nir1GraphRelatedScenes = lazy(() => import("./Nir1GraphRelatedScenes"));
+// A lazy chunk that can be requested ahead of its first render (DR-PUBG-37-1).
+// `lazy()` calls its factory on the first render and suspends on whatever
+// promise it gets, even for a module that is already loaded; the retry commit
+// then waits out React's fallback throttle, so the fallback rows would still
+// show for a moment. Once the preload has loaded the module, the factory
+// returns a thenable that resolves synchronously, so the first render reads the
+// component without suspending. Before that (or after a failed preload) it is
+// the plain `import()`, whose failure Nir1GraphBoundary handles. (A failed
+// module is cached by the browser, so it is not retried: fail-closed holds.)
+function preloadableLazy<P extends object>(
+  load: () => Promise<{ default: ComponentType<P> }>,
+) {
+  let loaded: { default: ComponentType<P> } | null = null;
+  const Component = lazy(() =>
+    loaded
+      ? (syncThenable(loaded) as unknown as Promise<{
+          default: ComponentType<P>;
+        }>)
+      : load(),
+  );
+  const preload = () => {
+    void load()
+      .then((mod) => {
+        loaded = mod;
+      })
+      .catch(() => {});
+  };
+  return { Component, preload };
+}
+
+function syncThenable<T>(value: T) {
+  return {
+    then(onFulfilled: (value: T) => unknown) {
+      onFulfilled(value);
+    },
+  };
+}
+
+// The Graph view (CP-3b) is a lazy chunk. While the Graph UI constant is on it
+// is requested at mount (DR-PUBG-37-1, which revises the DR-CP3B-7 condition
+// "only when the fetch carries a Graph payload"); while the constant is false
+// nothing below fetches it. It is drawn for a Graph payload, `restart-required`
+// or (with `PROFILE_ACTIVATION_UI_ENABLED` on too) `profile-not-restricted`
+// (DR-CP3B-7, DR-DA2-33).
+const graphView = preloadableLazy(() => import("./Nir1GraphRelatedScenes"));
+const Nir1GraphRelatedScenes = graphView.Component;
 // The seed line and the seed candidates (DR-SEEDSUG-1): their own lazy chunk,
-// requested only while the Graph UI constant is on.
-const Nir1GraphSeedPanel = lazy(() => import("./Nir1GraphSeedPanel"));
+// requested at mount while the Graph UI constant is on.
+const seedPanel = preloadableLazy(() => import("./Nir1GraphSeedPanel"));
+const Nir1GraphSeedPanel = seedPanel.Component;
+// The Scope cause of an `unsupported-query` (DR-SDEF-33): its own lazy chunk,
+// requested only in Electron while that reason is shown.
+const RelatedScenesScopeGuidance = lazy(
+  () => import("./RelatedScenesScopeGuidance"),
+);
 
 /** A failed Graph chunk or render falls back to the R/R+IR rows. */
 class Nir1GraphBoundary extends Component<
@@ -62,7 +111,9 @@ function showsGraph(fetch: Nir1RelatedScenesFetchResult | null): boolean {
     ((fetch.graphOutcome === "graph-ready" && fetch.graph) ||
       fetch.graphOutcome === "graph-unavailable:restart-required" ||
       // K3/2 T-1 guidance (NIR-1 DA-2 ST3, DR-DA2-33): only while the
-      // activation UI constant is on too.
+      // activation UI constant is on too. Native no longer answers
+      // `profile-not-restricted` (K3/2 Graph row, K32R-3), so this branch is
+      // not reached; it stays until its own removal.
       (PROFILE_ACTIVATION_UI_ENABLED &&
         fetch.graphOutcome === "graph-unavailable:profile-not-restricted")),
   );
@@ -89,6 +140,16 @@ export function RelatedScenesSection({
   useEffect(() => {
     setResumedTick(pauseTick);
   }, [pauseTick]);
+  // DR-PUBG-37-1: with the Graph UI constant on, load the Graph chunks at
+  // mount so the first Graph payload does not first show the R/R+IR rows as
+  // the Suspense fallback. A failed preload is swallowed: the lazy component
+  // imports again and Nir1GraphBoundary handles that failure. While the
+  // constant is false nothing is imported.
+  useEffect(() => {
+    if (!isNir1GraphUiEnabled()) return;
+    graphView.preload();
+    seedPanel.preload();
+  }, []);
   const { sceneId, fetch, loading } = useNir1RelatedScenes(
     enabled && open && !paused,
   );
@@ -153,18 +214,40 @@ export function RelatedScenesSection({
             </Suspense>
           </Nir1GraphBoundary>
         )}
-        {unavailable && (
-          <p
-            data-testid="nir1-unavailable"
-            className="px-3 py-2 text-[11px] text-muted-foreground"
-          >
-            {t(
-              unavailable === "unsupported-query"
-                ? "relatedScenes.irUnsupported"
-                : "relatedScenes.irUnavailable",
-            )}
-          </p>
-        )}
+        {unavailable &&
+          (() => {
+            const text = (
+              <p
+                data-testid="nir1-unavailable"
+                className="px-3 py-2 text-[11px] text-muted-foreground"
+              >
+                {t(
+                  unavailable === "unsupported-query"
+                    ? "relatedScenes.irUnsupported"
+                    : "relatedScenes.irUnavailable",
+                )}
+              </p>
+            );
+            return unavailable === "unsupported-query" &&
+              sceneId &&
+              isElectron() ? (
+              <Nir1GraphBoundary
+                fallback={text}
+                message="scope guidance unavailable"
+              >
+                <Suspense fallback={text}>
+                  <RelatedScenesScopeGuidance
+                    // A new Scene starts without the previous "applied" note.
+                    key={sceneId}
+                    sceneId={sceneId}
+                    fallback={text}
+                  />
+                </Suspense>
+              </Nir1GraphBoundary>
+            ) : (
+              text
+            );
+          })()}
         {!sceneId ? (
           <p className="px-3 py-2 text-[11px] text-muted-foreground">
             {t("relatedScenes.noActiveScene")}

@@ -109,6 +109,21 @@ pub(crate) fn graph_ready_notifier(
     )
 }
 
+/// The owner's Graph Index demand as an observer-only event for Main (DR-PUBG-5-14):
+/// the project ID only. The owner raises it only while the product token exists.
+pub(crate) fn graph_index_demand_notifier(
+    events: EventQueue,
+) -> crate::nir1_graph_product::GraphIndexDemandNotifier {
+    Arc::new(
+        move |notice: &crate::nir1_graph_product::GraphIndexDemandNotice| {
+            events.emit(
+                crate::nir1_graph_product::GRAPH_INDEX_DEMAND_EVENT,
+                serde_json::json!({"projectId": notice.project_id}),
+            );
+        },
+    )
+}
+
 #[cfg(test)]
 impl EventQueue {
     /// The events not yet handed to a registered callback, oldest first.
@@ -2390,6 +2405,7 @@ impl NarrativeMaintenanceAttemptRegistry {
 #[derive(Debug)]
 pub struct StreamCancellation {
     abort: Arc<AtomicBool>,
+    abort_notify: Notify,
     quiesced: AtomicBool,
     quiesced_notify: Notify,
 }
@@ -2398,6 +2414,7 @@ impl StreamCancellation {
     fn new(aborted: bool) -> Self {
         Self {
             abort: Arc::new(AtomicBool::new(aborted)),
+            abort_notify: Notify::new(),
             quiesced: AtomicBool::new(false),
             quiesced_notify: Notify::new(),
         }
@@ -2409,6 +2426,19 @@ impl StreamCancellation {
 
     fn request_abort(&self) {
         self.abort.store(true, Ordering::Release);
+        self.abort_notify.notify_waiters();
+    }
+
+    pub async fn wait_abort_requested(&self) {
+        loop {
+            let notified = self.abort_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.abort.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     fn mark_quiesced(&self) {
@@ -2419,6 +2449,8 @@ impl StreamCancellation {
     async fn wait_quiesced(&self) {
         loop {
             let notified = self.quiesced_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.quiesced.load(Ordering::Acquire) {
                 return;
             }
@@ -2602,6 +2634,7 @@ pub struct AppState {
     /// and is loaded before any renderer or workspace event is published.
     pub profile_egress: ProfileEgressState,
     pub chat_streams: StreamAbortRegistry,
+    pub agent_sends: StreamAbortRegistry,
     pub inline_ai_streams: StreamAbortRegistry,
     /// post-effect run_id 単位の中止レジストリ。start/multi/abort が同じ Backend
     /// インスタンス上で共有し、並走runの一方だけを中止する。
@@ -2614,6 +2647,9 @@ pub struct AppState {
     /// backend.onEvent → main → 全窓broadcastへ載る。
     pub semantic: Arc<grimodex_semantic::runtime::SemanticRuntime>,
     pub(crate) related_scenes: crate::related_scenes::RelatedScenesService,
+    /// chat IR S1-A: the in-flight limit and the record of issued items.
+    /// Process-local; nothing here is persisted.
+    pub(crate) chat_ir: crate::chat_ir::ChatIrState,
     /// Process-local C-query product owner (CP-2a). Never activated before PUB-G (A-1).
     pub(crate) nir1_graph: crate::nir1_graph_product::Nir1GraphProductOwner,
     /// MG-1 (CB-2): Main's one-time confirmation slot and the closed-by-default
@@ -2694,6 +2730,10 @@ pub struct AppState {
     /// Bounded-by-watermark ACK tombstones make recovery ACK retry idempotent
     /// after the first call has already retired its process-local receipt.
     pub(crate) narrative_maintenance_recovery_acks: Mutex<NarrativeMaintenanceRecoveryAckLedger>,
+    /// Main-only AgentRun の owner（DR-A3-19）。workspace の切替・復元・終了の前に、main が
+    /// 自分の実行中の Run を `agentRunInterrupt` で中断する。lock を手放すのはその後（PR 4）。
+    #[cfg(not(test))]
+    pub(crate) agent_run_owner: Mutex<Option<Arc<crate::agent_runs::WorkspaceOwner>>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2807,8 +2847,13 @@ impl AppState {
         // CP-3a: a late Graph result is announced with the project ID only
         // (K3/2's `related-scenes:graph-ready`); the payload never carries data.
         nir1_graph.set_graph_ready_notifier(graph_ready_notifier(events.clone()));
+        // DR-PUBG-5-14: a refused Graph registration asks Main for a Graph Index
+        // build wake of that project (the project ID only; closed until PUB-G).
+        nir1_graph.set_graph_index_demand_notifier(graph_index_demand_notifier(events.clone()));
         let main_grant = crate::main_grant::MainGrantState::new(&lifecycle_core);
         Ok(Self {
+            #[cfg(not(test))]
+            agent_run_owner: Default::default(),
             ws: WorkspaceState {
                 inner: Mutex::new(None),
                 safe_mode: grimodex_db::recovery::SafeModeState::default(),
@@ -2830,6 +2875,7 @@ impl AppState {
             ai_settings_path: dir.join("ai-settings.json"),
             profile_egress: ProfileEgressState::new(dir.join("profile-egress.json"))?,
             chat_streams: StreamAbortRegistry::new(),
+            agent_sends: StreamAbortRegistry::new(),
             inline_ai_streams: StreamAbortRegistry::new(),
             post_effect_abort: grimodex_post_effect::PostEffectAbortRegistry::new(),
             license: Arc::new(grimodex_license::LicenseRuntime::new(
@@ -2837,6 +2883,7 @@ impl AppState {
             )),
             semantic,
             related_scenes: crate::related_scenes::RelatedScenesService::default(),
+            chat_ir: crate::chat_ir::ChatIrState::default(),
             nir1_graph,
             main_grant,
             semantic_reranker: Mutex::new(grimodex_semantic::reranker::RerankerRuntime::new(

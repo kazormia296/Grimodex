@@ -17,6 +17,7 @@ import {
   validateConsumerContract,
   validateDependencyRoleContract,
   validateInterpreterBoundary,
+  validateObjectIdentityDeclarations,
   validateScopeRelationContract,
   validateSemanticIndexReservation,
   validateSemanticIndexDeclaredBindings,
@@ -35,6 +36,14 @@ const PRODUCER_REGISTRY_SCHEMA_PATH = path.join(
 const PRODUCER_REGISTRY_POLICY_PATH = path.join(
   REPO_ROOT,
   "policies/narrative/narrative-dependency-producer-registry.json",
+);
+const OBJECT_IDENTITY_SCHEMA_PATH = path.join(
+  REPO_ROOT,
+  "policies/narrative/schemas/narrative-object-identity-declarations.schema.json",
+);
+const OBJECT_IDENTITY_POLICY_PATH = path.join(
+  REPO_ROOT,
+  "policies/narrative/narrative-object-identity-declarations.json",
 );
 
 function readNir1PolicyDocuments() {
@@ -126,6 +135,70 @@ describe("NIR-1 declared index binding", () => {
   });
 });
 
+describe("narrative object identity declarations", () => {
+  function documents() {
+    return {
+      declarations: JSON.parse(readFileSync(OBJECT_IDENTITY_POLICY_PATH, "utf8")),
+      schema: JSON.parse(readFileSync(OBJECT_IDENTITY_SCHEMA_PATH, "utf8")),
+      producerRegistry: JSON.parse(readFileSync(PRODUCER_REGISTRY_POLICY_PATH, "utf8")),
+    };
+  }
+
+  it("accepts the declared producer and key kind", () => {
+    const { declarations, schema, producerRegistry } = documents();
+    const validate = new Ajv2020({ allErrors: true, strict: false }).compile(schema);
+    const errors = [];
+
+    assert.equal(validate(declarations), true, JSON.stringify(validate.errors));
+    validateObjectIdentityDeclarations(declarations, producerRegistry, errors);
+    assert.deepEqual(errors, []);
+  });
+
+  it("rejects an unknown producerId", () => {
+    const { declarations, producerRegistry } = documents();
+    declarations.entries[0].producerId = "unknown-producer";
+    const errors = [];
+
+    validateObjectIdentityDeclarations(declarations, producerRegistry, errors);
+
+    assert.ok(errors.some((error) => error.includes("unknown producerId")));
+  });
+
+  it("rejects an unknown kind through the schema", () => {
+    const { declarations, schema } = documents();
+    declarations.entries[0].kind = "unknown-kind";
+    const validate = new Ajv2020({ allErrors: true, strict: false }).compile(schema);
+
+    assert.equal(validate(declarations), false);
+  });
+
+  it("rejects duplicate producerIds", () => {
+    const { declarations, producerRegistry } = documents();
+    declarations.entries.push({
+      ...declarations.entries[0],
+      objects: declarations.entries[0].objects.slice(0, 1),
+    });
+    const errors = [];
+
+    validateObjectIdentityDeclarations(declarations, producerRegistry, errors);
+
+    assert.ok(errors.some((error) => error.includes("duplicate producerId")));
+  });
+
+  it("rejects a materialKind declared twice for one producer", () => {
+    const { declarations, producerRegistry } = documents();
+    declarations.entries[0].objects.push({
+      ...declarations.entries[0].objects[0],
+      keyTemplate: "codex:{other_id}",
+    });
+    const errors = [];
+
+    validateObjectIdentityDeclarations(declarations, producerRegistry, errors);
+
+    assert.ok(errors.some((error) => error.includes("duplicate materialKind")));
+  });
+});
+
 function writeJson(root, relativePath, value) {
   const target = path.join(root, relativePath);
   mkdirSync(path.dirname(target), { recursive: true });
@@ -146,6 +219,12 @@ function minimalFixtureRoot() {
       },
       {
         id: "interactive-agent-command",
+        conditionalControls: [
+          {
+            control: "author-field-override",
+            when: "event-update-or-delete-affects-author-fields",
+          },
+        ],
         requiredControls: ["typed-writer", "field-authority"],
         forbiddenCallers: ["background-maintenance"],
       },
@@ -558,7 +637,14 @@ describe("validate-semantic-core-boundary", () => {
     const result = validateSemanticCoreBoundary({ repoRoot: REPO_ROOT });
     assert.deepEqual(result.errors, []);
     assert.ok(result.operationCount > 0);
-    assert.equal(result.schemaVersion, 43);
+    const generatedSchema = JSON.parse(
+      readFileSync(
+        path.join(REPO_ROOT, "src/db/generated/schema-contract.json"),
+        "utf8",
+      ),
+    );
+    assert.equal(result.schemaVersion, 51);
+    assert.equal(result.schemaVersion, generatedSchema.schemaVersion);
     assert.equal(result.checks.scopeRelationContract, true);
     assert.equal(result.checks.dependencyRoleContract, true);
     assert.equal(result.checks.artifactAuthorityContract, true);
@@ -3808,6 +3894,19 @@ describe("validate-semantic-core-boundary", () => {
         error.includes("missing required control 'field-authority'"),
       ),
     );
+  });
+
+  it("requires the author-field override condition on interactive agent commands", () => {
+    const root = minimalFixtureRoot();
+    const registry = path.join(root, "policies/narrative/mutation-authority-routes.json");
+    const mismatch = "interactive-agent-command conditionalControls do not match the canonical contract";
+    assert.ok(!validateSemanticCoreBoundary({ repoRoot: root }).errors.includes(mismatch));
+
+    const parsed = JSON.parse(readFileSync(registry, "utf8"));
+    const route = parsed.routes.find(({ id }) => id === "interactive-agent-command");
+    route.conditionalControls = [];
+    writeFileSync(registry, JSON.stringify(parsed));
+    assert.ok(validateSemanticCoreBoundary({ repoRoot: root }).errors.includes(mismatch));
   });
 
   it("rejects caller allowlist overlap and required/conditional control overlap", () => {

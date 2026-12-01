@@ -617,6 +617,7 @@ describe("release workflow boundary", () => {
       "release-public-smoke.yml",
       "packaged-smoke.yml",
       "update-route-watch.yml",
+      "update-model-capabilities.yml",
     ]) {
       const workflow = await readWorkflow(name);
       for (const uses of collectUses(workflow)) {
@@ -698,8 +699,22 @@ describe("release workflow boundary", () => {
     assert.match(wrapper, /pnpm@11\.13\.0/);
     assert.match(wrapper, /--pm-on-fail=ignore/);
     assert.match(wrapper, /--audit-level/);
-    // http-cache-semantics 4.3.0 resolved GHSA-ch52-4w7c-c8xp, so the audit ignores no advisory.
-    assert.doesNotMatch(wrapper, /ignoreGhsas|--ignore\b|exception/);
+    // http-cache-semantics 4.3.0 resolved GHSA-ch52-4w7c-c8xp. The only ignored advisory is the
+    // temporary GHSA-fc5q-39xc-vjpf (picomatch, no published fix; user decision 2026-11-18), which must
+    // expire no later than 2026-12-18 00:00 JST and is never passed as `--ignore`.
+    assert.doesNotMatch(wrapper, /--ignore\b/);
+    assert.doesNotMatch(wrapper, /GHSA-ch52-4w7c-c8xp"/);
+    const ignored = [...wrapper.matchAll(/\{ id: "(GHSA-[a-z0-9-]+)", expiresAt: "([^"]+)" \}/g)];
+    assert.deepEqual(
+      ignored.map((match) => match[1]),
+      ["GHSA-fc5q-39xc-vjpf"],
+    );
+    for (const match of ignored) {
+      assert.ok(
+        Date.parse(match[2]) <= Date.parse("2026-12-18T00:00:00+09:00"),
+        `${match[1]} expires too late: ${match[2]}`,
+      );
+    }
     const lockfile = await readFile(
       path.join(repoRoot, "pnpm-lock.yaml"),
       "utf8",
@@ -707,7 +722,7 @@ describe("release workflow boundary", () => {
     assert.doesNotMatch(lockfile, /^ {2}http-cache-semantics@4\.[0-2]\./m);
   });
 
-  it("keeps the Rust audit exceptions empty and zip out of both Cargo.lock files", async () => {
+  it("keeps the Rust audit exception list empty, libsqlite3-sys on the fixed bundled SQLite, and zip out of both Cargo.lock files", async () => {
     const config = await readFile(
       path.join(repoRoot, ".cargo/audit.toml"),
       "utf8",
@@ -721,6 +736,7 @@ describe("release workflow boundary", () => {
         .slice(1)
         .map((block) => ({
           name: block.match(/^name = "([^"]+)"/m)?.[1],
+          version: block.match(/^version = "([^"]+)"/m)?.[1],
           dependencies: [...block.matchAll(/^ "([^" ]+)(?: [^"]*)?",$/gm)].map(
             (match) => match[1],
           ),
@@ -728,11 +744,27 @@ describe("release workflow boundary", () => {
     const shared = await packagesOf("src-tauri/Cargo.lock");
     const native = await packagesOf("electron/native/grimodex-node/Cargo.lock");
 
-    // The former zip 4.x exception (RUSTSEC-2026-0367..0369) was removed by
-    // dropping the legacy shell's tauri-plugin-updater `zip` feature. A new
-    // exception needs its own scope, reason and expiry assertions here.
+    // No exception is in force. RUSTSEC-2026-0459 (the bundled SQLite of
+    // libsqlite3-sys < 0.39) was excepted until rusqlite 0.41 (libsqlite3-sys
+    // 0.39.1, SQLite 3.54.1) landed (DR-DBC-4). The former zip 4.x exception
+    // (RUSTSEC-2026-0367..0369) was removed by dropping the legacy shell's
+    // tauri-plugin-updater `zip` feature. A further exception needs its own
+    // scope, reason and expiry assertions here.
     assert.deepEqual(ignored, []);
+    assert.doesNotMatch(
+      config,
+      /expires-at/,
+      "no exception is in force, so no expiry line remains",
+    );
     for (const lock of [shared, native]) {
+      assert.deepEqual(
+        lock.filter((pkg) => pkg.name === "libsqlite3-sys").map((pkg) => pkg.version),
+        ["0.39.1"],
+      );
+      assert.deepEqual(
+        lock.filter((pkg) => pkg.name === "rusqlite").map((pkg) => pkg.version),
+        ["0.41.1"],
+      );
       assert.equal(
         lock.some((pkg) => pkg.name === "zip"),
         false,
@@ -742,6 +774,16 @@ describe("release workflow boundary", () => {
         false,
       );
     }
+    // The two rmcp advisories (RUSTSEC-2026-0457, -0462) are fixed by locking
+    // rmcp >= 3.9, not excepted.
+    assert.deepEqual(
+      shared.filter((pkg) => pkg.name === "rmcp").map((pkg) => pkg.version),
+      ["3.9.0"],
+    );
+    assert.equal(
+      native.some((pkg) => pkg.name === "rmcp"),
+      false,
+    );
   });
 
   it("gives every root TypeScript build explicit Node heap headroom", async () => {
@@ -749,8 +791,8 @@ describe("release workflow boundary", () => {
     const release = await readWorkflow("release.yml");
     const expectedNodeOptions = "--max-old-space-size=4096";
     const expectedGuardedSteps = [
-      ["ci.yml", "frontend", "型チェック"],
-      ["ci.yml", "frontend", "Web Editor-only production artifact"],
+      ["ci.yml", "frontend-static", "型チェック"],
+      ["ci.yml", "frontend-static", "Web Editor-only production artifact"],
       ["ci.yml", "electron", "Electron production build"],
       [
         "ci.yml",
@@ -1075,12 +1117,19 @@ describe("packaged smoke workflow (CP-2b P2)", () => {
   const workflowBody = async () => (await readFile(workflowFile, "utf8"))
     .split("\n").filter((line) => !/^\s*#/.test(line)).join("\n");
 
-  it("runs only on harness pull requests and explicit dispatch, never with pull_request_target", async () => {
+  it("runs only on harness, dependency and packaging pull requests and explicit dispatch, never with pull_request_target", async () => {
     const workflow = await readWorkflow("packaged-smoke.yml");
     assert.deepEqual(Object.keys(workflow.on).sort(), ["pull_request", "workflow_dispatch"]);
+    // harness の変更に加え、Mastra の ee の検査（app.asar に ee が無いこと。MP-1）のために、依存・配布の設定・検査の識別子の変更でも走る。
     assert.deepEqual(workflow.on.pull_request.paths, [
       ".github/workflows/packaged-smoke.yml",
       "electron/scripts/packaged-smoke/**",
+      "package.json",
+      "pnpm-lock.yaml",
+      "electron-builder.yml",
+      "electron/scripts/mastra-ee-*.mjs",
+      "electron/scripts/build.mjs",
+      "electron/main/mastra/**",
     ]);
     assert.deepEqual(Object.keys(workflow.on.workflow_dispatch.inputs).sort(), ["candidate_ref", "os"]);
     assert.deepEqual(workflow.on.workflow_dispatch.inputs.os.options, ["all", "linux", "windows", "mac"]);
@@ -1463,5 +1512,40 @@ describe("update route watch (CP-2b P3, H1)", () => {
       fetchImpl,
     });
     assert.equal(hops.length, MAX_REDIRECTS + 1);
+  });
+});
+
+// Mastra 移行 MP-3a（docs/plans/mastra-mp3-decisions.md の DR-MP3-20）:
+// release の 3 OS の build job が、packaging の後に app.asar の ee・harness の検査を走らせる。
+describe("release app.asar check (Mastra MP-3a)", () => {
+  it("runs the asar check on every host after packaging and before the upload, without the worker check", async () => {
+    const workflow = await readWorkflow("release.yml");
+    const steps = workflow.jobs.build.steps;
+    const index = steps.findIndex(
+      (step) =>
+        typeof step.run === "string" &&
+        step.run.includes("electron/scripts/mastra-ee-asar-check.mjs"),
+    );
+    assert.ok(index >= 0, "release.yml に asar の検査の step");
+    assert.equal(steps[index].run.trim(), "node electron/scripts/mastra-ee-asar-check.mjs release/electron");
+    // 3 OS 全部で走る（matrix の絞り込みや skip の条件を付けない）
+    assert.equal(steps[index].if, undefined);
+    assert.equal(steps[index]["continue-on-error"], undefined);
+    const upload = steps.findIndex((step) => String(step.uses ?? "").startsWith("actions/upload-artifact@"));
+    assert.ok(upload > index, "upload の前");
+    for (const needle of ["electron-builder --publish never", "electron:build"]) {
+      const built = steps.findIndex((step) => typeof step.run === "string" && step.run.includes(needle));
+      assert.ok(built >= 0 && built < index, `${needle} の後`);
+    }
+    // worker の検証は electron:native:release の中にある。asar の検査は worker を呼ばない（重複させない）。
+    const asarCheck = await readFile(
+      path.join(repoRoot, "electron", "scripts", "mastra-ee-asar-check.mjs"),
+      "utf8",
+    );
+    assert.doesNotMatch(asarCheck, /verifyReleaseGraphWorker|verify-release-graph-worker/);
+    assert.match(
+      steps.find((step) => String(step.run ?? "").includes("electron:native:release")).run,
+      /electron:native:release/,
+    );
   });
 });

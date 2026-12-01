@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
 
-use crate::backup_restore::{list_backups_in, BackupInfo};
+use crate::backup_restore::{list_backups_in, BackupInfo, PendingSnapshot};
 use crate::error::{AppError, AppResult};
 use crate::workspace_lease::{self, WorkspaceLease};
 use crate::Database;
@@ -438,6 +438,12 @@ fn shadow_migrate(
     let migrate_result = (|| -> Result<InstalledImageToken, MigrationSupervisorError> {
         let db = Database::new(&staged)?;
         db.migrate_for_restore_preflight()?;
+        // The staged copy replaces the live file, so it is a different database
+        // for every reader of the commit sequence. Rotate unconditionally after
+        // migrate: a copy of an already-v46 live DB carries the live lineage, and
+        // install only mints one when it is missing (DR-DBC-3).
+        db.with_conn(|conn| crate::write_clock::rotate_db_lineage(conn).map(drop))
+            .map_err(MigrationSupervisorError::from)?;
         verify_migrated_db(&staged)?;
         // Seal staged before publish so live replace never carries WAL/SHM.
         drop(db);
@@ -916,9 +922,9 @@ fn create_migration_snapshot(
     let snap_path = migrations_dir.join(format!("{base}.db"));
     let manifest_path = migrations_dir.join(format!("{base}.json"));
 
-    // Prefer VACUUM INTO for a consistent snapshot. Do not run slim_backup_copy:
-    // legacy schemas may lack derived tables that slim expects.
-    {
+    let pending = PendingSnapshot::create(&snap_path)?;
+    // A pre-migration copy keeps derived tables that older schemas may lack.
+    let snapshot = {
         let conn = rusqlite::Connection::open(db_path)?;
         let (busy, _, _): (i64, i64, i64) =
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
@@ -929,20 +935,16 @@ fn create_migration_snapshot(
                 "MIGRATION_WAL_SEAL_FAILED: snapshot checkpoint busy={busy}"
             )));
         }
-        if snap_path.exists() {
-            fs::remove_file(&snap_path)?;
-        }
-        let snap_str = snap_path
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("snapshot path is not valid UTF-8"))?;
-        conn.execute("VACUUM INTO ?1", rusqlite::params![snap_str])?;
-    }
-    if let Some(error) = Database::new(&snap_path)?.quick_check()? {
+        crate::SnapshotCopy::capture(&conn)?
+    };
+    snapshot.write_scrubbed(&pending.path)?;
+    if let Some(error) = Database::new(&pending.path)?.quick_check()? {
         return Err(MigrationSupervisorError::Message(format!(
             "MIGRATION_SOURCE_INTEGRITY_FAILED: snapshot quick_check failed: {error}"
         )));
     }
 
+    pending.publish(&snap_path)?;
     let sha256 = sha256_file(&snap_path)?;
     let size_bytes = fs::metadata(&snap_path)?.len();
     let identity = workspace_identity(workspace);
@@ -963,7 +965,6 @@ fn create_migration_snapshot(
         migration_id: migration_id.clone(),
     };
     write_json_atomic(&manifest_path, &manifest)?;
-    sync_file(&snap_path)?;
 
     Ok(SnapshotArtifacts {
         db_path: snap_path,
@@ -1429,4 +1430,56 @@ pub struct OpenMigrationInfo {
     pub receipt_path: String,
     pub recovered: bool,
     pub error_code: Option<String>,
+}
+
+#[cfg(test)]
+mod agent_runs_snapshot_tests {
+    use super::*;
+    use crate::agent_runs_schema_tests::{
+        assert_scrubbed_snapshot, assert_snapshot_body_bytes, seed_snapshot_contents,
+        temp_workspace,
+    };
+
+    #[test]
+    fn agent_runs_migration_snapshot_scrubs_copy() {
+        let dir = temp_workspace();
+        let live = dir.join("grimodex.db");
+        drop(seed_snapshot_contents(&live));
+        let inspection = inspect_workspace_schema(&dir, &live).expect("inspect live");
+        let snapshot = create_migration_snapshot(&dir, &live, &inspection).expect("snapshot");
+
+        assert_scrubbed_snapshot(&snapshot.db_path);
+        verify_snapshot_checksum(&snapshot).expect("checksum reflects scrubbed bytes");
+        assert_snapshot_body_bytes(&live, true);
+        fs::remove_dir_all(dir).expect("clean migration fixture");
+    }
+
+    #[test]
+    fn agent_runs_migration_snapshot_removes_copy_on_scrub_failure() {
+        let dir = temp_workspace();
+        let live = dir.join("grimodex.db");
+        let db = seed_snapshot_contents(&live);
+        db.with_conn(|conn| Ok(conn.execute_batch("DROP TABLE agent_run_interactions")?))
+            .expect("break scrub schema");
+        drop(db);
+
+        let inspection = inspect_workspace_schema(&dir, &live).expect("inspect live");
+        let Err(error) = create_migration_snapshot(&dir, &live, &inspection) else {
+            panic!("scrub must fail");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("AGENT_RUN_SNAPSHOT_SCRUB_FAILED"),
+            "{error}"
+        );
+        assert!(live.is_file());
+        assert_eq!(
+            fs::read_dir(dir.join("backups/migrations"))
+                .expect("list snapshots")
+                .count(),
+            0
+        );
+        fs::remove_dir_all(dir).expect("clean migration fixture");
+    }
 }

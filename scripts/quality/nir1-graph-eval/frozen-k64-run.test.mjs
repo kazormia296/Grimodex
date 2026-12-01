@@ -514,9 +514,11 @@ test("D1 (ii)／DR-CP4-N-1: 宣言の run は workspace を開いた後・seed �
     const graph = result.samples.find((row) => row.arm === "graph");
     assert.equal(graph.followUp.child.contributionBasis, "material-revision");
     assert.equal(JSON.stringify(result).includes("plain quote"), false);
-    // The resolver sees the child's paths with the quotes already hashed.
-    assert.ok(ctx.seenPaths.length > 0);
-    for (const paths of ctx.seenPaths) {
+    // The resolver sees the child's paths with the quotes already hashed. It
+    // is also asked for the parent's (K6/6 FR-7), which has none when the
+    // parent's Graph was late (`null`).
+    assert.ok(ctx.seenPaths.some((paths) => paths !== null));
+    for (const paths of ctx.seenPaths.filter((row) => row !== null)) {
       const evidence = paths.graphOnly.edges[0].evidence[0];
       assert.equal(evidence.quote, undefined);
       assert.equal(evidence.quoteSha256, sha256(Buffer.from("plain quote")));
@@ -1117,6 +1119,12 @@ test("再レビュー P3: 正式の run は --variant と --dev-g01-fallback を
     "k",
     "--k64-commit",
     "k",
+    "--k65-commit",
+    "k",
+    "--k66-commit",
+    "k",
+    "--k67-commit",
+    "k",
     "--product-receipt",
     "pr.json",
     // S5-B (DR-CP4-O-16): a formal Graph-arm run names ④'s SP-P4 receipt.
@@ -1288,6 +1296,12 @@ test("S5-B 統合: Graph を要求する run の種類（gold、negative）は �
     "k",
     "--k64-commit",
     "k",
+    "--k65-commit",
+    "k",
+    "--k66-commit",
+    "k",
+    "--k67-commit",
+    "k",
     "--product-receipt",
     "pr.json",
   ];
@@ -1444,6 +1458,12 @@ function formalArgs(run, extra = []) {
     "6".repeat(40),
     "--k64-commit",
     "4".repeat(40),
+    "--k65-commit",
+    "4".repeat(40),
+    "--k66-commit",
+    "4".repeat(40),
+    "--k67-commit",
+    "4".repeat(40),
     "--product-receipt",
     path.join(inputs, "pr.json"),
     "--sp-p4-receipt",
@@ -1464,6 +1484,18 @@ function formalDeps(log, overrides = {}) {
     },
     readK64Head: () => {
       log.push("k64");
+      return {};
+    },
+    readK65Head: () => {
+      log.push("k65");
+      return {};
+    },
+    readK66Head: () => {
+      log.push("k66");
+      return {};
+    },
+    readK67Head: () => {
+      log.push("k67");
       return {};
     },
     admitFormal: () => {
@@ -1582,7 +1614,15 @@ test("レビュー P2-β (a): 13 variant の gold と negative は ④ の SP-P4
       },
     }),
   );
-  assert.deepEqual(refused, ["candidate", "k64", "admit", "gate"]);
+  assert.deepEqual(refused, [
+    "candidate",
+    "k64",
+    "k65",
+    "k66",
+    "k67",
+    "admit",
+    "gate",
+  ]);
   assert.match(report.problems.join("\n"), /S5-B gate: SP-P4 is sp-n7/u);
   // parity は gate を呼ばない（S2 で除外）。
   const parity = [];
@@ -2035,6 +2075,127 @@ test("DR-CP4-T-4: graph-held-unusable は V-10 の READY の probe を呼ばず�
     const queries = result.probes.filter((row) => row.at === "at-query");
     assert.equal(queries.length, 70);
     assert.ok(queries.every((row) => row.indexUsable === true));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("品質 v3 §4（Q6）: 観測（hash 済み）に fixture の本文が平文で残っていれば、receipt も samples.json も書かず [precheck] で拒む。形の外の evidence field も同じ", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "cp4-v3-plaintext-"));
+  try {
+    const key = "G-02/base";
+    const fixture = JSON.parse(
+      readFileSync(
+        path.join(REPO_ROOT, "evals/nir1-graph/g02-directed-relation.v1.json"),
+        "utf8",
+      ),
+    );
+    const body = fixture.scenes[0].body;
+    assert.ok(body.length > 20);
+    const hybridRows = [];
+    for (const [phase, count] of [
+      ["warmup", 5],
+      ["measured", 30],
+    ])
+      for (let repeat = 0; repeat < count; repeat += 1)
+        hybridRows.push({
+          variantKey: key,
+          arm: "hybrid",
+          phase,
+          repeat,
+          trigger: "user-operation",
+          seeded: false,
+          graphEnabled: false,
+          d2aMode: "unrestricted",
+          tFetch: 1,
+          tRawReady: 5,
+          tReturn: 9,
+          status: "completed",
+          irOutcome: "ready",
+          irCompletion: "ir-ready",
+          rawSceneIds: [QUERY],
+          finalSceneIds: [QUERY],
+        });
+    const make = (name, samples, extra = {}) => {
+      const input = recordInput(dir, key, {
+        arms: ["hybrid"],
+        d2aMode: "unrestricted",
+      });
+      input.ctx.variantDir = path.join(dir, name);
+      return {
+        input,
+        run: () =>
+          writeVariantRecord({
+            ...input,
+            runKind: "parity",
+            result: { status: "measured", samples, probes: [], ...extra },
+          }),
+      };
+    };
+    // A clean observation is written as before.
+    const clean = make("clean", hybridRows);
+    assert.notEqual((await clean.run()).status, "receipt-refused");
+    assert.ok(
+      existsSync(path.join(clean.input.ctx.variantDir, "receipt.json")),
+    );
+    // Parity and negative runs measure no Graph arm: their `result` carries
+    // `evidenceObservation: null` (frozen-k64-run `measureSteady`), which is
+    // "not observed" and not a malformed field (review: every parity and
+    // negative receipt had been refused).
+    const notObserved = make("not-observed", hybridRows, {
+      evidenceObservation: null,
+    });
+    const notObservedRow = await notObserved.run();
+    assert.notEqual(notObservedRow.status, "receipt-refused");
+    assert.ok(
+      existsSync(path.join(notObserved.input.ctx.variantDir, "receipt.json")),
+    );
+    // A page-only plain field (`rowTexts`) that escaped the hashing is refused
+    // wherever it sits in the sample, whatever its value.
+    const escaped = make(
+      "escaped",
+      hybridRows.map((row, at) => (at === 0 ? { ...row, rowTexts: [] } : row)),
+    );
+    assert.equal((await escaped.run()).status, "receipt-refused");
+    // The Scene's body in a sample's field: refused, nothing written.
+    const leaking = make(
+      "leaking",
+      hybridRows.map((row, at) => (at === 0 ? { ...row, note: body } : row)),
+    );
+    const refused = await leaking.run();
+    assert.equal(refused.status, "receipt-refused");
+    assert.equal(refused.valid, false);
+    assert.equal(
+      existsSync(path.join(leaking.input.ctx.variantDir, "receipt.json")),
+      false,
+    );
+    assert.equal(
+      existsSync(path.join(leaking.input.ctx.variantDir, "samples.json")),
+      false,
+    );
+    assert.match(
+      leaking.input.problems.join("\n"),
+      /\[precheck\].*fixture text in clear/u,
+    );
+    // A malformed evidence field (a `quote` key) is refused too.
+    const quoted = make("quoted", hybridRows, {
+      evidenceObservation: {
+        readAfterSamples: true,
+        samplesBeforeRead: 35,
+        typedRevisions: [
+          {
+            logicalRevisionId: "r",
+            runtimeRevisionId: "rt",
+            evidence: [{ evidenceId: "e", quote: "plain" }],
+          },
+        ],
+      },
+    });
+    assert.equal((await quoted.run()).status, "receipt-refused");
+    assert.equal(
+      existsSync(path.join(quoted.input.ctx.variantDir, "receipt.json")),
+      false,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

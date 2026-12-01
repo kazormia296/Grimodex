@@ -590,6 +590,9 @@ const goodHead = () => ({
   kind: "sp-p4",
   k62: { freezeCommit: C("6"), sha256: H("6") },
   k64: { freezeCommit: C("4"), sha256: H("4") },
+  k65: { freezeCommit: C("8"), sha256: H("8") },
+  k66: { freezeCommit: C("9"), sha256: H("9") },
+  k67: { freezeCommit: C("a"), sha256: H("a") },
   observationPrep: { commit: C("5"), freezeRecordSha256: H("5") },
   traces: s2Record().traces,
 });
@@ -612,6 +615,15 @@ test("S5-B: receipt の先頭は測定の前に書き、欠け・placeholder・�
   );
   for (const mutate of [
     (h) => delete h.k64,
+    // K6/5 変える点 7: /5 の凍結の head が無い run は始めない。
+    (h) => delete h.k65,
+    (h) => (h.k65.sha256 = "S4:k65"),
+    // K6/6 変える点 8: /6 の凍結の head が無い run（/6 の凍結の前に始めた run）は始めない。
+    (h) => delete h.k66,
+    (h) => (h.k66.sha256 = "S4:k66"),
+    // K6/7 変える点 8: /7 の凍結の head が無い run（/7 の凍結の前に始めた run）は始めない。
+    (h) => delete h.k67,
+    (h) => (h.k67.sha256 = "S4:k67"),
     (h) => (h.k62.sha256 = "x"),
     (h) => (h.observationPrep.commit = null),
     (h) => (h.traces[0].commit = "S4:trace-editing-commit"),
@@ -695,6 +707,9 @@ test("S5-B: Graph arm を含む実行は ④ の SP-P4 の receipt を読み直�
     kind: "sp-p4",
     k62: { freezeCommit: C("6"), sha256: H("6") },
     k64: { freezeCommit: C("4"), sha256: H("4") },
+    k65: { freezeCommit: C("8"), sha256: H("8") },
+    k66: { freezeCommit: C("9"), sha256: H("9") },
+    k67: { freezeCommit: C("a"), sha256: H("a") },
     observationPrep: { commit: C("5"), freezeRecordSha256: H("5") },
   };
   const headSha256 = createHash("sha256")
@@ -844,6 +859,54 @@ test("S5-B: Graph arm を含む実行は ④ の SP-P4 の receipt を読み直�
       }),
     /k64 head/u,
   );
+  // K6/5 変える点 7: and the K6/5 head (a receipt of the /4 row, with no k65, or
+  // of another /5 freeze, is not this run's gate).
+  for (const other of [
+    { ...head, k65: { freezeCommit: C("7"), sha256: H("8") } },
+    { ...head, k65: { freezeCommit: C("8"), sha256: H("7") } },
+    { ...head, k65: undefined },
+  ])
+    assert.throws(
+      () =>
+        readSpP4Gate({
+          file: write(receipt(), "k65.json"),
+          head: other,
+          candidateCommit: C("b"),
+        }),
+      /k65 head/u,
+    );
+  // K6/6 変える点 8: and the K6/6 head (a receipt with no k66, or of another
+  // /6 freeze, is not this run's gate: a run that started before the /6 freeze).
+  for (const other of [
+    { ...head, k66: { freezeCommit: C("7"), sha256: H("9") } },
+    { ...head, k66: { freezeCommit: C("9"), sha256: H("7") } },
+    { ...head, k66: undefined },
+  ])
+    assert.throws(
+      () =>
+        readSpP4Gate({
+          file: write(receipt(), "k66.json"),
+          head: other,
+          candidateCommit: C("b"),
+        }),
+      /k66 head/u,
+    );
+  // K6/7 変える点 8: and the K6/7 head (a receipt with no k67, or of another
+  // /7 freeze, is not this run's gate: a run that started before the /7 freeze).
+  for (const other of [
+    { ...head, k67: { freezeCommit: C("7"), sha256: H("a") } },
+    { ...head, k67: { freezeCommit: C("a"), sha256: H("7") } },
+    { ...head, k67: undefined },
+  ])
+    assert.throws(
+      () =>
+        readSpP4Gate({
+          file: write(receipt(), "k67.json"),
+          head: other,
+          candidateCommit: C("b"),
+        }),
+      /k67 head/u,
+    );
 });
 
 test("O-7: 同じ workspace の不一致が IR の期限切れだけで説明できるかを判定とは別に開示する", () => {

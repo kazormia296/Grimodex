@@ -1,10 +1,14 @@
+import { useTranslation } from "react-i18next";
 import type { CodexEntityReviewProposal } from "./codexStructureExtractionStore";
 import { isSafeForCodexEntityBulkApprove } from "./codexStructureExtractionStore";
 import type { NarrativeProposalStatus } from "@/features/narrative-extraction/runtime/types";
+import { localizeBlockedReason } from "./extraction/blockedReasons";
 
 export interface CodexEntityProposalCardProps {
   readonly proposal: CodexEntityReviewProposal;
   readonly selected?: boolean;
+  /** 結び先 Entry の名前（既存への結び付けのとき）。無ければ不透明な ref を出す。 */
+  readonly targetName?: string;
   readonly onSelect?: () => void;
   readonly onDecide?: (
     status: Exclude<NarrativeProposalStatus, "unreviewed">,
@@ -19,11 +23,19 @@ function statusGlyph(proposal: CodexEntityReviewProposal): string {
   return "□";
 }
 
-function bindingLabel(proposal: CodexEntityReviewProposal): string {
+function bindingLabel(
+  proposal: CodexEntityReviewProposal,
+  targetName: string | undefined,
+  existingLabel: (name: string) => string,
+  createNewLabel: string,
+  unresolvedLabel: string,
+): string {
   const binding = proposal.proposal.payload.binding;
-  if (binding.kind === "create-new") return "新規作成";
-  if (binding.kind === "bind-existing") return `既存 · ${binding.entityRef}`;
-  return "未解決";
+  if (binding.kind === "create-new") return createNewLabel;
+  if (binding.kind === "bind-existing") {
+    return existingLabel(targetName ?? binding.entityRef);
+  }
+  return unresolvedLabel;
 }
 
 /**
@@ -32,9 +44,11 @@ function bindingLabel(proposal: CodexEntityReviewProposal): string {
 export function CodexEntityProposalCard({
   proposal,
   selected = false,
+  targetName,
   onSelect,
   onDecide,
 }: CodexEntityProposalCardProps) {
+  const { t } = useTranslation();
   const blocked = proposal.applicability === "blocked";
   const applied = Boolean(proposal.application);
   const safeHint =
@@ -64,21 +78,48 @@ export function CodexEntityProposalCard({
             {proposal.displayTitle}
           </span>
           <span className="block text-[10px] text-muted-foreground">
-            {bindingLabel(proposal)}
+            {bindingLabel(
+              proposal,
+              targetName,
+              (name) => t("codex.structureReview.bindingExisting", { name }),
+              t("codex.structureReview.entityCard.createNew"),
+              t("codex.structureReview.entityCard.unresolved"),
+            )}
           </span>
           {blocked && (
             <span className="block text-[10px] text-amber-700 dark:text-amber-400">
-              {proposal.blockedReason ?? "要解決"}
+              {localizeBlockedReason(proposal.blockedReason, t) ??
+                t("codex.structureReview.entityCard.needsResolution")}
             </span>
           )}
           {applied && (
             <span className="block text-[10px] text-muted-foreground">
-              適用済み（編集不可）
+              {t("codex.structureReview.entityCard.appliedReadonly")}
+            </span>
+          )}
+          {proposal.staleBind && (
+            <span
+              className="block text-[10px] text-amber-700 dark:text-amber-400"
+              data-testid="codex-entity-stale-bind-note"
+            >
+              {proposal.staleBindCause === "target-missing"
+                ? t("codex.structureReview.staleBindTargetMissing")
+                : t("codex.structureReview.staleBind")}
+            </span>
+          )}
+          {proposal.carriedOver && (
+            <span
+              className="block text-[10px] text-muted-foreground"
+              data-testid="codex-entity-carryover-note"
+            >
+              {t("codex.structureReview.carryover.mark")}
             </span>
           )}
           {safeHint && (
             <span className="block text-[10px] text-emerald-700 dark:text-emerald-400">
-              安全一括承認の対象
+              {proposal.proposal.payload.binding.kind === "bind-existing"
+                ? t("codex.structureReview.safeHintBind")
+                : t("codex.structureReview.safeHintCreate")}
             </span>
           )}
         </span>
@@ -92,7 +133,7 @@ export function CodexEntityProposalCard({
             disabled={proposal.status === "approved"}
             onClick={() => onDecide?.("approved")}
           >
-            承認
+            {t("codex.structureReview.entityCard.approve")}
           </button>
           <button
             type="button"
@@ -100,7 +141,7 @@ export function CodexEntityProposalCard({
             disabled={proposal.status === "rejected"}
             onClick={() => onDecide?.("rejected")}
           >
-            拒否
+            {t("codex.structureReview.entityCard.reject")}
           </button>
           <button
             type="button"
@@ -110,7 +151,7 @@ export function CodexEntityProposalCard({
             }
             onClick={() => onDecide?.("deferred")}
           >
-            保留
+            {t("codex.structureReview.entityCard.defer")}
           </button>
         </div>
       )}

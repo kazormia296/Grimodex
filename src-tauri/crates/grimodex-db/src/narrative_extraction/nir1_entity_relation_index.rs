@@ -38,6 +38,7 @@ use super::nir1_capacity::{self, with_capacity_scope, CapacityBudget};
 use super::nir1_chronicle_index::NirChronicleIndexRuntime;
 use super::nir1_entity_relation::{
     read_nir1_entity_relation_revision_current_for_graph_index, Nir1EntityRelationRevision,
+    RegistrationProjectReads,
 };
 use super::publish_runtime::publish_complete_runless_graph_freshness_in_tx;
 use super::semantic_epoch::get_current_epoch;
@@ -652,7 +653,7 @@ fn sort_roster_with_control(
 /// object/token roster.
 #[allow(dead_code)]
 pub(crate) fn read_eligibility_source(
-    conn: &Connection,
+    conn: &mut Connection,
     project: &str,
 ) -> Result<GraphEligibilitySource> {
     // This compatibility entry point represents the foreground Graph owner.
@@ -663,11 +664,11 @@ pub(crate) fn read_eligibility_source(
 }
 
 pub(crate) fn read_eligibility_source_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project: &str,
     control: &mut dyn GraphWorkControl,
 ) -> Result<GraphEligibilitySource> {
-    with_capacity_scope(conn, None, control, |_, control| {
+    with_capacity_scope(conn, None, control, |conn, _, control| {
         read_eligibility_source_bounded(conn, project, None, Some(control))
     })
 }
@@ -675,13 +676,13 @@ pub(crate) fn read_eligibility_source_with_control(
 /// `registration_a2_limit` is `Some` only for the worker's registration. B's
 /// build, publish, Verify and Rebuild pass `None` and behave as before.
 pub(crate) fn read_eligibility_source_with_control_and_scratch(
-    conn: &Connection,
+    conn: &mut Connection,
     project: &str,
     control: &mut dyn GraphWorkControl,
     scratch_scope: &mut dyn FnMut(&mut dyn FnMut()) -> bool,
     registration_a2_limit: Option<usize>,
 ) -> Result<GraphEligibilitySource> {
-    with_capacity_scope(conn, None, control, |_, control| {
+    with_capacity_scope(conn, None, control, |conn, _, control| {
         read_eligibility_source_counted(
             conn,
             project,
@@ -723,15 +724,15 @@ fn read_eligibility_source_for_native_build(
 /// Test-only helper exercising SQL cancellation cadences.
 #[cfg(test)]
 fn with_graph_sql_cancellation<T, F>(
-    conn: &Connection,
+    conn: &mut Connection,
     cancellation_epoch: Option<(&Arc<AtomicU64>, u64)>,
     operation: F,
 ) -> Result<T>
 where
-    F: FnOnce() -> Result<T>,
+    F: FnOnce(&mut Connection) -> Result<T>,
 {
     let Some((cancellation_epoch, expected_epoch)) = cancellation_epoch else {
-        return operation();
+        return operation(conn);
     };
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancelled_for_hook = Arc::clone(&cancelled);
@@ -747,7 +748,7 @@ where
             false
         }),
     )?;
-    let result = operation();
+    let result = operation(conn);
     let reset = crate::set_sqlite_progress_handler(conn, 0, None::<fn() -> bool>);
     if let Err(error) = reset {
         return Err(anyhow::anyhow!(
@@ -760,9 +761,9 @@ where
     result
 }
 
-fn with_graph_no_wait<T, F>(conn: &Connection, operation: F) -> Result<T>
+fn with_graph_no_wait<T, F>(conn: &mut Connection, operation: F) -> Result<T>
 where
-    F: FnOnce() -> Result<T>,
+    F: FnOnce(&mut Connection) -> Result<T>,
 {
     let original_timeout_ms: i64 =
         conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
@@ -771,7 +772,7 @@ where
         "SQLite returned a negative busy_timeout"
     );
     conn.busy_timeout(Duration::ZERO)?;
-    let operation_result = operation();
+    let operation_result = operation(conn);
     let restore_result = conn.busy_timeout(Duration::from_millis(original_timeout_ms as u64));
     match (operation_result, restore_result) {
         (Err(error), _) => Err(error),
@@ -866,6 +867,379 @@ pub(crate) fn roster_candidate_page_sql() -> String {
     )
 }
 
+/// One prepared statement that the per-Revision loop reuses (DR-GRW-3).
+///
+/// It is prepared on the first use, at the call site that always prepared it,
+/// so a failing prepare (a missing table, a refused authorizer) reports at the
+/// same point as before. Each later use binds the same program again. The row
+/// reader that `query_row` creates resets the statement when it drops, on
+/// success, on an error and on an unwind, so no use leaves a running VM, an
+/// ephemeral table or a bound cursor behind, and the bindings are cleared after
+/// every use, so the values of the last Revision are not kept either.
+///
+/// `prepare_cached` is deliberately not used: its cache is one per connection,
+/// and its keys and list nodes are Rust allocations that would land in the
+/// worker's scratch area S and outlive the scope.
+struct ReusedStatement<'conn> {
+    statement: Option<rusqlite::Statement<'conn>>,
+    /// How often this slot prepared its statement.
+    #[cfg(test)]
+    prepares: usize,
+    /// How often the slot was used, including a use whose prepare failed.
+    #[cfg(test)]
+    attempts: usize,
+    /// The SQL of the first use: every later use of the slot must be the same.
+    #[cfg(test)]
+    first_sql: Option<String>,
+}
+
+impl<'conn> ReusedStatement<'conn> {
+    const fn new() -> Self {
+        Self {
+            statement: None,
+            #[cfg(test)]
+            prepares: 0,
+            #[cfg(test)]
+            attempts: 0,
+            #[cfg(test)]
+            first_sql: None,
+        }
+    }
+
+    /// `Connection::query_row` over a statement kept in this slot. Every
+    /// parameter of the five statements is positional (`?N`), so rebinding is a
+    /// plain bind and rusqlite's parameter-name cache stays empty.
+    fn query_row<T, P, F>(
+        &mut self,
+        conn: &'conn Connection,
+        sql: &str,
+        params: P,
+        map: F,
+    ) -> rusqlite::Result<T>
+    where
+        P: rusqlite::Params,
+        F: FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    {
+        #[cfg(test)]
+        {
+            self.attempts += 1;
+            let first = self.first_sql.get_or_insert_with(|| sql.to_owned());
+            assert_eq!(first, sql, "a slot was used with a different SQL");
+        }
+        if self.statement.is_none() {
+            self.statement = Some(conn.prepare(sql)?);
+            #[cfg(test)]
+            {
+                self.prepares += 1;
+            }
+        }
+        let statement = self
+            .statement
+            .as_mut()
+            .expect("the statement was prepared above");
+        let result = statement.query_row(params, map);
+        // The row reader has reset the statement. rusqlite binds a `&str` as a
+        // copy that SQLite keeps until the next bind, and a Revision id can be
+        // up to the input limit long, so release the copies too: between uses a
+        // slot holds its compiled program and nothing the last Revision named.
+        // Bind NULL to every parameter instead of `sqlite3_clear_bindings`: since
+        // SQLite 3.54 the planner registers a parameter of an extra `x = ?` term
+        // for reprepare-on-bind (only a change to or from the integers 0 and 1
+        // expires the statement), and `sqlite3_clear_bindings` expires every such
+        // statement, which would reprepare it at each use and undo the reuse
+        // (DR-DBC-4). A bind of NULL frees the copy and keeps the program. A bind
+        // that fails only leaves the previous copy until the next use.
+        // This is weaker than it reads: 3.54 also expires the statement when the
+        // value being overwritten is the integer 0 or 1 (the bind sees a change
+        // from 0/1 to NULL). Every slot here binds a Revision id (text) only, so
+        // no parameter ever holds 0 or 1; a slot that bound such an integer would
+        // reprepare at this call instead of at the next use (DR-DBC-4, P3-8).
+        for index in 1..=statement.parameter_count() {
+            let _ = statement.raw_bind_parameter(index, rusqlite::types::Null);
+        }
+        #[cfg(test)]
+        if fresh_statements() {
+            // The oracle form: one statement per use, finalized right after it.
+            self.statement = None;
+        }
+        result
+    }
+
+    #[cfg(test)]
+    fn observe(&self) -> (usize, usize, i32, i32, i32) {
+        use rusqlite::StatementStatus::{MemUsed, RePrepare, Run};
+        let status = |what| self.statement.as_ref().map_or(0, |s| s.get_status(what));
+        (
+            self.prepares,
+            self.attempts,
+            status(MemUsed),
+            status(RePrepare),
+            status(Run),
+        )
+    }
+}
+
+/// The five statements `read_eligibility_source_counted` runs once per
+/// Revision: the input lengths and the JSON counts of
+/// [`read_revision_input_stats`], the Entity and Relation statements of
+/// [`preflight_revision_source_basis`], and the live lengths of
+/// [`preflight_live_source_lengths`]. The holder is a local of that function and
+/// drops (finalizes) its statements on return and on unwind.
+struct RevisionStatements<'conn> {
+    input_lengths: ReusedStatement<'conn>,
+    input_counts: ReusedStatement<'conn>,
+    basis_entity: ReusedStatement<'conn>,
+    basis_relation: ReusedStatement<'conn>,
+    live_lengths: ReusedStatement<'conn>,
+}
+
+impl<'conn> RevisionStatements<'conn> {
+    fn new(_conn: &'conn Connection) -> Self {
+        Self {
+            input_lengths: ReusedStatement::new(),
+            input_counts: ReusedStatement::new(),
+            basis_entity: ReusedStatement::new(),
+            basis_relation: ReusedStatement::new(),
+            live_lengths: ReusedStatement::new(),
+        }
+    }
+
+    /// `MemUsed` of the statements held now.
+    #[cfg(test)]
+    fn mem_used_sum(&self) -> i32 {
+        [
+            &self.input_lengths,
+            &self.input_counts,
+            &self.basis_entity,
+            &self.basis_relation,
+            &self.live_lengths,
+        ]
+        .into_iter()
+        .map(|slot| slot.observe().2)
+        .sum()
+    }
+}
+
+/// What the five statements of one `read_eligibility_source_counted` showed
+/// when its holder dropped (on return, error or unwind), in the order input
+/// lengths, input counts, basis Entity, basis Relation, live lengths.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RevisionStatementsObservation {
+    /// How often each slot prepared its statement.
+    pub(crate) prepares: [usize; 5],
+    /// How often each slot was used (a use whose prepare failed counts).
+    pub(crate) attempts: [usize; 5],
+    /// `StatementStatus::MemUsed` of each statement still held.
+    pub(crate) mem_used: [i32; 5],
+    /// `StatementStatus::RePrepare`: SQLite's own re-prepares of a held statement.
+    pub(crate) reprepares: [i32; 5],
+    /// `StatementStatus::Run`: how often a held statement ran.
+    pub(crate) runs: [i32; 5],
+}
+
+#[cfg(test)]
+impl Drop for RevisionStatements<'_> {
+    fn drop(&mut self) {
+        let slots = [
+            &self.input_lengths,
+            &self.input_counts,
+            &self.basis_entity,
+            &self.basis_relation,
+            &self.live_lengths,
+        ];
+        let mut seen = RevisionStatementsObservation::default();
+        for (index, slot) in slots.into_iter().enumerate() {
+            let (prepares, attempts, mem_used, reprepares, runs) = slot.observe();
+            seen.prepares[index] = prepares;
+            seen.attempts[index] = attempts;
+            seen.mem_used[index] = mem_used;
+            seen.reprepares[index] = reprepares;
+            seen.runs[index] = runs;
+        }
+        LAST_STATEMENTS.with(|cell| cell.set(Some(seen)));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FRESH_STATEMENTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static UNSHARED_PROJECT_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LAST_STATEMENTS: std::cell::Cell<Option<RevisionStatementsObservation>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn fresh_statements() -> bool {
+    FRESH_STATEMENTS.with(std::cell::Cell::get)
+}
+
+/// Test-only oracle: run `operation` with one statement per use, prepared at the
+/// same call site and finalized right after it, which is the form before
+/// DR-GRW-3.
+#[cfg(test)]
+pub(crate) fn with_fresh_statements<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FRESH_STATEMENTS.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(FRESH_STATEMENTS.with(|cell| cell.replace(true)));
+    operation()
+}
+
+#[cfg(test)]
+fn unshared_project_reads() -> bool {
+    UNSHARED_PROJECT_READS.with(std::cell::Cell::get)
+}
+
+/// Test-only oracle (DR-GRW-4): run `operation` with the registration reading the
+/// project-level reads of each Revision itself, at each use, which is the form
+/// before the change. The typed reader's unshared branch is the code every other
+/// caller still runs, so this is the form before the change by identity.
+#[cfg(test)]
+pub(crate) fn with_unshared_project_reads<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNSHARED_PROJECT_READS.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(UNSHARED_PROJECT_READS.with(|cell| cell.replace(true)));
+    operation()
+}
+
+/// Test-only: take what the last holder of this thread showed when it dropped.
+#[cfg(test)]
+pub(crate) fn take_revision_statements_observation() -> Option<RevisionStatementsObservation> {
+    LAST_STATEMENTS.with(std::cell::Cell::take)
+}
+
+/// Test-only measurement (DR-GRW-3): run the first three steps of the Revision
+/// loop `repeat` times over one Revision with one holder, and return, for each
+/// run and step (input stats, source basis, live lengths), the high water of the
+/// SQLite heap in bytes (`SQLITE_STATUS_MEMORY_USED`, reset before the step), and
+/// the heap in use when the step ended. Wrap it in `with_fresh_statements` for
+/// the form before the change.
+#[cfg(test)]
+pub(crate) fn measure_statement_peaks(
+    conn: &Connection,
+    project: &str,
+    revision_id: &str,
+    repeat: usize,
+) -> Result<Vec<[(i64, i64); 3]>> {
+    fn heap(reset: bool) -> (i64, i64) {
+        let (mut current, mut high) = (0i64, 0i64);
+        // SAFETY: plain out-parameters of a SQLite status read.
+        unsafe {
+            rusqlite::ffi::sqlite3_status64(
+                rusqlite::ffi::SQLITE_STATUS_MEMORY_USED,
+                &mut current,
+                &mut high,
+                i32::from(reset),
+            );
+        }
+        (current, high)
+    }
+    let mut statements = RevisionStatements::new(conn);
+    let mut capacity = SourceCapacity {
+        registration_a2_limit: Some(REVISION_INPUT_BYTE_LIMIT),
+        ..SourceCapacity::default()
+    };
+    let mut peaks = Vec::new();
+    for _ in 0..repeat {
+        let mut row = [(0, 0); 3];
+        heap(true);
+        let stats = read_revision_input_stats(
+            conn,
+            project,
+            revision_id,
+            None,
+            &mut capacity,
+            &mut statements,
+        )?;
+        ensure!(stats.is_some(), "the Revision must pass the input stats");
+        row[0] = (heap(false).1, heap(false).0);
+        heap(true);
+        ensure!(preflight_revision_source_basis(
+            conn,
+            project,
+            revision_id,
+            None,
+            &mut statements
+        )?);
+        row[1] = (heap(false).1, heap(false).0);
+        heap(true);
+        ensure!(
+            preflight_live_source_lengths(conn, project, revision_id, None, &mut statements)?
+                .is_some()
+        );
+        row[2] = (heap(false).1, heap(false).0);
+        peaks.push(row);
+    }
+    Ok(peaks)
+}
+
+/// Test-only: run the first three steps of the Revision loop over `revision_ids`
+/// in order with one holder, as the loop does (a step runs only if the one before
+/// it let the Revision through). Returns, per id, what the steps answered (a
+/// string that names each answer, so a value carried over from an earlier
+/// Revision shows) and the `MemUsed` of the held statements after it. Wrap it in
+/// `with_fresh_statements` for the form before the change.
+#[cfg(test)]
+pub(crate) fn stage_trace(
+    conn: &Connection,
+    project: &str,
+    revision_ids: &[String],
+) -> Vec<(String, i32)> {
+    let mut statements = RevisionStatements::new(conn);
+    let mut capacity = SourceCapacity::default();
+    let mut trace = Vec::new();
+    for revision_id in revision_ids {
+        let mut answer = String::new();
+        match read_revision_input_stats(
+            conn,
+            project,
+            revision_id,
+            None,
+            &mut capacity,
+            &mut statements,
+        ) {
+            Err(error) => answer.push_str(&format!("stats=Err({error:#})")),
+            Ok(None) => answer.push_str("stats=None"),
+            Ok(Some(stats)) => {
+                answer.push_str(&format!("stats=Some({})", stats.material_records));
+                match preflight_revision_source_basis(
+                    conn,
+                    project,
+                    revision_id,
+                    None,
+                    &mut statements,
+                ) {
+                    Err(error) => answer.push_str(&format!(" basis=Err({error:#})")),
+                    Ok(false) => answer.push_str(" basis=false"),
+                    Ok(true) => {
+                        answer.push_str(" basis=true");
+                        match preflight_live_source_lengths(
+                            conn,
+                            project,
+                            revision_id,
+                            None,
+                            &mut statements,
+                        ) {
+                            Err(error) => answer.push_str(&format!(" live=Err({error:#})")),
+                            Ok(live) => answer.push_str(&format!(" live={live:?}")),
+                        }
+                    }
+                }
+            }
+        }
+        trace.push((answer, statements.mem_used_sum()));
+    }
+    trace
+}
+
 fn read_eligibility_source_counted(
     conn: &Connection,
     project: &str,
@@ -896,6 +1270,23 @@ fn read_eligibility_source_counted(
     let mut cursor = String::new();
     let mut seen_revision_ids = HashSet::new();
     let page_sql = roster_candidate_page_sql();
+    // The five per-Revision statements are prepared on first use and reused
+    // for every later Revision (DR-GRW-3). The holder is a local of this call:
+    // it finalizes them on every exit, return or unwind, before the caller
+    // reads the source index, runs the postflight or ends the transaction.
+    let mut statements = RevisionStatements::new(conn);
+    // The Graph registration (and only it: `registration_a2_limit` is `Some`
+    // for no other reader) reads the project-level facts every Revision's A2
+    // read needs once, at the first Revision that needs them, and keeps them
+    // for the rest (DR-GRW-4). The memo is empty until then, is filled inside
+    // the third scratch scope below and never grown, and drops after the loop
+    // with the statements, before the source index is built and S is sealed.
+    let registration_reads = {
+        let enabled = capacity.registration_a2_limit.is_some();
+        #[cfg(test)]
+        let enabled = enabled && !unshared_project_reads();
+        enabled.then(|| RegistrationProjectReads::new(project))
+    };
     loop {
         check_graph_work(&mut control, GraphWorkStage::Page)?;
         if let Some(admission) = admission {
@@ -985,27 +1376,51 @@ fn read_eligibility_source_counted(
                 admission.ensure_current(conn)?;
             }
             // Each step below reads one Revision's documents. In the worker the
-            // Rust side of that work is allocated in S. The statements, the A2
-            // reader's payload and envelope, and the qualified Revision are
-            // freed when their scope ends, so Q keeps what only SQLite may use.
-            // The roster is the exception: its buffer and its row strings are
-            // allocated in S by the first push and stay there until the source
-            // is dropped (a roster of more than 128 rows moves to Q when the
-            // sort merges it), which happens before the worker seals S. The
-            // roster may only grow inside a scope. Owner checks of `control`
+            // Rust side of that work is allocated in S. The A2 reader's payload
+            // and envelope and the qualified Revision are freed when their scope
+            // ends, so Q keeps what only SQLite may use.
+            // The five statements of the first three steps are kept in
+            // `statements`, a local of this call that allocates nothing in S (a
+            // prepare makes no Rust allocation, and every parameter is
+            // positional). Each is reset and its bindings are cleared after its
+            // use, so between steps it holds only its compiled program.
+            // The roster is the other thing that stays: its buffer and its row
+            // strings are allocated in S by the first push and stay there until
+            // the source is dropped (a roster of more than 128 rows moves to Q
+            // when the sort merges it), which happens before the worker seals S.
+            // The roster may only grow inside a scope. Owner checks of `control`
             // run between the steps, in Q.
             let Some(input_stats) = in_scratch(&mut scratch_scope, || {
-                read_revision_input_stats(conn, project, &revision_id, admission, capacity)
+                read_revision_input_stats(
+                    conn,
+                    project,
+                    &revision_id,
+                    admission,
+                    capacity,
+                    &mut statements,
+                )
             })??
             else {
                 continue;
             };
             check_graph_work(&mut control, GraphWorkStage::A2)?;
             let Some(live_bytes) = in_scratch(&mut scratch_scope, || -> Result<Option<usize>> {
-                if !preflight_revision_source_basis(conn, project, &revision_id, admission)? {
+                if !preflight_revision_source_basis(
+                    conn,
+                    project,
+                    &revision_id,
+                    admission,
+                    &mut statements,
+                )? {
                     return Ok(None);
                 }
-                preflight_live_source_lengths(conn, project, &revision_id, admission)
+                preflight_live_source_lengths(
+                    conn,
+                    project,
+                    &revision_id,
+                    admission,
+                    &mut statements,
+                )
             })??
             else {
                 continue;
@@ -1024,6 +1439,7 @@ fn read_eligibility_source_counted(
                         conn,
                         project,
                         &revision_id,
+                        registration_reads.as_ref(),
                     )?
                 else {
                     return Ok(None);
@@ -1071,6 +1487,10 @@ fn read_eligibility_source_counted(
             }
         }
     }
+    // Nothing below reads a Revision, so the statements and the shared reads end
+    // here (the statements hold only their compiled programs once reset).
+    drop(statements);
+    drop(registration_reads);
     if let Some(admission) = admission {
         admission.ensure_current(conn)?;
     }
@@ -1085,18 +1505,21 @@ fn read_eligibility_source_counted(
     Ok(source)
 }
 
-fn read_revision_input_stats(
-    conn: &Connection,
+fn read_revision_input_stats<'conn>(
+    conn: &'conn Connection,
     project: &str,
     revision_id: &str,
     admission: Option<&GraphReadAdmission<'_>>,
     capacity: &mut SourceCapacity,
+    statements: &mut RevisionStatements<'conn>,
 ) -> Result<Option<RevisionInputStats>> {
     // Lengths are deliberately selected without invoking any JSON function.
     // The size guard below therefore runs before SQLite starts parsing the
     // payload or walking its material arrays.
-    let lengths: Option<(i64, i64, i64)> = conn
+    let lengths: Option<(i64, i64, i64)> = statements
+        .input_lengths
         .query_row(
+            conn,
             "SELECT COALESCE(octet_length(revision.payload_json), 0),
                     COALESCE(octet_length(revision.reconciliation_envelope_json), 0),
                     COALESCE(octet_length(proposal_set.id), 0) +
@@ -1195,7 +1618,8 @@ fn read_revision_input_stats(
     // The scope row of a version-2 Revision is one Scene Scope projection per
     // distinct anchor Scene, so the scope term of the record admission is the
     // anchor count (a version-1 Revision carried one project-token row).
-    let (entity_count, relation_count, evidence_count, anchor_count): (i64, i64, i64, i64) = conn.query_row(
+    let (entity_count, relation_count, evidence_count, anchor_count): (i64, i64, i64, i64) = statements.input_counts.query_row(
+        conn,
         "SELECT CASE WHEN json_valid(revision.payload_json)
                          THEN COALESCE(
                               CASE WHEN json_type(
@@ -1370,6 +1794,11 @@ fn revision_is_approved(conn: &Connection, revision_id: &str) -> Result<bool> {
 
 /// The Entity statement of [`preflight_revision_source_basis`].
 ///
+/// The statement is reused across Revisions (DR-GRW-3). Resetting it after each
+/// row releases the ephemeral `entity_items` table and the Entity-sized values
+/// below, so at most one Revision's copy is in Q at a time, as when it was
+/// finalized each time; what stays between Revisions is its compiled program.
+///
 /// `entity_items` is MATERIALIZED: each Entity's scalars (ids, tokens, the
 /// anchor key and the JSON types) are extracted from the payload once into a
 /// small ephemeral table, and the rollup, the two LEFT JOINs and the
@@ -1489,11 +1918,12 @@ SELECT entity.payload_count,
 /// operators inspect only the already-size-bounded payload and return scalar
 /// ids/tokens; the Rust A2 reader therefore cannot allocate a large live body
 /// for a Source whose basis row was deleted or replaced.
-fn preflight_revision_source_basis(
-    conn: &Connection,
+fn preflight_revision_source_basis<'conn>(
+    conn: &'conn Connection,
     _project: &str,
     revision_id: &str,
     admission: Option<&GraphReadAdmission<'_>>,
+    statements: &mut RevisionStatements<'conn>,
 ) -> Result<bool> {
     if let Some(admission) = admission {
         admission.ensure_current(conn)?;
@@ -1502,7 +1932,9 @@ fn preflight_revision_source_basis(
     // Scene and no `project-scope-authority` row. A version-1 basis (the old
     // project-token row) is an ordinary A2-unavailable Revision: it is skipped
     // here and never read as a project token.
-    // query_row finalizes its statement before the relation statement is prepared.
+    // Each statement is reset (not finalized) when its row is read, which frees
+    // the ephemeral tables and buffers the Entity statement built before the
+    // relation statement runs (DR-GRW-3, DR-CQL-13).
     let (
         entity_payload_count,
         basis_count,
@@ -1515,26 +1947,29 @@ fn preflight_revision_source_basis(
         matched_scope_count,
         matched_projection_basis_count,
         invalid_entity_count,
-    ): (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) = conn.query_row(
-        SOURCE_BASIS_ENTITY_PREFLIGHT_SQL,
-        params![revision_id],
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-                row.get(8)?,
-                row.get(9)?,
-                row.get(10)?,
-            ))
-        },
-    )?;
-    let (relation_payload_count, relation_matched_payload_count, relation_matched_basis_count, invalid_relation_count): (i64, i64, i64, i64) = conn.query_row(
+    ): (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) =
+        statements.basis_entity.query_row(
+            conn,
+            SOURCE_BASIS_ENTITY_PREFLIGHT_SQL,
+            params![revision_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                ))
+            },
+        )?;
+    let (relation_payload_count, relation_matched_payload_count, relation_matched_basis_count, invalid_relation_count): (i64, i64, i64, i64) = statements.basis_relation.query_row(
+        conn,
         "WITH payload_root AS MATERIALIZED (
     SELECT CASE WHEN json_valid(revision.payload_json)
                 THEN jsonb(revision.payload_json)
@@ -1614,16 +2049,18 @@ SELECT relation.payload_count,
 /// allocated until the per-Revision envelope has passed its admission check.
 /// `None` means this candidate is no longer a valid typed Source; callers
 /// skip it as an ordinary A2-unavailable Revision.
-fn preflight_live_source_lengths(
-    conn: &Connection,
+fn preflight_live_source_lengths<'conn>(
+    conn: &'conn Connection,
     project: &str,
     revision_id: &str,
     admission: Option<&GraphReadAdmission<'_>>,
+    statements: &mut RevisionStatements<'conn>,
 ) -> Result<Option<usize>> {
     if let Some(admission) = admission {
         admission.ensure_current(conn)?;
     }
-    let (basis_count, matched_count, bytes): (i64, i64, i64) = conn.query_row(
+    let (basis_count, matched_count, bytes): (i64, i64, i64) = statements.live_lengths.query_row(
+        conn,
         "SELECT COUNT(*),
                 SUM(CASE
                     WHEN basis.source_kind = 'codex-entry'
@@ -1685,13 +2122,13 @@ fn preflight_live_source_lengths(
 }
 
 #[cfg(feature = "nir1-material-diagnostics")]
-pub(crate) fn source_capacity_usage(conn: &Connection, project: &str) -> Result<(usize, usize)> {
+pub(crate) fn source_capacity_usage(conn: &mut Connection, project: &str) -> Result<(usize, usize)> {
     let mut usage = SourceCapacity::default();
     with_capacity_scope(
         conn,
         None,
         &mut ForegroundValidationControl,
-        |_, control| {
+        |conn, _, control| {
             read_eligibility_source_counted(conn, project, None, Some(control), None, &mut usage)
         },
     )?;
@@ -1833,12 +2270,12 @@ fn append_revision_roster(
 /// Capacity-diagnostics-only binding read: production readers enter through
 /// `read_with_control` so cancellation and foreground preemption stay owned.
 #[cfg(any(test, feature = "nir1-material-diagnostics"))]
-pub(crate) fn read(conn: &Connection, project: &str) -> Result<BindingRead> {
+pub(crate) fn read(conn: &mut Connection, project: &str) -> Result<BindingRead> {
     read_internal(conn, project, true, true, None)
 }
 
 fn read_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project: &str,
     control: &mut dyn GraphWorkControl,
 ) -> Result<BindingRead> {
@@ -1850,7 +2287,7 @@ fn read_with_control(
 /// exists. This narrow admission recognizes only that exact in-progress
 /// binding; all ordinary registration, Verify, Restore, and query reads still
 /// require the Freshness row.
-pub(crate) fn is_publish_target(conn: &Connection, project: &str, key: &str) -> Result<bool> {
+pub(crate) fn is_publish_target(conn: &mut Connection, project: &str, key: &str) -> Result<bool> {
     if key != INDEX_KEY
         || conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? < 35
     {
@@ -1919,7 +2356,7 @@ pub(crate) fn preflight_stored_graph_capacity(conn: &Connection, project: &str) 
 }
 
 fn read_internal(
-    conn: &Connection,
+    conn: &mut Connection,
     project: &str,
     require_freshness: bool,
     require_current_freshness: bool,
@@ -1933,7 +2370,7 @@ fn read_internal(
         conn,
         None,
         control.unwrap_or(&mut structural),
-        |_, control| {
+        |conn, _, control| {
             read_internal_bounded(
                 conn,
                 project,
@@ -2138,21 +2575,21 @@ fn read_internal_bounded(
     }))
 }
 
-pub(crate) fn is_registered(conn: &Connection, project: &str, key: &str) -> Result<bool> {
+pub(crate) fn is_registered(conn: &mut Connection, project: &str, key: &str) -> Result<bool> {
     let mut control = NeverStopGraphWorkControl;
     is_registered_with_control(conn, project, key, &mut control)
 }
 
 pub(crate) fn is_registered_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project: &str,
     key: &str,
     control: &mut dyn GraphWorkControl,
 ) -> Result<bool> {
     control.check(GraphWorkStage::Coverage)?;
     if conn.is_autocommit() {
-        let tx = conn.unchecked_transaction()?;
-        return is_registered_with_control(&tx, project, key, control);
+        let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
+        return is_registered_with_control(&mut tx, project, key, control);
     }
     if key != INDEX_KEY
         || conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? < 35
@@ -2166,9 +2603,150 @@ pub(crate) fn is_registered_with_control(
     ))
 }
 
+/// GDV/1: how Verify, the completed-Verify digest and the Rebuild V2 shadow
+/// classify the Graph binding without reading the whole-project eligibility.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GraphBindingClass {
+    /// No binding (or a schema older than the Graph surfaces).
+    Absent,
+    /// The reader's structural read says `Reserved`: incoherent or unknown.
+    /// Stays manual-terminal.
+    Incoherent,
+    /// Structurally coherent and current: the existing full validation decides.
+    Current,
+    /// GDV/1 revision 5 (M-1): structurally coherent but there is no current
+    /// Semantic Epoch, whether or not the binding is dirty. Left as is: callers
+    /// treat it like `Current` and hand it to the existing full validation
+    /// (`is_complete_registered` returns false before it reads the eligibility).
+    NoCurrentEpoch,
+    /// Structurally coherent but dirty, or Freshness/epoch is not current.
+    /// `rebuildable-not-query-usable`; B is the producer that repairs it.
+    RecognizedNotCurrent,
+}
+
+/// Two-stage classification (GDV/1 section 3.1). Stage one is exactly the
+/// reader's structural read; stage two is the subset of `is_complete_registered`
+/// that B repairs and that does not read the eligibility Source. The full
+/// eligibility is never read, under any control.
+pub(crate) fn classify_graph_binding_with_control(
+    conn: &mut Connection,
+    project: &str,
+    control: &mut dyn GraphWorkControl,
+) -> Result<GraphBindingClass> {
+    control.check(GraphWorkStage::Coverage)?;
+    if conn.is_autocommit() {
+        let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
+        return classify_graph_binding_with_control(&mut tx, project, control);
+    }
+    if conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? < 35 {
+        return Ok(GraphBindingClass::Absent);
+    }
+    let binding = match read_internal(conn, project, true, true, Some(&mut *control))? {
+        BindingRead::Missing => return Ok(GraphBindingClass::Absent),
+        BindingRead::Reserved => return Ok(GraphBindingClass::Incoherent),
+        BindingRead::Registered(binding) => binding,
+    };
+    control.check(GraphWorkStage::Coverage)?;
+    // Revision 5 order (M-1): the current Semantic Epoch first. Without one the
+    // binding is left as is, dirty or not; only then dirty, then Freshness.
+    let Some(epoch) = get_current_epoch(conn, project)? else {
+        return Ok(GraphBindingClass::NoCurrentEpoch);
+    };
+    if binding.dirty {
+        return Ok(GraphBindingClass::RecognizedNotCurrent);
+    }
+    let current = graph_freshness_is_current(conn, project, &epoch.id)?;
+    control.check(GraphWorkStage::Coverage)?;
+    Ok(if current {
+        GraphBindingClass::Current
+    } else {
+        GraphBindingClass::RecognizedNotCurrent
+    })
+}
+
+/// `classify_graph_binding_with_control(..) == RecognizedNotCurrent`, without
+/// the structural read when the single-row evidence already rules it out.
+///
+/// GDV/1 callers (S-1 to S-5) act on exactly one class: recognized not-current.
+/// `Absent`, `Incoherent`, `Current` and `NoCurrentEpoch` all keep today's
+/// behaviour. The structural read of stage one materializes every Graph Edge
+/// and the whole active declaration set, so it runs only when the cheap rows
+/// leave recognized not-current possible: a current Semantic Epoch exists, and
+/// the binding is dirty or its Freshness is not current. A fresh, clean binding
+/// (the common case, and the one Rebuild sees) never reads its Edges here, so
+/// the decision cannot read the stored Graph past the capacity admission of the
+/// phase that called it (DR-PUBG-5-16, "capacity boundary"). When the structural
+/// read does run it admits the stored Graph first (`read_internal_bounded`), and
+/// a capacity or control Err is returned as is.
+pub(crate) fn is_graph_binding_recognized_not_current_with_control(
+    conn: &mut Connection,
+    project: &str,
+    control: &mut dyn GraphWorkControl,
+) -> Result<bool> {
+    control.check(GraphWorkStage::Coverage)?;
+    if conn.is_autocommit() {
+        let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
+        return is_graph_binding_recognized_not_current_with_control(&mut tx, project, control);
+    }
+    if conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? < 35 {
+        return Ok(false);
+    }
+    let Some(epoch) = get_current_epoch(conn, project)? else {
+        return Ok(false);
+    };
+    let dirty: Option<i64> = conn
+        .query_row(
+            "SELECT dirty_cache_flag FROM narrative_semantic_index_metadata
+              WHERE project_id=?1 AND index_key=?2",
+            params![project, INDEX_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // No metadata row: `Absent` or `Incoherent`, never recognized not-current.
+    let Some(dirty) = dirty else {
+        return Ok(false);
+    };
+    control.check(GraphWorkStage::Coverage)?;
+    if dirty == 0 && graph_freshness_is_current(conn, project, &epoch.id)? {
+        // Clean and current: `Current` or `Incoherent`, never recognized
+        // not-current. The structural read is not needed to decide that.
+        return Ok(false);
+    }
+    Ok(classify_graph_binding_with_control(conn, project, control)?
+        == GraphBindingClass::RecognizedNotCurrent)
+}
+
+/// The Freshness row is `fresh` / `none` at the current Semantic Epoch.
+/// Shared by the classification and its single-row pre-screen so the two can
+/// never disagree.
+fn graph_freshness_is_current(conn: &Connection, project: &str, epoch_id: &str) -> Result<bool> {
+    let freshness = conn
+        .query_row(
+            "SELECT evidence_freshness,build_action,semantic_epoch_id
+               FROM narrative_consumer_freshness
+              WHERE project_id=?1 AND consumer_kind=?2 AND consumer_key=?3",
+            params![project, CONSUMER_KIND, INDEX_KEY],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(matches!(
+        &freshness,
+        Some((freshness, action, semantic_epoch))
+            if matches!(EvidenceFreshness::try_from(freshness.as_str()), Ok(EvidenceFreshness::Fresh))
+                && matches!(BuildAction::try_from(action.as_str()), Ok(BuildAction::None))
+                && semantic_epoch == epoch_id
+    ))
+}
+
 /// Check whether the exact Graph binding is completely registered and live
 /// across the whole project.
-pub fn is_complete_registered(conn: &Connection, project: &str, key: &str) -> Result<bool> {
+pub fn is_complete_registered(conn: &mut Connection, project: &str, key: &str) -> Result<bool> {
     let mut control = ForegroundValidationControl;
     is_complete_registered_with_control(conn, project, key, &mut control)
 }
@@ -2178,7 +2756,7 @@ pub fn is_complete_registered(conn: &Connection, project: &str, key: &str) -> Re
 /// this path re-resolves the exact roster and live freshness under the caller
 /// owned control.
 pub(crate) fn is_complete_registered_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project: &str,
     key: &str,
     control: &mut dyn GraphWorkControl,
@@ -2194,7 +2772,7 @@ pub(crate) fn is_complete_registered_with_control(
 /// `registration_a2_limit` is `Some` only for the Graph reader's registration
 /// (CQ-LIM-2); every other caller passes `None`.
 pub(crate) fn is_complete_registered_with_scratch(
-    conn: &Connection,
+    conn: &mut Connection,
     project: &str,
     key: &str,
     control: &mut dyn GraphWorkControl,
@@ -2202,9 +2780,9 @@ pub(crate) fn is_complete_registered_with_scratch(
     registration_a2_limit: Option<usize>,
 ) -> Result<bool> {
     if conn.is_autocommit() {
-        let tx = conn.unchecked_transaction()?;
+        let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
         return is_complete_registered_with_scratch(
-            &tx,
+            &mut tx,
             project,
             key,
             control,
@@ -2212,7 +2790,7 @@ pub(crate) fn is_complete_registered_with_scratch(
             registration_a2_limit,
         );
     }
-    with_capacity_scope(conn, None, control, |_, control| {
+    with_capacity_scope(conn, None, control, |conn, _, control| {
         is_complete_registered_with_control_unmetered(
             conn,
             project,
@@ -2225,7 +2803,7 @@ pub(crate) fn is_complete_registered_with_scratch(
 }
 
 fn is_complete_registered_with_control_unmetered(
-    conn: &Connection,
+    conn: &mut Connection,
     project: &str,
     key: &str,
     control: &mut dyn GraphWorkControl,
@@ -2236,9 +2814,9 @@ fn is_complete_registered_with_control_unmetered(
         return Ok(false);
     }
     if conn.is_autocommit() {
-        let tx = conn.unchecked_transaction()?;
+        let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
         return is_complete_registered_with_scratch(
-            &tx,
+            &mut tx,
             project,
             key,
             control,
@@ -2433,7 +3011,7 @@ fn canonical_instant(value: &str) -> bool {
 
 /// Prepare an opaque, bounded Graph snapshot in a caller-owned read transaction.
 pub fn prepare_graph_index_build(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     project: &str,
 ) -> Result<GraphIndexBuildSnapshot> {
@@ -2444,18 +3022,18 @@ pub fn prepare_graph_index_build(
 }
 
 pub(crate) fn prepare_graph_index_build_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     project: &str,
     control: &mut dyn GraphWorkControl,
 ) -> Result<GraphIndexBuildSnapshot> {
-    with_capacity_scope(conn, None, control, |budget, control| {
+    with_capacity_scope(conn, None, control, |conn, budget, control| {
         prepare_graph_index_build_in_tx(conn, runtime, project, control, Arc::clone(budget))
     })
 }
 
 fn prepare_graph_index_build_in_tx(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     project: &str,
     control: &mut dyn GraphWorkControl,
@@ -2551,7 +3129,7 @@ fn input_edges_with_control(
 }
 
 fn snapshot_current_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     snapshot: &GraphIndexBuildSnapshot,
     control: &mut dyn GraphWorkControl,
@@ -2599,12 +3177,12 @@ fn ensure_snapshot_edges_are_sealed_with_control(
 /// Publish a sealed Graph snapshot in a caller-owned write transaction.
 // NARRATIVE_DEPENDENCY_PRODUCER: nir1-reviewed-entity-relation-v1
 pub fn publish_nir1_entity_relation_index_in_tx(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     snapshot: GraphIndexBuildSnapshot,
 ) -> Result<StoredBinding> {
     let mut control = ForegroundValidationControl;
-    with_graph_no_wait(conn, || {
+    with_graph_no_wait(conn, |conn| {
         publish_nir1_entity_relation_index_in_tx_inner(conn, runtime, snapshot, &mut control)
     })
 }
@@ -2613,7 +3191,7 @@ pub fn publish_nir1_entity_relation_index_in_tx(
 /// capacity diagnostics. The caller owns the write transaction, the no-wait
 /// connection scope and the finalization grant; this writer is unchanged.
 pub(crate) fn publish_nir1_entity_relation_index_in_tx_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     snapshot: GraphIndexBuildSnapshot,
     control: &mut dyn GraphWorkControl,
@@ -2628,7 +3206,7 @@ pub(crate) fn publish_nir1_entity_relation_index_in_tx_with_control(
 /// Used by the gated maintenance route (closed until PUB-G) and the capacity
 /// diagnostics. No query or renderer path reaches it.
 pub(crate) fn cold_reopen_graph_index_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project: &str,
     control: &mut dyn GraphWorkControl,
 ) -> Result<bool> {
@@ -2637,13 +3215,13 @@ pub(crate) fn cold_reopen_graph_index_with_control(
 }
 
 fn publish_nir1_entity_relation_index_in_tx_inner(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     snapshot: GraphIndexBuildSnapshot,
     control: &mut dyn GraphWorkControl,
 ) -> Result<StoredBinding> {
     let budget = Arc::clone(&snapshot.capacity);
-    with_capacity_scope(conn, Some(budget), control, |_, control| {
+    with_capacity_scope(conn, Some(budget), control, |conn, _, control| {
         ensure!(
             !conn.is_autocommit(),
             "NIR1 Graph publication requires a write transaction"
@@ -2965,6 +3543,7 @@ mod tests {
                     "revision-1",
                     None,
                     &mut capacity,
+                    &mut RevisionStatements::new(&conn),
                 );
                 if approved {
                     let error = result
@@ -3010,6 +3589,7 @@ mod tests {
                     "revision-1",
                     None,
                     &mut SourceCapacity::default(),
+                    &mut RevisionStatements::new(&conn),
                 )?;
                 assert!(
                     stats.is_some(),
@@ -3053,6 +3633,7 @@ mod tests {
                 revision_id,
                 None,
                 &mut SourceCapacity::default(),
+                &mut RevisionStatements::new(&conn),
             )?
             .expect("revision is in scope");
             assert_eq!(stats.material_records, expected_records);
@@ -3105,6 +3686,7 @@ mod tests {
                 &revision_id,
                 None,
                 &mut SourceCapacity::default(),
+                &mut RevisionStatements::new(&conn),
             )?;
             assert_eq!(stats.is_some(), admitted, "{name}");
         }
@@ -3331,7 +3913,13 @@ mod tests {
                 )?;
             }
             assert_eq!(
-                preflight_revision_source_basis(&conn, "project-1", "revision-1", None)?,
+                preflight_revision_source_basis(
+                    &conn,
+                    "project-1",
+                    "revision-1",
+                    None,
+                    &mut RevisionStatements::new(&conn)
+                )?,
                 expected,
                 "unexpected source-basis eligibility for {name}"
             );
@@ -3697,14 +4285,14 @@ mod tests {
 
     #[test]
     fn graph_sql_cancellation_clears_the_progress_handler_without_a_build_budget() -> Result<()> {
-        let connection = Connection::open_in_memory()?;
+        let mut connection = Connection::open_in_memory()?;
         let query = "WITH RECURSIVE sequence(value) AS (
                          SELECT 1
                          UNION ALL
                          SELECT value + 1 FROM sequence WHERE value < 1000000
                      )
                      SELECT sum(value) FROM sequence";
-        with_graph_sql_cancellation(&connection, None, || {
+        with_graph_sql_cancellation(&mut connection, None, |connection| {
             connection
                 .query_row(query, [], |row| row.get::<_, i64>(0))
                 .map(|sum| assert_eq!(sum, 500_000_500_000))
@@ -3713,7 +4301,7 @@ mod tests {
 
         let cancellation_epoch = Arc::new(AtomicU64::new(2));
         let cancellation_error =
-            with_graph_sql_cancellation(&connection, Some((&cancellation_epoch, 1)), || {
+            with_graph_sql_cancellation(&mut connection, Some((&cancellation_epoch, 1)), |connection| {
                 connection
                     .query_row(query, [], |row| row.get::<_, i64>(0))
                     .map(|_| ())
@@ -3737,7 +4325,7 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let result = (|| -> Result<()> {
-            let primary = Connection::open(&path)?;
+            let mut primary = Connection::open(&path)?;
             let locker = Connection::open(&path)?;
             primary.busy_timeout(Duration::from_millis(5_000))?;
             primary.execute_batch(
@@ -3747,7 +4335,7 @@ mod tests {
             locker.execute_batch("BEGIN EXCLUSIVE;")?;
 
             let started = std::time::Instant::now();
-            let error = with_graph_no_wait(&primary, || {
+            let error = with_graph_no_wait(&mut primary, |primary| {
                 primary
                     .execute(
                         "INSERT INTO graph_no_wait_test (value) VALUES ('blocked')",
@@ -3851,9 +4439,9 @@ mod tests {
         let runtime = authority.nir_chronicle_index_runtime();
         let snapshot = authority
             .with_read_transaction(|conn| prepare_graph_index_build(conn, runtime, PROJECT))?;
-        authority.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            publish_nir1_entity_relation_index_in_tx(&tx, runtime, snapshot)?;
+        authority.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
+            publish_nir1_entity_relation_index_in_tx(&mut tx, runtime, snapshot)?;
             tx.commit()?;
             Ok(())
         })?;

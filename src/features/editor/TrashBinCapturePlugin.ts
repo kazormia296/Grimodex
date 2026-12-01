@@ -9,6 +9,7 @@ import { markStart, markEnd } from "@/lib/perfLog";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { registerQuiescenceParticipant } from "@/application/lifecycle/quiescenceParticipants";
 import { isQuiescenceLeaseActive } from "@/application/lifecycle/quiescenceLease";
+import { HISTORY_RESET_META } from "@/features/editor/document/historyReset";
 
 export const trashBinCaptureKey = new PluginKey<TrashBinCaptureState>(
   "trashBinCapture",
@@ -196,8 +197,12 @@ export function createTrashBinCapturePlugin(): Plugin<TrashBinCaptureState> {
         // docChanged チェックより先に置くことで、meta だけの dispatch も検出可。
         // history$ のみで判定 (addToHistory:false は origin meta dispatch 等で
         // 立つので Undo 起源とは限らない)
+        // 分割の相手の本文を受けて記録を空にした transaction は history$ を持つが、
+        // undo ではないので除く。
         const isUndoRedo = transactions.some(
-          (tr) => tr.getMeta("history$") !== undefined,
+          (tr) =>
+            tr.getMeta("history$") !== undefined &&
+            tr.getMeta(HISTORY_RESET_META) !== true,
         );
         if (isUndoRedo) {
           const state = trashBinCaptureKey.getState(newState);

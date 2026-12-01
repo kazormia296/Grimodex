@@ -12,7 +12,9 @@
 //   evals/nir1-graph/trace-editing.v1.json         K6/2 step 4 (b) traces
 //   evals/nir1-graph/trace-browsing.v1.json
 //   evals/nir1-graph/observation-prep-author-declaration.v1.json
-//   scripts/quality/nir1-graph-eval/procedure/k64-procedure.draft-2.json
+//   scripts/quality/nir1-graph-eval/procedure/k64-procedure.draft-3.json
+//                                                  (K6/5 schema /2; draft-2 and
+//                                                  v1 are the K6/4 history)
 //   evals/nir1-graph/seed-pin-addendum.v2.json     SP/1 seed pin addendum
 //                                                  (seed-pin-addendum.mjs)
 //
@@ -50,7 +52,7 @@ export const OBSERVATION_PREP_FILES = Object.freeze({
   authorDeclaration:
     "evals/nir1-graph/observation-prep-author-declaration.v1.json",
   procedureDraft:
-    "scripts/quality/nir1-graph-eval/procedure/k64-procedure.draft-2.json",
+    "scripts/quality/nir1-graph-eval/procedure/k64-procedure.draft-3.json",
   seedPinAddendum: SEED_PIN_ADDENDUM_PATH,
 });
 
@@ -60,7 +62,7 @@ const HEX40 = /^[0-9a-f]{40}$/u;
 const HEX64 = /^[0-9a-f]{64}$/u;
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?$/u;
 
-/** Contract bytes (K2/4 confirmed in Session B2; K6/2 frozen; K6/4 confirmed in B5). */
+/** Contract bytes (K2/4 confirmed in Session B2; K6/2 frozen; K6/4 confirmed in B5; K6/5 confirmed 2026-11-07). */
 export const CONTRACTS = Object.freeze({
   k24: Object.freeze({
     draftRef: "nir1-c-body-disclosure-proposal/4",
@@ -84,7 +86,354 @@ export const CONTRACTS = Object.freeze({
     sha256: "d205b35f71da6db3fe94ae881e1e500941090a8261b95343a3a50def5f6323c3",
     confirmedCommit: "18ebc7b8de2d4f2701c573b5d91561a6cc852024",
   }),
+  // K6/5 (変える点 1・4): D = 40 ms, B = 54.2 ms, the Hybrid p95 limit
+  // 94.2 ms. The /5 row stands on the /4 bytes, so `k64` stays (the traces
+  // and S2 bind the K6/4 bytes; trace checks below read `k64` only).
+  k65: Object.freeze({
+    draftRef: "nir1-final-request-eval-proposal/5",
+    contractId: "graph-eval-procedure",
+    path: "docs/plans/nir1-final-request-eval-proposal-5-draft.md",
+    sha256: "1ad1088498e43dc3cd0deb1b7d74f18396eb3c07d4bd3834a8787de30ecd24a7",
+    confirmedCommit: "96c657cf68cdc509326254243a9d273615ed51c5",
+    freezeCommit: "07fc80ec150f4fcab62fc6fce8d9e0d71d33c70f",
+  }),
+  // K6/6 (変える点 8): the first-render reading under R1 (R-6, R-7, FR-1〜FR-8).
+  // The user confirmed /6 (revision 3) on 2026-11-08 and the integrator froze
+  // it: `confirmedCommit` is the commit that last changed the bytes, and
+  // `freezeCommit` is the freeze on `claude/nir1-contracts`. Both equal
+  // constants.mjs's K66_FREEZE (a test holds the two together). The S2 追補's
+  // `contracts.k66`, `userConfirmations` and `k66Readings` bind them; no
+  // validator reads this key yet. `k64` and `k65` stay: the /6 row stands on them.
+  k66: Object.freeze({
+    draftRef: "nir1-final-request-eval-proposal/6",
+    contractId: "graph-eval-procedure",
+    path: "docs/plans/nir1-final-request-eval-proposal-6-draft.md",
+    sha256: "58c634fa9b3d76803e486516c0e67444b74d4f5987cd851cd0857a25cc8945e7",
+    confirmedCommit: "324c804f360b4bb7c87cb8f1fb94d24f134b6d78",
+    freezeCommit: "56fb4fad2eb1eb2e021dfd121ea073f9d263cb4d",
+  }),
+  // K6/7 (変える点 8): the first-render reading after the parent's freshness
+  // stamp is gone (R-8, R-9, R-10, R-12, R-13 loosen; FR-8's stale check is
+  // deleted). The user confirmed /7 (revision 5) on 2026-11-15 and the
+  // integrator froze it: `confirmedCommit` is the commit that last changed the
+  // bytes, `freezeCommit` the freeze on `claude/nir1-contracts`. Both equal
+  // constants.mjs's K67_FREEZE (a test holds the two together). `k64`, `k65`
+  // and `k66` stay: the /7 row stands on them.
+  k67: Object.freeze({
+    draftRef: "nir1-final-request-eval-proposal/7",
+    contractId: "graph-eval-procedure",
+    path: "docs/plans/nir1-final-request-eval-proposal-7-draft.md",
+    sha256: "7b8f81c71a2d7edca9dbef8bdfb7c81120d3873346289b156fc92fdc1d40424d",
+    confirmedCommit: "08b168c9562ff13c314a77f2d03b8a4550774d7f",
+    freezeCommit: "b9559a220c88eb2e7073b016244a9c45edf9b3be",
+  }),
 });
+
+/**
+ * S2 追補 #15（S3 の B1、M1）: the user's confirmation records the S2 binds
+ * for K6/5 — the K6/5 confirmation itself (at the freeze commit) and the two
+ * records asked after S3's review (C7 / the G-01 route / the R5 reuse, and
+ * the R5 reuse alone). Their commit and file SHA-256 are the anchors the
+ * validator and the formal gate hold the record's copies to.
+ */
+export const K65_CONFIRMATION_RECORDS = Object.freeze({
+  graphEvalProcedure: Object.freeze({
+    path: "docs/plans/nir1-cp4-records/user-confirmation-2026-11-07-k65-graph-eval-procedure.md",
+    commit: "07fc80ec150f4fcab62fc6fce8d9e0d71d33c70f",
+    sha256: "0c95059f36115781dbe4475d886c13ef5b57fd26fc61ae3b76bb42b5e1143a29",
+  }),
+  additional: Object.freeze([
+    Object.freeze({
+      record:
+        "docs/plans/nir1-cp4-records/user-confirmation-2026-11-07-k65-c7-g01-r5.md",
+      commit: "0600ec041259f66607907587ea237f23b97c57e7",
+      sha256:
+        "c9083e81613e56a4c0a9bb92cb687ee43ff5446d5278159f2dadc6df2d6f4674",
+    }),
+    Object.freeze({
+      record:
+        "docs/plans/nir1-cp4-records/user-confirmation-2026-11-07-k65-r5-reuse.md",
+      commit: "6b47c177fb9c424f6a4fcfe2caba0bfb5c213a6d",
+      sha256:
+        "a62d8a9b76de2b9e6a141cbdbfc614e7f85f47e9eaa41bc283713826258aebea",
+    }),
+  ]),
+});
+
+/**
+ * S2 追補 #16（DR-CP4-P-10）: the records the S2 binds for K6/6 — the user's
+ * K6/6 confirmation and the integrator's freeze record (contracts
+ * `claude/nir1-contracts`), the CP-4 quality verdict v2's fixed definition and
+ * its fixing record, and the dev rehearsals' record (rehearsals 1〜6; they
+ * are notices and judge nothing). Each is held to its commit's bytes and
+ * to the head's ancestry by the formal gate (k66FormalRows).
+ */
+export const K66_CONFIRMATION_RECORDS = Object.freeze({
+  graphEvalProcedure: Object.freeze({
+    path: "docs/plans/nir1-cp4-records/user-confirmation-2026-11-08-k66-graph-eval-procedure.md",
+    commit: "56fb4fad2eb1eb2e021dfd121ea073f9d263cb4d",
+    sha256: "3ec98ad45e856c8d071c3fd26d713a3bf4d0df982d371380fb008d9c3b0995c8",
+  }),
+  freezeRecord: Object.freeze({
+    path: "docs/plans/nir1-cp4-records/k66-freeze-record.md",
+    commit: "d69c000bdb75cf6005a5be36a81ebcb0a87f6307",
+    sha256: "fbeca01b95489c20ec4826d19db89553bc2a64e6756a266f7f71a913f5c148bb",
+  }),
+  // S2 追補 #17（S3 の 9 回目の B1-1）: the user's confirmation, asked after
+  // S2 追補 #16, that K6/6's runs may use the previous R5 record (the closure's
+  // 7 files shown; the product changes #828〜#831 were not). Bound like K6/5's
+  // `additional` rows.
+  additional: Object.freeze([
+    Object.freeze({
+      record:
+        "docs/plans/nir1-cp4-records/user-confirmation-2026-11-08-k66-r5-reuse.md",
+      commit: "821190128064bf882bb7e086d6ee82b07e6abf28",
+      sha256:
+        "482d4812975ff9264d70bc10633ec547204045189173abe08acbdafa364c5103",
+    }),
+  ]),
+});
+/**
+ * S2 追補 #17: the S3 (9th, K6/6) independent review's record (an agent's
+ * report, not a user confirmation). S2's review.record cites it; the formal
+ * gate holds its commit's bytes and ancestry.
+ */
+export const K66_S3_REVIEW = Object.freeze({
+  path: "docs/plans/nir1-cp4-records/s3-review-k66-2026-11-08.md",
+  commit: "2ee32ac1b4f88638319673535e657244200c1ef4",
+  sha256: "24f0f791f2aee0bbdcc0b4e2706d0068fdeb4ac1cab649d485d7b02b19402543",
+});
+export const K66_QUALITY_VERDICT_V2 = Object.freeze({
+  v2: Object.freeze({
+    path: "docs/plans/nir1-cp4-records/quality-verdict-prereg-v2.md",
+    commit: "8b2a5dafc22bd344f7572b4adbfb3018f7363245",
+    sha256: "2bb071968281523e4f79d076f7e3e06e1f3404238dfbe93885690f030bc8024a",
+  }),
+  freezeRecord: Object.freeze({
+    path: "docs/plans/nir1-cp4-records/quality-verdict-v2-freeze-record.md",
+    commit: "5dc4ca39333efa0745038002f87a1b09f2a7545d",
+    sha256: "761ce8d56218f9574aee6e0815d8b4d21681e14bff5297e6feae3147527b7ca6",
+  }),
+  // The implementation (quality-verdict.mjs and quality-verdict-cli.mjs) is
+  // outside the bytes pins; its commit is fixed here and §0 of v2 binds the
+  // running bytes to it.
+  implementationCommit: "7652a86e2252eec55a22143921c33f81a481e48c",
+});
+/**
+ * S2 追補 #18（DR-CP4-P-11）: the records the S2 binds for K6/7 — the user's
+ * K6/7 confirmation and the integrator's freeze record (contracts
+ * `claude/nir1-contracts`), and the five answers the user gave after it
+ * (item C, PR-3's Q5〜Q7, PR-3's dev gate, the re-freeze / R5 reuse, and the
+ * R5 closure's growth to 11 files with the dev gate's drift_at_query 1;
+ * S3's 10th B1-1).
+ * Each is held to its commit's bytes and to the head's ancestry by the formal
+ * gate (k67FormalRows). The freeze record is bound at the freeze's own commit
+ * (ba1e1a05); contracts 235e0c67 later appended the (α) PushEvent retake
+ * without changing the freeze commit, the SHA-256 or the push time.
+ */
+export const K67_CONFIRMATION_RECORDS = Object.freeze({
+  graphEvalProcedure: Object.freeze({
+    path: "docs/plans/nir1-cp4-records/user-confirmation-2026-11-15-k67-graph-eval-procedure.md",
+    commit: "b9559a220c88eb2e7073b016244a9c45edf9b3be",
+    sha256: "7eb40f8c84fecfb1f737480cf7a7f95a3904d0ee1694a37c4d7e230e0649c413",
+  }),
+  freezeRecord: Object.freeze({
+    path: "docs/plans/nir1-cp4-records/k67-freeze-record.md",
+    commit: "ba1e1a05ccf8502ff59174b0c4ec9d35e0ccc179",
+    sha256: "d38376e7192d8a4d9360ae4529c29a087bc09f1384ccd0ef036d479d2ccd4b5e",
+  }),
+  additional: Object.freeze([
+    Object.freeze({
+      record:
+        "docs/plans/nir1-cp4-records/user-confirmation-2026-11-16-item-c.md",
+      commit: "fd1f69cee739915a94b26c29d35d2411a59b7706",
+      sha256:
+        "53cb5e7f45d1f64729db8998ed301eac60311c87de87ba8099d8982362cbd3af",
+    }),
+    Object.freeze({
+      record:
+        "docs/plans/nir1-cp4-records/user-confirmation-2026-11-16-pr3-q5-q7.md",
+      commit: "f7ea87a6bf943ae2b00394e8190f1ac3ac3310ae",
+      sha256:
+        "eb27e35e0169826db1d32e842c4bf1d69cb3447ca61c229b3c57351dfdd8937a",
+    }),
+    Object.freeze({
+      record:
+        "docs/plans/nir1-cp4-records/user-confirmation-2026-11-16-pr3-dev-gate.md",
+      commit: "235e0c67431c222be6b4c6e0dfd7912cc1463d88",
+      sha256:
+        "c718acaaf707e609f41a9d18c68100a086e41176441ac9c07fec21fe8b397664",
+    }),
+    Object.freeze({
+      record:
+        "docs/plans/nir1-cp4-records/user-confirmation-2026-11-16-refreeze-9th-and-r5.md",
+      commit: "7a03eaf92a98eef4b4444bcbfda7f88c31f5e4e2",
+      sha256:
+        "54e3a8af488448a6c6b5f22bffaeb420c2ffea5c73d4792c59f7b34361afbd95",
+    }),
+    // S2 追補 #19（S3 の 10 回目の B1-1）: asked after 7a03eaf9 — the R5
+    // closure (44 files, 11 changed) is reused ("11 file で前回の記録を使う"),
+    // and the dev gate's drift_at_query 1 that the third question did not show.
+    Object.freeze({
+      record:
+        "docs/plans/nir1-cp4-records/user-confirmation-2026-11-16-r5-11files-and-gate-drift.md",
+      commit: "7361041f62cff482f34fd76e0f9a14a8cfbbf93e",
+      sha256:
+        "9173e5e54f49a0ab8e1de1b9f788bbc19829c224537e8fc7714ae35de6239560",
+    }),
+    // S2 追補 #20: asked after 7361041f — setup's quiesce goes into the ninth
+    // S4 (DR-CP4-L-27: 「記録だけ」→「止める」) and PUB-G's (A) items are begun.
+    Object.freeze({
+      record:
+        "docs/plans/nir1-cp4-records/user-confirmation-2026-11-16-setup-quiesce-and-pubg-a.md",
+      commit: "337ff239476c99ae26d420613732995b9b0fc56e",
+      sha256:
+        "ad89ebfb4d04d324d2b022526f4c7aaa83bb8c12c4f0e8a88de6ecc4083803d1",
+    }),
+    // 9 回目の S4 の ⑥（⑤ の検出力の欠け 11 件）: asked after 337ff239 — the
+    // eleven K6/7 mutations that no test caught are closed by adding tests
+    // (「試験を足して、検出力を取り直す」), contracts 516bb3fe.
+    Object.freeze({
+      record:
+        "docs/plans/nir1-cp4-records/user-confirmation-2026-11-16-detection-gaps.md",
+      commit: "516bb3fe2a517ecdea54aa4acf32ba448e4a6c5c",
+      sha256:
+        "f70e443a8aac4c660bd334dfddb5bd33f7e152d981125b79707ec9a3c4424d98",
+    }),
+    // 9 回目の S4 の ⑧ の前: the R5 closure grew to 14 files (setup's quiesce,
+    // 39b89bc3) and the user chose "14 file で前回の記録を使う", contracts 448a5956.
+    Object.freeze({
+      record:
+        "docs/plans/nir1-cp4-records/user-confirmation-2026-11-16-r5-14files.md",
+      commit: "448a595691ad0773013877d00521d16d5790d56d",
+      sha256:
+        "5becc8cda99f92c2c7036d1951d4cfb38b43a19ef30965302cddaa3f32b186c7",
+    }),
+  ]),
+});
+/**
+ * S2 追補 #19（S3 の 10 回目の B2-1）: the S3 (10th, K6/7) independent
+ * review's record (an agent's report, not a user confirmation). A frozen S2's
+ * review.record cites it (the 9th's K66_S3_REVIEW stays as K6/6's history, a
+ * k66FormalRows row); the formal gate holds its commit's bytes and ancestry.
+ */
+export const K67_S3_REVIEW = Object.freeze({
+  path: "docs/plans/nir1-cp4-records/s3-review-k67-2026-11-16.md",
+  commit: "4aa34626d42d67d692e591188c6ad95d0a280178",
+  sha256: "fba38a31130057959eee7dd6447619a7ffbd8604712130a802284702baa28d28",
+  /**
+   * 9 回目の S4 の ⑥（S3 の 5 回目の確認の推奨 6）: the 2nd〜5th checks of the
+   * same S3 review (agents' reports, not user confirmations), placed in
+   * contracts 74e4d8df byte-identically (the sha256 is that of the
+   * fusion-eval-data file of the same bytes). `requestCarriedConclusion`: the
+   * 3rd check's request carried the builder's conclusion (案 (A)、edge 単位), so
+   * it is not fully blind (its record says so); the 4th and 5th records say the
+   * request carried none (the subject files S2・宣言・DR still state conclusions);
+   * the 2nd record says nothing about it (null).
+   * A frozen review.record cites each; the formal gate holds each to its
+   * commit's bytes and to the head's ancestry (k67FormalRows).
+   */
+  rechecks: Object.freeze([
+    Object.freeze({
+      round: 2,
+      range: "55885c62..140bdda2",
+      path: "docs/plans/nir1-cp4-records/s3-review-k67-2026-11-16-check2.md",
+      commit: "74e4d8df74d8e2741a1f3a15558710c4bb33386a",
+      sha256:
+        "ef32aa0ec62fe48036c7d9ced6f02fcf7d2fe370b8991a486606c8d220b0406e",
+      requestCarriedConclusion: null,
+    }),
+    Object.freeze({
+      round: 3,
+      range: "140bdda2..67cf9453",
+      path: "docs/plans/nir1-cp4-records/s3-review-k67-2026-11-16-check3.md",
+      commit: "74e4d8df74d8e2741a1f3a15558710c4bb33386a",
+      sha256:
+        "891b9a77216c40fa525c8b3bb7f22f930acef047e169e9d9269baebeb8000f3b",
+      requestCarriedConclusion: true,
+    }),
+    Object.freeze({
+      round: 4,
+      range: "67cf9453..068cf3a6",
+      path: "docs/plans/nir1-cp4-records/s3-review-k67-2026-11-16-check4.md",
+      commit: "74e4d8df74d8e2741a1f3a15558710c4bb33386a",
+      sha256:
+        "8aadebe8780fe70f7198957e0ca4119b479653fb3b212d4d931f1322b431c9e4",
+      requestCarriedConclusion: false,
+    }),
+    Object.freeze({
+      round: 5,
+      range: "068cf3a6..dee4d00e",
+      path: "docs/plans/nir1-cp4-records/s3-review-k67-2026-11-16-check5.md",
+      commit: "74e4d8df74d8e2741a1f3a15558710c4bb33386a",
+      sha256:
+        "306a31f0eadf8c72183b7629642c85c223cde24d598e1151dda507f877657334",
+      requestCarriedConclusion: false,
+    }),
+  ]),
+});
+/**
+ * Prereg v3 (the four evidence items of condition 4; contracts 160f5fa5): the
+ * final text the user confirmed by its SHA-256 (the confirmation record names
+ * `quality-verdict-prereg-v3.md` as byte-identical to the confirmed draft), the
+ * record of that confirmation, and the implementation — `quality-verdict.mjs`,
+ * `quality-evidence-items.mjs` and `quality-verdict-cli.mjs` — whose commit is
+ * fixed here and bound to the running bytes by the CLI's `--impl-commit`
+ * (prereg v3 §0·§10: by its commit, not by a branch name). The files are
+ * outside the bytes pins, as v2's are. A rebase of the implementation's
+ * branch changes this commit; S4a takes it again (S2 追補).
+ */
+export const K67_QUALITY_VERDICT_V3 = Object.freeze({
+  v3: Object.freeze({
+    path: "docs/plans/nir1-cp4-records/quality-verdict-prereg-v3.md",
+    commit: "160f5fa50e3434f03d253afcf872566f775a7641",
+    sha256: "b6166ed2b3cb79cb4484b35233098b87288addd1e7b908fc7f01c097c61d6696",
+  }),
+  confirmationRecord: Object.freeze({
+    path: "docs/plans/nir1-cp4-records/user-confirmation-2026-11-16-quality-verdict-v3.md",
+    commit: "160f5fa50e3434f03d253afcf872566f775a7641",
+    sha256: "d6db5d3ae6330613df0664db2421c71ae2b7c575fab62ef64fcc537e321c6881",
+  }),
+  implementationFiles: Object.freeze([
+    "scripts/quality/nir1-graph-eval/quality-verdict.mjs",
+    "scripts/quality/nir1-graph-eval/quality-evidence-items.mjs",
+    "scripts/quality/nir1-graph-eval/quality-verdict-cli.mjs",
+  ]),
+  implementationCommit: "1dd6fb35f9b11816f2a90903b07afc0e83279166",
+});
+export const K66_DEV_REHEARSALS = Object.freeze({
+  commit: "8eb23fa67fea1cec8c9bf9930f473abcfe238e89",
+  directory: "docs/plans/nir1-cp4-records/k66-dev-rehearsals-2026-11-08/",
+  files: Object.freeze({
+    "README.md":
+      "15eb977c0aa7b20f32ecf772169b2e29b148528547e9eef83d501ce1b568091c",
+    SHA256SUMS:
+      "d3bcd2c44d3194f23ce9f383dd4b83442257d8f301bd716783dba8d71e8b3684",
+    "k66-dev-rehearsal-1.md":
+      "e52b403f776d034ba9bcb032c9b77f4ac3bb57263a9fa2467079aeeb566c1977",
+    "k66-dev-rehearsal-2.md":
+      "9103d123f13d9a288ae9ee9c145b3ce5c6a821e47332d97ba3b0eab791663ac0",
+    "k66-dev-rehearsal-3.md":
+      "573843574448b1fb32dde1106f0f388c6032f151201790dc426f7d59dfbc3c93",
+    "k66-harness-proto-notes.md":
+      "005cda729ff155db8829747554156cd9324fb60da676fecd1d25acb80bfd2f45",
+  }),
+});
+
+/**
+ * S2 追補 #15（S3 の M2）: a record's location the way S4b writes it,
+ * `<path>（commit <40 hex>…、file の SHA-256 <64 hex>）` (a bracketed note may
+ * follow the commit), parsed to {path, commit, sha256}; null when the text
+ * does not start so. The formal gate holds the parsed commit's bytes and its
+ * ancestry to it.
+ */
+export function parseRecordReference(text) {
+  const found =
+    /^([^\s（]+)（commit ([0-9a-f]{40})(?:〔[^〕]*〕)?、file の SHA-256 ([0-9a-f]{64})）/u.exec(
+      String(text ?? ""),
+    );
+  return found ? { path: found[1], commit: found[2], sha256: found[3] } : null;
+}
 
 /**
  * K2/4「setup の addendum」の表（宣言する Scene、reading、excerpt）。K2/4 :391
@@ -389,8 +738,8 @@ const STEP_ORDER = Object.freeze({
     "V-10 READY probe and the Graph arm",
   ]),
 });
-const PROCEDURE_V1 =
-  "scripts/quality/nir1-graph-eval/procedure/k64-procedure.v1.json";
+const PROCEDURE_V2 =
+  "scripts/quality/nir1-graph-eval/procedure/k64-procedure.v2.json";
 const GRAPH_NEGATIVES = Object.freeze([
   ["K24-G02-N1", "G-02", "base"],
   ["K24-G04-N1", "G-04", "base"],
@@ -405,9 +754,16 @@ const ADDENDUM_STATUSES = Object.freeze([
 const PREP_DRAFT = "draft-awaiting-s3-review-and-s4-freeze";
 const PREP_FROZEN = "frozen-before-observation";
 
-/** K6/4 values (判断 2〜4; D from the P contract) and 技術点 2's ceiling. */
+/**
+ * K6/4 values (判断 2〜4) and 技術点 2's ceiling, with K6/5's D (40 ms, the
+ * product's fixed window, 変える点 1), B (54.2 ms) and Hybrid p95 limit
+ * (94.2 ms, 変える点 4; B is not derived from D). The procedure file's
+ * `values` carry exactly these keys plus `r1r4WaitMs`.
+ */
 export const K64_VALUES = Object.freeze({
-  dMs: 10.84,
+  dMs: 40,
+  bMs: 54.2,
+  hybridP95LimitMs: 94.2,
   wFMs: 100,
   tLateMs: 100,
   tShowMs: 2_000,
@@ -444,6 +800,9 @@ const DIAGNOSTIC_IDS = Object.freeze([
   ...GRAPH_NEGATIVES.map(([id]) => id),
   "K62-iii",
   "SP-P4",
+  // S2 追補 #14（DR-CP4-P-9）: the G-01 end-to-end diagnostic (counts for no
+  // judgement; DR-PUBG-16-2).
+  "G01-E2E",
 ]);
 
 /**
@@ -501,7 +860,6 @@ export const SOURCE_PINS = Object.freeze(
         "launcher.mjs",
         "session.mjs",
         "setup-main-build.mjs",
-        "setup-receipt.mjs",
       ],
     ],
     // S2 追補 #10（DR-CP4-P-6）: renderer/cp4-trace-probe.tsx and
@@ -513,25 +871,14 @@ export const SOURCE_PINS = Object.freeze(
     ],
     ["b-route-seam-fix", "c06dc17ec86fa968c87176aece12b4a1d67e2105", []],
     // S2 追補 #11（DR-CP4-P-7）: constants.mjs moved to the G-04 v2 pin.
-    [
-      "t14-k64-freeze",
-      "9e1a564efe5d7ac9d72d3c4008a6d9677b2b6d6f",
-      ["receipt.mjs"],
-    ],
+    // S2 追補 #15（6 回目の S4、DR-CP4-S4-9）: receipt.mjs moved to the
+    // k65-receipt-p95-head pin (the pin keeps its role and commit, ancestor).
+    ["t14-k64-freeze", "9e1a564efe5d7ac9d72d3c4008a6d9677b2b6d6f", []],
     ["freshness-requeue-fix", "02837f02bb9df82da6dc65b3d237bf17840ad775", []],
     ["startup-gate-io-settle", "26764b433e6299db960f608bb99e4332949d39a3", []],
     // S2 追補 #9（DR-CP4-P-5）: frozen-k64-plan.mjs and workspace-db.mjs moved
     // to the T-1〜T-5 pins.
-    [
-      "s5a-graph-arm-runner",
-      "2c9316848ce028565c4d8e8af2d2779c3fd7e187",
-      [
-        "k64-record.mjs",
-        "k64-runner.mjs",
-        "material-revision.mjs",
-        "renderer/cp4-k64-probe.tsx",
-      ],
-    ],
+    ["s5a-graph-arm-runner", "2c9316848ce028565c4d8e8af2d2779c3fd7e187", []],
     [
       "maintenance-ownership-release",
       "3f3d9999225007417708ab471bea307331f7e8a2",
@@ -565,15 +912,13 @@ export const SOURCE_PINS = Object.freeze(
     [
       "s4-rehearsal-admission",
       "82d427465b16a12809c6f93adad74ac97859c85a",
-      ["admission.mjs", "scripts/quality/nir1-retrieval/contract.mjs"],
+      ["scripts/quality/nir1-retrieval/contract.mjs"],
     ],
     // S2 追補 #8（DR-CP4-Q-2）: #759 last changes these two (the pair limit).
     // The commit is #759's squash on master (the same bytes as the PR head).
-    [
-      "sp-p4-ir-pair-limit",
-      "906da641befb8dfbb445e05ce5df814bf5b16c35",
-      ["diagnostic-runner.mjs", "frozen-diagnostics.mjs"],
-    ],
+    // S2 追補 #15: diagnostic-runner.mjs and frozen-diagnostics.mjs moved to the
+    // k65-harness-d40 and k65-n2-n3-enforcement pins (ancestor).
+    ["sp-p4-ir-pair-limit", "906da641befb8dfbb445e05ce5df814bf5b16c35", []],
     // S2 追補 #9（DR-CP4-P-5、DR-CP4-S4-5）: the harness fix of the re-freeze
     // (DR-CP4-T-1〜T-5, branch claude/cp4-freshness-settle). b0df31f0 (T-5)
     // last changes the setup's Freshness/maintenance wait and the read-only
@@ -584,12 +929,12 @@ export const SOURCE_PINS = Object.freeze(
     [
       "t3-t5-setup-freshness-settle",
       "b0df31f076ea1e11fd187c5c6fdf179d0df337b5",
-      ["frozen-setup-driver.mjs", "workspace-db.mjs"],
+      [],
     ],
     [
       "t1-t4-measurement-settle-ready",
       "354b1ba6a997bc464fb2ee9d7a2276c9f7d0bc78",
-      ["frozen-k64-plan.mjs", "frozen-k64-run.mjs"],
+      ["frozen-k64-plan.mjs"],
     ],
     // S2 追補 #10（DR-CP4-P-6、DR-CP4-S4-6）: the harness fix of the trace
     // path (DR-CP4-V-2〜V-4, branch claude/cp4-trace-path-fix). Each file is
@@ -603,20 +948,19 @@ export const SOURCE_PINS = Object.freeze(
       "262be7a9f53834a8d2b2f4d2751757519b94c9d1",
       ["renderer/cp4-trace-probe.tsx"],
     ],
-    [
-      "v4-trace-record-requery",
-      "527589b6ca374d8c4e3933f6ec0b35632ca7cd2d",
-      ["trace-record.mjs"],
-    ],
+    // S2 追補 #15: the three files moved to the c7-chronicle-stop,
+    // k65-merge-followup and k65-harness-d40 pins (ancestor; the roles and
+    // commits stay: traceRunnerReadings.rule names them).
+    ["v4-trace-record-requery", "527589b6ca374d8c4e3933f6ec0b35632ca7cd2d", []],
     [
       "v4-followup-cancelled-match",
       "2854aa31da9b172b3e6d5a847267fbc76b9accf6",
-      ["followup.mjs"],
+      [],
     ],
     [
       "v4-trace-runner-quote-guard",
       "759a4679a7b90d25c13bc9a8517f8a64df43adda",
-      ["trace-runner.mjs"],
+      [],
     ],
     // S2 追補 #11（DR-CP4-P-7、DR-CP4-S4-7）: the G-04 fixture v2 changes
     // (branch claude/g04-v2c-fixture, base master 8187fbfc). Each file is held
@@ -632,15 +976,17 @@ export const SOURCE_PINS = Object.freeze(
       "7bd785fe084d0d370fb3c23860f68b31688684ed",
       ["scripts/quality/nir1-graph/contract.mjs"],
     ],
+    // S2 追補 #15: constants.mjs and trace-frozen.mjs moved to the
+    // k65-freeze-source and k65-harness-d40 pins (ancestor).
     [
       "g4-b1-freeze-v2-constants",
       "d06f080e5966e81949317e673c47620d44d51d42",
-      ["constants.mjs"],
+      [],
     ],
     [
       "g4-b2a-declaration-v2-path",
       "2bf48fad6d29fc60af2255bacab292031ff15725",
-      ["trace-frozen.mjs"],
+      [],
     ],
     // S2 追補 #12（DR-CP4-P-8）: frozen-k64-admission.mjs moved to the
     // s4-5-addendum-v3-paths pin, so this pin only checks the ancestor.
@@ -662,29 +1008,18 @@ export const SOURCE_PINS = Object.freeze(
       "f31d99e07a81acdebe949f22225e19ec5f39cc76",
       ["g01-negative-preview.mjs", "g01-negative-run.mjs", "g01-negatives.mjs"],
     ],
-    [
-      "s4-5-addendum-v3-paths",
-      "ee43c197bcdadc9c630c8d3a68a156b741a75f0d",
-      ["frozen-k64-admission.mjs"],
-    ],
-    [
-      "pr1-native-eval-feature",
-      "3739dbedb762ada8961f509c1b4d6885a11c3099",
-      ["native-architecture.mjs"],
-    ],
+    // S2 追補 #15: frozen-k64-admission.mjs moved to the k65-harness-d40 pin
+    // (ancestor).
+    ["s4-5-addendum-v3-paths", "ee43c197bcdadc9c630c8d3a68a156b741a75f0d", []],
+    ["pr1-native-eval-feature", "3739dbedb762ada8961f509c1b4d6885a11c3099", []],
     // S2 追補 #10（DR-CP4-P-6）: followup.mjs moved to the V-4 pin.
     [
       "p1-harness-core",
       "865a3e2bad1ada5f6e5648e50c6902052b9b2a3c",
       [
         "admission-facts.mjs",
-        "availability.mjs",
         "egress.mjs",
-        "join.mjs",
-        "native-sample.mjs",
-        "procedure-file.mjs",
         "q4.mjs",
-        "run-sample.mjs",
         "stats.mjs",
         "scripts/quality/nir1-retrieval/standard-build-receipt.mjs",
       ],
@@ -694,11 +1029,9 @@ export const SOURCE_PINS = Object.freeze(
       "a4e65b66006dec7101f93340cdca70fcafabfc5d",
       [
         "dev-fixture.mjs",
-        "dprime-check.mjs",
         "eval-native-build.mjs",
         "keep-test.mjs",
         "observer-core.mjs",
-        "outcome.mjs",
         "renderer-build.mjs",
         "renderer/cp4-harness.html",
         "renderer/cp4-hook-probe.tsx",
@@ -747,9 +1080,124 @@ export const SOURCE_PINS = Object.freeze(
     // S2 追補 #11（DR-CP4-P-7）: nir1-graph/contract.mjs moved to the G-04 v2
     // pin, so this pin only checks the ancestor (like s1j2-blocked-map).
     ["cq-lim-graph-limits", "a789039a779eb4df0dec2b8b3be5e29d2bff5a5c", []],
+    ["dp-h-unknown-scope", "e2d22b89c92b9de9585d273349e516e9df6ee5b7", []],
+    // S2 追補 #15（6 回目の S4、DR-CP4-S4-9。S3 の 8 回目、M1・M2）: the
+    // harness files K6/5 (D=40 ms, B, the Hybrid p95 limit; PR #827 on the
+    // branch claude/k65-harness), C7 (#826) and the G-01 diagnostic changed
+    // after the earlier pins, each held at the commit that last changed it:
+    // e6abddd2 (receipt.mjs), bf0b4f75 (the D=40 ms harness: k64-runner.mjs,
+    // diagnostic-runner.mjs, frozen-k64-run.mjs, trace-runner.mjs,
+    // trace-frozen.mjs, frozen-k64-admission.mjs, procedure-file.mjs),
+    // 26993142 (frozen-diagnostics.mjs), f24dc704 (constants.mjs, K65_FREEZE),
+    // 94d3e133 (admission.mjs, pubg16-e2e-run.mjs — the G-01 diagnostic runner,
+    // pinned for the first time), a1492815 (trace-record.mjs; #826 on master)
+    // and 8489ae57 (followup.mjs; the merge commit that joined #826 to the K6/5
+    // branch). Except a1492815 these are branch commits that S4's PR brings
+    // to master with its merge commit (gh pr merge --merge), never a squash.
+    ["k65-receipt-p95-head", "e6abddd2feb0ad4022153edef2243fce4767cb57", []],
     [
-      "dp-h-unknown-scope",
-      "e2d22b89c92b9de9585d273349e516e9df6ee5b7",
+      "k65-harness-d40",
+      "bf0b4f75b9eab40009b115cc27df53298a9cef2a",
+      ["procedure-file.mjs"],
+    ],
+    ["k65-n2-n3-enforcement", "2699314238504e12aa28ba74e1b319f6dff5821d", []],
+    ["k65-freeze-source", "f24dc704cd3a424f94c5fc6ade42950fdcc938d3", []],
+    ["k65-g01-e2e-admission", "94d3e1333ec72a8ffd625d5c3d582ddabd60a4bb", []],
+    ["c7-chronicle-stop", "a1492815eaddb1dc8f66941e282799d3d37b244c", []],
+    ["k65-merge-followup", "8489ae57d147f029117b0e4a4c9f08b53565f453", []],
+
+    // 7 回目の S4（DR-CP4-S4-10 (4)）: the harness files K6/6 (PR #840, branch
+    // claude/k66-harness) changed after the earlier pins, each held at the commit that
+    // last changed it: 00f9c999 (the import of the K6/6 harness: 10 files), 1fdeed6f
+    // (K66_FREEZE, the quality verdict v2 D3 (d): availability.mjs, receipt.mjs,
+    // constants.mjs, admission.mjs), 99699dda (the G-01 diagnostic head:
+    // frozen-diagnostics.mjs, pubg16-e2e-run.mjs) and bf5ec217 (followup.mjs). They are
+    // branch commits that S4's PR brings to master with its merge commit
+    // (gh pr merge --merge), never a squash. The earlier pins keep their roles and
+    // commits (ancestor).
+    [
+      "k66-harness-import",
+      "00f9c99981c0bf67a3f98b00b5a1dfb5462547a1",
+      ["outcome.mjs"],
+    ],
+    ["k66-freeze-and-d3d", "1fdeed6f9b6fb3e069fb6aa894b1d1de36d342f8", []],
+    ["k66-g01-diagnostic-head", "99699dda79a882d029b1fce9c87fe7c45eff60b1", []],
+    ["k66-followup-requeries", "bf5ec2170edf763ede1027ed8408ce1cb1c9f35d", []],
+
+    // 9 回目の S4（DR-CP4-S4-11 (4)、⑥）: the harness files DB 段 1 の PR-3
+    // (DR-DBC-7／K6/7, branch claude/s4-9-pr3), item B (a4e26ea7), item C
+    // (quality verdict v3's evidence receipts) and the setup's quiesce
+    // (DR-CP4-L-27, 39b89bc3) changed after the earlier pins, each held at the
+    // commit that last changed it. They are branch commits that S4's PR
+    // brings to master with its merge commit (gh pr merge --merge), never a
+    // squash. The earlier pins keep their roles and commits (ancestor, or the
+    // files they still hold). evidence-fields.mjs is new in the R5 closure;
+    // workspace-db.mjs and frozen-setup-driver.mjs carry the constants the
+    // validator reads (MAINTENANCE_QUIESCE_REOPENS／_WAIT_MS,
+    // RETRY_DISPATCH_GRACE_MS) from the pinned bytes.
+    [
+      "k67-pr3-harness",
+      "4e71d1006b323f8cb6a634ff4fe391b29ea05410",
+      [
+        "native-sample.mjs",
+        "dprime-check.mjs",
+        "trace-record.mjs",
+        "join.mjs",
+        "run-sample.mjs",
+        "diagnostic-runner.mjs",
+        "trace-runner.mjs",
+        "trace-frozen.mjs",
+        "frozen-k64-admission.mjs",
+        "constants.mjs",
+        "admission.mjs",
+        "frozen-diagnostics.mjs",
+        "pubg16-e2e-run.mjs",
+        "followup.mjs",
+      ],
+    ],
+    [
+      "k67-pr3-native-architecture",
+      "f9d93b4c38679432c76ef6ea786f58c9da3a3a5e",
+      ["native-architecture.mjs"],
+    ],
+    [
+      "k67-pr3-review-fix",
+      "2f434310e965f8ae428941f058ad346c680d25e1",
+      ["availability.mjs"],
+    ],
+    [
+      "k67-item-c-receipt-fields",
+      "c3262f495b010cd31787b82cf24adedaa53297ff",
+      [
+        "material-revision.mjs",
+        "k64-record.mjs",
+        "k64-runner.mjs",
+        "receipt.mjs",
+      ],
+    ],
+    [
+      "k67-item-c-review-fix",
+      "db7c12349ba8dd6085218fad7b8fe39c7a4197a0",
+      ["renderer/cp4-k64-probe.tsx"],
+    ],
+    [
+      "k67-item-c-no-plaintext",
+      "533018d933ac797540c9d3b6fd845f9a4e00a98b",
+      ["frozen-k64-run.mjs"],
+    ],
+    [
+      "k67-item-c-page-only",
+      "19bf11a27453daa8ae1c24c3a7084cfd81e75adf",
+      ["evidence-fields.mjs"],
+    ],
+    [
+      "k67-setup-quiesce",
+      "39b89bc3ecfae8419260cc7690de9268553f2711",
+      ["setup-receipt.mjs", "frozen-setup-driver.mjs", "workspace-db.mjs"],
+    ],
+    [
+      "k67-dbc4-checker",
+      "a4e26ea7aad5b89ab9b8d1254693164d5e4c88e6",
       ["scripts/quality/nir1-packing/final-request/architecture.mjs"],
     ],
   ].map(([role, commit, names]) =>
@@ -796,7 +1244,14 @@ export function isSharedClosureBoundary(file) {
 export const S4_PROCEDURE_WORDS = Object.freeze({
   a: ["origin/claude/nir1-contracts", "merge commit", "①", "②'", "真の祖先"],
   b: ["gh pr merge --merge", "squash", "rebase"],
-  c: ["assertObservationPrepFormal", "S4b の commit", "integrator"],
+  c: [
+    "assertObservationPrepFormal",
+    "S4b の commit",
+    "integrator",
+    // S2 追補 #19 (S3 10th's B2-7): the runtime entry runs the first half only.
+    "readAdmittedObservationPrep",
+    "formalReferenceRows",
+  ],
   d: ["DR-CP4-S4-1", "freeze record", "sha256", "readAdmittedObservationPrep"],
   // S2 追補 #9（DR-CP4-S4-5）: (e) the re-freeze — a revocation commit deletes
   // the old S4b's record and S4b' introduces the new one at the same path
@@ -851,6 +1306,78 @@ export const S4_PROCEDURE_WORDS = Object.freeze({
     "新しい S4 の結果だけ",
     "S6 の許可リストは新しい S4b'''' だけ",
   ],
+  // S2 追補 #14（DR-CP4-S4-9、DR-CP4-P-9）: (i) the sixth re-freeze — S4b''''
+  // is revoked after K6/5 (D=40 ms, B=54.2 ms, the Hybrid p95 limit 94.2 ms),
+  // C7 and the G-01 diagnostic changed the harness files; the user's K6/5
+  // confirmation on record (not an individual confirmation of the re-freeze),
+  // only the new S4's results used, and what S4b needs before it (S3's
+  // review, the contracts merge, the pins, the retaken records).
+  i: [
+    "DR-CP4-S4-9",
+    "3734e501c456f3fef22ded01a0084be457a60c1a",
+    "user-confirmation-2026-11-07-k65-graph-eval-procedure.md",
+    "個別に確認した記録は repo に無く",
+    "新しい S4 の結果だけ",
+    "S6 の許可リストは新しい S4b だけ",
+    "bytes の pin の取り直し",
+  ],
+  // S2 追補 #16（DR-CP4-S4-10、DR-CP4-P-10）: (j) the seventh re-freeze — the
+  // old S4b (6th, 63bc9b90) is revoked after K6/6 (the first-render reading
+  // under R1; R-6 and R-7 loosen) changed the harness files and the contracts
+  // moved; the user's K6/6 confirmation on record (not an individual
+  // confirmation of the re-freeze), only the new S4's results used, and what
+  // S4b needs before it (S3's review, the contracts merge, the pins, the
+  // retaken records, the user's re-approval of the R5 record's reuse).
+  j: [
+    "DR-CP4-S4-10",
+    "63bc9b903d5b7dbba3533ea32da9bdd7fe649861",
+    "user-confirmation-2026-11-08-k66-graph-eval-procedure.md",
+    "個別に確認した記録は repo に無く",
+    "新しい S4 の結果だけ",
+    "S6 の許可リストは新しい S4b だけ",
+    "bytes の pin の取り直し",
+    "再承認",
+    // S2 追補 #17（S3 の 9 回目）: the R5 reuse confirmation, the S3 record,
+    // the K6/6 detection record's binding and the master merge's order.
+    "82119012",
+    "2ee32ac1",
+    "S4:k66-detection-record",
+    "k64Procedure.formal.review は v2 の file の review のままでよい",
+  ],
+  // S2 追補 #18（DR-CP4-S4-11、DR-CP4-P-11）: (k) the ninth re-freeze — the
+  // 7th S4b (f2f99b13) is revoked after K6/7 (the first-render reading after
+  // the parent's freshness stamp is gone; R-8, R-9, R-10, R-12, R-13 loosen),
+  // the quality verdict v3, PR-3, item B and item C changed the harness files.
+  // Unlike (i) and (j) the user confirmed the revocation and the new S4b
+  // individually (a record in contracts), together with the scope "through
+  // the S4 PR's merge" and the R5 record's reuse; only the new S4's results
+  // are used, and what S4b needs before it (S3's review, the contracts merge,
+  // the pins, the retaken records, the R5 closure's recomputation).
+  k: [
+    "DR-CP4-S4-11",
+    "f2f99b13e18bcf4dd84ff6778de56189a3e1ef9b",
+    "user-confirmation-2026-11-15-k67-graph-eval-procedure.md",
+    "user-confirmation-2026-11-16-pr3-q5-q7.md",
+    "user-confirmation-2026-11-16-refreeze-9th-and-r5.md",
+    "7a03eaf92a98eef4b4444bcbfda7f88c31f5e4e2",
+    "失効して進める",
+    "S4 の PR の merge まで一括",
+    "新しい S4 の結果だけ",
+    "S6 の許可リストは新しい S4b だけ",
+    "bytes の pin の取り直し",
+    "前回の記録を使う",
+    "閉包を再計算",
+    "S4:k67-detection-record",
+    "k64Procedure.formal.review は v2 の file の review のままでよい",
+    // S2 追補 #19 (S3 10th's B1-1・B2-1・B2-6・B2-7).
+    "7361041f",
+    "11 file の外",
+    "4aa34626",
+    "drift の枝は Graph を返さない",
+    "337ff239",
+    "maintenance-quiesce",
+    "frozen の S2 が HEAD で正式の門を通る",
+  ],
 });
 /**
  * S2 追補 #5（P-S2-9 (b)）: the formal entries whose harness closure the
@@ -862,6 +1389,10 @@ export const FORMAL_HARNESS_ENTRIES = Object.freeze([
   "frozen-k64-run.mjs",
   "frozen-setup-driver.mjs",
   "r5-check-runner.mjs",
+  // DR-PUBG-16-2: the G-01 end-to-end diagnostic runner (a diagnostic run that
+  // counts for no judgement). Its bytes pin is added at S4 (the closure test
+  // names it as the one file still unpinned until then).
+  "pubg16-e2e-run.mjs",
 ]);
 /**
  * S2 追補 #6: the bytes pin that holds a harness path (each path is held by
@@ -899,6 +1430,14 @@ export const HARNESS_CONSTANTS = Object.freeze({
     "B_SEAL_WAIT_MS",
     "FRESHNESS_SETTLE_WAIT_MS",
     "FRESHNESS_SETTLE_INTERVAL_MS",
+    // DR-CP4-L-27 (⑤ の前): the quiesce reopening's limits, read from the
+    // pinned bytes like the other setup constants.
+    "MAINTENANCE_QUIESCE_REOPENS",
+    "MAINTENANCE_QUIESCE_WAIT_MS",
+  ]),
+  // DR-CP4-L-27 (⑤ の前): a retry's grace (the planned-retry reading).
+  [`${HARNESS_DIR}workspace-db.mjs`]: Object.freeze([
+    "RETRY_DISPATCH_GRACE_MS",
   ]),
   [`${HARNESS_DIR}g01-negatives.mjs`]: Object.freeze([
     "G01_CONTROL_ATTEMPTS",
@@ -1022,6 +1561,29 @@ const REOPEN_LIMITS = Object.freeze({
   reseal: { openings: 3, reopens: 2, waitMs: 120_000 },
 });
 const REOPEN_TOTAL = 9;
+/**
+ * DR-CP4-L-27 (S2 追補 #21): the quiesce reopening after the last session —
+ * a frame outside L-24's closed set (no trigger, no blocked name). The
+ * harness constants (MAINTENANCE_QUIESCE_REOPENS / _WAIT_MS) are in
+ * HARNESS_CONSTANTS and read from the pinned bytes; `reopens` / `waitMs` here
+ * are the values S2 must state, and `reopenErrors` requires them to equal the
+ * pinned constants.
+ */
+const REOPEN_QUIESCE = Object.freeze({
+  sessions: Object.freeze(["quiesce"]),
+  reopens: 2,
+  waitMs: 60_000,
+  dirLabel: "quiesce-<n>",
+  nonce: false,
+  onExhausted: "[precheck] S1i maintenance-quiesce",
+  blocked: false,
+  indexMetadataMoved: "[precheck] S1i maintenance-quiesce",
+  receiptField: "quiesce",
+});
+const REOPEN_TOTAL_WITH_QUIESCE = REOPEN_TOTAL + REOPEN_QUIESCE.reopens;
+/** What S2's `reopen.quiesce.harnessConstants` says (the constants the pinned bytes carry). */
+const REOPEN_QUIESCE_CONSTANTS_TEXT =
+  "MAINTENANCE_QUIESCE_REOPENS＝2、MAINTENANCE_QUIESCE_WAIT_MS＝60000（frozen-setup-driver.mjs。validator は pin の bytes から読み、S2 の reopens・waitMs と照合する。harness の試験も固定する）";
 /** DR-CP4-L-27 (P-6). */
 const INDEX_BUILD = Object.freeze({
   intervalMs: 500,
@@ -1044,6 +1606,26 @@ const RECEIPT_FIELDS = Object.freeze({
   "measurementPoint.freshnessFeed": null,
   "readBack.freshnessFeed": null,
   "readBack.maintenance": null,
+  // DR-CP4-L-27 (S2 追補 #21): the quiesce reopenings and the last read.
+  quiesce: null,
+});
+/** DR-CP4-L-27 (S2 追補 #21): the fields the two maintenance receipts carry. */
+const MAINTENANCE_RECEIPT_FIELDS = Object.freeze({
+  "readBack.maintenance": Object.freeze([
+    "runs",
+    "lastCreatedAt",
+    "running",
+    "retryPending",
+  ]),
+  quiesce: Object.freeze([
+    "reopens[].attempt",
+    "reopens[].dirLabel",
+    "reopens[].before",
+    "reopens[].beforeEndedByClose",
+    "reopens[].settle",
+    "final.activity",
+    "final.endedByClose",
+  ]),
 });
 /**
  * S2 追補 #9（DR-CP4-T-1、T-3、T-5。harness b0df31f0 と 354b1ba6）: the waits
@@ -1064,20 +1646,37 @@ const FRESHNESS_SETTLE = Object.freeze({
     r5CheckWaits: false,
     beforeExecutors: Object.freeze(["chronicle-index", "measurement-point"]),
     sessionEnd: true,
+    // The quiesce session (DR-CP4-L-27) also waits for stillness
+    // (requireQuiet) at its own point; the frame is REOPEN_QUIESCE.
     maintenanceStillAt: Object.freeze([
       "before:measurement-point",
       "session-end",
+      "quiesce",
     ]),
     maintenanceStillWhen: Object.freeze([
       "no-running-run",
+      "no-planned-retry",
       "same-run-count-and-newest-created-at-on-two-consecutive-reads",
     ]),
+    // DR-CP4-L-27: a retry's gap is not stillness (workspace-db.mjs).
+    plannedRetryWhen:
+      "failed-retryable-attempt-with-next-attempt-at-later-than-now-minus-grace-and-no-later-run-of-its-work-key",
+    plannedRetryGraceMs: 5000,
+    // The harness constant the grace is (workspace-db.mjs). It is in
+    // HARNESS_CONSTANTS: `freshnessSettleErrors` requires
+    // `plannedRetryGraceMs` to equal it in the pinned bytes.
+    plannedRetryGraceConstant: "RETRY_DISPATCH_GRACE_MS",
     onExhausted: "[precheck] S1i freshness-settle",
     maintenanceOnExhausted: "disclosed",
+    // DR-CP4-L-27: the last session's closed workspace is reopened to be
+    // quiet (REOPEN_QUIESCE) and the cold DB keeps no work; both stop.
+    closedWorkspaceNotQuiet:
+      "reopen-quiesce-then-[precheck] S1i maintenance-quiesce",
     blocked: false,
     reopenTrigger: false,
     coldDbNotSettled: "[precheck] S1i freshness-settle",
-    coldDbRunningRuns: "disclosed",
+    coldDbRunningRuns: "[precheck] S1i maintenance-quiesce",
+    coldDbRetryPending: "[precheck] S1i maintenance-quiesce",
   }),
   measurement: Object.freeze({
     at: "open-process-after-open-before-negative-hook-declaration-raw-index",
@@ -1545,8 +2144,8 @@ const S4_PLACEHOLDERS = Object.freeze(
     "trace-editing-sha256",
     "trace-browsing-commit",
     "trace-browsing-sha256",
-    "k64-procedure-v1-commit",
-    "k64-procedure-v1-sha256",
+    "k64-procedure-v2-commit",
+    "k64-procedure-v2-sha256",
     "setup-addendum-commit",
     "setup-addendum-sha256",
     "declaration-addendum-commit",
@@ -1556,6 +2155,9 @@ const S4_PLACEHOLDERS = Object.freeze(
     "seed-pin-addendum-commit",
     "seed-pin-addendum-sha256",
     "sp-synthetic-detection-record",
+    "k65-detection-record",
+    "k66-detection-record",
+    "k67-detection-record",
     "sp1-bytes-commit",
     "r5-check-record",
   ].map((name) => `S4:${name}`),
@@ -1625,7 +2227,8 @@ const FORBIDDEN_READ = Object.freeze([
  * and the DR rows each copies.
  */
 const TRACE_RUNNER_READING_ITEMS = Object.freeze([
-  ["TP-1", ["DR-CP4-V-2 (1)", "DR-CP4-V-3 (B)"]],
+  // S2 追補 #15（S3 の M2、minor）: TP-1 also names C7 (DR-CP4-C7).
+  ["TP-1", ["DR-CP4-V-2 (1)", "DR-CP4-V-3 (B)", "DR-CP4-C7"]],
   ["TP-2", ["DR-CP4-V-2 (2)", "DR-CP4-V-3 (C)"]],
   ["TP-3", ["DR-CP4-V-2 (3)"]],
   ["TP-4", ["DR-CP4-V-3 (A)", "DR-CP4-V-4 (B1)"]],
@@ -1746,6 +2349,29 @@ const READINGS_AFTER_DEV = Object.freeze([
   // 規則（旧 S4b''' の下の正式の測定で N2／N4 が blocked になったのを見た後に決めた。
   // DR-CP4-S4-8）。
   "seal-rule-after-blocked",
+  // S4a（6 回目の凍結のやり直し、S2 追補 #14）: K6/5 の値（s5r6 の測定と
+  // DR-IRW-1〜3 の後）、C7（dev の Chronicle の停止の観測の後）、G-01 の診断 run。
+  "k65-values-after-observation",
+  "c7-after-dev-observation",
+  "g01-e2e-diagnostic-decision",
+  // S4a（7 回目の凍結のやり直し、S2 追補 #16）: K6/6 の読み（R-6・R-7、FR-1〜FR-8、
+  // 品質の FAIL の条件。s6r1 の HOLD の後に起案）、品質判定 v2 の確定（観測の後）、
+  // 予行 1〜6 の後に選んだ harness の fixture と止める条件。
+  "k66-readings-after-s6r1",
+  "k66-quality-verdict-v2-after-s6r1",
+  "k66-harness-and-rehearsal-choices",
+  // S4a（9 回目の凍結のやり直し、S2 追補 #18）: K6/7 の読み（R-8・R-9・R-10・R-12・
+  // R-13、FR-8 の検査の削除。s6r1・s7r1・s7r2 と PR-3 の調査の後に起案）、品質判定 v3
+  // の読み（s7r2・s7r1 の後に起案。観測の後に変えた読み 1 点＋fail→hold 2 点〔db7c1234 の読めない行の
+  // hold と edge-revision-unresolved。後者は凍結の fixture では到達しない〕）、PR-3 の dev の gate の
+  // 手順と harness の形（gate の 1 回目を見た後に本数と時間帯を変えた）。
+  "k67-readings-after-s7r2",
+  "k67-quality-verdict-v3-design",
+  "k67-harness-and-dev-ab-choices",
+  // S2 追補 #22: setup の静止（DR-CP4-L-27。ユーザーの回答 contracts 337ff239）。
+  // 定数と止め方は hd-g03h2 の drift_at_query を見た後に置き、dev の 3 回の後に
+  // 変えていない。向きは止まる側。
+  "setup-quiesce-after-dev",
 ]);
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -3006,18 +3632,18 @@ export function procedureDraftErrors(procedure) {
   if (!isObject(procedure)) return ["procedure must be an object"];
   if (!same(Object.keys(procedure).sort(), [...top].sort()))
     errors.push(`procedure keys must be exactly ${top.join(", ")}`);
-  if (procedure.schema !== "nir1-cp4-k64-procedure/1")
-    errors.push("schema must be nir1-cp4-k64-procedure/1");
-  if (procedure.version !== "draft-2" || procedure.draft !== true)
-    errors.push("this file is the draft-2 version (draft true)");
+  if (procedure.schema !== "nir1-cp4-k64-procedure/2")
+    errors.push("schema must be nir1-cp4-k64-procedure/2");
+  if (procedure.version !== "draft-3" || procedure.draft !== true)
+    errors.push("this file is the draft-3 version (draft true)");
   if (
     !same(procedure.contract, {
-      draftRef: CONTRACTS.k64.draftRef,
-      contractId: CONTRACTS.k64.contractId,
-      sha256: CONTRACTS.k64.sha256,
+      draftRef: CONTRACTS.k65.draftRef,
+      contractId: CONTRACTS.k65.contractId,
+      sha256: CONTRACTS.k65.sha256,
     })
   )
-    errors.push(`contract must be K6/4 (sha256 ${CONTRACTS.k64.sha256})`);
+    errors.push(`contract must be K6/5 (sha256 ${CONTRACTS.k65.sha256})`);
   const values = procedure.values ?? {};
   const keys = [...Object.keys(K64_VALUES), "r1r4WaitMs"];
   if (!same(Object.keys(values).sort(), [...keys].sort()))
@@ -3258,7 +3884,7 @@ function setupReadingErrors(errors, readings, ctx) {
     errors.push(
       "setupReadings.measurementSpecs must be steady-state, graph-held-unusable and one-shot (fresh cold copy, one query, no warm-up, no seam) per measurementPoint (DR-CP4-L-4)",
     );
-  reopenErrors(errors, readings);
+  reopenErrors(errors, readings, ctx);
   freshnessSettleErrors(errors, readings, ctx);
   readyProbeErrors(errors, readings, ctx);
   const pins = readings.source?.pins ?? [];
@@ -3318,6 +3944,9 @@ function setupReadingErrors(errors, readings, ctx) {
   for (const source of [
     ...(ctx.harnessConstantSources ?? []),
     ...(ctx.harnessK64Freeze ? [ctx.harnessK64Freeze.source] : []),
+    ...(ctx.harnessK65Freeze ? [ctx.harnessK65Freeze.source] : []),
+    ...(ctx.harnessK66Freeze ? [ctx.harnessK66Freeze.source] : []),
+    ...(ctx.harnessK67Freeze ? [ctx.harnessK67Freeze.source] : []),
     ...(ctx.harnessReadyProbe ? [ctx.harnessReadyProbe.source] : []),
   ]) {
     const role = harnessPinOf(source.path)?.role;
@@ -3341,10 +3970,17 @@ function setupReadingErrors(errors, readings, ctx) {
       ([key, outcomes]) =>
         outcomes !== null && !same(fields[key]?.outcomes, outcomes),
     ) ||
-    !same(fields.blocked?.fields, RECEIPT_BLOCKED_FIELDS)
+    !same(fields.blocked?.fields, RECEIPT_BLOCKED_FIELDS) ||
+    Object.entries(MAINTENANCE_RECEIPT_FIELDS).some(
+      ([key, names]) =>
+        !same(fields[key]?.fields, names) ||
+        !String(fields[key]?.acceptance ?? "").includes(
+          "[precheck] S1i maintenance-quiesce",
+        ),
+    )
   )
     errors.push(
-      `setupReadings.receiptFields must be ${Object.keys(RECEIPT_FIELDS).join(", ")} with the closed outcome sets (DR-CP4-L-24)`,
+      `setupReadings.receiptFields must be ${Object.keys(RECEIPT_FIELDS).join(", ")} with the closed outcome sets (DR-CP4-L-24), and readBack.maintenance (running and retryPending 0) and quiesce stop with [precheck] S1i maintenance-quiesce (DR-CP4-L-27)`,
     );
   const judgement = readings.blockedCaseJudgement ?? {};
   const judged = (judgement.rows ?? []).map((row) => [
@@ -3485,6 +4121,7 @@ function freshnessSettleErrors(errors, readings, ctx) {
     !Number.isInteger(c.FRESHNESS_SETTLE_INTERVAL_MS) ||
     setup.waitMs !== c.FRESHNESS_SETTLE_WAIT_MS ||
     setup.intervalMs !== c.FRESHNESS_SETTLE_INTERVAL_MS ||
+    !pinnedAgrees(c.RETRY_DISPATCH_GRACE_MS, setup.plannedRetryGraceMs) ||
     !same(setup.harnessConstants, [
       "FRESHNESS_SETTLE_WAIT_MS",
       "FRESHNESS_SETTLE_INTERVAL_MS",
@@ -3502,7 +4139,7 @@ function freshnessSettleErrors(errors, readings, ctx) {
     !nonBlank(measurement.rule)
   )
     errors.push(
-      `setupReadings.freshnessSettle must wait read-only for the product's Freshness (cursor at the feed head, no run, no reservation) in a complete setup before chronicle-index and measurement-point and at each session's end (maintenance still before measurement-point and at the end; ${String(c.FRESHNESS_SETTLE_WAIT_MS)} ms / ${String(c.FRESHNESS_SETTLE_INTERVAL_MS)} ms, [precheck] when the Freshness runs out, the maintenance disclosed) and in each measurement process before the declaration step (${String(c.RUN_FRESHNESS_SETTLE_LIMIT_MS)} ms / ${String(c.RUN_FRESHNESS_SETTLE_INTERVAL_MS)} ms, index-build-timeout when it runs out), with the pinned harness's constants (DR-CP4-T-1、T-3、T-5)`,
+      `setupReadings.freshnessSettle must wait read-only for the product's Freshness (cursor at the feed head, no run, no reservation) in a complete setup before chronicle-index and measurement-point and at each session's end (maintenance still before measurement-point and at the end; ${String(c.FRESHNESS_SETTLE_WAIT_MS)} ms / ${String(c.FRESHNESS_SETTLE_INTERVAL_MS)} ms, [precheck] when the Freshness runs out, the maintenance wait disclosed inside a session; the last session's closed workspace is quiesced by reopening and the cold DB keeps no running run or planned retry, [precheck] S1i maintenance-quiesce, DR-CP4-L-27) and in each measurement process before the declaration step (${String(c.RUN_FRESHNESS_SETTLE_LIMIT_MS)} ms / ${String(c.RUN_FRESHNESS_SETTLE_INTERVAL_MS)} ms, index-build-timeout when it runs out), with the pinned harness's constants (DR-CP4-T-1、T-3、T-5)`,
     );
   // The measurement's exhaustion is the existing index-build-timeout rows of
   // the blocked table (DR-CP4-L-28 (8)(9)); the table gains no row.
@@ -3554,8 +4191,9 @@ function readyProbeErrors(errors, readings, ctx) {
 }
 
 /** S2 追補 #2（DR-CP4-L-24）: the closed set of reopen triggers and the limits. */
-function reopenErrors(errors, readings) {
+function reopenErrors(errors, readings, ctx) {
   const reopen = readings.reopen ?? {};
+  const c = ctx?.harnessConstants ?? {};
   const triggers = (reopen.triggers ?? []).map((row) => [
     row?.id,
     row?.sessions,
@@ -3569,6 +4207,16 @@ function reopenErrors(errors, readings) {
     (reopen.triggers ?? []).some((row) => !nonBlank(row?.condition)) ||
     !same(reopen.limits, REOPEN_LIMITS) ||
     reopen.totalReopenableOpenings !== REOPEN_TOTAL ||
+    reopen.totalOpeningsWithQuiesce !== REOPEN_TOTAL_WITH_QUIESCE ||
+    !Object.entries(REOPEN_QUIESCE).every(([key, value]) =>
+      same(reopen.quiesce?.[key], value),
+    ) ||
+    !pinnedAgrees(c.MAINTENANCE_QUIESCE_REOPENS, reopen.quiesce?.reopens) ||
+    !pinnedAgrees(c.MAINTENANCE_QUIESCE_WAIT_MS, reopen.quiesce?.waitMs) ||
+    !same(reopen.quiesce?.harnessConstants, REOPEN_QUIESCE_CONSTANTS_TEXT) ||
+    !nonBlank(reopen.quiesce?.decision) ||
+    !nonBlank(reopen.quiesce?.step) ||
+    !nonBlank(reopen.quiesce?.condition) ||
     REOPEN_TOTAL !==
       ["author", "seal", "reseal"].reduce(
         (sum, label) => sum + REOPEN_LIMITS[label].openings,
@@ -3578,7 +4226,7 @@ function reopenErrors(errors, readings) {
     !nonBlank(reopen.otherFailures)
   )
     errors.push(
-      `setupReadings.reopen must be L-24's closed set (${REOPEN_TRIGGERS.map(([id]) => id).join(", ")}), author/seal/reseal 3 openings each (${REOPEN_TOTAL} in all), ir and hold never reopened`,
+      `setupReadings.reopen must be L-24's closed set (${REOPEN_TRIGGERS.map(([id]) => id).join(", ")}), author/seal/reseal 3 openings each (${REOPEN_TOTAL} in all), ir and hold never reopened, and the quiesce frame outside the set (${REOPEN_QUIESCE.reopens} reopenings of ${REOPEN_QUIESCE.waitMs} ms, ${REOPEN_TOTAL_WITH_QUIESCE} openings in all, [precheck] S1i maintenance-quiesce, DR-CP4-L-27)`,
     );
 }
 
@@ -3828,6 +4476,28 @@ export function sourcePinGitErrors(pins, head, git) {
 }
 
 /**
+ * S2 追補 #15: the words TP-1's reading carries for C7 (DR-CP4-C7, #826): the
+ * three conditions (querySupported, the IR reason, the renderer's value) with
+ * indexUsable, the count check against the fetches that meet the condition,
+ * the clock range when E is above 0, the lapse (i) reason and the mixing
+ * checks, and the disclosure.
+ */
+export const TP1_C7_WORDS = Object.freeze([
+  "C7（DR-CP4-C7",
+  "querySupported",
+  "indexUsable",
+  "index-unavailable",
+  "graph-unavailable:cancelled",
+  "fail closed",
+  "ちょうど 1 つの begin",
+  "読取の時計の範囲を必須",
+  "i-chronicle-stop",
+  "N1・N29・N32",
+  "chronicleStopChild",
+  "excludedChronicleStop",
+]);
+
+/**
  * S2 追補 #10（DR-CP4-P-6）: the trace runner's readings of the trace path fix
  * (DR-CP4-V-2〜V-4) — each item with its decision rows and reading, the rule
  * naming the four pins, and the limits (editing's lapse (i), the rules chosen
@@ -3855,6 +4525,13 @@ function traceRunnerReadingErrors(errors, readings) {
   )
     errors.push(
       `traceRunnerReadings.items must be ${TRACE_RUNNER_READING_ITEMS.map(([id, rows]) => `${id} (${rows.join(", ")})`).join(", ")}, each with its topic and reading`,
+    );
+  const c7Missing = TP1_C7_WORDS.filter(
+    (word) => !String(items[0]?.reading ?? "").includes(word),
+  );
+  if (c7Missing.length > 0)
+    errors.push(
+      `traceRunnerReadings.items TP-1's reading must state C7 with ${c7Missing.join(", ")} (S2 追補 #15)`,
     );
   const pinRoles = TRACE_PATH_PIN_ROLES.filter(
     (role) => !String(readings.rule ?? "").includes(role),
@@ -3895,6 +4572,430 @@ function g04RevisionReadingErrors(errors, readings) {
   if (missing.length > 0)
     errors.push(
       `g04RevisionReadings.limits must disclose ${missing.join(", ")} (S2 追補 #11、DR-CP4-P-7)`,
+    );
+}
+
+/**
+ * S2 追補 #14（DR-CP4-P-9）: the words k65Readings.limits carries — (a) the
+ * observation-after revision with R-1〜R-5 (a loosening, the user's K6/5
+ * confirmation), (b) the LAPSE-2 exception (the user's question 3), (c) C7,
+ * (d) the G-01 diagnostic, (e) the dev observations before the freeze (not
+ * judged, may have affected choices), (f) #826 merged alone and the pin
+ * check, (g) the records still to retake before S4b.
+ */
+const K65_LIMIT_WORDS = Object.freeze([
+  "R-1〜R-5",
+  "観測の後の改訂",
+  "07fc80ec",
+  "DR-CP4-LAPSE-2",
+  "問 3",
+  "DR-CP4-LAPSE-3",
+  "DR-CP4-C7",
+  "i-chronicle-stop",
+  "g01-e2e-diagnostic",
+  "countsInCaseJudgement",
+  "c9b1397c",
+  "92763b25",
+  "30/30",
+  "1/603",
+  "判定・集計・閾値の選択に使わない",
+  "排除できない",
+  "#826",
+  "a1492815",
+  "179139b4",
+  "8edd6496",
+  // S2 追補 #15（S3 の 8 回目、B1、M1、M2、minor）: the user's confirmation of
+  // C7 / the G-01 route / the R5 reuse, the R5 order read against /5's bytes,
+  // the product changes after R5's candidate, the closure's 43 files, the p95
+  // observation before R-4, the LAPSE-4 diagnostic, the pin gap of
+  // trace-record.mjs, and the retaken detection records.
+  "0600ec04",
+  "6b47c177",
+  "ac2e93d6",
+  "K6/5 の変える点 7",
+  "nir1GraphSeed.ts",
+  "#777",
+  "#782",
+  "#793",
+  "#797",
+  "#802",
+  "#811",
+  "#814",
+  "#817",
+  "#824",
+  "43 file",
+  "QV-1",
+  "LAPSE-4",
+  "55.30",
+  "quality-verdict",
+  "trace-record.mjs も pin から外れている",
+  "S4:k65-detection-record",
+]);
+/** S2 追補 #14: what k65Readings.rule binds. */
+const K65_RULE_WORDS = Object.freeze([
+  "k64-procedure.v2.json",
+  "K65_FREEZE",
+  "k65-harness-d40",
+  "k65-g01-e2e-admission",
+]);
+
+/**
+ * S2 追補 #14（DR-CP4-P-9）: K6/5's readings — the rule binding the v2
+ * procedure file and K65_FREEZE, and the limits (a)〜(g).
+ */
+function k65ReadingErrors(errors, readings) {
+  if (!isObject(readings)) {
+    errors.push("k65Readings is required (S2 追補 #14、DR-CP4-P-9)");
+    return;
+  }
+  const unnamed = K65_RULE_WORDS.filter(
+    (word) => !String(readings.rule ?? "").includes(word),
+  );
+  if (!nonBlank(readings.status) || unnamed.length > 0)
+    errors.push(
+      `k65Readings.rule must bind ${K65_RULE_WORDS.join(", ")} (S2 追補 #14)`,
+    );
+  const missing = K65_LIMIT_WORDS.filter(
+    (word) => !String(readings.limits ?? "").includes(word),
+  );
+  if (missing.length > 0)
+    errors.push(
+      `k65Readings.limits must disclose ${missing.join(", ")} (S2 追補 #14、DR-CP4-P-9)`,
+    );
+}
+
+/**
+ * S2 追補 #16（DR-CP4-P-10）: the words k66Readings.limits carries — (a) the
+ * observation-after revision with R-6 and R-7 (a loosening, the user's K6/6
+ * confirmation), (b) R-7's effect and what the choice rests on, (c) the
+ * quality FAIL condition, (d) the narrowing items, (e) s6r1 stays HOLD and
+ * the old S4b's runs are not counted, (f) the reviews that were not blind,
+ * (g) the dev rehearsals' every round, (h) the quality verdict v2 outside the
+ * pins, (i) the harness of PR #840, (j) what remains before S4b.
+ */
+export const K66_LIMIT_WORDS = Object.freeze([
+  "R-6",
+  "R-7",
+  "観測の後の改訂",
+  "s6r1",
+  "163/270",
+  "1e6ede44",
+  "e704f28f",
+  "56fb4fad",
+  "324c804f",
+  "d69c000b",
+  "stamp0-missing",
+  "② は今の harness では合流した",
+  "unavailable を除くのは安全上の差ではなく選択",
+  "コードの読み",
+  "品質は FAIL",
+  "1% の許容は効かない",
+  "parentContributed",
+  "FR-1〜FR-8",
+  "N-a〜N-d",
+  "完全な盲検ではなかった",
+  "ユーザーの選択を経ていない",
+  "予行 1〜6",
+  "8eb23fa6",
+  "125/125",
+  "130/130",
+  "判定に使わない",
+  "排除できない",
+  "品質判定 v2",
+  "8b2a5daf",
+  "5dc4ca39",
+  "7652a86e",
+  "pin の外",
+  "DR-CP4-QV-3",
+  "00f9c999",
+  "1fdeed6f",
+  "k66-detection-2026-11-08",
+  "17 file",
+  "availability.mjs",
+  "join.mjs",
+  "6b47c177",
+  "新しい S4 の結果だけ",
+  "S6 の許可リストは新しい S4b だけ",
+  // S2 追補 #17（S3 の 9 回目、B1〜B3）: the disclosures the review asked for —
+  // the confirmation 82119012 (R5 reuse) and what its question left out, the
+  // product changes after 63bc9b90 (#828〜#831) and their bearing on R-7, the
+  // K6/6 detection record's retake and placeholder, the quality verdict v2's
+  // loosening (D2・D3), the literal exclusion (C5) and C3 left out, the
+  // rehearsal 3 stop condition the confirmation question did not show, the
+  // procedure file v2's review left as is, the FR summaries and the G-01
+  // diagnostic's head.
+  "(k)",
+  "82119012",
+  "2ee32ac1",
+  "482d4812975ff9264d70bc10633ec547204045189173abe08acbdafa364c5103",
+  "#828",
+  "#829",
+  "#830",
+  "#831",
+  "質問は #828〜#831 の製品の変更を示していなかった",
+  "63bc9b90 からの製品の変更",
+  "S0 が None になる原因",
+  "変更の後の頻度は測っていない",
+  "#832",
+  "#839",
+  "8caecc7f",
+  "S4:k66-detection-record",
+  "今の bytes に対して取られていない",
+  "S4b の pin の候補",
+  "D2・D3 は s6r1 の条件 5 の (a) の fail を消す方向に働く緩和",
+  "草稿 D4 の字義からの除外",
+  "C3",
+  "forbiddenSceneIds",
+  "予行 5 の G-08/chronicle-index-unusable の予告の FAIL を見た後",
+  "30/130",
+  "予行 3 が止める条件",
+  "K6/6 draft :141 の",
+  "procedure/k64-procedure.v2.json",
+  "k64Procedure.formal.review は v2 の file が持つ review のままでよい",
+  "FR-1 親の合流が D（40 ms）の窓内",
+  "FR-4（N-b）owner の counter",
+  "FR-6 sample の終わり",
+  "FR-8（N-d）stale",
+  "反映の後に S3 の再確認を置く",
+]);
+/** S2 追補 #16: what k66Readings.rule binds. */
+export const K66_RULE_WORDS = Object.freeze([
+  "k64-procedure.v2.json",
+  "K66_FREEZE",
+  "head.k66",
+  "K64_VALUES",
+]);
+
+/**
+ * S2 追補 #16（DR-CP4-P-10）: K6/6's readings — the rule binding the v2
+ * procedure file's values and K66_FREEZE, and the limits (a)〜(j).
+ */
+function k66ReadingErrors(errors, readings) {
+  if (!isObject(readings)) {
+    errors.push("k66Readings is required (S2 追補 #16、DR-CP4-P-10)");
+    return;
+  }
+  const unnamed = K66_RULE_WORDS.filter(
+    (word) => !String(readings.rule ?? "").includes(word),
+  );
+  if (!nonBlank(readings.status) || unnamed.length > 0)
+    errors.push(
+      `k66Readings.rule must bind ${K66_RULE_WORDS.join(", ")} (S2 追補 #16)`,
+    );
+  const missing = K66_LIMIT_WORDS.filter(
+    (word) => !String(readings.limits ?? "").includes(word),
+  );
+  if (missing.length > 0)
+    errors.push(
+      `k66Readings.limits must disclose ${missing.join(", ")} (S2 追補 #16、DR-CP4-P-10)`,
+    );
+}
+
+/**
+ * S2 追補 #18（DR-CP4-P-11）: the words k67Readings.limits carries — (a) the
+ * observation-after revision with the five loosenings (R-8, R-9, R-10, R-12,
+ * R-13; R-11 does not exist), (b) the deleted check (FR-8's stale; no
+ * substitute), (c) R-8's effect, (d) the narrowing items and what the drafter
+ * decided without the user's choice (7a〜7d), (e) s6r1・s7r1・s7r2 are not
+ * counted, (f) the reviews that were not blind, (g) the dev rehearsals and
+ * PR-3's dev gate (not judged; W and begin→query unmeasured; the late 2 with
+ * a cancelled requalification), (h) the quality verdict v3 outside the pins
+ * with the one reading changed after an observation (and the two fail→hold
+ * readings: db7c1234's unreadable rows and edge-revision-unresolved, which the
+ * frozen fixtures do not reach; plus the existing revision-of-path-unresolved
+ * hold of an edge whose displayed hash differs), (i) the harness
+ * (PR-3), (j) item B, (k) item C's harness change, (l) what remains before
+ * S4b (pins, six detection-power records, the R5 closure that grew past the
+ * ten files the user was shown and was then reconfirmed for eleven, the S3
+ * (10th) record), (m) the v3 fields that read §2.3 (S2 追補 #19, S3 10th's
+ * B1-3), (n) setup may copy the DB while maintenance runs (the drift_at_query
+ * finding's 1b). S2 追補 #19 also answers S3 10th's B2-5 ((a) R-12 under the
+ * k62 regime), B2-2 ((f)), B1-2 and the B3 notes ((b), (h), (l)).
+ */
+export const K67_LIMIT_WORDS = Object.freeze([
+  "R-8",
+  "R-9",
+  "R-10",
+  "R-12",
+  "R-13",
+  "R-11 は欠番",
+  "観測の後の改訂",
+  "s6r1",
+  "s7r1",
+  "s7r2",
+  "b9559a22",
+  "08b168c9",
+  "5bbd6ebb",
+  "f628efb2",
+  "問 2",
+  "FR-8",
+  "代替は無い",
+  "DR-CQD-8",
+  "実質無条件",
+  "コードの読み",
+  "K6/7-N9′",
+  "ユーザーの選択を経ていない",
+  "7a（",
+  "7b（",
+  "7c（",
+  "7d（",
+  "決めた点」1",
+  "完全な盲検ではなかった",
+  "判定に使わない",
+  "PR-3 単独には帰せない",
+  "悪化なしとして進める",
+  "235e0c67",
+  "615fea68",
+  "72518d39",
+  "W と begin→query",
+  "drift_at_query 1",
+  "reason cancelled",
+  "品質判定 v3",
+  "160f5fa5",
+  "b6166ed2",
+  "pin の外",
+  "db7c1234",
+  "utf16-range",
+  "explicit-pin-association",
+  "raw-excerpt-unchanged",
+  "added-scene-body-anchor",
+  "d1b21a16",
+  "22e2fc29",
+  "読めない行",
+  "(ii-b)",
+  "await_request",
+  "a4e26ea7",
+  "dp-h-unknown-scope",
+  "e2d22b89",
+  "with_conn_mut",
+  "evidence-fields.mjs",
+  "44 file",
+  "11 file",
+  "7a03eaf9",
+  "7361041f",
+  "11 file の外",
+  "k62 の regime",
+  "11d5e430",
+  "path 単位",
+  "v3:98",
+  "drift の枝は Graph を返さない",
+  "requalify は読んでいない",
+  "edge 単位",
+  "relationEndpoints",
+  "edge-revision-unresolved",
+  "1dd6fb35",
+  "337ff239",
+  "maintenance-quiesce",
+  "MAINTENANCE_QUIESCE_REOPENS",
+  "dependency-verify",
+  "別の lane の課題",
+  "queryGeneration",
+  "irOutcome",
+  "fetches[1]",
+  "K67_S3_REVIEW",
+  "4aa34626",
+  "S4:k67-detection-record",
+  "head.k67",
+  "K67_FREEZE",
+  "新しい S4 の結果だけ",
+  "S6 の許可リストは新しい S4b だけ",
+  // S4 の段取り ②③④: the merges and the product changes they brought.
+  "f4fe9f25",
+  "d73e2986",
+  "92ca2e24",
+  "#912〜#918",
+  // 9 回目の S4 の ⑥（S3 の 5 回目の確認の推奨 1〜3・6）: the count is 92 files
+  // (製品 82 and 品質ゲートの資産 10), the pins' 73 paths are 73 + 5 + 6 = 84 paths with
+  // the closure exclusions and the bound files (85 after ⑥), the three files both
+  // sides changed, and the S3 2nd〜5th checks' records (the 3rd not fully blind).
+  "92 file",
+  "品質ゲートの資産 10",
+  "85 path",
+  "3-way",
+  "74e4d8df",
+  "完全な盲検でない",
+  // The R5 closure's 14 files and the user's answer (contracts 448a5956), and the
+  // second merge of master (cea3988b, #919・#920).
+  "14 file",
+  "448a5956",
+  "cea3988b",
+  "b391981b",
+]);
+/** S2 追補 #18: what k67Readings.rule binds. */
+export const K67_RULE_WORDS = Object.freeze([
+  "k64-procedure.v2.json",
+  "K67_FREEZE",
+  "head.k67",
+  "K64_VALUES",
+]);
+
+/**
+ * S2 追補 #18（DR-CP4-P-11）: K6/7's readings — the rule binding the v2
+ * procedure file's values and K67_FREEZE, and the limits (a)〜(n).
+ */
+function k67ReadingErrors(errors, readings) {
+  if (!isObject(readings)) {
+    errors.push("k67Readings is required (S2 追補 #18、DR-CP4-P-11)");
+    return;
+  }
+  const unnamed = K67_RULE_WORDS.filter(
+    (word) => !String(readings.rule ?? "").includes(word),
+  );
+  if (!nonBlank(readings.status) || unnamed.length > 0)
+    errors.push(
+      `k67Readings.rule must bind ${K67_RULE_WORDS.join(", ")} (S2 追補 #18)`,
+    );
+  const missing = K67_LIMIT_WORDS.filter(
+    (word) => !String(readings.limits ?? "").includes(word),
+  );
+  if (missing.length > 0)
+    errors.push(
+      `k67Readings.limits must disclose ${missing.join(", ")} (S2 追補 #18、DR-CP4-P-11)`,
+    );
+}
+
+/**
+ * S2 追補 #15 (S3 minor): every name G01-E2E's notCountedAs carries — the two
+ * the first check left out (g-case-diagnostic-negative, sp-p4-seed-pin-parity)
+ * included.
+ */
+export const G01_E2E_NOT_COUNTED_AS = Object.freeze([
+  "g-case-gold",
+  "g-case-parity",
+  "g-case-diagnostic-negative",
+  "sp-p4-seed-pin-parity",
+  "trace",
+  "cp4-pass",
+  "cp4-hold",
+]);
+
+/**
+ * S2 追補 #14（DR-PUBG-16-2）: the G-01 end-to-end diagnostic row — a
+ * diagnostic run that counts for no judgement, on the frozen G-01 fixture
+ * only, in a separate session, with reachedEndToEnd as its only criterion.
+ */
+function g01E2eDiagnosticErrors(errors, prep, ctx) {
+  const row = (prep.diagnosticRuns ?? []).find((run) => run?.id === "G01-E2E");
+  if (!row) return;
+  if (
+    row.purpose !== "g01-e2e-diagnostic" ||
+    row.runKind !== "g01-e2e-diagnostic" ||
+    row.countsInCaseJudgement !== false ||
+    row.session !== "separate-diagnostic" ||
+    row.variant !== "G-01/v1" ||
+    row.outsideGoldParity !== true ||
+    !same(row.fixture, {
+      path: "evals/nir1-g01/fixture.v1.json",
+      sha256: ctx.g01?.sha256,
+    }) ||
+    !String(row.passCriterion ?? "").startsWith("reachedEndToEnd") ||
+    !Array.isArray(row.notCountedAs) ||
+    !G01_E2E_NOT_COUNTED_AS.every((name) => row.notCountedAs.includes(name)) ||
+    !String(row.source ?? "").includes("pubg16-e2e-run.mjs") ||
+    !String(row.source ?? "").includes("admitG01E2eDiagnostic")
+  )
+    errors.push(
+      "diagnosticRuns G01-E2E must be the g01-e2e-diagnostic run (countsInCaseJudgement false, separate-diagnostic session, the frozen G-01 fixture's path and sha256, reachedEndToEnd as the only criterion, outside Gold and parity; S2 追補 #14)",
     );
 }
 
@@ -3958,7 +5059,7 @@ export function observationPrepErrors(prep, ctx) {
   const frozen = prep.status === PREP_FROZEN;
   if (prep.graphRuntimeObservedBeforeAuthoring !== false)
     errors.push("graphRuntimeObservedBeforeAuthoring must be false");
-  const { k24, k62, k64 } = prep.contracts ?? {};
+  const { k24, k62, k64, k65, k66, k67 } = prep.contracts ?? {};
   if (k24?.sha256 !== CONTRACTS.k24.sha256 || k24?.path !== CONTRACTS.k24.path)
     errors.push("contracts.k24 must be the K2/4 bytes");
   if (
@@ -3972,6 +5073,60 @@ export function observationPrepErrors(prep, ctx) {
     k64?.confirmedCommit !== CONTRACTS.k64.confirmedCommit
   )
     errors.push("contracts.k64 must be the K6/4 bytes");
+  if (
+    k65?.sha256 !== CONTRACTS.k65.sha256 ||
+    k65?.draftRef !== CONTRACTS.k65.draftRef ||
+    k65?.contractId !== CONTRACTS.k65.contractId ||
+    k65?.confirmedCommit !== CONTRACTS.k65.confirmedCommit ||
+    k65?.freezeCommit !== CONTRACTS.k65.freezeCommit
+  )
+    errors.push(
+      "contracts.k65 must be the K6/5 bytes, confirmed commit and freeze commit",
+    );
+  // S2 追補 #16: the /6 row stands on the /4 and /5 bytes (both stay), and
+  // adds K6/6's bytes, the commit that last changed them and the freeze.
+  if (
+    k66?.sha256 !== CONTRACTS.k66.sha256 ||
+    k66?.draftRef !== CONTRACTS.k66.draftRef ||
+    k66?.contractId !== CONTRACTS.k66.contractId ||
+    k66?.path !== CONTRACTS.k66.path ||
+    k66?.confirmedCommit !== CONTRACTS.k66.confirmedCommit ||
+    k66?.freezeCommit !== CONTRACTS.k66.freezeCommit
+  )
+    errors.push(
+      "contracts.k66 must be the K6/6 bytes, confirmed commit and freeze commit (S2 追補 #16)",
+    );
+  // S2 追補 #16 (K6/5 版の P3-3 と同じ形): a frozen record's contracts.k66 is
+  // the pinned harness's K66_FREEZE, field by field. Unreadable pinned bytes
+  // (the pin predates K66_FREEZE) close the check; S4b re-pins.
+  if (frozen)
+    for (const field of K66_FREEZE_SOURCE.fields)
+      if (k66?.[field] !== ctx.harnessK66Freeze?.[field])
+        errors.push(
+          `contracts.k66.${field} must be the pinned harness's K66_FREEZE.${field} (${String(ctx.harnessK66Freeze?.[field] ?? "unreadable")}, ${K66_FREEZE_SOURCE.path} at its pin)`,
+        );
+  // S2 追補 #18: the /7 row stands on the /4, /5 and /6 bytes (all stay) and
+  // adds K6/7's bytes, the commit that last changed them and the freeze.
+  if (
+    k67?.sha256 !== CONTRACTS.k67.sha256 ||
+    k67?.draftRef !== CONTRACTS.k67.draftRef ||
+    k67?.contractId !== CONTRACTS.k67.contractId ||
+    k67?.path !== CONTRACTS.k67.path ||
+    k67?.confirmedCommit !== CONTRACTS.k67.confirmedCommit ||
+    k67?.freezeCommit !== CONTRACTS.k67.freezeCommit
+  )
+    errors.push(
+      "contracts.k67 must be the K6/7 bytes, confirmed commit and freeze commit (S2 追補 #18)",
+    );
+  // S2 追補 #18 (K66_FREEZE と同じ形): a frozen record's contracts.k67 is the
+  // pinned harness's K67_FREEZE, field by field. Unreadable pinned bytes (the
+  // pin predates K67_FREEZE) close the check; S4b re-pins.
+  if (frozen)
+    for (const field of K67_FREEZE_SOURCE.fields)
+      if (k67?.[field] !== ctx.harnessK67Freeze?.[field])
+        errors.push(
+          `contracts.k67.${field} must be the pinned harness's K67_FREEZE.${field} (${String(ctx.harnessK67Freeze?.[field] ?? "unreadable")}, ${K67_FREEZE_SOURCE.path} at its pin)`,
+        );
   const sp1 = prep.contracts?.sp1;
   if (
     sp1?.draftRef !== SP1.draftRef ||
@@ -3996,6 +5151,16 @@ export function observationPrepErrors(prep, ctx) {
     errors.push(
       `contracts.k64.freezeCommit must be the pinned harness's K64_FREEZE.freezeCommit (${String(ctx.harnessK64Freeze?.commit ?? "unreadable")}, ${K64_FREEZE_SOURCE.path} at its pin)`,
     );
+  // K6/5 版の P3-3 (the same form as K64_FREEZE's): a frozen record's
+  // contracts.k65 is the pinned harness's K65_FREEZE (constants.mjs read from
+  // its pin's bytes), field by field, never only CONTRACTS.k65. Unreadable
+  // pinned bytes (the pin predates K65_FREEZE) close the check; S4 re-pins.
+  if (frozen)
+    for (const field of K65_FREEZE_SOURCE.fields)
+      if (k65?.[field] !== ctx.harnessK65Freeze?.[field])
+        errors.push(
+          `contracts.k65.${field} must be the pinned harness's K65_FREEZE.${field} (${String(ctx.harnessK65Freeze?.[field] ?? "unreadable")}, ${K65_FREEZE_SOURCE.path} at its pin)`,
+        );
   if (
     prep.references?.g01Fixture?.sha256 !== ctx.g01.sha256 ||
     prep.references?.g01Fixture?.sha256 !== ctx.g01.frozenSha256
@@ -4068,6 +5233,10 @@ export function observationPrepErrors(prep, ctx) {
   setupReadingErrors(errors, prep.setupReadings, ctx);
   traceRunnerReadingErrors(errors, prep.traceRunnerReadings);
   g04RevisionReadingErrors(errors, prep.g04RevisionReadings);
+  k65ReadingErrors(errors, prep.k65Readings);
+  k66ReadingErrors(errors, prep.k66Readings);
+  k67ReadingErrors(errors, prep.k67Readings);
+  g01E2eDiagnosticErrors(errors, prep, ctx);
   reviewerQuestionErrors(errors, prep.reviewerQuestions, frozen);
 
   // D10: modes and parity.
@@ -4296,6 +5465,60 @@ export function observationPrepErrors(prep, ctx) {
     errors.push(
       "r5Gate.r5CheckRecord must locate the R5 check run's record (filled when frozen) with its rule",
     );
+  // S2 追補 #15 (S3's M2): the K6/5 detection-power record is bound like the
+  // R5 record (a placeholder in a draft, a located record when frozen).
+  const k65DetectionRecord = prep.r5Gate?.k65DetectionRecord;
+  if (
+    typeof k65DetectionRecord !== "string" ||
+    k65DetectionRecord.trim() === "" ||
+    (k65DetectionRecord.startsWith("S4:") &&
+      (k65DetectionRecord !== "S4:k65-detection-record" || frozen)) ||
+    !nonBlank(prep.r5Gate?.k65DetectionRecordRule)
+  )
+    errors.push(
+      "r5Gate.k65DetectionRecord must locate the K6/4・K6/5 detection-power record (S4:k65-detection-record in a draft, filled when frozen) with its rule (S2 追補 #15)",
+    );
+  // S2 追補 #17 (S3's B1-3): the K6/6 detection-power record is bound the same
+  // way (S4:k66-detection-record in a draft, a located record when frozen).
+  const k66DetectionRecord = prep.r5Gate?.k66DetectionRecord;
+  if (
+    typeof k66DetectionRecord !== "string" ||
+    k66DetectionRecord.trim() === "" ||
+    (k66DetectionRecord.startsWith("S4:") &&
+      (k66DetectionRecord !== "S4:k66-detection-record" || frozen)) ||
+    !nonBlank(prep.r5Gate?.k66DetectionRecordRule)
+  )
+    errors.push(
+      "r5Gate.k66DetectionRecord must locate the K6/6 detection-power record (S4:k66-detection-record in a draft, filled when frozen) with its rule (S2 追補 #17)",
+    );
+  // S2 追補 #18: the K6/7 detection-power record is bound the same way
+  // (S4:k67-detection-record in a draft, a located record when frozen).
+  const k67DetectionRecord = prep.r5Gate?.k67DetectionRecord;
+  if (
+    typeof k67DetectionRecord !== "string" ||
+    k67DetectionRecord.trim() === "" ||
+    (k67DetectionRecord.startsWith("S4:") &&
+      (k67DetectionRecord !== "S4:k67-detection-record" || frozen)) ||
+    !nonBlank(prep.r5Gate?.k67DetectionRecordRule)
+  )
+    errors.push(
+      "r5Gate.k67DetectionRecord must locate the K6/7 detection-power record (S4:k67-detection-record in a draft, filled when frozen) with its rule (S2 追補 #18)",
+    );
+  if (frozen)
+    for (const [label, text] of [
+      ["r5Gate.r5CheckRecord", prep.r5Gate?.r5CheckRecord],
+      [
+        "r5Gate.syntheticDetection.record",
+        prep.r5Gate?.syntheticDetection?.record,
+      ],
+      ["r5Gate.k65DetectionRecord", k65DetectionRecord],
+      ["r5Gate.k66DetectionRecord", k66DetectionRecord],
+      ["r5Gate.k67DetectionRecord", k67DetectionRecord],
+    ])
+      if (parseRecordReference(text) === null)
+        errors.push(
+          `${label} must start with <path>（commit <40 hex>、file の SHA-256 <64 hex>） so the formal gate can hold the commit's bytes and ancestry (S2 追補 #15)`,
+        );
 
   // Step order (SP/1 設計: the seed pin step first, the declaration later).
   if (!same(prep.stepOrder?.graphCases, STEP_ORDER.graphCases))
@@ -4363,9 +5586,169 @@ export function observationPrepErrors(prep, ctx) {
       procedure.valueReasons[key].trim() === ""
     )
       errors.push(`k64Procedure.valueReasons.${key} is required`);
+  // S2 追補 #14: D is K6/5's fixed value (DR-IRW-1・2), not derived from P's
+  // formula or from B; B and the p95 limit are not derived from D.
+  for (const [key, words] of [
+    ["dMs", ["K6/5", "DR-IRW-1・2", "式から導かない"]],
+    ["bMs", ["D から逆算しない"]],
+    ["hybridP95LimitMs", ["D から導かず"]],
+  ])
+    if (
+      words.some(
+        (word) => !String(procedure.valueReasons?.[key]).includes(word),
+      )
+    )
+      errors.push(
+        `k64Procedure.valueReasons.${key} must state ${words.join(", ")} (S2 追補 #14)`,
+      );
+  const confirmation = k65?.confirmation;
+  if (
+    !isObject(confirmation) ||
+    confirmation.contract !== "K6/5" ||
+    !String(confirmation.record ?? "").includes(
+      "user-confirmation-2026-11-07-k65-graph-eval-procedure.md",
+    ) ||
+    !String(confirmation.record ?? "").includes(CONTRACTS.k65.freezeCommit) ||
+    !HEX64.test(
+      /SHA-256 ([0-9a-f]{64})/u.exec(String(confirmation.record ?? ""))?.[1] ??
+        "",
+    ) ||
+    !String(confirmation.intoReview ?? "").includes("review.userConfirmations")
+  )
+    errors.push(
+      "contracts.k65.confirmation must name the user's K6/5 confirmation record (its file, the freeze commit and SHA-256) and the S4b step that carries it into review.userConfirmations (S2 追補 #14)",
+    );
+  // S2 追補 #15 (S3's B1, M1): the K6/5 record's SHA-256 is the committed
+  // bytes' value, and the two later confirmations are bound by file, commit
+  // and SHA-256.
+  if (
+    /SHA-256 ([0-9a-f]{64})/u.exec(String(confirmation?.record ?? ""))?.[1] !==
+    K65_CONFIRMATION_RECORDS.graphEvalProcedure.sha256
+  )
+    errors.push(
+      `contracts.k65.confirmation.record must carry the K6/5 confirmation record's SHA-256 ${K65_CONFIRMATION_RECORDS.graphEvalProcedure.sha256} (S2 追補 #15)`,
+    );
+  if (
+    !same(
+      (confirmation?.additional ?? []).map(({ record, commit, sha256 }) => ({
+        record,
+        commit,
+        sha256,
+      })),
+      K65_CONFIRMATION_RECORDS.additional,
+    ) ||
+    (confirmation?.additional ?? []).some(
+      (row) => !nonBlank(row?.topic) || !nonBlank(row?.confirmedAt),
+    ) ||
+    !nonBlank(confirmation?.additionalNote)
+  )
+    errors.push(
+      "contracts.k65.confirmation.additional must be the C7／G-01／R5 confirmation (0600ec04) and the R5 reuse confirmation (6b47c177), each with its file, commit, SHA-256, topic and date (S2 追補 #15)",
+    );
+  // S2 追補 #16 (K6/6): the user's K6/6 confirmation and the freeze record are
+  // bound by file, commit and SHA-256, and S4b carries the row into review.
+  const k66Confirmation = k66?.confirmation;
+  if (
+    !isObject(k66Confirmation) ||
+    k66Confirmation.contract !== "K6/6" ||
+    !nonBlank(k66Confirmation.confirmedAt) ||
+    !String(k66Confirmation.record ?? "").includes(
+      K66_CONFIRMATION_RECORDS.graphEvalProcedure.path,
+    ) ||
+    !String(k66Confirmation.record ?? "").includes(
+      K66_CONFIRMATION_RECORDS.graphEvalProcedure.commit,
+    ) ||
+    !String(k66Confirmation.record ?? "").includes(
+      `SHA-256 ${K66_CONFIRMATION_RECORDS.graphEvalProcedure.sha256}`,
+    ) ||
+    !String(k66Confirmation.freezeRecord ?? "").includes(
+      K66_CONFIRMATION_RECORDS.freezeRecord.path,
+    ) ||
+    !String(k66Confirmation.freezeRecord ?? "").includes(
+      K66_CONFIRMATION_RECORDS.freezeRecord.commit,
+    ) ||
+    !String(k66Confirmation.freezeRecord ?? "").includes(
+      CONTRACTS.k66.freezeCommit,
+    ) ||
+    !String(k66Confirmation.intoReview ?? "").includes(
+      "review.userConfirmations",
+    )
+  )
+    errors.push(
+      "contracts.k66.confirmation must name the user's K6/6 confirmation record (its file, commit and SHA-256, and the date), the freeze record (its file, commit and the freeze commit) and the S4b step that carries it into review.userConfirmations (S2 追補 #16)",
+    );
+  // S2 追補 #17 (S3's B1-1): the R5 reuse confirmation (82119012), asked after
+  // S2 追補 #16, is bound by file, commit and SHA-256 like K6/5's additional.
+  if (
+    !same(
+      (k66Confirmation?.additional ?? []).map(({ record, commit, sha256 }) => ({
+        record,
+        commit,
+        sha256,
+      })),
+      K66_CONFIRMATION_RECORDS.additional,
+    ) ||
+    (k66Confirmation?.additional ?? []).some(
+      (row) => !nonBlank(row?.topic) || !nonBlank(row?.confirmedAt),
+    ) ||
+    !nonBlank(k66Confirmation?.additionalNote)
+  )
+    errors.push(
+      "contracts.k66.confirmation.additional must be the R5 reuse confirmation (82119012), with its file, commit, SHA-256, topic and date (S2 追補 #17)",
+    );
+  // S2 追補 #18 (K6/7): the user's K6/7 confirmation and the freeze record
+  // are bound by file, commit and SHA-256, the five answers given after it are
+  // bound like K6/6's additional, and S4b carries the row into review.
+  const k67Confirmation = k67?.confirmation;
+  if (
+    !isObject(k67Confirmation) ||
+    k67Confirmation.contract !== "K6/7" ||
+    !nonBlank(k67Confirmation.confirmedAt) ||
+    !String(k67Confirmation.record ?? "").includes(
+      K67_CONFIRMATION_RECORDS.graphEvalProcedure.path,
+    ) ||
+    !String(k67Confirmation.record ?? "").includes(
+      K67_CONFIRMATION_RECORDS.graphEvalProcedure.commit,
+    ) ||
+    !String(k67Confirmation.record ?? "").includes(
+      `SHA-256 ${K67_CONFIRMATION_RECORDS.graphEvalProcedure.sha256}`,
+    ) ||
+    !String(k67Confirmation.freezeRecord ?? "").includes(
+      K67_CONFIRMATION_RECORDS.freezeRecord.path,
+    ) ||
+    !String(k67Confirmation.freezeRecord ?? "").includes(
+      K67_CONFIRMATION_RECORDS.freezeRecord.commit,
+    ) ||
+    !String(k67Confirmation.freezeRecord ?? "").includes(
+      CONTRACTS.k67.freezeCommit,
+    ) ||
+    !String(k67Confirmation.intoReview ?? "").includes(
+      "review.userConfirmations",
+    )
+  )
+    errors.push(
+      "contracts.k67.confirmation must name the user's K6/7 confirmation record (its file, commit and SHA-256, and the date), the freeze record (its file, commit and the freeze commit) and the S4b step that carries it into review.userConfirmations (S2 追補 #18)",
+    );
+  if (
+    !same(
+      (k67Confirmation?.additional ?? []).map(({ record, commit, sha256 }) => ({
+        record,
+        commit,
+        sha256,
+      })),
+      K67_CONFIRMATION_RECORDS.additional,
+    ) ||
+    (k67Confirmation?.additional ?? []).some(
+      (row) => !nonBlank(row?.topic) || !nonBlank(row?.confirmedAt),
+    ) ||
+    !nonBlank(k67Confirmation?.additionalNote)
+  )
+    errors.push(
+      "contracts.k67.confirmation.additional must be the eight answers after K6/7 (item C, Q5〜Q7, PR-3's dev gate, the re-freeze and R5 reuse, the R5 closure's 11 files and the gate's drift_at_query, setup's quiesce and PUB-G's (A) items, the detection-power gaps' closing by added tests, the R5 closure's 14 files), each with its file, commit, SHA-256, topic and date (S2 追補 #18、9 回目の S4 の ⑥)",
+    );
   const formal = procedure.formal ?? {};
-  if (formal.version !== "v1" || formal.path !== PROCEDURE_V1)
-    errors.push("k64Procedure.formal must be the v1 file");
+  if (formal.version !== "v2" || formal.path !== PROCEDURE_V2)
+    errors.push("k64Procedure.formal must be the v2 file");
   referenceErrors(
     errors,
     "k64Procedure.formal.commit",
@@ -4382,9 +5765,9 @@ export function observationPrepErrors(prep, ctx) {
   );
   if (frozen) {
     if (ctx.fileSha256[formal.path] === undefined)
-      errors.push("k64Procedure.formal: the v1 file is not in the repository");
+      errors.push("k64Procedure.formal: the v2 file is not in the repository");
     else if (formal.sha256 !== ctx.fileSha256[formal.path])
-      errors.push("k64Procedure.formal.sha256 differs from the v1 file");
+      errors.push("k64Procedure.formal.sha256 differs from the v2 file");
     const review = formal.review;
     if (
       !isObject(review) ||
@@ -4392,27 +5775,26 @@ export function observationPrepErrors(prep, ctx) {
       typeof review.record !== "string" ||
       !ISO_DATE.test(review.reviewedAt ?? "")
     )
-      errors.push("k64Procedure.formal.review must be the v1 file's review");
-    const v1 = ctx.procedureFormal;
+      errors.push("k64Procedure.formal.review must be the v2 file's review");
+    const v2 = ctx.procedureFormal;
     const draft = ctx.procedureDraft ?? {};
     if (
-      !isObject(v1) ||
-      v1.version !== "v1" ||
-      v1.draft !== false ||
-      v1.schema !== draft.schema ||
-      !same(v1.contract, draft.contract) ||
-      !same(v1.values, draft.values) ||
-      !same(v1.conditions, draft.conditions)
+      !isObject(v2) ||
+      v2.version !== "v2" ||
+      v2.draft !== false ||
+      v2.schema !== draft.schema ||
+      !same(v2.contract, draft.contract) ||
+      !same(v2.values, draft.values) ||
+      !same(v2.conditions, draft.conditions)
     )
       errors.push(
-        "k64Procedure.formal: the v1 file must be the reviewed draft-2 (schema, contract, values, conditions) as version v1, draft false (S3-P2-3)",
+        "k64Procedure.formal: the v2 file must be the reviewed draft-3 (schema, contract, values, conditions) as version v2, draft false (S3-P2-3)",
       );
-    else if (!same(v1.review, review))
-      errors.push("k64Procedure.formal.review must equal the v1 file's review");
-    if (review?.record !== prep.review?.record)
-      errors.push(
-        "k64Procedure.formal.review must cite the same independent review record as this record",
-      );
+    else if (!same(v2.review, review))
+      errors.push("k64Procedure.formal.review must equal the v2 file's review");
+    // S2 追補 #17 (S3's B2-1): K6/6 keeps the procedure file v2 ("変えない"),
+    // so its review stays the 6th S3 record's. S2's review.record is the 9th S3
+    // record (K6/6) and need not equal it; the two are no longer held equal.
   } else if (formal.review !== null)
     errors.push("k64Procedure.formal.review must be null until S3 reviews");
 
@@ -4572,6 +5954,123 @@ export function observationPrepErrors(prep, ctx) {
       !HEX64.test(review.recordSha256 ?? "")
     )
       errors.push("review must name the independent review record when frozen");
+    // S2 追補 #15 (S3's B1): the K6/5 row and the two later confirmations
+    // are carried into review.userConfirmations, and the scope names them.
+    const rows = Array.isArray(review?.userConfirmations)
+      ? review.userConfirmations
+      : [];
+    const k65Row = rows.find((row) => row?.contract === "K6/5");
+    if (
+      !k65Row ||
+      k65Row.draftRef !== CONTRACTS.k65.draftRef ||
+      k65Row.contractId !== CONTRACTS.k65.contractId ||
+      k65Row.sha256 !== CONTRACTS.k65.sha256 ||
+      !String(k65Row.source ?? "").includes(
+        K65_CONFIRMATION_RECORDS.graphEvalProcedure.path,
+      ) ||
+      !nonBlank(k65Row.confirmedAt)
+    )
+      errors.push(
+        "review.userConfirmations must carry the K6/5 row (draftRef, contractId, the K6/5 SHA-256, date, and the confirmation record as source) when frozen (S2 追補 #15)",
+      );
+    for (const row of K65_CONFIRMATION_RECORDS.additional)
+      if (
+        !rows.some((entry) =>
+          String(entry?.source ?? "").includes(row.record),
+        ) ||
+        !String(review?.userConfirmationsScope ?? "").includes(
+          row.commit.slice(0, 8),
+        )
+      )
+        errors.push(
+          `review.userConfirmations must carry the confirmation ${row.commit.slice(0, 8)} (${row.record}) as a row, and userConfirmationsScope must name it (S2 追補 #15)`,
+        );
+    for (const word of ["K6/5", "R-1〜R-5"])
+      if (!String(review?.userConfirmationsScope ?? "").includes(word))
+        errors.push(
+          `review.userConfirmationsScope must state the K6/5 confirmation's scope (${word}) when frozen (S2 追補 #15)`,
+        );
+    // S2 追補 #16: the K6/6 row, and its scope (the loosenings R-6 and R-7,
+    // what the confirmation does not cover).
+    const k66Row = rows.find((row) => row?.contract === "K6/6");
+    if (
+      !k66Row ||
+      k66Row.draftRef !== CONTRACTS.k66.draftRef ||
+      k66Row.contractId !== CONTRACTS.k66.contractId ||
+      k66Row.sha256 !== CONTRACTS.k66.sha256 ||
+      !String(k66Row.source ?? "").includes(
+        K66_CONFIRMATION_RECORDS.graphEvalProcedure.path,
+      ) ||
+      !nonBlank(k66Row.confirmedAt)
+    )
+      errors.push(
+        "review.userConfirmations must carry the K6/6 row (draftRef, contractId, the K6/6 SHA-256, date, and the confirmation record as source) when frozen (S2 追補 #16)",
+      );
+    for (const word of ["K6/6", "R-6", "R-7"])
+      if (!String(review?.userConfirmationsScope ?? "").includes(word))
+        errors.push(
+          `review.userConfirmationsScope must state the K6/6 confirmation's scope (${word}) when frozen (S2 追補 #16)`,
+        );
+    // S2 追補 #17 (S3's B1-1): the R5 reuse confirmation (82119012) is a row
+    // and the scope names it.
+    for (const row of K66_CONFIRMATION_RECORDS.additional)
+      if (
+        !rows.some((entry) =>
+          String(entry?.source ?? "").includes(row.record),
+        ) ||
+        !String(review?.userConfirmationsScope ?? "").includes(
+          row.commit.slice(0, 8),
+        )
+      )
+        errors.push(
+          `review.userConfirmations must carry the confirmation ${row.commit.slice(0, 8)} (${row.record}) as a row, and userConfirmationsScope must name it (S2 追補 #17)`,
+        );
+    // S2 追補 #18: the K6/7 row, its scope (the five loosenings R-8, R-9,
+    // R-10, R-12, R-13 and the deleted FR-8 check) and the four later answers.
+    const k67Row = rows.find((row) => row?.contract === "K6/7");
+    if (
+      !k67Row ||
+      k67Row.draftRef !== CONTRACTS.k67.draftRef ||
+      k67Row.contractId !== CONTRACTS.k67.contractId ||
+      k67Row.sha256 !== CONTRACTS.k67.sha256 ||
+      !String(k67Row.source ?? "").includes(
+        K67_CONFIRMATION_RECORDS.graphEvalProcedure.path,
+      ) ||
+      !nonBlank(k67Row.confirmedAt)
+    )
+      errors.push(
+        "review.userConfirmations must carry the K6/7 row (draftRef, contractId, the K6/7 SHA-256, date, and the confirmation record as source) when frozen (S2 追補 #18)",
+      );
+    for (const word of ["K6/7", "R-8", "R-9", "R-10", "R-12", "R-13", "FR-8"])
+      if (!String(review?.userConfirmationsScope ?? "").includes(word))
+        errors.push(
+          `review.userConfirmationsScope must state the K6/7 confirmation's scope (${word}) when frozen (S2 追補 #18)`,
+        );
+    for (const row of K67_CONFIRMATION_RECORDS.additional)
+      if (
+        !rows.some((entry) =>
+          String(entry?.source ?? "").includes(row.record),
+        ) ||
+        !String(review?.userConfirmationsScope ?? "").includes(
+          row.commit.slice(0, 8),
+        )
+      )
+        errors.push(
+          `review.userConfirmations must carry the confirmation ${row.commit.slice(0, 8)} (${row.record}) as a row, and userConfirmationsScope must name it (S2 追補 #18)`,
+        );
+    // S2 追補 #19 (S3 10th's B2-1): a frozen S2 stands under K6/7, so its
+    // review is the 10th S3 record (K66_S3_REVIEW stays K6/6's history: a
+    // k66FormalRows row, no longer what review.record must cite).
+    if (!String(review?.record ?? "").includes(K67_S3_REVIEW.path))
+      errors.push(
+        `review.record must cite the S3 (10th, K6/7) review record ${K67_S3_REVIEW.path} (S2 追補 #19)`,
+      );
+    // 9 回目の S4 の ⑥: and the 2nd〜5th checks' records (K67_S3_REVIEW.rechecks).
+    for (const row of K67_S3_REVIEW.rechecks)
+      if (!String(review?.record ?? "").includes(row.path))
+        errors.push(
+          `review.record must cite the S3 (10th, K6/7) check ${row.round}'s record ${row.path} (9 回目の S4 の ⑥、S3 の 5 回目の確認の推奨 6)`,
+        );
   } else if (prep.review !== null)
     errors.push("review must be null until S3 reviews");
   return errors;
@@ -4786,6 +6285,188 @@ export function parseK64FreezeCommit(text) {
   return rows.length === 1 ? rows[0][1] : undefined;
 }
 
+/**
+ * K6/5 版の P3-3: the K6/5 freeze S2's contracts.k65 must equal, read from the
+ * pinned bytes of the harness's constants.mjs (never imported or run).
+ */
+export const K65_FREEZE_SOURCE = Object.freeze({
+  path: `${HARNESS_DIR}constants.mjs`,
+  name: "K65_FREEZE",
+  fields: Object.freeze(["sha256", "confirmedCommit", "freezeCommit"]),
+});
+
+/**
+ * K6/5 版の P3-3: K65_FREEZE's sha256 (64-hex), confirmedCommit and
+ * freezeCommit (40-hex) in the harness's constants.mjs text, each exactly
+ * once inside the object literal; undefined when the literal or a field is
+ * absent or repeated.
+ */
+export function parseK65Freeze(text) {
+  const block =
+    /^export const K65_FREEZE = Object\.freeze\(\{\n([\s\S]*?)\n\}\);$/mu.exec(
+      String(text),
+    );
+  if (!block) return undefined;
+  const out = {};
+  for (const [field, digits] of [
+    ["sha256", 64],
+    ["confirmedCommit", 40],
+    ["freezeCommit", 40],
+  ]) {
+    const rows = [
+      ...block[1].matchAll(
+        new RegExp(`^ {2}${field}: "([0-9a-f]{${digits}})",$`, "gmu"),
+      ),
+    ];
+    if (rows.length !== 1) return undefined;
+    out[field] = rows[0][1];
+  }
+  return out;
+}
+
+/** K6/5 版の P3-3: K65_FREEZE from the pinned bytes; null on a miss. */
+async function readHarnessK65Freeze({ repoRoot, read }) {
+  const pinned = await readPinnedHarnessFile({
+    repoRoot,
+    read,
+    file: K65_FREEZE_SOURCE.path,
+  });
+  if (!pinned) return null;
+  const values = parseK65Freeze(pinned.bytes.toString("utf8"));
+  if (values === undefined) return null;
+  return {
+    ...values,
+    source: {
+      path: K65_FREEZE_SOURCE.path,
+      commit: pinned.commit,
+      from: pinned.from,
+      sha256: pinned.sha256,
+    },
+  };
+}
+
+/**
+ * S2 追補 #16: the K6/6 freeze S2's contracts.k66 must equal, read from the
+ * pinned bytes of the harness's constants.mjs (never imported or run), as
+ * K65_FREEZE is. The pin predates K66_FREEZE until S4b re-pins constants.mjs
+ * (the check closes as unreadable until then; a draft is not compared).
+ */
+export const K66_FREEZE_SOURCE = Object.freeze({
+  path: `${HARNESS_DIR}constants.mjs`,
+  name: "K66_FREEZE",
+  fields: Object.freeze(["sha256", "confirmedCommit", "freezeCommit"]),
+});
+
+/**
+ * S2 追補 #16: K66_FREEZE's sha256 (64-hex), confirmedCommit and freezeCommit
+ * (40-hex) in the harness's constants.mjs text, each exactly once inside the
+ * object literal; undefined when the literal or a field is absent or repeated.
+ */
+export function parseK66Freeze(text) {
+  const block =
+    /^export const K66_FREEZE = Object\.freeze\(\{\n([\s\S]*?)\n\}\);$/mu.exec(
+      String(text),
+    );
+  if (!block) return undefined;
+  const out = {};
+  for (const [field, digits] of [
+    ["sha256", 64],
+    ["confirmedCommit", 40],
+    ["freezeCommit", 40],
+  ]) {
+    const rows = [
+      ...block[1].matchAll(
+        new RegExp(`^ {2}${field}: "([0-9a-f]{${digits}})",$`, "gmu"),
+      ),
+    ];
+    if (rows.length !== 1) return undefined;
+    out[field] = rows[0][1];
+  }
+  return out;
+}
+
+/** S2 追補 #16: K66_FREEZE from the pinned bytes; null on a miss. */
+async function readHarnessK66Freeze({ repoRoot, read }) {
+  const pinned = await readPinnedHarnessFile({
+    repoRoot,
+    read,
+    file: K66_FREEZE_SOURCE.path,
+  });
+  if (!pinned) return null;
+  const values = parseK66Freeze(pinned.bytes.toString("utf8"));
+  if (values === undefined) return null;
+  return {
+    ...values,
+    source: {
+      path: K66_FREEZE_SOURCE.path,
+      commit: pinned.commit,
+      from: pinned.from,
+      sha256: pinned.sha256,
+    },
+  };
+}
+
+/**
+ * S2 追補 #18: the K6/7 freeze S2's contracts.k67 must equal, read from the
+ * pinned bytes of the harness's constants.mjs (never imported or run), as
+ * K66_FREEZE is. The pin predates K67_FREEZE until S4b re-pins constants.mjs
+ * (the check closes as unreadable until then; a draft is not compared).
+ */
+export const K67_FREEZE_SOURCE = Object.freeze({
+  path: `${HARNESS_DIR}constants.mjs`,
+  name: "K67_FREEZE",
+  fields: Object.freeze(["sha256", "confirmedCommit", "freezeCommit"]),
+});
+
+/**
+ * S2 追補 #18: K67_FREEZE's sha256 (64-hex), confirmedCommit and freezeCommit
+ * (40-hex) in the harness's constants.mjs text, each exactly once inside the
+ * object literal; undefined when the literal or a field is absent or repeated.
+ */
+export function parseK67Freeze(text) {
+  const block =
+    /^export const K67_FREEZE = Object\.freeze\(\{\n([\s\S]*?)\n\}\);$/mu.exec(
+      String(text),
+    );
+  if (!block) return undefined;
+  const out = {};
+  for (const [field, digits] of [
+    ["sha256", 64],
+    ["confirmedCommit", 40],
+    ["freezeCommit", 40],
+  ]) {
+    const rows = [
+      ...block[1].matchAll(
+        new RegExp(`^ {2}${field}: "([0-9a-f]{${digits}})",$`, "gmu"),
+      ),
+    ];
+    if (rows.length !== 1) return undefined;
+    out[field] = rows[0][1];
+  }
+  return out;
+}
+
+/** S2 追補 #18: K67_FREEZE from the pinned bytes; null on a miss. */
+async function readHarnessK67Freeze({ repoRoot, read }) {
+  const pinned = await readPinnedHarnessFile({
+    repoRoot,
+    read,
+    file: K67_FREEZE_SOURCE.path,
+  });
+  if (!pinned) return null;
+  const values = parseK67Freeze(pinned.bytes.toString("utf8"));
+  if (values === undefined) return null;
+  return {
+    ...values,
+    source: {
+      path: K67_FREEZE_SOURCE.path,
+      commit: pinned.commit,
+      from: pinned.from,
+      sha256: pinned.sha256,
+    },
+  };
+}
+
 /** S4 の最終関門の P3-3: K64_FREEZE.freezeCommit from the pinned bytes; null on a miss. */
 async function readHarnessK64Freeze({ repoRoot, read }) {
   const pinned = await readPinnedHarnessFile({
@@ -4865,6 +6546,17 @@ async function readHarnessReadyProbe({ repoRoot, read }) {
   };
 }
 
+/**
+ * The three DR-CP4-L-27 constants (MAINTENANCE_QUIESCE_REOPENS／_WAIT_MS,
+ * RETRY_DISPATCH_GRACE_MS) are in HARNESS_CONSTANTS and read from the pinned
+ * bytes like the others (9 回目の S4 の ⑥ で k67-setup-quiesce の pin が
+ * frozen-setup-driver.mjs と workspace-db.mjs を持った。⑥ の前の「pin の bytes が
+ * まだ持たない間は読込み全体の失敗にしない」緩めは消した)：読めなければ
+ * 読込み全体が null になり、S2 の値が pin の値と違えば validator が拒む。
+ */
+/** S2's value equals the pinned constant (an unreadable pinned one never agrees). */
+export const pinnedAgrees = (pinned, s2Value) =>
+  Number.isInteger(pinned) && s2Value === pinned;
 /**
  * S2 追補 #4: HARNESS_CONSTANTS from the pinned bytes; null on any miss.
  * S2 追補 #9: and HARNESS_MODULE_CONSTANTS under their `as` names.
@@ -5004,14 +6696,14 @@ export async function loadObservationPrepContext({ repoRoot }) {
   // Review P3-5: and v1, which v2 supersedes.
   const supersededSetupAddendumV1 = await superseded(SETUP_ADDENDUM_V1.path);
   const supersededSeedPinAddendum = await superseded(SEED_PIN_ADDENDUM_V1.path);
-  const formal = PROCEDURE_V1;
+  const formal = PROCEDURE_V2;
   let procedureFormal = null;
   try {
     const bytes = await read(formal);
     fileSha256[formal] = sha256(bytes);
     procedureFormal = JSON.parse(bytes);
   } catch {
-    // The v1 procedure file is S4's; absent in a draft.
+    // The v2 procedure file is S4's; absent in a draft.
   }
   // SP/1 bytes, once placed on master (S3v2-P3-4); null while absent.
   let sp1Sha256;
@@ -5026,9 +6718,15 @@ export async function loadObservationPrepContext({ repoRoot }) {
   const blocked = await readHarnessBlockedTable({ repoRoot, read });
   const constants = await readHarnessConstants({ repoRoot, read });
   const k64Freeze = await readHarnessK64Freeze({ repoRoot, read });
+  const k65Freeze = await readHarnessK65Freeze({ repoRoot, read });
+  const k66Freeze = await readHarnessK66Freeze({ repoRoot, read });
+  const k67Freeze = await readHarnessK67Freeze({ repoRoot, read });
   const readyProbe = await readHarnessReadyProbe({ repoRoot, read });
   return {
     harnessK64Freeze: k64Freeze,
+    harnessK65Freeze: k65Freeze,
+    harnessK66Freeze: k66Freeze,
+    harnessK67Freeze: k67Freeze,
     harnessReadyProbe: readyProbe,
     harnessBlockedTable: blocked?.table ?? null,
     harnessBlockedTableSource: blocked?.source ?? null,
@@ -5192,14 +6890,143 @@ export function supersededReferences(parsed) {
 }
 
 /**
+ * S2 追補 #15: the rows for K6/5 — the draft at its freeze commit, the
+ * confirmation records, and the records S4b binds (R5, SP-N, K6/4・K6/5
+ * detection power; a record whose location does not parse is left to the
+ * validator, which refuses it when frozen).
+ */
+export function k65FormalRows(prep) {
+  const rows = [
+    // The K6/5 draft's bytes at its freeze commit, so the freeze commit
+    // (07fc80ec) is an ancestor of the head (S3 minor, M1).
+    {
+      path: CONTRACTS.k65.path,
+      commit: CONTRACTS.k65.freezeCommit,
+      sha256: CONTRACTS.k65.sha256,
+    },
+    {
+      path: K65_CONFIRMATION_RECORDS.graphEvalProcedure.path,
+      commit: K65_CONFIRMATION_RECORDS.graphEvalProcedure.commit,
+      sha256: K65_CONFIRMATION_RECORDS.graphEvalProcedure.sha256,
+    },
+    ...K65_CONFIRMATION_RECORDS.additional.map((row) => ({
+      path: row.record,
+      commit: row.commit,
+      sha256: row.sha256,
+    })),
+  ];
+  for (const text of [
+    prep.r5Gate?.r5CheckRecord,
+    prep.r5Gate?.syntheticDetection?.record,
+    prep.r5Gate?.k65DetectionRecord,
+  ]) {
+    const reference = parseRecordReference(text);
+    if (reference !== null) rows.push(reference);
+  }
+  return rows;
+}
+
+/**
+ * S2 追補 #16: the rows for K6/6 — the draft at its freeze commit, the user's
+ * confirmation record, the freeze record, the quality verdict v2 and its
+ * fixing record, and the dev rehearsals' record, so that the contracts
+ * commits are strict ancestors of the head (S4's branch merges contracts).
+ * S2 追補 #17: plus the R5 reuse confirmation (82119012), the S3 (9th) review
+ * record, and the K6/6 detection-power record S4b locates (`prep`).
+ */
+export function k66FormalRows(prep) {
+  const located = [prep?.r5Gate?.k66DetectionRecord]
+    .map((text) => parseRecordReference(text))
+    .filter((reference) => reference !== null);
+  return [
+    {
+      path: CONTRACTS.k66.path,
+      commit: CONTRACTS.k66.freezeCommit,
+      sha256: CONTRACTS.k66.sha256,
+    },
+    K66_CONFIRMATION_RECORDS.graphEvalProcedure,
+    K66_CONFIRMATION_RECORDS.freezeRecord,
+    K66_QUALITY_VERDICT_V2.v2,
+    K66_QUALITY_VERDICT_V2.freezeRecord,
+    // S2 追補 #17 (S3's B1-1): the R5 reuse confirmation and the S3 (9th)
+    // review record, so their contracts commits are strict ancestors too.
+    ...K66_CONFIRMATION_RECORDS.additional.map((row) => ({
+      path: row.record,
+      commit: row.commit,
+      sha256: row.sha256,
+    })),
+    K66_S3_REVIEW,
+    ...Object.entries(K66_DEV_REHEARSALS.files).map(([name, sha]) => ({
+      path: `${K66_DEV_REHEARSALS.directory}${name}`,
+      commit: K66_DEV_REHEARSALS.commit,
+      sha256: sha,
+    })),
+    // S2 追補 #17 (S3's B1-3): the K6/6 detection-power record S4b locates.
+    ...located,
+  ].map(({ path: file, commit, sha256: digest }) => ({
+    path: file,
+    commit,
+    sha256: digest,
+  }));
+}
+
+/**
+ * S2 追補 #18: the rows for K6/7 — the draft at its freeze commit, the user's
+ * confirmation record, the freeze record, the quality verdict v3 and its
+ * fixing record, the five answers after K6/7, the S3 (10th) review record
+ * (S2 追補 #19) and the K6/7 detection-power record S4b locates (`prep`), so
+ * that the contracts commits are strict ancestors of the head (S4's branch
+ * merges contracts).
+ */
+export function k67FormalRows(prep) {
+  const located = [prep?.r5Gate?.k67DetectionRecord]
+    .map((text) => parseRecordReference(text))
+    .filter((reference) => reference !== null);
+  return [
+    {
+      path: CONTRACTS.k67.path,
+      commit: CONTRACTS.k67.freezeCommit,
+      sha256: CONTRACTS.k67.sha256,
+    },
+    K67_CONFIRMATION_RECORDS.graphEvalProcedure,
+    K67_CONFIRMATION_RECORDS.freezeRecord,
+    K67_QUALITY_VERDICT_V3.v3,
+    K67_QUALITY_VERDICT_V3.confirmationRecord,
+    ...K67_CONFIRMATION_RECORDS.additional.map((row) => ({
+      path: row.record,
+      commit: row.commit,
+      sha256: row.sha256,
+    })),
+    K67_S3_REVIEW,
+    // 9 回目の S4 の ⑥: the 2nd〜5th checks of the S3 review.
+    ...K67_S3_REVIEW.rechecks,
+    ...located,
+  ].map(({ path: file, commit, sha256: digest }) => ({
+    path: file,
+    commit,
+    sha256: digest,
+  }));
+}
+
+/**
  * The (path, commit, sha256) rows the formal gate checks against git: the
- * traces, S2's boundFiles, the superseded v1 addenda, the K6/4 procedure and
- * the SP/1 bytes.
+ * traces, S2's boundFiles, the superseded v1 addenda, the K6/4 procedure, the
+ * SP/1 bytes, K6/5's rows and K6/6's rows.
  */
 export function formalReferenceRows(prep, addenda) {
   return [
     ...prep.traces,
     ...prep.boundFiles,
+    // S2 追補 #15: the K6/5 freeze, the confirmation records and the
+    // records S4b binds (R5, SP-N, K6/4・K6/5 detection power).
+    ...k65FormalRows(prep),
+    // S2 追補 #16: K6/6's draft, confirmation, freeze record, the quality
+    // verdict v2 and the dev rehearsals' record.
+    ...k66FormalRows(prep),
+    // S2 追補 #18: K6/7's draft, confirmation, freeze record, the quality
+    // verdict v3, the five answers after K6/7, the S3 (10th) review record
+    // and the detection-power record.
+    ...k67FormalRows(prep),
     // The v1 bytes each new addendum version supersedes (B2b-1 review P3-2).
     ...supersededReferences(addenda),
     {

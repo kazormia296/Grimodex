@@ -298,7 +298,7 @@ pub fn record_maintenance_delivery_failure_wake(
     project_id: &str,
 ) -> anyhow::Result<()> {
     require_non_empty(project_id, "projectId")?;
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             let project_exists: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
@@ -379,7 +379,7 @@ pub fn ensure_restore_epochs_for_workspace(
 ) -> anyhow::Result<Vec<String>> {
     let restore_identity = restore_identity.trim();
     require_non_empty(restore_identity, "restoreIdentity")?;
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             let project_ids = {
                 let mut statement = conn.prepare("SELECT id FROM projects ORDER BY id ASC")?;
@@ -552,11 +552,24 @@ pub(crate) fn resolve_edge_source_state(
 }
 
 pub(crate) fn resolve_edge_source_state_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     run_id: &str,
     edge: &DependencyEdge,
     control: &mut dyn GraphWorkControl,
+) -> anyhow::Result<ResolvedEdgeSourceState> {
+    resolve_edge_source_state_with_control_and_reads(conn, project_id, run_id, edge, control, None)
+}
+
+/// [`resolve_edge_source_state_with_control`] that may share the reads of one
+/// Prepare's candidate loop (DR-IRB-6).
+pub(super) fn resolve_edge_source_state_with_control_and_reads(
+    conn: &mut Connection,
+    project_id: &str,
+    run_id: &str,
+    edge: &DependencyEdge,
+    control: &mut dyn GraphWorkControl,
+    reads: Option<&mut super::source_revision::CandidateFreshnessReads>,
 ) -> anyhow::Result<ResolvedEdgeSourceState> {
     control.check(GraphWorkStage::Source)?;
     let Some(source_kind) = infer_source_kind(&edge.source_object_identity) else {
@@ -567,13 +580,14 @@ pub(crate) fn resolve_edge_source_state_with_control(
             current_digest: None,
         });
     };
-    let state = resolve_current_source_state_with_control(
+    let state = super::source_revision::resolve_current_source_state_with_control_and_reads(
         conn,
         project_id,
         run_id,
         source_kind,
         &edge.source_object_identity,
         control,
+        reads,
     )?;
     control.check(GraphWorkStage::Source)?;
     Ok(ResolvedEdgeSourceState {
@@ -615,15 +629,19 @@ pub(crate) fn build_edge_comparison_input(
     build_edge_comparison_input_from_source_state(edge, &source_state)
 }
 
-pub(crate) fn build_edge_comparison_input_with_control(
-    conn: &Connection,
+/// The control-aware comparison input, which may share the reads of one
+/// Prepare's candidate loop (DR-IRB-6). `reads: None` is the ordinary path.
+pub(super) fn build_edge_comparison_input_with_control_and_reads(
+    conn: &mut Connection,
     project_id: &str,
     run_id: &str,
     edge: &DependencyEdge,
     control: &mut dyn GraphWorkControl,
+    reads: Option<&mut super::source_revision::CandidateFreshnessReads>,
 ) -> anyhow::Result<EdgeComparisonInput> {
-    let source_state =
-        resolve_edge_source_state_with_control(conn, project_id, run_id, edge, control)?;
+    let source_state = resolve_edge_source_state_with_control_and_reads(
+        conn, project_id, run_id, edge, control, reads,
+    )?;
     control.check(GraphWorkStage::Edge)?;
     build_edge_comparison_input_from_source_state(edge, &source_state)
 }
@@ -669,13 +687,28 @@ pub(crate) fn evaluate_edge_from_db(
 }
 
 pub(crate) fn evaluate_edge_from_db_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     run_id: &str,
     edge: &DependencyEdge,
     control: &mut dyn GraphWorkControl,
 ) -> anyhow::Result<EdgeObservation> {
-    let input = build_edge_comparison_input_with_control(conn, project_id, run_id, edge, control)?;
+    evaluate_edge_from_db_with_control_and_reads(conn, project_id, run_id, edge, control, None)
+}
+
+/// [`evaluate_edge_from_db_with_control`] that may share the reads of one
+/// Prepare's candidate loop (DR-IRB-6).
+pub(super) fn evaluate_edge_from_db_with_control_and_reads(
+    conn: &mut Connection,
+    project_id: &str,
+    run_id: &str,
+    edge: &DependencyEdge,
+    control: &mut dyn GraphWorkControl,
+    reads: Option<&mut super::source_revision::CandidateFreshnessReads>,
+) -> anyhow::Result<EdgeObservation> {
+    let input = build_edge_comparison_input_with_control_and_reads(
+        conn, project_id, run_id, edge, control, reads,
+    )?;
     control.check(GraphWorkStage::Edge)?;
     Ok(evaluate_edge(&input))
 }
@@ -686,7 +719,7 @@ pub(crate) fn evaluate_edge_from_db_with_control(
 /// and this loop performs no writes or callbacks between its reads.
 #[cfg(test)]
 pub(crate) fn evaluate_owned_edges_from_db_in_tx(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     edges: &[DependencyEdge],
 ) -> anyhow::Result<Vec<EdgeObservation>> {
@@ -695,13 +728,53 @@ pub(crate) fn evaluate_owned_edges_from_db_in_tx(
 }
 
 pub(crate) fn evaluate_owned_edges_from_db_in_tx_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     edges: &[DependencyEdge],
     control: &mut dyn GraphWorkControl,
 ) -> anyhow::Result<Vec<EdgeObservation>> {
+    evaluate_owned_edges_with_reads(
+        conn,
+        project_id,
+        edges,
+        super::source_revision::SourceBatchReads::default(),
+        control,
+    )
+}
+
+/// [`evaluate_owned_edges_from_db_in_tx_with_control`] for a complete check
+/// that has just read the project's Chronicle eligibility roster in this same
+/// transaction (DR-CP4-V-5 (b)). `observed_chronicle_eligibility_digest` must
+/// be that read's digest for `project_id`, with no write between the read and
+/// this call; the eligibility Edge then compares against it instead of reading
+/// the whole roster a second time. Every other check is unchanged.
+pub(crate) fn evaluate_owned_edges_from_db_in_tx_with_observed_eligibility(
+    conn: &mut Connection,
+    project_id: &str,
+    edges: &[DependencyEdge],
+    observed_chronicle_eligibility_digest: String,
+    control: &mut dyn GraphWorkControl,
+) -> anyhow::Result<Vec<EdgeObservation>> {
+    evaluate_owned_edges_with_reads(
+        conn,
+        project_id,
+        edges,
+        super::source_revision::SourceBatchReads::with_chronicle_eligibility_digest(
+            observed_chronicle_eligibility_digest,
+        ),
+        control,
+    )
+}
+
+fn evaluate_owned_edges_with_reads(
+    conn: &mut Connection,
+    project_id: &str,
+    edges: &[DependencyEdge],
+    // Owned by value: the batch's reads end with this call (DR-CP4-V-5).
+    mut reads: super::source_revision::SourceBatchReads,
+    control: &mut dyn GraphWorkControl,
+) -> anyhow::Result<Vec<EdgeObservation>> {
     anyhow::ensure!(!conn.is_autocommit(), "Edge batch requires a transaction");
-    let mut scope_read = None;
     edges
         .iter()
         .map(|edge| {
@@ -716,7 +789,7 @@ pub(crate) fn evaluate_owned_edges_from_db_in_tx_with_control(
                 run_id,
                 source_kind,
                 &edge.source_object_identity,
-                &mut scope_read,
+                &mut reads,
                 control,
             )?;
             let state = ResolvedEdgeSourceState {
@@ -861,7 +934,7 @@ fn finalize_rebuild_run(
     semantic_epoch_id: &str,
     work_result: Result<&RebuildDerivedStateSummary, &anyhow::Error>,
 ) -> anyhow::Result<()> {
-    let stale_epoch_error = db.with_conn(|conn| {
+    let stale_epoch_error = db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             ensure_rebuild_run_identity_in_tx(conn, project_id, run_id, semantic_epoch_id)?;
             let current_epoch_id = get_current_epoch(conn, project_id)?.map(|epoch| epoch.id);
@@ -1511,7 +1584,7 @@ fn rebuild_narrative_derived_state_for_project_with_graph_control_within_capacit
     control.check(GraphWorkStage::Restore)?;
     let now = grimodex_core::now_rfc3339_millis();
 
-    let (mut created, semantic_epoch_id) = db.with_conn(|conn| {
+    let (mut created, semantic_epoch_id) = db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             control.check(GraphWorkStage::Restore)?;
             let epoch_id = get_current_epoch(conn, project_id)?
@@ -1654,7 +1727,7 @@ pub struct RebuildShadowVerificationSummary {
 /// as a V1 failure. Selectors that need a Feed position/anchor proof remain
 /// Unknown here because Rebuild has no mutation-local mapping input.
 pub(crate) fn verify_v2_shadow_for_rebuild_in_tx_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     run_id: &str,
     control: &mut dyn GraphWorkControl,
@@ -1689,6 +1762,22 @@ pub(crate) fn verify_v2_shadow_for_rebuild_in_tx_with_control(
     };
     for (consumer_kind, consumer_key) in head_keys {
         control.check(GraphWorkStage::Coverage)?;
+        // GDV/1 S-5: a recognized not-current Graph head is skipped. Its entries'
+        // Sources (including the whole-project eligibility) are not resolved.
+        // The decision is taken again in this transaction (K-4).
+        if is_reserved_semantic_index_consumer_kind(&consumer_kind)
+            && consumer_key == super::nir1_entity_relation_index::INDEX_KEY
+            && super::nir1_entity_relation_index::is_graph_binding_recognized_not_current_with_control(
+                conn,
+                project_id,
+                control,
+            )?
+        {
+            verification.diagnostics.push(format!(
+                "NEX_V2_SHADOW_REBUILD_RECOGNIZED_UNAVAILABLE:{consumer_kind}:{consumer_key}"
+            ));
+            continue;
+        }
         let active_set = match read_active_dependency_declaration_set_in_tx(
             conn,
             project_id,
@@ -1826,7 +1915,7 @@ fn rebuild_source_change_class_from_state(
 }
 
 pub(crate) fn rebuild_source_change_class_from_source_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     run_id: &str,
     source_object_identity: &str,
@@ -1978,7 +2067,7 @@ fn rebuild_derived_state_edges_in_project_with_control_within_capacity(
         // Counted inside the per-Consumer closure, which cannot borrow
         // `summary` mutably alongside the counters it already updates.
         let mut skipped = 0usize;
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             with_immediate_transaction(conn, |conn| {
                 control.check(GraphWorkStage::Restore)?;
                 // BEGIN IMMEDIATE serializes this validation with Epoch
@@ -2129,7 +2218,7 @@ fn edge_source_missing_from_state(
 }
 
 fn edge_source_is_missing_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     run_id: &str,
     edge: &DependencyEdge,
@@ -2176,7 +2265,7 @@ fn edge_source_missing_from_state_with_control(
 /// call outside a transaction.
 #[allow(dead_code)]
 pub(crate) fn rebuild_verify_dependency_edges(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     run_id: &str,
 ) -> anyhow::Result<RebuildVerifyReport> {
@@ -2185,12 +2274,12 @@ pub(crate) fn rebuild_verify_dependency_edges(
 }
 
 pub(crate) fn rebuild_verify_dependency_edges_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     run_id: &str,
     control: &mut dyn GraphWorkControl,
 ) -> anyhow::Result<RebuildVerifyReport> {
-    nir1_capacity::with_capacity_scope(conn, None, control, |_, control| {
+    nir1_capacity::with_capacity_scope(conn, None, control, |conn, _, control| {
         super::nir1_entity_relation_index::preflight_stored_graph_capacity(conn, project_id)?;
         rebuild_verify_dependency_edges_with_control_within_capacity(
             conn, project_id, run_id, control,
@@ -2199,7 +2288,7 @@ pub(crate) fn rebuild_verify_dependency_edges_with_control(
 }
 
 fn rebuild_verify_dependency_edges_with_control_within_capacity(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     run_id: &str,
     control: &mut dyn GraphWorkControl,
@@ -2373,6 +2462,24 @@ pub struct DependencyGraphVerifyReport {
     /// Explicit Verify decision: the current derived state is missing or
     /// stale and a same-epoch Rebuild must run before confirmation Verify.
     pub rebuild_required: bool,
+    /// GDV/1: declared Graph bindings that are coherent but not current
+    /// (dirty, or Freshness/epoch not current). Their Edges are outside the
+    /// unresolvable-scope and missing-Source checks. This is the one field of
+    /// the report that is `#[serde(default)]`: an older stored report omits it
+    /// (it excluded nothing), and a report that excludes nothing serializes
+    /// byte-identically to the previous shape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consumers_excluded_not_current: Vec<VerifyExcludedConsumer>,
+}
+
+/// GDV/1: one consumer that Verify excluded from the Source checks because it
+/// is a recognized, rebuildable-not-query-usable Graph binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyExcludedConsumer {
+    pub consumer_kind: String,
+    pub consumer_key: String,
+    pub edge_count: usize,
 }
 
 impl DependencyGraphVerifyReport {
@@ -2503,7 +2610,7 @@ impl DependencyGraphVerifyReport {
 /// canonical JSON domain.  SQLite's `rowid` and UUID creation order are
 /// deliberately not part of the domain, so the same logical workspace state
 /// has the same fingerprint on every process.
-pub fn durable_graph_state_digest(conn: &Connection, project_id: &str) -> anyhow::Result<String> {
+pub fn durable_graph_state_digest(conn: &mut Connection, project_id: &str) -> anyhow::Result<String> {
     let mut control = super::nir1_entity_relation_index::NeverStopGraphWorkControl;
     durable_graph_state_digest_with_control(conn, project_id, &mut control)
 }
@@ -2514,18 +2621,18 @@ pub fn durable_graph_state_digest(conn: &Connection, project_id: &str) -> anyhow
 /// cancellation arriving during digest generation from being converted into a
 /// successful Verify result by a late check after serialization.
 pub(crate) fn durable_graph_state_digest_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     control: &mut dyn GraphWorkControl,
 ) -> anyhow::Result<String> {
-    nir1_capacity::with_capacity_scope(conn, None, control, |_, control| {
+    nir1_capacity::with_capacity_scope(conn, None, control, |conn, _, control| {
         super::nir1_entity_relation_index::preflight_stored_graph_capacity(conn, project_id)?;
         durable_graph_state_digest_with_control_within_capacity(conn, project_id, control)
     })
 }
 
 fn durable_graph_state_digest_with_control_within_capacity(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     control: &mut dyn GraphWorkControl,
 ) -> anyhow::Result<String> {
@@ -2596,9 +2703,31 @@ fn durable_graph_state_digest_with_control_within_capacity(
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
         let mut resolved = Vec::with_capacity(edge_rows.len());
+        // GDV/1 S-4: classify the Graph binding at most once per digest, and
+        // only when a Graph Edge exists. A recognized not-current binding's
+        // Edges do not resolve their Source (so the whole-project eligibility
+        // is never read); only `resolvedSource` is replaced by a fixed mark.
+        let mut graph_not_current: Option<bool> = None;
         for (edge_id, consumer_kind, consumer_key, source_identity, owning_run_id) in edge_rows {
             control.check(GraphWorkStage::Edge)?;
+            let mut recognized_unavailable = false;
+            if is_reserved_semantic_index_consumer_kind(&consumer_kind)
+                && consumer_key == super::nir1_entity_relation_index::INDEX_KEY
+            {
+                recognized_unavailable = match graph_not_current {
+                    Some(decided) => decided,
+                    None => {
+                        let decided =
+                            super::nir1_entity_relation_index::is_graph_binding_recognized_not_current_with_control(
+                                conn, project_id, control,
+                            )?;
+                        graph_not_current = Some(decided);
+                        decided
+                    }
+                };
+            }
             resolved.push(durable_edge_resolution_input_with_control(
                 conn,
                 project_id,
@@ -2607,6 +2736,7 @@ fn durable_graph_state_digest_with_control_within_capacity(
                 &consumer_key,
                 &source_identity,
                 owning_run_id.as_deref(),
+                recognized_unavailable,
                 control,
             )?);
         }
@@ -3445,7 +3575,7 @@ impl Write for ControlledDigestSink<'_> {
 }
 
 pub(crate) fn validate_graph_state_digest(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     expected: &str,
 ) -> anyhow::Result<()> {
@@ -3454,7 +3584,7 @@ pub(crate) fn validate_graph_state_digest(
 }
 
 pub(crate) fn validate_graph_state_digest_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     expected: &str,
     control: &mut dyn GraphWorkControl,
@@ -3692,7 +3822,7 @@ fn run_dependency_verify_for_project_with_coordinates_legacy_within_capacity(
 
     let spec = json!({ "verifyContractVersion": VERIFY_CONTRACT_VERSION });
     let spec_digest = format!("sha256:{}", digest_plan(&spec));
-    let mut created = db.with_conn(|conn| {
+    let mut created = db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             create_maintenance_run_in_tx(
                 conn,
@@ -3716,7 +3846,7 @@ fn run_dependency_verify_for_project_with_coordinates_legacy_within_capacity(
         );
     }
 
-    let verification = db.with_conn(|conn| {
+    let verification = db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             let mut control = super::nir1_entity_relation_index::NeverStopGraphWorkControl;
             verify_dependency_graph_snapshot_with_control(conn, project_id, &mut control)
@@ -3737,7 +3867,7 @@ fn run_dependency_verify_for_project_with_coordinates_legacy_within_capacity(
         let outcome_digest = canonical_verify_outcome_digest(&outcome)?;
         let mut outcome = outcome;
         outcome["outcomeDigest"] = Value::String(outcome_digest);
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             with_immediate_transaction(conn, |conn| {
                 validate_phase_success_outcome(
                     VERIFY_RUN_KIND,
@@ -3817,7 +3947,7 @@ fn run_dependency_verify_for_project_with_coordinates_legacy_within_capacity(
         Ok(outcome) => Ok(outcome),
         Err(error) => {
             nir1_capacity::without_attempt(|| {
-                db.with_conn(|conn| {
+                db.with_conn_mut(|conn| {
                     with_immediate_transaction(conn, |conn| {
                         record_run_outcome_in_tx(
                             conn,
@@ -3856,7 +3986,7 @@ pub(crate) fn run_maintenance_graph_phase<T, F>(
     operation: F,
 ) -> anyhow::Result<T>
 where
-    F: FnOnce(&Connection, &mut dyn GraphWorkControl) -> anyhow::Result<T>,
+    F: FnOnce(&mut Connection, &mut dyn GraphWorkControl) -> anyhow::Result<T>,
 {
     // A grant is scoped to one exact final transaction.  Clearing a stale
     // value before admission also makes this boundary fail closed if a
@@ -3878,7 +4008,7 @@ where
         config,
         |conn, graph| {
             let mut chained = MaintenanceCycleGraphControl::new(graph, Some(control));
-            nir1_capacity::with_current_attempt(conn, &mut chained, |graph| operation(conn, graph))
+            nir1_capacity::with_current_attempt(conn, &mut chained, |conn, graph| operation(conn, graph))
         },
     );
     let result = match result {
@@ -4265,7 +4395,7 @@ pub(crate) fn run_maintenance_graph_phase_for_run<T, F>(
     operation: F,
 ) -> anyhow::Result<T>
 where
-    F: FnOnce(&Connection, &mut dyn GraphWorkControl) -> anyhow::Result<T>,
+    F: FnOnce(&mut Connection, &mut dyn GraphWorkControl) -> anyhow::Result<T>,
 {
     match run_maintenance_graph_phase(db, control, operation) {
         Ok(value) => Ok(value),
@@ -4457,7 +4587,7 @@ fn record_verify_failure_controlled(
 /// drift. A changed report or graph digest aborts the transaction before the
 /// Native finalization grant is even requested.
 fn validate_verify_final_snapshot(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     semantic_epoch_id: &str,
     outcome: &Value,
@@ -4823,9 +4953,12 @@ fn run_dependency_verify_for_project_with_coordinates_controlled_within_capacity
 /// A stored report under an older version is refused by `repair.rs`'s
 /// `NEX_REPAIR_VERIFY_CONTRACT_VERSION_MISMATCH` gate, which runs before the
 /// report is deserialized at all. Older reports omit required fields (none is
-/// `#[serde(default)]`) and may assert a clean bill of health over less
-/// evidence. The operational consequence is that an in-flight Verify result
-/// does not survive this upgrade: re-run Verify before sealing a Repair.
+/// `#[serde(default)]`, except `consumers_excluded_not_current`: GDV/1 added it
+/// without raising this version, because an older report excluded nothing and a
+/// report that excludes nothing serializes byte-identically to the old shape)
+/// and may assert a clean bill of health over less evidence. The operational
+/// consequence is that an in-flight Verify result does not survive this
+/// upgrade: re-run Verify before sealing a Repair.
 pub(crate) const VERIFY_CONTRACT_VERSION: &str = "9";
 
 /// `narrative_extraction_runs.run_kind` value a Verify Run is stored
@@ -5265,6 +5398,15 @@ fn durable_resolved_source_value(
     }
 }
 
+/// The fixed `resolvedSource.status` that the completed-Verify digest records
+/// for an Edge of a recognized not-current Graph binding instead of resolving
+/// its Source (GDV/1 S-4). It must stay a value `durable_resolved_source_value`
+/// and `durable_edge_resolution_input_with_control` can never produce: the
+/// resulting digest mismatch is what keeps a report sealed while the Graph was
+/// current (or absent) from sealing a Repair plan or passing C2Z readiness once
+/// the Graph is not current (GDV-R9 (x), section 3.2 invariant).
+pub(crate) const RECOGNIZED_UNAVAILABLE_SOURCE_STATUS: &str = "recognized-unavailable";
+
 /// Capture the exact live scope/source inputs used while Verify resolves one
 /// Edge.  The raw Edge row is not enough: its owning Run and the resolver's
 /// row can be deleted or re-pointed while preserving the Edge itself.  Each
@@ -5273,13 +5415,14 @@ fn durable_resolved_source_value(
 /// example the Codex catalog).
 #[allow(clippy::too_many_arguments)]
 fn durable_edge_resolution_input_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     edge_id: &str,
     consumer_kind: &str,
     consumer_key: &str,
     source_identity: &str,
     owning_run_id: Option<&str>,
+    recognized_unavailable: bool,
     control: &mut dyn GraphWorkControl,
 ) -> anyhow::Result<Value> {
     control.check(GraphWorkStage::Source)?;
@@ -5294,6 +5437,10 @@ fn durable_edge_resolution_input_with_control(
         .or(owning_run_id)
         .unwrap_or_default();
     let resolved_source = match source_kind {
+        // GDV/1: a mark `durable_resolved_source_value` cannot produce.
+        Some(_) if recognized_unavailable => {
+            json!({"status": RECOGNIZED_UNAVAILABLE_SOURCE_STATUS})
+        }
         Some(kind) => durable_resolved_source_value(resolve_current_source_state_with_control(
             conn,
             project_id,
@@ -5350,7 +5497,7 @@ fn durable_edge_resolution_input_with_control(
 }
 
 pub fn verify_narrative_dependency_graph_for_project(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
 ) -> anyhow::Result<DependencyGraphVerifyReport> {
     // The compatibility entry point is a foreground verification owner.
@@ -5366,11 +5513,11 @@ pub fn verify_narrative_dependency_graph_for_project(
 /// therefore returned as `ValidationTerminated` instead of being normalized
 /// into a missing Source or an ordinary Verify failure.
 pub(crate) fn verify_narrative_dependency_graph_for_project_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     control: &mut dyn GraphWorkControl,
 ) -> anyhow::Result<DependencyGraphVerifyReport> {
-    nir1_capacity::with_capacity_scope(conn, None, control, |_, control| {
+    nir1_capacity::with_capacity_scope(conn, None, control, |conn, _, control| {
         super::nir1_entity_relation_index::preflight_stored_graph_capacity(conn, project_id)?;
         verify_narrative_dependency_graph_for_project_with_control_within_capacity(
             conn, project_id, control,
@@ -5379,7 +5526,7 @@ pub(crate) fn verify_narrative_dependency_graph_for_project_with_control(
 }
 
 fn verify_narrative_dependency_graph_for_project_with_control_within_capacity(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     control: &mut dyn GraphWorkControl,
 ) -> anyhow::Result<DependencyGraphVerifyReport> {
@@ -5397,7 +5544,19 @@ fn verify_narrative_dependency_graph_for_project_with_control_within_capacity(
         // Consumer-kind support is resolved once per Consumer. Snapshot Run
         // scope is resolved per Edge below because SCHEMA 30 records the
         // declaring Run on each Edge independently.
-        let kind_is_declared = is_declared_consumer_kind(consumer_kind)
+        // GDV/1 S-1: a coherent but not-current Graph binding is recognized
+        // unavailable (`rebuildable-not-query-usable`). Decided from the
+        // reader's structural read plus Freshness/epoch/dirty, never from the
+        // whole-project eligibility. Its Edges are outside S-1..S-3.
+        let graph_not_current = is_reserved_semantic_index_consumer_kind(consumer_kind)
+            && consumer_key == super::nir1_entity_relation_index::INDEX_KEY
+            && super::nir1_entity_relation_index::is_graph_binding_recognized_not_current_with_control(
+                conn,
+                project_id,
+                control,
+            )?;
+        let kind_is_declared = graph_not_current
+            || is_declared_consumer_kind(consumer_kind)
             || (is_reserved_semantic_index_consumer_kind(consumer_kind)
                 && super::nir1_chronicle_index::is_complete_registered_chronicle_index(
                     conn,
@@ -5411,7 +5570,15 @@ fn verify_narrative_dependency_graph_for_project_with_control_within_capacity(
                     consumer_key,
                     control,
                 )?);
-        if !kind_is_declared {
+        if graph_not_current {
+            report
+                .consumers_excluded_not_current
+                .push(VerifyExcludedConsumer {
+                    consumer_kind: consumer_kind.clone(),
+                    consumer_key: consumer_key.clone(),
+                    edge_count: edges.len(),
+                });
+        } else if !kind_is_declared {
             report
                 .edge_ids_with_unresolvable_consumer_scope
                 .extend(edges.iter().map(|edge| edge.id.clone()));
@@ -5429,7 +5596,7 @@ fn verify_narrative_dependency_graph_for_project_with_control_within_capacity(
             // or a Proposal Revision whose declaring Run is absent can be
             // certified through a Run-independent Source. The Consumer is
             // reported under its own heading instead.
-            if !kind_is_declared {
+            if !kind_is_declared || graph_not_current {
                 continue;
             }
             let owning_run_id = match resolve_edge_consumer_scope(
@@ -5533,17 +5700,17 @@ fn verify_narrative_dependency_graph_for_project_with_control_within_capacity(
 /// use this seam after acquiring the no-wait connection; it does not create a
 /// second connection or silently fall back to an uncontrolled full scan.
 pub(crate) fn verify_dependency_graph_snapshot_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     control: &mut dyn GraphWorkControl,
 ) -> anyhow::Result<(DependencyGraphVerifyReport, String)> {
-    nir1_capacity::with_capacity_scope(conn, None, control, |_, control| {
+    nir1_capacity::with_capacity_scope(conn, None, control, |conn, _, control| {
         verify_dependency_graph_snapshot_with_control_within_capacity(conn, project_id, control)
     })
 }
 
 fn verify_dependency_graph_snapshot_with_control_within_capacity(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     control: &mut dyn GraphWorkControl,
 ) -> anyhow::Result<(DependencyGraphVerifyReport, String)> {
@@ -6801,7 +6968,7 @@ mod tests {
     #[test]
     fn controlled_coverage_rebuild_and_skip_entrypoints_propagate_stop() -> anyhow::Result<()> {
         let db = test_db();
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             let mut coverage_control = StopAt(GraphWorkStage::Coverage);
             let coverage_error =
                 verify_coverage::verify_application_revision_artifact_references_with_control(
@@ -6822,11 +6989,11 @@ mod tests {
             .expect_err("controlled rebuild shadow must propagate cancellation");
             assert!(is_validation_terminated(&rebuild_error));
 
-            let tx = conn.unchecked_transaction()?;
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             let mut skip_control = StopAt(GraphWorkStage::ResultAssembly);
             let skip_error =
                 super::super::maintenance_skip_evidence::persist_completed_run_skip_evidence_in_tx_with_control(
-                    &tx,
+                    &mut tx,
                     "run-1",
                     &super::super::maintenance_skip_evidence::CompletedRunSkipEvidence {
                         project_id: "project-1".to_owned(),
@@ -6854,7 +7021,7 @@ mod tests {
     fn controlled_rebuild_head_lookup_does_not_normalize_stop_to_diagnostic() {
         let db = test_db();
         let error = db
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 conn.execute("DROP TABLE narrative_dependency_declaration_heads", [])?;
                 conn.execute(
                     "CREATE TABLE narrative_dependency_declaration_heads (broken TEXT)",
@@ -6896,7 +7063,7 @@ mod tests {
         })?;
 
         let error = db
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 let mut control = StopAfter {
                     stage: GraphWorkStage::Source,
                     remaining: 2,
@@ -7489,7 +7656,7 @@ mod tests {
         seed_run_edge(&db, "project-1", "run-1", "project:scene:scene-live");
 
         let report = db
-            .with_conn(|conn| rebuild_verify_dependency_edges(conn, "project-1", "run-1"))
+            .with_conn_mut(|conn| rebuild_verify_dependency_edges(conn, "project-1", "run-1"))
             .expect("verify run edges");
         assert_eq!(
             report,
@@ -7513,7 +7680,7 @@ mod tests {
         );
 
         let report = db
-            .with_conn(|conn| rebuild_verify_dependency_edges(conn, "project-1", "run-1"))
+            .with_conn_mut(|conn| rebuild_verify_dependency_edges(conn, "project-1", "run-1"))
             .expect("verify run edges");
         assert_eq!(report.total_edges, 2);
         assert_eq!(report.missing_sources, 1);
@@ -7527,7 +7694,7 @@ mod tests {
         let unrecognized_id = seed_run_edge(&db, "project-1", "run-1", "totally:unknown:identity");
 
         let report = db
-            .with_conn(|conn| rebuild_verify_dependency_edges(conn, "project-1", "run-1"))
+            .with_conn_mut(|conn| rebuild_verify_dependency_edges(conn, "project-1", "run-1"))
             .expect("verify run edges");
         assert_eq!(report.total_edges, 1);
         assert_eq!(report.missing_sources, 1);
@@ -7552,7 +7719,7 @@ mod tests {
         );
 
         let report = db
-            .with_conn(|conn| rebuild_verify_dependency_edges(conn, "project-1", "run-2"))
+            .with_conn_mut(|conn| rebuild_verify_dependency_edges(conn, "project-1", "run-2"))
             .expect("verify run-2 edges only");
         assert_eq!(report.total_edges, 1);
     }
@@ -8160,7 +8327,7 @@ mod tests {
         let db = test_db();
         let epoch_id = seed_epoch_for_rebuild(&db, "project-1");
         let run_id = db
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 with_immediate_transaction(conn, |conn| {
                     let handle = create_maintenance_run_in_tx(
                         conn,
@@ -8216,7 +8383,7 @@ mod tests {
         let db = test_db();
         let epoch_id = seed_epoch_for_rebuild(&db, "project-1");
         let run_id = db
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 with_immediate_transaction(conn, |conn| {
                     let handle = create_maintenance_run_in_tx(
                         conn,
@@ -8368,7 +8535,7 @@ mod tests {
         // A genuinely still-running row with its owned lifecycle pair
         // (simulating an in-flight concurrent call) IS reused.
         let in_flight_run_id = db
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 with_immediate_transaction(conn, |conn| {
                     let handle = create_maintenance_run_in_tx(
                         conn,
@@ -8411,7 +8578,7 @@ mod tests {
         let malformed_id = seed_run_edge(&db, "project-1", "run-2", "totally:unknown:identity");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert_eq!(report.total_edges, 3);
         assert!(report.edge_ids_with_missing_source.contains(&missing_id));
@@ -8432,7 +8599,7 @@ mod tests {
         seed_run_edge(&db, "project-1", "run-1", "project:scene:scene-live");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert_eq!(report.total_edges, 1);
         assert!(report.is_consistent());
@@ -8444,7 +8611,7 @@ mod tests {
     fn controlled_rebuildability_cancellation_happens_before_the_first_lookup() -> anyhow::Result<()>
     {
         let db = current_schema_db();
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             let report = DependencyGraphVerifyReport {
                 edge_state_ids_outside_current_epoch: vec![
                     "stale-edge-1".to_owned(),
@@ -8492,7 +8659,7 @@ mod tests {
     fn controlled_rebuildability_foreground_preemption_happens_before_the_next_lookup(
     ) -> anyhow::Result<()> {
         let db = current_schema_db();
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             let report = DependencyGraphVerifyReport {
                 edge_state_ids_outside_current_epoch: vec![
                     "stale-edge-1".to_owned(),
@@ -8546,7 +8713,7 @@ mod tests {
     fn persisted_rebuild_required_must_match_recomputed_repairability() {
         let clean_db = current_schema_db();
         let clean_report = clean_db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("compute a clean Verify report");
         assert!(!clean_report.rebuild_required);
         let mut forged_clean_report = clean_report.clone();
@@ -8566,7 +8733,7 @@ mod tests {
             "project:scene:scene-live",
         );
         let repairable_report = repairable_db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("compute a repairable Verify report");
         assert!(repairable_report.rebuild_required);
         let mut forged_repairable_report = repairable_report;
@@ -8582,7 +8749,7 @@ mod tests {
     fn project_verify_rejects_reserved_semantic_index_checks_without_all_counts() {
         let db = current_schema_db();
         let mut report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert!(report.is_clean());
 
@@ -8627,7 +8794,7 @@ mod tests {
         .expect("seed an unrelated scene embedding chunk");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         let expected_counts = json!({
             "metadataRows": 0,
@@ -8685,7 +8852,7 @@ mod tests {
         .expect("seed typed artifact source basis");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert!(report
             .application_revision_artifact_references
@@ -8708,7 +8875,7 @@ mod tests {
         );
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert!(report
             .application_revision_artifact_references
@@ -8758,7 +8925,7 @@ mod tests {
         .expect("seed an Application whose Commit row is absent");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert!(report
             .application_revision_artifact_references
@@ -8817,7 +8984,7 @@ mod tests {
         .expect("seed project one missing-Commit Application");
 
         let project_one_before = db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest project one before foreign Application");
         db.with_conn(|conn| {
             conn.execute(
@@ -8862,7 +9029,7 @@ mod tests {
         })
         .expect("seed foreign and unattributed missing-Commit Applications");
         let project_one_report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project one");
         assert!(project_one_report
             .application_revision_artifact_references
@@ -8881,7 +9048,7 @@ mod tests {
             .any(|issue| issue.contains("application-missing-unattributed")));
 
         let project_two_report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-2"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-2"))
             .expect("verify project two");
         assert!(project_two_report
             .application_revision_artifact_references
@@ -8900,7 +9067,7 @@ mod tests {
             .any(|issue| issue.contains("application-missing-unattributed")));
 
         let project_one_after = db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest project one after foreign Application");
         assert_eq!(
             project_one_before, project_one_after,
@@ -8927,7 +9094,7 @@ mod tests {
         .expect("seed contribution with drifted commit provenance");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert!(report
             .contribution_to_application_commit_correspondence
@@ -8964,7 +9131,7 @@ mod tests {
         .expect("seed Legacy/Generic mirror rows");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert!(report
             .legacy_mirror_migration_parity
@@ -9016,7 +9183,7 @@ mod tests {
         .expect("seed feed and invalid cursor");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert!(report
             .cursor_and_feed_head_consistency
@@ -9044,7 +9211,7 @@ mod tests {
         .expect("seed Semantic Index metadata without a generation owner");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert!(report
             .semantic_index_dependency_set_digest
@@ -9116,7 +9283,7 @@ mod tests {
         .expect("seed active Semantic Index D1 head through the typed writer");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert!(report
             .semantic_index_dependency_set_digest
@@ -9161,7 +9328,7 @@ mod tests {
         .expect("seed reserved Semantic Index freshness");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         for check in [
             &report.semantic_index_dependency_set_digest,
@@ -9539,7 +9706,7 @@ mod tests {
         );
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert_eq!(
             report.edge_ids_with_unresolvable_consumer_scope,
@@ -10014,7 +10181,7 @@ mod tests {
         );
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert_eq!(
             report.edge_ids_with_unresolvable_consumer_scope,
@@ -10042,7 +10209,7 @@ mod tests {
         );
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert!(
             report.edge_ids_with_unresolvable_consumer_scope.is_empty(),
@@ -10068,7 +10235,7 @@ mod tests {
         );
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert_eq!(
             report.edge_ids_with_unresolvable_consumer_scope,
@@ -10105,7 +10272,7 @@ mod tests {
         );
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert_eq!(
             report.edge_ids_with_unresolvable_consumer_scope,
@@ -10140,7 +10307,7 @@ mod tests {
             .expect("record an edge under an unimplemented consumer kind");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
 
         assert_eq!(report.total_edges, 2);
@@ -10175,7 +10342,7 @@ mod tests {
         // Publishing stamps the digest of both Edges.
         rebuild_narrative_derived_state_for_project(&db, "project-1").expect("rebuild derived");
         let before = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert!(
             before
@@ -10195,7 +10362,7 @@ mod tests {
         .expect("drop one edge");
 
         let after = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert_eq!(
             after.consumer_keys_with_stale_dependency_set_digest,
@@ -10231,7 +10398,7 @@ mod tests {
         );
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
 
         assert!(
@@ -10276,7 +10443,7 @@ mod tests {
         }
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         let mut unresolvable = report.edge_ids_with_unresolvable_consumer_scope.clone();
         unresolvable.sort();
@@ -10357,7 +10524,7 @@ mod tests {
         );
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         let mut unresolvable = report.edge_ids_with_unresolvable_consumer_scope.clone();
         unresolvable.sort();
@@ -10403,7 +10570,7 @@ mod tests {
         .expect("Application snapshot dependency keeps the fresh Backfill owner");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify Application snapshot dependency");
         assert!(report.edge_ids_with_unresolvable_consumer_scope.is_empty());
         assert!(report.edge_ids_with_missing_source.is_empty());
@@ -10422,7 +10589,7 @@ mod tests {
         );
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert_eq!(
             report.edge_ids_with_unresolvable_consumer_scope,
@@ -10461,7 +10628,7 @@ mod tests {
         .expect("seed two dispositions");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
 
         assert_eq!(
@@ -10529,7 +10696,7 @@ mod tests {
         .expect("seed exact rehome candidates");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert_eq!(
             report.orphaned_attention_finding_keys,
@@ -10560,7 +10727,7 @@ mod tests {
         })
         .expect("seed target Attention conflict");
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify target conflict");
         let ambiguity = &report.orphaned_attention_rehome_ambiguities[0];
         assert!(ambiguity.contains("target-conflicts=proposal-revision:revision-a"));
@@ -10592,7 +10759,7 @@ mod tests {
         .expect("seed a pre-C2-2 freshness row");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert!(
             report
@@ -10636,7 +10803,7 @@ mod tests {
         .expect("seed orphaned Freshness");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert_eq!(
             report.consumer_keys_with_stale_dependency_set_digest,
@@ -10729,7 +10896,7 @@ mod tests {
         let db = test_db();
         let epoch_id = seed_epoch_for_rebuild(&db, "project-1");
         let failure_run_id = db
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 with_immediate_transaction(conn, |conn| {
                     let handle = create_maintenance_run_in_tx(
                         conn,
@@ -10834,7 +11001,7 @@ mod tests {
         let epoch_id = db
             .with_conn(|conn| create_epoch_in_tx(conn, "project-1", "initial", None))
             .expect("create Verify epoch");
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             with_immediate_transaction(conn, |conn| {
                 create_system_run_in_tx(
                     conn,
@@ -10910,7 +11077,7 @@ mod tests {
         .expect("restore must mint an epoch");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert_eq!(report.edge_state_ids_outside_current_epoch, vec![edge_id]);
         assert!(!report.is_clean());
@@ -10954,7 +11121,7 @@ mod tests {
         .expect("seed a raw cross-project Edge fixture");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert_eq!(
             report.edge_ids_with_cross_project_consumer,
@@ -11010,7 +11177,7 @@ mod tests {
         .expect("seed edge and durable terminal observations from the prior epoch");
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify project");
         assert_eq!(
             report.finding_observation_ids_outside_current_epoch,
@@ -11024,7 +11191,7 @@ mod tests {
         let db = current_schema_db();
         let epoch_id = seed_epoch_for_rebuild(&db, "project-1");
         let baseline = db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest baseline graph state");
 
         let terminal_key =
@@ -11080,14 +11247,14 @@ mod tests {
         .expect("seed exact terminal output rows");
 
         let after_terminal_output = db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest graph state after terminal output");
         assert_eq!(
             after_terminal_output, baseline,
             "Verify must not invalidate itself on its terminal audit/Inbox output"
         );
         let terminal_report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify exact terminal Attention");
         assert!(terminal_report.orphaned_attention_finding_keys.is_empty());
         assert!(terminal_report
@@ -11111,11 +11278,11 @@ mod tests {
         })
         .expect("seed unlinked terminal-looking Attention");
         let after_unlinked_attention = db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest graph state after unlinked Attention");
         assert_ne!(after_unlinked_attention, after_terminal_output);
         let unlinked_report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify unlinked terminal-looking Attention");
         assert!(unlinked_report
             .orphaned_attention_finding_keys
@@ -11139,7 +11306,7 @@ mod tests {
         })
         .expect("seed ordinary consumer Finding");
         let after_ordinary_finding = db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest graph state after ordinary Finding");
         assert_ne!(
             after_ordinary_finding, after_unlinked_attention,
@@ -11167,7 +11334,7 @@ mod tests {
             })
             .expect("seed contribution with unresolved references");
         let contribution_before = contribution_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest unresolved contribution closure");
         contribution_db
             .with_conn(|conn| {
@@ -11201,7 +11368,7 @@ mod tests {
             })
             .expect("add the previously missing Application reference");
         let contribution_after = contribution_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest contribution closure after Application insertion");
         assert_ne!(
             contribution_before, contribution_after,
@@ -11224,7 +11391,7 @@ mod tests {
             })
             .expect("add the previously missing Operation reference");
         let operation_after = contribution_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest contribution closure after Operation insertion");
         assert_ne!(
             contribution_after, operation_after,
@@ -11262,7 +11429,7 @@ mod tests {
             })
             .expect("seed active cursor Run closure");
         let cursor_before = cursor_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest active cursor closure");
         cursor_db
             .with_conn(|conn| {
@@ -11275,7 +11442,7 @@ mod tests {
             })
             .expect("mutate active cursor Run project");
         let cursor_after_project = cursor_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest cursor closure after Run project mutation");
         assert_ne!(
             cursor_before, cursor_after_project,
@@ -11293,7 +11460,7 @@ mod tests {
             })
             .expect("mutate active cursor Run semantic epoch");
         let cursor_after_epoch = cursor_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest cursor closure after Run epoch mutation");
         assert_ne!(
             cursor_after_project, cursor_after_epoch,
@@ -11311,7 +11478,7 @@ mod tests {
             })
             .expect("mutate active cursor Run kind");
         let cursor_after_kind = cursor_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest cursor closure after Run kind mutation");
         assert_ne!(
             cursor_after_epoch, cursor_after_kind,
@@ -11329,7 +11496,7 @@ mod tests {
             })
             .expect("mutate active cursor Run status");
         let cursor_after_status = cursor_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest cursor closure after Run status mutation");
         assert_ne!(
             cursor_after_kind, cursor_after_status,
@@ -11347,7 +11514,7 @@ mod tests {
             })
             .expect("mutate active cursor Run work key");
         let cursor_after_work_key = cursor_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest cursor closure after Run work-key mutation");
         assert_eq!(
             cursor_after_status, cursor_after_work_key,
@@ -11373,7 +11540,7 @@ mod tests {
             })
             .expect("seed consumer Freshness closure");
         let freshness_before = freshness_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest consumer Freshness closure");
         freshness_db
             .with_conn(|conn| {
@@ -11389,7 +11556,7 @@ mod tests {
             })
             .expect("mutate consumer Freshness dependency digest");
         let freshness_after = freshness_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest consumer Freshness closure after mutation");
         assert_ne!(
             freshness_before, freshness_after,
@@ -11417,7 +11584,7 @@ mod tests {
         .expect("seed cursor read closure");
 
         let baseline = db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest cursor read closure baseline");
         db.with_conn(|conn| {
             conn.execute(
@@ -11432,7 +11599,7 @@ mod tests {
         })
         .expect("mutate cursor bookkeeping fields");
         let after_bookkeeping = db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest cursor read closure after bookkeeping mutation");
         assert_eq!(
             baseline, after_bookkeeping,
@@ -11451,7 +11618,7 @@ mod tests {
         })
         .expect("mutate semantic cursor acknowledgement");
         let after_acknowledgement = db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest cursor read closure after acknowledgement mutation");
         assert_ne!(
             baseline, after_acknowledgement,
@@ -11471,7 +11638,7 @@ mod tests {
         })
         .expect("mutate semantic cursor lease fields");
         let after_lease = db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest cursor read closure after lease mutation");
         assert_ne!(
             after_acknowledgement, after_lease,
@@ -11483,7 +11650,7 @@ mod tests {
     fn graph_state_cas_ignores_unreferenced_legacy_change_events() {
         let db = current_schema_db();
         let baseline = db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest baseline without legacy layout event");
         db.with_conn(|conn| {
             conn.execute(
@@ -11501,7 +11668,7 @@ mod tests {
         })
         .expect("seed an unreferenced legacy layout event");
         let after_layout_event = db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest after unreferenced legacy layout event");
         assert_eq!(
             baseline, after_layout_event,
@@ -11541,7 +11708,7 @@ mod tests {
         .expect("seed referenced canonical event and transaction");
 
         let baseline = db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest referenced canonical event baseline");
         db.with_conn(|conn| {
             conn.execute(
@@ -11555,7 +11722,7 @@ mod tests {
         })
         .expect("mutate referenced canonical event operation");
         let after_operation = db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest after referenced canonical operation mutation");
         assert_ne!(
             baseline, after_operation,
@@ -11574,7 +11741,7 @@ mod tests {
         })
         .expect("mutate referenced canonical event sequence");
         let after_sequence = db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest after referenced canonical sequence mutation");
         assert_ne!(
             after_operation, after_sequence,
@@ -11582,7 +11749,7 @@ mod tests {
         );
 
         let after_deletion = db
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 // Production schema keeps this reference RESTRICTed. Disable
                 // FK enforcement only in this corruption fixture so the
                 // digest and Verify coverage can prove that a missing
@@ -11604,7 +11771,7 @@ mod tests {
         );
 
         let report = db
-            .with_conn(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
+            .with_conn_mut(|conn| verify_narrative_dependency_graph_for_project(conn, "project-1"))
             .expect("verify missing referenced canonical event");
         assert!(
             report
@@ -11645,7 +11812,7 @@ mod tests {
             })
             .expect("seed an owned Edge and its owning Run");
         let owner_before = owner_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest owned Edge closure");
         owner_db
             .with_conn(|conn| {
@@ -11659,7 +11826,7 @@ mod tests {
             })
             .expect("mutate the owning Run project");
         let owner_project_changed = owner_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest after owning Run project mutation");
         assert_ne!(
             owner_before, owner_project_changed,
@@ -11693,7 +11860,7 @@ mod tests {
             })
             .expect("seed a second owned Edge closure");
         let owner_snapshot_before = owner_snapshot_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest owning Run snapshot input");
         owner_snapshot_db
             .with_conn(|conn| {
@@ -11707,7 +11874,7 @@ mod tests {
             })
             .expect("mutate the owning Run snapshot digest");
         let owner_snapshot_changed = owner_snapshot_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest after owning Run snapshot mutation");
         assert_ne!(
             owner_snapshot_before, owner_snapshot_changed,
@@ -11723,7 +11890,7 @@ mod tests {
             })
             .expect("delete the owning Run row");
         let owner_deleted = owner_snapshot_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest after owning Run deletion");
         assert_ne!(
             owner_snapshot_changed, owner_deleted,
@@ -11740,7 +11907,7 @@ mod tests {
             None,
         );
         let source_before = source_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest scene Source closure");
         source_db
             .with_conn(|conn| {
@@ -11755,7 +11922,7 @@ mod tests {
             })
             .expect("mutate the scene Source revision");
         let source_revision_changed = source_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest after scene Source revision mutation");
         assert_ne!(
             source_before, source_revision_changed,
@@ -11768,7 +11935,7 @@ mod tests {
             })
             .expect("delete the scene Source row");
         let source_deleted = source_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest after scene Source deletion");
         assert_ne!(
             source_revision_changed, source_deleted,
@@ -11786,7 +11953,7 @@ mod tests {
             Some("edge-snapshot-source"),
         );
         let snapshot_before = snapshot_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest snapshot Source closure");
         snapshot_db
             .with_conn(|conn| {
@@ -11800,7 +11967,7 @@ mod tests {
             })
             .expect("mutate the snapshot Source revision");
         let snapshot_changed = snapshot_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest after snapshot Source mutation");
         assert_ne!(
             snapshot_before, snapshot_changed,
@@ -11816,7 +11983,7 @@ mod tests {
             })
             .expect("delete the snapshot Source row");
         let snapshot_deleted = snapshot_db
-            .with_conn(|conn| durable_graph_state_digest(conn, "project-1"))
+            .with_conn_mut(|conn| durable_graph_state_digest(conn, "project-1"))
             .expect("digest after snapshot Source deletion");
         assert_ne!(
             snapshot_changed, snapshot_deleted,
@@ -12249,5 +12416,44 @@ mod tests {
         );
         assert_eq!(status, "running", "a held Rebuild Run stays running");
         assert!(calls.is_empty(), "a held Run must keep its exact owner");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod recognized_unavailable_mark_tests {
+    use super::*;
+
+    /// GDV/1 section 3.2 invariant (revision 6, review 4 R-1): the S-4 mark
+    /// `recognized-unavailable` must never be a value the current computation
+    /// can produce. Repair and C2Z rely on the digest mismatch it causes.
+    #[test]
+    fn s4_mark_is_disjoint_from_every_resolved_source_status() {
+        let state = |exists, usable| CurrentSourceState {
+            exists,
+            usable,
+            revision_token: Some("t".into()),
+            content_digest: Some("d".into()),
+            version: Some(1),
+            normalizer_version: Some("n".into()),
+        };
+        let mut statuses = std::collections::BTreeSet::new();
+        for resolved in [
+            Ok(state(true, true)),
+            Ok(state(true, false)),
+            Ok(state(false, false)),
+            Err(anyhow::anyhow!("NEX_SOURCE_MISSING: deleted source")),
+        ] {
+            let value = durable_resolved_source_value(resolved).expect("value");
+            statuses.insert(value["status"].as_str().expect("status").to_string());
+        }
+        // `unsupported` is produced by `durable_edge_resolution_input_with_control`
+        // for a Source kind it cannot resolve.
+        statuses.insert("unsupported".to_string());
+        assert_eq!(
+            statuses.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["error", "missing", "stale", "unsupported", "usable"]
+        );
+        assert!(!statuses.contains(RECOGNIZED_UNAVAILABLE_SOURCE_STATUS));
     }
 }

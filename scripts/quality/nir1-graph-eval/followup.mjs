@@ -5,9 +5,17 @@
 //
 // Contract: draftRef `nir1-final-request-eval-proposal/4`, contractId
 // `graph-eval-procedure`, SHA-256 d205b35f…23c3 (K64_FREEZE), confirmed
-// 2026-10-26 (Session B5). Line numbers below are that file's:
+// 2026-10-26 (Session B5), read with K6/5 (`…/5`, SHA-256 1ad10884…24a7,
+// K65_FREEZE): D is 40 ms and the parent window check is a `[precheck]`
+// (K6/5 変える点 6). Line numbers below are the /4 file's:
 //   F1〜F7 :137-145, X1〜X13 :147-161, FAIL :163, 表示の可用性 :165-167,
 //   品質 :169-171, R1〜R7 :190-198, 変える点 15 :109, 批准 5 :32, 批准 12 :39.
+//
+// K6/6 (draftRef `nir1-final-request-eval-proposal/6`, revision 3, confirmed
+// 2026-11-08 and frozen at `56fb4fad…`): the steady state's first render is decided by `firstRenderOf`
+// (R-6 (a)〜(c), R-7, FR-1〜FR-8) instead of K6/2's literal reading, which is
+// structurally false under R1 (join.mjs `k62SteadyStateInWindow`). The (b)
+// trace's first render is unchanged. Not judged, not frozen.
 //
 // Pure module: it classifies a query that a harness already recorded through
 // the product hook consumer (R5) and never observes a runtime. W_f, T_late,
@@ -39,14 +47,13 @@ import {
 import {
   BOUNDARY_DISAGREEMENTS,
   FRESHNESS_REASONS,
-  RETIRED_FRESHNESS_STAMP_BUSY,
   SETUP_DEFECT_REASONS,
-  assertNoRetiredBusy,
   classifyJoin,
   finite,
   lapseKind,
-  steadyStateInWindow,
+  USER_OPERATION,
 } from "./join.mjs";
+import { iiBFieldsFromNativeTicket } from "./native-sample.mjs";
 
 export const FOLLOW_UP_CONTEXTS = Object.freeze(["steady", "trace"]);
 /** R5: the only issuer whose queries K6/4 judges (N16). */
@@ -70,7 +77,19 @@ const DPRIME_COUNTER_KEYS = Object.freeze([
   "staleReadyRetired",
   "prepareFailures",
   "driftAtQuery",
-  "stamp0Missing",
+]);
+/**
+ * K6/6 変える点 7: the two counters the first-render condition (R-6 (b)) reads.
+ * Required in the steady state only; a (b) trace record keeps the six keys
+ * above (K6/6-P5; `trace-record.mjs` is not changed).
+ */
+const DPRIME_STEADY_ONLY_KEYS = Object.freeze([
+  "preparesStarted",
+  "preparesReady",
+]);
+const DPRIME_STEADY_KEYS = Object.freeze([
+  ...DPRIME_COUNTER_KEYS,
+  ...DPRIME_STEADY_ONLY_KEYS,
 ]);
 /**
  * The order of the follow-up's stages (K6/4:109 「失敗した段の理由」). The
@@ -171,6 +190,52 @@ function cancelledBeforeBeginRecord(sample, context) {
 }
 
 /**
+ * DR-CP4-C7: a (b) trace's counted parent whose begin the Chronicle Index's
+ * stop kept from creating a Native record (no Native record, no child; the
+ * trace records it with `parent.excludedChronicleStop`). Only the observable
+ * items are recorded, and the mark holds only with the sample's own values of
+ * that case: the IR outcome `index-unavailable`, the join
+ * `graph-unavailable` / `cancelled`, no Native begin. Any other shape is not
+ * this case (the usual R7 check applies, X10).
+ */
+function chronicleStopRecord(sample, context) {
+  const record = sample?.followUp;
+  const parent = record?.parent;
+  return (
+    context === "trace" &&
+    sample?.irOutcome === "index-unavailable" &&
+    sample?.graph?.outcome === "graph-unavailable" &&
+    sample?.graph?.reason === "cancelled" &&
+    sample?.nativeBegin === null &&
+    record !== null &&
+    typeof record === "object" &&
+    parent !== null &&
+    typeof parent === "object" &&
+    parent.excludedChronicleStop === true &&
+    Number.isInteger(parent.generation) &&
+    typeof parent.sceneId === "string" &&
+    typeof parent.seed === "string" &&
+    finite(parent.calledAt) &&
+    finite(parent.resolvedAt) &&
+    parent.calledAt <= parent.resolvedAt &&
+    Number.isInteger(parent.publishCount) &&
+    parent.publishCount >= 0 &&
+    typeof parent.lateGraphInDisplay === "boolean" &&
+    Array.isArray(record.requeries) &&
+    record.requeries.every(
+      (row) =>
+        Number.isInteger(row?.publishCount) &&
+        row.publishCount >= 0 &&
+        typeof row.lateGraphInDisplay === "boolean",
+    ) &&
+    Array.isArray(record.nativeBegins) &&
+    record.nativeBegins.length === 0 &&
+    has(record, "child") &&
+    record.child === null
+  );
+}
+
+/**
  * The R7 items a query lacks (K6/4:198; X10 :158). `null` means "did not
  * happen" and is allowed where the event is optional; an absent key or a
  * wrong type is missing. R1 / R2 are required in the steady state only
@@ -181,6 +246,7 @@ export function missingR7(sample, context) {
   const record = sample?.followUp;
   if (!record || typeof record !== "object") return ["followUp"];
   if (cancelledBeforeBeginRecord(sample, context)) return [];
+  if (chronicleStopRecord(sample, context)) return [];
   const missing = [];
   const need = (ok, name) => {
     if (!ok) missing.push(name);
@@ -246,8 +312,8 @@ export function missingR7(sample, context) {
   need(
     record.dPrimeCounters !== null &&
       typeof record.dPrimeCounters === "object" &&
-      DPRIME_COUNTER_KEYS.every((key) =>
-        Number.isInteger(record.dPrimeCounters[key]),
+      (context === "steady" ? DPRIME_STEADY_KEYS : DPRIME_COUNTER_KEYS).every(
+        (key) => Number.isInteger(record.dPrimeCounters[key]),
       ),
     "dPrimeCounters",
   );
@@ -403,7 +469,233 @@ export function mixedIntoDisplay(record) {
     out.push("N29:late-graph-in-child-display");
   if (Number.isInteger(child?.publishCount) && child.publishCount > 1)
     out.push("N32:child-published-more-than-once");
+  // DR-CP4-C7: a parent without a Native record has no child record; its
+  // re-queries in the window are checked as the child is.
+  for (const requery of Array.isArray(record?.requeries)
+    ? record.requeries
+    : []) {
+    if (requery?.lateGraphInDisplay === true)
+      out.push("N29:late-graph-in-child-display");
+    if (Number.isInteger(requery?.publishCount) && requery.publishCount > 1)
+      out.push("N32:child-published-more-than-once");
+  }
   return out;
+}
+
+const sameCounter = (record, key, want) =>
+  record.dPrimeCounters?.[key] === want;
+
+/**
+ * K6/6 (変える点 1〜3): for each Graph-arm sample of a receipt, the next Graph
+ * arm sample of the same phase in the receipt's order (hybrid-arm samples are
+ * skipped by construction), as `{ preparesReady }`, or `null` for the last one
+ * of its phase. R-6 (c) reads `next.preparesReady − this.preparesReady`.
+ * A Map keyed by the row object; non-Graph-arm rows have no entry.
+ *
+ * A Gold receipt holds one variant (the 13 receipts of s6r1), so "the phase"
+ * is read per variant: the sequence is grouped by `variantKey` and `phase`, which
+ * is the same thing for one receipt and keeps a concatenated pool from
+ * pairing the last sample of one variant with the first of the next (a setup
+ * in between). Only the scheduled user-operation rows count (re-query rows are
+ * never scheduled; `availability.mjs` `separateRequeries`).
+ */
+export function nextGraphArmOf(samples) {
+  const out = new Map();
+  const nextByGroup = new Map();
+  for (let at = samples.length - 1; at >= 0; at -= 1) {
+    const row = samples[at];
+    if (row?.arm !== "graph" || row.trigger !== USER_OPERATION) continue;
+    const group = `${row.variantKey}\u0000${row.phase}`;
+    out.set(row, nextByGroup.get(group) ?? null);
+    nextByGroup.set(group, { preparesReady: row.startSlot?.preparesReady });
+  }
+  return out;
+}
+
+/**
+ * K6/6 変える点 3 (FR-1〜FR-8) with 1 (R-6) and 2 (R-7): does a steady-state
+ * parent count as a first render? Only a parent whose join is in the D window
+ * is a candidate; the others are decided by the join alone (no `fails`).
+ * `fails` lists every sub-condition the candidate misses (codes begin with the
+ * condition: `R1`, `a`/`b`/`c` of R-6, `FR1`〜`FR7`), so that the disclosure
+ * (変える点 5) and the F1 detail name which one dropped it. A record error
+ * N-d (FR-8) stops with `[artifact]`.
+ *
+ * `next` is `nextGraphArmOf(samples).get(sample)`: `null` for the last Graph
+ * arm sample of its phase (then (c) is not applied, K6/6-P4); `undefined`
+ * (not given) is a `[precheck]` for a candidate.
+ */
+export function firstRenderOf(sample, join, next) {
+  const fails = [];
+  const no = (code, detail = null) =>
+    fails.push(detail === null ? code : `${code}:${detail}`);
+  if (!join.inWindow) return { candidate: false, counted: false, fails };
+  const graph = sample.graph;
+  const record = sample.followUp;
+  const parent = record.parent;
+  const counters = record.dPrimeCounters;
+
+  // FR-8 / N-d: records the product's own rules rule out.
+  // K6/7 変える点 3: the `stale` stamp check is gone with the stamp (no
+  // substitute; the drift record check below and `driftAtQuery` remain).
+  if (counters.driftAtQuery !== 0 || counters.prepareFailures !== 0)
+    throw new Error(
+      `[artifact] K6/6 FR-8: a parent that joined its Graph in the window recorded driftAtQuery=${counters.driftAtQuery}, prepareFailures=${counters.prepareFailures}`,
+    );
+
+  // FR-1: a worker result that passed the return-time revalidation
+  // (classifyJoin: in window and `revalidation: "passed"`); a `Cached` origin
+  // is not counted (K6/4-N39).
+  if (graph.source !== "worker") no("FR1", `source-${graph.source}`);
+
+  // R1 (a): R-6 (a) and K6/6-N1.
+  if (record.r1.reachedQuiet !== true) no("a", "reached-quiet-false");
+  else {
+    const unmet = unmetR1(record.r1);
+    if (unmet.length > 0)
+      no("a", `r1-self-report-disagrees-${unmet.join("+")}`);
+  }
+
+  // R-6 (b): the one prepare of this sample, and the worker that answered.
+  if (!sameList(record.nativeBegins, ["pending"]))
+    no("b", `begin-records-${(record.nativeBegins ?? []).join(">")}`);
+  if (sample.startSlot?.kind !== "empty")
+    no("b", `start-slot-${String(sample.startSlot?.kind)}`);
+  if (!sameCounter(record, "preparesStarted", 1))
+    no("b", `prepares-started-${counters.preparesStarted}`);
+  if (!sameCounter(record, "preparesReady", 1))
+    no("b", `prepares-ready-${counters.preparesReady}`);
+  if (!sameCounter(record, "deferredReleased", 1))
+    no("b", `deferred-released-${counters.deferredReleased}`);
+  if (!sameCounter(record, "staleReadyRetired", 0))
+    no("b", `stale-ready-retired-${counters.staleReadyRetired}`);
+
+  // R-6 (c): the next Graph arm sample of the phase starts one READY later.
+  if (next === undefined)
+    throw new Error(
+      "[precheck] K6/6 (c): the next Graph arm sample of the phase was not given (nextGraphArmOf); a first-render candidate cannot be judged",
+    );
+  if (next !== null) {
+    const here = sample.startSlot?.preparesReady;
+    const there = next.preparesReady;
+    if (!(finite(here) && finite(there))) no("c", "prepares-ready-unrecorded");
+    else if (there - here !== 1)
+      no("c", `next-prepares-ready-diff-${there - here}`);
+  }
+
+  // FR-3 (K6/7 変える点 2): the ② items, every sample, no stamp. A parent
+  // that joined in the window has the product's own values for (②-1) the
+  // worker drift check and (②-2) the requalification (a drift, a failed
+  // requalification, a payload that did not go out are never joined): any
+  // other value is a record the product cannot have made, `[artifact]`
+  // (N-e2, N-e3, N-e5, N-e6). A missing or ill-formed (ii-b) record is an
+  // `[artifact]` too (N-f1, N-f2). A parent with no ticket (a `Cached`
+  // origin) has nothing to check; FR1 already fails it.
+  const ticket = parent.ticket ?? null;
+  if (ticket === null) no("FR3", "ticket-not-available");
+  else {
+    const iiB = iiBFieldsFromNativeTicket(ticket);
+    if (iiB.workerDrift.result !== "clear")
+      throw new Error(
+        `[artifact] K6/7 (②-1): a parent that joined its Graph in the window has the worker drift check \`${iiB.workerDrift.result}\` (the product joins only after a clear check)`,
+      );
+    if (iiB.requalification.result !== "passed")
+      throw new Error(
+        `[artifact] K6/7 (②-2): a parent that joined its Graph in the window has the requalification \`${iiB.requalification.result}\` (the product joins only a passed requalification)`,
+      );
+    if (iiB.requalification.returned !== true)
+      throw new Error(
+        "[artifact] K6/7 (②-2): a parent that joined its Graph in the window has a requalification whose payload did not go out",
+      );
+    if (ticket.outcome !== "available") no("FR3", "ticket-not-available");
+  }
+  if (parent.declaration !== "used") no("FR3", "declaration-not-used");
+  if (!(graph.outcome === "graph-ready" && graph.joined === true))
+    no("FR3", "not-joined");
+  if (!Number.isInteger(graph.edgeCount)) no("FR3", "edge-count-not-integer");
+
+  // FR-4: owner counters, over the whole sample and after the release wait.
+  const delta = (block) =>
+    counterBlock(block)
+      ? Object.fromEntries(
+          COUNTER_KEYS.map((key) => [
+            key,
+            block[key] - record.counters.before[key],
+          ]),
+        )
+      : null;
+  for (const [name, block] of [
+    ["after", record.counters.after],
+    ["after-release", record.countersAfterRelease],
+  ]) {
+    const d = delta(block);
+    if (d === null) no("FR4", `counters-${name}-missing`);
+    else if (!(d.begins === 1 && d.lateCached === 0 && d.cacheHits === 0))
+      no(
+        "FR4",
+        `counters-${name}-begins=${d.begins},lateCached=${d.lateCached},cacheHits=${d.cacheHits}`,
+      );
+  }
+  if (record.r2.cacheEmptyAtEnd !== true) no("FR4", "cache-left-at-end");
+
+  // FR-5: declaration, one publish. (The window D itself is a `[precheck]`
+  // before this function is reached.)
+  if (parent.declaration !== "used")
+    no("FR5", `declaration-${parent.declaration}`);
+  if (parent.publishCount !== 1)
+    no("FR5", `publish-count-${parent.publishCount}`);
+
+  // FR-6: nothing after the parent (K6/4-P2: 「子は出ない」 observed).
+  if (record.notices.some((row) => row.kind === "graph-ready"))
+    no("FR6", "graph-ready-notice");
+  if (record.child !== null && record.child !== undefined)
+    no("FR6", `child-${record.child.origin}`);
+  if (parent.irRetryTimer === true) no("FR6", "ir-retry-timer");
+  // Prereg v2 D2·D4: a re-query row the record carries (`requeries[]`: a fetch
+  // after the parent's) is something after the parent too; the key's presence
+  // with any row (or a value that is not a list) is not "nothing after".
+  if (Object.hasOwn(record, "requeries")) {
+    if (!Array.isArray(record.requeries)) no("FR6", "requeries-not-a-list");
+    else if (record.requeries.length > 0)
+      no("FR6", `requeries-${record.requeries.length}`);
+  }
+
+  // FR-7: the parent's contribution record, matched on the materials'
+  // Revisions with every edge resolved (the same unit as F6).
+  const contribution = parent.contribution;
+  if (contribution === null || typeof contribution !== "object")
+    no("FR7", "no-contribution-record");
+  else {
+    if (contribution.contributionBasis !== F6_FORMAL_BASIS)
+      no("FR7", `basis-${String(contribution.contributionBasis)}`);
+    if (contribution.materialRevision?.unresolvedEdges !== 0)
+      no(
+        "FR7",
+        `unresolved-edges-${String(contribution.materialRevision?.unresolvedEdges)}`,
+      );
+    if (!(Number.isInteger(graph.edgeCount) && graph.edgeCount >= 1))
+      no("FR7", "no-edge");
+    if (contribution.expectedContribution !== true)
+      no("FR7", "no-expected-contribution");
+  }
+  return { candidate: true, counted: fails.length === 0, fails };
+}
+
+/**
+ * K6/6 変える点 6: the parent's join brought a Graph into the display
+ * (`graph-ready`, joined, declared `used`, at least one edge) within the D
+ * window. A parent like this that is not counted as a first render fails the
+ * variant's quality whatever its Scene list.
+ */
+function parentContributed(sample, join) {
+  return (
+    join.inWindow &&
+    sample.graph?.outcome === "graph-ready" &&
+    sample.graph.joined === true &&
+    sample.followUp?.parent?.declaration === "used" &&
+    Number.isInteger(sample.graph.edgeCount) &&
+    sample.graph.edgeCount >= 1
+  );
 }
 
 /**
@@ -413,22 +705,24 @@ export function mixedIntoDisplay(record) {
  * R1/R2 do not apply, F2 is read between the parent's and the child's begin).
  */
 export function classifyFollowUp(sample, options) {
-  rejectOverrides(options ?? {}, ["context"]);
+  rejectOverrides(options ?? {}, ["context", "next"]);
   const context = options?.context;
   if (!FOLLOW_UP_CONTEXTS.includes(context))
     throw new Error(
       "[precheck] classifyFollowUp needs context steady or trace",
     );
-  assertNoRetiredBusy(sample);
   const join = classifyJoin(sample);
   // (b): K6/2 rule 2 read through K6/4:165 — a parent that joined as
-  // `Cached` within D is not displayed (D-5, the strict reading).
-  const firstRender =
+  // `Cached` within D is not displayed (D-5, the strict reading). The steady
+  // state is decided below by `firstRenderOf` (K6/6 変える点 3), after the
+  // records and the parent's window are checked.
+  let firstRender =
     context === "steady"
-      ? steadyStateInWindow(sample)
+      ? false
       : join.inWindow &&
         sample.graph?.source === "worker" &&
         sample.snapshot?.usable === true;
+  let firstRenderFails = [];
   const stages = [];
   const x = {};
   const violations = [];
@@ -445,6 +739,8 @@ export function classifyFollowUp(sample, options) {
     return Object.freeze({
       context,
       firstRender,
+      firstRenderFails,
+      parentContributed: parentContributed(sample, join),
       followUp,
       displayed: firstRender || followUp,
       display: firstRender ? "first-render" : followUp ? "follow-up" : null,
@@ -487,22 +783,47 @@ export function classifyFollowUp(sample, options) {
     add("parent", "X12", "cancelled-before-begin");
     return finish(false);
   }
+  // DR-CP4-C7: the parent's begin met the Chronicle Index's stop (no IR
+  // operation, no Graph): X11 (the IR outcome) and X12 (the join), as the
+  // usual reading gives for these values; nothing after the parent exists.
+  if (chronicleStopRecord(sample, context)) {
+    add("parent", "X11", sample.irOutcome);
+    add("parent", "X12", `graph-unavailable:${sample.graph.reason}`);
+    // The mixing checks still apply (a parent that published more than once
+    // or showed a late Graph, a re-query that did): E-5 like any other row.
+    violations.push(...mixedIntoDisplay(sample.followUp));
+    return finish(false);
+  }
   const record = sample.followUp;
   const parent = record.parent;
   const child = record.child;
 
-  // 批准 12 / N30: the parent's window is D, never W_f.
+  // 批准 12 / N30: the parent's window is D, never W_f. K6/5 変える点 6 (the
+  // per-sample check; K6/5-N2): under the /5 row a window other than D, or no
+  // recorded window (null cannot be matched), is not a 批准 12 fallback to
+  // K6/2 but a `[precheck]`: the /5 row is not judged (admission.mjs checks
+  // the candidate's product D before the run). The match is exact (K6/5 変える点
+  // 6: 「D と一致」): D is a fixed 40, not a measured value, so no boundary
+  // tolerance applies to the window itself.
   if (
-    parent.graphWindowMs !== null &&
-    Math.abs(parent.graphWindowMs - GRAPH_EVAL_D_MS) > BOUNDARY_TOLERANCE_MS
+    parent.graphWindowMs === null ||
+    !Number.isFinite(parent.graphWindowMs) ||
+    parent.graphWindowMs !== GRAPH_EVAL_D_MS
   )
-    ratification12.push("parent-window-not-d");
+    throw new Error(
+      `[precheck] K6/5 変える点 6: the parent's Graph window is ${String(parent.graphWindowMs)} ms, not D=${GRAPH_EVAL_D_MS} ms (a missing value cannot be matched); the /5 row is not judged`,
+    );
   // :163 / N1: the parent's display never carries a late Graph, and the
   // parent's join publishes once.
   if (parent.lateGraphInDisplay)
     violations.push("N1:late-graph-in-parent-display");
   if (parent.publishCount > 1)
     violations.push("N1:parent-published-more-than-once");
+  if (context === "steady") {
+    const verdict = firstRenderOf(sample, join, options.next);
+    firstRender = verdict.counted;
+    firstRenderFails = verdict.fails;
+  }
   if (firstRender) return finish(false);
 
   // records: R1 (4) / R4 (X10 :158). (b) では R1 と R2 を当てない (:109).
@@ -525,7 +846,11 @@ export function classifyFollowUp(sample, options) {
     add(
       "parent",
       "F1",
-      outcome === "graph-ready" ? "parent-joined" : `outcome:${outcome}`,
+      outcome === "graph-ready"
+        ? firstRenderFails.length > 0
+          ? `parent-joined:${firstRenderFails.join(",")}`
+          : "parent-joined"
+        : `outcome:${outcome}`,
     );
   else {
     if (parent.declaration !== "unused")
@@ -533,10 +858,6 @@ export function classifyFollowUp(sample, options) {
     const ticket = parent.ticket;
     if (ticket === null) add("parent", "X1", "no-ticket");
     else if (ticket.outcome !== "available") {
-      if (ticket.busyCause === RETIRED_FRESHNESS_STAMP_BUSY)
-        throw new Error(
-          "[artifact] the product owner never answers Busy for a stamp read; record it as freshnessStamp.result unavailable",
-        );
       add("parent", "X1", ticket.reason ?? ticket.outcome);
     } else if (!(ticket.settled && ticket.disposition === "unused"))
       add("parent", "X1", "not-cached");
@@ -729,7 +1050,7 @@ function ticketReasonCategory(reason) {
   if (FRESHNESS_REASONS.has(reason)) return "freshness";
   if (LAPSE_TICKET_REASONS.has(reason)) return "lapse";
   if (SETUP_DEFECT_REASONS.has(reason)) return "setup-defect";
-  // busy (its cause is not a stamp read; that cause is retired and throws),
+  // busy,
   // timeout, limit, failed, cancelled, no ticket, not cached: :109 「ここに
   // 挙げていない X1 の理由は…「その他」」 / K6/2 720.
   return "other";
@@ -760,13 +1081,14 @@ function codeCategory(row) {
 
 /**
  * (b) category of one query that was not displayed (変える点 15, K6/4:109).
- * K6/2 rule 4 first (失効, the boundary disagreement, the setup defect; and,
- * when the caller computed it, a stamp without comparison is 「その他」,
- * DR-CP4-S1C1-8). The D′ structural graph-late itself is never a reason
- * (N33): the category is that of the stage where the follow-up failed, with
- * K6/2 rule 4's order inside the stage.
+ * K6/2 rule 4 first (失効, the boundary disagreement, the setup defect). The
+ * D′ structural graph-late itself is never a reason (N33): the category is
+ * that of the stage where the follow-up failed, with K6/2 rule 4's order
+ * inside the stage. K6/7 変える点 7 (a): no stamp argument (the stamp is gone,
+ * DR-DBC-7); the reading does not depend on the presence of any stamp key
+ * (N-g).
  */
-export function followUpFailureCategory(sample, result, stampReason = null) {
+export function followUpFailureCategory(sample, result) {
   // A query whose B was not usable at its start is out of U whatever its
   // display (K6/2 rule 3 (i)); it is a lapse.
   const kind = lapseKind(sample, false);
@@ -782,7 +1104,6 @@ export function followUpFailureCategory(sample, result, stampReason = null) {
     sample.graph.outcome === "graph-unavailable" ? sample.graph.reason : null;
   if (SETUP_DEFECT_REASONS.has(parentReason))
     return { category: "setup-defect", reason: parentReason };
-  if (stampReason !== null) return { category: "other", reason: stampReason };
   const failed = result.failedStage;
   if (!failed)
     return { category: "other", reason: "follow-up:no-failed-stage" };

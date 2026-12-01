@@ -9,11 +9,14 @@ import {
   FROZEN_FIXTURE_SHA256,
   K62_FREEZE,
   K64_FREEZE,
+  K65_FREEZE,
+  K66_FREEZE,
+  K67_FREEZE,
   variantByKey,
 } from "./constants.mjs";
 import {
   CP4_RECEIPT_SCHEMA,
-  assertCp4Receipt,
+  assertCp4Receipt as assertReceipt,
   assertDeclarationCurrent,
   assertElectronLaunch,
   assessMeasurementWindow,
@@ -23,7 +26,7 @@ import {
   receiptHeadErrors,
   assessX11Listing,
   selectReceiptsForAggregation,
-  validateCp4Receipt,
+  validateCp4Receipt as validateReceipt,
   verifySha256Sums,
   writeSha256Sums,
 } from "./receipt.mjs";
@@ -130,6 +133,32 @@ const K64_HEAD = {
   freezeCommit: K64_FREEZE.freezeCommit,
   sha256: K64_FREEZE.sha256,
 };
+/** The K6/5 freeze of a receipt head (変える点 7), at the pinned commit. */
+const K65_HEAD = {
+  freezeCommit: K65_FREEZE.freezeCommit,
+  sha256: K65_FREEZE.sha256,
+};
+/**
+ * The K6/6 freeze of a receipt head (変える点 8). These tests hold a receipt
+ * to a descriptor of their own: the same bytes at a synthetic freeze commit
+ * (a CI clone does not fetch `claude/nir1-contracts`). The pinned default
+ * refuses a receipt with this synthetic head (K6/6-N9, below).
+ */
+const TEST_K66 = { ...K66_FREEZE, freezeCommit: H40("6") };
+const K66_HEAD = {
+  freezeCommit: TEST_K66.freezeCommit,
+  sha256: TEST_K66.sha256,
+};
+/** K6/7 変える点 8: the same, for the /7 freeze (a synthetic freeze commit). */
+const TEST_K67 = { ...K67_FREEZE, freezeCommit: H40("7") };
+const K67_HEAD = {
+  freezeCommit: TEST_K67.freezeCommit,
+  sha256: TEST_K67.sha256,
+};
+const validateCp4Receipt = (value, bound) =>
+  validateReceipt(value, bound, { freeze66: TEST_K66, freeze67: TEST_K67 });
+const assertCp4Receipt = (value, bound) =>
+  assertReceipt(value, bound, { freeze66: TEST_K66, freeze67: TEST_K67 });
 /** E-1: the error the test-only 批准 5 evidence always gives. */
 const TEST_ONLY_EVIDENCE = /test-only evidence \(test-support\.mjs\)/;
 /**
@@ -168,6 +197,9 @@ function receipt(overrides = {}, { recompute = true } = {}) {
     head: {
       k62: { freezeCommit: K62_FREEZE.commit, sha256: K62_FREEZE.sha256 },
       k64: K64_HEAD,
+      k65: K65_HEAD,
+      k66: K66_HEAD,
+      k67: K67_HEAD,
       runStartedAtUtc: "2026-10-25T01:02:03.456Z",
       observationPrep: { commit: H40("a"), freezeRecordSha256: H64("b") },
       traceFile: null,
@@ -319,6 +351,218 @@ test("批准 7: 正式の Graph の receipt の先頭は K6/4 の凍結。固定
   // dev の予告は K6/4 の先頭を要しない（書くなら bytes は K6/4 のもの）。
 });
 
+test("K6/5-N3: 正式の Graph の receipt の先頭は /5 の凍結（commit と SHA-256）を持ち、無い・違う receipt は拒む", () => {
+  assert.equal(
+    K65_FREEZE.freezeCommit,
+    "07fc80ec150f4fcab62fc6fce8d9e0d71d33c70f",
+  );
+  const head = receipt().head;
+  const { k65, ...noK65 } = head;
+  assert.deepEqual(k65, K65_HEAD);
+  // /5 の凍結の前に始めた run（K6/4 の先頭だけ）の receipt。
+  assert.match(errorsOf(receipt({ head: noK65 })), /head\.k65\.sha256/);
+  assert.match(
+    errorsOf(receipt({ head: { ...head, k65: { ...k65, sha256: H64("0") } } })),
+    /K6\/5 bytes/,
+  );
+  for (const other of [H40("4"), K64_FREEZE.freezeCommit])
+    assert.match(
+      errorsOf(
+        receipt({ head: { ...head, k65: { ...k65, freezeCommit: other } } }),
+      ),
+      /must be the pinned K6\/5 freeze commit/,
+    );
+  // 注入した descriptor（試験専用）と null の descriptor（fail closed）。
+  const injected = { ...K65_FREEZE, sha256: H64("7"), freezeCommit: H40("7") };
+  const k65Errors = (value, freeze65) =>
+    receiptHeadErrors(
+      value,
+      "g-case-gold",
+      "frozen",
+      K64_FREEZE,
+      freeze65,
+    ).filter((error) => /k65|K6\/5/u.test(error));
+  assert.deepEqual(k65Errors(head), []);
+  assert.deepEqual(
+    k65Errors(
+      { ...head, k65: { freezeCommit: H40("7"), sha256: H64("7") } },
+      injected,
+    ),
+    [],
+  );
+  assert.match(
+    k65Errors(head, injected).join(" | "),
+    /K6\/5 bytes.*pinned K6\/5 freeze commit/u,
+  );
+  assert.match(
+    k65Errors(head, { ...K65_FREEZE, freezeCommit: null }).join(" | "),
+    /\[precheck\] the K6\/5 freeze commit is not pinned/,
+  );
+  // 予告（dev）は /5 の先頭を要しない。
+  assert.deepEqual(
+    receiptHeadErrors(noK65, "g-case-gold", "dev").filter((error) =>
+      /k65|K6\/5/u.test(error),
+    ),
+    [],
+  );
+});
+
+test("K6/6-N9: 正式の Graph の receipt の先頭は /6 の凍結（head.k66）を持ち、無い・違う・/6 の凍結の前に始めた run（s6r1 を含む）の receipt は拒む。既定は固定した /6 の凍結で、null の descriptor はどの正式の receipt も拒む", () => {
+  const head = receipt().head;
+  const { k66, ...noK66 } = head;
+  assert.deepEqual(k66, K66_HEAD);
+  assert.equal(
+    K66_FREEZE.freezeCommit,
+    "56fb4fad2eb1eb2e021dfd121ea073f9d263cb4d",
+    "/6 is confirmed and frozen",
+  );
+  // /5 の凍結までの先頭（s6r1 の receipt の形）。
+  assert.match(errorsOf(receipt({ head: noK66 })), /head\.k66\.sha256/);
+  assert.match(
+    errorsOf(receipt({ head: { ...head, k66: { ...k66, sha256: H64("0") } } })),
+    /K6\/6 bytes/,
+  );
+  for (const other of [H40("4"), K65_FREEZE.freezeCommit])
+    assert.match(
+      errorsOf(
+        receipt({ head: { ...head, k66: { ...k66, freezeCommit: other } } }),
+      ),
+      /must be the pinned K6\/6 freeze commit/,
+    );
+  const k66Errors = (value, freeze66) =>
+    receiptHeadErrors(
+      value,
+      "g-case-gold",
+      "frozen",
+      K64_FREEZE,
+      K65_FREEZE,
+      freeze66,
+    ).filter((error) => /k66|K6\/6/u.test(error));
+  // 既定（固定した /6 の凍結）: 試験の合成の commit の head は拒む。
+  assert.match(
+    k66Errors(head).join(" | "),
+    /head\.k66\.freezeCommit must be the pinned K6\/6 freeze commit/,
+  );
+  // 固定した凍結そのものを書いた head は通る。
+  assert.deepEqual(
+    k66Errors({
+      ...head,
+      k66: {
+        freezeCommit: K66_FREEZE.freezeCommit,
+        sha256: K66_FREEZE.sha256,
+      },
+    }),
+    [],
+  );
+  // descriptor の freezeCommit が null なら fail closed。
+  assert.match(
+    k66Errors(head, { ...K66_FREEZE, freezeCommit: null }).join(" | "),
+    /\[precheck\] the K6\/6 freeze commit is not pinned/,
+  );
+  assert.deepEqual(k66Errors(head, TEST_K66), []);
+  // 予告（dev）は /6 の先頭を要しない。
+  assert.deepEqual(
+    receiptHeadErrors(noK66, "g-case-gold", "dev").filter((error) =>
+      /k66|K6\/6/u.test(error),
+    ),
+    [],
+  );
+});
+
+test("K6/7-N9′: 正式の Graph の receipt の先頭は /7 の凍結（head.k67）を持ち、無い・違う・/7 の凍結の前に始めた run（s6r1・s7r1・s7r2 を含む）の receipt は拒む。既定は固定した /7 の凍結で、null の descriptor はどの正式の receipt も拒む", () => {
+  const head = receipt().head;
+  const { k67, ...noK67 } = head;
+  assert.deepEqual(k67, K67_HEAD);
+  assert.equal(
+    K67_FREEZE.freezeCommit,
+    "b9559a220c88eb2e7073b016244a9c45edf9b3be",
+    "/7 is confirmed and frozen",
+  );
+  // /6 の凍結までの先頭（s7r1・s7r2 の receipt の形）。
+  assert.match(errorsOf(receipt({ head: noK67 })), /head\.k67\.sha256/);
+  assert.match(
+    errorsOf(receipt({ head: { ...head, k67: { ...k67, sha256: H64("0") } } })),
+    /K6\/7 bytes/,
+  );
+  for (const other of [H40("4"), K66_FREEZE.freezeCommit])
+    assert.match(
+      errorsOf(
+        receipt({ head: { ...head, k67: { ...k67, freezeCommit: other } } }),
+      ),
+      /must be the pinned K6\/7 freeze commit/,
+    );
+  const k67Errors = (value, freeze67) =>
+    receiptHeadErrors(
+      value,
+      "g-case-gold",
+      "frozen",
+      K64_FREEZE,
+      K65_FREEZE,
+      TEST_K66,
+      freeze67,
+    ).filter((error) => /k67|K6\/7/u.test(error));
+  // 既定（固定した /7 の凍結）: 試験の合成の commit の head は拒む。
+  assert.match(
+    k67Errors(head).join(" | "),
+    /head\.k67\.freezeCommit must be the pinned K6\/7 freeze commit/,
+  );
+  // 固定した凍結そのものを書いた head は通る。
+  assert.deepEqual(
+    k67Errors({
+      ...head,
+      k67: {
+        freezeCommit: K67_FREEZE.freezeCommit,
+        sha256: K67_FREEZE.sha256,
+      },
+    }),
+    [],
+  );
+  // descriptor の freezeCommit が null なら fail closed。
+  assert.match(
+    k67Errors(head, { ...K67_FREEZE, freezeCommit: null }).join(" | "),
+    /\[precheck\] the K6\/7 freeze commit is not pinned/,
+  );
+  assert.deepEqual(k67Errors(head, TEST_K67), []);
+  // 予告（dev）は /7 の先頭を要しない。
+  assert.deepEqual(
+    receiptHeadErrors(noK67, "g-case-gold", "dev").filter((error) =>
+      /k67|K6\/7/u.test(error),
+    ),
+    [],
+  );
+});
+
+test("K6/6 FR-7: 正式の receipt は親の寄与の記録（followUp.parent.contribution）が材料の Revision の単位でなければ拒む（Scene の単位は予告専用）", () => {
+  const variant = variantByKey("G-03/base");
+  const withParentBasis = (basis) =>
+    receipt({
+      samples: k64Rows(variant).map((row, at) =>
+        row.followUp && at === 1
+          ? {
+              ...row,
+              followUp: {
+                ...row.followUp,
+                parent: {
+                  ...row.followUp.parent,
+                  contribution: {
+                    expectedContribution: true,
+                    contributionBasis: basis,
+                  },
+                },
+              },
+            }
+          : row,
+      ),
+    });
+  assert.deepEqual(otherErrors(withParentBasis("material-revision")), []);
+  for (const basis of ["scene-level-preview", undefined, "other"])
+    assert.match(
+      otherErrors(withParentBasis(basis)).join(" | "),
+      /\[precheck\] DR-CP4-F-6/u,
+      String(basis),
+    );
+});
+
 test("批准 7（DR-CP4-T14-1）: receiptHeadErrors は注入した凍結の descriptor で照合し、null なら正式の Graph を拒む", () => {
   const head = receipt().head;
   const k64Errors = (value, runKind, fixtureKind, freeze) =>
@@ -458,6 +702,33 @@ test("K6/4-N17: W_f、T_late、T_show を広げた receipt、手順のファイ�
   );
 });
 
+test("K6/5-N1・N4: settings.k64 の D・B・Hybrid p95 の上限が契約（40・54.2・94.2 ms）と違う receipt は、receipt の層で拒む（手順のファイルの loader は契約と違う値の file を読まないので、記録の値そのものを契約と照合する）", () => {
+  assert.deepEqual(
+    [K64_SETTINGS.dMs, K64_SETTINGS.bMs, K64_SETTINGS.hybridP95LimitMs],
+    [40, 54.2, 94.2],
+  );
+  for (const [key, value] of [
+    ["dMs", 10.84],
+    ["dMs", 10.840000000596048],
+    ["dMs", 40.01],
+    ["dMs", undefined],
+    ["bMs", 200],
+    ["bMs", 54.21],
+    ["bMs", undefined],
+    ["hybridP95LimitMs", 65.04],
+    ["hybridP95LimitMs", 240],
+    ["hybridP95LimitMs", 94.21],
+    ["hybridP95LimitMs", undefined],
+  ]) {
+    const settings = { ...K64_SETTINGS, [key]: value };
+    assert.match(
+      errorsOf(receipt({ settings: { k64: settings } })),
+      new RegExp(`K6/5-N1/N4: settings\\.k64\\.${key} must be the contract`),
+      `${key}=${value}`,
+    );
+  }
+});
+
 test("S1f: settings.k64 は loadProcedureFile が commit から読んだ手順のファイルと一致し、draft と版の無い記録を拒む", () => {
   assert.deepEqual(otherErrors(receipt()), []);
   // 読み込んだ手順のファイルを渡さない検証は、記録を自己申告として拒む。
@@ -476,7 +747,7 @@ test("S1f: settings.k64 は loadProcedureFile が commit から読んだ手順�
   const file = K64_SETTINGS.procedureFile;
   for (const [change, pattern] of [
     [{ procedureFile: { ...file, version: undefined } }, /version/],
-    [{ procedureFile: { ...file, version: "v2" } }, /版の食い違い/],
+    [{ procedureFile: { ...file, version: "v3" } }, /版の食い違い/],
     [{ procedureFile: { ...file, sha256: H64("5") } }, /版の食い違い/],
     [{ procedureFile: { ...file, draft: true } }, /draft procedure file/],
     [{ r1r4WaitMs: 2_000 }, /版の食い違い/],
@@ -1400,4 +1671,79 @@ test("E-16: launch の env の DBUS_SESSION_BUS_ADDRESS は run の dir の存�
       /DBUS_SESSION_BUS_ADDRESS/,
       String(address),
     );
+});
+
+test("品質 v3 §4（Q6）: 受領書の 4 項目の field は範囲・hash・長さ・ID だけ。形の外の key や平文は validate が拒否し、fixture の本文を渡せば受領書のどこにあっても拒否する。欠けた受領書は拒否しない（判定側が hold）", () => {
+  const good = {
+    readAfterSamples: true,
+    samplesBeforeRead: 69,
+    typedRevisions: [
+      {
+        logicalRevisionId: "r1",
+        runtimeRevisionId: "rt-r1",
+        evidence: [
+          {
+            evidenceId: "ev-1",
+            sourceRef: "codex:e-1",
+            startUtf16: 0,
+            endUtf16: 5,
+            quoteSha256: H64("a"),
+          },
+        ],
+      },
+    ],
+  };
+  // Without the fields, or with well-formed ones: only (E-1).
+  for (const overrides of [{}, { evidenceObservation: good }]) {
+    const errors = validateCp4Receipt(receipt(overrides), BOUND());
+    assert.equal(errors.length, 1, errors.join(" | "));
+    assert.match(errors[0], TEST_ONLY_EVIDENCE);
+  }
+  // A plain quote in the observation, or a key outside the record.
+  const quote = JSON.parse(JSON.stringify(good));
+  quote.typedRevisions[0].evidence[0].quote = "Orin is a courier.";
+  assert.match(
+    errorsOf(receipt({ evidenceObservation: quote })),
+    /evidenceObservation\.typedRevisions\[0\]\.evidence\[0\]\.quote is not a field/u,
+  );
+  const text = JSON.parse(JSON.stringify(good));
+  text.typedRevisions[0].evidence[0].quoteSha256 = "Orin is a courier.";
+  assert.match(
+    errorsOf(receipt({ evidenceObservation: text })),
+    /quoteSha256 does not have the shape/u,
+  );
+  // A page-only plain field (`rowTexts`, `evidenceRaw`) anywhere in the
+  // receipt is refused whether or not the caller hands fixture texts to scan
+  // for (review: the key check must not depend on the needles).
+  for (const key of ["rowTexts", "evidenceRaw"]) {
+    const escaped = receipt({
+      settings: { ...receipt().settings, nested: [{ [key]: [] }] },
+    });
+    assert.match(
+      validateCp4Receipt(escaped, BOUND()).join(" | "),
+      /page-only plain field/u,
+      key,
+    );
+  }
+  // The scan for the fixture's texts runs when the caller hands them.
+  const needles = ["Mira folded the blue cloth into a square"];
+  const leaked = receipt({
+    settings: {
+      ...receipt().settings,
+      note: "Mira folded the blue cloth into a square and",
+    },
+  });
+  assert.match(
+    validateCp4Receipt(leaked, { ...BOUND(), plaintextNeedles: needles }).join(
+      " | ",
+    ),
+    /settings\.note contains a fixture text in clear/u,
+  );
+  // No texts to scan for is not "clean".
+  assert.match(
+    validateCp4Receipt(receipt(), { ...BOUND(), plaintextNeedles: [] }).join(
+      " | ",
+    ),
+    /no fixture texts to look for/u,
+  );
 });

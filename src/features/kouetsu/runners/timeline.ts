@@ -3,7 +3,7 @@
  * 本質的に全域なので常に project スコープの multi。story-time 未配置 0 件は skipped。
  */
 
-import { getPromptCatalog } from "@/prompts/index";
+import { loadPostEffectPrompts } from "@/prompts/index";
 import { resolveRoleSendOverride } from "@/features/chat/modelRouting";
 import {
   appendKouetsuGuidance,
@@ -41,6 +41,7 @@ export async function runTimelineCheck(
   );
   // story-time 未配置で対象 0 件 → skipped（ビューが noScenesPlaced を表示）。
   if (payload.scenes.length === 0) return SKIPPED;
+  const prompts = await loadPostEffectPrompts(lang);
   return launchMulti(
     {
       project_id: projectId,
@@ -56,10 +57,7 @@ export async function runTimelineCheck(
       input_hash: payload.inputHash,
       scenes: payload.scenes,
       system_prompt: appendTimelineGuidance(
-        appendKouetsuGuidance(
-          getPromptCatalog(lang).postEffect.timelineConsistencySystem,
-          customKouetsu,
-        ),
+        appendKouetsuGuidance(prompts.timelineConsistencySystem, customKouetsu),
         payload.timelineContext,
       ),
     },

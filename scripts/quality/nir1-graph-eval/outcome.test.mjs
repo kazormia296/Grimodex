@@ -11,6 +11,7 @@ import { resolveVariantOutcome } from "../nir1-graph/contract.mjs";
 import {
   FROZEN_FIXTURE_SHA256,
   GRAPH_CASE_FREEZE,
+  GRAPH_EVAL_D_MS,
   GRAPH_EVAL_VARIANTS,
   devVariant,
   variantByKey,
@@ -28,6 +29,7 @@ import { summarizeSteadyState } from "./availability.mjs";
 import {
   k64Run,
   k64Sample,
+  k66Sample,
   scheduleRows,
   steadySummary,
   summarizeK64,
@@ -320,7 +322,6 @@ function qualitySamples(variantKey, graphRows) {
       tRawReady: 10,
       tReturn: 30,
       startSlot: { readyFresh: true },
-      freshnessStamp: { matched: true },
       finalSceneIds: ["dev-a", "dev-b", "dev-added"],
       graph: {
         joined: true,
@@ -373,6 +374,37 @@ function boundQuality(variantKey, variantRows, regime) {
 
 const quality = (key, rows) =>
   boundQuality(key, qualitySamples(key, rows), "k62");
+
+test("K6/7 R-12（変える点 4）: k62 の regime の窓内の集合は stamp の句を外しても変わらない。stamp の key の値（fresh・stale・stamp0-missing・unavailable・無し）は結果を動かさず、開始時に READY でない（R1 の下の）sample は窓内にならない", () => {
+  const baseline = quality("G-02/base", () => ({}));
+  assert.equal(baseline.status, "measurable");
+  for (const freshnessStamp of [
+    undefined,
+    { result: "fresh", matched: true },
+    { result: "stale", matched: false },
+    { result: "stamp0-missing", matched: null },
+    { result: "unavailable", matched: null },
+  ])
+    assert.deepEqual(
+      quality("G-02/base", () =>
+        freshnessStamp === undefined ? {} : { freshnessStamp },
+      ),
+      baseline,
+    );
+  // R1 の下では開始時の slot が READY でない（readyFresh false）ので、worker の
+  // 結果が窓内に合流しても k62 の読みでは窓内にならない（集合は拡がらない）。
+  assert.deepEqual(
+    quality("G-02/base", () => ({ startSlot: { readyFresh: false } })),
+    { variantKey: "G-02/base", status: "hold", reason: "no-in-window-sample" },
+  );
+  assert.deepEqual(
+    quality("G-02/base", () => ({
+      startSlot: { readyFresh: false },
+      freshnessStamp: { result: "fresh", matched: true },
+    })),
+    { variantKey: "G-02/base", status: "hold", reason: "no-in-window-sample" },
+  );
+});
 
 test("K6/2 step 8: in-window samples agree, unjoined samples equal R+IR, none in window is HOLD", () => {
   assert.equal(
@@ -666,6 +698,158 @@ test("K6/4: 表示されなかった sample の親の表示が R+IR と違う、
   );
 });
 
+// ---- K6/6（変える点 6）: first-render の品質と、数えられなかった親の FAIL --------
+
+/**
+ * A variant's 30 pairs under K6/6: the Graph arm sample is a first-render
+ * parent as R1 records it (`k66Sample`, `startSlot.preparesReady` 10, 11, …)
+ * unless `graphRow(repeat)` makes it a follow-up (`k64Sample`) or breaks a
+ * first-render condition. `graphRow` returns [kind, overrides, followUp].
+ */
+function k66QualitySamples(variantKey, graphRow, hybridList) {
+  const shown = ["dev-a", "dev-b", "dev-c", "dev-added"];
+  const rows = [];
+  for (let repeat = 0; repeat < 30; repeat++) {
+    rows.push({
+      variantKey,
+      arm: "hybrid",
+      phase: "measured",
+      repeat,
+      trigger: "user-operation",
+      finalSceneIds: hybridList ?? ["dev-a", "dev-b", "dev-c"],
+    });
+    const [kind = "first-render", overrides = {}, followUp = {}] =
+      graphRow(repeat);
+    const make = kind === "follow-up" ? k64Sample : k66Sample;
+    rows.push(
+      make(
+        {
+          variantKey,
+          phase: "measured",
+          repeat,
+          // A follow-up sample also prepared once (R1 の下では、どの sample の
+          // 開始時も slot は empty で、READY の数は 1 つずつ進む)。
+          startSlot: {
+            kind: "empty",
+            readyFresh: false,
+            preparesReady: 10 + repeat,
+          },
+          ...(kind === "first-render" ? { finalSceneIds: shown } : {}),
+          ...overrides,
+        },
+        followUp,
+      ),
+    );
+  }
+  return rows;
+}
+
+const k66Quality = (key, graphRow, hybridList) =>
+  boundQuality(key, k66QualitySamples(key, graphRow, hybridList), "k64");
+
+test("K6/6-P2: 同じ case に first-render と follow-up の sample があり、表示の結果が同じなら、品質を両方の表示の結果で測る", () => {
+  const result = k66Quality("G-02/base", (repeat) =>
+    repeat % 2 === 0 ? ["first-render"] : ["follow-up"],
+  );
+  assert.equal(result.status, "measurable", JSON.stringify(result));
+  assert.deepEqual(result.displays, { firstRender: 15, followUp: 15 });
+  assert.deepEqual(result.finalSceneIds, [
+    "dev-a",
+    "dev-b",
+    "dev-c",
+    "dev-added",
+  ]);
+  // 表示の結果が first-render と follow-up で違えば FAIL（K6/4-N13 と同じ）。
+  assert.equal(
+    k66Quality("G-02/base", (repeat) =>
+      repeat === 2
+        ? ["first-render", { finalSceneIds: ["dev-a", "dev-b", "dev-added"] }]
+        : repeat % 2 === 0
+          ? ["first-render"]
+          : ["follow-up"],
+    ).reason,
+    "displayed-samples-differ",
+  );
+});
+
+test("K6/6-N13a: 窓内に合流して Graph が表示に寄与した（edgeCount 1 以上）のに条件を欠いた親で、Scene の一覧が R+IR と違えば品質 FAIL（1% の許容は効かない）", () => {
+  // 30 件中 1 件だけ（1% の許容 0 件の外でなく、許容があっても FAIL になる形）。
+  const result = k66Quality("G-02/base", (repeat) =>
+    repeat === 7
+      ? ["first-render", {}, { parent: { contribution: null } }]
+      : ["first-render"],
+  );
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "graph-contributed-parent-not-counted-as-first-render",
+  );
+  assert.deepEqual(result.repeats, [7]);
+  assert.deepEqual(result.firstRenderFails, ["FR7:no-contribution-record"]);
+});
+
+test("K6/6-N13b: 同上で、Scene の一覧が R+IR と同じ（path の添付だけを足す。G-06 の形）でも品質 FAIL", () => {
+  const hybridList = ["dev-a", "dev-b", "dev-c"];
+  const result = k66Quality(
+    "G-02/base",
+    (repeat) =>
+      repeat === 3
+        ? [
+            "first-render",
+            { finalSceneIds: hybridList },
+            { parent: { contribution: null } },
+          ]
+        : ["first-render"],
+    hybridList,
+  );
+  assert.equal(result.status, "fail");
+  assert.equal(
+    result.reason,
+    "graph-contributed-parent-not-counted-as-first-render",
+  );
+  assert.deepEqual(result.repeats, [3]);
+});
+
+test("K6/6 変える点 6: Graph が合流したが edgeCount 0 の親、または宣言が used でない親は『寄与した』に当たらず、この FAIL にしない", () => {
+  // edgeCount 0: 寄与なし（FR-7 の no-edge で数えないが、表示に Graph は混ざらない）。
+  const empty = k66Quality("G-02/base", (repeat) =>
+    repeat === 7
+      ? [
+          "first-render",
+          {
+            graph: { edgeCount: 0 },
+            finalSceneIds: ["dev-a", "dev-b", "dev-c"],
+          },
+        ]
+      : ["first-render"],
+  );
+  assert.notEqual(
+    empty.reason,
+    "graph-contributed-parent-not-counted-as-first-render",
+  );
+  // 宣言が used でない（null）親: 製品が Graph を使ったと宣言していないので寄与に当たらない。
+  // first-render にも数えられない（FR-3、FR-5）が、この FAIL にはならない（X10 の記録の欠けの扱い）。
+  const undeclared = k66Quality("G-02/base", (repeat) =>
+    repeat === 7
+      ? ["first-render", {}, { parent: { declaration: null } }]
+      : ["first-render"],
+  );
+  assert.notEqual(
+    undeclared.reason,
+    "graph-contributed-parent-not-counted-as-first-render",
+  );
+  // joined でも Graph の outcome が graph-ready でない記録は『Graph を受けて表示に寄与した』に当たらない。
+  const notReady = k66Quality("G-02/base", (repeat) =>
+    repeat === 7
+      ? ["first-render", { graph: { outcome: "graph-late" } }]
+      : ["first-render"],
+  );
+  assert.notEqual(
+    notReady.reason,
+    "graph-contributed-parent-not-counted-as-first-render",
+  );
+});
+
 test("a joined-but-late sample within tolerance makes the variant HOLD boundary-disagreement", () => {
   const result = quality("G-02/base", (r) =>
     r === 6
@@ -674,7 +858,7 @@ test("a joined-but-late sample within tolerance makes the variant HOLD boundary-
             joined: true,
             source: "worker",
             revalidation: "passed",
-            arrivedAt: 20.845,
+            arrivedAt: 10 + GRAPH_EVAL_D_MS + 0.005,
           },
         }
       : {},

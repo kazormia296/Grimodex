@@ -22,6 +22,9 @@ import {
   D2A_MODES,
   FROZEN_FIXTURE_SHA256,
   FROZEN_MATERIAL_SHA256,
+  GRAPH_EVAL_B_MS,
+  GRAPH_EVAL_D_MS,
+  GRAPH_EVAL_HYBRID_P95_LIMIT_MS,
   K62_FREEZE,
   K64_FREEZE,
   K64_HOOK_CONSUMER_RUNNER,
@@ -29,11 +32,15 @@ import {
   K64_T_LATE_MS,
   K64_T_SHOW_MS,
   K64_W_F_MS,
+  K65_FREEZE,
+  K66_FREEZE,
+  K67_FREEZE,
   WINDOW_SAMPLE_INTERVAL_MS,
   devVariant,
   variantByKey,
 } from "./constants.mjs";
 import { isCollectedFacts } from "./admission-facts.mjs";
+import { evidenceFieldErrors, plaintextErrors } from "./evidence-fields.mjs";
 import { F6_FORMAL_BASIS, assessCandidateRegime } from "./followup.mjs";
 import {
   PROCEDURE_VERSION,
@@ -403,12 +410,20 @@ export function assertElectronLaunch({ env, argv = [], xvfbDisplay, netns }) {
  * a descriptor whose freezeCommit is null refuses it (fail closed). `freeze`
  * defaults to K64_FREEZE; only the tests pass another descriptor
  * (DR-CP4-T14-1).
+ *
+ * K6/5 変える点 7 / K6/5-N3: the /5 row stands on the /4 bytes, so a formal
+ * Graph receipt's head also carries the K6/5 freeze commit and bytes
+ * (`head.k65`, the pinned K65_FREEZE). A receipt without it, or one started
+ * before the /5 freeze, is refused; `freeze65` is for the tests only.
  */
 export function receiptHeadErrors(
   head,
   runKind,
   fixtureKind,
   freeze = K64_FREEZE,
+  freeze65 = K65_FREEZE,
+  freeze66 = K66_FREEZE,
+  freeze67 = K67_FREEZE,
 ) {
   const errors = [];
   if (head?.k62?.freezeCommit !== K62_FREEZE.commit)
@@ -428,6 +443,62 @@ export function receiptHeadErrors(
       else if (head?.k64?.freezeCommit !== freeze.freezeCommit)
         errors.push(
           "head.k64.freezeCommit must be the pinned K6/4 freeze commit",
+        );
+    }
+  }
+  if (formalGraph || head?.k65 !== undefined) {
+    if (head?.k65?.sha256 !== freeze65.sha256)
+      errors.push("head.k65.sha256 must be the K6/5 bytes (K6/5-N3)");
+    commitErrors(errors, head?.k65?.freezeCommit, "head.k65.freezeCommit");
+    if (formalGraph) {
+      if (freeze65.freezeCommit === null)
+        errors.push(
+          "[precheck] the K6/5 freeze commit is not pinned (変える点 7); a formal Graph receipt is refused",
+        );
+      else if (head?.k65?.freezeCommit !== freeze65.freezeCommit)
+        errors.push(
+          "head.k65.freezeCommit must be the pinned K6/5 freeze commit (K6/5-N3)",
+        );
+    }
+  }
+  // K6/6 変える点 8 / K6/6-N9: the /6 row stands on the /4 and /5 bytes, so a
+  // formal Graph receipt's head also carries the K6/6 freeze commit and bytes
+  // (`head.k66`, the pinned K66_FREEZE). A receipt without it, or one started
+  // before the /6 freeze (s6r1 included), is refused. A descriptor whose
+  // `freezeCommit` is `null` refuses every formal receipt (fail closed).
+  if (formalGraph || head?.k66 !== undefined) {
+    if (head?.k66?.sha256 !== freeze66.sha256)
+      errors.push("head.k66.sha256 must be the K6/6 bytes (K6/6-N9)");
+    commitErrors(errors, head?.k66?.freezeCommit, "head.k66.freezeCommit");
+    if (formalGraph) {
+      if (freeze66.freezeCommit === null)
+        errors.push(
+          "[precheck] the K6/6 freeze commit is not pinned (変える点 8); a formal Graph receipt is refused",
+        );
+      else if (head?.k66?.freezeCommit !== freeze66.freezeCommit)
+        errors.push(
+          "head.k66.freezeCommit must be the pinned K6/6 freeze commit (K6/6-N9)",
+        );
+    }
+  }
+  // K6/7 変える点 8 / K6/7-N9′: the /7 row stands on the /4, /5 and /6 bytes,
+  // so a formal Graph receipt's head also carries the K6/7 freeze commit and
+  // bytes (`head.k67`, the pinned K67_FREEZE). A receipt without it, or one
+  // started before the /7 freeze (s6r1, s7r1 and s7r2 included), is refused.
+  // A descriptor whose `freezeCommit` is `null` refuses every formal receipt
+  // (fail closed).
+  if (formalGraph || head?.k67 !== undefined) {
+    if (head?.k67?.sha256 !== freeze67.sha256)
+      errors.push("head.k67.sha256 must be the K6/7 bytes (K6/7-N9′)");
+    commitErrors(errors, head?.k67?.freezeCommit, "head.k67.freezeCommit");
+    if (formalGraph) {
+      if (freeze67.freezeCommit === null)
+        errors.push(
+          "[precheck] the K6/7 freeze commit is not pinned (変える点 8); a formal Graph receipt is refused",
+        );
+      else if (head?.k67?.freezeCommit !== freeze67.freezeCommit)
+        errors.push(
+          "head.k67.freezeCommit must be the pinned K6/7 freeze commit (K6/7-N9′)",
         );
     }
   }
@@ -684,6 +755,17 @@ function k64SettingsErrors(errors, value, bound = {}) {
     errors.push(
       `N17: settings.k64 must carry W_f ${K64_W_F_MS} ms, T_late ${K64_T_LATE_MS} ms and T_show ${K64_T_SHOW_MS} ms as frozen (narrowing needs a new procedure-file version and review, widening a new draftRef; neither is supported here)`,
     );
+  // K6/5-N1・N4 (変える点 1・4): D, B and the Hybrid p95 limit are the
+  // contract's in the record itself, whatever the procedure file says.
+  for (const [key, expected] of [
+    ["dMs", GRAPH_EVAL_D_MS],
+    ["bMs", GRAPH_EVAL_B_MS],
+    ["hybridP95LimitMs", GRAPH_EVAL_HYBRID_P95_LIMIT_MS],
+  ])
+    if (value?.[key] !== expected)
+      errors.push(
+        `K6/5-N1/N4: settings.k64.${key} must be the contract's ${expected} (D=${GRAPH_EVAL_D_MS} ms, B=${GRAPH_EVAL_B_MS} ms, Hybrid p95 limit ${GRAPH_EVAL_HYBRID_P95_LIMIT_MS} ms; the /5 row is not judged with another value)`,
+      );
   if (
     !Number.isInteger(value?.r1r4WaitMs) ||
     value.r1r4WaitMs <= 0 ||
@@ -723,7 +805,11 @@ function k64SettingsErrors(errors, value, bound = {}) {
  * Validates the §7.2 minimum set of one run receipt. Returns error strings;
  * `assertCp4Receipt` throws them as `[precheck]`.
  */
-export function validateCp4Receipt(receipt, bound = {}) {
+export function validateCp4Receipt(receipt, bound = {}, deps = {}) {
+  // `deps.freeze66` and `deps.freeze67` are the K6/6 and K6/7 freeze
+  // descriptors, for the tests only (the defaults are the pinned K66_FREEZE
+  // and K67_FREEZE).
+  const { freeze66 = K66_FREEZE, freeze67 = K67_FREEZE } = deps;
   const errors = [];
   if (receipt?.schemaVersion !== CP4_RECEIPT_SCHEMA)
     errors.push(`schemaVersion must be ${CP4_RECEIPT_SCHEMA}`);
@@ -759,7 +845,15 @@ export function validateCp4Receipt(receipt, bound = {}) {
   } else if (receipt?.fixture !== undefined && receipt.fixture !== null)
     errors.push("the existing 24 queries carry no G-case fixture");
   errors.push(
-    ...receiptHeadErrors(receipt?.head, receipt?.runKind, variant?.kind),
+    ...receiptHeadErrors(
+      receipt?.head,
+      receipt?.runKind,
+      variant?.kind,
+      K64_FREEZE,
+      K65_FREEZE,
+      freeze66,
+      freeze67,
+    ),
   );
 
   const candidate = receipt?.candidate;
@@ -814,8 +908,12 @@ export function validateCp4Receipt(receipt, bound = {}) {
         ...(Array.isArray(receipt?.requeries) ? receipt.requeries : []),
       ].filter(
         (row) =>
-          row?.followUp?.child &&
-          row.followUp.child.contributionBasis !== F6_FORMAL_BASIS,
+          (row?.followUp?.child &&
+            row.followUp.child.contributionBasis !== F6_FORMAL_BASIS) ||
+          // K6/6 FR-7: the parent's own contribution is the same unit.
+          (row?.followUp?.parent?.contribution &&
+            row.followUp.parent.contribution.contributionBasis !==
+              F6_FORMAL_BASIS),
       ).length;
       if (sceneLevel > 0)
         errors.push(
@@ -1006,11 +1104,19 @@ export function validateCp4Receipt(receipt, bound = {}) {
     }
   }
   if (!receipt?.verdict?.outcome) errors.push("verdict.outcome is required");
+  // Prereg v3 §4 (Q6): the four evidence items' fields are ranges, hashes,
+  // lengths and IDs only; a receipt that carries plain text is refused. The
+  // shapes are always checked; the scan for the fixture's texts runs when the
+  // caller hands them (`bound.plaintextNeedles`; the formal writer always
+  // does). A field that is missing is not an error here (the verdict holds).
+  errors.push(...evidenceFieldErrors(receipt));
+  if (bound.plaintextNeedles !== undefined)
+    errors.push(...plaintextErrors(receipt, bound.plaintextNeedles));
   return errors;
 }
 
-export function assertCp4Receipt(receipt, bound = {}) {
-  const errors = validateCp4Receipt(receipt, bound);
+export function assertCp4Receipt(receipt, bound = {}, deps = {}) {
+  const errors = validateCp4Receipt(receipt, bound, deps);
   if (errors.length > 0)
     throw new Error(`[precheck] CP-4 receipt invalid: ${errors.join("; ")}`);
   return receipt;

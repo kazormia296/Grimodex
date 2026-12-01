@@ -1,10 +1,12 @@
-# cargo audit exceptions. Each exception is scoped, expires, and is asserted by
-# scripts/release-workflows.test.mjs ("scopes the Rust audit exception").
+# cargo audit exceptions. None are in force: an exception needs its own scope,
+# reason and expiry, and asserted by scripts/release-workflows.test.mjs
+# ("keeps the Rust audit exception list empty ...").
 #
-# 現在、有効な例外は無い。以前の zip 4.6.1（RUSTSEC-2026-0367〜0369）は、
-# frozen legacy の Tauri shell の tauri-plugin-updater の `zip` feature を外して
-# 依存ごと解消した（src-tauri/Cargo.toml を参照）。
-# 例外を追加するときは、対象・理由・期限（expires-at）を必ずここに書き、
-# scripts/release-workflows.test.mjs の期待値も合わせる。
+# RUSTSEC-2026-0459 / CVE-2026-119375 (libsqlite3-sys 0.38.1 bundled SQLite
+# < 3.54.0: a process that opens a database file together with a sibling -wal
+# file whose page size differs from the database's can read uninitialized
+# page-cache memory) was excepted until rusqlite 0.41 (libsqlite3-sys 0.39.1,
+# bundled SQLite 3.54.1) was locked in both Cargo.lock files (DR-DBC-4,
+# docs/plans/nir1-lane-decisions/db-connection-decisions.md).
 [advisories]
 ignore = []

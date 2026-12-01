@@ -14,8 +14,44 @@ const DIST_DIR = path.resolve("dist/assets");
  * reviewed change and can never cross the absolute product ceiling.
  */
 export const INITIAL_JS_GRAPH_BUDGET = {
-  baseline: { rawBytes: 4_230_233, gzipBytes: 1_333_359 },
-  allowance: { rawBytes: 32_768, gzipBytes: 16_384 },
+  baseline: { rawBytes: 3_803_500, gzipBytes: 1_195_200 },
+  // raw の allowance を 98,304 → 99,328（+1,024）に上げた（2026-11-25、Work Layer の旗を開ける PR）。旗を開けた製品 build は、
+  // 先に lazy 化・不要な code の除去（旗が閉じた build で live の hook と review 画面の host を build が取り除く形。P4）を
+  // したうえで、raw 3,902,762（上限 3,901,804 を 958 超える。gzip は 1,229,130 で余裕あり）。master（#1112 まで）単独は
+  // 3,901,509 で、増分は 1,253。内訳は、live の hook と review 画面の host の殻が初期 graph に入る分。live の読み口の chunk が
+  // 共有 chunk を 2 つに割る分（468）は、読み口が codexStore を呼び手の hook から受ける形にして無くした。
+  // 実効の上限は raw 3,902,828 で、absoluteMax（3,903,000）の内側（残り 66）。ユーザーの 2026-10-25 の指示（lazy 化が先、
+  // 足りない分だけ最小限を、独立した commit で緩める）に沿う。
+  // raw の allowance を 99,328 → 100,728（+1,400）に、absoluteMax を 3,903,000 → 3,904,300 に上げた（2026-11-25、年表の
+  // 開示シーンの印の R1）。作者が開示シーンを選んだ出来事に、AI の読み道具が印を添える。道具の説明の文（約 290 byte）と、
+  // 初期 graph に元からある読みの core の呼び出し側が増える。印の処理は関数 1 つにまとめて 477 byte 減らした。残る専用の
+  // module は約 0.4 KB で、動的 import に分けても wrapper を引くとほとんど減らないので分けなかった。実測 raw 3,904,178
+  // （master 単独の CI の実測は 3,902,768。gzip は 1,229,519 で余裕あり）。実効の上限は raw 3,904,228（残り 50）。
+  // ユーザーの 2026-10-25 の指示（lazy 化が先、足りない分だけ最小限を、独立した commit で緩める）に沿う。
+  // raw の allowance を 100,728 → 101,378（+650）に、absoluteMax を 3,904,300 → 3,904,950 に上げた（2026-11-25、開示シーンの
+  // 印の R2）。自動のまとめと get_chronicle_state の印の処理と、まとめに添える ja／en の 2 文（まとめの module は
+  // 初期 graph にある）の分。判定の重複を 1 つにまとめたうえで、実測 raw 3,904,831（gzip は 1,229,767 で余裕あり）。
+  // 実効の上限は raw 3,904,878（残り 47）。10-25 の指示（lazy 化が先、足りない分だけ最小限を独立した commit で）に沿う。
+  // raw と gzip の allowance をそれぞれ +2,048 上げ、absoluteMax も合わせた（2026-11-25、ユーザー確認「一度だけ余裕を取る」、
+  // contracts の user-confirmation-2026-11-25-startup-graph-headroom.md）。R1・R2 のあと上限の残りが毎回 10〜50 byte しかなく、
+  // 同時に進む PR（年表の R3、M4 の変更レビューの欄、出力打ち切りの直し）が同じ残りを取り合って、後の PR ごとに測り直しと
+  // 緩和が要っていたため。raw allowance 101,378 → 103,426、absoluteMax 3,904,950 → 3,907,000（実効の上限 3,906,926）。
+  // gzip allowance 36,864 → 38,912、absoluteMax 1,232,000 → 1,234,100（実効の上限 1,234,100）。以後も各 PR は増分を本文に
+  // 書き、lazy にできるものは先に lazy にする（10-25 の指示は残る）。余裕を使い切ったら、またユーザーに伺う。
+  // 2026-11-27（#1191）：raw allowance を 103,426 → 105,443 → 106,692（合計 +3,266 byte）、absoluteMax を
+  // 3,907,000 → 3,910,192 に上げた。増分は #1185（chatTurnStoreActions の移動 +2,229）、#1189（+636）、#1190（+1,243）。
+  // lazy 化は 3 通り試して減らなかった。上の「余裕を使い切ったら、またユーザーに伺う」に反して先に merge したため、
+  // 後からユーザーに伺い「この緩和でよい」の回答を得た（2026-11-27）。次に使い切ったら、緩める前に伺う。
+  // #1190 の Markdown 変換を小さい共有 module に分けたが、toolExecutors も初期 graph にあり実測 raw は 3,909,936。
+  // 旧実効上限 3,908,943 を 993 byte 超えるため、測定値＋256 byte の 3,910,192 を新上限とする。
+  // 2026-11-27（CED/1 の切り替え）：raw allowance を 106,692 → 109,988（+3,296）、absoluteMax を 3,910,192 → 3,913,488 に、
+  // gzip allowance を 38,912 → 39,716（+804）、absoluteMax を 1,234,100 → 1,234,916 に上げた。年表の出来事の前後を日時で
+  // 比べる本体（chronicleOrder、2,396 byte）が、AI の文脈を組む処理（初期 graph）から同期で使われ、初期 graph に入るため。
+  // 残りは呼び手の chatStore（+430）など。年表のまとめを動的 import にする形を試したが、別の経路からも初期 graph に読まれて
+  // いて raw +1,119 に増えたので採らなかった。実測 raw 3,913,232・gzip 1,234,660（ローカル。master の CI の実測 3,909,936 と
+  // ローカルの値が一致する build）に 256 byte を足して新上限とする。上の「次に使い切ったら、緩める前に伺う」に沿って、
+  // 緩める前にユーザーに伺い「最小限ゆるめる」の回答を得た（2026-11-27）。次に使い切ったら、また緩める前に伺う。
+  allowance: { rawBytes: 109_988, gzipBytes: 39_716 },
   // raw は 4_250_000 から 700 byte だけ上げた。チャット入力の書きかけを session／project の
   // 削除と一緒に消す処理（chatInputDraftPurge.ts）が初期 graph の store に入るため
   // （実測 raw 4,249,993 → 4,250,669 で +676、gzip 1,342,871 → 1,343,227 で +356）。
@@ -35,12 +71,47 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // raw は 4_261_500 から 200 byte だけ上げた。日本語の画面に英語のまま残っていた 14 件の
   // 訳を ja.json（初期 graph）に入れたため。日本語は UTF-8 で 1 文字 3 byte になる（実測
   // raw 4,261,421 → 4,261,613 で +192、gzip は上限の内側）。
-  absoluteMax: { rawBytes: 4_261_700, gzipBytes: 1_350_000 },
+  // raw は baseline と上限の両方を 16,900 byte、gzip は baseline を 4,700 byte・上限を
+  // 4,500 byte 上げた。レイアウトの動き（リージョンの引き出し、slot・band の開閉、
+  // パネル切替、stripe のアイコンの FLIP、外形のモーフの記録、パネルの先読み）が
+  // 初期 graph の layout に入るため（同じ toolchain で master と比べた実測 raw
+  // 4,261,696 → 4,278,090 で +16,394、gzip 1,348,183 → 1,353,791 で +5,608）。
+  // 先に lazy にできる分は外した: motion の命令的な animate() をやめて宣言的な
+  // motion.div と WAAPI にし（-7.5 KB）、外形のモーフの本体とドラッグのゴーストを
+  // 動的 import にした。残りは毎 commit の矩形の記録と比較で、初期 graph に要る。
+  // raw は baseline を 3,767 byte・上限を 3,800 byte、gzip は baseline を 741 byte・
+  // 上限を 700 byte 上げた。エディタの動き（タブの下線・ドロップ線・並べ替えの FLIP、
+  // 本文の skeleton の遅れとフェード、分割の開閉の clip、折りたたみの高さ）が初期
+  // graph の editor／tree／layout に入るため（CI の実測で master #849 の
+  // raw 4,278,161 → 4,281,883 で +3,722、gzip 1,353,852 → 1,355,042 で +1,190）。
+  // 設定ダイアログ（カテゴリの背景・本文の寄せ）は lazy chunk なので含まない。
+  // どれも描く時点で要る小さな hook と部品で、後から読む形にできる大きな本体は無い。
+  // ここまでが、上限を少しずつ上げてきた記録（旧 baseline raw 4,250,900／gzip 1,338,800、
+  // 旧上限 raw 4,282,400／gzip 1,355,200）。
+  //
+  // 起動時に要らないものを初期 graph から外し、baseline と上限を下げた（同じ toolchain の
+  // 実測で raw 4,281,883 → 3,803,402 で -478,481、gzip 1,354,989 → 1,195,161 で -159,828）。
+  // 外したもの: 英語の辞書（英語の画面でだけ読む）、利用規約の同意ダイアログと Markdown の
+  // 描画（同意が要るときだけ読む）、gsap（パネルの強調と節目の演出で初めて読む）、撮影用の
+  // 校閲デモの文面。これらが初期 graph に戻らないことは FORBIDDEN_INITIAL_JS で検査する。
+  // 上限は旧上限より raw 379,400／gzip 123,200 低い。allowance は raw 32,768 → 98,304、
+  // gzip 16,384 → 36,864 に広げた。機能を足すたびに数百 byte ずつ上限を上げる運用を
+  // やめるためで、広げても実効の上限（baseline＋allowance）は旧上限よりずっと低い。
+  absoluteMax: { rawBytes: 3_913_488, gzipBytes: 1_234_916 },
 };
-const INITIAL_CSS_MAX_BYTES = 240_000;
-const INITIAL_CSS_MAX_GZIP_BYTES = 42_000;
-const INITIAL_FONT_MAX_BYTES = 4_250_000;
-const TOTAL_FONT_MAX_BYTES = 18_500_000;
+// 既定フォント (Noto Serif JP / M PLUS 1) の CSS を含む。可変フォントに移行したため、
+// 従来の「japanese 全体を 1 face」から「約 120 の unicode-range slice」になり CSS は
+// 大きくなった（raw 約 +200 KB）。代わりにフォント本体は使う slice だけを取得する。
+const INITIAL_CSS_MAX_BYTES = 440_000;
+const INITIAL_CSS_MAX_GZIP_BYTES = 115_000;
+// 起動時の CSS が参照するフォント file の合計（実際に取得するのは unicode-range で
+// 必要な slice だけなので、これは取得量の上限ではなく参照の上限）。可変フォント
+// (Noto Serif JP 7.5 MB + M PLUS 1 2.7 MB の全 slice) への移行で参照が増えた。
+const INITIAL_FONT_MAX_BYTES = 10_500_000;
+// 可変フォントへの移行 (Noto Serif JP / M PLUS 1 / Literata) で配布サイズは
+// 約 +6.3 MB（従来の「japanese」subset より収録字種が広い全字種の可変版）。
+// 実行時に取得するのは使う slice だけで、起動時の取得量 (INITIAL_FONT_MAX_BYTES) は別に守る。
+const TOTAL_FONT_MAX_BYTES = 24_000_000;
 const DEFAULT_FONT_CSS_PATTERNS = [
   /^notoSerifJp-[^/]+\.css$/,
   /^mPlus1-[^/]+\.css$/,
@@ -173,6 +244,56 @@ function checkAssetSet(label, names, maxBytes, maxGzipBytes) {
   return measured;
 }
 
+/**
+ * 起動時には要らないので後から読むことにした chunk。初期 graph（HTML が直接読む
+ * script と modulepreload）に戻っていたら、合計が上限の内側でも失敗にする。
+ */
+export const FORBIDDEN_INITIAL_JS = [
+  [/^en-[^/]+\.js$/, "英語の辞書（src/locales/en.json）"],
+  [/^gsap-[^/]+\.js$/, "gsap（src/lib/gsap.ts を含む）"],
+  [/^EulaConsentDialog-[^/]+\.js$/, "利用規約の同意ダイアログ"],
+  [/^MarkdownDoc-[^/]+\.js$/, "Markdown の描画（react-markdown）"],
+  [/^screenshotSeedContent-[^/]+\.js$/, "撮影用の校閲デモの文面"],
+];
+
+export function findForbiddenInitialJs(names) {
+  return names.flatMap((name) =>
+    FORBIDDEN_INITIAL_JS.filter(([pattern]) => pattern.test(name)).map(
+      ([, description]) => `${name}: ${description}`,
+    ),
+  );
+}
+
+/**
+ * 名前の検査だけでは、module が別の名前の chunk に併合されて戻った場合を見逃す。
+ * そこで、その module にしか無い文字列が初期 graph の chunk の中に無いことも確かめる。
+ * 目印が古くなって検査が空振りしないよう、dist のどこかには在ることも確かめる。
+ */
+export const FORBIDDEN_INITIAL_JS_MARKERS = [
+  ["GSAP target", "gsap"],
+  ["legal.eula.agreeCheckbox", "利用規約の同意ダイアログ"],
+  ["akane:foreign-memory:scene-1", "撮影用の校閲デモの文面"],
+];
+
+export function checkForbiddenInitialMarkers(initialSources, allSources) {
+  const problems = [];
+  for (const [marker, description] of FORBIDDEN_INITIAL_JS_MARKERS) {
+    const inInitial = initialSources
+      .filter(({ source }) => source.includes(marker))
+      .map(({ name }) => name);
+    if (inInitial.length > 0) {
+      problems.push(
+        `${description} が初期 graph に入っている（目印 "${marker}"）: ${inInitial.join(", ")}`,
+      );
+    } else if (!allSources.some(({ source }) => source.includes(marker))) {
+      problems.push(
+        `${description} の目印 "${marker}" が dist のどの chunk にも無い（目印を更新する）`,
+      );
+    }
+  }
+  return problems;
+}
+
 const lazyBudgets = [
   [/^SettingsDialog-[^/]+\.js$/, 240_000, 60_000],
   [/^MapPanel-[^/]+\.js$/, 340_000, 100_000],
@@ -194,6 +315,22 @@ export function main() {
     initialJsBudget.rawBytes,
     initialJsBudget.gzipBytes,
   );
+  const forbidden = findForbiddenInitialJs(htmlAssets.js);
+  const readJs = (name) => ({
+    name,
+    source: readFileSync(path.join(DIST_DIR, name), "utf8"),
+  });
+  forbidden.push(
+    ...checkForbiddenInitialMarkers(
+      htmlAssets.js.map(readJs),
+      files.filter((file) => file.endsWith(".js")).map(readJs),
+    ),
+  );
+  if (forbidden.length > 0) {
+    throw new Error(
+      `initial JS graph contains chunks that must stay lazy:\n${forbidden.join("\n")}`,
+    );
+  }
   console.log(
     `[perf-budget] initial JS graph ratchet: baseline(raw=${INITIAL_JS_GRAPH_BUDGET.baseline.rawBytes}, gzip=${INITIAL_JS_GRAPH_BUDGET.baseline.gzipBytes}), allowance(raw=${INITIAL_JS_GRAPH_BUDGET.allowance.rawBytes}, gzip=${INITIAL_JS_GRAPH_BUDGET.allowance.gzipBytes}), absolute(raw=${INITIAL_JS_GRAPH_BUDGET.absoluteMax.rawBytes}, gzip=${INITIAL_JS_GRAPH_BUDGET.absoluteMax.gzipBytes})`,
   );

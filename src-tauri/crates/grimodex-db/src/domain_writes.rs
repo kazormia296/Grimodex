@@ -1495,6 +1495,20 @@ pub struct ProjectCreatePayload {
     pub target_readers: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// SDEF/1 R12: the only way a project starts with a Scene Scope default.
+    /// Absent (the evaluation harnesses, migration, generic import) means no
+    /// default. Omitted from serialization when absent so the idempotency
+    /// fingerprint of every request without it is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_scope_default: Option<ProjectSceneScopeDefaultInit>,
+}
+
+/// The closed set of project-creation defaults (SDEF/1 R12). Any other value
+/// is refused by deserialization; the renderer cannot carry a Scope value here.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum ProjectSceneScopeDefaultInit {
+    #[serde(rename = "main-line")]
+    MainLine,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1757,6 +1771,19 @@ pub fn project_create(db: &Database, payload: ProjectCreatePayload) -> anyhow::R
         // append so the epoch has an immutable creation-event lineage, and
         // before the idempotency receipt so the entire bootstrap is atomic.
         mint_c2zc_project_birth_epoch_in_tx(&tx, &payload.project_id, &payload.event_uid)?;
+        // SDEF/1 R12: the default is written in the project's own transaction,
+        // after the registry (with the main-line vocabulary, R13) and the project's
+        // own creation event, so `project.create` stays the project's first event.
+        if let Some(ProjectSceneScopeDefaultInit::MainLine) = payload.scene_scope_default {
+            crate::narrative_extraction::write_main_line_project_default_in_tx(
+                &tx,
+                &payload.project_id,
+                &payload.request_id,
+                &payload.session_id,
+                &format!("{}:scene-scope-default", payload.event_uid),
+                &payload.updated_at,
+            )?;
+        }
         let mut response = project;
         response
             .as_object_mut()
@@ -2307,7 +2334,7 @@ pub fn publish_scan_staging_project(
         conflict_marker: "SCAN_STAGING_PROJECT_PUBLISH_REQUEST_CONFLICT",
     };
 
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |tx| {
             if let Some(response) = load_idempotent_response(tx, &idempotency_request)? {
                 return Ok(response);
@@ -2468,6 +2495,247 @@ pub struct TreeNodeCreatePayload {
     pub canonical_payload: Option<Value>,
 }
 
+/// DR-UND-1: columns of a deleted tree node that `tree_node_create` does not
+/// write, restored by a delete's Undo. Nested under `restoreState` so an
+/// ordinary create cannot pass them by mistake and an unknown key is rejected
+/// (`deny_unknown_fields`) instead of silently dropped. `null` and a missing
+/// key both mean "leave the column as the INSERT wrote it" (the INSERT's
+/// defaults are NULL, `'none'` and `'exact'`, so a NULL day or minute needs no
+/// write).
+///
+/// The seven `chronicle*` keys are one group (the Scene's date range, with
+/// start, end and precision meaning something only together): either none of
+/// them is present or all three NOT NULL ones (`chronicleStartGranularity`,
+/// `chronicleEndGranularity`, `chroniclePrecision`) are, and the group is
+/// checked for shape (see `validate_chronicle_group`).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TreeNodeRestoreState {
+    #[serde(default)]
+    pub intent: Option<String>,
+    #[serde(default)]
+    pub story_time_order: Option<String>,
+    #[serde(default)]
+    pub story_time_label: Option<String>,
+    #[serde(default)]
+    pub pov_character_id: Option<String>,
+    #[serde(default)]
+    pub location_id: Option<String>,
+    #[serde(default)]
+    pub context_mode: Option<String>,
+    #[serde(default)]
+    pub aliases: Option<String>,
+    #[serde(default)]
+    pub excluded_aliases: Option<String>,
+    #[serde(default)]
+    pub unplaced_beats_doc: Option<String>,
+    #[serde(default)]
+    pub unplaced_beat_preview: Option<String>,
+    #[serde(default)]
+    pub placed_beat_preview: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub chronicle_start_time: Option<i64>,
+    #[serde(default)]
+    pub chronicle_start_minute: Option<i64>,
+    #[serde(default)]
+    pub chronicle_start_granularity: Option<String>,
+    #[serde(default)]
+    pub chronicle_end_time: Option<i64>,
+    #[serde(default)]
+    pub chronicle_end_minute: Option<i64>,
+    #[serde(default)]
+    pub chronicle_end_granularity: Option<String>,
+    #[serde(default)]
+    pub chronicle_precision: Option<String>,
+}
+
+/// Wire shape of `tree_node_create`: the unchanged payload plus the optional
+/// nested `restoreState`. The payload struct itself is not widened (it is built
+/// by name in many tests and lanes). `skip_serializing_if` keeps the request
+/// fingerprint of every create without `restoreState` byte-identical.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeNodeCreateWire {
+    #[serde(flatten)]
+    pub payload: TreeNodeCreatePayload,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_state: Option<TreeNodeRestoreState>,
+}
+
+/// `restoreState` wire key -> `tree_nodes` column, for the columns an Undo of a
+/// delete writes after the INSERT (`version`, `updated_at` and `char_count` are
+/// deliberately not restored: the Source token `v{version}@{updated_at}` must
+/// never return to an earlier value). Same names as `TREE_NODE_PATCH_COLUMNS`.
+pub(crate) const TREE_NODE_RESTORE_COLUMNS: [(&str, &str); 19] = [
+    ("intent", "intent"),
+    ("storyTimeOrder", "story_time_order"),
+    ("storyTimeLabel", "story_time_label"),
+    ("povCharacterId", "pov_character_id"),
+    ("locationId", "location_id"),
+    ("contextMode", "context_mode"),
+    ("aliases", "aliases"),
+    ("excludedAliases", "excluded_aliases"),
+    ("unplacedBeatsDoc", "unplaced_beats_doc"),
+    ("unplacedBeatPreview", "unplaced_beat_preview"),
+    ("placedBeatPreview", "placed_beat_preview"),
+    ("createdAt", "created_at"),
+    ("chronicleStartTime", "chronicle_start_time"),
+    ("chronicleStartMinute", "chronicle_start_minute"),
+    ("chronicleStartGranularity", "chronicle_start_granularity"),
+    ("chronicleEndTime", "chronicle_end_time"),
+    ("chronicleEndMinute", "chronicle_end_minute"),
+    ("chronicleEndGranularity", "chronicle_end_granularity"),
+    ("chroniclePrecision", "chronicle_precision"),
+];
+
+/// Largest magnitude a JavaScript number carries exactly (Main's
+/// `Number.isSafeInteger`); a day or minute beyond it never came from a row.
+const RESTORE_MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+impl TreeNodeRestoreState {
+    fn wire_values(&self) -> Vec<(&'static str, Option<Value>)> {
+        let text = |value: &Option<String>| value.clone().map(Value::String);
+        let number = |value: &Option<i64>| value.map(Value::from);
+        vec![
+            ("intent", text(&self.intent)),
+            ("storyTimeOrder", text(&self.story_time_order)),
+            ("storyTimeLabel", text(&self.story_time_label)),
+            ("povCharacterId", text(&self.pov_character_id)),
+            ("locationId", text(&self.location_id)),
+            ("contextMode", text(&self.context_mode)),
+            ("aliases", text(&self.aliases)),
+            ("excludedAliases", text(&self.excluded_aliases)),
+            ("unplacedBeatsDoc", text(&self.unplaced_beats_doc)),
+            ("unplacedBeatPreview", text(&self.unplaced_beat_preview)),
+            ("placedBeatPreview", text(&self.placed_beat_preview)),
+            ("createdAt", text(&self.created_at)),
+            ("chronicleStartTime", number(&self.chronicle_start_time)),
+            ("chronicleStartMinute", number(&self.chronicle_start_minute)),
+            (
+                "chronicleStartGranularity",
+                text(&self.chronicle_start_granularity),
+            ),
+            ("chronicleEndTime", number(&self.chronicle_end_time)),
+            ("chronicleEndMinute", number(&self.chronicle_end_minute)),
+            (
+                "chronicleEndGranularity",
+                text(&self.chronicle_end_granularity),
+            ),
+            ("chroniclePrecision", text(&self.chronicle_precision)),
+        ]
+    }
+
+    /// The Scene's date range as one group, checked for **shape** only: a day
+    /// or minute is a safe integer, a granularity and the precision are one of
+    /// the known words, and the three NOT NULL keys come together. The range's
+    /// *consistency* (an end before the start, a `time` without a day or a
+    /// minute) is deliberately not checked: an Undo puts back the row that
+    /// existed, and `tree_node_patch` writes those columns with no check at all
+    /// (so a legacy row can hold such a range); refusing it would stop the
+    /// Undo half way through a subtree. This is narrower than `tree_node_patch`
+    /// (which also takes any string as a granularity), so it widens nothing.
+    /// Nothing here looks at another row.
+    fn validate_chronicle_group(&self) -> anyhow::Result<()> {
+        let any = self.chronicle_start_time.is_some()
+            || self.chronicle_start_minute.is_some()
+            || self.chronicle_start_granularity.is_some()
+            || self.chronicle_end_time.is_some()
+            || self.chronicle_end_minute.is_some()
+            || self.chronicle_end_granularity.is_some()
+            || self.chronicle_precision.is_some();
+        if !any {
+            return Ok(());
+        }
+        let (Some(start_granularity), Some(end_granularity), Some(precision)) = (
+            self.chronicle_start_granularity.as_deref(),
+            self.chronicle_end_granularity.as_deref(),
+            self.chronicle_precision.as_deref(),
+        ) else {
+            anyhow::bail!(
+                "restoreState chronicle keys are one group: chronicleStartGranularity, chronicleEndGranularity and chroniclePrecision are required with any of them"
+            );
+        };
+        for (field, granularity) in [
+            ("chronicleStartGranularity", start_granularity),
+            ("chronicleEndGranularity", end_granularity),
+        ] {
+            anyhow::ensure!(
+                matches!(
+                    granularity,
+                    "none" | "season" | "year" | "month" | "day" | "time"
+                ),
+                "restoreState.{field} is not a supported granularity"
+            );
+        }
+        anyhow::ensure!(
+            matches!(precision, "exact" | "approx" | "unknown"),
+            "restoreState.chroniclePrecision must be exact, approx, or unknown"
+        );
+        for (field, value) in [
+            ("chronicleStartTime", self.chronicle_start_time),
+            ("chronicleStartMinute", self.chronicle_start_minute),
+            ("chronicleEndTime", self.chronicle_end_time),
+            ("chronicleEndMinute", self.chronicle_end_minute),
+        ] {
+            if let Some(value) = value {
+                anyhow::ensure!(
+                    value.unsigned_abs() <= RESTORE_MAX_SAFE_INTEGER as u64,
+                    "restoreState.{field} must be a safe integer"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Shape checks that do not need the database.
+    fn validate_shape(&self) -> anyhow::Result<()> {
+        self.validate_chronicle_group()?;
+        if let Some(mode) = self.context_mode.as_deref() {
+            anyhow::ensure!(
+                matches!(mode, "hidden" | "suppress" | "mentioned" | "always"),
+                "restoreState.contextMode must be hidden, suppress, mentioned, or always"
+            );
+        }
+        for (field, value) in [
+            ("aliases", self.aliases.as_deref()),
+            ("excludedAliases", self.excluded_aliases.as_deref()),
+        ] {
+            if let Some(value) = value {
+                let parsed: Value = serde_json::from_str(value).map_err(|_| {
+                    anyhow::anyhow!("restoreState.{field} must be a JSON array of strings")
+                })?;
+                anyhow::ensure!(
+                    parsed
+                        .as_array()
+                        .is_some_and(|items| items.iter().all(Value::is_string)),
+                    "restoreState.{field} must be a JSON array of strings"
+                );
+            }
+        }
+        if let Some(value) = self.unplaced_beats_doc.as_deref() {
+            let parsed: Value = serde_json::from_str(value).map_err(|_| {
+                anyhow::anyhow!("restoreState.unplacedBeatsDoc must be a JSON array")
+            })?;
+            anyhow::ensure!(
+                parsed.is_array(),
+                "restoreState.unplacedBeatsDoc must be a JSON array"
+            );
+        }
+        if let Some(value) = self.created_at.as_deref() {
+            // The store keeps whatever the column holds: RFC 3339 for rows the
+            // writers made, `YYYY-MM-DD HH:MM:SS` for rows SQLite defaulted.
+            anyhow::ensure!(
+                chrono::DateTime::parse_from_rfc3339(value).is_ok()
+                    || chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f").is_ok(),
+                "restoreState.createdAt must be a timestamp"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TreeNodeDeletePayload {
@@ -2616,11 +2884,76 @@ fn validate_tree_replay_target_in_tx(
             undo_journal_id
         );
     };
+    // The journal names the root of a delete (`entity_id`). An Undo re-creates the
+    // root and then every other node that delete removed, all under that one
+    // journal, so only `("create", Undo)` may also name a node the delete
+    // recorded (DR-UND-2). Redo, delete and patch stay bound to `entity_id`. The
+    // root is checked first, so re-creating it never reads the (large) record.
+    let bound = entity_kind == "tree_node"
+        && op_kind == expected_op_kind
+        && (entity_id == node_id
+            || (operation == "create"
+                && origin == NarrativeChangeOrigin::Undo
+                && recorded_subtree_contains(
+                    conn,
+                    project_id,
+                    undo_journal_id,
+                    &entity_id,
+                    node_id,
+                )?));
     anyhow::ensure!(
-        entity_kind == "tree_node" && entity_id == node_id && op_kind == expected_op_kind,
+        bound,
         "tree replay target does not match the named Undo Journal"
     );
     Ok(())
+}
+
+/// What a tree delete wrote into `undo_journal.before_json`
+/// (`{"rootId": ..., "nodes": [<row>, ...]}`): only the keys the binding reads.
+/// The rows carry whole Scene bodies, so every other key is skipped, not kept.
+#[derive(Deserialize)]
+struct RecordedTreeDelete {
+    #[serde(rename = "rootId")]
+    root_id: String,
+    nodes: Vec<RecordedTreeNode>,
+}
+
+#[derive(Deserialize)]
+struct RecordedTreeNode {
+    id: String,
+    #[serde(rename = "projectId")]
+    project_id: String,
+}
+
+/// Whether the delete named by `undo_journal_id` recorded `node_id` as one of the
+/// nodes it removed. Fails closed: a record that is missing, not JSON, of another
+/// shape, for another root, or holding a node of another project names nothing.
+fn recorded_subtree_contains(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    undo_journal_id: &str,
+    root_id: &str,
+    node_id: &str,
+) -> anyhow::Result<bool> {
+    let record = conn
+        .query_row(
+            "SELECT before_json FROM undo_journal WHERE id = ?1 AND project_id = ?2",
+            params![undo_journal_id, project_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(record) = record else {
+        return Ok(false);
+    };
+    let Ok(record) = serde_json::from_str::<RecordedTreeDelete>(&record) else {
+        return Ok(false);
+    };
+    Ok(record.root_id == root_id
+        && record
+            .nodes
+            .iter()
+            .any(|node| node.id == node_id && node.project_id == project_id))
 }
 
 fn tree_write_response(
@@ -3191,6 +3524,68 @@ fn ensure_tree_codex_reference_in_project(
     Ok(())
 }
 
+/// Resolve a restored Codex reference. The same project keeps it; a Codex entry
+/// deleted while the node was gone becomes NULL (what the foreign key's
+/// `ON DELETE SET NULL` would have produced, and it must not leave the subtree
+/// half restored); another project's entry is refused.
+fn restored_codex_reference(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    field: &str,
+    entry_id: &str,
+) -> anyhow::Result<Value> {
+    let owner = conn
+        .query_row(
+            "SELECT project_id FROM codex_entries WHERE id = ?1",
+            params![entry_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    match owner {
+        None => Ok(Value::Null),
+        Some(owner) if owner == project_id => Ok(Value::String(entry_id.to_string())),
+        Some(_) => anyhow::bail!("restoreState.{field} is not in project '{project_id}'"),
+    }
+}
+
+fn restore_tree_node_state_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    node_id: &str,
+    restore_state: &TreeNodeRestoreState,
+) -> anyhow::Result<()> {
+    let mut assignments = Vec::new();
+    let mut params = Vec::new();
+    for (wire_name, value) in restore_state.wire_values() {
+        let Some(value) = value else { continue };
+        let (_, column) = TREE_NODE_RESTORE_COLUMNS
+            .iter()
+            .find(|(wire, _)| *wire == wire_name)
+            .ok_or_else(|| anyhow::anyhow!("restoreState key '{wire_name}' has no column"))?;
+        let bound = match (wire_name, value.as_str()) {
+            ("povCharacterId" | "locationId", Some(entry_id)) => {
+                restored_codex_reference(conn, project_id, wire_name, entry_id)?
+            }
+            _ => value,
+        };
+        assignments.push(format!("{column} = ?{}", params.len() + 1));
+        params.push(bound);
+    }
+    if assignments.is_empty() {
+        return Ok(());
+    }
+    let id_param = params.len() + 1;
+    params.push(Value::String(node_id.to_string()));
+    let project_param = params.len() + 1;
+    params.push(Value::String(project_id.to_string()));
+    let sql = format!(
+        "UPDATE tree_nodes SET {} WHERE id = ?{id_param} AND project_id = ?{project_param}",
+        assignments.join(", ")
+    );
+    Database::execute_with_conn(conn, &sql, &params, "run")?;
+    Ok(())
+}
+
 pub fn tree_node_create(db: &Database, payload: TreeNodeCreatePayload) -> anyhow::Result<Value> {
     tree_node_create_with_authority(db, payload, None)
 }
@@ -3200,6 +3595,38 @@ pub fn tree_node_create_with_authority(
     payload: TreeNodeCreatePayload,
     renderer_context: Option<RendererCanonicalWriteContext>,
 ) -> anyhow::Result<Value> {
+    tree_node_create_wire_with_authority(
+        db,
+        TreeNodeCreateWire {
+            payload,
+            restore_state: None,
+        },
+        renderer_context,
+    )
+}
+
+/// `tree_node_create` including the optional `restoreState` of a delete's Undo
+/// (DR-UND-1). Without `restoreState` this is exactly the plain create.
+pub fn tree_node_create_wire_with_authority(
+    db: &Database,
+    wire: TreeNodeCreateWire,
+    renderer_context: Option<RendererCanonicalWriteContext>,
+) -> anyhow::Result<Value> {
+    let request_hash = canonical_write_payload_fingerprint("tree_node_create", &wire)?;
+    let TreeNodeCreateWire {
+        payload,
+        restore_state,
+    } = wire;
+    if let Some(restore_state) = restore_state.as_ref() {
+        // Only the Undo of a delete may use it (that Undo Journal's op_kind is
+        // checked against the target below). Redo of a create, and every
+        // Human / Import / Restore / Migration create, cannot widen a create.
+        anyhow::ensure!(
+            payload.origin == NarrativeChangeOrigin::Undo,
+            "restoreState is only accepted for undo"
+        );
+        restore_state.validate_shape()?;
+    }
     for (value, field) in [
         (&payload.id, "id"),
         (&payload.project_id, "projectId"),
@@ -3252,7 +3679,6 @@ pub fn tree_node_create_with_authority(
             "tree node create undoJournalId does not match canonical authority context"
         );
     }
-    let request_hash = canonical_write_payload_fingerprint("tree_node_create", &payload)?;
     let idempotency_request = IdempotencyRequest {
         domain: "tree_node_create",
         request_id: Some(&payload.request_id),
@@ -3281,6 +3707,21 @@ pub fn tree_node_create_with_authority(
             &payload.id,
             "create",
         )?;
+        // SDEF/1 MD1: decided by Native after the origin and lineage checks,
+        // from the validated identity only (no renderer field).
+        let scene_scope_init = crate::narrative_extraction::scene_scope_init_for_create(
+            &crate::narrative_extraction::SceneCreateLineage {
+                origin: payload.origin,
+                original_transaction_id: payload.original_transaction_id.as_deref(),
+                undo_journal_id: payload.undo_journal_id.as_deref(),
+                authority_route: renderer_context
+                    .as_ref()
+                    .map(|context| context.authority_route.as_str()),
+                redo: false,
+                source_uri: payload.source_uri.as_deref(),
+                source_mtime: payload.source_mtime.as_deref(),
+            },
+        );
         if let Some(parent_id) = payload.parent_id.as_deref() {
             anyhow::ensure!(
                 parent_id != payload.id,
@@ -3321,12 +3762,18 @@ pub fn tree_node_create_with_authority(
             ],
             "run",
         )?;
+        // DR-UND-1: restore the columns the INSERT does not write, in this same
+        // transaction and before the Scope binding / Feed read the row.
+        if let Some(restore_state) = restore_state.as_ref() {
+            restore_tree_node_state_in_tx(&tx, &payload.project_id, &payload.id, restore_state)?;
+        }
         if payload.node_type == "scene" {
             crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
                 &tx,
                 &payload.project_id,
                 &payload.id,
                 &now,
+                scene_scope_init,
             )?;
         }
         let row = select_tree_node(&tx, &payload.project_id, &payload.id)?;
@@ -3807,7 +4254,7 @@ pub fn tree_node_patch_with_authority(
     } else {
         "tree.node.patch"
     };
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |tx| {
         if let Some(response) = load_idempotent_response(tx, &idempotency_request)? {
             return Ok(response);
@@ -4602,11 +5049,11 @@ fn tree_order_integer_part(key: &str) -> anyhow::Result<&str> {
     let bytes = key.as_bytes();
     anyhow::ensure!(!bytes.is_empty(), "tree order key is empty");
     let length = tree_order_integer_length(bytes[0])?;
-    anyhow::ensure!(length <= bytes.len(), "invalid tree order key");
-    Ok(&key[..length])
+    key.get(..length)
+        .ok_or_else(|| anyhow::anyhow!("invalid tree order key"))
 }
 
-fn tree_validate_order_key(key: &str) -> anyhow::Result<()> {
+pub(crate) fn validate_order_key(key: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         key != format!("A{}", "0".repeat(26)),
         "invalid tree order key"
@@ -4785,10 +5232,10 @@ fn tree_midpoint(a: &str, b: Option<&str>) -> anyhow::Result<String> {
 
 fn tree_generate_key_between(a: Option<&str>, b: Option<&str>) -> anyhow::Result<String> {
     if let Some(a) = a {
-        tree_validate_order_key(a)?;
+        validate_order_key(a)?;
     }
     if let Some(b) = b {
-        tree_validate_order_key(b)?;
+        validate_order_key(b)?;
     }
     if let (Some(a), Some(b)) = (a, b) {
         anyhow::ensure!(a < b, "tree order bounds are invalid");
@@ -4836,7 +5283,7 @@ fn tree_generate_key_between(a: Option<&str>, b: Option<&str>) -> anyhow::Result
     }
 }
 
-fn tree_generate_n_keys_between(
+pub(crate) fn generate_n_keys_between(
     a: Option<&str>,
     b: Option<&str>,
     count: usize,
@@ -4868,9 +5315,9 @@ fn tree_generate_n_keys_between(
     }
     let middle_count = count / 2;
     let middle = tree_generate_key_between(a, b)?;
-    let mut result = tree_generate_n_keys_between(a, Some(&middle), middle_count)?;
+    let mut result = generate_n_keys_between(a, Some(&middle), middle_count)?;
     result.push(middle.clone());
-    result.extend(tree_generate_n_keys_between(
+    result.extend(generate_n_keys_between(
         Some(&middle),
         b,
         count - middle_count - 1,
@@ -5240,7 +5687,7 @@ fn validate_ai_tree_native_projection_in_tx(
         let inserted_ids: HashSet<String> = inserted.iter().map(|item| item.id.clone()).collect();
         let mut anchors = children_by_parent.remove(&parent).unwrap_or_default();
         anchors.retain(|node| {
-            !moved_ids.contains(&node.id) && tree_validate_order_key(&node.sort_order).is_ok()
+            !moved_ids.contains(&node.id) && validate_order_key(&node.sort_order).is_ok()
         });
         anchors.sort_by(|left, right| left.sort_order.cmp(&right.sort_order));
         let anchor_ids: HashSet<String> = anchors.iter().map(|node| node.id.clone()).collect();
@@ -5309,7 +5756,7 @@ fn validate_ai_tree_native_projection_in_tx(
             } else {
                 None
             };
-            let keys = tree_generate_n_keys_between(before, after, end - index)?;
+            let keys = generate_n_keys_between(before, after, end - index)?;
             for (offset, (id, _)) in ordered[index..end].iter().enumerate() {
                 expected_placements.insert(id.clone(), (parent.clone(), keys[offset].clone()));
             }
@@ -5500,6 +5947,20 @@ pub fn apply_ai_tree_plan(db: &Database, payload: ApplyAiTreePlanPayload) -> any
                 )?;
             }
         }
+        // SDEF/1 MD1: one decision for every Scene this plan creates, from the
+        // validated authority context (origin, lineage, route, redo). AI plan
+        // creates carry no external source.
+        let scene_scope_init = crate::narrative_extraction::scene_scope_init_for_create(
+            &crate::narrative_extraction::SceneCreateLineage {
+                origin: authority_context.origin,
+                original_transaction_id: payload.original_transaction_id.as_deref(),
+                undo_journal_id: payload.undo_journal_id.as_deref(),
+                authority_route: Some(authority_context.authority_route.as_str()),
+                redo: payload.redo,
+                source_uri: None,
+                source_mtime: None,
+            },
+        );
 
         if authority_context.authority_route == "interactive-agent-command" && !payload.redo {
             validate_ai_tree_native_projection_in_tx(&tx, &payload)?;
@@ -5618,6 +6079,7 @@ pub fn apply_ai_tree_plan(db: &Database, payload: ApplyAiTreePlanPayload) -> any
                     &payload.project_id,
                     &create.id,
                     &payload.updated_at,
+                    scene_scope_init,
                 )?;
             }
         }
@@ -6607,6 +7069,7 @@ mod tests {
                 "p1",
                 "moved",
                 "2026-08-13T00:00:00.000Z",
+                crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
             )?;
             Ok(())
         })
@@ -6713,6 +7176,7 @@ mod tests {
             target_readers: None,
             created_at: "2026-08-13T00:00:00.000Z".to_string(),
             updated_at: "2026-08-13T00:00:00.000Z".to_string(),
+            scene_scope_default: None,
         }
     }
 
@@ -9181,6 +9645,125 @@ mod tests {
         .expect("inspect atomic scene create");
     }
 
+    /// DR-UND-1 drift guard. Every `tree_nodes` column is written by the
+    /// INSERT, restored by `restoreState`, or deliberately excluded (with the
+    /// reason). A new column (for example from the Chronicle work) fails this
+    /// test until someone decides which it is.
+    #[test]
+    fn every_tree_nodes_column_is_classified_for_the_undo_restore() {
+        const INSERTED: [&str; 14] = [
+            "id",
+            "project_id",
+            "parent_id",
+            "node_type",
+            "title",
+            "sort_order",
+            "synopsis",
+            "status",
+            "source_uri",
+            "source_mtime",
+            "content",
+            "char_count",
+            "created_at",
+            "updated_at",
+        ];
+        // (column, why the Undo does not write it)
+        const EXCLUDED: [(&str, &str); 2] = [
+            (
+                "version",
+                "stays 0 on re-creation so the Source token v{version}@{updated_at} never returns to an earlier value; the renderer takes version/updatedAt from the response",
+            ),
+            (
+                "archived_at",
+                "the tree store only carries rows with archived_at IS NULL, so a node it restores is never archived",
+            ),
+        ];
+        let db = fixture();
+        let columns: Vec<String> = db
+            .with_conn(|conn| {
+                let mut statement =
+                    conn.prepare("SELECT name FROM pragma_table_info('tree_nodes')")?;
+                let names = statement
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(names)
+            })
+            .expect("tree_nodes columns");
+        let restored: Vec<&str> = TREE_NODE_RESTORE_COLUMNS
+            .iter()
+            .map(|(_, column)| *column)
+            .collect();
+        for column in &columns {
+            let column = column.as_str();
+            let classes = [
+                INSERTED.contains(&column),
+                restored.contains(&column),
+                EXCLUDED.iter().any(|(excluded, _)| *excluded == column),
+            ];
+            assert!(
+                classes.iter().any(|class| *class),
+                "tree_nodes.{column} is not classified for the undo restore: add it to the INSERT, TREE_NODE_RESTORE_COLUMNS, or the excluded list with a reason"
+            );
+        }
+        // Nothing is listed that the table does not have.
+        for column in INSERTED
+            .iter()
+            .chain(restored.iter())
+            .chain(EXCLUDED.iter().map(|(column, _)| column))
+        {
+            assert!(
+                columns.iter().any(|name| name == column),
+                "classified column {column} does not exist in tree_nodes"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_state_keys_match_the_restore_columns_and_the_patch_wire_names() {
+        let all_keys: Value = serde_json::Value::Object(
+            TREE_NODE_RESTORE_COLUMNS
+                .iter()
+                .map(|(wire, _)| {
+                    let value = if wire.ends_with("Time") || wire.ends_with("Minute") {
+                        json!(1)
+                    } else {
+                        Value::String("x".to_string())
+                    };
+                    ((*wire).to_string(), value)
+                })
+                .collect(),
+        );
+        // Every restore key is accepted by the typed struct and is read back.
+        let parsed: Result<TreeNodeRestoreState, _> = serde_json::from_value(all_keys);
+        let parsed = parsed.expect("all restore keys deserialize");
+        let read_back: Vec<&str> = parsed
+            .wire_values()
+            .into_iter()
+            .filter(|(_, value)| value.is_some())
+            .map(|(wire, _)| wire)
+            .collect();
+        let mut expected: Vec<&str> = TREE_NODE_RESTORE_COLUMNS
+            .iter()
+            .map(|(wire, _)| *wire)
+            .collect();
+        let mut actual = read_back.clone();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        // Same wire name and column as tree_node_patch, except createdAt, which
+        // only an Undo may write.
+        for (wire, column) in TREE_NODE_RESTORE_COLUMNS {
+            if wire == "createdAt" {
+                assert_eq!(column, "created_at");
+                continue;
+            }
+            assert!(
+                TREE_NODE_PATCH_COLUMNS.contains(&(wire, column)),
+                "{wire} -> {column} differs from TREE_NODE_PATCH_COLUMNS"
+            );
+        }
+    }
+
     #[test]
     fn tree_replay_binds_the_target_to_the_named_undo_journal() {
         let db = fixture();
@@ -9220,6 +9803,140 @@ mod tests {
             .with_conn(|conn| select_tree_node(conn, "p1", "replay-target-a"))
             .expect("first target remains");
         assert_eq!(first_after["id"], "replay-target-a");
+    }
+
+    #[test]
+    fn recorded_subtree_contains_reads_only_what_a_tree_delete_recorded() {
+        let db = fixture();
+        let node = |id: &str, project: &str| json!({"id": id, "projectId": project});
+        let record = |root: &str, nodes: Vec<Value>| {
+            Some(json!({"rootId": root, "nodes": nodes}).to_string())
+        };
+        // (label, before_json, project of the lookup, root asked for, id asked for, expected)
+        type Case<'a> = (&'a str, Option<String>, &'a str, &'a str, &'a str, bool);
+        let cases: Vec<Case> = vec![
+            (
+                "a recorded node",
+                record("root", vec![node("root", "p1"), node("kid", "p1")]),
+                "p1",
+                "root",
+                "kid",
+                true,
+            ),
+            (
+                "an id the record does not hold",
+                record("root", vec![node("root", "p1"), node("kid", "p1")]),
+                "p1",
+                "root",
+                "stranger",
+                false,
+            ),
+            (
+                "the id only inside another node's body, parent and title",
+                Some(
+                    json!({"rootId": "root", "nodes": [
+                        {"id": "root", "projectId": "p1", "content": "{\"id\":\"kid\"}",
+                         "title": "kid", "parentId": "kid"},
+                        {"id": "other", "projectId": "p1", "parentId": "kid"}
+                    ]})
+                    .to_string(),
+                ),
+                "p1",
+                "root",
+                "kid",
+                false,
+            ),
+            (
+                "a record for another root",
+                record("someone-else", vec![node("kid", "p1")]),
+                "p1",
+                "root",
+                "kid",
+                false,
+            ),
+            (
+                "a node of another project",
+                record("root", vec![node("kid", "p2")]),
+                "p1",
+                "root",
+                "kid",
+                false,
+            ),
+            (
+                "a node without a project",
+                Some(json!({"rootId": "root", "nodes": [{"id": "kid"}]}).to_string()),
+                "p1",
+                "root",
+                "kid",
+                false,
+            ),
+            (
+                "a node without an id",
+                Some(json!({"rootId": "root", "nodes": [{"projectId": "p1"}]}).to_string()),
+                "p1",
+                "root",
+                "kid",
+                false,
+            ),
+            (
+                "no nodes",
+                Some(json!({"rootId": "root"}).to_string()),
+                "p1",
+                "root",
+                "kid",
+                false,
+            ),
+            (
+                "not json",
+                Some("not json".to_string()),
+                "p1",
+                "root",
+                "kid",
+                false,
+            ),
+            (
+                "an array",
+                Some("[]".to_string()),
+                "p1",
+                "root",
+                "kid",
+                false,
+            ),
+            ("a null column", None, "p1", "root", "kid", false),
+            (
+                "the lookup is made for another project",
+                record("root", vec![node("kid", "p1")]),
+                "p2",
+                "root",
+                "kid",
+                false,
+            ),
+        ];
+        for (label, before_json, project, root, id, expected) in cases {
+            let journal_id = format!("journal-{label}");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO undo_journal
+                       (id, project_id, surface, entity_kind, entity_id, op_kind,
+                        before_json, base_version, result_version)
+                     VALUES (?1, 'p1', 'tree', 'tree_node', 'root', 'delete', ?2, 0, 0)",
+                    params![journal_id, before_json],
+                )?;
+                Ok(())
+            })
+            .expect("insert journal");
+            let actual = db
+                .with_conn(|conn| recorded_subtree_contains(conn, project, &journal_id, root, id))
+                .expect("lookup");
+            assert_eq!(actual, expected, "{label}");
+        }
+        // A journal that does not exist names nothing.
+        let missing = db
+            .with_conn(|conn| {
+                recorded_subtree_contains(conn, "p1", "no-such-journal", "root", "kid")
+            })
+            .expect("lookup");
+        assert!(!missing);
     }
 
     #[test]
@@ -10022,5 +10739,87 @@ mod tests {
             Ok(())
         })
         .expect("verify atomic restore rollback");
+    }
+
+    /// SDEF/1 A1/A2 (AI tree plan): a forward plan's new Scene inherits the
+    /// project default; the redo of the same plan writes `unknown` (R7 (b)).
+    #[test]
+    fn sdef_ai_tree_plan_forward_scene_inherits_and_its_redo_stays_unknown() {
+        let db = fixture();
+        seed_ai_tree_authority(&db, "moved");
+        crate::narrative_extraction::scene_scope_default_tests::set_main_line_default(&db, "p1");
+        let mut create = ai_tree_payload("sdef-ai-create");
+        create.kind = "scaffold".to_string();
+        create.creates[0].id = "sdef-ai-scene".to_string();
+        create.creates[0].node_type = "scene".to_string();
+        create.creates[0].title = "AI Scene".to_string();
+        create.creates[0].temp_id = Some("tmp:scene".to_string());
+        create.updates.clear();
+        create.ops = Some(vec![json!({
+            "op": "create",
+            "tempId": "tmp:scene",
+            "parentRef": "root",
+            "nodeType": "scene",
+            "title": "AI Scene",
+            "pos": {},
+        })]);
+        let forward = apply_ai_tree_plan(&db, create.clone()).expect("AI scene scaffold");
+        let marker = |db: &Database| {
+            crate::narrative_extraction::scene_scope_default_tests::markers(db, "p1")
+                .into_iter()
+                .find(|(scene, _)| scene == "sdef-ai-scene")
+                .map(|(_, marker)| marker)
+        };
+        assert_eq!(marker(&db).as_deref(), Some("explicit"));
+        let original_transaction_id = forward["maintenanceTransactionId"]
+            .as_str()
+            .expect("forward transaction")
+            .to_string();
+        let undo_journal_id = forward["undoJournalId"]
+            .as_str()
+            .expect("undo journal")
+            .to_string();
+        let history_controls = vec![
+            "original-transaction".to_string(),
+            "journal-lineage".to_string(),
+            "typed-writer".to_string(),
+            "occ".to_string(),
+            "change-event".to_string(),
+            "change-feed".to_string(),
+        ];
+        undo_ai_tree_plan(
+            &db,
+            UndoAiTreePlanPayload {
+                request_id: "sdef-ai-undo".to_string(),
+                project_id: "p1".to_string(),
+                session_id: "ai-tree-session".to_string(),
+                updated_at: "2026-08-13T01:01:00Z".to_string(),
+                original_transaction_id: original_transaction_id.clone(),
+                undo_journal_id: undo_journal_id.clone(),
+                authority_route: "history-replay".to_string(),
+                caller: "history-controller".to_string(),
+                controls: history_controls.clone(),
+                provenance: None,
+                writes_authority_protected_field: false,
+                expected_versions: vec![AiTreeNodeVersionInput {
+                    id: "sdef-ai-scene".to_string(),
+                    version: 1,
+                }],
+            },
+        )
+        .expect("undo AI scene scaffold");
+        assert_eq!(marker(&db), None, "the undo removed the Scene");
+        let mut redo = create;
+        redo.request_id = "sdef-ai-redo".to_string();
+        redo.updated_at = "2026-08-13T01:02:00Z".to_string();
+        redo.redo = true;
+        redo.original_transaction_id = Some(original_transaction_id);
+        redo.undo_journal_id = Some(undo_journal_id);
+        redo.authority_route = "history-replay".to_string();
+        redo.caller = "history-controller".to_string();
+        redo.controls = history_controls;
+        redo.provenance = None;
+        apply_ai_tree_plan(&db, redo).expect("redo AI scene scaffold");
+        assert_eq!(marker(&db).as_deref(), Some("unknown"));
     }
 }

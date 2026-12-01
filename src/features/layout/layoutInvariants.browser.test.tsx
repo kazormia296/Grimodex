@@ -12,7 +12,8 @@
  * CI で永続的にガードする。
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { cleanup, render } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
+import { page } from "vitest/browser";
 import { LayoutShell } from "./LayoutShell";
 import { BOTTOM_CORNER_TOGGLE_CLEARANCE_PX } from "./BottomCornerToggle";
 import {
@@ -24,10 +25,46 @@ import {
   STRIPE_SIZE,
 } from "./layoutConstants";
 import { useLayoutStore } from "./layoutStore";
+import { useSettingsStore } from "@/features/settings/settingsStore";
 import { buildDefaultLayoutState } from "./layoutStateUtils";
 import type { OverlayId, ToolWindowPanelId } from "./layoutTypes";
 import type { PanelId } from "./panelIds";
 import { LayoutStoryPanelStub } from "./stories/LayoutStoryPanelStub";
+import type { ProfileEgressStatusView } from "@/lib/profileEgressStatus";
+import { PROFILE_EGRESS_UNAVAILABLE_REASONS } from "@/../electron/shared/profileEgressStatusWire";
+import ProfileEgressStatusIndicator from "@/features/profile-egress/ProfileEgressStatusIndicator";
+import { EditorPaneStatusBar } from "@/features/editor/EditorPaneStatusBar";
+import { PhoneWorkspaceChrome } from "@/features/layout/adaptive/PhoneWorkspaceChrome";
+
+const { egressView, editorStatusBar } = vi.hoisted(() => ({
+  egressView: { current: { state: "restricted" } as ProfileEgressStatusView },
+  // The EditorArea stub below draws the real EditorPaneStatusBar only while
+  // this is on (the profile egress status probe, DR-DA2-63).
+  editorStatusBar: { current: false },
+}));
+vi.mock("@/features/editor/EditorStatsFooter", () => ({
+  EditorStatsFooter: () => <span>0</span>,
+}));
+vi.mock("@/features/attribution/AttributionLegend", () => ({
+  AttributionLegend: () => null,
+}));
+vi.mock("@/features/editor/reorder/ReorderModeHint", () => ({
+  ReorderModeHint: () => null,
+}));
+vi.mock("@/features/ai-policy/AiPolicyBadge", () => ({
+  AiPolicyBadge: () => null,
+}));
+vi.mock("@/features/license/LicenseBadge", () => ({
+  LicenseBadge: () => null,
+}));
+vi.mock("@/features/lint/StatusBarIndicator", () => ({
+  StatusBarIndicator: () => null,
+}));
+vi.mock("@/lib/profileEgressStatus", () => ({
+  getProfileEgressStatus: async () => egressView.current,
+  onProfileEgressStatus: () => () => undefined,
+  requestProfileActivation: async () => ({ status: "not-activated" }),
+}));
 
 vi.mock("./panelComponents", () => ({
   PANEL_COMPONENT_MAP: new Proxy(
@@ -41,14 +78,33 @@ vi.mock("./panelComponents", () => ({
 }));
 
 vi.mock("./EditorArea", () => ({
-  EditorArea: () => (
-    <div
-      data-editor-area
-      className="flex h-full w-full items-center justify-center bg-muted/10 text-sm"
-    >
-      editor
-    </div>
-  ),
+  EditorArea: () =>
+    editorStatusBar.current ? (
+      <div data-editor-area className="flex h-full w-full flex-col text-sm">
+        <div className="min-h-0 flex-1 bg-muted/10">editor</div>
+        <EditorPaneStatusBar
+          activeStatus="draft"
+          editor={null}
+          getStatsSceneId={() => "scene-1"}
+          isEntryMode={false}
+          isSceneContentLoading={false}
+          showAttribution={false}
+          aiRatio={0}
+          isSaving={false}
+          isDirty={false}
+          onStatusChange={() => {}}
+          onOpenAttribution={() => {}}
+          onOpenRevisionHistory={() => {}}
+        />
+      </div>
+    ) : (
+      <div
+        data-editor-area
+        className="flex h-full w-full items-center justify-center bg-muted/10 text-sm"
+      >
+        editor
+      </div>
+    ),
 }));
 
 const SHELL_SIZE = { width: 1200, height: 800 };
@@ -145,6 +201,16 @@ function renderShell() {
     </div>,
   );
 }
+
+// このファイルは操作の直後の「確定した寸法」を測る。リージョンの引き出しや
+// stripe の出現は transform で動くので、動きの途中を測らないよう「動きを減らす」
+// にする（寸法は即時に確定するので、settled の値は動きの有無で変わらない）。
+// 動きそのものは AnimatedRegionChrome.browser.test などで別に gate する。
+beforeEach(() => {
+  useSettingsStore.setState((state) => ({
+    cache: { ...state.cache, "display.reduceMotion": "true" },
+  }));
+});
 
 describe("layout geometry invariants (real Chromium)", () => {
   beforeEach(() => {
@@ -1013,3 +1079,302 @@ describe.each(KNOB_CASES)(
     });
   },
 );
+
+/**
+ * 外部送信の制限の状態の表示（`ProfileEgressStatusIndicator`、NIR-1 DA-2 ST3）は
+ * `fixed` で LayoutShell の左下に重ねて描く。表示は restricted の間ずっと出る
+ * （R3-8、da2-decisions の DR-DA2-63）ので、表示が操作要素（stripe の icon、
+ * corner toggle、splitter、stripe 内の button）を覆って押せなくしないことを、
+ * 実 Chromium の矩形とヒットテストで守る。重なる所では、その点の最前面の要素が
+ * 操作要素自身（またはその中）であること。
+ * 元の位置（`bottom-8 left-3`）では、全 panel を畳んだ既定の layout でも表示が左下の
+ * corner toggle と bottom stripe の icon を覆った（この試験を足した時点で 9 件が落ちた）。
+ */
+describe("profile egress status display vs LayoutShell controls (real Chromium)", () => {
+  const OPERABLE =
+    "[data-bottom-corner-toggle], [data-stripe-icon], [data-splitter-handle], [data-stripe-region] button";
+  // Not measured: the phone workspace (width < 720) swaps the stripes for a
+  // bottom nav, which this real `LayoutShell` never shows, so 360x640 is not a
+  // layout the product reaches (DR-DA2-63, left for C-1／PUB-G).
+  const VIEWPORTS = [
+    { width: 1200, height: 800 },
+    { width: 768, height: 600 },
+    { width: 360, height: 640 },
+  ] as const;
+  const VIEWS: ProfileEgressStatusView[] = [
+    { state: "restricted" },
+    { state: "activating" },
+    ...PROFILE_EGRESS_UNAVAILABLE_REASONS.map(
+      (reason): ProfileEgressStatusView => ({ state: "unavailable", reason }),
+    ),
+  ];
+  const LAYOUTS: Array<{ name: string; apply: () => void }> = [
+    {
+      name: "every panel collapsed into the stripes",
+      apply: () =>
+        useLayoutStore.setState({
+          layout: buildDefaultLayoutState({ allInactive: true }),
+        }),
+    },
+    {
+      name: "left and bottom open, the bottom region owns the left corner",
+      apply: () =>
+        setLeftAndBottom({
+          leftSlots: [{ id: "l0", panels: ["scenes"], activePanel: "scenes" }],
+          bottomSlots: [
+            { id: "b0", panels: ["timeline"], activePanel: "timeline" },
+            { id: "b1", panels: ["chat"], activePanel: null },
+          ],
+          bottomCornersLeft: true,
+        }),
+    },
+    {
+      name: "left and bottom open, the side stripe owns the left corner",
+      apply: () =>
+        setLeftAndBottom({
+          leftSlots: [
+            { id: "l0", panels: ["scenes"], activePanel: "scenes" },
+            { id: "l1", panels: ["codex"], activePanel: null },
+          ],
+          bottomSlots: [
+            { id: "b0", panels: ["timeline"], activePanel: "timeline" },
+          ],
+          bottomCornersLeft: false,
+        }),
+    },
+  ];
+
+  beforeEach(() => {
+    useLayoutStore.setState({
+      layout: buildDefaultLayoutState({ allInactive: true }),
+      layoutLocked: false,
+      draggingPanel: null,
+      dragOverTarget: null,
+      hiddenStripePanels: new Set(),
+      initialized: true,
+    });
+  });
+
+  for (const viewport of VIEWPORTS) {
+    for (const layoutCase of LAYOUTS) {
+      it(`never covers a control at ${viewport.width}x${viewport.height}: ${layoutCase.name}`, async () => {
+        await page.viewport(viewport.width, viewport.height);
+        layoutCase.apply();
+        const { container } = render(
+          <div
+            className="app-shell"
+            data-shell-host
+            style={{
+              position: "fixed",
+              top: 0,
+              left: 0,
+              width: viewport.width,
+              height: viewport.height,
+            }}
+          >
+            <LayoutShell />
+          </div>,
+        );
+        await new Promise((r) => requestAnimationFrame(() => r(null)));
+        const controls = [
+          ...container.querySelectorAll<HTMLElement>(OPERABLE),
+        ].filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+        // The query would pass vacuously on an empty shell.
+        expect(controls.length).toBeGreaterThan(0);
+
+        for (const next of VIEWS) {
+          egressView.current = next;
+          const { unmount } = render(<ProfileEgressStatusIndicator />);
+          await act(async () => {});
+          const display = await screen.findByTestId("profile-egress-status");
+          const displayRect = display.getBoundingClientRect();
+          expect(displayRect.width).toBeGreaterThan(0);
+          for (const control of controls) {
+            const controlRect = control.getBoundingClientRect();
+            const left = Math.max(displayRect.left, controlRect.left);
+            const right = Math.min(displayRect.right, controlRect.right);
+            const top = Math.max(displayRect.top, controlRect.top);
+            const bottom = Math.min(displayRect.bottom, controlRect.bottom);
+            if (right - left <= 0.5 || bottom - top <= 0.5) {
+              continue;
+            }
+            const label = `${JSON.stringify(next)} over ${
+              control.getAttribute("data-bottom-corner-toggle") ??
+              control.getAttribute("data-stripe-icon") ??
+              control.tagName
+            }`;
+            if (getComputedStyle(display).pointerEvents === "none") {
+              // elementFromPoint skips a pointer-events-none element, so the
+              // hit test below is true by construction for it. Assert the
+              // geometry instead: the card never overlaps a stripe icon or a
+              // corner toggle. The splitter overlap is an accepted one: the
+              // card takes no clicks, so the handle keeps its hit area.
+              expect(
+                control.hasAttribute("data-splitter-handle"),
+                `${label}: the pointer-events-none card overlaps a control`,
+              ).toBe(true);
+              continue;
+            }
+            const hit = document.elementFromPoint(
+              (left + right) / 2,
+              (top + bottom) / 2,
+            );
+            expect(
+              hit !== null && (control === hit || control.contains(hit)),
+              `${label}: the status display covers the control`,
+            ).toBe(true);
+          }
+          unmount();
+        }
+      });
+    }
+  }
+
+  // The real EditorPaneStatusBar sits on the center's bottom edge, where the
+  // pill used to be (DR-DA2-63 recorded the cover with `it.fails`; DR-PUBG-32-1
+  // lifted the pill above it). The sibling tests above stub the editor, so this
+  // one draws the real bar and checks the whole bar rectangle (the scene status
+  // button, the badges, the stats), for every state and layout.
+  for (const viewport of [
+    { width: 1200, height: 800 },
+    { width: 768, height: 600 },
+  ]) {
+    for (const layoutCase of LAYOUTS) {
+      it(`keeps clear of the real editor status bar at ${viewport.width}x${viewport.height}: ${layoutCase.name}`, async () => {
+        await page.viewport(viewport.width, viewport.height);
+        editorStatusBar.current = true;
+        try {
+          layoutCase.apply();
+          const { container } = render(
+            <div
+              className="app-shell"
+              data-shell-host
+              style={{
+                position: "fixed",
+                top: 0,
+                left: 0,
+                width: viewport.width,
+                height: viewport.height,
+              }}
+            >
+              <LayoutShell />
+            </div>,
+          );
+          await new Promise((r) => requestAnimationFrame(() => r(null)));
+          const bar = container.querySelector<HTMLElement>(
+            "[data-editor-tool-surface]",
+          );
+          expect(bar).not.toBeNull();
+          const statusButton = bar!.querySelector<HTMLElement>("button");
+          expect(statusButton).not.toBeNull();
+          const barRect = bar!.getBoundingClientRect();
+          expect(barRect.width).toBeGreaterThan(0);
+          // Open the scene status menu: it grows upward from the button, so a
+          // display lifted above the bar can still cover it.
+          await act(async () => {
+            statusButton!.click();
+          });
+          const menuButtons = [
+            ...bar!.querySelectorAll<HTMLElement>(
+              "[class*='bottom-full'] button",
+            ),
+          ];
+          expect(menuButtons.length).toBe(5);
+          const rects = [
+            { name: "the editor status bar", rect: barRect },
+            ...menuButtons.map((button, index) => ({
+              name: `status menu item ${index}`,
+              rect: button.getBoundingClientRect(),
+            })),
+          ];
+          for (const next of VIEWS) {
+            egressView.current = next;
+            const { unmount } = render(<ProfileEgressStatusIndicator />);
+            await act(async () => {});
+            const display = await screen.findByTestId("profile-egress-status");
+            const d = display.getBoundingClientRect();
+            for (const { name, rect } of rects) {
+              const overlapX =
+                Math.min(d.right, rect.right) - Math.max(d.left, rect.left);
+              const overlapY =
+                Math.min(d.bottom, rect.bottom) - Math.max(d.top, rect.top);
+              expect(
+                overlapX <= 0.5 || overlapY <= 0.5,
+                `${JSON.stringify(next)}: the status display overlaps ${name}`,
+              ).toBe(true);
+            }
+            unmount();
+          }
+        } finally {
+          editorStatusBar.current = false;
+        }
+      });
+    }
+  }
+});
+
+/**
+ * Below 720 px the app shows the phone workspace: no stripes, no editor status
+ * bar, and a full-width bottom nav (`phone-workspace-chrome__nav`). The pill
+ * must stay clear of the real nav (DR-PUBG-32-1; the nav was left unmeasured by
+ * DR-DA2-63).
+ */
+describe("profile egress status display vs the phone workspace nav (real Chromium)", () => {
+  const VIEWS: ProfileEgressStatusView[] = [
+    { state: "restricted" },
+    { state: "activating" },
+    ...PROFILE_EGRESS_UNAVAILABLE_REASONS.map(
+      (reason): ProfileEgressStatusView => ({ state: "unavailable", reason }),
+    ),
+  ];
+  for (const viewport of [
+    { width: 360, height: 640 },
+    { width: 719, height: 700 },
+  ]) {
+    it(`never overlaps the nav at ${viewport.width}x${viewport.height}`, async () => {
+      await page.viewport(viewport.width, viewport.height);
+      const { container } = render(
+        <div
+          data-adaptive-workspace-shell
+          data-profile="phone"
+          style={{
+            position: "fixed",
+            top: 0,
+            left: 0,
+            display: "flex",
+            width: viewport.width,
+            height: viewport.height,
+          }}
+        >
+          <PhoneWorkspaceChrome active />
+        </div>,
+      );
+      await new Promise((r) => requestAnimationFrame(() => r(null)));
+      const nav = container.querySelector<HTMLElement>(
+        ".phone-workspace-chrome__nav",
+      );
+      expect(nav).not.toBeNull();
+      const navRect = nav!.getBoundingClientRect();
+      expect(navRect.height).toBeGreaterThan(0);
+      for (const next of VIEWS) {
+        egressView.current = next;
+        const { unmount } = render(<ProfileEgressStatusIndicator />);
+        await act(async () => {});
+        const display = await screen.findByTestId("profile-egress-status");
+        const d = display.getBoundingClientRect();
+        expect(d.width).toBeGreaterThan(0);
+        // The phone variant (left 12 px) is in force, not the wide one.
+        expect(d.left).toBeCloseTo(12, 0);
+        expect(d.right).toBeLessThanOrEqual(viewport.width);
+        expect(
+          d.bottom <= navRect.top,
+          `${JSON.stringify(next)}: the status display overlaps the phone nav`,
+        ).toBe(true);
+        unmount();
+      }
+    });
+  }
+});

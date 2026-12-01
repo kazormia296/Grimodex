@@ -6,6 +6,7 @@ use rusqlite::{
 };
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -30,10 +31,26 @@ const SLOW_DB_CALL_MS: u128 = 50;
 /// renderer-origin SQL attempts to cross the workspace/file/schema boundary.
 pub const RENDERER_SQL_SECURITY_ERROR: &str = "RENDERER_SQL_SECURITY";
 
-/// Stored typed NIR-1 Evidence shares the legacy proposal payload columns.
-/// Renderer SQL has no row-safe publication predicate, so these columns stay
-/// Native-only until the explicit D2a plaintext publication gate exists.
+/// Stored typed NIR-1 Evidence shares the legacy proposal payload columns, and
+/// the revision's reconciliation envelope repeats the IR statement and the
+/// `evidenceSet[].quote` text. Renderer SQL has no row-safe publication
+/// predicate, so these columns stay Native-only until the explicit D2a
+/// plaintext publication gate exists (`TYPED_PAYLOAD_PROTECTED_COLUMNS`).
 pub const RENDERER_TYPED_PAYLOAD_ERROR: &str = "RENDERER_SQL_TYPED_PAYLOAD";
+
+/// (table, column) pairs whose generic SQL reads are rejected in every mode
+/// (DR-GSQLENV-1). `plan_fragment_json` is deliberately absent: no writer
+/// stores a value there (DR-GSQLENV-2); a change that starts writing it must
+/// re-decide whether it carries IR text. Artifacts' `payload_json` and the
+/// typed review bundle are public surfaces by design and stay readable.
+const TYPED_PAYLOAD_PROTECTED_COLUMNS: &[(&str, &str)] = &[
+    ("narrative_proposals", "payload_json"),
+    ("narrative_proposal_revisions", "payload_json"),
+    (
+        "narrative_proposal_revisions",
+        "reconciliation_envelope_json",
+    ),
+];
 
 /// Stable marker returned when D2a's Native SQL publication guard rejects a
 /// protected read or a statement that would return DML result plaintext.
@@ -304,15 +321,170 @@ fn renderer_typed_payload_read_rejection(ctx: &AuthContext<'_>) -> Option<String
         return None;
     };
 
-    let protected_table = table_name.eq_ignore_ascii_case("narrative_proposals")
-        || table_name.eq_ignore_ascii_case("narrative_proposal_revisions");
-    if protected_table && column_name.eq_ignore_ascii_case("payload_json") {
+    let protected = TYPED_PAYLOAD_PROTECTED_COLUMNS
+        .iter()
+        .any(|(table, column)| {
+            table_name.eq_ignore_ascii_case(table) && column_name.eq_ignore_ascii_case(column)
+        });
+    if protected {
         Some(format!(
             "{RENDERER_TYPED_PAYLOAD_ERROR}: {table_name}.{column_name} contains Native-only typed payload"
         ))
     } else {
         None
     }
+}
+
+/// write clock・lineage・`sqlite_sequence` の判定（DB 段 1 の PR-1、DR-DBC-3 の判断 7）。
+///
+/// - `grimodex_write_clock` への DML と **Read** は、SQLite が文を出した最内の trigger の名前
+///   （authorizer の 4 番目の引数 = `ctx.accessor`）が `allowed_clock_accessors`
+///   （`expected_clock_trigger_names(clock_target_tables(conn))`）に完全一致するときだけ通す。
+///   top-level の SQL（accessor が無い）と期待外の trigger は、読みも拒否する（D2a で closed の
+///   表の書込みの時刻と回数が renderer に見えないように）。trigger の本体は `seq` を読むので、
+///   集合に一致する trigger の Read は通す。
+/// - **Read だけ**は、accessor（最内の view 名）が接続ごとの TEMP view
+///   `write_clock::CLOCK_READ_VIEW` のときも通す（DR-DBC-5。impact-review の guard が lineage と
+///   `'*'` の seq を 1 文の中で比べるため）。view は `'*'` の行と lineage だけを返す。DML は
+///   この accessor では通らない。既知の限界：SQLite は CTE や別名の subquery の名前も accessor として
+///   渡すので、同名の CTE から clock を読む文は通る（読みだけ。書込みは通らない）。
+/// - `grimodex_db_lineage` への DML は accessor に関わらず常に拒否する。Read は上の view の
+///   accessor のときだけ通す。
+/// - `sqlite_sequence` への DML は常に拒否する。AUTOINCREMENT の INSERT が内部で行う
+///   `sqlite_sequence` の更新は authorizer を通らない（試験で固定）ので、これで壊れない。
+///   `sqlite_sequence` の読みは判定しない。
+fn clock_surface_rejection(
+    ctx: &AuthContext<'_>,
+    allowed_clock_accessors: &HashSet<String>,
+) -> Option<String> {
+    let (table_name, verb, is_read) = match &ctx.action {
+        AuthAction::Delete { table_name }
+        | AuthAction::Insert { table_name }
+        | AuthAction::Update { table_name, .. } => (table_name, "mutation", false),
+        AuthAction::Read { table_name, .. } => (table_name, "read", true),
+        _ => return None,
+    };
+    let table = d2a_table_name(table_name);
+    // 既知の限界（DR-DBC-5）：判定は accessor の名前だけ。同じ名前の CTE・別名の subquery、
+    // main 側の同名の view からも clock の Read は通る。renderer の DDL は拒否されるので
+    // main に view は作れず、読みだけで書込みは通らない。
+    let via_read_view = is_read && ctx.accessor == Some(crate::write_clock::CLOCK_READ_VIEW);
+    if table.eq_ignore_ascii_case(grimodex_core::write_clock::WRITE_CLOCK_TABLE) {
+        let exact = ctx
+            .accessor
+            .is_some_and(|accessor| allowed_clock_accessors.contains(accessor));
+        if exact || via_read_view {
+            None
+        } else {
+            Some(format!("{verb} of {table}"))
+        }
+    } else if table.eq_ignore_ascii_case(grimodex_core::write_clock::DB_LINEAGE_TABLE) {
+        if via_read_view {
+            None
+        } else {
+            Some(format!("{verb} of {table}"))
+        }
+    } else if !is_read && table.eq_ignore_ascii_case("sqlite_sequence") {
+        Some(format!("{verb} of {table}"))
+    } else {
+        None
+    }
+}
+
+/// renderer の SQL で発火してよい clock の trigger 名の集合の、接続ごとの cache。
+///
+/// `Database` が接続を 1 本だけ持ち、その一生で入れ替えない（close で返った接続は
+/// `retired_connections` に隔離され、通常の経路には戻らない）ので、`Database` の field が
+/// 接続ごとの cache になる。鍵は `PRAGMA main.schema_version`（DDL のたびに変わる。TEMP の
+/// guard trigger は temp schema だけを変えるので、main の値は動かない）。
+/// 作れなかった結果（空集合）は cache しない（一時的な失敗が次の DDL まで続かないように）。
+#[derive(Default)]
+pub(crate) struct ClockAccessorCache {
+    /// 接続ごとの TEMP view `grimodex_clock_read` を作り終えたか（DR-DBC-5）。
+    read_view_ready: AtomicBool,
+    slot: Mutex<Option<(i64, Arc<HashSet<String>>)>>,
+    /// 集合を作り直した回数（試験が「schema が変わらなければ再構築しない」を確かめる）。
+    rebuilds: std::sync::atomic::AtomicUsize,
+}
+
+impl ClockAccessorCache {
+    #[cfg(test)]
+    pub(crate) fn rebuild_count(&self) -> usize {
+        self.rebuilds.load(Ordering::Relaxed)
+    }
+
+    /// 接続ごとの TEMP view `grimodex_clock_read` を（まだ無ければ）作る。
+    ///
+    /// clock の 2 表が **無い間は作らない**：TEMP view が存在しない表を参照したまま残ると、
+    /// SQLite は `ALTER TABLE`（migration）のたびに全 view を解決しようとして失敗する
+    /// （`error in view …: no such table`）。migration を終えた DB（2 表がある）で、最初の
+    /// renderer の文の前に 1 回だけ作る。作れなければ view は無いまま（renderer の guard の
+    /// 読みが失敗するだけで、fail-closed）。authorizer を付ける**前**に呼ぶ。
+    pub(crate) fn ensure_read_view(&self, conn: &Connection) {
+        // Never create it inside a transaction: a rollback would take the view with it
+        // while the flag stayed set. The untrusted entry points run at autocommit
+        // (`reject_stale_untrusted_transaction`), so this only guards the invariant.
+        if self.read_view_ready.load(Ordering::Acquire) || !conn.is_autocommit() {
+            return;
+        }
+        let tables: rusqlite::Result<i64> = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+              WHERE type = 'table' AND name IN (?1, ?2)",
+            [
+                grimodex_core::write_clock::WRITE_CLOCK_TABLE,
+                grimodex_core::write_clock::DB_LINEAGE_TABLE,
+            ],
+            |row| row.get(0),
+        );
+        if tables.is_ok_and(|count| count == 2)
+            && conn
+                .execute_batch(crate::write_clock::CLOCK_READ_VIEW_DDL)
+                .is_ok()
+        {
+            self.read_view_ready.store(true, Ordering::Release);
+        }
+    }
+
+    /// 集合を返す。作れないときは空集合（fail-closed）。
+    /// authorizer を付ける**前**に呼ぶ（schema の読みが authorizer を通らないように）。
+    pub(crate) fn names(&self, conn: &Connection) -> Arc<HashSet<String>> {
+        let Ok(version) = conn
+            .prepare_cached("PRAGMA main.schema_version")
+            .and_then(|mut statement| statement.query_row([], |row| row.get::<_, i64>(0)))
+        else {
+            return Arc::new(HashSet::new());
+        };
+        let Ok(mut slot) = self.slot.lock() else {
+            return Arc::new(HashSet::new());
+        };
+        if let Some((cached_version, names)) = slot.as_ref() {
+            if *cached_version == version {
+                return Arc::clone(names);
+            }
+        }
+        match build_clock_accessor_names(conn) {
+            Some(names) => {
+                self.rebuilds.fetch_add(1, Ordering::Relaxed);
+                let names = Arc::new(names);
+                *slot = Some((version, Arc::clone(&names)));
+                names
+            }
+            None => {
+                *slot = None;
+                Arc::new(HashSet::new())
+            }
+        }
+    }
+}
+
+/// 実表から clock の trigger 名の集合を作る（SQL は作らない）。作れなければ `None`。
+fn build_clock_accessor_names(conn: &Connection) -> Option<HashSet<String>> {
+    let tables = grimodex_core::write_clock::clock_target_tables(conn).ok()?;
+    Some(
+        grimodex_core::write_clock::expected_clock_trigger_names(&tables)
+            .into_iter()
+            .collect(),
+    )
 }
 
 fn renderer_sql_rejection(ctx: AuthContext<'_>) -> Option<String> {
@@ -608,7 +780,7 @@ fn keep_first_cleanup_error<T>(
 }
 
 fn restore_renderer_sql_policy(
-    conn: &Connection,
+    conn: &mut Connection,
     state: &RendererSqlPolicyState,
     reserved_project_setting_guard_requested: bool,
 ) -> anyhow::Result<()> {
@@ -619,7 +791,10 @@ fn restore_renderer_sql_policy(
     );
     keep_first_cleanup_error(
         &mut first_error,
-        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>),
+        crate::hook_registration::set_authorizer(
+            conn,
+            None::<fn(AuthContext<'_>) -> Authorization>,
+        ),
     );
     if reserved_project_setting_guard_requested {
         keep_first_cleanup_error(&mut first_error, drop_reserved_project_setting_guard(conn));
@@ -678,12 +853,13 @@ fn untrusted_sql_needs_reserved_project_setting_guard(sql: &str) -> bool {
 }
 
 fn with_untrusted_sql_policy<T, F>(
-    conn: &Connection,
+    conn: &mut Connection,
+    clock_accessor_cache: &ClockAccessorCache,
     reserved_project_setting_guard_requested: bool,
     operation: F,
 ) -> anyhow::Result<T>
 where
-    F: FnOnce(&Connection) -> anyhow::Result<T>,
+    F: FnOnce(&mut Connection) -> anyhow::Result<T>,
 {
     let state = RendererSqlPolicyState {
         sql_length_limit: conn.limit(Limit::SQLITE_LIMIT_SQL_LENGTH)?,
@@ -706,9 +882,18 @@ where
         conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE, false)?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE, false)?;
-        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+        // 文の種類に依らず常に集合を渡す（`EXPLAIN` の DML や読み専用と判定された文でも、
+        // trigger の本体の Read が空集合で拒否されないように）。cache が効けば schema_version
+        // の読みだけ。
+        clock_accessor_cache.ensure_read_view(conn);
+        let allowed_clock_accessors = clock_accessor_cache.names(conn);
+        let renderer_authorizer = move |ctx: AuthContext<'_>| {
             let profile_reason = renderer_profile_egress_sql_rejection(&ctx);
-            if let Some(reason) = profile_reason.or_else(|| renderer_sql_rejection(ctx)) {
+            let clock_reason = || clock_surface_rejection(&ctx, allowed_clock_accessors.as_ref());
+            if let Some(reason) = profile_reason
+                .or_else(clock_reason)
+                .or_else(|| renderer_sql_rejection(ctx))
+            {
                 if let Ok(mut denied) = denied_for_hook.lock() {
                     // A direct mutation of a protected parent may also trigger
                     // an indirect legacy `ai_audit_events` cascade.  Preserve
@@ -727,7 +912,8 @@ where
             } else {
                 Authorization::Allow
             }
-        }))?;
+        };
+        crate::hook_registration::set_authorizer(conn, Some(renderer_authorizer))?;
         let mut callbacks = 0usize;
         crate::set_sqlite_progress_handler(
             conn,
@@ -934,7 +1120,7 @@ impl Database {
         origin: SqlOrigin,
     ) -> anyhow::Result<SqlExecutionResult> {
         let lock_started = Instant::now();
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
         let lock_wait_ms = lock_started.elapsed().as_millis();
 
         let sql_started = Instant::now();
@@ -946,7 +1132,8 @@ impl Database {
                             untrusted_sql_needs_reserved_project_setting_guard(&statement.sql)
                         });
                     let result = with_untrusted_sql_policy(
-                        &conn,
+                        &mut conn,
+                        &self.clock_accessor_cache,
                         reserved_project_setting_guard_requested,
                         |conn| Self::execute_batch_tx_with_conn(conn, statements),
                     );
@@ -1115,7 +1302,7 @@ impl Database {
             });
         }
 
-        let column_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+        let column_names: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
         let rows = stmt.query_map(params_from_iter(param_refs.iter()), |row| {
             let mut map = serde_json::Map::new();
             for (i, col_name) in column_names.iter().enumerate() {
@@ -1283,7 +1470,7 @@ impl Database {
         origin: SqlOrigin,
     ) -> anyhow::Result<SqlExecutionResult> {
         let lock_started = Instant::now();
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
         let lock_wait_ms = lock_started.elapsed().as_millis();
 
         let sql_started = Instant::now();
@@ -1293,7 +1480,8 @@ impl Database {
                     let reserved_project_setting_guard_requested =
                         untrusted_sql_needs_reserved_project_setting_guard(sql);
                     let result = with_untrusted_sql_policy(
-                        &conn,
+                        &mut conn,
+                        &self.clock_accessor_cache,
                         reserved_project_setting_guard_requested,
                         |conn| Self::execute_with_conn_result(conn, sql, params, method),
                     );
@@ -1405,7 +1593,7 @@ mod tests {
     ) -> Vec<Option<String>> {
         let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed_for_authorizer = std::sync::Arc::clone(&observed);
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             conn.authorizer(Some(move |ctx: AuthContext<'_>| {
                 if matches!(&ctx.action, AuthAction::Delete { table_name }
                     if *table_name == "nir1_chat_input_captures")
@@ -1793,7 +1981,7 @@ mod tests {
         // accessor name from the SQL declaration.
         let capture_updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let capture_updates_for_auth = std::sync::Arc::clone(&capture_updates);
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             conn.authorizer(Some(move |ctx: AuthContext<'_>| {
                 if matches!(&ctx.action, AuthAction::Update { table_name, column_name }
                     if *table_name == "nir1_chat_input_captures" && *column_name == "state")
@@ -1940,6 +2128,136 @@ mod tests {
             })
             .expect("verify restricted insert did not persist");
         assert_eq!(restricted_row, 0);
+    }
+
+    /// agent の書き込み tool が出典にする assistant の行は、turn の完了前に空の行として
+    /// 作り、完了時に同じ id へ UPSERT（drizzle の `on conflict … do update … where … returning`）
+    /// で最終の内容にする。この SQL が renderer の generic SQL を通ること、user 行を上書き
+    /// しないこと、NIR-1 の user INSERT trigger（capture の superseded）に触れないことを固定する。
+    #[test]
+    fn renderer_reserved_assistant_row_upsert_passes_generic_sql_without_the_user_trigger() {
+        let db = test_db();
+        db.migrate().expect("migrate schema");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects(id,title) VALUES ('reserved-project','Project')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO chat_sessions(id,project_id) VALUES ('reserved-session','reserved-project')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO chat_messages(id,session_id,role,content,created_at)
+                 VALUES ('reserved-user','reserved-session','user','u','2026-11-18T10:00:00.000Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed chat scope");
+        let upsert = "insert into \"chat_messages\" (\"id\", \"session_id\", \"role\", \"content\", \"model\", \"tokens_in\", \"tokens_out\", \"duration_ms\", \"metadata\", \"is_starred\", \"is_summarized\", \"created_at\") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (\"chat_messages\".\"id\") do update set \"content\" = ?, \"model\" = ?, \"tokens_in\" = ?, \"tokens_out\" = ?, \"metadata\" = ? where (\"chat_messages\".\"session_id\" = ? and \"chat_messages\".\"role\" = ? and \"chat_messages\".\"content\" = ? and \"chat_messages\".\"metadata\" is null) returning \"id\", \"session_id\", \"role\", \"content\"";
+        let params = |id: &str, role: &str, content: &str| {
+            vec![
+                Value::from(id),
+                Value::from("reserved-session"),
+                Value::from(role),
+                Value::from(content),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::from(0),
+                Value::from(0),
+                Value::from("2026-11-18T10:00:00.001Z"),
+                Value::from(content),
+                Value::from("model"),
+                Value::from(1),
+                Value::from(2),
+                Value::from("{\"stopped\":true}"),
+                Value::from("reserved-session"),
+                Value::from("assistant"),
+                Value::from(""),
+            ]
+        };
+
+        // 予約（空の行）→ 完了時の UPSERT。
+        db.execute_renderer(
+            upsert,
+            &params("reserved-assistant", "assistant", ""),
+            "all",
+        )
+        .expect("reserve the assistant row");
+        let finalized = db
+            .execute_renderer(
+                upsert,
+                &params("reserved-assistant", "assistant", "final"),
+                "all",
+            )
+            .expect("finalize the reserved assistant row");
+        assert!(
+            format!("{finalized:?}").contains("final"),
+            "UPSERT must return the updated row: {finalized:?}"
+        );
+        // user 行には効かない（WHERE の role で弾かれ、行は変わらない）。
+        db.execute_renderer(upsert, &params("reserved-user", "assistant", "x"), "all")
+            .expect("conflicting user id is not updated");
+        let (assistant, user): (String, String) = db
+            .with_conn(|conn| {
+                Ok((
+                    conn.query_row(
+                        "SELECT content || '/' || model || '/' || tokens_out FROM chat_messages WHERE id='reserved-assistant'",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                    conn.query_row(
+                        "SELECT content FROM chat_messages WHERE id='reserved-user'",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                ))
+            })
+            .expect("read rows");
+        assert_eq!(assistant, "final/model/2");
+        assert_eq!(user, "u");
+        // 確定済み（本文あり、metadata あり）の行は WHERE に外れ、更新も返却もされない。
+        let refused = db
+            .execute_renderer(
+                upsert,
+                &params("reserved-assistant", "assistant", "overwrite"),
+                "all",
+            )
+            .expect("a finalized row is left as is");
+        assert!(
+            !format!("{refused:?}").contains("overwrite"),
+            "a finalized row must not be updated: {refused:?}"
+        );
+        let content: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT content FROM chat_messages WHERE id='reserved-assistant'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("read the finalized row");
+        assert_eq!(content, "final");
+
+        // NIR-1 の capture を更新する trigger は「AFTER INSERT かつ role='user'」だけ。
+        // assistant の INSERT／UPSERT（UPDATE を含む）はこの trigger の対象外。
+        let trigger_sql: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT sql FROM sqlite_master
+                      WHERE type='trigger' AND tbl_name='chat_messages'
+                        AND name='nir1_chat_input_capture_new_human_invalidate'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("read the NIR-1 new-human trigger");
+        let trigger_sql = trigger_sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(trigger_sql.contains("AFTER INSERT ON chat_messages WHEN NEW.role = 'user'"));
     }
 
     #[test]
@@ -3139,6 +3457,7 @@ mod tests {
                 "p1",
                 "s1",
                 "2026-10-17T00:00:00.000Z",
+                crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
             )
         })
         .expect("binding");
@@ -4449,6 +4768,8 @@ mod tests {
         "events",
         "fts_meta",
         "generic_extraction_schemas",
+        "grimodex_db_lineage",
+        "grimodex_write_clock",
         "import_capture_blobs",
         "import_capture_entries",
         "import_captures",
@@ -4488,6 +4809,7 @@ mod tests {
         "narrative_revision_source_basis",
         "narrative_runtime_policy",
         "narrative_scene_scope_bindings",
+        "narrative_scope_project_defaults",
         "narrative_scope_registries",
         "narrative_semantic_epochs",
         "narrative_semantic_index_metadata",
@@ -4594,11 +4916,27 @@ mod tests {
             .iter()
             .filter(|table| is_read_open_table(table.name))
             .count();
-        assert_eq!((closed, read_open), (26, 58));
+        assert_eq!((closed, read_open), (40, 58));
+        for name in [
+            "agent_run_interactions",
+            "agent_runs",
+            "chronicle_date_migration_events",
+            "mastra_message_parts",
+            "mastra_thread_metadata",
+            "mastra_resources",
+            "mastra_observational_memory",
+            "mastra_memory_vectors",
+            "mastra_memory_vector_indexes",
+        ] {
+            assert!(is_closed_table(name), "{name}");
+        }
 
         // The `narrative_` tables outside the ledger stay
         // "unlisted" (K3/2: 27 at schema 41).  They are not closed by prefix
-        // and are not widened into the ledger by this change.
+        // and are not widened into the ledger by this change.  SCHEMA 44
+        // (SDEF/1, `nir1-scene-scope-default-proposal/1`) adds
+        // `narrative_scope_project_defaults` here like the registry, so the
+        // closed and read-open counts above are unchanged.
         let narrative_unlisted = D2A_UNLISTED_SCHEMA_TABLES
             .iter()
             .filter(|name| name.starts_with("narrative_"))
@@ -4609,8 +4947,8 @@ mod tests {
         }
         assert_eq!(
             narrative_unlisted.len(),
-            27,
-            "K3/2 pins the 27 unlisted narrative_ tables"
+            28,
+            "K3/2 pins the 27 unlisted narrative_ tables, plus SDEF/1's default table"
         );
 
         // Unlisted tables stay readable and writable exactly as at a153743b.
@@ -5090,4 +5428,879 @@ mod tests {
             .expect("trusted read");
         assert_eq!(rows[0]["n"], Value::from(1));
     }
+
+    // ---- write clock の authorizer（DB 段 1 の PR-1、DR-DBC-3 の判断 7） ----
+
+    fn clock_seq(db: &Database, key: &str) -> Option<i64> {
+        db.execute(
+            "SELECT seq FROM grimodex_write_clock WHERE name = ?1",
+            &[Value::from(key)],
+            "all",
+        )
+        .expect("trusted clock read")
+        .first()
+        .and_then(|row| row["seq"].as_i64())
+    }
+
+    fn clock_denied(error: &anyhow::Error) -> bool {
+        let message = error.to_string();
+        message.contains(RENDERER_SQL_SECURITY_ERROR)
+            && (message.contains("mutation of ") || message.contains("read of "))
+    }
+
+    #[test]
+    fn renderer_cannot_write_clock_directly() {
+        let db = d2a_seeded_db();
+        let before = clock_seq(&db, "*");
+        for sql in [
+            "INSERT INTO grimodex_write_clock(name, seq) VALUES ('renderer-forged', 1)",
+            "INSERT INTO grimodex_write_clock(name, seq) VALUES ('*', 1)
+             ON CONFLICT(name) DO UPDATE SET seq = excluded.seq",
+            "UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'",
+            "UPDATE grimodex_write_clock SET seq = 0",
+            "DELETE FROM grimodex_write_clock WHERE name = 'app_settings'",
+            "DELETE FROM grimodex_write_clock WHERE name = '*'",
+            "WITH s AS (SELECT 1 AS n) UPDATE grimodex_write_clock SET seq = (SELECT n FROM s)",
+        ] {
+            let error = db
+                .execute_renderer(sql, &[], "run")
+                .expect_err("direct clock DML must be rejected");
+            assert!(clock_denied(&error), "{sql}: {error}");
+            let error = db
+                .execute_renderer_profile_egress(sql, &[], "run")
+                .expect_err("direct clock DML must be rejected under D2a");
+            assert!(clock_denied(&error), "{sql}: {error}");
+        }
+        // A batch with a direct clock write anywhere rolls back as a whole.
+        let error = db
+            .execute_batch_tx_renderer_with_result(&[
+                BatchStatement {
+                    sql: "INSERT INTO app_settings(key,value) VALUES ('clock-batch','v')".into(),
+                    params: vec![],
+                    method: "run".into(),
+                },
+                BatchStatement {
+                    sql: "UPDATE grimodex_write_clock SET seq = 0".into(),
+                    params: vec![],
+                    method: "run".into(),
+                },
+            ])
+            .expect_err("batch with a direct clock write must be rejected");
+        assert!(clock_denied(&error), "{error}");
+        assert_eq!(before, clock_seq(&db, "*"));
+    }
+
+    // ---- DbClock の読み（DB 段 1 の PR-2、DR-DBC-5） ----
+
+    fn clock_view_row(db: &Database) -> (String, String) {
+        let rows = db
+            .execute_renderer(
+                "SELECT lineage, CAST(seq AS TEXT) AS seq FROM grimodex_clock_read",
+                &[],
+                "all",
+            )
+            .expect("the clock read view is open to renderer SQL");
+        let row = rows.first().expect("one row");
+        (
+            row["lineage"].as_str().expect("lineage").to_owned(),
+            row["seq"].as_str().expect("seq").to_owned(),
+        )
+    }
+
+    /// renderer は lineage と `'*'` の seq を、接続ごとの TEMP view 経由でだけ読める。
+    #[test]
+    fn renderer_reads_the_clock_only_through_the_read_view() {
+        let db = d2a_seeded_db();
+        let (lineage, seq) = clock_view_row(&db);
+        let trusted = db.with_conn(crate::read_db_clock).expect("trusted clock");
+        assert_eq!(
+            (lineage.clone(), seq.clone()),
+            (trusted.lineage, trusted.seq.to_string())
+        );
+        assert_eq!(lineage.len(), 32);
+        // Under the restricted profile-egress policy any read of the `temp` database is
+        // denied (the former `temp.grimodex_connection_meta` read was denied the same
+        // way), so the view adds no new egress path.
+        for open in [false, true] {
+            with_read_open(open, || {
+                let error = db
+                    .execute_renderer_profile_egress(
+                        "SELECT lineage, CAST(seq AS TEXT) AS seq FROM grimodex_clock_read",
+                        &[],
+                        "all",
+                    )
+                    .expect_err("the temp view stays outside the restricted policy");
+                assert!(error.to_string().contains("D2A_EGRESS_DENIED"), "{error}");
+            });
+        }
+        // The raw tables stay closed at top level (the view is the only path).
+        for sql in [
+            "SELECT seq FROM grimodex_write_clock WHERE name = '*'",
+            "SELECT id FROM grimodex_db_lineage",
+            "SELECT * FROM main.grimodex_write_clock",
+        ] {
+            let error = db
+                .execute_renderer(sql, &[], "all")
+                .expect_err("raw clock read stays denied");
+            assert!(clock_denied(&error), "{sql}: {error}");
+        }
+        // The view exposes neither the audit keys nor any other table's keys.
+        let columns = db
+            .execute_renderer("SELECT * FROM grimodex_clock_read", &[], "all")
+            .expect("view rows");
+        assert_eq!(columns.len(), 1);
+        assert_eq!(columns[0].len(), 2);
+    }
+
+    /// impact-review の guard の形：比較を 1 文の中で行う（旧い seq では 0 行になる）。
+    #[test]
+    fn the_guarded_statement_compares_the_clock_inside_one_statement() {
+        let db = d2a_seeded_db();
+        let (lineage, seq) = clock_view_row(&db);
+        let guarded = |key: &str, lineage: &str, seq: &str| {
+            db.execute_renderer(
+                "INSERT INTO app_settings(key, value)
+                 SELECT ?1, 'v' FROM grimodex_clock_read
+                  WHERE (SELECT lineage FROM grimodex_clock_read) = ?2
+                    AND (SELECT CAST(seq AS TEXT) FROM grimodex_clock_read) = ?3",
+                &[Value::from(key), Value::from(lineage), Value::from(seq)],
+                "run",
+            )
+            .expect("guarded insert")
+        };
+        let inserted = |key: &str| {
+            db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM app_settings WHERE key = ?1",
+                    [key],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .expect("count")
+        };
+        guarded("guard-current", &lineage, &seq);
+        assert_eq!(inserted("guard-current"), 1, "the current clock passes");
+        // The insert advanced the clock: the same (now stale) guard no longer passes.
+        guarded("guard-stale", &lineage, &seq);
+        assert_eq!(inserted("guard-stale"), 0, "a stale sequence is refused");
+        let (_, current) = clock_view_row(&db);
+        guarded(
+            "guard-other-lineage",
+            "0123456789abcdef0123456789abcdef",
+            &current,
+        );
+        assert_eq!(
+            inserted("guard-other-lineage"),
+            0,
+            "another lineage is refused"
+        );
+        // The same shape as an UPDATE's WHERE (the baseline's CAS form).
+        db.execute_renderer(
+            "UPDATE app_settings SET value = 'u' WHERE key = 'guard-current'
+               AND (SELECT lineage FROM grimodex_clock_read) = ?1
+               AND (SELECT CAST(seq AS TEXT) FROM grimodex_clock_read) = ?2",
+            &[Value::from(lineage), Value::from(current)],
+            "run",
+        )
+        .expect("guarded update");
+        let value: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT value FROM app_settings WHERE key = 'guard-current'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("value");
+        assert_eq!(value, "u");
+    }
+
+    /// 最初の renderer の文が rollback される batch でも、view は残って読める
+    /// （view は autocommit のときに作る。`ensure_read_view`）。
+    #[test]
+    fn the_read_view_survives_a_rolled_back_first_batch() {
+        let db = d2a_seeded_db();
+        let error = db
+            .execute_batch_tx_renderer_with_result(&[
+                BatchStatement {
+                    sql: "INSERT INTO app_settings(key,value) VALUES ('first-batch','v')".into(),
+                    params: vec![],
+                    method: "run".into(),
+                },
+                BatchStatement {
+                    sql: "INSERT INTO no_such_table(x) VALUES (1)".into(),
+                    params: vec![],
+                    method: "run".into(),
+                },
+            ])
+            .expect_err("the batch fails and rolls back");
+        assert!(!error.to_string().is_empty());
+        let (lineage, _) = clock_view_row(&db);
+        assert_eq!(lineage.len(), 32);
+    }
+
+    /// DDL は拒否されるので、renderer は view を作る・消す・差し替えることができない。
+    #[test]
+    fn renderer_cannot_create_or_drop_the_clock_read_view() {
+        let db = d2a_seeded_db();
+        for sql in [
+            "CREATE TEMP VIEW grimodex_clock_read2 AS SELECT * FROM grimodex_write_clock",
+            "CREATE VIEW grimodex_clock_read2 AS SELECT * FROM grimodex_write_clock",
+            "DROP VIEW temp.grimodex_clock_read",
+            "DROP VIEW grimodex_clock_read",
+        ] {
+            let error = db
+                .execute_renderer(sql, &[], "run")
+                .expect_err("view DDL must be rejected");
+            assert!(
+                error.to_string().contains(RENDERER_SQL_SECURITY_ERROR),
+                "{sql}: {error}"
+            );
+        }
+        clock_view_row(&db);
+    }
+
+    /// 既知の限界（DR-DBC-5 判断 7）：SQLite は CTE の名前も accessor として渡すので、
+    /// view と同名の CTE から clock を読む文は通る。読みだけで、書込みは通らない。
+    #[test]
+    fn a_cte_named_like_the_view_can_read_but_never_write_the_clock() {
+        let db = d2a_seeded_db();
+        let rows = db
+            .execute_renderer(
+                "WITH grimodex_clock_read AS (SELECT name, seq FROM grimodex_write_clock)
+                 SELECT name FROM grimodex_clock_read WHERE name = '*'",
+                &[],
+                "all",
+            )
+            .expect("the documented read-only limit");
+        assert_eq!(rows.len(), 1);
+        let before = clock_seq(&db, "*");
+        for sql in [
+            "WITH grimodex_clock_read AS (SELECT 1 AS n)
+             UPDATE grimodex_write_clock SET seq = (SELECT n FROM grimodex_clock_read)",
+            "WITH grimodex_clock_read AS (SELECT 1 AS n)
+             INSERT INTO grimodex_write_clock(name, seq) SELECT 'forged', n FROM grimodex_clock_read",
+            "WITH grimodex_clock_read AS (SELECT 1 AS n)
+             DELETE FROM grimodex_write_clock WHERE name = '*'",
+            "WITH grimodex_clock_read AS (SELECT 1 AS n)
+             UPDATE grimodex_db_lineage SET id = 'forged'",
+            "WITH grimodex_clock_read AS (SELECT id FROM grimodex_db_lineage)
+             SELECT id FROM grimodex_clock_read",
+        ] {
+            let result = db.execute_renderer(sql, &[], "all");
+            // The last statement reads the lineage through the same limit; only the
+            // writes must be refused.
+            if sql.contains("SELECT id FROM grimodex_clock_read") {
+                assert!(result.is_ok(), "documented read-only limit: {sql}");
+            } else {
+                let error = result.expect_err("a write through the accessor must be refused");
+                assert!(clock_denied(&error), "{sql}: {error}");
+            }
+        }
+        assert_eq!(clock_seq(&db, "*"), before);
+    }
+
+    /// WITH … SELECT などの renderer の文は、identity を動かさない（旧い物差しでは
+    /// temp schema の cookie が動き、W1 で 2,560 件が「変わった」になっていた）。
+    #[test]
+    fn renderer_statements_do_not_move_the_read_identity() {
+        use crate::narrative_extraction::nir1_chronicle_index::read_identity::ReadIdentity;
+        let db = d2a_seeded_db();
+        let identity = |db: &Database| {
+            db.with_conn(ReadIdentity::read_unpinned)
+                .expect("identity")
+                .expect("observable")
+        };
+        let temp_schema = |db: &Database| -> i64 {
+            db.with_conn(|conn| {
+                Ok(conn.pragma_query_value(Some("temp"), "schema_version", |r| r.get(0))?)
+            })
+            .expect("temp schema")
+        };
+        let mut temp_moved = false;
+        for sql in [
+            "SELECT 1",
+            "WITH s AS (SELECT 1 AS n) SELECT n FROM s",
+            "WITH s AS (SELECT key FROM app_settings) SELECT count(*) AS c FROM s",
+            "WITH s AS (SELECT value FROM project_settings) SELECT count(*) AS c FROM s",
+            "EXPLAIN SELECT 1",
+            "SELECT lineage, seq FROM grimodex_clock_read",
+        ] {
+            let (before, temp_before) = (identity(&db), temp_schema(&db));
+            db.execute_renderer(sql, &[], "all")
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            temp_moved |= temp_schema(&db) != temp_before;
+            assert_eq!(identity(&db), before, "{sql}");
+        }
+        // The old measure read the TEMP schema cookie. These statements do move it
+        // (so the old identity named them as a change); the identity no longer
+        // follows it. Without this the assertions above would prove nothing.
+        assert!(
+            temp_moved,
+            "a renderer statement must move the TEMP schema cookie, or the old measure is not reproduced"
+        );
+        // A real write still moves it.
+        let before = identity(&db);
+        db.execute_renderer(
+            "INSERT INTO app_settings(key,value) VALUES ('identity-moves','1')",
+            &[],
+            "run",
+        )
+        .expect("write");
+        assert_ne!(identity(&db), before);
+    }
+
+    /// 書込みの時刻と回数が renderer に見えないよう、clock と lineage の top-level の
+    /// Read も拒否する（rev1 §1.2 の「常に拒否」）。読む側は接続ごとの TEMP view
+    /// `grimodex_clock_read` だけ（DR-DBC-5。上の試験）。
+    #[test]
+    fn renderer_cannot_read_clock_or_lineage_at_top_level() {
+        let db = d2a_seeded_db();
+        for sql in [
+            "SELECT seq FROM grimodex_write_clock WHERE name = '*'",
+            "SELECT count(*) FROM grimodex_write_clock",
+            "SELECT * FROM grimodex_write_clock",
+            "SELECT id FROM grimodex_db_lineage",
+            "SELECT count(*) FROM grimodex_db_lineage",
+            "WITH c AS (SELECT seq FROM grimodex_write_clock) SELECT * FROM c",
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM grimodex_write_clock)",
+            "SELECT (SELECT seq FROM grimodex_write_clock WHERE name = '*')",
+            "UPDATE app_settings SET value = (SELECT seq FROM grimodex_write_clock WHERE name = '*')",
+            "INSERT INTO app_settings(key,value) SELECT 'leak', seq FROM grimodex_write_clock",
+        ] {
+            let error = db
+                .execute_renderer(sql, &[], "all")
+                .expect_err("clock/lineage reads must be rejected");
+            assert!(clock_denied(&error), "{sql}: {error}");
+            let error = db
+                .execute_renderer_profile_egress(sql, &[], "all")
+                .expect_err("clock/lineage reads must be rejected under D2a");
+            assert!(clock_denied(&error), "{sql}: {error}");
+        }
+        // A batch with a read anywhere rolls back as a whole.
+        let before = clock_seq(&db, "*");
+        let error = db
+            .execute_batch_tx_renderer_with_result(&[
+                BatchStatement {
+                    sql: "INSERT INTO app_settings(key,value) VALUES ('clock-read-batch','v')"
+                        .into(),
+                    params: vec![],
+                    method: "run".into(),
+                },
+                BatchStatement {
+                    sql: "SELECT seq FROM grimodex_write_clock".into(),
+                    params: vec![],
+                    method: "all".into(),
+                },
+            ])
+            .expect_err("batch with a clock read must be rejected");
+        assert!(clock_denied(&error), "{error}");
+        assert_eq!(before, clock_seq(&db, "*"));
+        // Schema introspection (PRAGMA) and sqlite_master are not reads of the table.
+        db.execute_renderer("PRAGMA table_info('grimodex_write_clock')", &[], "all")
+            .expect("table_info is not a clock read");
+        // The trigger body reads `seq`; the exact accessor is allowed to.
+        db.execute_renderer(
+            "INSERT INTO app_settings(key,value) VALUES ('clock-read-ok','1')",
+            &[],
+            "run",
+        )
+        .expect("a clock trigger's own read passes");
+        assert_eq!(clock_seq(&db, "*"), before.map(|seq| seq + 1));
+    }
+
+    /// 先頭が `EXPLAIN` の DML でも、集合が空にならず trigger の本体の Read が通る。
+    #[test]
+    fn explain_of_dml_sees_the_clock_accessor_set() {
+        let db = d2a_seeded_db();
+        let before = clock_seq(&db, "*");
+        for sql in [
+            "EXPLAIN QUERY PLAN UPDATE app_settings SET value = 'x' WHERE key = 'k'",
+            "EXPLAIN QUERY PLAN INSERT INTO app_settings(key,value) VALUES ('e','1')",
+            "EXPLAIN QUERY PLAN DELETE FROM app_settings WHERE key = 'k'",
+            "EXPLAIN UPDATE app_settings SET value = 'x'",
+        ] {
+            db.execute_renderer(sql, &[], "all")
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        assert_eq!(clock_seq(&db, "*"), before, "EXPLAIN does not execute");
+    }
+
+    #[test]
+    fn renderer_writes_advance_clock_via_exact_accessors() {
+        let db = d2a_seeded_db();
+        let start = clock_seq(&db, "*").expect("global key");
+
+        db.execute_renderer(
+            "INSERT INTO app_settings(key,value) VALUES ('clock-a','1')",
+            &[],
+            "run",
+        )
+        .expect("renderer insert");
+        let after_insert = clock_seq(&db, "*").expect("global key");
+        assert_eq!(after_insert, start + 1);
+
+        db.execute_renderer(
+            "UPDATE app_settings SET value = '2' WHERE key = 'clock-a'",
+            &[],
+            "run",
+        )
+        .expect("renderer update");
+        db.execute_renderer("DELETE FROM app_settings WHERE key = 'clock-a'", &[], "run")
+            .expect("renderer delete");
+        assert_eq!(clock_seq(&db, "*"), Some(start + 3));
+
+        // D2a closed and open, and a batch, take the same route.
+        for open in [false, true] {
+            with_read_open(open, || {
+                db.execute_renderer_profile_egress(
+                    "INSERT INTO app_settings(key,value) VALUES (?1,'1')",
+                    &[Value::from(format!("clock-b-{open}"))],
+                    "run",
+                )
+                .expect("D2a insert into an unlisted table");
+            });
+        }
+        assert_eq!(clock_seq(&db, "*"), Some(start + 5));
+        db.execute_batch_tx_renderer_with_result(&[
+            BatchStatement {
+                sql: "UPDATE app_settings SET value = '3' WHERE key LIKE 'clock-b-%'".into(),
+                params: vec![],
+                method: "run".into(),
+            },
+            BatchStatement {
+                sql: "DELETE FROM app_settings WHERE key LIKE 'clock-b-%'".into(),
+                params: vec![],
+                method: "run".into(),
+            },
+        ])
+        .expect("renderer batch");
+        assert_eq!(clock_seq(&db, "*"), Some(start + 9));
+
+        // A rejected statement does not move the clock.
+        let _ = db
+            .execute_renderer(
+                "INSERT INTO ai_audit_events(id) VALUES ('clock-denied')",
+                &[],
+                "run",
+            )
+            .expect_err("audit insert stays rejected");
+        assert_eq!(clock_seq(&db, "*"), Some(start + 9));
+
+        // Trusted Native writes still advance it too.
+        db.execute(
+            "INSERT INTO app_settings(key,value) VALUES ('clock-native','1')",
+            &[],
+            "run",
+        )
+        .expect("native insert");
+        assert_eq!(clock_seq(&db, "*"), Some(start + 10));
+    }
+
+    #[test]
+    fn renderer_cannot_mutate_lineage_or_sqlite_sequence() {
+        let db = d2a_seeded_db();
+        // Make sure `sqlite_sequence` has a row to aim at.
+        db.execute(
+            "INSERT INTO lint_action_log(rule_id, action, occurred_at) VALUES ('seed','x',0)",
+            &[],
+            "run",
+        )
+        .expect("native autoincrement insert");
+        let lineage_before = db
+            .execute("SELECT id FROM grimodex_db_lineage", &[], "all")
+            .expect("lineage read");
+        let sequence_before = db
+            .execute(
+                "SELECT name, seq FROM sqlite_sequence ORDER BY name",
+                &[],
+                "all",
+            )
+            .expect("sequence read");
+        assert_eq!(lineage_before.len(), 1);
+        assert!(!sequence_before.is_empty());
+        let clock_before = clock_seq(&db, "*");
+
+        for sql in [
+            "INSERT INTO grimodex_db_lineage(singleton, id) VALUES (1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+             ON CONFLICT(singleton) DO UPDATE SET id = excluded.id",
+            "UPDATE grimodex_db_lineage SET id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+            "DELETE FROM grimodex_db_lineage",
+            "INSERT INTO sqlite_sequence(name, seq) VALUES ('forged', 1)",
+            "UPDATE sqlite_sequence SET seq = 0",
+            "DELETE FROM sqlite_sequence",
+            "WITH s AS (SELECT 1 AS n) DELETE FROM sqlite_sequence WHERE (SELECT n FROM s)",
+        ] {
+            let error = db
+                .execute_renderer(sql, &[], "run")
+                .expect_err("lineage / sqlite_sequence DML must be rejected");
+            assert!(clock_denied(&error), "{sql}: {error}");
+            let error = db
+                .execute_renderer_profile_egress(sql, &[], "run")
+                .expect_err("lineage / sqlite_sequence DML must be rejected under D2a");
+            assert!(clock_denied(&error), "{sql}: {error}");
+        }
+        assert_eq!(
+            lineage_before,
+            db.execute("SELECT id FROM grimodex_db_lineage", &[], "all")
+                .expect("lineage read")
+        );
+        assert_eq!(
+            sequence_before,
+            db.execute(
+                "SELECT name, seq FROM sqlite_sequence ORDER BY name",
+                &[],
+                "all"
+            )
+            .expect("sequence read")
+        );
+        assert_eq!(clock_before, clock_seq(&db, "*"));
+
+        // The lineage is rejected at top level even for reads; `sqlite_sequence` reads pass.
+        let error = db
+            .execute_renderer("SELECT id FROM grimodex_db_lineage", &[], "all")
+            .expect_err("lineage reads are rejected");
+        assert!(clock_denied(&error), "{error}");
+        db.execute_renderer(
+            "SELECT name, seq FROM sqlite_sequence ORDER BY name",
+            &[],
+            "all",
+        )
+        .expect("sqlite_sequence reads stay available");
+    }
+
+    #[test]
+    fn autoincrement_insert_still_passes() {
+        let db = d2a_seeded_db();
+        db.execute_renderer(
+            "INSERT INTO lint_action_log(rule_id, action, occurred_at) VALUES ('r','a',1)",
+            &[],
+            "run",
+        )
+        .expect("AUTOINCREMENT insert updates sqlite_sequence internally");
+        let rows = db
+            .execute(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'lint_action_log'",
+                &[],
+                "all",
+            )
+            .expect("sequence read");
+        assert_eq!(rows.len(), 1);
+        let first = rows[0]["seq"].as_i64().expect("seq");
+        db.execute_renderer(
+            "INSERT INTO lint_action_log(rule_id, action, occurred_at) VALUES ('r','b',2)",
+            &[],
+            "run",
+        )
+        .expect("second AUTOINCREMENT insert");
+        let rows = db
+            .execute(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'lint_action_log'",
+                &[],
+                "all",
+            )
+            .expect("sequence read");
+        assert_eq!(rows[0]["seq"].as_i64(), Some(first + 1));
+        assert!(clock_seq(&db, "*").is_some());
+    }
+
+    #[test]
+    fn native_trigger_into_closed_table_still_passes_with_clock() {
+        // The clock triggers read and write only `grimodex_write_clock`
+        // (never NEW / OLD), so a renderer write into an unlisted table is not
+        // stopped by the closed-table read rejection, even while the read-open
+        // class is closed and an existing Native trigger touches that table.
+        let db = d2a_seeded_db();
+        db.execute("CREATE TABLE d2a_probe_log (note TEXT)", &[], "run")
+            .expect("trusted unlisted table");
+        db.execute(
+            "CREATE TRIGGER d2a_probe_native_trigger AFTER INSERT ON app_settings
+             BEGIN INSERT INTO d2a_probe_log(note) VALUES ('native'); END",
+            &[],
+            "run",
+        )
+        .expect("trusted trigger setup");
+        let start = clock_seq(&db, "*").expect("global key");
+        with_read_open(false, || {
+            db.execute_renderer_profile_egress(
+                "INSERT INTO app_settings(key,value) VALUES ('clock-closed','1')",
+                &[],
+                "run",
+            )
+            .expect("clock triggers pass while the read-open class is closed");
+        });
+        assert_eq!(clock_seq(&db, "*"), Some(start + 1));
+        // Writes into a closed table are still rejected, and do not move the clock.
+        let error = with_read_open(false, || {
+            db.execute_renderer_profile_egress(
+                "INSERT INTO messages(content) VALUES ('x')",
+                &[],
+                "run",
+            )
+        })
+        .expect_err("closed-table DML stays rejected");
+        assert!(d2a_denied(&error), "{error}");
+        assert_eq!(clock_seq(&db, "*"), Some(start + 1));
+    }
+
+    #[test]
+    fn forged_clock_trigger_names_cannot_write_the_clock() {
+        let db = d2a_seeded_db();
+        db.execute("CREATE TABLE clock_forge_a (id TEXT)", &[], "run")
+            .expect("probe table a");
+        db.execute("CREATE TABLE clock_forge_b (id TEXT)", &[], "run")
+            .expect("probe table b");
+        // Prefix matches, but the name is not one of the accessors built from
+        // the real tables; the other is an unrelated name.
+        db.execute(
+            "CREATE TRIGGER grimodex_clock_forged_ai AFTER INSERT ON clock_forge_a
+             BEGIN UPDATE grimodex_write_clock SET seq = seq + 100 WHERE name = '*'; END",
+            &[],
+            "run",
+        )
+        .expect("native forged trigger a");
+        db.execute(
+            "CREATE TRIGGER clock_forge_bump AFTER INSERT ON clock_forge_b
+             BEGIN UPDATE grimodex_write_clock SET seq = seq + 100 WHERE name = '*'; END",
+            &[],
+            "run",
+        )
+        .expect("native forged trigger b");
+        let start = clock_seq(&db, "*").expect("global key");
+        for sql in [
+            "INSERT INTO clock_forge_a(id) VALUES ('a')",
+            "INSERT INTO clock_forge_b(id) VALUES ('b')",
+        ] {
+            let error = db
+                .execute_renderer(sql, &[], "run")
+                .expect_err("a forged accessor must not write the clock");
+            assert!(clock_denied(&error), "{sql}: {error}");
+        }
+        assert_eq!(clock_seq(&db, "*"), Some(start));
+        let rows = db
+            .execute("SELECT count(*) AS n FROM clock_forge_a", &[], "all")
+            .expect("trusted read");
+        assert_eq!(rows[0]["n"], Value::from(0));
+    }
+
+    /// 通常の表の trigger 経由でも、D2a の UPDATE と DELETE の経路でも `'*'` が進む。
+    #[test]
+    fn d2a_update_and_delete_paths_advance_the_clock() {
+        let db = d2a_seeded_db();
+        db.execute(
+            "INSERT INTO app_settings(key,value) VALUES ('d2a-clock','1')",
+            &[],
+            "run",
+        )
+        .expect("seed");
+        for open in [false, true] {
+            with_read_open(open, || {
+                let start = clock_seq(&db, "*").expect("global key");
+                db.execute_renderer_profile_egress(
+                    "UPDATE app_settings SET value = ?1 WHERE key = 'd2a-clock'",
+                    &[Value::from(format!("v-{open}"))],
+                    "run",
+                )
+                .expect("D2a update");
+                assert_eq!(clock_seq(&db, "*"), Some(start + 1), "update, open={open}");
+                db.execute_renderer_profile_egress(
+                    "DELETE FROM app_settings WHERE key = 'd2a-clock'",
+                    &[],
+                    "run",
+                )
+                .expect("D2a delete");
+                assert_eq!(clock_seq(&db, "*"), Some(start + 2), "delete, open={open}");
+                db.execute(
+                    "INSERT INTO app_settings(key,value) VALUES ('d2a-clock','1')",
+                    &[],
+                    "run",
+                )
+                .expect("reseed");
+            });
+        }
+    }
+
+    /// renderer の DELETE が `ON DELETE CASCADE` の子の削除を起こすとき、子の trigger（最内の
+    /// accessor）も authorizer の集合に一致して通り、行ごとに `'*'` が進む。
+    #[test]
+    fn renderer_delete_with_cascade_advances_the_clock_per_row() {
+        let db = d2a_seeded_db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE casc_parent (id TEXT PRIMARY KEY);
+                 CREATE TABLE casc_child (
+                    id TEXT PRIMARY KEY,
+                    parent_id TEXT NOT NULL REFERENCES casc_parent(id) ON DELETE CASCADE);
+                 INSERT INTO casc_parent VALUES ('p');
+                 INSERT INTO casc_child VALUES ('c1', 'p'), ('c2', 'p'), ('c3', 'p');",
+            )?;
+            crate::write_clock::install_write_clock_in_tx(conn)
+        })
+        .expect("create the tables and install their triggers");
+        let start = clock_seq(&db, "*").expect("global key");
+        db.execute_renderer("DELETE FROM casc_parent WHERE id = 'p'", &[], "run")
+            .expect("renderer delete with cascade");
+        // 親 1 + 子 3。
+        assert_eq!(clock_seq(&db, "*"), Some(start + 4));
+        let rows = db
+            .execute("SELECT count(*) AS n FROM casc_child", &[], "all")
+            .expect("trusted read");
+        assert_eq!(rows[0]["n"], Value::from(0));
+    }
+
+    /// 規則外の表名（大文字・空白・`"`・`'`・日本語）でも renderer の書込みが authorizer を通り、
+    /// `'*'` が進む。
+    #[test]
+    fn renderer_writes_to_unusually_named_tables_advance_the_clock() {
+        let db = d2a_seeded_db();
+        let names = ["Notes", "weird name", "a\"b", "o'clock", "日本語の表"];
+        db.with_conn(|conn| {
+            for name in names {
+                conn.execute_batch(&format!(
+                    "CREATE TABLE {} (id TEXT PRIMARY KEY, v INTEGER)",
+                    grimodex_core::write_clock::quote_identifier(name)
+                ))?;
+            }
+            crate::write_clock::install_write_clock_in_tx(conn)?;
+            assert!(grimodex_core::write_clock::has_v46_write_clock(conn)?);
+            Ok(())
+        })
+        .expect("create the tables and install their triggers");
+        for name in names {
+            let quoted = grimodex_core::write_clock::quote_identifier(name);
+            let start = clock_seq(&db, "*").expect("global key");
+            db.execute_renderer(
+                &format!("INSERT INTO {quoted}(id, v) VALUES ('x', 1)"),
+                &[],
+                "run",
+            )
+            .unwrap_or_else(|error| panic!("insert into {name}: {error}"));
+            db.execute_renderer(&format!("UPDATE {quoted} SET v = 2"), &[], "run")
+                .unwrap_or_else(|error| panic!("update {name}: {error}"));
+            db.execute_renderer_profile_egress(&format!("DELETE FROM {quoted}"), &[], "run")
+                .unwrap_or_else(|error| panic!("delete from {name}: {error}"));
+            assert_eq!(clock_seq(&db, "*"), Some(start + 3), "{name}");
+        }
+    }
+
+    /// 集合は schema_version が変わらない限り再構築しない（TEMP の guard trigger を毎回
+    /// 作る書込みでも）。DDL の後は作り直され、新しい表の trigger が通る。
+    #[test]
+    fn clock_accessor_set_is_cached_until_the_schema_changes() {
+        let db = d2a_seeded_db();
+        let cache = &db.clock_accessor_cache;
+        let write = |key: &str| {
+            db.execute_renderer(
+                "INSERT INTO app_settings(key,value) VALUES (?1,'1')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                &[Value::from(key)],
+                "run",
+            )
+            .expect("renderer write")
+        };
+        write("cache-a");
+        let after_first = cache.rebuild_count();
+        assert!(after_first >= 1);
+        for index in 0..5 {
+            write(&format!("cache-{index}"));
+            // 書込みでない文（読み専用と判定される文）でも集合は同じ cache から出る。
+            db.execute_renderer("SELECT 1", &[], "all").expect("read");
+        }
+        db.execute_batch_tx_renderer_with_result(&[BatchStatement {
+            sql: "UPDATE app_settings SET value = '2' WHERE key = 'cache-a'".into(),
+            params: vec![],
+            method: "run".into(),
+        }])
+        .expect("batch");
+        assert_eq!(
+            cache.rebuild_count(),
+            after_first,
+            "no rebuild while the main schema is unchanged"
+        );
+
+        // DDL（main の schema_version が変わる）。
+        db.with_conn(|conn| {
+            conn.execute_batch("CREATE TABLE cache_probe (id TEXT PRIMARY KEY, v INTEGER)")?;
+            crate::write_clock::install_write_clock_in_tx(conn)
+        })
+        .expect("DDL and install");
+        let start = clock_seq(&db, "*").expect("global key");
+        db.execute_renderer("INSERT INTO cache_probe(id, v) VALUES ('x', 1)", &[], "run")
+            .expect("the new table's trigger is accepted after the rebuild");
+        assert_eq!(cache.rebuild_count(), after_first + 1);
+        assert_eq!(clock_seq(&db, "*"), Some(start + 1));
+        db.execute_renderer("INSERT INTO cache_probe(id, v) VALUES ('y', 1)", &[], "run")
+            .expect("second write");
+        assert_eq!(cache.rebuild_count(), after_first + 1);
+    }
+
+    /// 別の接続の DDL（schema_version の変化）も、次の書込みで拾う。
+    #[test]
+    fn clock_accessor_set_follows_ddl_from_another_connection() {
+        let path =
+            std::env::temp_dir().join(format!("grimodex-clock-cache-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::new(&path).expect("open");
+        db.migrate().expect("migrate");
+        db.execute_renderer(
+            "INSERT INTO app_settings(key,value) VALUES ('a','1')",
+            &[],
+            "run",
+        )
+        .expect("renderer write");
+        let first = db.clock_accessor_cache.rebuild_count();
+        {
+            let other = Connection::open(&path).expect("other connection");
+            other
+                .execute_batch("CREATE TABLE other_conn_table (id TEXT PRIMARY KEY)")
+                .expect("ddl");
+            for (_, sql) in grimodex_core::write_clock::expected_clock_triggers(&[
+                "other_conn_table".to_string(),
+            ])
+            .into_iter()
+            .filter(|(name, _)| name.contains("other_conn_table"))
+            {
+                other.execute_batch(&sql).expect("trigger");
+            }
+        }
+        db.execute_renderer("INSERT INTO other_conn_table(id) VALUES ('x')", &[], "run")
+            .expect("the other connection's table is accepted");
+        assert_eq!(db.clock_accessor_cache.rebuild_count(), first + 1);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// cache hit の費用（`schema_version` の読みだけ）と、再構築の費用の目安。
+    /// `cargo test --release -p grimodex-db --lib clock_accessor_cache_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro benchmark; run in release"]
+    fn clock_accessor_cache_cost() {
+        let db = d2a_seeded_db();
+        let cache = ClockAccessorCache::default();
+        let iterations = 2000u32;
+        db.with_conn(|conn| {
+            let first = cache.names(conn);
+            assert!(first.len() > 400);
+            let started = Instant::now();
+            for _ in 0..iterations {
+                assert!(!cache.names(conn).is_empty());
+            }
+            let hit = started.elapsed() / iterations;
+            let started = Instant::now();
+            for _ in 0..200 {
+                build_clock_accessor_names(conn).expect("build");
+            }
+            let build = started.elapsed() / 200;
+            eprintln!("clock accessor set: cache hit {hit:?}, rebuild {build:?}");
+            assert!(
+                hit.as_micros() < 50,
+                "a cache hit must be microseconds: {hit:?}"
+            );
+            Ok(())
+        })
+        .expect("measure");
+    }
 }
+
+#[cfg(test)]
+#[path = "execute_envelope_tests.rs"]
+mod envelope_tests;

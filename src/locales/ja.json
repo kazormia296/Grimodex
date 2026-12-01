@@ -373,12 +373,13 @@
   "launcher": {
     "recentWorkspaces": "最近のワークスペース",
     "noWorkspaces": "ワークスペースがありません",
-    "openFolder": "フォルダを開く",
-    "newWorkspace": "新規作成"
+    "openFolder": "フォルダを開く"
   },
   "workspaceMenu": {
-    "openOther": "他のフォルダを開く…",
-    "newWorkspace": "新規ワークスペース",
+    "openOther": "フォルダを開く…",
+    "openFolderHint": "ワークスペースでないフォルダを選ぶと、そこに新しく作ります",
+    "currentSection": "このワークスペース",
+    "otherSection": "別のワークスペース",
     "startScreen": "スタート画面",
     "import": "インポート…",
     "importNovelcrafter": "Novelcrafterからインポート…",
@@ -396,7 +397,7 @@
       "action": "インポート…"
     },
     "export": {
-      "action": "エクスポート…"
+      "action": "プロジェクトを ZIP で書き出す…"
     },
     "snapshot": {
       "action": "プロジェクトスナップショット…"
@@ -415,7 +416,8 @@
       "seedSourceLabel": "コピー元 Project",
       "seedNoTypes": "コピー可能な Codex type がありません",
       "success": "プロジェクトを作成しました",
-      "failed": "プロジェクトの作成に失敗しました"
+      "failed": "プロジェクトの作成に失敗しました",
+      "sceneScopeMainLine": "新しい場面を「本筋」で作る（あとで変えられます）"
     },
     "delete": {
       "action": "プロジェクトを削除",
@@ -693,6 +695,8 @@
       "light": "ライト",
       "ui": "UI",
       "uiFont": "UI フォント",
+      "uiFontWeight": "UI フォントの太さ",
+      "uiFontWeightDesc": "画面全体の基準の太さ（100〜900）。個別に太さを決めている部品（見出しなど）は変わりません。可変フォントでないものは近い太さに寄ります。",
       "uiLanguage": "UI 言語",
       "uiScale": "UI スケール",
       "uiScaleDesc": "ウィンドウ全体のズーム (80〜150%)",
@@ -728,6 +732,8 @@
       "tateChuYoko2": "2桁の数字",
       "tateChuYokoAll": "2桁以上すべて",
       "font": "フォント",
+      "fontWeight": "フォントの太さ",
+      "fontWeightDesc": "本文の基準の太さ（100〜900）。可変フォント（Noto Serif JP・M PLUS・Literata）は細かく効き、他のフォントは近い太さに寄ります。太字は基準より太くなります。",
       "fontSize": "フォントサイズ",
       "lineHeight": "行間",
       "maxWidth": "最大コンテンツ幅",
@@ -1158,6 +1164,9 @@
       "fusionCostWarning": "パネル数 + judge ぶん課金されます（既定構成で 1 回あたり約 4〜5 倍）。",
       "toolProtocolDesc": "Agent のツール呼び出し形式。auto は model 名に hermes を含む場合のみ Hermes 形式（本文 <tool_call>）として解釈。Qwen 等は hermes を明示選択。",
       "toolProtocolAuto": "auto（推奨）",
+      "modelInfoAutoUpdate": "モデル情報の自動更新",
+      "modelInfoAutoUpdateDesc": "新しいモデルの文脈長や機能の情報を、配布版では raw.githubusercontent.com（GitHub）から、起動のしばらく後と、起動中は 24 時間ごとに取得します（失敗したときは、同じ周期の中で最大 3 回まで試みます。開発用の起動では取得しません）。取得するのは公開のモデル情報だけで、原稿・設定・API キーは送りません。オフにすると、取得した情報を削除し、アプリに同梱の情報だけを使います。",
+      "modelInfoAutoUpdateSaveFailed": "モデル情報の自動更新の設定を保存できませんでした: {{message}}",
       "providerPinDirect": "直接"
     },
     "project": {
@@ -1984,6 +1993,8 @@
     }
   },
   "chat": {
+    "toolAuthorizationRequired": "このツールの実行には許可が必要です。",
+    "toolInputUnsupported": "ツールの入力形式または項目に問題があります。",
     "title": "AIチャット",
     "generating": "生成中…",
     "agentContinue": "続行",
@@ -2013,6 +2024,24 @@
     "codexApprovalDiff": "変更内容",
     "codexApprovalAccept": "許可",
     "codexApprovalDecline": "拒否",
+    "settingProposal": {
+      "title": "設定の変更提案",
+      "apply": "適用",
+      "dismiss": "却下",
+      "undo": "元に戻す",
+      "applied": "適用しました。",
+      "dismissed": "却下しました。",
+      "reverted": "元に戻しました。",
+      "alreadySet": "すでにこの値になっています。",
+      "changedSince": "適用後に別の値へ変更されたため、元に戻せません。",
+      "reason": "理由",
+      "on": "オン",
+      "off": "オフ",
+      "applyFailed": "設定を変更できませんでした: {{message}}",
+      "fontUnavailable": "このフォント（{{font}}）はこの端末に見つからないため、適用できませんでした。",
+      "undoFailed": "元に戻せませんでした。",
+      "aria": "設定の変更提案: {{label}}"
+    },
     "sendTitle": "送信 / 右クリック: プロンプトをコピー",
     "stopTitle": "生成中断 (Esc)",
     "stopAriaLabel": "生成中断",
@@ -2302,6 +2331,7 @@
       "decisionTrimmed": "予算により除外",
       "decisionExcluded": "ポリシーにより対象外",
       "decisionMore": "他 {{count}} 件",
+      "policyHiddenHint": "AI に渡らない Codex は、Codex 自身が『AI に見せない』設定のもの、起点の場面を失った『AI に見せない』Phase を持つもの、場面を解決できない間に閉じているものがあります。起点を失った Phase は、Codex の『タイムライン』タブで確認できます。",
       "heading": "コンテキスト"
     },
     "conversationSummary": "会話要約",
@@ -2345,8 +2375,157 @@
       "allHidden": "整合性の指摘 {{count}} 件を非表示中",
       "show": "再表示"
     },
+    "structureReview": {
+      "unsupportedLanguage": "構造抽出は、日本語の作品にだけ対応しています。",
+      "bindingExisting": "既存 · {{name}}",
+      "safeHintCreate": "安全一括承認の対象",
+      "safeHintBind": "完全一致の既存への結び付け（一括承認の対象の見込み。承認の直前に今の Codex で確かめ直します）",
+      "bulkBreakdown": "新規作成 {{createCount}} 件・既存への結び付け {{bindCount}} 件",
+      "bulkApproved": "{{count}} 件を承認しました（新規作成 {{createCount}} 件・既存への結び付け {{bindCount}} 件）",
+      "bulkExcluded": "{{count}} 件の結び付けは、今の Codex では一括の条件を満たさないため、1 件ずつの確認に残しました",
+      "bulkCodexUnreadable": "今の Codex を読めなかったため、結び付け {{count}} 件は一括から外しました",
+      "bulkNoLongerSafe": "{{count}} 件は承認の直前に条件が変わったため、一括から外しました",
+      "staleBind": "結び先が編集されたため、今の版で承認し直してください",
+      "staleBindTargetMissing": "結び先の Entry が見つかりません。この結び付けは取り込めないので、却下してください",
+      "errorSave": "承認の保存に失敗しました",
+      "sourceStale": "解析の後に本文か Codex が変わったため、保存できませんでした。もう一度「解析」してください。",
+      "carryover": {
+        "mark": "前の解析から引き継ぎ",
+        "applied": "前の解析の判断を {{count}} 件引き継ぎました。",
+        "skipped": "{{count}} 件は、同じ提案が無いか中身が変わったため、引き継いでいません。",
+        "failed": "{{count}} 件は、保存できなかったか、別名の安全確認を通らなかったため、引き継いでいません。",
+        "truncated": "古い解析の判断は一部引き継いでいません。",
+        "unavailable": "前の解析の判断を引き継げませんでした。"
+      },
+      "applyExcluded": "{{count}} 件の結び付け（{{names}}）は、承認の後に結び先が変わったため取り込まず、保留に戻しました。構造抽出を開き直すと、今の版で承認し直せます",
+      "boundList": {
+        "title": "一括で通した結び付け（{{count}}）",
+        "hint": "表記が結び先の名前と同じ人を指しているか確かめてください。違うものは選んで拒否か保留にできます。取り込んでも Codex の行は書き換わりません。",
+        "item": "{{surface}} → {{target}}"
+      },
+      "surfaceAlias": {
+        "label": "「{{surface}}」を「{{name}}」の別名にも足す",
+        "hint": "足すと作品全体のすべての場面で効きます。以後の抽出では「{{surface}}」が自動で「{{name}}」に結ばれ、まとめて承認でも通ります。誤っていたら、Codex の編集画面で別名から消してください。",
+        "hintNoBulk": "足すと作品全体のすべての場面で効きます。以後の抽出では「{{surface}}」が自動で「{{name}}」に結ばれます。誤っていたら、Codex の編集画面で別名から消してください。",
+        "saveFailed": "別名の設定の保存に失敗しました",
+        "notAllowed": {
+          "sameEntryPatch": "同じ項目に別名や要約を足す提案が他にあるので、ここでは別名に足せません（取り込みがまとめて失敗するため）",
+          "exactOther": "この表記は別の項目の名前・別名と同じなので、別名に足せません",
+          "partialOther": "この表記は別の項目の名前・別名と一部が重なるので、別名に足せません（次の抽出で区別できなくなるため）",
+          "excluded": "結び先の除外語がこの表記を含むので、別名に足しても効きません",
+          "generic": "今の Codex では、この表記を別名に足せません"
+        }
+      },
+      "applyBlocked": {
+        "sameEntryPatch": "同じ項目に別名や要約を書く承認が重なっているため、取り込めません（{{names}}）。どれか 1 件だけを残し、他は保留か拒否にしてください",
+        "surfaceAlias": "別名に足す表記が、今の Codex では足せなくなりました（{{names}}）。カードで「別名にも足す」を外してから取り込んでください",
+        "reviewOnly": "この作品では、Codex への取り込みはまだ使えません。承認・拒否は記録されます。",
+        "engineDisabled": "構造抽出は、アプリの設定で止められています。"
+      },
+      "foldedDismissed": {
+        "summary": "候補の一覧で却下した {{count}} 種の表記は、新しい項目として提案していません（Codex の名前・別名に当たる表記は出しています）",
+        "restoredCount": "うち {{count}} 種は却下を外しました",
+        "restore": "却下を外す",
+        "restoreAll": "すべて外す",
+        "restored": "外しました（次の抽出から出ます）",
+        "more": "ほか {{count}} 種を表示",
+        "less": "折りたたむ",
+        "unavailable": "却下の記録を読めなかったため、却下した表記も畳まずに出しています"
+      },
+      "dialog": {
+        "title": "Codex 構造抽出",
+        "targetFolder": "対象フォルダ",
+        "selectFolder": "選択してください",
+        "projectOrFolderRequired": "プロジェクトまたはフォルダが未選択です",
+        "noScenes": "フォルダ配下に Scene がありません",
+        "applied": "Codex 構造を {{count}} 件取り込みました",
+        "entityTab": "Entity ({{count}})",
+        "relationTab": "Relation ({{count}})",
+        "statesTab": "States & Phases ({{count}})",
+        "close": "閉じる",
+        "analyze": "解析",
+        "applying": "適用中…",
+        "apply": "適用 ({{count}})"
+      },
+      "progress": {
+        "windows": "解析 {{completed}}/{{total}} Window",
+        "gaps": "{{count}}件の範囲欠落",
+        "proposalCounts": "Entity {{entityCount}} / Relation {{relationCount}}",
+        "unresolvedCount": " / 未解決 {{count}}",
+        "tasks": "Task {{completed}}/{{total}}",
+        "sourceRef": "（{{sourceRef}}）",
+        "moreSkipped": "ほか{{count}}件",
+        "skippedRelationalTerms": "{{surfaces}}{{more}}など、話し手で指す人が変わる呼び方 {{count}}種は、新しい人物として提案していません（Codex の名前・別名に入れた語は結びます）"
+      },
+      "entityReview": {
+        "approveFailed": "承認に失敗した提案が {{count}} 件あります",
+        "bulkApproveFailed": "まとめて承認に失敗しました",
+        "bulkApproveSafe": "安全な提案をまとめて承認",
+        "noEntities": "抽出できる Entity は 0 件でした。",
+        "details": "詳細",
+        "selectProposal": "提案を選択してください",
+        "appliedReadonly": "適用済みのため編集できません",
+        "saveNameFailed": "Entity 名の保存に失敗しました",
+        "saveSummaryFailed": "Summary の保存に失敗しました",
+        "saveTypeFailed": "Type の保存に失敗しました",
+        "selectType": "選択してください",
+        "resolveBindingFailed": "Binding 解決に失敗しました"
+      },
+      "entityCard": {
+        "createNew": "新規作成",
+        "unresolved": "未解決",
+        "needsResolution": "要解決",
+        "appliedReadonly": "適用済み（編集不可）",
+        "approve": "承認",
+        "reject": "拒否",
+        "defer": "保留"
+      },
+      "relationReview": {
+        "title": "Relation Proposal",
+        "bulkApproveTitle": "v1 では Relation の一括承認は無効です",
+        "noBulkApprove": "一括承認なし",
+        "noRelations": "抽出できる Relation は 0 件でした。",
+        "details": "詳細",
+        "selectProposal": "提案を選択してください",
+        "appliedReadonly": "適用済みのため編集できません",
+        "alreadySatisfiedReadonly": "既存Relationと一致するため編集できません",
+        "saveFailed": "関係の保存に失敗しました"
+      },
+      "relationCard": {
+        "directionality": { "directed": "一方向", "symmetric": "双方向" },
+        "unresolvedEndpoints": "両端 Binding 未解決",
+        "appliedReadonly": "適用済み（編集不可）",
+        "approve": "承認",
+        "reject": "拒否",
+        "defer": "保留"
+      },
+      "relationEditor": {
+        "title": "Relation 編集",
+        "swapEndpoints": "Subject / Object を入れ替え"
+      },
+      "evidence": {
+        "title": "根拠引用",
+        "empty": "根拠がありません",
+        "scene": "Scene",
+        "fragmentBlocked": "断片（適用不可）",
+        "binding": "Binding",
+        "createNew": "新規作成",
+        "existingEntry": "既存 Entry（{{ref}}）",
+        "unresolved": "未解決",
+        "type": "Type",
+        "alias": "Alias"
+      },
+      "blockedReason": {
+        "evidenceUnresolved": "根拠が未解決です。再抽出して根拠を確認してください",
+        "relationExists": "既に同じ関係が登録されています（適用不要）",
+        "entryAmbiguous": "既存 Entry 候補が複数あり、Binding が未解決です",
+        "detailUnmapped": "Detail 定義が未割当です",
+        "phaseAmbiguous": "既存 Phase 候補が複数あります"
+      }
+    },
     "candidates": {
       "title": "未確定の固有名詞候補",
+      "openStructureExtract": "構造抽出でレビュー",
       "occurrences": "{{count}} 回",
       "accept": "Codex エントリ化 (種別は後で変更可)",
       "dismiss": "この候補を却下",
@@ -2365,6 +2544,7 @@
       "acceptAlias": "「{{name}}」の別名として登録",
       "acceptNew": "別名にせず新規エントリとして作成",
       "aliasHint": "「{{name}}」の別名?",
+      "relationalAliasNote": "「{{surface}}」は話し手で指す人が変わる呼び方なので、別名の登録は Codex の編集画面から行ってください",
       "type": {
         "character": "人物",
         "location": "場所",
@@ -2549,13 +2729,14 @@
       "estimate": "AIで推定",
       "estimateFailed": "読みの推定に失敗しました",
       "estimateNoResult": "AIから有効な読みを取得できませんでした。モデル設定を確認して再試行してください。",
+      "estimateHidden": "AI に秘匿（hidden）の項目は推定できません。読みは手で入力してください。",
       "manage": "読みを管理",
       "heroLabel": "代表読み",
       "heroPlaceholder": "読みを入力…",
       "auto": "自動: {{yomi}}",
       "noSurfaces": "名前や別名を設定すると読みを登録できます",
       "backfillTitle": "読みの一括推定",
-      "backfillDesc": "漢字を含む表記のうち読み未設定のものを AI が推定して登録します。IME 変換辞書・ルビ・五十音ソートに使われます。",
+      "backfillDesc": "漢字を含む表記のうち読み未設定のものを AI が推定して登録します。IME 変換辞書・ルビ・五十音ソートに使われます。AI に秘匿（hidden）の項目は対象外です。",
       "backfillRun": "未設定の読みを一括推定",
       "backfillRunning": "推定中… ({{done}}/{{total}})",
       "backfillNone": "推定が必要な表記はありません",
@@ -2601,6 +2782,9 @@
       "noCandidates": "影響しそうなシーンは見つかりませんでした",
       "sourceChanged": "実行直前に設定または本文が更新されました。もう一度お試しください",
       "done": "影響レビュー完了",
+      "pending_one": "前回のチェック以降に {{count}} 件の変更があります",
+      "pending_other": "前回のチェック以降に {{count}} 件の変更があります",
+      "pendingTab": "影響チェックが未実施の変更があります",
       "error": "影響チェックに失敗しました"
     },
     "phaseIndicator": {
@@ -2630,7 +2814,24 @@
       "summaryQuoted": "「{{value}}」",
       "noAnchorScene": "アンカーシーン未設定",
       "addPhase": "フェーズを追加",
-      "baseState": "基本状態"
+      "baseState": "基本状態",
+      "orphanNotice": {
+        "title": "この Codex は、アプリ内の AI（チャット・エージェント・ビートなど）に渡りません。",
+        "phaseName": "「{{label}}」",
+        "unnamedPhase": "名称なし",
+        "join": "、",
+        "more_other": " ほか {{count}} 件",
+        "bannerBody_other": "『AI に見せない』設定の Phase {{phases}} の起点の場面が見つからないためです。起点の場面を選び直すと、その場面から『AI に見せない』が適用されます。Phase を削除すると、この Phase が無い状態に戻ります。",
+        "detailsBody_other": "『AI に見せない』設定の Phase {{phases}} の起点の場面が見つかりません。『タイムライン』タブで起点の場面を選び直すか、Phase を削除してください。",
+        "openTimeline": "タイムラインを開く"
+      },
+      "orphanRow": {
+        "nullHiding": "起点の場面が外れています（場面の削除など。場面を戻しても自動では戻りません）。『AI に見せない』設定のため、この Codex はアプリ内の AI に渡りません。",
+        "nullOther": "起点の場面が外れています（場面を戻しても自動では戻りません）。この Phase は適用されていません。",
+        "missingHiding": "起点の場面が見つかりません（アーカイブ中の可能性があります。アーカイブ中なら、解除すると起点の場面が戻ります）。『AI に見せない』設定のため、この Codex はアプリ内の AI に渡りません。",
+        "missingOther": "起点の場面が見つかりません（アーカイブ中の可能性があります。アーカイブ中なら、解除すると起点の場面が戻ります）。この Phase は適用されていません。",
+        "recovery": "鉛筆で起点の場面を選び直すか、ごみ箱で Phase を削除してください。"
+      }
     },
     "store": {
       "loadFailed": "Codexの読み込みに失敗しました",
@@ -2677,6 +2878,7 @@
       "deleteTitle": "このフェーズを削除しますか？",
       "deleteName": "「{{label}}」",
       "deleteNameWithScene": "「{{label}}」（{{scene}}）",
+      "deleteNameSceneMissing": "「{{label}}」（場面が見つかりません）",
       "deleteDesc": "{{name}}を削除すると、このフェーズの上書き内容がすべて失われます。この操作は元に戻せません。"
     },
     "rename": {
@@ -3468,8 +3670,6 @@
       "confirmPayoff": "払い出し成立として確定",
       "confirmDisabled": "Payoff anchor が必要です",
       "abandonedLabel": "破棄",
-      "secretLabel": "AI にこの伏線を見せない（ネタバレ防止）",
-      "secretDesc": "ON のとき、シーン補完の AI 文脈からこの伏線が除外されます。真相をまだ明かしていないシーンを AI に書かせる際、ヒントが漏れるのを防ぎます。",
       "payoffAnchorSection": "Payoff anchor",
       "payoffAnchorNone": "未設定",
       "unsetAnchor": "Payoff anchor を解除",
@@ -3680,7 +3880,8 @@
     },
     "errors": {
       "deleteFailed": "ノード削除に失敗しました"
-    }
+    },
+    "applyScopeDefaultToChapter": "この章の未設定の場面に既定を当てる"
   },
   "commandPalette": {
     "placeholder": "コマンドを検索…",
@@ -3745,6 +3946,9 @@
   "editor": {
     "placeholder": "ここに書き始める…",
     "loadingContent": "読み込み中…",
+    "detailUnreadable": "この本文は詳細欄で表示できないため、ここでは編集できません",
+    "stickyRestoreFailed": "一部の付箋を元に戻せませんでした",
+    "linearBlockedUnsaved": "保存できていない本文があるため、リニア表示に切り替えませんでした。",
     "beat": {
       "label": "Beat",
       "collapse": "折りたたむ",
@@ -4053,7 +4257,40 @@
       "noMatches": "該当なし",
       "synopsisChip": "あらすじ",
       "synopsisEmpty": "未記入",
-      "beatsChip": "ビート {{count}}"
+      "beatsChip": "ビート {{count}}",
+      "scope": "適用範囲（Scope）",
+      "queryIdentity": "この場面の位置",
+      "materialConstraint": "この場面を材料として見せる範囲",
+      "constraintAny": "制約なし",
+      "constraintUnresolved": "未解決",
+      "axisTimeline": "時間軸",
+      "axisWorldline": "世界線",
+      "axisLayer": "語りの層",
+      "markerExplicit": "設定済み",
+      "markerUnknown": "未設定",
+      "markerLegacyAbsent": "以前からの場面（未設定）",
+      "scopeRegistry": "Scope の語彙",
+      "holder": "知っている人",
+      "audience": "読み手",
+      "principalReader": "読者",
+      "refTimelineMain": "本筋の時間",
+      "refWorldlinePrime": "本筋の世界線",
+      "refLayerManuscript": "本編",
+      "scopeConflict": "編集中に場面の Scope が変わりました。下書きを確かめて、もう一度保存してください。",
+      "scopeConflictCurrent": "今の Scope",
+      "scopeConflictCurrentRegistry": "今の語彙",
+      "scopeMaterialSeparate": "材料の範囲を別に決める",
+      "scopeMaterialMismatch": "この場面の位置と材料として見せる範囲が違います。このまま保存すると、違う Scope の場面にこの場面の材料が見えることがあります。",
+      "scopeDefaultBadge": "プロジェクトの既定（{{value}}）",
+      "scopeNotMainLine": "この場面は本筋以外の Scope です。同じ Scope の場面の解釈だけが出ます。",
+      "scopeApplyDefault": "既定を当てる",
+      "scopeApplyConfirm": "この場面にプロジェクトの既定の Scope（{{value}}）を当てます。この場面に結びついた承認済みの解釈は失効します。",
+      "scopeApplyLegacyWarning": "以前からの場面に当てると、「以前からの場面」には戻せません。",
+      "scopeApplyRun": "当てる",
+      "scopeRegistryWarning": "語彙を変えて保存すると、このプロジェクトの承認済みの解釈がすべて失効し、作り直しが必要になります。",
+      "scopeNotDefault": "この場面はプロジェクトの既定（{{value}}）と違う Scope です。同じ Scope の場面の解釈だけが出ます。",
+      "scopeApplyUnsavedWarning": "Scope 欄の保存していない変更は捨てられます。",
+      "scopeLegacyEmptyRegistry": "Scope の語彙が空です。このまま保存すると軸が未解決のまま「設定済み」になり、承認済みの解釈が出なくなります。先に「Scope の語彙」で追加してください。"
     },
     "layers": {
       "title": "本文レイヤー",
@@ -4107,8 +4344,16 @@
     "accept": "反映",
     "reject": "破棄",
     "generateFailed": "生成に失敗しました",
+    "splitStartFailed": {
+      "changed": "本文や選択範囲、編集状態が変わったため、AIの差分を開始できませんでした",
+      "busy": "別のAI差分が進行中のため、開始できませんでした",
+      "composition": "文字変換が続いているため、AIの差分を開始できませんでした",
+      "save": "左右の画面の保存が終わらなかったため、AIの差分を開始できませんでした"
+    },
     "proposalAlreadyFinalized": "このAI提案は別の経路で処理済みだったため、古いプレビューを閉じました",
     "pendingBlocked": "未確定のAI生成があります。Tab で反映 / Esc で破棄してから操作できます",
+    "peerLocked": "AI の差分を表示している間は、こちらでは編集できません",
+    "unplacedBeatsLocked": "AI の差分を表示している間は、左右どちらでも未配置ビートを編集できません",
     "additionalPrompt": "追加の指示（省略可）",
     "commands": {
       "continue": {
@@ -4316,6 +4561,7 @@
     "exportAiAuditBundle": "AI使用証拠監査ZIP",
     "exportAiAuditBundleTitle": "現在本文の帰属、導入後のforward実行ledger、DBに残存する旧形式証拠のうちAI由来を構造的に確認できる選択済み証拠を書き出します。監査導入前の完全な履歴ではありません。完全なプロンプト・文脈・応答・他シーン本文や、モデルに渡した秘密情報を含み得るため、共有前に全ファイルを確認してください",
     "aiAudit": {
+      "aiRunning": "AIの実行中なので、書き出せません。終わってからもう一度書き出してください。",
       "verificationFailed": "監査ZIPは書き出しましたが、ハッシュチェーンの整合性確認に失敗しました。ZIP内のREADMEとmanifestを確認してください。",
       "exportFailed": "AI使用監査ZIPを書き出せませんでした。"
     },
@@ -4457,6 +4703,7 @@
     "labelPlaceholder": "例: 追放後 / 死亡 / 仲間入り...",
     "anchorScene": "アンカーシーン",
     "anchorSceneDesc": "このフェーズが開始するシーン",
+    "anchorSceneMissing": "この Phase の起点の場面は見つかりません。場面を選び直してください（アーカイブ中の場面なら、先にアーカイブを解除すると元の起点が使えます。ここで保存すると、元の起点は置き換わります）。",
     "overrideFields": "コンテンツ上書き (任意)",
     "summary": "概要",
     "summaryPlaceholder": "このフェーズ以降の概要...",
@@ -4514,6 +4761,7 @@
     "loadError": "スナップショットの読み込みに失敗しました",
     "createError": "スナップショットの作成に失敗しました",
     "restoreError": "復元に失敗しました",
+    "restoreFlushFailed": "未保存の編集の保存を完了できなかったため、復元を中止しました。",
     "deleteError": "削除に失敗しました",
     "restoreScopeHeading": "復元する範囲",
     "restoreScopeLegacyNote": "このスナップショットは旧形式です。本文のみが復元されます。",
@@ -4532,7 +4780,53 @@
     "scopeLint": "校閲設定",
     "scopeLintDesc": "校閲無視リストと用語辞書",
     "restoreScopeHint": "本文を OFF にすると、伏線・マップ・校閲・ラベルなど本文に依存する一部が復元されません。",
-    "restoreSkipNote": "{{count}} 件のアイテムは依存するデータ範囲が選択されていないため復元をスキップしました。"
+    "restoreSkipNote": "{{count}} 件のアイテムは依存するデータ範囲が選択されていないため復元をスキップしました。",
+    "loss": {
+      "previewHeading": "この復元で外れるつながり",
+      "previewResetHeading": "この復元で変わる設定",
+      "resultHeading": "復元の結果",
+      "previewNote": "確認を開いたときの件数です。復元までに作品を変えると、結果の件数は変わることがあります。",
+      "previewLoading": "数えています…",
+      "previewError": "数えられませんでした。復元は続けられます。",
+      "resultDescription": "この復元で、次のつながりが外れました。",
+      "resultNoOp": "変更はありませんでしたが、スナップショットにあった参照のうち、次の分は戻せませんでした。",
+      "resultResetOnlyDescription": "復元は完了しました。",
+      "resultOk": "OK",
+      "count_one": "{{count}} 件",
+      "count_other": "{{count}} 件",
+      "other_one": "そのほか {{count}} 件",
+      "other_other": "そのほか {{count}} 件",
+      "resetPreview_one": "場面の適用範囲（Scope）の設定 {{count}} 件は、初期値に戻ります。",
+      "resetPreview_other": "場面の適用範囲（Scope）の設定 {{count}} 件は、初期値に戻ります。",
+      "resetResult_one": "場面の適用範囲（Scope）の設定 {{count}} 件を、初期値に戻しました。",
+      "resetResult_other": "場面の適用範囲（Scope）の設定 {{count}} 件を、初期値に戻しました。",
+      "kind": {
+        "event_participants": "出来事の参加者",
+        "event_primary_or_location": "出来事の主な人物・場所",
+        "event_reveal_scene": "出来事が明かされる場面",
+        "event_scene_links": "出来事と場面のひも付け",
+        "scene_pov_or_location": "場面の視点人物・場所",
+        "scene_codex_links": "場面とコーデックスのひも付け",
+        "foreshadow_codex_links": "伏線とコーデックスのひも付け",
+        "snippet_tags": "スニペットのタグ付け",
+        "snippet_scene_link": "スニペットの場面",
+        "foreshadow_scene_links": "伏線の場面",
+        "scene_labels": "場面のラベル",
+        "phase_anchor": "Phase の起点",
+        "lint_ignores": "校閲の無視設定",
+        "map_placements": "マップの札の位置",
+        "editor_stickies": "付箋",
+        "chat_pins_or_anchors": "チャットのピン留め・起点",
+        "trash_items": "ごみ箱の項目（元の場面・コーデックスがなくなるもの）",
+        "ai_scene_proposals": "AI の未採用の本文の提案",
+        "analysis_records": "分析の記録",
+        "map_edges": "マップの繋ぎ線",
+        "map_source_links": "マップの出所の参照",
+        "snippet_source_message": "スニペットの元のチャットメッセージ",
+        "analysis_run_links": "分析の実行との関連",
+        "analysis_annotations": "分析の注釈"
+      }
+    }
   },
   "lintSettings": {
     "ignoreList": {
@@ -4572,7 +4866,11 @@
     "failed": "自動保存に失敗しました: {{reason}}",
     "recovered": "自動保存が回復し、変更を保存しました",
     "workspaceSwitching": "ワークスペース切替中のため保存できませんでした（変更は保持され、自動で再保存されます）",
+    "workspaceQuarantined": "保存できません。この状態では変更をデータベースに書き込めません。編集中の文章をコピーして控えたうえで、アプリを再起動してください。",
     "unresolvedChanges": "未保存または競合中の変更があるため、ワークスペースを切り替えませんでした"
+  },
+  "unsavedEditsGuard": {
+    "retained": "未保存の編集が残っています。安全に終了できないため、編集中の文章をコピーして控えてから、アプリを終了してください。"
   },
   "closeSaveFailure": {
     "title": "変更を保存できないため、終了を中止しました",
@@ -4620,6 +4918,7 @@
   "workspace": {
     "invalidPath": "ワークスペース \"{{path}}\" は存在しないか無効です。一覧から削除しました。",
     "openInProgress": "ワークスペースを開いています。完了までお待ちください",
+    "leaseTimeoutHint": "別のアプリがこのワークスペースを使用中のため、処理を始められませんでした。Grimodex の MCP を使う client（Claude Desktop など）を終了してから、開き直してください。",
     "trustTitle": "このワークスペースを信頼しますか？",
     "trustMessage": "このワークスペースはあなたが作成したものではありません。悪意のあるコードを実行するコンテンツが含まれている可能性があります。",
     "trustPath": "パス: {{path}}",
@@ -5154,6 +5453,8 @@
     },
     "disabledReason": {
       "policy": "AIポリシーにより無効",
+      "invalidPolicy": "AI ポリシーが壊れているため、書き込みを停止しました",
+      "projectUnavailable": "作品を読み込めていないため、AI の書き込みを止めました",
       "noModel": "AIモデルが未選択です",
       "noProvider": "AIが未設定です"
     },
@@ -5180,11 +5481,11 @@
         "slides": {
           "workspace": {
             "title": "ワークスペース",
-            "body": "ワークスペースは、複数のプロジェクトと設定をまとめて管理する作業場所です。左上のメニューから別のフォルダーを開いたり、新しいワークスペースを作成したりできます。"
+            "body": "ワークスペースは、複数のプロジェクトと設定をまとめて管理する作業場所です。左上のメニューの下の段から、別のフォルダーを開いたり、新しいワークスペースを作成したりできます。"
           },
           "project": {
             "title": "プロジェクト",
-            "body": "プロジェクトはワークスペース内の一つの作品です。本文・シーン・Codex・チャット履歴などをプロジェクトごとに整理し、上のメニューから切り替えられます。"
+            "body": "プロジェクトはワークスペース内の一つの作品です。本文・シーン・Codex・チャット履歴などをプロジェクトごとに整理し、同じメニューの上の段から切り替えられます。"
           }
         }
       },
@@ -5444,7 +5745,8 @@
       "novelty": "意外性",
       "noveltyStandard": "標準",
       "noveltyNovel": "意外",
-      "noveltyBold": "大胆"
+      "noveltyBold": "大胆",
+      "notSentToAi": "AI には送られません"
     },
     "nodeType": {
       "scene": "シーン",
@@ -5902,8 +6204,55 @@
     "extract": {
       "reanalysisRequired": "保存済みの抽出候補を復元できません。本文から再解析してください。",
       "title": "本文からイベントを抽出",
-      "hint": "選んだ章/フォルダの本文を AI が読み、作中のイベントを提案します。取り込むと年表に追加されます。",
-      "selectFolder": "章/フォルダを選択…",
+      "hint": "選んだ章/フォルダ、または今の場面の本文を AI が読み、作中のイベントを提案します。取り込むと年表に追加されます。",
+      "selectFolder": "章/フォルダ/今の場面を選択…",
+      "currentScene": "今の場面：{{title}}",
+      "currentSceneDisabled": "今の場面",
+      "scene": "場面：{{title}}",
+      "sceneDeleted": "場面（削除済み）",
+      "currentSceneNoActive": "エディタで場面を開くと、その場面だけを抽出できます。",
+      "currentSceneNotScene": "開いているのは場面ではないため、今の場面としては選べません（フォルダは選べます）。",
+      "currentSceneNotInFolder": "フォルダに入っていない場面は、今の場面としては選べません（フォルダは選べます）。",
+      "sceneEmpty": "本文が空のため抽出できません。",
+      "sceneUnavailable": "選んだ場面が見つからないか、フォルダに入っていません。選び直してください。",
+      "noticePendingReview": "前の組の提案が{{count}}件残っています。提案は消えません。新しい組の提案をすべて取り込むか拒否すると、前の組に戻れます。承認済みで秘密の印を外した提案は、取り込まなくても関連場面に使われることがあります。",
+      "noticeSameSceneApproved": "この場面には、承認済みで取り込んでいない提案があります。抽出し直すと、前の提案と新しい提案の両方が関連場面に使われることがあります。",
+      "noticeRestart": "もう一度「解析」を押すと始めます。",
+      "bulkApprove": "見せる理由の無い提案をまとめて承認",
+      "bulkApproveDescription": "見せる理由の無い提案 {{count}} 件の秘密の印を外して承認します。場面の Scope が設定されていれば、根拠の本文が、後の場面の関連場面に出るようになります。年表に入れたいだけの提案は、1 件ずつ承認してください。",
+      "bulkApproveFailed": "まとめて承認に失敗しました。一覧を読み直しました。もう一度試してください。",
+      "bulkApproveFailedNoRefresh": "まとめて承認に失敗しました。一覧も読み直せませんでした。画面を開き直してください。",
+      "bulkApproveNone": "まとめて承認の対象はありません。",
+      "bulkApproveLoading": "まとめて承認の対象を確かめています。",
+      "bulkApproveUnknown": "まとめて承認の対象を確かめられませんでした。画面を開き直してください。",
+      "bulkTarget": "まとめて承認の対象",
+      "bulkResultApproved": "{{count}} 件を承認しました。",
+      "bulkResultSkipped": "{{count}} 件は飛ばしました（{{reasons}}）。",
+      "bulkResultRemaining": "個別に決める提案が {{count}} 件残っています。",
+      "bulkResultNotSent": "一度に処理できる件数を超えたため、{{count}} 件は送っていません。もう一度押してください。",
+      "bulkResultStopped": "途中で止まりました（終了または workspace の切り替え）。残りは処理していません。",
+      "bulkResultNotRefreshed": "一覧を読み直せませんでした。表示が古い可能性があります。年表を開き直してください。",
+      "bulkReason": {
+        "r1": "回想・伝聞など、地の文の出来事ではありません",
+        "r2": "登場人物の発言や心の声の中の出来事です",
+        "r3": "物語の大きな出来事です",
+        "r4": "試みたが成らなかった／阻まれた出来事です",
+        "r0": "確かめられませんでした",
+        "edited": "編集した提案です",
+        "probableDuplicate": "既存の出来事と同じ可能性があります",
+        "planUnavailable": "既存の出来事との重複を確かめられませんでした",
+        "evidenceUnverified": "根拠の引用を本文で確かめられませんでした",
+        "alreadyNonsecret": "すでに秘密の印が外れています",
+        "revealSceneUnresolved": "根拠の文書の場面を確認できません",
+        "scopeAuthorityUnavailable": "場面の Scope を確かめられません",
+        "semanticEpochMissing": "プロジェクトの意味の世代の記録がありません",
+        "parentSealMissing": "元の版の封印の記録がありません",
+        "proposalNotFound": "提案が見つかりませんでした",
+        "revisionChanged": "承認の前に提案が変わりました",
+        "stateChanged": "すでに判断済みか、取り込み済みでした",
+        "failed": "保存でエラーになりました",
+        "unknown": "まとめて承認の対象ではありません"
+      },
       "analyze": "解析",
       "none": "抽出できるイベントが見つかりませんでした。",
       "import": "取り込む",
@@ -5969,10 +6318,9 @@
     "sceneDate": "作中日付",
     "primaryCodex": "主人物",
     "none": "なし",
-    "secretLabel": "AI に秘匿（ネタバレ防止）",
-    "secretDesc": "開示シーン以降を書くときのみ AI に渡されます。スタンプも開示シーン指定も無ければ恒久的に秘匿します。",
     "revealSceneLabel": "開示シーン",
-    "revealSceneAuto": "自動（初出シーン）",
+    "revealSceneNone": "指定なし",
+    "revealSceneMissing": "（見つからないシーン）",
     "untitledScene": "無題のシーン",
     "kindLabel": "種別",
     "year": "年",
@@ -6087,7 +6435,6 @@
       "faction": "勢力",
       "item": "アイテム"
     },
-    "secretTag": "秘匿",
     "lane": "レーン",
     "laneUnassigned": "（未割当）",
     "startDateTime": "開始日時",
@@ -6103,7 +6450,7 @@
     "unset": "未指定",
     "makePoint": "点にする",
     "makeInterval": "期間にする",
-    "secretDescShort": "開示シーン以降を書くときのみ AI に渡されます。",
+    "revealSceneDesc": "選ぶと、それより前の場面では AI に「読者はまだ知らない」と伝えます。",
     "selectHint": "イベントをクリックすると、ここで詳細を編集できます。",
     "totalCount": "全 {{count}} 件",
     "issueCount": "整合警告 {{count}} 件",
@@ -6386,10 +6733,40 @@
     "title": "構造の健全性",
     "shortLabel": "健全性",
     "openPreview": "構造の健全性（プレビュー）",
-    "previewNote": "プレビュー: 依存関係Indexの配線後に実数へ切り替わります。既定は決定的 Maintenance のみで、AI は自動適用しません。",
-    "foundationOnly": "Change Feedの基盤だけが有効です。健全性の実数は依存関係Indexの配線後に表示されます。",
+    "previewNote": "プレビュー: 保守が見ている項目を、開いたときに1回だけ数えます。自動では何も直さず、AI も使いません。",
     "modeLabel": "モード",
-    "principles": "変更検知・再解析・既存構造の書き換えは別段階です。Reanchor 候補は決定的に計算しますが自動適用しません。",
+    "principles": "この画面は読むだけです。数えるだけで、変更・再解析・書き換えは行いません。",
+    "inbox": {
+      "loading": "数えています…",
+      "noProject": "作品が読み込まれていないため、数えられません。",
+      "failed": "件数を読み込めませんでした。閉じてもう一度開くと、読み直します。",
+      "empty": "点検の対象がまだありません。",
+      "countUnit": "{{value}}件",
+      "proposalsChecked": "点検した提案",
+      "proposalsStale": "根拠が古くなった提案",
+      "staleBreakdown": {
+        "stale": "根拠の本文が変わった",
+        "sourceMissing": "根拠の場面が見つからない",
+        "anchorMismatch": "根拠の位置が合わない",
+        "readSetDrift": "読んだ範囲が変わった",
+        "unknown": "判定できない"
+      },
+      "maintenanceStopped": "保守が止まった記録",
+      "unrecognized": "読み取れなかった項目",
+      "partialNote": "今は一部の点検だけを数えています（根拠が古くなった提案と、保守が止まった記録）。この件数に含まれない問題がある可能性があります。"
+    },
+    "scenes": {
+      "heading": "引用した場面",
+      "loading": "場面を調べています…",
+      "failed": "場面の内訳を読み込めませんでした。閉じてもう一度開くと、読み直します。",
+      "untitled": "無題の場面",
+      "missing": "消えた場面",
+      "treeLoading": "場面を読み込み中…",
+      "without": "場面を引用していない提案",
+      "more": "さらに表示",
+      "moreFailed": "続きを読み込めませんでした。",
+      "overlapNote": "1 つの提案が複数の場面を引用することがあるため、場面ごとの件数の合計は、上の件数と一致するとは限りません。"
+    },
     "health": {
       "fresh": "正常",
       "reanchorable": "位置の再確認が必要",
@@ -6406,7 +6783,18 @@
       "aria": "Focus {{title}}"
     },
     "attention": {
-      "aria": "Attention {{count}}件"
+      "aria": "Attention {{count}}件",
+      "ariaPartial": "Attention {{count}}件以上（数え終えていない種類があります）"
+    },
+    "live": {
+      "candidatesTitle": "未登録の固有名詞の候補",
+      "staleProposalsTitle": "根拠が古くなった提案",
+      "count": "{{count}} 件",
+      "counting": "数えています…",
+      "unavailable": "数えられません",
+      "slow": "数えるのに時間がかかっています（終わったら更新します）",
+      "review": "確認する",
+      "reviewAria": "{{title}}を確認する"
     },
     "arrival": {
       "aria": "新しいAttentionが{{count}}件あります"
@@ -6635,5 +7023,53 @@
       "next": "次: {{title}} →",
       "nextAria": "次: {{title}}を{{destination}}で開く"
     }
+  },
+  "help": {
+    "commands": {
+      "focusScenes": "Scenes パネルの表示を切り替える（閉じていれば開き、開いていれば閉じる）。狭い画面（phone 幅）では、開閉ではなく対応する画面への切り替えになる。",
+      "focusCodex": "Codex パネルの表示を切り替える（閉じていれば開き、開いていれば閉じる）。狭い画面（phone 幅）では、開閉ではなく対応する画面への切り替えになる。",
+      "focusChatHistory": "Chat History パネルの表示を切り替える（閉じていれば開き、開いていれば閉じる）。狭い画面（phone 幅）では、開閉ではなく対応する画面への切り替えになる。",
+      "focusChat": "Chat パネルの表示を切り替える（閉じていれば開き、開いていれば閉じる）。狭い画面（phone 幅）では、開閉ではなく対応する画面への切り替えになる。",
+      "focusSnippets": "Snippets パネルの表示を切り替える（閉じていれば開き、開いていれば閉じる）。狭い画面（phone 幅）では、開閉ではなく対応する画面への切り替えになる。",
+      "focusAttribution": "Attribution パネルの表示を切り替える（閉じていれば開き、開いていれば閉じる）。狭い画面（phone 幅）では、開閉ではなく対応する画面への切り替えになる。",
+      "focusCodexQuick": "Scene Context パネルを開く。すでに開いていても閉じない。狭い画面（phone 幅）では、開閉ではなく対応する画面への切り替えになる。",
+      "focusTimeline": "Timeline パネルの表示を切り替える（閉じていれば開き、開いていれば閉じる）。狭い画面（phone 幅）では、開閉ではなく対応する画面への切り替えになる。",
+      "focusChronicle": "作中年表 パネルの表示を切り替える（閉じていれば開き、開いていれば閉じる）。狭い画面（phone 幅）では、開閉ではなく対応する画面への切り替えになる。",
+      "focusMap": "Map パネルの表示を切り替える（閉じていれば開き、開いていれば閉じる）。狭い画面（phone 幅）では、開閉ではなく対応する画面への切り替えになる。",
+      "focusKouetsu": "校閲 パネルの表示を切り替える（閉じていれば開き、開いていれば閉じる）。狭い画面（phone 幅）では、開閉ではなく対応する画面への切り替えになる。",
+      "focusForeshadow": "伏線 パネルの表示を切り替える（閉じていれば開き、開いていれば閉じる）。狭い画面（phone 幅）では、開閉ではなく対応する画面への切り替えになる。",
+      "focusTrashBin": "ゴミ箱 パネルの表示を切り替える（閉じていれば開き、開いていれば閉じる）。狭い画面（phone 幅）では、開閉ではなく対応する画面への切り替えになる。",
+      "focusGrid": "Grid パネルの表示を切り替える（閉じていれば開き、開いていれば閉じる）。狭い画面（phone 幅）では、開閉ではなく対応する画面への切り替えになる。",
+      "focusMatrix": "Matrix パネルの表示を切り替える（閉じていれば開き、開いていれば閉じる）。狭い画面（phone 幅）では、開閉ではなく対応する画面への切り替えになる。",
+      "focusWritingStats": "執筆統計 パネルの表示を切り替える（閉じていれば開き、開いていれば閉じる）。狭い画面（phone 幅）では、開閉ではなく対応する画面への切り替えになる。",
+      "toggleLeftOverlay": "画面の左端のオーバーレイを開閉する。オーバーレイにパネルが置かれていないときと、狭い画面（phone 幅）では何も起きない。",
+      "toggleRightOverlay": "画面の右端のオーバーレイを開閉する。オーバーレイにパネルが置かれていないときと、狭い画面（phone 幅）では何も起きない。",
+      "openSettings": "Settings 画面を開く。最初に表示されるカテゴリは Project。",
+      "splitVertical": "エディタを左右に分ける。現在のタブを右側の第2グループで開く（タブが無いときは空のグループを作る）。狭い画面（phone 幅）では何も起きない。",
+      "splitHorizontal": "エディタを上下に分ける。現在のタブを下側の第2グループで開く（タブが無いときは空のグループを作る）。狭い画面（phone 幅）では何も起きない。",
+      "nextTab": "現在のタブグループで次のタブへ移動する。最後のタブからは最初のタブへ戻る。タブが 2 つ未満のときと、狭い画面（phone 幅）では何も起きない。",
+      "prevTab": "現在のタブグループで前のタブへ移動する。最初のタブからは最後のタブへ戻る。タブが 2 つ未満のときと、狭い画面（phone 幅）では何も起きない。",
+      "find": "エディタにフォーカスがあるとき、本文の検索バーを開く。Scenes のツリーにフォーカスがあるときは、シーンの絞り込み欄にフォーカスする。",
+      "findReplace": "エディタの検索と置換のバーを開く。Windows と Linux だけで使える（macOS では ⌘H が OS の「アプリを隠す」と重なるため、割り当てが無効）。",
+      "save": "エディタにフォーカスがあるとき、編集中の内容を今すぐ保存する。シーンでは手動保存の履歴（リビジョン）も残る。",
+      "inlineAiPalette": "エディタでインライン AI のパレットを開く。Settings の Editor カテゴリでこのショートカットを無効にでき、無効のときは何も起きない。"
+    },
+    "settingsOpenGuide": "Settings 画面を開き、カテゴリ一覧から「{{category}}」を選ぶ。Settings 画面は {{shortcut}} で開ける（画面上部の設定ボタンからも開ける）。",
+    "settingsOpenGuideNoShortcut": "Settings 画面を開き、カテゴリ一覧から「{{category}}」を選ぶ。Settings 画面は画面上部の設定ボタンから開ける。",
+    "macUnavailable": "macOS では使えない",
+    "unbound": "割り当てなし",
+    "refUnavailableHere": "この OS では使えない",
+    "settingsCategoryRef": "Settings の「{{category}}」カテゴリ"
+  },
+  "agentUiOps": {
+    "undo": "元に戻す",
+    "undoAria": "この操作の前の画面の状態に戻す",
+    "undone": "元に戻しました",
+    "undoFailed": {
+      "viewport": "画面の幅が変わったため戻せません",
+      "changed": "その後に配置が変わったため戻せません",
+      "layout": "元に戻せませんでした（前の配置を今の画面では復元できません）"
+    },
+    "superseded": "その後の操作があるため、元に戻せません"
   }
 }

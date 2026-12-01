@@ -18,6 +18,12 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { NIR1_GRAPH_FREEZE_PATH } from "./contract.mjs";
+import { K66_FREEZE, K67_FREEZE } from "../nir1-graph-eval/constants.mjs";
+import {
+  MAINTENANCE_QUIESCE_REOPENS,
+  MAINTENANCE_QUIESCE_WAIT_MS,
+} from "../nir1-graph-eval/frozen-setup-driver.mjs";
+import { RETRY_DISPATCH_GRACE_MS } from "../nir1-graph-eval/workspace-db.mjs";
 import {
   SEED_PIN_ADDENDUM_PATH,
   SEED_PIN_ADDENDUM_V1,
@@ -27,14 +33,37 @@ import {
 import { execFileSync } from "node:child_process";
 import {
   BLOCKED_TABLE_SOURCE,
+  CONTRACTS,
   DECLARATION_ADDENDUM_V1,
   EVAL_CLOSURE_EXCLUSIONS,
   FORMAL_HARNESS_ENTRIES,
   HARNESS_CONSTANTS,
+  pinnedAgrees,
   HARNESS_MODULE_CONSTANTS,
   K24_SCOPE_EXTENSION,
   K24_TABLE,
   K64_FREEZE_SOURCE,
+  K65_CONFIRMATION_RECORDS,
+  K66_CONFIRMATION_RECORDS,
+  K66_DEV_REHEARSALS,
+  K66_FREEZE_SOURCE,
+  K66_LIMIT_WORDS,
+  K66_QUALITY_VERDICT_V2,
+  K67_QUALITY_VERDICT_V3,
+  K66_RULE_WORDS,
+  K66_S3_REVIEW,
+  K67_S3_REVIEW,
+  K67_CONFIRMATION_RECORDS,
+  K67_FREEZE_SOURCE,
+  K67_LIMIT_WORDS,
+  K67_RULE_WORDS,
+  G01_E2E_NOT_COUNTED_AS,
+  TP1_C7_WORDS,
+  k65FormalRows,
+  k66FormalRows,
+  k67FormalRows,
+  parseRecordReference,
+  K65_FREEZE_SOURCE,
   OBSERVATION_PREP_FILES,
   PLACEHOLDER,
   S4_PROCEDURE_WORDS,
@@ -51,6 +80,9 @@ import {
   parseReadyProbeKinds,
   READY_PROBE_SOURCE,
   parseK64FreezeCommit,
+  parseK65Freeze,
+  parseK66Freeze,
+  parseK67Freeze,
   sourcePinGitErrors,
   formalReferenceErrors,
   formalReferenceRows,
@@ -80,7 +112,7 @@ async function context() {
 
 /**
  * S4b: the committed S2 is frozen (every S4 token filled, review set). The
- * draft's properties are checked on a draft copy: the 20 S4 tokens put back
+ * draft's properties are checked on a draft copy: the 22 S4 tokens put back
  * in the fields S4b filled, review and formal.review null, the draft status
  * (the S2 bytes before S4b, but for the placeholder rows' field/fill text).
  */
@@ -102,8 +134,8 @@ const S4_TOKEN_FIELDS = Object.freeze([
       },
     ]),
   ),
-  ["k64-procedure-v1-commit", (p, t) => (p.k64Procedure.formal.commit = t)],
-  ["k64-procedure-v1-sha256", (p, t) => (p.k64Procedure.formal.sha256 = t)],
+  ["k64-procedure-v2-commit", (p, t) => (p.k64Procedure.formal.commit = t)],
+  ["k64-procedure-v2-sha256", (p, t) => (p.k64Procedure.formal.sha256 = t)],
   ...[
     ["setup-addendum", OBSERVATION_PREP_FILES.setupAddendum],
     ["declaration-addendum", OBSERVATION_PREP_FILES.declarationAddendum],
@@ -119,6 +151,9 @@ const S4_TOKEN_FIELDS = Object.freeze([
     "sp-synthetic-detection-record",
     (p, t) => (p.r5Gate.syntheticDetection.record = t),
   ],
+  ["k65-detection-record", (p, t) => (p.r5Gate.k65DetectionRecord = t)],
+  ["k66-detection-record", (p, t) => (p.r5Gate.k66DetectionRecord = t)],
+  ["k67-detection-record", (p, t) => (p.r5Gate.k67DetectionRecord = t)],
   ["sp1-bytes-commit", (p, t) => (p.contracts.sp1.bytesCommit = t)],
   ["r5-check-record", (p, t) => (p.r5Gate.r5CheckRecord = t)],
 ]);
@@ -168,119 +203,241 @@ function rootWithPrep(prep) {
   return root;
 }
 
-// S2 追補 #12 の独立レビューの P3-2: the names follow the current state:
-// S4b''' 60bf9dc4 was revoked (0d456ee2) and the fifth re-freeze's S4b''''
-// fills S2 again (DR-CP4-S4-8; S4-5〜S4-7 did the same for the old S4b〜S4b''').
-test("the committed observation-prep files validate (frozen again by the fifth re-freeze's S4b'''')", async () => {
+// DR-CP4-S4-11: the names follow the current state: the ninth re-freeze's S4b
+// filled S2 again (the revocation commit 2a28e1a2 had put it back to its
+// draft, as 1e0200b7 did for the sixth).
+test("the committed observation-prep files validate (frozen again by the ninth re-freeze's S4b)", async () => {
+  // DR-CP4-S4-11: the revocation commit (2a28e1a2) deleted the seventh S4b's
+  // freeze record and put S2 back to its draft; the ninth re-freeze's S4b
+  // fills it again (DR-CP4-S4-5 to S4-10 did the same for the earlier S4b's).
   const result = await validateNir1ObservationPrep({ repoRoot });
   assert.deepEqual(result.errors, []);
   assert.equal(result.status, "passed");
   assert.equal(result.formalReady, true);
   assert.deepEqual(result.placeholders, []);
-  // S4 の最終関門の P2-1、DR-CP4-Q-2: the frozen S2's review states the facts
-  // (the notification record at bf5b3799, K's attribution, the pair limit).
-  // DR-CP4-S4-5／S4-6: and the earlier re-freezes. DR-CP4-S4-7: and the fourth
-  // (the old S4b'', G-04 v2, the independent reviews, the retaken records and
-  // the K6/4 :317 order deviation). DR-CP4-S4-8: and the fifth (the old
-  // S4b''' and its revocation, v3 frozen on its code review, the user's
-  // approval and re-approval of the order deviation, the pre-S4b'''' review's
-  // P2-2 (K2/4 :418) and P3-1 (the declaration addendum's :198)).
   const prep = await json(OBSERVATION_PREP_FILES.prep);
+  assert.equal(prep.status, "frozen-before-observation");
+  assert.equal(prep.contracts.k65.confirmation.additional.length, 2);
+  assert.equal(prep.contracts.k66.confirmation.additional.length, 1);
+  assert.equal(prep.contracts.k67.confirmation.additional.length, 8);
+  // The review keeps the facts of the earlier re-freezes and states the ninth:
+  // S3's 10th review (changes-required) and its four re-checks (the 3rd not
+  // fully blind), what S3 did not see, and the S4b that no reviewer saw.
   for (const word of [
-    "docs/plans/nir1-cp4-records/user-notification-2026-10-30.md",
-    "bf5b3799f9a8220d43f15e3479ad15e66b8c8928",
-    "確認ではなく",
-    "integrator が #757（DR-CP4-Q-1）",
-    "#759（DR-CP4-Q-2）",
-    "組の最少 24 を満たす",
     "DR-CP4-S4-5",
-    "b7d7495034ee693e82b9a6e55bbcbfd433215012",
-    "sp-p4-1",
-    "parity-1",
-    "user-confirmation-2026-10-31-refreeze.md",
-    "DR-CP4-S4-6",
-    "9f52e7da37b84603424d0b7e6ecee8e019d1c7c9",
-    "sp-p4-s5r3-1",
-    "trace-editing-s5r3-1",
-    "user-confirmation-2026-10-31-trace-refreeze.md",
-    "8913f127",
-    "68180464",
-    "DR-CP4-S4-7",
-    "557e683ccd884955e220f21bd15119f115995d29",
-    "user-confirmation-2026-11-01-g04-v2c-build.md",
-    "integrator の読み",
-    "独立期待値レビュー（8857f618",
-    "規則文の意味の独立期待値レビュー（12a738ac",
-    "B1 の独立コードレビュー（f2ebdd98）",
-    "e42e99900f80a3e10f58702f6eaa884e3e478649",
-    "K6/4 :317",
-    "ユーザーの異議があれば止める",
-    "S4b''' を S3 が見た記録は無い",
-    "DR-CP4-S4-8",
-    "60bf9dc44a5f751551a9ce0195abb87f5c97543d",
-    "0d456ee2",
-    "383133bb",
-    "565a1115",
-    "ac7e1059",
-    "bfc5a609",
-    "0423cfe0",
-    "user-confirmation-2026-11-03-s4-5th-design.md",
-    ":418",
-    "a1fd9f64",
-    ":198",
-    "665abc0f",
-    "ac2e93d6",
-    "S4b'''' を S3 が見た記録は無い",
+    "DR-CP4-S4-9",
+    "DR-CP4-S4-10",
+    "この S4b（7 回目）の bytes を S3 は見ていない",
+    "9 回目の S4（S3 の 10 回目）の段",
+    "bb2be61e",
+    "f4e60831",
+    "29f63636",
+    "b391981b",
+    "33abaad1",
+    "cea3988b",
+    "S3 が見ていない領域",
+    "14 file の外は変わっていない",
+    "448a5956",
+    "S3 でも別の reviewer でもない builder の作業",
+    "この S4b（9 回目）の bytes を S3 は見ていない",
+    "s7r1・s7r2",
   ])
     assert.ok(prep.review.conditions.includes(word), word);
-  assert.ok(!prep.review.conditions.includes("S4b の時点で repo に無い"));
-  for (const word of ["665abc0f", "ac2e93d6", "c7f02c7e", "55861126"])
-    assert.ok(prep.review.userConfirmationsScope.includes(word), word);
-  // S4b'''': the SP-N record retaken on the fifth re-freeze's candidate
-  // (contracts 8edd6496, candidate ddccf426) and the R5 check of 56d4ec54
-  // kept (the user re-approved its order deviation in ac2e93d6).
-  for (const word of [
-    "8edd649625d317fdbcb593c0a94a5e48e9c7d3aa",
-    "5d72cefea1fa98d80253f199e2f8878d10306a742e8cb1e79e05a6df98f00735",
-    "ddccf4268d577271331afdb71fe7d3bff1ef7fd3",
-    "19adb6a03b0391b2528209c348d734dc65d2e388",
-    "DR-CP4-S4-8",
-  ])
-    assert.ok(prep.r5Gate.syntheticDetection.record.includes(word), word);
-  for (const old of ["2d33e6a8", "20ccd115"])
-    assert.ok(
-      !prep.r5Gate.syntheticDetection.record.startsWith(
-        `docs/plans/nir1-cp4-records/sp-synthetic-detection-record.md（commit ${old}`,
-      ),
-      old,
-    );
-  for (const word of [
-    "56d4ec54ae576665ce5561698fca59881926d2e8",
-    "r5-check-r5-1102",
-    "fa04baa444163b89d76beae467120366c5da55ca8e77a827eb597b06ad601f90",
-    "8fb525ed-be32-4df4-8f92-1bffba4ca24d",
-    "179139b4926a6ef249da78b56e581c2fd7c083de",
-    "665abc0f",
-    "ac2e93d6",
-  ])
-    assert.ok(prep.r5Gate.r5CheckRecord.includes(word), word);
-  assert.ok(!prep.r5Gate.r5CheckRecord.includes("事前に確認していない"));
+  assert.ok(prep.review.verdict.startsWith("changes-required"));
+  assert.ok(prep.review.verdict.includes("ok-with-notes"));
+  assert.equal(prep.review.rounds.at(-1).round, 10);
+  assert.deepEqual(
+    prep.review.rounds.map((row) => row.round),
+    [1, 2, 3, 4, 6, 7, 8, 9, 10],
+  );
+  const v2 = await json(
+    "scripts/quality/nir1-graph-eval/procedure/k64-procedure.v2.json",
+  );
+  // S2's review.record is the 10th S3 record (K6/7) and its four re-checks;
+  // the procedure file v2 keeps the 6th S3 record's review ("変えない").
+  assert.notEqual(prep.review.record, v2.review.record);
+  assert.deepEqual(prep.k64Procedure.formal.review, v2.review);
   assert.ok(
-    prep.r5Gate.r5CheckRecord.startsWith(
-      "docs/plans/nir1-cp4-records/r5-check-r5-1102/",
+    prep.review.record.startsWith(
+      `${K67_S3_REVIEW.path}（commit ${K67_S3_REVIEW.commit}`,
     ),
   );
+  assert.equal(prep.review.recordSha256, K67_S3_REVIEW.sha256);
+  for (const row of K67_S3_REVIEW.rechecks) {
+    assert.ok(prep.review.record.includes(row.path), row.path);
+    assert.ok(prep.review.record.includes(row.sha256), row.path);
+  }
+  assert.ok(prep.review.record.includes("完全な盲検でない"));
+  assert.deepEqual(
+    prep.review.userConfirmations.map((row) => row.contract.slice(0, 4)),
+    [
+      "K6/4",
+      "SP/1",
+      "K6/5",
+      "K6/5",
+      "K6/5",
+      "K6/6",
+      "K6/6",
+      "K6/7",
+      ...Array(8).fill("K6/7"),
+    ],
+  );
+  for (const word of [
+    "665abc0f",
+    "ac2e93d6",
+    "0600ec04",
+    "6b47c177",
+    "07fc80ec",
+    "R-1〜R-5",
+    "K6/6",
+    "R-6",
+    "R-7",
+    "82119012",
+    "56fb4fad",
+    "K6/7",
+    "R-8",
+    "R-13",
+    "FR-8",
+    "516bb3fe",
+    "448a5956",
+    "14 file で前回の記録を使う",
+  ])
+    assert.ok(prep.review.userConfirmationsScope.includes(word), word);
+  assert.equal(
+    prep.k64Procedure.formal.commit,
+    "dc1b12998bd508d54839ea6b7982e25a6a2aa008",
+  );
+  // The four located records and the R5 record: R5 kept (the user's three
+  // confirmations 7a03eaf9, 7361041f and 448a5956 re-approved the reuse); SP-N,
+  // the K6/4・K6/5・C7, K6/6 and K6/7 records retaken at c3209e1d (0659dd92).
+  for (const [field, words] of [
+    [
+      prep.r5Gate.r5CheckRecord,
+      [
+        "56d4ec54ae576665ce5561698fca59881926d2e8",
+        "r5-check-r5-1102",
+        "fa04baa444163b89d76beae467120366c5da55ca8e77a827eb597b06ad601f90",
+        "8fb525ed-be32-4df4-8f92-1bffba4ca24d",
+        "179139b4926a6ef249da78b56e581c2fd7c083de",
+        "7a03eaf9",
+        "7361041f",
+        "448a5956",
+        "13/13",
+        "14 file の外は変わっていない",
+        "44 file",
+        "nir1GraphSeed.ts",
+        "K6/5 の変える点 7",
+        "frozen-setup-driver.mjs、setup-receipt.mjs、workspace-db.mjs",
+      ],
+    ],
+    [
+      prep.r5Gate.syntheticDetection.record,
+      [
+        "0659dd924714f98b2e67b41d92a6afb80960c324",
+        "c3209e1d0881fdee1acead14e20645d9b7e87494",
+        "99def299b86e8d346f0e5197f62a6e8c227e5433",
+        "exact 23",
+        "799 件",
+      ],
+    ],
+    [
+      prep.r5Gate.k65DetectionRecord,
+      [
+        "0659dd924714f98b2e67b41d92a6afb80960c324",
+        "c3209e1d",
+        "exact 23",
+        "K6/6-P1",
+      ],
+    ],
+    [
+      prep.r5Gate.k66DetectionRecord,
+      [
+        "0659dd924714f98b2e67b41d92a6afb80960c324",
+        "c3209e1d",
+        "exact",
+        "51 件",
+        "28 件",
+        "48 件",
+      ],
+    ],
+    [
+      prep.r5Gate.k67DetectionRecord,
+      [
+        "0659dd924714f98b2e67b41d92a6afb80960c324",
+        "c3209e1d",
+        "83 件",
+        "516bb3fe",
+        "検出力の欠け",
+        "欠けは 0",
+      ],
+    ],
+  ])
+    for (const word of words) assert.ok(field.includes(word), word);
+  assert.ok(!prep.r5Gate.r5CheckRecord.includes("事前に確認していない"));
+  assert.ok(!prep.r5Gate.r5CheckRecord.includes("ユーザーの確認待ち"));
+  assert.equal(
+    parseRecordReference(prep.r5Gate.r5CheckRecord).path,
+    "docs/plans/nir1-cp4-records/r5-check-r5-1102/r5-check-record.json",
+  );
+  for (const [field, name] of [
+    [prep.r5Gate.syntheticDetection.record, "sp-synthetic-detection-record.md"],
+    [prep.r5Gate.k65DetectionRecord, "k64-k65-synthetic-detection-record.md"],
+    [prep.r5Gate.k66DetectionRecord, "k66-synthetic-detection-record.md"],
+    [prep.r5Gate.k67DetectionRecord, "k67-synthetic-detection-record.md"],
+  ]) {
+    const located = parseRecordReference(field);
+    assert.equal(
+      located.path,
+      `docs/plans/nir1-cp4-records/k67-detection-2026-11-16/${name}`,
+    );
+    assert.equal(located.commit, "0659dd924714f98b2e67b41d92a6afb80960c324");
+    assert.equal(
+      located.sha256,
+      sha256(readFileSync(path.join(repoRoot, located.path))),
+    );
+  }
+  // The freeze record binds the eight files at the bytes S4b committed.
+  const freeze = await json("evals/nir1-graph/observation-prep-freeze.v1.json");
+  assert.deepEqual(
+    Object.keys(freeze.boundFiles).sort(),
+    [
+      "evals/nir1-g01/setup-addendum.v3.json",
+      "evals/nir1-graph/declaration-addendum.v2.json",
+      "evals/nir1-graph/observation-prep-author-declaration.v1.json",
+      "evals/nir1-graph/observation-prep.v1.json",
+      "evals/nir1-graph/seed-pin-addendum.v2.json",
+      "evals/nir1-graph/trace-browsing.v1.json",
+      "evals/nir1-graph/trace-editing.v1.json",
+      "scripts/quality/nir1-graph-eval/procedure/k64-procedure.v2.json",
+    ].sort(),
+  );
+  for (const [file, digest] of Object.entries(freeze.boundFiles))
+    assert.equal(digest, sha256(readFileSync(path.join(repoRoot, file))), file);
+  // The author's declaration: S4b binds its last bytes (the S4b commit never
+  // touches it) at the commit that last changed it.
+  const decl = prep.boundFiles.find((row) =>
+    row.path.endsWith("observation-prep-author-declaration.v1.json"),
+  );
+  assert.equal(decl.commit, "6bb625f6cdaf913bce0973bfdec7764e0fe9f5ad");
+  assert.equal(
+    decl.sha256,
+    freeze.boundFiles[
+      "evals/nir1-graph/observation-prep-author-declaration.v1.json"
+    ],
+  );
+  // The disclosures no longer wait for the user's answer on the R5 closure.
+  assert.ok(!prep.k67Readings.limits.includes("ユーザーの確認待ち"));
 });
 
 test("the draft copy of the committed S2 validates as a draft (S4 tokens, not formal)", async () => {
-  assert.equal(S4_TOKEN_FIELDS.length, 20);
+  assert.equal(S4_TOKEN_FIELDS.length, 23);
   const root = rootWithPrep(await draftPrep());
   try {
     const result = await validateNir1ObservationPrep({ repoRoot: root });
     assert.deepEqual(result.errors, []);
     assert.equal(result.status, "passed");
     assert.equal(result.formalReady, false);
-    assert.equal(result.placeholders.length, 20);
+    assert.equal(result.placeholders.length, 23);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -300,15 +457,33 @@ test("a draft with placeholders is never usable for a formal run", async () => {
   }
 });
 
-test("DR-CP4-S4-8 S4b'''': the committed frozen record passes the formal gate at HEAD (git)", async (t) => {
+test("DR-CP4-S4-11 S4b: the committed frozen record passes the formal gate at HEAD (git)", async () => {
   const ctx = await context();
-  if (!ctx.sourcePinGit) {
-    t.skip("shallow clone: the commits are checked by the formal gate");
-    return;
-  }
+  // S3 10th's B2-7 (the run's entry never calls the references' bytes and
+  // ancestry check, k67FormalRows, so this test is its only guarantee): a
+  // frozen S2 allows no skip. A checkout without the history (or without the
+  // contracts commits) fails here instead of skipping.
+  assert.ok(
+    ctx.sourcePinGit,
+    "S2 is frozen: a shallow clone must fetch the history (the formal gate's references are commits of contracts)",
+  );
+  // At the S4b commit itself every referenced commit is a strict ancestor
+  // (the working tree before S4b is committed names its own parent).
   assert.deepEqual(await assertObservationPrepFormal({ repoRoot }), {
     proceed: true,
   });
+});
+
+test("DR-CP4-S4-11: a draft copy of the committed S2 is refused by the formal gate", async () => {
+  const root = rootWithPrep(await draftPrep());
+  try {
+    await assert.rejects(
+      assertObservationPrepFormal({ repoRoot: root }),
+      /\[precheck\].*(placeholder|draft)/u,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("setup addendum: the K2/4 table row for G-01 and the fixture digests", async () => {
@@ -815,6 +990,11 @@ test("K6/4 procedure draft: contract values, wait bound, the F/X lists and no re
 
   for (const [key, value] of [
     ["dMs", 21.68],
+    // K6/5-N1・N4: K6/4 の D と P の上限、D から逆算した B と上限は契約の値でない。
+    ["dMs", 10.84],
+    ["bMs", 200],
+    ["hybridP95LimitMs", 65.04],
+    ["hybridP95LimitMs", 240],
     ["wFMs", 99],
     ["tLateMs", 2000],
     ["tShowMs", 1999],
@@ -836,7 +1016,7 @@ test("K6/4 procedure draft: contract values, wait bound, the F/X lists and no re
   assert.ok(procedureDraftErrors(reviewed).some((e) => /review/u.test(e)));
 
   const formal = clone(procedure);
-  formal.version = "v1";
+  formal.version = "v2";
   formal.draft = false;
   assert.ok(procedureDraftErrors(formal).length > 0);
 
@@ -847,6 +1027,60 @@ test("K6/4 procedure draft: contract values, wait bound, the F/X lists and no re
   const sha = clone(procedure);
   sha.contract.sha256 = flip(sha.contract.sha256);
   assert.ok(procedureDraftErrors(sha).some((e) => /sha256/u.test(e)));
+});
+
+test("K6/5（S2 追補 #14 の下書き）: S2 は K6/5 の契約と手順のファイルの draft-3・v2 を指し、D・B・上限の理由を持つ", async () => {
+  const prep = await json(OBSERVATION_PREP_FILES.prep);
+  assert.equal(
+    OBSERVATION_PREP_FILES.procedureDraft,
+    "scripts/quality/nir1-graph-eval/procedure/k64-procedure.draft-3.json",
+  );
+  assert.deepEqual(
+    {
+      draftRef: prep.contracts.k65.draftRef,
+      contractId: prep.contracts.k65.contractId,
+      sha256: prep.contracts.k65.sha256,
+      confirmedCommit: prep.contracts.k65.confirmedCommit,
+      freezeCommit: prep.contracts.k65.freezeCommit,
+    },
+    {
+      draftRef: "nir1-final-request-eval-proposal/5",
+      contractId: "graph-eval-procedure",
+      sha256:
+        "1ad1088498e43dc3cd0deb1b7d74f18396eb3c07d4bd3834a8787de30ecd24a7",
+      confirmedCommit: "96c657cf68cdc509326254243a9d273615ed51c5",
+      freezeCommit: "07fc80ec150f4fcab62fc6fce8d9e0d71d33c70f",
+    },
+  );
+  // K6/4 の束縛（トレースの file が引く bytes）はそのまま。
+  assert.equal(
+    prep.contracts.k64.sha256,
+    "d205b35f71da6db3fe94ae881e1e500941090a8261b95343a3a50def5f6323c3",
+  );
+  assert.deepEqual(prep.k64Procedure.values, {
+    dMs: 40,
+    bMs: 54.2,
+    hybridP95LimitMs: 94.2,
+    wFMs: 100,
+    tLateMs: 100,
+    tShowMs: 2000,
+    r1r4WaitMs: 10000,
+  });
+  for (const key of ["dMs", "bMs", "hybridP95LimitMs"])
+    assert.ok(prep.k64Procedure.valueReasons[key].includes("K6/5"), key);
+  assert.equal(prep.k64Procedure.formal.version, "v2");
+  assert.equal(
+    prep.k64Procedure.formal.path,
+    "scripts/quality/nir1-graph-eval/procedure/k64-procedure.v2.json",
+  );
+  const draft = await draftPrep();
+  const bad = clone(draft);
+  bad.contracts.k65.sha256 = flip(bad.contracts.k65.sha256);
+  assert.ok(
+    observationPrepErrors(bad, await context()).some((e) =>
+      /contracts\.k65/u.test(e),
+    ),
+  );
 });
 
 test("observation prep: D1, D10, sample plan, traces, procedure, diagnostics, placeholders", async () => {
@@ -920,6 +1154,11 @@ test("observation prep: D1, D10, sample plan, traces, procedure, diagnostics, pl
 });
 
 /** A frozen record as S4 would fill it, and a context that has the v1 file. */
+const CONTRACTS_K65 = Object.freeze({
+  draftRef: "nir1-final-request-eval-proposal/5",
+  contractId: "graph-eval-procedure",
+  sha256: "1ad1088498e43dc3cd0deb1b7d74f18396eb3c07d4bd3834a8787de30ecd24a7",
+});
 async function frozenRecord(ctx, { record = "docs/plans/x.md" } = {}) {
   const prep = await draftPrep();
   const filled = clone(prep);
@@ -938,9 +1177,9 @@ async function frozenRecord(ctx, { record = "docs/plans/x.md" } = {}) {
     reviewedAt: "2026-10-28",
     record: "scratchpad/s3/observation-prep-review.v1.json",
   };
-  const v1 = {
+  const v2 = {
     ...clone(ctx.procedureDraft),
-    version: "v1",
+    version: "v2",
     draft: false,
     review,
   };
@@ -953,9 +1192,69 @@ async function frozenRecord(ctx, { record = "docs/plans/x.md" } = {}) {
   filled.d10.g01.rAndRirMode =
     record === "none" ? "unrestricted" : "restricted";
   filled.contracts.sp1.bytesCommit = hex40;
-  filled.r5Gate.syntheticDetection.record = "docs/plans/sp-synthetic.md";
-  filled.r5Gate.r5CheckRecord = "docs/plans/r5-check.md";
-  filled.review = { ...review, recordSha256: "c".repeat(64) };
+  // S2 追補 #15: each record's location starts <path>（commit …、file の SHA-256 …）.
+  const located = (name) =>
+    `docs/plans/${name}.md（commit ${hex40}、file の SHA-256 ${"c".repeat(64)}）。記録の本文から書いた`;
+  filled.r5Gate.syntheticDetection.record = located("sp-synthetic");
+  filled.r5Gate.r5CheckRecord = located("r5-check");
+  filled.r5Gate.k65DetectionRecord = located("k65-detection");
+  filled.r5Gate.k66DetectionRecord = located("k66-detection");
+  filled.r5Gate.k67DetectionRecord = located("k67-detection");
+  // S2 追補 #17 (S3's B2-1) and #19 (S3 10th's B2-1): S2's review is the
+  // 10th S3 record (K6/7), while the procedure file v2's review (above,
+  // formal.review) stays the 6th's — the two are not held equal.
+  filled.review = {
+    ...review,
+    // 9 回目の S4 の ⑥: and the 2nd〜5th checks' records (K67_S3_REVIEW.rechecks).
+    record: [
+      K67_S3_REVIEW.path,
+      ...K67_S3_REVIEW.rechecks.map((row) => row.path),
+    ].join("、"),
+    recordSha256: "c".repeat(64),
+    userConfirmations: [
+      {
+        contract: "K6/5",
+        draftRef: CONTRACTS_K65.draftRef,
+        contractId: CONTRACTS_K65.contractId,
+        sha256: CONTRACTS_K65.sha256,
+        confirmedAt: "2026-11-07",
+        source: K65_CONFIRMATION_RECORDS.graphEvalProcedure.path,
+      },
+      ...K65_CONFIRMATION_RECORDS.additional.map((row) => ({
+        contract: "K6/5 の手順の変更の確認",
+        confirmedAt: "2026-11-07",
+        source: row.record,
+      })),
+      {
+        contract: "K6/6",
+        draftRef: CONTRACTS.k66.draftRef,
+        contractId: CONTRACTS.k66.contractId,
+        sha256: CONTRACTS.k66.sha256,
+        confirmedAt: "2026-11-08",
+        source: K66_CONFIRMATION_RECORDS.graphEvalProcedure.path,
+      },
+      ...K66_CONFIRMATION_RECORDS.additional.map((row) => ({
+        contract: "K6/6 の手順の変更の確認",
+        confirmedAt: "2026-11-08",
+        source: row.record,
+      })),
+      {
+        contract: "K6/7",
+        draftRef: CONTRACTS.k67.draftRef,
+        contractId: CONTRACTS.k67.contractId,
+        sha256: CONTRACTS.k67.sha256,
+        confirmedAt: "2026-11-15",
+        source: K67_CONFIRMATION_RECORDS.graphEvalProcedure.path,
+      },
+      ...K67_CONFIRMATION_RECORDS.additional.map((row) => ({
+        contract: "K6/7 の後の回答",
+        confirmedAt: "2026-11-16",
+        source: row.record,
+      })),
+    ],
+    userConfirmationsScope:
+      "K6/5 の確認の範囲（R-1〜R-5 を含む）。0600ec04 と 6b47c177 の確認。K6/6 の確認の範囲（R-6、R-7 を含む）。82119012 の確認（R5 の記録の再利用の 1 点）。K6/7 の確認の範囲（R-8、R-9、R-10、R-12、R-13 の 5 つと FR-8 の検査の削除を含む）。fd1f69ce、f7ea87a6、235e0c67、7a03eaf9、7361041f、337ff239、516bb3fe、448a5956 の回答",
+  };
   // S2 追補: S3 decides each reviewer question before S4b.
   for (const question of filled.reviewerQuestions ?? [])
     question.decision = {
@@ -967,11 +1266,34 @@ async function frozenRecord(ctx, { record = "docs/plans/x.md" } = {}) {
   filled.placeholders = [];
   const frozenCtx = {
     ...ctx,
+    // K6/5 版の P3-3: the state after S4 re-pins constants.mjs (the pin's
+    // bytes then hold K65_FREEZE): the worktree's K65_FREEZE, with the
+    // constants.mjs source this context already read (held by the same pin).
+    harnessK65Freeze: {
+      ...parseK65Freeze(
+        readFileSync(path.join(repoRoot, K65_FREEZE_SOURCE.path), "utf8"),
+      ),
+      source: ctx.harnessK64Freeze.source,
+    },
+    // S2 追補 #16: the same for K66_FREEZE.
+    harnessK66Freeze: {
+      ...parseK66Freeze(
+        readFileSync(path.join(repoRoot, K66_FREEZE_SOURCE.path), "utf8"),
+      ),
+      source: ctx.harnessK64Freeze.source,
+    },
+    // S2 追補 #18: the same for K67_FREEZE.
+    harnessK67Freeze: {
+      ...parseK67Freeze(
+        readFileSync(path.join(repoRoot, K67_FREEZE_SOURCE.path), "utf8"),
+      ),
+      source: ctx.harnessK64Freeze.source,
+    },
     fileSha256: {
       ...ctx.fileSha256,
       [filled.k64Procedure.formal.path]: "b".repeat(64),
     },
-    procedureFormal: v1,
+    procedureFormal: v2,
     sp1Sha256: SP1.sha256,
   };
   return { fixed: filled, frozenCtx };
@@ -1033,6 +1355,157 @@ test("S4 の最終関門の P3-3: contracts.k64.freezeCommit is the pinned const
     ),
     [],
   );
+});
+
+test("K6/6: CONTRACTS.k66 は constants.mjs の K66_FREEZE と同じ値（確認・凍結の commit を含む）", () => {
+  assert.deepEqual(
+    { ...CONTRACTS.k66 },
+    {
+      draftRef: K66_FREEZE.draftRef,
+      contractId: K66_FREEZE.contractId,
+      path: K66_FREEZE.path,
+      sha256: K66_FREEZE.sha256,
+      confirmedCommit: K66_FREEZE.confirmedCommit,
+      freezeCommit: K66_FREEZE.freezeCommit,
+    },
+  );
+  assert.match(CONTRACTS.k66.confirmedCommit, /^[0-9a-f]{40}$/u);
+  assert.match(CONTRACTS.k66.freezeCommit, /^[0-9a-f]{40}$/u);
+});
+
+test("K6/7: CONTRACTS.k67 は constants.mjs の K67_FREEZE と同じ値（確認・凍結の commit を含む）", () => {
+  assert.deepEqual(
+    { ...CONTRACTS.k67 },
+    {
+      draftRef: K67_FREEZE.draftRef,
+      contractId: K67_FREEZE.contractId,
+      path: K67_FREEZE.path,
+      sha256: K67_FREEZE.sha256,
+      confirmedCommit: K67_FREEZE.confirmedCommit,
+      freezeCommit: K67_FREEZE.freezeCommit,
+    },
+  );
+  assert.match(CONTRACTS.k67.confirmedCommit, /^[0-9a-f]{40}$/u);
+  assert.match(CONTRACTS.k67.freezeCommit, /^[0-9a-f]{40}$/u);
+  assert.notEqual(CONTRACTS.k67.confirmedCommit, CONTRACTS.k67.freezeCommit);
+});
+
+test("K6/5 版の P3-3: contracts.k65 is the pinned constants.mjs K65_FREEZE (sha256, confirmedCommit, freezeCommit), as K64_FREEZE is for contracts.k64", async () => {
+  const ctx = await context();
+  const { fixed, frozenCtx } = await frozenRecord(ctx);
+  // The worktree's constants and the record's CONTRACTS.k65 are the same values.
+  const harness = frozenCtx.harnessK65Freeze;
+  assert.deepEqual(
+    {
+      sha256: fixed.contracts.k65.sha256,
+      confirmedCommit: fixed.contracts.k65.confirmedCommit,
+      freezeCommit: fixed.contracts.k65.freezeCommit,
+    },
+    {
+      sha256: harness.sha256,
+      confirmedCommit: harness.confirmedCommit,
+      freezeCommit: harness.freezeCommit,
+    },
+  );
+  assert.equal(
+    harness.confirmedCommit,
+    "96c657cf68cdc509326254243a9d273615ed51c5",
+  );
+  assert.equal(
+    harness.freezeCommit,
+    "07fc80ec150f4fcab62fc6fce8d9e0d71d33c70f",
+  );
+  assert.deepEqual(observationPrepErrors(fixed, frozenCtx), []);
+  const check = (copy) => observationPrepErrors(copy, frozenCtx);
+  // Each field of the harness's K65_FREEZE is compared (the form alone does not pass).
+  detects(
+    fixed,
+    check,
+    (p) => (p.contracts.k65.freezeCommit = "a".repeat(40)),
+    /contracts\.k65\.freezeCommit must be the pinned harness's K65_FREEZE/u,
+  );
+  detects(
+    fixed,
+    check,
+    (p) =>
+      (p.contracts.k65.confirmedCommit =
+        "07fc80ec150f4fcab62fc6fce8d9e0d71d33c70f"),
+    /contracts\.k65\.confirmedCommit must be the pinned harness's K65_FREEZE/u,
+  );
+  // The harness side disagreeing with the record is refused too (constants.mjs edited alone).
+  for (const field of K65_FREEZE_SOURCE.fields)
+    assert.ok(
+      observationPrepErrors(fixed, {
+        ...frozenCtx,
+        harnessK65Freeze: {
+          ...harness,
+          [field]: field === "sha256" ? "e".repeat(64) : "e".repeat(40),
+        },
+      }).some((e) =>
+        e.includes(
+          `contracts.k65.${field} must be the pinned harness's K65_FREEZE`,
+        ),
+      ),
+      field,
+    );
+  // Unreadable pinned bytes close the check; the pin must hold the bytes it was read from.
+  assert.ok(
+    observationPrepErrors(fixed, {
+      ...frozenCtx,
+      harnessK65Freeze: null,
+    }).some((e) => /K65_FREEZE.*unreadable/u.test(e)),
+  );
+  assert.ok(
+    observationPrepErrors(fixed, {
+      ...frozenCtx,
+      harnessK65Freeze: {
+        ...harness,
+        source: { ...harness.source, sha256: "d".repeat(64) },
+      },
+    }).some((e) => /constants\.mjs must be the bytes/u.test(e)),
+  );
+  // A draft is not compared (S4 fills and pins).
+  const draft = await draftPrep();
+  assert.deepEqual(
+    observationPrepErrors(draft, { ...ctx, harnessK65Freeze: null }).filter(
+      (e) => /K65_FREEZE/u.test(e),
+    ),
+    [],
+  );
+});
+
+test("K6/5 版の P3-3: parseK65Freeze reads the three fields once each from the K65_FREEZE literal only", () => {
+  const rows = {
+    sha256: `  sha256: "${"1".repeat(64)}",`,
+    confirmedCommit: `  confirmedCommit: "${"2".repeat(40)}",`,
+    freezeCommit: `  freezeCommit: "${"3".repeat(40)}",`,
+  };
+  const text = [
+    "export const K65_FREEZE = Object.freeze({",
+    '  path: "docs/plans/x.md",',
+    rows.sha256,
+    "  /** a comment */",
+    rows.confirmedCommit,
+    rows.freezeCommit,
+    "});",
+  ].join("\n");
+  assert.deepEqual(parseK65Freeze(text), {
+    sha256: "1".repeat(64),
+    confirmedCommit: "2".repeat(40),
+    freezeCommit: "3".repeat(40),
+  });
+  for (const changed of [
+    text.replace("K65_FREEZE", "K64_FREEZE"),
+    text.replace("confirmedCommit", "confirmed"),
+    text.replace(
+      rows.freezeCommit,
+      `${rows.freezeCommit}\n${rows.freezeCommit}`,
+    ),
+    text.replace("2".repeat(40), "2".repeat(39)),
+    text.replace("1".repeat(64), "1".repeat(63)),
+    `export const K64_FREEZE = Object.freeze({\n${rows.sha256}\n${rows.confirmedCommit}\n${rows.freezeCommit}\n});\n${text.replace(`${rows.freezeCommit}\n`, "")}`,
+  ])
+    assert.equal(parseK65Freeze(changed), undefined, changed);
 });
 
 test("S4 の最終関門の P3-3: parseK64FreezeCommit reads the field once from the K64_FREEZE literal only", () => {
@@ -1113,7 +1586,7 @@ test("S3-P2-2: boundFiles is exactly the five files, and traces agree with it", 
   );
 });
 
-test("S3-P2-3: the frozen v1 procedure must be the reviewed draft-2 values", async () => {
+test("S3-P2-3: the frozen v2 procedure must be the reviewed draft-3 values", async () => {
   const ctx = await context();
   const { fixed, frozenCtx } = await frozenRecord(ctx);
   const shorter = {
@@ -2945,6 +3418,29 @@ test("S2 追補 #2 P2-1: setupReadings pin master commits and copy L-24's closed
       "da1-route-isolation",
       "cq-lim-graph-limits",
       "dp-h-unknown-scope",
+      // S2 追補 #15（K6/5・C7・G-01 の診断。6 回目の凍結のやり直し、DR-CP4-S4-9）。
+      "k65-receipt-p95-head",
+      "k65-harness-d40",
+      "k65-n2-n3-enforcement",
+      "k65-freeze-source",
+      "k65-g01-e2e-admission",
+      "c7-chronicle-stop",
+      "k65-merge-followup",
+      // S2 の bytes の pin の取り直し（7 回目の凍結のやり直し、DR-CP4-S4-10 (4)）。
+      "k66-harness-import",
+      "k66-freeze-and-d3d",
+      "k66-g01-diagnostic-head",
+      "k66-followup-requeries",
+      // 9 回目の S4 の ⑥（DR-CP4-S4-11 (4)）: PR-3・項目 B・項目 C・setup の静止が変えた 27 file。
+      "k67-pr3-harness",
+      "k67-pr3-native-architecture",
+      "k67-pr3-review-fix",
+      "k67-item-c-receipt-fields",
+      "k67-item-c-review-fix",
+      "k67-item-c-no-plaintext",
+      "k67-item-c-page-only",
+      "k67-setup-quiesce",
+      "k67-dbc4-checker",
     ],
   );
   assert.deepEqual(
@@ -3002,6 +3498,28 @@ test("S2 追補 #2 P2-1: setupReadings pin master commits and copy L-24's closed
     (p) => (p.setupReadings.reopen.closedSet = false),
     /setupReadings\.reopen/u,
   );
+  // DR-CP4-L-27 (S2 追補 #21): the quiesce reopening is a frame outside the
+  // closed set (no trigger, no blocked name): 2 reopenings of 60 s, 11
+  // openings in all, [precheck] S1i maintenance-quiesce.
+  assert.equal(readings.reopen.totalReopenableOpenings, 9);
+  assert.equal(readings.reopen.totalOpeningsWithQuiesce, 11);
+  assert.equal(readings.reopen.quiesce.reopens, 2);
+  assert.equal(readings.reopen.quiesce.waitMs, 60000);
+  assert.equal(readings.reopen.quiesce.blocked, false);
+  assert.ok(!readings.blocked.some((row) => /quiesce/u.test(row.name)));
+  for (const mutate of [
+    (p) => delete p.setupReadings.reopen.quiesce,
+    (p) => (p.setupReadings.reopen.quiesce.reopens = 3),
+    (p) => (p.setupReadings.reopen.quiesce.waitMs = 120_000),
+    (p) => (p.setupReadings.reopen.quiesce.blocked = true),
+    (p) =>
+      (p.setupReadings.reopen.quiesce.onExhausted =
+        "blocked:maintenance-enabled"),
+    (p) => (p.setupReadings.reopen.quiesce.indexMetadataMoved = "disclosed"),
+    (p) => (p.setupReadings.reopen.quiesce.nonce = true),
+    (p) => (p.setupReadings.reopen.totalOpeningsWithQuiesce = 9),
+  ])
+    detects(prep, check, mutate, /setupReadings\.reopen/u);
   detects(
     prep,
     check,
@@ -3208,7 +3726,7 @@ test("S2 追補 #2: S3's decisions are recorded, and P-S2-5 (the harness's block
 test("S2 追補 #2 P3-3: a draft keeps exactly the S4 placeholder tokens", async () => {
   const ctx = await context();
   const prep = await draftPrep();
-  assert.equal(prep.placeholders.length, 20);
+  assert.equal(prep.placeholders.length, 23);
   const check = (copy) => observationPrepErrors(copy, ctx);
   detects(
     prep,
@@ -3333,6 +3851,22 @@ test("S2 追補 #2 P3-1 / P3-2: forbidden paths are found anywhere in the path; 
     "g01-retry-limit",
     "sp-p4-ir-timeout-limit",
     "seal-rule-after-blocked",
+    "k65-values-after-observation",
+    "c7-after-dev-observation",
+    "g01-e2e-diagnostic-decision",
+    // S4a（7 回目、S2 追補 #16）: the K6/6 readings chosen after s6r1 and the
+    // dev rehearsals.
+    "k66-readings-after-s6r1",
+    "k66-quality-verdict-v2-after-s6r1",
+    "k66-harness-and-rehearsal-choices",
+    // S4a（9 回目、S2 追補 #18）: the K6/7 readings chosen after s7r2, the
+    // quality verdict v3 design and the dev gate's choices.
+    "k67-readings-after-s7r2",
+    "k67-quality-verdict-v3-design",
+    "k67-harness-and-dev-ab-choices",
+    // S2 追補 #22: the setup quiesce (DR-CP4-L-27) chosen after hd-g03h2's
+    // drift was seen.
+    "setup-quiesce-after-dev",
   ]) {
     const without = clone(declaration);
     without.readingsChosenAfterDevObservation =
@@ -3476,6 +4010,30 @@ const BRANCH_PIN_ROLES = new Set([
   // S2 追補 #12（DR-CP4-P-8）.
   "s4-5-g01-reseal-current",
   "s4-5-addendum-v3-paths",
+  // S2 追補 #15（DR-CP4-S4-9）: the K6/5 branch's commits (c7-chronicle-stop is
+  // #826's master commit).
+  "k65-receipt-p95-head",
+  "k65-harness-d40",
+  "k65-n2-n3-enforcement",
+  "k65-freeze-source",
+  "k65-g01-e2e-admission",
+  "k65-merge-followup",
+  // 7 回目の S4（DR-CP4-S4-10 (4)）: the K6/6 branch's four pins.
+  "k66-harness-import",
+  "k66-freeze-and-d3d",
+  "k66-g01-diagnostic-head",
+  "k66-followup-requeries",
+  // 9 回目の S4（DR-CP4-S4-11 (4)、⑥）: PR-3・項目 B・項目 C・setup の静止の
+  // 9 つの pin（すべて S4 の枝の commit）。
+  "k67-pr3-harness",
+  "k67-pr3-native-architecture",
+  "k67-pr3-review-fix",
+  "k67-item-c-receipt-fields",
+  "k67-item-c-review-fix",
+  "k67-item-c-no-plaintext",
+  "k67-item-c-page-only",
+  "k67-setup-quiesce",
+  "k67-dbc4-checker",
 ]);
 const gitText = (args) =>
   execFileSync("git", args, { cwd: repoRoot, encoding: "utf8" }).trim();
@@ -3605,6 +4163,65 @@ test("S2 追補 #4／#6／#7／#9／#10／#11／#12 (A): the bytes pins hold eve
   );
   const newest = s45Pins.at(-1);
   const s45Paths = s45Pins.flatMap((pin) => pin.paths);
+  // S2 追補 #15（DR-CP4-S4-9）: the seven pins of the sixth re-freeze (K6/5,
+  // C7, the G-01 diagnostic). Each file is held at the commit that last
+  // changed it (the files moved from the earlier pins, which keep their roles
+  // and commits as ancestors or with the files they still hold); the last
+  // change of every pin's file is read at the record's HEAD now.
+  const k65Pins = SOURCE_PINS.filter(
+    (pin) => pin.role.startsWith("k65-") || pin.role === "c7-chronicle-stop",
+  );
+  assert.deepEqual(
+    k65Pins.map((pin) => [pin.role, pin.commit.slice(0, 8)]),
+    [
+      ["k65-receipt-p95-head", "e6abddd2"],
+      ["k65-harness-d40", "bf0b4f75"],
+      ["k65-n2-n3-enforcement", "26993142"],
+      ["k65-freeze-source", "f24dc704"],
+      ["k65-g01-e2e-admission", "94d3e133"],
+      ["c7-chronicle-stop", "a1492815"],
+      ["k65-merge-followup", "8489ae57"],
+    ],
+  );
+  const k65Paths = k65Pins.flatMap((pin) => pin.paths);
+  // 7 回目の S4（DR-CP4-S4-10 (4)）: the K6/5 pins keep only procedure-file.mjs
+  // and trace-record.mjs; the other 12 moved to the four K6/6 pins below.
+  // 9 回目の S4（⑥）: trace-record.mjs moved to the k67-pr3-harness pin.
+  assert.equal(k65Paths.length, 1);
+  const k66Pins = SOURCE_PINS.filter((pin) => pin.role.startsWith("k66-"));
+  assert.deepEqual(
+    k66Pins.map((pin) => [pin.role, pin.commit.slice(0, 8), pin.paths.length]),
+    [
+      // 9 回目の S4（⑥）: 9 file が K6/7 の pin に移り、k66-harness-import は
+      // outcome.mjs だけを持ち、残りの 3 つは ancestor の pin になった。
+      ["k66-harness-import", "00f9c999", 1],
+      ["k66-freeze-and-d3d", "1fdeed6f", 0],
+      ["k66-g01-diagnostic-head", "99699dda", 0],
+      ["k66-followup-requeries", "bf5ec217", 0],
+    ],
+  );
+  const k66Paths = k66Pins.flatMap((pin) => pin.paths);
+  assert.equal(k66Paths.length, 1);
+  // 9 回目の S4（DR-CP4-S4-11 (4)、⑥）: the nine K6/7 pins (PR-3, item B, item C,
+  // the setup's quiesce) hold the 27 files that changed after the K6/6 pins.
+  const k67Pins = SOURCE_PINS.filter((pin) => pin.role.startsWith("k67-"));
+  assert.deepEqual(
+    k67Pins.map((pin) => [pin.role, pin.commit.slice(0, 8), pin.paths.length]),
+    [
+      ["k67-pr3-harness", "4e71d100", 14],
+      ["k67-pr3-native-architecture", "f9d93b4c", 1],
+      ["k67-pr3-review-fix", "2f434310", 1],
+      ["k67-item-c-receipt-fields", "c3262f49", 4],
+      ["k67-item-c-review-fix", "db7c1234", 1],
+      ["k67-item-c-no-plaintext", "533018d9", 1],
+      ["k67-item-c-page-only", "19bf11a2", 1],
+      ["k67-setup-quiesce", "39b89bc3", 3],
+      ["k67-dbc4-checker", "a4e26ea7", 1],
+    ],
+  );
+  const k67Paths = k67Pins.flatMap((pin) => pin.paths);
+  assert.equal(k67Paths.length, 27);
+  const headCommit = ctx.sourcePinGit.head;
   const master = gitText(["rev-parse", "refs/remotes/origin/master"]);
   // S2 追補 #9（DR-CP4-P-5）／#10（DR-CP4-P-6）: the two T-1〜T-5 pins and
   // the four V-2〜V-4 pins are branch commits that S4's PR brings to master
@@ -3640,7 +4257,7 @@ test("S2 追補 #4／#6／#7／#9／#10／#11／#12 (A): the bytes pins hold eve
       H4,
     ]),
   ).filter(
-    // S4a の手順の file（k64-procedure の draft-2 と v1）は S2 の boundFiles と
+    // S4a の手順の file（k64-procedure の draft-3 と v2。draft-2 と v1 は K6/4 の履歴）は S2 の boundFiles と
     // k64Procedure が束縛し、pin の対象でない。
     (file) => !file.startsWith(`${H4}procedure/`),
   );
@@ -3664,6 +4281,12 @@ test("S2 追補 #4／#6／#7／#9／#10／#11／#12 (A): the bytes pins hold eve
     // S2 追補 #12: g01-negatives.mjs, g01-negative-preview.mjs,
     // g01-negative-run.mjs and frozen-k64-admission.mjs moved to the new pins.
     .concat(s45Paths.filter((file) => changed.includes(file)))
+    // S2 追補 #15: files the K6/5 pins hold now.
+    .concat(k65Paths.filter((file) => changed.includes(file)))
+    // 7 回目の S4: files the K6/6 pins hold now.
+    .concat(k66Paths.filter((file) => changed.includes(file)))
+    // 9 回目の S4: files the K6/7 pins hold now.
+    .concat(k67Paths.filter((file) => changed.includes(file)))
     .filter((file) => file.startsWith(H4))
     .sort();
   assert.deepEqual(held, changed);
@@ -3706,6 +4329,8 @@ test("S2 追補 #4／#6／#7／#9／#10／#11／#12 (A): the bytes pins hold eve
       // S2 追補 #11: moved to the G-04 v2 pins.
       `${H4}frozen-k64-admission.mjs`,
       `${H4}trace-frozen.mjs`,
+      // S2 追補 #15: moved to the k65-g01-e2e-admission pin.
+      `${H4}admission.mjs`,
     ].sort(),
   );
   // #759 が変えた試験と文書以外の file は 2 つで、すべて sp-p4-ir-pair-limit の pin にある。
@@ -3720,7 +4345,12 @@ test("S2 追補 #4／#6／#7／#9／#10／#11／#12 (A): the bytes pins hold eve
         "scripts",
       ]),
     ),
-    [...pairLimit.paths].sort(),
+    [
+      ...pairLimit.paths,
+      // S2 追補 #15: moved to the k65-harness-d40 and k65-n2-n3-enforcement pins.
+      `${H4}diagnostic-runner.mjs`,
+      `${H4}frozen-diagnostics.mjs`,
+    ].sort(),
   );
   // S2 追補 #9: T-1〜T-5（master 5ce12211 から枝の 354b1ba6 まで）が変えた試験以外の
   // scripts の file は 4 つで、すべて 2 つの新しい pin にある。
@@ -3738,7 +4368,16 @@ test("S2 追補 #4／#6／#7／#9／#10／#11／#12 (A): the bytes pins hold eve
         "scripts",
       ]),
     ),
-    [...settle.paths, ...t4.paths].sort(),
+    [
+      ...settle.paths,
+      ...t4.paths,
+      // S2 追補 #15: moved to the k65-harness-d40 pin.
+      `${H4}frozen-k64-run.mjs`,
+      // 9 回目の S4（⑥）: moved to the k67-setup-quiesce pin (the T-5 pin keeps its
+      // role and commit as an ancestor).
+      `${H4}frozen-setup-driver.mjs`,
+      `${H4}workspace-db.mjs`,
+    ].sort(),
   );
   assert.ok(ctx.sourcePinGit.isAncestor(settle.commit, t4.commit));
   // S2 追補 #10: V-2〜V-4（master a02c9c98 から枝の 759a4679 まで）が変えた試験以外の
@@ -3763,7 +4402,14 @@ test("S2 追補 #4／#6／#7／#9／#10／#11／#12 (A): the bytes pins hold eve
         "scripts",
       ]),
     ),
-    tracePath.flatMap((pin) => pin.paths).sort(),
+    [
+      ...tracePath.flatMap((pin) => pin.paths),
+      // S2 追補 #15: moved to the c7-chronicle-stop, k65-merge-followup and
+      // k65-harness-d40 pins (the three V-4 pins keep their roles as ancestors).
+      `${H4}trace-record.mjs`,
+      `${H4}followup.mjs`,
+      `${H4}trace-runner.mjs`,
+    ].sort(),
   );
   assert.ok(
     ctx.sourcePinGit.isAncestor(
@@ -3773,7 +4419,12 @@ test("S2 追補 #4／#6／#7／#9／#10／#11／#12 (A): the bytes pins hold eve
   );
   for (const pin of tracePath) {
     assert.ok(ctx.sourcePinGit.isAncestor(t4.commit, pin.commit), pin.role);
-    assert.equal(pin.paths.length, 1, pin.role);
+    // S2 追補 #15: only the probe is still held by a V pin.
+    assert.equal(
+      pin.paths.length,
+      pin.role === "v2-trace-probe-paths" ? 1 : 0,
+      pin.role,
+    );
   }
   // S2 追補 #11: G-04 v2（master 8187fbfc から枝の c5b46714 まで）が変えた試験以外の
   // scripts の file は 8 つ。4 つは正式の入口の閉包にあり、それぞれを最後に変えた枝の
@@ -3794,7 +4445,11 @@ test("S2 追補 #4／#6／#7／#9／#10／#11／#12 (A): the bytes pins hold eve
     ),
     [
       ...g4Paths,
-      // S2 追補 #12: moved to s4-5-addendum-v3-paths.
+      // S2 追補 #12: moved to s4-5-addendum-v3-paths. S2 追補 #15: constants.mjs
+      // and trace-frozen.mjs moved to the k65-freeze-source and
+      // k65-harness-d40 pins.
+      `${H4}constants.mjs`,
+      `${H4}trace-frozen.mjs`,
       `${H4}frozen-k64-admission.mjs`,
       "scripts/quality/nir1-graph/observation-prep.mjs",
       "scripts/quality/nir1-graph/seed-pin-addendum.mjs",
@@ -3810,7 +4465,7 @@ test("S2 追補 #4／#6／#7／#9／#10／#11／#12 (A): the bytes pins hold eve
     // S2 追補 #12: g4-b2b1-addendum-v2-paths holds no file (ancestor).
     assert.equal(
       pin.paths.length,
-      pin.role === "g4-b2b1-addendum-v2-paths" ? 0 : 1,
+      pin.role === "g4-b1-post-observation-freeze" ? 1 : 0,
       pin.role,
     );
   }
@@ -3827,7 +4482,7 @@ test("S2 追補 #4／#6／#7／#9／#10／#11／#12 (A): the bytes pins hold eve
     nonTest(
       gitText(["diff", "--name-only", s45Base, newest.commit, "--", "scripts"]),
     ),
-    [...s45Paths].sort(),
+    [...s45Paths, `${H4}frozen-k64-admission.mjs`].sort(),
   );
   const moved = {
     "g01-negatives.mjs": ["s4-5-g01-reseal-current", "s5b-diagnostics-wiring"],
@@ -3836,8 +4491,11 @@ test("S2 追補 #4／#6／#7／#9／#10／#11／#12 (A): the bytes pins hold eve
       "s5b-diagnostics-wiring",
     ],
     "g01-negative-run.mjs": ["s4-5-g01-reseal-current", "sp-p4-ir-timeout"],
+    // S2 追補 #15: frozen-k64-admission.mjs moved on to the k65-harness-d40 pin;
+    // 7 回目の S4（DR-CP4-S4-10 (4)）: and from there to the k66-harness-import pin;
+    // 9 回目の S4（⑥）: and from there to the k67-pr3-harness pin.
     "frozen-k64-admission.mjs": [
-      "s4-5-addendum-v3-paths",
+      "k67-pr3-harness",
       "g4-b2b1-addendum-v2-paths",
     ],
   };
@@ -3865,7 +4523,7 @@ test("S2 追補 #4／#6／#7／#9／#10／#11／#12 (A): the bytes pins hold eve
         "log",
         "-1",
         "--format=%H",
-        newest.commit,
+        headCommit,
         "--",
         file,
       ]);
@@ -3875,11 +4533,11 @@ test("S2 追補 #4／#6／#7／#9／#10／#11／#12 (A): the bytes pins hold eve
         `${file} is held by the commit that last changed it`,
       );
     }
-  // ancestor の pin は PR の squash の commit（#753、#755 ほか）。
+  // ancestor の pin は PR の squash の commit（#753、#755 ほか）。S2 追補 #15: 最後に変えた commit は記録の HEAD で読む。
   for (const pin of SOURCE_PINS)
     assert.ok(
-      ctx.sourcePinGit.isAncestor(pin.commit, newest.commit),
-      `${pin.role} precedes ${newest.commit}`,
+      ctx.sourcePinGit.isAncestor(pin.commit, headCommit),
+      `${pin.role} precedes ${headCommit}`,
     );
   // 変異: path を 2 つの pin に置く、pin から file を外す、check を変える。
   const prep = await json(OBSERVATION_PREP_FILES.prep);
@@ -3931,11 +4589,12 @@ test("S2 追補 #4／#6／#7／#9／#10／#11／#12 (A): the bytes pins hold eve
 test("S2 追補 #4／#6 (A): the blocked table and the harness constants are read from the bytes of the pin that holds each file", async () => {
   const ctx = await context();
   const prep = await json(OBSERVATION_PREP_FILES.prep);
-  // S2 追補 #9: frozen-setup-driver.mjs is held by the T-3／T-5 pin (b0df31f0).
-  assert.equal(BLOCKED_TABLE_SOURCE.role, "t3-t5-setup-freshness-settle");
+  // S2 追補 #9: frozen-setup-driver.mjs was held by the T-3／T-5 pin (b0df31f0);
+  // 9 回目の S4（⑥）: it is held by the k67-setup-quiesce pin (39b89bc3, DR-CP4-L-27).
+  assert.equal(BLOCKED_TABLE_SOURCE.role, "k67-setup-quiesce");
   assert.equal(
     BLOCKED_TABLE_SOURCE.commit,
-    "b0df31f076ea1e11fd187c5c6fdf179d0df337b5",
+    "39b89bc3ecfae8419260cc7690de9268553f2711",
   );
   const pinOf = (role) =>
     prep.setupReadings.source.pins.find((row) => row.role === role);
@@ -3963,6 +4622,11 @@ test("S2 追補 #4／#6 (A): the blocked table and the harness constants are rea
     // S2 追補 #9（DR-CP4-T-1）: 測定の process の待ち（export しない module の定数）。
     RUN_FRESHNESS_SETTLE_LIMIT_MS: 15000,
     RUN_FRESHNESS_SETTLE_INTERVAL_MS: 100,
+    // 9 回目の S4（⑥、DR-CP4-L-27）: the three constants are read from the
+    // k67-setup-quiesce pin's bytes (they were absent from the T-5 pin's).
+    MAINTENANCE_QUIESCE_REOPENS: 2,
+    MAINTENANCE_QUIESCE_WAIT_MS: 60000,
+    RETRY_DISPATCH_GRACE_MS: 5000,
   });
   assert.deepEqual(
     ctx.harnessConstantSources.map((row) => row.path),
@@ -3978,20 +4642,28 @@ test("S2 追補 #4／#6 (A): the blocked table and the harness constants are rea
       row.commit.slice(0, 8),
     ]),
     [
-      // S2 追補 #9: T-5（b0df31f0）の pin。
-      ["frozen-setup-driver.mjs", "b0df31f0"],
+      // S2 追補 #9: T-5（b0df31f0）の pin。9 回目の S4（⑥）: 39b89bc3 の
+      // k67-setup-quiesce の pin に移った。
+      ["frozen-setup-driver.mjs", "39b89bc3"],
+      // ⑤ の前（DR-CP4-L-27）: workspace-db.mjs is in HARNESS_CONSTANTS for
+      // RETRY_DISPATCH_GRACE_MS (the same pin as frozen-setup-driver.mjs since ⑥).
+      ["workspace-db.mjs", "39b89bc3"],
       // S2 追補 #12（DR-CP4-P-8）: the s4-5-g01-reseal-current pin (f31d99e0);
       // the four values are 950751d0's (checked below).
       ["g01-negatives.mjs", "f31d99e0"],
-      // S2 追補 #8: #759 の pin（値は SOURCE_PINS から読む）。
+      // S2 追補 #8: #759 の pin。S2 追補 #15: 26993142 の k65-n2-n3-enforcement の pin
+      // に移った（値は SOURCE_PINS から読む）。
       [
         "frozen-diagnostics.mjs",
-        SOURCE_PINS.find(
-          (pin) => pin.role === "sp-p4-ir-pair-limit",
-        ).commit.slice(0, 8),
+        SOURCE_PINS.find((pin) => pin.role === "k67-pr3-harness").commit.slice(
+          0,
+          8,
+        ),
       ],
-      // S2 追補 #9: T-4（354b1ba6）の pin。
-      ["frozen-k64-run.mjs", "354b1ba6"],
+      // S2 追補 #9: T-4（354b1ba6）の pin。S2 追補 #15: bf0b4f75 の k65-harness-d40 の pin に移った。
+      // 7 回目の S4: 00f9c999 の k66-harness-import の pin に移った。
+      // 9 回目の S4（⑥）: 533018d9 の k67-item-c-no-plaintext の pin に移った。
+      ["frozen-k64-run.mjs", "533018d9"],
     ],
   );
   for (const source of ctx.harnessConstantSources)
@@ -4003,7 +4675,7 @@ test("S2 追補 #4／#6 (A): the blocked table and the harness constants are rea
     );
   assert.equal(
     harnessPinOf(`${H4}frozen-diagnostics.mjs`).role,
-    "sp-p4-ir-pair-limit",
+    "k67-pr3-harness",
   );
   // S2 追補 #12: the g01-negatives.mjs constants read at the new pin are the
   // values of 950751d0 and of DR-CP4-S4-8's base (909b71b3); the change did
@@ -4061,7 +4733,7 @@ test("S2 追補 #4／#6 (A): the blocked table and the harness constants are rea
   };
   assert.ok(
     observationPrepErrors(prep, misread).some((e) =>
-      /sp-p4-ir-pair-limit: .*frozen-diagnostics\.mjs must be the bytes the harness constants were read from/u.test(
+      /k67-pr3-harness: .*frozen-diagnostics\.mjs must be the bytes the harness constants were read from/u.test(
         e,
       ),
     ),
@@ -4581,6 +5253,13 @@ const unpinned = (closure, pins) => {
   return closure.filter((file) => !held.has(file));
 };
 
+/**
+ * DR-PUBG-16-2: G-01 の end-to-end の診断 runner（pubg16-e2e-run.mjs）は正式の入口に
+ * 入っていたが pin が無かった。S4b の前の pin の取り直し（S2 追補 #15、DR-CP4-S4-9）で
+ * k65-g01-e2e-admission の pin に付けたので、閉包で pin の無い file は無い（PENDING_S4_PINS と
+ * それに依る assert は外した）。
+ */
+
 /** S2 追補 #5 で足した 36 file（28 は静的な import、8 は renderer と observer の entry）。 */
 const ADDENDUM5_FILES = Object.freeze({
   "s1j2-complete-setup": [
@@ -4590,30 +5269,37 @@ const ADDENDUM5_FILES = Object.freeze({
   ],
   "trace-runner": ["build-receipt-check.mjs", "renderer/trace-cycle.ts"],
   // S2 追補 #10: cp4-trace-probe.tsx と followup.mjs は V-2〜V-4 の pin に移った。
+  // S2 追補 #15: followup.mjs、receipt.mjs、constants.mjs、procedure-file.mjs は K6/5 の pin に移った。
+  // 7 回目の S4（DR-CP4-S4-10 (4)）: followup.mjs、receipt.mjs、constants.mjs、availability.mjs、join.mjs、
+  // run-sample.mjs、outcome.mjs は K6/6 の pin に移った（procedure-file.mjs は K6/5 の pin に残る）。
   "v2-trace-probe-paths": ["renderer/cp4-trace-probe.tsx"],
-  "v4-followup-cancelled-match": ["followup.mjs"],
-  // S2 追補 #11: constants.mjs は G-04 v2 の pin に移った。
-  "t14-k64-freeze": ["receipt.mjs"],
-  "g4-b1-freeze-v2-constants": ["constants.mjs"],
-  "pr1-native-eval-feature": ["native-architecture.mjs"],
+  // 9 回目の S4（DR-CP4-S4-11 (4)、⑥）: followup.mjs、receipt.mjs、constants.mjs、availability.mjs、join.mjs、
+  // run-sample.mjs、native-sample.mjs、dprime-check.mjs、native-architecture.mjs は K6/7 の pin に移った
+  // （outcome.mjs は k66-harness-import の pin に残る）。
+  "k67-pr3-harness": [
+    "followup.mjs",
+    "constants.mjs",
+    "join.mjs",
+    "run-sample.mjs",
+    "native-sample.mjs",
+    "dprime-check.mjs",
+  ],
+  "k67-item-c-receipt-fields": ["receipt.mjs"],
+  "k67-pr3-review-fix": ["availability.mjs"],
+  "k67-pr3-native-architecture": ["native-architecture.mjs"],
+  "k66-harness-import": ["outcome.mjs"],
+  "k65-harness-d40": ["procedure-file.mjs"],
   "p1-harness-core": [
     "admission-facts.mjs",
-    "availability.mjs",
     "egress.mjs",
-    "join.mjs",
-    "native-sample.mjs",
-    "procedure-file.mjs",
     "q4.mjs",
-    "run-sample.mjs",
     "stats.mjs",
   ],
   "p2p3-harness-admission": [
     "dev-fixture.mjs",
-    "dprime-check.mjs",
     "eval-native-build.mjs",
     "keep-test.mjs",
     "observer-core.mjs",
-    "outcome.mjs",
     "renderer-build.mjs",
     "renderer/cp4-harness.html",
     "renderer/cp4-hook-probe.tsx",
@@ -4633,7 +5319,19 @@ const ADDENDUM5_FILES = Object.freeze({
 test("S2 追補 #5 (P2-2): the formal entries' harness closure is held by the bytes pins, and an unpinned closure file fails", async (t) => {
   const closure = harnessClosure(repoRoot, FORMAL_HARNESS_ENTRIES);
   // 静的な import の閉包は 49 file、path の参照をたどると renderer と observer の entry の 12 file が増える。
-  assert.equal(closure.length, 61);
+  // DR-PUBG-16-2: G-01 の診断 runner（pubg16-e2e-run.mjs。pin は S2 追補 #15 で付けた）が 1 file 増やす。
+  // 9 回目の S4（⑥）: 項目 C で新設した evidence-fields.mjs（receipt.mjs が import する）が 1 file 増やす。
+  assert.equal(closure.length, 63);
+  assert.ok(closure.includes(`${H4}evidence-fields.mjs`));
+  assert.equal(
+    harnessPinOf(`${H4}evidence-fields.mjs`)?.role,
+    "k67-item-c-page-only",
+  );
+  assert.ok(closure.includes(`${H4}pubg16-e2e-run.mjs`));
+  assert.equal(
+    harnessPinOf(`${H4}pubg16-e2e-run.mjs`)?.role,
+    "k67-pr3-harness",
+  );
   assert.ok(
     closure.every((file) => !/\.test\.mjs$|test-support\.mjs$/u.test(file)),
   );
@@ -4651,6 +5349,23 @@ test("S2 追補 #5 (P2-2): the formal entries' harness closure is held by the by
       );
       assert.deepEqual(unpinned(closure, pins), [H4 + name], name);
     }
+  // S2 追補 #15: the G-01 diagnostic runner's pin is required too (it had none).
+  assert.deepEqual(
+    unpinned(
+      closure,
+      SOURCE_PINS.map((pin) =>
+        pin.role === "k67-pr3-harness"
+          ? {
+              ...pin,
+              paths: pin.paths.filter(
+                (file) => file !== `${H4}pubg16-e2e-run.mjs`,
+              ),
+            }
+          : pin,
+      ),
+    ),
+    [`${H4}pubg16-e2e-run.mjs`],
+  );
   // 変異: 閉包に新しい file が入る（harness が新しい file を import する）。
   assert.deepEqual(unpinned([...closure, `${H4}new-helper.mjs`], SOURCE_PINS), [
     `${H4}new-helper.mjs`,
@@ -4914,8 +5629,11 @@ test("S2 追補 #6: the SP-P4 receipt reading and C1 are the pinned harness's (s
   // 作業 tree の harness は pin の bytes と同じ（import した関数が pin の挙動）。
   // S2 追補 #8: frozen-diagnostics.mjs と diagnostic-runner.mjs は #759 の pin にある。
   for (const [name, role] of [
-    ["frozen-diagnostics.mjs", "sp-p4-ir-pair-limit"],
-    ["diagnostic-runner.mjs", "sp-p4-ir-pair-limit"],
+    // S2 追補 #15: the K6/5 pins hold them now.
+    // 7 回目の S4: the K6/6 pins hold them now.
+    // 9 回目の S4（⑥）: the k67-pr3-harness pin holds them now.
+    ["frozen-diagnostics.mjs", "k67-pr3-harness"],
+    ["diagnostic-runner.mjs", "k67-pr3-harness"],
   ]) {
     const pin = harnessPinOf(H4 + name);
     assert.equal(pin.role, role);
@@ -5184,7 +5902,9 @@ const ADDENDUM7_OUTSIDE = Object.freeze({
   // S2 追補 #11: nir1-graph/contract.mjs は G-04 v2 の pin に移った（cq-lim-graph-limits
   // は ancestor の pin になった）。
   "g4-b1-post-observation-freeze": ["scripts/quality/nir1-graph/contract.mjs"],
-  "dp-h-unknown-scope": [
+  // 9 回目の S4（⑥）: 項目 B の a4e26ea7 が変えた architecture.mjs は k67-dbc4-checker の pin に移った
+  // （dp-h-unknown-scope は role と commit を残し、ancestor の pin になった）。
+  "k67-dbc4-checker": [
     "scripts/quality/nir1-packing/final-request/architecture.mjs",
   ],
 });
@@ -5365,10 +6085,16 @@ test("S2 追補 #7: each added eval script and each #758 file is pinned at the m
   const targets = {
     ...ADDENDUM7_OUTSIDE,
     "s4-rehearsal-admission": rehearsal.paths,
-    "g4-b2a-declaration-v2-path": [`${H4}trace-frozen.mjs`],
-    // S2 追補 #12（DR-CP4-P-8）: frozen-k64-admission.mjs moved on to the
-    // fifth re-freeze's pin, with the three g01 files.
-    "s4-5-addendum-v3-paths": [`${H4}frozen-k64-admission.mjs`],
+    // S2 追補 #15: admission.mjs, trace-frozen.mjs and frozen-k64-admission.mjs
+    // moved on to the K6/5 pins (the pins of S2 追補 #11 and #12 keep their
+    // roles and commits as ancestors).
+    // 7 回目の S4（DR-CP4-S4-10 (4)）: and on to the K6/6 pins.
+    // 9 回目の S4（⑥）: and on to the k67-pr3-harness pin.
+    "k67-pr3-harness": [
+      `${H4}admission.mjs`,
+      `${H4}trace-frozen.mjs`,
+      `${H4}frozen-k64-admission.mjs`,
+    ],
     "s4-5-g01-reseal-current": [
       `${H4}g01-negative-preview.mjs`,
       `${H4}g01-negative-run.mjs`,
@@ -5421,21 +6147,21 @@ test("S2 追補 #7: each added eval script and each #758 file is pinned at the m
     [
       "admission.mjs",
       "950751d040b29b6d78a067a003dc19b196cfb692",
-      "s4-rehearsal-admission",
+      "k67-pr3-harness",
     ],
     // S2 追補 #11: G-04 v2 の pin に移った 3 file を元の pin の bytes と比べると落ちる。
     // S2 追補 #12: frozen-k64-admission.mjs はさらに s4-5-addendum-v3-paths に移った。
     [
       "frozen-k64-admission.mjs",
       "82d427465b16a12809c6f93adad74ac97859c85a",
-      "s4-5-addendum-v3-paths",
+      "k67-pr3-harness",
     ],
     // S2 追補 #12（DR-CP4-P-8）: 移した 4 file を元の pin（c5b46714、950751d0、
     // 43e3f40b）の bytes と比べると落ちる。
     [
       "frozen-k64-admission.mjs",
       "c5b46714054c040cbe5c270ad657f6252b82eaeb",
-      "s4-5-addendum-v3-paths",
+      "k67-pr3-harness",
     ],
     [
       "g01-negatives.mjs",
@@ -5455,22 +6181,22 @@ test("S2 追補 #7: each added eval script and each #758 file is pinned at the m
     [
       "trace-frozen.mjs",
       "82d427465b16a12809c6f93adad74ac97859c85a",
-      "g4-b2a-declaration-v2-path",
+      "k67-pr3-harness",
     ],
     [
       "constants.mjs",
       "9e1a564efe5d7ac9d72d3c4008a6d9677b2b6d6f",
-      "g4-b1-freeze-v2-constants",
+      "k67-pr3-harness",
     ],
     [
       "diagnostic-runner.mjs",
       "82d427465b16a12809c6f93adad74ac97859c85a",
-      "sp-p4-ir-pair-limit",
+      "k67-pr3-harness",
     ],
     [
       "frozen-diagnostics.mjs",
       "43e3f40b5d653c62d5aca4ca795917b67310992c",
-      "sp-p4-ir-pair-limit",
+      "k67-pr3-harness",
     ],
   ]) {
     const copy = clone(pins);
@@ -5491,7 +6217,9 @@ test("S2 追補 #7 (DR-CP4-S4-1): s4StagesRule states S4's procedure (merge comm
   assert.deepEqual(observationPrepErrors(prep, ctx), []);
   // S2 追補 #9（DR-CP4-S4-5）: (e) the re-freeze. S2 追補 #10（DR-CP4-S4-6）:
   // (f) the third re-freeze. S2 追補 #11（DR-CP4-S4-7）: (g) the fourth.
-  // S2 追補 #12（DR-CP4-S4-8）: (h) the fifth.
+  // S2 追補 #12（DR-CP4-S4-8）: (h) the fifth. S2 追補 #14（DR-CP4-S4-9）: (i)
+  // the sixth. S2 追補 #16（DR-CP4-S4-10）: (j) the seventh. S2 追補 #18
+  // （DR-CP4-S4-11）: (k) the ninth (the eighth did not re-freeze, DR-CP4-S6-6).
   assert.deepEqual(Object.keys(S4_PROCEDURE_WORDS), [
     "a",
     "b",
@@ -5501,6 +6229,9 @@ test("S2 追補 #7 (DR-CP4-S4-1): s4StagesRule states S4's procedure (merge comm
     "f",
     "g",
     "h",
+    "i",
+    "j",
+    "k",
   ]);
   let mutated = 0;
   for (const [item, words] of Object.entries(S4_PROCEDURE_WORDS))
@@ -5514,7 +6245,7 @@ test("S2 追補 #7 (DR-CP4-S4-1): s4StagesRule states S4's procedure (merge comm
       );
       mutated += 1;
     }
-  assert.equal(mutated, 41);
+  assert.equal(mutated, 84);
   detects(
     prep,
     (copy) => observationPrepErrors(copy, ctx),
@@ -5815,9 +6546,9 @@ test("S2 追補 #11（DR-CP4-P-7）: S2 binds G-04 v2 (freeze.v2, the three new 
 
 // S2 追補 #12（DR-CP4-P-8）: S2 names the setup addendum v3 at every leaf the
 // current version is bound or read through, keeps v2 only where it records
-// S2 追補 #11's binding, and discloses (h). S4b'''' (DR-CP4-S4-8) filled the
-// placeholders: boundFiles[0] holds v3's commit and sha256, not v2's.
-test("S2 追補 #12（DR-CP4-P-8）: S2 binds the setup addendum v3, the two pins of the fifth re-freeze and (h); S4b'''' filled boundFiles[0] with v3's bytes", async () => {
+// S2 追補 #11's binding, discloses (h), and stays a draft (S4b'''' fills the
+// placeholders).
+test("S2 追補 #12（DR-CP4-P-8）: S2 binds the setup addendum v3, the two pins of the fifth re-freeze and (h), and is still a draft", async () => {
   const ctx = await context();
   const prep = await json(OBSERVATION_PREP_FILES.prep);
   const check = (copy) => observationPrepErrors(copy, ctx);
@@ -5836,6 +6567,11 @@ test("S2 追補 #12（DR-CP4-P-8）: S2 binds the setup addendum v3, the two pin
   assert.ok(prep.runnerHandoff[20].includes(V3));
   assert.ok(
     !prep.runnerHandoff[20].includes("v1 と同じ afterMutationReadings"),
+  );
+  // The S4b filled boundFiles[0] with v3's file (not v2's path).
+  assert.equal(
+    prep.boundFiles[0].path,
+    "evals/nir1-g01/setup-addendum.v3.json",
   );
   for (const row of prep.placeholders)
     assert.ok(!/setup-addendum\.v2\.json/u.test(row.fill), row.token);
@@ -5869,14 +6605,17 @@ test("S2 追補 #12（DR-CP4-P-8）: S2 binds the setup addendum v3, the two pin
       ],
     ],
   );
+  // S2 追補 #15: frozen-k64-admission.mjs moved on to the k65-harness-d40 pin;
+  // s4-5-addendum-v3-paths keeps its role and commit as an ancestor pin.
+  assert.deepEqual(pinOf("s4-5-addendum-v3-paths").files, []);
+  assert.equal(pinOf("s4-5-addendum-v3-paths").check, "ancestor");
+  // 7 回目の S4（DR-CP4-S4-10 (4)）: and on to the k66-harness-import pin;
+  // 9 回目の S4（⑥）: and from there to the k67-pr3-harness pin.
   assert.deepEqual(
-    pinOf("s4-5-addendum-v3-paths").files.map((row) => [row.path, row.sha256]),
-    [
-      [
-        `${H4}frozen-k64-admission.mjs`,
-        "0723afc86b3cfab800abffea03296aca5387e2a414e469472fc9fb4ce34ffd28",
-      ],
-    ],
+    pinOf("k67-pr3-harness")
+      .files.filter((row) => row.path === `${H4}frozen-k64-admission.mjs`)
+      .map((row) => row.path),
+    [`${H4}frozen-k64-admission.mjs`],
   );
   for (const role of ["sp-p4-ir-timeout", "g4-b2b1-addendum-v2-paths"]) {
     assert.equal(pinOf(role).check, "ancestor", role);
@@ -5893,12 +6632,12 @@ test("S2 追補 #12（DR-CP4-P-8）: S2 binds the setup addendum v3, the two pin
     assert.ok(prep.setupReadings.source.pinRule.includes(word), word);
   assert.ok(prep.setupReadings.source.decisions.includes("DR-CP4-P-8"));
   assert.ok(prep.setupReadings.status.includes("追補 #12"));
-  // S4b'''' が placeholder を埋めた（v3 の bytes。v2 の fd6b0c3c… ではない）。
+  // 9 回目の S4b が placeholder を埋めた（v3 の bytes。v2 の fd6b0c3c… ではない）。
   assert.equal(prep.status, "frozen-before-observation");
   assert.deepEqual(prep.placeholders, []);
   assert.equal(
     prep.boundFiles[0].commit,
-    "ac7e1059a8c9c6bd295f9771087e70c3922d3e0e",
+    "bfc5a6099b7c21dc42f8a8506bb140add037a685",
   );
   assert.equal(
     prep.boundFiles[0].sha256,
@@ -5957,8 +6696,136 @@ test("S2 追補 #9（DR-CP4-T-1、T-3、T-5）: freshnessSettle copies the pinne
     (p) => p.setupReadings.freshnessSettle.settledWhen.pop(),
     (p) => (p.setupReadings.freshnessSettle.readOnly = false),
     (p) => (p.setupReadings.freshnessSettle.setup.harnessConstants = []),
+    // DR-CP4-L-27 (S2 追補 #21): a retry's gap is not stillness, the cold DB
+    // keeps no running run or planned retry, and the closed workspace is
+    // quiesced by reopening (none of them a disclosure any more).
+    (p) =>
+      p.setupReadings.freshnessSettle.setup.maintenanceStillWhen.splice(
+        p.setupReadings.freshnessSettle.setup.maintenanceStillWhen.indexOf(
+          "no-planned-retry",
+        ),
+        1,
+      ),
+    (p) => (p.setupReadings.freshnessSettle.setup.plannedRetryGraceMs = 1000),
+    // S2 追補 #22: the grace is named (RETRY_DISPATCH_GRACE_MS) and the quiesce
+    // session's point is among the stillness points.
+    (p) =>
+      (p.setupReadings.freshnessSettle.setup.plannedRetryGraceConstant =
+        "RETRY_GRACE_MS"),
+    (p) =>
+      delete p.setupReadings.freshnessSettle.setup.plannedRetryGraceConstant,
+    (p) => p.setupReadings.freshnessSettle.setup.maintenanceStillAt.pop(),
+    (p) =>
+      (p.setupReadings.freshnessSettle.setup.coldDbRunningRuns = "disclosed"),
+    (p) =>
+      (p.setupReadings.freshnessSettle.setup.coldDbRetryPending = "disclosed"),
+    (p) =>
+      (p.setupReadings.freshnessSettle.setup.closedWorkspaceNotQuiet =
+        "disclosed"),
   ])
     detects(prep, check, mutate, word);
+  assert.deepEqual(settle.setup.maintenanceStillWhen, [
+    "no-running-run",
+    "no-planned-retry",
+    "same-run-count-and-newest-created-at-on-two-consecutive-reads",
+  ]);
+  assert.equal(
+    settle.setup.coldDbRunningRuns,
+    "[precheck] S1i maintenance-quiesce",
+  );
+  assert.deepEqual(settle.setup.maintenanceStillAt, [
+    "before:measurement-point",
+    "session-end",
+    "quiesce",
+  ]);
+  // S2 追補 #22: the values S2 writes are the harness's constants (the
+  // validator reads them from the pinned bytes; 9 回目の S4 の ⑥ で
+  // k67-setup-quiesce の pin が持つようになり、⑥ の前の「pin が持たない間は
+  // validator の literal だけで固定する」緩めは消えた).
+  assert.equal(
+    settle.setup.plannedRetryGraceConstant,
+    "RETRY_DISPATCH_GRACE_MS",
+  );
+  assert.equal(settle.setup.plannedRetryGraceMs, RETRY_DISPATCH_GRACE_MS);
+  assert.equal(
+    prep.setupReadings.reopen.quiesce.reopens,
+    MAINTENANCE_QUIESCE_REOPENS,
+  );
+  assert.equal(
+    prep.setupReadings.reopen.quiesce.waitMs,
+    MAINTENANCE_QUIESCE_WAIT_MS,
+  );
+  // ⑥ の後: the three constants are really read from the pinned bytes (the
+  // k67-setup-quiesce pin's frozen-setup-driver.mjs and workspace-db.mjs), not
+  // supplied by a synthetic context, and are the values S2 states.
+  assert.equal(ctx.harnessConstants.MAINTENANCE_QUIESCE_REOPENS, 2);
+  assert.equal(ctx.harnessConstants.MAINTENANCE_QUIESCE_WAIT_MS, 60000);
+  assert.equal(ctx.harnessConstants.RETRY_DISPATCH_GRACE_MS, 5000);
+  assert.equal(prep.setupReadings.reopen.quiesce.reopens, 2);
+  assert.equal(prep.setupReadings.reopen.quiesce.waitMs, 60000);
+  assert.equal(settle.setup.plannedRetryGraceMs, 5000);
+  // A pinned constant that is absent never agrees any more (the ⑥ の前の
+  // "absent is not yet held" の緩めを消した): only an integer equal to S2's does.
+  assert.equal(pinnedAgrees(undefined, 5000), false);
+  assert.equal(pinnedAgrees(null, 5000), false);
+  assert.equal(pinnedAgrees("5000", 5000), false);
+  assert.equal(pinnedAgrees(5000, 5000), true);
+  assert.equal(pinnedAgrees(4000, 5000), false);
+  const carry = (patch) => ({
+    ...ctx,
+    harnessConstants: { ...ctx.harnessConstants, ...patch },
+  });
+  assert.deepEqual(
+    observationPrepErrors(prep, carry({})).filter((e) =>
+      /reopen|freshnessSettle/u.test(e),
+    ),
+    [],
+  );
+  for (const patch of [
+    { MAINTENANCE_QUIESCE_REOPENS: 3 },
+    { MAINTENANCE_QUIESCE_WAIT_MS: 30000 },
+    { MAINTENANCE_QUIESCE_REOPENS: undefined },
+    { MAINTENANCE_QUIESCE_WAIT_MS: undefined },
+  ])
+    assert.ok(
+      observationPrepErrors(prep, carry(patch)).some((e) =>
+        /setupReadings\.reopen must be/u.test(e),
+      ),
+      JSON.stringify(patch),
+    );
+  for (const patch of [
+    { RETRY_DISPATCH_GRACE_MS: 4000 },
+    { RETRY_DISPATCH_GRACE_MS: undefined },
+  ])
+    assert.ok(
+      observationPrepErrors(prep, carry(patch)).some((e) =>
+        /setupReadings\.freshnessSettle must wait/u.test(e),
+      ),
+      JSON.stringify(patch),
+    );
+  // The pinned bytes are the source: an older pin's bytes (b0df31f0's, which
+  // lack the three constants) cannot be read (readHarnessConstants is null).
+  for (const [file, name] of [
+    [`${H4}frozen-setup-driver.mjs`, "MAINTENANCE_QUIESCE_REOPENS"],
+    [`${H4}frozen-setup-driver.mjs`, "MAINTENANCE_QUIESCE_WAIT_MS"],
+    [`${H4}workspace-db.mjs`, "RETRY_DISPATCH_GRACE_MS"],
+  ]) {
+    const oldBytes = execFileSync(
+      "git",
+      ["show", `b0df31f076ea1e11fd187c5c6fdf179d0df337b5:${file}`],
+      { cwd: repoRoot, encoding: "utf8" },
+    );
+    assert.equal(parseHarnessConstant(oldBytes, name), undefined, name);
+    assert.ok(
+      Number.isInteger(
+        parseHarnessConstant(
+          readFileSync(path.join(repoRoot, file), "utf8"),
+          name,
+        ),
+      ),
+      name,
+    );
+  }
   // 定数は pin の bytes から読む（読めなければ照合できず落ちる）。
   const unread = { ...ctx, harnessConstants: { ...ctx.harnessConstants } };
   delete unread.harnessConstants.RUN_FRESHNESS_SETTLE_LIMIT_MS;
@@ -5983,6 +6850,8 @@ test("S2 追補 #9（DR-CP4-T-1、T-3、T-5）: freshnessSettle copies the pinne
     "measurementPoint.freshnessFeed",
     "readBack.freshnessFeed",
     "readBack.maintenance",
+    // DR-CP4-L-27 (S2 追補 #21).
+    "quiesce",
   ])
     detects(
       prep,
@@ -5990,6 +6859,27 @@ test("S2 追補 #9（DR-CP4-T-1、T-3、T-5）: freshnessSettle copies the pinne
       (p) => delete p.setupReadings.receiptFields[key],
       /setupReadings\.receiptFields/u,
     );
+  // The maintenance receipts stop (not disclose) and carry retryPending.
+  detects(
+    prep,
+    check,
+    (p) =>
+      (p.setupReadings.receiptFields["readBack.maintenance"].acceptance =
+        "開示（running の run が残っても止めない）"),
+    /setupReadings\.receiptFields/u,
+  );
+  detects(
+    prep,
+    check,
+    (p) => p.setupReadings.receiptFields["readBack.maintenance"].fields.pop(),
+    /setupReadings\.receiptFields/u,
+  );
+  detects(
+    prep,
+    check,
+    (p) => p.setupReadings.receiptFields.quiesce.fields.pop(),
+    /setupReadings\.receiptFields/u,
+  );
   // graph-index-unusable の C の作り直しは Freshness の処理の後（T-3）。
   detects(
     prep,
@@ -6156,5 +7046,2965 @@ test("S2 追補 #9（DR-CP4-T-4 (a)）: V-10 READY applies to the steady state o
         e,
       ),
     ),
+  );
+});
+
+test("S2 追補 #14（DR-CP4-P-9）: S2 binds K6/5 (contracts.k65 and its confirmation record, the reasons of the v2 values), TP-1 reads C7, G01-E2E counts for no judgement and k65Readings disclose (a)〜(g), and S2 is still a draft", async () => {
+  const ctx = await context();
+  const prep = await json(OBSERVATION_PREP_FILES.prep);
+  const check = (copy) => observationPrepErrors(copy, ctx);
+  assert.deepEqual(check(prep), []);
+  // 9 回目の S4b が S2 を frozen にした（失効 2a28e1a2 の後）。
+  assert.equal(prep.status, "frozen-before-observation");
+  assert.deepEqual(prep.placeholders, []);
+  assert.notEqual(prep.review, null);
+  const v2File = await json(
+    "scripts/quality/nir1-graph-eval/procedure/k64-procedure.v2.json",
+  );
+  assert.deepEqual(prep.k64Procedure.formal, {
+    version: "v2",
+    path: "scripts/quality/nir1-graph-eval/procedure/k64-procedure.v2.json",
+    commit: "dc1b12998bd508d54839ea6b7982e25a6a2aa008",
+    sha256: sha256(
+      readFileSync(
+        path.join(
+          repoRoot,
+          "scripts/quality/nir1-graph-eval/procedure/k64-procedure.v2.json",
+        ),
+      ),
+    ),
+    review: v2File.review,
+  });
+  // The confirmation record: K6/5's own file at the freeze commit.
+  const confirmation = prep.contracts.k65.confirmation;
+  assert.equal(confirmation.contract, "K6/5");
+  assert.ok(
+    confirmation.record.includes(
+      "0c95059f36115781dbe4475d886c13ef5b57fd26fc61ae3b76bb42b5e1143a29",
+    ),
+  );
+  for (const mutate of [
+    (p) => delete p.contracts.k65.confirmation,
+    (p) => (p.contracts.k65.confirmation.contract = "K6/4"),
+    (p) =>
+      (p.contracts.k65.confirmation.record =
+        p.contracts.k65.confirmation.record.replace("07fc80ec", "00000000")),
+    (p) =>
+      (p.contracts.k65.confirmation.record =
+        p.contracts.k65.confirmation.record.replace(
+          /SHA-256 [0-9a-f]{64}/u,
+          "SHA-256 x",
+        )),
+    (p) => (p.contracts.k65.confirmation.intoReview = ""),
+  ])
+    detects(prep, check, mutate, /contracts\.k65\.confirmation must name/u);
+  // D, B and the p95 limit are never derived from one another.
+  for (const [key, word] of [
+    ["dMs", "式から導かない"],
+    ["dMs", "DR-IRW-1・2"],
+    ["dMs", "K6/5"],
+    ["bMs", "D から逆算しない"],
+    ["hybridP95LimitMs", "D から導かず"],
+  ])
+    detects(
+      prep,
+      check,
+      (p) =>
+        (p.k64Procedure.valueReasons[key] = p.k64Procedure.valueReasons[
+          key
+        ].replaceAll(word, "")),
+      new RegExp(`k64Procedure\\.valueReasons\\.${key} must state`, "u"),
+    );
+  // The promotion rule names K6/5 as the exception to "only narrowing".
+  assert.ok(prep.k64Procedure.promotion[2].includes("K6/5 はこの規則の例外"));
+  // TP-1 reads C7: the condition, the count match, E > 0 needs the read clock,
+  // the contamination checks and the disclosure.
+  const tp1 = prep.traceRunnerReadings.items[0];
+  for (const word of [
+    "DR-CP4-C7",
+    "index-unavailable",
+    "graph-unavailable:cancelled",
+    "fail closed",
+    "ちょうど 1 つの begin",
+    "読取の時計の範囲を必須",
+    "i-chronicle-stop",
+    "N1・N29・N32",
+    "chronicleStopChild",
+    "excludedChronicleStop",
+  ])
+    assert.ok(tp1.reading.includes(word) || tp1.decision.includes(word), word);
+  assert.ok(tp1.decision.includes("DR-CP4-V-2 (1)"));
+  assert.ok(tp1.receipt.includes("native.alignment.excludedChronicleStop"));
+  // G01-E2E: a diagnostic that counts for no judgement, on the frozen fixture.
+  const ids = prep.diagnosticRuns.map((row) => row.id);
+  assert.equal(ids.at(-1), "G01-E2E");
+  const g01 = prep.diagnosticRuns.at(-1);
+  assert.equal(g01.countsInCaseJudgement, false);
+  assert.equal(g01.session, "separate-diagnostic");
+  assert.equal(g01.fixture.sha256, prep.references.g01Fixture.sha256);
+  for (const mutate of [
+    (p) => (p.diagnosticRuns.at(-1).countsInCaseJudgement = true),
+    (p) => (p.diagnosticRuns.at(-1).session = "gold"),
+    (p) => (p.diagnosticRuns.at(-1).purpose = "dprime-check"),
+    (p) => (p.diagnosticRuns.at(-1).outsideGoldParity = false),
+    (p) => (p.diagnosticRuns.at(-1).fixture.sha256 = flip(g01.fixture.sha256)),
+    (p) =>
+      (p.diagnosticRuns.at(-1).fixture.path =
+        "evals/nir1-g01/fixture.dev.json"),
+    (p) => (p.diagnosticRuns.at(-1).passCriterion = "latency 100 ms 以下"),
+    (p) => p.diagnosticRuns.at(-1).notCountedAs.pop(),
+    (p) => (p.diagnosticRuns.at(-1).source = "admission.mjs"),
+  ])
+    detects(prep, check, mutate, /diagnosticRuns G01-E2E must be/u);
+  detects(
+    prep,
+    check,
+    (p) => p.diagnosticRuns.pop(),
+    /diagnosticRuns must be/u,
+  );
+  // k65Readings: the rule and the limits (a)〜(g).
+  detects(prep, check, (p) => delete p.k65Readings, /k65Readings is required/u);
+  detects(
+    prep,
+    check,
+    (p) => (p.k65Readings.status = " "),
+    /k65Readings\.rule must bind/u,
+  );
+  for (const word of [
+    "k64-procedure.v2.json",
+    "K65_FREEZE",
+    "k65-harness-d40",
+    "k65-g01-e2e-admission",
+  ]) {
+    assert.ok(prep.k65Readings.rule.includes(word), word);
+    detects(
+      prep,
+      check,
+      (p) => (p.k65Readings.rule = p.k65Readings.rule.replaceAll(word, "")),
+      /k65Readings\.rule must bind/u,
+    );
+  }
+  let words = 0;
+  for (const word of [
+    "R-1〜R-5",
+    "観測の後の改訂",
+    "07fc80ec",
+    "DR-CP4-LAPSE-2",
+    "問 3",
+    "DR-CP4-LAPSE-3",
+    "DR-CP4-C7",
+    "i-chronicle-stop",
+    "g01-e2e-diagnostic",
+    "countsInCaseJudgement",
+    "c9b1397c",
+    "92763b25",
+    "30/30",
+    "1/603",
+    "判定・集計・閾値の選択に使わない",
+    "排除できない",
+    "#826",
+    "a1492815",
+    "179139b4",
+    "8edd6496",
+    // S2 追補 #15 (S3's B1, M1, minor).
+    "0600ec04",
+    "6b47c177",
+    "ac2e93d6",
+    "K6/5 の変える点 7",
+    "nir1GraphSeed.ts",
+    "#777",
+    "#782",
+    "#793",
+    "#797",
+    "#802",
+    "#811",
+    "#814",
+    "#817",
+    "#824",
+    "43 file",
+    "QV-1",
+    "LAPSE-4",
+    "55.30",
+    "quality-verdict",
+    "trace-record.mjs も pin から外れている",
+    "S4:k65-detection-record",
+  ]) {
+    assert.ok(prep.k65Readings.limits.includes(word), word);
+    detects(
+      prep,
+      check,
+      (p) => (p.k65Readings.limits = p.k65Readings.limits.replaceAll(word, "")),
+      /k65Readings\.limits must disclose/u,
+    );
+    words += 1;
+  }
+  assert.equal(words, 41);
+  // The limits (g) name the five files of ①'s closure that changed since
+  // 179139b4 (a statement about the repository at S2 追補 #14, recorded in
+  // DR-CP4-S4-9; S4b recomputes the closure before it fills the record).
+  for (const file of [
+    "admission.mjs",
+    "constants.mjs",
+    "followup.mjs",
+    "procedure-file.mjs",
+    "receipt.mjs",
+  ])
+    assert.ok(prep.k65Readings.limits.includes(file), file);
+  assert.ok(prep.s4StagesRule.includes("(i) 6 回目の凍結のやり直し"));
+});
+
+test("S2 追補 #15（S3 の B1、M1、M2、minor）: the C7／G-01／R5 confirmations are bound by file, commit and SHA-256, TP-1 names C7, G01-E2E's notCountedAs is complete, the K6/5 detection record is bound, and a frozen record carries the user's rows", async () => {
+  const ctx = await context();
+  const prep = await json(OBSERVATION_PREP_FILES.prep);
+  const check = (copy) => observationPrepErrors(copy, ctx);
+  assert.deepEqual(check(prep), []);
+  // B1: the K6/5 confirmation's own SHA-256 and the two later confirmations.
+  const confirmation = prep.contracts.k65.confirmation;
+  assert.ok(
+    confirmation.record.includes(
+      K65_CONFIRMATION_RECORDS.graphEvalProcedure.sha256,
+    ),
+  );
+  assert.deepEqual(
+    confirmation.additional.map(({ record, commit, sha256 }) => ({
+      record,
+      commit,
+      sha256,
+    })),
+    [...K65_CONFIRMATION_RECORDS.additional],
+  );
+  assert.deepEqual(
+    K65_CONFIRMATION_RECORDS.additional.map((row) => row.commit.slice(0, 8)),
+    ["0600ec04", "6b47c177"],
+  );
+  detects(
+    prep,
+    check,
+    (p) =>
+      (p.contracts.k65.confirmation.record =
+        p.contracts.k65.confirmation.record.replace(
+          K65_CONFIRMATION_RECORDS.graphEvalProcedure.sha256,
+          flip(K65_CONFIRMATION_RECORDS.graphEvalProcedure.sha256),
+        )),
+    /confirmation\.record must carry the K6\/5 confirmation record's SHA-256/u,
+  );
+  for (const [at, key] of [
+    [0, "sha256"],
+    [0, "commit"],
+    [1, "sha256"],
+    [1, "commit"],
+    [0, "record"],
+  ])
+    detects(
+      prep,
+      check,
+      (p) => {
+        const row = p.contracts.k65.confirmation.additional[at];
+        row[key] = flip(row[key]);
+      },
+      /confirmation\.additional must be the C7／G-01／R5 confirmation/u,
+    );
+  for (const mutate of [
+    (p) => p.contracts.k65.confirmation.additional.pop(),
+    (p) => delete p.contracts.k65.confirmation.additional,
+    (p) => delete p.contracts.k65.confirmation.additionalNote,
+    (p) => (p.contracts.k65.confirmation.additional[0].topic = " "),
+    (p) => delete p.contracts.k65.confirmation.additional[1].confirmedAt,
+  ])
+    detects(
+      prep,
+      check,
+      mutate,
+      /confirmation\.additional must be the C7／G-01／R5 confirmation/u,
+    );
+  // The limits no longer call questions 3 and 5 of the irw3 draft a
+  // confirmation: they are the draft's instructions, and the user's
+  // confirmation is 0600ec04.
+  const limits = prep.k65Readings.limits;
+  assert.ok(
+    limits.includes("起案の指示であって、ユーザーの確認の記録ではない"),
+  );
+  assert.ok(limits.includes("ユーザーの確認の記録ではなかった"));
+  assert.ok(!limits.includes("確認の台帳の形の記録ではない"));
+  assert.ok(!limits.includes("ユーザーの決定（2026-11-07、問 5）"));
+  assert.ok(prep.s4StagesRule.includes("0600ec04"));
+  // M1: the R5 order is read against /5's bytes, the closure is 43 files and
+  // the product changes after ① are listed.
+  assert.ok(limits.includes("K6/5 の変える点 7"));
+  assert.ok(limits.includes("43 file"));
+  assert.ok(!limits.includes("で 42 file のうち"));
+  // minor (e): five observations before the freeze, the p95 before R-4.
+  assert.ok(limits.includes("凍結の前に見た観測は 5 つ"));
+  assert.ok(limits.includes("R-4（Hybrid p95 の上限 94.2 ms）を選ぶ前に"));
+  // minor (f): trace-record.mjs is also off its pin at a1492815.
+  assert.ok(limits.includes("trace-record.mjs も pin から外れている"));
+  // minor: TP-1's reading names C7 with each of its words and its decision row.
+  const tp1 = prep.traceRunnerReadings.items[0];
+  assert.equal(tp1.id, "TP-1");
+  assert.ok(tp1.decision.includes("DR-CP4-C7"));
+  for (const word of TP1_C7_WORDS) {
+    assert.ok(tp1.reading.includes(word), word);
+    detects(
+      prep,
+      check,
+      (p) =>
+        (p.traceRunnerReadings.items[0].reading =
+          p.traceRunnerReadings.items[0].reading.replaceAll(word, "")),
+      /TP-1's reading must state C7/u,
+    );
+  }
+  detects(
+    prep,
+    check,
+    (p) =>
+      (p.traceRunnerReadings.items[0].decision =
+        p.traceRunnerReadings.items[0].decision.replace("DR-CP4-C7", "")),
+    /traceRunnerReadings\.items must be/u,
+  );
+  // minor: G01-E2E's notCountedAs holds all seven names (the two the first
+  // check left out included).
+  assert.deepEqual(
+    [...G01_E2E_NOT_COUNTED_AS],
+    [
+      "g-case-gold",
+      "g-case-parity",
+      "g-case-diagnostic-negative",
+      "sp-p4-seed-pin-parity",
+      "trace",
+      "cp4-pass",
+      "cp4-hold",
+    ],
+  );
+  const e2e = prep.diagnosticRuns.find((row) => row.id === "G01-E2E");
+  assert.deepEqual(e2e.notCountedAs, [...G01_E2E_NOT_COUNTED_AS]);
+  for (const name of G01_E2E_NOT_COUNTED_AS)
+    detects(
+      prep,
+      check,
+      (p) => {
+        const row = p.diagnosticRuns.find((run) => run.id === "G01-E2E");
+        row.notCountedAs = row.notCountedAs.filter((entry) => entry !== name);
+      },
+      /diagnosticRuns G01-E2E must be/u,
+    );
+  // M2: the K6/4・K6/5 detection record is a placeholder in a draft, bound
+  // like the R5 record.
+  const draftS2 = await draftPrep();
+  assert.equal(draftS2.r5Gate.k65DetectionRecord, "S4:k65-detection-record");
+  assert.ok(
+    draftS2.placeholders.some((row) => row.token === "S4:k65-detection-record"),
+  );
+  // The committed (frozen) S2 holds the located record.
+  assert.ok(parseRecordReference(prep.r5Gate.k65DetectionRecord) !== null);
+  for (const mutate of [
+    (p) => (p.r5Gate.k65DetectionRecord = ""),
+    (p) => (p.r5Gate.k65DetectionRecord = "S4:other-record"),
+    (p) => delete p.r5Gate.k65DetectionRecord,
+    (p) => delete p.r5Gate.k65DetectionRecordRule,
+  ])
+    detects(
+      draftS2,
+      check,
+      mutate,
+      /r5Gate\.k65DetectionRecord must locate the K6\/4・K6\/5 detection-power record/u,
+    );
+  // Frozen: a record that does not parse is refused (the three records the
+  // formal gate holds), and the user's rows are required.
+  const { fixed, frozenCtx } = await frozenRecord(ctx);
+  const frozenCheck = (copy) => observationPrepErrors(copy, frozenCtx);
+  assert.deepEqual(frozenCheck(fixed), []);
+  for (const [label, put] of [
+    ["r5Gate.r5CheckRecord", (p, t) => (p.r5Gate.r5CheckRecord = t)],
+    [
+      "r5Gate.syntheticDetection.record",
+      (p, t) => (p.r5Gate.syntheticDetection.record = t),
+    ],
+    ["r5Gate.k65DetectionRecord", (p, t) => (p.r5Gate.k65DetectionRecord = t)],
+  ])
+    for (const text of [
+      "docs/plans/x.md",
+      "docs/plans/x.md（commit abc、file の SHA-256 def）",
+      `（commit ${"a".repeat(40)}、file の SHA-256 ${"c".repeat(64)}）`,
+    ])
+      detects(
+        fixed,
+        frozenCheck,
+        (p) => put(p, text),
+        new RegExp(`${label.replaceAll(".", "\\.")} must start with`, "u"),
+      );
+  detects(
+    fixed,
+    frozenCheck,
+    (p) => (p.r5Gate.k65DetectionRecord = "S4:k65-detection-record"),
+    /r5Gate\.k65DetectionRecord must locate/u,
+  );
+  detects(
+    fixed,
+    frozenCheck,
+    (p) =>
+      (p.review.userConfirmations = p.review.userConfirmations.filter(
+        (row) => row.contract !== "K6/5",
+      )),
+    /review\.userConfirmations must carry the K6\/5 row/u,
+  );
+  for (const mutate of [
+    (p) => delete p.review.userConfirmations,
+    (p) => (p.review.userConfirmations[0].sha256 = "a".repeat(64)),
+    (p) =>
+      (p.review.userConfirmations[0].draftRef =
+        "nir1-final-request-eval-proposal/4"),
+    (p) => (p.review.userConfirmations[0].source = "docs/plans/x.md"),
+    (p) => delete p.review.userConfirmations[0].confirmedAt,
+  ])
+    detects(
+      fixed,
+      frozenCheck,
+      mutate,
+      /review\.userConfirmations must carry the K6\/5 row/u,
+    );
+  for (const [at, prefix] of [
+    [1, "0600ec04"],
+    [2, "6b47c177"],
+  ])
+    detects(
+      fixed,
+      frozenCheck,
+      (p) => p.review.userConfirmations.splice(at, 1),
+      new RegExp(`must carry the confirmation ${prefix}`, "u"),
+    );
+  for (const prefix of ["0600ec04", "6b47c177"])
+    detects(
+      fixed,
+      frozenCheck,
+      (p) =>
+        (p.review.userConfirmationsScope =
+          p.review.userConfirmationsScope.replaceAll(prefix, "")),
+      new RegExp(`must carry the confirmation ${prefix}`, "u"),
+    );
+  for (const word of ["K6/5", "R-1〜R-5"])
+    detects(
+      fixed,
+      frozenCheck,
+      (p) =>
+        (p.review.userConfirmationsScope =
+          p.review.userConfirmationsScope.replaceAll(word, "")),
+      /userConfirmationsScope must state the K6\/5 confirmation's scope/u,
+    );
+  // The formal gate's rows: the K6/5 draft at the freeze commit (so the freeze
+  // commit must be an ancestor), the confirmation records and the three
+  // located records.
+  const rows = k65FormalRows(fixed);
+  assert.deepEqual(
+    rows.slice(0, 4).map((row) => [row.path, row.commit.slice(0, 8)]),
+    [
+      ["docs/plans/nir1-final-request-eval-proposal-5-draft.md", "07fc80ec"],
+      [K65_CONFIRMATION_RECORDS.graphEvalProcedure.path, "07fc80ec"],
+      [K65_CONFIRMATION_RECORDS.additional[0].record, "0600ec04"],
+      [K65_CONFIRMATION_RECORDS.additional[1].record, "6b47c177"],
+    ],
+  );
+  assert.equal(rows.length, 7);
+  assert.equal(k65FormalRows(prep).length, 7);
+  assert.equal(k65FormalRows(draftS2).length, 4);
+  assert.ok(
+    formalReferenceRows(fixed, {}).some(
+      (row) => row.commit === "07fc80ec150f4fcab62fc6fce8d9e0d71d33c70f",
+    ),
+  );
+  const freeze = rows[0];
+  const git = {
+    blobSha: (commit, file) =>
+      rows.find((row) => row.commit === commit && row.path === file)?.sha256 ??
+      null,
+    isAncestor: (commit) => commit !== freeze.commit,
+  };
+  assert.ok(
+    formalReferenceErrors(rows, "b".repeat(40), git).some((e) =>
+      e.includes(`${freeze.commit} is not an ancestor`),
+    ),
+  );
+  assert.deepEqual(
+    formalReferenceErrors(rows, "b".repeat(40), {
+      ...git,
+      isAncestor: () => true,
+    }),
+    [],
+  );
+  assert.ok(
+    formalReferenceErrors(rows, "b".repeat(40), {
+      ...git,
+      blobSha: () => "0".repeat(64),
+      isAncestor: () => true,
+    }).some((e) => e.includes("is not the referenced bytes")),
+  );
+  // parseRecordReference reads the form S4b writes.
+  assert.deepEqual(
+    parseRecordReference(
+      `docs/x.md（commit ${"a".repeat(40)}〔枝〕、file の SHA-256 ${"b".repeat(64)}）。文`,
+    ),
+    { path: "docs/x.md", commit: "a".repeat(40), sha256: "b".repeat(64) },
+  );
+  assert.equal(parseRecordReference(undefined), null);
+  assert.equal(parseRecordReference("S4:k65-detection-record"), null);
+});
+
+test("S4a の追補（S2 追補 #15、S3 の B1）: the author's declaration rests C7 and the G-01 route on the user's confirmation 0600ec04, not on the draft's questions 3 and 5, and discloses the corrections", async () => {
+  const declaration = await json(OBSERVATION_PREP_FILES.authorDeclaration);
+  assert.deepEqual(authorDeclarationErrors(declaration), []);
+  const rows = Object.fromEntries(
+    declaration.readingsChosenAfterDevObservation.map((row) => [row.id, row]),
+  );
+  for (const id of [
+    "c7-after-dev-observation",
+    "g01-e2e-diagnostic-decision",
+  ]) {
+    const chosenBy = rows[id].chosenBy;
+    assert.ok(
+      chosenBy.includes("0600ec041259f66607907587ea237f23b97c57e7"),
+      id,
+    );
+    assert.ok(chosenBy.includes("起案の指示はユーザーの確認ではない"), id);
+    assert.ok(chosenBy.includes("AskUserQuestion"), id);
+    // The old wording (the user "chose" it at question 3 or 5) is gone.
+    assert.ok(!chosenBy.includes("ユーザーが問 3 で"), id);
+    assert.ok(!chosenBy.includes("ユーザーが問 5 で"), id);
+    assert.ok(!chosenBy.includes("台帳の形の確認ではない"), id);
+    const mutated = clone(declaration);
+    mutated.readingsChosenAfterDevObservation.find(
+      (row) => row.id === id,
+    ).chosenBy = " ";
+    assert.ok(
+      authorDeclarationErrors(mutated).some((e) =>
+        /readingsChosenAfterDevObservation must list/u.test(e),
+      ),
+      id,
+    );
+  }
+  // The row before the last is S2 追補 #15's; the last is S4b's preparation (the
+  // pins, the retaken detection records).
+  // S4a（7 回目）adds two rows dated 2026-11-08 after these.
+  const rows1107 = declaration.revisions.filter(
+    (row) => row.at === "2026-11-07",
+  );
+  const last = rows1107.at(-2);
+  assert.equal(last.at, "2026-11-07");
+  const prepRow = rows1107.at(-1);
+  for (const word of [
+    "S4b の前の取り直し",
+    "166b0640",
+    "8159f083",
+    "1d58a1eb",
+    "3675c50e",
+    "21 件を検出",
+    "等価の変異",
+    "期待の行は変異の前に決めたものではなく",
+    "S3 は追補 #15 以後の bytes",
+  ])
+    assert.ok(prepRow.reason.includes(word), word);
+  for (const word of [
+    "S2 追補 #15",
+    "S3 の 8 回目",
+    "0600ec041259f66607907587ea237f23b97c57e7",
+    "6b47c177fb9c424f6a4fcfe2caba0bfb5c213a6d",
+    "c9083e81613e56a4c0a9bb92cb687ee43ff5446d5278159f2dadc6df2d6f4674",
+    "a62d8a9b76de2b9e6a141cbdbfc614e7f85f47e9eaa41bc283713826258aebea",
+    "43 file",
+    "nir1GraphSeed.ts",
+    "LAPSE-4",
+    "55.30",
+    "quality-verdict",
+    "trace-record.mjs",
+    "S3 は反映後の bytes を見ていない",
+  ])
+    assert.ok(last.reason.includes(word), word);
+  // Earlier rows stay as written (the new row supersedes, never edits them).
+  assert.ok(
+    declaration.revisions
+      .slice(0, -1)
+      .some((row) => row.reason.includes("確認の台帳の形の記録ではない")),
+  );
+});
+
+test("S2 追補 #15: K6/5's freeze commit, the confirmation records and the S3 record are ancestors of HEAD holding the committed bytes (the contracts merge, S3's M1)", async (t) => {
+  const git = (...args) =>
+    execFileSync("git", args, {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  try {
+    git(
+      "cat-file",
+      "-e",
+      `${K65_CONFIRMATION_RECORDS.graphEvalProcedure.commit}^{commit}`,
+    );
+  } catch {
+    t.skip("shallow clone, or the contracts merge is not in this history");
+    return;
+  }
+  const prep = await json(OBSERVATION_PREP_FILES.prep);
+  const rows = k65FormalRows(prep);
+  assert.ok(rows.length >= 4);
+  for (const row of rows) {
+    // The commit holds the bytes and is a strict ancestor of HEAD.
+    const bytes = execFileSync("git", ["show", `${row.commit}:${row.path}`], {
+      cwd: repoRoot,
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    assert.equal(sha256(bytes), row.sha256, `${row.path} at ${row.commit}`);
+    assert.doesNotThrow(
+      () => git("merge-base", "--is-ancestor", row.commit, "HEAD"),
+      `${row.commit} is an ancestor of HEAD`,
+    );
+  }
+  // The K6/5 draft in the worktree is the freeze commit's bytes.
+  assert.equal(
+    sha256(readFileSync(path.join(repoRoot, rows[0].path))),
+    rows[0].sha256,
+  );
+  // The S3 record the procedure file v2 and the declaration cite.
+  const v2 = await json(
+    "scripts/quality/nir1-graph-eval/procedure/k64-procedure.v2.json",
+  );
+  const record =
+    /^(\S+?)（commit ([0-9a-f]{40}) の bytes。SHA-256 ([0-9a-f]{64})/u.exec(
+      v2.review.record,
+    );
+  assert.ok(
+    record,
+    "v2's review.record names the S3 record, its commit and SHA-256",
+  );
+  assert.equal(
+    sha256(
+      execFileSync("git", ["show", `${record[2]}:${record[1]}`], {
+        cwd: repoRoot,
+      }),
+    ),
+    record[3],
+  );
+  assert.equal(
+    sha256(readFileSync(path.join(repoRoot, record[1]))),
+    record[3],
+    "the S3 record in the worktree is the cited bytes",
+  );
+  assert.doesNotThrow(() =>
+    git("merge-base", "--is-ancestor", record[2], "HEAD"),
+  );
+});
+
+test("S2 追補 #15（DR-CP4-S4-9）と 7 回目の S4（DR-CP4-S4-10 (4)）: the 14 files K6/5, C7 and the G-01 diagnostic changed are each held by one pin (13 by the K6/6 or K6/7 pins as of 9 回目の S4's ⑥, procedure-file.mjs by the K6/5 pin) at the commit that last changed it, the earlier pins no longer hold them, and putting one back fails", async (t) => {
+  const ctx = await context();
+  const prep = await json(OBSERVATION_PREP_FILES.prep);
+  const check = (copy) => observationPrepErrors(copy, ctx);
+  // 7 回目の S4（DR-CP4-S4-10 (4)）: 12 of the 14 files moved on to the four K6/6
+  // pins (`from` is the K6/5 pin they left); trace-record.mjs (C7, #826 on master)
+  // and procedure-file.mjs stayed at the K6/5 pins. 9 回目の S4（⑥）: 13 of the 14 files
+  // are now held by the K6/7 pins (the first element is the current holder);
+  // only procedure-file.mjs stays at a K6/5 pin.
+  const moved = {
+    "receipt.mjs": ["k67-item-c-receipt-fields", "k65-receipt-p95-head"],
+    "k64-runner.mjs": ["k67-item-c-receipt-fields", "k65-harness-d40"],
+    "admission.mjs": ["k67-pr3-harness", "k65-g01-e2e-admission"],
+    "diagnostic-runner.mjs": ["k67-pr3-harness", "k65-harness-d40"],
+    "frozen-diagnostics.mjs": ["k67-pr3-harness", "k65-n2-n3-enforcement"],
+    "frozen-k64-run.mjs": ["k67-item-c-no-plaintext", "k65-harness-d40"],
+    "trace-record.mjs": ["k67-pr3-harness", "v4-trace-record-requery"],
+    "followup.mjs": ["k67-pr3-harness", "k65-merge-followup"],
+    "trace-runner.mjs": ["k67-pr3-harness", "k65-harness-d40"],
+    "constants.mjs": ["k67-pr3-harness", "k65-freeze-source"],
+    "trace-frozen.mjs": ["k67-pr3-harness", "k65-harness-d40"],
+    "frozen-k64-admission.mjs": ["k67-pr3-harness", "k65-harness-d40"],
+    "procedure-file.mjs": ["k65-harness-d40", "p1-harness-core"],
+    // The G-01 diagnostic runner had no pin (PENDING_S4_PINS) until the sixth S4.
+    "pubg16-e2e-run.mjs": ["k67-pr3-harness", "k65-g01-e2e-admission"],
+  };
+  assert.equal(Object.keys(moved).length, 14);
+  const pinOf = (role) => SOURCE_PINS.find((pin) => pin.role === role);
+  const prepPin = (p, role) =>
+    p.setupReadings.source.pins.find((row) => row.role === role);
+  for (const [name, [role, from]] of Object.entries(moved)) {
+    const file = H4 + name;
+    assert.equal(harnessPinOf(file)?.role, role, name);
+    assert.equal(
+      SOURCE_PINS.filter((pin) => pin.paths.includes(file)).length,
+      1,
+      name,
+    );
+    const held = prepPin(prep, role).files.find((row) => row.path === file);
+    assert.equal(
+      held.sha256,
+      sha256(readFileSync(path.join(repoRoot, file))),
+      name,
+    );
+    if (from !== null) {
+      assert.ok(!pinOf(from).paths.includes(file), `${name} left ${from}`);
+      // Putting the file back into the earlier pin (the record only) fails.
+      detects(
+        prep,
+        check,
+        (p) => prepPin(p, from).files.push({ ...held }),
+        /setupReadings\.source\.pins must be/u,
+      );
+    }
+    // Dropping it from the K6/5 pin (the record only) fails.
+    detects(
+      prep,
+      check,
+      (p) => {
+        const pin = prepPin(p, role);
+        pin.files = pin.files.filter((row) => row.path !== file);
+      },
+      /setupReadings\.source\.pins must be/u,
+    );
+    // A changed sha256 fails the git check at the pinned commit.
+    if (ctx.sourcePinGit) {
+      const copy = clone(prep.setupReadings.source.pins);
+      const row = prepPin(
+        { setupReadings: { source: { pins: copy } } },
+        role,
+      ).files.find((entry) => entry.path === file);
+      row.sha256 = flip(row.sha256);
+      assert.ok(
+        sourcePinGitErrors(copy, ctx.sourcePinGit.head, ctx.sourcePinGit).some(
+          (e) =>
+            e.includes(
+              `${file} at ${pinOf(role).commit} is not the pinned bytes`,
+            ),
+        ),
+        name,
+      );
+    }
+  }
+  // The earlier pins that held one of these files and now hold nothing are
+  // ancestor pins that keep their role and commit.
+  for (const role of [
+    "t14-k64-freeze",
+    "sp-p4-ir-pair-limit",
+    "v4-trace-record-requery",
+    "v4-followup-cancelled-match",
+    "v4-trace-runner-quote-guard",
+    "g4-b1-freeze-v2-constants",
+    "g4-b2a-declaration-v2-path",
+    "s4-5-addendum-v3-paths",
+  ]) {
+    assert.equal(pinOf(role).check, "ancestor", role);
+    assert.deepEqual(prepPin(prep, role).files, [], role);
+    assert.ok(prepPin(prep, role).pr.includes("S2 追補 #15"), role);
+  }
+  // 9 回目の S4（⑥）: c7-chronicle-stop (a1492815, #826 on master) holds nothing now
+  // either (trace-record.mjs moved to the k67-pr3-harness pin); it keeps its role
+  // and commit as an ancestor pin.
+  assert.equal(pinOf("c7-chronicle-stop").check, "ancestor");
+  assert.deepEqual(prepPin(prep, "c7-chronicle-stop").files, []);
+  assert.ok(prepPin(prep, "c7-chronicle-stop").pr.includes("9 回目の S4"));
+  // 7 回目の S4: the K6/5 pins that hold nothing now are ancestor pins that keep
+  // their role and commit (the record's `pr` says where the file went).
+  for (const role of [
+    "k65-receipt-p95-head",
+    "k65-n2-n3-enforcement",
+    "k65-freeze-source",
+    "k65-g01-e2e-admission",
+    "k65-merge-followup",
+  ]) {
+    assert.equal(pinOf(role).check, "ancestor", role);
+    assert.deepEqual(prepPin(prep, role).files, [], role);
+    assert.ok(prepPin(prep, role).pr.includes("7 回目の S4"), role);
+  }
+  assert.deepEqual(pinOf("k65-harness-d40").paths, [`${H4}procedure-file.mjs`]);
+  assert.deepEqual(pinOf("c7-chronicle-stop").paths, []);
+  for (const word of ["追補 #15", "k65-harness-d40", "14 file"])
+    assert.ok(prep.setupReadings.source.pinRule.includes(word), word);
+  if (!ctx.sourcePinGit) {
+    t.skip("shallow clone: the commits are checked by the formal gate");
+    return;
+  }
+  // Each K6/5 pin's commit is the last change of each of its files at HEAD,
+  // and is an ancestor of HEAD (c7-chronicle-stop of master).
+  for (const role of Object.values(moved).map(([role]) => role)) {
+    const pin = pinOf(role);
+    assert.ok(
+      ctx.sourcePinGit.isAncestor(pin.commit, ctx.sourcePinGit.head),
+      role,
+    );
+    for (const file of pin.paths)
+      assert.equal(
+        gitText([
+          "log",
+          "-1",
+          "--format=%H",
+          ctx.sourcePinGit.head,
+          "--",
+          file,
+        ]),
+        pin.commit,
+        file,
+      );
+  }
+  assert.ok(
+    ctx.sourcePinGit.isAncestor(
+      pinOf("c7-chronicle-stop").commit,
+      gitText(["rev-parse", "refs/remotes/origin/master"]),
+    ),
+  );
+});
+
+test("7 回目の S4（DR-CP4-S4-10 (4)）: the 17 files K6/6 changed are each held by one pin (the K6/6 pin for outcome.mjs, a K6/7 pin for the 16 that moved at 9 回目の S4's ⑥) at the commit that last changed it, the earlier pins no longer hold them, and putting one back, dropping one or changing a sha256 fails", async (t) => {
+  const ctx = await context();
+  const prep = await json(OBSERVATION_PREP_FILES.prep);
+  const check = (copy) => observationPrepErrors(copy, ctx);
+  const pinOf = (role) => SOURCE_PINS.find((pin) => pin.role === role);
+  const prepPin = (p, role) =>
+    p.setupReadings.source.pins.find((row) => row.role === role);
+  // [file, K6/6 pin, the pin the file was held by before the 7th S4]
+  const moved = [
+    ["k64-record.mjs", "k67-item-c-receipt-fields", "s5a-graph-arm-runner"],
+    ["join.mjs", "k67-pr3-harness", "p1-harness-core"],
+    ["run-sample.mjs", "k67-pr3-harness", "p1-harness-core"],
+    ["outcome.mjs", "k66-harness-import", "p2p3-harness-admission"],
+    ["k64-runner.mjs", "k67-item-c-receipt-fields", "k65-harness-d40"],
+    ["diagnostic-runner.mjs", "k67-pr3-harness", "k65-harness-d40"],
+    ["frozen-k64-run.mjs", "k67-item-c-no-plaintext", "k65-harness-d40"],
+    ["trace-runner.mjs", "k67-pr3-harness", "k65-harness-d40"],
+    ["trace-frozen.mjs", "k67-pr3-harness", "k65-harness-d40"],
+    ["frozen-k64-admission.mjs", "k67-pr3-harness", "k65-harness-d40"],
+    ["availability.mjs", "k67-pr3-review-fix", "p1-harness-core"],
+    ["receipt.mjs", "k67-item-c-receipt-fields", "k65-receipt-p95-head"],
+    ["constants.mjs", "k67-pr3-harness", "k65-freeze-source"],
+    ["admission.mjs", "k67-pr3-harness", "k65-g01-e2e-admission"],
+    ["frozen-diagnostics.mjs", "k67-pr3-harness", "k65-n2-n3-enforcement"],
+    ["pubg16-e2e-run.mjs", "k67-pr3-harness", "k65-g01-e2e-admission"],
+    ["followup.mjs", "k67-pr3-harness", "k65-merge-followup"],
+  ];
+  assert.equal(moved.length, 17);
+  assert.deepEqual(
+    [
+      "k66-harness-import",
+      "k66-freeze-and-d3d",
+      "k66-g01-diagnostic-head",
+      "k66-followup-requeries",
+    ].map((role) => pinOf(role).commit.slice(0, 8)),
+    ["00f9c999", "1fdeed6f", "99699dda", "bf5ec217"],
+  );
+  for (const [name, role, from] of moved) {
+    const file = H4 + name;
+    assert.equal(harnessPinOf(file)?.role, role, name);
+    assert.equal(
+      SOURCE_PINS.filter((pin) => pin.paths.includes(file)).length,
+      1,
+      name,
+    );
+    assert.ok(!pinOf(from).paths.includes(file), `${name} left ${from}`);
+    const held = prepPin(prep, role).files.find((row) => row.path === file);
+    assert.equal(
+      held.sha256,
+      sha256(readFileSync(path.join(repoRoot, file))),
+      name,
+    );
+    // Putting it back into the earlier pin, or dropping it from the K6/6 pin
+    // (the record only), fails.
+    detects(
+      prep,
+      check,
+      (p) => prepPin(p, from).files.push({ ...held }),
+      /setupReadings\.source\.pins must be/u,
+    );
+    detects(
+      prep,
+      check,
+      (p) => {
+        const pin = prepPin(p, role);
+        pin.files = pin.files.filter((row) => row.path !== file);
+      },
+      /setupReadings\.source\.pins must be/u,
+    );
+    if (ctx.sourcePinGit) {
+      const copy = clone(prep.setupReadings.source.pins);
+      const row = prepPin(
+        { setupReadings: { source: { pins: copy } } },
+        role,
+      ).files.find((entry) => entry.path === file);
+      row.sha256 = flip(row.sha256);
+      assert.ok(
+        sourcePinGitErrors(copy, ctx.sourcePinGit.head, ctx.sourcePinGit).some(
+          (e) =>
+            e.includes(
+              `${file} at ${pinOf(role).commit} is not the pinned bytes`,
+            ),
+        ),
+        name,
+      );
+      // The pinned commit is the last change of the file at HEAD.
+      assert.equal(
+        gitText([
+          "log",
+          "-1",
+          "--format=%H",
+          ctx.sourcePinGit.head,
+          "--",
+          file,
+        ]),
+        pinOf(role).commit,
+        name,
+      );
+    }
+  }
+  if (!ctx.sourcePinGit) {
+    t.skip("shallow clone: the commits are checked by the formal gate");
+    return;
+  }
+  for (const role of [
+    "k66-harness-import",
+    "k66-freeze-and-d3d",
+    "k66-g01-diagnostic-head",
+    "k66-followup-requeries",
+  ])
+    assert.ok(
+      ctx.sourcePinGit.isAncestor(pinOf(role).commit, ctx.sourcePinGit.head),
+      role,
+    );
+  // The master merge (918d3def) changed no harness file: no pin's file differs
+  // between the record's HEAD and its pinned commit.
+  for (const pin of SOURCE_PINS)
+    for (const file of pin.paths)
+      assert.equal(
+        gitText(["rev-parse", `${pin.commit}:${file}`]),
+        gitText(["rev-parse", `HEAD:${file}`]),
+        `${pin.role} ${file}`,
+      );
+});
+
+test("9 回目の S4（DR-CP4-S4-11 (4)、⑥）: the 27 files PR-3, item B, item C and the setup's quiesce changed are each held by one of the nine K6/7 pins at the commit that last changed it, the earlier pins no longer hold them, and putting one back, dropping one or changing a sha256 fails", async (t) => {
+  const ctx = await context();
+  const prep = await json(OBSERVATION_PREP_FILES.prep);
+  const check = (copy) => observationPrepErrors(copy, ctx);
+  const pinOf = (role) => SOURCE_PINS.find((pin) => pin.role === role);
+  const prepPin = (p, role) =>
+    p.setupReadings.source.pins.find((row) => row.role === role);
+  const PROBE = "renderer/cp4-k64-probe.tsx";
+  const ARCH = "scripts/quality/nir1-packing/final-request/architecture.mjs";
+  // [file, the K6/7 pin that holds it, the pin that held it before ⑥ (null: new in item C)]
+  const moved = [
+    ["native-sample.mjs", "k67-pr3-harness", "p1-harness-core"],
+    ["dprime-check.mjs", "k67-pr3-harness", "p2p3-harness-admission"],
+    ["trace-record.mjs", "k67-pr3-harness", "c7-chronicle-stop"],
+    ["join.mjs", "k67-pr3-harness", "k66-harness-import"],
+    ["run-sample.mjs", "k67-pr3-harness", "k66-harness-import"],
+    ["diagnostic-runner.mjs", "k67-pr3-harness", "k66-harness-import"],
+    ["trace-runner.mjs", "k67-pr3-harness", "k66-harness-import"],
+    ["trace-frozen.mjs", "k67-pr3-harness", "k66-harness-import"],
+    ["frozen-k64-admission.mjs", "k67-pr3-harness", "k66-harness-import"],
+    ["constants.mjs", "k67-pr3-harness", "k66-freeze-and-d3d"],
+    ["admission.mjs", "k67-pr3-harness", "k66-freeze-and-d3d"],
+    ["frozen-diagnostics.mjs", "k67-pr3-harness", "k66-g01-diagnostic-head"],
+    ["pubg16-e2e-run.mjs", "k67-pr3-harness", "k66-g01-diagnostic-head"],
+    ["followup.mjs", "k67-pr3-harness", "k66-followup-requeries"],
+    [
+      "native-architecture.mjs",
+      "k67-pr3-native-architecture",
+      "pr1-native-eval-feature",
+    ],
+    ["availability.mjs", "k67-pr3-review-fix", "k66-freeze-and-d3d"],
+    [
+      "material-revision.mjs",
+      "k67-item-c-receipt-fields",
+      "s5a-graph-arm-runner",
+    ],
+    ["k64-record.mjs", "k67-item-c-receipt-fields", "k66-harness-import"],
+    ["k64-runner.mjs", "k67-item-c-receipt-fields", "k66-harness-import"],
+    ["receipt.mjs", "k67-item-c-receipt-fields", "k66-freeze-and-d3d"],
+    [PROBE, "k67-item-c-review-fix", "s5a-graph-arm-runner"],
+    ["frozen-k64-run.mjs", "k67-item-c-no-plaintext", "k66-harness-import"],
+    // New in item C (the R5 closure's 44th file): no earlier pin.
+    ["evidence-fields.mjs", "k67-item-c-page-only", null],
+    ["setup-receipt.mjs", "k67-setup-quiesce", "s1j2-complete-setup"],
+    [
+      "frozen-setup-driver.mjs",
+      "k67-setup-quiesce",
+      "t3-t5-setup-freshness-settle",
+    ],
+    ["workspace-db.mjs", "k67-setup-quiesce", "t3-t5-setup-freshness-settle"],
+    [ARCH, "k67-dbc4-checker", "dp-h-unknown-scope"],
+  ];
+  assert.equal(moved.length, 27);
+  assert.deepEqual(
+    SOURCE_PINS.filter((pin) => pin.role.startsWith("k67-")).map((pin) => [
+      pin.role,
+      pin.commit.slice(0, 8),
+    ]),
+    [
+      ["k67-pr3-harness", "4e71d100"],
+      ["k67-pr3-native-architecture", "f9d93b4c"],
+      ["k67-pr3-review-fix", "2f434310"],
+      ["k67-item-c-receipt-fields", "c3262f49"],
+      ["k67-item-c-review-fix", "db7c1234"],
+      ["k67-item-c-no-plaintext", "533018d9"],
+      ["k67-item-c-page-only", "19bf11a2"],
+      ["k67-setup-quiesce", "39b89bc3"],
+      ["k67-dbc4-checker", "a4e26ea7"],
+    ],
+  );
+  // 54 pins (the 45 of the 7th S4 and the nine) holding 74 paths in all (73
+  // before ⑥: the 27 moved files keep their number and evidence-fields.mjs is new).
+  assert.equal(SOURCE_PINS.length, 54);
+  assert.equal(prep.setupReadings.source.pins.length, 54);
+  assert.equal(SOURCE_PINS.flatMap((pin) => pin.paths).length, 74);
+  for (const [name, role, from] of moved) {
+    const file = name.startsWith("scripts/") ? name : H4 + name;
+    assert.equal(harnessPinOf(file)?.role, role, name);
+    assert.equal(
+      SOURCE_PINS.filter((pin) => pin.paths.includes(file)).length,
+      1,
+      name,
+    );
+    const held = prepPin(prep, role).files.find((row) => row.path === file);
+    assert.equal(
+      held.sha256,
+      sha256(readFileSync(path.join(repoRoot, file))),
+      name,
+    );
+    if (from !== null) {
+      assert.ok(!pinOf(from).paths.includes(file), `${name} left ${from}`);
+      assert.equal(prepPin(prep, from).check, pinOf(from).check, from);
+      // Putting it back into the earlier pin (the record only) fails.
+      detects(
+        prep,
+        check,
+        (p) => prepPin(p, from).files.push({ ...held }),
+        /setupReadings\.source\.pins must be/u,
+      );
+    }
+    // Dropping it from the K6/7 pin (the record only) fails.
+    detects(
+      prep,
+      check,
+      (p) => {
+        const pin = prepPin(p, role);
+        pin.files = pin.files.filter((row) => row.path !== file);
+      },
+      /setupReadings\.source\.pins must be/u,
+    );
+    if (ctx.sourcePinGit) {
+      // A changed sha256 fails the git check at the pinned commit.
+      const copy = clone(prep.setupReadings.source.pins);
+      const row = prepPin(
+        { setupReadings: { source: { pins: copy } } },
+        role,
+      ).files.find((entry) => entry.path === file);
+      row.sha256 = flip(row.sha256);
+      assert.ok(
+        sourcePinGitErrors(copy, ctx.sourcePinGit.head, ctx.sourcePinGit).some(
+          (e) =>
+            e.includes(
+              `${file} at ${pinOf(role).commit} is not the pinned bytes`,
+            ),
+        ),
+        name,
+      );
+      // The pinned commit is the last change of the file at HEAD.
+      assert.equal(
+        gitText([
+          "log",
+          "-1",
+          "--format=%H",
+          ctx.sourcePinGit.head,
+          "--",
+          file,
+        ]),
+        pinOf(role).commit,
+        name,
+      );
+    }
+  }
+  // The earlier pins that held one of these files and now hold nothing keep
+  // their role and commit as ancestor pins; the record's `pr` says where the
+  // file went.
+  for (const role of [
+    "s5a-graph-arm-runner",
+    "t3-t5-setup-freshness-settle",
+    "pr1-native-eval-feature",
+    "dp-h-unknown-scope",
+    "c7-chronicle-stop",
+    "k66-freeze-and-d3d",
+    "k66-g01-diagnostic-head",
+    "k66-followup-requeries",
+  ]) {
+    assert.equal(pinOf(role).check, "ancestor", role);
+    assert.deepEqual(prepPin(prep, role).files, [], role);
+    assert.ok(prepPin(prep, role).pr.includes("9 回目の S4"), role);
+  }
+  // The pins that still hold other files keep them (and say what moved).
+  for (const role of [
+    "s1j2-complete-setup",
+    "p1-harness-core",
+    "p2p3-harness-admission",
+    "k66-harness-import",
+  ]) {
+    assert.equal(pinOf(role).check, "bytes", role);
+    assert.ok(pinOf(role).paths.length > 0, role);
+    assert.ok(prepPin(prep, role).pr.includes("9 回目の S4"), role);
+  }
+  assert.deepEqual(pinOf("k66-harness-import").paths, [`${H4}outcome.mjs`]);
+  for (const word of [
+    "9 回目の S4",
+    "27 file",
+    "evidence-fields.mjs",
+    ...SOURCE_PINS.filter((pin) => pin.role.startsWith("k67-")).map(
+      (pin) => pin.role,
+    ),
+  ])
+    assert.ok(prep.setupReadings.source.pinRule.includes(word), word);
+  if (!ctx.sourcePinGit) {
+    t.skip("shallow clone: the commits are checked by the formal gate");
+    return;
+  }
+  // Each K6/7 pin is a commit of this branch (S4's PR brings it to master with
+  // its merge commit) and an ancestor of HEAD, not of master.
+  for (const pin of SOURCE_PINS.filter((row) => row.role.startsWith("k67-")))
+    assert.ok(
+      ctx.sourcePinGit.isAncestor(pin.commit, ctx.sourcePinGit.head),
+      pin.role,
+    );
+  // No pin's file differs between HEAD and its pinned commit (the merges of
+  // master and contracts changed no harness file).
+  for (const pin of SOURCE_PINS)
+    for (const file of pin.paths)
+      assert.equal(
+        gitText(["rev-parse", `${pin.commit}:${file}`]),
+        gitText(["rev-parse", `HEAD:${file}`]),
+        `${pin.role} ${file}`,
+      );
+});
+
+test("S2 追補 #16（DR-CP4-P-10）: S2 binds K6/6 (contracts.k66 and its confirmation, the freeze record), k66Readings disclose (a)〜(j), s4StagesRule carries (j), the values stay K6/5's, and S2 is still a draft", async () => {
+  const ctx = await context();
+  const prep = await json(OBSERVATION_PREP_FILES.prep);
+  const check = (copy) => observationPrepErrors(copy, ctx);
+  assert.deepEqual(check(prep), []);
+  assert.equal(prep.status, "frozen-before-observation");
+  assert.notEqual(prep.review, null);
+  assert.deepEqual(prep.placeholders, []);
+  // The /6 row: the committed bytes, the commit that last changed them, the
+  // freeze; the same values as the pinned harness's K66_FREEZE (a test holds
+  // the validator's CONTRACTS.k66 and the harness constants together).
+  const k66 = prep.contracts.k66;
+  for (const field of [
+    "draftRef",
+    "contractId",
+    "path",
+    "sha256",
+    "confirmedCommit",
+    "freezeCommit",
+  ])
+    assert.equal(k66[field], CONTRACTS.k66[field], field);
+  for (const field of ["path", "sha256", "draftRef", "contractId"])
+    assert.equal(k66[field], K66_FREEZE[field], field);
+  assert.equal(k66.confirmedCommit, K66_FREEZE.confirmedCommit);
+  assert.equal(k66.freezeCommit, K66_FREEZE.freezeCommit);
+  // /6 stands on /4 and /5 (both stay, K6/6 does not change a value).
+  assert.equal(prep.contracts.k65.sha256, CONTRACTS.k65.sha256);
+  assert.equal(prep.contracts.k64.sha256, CONTRACTS.k64.sha256);
+  for (const mutate of [
+    (p) => delete p.contracts.k66,
+    (p) => (p.contracts.k66.sha256 = flip(k66.sha256)),
+    (p) => (p.contracts.k66.draftRef = "nir1-final-request-eval-proposal/5"),
+    (p) => (p.contracts.k66.contractId = "other"),
+    (p) => (p.contracts.k66.path = "docs/plans/x.md"),
+    (p) => (p.contracts.k66.confirmedCommit = k66.freezeCommit),
+    (p) => (p.contracts.k66.freezeCommit = k66.confirmedCommit),
+    (p) => (p.contracts.k66.freezeCommit = null),
+  ])
+    detects(prep, check, mutate, /contracts\.k66 must be the K6\/6 bytes/u);
+  // The confirmation record (the K6/6 confirmation at its freeze commit) and
+  // the freeze record, each bound by file, commit and SHA-256.
+  const confirmation = k66.confirmation;
+  assert.equal(confirmation.contract, "K6/6");
+  for (const word of [
+    K66_CONFIRMATION_RECORDS.graphEvalProcedure.path,
+    K66_CONFIRMATION_RECORDS.graphEvalProcedure.commit,
+    K66_CONFIRMATION_RECORDS.graphEvalProcedure.sha256,
+  ])
+    assert.ok(confirmation.record.includes(word), word);
+  for (const word of [
+    K66_CONFIRMATION_RECORDS.freezeRecord.path,
+    K66_CONFIRMATION_RECORDS.freezeRecord.commit,
+    CONTRACTS.k66.freezeCommit,
+  ])
+    assert.ok(confirmation.freezeRecord.includes(word), word);
+  assert.equal(
+    K66_CONFIRMATION_RECORDS.graphEvalProcedure.commit,
+    CONTRACTS.k66.freezeCommit,
+    "the K6/6 confirmation record's commit is the freeze commit",
+  );
+  for (const mutate of [
+    (p) => delete p.contracts.k66.confirmation,
+    (p) => (p.contracts.k66.confirmation.contract = "K6/5"),
+    (p) => delete p.contracts.k66.confirmation.confirmedAt,
+    (p) =>
+      (p.contracts.k66.confirmation.record =
+        p.contracts.k66.confirmation.record.replace("56fb4fad", "00000000")),
+    (p) =>
+      (p.contracts.k66.confirmation.record =
+        p.contracts.k66.confirmation.record.replace(
+          /SHA-256 3ec98ad4/u,
+          "SHA-256 0000000",
+        )),
+    (p) =>
+      (p.contracts.k66.confirmation.record =
+        p.contracts.k66.confirmation.record.replace(
+          "user-confirmation-2026-11-08-k66-graph-eval-procedure.md",
+          "x.md",
+        )),
+    (p) =>
+      (p.contracts.k66.confirmation.freezeRecord =
+        p.contracts.k66.confirmation.freezeRecord.replace(
+          "k66-freeze-record.md",
+          "x.md",
+        )),
+    (p) =>
+      (p.contracts.k66.confirmation.freezeRecord =
+        p.contracts.k66.confirmation.freezeRecord.replace(
+          "d69c000b",
+          "00000000",
+        )),
+    (p) => (p.contracts.k66.confirmation.intoReview = ""),
+  ])
+    detects(prep, check, mutate, /contracts\.k66\.confirmation must name/u);
+  // k66Readings: the rule and the limits (a)〜(j).
+  detects(prep, check, (p) => delete p.k66Readings, /k66Readings is required/u);
+  detects(
+    prep,
+    check,
+    (p) => (p.k66Readings.status = " "),
+    /k66Readings\.rule must bind/u,
+  );
+  for (const word of K66_RULE_WORDS) {
+    assert.ok(prep.k66Readings.rule.includes(word), word);
+    detects(
+      prep,
+      check,
+      (p) => (p.k66Readings.rule = p.k66Readings.rule.replaceAll(word, "")),
+      /k66Readings\.rule must bind/u,
+    );
+  }
+  assert.equal(K66_LIMIT_WORDS.length, 75);
+  for (const word of K66_LIMIT_WORDS) {
+    assert.ok(prep.k66Readings.limits.includes(word), word);
+    detects(
+      prep,
+      check,
+      (p) => (p.k66Readings.limits = p.k66Readings.limits.replaceAll(word, "")),
+      /k66Readings\.limits must disclose/u,
+    );
+  }
+  // (a)〜(k) are each present as a lettered section.
+  for (const letter of "abcdefghijk")
+    assert.ok(
+      prep.k66Readings.limits.includes(` (${letter}) `) ||
+        prep.k66Readings.limits.startsWith(`(${letter}) `),
+      letter,
+    );
+  // (j) names the 17 files whose pins no longer hold their bytes and the 7
+  // files of ①'s closure that changed since 179139b4 (statements about the
+  // repository at S2 追補 #16, recorded in DR-CP4-S4-10; S4b recomputes both).
+  for (const file of [
+    "followup.mjs",
+    "join.mjs",
+    "outcome.mjs",
+    "availability.mjs",
+    "receipt.mjs",
+    "run-sample.mjs",
+    "k64-record.mjs",
+    "constants.mjs",
+    "admission.mjs",
+    "k64-runner.mjs",
+    "diagnostic-runner.mjs",
+    "frozen-k64-run.mjs",
+    "trace-runner.mjs",
+    "trace-frozen.mjs",
+    "frozen-k64-admission.mjs",
+    "frozen-diagnostics.mjs",
+    "pubg16-e2e-run.mjs",
+    "procedure-file.mjs",
+  ])
+    assert.ok(prep.k66Readings.limits.includes(file), file);
+  // S2 追補 #17: the re-approval is on record (82119012), not "expected".
+  assert.ok(!prep.k66Readings.limits.includes("再承認が要る見込み"));
+  assert.ok(
+    prep.k66Readings.limits.includes(
+      K66_CONFIRMATION_RECORDS.additional[0].sha256,
+    ),
+  );
+  // The procedure: (j) the seventh re-freeze, and the K6/6 exception to
+  // "only narrowing after an observation".
+  assert.ok(prep.s4StagesRule.includes("(j) 7 回目の凍結のやり直し"));
+  assert.ok(prep.k64Procedure.promotion[2].includes("K6/6 もこの規則の例外"));
+  // No value changed: K6/6 keeps the v2 procedure file's values.
+  assert.equal(prep.k64Procedure.formal.version, "v2");
+  assert.equal(prep.k64Procedure.values.dMs, 40);
+  assert.equal(prep.k64Procedure.values.bMs, 54.2);
+  assert.equal(prep.k64Procedure.values.hybridP95LimitMs, 94.2);
+  // The fills are consumed: the ninth S4b put the ninth S4's records in the
+  // fields (the seventh's records no longer hold).
+  assert.ok(prep.r5Gate.syntheticDetection.record.includes("9 回目"));
+  assert.ok(prep.r5Gate.k65DetectionRecord.includes("9 回目"));
+  assert.ok(prep.r5Gate.k66DetectionRecord.includes("9 回目"));
+  // S2 追補 #17 (S3's B1-1, B1-2): the R5 record names the confirmations
+  // (82119012 for K6/6, then 7a03eaf9, 7361041f and 448a5956 for K6/7) and the files.
+  for (const word of [
+    "82119012",
+    "availability.mjs",
+    "join.mjs",
+    "7a03eaf9",
+    "7361041f",
+    "448a5956",
+  ])
+    assert.ok(prep.r5Gate.r5CheckRecord.includes(word), word);
+  assert.ok(!prep.r5Gate.r5CheckRecord.includes("5 file"));
+});
+
+test("S2 追補 #16: a frozen record carries the K6/6 row and scope and compares contracts.k66 with the pinned K66_FREEZE; the formal rows hold K6/6's records", async () => {
+  const ctx = await context();
+  const { fixed, frozenCtx } = await frozenRecord(ctx);
+  const frozenCheck = (copy) => observationPrepErrors(copy, frozenCtx);
+  assert.deepEqual(frozenCheck(fixed), []);
+  // K6/6's row in review.userConfirmations.
+  detects(
+    fixed,
+    frozenCheck,
+    (p) =>
+      (p.review.userConfirmations = p.review.userConfirmations.filter(
+        (row) => row.contract !== "K6/6",
+      )),
+    /review\.userConfirmations must carry the K6\/6 row/u,
+  );
+  const at66 = (p) =>
+    p.review.userConfirmations.find((row) => row.contract === "K6/6");
+  for (const mutate of [
+    (p) => (at66(p).sha256 = "a".repeat(64)),
+    (p) => (at66(p).draftRef = "nir1-final-request-eval-proposal/5"),
+    (p) => (at66(p).contractId = "other"),
+    (p) => (at66(p).source = "docs/plans/x.md"),
+    (p) => delete at66(p).confirmedAt,
+  ])
+    detects(
+      fixed,
+      frozenCheck,
+      mutate,
+      /review\.userConfirmations must carry the K6\/6 row/u,
+    );
+  for (const word of ["K6/6", "R-6", "R-7"])
+    detects(
+      fixed,
+      frozenCheck,
+      (p) =>
+        (p.review.userConfirmationsScope =
+          p.review.userConfirmationsScope.replaceAll(word, "")),
+      /userConfirmationsScope must state the K6\/6 confirmation's scope/u,
+    );
+  // contracts.k66 is the pinned constants.mjs K66_FREEZE, field by field.
+  const harness = frozenCtx.harnessK66Freeze;
+  assert.deepEqual(
+    {
+      sha256: fixed.contracts.k66.sha256,
+      confirmedCommit: fixed.contracts.k66.confirmedCommit,
+      freezeCommit: fixed.contracts.k66.freezeCommit,
+    },
+    {
+      sha256: harness.sha256,
+      confirmedCommit: harness.confirmedCommit,
+      freezeCommit: harness.freezeCommit,
+    },
+  );
+  for (const field of K66_FREEZE_SOURCE.fields)
+    assert.ok(
+      observationPrepErrors(fixed, {
+        ...frozenCtx,
+        harnessK66Freeze: {
+          ...harness,
+          [field]: field === "sha256" ? "e".repeat(64) : "e".repeat(40),
+        },
+      }).some((e) =>
+        e.includes(
+          `contracts.k66.${field} must be the pinned harness's K66_FREEZE`,
+        ),
+      ),
+      field,
+    );
+  // Unreadable pinned bytes (the pin predates K66_FREEZE) close the check; a
+  // draft is not compared (S4b re-pins constants.mjs).
+  assert.ok(
+    observationPrepErrors(fixed, {
+      ...frozenCtx,
+      harnessK66Freeze: null,
+    }).some((e) => /K66_FREEZE.*unreadable/u.test(e)),
+  );
+  assert.ok(
+    observationPrepErrors(fixed, {
+      ...frozenCtx,
+      harnessK66Freeze: {
+        ...harness,
+        source: { ...harness.source, sha256: "d".repeat(64) },
+      },
+    }).some((e) => /constants\.mjs must be the bytes/u.test(e)),
+  );
+  assert.deepEqual(
+    observationPrepErrors(await draftPrep(), {
+      ...ctx,
+      harnessK66Freeze: null,
+    }).filter((e) => /K66_FREEZE/u.test(e)),
+    [],
+  );
+  // The formal gate's rows: the K6/6 draft at the freeze commit, the
+  // confirmation and freeze records, the quality verdict v2 and its record,
+  // and the six files of the dev rehearsals' record.
+  const rows = k66FormalRows();
+  assert.deepEqual(
+    rows.slice(0, 7).map((row) => [row.path, row.commit.slice(0, 8)]),
+    [
+      ["docs/plans/nir1-final-request-eval-proposal-6-draft.md", "56fb4fad"],
+      [K66_CONFIRMATION_RECORDS.graphEvalProcedure.path, "56fb4fad"],
+      [K66_CONFIRMATION_RECORDS.freezeRecord.path, "d69c000b"],
+      [K66_QUALITY_VERDICT_V2.v2.path, "8b2a5daf"],
+      [K66_QUALITY_VERDICT_V2.freezeRecord.path, "5dc4ca39"],
+      // S2 追補 #17: the R5 reuse confirmation and the S3 (9th) review.
+      [K66_CONFIRMATION_RECORDS.additional[0].record, "82119012"],
+      [K66_S3_REVIEW.path, "2ee32ac1"],
+    ],
+  );
+  assert.equal(rows.length, 13);
+  assert.equal(rows[0].sha256, CONTRACTS.k66.sha256);
+  assert.ok(
+    rows
+      .slice(7)
+      .every(
+        (row) =>
+          row.commit === K66_DEV_REHEARSALS.commit &&
+          row.path.startsWith(K66_DEV_REHEARSALS.directory),
+      ),
+  );
+  const all = formalReferenceRows(fixed, {});
+  for (const row of rows)
+    assert.ok(
+      all.some(
+        (entry) =>
+          entry.path === row.path &&
+          entry.commit === row.commit &&
+          entry.sha256 === row.sha256,
+      ),
+      row.path,
+    );
+  // The implementation of the quality verdict is outside the pins; its commit
+  // is fixed and the two files' bytes at it are what the CLI binds (§0).
+  assert.equal(
+    K66_QUALITY_VERDICT_V2.implementationCommit,
+    "7652a86e2252eec55a22143921c33f81a481e48c",
+  );
+});
+
+test("S2 追補 #17（S3 の 9 回目 B1-1・B1-3・B2-1・B3-2）: the R5 reuse confirmation 82119012 is bound, the K6/6 detection record is a placeholder bound like K6/5's, S2's review no longer has to equal the procedure file's, and the disclosures are corrected", async () => {
+  const ctx = await context();
+  const prep = await json(OBSERVATION_PREP_FILES.prep);
+  const check = (copy) => observationPrepErrors(copy, ctx);
+  assert.deepEqual(check(prep), []);
+  // B1-1: contracts.k66.confirmation.additional carries 82119012.
+  const confirmation = prep.contracts.k66.confirmation;
+  assert.equal(confirmation.additional.length, 1);
+  const [added] = confirmation.additional;
+  assert.deepEqual(
+    { record: added.record, commit: added.commit, sha256: added.sha256 },
+    K66_CONFIRMATION_RECORDS.additional[0],
+  );
+  assert.equal(added.commit.slice(0, 8), "82119012");
+  assert.equal(
+    added.sha256,
+    "482d4812975ff9264d70bc10633ec547204045189173abe08acbdafa364c5103",
+  );
+  assert.ok(added.topic.includes("7 file"));
+  assert.ok(added.topic.includes("#828〜#831"));
+  for (const mutate of [
+    (p) => delete p.contracts.k66.confirmation.additional,
+    (p) => (p.contracts.k66.confirmation.additional = []),
+    (p) => (p.contracts.k66.confirmation.additional[0].commit = "0".repeat(40)),
+    (p) => (p.contracts.k66.confirmation.additional[0].sha256 = "a".repeat(64)),
+    (p) =>
+      (p.contracts.k66.confirmation.additional[0].record = "docs/plans/x.md"),
+    (p) => (p.contracts.k66.confirmation.additional[0].topic = " "),
+    (p) => delete p.contracts.k66.confirmation.additional[0].confirmedAt,
+    (p) => delete p.contracts.k66.confirmation.additionalNote,
+    (p) =>
+      p.contracts.k66.confirmation.additional.push(
+        clone(p.contracts.k66.confirmation.additional[0]),
+      ),
+  ])
+    detects(
+      prep,
+      check,
+      mutate,
+      /contracts\.k66\.confirmation\.additional must be the R5 reuse confirmation/u,
+    );
+  // B1-3: the detection record is a placeholder in a draft and bound.
+  const draftS2 = await draftPrep();
+  assert.equal(draftS2.r5Gate.k66DetectionRecord, "S4:k66-detection-record");
+  assert.ok(
+    draftS2.placeholders.some((row) => row.token === "S4:k66-detection-record"),
+  );
+  // The committed (frozen) S2 holds the located record.
+  assert.ok(parseRecordReference(prep.r5Gate.k66DetectionRecord) !== null);
+  for (const mutate of [
+    (p) => (p.r5Gate.k66DetectionRecord = ""),
+    (p) => (p.r5Gate.k66DetectionRecord = "S4:other-record"),
+    (p) => delete p.r5Gate.k66DetectionRecord,
+    (p) => delete p.r5Gate.k66DetectionRecordRule,
+  ])
+    detects(
+      draftS2,
+      check,
+      mutate,
+      /r5Gate\.k66DetectionRecord must locate the K6\/6 detection-power record/u,
+    );
+  // Frozen: the detection record is located, the confirmation is a row and the
+  // scope names it, and review.record is the S3 9th record.
+  const { fixed, frozenCtx } = await frozenRecord(ctx);
+  const frozenCheck = (copy) => observationPrepErrors(copy, frozenCtx);
+  assert.deepEqual(frozenCheck(fixed), []);
+  for (const text of [
+    "docs/plans/x.md",
+    "docs/plans/x.md（commit abc、file の SHA-256 def）",
+    `（commit ${"a".repeat(40)}、file の SHA-256 ${"c".repeat(64)}）`,
+  ])
+    detects(
+      fixed,
+      frozenCheck,
+      (p) => (p.r5Gate.k66DetectionRecord = text),
+      /r5Gate\.k66DetectionRecord must start with/u,
+    );
+  detects(
+    fixed,
+    frozenCheck,
+    (p) => (p.r5Gate.k66DetectionRecord = "S4:k66-detection-record"),
+    /r5Gate\.k66DetectionRecord must locate/u,
+  );
+  detects(
+    fixed,
+    frozenCheck,
+    (p) =>
+      (p.review.userConfirmations = p.review.userConfirmations.filter(
+        (row) => !String(row.source).includes("k66-r5-reuse"),
+      )),
+    /review\.userConfirmations must carry the confirmation 82119012/u,
+  );
+  detects(
+    fixed,
+    frozenCheck,
+    (p) =>
+      (p.review.userConfirmationsScope =
+        p.review.userConfirmationsScope.replaceAll("82119012", "")),
+    /userConfirmationsScope must name it \(S2 追補 #17\)/u,
+  );
+  // B2-1: the procedure file v2's review (the 6th S3 record) is left as it
+  // is and S2's review.record need not match it. A frozen S2 stands under
+  // K6/7 (S2 追補 #19), so review.record is the 10th S3 record, never the 9th.
+  assert.notEqual(fixed.review.record, fixed.k64Procedure.formal.review.record);
+  assert.ok(fixed.review.record.includes(K67_S3_REVIEW.path));
+  detects(
+    fixed,
+    frozenCheck,
+    (p) => (p.review.record = "scratchpad/s3/other.json"),
+    /review\.record must cite the S3 \(10th, K6\/7\) review record/u,
+  );
+  detects(
+    fixed,
+    frozenCheck,
+    (p) => (p.review.record = K66_S3_REVIEW.path),
+    /review\.record must cite the S3 \(10th, K6\/7\) review record/u,
+  );
+  // 9 回目の S4 の ⑥（S3 の 5 回目の確認の推奨 6）: the S3 2nd〜5th checks' records
+  // (agents' reports, contracts 74e4d8df) are bound by K67_S3_REVIEW.rechecks and
+  // a frozen review.record cites each; the 3rd is not fully blind.
+  assert.deepEqual(
+    K67_S3_REVIEW.rechecks.map((row) => [
+      row.round,
+      row.range,
+      row.commit.slice(0, 8),
+      row.sha256.slice(0, 8),
+      row.requestCarriedConclusion,
+    ]),
+    [
+      [2, "55885c62..140bdda2", "74e4d8df", "ef32aa0e", null],
+      [3, "140bdda2..67cf9453", "74e4d8df", "891b9a77", true],
+      [4, "67cf9453..068cf3a6", "74e4d8df", "8aadebe8", false],
+      [5, "068cf3a6..dee4d00e", "74e4d8df", "306a31f0", false],
+    ],
+  );
+  for (const row of K67_S3_REVIEW.rechecks) {
+    assert.ok(fixed.review.record.includes(row.path), row.path);
+    detects(
+      fixed,
+      frozenCheck,
+      (p) => (p.review.record = p.review.record.replaceAll(row.path, "")),
+      new RegExp(
+        `review\\.record must cite the S3 \\(10th, K6/7\\) check ${row.round}'s record`,
+        "u",
+      ),
+    );
+  }
+  {
+    // The draft's limits (l)(4) name each record, its range and SHA-256 prefix,
+    // and say the 3rd request carried the builder's conclusion.
+    const prepForRechecks = await json(OBSERVATION_PREP_FILES.prep);
+    const limits = prepForRechecks.k67Readings.limits;
+    for (const row of K67_S3_REVIEW.rechecks) {
+      assert.ok(limits.includes(path.basename(row.path)), row.path);
+      assert.ok(limits.includes(row.range), row.range);
+      assert.ok(limits.includes(`${row.sha256.slice(0, 8)}…`), row.path);
+    }
+    assert.ok(limits.includes("完全な盲検でない"));
+    assert.ok(limits.includes("builder の結論"));
+  }
+  // formal.review must still be the v2 file's review.
+  detects(
+    fixed,
+    frozenCheck,
+    (p) => (p.k64Procedure.formal.review.record = "scratchpad/s3/other.json"),
+    /k64Procedure\.formal\.review must equal the v2 file's review/u,
+  );
+  // k66FormalRows: 82119012 and the S3 record are rows; a located detection
+  // record joins them once S4b fills it, a placeholder does not.
+  assert.equal(k66FormalRows(prep).length, 14);
+  assert.equal(k66FormalRows(draftS2).length, 13);
+  const withRecord = k66FormalRows(fixed);
+  assert.equal(withRecord.length, 14);
+  assert.deepEqual(
+    withRecord.at(-1),
+    parseRecordReference(fixed.r5Gate.k66DetectionRecord),
+  );
+  const all = formalReferenceRows(fixed, {});
+  for (const row of withRecord)
+    assert.ok(
+      all.some(
+        (entry) =>
+          entry.path === row.path &&
+          entry.commit === row.commit &&
+          entry.sha256 === row.sha256,
+      ),
+      row.path,
+    );
+  assert.equal(K66_S3_REVIEW.commit.slice(0, 8), "2ee32ac1");
+  assert.equal(
+    K66_S3_REVIEW.sha256,
+    "24f0f791f2aee0bbdcc0b4e2706d0068fdeb4ac1cab649d485d7b02b19402543",
+  );
+  // B1-2, B1-3, B1-4, B2-2, B3-2: the corrected disclosures.
+  const limits = prep.k66Readings.limits;
+  assert.ok(!limits.includes("そのままの候補で束縛できる"));
+  assert.ok(
+    !limits.includes(
+      "草稿から確定版までの差分は草稿の範囲を明確にする・狭める側だけ",
+    ),
+  );
+  assert.ok(!limits.includes("製品のコードは変えていない。 (j)"));
+  assert.ok(limits.includes("S3 の B2-2"));
+  const g01 = prep.diagnosticRuns.find((run) => run.id === "G01-E2E");
+  for (const word of ["head.json", "--k66-commit", "品質判定 v2 の §0"])
+    assert.ok(g01.rule.includes(word), word);
+  // The procedure rule says the confirmation is on record, not expected.
+  assert.ok(prep.s4StagesRule.includes("確認 82119012"));
+  assert.ok(!prep.s4StagesRule.includes("再承認が得られなければ"));
+});
+
+test("S2 追補 #16: the K6/6 records hold the committed bytes at their commits (contracts and the implementation commit)", async (t) => {
+  const git = (...args) =>
+    execFileSync("git", args, {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: 64 * 1024 * 1024,
+    });
+  try {
+    git(
+      "cat-file",
+      "-e",
+      `${K66_CONFIRMATION_RECORDS.freezeRecord.commit}^{commit}`,
+    );
+    git("cat-file", "-e", `${K66_DEV_REHEARSALS.commit}^{commit}`);
+  } catch {
+    t.skip("shallow clone, or the contracts commits are not fetched");
+    return;
+  }
+  for (const row of k66FormalRows()) {
+    const bytes = execFileSync("git", ["show", `${row.commit}:${row.path}`], {
+      cwd: repoRoot,
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    assert.equal(sha256(bytes), row.sha256, `${row.path} at ${row.commit}`);
+  }
+  // The dev rehearsals' SHA256SUMS lists the five other files' digests.
+  const sums = git(
+    "show",
+    `${K66_DEV_REHEARSALS.commit}:${K66_DEV_REHEARSALS.directory}SHA256SUMS`,
+  );
+  for (const [name, digest] of Object.entries(K66_DEV_REHEARSALS.files))
+    if (name !== "SHA256SUMS")
+      assert.ok(sums.includes(`${digest}  ${name}`), name);
+  // The quality verdict v2's file in the contracts commit starts as v2.
+  assert.ok(
+    git(
+      "show",
+      `${K66_QUALITY_VERDICT_V2.v2.commit}:${K66_QUALITY_VERDICT_V2.v2.path}`,
+    ).includes("確定版"),
+  );
+  // The freeze record names the freeze commit and the draft's SHA-256.
+  const record = git(
+    "show",
+    `${K66_CONFIRMATION_RECORDS.freezeRecord.commit}:${K66_CONFIRMATION_RECORDS.freezeRecord.path}`,
+  );
+  assert.ok(record.includes(CONTRACTS.k66.freezeCommit));
+  assert.ok(record.includes(CONTRACTS.k66.sha256));
+  // The v2 implementation commit holds the verdict's two files. They are no
+  // longer the worktree's bytes: prereg v3 replaced the implementation (its
+  // commit and bytes are K67_QUALITY_VERDICT_V3's, checked below).
+  for (const file of [
+    "scripts/quality/nir1-graph-eval/quality-verdict.mjs",
+    "scripts/quality/nir1-graph-eval/quality-verdict-cli.mjs",
+  ])
+    assert.ok(
+      execFileSync(
+        "git",
+        ["show", `${K66_QUALITY_VERDICT_V2.implementationCommit}:${file}`],
+        { cwd: repoRoot, maxBuffer: 64 * 1024 * 1024 },
+      ).length > 0,
+      file,
+    );
+});
+
+test("品質判定 v3: 確定版（contracts 160f5fa5、SHA-256 b6166ed2…）と確認の記録の path・commit・sha256 を固定し、実装 commit の 3 file の bytes は worktree のものと一致する", () => {
+  const { v3, confirmationRecord, implementationFiles, implementationCommit } =
+    K67_QUALITY_VERDICT_V3;
+  assert.equal(
+    v3.path,
+    "docs/plans/nir1-cp4-records/quality-verdict-prereg-v3.md",
+  );
+  assert.equal(v3.commit, "160f5fa50e3434f03d253afcf872566f775a7641");
+  assert.match(v3.sha256, /^b6166ed2/u);
+  assert.equal(confirmationRecord.commit, v3.commit);
+  assert.match(confirmationRecord.sha256, /^d6db5d3a/u);
+  // The three files the CLI binds (`IMPLEMENTATION_FILES`) are the ones fixed.
+  assert.deepEqual(
+    [...implementationFiles],
+    [
+      "scripts/quality/nir1-graph-eval/quality-verdict.mjs",
+      "scripts/quality/nir1-graph-eval/quality-evidence-items.mjs",
+      "scripts/quality/nir1-graph-eval/quality-verdict-cli.mjs",
+    ],
+  );
+  // The implementation commit holds them, and they are the worktree's bytes
+  // (S2 追補 and S4a do not change them; a rebase takes the commit again).
+  for (const file of implementationFiles)
+    assert.equal(
+      sha256(
+        execFileSync("git", ["show", `${implementationCommit}:${file}`], {
+          cwd: repoRoot,
+          maxBuffer: 64 * 1024 * 1024,
+        }),
+      ),
+      sha256(readFileSync(path.join(repoRoot, file))),
+      file,
+    );
+  // The implementation commit is the commit that last changed the three files
+  // (the CLI refuses any other `--impl-commit`: assertV3Bound). A later change
+  // to one of them moves it, and this constant is taken again in the last
+  // commit of the branch (a commit that does not touch the three files).
+  assert.equal(
+    execFileSync(
+      "git",
+      ["log", "-1", "--format=%H", "HEAD", "--", ...implementationFiles],
+      { cwd: repoRoot, encoding: "utf8" },
+    ).trim(),
+    implementationCommit,
+  );
+  // The contracts commit, when this checkout has it, holds the confirmed bytes
+  // (a clone without the contracts branch skips this: the pinned digest above
+  // is what the formal gate checks).
+  const contracts = (() => {
+    try {
+      return execFileSync("git", ["show", `${v3.commit}:${v3.path}`], {
+        cwd: repoRoot,
+        maxBuffer: 64 * 1024 * 1024,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch {
+      return null;
+    }
+  })();
+  if (contracts !== null) assert.equal(sha256(contracts), v3.sha256);
+});
+
+test("S2 追補 #16: parseK66Freeze reads the three fields once each from the K66_FREEZE literal only, and the worktree's constants.mjs parses to CONTRACTS.k66", () => {
+  const rows = {
+    sha256: `  sha256: "${"1".repeat(64)}",`,
+    confirmedCommit: `  confirmedCommit: "${"2".repeat(40)}",`,
+    freezeCommit: `  freezeCommit: "${"3".repeat(40)}",`,
+  };
+  const text = [
+    "export const K66_FREEZE = Object.freeze({",
+    '  path: "docs/plans/x.md",',
+    rows.sha256,
+    "  /** a comment */",
+    rows.confirmedCommit,
+    rows.freezeCommit,
+    "});",
+  ].join("\n");
+  assert.deepEqual(parseK66Freeze(text), {
+    sha256: "1".repeat(64),
+    confirmedCommit: "2".repeat(40),
+    freezeCommit: "3".repeat(40),
+  });
+  for (const changed of [
+    text.replace("K66_FREEZE", "K65_FREEZE"),
+    text.replace("confirmedCommit", "confirmed"),
+    text.replace(
+      rows.freezeCommit,
+      `${rows.freezeCommit}\n${rows.freezeCommit}`,
+    ),
+    text.replace("2".repeat(40), "2".repeat(39)),
+    text.replace("1".repeat(64), "1".repeat(63)),
+    `export const K65_FREEZE = Object.freeze({\n${rows.sha256}\n${rows.confirmedCommit}\n${rows.freezeCommit}\n});\n${text.replace(`${rows.freezeCommit}\n`, "")}`,
+  ])
+    assert.equal(parseK66Freeze(changed), undefined, changed);
+  // The worktree's constants.mjs: K66_FREEZE parses and equals CONTRACTS.k66.
+  const parsed = parseK66Freeze(
+    readFileSync(path.join(repoRoot, K66_FREEZE_SOURCE.path), "utf8"),
+  );
+  assert.deepEqual(parsed, {
+    sha256: CONTRACTS.k66.sha256,
+    confirmedCommit: CONTRACTS.k66.confirmedCommit,
+    freezeCommit: CONTRACTS.k66.freezeCommit,
+  });
+});
+
+test("S4a（7 回目、S2 追補 #16）: the author's declaration discloses K6/6's readings chosen after s6r1 and the dev rehearsals, the failure and the limits, and the earlier rows stay", async () => {
+  const declaration = await json(OBSERVATION_PREP_FILES.authorDeclaration);
+  assert.deepEqual(authorDeclarationErrors(declaration), []);
+  const rows = Object.fromEntries(
+    declaration.readingsChosenAfterDevObservation.map((row) => [row.id, row]),
+  );
+  const expected = {
+    "k66-readings-after-s6r1": [
+      "56fb4fad",
+      "1e6ede44",
+      "e704f28f",
+      "ユーザーの選択を経ていない",
+    ],
+    "k66-quality-verdict-v2-after-s6r1": [
+      "8b2a5daf",
+      "integrator",
+      "ユーザーの確認の対象ではない",
+      "起案者が置いた読み",
+      // S2 追補 #17 (S3's B1-4): the loosening, the literal exclusion, C3.
+      "D2・D3 は s6r1 の条件 5 の (a) の fail を消す方向の緩和",
+      "草稿 D4 の字義からの除外",
+      "C3",
+      "forbiddenSceneIds",
+    ],
+    "k66-harness-and-rehearsal-choices": [
+      "K66_FREEZE",
+      "予行 3→4→5",
+      "予行 6",
+      "integrator の判断",
+      "30/130",
+    ],
+  };
+  for (const [id, words] of Object.entries(expected)) {
+    const text = `${rows[id].reading} ${rows[id].chosenBy} ${rows[id].basis}`;
+    for (const word of words) assert.ok(text.includes(word), `${id} ${word}`);
+    assert.ok(rows[id].basis.includes("見た後"), id);
+    for (const field of ["chosenBy", "basis"]) {
+      const mutated = clone(declaration);
+      mutated.readingsChosenAfterDevObservation.find((row) => row.id === id)[
+        field
+      ] = " ";
+      assert.ok(
+        authorDeclarationErrors(mutated).some((e) =>
+          /readingsChosenAfterDevObservation must list/u.test(e),
+        ),
+        `${id} ${field}`,
+      );
+    }
+  }
+  // The three rows dated 2026-11-08: the failure, S2 追補 #16 and what was
+  // read, the limits, and (S2 追補 #17) the S3 9th review's reflection.
+  const rows1108 = declaration.revisions.filter(
+    (row) => row.at === "2026-11-08",
+  );
+  assert.equal(rows1108.length, 4);
+  // S4a（9 回目）adds two rows dated 2026-11-16 after these, S2 追補 #19
+  // (S3 10th's reflection) a third and S2 追補 #20 (the S3 recheck and setup's
+  // quiesce) a fourth and S2 追補 #21 (the S3 third recheck) a fifth and
+  // S2 追補 #22 (the S3 fourth recheck) a sixth and the merges' row (②③④) a
+  // seventh and a correction row (after the push) an eighth and the ⑤-before
+  // correction row a ninth.
+  assert.equal(declaration.revisions.at(-12), rows1108[3]);
+  for (const word of [
+    "S2 追補 #16",
+    "DR-CP4-S4-10",
+    "1e0200b7a419e0e713ca15d6e52b2bbe14ffe523",
+    "63bc9b903d5b7dbba3533ea32da9bdd7fe649861",
+    "fb9973e4",
+    "7652a86e2252eec55a22143921c33f81a481e48c",
+    "追補の作者の申告ではない",
+    "bytes を変えていないもの",
+    "読んでいないもの",
+    "S3 の 9 回目は K6/6 の追補",
+    // S2 追補 #17 (S3's B1-2): the product changes after 63bc9b90 are not
+    // "unchanged"; the branch's own commits are.
+    "製品のコードはこの列に含めない",
+    "#828",
+    "#831",
+    "51 file",
+    "#839",
+    "git log --first-parent --no-merges e3721221..HEAD",
+  ])
+    assert.ok(rows1108[0].reason.includes(word), word);
+  assert.ok(!rows1108[0].reason.includes("CONTRACTS.k64、製品のコード。"));
+  for (const word of [
+    "R-6",
+    "R-7",
+    "163/270",
+    "56fb4fad",
+    "1e6ede44",
+    "e704f28f",
+    "parentContributed",
+    "完全な盲検ではなかった",
+    "予行 1〜6",
+    "8eb23fa6",
+    "排除できない",
+    "pin の外",
+    "PushEvent",
+    "新しい S4 の結果だけ",
+    "6b47c177",
+    "availability.mjs",
+    "join.mjs",
+    "17 file",
+    "(9)",
+    // S2 追補 #17: the confirmation is on record; the question left the
+    // product changes out; the verdict v2's loosening and literal exclusion;
+    // rehearsal 3.
+    "82119012",
+    "#828〜#831 の製品の変更は示さなかった",
+    "D2・D3 は s6r1 の条件 5 の (a) の fail を消す方向に働く緩和",
+    "草稿 D4 の字義からの除外",
+    "C3",
+    "予行 5 の G-08/chronicle-index-unusable の予告の FAIL を見た後",
+    "30/130",
+    "k66-detection-2026-11-08",
+  ])
+    assert.ok(rows1108[1].reason.includes(word), word);
+  assert.ok(!rows1108[1].reason.includes("再承認が要る見込み"));
+  for (const word of [
+    "S3 の 9 回目",
+    "2ee32ac1b4f88638319673535e657244200c1ef4",
+    "24f0f791f2aee0bbdcc0b4e2706d0068fdeb4ac1cab649d485d7b02b19402543",
+    "changes-required",
+    "B1-1",
+    "B1-2",
+    "B2-1",
+    "B2-2",
+    "S4:k66-detection-record",
+    "placeholder は 22 個",
+    "S3 の再確認",
+    "追補の作者の申告ではない",
+  ])
+    assert.ok(rows1108[2].reason.includes(word), word);
+  // The fourth row: the master and contracts merges (追記 4).
+  for (const word of [
+    "8caecc7f",
+    "0f050d74",
+    "918d3def",
+    "1c821c4b",
+    "#832",
+    "#839",
+    "取り込んだ bytes は S3 が見ていない",
+    "追補の作者の申告ではない",
+  ])
+    assert.ok(rows1108[3].reason.includes(word), word);
+  // The scope names the seventh re-freeze's observations.
+  for (const word of [
+    "DR-CP4-S4-10",
+    "163/270",
+    "k66-*",
+    "graphRuntimeObservedBeforeFreeze: false",
+  ])
+    assert.ok(declaration.graphRuntimeOutputObservedScope.includes(word), word);
+  // Earlier rows stay as written (the new rows add, never edit).
+  assert.ok(
+    declaration.revisions
+      .slice(0, -7)
+      .some((row) => row.reason.includes("確認の台帳の形の記録ではない")),
+  );
+  assert.ok(
+    declaration.revisions
+      .slice(0, -7)
+      .some((row) => row.reason.includes("S4a（6 回目）で開示する限界")),
+  );
+  // S2's bound author declaration is the file this test reads.
+  assert.equal(
+    declaration.graphRuntimeOutputObserved,
+    false,
+    "the declaration is the S2 author's, not the builder's",
+  );
+});
+
+test("S2 追補 #18（DR-CP4-P-11）: S2 binds K6/7 (contracts.k67 and its confirmation, the freeze record, the eight answers after it), k67Readings disclose (a)〜(n), s4StagesRule carries (k), the values stay K6/5's, and S2 is still a draft", async () => {
+  const ctx = await context();
+  const prep = await json(OBSERVATION_PREP_FILES.prep);
+  const check = (copy) => observationPrepErrors(copy, ctx);
+  assert.deepEqual(check(prep), []);
+  assert.equal(prep.status, "frozen-before-observation");
+  assert.notEqual(prep.review, null);
+  assert.deepEqual(prep.placeholders, []);
+  // The /7 row: the committed bytes, the commit that last changed them, the
+  // freeze; the same values as the harness's K67_FREEZE (a test holds the
+  // validator's CONTRACTS.k67 and the harness constants together).
+  const k67 = prep.contracts.k67;
+  for (const field of [
+    "draftRef",
+    "contractId",
+    "path",
+    "sha256",
+    "confirmedCommit",
+    "freezeCommit",
+  ])
+    assert.equal(k67[field], CONTRACTS.k67[field], field);
+  for (const field of ["path", "sha256", "draftRef", "contractId"])
+    assert.equal(k67[field], K67_FREEZE[field], field);
+  assert.equal(k67.confirmedCommit, K67_FREEZE.confirmedCommit);
+  assert.equal(k67.freezeCommit, K67_FREEZE.freezeCommit);
+  // /7 stands on /4, /5 and /6 (all stay; K6/7 does not change a value).
+  assert.equal(prep.contracts.k66.sha256, CONTRACTS.k66.sha256);
+  assert.equal(prep.contracts.k65.sha256, CONTRACTS.k65.sha256);
+  assert.equal(prep.contracts.k64.sha256, CONTRACTS.k64.sha256);
+  for (const mutate of [
+    (p) => delete p.contracts.k67,
+    (p) => (p.contracts.k67.sha256 = flip(k67.sha256)),
+    (p) => (p.contracts.k67.draftRef = "nir1-final-request-eval-proposal/6"),
+    (p) => (p.contracts.k67.contractId = "other"),
+    (p) => (p.contracts.k67.path = "docs/plans/x.md"),
+    (p) => (p.contracts.k67.confirmedCommit = k67.freezeCommit),
+    (p) => (p.contracts.k67.freezeCommit = k67.confirmedCommit),
+    (p) => (p.contracts.k67.freezeCommit = null),
+  ])
+    detects(prep, check, mutate, /contracts\.k67 must be the K6\/7 bytes/u);
+  // The confirmation record (at the freeze commit) and the freeze record, each
+  // bound by file, commit and SHA-256.
+  const confirmation = k67.confirmation;
+  assert.equal(confirmation.contract, "K6/7");
+  for (const word of [
+    K67_CONFIRMATION_RECORDS.graphEvalProcedure.path,
+    K67_CONFIRMATION_RECORDS.graphEvalProcedure.commit,
+    K67_CONFIRMATION_RECORDS.graphEvalProcedure.sha256,
+  ])
+    assert.ok(confirmation.record.includes(word), word);
+  for (const word of [
+    K67_CONFIRMATION_RECORDS.freezeRecord.path,
+    K67_CONFIRMATION_RECORDS.freezeRecord.commit,
+    CONTRACTS.k67.freezeCommit,
+  ])
+    assert.ok(confirmation.freezeRecord.includes(word), word);
+  assert.equal(
+    K67_CONFIRMATION_RECORDS.graphEvalProcedure.commit,
+    CONTRACTS.k67.freezeCommit,
+    "the K6/7 confirmation record's commit is the freeze commit",
+  );
+  for (const mutate of [
+    (p) => delete p.contracts.k67.confirmation,
+    (p) => (p.contracts.k67.confirmation.contract = "K6/6"),
+    (p) => delete p.contracts.k67.confirmation.confirmedAt,
+    (p) =>
+      (p.contracts.k67.confirmation.record =
+        p.contracts.k67.confirmation.record.replace("b9559a22", "00000000")),
+    (p) =>
+      (p.contracts.k67.confirmation.record =
+        p.contracts.k67.confirmation.record.replace(
+          /SHA-256 7eb40f8c/u,
+          "SHA-256 0000000",
+        )),
+    (p) =>
+      (p.contracts.k67.confirmation.record =
+        p.contracts.k67.confirmation.record.replace(
+          "user-confirmation-2026-11-15-k67-graph-eval-procedure.md",
+          "x.md",
+        )),
+    (p) =>
+      (p.contracts.k67.confirmation.freezeRecord =
+        p.contracts.k67.confirmation.freezeRecord.replace(
+          "k67-freeze-record.md",
+          "x.md",
+        )),
+    (p) =>
+      (p.contracts.k67.confirmation.freezeRecord =
+        p.contracts.k67.confirmation.freezeRecord.replace(
+          "ba1e1a05",
+          "00000000",
+        )),
+    (p) => (p.contracts.k67.confirmation.intoReview = ""),
+  ])
+    detects(prep, check, mutate, /contracts\.k67\.confirmation must name/u);
+  // The seven answers after K6/7: file, commit, SHA-256, topic and date (the
+  // fifth, 7361041f, is S3 10th's B1-1: the R5 closure's 11 files and the dev
+  // gate's drift_at_query 1; the sixth, 337ff239, is S2 追補 #20: setup's
+  // quiesce goes into the ninth S4 and PUB-G's (A) items are begun; the
+  // seventh, 516bb3fe, is the 9 回目の S4 の ⑥: the eleven detection-power gaps
+  // are closed by adding tests).
+  assert.equal(confirmation.additional.length, 8);
+  assert.deepEqual(
+    confirmation.additional.map((row) => row.commit.slice(0, 8)),
+    [
+      "fd1f69ce",
+      "f7ea87a6",
+      "235e0c67",
+      "7a03eaf9",
+      "7361041f",
+      "337ff239",
+      "516bb3fe",
+      "448a5956",
+    ],
+  );
+  // 9 回目の S4 の ⑧ の前: the eighth answer (448a5956, the R5 closure's 14 files).
+  assert.ok(
+    confirmation.additional[7].topic.includes("14 file で前回の記録を使う"),
+  );
+  assert.ok(
+    confirmation.additional[7].topic.includes("14 file の外が変わっていたら"),
+  );
+  assert.equal(
+    confirmation.additional[7].sha256,
+    "5becc8cda99f92c2c7036d1951d4cfb38b43a19ef30965302cddaa3f32b186c7",
+  );
+  assert.ok(confirmation.additional[6].topic.includes("欠け 11 件"));
+  assert.ok(confirmation.additional[6].topic.includes("試験を足して"));
+  assert.equal(
+    confirmation.additional[6].sha256,
+    "f70e443a8aac4c660bd334dfddb5bd33f7e152d981125b79707ec9a3c4424d98",
+  );
+  assert.ok(confirmation.additional[4].topic.includes("11 file"));
+  assert.ok(confirmation.additional[4].topic.includes("drift_at_query"));
+  assert.ok(confirmation.additional[5].topic.includes("setup の静止"));
+  assert.equal(
+    confirmation.additional[5].sha256,
+    "ad89ebfb4d04d324d2b022526f4c7aaa83bb8c12c4f0e8a88de6ecc4083803d1",
+  );
+  assert.ok(confirmation.additionalNote.includes("additional の 8 行"));
+  assert.ok(confirmation.intoReview.includes("7361041f"));
+  for (const mutate of [
+    (p) => p.contracts.k67.confirmation.additional.pop(),
+    (p) => (p.contracts.k67.confirmation.additional[0].sha256 = "0".repeat(64)),
+    (p) => (p.contracts.k67.confirmation.additional[1].commit = "0".repeat(40)),
+    (p) =>
+      (p.contracts.k67.confirmation.additional[2].record = "docs/plans/x.md"),
+    (p) => delete p.contracts.k67.confirmation.additional[3].topic,
+    (p) => (p.contracts.k67.confirmation.additional[4].sha256 = "0".repeat(64)),
+    (p) => delete p.contracts.k67.confirmation.additional[4].topic,
+    // S2 追補 #20: the sixth answer (contracts 337ff239, setup's quiesce).
+    (p) => (p.contracts.k67.confirmation.additional[5].sha256 = "0".repeat(64)),
+    (p) => (p.contracts.k67.confirmation.additional[5].commit = "0".repeat(40)),
+    (p) => delete p.contracts.k67.confirmation.additional[5].topic,
+    // 9 回目の S4 の ⑥: the seventh answer (contracts 516bb3fe, the detection gaps).
+    (p) => (p.contracts.k67.confirmation.additional[6].sha256 = "0".repeat(64)),
+    (p) => (p.contracts.k67.confirmation.additional[6].commit = "0".repeat(40)),
+    (p) => delete p.contracts.k67.confirmation.additional[6].topic,
+    (p) => (p.contracts.k67.confirmation.additional[7].sha256 = "0".repeat(64)),
+    (p) => (p.contracts.k67.confirmation.additional[7].commit = "0".repeat(40)),
+    (p) => delete p.contracts.k67.confirmation.additional[7].topic,
+    (p) => delete p.contracts.k67.confirmation.additional[0].confirmedAt,
+    (p) => delete p.contracts.k67.confirmation.additionalNote,
+  ])
+    detects(
+      prep,
+      check,
+      mutate,
+      /contracts\.k67\.confirmation\.additional must be the eight answers/u,
+    );
+  // k67Readings: the rule and the limits (a)〜(n).
+  detects(prep, check, (p) => delete p.k67Readings, /k67Readings is required/u);
+  detects(
+    prep,
+    check,
+    (p) => (p.k67Readings.status = " "),
+    /k67Readings\.rule must bind/u,
+  );
+  for (const word of K67_RULE_WORDS) {
+    assert.ok(prep.k67Readings.rule.includes(word), word);
+    detects(
+      prep,
+      check,
+      (p) => (p.k67Readings.rule = p.k67Readings.rule.replaceAll(word, "")),
+      /k67Readings\.rule must bind/u,
+    );
+  }
+  assert.equal(K67_LIMIT_WORDS.length, 100);
+  for (const word of K67_LIMIT_WORDS) {
+    assert.ok(prep.k67Readings.limits.includes(word), word);
+    detects(
+      prep,
+      check,
+      (p) => (p.k67Readings.limits = p.k67Readings.limits.replaceAll(word, "")),
+      /k67Readings\.limits must disclose/u,
+    );
+  }
+  for (const letter of "abcdefghijklmn")
+    assert.ok(
+      prep.k67Readings.limits.includes(` (${letter}) `) ||
+        prep.k67Readings.limits.startsWith(`(${letter}) `),
+      letter,
+    );
+  // The five loosenings are five (R-11 does not exist): the limits quote
+  // "R-8〜R-13" only to say it is not six.
+  assert.ok(prep.k67Readings.limits.includes("6 つではない"));
+  // The procedure: (k) the ninth re-freeze, and the K6/7 exception to "only
+  // narrowing after an observation".
+  assert.ok(prep.s4StagesRule.includes("(k) 9 回目の凍結のやり直し"));
+  assert.ok(prep.k64Procedure.promotion[2].includes("K6/7 もこの規則の例外"));
+  // No value changed: K6/7 keeps the v2 procedure file's values.
+  assert.equal(prep.k64Procedure.formal.version, "v2");
+  assert.equal(prep.k64Procedure.values.dMs, 40);
+  assert.equal(prep.k64Procedure.values.bMs, 54.2);
+  assert.equal(prep.k64Procedure.values.hybridP95LimitMs, 94.2);
+  // The fills are consumed: the ninth S4b put the ninth S4's records in the
+  // fields (the seventh's records no longer hold).
+  assert.ok(prep.r5Gate.k67DetectionRecord.includes("9 回目"));
+  assert.ok(prep.r5Gate.syntheticDetection.record.includes("9 回目"));
+  assert.ok(prep.r5Gate.k65DetectionRecord.includes("9 回目"));
+  assert.ok(prep.r5Gate.k66DetectionRecord.includes("9 回目"));
+  assert.ok(prep.r5Gate.r5CheckRecord.includes("7a03eaf9"));
+  assert.ok(prep.r5Gate.r5CheckRecord.includes("11 file"));
+  // S3 10th's B1-1: the 11 files are confirmed (7361041f), not "to be asked";
+  // the 14 files are confirmed too (448a5956).
+  assert.ok(prep.r5Gate.r5CheckRecord.includes("7361041f"));
+  assert.ok(prep.r5Gate.r5CheckRecord.includes("14 file で前回の記録を使う"));
+  assert.ok(!prep.r5Gate.r5CheckRecord.includes("再確認が要る"));
+  // The K6/7 detection record is a placeholder in a draft and bound.
+  const draftS2 = await draftPrep();
+  assert.equal(draftS2.r5Gate.k67DetectionRecord, "S4:k67-detection-record");
+  for (const mutate of [
+    (p) => (p.r5Gate.k67DetectionRecord = ""),
+    (p) => (p.r5Gate.k67DetectionRecord = "S4:other-record"),
+    (p) => delete p.r5Gate.k67DetectionRecord,
+    (p) => delete p.r5Gate.k67DetectionRecordRule,
+  ])
+    detects(
+      draftS2,
+      check,
+      mutate,
+      /r5Gate\.k67DetectionRecord must locate the K6\/7 detection-power record/u,
+    );
+  // The G-01 diagnostic's rule carries the head.k67 sentence (and still the
+  // K6/6 words an earlier test holds).
+  const g01 = prep.diagnosticRuns.find((row) => row.id === "G01-E2E");
+  for (const word of ["--k67-commit", "head.k67", "--k66-commit"])
+    assert.ok(g01.rule.includes(word), word);
+});
+
+test("S2 追補 #18: a frozen record carries the K6/7 row and scope and compares contracts.k67 with the pinned K67_FREEZE; the formal rows hold K6/7's records", async () => {
+  const ctx = await context();
+  const prep = await json(OBSERVATION_PREP_FILES.prep);
+  const { fixed, frozenCtx } = await frozenRecord(ctx);
+  const frozenCheck = (copy) => observationPrepErrors(copy, frozenCtx);
+  assert.deepEqual(frozenCheck(fixed), []);
+  // K6/7's row in review.userConfirmations.
+  detects(
+    fixed,
+    frozenCheck,
+    (p) =>
+      (p.review.userConfirmations = p.review.userConfirmations.filter(
+        (row) => row.contract !== "K6/7",
+      )),
+    /review\.userConfirmations must carry the K6\/7 row/u,
+  );
+  const at67 = (p) =>
+    p.review.userConfirmations.find((row) => row.contract === "K6/7");
+  for (const mutate of [
+    (p) => (at67(p).sha256 = "a".repeat(64)),
+    (p) => (at67(p).draftRef = "nir1-final-request-eval-proposal/6"),
+    (p) => (at67(p).contractId = "other"),
+    (p) => (at67(p).source = "docs/plans/x.md"),
+    (p) => delete at67(p).confirmedAt,
+  ])
+    detects(
+      fixed,
+      frozenCheck,
+      mutate,
+      /review\.userConfirmations must carry the K6\/7 row/u,
+    );
+  for (const word of ["K6/7", "R-8", "R-9", "R-10", "R-12", "R-13", "FR-8"])
+    detects(
+      fixed,
+      frozenCheck,
+      (p) =>
+        (p.review.userConfirmationsScope =
+          p.review.userConfirmationsScope.replaceAll(word, "")),
+      /userConfirmationsScope must state the K6\/7 confirmation's scope/u,
+    );
+  // The five answers after K6/7 are rows and the scope names them.
+  for (const row of K67_CONFIRMATION_RECORDS.additional) {
+    detects(
+      fixed,
+      frozenCheck,
+      (p) =>
+        (p.review.userConfirmations = p.review.userConfirmations.filter(
+          (entry) => !String(entry.source).includes(row.record),
+        )),
+      new RegExp(
+        `review\\.userConfirmations must carry the confirmation ${row.commit.slice(0, 8)}`,
+        "u",
+      ),
+    );
+    detects(
+      fixed,
+      frozenCheck,
+      (p) =>
+        (p.review.userConfirmationsScope =
+          p.review.userConfirmationsScope.replaceAll(
+            row.commit.slice(0, 8),
+            "",
+          )),
+      new RegExp(
+        `review\\.userConfirmations must carry the confirmation ${row.commit.slice(0, 8)}`,
+        "u",
+      ),
+    );
+  }
+  // contracts.k67 is the pinned constants.mjs K67_FREEZE, field by field.
+  const harness = frozenCtx.harnessK67Freeze;
+  assert.deepEqual(
+    {
+      sha256: fixed.contracts.k67.sha256,
+      confirmedCommit: fixed.contracts.k67.confirmedCommit,
+      freezeCommit: fixed.contracts.k67.freezeCommit,
+    },
+    {
+      sha256: harness.sha256,
+      confirmedCommit: harness.confirmedCommit,
+      freezeCommit: harness.freezeCommit,
+    },
+  );
+  for (const field of K67_FREEZE_SOURCE.fields)
+    assert.ok(
+      observationPrepErrors(fixed, {
+        ...frozenCtx,
+        harnessK67Freeze: {
+          ...harness,
+          [field]: field === "sha256" ? "e".repeat(64) : "e".repeat(40),
+        },
+      }).some((e) =>
+        e.includes(
+          `contracts.k67.${field} must be the pinned harness's K67_FREEZE`,
+        ),
+      ),
+      field,
+    );
+  // Unreadable pinned bytes (the pin predates K67_FREEZE) close the check; a
+  // draft is not compared (S4b re-pins constants.mjs). The committed draft's
+  // context has no K67_FREEZE at the pin yet, so it is exactly this case.
+  assert.ok(
+    observationPrepErrors(fixed, {
+      ...frozenCtx,
+      harnessK67Freeze: null,
+    }).some((e) => /K67_FREEZE.*unreadable/u.test(e)),
+  );
+  assert.ok(
+    observationPrepErrors(fixed, {
+      ...frozenCtx,
+      harnessK67Freeze: {
+        ...harness,
+        source: { ...harness.source, sha256: "d".repeat(64) },
+      },
+    }).some((e) => /constants\.mjs must be the bytes/u.test(e)),
+  );
+  assert.deepEqual(
+    observationPrepErrors(await draftPrep(), {
+      ...ctx,
+      harnessK67Freeze: null,
+    }).filter((e) => /K67_FREEZE/u.test(e)),
+    [],
+  );
+  // The K6/7 detection record is located when frozen.
+  for (const text of [
+    "docs/plans/x.md",
+    "docs/plans/x.md（commit abc、file の SHA-256 def）",
+    `（commit ${"a".repeat(40)}、file の SHA-256 ${"c".repeat(64)}）`,
+  ])
+    detects(
+      fixed,
+      frozenCheck,
+      (p) => (p.r5Gate.k67DetectionRecord = text),
+      /r5Gate\.k67DetectionRecord must start with/u,
+    );
+  detects(
+    fixed,
+    frozenCheck,
+    (p) => (p.r5Gate.k67DetectionRecord = "S4:k67-detection-record"),
+    /r5Gate\.k67DetectionRecord must locate/u,
+  );
+  // The formal gate's rows: the K6/7 draft at the freeze commit, the
+  // confirmation and freeze records, the quality verdict v3 and its fixing
+  // record, the five answers, the S3 (10th) review record, and the located
+  // detection record.
+  const rows = k67FormalRows(fixed);
+  assert.deepEqual(
+    rows.slice(0, 5).map((row) => [row.path, row.commit.slice(0, 8)]),
+    [
+      ["docs/plans/nir1-final-request-eval-proposal-7-draft.md", "b9559a22"],
+      [K67_CONFIRMATION_RECORDS.graphEvalProcedure.path, "b9559a22"],
+      [K67_CONFIRMATION_RECORDS.freezeRecord.path, "ba1e1a05"],
+      [K67_QUALITY_VERDICT_V3.v3.path, "160f5fa5"],
+      [K67_QUALITY_VERDICT_V3.confirmationRecord.path, "160f5fa5"],
+    ],
+  );
+  // The sixth answer after K6/7 (337ff239, S2 追補 #20) is one more row, and
+  // so is the seventh (516bb3fe, ⑥) and the S3 2nd〜5th checks (74e4d8df, ⑥).
+  assert.equal(rows.length, 5 + 8 + 1 + 4 + 1);
+  assert.deepEqual(
+    [rows[13].path, rows[13].commit, rows[13].sha256],
+    [K67_S3_REVIEW.path, K67_S3_REVIEW.commit, K67_S3_REVIEW.sha256],
+  );
+  assert.deepEqual(
+    rows.slice(14, 18).map((row) => [row.path, row.commit, row.sha256]),
+    K67_S3_REVIEW.rechecks.map((row) => [row.path, row.commit, row.sha256]),
+  );
+  assert.equal(K67_S3_REVIEW.commit.slice(0, 8), "4aa34626");
+  assert.equal(
+    K67_S3_REVIEW.sha256,
+    "fba38a31130057959eee7dd6447619a7ffbd8604712130a802284702baa28d28",
+  );
+  assert.equal(rows[0].sha256, CONTRACTS.k67.sha256);
+  assert.equal(k67FormalRows(prep).length, 5 + 8 + 1 + 4 + 1);
+  assert.equal(
+    k67FormalRows(await draftPrep()).length,
+    5 + 8 + 1 + 4,
+    "a draft has no located record",
+  );
+  const all = formalReferenceRows(fixed, {});
+  for (const row of rows)
+    assert.ok(
+      all.some(
+        (entry) =>
+          entry.path === row.path &&
+          entry.commit === row.commit &&
+          entry.sha256 === row.sha256,
+      ),
+      row.path,
+    );
+});
+
+test("S2 追補 #18: parseK67Freeze reads the three fields once each from the K67_FREEZE literal only, and the worktree's constants.mjs parses to CONTRACTS.k67", () => {
+  const rows = {
+    sha256: `  sha256: "${"1".repeat(64)}",`,
+    confirmedCommit: `  confirmedCommit: "${"2".repeat(40)}",`,
+    freezeCommit: `  freezeCommit: "${"3".repeat(40)}",`,
+  };
+  const text = [
+    "export const K67_FREEZE = Object.freeze({",
+    '  path: "docs/plans/x.md",',
+    rows.sha256,
+    "  /** a comment */",
+    rows.confirmedCommit,
+    rows.freezeCommit,
+    "});",
+  ].join("\n");
+  assert.deepEqual(parseK67Freeze(text), {
+    sha256: "1".repeat(64),
+    confirmedCommit: "2".repeat(40),
+    freezeCommit: "3".repeat(40),
+  });
+  for (const changed of [
+    text.replace("K67_FREEZE", "K66_FREEZE"),
+    text.replace("confirmedCommit", "confirmed"),
+    text.replace(
+      rows.freezeCommit,
+      `${rows.freezeCommit}\n${rows.freezeCommit}`,
+    ),
+    text.replace("2".repeat(40), "2".repeat(39)),
+    text.replace("1".repeat(64), "1".repeat(63)),
+    `export const K66_FREEZE = Object.freeze({\n${rows.sha256}\n${rows.confirmedCommit}\n${rows.freezeCommit}\n});\n${text.replace(`${rows.freezeCommit}\n`, "")}`,
+  ])
+    assert.equal(parseK67Freeze(changed), undefined, changed);
+  // The worktree's constants.mjs: K67_FREEZE parses and equals CONTRACTS.k67.
+  const parsed = parseK67Freeze(
+    readFileSync(path.join(repoRoot, K67_FREEZE_SOURCE.path), "utf8"),
+  );
+  assert.deepEqual(parsed, {
+    sha256: CONTRACTS.k67.sha256,
+    confirmedCommit: CONTRACTS.k67.confirmedCommit,
+    freezeCommit: CONTRACTS.k67.freezeCommit,
+  });
+});
+
+test("9 回目の S4 の ⑥（S3 の 5 回目の確認の推奨 1〜3）: the 97 files master's merge (②) brought are 5 docs, 82 product and 10 quality-gate assets (92 outside docs), and the pins (74), closureExclusions (5) and boundFiles (6) — 85 paths — meet none of them", async (t) => {
+  let names;
+  try {
+    names = gitText([
+      "-c",
+      "core.quotepath=off",
+      "diff",
+      "--name-only",
+      "3948eeb2",
+      "f4fe9f25",
+    ])
+      .split("\n")
+      .filter(Boolean);
+  } catch {
+    t.skip("shallow clone: the master commits are not fetched");
+    return;
+  }
+  assert.equal(names.length, 97);
+  const outsideDocs = names.filter((file) => !file.startsWith("docs/"));
+  assert.equal(names.length - outsideDocs.length, 5);
+  const product = outsideDocs.filter((file) =>
+    /^(?:src|electron|src-tauri)\//u.test(file),
+  );
+  assert.equal(product.length, 82);
+  assert.deepEqual(
+    outsideDocs.filter((file) => !product.includes(file)).sort(),
+    [
+      "agent-tool-manifest.json",
+      "evals/fixtures/grounding-artifact.yaml",
+      "evals/fixtures/routing.yaml",
+      "evals/fixtures/tool-safety.yaml",
+      "evals/impact-map.yaml",
+      "evals/quality-manifest.yaml",
+      "policies/architecture/large-module-debt.json",
+      "scripts/quality/eval-fixtures.mjs",
+      "scripts/quality/eval-fixtures.test.mjs",
+      "scripts/quality/impact-map.mjs",
+    ],
+  );
+  assert.equal(outsideDocs.length, 92);
+  const prep = await json(OBSERVATION_PREP_FILES.prep);
+  const pinned = prep.setupReadings.source.pins.flatMap((pin) =>
+    pin.files.map((file) => file.path),
+  );
+  const excluded = prep.setupReadings.source.closureExclusions.map(
+    (row) => row.path,
+  );
+  const bound = prep.boundFiles.map((row) => row.path);
+  assert.equal(pinned.length, 74);
+  assert.equal(excluded.length, 5);
+  assert.equal(bound.length, 6);
+  const all = [...pinned, ...excluded, ...bound];
+  assert.equal(new Set(all).size, 85);
+  assert.deepEqual(
+    all.filter((file) => names.includes(file)),
+    [],
+  );
+  // The pins' count before ⑥ (④'s time) was 73 and 73 + 5 + 6 = 84; the
+  // disclosures say so (the limits name 85 after ⑥).
+  assert.ok(prep.k67Readings.limits.includes("84 path"));
+  assert.ok(prep.k67Readings.limits.includes("85 path"));
+  assert.ok(prep.k67Readings.limits.includes("92 file"));
+  assert.ok(!prep.k67Readings.limits.includes("計 82 file"));
+  // The three files both sides changed (3-way merge) are disclosed.
+  for (const file of [
+    "graph_tests.rs",
+    "evals/quality-manifest.yaml",
+    "docs/plans/nir1-continuation-2026-10.md",
+  ])
+    assert.ok(prep.k67Readings.limits.includes(file), file);
+});
+
+test("S2 追補 #18: the K6/7 records hold the committed bytes at their commits (contracts); a checkout without the contracts commits skips, and the commits become strict ancestors of the head only at the contracts merge (③)", async (t) => {
+  const git = (...args) =>
+    execFileSync("git", args, {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: 64 * 1024 * 1024,
+    });
+  try {
+    for (const commit of [
+      K67_CONFIRMATION_RECORDS.additional.at(-1).commit,
+      K67_CONFIRMATION_RECORDS.freezeRecord.commit,
+      K67_S3_REVIEW.commit,
+      ...K67_S3_REVIEW.rechecks.map((row) => row.commit),
+    ])
+      git("cat-file", "-e", `${commit}^{commit}`);
+  } catch {
+    // S3 10th's B3-5: once S2 is frozen the contracts commits must be there
+    // (the clone fetches the history), so a missing commit is no skip.
+    const prep = await json(OBSERVATION_PREP_FILES.prep);
+    assert.notEqual(
+      prep.status,
+      "frozen-before-observation",
+      "S2 is frozen but the contracts commits are not in this checkout",
+    );
+    t.skip("shallow clone, or the contracts commits are not fetched");
+    return;
+  }
+  for (const row of k67FormalRows()) {
+    const bytes = execFileSync("git", ["show", `${row.commit}:${row.path}`], {
+      cwd: repoRoot,
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    assert.equal(sha256(bytes), row.sha256, `${row.path} at ${row.commit}`);
+  }
+  // The freeze record names the freeze commit and the draft's SHA-256, and the
+  // freeze commit is the confirmation record's commit.
+  const record = git(
+    "show",
+    `${K67_CONFIRMATION_RECORDS.freezeRecord.commit}:${K67_CONFIRMATION_RECORDS.freezeRecord.path}`,
+  );
+  assert.ok(record.includes(CONTRACTS.k67.freezeCommit));
+  assert.ok(record.includes(CONTRACTS.k67.sha256));
+  assert.equal(
+    git("show", `${CONTRACTS.k67.freezeCommit}:${CONTRACTS.k67.path}`).length >
+      0,
+    true,
+  );
+});
+
+test("S4a（9 回目、S2 追補 #18）: the author's declaration discloses K6/7's readings chosen after s7r2, the quality verdict v3 design and the dev gate's choices, the facts of this re-freeze and the limits, and the earlier rows stay", async () => {
+  const declaration = await json(OBSERVATION_PREP_FILES.authorDeclaration);
+  assert.deepEqual(authorDeclarationErrors(declaration), []);
+  assert.equal(declaration.graphRuntimeOutputObserved, false);
+  const rows = Object.fromEntries(
+    declaration.readingsChosenAfterDevObservation.map((row) => [row.id, row]),
+  );
+  const expected = {
+    "k67-readings-after-s7r2": [
+      "5bbd6ebb",
+      "f628efb2",
+      "b9559a22",
+      "ユーザーの選択を経ていない",
+      "R-13",
+    ],
+    "k67-quality-verdict-v3-design": [
+      "160f5fa5",
+      "db7c1234",
+      "11d5e430",
+      "22e2fc29",
+      "3f977b32",
+      "fd1f69ce",
+      "ユーザーの選択を経ていない",
+      "緩和に当たりうる",
+    ],
+    "k67-harness-and-dev-ab-choices": [
+      "235e0c67",
+      "7361041f",
+      "数値の線を置かず",
+      "K6/7-N9′",
+    ],
+    // S2 追補 #22: the setup quiesce.
+    "setup-quiesce-after-dev": [
+      "337ff239",
+      "L-27",
+      "hd-g03h2",
+      "RETRY_DISPATCH_GRACE_MS",
+      "ユーザーの選択を経ていない",
+      "止まる側",
+      "freshness-settle",
+    ],
+  };
+  for (const [id, words] of Object.entries(expected)) {
+    const text = `${rows[id].reading} ${rows[id].chosenBy} ${rows[id].basis}`;
+    for (const word of words) assert.ok(text.includes(word), `${id} ${word}`);
+    assert.ok(rows[id].basis.includes("見た後"), id);
+    for (const field of ["chosenBy", "basis"]) {
+      const mutated = clone(declaration);
+      mutated.readingsChosenAfterDevObservation.find((row) => row.id === id)[
+        field
+      ] = " ";
+      assert.ok(
+        authorDeclarationErrors(mutated).some((e) =>
+          /readingsChosenAfterDevObservation must list/u.test(e),
+        ),
+        `${id} ${field}`,
+      );
+    }
+  }
+  // The two rows dated 2026-11-16: the facts of this re-freeze and what was
+  // read, and the limits (1)〜(13).
+  const rows1116 = declaration.revisions.filter(
+    (row) => row.at === "2026-11-16",
+  );
+  assert.equal(rows1116.length, 11);
+  assert.equal(declaration.revisions.at(-1), rows1116[10]);
+  for (const word of [
+    "S2 追補 #18",
+    "DR-CP4-S4-11",
+    "2a28e1a2c940ccf2b553c62f90cde074e87ac97a",
+    "f2f99b13e18bcf4dd84ff6778de56189a3e1ef9b",
+    "7a03eaf92a98eef4b4444bcbfda7f88c31f5e4e2",
+    "追補の作者の申告ではない",
+    "bytes を変えていないもの",
+    "読んでいないもの",
+    "製品のコードは不変ではない",
+    "445 file",
+    "db7c1234",
+    "44 file",
+    "11 file",
+    "evidence-fields.mjs",
+    "S3 は K6/7 の追補",
+    "s4a-draft.md",
+    "draft の調査による",
+  ])
+    assert.ok(rows1116[0].reason.includes(word), word);
+  for (const word of [
+    "S4a（9 回目）で開示する限界",
+    "R-8",
+    "R-9",
+    "R-10",
+    "R-12",
+    "R-13",
+    "R-11 は欠番",
+    "FR-8",
+    "7a〜7d",
+    "完全な盲検ではなかった",
+    "PR-3 単独には帰せない",
+    "+6.0",
+    "悪化なしとして進める",
+    "drift_at_query 1",
+    "W と begin→query は未測",
+    "db7c1234",
+    "(13)",
+    "前の限界",
+  ])
+    assert.ok(rows1116[1].reason.includes(word), word);
+  // The third row: S3 10th's reflection (S2 追補 #19).
+  for (const word of [
+    "S2 追補 #19",
+    "S3 の 10 回目の反映",
+    "4aa34626d42d67d692e591188c6ad95d0a280178",
+    "fba38a31130057959eee7dd6447619a7ffbd8604712130a802284702baa28d28",
+    "changes-required",
+    "B1-1",
+    "B1-2",
+    "B1-3",
+    "B2-1",
+    "B2-6",
+    "B2-7",
+    "7361041f",
+    "11d5e430",
+    "K67_S3_REVIEW",
+    "限界 (n)",
+    "追補の作者の申告ではない",
+    "読んでいないもの",
+    "反映の後に再確認を置く",
+  ])
+    assert.ok(rows1116[2].reason.includes(word), word);
+  // S2 追補 #20's row: the S3 recheck's reflection and setup's quiesce.
+  for (const word of [
+    "S2 追補 #20",
+    "DR-CP4-L-27",
+    "337ff239",
+    "ad89ebfb",
+    "edge 単位",
+    "1dd6fb35",
+    "追補の作者の申告ではない",
+    "読んでいないもの",
+    "bytes を変えていないもの",
+  ])
+    assert.ok(rows1116[3].reason.includes(word), word);
+  assert.ok(
+    !rows1116[1].reason.includes("fail を hold に動かす読みが 2 点ある"),
+  );
+  // The earlier rows are corrected where the facts moved (the R5 closure is
+  // confirmed, the implementation commit moved, the readings are 1 + 2).
+  assert.ok(!rows1116[0].reason.includes("⑦ の前に再確認が要る"));
+  assert.ok(rows1116[1].reason.includes("(14)"));
+  assert.ok(!rows1116[1].reason.includes("原因は未確認"));
+  assert.ok(!rows1116[1].reason.includes("観測の後に変えた読みが 2 点ある"));
+  // The scope names the ninth re-freeze's observations.
+  for (const word of [
+    "DR-CP4-S4-11",
+    "s7r1",
+    "s7r2",
+    "k67-*",
+    "graphRuntimeObservedBeforeFreeze: false",
+    "gold-s7r2-1",
+    "CP-4 の結果に数えない",
+    "drift-ownerready.md",
+  ])
+    assert.ok(declaration.graphRuntimeOutputObservedScope.includes(word), word);
+  // S2 追補 #21's row: the S3 third recheck's reflection and the open-again
+  // run on the dev branch.
+  for (const word of [
+    "S2 追補 #21",
+    "s3-review-10-recheck2.md",
+    "changes-required",
+    "reopen.quiesce",
+    "完全な盲検ではない",
+    "結論を渡さない",
+    "edge-revision-unresolved",
+    "revision-of-path-unresolved",
+    "追補の作者の申告ではない",
+    "読んでいないもの",
+    "bytes を変えていないもの",
+  ])
+    assert.ok(rows1116[4].reason.includes(word), word);
+  // S2 追補 #22's row: the S3 fourth recheck's reflection and the one policy
+  // for the rows.
+  for (const word of [
+    "S2 追補 #22",
+    "s3-review-10-recheck3.md",
+    "ok-with-notes",
+    "plannedRetryGraceConstant",
+    "RETRY_DISPATCH_GRACE_MS",
+    "HARNESS_CONSTANTS",
+    "quiesce の地点",
+    "setup-quiesce-after-dev",
+    "SIGKILL",
+    "11c12fb9",
+    "追補の作者の申告ではない",
+    "読んでいないもの",
+    "bytes を変えていないもの",
+    "生きた行",
+  ])
+    assert.ok(rows1116[5].reason.includes(word), word);
+  // The merges' row (②③④): what was merged, what was checked unchanged, the
+  // product changes disclosed and what stays unread.
+  for (const word of [
+    "f4fe9f25",
+    "d73e2986",
+    "92ca2e24",
+    "1d372660",
+    "git merge-base --is-ancestor",
+    "82 file",
+    "#912〜#918",
+    "1dd6fb35",
+    "開き直しの経路の dev での取り直しは行っていない",
+    "読んでいないもの",
+    "S3 が見ていない",
+    "追補の作者の申告ではない",
+  ])
+    assert.ok(rows1116[6].reason.includes(word), word);
+  // revisions[37] is back as it was at 068cf3a6 (never edit): its (13) is the
+  // pre-merge wording and the correction row below records what it lost.
+  assert.ok(
+    declaration.revisions[37].reason.includes(
+      "(13) master と contracts の取り込み（②③）で入る製品の変更は S4 の枝の HEAD に含まれず",
+    ),
+  );
+  assert.ok(!declaration.revisions[37].reason.includes("（②③。実施済み。"));
+  // The correction row: the exception to "never edit" is the builder's reading
+  // (not confirmed), and the unread facts stay disclosed.
+  for (const word of [
+    "からの逸脱で、builder の読みである",
+    "builder の読みである（統合者の確認を経ていない）",
+    "67cf9453 の bytes と完全に一致",
+    "84 path",
+    "R5 の閉包 44 file は再計算していない",
+    "observation-prep.test.mjs が行う",
+    "追補の作者の申告ではない",
+    "読んでいないもの",
+  ])
+    assert.ok(rows1116[7].reason.includes(word), word);
+  // The ⑤-before correction row: revisions[37] restored to its 068cf3a6 bytes,
+  // and the reopen values (2 times, 60 s, 5 s) are the integrator's technical
+  // decision inside the delegated range (the builder set the values).
+  for (const word of [
+    "068cf3a6 の時点の bytes に戻した",
+    "never edit",
+    "builder が置いた値である",
+    "統合者が決めた",
+    "ユーザーが事前に委任した範囲の中",
+    "ユーザーが個別に確認した値ではない",
+    "DR-CP4-P-11／S4-11 の追記 6",
+    "追補の作者の申告ではない",
+    "読んでいないもの",
+  ])
+    assert.ok(rows1116[8].reason.includes(word), word);
+  // The 9 回目の S4 の ⑥ row (S3's 5th check, DR-CP4-P-11／S4-11 の追記 8):
+  // the corrections of revisions[42] and [43] stay in a new row (the earlier
+  // rows are not edited), the S3 2nd〜5th records are bound, the 3rd is not
+  // fully blind, and the R5 closure's recomputation is disclosed.
+  for (const word of [
+    "9 回目の S4 の ⑥",
+    "068cf3a6..dee4d00e",
+    "ok-with-notes",
+    "docs を除くと 92 file",
+    "82 は製品の分",
+    "品質ゲートの資産",
+    "84 は pin 73・closureExclusions 5・boundFiles 6 の合計",
+    "pin の path が 73",
+    "graph_tests.rs",
+    "3-way",
+    "74e4d8df",
+    "K67_S3_REVIEW.rechecks",
+    "完全な盲検でない",
+    "516bb3fe",
+    "45 から 54",
+    "14 file",
+    "11 file の外",
+    "frozen-setup-driver.mjs・setup-receipt.mjs・workspace-db.mjs",
+    "ユーザーの確認待ち",
+    "過去の行は書き換えず",
+    "追補の作者の申告ではない",
+    "読んでいないもの",
+    "bytes を変えていないもの",
+  ])
+    assert.ok(rows1116[9].reason.includes(word), word);
+  // The rows it corrects are as they were (never edited): 82 file and 84 path
+  // stay in revisions[42] and [43].
+  assert.ok(rows1116[6].reason.includes("82 file"));
+  assert.ok(rows1116[7].reason.includes("84 path"));
+  // The ⑧-before row (R5's 14 files, the second merge of master, the rows'
+  // policy extends to readingsChosenAfterDevObservation).
+  for (const word of [
+    "9 回目の S4 の ⑧ の前",
+    "14 file で前回の記録を使う",
+    "448a5956",
+    "5becc8cda99f92c2c7036d1951d4cfb38b43a19ef30965302cddaa3f32b186c7",
+    "33abaad1",
+    "cea3988b",
+    "b391981b",
+    "#919・#920",
+    "12 file",
+    "git diff --name-only が 0 件",
+    "14 file の外が変わっていたら改めて伺う",
+    "never edit は readingsChosenAfterDevObservation にも及ぶ",
+    "既存の行は書き換えず、訂正は新しい行で行う",
+    "2d70fa10",
+    "追補の作者の申告ではない",
+    "読んでいないもの",
+    "bytes を変えていないもの",
+  ])
+    assert.ok(rows1116[10].reason.includes(word), word);
+  const chosen = declaration.readingsChosenAfterDevObservation.find(
+    (row) => row.id === "setup-quiesce-after-dev",
+  );
+  assert.ok(chosen.chosenBy.includes("setup-quiesce-design.md"));
+  assert.ok(chosen.chosenBy.includes("builder が置いた値"));
+  assert.ok(!chosen.chosenBy.includes("統合者が案 B"));
+  // One policy for the rows: every earlier row stays as written (the new rows
+  // add, never edit). S2 追補 #21 had edited revisions[39] (S2 追補 #20's row)
+  // and later passes had edited revisions[37]; both are back as they were
+  // (revisions[39] at 67cf9453, revisions[37] at 068cf3a6).
+  assert.ok(
+    declaration.revisions[37].reason.includes("S4a（9 回目）で開示する限界"),
+  );
+  assert.ok(
+    declaration.revisions[37].reason.includes(
+      "測定の入口も running／retry の予定のある cold を弾く）",
+    ),
+  );
+  assert.ok(!declaration.revisions[37].reason.includes("この検査の対象外"));
+  assert.ok(declaration.revisions[39].reason.startsWith("S2 追補 #20"));
+  assert.ok(
+    declaration.revisions[39].reason.includes(
+      "(a)〜(n) のコメント、引けない edge の hold の開示、DR に再確認が",
+    ),
+  );
+  assert.ok(
+    !declaration.revisions[39].reason.includes("実物に書かれていなかった"),
+  );
+  assert.ok(declaration.revisions[40].reason.startsWith("S2 追補 #21"));
+  assert.ok(
+    declaration.revisions
+      .slice(0, -6)
+      .some((row) => row.reason.includes("S4a（7 回目）で開示する限界")),
+  );
+  assert.equal(
+    declaration.revisions.length,
+    47,
+    "36 rows before S4a (9th) plus its two, S2 追補 #19's, #20's, #21's and #22's one each, the merges' one, the two correction rows, the ⑥ row and the ⑧-before row",
   );
 });

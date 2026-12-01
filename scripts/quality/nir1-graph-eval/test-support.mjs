@@ -36,10 +36,15 @@ import {
 import {
   G01_FIXTURE,
   GRAPH_CASE_FREEZE,
+  GRAPH_EVAL_D_MS,
   GRAPH_EVAL_VARIANTS,
   K62_FREEZE,
   K64_CANDIDATE_REQUIREMENTS,
   K64_FREEZE,
+  K65_CANDIDATE_REQUIREMENTS,
+  K65_FREEZE,
+  K66_FREEZE,
+  K67_FREEZE,
   OBSERVATION_PREP_RECORD_PATH,
   OBSERVATION_PREP_RECORD_SCHEMA,
 } from "./constants.mjs";
@@ -68,7 +73,6 @@ export function sample(overrides = {}) {
     irOutcome: "ir-ready",
     a3AtStart: { eligible: true, reasons: [] },
     startSlot: { readyFresh: true },
-    freshnessStamp: { result: "fresh", matched: true, attemptedAtNs: 95_000 },
     recordRead: { startedAtNs: 80_000, finishedAtNs: 85_000 },
     expectedMaterials: ["rev-a"],
     finalSceneIds: ["dev-a", "dev-b", "dev-added"],
@@ -163,7 +167,7 @@ export function followUpRecord({ parent = {}, child = {}, ...rest } = {}) {
       tPub: 110.84,
       declaration: "unused",
       graphContinueAnswer: "cancelled",
-      graphWindowMs: 10.840000000596048,
+      graphWindowMs: GRAPH_EVAL_D_MS,
       refreshTrigger: null,
       publishCount: 1,
       lateGraphInDisplay: false,
@@ -201,7 +205,9 @@ export function followUpRecord({ parent = {}, child = {}, ...rest } = {}) {
       staleReadyRetired: 0,
       prepareFailures: 0,
       driftAtQuery: 0,
-      stamp0Missing: 0,
+      // K6/6 変える点 7: the steady state's two (a (b) trace has the six).
+      preparesStarted: 1,
+      preparesReady: 1,
     },
     loading: { switched: false, ms: null },
     child:
@@ -268,6 +274,94 @@ export function k64Sample(overrides = {}, followUp = {}) {
       ...graph,
     },
   });
+}
+
+/**
+ * K6/6: a steady-state R+IR+Graph sample **as R1 and the D′ owner record it**:
+ * the parent joined its worker's Graph inside the D window (arrival 5 ms after
+ * Raw-ready), the slot was `empty` at the start (never a new READY:
+ * `readyFresh: false`), the Native's (ii-b) record is `clear` and `passed`
+ * (K6/7 変える点 5), the begin record is exactly `["pending"]`, one
+ * prepare started and became ready for this sample, and nothing follows the
+ * parent (no notice, no child, no IR retry timer). `startSlot.preparesReady`
+ * is 10 so that the next Graph arm sample of the phase (11) differs by 1.
+ * `followUp` merges into the blocks (`parent`, `counters`, `dPrimeCounters`,
+ * `r1`, `r2` one level deep); the rest replaces a key. This is the shape the
+ * K6/5-P1 fixture (`readyFresh: true`, `fresh`) never had under R1.
+ */
+export function k66Sample(overrides = {}, followUp = {}) {
+  const { graph = {}, ...rest } = overrides;
+  const {
+    parent = {},
+    counters = {},
+    dPrimeCounters = {},
+    r1 = {},
+    r2 = {},
+    ...other
+  } = followUp;
+  const base = followUpRecord({ child: null });
+  const blocks = {
+    counters: {
+      before: base.counters.before,
+      after: { begins: 11, cacheHits: 3, lateCached: 3 },
+      ...counters,
+    },
+    countersAfterRelease: { begins: 11, cacheHits: 3, lateCached: 3 },
+    dPrimeCounters: { ...base.dPrimeCounters, ...dPrimeCounters },
+    r1: { ...base.r1, ...r1 },
+    r2: { ...base.r2, ...r2 },
+  };
+  return sample({
+    startSlot: { kind: "empty", readyFresh: false, preparesReady: 10 },
+    finalSceneIds: ["dev-a", "dev-b", "dev-added"],
+    followUp: {
+      ...base,
+      parent: {
+        ...base.parent,
+        tPub: 120,
+        declaration: "used",
+        graphContinueAnswer: "available",
+        ticket: {
+          settled: true,
+          outcome: "available",
+          reason: null,
+          disposition: "used",
+          busyCause: null,
+          workerDrift: { result: "clear", cause: null },
+          requalification: { result: "passed", reason: null, returned: true },
+        },
+        // FR-7: matched on the materials' Revisions, every edge resolved.
+        contribution: {
+          expectedContribution: true,
+          contributionBasis: "material-revision",
+          materialRevision: {
+            matched: ["graph-only:scene-added"],
+            unresolvedEdges: 0,
+            observed: [],
+          },
+        },
+        ...parent,
+      },
+      notices: [],
+      nativeBegins: ["pending"],
+      ...blocks,
+      ...other,
+    },
+    ...rest,
+    graph: { ...graph },
+  });
+}
+
+/** The Graph arm rows of one phase with `preparesReady` 10, 11, 12, … (step 1). */
+export function k66PhaseRows(count, make = () => ({}), phase = "measured") {
+  return Array.from({ length: count }, (_, at) =>
+    k66Sample({
+      phase,
+      repeat: at,
+      ...make(at),
+      startSlot: { kind: "empty", readyFresh: false, preparesReady: 10 + at },
+    }),
+  );
 }
 
 export const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
@@ -420,7 +514,7 @@ export function formalProcedure() {
       stdio: ["ignore", "pipe", "pipe"],
     });
   run("init", "-q", "-b", "main");
-  const file = procedureFilePath("v1");
+  const file = procedureFilePath("v2");
   mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
   const draft = JSON.parse(
     readFileSync(
@@ -433,7 +527,7 @@ export function formalProcedure() {
     `${JSON.stringify(
       {
         ...draft,
-        version: "v1",
+        version: "v2",
         draft: false,
         values: { ...draft.values, r1r4WaitMs: 3_000 },
         review: {
@@ -450,7 +544,7 @@ export function formalProcedure() {
   run("commit", "-q", "--no-gpg-sign", "-m", "procedure v1");
   formalProcedureLoaded = loadProcedureFile({
     root: repo,
-    version: "v1",
+    version: "v2",
     commit: "HEAD",
     purpose: "formal",
   });
@@ -485,6 +579,15 @@ export function ratification5(overrides = null) {
     wfWindow: {
       commit: K64_CANDIDATE_REQUIREMENTS.wfWindowCommit,
       ancestor: true,
+    },
+    dForty: {
+      commit: K65_CANDIDATE_REQUIREMENTS.dFortyCommit,
+      ancestor: true,
+      config: {
+        path: K65_CANDIDATE_REQUIREMENTS.configPath,
+        constant: K65_CANDIDATE_REQUIREMENTS.waitConstant,
+        waitMs: K65_CANDIDATE_REQUIREMENTS.waitMs,
+      },
     },
   });
   if (overrides === null) return sealedForTests;
@@ -581,6 +684,38 @@ export function k64Run(mutate = () => [{}, {}]) {
   });
 }
 
+/**
+ * K6/6: the full frozen schedule with every Graph-arm sample of an available
+ * variant as a first-render parent under R1 (`k66Sample`). `startSlot.
+ * preparesReady` counts 10, 11, 12, … along each variant's Graph arm samples
+ * (warm-up included), so the next-sample difference (R-6 (c)) is 1 and the
+ * variant's last measured sample is the last of its phase. `mutate(variant,
+ * repeat)` returns [S1b overrides, followUp overrides] for a measured row.
+ */
+export function k66Run(mutate = () => [{}, {}]) {
+  const seen = new Map();
+  return scheduleRows(GRAPH_EVAL_VARIANTS).map((row) => {
+    if (row.arm !== "graph") return row;
+    const variant = GRAPH_EVAL_VARIANTS.find((v) => v.key === row.variantKey);
+    if (variant.expectedGraph === "unavailable")
+      return { ...row, followUp: unavailableRecord() };
+    const at = seen.get(row.variantKey) ?? 0;
+    seen.set(row.variantKey, at + 1);
+    const [overrides = {}, followUp = {}] =
+      row.phase === "measured" ? mutate(variant, row.repeat) : [{}, {}];
+    return k66Sample(
+      {
+        variantKey: row.variantKey,
+        phase: row.phase,
+        repeat: row.repeat,
+        startSlot: { kind: "empty", readyFresh: false, preparesReady: 10 + at },
+        ...overrides,
+      },
+      followUp,
+    );
+  });
+}
+
 export function summarizeK64(
   samples,
   candidate = ratification5(),
@@ -639,7 +774,7 @@ export function k64FetchResult(overrides = {}) {
       tRawReadyMs: 100,
       tReturnMs: 110.9,
       refreshTrigger: null,
-      graphWindowMs: 10.840000000596048,
+      graphWindowMs: GRAPH_EVAL_D_MS,
       native: { rawReadyElapsedMs: 40, firstSnapshotElapsedMs: 5 },
       ...timing,
     },
@@ -777,11 +912,8 @@ export function k64NativeRecord(overrides = {}) {
       reason: null,
       disposition: "unused",
       busyCause: null,
-      freshnessStamp: {
-        attemptedAtNs: 15_000_000,
-        result: "fresh",
-        matched: true,
-      },
+      workerDrift: { result: "clear", cause: null },
+      requalification: { result: "passed", reason: null, returned: true },
     },
     ...overrides,
   };
@@ -812,7 +944,9 @@ export const k64Diagnostics = (begins, cacheHits, lateCached, extra = {}) => ({
   staleReadyRetired: 0,
   prepareFailures: 0,
   driftAtQuery: 0,
-  stamp0Missing: 0,
+  // K6/6 変える点 7: the evaluation Native reports these two as well.
+  preparesStarted: 0,
+  preparesReady: 0,
   ...extra,
 });
 
@@ -876,6 +1010,10 @@ export const COMPLETE_SETUP_FIELDS = Object.freeze({
   sealAttempts: [{ session: "seal", attempt: 0, outcome: "sealed" }],
   maintenanceAttempts: [{ attempt: 0, outcome: "reached" }],
   setupMain: { sha256: "e".repeat(64) },
+  // DR-CP4-L-27: the cold DB keeps no run `running` and no planned retry.
+  readBack: {
+    maintenance: { runs: 0, lastCreatedAt: null, running: 0, retryPending: 0 },
+  },
 });
 
 export function seedPinWorkspace(spec) {
@@ -1395,7 +1533,8 @@ export function completeSetupExtension({
   freshness = null,
   // DR-CP4-T-5: a maintenance Verify that is `running` when a session in
   // `verify.sessions` begins; the tests' sleep completes it unless
-  // `verify.settles` is false.
+  // `verify.settles` is false. DR-CP4-L-27: with `verify.recoversOnReopen` the
+  // quiesce session's opening completes the run a session left running.
   verify = null,
 }) {
   return ({ db, at }) => {
@@ -1619,6 +1758,19 @@ export function completeSetupExtension({
           maybeCutover();
         // A seam session's workspace-opened wake publishes B.
         const projectId = projectOf();
+        // DR-CP4-L-27: the product's startup recovery closes a run a killed
+        // session left `running` (and its retry completes) when the quiesce
+        // session reopens the workspace.
+        if (verify?.recoversOnReopen && session.label.startsWith("quiesce"))
+          run(
+            "UPDATE narrative_extraction_runs SET status = 'completed' WHERE surface_path_id = 'dependency-verify' AND status = 'running'",
+          );
+        // DR-CP4-L-27: a quiesce reopening that moves an Index's metadata (the
+        // setup must stop: it would move what the measurement point probed).
+        if (verify?.movesIndexOnReopen && session.label.startsWith("quiesce"))
+          run(
+            "UPDATE narrative_semantic_index_metadata SET generation = generation + 1",
+          );
         // DR-CP4-T-5: a Verify the session's opening leaves running.
         if (verifyPending && projectId) {
           verifyPending = false;
@@ -1932,6 +2084,9 @@ export const S4_REHEARSAL_FILES = Object.freeze({
 /** The declared Scene of G-02 base in the rehearsal's declaration addendum. */
 export const S4_REHEARSAL_G02_DECLARED = "g02-tamsin-first";
 const S4_REHEARSAL_K64_TEXT = "K6/4 frozen text (rehearsal)\n";
+const S4_REHEARSAL_K65_TEXT = "K6/5 frozen text (rehearsal)\n";
+const S4_REHEARSAL_K66_TEXT = "K6/6 frozen text (rehearsal)\n";
+const S4_REHEARSAL_K67_TEXT = "K6/7 frozen text (rehearsal)\n";
 
 function rehearsalProcedureText() {
   const base = JSON.parse(
@@ -1943,7 +2098,7 @@ function rehearsalProcedureText() {
   return `${JSON.stringify(
     {
       ...base,
-      version: "v1",
+      version: "v2",
       draft: false,
       values: { ...base.values, r1r4WaitMs: 3_000 },
       review: {
@@ -1995,6 +2150,9 @@ export function s4RehearsalRepository({
   for (const file of [GRAPH_CASE_FREEZE.path, G01_FIXTURE.path])
     put(file, readFileSync(path.join(REPO_ROOT, file)));
   put(K64_FREEZE.path, S4_REHEARSAL_K64_TEXT);
+  put(K65_FREEZE.path, S4_REHEARSAL_K65_TEXT);
+  put(K66_FREEZE.path, S4_REHEARSAL_K66_TEXT);
+  put(K67_FREEZE.path, S4_REHEARSAL_K67_TEXT);
   const base = commit("① frozen material");
   const F = S4_REHEARSAL_FILES;
   const frozenBytes = {
@@ -2015,7 +2173,7 @@ export function s4RehearsalRepository({
     [F.seedPinAddendum]: `${JSON.stringify({ rehearsal: "seed-pin" })}\n`,
   };
   for (const [file, bytes] of Object.entries(frozenBytes)) put(file, bytes);
-  put(procedureFilePath("v1"), rehearsalProcedureText());
+  put(procedureFilePath("v2"), rehearsalProcedureText());
   const s4a = commit("S4a: the frozen bytes");
   const digests = Object.fromEntries(
     Object.entries(frozenBytes).map(([file, bytes]) => [file, sha(bytes)]),
@@ -2089,6 +2247,23 @@ export function s4RehearsalRepository({
     k64Freeze: {
       ...K64_FREEZE,
       sha256: sha(S4_REHEARSAL_K64_TEXT),
+      freezeCommit: base,
+    },
+    k65Freeze: {
+      ...K65_FREEZE,
+      sha256: sha(S4_REHEARSAL_K65_TEXT),
+      freezeCommit: base,
+    },
+    // K6/6: the same shape (a throwaway repository's freeze).
+    k66Freeze: {
+      ...K66_FREEZE,
+      sha256: sha(S4_REHEARSAL_K66_TEXT),
+      freezeCommit: base,
+    },
+    // K6/7: the same shape (a throwaway repository's freeze).
+    k67Freeze: {
+      ...K67_FREEZE,
+      sha256: sha(S4_REHEARSAL_K67_TEXT),
       freezeCommit: base,
     },
     cleanup: () => rmSync(repo, { recursive: true, force: true }),

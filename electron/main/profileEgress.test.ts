@@ -6,7 +6,7 @@ import {
   d2aRouteLedgersForTest,
 } from "./profileEgress.js";
 import { activateGateForTest } from "./profileActivation.test.support.js";
-import { nativeSqlPolicyV2 } from "./d2aSqlPolicyFixture.js";
+import { nativeSqlPolicyV3 } from "./d2aSqlPolicyFixture.js";
 import { createLicenseValidationScheduler } from "./licenseValidation.js";
 import { NAPI_COMMANDS, type NapiBackendLike } from "../shared/ipcContract.js";
 
@@ -27,7 +27,7 @@ function backend(status: Record<string, unknown> = {}) {
         restricted: true,
         handlesInvalidated: true,
         inFlightStopped: true,
-        sqlPolicy: nativeSqlPolicyV2(),
+        sqlPolicy: nativeSqlPolicyV3(),
         ...status,
       }),
     registerProfileEgressCaller: () => undefined,
@@ -89,8 +89,12 @@ describe("D2a profile egress gate", () => {
     const first = activateGateForTest(gate);
     // A second consumed token closes nothing new and never reaches Native.
     const second = activateGateForTest(gate);
-    await expect(second).rejects.toThrow(/PROFILE_ACTIVATION_REFUSED:not-reserved/u);
-    await vi.waitFor(() => expect(profileActivationCommit).toHaveBeenCalledOnce());
+    await expect(second).rejects.toThrow(
+      /PROFILE_ACTIVATION_REFUSED:not-reserved/u,
+    );
+    await vi.waitFor(() =>
+      expect(profileActivationCommit).toHaveBeenCalledOnce(),
+    );
     expect(gate.restricted).toBe(true);
     expect(() => gate.assertInvoke("send_chat_message", {})).toThrow(
       new RegExp(`${D2A_EGRESS_DENIED_MARKER} old-external-ai`),
@@ -933,9 +937,7 @@ describe("D2a profile egress gate", () => {
         activation: "ready",
       },
     });
-    expect(gate.issueCallerIdentity(11).workspaceId).toBe(
-      "/workspace-normal",
-    );
+    expect(gate.issueCallerIdentity(11).workspaceId).toBe("/workspace-normal");
   });
 
   it("keeps an unchanged proof pending across a delayed Transition and Ready event", async () => {
@@ -1022,6 +1024,11 @@ describe("D2a profile egress gate", () => {
     ["nir1_entity_relation_revision_read", {}],
     ["nir1_entity_relation_revision_read_current", {}],
     ["nir1_entity_relation_revision_restore", {}],
+    // Unclassified on purpose until its renderer caller exists (DR-M4PF-11):
+    // a restricted profile must deny it before dispatch.
+    ["nir1_change_review_read", {}],
+    // Same for the B1a approved-Codex reader (DR-M2R-11): no K3/2 class change.
+    ["nir1_entity_relation_approved_codex_filter", {}],
     ["db_execute", { method: "all", sql: "SELECT body FROM messages" }],
     ["db_execute", { method: "all", sql: "SELECT 1" }],
     [
@@ -1038,7 +1045,10 @@ describe("D2a profile egress gate", () => {
 
   describe("license-control (K3/2 L-1)", () => {
     const LICENSE_COMMANDS = [
-      ["activate_license", { key: "GRIM-8CA5F5B0-4C44-4E5B-B7C5-F8C3D3E3E3E3" }],
+      [
+        "activate_license",
+        { key: "GRIM-8CA5F5B0-4C44-4E5B-B7C5-F8C3D3E3E3E3" },
+      ],
       ["revalidate_license", {}],
       ["deactivate_license", {}],
     ] as const;
@@ -1205,21 +1215,25 @@ describe("D2a profile egress gate", () => {
 
   it.each([
     [
-      { sqlPolicy: nativeSqlPolicyV2({ version: 3 }) },
+      { sqlPolicy: nativeSqlPolicyV3({ version: 4 }) },
       "unknown policy version",
     ],
     [
-      { sqlPolicy: nativeSqlPolicyV2({ version: 1 }) },
+      { sqlPolicy: nativeSqlPolicyV3({ version: 1 }) },
       "the previous policy version",
+    ],
+    [
+      { sqlPolicy: nativeSqlPolicyV3({ version: 2 }) },
+      "policy version 2",
     ],
     [{ sqlPolicy: undefined }, "missing table inventory"],
     [
-      { sqlPolicy: nativeSqlPolicyV2({ extraSet: ["chat_messages"] }) },
+      { sqlPolicy: nativeSqlPolicyV3({ extraSet: ["chat_messages"] }) },
       "unknown policy key",
     ],
     [
       {
-        sqlPolicy: nativeSqlPolicyV2({
+        sqlPolicy: nativeSqlPolicyV3({
           protectedTables: ["chat_messages"],
         }),
       },
@@ -1227,7 +1241,7 @@ describe("D2a profile egress gate", () => {
     ],
     [
       {
-        sqlPolicy: nativeSqlPolicyV2({
+        sqlPolicy: nativeSqlPolicyV3({
           closedTables: ["messages", "messages"],
         }),
       },
@@ -1235,7 +1249,7 @@ describe("D2a profile egress gate", () => {
     ],
     [
       {
-        sqlPolicy: nativeSqlPolicyV2({
+        sqlPolicy: nativeSqlPolicyV3({
           readOpenTables: ["chat_messages", "chat_messages"],
         }),
       },
@@ -1243,7 +1257,7 @@ describe("D2a profile egress gate", () => {
     ],
     [
       {
-        sqlPolicy: nativeSqlPolicyV2({
+        sqlPolicy: nativeSqlPolicyV3({
           closedTables: ["messages", "chat_messages"],
           readOpenTables: ["chat_messages"],
         }),
@@ -1251,16 +1265,16 @@ describe("D2a profile egress gate", () => {
       "a table declared in both classes",
     ],
     [
-      { sqlPolicy: nativeSqlPolicyV2({ closedTables: [] }) },
+      { sqlPolicy: nativeSqlPolicyV3({ closedTables: [] }) },
       "an empty closed class",
     ],
     [
-      { sqlPolicy: nativeSqlPolicyV2({ readOpenTables: [] }) },
+      { sqlPolicy: nativeSqlPolicyV3({ readOpenTables: [] }) },
       "an empty read-open class",
     ],
     [
       {
-        sqlPolicy: nativeSqlPolicyV2({
+        sqlPolicy: nativeSqlPolicyV3({
           readOpenColumns: [{ table: "change_events" }],
         }),
       },
@@ -1268,7 +1282,7 @@ describe("D2a profile egress gate", () => {
     ],
     [
       {
-        sqlPolicy: nativeSqlPolicyV2({
+        sqlPolicy: nativeSqlPolicyV3({
           readOpenColumns: [
             { table: "change_events", column: "payload" },
             { table: "CHANGE_EVENTS", column: "Payload" },
@@ -1309,6 +1323,21 @@ describe("D2a profile egress gate", () => {
     ).toThrow(new RegExp(`${D2A_EGRESS_DENIED_MARKER} unclassified`));
   });
 
+  it("classifies applied proposal reapproval as internal, not own-data-read", () => {
+    const command = "narrative_extraction_reapprove_applied_proposals";
+    const ledgers = d2aRouteLedgersForTest();
+    expect(ledgers.internal, command).toContain(command);
+    for (const other of [
+      "denied",
+      "licenseControl",
+      "ownDataRead",
+      "nir1Publication",
+      "nir1RestrictedOnly",
+    ] as const) {
+      expect(ledgers[other], `${other} / ${command}`).not.toContain(command);
+    }
+  });
+
   it("classifies the body declaration entries and the state read as internal (CB-2/CB-3, K3/2 宣言 UI)", async () => {
     const ledgers = d2aRouteLedgersForTest();
     const entries = [
@@ -1337,6 +1366,45 @@ describe("D2a profile egress gate", () => {
       expect(() =>
         gate.assertInvoke(command, { callerIdentity }),
       ).not.toThrow();
+    }
+  });
+
+  it("classifies the project Scene Scope default entries as internal like the Scope commands (SDEF/1 MD5, DR-SDEF-27)", async () => {
+    const ledgers = d2aRouteLedgersForTest();
+    const entries = [
+      "narrative_scope_project_default_read",
+      "narrative_scope_project_default_update",
+    ];
+    for (const command of entries) {
+      expect(Object.hasOwn(NAPI_COMMANDS, command), command).toBe(true);
+      expect(ledgers.internal, command).toContain(command);
+      for (const other of [
+        "denied",
+        "licenseControl",
+        "ownDataRead",
+        "nir1Publication",
+        "nir1RestrictedOnly",
+      ] as const) {
+        expect(ledgers[other], `${other} / ${command}`).not.toContain(command);
+      }
+    }
+    // The existing Scope commands sit in the same ledger.
+    for (const command of [
+      "narrative_scene_scope_read",
+      "narrative_scene_scope_update",
+      "narrative_scene_scope_registry_update",
+    ]) {
+      expect(ledgers.internal, command).toContain(command);
+    }
+    const restricted = await createProfileEgressGate(backend());
+    const callerIdentity = restricted.issueCallerIdentity(11);
+    const unrestricted = await createProfileEgressGate(null);
+    for (const command of entries) {
+      expect(() =>
+        restricted.assertInvoke(command, { callerIdentity }),
+      ).not.toThrow();
+      expect(() => restricted.assertInvoke(command, {})).not.toThrow();
+      expect(() => unrestricted.assertInvoke(command, {})).not.toThrow();
     }
   });
 

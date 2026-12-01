@@ -347,13 +347,24 @@ test("receipt: dev の予告は hook の消費者の runner の receipt で、�
       reauthorization: { mode: "restricted" },
       setupReceipt: { logicalToRuntime: { projectId: "p" } },
     },
+    // Prereg v3: the Evidence ranges read once after the samples.
+    evidenceObservation: {
+      readAfterSamples: true,
+      samplesBeforeRead: samples.length,
+      typedRevisions: [],
+    },
     samples,
     checks: {},
+  });
+  assert.deepEqual(receipt.evidenceObservation, {
+    readAfterSamples: true,
+    samplesBeforeRead: samples.length,
+    typedRevisions: [],
   });
   assert.equal(receipt.runnerKind, "k64-hook-consumer");
   assert.equal(receipt.preview, true);
   assert.equal(receipt.verdict.outcome, "preview-only");
-  assert.equal(receipt.settings.k64.procedureFile.version, "draft-1");
+  assert.equal(receipt.settings.k64.procedureFile.version, "draft-3");
   assert.equal(receipt.aggregates.steadyStateCase.k64.followUp, 30);
   assert.equal(receipt.k64Preview.steadyState.regime, "k64");
   assert.equal(receipt.k64Preview.steadyState.k64.display.followUp, 30);

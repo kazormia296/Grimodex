@@ -13,7 +13,7 @@ import type { SlotPanelProps } from "@/features/layout/layoutTypes";
 import { useTranslation } from "react-i18next";
 import { motion } from "motion/react";
 import { Play } from "lucide-react";
-import { useReducedMotion } from "@/lib/animation";
+import { EASINGS, useReducedMotion } from "@/lib/animation";
 import type { Editor } from "@tiptap/core";
 import { toast } from "sonner";
 import {
@@ -43,6 +43,7 @@ import { ContextBar } from "./components/ContextBar";
 import { roleSettingKey, ROLE_PROVIDERS_KEY } from "./modelRouting";
 import { canAttemptContextCreator } from "./contextCreatorApi";
 import { resolvedChatTurnRouteAuthorityKey } from "./turn/resolveTurnRoute";
+import "./outputTruncationTranslations";
 import { computeSpotlightCandidates } from "./spotlightSuggestion";
 import { CodexPopover } from "@/features/editor/CodexPopover";
 import * as chatApi from "./chatApi";
@@ -86,6 +87,7 @@ import {
   wholeMessageContent,
 } from "./useChatMessageActions";
 import { chatEgressClosureOf } from "./chatEgressClosure";
+import { visibleChatRows } from "./chatMessageRows";
 import { NIR1_LOCAL_GENERATION_UI_ENABLED } from "./nir1/nir1LocalGenerationAvailability";
 import { Nir1LocalGenerationSlot } from "./nir1/Nir1LocalGenerationSlot";
 import type { Nir1LocalAcceptedHandler } from "./nir1/Nir1LocalGenerationPanel";
@@ -412,12 +414,13 @@ function ChatMessageViewport({
   } = useChatMessageViewport({
     messages,
     isLoadingMessages,
+    isStreaming,
     activeSessionId,
     isViewportActive,
   });
   const transcriptMessages = useMemo(
-    () => messages.filter((message) => message.role !== "system"),
-    [messages],
+    () => visibleChatRows(messages, isStreaming),
+    [messages, isStreaming],
   );
   const transcriptPositionById = useMemo(
     () =>
@@ -441,7 +444,7 @@ function ChatMessageViewport({
       >
         {isLoadingMessages ? (
           <MessageBubbleSkeletonList testId="chat-messages-loading" />
-        ) : messages.length === 0 ? (
+        ) : transcriptMessages.length === 0 ? (
           <div className="mt-8 text-center">
             <p className="text-sm text-muted-foreground">
               {t("chat.noMessages")}
@@ -484,11 +487,7 @@ function ChatMessageViewport({
                       data-animate-in={animateIn || undefined}
                       initial={animateIn ? { opacity: 0, x: 20 } : false}
                       animate={{ opacity: 1, x: 0 }}
-                      transition={
-                        reduced
-                          ? { duration: 0 }
-                          : { type: "spring", stiffness: 260, damping: 22 }
-                      }
+                      transition={reduced ? { duration: 0 } : EASINGS.spring}
                     >
                       {renderMessage(message, isStreaming)}
                     </motion.div>
@@ -1397,7 +1396,11 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
               {t("chat.agentContinue")}
             </button>
             <p className="mt-1 text-[11px] text-muted-foreground">
-              {t("chat.agentContinueHint")}
+              {t(
+                agentContinuation.reason === "output"
+                  ? "chat.agentContinueOutputHint"
+                  : "chat.agentContinueHint",
+              )}
             </p>
           </div>
         )}
