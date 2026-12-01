@@ -3944,6 +3944,7 @@
   "editor": {
     "placeholder": "ここに書き始める…",
     "loadingContent": "読み込み中…",
+    "detailUnreadable": "この本文は詳細欄で表示できないため、ここでは編集できません",
     "stickyRestoreFailed": "一部の付箋を元に戻せませんでした",
     "linearBlockedUnsaved": "保存できていない本文があるため、リニア表示に切り替えませんでした。",
     "beat": {

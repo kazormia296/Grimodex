@@ -45,7 +45,7 @@
 - **画像 URL**：memory の message に画像 URL を通さない（直接の GET と asset download を起こさない）。
   asset download は memory でなく core の系統なので、agent への入力全体に URL 画像を通さない（X11、X12。決定 2026-11-18）。
 - **閉じた後に残る仕事**：AbortSignal が届かない仕事は、ambiguous の audit 行で閉じる（X21、X22。決定 2026-11-18）。
-- **vector の metadata**：message の本文（chunk）が入ることを許し、削除・export・backup の範囲に含める（P3、X7。決定 2026-11-18）。
+- **vector の metadata**：message の本文（chunk）が入ることを許し、削除と自動バックアップの対象とし、作品 ZIP からは除く（P3、X7、問 45 の 10）。
 
 ### 1.1 2026-11-19 のユーザーの決定
 
@@ -470,6 +470,8 @@
   - tool 本文を保存前に digest にする（`stripBodies`。`providerMetadata.mastra.modelOutput` も除く。S-M7）。
   - `idGenerator`（assistant の応答は引数が空。S-M3）。
   - **vector の `message_id` が storage の統合行の id と食い違う**問題（S-M9 追補）の対処。削除の保証（P3 の vector）の前提。
+    - **R-15 の合成試験**（固定 SDK 1.41.2、実 Native、端末内 embedder の試験用代替）：1 回の生成で SDK の自動索引の `message_id` と後から保存された発言行の ID は一致した。自動索引は発言保存より先に実行され、対象行の照合で `CHAT_WRITE_REFUSED:scope-mismatch` となり、vector は 0 行だった。発言保存の後に SDK から索引を保存すると ID が一致し、発言の削除で vector は 1 行から 0 行になった。 [#1306](https://github.com/kazormia296/Grimodex/pull/1306)
+    - 公開の `Agent.outputProcessors` で履歴保存を索引より先にすると、1 段の生成では発言行と索引の ID が一致した。tool を 1 回使う 2 段の生成では、保存時に応答が 1 行に統合され、自動索引が渡す最終段の ID が統合後の ID と食い違った。Native は batch を拒否し、vector は 0 行だった。保存順と、統合後の ID を自動索引に渡す方式の両方を確認する。
   - `MemoryRuntimeOwner` の W1・W8（admission、inflight 計数、closure で `ADAPTER_CLOSED`）。
   - turn 内の書込みの束ね方（W3）を、#940 の予約行と整合させる。
   - 1 turn の N-API 往復の削減（S-M2：`getThreadById`×17、`getObservationalMemory`×11、`saveMessages`×5）。turn 内の read cache など。
@@ -482,7 +484,7 @@
   - **実 Mastra の呼び順の記録**：stream と generate、`saveMessages` が 1〜8 回、assistant が 1〜2 行、`signal` の有無（S-M3、S-M10 の推測を実行へ）。
   - 並行試験（第 8 節）。
 - 旗：M 閉（adapter は試験からだけ呼ばれる）。
-- 確認：なし（決定の範囲）。vector の削除の保証が成り立たない場合は U-13 へ。
+- 確認：なし（決定の範囲）。vector の削除の保証は P3・R-15 で確かめる。
 
 ### MP-9 履歴の持ち主と保存の移動
 
@@ -540,9 +542,9 @@
   - closure、inflight 計数、`T_quit`（暫定 5 秒。P11）、quit finalizer と workspace 切替の participant 登録。
   - AbortSignal が届かない仕事（題名、embedding、背景 observer。S-M6）は、ambiguous の audit 行で閉じる。`settled()` は終了証跡にしない（X22）。
   - flag（`isObserving` など）の stale 回復（S-M5）。
-  - **message 削除時の purge**（§13、P4(a)）：削除した範囲に由来する OM の部分だけを消し、再構築はしない。
-    - **未設計**：OM は 1 つの text の log で、message 単位の由来の対応が無い。部分削除の方式は U-13。
-    - WM は由来の対応が無い。message の削除時に WM をどうするかも U-13。
+  - **発言削除時の要約消去**（P4、U-13、問 45 の 2）：要約済みの発言を削除した場合や、要約済みか判定できない場合に、その会話の OM の全世代と付随するメタデータを消す。
+    - 発言が未要約と確認できた場合は、その会話の OM を保持する。作者の手入力メモ（WM）も発言削除時は保持する。
+    - 消去時に要約の初期投入を行わず、残った発言を通常の観測に渡す。削除後の次のターンでは、残った発言が主モデルの文脈または通常の観測で作った新しい要約に入ることを確かめる。 [#1306](https://github.com/kazormia296/Grimodex/pull/1306)
   - project 削除で WM と OM を必ず消す（P3(c)。新表の cascade。S-M14）。
   - restore との整合（DB と一緒に戻る）。
 - 層：main、Rust。
@@ -553,7 +555,7 @@
   - quit で ambiguous になった件数を audit から数える。
   - 削除→purge の journey。
 - 旗：M 閉。
-- 確認：U-13、U-14。
+- 確認：U-14。
 
 ### MP-12 設定・WM の UI・開示・consent
 
@@ -561,15 +563,16 @@
   - typed IPC と renderer（P8(a)）：memory の機能ごとの on／off、`memoryModel`、WM の閲覧・編集・消去、観測の消去。
   - 開示と consent（GDX-AI-CONSENT-001）：policy version、route、provider、実際の接続先に束縛。送る内容、保存、費用、制御、spoiler（設計 §4.4）。
   - 縮退の事実を UI に出す（P12(a)）。
-  - MCP に出さない（P17(a)）。zip export に OM・WM を含めない（P3(a)）。backup には自動で含まれる。
+  - MCP に Mastra の記憶を出さない（P17(a)）。作品 ZIP は会話の pin を保持し、OM・WM・vector を除外する。この 3 種は自動バックアップの対象とする（P3、問 45 の 10）。
 - 層：renderer、IPC、main、N-API。
 - 条件：
   - `add-electron-command` の手順と `ipcContract` の試験。main で引数を再検証。restricted で拒否。
   - consent が無いと背景の route が動かない試験。
-  - `buildArchive.ts`／`chatSerializer.ts` が、OM・WM の表（`mastra_resources`、`mastra_observational_memory`）を出さない試験。
-    vector の扱いは U-19。
+  - MCP の会話一覧・全履歴・アンカー履歴と作品検索は、同じ作品にメモ・要約・vector を追加しても応答が変わらない。作品全体と会話に限定した検索では、通常の発言を検索でき、記憶だけにある語の結果は 0 件になる。[会話と作品検索の試験](../../src-tauri/crates/grimodex-mcp/src/tools/chat.rs)
+  - 作品 ZIP の会話には、通常の発言と作者の手動 pin が含まれる。メモ・要約・vector とその索引定義を追加しても、ZIP 内のファイル名と内容は変わらない。[作品 ZIP の試験](../../src/features/export/zipExport/buildArchive.memory.test.ts)
+  - 自動バックアップから復元すると、作品のメモ、会話の観測記録、該当メッセージのベクトル検索結果を再び読み取れる。[Native の復元試験](../../electron/native/grimodex-node/test/backup-restore.test.mjs)
 - 旗：M 閉。
-- 確認：U-15、U-19。
+- 確認：U-15。U-19 は問 45 の 10 で決定。
 
 ### MP-13 旗を開ける
 
@@ -625,13 +628,13 @@ M turn の DB 契約では、2 段・3 件の tool 呼び出しが確定した�
 | U-10 | 7       | `SCHEMA_VERSION` の bump                              | 保存、contract      | 13a の後に載せる |
 | U-11 | 7       | D2a の class の適用範囲                               | authority           | なし             |
 | U-12 | 9       | P14 の既存機能の行方                                  | 挙動、contract      | なし             |
-| U-13 | 11      | OM・WM の削除時の扱い                                 | 保存、挙動          | なし             |
+| U-13 | 11      | 発言削除時の OM・WM（問 45 の 2 で決定）               | 保存、挙動          | 決定済み         |
 | U-14 | 10、11  | 実 provider での測定と P11                            | 送信先、挙動        | 先に可否を伺う   |
 | U-15 | 10、12  | 開示・consent・保持期間                               | 保存、送信先        | 保持期間はなし   |
 | U-16 | 13      | 旗を開ける                                            | 公開                | なし             |
 | U-17 | 13      | SPEC の「Vercel AI SDK」の修正                        | 公開                | なし             |
 | U-18 | 13      | 実 key での M13(a)（**承認 2026-11-19、受入れ条件**） | 送信先              | -                |
-| U-19 | 12      | vector の export の範囲                               | 保存                | なし             |
+| U-19 | 12      | 作品 ZIP は vector を除き pin を保持（**決定：問 45 の 10**） | 保存                | -                |
 
 - **注**：P2 の回答は(a)「実測なしで、止める条件を要件にする」。
   鍵ありの M13(a) の測定は、実在の provider へ送る行為になりうる。
@@ -687,15 +690,13 @@ M turn の DB 契約では、2 段・3 件の tool 呼び出しが確定した�
   - `chat_summaries`、`chatRecall`、pin、`chat_message_prompts`。
   - 窓・予算・cache・prompt snapshot の契約をどう保つか。
   - semantic の二重 embedding（`chat_message_chunks` と `mastra_memory_vectors`）。
-- **U-13**：P4(a) の実現方式（OM の部分削除）。message 削除時の WM の扱い。vector の削除の保証が成り立たない場合。
+- **U-13（問 45 の 2 で決定）**：要約済みの発言を削除した場合や、要約済みか判定できない場合に、対象会話の OM の全世代と付随するメタデータを消去する。未要約と確認できた場合は OM を保持し、手入力の WM は発言削除時に保持する。vector の削除保証は P3・R-15 で確認する。
 - **U-14**：実 provider での測定（利用者の key の使用と費用）。測定の後の P11（`T_quit`）の改定。
 - **U-15**：開示の文面と consent。保持期間（P16：**推奨なし**）。tool 本文が observer と題名に入る点（P5(c)）の要件への昇格の時期。Mastra 同梱の prompt を使うか。
 - **U-16**：旗を開ける（製品公開）。既定 on か opt-in か。L の単独出荷の可否。
 - **U-17**：SPEC と設計書の「Vercel AI SDK」の記述の修正の方針（`docs/SPEC.md:21`、`:233-240`、`docs/Grimodex_AIエージェント設計書.md:9`、`:634` ほか）。
 - **U-18**：実 key での M13(a) の測定（P2(c)）。やる場合のみ。
-- **U-19**：vector の「export に含める」（P3、X7 の決定）が zip export を指すか（**未確認**）。
-  - 指すなら、`buildArchive.ts`／`chatSerializer.ts` に vector を出す実装が要る。vector の metadata には message の本文（chunk）が入る。
-  - OM・WM は zip export に含めない（P3(a)）。
+- **U-19（問 45 の 10 で決定）**：vector とその索引定義は作品 ZIP に含めない。OM・WM も ZIP から除く。vector は自動バックアップと削除の対象とし、作者の pin は保存元が Mastra に移った後も ZIP に含める。
 
 ## 8. 検証と測定
 
@@ -736,8 +737,9 @@ M turn の DB 契約では、2 段・3 件の tool 呼び出しが確定した�
 ### 8.4 clock と失効（MP-7、MP-8、MP-9）
 
 - **事実**（S-M14）：1 turn で clock は +10（chat と NIR-1 だけなら +6）。これは模型の通しの値で、実 Mastra の保存回数で増える（1〜8 回）。
-  clock は `read_identity` と freshness の失効の合図なので、Graph／IR の登録の窓との重なり（lapse）に**影響しうる**。**未測定**。
-- 測り方：既存の dev の harness を使えるか（**未確認**）。使えなければ、clock の増分と、registration の窓に重なる確率の見積りを MP-7 で作る。
+  clock は `read_identity` と freshness の失効の合図なので、Graph／IR の登録の窓との重なり（lapse）に**影響しうる**。
+- **合成の実測**。固定 SDK と実 Native を使用した日英各 1 作品で、通常の発言 2 行の保存は +2、Mastra の短い初回ターンは +6、次回は +5、同期整理を伴うターンは +10 だった。Mastra の会話 2 行と parts の保存だけでは +4、同じ内容の再保存では +0。`ReadIdentity` の `seq` が変わり、`narrative_change_events` の行数差は全ケースで 0。Graph／IR の失効率と現行閾値の比較は未測定。 [#1306](https://github.com/kazormia296/Grimodex/pull/1306)
+- 失効率の測り方：既存の dev の harness を使えるか確かめる。使えなければ、実測した clock の増分が registration の窓に重なる確率を MP-7 で見積もる。
 - **閾値は緩めない**（確認台帳の現行の閾値。委任外）。超えるなら、adapter の書込みの束ね方の変更から検討する。
   clock の対象から新表を外す案は、core の関数の変更で新しい契約になる（U-11 と合わせて伺う）。
 - 読み手の列挙：`read_identity.rs`、`incremental_freshness.rs`、`execute` の authorizer、`backup_restore`、MCP、post-effect。
@@ -776,7 +778,7 @@ X1〜X23 の「未確認」のセルは、R-8（通信）、R-13〜R-17、R-35�
 | ---- | ------------------------------------------------------------------------------------------------------------------------ | ------------ | ----------------------------- | ----------------------- |
 | R-1  | packaged の build（asar、署名、公証、`import.meta`）                                                                     | 未確認       | S2 未確認 1                   | MP-1、MP-3、MP-13       |
 | R-2  | 実 Mastra の呼び順（保存回数、行分割、`signal`、stream、`messageHistory.maxTokens`）                                     | [generate 1・2 往復と stream 2 往復で、終端時 1 回・2 行の保存を確認](mastra-mp9-decisions.md#2-確かめた事実) | S-M3、S-M10 | MP-8、MP-9 |
-| R-3  | clock の増加が Graph／IR の失効に与える影響                                                                              | 未確認       | S-M14                         | MP-7、MP-8、MP-9        |
+| R-3  | clock の増加が Graph／IR の失効に与える影響                                                                              | clock は実測、失効率は未測定 | §8.4、S-M14                  | MP-7、MP-8、MP-9        |
 | R-4  | 並行性（別接続、WAL、busy、背景と前景の重なり）                                                                          | [別接続の競合を一部確認](#85-並行性mp-8mp-11) | S-M14                         | MP-8、MP-11             |
 | R-5  | `agentAuthorityCapabilities` が adapter で落ちる                                                                         | 事実（読解） | S6                            | MP-2、MP-6              |
 | R-6  | wire の bytes                                                                                                            | 未測定       | S6                            | MP-2                    |
@@ -788,8 +790,8 @@ X1〜X23 の「未確認」のセルは、R-8（通信）、R-13〜R-17、R-35�
 | R-12 | `server.fga` を使う構成では stub が合わない                                                                              | 事実         | S2                            | 使わない（第 11 節）    |
 | R-13 | tool 本文が題名と同 turn の observer に入る                                                                              | 未確認       | S-M7                          | MP-10                   |
 | R-14 | `agentManaged:false`、PDF の `observeAttachments:false`                                                                  | [実 SDK で WM 更新 tool の除外と、観測入力から PDF・画像本体の除外を確認](../../electron/main/mastra/memoryProcessors.test.ts)。添付の種類・任意のファイル名はテキストに残る | X5、P6 | MP-10 |
-| R-15 | vector の `message_id` の食い違い（削除の保証）                                                                          | 原因は未確定 | S-M9 追補、S-M12              | MP-8、U-13              |
-| R-16 | OM の部分削除の方式、WM の扱い                                                                                           | 未設計       | P4、X10                       | MP-11、U-13             |
+| R-15 | vector の `message_id` の食い違いと自動索引の書込み順（削除の保証） | 発言保存前の索引拒否と、履歴保存を先にした 2 段の生成での ID 不一致を合成試験で確認 | MP-8 の合成試験、S-M9 追補、S-M12 | MP-8、P3 |
+| R-16 | 発言削除時の OM の全世代消去と WM の保持                                                                                  | 問 45 の 2 で決定、実装候補 #1306 | P4、X10                  | MP-11、U-13             |
 | R-17 | 題名・embedder の計数、背景 reflector の abort、`settled()` の timeout、flag の stale 判定                               | 未確認       | S-M5、S-M6、脅威モデル第 4 節 | MP-11                   |
 | R-18 | tool schema の変形後の入力検証、tool_result の null・truncation                                                          | 未測定       | S6 #1〜#2                     | MP-4                    |
 | R-19 | loop 規則（回数・予算・`ask_user`・切詰め・制御 message）の同値                                                          | 未測定       | S6                            | MP-4                    |
@@ -806,7 +808,7 @@ X1〜X23 の「未確認」のセルは、R-8（通信）、R-13〜R-17、R-35�
 | R-30 | `new Mastra` の "in-memory" の警告。domain を `false` にする構成                                                         | 事実         | S-M3                          | MP-8                    |
 | R-31 | tokenizer（`countTokens`）が main で動くか（plain Node の probe は動作、約 163 ms。Electron main・asar・配布は未確認）    | 未確認       | survey §4、mp4-decisions DR-MP4-18 | MP-4                    |
 | R-32 | `data-om-*` の part と assistant の 2 行分割の読み手                                                                     | 推測         | S-M2、設計 §1.4               | MP-9                    |
-| R-33 | vector の「export」が zip export を指すか                                                                                | 未確認       | P3、X7                        | MP-12（U-19）           |
+| R-33 | 作品 ZIP から vector と索引定義を除き、pin を保持すること | 確認済み | P3、X7、問 45 の 10 | MP-12（U-19）           |
 | R-34 | Mastra／AI SDK の `doGenerate` の自動の再試行と model の fallback                                                        | 未確認       | S-M6、脅威モデル第 4 節       | MP-2、MP-3              |
 | R-35 | 背景仕事の失敗時（observer、reflector、題名、embedding、WM の更新）の挙動                                                | 未確認       | X1、X3、X5、X6、X9            | MP-10、MP-11            |
 | R-36 | file 書込み（`OM_DEBUG`、`OM_REPRO_CAPTURE`、cwd 相対）                                                                  | 読解のみ     | X18、M14                      | MP-1、MP-3（第 8.2 節） |
@@ -874,8 +876,8 @@ pin は exact。自動更新（Dependabot など）の対象から外し、手�
 | --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------ | --------------------------------------------------------------- |
 | P1  | (b) env の固定と、packaged の通信観測を受入れ条件に                                                                                                                                                                                              | 1、3、13           | 第 8.2 節                                                       |
 | P2  | (a) 実測なしで、止める条件（model・embedder は object のみ、文字列 id 禁止、attachment を memory に通さない）を要件に                                                                                                                            | 1、10              | 文字列 id の禁止、ダミー key の対照                             |
-| P3  | vector：削除・export・backup に含める（決定済み）。OM・WM：backup（自動）にだけ含め、zip export には含めない。project 削除で WM・OM を必ず消す                                                                                                   | 7、8、11、12       | cascade、OM・WM の表が zip に出ない、vector の id（R-15）、U-19 |
-| P4  | (a) 削除した範囲に由来する OM の部分だけ消す。再構築しない                                                                                                                                                                                       | 11                 | 方式は U-13（R-16）                                             |
+| P3  | vector・OM・WM は自動バックアップに含め、作品 ZIP から除く。ZIP には pin を保持する（問 45 の 10）。project 削除で WM・OM・vector を消す                                                                                                   | 7、8、11、12       | cascade、OM・WM の表が zip に出ない、vector の id（R-15）、U-19 |
+| P4  | 要約済みの発言を削除した場合や、要約済みか判定できない場合に、対象会話の OM の全世代と付随メタデータを消す。未要約と確認できた場合は OM を保持する。発言削除時も手入力の WM を保持し、残った発言は通常の観測へ渡す（問 45 の 2）                                                                          | 11                 | U-13、R-16、X10                                                 |
 | P5  | (c) 暫定は開示して許容。絞る手当てを確かめたら要件に                                                                                                                                                                                             | 8、10、12          | 保存は digest だけ。題名・observer（R-13）                      |
 | P6  | (a) attachment を送らない。PDF の確認を受入れ条件に                                                                                                                                                                                              | 10                 | PDF の `observeAttachments:false`（R-14）                       |
 | P7  | (a) route 4 本（`memory_observer`、`memory_reflector`、`memory_title`、`memory_embedding`）                                                                                                                                                      | 10                 | audit の executable contract test                               |

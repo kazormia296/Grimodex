@@ -3,6 +3,7 @@ import type { UnplacedBeat } from "./unplacedBeatsStore";
 import { saveSceneBeatsOnly, loadSceneFull } from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { runGridBeatMutation } from "./gridBeatMutationQueue";
+import { handOffSceneVersion } from "../sceneVersionHandoff";
 import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 
 function hasHydratedScene(sceneId: string): boolean {
@@ -101,16 +102,25 @@ export async function saveUnplacedBeatDraftFromGrid(
 
     const unplacedBeatsDoc = JSON.stringify(store.getBeats(sceneId));
     let unplacedBeatPreview: string | null;
+    let contentVersion: number;
     try {
-      ({ unplacedBeatPreview } = await saveSceneBeatsOnly(sceneId, {
-        unplacedBeatsDoc,
-        projectId: writeSnapshot.projectId,
-        baseVersion: writeSnapshot.baseVersion,
-      }));
+      ({ unplacedBeatPreview, contentVersion } = await saveSceneBeatsOnly(
+        sceneId,
+        {
+          unplacedBeatsDoc,
+          projectId: writeSnapshot.projectId,
+          baseVersion: writeSnapshot.baseVersion,
+        },
+      ));
     } catch (error) {
       store.setBeats(sceneId, prevBeats);
       throw error;
     }
+    handOffSceneVersion(sceneId, {
+      from: writeSnapshot.baseVersion,
+      to: contentVersion,
+      unplacedBeatsDoc,
+    });
     useTreeStore
       .getState()
       .setNodePreview(sceneId, { unplaced: unplacedBeatPreview });

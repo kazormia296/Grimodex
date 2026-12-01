@@ -7,6 +7,7 @@ import {
   type GridBeatWriteSnapshot,
 } from "./addUnplacedBeatFromGrid";
 import { runGridBeatMutation } from "./gridBeatMutationQueue";
+import { handOffSceneVersion } from "../sceneVersionHandoff";
 import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 
 export function beatToPlainText(beat: UnplacedBeat): string {
@@ -77,16 +78,25 @@ export async function editUnplacedBeatFromGrid(
     const unplacedBeatsDoc = JSON.stringify(beats);
 
     let unplacedBeatPreview: string | null;
+    let contentVersion: number;
     try {
-      ({ unplacedBeatPreview } = await saveSceneBeatsOnly(sceneId, {
-        unplacedBeatsDoc,
-        projectId: writeSnapshot.projectId,
-        baseVersion: writeSnapshot.baseVersion,
-      }));
+      ({ unplacedBeatPreview, contentVersion } = await saveSceneBeatsOnly(
+        sceneId,
+        {
+          unplacedBeatsDoc,
+          projectId: writeSnapshot.projectId,
+          baseVersion: writeSnapshot.baseVersion,
+        },
+      ));
     } catch (error) {
       store.setBeats(sceneId, prevBeats);
       throw error;
     }
+    handOffSceneVersion(sceneId, {
+      from: writeSnapshot.baseVersion,
+      to: contentVersion,
+      unplacedBeatsDoc,
+    });
 
     useTreeStore
       .getState()

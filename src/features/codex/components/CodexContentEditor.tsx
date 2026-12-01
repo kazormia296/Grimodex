@@ -14,6 +14,15 @@ import { useFocusedContentEditorStore } from "@/store/focusedContentEditorStore"
 import { useLicenseEditableSync } from "@/features/license/useLicenseEditableSync";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import type { DocumentKey } from "@/features/editor/document/documentKey";
+import { resetPeerUndo } from "@/features/editor/document/applyPeerDocument";
+import {
+  checkDetailDocument,
+  getDetailEditorExtensions,
+  readDetailContent,
+  type DetailContent,
+} from "@/features/editor/detailEditorExtensions";
+import { useDetailContentGuard } from "@/features/editor/useDetailContentGuard";
+import { DetailUnreadableNotice } from "@/features/editor/DetailUnreadableNotice";
 import {
   createLoadedMiniEditorTimelapseAuthority,
   recordMiniEditorTransaction,
@@ -50,14 +59,20 @@ interface CodexContentEditorProps {
   compact?: boolean;
   /** 別窓が同一 entry を編集中 → read-only（advisory lock）。 */
   readOnly?: boolean;
+  /**
+   * 中央の記法に対応しない素の欄（カスタム詳細の欄と調査メモ）。中央の本文が入る経路が
+   * 無いので、拡張と本文の読み方を StarterKit と帰属だけのままにする。
+   */
+  basic?: boolean;
 }
 
-function parseContent(raw: string): object | "" {
-  if (!raw || raw === "{}") return "";
+/** 素の欄の読み方。JSON でない本文は空になる。 */
+function readBasicContent(raw: string): DetailContent {
+  if (!raw || raw === "{}") return { readable: true, content: "" };
   try {
-    return JSON.parse(raw) as object;
+    return { readable: true, content: JSON.parse(raw) as object };
   } catch {
-    return "";
+    return { readable: true, content: "" };
   }
 }
 
@@ -72,7 +87,9 @@ export function CodexContentEditor({
   externalContent,
   compact = false,
   readOnly = false,
+  basic = false,
 }: CodexContentEditorProps) {
+  const readContent = basic ? readBasicContent : readDetailContent;
   const isCodexEntry = entryKind === "codex";
   const defaultDocumentKey = useMemo<DocumentKey | null>(() => {
     if (!entryId) return null;
@@ -97,7 +114,6 @@ export function CodexContentEditor({
     s.getBoolean("editor.spellCheck", false),
   );
 
-  const parsedContent = parseContent(content);
   const timelapseAuthority = useMemo(() => {
     if (
       !projectId ||
@@ -124,10 +140,21 @@ export function CodexContentEditor({
     loadedTimelapseAuthorityRef.current = null;
   }
 
+  const {
+    initialContent,
+    unreadable,
+    unreadableRef,
+    apply: applyDetailContent,
+  } = useDetailContentGuard(timelapseInstanceKey, () =>
+    readContent(contentRef.current),
+  );
+
   const editor = useEditor(
     {
-      extensions: [StarterKit.configure(), AuthorshipMark],
-      content: parsedContent,
+      extensions: basic
+        ? [StarterKit.configure(), AuthorshipMark]
+        : getDetailEditorExtensions(),
+      content: initialContent,
       onCreate: () => {
         loadedTimelapseAuthorityRef.current = timelapseAuthority;
         setLoadedTimelapseInstanceKey(timelapseInstanceKey);
@@ -137,7 +164,9 @@ export function CodexContentEditor({
         setLoadedTimelapseInstanceKey(null);
       },
       onUpdate: ({ editor: e }) => {
-        if (isApplyingExternalUpdate.current) return;
+        if (isApplyingExternalUpdate.current || unreadableRef.current) {
+          return;
+        }
         try {
           const json = e.getJSON();
           const serialized = JSON.stringify(json);
@@ -159,7 +188,8 @@ export function CodexContentEditor({
         recordMiniEditorTransaction({
           transaction,
           authority: loadedTimelapseAuthorityRef.current,
-          isApplyingExternalUpdate: isApplyingExternalUpdate.current,
+          isApplyingExternalUpdate:
+            isApplyingExternalUpdate.current || unreadableRef.current,
         });
       },
     },
@@ -175,7 +205,7 @@ export function CodexContentEditor({
       : null;
   useLicenseEditableSync(
     editor,
-    readOnly,
+    readOnly || unreadable,
     loadedFenceDocumentKey,
     loadedFenceProjectId,
   );
@@ -216,13 +246,9 @@ export function CodexContentEditor({
     // externalContent が null → base content に戻す
     const target =
       externalContent != null ? externalContent : contentRef.current;
-    const parsed = parseContent(target);
     isApplyingExternalUpdate.current = true;
     try {
-      editor.commands.setContent(
-        parsed as Parameters<typeof editor.commands.setContent>[0],
-        { emitUpdate: false },
-      );
+      applyDetailContent(editor, readContent(target));
     } finally {
       isApplyingExternalUpdate.current = false;
     }
@@ -240,10 +266,10 @@ export function CodexContentEditor({
       (next) => {
         isApplyingExternalUpdate.current = true;
         try {
-          editor.commands.setContent(
-            next as Parameters<typeof editor.commands.setContent>[0],
-            { emitUpdate: false },
-          );
+          applyDetailContent(editor, checkDetailDocument(next));
+          // 相手の本文を受けた後の Mod-z で、相手の文を戻して保存しない（中央の分割と同じ）。
+          resetPeerUndo(editor);
+          // 読めない写しでも、親の本文は受けた値に進める（古い本文で上書きしない）。
           const serialized = JSON.stringify(next);
           onExternalSyncRef.current?.(serialized);
         } finally {
@@ -251,7 +277,7 @@ export function CodexContentEditor({
         }
       },
     );
-  }, [documentKey, editor]);
+  }, [documentKey, editor, applyDetailContent]);
 
   return (
     <>
@@ -266,7 +292,8 @@ export function CodexContentEditor({
             : "min-h-[80px] rounded-md border border-input bg-background px-2 py-1.5 text-sm [&_.ProseMirror]:min-h-[60px] [&_.ProseMirror]:outline-none"
         }
       >
-        <EditorContent editor={editor} />
+        {unreadable && <DetailUnreadableNotice />}
+        <EditorContent editor={editor} hidden={unreadable} />
       </div>
       <CodexPopover editor={editor} />
     </>
