@@ -677,6 +677,7 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
 - 空の ID の呼出しは台帳から除き、Run を再開不可にする（DR-A3-23 の訂正）。追記に失敗した応答は `marked_not_resumable` か `failed` で、呼び手は capability を出さない。
 - workspace の切替は `interruptForSwitch` → `forgetAll`。`interruptForSwitch` は新しい受付を閉じ、進行中の呼出しを待ってから非終端の Run を中断する（「中断してから閉じる」順だと、間に始まった Run が残るため）。`interruptAll`・`interruptSender` は同じ workspace の中で使う。どれも中断できなかった Run の ID を返す。
 - `transact` の中で列を通らない port の呼出しは 1 回だけ（2 回目と、`op` の後の処理からの呼出しは拒む）。`executionId` の対応は、その応答の書込みがすべて成功してから `resolveRun` で引ける。
+- **4c の legacy 応答の接続（2026-11-30）**：Main の `send_agent_message` は記録を使うとき、Native の応答の tool 呼出しを順にまとめ、記録が成功した後に従来の capability を発行する。記録の失敗時も provider の返答は画面に戻す。research の呼出しは監査用の execution ID を記録する。製品の Main は門を閉じて渡す。Run の開始と終端の通知、切替・終了時の中断と回収は次の接続範囲。
 - **4c で確かめること**：
   - 呼び手の認可（置き換えの開始、終端、確認待ちの読みを、どの sender に許すか）。
   - 記録の呼出しの例外を呼び手が捕まえ、会話の保存と生成を止めないこと。

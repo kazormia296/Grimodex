@@ -431,6 +431,46 @@ describe("the main agent audit sink against the real audit ledger", () => {
     expect(verify.ok).toBe(true);
   });
 
+  it("counts quit outcomes separately from switches and missing terminals on the durable ledger", async () => {
+    const { backend, workspacePath, projectId } = await seededWorkspace();
+    const sink = createMainAgentAuditSink({
+      backend,
+      expectedWorkspacePath: workspacePath,
+      projectId,
+      appVersion: "0.0.0-test",
+    });
+    const quit = await sink.begin(REQUEST);
+    await sink.dispatched(quit);
+    await sink.ambiguous(quit, { cause: "quit" });
+    await sink.fail(quit, new Error("late response"));
+    const cancelled = await sink.begin(REQUEST);
+    await sink.ambiguous(cancelled, { cause: "quit", kind: "cancelled" });
+    const switched = await sink.begin(REQUEST);
+    await sink.dispatched(switched);
+    await sink.ambiguous(switched, { cause: "workspace-switch" });
+    await sink.begin(REQUEST);
+
+    // Load the renderer's export reader through Vite, as in the other
+    // Native pipeline specs. Main and the renderer compile separately.
+    const reader = "../../src/features/ai-audit/reportCoverage.ts";
+    const { calculateAiAuditCoverage } = await import(
+      /* @vite-ignore */ reader
+    );
+    const events = await ledger(backend, workspacePath, projectId);
+    expect(calculateAiAuditCoverage(events)).toMatchObject({
+      executionCount: 4,
+      mainAgentQuitAmbiguousExecutionCount: 2,
+      ambiguousExecutionCount: 1,
+      multipleTerminalExecutionCount: 0,
+      postTerminalEventCount: 0,
+    });
+    expect(
+      JSON.parse(
+        await backend.aiAuditVerify(workspacePath, projectId, undefined),
+      ),
+    ).toMatchObject({ ok: true });
+  });
+
   it("a begin under another workspace's path is refused by Native and writes nothing", async () => {
     const { backend, workspacePath, projectId } = await seededWorkspace();
     const before = (await ledger(backend, workspacePath, projectId)).length;

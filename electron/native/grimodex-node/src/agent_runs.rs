@@ -12,13 +12,13 @@ use grimodex_db::agent_runs::{
     OpenApproval, OpenQuestion, RecoveryOutcome, RecoveryResult, ResumeBlockReason, ResumeGate,
     RunRoute, RunStart, RunState, RunStatus, TerminalOutcome, ToolCallUpdate, UnfinishedRun,
 };
-use grimodex_db::{state::active_workspace_snapshot, Database};
+use grimodex_db::Database;
 use napi::{Env, JsObject, Result};
 use napi_derive::napi;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{from_wire, memory_task::pending_memory_work, run_blocking, Backend};
+use crate::{from_wire, memory_task::pending_memory_work, Backend};
 
 pub(crate) struct WorkspaceOwner {
     path: PathBuf,
@@ -71,11 +71,11 @@ impl WorkspaceOwner {
 }
 
 impl Backend {
-    fn mastra_step_operation<P, T>(
+    fn agent_run_operation<P, T>(
         &self,
         env: Env,
         payload: Value,
-        operation: impl FnOnce(&Database, &str, P) -> anyhow::Result<T> + Send + 'static,
+        operation: impl FnOnce(&Database, &WorkspaceOwner, P) -> anyhow::Result<T> + Send + 'static,
     ) -> Result<JsObject>
     where
         P: DeserializeOwned + Send + 'static,
@@ -87,27 +87,9 @@ impl Backend {
             move || from_wire("payload", payload),
             move |workspace, payload| {
                 let owner = WorkspaceOwner::acquire(&state.agent_run_owner, workspace.path())?;
-                operation(workspace.db(), &owner.id, payload)
+                operation(workspace.db(), &owner, payload)
             },
         ))
-    }
-
-    async fn agent_run_operation<P, T, F>(&self, payload: Value, operation: F) -> Result<String>
-    where
-        P: DeserializeOwned,
-        T: Serialize,
-        F: FnOnce(&Database, &WorkspaceOwner, P) -> anyhow::Result<T> + Send + 'static,
-    {
-        let state = Arc::clone(&self.state);
-        run_blocking(move || {
-            let payload = from_wire("payload", payload)?;
-            // Keep the DB and its lock directory bound to the same lifecycle participant.
-            let workspace = active_workspace_snapshot(&state.ws)?;
-            let owner = WorkspaceOwner::acquire(&state.agent_run_owner, workspace.db().path())?;
-            let result = operation(workspace.db().db(), &owner, payload)?;
-            Ok(serde_json::to_string(&result).map_err(anyhow::Error::from)?)
-        })
-        .await
     }
 }
 
@@ -679,26 +661,29 @@ impl Backend {
     /// Persist one Mastra step under the pinned workspace and its AgentRun owner.
     #[napi(ts_return_type = "Promise<string>")]
     pub fn memory_step_persist(&self, env: Env, payload: Value) -> Result<JsObject> {
-        self.mastra_step_operation(env, payload, db_runs::persist_mastra_step)
+        self.agent_run_operation(env, payload, |db, owner, step| {
+            db_runs::persist_mastra_step(db, &owner.id, step)
+        })
     }
 
     /// Read one Mastra step under the pinned workspace and its AgentRun owner.
     #[napi(ts_return_type = "Promise<string>")]
     pub fn memory_step_read(&self, env: Env, payload: Value) -> Result<JsObject> {
-        self.mastra_step_operation(env, payload, db_runs::read_mastra_step)
+        self.agent_run_operation(env, payload, |db, owner, step| {
+            db_runs::read_mastra_step(db, &owner.id, step)
+        })
     }
 
-    #[napi]
-    pub async fn agent_run_start(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: StartPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_start(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: StartPayload| {
             db_runs::start_run(db, &input.with_owner(&owner.id)).map(RunStateWire::from)
         })
-        .await
     }
 
-    #[napi]
-    pub async fn agent_run_start_superseding(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: SupersedingPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_start_superseding(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: SupersedingPayload| {
             let old_owner = row_owner(db, &input.old_run_id)?;
             let result = db_runs::start_superseding_run(
                 db,
@@ -712,12 +697,11 @@ impl Backend {
                 started: result.started.into(),
             })
         })
-        .await
     }
 
-    #[napi]
-    pub async fn agent_run_interrupt(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: InterruptPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_interrupt(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: InterruptPayload| {
             db_runs::interrupt_run(
                 db,
                 &input.run_id,
@@ -728,12 +712,11 @@ impl Backend {
             )
             .map(RunStateWire::from)
         })
-        .await
     }
 
-    #[napi]
-    pub async fn agent_run_begin_finalizing(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: BeginFinalizingPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_begin_finalizing(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: BeginFinalizingPayload| {
             db_runs::begin_finalizing(
                 db,
                 &input.run_id,
@@ -745,12 +728,11 @@ impl Backend {
             )
             .map(RunStateWire::from)
         })
-        .await
     }
 
-    #[napi]
-    pub async fn agent_run_finish_finalizing(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: FinishFinalizingPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_finish_finalizing(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: FinishFinalizingPayload| {
             // Finishing confirms both messages are saved, so the interrupt reason is unused.
             let evidence = FinalizingEvidence {
                 run_id: &input.run_id,
@@ -775,36 +757,37 @@ impl Backend {
                 _ => FinishFinalizingWire::Recovery(result.into()),
             })
         })
-        .await
     }
 
-    #[napi]
-    pub async fn agent_run_finish_without_messages(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: FinishWithoutMessagesPayload| {
-            db_runs::finish_run_without_messages(
-                db,
-                &input.run_id,
-                &owner.id,
-                input.expected_version,
-                input.target,
-            )
-            .map(RunStateWire::from)
-        })
-        .await
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_finish_without_messages(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(
+            env,
+            payload,
+            |db, owner, input: FinishWithoutMessagesPayload| {
+                db_runs::finish_run_without_messages(
+                    db,
+                    &input.run_id,
+                    &owner.id,
+                    input.expected_version,
+                    input.target,
+                )
+                .map(RunStateWire::from)
+            },
+        )
     }
 
-    #[napi]
-    pub async fn agent_run_discard(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, _, input: RunVersionPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_discard(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, _, input: RunVersionPayload| {
             let owner = row_owner(db, &input.run_id)?;
             db_runs::discard_run(db, &input.run_id, &owner, input.version).map(RunStateWire::from)
         })
-        .await
     }
 
-    #[napi]
-    pub async fn agent_run_claim(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: ClaimPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_claim(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: ClaimPayload| {
             let old_owner = row_owner(db, &input.run_id)?;
             let gate = match &input.gate {
                 ClaimGatePayload::Allowed {} => ResumeGate::Allowed,
@@ -829,29 +812,26 @@ impl Backend {
             )?;
             Ok(result.map(RunStateWire::from))
         })
-        .await
     }
 
-    #[napi]
-    pub async fn agent_run_append_tool_calls(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: AppendToolCallsPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_append_tool_calls(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: AppendToolCallsPayload| {
             let entries = input.entries.into_iter().map(|entry| entry.0).collect();
             db_runs::append_tool_calls(db, &input.run_id, &owner.id, entries)
         })
-        .await
     }
 
-    #[napi]
-    pub async fn agent_run_add_audit_execution_id(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: AuditExecutionIdPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_add_audit_execution_id(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: AuditExecutionIdPayload| {
             db_runs::add_audit_execution_id(db, &input.run_id, &owner.id, &input.execution_id)
         })
-        .await
     }
 
-    #[napi]
-    pub async fn agent_run_update_tool_call(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: UpdateToolCallPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_update_tool_call(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: UpdateToolCallPayload| {
             db_runs::update_tool_call(
                 db,
                 ToolCallUpdate {
@@ -865,12 +845,11 @@ impl Backend {
                 },
             )
         })
-        .await
     }
 
-    #[napi]
-    pub async fn agent_run_write_checkpoint(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: CheckpointPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_write_checkpoint(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: CheckpointPayload| {
             db_runs::write_checkpoint(
                 db,
                 &input.run_id,
@@ -880,12 +859,11 @@ impl Backend {
                 &input.digest,
             )
         })
-        .await
     }
 
-    #[napi]
-    pub async fn agent_run_mark_not_resumable(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: NotResumablePayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_mark_not_resumable(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: NotResumablePayload| {
             anyhow::ensure!(
                 matches!(
                     input.expected_status.as_str(),
@@ -907,20 +885,18 @@ impl Backend {
             )
             .map(RunStateWire::from)
         })
-        .await
     }
 
-    #[napi]
-    pub async fn agent_run_touch_activity(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: RunIdPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_touch_activity(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: RunIdPayload| {
             db_runs::touch_activity(db, &input.run_id, &owner.id)
         })
-        .await
     }
 
-    #[napi]
-    pub async fn agent_run_open_question(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: OpenQuestionPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_open_question(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: OpenQuestionPayload| {
             db_runs::open_user_question(
                 db,
                 &OpenQuestion {
@@ -936,12 +912,11 @@ impl Backend {
             )
             .map(OpenInteractionWire::from)
         })
-        .await
     }
 
-    #[napi]
-    pub async fn agent_run_answer(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: AnswerPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_answer(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: AnswerPayload| {
             db_runs::answer_live(
                 db,
                 &input.run_id,
@@ -953,12 +928,11 @@ impl Backend {
             )
             .map(RunStateWire::from)
         })
-        .await
     }
 
-    #[napi]
-    pub async fn agent_run_open_approval(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: OpenApprovalPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_open_approval(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: OpenApprovalPayload| {
             db_runs::open_approval(
                 db,
                 &OpenApproval {
@@ -976,12 +950,11 @@ impl Backend {
             )
             .map(OpenInteractionWire::from)
         })
-        .await
     }
 
-    #[napi]
-    pub async fn agent_run_decide_approval(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: DecideApprovalPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_decide_approval(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: DecideApprovalPayload| {
             db_runs::decide_approval(
                 db,
                 &input.run_id,
@@ -993,29 +966,31 @@ impl Backend {
             )
             .map(RunStateWire::from)
         })
-        .await
     }
 
-    #[napi]
-    pub async fn agent_run_invalidate_approval(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: InvalidateApprovalPayload| {
-            db_runs::invalidate_approval(
-                db,
-                &input.run_id,
-                &owner.id,
-                input.run_version,
-                &input.interaction_id,
-                input.interaction_version,
-                input.invalidation,
-            )
-            .map(RunStateWire::from)
-        })
-        .await
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_invalidate_approval(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(
+            env,
+            payload,
+            |db, owner, input: InvalidateApprovalPayload| {
+                db_runs::invalidate_approval(
+                    db,
+                    &input.run_id,
+                    &owner.id,
+                    input.run_version,
+                    &input.interaction_id,
+                    input.interaction_version,
+                    input.invalidation,
+                )
+                .map(RunStateWire::from)
+            },
+        )
     }
 
-    #[napi]
-    pub async fn agent_run_get_pending_approval(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, _, input: RunIdPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_get_pending_approval(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, _, input: RunIdPayload| {
             Ok(
                 db_runs::get_pending_approval(db, &input.run_id)?.map(|pending| {
                     PendingApprovalWire {
@@ -1030,12 +1005,11 @@ impl Backend {
                 }),
             )
         })
-        .await
     }
 
-    #[napi]
-    pub async fn agent_run_recover(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: RecoverPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_recover(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: RecoverPayload| {
             let evidence: Vec<_> = input
                 .finalizing_evidence
                 .iter()
@@ -1064,40 +1038,41 @@ impl Backend {
             }
             Ok(recovered)
         })
-        .await
     }
 
-    #[napi]
-    pub async fn agent_run_recover_finalizing(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: RecoverFinalizingPayload| {
-            let evidence = FinalizingEvidence {
-                run_id: &input.run_id,
-                version: input.version,
-                user_message_complete: input.user_message_complete,
-                assistant_message_complete: input.assistant_message_complete,
-            };
-            owner
-                .recover_finalizing(db, &evidence, input.reason, input.min_activity_age_secs)
-                .map(RecoveryWire::from)
-        })
-        .await
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_recover_finalizing(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(
+            env,
+            payload,
+            |db, owner, input: RecoverFinalizingPayload| {
+                let evidence = FinalizingEvidence {
+                    run_id: &input.run_id,
+                    version: input.version,
+                    user_message_complete: input.user_message_complete,
+                    assistant_message_complete: input.assistant_message_complete,
+                };
+                owner
+                    .recover_finalizing(db, &evidence, input.reason, input.min_activity_age_secs)
+                    .map(RecoveryWire::from)
+            },
+        )
     }
 
-    #[napi]
-    pub async fn agent_run_list_owned(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, _: EmptyPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_list_owned(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, _: EmptyPayload| {
             Ok(db_runs::list_unfinished_runs_for_owner(db, &owner.id)?
                 .into_iter()
                 .map(OwnedRunWire)
                 .collect::<Vec<_>>())
         })
-        .await
     }
 
     /// Returns a JSON array with `ownedByCaller` on each visible finalizing run.
-    #[napi]
-    pub async fn agent_run_list_finalizing(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, _: EmptyPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_list_finalizing(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, _: EmptyPayload| {
             let mut finalizing = Vec::new();
             for run in db_runs::list_finalizing(db)? {
                 let _lock = match owner.lock_foreign_owner(&run.execution_owner) {
@@ -1113,28 +1088,29 @@ impl Backend {
             }
             Ok(finalizing)
         })
-        .await
     }
 
     /// Returns JSON null or a run status with `ownedByCaller`.
-    #[napi]
-    pub async fn agent_run_get_status(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: RunIdPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_get_status(&self, env: Env, payload: Value) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: RunIdPayload| {
             Ok(db_runs::get_run_status(db, &input.run_id)?
                 .map(|run| RunStatusWire::from_run(run, &owner.id)))
         })
-        .await
     }
 
     /// Returns JSON null or the session's unfinished run status with `ownedByCaller`.
-    #[napi]
-    pub async fn agent_run_get_unfinished_for_session(&self, payload: Value) -> Result<String> {
-        self.agent_run_operation(payload, |db, owner, input: ChatSessionIdPayload| {
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_get_unfinished_for_session(
+        &self,
+        env: Env,
+        payload: Value,
+    ) -> Result<JsObject> {
+        self.agent_run_operation(env, payload, |db, owner, input: ChatSessionIdPayload| {
             Ok(
                 db_runs::get_unfinished_run_for_session(db, &input.chat_session_id)?
                     .map(|run| RunStatusWire::from_run(run, &owner.id)),
             )
         })
-        .await
     }
 }

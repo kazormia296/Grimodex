@@ -749,7 +749,7 @@ describe("DA-2: spellchecker、grant を伴わない activation、gate の entry
       "createProfileEgressGate(initializedBackend, { backendConstructionFailure: initializedBackend ? null : getBackendConstructionFailure(), });",
       // The request controller and the router.
       "createProfileActivationController({ backend, gate: profileEgress, inFlight: mainGrantInFlight, confirm: profileActivationCiSeam?.confirm, });",
-      "mainGrant, profileActivation, aiStreamTerminals, mastraAgentTurnLaunch, mastraTurnOwner, );",
+      "mainGrant, profileActivation, aiStreamTerminals, mastraAgentTurnLaunch, mastraTurnOwner, { enabled: false }, );",
       // R-3: the seam refuses the ordinary data directories.
       "defaultUserDataDirs: defaultUserDataDirectoriesForApp(app),",
     ]) {

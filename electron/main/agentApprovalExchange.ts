@@ -71,7 +71,7 @@ export interface AgentApprovalExchangeDependencies<TGrant> {
   readonly port: AgentRunApprovalPort;
   isPolicyAllowed(
     request: AgentApprovalRequest,
-    additionalPolicy?: "bodyWrite",
+    requireBodyWrite: boolean,
   ): boolean | Promise<boolean>;
   inputDigest(
     toolName: string,
@@ -437,10 +437,9 @@ export function createAgentApprovalExchange<
     request: AgentApprovalRequest,
   ): Promise<boolean> => {
     try {
-      if (!(await dependencies.isPolicyAllowed(request))) return false;
-      return (
-        !agentApprovalRequiresBodyWrite(request.toolName, request.modelInput) ||
-        (await dependencies.isPolicyAllowed(request, "bodyWrite"))
+      return await dependencies.isPolicyAllowed(
+        request,
+        agentApprovalRequiresBodyWrite(request.toolName, request.modelInput),
       );
     } catch {
       return false;

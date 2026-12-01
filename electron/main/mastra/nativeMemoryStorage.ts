@@ -336,14 +336,15 @@ export class NativeMemoryStorage extends MemoryStorage {
   }
 
   async listMessages(args: Parameters<MemoryStorage["listMessages"]>[0]) {
-    const { threadId, resourceId, page, perPage, orderBy, filter } = args;
+    const { threadId, resourceId, page, perPage, orderBy, filter, include } =
+      args;
     type Page = Awaited<ReturnType<MemoryStorage["listMessages"]>>;
     if (
       this.turnHistory &&
       threadId === this.turnHistory.threadId &&
       resourceId !== undefined &&
       filter === undefined &&
-      args.include === undefined &&
+      include === undefined &&
       args.includeTotal === false &&
       orderBy?.direction === "DESC" &&
       typeof perPage === "number"
@@ -379,6 +380,7 @@ export class NativeMemoryStorage extends MemoryStorage {
         ...(filter?.metadata === undefined
           ? {}
           : { metadata: filter.metadata }),
+        ...(include?.length ? { include } : {}),
       }),
     );
   }

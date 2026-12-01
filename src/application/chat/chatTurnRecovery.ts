@@ -76,8 +76,8 @@ export function createTurnRecovery(input: {
   };
   errorDetail: (error: unknown) => string;
 }): {
-  createAgentTurnPersistence: (input: {
-    sessionId: string | null;
+  persistAgentTurn: (input: {
+    sessionId: string;
     userMetadata?: string;
     promptSnapshot: string;
     layers: LayerBreakdown[];
@@ -93,7 +93,7 @@ export function createTurnRecovery(input: {
     outputTruncated: boolean;
     commitAssistantReplacement: () => Promise<void>;
     finalize: () => Promise<void>;
-  }) => ReturnType<typeof createRetryableCompletedTurnPersistence>;
+  }) => Promise<void>;
   finalizeAgentTurn: (input: {
     sessionId: string | null;
     lastMessage: ChatMessage | undefined;
@@ -512,8 +512,8 @@ export function createTurnRecovery(input: {
   };
 
   return {
-    createAgentTurnPersistence(turn) {
-      return createRetryableCompletedTurnPersistence({
+    persistAgentTurn(turn) {
+      const retry = createRetryableCompletedTurnPersistence({
         persistUser: async () => {
           if (!turn.sessionId) return;
           await chatApi.addMessage(turn.sessionId, "user", content, {
@@ -551,7 +551,7 @@ export function createTurnRecovery(input: {
           ? {
               persistAssistant: async () => {
                 await turn.assistantRow.persist(
-                  turn.sessionId!,
+                  turn.sessionId,
                   turn.lastMessage?.content ?? "",
                   {
                     model: turn.agentModel,
@@ -565,6 +565,25 @@ export function createTurnRecovery(input: {
             }
           : {}),
         finalize: turn.finalize,
+      });
+      const assistantMessage =
+        turn.lastMessage?.role === "assistant" &&
+        (turn.lastMessage.content || turn.outputTruncated) &&
+        turn.sessionId
+          ? {
+              ...turn.lastMessage,
+              sessionId: turn.sessionId,
+              model: turn.agentModel ?? null,
+              tokensIn: turn.agentTokensIn ?? null,
+              tokensOut: turn.agentTokensOut ?? null,
+              metadata: turn.metadata,
+            }
+          : undefined;
+      return persistCompletedTurn({
+        retry,
+        sessionId: turn.sessionId,
+        ...(turn.userMetadata ? { userMetadata: turn.userMetadata } : {}),
+        ...(assistantMessage ? { assistantMessage } : {}),
       });
     },
 

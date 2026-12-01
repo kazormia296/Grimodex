@@ -11713,7 +11713,7 @@ SOFTWARE.
 ```
 </details>
 
-### cross-spawn (7.0.6)
+### cross-spawn (7.1.0)
 
 - License: MIT
 - Repository: git@github.com:moxystudio/node-cross-spawn

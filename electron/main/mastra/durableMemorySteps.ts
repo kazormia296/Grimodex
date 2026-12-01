@@ -36,6 +36,13 @@ export function createDurableMemorySteps(
               : [],
           )
         : [];
+    // Only this response has to identify its calls uniquely. Reject it before
+    // Mastra can dispatch any tool, including an otherwise valid sibling.
+    const ids = new Set(expected.map((call) => call.id));
+    if (ids.has("") || ids.size !== expected.length) {
+      failure = new Error("MASTRA_MEMORY_STEP_MISMATCH");
+      throw failure;
+    }
   };
 
   return {
@@ -61,8 +68,7 @@ export function createDurableMemorySteps(
           message.threadId !== identity.chatSessionId ||
           !message.id ||
           !expected.length ||
-          step.toolResults.length !== expected.length ||
-          new Set(expected.map((call) => call.id)).size !== expected.length
+          step.toolResults.length !== expected.length
         )
           throw new Error("MASTRA_MEMORY_STEP_MISMATCH");
         const results = new Map(
@@ -87,7 +93,6 @@ export function createDurableMemorySteps(
             part?.state === "output-error" ? part.errorText : part?.result;
           if (
             !part ||
-            !id ||
             completed?.name !== name ||
             (source && source.name !== name) ||
             !sameJsonValue(part.args, input) ||

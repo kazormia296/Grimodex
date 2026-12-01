@@ -50,8 +50,10 @@ export function createReadExecutors(
 ): Readonly<Record<CoreReadToolName, CoreReadExecutor>> {
   return Object.freeze({
     list_codex_tags: (params) => listCodexTags(ctx, params),
-    list_chapters: () => listChapters(ctx),
-    get_chapter_summaries: () => getChapterSummaries(ctx),
+    list_chapters: (_params, includeSourceBasis) =>
+      listChapters(ctx, includeSourceBasis),
+    get_chapter_summaries: (_params, includeSourceBasis) =>
+      getChapterSummaries(ctx, includeSourceBasis),
     get_scene_timeline_neighbors: (params) =>
       getSceneTimelineNeighbors(ctx, params),
     list_plot_threads: () => listPlotThreads(ctx),
