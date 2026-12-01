@@ -4,7 +4,13 @@ import i18next from "@/lib/i18n";
 import { announce } from "@/lib/a11y/announcer";
 import { debugLog, errorDetail, rootCause } from "@/lib/debugLog";
 import { isWorkspaceSwitchingError } from "@/features/concurrency/workspaceSwitching";
-import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
+import { isWorkspaceQuarantinedError } from "@/features/concurrency/workspaceQuarantined";
+import { notifyWorkspaceQuarantined } from "@/features/concurrency/notifyWorkspaceQuarantined";
+import {
+  AlreadyNotifiedSaveError,
+  DocumentMutationLeaseActiveError,
+  SaveDeferredError,
+} from "@/features/editor/document/saveErrors";
 import {
   createQuiescenceProviderId,
   registerQuiescenceProvider,
@@ -22,6 +28,42 @@ import {
 } from "@/lib/editorAnalysisScheduler";
 export { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
 
+/** saveFn に渡す option。`background` は debounce 経由の背景の保存だけが付ける。 */
+export interface AutoSaveSaveOptions extends QuiescenceProviderFlushOptions {
+  /**
+   * debounce の timer 経由（flush ではない）。T0 での延期（`SaveDeferredError`）と
+   * 外部置換の lease への入場拒否の silent retry は、この保存でだけ許される。
+   */
+  background?: boolean;
+  /** Recheck split-scene admission at the actual save capture point. */
+  canSaveBeforeInlineAi?: () => boolean;
+}
+
+/**
+ * 保存を延期（`SaveDeferredError`）したあと、次の試行までの間隔。
+ * 伏線 mark の更新が日本語の変換中で適用できない間だけ使う短い値（EAR-7。
+ * 通常の debounce より短く、変換が終われば次の試行が通る。上限は置かない）。
+ */
+export const SAVE_DEFER_RETRY_MS = 300;
+
+/**
+ * 背景の保存の silent defer／silent retry（lease 拒否）が、この時間続いたら診断の
+ * warn を 1 回だけ出す（EAR-22）。止める上限ではない（EAR-13・EAR-15 の「上限なし」は
+ * 維持する）。以前は拒否のたびに toast が出て失敗に気付けたが、今は IPC が返らない
+ * 外部置換や IME の異常で背景の保存が黙って止まっても痕跡が無いため、観測だけ足す。
+ */
+export const SILENT_RETRY_WARN_MS = 10_000;
+
+/**
+ * 明示 flush の option。`editorStaysOpen` は、flush の後も editor が開いたまま
+ * 作者が打ち続ける呼び手（手動保存 Ctrl+S）だけが付ける（EAR-25）。
+ * 閉じる・切替・quiescence の flush は付けず、従来どおり回し切る。
+ */
+export interface AutoSaveFlushOptions extends QuiescenceProviderFlushOptions {
+  editorStaysOpen?: boolean;
+  canSaveBeforeInlineAi?: () => boolean;
+}
+
 export interface AutoSave {
   /**
    * Queues a new user mutation. Returns false while a destructive lifecycle
@@ -36,7 +78,7 @@ export interface AutoSave {
    */
   pause: () => void;
   resume: () => void;
-  flush: (options?: QuiescenceProviderFlushOptions) => Promise<void>;
+  flush: (options?: AutoSaveFlushOptions) => Promise<void>;
   setDelay: (delayMs: number) => void;
 }
 
@@ -66,8 +108,37 @@ const autoSavePendingWorkChecks = new WeakMap<AutoSave, () => boolean>();
 let autoSaveRegistryRevision = 0;
 const MAX_REGISTRY_DRAIN_ROUNDS = 50;
 
+const unsavedStateListeners = new Set<(hasUnsaved: boolean) => void>();
+
+/**
+ * Subscribe to "does any AutoSave still hold unsaved work". Fires with the
+ * current value on every state change that can flip it (callers dedupe).
+ * Used to tell Electron main, which reads it only before a fatal exit.
+ */
+export function subscribeAutoSaveUnsavedState(
+  listener: (hasUnsaved: boolean) => void,
+): () => void {
+  unsavedStateListeners.add(listener);
+  return () => {
+    unsavedStateListeners.delete(listener);
+  };
+}
+
+function notifyAutoSaveUnsavedState(): void {
+  if (unsavedStateListeners.size === 0) return;
+  const hasUnsaved = hasAnyPendingOrFailedAutoSave();
+  for (const listener of [...unsavedStateListeners]) {
+    try {
+      listener(hasUnsaved);
+    } catch {
+      // A reporter failure must never break persistence.
+    }
+  }
+}
+
 function markAutoSaveRegistryChanged(): void {
   autoSaveRegistryRevision++;
+  notifyAutoSaveUnsavedState();
 }
 
 function finalizeRetiringAutoSave(instance: AutoSave): void {
@@ -213,6 +284,21 @@ export function hasPendingOrFailedAutoSaveForDocument(
   );
 }
 
+/**
+ * True when any active or retiring AutoSave still owns queued, in-flight, or
+ * failed persistence work. Main asks this before it force-exits after a
+ * native shutdown failure, so unsaved text is never dropped silently.
+ */
+export function hasAnyPendingOrFailedAutoSave(): boolean {
+  const instances = new Set([
+    ...activeAutoSaves.keys(),
+    ...retiringAutoSaves.keys(),
+  ]);
+  return [...instances].some(
+    (autoSave) => autoSavePendingWorkChecks.get(autoSave)?.() ?? true,
+  );
+}
+
 /** Monotonic topology revision used by cross-registry scoped drains. */
 export function getAutoSaveRegistryRevision(): number {
   return autoSaveRegistryRevision;
@@ -266,7 +352,7 @@ function normalizeDelay(delayMs: number): number {
 }
 
 export function createAutoSave(
-  saveFn: (options?: QuiescenceProviderFlushOptions) => Promise<void>,
+  saveFn: (options?: AutoSaveSaveOptions) => Promise<void>,
   initialDelayMs: number,
 ): AutoSave {
   const schedulerKey = `autosave:${nextAutoSaveSchedulerId++}`;
@@ -275,7 +361,24 @@ export function createAutoSave(
   let pending = false;
   let lastFailed = false;
   let paused = false;
+  /**
+   * Latched when Core refuses a save because a C-query quarantine fences the
+   * workspace. The fence is held until restart, so every further attempt would
+   * fail the same way: stop timers and retries, keep the edit counted as
+   * unsaved, and let the author copy the text out.
+   */
+  let quarantineError: unknown = null;
   let preexistingDraftPermit = false;
+  /** cancel() のたびに進む。実行中の保存が cancel をまたいだかを見分ける。 */
+  let cancelEpoch = 0;
+  /** 次に張る timer だけが使う間隔（延期の再試行）。使ったら null に戻す。 */
+  let nextTimerDelayMs: number | null = null;
+  /** 連続した silent defer／retry の開始時刻と、診断を出したか（done・失敗・cancel で消す）。 */
+  let silentStreak: {
+    startedAt: number;
+    count: number;
+    warned: boolean;
+  } | null = null;
   /**
    * AutoSave instance ごとの単一 drain。saveFn 自体はこの loop からしか呼ばず、
    * 実行中の schedule は pending=true へ畳み込む。これにより古い save が新しい
@@ -286,18 +389,67 @@ export function createAutoSave(
   // 自動保存は数秒おきに発火するため、成功を毎回読み上げると SR 利用者の
   // 執筆を妨げる。失敗 → 成功の回復時のみ announce する (失敗時は Sonner の
   // toast が読み上げるので announce しない: 二重読み上げ防止)。
-  async function runSave(label: "save" | "flush") {
+  /** silent defer／retry を数え、閾値を超えたら診断を 1 回だけ残す（本文は出さない）。 */
+  function noteSilentOutcome(operation: "save-defer" | "lease-retry"): void {
+    const now = Date.now();
+    const streak = (silentStreak ??= {
+      startedAt: now,
+      count: 0,
+      warned: false,
+    });
+    streak.count += 1;
+    const elapsedMs = now - streak.startedAt;
+    if (streak.warned || elapsedMs < SILENT_RETRY_WARN_MS) return;
+    streak.warned = true;
+    debugLog.warn(
+      "AutoSave",
+      `background save has been silently retried for ${elapsedMs} ms`,
+      {
+        sensitivity: "safe",
+        fields: { operation, count: streak.count, elapsedMs },
+      },
+    );
+  }
+
+  async function runSave(
+    label: "save" | "flush",
+    canSaveBeforeInlineAi?: () => boolean,
+  ): Promise<"done" | "retry" | "defer"> {
     try {
-      if (preexistingDraftPermit) {
-        await saveFn({ preexistingDraft: true });
+      const options: AutoSaveSaveOptions = {
+        ...(preexistingDraftPermit ? { preexistingDraft: true } : {}),
+        ...(label === "save" ? { background: true } : {}),
+        ...(canSaveBeforeInlineAi ? { canSaveBeforeInlineAi } : {}),
+      };
+      if (Object.keys(options).length > 0) {
+        await saveFn(options);
       } else {
         await saveFn();
       }
+      silentStreak = null;
       if (lastFailed) {
         lastFailed = false;
         announce(i18next.t("autoSave.recovered"));
       }
+      return "done";
     } catch (e) {
+      // 背景の保存だけが受ける「失敗ではない」2 つ。toast も lastFailed も無しで、
+      // dirty（pending）を維持して後で再試行する。flush は従来どおり失敗として伝える。
+      // 分割ペインの AI 開始前 flush も延期できる。その場合、最終判定が再試行を決める。
+      if (label === "save" || canSaveBeforeInlineAi) {
+        // T0 より前に返る延期（伏線 mark の更新が変換中）。短い間隔で張り直す。
+        if (e instanceof SaveDeferredError) {
+          noteSilentOutcome("save-defer");
+          return "defer";
+        }
+        // 保存中に打った分の追従保存が、外部置換の lease に当たった。
+        // lease が外れるまで通常の debounce で再試行する（競合の案内が本文を守る）。
+        if (label === "save" && e instanceof DocumentMutationLeaseActiveError) {
+          noteSilentOutcome("lease-retry");
+          return "retry";
+        }
+      }
+      silentStreak = null;
       lastFailed = true;
       const detail = errorDetail(e);
       debugLog.error("AutoSave", `${label} failed`, detail);
@@ -305,7 +457,21 @@ export function createAutoSave(
       // workspace 切替中の明示拒否 (Rust with_db の WORKSPACE_SWITCHING) は
       // 生メッセージではなく i18n 済みの短い文言で知らせる。dirty は維持され、
       // 次の入力/スケジュールでリトライされる。
-      if (e instanceof AlreadyNotifiedSaveError) {
+      if (isWorkspaceQuarantinedError(e)) {
+        // Unlike a switch, retrying cannot clear a quarantine. The edit stays
+        // pending (unsaved) but no timer or drain retry is armed again.
+        const firstTime = quarantineError === null;
+        quarantineError = e;
+        pending = true;
+        clearTimer();
+        // One sticky toast shared by every mounted AutoSave instance. A
+        // store-owned failure (AlreadyNotifiedSaveError carrying the cause)
+        // is not "already notified" of the quarantine guidance: the store
+        // only emits the same sticky toast (same id, so no duplicate) or a
+        // generic failure toast, never the restart guidance this instance
+        // owns. Hence no AlreadyNotifiedSaveError exemption here.
+        if (firstTime) notifyWorkspaceQuarantined();
+      } else if (e instanceof AlreadyNotifiedSaveError) {
         // 通知済み: toast なし (debugLog / lastFailed / 回復 announce は通常どおり)
       } else if (isWorkspaceSwitchingError(e)) {
         toast.error(i18next.t("autoSave.workspaceSwitching"));
@@ -318,14 +484,20 @@ export function createAutoSave(
     }
   }
 
-  async function drain(label: "save" | "flush"): Promise<void> {
+  async function drain(
+    label: "save" | "flush",
+    singlePass = false,
+    canSaveBeforeInlineAi?: () => boolean,
+  ): Promise<void> {
     let runs = 0;
     while (pending) {
       // A conflict can arrive while the preceding write is in flight. Keep
       // the coalesced follow-up queued until the user explicitly resolves it;
-      // scene saves do not use OCC, so running that follow-up would otherwise
-      // overwrite the external change while the conflict banner is visible.
+      // a follow-up would otherwise overwrite the external change (a save
+      // does not carry the external revision) while the conflict banner is
+      // visible.
       if (paused) return;
+      if (quarantineError !== null) return;
       if (runs >= MAX_DRAIN_RUNS) {
         const error = new Error("AutoSave queue did not reach quiescence");
         lastFailed = true;
@@ -344,16 +516,42 @@ export function createAutoSave(
       // snapshot をもう 1 回保存する。失敗時は runSave が reject し、次の
       // schedule / flush まで自動再試行しない。
       pending = false;
-      await runSave(label);
+      const epochAtStart = cancelEpoch;
+      const outcome = await runSave(label, canSaveBeforeInlineAi);
+      if (outcome !== "done") {
+        // 失敗ではなく「今は保存しない」。dirty を戻して通常の経路（startDrain の
+        // finally）に timer を張らせる。drain は pending=false にしてから呼ぶので、
+        // 戻さないと打った分の再保存が消える。cancel をまたいだ場合は戻さない。
+        if (cancelEpoch === epochAtStart) {
+          pending = true;
+          nextTimerDelayMs = outcome === "defer" ? SAVE_DEFER_RETRY_MS : null;
+        }
+        return;
+      }
+      // 保存中に入力があって pending が立ち直していても、background の drain は
+      // 即再実行しない。戻れば startDrain の finally が通常の debounce
+      // （delayMs）で次の timer を張るので、連続入力でも保存が背中合わせに
+      // 走らず、全文 snapshot の追記と 20 回の cap への到達を避けられる。
+      // 明示 flush（閉じる・切替）は従来どおり即時に反復し、窓内の入力を
+      // 取りこぼさない。
+      if (label === "save") return;
+      // editor を閉じない flush（手動保存）は 1 回で返す。窓内の入力は startDrain の
+      // finally が通常の debounce で追従させる（打ち続ける間に即時の反復が
+      // MAX_DRAIN_RUNS に達して、最後の分が次の打鍵まで未保存になるのを避ける）。
+      if (singlePass) return;
     }
   }
 
-  function startDrain(label: "save" | "flush"): Promise<void> {
+  function startDrain(
+    label: "save" | "flush",
+    singlePass = false,
+    canSaveBeforeInlineAi?: () => boolean,
+  ): Promise<void> {
     if (inFlight) return inFlight;
     // drain の開始を microtask へ送ってから inFlight を公開する。saveFn が
     // 同期的に schedule しても「idle」と誤認して timer を作らない。
     const run = Promise.resolve()
-      .then(() => drain(label))
+      .then(() => drain(label, singlePass, canSaveBeforeInlineAi))
       .finally(() => {
         if (inFlight !== run) return;
         inFlight = null;
@@ -361,6 +559,7 @@ export function createAutoSave(
         // 失わない。flush 待機中なら flush 側がこの timer を消して即時 drain
         // し、background なら通常どおり debounce する。
         if (pending && !timerArmed) armTimer();
+        notifyAutoSaveUnsavedState();
       });
     inFlight = run;
     return run;
@@ -374,12 +573,14 @@ export function createAutoSave(
 
   function armTimer() {
     clearTimer();
-    if (paused) return;
+    if (paused || quarantineError !== null) return;
     timerArmed = true;
+    const timerDelayMs = nextTimerDelayMs ?? delayMs;
+    nextTimerDelayMs = null;
     scheduleEditorAnalysisTask({
       key: schedulerKey,
       kind: "save",
-      delayMs,
+      delayMs: timerDelayMs,
       run: async () => {
         timerArmed = false;
         // runSave が toast / debugLog を担当済み。共有 scheduler も reject を
@@ -392,9 +593,14 @@ export function createAutoSave(
 
   function cancel() {
     clearTimer();
+    cancelEpoch++;
+    nextTimerDelayMs = null;
+    silentStreak = null;
     pending = false;
     lastFailed = false;
+    quarantineError = null;
     preexistingDraftPermit = false;
+    notifyAutoSaveUnsavedState();
   }
 
   function pause() {
@@ -415,6 +621,7 @@ export function createAutoSave(
     // 実行中なら drain が pending を観測して直列 rerun する。別 timer を
     // 作らないため saveFn は決して並行しない。
     if (!inFlight && !paused) armTimer();
+    notifyAutoSaveUnsavedState();
     return true;
   }
 
@@ -425,7 +632,8 @@ export function createAutoSave(
     if (timerArmed && pending && !inFlight) armTimer();
   }
 
-  async function flush(options?: QuiescenceProviderFlushOptions) {
+  async function flush(options?: AutoSaveFlushOptions) {
+    const singlePass = options?.editorStaysOpen === true;
     if (options?.preexistingDraft === true) {
       // A provider flush may arrive after a background drain has started. Keep
       // the permit on the coalesced drain so any draft that was already queued
@@ -452,6 +660,11 @@ export function createAutoSave(
           clearTimer();
           continue;
         }
+        if (quarantineError !== null && (pending || lastFailed)) {
+          // Do not hammer a fence that cannot clear; surface the original
+          // quarantine error so quiesce callers keep failing closed.
+          throw quarantineError;
+        }
         if (paused && (pending || lastFailed)) {
           throw new AlreadyNotifiedSaveError(
             "AutoSave is paused by an unresolved external edit conflict",
@@ -462,7 +675,12 @@ export function createAutoSave(
         // 1 回再試行する。再失敗は runSave からそのまま伝播する。
         if (!pending && lastFailed) pending = true;
         clearTimer();
-        await startDrain("flush");
+        await startDrain("flush", singlePass, options?.canSaveBeforeInlineAi);
+        // editor を閉じない flush は、今の snapshot を保存したらそこで返す。窓内の入力
+        // （pending）は startDrain の finally が通常の debounce の timer に載せている。
+        // ここで loop に戻ると先頭の clearTimer が timer を消し、即時に反復してしまう。
+        // 保留（衝突・quarantine）が立った場合だけ loop に戻り、従来どおり失敗を伝える。
+        if (singlePass && !paused && quarantineError === null) return;
       }
     } finally {
       // Do not let a lifecycle-only permit authorize a later ordinary save.
@@ -479,7 +697,7 @@ export function createAutoSave(
 }
 
 export function useAutoSave(
-  saveFn: (options?: QuiescenceProviderFlushOptions) => Promise<void>,
+  saveFn: (options?: AutoSaveSaveOptions) => Promise<void>,
   delayMs = 2000,
   lifecycle?: AutoSaveLifecycle,
 ): AutoSave {
@@ -516,12 +734,9 @@ export function useAutoSave(
     autoSaveRef.current?.resume();
   }, []);
 
-  const flush = useCallback(
-    async (options?: QuiescenceProviderFlushOptions) => {
-      await autoSaveRef.current?.flush(options);
-    },
-    [],
-  );
+  const flush = useCallback(async (options?: AutoSaveFlushOptions) => {
+    await autoSaveRef.current?.flush(options);
+  }, []);
 
   const setDelay = useCallback((nextDelayMs: number) => {
     autoSaveRef.current?.setDelay(nextDelayMs);

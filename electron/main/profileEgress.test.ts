@@ -3,8 +3,10 @@ import { describe, expect, it, vi } from "vitest";
 import {
   createProfileEgressGate,
   D2A_EGRESS_DENIED_MARKER,
-  D2A_TYPED_RESULT_POLICY,
+  d2aRouteLedgersForTest,
 } from "./profileEgress.js";
+import { activateGateForTest } from "./profileActivation.test.support.js";
+import { nativeSqlPolicyV3 } from "./d2aSqlPolicyFixture.js";
 import { createLicenseValidationScheduler } from "./licenseValidation.js";
 import { NAPI_COMMANDS, type NapiBackendLike } from "../shared/ipcContract.js";
 
@@ -25,52 +27,7 @@ function backend(status: Record<string, unknown> = {}) {
         restricted: true,
         handlesInvalidated: true,
         inFlightStopped: true,
-        sqlPolicy: {
-          version: 1,
-          protectedTables: [
-            "ab_comparison_runs",
-            "ab_comparisons",
-            "ai_audit_events",
-            "chat_message_chunks",
-            "chat_messages_fts",
-            "chat_messages_fts_en",
-            "chat_message_prompts",
-            "chat_messages",
-            "chat_runtime_threads",
-            "chat_sessions",
-            "chat_summaries",
-            "generation_logs",
-            "idempotency_requests",
-            "messages",
-            "narrative_apply_commits",
-            "narrative_apply_operations",
-            "narrative_commit_journals",
-            "narrative_extraction_artifacts",
-            "narrative_extraction_attempts",
-            "narrative_extraction_runs",
-            "narrative_extraction_tasks",
-            "narrative_proposal_decisions",
-            "narrative_proposal_revisions",
-            "narrative_proposal_sets",
-            "narrative_proposals",
-            "post_effect_annotation_relations",
-            "post_effect_annotations",
-            "post_effect_annotations_fts",
-            "post_effect_annotations_fts_en",
-            "post_effect_runs",
-            "impact_review_baselines",
-            "scene_lens_data",
-            "scene_chunks",
-            "codex_chunks",
-            "event_chunks",
-            "undo_journal",
-            "prose_staging",
-          ],
-          protectedColumns: [
-            { table: "change_events", column: "payload" },
-            { table: "state_snapshots", column: "payload" },
-          ],
-        },
+        sqlPolicy: nativeSqlPolicyV3(),
         ...status,
       }),
     registerProfileEgressCaller: () => undefined,
@@ -99,6 +56,7 @@ describe("D2a profile egress gate", () => {
       ["deactivate_license", {}],
       ["vivliostyle_build", {}],
       ["vivliostyle_preview_start", {}],
+      ["vivliostyle_detect", {}],
     ] as const) {
       expect(() => gate.assertInvoke(command, args), command).not.toThrow();
     }
@@ -109,12 +67,12 @@ describe("D2a profile egress gate", () => {
     expect(registerProfileEgressCaller).not.toHaveBeenCalled();
   });
 
-  it("closes egress immediately, coalesces activation, and rotates old callers", async () => {
+  it("closes egress immediately, accepts one activation only, and rotates old callers", async () => {
     const nativeStatus = JSON.parse(
       await backend().initializeProfileEgress!(),
     ) as Record<string, unknown>;
     let resolveActivation: (value: string) => void = () => {};
-    const activateProfileEgress = vi.fn(
+    const profileActivationCommit = vi.fn(
       () =>
         new Promise<string>((resolve) => {
           resolveActivation = resolve;
@@ -123,14 +81,20 @@ describe("D2a profile egress gate", () => {
     const registerProfileEgressCaller = vi.fn();
     const gate = await createProfileEgressGate({
       ...backend({ restricted: false, handlesInvalidated: false }),
-      activateProfileEgress,
+      profileActivationCommit,
       registerProfileEgressCaller,
     });
     const oldIdentity = gate.issueCallerIdentity(11);
 
-    const first = gate.activateFirstRestrictedPublication!();
-    const second = gate.activateFirstRestrictedPublication!();
-    expect(activateProfileEgress).toHaveBeenCalledOnce();
+    const first = activateGateForTest(gate);
+    // A second consumed token closes nothing new and never reaches Native.
+    const second = activateGateForTest(gate);
+    await expect(second).rejects.toThrow(
+      /PROFILE_ACTIVATION_REFUSED:not-reserved/u,
+    );
+    await vi.waitFor(() =>
+      expect(profileActivationCommit).toHaveBeenCalledOnce(),
+    );
     expect(gate.restricted).toBe(true);
     expect(() => gate.assertInvoke("send_chat_message", {})).toThrow(
       new RegExp(`${D2A_EGRESS_DENIED_MARKER} old-external-ai`),
@@ -150,7 +114,8 @@ describe("D2a profile egress gate", () => {
         inFlightStopped: true,
       }),
     );
-    await Promise.all([first, second]);
+    await expect(first).resolves.toEqual({ state: "restricted" });
+    expect(profileActivationCommit).toHaveBeenCalledOnce();
     expect(gate.unavailable).toBe(false);
     const newIdentity = gate.issueCallerIdentity(11);
     expect(newIdentity.callerId).not.toBe(oldIdentity.callerId);
@@ -174,7 +139,7 @@ describe("D2a profile egress gate", () => {
           releaseDrain = resolve;
         }),
     );
-    const activateProfileEgress = vi.fn(async () =>
+    const profileActivationCommit = vi.fn(async () =>
       JSON.stringify({
         ...nativeStatus,
         profileId: "profile-activated",
@@ -186,32 +151,32 @@ describe("D2a profile egress gate", () => {
     );
     const gate = await createProfileEgressGate({
       ...backend({ restricted: false, handlesInvalidated: false }),
-      activateProfileEgress,
+      profileActivationCommit,
     });
 
     gate.registerMainEgressParticipant?.("cli", drain);
-    const activation = gate.activateFirstRestrictedPublication!();
+    const activation = activateGateForTest(gate);
     await vi.waitFor(() => expect(drain).toHaveBeenCalledOnce());
     expect(gate.restricted).toBe(true);
-    expect(activateProfileEgress).not.toHaveBeenCalled();
+    expect(profileActivationCommit).not.toHaveBeenCalled();
 
     releaseDrain();
     await activation;
-    expect(activateProfileEgress).toHaveBeenCalledOnce();
+    expect(profileActivationCommit).toHaveBeenCalledOnce();
     expect(gate.unavailable).toBe(false);
     expect(() =>
       gate.registerMainEgressParticipant?.("late", async () => {}),
     ).toThrow("already completed");
   });
 
-  it("waits for admitted manual license operations before Native activation", async () => {
+  it("does not wait for the license check: it is no participant and keeps running (L-1, D-8)", async () => {
     const initialStatus = JSON.parse(
       await backend({
         restricted: false,
         handlesInvalidated: false,
       }).initializeProfileEgress!(),
     ) as Record<string, unknown>;
-    const activateProfileEgress = vi.fn(async () =>
+    const profileActivationCommit = vi.fn(async () =>
       JSON.stringify({
         ...initialStatus,
         profileId: "profile-activated",
@@ -223,43 +188,30 @@ describe("D2a profile egress gate", () => {
     );
     const gate = await createProfileEgressGate({
       ...backend({ restricted: false, handlesInvalidated: false }),
-      activateProfileEgress,
+      profileActivationCommit,
     });
     const scheduler = createLicenseValidationScheduler(null, vi.fn());
-    const manualOperations = [
-      deferred<string>(),
-      deferred<string>(),
-      deferred<string>(),
-    ];
-    gate.registerMainEgressParticipant("license-validation", () =>
-      scheduler.quiesceForProfileEgress(),
-    );
-    const admitted = manualOperations.map((operation) =>
-      scheduler.runManualOperation(() => operation.promise),
-    );
+    const pending = deferred<string>();
+    const admitted = scheduler.runManualOperation(() => pending.promise);
 
-    const activation = gate.activateFirstRestrictedPublication!();
-    await vi.waitFor(() => expect(gate.restricted).toBe(true));
-    expect(activateProfileEgress).not.toHaveBeenCalled();
-
-    for (const [index, operation] of manualOperations.entries()) {
-      operation.resolve(`manual-${index}`);
-    }
-    await expect(Promise.all(admitted)).resolves.toEqual([
-      "manual-0",
-      "manual-1",
-      "manual-2",
-    ]);
-    await activation;
-    expect(activateProfileEgress).toHaveBeenCalledOnce();
-    expect(gate.unavailable).toBe(false);
+    // A manual license operation still in flight does not hold stages 3-5.
+    await expect(activateGateForTest(gate)).resolves.toEqual({
+      state: "restricted",
+    });
+    expect(profileActivationCommit).toHaveBeenCalledOnce();
+    // ... and the scheduler still admits license operations afterwards.
+    await expect(
+      scheduler.runManualOperation(async () => "after"),
+    ).resolves.toBe("after");
+    pending.resolve("before");
+    await expect(admitted).resolves.toBe("before");
   });
 
   it("closes participant registration before a drain callback can re-enter", async () => {
     const nativeStatus = JSON.parse(
       await backend().initializeProfileEgress!(),
     ) as Record<string, unknown>;
-    const activateProfileEgress = vi.fn(async () =>
+    const profileActivationCommit = vi.fn(async () =>
       JSON.stringify({
         ...nativeStatus,
         profileId: "profile-activated",
@@ -279,17 +231,17 @@ describe("D2a profile egress gate", () => {
     });
     const gate = await createProfileEgressGate({
       ...backend({ restricted: false, handlesInvalidated: false }),
-      activateProfileEgress,
+      profileActivationCommit,
     });
     gate.registerMainEgressParticipant("first", drain);
 
-    await gate.activateFirstRestrictedPublication!();
+    await activateGateForTest(gate);
 
     expect(registrationError).toBeInstanceOf(Error);
     expect(registrationError).toMatchObject({
       message: expect.stringMatching(/started|completed/),
     });
-    expect(activateProfileEgress).toHaveBeenCalledOnce();
+    expect(profileActivationCommit).toHaveBeenCalledOnce();
   });
 
   it("waits for every participant before failing activation", async () => {
@@ -303,38 +255,42 @@ describe("D2a profile egress gate", () => {
           releaseSecond = resolve;
         }),
     );
-    const activateProfileEgress = vi.fn(async () => "never-called");
+    const profileActivationCommit = vi.fn(async () => "never-called");
     const gate = await createProfileEgressGate({
       ...backend({ restricted: false, handlesInvalidated: false }),
-      activateProfileEgress,
+      profileActivationCommit,
     });
     gate.registerMainEgressParticipant?.("first", first);
     gate.registerMainEgressParticipant?.("second", second);
 
-    const activation = gate.activateFirstRestrictedPublication!();
+    const activation = activateGateForTest(gate);
     await vi.waitFor(() => expect(second).toHaveBeenCalledOnce());
-    expect(activateProfileEgress).not.toHaveBeenCalled();
+    expect(profileActivationCommit).not.toHaveBeenCalled();
     releaseSecond();
 
-    await expect(activation).rejects.toThrow("first drain failed");
-    expect(activateProfileEgress).not.toHaveBeenCalled();
+    await expect(activation).resolves.toEqual({
+      state: "unavailable",
+      reason: "participant-failed",
+    });
+    expect(profileActivationCommit).not.toHaveBeenCalled();
     expect(gate.unavailable).toBe(true);
   });
 
   it("fails closed when a main-owned transport cannot drain", async () => {
-    const activateProfileEgress = vi.fn(async () => "never-called");
+    const profileActivationCommit = vi.fn(async () => "never-called");
     const gate = await createProfileEgressGate({
       ...backend({ restricted: false, handlesInvalidated: false }),
-      activateProfileEgress,
+      profileActivationCommit,
     });
     gate.registerMainEgressParticipant?.("codex-app-server", async () => {
       throw new Error("Codex drain failed");
     });
 
-    await expect(gate.activateFirstRestrictedPublication!()).rejects.toThrow(
-      "Codex drain failed",
-    );
-    expect(activateProfileEgress).not.toHaveBeenCalled();
+    await expect(activateGateForTest(gate)).resolves.toEqual({
+      state: "unavailable",
+      reason: "participant-failed",
+    });
+    expect(profileActivationCommit).not.toHaveBeenCalled();
     expect(gate.restricted).toBe(true);
     expect(gate.unavailable).toBe(true);
   });
@@ -342,14 +298,15 @@ describe("D2a profile egress gate", () => {
   it("stays fail-closed when main-only activation fails", async () => {
     const gate = await createProfileEgressGate({
       ...backend({ restricted: false, handlesInvalidated: false }),
-      activateProfileEgress: vi.fn(async () => {
+      profileActivationCommit: vi.fn(async () => {
         throw new Error("native activation failed");
       }),
     });
 
-    await expect(gate.activateFirstRestrictedPublication!()).rejects.toThrow(
-      "native activation failed",
-    );
+    await expect(activateGateForTest(gate)).resolves.toEqual({
+      state: "unavailable",
+      reason: "activation-failed",
+    });
     expect(gate.restricted).toBe(true);
     expect(gate.unavailable).toBe(true);
     expect(() => gate.assertInvoke("send_chat_message", {})).toThrow(
@@ -421,9 +378,17 @@ describe("D2a profile egress gate", () => {
       revisionId: "revision-1",
       callerIdentity: issued,
     };
+    // nir1-publication (K3/2): the issued identity of a restricted profile
+    // passes at invoke; Native re-authorizes it at start and at return.
     expect(() =>
       gate.assertInvoke("nir1_entity_relation_revision_read", request),
-    ).toThrow(new RegExp(`${D2A_EGRESS_DENIED_MARKER} plaintext-publication`));
+    ).not.toThrow();
+    expect(() =>
+      gate.assertInvoke("nir1_entity_relation_revision_read", {
+        ...request,
+        callerIdentity: undefined,
+      }),
+    ).toThrow(new RegExp(`${D2A_EGRESS_DENIED_MARKER} nir1-publication`));
 
     const forged = { ...issued, senderId: 12 };
     expect(() =>
@@ -434,7 +399,7 @@ describe("D2a profile egress gate", () => {
     ).toThrow(new RegExp(`${D2A_EGRESS_DENIED_MARKER} unclassified`));
   });
 
-  it("keeps typed prepare available as a Native mutation while gating readers", async () => {
+  it("keeps typed prepare available as a Native mutation while the readers are nir1-publication", async () => {
     const gate = await createProfileEgressGate(backend());
     const issued = gate.issueCallerIdentity(11);
     expect(() =>
@@ -454,13 +419,12 @@ describe("D2a profile egress gate", () => {
     ]) {
       expect(() =>
         gate.assertInvoke(command, { callerIdentity: issued }),
-      ).toThrow(
-        new RegExp(`${D2A_EGRESS_DENIED_MARKER} plaintext-publication`),
-      );
+      ).not.toThrow();
       expect(() =>
         gate.assertPlaintextPublication(command, { callerIdentity: issued }),
-      ).toThrow(
-        new RegExp(`${D2A_EGRESS_DENIED_MARKER} plaintext-publication`),
+      ).not.toThrow();
+      expect(() => gate.assertInvoke(command, {})).toThrow(
+        new RegExp(`${D2A_EGRESS_DENIED_MARKER} nir1-publication`),
       );
     }
   });
@@ -973,9 +937,7 @@ describe("D2a profile egress gate", () => {
         activation: "ready",
       },
     });
-    expect(gate.issueCallerIdentity(11).workspaceId).toBe(
-      "/workspace-normal",
-    );
+    expect(gate.issueCallerIdentity(11).workspaceId).toBe("/workspace-normal");
   });
 
   it("keeps an unchanged proof pending across a delayed Transition and Ready event", async () => {
@@ -1048,11 +1010,9 @@ describe("D2a profile egress gate", () => {
     ["send_cli_chat_stream", {}],
     ["codex_app_start_turn", {}],
     ["codex_app_get_status", {}],
-    ["activate_license", { key: "arbitrary-plaintext-license-key" }],
-    ["revalidate_license", {}],
-    ["deactivate_license", {}],
     ["vivliostyle_build", {}],
     ["vivliostyle_preview_start", {}],
+    ["vivliostyle_detect", {}],
     ["nir1_pack_context", {}],
     ["fts_search", {}],
     ["narrative_extraction_claim_task", { payload: {} }],
@@ -1064,6 +1024,11 @@ describe("D2a profile egress gate", () => {
     ["nir1_entity_relation_revision_read", {}],
     ["nir1_entity_relation_revision_read_current", {}],
     ["nir1_entity_relation_revision_restore", {}],
+    // Unclassified on purpose until its renderer caller exists (DR-M4PF-11):
+    // a restricted profile must deny it before dispatch.
+    ["nir1_change_review_read", {}],
+    // Same for the B1a approved-Codex reader (DR-M2R-11): no K3/2 class change.
+    ["nir1_entity_relation_approved_codex_filter", {}],
     ["db_execute", { method: "all", sql: "SELECT body FROM messages" }],
     ["db_execute", { method: "all", sql: "SELECT 1" }],
     [
@@ -1078,7 +1043,114 @@ describe("D2a profile egress gate", () => {
     );
   });
 
-  it("allows the typed foreshadow anchor projection while denying prose reads", async () => {
+  describe("license-control (K3/2 L-1)", () => {
+    const LICENSE_COMMANDS = [
+      [
+        "activate_license",
+        { key: "GRIM-8CA5F5B0-4C44-4E5B-B7C5-F8C3D3E3E3E3" },
+      ],
+      ["revalidate_license", {}],
+      ["deactivate_license", {}],
+    ] as const;
+
+    it.each(LICENSE_COMMANDS)(
+      "passes %s in a restricted profile with a main-issued identity",
+      async (command, args) => {
+        const gate = await createProfileEgressGate(backend());
+        expect(gate.restricted).toBe(true);
+        expect(gate.unavailable).toBe(false);
+        const callerIdentity = gate.issueCallerIdentity(11);
+        expect(() =>
+          gate.assertInvoke(command, { ...args, callerIdentity }),
+        ).not.toThrow();
+      },
+    );
+
+    it.each(LICENSE_COMMANDS)(
+      "passes %s while a first activation is in flight",
+      async (command, args) => {
+        const release = deferred<string>();
+        const gate = await createProfileEgressGate({
+          ...backend({ restricted: false, handlesInvalidated: false }),
+          profileActivationCommit: vi.fn(() => release.promise),
+        });
+        const activation = activateGateForTest(gate);
+        expect(gate.restricted).toBe(true);
+        expect(() => gate.assertInvoke(command, args)).not.toThrow();
+        release.resolve(await backend().initializeProfileEgress!());
+        await activation;
+      },
+    );
+
+    it.each(LICENSE_COMMANDS)(
+      "denies %s when the Native profile gate is unavailable",
+      async (command, args) => {
+        const gate = await createProfileEgressGate(null);
+        expect(gate.unavailable).toBe(true);
+        expect(() => gate.assertInvoke(command, args)).toThrow(
+          new RegExp(`^${D2A_EGRESS_DENIED_MARKER} license-control:`),
+        );
+      },
+    );
+
+    it("keeps get_license_state internal and the three mutations out of every other ledger", async () => {
+      const gate = await createProfileEgressGate(null);
+      expect(() => gate.assertInvoke("get_license_state", {})).not.toThrow();
+      const ledgers = d2aRouteLedgersForTest();
+      expect(ledgers.licenseControl).toEqual([
+        "activate_license",
+        "revalidate_license",
+        "deactivate_license",
+      ]);
+      for (const [command] of LICENSE_COMMANDS) {
+        expect(ledgers.denied).not.toContain(command);
+        expect(ledgers.internal).not.toContain(command);
+      }
+      expect(ledgers.internal).toContain("get_license_state");
+    });
+  });
+
+  it("closes the Vivliostyle CLI probe as external-url in a restricted profile", async () => {
+    const gate = await createProfileEgressGate(backend());
+    const callerIdentity = gate.issueCallerIdentity(11);
+    for (const command of [
+      "vivliostyle_build",
+      "vivliostyle_preview_start",
+      "vivliostyle_detect",
+    ]) {
+      expect(
+        () => gate.assertInvoke(command, { callerIdentity }),
+        command,
+      ).toThrow(new RegExp(`^${D2A_EGRESS_DENIED_MARKER} external-url:`));
+    }
+    // Abort/save of an already-admitted build stay internal.
+    expect(() =>
+      gate.assertInvoke("vivliostyle_abort_build", { callerIdentity }),
+    ).not.toThrow();
+  });
+
+  it("keeps the route ledgers disjoint (K3/2 Negative (20))", () => {
+    const ledgers = d2aRouteLedgersForTest();
+    const names = ["denied", "internal", "licenseControl"] as const;
+    for (let i = 0; i < names.length; i += 1) {
+      for (let j = i + 1; j < names.length; j += 1) {
+        const overlap = ledgers[names[i]].filter((command) =>
+          ledgers[names[j]].includes(command),
+        );
+        expect(overlap, `${names[i]} / ${names[j]}`).toEqual([]);
+      }
+    }
+    for (const name of names) {
+      expect(new Set(ledgers[name]).size, name).toBe(ledgers[name].length);
+    }
+    // The license ledger is compile-time bound to NAPI_COMMANDS; check it at
+    // run time too.
+    for (const command of ledgers.licenseControl) {
+      expect(Object.hasOwn(NAPI_COMMANDS, command), command).toBe(true);
+    }
+  });
+
+  it("allows the typed foreshadow anchor projection and the own-data foreshadow read while denying plaintext publication", async () => {
     const gate = await createProfileEgressGate(backend());
     const callerIdentity = gate.issueCallerIdentity(11);
 
@@ -1088,48 +1160,136 @@ describe("D2a profile egress gate", () => {
         sceneId: "scene-1",
       }),
     ).not.toThrow();
+    // `foreshadow_get` is an own-data-read command: it passes once the opening
+    // is on, while the plaintext-publication commands stay denied.
     expect(() =>
       gate.assertInvoke("foreshadow_get", {
         callerIdentity,
         payload: { id: "foreshadow-1" },
       }),
+    ).not.toThrow();
+    expect(() =>
+      gate.assertInvoke("nir1_pack_context", { callerIdentity }),
     ).toThrow(new RegExp(`${D2A_EGRESS_DENIED_MARKER} plaintext-publication`));
   });
 
   it.each([
-    ["chat_summaries", "summary"],
-    ["chat_message_chunks", "text"],
-    ["generation_logs", "prompt_full"],
-    ["idempotency_requests", "tombstone_json"],
-    ["ab_comparisons", "response_a"],
-    ["ab_comparison_runs", "slots"],
-  ])("consumes the Native inventory for %s", async (table, column) => {
-    const gate = await createProfileEgressGate(backend());
-    const callerIdentity = gate.issueCallerIdentity(11);
-    expect(() =>
-      gate.assertInvoke("db_execute", {
-        callerIdentity,
-        method: "all",
-        sql: `SELECT ${column} FROM ${table}`,
-      }),
-    ).toThrow(new RegExp(`${D2A_EGRESS_DENIED_MARKER} plaintext-publication`));
-  });
+    ["chat_summaries", "summary", true],
+    ["chat_message_chunks", "text", true],
+    ["generation_logs", "prompt_full", true],
+    ["idempotency_requests", "tombstone_json", false],
+    ["ab_comparisons", "response_a", true],
+    ["ab_comparison_runs", "slots", true],
+  ])(
+    "consumes the Native inventory for %s",
+    async (table, column, readOpen) => {
+      const gate = await createProfileEgressGate(backend());
+      const callerIdentity = gate.issueCallerIdentity(11);
+      const read = () =>
+        gate.assertInvoke("db_execute", {
+          callerIdentity,
+          method: "all",
+          sql: `SELECT ${column} FROM ${table}`,
+        });
+      // The read-open class is readable as own-data-read; the closed class stays
+      // plaintext-publication.
+      if (readOpen) {
+        expect(read).not.toThrow();
+      } else {
+        expect(read).toThrow(
+          new RegExp(`${D2A_EGRESS_DENIED_MARKER} plaintext-publication`),
+        );
+      }
+      // Writes to either class are never own-data-read.
+      expect(() =>
+        gate.assertInvoke("db_execute", {
+          callerIdentity,
+          method: "run",
+          sql: `DELETE FROM ${table}`,
+        }),
+      ).toThrow(
+        new RegExp(`${D2A_EGRESS_DENIED_MARKER} plaintext-publication`),
+      );
+    },
+  );
 
   it.each([
     [
-      { sqlPolicy: { version: 2, protectedTables: [], protectedColumns: [] } },
+      { sqlPolicy: nativeSqlPolicyV3({ version: 4 }) },
       "unknown policy version",
+    ],
+    [
+      { sqlPolicy: nativeSqlPolicyV3({ version: 1 }) },
+      "the previous policy version",
+    ],
+    [
+      { sqlPolicy: nativeSqlPolicyV3({ version: 2 }) },
+      "policy version 2",
     ],
     [{ sqlPolicy: undefined }, "missing table inventory"],
     [
+      { sqlPolicy: nativeSqlPolicyV3({ extraSet: ["chat_messages"] }) },
+      "unknown policy key",
+    ],
+    [
       {
-        sqlPolicy: {
-          version: 1,
-          protectedTables: ["chat_messages", "chat_messages"],
-          protectedColumns: [],
-        },
+        sqlPolicy: nativeSqlPolicyV3({
+          protectedTables: ["chat_messages"],
+        }),
       },
-      "duplicate table inventory",
+      "the version 1 table key",
+    ],
+    [
+      {
+        sqlPolicy: nativeSqlPolicyV3({
+          closedTables: ["messages", "messages"],
+        }),
+      },
+      "duplicate closed table",
+    ],
+    [
+      {
+        sqlPolicy: nativeSqlPolicyV3({
+          readOpenTables: ["chat_messages", "chat_messages"],
+        }),
+      },
+      "duplicate read-open table",
+    ],
+    [
+      {
+        sqlPolicy: nativeSqlPolicyV3({
+          closedTables: ["messages", "chat_messages"],
+          readOpenTables: ["chat_messages"],
+        }),
+      },
+      "a table declared in both classes",
+    ],
+    [
+      { sqlPolicy: nativeSqlPolicyV3({ closedTables: [] }) },
+      "an empty closed class",
+    ],
+    [
+      { sqlPolicy: nativeSqlPolicyV3({ readOpenTables: [] }) },
+      "an empty read-open class",
+    ],
+    [
+      {
+        sqlPolicy: nativeSqlPolicyV3({
+          readOpenColumns: [{ table: "change_events" }],
+        }),
+      },
+      "a malformed read-open column",
+    ],
+    [
+      {
+        sqlPolicy: nativeSqlPolicyV3({
+          readOpenColumns: [
+            { table: "change_events", column: "payload" },
+            { table: "CHANGE_EVENTS", column: "Payload" },
+          ],
+        }),
+      },
+      "a duplicate read-open column",
     ],
   ])("fails closed for %s", async (status, _description) => {
     const gate = await createProfileEgressGate(backend(status));
@@ -1140,26 +1300,6 @@ describe("D2a profile egress gate", () => {
         sql: "SELECT id FROM projects",
       }),
     ).toThrow(new RegExp(`${D2A_EGRESS_DENIED_MARKER} unclassified`));
-  });
-
-  it("keeps every typed plaintext-result exception tied to a current NAPI command", () => {
-    for (const command of Object.keys(D2A_TYPED_RESULT_POLICY)) {
-      expect(Object.hasOwn(NAPI_COMMANDS, command), command).toBe(true);
-      expect(
-        D2A_TYPED_RESULT_POLICY[
-          command as keyof typeof D2A_TYPED_RESULT_POLICY
-        ],
-      ).toBe("plaintext-publication");
-    }
-  });
-
-  it("denies every typed plaintext result when Native startup is unavailable", async () => {
-    const gate = await createProfileEgressGate(null);
-    for (const command of Object.keys(D2A_TYPED_RESULT_POLICY)) {
-      expect(() => gate.assertInvoke(command, {}), command).toThrow(
-        new RegExp(`${D2A_EGRESS_DENIED_MARKER} plaintext-publication`),
-      );
-    }
   });
 
   it("allows capture-only locally while continuing to deny the legacy AI send", async () => {
@@ -1181,6 +1321,91 @@ describe("D2a profile egress gate", () => {
     expect(() =>
       gate.assertInvoke("unknown_capture_variant", { callerIdentity }),
     ).toThrow(new RegExp(`${D2A_EGRESS_DENIED_MARKER} unclassified`));
+  });
+
+  it("classifies applied proposal reapproval as internal, not own-data-read", () => {
+    const command = "narrative_extraction_reapprove_applied_proposals";
+    const ledgers = d2aRouteLedgersForTest();
+    expect(ledgers.internal, command).toContain(command);
+    for (const other of [
+      "denied",
+      "licenseControl",
+      "ownDataRead",
+      "nir1Publication",
+      "nir1RestrictedOnly",
+    ] as const) {
+      expect(ledgers[other], `${other} / ${command}`).not.toContain(command);
+    }
+  });
+
+  it("classifies the body declaration entries and the state read as internal (CB-2/CB-3, K3/2 宣言 UI)", async () => {
+    const ledgers = d2aRouteLedgersForTest();
+    const entries = [
+      "narrative_scene_body_declaration_declare",
+      "narrative_scene_body_declaration_revoke",
+      "narrative_scene_body_declaration_state",
+    ];
+    for (const command of entries) {
+      expect(Object.hasOwn(NAPI_COMMANDS, command), command).toBe(true);
+      expect(ledgers.internal, command).toContain(command);
+      for (const other of [
+        "denied",
+        "licenseControl",
+        "ownDataRead",
+        "nir1Publication",
+        "nir1RestrictedOnly",
+      ] as const) {
+        expect(ledgers[other], `${other} / ${command}`).not.toContain(command);
+      }
+    }
+    // Restricted: the gate itself passes both (Native checks the registered
+    // caller and workspace); an unrestricted gate checks the workspace only.
+    const gate = await createProfileEgressGate(backend());
+    const callerIdentity = gate.issueCallerIdentity(11);
+    for (const command of entries) {
+      expect(() =>
+        gate.assertInvoke(command, { callerIdentity }),
+      ).not.toThrow();
+    }
+  });
+
+  it("classifies the project Scene Scope default entries as internal like the Scope commands (SDEF/1 MD5, DR-SDEF-27)", async () => {
+    const ledgers = d2aRouteLedgersForTest();
+    const entries = [
+      "narrative_scope_project_default_read",
+      "narrative_scope_project_default_update",
+    ];
+    for (const command of entries) {
+      expect(Object.hasOwn(NAPI_COMMANDS, command), command).toBe(true);
+      expect(ledgers.internal, command).toContain(command);
+      for (const other of [
+        "denied",
+        "licenseControl",
+        "ownDataRead",
+        "nir1Publication",
+        "nir1RestrictedOnly",
+      ] as const) {
+        expect(ledgers[other], `${other} / ${command}`).not.toContain(command);
+      }
+    }
+    // The existing Scope commands sit in the same ledger.
+    for (const command of [
+      "narrative_scene_scope_read",
+      "narrative_scene_scope_update",
+      "narrative_scene_scope_registry_update",
+    ]) {
+      expect(ledgers.internal, command).toContain(command);
+    }
+    const restricted = await createProfileEgressGate(backend());
+    const callerIdentity = restricted.issueCallerIdentity(11);
+    const unrestricted = await createProfileEgressGate(null);
+    for (const command of entries) {
+      expect(() =>
+        restricted.assertInvoke(command, { callerIdentity }),
+      ).not.toThrow();
+      expect(() => restricted.assertInvoke(command, {})).not.toThrow();
+      expect(() => unrestricted.assertInvoke(command, {})).not.toThrow();
+    }
   });
 
   it("keeps native-only saves and stop controls available", async () => {
@@ -1244,11 +1469,16 @@ describe("D2a profile egress gate", () => {
       }),
     ).not.toThrow();
 
+    // `fts_search` is an own-data-read command and passes once opened.
+    expect(() =>
+      gate.assertInvoke("fts_search", { callerIdentity }),
+    ).not.toThrow();
+
     for (const [command, args] of [
       ["send_chat_message", {}],
       ["send_cli_chat_stream", {}],
       ["get_mcp_config", {}],
-      ["fts_search", {}],
+      ["nir1_pack_context", {}],
       ["db_execute", { method: "all", sql: "SELECT body FROM messages" }],
       ["db_execute", { method: "all", sql: "SELECT 1" }],
     ] as const) {
@@ -1311,5 +1541,16 @@ describe("D2a profile egress gate", () => {
     expect(gate.allowsBackendEvent("chat:stream-chunk")).toBe(false);
     expect(gate.allowsBackendEvent("codex-app:event")).toBe(false);
     expect(gate.allowsBackendEvent("unknown:event")).toBe(false);
+  });
+
+  it("lets only the project-ID-only Related Scenes notices through while restricted (CP-3a graph-ready)", async () => {
+    const gate = await createProfileEgressGate(backend());
+    expect(gate.restricted || gate.unavailable).toBe(true);
+    expect(gate.allowsBackendEvent("related-scenes:index-ready")).toBe(true);
+    expect(gate.allowsBackendEvent("related-scenes:graph-ready")).toBe(true);
+    // neighbours are not prefix-matched
+    expect(gate.allowsBackendEvent("related-scenes:graph-ready2")).toBe(false);
+    expect(gate.allowsBackendEvent("related-scenes:graph")).toBe(false);
+    expect(gate.allowsBackendEvent("related-scenes:graph-result")).toBe(false);
   });
 });

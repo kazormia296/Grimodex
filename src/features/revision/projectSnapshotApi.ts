@@ -3,14 +3,18 @@ import {
   projectSnapshots,
   projectSnapshotEntries,
   projectSnapshotAux,
-  contentVersions,
   treeNodes,
   codexEntries,
   snippets,
 } from "@/db/schema";
-import { eq, and, desc, sql, inArray } from "drizzle-orm";
-import { createRevision } from "./api";
-import type { EntityType } from "./api";
+import { eq, desc, sql, inArray } from "drizzle-orm";
+import {
+  invokeTypedWriter,
+  writeRevision,
+  type EntityType,
+  type RevisionWriteScope,
+} from "./api";
+import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
@@ -30,6 +34,7 @@ import {
   createNativeProjectSnapshot,
   loadNativeProjectSnapshotRestoreContext,
   type ProjectSnapshotRestoreContext,
+  type RestoreLossNotice,
   type SnapshotInsertPlan,
   type SnapshotRestoreTable,
 } from "./projectSnapshotNative";
@@ -50,6 +55,32 @@ export interface RestoreResult {
   safetySnapshotId: string;
   format: RestoreFormat;
   skipped: SkipReport;
+  dropped: RestoreLossNotice[];
+  noOp: boolean;
+}
+
+export async function previewProjectSnapshotRestoreLoss(
+  snapshotId: string,
+  scopes: ReadonlySet<RestoreScope>,
+): Promise<{
+  structural: boolean;
+  lossNotices: RestoreLossNotice[];
+  /** `null` when Native did not say (an older build). */
+  approvalLossCount: number | null;
+}> {
+  const context = await loadNativeProjectSnapshotRestoreContext(
+    getCurrentProjectId(),
+    snapshotId,
+    scopes,
+  );
+  return {
+    structural: context.structural,
+    lossNotices: context.lossNotices ?? [],
+    approvalLossCount:
+      typeof context.approvalLossCount === "number"
+        ? context.approvalLossCount
+        : null,
+  };
 }
 
 /**
@@ -66,31 +97,42 @@ function buildInsert(
 
 // ── createProjectSnapshot ──────────────────────────────────────────
 
-/** Get the latest revision ID for an entity, or create one if content differs. */
+/**
+ * Get the latest revision ID for an entity, or create one if content differs.
+ *
+ * `revision_create` answers `created: false` with the latest version's id when
+ * the content is identical, so no re-read is needed (DR-DA2B-R3). A workspace
+ * change ends the snapshot: its rows were read from the previous workspace. A
+ * typed refusal (`REVISION_WRITE_REFUSED:`, e.g. the entity was deleted while
+ * the snapshot was captured entity by entity) ends it the same way: a row
+ * without its body version would restore the entity with an empty body
+ * (`"{}"`), while the legacy statements always gave it one. The user creates
+ * the snapshot again; the versions written before stay (harmless, prunable)
+ * and no snapshot row is written (D-11 difference, DR-DA2-58 (e)).
+ */
 async function getOrCreateRevisionId(
+  scope: RevisionWriteScope,
   entityType: EntityType,
   entityId: string,
   content: string,
 ): Promise<string | null> {
-  const rev = await createRevision({
+  const written = await writeRevision(scope, "revision_create", {
     entityType,
     entityId,
     content,
     snapshotType: "manual",
   });
-  if (rev) return rev.id;
-  const rows = await db
-    .select({ id: contentVersions.id })
-    .from(contentVersions)
-    .where(
-      and(
-        eq(contentVersions.entityType, entityType),
-        eq(contentVersions.entityId, entityId),
-      ),
-    )
-    .orderBy(desc(contentVersions.versionNumber))
-    .limit(1);
-  return rows[0]?.id ?? null;
+  if (!scope.isCurrent()) {
+    throw new Error(
+      "workspace changed while the project snapshot was captured",
+    );
+  }
+  if (!written) {
+    throw new Error(
+      "an entity changed while the project snapshot was captured",
+    );
+  }
+  return written.id;
 }
 
 /**
@@ -117,6 +159,7 @@ async function createProjectSnapshotForProject(
   projectId: string,
 ): Promise<{ id: string; entryCount: number }> {
   const { name, description } = params;
+  const revisionScope = captureWorkspaceWriteScope(projectId);
   const snapshotId = crypto.randomUUID();
   const now = new Date().toISOString();
 
@@ -135,6 +178,7 @@ async function createProjectSnapshotForProject(
     let bodyVersionId: string | null = null;
     if (isContentEntity && node.content && node.content !== "{}") {
       bodyVersionId = await getOrCreateRevisionId(
+        revisionScope,
         node.nodeType as EntityType,
         node.id,
         node.content,
@@ -182,6 +226,7 @@ async function createProjectSnapshotForProject(
     let bodyVersionId: string | null = null;
     if (entry.content && entry.content !== "{}") {
       bodyVersionId = await getOrCreateRevisionId(
+        revisionScope,
         "codex_entry",
         entry.id,
         entry.content,
@@ -218,6 +263,7 @@ async function createProjectSnapshotForProject(
     let bodyVersionId: string | null = null;
     if (snippet.content && snippet.content !== "{}") {
       bodyVersionId = await getOrCreateRevisionId(
+        revisionScope,
         "snippet",
         snippet.id,
         snippet.content,
@@ -306,8 +352,17 @@ export async function listProjectSnapshots(): Promise<ProjectSnapshotMeta[]> {
 
 // ── deleteProjectSnapshot (unchanged behaviour) ────────────────────
 
+/**
+ * The legacy DELETE's CASCADE reaches the read-open snapshot child tables, so
+ * the generic statement is refused while restricted; `project_snapshot_delete`
+ * (M, DR-DA2-51) deletes the same rows through the same foreign keys and keeps
+ * every `content_versions` row. An id that is not the current project's
+ * deletes nothing.
+ */
 export async function deleteProjectSnapshot(snapshotId: string): Promise<void> {
-  await db.delete(projectSnapshots).where(eq(projectSnapshots.id, snapshotId));
+  await invokeTypedWriter("project_snapshot_delete", {
+    payload: { projectId: getCurrentProjectId(), snapshotId },
+  });
 }
 
 // ── restoreProjectSnapshot ─────────────────────────────────────────
@@ -334,6 +389,8 @@ async function restoreStructural(
   restoredCount: number;
   skipped: SkipReport;
   canonicalSequence: number;
+  dropped: RestoreLossNotice[];
+  noOp: boolean;
 }> {
   const skipped = emptySkipReport();
   const inserts: SnapshotInsertPlan[] = [];
@@ -664,7 +721,14 @@ async function restoreStructural(
           source_chat_message_id:
             (row.source_chat_message_id as string | null) ?? null,
           content,
-          source_marker: null,
+          // Same columns as the Native canonical plan (project_snapshots.rs,
+          // canonical_core_rows): Native rejects any other shape with
+          // "does not match the owned snapshot". The snapshot keeps neither
+          // the tags cache nor the usage counters.
+          tags_cache: null,
+          content_source: null,
+          usage_count: 0,
+          version: 0,
           created_at: (row.created_at as string | null) ?? fallbackNow,
           updated_at: (row.updated_at as string | null) ?? fallbackNow,
         }),
@@ -817,32 +881,14 @@ async function restoreStructural(
     for (const row of auxByScope.get("map_frames") ?? []) {
       pushStmt(buildInsert("map_frames", row));
     }
+    // A card is sent as the snapshot has it. The references of a card are never
+    // cleared here: a card names exactly one thing (a CHECK), so a card whose
+    // scene, Codex entry or Snippet is gone cannot be NULLed. Native decides
+    // what falls away, after it has checked this plan against its own
+    // (restore_missing_parents.rs, DR-SRX-27); a plan that already left it out
+    // would not match.
     for (const row of auxByScope.get("map_node_positions") ?? []) {
-      let treeNodeId = (row.tree_node_id as string | null) ?? null;
-      let codexEntryId = (row.codex_entry_id as string | null) ?? null;
-      if (
-        !scopes.has("body") &&
-        typeof treeNodeId === "string" &&
-        !liveTreeNodeIds.has(treeNodeId)
-      ) {
-        treeNodeId = null;
-        skipped.mapNodePositionsLinkCleared++;
-      }
-      if (
-        !scopes.has("codex") &&
-        typeof codexEntryId === "string" &&
-        !liveCodexIds.has(codexEntryId)
-      ) {
-        codexEntryId = null;
-        skipped.mapNodePositionsLinkCleared++;
-      }
-      pushStmt(
-        buildInsert("map_node_positions", {
-          ...row,
-          tree_node_id: treeNodeId,
-          codex_entry_id: codexEntryId,
-        }),
-      );
+      pushStmt(buildInsert("map_node_positions", row));
     }
     for (const row of auxByScope.get("map_edges") ?? []) {
       pushStmt(buildInsert("map_edges", row));
@@ -885,6 +931,8 @@ async function restoreStructural(
     restoredCount,
     skipped,
     canonicalSequence: applyResult.canonicalSequence,
+    dropped: applyResult.dropped ?? [],
+    noOp: applyResult.noOp ?? false,
   };
 }
 
@@ -964,7 +1012,7 @@ async function restoreProjectSnapshotWithAuthority(
     projectId,
   );
 
-  const { restoredCount, skipped } = await restoreStructural(
+  const { restoredCount, skipped, dropped, noOp } = await restoreStructural(
     projectId,
     snapshotId,
     scopes,
@@ -979,5 +1027,7 @@ async function restoreProjectSnapshotWithAuthority(
     safetySnapshotId: safety.id,
     format: "structural",
     skipped,
+    dropped,
+    noOp,
   };
 }

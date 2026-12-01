@@ -27,6 +27,9 @@ import {
   setCurrentImeWorkspaceIdentity,
 } from "@/features/ime/workspaceScope";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { subscribeQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
+import { useChatStopConfirmStore } from "@/application/lifecycle/chatStopConfirm";
+import { registerActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import {
   LIFECYCLE_TRACE_OPT_IN_KEY,
   subscribeLifecycleTrace,
@@ -34,6 +37,12 @@ import {
 } from "@/application/lifecycle/lifecycleTrace";
 
 const cancelScheduledImeExportsMock = vi.hoisted(() => vi.fn());
+const setImeExportRefreshPausedMock = vi.hoisted(() => vi.fn());
+const scheduleImeExportRefreshMock = vi.hoisted(() => vi.fn());
+const imeSchedulerHarness = vi.hoisted(() => ({
+  paused: false,
+  acceptedSchedules: 0,
+}));
 const cancelAllScheduledSemanticIndexesMock = vi.hoisted(() => vi.fn());
 const lifecycleHarness = vi.hoisted(() => ({
   listener: null as ((payload: unknown) => void) | null,
@@ -41,6 +50,14 @@ const lifecycleHarness = vi.hoisted(() => ({
 
 vi.mock("@/features/ime/scheduler", () => ({
   cancelScheduledImeExports: cancelScheduledImeExportsMock,
+  setImeExportRefreshPaused: (paused: boolean) => {
+    imeSchedulerHarness.paused = paused;
+    setImeExportRefreshPausedMock(paused);
+  },
+  scheduleImeExportRefresh: (...args: unknown[]) => {
+    scheduleImeExportRefreshMock(...args);
+    if (!imeSchedulerHarness.paused) imeSchedulerHarness.acceptedSchedules += 1;
+  },
 }));
 
 vi.mock("@/features/semantic-search/scheduler", () => ({
@@ -57,7 +74,8 @@ vi.mock("@/lib/tauri", () => ({
   ),
 }));
 
-// Import the mocked module to configure per-test
+// Import the mocked modules to configure per-test
+import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
 import { invoke } from "@/lib/tauri";
 import {
   applyWorkspaceLifecycleProjectionForTest,
@@ -102,10 +120,15 @@ describe("useWorkspaceStore", () => {
       currentProjectId: null,
       loadProjectWithinLifecycle: vi.fn(async () => {}),
     });
+    registerActiveTurnStopper({ isActive: () => false, stop: () => {} });
     vi.clearAllMocks();
+    imeSchedulerHarness.paused = false;
+    imeSchedulerHarness.acceptedSchedules = 0;
   });
 
   afterEach(() => {
+    useChatStopConfirmStore.getState().request?.answer(false);
+    registerActiveTurnStopper({ isActive: () => false, stop: () => {} });
     useProjectStore.setState({
       currentProjectId: null,
       loadProjectWithinLifecycle: realLoadProjectWithinLifecycle,
@@ -402,6 +425,100 @@ describe("useWorkspaceStore", () => {
   });
 
   describe("openWorkspace", () => {
+    it("does not call Native open when stopping the active turn is declined", async () => {
+      let active = true;
+      registerActiveTurnStopper({
+        isActive: () => active,
+        stop: () => {
+          active = false;
+        },
+      });
+      useWorkspaceStore.setState({
+        view: "editor",
+        activeWorkspacePath: "D:\\Novels\\Existing",
+        workspaceHydrated: true,
+      });
+
+      const opening = useWorkspaceStore
+        .getState()
+        .openWorkspace("D:\\Novels\\Replacement");
+      const request = useChatStopConfirmStore.getState().request;
+      expect(request?.kind).toBe("switch");
+      request?.answer(false);
+
+      await expect(opening).resolves.toBe("blocked");
+      expect(mockInvoke).not.toHaveBeenCalledWith(
+        "open_workspace",
+        expect.anything(),
+      );
+      expect(isQuiescenceLeaseActive()).toBe(false);
+    });
+
+    it("stops the active turn before acquiring the lease and opening the Workspace", async () => {
+      const order: string[] = [];
+      let active = true;
+      registerActiveTurnStopper({
+        isActive: () => active,
+        stop: () => {
+          order.push("stop");
+          active = false;
+        },
+      });
+      useWorkspaceStore.setState({
+        view: "editor",
+        activeWorkspacePath: "D:\\Novels\\Existing",
+        workspaceHydrated: true,
+      });
+      mockInvoke.mockImplementation(async (command: string) => {
+        if (command === "open_workspace") {
+          order.push("native-open");
+          return {
+            name: "Replacement",
+            workspaceId: "workspace-replacement",
+            isExisting: true,
+          };
+        }
+        if (command === "get_global_settings") {
+          return {
+            recentWorkspaces: [],
+            lastActiveWorkspace: "D:\\Novels\\Replacement",
+            theme: "system",
+            uiLanguage: "ja",
+            uiScale: 100,
+            showLauncherOnStartup: false,
+          };
+        }
+        return { rows: [] };
+      });
+      const unsubscribe = subscribeQuiescenceLease((change) => {
+        if (change.active && change.reason === "workspace-open") {
+          order.push("workspace-lease");
+        }
+      });
+
+      try {
+        const opening = useWorkspaceStore
+          .getState()
+          .openWorkspace("D:\\Novels\\Replacement");
+        const request = useChatStopConfirmStore.getState().request;
+        expect(request?.kind).toBe("switch");
+        request?.answer(true);
+        await opening;
+
+        expect(order.indexOf("stop")).toBeLessThan(
+          order.indexOf("workspace-lease"),
+        );
+        expect(order.indexOf("workspace-lease")).toBeLessThan(
+          order.indexOf("native-open"),
+        );
+        expect(mockInvoke).toHaveBeenCalledWith("open_workspace", {
+          path: "D:\\Novels\\Replacement",
+        });
+      } finally {
+        unsubscribe();
+      }
+    });
+
     it("does not start the native Workspace swap while data deletion is active", async () => {
       useWorkspaceStore.setState({
         view: "editor",
@@ -457,8 +574,11 @@ describe("useWorkspaceStore", () => {
       expect(isQuiescenceLeaseActive()).toBe(false);
     });
 
-    it("cancels workspace-scoped schedules before invoking the native workspace swap", async () => {
+    it("pauses IME scheduling before switch publication and cancels before the native swap", async () => {
       const order: string[] = [];
+      setImeExportRefreshPausedMock.mockImplementation((paused: boolean) => {
+        order.push(paused ? "pause-ime" : "resume-ime");
+      });
       cancelScheduledImeExportsMock.mockImplementation(() => {
         order.push("cancel-ime");
       });
@@ -482,10 +602,27 @@ describe("useWorkspaceStore", () => {
         }
         return { rows: [] };
       });
+      const unsubscribe = useWorkspaceStore.subscribe((state, previous) => {
+        if (
+          state.workspaceSwitchInProgress &&
+          !previous.workspaceSwitchInProgress
+        ) {
+          // Simulate a Codex write completion before React's passive effect.
+          scheduleImeExportRefresh("project-a");
+        }
+      });
 
-      await useWorkspaceStore.getState().openWorkspace("D:\\Novels\\MyNovel");
+      try {
+        await useWorkspaceStore.getState().openWorkspace("D:\\Novels\\MyNovel");
+      } finally {
+        unsubscribe();
+      }
 
-      expect(order).toContain("cancel-ime");
+      expect(setImeExportRefreshPausedMock).toHaveBeenCalledWith(true);
+      expect(setImeExportRefreshPausedMock).toHaveBeenLastCalledWith(false);
+      expect(order.indexOf("pause-ime")).toBeLessThan(
+        order.indexOf("cancel-ime"),
+      );
       expect(order).toEqual(
         expect.arrayContaining(["cancel-ime", "cancel-semantic"]),
       );
@@ -495,6 +632,9 @@ describe("useWorkspaceStore", () => {
       expect(order.indexOf("cancel-semantic")).toBeLessThan(
         order.indexOf("open-workspace"),
       );
+      expect(scheduleImeExportRefreshMock).toHaveBeenCalledWith("project-a");
+      expect(imeSchedulerHarness.acceptedSchedules).toBe(0);
+      expect(imeSchedulerHarness.paused).toBe(false);
     });
 
     it("sets editor view and active workspace without automatically optimizing FTS", async () => {

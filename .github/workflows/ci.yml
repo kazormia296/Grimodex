@@ -1,9 +1,12 @@
 name: CI
 
 on:
-  # Automatic PR, push, and scheduled runs are paused while this source
-  # repository is private. Keep explicit/manual and release-call entrypoints
-  # available so an operator can resume CI deliberately when needed.
+  push:
+    branches: [master]
+  pull_request:
+    types: [opened, synchronize, reopened]
+  schedule:
+    - cron: "17 18 * * *"
   workflow_dispatch:
     inputs:
       product_journey_mode:
@@ -14,6 +17,48 @@ on:
         options:
           - all
           - shadow
+      independent_gates:
+        description: Run 10 independent normal jobs including 3OS workers; defer runtime/journeys and native/shared/migration jobs (not complete CI)
+        required: false
+        type: boolean
+        default: false
+      source_focused:
+        description: Run source repair contracts and generate license notices (not canonical CI)
+        required: false
+        type: boolean
+        default: false
+      source_resolve_sharp:
+        description: Resolve sharp lock repair source (requires source_focused; not acceptance)
+        required: false
+        type: boolean
+        default: false
+      source_audit_compat:
+        description: Audit patched dependencies and exercise sharp consumers (requires source_focused; not canonical CI)
+        required: false
+        type: boolean
+        default: false
+      source_canonical_contracts:
+        description: Canonical adapter source contracts only (requires source_focused; no gates or generation)
+        required: false
+        type: boolean
+        default: false
+      canonical_profile:
+        description: Empty preserves ordinary CI; contracts/quick/full selects canonical CI; shared-rust selects Rust; native-development-build selects existing development N-API build only; native-development-tests selects that build then complete public tests in the same job; native-release-static selects existing release-feature check/clippy only; native-licensed-mcp selects existing licensed MCP tests only; c-query-workers selects the existing three-OS real-worker matrix only; c-query-cancellation selects only its existing caller-cancellation case; c-query-startup-refusal selects only its existing startup-registration-refusal case; c-query-trailing-data selects only its existing committed-frame trailing-data case; c-query-partial-terminal selects only its existing partial-terminal-marker case; c-query-terminal-refusals groups both existing trailing-data and partial-terminal-marker steps; c-query-practical selects existing Q512 30x then maximum once on Linux; c-query-frame-lifecycle groups existing partial-body refusal on three OSes and missing-EOF refusal on Linux; c-query-lifecycle runs the remaining ignored real-worker lifecycle cases one per test process on Linux only; migration-crash/migration-safe-mode/migration-library selects one existing step; migration-remaining groups four remaining migration steps; os-contracts/os-check selects existing Linux helper source/check only
+        required: false
+        type: string
+        default: ""
+      candidate_base:
+        description: Immutable base SHA for canonical quick/full only
+        required: false
+        type: string
+      candidate_head:
+        description: Immutable head SHA for canonical quick/full only, equal to dispatched ref
+        required: false
+        type: string
+      max_parallel_tasks:
+        description: Canonical scheduler option (empty uses existing default 12)
+        required: false
+        type: string
   workflow_call:
     inputs:
       product_journey_mode:
@@ -25,12 +70,289 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same PR supersedes its in-flight run. Every other event
+# (master push, schedule, dispatch, release call) gets its own group.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  existing-os-suitability:
+    if: ${{ startsWith(inputs.canonical_profile, 'os-') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Validate existing OS suitability selection
+        id: os-selection
+        env:
+          OS_SUITABILITY: ${{ inputs.canonical_profile }}
+          PRODUCT_JOURNEY_MODE: ${{ inputs.product_journey_mode }}
+          INDEPENDENT_GATES: ${{ inputs.independent_gates }}
+          SOURCE_FOCUSED: ${{ inputs.source_focused }}
+          SOURCE_RESOLVE_SHARP: ${{ inputs.source_resolve_sharp }}
+          SOURCE_AUDIT_COMPAT: ${{ inputs.source_audit_compat }}
+          SOURCE_CANONICAL_CONTRACTS: ${{ inputs.source_canonical_contracts }}
+          CANDIDATE_BASE: ${{ inputs.candidate_base }}
+          CANDIDATE_HEAD: ${{ inputs.candidate_head }}
+          MAX_PARALLEL_TASKS: ${{ inputs.max_parallel_tasks }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          case "$OS_SUITABILITY" in os-contracts|os-check) ;; *) exit 1 ;; esac
+          test "$PRODUCT_JOURNEY_MODE" = all
+          for flag in "$INDEPENDENT_GATES" "$SOURCE_FOCUSED" "$SOURCE_RESOLVE_SHARP" "$SOURCE_AUDIT_COMPAT" "$SOURCE_CANONICAL_CONTRACTS"; do
+            case "$flag" in false|"") ;; *) exit 1 ;; esac
+          done
+          test -z "$CANDIDATE_BASE$CANDIDATE_HEAD$MAX_PARALLEL_TASKS"
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Record existing OS suitability checkout identity
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p .artifacts/ci
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          TREE_SHA="$(git rev-parse HEAD^{tree})"
+          test "$COMMIT_SHA" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          printf '%s\n' "{\"commitSha\":\"${COMMIT_SHA}\",\"treeSha\":\"${TREE_SHA}\",\"event\":\"${GITHUB_EVENT_NAME}\",\"ref\":\"${GITHUB_REF}\",\"sha\":\"${GITHUB_SHA}\"}" > .artifacts/ci/checkout-identity.json
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        if: inputs.canonical_profile == 'os-contracts'
+        with:
+          version: 10.33.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: inputs.canonical_profile == 'os-contracts'
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - if: inputs.canonical_profile == 'os-contracts'
+        run: pnpm install --frozen-lockfile
+
+      - name: Existing OS suitability source contracts
+        if: inputs.canonical_profile == 'os-contracts'
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p .artifacts/ci-os-source
+          node --test --test-name-pattern='existing OS suitability|registered CI exposes only opt-in|registered canonical reuse|manual source-focused repair' scripts/ci-pause.test.mjs scripts/existing-os-suitability.test.mjs | tee .artifacts/ci-os-source/contracts.tap
+
+      - name: One existing namespace permission and harmless behavior check
+        if: inputs.canonical_profile == 'os-check'
+        run: node scripts/existing-os-suitability.mjs
+
+      - name: Upload existing OS suitability source-shaped evidence
+        if: always() && steps.os-selection.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ci-os-suitability-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            .artifacts/ci/checkout-identity.json
+            .artifacts/ci-os-source/contracts.tap
+            .artifacts/ci-os-suitability/namespace-check-intent.json
+            .artifacts/ci-os-suitability/result.json
+            .artifacts/ci-os-suitability/late-close.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+  # Local reusable calls load the callee at this same commit, without requiring
+  # the branch-only canonical adapter to be registered for manual dispatch.
+  canonical:
+    if: ${{ !startsWith(inputs.canonical_profile, 'os-') && inputs.canonical_profile != 'shared-rust' && inputs.canonical_profile != 'c-query-workers' && inputs.canonical_profile != 'c-query-cancellation' && inputs.canonical_profile != 'c-query-startup-refusal' && inputs.canonical_profile != 'c-query-trailing-data' && inputs.canonical_profile != 'c-query-partial-terminal' && inputs.canonical_profile != 'c-query-terminal-refusals' && inputs.canonical_profile != 'c-query-practical' && inputs.canonical_profile != 'c-query-frame-lifecycle' && inputs.canonical_profile != 'c-query-lifecycle' && inputs.canonical_profile != 'migration-crash' && inputs.canonical_profile != 'migration-safe-mode' && inputs.canonical_profile != 'migration-library' && inputs.canonical_profile != 'migration-remaining' && inputs.canonical_profile != 'native-development-build' && inputs.canonical_profile != 'native-development-tests' && inputs.canonical_profile != 'native-release-static' && inputs.canonical_profile != 'native-release-tests' && inputs.canonical_profile != 'native-licensed-mcp' && (inputs.canonical_profile || inputs.candidate_base || inputs.candidate_head || inputs.max_parallel_tasks) }}
+    uses: ./.github/workflows/canonical-ci.yml
+    with:
+      # Mixed modes go to the sole owner for rejection before setup; ordinary
+      # jobs below exclude any canonical request even when that request is bad.
+      profile: ${{ !inputs.independent_gates && !inputs.source_focused && !inputs.source_resolve_sharp && !inputs.source_audit_compat && !inputs.source_canonical_contracts && inputs.product_journey_mode == 'all' && inputs.canonical_profile || 'invalid' }}
+      candidate_base: ${{ inputs.candidate_base || '' }}
+      candidate_head: ${{ inputs.candidate_head || '' }}
+      max_parallel_tasks: ${{ inputs.max_parallel_tasks || '' }}
+
+  # Pull requests: skip heavy lanes whose inputs the diff cannot reach.
+  # Deny by default. Every other event, an empty or incomplete diff, an
+  # unclassified path, or any failure here leaves all lanes running. A push to
+  # master gets a second, separate decision (the `crossos` step): whether the
+  # C-query worker also runs on macOS and Windows, from the same kind of diff.
+  # It never changes the lane outputs. This job
+  # is not meant to fail (every step that can fail has continue-on-error, and
+  # the checkout has its own step timeout), because a job-level failure would
+  # make the unchanged shard/aggregate/runtime-performance jobs skip through
+  # their implicit success(). An empty or missing lane output counts as "run"
+  # in each dependent's if, which covers a skipped `changes` job only.
+  changes:
+    name: Change scope
+    if: ${{ !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks && !inputs.independent_gates }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      journeys: ${{ steps.scope.outputs.journeys }}
+      rust: ${{ steps.scope.outputs.rust }}
+      native: ${{ steps.scope.outputs.native }}
+      migration: ${{ steps.scope.outputs.migration }}
+      windows: ${{ steps.scope.outputs.windows }}
+      browser: ${{ steps.scope.outputs.browser }}
+      lfm: ${{ steps.scope.outputs.lfm }}
+      security: ${{ steps.scope.outputs.security }}
+      frontend: ${{ steps.scope.outputs.frontend }}
+      cquery_cross_os: ${{ steps.crossos.outputs.cquery_cross_os }}
+    steps:
+      - name: Check out the diff
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js for the scope script
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Decide which lanes run
+        id: scope
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -u
+          lanes="journeys rust native migration windows browser lfm security frontend"
+          decision=""
+          # A pull request that changes the decision code or a workflow is never judged by that code:
+          # git diff exits 1 for a change and 128 for an error, and both leave every lane running.
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ] &&
+            git diff --quiet "$BASE_SHA...$HEAD_SHA" -- scripts/ci-change-scope.mjs scripts/impact/ .github/workflows/; then
+            decision="$(node scripts/ci-change-scope.mjs --event "$GITHUB_EVENT_NAME" --base "$BASE_SHA" --head "$HEAD_SHA" --summary "$GITHUB_STEP_SUMMARY" --json "$RUNNER_TEMP/ci-change-scope.json")" || decision=""
+          fi
+          valid=1
+          for lane in $lanes; do
+            count="$(printf '%s\n' "$decision" | grep -Ecx "$lane=(true|false)")" || count=0
+            [ "$count" = "1" ] || valid=0
+          done
+          [ "$(printf '%s\n' "$decision" | grep -c .)" = "9" ] || valid=0
+          fallback=0
+          if [ "$valid" != "1" ]; then
+            fallback=1
+            decision=""
+            for lane in $lanes; do decision="${decision}${lane}=true"$'\n'; done
+          fi
+          # The outputs come first: nothing after this may change what the jobs read.
+          printf '%s' "$decision" >> "$GITHUB_OUTPUT"
+          if [ "$fallback" = "1" ]; then
+            {
+              echo "## Change scope"
+              echo
+              echo "Every lane runs: this is not a pull request, the pull request changes the scope decision code or a workflow, or the scope decision was unavailable or invalid."
+              echo "Anything the script wrote above this line is superseded by the final outputs below."
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+              # A script that failed may have left a stale record behind; replace it with the final values.
+              lane_json=""
+              for lane in $lanes; do
+                lane_json="${lane_json}${lane_json:+,}\"${lane}\":{\"run\":true,\"reason\":\"shell fallback\"}"
+              done
+              printf '{"version":1,"event":"pull_request","allSelected":true,"reasonKind":"shell-fallback","reason":"The scope decision was unavailable or invalid; every lane runs.","lanes":{%s}}\n' "$lane_json" > "$RUNNER_TEMP/ci-change-scope.json"
+            fi
+          fi
+          {
+            echo
+            echo "### Final outputs"
+            echo
+            echo "These lines are what the jobs read. They are authoritative over any table above."
+            echo
+            echo '```'
+            printf '%s\n' "${decision%$'\n'}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload change scope evidence
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ci-change-scope-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-change-scope.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # A master push only: whether the C-query worker also runs on macOS and
+      # Windows. Only an exact `false` skips those legs; an empty, invalid or
+      # failed decision runs them (fail open). The nightly run, a dispatch and
+      # the release call (a tag push) never reach this step and run them.
+      - name: Decide whether the C-query worker runs on macOS and Windows
+        id: crossos
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: bash
+        env:
+          PUSH_REF: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -u
+          decision=""
+          # A push that changes the decision code, its rules, the impact helper or a workflow is never
+          # judged by that code: git diff exits 1 for a change and 128 for an error, and both run the legs.
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$PUSH_REF" = "refs/heads/master" ] && [ -n "$BEFORE_SHA" ] && [ -n "$AFTER_SHA" ] &&
+            git diff --quiet "$BEFORE_SHA" "$AFTER_SHA" -- 'scripts/ci-cross-os-scope.*' scripts/impact/ .github/workflows/; then
+            decision="$(node scripts/ci-cross-os-scope.mjs --event "$GITHUB_EVENT_NAME" --ref "$PUSH_REF" --before "$BEFORE_SHA" --after "$AFTER_SHA" --summary "$GITHUB_STEP_SUMMARY")" || decision=""
+          fi
+          # A valid true or false from the script comes with the script's own summary; only the rest gets the fallback note.
+          fallback=0
+          case "$decision" in
+            "cquery_cross_os=false" | "cquery_cross_os=true") ;;
+            *)
+              fallback=1
+              decision="cquery_cross_os=true"
+              ;;
+          esac
+          # The output comes first: nothing after this may change what the matrix reads.
+          printf '%s\n' "$decision" >> "$GITHUB_OUTPUT"
+          if [ "$fallback" = "1" ]; then
+            {
+              echo "## C-query worker on macOS and Windows"
+              echo
+              echo "The macOS and Windows legs run: the decision was true, unavailable or invalid, or this push changes the decision code, its rules or a workflow."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   quality:
     name: Quality (traceability / impact-selected light gates)
-    if: github.event_name != 'schedule'
+    # The nightly schedule runs this job too (2026-11-19): its impact step is the
+    # only automatic run of the impact-selected suites on `master` now that a
+    # master push does not run them.
+    if: ${{ !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # A warm run of the full selection took 39 to 65 minutes on master pushes
+    # (2026-11-18/19), against 90 minutes here. Every event that runs the impact
+    # step (the same condition as the step) gets 150 minutes: a run with a cold
+    # `rust-cache` (for example right after a stable rustc update) may take much
+    # longer, and `rust-cache` saves only after a successful job, so a timeout
+    # may leave the next run cold too (it can still restore part of an older
+    # entry). A pull request or master push job has no cargo work and keeps 90.
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.ref_type == 'tag') && 150 || 90 }}
+    env:
+      # Impact-selected suites compile many test binaries. Skip DWARF like the
+      # rust / electron-native jobs; panic messages and symbol names remain.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -61,13 +383,28 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      # Only the impact step below runs cargo (`pnpm verify:quality` and the
+      # install run none: checked on 2026-11-19 with a failing `cargo` on PATH),
+      # so the Rust steps use the impact step's condition. A pull request or
+      # master push job with an empty or stale `target` must not save a
+      # `rust-cache` entry: the entry is immutable per key, a run that finds its
+      # exact key does not save ("Cache up-to-date"), and the entry on the default
+      # branch is the one every other ref restores, so such a save there would
+      # leave the nightly run compiling from scratch every night until the key
+      # changes.
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.ref_type == 'tag'
         with:
           toolchain: stable
 
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.ref_type == 'tag'
         with:
-          workspaces: src-tauri
+          # The impact-selected suites also build and test the N-API crate
+          # (own Cargo.lock / target), which was recompiled from scratch.
+          workspaces: |
+            src-tauri
+            electron/native/grimodex-node
           key: quality-grimodex-ai
 
       - run: pnpm install --frozen-lockfile
@@ -77,22 +414,118 @@ jobs:
           GATE_B2_WORKTREE_SMOKE: "1"
         run: pnpm verify:quality
 
+      # The nightly schedule, a manual dispatch and a release tag run this step;
+      # a pull request and a master push do not (2026-11-19).
+      # A pull request does not: the canonical Quick already ran the same impact
+      # selection on the candidate head. A master push does not either: the merge
+      # needed that Quick, and the Frontend, Shared Rust and Electron native jobs
+      # run most of the same tests in full; the job keeps `pnpm verify:quality` as
+      # its contract check. What only impact runs is therefore not checked by a
+      # master push: the tests of the eval-only features (`nir1-graph-eval`,
+      # `nir1-final-request-eval`, including its combination with
+      # `native-current-human-capture`), and many Node tests that no other job or
+      # registry entry names by path (the NIR-1 graph-eval, graph, packing and
+      # retrieval tests, the WebRTC block probes). The grimodex-db tests that the
+      # Shared Rust integration shard runs with `native-current-human-capture`
+      # (the product configuration: the N-API crate always enables the feature)
+      # are checked by a master push. The grimodex-db feature-only tests that
+      # the shard's filters do not name run in no job, impact included.
+      # The nightly run covers them: it is the only automatic run of the whole
+      # selection after a merge, so a break that only the combination of merged
+      # changes shows is found by the next nightly run, usually a day or so later
+      # (GitHub's schedule delays or skips runs, so it can take longer).
+      # A schedule, a dispatch and a new tag push have no resolvable comparison
+      # base (a schedule or dispatch event has no `before`; a new tag's `before`
+      # is the zero SHA), so the selector sees an empty or incomplete diff and
+      # selects every suite. Only the nightly run checks that (fail-closed): the
+      # step is red unless every suite was selected and passed, so a selection
+      # narrowed by a stray working-tree path is not a silent partial run. A
+      # dispatch and a release tag call are judged by the selector's exit code
+      # alone, as before (a moved tag, whose `before` resolves, selects by diff).
+      # A reusable call inherits the caller's `github.event_name` and ref. The
+      # only caller is release.yml, whose `ci` job runs on a tag push
+      # (`push`, `ref_type` tag), so the release call keeps running this step.
+      # Gate B2 does not depend on this step: its certification runner runs
+      # `impact-selected-light` itself on the candidate, and it accepts only
+      # `push` and `workflow_dispatch` runs of this workflow (never `schedule`)
+      # with the job names listed in gate-b2.yaml.
       - name: Impact-selected light gates
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || github.ref_type == 'tag'
         env:
           QUALITY_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           QUALITY_HEAD_SHA: ${{ github.sha }}
+          QUALITY_EVENT: ${{ github.event_name }}
         run: |
+          set -eu
+          report="$RUNNER_TEMP/impact-report.json"
           if [ -n "$QUALITY_BASE_SHA" ]; then
-            pnpm eval:impact -- --base "$QUALITY_BASE_SHA" --head "$QUALITY_HEAD_SHA" --run
+            pnpm eval:impact -- --base "$QUALITY_BASE_SHA" --head "$QUALITY_HEAD_SHA" --run --report "$report"
           else
-            pnpm eval:impact -- --head "$QUALITY_HEAD_SHA" --run
+            pnpm eval:impact -- --head "$QUALITY_HEAD_SHA" --run --report "$report"
+          fi
+          # Nightly only, fail closed: every suite must have been selected, and every selected suite must have passed.
+          if [ "$QUALITY_EVENT" = schedule ]; then
+            node -e '
+              const report = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+              const selection = report.selection ?? {};
+              const execution = report.execution ?? [];
+              const problems = [];
+              if (selection.allSelected !== true) problems.push("allSelected=" + selection.allSelected + " (" + selection.reason + ")");
+              if (selection.docsMarkdownOnly !== false) problems.push("docsMarkdownOnly=" + selection.docsMarkdownOnly);
+              const suites = selection.suiteIds ?? [];
+              if (suites.length === 0) problems.push("no suite selected");
+              if (execution.length !== suites.length) problems.push("executed " + execution.length + " of " + suites.length + " selected suites");
+              for (const entry of execution) if (entry.status !== "passed") problems.push(entry.suiteId + " " + entry.status);
+              if (problems.length > 0) {
+                console.error("::error title=Impact selection is not the full suite::" + problems.join("; "));
+                process.exit(1);
+              }
+              console.log("impact: all " + suites.length + " suites selected and passed");
+            ' "$report"
           fi
 
+      # Keep the nightly report so a red night can be traced to the failing
+      # suite and command (also on failure).
+      - name: Upload impact report
+        if: always() && github.event_name == 'schedule'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: impact-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/impact-report.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # frontend は Gate B2 の必須 job 名（Frontend (type-check / lint / test)）を保つ集約 job。
+  # 静的検査は frontend-static で 1 回、Vitest は frontend-unit の 3 shard で並列に走る。
+  # frontend lane（docs だけの pull request で skip。scripts/ci-change-scope.json）では
+  # 2 つの子が skip され、この集約も skip される（rust-aggregate と同じ形）。
+  # 子の一方だけが skipped のときは、下の検証 step が fail-closed で赤にする。
+  # Gate B2 は push と workflow_dispatch の run だけを受け、そこでは lane が全部 true なので、この skip は届かない。
   frontend:
     name: Frontend (type-check / lint / test)
-    if: github.event_name != 'schedule'
+    needs: [frontend-static, frontend-unit]
+    if: ${{ !cancelled() && (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks) && needs.frontend-static.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Frontend の静的検査と全 shard の成功を確認
+        env:
+          STATIC_RESULT: ${{ needs.frontend-static.result }}
+          UNIT_RESULT: ${{ needs.frontend-unit.result }}
+        run: |
+          echo "frontend-static: $STATIC_RESULT"
+          echo "frontend-unit: $UNIT_RESULT"
+          if [ "$STATIC_RESULT" != "success" ] || [ "$UNIT_RESULT" != "success" ]; then
+            echo "Frontend の静的検査または Vitest shard が成功していない" >&2
+            exit 1
+          fi
+
+  frontend-static:
+    name: Frontend static checks (type-check / lint / architecture / web editor)
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks) && needs.changes.outputs.frontend != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
@@ -124,17 +557,43 @@ jobs:
       - name: Browser CI performance contracts
         run: pnpm test:browser-ci
 
-      - name: テスト
-        run: pnpm test:node --run
-
       - name: Web Editor-only production artifact
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: pnpm build:web-editor
 
+  frontend-unit:
+    name: Frontend unit tests (shard ${{ matrix.shard }}/3)
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks) && needs.changes.outputs.frontend != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10.33.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # test:node が build:workspace:dependencies を含むため、別 step の build は置かない。
+      - name: テスト (Vitest shard ${{ matrix.shard }}/3)
+        run: pnpm test:node --run --shard=${{ matrix.shard }}/3
+
   lfm-encoder-phase0:
     name: LFM Encoder Phase 0 (contracts / offline unit tests)
-    if: github.event_name != 'schedule'
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks) && needs.changes.outputs.lfm != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -160,8 +619,12 @@ jobs:
 
   browser:
     name: Browser (Vitest browser)
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks) && needs.changes.outputs.browser != 'false' }}
+    # ubuntu-latest が 26.04 に移った 2026-10-26 から、related-scenes の幅の試験（上限 3000 ms）が
+    # 4〜13 秒かかって落ちた（24.04 では 0.4〜1.8 秒。同じ commit のローカル実行は通る）。
+    # image を明示し、26.04 への移行は試験の時間を測り直して意図して行う。
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -209,8 +672,12 @@ jobs:
 
   webgl:
     name: WebGL (deterministic SwiftShader)
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks) && needs.changes.outputs.browser != 'false' }}
+    # ubuntu-latest の一部の runner が 26.04 になり、Playwright 1.60 は 26.04 の chromium を入れられない
+    # （"Playwright does not support chromium on ubuntu26.04-x64"。cache が外れた run だけ落ちる）。
+    # Browser job（#732）と同じく image を明示し、26.04 への移行は Playwright の対応後に意図して行う。
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -261,8 +728,12 @@ jobs:
 
   storybook:
     name: Storybook (Vitest browser)
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks) && needs.changes.outputs.browser != 'false' }}
+    # ubuntu-latest の一部の runner が 26.04 になり、Playwright 1.60 は 26.04 の chromium を入れられない
+    # （"Playwright does not support chromium on ubuntu26.04-x64"。cache が外れた run だけ落ちる）。
+    # Browser job（#732）と同じく image を明示し、26.04 への移行は Playwright の対応後に意図して行う。
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -310,7 +781,8 @@ jobs:
 
   security:
     name: Security (audit)
-    if: github.event_name != 'schedule'
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks) && needs.changes.outputs.security != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -345,7 +817,7 @@ jobs:
 
   electron:
     name: Electron (workflow contract / type-check / test / build)
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -360,9 +832,211 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - run: pnpm install --frozen-lockfile
+      - name: Validate canonical contracts selection
+        if: inputs.source_canonical_contracts
+        env:
+          SOURCE_FOCUSED: ${{ inputs.source_focused }}
+          SOURCE_RESOLVE_SHARP: ${{ inputs.source_resolve_sharp }}
+          SOURCE_AUDIT_COMPAT: ${{ inputs.source_audit_compat }}
+        run: |
+          set -euo pipefail
+          test "$SOURCE_FOCUSED" = true
+          test "$SOURCE_RESOLVE_SHARP" != true
+          test "$SOURCE_AUDIT_COMPAT" != true
+
+      - name: Validate audit compatibility selection
+        if: inputs.source_audit_compat
+        env:
+          SOURCE_FOCUSED: ${{ inputs.source_focused }}
+          SOURCE_RESOLVE_SHARP: ${{ inputs.source_resolve_sharp }}
+        run: test "$SOURCE_FOCUSED" = true && test "$SOURCE_RESOLVE_SHARP" != true
+
+      - name: Validate sharp repair selection
+        if: inputs.source_resolve_sharp
+        env:
+          SOURCE_FOCUSED: ${{ inputs.source_focused }}
+        run: test "$SOURCE_FOCUSED" = true
+
+      - name: Resolve sharp lock repair source
+        if: inputs.source_focused && inputs.source_resolve_sharp
+        run: |
+          mkdir -p .artifacts/ci-source-focused
+          cp pnpm-lock.yaml .artifacts/ci-source-focused/sharp-before.yaml
+          pnpm update sharp --depth Infinity --lockfile-only --ignore-scripts
+
+      - id: install
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify sharp repair graph
+        if: inputs.source_focused && inputs.source_resolve_sharp
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import yaml from 'js-yaml';
+          function verify(lock) {
+            const sharp = Object.keys(lock.packages).filter((key) => key.startsWith('sharp@'));
+            assert.deepEqual(sharp, ['sharp@0.35.5']);
+            assert.equal(lock.packages[sharp[0]].resolution.integrity, 'sha512-Ywn4OnzGukp7CDMrp08RQ50YKmuwG47brZgIVPTvBaaAfQlRlygrRqSrxdCiL9M+LlzLBiJ68IR1QqvzHyjC7g==');
+            const platforms = Object.keys(lock.packages).filter((key) => key.startsWith('@img/sharp-'));
+            assert.ok(platforms.length > 0);
+            for (const key of platforms) assert.ok(key.endsWith(key.startsWith('@img/sharp-libvips-') ? '@1.3.4' : '@0.35.5'), key);
+            const consumers = {};
+            for (const name of ['miniflare', 'vite-imagetools']) {
+              const snapshots = Object.entries(lock.snapshots).filter(([key]) => key.startsWith(`${name}@`));
+              assert.equal(snapshots.length, 1, name);
+              for (const [key, value] of snapshots) {
+                const dependency = value.dependencies.sharp;
+                assert.equal(dependency.split('(')[0], '0.35.5', key);
+                assert.ok(Object.hasOwn(lock.snapshots, `sharp@${dependency}`), key);
+                consumers[key] = dependency;
+              }
+            }
+            return { sharp, platforms, consumers };
+          }
+          assert.throws(() => verify(yaml.load(readFileSync('.artifacts/ci-source-focused/sharp-before.yaml', 'utf8'))));
+          const graph = verify(yaml.load(readFileSync('pnpm-lock.yaml', 'utf8')));
+          writeFileSync('.artifacts/ci-source-focused/sharp-graph.json', `${JSON.stringify(graph, null, 2)}\n`);
+          NODE
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        if: inputs.source_focused && !inputs.source_audit_compat
+        with:
+          toolchain: stable
+
+      - name: Record source-focused checkout identity
+        if: inputs.source_focused
+        run: |
+          mkdir -p .artifacts/ci-source-focused
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          TREE_SHA="$(git rev-parse HEAD^{tree})"
+          printf '%s\n' "{\"commitSha\":\"${COMMIT_SHA}\",\"treeSha\":\"${TREE_SHA}\",\"event\":\"${GITHUB_EVENT_NAME}\",\"ref\":\"${GITHUB_REF}\",\"sha\":\"${GITHUB_SHA}\"}" \
+            > .artifacts/ci-source-focused/checkout-identity.json
+
+      - name: Canonical connection source contracts
+        id: source-canonical-contracts
+        if: inputs.source_focused && inputs.source_canonical_contracts
+        run: |
+          set -euo pipefail
+          mkdir -p .artifacts/canonical-source
+          node --test scripts/ci-pause.test.mjs scripts/local-ci.test.mjs scripts/local-ci-runner.test.mjs scripts/local-ci-process-supervisor.test.mjs | tee .artifacts/canonical-source/contracts.tap
+
+      - name: Upload canonical connection source contracts
+        if: always() && inputs.source_focused && inputs.source_canonical_contracts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: canonical-source-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            .artifacts/ci-source-focused/checkout-identity.json
+            .artifacts/canonical-source/contracts.tap
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Source-focused contracts (before generation)
+        id: source-focused-contracts
+        if: inputs.source_focused && !inputs.source_audit_compat && !inputs.source_canonical_contracts
+        run: |
+          set -euo pipefail
+          node --test \
+            scripts/ci-pause.test.mjs \
+            scripts/local-ci.test.mjs \
+            scripts/local-ci-runner.test.mjs \
+            scripts/local-ci-process-supervisor.test.mjs \
+            scripts/electron-product-journeys.test.mjs \
+            scripts/generate-licenses.test.mjs \
+            scripts/license-policy.test.mjs \
+            | tee .artifacts/ci-source-focused/contracts.tap
+
+      # Keep a stale-copy test failure visible. Generated files are repair source,
+      # not acceptance of this now-dirty checkout or a canonical Quick/Full pass.
+      - name: Generate license repair source
+        if: >-
+          inputs.source_focused && !inputs.source_audit_compat && !cancelled() &&
+          !inputs.source_canonical_contracts && steps.install.outcome == 'success' &&
+          (steps.source-focused-contracts.outcome == 'success' ||
+           steps.source-focused-contracts.outcome == 'failure')
+        run: pnpm generate:licenses
+
+      - name: Upload source-focused repair evidence
+        if: always() && inputs.source_focused && !inputs.source_audit_compat && !inputs.source_canonical_contracts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ci-source-focused-${{ github.run_id }}-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: |
+            .artifacts/ci-source-focused/checkout-identity.json
+            .artifacts/ci-source-focused/contracts.tap
+            .artifacts/ci-source-focused/sharp-graph.json
+            pnpm-lock.yaml
+            THIRD_PARTY_LICENSES.md
+            public/THIRD_PARTY_LICENSES.md
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Audit and real sharp consumer compatibility
+        if: inputs.source_focused && inputs.source_audit_compat
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { writeFile } from 'node:fs/promises';
+          import { runLocalCiCommand } from './scripts/local-ci-process-supervisor.mjs';
+          const controller = new AbortController();
+          const abort = () => controller.abort();
+          process.once('SIGINT', abort);
+          process.once('SIGTERM', abort);
+          try {
+            for (const [taskId, args, timeoutMs] of [
+              ['sharp-consumers', ['--test', 'scripts/ci-pause.test.mjs', 'scripts/sharp-consumers.test.mjs'], 300000],
+              ['pnpm-audit', ['scripts/pnpm-audit.mjs'], 600000],
+            ]) {
+              const result = await runLocalCiCommand({ command: 'node', args, timeoutMs }, {
+                root: process.cwd(),
+                logDirectory: '.artifacts/ci-source-focused/audit-compat',
+                taskId, signal: controller.signal, closeGraceMs: 2000,
+              }).catch(async (error) => {
+                try {
+                  if (error.result) {
+                    await writeFile(`.artifacts/ci-source-focused/audit-compat/${taskId}.json`, `${JSON.stringify(error.result, null, 2)}\n`);
+                  }
+                } finally {
+                  // Unknown close retains ownership; late cleanup never makes this task pass.
+                  if (error.lateClose) {
+                    const late = await error.lateClose;
+                    await writeFile(`.artifacts/ci-source-focused/audit-compat/${taskId}.late-close.json`, `${JSON.stringify(late, null, 2)}\n`);
+                  }
+                }
+                throw error;
+              });
+              await writeFile(`.artifacts/ci-source-focused/audit-compat/${taskId}.json`, `${JSON.stringify(result, null, 2)}\n`);
+              console.log(`${taskId}: exit=${result.exitCode} cleanup=${result.cleanup.complete} termination=${result.termination}`);
+              assert.equal(result.exitCode, 0, taskId);
+              assert.equal(result.timedOut, false, taskId);
+              assert.equal(result.interrupted, false, taskId);
+              assert.equal(result.cleanup.complete, true, taskId);
+              assert.equal(result.closeObserved, true, taskId);
+              assert.equal(result.termination, 'close-and-group-exit-observed', taskId);
+            }
+          } finally {
+            process.removeListener('SIGINT', abort);
+            process.removeListener('SIGTERM', abort);
+          }
+          NODE
+
+      - name: Upload audit compatibility evidence
+        if: always() && inputs.source_focused && inputs.source_audit_compat
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ci-audit-compat-${{ github.run_id }}-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: |
+            .artifacts/ci-source-focused/checkout-identity.json
+            .artifacts/ci-source-focused/audit-compat/
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Release workflow and manifest contract tests
+        if: ${{ !inputs.source_focused }}
         run: >-
           node --test
           scripts/validate-release-version.test.mjs
@@ -376,6 +1050,9 @@ jobs:
           scripts/windows-release-workflow.test.mjs
           scripts/electron-v2-cleanup.test.mjs
           scripts/electron-runtime-performance-workflow.test.mjs
+          scripts/runtime-performance-fixture.test.mjs
+          scripts/runtime-performance-retry.test.mjs
+          scripts/runtime-performance-io-settle.test.mjs
           scripts/impact/core.test.mjs
           scripts/product-journey-impact.test.mjs
           scripts/product-journey-ratchet-hardening.test.mjs
@@ -388,43 +1065,45 @@ jobs:
           scripts/generate-licenses.test.mjs
           scripts/license-policy.test.mjs
           scripts/semantic-reranker-release.test.mjs
+          electron/scripts/mastra-ee-check.test.mjs
+          electron/scripts/packaged-smoke/package-check.test.mjs
+          scripts/generate-model-capability-snapshot.test.mjs
+          scripts/update-model-capabilities-workflow.test.mjs
 
       - name: Electron type-check
+        if: ${{ !inputs.source_focused }}
         run: pnpm exec tsc -p electron/tsconfig.json --noEmit
 
       - name: Electron tests
+        if: ${{ !inputs.source_focused }}
         run: pnpm test:electron --run
 
       - name: Electron production build
+        if: ${{ !inputs.source_focused }}
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: pnpm electron:build
 
+      # Mastra 移行 MP-3a：製品の bundle（main／preload に @mastra が無い、mastra-agent.cjs は ee の stub を通る）。
+      - name: Mastra ee check on the product bundles
+        if: ${{ !inputs.source_focused }}
+        run: node electron/scripts/mastra-ee-check.mjs --dist
+
       - name: Renderer performance budget
+        if: ${{ !inputs.source_focused }}
         run: pnpm perf:budget
 
   electron-runtime-performance:
     name: Electron runtime performance (50k chars / 20 Beats)
-    if: github.event_name != 'schedule'
+    # Not a pull request check: the absolute-time thresholds are unstable on a shared hosted VM, so it is
+    # recorded by the master push, dispatch and reusable calls (thresholds and retry rules are unchanged).
+    if: github.event_name != 'schedule' && github.event_name != 'pull_request' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks && !inputs.independent_gates
+    # Reuses the N-API module and app bundle built once for the product journeys.
+    needs: electron-product-journeys-build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-
-      - name: Native build dependencies
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            libdbus-1-dev \
-            libsecret-1-dev \
-            pkg-config
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
@@ -434,17 +1113,6 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-        with:
-          toolchain: stable
-
-      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
-        with:
-          workspaces: |
-            src-tauri
-            electron/native/grimodex-node
-          key: electron-runtime-performance
 
       - run: pnpm install --frozen-lockfile
 
@@ -457,15 +1125,26 @@ jobs:
       - name: Electron system dependencies
         run: pnpm exec playwright install-deps chromium
 
-      - name: Build development native module and production Electron app
-        env:
-          NODE_OPTIONS: --max-old-space-size=4096
-        run: |
-          pnpm napi:build
-          pnpm electron:build
+      - name: Download shared native module and production Electron app
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: electron-product-journeys-build-${{ github.run_id }}
+          path: ${{ runner.temp }}/product-journey-build
+
+      - name: Restore shared native module and production Electron app
+        run: tar -xf "$RUNNER_TEMP/product-journey-build/product-journey-build.tar"
 
       - name: 50k-character / 20-Beat runtime performance gate
+        id: runtime-performance
+        env:
+          GRIMODEX_PERF_CAPTURE_BUILD_IDENTITY: "1"
         run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" pnpm electron:perf:ci
+
+      - name: Runner-bound Electron runtime diagnostic (failure only)
+        if: ${{ failure() && steps.runtime-performance.outcome == 'failure' }}
+        env:
+          GRIMODEX_REQUIRED_RUNTIME_GATE_OUTCOME: ${{ steps.runtime-performance.outcome }}
+        run: node electron/scripts/runtime-performance-diagnostic.mjs
 
       - name: Upload Electron runtime performance evidence
         if: always()
@@ -476,10 +1155,20 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  electron-product-journeys:
-    name: Electron product journeys (persistence / workspace authority)
+  # Product journeys run as seven fixed shards (electron/scripts/product-journey-shards.mjs).
+  # The N-API module, app bundle and MCP sidecar are built once and the C2-ZC
+  # Rust receipt/restore fixture is produced once, in parallel; every shard and
+  # the aggregate bind the same bytes at the same paths, so the shard reports
+  # merge into the unchanged canonical v5 result.
+  electron-product-journeys-build:
+    name: Electron product journeys build (N-API / app / MCP)
+    needs: [changes]
+    if: ${{ !cancelled() && (!inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks && !inputs.independent_gates) && needs.changes.outputs.journeys != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      catalog_digest: ${{ steps.product-journey-impact.outputs.catalog_digest }}
+      should_run: ${{ steps.product-journey-impact.outputs.should_run }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -568,14 +1257,6 @@ jobs:
       - if: steps.product-journey-impact.outputs.should_run == 'true'
         run: pnpm install --frozen-lockfile
 
-      - name: Install pinned Electron binary
-        if: steps.product-journey-impact.outputs.should_run == 'true'
-        run: node scripts/ensure-electron-binary.mjs
-
-      - name: Electron system dependencies
-        if: steps.product-journey-impact.outputs.should_run == 'true'
-        run: pnpm exec playwright install-deps chromium
-
       - name: Build native module and production Electron app
         if: steps.product-journey-impact.outputs.should_run == 'true'
         env:
@@ -590,11 +1271,317 @@ jobs:
           contains(fromJSON(steps.product-journey-impact.outputs.execution_capabilities), 'mcp')
         run: pnpm mcp:build
 
-      - name: Product journey gate
+      - name: Package product journey build outputs
         if: steps.product-journey-impact.outputs.should_run == 'true'
+        run: |
+          set -euo pipefail
+          outputs=(dist dist-electron electron/native/grimodex-node/grimodex-node.node)
+          if [[ -e src-tauri/target/debug/grimodex-mcp ]]; then
+            outputs+=(src-tauri/target/debug/grimodex-mcp)
+          fi
+          # tar keeps the executable bits that the artifact upload would drop.
+          tar -cf "$RUNNER_TEMP/product-journey-build.tar" "${outputs[@]}"
+
+      - name: Upload product journey build outputs
+        if: steps.product-journey-impact.outputs.should_run == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: electron-product-journeys-build-${{ github.run_id }}
+          path: ${{ runner.temp }}/product-journey-build.tar
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+      - name: Upload product journey impact report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: electron-product-journeys-impact-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/product-journeys
+          if-no-files-found: ignore
+          retention-days: 14
+
+  electron-product-journeys-c2zc:
+    name: Electron product journeys C2-ZC evidence (Rust receipt / restore fixture)
+    needs: [changes]
+    if: ${{ !cancelled() && (!inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks && !inputs.independent_gates) && needs.changes.outputs.journeys != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      # One base for the whole run. The consuming jobs verify the receipt
+      # against this SHA, so a master push during the run (or a re-run of
+      # only the failed consumers) cannot turn into a base mismatch.
+      c2zc-base-sha: ${{ steps.c2zc-base.outputs.sha }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      GRIMODEX_C2ZC_RUST_RECEIPT_PATH: .artifacts/local-ci/c2-zc-rust-acceptance.json
+      GRIMODEX_C2ZC_RUST_REQUESTED_HEAD: HEAD
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Pin the C2-ZC base for this run
+        id: c2zc-base
+        run: |
+          set -euo pipefail
+          echo "sha=$(git rev-parse 'origin/master^{commit}')" >> "$GITHUB_OUTPUT"
+
+      - name: Native build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            libdbus-1-dev \
+            libsecret-1-dev \
+            pkg-config
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10.33.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        with:
+          workspaces: src-tauri
+          key: electron-product-journeys-c2zc
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Candidate-bound C2-ZC Rust acceptance gate
+        env:
+          CARGO_BUILD_JOBS: "2"
+          RUST_TEST_THREADS: "2"
+          GRIMODEX_C2ZC_RUST_REQUESTED_BASE: ${{ steps.c2zc-base.outputs.sha }}
+        run: |
+          node scripts/c2zc-rust-acceptance-receipt.mjs \
+            --base "$GRIMODEX_C2ZC_RUST_REQUESTED_BASE" \
+            --head "$GRIMODEX_C2ZC_RUST_REQUESTED_HEAD" \
+            --output "$GRIMODEX_C2ZC_RUST_RECEIPT_PATH"
+
+      - name: Build and verify candidate-bound C2-ZC restore fixture
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          set -euo pipefail
+          # A fixed external path, so every consuming job binds the same location.
+          output_dir="$RUNNER_TEMP/grimodex-c2zc-restore-fixture"
+          mkdir "$output_dir"
+          expected_head="$(git rev-parse HEAD)"
+          expected_tree="$(git rev-parse 'HEAD^{tree}')"
+          cargo run -p grimodex-db \
+            --manifest-path src-tauri/Cargo.toml \
+            --features c2zc-fixture-builder \
+            --bin c2zc-restore-fixture -- \
+            build \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --output-dir "$output_dir" \
+            --candidate HEAD \
+            --expected-head "$expected_head" \
+            --expected-tree "$expected_tree"
+          cargo run -p grimodex-db \
+            --manifest-path src-tauri/Cargo.toml \
+            --features c2zc-fixture-builder \
+            --bin c2zc-restore-fixture -- \
+            verify \
+            --manifest "$output_dir/c2zc-restore-fixture.manifest.json" \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --candidate HEAD
+
+      - name: Stage C2-ZC evidence
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/c2zc-evidence"
+          mkdir -p "$stage/receipt"
+          cp "$GRIMODEX_C2ZC_RUST_RECEIPT_PATH" "$GRIMODEX_C2ZC_RUST_RECEIPT_PATH.sha256" "$stage/receipt/"
+          cp -R "$RUNNER_TEMP/grimodex-c2zc-restore-fixture" "$stage/fixture"
+
+      - name: Upload C2-ZC evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: electron-product-journeys-c2zc-${{ github.run_id }}
+          path: ${{ runner.temp }}/c2zc-evidence
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  electron-product-journeys:
+    name: Electron product journeys (shard ${{ matrix.shard }}/7)
+    needs: [electron-product-journeys-build, electron-product-journeys-c2zc]
+    if: ${{ !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks && !inputs.independent_gates }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7]
+    env:
+      # The local-CI Xvfb wrapper admits only this canonical output layout.
+      GRIMODEX_PRODUCT_JOURNEY_ARTIFACT_DIR: .artifacts/local-ci/runs/ci-${{ github.run_id }}/product-journeys
+      GRIMODEX_C2ZC_RUST_RECEIPT_PATH: .artifacts/local-ci/c2-zc-rust-acceptance.json
+      GRIMODEX_C2ZC_RUST_REQUESTED_BASE: ${{ needs.electron-product-journeys-c2zc.outputs.c2zc-base-sha }}
+      GRIMODEX_C2ZC_RUST_REQUESTED_HEAD: HEAD
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10.33.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Install pinned Electron binary
+        run: node scripts/ensure-electron-binary.mjs
+
+      - name: Electron system dependencies
+        run: pnpm exec playwright install-deps chromium
+
+      - name: Download product journey build outputs
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: electron-product-journeys-build-${{ github.run_id }}
+          path: ${{ runner.temp }}/product-journey-build
+
+      - name: Download C2-ZC evidence
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: electron-product-journeys-c2zc-${{ github.run_id }}
+          path: ${{ runner.temp }}/c2zc-evidence
+
+      - name: Restore build outputs and C2-ZC evidence
+        run: |
+          set -euo pipefail
+          tar -xf "$RUNNER_TEMP/product-journey-build/product-journey-build.tar"
+          mkdir -p "$(dirname "$GRIMODEX_C2ZC_RUST_RECEIPT_PATH")"
+          cp "$RUNNER_TEMP/c2zc-evidence/receipt/"* "$(dirname "$GRIMODEX_C2ZC_RUST_RECEIPT_PATH")/"
+          mv "$RUNNER_TEMP/c2zc-evidence/fixture" "$RUNNER_TEMP/grimodex-c2zc-restore-fixture"
+          git status --short
+          test -z "$(git status --porcelain)"
+
+      - name: Bind candidate-bound product journey evidence
+        env:
+          GRIMODEX_C2ZC_RESTORE_FIXTURE_BUILD_DIR: ${{ runner.temp }}/grimodex-c2zc-restore-fixture
+        run: node scripts/prepare-electron-product-journey-evidence.mjs
+
+      - name: Product journey shard
+        env:
+          GRIMODEX_PRODUCT_JOURNEY_CATALOG_DIGEST: ${{ needs.electron-product-journeys-build.outputs.catalog_digest }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          # Shards 2-7 use the same private Xvfb wrapper as canonical Full, so
+          # the restore-reload journeys run under the canonical Full runtime.
+          # Shard 1 owns editor-persistence, which the wrapper would route
+          # to native B; ordinary CI keeps that journey on plain Xvfb.
+          if [[ "$SHARD" == 1 ]]; then
+            xvfb=(xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24")
+          else
+            xvfb=(node scripts/local-ci-xvfb.mjs)
+          fi
+          "${xvfb[@]}" node electron/scripts/product-journey-shards.mjs run \
+            --shard "$SHARD" \
+            --output-dir "$GRIMODEX_PRODUCT_JOURNEY_ARTIFACT_DIR"
+
+      - name: Upload product journey shard artifacts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: electron-product-journeys-shard-${{ matrix.shard }}-${{ github.run_id }}
+          path: ${{ env.GRIMODEX_PRODUCT_JOURNEY_ARTIFACT_DIR }}
+          if-no-files-found: ignore
+          retention-days: 14
+          overwrite: true
+
+  electron-product-journeys-aggregate:
+    name: Electron product journeys (persistence / workspace authority)
+    needs:
+      [
+        electron-product-journeys-build,
+        electron-product-journeys-c2zc,
+        electron-product-journeys,
+      ]
+    if: ${{ !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks && !inputs.independent_gates }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      # The local-CI Xvfb wrapper admits only this canonical output layout.
+      GRIMODEX_PRODUCT_JOURNEY_ARTIFACT_DIR: .artifacts/local-ci/runs/ci-${{ github.run_id }}/product-journeys
+      GRIMODEX_C2ZC_RUST_RECEIPT_PATH: .artifacts/local-ci/c2-zc-rust-acceptance.json
+      GRIMODEX_C2ZC_RUST_REQUESTED_BASE: ${{ needs.electron-product-journeys-c2zc.outputs.c2zc-base-sha }}
+      GRIMODEX_C2ZC_RUST_REQUESTED_HEAD: HEAD
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10.33.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Download product journey build outputs
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: electron-product-journeys-build-${{ github.run_id }}
+          path: ${{ runner.temp }}/product-journey-build
+
+      - name: Download C2-ZC evidence
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: electron-product-journeys-c2zc-${{ github.run_id }}
+          path: ${{ runner.temp }}/c2zc-evidence
+
+      - name: Download product journey shard results
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: electron-product-journeys-shard-*-${{ github.run_id }}
+          path: ${{ env.GRIMODEX_PRODUCT_JOURNEY_ARTIFACT_DIR }}
+          merge-multiple: true
+
+      - name: Restore build outputs and C2-ZC evidence
+        run: |
+          set -euo pipefail
+          tar -xf "$RUNNER_TEMP/product-journey-build/product-journey-build.tar"
+          mkdir -p "$(dirname "$GRIMODEX_C2ZC_RUST_RECEIPT_PATH")"
+          cp "$RUNNER_TEMP/c2zc-evidence/receipt/"* "$(dirname "$GRIMODEX_C2ZC_RUST_RECEIPT_PATH")/"
+          mv "$RUNNER_TEMP/c2zc-evidence/fixture" "$RUNNER_TEMP/grimodex-c2zc-restore-fixture"
+          git status --short
+          test -z "$(git status --porcelain)"
+
+      - name: Bind candidate-bound product journey evidence
+        env:
+          GRIMODEX_C2ZC_RESTORE_FIXTURE_BUILD_DIR: ${{ runner.temp }}/grimodex-c2zc-restore-fixture
+        run: node scripts/prepare-electron-product-journey-evidence.mjs
+
+      - name: Product journey gate
         env:
           GRIMODEX_PRODUCT_JOURNEY_REQUIRE_ALL: "true"
-          GRIMODEX_PRODUCT_JOURNEY_CATALOG_DIGEST: ${{ steps.product-journey-impact.outputs.catalog_digest }}
+          GRIMODEX_PRODUCT_JOURNEY_CATALOG_DIGEST: ${{ needs.electron-product-journeys-build.outputs.catalog_digest }}
         run: |
           set -euo pipefail
           if [[ -n "${GRIMODEX_PRODUCT_JOURNEY_IDS:-}" ]]; then
@@ -605,20 +1592,24 @@ jobs:
             echo "Full product journey gate rejects GRIMODEX_PRODUCT_JOURNEY_SET subset execution" >&2
             exit 1
           fi
-          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" pnpm electron:product-journeys
+          node electron/scripts/product-journey-shards.mjs aggregate \
+            --output-dir "$GRIMODEX_PRODUCT_JOURNEY_ARTIFACT_DIR"
 
-      - name: Upload product journey failure artifacts
+      - name: Upload product journey aggregate
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: electron-product-journeys-${{ github.run_id }}-${{ github.run_attempt }}
-          path: .artifacts/product-journeys
+          path: |
+            ${{ env.GRIMODEX_PRODUCT_JOURNEY_ARTIFACT_DIR }}/results.json
+            ${{ env.GRIMODEX_PRODUCT_JOURNEY_ARTIFACT_DIR }}/manifest.json
           if-no-files-found: ignore
           retention-days: 14
 
   electron-windows-installer-contract:
     name: Electron Windows (unit test / NSIS migration contract)
-    if: github.event_name != 'schedule'
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks) && needs.changes.outputs.windows != 'false' }}
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -653,6 +1644,11 @@ jobs:
         run: >-
           cargo test --locked --manifest-path src-tauri/Cargo.toml
           -p grimodex-db --lib windows_atomic_write
+
+      - name: Test NIR-1 local transport socket shutdown and bounded join on Windows
+        run: >-
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          -p grimodex-core --lib nir1_local_io
 
       - name: Test workspace restore maintenance barrier on Windows
         run: >-
@@ -727,20 +1723,40 @@ jobs:
 
   electron-native:
     name: Electron native (N-API / release features / MCP)
-    if: github.event_name != 'schedule'
+    needs: [changes]
+    if: ${{ !cancelled() && (inputs.canonical_profile == 'native-development-build' || inputs.canonical_profile == 'native-development-tests' || inputs.canonical_profile == 'native-release-static' || inputs.canonical_profile == 'native-release-tests' || inputs.canonical_profile == 'native-licensed-mcp' || (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks && !inputs.independent_gates)) && needs.changes.outputs.native != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-
-      - name: Free runner disk space
+      - name: Validate standalone native selection
+        if: inputs.canonical_profile
+        env:
+          PROFILE: ${{ inputs.canonical_profile }}
+          PRODUCT_JOURNEY_MODE: ${{ inputs.product_journey_mode }}
+          INDEPENDENT_GATES: ${{ inputs.independent_gates }}
+          SOURCE_FOCUSED: ${{ inputs.source_focused }}
+          SOURCE_RESOLVE_SHARP: ${{ inputs.source_resolve_sharp }}
+          SOURCE_AUDIT_COMPAT: ${{ inputs.source_audit_compat }}
+          SOURCE_CANONICAL_CONTRACTS: ${{ inputs.source_canonical_contracts }}
+          CANDIDATE_BASE: ${{ inputs.candidate_base }}
+          CANDIDATE_HEAD: ${{ inputs.candidate_head }}
+          MAX_PARALLEL_TASKS: ${{ inputs.max_parallel_tasks }}
         run: |
-          sudo rm -rf /usr/local/lib/android /opt/ghc \
-            /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/share/swift
-          df -h /
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          case "$PROFILE" in native-development-build|native-development-tests|native-release-static|native-release-tests|native-licensed-mcp) ;; *) exit 1 ;; esac
+          test "$PRODUCT_JOURNEY_MODE" = all
+          for flag in "$INDEPENDENT_GATES" "$SOURCE_FOCUSED" "$SOURCE_RESOLVE_SHARP" "$SOURCE_AUDIT_COMPAT" "$SOURCE_CANONICAL_CONTRACTS"; do
+            case "$flag" in false|"") ;; *) exit 1 ;; esac
+          done
+          test -z "$CANDIDATE_BASE$CANDIDATE_HEAD$MAX_PARALLEL_TASKS"
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: ${{ inputs.canonical_profile == 'native-development-build' && '0' || '1' }}
 
       - name: Native build dependencies
         env:
@@ -774,21 +1790,40 @@ jobs:
             src-tauri
             electron/native/grimodex-node
           key: electron-native
+          # Keep ORT's external binaries with restored targets for allocation acquisition.
+          cache-directories: ${{ inputs.canonical_profile == 'native-development-build' && '~/.cache/ort.pyke.io' || '' }}
 
       - run: pnpm install --frozen-lockfile
 
-      - name: Build and test the development N-API module
+      - name: Build the development N-API module
+        if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-development-build' || inputs.canonical_profile == 'native-development-tests'"
+        env:
+          PROFILE: ${{ inputs.canonical_profile }}
         run: |
-          pnpm napi:build
-          pnpm --dir electron/native/grimodex-node test
+          set -euo pipefail
+          if [ "$PROFILE" = native-development-build ]; then
+            # One ordinary Full compiler consumer, not Full or native tests.
+            candidate_base=$(git rev-parse origin/master)
+            candidate_head=$(git rev-parse HEAD)
+            test "$candidate_head" = "$GITHUB_SHA"
+            node scripts/local-ci-full-admission.mjs --native-reference "$candidate_base" "$candidate_head" 12
+          else
+            pnpm napi:build
+          fi
+
+      - name: Test the development N-API module
+        if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-development-tests'"
+        run: pnpm --dir electron/native/grimodex-node test
 
       - name: Check both release-only native features
+        if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-release-static'"
         run: >-
           cargo check
           --manifest-path electron/native/grimodex-node/Cargo.toml
           --features licensing,legacy-keyring-migration
 
       - name: Clippy both release-only native features
+        if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-release-static'"
         run: >-
           cargo clippy
           --manifest-path electron/native/grimodex-node/Cargo.toml
@@ -797,34 +1832,97 @@ jobs:
           -- -D warnings
 
       - name: Test both release-only native features
+        if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-release-tests'"
         run: >-
           cargo test
           --manifest-path electron/native/grimodex-node/Cargo.toml
           --features licensing,legacy-keyring-migration
 
       - name: Test licensed MCP sidecar
+        if: "!inputs.canonical_profile || inputs.canonical_profile == 'native-licensed-mcp'"
         run: >-
           cargo test
           --manifest-path src-tauri/Cargo.toml
           -p grimodex-mcp
           --features licensing
 
+      - name: Upload native compile-only allocation observations
+        if: always() && inputs.canonical_profile == 'native-development-build'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: native-build-allocation-${{ github.run_id }}-${{ github.run_attempt }}
+          # Shaped public metadata only; complete private log bodies stay private.
+          path: .artifacts/local-ci/full-admission/*-setup-reference/*.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+  # The shared Rust suite runs as three parallel shards (2026-11-19); the job
+  # `rust-aggregate` below keeps the required check name. Every shard builds the
+  # same workspace with the same features as the former single `cargo test`, so
+  # the test cfg is identical, except for the two `native-current-human-capture`
+  # steps of the integration shard (below), which build `grimodex-db` alone with
+  # that feature. Together the shards run the target kinds the former `cargo
+  # test` ran, by construction:
+  #   lib-graph    `--lib` tests whose name contains the filter below (a guard
+  #                fails the shard if the filter matches no test)
+  #   lib-rest     `--lib` tests that do not (the same string as `--skip`), so a
+  #                new test module lands here unless it matches the filter
+  #   integration  binary unit tests, integration tests and doctests (the targets
+  #                `--lib` does not select), an examples build, plus the
+  #                feature-specific reruns (`test-failpoints`, `licensing` and
+  #                `native-current-human-capture`)
+  # Examples are built, not run (as the former `cargo test` did): `cargo build
+  # --profile test --examples` compiles them as plain executables under the test
+  # profile, exactly as `cargo test` did. No target with `test = true` among the
+  # benches and examples is covered; there is none today, and a contract test
+  # (scripts/ci-pause.test.mjs) fails if a Cargo.toml declares one.
+  # `cargo check` and `cargo clippy` run once, in lib-graph.
   rust:
-    name: Shared Rust crates (check / clippy / test)
-    if: github.event_name != 'schedule'
+    name: Shared Rust crates (${{ matrix.shard }})
+    needs: [changes]
+    if: ${{ !cancelled() && (inputs.canonical_profile == 'shared-rust' || (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks && !inputs.independent_gates)) && needs.changes.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [lib-graph, lib-rest, integration]
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      # Unfiltered tests include credential-gated live bodies. Never activate
+      # providers through inherited keys; early-return OK is not qualification.
+      OPENAI_API_KEY: ""
+      OPENROUTER_API_KEY: ""
+      OPEN_ROUTER_API_KEY: ""
+      ANTHROPIC_API_KEY: ""
+      SAKANA_API_KEY: ""
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-
-      - name: ランナーのディスク容量を確保
+      - name: Validate standalone shared Rust selection
+        if: inputs.canonical_profile
+        env:
+          PROFILE: ${{ inputs.canonical_profile }}
+          PRODUCT_JOURNEY_MODE: ${{ inputs.product_journey_mode }}
+          INDEPENDENT_GATES: ${{ inputs.independent_gates }}
+          SOURCE_FOCUSED: ${{ inputs.source_focused }}
+          SOURCE_RESOLVE_SHARP: ${{ inputs.source_resolve_sharp }}
+          SOURCE_AUDIT_COMPAT: ${{ inputs.source_audit_compat }}
+          SOURCE_CANONICAL_CONTRACTS: ${{ inputs.source_canonical_contracts }}
+          CANDIDATE_BASE: ${{ inputs.candidate_base }}
+          CANDIDATE_HEAD: ${{ inputs.candidate_head }}
+          MAX_PARALLEL_TASKS: ${{ inputs.max_parallel_tasks }}
         run: |
-          sudo rm -rf /usr/local/lib/android /opt/ghc \
-            /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/share/swift
-          df -h /
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$PROFILE" = shared-rust
+          test "$PRODUCT_JOURNEY_MODE" = all
+          for flag in "$INDEPENDENT_GATES" "$SOURCE_FOCUSED" "$SOURCE_RESOLVE_SHARP" "$SOURCE_AUDIT_COMPAT" "$SOURCE_CANONICAL_CONTRACTS"; do
+            case "$flag" in false|"") ;; *) exit 1 ;; esac
+          done
+          test -z "$CANDIDATE_BASE$CANDIDATE_HEAD$MAX_PARALLEL_TASKS"
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
       - name: Native build dependencies
         run: |
@@ -848,27 +1946,77 @@ jobs:
       - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
         with:
           workspaces: src-tauri
+          key: ${{ matrix.shard }}
 
       - name: cargo check
+        if: matrix.shard == 'lib-graph'
         working-directory: src-tauri
         run: >-
           cargo check --workspace --exclude grimodex
           --features grimodex-semantic/semantic-embedding
 
       - name: cargo clippy
+        if: matrix.shard == 'lib-graph'
         working-directory: src-tauri
         run: >-
           cargo clippy --workspace --exclude grimodex --all-targets
           --features grimodex-semantic/semantic-embedding
           -- -D warnings
 
-      - name: cargo test
+      # The name filter selects nothing, and still succeeds, if the module is
+      # renamed; fail then, so the parallelism is not lost silently (lib-rest
+      # still covers every other test, so nothing is missing meanwhile).
+      - name: cargo test (lib tests, graph modules)
+        if: matrix.shard == 'lib-graph'
+        working-directory: src-tauri
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test --workspace --exclude grimodex --features grimodex-semantic/semantic-embedding --lib -- narrative_extraction::nir1_graph 2>&1 | tee "$log"
+          passed="$(awk '/^test result: /{for(i=2;i<=NF;i++)if($i=="passed;")s+=$(i-1)}END{print s+0}' "$log")"
+          echo "lib-graph: $passed tests passed"
+          if [ "$passed" -eq 0 ]; then
+            echo "lib-graph ran no test: the filter matches no module (renamed?)" >&2
+            exit 1
+          fi
+
+      - name: cargo test (lib tests, all other modules)
+        if: matrix.shard == 'lib-rest'
         working-directory: src-tauri
         run: >-
           cargo test --workspace --exclude grimodex
           --features grimodex-semantic/semantic-embedding
+          --lib -- --skip narrative_extraction::nir1_graph
+
+      - name: cargo test (binary unit tests and integration tests)
+        if: matrix.shard == 'integration'
+        working-directory: src-tauri
+        run: >-
+          cargo test --workspace --exclude grimodex
+          --features grimodex-semantic/semantic-embedding
+          --bins --test '*'
+
+      - name: cargo test (doctests)
+        if: matrix.shard == 'integration'
+        working-directory: src-tauri
+        run: >-
+          cargo test --workspace --exclude grimodex
+          --features grimodex-semantic/semantic-embedding
+          --doc
+
+      # `cargo test` also built the examples (not run: test = false). The
+      # shards above select no example, so build them here: a plain executable
+      # under the test profile with the same features, as `cargo test` did.
+      - name: cargo build (examples)
+        if: matrix.shard == 'integration'
+        working-directory: src-tauri
+        run: >-
+          cargo build --workspace --exclude grimodex
+          --features grimodex-semantic/semantic-embedding
+          --profile test --examples
 
       - name: cargo test (migration supervisor failpoints)
+        if: matrix.shard == 'integration'
         working-directory: src-tauri
         run: >-
           cargo test
@@ -877,6 +2025,7 @@ jobs:
           --test workspace_migration_supervisor
 
       - name: cargo test (narrative runtime authority)
+        if: matrix.shard == 'integration'
         working-directory: src-tauri
         run: >-
           cargo test
@@ -886,25 +2035,210 @@ jobs:
       # 通常buildではlicensingが無効なため、共有runtimeのnetwork/race testsは
       # workspace testだけだとcfgで0件になる。releaseと同じfeatureを明示する。
       - name: cargo test (license runtime with licensing feature)
+        if: matrix.shard == 'integration'
         working-directory: src-tauri
         run: cargo test -p grimodex-license --features licensing
 
+      # Product configuration: the N-API crate always enables
+      # `native-current-human-capture`, so these grimodex-db tests are the ones
+      # that run in the shipped build; the feature-off suite above and in the
+      # other shards does not compile them. The filters, the `--test-threads=1`
+      # and the integration binaries are the same as the `native-current-human-capture`
+      # commands of the impact suite `nir1-entity-relation-review`
+      # (scripts/quality/impact-map.mjs), which stays as it is. They are not a
+      # whole-library run (about 2,940 tests, 17-21 minutes). The last three filters
+      # (scene_disclosure, related_scenes_requalification, scene_body_declaration)
+      # compile only with the feature and ran in no job before; the K2/5 PR-1
+      # rewrote about 1,400 lines of those tests (about 70 s, 14 s and 54 s).
+      # A filter that
+      # matches no test (a renamed module) selects nothing and still succeeds, so
+      # the step fails then; each filter is guarded on its own. The run text is
+      # pinned by scripts/ci-pause.test.mjs.
+      - name: cargo test (native-current-human-capture library tests)
+        if: matrix.shard == 'integration'
+        working-directory: src-tauri
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP:-/tmp}/native-current-human-capture-lib.log"
+          for filter in \
+            narrative_extraction::nir1_history_context::tests \
+            narrative_extraction::nir1_history_requalification::tests \
+            narrative_extraction::nir1_history_budget \
+            narrative_extraction::nir1_history_adoption \
+            nir1_generation::tests::hc1_reads \
+            narrative_extraction::nir1_packing \
+            narrative_extraction::nir1_graph::scene_disclosure \
+            narrative_extraction::nir1_graph::related_scenes_requalification \
+            narrative_extraction::scene_body_declaration; do
+            cargo test -p grimodex-db --features native-current-human-capture --lib "$filter" -- --test-threads=1 2>&1 | tee "$log"
+            passed="$(awk '/^test result: /{for(i=2;i<=NF;i++)if($i=="passed;")s+=$(i-1)}END{print s+0}' "$log")"
+            echo "$filter: $passed tests passed"
+            if [ "$passed" -eq 0 ]; then
+              echo "$filter ran no test: the filter matches no module (renamed?)" >&2
+              exit 1
+            fi
+          done
+
+      # The CW typed-writer tests compile only with the feature, so the
+      # `--test '*'` step above runs an empty binary for `chat_typed_writers`.
+      # `d2a_m_t_typed_writers` and `d2a_restricted_generic_sql_shapes` have no
+      # cfg; they are kept for parity with the impact command.
+      - name: cargo test (native-current-human-capture integration tests)
+        if: matrix.shard == 'integration'
+        working-directory: src-tauri
+        run: >-
+          cargo test
+          -p grimodex-db
+          --features native-current-human-capture
+          --test chat_typed_writers
+          --test d2a_m_t_typed_writers
+          --test d2a_restricted_generic_sql_shapes
+
+  # The required check name of the shared Rust suite (Gate B2 `requiredJobs`).
+  # It succeeds only when every shard of `rust` succeeded. `!cancelled()` keeps
+  # the implicit success() from skipping it when `changes` was skipped (a
+  # standalone canonical profile), so a failed shard fails this job instead of
+  # skipping it; it is skipped only when `rust` itself was (lane false).
+  rust-aggregate:
+    name: Shared Rust crates (check / clippy / test)
+    needs: [rust]
+    if: ${{ !cancelled() && (inputs.canonical_profile == 'shared-rust' || (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks && !inputs.independent_gates)) && needs.rust.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every shared Rust shard
+        env:
+          RUST_RESULT: ${{ needs.rust.result }}
+        run: test "$RUST_RESULT" = success
+
+  nir1-c-query-worker:
+    name: C-query worker (${{ matrix.os }})
+    needs: [changes]
+    if: ${{ !cancelled() && (inputs.canonical_profile == 'c-query-workers' || inputs.canonical_profile == 'c-query-cancellation' || inputs.canonical_profile == 'c-query-startup-refusal' || inputs.canonical_profile == 'c-query-trailing-data' || inputs.canonical_profile == 'c-query-partial-terminal' || inputs.canonical_profile == 'c-query-terminal-refusals' || inputs.canonical_profile == 'c-query-practical' || inputs.canonical_profile == 'c-query-frame-lifecycle' || inputs.canonical_profile == 'c-query-lifecycle' || (!inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks)) && needs.changes.outputs.rust != 'false' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # A pull request runs the real-worker tests on Linux only (2026-11-15).
+        # A master push runs Linux, and macOS and Windows only when it changes a
+        # path in scripts/ci-cross-os-scope.json (the `crossos` step of `changes`
+        # sets cquery_cross_os; only an exact 'false' skips them). The nightly
+        # run runs macOS and Windows only (Linux ran in the push). A manual
+        # dispatch and the release call (a reusable call follows its caller's
+        # event, a tag push) keep the three-OS matrix.
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["macos-latest","windows-latest"]' || ((inputs.canonical_profile == 'c-query-practical' || inputs.canonical_profile == 'c-query-lifecycle' || github.event_name == 'pull_request' || needs.changes.outputs.cquery_cross_os == 'false') && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]')) }}
+    runs-on: ${{ matrix.os }}
+    # The macOS leg spends most of its time in the release build; it took 43 to
+    # 45 minutes and once ran out of time (2026-11-29). Only macOS gets 60.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 60 || 45 }}
+    steps:
+      - name: Validate standalone C-query worker selection
+        if: inputs.canonical_profile
+        shell: bash
+        env:
+          PROFILE: ${{ inputs.canonical_profile }}
+          PRODUCT_JOURNEY_MODE: ${{ inputs.product_journey_mode }}
+          INDEPENDENT_GATES: ${{ inputs.independent_gates }}
+          SOURCE_FOCUSED: ${{ inputs.source_focused }}
+          SOURCE_RESOLVE_SHARP: ${{ inputs.source_resolve_sharp }}
+          SOURCE_AUDIT_COMPAT: ${{ inputs.source_audit_compat }}
+          SOURCE_CANONICAL_CONTRACTS: ${{ inputs.source_canonical_contracts }}
+          CANDIDATE_BASE: ${{ inputs.candidate_base }}
+          CANDIDATE_HEAD: ${{ inputs.candidate_head }}
+          MAX_PARALLEL_TASKS: ${{ inputs.max_parallel_tasks }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          case "$PROFILE" in c-query-workers|c-query-cancellation|c-query-startup-refusal|c-query-trailing-data|c-query-partial-terminal|c-query-terminal-refusals|c-query-practical|c-query-frame-lifecycle|c-query-lifecycle) ;; *) exit 1 ;; esac
+          test "$PRODUCT_JOURNEY_MODE" = all
+          for flag in "$INDEPENDENT_GATES" "$SOURCE_FOCUSED" "$SOURCE_RESOLVE_SHARP" "$SOURCE_AUDIT_COMPAT" "$SOURCE_CANONICAL_CONTRACTS"; do
+            case "$flag" in false|"") ;; *) exit 1 ;; esac
+          done
+          test -z "$CANDIDATE_BASE$CANDIDATE_HEAD$MAX_PARALLEL_TASKS"
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+        with:
+          workspaces: src-tauri
+
+      - name: Build private Q2 fixture and run caller-cancellation worker test
+        if: inputs.canonical_profile == 'c-query-cancellation'
+        shell: bash
+        run: bash scripts/nir1-c-query-worker-ci.sh caller-cancellation
+
+      - name: Build private Q2 fixture and run startup-registration-refusal worker test
+        if: inputs.canonical_profile == 'c-query-startup-refusal'
+        shell: bash
+        run: bash scripts/nir1-c-query-worker-ci.sh startup-registration-refusal
+
+      - name: Build private Q2 fixture and run committed-frame trailing-data worker test
+        if: inputs.canonical_profile == 'c-query-trailing-data' || inputs.canonical_profile == 'c-query-terminal-refusals'
+        shell: bash
+        run: bash scripts/nir1-c-query-worker-ci.sh trailing-data
+
+      - name: Build private Q2 fixture and run partial-terminal-marker worker test
+        if: inputs.canonical_profile == 'c-query-partial-terminal' || inputs.canonical_profile == 'c-query-terminal-refusals'
+        shell: bash
+        run: bash scripts/nir1-c-query-worker-ci.sh partial-terminal-marker
+
+      - name: Run finite Q512 retention and maximum-fixture worker tests
+        if: inputs.canonical_profile == 'c-query-practical'
+        shell: bash
+        run: bash scripts/nir1-c-query-worker-ci.sh practical-retention
+
+      - name: Run grouped Q2 partial-body and Linux missing-EOF worker tests
+        if: inputs.canonical_profile == 'c-query-frame-lifecycle'
+        shell: bash
+        run: bash scripts/nir1-c-query-worker-ci.sh frame-lifecycle
+
+      - name: Run remaining Linux real-worker lifecycle tests
+        if: inputs.canonical_profile == 'c-query-lifecycle'
+        shell: bash
+        run: bash scripts/nir1-c-query-worker-ci.sh lifecycle
+
+      - name: Build private Q2/Q512 fixtures and run focused real-worker tests
+        if: "!inputs.canonical_profile || inputs.canonical_profile == 'c-query-workers'"
+        shell: bash
+        run: bash scripts/nir1-c-query-worker-ci.sh
+
   migration-recovery-gate:
     name: Migration recovery gate (Gate A2)
-    if: github.event_name != 'schedule'
+    needs: [changes]
+    if: ${{ !cancelled() && (inputs.canonical_profile == 'migration-crash' || inputs.canonical_profile == 'migration-safe-mode' || inputs.canonical_profile == 'migration-library' || inputs.canonical_profile == 'migration-remaining' || (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks && !inputs.independent_gates)) && needs.changes.outputs.migration != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-
-      - name: ランナーのディスク容量を確保
+      - name: Validate standalone migration selection
+        if: inputs.canonical_profile
+        env:
+          PROFILE: ${{ inputs.canonical_profile }}
+          PRODUCT_JOURNEY_MODE: ${{ inputs.product_journey_mode }}
+          INDEPENDENT_GATES: ${{ inputs.independent_gates }}
+          SOURCE_FOCUSED: ${{ inputs.source_focused }}
+          SOURCE_RESOLVE_SHARP: ${{ inputs.source_resolve_sharp }}
+          SOURCE_AUDIT_COMPAT: ${{ inputs.source_audit_compat }}
+          SOURCE_CANONICAL_CONTRACTS: ${{ inputs.source_canonical_contracts }}
+          CANDIDATE_BASE: ${{ inputs.candidate_base }}
+          CANDIDATE_HEAD: ${{ inputs.candidate_head }}
+          MAX_PARALLEL_TASKS: ${{ inputs.max_parallel_tasks }}
         run: |
-          sudo rm -rf /usr/local/lib/android /opt/ghc \
-            /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/share/swift
-          df -h /
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          case "$PROFILE" in migration-crash|migration-safe-mode|migration-library|migration-remaining) ;; *) exit 1 ;; esac
+          test "$PRODUCT_JOURNEY_MODE" = all
+          for flag in "$INDEPENDENT_GATES" "$SOURCE_FOCUSED" "$SOURCE_RESOLVE_SHARP" "$SOURCE_AUDIT_COMPAT" "$SOURCE_CANONICAL_CONTRACTS"; do
+            case "$flag" in false|"") ;; *) exit 1 ;; esac
+          done
+          test -z "$CANDIDATE_BASE$CANDIDATE_HEAD$MAX_PARALLEL_TASKS"
+
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
       - name: Native build dependencies
         run: |
@@ -939,10 +2273,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - name: Migration supervisor unit/integration
+        if: "!inputs.canonical_profile || inputs.canonical_profile == 'migration-remaining'"
         working-directory: src-tauri
         run: cargo test -p grimodex-db --test workspace_migration_supervisor
 
       - name: Migration supervisor failpoint suite
+        if: "!inputs.canonical_profile"
         working-directory: src-tauri
         run: >-
           cargo test
@@ -951,10 +2287,35 @@ jobs:
           --test workspace_migration_supervisor
 
       - name: Migration recovery failpoint library tests
+        if: "!inputs.canonical_profile || inputs.canonical_profile == 'migration-library'"
         working-directory: src-tauri
-        run: cargo test -p grimodex-db --features test-failpoints --lib
+        run: |
+          set -euo pipefail
+          # The feature-off library suite already runs in the Shared Rust job. The
+          # failpoint injection points are in backup_restore.rs and
+          # migration_supervisor.rs, and the feature-only library tests are in
+          # backup_restore.rs and recovery.rs, so only these three modules' library
+          # tests are run here. Fail closed: a filter that stops matching, or a
+          # required failpoint-only test that did not run, fails.
+          log="${RUNNER_TEMP:-/tmp}/migration-failpoint-lib.log"
+          cargo test -p grimodex-db --features test-failpoints --lib -- \
+            backup_restore:: recovery:: migration_supervisor:: 2>&1 | tee "$log"
+          for required in \
+            backup_restore::tests::finalize_marker_failpoint_keeps_restored_authority_and_runs_hook_once \
+            backup_restore::tests::normal_restore_epoch_failpoints_never_leave_live_image_epochless \
+            backup_restore::tests::restore_failure_leaves_declarations_untouched \
+            recovery::tests::atomic_replace_failure_republish_path_uses_pre_restore_digest \
+            recovery::tests::forensic_post_replace_failure_requires_recovery_not_main_only_success \
+            recovery::tests::safe_mode_restore_after_live_seal_failpoint_keeps_wal_commits_and_marker \
+            recovery::tests::safe_mode_restore_after_replace_failpoint_rolls_back_live \
+            recovery::tests::safe_mode_restore_after_rollback_snapshot_failpoint_leaves_live; do
+            grep -Fxq "test $required ... ok" "$log"
+          done
+          passed="$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed; 0 failed;.*/\1/p' "$log" | head -n 1)"
+          test "${passed:-0}" -ge 58
 
       - name: Safe Mode structured outcome + restore-by-id
+        if: "!inputs.canonical_profile || inputs.canonical_profile == 'migration-safe-mode'"
         working-directory: src-tauri
         run: >-
           cargo test
@@ -963,10 +2324,12 @@ jobs:
           --test workspace_safe_mode_outcome
 
       - name: Real release-schema fixture + WAL preservation
+        if: "!inputs.canonical_profile || inputs.canonical_profile == 'migration-remaining'"
         working-directory: src-tauri
         run: cargo test -p grimodex-db --test release_schema_migration
 
       - name: Subprocess crash recovery
+        if: "!inputs.canonical_profile || inputs.canonical_profile == 'migration-crash'"
         working-directory: src-tauri
         run: >-
           cargo test
@@ -976,9 +2339,11 @@ jobs:
           --test restore_subprocess_crash
 
       - name: Safe Mode IPC contract
+        if: "!inputs.canonical_profile || inputs.canonical_profile == 'migration-remaining'"
         run: pnpm test:electron --run electron/shared/ipcContract.test.ts
 
       - name: Recovery Shell frontend tests
+        if: "!inputs.canonical_profile || inputs.canonical_profile == 'migration-remaining'"
         run: >-
           pnpm test --run
           src/features/workspace/store.test.ts

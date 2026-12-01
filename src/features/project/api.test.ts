@@ -2,6 +2,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { drizzle } from "drizzle-orm/sqlite-proxy";
 import { eq, getTableName } from "drizzle-orm";
 import { projects } from "@/db/schema";
+import {
+  getChatInputDraftPurges,
+  hashChatInputDraftWorkspace,
+} from "@/features/chat/chatInputDraftPurge";
 import * as schema from "@/db/schema";
 
 const invokeMock = vi.fn().mockResolvedValue({
@@ -298,6 +302,32 @@ describe("createProject", () => {
       }),
     });
   });
+
+  it("sends sceneScopeDefault only when the creation screen asks (SDEF/1 R12, A7)", async () => {
+    invokeMock.mockClear();
+    await createProject({ id: "project-plain", title: "Novel" });
+    const plain = invokeMock.mock.calls.at(-1)?.[1] as {
+      payload: Record<string, unknown>;
+    };
+    // No key at all (not even `undefined`): imports and the evaluation
+    // harness create a project without a Scene Scope default.
+    expect(Object.hasOwn(plain.payload, "sceneScopeDefault")).toBe(false);
+
+    await createProject(
+      { id: "project-main", title: "Novel" },
+      { sceneScopeDefault: "main-line" },
+    );
+    const mainLine = invokeMock.mock.calls.at(-1)?.[1] as {
+      payload: Record<string, unknown>;
+    };
+    expect(mainLine.payload.sceneScopeDefault).toBe("main-line");
+
+    await createProject({ id: "project-empty", title: "Novel" }, {});
+    const empty = invokeMock.mock.calls.at(-1)?.[1] as {
+      payload: Record<string, unknown>;
+    };
+    expect(Object.hasOwn(empty.payload, "sceneScopeDefault")).toBe(false);
+  });
 });
 
 describe("deleteProject", () => {
@@ -339,6 +369,13 @@ describe("deleteProject", () => {
       "default-project",
       imeWorkspaceIdentity,
     );
+    // チャット入力の書きかけも Project と一緒に消す（恒久の削除記録）。
+    expect(getChatInputDraftPurges()).toContainEqual([
+      hashChatInputDraftWorkspace(imeWorkspaceIdentity.path),
+      "default-project",
+      null,
+      true,
+    ]);
     expect(
       cancelScheduledImeExportsMock.mock.invocationCallOrder[1],
     ).toBeLessThan(

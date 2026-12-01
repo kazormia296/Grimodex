@@ -6,12 +6,26 @@ const treeState = {
   nodes: [{ id: "s1", title: "シーン1" }] as { id: string; title: string }[],
   activeSceneId: "s1" as string,
 };
+const hiddenCodex = vi.hoisted(() => ({
+  listCodexIdsHiddenFromAi: vi.fn(
+    async (_input: {
+      entryIds: readonly string[];
+      projectId?: string | null;
+      sceneId?: string | null;
+    }) => new Set<string>(),
+  ),
+}));
 vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: { getState: () => treeState },
 }));
 vi.mock("@/features/codex/phaseResolver", () => ({
-  computeGlobalSceneOrder: () => new Map([["s1", 0]]),
+  computeGlobalSceneOrder: () =>
+    new Map([
+      ["s1", 0],
+      ["s2", 1],
+    ]),
 }));
+vi.mock("@/features/codex/context/codexHiddenFromAi", () => hiddenCodex);
 
 const events: unknown[] = [];
 const participants: unknown[] = [];
@@ -34,6 +48,10 @@ vi.mock("@/features/codex/api", () => ({
 import * as chronicleApi from "@/features/chronicle/api";
 import { listCodexMatchTargets } from "@/features/codex/api";
 import {
+  createLegacyChronicleReadContext,
+  LEGACY_CHRONICLE_READ_CONTEXT,
+} from "./chronicleReadContext";
+import {
   listEventsTool,
   getEventDetailTool,
   getCharacterTimelineTool,
@@ -54,10 +72,12 @@ function ev(p: Record<string, unknown>): Record<string, unknown> {
     endTime: p.endTime ?? null,
     startMinute: p.startMinute ?? null,
     endMinute: p.endMinute ?? null,
-    startGranularity: p.startGranularity ?? "none",
+    startGranularity:
+      p.startGranularity ?? (p.startTime != null ? "day" : "none"),
     endGranularity: p.endGranularity ?? "none",
     precision: "exact",
     kind: p.kind ?? "generic",
+    revealSceneId: p.revealSceneId ?? null,
     createdAt: "",
     updatedAt: "",
   };
@@ -100,9 +120,131 @@ beforeEach(() => {
   vi.mocked(chronicleApi.listEvents).mockClear();
   vi.mocked(chronicleApi.listSceneEventsForProject).mockClear();
   vi.mocked(listCodexMatchTargets).mockClear();
+  hiddenCodex.listCodexIdsHiddenFromAi.mockReset();
+  hiddenCodex.listCodexIdsHiddenFromAi.mockResolvedValue(new Set());
+});
+
+describe("the chronicle hidden-id port", () => {
+  it("reads the live scene for every call and returns the resolver's set unchanged", async () => {
+    const hidden = new Set(["c-hidden"]);
+    hiddenCodex.listCodexIdsHiddenFromAi.mockResolvedValue(hidden);
+
+    const first =
+      await LEGACY_CHRONICLE_READ_CONTEXT.chronicle.listHiddenCodexIds("p1", [
+        "c-hidden",
+        "c-visible",
+      ]);
+    treeState.activeSceneId = "s2";
+    const second =
+      await LEGACY_CHRONICLE_READ_CONTEXT.chronicle.listHiddenCodexIds("p1", [
+        "c-hidden",
+      ]);
+
+    expect(first).toBe(hidden);
+    expect(second).toBe(hidden);
+    expect(hiddenCodex.listCodexIdsHiddenFromAi).toHaveBeenCalledTimes(2);
+    expect(hiddenCodex.listCodexIdsHiddenFromAi).toHaveBeenNthCalledWith(1, {
+      entryIds: ["c-hidden", "c-visible"],
+      projectId: "p1",
+      sceneId: "s1",
+    });
+    expect(hiddenCodex.listCodexIdsHiddenFromAi).toHaveBeenNthCalledWith(2, {
+      entryIds: ["c-hidden"],
+      projectId: "p1",
+      sceneId: "s2",
+    });
+  });
+
+  it("propagates resolver failures", async () => {
+    const error = new Error("resolver failed");
+    hiddenCodex.listCodexIdsHiddenFromAi.mockRejectedValueOnce(error);
+
+    await expect(
+      LEGACY_CHRONICLE_READ_CONTEXT.chronicle.listHiddenCodexIds("p1", ["id"]),
+    ).rejects.toBe(error);
+  });
+
+  it("keeps the turn scene for reveal and hidden reads after the live scene changes", async () => {
+    const context = createLegacyChronicleReadContext("s1");
+    treeState.nodes = [
+      { id: "s1", title: "シーン1" },
+      { id: "s2", title: "シーン2" },
+    ];
+    treeState.activeSceneId = "s2";
+    hiddenCodex.listCodexIdsHiddenFromAi.mockResolvedValue(new Set(["c1"]));
+
+    expect(context.getTreeState().activeSceneId).toBe("s1");
+    const hidden = await context.chronicle.listHiddenCodexIds("p1", ["c1"]);
+
+    expect(hidden).toEqual(new Set(["c1"]));
+    expect(hiddenCodex.listCodexIdsHiddenFromAi).toHaveBeenCalledWith({
+      entryIds: ["c1"],
+      projectId: "p1",
+      sceneId: "s1",
+    });
+  });
 });
 
 describe("listEventsTool", () => {
+  it("keeps reveal and hidden decisions at the turn scene after the live scene changes", async () => {
+    treeState.nodes = [
+      { id: "s1", title: "シーン1" },
+      { id: "s2", title: "シーン2" },
+    ];
+    events.push(ev({ id: "e1", primaryCodexId: "c1", revealSceneId: "s2" }));
+    hiddenCodex.listCodexIdsHiddenFromAi.mockResolvedValue(new Set(["c1"]));
+    const turnContext = { currentSceneId: treeState.activeSceneId };
+    treeState.activeSceneId = "s2";
+
+    const result = await listEventsTool({}, undefined, undefined, turnContext);
+    const item = (result.content as { events: Array<Record<string, unknown>> })
+      .events[0]!;
+
+    expect(item.revealScene).toEqual({
+      id: "s2",
+      title: "シーン2",
+      revealedToReader: false,
+    });
+    expect(item.primaryCharacter).toBeNull();
+    expect(hiddenCodex.listCodexIdsHiddenFromAi).toHaveBeenCalledWith({
+      entryIds: ["c1"],
+      projectId: "p1",
+      sceneId: "s1",
+    });
+  });
+
+  it("adds a revealScene mark to list, detail, and character timeline results", async () => {
+    events.push(
+      ev({
+        id: "e1",
+        title: "戴冠",
+        primaryCodexId: "c1",
+        revealSceneId: "s1",
+      }),
+    );
+    codexEntries.push({ id: "c1", name: "アリス" });
+    const expected = {
+      id: "s1",
+      title: "シーン1",
+      revealedToReader: true,
+    };
+
+    const listed = await listEventsTool({});
+    const detail = await getEventDetailTool({ eventId: "e1" });
+    const timeline = await getCharacterTimelineTool({ codexId: "c1" });
+    expect(
+      (listed.content as { events: Array<{ revealScene?: unknown }> }).events[0]
+        ?.revealScene,
+    ).toEqual(expected);
+    expect((detail.content as { revealScene?: unknown }).revealScene).toEqual(
+      expected,
+    );
+    expect(
+      (timeline.content as { events: Array<{ revealScene?: unknown }> })
+        .events[0]?.revealScene,
+    ).toEqual(expected);
+  });
+
   it("primaryCharacter 名を解決して返す＋kind フィルタ", async () => {
     events.push(
       ev({ id: "e1", title: "戴冠", kind: "generic", primaryCodexId: "c1" }),
@@ -282,7 +424,15 @@ describe("ターン内共有キャッシュ", () => {
 
 describe("getChronicleStateTool", () => {
   it("sceneId 省略時は activeSceneId を使い構造化スナップショットを返す", async () => {
-    events.push(ev({ id: "e1", title: "戴冠", ordinal: "a1" }));
+    events.push(
+      ev({
+        id: "e1",
+        title: "戴冠",
+        ordinal: "a1",
+        startTime: 1,
+        startGranularity: "day",
+      }),
+    );
     sceneEvents.push({ sceneId: "s1", eventId: "e1" });
     codexEntries.push({ id: "c1", name: "アリス" });
 

@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 
 import {
   buildHeavyEvaluationReport,
+  buildNir1FinalRequestFixtureReport,
+  buildNir1GraphCaseReport,
   evaluateFixtureContracts,
   loadQualityModel,
   validateQualityModel,
@@ -15,12 +17,12 @@ const repoRoot = path.resolve(
   "../..",
 );
 
-test("the checked-in light corpus contains 20-32 isolated, traceable cases", async () => {
+test("the checked-in light corpus contains 20-35 isolated, traceable cases", async () => {
   const model = await loadQualityModel({ repoRoot });
   const validation = await validateQualityModel(model, { repoRoot });
 
   assert.deepEqual(validation.errors, []);
-  assert.ok(model.cases.length >= 20 && model.cases.length <= 32);
+  assert.ok(model.cases.length >= 20 && model.cases.length <= 35);
   assert.equal(
     validation.coveredRequirementIds.length,
     model.requirements.length,
@@ -177,4 +179,47 @@ test("heavy evaluations are explicit deferred evidence, never implicit passes", 
   assert.ok(heavy.every((entry) => entry.status === "deferred"));
   assert.ok(heavy.every((entry) => entry.command.length > 0));
   assert.ok(heavy.every((entry) => entry.reason.length > 0));
+});
+
+test("NIR-1 Graph cases G-01..G-08 are part of the fixture gate without runtime claims", async () => {
+  const report = await buildNir1GraphCaseReport({ repoRoot });
+
+  assert.equal(report.status, "passed");
+  assert.deepEqual(report.errors, []);
+  assert.deepEqual(
+    report.cases.map((entry) => entry.caseId),
+    ["G-01", "G-02", "G-03", "G-04", "G-05", "G-06", "G-07", "G-08"],
+  );
+  assert.match(report.scope, /no Raw, IR or Graph runtime result/);
+  assert.ok(
+    ["pending-independent-expectation-review", "frozen"].includes(
+      report.freeze.status,
+    ),
+  );
+});
+
+test("NIR-1 final-request fixture is part of the fixture gate and reports not-placed until it is placed", async () => {
+  const report = await buildNir1FinalRequestFixtureReport({ repoRoot });
+
+  assert.equal(report.status, "passed");
+  assert.deepEqual(report.errors, []);
+  assert.ok(["not-placed", "pending-review", "frozen"].includes(report.state));
+  assert.match(
+    report.scope,
+    /no Native packer, renderer, D-final or model result/,
+  );
+  // Version 1 is the superseded HOLD record; the state is the evidence version's.
+  const v1 = report.versions.find((entry) => entry.fixtureVersion === 1);
+  assert.equal(v1.supersededBy, 2);
+  assert.equal(v1.state, "pending-review");
+  assert.equal(report.fixtureVersion, 2);
+  if (report.state === "not-placed") {
+    assert.deepEqual(report.cases, []);
+    assert.equal(report.freeze.status, "not-placed");
+  } else {
+    assert.deepEqual(
+      report.cases.map((entry) => entry.caseId),
+      ["P-01", "P-02", "P-04", "P-05", "P-06", "P-07", "P-08", "P-10", "P-11"],
+    );
+  }
 });

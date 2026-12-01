@@ -80,6 +80,7 @@ fn live_table_exists(ws: &Path, table: &str) -> bool {
 
 #[test]
 fn same_schema_opens_without_migration_snapshot() {
+    assert_eq!(SCHEMA_VERSION, 51);
     let ws = temp_workspace("same");
     let db_path = ws.join("grimodex.db");
     // Create a fully migrated live DB first.
@@ -121,10 +122,8 @@ fn same_schema_opens_without_migration_snapshot() {
 #[test]
 fn schema_20_shadow_migrates_through_21_to_22_and_preserves_existing_rows() {
     assert_eq!(
-        SCHEMA_VERSION, 41,
-        "Gate C1 owns the SCHEMA 21 -> 22 step exercised below; SCHEMA 23-41 \
-         (Gate C2/D1/C2A/NIR-1/current Human capture retirement) migrate further on top \
-         but do not touch this step's own fixtures or assertions"
+        SCHEMA_VERSION, 51,
+        "Gate C1 owns the SCHEMA 21 -> 22 step exercised below; later schemas through 51 migrate on top"
     );
     let ws = temp_workspace("schema-20-through-22");
     let db_path = ws.join("grimodex.db");
@@ -199,10 +198,8 @@ fn schema_20_shadow_migrates_through_21_to_22_and_preserves_existing_rows() {
 #[test]
 fn schema_21_shadow_migrates_to_22_and_backfills_transaction_origins() {
     assert_eq!(
-        SCHEMA_VERSION, 41,
-        "Gate C1 owns the SCHEMA 21 -> 22 step exercised below; SCHEMA 23-41 \
-         (Gate C2/D1/C2A/NIR-1/current Human capture retirement) migrate further on top \
-         but do not touch this step's own fixtures or assertions"
+        SCHEMA_VERSION, 51,
+        "Gate C1 owns the SCHEMA 21 -> 22 step exercised below; later schemas through 51 migrate on top"
     );
     let ws = temp_workspace("schema-21-to-22");
     let db_path = ws.join("grimodex.db");
@@ -510,6 +507,143 @@ fn current_marker_missing_change_feed_index_is_shadow_repaired() {
     .expect("verify repaired workspace");
 }
 
+/// 旧形（guard 付き）の `_en` FTS の AFTER DELETE trigger を持つ現行版の DB は、同版でも
+/// 不変条件が偽になり shadow migration で修復される。修復の後は孤児が消え、保存が通り、
+/// 次の open は fast path（snapshot も live の書き換えも無し）に戻る。
+#[test]
+fn current_marker_with_guarded_en_fts_delete_triggers_is_shadow_repaired_then_fast_path() {
+    let orphan_rows = |conn: &rusqlite::Connection,
+                       base: &str,
+                       fts: &str|
+     -> rusqlite::Result<i64> {
+        conn.query_row(
+            &format!("SELECT count(*) FROM {fts} WHERE rowid NOT IN (SELECT rowid FROM {base})"),
+            [],
+            |row| row.get(0),
+        )
+    };
+    let ws = temp_workspace("guarded-en-fts");
+    let db_path = ws.join("grimodex.db");
+    {
+        let db = Database::new(&db_path).expect("new");
+        db.migrate().expect("migrate current");
+        db.with_conn(|conn| {
+            // 生きた英語 project `pk` の行を先に、消す英語 project `pe` の行を後（末尾）に入れる。
+            conn.execute_batch(
+                "INSERT INTO projects (id, title, language) VALUES ('pk','Keep','en'), ('pe','Gone','en');
+                 INSERT INTO chat_sessions (id, project_id, title, model)
+                   VALUES ('sk1','pk','K1','m'), ('se1','pe','E1','m');
+                 INSERT INTO chat_messages (id, session_id, role, content) VALUES
+                   ('keep1','sk1','assistant','keepchat survives'),
+                   ('gone1','se1','assistant','orphanchat leaves');
+                 INSERT INTO codex_entries (id, project_id, name, content) VALUES
+                   ('kc','pk','Keepcodex','keepcodexbody'), ('gc','pe','Gonecodex','orphancodexbody');
+                 INSERT INTO snippets (id, project_id, title, content) VALUES
+                   ('ks','pk','Keepsnip','keepsnipbody'), ('gs','pe','Gonesnip','orphansnipbody');
+                 -- 旧 build の状態：guard 付きの 3 本で、`en_ad_unguarded` の旗は無い。
+                 DROP TRIGGER chat_messages_fts_en_ad;
+                 CREATE TRIGGER chat_messages_fts_en_ad AFTER DELETE ON chat_messages WHEN (SELECT language FROM projects WHERE id = (SELECT project_id FROM chat_sessions WHERE id = old.session_id)) LIKE 'en%' BEGIN DELETE FROM chat_messages_fts_en WHERE rowid = old.rowid; END;
+                 DROP TRIGGER codex_fts_en_ad;
+                 CREATE TRIGGER codex_fts_en_ad AFTER DELETE ON codex_entries WHEN (SELECT language FROM projects WHERE id = old.project_id) LIKE 'en%' BEGIN DELETE FROM codex_fts_en WHERE rowid = old.rowid; END;
+                 DROP TRIGGER snippets_fts_en_ad;
+                 CREATE TRIGGER snippets_fts_en_ad AFTER DELETE ON snippets WHEN (SELECT language FROM projects WHERE id = old.project_id) LIKE 'en%' BEGIN DELETE FROM snippets_fts_en WHERE rowid = old.rowid; END;
+                 DELETE FROM fts_meta WHERE key = 'en_ad_unguarded';
+                 DELETE FROM projects WHERE id = 'pe';",
+            )?;
+            assert!(
+                !grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants(conn)?,
+                "guard 付きの delete trigger は現行の checkpoint を偽にする"
+            );
+            for (base, fts) in [
+                ("chat_messages", "chat_messages_fts_en"),
+                ("codex_entries", "codex_fts_en"),
+                ("snippets", "snippets_fts_en"),
+            ] {
+                assert_eq!(orphan_rows(conn, base, fts)?, 1, "事前条件：{fts} に孤児が 1 行");
+            }
+            Ok(())
+        })
+        .expect("shape guarded-trigger fixture");
+    }
+
+    let outcome = migration_supervisor::open_or_migrate_workspace_db(&ws).expect("repair");
+    match outcome {
+        WorkspaceOpenDbOutcome::Migrated {
+            from_schema,
+            to_schema,
+            opened,
+            ..
+        } => {
+            assert_eq!(from_schema, SCHEMA_VERSION);
+            assert_eq!(to_schema, SCHEMA_VERSION);
+            drop(opened);
+        }
+        other => panic!("expected shadow repair, got {other:?}"),
+    }
+    let snapshot_count = |ws: &Path| {
+        fs::read_dir(ws.join("backups/migrations"))
+            .map(|entries| entries.filter_map(|e| e.ok()).count())
+            .unwrap_or(0)
+    };
+    let snapshots_after_repair = snapshot_count(&ws);
+    assert!(snapshots_after_repair >= 1, "修復の前の snapshot が残る");
+
+    {
+        let db = Database::new(&db_path).expect("reopen repaired");
+        db.with_conn(|conn| {
+            assert!(
+                grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants(conn)?
+            );
+            for (base, fts) in [
+                ("chat_messages", "chat_messages_fts_en"),
+                ("codex_entries", "codex_fts_en"),
+                ("snippets", "snippets_fts_en"),
+            ] {
+                assert_eq!(orphan_rows(conn, base, fts)?, 0, "{fts} の孤児が消える");
+            }
+            let kept: i64 = conn.query_row(
+                "SELECT count(*) FROM chat_messages_fts_en
+                  WHERE chat_messages_fts_en MATCH '\"keepchat\"'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(kept, 1, "生きた英語の行の索引は残る");
+            // 残っていた孤児の rowid を再利用する保存が通る。
+            conn.execute_batch(
+                "INSERT INTO chat_messages (id, session_id, role, content)
+                   VALUES ('new1','sk1','assistant','newchat fresh');
+                 INSERT INTO codex_entries (id, project_id, name, content)
+                   VALUES ('nc','pk','Newcodex','newcodexbody');
+                 INSERT INTO snippets (id, project_id, title, content)
+                   VALUES ('ns','pk','Newsnip','newsnipbody');",
+            )?;
+            Ok(())
+        })
+        .expect("verify repaired workspace and the next saves");
+    }
+
+    // 修復の後の open は fast path：Ready で、live の file も snapshot も変わらない。
+    let before = sha256_file(&db_path);
+    match migration_supervisor::open_or_migrate_workspace_db(&ws).expect("reopen") {
+        WorkspaceOpenDbOutcome::Ready {
+            from_schema,
+            to_schema,
+            opened,
+        } => {
+            assert_eq!(from_schema, SCHEMA_VERSION);
+            assert_eq!(to_schema, SCHEMA_VERSION);
+            drop(opened);
+        }
+        other => panic!("a repaired workspace must open on the fast path, got {other:?}"),
+    }
+    assert_eq!(
+        sha256_file(&db_path),
+        before,
+        "fast path は live を書き換えない"
+    );
+    assert_eq!(snapshot_count(&ws), snapshots_after_repair);
+}
+
 #[test]
 fn current_marker_missing_change_feed_nullable_column_is_shadow_repaired() {
     let ws = temp_workspace("missing-feed-column");
@@ -571,6 +705,281 @@ fn current_marker_missing_change_feed_nullable_column_is_shadow_repaired() {
         Ok(())
     })
     .expect("verify repaired workspace");
+}
+
+#[test]
+fn schema_41_workspace_without_decision_indexes_shadow_migrates_to_42() {
+    let ws = temp_workspace("v41-decision-indexes");
+    let db_path = ws.join("grimodex.db");
+    {
+        let db = Database::new(&db_path).expect("new");
+        db.migrate().expect("migrate current");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO narrative_proposal_decisions
+                    (id, proposal_id, revision_id, decision, created_at, created_by)
+                 VALUES ('v41-decision', 'v41-proposal', 'v41-revision', 'approved',
+                         '2026-10-01T00:00:00.000Z', 'supervisor-test')",
+                [],
+            )?;
+            conn.execute_batch(
+                "DROP INDEX idx_narrative_decisions_revision_proposal;
+                 DROP INDEX idx_narrative_decisions_proposal_created_id;
+                 PRAGMA user_version = 41;",
+            )?;
+            assert!(
+                !grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants(conn)?,
+                "a v41 workspace lacks the v42 Decision indexes"
+            );
+            Ok(())
+        })
+        .expect("shape a v41 workspace");
+    }
+
+    let outcome = migration_supervisor::open_or_migrate_workspace_db(&ws).expect("migrate");
+    match outcome {
+        WorkspaceOpenDbOutcome::Migrated {
+            from_schema,
+            to_schema,
+            opened,
+            receipt_path,
+        } => {
+            assert_eq!(from_schema, 41);
+            assert_eq!(to_schema, SCHEMA_VERSION);
+            assert!(receipt_path.exists(), "receipt should be written");
+            drop(opened);
+        }
+        other => panic!("expected a staged v41 -> v42 migration, got {other:?}"),
+    }
+    assert_eq!(live_user_version(&ws), SCHEMA_VERSION);
+
+    let db = Database::new(&db_path).expect("reopen migrated");
+    db.with_conn(|conn| {
+        assert!(grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants(conn)?);
+        for (name, expected) in [
+            (
+                "idx_narrative_decisions_revision_proposal",
+                ["revision_id", "proposal_id"].as_slice(),
+            ),
+            (
+                "idx_narrative_decisions_proposal_created_id",
+                ["proposal_id", "created_at", "id"].as_slice(),
+            ),
+        ] {
+            let columns = conn
+                .prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?
+                .query_map([name], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(columns, expected, "{name}");
+        }
+        let decision: String = conn.query_row(
+            "SELECT decision FROM narrative_proposal_decisions WHERE id = 'v41-decision'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(decision, "approved");
+        Ok(())
+    })
+    .expect("verify migrated v42 workspace");
+}
+
+#[test]
+fn schema_42_workspace_without_scene_body_declaration_columns_shadow_migrates_to_43() {
+    let ws = temp_workspace("v42-scene-body-declaration");
+    let db_path = ws.join("grimodex.db");
+    let v1_before = {
+        let db = Database::new(&db_path).expect("new");
+        db.migrate().expect("migrate current");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, title) VALUES ('v42-project', 'v42')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+                 VALUES ('v42-scene', 'v42-project', 'scene', 'Scene', 'a0')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO narrative_scene_scope_bindings (
+                    project_id, scene_id, scene_incarnation_id, compatibility_marker,
+                    query_identity_json, material_constraint_json, knowledge_holder_json,
+                    audience_json, version, source_token, updated_at
+                 ) VALUES ('v42-project', 'v42-scene', 'v42-incarnation', 'explicit',
+                    '{}', '{}', '{}', '{}', 3, ?1, '2026-10-01T00:00:00.000Z')",
+                [format!("sha256:{}", "b".repeat(64))],
+            )?;
+            let v1: (String, i64, String, String) = conn.query_row(
+                "SELECT scene_incarnation_id, version, source_token, updated_at
+                   FROM narrative_scene_scope_bindings WHERE scene_id = 'v42-scene'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+            conn.execute_batch(
+                "ALTER TABLE narrative_scene_scope_bindings DROP COLUMN body_declaration_json;
+                 ALTER TABLE narrative_scene_scope_bindings DROP COLUMN body_declaration_token;
+                 PRAGMA user_version = 42;",
+            )?;
+            assert!(
+                !grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants(conn)?,
+                "a v42 workspace lacks the v43 declaration columns"
+            );
+            Ok(v1)
+        })
+        .expect("shape a v42 workspace")
+    };
+
+    let outcome = migration_supervisor::open_or_migrate_workspace_db(&ws).expect("migrate");
+    match outcome {
+        WorkspaceOpenDbOutcome::Migrated {
+            from_schema,
+            to_schema,
+            opened,
+            receipt_path,
+        } => {
+            assert_eq!(from_schema, 42);
+            assert_eq!(to_schema, SCHEMA_VERSION);
+            assert!(receipt_path.exists(), "receipt should be written");
+            drop(opened);
+        }
+        other => panic!("expected a staged v42 -> v43 migration, got {other:?}"),
+    }
+    assert_eq!(live_user_version(&ws), SCHEMA_VERSION);
+
+    let db = Database::new(&db_path).expect("reopen migrated");
+    db.with_conn(|conn| {
+        assert!(grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants(conn)?);
+        let row: (String, i64, String, String, Option<String>, Option<String>) = conn.query_row(
+            "SELECT scene_incarnation_id, version, source_token, updated_at,
+                    body_declaration_json, body_declaration_token
+               FROM narrative_scene_scope_bindings WHERE scene_id = 'v42-scene'",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )?;
+        assert_eq!(
+            (row.0, row.1, row.2, row.3),
+            v1_before,
+            "v1 columns are preserved"
+        );
+        assert_eq!((row.4, row.5), (None, None), "no declaration is promoted");
+        Ok(())
+    })
+    .expect("verify migrated v43 workspace");
+}
+
+/// SDEF/1 A6 (R15): a schema 43 workspace gains the project Scene Scope default
+/// table, no project gets a row, and no binding or registry changes.
+#[test]
+fn schema_43_workspace_without_scope_default_table_shadow_migrates_to_44() {
+    let ws = temp_workspace("v43-scope-default");
+    let db_path = ws.join("grimodex.db");
+    let read_rows = |conn: &rusqlite::Connection| -> anyhow::Result<(Vec<String>, Vec<String>)> {
+        let bindings = conn
+            .prepare(
+                "SELECT project_id || '|' || scene_id || '|' || scene_incarnation_id || '|' ||
+                        compatibility_marker || '|' || query_identity_json || '|' ||
+                        material_constraint_json || '|' || version || '|' || source_token ||
+                        '|' || updated_at
+                   FROM narrative_scene_scope_bindings ORDER BY project_id, scene_id",
+            )?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let registries = conn
+            .prepare(
+                "SELECT project_id || '|' || timeline_refs_json || '|' || worldline_refs_json ||
+                        '|' || narrative_layer_refs_json || '|' || version || '|' || source_token
+                   FROM narrative_scope_registries ORDER BY project_id",
+            )?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((bindings, registries))
+    };
+    let before = {
+        let db = Database::new(&db_path).expect("new");
+        db.migrate().expect("migrate current");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, title) VALUES ('v43-project', 'v43')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+                 VALUES ('v43-scene', 'v43-project', 'scene', 'Scene', 'a0')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO narrative_scope_registries (
+                    project_id, registry_version, timeline_refs_json, worldline_refs_json,
+                    narrative_layer_refs_json, version, source_token, updated_at
+                 ) VALUES ('v43-project', 'narrative-scene-scope-registry/1', '[]', '[]', '[]',
+                    1, ?1, '2026-10-01T00:00:00.000Z')",
+                [format!("sha256:{}", "c".repeat(64))],
+            )?;
+            conn.execute(
+                "INSERT INTO narrative_scene_scope_bindings (
+                    project_id, scene_id, scene_incarnation_id, compatibility_marker,
+                    query_identity_json, material_constraint_json, knowledge_holder_json,
+                    audience_json, version, source_token, updated_at
+                 ) VALUES ('v43-project', 'v43-scene', 'v43-incarnation', 'unknown',
+                    '{}', '{}', '{}', '{}', 2, ?1, '2026-10-01T00:00:00.000Z')",
+                [format!("sha256:{}", "d".repeat(64))],
+            )?;
+            let rows = read_rows(conn)?;
+            conn.execute_batch(
+                "DROP TABLE narrative_scope_project_defaults;
+                 PRAGMA user_version = 43;",
+            )?;
+            assert!(
+                !grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants(conn)?,
+                "a v43 workspace lacks the v44 default table"
+            );
+            Ok(rows)
+        })
+        .expect("shape a v43 workspace")
+    };
+
+    let outcome = migration_supervisor::open_or_migrate_workspace_db(&ws).expect("migrate");
+    match outcome {
+        WorkspaceOpenDbOutcome::Migrated {
+            from_schema,
+            to_schema,
+            opened,
+            ..
+        } => {
+            assert_eq!(from_schema, 43);
+            assert_eq!(to_schema, SCHEMA_VERSION);
+            drop(opened);
+        }
+        other => panic!("expected a staged v43 -> v44 migration, got {other:?}"),
+    }
+    assert_eq!(live_user_version(&ws), SCHEMA_VERSION);
+
+    let db = Database::new(&db_path).expect("reopen migrated");
+    db.with_conn(|conn| {
+        assert!(grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants(conn)?);
+        let defaults: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM narrative_scope_project_defaults",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(defaults, 0, "no existing project gets a default");
+        assert_eq!(
+            read_rows(conn)?,
+            before,
+            "bindings and registries are unchanged"
+        );
+        Ok(())
+    })
+    .expect("verify migrated v44 workspace");
 }
 
 #[test]
@@ -692,6 +1101,23 @@ mod failpoint_tests {
             snapshot_still_present(&ws),
             "migration snapshot must survive post-replace rollback"
         );
+    }
+
+    #[test]
+    fn failpoint_after_replace_rollback_keeps_snapshot_lineage() {
+        let ws = temp_workspace("fp-replace-lineage");
+        let before = seed_current_db_needing_shadow_repair(&ws.join("grimodex.db"));
+
+        match migration_supervisor::open_or_migrate_workspace_db_with_failpoint(
+            &ws,
+            Some(Failpoint::AfterReplace),
+        )
+        .expect("recovery outcome")
+        {
+            WorkspaceOpenDbOutcome::RecoveryRequired { .. } => {}
+            other => panic!("expected RecoveryRequired, got {other:?}"),
+        }
+        assert_eq!(live_lineage(&ws), before);
     }
 
     fn snapshot_still_present(ws: &Path) -> bool {
@@ -929,6 +1355,107 @@ fn rollback_cas_refuses_when_live_image_changed() {
         })
         .expect("count");
     assert_eq!(count, 1);
+}
+
+fn live_lineage(ws: &Path) -> String {
+    let conn = rusqlite::Connection::open_with_flags(
+        ws.join("grimodex.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open live read-only");
+    conn.query_row(
+        "SELECT id FROM grimodex_db_lineage WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )
+    .expect("read lineage")
+}
+
+/// A fully migrated live DB at the current version with one clock trigger
+/// removed: the invariant check fails, so the open takes the shadow path.
+fn seed_current_db_needing_shadow_repair(db_path: &Path) -> String {
+    {
+        let db = Database::new(db_path).expect("new");
+        db.migrate().expect("migrate");
+        db.with_conn(|conn| {
+            let name: String = conn.query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'grimodex_clock_*' LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?;
+            conn.execute_batch(&format!("DROP TRIGGER \"{name}\""))?;
+            Ok(())
+        })
+        .expect("drop one clock trigger");
+    }
+    live_lineage(db_path.parent().expect("workspace"))
+}
+
+/// DR-DBC-3: the shadow copy that replaces the live file is a different
+/// database, so its lineage differs from the live one even when migrate does
+/// not mint a new lineage (the copied one is valid).
+#[test]
+fn shadow_migration_rotates_lineage() {
+    let ws = temp_workspace("shadow-lineage");
+    let before = seed_current_db_needing_shadow_repair(&ws.join("grimodex.db"));
+
+    match migration_supervisor::open_or_migrate_workspace_db(&ws).expect("migrate") {
+        WorkspaceOpenDbOutcome::Migrated { opened, .. } => drop(opened),
+        other => panic!("expected Migrated via shadow path, got {other:?}"),
+    }
+    let after = live_lineage(&ws);
+    assert_eq!(after.len(), 32);
+    assert_ne!(after, before, "shadow migration must rotate the lineage");
+
+    // A legacy DB without a lineage table also ends with a valid lineage.
+    let legacy = temp_workspace("shadow-lineage-legacy");
+    seed_legacy_db(&legacy.join("grimodex.db"), 0);
+    match migration_supervisor::open_or_migrate_workspace_db(&legacy).expect("migrate legacy") {
+        WorkspaceOpenDbOutcome::Migrated { opened, .. } => drop(opened),
+        other => panic!("expected Migrated, got {other:?}"),
+    }
+    assert_eq!(live_lineage(&legacy).len(), 32);
+}
+
+/// DR-DBC-3: putting a snapshot back keeps the snapshot's lineage (same
+/// content, same generation); it is not rotated.
+#[test]
+fn snapshot_rollback_keeps_snapshot_lineage() {
+    let ws = temp_workspace("rollback-lineage");
+    let db_path = ws.join("grimodex.db");
+    {
+        let db = Database::new(&db_path).expect("new");
+        db.migrate().expect("migrate");
+    }
+    let installed = migration_supervisor::capture_installed_image(&db_path, SCHEMA_VERSION, None)
+        .expect("capture");
+
+    let rollback = ws.join("rollback.db");
+    {
+        let db = Database::new(&rollback).expect("rollback db");
+        db.migrate().expect("migrate rollback");
+    }
+    migration_supervisor::seal_sqlite_image(&rollback).expect("seal rollback");
+    let snapshot_lineage: String = rusqlite::Connection::open(&rollback)
+        .expect("open rollback")
+        .query_row(
+            "SELECT id FROM grimodex_db_lineage WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("snapshot lineage");
+    assert_ne!(snapshot_lineage, live_lineage(&ws), "fixtures start apart");
+
+    let exclusive = migration_supervisor::rollback_if_installed_image_unchanged(
+        &ws,
+        &db_path,
+        &rollback,
+        &installed,
+        "RESTORE_HANDOFF_CONFLICT",
+    )
+    .expect("cas rollback");
+    drop(exclusive);
+    assert_eq!(live_lineage(&ws), snapshot_lineage);
 }
 
 #[test]

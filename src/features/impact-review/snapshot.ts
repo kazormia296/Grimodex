@@ -1,6 +1,10 @@
 /**
  * impact-review: Codex エントリの現在状態を CodexSnapshot へ取り出す。
- * MVP では base 状態（phase 未解決）で比較する。phase 別 impact は将来拡張。
+ * base（name・aliases・summary・content・includeInContext な detail）に加えて、各 Phase の
+ * override（summary・content・detail）も 1 つの snapshot に載せる。Phase が支配する時点
+ * （場面）は解決しない。AI に渡さない設定の判定は run 側の門が行う：Phase の
+ * contextModeOverride が current-mention を満たさないものは restrictedPhaseIds に入れ、
+ * base の contextMode とともに返す（DR-MP4-44）。
  */
 
 import { db } from "@/db/client";
@@ -26,9 +30,10 @@ export interface CodexSnapshotResult {
   entryType: string;
   entryName: string;
   sourceRevision: SqliteSourceRevisionGuard;
-  contextMode?: string;
+  /** base の contextMode。run の門が current-mention を満たすかを判定する（欠落を公開として補わない）。 */
+  contextMode: string;
   /** Any explicit phase visibility restriction makes phase diff AI payloads unsafe. */
-  hasRestrictedPhases?: boolean;
+  hasRestrictedPhases: boolean;
 }
 
 type SnapshotRowKind = "entry" | "detail" | "phase" | "phase-detail";
@@ -55,13 +60,15 @@ export async function buildCodexSnapshot(
       summary: sql<string | null>`${codexEntries.summary}`,
       content: sql<string | null>`${codexEntries.content}`,
       contextMode: sql<string | null>`${codexEntries.contextMode}`,
-      sourceConnectionEpoch: sql<
+      // The in-database write clock (DR-DBC-5): lineage and the global
+      // sequence, read through the connection-local TEMP view that Native
+      // opens to renderer SQL as the clock's only read path.
+      sourceLineage: sql<
         string | null
-      >`(SELECT epoch FROM temp.grimodex_connection_meta LIMIT 1)`,
-      sourceTotalChanges: sql<string | null>`CAST(total_changes() AS TEXT)`,
-      sourceDataVersion: sql<
+      >`(SELECT lineage FROM grimodex_clock_read)`,
+      sourceSeq: sql<
         string | null
-      >`CAST((SELECT data_version FROM pragma_data_version) AS TEXT)`,
+      >`(SELECT CAST(seq AS TEXT) FROM grimodex_clock_read)`,
       detailId: nullText,
       detailName: nullText,
       detailValue: nullText,
@@ -87,9 +94,8 @@ export async function buildCodexSnapshot(
       summary: nullText,
       content: nullText,
       contextMode: nullText,
-      sourceConnectionEpoch: nullText,
-      sourceTotalChanges: nullText,
-      sourceDataVersion: nullText,
+      sourceLineage: nullText,
+      sourceSeq: nullText,
       detailId: sql<string | null>`${codexDetailDefinitions.id}`,
       detailName: sql<string | null>`${codexDetailDefinitions.name}`,
       detailValue: sql<string | null>`${codexDetailValues.value}`,
@@ -122,9 +128,8 @@ export async function buildCodexSnapshot(
       summary: nullText,
       content: nullText,
       contextMode: nullText,
-      sourceConnectionEpoch: nullText,
-      sourceTotalChanges: nullText,
-      sourceDataVersion: nullText,
+      sourceLineage: nullText,
+      sourceSeq: nullText,
       detailId: nullText,
       detailName: nullText,
       detailValue: nullText,
@@ -152,9 +157,8 @@ export async function buildCodexSnapshot(
       summary: nullText,
       content: nullText,
       contextMode: nullText,
-      sourceConnectionEpoch: nullText,
-      sourceTotalChanges: nullText,
-      sourceDataVersion: nullText,
+      sourceLineage: nullText,
+      sourceSeq: nullText,
       detailId: nullText,
       detailName: nullText,
       detailValue: nullText,
@@ -195,9 +199,8 @@ export async function buildCodexSnapshot(
     entry.entryName === null ||
     entry.content === null ||
     entry.contextMode === null ||
-    entry.sourceConnectionEpoch === null ||
-    entry.sourceTotalChanges === null ||
-    entry.sourceDataVersion === null
+    entry.sourceLineage === null ||
+    entry.sourceSeq === null
   ) {
     return null;
   }
@@ -299,10 +302,9 @@ export async function buildCodexSnapshot(
     entryType: entry.entryType,
     entryName: entry.entryName,
     sourceRevision: {
-      kind: "sqlite_revision_v1",
-      expected_connection_epoch: entry.sourceConnectionEpoch,
-      expected_total_changes: entry.sourceTotalChanges,
-      expected_data_version: entry.sourceDataVersion,
+      kind: "sqlite_write_clock_v1",
+      expected_lineage: entry.sourceLineage,
+      expected_seq: entry.sourceSeq,
     },
     contextMode: entry.contextMode,
     hasRestrictedPhases: restrictedPhaseIds.length > 0,

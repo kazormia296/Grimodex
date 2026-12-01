@@ -1,3 +1,5 @@
+#[path = "../test-support/snapshot_restore.rs"]
+mod snapshot_restore;
 #[path = "../test-support/adapter.rs"]
 mod test_support;
 
@@ -41,6 +43,7 @@ fn migrated_db() -> Database {
             target_readers: None,
             created_at: "2026-08-24T00:00:00.000Z".to_string(),
             updated_at: "2026-08-24T00:00:00.000Z".to_string(),
+            scene_scope_default: None,
         },
     )
     .expect("seed project through production writer");
@@ -325,6 +328,85 @@ fn zip_ops(
 }
 
 #[test]
+fn temporal_event_date_change_requires_a_dated_start() {
+    let db = migrated_db();
+    seed_event(&db, "legacy", "Legacy");
+    let items = [(
+        "temporal.event.metadata.patch",
+        json!({
+            "eventId": "legacy", "baseVersion": 0, "startTime": 5, "startGranularity": "none",
+            "endGranularity": "none", "precision": "unknown"
+        }),
+    )];
+    let pairs = seed_approved_proposals(&db, "run-date", "set-date", &items);
+    let err = prepare_then_apply(
+        &db,
+        build_prepare(
+            "req-date",
+            "digest-date",
+            "set-date",
+            "run-date",
+            zip_ops(&pairs, &items),
+        ),
+    )
+    .expect_err("changed day with none granularity");
+    assert!(
+        format!("{err:#}").contains(grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED)
+    );
+    let items = [(
+        "temporal.event.metadata.patch",
+        json!({
+            "eventId": "legacy", "baseVersion": 0, "startGranularity": "none",
+            "endGranularity": "none", "precision": "approx"
+        }),
+    )];
+    let pairs = seed_approved_proposals(&db, "run-precision", "set-precision", &items);
+    let error = prepare_then_apply(
+        &db,
+        build_prepare(
+            "req-precision",
+            "digest-precision",
+            "set-precision",
+            "run-precision",
+            zip_ops(&pairs, &items),
+        ),
+    )
+    .expect_err("changing only precision on an undated event");
+    assert!(
+        format!("{error:#}").contains(grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED)
+    );
+    db.with_conn(|conn| {
+        conn.execute("INSERT INTO narrative_field_authority
+            (project_id, entity_kind, entity_id, field_path, owner_kind, explicit_lock, version, updated_at)
+            VALUES ('project-1','event','legacy','/startTime','human',1,3,'locked')", [])?;
+        Ok(())
+    }).unwrap();
+    apply_items(
+        &db,
+        "date-unchanged",
+        &[(
+            "temporal.event.metadata.patch",
+            json!({
+                "eventId": "legacy", "baseVersion": 0, "startGranularity": "none",
+                "endGranularity": "none", "precision": "exact"
+            }),
+        )],
+    );
+    db.with_conn(|conn| {
+        let repaired: bool = conn.query_row(
+            "SELECT start_time = 0 AND precision = 'unknown' AND start_granularity = 'day'
+             FROM events WHERE id = 'legacy'", [], |r| r.get(0))?;
+        assert!(repaired);
+        let owners: (i64, i64) = conn.query_row(
+            "SELECT sum(owner_kind = 'system'), sum(field_path = '/startTime' AND owner_kind = 'human'
+             AND explicit_lock = 1 AND version = 3 AND updated_at = 'locked')
+             FROM narrative_field_authority WHERE entity_id = 'legacy'", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        assert_eq!(owners, (6, 1));
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn constraint_scene_time_and_event_time_atomic_commit() {
     let db = migrated_db();
     seed_scene(&db, "scene-1", "Scene One");
@@ -534,13 +616,314 @@ fn scene_chronicle_journal_root_does_not_select_project_scope_authority() {
     else {
         panic!("the Chronicle commit must leave a pending Feed range");
     };
-    assert_eq!(summary.v2_shadow.active_head_count, 1);
-    assert_eq!(summary.v2_shadow.evaluated_declaration_count, 1);
-    assert_eq!(summary.v2_shadow.consumers.len(), 1);
-    let consumer = &summary.v2_shadow.consumers[0];
-    assert_eq!(consumer.consumer_key, "scope-calendar-consumer");
-    assert_eq!(consumer.freshness, "stale");
-    assert_eq!(consumer.required_actions, vec!["resolve-only"]);
+    // X1-2: a Chronicle-range patch is not a Scope field. It no longer
+    // refreshes the Scene's Scope binding, so neither the journal root (above)
+    // nor a `scene-scope` event selects the project Scope authority.
+    assert_eq!(summary.v2_shadow.evaluated_declaration_count, 0);
+    assert!(summary.v2_shadow.consumers.is_empty());
+    assert_eq!(scene_scope_binding_version(&db, "scene-scope-calendar"), 1);
+    assert_eq!(
+        scope_event_count_in_transaction(&db, transaction_id),
+        0,
+        "a Chronicle-only commit appends no scene-scope event"
+    );
+}
+
+fn scene_scope_binding_version(db: &Database, scene_id: &str) -> i64 {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT version FROM narrative_scene_scope_bindings
+              WHERE project_id = 'project-1' AND scene_id = ?1",
+            [scene_id],
+            |row| row.get(0),
+        )?)
+    })
+    .expect("Scene Scope binding version")
+}
+
+fn scope_event_count_in_transaction(db: &Database, transaction_id: &str) -> i64 {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM narrative_change_events
+              WHERE transaction_id = ?1
+                AND json_extract(object_key_json, '$.kind') = 'scene-scope'",
+            [transaction_id],
+            |row| row.get(0),
+        )?)
+    })
+    .expect("scene-scope event count")
+}
+
+fn latest_transaction_id(db: &Database) -> String {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT id FROM narrative_change_transactions
+              WHERE project_id = 'project-1'
+              ORDER BY source_change_event_sequence DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )?)
+    })
+    .expect("latest Feed transaction")
+}
+
+fn undo_commit(db: &Database, commit_id: &str, request_id: &str) -> Value {
+    narrative_extraction::narrative_extraction_undo_commit(
+        db,
+        UndoCommitPayload {
+            project_id: "project-1".to_string(),
+            session_id: "sess-temporal".to_string(),
+            surface: None,
+            commit_id: Some(commit_id.to_string()),
+            request_id: Some(request_id.to_string()),
+        },
+    )
+    .expect("undo")
+}
+
+fn seed_scene_body_consumer(db: &Database, scene_id: &str) {
+    write_dependency_declaration_set(
+        db,
+        DependencyDeclarationSetRequest {
+            project_id: "project-1".to_owned(),
+            consumer_kind: "proposal-revision".to_owned(),
+            consumer_key: format!("body-consumer-{scene_id}"),
+            producer_id: "proposal-revision-source-basis".to_owned(),
+            producer_generation: 1,
+            expected_head_version: 0,
+            declarations: vec![DependencyDeclaration {
+                source_object_identity: format!("project:scene:{scene_id}"),
+                role: DependencyRole::DirectEvidence,
+                selector: DependencySelector::WholeSource,
+            }],
+            created_at: "2026-08-24T00:00:00.000Z".to_owned(),
+        },
+    )
+    .expect("seal a whole-Source declaration for the Scene body Source");
+}
+
+fn processed_cycle(
+    db: &Database,
+) -> grimodex_db::narrative_extraction::IncrementalFreshnessBatchSummary {
+    let IncrementalFreshnessCycleOutcome::Processed(summary) =
+        run_incremental_freshness_cycle(db).expect("process the Feed range")
+    else {
+        panic!("the commit must leave a pending Feed range");
+    };
+    summary
+}
+
+fn chronicle_patch_item(scene_id: &str, base_version: i64) -> (&'static str, Value) {
+    (
+        "temporal.scene.metadata.patch",
+        json!({
+            "sceneId": scene_id,
+            "baseVersion": base_version,
+            "startTime": 5,
+            "startMinute": 480,
+            "startGranularity": "time",
+            "endTime": 5,
+            "endMinute": 540,
+            "endGranularity": "time",
+            "precision": "exact",
+        }),
+    )
+}
+
+fn materialize_item(
+    scene_id: &str,
+    base_version: i64,
+    order: &str,
+    label: &str,
+) -> (&'static str, Value) {
+    (
+        "temporal.story-order.materialize",
+        json!({
+            "sceneId": scene_id,
+            "baseVersion": base_version,
+            "storyTimeOrder": order,
+            "storyTimeLabel": label,
+        }),
+    )
+}
+
+fn apply_items(db: &Database, tag: &str, items: &[(&str, Value)]) -> Value {
+    let run_id = format!("run-{tag}");
+    let set_id = format!("set-{tag}");
+    let pairs = seed_approved_proposals(db, &run_id, &set_id, items);
+    prepare_and_apply(
+        db,
+        build_prepare(
+            &format!("req-{tag}"),
+            &format!("digest-{tag}"),
+            &set_id,
+            &run_id,
+            zip_ops(&pairs, items),
+        ),
+    )
+}
+
+/// X1-2. The Chronicle-range patch commit and its undo no longer refresh the
+/// Scene's Scope binding, yet the Scene body Source still reaches its
+/// dependents through the `scene` Feed event identity alone (neither writer
+/// calls `propagate_source_change_freshness_in_tx`).
+#[test]
+fn chronicle_commit_and_undo_reach_the_scene_body_source_without_a_scope_refresh() {
+    let db = migrated_db();
+    seed_scene(&db, "scene-chronicle-reach", "Chronicle reach");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO narrative_semantic_epochs
+                (id, project_id, epoch_number, reason, created_at)
+             VALUES ('epoch-reach', 'project-1', 0, 'initial', '2026-08-24T00:00:00.000Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed canonical Epoch authority for the Feed cycle");
+    seed_scene_body_consumer(&db, "scene-chronicle-reach");
+    let before_token: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT 'v' || version || '@' || updated_at FROM tree_nodes
+                  WHERE id = 'scene-chronicle-reach'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("body Source token");
+
+    let applied = apply_items(
+        &db,
+        "chronicle-reach",
+        &[chronicle_patch_item("scene-chronicle-reach", 0)],
+    );
+    let commit_id = applied["commitId"].as_str().unwrap().to_string();
+    let after_token: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT 'v' || version || '@' || updated_at FROM tree_nodes
+                  WHERE id = 'scene-chronicle-reach'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("body Source token after the patch");
+    assert_ne!(
+        before_token, after_token,
+        "the patch advances the body token"
+    );
+    assert_eq!(
+        scope_event_count_in_transaction(&db, &latest_transaction_id(&db)),
+        0
+    );
+    let forward = processed_cycle(&db);
+    assert_eq!(forward.v2_shadow.evaluated_declaration_count, 1);
+    assert_eq!(forward.v2_shadow.consumers[0].freshness, "stale");
+
+    undo_commit(&db, &commit_id, "chronicle-reach-undo");
+    assert_eq!(
+        scope_event_count_in_transaction(&db, &latest_transaction_id(&db)),
+        0
+    );
+    let undone = processed_cycle(&db);
+    assert_eq!(
+        undone.v2_shadow.evaluated_declaration_count, 1,
+        "the undo's `scene` event alone selects the body-Source declaration"
+    );
+    assert_eq!(scene_scope_binding_version(&db, "scene-chronicle-reach"), 1);
+}
+
+/// X1-2. A story-order materialize and its undo advance the Scene's Scope
+/// generation only when `storyTimeOrder` itself changes; a label-only change
+/// moves the body Source token alone, and every step still reaches the body
+/// Source consumer through the `scene` Feed event.
+#[test]
+fn story_order_materialize_and_undo_refresh_the_scope_only_when_the_order_changes() {
+    let db = migrated_db();
+    seed_scene(&db, "scene-order", "Order");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO narrative_semantic_epochs
+                (id, project_id, epoch_number, reason, created_at)
+             VALUES ('epoch-order', 'project-1', 0, 'initial', '2026-08-24T00:00:00.000Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed canonical Epoch authority for the Feed cycle");
+    seed_scene_body_consumer(&db, "scene-order");
+    assert_eq!(scene_scope_binding_version(&db, "scene-order"), 1);
+
+    // NULL -> a0 changes the order.
+    apply_items(
+        &db,
+        "order-1",
+        &[materialize_item("scene-order", 0, "a0", "label one")],
+    );
+    assert_eq!(
+        scope_event_count_in_transaction(&db, &latest_transaction_id(&db)),
+        1
+    );
+    assert_eq!(scene_scope_binding_version(&db, "scene-order"), 2);
+    assert_eq!(
+        processed_cycle(&db).v2_shadow.evaluated_declaration_count,
+        1
+    );
+
+    // a0 -> a0 with a new label leaves the order, hence the generation.
+    let second = apply_items(
+        &db,
+        "order-2",
+        &[materialize_item("scene-order", 1, "a0", "label two")],
+    );
+    let second_commit = second["commitId"].as_str().unwrap().to_string();
+    assert_eq!(
+        scope_event_count_in_transaction(&db, &latest_transaction_id(&db)),
+        0,
+        "a label-only materialize appends no scene-scope event"
+    );
+    assert_eq!(scene_scope_binding_version(&db, "scene-order"), 2);
+    assert_eq!(
+        processed_cycle(&db).v2_shadow.evaluated_declaration_count,
+        1,
+        "the label-only materialize still reaches the body Source consumer"
+    );
+
+    // Undoing the label-only step restores the same order: no refresh.
+    undo_commit(&db, &second_commit, "order-2-undo");
+    assert_eq!(
+        scope_event_count_in_transaction(&db, &latest_transaction_id(&db)),
+        0
+    );
+    assert_eq!(scene_scope_binding_version(&db, "scene-order"), 2);
+    assert_eq!(
+        processed_cycle(&db).v2_shadow.evaluated_declaration_count,
+        1
+    );
+
+    // A separate Scene: materialize NULL -> a0, then undo back to NULL.
+    seed_scene(&db, "scene-order-undo", "Order undo");
+    seed_scene_body_consumer(&db, "scene-order-undo");
+    let third = apply_items(
+        &db,
+        "order-3",
+        &[materialize_item("scene-order-undo", 0, "b0", "label")],
+    );
+    let third_commit = third["commitId"].as_str().unwrap().to_string();
+    assert_eq!(scene_scope_binding_version(&db, "scene-order-undo"), 2);
+    processed_cycle(&db);
+    // Undoing restores the NULL order: the generation advances again.
+    undo_commit(&db, &third_commit, "order-3-undo");
+    assert_eq!(
+        scope_event_count_in_transaction(&db, &latest_transaction_id(&db)),
+        1
+    );
+    assert_eq!(scene_scope_binding_version(&db, "scene-order-undo"), 3);
+    assert_eq!(
+        processed_cycle(&db).v2_shadow.evaluated_declaration_count,
+        1
+    );
 }
 
 #[test]
@@ -991,4 +1374,483 @@ fn human_edited_scene_after_commit_blocks_undo() {
     )
     .expect_err("human edit should block undo");
     assert!(err.to_string().contains("NEX_COMMIT_SCENE_EDITED"));
+}
+
+// --- 場面・出来事の Chronicle patch の commit と、スナップショットの復元（確認 88 の条件） ---
+//
+// Body の復元は、場面（tree_nodes）の版を 0 に戻し、出来事（events）の版をスナップショットの
+// 版に戻す。取り込みの専用の守り（undo.rs の preflight）は、この 2 種類を版だけで比べる。
+// 復元の後の編集で版が commit の版と偶然一致しても、取り消しが復元の後の編集を巻き戻さない
+// ことを、実際の復元を通して確かめる。守りは変更の記録の連続性の検査（head 経由）。
+
+mod commit_undo_after_restore {
+    use super::*;
+    use grimodex_db::agent_writes::{agent_event_update_impl, AgentEventUpdatePayload};
+    use grimodex_db::domain_writes::{tree_node_patch, TreeNodePatchPayload};
+    use grimodex_db::project_snapshots::RestoreScope;
+
+    const RESTORE_SESSION: &str = "sess-restore";
+
+    fn restore_body(db: &Database, request_id: &str, snapshot_id: &str) {
+        let no_op = snapshot_restore::restore(
+            db,
+            "project-1",
+            RESTORE_SESSION,
+            request_id,
+            snapshot_id,
+            vec![RestoreScope::Body],
+        )
+        .expect("restore the snapshot");
+        assert!(!no_op, "the restore must change rows and write its marker");
+    }
+
+    fn assert_superseded_by_restore(result: anyhow::Result<Value>, what: &str) {
+        let error = result.expect_err(what);
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE"),
+            "{what}: expected NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE, got {message}"
+        );
+    }
+
+    fn assert_feed_discontinuity(result: anyhow::Result<Value>, what: &str) {
+        let error = result.expect_err(what);
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("NARRATIVE_CHANGE_FEED_DISCONTINUITY"),
+            "{what}: expected NARRATIVE_CHANGE_FEED_DISCONTINUITY, got {message}"
+        );
+    }
+
+    fn undo_result(db: &Database, commit_id: &str, request_id: &str) -> anyhow::Result<Value> {
+        narrative_extraction::narrative_extraction_undo_commit(
+            db,
+            UndoCommitPayload {
+                project_id: "project-1".to_string(),
+                session_id: "sess-temporal".to_string(),
+                surface: None,
+                commit_id: Some(commit_id.to_string()),
+                request_id: Some(request_id.to_string()),
+            },
+        )
+    }
+
+    fn scene_state(db: &Database, id: &str) -> String {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT title || '|' || COALESCE(chronicle_start_time, -1) || '|v' || version
+                   FROM tree_nodes WHERE id = ?1",
+                [id],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .expect("scene state")
+    }
+
+    fn event_state(db: &Database, id: &str) -> String {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT title || '|' || COALESCE(start_time, -1) || '|v' || version
+                   FROM events WHERE id = ?1",
+                [id],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .expect("event state")
+    }
+
+    /// (a) 場面の Chronicle patch の commit（版 0 → 1）。スナップショットは commit の前（版 0）。
+    /// Body の復元（版 0）→ 復元の後の編集（版 1 = commit の版と一致）→ 取り消し。
+    /// 専用の守り（版だけ）は通るが、連続性の検査が止め、編集は残る。
+    #[test]
+    fn undo_of_a_scene_chronicle_patch_after_a_body_restore_and_a_later_edit_is_stopped_by_the_feed(
+    ) {
+        let db = migrated_db();
+        seed_scene(&db, "scene-rs", "Scene RS");
+        snapshot_restore::seed_restore_prerequisites(&db, "project-1", RESTORE_SESSION);
+        snapshot_restore::snapshot(&db, "project-1", "snap-rs");
+
+        let applied = apply_items(&db, "rs-scene", &[chronicle_patch_item("scene-rs", 0)]);
+        let commit = applied["commitId"].as_str().unwrap().to_string();
+        assert_eq!(scene_state(&db, "scene-rs"), "Scene RS|5|v1");
+
+        restore_body(&db, "restore-rs", "snap-rs");
+        assert_eq!(scene_state(&db, "scene-rs"), "Scene RS|-1|v0");
+
+        tree_node_patch(
+            &db,
+            TreeNodePatchPayload {
+                project_id: "project-1".to_string(),
+                request_id: "author-after-restore-scene".to_string(),
+                session_id: "sess-author".to_string(),
+                event_uid: "uid-author-after-restore-scene".to_string(),
+                node_id: "scene-rs".to_string(),
+                patch: json!({ "title": "AUTHOR AFTER RESTORE" })
+                    .as_object()
+                    .expect("patch")
+                    .clone(),
+                base_version: Some(0),
+                bump_version: true,
+                updated_at: "2026-11-22T00:00:00.000Z".to_string(),
+                change_event: None,
+                timelapse_doc_step_coverage: None,
+                origin: NarrativeChangeOrigin::Human,
+                original_transaction_id: None,
+                undo_journal_id: None,
+                source_domain: None,
+                op_type: None,
+                canonical_payload: None,
+            },
+        )
+        .expect("author edits the scene after the restore");
+        assert_eq!(scene_state(&db, "scene-rs"), "AUTHOR AFTER RESTORE|-1|v1");
+
+        assert_feed_discontinuity(
+            undo_result(&db, &commit, "rs-scene-undo"),
+            "undo after the Body restore and a later scene edit",
+        );
+        assert_eq!(scene_state(&db, "scene-rs"), "AUTHOR AFTER RESTORE|-1|v1");
+    }
+
+    /// (b) 出来事の Chronicle patch の commit（版 0 → 1）。スナップショットは commit の前（版 0）。
+    /// Body の復元（版 0）→ 復元の後の編集（版 1 = commit の版と一致）→ 取り消し。
+    /// 出来事の版は、復元の後に作者が書いていなくても一致し得る（復元は枝を作れる。下の試験）
+    /// ので、確認 88 の点検の後は、確かめた種類から外した。復元の後の取り消しは、復元の marker
+    /// より古い commit の replay として拒まれる。復元の後の編集は残る。
+    #[test]
+    fn undo_of_an_event_chronicle_patch_after_a_body_restore_and_a_later_edit_is_refused_and_the_edit_stays(
+    ) {
+        // N4a では復元後の題の編集で開始日が 0 になる。取り消しが拒まれた後もその編集が残る。
+        let db = migrated_db();
+        seed_event(&db, "event-rs", "Event RS");
+        snapshot_restore::seed_restore_prerequisites(&db, "project-1", RESTORE_SESSION);
+        snapshot_restore::snapshot(&db, "project-1", "snap-rse");
+
+        let applied = apply_items(
+            &db,
+            "rs-event",
+            &[(
+                "temporal.event.metadata.patch",
+                json!({
+                    "eventId": "event-rs",
+                    "baseVersion": 0,
+                    "startTime": 5,
+                    "startMinute": 480,
+                    "startGranularity": "time",
+                    "endTime": 5,
+                    "endMinute": 500,
+                    "endGranularity": "time",
+                    "precision": "exact",
+                }),
+            )],
+        );
+        let commit = applied["commitId"].as_str().unwrap().to_string();
+        assert_eq!(event_state(&db, "event-rs"), "Event RS|5|v1");
+
+        restore_body(&db, "restore-rse", "snap-rse");
+        assert_eq!(event_state(&db, "event-rs"), "Event RS|-1|v0");
+
+        agent_event_update_impl(
+            &db,
+            serde_json::from_value::<AgentEventUpdatePayload>(json!({
+                "projectId": "project-1", "sessionId": "sess-author", "surface": "manual",
+                "eventId": "event-rs", "baseVersion": 0, "title": "AUTHOR AFTER RESTORE"
+            }))
+            .expect("update payload"),
+        )
+        .expect("author edits the event after the restore");
+        assert_eq!(event_state(&db, "event-rs"), "AUTHOR AFTER RESTORE|0|v1");
+
+        assert_superseded_by_restore(
+            undo_result(&db, &commit, "rs-event-undo"),
+            "undo after the Body restore and a later event edit",
+        );
+        assert_eq!(event_state(&db, "event-rs"), "AUTHOR AFTER RESTORE|0|v1");
+    }
+    // --- 復元の後に作者が書いていない object で、版が取り込みの時と一致する筋書き（確認 88 の点検） ---
+    //
+    // 場面（tree_nodes）の版は、復元で 0 に戻る（復元の行に版が無い）。取り込みの patch は版を
+    // 0 以上から 1 以上へ進めるので、復元の直後の場面の版は取り込んだ時の版と一致しない。
+    // 出来事（events）の版は、スナップショットの版のまま戻る。復元は枝を作れる（S0 へ戻して
+    // 取り込み、別の枝の S1 へ戻す）ので、版は一致し得る。どちらの種類も、復元の後に誰も書いて
+    // いない object の取り消しが、復元の後の状態を黙って取り込みの前へ巻き戻してはならない。
+
+    /// 場面：復元の直後（作者は書いていない）は、版が 0 で取り込んだ時の版（1）と一致せず、拒まれる。
+    /// 別の枝を経由しても、場面の版は 0 に戻るので、一致しない。
+    #[test]
+    fn undo_of_a_scene_chronicle_patch_right_after_body_restores_is_refused_and_keeps_the_restored_scene(
+    ) {
+        let db = migrated_db();
+        seed_scene(&db, "scene-ru", "Scene RU");
+        snapshot_restore::seed_restore_prerequisites(&db, "project-1", RESTORE_SESSION);
+        snapshot_restore::snapshot(&db, "project-1", "snap-ru0");
+        tree_node_patch(
+            &db,
+            TreeNodePatchPayload {
+                project_id: "project-1".to_string(),
+                request_id: "author-branch-scene".to_string(),
+                session_id: "sess-author".to_string(),
+                event_uid: "uid-author-branch-scene".to_string(),
+                node_id: "scene-ru".to_string(),
+                patch: json!({ "title": "BRANCH" })
+                    .as_object()
+                    .expect("patch")
+                    .clone(),
+                base_version: Some(0),
+                bump_version: true,
+                updated_at: "2026-11-22T00:00:00.000Z".to_string(),
+                change_event: None,
+                timelapse_doc_step_coverage: None,
+                origin: NarrativeChangeOrigin::Human,
+                original_transaction_id: None,
+                undo_journal_id: None,
+                source_domain: None,
+                op_type: None,
+                canonical_payload: None,
+            },
+        )
+        .expect("author edits the scene on a branch");
+        snapshot_restore::snapshot(&db, "project-1", "snap-ru1");
+        restore_body(&db, "restore-ru0", "snap-ru0");
+        assert_eq!(scene_state(&db, "scene-ru"), "Scene RU|-1|v0");
+
+        let applied = apply_items(&db, "ru-scene", &[chronicle_patch_item("scene-ru", 0)]);
+        let commit = applied["commitId"].as_str().unwrap().to_string();
+        assert_eq!(scene_state(&db, "scene-ru"), "Scene RU|5|v1");
+        restore_body(&db, "restore-ru1", "snap-ru1");
+        assert_eq!(scene_state(&db, "scene-ru"), "BRANCH|-1|v0");
+
+        let error = undo_result(&db, &commit, "ru-scene-undo").expect_err("undo is refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("NEX_COMMIT_SCENE_EDITED")
+                || message.contains("NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE"),
+            "unexpected refusal: {message}"
+        );
+        assert_eq!(scene_state(&db, "scene-ru"), "BRANCH|-1|v0");
+    }
+
+    /// 出来事：S0（版 0）→ 作者が編集（版 1、BRANCH）→ S1 を取る → S0 へ復元 → 取り込みの
+    /// patch（版 1）→ S1 へ復元（版 1、BRANCH）。復元の後は誰も書いておらず、版は取り込んだ時の
+    /// 版と一致する。取り消しが通れば、復元の後の題（BRANCH）を黙って取り込みの前の状態へ戻す。
+    #[test]
+    fn undo_of_an_event_chronicle_patch_after_restores_that_branch_must_not_roll_back_the_restored_event(
+    ) {
+        // N4a では枝の題の編集で開始日が 0 になる。枝の復元後も取り消しの拒否後もこの値が残る。
+        let db = migrated_db();
+        seed_event(&db, "event-ru", "Event RU");
+        snapshot_restore::seed_restore_prerequisites(&db, "project-1", RESTORE_SESSION);
+        snapshot_restore::snapshot(&db, "project-1", "snap-rue0");
+        agent_event_update_impl(
+            &db,
+            serde_json::from_value::<AgentEventUpdatePayload>(json!({
+                "projectId": "project-1", "sessionId": "sess-author", "surface": "manual",
+                "eventId": "event-ru", "baseVersion": 0, "title": "BRANCH"
+            }))
+            .expect("update payload"),
+        )
+        .expect("author edits the event on a branch");
+        assert_eq!(event_state(&db, "event-ru"), "BRANCH|0|v1");
+        snapshot_restore::snapshot(&db, "project-1", "snap-rue1");
+        restore_body(&db, "restore-rue0", "snap-rue0");
+        assert_eq!(event_state(&db, "event-ru"), "Event RU|-1|v0");
+
+        let applied = apply_items(
+            &db,
+            "ru-event",
+            &[(
+                "temporal.event.metadata.patch",
+                json!({
+                    "eventId": "event-ru",
+                    "baseVersion": 0,
+                    "startTime": 5,
+                    "startMinute": 480,
+                    "startGranularity": "time",
+                    "endTime": 5,
+                    "endMinute": 500,
+                    "endGranularity": "time",
+                    "precision": "exact",
+                }),
+            )],
+        );
+        let commit = applied["commitId"].as_str().unwrap().to_string();
+        assert_eq!(event_state(&db, "event-ru"), "Event RU|5|v1");
+        restore_body(&db, "restore-rue1", "snap-rue1");
+        assert_eq!(event_state(&db, "event-ru"), "BRANCH|0|v1");
+
+        assert_superseded_by_restore(
+            undo_result(&db, &commit, "ru-event-undo"),
+            "undo of the event patch after a restore that put a different event at the same version",
+        );
+        assert_eq!(event_state(&db, "event-ru"), "BRANCH|0|v1");
+    }
+
+    /// 復元の後の最初の書き込みが取り込み（commit）でも通り、2 回目の commit も通る。
+    #[test]
+    fn a_commit_as_the_first_write_after_a_body_restore_succeeds_twice() {
+        let db = migrated_db();
+        seed_scene(&db, "scene-rf", "Scene RF");
+        snapshot_restore::seed_restore_prerequisites(&db, "project-1", RESTORE_SESSION);
+        snapshot_restore::snapshot(&db, "project-1", "snap-rf");
+
+        apply_items(&db, "rf-1", &[chronicle_patch_item("scene-rf", 0)]);
+        assert_eq!(scene_state(&db, "scene-rf"), "Scene RF|5|v1");
+        restore_body(&db, "restore-rf", "snap-rf");
+        assert_eq!(scene_state(&db, "scene-rf"), "Scene RF|-1|v0");
+
+        let first = apply_items(&db, "rf-2", &[chronicle_patch_item("scene-rf", 0)]);
+        assert_eq!(first["status"], "applied");
+        assert_eq!(scene_state(&db, "scene-rf"), "Scene RF|5|v1");
+        let second = apply_items(
+            &db,
+            "rf-3",
+            &[(
+                "temporal.scene.metadata.patch",
+                json!({
+                    "sceneId": "scene-rf",
+                    "baseVersion": 1,
+                    "startTime": 6,
+                    "startMinute": 0,
+                    "startGranularity": "time",
+                    "endTime": 6,
+                    "endMinute": 30,
+                    "endGranularity": "time",
+                    "precision": "exact",
+                }),
+            )],
+        );
+        assert_eq!(second["status"], "applied");
+        assert_eq!(scene_state(&db, "scene-rf"), "Scene RF|6|v2");
+    }
+}
+
+// --- 復元の後の取り消し・やり直し（DR-SRC-12。確かめていない種類は拒んだまま） ---
+//
+// 時間の node・constraint の commit は、確認 88 の条件（専用の守りで、復元の後の編集が
+// 巻き戻らないことを、試験で確かめる）を満たしていない種類である。復元の marker の後は、
+// 取り消しは NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE で拒まれ、何も変わらない
+// （やり直しは、この種類では元から未対応）。
+
+mod unverified_commit_after_restore {
+    use super::*;
+
+    /// Redo of a temporal node or constraint commit is not supported at all
+    /// (`unsupported journal entity kind 'temporal_node'`), so only the undo is
+    /// exercised here.
+    fn undo(db: &Database, commit_id: &str, request_id: &str) -> anyhow::Result<Value> {
+        narrative_extraction::narrative_extraction_undo_commit(
+            db,
+            UndoCommitPayload {
+                project_id: "project-1".to_string(),
+                session_id: "sess-temporal".to_string(),
+                surface: None,
+                commit_id: Some(commit_id.to_string()),
+                request_id: Some(request_id.to_string()),
+            },
+        )
+    }
+
+    fn assert_superseded_by_restore(result: anyhow::Result<Value>, what: &str) {
+        let error = result.expect_err(what);
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE"),
+            "{what}: expected NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE, got {message}"
+        );
+    }
+
+    fn constraint_rows(db: &Database) -> i64 {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM narrative_temporal_constraints",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .expect("count constraints")
+    }
+
+    fn node_rows(db: &Database, node_id: &str) -> i64 {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM narrative_temporal_nodes WHERE id = ?1",
+                [node_id],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .expect("count nodes")
+    }
+
+    fn commit_status(db: &Database, commit_id: &str) -> String {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT status FROM narrative_apply_commits WHERE id = ?1",
+                [commit_id],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .expect("commit status")
+    }
+
+    /// A commit that ensures a Scene node and adds a duration constraint to it.
+    fn apply_node_and_constraint(db: &Database, tag: &str, scene_id: &str) -> String {
+        let node_id = format!("tn:scene:{scene_id}");
+        let applied = apply_items(
+            db,
+            tag,
+            &[
+                (
+                    "temporal.node.ensure",
+                    node_ensure_payload(
+                        &node_id,
+                        json!({ "kind": "scene", "documentRef": scene_id }),
+                    ),
+                ),
+                (
+                    "temporal.constraint.create",
+                    json!({
+                        "kind": "duration",
+                        "nodeId": node_id,
+                        "duration": { "min": 10, "max": 20, "unit": "minute" },
+                        "authority": "model-inferred",
+                        "strictness": "soft",
+                        "sourceIds": [],
+                    }),
+                ),
+            ],
+        );
+        assert_eq!(applied["status"], "applied");
+        applied["commitId"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn undo_of_a_node_and_constraint_commit_after_a_restore_is_refused_and_changes_nothing() {
+        let db = migrated_db();
+        seed_scene(&db, "scene-ta", "Scene TA");
+        seed_scene(&db, "scene-tb", "Scene TB");
+        let undone_before = apply_node_and_constraint(&db, "ta", "scene-ta");
+        let applied_before = apply_node_and_constraint(&db, "tb", "scene-tb");
+        // Without a restore, undo works: the refusals below are the restore's doing.
+        let undone = undo(&db, &undone_before, "ta-undo").expect("undo before the restore");
+        assert_eq!(undone["status"], "undone");
+        assert_eq!(node_rows(&db, "tn:scene:scene-ta"), 0);
+
+        snapshot_restore::restore_a_codex_entry_after_snapshot(
+            &db,
+            "project-1",
+            "sess-restore",
+            "t",
+        );
+
+        assert_superseded_by_restore(
+            undo(&db, &applied_before, "tb-undo"),
+            "undo of a node and constraint commit after the restore",
+        );
+        // Nothing changed: B's node and its one constraint stay, A stays undone.
+        assert_eq!(node_rows(&db, "tn:scene:scene-tb"), 1);
+        assert_eq!(constraint_rows(&db), 1);
+        assert_eq!(node_rows(&db, "tn:scene:scene-ta"), 0);
+        assert_eq!(commit_status(&db, &applied_before), "applied");
+        assert_eq!(commit_status(&db, &undone_before), "undone");
+    }
 }

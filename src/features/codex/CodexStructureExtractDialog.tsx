@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import {
   Dialog,
@@ -12,9 +13,17 @@ import {
   useTreeStore,
   getDescendantScenesInOrder,
 } from "@/features/tree/treeStore";
-import { getCurrentProjectId } from "@/features/project/projectStore";
+import {
+  getCurrentProjectId,
+  getCurrentProjectLanguage,
+} from "@/features/project/projectStore";
+import { isJapaneseProjectLanguage } from "@/features/ime/language";
+import { openEditorDocument } from "@/application/editor/openEditorDocument";
+import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { captureMutationAuthority } from "@/features/concurrency/mutationAuthority";
+import { CodexStructureFoldedDismissals } from "./CodexStructureFoldedDismissals";
+import { CodexStructureCarryoverNote } from "./CodexStructureCarryoverNote";
 import { CodexStructureExtractionProgress } from "./CodexStructureExtractionProgress";
 import { CodexEntityProposalReview } from "./CodexEntityProposalReview";
 import { CodexRelationProposalReview } from "./CodexRelationProposalReview";
@@ -22,7 +31,9 @@ import { CodexStatePhaseReview } from "./extraction-ui/CodexStatePhaseReview";
 import { useCodexStructureExtractionStore } from "./codexStructureExtractionStore";
 import {
   applyCodexStructureExtractionReview,
+  CodexStructureApplyBlockedError,
   buildCodexStructureCatalogs,
+  readCurrentCodexEntries,
   restoreCodexStructureExtractionReview,
   startCodexStructureExtraction,
 } from "./codexStructureExtractionApi";
@@ -30,6 +41,18 @@ import { useCodexStore } from "./codexStore";
 import { listCodexRelations } from "./codexRelationApi";
 import { listCodexTypes } from "./typeApi";
 import { buildExistingRelationCatalog } from "./extraction/existingRelationMatcher";
+import { getNarrativeRuntimePolicy } from "@/features/narrative-extraction/runtime/narrativeRuntimePolicyApi";
+import {
+  narrativeDomainApplyAllowed,
+  narrativeExtractionAllowed,
+} from "@/features/narrative-extraction/runtime/narrativeRuntimePolicy";
+import type { NativeNarrativeRuntimePolicy } from "@/features/narrative-extraction/runtime/narrativeRuntimePolicyApi";
+
+/** toast に出す提案名。先頭の数件と「+N」に切る（数百件が同時に古くなりうる）。 */
+function summarizeNames(names: readonly string[], limit = 5): string {
+  if (names.length <= limit) return names.join(", ");
+  return `${names.slice(0, limit).join(", ")} +${names.length - limit}`;
+}
 
 /**
  * Folder-scoped Codex Structure Extraction dialog
@@ -39,10 +62,16 @@ export function CodexStructureExtractDialog({
   open,
   onOpenChange,
   folderId: initialFolderId,
+  onRestoreDismissedCandidates,
+  dismissedCandidateKeys,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   folderId?: string;
+  /** 候補画面の却下（見送り）を外す。候補画面の状態の入口を通す（打ち手 3）。 */
+  onRestoreDismissedCandidates?: (keys: readonly string[]) => void;
+  /** 今の却下集合（候補画面の state）。畳んだ表記の「外しました」の表示に使う。 */
+  dismissedCandidateKeys?: ReadonlySet<string>;
 }) {
   const nodes = useTreeStore((s) => s.nodes);
   const projection = useCodexStructureExtractionStore((s) => s.projection);
@@ -55,7 +84,7 @@ export function CodexStructureExtractDialog({
   const setProjection = useCodexStructureExtractionStore(
     (s) => s.setProjection,
   );
-  const entries = useCodexStore((s) => s.entries);
+  const { t } = useTranslation();
 
   const folders = useMemo(
     () => nodes.filter((node) => node.nodeType === "folder"),
@@ -69,7 +98,87 @@ export function CodexStructureExtractDialog({
   const [reviewTab, setReviewTab] = useState<"entity" | "relation" | "states">(
     "entity",
   );
+  const [runtimePolicy, setRuntimePolicy] =
+    useState<NativeNarrativeRuntimePolicy | null>(null);
   const generationRef = useRef(0);
+  // 解析ごとの通し番号。結果の公開は generationRef（閉じる・フォルダの選び直しで進む）で守り、
+  // 「解析中」の解除は、より新しい解析が走っていない限り、世代が進んでいても必ず行う
+  // （閉じる・フォルダの選び直しの後に古い解析が終わっても、解析の操作が止まったままにならない）。
+  const analysisSeqRef = useRef(0);
+  // Radix は、閉じたときのフォーカスを DialogTrigger にだけ戻す。この画面は `open` で外から開く
+  // （候補の Report のボタン、Work Layer のトレイの入口）ので、トリガーが無く、閉じるとフォーカスが
+  // 失われる。開いたときにフォーカスを持っていた要素を覚えて、閉じるときに戻す。
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const japaneseProject = isJapaneseProjectLanguage(
+    getCurrentProjectLanguage(),
+  );
+
+  const restoreForFolder = useCallback(
+    (targetFolderId: string) => {
+      if (!targetFolderId) return;
+      const workspace = useWorkspaceStore.getState();
+      const projectId = getCurrentProjectId();
+      if (!projectId || !workspace.activeWorkspacePath) return;
+      const scope = {
+        projectId,
+        workspacePath: workspace.activeWorkspacePath,
+        openRevision: workspace.workspaceOpenRevision,
+        folderId: targetFolderId,
+      };
+      const generation = generationRef.current + 1;
+      generationRef.current = generation;
+      void restoreCodexStructureExtractionReview(scope)
+        .then((restored) => {
+          if (!restored || generationRef.current !== generation) return;
+          const workspaceNow = useWorkspaceStore.getState();
+          if (
+            getCurrentProjectId() !== scope.projectId ||
+            workspaceNow.activeWorkspacePath !== scope.workspacePath ||
+            workspaceNow.workspaceOpenRevision !== scope.openRevision ||
+            (restored.folderId && restored.folderId !== scope.folderId)
+          ) {
+            return;
+          }
+          setProjection(restored);
+          setReviewTab("entity");
+        })
+        .catch(() => {
+          // Soft-fail: empty review until the user runs analyze.
+        });
+    },
+    [setProjection],
+  );
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setRuntimePolicy(null);
+    void getNarrativeRuntimePolicy()
+      .then((policy) => {
+        if (!cancelled) setRuntimePolicy(policy);
+      })
+      .catch(() => {
+        if (!cancelled) setRuntimePolicy(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  const effectivePolicy = runtimePolicy
+    ? { ...runtimePolicy, runtimeMode: runtimePolicy.effectiveMode }
+    : null;
+  const applyAllowed =
+    !effectivePolicy || narrativeDomainApplyAllowed(effectivePolicy);
+  const extractionAllowed =
+    !effectivePolicy || narrativeExtractionAllowed(effectivePolicy);
+  const applyBlockedMessage = runtimePolicy
+    ? runtimePolicy.effectiveMode === "disabled"
+      ? "codex.structureReview.applyBlocked.engineDisabled"
+      : !applyAllowed
+        ? "codex.structureReview.applyBlocked.reviewOnly"
+        : null
+    : null;
 
   useEffect(() => {
     if (!open) return;
@@ -96,35 +205,10 @@ export function CodexStructureExtractDialog({
       return;
     }
     if (!scope.folderId) return;
-    const generation = generationRef.current + 1;
-    generationRef.current = generation;
-    void restoreCodexStructureExtractionReview({
-      projectId: scope.projectId,
-      workspacePath: scope.workspacePath,
-      openRevision: scope.openRevision,
-      folderId: scope.folderId,
-    })
-      .then((restored) => {
-        if (!restored) return;
-        if (generationRef.current !== generation) return;
-        const workspaceNow = useWorkspaceStore.getState();
-        if (
-          workspaceNow.activeWorkspacePath !== scope.workspacePath ||
-          workspaceNow.workspaceOpenRevision !== scope.openRevision
-        ) {
-          return;
-        }
-        if (restored.folderId && restored.folderId !== scope.folderId) return;
-        setProjection(restored);
-        if (restored.folderId) setFolderId(restored.folderId);
-        setReviewTab("entity");
-      })
-      .catch(() => {
-        // Soft-fail: empty review until the user runs analyze.
-      });
+    restoreForFolder(scope.folderId);
     // folderId intentionally omitted: open/initialFolder drive restore; user folder changes bump generation separately
     // eslint-disable-next-line react-hooks/exhaustive-deps -- folder changes are handled by the select onChange
-  }, [open, initialFolderId, clearIfScopeMismatch, setProjection]);
+  }, [open, initialFolderId, clearIfScopeMismatch, restoreForFolder]);
 
   const approvedCount = projection?.approvedCount ?? 0;
 
@@ -132,7 +216,7 @@ export function CodexStructureExtractDialog({
     const projectId = getCurrentProjectId();
     const workspace = useWorkspaceStore.getState();
     if (!projectId || !workspace.activeWorkspacePath || !folderId) {
-      setError("プロジェクトまたはフォルダが未選択です");
+      setError(t("codex.structureReview.dialog.projectOrFolderRequired"));
       return;
     }
     const sceneNodes = getDescendantScenesInOrder(
@@ -140,12 +224,14 @@ export function CodexStructureExtractDialog({
       folderId,
     );
     if (sceneNodes.length === 0) {
-      setError("フォルダ配下に Scene がありません");
+      setError(t("codex.structureReview.dialog.noScenes"));
       return;
     }
 
     const generation = generationRef.current + 1;
     generationRef.current = generation;
+    const analysisSeq = analysisSeqRef.current + 1;
+    analysisSeqRef.current = analysisSeq;
     setAnalyzing(true);
     setError(null);
     clearProjection();
@@ -155,10 +241,13 @@ export function CodexStructureExtractDialog({
         getCurrentProjectId,
       );
       const projectTypes = await listCodexTypes(projectId);
+      // 画面の store は検索・種別で絞られうるので、解析の材料は DB のプロジェクト全体の Entry から作る
+      // （絞られた材料だと、Native の catalog の古さの検査が NEX_READ_SET_STALE で止める）。
+      const entries = await readCurrentCodexEntries(projectId);
       const catalogs = buildCodexStructureCatalogs({
         entries: entries.map((entry) => ({
           id: entry.id,
-          name: entry.name,
+          name: entry.name ?? null,
           aliases: entry.aliases,
           type: entry.type,
           version: entry.version,
@@ -199,7 +288,7 @@ export function CodexStructureExtractDialog({
         setError(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      if (generationRef.current === generation) {
+      if (analysisSeqRef.current === analysisSeq) {
         setAnalyzing(false);
       }
     }
@@ -211,21 +300,58 @@ export function CodexStructureExtractDialog({
     setApplying(true);
     setError(null);
     try {
+      let excludedCount = 0;
+      // 画面の store は検索・種別で絞られうるので、Apply の前の古さの検査には DB から読んだ
+      // プロジェクト全体の Entry を使う。読めなければ空にして、検査を飛ばす（従来どおり）。
+      const currentEntries = await readCurrentCodexEntries(projectId).catch(
+        () => [],
+      );
       const applied = await applyCodexStructureExtractionReview({
         projectId,
-        entries: entries.map((entry) => ({
-          id: entry.id,
-          version: entry.version,
-          aliases: entry.aliases,
-          type: entry.type,
-        })),
+        entries: currentEntries,
+        onEntityApprovalsExcluded: (excluded) => {
+          excludedCount = excluded.length;
+          toast.warning(
+            t("codex.structureReview.applyExcluded", {
+              count: excluded.length,
+              names: summarizeNames(excluded.map((item) => item.displayTitle)),
+            }),
+          );
+        },
       });
-      toast.success(`Codex 構造を ${applied} 件取り込みました`);
+      // 全部が外れて何も取り込まなかったときは、承認し直せるように review を残す。
+      if (applied === 0 && excludedCount > 0) return;
+      toast.success(
+        t("codex.structureReview.dialog.applied", { count: applied }),
+      );
+      void useCodexStore
+        .getState()
+        .loadEntries()
+        .catch(() => {});
       generationRef.current += 1;
       clearProjection();
       onOpenChange(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      // 同じ項目への patch の重なり・別名の条件の外れは、Apply の前に止めて理由を出す（打ち手 1）。
+      if (err instanceof CodexStructureApplyBlockedError) {
+        setError(
+          t(
+            err.kind === "same-entry-patch"
+              ? "codex.structureReview.applyBlocked.sameEntryPatch"
+              : "codex.structureReview.applyBlocked.surfaceAlias",
+            { names: summarizeNames(err.displayTitles) },
+          ),
+        );
+      } else {
+        const message = err instanceof Error ? err.message : String(err);
+        setError(
+          message.includes("NARRATIVE_REVIEW_ONLY")
+            ? t("codex.structureReview.applyBlocked.reviewOnly")
+            : message.includes("NARRATIVE_ENGINE_DISABLED")
+              ? t("codex.structureReview.applyBlocked.engineDisabled")
+              : message,
+        );
+      }
     } finally {
       setApplying(false);
     }
@@ -240,30 +366,75 @@ export function CodexStructureExtractDialog({
     onOpenChange(next);
   };
 
+  const handleEvidenceClick = (evidence: { sceneId?: string | null }) => {
+    if (!evidence.sceneId) return;
+    openEditorDocument(
+      {
+        target: { kind: "scene", documentId: evidence.sceneId },
+        mode: "pinned",
+        revealEditor: true,
+        focusEditor: false,
+        syncSceneContext: true,
+      },
+      defaultEditorNavigationPorts,
+    );
+    handleClose(false);
+  };
+
+  const statesCount =
+    (projection?.baseDetailCount ?? 0) + (projection?.phaseCount ?? 0);
+  const visibleReviewTab =
+    reviewTab === "states" && statesCount === 0 ? "entity" : reviewTab;
+  useEffect(() => {
+    if (reviewTab === "states" && statesCount === 0) {
+      setReviewTab("entity");
+    }
+  }, [reviewTab, statesCount]);
+
   return (
     <Dialog open={open} onOpenChange={handleClose}>
       <DialogContent
         className="flex max-h-[90vh] w-full max-w-3xl flex-col gap-3 overflow-hidden"
         data-testid="codex-structure-extract-dialog"
+        onOpenAutoFocus={() => {
+          returnFocusRef.current =
+            document.activeElement instanceof HTMLElement
+              ? document.activeElement
+              : null;
+        }}
+        onCloseAutoFocus={(event) => {
+          const target = returnFocusRef.current;
+          returnFocusRef.current = null;
+          if (target?.isConnected) {
+            event.preventDefault();
+            target.focus({ preventScroll: true });
+          }
+        }}
       >
         <DialogHeader>
-          <DialogTitle>Codex 構造抽出</DialogTitle>
+          <DialogTitle>{t("codex.structureReview.dialog.title")}</DialogTitle>
         </DialogHeader>
 
         <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
           <label className="flex flex-col gap-1 text-xs">
-            <span className="text-muted-foreground">対象フォルダ</span>
+            <span className="text-muted-foreground">
+              {t("codex.structureReview.dialog.targetFolder")}
+            </span>
             <select
               className="rounded border border-input bg-background px-2 py-1.5 text-sm"
               value={folderId}
               onChange={(event) => {
                 generationRef.current += 1;
-                setFolderId(event.target.value);
+                const nextFolderId = event.target.value;
+                setFolderId(nextFolderId);
                 clearProjection();
+                restoreForFolder(nextFolderId);
               }}
               data-testid="codex-structure-folder-select"
             >
-              <option value="">選択してください</option>
+              <option value="">
+                {t("codex.structureReview.dialog.selectFolder")}
+              </option>
               {folders.map((folder) => (
                 <option key={folder.id} value={folder.id}>
                   {folder.title}
@@ -271,10 +442,26 @@ export function CodexStructureExtractDialog({
               ))}
             </select>
           </label>
+          {!japaneseProject && (
+            <p
+              className="text-xs text-muted-foreground"
+              data-testid="codex-structure-unsupported-language"
+            >
+              {t("codex.structureReview.unsupportedLanguage")}
+            </p>
+          )}
 
           {error && (
             <p className="text-xs text-destructive" role="alert">
               {error}
+            </p>
+          )}
+          {applyBlockedMessage && (
+            <p
+              className="text-xs text-muted-foreground"
+              data-testid="codex-structure-apply-blocked"
+            >
+              {t(applyBlockedMessage)}
             </p>
           )}
 
@@ -286,6 +473,21 @@ export function CodexStructureExtractDialog({
               entityCount={projection?.entityCount ?? 0}
               relationCount={projection?.relationCount ?? 0}
               unresolvedCount={projection?.unresolvedCount ?? 0}
+              skippedRelationalTerms={projection?.skippedRelationalTerms}
+            />
+          )}
+
+          {projection?.carryover && (
+            <CodexStructureCarryoverNote notice={projection.carryover} />
+          )}
+
+          {projection && (
+            <CodexStructureFoldedDismissals
+              key={projection.runId}
+              surfaces={projection.foldedDismissedSurfaces}
+              unavailable={projection.dismissalsUnavailable === true}
+              onRestore={onRestoreDismissedCandidates}
+              dismissedKeys={dismissedCandidateKeys}
             />
           )}
 
@@ -302,7 +504,9 @@ export function CodexStructureExtractDialog({
                   onClick={() => setReviewTab("entity")}
                   data-testid="codex-structure-tab-entity"
                 >
-                  Entity ({projection.entityCount})
+                  {t("codex.structureReview.dialog.entityTab", {
+                    count: projection.entityCount,
+                  })}
                 </button>
                 <button
                   type="button"
@@ -314,28 +518,37 @@ export function CodexStructureExtractDialog({
                   onClick={() => setReviewTab("relation")}
                   data-testid="codex-structure-tab-relation"
                 >
-                  Relation ({projection.relationCount})
+                  {t("codex.structureReview.dialog.relationTab", {
+                    count: projection.relationCount,
+                  })}
                 </button>
-                <button
-                  type="button"
-                  className={`rounded px-2 py-1 text-xs ${
-                    reviewTab === "states"
-                      ? "bg-accent font-medium"
-                      : "text-muted-foreground hover:bg-accent/50"
-                  }`}
-                  onClick={() => setReviewTab("states")}
-                  data-testid="codex-structure-tab-states"
-                >
-                  States & Phases (
-                  {(projection.baseDetailCount ?? 0) +
-                    (projection.phaseCount ?? 0)}
-                  )
-                </button>
+                {statesCount > 0 && (
+                  <button
+                    type="button"
+                    className={`rounded px-2 py-1 text-xs ${
+                      reviewTab === "states"
+                        ? "bg-accent font-medium"
+                        : "text-muted-foreground hover:bg-accent/50"
+                    }`}
+                    onClick={() => setReviewTab("states")}
+                    data-testid="codex-structure-tab-states"
+                  >
+                    {t("codex.structureReview.dialog.statesTab", {
+                      count: statesCount,
+                    })}
+                  </button>
+                )}
               </div>
-              {reviewTab === "entity" ? (
-                <CodexEntityProposalReview boundToStore />
-              ) : reviewTab === "relation" ? (
-                <CodexRelationProposalReview boundToStore />
+              {visibleReviewTab === "entity" ? (
+                <CodexEntityProposalReview
+                  boundToStore
+                  onEvidenceClick={handleEvidenceClick}
+                />
+              ) : visibleReviewTab === "relation" ? (
+                <CodexRelationProposalReview
+                  boundToStore
+                  onEvidenceClick={handleEvidenceClick}
+                />
               ) : (
                 <CodexStatePhaseReview boundToStore />
               )}
@@ -350,13 +563,19 @@ export function CodexStructureExtractDialog({
             onClick={() => handleClose(false)}
             disabled={analyzing || applying}
           >
-            閉じる
+            {t("codex.structureReview.dialog.close")}
           </button>
           <button
             type="button"
             className="inline-flex items-center gap-1.5 rounded bg-primary px-3 py-1.5 text-sm text-primary-foreground disabled:opacity-50"
             onClick={() => void handleAnalyze()}
-            disabled={!folderId || analyzing || applying}
+            disabled={
+              !folderId ||
+              !japaneseProject ||
+              !extractionAllowed ||
+              analyzing ||
+              applying
+            }
             data-testid="codex-structure-analyze"
           >
             {analyzing ? (
@@ -364,16 +583,22 @@ export function CodexStructureExtractDialog({
             ) : (
               <Sparkles className="h-3.5 w-3.5" />
             )}
-            解析
+            {t("codex.structureReview.dialog.analyze")}
           </button>
           <button
             type="button"
             className="rounded bg-primary px-3 py-1.5 text-sm text-primary-foreground disabled:opacity-50"
             onClick={() => void handleApply()}
-            disabled={approvedCount === 0 || analyzing || applying}
+            disabled={
+              approvedCount === 0 || !applyAllowed || analyzing || applying
+            }
             data-testid="codex-structure-apply"
           >
-            {applying ? "適用中…" : `適用 (${approvedCount})`}
+            {applying
+              ? t("codex.structureReview.dialog.applying")
+              : t("codex.structureReview.dialog.apply", {
+                  count: approvedCount,
+                })}
           </button>
         </DialogFooter>
       </DialogContent>

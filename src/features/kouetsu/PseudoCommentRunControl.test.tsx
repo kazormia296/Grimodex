@@ -57,7 +57,7 @@ vi.mock("@/features/project/contextAtoms", () => ({
   fetchProjectContext: () => Promise.resolve(null),
 }));
 vi.mock("@/prompts/index", () => ({
-  getPromptCatalog: () => ({ postEffect: { pseudoCommentSystem: "SYS" } }),
+  loadPostEffectPrompts: async () => ({ pseudoCommentSystem: "SYS" }),
 }));
 // buildPseudoCommentPayload は db に触れるため差し替え。ペルソナ集合・brief
 // 解決などのヘルパは実物を使う（persona select / disable 判定を実挙動で検証）。

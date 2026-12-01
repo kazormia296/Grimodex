@@ -267,7 +267,42 @@ export interface ReviewBundleProposalApplication {
   readonly compensatesApplicationId: string | null;
 }
 
-export interface ReviewBundleProposal {
+/**
+ * Native's bulk-approval judgement for one proposal (BAO/1). Present for
+ * current Chronicle reviews only; the review screen shows it and never
+ * computes the condition itself.
+ */
+export type ChronicleBulkApprovalReasonCode =
+  | "approved"
+  | "rejected"
+  | "held"
+  | "deferred"
+  | "status-other"
+  | "applied"
+  | "set-applied"
+  | "edited"
+  | "probable-duplicate"
+  | "plan-unavailable"
+  | "evidence-unverified"
+  | "r0-material-unavailable"
+  | "r1-narrative-frame"
+  | "r2-attribution"
+  | "r3-significance"
+  | "r4-actuality"
+  | "already-nonsecret"
+  | "reveal-scene-unresolved"
+  | "scope-authority-unavailable"
+  | "semantic-epoch-missing"
+  | "parent-seal-missing"
+  | "proposal-not-found"
+  | "revision-changed";
+
+export interface ChronicleBulkApproval {
+  readonly eligible: boolean;
+  readonly reasons: readonly ChronicleBulkApprovalReasonCode[];
+}
+
+export interface ReviewBundleProposal extends Partial<RedecideStatus> {
   readonly proposalId: string;
   readonly proposalSetId: string;
   readonly proposalKey: string;
@@ -283,6 +318,8 @@ export interface ReviewBundleProposal {
   readonly latestDecision: ReviewBundleLatestDecision | null;
   /** Present when Native already applied this proposal (partial Apply / cold-start). */
   readonly application?: ReviewBundleProposalApplication | null;
+  /** Native's bulk-approval judgement; current Chronicle reviews only. */
+  readonly bulkApproval?: ChronicleBulkApproval;
 }
 
 /** Explicit CAS mode for carrying an existing envelope to a new revision. */
@@ -656,6 +693,90 @@ export async function narrativeExtractionCreateRun(
   });
 }
 
+export interface CodexCatalogRevision {
+  readonly sourceKind: "codex-catalog";
+  readonly sourceKey: string;
+  readonly revisionToken: string;
+}
+
+/**
+ * The Native revision token of the Project's Codex catalog Source
+ * (`project:codex-catalog:<projectId>`), computed by the resolver that checks
+ * a ReadSet on save and Apply (DR-CSX-1). Renderer code must not derive it.
+ */
+export async function narrativeExtractionResolveCodexCatalogRevision(
+  payload: { readonly projectId: string },
+  binding: NarrativeExtractionWorkspaceBinding,
+): Promise<CodexCatalogRevision> {
+  const workspaceBinding = assertNarrativeExtractionWorkspaceBinding(binding);
+  return invoke<CodexCatalogRevision>(
+    "narrative_extraction_resolve_codex_catalog_revision",
+    { payload: { projectId: payload.projectId }, workspaceBinding },
+  );
+}
+
+/** 結び方（参照番号ではなく Codex の項目の ID）。 */
+export type CodexCarryoverBinding =
+  | { readonly kind: "create-new" }
+  | { readonly kind: "bind-existing"; readonly entryId: string }
+  | { readonly kind: "unresolved"; readonly entryIds: readonly string[] };
+
+/** 種類（参照番号ではなく slug）。 */
+export type CodexCarryoverType =
+  | { readonly status: "resolved"; readonly slug: string }
+  | { readonly status: "ambiguous"; readonly slugs: readonly string[] }
+  | { readonly status: "unresolved" };
+
+/** 前の構造抽出の解析で作者がした判断 1 件。 */
+export interface CodexCarryoverJudgment {
+  /** 最初の版の形。 */
+  readonly key: {
+    readonly surface: string;
+    readonly binding: CodexCarryoverBinding;
+    readonly type: CodexCarryoverType;
+  };
+  readonly decision: "approved" | "rejected" | "deferred" | "held" | null;
+  /** 直していない欄は無い。 */
+  readonly edits: {
+    readonly canonicalName?: string;
+    readonly summary?: string | null;
+    readonly type?: CodexCarryoverType;
+    readonly aliases?: readonly string[];
+    readonly addSurfaceAlias?: boolean;
+    readonly binding?: CodexCarryoverBinding;
+  };
+  readonly source: {
+    readonly runId: string;
+    readonly proposalId: string;
+    /** 決定も直しも、前の引き継ぎが写したものだけ。 */
+    readonly carried: boolean;
+  };
+}
+
+export interface CodexCarryoverSource {
+  readonly latestRunId: string | null;
+  readonly judgments: readonly CodexCarryoverJudgment[];
+  readonly truncated: boolean;
+}
+
+/**
+ * 同じ作品・同じフォルダの前の解析で作者がした判断を読む（読み取りだけ）。
+ * confirmedRef=nir1-d2a-codex-carryover-read-proposal/1#caller-profile-egress
+ */
+export async function narrativeExtractionCodexCarryoverSource(
+  payload: { readonly projectId: string; readonly folderId: string },
+  binding: NarrativeExtractionWorkspaceBinding,
+): Promise<CodexCarryoverSource> {
+  const workspaceBinding = assertNarrativeExtractionWorkspaceBinding(binding);
+  return invoke<CodexCarryoverSource>(
+    "narrative_extraction_codex_carryover_source",
+    {
+      payload: { projectId: payload.projectId, folderId: payload.folderId },
+      workspaceBinding,
+    },
+  );
+}
+
 export async function narrativeExtractionGetRun(
   payload: RunRefPayload,
 ): Promise<NarrativeExtractionRunProjection> {
@@ -755,6 +876,30 @@ export async function narrativeExtractionAppendHumanDecision(
   );
 }
 
+/**
+ * Chronicle "bulk approve" (BAO/1): per proposal, one Native transaction that
+ * writes the unsealed Human-derived child and its Human approval. The Chronicle
+ * review screen's "bulk approve" button calls it with the Native-judged targets.
+ */
+export async function narrativeExtractionChronicleBulkApprove(
+  payload: ChronicleBulkApprovePayload,
+): Promise<ChronicleBulkApproveResult> {
+  return invoke<ChronicleBulkApproveResult>(
+    "narrative_extraction_chronicle_bulk_approve",
+    { payload },
+  );
+}
+
+/** Reapprove an applied proposal after its Chronicle event was removed. */
+export async function narrativeExtractionReapproveAppliedProposals(
+  payload: ReapproveAppliedProposalsPayload,
+): Promise<ReapproveAppliedProposalsResult> {
+  return invoke<ReapproveAppliedProposalsResult>(
+    "narrative_extraction_reapprove_applied_proposals",
+    { payload },
+  );
+}
+
 export async function narrativeExtractionReviseAndDecide(
   payload: ReviseAndDecidePayload,
 ): Promise<ReviseAndDecideResult> {
@@ -772,6 +917,76 @@ export async function narrativeExtractionReviseAndDecideAsHuman(
     "narrative_extraction_revise_and_decide_as_human",
     { payload },
   );
+}
+
+export interface ChronicleBulkApproveTarget {
+  readonly proposalId: string;
+  /** The proposal's current revision the author was shown. */
+  readonly revisionId: string;
+}
+
+/**
+ * The author-shown targets only. Native judges each one again; it takes no
+ * content, secret value, actor or request identity from the renderer.
+ */
+export interface ChronicleBulkApprovePayload {
+  readonly projectId: string;
+  readonly runId: string;
+  readonly targets: readonly ChronicleBulkApproveTarget[];
+}
+
+export interface ChronicleBulkApproveResult {
+  /** `revisionId` is the new Human-derived (unsealed) child that was approved. */
+  readonly approved: readonly {
+    readonly proposalId: string;
+    readonly revisionId: string;
+    readonly decisionId: string;
+  }[];
+  /** Not (or no longer) a target; nothing was written for these. */
+  readonly skipped: readonly {
+    readonly proposalId: string;
+    readonly reasons: readonly ChronicleBulkApprovalReasonCode[];
+  }[];
+  /** Rolled back as a whole; `code` is the stable `NEX_...` error code. */
+  readonly failed: readonly {
+    readonly proposalId: string;
+    readonly code: string;
+  }[];
+  /** Shutdown or a workspace switch stopped the run between proposals. */
+  readonly stopped: boolean;
+}
+
+export type ReapproveAppliedProposalSkipReasonCode =
+  | "proposal-not-found"
+  | "no-application"
+  | "revision-changed"
+  | "already-approved"
+  | "not-removal-rejection"
+  | "event-missing";
+
+export interface ReapproveAppliedProposalsPayload {
+  readonly projectId: string;
+  readonly targets: readonly {
+    readonly proposalId: string;
+    readonly revisionId: string;
+  }[];
+}
+
+export interface ReapproveAppliedProposalsResult {
+  readonly approved: readonly {
+    readonly proposalId: string;
+    readonly revisionId: string;
+    readonly decisionId: string;
+  }[];
+  readonly skipped: readonly {
+    readonly proposalId: string;
+    readonly reasons: readonly ReapproveAppliedProposalSkipReasonCode[];
+  }[];
+  readonly failed: readonly {
+    readonly proposalId: string;
+    readonly code: string;
+  }[];
+  readonly stopped: boolean;
 }
 
 /** Native-owned C2B writer for Chronicle Human title/secret edits. */
@@ -855,6 +1070,152 @@ export async function narrativeExtractionIsRunResumableForReview(
   );
 }
 
+/**
+ * The Scene -> Proposals read (SRA/1 R1-R3). `limit` above Native's cap
+ * (`SCENE_PROPOSALS_PAGE_MAX`, 50) is cut to it; the applied size comes back
+ * as `limit` on the page.
+ */
+export interface ListSceneProposalsPayload {
+  readonly projectId: string;
+  readonly sceneId: string;
+  /** The previous page's `nextCursor`; absent for the first page. */
+  readonly cursor?: string;
+  readonly limit?: number;
+}
+
+export type SceneProposalReviewState =
+  | "unreviewed"
+  | "approved"
+  | "rejected"
+  | "held"
+  | "deferred"
+  | "other";
+
+/** The state of the Sources the revision was read from. */
+export type SceneProposalSourceState = "fresh" | "stale" | "unknown";
+
+/** Whether the proposal's current revision is in the Chronicle. */
+export type SceneProposalChronicleState = "not-applied" | "applied";
+
+/** The sealed duplicate judgement of extraction time (`unknown`: plan unreadable). */
+export type SceneProposalDuplicateSuspicion = "none" | "probable" | "unknown";
+
+/**
+ * Why a revision stays out of Related Scenes whatever Scene is being written.
+ * Native's wording, shown as is; never computed by the screen.
+ */
+export type SceneProposalReasonCode =
+  | "not-approved"
+  | "material-unavailable"
+  | "binding-invalid"
+  | "secret"
+  | "contract-unclassified"
+  | "scope-control-unclassified"
+  | "material-authority-unavailable"
+  | "scope-unresolved"
+  | "scope-unsupported"
+  | "evidence-mismatch"
+  | "source-stale"
+  | "source-unverified"
+  | "scene-dependent";
+
+export interface SceneProposalEvidence {
+  /** The Scene the quote is from (the requested Scene). */
+  readonly sceneId: string;
+  /** The quote the revision's sealed record holds; never the Scene body. */
+  readonly quote: string;
+}
+
+export interface SceneProposalRelatedUse {
+  /** No static reason keeps the revision out of Related Scenes. */
+  readonly likely: boolean;
+  readonly reasons: readonly SceneProposalReasonCode[];
+}
+
+export interface RedecideStatus {
+  readonly rejectedBy: "event-removed" | null;
+  readonly removedVia:
+    | "screen-delete"
+    | "undo-redo"
+    | "snapshot-restore"
+    | "commit-undo"
+    | "mcp-delete"
+    | "agent-delete"
+    | null;
+  readonly rejectedAt: string | null;
+  readonly reapproval: {
+    readonly available: boolean;
+    readonly reason: ReapproveAppliedProposalSkipReasonCode | null;
+  };
+}
+
+export interface SceneProposalItem extends RedecideStatus {
+  readonly proposalId: string;
+  /** The proposal's current revision. */
+  readonly revisionId: string;
+  readonly title: string | null;
+  /** This Scene's evidence quotes (at most 16). */
+  readonly evidence: readonly SceneProposalEvidence[];
+  readonly evidenceTruncated: boolean;
+  /** The other Scenes the evidence spans, sorted. */
+  readonly otherSceneIds: readonly string[];
+  readonly reviewState: SceneProposalReviewState;
+  readonly sourceState: SceneProposalSourceState;
+  readonly chronicleState: SceneProposalChronicleState;
+  readonly probableDuplicate: SceneProposalDuplicateSuspicion;
+  readonly relatedUse: SceneProposalRelatedUse;
+}
+
+export interface SceneProposalPage {
+  readonly items: readonly SceneProposalItem[];
+  /** Pass it back as `cursor`; null on the last page. */
+  readonly nextCursor: string | null;
+  /** The page size Native applied. */
+  readonly limit: number;
+}
+
+export async function narrativeExtractionListSceneProposals(
+  payload: ListSceneProposalsPayload,
+): Promise<SceneProposalPage> {
+  return invoke<SceneProposalPage>(
+    "narrative_extraction_list_scene_proposals",
+    {
+      payload,
+    },
+  );
+}
+
+export type ListRedecidableProposalsPayload = Omit<
+  ListSceneProposalsPayload,
+  "sceneId"
+>;
+
+export interface RedecidableProposalItem {
+  readonly proposalId: string;
+  readonly revisionId: string;
+  readonly title: string | null;
+  readonly evidenceSceneIds: readonly string[];
+  readonly evidenceSceneIdsTruncated: boolean;
+  readonly rejectedAt: string;
+  readonly removedVia: RedecideStatus["removedVia"];
+}
+
+export interface RedecidableProposalPage {
+  readonly items: readonly RedecidableProposalItem[];
+  readonly total: number;
+  readonly nextCursor: string | null;
+  readonly limit: number;
+}
+
+export async function narrativeExtractionListRedecidableProposals(
+  payload: ListRedecidableProposalsPayload,
+): Promise<RedecidableProposalPage> {
+  return invoke<RedecidableProposalPage>(
+    "narrative_extraction_list_redecidable_proposals",
+    { payload },
+  );
+}
+
 export async function narrativeExtractionListChronicleTaskResumeCandidates(
   payload: ListChronicleTaskResumeCandidatesPayload,
 ): Promise<readonly ChronicleTaskResumeCandidate[]> {
@@ -862,4 +1223,284 @@ export async function narrativeExtractionListChronicleTaskResumeCandidates(
     "narrative_extraction_list_chronicle_task_resume_candidates",
     { payload },
   );
+}
+
+/**
+ * Closed vocabularies the maintenance Inbox wire is read against. A value
+ * outside them becomes `"unrecognized"` instead of being guessed at
+ * (fail-closed): the structure-health counts never fold an unknown value into
+ * a known bucket.
+ */
+export const MAINTENANCE_INBOX_ENTRY_KINDS = [
+  "consumer-freshness",
+  "terminal-failure",
+] as const;
+/**
+ * Known `consumer_kind` strings. Copied from `consumerKinds` in
+ * policies/narrative/narrative-consumer-contract.json (declared, reserved and
+ * not-yet-modelled alike, 11 kinds) plus the synthetic
+ * `narrative-maintenance-failure` of terminal-failure rows. Native does not
+ * validate the vocabulary, so a string outside this set becomes
+ * `"unrecognized"` and is counted as an unreadable item, never dropped.
+ * nativeApi.maintenanceInbox.test.ts pins this list against the contract.
+ */
+export const MAINTENANCE_INBOX_CONSUMER_KINDS = [
+  "narrative-extraction-run",
+  "proposal-revision",
+  "extraction-artifact",
+  "application",
+  "application-contribution",
+  "derived-projection",
+  "semantic-index",
+  "narrative-ir-revision",
+  "related-scenes-materialization",
+  "chat-context-materialization",
+  "structure-health-diagnostic",
+  "narrative-maintenance-failure",
+] as const;
+export const MAINTENANCE_INBOX_EVIDENCE_FRESHNESS = [
+  "fresh",
+  "stale",
+  "source-missing",
+  "anchor-mismatch",
+  "read-set-drift",
+  "unknown",
+] as const;
+
+export type MaintenanceInboxEntryKind =
+  | (typeof MAINTENANCE_INBOX_ENTRY_KINDS)[number]
+  | "unrecognized";
+export type MaintenanceInboxConsumerKind =
+  | (typeof MAINTENANCE_INBOX_CONSUMER_KINDS)[number]
+  | "unrecognized";
+/** `null`: the row carries no freshness (a terminal-failure row). */
+export type MaintenanceInboxEvidenceFreshness =
+  | (typeof MAINTENANCE_INBOX_EVIDENCE_FRESHNESS)[number]
+  | "unrecognized"
+  | null;
+
+/**
+ * Allow-listed Inbox fields exposed to renderer callers.
+ * Free text (`attention.reason`), actor / request identities, payload digests
+ * and observation rows ride on the wire but are deliberately never read here.
+ */
+export interface MaintenanceInboxEntry {
+  readonly entryKind: MaintenanceInboxEntryKind;
+  readonly consumerKind: MaintenanceInboxConsumerKind;
+  readonly evidenceFreshness: MaintenanceInboxEvidenceFreshness;
+  readonly attentionApplies: boolean;
+}
+
+function pickKnown<const T extends readonly string[]>(
+  value: unknown,
+  known: T,
+): T[number] | "unrecognized" {
+  return typeof value === "string" &&
+    (known as readonly string[]).includes(value)
+    ? (value as T[number])
+    : "unrecognized";
+}
+
+/**
+ * Validate the snake_case Inbox wire and project it onto the allow-listed
+ * camelCase shape. Throws when the wire is not an array; an element that is
+ * not an object, or a vocabulary field that is missing or unknown, becomes
+ * `"unrecognized"` rather than an error.
+ */
+export function parseMaintenanceInbox(
+  raw: unknown,
+): readonly MaintenanceInboxEntry[] {
+  if (!Array.isArray(raw)) {
+    throw new Error("narrative_maintenance_inbox_list: expected an array");
+  }
+  return raw.map((row: unknown): MaintenanceInboxEntry => {
+    const record =
+      typeof row === "object" && row !== null
+        ? (row as Readonly<Record<string, unknown>>)
+        : {};
+    const entryKind = pickKnown(
+      record["entry_kind"],
+      MAINTENANCE_INBOX_ENTRY_KINDS,
+    );
+    return {
+      entryKind,
+      consumerKind: pickKnown(
+        record["consumer_kind"],
+        MAINTENANCE_INBOX_CONSUMER_KINDS,
+      ),
+      // A terminal-failure row has no freshness by construction; ignore
+      // whatever the wire carries for it.
+      evidenceFreshness:
+        entryKind === "terminal-failure"
+          ? null
+          : pickKnown(
+              record["evidence_freshness"],
+              MAINTENANCE_INBOX_EVIDENCE_FRESHNESS,
+            ),
+      attentionApplies: record["attention_applies"] === true,
+    };
+  });
+}
+
+/**
+ * Read-only list of what maintenance is watching, for the structure-health
+ * counts. Sends only `{ projectId }`; Native stamps the clock itself.
+ */
+export async function narrativeMaintenanceInboxList(payload: {
+  readonly projectId: string;
+}): Promise<readonly MaintenanceInboxEntry[]> {
+  const raw = await invoke<unknown>("narrative_maintenance_inbox_list", {
+    payload: { projectId: payload.projectId },
+  });
+  return parseMaintenanceInbox(raw);
+}
+
+/** Read-only count of stale proposals for the Work Layer header. */
+export async function narrativeMaintenanceStaleProposalCount(payload: {
+  readonly projectId: string;
+}): Promise<number> {
+  const raw = await invoke<unknown>(
+    "narrative_maintenance_stale_proposal_count",
+    { payload: { projectId: payload.projectId } },
+  );
+  if (
+    raw === null ||
+    typeof raw !== "object" ||
+    !Number.isSafeInteger((raw as { count?: unknown }).count) ||
+    (raw as { count: number }).count < 0
+  ) {
+    throw new Error(
+      "narrative_maintenance_stale_proposal_count: expected a non-negative safe integer count",
+    );
+  }
+  return (raw as { count: number }).count;
+}
+
+export type MaintenanceHealthFreshness =
+  | "stale"
+  | "source-missing"
+  | "anchor-mismatch"
+  | "read-set-drift"
+  | "unknown";
+
+export interface MaintenanceHealthSummary {
+  readonly proposalsChecked: number;
+  readonly proposalsStale: number;
+  readonly staleBreakdown: Record<MaintenanceHealthFreshness, number>;
+  readonly maintenanceStopped: number;
+  readonly unrecognized: number;
+}
+
+/** Read aggregate maintenance health counts without loading Inbox rows. */
+export async function narrativeMaintenanceHealthSummary(payload: {
+  readonly projectId: string;
+}): Promise<MaintenanceHealthSummary> {
+  const command = "narrative_maintenance_health_summary";
+  const raw = await invoke<unknown>(command, {
+    payload: { projectId: payload.projectId },
+  });
+  const isRecord = (
+    value: unknown,
+  ): value is Readonly<Record<string, unknown>> =>
+    typeof value === "object" && value !== null && !Array.isArray(value);
+  const freshnessKinds: readonly MaintenanceHealthFreshness[] = [
+    "stale",
+    "source-missing",
+    "anchor-mismatch",
+    "read-set-drift",
+    "unknown",
+  ];
+  if (!isRecord(raw) || !isRecord(raw.staleBreakdown)) {
+    throw new Error(`${command}: expected non-negative safe-integer counts`);
+  }
+  const staleBreakdown = raw.staleBreakdown;
+  if (
+    !Number.isSafeInteger(raw.proposalsChecked) ||
+    (raw.proposalsChecked as number) < 0 ||
+    !Number.isSafeInteger(raw.proposalsStale) ||
+    (raw.proposalsStale as number) < 0 ||
+    !Number.isSafeInteger(raw.maintenanceStopped) ||
+    (raw.maintenanceStopped as number) < 0 ||
+    !Number.isSafeInteger(raw.unrecognized) ||
+    (raw.unrecognized as number) < 0 ||
+    freshnessKinds.some(
+      (kind) =>
+        !Number.isSafeInteger(staleBreakdown[kind]) ||
+        (staleBreakdown[kind] as number) < 0,
+    )
+  ) {
+    throw new Error(`${command}: expected non-negative safe-integer counts`);
+  }
+  return {
+    proposalsChecked: raw.proposalsChecked as number,
+    proposalsStale: raw.proposalsStale as number,
+    staleBreakdown: Object.fromEntries(
+      freshnessKinds.map((kind) => [kind, staleBreakdown[kind] as number]),
+    ) as Record<MaintenanceHealthFreshness, number>,
+    maintenanceStopped: raw.maintenanceStopped as number,
+    unrecognized: raw.unrecognized as number,
+  };
+}
+
+export interface StaleProposalSceneCount {
+  readonly sceneId: string;
+  readonly proposalCount: number;
+}
+
+export interface StaleProposalScenesPage {
+  readonly scenes: readonly StaleProposalSceneCount[];
+  readonly withoutSceneCount: number;
+  readonly nextCursor?: string;
+}
+
+/** Read-only scene counts for stale proposals in one project. */
+export async function narrativeMaintenanceStaleProposalScenes(payload: {
+  readonly projectId: string;
+  readonly cursor?: string;
+  readonly limit?: number;
+}): Promise<StaleProposalScenesPage> {
+  const raw = await invoke<unknown>(
+    "narrative_maintenance_stale_proposal_scenes",
+    { payload },
+  );
+  const isRecord = (
+    value: unknown,
+  ): value is Readonly<Record<string, unknown>> =>
+    typeof value === "object" && value !== null && !Array.isArray(value);
+  if (
+    !isRecord(raw) ||
+    !Array.isArray(raw.scenes) ||
+    !Number.isSafeInteger(raw.withoutSceneCount) ||
+    (raw.withoutSceneCount as number) < 0 ||
+    (raw.nextCursor !== undefined &&
+      (typeof raw.nextCursor !== "string" || raw.nextCursor.length === 0))
+  ) {
+    throw new Error(
+      "narrative_maintenance_stale_proposal_scenes: expected a scene-count page",
+    );
+  }
+
+  const scenes = raw.scenes.map((scene): StaleProposalSceneCount => {
+    if (
+      !isRecord(scene) ||
+      typeof scene.sceneId !== "string" ||
+      scene.sceneId.length === 0 ||
+      !Number.isSafeInteger(scene.proposalCount) ||
+      (scene.proposalCount as number) < 1
+    ) {
+      throw new Error(
+        "narrative_maintenance_stale_proposal_scenes: expected scene counts",
+      );
+    }
+    return {
+      sceneId: scene.sceneId,
+      proposalCount: scene.proposalCount as number,
+    };
+  });
+  const nextCursor = raw.nextCursor as string | undefined;
+  return {
+    scenes,
+    withoutSceneCount: raw.withoutSceneCount as number,
+    ...(nextCursor === undefined ? {} : { nextCursor }),
+  };
 }

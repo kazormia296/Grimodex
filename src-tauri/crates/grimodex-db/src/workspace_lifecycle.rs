@@ -5,11 +5,13 @@
 //! workers, while the existing `WorkspaceState::switching` flag is exposed as
 //! a compatibility view over the same core storage.
 
+use crate::nir1_generation::history_context::DurableWorkspaceIdentity;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, Mutex, MutexGuard};
 use thiserror::Error;
 
 pub const DELIVERY_CAPACITY: usize = 256;
@@ -95,23 +97,62 @@ pub struct LifecycleDiagnostic {
     pub root_operation_id: Option<OperationId>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct LiveBinding {
     /// The canonical workspace locator captured at admission time.
-    pub locator: String,
+    pub locator: Arc<str>,
     /// Durable workspace identity. A path or display name is not sufficient.
-    pub workspace_id: String,
+    pub workspace_id: Arc<str>,
     /// Process-local authority instance. Reopening the same file creates a new
     /// value, so a reopened authority is never an `Unchanged` binding.
     pub authority_instance: u64,
     /// Monotonic generation for restore/recovery handoff.
     pub recovery_generation: u64,
+    /// Native-only identity of the opened main DB; never part of the wire shape.
+    #[serde(skip)]
+    database_file_identity: Option<Arc<str>>,
+    /// Native-only durable workspace identity (workspace id digest and
+    /// canonical locator digest), computed once when the workspace becomes
+    /// Ready. `None` means unavailable. Never part of the wire shape, of
+    /// `workspace_binding_digest`, or of binding equality.
+    #[serde(skip)]
+    durable_workspace_identity: Option<Arc<DurableWorkspaceIdentity>>,
+}
+
+/// Equality is the identity the lifecycle has always compared: the wire
+/// fields and the opened main DB file. The durable workspace identity is a
+/// value derived once at Ready from the workspace id and the root, so it is
+/// deliberately not compared (a re-derivation must not change whether two
+/// bindings are "the same binding").
+impl PartialEq for LiveBinding {
+    fn eq(&self, other: &Self) -> bool {
+        self.locator == other.locator
+            && self.workspace_id == other.workspace_id
+            && self.authority_instance == other.authority_instance
+            && self.recovery_generation == other.recovery_generation
+            && self.database_file_identity == other.database_file_identity
+    }
+}
+
+impl Eq for LiveBinding {}
+
+impl fmt::Debug for LiveBinding {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LiveBinding")
+            .field("locator", &self.locator)
+            .field("workspace_id", &self.workspace_id)
+            .field("authority_instance", &self.authority_instance)
+            .field("recovery_generation", &self.recovery_generation)
+            .finish()
+    }
 }
 
 fn same_binding_identity(left: &LiveBinding, right: &LiveBinding) -> bool {
     left.locator == right.locator
         && left.workspace_id == right.workspace_id
         && left.authority_instance == right.authority_instance
+        && left.database_file_identity == right.database_file_identity
 }
 
 impl LiveBinding {
@@ -122,11 +163,55 @@ impl LiveBinding {
         recovery_generation: u64,
     ) -> Self {
         Self {
-            locator: locator.into(),
-            workspace_id: workspace_id.into(),
+            locator: Arc::<str>::from(locator.into()),
+            workspace_id: Arc::<str>::from(workspace_id.into()),
             authority_instance,
             recovery_generation,
+            database_file_identity: None,
+            durable_workspace_identity: None,
         }
+    }
+
+    /// Attach the Native-only durable workspace identity computed at Ready
+    /// (`DurableWorkspaceIdentity::from_workspace_root`). `None` records that
+    /// it was unavailable. The wire shape is unchanged.
+    #[doc(hidden)]
+    pub fn with_durable_workspace_identity(
+        mut self,
+        identity: Option<DurableWorkspaceIdentity>,
+    ) -> Self {
+        self.durable_workspace_identity = identity.map(Arc::new);
+        self
+    }
+
+    /// The durable workspace identity captured at Ready, if it was available.
+    pub fn durable_workspace_identity(&self) -> Option<&DurableWorkspaceIdentity> {
+        self.durable_workspace_identity.as_deref()
+    }
+
+    /// Attach Native-only main-DB identity without changing serialized bindings.
+    #[doc(hidden)]
+    pub fn with_main_database_file_identity(mut self, identity: String) -> Self {
+        self.database_file_identity = Some(Arc::from(identity));
+        self
+    }
+
+    /// Test whether this internal binding came from the supplied opened DB file.
+    #[doc(hidden)]
+    pub fn matches_main_database_file_identity(&self, identity: &str) -> bool {
+        self.database_file_identity.as_deref() == Some(identity)
+    }
+
+    /// Whether both internal bindings identify the same opened main DB file.
+    #[doc(hidden)]
+    pub fn same_main_database_file(&self, other: &Self) -> bool {
+        matches!(
+            (
+                self.database_file_identity.as_deref(),
+                other.database_file_identity.as_deref()
+            ),
+            (Some(left), Some(right)) if left == right
+        )
     }
 }
 
@@ -170,6 +255,148 @@ impl LifecycleSnapshot {
             | LifecycleState::Transition { .. }
             | LifecycleState::RecoveryRequired { .. }
             | LifecycleState::Closed => None,
+        }
+    }
+}
+
+/// A lifecycle state edge published by the shared Core seam.
+///
+/// Edges are derived once per Core lock span from the state captured when the
+/// lock was taken and the state left when it is released. Revision-only
+/// changes (quarantine fences, background descriptor completion, stage
+/// changes) are not edges.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum LifecycleEdge {
+    /// An Open/Restore/Recover transition owns the Core at `revision`.
+    TransitionAdmitted {
+        operation_id: OperationId,
+        kind: AdmissionKind,
+        revision: StateRevision,
+    },
+    /// A new exact Ready entry: the Core entered `Ready(binding)` from any
+    /// other state or binding.
+    ReadyPublished {
+        binding: LiveBinding,
+        revision: StateRevision,
+    },
+    /// Any other state change: RecoveryRequired, NoWorkspace, Closed, or the
+    /// synthetic shutdown Finishing transition.
+    Unavailable { revision: StateRevision },
+    /// `shutdown_requested` changed from false to true. Emitted once.
+    ShutdownRequested { revision: StateRevision },
+}
+
+/// Typed lifecycle seam. Observers are called while the Core state mutex is
+/// held, so they see edges in Core order (lock order Core -> observer).
+/// Implementations must not call back into the Core, must not acquire
+/// Projection or database locks, must not block, and must not panic.
+pub trait WorkspaceLifecycleObserver: Send + Sync {
+    fn on_lifecycle_edge(&self, edge: &LifecycleEdge);
+}
+
+/// Bounds the work done under the Core mutex for every published edge.
+pub const MAX_LIFECYCLE_OBSERVERS: usize = 4;
+
+fn lifecycle_edge(
+    before_state: &LifecycleState,
+    before_shutdown_requested: bool,
+    after: &CoreState,
+) -> Option<LifecycleEdge> {
+    let revision = after.revision;
+    if !before_shutdown_requested && after.shutdown_requested {
+        return Some(LifecycleEdge::ShutdownRequested { revision });
+    }
+    if before_state == &after.state {
+        return None;
+    }
+    match &after.state {
+        LifecycleState::Ready(binding) => Some(LifecycleEdge::ReadyPublished {
+            binding: binding.clone(),
+            revision,
+        }),
+        LifecycleState::Transition { operation_id, .. }
+            if *operation_id != OperationId::new(0)
+                && matches!(
+                    before_state,
+                    LifecycleState::Transition { operation_id: before, .. } if before == operation_id
+                ) =>
+        {
+            None
+        }
+        LifecycleState::Transition { operation_id, .. } if *operation_id != OperationId::new(0) => {
+            Some(match after.admissions.get(operation_id) {
+                Some(ticket) => LifecycleEdge::TransitionAdmitted {
+                    operation_id: *operation_id,
+                    kind: ticket.kind,
+                    revision,
+                },
+                None => LifecycleEdge::Unavailable { revision },
+            })
+        }
+        LifecycleState::Transition { .. }
+        | LifecycleState::NoWorkspace
+        | LifecycleState::RecoveryRequired { .. }
+        | LifecycleState::Closed => Some(LifecycleEdge::Unavailable { revision }),
+    }
+}
+
+/// Core state guard. Its Drop is the single seam emission point: it runs
+/// before the inner mutex guard is released.
+struct CoreStateGuard<'a> {
+    inner: &'a CoreInner,
+    before_state: LifecycleState,
+    before_shutdown_requested: bool,
+    // Not named `state`: callers read `guard.state` through Deref.
+    locked: MutexGuard<'a, CoreState>,
+}
+
+impl fmt::Debug for CoreStateGuard<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.locked, formatter)
+    }
+}
+
+impl Deref for CoreStateGuard<'_> {
+    type Target = CoreState;
+
+    fn deref(&self) -> &CoreState {
+        &self.locked
+    }
+}
+
+impl DerefMut for CoreStateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut CoreState {
+        &mut self.locked
+    }
+}
+
+impl Drop for CoreStateGuard<'_> {
+    fn drop(&mut self) {
+        let Some(edge) = lifecycle_edge(
+            &self.before_state,
+            self.before_shutdown_requested,
+            &self.locked,
+        ) else {
+            return;
+        };
+        // Publish the exact Ready instance before releasing the Core lock.
+        // This hint lets queued calls detect a change without retaining a DB.
+        let ready_instance = match &edge {
+            LifecycleEdge::ReadyPublished { binding, .. } if !self.locked.shutdown_requested => {
+                binding.authority_instance
+            }
+            _ => 0,
+        };
+        self.inner.ready_instance.store(ready_instance, Ordering::Release);
+        // A poisoned registry cannot prove which observers exist; observers
+        // are fail-closed and treat a missed edge as staying closed.
+        let observers = match self.inner.observers.lock() {
+            Ok(observers) => observers.clone(),
+            Err(_) => return,
+        };
+        for observer in observers {
+            observer.on_lifecycle_edge(&edge);
         }
     }
 }
@@ -321,7 +548,156 @@ struct WorkspaceParticipantLease {
     released: AtomicBool,
 }
 
+/// Process-local fence for one cleanup-unproved C-query. Dropping it reopens
+/// admission, so production detachment deliberately keeps it process-lifetime;
+/// only a future owner with exit+EOF+reader-join proof may release it.
+#[must_use]
+pub(crate) struct WorkspaceQuarantineFence {
+    core: WorkspaceLifecycleCore,
+    binding: Arc<LiveBinding>,
+}
+
+impl Drop for WorkspaceQuarantineFence {
+    fn drop(&mut self) {
+        self.core.release_c_query_quarantine(&self.binding);
+    }
+}
+
+/// DR-IRB-3 (E7): how long a waiting side (a transition's physical-exclusive
+/// wait, and shutdown) waits for a dedicated reader to stop before it goes on
+/// without it. The reader's stop latency is estimated at the low hundreds of
+/// milliseconds (at most 28.5 ms for one candidate's preflight, plus cleanup),
+/// so 2 s is more than ten times that, and far below the 30 s observation
+/// budget main keeps around these waits.
+pub const READER_STOP_BOUNDED_WAIT_MS: u64 = 2_000;
+
+/// One open dedicated reader, registered while its connection is open. The
+/// lease is weak: a hold never keeps a participant alive.
+#[derive(Debug)]
+struct ReaderHold {
+    id: u64,
+    lease: std::sync::Weak<WorkspaceParticipantLease>,
+    /// The reader scope's own stop flag: setting it interrupts a running
+    /// statement through the SQL progress hook and ends the read typed.
+    stop: Arc<AtomicBool>,
+    /// The reader slot's blocked flag (E8 (a)): a forced reader has no close
+    /// evidence, so its slot is never given back.
+    slot_blocked: Arc<AtomicBool>,
+    owner: u64,
+    forced: bool,
+}
+
+/// Removes the registration when the reader scope ends (closed or not).
+#[must_use]
+pub(crate) struct ReaderHoldGuard {
+    core: WorkspaceLifecycleCore,
+    id: u64,
+}
+
+impl Drop for ReaderHoldGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.core.inner.state.lock() {
+            state.reader_holds.retain(|hold| hold.id != self.id);
+        }
+    }
+}
+
+/// The waiting side's bounded wait for readers to stop (DR-IRB-3, E7).
+///
+/// A waiter polls this each time its own condition is still not met. Before
+/// the bound it does nothing. From the bound on it forces every registered
+/// reader that is still open out of the participant count (once, with one
+/// `tracing::warn`), so the waiter's own condition (participants == 0) can be
+/// met; its physical-exclusive acquire still re-checks that under the
+/// lifecycle lock. Participants that are not readers are never forced.
+pub struct ReaderStopBoundedWait {
+    core: WorkspaceLifecycleCore,
+    started: std::time::Instant,
+    bound: std::time::Duration,
+}
+
+impl ReaderStopBoundedWait {
+    pub fn new(core: &WorkspaceLifecycleCore) -> Self {
+        Self::with_bound(
+            core,
+            std::time::Duration::from_millis(READER_STOP_BOUNDED_WAIT_MS),
+        )
+    }
+
+    /// A shorter (or longer) bound, for deterministic tests.
+    pub fn with_bound(core: &WorkspaceLifecycleCore, bound: std::time::Duration) -> Self {
+        Self {
+            core: core.clone(),
+            started: std::time::Instant::now(),
+            bound,
+        }
+    }
+
+    /// Returns how many readers this call forced.
+    pub fn poll(&self) -> usize {
+        let waited = self.started.elapsed();
+        if waited < self.bound {
+            return 0;
+        }
+        self.core.force_stuck_readers(waited)
+    }
+}
+
 impl WorkspaceParticipant {
+    /// DR-IRB-3 (E7): register the dedicated reader that runs under this
+    /// participant, so a waiting side whose bound passed can force it.
+    pub(crate) fn register_reader_hold(
+        &self,
+        owner: u64,
+        stop: Arc<AtomicBool>,
+        slot_blocked: Arc<AtomicBool>,
+    ) -> Option<ReaderHoldGuard> {
+        let core = self.lease.core.clone();
+        let mut state = core.lock_state().ok()?;
+        let id = state.next_reader_hold;
+        state.next_reader_hold = id.saturating_add(1);
+        state.reader_holds.push(ReaderHold {
+            id,
+            lease: Arc::downgrade(&self.lease),
+            stop,
+            slot_blocked,
+            owner,
+            forced: false,
+        });
+        drop(state);
+        Some(ReaderHoldGuard { core, id })
+    }
+
+    /// Atomically replace this unique participant with a process-local C-query
+    /// quarantine fence. The caller transfers child/storage ownership together.
+    pub(crate) fn detach_c_query_quarantine(
+        &self,
+        binding: &LiveBinding,
+    ) -> Option<WorkspaceQuarantineFence> {
+        self.lease.core.detach_c_query_quarantine(self, binding)
+    }
+
+    /// Transfer this exact participant as the fail-closed drain barrier after
+    /// its owner drops the authority pin. The check and every
+    /// physical-exclusive admission use the same lifecycle mutex; refusal
+    /// returns the unchanged participant to its caller.
+    pub(crate) fn try_retain_for_c_query_fallback(self) -> Result<Self, Self> {
+        let safe_to_retain = {
+            let Ok(state) = self.lease.core.lock_state() else {
+                return Err(self);
+            };
+            !self.lease.released.load(Ordering::Acquire)
+                && state.workspace_participants > 0
+                && state.physical_exclusive_operations.is_empty()
+                && state.c_query_quarantine.is_none()
+        };
+        if safe_to_retain {
+            Ok(self)
+        } else {
+            Err(self)
+        }
+    }
+
     /// Keep the exact current authority stable through a short final claim.
     ///
     /// The caller must acquire its DB connection before entering this guard.
@@ -347,6 +723,9 @@ impl WorkspaceParticipant {
             || !matches!(&state.state, LifecycleState::Ready(current) if current == expected)
         {
             return Err(LifecycleError::InvalidState);
+        }
+        if quarantines_workspace(&state, expected) {
+            return Err(LifecycleError::ActiveOperations);
         }
         Ok(operation())
     }
@@ -713,6 +1092,13 @@ pub enum LifecycleResult {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JoinedTransitionOutcome {
+    Continue,
+    RecoveryRequired,
+    Shutdown,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DurableRunHandle {
     pub project_id: String,
@@ -1031,6 +1417,14 @@ pub enum LifecycleError {
     InvalidState,
     #[error("workspace lifecycle has active owners or unacknowledged work")]
     ActiveOperations,
+    /// An ordinary DB participant was refused because a C-query quarantine
+    /// fences the live workspace. Unlike `ActiveOperations`, this does not
+    /// clear by waiting: the fence is held until restart, so callers must not
+    /// treat it as a transient workspace switch.
+    #[error("workspace is quarantined by a C-query fence")]
+    WorkspaceQuarantined,
+    #[error("workspace transition {operation_id} was vetoed by a C-query quarantine")]
+    TransitionVetoed { operation_id: OperationId },
     #[error("workspace operation {0} has not confirmed worker Join")]
     NotJoined(OperationId),
     #[error("execution {0} is unknown or already terminal")]
@@ -1056,6 +1450,8 @@ pub enum LifecycleError {
     DeliveryResultConflict(DeliverySequence),
     #[error("responsibility reservation failed: {0:?}")]
     Responsibility(ResponsibilityError),
+    #[error("workspace lifecycle observer capacity is exhausted")]
+    ObserverCapacity,
 }
 
 #[derive(Clone, Debug)]
@@ -1156,6 +1552,20 @@ struct CoreState {
     work_executions: BTreeMap<WorkExecutionId, WorkExecutionMembership>,
     physical_exclusive_operations: BTreeSet<OperationId>,
     workspace_participants: usize,
+    /// DR-IRB-3 (E7): dedicated Chronicle readers that are open right now,
+    /// each tied to the participant it runs under. Only the waiting side's
+    /// bounded wait (`ReaderStopBoundedWait`) reads this, to force a reader
+    /// that did not stop out of the participant count.
+    reader_holds: Vec<ReaderHold>,
+    next_reader_hold: u64,
+    /// Single process-local fence: matching locator or workspace ID cannot be
+    /// admitted or activated while a detached C-query remains unproved.
+    c_query_quarantine: Option<Arc<LiveBinding>>,
+    /// Whether the active transition conflicts with quarantine; false means a
+    /// known-distinct Open target.
+    open_transition_conflict: Option<(OperationId, bool)>,
+    /// Exact transition cancelled by a cleanup-unproved quarantine handoff.
+    vetoed_transition: Option<OperationId>,
     shutdown_requested: bool,
     descriptors: BTreeMap<RecoveryDescriptorId, RecoveryDescriptor>,
     control_slots: BTreeMap<RecoveryDescriptorId, ControlSlot>,
@@ -1177,6 +1587,11 @@ impl Default for CoreState {
             work_executions: BTreeMap::new(),
             physical_exclusive_operations: BTreeSet::new(),
             workspace_participants: 0,
+            reader_holds: Vec::new(),
+            next_reader_hold: 1,
+            c_query_quarantine: None,
+            open_transition_conflict: None,
+            vetoed_transition: None,
             shutdown_requested: false,
             descriptors: BTreeMap::new(),
             control_slots: BTreeMap::new(),
@@ -1186,12 +1601,102 @@ impl Default for CoreState {
     }
 }
 
+fn clear_transition_metadata_locked(state: &mut CoreState, operation_id: OperationId) {
+    if state
+        .open_transition_conflict
+        .as_ref()
+        .is_some_and(|(owner, _)| *owner == operation_id)
+    {
+        state.open_transition_conflict = None;
+    }
+    if state.vetoed_transition == Some(operation_id) {
+        state.vetoed_transition = None;
+    }
+}
+
+fn quarantines_workspace(state: &CoreState, binding: &LiveBinding) -> bool {
+    let Some(quarantined) = state.c_query_quarantine.as_ref() else {
+        return false;
+    };
+    if quarantined.locator == binding.locator || quarantined.workspace_id == binding.workspace_id {
+        return true;
+    }
+    match (
+        quarantined.database_file_identity.as_deref(),
+        binding.database_file_identity.as_deref(),
+    ) {
+        (Some(quarantined), Some(candidate)) => quarantined == candidate,
+        // With an active quarantine, unknown physical identity cannot prove
+        // that a differently named binding refers to a different workspace.
+        _ => true,
+    }
+}
+
+fn open_target_conflicts_with_binding(
+    binding: &LiveBinding,
+    locator: &str,
+    workspace_id: Option<&str>,
+    database_file_identity: Option<&str>,
+) -> bool {
+    if binding.locator.as_ref() == locator
+        || workspace_id == Some(binding.workspace_id.as_ref())
+    {
+        return true;
+    }
+    match (
+        binding.database_file_identity.as_deref(),
+        database_file_identity,
+    ) {
+        (Some(binding), Some(candidate)) => binding == candidate,
+        // A quarantine requires positive identity evidence that an Open
+        // target is different before admission or handoff may proceed.
+        _ => true,
+    }
+}
+
+/// Missing target or identity evidence stays conflicting. The caller computes
+/// this while holding the admission mutex, against the ticket's captured binding.
+fn open_transition_conflicts_with_original(
+    ticket: &AdmissionTicket,
+    open_target: Option<(&str, Option<&str>, Option<&str>)>,
+) -> bool {
+    let (AdmissionKind::Open, Some(binding), Some((locator, workspace_id, identity))) =
+        (ticket.kind, ticket.original_binding.as_ref(), open_target)
+    else {
+        return true;
+    };
+    open_target_conflicts_with_binding(binding, locator, workspace_id, identity)
+}
+
+fn quarantines_open_target(
+    state: &CoreState,
+    locator: &str,
+    workspace_id: Option<&str>,
+    database_file_identity: Option<&str>,
+) -> bool {
+    state
+        .c_query_quarantine
+        .as_ref()
+        .is_some_and(|quarantined| {
+            open_target_conflicts_with_binding(
+                quarantined,
+                locator,
+                workspace_id,
+                database_file_identity,
+            )
+        })
+}
+
 struct CoreInner {
     state: Mutex<CoreState>,
+    ready_instance: AtomicU64,
     /// This atomic is the legacy `switching` projection only. Native lifecycle
     /// code should use `snapshot()` and transition methods; the flag exists so
     /// old DB entry points fail closed while C2/C4 migrate them.
     compatibility_switching: AtomicBool,
+    /// Lifecycle seam observers. Lock order: `state` -> `observers`;
+    /// registration never holds `state`.
+    observers: Mutex<Vec<Arc<dyn WorkspaceLifecycleObserver>>>,
 }
 
 /// The shared lifecycle owner. It is deliberately cloneable: every clone
@@ -1262,7 +1767,9 @@ impl WorkspaceLifecycleCore {
         Self {
             inner: Arc::new(CoreInner {
                 state: Mutex::new(CoreState::default()),
+                ready_instance: AtomicU64::new(0),
                 compatibility_switching: AtomicBool::new(false),
+                observers: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -1271,6 +1778,16 @@ impl WorkspaceLifecycleCore {
         WorkspaceLifecycleCompatibilityView {
             inner: Arc::clone(&self.inner),
         }
+    }
+
+    /// Nonblocking hint for a queued command, never an admission. Actual DB
+    /// access must acquire a workspace snapshot and match its authority.
+    pub fn queued_workspace_instance(&self) -> Option<u64> {
+        if self.inner.compatibility_switching.load(Ordering::Acquire) {
+            return None;
+        }
+        let instance = self.inner.ready_instance.load(Ordering::Acquire);
+        (instance != 0).then_some(instance)
     }
 
     pub fn snapshot(&self) -> Result<LifecycleSnapshot, LifecycleError> {
@@ -1297,7 +1814,8 @@ impl WorkspaceLifecycleCore {
     }
 
     /// The DB rejection decision and safe evidence use the same snapshot.
-    pub(crate) fn snapshot_with_diagnostic(
+    /// Native recovery diagnostics read the same values-only evidence.
+    pub fn snapshot_with_diagnostic(
         &self,
     ) -> Result<(LifecycleSnapshot, LifecycleDiagnostic), LifecycleError> {
         let state = self.lock_state()?;
@@ -1351,6 +1869,17 @@ impl WorkspaceLifecycleCore {
             on_rejection(evidence);
             return Err(LifecycleError::ActiveOperations);
         }
+        // A quarantine over a Ready workspace never clears by waiting, so it
+        // gets its own error instead of the transient `ActiveOperations`.
+        if matches!(
+            &state.state,
+            LifecycleState::Ready(binding) if quarantines_workspace(&state, binding)
+        ) {
+            let evidence = lifecycle_diagnostic_locked(&state);
+            drop(state);
+            on_rejection(evidence);
+            return Err(LifecycleError::WorkspaceQuarantined);
+        }
         state.workspace_participants = state.workspace_participants.saturating_add(1);
         Ok(WorkspaceParticipant {
             lease: Arc::new(WorkspaceParticipantLease {
@@ -1368,14 +1897,144 @@ impl WorkspaceLifecycleCore {
         Ok(self.lock_state()?.workspace_participants)
     }
 
+    /// DR-IRB-3 (E7): force every registered dedicated reader that is still
+    /// open out of the participant count. Called only by a waiting side whose
+    /// bounded wait passed (`ReaderStopBoundedWait`). Per reader, in one
+    /// lifecycle-lock critical section: its participant lease is marked
+    /// released and counted out (so a later drop of the participant does not
+    /// count twice), its scope is told to stop, and its reader slot is marked
+    /// blocked (there is no close evidence, E8 (a)). The physical-exclusive
+    /// acquire that follows still checks `workspace_participants == 0` under
+    /// the same lock, so the order "participant out, then exclusive" holds.
+    /// The reader's own thread may still be running; it can no longer publish
+    /// (its stop flag is set) and its late close does not give the slot back.
+    fn force_stuck_readers(&self, waited: std::time::Duration) -> usize {
+        let Ok(mut guard) = self.lock_state() else {
+            return 0;
+        };
+        let state = &mut *guard;
+        let mut forced = Vec::new();
+        for hold in state.reader_holds.iter_mut().filter(|hold| !hold.forced) {
+            hold.forced = true;
+            hold.slot_blocked.store(true, Ordering::SeqCst);
+            hold.stop.store(true, Ordering::Release);
+            let counted_out = hold
+                .lease
+                .upgrade()
+                .is_some_and(|lease| !lease.released.swap(true, Ordering::AcqRel));
+            if counted_out {
+                state.workspace_participants = state.workspace_participants.saturating_sub(1);
+            }
+            forced.push((hold.id, hold.owner, counted_out));
+        }
+        if !forced.is_empty() {
+            state.revision = state.revision.saturating_add(1);
+        }
+        drop(guard);
+        for (hold, owner, counted_out) in &forced {
+            tracing::warn!(target:"grimodex::nir1_index", reader_hold=hold, runtime_owner=owner,
+                participant_counted_out=counted_out, waited_ms=waited.as_millis() as u64,
+                "NIR1 chronicle reader did not stop within the bounded wait; the waiting side goes on and the reader slot is blocked");
+        }
+        forced.len()
+    }
+
+    /// The binding behind the process-lifetime C-query fence, if one is held.
+    /// `None` means no quarantine, or a quarantine that kept its participant
+    /// instead of a fence: that one blocks every physical exclusion, not only
+    /// the quarantined workspace. Observation only; it admits and releases nothing.
+    pub fn c_query_quarantine_binding(&self) -> Result<Option<LiveBinding>, LifecycleError> {
+        Ok(self.lock_state()?.c_query_quarantine.as_deref().cloned())
+    }
+
     fn release_workspace_participant(&self) -> Result<(), LifecycleError> {
         let mut state = self.lock_state()?;
         state.workspace_participants = state.workspace_participants.saturating_sub(1);
         Ok(())
     }
 
+    fn detach_c_query_quarantine(
+        &self,
+        participant: &WorkspaceParticipant,
+        binding: &LiveBinding,
+    ) -> Option<WorkspaceQuarantineFence> {
+        if binding.database_file_identity.is_none()
+            || Arc::strong_count(&participant.lease) != 1
+            || participant.lease.released.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let mut state = self.lock_state().ok()?;
+        if state.c_query_quarantine.is_some() || state.workspace_participants == 0 {
+            return None;
+        }
+        let transition_handoff = match &state.state {
+            LifecycleState::Transition { operation_id, .. } => state
+                .admissions
+                .get(operation_id)
+                .filter(|ticket| {
+                    matches!(ticket.kind, AdmissionKind::Open | AdmissionKind::Restore)
+                        && ticket.original_binding.as_ref() == Some(binding)
+                })
+                .map(|ticket| {
+                    let conflicts = match ticket.kind {
+                        AdmissionKind::Restore => true,
+                        AdmissionKind::Open => state
+                            .open_transition_conflict
+                            .as_ref()
+                            .filter(|(owner, _)| owner == operation_id)
+                            .is_none_or(|(_, conflicts)| *conflicts),
+                        _ => true,
+                    };
+                    (*operation_id, conflicts)
+                }),
+            _ => None,
+        };
+        let exact_live_binding = match &state.state {
+            LifecycleState::Ready(current) => current == binding,
+            LifecycleState::Transition { .. } => transition_handoff.is_some(),
+            _ => false,
+        };
+        if !exact_live_binding
+            || !state.physical_exclusive_operations.is_empty()
+            || (self.inner.compatibility_switching.load(Ordering::SeqCst)
+                && transition_handoff.is_none())
+        {
+            return None;
+        }
+
+        let binding = Arc::new(binding.clone());
+        state.c_query_quarantine = Some(Arc::clone(&binding));
+        if let Some((operation_id, true)) = transition_handoff {
+            state.vetoed_transition = Some(operation_id);
+        }
+        state.workspace_participants -= 1;
+        state.revision = state.revision.saturating_add(1);
+        participant.lease.released.store(true, Ordering::Release);
+        Some(WorkspaceQuarantineFence {
+            core: self.clone(),
+            binding,
+        })
+    }
+
+    fn release_c_query_quarantine(&self, binding: &Arc<LiveBinding>) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            if state
+                .c_query_quarantine
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, binding))
+            {
+                state.c_query_quarantine = None;
+                state.revision = state.revision.saturating_add(1);
+            }
+        }
+    }
+
     pub fn set_ready(&self, binding: LiveBinding) -> Result<LifecycleSnapshot, LifecycleError> {
         let mut state = self.lock_state()?;
+        if quarantines_workspace(&state, &binding) {
+            return Err(LifecycleError::ActiveOperations);
+        }
         match &state.state {
             LifecycleState::Closed => return Err(LifecycleError::Closed),
             LifecycleState::NoWorkspace | LifecycleState::Ready(_) => {}
@@ -1450,6 +2109,7 @@ impl WorkspaceLifecycleCore {
             || !state.delivery.fenced.is_empty()
             || !state.responsibilities.general.is_empty()
             || state.responsibilities.emergency.is_some()
+            || state.c_query_quarantine.is_some()
         {
             return Err(LifecycleError::ActiveOperations);
         }
@@ -1501,6 +2161,38 @@ impl WorkspaceLifecycleCore {
         Ok(LifecycleSnapshot::new(state.state.clone(), state.revision))
     }
 
+    /// Resolve shutdown and a joined quarantine veto in one core-lock order.
+    /// The Native publisher must not read these conditions separately before
+    /// choosing RecoveryRequired versus Finishing.
+    pub fn resolve_joined_transition(
+        &self,
+        ticket: &AdmissionTicket,
+    ) -> Result<JoinedTransitionOutcome, LifecycleError> {
+        let state = self.lock_state()?;
+        self.require_ticket_locked(&state, ticket)?;
+        if !ticket.kind.is_transition() {
+            return Err(LifecycleError::InvalidState);
+        }
+        if !state.joined_operations.contains(&ticket.operation_id)
+            || !matches!(
+                state.state,
+                LifecycleState::Transition { operation_id, .. }
+                    if operation_id == ticket.operation_id
+            )
+        {
+            return Err(LifecycleError::NotJoined(ticket.operation_id));
+        }
+        if state.shutdown_requested {
+            self.abandon_transition_for_shutdown_locked(state, ticket)?;
+            return Ok(JoinedTransitionOutcome::Shutdown);
+        }
+        if state.vetoed_transition == Some(ticket.operation_id) {
+            self.require_recovery_locked(state, ticket, ticket.original_binding.clone(), None)?;
+            return Ok(JoinedTransitionOutcome::RecoveryRequired);
+        }
+        Ok(JoinedTransitionOutcome::Continue)
+    }
+
     pub fn shutdown_requested(&self) -> Result<bool, LifecycleError> {
         Ok(self.lock_state()?.shutdown_requested)
     }
@@ -1513,7 +2205,14 @@ impl WorkspaceLifecycleCore {
         &self,
         ticket: &AdmissionTicket,
     ) -> Result<(), LifecycleError> {
-        let mut state = self.lock_state()?;
+        self.abandon_transition_for_shutdown_locked(self.lock_state()?, ticket)
+    }
+
+    fn abandon_transition_for_shutdown_locked(
+        &self,
+        mut state: CoreStateGuard<'_>,
+        ticket: &AdmissionTicket,
+    ) -> Result<(), LifecycleError> {
         self.require_ticket_locked(&state, ticket)?;
         if !ticket.kind.is_transition()
             || !state.joined_operations.contains(&ticket.operation_id)
@@ -1527,6 +2226,7 @@ impl WorkspaceLifecycleCore {
         }
         state.admissions.remove(&ticket.operation_id);
         state.joined_operations.remove(&ticket.operation_id);
+        clear_transition_metadata_locked(&mut state, ticket.operation_id);
         if let Some(reservation) = &ticket.responsibility {
             Self::release_responsibility_locked(&mut state, reservation);
         }
@@ -1575,6 +2275,7 @@ impl WorkspaceLifecycleCore {
         }
         state.admissions.remove(&ticket.operation_id);
         state.joined_operations.remove(&ticket.operation_id);
+        clear_transition_metadata_locked(&mut state, ticket.operation_id);
         if let Some(reservation) = &ticket.responsibility {
             Self::release_responsibility_locked(&mut state, reservation);
         }
@@ -1625,7 +2326,9 @@ impl WorkspaceLifecycleCore {
             LifecycleState::Transition { .. } => binding.clone(),
             _ => return Err(LifecycleError::ActiveOperations),
         };
-        if !same_binding_identity(&current_binding, &binding) {
+        if !same_binding_identity(&current_binding, &binding)
+            || quarantines_workspace(&state, &binding)
+        {
             return Err(LifecycleError::BindingChanged {
                 operation_id: ticket.operation_id,
             });
@@ -1676,6 +2379,7 @@ impl WorkspaceLifecycleCore {
                 state.state,
                 LifecycleState::Ready(ref current) if same_binding_identity(current, &binding)
             ) || shutdown_finishing)
+            || quarantines_workspace(&state, &binding)
             || state.physical_exclusive_operations.contains(&ticket.operation_id)
         {
             return Err(LifecycleError::ActiveOperations);
@@ -2234,7 +2938,7 @@ impl WorkspaceLifecycleCore {
         &self,
         kind: AdmissionKind,
     ) -> Result<AdmissionOutcome, LifecycleError> {
-        self.begin_transition_with_recovery_descriptor(kind, None)
+        self.begin_transition_with_recovery_descriptor(kind, None, None)
     }
 
     /// Begin an Open/Restore transition that is an exact retry of an existing
@@ -2245,13 +2949,31 @@ impl WorkspaceLifecycleCore {
         kind: AdmissionKind,
         descriptor_id: RecoveryDescriptorId,
     ) -> Result<AdmissionOutcome, LifecycleError> {
-        self.begin_transition_with_recovery_descriptor(kind, Some(descriptor_id))
+        self.begin_transition_with_recovery_descriptor(kind, Some(descriptor_id), None)
+    }
+
+    /// Admit Native Open only after proving that its target is not the database
+    /// held by a detached C-query quarantine. The check and transition write
+    /// share one lock so quarantine cannot appear between them.
+    pub fn begin_open_transition_for_target(
+        &self,
+        locator: &str,
+        workspace_id: Option<&str>,
+        database_file_identity: Option<&str>,
+        recovery_descriptor_id: Option<RecoveryDescriptorId>,
+    ) -> Result<AdmissionOutcome, LifecycleError> {
+        self.begin_transition_with_recovery_descriptor(
+            AdmissionKind::Open,
+            recovery_descriptor_id,
+            Some((locator, workspace_id, database_file_identity)),
+        )
     }
 
     fn begin_transition_with_recovery_descriptor(
         &self,
         kind: AdmissionKind,
         recovery_descriptor_id: Option<RecoveryDescriptorId>,
+        open_target: Option<(&str, Option<&str>, Option<&str>)>,
     ) -> Result<AdmissionOutcome, LifecycleError> {
         if !kind.is_transition() {
             return self.admit(kind);
@@ -2261,7 +2983,26 @@ impl WorkspaceLifecycleCore {
         // two concurrent Open/Restore requests both observe Ready and both
         // become exclusive owners.
         let mut state = self.lock_state()?;
-        let outcome = self.admit_locked(&mut state, kind, recovery_descriptor_id, false)?;
+        let outcome = if open_target.is_some_and(|(locator, workspace_id, identity)| {
+            quarantines_open_target(&state, locator, workspace_id, identity)
+        }) {
+            AdmissionOutcome::NotAdmitted {
+                reason: AdmissionRejection::ActiveOperation,
+                snapshot: LifecycleSnapshot::new(
+                    self.projected_state_locked(&state),
+                    state.revision,
+                ),
+            }
+        } else {
+            self.admit_locked(&mut state, kind, recovery_descriptor_id, false)?
+        };
+        if let AdmissionOutcome::Admitted(ticket) = &outcome {
+            state.open_transition_conflict = Some((
+                ticket.operation_id,
+                open_transition_conflicts_with_original(ticket, open_target),
+            ));
+            state.vetoed_transition = None;
+        }
         if let AdmissionOutcome::Admitted(ticket) = &outcome {
             let draining_operations = state
                 .admissions
@@ -3165,6 +3906,21 @@ impl WorkspaceLifecycleCore {
                 operation_id: ticket.operation_id,
             });
         }
+        if state.vetoed_transition == Some(ticket.operation_id) {
+            return Err(LifecycleError::TransitionVetoed {
+                operation_id: ticket.operation_id,
+            });
+        }
+        // Restore targets its admitted W1 binding even if the caller supplies
+        // an exclusive file lease that bypasses the retained shared lease.
+        if ticket.kind == AdmissionKind::Restore
+            && ticket
+                .original_binding
+                .as_ref()
+                .is_some_and(|binding| quarantines_workspace(&state, binding))
+        {
+            return Err(LifecycleError::ActiveOperations);
+        }
         if state.admissions.values().any(|admission| {
             admission.operation_id != ticket.operation_id
                 && !admission.kind.is_capacity_independent()
@@ -3186,6 +3942,12 @@ impl WorkspaceLifecycleCore {
             return Err(LifecycleError::ActiveOperations);
         }
         Ok(())
+    }
+
+    pub fn transition_vetoed(&self, ticket: &AdmissionTicket) -> Result<bool, LifecycleError> {
+        let state = self.lock_state()?;
+        self.require_ticket_locked(&state, ticket)?;
+        Ok(state.vetoed_transition == Some(ticket.operation_id))
     }
 
     /// Acquire the core-side physical exclusion for a Native supervisor that
@@ -3224,6 +3986,11 @@ impl WorkspaceLifecycleCore {
         if !ticket.kind.is_transition() {
             return Err(LifecycleError::InvalidState);
         }
+        if state.vetoed_transition == Some(ticket.operation_id) {
+            return Err(LifecycleError::TransitionVetoed {
+                operation_id: ticket.operation_id,
+            });
+        }
         let exact_original_binding = ticket.original_binding.as_ref() == Some(&binding);
         let joined = state.joined_operations.contains(&ticket.operation_id);
         let exact = exact_original_binding
@@ -3232,7 +3999,7 @@ impl WorkspaceLifecycleCore {
                 LifecycleState::Transition { operation_id, .. }
                     if operation_id == ticket.operation_id && joined
             );
-        if state.shutdown_requested || !exact {
+        if state.shutdown_requested || !exact || quarantines_workspace(&state, &binding) {
             return Err(LifecycleError::BindingChanged {
                 operation_id: ticket.operation_id,
             });
@@ -3265,6 +4032,7 @@ impl WorkspaceLifecycleCore {
         if let Some(reservation) = &ticket.responsibility {
             Self::release_responsibility_locked(&mut state, reservation);
         }
+        clear_transition_metadata_locked(&mut state, ticket.operation_id);
         state.revision = state.revision.saturating_add(1);
         self.inner
             .compatibility_switching
@@ -3287,11 +4055,19 @@ impl WorkspaceLifecycleCore {
         if !ticket.kind.is_transition() {
             return Err(LifecycleError::InvalidState);
         }
+        if state.vetoed_transition == Some(ticket.operation_id) {
+            return Err(LifecycleError::TransitionVetoed {
+                operation_id: ticket.operation_id,
+            });
+        }
         if matches!(state.state, LifecycleState::Closed) {
             return Err(LifecycleError::Closed);
         }
         if state.shutdown_requested {
             return Err(LifecycleError::Closed);
+        }
+        if quarantines_workspace(&state, &binding) {
+            return Err(LifecycleError::ActiveOperations);
         }
         if !matches!(
             state.state,
@@ -3333,6 +4109,7 @@ impl WorkspaceLifecycleCore {
         if let Some(reservation) = &ticket.responsibility {
             Self::release_responsibility_locked(&mut state, reservation);
         }
+        clear_transition_metadata_locked(&mut state, ticket.operation_id);
         state.revision = state.revision.saturating_add(1);
         self.inner
             .compatibility_switching
@@ -3352,11 +4129,26 @@ impl WorkspaceLifecycleCore {
         expected_binding: Option<LiveBinding>,
         run: Option<RunOwnership>,
     ) -> Result<(RecoveryDescriptorId, LifecycleResult), LifecycleError> {
-        let mut state = self.lock_state()?;
+        self.require_recovery_locked(self.lock_state()?, ticket, expected_binding, run)
+    }
+
+    fn require_recovery_locked(
+        &self,
+        mut state: CoreStateGuard<'_>,
+        ticket: &AdmissionTicket,
+        expected_binding: Option<LiveBinding>,
+        run: Option<RunOwnership>,
+    ) -> Result<(RecoveryDescriptorId, LifecycleResult), LifecycleError> {
         self.require_ticket_locked(&state, ticket)?;
         if !ticket.kind.is_transition() {
             return Err(LifecycleError::InvalidState);
         }
+        let vetoed = state.vetoed_transition == Some(ticket.operation_id);
+        let expected_binding = if vetoed {
+            ticket.original_binding.clone()
+        } else {
+            expected_binding
+        };
         if !matches!(
             state.state,
             LifecycleState::Transition { operation_id, .. }
@@ -3384,6 +4176,7 @@ impl WorkspaceLifecycleCore {
                 state.state = LifecycleState::RecoveryRequired {
                     descriptor_id: existing_id,
                 };
+                clear_transition_metadata_locked(&mut state, ticket.operation_id);
                 state.admissions.remove(&ticket.operation_id);
                 state.joined_operations.remove(&ticket.operation_id);
                 if let Some(reservation) = &ticket.responsibility {
@@ -3431,6 +4224,7 @@ impl WorkspaceLifecycleCore {
             state.state = LifecycleState::RecoveryRequired {
                 descriptor_id: existing_id,
             };
+            clear_transition_metadata_locked(&mut state, ticket.operation_id);
             state.admissions.remove(&ticket.operation_id);
             state.joined_operations.remove(&ticket.operation_id);
             state.revision = state.revision.saturating_add(1);
@@ -3475,6 +4269,7 @@ impl WorkspaceLifecycleCore {
             },
         );
         state.state = LifecycleState::RecoveryRequired { descriptor_id };
+        clear_transition_metadata_locked(&mut state, ticket.operation_id);
         state.admissions.remove(&ticket.operation_id);
         state.joined_operations.remove(&ticket.operation_id);
         // The descriptor now carries the recovery responsibility. Its cell is
@@ -4224,11 +5019,36 @@ impl WorkspaceLifecycleCore {
         ))
     }
 
-    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, CoreState>, LifecycleError> {
-        self.inner
+    fn lock_state(&self) -> Result<CoreStateGuard<'_>, LifecycleError> {
+        let locked = self
+            .inner
             .state
             .lock()
-            .map_err(|_| LifecycleError::Poisoned)
+            .map_err(|_| LifecycleError::Poisoned)?;
+        Ok(CoreStateGuard {
+            inner: &self.inner,
+            before_state: locked.state.clone(),
+            before_shutdown_requested: locked.shutdown_requested,
+            locked,
+        })
+    }
+
+    /// Register a lifecycle seam observer. Edges published after this call
+    /// returns are delivered in Core order; earlier edges are not replayed.
+    pub fn register_observer(
+        &self,
+        observer: Arc<dyn WorkspaceLifecycleObserver>,
+    ) -> Result<(), LifecycleError> {
+        let mut observers = self
+            .inner
+            .observers
+            .lock()
+            .map_err(|_| LifecycleError::Poisoned)?;
+        if observers.len() >= MAX_LIFECYCLE_OBSERVERS {
+            return Err(LifecycleError::ObserverCapacity);
+        }
+        observers.push(observer);
+        Ok(())
     }
 
     fn projected_state_locked(&self, state: &CoreState) -> LifecycleState {
@@ -4324,6 +5144,46 @@ mod tests {
 
     fn binding(instance: u64) -> LiveBinding {
         LiveBinding::new("/tmp/workspace", "workspace-1", instance, 1)
+            .with_main_database_file_identity(format!("test-db-{instance}"))
+    }
+
+    #[test]
+    fn live_binding_wire_shape_and_equality_ignore_the_durable_identity() {
+        let plain = binding(7);
+        let identity = DurableWorkspaceIdentity::from_parts("workspace-1", "/canonical/root")
+            .expect("identity");
+        let with_identity = binding(7).with_durable_workspace_identity(Some(identity.clone()));
+        assert_eq!(plain.durable_workspace_identity(), None);
+        assert_eq!(with_identity.durable_workspace_identity(), Some(&identity));
+
+        // The wire shape (and so `workspace_binding_digest`) is unchanged.
+        let wire = serde_json::to_value(&with_identity).expect("wire");
+        assert_eq!(wire, serde_json::to_value(&plain).expect("plain wire"));
+        let mut keys = wire
+            .as_object()
+            .expect("object")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "authority_instance",
+                "locator",
+                "recovery_generation",
+                "workspace_id"
+            ]
+        );
+        let text = wire.to_string();
+        assert!(!text.contains("durable") && !text.contains("sha256:"));
+
+        // Equality keeps its meaning, and Debug stays free of the identity.
+        assert_eq!(plain, with_identity);
+        assert_ne!(binding(7), binding(8));
+        assert!(!format!("{with_identity:?}").contains("sha256:"));
+        let round_trip: LiveBinding = serde_json::from_value(wire).expect("round trip");
+        assert_eq!(round_trip.durable_workspace_identity(), None);
     }
 
     fn run_handle(run_id: &str, work_key: &str) -> DurableRunHandle {
@@ -4467,6 +5327,722 @@ mod tests {
                 .expect("no acquired memberships"),
             0
         );
+    }
+
+    #[test]
+    fn c_query_quarantine_rejects_alias_before_open_transition_admission() {
+        let core = WorkspaceLifecycleCore::new();
+        let original = binding(1);
+        core.set_ready(original.clone()).expect("ready");
+        core.lock_state().expect("state").c_query_quarantine = Some(Arc::new(original.clone()));
+        let before = core.snapshot().expect("pre-open snapshot");
+
+        for (locator, workspace_id, identity) in [
+            (
+                "/tmp/workspace-alias",
+                Some("edited-workspace-id"),
+                Some("test-db-1"),
+            ),
+            ("/tmp/workspace-alias", None, None),
+            (
+                "/tmp/workspace",
+                Some("edited-workspace-id"),
+                Some("different-db"),
+            ),
+            (
+                "/tmp/workspace-alias",
+                Some("workspace-1"),
+                Some("different-db"),
+            ),
+        ] {
+            let outcome = core
+                .begin_open_transition_for_target(locator, workspace_id, identity, None)
+                .expect("checked Open admission");
+            assert!(matches!(
+                outcome,
+                AdmissionOutcome::NotAdmitted {
+                    reason: AdmissionRejection::ActiveOperation,
+                    ..
+                }
+            ));
+            assert_eq!(core.snapshot().expect("unchanged snapshot"), before);
+        }
+
+        let other = match core
+            .begin_open_transition_for_target(
+                "/tmp/other",
+                Some("workspace-2"),
+                Some("test-db-2"),
+                None,
+            )
+            .expect("unrelated Open admission")
+        {
+            AdmissionOutcome::Admitted(ticket) => ticket,
+            AdmissionOutcome::NotAdmitted { .. } => panic!("identified other DB is admissible"),
+        };
+        core.mark_transition_joined(&other)
+            .expect("unrelated Open joined");
+        core.activate(
+            &other,
+            LiveBinding::new("/tmp/other", "workspace-2", 2, 1)
+                .with_main_database_file_identity("test-db-2".to_owned()),
+            ContentEffect::Retained,
+        )
+        .expect("unrelated Open activation");
+    }
+
+    #[test]
+    fn c_query_quarantine_fences_same_file_alias_until_token_drop() {
+        let core = WorkspaceLifecycleCore::new();
+        let original = binding(1);
+        let alias = LiveBinding::new("/tmp/workspace-alias", "edited-workspace-id", 2, 2)
+            .with_main_database_file_identity("test-db-1".to_owned());
+        assert_ne!(original.locator, alias.locator);
+        assert_ne!(original.workspace_id, alias.workspace_id);
+        assert!(original.same_main_database_file(&alias));
+        assert!(!format!("{original:?}").contains("test-db-1"));
+        let serialized = serde_json::to_value(&original).expect("serialize binding");
+        assert_eq!(
+            serialized,
+            serde_json::json!({
+                "locator": "/tmp/workspace",
+                "workspace_id": "workspace-1",
+                "authority_instance": 1,
+                "recovery_generation": 1
+            })
+        );
+        let deserialized: LiveBinding =
+            serde_json::from_value(serialized).expect("deserialize binding");
+        assert!(deserialized.database_file_identity.is_none());
+        core.set_ready(original.clone()).expect("ready");
+        let participant = core.begin_workspace_participant().expect("participant");
+        let participant_clone = participant.clone();
+        assert!(participant.detach_c_query_quarantine(&original).is_none());
+        drop(participant_clone);
+        let quarantine = participant
+            .detach_c_query_quarantine(&original)
+            .expect("unique exact participant transfers to quarantine");
+        assert_eq!(core.workspace_participant_count().expect("count"), 0);
+
+        assert!(core.set_ready(alias.clone()).is_err());
+        {
+            // Exercise participant admission independently of Ready publication:
+            // this is the stale Ready state the publication guard must prevent.
+            core.lock_state().expect("state").state = LifecycleState::Ready(alias.clone());
+        }
+        assert!(core.begin_workspace_participant().is_err());
+        {
+            core.lock_state().expect("state").state = LifecycleState::Ready(original);
+        }
+        assert!(core.close().is_err(), "close cannot claim terminal proof");
+
+        let ticket = match core
+            .begin_transition(AdmissionKind::Open)
+            .expect("switch away admission")
+        {
+            AdmissionOutcome::Admitted(ticket) => ticket,
+            AdmissionOutcome::NotAdmitted { .. } => panic!("switch away admitted"),
+        };
+        core.mark_transition_joined(&ticket)
+            .expect("transition joined");
+        assert!(core
+            .activate(&ticket, alias.clone(), ContentEffect::Retained)
+            .is_err());
+        let other = LiveBinding::new("/tmp/other-workspace", "workspace-2", 3, 1)
+            .with_main_database_file_identity("test-db-2".to_owned());
+        core.activate(&ticket, other, ContentEffect::Retained)
+            .expect("unrelated identified workspace remains usable");
+
+        drop(quarantine);
+        let ticket = match core
+            .begin_transition(AdmissionKind::Open)
+            .expect("same file can be reopened after proof")
+        {
+            AdmissionOutcome::Admitted(ticket) => ticket,
+            AdmissionOutcome::NotAdmitted { .. } => panic!("reopen admitted"),
+        };
+        core.mark_transition_joined(&ticket)
+            .expect("transition joined");
+        core.activate(&ticket, alias, ContentEffect::Retained)
+            .expect("released quarantine permits aliased authority");
+    }
+
+    #[test]
+    fn c_query_quarantine_retains_16k_w1_id_until_fence_drop() {
+        let core = WorkspaceLifecycleCore::new();
+        let original = LiveBinding::new("/tmp/workspace-w1", "w".repeat(16_384), 1, 1)
+            .with_main_database_file_identity("test-db-w1".to_owned());
+        assert_eq!(original.workspace_id.len(), 16_384);
+        let original_id = Arc::downgrade(&original.workspace_id);
+        drop(core.set_ready(original.clone()).expect("W1 ready snapshot"));
+
+        let participant = core.begin_workspace_participant().expect("W1 participant");
+        let quarantine = participant
+            .detach_c_query_quarantine(&original)
+            .expect("W1 participant transfers to quarantine");
+        let ticket = match core
+            .begin_open_transition_for_target(
+                "/tmp/workspace-w2",
+                Some("workspace-w2"),
+                Some("test-db-w2"),
+                None,
+            )
+            .expect("positively distinct W2 Open")
+        {
+            AdmissionOutcome::Admitted(ticket) => ticket,
+            AdmissionOutcome::NotAdmitted { .. } => panic!("identified W2 must be admitted"),
+        };
+        core.mark_transition_joined(&ticket)
+            .expect("W2 Open joined");
+        let w2 = LiveBinding::new("/tmp/workspace-w2", "workspace-w2", 2, 1)
+            .with_main_database_file_identity("test-db-w2".to_owned());
+        assert_ne!(original.locator, w2.locator);
+        assert_ne!(original.workspace_id, w2.workspace_id);
+        assert!(!original.same_main_database_file(&w2));
+        let activation = core
+            .activate(&ticket, w2.clone(), ContentEffect::Retained)
+            .expect("W2 activation");
+        assert!(matches!(
+            &activation,
+            LifecycleResult::Activated { binding, .. } if binding == &w2
+        ));
+
+        drop(activation);
+        drop(ticket);
+        drop(w2);
+        drop(participant);
+        drop(original);
+        assert!(
+            original_id.upgrade().is_some(),
+            "the live quarantine fence must retain W1's workspace ID"
+        );
+
+        drop(quarantine);
+        assert!(
+            original_id.upgrade().is_none(),
+            "dropping the fence must release the final W1 workspace-ID owner"
+        );
+    }
+
+    #[test]
+    fn c_query_quarantine_binding_reports_a_held_fence_and_nothing_else() {
+        let core = WorkspaceLifecycleCore::new();
+        assert_eq!(
+            core.c_query_quarantine_binding().expect("no quarantine"),
+            None
+        );
+        let original = binding(1);
+        core.set_ready(original.clone()).expect("ready");
+        let participant = core.begin_workspace_participant().expect("participant");
+        assert_eq!(
+            core.c_query_quarantine_binding()
+                .expect("a participant is not a fence"),
+            None
+        );
+        let fence = participant
+            .detach_c_query_quarantine(&original)
+            .expect("unique exact participant transfers to quarantine");
+        assert_eq!(
+            core.c_query_quarantine_binding().expect("held fence"),
+            Some(original)
+        );
+        drop(fence);
+        assert_eq!(
+            core.c_query_quarantine_binding().expect("released fence"),
+            None
+        );
+    }
+
+    #[test]
+    fn c_query_handoff_vetoes_only_conflicting_transition_before_physical_io() {
+        for kind in [AdmissionKind::Open, AdmissionKind::Restore] {
+            let core = WorkspaceLifecycleCore::new();
+            let original = binding(1);
+            core.set_ready(original.clone()).expect("ready");
+            let participant = core.begin_workspace_participant().expect("W1 participant");
+            let ticket = match kind {
+                AdmissionKind::Open => core
+                    .begin_open_transition_for_target(
+                        "/tmp/workspace-alias",
+                        Some("edited-workspace-id"),
+                        Some("test-db-1"),
+                        None,
+                    )
+                    .expect("Open admission"),
+                AdmissionKind::Restore => core
+                    .begin_transition(AdmissionKind::Restore)
+                    .expect("Restore admission"),
+                _ => unreachable!(),
+            };
+            let ticket = match ticket {
+                AdmissionOutcome::Admitted(ticket) => ticket,
+                AdmissionOutcome::NotAdmitted { .. } => panic!("transition must be admitted"),
+            };
+            if kind == AdmissionKind::Open {
+                let debug = format!("{:?}", core.lock_state().expect("state"));
+                assert!(!debug.contains("workspace-alias"));
+                assert!(!debug.contains("test-db-1"));
+            }
+
+            let quarantine = participant
+                .detach_c_query_quarantine(&original)
+                .expect("conflicting W1 operation is atomically quarantined");
+            assert_eq!(core.workspace_participant_count().expect("participant"), 0);
+            assert!(core.transition_vetoed(&ticket).expect("veto state"));
+            assert!(matches!(
+                core.physical_exclusive_for_ticket(&ticket),
+                Err(LifecycleError::TransitionVetoed { operation_id })
+                    if operation_id == ticket.operation_id
+            ));
+
+            core.mark_transition_joined(&ticket)
+                .expect("Native owner observed Join");
+            assert!(matches!(
+                core.complete_unchanged(&ticket, original.clone()),
+                Err(LifecycleError::TransitionVetoed { .. })
+            ));
+            assert!(matches!(
+                core.activate(&ticket, binding(2), ContentEffect::Retained),
+                Err(LifecycleError::TransitionVetoed { .. })
+            ));
+            assert_eq!(
+                core.resolve_joined_transition(&ticket)
+                    .expect("joined transition resolution"),
+                JoinedTransitionOutcome::RecoveryRequired
+            );
+            let descriptor_id = match core.snapshot().expect("recovery snapshot").state {
+                LifecycleState::RecoveryRequired { descriptor_id } => descriptor_id,
+                state => panic!("expected RecoveryRequired, got {state:?}"),
+            };
+            assert_eq!(
+                core.descriptor(descriptor_id)
+                    .expect("recovery descriptor")
+                    .expected_binding,
+                Some(original)
+            );
+            assert!(matches!(
+                core.snapshot().expect("lifecycle snapshot").state,
+                LifecycleState::RecoveryRequired { .. }
+            ));
+            drop(quarantine);
+        }
+
+        let core = WorkspaceLifecycleCore::new();
+        let original = binding(1);
+        core.set_ready(original.clone()).expect("ready");
+        let participant = core.begin_workspace_participant().expect("W1 participant");
+        let ticket = match core
+            .begin_open_transition_for_target(
+                "/tmp/workspace-2",
+                Some("workspace-2"),
+                Some("test-db-2"),
+                None,
+            )
+            .expect("known-distinct W2 Open")
+        {
+            AdmissionOutcome::Admitted(ticket) => ticket,
+            AdmissionOutcome::NotAdmitted { .. } => panic!("W2 Open must be admitted"),
+        };
+        let quarantine = participant
+            .detach_c_query_quarantine(&original)
+            .expect("W1 may be fenced while known-distinct W2 proceeds");
+        assert!(!core.transition_vetoed(&ticket).expect("no veto"));
+        let exclusive = core
+            .physical_exclusive_for_ticket(&ticket)
+            .expect("known-distinct W2 may cross the protected boundary");
+        drop(exclusive);
+        core.mark_transition_joined(&ticket)
+            .expect("W2 Open joined");
+        core.activate(
+            &ticket,
+            LiveBinding::new("/tmp/workspace-2", "workspace-2", 2, 1)
+                .with_main_database_file_identity("test-db-2".to_owned()),
+            ContentEffect::Retained,
+        )
+        .expect("known-distinct W2 activation");
+        drop(quarantine);
+    }
+
+    #[test]
+    fn c_query_quarantine_blocks_w1_restore_exclusion_but_allows_distinct_w2() {
+        let w1_core = WorkspaceLifecycleCore::new();
+        let w1 = binding(1);
+        w1_core.set_ready(w1.clone()).expect("W1 ready");
+        let w1_participant = w1_core
+            .begin_workspace_participant()
+            .expect("W1 participant");
+        let _w1_quarantine = w1_participant
+            .detach_c_query_quarantine(&w1)
+            .expect("fence W1");
+        let restore = match w1_core
+            .begin_transition(AdmissionKind::Restore)
+            .expect("Restore admission remains logical")
+        {
+            AdmissionOutcome::Admitted(ticket) => ticket,
+            AdmissionOutcome::NotAdmitted { .. } => panic!("Restore ticket admitted"),
+        };
+        assert!(matches!(
+            w1_core.physical_exclusive_for_ticket(&restore),
+            Err(LifecycleError::ActiveOperations)
+        ));
+
+        let w2_core = WorkspaceLifecycleCore::new();
+        let w1 = binding(1);
+        w2_core.set_ready(w1.clone()).expect("W1 ready");
+        let participant = w2_core
+            .begin_workspace_participant()
+            .expect("W1 participant");
+        let _quarantine = participant
+            .detach_c_query_quarantine(&w1)
+            .expect("fence W1");
+        let w2 = match w2_core
+            .begin_open_transition_for_target(
+                "/tmp/workspace-w2",
+                Some("workspace-w2"),
+                Some("test-db-w2"),
+                None,
+            )
+            .expect("distinct W2 Open admission")
+        {
+            AdmissionOutcome::Admitted(ticket) => ticket,
+            AdmissionOutcome::NotAdmitted { .. } => panic!("distinct W2 admitted"),
+        };
+        let exclusive = w2_core
+            .physical_exclusive_for_ticket(&w2)
+            .expect("distinct W2 may acquire physical exclusion");
+        drop(exclusive);
+    }
+
+    #[test]
+    fn c_query_fallback_retains_participant_through_open_restore_and_shutdown_drain() {
+        for kind in [AdmissionKind::Open, AdmissionKind::Restore] {
+            let core = WorkspaceLifecycleCore::new();
+            core.set_ready(binding(1)).expect("ready");
+            let participant = core
+                .begin_workspace_participant()
+                .expect("participant admission")
+                .try_retain_for_c_query_fallback()
+                .unwrap_or_else(|_| panic!("counted participant must be retainable"));
+            let ticket = match core.begin_transition(kind).expect("transition admission") {
+                AdmissionOutcome::Admitted(ticket) => ticket,
+                AdmissionOutcome::NotAdmitted { .. } => panic!("transition must be admitted"),
+            };
+            assert!(matches!(
+                core.physical_exclusive_for_ticket(&ticket),
+                Err(LifecycleError::ActiveOperations)
+            ));
+            assert_eq!(core.workspace_participant_count().expect("count"), 1);
+            drop(participant);
+            let exclusive = core
+                .physical_exclusive_for_ticket(&ticket)
+                .expect("retired participant permits protected transition");
+            drop(exclusive);
+        }
+
+        let core = WorkspaceLifecycleCore::new();
+        core.set_ready(binding(1)).expect("ready");
+        let participant = core
+            .begin_workspace_participant()
+            .expect("participant admission");
+        let participant_clone = participant.clone();
+        let participant = participant
+            .try_retain_for_c_query_fallback()
+            .unwrap_or_else(|_| panic!("shared counted participant must be retainable"));
+        assert_eq!(core.workspace_participant_count().expect("count"), 1);
+        drop(participant);
+        assert_eq!(core.workspace_participant_count().expect("count"), 1);
+        drop(participant_clone);
+        assert_eq!(core.workspace_participant_count().expect("count"), 0);
+
+        let participant = core
+            .begin_workspace_participant()
+            .expect("participant admission")
+            .try_retain_for_c_query_fallback()
+            .unwrap_or_else(|_| panic!("counted participant must be retainable"));
+        core.request_shutdown().expect("shutdown request");
+        assert!(matches!(
+            core.close(),
+            Err(LifecycleError::ActiveOperations)
+        ));
+        drop(participant);
+        assert!(matches!(
+            core.close().expect("close after participant drain").state,
+            LifecycleState::Closed
+        ));
+    }
+
+    #[test]
+    fn c_query_fallback_refuses_zero_count_marker_fence_and_poisoned_state() {
+        let core = WorkspaceLifecycleCore::new();
+        core.set_ready(binding(1)).expect("ready");
+        let participant = core
+            .begin_workspace_participant()
+            .expect("participant admission");
+        core.lock_state().expect("state").workspace_participants = 0;
+        let participant = match participant.try_retain_for_c_query_fallback() {
+            Err(participant) => participant,
+            Ok(_) => panic!("uncounted participant must not be retained"),
+        };
+        drop(participant);
+
+        let core = WorkspaceLifecycleCore::new();
+        let original = binding(1);
+        core.set_ready(original.clone()).expect("ready");
+        let participant = core
+            .begin_workspace_participant()
+            .expect("participant admission");
+        let ticket = match core
+            .begin_transition(AdmissionKind::Restore)
+            .expect("Restore admission")
+        {
+            AdmissionOutcome::Admitted(ticket) => ticket,
+            AdmissionOutcome::NotAdmitted { .. } => panic!("Restore must be admitted"),
+        };
+        core.lock_state()
+            .expect("state")
+            .physical_exclusive_operations
+            .insert(ticket.operation_id);
+        let participant = match participant.try_retain_for_c_query_fallback() {
+            Err(participant) => participant,
+            Ok(_) => panic!("marker-won participant must not be retained"),
+        };
+        drop(participant);
+
+        let core = WorkspaceLifecycleCore::new();
+        let original = binding(1);
+        core.set_ready(original.clone()).expect("ready");
+        let participant = core
+            .begin_workspace_participant()
+            .expect("participant admission");
+        let fence = participant
+            .detach_c_query_quarantine(&original)
+            .expect("install existing fence");
+        let participant = match participant.try_retain_for_c_query_fallback() {
+            Err(participant) => participant,
+            Ok(_) => panic!("released participant must not be retained"),
+        };
+        drop(participant);
+        let other = LiveBinding::new("/tmp/other", "workspace-other", 2, 1)
+            .with_main_database_file_identity("other-db".to_owned());
+        core.set_ready(other).expect("distinct workspace ready");
+        let participant = core
+            .begin_workspace_participant()
+            .expect("distinct workspace participant");
+        let participant = match participant.try_retain_for_c_query_fallback() {
+            Err(participant) => participant,
+            Ok(_) => panic!("unrelated existing fence must not be credited"),
+        };
+        drop(participant);
+        drop(fence);
+
+        let core = WorkspaceLifecycleCore::new();
+        core.set_ready(binding(1)).expect("ready");
+        let participant = core
+            .begin_workspace_participant()
+            .expect("participant admission");
+        let poisoned_core = core.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _state = poisoned_core.inner.state.lock().expect("state lock");
+            panic!("poison lifecycle mutex for test");
+        }));
+        let participant = match participant.try_retain_for_c_query_fallback() {
+            Err(participant) => participant,
+            Ok(_) => panic!("poisoned lifecycle mutex must fail closed"),
+        };
+        drop(participant);
+    }
+
+    #[test]
+    fn shutdown_wins_joined_c_query_veto_completion_for_open_and_restore() {
+        for kind in [AdmissionKind::Open, AdmissionKind::Restore] {
+            let core = WorkspaceLifecycleCore::new();
+            let original = binding(1);
+            core.set_ready(original.clone()).expect("ready");
+            let participant = core.begin_workspace_participant().expect("W1 participant");
+            let ticket = match kind {
+                AdmissionKind::Open => core
+                    .begin_open_transition_for_target(
+                        "/tmp/workspace-alias",
+                        Some("edited-workspace-id"),
+                        Some("test-db-1"),
+                        None,
+                    )
+                    .expect("Open admission"),
+                AdmissionKind::Restore => core
+                    .begin_transition(AdmissionKind::Restore)
+                    .expect("Restore admission"),
+                _ => unreachable!(),
+            };
+            let ticket = match ticket {
+                AdmissionOutcome::Admitted(ticket) => ticket,
+                AdmissionOutcome::NotAdmitted { .. } => panic!("transition must be admitted"),
+            };
+            let quarantine = participant
+                .detach_c_query_quarantine(&original)
+                .expect("conflicting W1 operation is atomically quarantined");
+            core.mark_transition_joined(&ticket)
+                .expect("Native owner observed Join");
+
+            // Reproduce the former gap: shutdown=false and veto=true were
+            // independently observed, then shutdown acquired the core lock.
+            assert!(!core.shutdown_requested().expect("shutdown status"));
+            assert!(core.transition_vetoed(&ticket).expect("veto status"));
+            core.request_shutdown()
+                .expect("shutdown wins before publish");
+            assert_eq!(
+                core.resolve_joined_transition(&ticket)
+                    .expect("atomic terminal choice"),
+                JoinedTransitionOutcome::Shutdown
+            );
+            assert!(matches!(
+                core.snapshot().expect("shutdown snapshot").state,
+                LifecycleState::Transition {
+                    operation_id: OperationId(0),
+                    stage: TransitionStage::Finishing,
+                }
+            ));
+            assert!(
+                core.compatibility_view().load(Ordering::SeqCst),
+                "shutdown must keep switching closed"
+            );
+            assert!(
+                matches!(core.close(), Err(LifecycleError::ActiveOperations)),
+                "the quarantine fence remains owned until released"
+            );
+            drop(quarantine);
+            assert!(matches!(
+                core.close().expect("close after quarantine release").state,
+                LifecycleState::Closed
+            ));
+        }
+    }
+
+    #[test]
+    fn c_query_handoff_vetoes_targetless_open() {
+        let core = WorkspaceLifecycleCore::new();
+        let original = binding(1);
+        core.set_ready(original.clone()).expect("ready");
+        let participant = core.begin_workspace_participant().expect("W1 participant");
+        let ticket = match core
+            .begin_transition(AdmissionKind::Open)
+            .expect("targetless Open admission")
+        {
+            AdmissionOutcome::Admitted(ticket) => ticket,
+            AdmissionOutcome::NotAdmitted { .. } => {
+                panic!("Open must be admitted before quarantine")
+            }
+        };
+        let quarantine = participant
+            .detach_c_query_quarantine(&original)
+            .expect("targetless Open conservatively conflicts");
+        assert!(core.transition_vetoed(&ticket).expect("veto state"));
+        assert!(matches!(
+            core.physical_exclusive_for_ticket(&ticket),
+            Err(LifecycleError::TransitionVetoed { .. })
+        ));
+        drop(quarantine);
+    }
+
+    #[test]
+    fn c_query_handoff_vetoes_open_when_target_identity_is_unknown() {
+        let core = WorkspaceLifecycleCore::new();
+        let original = binding(1);
+        core.set_ready(original.clone()).expect("ready");
+        let participant = core.begin_workspace_participant().expect("W1 participant");
+        let ticket = match core
+            .begin_open_transition_for_target("/tmp/unknown-target", None, None, None)
+            .expect("Open admission with unknown target identity")
+        {
+            AdmissionOutcome::Admitted(ticket) => ticket,
+            AdmissionOutcome::NotAdmitted { .. } => {
+                panic!("Open must be admitted before quarantine")
+            }
+        };
+        let quarantine = participant
+            .detach_c_query_quarantine(&original)
+            .expect("unknown target fails closed as conflict");
+        assert!(core.transition_vetoed(&ticket).expect("veto state"));
+        assert!(matches!(
+            core.physical_exclusive_for_ticket(&ticket),
+            Err(LifecycleError::TransitionVetoed { .. })
+        ));
+        drop(quarantine);
+    }
+
+    #[test]
+    fn c_query_handoff_refuses_when_physical_exclusive_marker_won_first() {
+        let core = WorkspaceLifecycleCore::new();
+        let original = binding(1);
+        core.set_ready(original.clone()).expect("ready");
+        let participant = core.begin_workspace_participant().expect("W1 participant");
+        let ticket = match core
+            .begin_transition(AdmissionKind::Restore)
+            .expect("Restore admission")
+        {
+            AdmissionOutcome::Admitted(ticket) => ticket,
+            AdmissionOutcome::NotAdmitted { .. } => panic!("Restore must be admitted"),
+        };
+
+        // A real physical owner cannot acquire while the participant is live;
+        // seed the marker under the same mutex to isolate the inverse lock order.
+        core.lock_state()
+            .expect("state")
+            .physical_exclusive_operations
+            .insert(ticket.operation_id);
+        assert!(participant.detach_c_query_quarantine(&original).is_none());
+        assert_eq!(core.workspace_participant_count().expect("participant"), 1);
+        assert!(!core.transition_vetoed(&ticket).expect("no veto"));
+    }
+
+    #[test]
+    fn quarantine_fails_closed_when_file_identity_is_missing() {
+        let unidentified_core = WorkspaceLifecycleCore::new();
+        let unidentified = LiveBinding::new("/tmp/unidentified", "workspace-unknown", 1, 1);
+        unidentified_core
+            .set_ready(unidentified.clone())
+            .expect("legacy binding ready without quarantine");
+        let unidentified_participant = unidentified_core
+            .begin_workspace_participant()
+            .expect("unidentified participant");
+        assert!(unidentified_participant
+            .detach_c_query_quarantine(&unidentified)
+            .is_none());
+        assert_eq!(
+            unidentified_core
+                .workspace_participant_count()
+                .expect("participant count"),
+            1
+        );
+        drop(unidentified_participant);
+
+        let core = WorkspaceLifecycleCore::new();
+        let original = binding(1);
+        core.set_ready(original.clone()).expect("ready");
+        let participant = core.begin_workspace_participant().expect("participant");
+        let quarantine = participant
+            .detach_c_query_quarantine(&original)
+            .expect("identified participant transfers to quarantine");
+        let unknown = LiveBinding::new("/tmp/other", "other-id", 2, 1);
+        assert!(core.set_ready(unknown).is_err());
+        drop(quarantine);
+    }
+
+    #[test]
+    fn c_query_quarantine_blocks_terminal_shutdown_until_fence_drop() {
+        let core = WorkspaceLifecycleCore::new();
+        let original = binding(1);
+        core.set_ready(original.clone()).expect("ready");
+        let participant = core.begin_workspace_participant().expect("participant");
+        let quarantine = participant
+            .detach_c_query_quarantine(&original)
+            .expect("exact participant transfers to quarantine");
+
+        core.request_shutdown()
+            .expect("shutdown request is recorded");
+        assert!(core.close().is_err(), "unproved child cannot be closed");
+        drop(quarantine);
+        core.close()
+            .expect("terminal close is allowed after quarantine proof");
     }
 
     #[test]
@@ -6063,6 +7639,236 @@ mod tests {
                 .handle
                 .run_id,
             "selected-additional"
+        );
+    }
+
+    #[derive(Default)]
+    struct RecordingObserver {
+        edges: Mutex<Vec<LifecycleEdge>>,
+    }
+
+    impl WorkspaceLifecycleObserver for RecordingObserver {
+        fn on_lifecycle_edge(&self, edge: &LifecycleEdge) {
+            self.edges.lock().expect("edge log").push(edge.clone());
+        }
+    }
+
+    impl RecordingObserver {
+        fn take(&self) -> Vec<LifecycleEdge> {
+            std::mem::take(&mut *self.edges.lock().expect("edge log"))
+        }
+    }
+
+    fn observed_core() -> (WorkspaceLifecycleCore, Arc<RecordingObserver>) {
+        let core = WorkspaceLifecycleCore::new();
+        let observer = Arc::new(RecordingObserver::default());
+        core.register_observer(Arc::clone(&observer) as Arc<dyn WorkspaceLifecycleObserver>)
+            .expect("register observer");
+        (core, observer)
+    }
+
+    fn admitted(outcome: AdmissionOutcome) -> AdmissionTicket {
+        match outcome {
+            AdmissionOutcome::Admitted(ticket) => ticket,
+            AdmissionOutcome::NotAdmitted { reason, .. } => panic!("not admitted: {reason:?}"),
+        }
+    }
+
+    #[test]
+    fn lifecycle_seam_publishes_admission_ready_and_unavailable_edges_in_core_order() {
+        let (core, observer) = observed_core();
+        let ready = core.set_ready(binding(1)).expect("Ready");
+        assert_eq!(
+            observer.take(),
+            vec![LifecycleEdge::ReadyPublished {
+                binding: binding(1),
+                revision: ready.revision,
+            }]
+        );
+
+        let ticket = admitted(core.begin_transition(AdmissionKind::Open).expect("Open"));
+        let admitted_revision = core.state_revision().expect("revision");
+        assert_eq!(
+            observer.take(),
+            vec![LifecycleEdge::TransitionAdmitted {
+                operation_id: ticket.operation_id,
+                kind: AdmissionKind::Open,
+                revision: admitted_revision,
+            }]
+        );
+        core.set_transition_stage(&ticket, TransitionStage::Replacing)
+            .expect("stage change");
+        core.mark_transition_joined(&ticket).expect("Join");
+        assert!(observer.take().is_empty(), "stage and Join are not edges");
+
+        let activated = core
+            .activate(&ticket, binding(2), ContentEffect::Retained)
+            .expect("activate");
+        let LifecycleResult::Activated { state_revision, .. } = activated else {
+            panic!("expected activation");
+        };
+        assert_eq!(
+            observer.take(),
+            vec![LifecycleEdge::ReadyPublished {
+                binding: binding(2),
+                revision: state_revision,
+            }]
+        );
+
+        let restore = admitted(
+            core.begin_transition(AdmissionKind::Restore)
+                .expect("Restore"),
+        );
+        assert!(matches!(
+            observer.take().as_slice(),
+            [LifecycleEdge::TransitionAdmitted { kind: AdmissionKind::Restore, operation_id, .. }]
+                if *operation_id == restore.operation_id
+        ));
+        core.mark_transition_joined(&restore).expect("Join");
+        let (_, result) = core
+            .require_recovery(&restore, Some(binding(2)), None)
+            .expect("RecoveryRequired");
+        let LifecycleResult::RecoveryRequired { state_revision, .. } = result else {
+            panic!("expected RecoveryRequired");
+        };
+        assert_eq!(
+            observer.take(),
+            vec![LifecycleEdge::Unavailable {
+                revision: state_revision,
+            }]
+        );
+    }
+
+    #[test]
+    fn lifecycle_seam_reports_unchanged_ready_entries_and_safe_mode_withdrawal() {
+        let (core, observer) = observed_core();
+        core.set_ready(binding(1)).expect("Ready");
+        let ticket = admitted(
+            core.begin_transition(AdmissionKind::Restore)
+                .expect("Restore"),
+        );
+        core.mark_transition_joined(&ticket).expect("Join");
+        observer.take();
+        let LifecycleResult::Unchanged { state_revision, .. } = core
+            .complete_unchanged(&ticket, binding(1))
+            .expect("unchanged")
+        else {
+            panic!("expected Unchanged");
+        };
+        assert_eq!(
+            observer.take(),
+            vec![LifecycleEdge::ReadyPublished {
+                binding: binding(1),
+                revision: state_revision,
+            }],
+            "the same binding at a new revision is a new Ready entry"
+        );
+
+        let withdrawn = core
+            .mark_safe_mode_recovery_required()
+            .expect("Safe Mode RecoveryRequired");
+        assert_eq!(
+            observer.take(),
+            vec![LifecycleEdge::Unavailable {
+                revision: withdrawn.revision,
+            }]
+        );
+        let safe_mode = admitted(
+            core.admit_recovery(SAFE_MODE_RECOVERY_DESCRIPTOR_ID)
+                .expect("Safe Mode recovery"),
+        );
+        assert!(matches!(
+            observer.take().as_slice(),
+            [LifecycleEdge::TransitionAdmitted { kind: AdmissionKind::Recover, operation_id, .. }]
+                if *operation_id == safe_mode.operation_id
+        ));
+        core.mark_transition_joined(&safe_mode).expect("Join");
+        let LifecycleResult::Activated { state_revision, .. } = core
+            .activate(&safe_mode, binding(3), ContentEffect::Retained)
+            .expect("Safe Mode Ready")
+        else {
+            panic!("expected Safe Mode activation");
+        };
+        assert_eq!(
+            observer.take(),
+            vec![LifecycleEdge::ReadyPublished {
+                binding: binding(3),
+                revision: state_revision,
+            }]
+        );
+    }
+
+    #[test]
+    fn lifecycle_seam_publishes_shutdown_once_and_retires_the_joined_transition() {
+        let (core, observer) = observed_core();
+        core.set_ready(binding(1)).expect("Ready");
+        let ticket = admitted(core.begin_transition(AdmissionKind::Open).expect("Open"));
+        observer.take();
+        let requested = core.request_shutdown().expect("shutdown");
+        assert_eq!(
+            observer.take(),
+            vec![LifecycleEdge::ShutdownRequested {
+                revision: requested.revision,
+            }]
+        );
+        core.request_shutdown().expect("idempotent shutdown");
+        assert!(observer.take().is_empty(), "shutdown is published once");
+
+        core.mark_transition_joined(&ticket).expect("Join");
+        assert_eq!(
+            core.resolve_joined_transition(&ticket).expect("resolve"),
+            JoinedTransitionOutcome::Shutdown
+        );
+        assert!(matches!(
+            observer.take().as_slice(),
+            [LifecycleEdge::Unavailable { .. }]
+        ));
+        core.close().expect("Closed");
+        assert!(matches!(
+            observer.take().as_slice(),
+            [LifecycleEdge::Unavailable { .. }]
+        ));
+    }
+
+    #[test]
+    fn lifecycle_seam_ignores_transient_maintenance_and_reports_recovery_transfer() {
+        let (core, observer) = observed_core();
+        core.set_ready(binding(1)).expect("Ready");
+        observer.take();
+        // #628: a transient automatic maintenance failure releases normally
+        // and must not look like a lifecycle edge to seam observers.
+        let mut permit = match core.admit_maintenance_permit().expect("admission") {
+            PermitAdmission::Admitted(permit) => permit,
+            _ => panic!("admission"),
+        };
+        permit.start().expect("Start");
+        permit.mark_joined().expect("Join");
+        permit.release().expect("release");
+        assert!(observer.take().is_empty());
+
+        let mut permit = match core.admit_maintenance_permit().expect("admission") {
+            PermitAdmission::Admitted(permit) => permit,
+            _ => panic!("admission"),
+        };
+        permit.start().expect("Start");
+        permit.mark_joined().expect("Join");
+        permit.transfer_to_recovery().expect("transfer");
+        assert!(matches!(
+            observer.take().as_slice(),
+            [LifecycleEdge::Unavailable { .. }]
+        ));
+    }
+
+    #[test]
+    fn lifecycle_seam_observer_registration_is_bounded() {
+        let core = WorkspaceLifecycleCore::new();
+        for _ in 0..MAX_LIFECYCLE_OBSERVERS {
+            core.register_observer(Arc::new(RecordingObserver::default()))
+                .expect("bounded registration");
+        }
+        assert_eq!(
+            core.register_observer(Arc::new(RecordingObserver::default())),
+            Err(LifecycleError::ObserverCapacity)
         );
     }
 }

@@ -19,7 +19,11 @@ import { createProductJourneyHarness } from "./product-journey-harness.mjs";
 import { launchProductJourneyMcpClient } from "./product-journey-mcp-client.mjs";
 import { createNativeRoundTripJourneys } from "./product-journey-native-roundtrips.mjs";
 import { createChronicleExtractionJourney } from "./chronicle-extraction-product-journey.mjs";
+import { createChronicleEditedApplyJourney } from "./chronicle-edited-apply-product-journey.mjs";
+import { createMastraAgentTurnJourney } from "./mastra-agent-turn-product-journey.mjs";
+import { createChronicleCurrentSceneJourney } from "./chronicle-current-scene-product-journey.mjs";
 import { createCodexEntityRelationReviewJourney } from "./codex-entity-relation-product-journey.mjs";
+import { createNir1SceneScopeProjectionJourney } from "./nir1-scene-scope-projection-product-journey.mjs";
 import { createNarrativeMaintenanceProductJourneys } from "./narrative-maintenance-product-journeys.mjs";
 import {
   C2ZC_RESTORE_FIXTURE_ENV,
@@ -39,7 +43,8 @@ import {
 const DEFAULT_SCENE_TITLE = "シーン 1";
 const SCENES_PANEL_TITLE = "シーン";
 const CREATE_BUTTON_TITLE = "新規作成";
-const NEW_SCENE_MENU_ITEM = "New scene";
+const NEW_SCENE_MENU_ITEM = "新しいシーン"; // ja.json scenes.newScene
+const NEW_FOLDER_MENU_ITEM = "新しいフォルダー"; // ja.json scenes.newFolder
 const JOURNEY_TEXT = `PRODUCT-JOURNEY-${Date.now()}`;
 const PENDING_SAVE_TEXT = `PENDING-SAVE-JOURNEY-${Date.now()}`;
 const PENDING_PROJECT_SAVE_TEXT = `PENDING-PROJECT-SAVE-JOURNEY-${Date.now()}`;
@@ -47,11 +52,17 @@ const CLEAN_EXTERNAL_TEXT = `CLEAN-EXTERNAL-JOURNEY-${Date.now()}`;
 const DIRTY_LOCAL_TEXT = `DIRTY-LOCAL-JOURNEY-${Date.now()}`;
 const DIRTY_EXTERNAL_TEXT = `DIRTY-EXTERNAL-JOURNEY-${Date.now()}`;
 const CHAT_AUTHORITY_PROMPT = `CHAT-AUTHORITY-JOURNEY-${Date.now()}`;
+const FOLDER_CHAT_SWITCH_PROMPT = `FOLDER-CHAT-SWITCH-${Date.now()}`;
+const CODEX_CHAT_SWITCH_PROMPT = `CODEX-CHAT-SWITCH-${Date.now()}`;
+const CODEX_CHAT_SWITCH_A_MARKER = `CODEX-SWITCH-A-${Date.now()}`;
+const CODEX_CHAT_SWITCH_B_MARKER = `CODEX-SWITCH-B-${Date.now()}`;
+const SNIPPET_CHAT_SWITCH_PROMPT = `SNIPPET-CHAT-SWITCH-${Date.now()}`;
 const PROJECT_CHAT_AUTHORITY_PROMPT = `PROJECT-CHAT-AUTHORITY-JOURNEY-${Date.now()}`;
+const AGENT_PROJECT_SWITCH_PROMPT = `AGENT-PROJECT-SWITCH-PROMPT-${Date.now()}`;
+const AGENT_PROJECT_SWITCH_OUTPUT = "AGENT-PROJECT-SWITCH-OUTPUT";
+const AGENT_WORKSPACE_SWITCH_PROMPT = `AGENT-WORKSPACE-SWITCH-PROMPT-${Date.now()}`;
+const AGENT_WORKSPACE_SWITCH_OUTPUT = "AGENT-WORKSPACE-SWITCH-OUTPUT";
 const WORKSPACE_CHAT_AUTHORITY_PROMPT = `WORKSPACE-CHAT-AUTHORITY-JOURNEY-${Date.now()}`;
-const AGENT_PROJECT_AUTHORITY_PROMPT = `AGENT-AUTHORITY-JOURNEY-PROJECT-${Date.now()}`;
-const AGENT_WORKSPACE_AUTHORITY_PROMPT = `AGENT-AUTHORITY-JOURNEY-WORKSPACE-${Date.now()}`;
-const AGENT_AUTHORITY_OUTPUT = "AGENT-OLD-SCOPE-OUTPUT";
 const NEW_SCOPED_CHAT_PROMPT = `NEW-SCOPE-JOURNEY-${Date.now()}`;
 const CHAT_AUTHORITY_EARLY = "AUTHORITY-OLD-EARLY";
 const CHAT_AUTHORITY_LATE = "AUTHORITY-OLD-LATE";
@@ -376,7 +387,7 @@ function lifecycleScopeMatches(actual, expected = {}) {
 export async function assertLifecycleTransitionOrder(
   harness,
   page,
-  { kind, from, to, label },
+  { kind, from, to, label, chatStoppedBeforeSwitch = false },
 ) {
   const events = await harness.readLifecycleTrace(page);
   const grouped = new Map();
@@ -397,16 +408,27 @@ export async function assertLifecycleTransitionOrder(
   const candidates = [...grouped.values()].map((group) =>
     [...group].sort((left, right) => left.sequence - right.sequence),
   );
-  const matching = candidates.find(
-    (group) =>
-      JSON.stringify(group.map((event) => event.phase)) ===
-        JSON.stringify(REQUIRED_LIFECYCLE_TRANSITION_PHASES) &&
-      group.every((event, index) => event.sequence === index),
-  );
+  // chat の停止は、停止した応答の保存を静止の lease より前に始めるので、「旧い応答の
+  // 終了」は切替の記録に載らない。保存の完了は lease の後なので載る。agent の停止は
+  // 中断の IPC の往復の後に保存するので、6 段すべてが載る。
+  const expectedPhases = (phases) =>
+    REQUIRED_LIFECYCLE_TRANSITION_PHASES.filter(
+      (phase) =>
+        !chatStoppedBeforeSwitch ||
+        phase !== "old-stream-completed" ||
+        phases.includes(phase),
+    );
+  const matching = candidates.find((group) => {
+    const phases = group.map((event) => event.phase);
+    return (
+      JSON.stringify(phases) === JSON.stringify(expectedPhases(phases)) &&
+      group.every((event, index) => event.sequence === index)
+    );
+  });
   if (!matching) {
     throw new Error(
       `${label} did not emit the required lifecycle order: ` +
-        `${REQUIRED_LIFECYCLE_TRANSITION_PHASES.join(" -> ")}; observed=${JSON.stringify(
+        `${expectedPhases([]).join(" -> ")}; observed=${JSON.stringify(
           candidates.map((group) => ({
             transitionId: group[0]?.transitionId ?? null,
             phases: group.map((event) => event.phase),
@@ -728,33 +750,106 @@ async function switchProjectThroughUi(harness, page, { id, title }, label) {
   }, label);
 }
 
-async function switchProjectThroughUiDuringAgentTurn(
-  harness,
-  page,
-  { id, title },
-  label,
-) {
-  // A pending Agent response has a fixed four-second boundary. Dispatch DOM
-  // clicks as soon as the controls are visible; Playwright's pointer-stability
-  // wait can outlast that boundary on Xvfb's software renderer.
+async function clickProjectSwitchWhileTurnRuns(page, project) {
+  // Avoid Playwright's pointer-stability wait on Xvfb's software renderer.
   const trigger = page.getByTestId("project-menu-trigger");
   await trigger.waitFor({ state: "visible" });
   await trigger.evaluate((button) => button.click());
-  const option = page.getByTestId(`project-switch-${id}`);
+  const option = page.getByTestId(`project-switch-${project.id}`);
   await option.waitFor({ state: "visible" });
   await option.evaluate((button) => button.click());
-  await harness.waitUntil(async () => {
-    const activeSetting = await queryRows(
-      harness,
-      page,
-      "SELECT value FROM app_settings WHERE key = 'workspace.lastActiveProjectId'",
+}
+
+async function answerChatStopConfirmation(page, accepted) {
+  await page
+    .getByTestId("chat-stop-confirm")
+    .waitFor({ state: "visible", timeout: 30_000 });
+  await page
+    .getByTestId(
+      accepted ? "chat-stop-confirm-accept" : "chat-stop-confirm-cancel",
+    )
+    .click();
+  await page
+    .getByTestId("chat-stop-confirm")
+    .waitFor({ state: "hidden", timeout: 30_000 });
+}
+
+async function assertNoLifecycleTransition(harness, page, { kind, from, to }) {
+  const events = await harness.readLifecycleTrace(page);
+  const matching = events.filter(
+    (event) =>
+      event.kind === kind &&
+      lifecycleScopeMatches(event.from, from) &&
+      lifecycleScopeMatches(event.to, to),
+  );
+  if (matching.length > 0) {
+    throw new Error(
+      `${kind} switch cancellation emitted a lifecycle transition`,
     );
-    const triggerText = await trigger.textContent();
-    return (
-      activeSetting[0]?.value === id &&
-      String(triggerText ?? "").includes(title)
+  }
+}
+
+async function listAiAuditEvents(
+  harness,
+  page,
+  projectId,
+  pathId,
+  executionId,
+) {
+  return queryRows(
+    harness,
+    page,
+    `SELECT sequence, event_type AS eventType, payload
+     FROM ai_audit_events
+     WHERE project_id = ? AND path_id = ? AND execution_id = ?
+     ORDER BY sequence`,
+    [projectId, pathId, executionId],
+  );
+}
+
+async function assertNoAiAuditLeak(
+  harness,
+  page,
+  projectId,
+  pathId,
+  markers,
+  label,
+) {
+  const rows = await queryRows(
+    harness,
+    page,
+    "SELECT payload FROM ai_audit_events WHERE project_id = ? AND path_id = ?",
+    [projectId, pathId],
+  );
+  if (
+    rows.some((row) =>
+      markers.some((marker) => String(row.payload ?? "").includes(marker)),
+    )
+  ) {
+    throw new Error(`${label} received old-scope AI audit content`);
+  }
+}
+
+function assertAiTurnPending(events, label) {
+  if (
+    events.some((event) =>
+      ["response.completed", "execution.cancelled"].includes(event.eventType),
+    )
+  ) {
+    throw new Error(
+      `${label} ended before the switch confirmation was accepted`,
     );
-  }, label);
+  }
+}
+
+function assertAiTurnCancelled(events, label) {
+  if (
+    events.filter((event) => event.eventType === "execution.cancelled")
+      .length !== 1 ||
+    events.some((event) => event.eventType === "response.completed")
+  ) {
+    throw new Error(`${label} audit was not cancelled without completion`);
+  }
 }
 
 async function switchWorkspaceThroughUi(harness, page, workspace, label) {
@@ -777,29 +872,19 @@ async function switchWorkspaceThroughUi(harness, page, workspace, label) {
   }, label);
 }
 
-async function switchWorkspaceThroughUiDuringAgentTurn(
-  harness,
-  page,
-  workspace,
-  label,
-) {
-  const previousRevision = await workspaceOpenRevision(page);
-  const workspaceName = path.basename(workspace);
+async function clickWorkspaceSwitchWhileTurnRuns(page, workspace) {
+  // Avoid Playwright's pointer-stability wait on Xvfb's software renderer.
   const trigger = page.getByTestId("workspace-menu-trigger");
   await trigger.waitFor({ state: "visible" });
   await trigger.evaluate((button) => button.click());
   const option = page
     .getByTestId("workspace-menu-dropdown")
-    .getByRole("button", { name: workspaceName, exact: true });
+    .getByRole("button", {
+      name: path.basename(workspace),
+      exact: true,
+    });
   await option.waitFor({ state: "visible" });
   await option.evaluate((button) => button.click());
-  await harness.waitUntil(async () => {
-    const triggerText = await trigger.textContent();
-    return (
-      String(triggerText ?? "").includes(workspaceName) &&
-      (await workspaceOpenRevision(page)) > previousRevision
-    );
-  }, label);
 }
 
 async function findSceneById(harness, page, sceneId) {
@@ -834,6 +919,7 @@ async function listChatAuthorityRows(harness, page, projectId) {
       m.id AS messageId,
       m.role AS role,
       m.content AS content,
+      m.metadata AS metadata,
       p.system_prompt AS systemPrompt
     FROM chat_sessions s
     LEFT JOIN chat_messages m ON m.session_id = s.id
@@ -897,52 +983,97 @@ async function startAgentAuthorityTurn(harness, page, projectId, prompt) {
   if (await toggle.isDisabled()) {
     throw new Error("Agent mode is unavailable in the deterministic journey");
   }
-  await toggle.click();
   if ((await toggle.getAttribute("aria-pressed")) !== "true") {
-    throw new Error("Agent mode did not engage");
+    await toggle.click();
   }
+  await harness.waitUntil(
+    async () => (await toggle.getAttribute("aria-pressed")) === "true",
+    "Agent mode enabled for lifecycle journey",
+  );
   await sendChatPrompt(page, prompt);
-  await harness.waitUntil(async () => {
+  const preparedAudit = await harness.waitUntil(async () => {
     const rows = await queryRows(
       harness,
       page,
-      `SELECT execution_id AS executionId FROM ai_audit_events
+      `SELECT execution_id AS executionId, payload
+       FROM ai_audit_events
        WHERE project_id = ? AND path_id = 'chat_agent_main'
-         AND event_type = 'request.dispatched'
-       ORDER BY id DESC LIMIT 1`,
+         AND event_type = 'request.prepared'
+       ORDER BY sequence DESC LIMIT 1`,
       [projectId],
     );
-    return rows[0]?.executionId ?? null;
-  }, "Agent transport dispatch before lifecycle switch");
+    return String(rows[0]?.payload ?? "").includes(prompt) ? rows[0] : null;
+  }, "Agent request prepared before lifecycle switch");
+  await harness.waitUntil(
+    async () =>
+      (
+        await queryRows(
+          harness,
+          page,
+          `SELECT sequence FROM ai_audit_events
+           WHERE project_id = ? AND path_id = 'chat_agent_main'
+             AND execution_id = ? AND event_type = 'request.dispatched'`,
+          [projectId, preparedAudit.executionId],
+        )
+      ).length === 1,
+    "Agent transport dispatch before lifecycle switch",
+  );
   await page
     .getByTestId("chat-send")
     .waitFor({ state: "detached", timeout: 5_000 });
+  return preparedAudit;
 }
 
-function assertCompletedAgentAuthority(rows, { prompt, label }) {
+// 停止した chat の turn は、途中までの本文を `stopped` の印つきで保存する。中断の後に
+// 届いた出力（lateMarker）は保存しない。
+function assertStoppedChatAuthority(
+  rows,
+  { prompt, label, outputMarker, lateMarker },
+) {
+  const userRows = rows.filter(
+    (row) => row.role === "user" && String(row.content ?? "").includes(prompt),
+  );
+  const assistantRows = rows.filter((row) => row.role === "assistant");
+  let metadata = {};
+  try {
+    metadata = JSON.parse(String(assistantRows[0]?.metadata ?? "{}"));
+  } catch {
+    // The assertion below reports invalid or missing stopped metadata.
+  }
   if (
-    !rows.some(
-      (row) =>
-        row.role === "user" && String(row.content ?? "").includes(prompt),
-    ) ||
-    !rows.some(
-      (row) =>
-        row.role === "assistant" &&
-        String(row.content ?? "").includes(AGENT_AUTHORITY_OUTPUT),
-    ) ||
-    !rows.some((row) => row.systemPrompt != null)
+    userRows.length !== 1 ||
+    assistantRows.length !== 1 ||
+    (outputMarker &&
+      !String(assistantRows[0]?.content ?? "").includes(outputMarker)) ||
+    (lateMarker &&
+      String(assistantRows[0]?.content ?? "").includes(lateMarker)) ||
+    metadata.stopped !== true ||
+    !userRows.some((row) => row.systemPrompt != null)
   ) {
-    throw new Error(
-      `${label} did not persist the Agent turn and prompt snapshot`,
-    );
+    throw new Error(`${label} did not persist one stopped assistant turn`);
   }
 }
 
-function agentAuthorityLeaks(rows, prompt) {
+// 出力の前に停止した agent の turn は、利用者の行だけを保存する（本文も道具の記録も
+// 無いので assistant の行を作らない）。
+function assertStoppedAgentAuthority(rows, { prompt, label }) {
+  const userRows = rows.filter(
+    (row) => row.role === "user" && String(row.content ?? "").includes(prompt),
+  );
+  if (
+    userRows.length !== 1 ||
+    userRows[0].systemPrompt == null ||
+    rows.some((row) => row.role === "assistant")
+  ) {
+    throw new Error(`${label} did not persist only the stopped Agent request`);
+  }
+}
+
+function agentAuthorityLeaks(rows, prompt, outputMarker) {
   return rows.filter(
     (row) =>
       String(row.content ?? "").includes(prompt) ||
-      String(row.content ?? "").includes(AGENT_AUTHORITY_OUTPUT) ||
+      String(row.content ?? "").includes(outputMarker) ||
       String(row.systemPrompt ?? "").includes(prompt),
   );
 }
@@ -1035,6 +1166,88 @@ async function prepareCodexContextEntry(harness) {
   }
 }
 
+async function prepareCodexChatStreamEntries(harness, journeyId) {
+  const prepared = await harness.launch(`${journeyId}/prepare`);
+  try {
+    const project = await currentProjectRow(harness, prepared.page);
+    const projectId = String(project.id);
+    const characterType = await queryRows(
+      harness,
+      prepared.page,
+      `SELECT id FROM codex_types
+       WHERE project_id = ? AND slug = 'character' LIMIT 1`,
+      [projectId],
+    );
+    if (characterType.length !== 1) {
+      throw new Error(
+        `project '${projectId}' is missing its canonical character type`,
+      );
+    }
+
+    const suffix = Date.now();
+    const entries = [
+      {
+        id: `product-codex-chat-switch-${suffix}-a`,
+        name: `Journey Codex A ${suffix}`,
+        type: "character",
+        marker: CODEX_CHAT_SWITCH_A_MARKER,
+      },
+      {
+        id: `product-codex-chat-switch-${suffix}-b`,
+        name: `Journey Codex B ${suffix}`,
+        type: "character",
+        marker: CODEX_CHAT_SWITCH_B_MARKER,
+      },
+    ];
+    for (const entry of entries) {
+      await harness.invokeOk(prepared.page, "codex_create", {
+        payload: {
+          requestId: `product-codex-create-${entry.id}`,
+          eventUid: `product-codex-create-event:${entry.id}`,
+          origin: "human",
+          authorityRoute: "human-direct",
+          caller: "manual-wrapper",
+          controls: [
+            "runtime-policy",
+            "actor-context",
+            "typed-writer",
+            "occ",
+            "change-event",
+            "change-feed",
+          ],
+          provenance: null,
+          writesAuthorityProtectedField: false,
+          originalTransactionId: null,
+          undoJournalId: null,
+          entryId: entry.id,
+          projectId,
+          sessionId: "electron-product-journey",
+          surface: "chat-stream-codex-switch-fixture",
+          typeSlug: "character",
+          name: entry.name,
+          summary: entry.marker,
+          content: sceneDocument(entry.marker),
+          aliases: null,
+          excludedAliases: null,
+          readings: null,
+          tagsCache: null,
+          parentId: null,
+          contextMode: "suppress",
+          childrenBudget: null,
+          sourceChatMessageId: null,
+          model: null,
+          chatMessageId: null,
+          traceId: null,
+          authorshipSpans: [],
+        },
+      });
+    }
+    return { projectId, entries };
+  } finally {
+    await harness.close(prepared.app, prepared.page, `${journeyId}/prepare`);
+  }
+}
+
 async function sendChatPrompt(page, prompt) {
   const input = page
     .getByTestId("chat-input")
@@ -1117,21 +1330,19 @@ async function findSceneWithText(harness, page, text) {
   );
 }
 
-async function createSceneThroughUi(harness, page) {
+export async function createSceneThroughUi(harness, page) {
   const header = scenesPanelHeader(page);
   await header.waitFor({ state: "visible", timeout: 60_000 });
-  const before = await harness.invokeOk(page, "db_execute", {
-    sql: "SELECT id FROM tree_nodes WHERE node_type = 'scene'",
-    params: [],
-    method: "all",
-  });
-  const existingSceneIds = new Set(
-    (before?.rows ?? []).map((row) => String(row.id)),
+  const existingSceneIds = await treeNodeIds(harness, page, "scene");
+  const findCreatedScenes = createdNodeFinder(
+    harness,
+    page,
+    "scene",
+    existingSceneIds,
   );
-  await header.locator(`button[title="${CREATE_BUTTON_TITLE}"]`).click();
-  await page
-    .getByRole("menuitem", { name: NEW_SCENE_MENU_ITEM, exact: true })
-    .click();
+  await clickCreateMenuItem(header, page, NEW_SCENE_MENU_ITEM, {
+    findCreatedNodes: findCreatedScenes,
+  });
 
   const renameInput = page.locator(
     '[data-droptarget-id="scenes-panel"] input:focus',
@@ -1145,7 +1356,7 @@ async function createSceneThroughUi(harness, page) {
     await page.keyboard.press("Enter");
   }
 
-  const created = await harness.waitUntil(async () => {
+  const newScenes = await harness.waitUntil(async () => {
     const result = await harness.invokeOk(page, "db_execute", {
       sql: `SELECT id, project_id AS projectId, title, content
         FROM tree_nodes
@@ -1154,12 +1365,10 @@ async function createSceneThroughUi(harness, page) {
       params: [],
       method: "all",
     });
-    return (
-      (result?.rows ?? []).find(
-        (row) => !existingSceneIds.has(String(row.id)),
-      ) ?? null
-    );
+    const fresh = selectCreatedNodes(result?.rows, existingSceneIds);
+    return fresh.length > 0 ? fresh : null;
   }, "new scene persistence");
+  const created = assertSingleCreatedNode(newScenes, "scene");
   const sceneId = String(created.id);
   const editorSurface = page
     .locator(
@@ -1181,6 +1390,9 @@ async function createSceneThroughUi(harness, page) {
     .locator('.ProseMirror[contenteditable="true"]')
     .first();
   await editor.waitFor({ state: "visible", timeout: 30_000 });
+  // Check again now that the editor has loaded: a duplicate create that had
+  // not landed at the first check has had time to by now.
+  assertSingleCreatedNode(await findCreatedScenes(), "scene");
   return {
     sceneId,
     projectId: String(created.projectId),
@@ -1447,6 +1659,1143 @@ async function runChatAuthorityIsolationJourney(harness) {
   }
 }
 
+// One UI create action adds exactly one tree node. These helpers compare the
+// persisted nodes of one type with the ids captured before the action.
+
+/** Rows whose id is not in `existingIds`, in the order given. */
+export function selectCreatedNodes(rows, existingIds) {
+  return (rows ?? []).filter((row) => !existingIds.has(String(row.id)));
+}
+
+/**
+ * Require that one UI create action added exactly one node. Any other count is
+ * reported with the new ids, so a duplicated create (typically a menu click
+ * that the app handled although Playwright reported it as failed, followed by
+ * a retry) is named at its source instead of surfacing later as an unrelated
+ * symptom such as a stale undo entry.
+ */
+export function assertSingleCreatedNode(created, nodeType) {
+  if (created.length === 1) return created[0];
+  const requirement = `one UI create action must add exactly one ${nodeType} node`;
+  if (created.length === 0) {
+    throw new Error(`${requirement}, but none exists`);
+  }
+  const ids = created.map((row) => String(row.id)).join(", ");
+  throw new Error(
+    `${requirement}, but ${created.length} new ones exist: ${ids} ` +
+      "(the create menu item was probably selected more than once)",
+  );
+}
+
+function treeNodeIdRows(harness, page, nodeType) {
+  return queryRows(
+    harness,
+    page,
+    "SELECT id FROM tree_nodes WHERE node_type = ?",
+    [nodeType],
+  );
+}
+
+async function treeNodeIds(harness, page, nodeType) {
+  const rows = await treeNodeIdRows(harness, page, nodeType);
+  return new Set(rows.map((row) => String(row.id)));
+}
+
+/** Reads the `nodeType` nodes created since `existingIds` was captured. */
+function createdNodeFinder(harness, page, nodeType, existingIds) {
+  return async () =>
+    selectCreatedNodes(
+      await treeNodeIdRows(harness, page, nodeType),
+      existingIds,
+    );
+}
+
+const CREATE_MENU_CLICK_ATTEMPTS = 4;
+const CREATE_MENU_CLICK_TIMEOUT_MS = 5_000;
+// A click that Playwright reports as failed may still have been handled by the
+// app. The node is persisted by a single create call, so it shows up within
+// moments or not at all: wait this long for it before reopening the menu.
+const CREATE_MENU_SETTLE_MS = 1_500;
+const CREATE_MENU_SETTLE_POLL_MS = 250;
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Polls `findCreatedNodes` until it reports a node or `settleMs` has elapsed.
+ * Always asks at least once. Resolves to the nodes found, or null when none
+ * appeared within the bound. An error from `findCreatedNodes` propagates: not
+ * knowing whether the node exists must not turn into a retry.
+ */
+export async function awaitCreatedNodes(
+  findCreatedNodes,
+  {
+    settleMs = CREATE_MENU_SETTLE_MS,
+    pollMs = CREATE_MENU_SETTLE_POLL_MS,
+    sleep = sleepMs,
+    now = Date.now,
+  } = {},
+) {
+  const deadline = now() + settleMs;
+  for (;;) {
+    const created = await findCreatedNodes();
+    if (created.length > 0) return created;
+    const remaining = deadline - now();
+    if (remaining <= 0) return null;
+    await sleep(Math.min(pollMs, remaining));
+  }
+}
+
+// A background reload right after workspace open can re-render the scenes
+// panel and detach the freshly opened create menu; reopen it rather than wait
+// 30 s on a detached item.
+//
+// A click that Playwright reports as failed does not prove the item was not
+// selected: Radix selects a menu item from a click and from a pointerup that it
+// turns into one, so the app can have created the node already, and reopening
+// the menu would then create a second one. `findCreatedNodes` lets the caller
+// say whether its node exists (it resolves to the new nodes, or an empty
+// array). It is consulted for a bounded time before the menu is reopened and
+// before giving up, and nodes found there are this call's result. Resolves to
+// null when the item click itself succeeded.
+export async function clickCreateMenuItem(
+  header,
+  page,
+  name,
+  { findCreatedNodes = null, settle = {} } = {},
+) {
+  for (let attempt = 1; ; attempt += 1) {
+    await header.locator(`button[title="${CREATE_BUTTON_TITLE}"]`).click();
+    let clickError;
+    try {
+      await page
+        .getByRole("menuitem", { name, exact: true })
+        .click({ timeout: CREATE_MENU_CLICK_TIMEOUT_MS });
+      return null;
+    } catch (error) {
+      clickError = error;
+    }
+    const created = findCreatedNodes
+      ? await awaitCreatedNodes(findCreatedNodes, settle)
+      : null;
+    if (created) {
+      const reported = String(clickError?.message ?? clickError).split("\n")[0];
+      log(
+        `Create menu "${name}": click reported as failed on attempt ${attempt} ` +
+          `(${reported}) but the node exists (${created
+            .map((row) => String(row.id))
+            .join(", ")}); not retrying`,
+      );
+      return created;
+    }
+    if (attempt >= CREATE_MENU_CLICK_ATTEMPTS) throw clickError;
+    await page.keyboard.press("Escape");
+  }
+}
+
+export async function createFolderThroughUi(harness, page) {
+  const header = scenesPanelHeader(page);
+  await header.waitFor({ state: "visible", timeout: 60_000 });
+  const existingFolderIds = await treeNodeIds(harness, page, "folder");
+  await clickCreateMenuItem(header, page, NEW_FOLDER_MENU_ITEM, {
+    findCreatedNodes: createdNodeFinder(
+      harness,
+      page,
+      "folder",
+      existingFolderIds,
+    ),
+  });
+
+  const renameInput = page.locator(
+    '[data-droptarget-id="scenes-panel"] input:focus',
+  );
+  if (
+    await renameInput
+      .waitFor({ state: "visible", timeout: 1_000 })
+      .then(() => true)
+      .catch(() => false)
+  ) {
+    await page.keyboard.press("Enter");
+  }
+
+  const newFolders = await harness.waitUntil(async () => {
+    const rows = await queryRows(
+      harness,
+      page,
+      `SELECT id, project_id AS projectId, title
+       FROM tree_nodes
+       WHERE node_type = 'folder'
+       ORDER BY created_at DESC`,
+    );
+    const fresh = selectCreatedNodes(rows, existingFolderIds);
+    return fresh.length > 0 ? fresh : null;
+  }, "new folder persistence");
+  const created = assertSingleCreatedNode(newFolders, "folder");
+  if (!created.projectId) {
+    throw new Error("new folder did not expose its project authority");
+  }
+  return {
+    folderId: String(created.id),
+    projectId: String(created.projectId),
+    title: String(created.title),
+  };
+}
+
+async function selectChatFolder(harness, page, folder) {
+  const picker = page.getByTestId("chat-scope-picker");
+  await picker.click();
+  const pickerLabel = await picker.getAttribute("aria-label");
+  if (!pickerLabel)
+    throw new Error("chat scope picker has no accessible label");
+  await page
+    .getByRole("tablist", { name: pickerLabel })
+    .locator("xpath=..")
+    .getByRole("button", { name: folder.title, exact: true })
+    .click();
+  await harness.waitUntil(async () => {
+    const label = await picker.textContent();
+    return (
+      (await picker.getAttribute("data-chat-scope")) === "folder" &&
+      String(label ?? "").includes(folder.title)
+    );
+  }, `chat folder scope ${folder.title}`);
+}
+
+async function setSnippetPanelOpen(harness, page, open) {
+  const toggle = page.getByTestId("panel-toggle-root").getByRole("button");
+  await toggle.click();
+  const item = page.getByTestId("panel-toggle-item-snippets");
+  const isOpen = (await item.getAttribute("aria-pressed")) === "true";
+  if (isOpen !== open) {
+    await item.focus();
+    await page.keyboard.press("Space");
+  }
+  await toggle.click();
+  await harness.waitUntil(
+    async () => {
+      const visible = await page
+        .getByTestId("snippet-panel")
+        .isVisible()
+        .catch(() => false);
+      return visible === open;
+    },
+    `Snippet panel ${open ? "opened" : "closed"}`,
+  );
+}
+
+async function createSnippetThroughUi(harness, page, title) {
+  const project = await currentProjectRow(harness, page);
+  const existing = new Set(
+    (
+      await queryRows(
+        harness,
+        page,
+        "SELECT id FROM snippets WHERE project_id = ?",
+        [project.id],
+      )
+    ).map((row) => String(row.id)),
+  );
+  await setSnippetPanelOpen(harness, page, true);
+  await page.getByTestId("snippet-new-button").click();
+  const snippet = await harness.waitUntil(async () => {
+    const rows = await queryRows(
+      harness,
+      page,
+      `SELECT id, project_id AS projectId, title
+       FROM snippets WHERE project_id = ? ORDER BY created_at DESC`,
+      [project.id],
+    );
+    return rows.find((row) => !existing.has(String(row.id))) ?? null;
+  }, "new Snippet persistence");
+  await page.getByTestId("snippet-detail-title").fill(title);
+  await harness.waitUntil(async () => {
+    const rows = await queryRows(
+      harness,
+      page,
+      "SELECT title FROM snippets WHERE id = ? AND project_id = ?",
+      [snippet.id, project.id],
+    );
+    return rows[0]?.title === title;
+  }, `Snippet title ${title}`);
+  await setSnippetPanelOpen(harness, page, false);
+  return {
+    snippetId: String(snippet.id),
+    projectId: String(snippet.projectId),
+    title,
+  };
+}
+
+async function selectChatCodex(harness, page, entry) {
+  const picker = page.getByTestId("chat-scope-picker");
+  await picker.click();
+  const pickerLabel = await picker.getAttribute("aria-label");
+  if (!pickerLabel)
+    throw new Error("chat scope picker has no accessible label");
+  const codexTab = page
+    .getByRole("tablist", { name: pickerLabel })
+    .getByRole("tab")
+    .nth(1);
+  if ((await codexTab.getAttribute("aria-selected")) !== "true") {
+    await codexTab.focus();
+    await codexTab.press("Enter");
+  }
+  const pickerContent = page
+    .getByRole("tablist", { name: pickerLabel })
+    .locator("xpath=..");
+  await pickerContent
+    .getByRole("button", {
+      name: `${entry.name} ${entry.type}`,
+      exact: true,
+    })
+    .click();
+  await harness.waitUntil(async () => {
+    const label = await picker.textContent();
+    return (
+      (await picker.getAttribute("data-chat-scope")) === "codex" &&
+      String(label ?? "").includes(entry.name)
+    );
+  }, `chat Codex scope ${entry.name}`);
+}
+
+async function selectChatSnippet(harness, page, snippet) {
+  const picker = page.getByTestId("chat-scope-picker");
+  await picker.click();
+  const pickerLabel = await picker.getAttribute("aria-label");
+  if (!pickerLabel)
+    throw new Error("chat scope picker has no accessible label");
+  const tabs = page
+    .getByRole("tablist", { name: pickerLabel })
+    .getByRole("tab");
+  const snippetTab = tabs.nth(2);
+  if ((await snippetTab.getAttribute("aria-selected")) !== "true") {
+    await snippetTab.focus();
+    await snippetTab.press("Enter");
+  }
+  const snippetOption = page.getByRole("button", {
+    name: snippet.title,
+    exact: true,
+  });
+  await snippetOption.focus();
+  await snippetOption.press("Enter");
+  await harness.waitUntil(async () => {
+    const label = await picker.textContent();
+    return (
+      (await picker.getAttribute("data-chat-scope")) === "snippet" &&
+      String(label ?? "").includes(snippet.title)
+    );
+  }, `chat Snippet scope ${snippet.title}`);
+}
+
+async function runFolderStreamSwitchJourney(harness, laneContext) {
+  const workspace = harness.workspacePath("chat-stream-folder-switch");
+  await configureWorkspace(harness, workspace, { deterministicAi: true });
+
+  const chat = await harness.launch("chat-stream-folder-switch");
+  try {
+    const project = await currentProjectRow(harness, chat.page);
+    const folderA = await createFolderThroughUi(harness, chat.page);
+    const folderB = await createFolderThroughUi(harness, chat.page);
+    if (
+      folderA.folderId === folderB.folderId ||
+      folderA.projectId !== String(project.id) ||
+      folderB.projectId !== String(project.id)
+    ) {
+      throw new Error(
+        "folder chat journey did not create distinct same-project folders",
+      );
+    }
+    await selectChatFolder(harness, chat.page, folderA);
+    await sendChatPrompt(chat.page, FOLDER_CHAT_SWITCH_PROMPT);
+    await chat.page
+      .getByText(CHAT_AUTHORITY_EARLY, { exact: false })
+      .last()
+      .waitFor({ state: "visible", timeout: 30_000 });
+
+    const preparedAudit = await harness.waitUntil(async () => {
+      const rows = await queryRows(
+        harness,
+        chat.page,
+        `SELECT execution_id AS executionId, payload
+         FROM ai_audit_events
+         WHERE project_id = ? AND path_id = 'chat_stream_non_agent'
+           AND event_type = 'request.prepared'
+         ORDER BY sequence DESC LIMIT 1`,
+        [project.id],
+      );
+      return String(rows[0]?.payload ?? "").includes(FOLDER_CHAT_SWITCH_PROMPT)
+        ? rows[0]
+        : null;
+    }, "folder A chat request prepared");
+    await harness.waitUntil(
+      async () =>
+        (
+          await queryRows(
+            harness,
+            chat.page,
+            `SELECT sequence
+             FROM ai_audit_events
+             WHERE project_id = ? AND path_id = 'chat_stream_non_agent'
+               AND execution_id = ? AND event_type = 'request.dispatched'`,
+            [project.id, preparedAudit.executionId],
+          )
+        ).length === 1,
+      "folder A chat request dispatched",
+    );
+    const completionBeforeSwitch = await queryRows(
+      harness,
+      chat.page,
+      `SELECT sequence
+       FROM ai_audit_events
+       WHERE project_id = ? AND path_id = 'chat_stream_non_agent'
+         AND execution_id = ? AND event_type = 'response.completed'`,
+      [project.id, preparedAudit.executionId],
+    );
+    if (completionBeforeSwitch.length !== 0) {
+      throw new Error("folder A chat stream completed before switching to B");
+    }
+    harness.recordTimeline("folder-chat-stream-started", {
+      workspace,
+      projectId: project.id,
+      folderAId: folderA.folderId,
+      folderBId: folderB.folderId,
+      executionId: preparedAudit.executionId,
+      pathId: "chat_stream_non_agent",
+      earlyChunkVisible: true,
+      responseStillPending: true,
+    });
+
+    await selectChatFolder(harness, chat.page, folderB);
+    const staleUiBeforeCompletion =
+      (await chat.page
+        .getByText(FOLDER_CHAT_SWITCH_PROMPT, { exact: false })
+        .count()) > 0 ||
+      (await chat.page
+        .getByText(CHAT_AUTHORITY_EARLY, { exact: false })
+        .count()) > 0;
+    const completionAfterSwitch = await queryRows(
+      harness,
+      chat.page,
+      `SELECT sequence
+       FROM ai_audit_events
+       WHERE project_id = ? AND path_id = 'chat_stream_non_agent'
+         AND execution_id = ? AND event_type = 'response.completed'`,
+      [project.id, preparedAudit.executionId],
+    );
+    if (staleUiBeforeCompletion || completionAfterSwitch.length !== 0) {
+      throw new Error(
+        "folder B did not become an isolated visible scope while folder A was pending",
+      );
+    }
+    harness.recordTimeline("folder-chat-scope-switched", {
+      workspace,
+      projectId: project.id,
+      fromFolderId: folderA.folderId,
+      toFolderId: folderB.folderId,
+      responseStillPending: true,
+      oldContentVisibleInNewScope: false,
+    });
+
+    const auditEvents = await harness.waitUntil(async () => {
+      const rows = await queryRows(
+        harness,
+        chat.page,
+        `SELECT sequence, event_type AS eventType, payload
+         FROM ai_audit_events
+         WHERE project_id = ? AND path_id = 'chat_stream_non_agent'
+           AND execution_id = ?
+         ORDER BY sequence`,
+        [project.id, preparedAudit.executionId],
+      );
+      return rows.some((event) => event.eventType === "response.completed")
+        ? rows
+        : null;
+    }, "folder A correlated chat terminal audit");
+    const authorityRows = await harness.waitUntil(async () => {
+      const rows = await listChatAuthorityRows(harness, chat.page, project.id);
+      try {
+        assertCompletedChatAuthority(
+          rows.filter((row) => row.nodeId === folderA.folderId),
+          { prompt: FOLDER_CHAT_SWITCH_PROMPT, label: "folder A chat" },
+        );
+        return rows;
+      } catch {
+        return null;
+      }
+    }, "folder A transcript and prompt snapshot persistence");
+
+    const preparedEvent = auditEvents.find(
+      (event) => event.eventType === "request.prepared",
+    );
+    const dispatchedEvent = auditEvents.find(
+      (event) => event.eventType === "request.dispatched",
+    );
+    const completedEvents = auditEvents.filter(
+      (event) => event.eventType === "response.completed",
+    );
+    if (
+      !preparedEvent ||
+      !dispatchedEvent ||
+      completedEvents.length !== 1 ||
+      !(preparedEvent.sequence < dispatchedEvent.sequence) ||
+      !(dispatchedEvent.sequence < completedEvents[0].sequence) ||
+      !String(completedEvents[0].payload ?? "").includes(
+        CHAT_AUTHORITY_EARLY,
+      ) ||
+      !String(completedEvents[0].payload ?? "").includes(CHAT_AUTHORITY_LATE)
+    ) {
+      throw new Error("folder A terminal audit is incomplete or uncorrelated");
+    }
+
+    const folderARows = authorityRows.filter(
+      (row) => row.nodeId === folderA.folderId,
+    );
+    const userRows = folderARows.filter(
+      (row) =>
+        row.role === "user" &&
+        String(row.content ?? "").includes(FOLDER_CHAT_SWITCH_PROMPT),
+    );
+    const assistantRows = folderARows.filter(
+      (row) =>
+        row.role === "assistant" &&
+        String(row.content ?? "").includes(CHAT_AUTHORITY_EARLY) &&
+        String(row.content ?? "").includes(CHAT_AUTHORITY_LATE),
+    );
+    const ownerSessionIds = new Set(
+      [...userRows, ...assistantRows].map((row) => String(row.sessionId)),
+    );
+    const folderBLeaks = chatAuthorityLeaks(
+      authorityRows.filter((row) => row.nodeId === folderB.folderId),
+      FOLDER_CHAT_SWITCH_PROMPT,
+    );
+    if (
+      userRows.length !== 1 ||
+      assistantRows.length !== 1 ||
+      ownerSessionIds.size !== 1 ||
+      folderBLeaks.length > 0
+    ) {
+      throw new Error(
+        "folder A transcript ownership or folder B database isolation failed",
+      );
+    }
+
+    await chat.page
+      .getByTestId("chat-send")
+      .waitFor({ state: "visible", timeout: 30_000 });
+    const picker = chat.page.getByTestId("chat-scope-picker");
+    if (
+      (await picker.getAttribute("data-chat-scope")) !== "folder" ||
+      !String(await picker.textContent()).includes(folderB.title) ||
+      (await chat.page
+        .getByText(FOLDER_CHAT_SWITCH_PROMPT, { exact: false })
+        .count()) > 0 ||
+      (await chat.page
+        .getByText(CHAT_AUTHORITY_EARLY, { exact: false })
+        .count()) > 0 ||
+      (await chat.page
+        .getByText(CHAT_AUTHORITY_LATE, { exact: false })
+        .count()) > 0
+    ) {
+      throw new Error(
+        "folder B UI contains folder A chat content after completion",
+      );
+    }
+
+    await selectChatFolder(harness, chat.page, folderA);
+    await harness.waitUntil(
+      async () =>
+        (await chat.page
+          .getByText(FOLDER_CHAT_SWITCH_PROMPT, { exact: false })
+          .count()) > 0 &&
+        (await chat.page
+          .getByText(CHAT_AUTHORITY_EARLY, { exact: false })
+          .count()) > 0 &&
+        (await chat.page
+          .getByText(CHAT_AUTHORITY_LATE, { exact: false })
+          .count()) > 0,
+      "folder A persisted transcript restored on return",
+    );
+    harness.recordTimeline("folder-chat-stream-completed", {
+      workspace,
+      projectId: project.id,
+      folderAId: folderA.folderId,
+      folderBId: folderB.folderId,
+      sessionId: [...ownerSessionIds][0],
+      executionId: preparedAudit.executionId,
+      terminalRecordsOwnedByFolderA: true,
+      folderBDatabaseLeak: false,
+      folderBUiLeak: false,
+      folderARestoredOnReturn: true,
+    });
+    log(
+      "Folder chat switch: pending stream terminal records stayed in folder A with no folder B transcript/UI leak",
+    );
+  } finally {
+    await harness.close(chat.app, chat.page, "chat-stream-folder-switch");
+  }
+  const anchorScopeDiagnostics = await runIsolatedChatStreamAnchorScopeJourney(
+    harness,
+    "folder",
+    laneContext,
+  );
+  return { anchorScopeDiagnostics };
+}
+
+async function runSnippetStreamSwitchJourney(harness, laneContext) {
+  const journeyId = "chat-stream-snippet-switch";
+  const workspace = harness.workspacePath(journeyId);
+  await configureWorkspace(harness, workspace, { deterministicAi: true });
+
+  const chat = await harness.launch(journeyId);
+  try {
+    const project = await currentProjectRow(harness, chat.page);
+    const suffix = Date.now();
+    const snippetA = await createSnippetThroughUi(
+      harness,
+      chat.page,
+      `Journey Snippet A ${suffix}`,
+    );
+    const snippetB = await createSnippetThroughUi(
+      harness,
+      chat.page,
+      `Journey Snippet B ${suffix}`,
+    );
+    if (
+      snippetA.snippetId === snippetB.snippetId ||
+      snippetA.projectId !== String(project.id) ||
+      snippetB.projectId !== String(project.id)
+    ) {
+      throw new Error(
+        "snippet chat journey did not create distinct same-project snippets",
+      );
+    }
+    await selectChatSnippet(harness, chat.page, snippetA);
+    await sendChatPrompt(chat.page, SNIPPET_CHAT_SWITCH_PROMPT);
+    await chat.page
+      .getByText(CHAT_AUTHORITY_EARLY, { exact: false })
+      .last()
+      .waitFor({ state: "visible", timeout: 30_000 });
+
+    const preparedAudit = await harness.waitUntil(async () => {
+      const rows = await queryRows(
+        harness,
+        chat.page,
+        `SELECT execution_id AS executionId, payload
+         FROM ai_audit_events
+         WHERE project_id = ? AND path_id = 'chat_stream_non_agent'
+           AND event_type = 'request.prepared'
+         ORDER BY sequence DESC LIMIT 1`,
+        [project.id],
+      );
+      return String(rows[0]?.payload ?? "").includes(SNIPPET_CHAT_SWITCH_PROMPT)
+        ? rows[0]
+        : null;
+    }, "snippet A chat request prepared");
+    await harness.waitUntil(
+      async () =>
+        (
+          await queryRows(
+            harness,
+            chat.page,
+            `SELECT sequence
+             FROM ai_audit_events
+             WHERE project_id = ? AND path_id = 'chat_stream_non_agent'
+               AND execution_id = ? AND event_type = 'request.dispatched'`,
+            [project.id, preparedAudit.executionId],
+          )
+        ).length === 1,
+      "snippet A chat request dispatched",
+    );
+    const completionBeforeSwitch = await queryRows(
+      harness,
+      chat.page,
+      `SELECT sequence
+       FROM ai_audit_events
+       WHERE project_id = ? AND path_id = 'chat_stream_non_agent'
+         AND execution_id = ? AND event_type = 'response.completed'`,
+      [project.id, preparedAudit.executionId],
+    );
+    if (completionBeforeSwitch.length !== 0) {
+      throw new Error("snippet A chat stream completed before switching to B");
+    }
+    harness.recordTimeline("snippet-chat-stream-started", {
+      workspace,
+      projectId: project.id,
+      snippetAId: snippetA.snippetId,
+      snippetBId: snippetB.snippetId,
+      executionId: preparedAudit.executionId,
+      pathId: "chat_stream_non_agent",
+      earlyChunkVisible: true,
+      responseStillPending: true,
+    });
+
+    await selectChatSnippet(harness, chat.page, snippetB);
+    const staleUiBeforeCompletion =
+      (await chat.page
+        .getByText(SNIPPET_CHAT_SWITCH_PROMPT, { exact: false })
+        .count()) > 0 ||
+      (await chat.page
+        .getByText(CHAT_AUTHORITY_EARLY, { exact: false })
+        .count()) > 0;
+    const completionAfterSwitch = await queryRows(
+      harness,
+      chat.page,
+      `SELECT sequence
+       FROM ai_audit_events
+       WHERE project_id = ? AND path_id = 'chat_stream_non_agent'
+         AND execution_id = ? AND event_type = 'response.completed'`,
+      [project.id, preparedAudit.executionId],
+    );
+    if (staleUiBeforeCompletion || completionAfterSwitch.length !== 0) {
+      throw new Error(
+        "snippet B did not become isolated while snippet A was pending",
+      );
+    }
+    harness.recordTimeline("snippet-chat-scope-switched", {
+      workspace,
+      projectId: project.id,
+      fromSnippetId: snippetA.snippetId,
+      toSnippetId: snippetB.snippetId,
+      responseStillPending: true,
+      oldContentVisibleInNewScope: false,
+    });
+
+    const auditEvents = await harness.waitUntil(async () => {
+      const rows = await queryRows(
+        harness,
+        chat.page,
+        `SELECT sequence, event_type AS eventType, payload
+         FROM ai_audit_events
+         WHERE project_id = ? AND path_id = 'chat_stream_non_agent'
+           AND execution_id = ?
+         ORDER BY sequence`,
+        [project.id, preparedAudit.executionId],
+      );
+      return rows.some((event) => event.eventType === "response.completed")
+        ? rows
+        : null;
+    }, "snippet A correlated chat terminal audit");
+    const authorityRows = await harness.waitUntil(async () => {
+      const rows = await listChatAuthorityRows(harness, chat.page, project.id);
+      try {
+        assertCompletedChatAuthority(
+          rows.filter((row) => row.snippetAnchorId === snippetA.snippetId),
+          { prompt: SNIPPET_CHAT_SWITCH_PROMPT, label: "snippet A chat" },
+        );
+        return rows;
+      } catch {
+        return null;
+      }
+    }, "snippet A transcript and prompt snapshot persistence");
+
+    const preparedEvent = auditEvents.find(
+      (event) => event.eventType === "request.prepared",
+    );
+    const dispatchedEvent = auditEvents.find(
+      (event) => event.eventType === "request.dispatched",
+    );
+    const completedEvents = auditEvents.filter(
+      (event) => event.eventType === "response.completed",
+    );
+    if (
+      !preparedEvent ||
+      !dispatchedEvent ||
+      completedEvents.length !== 1 ||
+      !(preparedEvent.sequence < dispatchedEvent.sequence) ||
+      !(dispatchedEvent.sequence < completedEvents[0].sequence) ||
+      !String(completedEvents[0].payload ?? "").includes(
+        CHAT_AUTHORITY_EARLY,
+      ) ||
+      !String(completedEvents[0].payload ?? "").includes(CHAT_AUTHORITY_LATE)
+    ) {
+      throw new Error("snippet A terminal audit is incomplete or uncorrelated");
+    }
+
+    const snippetARows = authorityRows.filter(
+      (row) => row.snippetAnchorId === snippetA.snippetId,
+    );
+    const userRows = snippetARows.filter(
+      (row) =>
+        row.role === "user" &&
+        String(row.content ?? "").includes(SNIPPET_CHAT_SWITCH_PROMPT),
+    );
+    const assistantRows = snippetARows.filter(
+      (row) =>
+        row.role === "assistant" &&
+        String(row.content ?? "").includes(CHAT_AUTHORITY_EARLY) &&
+        String(row.content ?? "").includes(CHAT_AUTHORITY_LATE),
+    );
+    const ownerSessionIds = new Set(
+      [...userRows, ...assistantRows].map((row) => String(row.sessionId)),
+    );
+    const snippetBLeaks = chatAuthorityLeaks(
+      authorityRows.filter((row) => row.snippetAnchorId === snippetB.snippetId),
+      SNIPPET_CHAT_SWITCH_PROMPT,
+    );
+    if (
+      userRows.length !== 1 ||
+      assistantRows.length !== 1 ||
+      ownerSessionIds.size !== 1 ||
+      snippetARows.some((row) => row.nodeId != null) ||
+      snippetBLeaks.length > 0
+    ) {
+      throw new Error(
+        "snippet A transcript ownership or snippet B database isolation failed",
+      );
+    }
+
+    await chat.page
+      .getByTestId("chat-send")
+      .waitFor({ state: "visible", timeout: 30_000 });
+    const picker = chat.page.getByTestId("chat-scope-picker");
+    if (
+      (await picker.getAttribute("data-chat-scope")) !== "snippet" ||
+      !String(await picker.textContent()).includes(snippetB.title) ||
+      (await chat.page
+        .getByText(SNIPPET_CHAT_SWITCH_PROMPT, { exact: false })
+        .count()) > 0 ||
+      (await chat.page
+        .getByText(CHAT_AUTHORITY_EARLY, { exact: false })
+        .count()) > 0 ||
+      (await chat.page
+        .getByText(CHAT_AUTHORITY_LATE, { exact: false })
+        .count()) > 0
+    ) {
+      throw new Error(
+        "snippet B UI contains snippet A chat content after completion",
+      );
+    }
+
+    await selectChatSnippet(harness, chat.page, snippetA);
+    await harness.waitUntil(
+      async () =>
+        (await chat.page
+          .getByText(SNIPPET_CHAT_SWITCH_PROMPT, { exact: false })
+          .count()) > 0 &&
+        (await chat.page
+          .getByText(CHAT_AUTHORITY_EARLY, { exact: false })
+          .count()) > 0 &&
+        (await chat.page
+          .getByText(CHAT_AUTHORITY_LATE, { exact: false })
+          .count()) > 0,
+      "snippet A persisted transcript restored on return",
+    );
+    harness.recordTimeline("snippet-chat-stream-completed", {
+      workspace,
+      projectId: project.id,
+      snippetAId: snippetA.snippetId,
+      snippetBId: snippetB.snippetId,
+      sessionId: [...ownerSessionIds][0],
+      executionId: preparedAudit.executionId,
+      terminalRecordsOwnedBySnippetA: true,
+      snippetBDatabaseLeak: false,
+      snippetBUiLeak: false,
+      snippetARestoredOnReturn: true,
+    });
+    log(
+      "Snippet chat switch: pending stream terminal records stayed in snippet A with no snippet B transcript/UI leak",
+    );
+  } finally {
+    await harness.close(chat.app, chat.page, journeyId);
+  }
+  const anchorScopeDiagnostics = await runIsolatedChatStreamAnchorScopeJourney(
+    harness,
+    "snippet",
+    laneContext,
+  );
+  return { anchorScopeDiagnostics };
+}
+
+// productJourneyAi の gate ファイル名（electron/main/productJourneyAi.ts）と揃える。
+const CODEX_SWITCH_STREAM_GATE_FILE = "release-codex-chat-switch";
+
+async function releaseCodexSwitchStreamGate(harness) {
+  await mkdir(harness.streamGateDir, { recursive: true });
+  await writeFile(
+    path.join(harness.streamGateDir, CODEX_SWITCH_STREAM_GATE_FILE),
+    "release\n",
+  );
+}
+
+async function runCodexStreamSwitchJourney(harness, laneContext) {
+  const journeyId = "chat-stream-codex-switch";
+  const workspace = harness.workspacePath(journeyId);
+  await configureWorkspace(harness, workspace, { deterministicAi: true });
+  const prepared = await prepareCodexChatStreamEntries(harness, journeyId);
+  const chat = await harness.launch(`${journeyId}/write`);
+  try {
+    const project = await currentProjectRow(harness, chat.page);
+    const [codexA, codexB] = prepared.entries;
+    if (
+      String(project.id) !== prepared.projectId ||
+      !codexA ||
+      !codexB ||
+      codexA.id === codexB.id
+    ) {
+      throw new Error("Codex chat journey lost distinct same-project anchors");
+    }
+
+    await selectChatCodex(harness, chat.page, codexA);
+    await sendChatPrompt(chat.page, CODEX_CHAT_SWITCH_PROMPT);
+    await chat.page
+      .getByText(CHAT_AUTHORITY_EARLY, { exact: false })
+      .last()
+      .waitFor({ state: "visible", timeout: 30_000 });
+
+    const preparedAudit = await harness.waitUntil(async () => {
+      const rows = await queryRows(
+        harness,
+        chat.page,
+        `SELECT execution_id AS executionId, payload
+         FROM ai_audit_events
+         WHERE project_id = ? AND path_id = 'chat_stream_non_agent'
+           AND event_type = 'request.prepared'
+         ORDER BY sequence DESC LIMIT 1`,
+        [project.id],
+      );
+      return String(rows[0]?.payload ?? "").includes(CODEX_CHAT_SWITCH_PROMPT)
+        ? rows[0]
+        : null;
+    }, "Codex A chat request prepared");
+    await harness.waitUntil(
+      async () =>
+        (
+          await queryRows(
+            harness,
+            chat.page,
+            `SELECT sequence
+             FROM ai_audit_events
+             WHERE project_id = ? AND path_id = 'chat_stream_non_agent'
+               AND execution_id = ? AND event_type = 'request.dispatched'`,
+            [project.id, preparedAudit.executionId],
+          )
+        ).length === 1,
+      "Codex A chat request dispatched",
+    );
+    const completionBeforeSwitch = await queryRows(
+      harness,
+      chat.page,
+      `SELECT sequence
+       FROM ai_audit_events
+       WHERE project_id = ? AND path_id = 'chat_stream_non_agent'
+         AND execution_id = ? AND event_type = 'response.completed'`,
+      [project.id, preparedAudit.executionId],
+    );
+    if (completionBeforeSwitch.length !== 0) {
+      throw new Error("Codex A chat stream completed before switching to B");
+    }
+    if (
+      !String(preparedAudit.payload).includes(CODEX_CHAT_SWITCH_A_MARKER) ||
+      String(preparedAudit.payload).includes(CODEX_CHAT_SWITCH_B_MARKER)
+    ) {
+      throw new Error(
+        "Codex A audit request did not retain isolated A context",
+      );
+    }
+    harness.recordTimeline("codex-chat-stream-started", {
+      workspace,
+      projectId: project.id,
+      codexAId: codexA.id,
+      codexBId: codexB.id,
+      executionId: preparedAudit.executionId,
+      pathId: "chat_stream_non_agent",
+      earlyChunkVisible: true,
+      responseStillPending: true,
+      promptOwnedByCodexA: true,
+    });
+
+    await selectChatCodex(harness, chat.page, codexB);
+    // A の stream は harness の gate が開くまで完了しない（時間依存にしない）。
+    // 判定は 2 つを別のエラーにして、どちらで落ちたか分かるようにする。
+    const staleUiBeforeCompletion =
+      (await chat.page
+        .getByText(CODEX_CHAT_SWITCH_PROMPT, { exact: false })
+        .count()) > 0 ||
+      (await chat.page
+        .getByText(CHAT_AUTHORITY_EARLY, { exact: false })
+        .count()) > 0;
+    if (staleUiBeforeCompletion) {
+      throw new Error(
+        "Codex B UI showed Codex A prompt or early chunk while Codex A was pending",
+      );
+    }
+    const completionAfterSwitch = await queryRows(
+      harness,
+      chat.page,
+      `SELECT sequence
+       FROM ai_audit_events
+       WHERE project_id = ? AND path_id = 'chat_stream_non_agent'
+         AND execution_id = ? AND event_type = 'response.completed'`,
+      [project.id, preparedAudit.executionId],
+    );
+    if (completionAfterSwitch.length !== 0) {
+      throw new Error(
+        "Codex A response.completed was already audited before the Codex B switch was confirmed (stream gate not honored)",
+      );
+    }
+    await releaseCodexSwitchStreamGate(harness);
+    harness.recordTimeline("codex-chat-scope-switched", {
+      workspace,
+      projectId: project.id,
+      fromCodexId: codexA.id,
+      toCodexId: codexB.id,
+      responseStillPending: true,
+      oldContentVisibleInNewScope: false,
+    });
+
+    const auditEvents = await harness.waitUntil(async () => {
+      const rows = await queryRows(
+        harness,
+        chat.page,
+        `SELECT sequence, event_type AS eventType, payload
+         FROM ai_audit_events
+         WHERE project_id = ? AND path_id = 'chat_stream_non_agent'
+           AND execution_id = ?
+         ORDER BY sequence`,
+        [project.id, preparedAudit.executionId],
+      );
+      return rows.some((event) => event.eventType === "response.completed")
+        ? rows
+        : null;
+    }, "Codex A correlated chat terminal audit");
+    const authorityRows = await harness.waitUntil(async () => {
+      const rows = await listChatAuthorityRows(harness, chat.page, project.id);
+      try {
+        assertCompletedChatAuthority(
+          rows.filter((row) => row.codexAnchorId === codexA.id),
+          { prompt: CODEX_CHAT_SWITCH_PROMPT, label: "Codex A chat" },
+        );
+        return rows;
+      } catch {
+        return null;
+      }
+    }, "Codex A transcript and prompt snapshot persistence");
+
+    const preparedEvent = auditEvents.find(
+      (event) => event.eventType === "request.prepared",
+    );
+    const dispatchedEvent = auditEvents.find(
+      (event) => event.eventType === "request.dispatched",
+    );
+    const completedEvents = auditEvents.filter(
+      (event) => event.eventType === "response.completed",
+    );
+    if (
+      !preparedEvent ||
+      !dispatchedEvent ||
+      completedEvents.length !== 1 ||
+      !(preparedEvent.sequence < dispatchedEvent.sequence) ||
+      !(dispatchedEvent.sequence < completedEvents[0].sequence) ||
+      !String(completedEvents[0].payload ?? "").includes(
+        CHAT_AUTHORITY_EARLY,
+      ) ||
+      !String(completedEvents[0].payload ?? "").includes(CHAT_AUTHORITY_LATE)
+    ) {
+      throw new Error("Codex A terminal audit is incomplete or uncorrelated");
+    }
+
+    const codexARows = authorityRows.filter(
+      (row) => row.codexAnchorId === codexA.id,
+    );
+    const userRows = codexARows.filter(
+      (row) =>
+        row.role === "user" &&
+        String(row.content ?? "").includes(CODEX_CHAT_SWITCH_PROMPT),
+    );
+    const assistantRows = codexARows.filter(
+      (row) =>
+        row.role === "assistant" &&
+        String(row.content ?? "").includes(CHAT_AUTHORITY_EARLY) &&
+        String(row.content ?? "").includes(CHAT_AUTHORITY_LATE),
+    );
+    const promptRows = userRows.filter((row) => row.systemPrompt != null);
+    const promptSnapshot = String(promptRows[0]?.systemPrompt ?? "");
+    const ownerSessionIds = new Set(
+      [...userRows, ...assistantRows].map((row) => String(row.sessionId)),
+    );
+    const codexBRows = authorityRows.filter(
+      (row) => row.codexAnchorId === codexB.id,
+    );
+    if (
+      userRows.length !== 1 ||
+      assistantRows.length !== 1 ||
+      promptRows.length !== 1 ||
+      !promptSnapshot.includes(CODEX_CHAT_SWITCH_A_MARKER) ||
+      promptSnapshot.includes(CODEX_CHAT_SWITCH_B_MARKER) ||
+      ownerSessionIds.size !== 1 ||
+      codexARows.some(
+        (row) => row.nodeId != null || row.snippetAnchorId != null,
+      ) ||
+      codexBRows.length > 0 ||
+      String(preparedEvent.payload ?? "").includes(CODEX_CHAT_SWITCH_B_MARKER)
+    ) {
+      throw new Error(
+        "Codex A transcript/prompt ownership or Codex B isolation failed",
+      );
+    }
+
+    await chat.page
+      .getByTestId("chat-send")
+      .waitFor({ state: "visible", timeout: 30_000 });
+    const picker = chat.page.getByTestId("chat-scope-picker");
+    if (
+      (await picker.getAttribute("data-chat-scope")) !== "codex" ||
+      !String(await picker.textContent()).includes(codexB.name) ||
+      (await chat.page
+        .getByText(CODEX_CHAT_SWITCH_PROMPT, { exact: false })
+        .count()) > 0 ||
+      (await chat.page
+        .getByText(CHAT_AUTHORITY_EARLY, { exact: false })
+        .count()) > 0 ||
+      (await chat.page
+        .getByText(CHAT_AUTHORITY_LATE, { exact: false })
+        .count()) > 0
+    ) {
+      throw new Error(
+        "Codex B UI contains Codex A chat content after completion",
+      );
+    }
+
+    await selectChatCodex(harness, chat.page, codexA);
+    await harness.waitUntil(
+      async () =>
+        (await chat.page
+          .getByText(CODEX_CHAT_SWITCH_PROMPT, { exact: false })
+          .count()) > 0 &&
+        (await chat.page
+          .getByText(CHAT_AUTHORITY_EARLY, { exact: false })
+          .count()) > 0 &&
+        (await chat.page
+          .getByText(CHAT_AUTHORITY_LATE, { exact: false })
+          .count()) > 0,
+      "Codex A persisted transcript restored on return",
+    );
+    harness.recordTimeline("codex-chat-stream-completed", {
+      workspace,
+      projectId: project.id,
+      codexAId: codexA.id,
+      codexBId: codexB.id,
+      sessionId: [...ownerSessionIds][0],
+      executionId: preparedAudit.executionId,
+      terminalRecordsOwnedByCodexA: true,
+      codexBDatabaseLeak: false,
+      codexBUiLeak: false,
+      codexARestoredOnReturn: true,
+    });
+    log(
+      "Codex chat switch: pending stream records stayed in Codex A with no Codex B transcript/UI leak",
+    );
+  } finally {
+    await harness.close(chat.app, chat.page, `${journeyId}/write`);
+  }
+  const anchorScopeDiagnostics = await runIsolatedChatStreamAnchorScopeJourney(
+    harness,
+    "codex",
+    laneContext,
+  );
+  return { anchorScopeDiagnostics };
+}
+
 async function runChatStreamProjectSwitchJourney(harness) {
   const workspace = harness.workspacePath("chat-stream-project-switch");
   await configureWorkspace(harness, workspace, {
@@ -1478,23 +2827,118 @@ async function runChatStreamProjectSwitchJourney(harness) {
       sceneId: sceneA.sceneId,
       earlyChunkVisible: true,
     });
+    const preparedAudit = await harness.waitUntil(async () => {
+      const rows = await queryRows(
+        harness,
+        chat.page,
+        `SELECT execution_id AS executionId, payload
+         FROM ai_audit_events
+         WHERE project_id = ? AND path_id = 'chat_stream_non_agent'
+           AND event_type = 'request.prepared'
+         ORDER BY sequence DESC LIMIT 1`,
+        [projects.projectA.id],
+      );
+      return String(rows[0]?.payload ?? "").includes(
+        PROJECT_CHAT_AUTHORITY_PROMPT,
+      )
+        ? rows[0]
+        : null;
+    }, "project A chat request prepared");
+    await harness.waitUntil(
+      async () =>
+        (
+          await queryRows(
+            harness,
+            chat.page,
+            `SELECT sequence FROM ai_audit_events
+             WHERE project_id = ? AND path_id = 'chat_stream_non_agent'
+               AND execution_id = ? AND event_type = 'request.dispatched'`,
+            [projects.projectA.id, preparedAudit.executionId],
+          )
+        ).length === 1,
+      "project A chat request dispatched",
+    );
+    await chat.page
+      .getByTestId("chat-send")
+      .waitFor({ state: "detached", timeout: 5_000 });
+    const scope = {
+      kind: "project",
+      from: { workspacePath: workspace, projectId: projects.projectA.id },
+      to: { workspacePath: workspace, projectId: projects.projectB.id },
+    };
+    assertAiTurnPending(
+      await listAiAuditEvents(
+        harness,
+        chat.page,
+        projects.projectA.id,
+        "chat_stream_non_agent",
+        preparedAudit.executionId,
+      ),
+      "project A chat stream",
+    );
 
-    await switchProjectThroughUi(
+    await clickProjectSwitchWhileTurnRuns(chat.page, projects.projectB);
+    await answerChatStopConfirmation(chat.page, false);
+    await assertNoLifecycleTransition(harness, chat.page, scope);
+    const activeProjectAfterCancel = await queryRows(
       harness,
       chat.page,
-      projects.projectB,
-      "project B UI authority after chat drain",
+      "SELECT value FROM app_settings WHERE key = 'workspace.lastActiveProjectId'",
     );
+    if (activeProjectAfterCancel[0]?.value !== projects.projectA.id) {
+      throw new Error(
+        "project authority changed when the chat switch was cancelled",
+      );
+    }
+    await chat.page
+      .getByTestId("chat-send")
+      .waitFor({ state: "detached", timeout: 5_000 });
+    assertAiTurnPending(
+      await listAiAuditEvents(
+        harness,
+        chat.page,
+        projects.projectA.id,
+        "chat_stream_non_agent",
+        preparedAudit.executionId,
+      ),
+      "project A chat stream after switch cancellation",
+    );
+    if (
+      (await chat.page
+        .getByText(CHAT_AUTHORITY_EARLY, { exact: false })
+        .count()) === 0
+    ) {
+      throw new Error(
+        "project A chat response stopped after cancelling the switch",
+      );
+    }
+    harness.recordTimeline("project-chat-switch-cancelled", {
+      executionId: preparedAudit.executionId,
+      fromProjectId: projects.projectA.id,
+      toProjectId: projects.projectB.id,
+      authorityStayedWithOldProject: true,
+      responseContinuedAfterCancel: true,
+    });
+
+    await clickProjectSwitchWhileTurnRuns(chat.page, projects.projectB);
+    await answerChatStopConfirmation(chat.page, true);
+    await harness.waitUntil(async () => {
+      const activeSetting = await queryRows(
+        harness,
+        chat.page,
+        "SELECT value FROM app_settings WHERE key = 'workspace.lastActiveProjectId'",
+      );
+      const triggerText = await chat.page
+        .getByTestId("project-menu-trigger")
+        .textContent();
+      return (
+        activeSetting[0]?.value === projects.projectB.id &&
+        String(triggerText ?? "").includes(projects.projectB.title)
+      );
+    }, "project B UI authority after stopped chat turn");
     await assertLifecycleTransitionOrder(harness, chat.page, {
-      kind: "project",
-      from: {
-        workspacePath: workspace,
-        projectId: projects.projectA.id,
-      },
-      to: {
-        workspacePath: workspace,
-        projectId: projects.projectB.id,
-      },
+      ...scope,
+      chatStoppedBeforeSwitch: true,
       label: "project chat switch",
     });
     await sceneA.editorSurface.waitFor({
@@ -1509,19 +2953,46 @@ async function runChatStreamProjectSwitchJourney(harness) {
         projects.projectA.id,
       );
       try {
-        assertCompletedChatAuthority(rows, {
+        assertStoppedChatAuthority(rows, {
           prompt: PROJECT_CHAT_AUTHORITY_PROMPT,
           label: "project A stream",
+          outputMarker: CHAT_AUTHORITY_EARLY,
+          lateMarker: CHAT_AUTHORITY_LATE,
         });
         return rows;
       } catch {
         return null;
       }
-    }, "project A stream drain before project switch");
+    }, "project A stopped stream persistence");
+    const terminalEvents = await harness.waitUntil(async () => {
+      const events = await listAiAuditEvents(
+        harness,
+        chat.page,
+        projects.projectA.id,
+        "chat_stream_non_agent",
+        preparedAudit.executionId,
+      );
+      return events.some((event) => event.eventType === "execution.cancelled")
+        ? events
+        : null;
+    }, "project A cancelled chat audit");
+    assertAiTurnCancelled(terminalEvents, "project A chat stream");
     const projectBRows = await listChatAuthorityRows(
       harness,
       chat.page,
       projects.projectB.id,
+    );
+    await assertNoAiAuditLeak(
+      harness,
+      chat.page,
+      projects.projectB.id,
+      "chat_stream_non_agent",
+      [
+        PROJECT_CHAT_AUTHORITY_PROMPT,
+        CHAT_AUTHORITY_EARLY,
+        CHAT_AUTHORITY_LATE,
+      ],
+      "project B",
     );
     if (
       chatAuthorityLeaks(projectBRows, PROJECT_CHAT_AUTHORITY_PROMPT).length > 0
@@ -1540,22 +3011,399 @@ async function runChatStreamProjectSwitchJourney(harness) {
           .count()) === 0,
       "project B chat UI isolation",
     );
-    harness.recordTimeline("project-chat-stream-drained", {
+    harness.recordTimeline("project-chat-stream-stopped", {
       workspace,
       workspaceOpenRevision: await workspaceOpenRevision(chat.page),
       fromProjectId: projects.projectA.id,
       toProjectId: projects.projectB.id,
+      executionId: preparedAudit.executionId,
       sessionIds: [
         ...new Set(projectARows.map((row) => String(row.sessionId))),
       ],
-      oldScopeCompleted: true,
+      oldScopeStoppedAndPersisted: true,
       newScopeLeak: false,
     });
     log(
-      "Project chat switch: strict quiescence drained the old stream before authority commit",
+      "Project chat switch: the stopped turn stayed in project A before authority committed to project B",
     );
   } finally {
     await harness.close(chat.app, chat.page, "chat-stream-project-switch");
+  }
+}
+
+async function runAgentStreamProjectSwitchJourney(harness) {
+  const workspace = harness.workspacePath("agent-stream-project-switch");
+  await configureWorkspace(harness, workspace, {
+    deterministicAi: true,
+  });
+  const projects = await prepareSecondProject(harness, {
+    phase: "agent-stream-project-switch",
+    workspace,
+    id: `product-agent-project-b-${Date.now()}`,
+    title: "Product Agent Project B",
+  });
+
+  const chat = await harness.launch("agent-stream-project-switch");
+  try {
+    const sceneA = await createSceneThroughUi(harness, chat.page);
+    if (sceneA.projectId !== projects.projectA.id) {
+      throw new Error("Agent project journey started under the wrong project");
+    }
+    await setProjectChatScope(chat.page);
+    const preparedAudit = await startAgentAuthorityTurn(
+      harness,
+      chat.page,
+      projects.projectA.id,
+      AGENT_PROJECT_SWITCH_PROMPT,
+    );
+    harness.recordTimeline("agent-project-switch-transport-started", {
+      workspace,
+      projectId: projects.projectA.id,
+      executionId: preparedAudit.executionId,
+      pathId: "chat_agent_main",
+      transport: "send_agent_message",
+    });
+    await clickProjectSwitchWhileTurnRuns(chat.page, projects.projectB);
+    await answerChatStopConfirmation(chat.page, false);
+    const scope = {
+      kind: "project",
+      from: { workspacePath: workspace, projectId: projects.projectA.id },
+      to: { workspacePath: workspace, projectId: projects.projectB.id },
+    };
+    await assertNoLifecycleTransition(harness, chat.page, scope);
+    const activeProjectAfterCancel = await queryRows(
+      harness,
+      chat.page,
+      "SELECT value FROM app_settings WHERE key = 'workspace.lastActiveProjectId'",
+    );
+    if (activeProjectAfterCancel[0]?.value !== projects.projectA.id) {
+      throw new Error(
+        "project authority changed when the Agent switch was cancelled",
+      );
+    }
+    await chat.page
+      .getByTestId("chat-send")
+      .waitFor({ state: "detached", timeout: 5_000 });
+    assertAiTurnPending(
+      await listAiAuditEvents(
+        harness,
+        chat.page,
+        projects.projectA.id,
+        "chat_agent_main",
+        preparedAudit.executionId,
+      ),
+      "project A Agent turn after switch cancellation",
+    );
+    harness.recordTimeline("agent-project-switch-cancelled", {
+      executionId: preparedAudit.executionId,
+      fromProjectId: projects.projectA.id,
+      toProjectId: projects.projectB.id,
+      authorityStayedWithOldProject: true,
+      responseContinuedAfterCancel: true,
+    });
+
+    await clickProjectSwitchWhileTurnRuns(chat.page, projects.projectB);
+    await answerChatStopConfirmation(chat.page, true);
+    await harness.waitUntil(async () => {
+      const activeSetting = await queryRows(
+        harness,
+        chat.page,
+        "SELECT value FROM app_settings WHERE key = 'workspace.lastActiveProjectId'",
+      );
+      const triggerText = await chat.page
+        .getByTestId("project-menu-trigger")
+        .textContent();
+      return (
+        activeSetting[0]?.value === projects.projectB.id &&
+        String(triggerText ?? "").includes(projects.projectB.title)
+      );
+    }, "project B UI authority after stopped Agent turn");
+    await sceneA.editorSurface.waitFor({ state: "detached", timeout: 30_000 });
+    await assertLifecycleTransitionOrder(harness, chat.page, {
+      ...scope,
+      label: "Agent project switch",
+    });
+
+    const projectARows = await harness.waitUntil(async () => {
+      const rows = await listChatAuthorityRows(
+        harness,
+        chat.page,
+        projects.projectA.id,
+      );
+      try {
+        assertStoppedAgentAuthority(rows, {
+          prompt: AGENT_PROJECT_SWITCH_PROMPT,
+          label: "project A Agent turn",
+        });
+        return rows;
+      } catch {
+        return null;
+      }
+    }, "project A stopped Agent transcript persistence");
+    const terminalEvents = await harness.waitUntil(async () => {
+      const events = await listAiAuditEvents(
+        harness,
+        chat.page,
+        projects.projectA.id,
+        "chat_agent_main",
+        preparedAudit.executionId,
+      );
+      return events.some((event) => event.eventType === "execution.cancelled")
+        ? events
+        : null;
+    }, "project A cancelled Agent audit");
+    assertAiTurnCancelled(terminalEvents, "project A Agent turn");
+    const projectBRows = await listChatAuthorityRows(
+      harness,
+      chat.page,
+      projects.projectB.id,
+    );
+    if (
+      agentAuthorityLeaks(
+        projectBRows,
+        AGENT_PROJECT_SWITCH_PROMPT,
+        AGENT_PROJECT_SWITCH_OUTPUT,
+      ).length > 0
+    ) {
+      throw new Error(
+        "project B received project A Agent conversation content",
+      );
+    }
+    const projectBAudit = await queryRows(
+      harness,
+      chat.page,
+      `SELECT payload
+       FROM ai_audit_events
+       WHERE project_id = ? AND path_id = 'chat_agent_main'`,
+      [projects.projectB.id],
+    );
+    if (
+      projectBAudit.some((row) => {
+        const payload = String(row.payload ?? "");
+        return (
+          payload.includes(AGENT_PROJECT_SWITCH_PROMPT) ||
+          payload.includes(AGENT_PROJECT_SWITCH_OUTPUT)
+        );
+      })
+    ) {
+      throw new Error("project B received project A Agent audit content");
+    }
+    await harness.waitUntil(
+      async () =>
+        (await chat.page
+          .getByText(AGENT_PROJECT_SWITCH_PROMPT, { exact: false })
+          .count()) === 0 &&
+        (await chat.page
+          .getByText(AGENT_PROJECT_SWITCH_OUTPUT, { exact: false })
+          .count()) === 0,
+      "project B Agent UI isolation",
+    );
+    harness.recordTimeline("agent-project-switch-stopped", {
+      workspace,
+      fromProjectId: projects.projectA.id,
+      toProjectId: projects.projectB.id,
+      executionId: preparedAudit.executionId,
+      oldScopeStoppedAndPersisted: true,
+      stoppedAssistantPersisted: projectARows.some(
+        (row) =>
+          row.role === "assistant" &&
+          JSON.parse(String(row.metadata ?? "{}")).stopped === true,
+      ),
+      newScopeLeak: false,
+    });
+    log(
+      "Agent project switch: the stopped send remained in project A before authority committed to project B",
+    );
+  } finally {
+    await harness.close(chat.app, chat.page, "agent-stream-project-switch");
+  }
+}
+
+async function runAgentStreamWorkspaceSwitchJourney(harness) {
+  const workspaceA = harness.workspacePath("agent-workspace-a");
+  const workspaceB = harness.workspacePath("agent-workspace-b");
+  await configureWorkspace(harness, workspaceA, {
+    deterministicAi: true,
+    additionalWorkspaces: [workspaceB],
+  });
+
+  const chat = await harness.launch("agent-stream-workspace-switch");
+  try {
+    const sceneA = await createSceneThroughUi(harness, chat.page);
+    await setProjectChatScope(chat.page);
+    const preparedAudit = await startAgentAuthorityTurn(
+      harness,
+      chat.page,
+      sceneA.projectId,
+      AGENT_WORKSPACE_SWITCH_PROMPT,
+    );
+
+    const previousRevision = await workspaceOpenRevision(chat.page);
+    harness.recordTimeline("agent-workspace-switch-transport-started", {
+      workspace: workspaceA,
+      workspaceOpenRevision: previousRevision,
+      projectId: sceneA.projectId,
+      executionId: preparedAudit.executionId,
+      pathId: "chat_agent_main",
+      transport: "send_agent_message",
+    });
+    await clickWorkspaceSwitchWhileTurnRuns(chat.page, workspaceB);
+    await answerChatStopConfirmation(chat.page, false);
+    const scope = {
+      kind: "workspace",
+      from: { workspacePath: workspaceA, projectId: sceneA.projectId },
+      to: { workspacePath: workspaceB },
+    };
+    await assertNoLifecycleTransition(harness, chat.page, scope);
+    if ((await workspaceOpenRevision(chat.page)) !== previousRevision) {
+      throw new Error(
+        "workspace authority revision changed when the Agent switch was cancelled",
+      );
+    }
+    const workspaceTriggerText = await chat.page
+      .getByTestId("workspace-menu-trigger")
+      .textContent();
+    if (
+      !String(workspaceTriggerText ?? "").includes(path.basename(workspaceA))
+    ) {
+      throw new Error(
+        "workspace A was no longer the active authority after cancelling the Agent switch",
+      );
+    }
+    await chat.page
+      .getByTestId("chat-send")
+      .waitFor({ state: "detached", timeout: 5_000 });
+    assertAiTurnPending(
+      await listAiAuditEvents(
+        harness,
+        chat.page,
+        sceneA.projectId,
+        "chat_agent_main",
+        preparedAudit.executionId,
+      ),
+      "workspace A Agent turn after switch cancellation",
+    );
+    harness.recordTimeline("agent-workspace-switch-cancelled", {
+      fromWorkspace: workspaceA,
+      toWorkspace: workspaceB,
+      workspaceOpenRevision: previousRevision,
+      authorityStayedWithOldWorkspace: true,
+      responseContinuedAfterCancel: true,
+    });
+
+    await clickWorkspaceSwitchWhileTurnRuns(chat.page, workspaceB);
+    await answerChatStopConfirmation(chat.page, true);
+    await harness.waitUntil(async () => {
+      const triggerText = await chat.page
+        .getByTestId("workspace-menu-trigger")
+        .textContent();
+      return (
+        String(triggerText ?? "").includes(path.basename(workspaceB)) &&
+        (await workspaceOpenRevision(chat.page)) > previousRevision
+      );
+    }, "workspace B UI authority after stopped Agent turn");
+    const committedWorkspaceRevision = await workspaceOpenRevision(chat.page);
+    await assertLifecycleTransitionOrder(harness, chat.page, {
+      ...scope,
+      label: "Agent workspace switch",
+    });
+
+    const projectB = await currentProjectRow(harness, chat.page);
+    const workspaceBRows = await listChatAuthorityRows(
+      harness,
+      chat.page,
+      String(projectB.id),
+    );
+    if (
+      agentAuthorityLeaks(
+        workspaceBRows,
+        AGENT_WORKSPACE_SWITCH_PROMPT,
+        AGENT_WORKSPACE_SWITCH_OUTPUT,
+      ).length > 0
+    ) {
+      throw new Error("workspace B received workspace A Agent conversation");
+    }
+    const workspaceBAudit = await queryRows(
+      harness,
+      chat.page,
+      "SELECT payload FROM ai_audit_events WHERE path_id = 'chat_agent_main'",
+    );
+    if (
+      workspaceBAudit.some((row) => {
+        const payload = String(row.payload ?? "");
+        return (
+          payload.includes(AGENT_WORKSPACE_SWITCH_PROMPT) ||
+          payload.includes(AGENT_WORKSPACE_SWITCH_OUTPUT)
+        );
+      })
+    ) {
+      throw new Error("workspace B received workspace A Agent audit content");
+    }
+    await harness.waitUntil(
+      async () =>
+        (await chat.page
+          .getByText(AGENT_WORKSPACE_SWITCH_PROMPT, { exact: false })
+          .count()) === 0 &&
+        (await chat.page
+          .getByText(AGENT_WORKSPACE_SWITCH_OUTPUT, { exact: false })
+          .count()) === 0,
+      "workspace B Agent UI isolation",
+    );
+
+    await switchWorkspaceThroughUi(
+      harness,
+      chat.page,
+      workspaceA,
+      "workspace A Agent authority after return",
+    );
+    const workspaceARows = await harness.waitUntil(async () => {
+      const rows = await listChatAuthorityRows(
+        harness,
+        chat.page,
+        sceneA.projectId,
+      );
+      try {
+        assertStoppedAgentAuthority(rows, {
+          prompt: AGENT_WORKSPACE_SWITCH_PROMPT,
+          label: "workspace A Agent turn",
+        });
+        return rows;
+      } catch {
+        return null;
+      }
+    }, "workspace A stopped Agent transcript persistence");
+    const terminalEvents = await harness.waitUntil(async () => {
+      const events = await listAiAuditEvents(
+        harness,
+        chat.page,
+        sceneA.projectId,
+        "chat_agent_main",
+        preparedAudit.executionId,
+      );
+      return events.some((event) => event.eventType === "execution.cancelled")
+        ? events
+        : null;
+    }, "workspace A cancelled Agent audit");
+    assertAiTurnCancelled(terminalEvents, "workspace A Agent turn");
+    harness.recordTimeline("agent-workspace-switch-stopped", {
+      from: workspaceA,
+      to: workspaceB,
+      workspaceOpenRevision: committedWorkspaceRevision,
+      projectId: sceneA.projectId,
+      executionId: preparedAudit.executionId,
+      oldScopeStoppedAndPersisted: true,
+      stoppedAssistantPersisted: workspaceARows.some(
+        (row) =>
+          row.role === "assistant" &&
+          JSON.parse(String(row.metadata ?? "{}")).stopped === true,
+      ),
+      newScopeLeak: false,
+    });
+    log(
+      "Agent workspace switch: the stopped send remained in workspace A before authority committed to workspace B",
+    );
+  } finally {
+    await harness.close(chat.app, chat.page, "agent-stream-workspace-switch");
   }
 }
 
@@ -1582,22 +3430,121 @@ async function runChatStreamWorkspaceSwitchJourney(harness) {
       sceneId: sceneA.sceneId,
       earlyChunkVisible: true,
     });
-
-    await switchWorkspaceThroughUi(
-      harness,
-      chat.page,
-      workspaceB,
-      "workspace B UI authority after chat drain",
+    const preparedAudit = await harness.waitUntil(async () => {
+      const rows = await queryRows(
+        harness,
+        chat.page,
+        `SELECT execution_id AS executionId, payload
+         FROM ai_audit_events
+         WHERE project_id = ? AND path_id = 'chat_stream_non_agent'
+           AND event_type = 'request.prepared'
+         ORDER BY sequence DESC LIMIT 1`,
+        [sceneA.projectId],
+      );
+      return String(rows[0]?.payload ?? "").includes(
+        WORKSPACE_CHAT_AUTHORITY_PROMPT,
+      )
+        ? rows[0]
+        : null;
+    }, "workspace A chat request prepared");
+    await harness.waitUntil(
+      async () =>
+        (
+          await queryRows(
+            harness,
+            chat.page,
+            `SELECT sequence FROM ai_audit_events
+             WHERE project_id = ? AND path_id = 'chat_stream_non_agent'
+               AND execution_id = ? AND event_type = 'request.dispatched'`,
+            [sceneA.projectId, preparedAudit.executionId],
+          )
+        ).length === 1,
+      "workspace A chat request dispatched",
     );
-    await assertLifecycleTransitionOrder(harness, chat.page, {
+    await chat.page
+      .getByTestId("chat-send")
+      .waitFor({ state: "detached", timeout: 5_000 });
+    const previousRevision = await workspaceOpenRevision(chat.page);
+    const scope = {
       kind: "workspace",
-      from: {
-        workspacePath: workspaceA,
-        projectId: sceneA.projectId,
-      },
-      to: {
-        workspacePath: workspaceB,
-      },
+      from: { workspacePath: workspaceA, projectId: sceneA.projectId },
+      to: { workspacePath: workspaceB },
+    };
+    assertAiTurnPending(
+      await listAiAuditEvents(
+        harness,
+        chat.page,
+        sceneA.projectId,
+        "chat_stream_non_agent",
+        preparedAudit.executionId,
+      ),
+      "workspace A chat stream",
+    );
+
+    await clickWorkspaceSwitchWhileTurnRuns(chat.page, workspaceB);
+    await answerChatStopConfirmation(chat.page, false);
+    await assertNoLifecycleTransition(harness, chat.page, scope);
+    if ((await workspaceOpenRevision(chat.page)) !== previousRevision) {
+      throw new Error(
+        "workspace authority revision changed when the chat switch was cancelled",
+      );
+    }
+    const workspaceAfterCancel = await chat.page
+      .getByTestId("workspace-menu-trigger")
+      .textContent();
+    if (
+      !String(workspaceAfterCancel ?? "").includes(path.basename(workspaceA))
+    ) {
+      throw new Error(
+        "workspace authority changed when the chat switch was cancelled",
+      );
+    }
+    await chat.page
+      .getByTestId("chat-send")
+      .waitFor({ state: "detached", timeout: 5_000 });
+    assertAiTurnPending(
+      await listAiAuditEvents(
+        harness,
+        chat.page,
+        sceneA.projectId,
+        "chat_stream_non_agent",
+        preparedAudit.executionId,
+      ),
+      "workspace A chat stream after switch cancellation",
+    );
+    if (
+      (await chat.page
+        .getByText(CHAT_AUTHORITY_EARLY, { exact: false })
+        .count()) === 0
+    ) {
+      throw new Error(
+        "workspace A chat response stopped after cancelling the switch",
+      );
+    }
+    harness.recordTimeline("workspace-chat-switch-cancelled", {
+      executionId: preparedAudit.executionId,
+      fromWorkspace: workspaceA,
+      toWorkspace: workspaceB,
+      workspaceOpenRevision: previousRevision,
+      authorityStayedWithOldWorkspace: true,
+      responseContinuedAfterCancel: true,
+    });
+
+    await clickWorkspaceSwitchWhileTurnRuns(chat.page, workspaceB);
+    await answerChatStopConfirmation(chat.page, true);
+    await harness.waitUntil(async () => {
+      const triggerText = await chat.page
+        .getByTestId("workspace-menu-trigger")
+        .textContent();
+      return (
+        String(triggerText ?? "").includes(path.basename(workspaceB)) &&
+        (await workspaceOpenRevision(chat.page)) > previousRevision
+      );
+    }, "workspace B UI authority after stopped chat turn");
+    const committedWorkspaceRevision = await workspaceOpenRevision(chat.page);
+    await assertLifecycleTransitionOrder(harness, chat.page, {
+      ...scope,
+      chatStoppedBeforeSwitch: true,
       label: "workspace chat switch",
     });
     const projectB = await currentProjectRow(harness, chat.page);
@@ -1605,6 +3552,18 @@ async function runChatStreamWorkspaceSwitchJourney(harness) {
       harness,
       chat.page,
       String(projectB.id),
+    );
+    await assertNoAiAuditLeak(
+      harness,
+      chat.page,
+      String(projectB.id),
+      "chat_stream_non_agent",
+      [
+        WORKSPACE_CHAT_AUTHORITY_PROMPT,
+        CHAT_AUTHORITY_EARLY,
+        CHAT_AUTHORITY_LATE,
+      ],
+      "workspace B",
     );
     if (
       chatAuthorityLeaks(workspaceBRows, WORKSPACE_CHAT_AUTHORITY_PROMPT)
@@ -1646,9 +3605,11 @@ async function runChatStreamWorkspaceSwitchJourney(harness) {
         sceneA.projectId,
       );
       try {
-        assertCompletedChatAuthority(rows, {
+        assertStoppedChatAuthority(rows, {
           prompt: WORKSPACE_CHAT_AUTHORITY_PROMPT,
           label: "workspace A stream",
+          outputMarker: CHAT_AUTHORITY_EARLY,
+          lateMarker: CHAT_AUTHORITY_LATE,
         });
         if (
           !rows.some(
@@ -1664,194 +3625,38 @@ async function runChatStreamWorkspaceSwitchJourney(harness) {
       } catch {
         return null;
       }
-    }, "workspace A stream drain before workspace switch");
-    harness.recordTimeline("workspace-chat-stream-drained", {
+    }, "workspace A stopped stream persistence");
+    const terminalEvents = await harness.waitUntil(async () => {
+      const events = await listAiAuditEvents(
+        harness,
+        chat.page,
+        sceneA.projectId,
+        "chat_stream_non_agent",
+        preparedAudit.executionId,
+      );
+      return events.some((event) => event.eventType === "execution.cancelled")
+        ? events
+        : null;
+    }, "workspace A cancelled chat audit");
+    assertAiTurnCancelled(terminalEvents, "workspace A chat stream");
+    harness.recordTimeline("workspace-chat-stream-stopped", {
       from: workspaceA,
       to: workspaceB,
-      workspaceOpenRevision: await workspaceOpenRevision(chat.page),
+      workspaceOpenRevision: committedWorkspaceRevision,
       fromProjectId: sceneA.projectId,
       toProjectId: String(projectB.id),
+      executionId: preparedAudit.executionId,
       sessionIds: [
         ...new Set(workspaceARows.map((row) => String(row.sessionId))),
       ],
-      oldScopeCompleted: true,
+      oldScopeStoppedAndPersisted: true,
       newScopeLeak: false,
     });
     log(
-      "Workspace chat switch: strict quiescence drained the old stream without cross-database leakage",
+      "Workspace chat switch: the stopped turn stayed in workspace A without cross-database leakage",
     );
   } finally {
     await harness.close(chat.app, chat.page, "chat-stream-workspace-switch");
-  }
-}
-
-async function runAgentStreamProjectSwitchJourney(harness) {
-  const workspace = harness.workspacePath("agent-stream-project-switch");
-  await configureWorkspace(harness, workspace, { deterministicAi: true });
-  const projects = await prepareSecondProject(harness, {
-    phase: "agent-stream-project-switch",
-    workspace,
-    id: `product-agent-project-b-${Date.now()}`,
-    title: "Product Agent Project B",
-  });
-  const agent = await harness.launch("agent-stream-project-switch");
-  try {
-    const sceneA = await createSceneThroughUi(harness, agent.page);
-    if (sceneA.projectId !== projects.projectA.id) {
-      throw new Error("Agent project journey started under the wrong project");
-    }
-    await setProjectChatScope(agent.page);
-    await startAgentAuthorityTurn(
-      harness,
-      agent.page,
-      sceneA.projectId,
-      AGENT_PROJECT_AUTHORITY_PROMPT,
-    );
-    harness.recordTimeline("project-agent-request-dispatched", {
-      workspace,
-      projectId: sceneA.projectId,
-      workspaceOpenRevision: await workspaceOpenRevision(agent.page),
-    });
-    await switchProjectThroughUiDuringAgentTurn(
-      harness,
-      agent.page,
-      projects.projectB,
-      "project B UI authority after Agent drain",
-    );
-    await assertLifecycleTransitionOrder(harness, agent.page, {
-      kind: "project",
-      from: { workspacePath: workspace, projectId: projects.projectA.id },
-      to: { workspacePath: workspace, projectId: projects.projectB.id },
-      label: "project Agent switch",
-    });
-    await sceneA.editorSurface.waitFor({ state: "detached", timeout: 30_000 });
-    const rowsA = await harness.waitUntil(async () => {
-      const rows = await listChatAuthorityRows(
-        harness,
-        agent.page,
-        projects.projectA.id,
-      );
-      try {
-        assertCompletedAgentAuthority(rows, {
-          prompt: AGENT_PROJECT_AUTHORITY_PROMPT,
-          label: "project A Agent turn",
-        });
-        return rows;
-      } catch {
-        return null;
-      }
-    }, "project A Agent drain and persistence");
-    const rowsB = await listChatAuthorityRows(
-      harness,
-      agent.page,
-      projects.projectB.id,
-    );
-    if (agentAuthorityLeaks(rowsB, AGENT_PROJECT_AUTHORITY_PROMPT).length) {
-      throw new Error(
-        "project B received project A Agent output or prompt snapshot",
-      );
-    }
-    await harness.waitUntil(
-      async () =>
-        (await agent.page.getByText(AGENT_AUTHORITY_OUTPUT).count()) === 0,
-      "project B Agent UI isolation",
-    );
-    harness.recordTimeline("project-agent-request-drained", {
-      workspace,
-      fromProjectId: projects.projectA.id,
-      toProjectId: projects.projectB.id,
-      sessionIds: [...new Set(rowsA.map((row) => String(row.sessionId)))],
-      oldScopeCompleted: true,
-      newScopeLeak: false,
-    });
-  } finally {
-    await harness.close(agent.app, agent.page, "agent-stream-project-switch");
-  }
-}
-
-async function runAgentStreamWorkspaceSwitchJourney(harness) {
-  const workspaceA = harness.workspacePath("agent-workspace-a");
-  const workspaceB = harness.workspacePath("agent-workspace-b");
-  await configureWorkspace(harness, workspaceA, {
-    deterministicAi: true,
-    additionalWorkspaces: [workspaceB],
-  });
-  const agent = await harness.launch("agent-stream-workspace-switch");
-  try {
-    const sceneA = await createSceneThroughUi(harness, agent.page);
-    await setProjectChatScope(agent.page);
-    await startAgentAuthorityTurn(
-      harness,
-      agent.page,
-      sceneA.projectId,
-      AGENT_WORKSPACE_AUTHORITY_PROMPT,
-    );
-    harness.recordTimeline("workspace-agent-request-dispatched", {
-      workspace: workspaceA,
-      projectId: sceneA.projectId,
-      workspaceOpenRevision: await workspaceOpenRevision(agent.page),
-    });
-    await switchWorkspaceThroughUiDuringAgentTurn(
-      harness,
-      agent.page,
-      workspaceB,
-      "workspace B UI authority after Agent drain",
-    );
-    await assertLifecycleTransitionOrder(harness, agent.page, {
-      kind: "workspace",
-      from: { workspacePath: workspaceA, projectId: sceneA.projectId },
-      to: { workspacePath: workspaceB },
-      label: "workspace Agent switch",
-    });
-    const projectB = await currentProjectRow(harness, agent.page);
-    const rowsB = await listChatAuthorityRows(
-      harness,
-      agent.page,
-      String(projectB.id),
-    );
-    if (agentAuthorityLeaks(rowsB, AGENT_WORKSPACE_AUTHORITY_PROMPT).length) {
-      throw new Error(
-        "workspace B received workspace A Agent output or prompt snapshot",
-      );
-    }
-    await harness.waitUntil(
-      async () =>
-        (await agent.page.getByText(AGENT_AUTHORITY_OUTPUT).count()) === 0,
-      "workspace B Agent UI isolation",
-    );
-    await switchWorkspaceThroughUi(
-      harness,
-      agent.page,
-      workspaceA,
-      "workspace A Agent authority after return",
-    );
-    const rowsA = await harness.waitUntil(async () => {
-      const rows = await listChatAuthorityRows(
-        harness,
-        agent.page,
-        sceneA.projectId,
-      );
-      try {
-        assertCompletedAgentAuthority(rows, {
-          prompt: AGENT_WORKSPACE_AUTHORITY_PROMPT,
-          label: "workspace A Agent turn",
-        });
-        return rows;
-      } catch {
-        return null;
-      }
-    }, "workspace A Agent drain and persistence");
-    harness.recordTimeline("workspace-agent-request-drained", {
-      from: workspaceA,
-      to: workspaceB,
-      fromProjectId: sceneA.projectId,
-      toProjectId: String(projectB.id),
-      sessionIds: [...new Set(rowsA.map((row) => String(row.sessionId)))],
-      oldScopeCompleted: true,
-      newScopeLeak: false,
-    });
-  } finally {
-    await harness.close(agent.app, agent.page, "agent-stream-workspace-switch");
   }
 }
 
@@ -1904,30 +3709,28 @@ async function prepareSnippetScopeAnchor(harness) {
   }
 }
 
-async function createFolderScopeAnchor(harness, page) {
+export async function createFolderScopeAnchor(harness, page) {
   const title = "Product Journey Folder";
-  const existing = new Set(
-    (
-      await queryRows(
-        harness,
-        page,
-        "SELECT id FROM tree_nodes WHERE node_type = 'folder'",
-      )
-    ).map((row) => String(row.id)),
+  const existing = await treeNodeIds(harness, page, "folder");
+  const findCreatedFolders = createdNodeFinder(
+    harness,
+    page,
+    "folder",
+    existing,
   );
-  await scenesPanelHeader(page)
-    .locator(`button[title="${CREATE_BUTTON_TITLE}"]`)
-    .click();
-  await page
-    .getByRole("menuitem", { name: "New folder", exact: true })
-    .evaluate((item) => item.click());
+  await clickCreateMenuItem(
+    scenesPanelHeader(page),
+    page,
+    NEW_FOLDER_MENU_ITEM,
+    { findCreatedNodes: findCreatedFolders },
+  );
   const renameInput = page.locator(
     '[data-droptarget-id="scenes-panel"] input:focus',
   );
   await renameInput.waitFor({ state: "visible", timeout: 5_000 });
   await renameInput.fill(title);
   await renameInput.press("Enter");
-  return harness.waitUntil(async () => {
+  const anchor = await harness.waitUntil(async () => {
     const rows = await queryRows(
       harness,
       page,
@@ -1935,6 +3738,8 @@ async function createFolderScopeAnchor(harness, page) {
     );
     return selectPersistedFolderScopeAnchor(rows, existing, title);
   }, "folder scope anchor persistence");
+  assertSingleCreatedNode(await findCreatedFolders(), "folder");
+  return anchor;
 }
 
 /** Keep the folder picker bound to the renamed row, not its initial title. */
@@ -2090,6 +3895,89 @@ async function runChatStreamAnchorScopeJourney(harness, kind) {
     });
   } finally {
     await harness.close(chat.app, chat.page, phase);
+  }
+}
+
+async function runIsolatedChatStreamAnchorScopeJourney(
+  harness,
+  kind,
+  laneContext,
+) {
+  if (
+    !laneContext?.signal ||
+    typeof laneContext.registerChild !== "function" ||
+    typeof laneContext.registerCleanup !== "function"
+  ) {
+    throw new Error(
+      "isolated anchor-scope journey requires outer lane ownership",
+    );
+  }
+  const name = `chat-stream-${kind}-scope`;
+  const scopeHarness = createProductJourneyHarness({
+    mainCjs: path.join(rootDir, "dist-electron", "main.cjs"),
+    onChildProcess: laneContext.registerChild,
+  });
+  let succeeded = false;
+  const nestedTask = (async () => {
+    try {
+      let operationError = null;
+      let diagnostics;
+      try {
+        await scopeHarness.withLaneWatchdog(
+          async () => {
+            await runChatStreamAnchorScopeJourney(scopeHarness, kind);
+            diagnostics = await scopeHarness.finalizeDiagnostics();
+          },
+          {
+            phase: name,
+            timeoutMs: PRODUCT_JOURNEY_LANE_WATCHDOG_TIMEOUT_MS,
+            signal: laneContext.signal,
+          },
+        );
+      } catch (error) {
+        diagnostics = error?.diagnostics ?? scopeHarness.diagnostics();
+        operationError = error;
+      }
+      harness.recordTimeline("nested-product-journey-diagnostics", {
+        kind,
+        diagnostics,
+        passed: operationError === null,
+      });
+      if (operationError) {
+        const error =
+          operationError instanceof Error
+            ? operationError
+            : new Error(String(operationError), { cause: operationError });
+        error.diagnostics = diagnostics;
+        error.nestedDiagnostics = diagnostics;
+        throw error;
+      }
+      succeeded = true;
+      return diagnostics;
+    } finally {
+      await scopeHarness.dispose({ success: succeeded, name });
+    }
+  })();
+  const unregisterCleanup = laneContext.registerCleanup(({ error }) => {
+    const attachDiagnostics = (diagnostics) => {
+      if (error && typeof error === "object") {
+        error.diagnostics = diagnostics;
+        error.nestedDiagnostics = diagnostics;
+      }
+    };
+    attachDiagnostics(scopeHarness.diagnostics());
+    return nestedTask.catch((nestedError) => {
+      attachDiagnostics(
+        nestedError?.nestedDiagnostics ??
+          nestedError?.diagnostics ??
+          scopeHarness.diagnostics(),
+      );
+    });
+  });
+  try {
+    return await nestedTask;
+  } finally {
+    unregisterCleanup();
   }
 }
 
@@ -2716,6 +4604,18 @@ export const PRODUCT_JOURNEYS = [
     run: runChatAuthorityIsolationJourney,
   },
   {
+    id: "chat-stream-folder-switch",
+    run: runFolderStreamSwitchJourney,
+  },
+  {
+    id: "chat-stream-snippet-switch",
+    run: runSnippetStreamSwitchJourney,
+  },
+  {
+    id: "chat-stream-codex-switch",
+    run: runCodexStreamSwitchJourney,
+  },
+  {
     id: "workspace-switch-authority",
     run: runWorkspaceSwitchAuthorityJourney,
   },
@@ -2732,29 +4632,18 @@ export const PRODUCT_JOURNEYS = [
     run: runChatStreamProjectSwitchJourney,
   },
   {
-    id: "chat-stream-workspace-switch",
-    run: runChatStreamWorkspaceSwitchJourney,
-  },
-  {
     id: "agent-stream-project-switch",
     run: runAgentStreamProjectSwitchJourney,
+  },
+  {
+    id: "chat-stream-workspace-switch",
+    run: runChatStreamWorkspaceSwitchJourney,
   },
   {
     id: "agent-stream-workspace-switch",
     run: runAgentStreamWorkspaceSwitchJourney,
   },
-  {
-    id: "chat-stream-folder-scope",
-    run: (harness) => runChatStreamAnchorScopeJourney(harness, "folder"),
-  },
-  {
-    id: "chat-stream-codex-scope",
-    run: (harness) => runChatStreamAnchorScopeJourney(harness, "codex"),
-  },
-  {
-    id: "chat-stream-snippet-scope",
-    run: (harness) => runChatStreamAnchorScopeJourney(harness, "snippet"),
-  },
+  createMastraAgentTurnJourney({ configureWorkspace }),
   {
     id: "editor-pending-project-switch",
     run: runEditorPendingProjectSwitchJourney,
@@ -2768,7 +4657,16 @@ export const PRODUCT_JOURNEYS = [
     configureWorkspace,
     evidenceDirectory: path.dirname(resolveResultsPath()),
   }),
+  createChronicleEditedApplyJourney({
+    configureWorkspace,
+    evidenceDirectory: path.dirname(resolveResultsPath()),
+  }),
+  createChronicleCurrentSceneJourney({
+    configureWorkspace,
+    evidenceDirectory: path.dirname(resolveResultsPath()),
+  }),
   createCodexEntityRelationReviewJourney({ configureWorkspace }),
+  createNir1SceneScopeProjectionJourney({ configureWorkspace }),
   ...NARRATIVE_MAINTENANCE_PRODUCT_JOURNEYS,
   ...NARRATIVE_C2ZC_PRODUCT_JOURNEYS,
 ];
@@ -3703,10 +5601,12 @@ export async function runProductJourneys({
 
   const factory =
     createHarness ??
-    (() =>
+    (({ probeDbusAtFirstConfigure = false, journeyId = null } = {}) =>
       createProductJourneyHarness({
         mainCjs: path.join(root, "dist-electron", "main.cjs"),
         artifactRoot: environment.GRIMODEX_PRODUCT_JOURNEY_ARTIFACT_DIR ?? null,
+        probeDbusAtFirstConfigure,
+        journeyId,
       }));
   const continueAfterJourneyFailure = selectionName === "c2-zc";
   let firstJourneyFailure = null;
@@ -3720,9 +5620,18 @@ export async function runProductJourneys({
     let harness = null;
     let journeyResultIndex = -1;
     try {
-      harness = factory();
+      harness = factory({
+        probeDbusAtFirstConfigure:
+          index === 0 &&
+          process.platform === "linux" &&
+          environment.GITHUB_ACTIONS === "true",
+        journeyId: journey.id,
+      });
       harness.c2zcRustAcceptanceEvidence = report.c2zcRustAcceptance;
-      const runJourney = () => journey.run(harness);
+      // Preparation is not a case start. Reject qualification failure before
+      // the lane watchdog or original configure/write/restart callback runs.
+      await harness.prepareBeforeCase?.();
+      const runJourney = (laneContext) => journey.run(harness, laneContext);
       const c2zcWatchdogRequired =
         selectionName === "c2-zc" &&
         C2ZC_PRODUCT_JOURNEY_IDS.includes(journey.id);

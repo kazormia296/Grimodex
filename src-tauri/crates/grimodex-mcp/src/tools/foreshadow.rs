@@ -9,6 +9,15 @@ use serde::{Deserialize, Serialize};
 use crate::db;
 use crate::server::{internal_err, GrimodexServer};
 
+const SECRET_ERROR: &str =
+    "secret is no longer supported: foreshadows cannot be hidden from the AI";
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListOpenForeshadowsParams {
+    /// Include settled (payoff-confirmed) foreshadowing items, each marked `settled: true`. Abandoned items are never included. Omitted or false returns unresolved items only.
+    pub include_settled: Option<bool>,
+}
+
 /// Allowed `load_bearing` values, identical to the canonical Tauri command and
 /// `deriveLabel.ts`. An unknown value would silently degrade in the app, so it
 /// is rejected at the MCP boundary. `None` (omitted) is allowed.
@@ -24,9 +33,17 @@ fn validate_load_bearing(value: Option<&str>) -> Result<(), ErrorData> {
     }
 }
 
-pub async fn list_open_foreshadows(server: &GrimodexServer) -> Result<CallToolResult, ErrorData> {
+pub async fn list_open_foreshadows(
+    server: &GrimodexServer,
+    params: ListOpenForeshadowsParams,
+) -> Result<CallToolResult, ErrorData> {
     let conn = server.conn.lock().map_err(internal_err)?;
-    let rows = db::list_open_foreshadows(&conn, &server.project_id()).map_err(internal_err)?;
+    let rows = db::list_open_foreshadows(
+        &conn,
+        &server.project_id(),
+        params.include_settled.unwrap_or(false),
+    )
+    .map_err(internal_err)?;
     let json = serde_json::to_string_pretty(&rows).map_err(internal_err)?;
     Ok(CallToolResult::success(vec![
         rmcp::model::ContentBlock::text(json),
@@ -72,9 +89,10 @@ pub struct CreateForeshadowParams {
     pub notes: Option<String>,
     /// Load-bearing weight: "critical" | "supporting" | "optional" (optional).
     pub load_bearing: Option<String>,
-    /// Whether the item is secret (hidden from the open/unresolved list, like a
-    /// concealed plant). Defaults to true to match the app; pass false to make
-    /// it immediately visible via list_open_foreshadows.
+    /// Retired compatibility input. `true` is rejected; `false` and omission
+    /// create a visible item. This field is not published in the JSON schema.
+    #[serde(default)]
+    #[schemars(skip)]
     pub secret: Option<bool>,
 }
 
@@ -82,7 +100,6 @@ pub struct CreateForeshadowParams {
 struct CreateForeshadowResult {
     id: String,
     version: i64,
-    secret: bool,
     message: String,
 }
 
@@ -90,6 +107,9 @@ pub async fn create_foreshadow(
     server: &GrimodexServer,
     params: CreateForeshadowParams,
 ) -> Result<CallToolResult, ErrorData> {
+    if params.secret == Some(true) {
+        return Err(ErrorData::invalid_params(SECRET_ERROR, None));
+    }
     if server.readonly {
         return Err(ErrorData::invalid_params(
             "Server is running in readonly mode; write tools are disabled",
@@ -123,7 +143,6 @@ pub async fn create_foreshadow(
         .transpose()
         .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
     validate_load_bearing(params.load_bearing.as_deref())?;
-    let secret = params.secret.unwrap_or(true);
 
     // Tracked write: one tx = entity row + undo_journal(surface='mcp') +
     // change_event(domain 'foreshadow'), closing the last untracked AI write.
@@ -145,7 +164,7 @@ pub async fn create_foreshadow(
             intent,
             notes,
             load_bearing: params.load_bearing,
-            secret,
+            secret: false,
         },
         "mcp",
     )
@@ -160,7 +179,6 @@ pub async fn create_foreshadow(
         version: write["version"]
             .as_i64()
             .ok_or_else(|| internal_err("Foreshadow writer returned no version"))?,
-        secret,
         message: format!("Foreshadow '{title}' created with id {id}"),
     };
     let json = serde_json::to_string_pretty(&result).map_err(internal_err)?;
@@ -189,7 +207,11 @@ pub struct UpdateForeshadowParams {
     pub payoff_confirmed: Option<bool>,
     /// Mark the item as abandoned (optional).
     pub abandoned: Option<bool>,
-    /// Toggle the secret flag (optional).
+    /// Retired compatibility input. Any provided boolean (`true` or `false`)
+    /// is rejected; JSON `null` is read as omission. This field is not
+    /// published in the JSON schema.
+    #[serde(default)]
+    #[schemars(skip)]
     pub secret: Option<bool>,
 }
 
@@ -205,6 +227,9 @@ pub async fn update_foreshadow(
     server: &GrimodexServer,
     params: UpdateForeshadowParams,
 ) -> Result<CallToolResult, ErrorData> {
+    if params.secret.is_some() {
+        return Err(ErrorData::invalid_params(SECRET_ERROR, None));
+    }
     if server.readonly {
         return Err(ErrorData::invalid_params(
             "Server is running in readonly mode; write tools are disabled",
@@ -286,7 +311,7 @@ pub async fn update_foreshadow(
             load_bearing: params.load_bearing,
             payoff_confirmed: params.payoff_confirmed,
             abandoned: params.abandoned,
-            secret: params.secret,
+            secret: None,
         },
         request_id,
         "mcp",
@@ -314,6 +339,100 @@ mod tests {
     use crate::server::GrimodexServer;
     use rusqlite::params;
 
+    fn result_json(res: &CallToolResult) -> serde_json::Value {
+        let value = serde_json::to_value(res).unwrap();
+        let text = value["content"][0]["text"].as_str().expect("text content");
+        serde_json::from_str(text).expect("valid JSON payload")
+    }
+
+    #[test]
+    fn list_open_foreshadows_params_schema_publishes_include_settled() {
+        let schema =
+            serde_json::to_value(schemars::schema_for!(ListOpenForeshadowsParams)).unwrap();
+        assert!(schema["properties"]
+            .as_object()
+            .unwrap()
+            .contains_key("include_settled"));
+    }
+
+    #[tokio::test]
+    async fn list_open_foreshadows_accepts_omitted_false_and_true_arguments() {
+        let server = make_writable_server();
+        {
+            let conn = server.conn.lock().unwrap();
+            for (id, title, payoff_confirmed, abandoned) in [
+                ("f-open", "Open", 0, 0),
+                ("f-settled", "Settled", 1, 0),
+                ("f-abandoned", "Abandoned", 0, 1),
+            ] {
+                conn.execute(
+                    "INSERT INTO foreshadows
+                     (id, project_id, title, payoff_confirmed, abandoned, secret, created_at, updated_at)
+                     VALUES (?1, 'p1', ?2, ?3, ?4, 1, 1000, 1000)",
+                    params![id, title, payoff_confirmed, abandoned],
+                )
+                .unwrap();
+            }
+        }
+
+        let omitted: ListOpenForeshadowsParams =
+            serde_json::from_value(serde_json::json!({})).expect("empty arguments are valid");
+        let omitted = list_open_foreshadows(&server, omitted).await.unwrap();
+        let omitted = result_json(&omitted);
+        assert_eq!(omitted.as_array().unwrap().len(), 1);
+        assert_eq!(omitted[0]["id"], "f-open");
+        assert!(omitted[0].get("settled").is_none());
+
+        let unresolved = list_open_foreshadows(
+            &server,
+            ListOpenForeshadowsParams {
+                include_settled: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+        let unresolved = result_json(&unresolved);
+        assert_eq!(unresolved.as_array().unwrap().len(), 1);
+        assert_eq!(unresolved[0]["id"], "f-open");
+
+        let included = list_open_foreshadows(
+            &server,
+            ListOpenForeshadowsParams {
+                include_settled: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        let included = result_json(&included);
+        assert_eq!(included.as_array().unwrap().len(), 2);
+        let settled = included
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "f-settled")
+            .expect("settled row is included");
+        assert_eq!(settled["settled"], true);
+        assert!(!included
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == "f-abandoned"));
+    }
+
+    #[test]
+    fn secret_compatibility_inputs_are_hidden_from_param_schemas() {
+        for schema in [
+            serde_json::to_value(schemars::schema_for!(CreateForeshadowParams)).unwrap(),
+            serde_json::to_value(schemars::schema_for!(UpdateForeshadowParams)).unwrap(),
+        ] {
+            let properties = schema
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+                .expect("parameter schema properties");
+            assert!(!properties.contains_key("secret"));
+        }
+    }
+
     #[test]
     fn validate_load_bearing_accepts_known_and_none() {
         assert!(validate_load_bearing(None).is_ok());
@@ -328,16 +447,17 @@ mod tests {
         assert!(validate_load_bearing(Some("")).is_err());
     }
 
-    /// Writable server over the shared fixture. NULL ai_policy → fail-open
-    /// full toggles (knowledge_write on), licensing feature off in tests.
+    /// Writable server over the shared fixture with an explicit full policy.
     fn make_writable_server() -> GrimodexServer {
         let conn = make_simple_db();
         conn.execute(
-            "INSERT INTO projects (id, title) VALUES ('p1', 'Novel')",
-            [],
+            "INSERT INTO projects (id, title, ai_policy) VALUES ('p1', 'Novel', ?1)",
+            [r#"{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}"#],
         )
         .unwrap();
-        let policy = grimodex_core::policy::load_policy(&conn, "p1").unwrap();
+        let policy = grimodex_core::policy::load_policy(&conn, "p1")
+            .unwrap()
+            .toggles;
         GrimodexServer::new(
             conn,
             "p1".to_string(),
@@ -399,6 +519,10 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM foreshadows", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1);
+        let secret: i64 = conn
+            .query_row("SELECT secret FROM foreshadows", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(secret, 0);
         // Tracked: change_event with the MCP session, journal with surface=mcp.
         let (domain, op_type, session_id): (String, String, String) = conn
             .query_row(
@@ -414,6 +538,57 @@ mod tests {
             .query_row("SELECT surface FROM undo_journal", [], |r| r.get(0))
             .unwrap();
         assert_eq!(surface, "mcp");
+    }
+
+    #[tokio::test]
+    async fn create_foreshadow_defaults_secret_to_false() {
+        let server = make_writable_server();
+        create_foreshadow(
+            &server,
+            CreateForeshadowParams {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                title: "Visible by default".to_string(),
+                intent: None,
+                notes: None,
+                load_bearing: None,
+                secret: None,
+            },
+        )
+        .await
+        .expect("secret-free create succeeds");
+
+        let conn = server.conn.lock().unwrap();
+        let secret: i64 = conn
+            .query_row("SELECT secret FROM foreshadows", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(secret, 0);
+    }
+
+    #[tokio::test]
+    async fn create_foreshadow_rejects_secret_true_without_writes() {
+        let server = make_writable_server();
+        let error = create_foreshadow(
+            &server,
+            CreateForeshadowParams {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                title: "Rejected secret".to_string(),
+                intent: None,
+                notes: None,
+                load_bearing: None,
+                secret: Some(true),
+            },
+        )
+        .await
+        .expect_err("MCP cannot create a secret foreshadow");
+        assert_eq!(error.message, SECRET_ERROR);
+
+        let conn = server.conn.lock().unwrap();
+        for table in ["foreshadows", "change_events", "undo_journal"] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "{table} must not be written");
+        }
     }
 
     #[tokio::test]
@@ -520,5 +695,51 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM change_events", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn update_foreshadow_rejects_secret_only_before_empty_patch_validation() {
+        for secret in [Some(true), Some(false)] {
+            let server = make_writable_server();
+            seed_foreshadow(&server, "f-secret", "Original");
+
+            let error = update_foreshadow(
+                &server,
+                UpdateForeshadowParams {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    id: "f-secret".to_string(),
+                    base_version: 0,
+                    title: None,
+                    intent: None,
+                    notes: None,
+                    load_bearing: None,
+                    payoff_confirmed: None,
+                    abandoned: None,
+                    secret,
+                },
+            )
+            .await
+            .expect_err("MCP cannot update the retired secret field");
+            assert_eq!(error.message, SECRET_ERROR);
+
+            let conn = server.conn.lock().unwrap();
+            let (version, secret): (i64, i64) = conn
+                .query_row(
+                    "SELECT version, secret FROM foreshadows WHERE id = 'f-secret'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(version, 0);
+            assert_eq!(secret, 1);
+            let changes: i64 = conn
+                .query_row("SELECT COUNT(*) FROM change_events", [], |row| row.get(0))
+                .unwrap();
+            let journals: i64 = conn
+                .query_row("SELECT COUNT(*) FROM undo_journal", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(changes, 0);
+            assert_eq!(journals, 0);
+        }
     }
 }

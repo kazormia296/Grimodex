@@ -1,9 +1,15 @@
 # NIR-1 残工程実装計画 — 最終版
 
-更新日：2026-09-22（Asia/Tokyo）
+更新日：2026-10-13
 対象：Grimodex / NIR-1 B-close、C、D2b、P、E
-状態：B-closeの実装・必須focused証跡は完了。C以降、G-01実行可能性検証、残る追加契約と製品公開は未完了。
+状態：B-closeの実装・必須focused証跡は完了。R-hook（#609）、D-final内部候補（#611）、C-query worker（#610）はmasterにある。C-resourceの受入れは [C-query受入れ台帳](nir1-c-query-acceptance-2026-10.md) に記録し、HOLDを解除済み。条件：CR-1（#636）のmergeと最終headのQuick・PR checks・lane 6本のgreen（CR-1 の squash commit：750741183cf4d75ccf18b3904a5751b762284bda）。U7（2026-10-13のユーザー決定）により Full は merge 後の master で走らせる。台帳の未充足はHOLDのまま。C-body以降、G-01実行可能性検証、残る追加契約と製品公開は未完了。
 リポジトリ配置：`docs/plans/nir1-post-b-execution-plan.md`
+
+2026-10-12 post-#629現在地: 残HOLDの状態は [L6〜L9実行計画](nir1-l6-l9-execution-plan.md) の残HOLD表を正本とする。#610でC-queryの別process worker、Native owner、100 ms result leaseがmasterに入ったが、C-resourceの受入れはHOLDで、製品Graph入口は閉じている。2026-09-25/26のoff-master承認とWIPは使わず、契約はK1〜K6として最新master前提で起案し直す。資源契約は防御用の上限へ簡素化する方針で、2026-10-12にK1（`nir1-l6-l9-contract-proposal/6` の `graph-limited-binding` と `nir1-defensive-resource-limits`）で確認された。2 MiB／8 msは前提にしない。残工程のレーン、merge列、委任の範囲と記録は [NIR-1続行計画の作業記録](nir1-continuation-2026-10.md) に従う。本追記は契約の批准や公開許可ではない。
+
+2026-10-13追記（CR-REC）: C-resourceの受入れを [C-query受入れ台帳](nir1-c-query-acceptance-2026-10.md) に記録した。§12のCQ-1〜3と§6.2の資源契約の各条件を、CR-1（#636）の試験とlaneのrunに対応づけ、独立受入れの結果とpracticalの観測値を載せた。対応する証跡が無い条件は未充足として残し、HOLDのままにする。解除した範囲の条件は、CR-1（#636）のmergeと最終headのQuick・PR checks・lane 6本のgreenで、いずれも満たした（CR-1 の squash commit：750741183cf4d75ccf18b3904a5751b762284bda）。U7（2026-10-13のユーザー決定）により Full は merge 後の master で走らせる。台帳の未充足の後続はCR-2。製品Graph入口は閉じたまま（A-1）。本追記は契約の批准や公開許可ではない。
+
+2026-10-04 PR #610 C-query revision: §6.2以下は、aggregate physical-memory proofとNative fixed-area packingを必須条件から削除したユーザー承認済み境界へ同期した。512/513、100,000 VM steps、入力/frame/traversal/checked-arithmetic/concurrency、Gold、認可、100 ms result lease、owner/retirement契約は維持する。単一Revision validation、Packing、whole-project等の別budgetは変更しない。Graphは機能/lifecycle受入れと残るPR gateが終わるまで閉じたままで、この文書更新はPASSや公開許可ではない。
 
 実装開始基点は `origin/master@6217e0155f53c9f8d267ed3c17e3952bc2f8f986`。2026-09-22 B-close追記: #604を親とするstacked実装で、lifecycle SQL上界・WAL/journal/backup/Restore copyを含む総一時logical disk上界、必須lifecycle境界、数値容量契約とN/N+1検証を完了した。19-path / 114-childの測定と、確定値に対する8成功・4安全拒否のrelease childを分けて記録する。数値と適用範囲はユーザーが明示確認した。詳細は [B-close completion evidence](nir1-b-close-completion-2026-09-22.md)。Graph、Packing、AI dispatchは未activateで、NIR-1全体受入れは未完了。ユーザー指定により本候補のFull CI・独立受入れレビューは省略し、mergeは依頼範囲外として行っていない。
 
@@ -30,6 +36,7 @@
 | `nir1-l6-l9-contract-proposal/3` | `scope-storage-authority`、`caller-profile-egress`、`native-generation-receipt`、`history-reauthorization` |
 | `nir1-l6-l9-contract-proposal/4` | `typed-revision-material`：Option B / `nir1.entity-relation@1` |
 | `nir1-l6-l9-contract-proposal/5` | `graph-limited-binding`：三つのresource unit、whole-project lifecycle、測定と受け入れの分離 |
+| `nir1-l6-l9-contract-proposal/6`（2026-10-12確認） | `graph-limited-binding`：proposal/5の資源の値と受入れだけの改訂（Revision 512 records／6,291,456 B、C-queryのper-Revision preflight 2,097,152 B、100 ms result lease、物理メモリの証明の削除）。`nir1-defensive-resource-limits`：残レーンで今後追加する上限に共通の規則 |
 
 既存の確認済み行を再批准し直さない。各提案節のhistorical baselineにある「未承認」を、現在の確認台帳より優先しない。一方、計画への同意を、新規の保存範囲・authority・consumer・送信先・品質閾値・信頼境界の批准へ拡張しない。[S3]
 
@@ -154,18 +161,26 @@ queryごとに完全Graphをscanして完全性を証明しない。既存構造
 
 | 単位 | 契約 |
 |---|---|
-| 単一Revision validation | 現行512 records / 2 MiB。query/build全体の容量と混同しない |
-| seed-local query | read/admission 512、batch 16×32、SQL 100,000 VM steps、1,000 steps刻みの取消・期限確認、2 MiB、Graph 8ms、reader/busy wait 0 |
+| 単一Revision validation | 現行512 records / 6,291,456 B（6 MiB）。query全体のmemory上限とは別のvalidation limit |
+| seed-local query | read/admission 512（513件目はrefuse）、batch 16×32、SQL 100,000 VM steps、1,000 steps刻みの取消・期限確認、既存input/frame/fixed-buffer limitsとchecked arithmetic、aggregate physical-memory capなし、親のadmission→valid Native result lease ≤100 ms、reader/busy wait 0 |
 | 意味上の探索 | 最大2hop、発見Entity 12、適格edge展開144、返却Scene 8 |
 | whole-project build | B-closeで測定・確定する独立資源契約 |
 
-以上は既存固定契約値であり、今回測定した結果ではない。[S3]
+2026-10-12追記（K1）: 上表の値は、`nir1-l6-l9-contract-proposal/6#graph-limited-binding` で確認台帳の形式により確認された。確認済みの固定値（C-queryのper-Revision preflight 2,097,152 Bを含む）、実装上の防御上限、削除した要件の正本は、[L6〜L9実行計画](nir1-l6-l9-execution-plan.md) の「graph-limited-binding (proposal/6 confirmed contract)」節とする。残レーンで今後追加する上限は `nir1-defensive-resource-limits` の規則に従う。C-resourceの受入れのHOLDは、2026-10-13のCR-REC（[C-query受入れ台帳](nir1-c-query-acceptance-2026-10.md)）で解除済みである。条件：CR-1（#636）のmergeと最終headのQuick・PR checks・lane 6本のgreen（CR-1 の squash commit：750741183cf4d75ccf18b3904a5751b762284bda）。U7（2026-10-13のユーザー決定）により Full は merge 後の master で走らせる。台帳の未充足はHOLDのまま残す。
 
-query予算は候補SQL、A2/A3、JSON解析、Evidence解決、path構築、必要なserializationを通じて共有する。helper/Revision/pageごとにリセットしない。不適格行もread/admissionを消費するが、frontier・適格edge展開・順位には寄与しない。非開示edgeを橋にして先の適格Entityへ到達することは禁止する。
+C-queryではparent admission-to-valid-Native-result-leaseの100 msを維持し、旧query-wide 2 MiB / 8 ms条件を適用しない。100 msは結果leaseの期限であり、registration/READY前のstartupやcleanup/retirement待ちを含めない。単一Revision validationは引き続き512 records / 6 MiB、Packingは引き続き2 MiBで、whole-project build等の別budgetも変更しない。C-queryにQ 4,718,592 B + Native 1,572,864 B = 6,291,456 Bのaggregate physical cap/proofはない。過去のこれらの値は旧実装設計の履歴であり、現行の物理上限ではない。[S3]
 
-一度に必要なものだけを読み、巨大行はallocation前に検査する。同一query/snapshot/Scopeの同じRevisionはrequest-localで重複検証を抑えるが、保持メモリも予算へ含める。Revision全体の開示確認が必要な契約を、使うedgeだけの検証に縮めない。
+queryのread/admissionとSQL作業上限は、候補SQL、A2/A3、JSON解析、Evidence解決、path構築、必要なserializationを通じて共有し、helper/Revision/pageごとにリセットしない。不適格行もread/admissionを消費するが、frontier・適格edge展開・順位には寄与しない。非開示edgeを橋にして先の適格Entityへ到達することは禁止する。
 
-専用read-only connectionと既存lifecycle participantを使い、Rawのconnectionを占有/interruptしない。取得待ち、SQL最初のrow以前、Rust/JSON処理、queued workまで取消を伝える。資源超過/取消/競合ではpartial Graphを返さない。Graphの結果期限とcleanup完了時間は別測定とし、期限超過後も実解放までownerを残す。
+一度に必要なものだけを読み、巨大行はallocation前に検査する。同一query/snapshot/Scopeの同じRevisionはrequest-localで重複検証を抑える。既存の個別input/frame/fixed-buffer limits、checked arithmetic、partial refusalは維持するが、総物理memory byte上限は課さない。Revision全体の開示確認が必要な契約を、使うedgeだけの検証に縮めない。
+
+専用read-only connectionと既存lifecycle participantを使い、Rawのconnectionを占有/interruptしない。取得待ち、SQL最初のrow以前、Rust/JSON処理、queued workまで取消を伝える。上限超過/取消/競合ではpartial Graphを返さない。Parentはadmissionから100 ms以内に、完全なsuccessful bound frame、terminal commit、trailing-free clean pipe EOF、current bindingを確認した時点でresult leaseを返す。条件成立後に不要な待ちを足さず、child exit/reader joinはこのlease期限の条件にしない。pre-commit fault/cancel/invalidation/deadline/partial resultはrefuseし、期限後のresultは採用しない。post-commit child nonzeroはretirement anomalyであり、受理済みresultを自動失効させない。
+
+Native launch stagingにもaggregate physical-memory proofや全data/metadataを固定領域へpackする要件はない。現行のrequest/frame buffer・input上限、checked arithmetic、allocation-originに沿ったsafe cleanupは維持し、その個別容量を総物理上界とは説明しない。`OWNER_REQUEST`前はNative ownerがrequest bytesを排他的に保持し、完全なtransfer前にhandoffしない。handoff後はownerがreader領域を上書きせず、reader側の既存frame/commit/EOF/current-binding検証を維持する。lease返却後もchild/pipes/claim/reader/workspace protectionの一意ownerを保持し、再利用はlease release (または未発行) + 実child exit + 必要なEOF + reader join成功の全てを確認してから行う。kill要求、error、lease drop、exitだけでは再利用しない。有限cleanupで証明できなければquarantineしてowner/claim/slot/workspace fenceを保持する。
+
+**Historical diagnostic, not a current proof obligation:** 2026-10-03のtest-only 16-KiB staging/handoff試験は、そのsliceでprefix維持・checked refusal・clear-before-handoff後にframe/commit/EOF/reader-join経路へ移れたことだけを示した。当時のWindows全branchのlogical/physical fitは**UNKNOWN**と記録されたが、今回の承認ではそのfit立証は受入れ条件から削除された。この試験の結果や当時の未知事項は歴史として保持し、解消を要求しない。
+
+**Historical diagnostic, not a current proof obligation:** 2026-10-04の実W1 witnessは`prepare()`のPRECLAIM guardを正確に8,192 Bまで満たした（`tests.rs:717`; guard定義・利用は`c_query_worker.rs:399–435,938`）。guardは後段の`Command` payload lower boundsも含む論理accountingであり、PRECLAIM時点の同時allocation extentではなかった。W1 `LiveBinding`の`Arc<str>` backingは`NativeRegion`外に残る（`workspace_lifecycle.rs:99–112`）。当時static-record/Native physical fitは**UNKNOWN**と記録された。この観測はphysical fitを証明しないが、現在その証明は要求しない。
 
 ### 6.3. SceneとEvidence
 
@@ -179,9 +194,13 @@ Graph→Sceneのjoinには既存の正本上の対応情報、Source token、失
 
 独立したcanonical読取による正解経路と比較する。seed近傍を固定して無関係Revisionを増量し、全件scan/JSON展開へ退行しないことをSQL計画と実測で確認する。
 
-欠落候補、世代不一致、keyset飛ばし、ページ境界の重複、不適格bridge、方向違い、巨大行、上限、取消、失効を試験する。実行時不整合をどの登録/admission境界で検出するかと、列挙アルゴリズムの欠陥を独立比較で防ぐことを区別する。任意の物理DB破損を毎queryで全面検出する保証には広げない。
+欠落候補、世代不一致、keyset飛ばし、ページ境界の重複、不適格bridge、方向違い、巨大行、512/513 records、100,000 VM-step上限、frame/input上限、取消、失効を試験する。実行時不整合をどの登録/admission境界で検出するかと、列挙アルゴリズムの欠陥を独立比較で防ぐことを区別する。任意の物理DB破損を毎queryで全面検出する保証には広げない。
+
+memory/lifetimeの有限な実用確認では、既存の反復testを再利用するか、必要なら同一Native parent processでQ512を30回逐次実行し、各lease releaseと実worker reapを次回の前に確認する。既存maximum-size fixtureも一度実行し、fixture/work scale、環境、parent/workerの観測使用量、reap後resourceを記録する。具体的なowner/result/worker retention、継続的growth、OOM、stalled operationがあれば修正する。固定byte/RSS thresholdやRSS baselineへの完全復帰は要求せず、この有限観測を全入力のmemory upper-boundやleak不存在の証明としない。
 
 製品Graph入口への直接呼び出しは拒否されたままにする。
+
+CQ-1〜3の試験とrunの対応、独立受入れ、practicalの観測値は [C-query受入れ台帳](nir1-c-query-acceptance-2026-10.md) に記録した。
 
 ## 7. C-productとP：Related Scenes統合
 
@@ -201,7 +220,7 @@ R+IRの既存membership、順位、excerpt、Raw anchorを保持する。Graph�
 
 既存24検索case、G-01〜G-08を、共通query/manual seed/contextで R / R+IR / R+IR+Graph 比較する。Graph改善の比較相手はR+IR。seed-onlyは診断専用。macro非回帰、G-01の事前指定改善、Evidence妥当性100%、禁止寄与0を要求し、path Evidence追加とScene検索改善を別計測する。
 
-Pは固定B=54.2ms、D=10.84ms、上限65.04ms、T=2144.7msの既存契約、Gold、model hash、warmup/run数、測定起点を維持する。Graph8msを追加待機予算として足さない。既存standalone性能合格は過去証跡であり、Graph統合後のPASSではない。build/回復測定のどの区間へ固定Tが適用されるかも既存P契約へ対応付け、B容量診断と都合よく混ぜない。[S3]
+Pは固定B=54.2ms、D=10.84ms、上限65.04ms、T=2144.7msの既存契約、Gold、model hash、warmup/run数、測定起点を維持する。Graph queryの親admission→valid Native result lease期限は§6.2の100msで、Pの固定予算とは別契約として扱い、追加待機予算へ足さない。既存standalone性能合格は過去証跡であり、Graph統合後のPASSではない。build/回復測定のどの区間へ固定Tが適用されるかも既存P契約へ対応付け、B容量診断と都合よく混ぜない。[S3]
 
 Graphの常時unavailableで速さと禁止寄与0だけを満たしても合格にしない。品質・可用性・性能を同時に満たすこと。C-productでGraphを公開してもAI送信の停止は維持する。
 
@@ -297,7 +316,7 @@ Source/Decision未変更でもScene/holder/Worldlineの変更で不適格なら�
 
 ### 10.2. 1 turn全体の資源契約
 
-依存node/edge訪問、SQL/read量、参照解決bytes、保持メモリ、wall time、取消/cleanupを一つのturn予算で管理する。候補ごとにリセットしない。同一snapshot/purpose/Scopeの検証結果を共有し、長いchain、共有祖先が多いdiamond/fan-out、欠損、循環を測定する。数値は実測後に固定し、Graphの512/8msを流用しない。
+依存node/edge訪問、SQL/read量、参照解決bytes、保持メモリ、wall time、取消/cleanupを一つのturn予算で管理する。候補ごとにリセットしない。同一snapshot/purpose/Scopeの検証結果を共有し、長いchain、共有祖先が多いdiamond/fan-out、欠損、循環を測定する。数値は実測後に固定し、C-queryの512 read/admission上限や100ms admission-to-lease期限を流用しない。
 
 子の検証完了前に親を適格と確定しない。循環/欠損/未知version/上限到達は検証未完了として扱い、残りを安全と仮定しない。全closure本文を各messageに複製せず、immutable参照をたどる。
 
@@ -346,6 +365,8 @@ loopback recorderで実payload、対象endpoint、送信回数、禁止検出文
 
 競合試験は固定sleep増加ではなく、検証後、dispatch権取得前後、publish、terminal保存等の同期点で再現する。性能は実時間で別測定する。期待値生成に実装と同じ誤りを共有させず、mockのみ/正例のみ/単体のみを製品受け入れにしない。
 
+CQ-1〜3とA-1の試験・runへの対応は [C-query受入れ台帳](nir1-c-query-acceptance-2026-10.md) に記録した。
+
 ## 13. E：統合受け入れと完了判定
 
 Eは未実装をまとめて埋める工程にしない。各レーンの合格を最終候補へ接続し、通常操作から実Electron、IPC、N-API、SQLite、local transport、loopback recorderまでを通す。
@@ -354,7 +375,7 @@ Eは未実装をまとめて埋める工程にしない。各レーンの合格�
 
 取消、保存前後クラッシュ、workspace切替、restore、Graph unavailable、巨大frontier、旧送信route拒否、legacy互換/ID再利用を負例として含める。既存正常な保存・編集・Raw検索・承認・復旧も回帰させない。
 
-NIR-1 Completeは、B容量と必須lifecycle、C品質/性能/Evidence、D1/D2b最終入力/来歴/生成/履歴、全中間公開境界、固定24/G8/P12、必須実journey、独立受け入れ、最終候補Full/verifyが揃った場合だけとする。必須Hold、blocked、未測定、未実装をPASSへ読み替えない。
+NIR-1 Completeは、B容量と必須lifecycle、C品質/性能/Evidence、D1/D2b最終入力/来歴/生成/履歴、全中間公開境界、固定24/G8/P12、必須実journey、独立受け入れ、最終候補Full/verifyが揃った場合だけとする（最終候補のFull/verifyは、最後のPRのmerge後にmasterのheadで走らせるhostedのcanonical Fullの成功で満たす）。必須Hold、blocked、未測定、未実装をPASSへ読み替えない。
 
 意図的に停止した補助AI機能の再有効化は完了条件にしないが、停止の拒否試験は必須。`author-value: not-measured` は技術受け入れと分離し、作者価値を実測したとは主張しない。Windows installerは既存release-only条件であり、Linux Fullから合格を推定しない。[S1][S3]
 
@@ -380,20 +401,18 @@ C系とD2b系の二レーンを基本とする。共有IPC型、Native入口、p
 
 ### 14.3. merge gate
 
-focused境界試験、型/契約/必要なRust・Native・Electron検証、品質台帳とimpact traceを更新してから候補をcommitする。clean candidateでQuick→直後verify、独立受け入れ、merge前Fullをstage 1から→直後verifyを実行する。すべてのPRに既存merge gate Mを適用する。[S3]
+focused境界試験、型/契約/必要なRust・Native・Electron検証、品質台帳とimpact traceを更新してから候補をcommitする。rebase済みのclean candidateでQuick→直後verify、独立受け入れ、同じheadの`ci.yml` checksの成功を経てmergeする。すべてのPRに既存merge gate Mを適用する。canonical Fullは通常のPRのmerge条件ではなく、merge後にmasterのheadで走らせる。release PRとrelease tagだけが、従来どおりFullを要求する。[S3]
+
+2026-10-13更新（U7）: 通常のPRのmerge条件からcanonical Fullを外した（[作業記録](nir1-continuation-2026-10.md)のU7）。2026-10-12同期（#627以降の実態）として、PRと`master`へのpushでは`ci.yml`の通常checksが自動で走るが、canonical Quick／Full receiptの代わりにはしない。Quickはローカルで実行するか、同じ固定値で`profile=quick`をhosted dispatchする。
 
 ```sh
 candidate_base="$(git rev-parse 'origin/master^{commit}')"
 candidate_head="$(git rev-parse 'HEAD^{commit}')"
 pnpm ci:local:quick -- --base "$candidate_base" --head "$candidate_head"
 pnpm ci:local:verify -- quick --base "$candidate_base" --head "$candidate_head"
-
-# merge用の最終候補をfreezeし、base/headを一度解決する
-full_base="$(git rev-parse 'origin/master^{commit}')"
-full_head="$(git rev-parse 'HEAD^{commit}')"
-pnpm ci:local:full -- --base "$full_base" --head "$full_head"
-pnpm ci:local:verify -- full --base "$full_base" --head "$full_head"
 ```
+
+mergeは`gh pr merge --squash --match-head-commit "$candidate_head"`で行い、merge直前のbase一致と`approved_merge_base`は通常のPRに要求しない。merge後のmasterのFull（dispatch、実行中は1本に合流、赤は次のmergeの前に切り分けて修正かrevertを先にmerge）の手順の正本は[GDX-TRACE-001](../../policies/quality/iron-laws.md#GDX-TRACE-001)と`/ship-branch`、NIR-1の全PR共通の条件は [L6〜L9実行計画](nir1-l6-l9-execution-plan.md) の全PR共通 merge gate M。
 
 base/head/tree/clean state/receipt directory、契約ref、評価manifest/model hash、reviewerを境界時点で記録する。各操作で同じSHAを過剰照合しない。候補変更後は旧receiptを流用しない。Full失敗を単体再実行成功でPASSへ変えず、原因を確認し、必要修正後の新候補で再実行する。
 
@@ -414,6 +433,8 @@ CI明示除外やcommit-onlyではその範囲を守り、merge readinessを主�
 B-closeの残測定・数値契約・必須境界の証跡整理は完了した。次の工程はCの候補完全性・Scene接続・G-01成立確認と、Dの来歴保存先・dispatch確定順序の設計である。本B-closeの依頼ではそれらの実装・製品公開を開始しない。
 
 B-closeと該当接続契約の完了後、C-queryとD2b-1を並行実装する。続いてC-productとhistoryを並行させ、Graph由来履歴の実接続まで受け入れた後にD2b-2-dispatchへ合流し、Eで全体完了を判定する。
+
+2026-10-12追記: R-hook（#609）、D-final内部候補（#611）、C-query worker（#610）はmasterに入った。次の着手は [NIR-1続行計画の作業記録](nir1-continuation-2026-10.md) のWave 1（G0、K1、SPIKE、CR-1／CR-REC、CP-0、DT-1〜3、HP-1、DSN、K2〜K6の起案）であり、製品公開はPUB-G／PUB-Lまで行わない。
 
 ## 参照資料
 

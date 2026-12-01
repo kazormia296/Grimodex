@@ -1,3 +1,6 @@
+import { access } from "node:fs/promises";
+import path from "node:path";
+
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import { productJourneyChronicleResponse } from "./productJourneyChronicleAi.js";
 
@@ -9,8 +12,23 @@ export const PRODUCT_JOURNEY_AUTHORING_OUTPUT = "AUTHORING-AI-OUTPUT";
 export const PRODUCT_JOURNEY_CODEX_MARKER = "CODEX-CONTEXT-JOURNEY";
 export const PRODUCT_JOURNEY_AGENT_MARKER = "AGENT-AUTHORITY-JOURNEY";
 export const PRODUCT_JOURNEY_AGENT_OUTPUT = "AGENT-OLD-SCOPE-OUTPUT";
+export const PRODUCT_JOURNEY_AGENT_PROJECT_SWITCH_OUTPUT =
+  "AGENT-PROJECT-SWITCH-OUTPUT";
+export const PRODUCT_JOURNEY_AGENT_WORKSPACE_SWITCH_OUTPUT =
+  "AGENT-WORKSPACE-SWITCH-OUTPUT";
 
 const STREAM_BOUNDARY_DELAY_MS = 4_000;
+
+// 明示の合図まで stream を pending に保つ gate。時間（STREAM_BOUNDARY_DELAY_MS）に
+// 頼ると、遅い runner で journey の確認が終わる前に stream が完了して flake になる。
+// harness が GATE_DIR を渡し、gate 対象の prompt の stream は `<GATE_DIR>/<name>` が
+// 現れるまで待つ。上限を過ぎたら通常の完了へ進み、stream が残り続けない。
+export const PRODUCT_JOURNEY_STREAM_GATE_DIR_ENV =
+  "GRIMODEX_PRODUCT_JOURNEY_STREAM_GATE_DIR";
+export const PRODUCT_JOURNEY_CODEX_SWITCH_GATE = "release-codex-chat-switch";
+export const PRODUCT_JOURNEY_CODEX_SWITCH_PROMPT_PREFIX = "CODEX-CHAT-SWITCH-";
+const STREAM_GATE_POLL_MS = 50;
+const STREAM_GATE_MAX_WAIT_MS = 120_000;
 
 type BackendEventSink = (...args: unknown[]) => unknown;
 
@@ -42,8 +60,53 @@ function streamIdFromArgs(args: unknown): string {
   return request.streamId;
 }
 
+function executionIdFromArgs(args: unknown): string {
+  if (typeof args !== "object" || args === null || Array.isArray(args)) {
+    throw new Error("product journey Agent args must be an object");
+  }
+  const executionId = (args as { auditContext?: { executionId?: unknown } })
+    .auditContext?.executionId;
+  if (
+    typeof executionId !== "string" ||
+    !executionId.trim() ||
+    executionId !== executionId.trim()
+  ) {
+    throw new Error("product journey Agent executionId must be non-empty");
+  }
+  return executionId;
+}
+
+function isLifecycleSwitchPrompt(input: string): boolean {
+  return [
+    "PROJECT-CHAT-AUTHORITY-JOURNEY-",
+    "AGENT-PROJECT-SWITCH-PROMPT",
+    "AGENT-WORKSPACE-SWITCH-PROMPT",
+    "WORKSPACE-CHAT-AUTHORITY-JOURNEY-",
+  ].some((marker) => input.includes(marker));
+}
+
 function wait(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+async function fileExists(file: string): Promise<boolean> {
+  try {
+    await access(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForStreamGate(
+  gateFile: string,
+  isAborted: () => boolean,
+): Promise<void> {
+  const deadline = Date.now() + STREAM_GATE_MAX_WAIT_MS;
+  while (Date.now() < deadline && !isAborted()) {
+    if (await fileExists(gateFile)) return;
+    await wait(STREAM_GATE_POLL_MS);
+  }
 }
 
 function messageText(args: unknown): string {
@@ -91,9 +154,15 @@ export function wrapBackendForProductJourneyAi(
 ): NapiBackendLike | null {
   if (!backend || !enabled) return backend;
 
+  const gateDir = process.env[PRODUCT_JOURNEY_STREAM_GATE_DIR_ENV];
   let eventSink: BackendEventSink | null = null;
   let activeStream: ProductJourneyStream | null = null;
   const pendingAborts = new Set<string>();
+  const activeAgentSends = new Map<
+    string,
+    { abort: () => void; quiesced: Promise<void> }
+  >();
+  const pendingAgentAborts = new Set<string>();
 
   const overrides: Partial<NapiBackendLike> = {
     onEvent(callback) {
@@ -116,23 +185,78 @@ export function wrapBackendForProductJourneyAi(
     },
 
     async sendAgentMessage(args) {
-      const authorityJourney = messageText(args).includes(
-        PRODUCT_JOURNEY_AGENT_MARKER,
-      );
-      if (authorityJourney) await wait(STREAM_BOUNDARY_DELAY_MS);
-      return JSON.stringify({
-        blocks: [
-          {
-            type: "text",
-            content: authorityJourney
-              ? PRODUCT_JOURNEY_AGENT_OUTPUT
-              : "Product Journey",
-          },
-        ],
-        stopReason: "end_turn",
-        inputTokens: 1,
-        outputTokens: 4,
+      const executionId = executionIdFromArgs(args);
+      const input = messageText(args);
+      const authorityJourney = input.includes(PRODUCT_JOURNEY_AGENT_MARKER);
+      const projectSwitch = input.includes("AGENT-PROJECT-SWITCH-PROMPT");
+      const workspaceSwitch = input.includes("AGENT-WORKSPACE-SWITCH-PROMPT");
+      const delayed = authorityJourney || projectSwitch || workspaceSwitch;
+      if (activeAgentSends.has(executionId)) {
+        throw new Error("product journey Agent executionId is already active");
+      }
+      if (pendingAgentAborts.delete(executionId)) {
+        throw new Error("AI_REQUEST_STOPPED_BY_USER");
+      }
+
+      let aborted = false;
+      let rejectAborted = (_error: Error) => {};
+      let resolveQuiesced = () => {};
+      const abortError = new Error("AI_REQUEST_STOPPED_BY_USER");
+      const abortPromise = new Promise<never>((_resolve, reject) => {
+        rejectAborted = reject;
       });
+      // Gated sends observe abort through polling instead of racing this promise.
+      void abortPromise.catch(() => {});
+      const quiesced = new Promise<void>((resolve) => {
+        resolveQuiesced = resolve;
+      });
+      const send = {
+        abort() {
+          if (aborted) return;
+          aborted = true;
+          rejectAborted(abortError);
+        },
+        quiesced,
+      };
+      activeAgentSends.set(executionId, send);
+      try {
+        if (delayed) {
+          const gateFile =
+            gateDir &&
+            path.isAbsolute(gateDir) &&
+            isLifecycleSwitchPrompt(input)
+              ? path.join(gateDir, `release-lifecycle-switch-${executionId}`)
+              : null;
+          if (gateFile) {
+            await waitForStreamGate(gateFile, () => aborted);
+          } else {
+            await Promise.race([wait(STREAM_BOUNDARY_DELAY_MS), abortPromise]);
+          }
+        }
+        if (aborted) throw abortError;
+        return JSON.stringify({
+          blocks: [
+            {
+              type: "text",
+              content: authorityJourney
+                ? PRODUCT_JOURNEY_AGENT_OUTPUT
+                : projectSwitch
+                  ? PRODUCT_JOURNEY_AGENT_PROJECT_SWITCH_OUTPUT
+                  : workspaceSwitch
+                    ? PRODUCT_JOURNEY_AGENT_WORKSPACE_SWITCH_OUTPUT
+                    : "Product Journey Agent",
+            },
+          ],
+          stopReason: "end_turn",
+          inputTokens: 1,
+          outputTokens: authorityJourney ? 4 : 2,
+        });
+      } finally {
+        if (activeAgentSends.get(executionId) === send) {
+          activeAgentSends.delete(executionId);
+        }
+        resolveQuiesced();
+      }
     },
 
     async sendChatMessageStream(args) {
@@ -172,7 +296,27 @@ export function wrapBackendForProductJourneyAi(
           delta: early,
           block_type: "text",
         });
-        await wait(STREAM_BOUNDARY_DELAY_MS);
+        if (
+          gateDir &&
+          path.isAbsolute(gateDir) &&
+          input.includes(PRODUCT_JOURNEY_CODEX_SWITCH_PROMPT_PREFIX)
+        ) {
+          await waitForStreamGate(
+            path.join(gateDir, PRODUCT_JOURNEY_CODEX_SWITCH_GATE),
+            () => stream.aborted,
+          );
+        } else if (
+          gateDir &&
+          path.isAbsolute(gateDir) &&
+          isLifecycleSwitchPrompt(input)
+        ) {
+          await waitForStreamGate(
+            path.join(gateDir, `release-lifecycle-switch-${streamId}`),
+            () => stream.aborted,
+          );
+        } else {
+          await wait(STREAM_BOUNDARY_DELAY_MS);
+        }
 
         // Deliberately publish one already-in-flight chunk after abort. The
         // renderer keeps it in the correlated audit while suppressing UI.
@@ -196,14 +340,27 @@ export function wrapBackendForProductJourneyAi(
     },
 
     async abortChatStream(streamId) {
-      if (activeStream?.streamId === streamId) {
-        activeStream.aborted = true;
-        await activeStream.quiesced;
+      const stream = activeStream?.streamId === streamId ? activeStream : null;
+      const agentSend = activeAgentSends.get(streamId);
+      if (stream || agentSend) {
+        if (stream) stream.aborted = true;
+        agentSend?.abort();
+        await Promise.all(
+          [stream?.quiesced, agentSend?.quiesced].filter(
+            (pending): pending is Promise<void> => pending !== undefined,
+          ),
+        );
         return true;
       }
       pendingAborts.add(streamId);
+      pendingAgentAborts.add(streamId);
       if (pendingAborts.size > 256) {
         pendingAborts.delete(pendingAborts.values().next().value ?? "");
+      }
+      if (pendingAgentAborts.size > 256) {
+        pendingAgentAborts.delete(
+          pendingAgentAborts.values().next().value ?? "",
+        );
       }
       return false;
     },

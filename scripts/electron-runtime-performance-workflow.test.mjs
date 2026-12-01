@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -12,8 +19,34 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import yaml from "js-yaml";
 
 import { closeElectronAppWithDiagnostics } from "../electron/scripts/close-electron-app.mjs";
-import { prepareRuntimePerformanceArtifacts } from "../electron/scripts/performance-benchmark.mjs";
-import { buildRuntimePerformanceAttemptPaths } from "../electron/scripts/runtime-performance-retry.mjs";
+import {
+  buildRuntimePerformanceBuildIdentity,
+  prepareRuntimePerformanceArtifacts,
+} from "../electron/scripts/performance-benchmark.mjs";
+import {
+  buildRunnerDiagnosticInvocation,
+  buildRuntimePerformanceDiagnosticPaths,
+  parseLinuxProcIo,
+  parseLinuxProcStat,
+  runObservedRuntimeCommand,
+  signalOwnedGroup,
+} from "../electron/scripts/runtime-performance-diagnostic.mjs";
+import { RUNTIME_PERFORMANCE_IO_SETTLE_POLICY } from "../electron/scripts/runtime-performance-io-settle.mjs";
+import {
+  TRANSIENT_PERFORMANCE_RETRY_POLICY,
+  buildRuntimePerformanceAttemptPaths,
+} from "../electron/scripts/runtime-performance-retry.mjs";
+import {
+  RUNTIME_OPEN_EVIDENCE_MAX_SPANS,
+  aggregateAppProcessCpu,
+  buildRuntimeOpenEvidence,
+  diffProcessResourceSnapshots,
+  formatRuntimeOpenEvidenceLine,
+  readClockTicksPerSecond,
+  readHostPressureSnapshot,
+  readProcessResourceSnapshot,
+  summarizeWorkspaceOpenTraceRecords,
+} from "../electron/scripts/runtime-performance-open-evidence.mjs";
 import {
   RUNTIME_PERFORMANCE_RAF_CALIBRATION_SAMPLE_COUNT,
   buildRuntimePerformanceSmokeInvocation,
@@ -68,7 +101,7 @@ test("package.json exposes deterministic Electron runtime performance contracts"
 
   assert.equal(
     packageJson.scripts["test:electron-perf"],
-    "node --test scripts/electron-runtime-performance-workflow.test.mjs scripts/runtime-performance-fixture.test.mjs scripts/runtime-performance-budget.test.mjs scripts/runtime-performance-retry.test.mjs",
+    "node --test scripts/electron-runtime-performance-workflow.test.mjs scripts/runtime-performance-fixture.test.mjs scripts/runtime-performance-budget.test.mjs scripts/runtime-performance-retry.test.mjs scripts/runtime-performance-io-settle.test.mjs",
   );
   assert.equal(
     packageJson.scripts["electron:perf:ci"],
@@ -202,6 +235,22 @@ test("local CI runtime evidence stays isolated across run-scoped benchmark outpu
   }
 });
 
+test("local CI benchmark timeout covers every attempt's I/O settle cap (DR-PIS-7)", async () => {
+  const registry = JSON.parse(await read("scripts/local-ci-registry.json"));
+  const benchmark = Object.values(registry.stages)
+    .flatMap((stage) => stage?.commands ?? [])
+    .find(({ id }) => id === "runtime.benchmark");
+  assert.ok(benchmark, "runtime.benchmark is registered");
+  // 180 s was the pre-settle command budget; every attempt (one plus at most
+  // one transient retry) may wait the full settle cap before its launch.
+  const attempts = 1 + TRANSIENT_PERFORMANCE_RETRY_POLICY.maximumRetries;
+  assert.equal(benchmark.timeoutMs, 300_000);
+  assert.ok(
+    benchmark.timeoutMs >=
+      180_000 + attempts * RUNTIME_PERFORMANCE_IO_SETTLE_POLICY.maximumWaitMs,
+  );
+});
+
 test("CI runs a fixed Linux Electron runtime gate and always publishes its evidence", async () => {
   const workflow = yaml.load(await read(".github/workflows/ci.yml"));
   const job = workflow.jobs["electron-runtime-performance"];
@@ -214,12 +263,95 @@ test("CI runs a fixed Linux Electron runtime gate and always publishes its evide
   const commands = allRunCommands(job);
   assert.match(commands, /pnpm test:electron-perf/);
   assert.match(commands, /pnpm exec playwright install-deps chromium/);
-  assert.match(commands, /pnpm napi:build/);
-  assert.match(commands, /pnpm electron:build/);
+  // The N-API module and app bundle come from the shared journey build.
+  assert.equal(job.needs, "electron-product-journeys-build");
+  assert.doesNotMatch(commands, /napi:build|electron:build|cargo /);
+  assert.match(
+    commands,
+    /tar -xf "\$RUNNER_TEMP\/product-journey-build\/product-journey-build\.tar"/,
+  );
   assert.match(
     commands,
     /xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" pnpm electron:perf:ci/,
   );
+  const runtimeGate = job.steps.find(
+    (step) => step.id === "runtime-performance",
+  );
+  assert.ok(runtimeGate);
+  assert.equal(
+    runtimeGate.run,
+    'xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" pnpm electron:perf:ci',
+  );
+  assert.equal(runtimeGate.env.GRIMODEX_PERF_CAPTURE_BUILD_IDENTITY, "1");
+  assert.equal(runtimeGate["continue-on-error"], undefined);
+  const benchmarkSource = await read(
+    "electron/scripts/performance-benchmark.mjs",
+  );
+  const benchmarkExecution = benchmarkSource.indexOf(
+    "const result = runRuntimePerformanceWithRetry({",
+  );
+  const identityCapture = benchmarkSource.indexOf(
+    'process.env.GRIMODEX_PERF_CAPTURE_BUILD_IDENTITY === "1"',
+  );
+  const originalFailureReturn = benchmarkSource.indexOf(
+    "if (result.status !== 0) return result.status;",
+  );
+  assert.ok(benchmarkExecution >= 0 && identityCapture > benchmarkExecution);
+  assert.ok(originalFailureReturn > identityCapture);
+  assert.match(benchmarkSource, /optional build identity unavailable/);
+  assert.match(
+    benchmarkSource,
+    /RUNTIME_BUILD_IDENTITY_CAPTURE_TIMEOUT_MS = 15_000/u,
+  );
+  assert.match(
+    benchmarkSource,
+    /timeout: RUNTIME_BUILD_IDENTITY_CAPTURE_TIMEOUT_MS/u,
+  );
+  assert.match(benchmarkSource, /timeout: 5_000[\s\S]*?maxBuffer: 1024/u);
+  assert.match(
+    benchmarkSource,
+    /run:\s*\{\s*id: process\.env\.GITHUB_RUN_ID \?\? null,\s*attempt: process\.env\.GITHUB_RUN_ATTEMPT \?\? null/su,
+  );
+  const diagnosticSource = await read(
+    "electron/scripts/runtime-performance-diagnostic.mjs",
+  );
+  assert.match(
+    diagnosticSource,
+    /normalIdentity\?\.run\?\.id !== env\.GITHUB_RUN_ID[\s\S]*?normalIdentity\?\.run\?\.attempt !== env\.GITHUB_RUN_ATTEMPT/u,
+  );
+  assert.match(diagnosticSource, /mkdirSync\(paths\.directory\);/u);
+  assert.match(diagnosticSource, /error\?\.code !== "EEXIST"/u);
+  assert.match(diagnosticSource, /libc\.prctl\(36, 1, 0, 0, 0\)/u);
+  assert.match(diagnosticSource, /os\.waitpid\(-1, 0\)/u);
+  assert.match(diagnosticSource, /captureRuntimePerformanceBuildIdentity\(/u);
+  assert.doesNotMatch(
+    diagnosticSource,
+    /buildRuntimePerformanceBuildIdentity\(/u,
+  );
+  assert.match(
+    diagnosticSource,
+    /leader\.startTimeTicks === leaderIdentity\.startTimeTicks/u,
+  );
+
+  const diagnostic = job.steps.find(
+    (step) =>
+      step.name === "Runner-bound Electron runtime diagnostic (failure only)",
+  );
+  assert.ok(diagnostic);
+  assert.ok(job.steps.indexOf(diagnostic) > job.steps.indexOf(runtimeGate));
+  assert.equal(
+    diagnostic.if,
+    "${{ failure() && steps.runtime-performance.outcome == 'failure' }}",
+  );
+  assert.equal(
+    diagnostic.run,
+    "node electron/scripts/runtime-performance-diagnostic.mjs",
+  );
+  assert.equal(
+    diagnostic.env.GRIMODEX_REQUIRED_RUNTIME_GATE_OUTCOME,
+    "${{ steps.runtime-performance.outcome }}",
+  );
+  assert.equal(diagnostic["continue-on-error"], undefined);
 
   const upload = job.steps.find(
     (step) =>
@@ -231,6 +363,303 @@ test("CI runs a fixed Linux Electron runtime gate and always publishes its evide
   assert.equal(upload.with.path, ".artifacts/electron-runtime-performance/");
   assert.equal(upload.with["if-no-files-found"], "error");
   assert.equal(upload.with["retention-days"], 14);
+});
+
+test("runner diagnostic binds exact generated build and canonical fixture", (t) => {
+  const projectRoot = mkdtempSync(
+    path.join(os.tmpdir(), "grimodex-runtime-build-identity-"),
+  );
+  t.after(() => rmSync(projectRoot, { recursive: true, force: true }));
+  for (const relativePath of [
+    "dist/index.html",
+    "dist/assets/index-test.js",
+    "dist-electron/main.cjs",
+    "dist-electron/preload.cjs",
+    "electron/native/grimodex-node/grimodex-node.node",
+    "node_modules/electron/package.json",
+  ]) {
+    const absolutePath = path.join(projectRoot, relativePath);
+    mkdirSync(path.dirname(absolutePath), { recursive: true });
+    writeFileSync(
+      absolutePath,
+      relativePath === "node_modules/electron/package.json"
+        ? JSON.stringify({ version: "43.0.0" })
+        : `${relativePath}\n`,
+    );
+  }
+
+  const options = {
+    projectRoot,
+    gitHead: "a".repeat(40),
+    nativeModuleOverride: null,
+  };
+  const identity = buildRuntimePerformanceBuildIdentity(options);
+  assert.deepEqual(buildRuntimePerformanceBuildIdentity(options), identity);
+  assert.equal(identity.gitHead, options.gitHead);
+  assert.deepEqual(identity.runtime, {
+    node: process.version,
+    electron: "43.0.0",
+  });
+  assert.match(identity.fixture.sha256, /^[0-9a-f]{64}$/u);
+  assert.ok(
+    identity.generatedBuild.files.some(
+      ({ path: filePath }) => filePath === "dist/assets/index-test.js",
+    ),
+  );
+
+  writeFileSync(path.join(projectRoot, "dist/assets/index-test.js"), "changed");
+  assert.notEqual(
+    buildRuntimePerformanceBuildIdentity(options).generatedBuild.sha256,
+    identity.generatedBuild.sha256,
+  );
+  assert.throws(
+    () =>
+      buildRuntimePerformanceBuildIdentity({
+        ...options,
+        nativeModuleOverride: "../outside.node",
+      }),
+    /native-module-identity-unavailable/u,
+  );
+});
+
+test("runner diagnostic uses a run-scoped output and one no-retry profiled command", () => {
+  const paths = buildRuntimePerformanceDiagnosticPaths({
+    projectRoot: repoRoot,
+    runId: "37280411413",
+    attempt: "2",
+  });
+  const invocation = buildRunnerDiagnosticInvocation({
+    projectRoot: repoRoot,
+    paths,
+    environment: { GRIMODEX_PERF_CAPTURE_BUILD_IDENTITY: "1" },
+  });
+  assert.ok(
+    path
+      .relative(repoRoot, paths.metrics)
+      .startsWith(
+        path.join(
+          ".artifacts",
+          "electron-runtime-performance",
+          "diagnostic",
+          "37280411413-2",
+        ),
+      ),
+  );
+  assert.notEqual(paths.metrics, path.join(repoRoot, metricsPath));
+  assert.deepEqual(invocation.args, [
+    path.join(repoRoot, "electron/scripts/performance-benchmark.mjs"),
+    "--output",
+    path.relative(repoRoot, paths.metrics),
+  ]);
+  assert.ok(!invocation.args.includes("--retry-transient-once"));
+  assert.equal(
+    invocation.env.GRIMODEX_PERF_CPU_PROFILE,
+    path.relative(repoRoot, paths.profile),
+  );
+  assert.equal(invocation.env.GRIMODEX_PERF_CAPTURE_BUILD_IDENTITY, undefined);
+  assert.throws(
+    () =>
+      buildRuntimePerformanceDiagnosticPaths({
+        runId: "../escape",
+        attempt: "1",
+      }),
+    /github-run-identity-unavailable/u,
+  );
+});
+
+test("runner sampler owns Playwright-style detached descendants and reaps them", async (t) => {
+  if (process.platform !== "linux") return t.skip("Linux /proc diagnostic");
+  const statFields = Array(20).fill("0");
+  statFields[0] = "S";
+  statFields[1] = "1";
+  statFields[2] = "777";
+  statFields[11] = "12";
+  statFields[12] = "3";
+  statFields[19] = "998";
+  assert.deepEqual(
+    parseLinuxProcStat(`123 (node ) test) ${statFields.join(" ")}`),
+    {
+      pid: 123,
+      state: "S",
+      ppid: 1,
+      pgrp: 777,
+      userTicks: 12,
+      systemTicks: 3,
+      startTimeTicks: 998,
+    },
+  );
+  assert.deepEqual(
+    parseLinuxProcIo("rchar: 1\nwchar: 2\nread_bytes: 3\nwrite_bytes: 4\n"),
+    { rchar: 1, wchar: 2, readBytes: 3, writeBytes: 4 },
+  );
+
+  const foreign = spawn(
+    process.execPath,
+    ["-e", "setInterval(() => {}, 1000)"],
+    { detached: true, stdio: "ignore" },
+  );
+  const foreignClosed = new Promise((resolve) =>
+    foreign.once("close", resolve),
+  );
+  await new Promise((resolve, reject) => {
+    foreign.once("spawn", resolve);
+    foreign.once("error", reject);
+  });
+  const waitForForeignClose = (timeoutMs) =>
+    new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), timeoutMs);
+      foreignClosed.then(() => {
+        clearTimeout(timer);
+        resolve(true);
+      });
+    });
+  t.after(async () => {
+    try {
+      process.kill(-foreign.pid, "SIGTERM");
+    } catch {
+      // Already terminated.
+    }
+    if (await waitForForeignClose(1_000)) return;
+    try {
+      process.kill(-foreign.pid, "SIGKILL");
+    } catch {
+      // Already terminated.
+    }
+    assert.equal(await waitForForeignClose(1_000), true);
+  });
+
+  const detachedChildDirectory = mkdtempSync(
+    path.join(os.tmpdir(), "grimodex-runtime-detached-child-"),
+  );
+  t.after(() =>
+    rmSync(detachedChildDirectory, { recursive: true, force: true }),
+  );
+  const detachedPidPath = path.join(detachedChildDirectory, "pid");
+  const ownedTreeSource = [
+    "const { spawn } = require('node:child_process');",
+    "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });",
+    `require('node:fs').writeFileSync(${JSON.stringify(detachedPidPath)}, String(child.pid));`,
+    "setInterval(() => {}, 1000);",
+  ].join(" ");
+  // The leader must start Node, spawn the detached child and write its pid
+  // before the diagnostic timeout fires. 250 ms was shorter than a loaded CI
+  // runner needs for that (the pid file was missing), so allow 2 s; the
+  // timeout is still what stops the owned tree.
+  const observation = await runObservedRuntimeCommand({
+    command: process.execPath,
+    args: ["-e", ownedTreeSource],
+    cwd: repoRoot,
+    env: process.env,
+    sampleIntervalMs: 50,
+    timeoutMs: 2_000,
+    termGraceMs: 1_000,
+    killGraceMs: 1_000,
+  });
+  t.after(async () => {
+    if (observation.leaderPid === null) return;
+    const groupAlive = () => {
+      try {
+        process.kill(-observation.leaderPid, 0);
+        return true;
+      } catch (error) {
+        return error?.code !== "ESRCH";
+      }
+    };
+    const waitForGroupExit = async () => {
+      const deadline = Date.now() + 1_000;
+      while (Date.now() < deadline) {
+        if (!groupAlive()) return true;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      return !groupAlive();
+    };
+    if (!groupAlive()) return;
+    try {
+      process.kill(-observation.leaderPid, "SIGTERM");
+    } catch {
+      // Already terminated.
+    }
+    if (await waitForGroupExit()) return;
+    try {
+      process.kill(-observation.leaderPid, "SIGKILL");
+    } catch {
+      // Already terminated.
+    }
+    assert.equal(await waitForGroupExit(), true);
+  });
+  assert.equal(observation.stopReason, "diagnostic-timeout");
+  assert.equal(observation.cleanup.actualTermination, true);
+  assert.ok(
+    existsSync(detachedPidPath),
+    "the leader must write the detached child's pid before the diagnostic timeout",
+  );
+  const detachedChildPid = Number(readFileSync(detachedPidPath, "utf8"));
+  assert.ok(Number.isSafeInteger(detachedChildPid));
+  assert.ok(
+    observation.samples.some((sample) =>
+      sample.processGroups.some((group) => group.groupId === detachedChildPid),
+    ),
+    "the detached child's independent process group must be observed",
+  );
+  assert.throws(
+    () => process.kill(detachedChildPid, 0),
+    { code: "ESRCH" },
+    "the detached process must actually be gone",
+  );
+  assert.deepEqual(observation.limits, {
+    sampleIntervalMs: 50,
+    timeoutMs: 2_000,
+    termGraceMs: 1_000,
+    killGraceMs: 1_000,
+  });
+  const ownedSample = observation.samples.find(
+    (sample) => sample.processCount >= 2,
+  );
+  assert.ok(ownedSample);
+  assert.equal(ownedSample.status, "complete");
+  assert.equal(ownedSample.ioComplete, true);
+  assert.ok(Number.isFinite(ownedSample.userCpuTicks));
+  assert.ok(Number.isFinite(ownedSample.systemCpuTicks));
+  assert.equal(
+    ownedSample.cpuTicks,
+    ownedSample.userCpuTicks + ownedSample.systemCpuTicks,
+  );
+  assert.ok(Number.isSafeInteger(ownedSample.leaderStartTimeTicks));
+  assert.ok(Number.isFinite(ownedSample.io.readBytes));
+  assert.ok(Number.isFinite(ownedSample.clock.wallEpochMs));
+  assert.match(ownedSample.clock.monotonicNs, /^\d+$/u);
+  assert.ok(ownedSample.clock.uncertaintyMs >= 0.5);
+  assert.ok(Number.isFinite(ownedSample.observerDurationMs));
+  assert.ok(ownedSample.pressure.systemCpu);
+  assert.ok(ownedSample.pressure.systemIo);
+  assert.doesNotThrow(() => process.kill(foreign.pid, 0));
+});
+
+test("owned process-group signals reject a reused leader identity", (t) => {
+  const procRoot = mkdtempSync(
+    path.join(os.tmpdir(), "grimodex-runtime-proc-identity-"),
+  );
+  t.after(() => rmSync(procRoot, { recursive: true, force: true }));
+  const pid = 987654;
+  mkdirSync(path.join(procRoot, String(pid)));
+  const fields = Array(20).fill("0");
+  fields[0] = "S";
+  fields[1] = "1";
+  fields[2] = String(pid);
+  fields[19] = "999";
+  writeFileSync(
+    path.join(procRoot, String(pid), "stat"),
+    `${pid} (runtime-owner) ${fields.join(" ")}`,
+  );
+  let signaled = false;
+  assert.equal(
+    signalOwnedGroup(pid, { pid, startTimeTicks: 998 }, "SIGTERM", {
+      procRoot,
+      killImpl: () => (signaled = true),
+    }),
+    "refused-owner-identity",
+  );
+  assert.equal(signaled, false);
 });
 
 test("runtime frame gate pins active-foreground Chromium timing semantics", async () => {
@@ -330,6 +759,75 @@ test("smoke phase and failure cleanup wire bounded owned cleanup", async () => {
     failureCatch,
     /runBoundedOperation\(\s*"forceKill"/,
     "owned process fallback must also be bounded",
+  );
+});
+
+test("opt-in CPU profiling spans only the first initial autosave and records renderer-clock edges", async () => {
+  const source = await read("electron/scripts/smoke.mjs");
+  const measureStart = source.indexOf(
+    "async function measureRuntimeAutosaveSample(",
+  );
+  const measureEnd = source.indexOf(
+    "function aggregateRuntimeLongTaskSamples(",
+    measureStart,
+  );
+  const measure = source.slice(measureStart, measureEnd);
+  const profileStop = measure.indexOf('cpuProfiler.send("Profiler.stop")');
+
+  assert.match(
+    source,
+    /process\.env\.GRIMODEX_PERF_CPU_PROFILE\s*\n\s*\?\s*path\.resolve/,
+  );
+  assert.match(
+    source,
+    /cpuProfilePath:\s*index === 0 \? performanceCpuProfilePath : null/,
+    "only the first initial autosave receives the optional profile path",
+  );
+  assert.match(
+    measure,
+    /if \(cpuProfilePath\) \{[\s\S]*?newCDPSession\(page\)[\s\S]*?Profiler\.start/,
+    "CDP profiling and renderer-clock collection require the explicit path",
+  );
+  assert.ok(profileStop > measure.indexOf("page.keyboard.type(inputText"));
+  assert.ok(profileStop > measure.indexOf("sceneContainsTextInDb(page"));
+  assert.ok(profileStop > measure.indexOf("waitForRuntimePostSaveDrain(page"));
+  assert.ok(profileStop > measure.indexOf('"postSaveDrain"'));
+  assert.ok(profileStop > measure.indexOf("globalThis.endPerfSession?.()"));
+  assert.match(measure, /"durable-save-observed"/);
+  assert.match(measure, /"post-save-drain-checkpoint"/);
+  assert.match(measure, /rendererClockEdges,\s*longTaskSession/);
+  assert.match(measure, /session\.rendererClockEdges = rendererClockEdges/);
+});
+
+test("opt-in CPU profiling detaches its CDP session after autosave failure", async () => {
+  const source = await read("electron/scripts/smoke.mjs");
+  const measureStart = source.indexOf(
+    "async function measureRuntimeAutosaveSample(",
+  );
+  const measureEnd = source.indexOf(
+    "function aggregateRuntimeLongTaskSamples(",
+    measureStart,
+  );
+  const measure = source.slice(measureStart, measureEnd);
+  const finallyStart = measure.indexOf("} finally {");
+  const detach = measure.indexOf("await cpuProfiler.detach()", finallyStart);
+  const stop = measure.indexOf(
+    'cpuProfiler.send("Profiler.stop")',
+    finallyStart,
+  );
+
+  assert.ok(finallyStart >= 0);
+  assert.ok(stop > finallyStart);
+  assert.ok(detach > stop, "CDP detach follows the attempted profiler stop");
+  assert.match(
+    measure.slice(finallyStart),
+    /try \{\s+await cpuProfiler\.detach\(\);\s+\} catch \(error\) \{\s+profileCleanupError \?\?= error;/,
+    "detach is attempted even when stopping or writing the profile fails",
+  );
+  assert.match(
+    measure.slice(finallyStart),
+    /if \(operationError\) \{\s+if \(profileCleanupError\) \{\s+console\.error\(/,
+    "profile cleanup failure does not replace the original autosave failure",
   );
 });
 
@@ -1325,4 +1823,386 @@ test("Electron close can diagnose a startup failure without a Page", async () =>
       return true;
     },
   );
+});
+
+function fakeProcFiles(files) {
+  return (filePath) => {
+    const normalized = filePath.split(path.sep).join("/");
+    if (!(normalized in files)) {
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    }
+    return files[normalized];
+  };
+}
+
+const PSI_CPU =
+  "some avg10=12.50 avg60=3.10 avg300=0.80 total=123456\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+const PSI_IO =
+  "some avg10=40.00 avg60=9.00 avg300=1.00 total=999\nfull avg10=30.00 avg60=7.00 avg300=0.50 total=888\n";
+
+test("open evidence projects the measured workspace-open trace onto workspaceOpen.start", () => {
+  const records = [
+    {
+      startedAtMs: 50,
+      summary: {
+        source: "launcher-card",
+        result: "failed",
+        totalDurationMs: 10,
+        requestToInputReadyMs: null,
+        spans: [],
+      },
+    },
+    {
+      startedAtMs: 900,
+      summary: {
+        version: 1,
+        runId: "11111111-1111-4111-8111-111111111111",
+        source: "startup-auto",
+        result: "ready",
+        totalDurationMs: 4_200.1234,
+        requestToInputReadyMs: 4_200.1234,
+        spans: [
+          {
+            name: "path-validation",
+            status: "finished",
+            startOffsetMs: 0,
+            durationMs: 3.04,
+          },
+          {
+            name: "native-ipc",
+            status: "finished",
+            startOffsetMs: 20,
+            durationMs: 3_100.06,
+          },
+          {
+            name: "project-critical",
+            participantId: "tree",
+            status: "failed",
+            startOffsetMs: 3_200,
+            durationMs: 500,
+          },
+          {
+            name: "/home/user/secret project",
+            status: "finished",
+            startOffsetMs: 1,
+            durationMs: 1,
+          },
+          {
+            name: "workspace-hydration",
+            participantId: "/home/user/Novel.db",
+            status: "finished",
+            startOffsetMs: 3_150,
+            durationMs: "slow",
+          },
+        ],
+      },
+    },
+    {
+      startedAtMs: 9_000,
+      summary: {
+        source: "direct",
+        result: "ready",
+        totalDurationMs: 1,
+        requestToInputReadyMs: 1,
+        spans: [],
+      },
+    },
+  ];
+
+  const summary = summarizeWorkspaceOpenTraceRecords(records, {
+    workspaceOpenStartMs: 920,
+  });
+
+  assert.equal(summary.status, "captured");
+  assert.equal(summary.source, "startup-auto");
+  assert.equal(summary.result, "ready");
+  assert.equal(summary.origin, "workspace-open-start");
+  assert.equal(summary.traceStartMs, -20);
+  assert.equal(summary.totalDurationMs, 4_200.1);
+  assert.equal(summary.droppedSpanCount, 2);
+  assert.deepEqual(summary.spans, [
+    {
+      name: "path-validation",
+      status: "finished",
+      startMs: -20,
+      durationMs: 3,
+    },
+    { name: "native-ipc", status: "finished", startMs: 0, durationMs: 3_100.1 },
+    {
+      name: "project-critical",
+      participantId: "tree",
+      status: "failed",
+      startMs: 3_180,
+      durationMs: 500,
+    },
+  ]);
+  const serialized = JSON.stringify(summary);
+  assert.doesNotMatch(serialized, /home|secret|Novel|runId|1111/);
+});
+
+test("open evidence trace summary is bounded and reports unavailable sources", () => {
+  assert.deepEqual(summarizeWorkspaceOpenTraceRecords(null), {
+    status: "unavailable",
+    reason: "trace-not-exposed",
+  });
+  assert.deepEqual(summarizeWorkspaceOpenTraceRecords([]), {
+    status: "unavailable",
+    reason: "no-terminal-trace",
+  });
+  assert.deepEqual(summarizeWorkspaceOpenTraceRecords([{ summary: {} }]), {
+    status: "unavailable",
+    reason: "invalid-trace",
+  });
+
+  const spans = Array.from(
+    { length: RUNTIME_OPEN_EVIDENCE_MAX_SPANS + 10 },
+    (_, index) => ({
+      name: "project-optional",
+      participantId: "labels-load",
+      status: "finished",
+      startOffsetMs: index,
+      durationMs: 1,
+    }),
+  );
+  const bounded = summarizeWorkspaceOpenTraceRecords([
+    {
+      startedAtMs: 10,
+      summary: {
+        source: "startup-auto",
+        result: "ready",
+        totalDurationMs: 200,
+        requestToInputReadyMs: 200,
+        spans,
+      },
+    },
+  ]);
+  assert.equal(bounded.origin, "trace-start");
+  assert.equal(bounded.spans.length, RUNTIME_OPEN_EVIDENCE_MAX_SPANS);
+  assert.equal(bounded.droppedSpanCount, 10);
+});
+
+test("open evidence reads PSI, loadavg, and process counters and degrades to unavailable", () => {
+  const readFile = fakeProcFiles({
+    "/proc/pressure/cpu": PSI_CPU,
+    "/proc/pressure/io": PSI_IO,
+    "/proc/loadavg": "1.50 0.75 0.25 2/345 6789\n",
+    "/proc/4242/stat":
+      "4242 (electron main) S 1 4242 4242 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 30 0 777 1 2\n",
+    "/proc/4242/io":
+      "rchar: 1000\nwchar: 2000\nsyscr: 1\nsyscw: 1\nread_bytes: 4096\nwrite_bytes: 8192\ncancelled_write_bytes: 0\n",
+  });
+  const host = readHostPressureSnapshot({
+    readFile,
+    platform: "linux",
+    atMs: 12.345,
+  });
+  assert.equal(host.atMs, 12.3);
+  assert.deepEqual(host.pressure.cpu.some, {
+    avg10: 12.5,
+    avg60: 3.1,
+    avg300: 0.8,
+    total: 123456,
+  });
+  assert.equal(host.pressure.io.full.avg10, 30);
+  assert.equal(host.pressure.memory, null);
+  assert.deepEqual(host.loadavg, [1.5, 0.75, 0.25]);
+  assert.deepEqual(host.unavailable, ["pressure.memory"]);
+
+  const processSnapshot = readProcessResourceSnapshot(4242, {
+    readFile,
+    platform: "linux",
+    atMs: 100,
+  });
+  assert.deepEqual(processSnapshot.cpu, { userTicks: 250, systemTicks: 50 });
+  assert.deepEqual(processSnapshot.io, {
+    rchar: 1000,
+    wchar: 2000,
+    readBytes: 4096,
+    writeBytes: 8192,
+  });
+  assert.deepEqual(processSnapshot.unavailable, []);
+
+  const missing = readProcessResourceSnapshot(9999, {
+    readFile,
+    platform: "linux",
+  });
+  assert.equal(missing.cpu, null);
+  assert.equal(missing.io, null);
+  assert.deepEqual(missing.unavailable, ["stat", "io"]);
+  assert.deepEqual(
+    readProcessResourceSnapshot(null, { readFile, platform: "linux" })
+      .unavailable,
+    ["pid"],
+  );
+  assert.deepEqual(
+    readHostPressureSnapshot({ readFile, platform: "darwin" }).unavailable,
+    ["platform"],
+  );
+  assert.deepEqual(
+    readHostPressureSnapshot({
+      readFile: () => {
+        throw new Error("EACCES");
+      },
+      platform: "linux",
+    }).unavailable,
+    ["pressure.cpu", "pressure.io", "pressure.memory", "loadavg"],
+  );
+
+  assert.deepEqual(
+    readClockTicksPerSecond({
+      platform: "linux",
+      spawnSyncImpl: () => ({ status: 0, stdout: "250\n" }),
+    }),
+    { value: 250, source: "getconf" },
+  );
+  assert.deepEqual(
+    readClockTicksPerSecond({
+      platform: "linux",
+      spawnSyncImpl: () => {
+        throw new Error("ENOENT");
+      },
+    }),
+    { value: 100, source: "assumed-user-hz" },
+  );
+  assert.deepEqual(
+    diffProcessResourceSnapshots(
+      { atMs: 100, cpu: { userTicks: 10, systemTicks: 5 }, io: null },
+      { atMs: 350, cpu: { userTicks: 60, systemTicks: 7 }, io: null },
+      100,
+    ),
+    { elapsedMs: 250, cpu: { userMs: 500, systemMs: 20 }, io: null },
+  );
+});
+
+test("open evidence one-line summary is informational and path-free", () => {
+  const readFile = fakeProcFiles({
+    "/proc/pressure/cpu": PSI_CPU,
+    "/proc/pressure/io": PSI_IO,
+    "/proc/loadavg": "1.50 0.75 0.25 2/345 6789\n",
+    "/proc/7/stat":
+      "7 (electron) S 1 7 7 0 -1 4194560 100 0 0 0 300 100 0 0 20 0 30 0 777 1 2\n",
+  });
+  const evidence = buildRuntimeOpenEvidence({
+    rendererMarks: {
+      rendererBootstrapMs: 210.04,
+      rendererFirstFrameMs: 380,
+      workspaceOpenStartMs: 420,
+      editorInputReadyMs: 1_900,
+      ignored: "/home/user",
+    },
+    workspaceOpen: summarizeWorkspaceOpenTraceRecords(
+      [
+        {
+          startedAtMs: 400,
+          summary: {
+            source: "startup-auto",
+            result: "ready",
+            totalDurationMs: 1_500,
+            requestToInputReadyMs: 1_500,
+            spans: [
+              {
+                name: "native-ipc",
+                status: "finished",
+                startOffsetMs: 20,
+                durationMs: 900,
+              },
+            ],
+          },
+        },
+      ],
+      { workspaceOpenStartMs: 420 },
+    ),
+    hostBeforeLaunch: readHostPressureSnapshot({ readFile, platform: "linux" }),
+    hostAfterMeasurement: readHostPressureSnapshot({
+      readFile,
+      platform: "linux",
+    }),
+    clockTicks: { value: 100, source: "getconf" },
+    mainBridgeReady: readProcessResourceSnapshot(7, {
+      readFile,
+      platform: "linux",
+    }),
+    mainAfterMeasurement: readProcessResourceSnapshot(7, {
+      readFile,
+      platform: "linux",
+    }),
+    appProcessCpu: aggregateAppProcessCpu([
+      { type: "Browser", cumulativeCpuSeconds: 1.2 },
+      { type: "Tab", cumulativeCpuSeconds: 2.5 },
+      { type: "Tab", cumulativeCpuSeconds: undefined },
+      { type: "/tmp/odd", cumulativeCpuSeconds: 0.1 },
+    ]),
+  });
+
+  assert.equal(evidence.schemaVersion, 1);
+  assert.deepEqual(Object.keys(evidence.rendererMarks), [
+    "rendererBootstrapMs",
+    "rendererFirstFrameMs",
+    "workspaceOpenStartMs",
+    "editorInputReadyMs",
+  ]);
+  assert.deepEqual(evidence.mainProcess.totalSinceStart.cpu, {
+    userMs: 3_000,
+    systemMs: 1_000,
+  });
+  assert.deepEqual(evidence.appProcessCpu.processes[0], {
+    type: "Tab",
+    processCount: 2,
+    cumulativeCpuSeconds: 2.5,
+    cumulativeCpuMissing: 1,
+  });
+  assert.ok(
+    evidence.appProcessCpu.processes.some((entry) => entry.type === "other"),
+  );
+
+  const line = formatRuntimeOpenEvidenceLine(evidence);
+  assert.match(line, /^\[runtime-perf\] INFO open-evidence /);
+  assert.doesNotMatch(line, /\b(PASS|FAIL)\b/);
+  assert.doesNotMatch(line, /\n/);
+  assert.match(line, /trace=ready total=1500 spans\[1\] native-ipc@0\+900/);
+  assert.match(
+    line,
+    /psi10\(some\/full\) before cpu=12\.5\/0,io=40\/30,memory=n\/a/,
+  );
+  assert.match(line, /load=1\.5\/0\.75\/0\.25/);
+  assert.match(line, /main cpu=3000u\+1000s ms/);
+  assert.doesNotMatch(JSON.stringify(evidence) + line, /\/home|\/tmp/);
+
+  const fallback = formatRuntimeOpenEvidenceLine(buildRuntimeOpenEvidence());
+  assert.match(fallback, /trace=unavailable\(not-collected\)/);
+  assert.match(fallback, /main=n\/a/);
+});
+
+test("smoke records open evidence after the measured values without gating", async () => {
+  const source = await read("electron/scripts/smoke.mjs");
+  const coldStart = source.indexOf(
+    "performanceMetrics.coldStartMs = editorReadyTiming.startTime;",
+  );
+  const projectOpen = source.indexOf("performanceMetrics.projectOpenMs =");
+  const collect = source.indexOf(
+    "performanceMetrics.openEvidence = await collectRuntimeOpenEvidence(",
+  );
+  assert.ok(projectOpen >= 0 && coldStart > projectOpen);
+  assert.ok(collect > coldStart, "evidence is collected after measurement");
+  assert.match(
+    source,
+    /const openEvidenceBeforeLaunch = performanceOutputPath\s*\?\s*readHostPressureSnapshot\(/,
+  );
+  assert.ok(
+    source.indexOf("const openEvidenceBeforeLaunch") <
+      source.indexOf('const launched = await launchApp("write"'),
+    "host pressure is sampled before the measured launch",
+  );
+  const helperStart = source.indexOf(
+    "async function collectRuntimeOpenEvidence(",
+  );
+  const helperEnd = source.indexOf("async function phaseWrite()", helperStart);
+  const helper = source.slice(helperStart, helperEnd);
+  assert.match(helper, /\} catch \{\s+return buildRuntimeOpenEvidence\(/);
+  assert.match(helper, /\.catch\(\(\) => null\)/);
+  assert.doesNotMatch(helper, /throw /);
+  const budget = await read("scripts/runtime-performance-budget.mjs");
+  assert.doesNotMatch(budget, /openEvidence/);
+  const retry = await read("electron/scripts/runtime-performance-retry.mjs");
+  assert.doesNotMatch(retry, /openEvidence/);
 });

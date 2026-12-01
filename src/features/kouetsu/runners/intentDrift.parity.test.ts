@@ -52,7 +52,7 @@ vi.mock("@/features/settings/settingsStore", () => ({
   },
 }));
 vi.mock("@/prompts/index", () => ({
-  getPromptCatalog: () => ({ postEffect: { intentDriftSystem: "SYSTEM" } }),
+  loadPostEffectPrompts: async () => ({ intentDriftSystem: "SYSTEM" }),
 }));
 vi.mock("@/features/post-effect/intentDriftPayloadBuilder", () => ({
   buildIntentDriftPayload: h.buildIntentDriftPayload,

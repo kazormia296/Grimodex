@@ -1,10 +1,12 @@
 import i18next from "i18next";
 import { invoke } from "@/lib/tauri";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
+import { AiPolicyWriteBlockedError } from "@/features/ai-policy/writeBlockedError";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useChronicleStore } from "@/features/chronicle/chronicleStore";
+import { createOwnerStickyMemory } from "@/features/editor/stickies/ownerStickyMemory";
 import { scheduleEventIndex } from "@/features/semantic-search/scheduler";
 import { markCodexContentAsAi } from "./codex";
 import { applyUndoJournal } from "./undoJournal";
@@ -178,10 +180,14 @@ async function trackedEventWrite(
     : command;
   // 手動 UI 編集はユーザーの直接操作なので AI 書き込みポリシーで弾かない。
   if (!opts?.skipPolicyGate && blockIfPolicyOff("knowledgeWrite")) {
-    throw new Error("knowledgeWrite policy is off");
+    throw new AiPolicyWriteBlockedError("knowledgeWrite");
   }
   const authority = capturedAuthority ?? captureEventWriteAuthority(opts);
   const { projectId } = authority;
+  const ownerStickies =
+    commandKind === "agent_event_create" || commandKind === "agent_event_delete"
+      ? createOwnerStickyMemory(projectId)
+      : undefined;
   const requiresRequestId = commandKind !== null;
   const suppliedRequestId =
     opts?.requestId ??
@@ -224,6 +230,15 @@ async function trackedEventWrite(
         })
       : createCanonicalWriteContext(authorityOrigin, undefined, requestId)
     : null;
+  if (
+    commandKind === "agent_event_delete" &&
+    !useGlobalHistoryStore.getState().isReplaying
+  ) {
+    const eventId = payload.eventId as string;
+    await ownerStickies?.capture(eventId, [
+      { kind: "chronicle-event", id: eventId },
+    ]);
+  }
   const outcome = await runAuthoritativeMutation(
     authority,
     async () => {
@@ -259,8 +274,35 @@ async function trackedEventWrite(
     throw new Error("event write authority changed");
   }
   const result = outcome.value;
+  projectChronicleWrite(
+    command,
+    result,
+    historyLabelKey,
+    opts?.suppressDocumentNotification,
+    ownerStickies,
+  );
+  return result;
+}
+
+/** Reflect a committed writer receipt. This never dispatches the forward write. */
+export function projectChronicleWrite(
+  command: string,
+  result: Pick<AgentWriteResult, "entityId" | "undoJournalId">,
+  historyLabelKey: string,
+  suppressDocumentNotification = false,
+  capturedOwnerStickies?: ReturnType<typeof createOwnerStickyMemory>,
+): void {
+  const commandKind = canonicalEventCommand(command);
   const documentOp = eventDocumentOp(command);
-  if (!opts?.suppressDocumentNotification && documentOp) {
+  const ownerStickies =
+    capturedOwnerStickies ??
+    (commandKind === "agent_event_create"
+      ? createOwnerStickyMemory(getCurrentProjectId())
+      : undefined);
+  const stickyKeys = [
+    { kind: "chronicle-event", id: result.entityId },
+  ] as const;
+  if (!suppressDocumentNotification && documentOp) {
     notifyEventDocumentWrite(result.entityId, documentOp);
   }
   bump();
@@ -284,20 +326,33 @@ async function trackedEventWrite(
       documentKey: { kind: "chronicle-event", id: result.entityId },
       retainOnVersionConflict: true,
       async undo() {
+        if (commandKind === "agent_event_create") {
+          await ownerStickies?.capture(result.entityId, stickyKeys);
+        }
         await applyUndoJournal(journalId, "undo");
+        if (commandKind === "agent_event_delete") {
+          await ownerStickies?.restore(result.entityId);
+        }
         const replayOp = eventDocumentOp(command, "undo");
+        if (replayOp === "event.create") scheduleEventIndex(result.entityId);
         if (replayOp) notifyEventDocumentWrite(result.entityId, replayOp);
         bump();
       },
       async redo() {
+        if (commandKind === "agent_event_delete") {
+          await ownerStickies?.capture(result.entityId, stickyKeys);
+        }
         await applyUndoJournal(journalId, "redo");
+        if (commandKind === "agent_event_create") {
+          await ownerStickies?.restore(result.entityId);
+        }
         const replayOp = eventDocumentOp(command, "redo");
+        if (replayOp === "event.create") scheduleEventIndex(result.entityId);
         if (replayOp) notifyEventDocumentWrite(result.entityId, replayOp);
         bump();
       },
     });
   }
-  return result;
 }
 
 export interface AgentEventCreateInput {
@@ -322,8 +377,6 @@ export interface AgentEventCreateInput {
   endGranularity?: EventGranularity;
   precision?: EventPrecision;
   kind?: EventKind;
-  /** AI 秘匿（reveal アンカー方式）。既定 false=表示。 */
-  secret?: boolean;
   /** 読む順の開示アンカー（明示上書き・""=自動導出へ戻す・null/undefined=未指定）。 */
   revealSceneId?: string | null;
   participantCodexIds?: string[];
@@ -372,7 +425,7 @@ export async function agentCreateEvent(
         : {}),
       precision: input.precision ?? "exact",
       kind: input.kind ?? "generic",
-      secret: input.secret ?? false,
+      secret: false,
       revealSceneId: input.revealSceneId ?? null,
       participantCodexIds: input.participantCodexIds ?? [],
       sceneIds: input.sceneIds ?? [],
@@ -403,8 +456,6 @@ export interface AgentEventUpdateInput {
   endGranularity?: EventGranularity;
   precision?: EventPrecision;
   kind?: EventKind;
-  /** AI 秘匿（reveal アンカー方式）。 */
-  secret?: boolean;
   /** 読む順の開示アンカー（""=自動導出へ戻す・undefined=未指定で不変）。 */
   revealSceneId?: string | null;
 }

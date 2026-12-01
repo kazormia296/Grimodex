@@ -25,6 +25,8 @@ use super::change_feed::{
     AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind, NarrativeChangeEventInput,
     NarrativeChangeOrigin,
 };
+#[cfg(test)]
+use super::nir1_capacity::project_read_probe;
 use super::task_leases::with_immediate_transaction;
 use crate::change_events::AppendChangeEvent;
 use crate::idempotency::{
@@ -85,12 +87,74 @@ pub struct NarrativeSceneScopeRegistryUpdatePayload {
     pub registry: NarrativeSceneScopeRegistryV1,
 }
 
-fn default_registry() -> NarrativeSceneScopeRegistryV1 {
+/// The main-line vocabulary (SDEF/1 R13). A registry created for the first
+/// time carries these three references; vocabulary alone changes no
+/// behaviour, because a new Scene is still `unknown` without a project default.
+pub(crate) const MAIN_LINE_TIMELINE_REF: &str = "timeline:main";
+pub(crate) const MAIN_LINE_WORLDLINE_REF: &str = "worldline:prime";
+pub(crate) const MAIN_LINE_LAYER_REF: &str = "layer:manuscript";
+
+/// The registry inserted when a project has no registry row yet (project
+/// creation, the sample, a lazy repair, the A1 migration backfill). Existing
+/// rows are never replaced (`ON CONFLICT DO NOTHING`).
+fn initial_registry() -> NarrativeSceneScopeRegistryV1 {
     NarrativeSceneScopeRegistryV1 {
         registry_version: NARRATIVE_SCENE_SCOPE_REGISTRY_CONTRACT_ID.to_owned(),
-        timeline_refs: Vec::new(),
-        worldline_refs: Vec::new(),
-        narrative_layer_refs: Vec::new(),
+        timeline_refs: vec![MAIN_LINE_TIMELINE_REF.to_owned()],
+        worldline_refs: vec![MAIN_LINE_WORLDLINE_REF.to_owned()],
+        narrative_layer_refs: vec![MAIN_LINE_LAYER_REF.to_owned()],
+    }
+}
+
+/// How a binding creation treats the project Scope default (SDEF/1 MD2). The
+/// inheriting value is produced only by [`scene_scope_init_for_create`]; every
+/// other creation, repair, restore, sample, seed and fixture passes
+/// `UnknownRepairOrRestore`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SceneScopeInit {
+    NewSceneInheritProjectDefault,
+    UnknownRepairOrRestore,
+}
+
+/// The origin, lineage, route and external source of one Scene creation, as
+/// the creating writer has already validated them (SDEF/1 MD1).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SceneCreateLineage<'a> {
+    pub(crate) origin: NarrativeChangeOrigin,
+    pub(crate) original_transaction_id: Option<&'a str>,
+    pub(crate) undo_journal_id: Option<&'a str>,
+    /// `None` when a Native caller writes without a renderer authority context.
+    pub(crate) authority_route: Option<&'a str>,
+    pub(crate) redo: bool,
+    pub(crate) source_uri: Option<&'a str>,
+    pub(crate) source_mtime: Option<&'a str>,
+}
+
+/// The one inheritance decision (SDEF/1 R7 (a)-(c), MD1). Only the three
+/// creation writers (`tree_node_create_with_authority`, `apply_ai_tree_plan`,
+/// `promote_sticky`) call it, after validating origin and lineage and inside
+/// their transaction. (d) -- a `set` default whose references are members of
+/// the same snapshot's registry -- is checked by the binding creation itself.
+pub(crate) fn scene_scope_init_for_create(lineage: &SceneCreateLineage<'_>) -> SceneScopeInit {
+    // (a) the author or an applied AI plan creates the Scene.
+    let forward_origin = matches!(
+        lineage.origin,
+        NarrativeChangeOrigin::Human | NarrativeChangeOrigin::AiApply
+    );
+    // (b) no history replay of any kind.
+    let not_replayed = lineage.original_transaction_id.is_none()
+        && lineage.undo_journal_id.is_none()
+        && !lineage.redo
+        && !matches!(
+            lineage.authority_route,
+            Some("history-replay" | "restore-or-migration")
+        );
+    // (c) not a copy of an external file (an empty string still counts).
+    let no_external_source = lineage.source_uri.is_none() && lineage.source_mtime.is_none();
+    if forward_origin && not_replayed && no_external_source {
+        SceneScopeInit::NewSceneInheritProjectDefault
+    } else {
+        SceneScopeInit::UnknownRepairOrRestore
     }
 }
 
@@ -117,6 +181,12 @@ fn default_material_constraint() -> NarrativeSceneMaterialConstraintV1 {
 }
 
 fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    // Inside the Graph C-query's and the Graph registration's pinned
+    // snapshots the schema cache answers without VM steps; every other caller
+    // keeps the SQL check below.
+    if let Some(present) = crate::nir1_pinned_snapshot::table_exists(conn, table)? {
+        return Ok(present);
+    }
     conn.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1
@@ -127,10 +197,12 @@ fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
     .map_err(Into::into)
 }
 
-fn read_registry_in_tx(
+pub(super) fn read_registry_in_tx(
     conn: &Connection,
     project_id: &str,
 ) -> Result<NarrativeSceneScopeRegistryV1> {
+    #[cfg(test)]
+    project_read_probe::record(project_read_probe::Read::RegistryFull);
     let Some((registry_version, timeline, worldline, layer, version, source_token)) = conn
         .query_row(
             "SELECT registry_version, timeline_refs_json, worldline_refs_json,
@@ -345,6 +417,8 @@ pub fn read_narrative_scene_scope(
         !project_id.trim().is_empty() && !scene_id.trim().is_empty(),
         "scene scope projectId and sceneId are required"
     );
+    #[cfg(test)]
+    project_read_probe::record(project_read_probe::Read::SceneScope);
     let storage_tables_present = table_exists(conn, "narrative_scope_registries")?
         && table_exists(conn, "narrative_scene_scope_bindings")?;
     if !storage_tables_present {
@@ -425,6 +499,7 @@ pub(crate) fn ensure_scene_scope_binding_in_tx(
     project_id: &str,
     scene_id: &str,
     updated_at: &str,
+    init: SceneScopeInit,
 ) -> Result<()> {
     anyhow::ensure!(
         table_exists(conn, "narrative_scope_registries")?
@@ -445,22 +520,70 @@ pub(crate) fn ensure_scene_scope_binding_in_tx(
     if exists {
         return Ok(());
     }
+    let inherited = match init {
+        SceneScopeInit::NewSceneInheritProjectDefault => {
+            inherited_binding(conn, project_id, scene_id, updated_at, &registry)
+        }
+        SceneScopeInit::UnknownRepairOrRestore => None,
+    };
+    let binding = match inherited {
+        Some(binding) => binding,
+        None => {
+            let mut binding = NarrativeSceneScopeBindingV1 {
+                schema_version: 1,
+                project_id: project_id.to_owned(),
+                scene_id: scene_id.to_owned(),
+                scene_incarnation_id: Uuid::new_v4().to_string(),
+                compatibility_marker: NarrativeScopeCompatibilityMarkerV1::Unknown,
+                query_identity: default_query_identity(),
+                material_constraint: default_material_constraint(),
+                knowledge_holder: NarrativeScopePrincipalV1::Reader {},
+                audience: NarrativeScopePrincipalV1::Reader {},
+                version: 1,
+                source_token: "pending".to_owned(),
+                updated_at: updated_at.to_owned(),
+            };
+            binding.source_token = narrative_scene_scope::source_token(&registry, &binding)?;
+            binding
+        }
+    };
+    insert_binding_in_tx(conn, &binding)
+}
+
+/// The explicit binding a new Scene inherits from its project default, or
+/// `None` (SDEF/1 R8, MD3). The default row is read on the same connection as
+/// `registry`, so both come from the same transaction snapshot, and only the
+/// row of this exact project is read. A missing, `none`, unreadable, corrupt or
+/// dangling default -- any failure at all -- yields `None`, and the caller
+/// writes `unknown`; the creation itself never fails because of the default.
+fn inherited_binding(
+    conn: &Connection,
+    project_id: &str,
+    scene_id: &str,
+    updated_at: &str,
+    registry: &NarrativeSceneScopeRegistryV1,
+) -> Option<NarrativeSceneScopeBindingV1> {
+    let (query_identity, material_constraint) =
+        super::scene_scope_default::inheritable_project_default_in_tx(conn, project_id)
+            .ok()
+            .flatten()?;
     let mut binding = NarrativeSceneScopeBindingV1 {
         schema_version: 1,
         project_id: project_id.to_owned(),
         scene_id: scene_id.to_owned(),
         scene_incarnation_id: Uuid::new_v4().to_string(),
-        compatibility_marker: NarrativeScopeCompatibilityMarkerV1::Unknown,
-        query_identity: default_query_identity(),
-        material_constraint: default_material_constraint(),
+        compatibility_marker: NarrativeScopeCompatibilityMarkerV1::Explicit,
+        query_identity,
+        material_constraint,
         knowledge_holder: NarrativeScopePrincipalV1::Reader {},
         audience: NarrativeScopePrincipalV1::Reader {},
         version: 1,
         source_token: "pending".to_owned(),
         updated_at: updated_at.to_owned(),
     };
-    binding.source_token = narrative_scene_scope::source_token(&registry, &binding)?;
-    insert_binding_in_tx(conn, &binding)
+    binding.source_token = narrative_scene_scope::source_token(registry, &binding).ok()?;
+    narrative_scene_scope::validate_binding(&binding, registry).ok()?;
+    Some(binding)
 }
 
 fn persisted_legacy_binding(
@@ -486,7 +609,7 @@ pub(crate) fn ensure_scope_registry_in_tx(
     if !table_exists(conn, "narrative_scope_registries")? {
         return Ok(());
     }
-    let registry = default_registry();
+    let registry = initial_registry();
     let source_token = registry_source_token(&registry, 1)?;
     conn.execute(
         "INSERT INTO narrative_scope_registries (
@@ -653,6 +776,30 @@ pub(crate) fn refresh_scene_scope_source_token_for_scene_in_tx(
     refresh_scene_scope_source_token_in_tx(conn, &project_id, scene_id, updated_at)
 }
 
+/// Advance the Scope generation (binding version, source token, updatedAt) of
+/// every Scene in `scene_ids` and return one feed event per Scene, in
+/// ascending Scene id order.
+///
+/// A folder's `parentId`, `sortOrder` and `archivedAt` decide where every live
+/// Scene below it sits in the project's Reading order, but the project Scope
+/// authority no longer observes the tree's own version/updatedAt. The writers
+/// that change such a folder call this in the same transaction with the live
+/// Scenes below it from before and after the change, so the project token
+/// cannot return to an earlier value after the live structure moved.
+pub(crate) fn refresh_scene_scope_source_tokens_in_tx(
+    conn: &Connection,
+    project_id: &str,
+    scene_ids: &BTreeSet<String>,
+    updated_at: &str,
+) -> Result<Vec<NarrativeChangeEventInput>> {
+    scene_ids
+        .iter()
+        .map(|scene_id| {
+            refresh_scene_scope_source_token_in_tx(conn, project_id, scene_id, updated_at)
+        })
+        .collect()
+}
+
 fn insert_binding_in_tx(conn: &Connection, binding: &NarrativeSceneScopeBindingV1) -> Result<()> {
     conn.execute(
         "INSERT INTO narrative_scene_scope_bindings (
@@ -677,21 +824,218 @@ fn insert_binding_in_tx(conn: &Connection, binding: &NarrativeSceneScopeBindingV
     Ok(())
 }
 
-pub(crate) fn scope_extension_digest(
+/// The Scene-scope part of a project's Scope authority: its digest, which is
+/// part of the authority's revision token, and, when asked for, the binding of
+/// every Scene as a single-Scene read ([`read_narrative_scene_scope`]) returns
+/// it. The digest read already parses and validates every binding row against
+/// the registry, the tree and the principals; keeping the valid ones lets a
+/// caller that needs several Scenes' bindings in one snapshot read them once.
+///
+/// The digest covers the Native-owned Scope observations that extend the
+/// project's base Scope authority: the registry (revision, source token) and
+/// every Scene binding (version, source token, updatedAt included).
+/// `tree_nodes.version`/`updated_at` are deliberately not part of it. ADR009
+/// keeps titles, bodies and display labels, and operations on empty folders
+/// and notes, out of this Source, so the Source must not move for them.
+#[derive(Debug)]
+pub(crate) struct ScopeExtension {
+    pub(crate) digest: String,
+    /// Empty unless the read was asked to collect them. A Scene whose row is
+    /// missing or fails any check a single-Scene read makes is absent.
+    pub(crate) scene_bindings: BTreeMap<String, NarrativeSceneScopeBindingV1>,
+}
+
+/// The ids of the project's Scene nodes (every `tree_nodes` row of the
+/// project whose `node_type` is `scene`, archived ones included), the set a
+/// binding's Scene must belong to (DR-CQA-6). Built from the rows the Scope
+/// authority has already read, so the extension does not read `tree_nodes`
+/// again to decide `sceneOwned`.
+///
+/// The ids are copied into one buffer, so the set is two allocations
+/// whatever the number of Scenes. Keeping one small allocation per Scene
+/// alive while the rest of the tree is freed scattered them through the
+/// worker's fixed Q heap and slowed every later allocation of the query
+/// (about +7 ms at 352 Scenes and 4 Revisions; DR-CQA-6).
+pub(crate) struct ProjectSceneIds {
+    buf: String,
+    spans: Vec<(usize, usize)>,
+}
+
+impl ProjectSceneIds {
+    /// Sorted here, whatever order the caller read the nodes in: membership
+    /// does not depend on the SQL `ORDER BY` of the read it came from.
+    pub(crate) fn from_unsorted<'a>(ids: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut ids: Vec<&str> = ids.into_iter().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut buf = String::with_capacity(ids.iter().map(|id| id.len()).sum());
+        let mut spans = Vec::with_capacity(ids.len());
+        for id in ids {
+            let start = buf.len();
+            buf.push_str(id);
+            spans.push((start, buf.len()));
+        }
+        Self { buf, spans }
+    }
+
+    fn id(&self, &(start, end): &(usize, usize)) -> &str {
+        &self.buf[start..end]
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.spans
+            .binary_search_by(|span| self.id(span).cmp(id))
+            .is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ids(&self) -> Vec<&str> {
+        self.spans.iter().map(|span| self.id(span)).collect()
+    }
+}
+
+/// How the eleventh column of the extension's raw row, `sceneOwned`, is
+/// decided: from the project's Scene ids, or (tests only) by the join of
+/// `tree_nodes` that decided it before DR-CQA-6, kept as the oracle the set is
+/// checked against.
+#[derive(Clone, Copy)]
+pub(crate) enum SceneOwnership<'a> {
+    Set(&'a ProjectSceneIds),
+    #[cfg(test)]
+    LegacyJoin,
+}
+
+pub(crate) fn read_scope_extension(
     conn: &Connection,
     project_id: &str,
-    tree_source_generation: &str,
-) -> Result<Option<String>> {
-    anyhow::ensure!(
-        table_exists(conn, "narrative_scope_registries")?
-            && table_exists(conn, "narrative_scene_scope_bindings")?,
-        "NEX_SCENE_SCOPE_AUTHORITY_UNAVAILABLE: scene scope storage tables are missing"
-    );
-    let registry = read_registry_in_tx(conn, project_id)?;
-    let (registry_revision, registry_source_token, _) = read_registry_row(conn, project_id)?;
-    let mut bindings = Vec::new();
-    let mut statement = conn.prepare(
-        "SELECT b.scene_id, b.scene_incarnation_id, b.compatibility_marker,
+    collect_scene_bindings: bool,
+    ownership: SceneOwnership<'_>,
+) -> Result<ScopeExtension> {
+    // Each binding's observation goes straight into the digest as it is
+    // produced; no `Vec<Value>` of every binding (and no second copy of it)
+    // is held (DR-GRW-5).
+    let mut digest_stream = begin_scope_extension_digest()?;
+    let parts = read_scope_extension_entries(
+        conn,
+        project_id,
+        collect_scene_bindings,
+        ownership,
+        |entry: Value| Ok(digest_stream.value(&entry)?),
+    )?;
+    let digest = finish_scope_extension_digest(
+        digest_stream,
+        &parts.registry,
+        parts.registry_revision,
+        &parts.registry_source_token,
+    )?;
+    Ok(ScopeExtension {
+        digest,
+        scene_bindings: parts.scene_bindings,
+    })
+}
+
+/// What [`read_scope_extension_entries`] returns besides the per-binding
+/// entries it hands to its sink.
+struct ScopeExtensionParts {
+    registry: NarrativeSceneScopeRegistryV1,
+    registry_revision: i64,
+    registry_source_token: String,
+    scene_bindings: BTreeMap<String, NarrativeSceneScopeBindingV1>,
+}
+
+/// The two `LEFT JOIN codex_entries` that read a binding's principals: the
+/// holder and the audience, each a Codex row of the project's characters that
+/// the principal's `$.ref` names. The extension's read and the charge that
+/// counts the rows it makes ([`SCOPE_EXTENSION_PRINCIPAL_ROWS_SQL`], DR-CQA-7)
+/// are built from this one text, so they cannot name different rows.
+macro_rules! scope_extension_principal_joins {
+    () => {
+        "           LEFT JOIN codex_entries kh
+             ON kh.project_id = b.project_id
+            AND kh.type = 'character'
+            AND kh.id = CASE WHEN json_valid(b.knowledge_holder_json)
+                             THEN json_extract(b.knowledge_holder_json, '$.ref')
+                             ELSE NULL END
+           LEFT JOIN codex_entries au
+             ON au.project_id = b.project_id
+            AND au.type = 'character'
+            AND au.id = CASE WHEN json_valid(b.audience_json)
+                             THEN json_extract(b.audience_json, '$.ref')
+                             ELSE NULL END
+"
+    };
+}
+
+/// The extension's one read of the Scene bindings (DR-CQA-6): the binding row
+/// and the Codex rows its two principals name. It does not join `tree_nodes`;
+/// the Scene a binding belongs to is decided from [`ProjectSceneIds`] and
+/// returned to the caller as the eleventh raw column.
+const SCOPE_EXTENSION_SQL: &str = concat!(
+    "SELECT b.scene_id, b.scene_incarnation_id, b.compatibility_marker,
+                b.query_identity_json, b.material_constraint_json,
+                b.knowledge_holder_json, b.version, b.audience_json,
+                b.source_token, b.updated_at,
+                CASE WHEN kh.id IS NOT NULL THEN 1 ELSE 0 END,
+                CASE WHEN au.id IS NOT NULL THEN 1 ELSE 0 END
+           FROM narrative_scene_scope_bindings b
+",
+    scope_extension_principal_joins!(),
+    "          WHERE b.project_id = ?1
+          ORDER BY b.scene_id"
+);
+
+/// The number of Codex rows [`SCOPE_EXTENSION_SQL`] reads through its two
+/// `LEFT JOIN codex_entries` for one project (`?1`): a holder that names a
+/// character of the project counts one, an audience that does counts one more,
+/// so one character named by both counts twice (DR-CQA-7). The statement is
+/// the extension's own FROM clause (the same binding rows, the same joins,
+/// from [`scope_extension_principal_joins`]) with the two joined ids counted
+/// instead of returned. It is what the query's shared-read charge adds for the
+/// principals.
+pub(crate) const SCOPE_EXTENSION_PRINCIPAL_ROWS_SQL: &str = concat!(
+    "SELECT COUNT(kh.id) + COUNT(au.id)
+           FROM narrative_scene_scope_bindings b
+",
+    scope_extension_principal_joins!(),
+    "          WHERE b.project_id = ?1"
+);
+
+/// The bytes [`SCOPE_EXTENSION_SQL`] returns for one project (`?1`), counted the
+/// way the shared-read preflight counts a read (DR-CQA-8): the length of every
+/// column the statement returns, once (`version` is an integer, counted by
+/// its text length), and the `id` of each Codex row the two principal joins
+/// found, which the statement evaluates for its flag (`CASE WHEN kh.id IS NOT
+/// NULL`). The columns the joins only compare (`project_id`, `type`) are
+/// predicates, which no preflight statement counts. It is built from the
+/// extension's own FROM clause (`scope_extension_principal_joins`), like
+/// [`SCOPE_EXTENSION_PRINCIPAL_ROWS_SQL`], so it reads the rows the extension
+/// reads. `?2` and `?3` are the preflight's other two slots, bound only as
+/// non-null guards (every statement of that table takes the same three).
+pub(crate) const SCOPE_EXTENSION_BINDING_BYTES_SQL: &str = concat!(
+    "WITH admission(value) AS (SELECT COALESCE(SUM(COALESCE(octet_length(b.scene_id), 0) +
+                COALESCE(octet_length(b.scene_incarnation_id), 0) +
+                COALESCE(octet_length(b.compatibility_marker), 0) +
+                COALESCE(octet_length(b.query_identity_json), 0) +
+                COALESCE(octet_length(b.material_constraint_json), 0) +
+                COALESCE(octet_length(b.knowledge_holder_json), 0) +
+                COALESCE(octet_length(b.version), 0) +
+                COALESCE(octet_length(b.audience_json), 0) +
+                COALESCE(octet_length(b.source_token), 0) +
+                COALESCE(octet_length(b.updated_at), 0) +
+                COALESCE(octet_length(kh.id), 0) +
+                COALESCE(octet_length(au.id), 0)), 0)
+           FROM narrative_scene_scope_bindings b
+",
+    scope_extension_principal_joins!(),
+    "          WHERE b.project_id = ?1) SELECT value FROM admission WHERE ?2 IS NOT NULL AND ?3 IS NOT NULL"
+);
+
+/// The statement before DR-CQA-6, verbatim: `sceneOwned` from a `LEFT JOIN
+/// tree_nodes`. Tests only; the oracle [`SCOPE_EXTENSION_SQL`] and the Scene-id
+/// set are checked against.
+#[cfg(test)]
+const SCOPE_EXTENSION_LEGACY_JOIN_SQL: &str =
+    "SELECT b.scene_id, b.scene_incarnation_id, b.compatibility_marker,
                 b.query_identity_json, b.material_constraint_json,
                 b.knowledge_holder_json, b.version, b.audience_json,
                 b.source_token, b.updated_at,
@@ -715,42 +1059,90 @@ pub(crate) fn scope_extension_digest(
                              THEN json_extract(b.audience_json, '$.ref')
                              ELSE NULL END
           WHERE b.project_id = ?1
-          ORDER BY b.scene_id",
-    )?;
+          ORDER BY b.scene_id";
+
+/// Read and validate every Scene binding row of the project in `ORDER BY
+/// b.scene_id` order and hand one digest entry per row to `on_entry`: the
+/// binding itself, or an `unavailable` observation of the raw row.
+fn read_scope_extension_entries(
+    conn: &Connection,
+    project_id: &str,
+    collect_scene_bindings: bool,
+    ownership: SceneOwnership<'_>,
+    mut on_entry: impl FnMut(Value) -> Result<()>,
+) -> Result<ScopeExtensionParts> {
+    anyhow::ensure!(
+        table_exists(conn, "narrative_scope_registries")?
+            && table_exists(conn, "narrative_scene_scope_bindings")?,
+        "NEX_SCENE_SCOPE_AUTHORITY_UNAVAILABLE: scene scope storage tables are missing"
+    );
+    #[cfg(test)]
+    project_read_probe::record(project_read_probe::Read::ScopeExtension);
+    let registry = read_registry_in_tx(conn, project_id)?;
+    let (registry_revision, registry_source_token, _) = read_registry_row(conn, project_id)?;
+    let mut scene_bindings = BTreeMap::new();
+    let (sql, scene_ids) = match ownership {
+        SceneOwnership::Set(ids) => (SCOPE_EXTENSION_SQL, Some(ids)),
+        #[cfg(test)]
+        SceneOwnership::LegacyJoin => (SCOPE_EXTENSION_LEGACY_JOIN_SQL, None),
+    };
+    let mut statement = conn.prepare(sql)?;
     let rows = statement
         .query_map(params![project_id], |row| {
-            (0..13)
-                .map(|index| row.get::<_, SqlValue>(index))
-                .collect::<rusqlite::Result<Vec<_>>>()
+            let mut values = Vec::with_capacity(13);
+            match scene_ids {
+                // The statement does not read `tree_nodes`: it returns the 12
+                // other columns, and `sceneOwned` goes in as the eleventh
+                // with the same value (a 0/1 integer) the join gave it.
+                Some(scene_ids) => {
+                    for index in 0..10 {
+                        values.push(row.get::<_, SqlValue>(index)?);
+                    }
+                    let scene_owned = match &values[0] {
+                        SqlValue::Text(scene_id) => scene_ids.contains(scene_id),
+                        _ => false,
+                    };
+                    values.push(SqlValue::Integer(i64::from(scene_owned)));
+                    values.push(row.get::<_, SqlValue>(10)?);
+                    values.push(row.get::<_, SqlValue>(11)?);
+                }
+                None => {
+                    for index in 0..13 {
+                        values.push(row.get::<_, SqlValue>(index)?);
+                    }
+                }
+            }
+            Ok(values)
         })?
         .collect::<rusqlite::Result<Vec<Vec<_>>>>()?;
+    // The registry of every binding's token, validated and written once.
+    // `read_registry_in_tx` has already refused a registry that fails
+    // `validate_registry`, and that is the only way `new` fails, so the
+    // per-binding fallback below is not reached today. It stays as a defence:
+    // a registry that cannot be prepared takes the old per-binding path
+    // (DR-CQA-9).
+    let source_tokens = narrative_scene_scope::SourceTokenRegistry::new(&registry).ok();
     for raw_values in rows {
-        let scene_id_hint = raw_values
-            .first()
-            .and_then(|value| match value {
-                SqlValue::Text(value) => Some(value.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| "<invalid-scene-id>".to_owned());
-        let raw = scene_scope_digest_raw_row(&raw_values);
+        // The binding reads the row by reference. The raw observation of the
+        // row (13 JSON objects) is what an unavailable binding is digested
+        // from; it is made for that binding only, not for every valid one.
         let binding = (|| -> Result<Option<NarrativeSceneScopeBindingV1>> {
             let [scene_id, incarnation, marker, query_identity, material_constraint, knowledge_holder, version, audience, source_token, updated_at, scene_owned, knowledge_holder_owned, audience_owned] =
-                raw_values
-                    .try_into()
+                <&[SqlValue; 13]>::try_from(raw_values.as_slice())
                     .map_err(|_| anyhow::anyhow!("scene scope row has an invalid column count"))?;
-            let scene_id = material_scope_text(scene_id)?;
-            let incarnation = material_scope_text(incarnation)?;
-            let marker = material_scope_text(marker)?;
-            let query_identity = material_scope_text(query_identity)?;
-            let material_constraint = material_scope_text(material_constraint)?;
-            let knowledge_holder = material_scope_text(knowledge_holder)?;
-            let version = material_scope_integer(version)?;
-            let audience = material_scope_text(audience)?;
-            let source_token = material_scope_text(source_token)?;
-            let updated_at = material_scope_text(updated_at)?;
-            let scene_owned = material_scope_integer(scene_owned)?;
-            let knowledge_holder_owned = material_scope_integer(knowledge_holder_owned)?;
-            let audience_owned = material_scope_integer(audience_owned)?;
+            let scene_id = material_scope_text_ref(scene_id)?.to_owned();
+            let incarnation = material_scope_text_ref(incarnation)?.to_owned();
+            let marker = material_scope_text_ref(marker)?.to_owned();
+            let query_identity = material_scope_text_ref(query_identity)?.to_owned();
+            let material_constraint = material_scope_text_ref(material_constraint)?.to_owned();
+            let knowledge_holder = material_scope_text_ref(knowledge_holder)?.to_owned();
+            let version = material_scope_integer_ref(version)?;
+            let audience = material_scope_text_ref(audience)?.to_owned();
+            let source_token = material_scope_text_ref(source_token)?.to_owned();
+            let updated_at = material_scope_text_ref(updated_at)?.to_owned();
+            let scene_owned = material_scope_integer_ref(scene_owned)?;
+            let knowledge_holder_owned = material_scope_integer_ref(knowledge_holder_owned)?;
+            let audience_owned = material_scope_integer_ref(audience_owned)?;
             anyhow::ensure!(
                 scene_owned == 1,
                 "NEX_SCENE_SCOPE_AUTHORITY_UNAVAILABLE: scope binding scene '{scene_id}' is missing or belongs to another project"
@@ -789,7 +1181,10 @@ pub(crate) fn scope_extension_digest(
                     "audience character is not in project '{project_id}'"
                 );
             }
-            let expected_token = narrative_scene_scope::source_token(&registry, &binding)?;
+            let expected_token = match &source_tokens {
+                Some(prepared) => prepared.source_token(&binding)?,
+                None => narrative_scene_scope::source_token(&registry, &binding)?,
+            };
             anyhow::ensure!(
                 binding.source_token == expected_token,
                 "NEX_SCENE_SCOPE_SOURCE_TOKEN_INVALID: scene scope source token does not match its state"
@@ -797,26 +1192,84 @@ pub(crate) fn scope_extension_digest(
             Ok(Some(binding))
         })();
         match binding {
-            Ok(Some(binding)) => bindings.push(serde_json::to_value(binding)?),
+            Ok(Some(binding)) => {
+                if collect_scene_bindings {
+                    scene_bindings.insert(binding.scene_id.clone(), binding.clone());
+                }
+                on_entry(serde_json::to_value(binding)?)?;
+            }
             Ok(None) => {}
-            Err(_) => bindings.push(json!({
-                "sceneId": scene_id_hint,
-                "status": "unavailable",
-                "rawDigest": grimodex_core::canonical_json_digest(&raw)?,
-            })),
+            Err(_) => {
+                let scene_id_hint = raw_values
+                    .first()
+                    .and_then(|value| match value {
+                        SqlValue::Text(value) => Some(value.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "<invalid-scene-id>".to_owned());
+                let raw = scene_scope_digest_raw_row(&raw_values);
+                on_entry(json!({
+                    "sceneId": scene_id_hint,
+                    "status": "unavailable",
+                    "rawDigest": grimodex_core::canonical_json_digest(&raw)?,
+                }))?
+            }
         }
     }
-    Ok(Some(grimodex_core::canonical_json_digest(&json!({
-        "contractId": narrative_scene_scope::NARRATIVE_SCENE_SCOPE_CONTRACT_ID,
-        "registry": registry,
-        // Native-owned monotonic/source observations remain in the authority
-        // digest even for compatibility-only bindings. This prevents an
-        // A->B->A or same-timestamp write from recreating an old token.
-        "registryRevision": registry_revision,
-        "registrySourceToken": registry_source_token,
-        "treeSourceGeneration": tree_source_generation,
-        "bindings": bindings,
-    }))?))
+    Ok(ScopeExtensionParts {
+        registry,
+        registry_revision,
+        registry_source_token,
+        scene_bindings,
+    })
+}
+
+/// Open the extension digest's document: the `bindings` array, which is the
+/// first key in canonical (UTF-16) order. Every binding observation is then
+/// written with [`CanonicalJsonStream::value`] in `ORDER BY b.scene_id` order.
+fn begin_scope_extension_digest(
+) -> Result<grimodex_core::CanonicalJsonStream<grimodex_core::CanonicalDigestSink>> {
+    let mut stream = grimodex_core::CanonicalJsonStream::digest();
+    stream.begin_object()?;
+    stream.key("bindings")?;
+    stream.begin_array()?;
+    Ok(stream)
+}
+
+/// Close the document opened by [`begin_scope_extension_digest`] with the
+/// remaining keys in canonical order (`bindings < contractId < registry <
+/// registryRevision < registrySourceToken`; the stream checks the order). The
+/// digest equals `canonical_json_digest` of the same document built as one
+/// `serde_json::Value`.
+///
+/// Native-owned monotonic/source observations remain in the authority digest
+/// even for compatibility-only bindings: the registry revision and source
+/// token, and every binding's version, source token and updatedAt. They keep an
+/// A->B->A or same-timestamp write from recreating an old token.
+///
+/// The tree's own `version`/`updated_at` are NOT observed here. A writer that
+/// changes where live Scenes sit therefore has to advance the affected Scenes'
+/// binding generation in the same transaction: a Scene patch refreshes its own
+/// binding, and a folder's parentId/sortOrder/archivedAt change refreshes every
+/// live Scene below it (`refresh_scene_scope_source_tokens_in_tx`). Empty
+/// folders and notes carry no Scene, so they never move this digest.
+fn finish_scope_extension_digest(
+    mut stream: grimodex_core::CanonicalJsonStream<grimodex_core::CanonicalDigestSink>,
+    registry: &NarrativeSceneScopeRegistryV1,
+    registry_revision: i64,
+    registry_source_token: &str,
+) -> Result<String> {
+    stream.end_array()?;
+    stream.key("contractId")?;
+    stream.string(narrative_scene_scope::NARRATIVE_SCENE_SCOPE_CONTRACT_ID)?;
+    stream.key("registry")?;
+    stream.value(&serde_json::to_value(registry)?)?;
+    stream.key("registryRevision")?;
+    stream.value(&Value::from(registry_revision))?;
+    stream.key("registrySourceToken")?;
+    stream.string(registry_source_token)?;
+    stream.end_object()?;
+    Ok(stream.finish_digest()?)
 }
 
 fn scene_scope_digest_raw_value(value: &SqlValue) -> Value {
@@ -939,6 +1392,27 @@ pub(crate) fn ensure_character_reference_mutation_allowed_in_tx(
         );
     }
     Ok(())
+}
+
+/// Scenes of `project_id` whose `pov_character_id` names `entry_id`, whether
+/// or not they are live. Deleting the Codex entry clears the column through
+/// `ON DELETE SET NULL`, which changes the Scene's POV (a Scope field) without
+/// touching the binding, so the caller lists the Scenes before the delete and
+/// advances their Scope generation in the same transaction afterwards.
+pub(crate) fn scene_ids_with_pov_character_in_tx(
+    conn: &Connection,
+    project_id: &str,
+    entry_id: &str,
+) -> Result<BTreeSet<String>> {
+    let mut statement = conn.prepare(
+        "SELECT id FROM tree_nodes
+          WHERE project_id = ?1 AND node_type = 'scene' AND pov_character_id = ?2
+          ORDER BY id",
+    )?;
+    let scene_ids = statement
+        .query_map(params![project_id, entry_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    Ok(scene_ids)
 }
 
 /// A Codex-only snapshot restore replaces the complete Codex projection. A
@@ -1170,7 +1644,7 @@ pub fn update_narrative_scene_scope(
         payload_hash: &request_hash,
         conflict_marker: "NEX_SCENE_SCOPE_REQUEST_CONFLICT",
     };
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |tx| {
             if let Some(response) = load_idempotent_response(tx, &idempotency)? {
                 return Ok(response);
@@ -1345,7 +1819,7 @@ pub fn update_narrative_scene_scope_registry(
         payload_hash: &request_hash,
         conflict_marker: "NEX_SCENE_SCOPE_REGISTRY_REQUEST_CONFLICT",
     };
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |tx| {
             if let Some(response) = load_idempotent_response(tx, &idempotency)? {
                 return Ok(response);
@@ -1357,6 +1831,13 @@ pub fn update_narrative_scene_scope_registry(
                 payload.base_version,
                 current.0
             );
+            // SDEF/1 R3: a registry update cannot remove a reference the
+            // project default uses. Checked before anything is written.
+            super::scene_scope_default::ensure_project_default_fits_registry_in_tx(
+                tx,
+                &payload.project_id,
+                &payload.registry,
+            )?;
             let next_version = payload.base_version.checked_add(1).context("scope registry version overflow")?;
             let next_token = registry_source_token(&payload.registry, next_version)?;
             let before = canonical_scope_registry_snapshot(tx, &payload.project_id)?;
@@ -1517,6 +1998,8 @@ pub fn update_narrative_scene_scope_registry(
 }
 
 fn read_registry_row(conn: &Connection, project_id: &str) -> Result<(i64, String, String)> {
+    #[cfg(test)]
+    project_read_probe::record(project_read_probe::Read::RegistryRow);
     let row: Option<(i64, String, String)> = conn
         .query_row(
             "SELECT version, source_token, updated_at
@@ -1550,6 +2033,22 @@ fn material_scope_text(value: SqlValue) -> Result<String> {
     match value {
         SqlValue::Text(value) => Ok(value),
         _ => anyhow::bail!("material scene scope text column has an invalid SQLite type"),
+    }
+}
+
+/// [`material_scope_text`] of a column the caller keeps.
+fn material_scope_text_ref(value: &SqlValue) -> Result<&str> {
+    match value {
+        SqlValue::Text(value) => Ok(value),
+        _ => anyhow::bail!("material scene scope text column has an invalid SQLite type"),
+    }
+}
+
+/// [`material_scope_integer`] of a column the caller keeps.
+fn material_scope_integer_ref(value: &SqlValue) -> Result<i64> {
+    match value {
+        SqlValue::Integer(value) => Ok(*value),
+        _ => anyhow::bail!("material scene scope integer column has an invalid SQLite type"),
     }
 }
 
@@ -1808,52 +2307,125 @@ pub(crate) fn select_material_scene_scopes(
         .collect()
 }
 
+/// An active Scope control with its dependency identity decoded once.
+///
+/// Decoding a `scope-dependency-projection-v1` Source key (hex, JSON and a
+/// canonical re-encoding) depends only on the key, so a Build candidate does it
+/// at build instead of on every query. `identity` is `Some` exactly when the
+/// kind is `scope-dependency-projection-v1` and the key decodes; every other
+/// control keeps `None`, the same outcome the per-query decode gave.
+#[derive(Debug)]
+pub(crate) struct ParsedScopeControl {
+    control: super::human_material_basis::MaterialSourceBasisEntry,
+    identity: Option<grimodex_core::narrative_scope_dependency_projection::ScopeDependencyIdentity>,
+}
+
+impl ParsedScopeControl {
+    pub(crate) fn parse(control: &super::human_material_basis::MaterialSourceBasisEntry) -> Self {
+        use grimodex_core::narrative_scope_dependency_projection::ScopeDependencyIdentity;
+        let identity = (control.source_kind == "scope-dependency-projection-v1")
+            .then(|| ScopeDependencyIdentity::from_source_key(&control.source_key).ok())
+            .flatten();
+        Self {
+            control: control.clone(),
+            identity,
+        }
+    }
+
+    pub(crate) fn parse_all(
+        controls: &[super::human_material_basis::MaterialSourceBasisEntry],
+    ) -> Vec<Self> {
+        controls.iter().map(Self::parse).collect()
+    }
+}
+
+/// `projection_revision` answers for one query pass.
+///
+/// `projection_revision(identity, authority)` is a pure function of the decoded
+/// identity (a bijection with the control's Source key) and the authority. One
+/// pass over the candidates of one query reads one authority, so candidates
+/// that share a control key share the answer. Create one memo per pass and use
+/// it with that pass's authority only; nothing here outlives the pass or is
+/// shared between queries.
+#[derive(Debug, Default)]
+pub(crate) struct ProjectionRevisionMemo {
+    answers: std::collections::HashMap<String, Option<String>>,
+    #[cfg(debug_assertions)]
+    authority_address: Option<usize>,
+}
+
+impl ProjectionRevisionMemo {
+    fn matches(
+        &mut self,
+        source_key: &str,
+        identity: &grimodex_core::narrative_scope_dependency_projection::ScopeDependencyIdentity,
+        authority: &grimodex_core::narrative_project_scope_authority::NarrativeProjectScopeAuthorityV1,
+        revision_token: &str,
+    ) -> bool {
+        #[cfg(debug_assertions)]
+        {
+            let address = authority as *const _ as usize;
+            debug_assert_eq!(
+                *self.authority_address.get_or_insert(address),
+                address,
+                "a ProjectionRevisionMemo serves one authority"
+            );
+        }
+        if let Some(answer) = self.answers.get(source_key) {
+            return answer.as_deref() == Some(revision_token);
+        }
+        let answer = grimodex_core::narrative_scope_dependency_projection::projection_revision(
+            identity, authority,
+        )
+        .ok();
+        let matches = answer.as_deref() == Some(revision_token);
+        self.answers.insert(source_key.to_owned(), answer);
+        matches
+    }
+}
+
 pub(crate) fn check_material_constraints(
     material_scopes: &[MaterialSceneScope],
     query: &super::retrieval_admission::RetrievalQueryContext,
     authority: &grimodex_core::narrative_project_scope_authority::NarrativeProjectScopeAuthorityV1,
-    active_scope_controls: &[super::human_material_basis::MaterialSourceBasisEntry],
+    active_scope_controls: &[ParsedScopeControl],
     owning_run_id: &str,
+) -> Option<super::retrieval_admission::RevisionEligibilityReason> {
+    check_material_constraints_with_memo(
+        material_scopes,
+        query,
+        authority,
+        active_scope_controls,
+        owning_run_id,
+        &mut ProjectionRevisionMemo::default(),
+    )
+}
+
+/// `check_material_constraints` with the pass's `projection_revision` memo.
+pub(crate) fn check_material_constraints_with_memo(
+    material_scopes: &[MaterialSceneScope],
+    query: &super::retrieval_admission::RetrievalQueryContext,
+    authority: &grimodex_core::narrative_project_scope_authority::NarrativeProjectScopeAuthorityV1,
+    active_scope_controls: &[ParsedScopeControl],
+    owning_run_id: &str,
+    memo: &mut ProjectionRevisionMemo,
 ) -> Option<super::retrieval_admission::RevisionEligibilityReason> {
     for material_scope in material_scopes {
         let scope = &material_scope.binding;
         if scope.compatibility_marker == NarrativeScopeCompatibilityMarkerV1::LegacyAbsent {
             continue;
         }
-        // A non-legacy A1 material row is unavailable until disclosure has
-        // verified exactly one existing Native scope control. Never
-        // re-authorize a historical row from the current DB scope alone.
-        let exact_current_control_count = active_scope_controls
-            .iter()
-            .filter(|control| match control.source_kind.as_str() {
-                "project-scope-authority" => {
-                    control.source_key == query.scope_authority_source_key
-                        && control.revision_token == query.scope_authority_revision_token
-                }
-                "scope-dependency-projection-v1" => {
-                    use grimodex_core::narrative_scope_dependency_projection::{
-                        projection_revision, ScopeDependencyIdentity,
-                    };
-                    ScopeDependencyIdentity::from_source_key(&control.source_key)
-                        .ok()
-                        .is_some_and(|identity| {
-                            identity.project_id == query.project_id
-                                && identity.run_id == owning_run_id
-                                && !identity.secret
-                                && projection_revision(&identity, authority).ok().as_deref()
-                                    == Some(control.revision_token.as_str())
-                        })
-                }
-                _ => false,
-            })
-            .count();
-        if exact_current_control_count != 1 {
-            return Some(
-                super::retrieval_admission::RevisionEligibilityReason::MaterialAuthorityUnavailable,
-            );
-        }
-        if scope.compatibility_marker == NarrativeScopeCompatibilityMarkerV1::Unknown {
-            return Some(super::retrieval_admission::RevisionEligibilityReason::ScopeUnsupported);
+        if let Some(reason) = static_material_scope_reason(
+            scope,
+            &query.project_id,
+            &query.scope_authority_source_key,
+            &query.scope_authority_revision_token,
+            authority,
+            active_scope_controls,
+            owning_run_id,
+            memo,
+        ) {
+            return Some(reason);
         }
         for (constraint, identity) in [
             (&scope.material_constraint.timeline, &query.timeline),
@@ -1900,6 +2472,112 @@ pub(crate) fn check_material_constraints(
     None
 }
 
+/// What one non-legacy material Scope row decides without any query Scene: the
+/// revision must hold exactly one current Scope control, the row's marker must
+/// not be `unknown`, and no material constraint may be unresolved. A legacy row
+/// is not checked here (the caller skips it). Shared by
+/// `check_material_constraints_with_memo` and the static reader. The Scope
+/// authority coordinate is a parameter: the query-bound check keeps comparing
+/// against the coordinate sealed in its query context, exactly as before, and
+/// the static reader passes the coordinate of the current authority.
+#[allow(clippy::too_many_arguments)]
+fn static_material_scope_reason(
+    scope: &NarrativeSceneScopeBindingV1,
+    project_id: &str,
+    scope_authority_source_key: &str,
+    scope_authority_revision_token: &str,
+    authority: &grimodex_core::narrative_project_scope_authority::NarrativeProjectScopeAuthorityV1,
+    active_scope_controls: &[ParsedScopeControl],
+    owning_run_id: &str,
+    memo: &mut ProjectionRevisionMemo,
+) -> Option<super::retrieval_admission::RevisionEligibilityReason> {
+    // A non-legacy A1 material row is unavailable until disclosure has
+    // verified exactly one existing Native scope control. Never
+    // re-authorize a historical row from the current DB scope alone.
+    let exact_current_control_count = active_scope_controls
+        .iter()
+        .filter(|parsed| {
+            let control = &parsed.control;
+            match control.source_kind.as_str() {
+                "project-scope-authority" => {
+                    control.source_key == scope_authority_source_key
+                        && control.revision_token == scope_authority_revision_token
+                }
+                "scope-dependency-projection-v1" => {
+                    parsed.identity.as_ref().is_some_and(|identity| {
+                        identity.project_id == project_id
+                            && identity.run_id == owning_run_id
+                            && !identity.secret
+                            && memo.matches(
+                                &control.source_key,
+                                identity,
+                                authority,
+                                &control.revision_token,
+                            )
+                    })
+                }
+                _ => false,
+            }
+        })
+        .count();
+    if exact_current_control_count != 1 {
+        return Some(
+            super::retrieval_admission::RevisionEligibilityReason::MaterialAuthorityUnavailable,
+        );
+    }
+    if scope.compatibility_marker == NarrativeScopeCompatibilityMarkerV1::Unknown {
+        return Some(super::retrieval_admission::RevisionEligibilityReason::ScopeUnsupported);
+    }
+    let constraints = &scope.material_constraint;
+    if [
+        &constraints.timeline,
+        &constraints.worldline,
+        &constraints.narrative_layer,
+    ]
+    .into_iter()
+    .any(|constraint| {
+        matches!(
+            constraint,
+            narrative_scene_scope::NarrativeScopeConstraintV1::Unresolved { .. }
+        )
+    }) {
+        return Some(super::retrieval_admission::RevisionEligibilityReason::ScopeUnsupported);
+    }
+    None
+}
+
+/// The part of `check_material_constraints` that does not depend on the Scene
+/// being written: the first reason, in material order, that
+/// `static_material_scope_reason` gives for a non-legacy row. It reads no query
+/// context and changes nothing the query-bound check decides.
+pub(crate) fn check_material_scope_static(
+    material_scopes: &[MaterialSceneScope],
+    project_id: &str,
+    authority: &grimodex_core::narrative_project_scope_authority::NarrativeProjectScopeAuthorityV1,
+    active_scope_controls: &[ParsedScopeControl],
+    owning_run_id: &str,
+) -> Option<super::retrieval_admission::RevisionEligibilityReason> {
+    let mut memo = ProjectionRevisionMemo::default();
+    material_scopes
+        .iter()
+        .map(|material_scope| &material_scope.binding)
+        .filter(|scope| {
+            scope.compatibility_marker != NarrativeScopeCompatibilityMarkerV1::LegacyAbsent
+        })
+        .find_map(|scope| {
+            static_material_scope_reason(
+                scope,
+                project_id,
+                &authority.source.source_key,
+                &authority.source.revision_token,
+                authority,
+                active_scope_controls,
+                owning_run_id,
+                &mut memo,
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1922,7 +2600,13 @@ mod tests {
                  VALUES ('s1', 'p1', 'scene', 'Scene', 'a0')",
                 [],
             )?;
-            ensure_scene_scope_binding_in_tx(conn, "p1", "s1", "2026-09-13T00:00:00.000Z")?;
+            ensure_scene_scope_binding_in_tx(
+                conn,
+                "p1",
+                "s1",
+                "2026-09-13T00:00:00.000Z",
+                crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+            )?;
             Ok(())
         })
         .expect("seed database");
@@ -1955,7 +2639,7 @@ mod tests {
 
     #[test]
     fn legacy_binding_is_explicitly_unresolved() {
-        let registry = default_registry();
+        let registry = initial_registry();
         let binding =
             legacy_binding("p1", "s1", "2026-01-01T00:00:00Z".into(), &registry).expect("binding");
         assert_eq!(
@@ -2006,7 +2690,7 @@ mod tests {
     }
 
     #[test]
-    fn authority_digest_tracks_native_revisions_and_tree_generation() {
+    fn authority_digest_tracks_native_revisions_but_not_the_trees_own_version() {
         let db = migrated_db();
         let digest_a = scope_digest(&db);
         let same_timestamp = "2026-09-13T00:10:00.000Z";
@@ -2019,11 +2703,13 @@ mod tests {
                 event_uid: "registry-digest-b-event".into(),
                 base_version: 1,
                 updated_at: same_timestamp.into(),
+                // SDEF/1 R13: A is now the main-line vocabulary, so B is a
+                // different (empty) vocabulary.
                 registry: NarrativeSceneScopeRegistryV1 {
                     registry_version: NARRATIVE_SCENE_SCOPE_REGISTRY_CONTRACT_ID.into(),
-                    timeline_refs: vec!["timeline:main".into()],
-                    worldline_refs: vec!["worldline:prime".into()],
-                    narrative_layer_refs: vec!["layer:manuscript".into()],
+                    timeline_refs: Vec::new(),
+                    worldline_refs: Vec::new(),
+                    narrative_layer_refs: Vec::new(),
                 },
             },
         )
@@ -2038,7 +2724,7 @@ mod tests {
                 event_uid: "registry-digest-a-again-event".into(),
                 base_version: 2,
                 updated_at: same_timestamp.into(),
-                registry: default_registry(),
+                registry: initial_registry(),
             },
         )
         .expect("registry B to A");
@@ -2057,9 +2743,92 @@ mod tests {
             )?;
             Ok(())
         })
-        .expect("bump canonical tree source generation");
+        .expect("bump the tree row's own version and updatedAt");
         let digest_after_tree_bump = scope_digest(&db);
-        assert_ne!(digest_a_again, digest_after_tree_bump);
+        assert_eq!(
+            digest_a_again, digest_after_tree_bump,
+            "titles, bodies and labels move tree_nodes.version/updated_at; ADR009 keeps them \
+             out of the project Scope authority"
+        );
+    }
+
+    #[test]
+    fn batch_refresh_advances_each_named_scene_once_and_moves_the_authority_digest() {
+        let db = migrated_db();
+        db.with_conn(|conn| {
+            for scene_id in ["s2", "s3"] {
+                conn.execute(
+                    "INSERT INTO tree_nodes
+                        (id, project_id, node_type, title, sort_order)
+                     VALUES (?1, 'p1', 'scene', ?1, ?1)",
+                    [scene_id],
+                )?;
+                ensure_scene_scope_binding_in_tx(
+                    conn,
+                    "p1",
+                    scene_id,
+                    "2026-09-13T00:05:00.000Z",
+                    crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed additional scenes");
+        let version = |db: &Database, scene_id: &str| {
+            db.with_read_transaction(|conn| {
+                Ok(read_narrative_scene_scope(conn, "p1", scene_id)?
+                    .binding
+                    .version)
+            })
+            .expect("read binding version")
+        };
+        let before = scope_digest(&db);
+
+        // The BTreeSet argument already makes the Scene ids unique. Out-of-order
+        // input still yields one refresh per Scene and events in ascending
+        // Scene id order; the untouched Scene keeps its generation.
+        let scene_ids = ["s3", "s1"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        let events = db
+            .with_conn(|conn| {
+                refresh_scene_scope_source_tokens_in_tx(
+                    conn,
+                    "p1",
+                    &scene_ids,
+                    "2026-09-13T00:06:00.000Z",
+                )
+            })
+            .expect("batch refresh");
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.object_key.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                json!({ "kind": SCENE_SCOPE_OBJECT_KIND, "sceneId": "s1" }),
+                json!({ "kind": SCENE_SCOPE_OBJECT_KIND, "sceneId": "s3" }),
+            ]
+        );
+        assert_eq!(version(&db, "s1"), 2);
+        assert_eq!(version(&db, "s2"), 1);
+        assert_eq!(version(&db, "s3"), 2);
+        let after = scope_digest(&db);
+        assert_ne!(before, after);
+
+        let none = db
+            .with_conn(|conn| {
+                refresh_scene_scope_source_tokens_in_tx(
+                    conn,
+                    "p1",
+                    &BTreeSet::new(),
+                    "2026-09-13T00:07:00.000Z",
+                )
+            })
+            .expect("empty batch refresh");
+        assert!(none.is_empty(), "an empty set refreshes nothing");
+        assert_eq!(scope_digest(&db), after);
     }
 
     #[test]
@@ -2210,7 +2979,13 @@ mod tests {
                  VALUES ('s1', 'p1', 'scene', 'Reused scene', 'a0')",
                 [],
             )?;
-            ensure_scene_scope_binding_in_tx(conn, "p1", "s1", "2026-09-13T00:12:00.000Z")?;
+            ensure_scene_scope_binding_in_tx(
+                conn,
+                "p1",
+                "s1",
+                "2026-09-13T00:12:00.000Z",
+                crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+            )?;
             Ok(())
         })
         .expect("reuse scene id with a new persisted binding");
@@ -2255,14 +3030,20 @@ mod tests {
                      VALUES (?1, 'p1', 'scene', ?1, ?1)",
                     [scene_id],
                 )?;
-                ensure_scene_scope_binding_in_tx(conn, "p1", scene_id, "2026-09-13T00:13:00.000Z")?;
+                ensure_scene_scope_binding_in_tx(
+                    conn,
+                    "p1",
+                    scene_id,
+                    "2026-09-13T00:13:00.000Z",
+                    crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+                )?;
             }
             Ok(())
         })
         .expect("seed material scenes");
 
         let measure = |keys: Vec<String>| -> Result<(usize, usize)> {
-            db.with_conn(|conn| {
+            db.with_conn_mut(|conn| {
                 let select_count = Arc::new(AtomicUsize::new(0));
                 let count_for_hook = Arc::clone(&select_count);
                 conn.authorizer(Some(move |context: AuthContext<'_>| {
@@ -2411,4 +3192,697 @@ mod tests {
             .expect("read scope feed");
         assert_eq!(feed_count, 3);
     }
+
+    /// The extension digest as it was built before DR-GRW-5: every entry held
+    /// in a `Vec<Value>` and the whole document built by `json!`, which copies
+    /// that vector once more. The streamed digest must equal this one for any
+    /// registry, revision, source token and entry list.
+    fn scope_extension_digest_reference(
+        registry: &NarrativeSceneScopeRegistryV1,
+        registry_revision: i64,
+        registry_source_token: &str,
+        bindings: Vec<Value>,
+    ) -> String {
+        grimodex_core::canonical_json_digest(&json!({
+            "contractId": narrative_scene_scope::NARRATIVE_SCENE_SCOPE_CONTRACT_ID,
+            "registry": registry,
+            "registryRevision": registry_revision,
+            "registrySourceToken": registry_source_token,
+            "bindings": bindings,
+        }))
+        .expect("reference digest")
+    }
+
+    fn streamed_scope_extension_digest(
+        registry: &NarrativeSceneScopeRegistryV1,
+        registry_revision: i64,
+        registry_source_token: &str,
+        bindings: &[Value],
+    ) -> String {
+        let mut stream = begin_scope_extension_digest().expect("begin digest");
+        for binding in bindings {
+            stream.value(binding).expect("write entry");
+        }
+        finish_scope_extension_digest(stream, registry, registry_revision, registry_source_token)
+            .expect("finish digest")
+    }
+
+    fn binding_shaped_value(index: usize) -> Value {
+        json!({
+            "schemaVersion": 1,
+            "projectId": "p1",
+            "sceneId": format!("scene-{index:05}"),
+            "sceneIncarnationId": format!("legacy:scene-{index:05}"),
+            "compatibilityMarker": "unknown",
+            "queryIdentity": {
+                "timeline": {"kind": "unresolved", "reason": "legacy-axis-unknown"},
+                "worldline": {"kind": "exact", "ref": format!("worldline:{index}")},
+                "narrativeLayer": {"kind": "any"},
+            },
+            "materialConstraint": {
+                "timeline": {"kind": "any"},
+                "worldline": {"kind": "any"},
+                "narrativeLayer": {"kind": "any"},
+            },
+            "knowledgeHolder": if index.is_multiple_of(2) {
+                json!({"kind": "reader"})
+            } else {
+                json!({"kind": "character", "ref": format!("c{index}")})
+            },
+            "audience": {"kind": "reader"},
+            "version": index as i64 + 1,
+            "sourceToken": format!("sha256:{index:064x}"),
+            "updatedAt": "2026-09-13T00:00:00.000Z",
+        })
+    }
+
+    fn odd_registries() -> Vec<NarrativeSceneScopeRegistryV1> {
+        vec![
+            initial_registry(),
+            NarrativeSceneScopeRegistryV1 {
+                registry_version: NARRATIVE_SCENE_SCOPE_REGISTRY_CONTRACT_ID.to_owned(),
+                timeline_refs: vec![],
+                worldline_refs: vec![],
+                narrative_layer_refs: vec![],
+            },
+            NarrativeSceneScopeRegistryV1 {
+                registry_version: NARRATIVE_SCENE_SCOPE_REGISTRY_CONTRACT_ID.to_owned(),
+                timeline_refs: vec!["timeline:é\u{301}".into(), "timeline:\u{1D4B3}".into()],
+                worldline_refs: vec!["w\"\\\n\t\u{1}\u{7f}\u{2028}".into()],
+                narrative_layer_refs: vec!["layer:\u{FF5E}".into(), "layer:\u{1F600}".into()],
+            },
+        ]
+    }
+
+    fn odd_entries() -> Vec<Vec<Value>> {
+        let tricky = vec![
+            // Escapes, controls, BMP and astral text, and keys whose UTF-16
+            // order differs from their UTF-8 order.
+            json!({"sceneId": "sc\"\\\n\r\t\u{8}\u{c}\u{1}\u{1f}", "status": "unavailable", "rawDigest": "sha256:ab"}),
+            json!({"sceneId": "é\u{301}\u{3042}\u{FF5E}\u{1D4B3}\u{1F600}", "status": "unavailable", "rawDigest": "sha256:"}),
+            json!({"\u{FF5E}": 1, "\u{1D4B3}": 2, "a": {"z": [], "\u{1F600}": null, "\u{FF5E}": {}}, "": ""}),
+            // Numbers, null, booleans and nesting.
+            json!([0, -1, 1, i64::MIN, i64::MAX, u64::MAX, null, true, false, [[[]], [null]], {"k": [{"k": [1, 2, {"k": null}]}]}]),
+            json!(null),
+            json!("plain string"),
+            json!(12345),
+            json!({"type": "integer", "value": -9_007_199_254_740_993_i64}),
+            json!({"type": "real", "bits": format!("{:016x}", 1.5_f64.to_bits())}),
+            json!({"type": "blob", "hex": hex::encode([0u8, 255, 16])}),
+        ];
+        vec![
+            vec![],
+            vec![binding_shaped_value(0)],
+            (0..300).map(binding_shaped_value).collect(),
+            tricky.clone(),
+            tricky
+                .into_iter()
+                .chain((0..40).map(binding_shaped_value))
+                .collect(),
+        ]
+    }
+
+    #[test]
+    fn the_streamed_extension_digest_equals_the_value_form_for_every_shape() {
+        for (registry_index, registry) in odd_registries().iter().enumerate() {
+            for revision in [0_i64, 1, 7, i64::MAX] {
+                for token in ["sha256:abc", "", "t\"\u{1D4B3}\n"] {
+                    for (entries_index, entries) in odd_entries().into_iter().enumerate() {
+                        let reference = scope_extension_digest_reference(
+                            registry,
+                            revision,
+                            token,
+                            entries.clone(),
+                        );
+                        let streamed =
+                            streamed_scope_extension_digest(registry, revision, token, &entries);
+                        assert_eq!(
+                            streamed, reference,
+                            "registry {registry_index}, revision {revision}, token {token:?}, entries {entries_index}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_streamed_extension_digest_matches_a_pinned_value() {
+        // Pinned from the Value-form oracle on the base commit, so a change on
+        // either side shows up as a difference from a number this code did not
+        // just compute.
+        let registry = initial_registry();
+        let entries = vec![binding_shaped_value(0), binding_shaped_value(1)];
+        let pinned = "sha256:84709e39088bd861c89d88d4b60053d06db1f8cc09b435e32c0ebc1ce61a147e";
+        assert_eq!(
+            scope_extension_digest_reference(&registry, 1, "sha256:abc", entries.clone()),
+            pinned
+        );
+        assert_eq!(
+            streamed_scope_extension_digest(&registry, 1, "sha256:abc", &entries),
+            pinned
+        );
+    }
+
+    fn seed_many_scenes(db: &Database, scene_count: usize) {
+        db.with_conn(|conn| {
+            for index in 0..scene_count {
+                let scene_id = format!("m{index:04}-\u{30b7}\u{30fc}\u{30f3}\u{1D4B3}");
+                conn.execute(
+                    "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+                     VALUES (?1, 'p1', 'scene', 'Scene', ?2)",
+                    params![scene_id, format!("b{index:04}")],
+                )?;
+                ensure_scene_scope_binding_in_tx(
+                    conn,
+                    "p1",
+                    &scene_id,
+                    "2026-09-13T00:00:00.000Z",
+                    crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed many scenes");
+    }
+
+    /// The Scene ids of `project_id` as the Scope authority takes them from
+    /// the nodes it reads: every `scene` node of the project.
+    fn project_scene_ids(conn: &Connection, project_id: &str) -> Result<ProjectSceneIds> {
+        let ids = conn
+            .prepare("SELECT id FROM tree_nodes WHERE project_id = ?1 AND node_type = 'scene'")?
+            .query_map([project_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ProjectSceneIds::from_unsorted(
+            ids.iter().map(String::as_str),
+        ))
+    }
+
+    fn assert_scope_extension_matches_the_value_form(db: &Database) -> (usize, usize) {
+        db.with_read_transaction(|conn| {
+            let scene_ids = project_scene_ids(conn, "p1")?;
+            let ownership = SceneOwnership::Set(&scene_ids);
+            let mut entries = Vec::new();
+            let parts = read_scope_extension_entries(conn, "p1", true, ownership, |entry| {
+                entries.push(entry);
+                Ok(())
+            })?;
+            let unavailable = entries
+                .iter()
+                .filter(|entry| entry["status"] == "unavailable")
+                .count();
+            let reference = scope_extension_digest_reference(
+                &parts.registry,
+                parts.registry_revision,
+                &parts.registry_source_token,
+                entries.clone(),
+            );
+            let collected = read_scope_extension(conn, "p1", true, ownership)?;
+            assert_eq!(collected.digest, reference);
+            assert_eq!(collected.scene_bindings, parts.scene_bindings);
+            assert_eq!(collected.scene_bindings.len(), entries.len() - unavailable);
+            let uncollected = read_scope_extension(conn, "p1", false, ownership)?;
+            assert_eq!(uncollected.digest, reference);
+            assert!(uncollected.scene_bindings.is_empty());
+            Ok((entries.len(), unavailable))
+        })
+        .expect("compare the streamed extension digest")
+    }
+
+    #[test]
+    fn the_extension_digest_of_a_real_project_equals_the_value_form() {
+        // One binding (the seeded scene).
+        let db = migrated_db();
+        assert_eq!(assert_scope_extension_matches_the_value_form(&db), (1, 0));
+
+        // No binding at all.
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM narrative_scene_scope_bindings", [])?;
+            Ok(())
+        })
+        .expect("remove the only binding");
+        assert_eq!(assert_scope_extension_matches_the_value_form(&db), (0, 0));
+
+        // Many bindings, in scene-id order.
+        let many = migrated_db();
+        seed_many_scenes(&many, 300);
+        assert_eq!(
+            assert_scope_extension_matches_the_value_form(&many),
+            (301, 0)
+        );
+    }
+
+    #[test]
+    fn the_extension_digest_equals_the_value_form_with_unavailable_and_explicit_rows() {
+        let db = migrated_db();
+        seed_many_scenes(&db, 24);
+        // An Explicit binding with Exact refs and a Character principal.
+        update_narrative_scene_scope(
+            &db,
+            NarrativeSceneScopeUpdatePayload {
+                project_id: "p1".into(),
+                scene_id: "s1".into(),
+                request_id: "scope-request-1".into(),
+                session_id: "session-1".into(),
+                event_uid: "scope-event-1".into(),
+                base_version: 1,
+                updated_at: "2026-09-13T00:02:00.000Z".into(),
+                scope: NarrativeSceneScopeUpdateV1 {
+                    schema_version: 1,
+                    compatibility_marker: NarrativeScopeCompatibilityMarkerV1::Explicit,
+                    query_identity: NarrativeSceneQueryIdentityV1 {
+                        timeline: narrative_scene_scope::NarrativeScopeConstraintV1::Exact {
+                            reference: MAIN_LINE_TIMELINE_REF.into(),
+                        },
+                        worldline: narrative_scene_scope::NarrativeScopeConstraintV1::Exact {
+                            reference: MAIN_LINE_WORLDLINE_REF.into(),
+                        },
+                        narrative_layer: narrative_scene_scope::NarrativeScopeConstraintV1::Exact {
+                            reference: MAIN_LINE_LAYER_REF.into(),
+                        },
+                    },
+                    material_constraint: default_material_constraint(),
+                    knowledge_holder: NarrativeScopePrincipalV1::Character {
+                        reference: "c1".into(),
+                    },
+                    audience: NarrativeScopePrincipalV1::Character {
+                        reference: "c1".into(),
+                    },
+                },
+            },
+        )
+        .expect("explicit scope update");
+        let before_corruption = db
+            .with_read_transaction(|conn| read_narrative_scene_scope(conn, "p1", "s1"))
+            .expect("read explicit scope");
+        assert_eq!(
+            before_corruption.binding.compatibility_marker,
+            NarrativeScopeCompatibilityMarkerV1::Explicit
+        );
+        let (total, unavailable) = assert_scope_extension_matches_the_value_form(&db);
+        assert_eq!((total, unavailable), (25, 0));
+
+        // Rows that fail a check become `unavailable` entries holding a digest
+        // of the raw row: a broken JSON column, a wrong source token, a text
+        // version, a REAL and a BLOB in text columns, a binding of a note, and
+        // a binding whose Scene is missing.
+        db.with_conn(|conn| {
+            // The table's CHECKs and foreign keys keep a healthy database
+            // from holding such rows; a damaged one can.
+            conn.execute("PRAGMA foreign_keys = OFF", [])?;
+            conn.execute("PRAGMA ignore_check_constraints = ON", [])?;
+            let ids: Vec<String> = conn
+                .prepare(
+                    "SELECT scene_id FROM narrative_scene_scope_bindings
+                      WHERE project_id = 'p1' AND scene_id LIKE 'm%' ORDER BY scene_id",
+                )?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            conn.execute(
+                "UPDATE narrative_scene_scope_bindings SET query_identity_json = 'not json'
+                  WHERE scene_id = ?1",
+                params![ids[0]],
+            )?;
+            conn.execute(
+                "UPDATE narrative_scene_scope_bindings SET source_token = 'sha256:00'
+                  WHERE scene_id = ?1",
+                params![ids[1]],
+            )?;
+            conn.execute(
+                "UPDATE narrative_scene_scope_bindings SET version = 'x' WHERE scene_id = ?1",
+                params![ids[2]],
+            )?;
+            conn.execute(
+                "UPDATE narrative_scene_scope_bindings SET scene_incarnation_id = 1.5
+                  WHERE scene_id = ?1",
+                params![ids[3]],
+            )?;
+            conn.execute(
+                "UPDATE narrative_scene_scope_bindings SET audience_json = x'00ff10'
+                  WHERE scene_id = ?1",
+                params![ids[4]],
+            )?;
+            conn.execute(
+                "UPDATE tree_nodes SET node_type = 'note' WHERE id = ?1",
+                params![ids[5]],
+            )?;
+            conn.execute("DELETE FROM tree_nodes WHERE id = ?1", params![ids[6]])?;
+            Ok(())
+        })
+        .expect("corrupt rows");
+        let (total, unavailable) = assert_scope_extension_matches_the_value_form(&db);
+        assert_eq!(total, 25);
+        assert_eq!(unavailable, 7);
+    }
+
+    #[test]
+    fn the_extension_entries_keep_the_base_loops_shapes_for_valid_and_broken_rows() {
+        let db = migrated_db();
+        seed_many_scenes(&db, 8);
+        db.with_conn(|conn| {
+            conn.execute("PRAGMA foreign_keys = OFF", [])?;
+            conn.execute("PRAGMA ignore_check_constraints = ON", [])?;
+            let ids: Vec<String> = conn
+                .prepare(
+                    "SELECT scene_id FROM narrative_scene_scope_bindings
+                      WHERE project_id = 'p1' AND scene_id LIKE 'm%' ORDER BY scene_id",
+                )?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            conn.execute("UPDATE narrative_scene_scope_bindings SET query_identity_json = 'not json' WHERE scene_id = ?1", params![ids[0]])?;
+            conn.execute("UPDATE narrative_scene_scope_bindings SET source_token = 'sha256:00' WHERE scene_id = ?1", params![ids[1]])?;
+            conn.execute("UPDATE narrative_scene_scope_bindings SET version = 'x' WHERE scene_id = ?1", params![ids[2]])?;
+            conn.execute("UPDATE narrative_scene_scope_bindings SET scene_incarnation_id = 1.5 WHERE scene_id = ?1", params![ids[3]])?;
+            conn.execute("UPDATE narrative_scene_scope_bindings SET audience_json = x'00ff10' WHERE scene_id = ?1", params![ids[4]])?;
+            conn.execute("UPDATE tree_nodes SET node_type = 'note' WHERE id = ?1", params![ids[5]])?;
+            conn.execute("DELETE FROM tree_nodes WHERE id = ?1", params![ids[6]])?;
+            Ok(())
+        })
+        .expect("corrupt rows");
+        let entries = db
+            .with_read_transaction(|conn| {
+                let scene_ids = project_scene_ids(conn, "p1")?;
+                let mut entries = Vec::new();
+                read_scope_extension_entries(
+                    conn,
+                    "p1",
+                    false,
+                    SceneOwnership::Set(&scene_ids),
+                    |entry| {
+                        entries.push(entry);
+                        Ok(())
+                    },
+                )?;
+                Ok(entries)
+            })
+            .expect("entries");
+        // The per-row values that are generated (incarnation id, source token)
+        // are read back with plain SQL; every other value, and the shape of
+        // each expected entry, is written out by hand from the base loop
+        // (`7edc29ba`): a binding is `serde_json::to_value(binding)`, a row
+        // that fails a check is `{sceneId, status: "unavailable", rawDigest}`
+        // with `rawDigest` the canonical digest of the 13-column raw row.
+        let generated = db
+            .with_conn(|conn| {
+                let mut statement = conn.prepare(
+                    "SELECT scene_id, CAST(scene_incarnation_id AS TEXT), source_token
+                       FROM narrative_scene_scope_bindings ORDER BY scene_id",
+                )?;
+                let rows = statement
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .expect("generated values");
+        assert_eq!(generated.len(), 9);
+        let generated_of = |scene_id: &str| {
+            generated
+                .iter()
+                .find(|(id, _, _)| id == scene_id)
+                .map(|(_, incarnation, token)| (incarnation.clone(), token.clone()))
+                .expect("scene row")
+        };
+        let query_identity_text = r#"{"timeline":{"kind":"unresolved","reason":"legacy-axis-unknown"},"worldline":{"kind":"unresolved","reason":"legacy-axis-unknown"},"narrativeLayer":{"kind":"unresolved","reason":"legacy-axis-unknown"}}"#;
+        let material_constraint_text = r#"{"timeline":{"kind":"any"},"worldline":{"kind":"any"},"narrativeLayer":{"kind":"any"}}"#;
+        let reader_text = r#"{"kind":"reader"}"#;
+        let unavailable = |scene_id: &str, overrides: &[(&str, Value)], scene_owned: i64| {
+            let (incarnation, token) = generated_of(scene_id);
+            let mut raw = json!({
+                "sceneId": {"type": "text", "value": scene_id},
+                "sceneIncarnationId": {"type": "text", "value": incarnation},
+                "compatibilityMarker": {"type": "text", "value": "unknown"},
+                "queryIdentity": {"type": "text", "value": query_identity_text},
+                "materialConstraint": {"type": "text", "value": material_constraint_text},
+                "knowledgeHolder": {"type": "text", "value": reader_text},
+                "version": {"type": "integer", "value": 1},
+                "audience": {"type": "text", "value": reader_text},
+                "sourceToken": {"type": "text", "value": token},
+                "updatedAt": {"type": "text", "value": "2026-09-13T00:00:00.000Z"},
+                "sceneOwned": {"type": "integer", "value": scene_owned},
+                "knowledgeHolderOwned": {"type": "integer", "value": 0},
+                "audienceOwned": {"type": "integer", "value": 0},
+            });
+            for (key, value) in overrides {
+                raw[*key] = value.clone();
+            }
+            json!({
+                "sceneId": scene_id,
+                "status": "unavailable",
+                "rawDigest": grimodex_core::canonical_json_digest(&raw).expect("raw digest"),
+            })
+        };
+        let binding = |scene_id: &str| {
+            let (incarnation, token) = generated_of(scene_id);
+            json!({
+                "schemaVersion": 1,
+                "projectId": "p1",
+                "sceneId": scene_id,
+                "sceneIncarnationId": incarnation,
+                "compatibilityMarker": "unknown",
+                "queryIdentity": {
+                    "timeline": {"kind": "unresolved", "reason": "legacy-axis-unknown"},
+                    "worldline": {"kind": "unresolved", "reason": "legacy-axis-unknown"},
+                    "narrativeLayer": {"kind": "unresolved", "reason": "legacy-axis-unknown"},
+                },
+                "materialConstraint": {
+                    "timeline": {"kind": "any"},
+                    "worldline": {"kind": "any"},
+                    "narrativeLayer": {"kind": "any"},
+                },
+                "knowledgeHolder": {"kind": "reader"},
+                "audience": {"kind": "reader"},
+                "version": 1,
+                "sourceToken": token,
+                "updatedAt": "2026-09-13T00:00:00.000Z",
+            })
+        };
+        let id = |index: usize| format!("m{index:04}-\u{30b7}\u{30fc}\u{30f3}\u{1D4B3}");
+        let expected = vec![
+            // A broken JSON column.
+            unavailable(
+                &id(0),
+                &[(
+                    "queryIdentity",
+                    json!({"type": "text", "value": "not json"}),
+                )],
+                1,
+            ),
+            // A source token that does not match the state.
+            unavailable(
+                &id(1),
+                &[("sourceToken", json!({"type": "text", "value": "sha256:00"}))],
+                1,
+            ),
+            // A text version.
+            unavailable(
+                &id(2),
+                &[("version", json!({"type": "text", "value": "x"}))],
+                1,
+            ),
+            // A REAL written to a TEXT-affinity column is stored as text.
+            unavailable(
+                &id(3),
+                &[(
+                    "sceneIncarnationId",
+                    json!({"type": "text", "value": "1.5"}),
+                )],
+                1,
+            ),
+            // A BLOB in a text column.
+            unavailable(
+                &id(4),
+                &[("audience", json!({"type": "blob", "hex": "00ff10"}))],
+                1,
+            ),
+            // A binding of a note, and one whose Scene is missing.
+            unavailable(&id(5), &[], 0),
+            unavailable(&id(6), &[], 0),
+            // Valid rows.
+            binding(&id(7)),
+            binding("s1"),
+        ];
+        let actual = entries
+            .iter()
+            .map(|entry| serde_json::to_value(entry).expect("entry"))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
 }
+
+#[cfg(test)]
+mod parsed_scope_control_tests {
+    use super::*;
+    use grimodex_core::narrative_scope_dependency_projection::ScopeDependencyIdentity;
+
+    fn entry(
+        kind: &str,
+        key: &str,
+    ) -> super::super::human_material_basis::MaterialSourceBasisEntry {
+        super::super::human_material_basis::MaterialSourceBasisEntry {
+            source_kind: kind.into(),
+            source_key: key.into(),
+            revision_token: "sha256:token".into(),
+            revision_observed_at: None,
+        }
+    }
+
+    fn identity() -> ScopeDependencyIdentity {
+        ScopeDependencyIdentity {
+            project_id: "p1".into(),
+            run_id: "run-1".into(),
+            anchor_document_ref: "document:a".into(),
+            anchor_scene_ref: "scene:a".into(),
+            reveal_document_ref: "document:b".into(),
+            reveal_scene_ref: "scene:b".into(),
+            secret: false,
+        }
+    }
+
+    #[test]
+    fn a_projection_control_decodes_its_identity_once_exactly_as_from_source_key() {
+        let key = identity().source_key().expect("key");
+        let parsed = ParsedScopeControl::parse(&entry("scope-dependency-projection-v1", &key));
+        assert_eq!(parsed.identity, Some(identity()));
+        assert_eq!(
+            parsed.identity,
+            ScopeDependencyIdentity::from_source_key(&key).ok()
+        );
+        assert_eq!(parsed.control.source_key, key);
+    }
+
+    #[test]
+    fn an_undecodable_projection_key_has_no_identity() {
+        for key in ["", "project:scope-dependency:zz", "not-a-key", "project:a"] {
+            let parsed = ParsedScopeControl::parse(&entry("scope-dependency-projection-v1", key));
+            assert!(parsed.identity.is_none(), "key {key:?}");
+        }
+        // A key that decodes but is not canonical is rejected like before.
+        // Trailing whitespace is accepted by the JSON reader, so this key decodes,
+        // but the re-encoded canonical form differs from it.
+        let key = identity().source_key().expect("key");
+        let noncanonical = format!("{key} ");
+        let parsed =
+            ParsedScopeControl::parse(&entry("scope-dependency-projection-v1", &noncanonical));
+        assert!(parsed.identity.is_none());
+    }
+
+    #[test]
+    fn other_kinds_never_carry_an_identity_even_with_a_projection_key() {
+        let key = identity().source_key().expect("key");
+        for kind in ["project-scope-authority", "unknown-kind", ""] {
+            assert!(ParsedScopeControl::parse(&entry(kind, &key))
+                .identity
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn parse_all_keeps_the_order_and_the_entries() {
+        let key = identity().source_key().expect("key");
+        let controls = vec![
+            entry("project-scope-authority", "project:scope-authority:p1"),
+            entry("scope-dependency-projection-v1", &key),
+        ];
+        let parsed = ParsedScopeControl::parse_all(&controls);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].control, controls[0]);
+        assert_eq!(parsed[1].control, controls[1]);
+        assert!(parsed[0].identity.is_none());
+        assert!(parsed[1].identity.is_some());
+    }
+
+    fn authority(
+    ) -> grimodex_core::narrative_project_scope_authority::NarrativeProjectScopeAuthorityV1 {
+        use grimodex_core::narrative_project_scope_authority::{
+            build_narrative_project_scope_authority_v1, NarrativeProjectScopeAuthoritySceneInputV1,
+        };
+        let scenes = ["a", "b", "c"]
+            .into_iter()
+            .map(|id| NarrativeProjectScopeAuthoritySceneInputV1 {
+                scene_id: id.into(),
+                raw_story_key: None,
+            })
+            .collect::<Vec<_>>();
+        build_narrative_project_scope_authority_v1("p1", &scenes).expect("authority")
+    }
+
+    fn identity_in(
+        authority: &grimodex_core::narrative_project_scope_authority::NarrativeProjectScopeAuthorityV1,
+    ) -> ScopeDependencyIdentity {
+        ScopeDependencyIdentity {
+            anchor_scene_ref: authority.mappings[0].scene_ref.clone(),
+            reveal_scene_ref: authority.mappings[1].scene_ref.clone(),
+            ..identity()
+        }
+    }
+
+    #[test]
+    fn the_memo_answers_like_a_direct_projection_revision_comparison() {
+        use grimodex_core::narrative_scope_dependency_projection::projection_revision;
+        let authority = authority();
+        let identity = identity_in(&authority);
+        let key = identity.source_key().expect("key");
+        let token = projection_revision(&identity, &authority).expect("revision");
+        let mut memo = ProjectionRevisionMemo::default();
+        // First call computes, later calls read the memo; both give the direct answer.
+        for _ in 0..3 {
+            assert!(memo.matches(&key, &identity, &authority, &token));
+            assert!(!memo.matches(&key, &identity, &authority, "sha256:other"));
+            assert!(!memo.matches(&key, &identity, &authority, ""));
+        }
+        assert_eq!(memo.answers.len(), 1);
+    }
+
+    #[test]
+    fn the_memo_keeps_an_unprojectable_identity_as_no_match() {
+        let authority = authority();
+        let identity = ScopeDependencyIdentity {
+            anchor_scene_ref: "scene:nowhere".into(),
+            ..identity_in(&authority)
+        };
+        let key = identity.source_key().expect("key");
+        let mut memo = ProjectionRevisionMemo::default();
+        for _ in 0..2 {
+            assert!(!memo.matches(&key, &identity, &authority, "sha256:any"));
+        }
+        assert_eq!(memo.answers.get(&key), Some(&None));
+    }
+
+    #[test]
+    fn the_memo_separates_identities_by_their_control_key() {
+        use grimodex_core::narrative_scope_dependency_projection::projection_revision;
+        let authority = authority();
+        let first = identity_in(&authority);
+        let second = ScopeDependencyIdentity {
+            reveal_scene_ref: authority.mappings[2].scene_ref.clone(),
+            ..first.clone()
+        };
+        let (first_key, second_key) = (
+            first.source_key().expect("key"),
+            second.source_key().expect("key"),
+        );
+        let first_token = projection_revision(&first, &authority).expect("revision");
+        let second_token = projection_revision(&second, &authority).expect("revision");
+        assert_ne!(first_token, second_token);
+        let mut memo = ProjectionRevisionMemo::default();
+        assert!(memo.matches(&first_key, &first, &authority, &first_token));
+        assert!(!memo.matches(&second_key, &second, &authority, &first_token));
+        assert!(memo.matches(&second_key, &second, &authority, &second_token));
+        assert!(memo.matches(&first_key, &first, &authority, &first_token));
+        assert_eq!(memo.answers.len(), 2);
+    }
+}
+
+#[cfg(test)]
+#[path = "scene_scope_ownership_tests.rs"]
+mod ownership_tests;
+
+#[cfg(test)]
+#[path = "scene_scope_principal_rows_tests.rs"]
+mod principal_rows_tests;

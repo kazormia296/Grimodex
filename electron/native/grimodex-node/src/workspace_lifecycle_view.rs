@@ -7,9 +7,11 @@
 //! never serializes a workspace path, authority id, recovery candidate id, or
 //! durable Run identity.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use grimodex_db::nir1_generation::history_context::DurableWorkspaceIdentity;
 use grimodex_db::state::{PinnedWorkspaceDb, WorkspaceState};
+use grimodex_db::workspace_lifecycle::JoinedTransitionOutcome;
 use grimodex_db::AppResult;
 use grimodex_db::{
     AdmissionKind, AdmissionOutcome, AdmissionTicket, ContentEffect, ControlGeneration,
@@ -20,6 +22,10 @@ use grimodex_db::{
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::nir1_startup_barrier::{
+    Nir1StartupAdmissionGate, Nir1StartupDrainError, NIR1_STARTUP_LEASE_DRAIN_LIMIT,
+};
 
 pub(crate) const WORKSPACE_LIFECYCLE_EVENT: &str = "workspace:lifecycle-state";
 pub(crate) const WORKSPACE_LIFECYCLE_SCHEMA_VERSION: u8 = 1;
@@ -66,6 +72,8 @@ pub(crate) struct WorkspaceLifecycleView {
 pub(crate) struct WorkspaceLifecycleViewAdapter {
     core: WorkspaceLifecycleCore,
     projection: Mutex<ProjectionState>,
+    /// Observes the Core seam; opened only by the post-Ready recovery owner.
+    nir1_startup_gate: Nir1StartupAdmissionGate,
 }
 
 /// Operation-scoped terminal classification retained until the Native
@@ -106,10 +114,24 @@ impl Default for WorkspaceLifecycleViewAdapter {
 
 impl WorkspaceLifecycleViewAdapter {
     pub(crate) fn new(core: WorkspaceLifecycleCore) -> Self {
+        let nir1_startup_gate = Nir1StartupAdmissionGate::new();
+        // A failed registration leaves the gate in its initial Closed state:
+        // it never observes a Ready entry, so it can never open.
+        if let Err(error) = core.register_observer(Arc::new(nir1_startup_gate.clone())) {
+            tracing::warn!(
+                ?error,
+                "NIR-1 startup gate is not registered with the lifecycle Core; it stays Closed"
+            );
+        }
         Self {
             core,
             projection: Mutex::new(ProjectionState::default()),
+            nir1_startup_gate,
         }
+    }
+
+    pub(crate) fn nir1_startup_gate(&self) -> &Nir1StartupAdmissionGate {
+        &self.nir1_startup_gate
     }
 
     /// Return the current core snapshot for Native-only recovery decisions.
@@ -117,6 +139,17 @@ impl WorkspaceLifecycleViewAdapter {
     /// through the adapter when publishing the opaque lifecycle view.
     pub(crate) fn lifecycle_snapshot(&self) -> AppResult<grimodex_db::LifecycleSnapshot> {
         Ok(self.core.snapshot()?)
+    }
+
+    /// Values-only lifecycle evidence for failure diagnostics. The core lock
+    /// is released before this returns; an unavailable core yields `None`.
+    pub(crate) fn lifecycle_diagnostic(
+        &self,
+    ) -> Option<grimodex_db::workspace_lifecycle::LifecycleDiagnostic> {
+        self.core
+            .snapshot_with_diagnostic()
+            .ok()
+            .map(|(_, evidence)| evidence)
     }
 
     pub(crate) fn current_transition_ticket(&self) -> AppResult<Option<AdmissionTicket>> {
@@ -269,7 +302,33 @@ impl WorkspaceLifecycleViewAdapter {
         kind: AdmissionKind,
     ) -> AppResult<AdmissionOutcome> {
         let outcome = self.core.begin_transition(kind)?;
-        if let AdmissionOutcome::Admitted(ticket) = &outcome {
+        self.record_transition_admission(kind, &outcome)?;
+        Ok(outcome)
+    }
+
+    pub(crate) fn try_begin_open_transition_for_target(
+        &self,
+        locator: &str,
+        workspace_id: Option<&str>,
+        database_file_identity: Option<&str>,
+        recovery_descriptor_id: Option<RecoveryDescriptorId>,
+    ) -> AppResult<AdmissionOutcome> {
+        let outcome = self.core.begin_open_transition_for_target(
+            locator,
+            workspace_id,
+            database_file_identity,
+            recovery_descriptor_id,
+        )?;
+        self.record_transition_admission(AdmissionKind::Open, &outcome)?;
+        Ok(outcome)
+    }
+
+    fn record_transition_admission(
+        &self,
+        kind: AdmissionKind,
+        outcome: &AdmissionOutcome,
+    ) -> AppResult<()> {
+        if let AdmissionOutcome::Admitted(ticket) = outcome {
             let mut projection = self.lock_projection()?;
             projection.last_terminal_kind = None;
             if matches!(kind, AdmissionKind::Open | AdmissionKind::Restore) {
@@ -277,7 +336,7 @@ impl WorkspaceLifecycleViewAdapter {
             }
             projection.transition_ticket = Some(ticket.clone());
         }
-        Ok(outcome)
+        Ok(())
     }
 
     pub(crate) fn try_begin_transition_kind_for_recovery(
@@ -317,6 +376,20 @@ impl WorkspaceLifecycleViewAdapter {
     /// marker is released when the worker leaves the protected I/O boundary,
     /// before the supervisor publishes Join/activation.
     pub(crate) fn acquire_transition_physical_exclusive(&self) -> AppResult<WorkspaceExclusive> {
+        self.acquire_transition_physical_exclusive_with_reader_bound(
+            grimodex_db::ReaderStopBoundedWait::new(&self.core),
+        )
+    }
+
+    /// The same wait with an explicit reader-stop bound (DR-IRB-3, E7): tests
+    /// pass a shorter one. A dedicated reader that has not stopped by the
+    /// bound is forced out of the participant count (and its slot blocked)
+    /// before the next attempt, which still checks participants == 0 under
+    /// the lifecycle lock.
+    pub(crate) fn acquire_transition_physical_exclusive_with_reader_bound(
+        &self,
+        reader_wait: grimodex_db::ReaderStopBoundedWait,
+    ) -> AppResult<WorkspaceExclusive> {
         let ticket = self
             .lock_projection()?
             .transition_ticket
@@ -331,11 +404,35 @@ impl WorkspaceLifecycleViewAdapter {
             match self.core.physical_exclusive_for_ticket(&ticket) {
                 Ok(exclusive) => return Ok(exclusive),
                 Err(grimodex_db::LifecycleError::ActiveOperations) => {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    if reader_wait.poll() == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
                 }
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+
+    /// Shutdown's wait for every participant to leave, bounded for dedicated
+    /// readers (DR-IRB-3, E7). `Ok(())` once the participant count is 0.
+    /// Other participants are still awaited without a bound, as before.
+    pub(crate) async fn wait_participants_gone_for_shutdown(
+        &self,
+        reader_wait: grimodex_db::ReaderStopBoundedWait,
+    ) -> AppResult<()> {
+        loop {
+            if self.workspace_participant_count()? == 0 {
+                return Ok(());
+            }
+            if reader_wait.poll() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    /// A bounded wait for readers that starts now, on this view's core.
+    pub(crate) fn reader_stop_wait(&self) -> grimodex_db::ReaderStopBoundedWait {
+        grimodex_db::ReaderStopBoundedWait::new(&self.core)
     }
 
     /// Retire a failed initial Open/Restore without creating a descriptor that
@@ -681,16 +778,24 @@ impl WorkspaceLifecycleViewAdapter {
             // worker at this boundary. Mark that Join observation before the
             // core can publish Ready, Unchanged, or a recovery descriptor.
             self.core.mark_transition_joined(&ticket)?;
-            if self.core.shutdown_requested()? {
-                self.core.abandon_transition_for_shutdown(&ticket)?;
-                let mut projection = self.lock_projection()?;
-                projection.last_terminal_kind = None;
-                projection.transition_ticket = None;
-                // `projected_view` acquires the same mutex.  The shutdown
-                // path already owns its guard, so route through the
-                // guard-aware projector instead of attempting a recursive
-                // lock while publishing the terminal transition.
-                return self.projected_view_with_projection(&mut projection);
+            match self.core.resolve_joined_transition(&ticket)? {
+                JoinedTransitionOutcome::Shutdown => {
+                    let mut projection = self.lock_projection()?;
+                    projection.last_terminal_kind = None;
+                    projection.transition_ticket = None;
+                    // `projected_view` acquires the same mutex. The shutdown
+                    // path already owns its guard, so use the guard-aware
+                    // projector while publishing the terminal transition.
+                    return self.projected_view_with_projection(&mut projection);
+                }
+                JoinedTransitionOutcome::RecoveryRequired => {
+                    self.lock_projection()?.previous_ready_token = None;
+                    let mut projection = self.lock_projection()?;
+                    projection.last_terminal_kind = Some(LifecycleTerminalKind::RecoveryRequired);
+                    projection.transition_ticket = None;
+                    return self.projected_view_with_projection(&mut projection);
+                }
+                JoinedTransitionOutcome::Continue => {}
             }
             if !workspace.safe_mode.is_active()
                 && ticket.original_binding.is_none()
@@ -728,6 +833,27 @@ impl WorkspaceLifecycleViewAdapter {
                     .require_recovery(&ticket, ticket.original_binding.clone(), None)?;
                 self.lock_projection()?.last_terminal_kind =
                     Some(LifecycleTerminalKind::RecoveryRequired);
+            } else if has_authority
+                && self
+                    .nir1_startup_gate
+                    .drain_before_ready(ticket.operation_id, NIR1_STARTUP_LEASE_DRAIN_LIMIT)
+                    == Err(Nir1StartupDrainError::TimedOut)
+            {
+                // NIR-1 startup leases from the previous Ready entry did not
+                // drop within the limit. No lock is held while draining. Do
+                // not publish Ready over them: the transition becomes
+                // RecoveryRequired and the startup gate stays Closed. A stale
+                // drain (shutdown) falls through to the Core's own rejection;
+                // a poisoned gate stays Closed without blocking the workspace.
+                self.lock_projection()?.previous_ready_token = None;
+                let expected_binding = match ticket.original_binding.clone() {
+                    Some(binding) => binding,
+                    None => live_binding(workspace, snapshot.revision.saturating_add(1))?,
+                };
+                self.core
+                    .require_recovery(&ticket, Some(expected_binding), None)?;
+                self.lock_projection()?.last_terminal_kind =
+                    Some(LifecycleTerminalKind::RecoveryRequired);
             } else if has_authority {
                 let binding = live_binding(workspace, snapshot.revision.saturating_add(1))?;
                 // `recovery_generation` is a lifecycle revision, not an
@@ -739,6 +865,7 @@ impl WorkspaceLifecycleViewAdapter {
                     original.locator == binding.locator
                         && original.workspace_id == binding.workspace_id
                         && original.authority_instance == binding.authority_instance
+                        && original.same_main_database_file(&binding)
                 }) {
                     self.core.complete_unchanged(
                         &ticket,
@@ -965,8 +1092,12 @@ impl WorkspaceLifecycleViewAdapter {
 }
 
 fn authority_matches_live_binding(binding: &LiveBinding, authority: &PinnedWorkspaceDb) -> bool {
+    let Ok(database_file_identity) = authority.main_database_file_identity() else {
+        return false;
+    };
     if binding.authority_instance != authority.identity()
-        || binding.locator != authority.path().to_string_lossy()
+        || binding.locator.as_ref() != authority.path().to_string_lossy().as_ref()
+        || !binding.matches_main_database_file_identity(&database_file_identity)
     {
         return false;
     }
@@ -980,7 +1111,7 @@ fn authority_matches_live_binding(binding: &LiveBinding, authority: &PinnedWorks
                 .and_then(serde_json::Value::as_str)
                 .map(ToOwned::to_owned)
         });
-    workspace_id.as_deref() == Some(binding.workspace_id.as_str())
+    workspace_id.as_deref() == Some(binding.workspace_id.as_ref())
 }
 
 fn live_binding(workspace: &WorkspaceState, recovery_generation: u64) -> AppResult<LiveBinding> {
@@ -1009,16 +1140,22 @@ fn live_binding(workspace: &WorkspaceState, recovery_generation: u64) -> AppResu
                 metadata_path.display()
             )
         })?;
-    // The durable workspace identity is intentionally not exposed on the main
-    // wire.  The canonical locator and metadata id are read from the already
-    // verified authority; authority_instance still distinguishes a same-path
-    // reopen.
+    // The durable workspace and physical database identities stay internal;
+    // LiveBinding skips the latter when serialized to preserve its wire shape.
+    let database_file_identity = authority.main_database_file_identity()?;
+    // HS-1: the durable workspace identity is derived once, here, from the
+    // verified id and the OS-canonicalized root (never the lossy `locator`).
+    // Unavailable (non-Unicode or unresolvable root) is `None`, not an error.
+    let durable_workspace_identity =
+        DurableWorkspaceIdentity::from_workspace_root(&workspace_id, authority.path());
     Ok(LiveBinding::new(
-        locator.clone(),
+        locator,
         workspace_id,
         authority.identity(),
         recovery_generation.max(1),
-    ))
+    )
+    .with_main_database_file_identity(database_file_identity)
+    .with_durable_workspace_identity(durable_workspace_identity))
 }
 
 #[allow(dead_code)]
@@ -1046,7 +1183,7 @@ mod tests {
             inner: Mutex::new(None),
             safe_mode: grimodex_db::recovery::SafeModeState::default(),
             switching: grimodex_db::WorkspaceLifecycleCompatibilityView::default(),
-            open_lock: Mutex::new(()),
+            open_lock: Mutex::new(Default::default()),
         }
     }
 
@@ -1094,8 +1231,8 @@ mod tests {
         )
         .expect("workspace metadata");
         let authority = grimodex_db::state::WorkspaceAuthority::from_database_for_test(
-            grimodex_db::Database::new(std::path::Path::new(":memory:")).expect("database"),
-            path,
+            grimodex_db::Database::new(&path.join("grimodex.db")).expect("database"),
+            path.clone(),
         )
         .expect("authority");
         workspace.inner = Mutex::new(Some(grimodex_db::state::ActiveWorkspace::new(authority)));
@@ -1107,6 +1244,151 @@ mod tests {
             Some(transition_token.as_str())
         );
         assert!(ready.revision > transition.revision);
+        drop(workspace);
+        std::fs::remove_dir_all(path).expect("remove ready workspace fixture");
+    }
+
+    /// A workspace rooted at `path` whose metadata carries `id` (`None`
+    /// writes an unreadable metadata file).
+    fn identity_workspace(path: &std::path::Path, id: Option<&str>) -> WorkspaceState {
+        std::fs::create_dir_all(path.join(".grimodex")).expect("metadata directory");
+        let metadata = match id {
+            Some(id) => serde_json::json!({ "id": id }).to_string(),
+            None => "not json".to_string(),
+        };
+        std::fs::write(path.join(".grimodex/workspace.json"), metadata).expect("metadata");
+        let authority = grimodex_db::state::WorkspaceAuthority::from_database_for_test(
+            grimodex_db::Database::new(&path.join("grimodex.db")).expect("database"),
+            path.to_path_buf(),
+        )
+        .expect("authority");
+        let mut workspace = empty_workspace();
+        workspace.inner = Mutex::new(Some(grimodex_db::state::ActiveWorkspace::new(authority)));
+        workspace
+    }
+
+    fn identity_root(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("grimodex-hs1-{label}-{}", Uuid::new_v4()))
+    }
+
+    fn binding_digest(binding: &LiveBinding) -> String {
+        grimodex_core::canonical_json_digest(&serde_json::to_value(binding).expect("wire"))
+            .expect("digest")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ready_binding_identity_resolves_symlinks_and_copies_differ() {
+        let real = identity_root("ready-real");
+        let link = identity_root("ready-link");
+        let copy = identity_root("ready-copy");
+        let real_workspace = identity_workspace(&real, Some("hs1-workspace"));
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let linked_workspace = {
+            // Open the same workspace through the symlink.
+            let authority = grimodex_db::state::WorkspaceAuthority::from_database_for_test(
+                grimodex_db::Database::new(&link.join("grimodex.db")).expect("database"),
+                link.clone(),
+            )
+            .expect("authority");
+            let mut workspace = empty_workspace();
+            workspace.inner = Mutex::new(Some(grimodex_db::state::ActiveWorkspace::new(authority)));
+            workspace
+        };
+        let copied_workspace = identity_workspace(&copy, Some("hs1-workspace"));
+
+        let via_real = live_binding(&real_workspace, 1).expect("real binding");
+        let via_link = live_binding(&linked_workspace, 1).expect("linked binding");
+        let via_copy = live_binding(&copied_workspace, 1).expect("copied binding");
+        let real_identity = via_real
+            .durable_workspace_identity()
+            .expect("real identity");
+        assert_eq!(via_link.durable_workspace_identity(), Some(real_identity));
+        let copy_identity = via_copy
+            .durable_workspace_identity()
+            .expect("copy identity");
+        assert_eq!(
+            copy_identity.workspace_id_digest,
+            real_identity.workspace_id_digest
+        );
+        assert_ne!(
+            copy_identity.canonical_locator_digest,
+            real_identity.canonical_locator_digest
+        );
+        // `locator` is still the uncanonicalized admission path.
+        assert_eq!(via_link.locator.as_ref(), link.to_string_lossy().as_ref());
+
+        drop((real_workspace, linked_workspace, copied_workspace));
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&real);
+        let _ = std::fs::remove_dir_all(&copy);
+    }
+
+    #[test]
+    fn cold_reopen_keeps_identity_while_authority_instance_changes() {
+        let root = identity_root("reopen");
+        let first_workspace = identity_workspace(&root, Some("hs1-reopen"));
+        let first = live_binding(&first_workspace, 1).expect("first");
+        drop(first_workspace);
+        let second_workspace = identity_workspace(&root, Some("hs1-reopen"));
+        let second = live_binding(&second_workspace, 1).expect("second");
+
+        assert_ne!(first.authority_instance, second.authority_instance);
+        assert_ne!(binding_digest(&first), binding_digest(&second));
+        assert!(first.durable_workspace_identity().is_some());
+        assert_eq!(
+            first.durable_workspace_identity(),
+            second.durable_workspace_identity()
+        );
+        drop(second_workspace);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_binding_wire_shape_and_workspace_binding_digest_are_unchanged() {
+        let root = identity_root("wire");
+        let workspace = identity_workspace(&root, Some("hs1-wire"));
+        let binding = live_binding(&workspace, 3).expect("binding");
+        assert!(binding.durable_workspace_identity().is_some());
+
+        let wire = serde_json::to_value(&binding).expect("wire");
+        let mut keys = wire
+            .as_object()
+            .expect("object")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "authority_instance",
+                "locator",
+                "recovery_generation",
+                "workspace_id"
+            ]
+        );
+        // The digest equals one over a binding built without any identity.
+        let bare = LiveBinding::new(
+            binding.locator.to_string(),
+            binding.workspace_id.to_string(),
+            binding.authority_instance,
+            binding.recovery_generation,
+        );
+        assert_eq!(binding_digest(&binding), binding_digest(&bare));
+        assert!(!format!("{binding:?}").contains("sha256:"));
+        drop(workspace);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_without_a_readable_id_has_no_durable_identity() {
+        let root = identity_root("no-id");
+        let workspace = identity_workspace(&root, None);
+        let error = live_binding(&workspace, 1).expect_err("identity must be invalid");
+        assert!(error.to_string().contains("NEX_WORKSPACE_IDENTITY_INVALID"));
+        drop(workspace);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -252,6 +252,7 @@ function resetStore() {
     activeSceneId: "",
     activeSessionId: null,
     inputPinnedEntryIds: [],
+    agentContinuation: null,
   });
   useTreeStore.setState({ projectId: "proj-1", activeSceneId: "" });
   useProjectStore.setState({ currentProjectId: "proj-1", projects: [] });
@@ -620,6 +621,21 @@ describe("ChatPanel", () => {
     ).not.toBeInTheDocument();
   });
 
+  it.each([
+    ["output", /必要な情報を読み直して/],
+    ["limit", /新しい予算で続きを実行します/],
+  ] as const)("続行の説明は止まった理由で変わる: %s", (reason, hint) => {
+    useChatStore.setState({
+      activeSessionId: "s1",
+      agentContinuation: { sessionId: "s1", reason },
+    });
+
+    render(<ChatPanel />);
+
+    expect(screen.getByRole("button", { name: "続行" })).toBeInTheDocument();
+    expect(screen.getByText(hint)).toBeInTheDocument();
+  });
+
   it("queues approval requests and clears only the answered request", () => {
     const approval = (
       requestId: string,
@@ -717,6 +733,21 @@ describe("ChatPanel", () => {
     render(<ChatPanel />);
 
     expect(screen.getByText("接続エラー")).toBeInTheDocument();
+  });
+
+  it("shows the reason instead of the raw marker for the profile activation's AI terminal (DA-2 D-10 (a), R3-6)", () => {
+    useChatStore.setState({
+      error: "D2A_EGRESS_DENIED: profile-activation-stopped",
+    });
+
+    render(<ChatPanel />);
+
+    expect(
+      screen.getByText(
+        "外部送信の制限を有効にする処理が始まったため、AI の処理を止めました。",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/D2A_EGRESS_DENIED/)).toBeNull();
   });
 
   it("renders assistant messages as markdown", () => {

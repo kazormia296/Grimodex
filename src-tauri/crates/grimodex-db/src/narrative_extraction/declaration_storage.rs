@@ -255,7 +255,7 @@ pub fn write_dependency_declaration_set(
     db: &Database,
     request: DependencyDeclarationSetRequest,
 ) -> anyhow::Result<DependencyDeclarationSetReceipt> {
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             write_dependency_declaration_set_in_tx(conn, request)
         })
@@ -866,6 +866,12 @@ fn is_digest(value: &str) -> bool {
 }
 
 fn table_exists(conn: &Connection, table: &str) -> anyhow::Result<bool> {
+    // Inside the Graph C-query's and the Graph registration's pinned
+    // snapshots the schema cache answers without VM steps; every other caller
+    // keeps the SQL check below.
+    if let Some(present) = crate::nir1_pinned_snapshot::table_exists(conn, table)? {
+        return Ok(present);
+    }
     Ok(conn.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1

@@ -14,7 +14,10 @@ import {
 } from "./chatModelCatalog";
 import { BROWSER_DIRECT_AI_PROVIDERS } from "./browserProviderPolicy";
 import { useRuntimeCapabilities } from "@/runtime/runtimeCapabilitiesContext";
-import { isDynamicCapsStale } from "./agent/dynamicModelCaps";
+import {
+  isDynamicCapsStale,
+  registerAnthropicModelCaps,
+} from "./agent/dynamicModelCaps";
 
 /**
  * チャット入力欄のモデルピッカー(複数プロバイダ横断)用カタログ取得フック。
@@ -27,7 +30,8 @@ import { isDynamicCapsStale } from "./agent/dynamicModelCaps";
  *   キャッシュキーにも endpointId を含めて別エンドポイント同士で衝突/上書きさせない。
  * - 「設定済み」の定義:
  *   - キー必須プロバイダ(openrouter/openai/anthropic/sakana/ai-novelist)は has_api_key が true。
- *     ※ Anthropic / AI のべりすと は静的リストを返すので、キー無しでモデルを出すと送信時に
+ *     ※ Anthropic は GET /v1/models で取得し、キー無し・取得失敗のときは固定の予備を返す。
+ *       AI のべりすと は静的リストを返す。どちらもキー無しでモデルを出すと送信時に
  *       必ず失敗する → ここでキーの有無で必ずゲートする。
  *   - キー不要(ollama/openai-compatible)はモデルが 1 件以上取得できたときのみ採用
  *     (= エンドポイント未設定なら空で落ちる)。
@@ -51,6 +55,11 @@ const DYNAMIC_CAPS_PROVIDERS = new Set<AiProvider>(["openrouter", "ollama"]);
  * モデル一覧が互いを上書きしないように)。キーは `provider` または `oc:<endpointId>`。
  */
 const moduleCache = new Map<string, AiModel[]>();
+
+/** Test-only reset of the cross-open model list cache. */
+export function __resetChatModelCatalogCacheForTests(): void {
+  moduleCache.clear();
+}
 
 const cacheKeyFor = (provider: AiProvider, endpointId?: string): string => {
   if (provider === "openai-compatible") return `oc:${endpointId ?? ""}`;
@@ -126,6 +135,16 @@ export function useChatModelCatalog(open: boolean): {
           models = refreshed ?? cached ?? null;
         } else {
           models = cached ?? (await listAiModels(p));
+          if (
+            p === "anthropic" &&
+            cached === undefined &&
+            registerAnthropicModelCaps(models)
+          ) {
+            // 非 active でも、選択直後の解決が新しい live を参照できるよう通知する。
+            useAiSettingsStore.setState((state) => ({
+              modelCapsRevision: state.modelCapsRevision + 1,
+            }));
+          }
         }
         if (!models) return null;
         moduleCache.set(key, models);

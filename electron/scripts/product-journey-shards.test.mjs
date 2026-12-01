@@ -193,10 +193,10 @@ async function setupAggregateFixture(t) {
   return { bindings, dependencies, outputDirectory, root, shardDirectories };
 }
 
-test("fixed shards are disjoint and preserve catalog order within all 33 entries", () => {
+test("fixed shards are disjoint and preserve catalog order within all 37 entries", () => {
   assert.deepEqual(
     FIXED_PRODUCT_JOURNEY_SHARDS.map((ids) => ids.length),
-    [6, 4, 2, 6, 5, 6, 4],
+    [6, 4, 4, 6, 6, 7, 4],
   );
   assert.deepEqual(FIXED_PRODUCT_JOURNEY_SHARDS, [
     [
@@ -208,12 +208,17 @@ test("fixed shards are disjoint and preserve catalog order within all 33 entries
       "chat-stream-project-switch",
     ],
     [
-      "chat-stream-workspace-switch",
+      "chat-stream-folder-switch",
       "agent-stream-project-switch",
+      "chat-stream-workspace-switch",
       "agent-stream-workspace-switch",
-      "chat-stream-folder-scope",
     ],
-    ["chat-stream-codex-scope", "chat-stream-snippet-scope"],
+    [
+      "chat-stream-snippet-switch",
+      "chat-stream-codex-switch",
+      "mastra-agent-turn-gate-load-audit",
+      "chronicle-extract-current-scene-apply-reopen",
+    ],
     [
       "editor-pending-project-switch",
       "mcp-external-write-conflict",
@@ -224,12 +229,14 @@ test("fixed shards are disjoint and preserve catalog order within all 33 entries
     ],
     [
       "chronicle-extract-review-apply-reopen",
+      "chronicle-extract-edit-approve-apply-reopen",
       "codex-entity-relation-review-apply-reopen",
       "c2-5b-schema-backfill-verify",
       "c2-5b-restore-verify-rebuild-verify",
       "c2-5b-graph-digest-no-skip",
     ],
     [
+      "nir1-scene-scope-projection-acceptance",
       "c2-5b-rule-digest-no-skip",
       "c2-5b-producer-generation-no-skip",
       "c2-5b-transient-bounded-retry",
@@ -244,7 +251,7 @@ test("fixed shards are disjoint and preserve catalog order within all 33 entries
       "c2-zc-renderer-mcp-dml-denial",
     ],
   ]);
-  assert.equal(new Set(FIXED_PRODUCT_JOURNEY_SHARDS.flat()).size, 33);
+  assert.equal(new Set(FIXED_PRODUCT_JOURNEY_SHARDS.flat()).size, 37);
   assert.deepEqual(
     new Set(FIXED_PRODUCT_JOURNEY_SHARDS.flat()),
     new Set(catalogIds),
@@ -287,7 +294,7 @@ test("fixed shard runner binds its partition and private artifact directory", as
     received.journeys.map(({ id }) => id),
     FIXED_PRODUCT_JOURNEY_SHARDS[6],
   );
-  assert.equal(received.artifactJourneys.length, 33);
+  assert.equal(received.artifactJourneys.length, 37);
   assert.deepEqual(
     received.requiredJourneyIds,
     FIXED_PRODUCT_JOURNEY_SHARDS[6],

@@ -60,17 +60,15 @@ vi.mock("@/features/settings/settingsStore", () => ({
   },
 }));
 vi.mock("@/prompts/index", () => ({
-  getPromptCatalog: () => ({
-    postEffect: {
-      typoSystem:
-        "誤字脱字チェック指示。\n以下の形式の JSON オブジェクトだけを返してください: {}",
-      reviewSystem: "REVIEW",
-      consistencySystem: "CONS",
-      intraSystem: "INTRA",
-      metaStructureSystem: "META",
-      timelineConsistencySystem: "TIMELINE",
-      intentDriftSystem: "INTENT",
-    },
+  loadPostEffectPrompts: async () => ({
+    typoSystem:
+      "誤字脱字チェック指示。\n以下の形式の JSON オブジェクトだけを返してください: {}",
+    reviewSystem: "REVIEW",
+    consistencySystem: "CONS",
+    intraSystem: "INTRA",
+    metaStructureSystem: "META",
+    timelineConsistencySystem: "TIMELINE",
+    intentDriftSystem: "INTENT",
   }),
 }));
 vi.mock("@/features/post-effect/typoPayloadBuilder", () => ({

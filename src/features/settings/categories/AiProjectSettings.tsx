@@ -1,14 +1,21 @@
+import { Suspense, lazy } from "react";
 import { useTranslation } from "react-i18next";
+import { AlertTriangle } from "lucide-react";
 import { useProjectSettings } from "../hooks/useProjectSettings";
 import { useSettingBoolean } from "../useSettingControl";
 import { SettingSection } from "../components/SettingSection";
 import { SettingRow } from "../components/SettingRow";
 import { SettingTextarea } from "../components/SettingTextarea";
-import { parseAiPolicy, serializeAiPolicy } from "@/features/ai-policy/parse";
+import {
+  getAiPolicyClassification,
+  parseAiPolicy,
+  serializeAiPolicy,
+} from "@/features/ai-policy/parse";
 import { expandPreset, inferPreset } from "@/features/ai-policy/preset";
 import type { AiFeature, AiPolicyPreset } from "@/features/ai-policy/types";
 import { resolveSemanticRerankerCapability } from "@/features/chat/semanticRerankerMode";
 import { useRuntimeCapabilities } from "@/runtime/runtimeCapabilitiesContext";
+import { NIR1_LOCAL_GENERATION_UI_ENABLED } from "@/features/chat/nir1/nir1LocalGenerationAvailability";
 
 /**
  * AI タブの「プロジェクト」スコープに表示する、プロジェクト固有の AI 設定。
@@ -20,6 +27,17 @@ import { useRuntimeCapabilities } from "@/runtime/runtimeCapabilitiesContext";
  * 同じ AI タブに集約した（保存先はキー単位なので、タブ移動で挙動は変わらない）。
  * i18n キーは互換のため `settings.project.*` のまま（翻訳の移設は別途）。
  */
+
+// DD-1c (DR-DD1C-2): the local generation disclosure is a lazy chunk requested
+// only while the constant is on; while it is false the bundler drops the
+// branch, this lazy import and the chunk from the startup graph. A chunk that
+// fails to load draws nothing.
+const Nir1LocalDisclosure = /* @__PURE__ */ lazy(() =>
+  import("@/features/chat/nir1/Nir1LocalDisclosure").catch(() => ({
+    default: () => null,
+  })),
+);
+
 export function AiProjectSettings() {
   const { t } = useTranslation();
   const { project, isLoading, updateField } = useProjectSettings();
@@ -33,6 +51,9 @@ export function AiProjectSettings() {
   if (isLoading || !project) return null;
 
   const currentPolicy = parseAiPolicy(project.aiPolicy);
+  // 壊れた値では書き込みが止まる。プリセットを選び直すと保存し直されて直る。
+  const policyDamaged =
+    getAiPolicyClassification(project.aiPolicy).state === "invalid";
   const rerankerCapability = resolveSemanticRerankerCapability({
     language: project.language,
     electronRuntime:
@@ -62,6 +83,23 @@ export function AiProjectSettings() {
   return (
     <>
       <SettingSection title={t("settings.project.aiPolicy", "AI使用ポリシー")}>
+        {policyDamaged && (
+          <p
+            role="alert"
+            className="mb-2 flex items-start gap-1.5 rounded-md bg-destructive/10 px-2 py-1.5 text-xs text-destructive"
+          >
+            <AlertTriangle
+              className="mt-0.5 h-3.5 w-3.5 shrink-0"
+              aria-hidden
+            />
+            {t("aiPolicy.disabledReason.invalidPolicy")}
+          </p>
+        )}
+        {NIR1_LOCAL_GENERATION_UI_ENABLED && (
+          <Suspense fallback={null}>
+            <Nir1LocalDisclosure placement={2} />
+          </Suspense>
+        )}
         <SettingRow
           label={t("settings.project.aiPolicyPreset", "プリセット")}
           description={t(

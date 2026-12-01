@@ -10,12 +10,13 @@ import {
   realpathSync,
   rmSync,
 } from "node:fs";
-import { createServer } from "node:http";
+import { closeMockServer as closeServer, startMockServer } from "./mock-http.mjs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { placeRestrictedProfile } from "./profile-activation-helper.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -44,11 +45,13 @@ process.on("exit", () => {
   for (const root of roots) rmSync(root, { recursive: true, force: true });
 });
 
-function makeBackend() {
+function makeBackend({ restricted = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), "grimodex-node-ai-3b-"));
   roots.push(root);
   const appDataDir = join(root, "app-data");
   mkdirSync(appDataDir, { recursive: true });
+  // DA-2 (D-7): a restricted state file, not an activation.
+  if (restricted) placeRestrictedProfile(appDataDir);
   const events = [];
   const backend = new Backend(appDataDir);
   backend.onEvent((channel, payload) => events.push({ channel, payload }));
@@ -128,22 +131,6 @@ async function auditedArgs(
   };
 }
 
-function startMockServer(handler) {
-  return new Promise((resolve, reject) => {
-    const server = createServer(handler);
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      server.off("error", reject);
-      const { port } = server.address();
-      resolve({ server, baseUrl: `http://127.0.0.1:${port}` });
-    });
-  });
-}
-
-function closeServer(server) {
-  return new Promise((resolve) => server.close(resolve));
-}
-
 async function readJson(req) {
   let raw = "";
   for await (const chunk of req) raw += chunk.toString();
@@ -177,8 +164,27 @@ async function waitForEvent(events, channel, timeoutMs = 5000) {
   }
 }
 
+function withTimeout(promise, label, timeoutMs = 5000) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`${label} timeout`)),
+        timeoutMs,
+      );
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 function sseFrame(value) {
   return `data: ${JSON.stringify(value)}\n\n`;
+}
+
+// renderer は本文がこの印だけの失敗を停止とみなす（chatStreamTransport）。
+function isStoppedByUser(error) {
+  assert.equal(error.message, "AI_REQUEST_STOPPED_BY_USER");
+  return true;
 }
 
 test("saveAiSettings → getAiSettings が同じappDataパスでroundtripする", async () => {
@@ -331,6 +337,272 @@ test("sendAgentMessage は unresolved tool protocol をN-API境界で拒否す�
     backend.sendAgentMessage(args, settings, "sk-agent"),
     /failed to deserialize args|unknown variant.*auto/,
   );
+});
+
+test("abortChatStream は実行中の agent request を切断し、次の送信を許す", async () => {
+  let requestCount = 0;
+  let requestReceived;
+  let connectionClosed;
+  const received = new Promise((resolve) => {
+    requestReceived = resolve;
+  });
+  const closed = new Promise((resolve) => {
+    connectionClosed = resolve;
+  });
+  const { server, baseUrl } = await startMockServer((req, res) => {
+    const requestNumber = ++requestCount;
+    if (requestNumber === 1) res.once("close", connectionClosed);
+    req.resume();
+    req.once("end", () => {
+      if (requestNumber === 1) {
+        requestReceived();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          choices: [{ finish_reason: "stop", message: { content: "done" } }],
+          usage: { prompt_tokens: 1, completion_tokens: 1 },
+        }),
+      );
+    });
+  });
+  let firstSend = Promise.resolve();
+  try {
+    const { backend, root } = makeBackend();
+    const settings = settingsWithEndpoints(baseUrl, baseUrl);
+    const args = await auditedArgs(
+      backend,
+      root,
+      {
+        messages: [{ role: "user", content: "wait" }],
+        tools: [],
+        provider: "openai-compatible",
+        model: "agent-model",
+        resolvedToolProtocol: "native",
+      },
+      "napi_agent_abort",
+    );
+    firstSend = withTimeout(
+      assert.rejects(
+        backend.sendAgentMessage(args, settings, "sk-agent"),
+        isStoppedByUser,
+      ),
+      "stopped agent send",
+    );
+
+    await withTimeout(received, "mock request arrival");
+    assert.equal(
+      await withTimeout(
+        backend.abortChatStream(args.auditContext.executionId),
+        "agent abort",
+      ),
+      true,
+    );
+    await withTimeout(firstSend, "stopped agent send");
+    await withTimeout(closed, "provider connection close");
+
+    const nextArgs = await auditedArgs(
+      backend,
+      root,
+      {
+        messages: [{ role: "user", content: "continue" }],
+        tools: [],
+        provider: "openai-compatible",
+        model: "agent-model",
+        resolvedToolProtocol: "native",
+      },
+      "napi_agent_after_abort",
+    );
+    const next = JSON.parse(
+      await withTimeout(
+        backend.sendAgentMessage(nextArgs, settings, "sk-agent"),
+        "send after abort",
+      ),
+    );
+    assert.equal(next.blocks[0].content, "done");
+    assert.equal(requestCount, 2);
+  } finally {
+    await closeServer(server);
+    await firstSend;
+  }
+});
+
+test("shutdown keeps an admitted agent request alive and waits for it before returning Closed", async () => {
+  const received = Promise.withResolvers();
+  const { server, baseUrl } = await startMockServer((req, res) => {
+    req.resume();
+    req.once("end", () => received.resolve(res));
+  });
+  let send;
+  let shutdown;
+  try {
+    const { backend, root } = makeBackend();
+    const args = await auditedArgs(
+      backend,
+      root,
+      {
+        messages: [{ role: "user", content: "wait" }],
+        tools: [],
+        provider: "openai-compatible",
+        model: "agent-model",
+        resolvedToolProtocol: "native",
+      },
+      "napi_agent_shutdown",
+    );
+    send = backend.sendAgentMessage(
+      args,
+      settingsWithEndpoints(baseUrl, baseUrl),
+      "",
+    );
+    const response = await withTimeout(
+      Promise.race([
+        received.promise,
+        send.then(() =>
+          assert.fail("send completed before the server received it"),
+        ),
+      ]),
+      "loopback request arrival",
+    );
+
+    shutdown = backend.shutdownWorkspaceLifecycle().then((wire) => {
+      assert.ok(
+        response.writableEnded,
+        "Closed while the provider response was held",
+      );
+      return JSON.parse(wire);
+    });
+    // The audited workspace was Ready. Observe Native's shutdown transition
+    // while the admitted request still holds its workspace participant.
+    const observeShutdown = async () => {
+      while (!response.destroyed) {
+        const { status } = JSON.parse(
+          await backend.getWorkspaceLifecycleView(),
+        );
+        if (status === "transition") return;
+        assert.equal(status, "ready");
+      }
+      assert.fail("shutdown broke the admitted connection");
+    };
+    await withTimeout(
+      Promise.race([observeShutdown(), shutdown]),
+      "Native shutdown transition",
+    );
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(
+      JSON.stringify({
+        choices: [{ finish_reason: "stop", message: { content: "done" } }],
+        usage: { prompt_tokens: 1, completion_tokens: 1 },
+      }),
+    );
+    assert.equal(
+      JSON.parse(await withTimeout(send, "agent completion")).blocks[0].content,
+      "done",
+    );
+    const closed = await withTimeout(shutdown, "Native Closed receipt");
+    assert.equal(closed.status, "closed");
+    const cached = await withTimeout(
+      backend.shutdownWorkspaceLifecycle(),
+      "cached Closed",
+    );
+    assert.deepEqual(JSON.parse(cached), closed);
+  } finally {
+    await closeServer(server);
+    await withTimeout(
+      Promise.allSettled([send, shutdown]),
+      "shutdown fixture cleanup",
+    );
+  }
+});
+
+test("先行するabortChatStream は後続 agent request を送信しない", async () => {
+  let requestCount = 0;
+  const { server, baseUrl } = await startMockServer((_req, res) => {
+    requestCount += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        choices: [
+          { finish_reason: "stop", message: { content: "unexpected" } },
+        ],
+      }),
+    );
+  });
+  try {
+    const { backend, root } = makeBackend();
+    const settings = settingsWithEndpoints(baseUrl, baseUrl);
+    const args = await auditedArgs(
+      backend,
+      root,
+      {
+        messages: [{ role: "user", content: "do not send" }],
+        tools: [],
+        provider: "openai-compatible",
+        model: "agent-model",
+        resolvedToolProtocol: "native",
+      },
+      "napi_agent_pre_abort",
+    );
+    assert.equal(
+      await withTimeout(
+        backend.abortChatStream(args.auditContext.executionId),
+        "pre-abort",
+      ),
+      false,
+    );
+    await withTimeout(
+      assert.rejects(
+        backend.sendAgentMessage(args, settings, "sk-agent"),
+        isStoppedByUser,
+      ),
+      "pre-aborted agent send",
+    );
+    assert.equal(requestCount, 0);
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test("provider error 後の abortChatStream は速やかに返る", async () => {
+  let requestCount = 0;
+  const { server, baseUrl } = await startMockServer((_req, res) => {
+    requestCount += 1;
+    res.writeHead(500, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: "provider boom" } }));
+  });
+  try {
+    const { backend, root } = makeBackend();
+    const settings = settingsWithEndpoints(baseUrl, baseUrl);
+    const args = await auditedArgs(
+      backend,
+      root,
+      {
+        messages: [{ role: "user", content: "fail" }],
+        tools: [],
+        provider: "openai-compatible",
+        model: "agent-model",
+        resolvedToolProtocol: "native",
+      },
+      "napi_agent_provider_error",
+    );
+    await withTimeout(
+      assert.rejects(
+        backend.sendAgentMessage(args, settings, "sk-agent"),
+        /500/,
+      ),
+      "provider error",
+    );
+    assert.equal(requestCount, 1);
+    assert.equal(
+      await withTimeout(
+        backend.abortChatStream(args.auditContext.executionId),
+        "abort after error",
+      ),
+      true,
+    );
+  } finally {
+    await closeServer(server);
+  }
 });
 
 test("listAiModels はendpoint overrideを使い、空キーならAuthorizationを付けない", async () => {
@@ -605,9 +877,8 @@ test("restricted Native inline/agent/model/connection families reject before loc
     res.writeHead(500).end();
   });
   try {
-    const { backend, root } = makeBackend();
-    await backend.initializeProfileEgress();
-    const status = JSON.parse(await backend.activateProfileEgress());
+    const { backend, root } = makeBackend({ restricted: true });
+    const status = JSON.parse(await backend.initializeProfileEgress());
     const workspace = join(root, "workspace");
     await backend.openWorkspace(workspace);
     const expectedWorkspacePath = realpathSync(workspace);
@@ -679,10 +950,8 @@ test("restricted Native inline/agent/model/connection families reject before loc
 
 test("inline abortはinlineだけを停止し、同時実行chatを止めない", async () => {
   const responses = new Map();
-  let markBothStarted;
-  const bothStarted = new Promise((resolve) => {
-    markBothStarted = resolve;
-  });
+  const streams = [];
+  let streamFailure;
   const { server, baseUrl } = await startMockServer(async (req, res) => {
     const body = await readJson(req);
     responses.set(body.model, res);
@@ -690,7 +959,6 @@ test("inline abortはinlineだけを停止し、同時実行chatを止めない"
     res.write(
       sseFrame({ choices: [{ delta: { content: `${body.model}-first` } }] }),
     );
-    if (responses.size === 2) markBothStarted();
   });
   try {
     const { backend, events, root } = makeBackend();
@@ -714,18 +982,17 @@ test("inline abortはinlineだけを停止し、同時実行chatを止めない"
       "napi_concurrent_inline_stream",
       { stream: true },
     );
-    const chat = backend.sendChatMessageStream(
-      chatArgs,
-      settings,
-      "",
-    );
-    const inline = backend.sendInlineAiStream(
-      inlineArgs,
-      settings,
-      "",
-    );
+    // Observe each rejection immediately, but rethrow it after both streams settle.
+    streams.push(backend.sendChatMessageStream(chatArgs, settings, "").then(
+      () => undefined,
+      (error) => { streamFailure ??= { error }; },
+    ));
+    streams.push(backend.sendInlineAiStream(inlineArgs, settings, "").then(
+      () => undefined,
+      (error) => { streamFailure ??= { error }; },
+    ));
 
-    await bothStarted;
+    // Initial chunks prove both requests started through the existing bounded waits.
     await waitForEvent(events, "chat:stream-chunk");
     await waitForEvent(events, "inline-ai:stream-chunk");
     assert.equal(await backend.abortInlineAiStream(inlineArgs.streamId), true);
@@ -740,7 +1007,8 @@ test("inline abortはinlineだけを停止し、同時実行chatを止めない"
     chatResponse.write("data: [DONE]\n\n");
     chatResponse.end();
 
-    await Promise.all([chat, inline]);
+    await Promise.all(streams);
+    if (streamFailure) throw streamFailure.error;
     const inlineDone = JSON.parse(
       (await waitForEvent(events, "inline-ai:stream-done")).payload,
     );
@@ -762,7 +1030,12 @@ test("inline abortはinlineだけを停止し、同時実行chatを止めない"
     assert.equal(chatText, "chat-model-first-second");
   } finally {
     for (const response of responses.values()) response.end();
-    await closeServer(server);
+    try {
+      await closeServer(server);
+    } finally {
+      await Promise.all(streams);
+      if (streamFailure) throw streamFailure.error;
+    }
   }
 });
 

@@ -219,11 +219,11 @@ pub fn restore_backup_core(
 /// replacement without recursively locking `restore_backup_core`.
 pub fn restore_backup_core_with_open_lock(
     ws_state: &WorkspaceState,
-    _open_guard: &std::sync::MutexGuard<'_, ()>,
+    open_guard: &std::sync::MutexGuard<'_, crate::open::WorkspaceMaintenanceOwner>,
     file_name: &str,
     on_reopened: impl FnOnce(),
 ) -> AppResult<()> {
-
+    open_guard.check_admission()?;
     let ws_path = {
         let inner = ws_state.inner.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
         inner
@@ -422,7 +422,7 @@ fn write_restore_session_marker(workspace: &Path, marker: &RestoreSessionMarker)
         serde_json::to_writer_pretty(&mut file, marker).map_err(anyhow::Error::from)?;
         file.sync_all().map_err(anyhow::Error::from)?;
     }
-    std::fs::rename(&tmp, &path).map_err(anyhow::Error::from)?;
+    crate::fs_replace::rename_replace_with_retry(&tmp, &path).map_err(anyhow::Error::from)?;
     // Best-effort directory fsync so the rename is durable across crash.
     if let Ok(dir) = File::open(&backups) {
         let _ = dir.sync_all();
@@ -430,9 +430,47 @@ fn write_restore_session_marker(workspace: &Path, marker: &RestoreSessionMarker)
     Ok(())
 }
 
+/// The recovery picker accepts completed .db files. Reserve a private sibling
+/// with a different extension until the scrubbed SQLite image is sealed.
+pub(crate) struct PendingSnapshot {
+    pub(crate) path: PathBuf,
+}
+
+impl PendingSnapshot {
+    pub(crate) fn create(destination: &Path) -> anyhow::Result<Self> {
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        // SQLite also appends journal suffixes. Keep the staging name independent
+        // of the final name, which can already contain a migration ID.
+        let (path, _file) = reserve_unique_file(&mut options, || {
+            destination.with_file_name(format!("{}.tmp", uuid::Uuid::new_v4().simple()))
+        })?;
+        Ok(Self { path })
+    }
+
+    pub(crate) fn publish(self, destination: &Path) -> anyhow::Result<()> {
+        crate::migration_supervisor::seal_sqlite_image(&self.path)?;
+        atomic_replace(&self.path, destination)?;
+        Ok(())
+    }
+}
+
+impl Drop for PendingSnapshot {
+    fn drop(&mut self) {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            cleanup_path_best_effort(&sidecar(&self.path, suffix));
+        }
+        cleanup_path_best_effort(&self.path);
+    }
+}
+
 /// Capture a persistent pre-restore safety artifact **before** mutating live
-/// sidecars. Prefer a logical VACUUM INTO snapshot (WAL frames included); fall
-/// back to a raw db+wal+shm forensic bundle when SQLite cannot open the live image.
+/// sidecars. Preserve raw db+wal+shm only when the source itself is corrupt.
+/// A busy source or a failure in the scratch/output filesystem leaves live intact.
 pub fn create_persistent_live_safety_artifact(
     workspace: &Path,
     db_path: &Path,
@@ -442,38 +480,66 @@ pub fn create_persistent_live_safety_artifact(
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%3f");
 
     let logical = backups_dir.join(format!("grimodex-pre-restore-{stamp}.db"));
-    match vacuum_live_into(db_path, &logical) {
-        Ok(_) => {
-            sync_path(&logical)?;
-            verify_sqlite_ok(&logical)?;
+    let pending = PendingSnapshot::create(&logical)?;
+    let logical_result =
+        capture_live_snapshot(db_path).and_then(|snapshot| snapshot.write_scrubbed(&pending.path));
+    match logical_result {
+        Ok(()) => {
+            // SQLite skips loading CHECK expressions for a read-only B-tree.
+            // Include those checks on our private output before publication.
+            verify_sqlite_with_flags(&pending.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            pending.publish(&logical)?;
             Ok(LiveSafetyArtifact::LogicalDb { path: logical })
         }
-        Err(logical_error) => {
-            cleanup_path_best_effort(&logical);
+        Err(error)
+            if error
+                .downcast_ref::<rusqlite::Error>()
+                .is_some_and(sqlite_corruption)
+                && source_corruption_confirmed(db_path) =>
+        {
+            drop(pending);
             tracing::warn!(
-                "restore: logical live safety snapshot failed ({logical_error}); writing forensic bundle"
+                "restore: source integrity check confirmed corruption after logical snapshot failed ({error}); writing forensic bundle"
             );
             let dir = backups_dir.join(format!("grimodex-pre-restore-{stamp}.forensic"));
             std::fs::create_dir_all(&dir).map_err(anyhow::Error::from)?;
             copy_raw_sqlite_forensic_bundle(db_path, &dir)?;
             Ok(LiveSafetyArtifact::ForensicBundle { dir })
         }
+        Err(error) => Err(error.into()),
     }
 }
 
-fn vacuum_live_into(db_path: &Path, dest: &Path) -> AppResult<()> {
-    // Do **not** TRUNCATE-checkpoint the live DB first — callers must keep
-    // WAL-only commits recoverable on live until after this snapshot succeeds.
-    let conn = rusqlite::Connection::open(db_path).map_err(anyhow::Error::from)?;
-    if dest.exists() {
-        std::fs::remove_file(dest).map_err(anyhow::Error::from)?;
+fn sqlite_corruption(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+    )
+}
+
+/// A failure while copying cannot establish whether the source or destination
+/// failed. Check the source independently, only on the error path. In
+/// particular BUSY, IOERR, FULL or an inaccessible path do not prove corruption.
+fn source_corruption_confirmed(path: &Path) -> bool {
+    let check =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|conn| {
+                conn.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
+            });
+    match check {
+        // SQLite prefixes B-tree integrity errors with the database name.
+        // Row constraint failures and unknown reports do not establish damage.
+        Ok(report) => report.starts_with("*** in database main ***\n"),
+        Err(error) => sqlite_corruption(&error),
     }
-    let dest_str = dest
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("safety artifact path is not valid UTF-8"))?;
-    conn.execute("VACUUM INTO ?1", rusqlite::params![dest_str])
-        .map_err(anyhow::Error::from)?;
-    Ok(())
+}
+
+fn capture_live_snapshot(db_path: &Path) -> anyhow::Result<crate::SnapshotCopy> {
+    // The backup API includes committed WAL frames in the same read snapshot.
+    // The persistent safety copy is written only after scrubbing this image.
+    let conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    crate::SnapshotCopy::capture(&conn)
 }
 
 fn copy_raw_sqlite_forensic_bundle(db_path: &Path, dir: &Path) -> AppResult<()> {
@@ -591,12 +657,30 @@ pub fn install_staged_workspace_db(
                 anyhow::anyhow!("NEX_C2ZC_RESTORE_CANDIDATE_MARKER_READ_FAILED: {error}")
             })?;
         ensure_restore_c2zc_authority_not_downgraded(live_c2zc_marker, staged_c2zc_marker)?;
+        // A restore never carries an author's body declaration into the
+        // workspace (CB-1): clear the two declaration columns of every
+        // project before the image can become current.
+        crate::narrative_extraction::scene_body_declaration::clear_all_scene_body_declarations_for_staged_restore(
+            &staged_database,
+        )
+        .map_err(|error| anyhow::anyhow!("RESTORE_DECLARATION_CLEAR_FAILED: {error}"))?;
         ensure_restore_epochs_for_workspace(&staged_database, &restore_identity)
             .map_err(|error| anyhow::anyhow!("RESTORE_EPOCH_MINT_FAILED: {error}"))?;
+        // The staged image becomes a different database file for every reader of
+        // the commit sequence, and the sequence can return to a value it held
+        // before. Rotate the lineage here — after `preflight_candidate` migrated
+        // the staged copy (so the clock and lineage tables exist even for an old
+        // backup) and before the live image is replaced — so restoring the same
+        // backup twice still yields a distinct lineage each time (DR-DBC-3).
+        staged_database
+            .with_conn(|conn| crate::write_clock::rotate_db_lineage(conn).map(drop))
+            .map_err(|error| anyhow::anyhow!("RESTORE_LINEAGE_ROTATE_FAILED: {error}"))?;
         if let Err(error) = staged_database.rebuild_fts_if_stale() {
             tracing::warn!("restore: staged FTS rebuild after Epoch mint failed: {error}");
         }
         drop(staged_database);
+        // Scrub before sealing the candidate and recording the installed digest.
+        crate::agent_runs::scrub_snapshot_copy(staged_plain)?;
         crate::migration_supervisor::seal_sqlite_image(staged_plain)
             .map_err(|error| anyhow::anyhow!("RESTORE_STAGED_EPOCH_SEAL_FAILED: {error}"))?;
         crate::migration_supervisor::installed_image_token_from_sealed(
@@ -638,6 +722,23 @@ pub fn install_staged_workspace_db(
             let mut inner = ws_state.inner.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
             *inner = Some(old);
             return Err(error);
+        }
+
+        // DR-DBC-1: the background WAL checkpointer holds its own SQLite
+        // connection to the live file. Close it explicitly before the safety
+        // copy, the live seal and the atomic replace; dropping `old` below
+        // would also stop it, but restore must not depend on drop order.
+        // 終了の証拠（スレッドの終了）が取れないまま先へ進まない：TimedOut なら、専用の
+        // 接続が live file に生きたまま安全複製・seal・置換を行うことになるので、中止して
+        // 元の authority を戻す。
+        if old.authority.db().stop_background_checkpoint()
+            == crate::background_checkpoint::StopOutcome::TimedOut
+        {
+            let mut inner = ws_state.inner.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
+            *inner = Some(old);
+            return Err(AppError::Anyhow(anyhow::anyhow!(
+                "RESTORE_BACKGROUND_CHECKPOINT_STOP_TIMEOUT: the background WAL checkpoint did not stop in time; restore aborted before touching the live database"
+            )));
         }
 
         // Best-effort user-visible gzip remains optional; mandatory WAL-preserving
@@ -1434,6 +1535,36 @@ fn park_restore_failpoint_if_requested(point: RestoreFailpoint) -> AppResult<()>
     }
 }
 
+#[cfg(feature = "test-failpoints")]
+thread_local! {
+    static RESTORE_HANDOFF_PATHS: std::cell::RefCell<Option<(PathBuf, PathBuf)>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+/// Bind the test rendezvous only to this synchronous restore thread. Other
+/// tests and child processes must not inherit its paths through global env.
+#[cfg(feature = "test-failpoints")]
+#[doc(hidden)]
+pub fn with_restore_handoff_for_test<T>(
+    ready_path: &Path,
+    continue_path: &Path,
+    operation: impl FnOnce() -> T,
+) -> T {
+    struct ClearHandoff;
+    impl Drop for ClearHandoff {
+        fn drop(&mut self) {
+            RESTORE_HANDOFF_PATHS.with(|paths| *paths.borrow_mut() = None);
+        }
+    }
+    RESTORE_HANDOFF_PATHS.with(|paths| {
+        assert!(paths.borrow().is_none(), "restore handoff already bound");
+        *paths.borrow_mut() = Some((ready_path.to_path_buf(), continue_path.to_path_buf()));
+    });
+    let _clear = ClearHandoff;
+    operation()
+}
+
 /// Test-only rendezvous directly after the exclusive→shared handoff, before
 /// authority publication: writes the ready file, then blocks until the
 /// continue file appears. The subprocess handoff journey uses this window to
@@ -1441,14 +1572,11 @@ fn park_restore_failpoint_if_requested(point: RestoreFailpoint) -> AppResult<()>
 #[cfg(feature = "test-failpoints")]
 fn wait_after_shared_handoff_if_requested() -> AppResult<()> {
     use std::time::{Duration, Instant};
-    let Some(ready_path) = std::env::var_os("GRIMODEX_RESTORE_HANDOFF_READY_PATH") else {
+    let Some((ready_path, continue_path)) =
+        RESTORE_HANDOFF_PATHS.with(|paths| paths.borrow().clone())
+    else {
         return Ok(());
     };
-    let Some(continue_path) = std::env::var_os("GRIMODEX_RESTORE_HANDOFF_CONTINUE_PATH") else {
-        return Ok(());
-    };
-    let ready_path = PathBuf::from(ready_path);
-    let continue_path = PathBuf::from(continue_path);
     std::fs::write(&ready_path, "after-shared-handoff\n").map_err(anyhow::Error::from)?;
     sync_path(&ready_path)?;
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -1572,9 +1700,19 @@ fn cleanup_path_best_effort(path: &Path) {
 /// Reserve an unpredictable sibling path with create_new, closing the fixed
 /// name/dangling-symlink escape that existed in the legacy implementation.
 pub(crate) fn create_unique_sidecar(db_path: &Path, purpose: &str) -> AppResult<(PathBuf, File)> {
+    reserve_unique_file(&mut OpenOptions::new(), || {
+        sidecar(db_path, &format!(".{purpose}-{}.tmp", uuid::Uuid::new_v4()))
+    })
+}
+
+fn reserve_unique_file(
+    options: &mut OpenOptions,
+    next_path: impl Fn() -> PathBuf,
+) -> AppResult<(PathBuf, File)> {
+    options.write(true).create_new(true);
     for _ in 0..16 {
-        let path = sidecar(db_path, &format!(".{purpose}-{}.tmp", uuid::Uuid::new_v4()));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        let path = next_path();
+        match options.open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
@@ -1834,9 +1972,22 @@ pub(crate) fn parse_backup_file_name(name: &str) -> Option<(bool, Option<String>
 }
 
 pub(crate) fn verify_sqlite_ok(path: &Path) -> AppResult<()> {
-    let conn =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| anyhow::anyhow!("バックアップを開けません: {e}"))?;
+    verify_sqlite_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+}
+
+fn verify_sqlite_with_flags(path: &Path, flags: rusqlite::OpenFlags) -> AppResult<()> {
+    let conn = rusqlite::Connection::open_with_flags(path, flags)
+        .map_err(|e| anyhow::anyhow!("バックアップを開けません: {e}"))?;
+    // SQLITE_OPEN_READ_WRITE can fall back to a read-only file handle.
+    if flags.contains(rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        && conn
+            .is_readonly(rusqlite::MAIN_DB)
+            .map_err(anyhow::Error::from)?
+    {
+        return Err(anyhow::anyhow!("RESTORE_SAFETY_COPY_READ_ONLY").into());
+    }
+    conn.pragma_update(None, "query_only", true)
+        .map_err(anyhow::Error::from)?;
     let first: String = conn
         .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
         .map_err(|e| anyhow::anyhow!("バックアップの整合性チェックに失敗しました: {e}"))?;
@@ -1862,6 +2013,9 @@ pub(crate) fn wait_for_sole_owner(authority: &PinnedWorkspaceDb) -> AppResult<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_runs_schema_tests::{
+        assert_scrubbed_snapshot, assert_snapshot_body_bytes, seed_snapshot_contents,
+    };
     use crate::narrative_extraction::{
         canonical_work_key_for_epoch, AutomaticRunKind, REBUILD_DERIVED_WORK_KEY,
         VERIFY_WORK_KEY_PREFIX,
@@ -1875,6 +2029,58 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn migration_snapshot_staging_fits_within_final_path() {
+        let dir = crate::agent_runs_schema_tests::temp_workspace();
+        let migrations = dir.join("backups/migrations");
+        std::fs::create_dir_all(&migrations).unwrap();
+        let destination = migrations.join(format!(
+            "migration-20261129-123456789-schema-50-to-51-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let pending = PendingSnapshot::create(&destination).unwrap();
+        let concurrent = PendingSnapshot::create(&destination).unwrap();
+        assert_ne!(pending.path, concurrent.path);
+        assert_eq!(pending.path.parent(), destination.parent());
+        assert_eq!(pending.path.extension().unwrap(), "tmp");
+        // On Windows SQLite needs space for its journal within MAX_PATH too.
+        assert!(
+            sidecar(&pending.path, "-journal").as_os_str().len() <= destination.as_os_str().len()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                pending.path.metadata().unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+        drop(concurrent);
+
+        let source = rusqlite::Connection::open_in_memory().unwrap();
+        source
+            .execute_batch(
+                "CREATE TABLE older_settings(value); INSERT INTO older_settings VALUES (17)",
+            )
+            .unwrap();
+        crate::SnapshotCopy::capture(&source)
+            .unwrap()
+            .write_scrubbed(&pending.path)
+            .unwrap();
+        assert!(!destination.exists());
+        pending.publish(&destination).unwrap();
+        let copy = rusqlite::Connection::open(&destination).unwrap();
+        assert_eq!(
+            copy.query_row("SELECT value FROM older_settings", [], |row| row
+                .get::<_, i32>(0))
+                .unwrap(),
+            17
+        );
+        drop(copy);
+        assert_eq!(std::fs::read_dir(&migrations).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn fixture(label: &str) -> (PathBuf, WorkspaceState) {
         let dir = std::env::temp_dir().join(format!(
@@ -1890,13 +2096,300 @@ mod tests {
             inner: std::sync::Mutex::new(Some(ActiveWorkspace::new(authority))),
             safe_mode: crate::recovery::SafeModeState::default(),
             switching: crate::WorkspaceLifecycleCompatibilityView::new(false),
-            open_lock: std::sync::Mutex::new(()),
+            open_lock: std::sync::Mutex::new(Default::default()),
         };
         (dir, state)
     }
 
     fn backup_active(state: &WorkspaceState, path: &Path) {
         with_db_state(state, |db| db.backup_to(path)).expect("write backup");
+    }
+
+    #[test]
+    fn snapshot_scrub_leaves_no_named_bodies_after_process_exit() {
+        const WORKSPACE: &str = "GRIMODEX_TEST_SNAPSHOT_SCRUB_CRASH_WORKSPACE";
+        if let Some(dir) = std::env::var_os(WORKSPACE) {
+            let dir = PathBuf::from(dir);
+            let backups = dir.join("backups");
+            let live = dir.join("grimodex.db");
+            // Keep a complete, unredacted scratch database alive at process
+            // exit, plus files at each side of the publication boundary.
+            let active = capture_live_snapshot(&live).expect("capture before scrub");
+            let (file, count): (String, i64) = active.0.query_row(
+                "SELECT file, (SELECT COUNT(*) FROM mastra_message_parts WHERE run_id='mastra-active')
+                   FROM pragma_database_list WHERE name='main'",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).expect("inspect anonymous scratch");
+            assert!(file.is_empty() && count == 1);
+            let pending = PendingSnapshot::create(&backups.join("grimodex-pre-restore-fixture.db"))
+                .expect("reserve pending restore image");
+            assert_eq!(
+                std::fs::metadata(&pending.path)
+                    .expect("private file")
+                    .len(),
+                0
+            );
+            let migrating =
+                PendingSnapshot::create(&backups.join("migrations/migration-fixture.db"))
+                    .expect("reserve migration image");
+            capture_live_snapshot(&live)
+                .expect("capture migration")
+                .write_scrubbed(&migrating.path)
+                .expect("write migration before publish");
+            let normal = capture_live_snapshot(&live).expect("capture ordinary backup");
+            crate::slim_backup_copy(&normal.0).expect("slim backup");
+            normal
+                .write_scrubbed(&crate::with_suffix(
+                    &backups.join("grimodex-fixture.db.gz"),
+                    ".sqlite.tmp",
+                ))
+                .expect("write normal backup before compression");
+
+            // Bypass all Rust destructors, including the pending guards.
+            std::process::exit(33);
+        }
+
+        let dir = crate::agent_runs_schema_tests::temp_workspace();
+        drop(seed_snapshot_contents(&dir.join("grimodex.db")));
+        let backups = dir.join("backups");
+        let scratch = dir.join("sqlite-temp");
+        std::fs::create_dir_all(backups.join("migrations")).expect("backup directories");
+        std::fs::create_dir(&scratch).expect("isolated SQLite temp directory");
+        let mut child = std::process::Command::new(
+            std::env::current_exe().expect("test executable"),
+        )
+        .args([
+            "--exact",
+            "backup_restore::tests::snapshot_scrub_leaves_no_named_bodies_after_process_exit",
+        ])
+        .env(WORKSPACE, &dir)
+        .env("SQLITE_TMPDIR", &scratch)
+        .env("TMPDIR", &scratch)
+        .env("TEMP", &scratch)
+        .env("TMP", &scratch)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn snapshot writer");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                other => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("snapshot writer did not exit: {other:?}");
+                }
+            }
+        };
+        assert_eq!(status.code(), Some(33));
+        assert!(list_backups_in(&backups).is_empty());
+        assert!(crate::migration_supervisor::list_recovery_candidates(&dir).is_empty());
+        assert_eq!(
+            std::fs::read_dir(&scratch)
+                .expect("temporary files")
+                .count(),
+            0
+        );
+        let mut named = 0;
+        for folder in [&backups, &backups.join("migrations")] {
+            for entry in std::fs::read_dir(folder).expect("scratch images") {
+                let entry = entry.expect("entry");
+                if entry.file_type().expect("file type").is_file() {
+                    named += 1;
+                    assert_snapshot_body_bytes(&entry.path(), false);
+                }
+            }
+        }
+        assert_eq!(named, 3);
+        assert_snapshot_body_bytes(&dir.join("grimodex.db"), true);
+        std::fs::remove_dir_all(dir).expect("clean process-exit fixture");
+    }
+
+    #[test]
+    fn agent_runs_pre_restore_safety_scrubs_copy() {
+        let dir = crate::agent_runs_schema_tests::temp_workspace();
+        let live = dir.join("grimodex.db");
+        drop(seed_snapshot_contents(&live));
+        let artifact = create_persistent_live_safety_artifact(&dir, &live).expect("safety copy");
+        let LiveSafetyArtifact::LogicalDb { path } = artifact else {
+            panic!("expected logical safety copy");
+        };
+        assert_scrubbed_snapshot(&path);
+        assert_snapshot_body_bytes(&live, true);
+        std::fs::remove_dir_all(dir).expect("clean safety fixture");
+    }
+
+    #[test]
+    fn snapshot_scrub_busy_source_does_not_publish_raw_files() {
+        let dir = crate::agent_runs_schema_tests::temp_workspace();
+        let live = dir.join("grimodex.db");
+        drop(seed_snapshot_contents(&live));
+        let writer = rusqlite::Connection::open(&live).expect("lock test source");
+        writer
+            .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE")
+            .expect("exclude other connections");
+        assert!(create_persistent_live_safety_artifact(&dir, &live).is_err());
+        assert_eq!(
+            std::fs::read_dir(dir.join("backups"))
+                .expect("backups")
+                .count(),
+            0
+        );
+        writer.execute_batch("ROLLBACK").expect("release live");
+        drop(writer);
+        assert_snapshot_body_bytes(&live, true);
+        std::fs::remove_dir_all(dir).expect("clean busy source");
+    }
+
+    #[test]
+    fn snapshot_scrub_does_not_copy_raw_on_output_validation_error() {
+        let dir = crate::agent_runs_schema_tests::temp_workspace();
+        let live = dir.join("grimodex.db");
+        rusqlite::Connection::open(&live)
+            .expect("older workspace")
+            .execute_batch(
+                "CREATE TABLE older_settings(value TEXT CHECK(value != 'retired'));
+             PRAGMA ignore_check_constraints=ON;
+             INSERT INTO older_settings VALUES ('retired');",
+            )
+            .expect("historical setting");
+        // The source is readable and a logical copy can be made. Its CHECK
+        // violation is reported by the verifier after writing the clean copy.
+        assert!(!source_corruption_confirmed(&live));
+        let error = create_persistent_live_safety_artifact(&dir, &live)
+            .err()
+            .expect("reject the logical copy without creating a forensic bundle");
+        assert!(
+            error
+                .to_string()
+                .contains("CHECK constraint failed in older_settings"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.join("backups"))
+                .expect("backups")
+                .count(),
+            0
+        );
+        let value: String = rusqlite::Connection::open(&live)
+            .expect("reopen original")
+            .query_row("SELECT value FROM older_settings", [], |row| row.get(0))
+            .expect("user setting");
+        assert_eq!(value, "retired");
+        std::fs::remove_dir_all(dir).expect("clean legacy workspace");
+    }
+
+    #[test]
+    fn snapshot_scrub_refuses_a_read_only_output_handle() {
+        // SQLite successfully opens this read-only B-tree even when the caller
+        // requested read-write flags. The URI avoids OS permission differences.
+        let error = verify_sqlite_with_flags(
+            Path::new("file::memory:?mode=ro"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .expect_err("a read-only B-tree cannot verify the private output's CHECK constraints");
+        assert!(error.to_string().contains("RESTORE_SAFETY_COPY_READ_ONLY"));
+    }
+
+    #[test]
+    fn snapshot_scrub_preserves_forensic_evidence_for_confirmed_source_corruption() {
+        let dir = crate::agent_runs_schema_tests::temp_workspace();
+        let live = dir.join("grimodex.db");
+        let damaged = b"damaged SQLite source";
+        std::fs::write(&live, damaged).expect("write corrupt fixture");
+        let LiveSafetyArtifact::ForensicBundle { dir: bundle } =
+            create_persistent_live_safety_artifact(&dir, &live).expect("capture forensic evidence")
+        else {
+            panic!("expected a forensic bundle")
+        };
+        assert_eq!(
+            std::fs::read(bundle.join("grimodex.db")).expect("retained original bytes"),
+            damaged
+        );
+        assert!(crate::migration_supervisor::list_recovery_candidates(&dir).is_empty());
+        std::fs::remove_dir_all(dir).expect("clean corrupt source");
+    }
+
+    #[test]
+    fn snapshot_scrub_confirms_btree_damage_when_page_copy_succeeds() {
+        let dir = crate::agent_runs_schema_tests::temp_workspace();
+        let live = dir.join("grimodex.db");
+        let source = rusqlite::Connection::open(&live).expect("create source");
+        source
+            .execute_batch("CREATE TABLE content(body TEXT); INSERT INTO content VALUES ('work')")
+            .expect("write content");
+        let offset: i64 = source.query_row(
+            "SELECT (rootpage - 1) * page_size FROM sqlite_schema, pragma_page_size WHERE name='content'",
+            [], |row| row.get(0),
+        ).expect("offset of content B-tree page");
+        drop(source);
+        let mut bytes = std::fs::read(&live).expect("source pages");
+        // An invalid page type leaves the schema and SQLite header readable.
+        bytes[usize::try_from(offset).expect("valid table page offset")] = 0xff;
+        std::fs::write(&live, &bytes).expect("damage table page");
+
+        drop(capture_live_snapshot(&live).expect("page-level backup still succeeds"));
+        let LiveSafetyArtifact::ForensicBundle { dir: bundle } =
+            create_persistent_live_safety_artifact(&dir, &live).expect("retain damaged B-tree")
+        else {
+            panic!("expected original damaged source");
+        };
+        assert_eq!(
+            std::fs::read(bundle.join("grimodex.db")).expect("bundle"),
+            bytes
+        );
+        std::fs::remove_dir_all(dir).expect("clean damaged B-tree");
+    }
+
+    #[test]
+    fn agent_runs_pre_restore_safety_removes_copy_on_scrub_failure() {
+        let dir = crate::agent_runs_schema_tests::temp_workspace();
+        let live = dir.join("grimodex.db");
+        let db = seed_snapshot_contents(&live);
+        db.with_conn(|conn| Ok(conn.execute_batch("DROP TABLE agent_run_interactions")?))
+            .expect("break scrub schema");
+        drop(db);
+
+        let Err(error) = create_persistent_live_safety_artifact(&dir, &live) else {
+            panic!("scrub must fail");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("AGENT_RUN_SNAPSHOT_SCRUB_FAILED"),
+            "{error}"
+        );
+        assert!(live.is_file());
+        assert_eq!(
+            std::fs::read_dir(dir.join("backups"))
+                .expect("list safety copies")
+                .count(),
+            0
+        );
+        std::fs::remove_dir_all(dir).expect("clean safety fixture");
+    }
+
+    #[test]
+    fn agent_runs_restore_scrubs_installed_image() {
+        let (dir, state) = fixture("agent-runs");
+        let staged = dir.join("candidate.db");
+        drop(seed_snapshot_contents(&staged));
+        assert_snapshot_body_bytes(&staged, true);
+
+        let live = dir.join("grimodex.db");
+        install_staged_workspace_db(
+            &state,
+            &dir,
+            &staged,
+            InstallStagedOptions::normal_restore(|| assert_scrubbed_snapshot(&live)),
+        )
+        .expect("install unsanitized candidate");
+        assert_scrubbed_snapshot(&live);
+        drop(state);
+        std::fs::remove_dir_all(dir).expect("clean restore fixture");
     }
 
     fn set_marker(state: &WorkspaceState, value: &str) {
@@ -1938,7 +2431,7 @@ mod tests {
             inner: std::sync::Mutex::new(None),
             safe_mode: crate::recovery::SafeModeState::default(),
             switching: crate::WorkspaceLifecycleCompatibilityView::new(false),
-            open_lock: std::sync::Mutex::new(()),
+            open_lock: std::sync::Mutex::new(Default::default()),
         }
     }
 
@@ -2056,7 +2549,7 @@ mod tests {
             inner: std::sync::Mutex::new(None),
             safe_mode: crate::recovery::SafeModeState::default(),
             switching: crate::WorkspaceLifecycleCompatibilityView::new(false),
-            open_lock: std::sync::Mutex::new(()),
+            open_lock: std::sync::Mutex::new(Default::default()),
         };
         assert!(list_backups(&state)
             .expect_err("list without workspace")
@@ -2147,7 +2640,7 @@ mod tests {
             inner: std::sync::Mutex::new(Some(ActiveWorkspace::new(mismatch_authority))),
             safe_mode: crate::recovery::SafeModeState::default(),
             switching: crate::WorkspaceLifecycleCompatibilityView::new(false),
-            open_lock: std::sync::Mutex::new(()),
+            open_lock: std::sync::Mutex::new(Default::default()),
         };
         set_marker(&mismatch_state, "mismatch-live");
         let mismatch_source = mismatch_dir.join("backups/mismatch-source.db");
@@ -2199,6 +2692,185 @@ mod tests {
         assert!(!dir.join("grimodex.db.restore-tmp").exists());
         assert_no_internal_restore_files(&dir);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn live_lineage(state: &WorkspaceState) -> String {
+        with_db_state(state, |db| {
+            db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT id FROM grimodex_db_lineage WHERE singleton = 1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+        })
+        .expect("read live lineage")
+    }
+
+    /// DR-DBC-3: a restored image is a different database file, and the commit
+    /// sequence can come back to a value it held before, so the lineage must
+    /// change on every restore — including a second restore of the same backup.
+    #[test]
+    fn restore_rotates_lineage_even_for_the_same_backup_twice() {
+        let (dir, state) = fixture("restore-lineage");
+        let backup_name = "grimodex-20200101-000000.db";
+        let backup_path = dir.join("backups").join(backup_name);
+        backup_active(&state, &backup_path);
+        let backup_lineage = live_lineage(&state);
+
+        restore_backup_core(&state, backup_name, || {}).expect("first restore");
+        let first = live_lineage(&state);
+        restore_backup_core(&state, backup_name, || {}).expect("second restore");
+        let second = live_lineage(&state);
+
+        for id in [&first, &second] {
+            assert_eq!(id.len(), 32);
+            assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        }
+        assert_ne!(
+            first, backup_lineage,
+            "restore must not keep the backup lineage"
+        );
+        assert_ne!(second, backup_lineage);
+        assert_ne!(first, second, "the same backup restored twice must differ");
+
+        // The backup file itself is not rewritten.
+        let on_disk: String = rusqlite::Connection::open_with_flags(
+            &backup_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open backup")
+        .query_row(
+            "SELECT id FROM grimodex_db_lineage WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("backup lineage");
+        assert_eq!(on_disk, backup_lineage);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn live_clock_seq(state: &WorkspaceState) -> i64 {
+        with_db_state(state, |db| {
+            db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT seq FROM grimodex_write_clock WHERE name = '*'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+        })
+        .expect("read live clock")
+    }
+
+    /// DR-DBC-3: a restore reads the user's own backup, so the clock sequence is
+    /// kept (only the lineage is rotated); the Web Editor import, which reads an
+    /// untrusted image, resets it instead.
+    #[test]
+    fn restore_keeps_the_backup_clock_sequence() {
+        let (dir, state) = fixture("restore-clock-seq");
+        set_marker(&state, "v1");
+        let backup_name = "grimodex-20200101-000000.db";
+        backup_active(&state, &dir.join("backups").join(backup_name));
+        let backup_seq = live_clock_seq(&state);
+        assert!(backup_seq > 0, "the fixture must have advanced the clock");
+        set_marker(&state, "v2");
+        set_marker(&state, "v3");
+        assert!(live_clock_seq(&state) > backup_seq);
+
+        restore_backup_core(&state, backup_name, || {}).expect("restore");
+        let restored = live_clock_seq(&state);
+        assert!(
+            restored >= backup_seq,
+            "restored seq {restored} must keep the backup's {backup_seq}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// DR-DBC-1: the background WAL checkpointer owns a second SQLite
+    /// connection to the live file. Restore must have closed it before the live
+    /// seal and the atomic replace, and the restored authority gets its own.
+    #[test]
+    fn restore_closes_the_background_checkpointer_before_replacing_the_live_file() {
+        let (dir, state) = fixture("bg-checkpoint-restore");
+        set_marker(&state, "v1");
+        let backup_name = "grimodex-20200101-000000.db";
+        backup_active(&state, &dir.join("backups").join(backup_name));
+        set_marker(&state, "v2");
+
+        let old_probe = with_db_state(&state, |db| Ok(db.background_checkpoint_probe()))
+            .expect("probe")
+            .expect("published authority runs a background checkpointer");
+        assert!(!old_probe.thread_exited());
+
+        // A rejected restore (no such backup) must leave the authority, and its
+        // checkpointer, untouched.
+        restore_backup_core(&state, "grimodex-19990101-000000.db", || {})
+            .expect_err("missing backup must be rejected before detaching");
+        assert!(!old_probe.thread_exited());
+
+        restore_backup_core(&state, backup_name, || {}).expect("restore plain backup");
+        assert!(
+            old_probe.thread_exited(),
+            "the previous checkpointer must be closed by the time restore returns"
+        );
+        assert_eq!(marker(&state), "v1");
+        let new_threshold = with_db_state(&state, |db| Ok(db.background_checkpoint_threshold()))
+            .expect("threshold");
+        assert_eq!(
+            new_threshold,
+            Some(crate::background_checkpoint::WAL_CHECKPOINT_PAGES)
+        );
+        let new_probe = with_db_state(&state, |db| Ok(db.background_checkpoint_probe()))
+            .expect("probe")
+            .expect("restored authority runs its own background checkpointer");
+        assert!(!new_probe.thread_exited());
+
+        drop(state);
+        assert!(new_probe.thread_exited());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// DR-DBC-1: restore must not go on without evidence that the background
+    /// checkpointer's connection is gone. When it does not stop in time, restore
+    /// aborts before touching the live database and puts the authority back.
+    #[test]
+    fn restore_aborts_and_keeps_the_authority_when_the_background_checkpointer_does_not_stop() {
+        let (dir, state) = fixture("bg-checkpoint-restore-timeout");
+        set_marker(&state, "v1");
+        let backup_name = "grimodex-20200101-000000.db";
+        backup_active(&state, &dir.join("backups").join(backup_name));
+        set_marker(&state, "v2");
+
+        let probe = with_db_state(&state, |db| Ok(db.background_checkpoint_probe()))
+            .expect("probe")
+            .expect("background checkpointer");
+        probe.set_stall(true);
+        probe.set_stop_wait(std::time::Duration::from_millis(150));
+        probe.request_run();
+        assert!(probe.wait_running(std::time::Duration::from_secs(20)));
+
+        let error = restore_backup_core(&state, backup_name, || {})
+            .expect_err("restore must abort without termination evidence");
+        assert!(error
+            .to_string()
+            .contains("RESTORE_BACKGROUND_CHECKPOINT_STOP_TIMEOUT"));
+        assert!(!probe.thread_exited());
+        assert!(!state.switching.load(Ordering::SeqCst));
+        // live は未変更で、元の authority がそのまま使える。
+        assert_eq!(marker(&state), "v2");
+        assert_no_internal_restore_files(&dir);
+
+        // 背景が止まれば、同じ restore が通る。
+        probe.set_stall(false);
+        probe.set_stop_wait(std::time::Duration::from_secs(10));
+        restore_backup_core(&state, backup_name, || {}).expect("restore after the thread ended");
+        assert!(probe.thread_exited());
+        assert_eq!(marker(&state), "v1");
+
+        drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2917,6 +3589,90 @@ mod tests {
     }
 
     #[test]
+    fn restore_of_v42_backup_has_null_declarations_and_valid_v1_tokens() {
+        let (dir, state) = fixture("schema-42-declaration-columns");
+        let backup_name = "grimodex-20200101-000000.db";
+        let backup_path = dir.join("backups").join(backup_name);
+
+        with_db_state(&state, |db| {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO projects (id, title) VALUES ('restore-v42', 'v42 backup')",
+                    [],
+                )?;
+                for scene in ["restore-v42-a", "restore-v42-b"] {
+                    conn.execute(
+                        "INSERT INTO tree_nodes
+                            (id, project_id, node_type, title, sort_order)
+                         VALUES (?1, 'restore-v42', 'scene', 'Scene', ?1)",
+                        [scene],
+                    )?;
+                    crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+                        conn,
+                        "restore-v42",
+                        scene,
+                        "2026-10-17T00:00:00.000Z",
+                        crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+                    )?;
+                }
+                Ok(())
+            })
+        })
+        .expect("seed current A1 scope bindings");
+        backup_active(&state, &backup_path);
+
+        // Model a v42 backup: the Scene bindings exist, but the v43
+        // declaration columns have not been introduced yet.
+        let candidate = Database::new(&backup_path).expect("open backup candidate");
+        candidate
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "ALTER TABLE narrative_scene_scope_bindings DROP COLUMN body_declaration_json;
+                     ALTER TABLE narrative_scene_scope_bindings DROP COLUMN body_declaration_token;",
+                )?;
+                conn.pragma_update(None, "user_version", 42)?;
+                Ok(())
+            })
+            .expect("stamp v42 candidate");
+        drop(candidate);
+
+        restore_backup_core(&state, backup_name, || {})
+            .expect("a v42 backup must restore through the preflight migration");
+
+        with_db_state(&state, |db| {
+            db.with_read_transaction(|conn| {
+                let version: i32 =
+                    conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+                assert_eq!(version, grimodex_core::SCHEMA_VERSION);
+                let (rows, non_null): (i64, i64) = conn.query_row(
+                    "SELECT COUNT(*),
+                            COALESCE(SUM(body_declaration_json IS NOT NULL
+                                      OR body_declaration_token IS NOT NULL), 0)
+                       FROM narrative_scene_scope_bindings
+                      WHERE project_id = 'restore-v42'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!(rows, 2);
+                assert_eq!(non_null, 0, "a v42 backup carries no declaration");
+                for scene in ["restore-v42-a", "restore-v42-b"] {
+                    crate::narrative_extraction::read_narrative_scene_scope(
+                        conn,
+                        "restore-v42",
+                        scene,
+                    )
+                    .expect("the v1 token of a restored v42 binding must stay valid");
+                }
+                Ok(())
+            })
+        })
+        .expect("inspect restored v42 scope");
+
+        assert_no_internal_restore_files(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn restore_of_current_a1_backup_with_missing_binding_remains_fail_closed() {
         let (dir, state) = fixture("missing-a1-binding");
         let backup_name = "grimodex-20200101-000000.db";
@@ -2939,6 +3695,7 @@ mod tests {
                     "restore-scope",
                     "restore-scope-scene",
                     "2026-09-14T00:00:00.000Z",
+                    crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
                 )?;
                 Ok(())
             })
@@ -2988,6 +3745,302 @@ mod tests {
         })
         .expect("inspect restored fail-closed scope");
 
+        assert_no_internal_restore_files(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    use crate::narrative_extraction::scene_body_declaration::test_support::{
+        set_raw_declaration_cells_for_test, set_scene_body_declaration_for_test, test_declaration,
+    };
+
+    type V1Row = (String, String, String, i64, String, String);
+    type DeclarationRow = (String, String, Option<String>, Option<String>);
+
+    /// Two projects with two Scenes each; three Scenes carry a declaration
+    /// and one (restore-decl-b / scene-4) is left without one.
+    fn seed_declared_workspace(state: &WorkspaceState) {
+        with_db_state(state, |db| {
+            db.with_conn_mut(|conn| {
+                crate::narrative_extraction::with_immediate_transaction(conn, |conn| {
+                    for (project, scenes) in [
+                        ("restore-decl-a", ["scene-1", "scene-2"]),
+                        ("restore-decl-b", ["scene-3", "scene-4"]),
+                    ] {
+                        conn.execute(
+                            "INSERT INTO projects (id, title) VALUES (?1, ?1)",
+                            [project],
+                        )?;
+                        for scene in scenes {
+                            conn.execute(
+                                "INSERT INTO tree_nodes
+                                    (id, project_id, node_type, title, sort_order)
+                                 VALUES (?1, ?2, 'scene', 'Scene', ?1)",
+                                [scene, project],
+                            )?;
+                            crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+                                conn,
+                                project,
+                                scene,
+                                "2026-10-17T00:00:00.000Z",
+                                crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+                            )?;
+                        }
+                    }
+                    for (project, scene) in [
+                        ("restore-decl-a", "scene-1"),
+                        ("restore-decl-a", "scene-2"),
+                        ("restore-decl-b", "scene-3"),
+                    ] {
+                        let declaration = test_declaration(conn, project, scene)?;
+                        set_scene_body_declaration_for_test(conn, &declaration)?;
+                    }
+                    Ok(())
+                })
+            })
+        })
+        .expect("seed declared workspace");
+    }
+
+    fn v1_rows(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<V1Row>> {
+        let mut statement = conn.prepare(
+            "SELECT project_id, scene_id, scene_incarnation_id, version, source_token, updated_at
+               FROM narrative_scene_scope_bindings ORDER BY project_id, scene_id",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>();
+        rows
+    }
+
+    fn declaration_rows(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<DeclarationRow>> {
+        let mut statement = conn.prepare(
+            "SELECT project_id, scene_id, body_declaration_json, body_declaration_token
+               FROM narrative_scene_scope_bindings ORDER BY project_id, scene_id",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>();
+        rows
+    }
+
+    #[test]
+    fn backup_restore_clears_declarations_and_keeps_v1_columns() {
+        let (dir, state) = fixture("declarations-normal");
+        seed_declared_workspace(&state);
+        let backup_name = "grimodex-20200101-000000.db";
+        backup_active(&state, &dir.join("backups").join(backup_name));
+        // Nothing changes between the backup and the restore: the restored
+        // bytes are the live bytes, and the declarations still do not stay.
+        let (v1_before, declared_before) = with_db_state(&state, |db| {
+            db.with_conn(|conn| Ok((v1_rows(conn)?, declaration_rows(conn)?)))
+        })
+        .expect("read live rows");
+        assert_eq!(
+            declared_before
+                .iter()
+                .filter(|row| row.2.is_some() && row.3.is_some())
+                .count(),
+            3
+        );
+
+        restore_backup_core(&state, backup_name, || {}).expect("restore backup");
+
+        with_db_state(&state, |db| {
+            db.with_read_transaction(|conn| {
+                let declared = declaration_rows(conn)?;
+                assert_eq!(declared.len(), 4);
+                assert!(
+                    declared
+                        .iter()
+                        .all(|row| row.2.is_none() && row.3.is_none()),
+                    "no declaration survives a restore: {declared:?}"
+                );
+                assert_eq!(
+                    v1_rows(conn)?,
+                    v1_before,
+                    "the v1 columns are byte identical"
+                );
+                for (project, scene, ..) in &v1_before {
+                    crate::narrative_extraction::read_narrative_scene_scope(conn, project, scene)
+                        .expect("the v1 token of every restored binding still matches");
+                }
+                Ok(())
+            })
+        })
+        .expect("inspect restored rows");
+
+        // A restore leaves the Scene free to declare again: the continuity of
+        // the declaration feed does not block it (DR-CB1-7).
+        with_db_state(&state, |db| {
+            db.with_conn_mut(|conn| {
+                crate::narrative_extraction::with_immediate_transaction(conn, |conn| {
+                    let declaration = test_declaration(conn, "restore-decl-a", "scene-1")?;
+                    set_scene_body_declaration_for_test(conn, &declaration)
+                })
+            })
+        })
+        .expect("declare again after the restore");
+
+        assert_no_internal_restore_files(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn safe_mode_restore_clears_declarations() {
+        let (dir, state) = fixture("declarations-safe-mode");
+        seed_declared_workspace(&state);
+        let staged = dir.join("backups/grimodex-safe-mode-candidate.db");
+        backup_active(&state, &staged);
+        let v1_before = with_db_state(&state, |db| db.with_conn(|conn| Ok(v1_rows(conn)?)))
+            .expect("read live v1 columns");
+
+        state.inner.lock().expect("workspace state lock").take();
+        let lease = workspace_lease::acquire_exclusive_for_migration(&dir)
+            .expect("Safe Mode exclusive lease");
+        install_staged_workspace_db(
+            &state,
+            &dir,
+            &staged,
+            InstallStagedOptions::safe_mode(lease),
+        )
+        .expect("Safe Mode restore");
+
+        // Ready is published from this image: it carries no declaration.
+        let installed = Database::new(&dir.join("grimodex.db")).expect("open installed image");
+        installed
+            .with_conn(|conn| {
+                let declared = declaration_rows(conn)?;
+                assert_eq!(declared.len(), 4);
+                assert!(
+                    declared
+                        .iter()
+                        .all(|row| row.2.is_none() && row.3.is_none()),
+                    "{declared:?}"
+                );
+                assert_eq!(v1_rows(conn)?, v1_before);
+                Ok::<_, anyhow::Error>(())
+            })
+            .expect("inspect installed image");
+        drop(installed);
+        assert_no_internal_restore_files(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_clears_corrupted_declaration_rows_without_failing() {
+        use rusqlite::types::Value as SqlValue;
+        let (dir, state) = fixture("declarations-corrupted");
+        seed_declared_workspace(&state);
+        with_db_state(&state, |db| {
+            db.with_conn(|conn| {
+                // One cell only, an unknown version with a valid-looking
+                // token, a non-UTF-8 blob, and a row without its Scene.
+                set_raw_declaration_cells_for_test(
+                    conn,
+                    "restore-decl-a",
+                    "scene-1",
+                    SqlValue::Text(
+                        "{\"contractId\":\"narrative-scene-body-declaration/9\"}".into(),
+                    ),
+                    SqlValue::Text("sha256:unknown".into()),
+                )?;
+                set_raw_declaration_cells_for_test(
+                    conn,
+                    "restore-decl-a",
+                    "scene-2",
+                    SqlValue::Null,
+                    SqlValue::Text("sha256:only-token".into()),
+                )?;
+                set_raw_declaration_cells_for_test(
+                    conn,
+                    "restore-decl-b",
+                    "scene-3",
+                    SqlValue::Blob(vec![0xff, 0xfe, 0x00]),
+                    SqlValue::Blob(vec![0xc3, 0x28]),
+                )?;
+                set_raw_declaration_cells_for_test(
+                    conn,
+                    "restore-decl-b",
+                    "scene-4",
+                    SqlValue::Text("{not json".into()),
+                    SqlValue::Null,
+                )?;
+                Ok(())
+            })
+        })
+        .expect("corrupt the declaration cells");
+        let backup_name = "grimodex-20200101-000000.db";
+        backup_active(&state, &dir.join("backups").join(backup_name));
+
+        restore_backup_core(&state, backup_name, || {})
+            .expect("a broken declaration row does not stop the restore");
+
+        with_db_state(&state, |db| {
+            db.with_read_transaction(|conn| {
+                let declared = declaration_rows(conn)?;
+                assert_eq!(declared.len(), 4);
+                assert!(
+                    declared
+                        .iter()
+                        .all(|row| row.2.is_none() && row.3.is_none()),
+                    "{declared:?}"
+                );
+                Ok(())
+            })
+        })
+        .expect("inspect restored rows");
+        assert_no_internal_restore_files(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "test-failpoints")]
+    #[test]
+    fn restore_failure_leaves_declarations_untouched() {
+        let (dir, state) = fixture("declarations-failure");
+        seed_declared_workspace(&state);
+        let staged = dir.join("candidate-declarations.db");
+        backup_active(&state, &staged);
+        let declared_before = with_db_state(&state, |db| {
+            db.with_conn(|conn| Ok(declaration_rows(conn)?))
+        })
+        .expect("read live declarations");
+
+        // The staged image is cleared first; this failpoint aborts before the
+        // live image is replaced, so the live workspace must keep its rows.
+        install_staged_workspace_db(
+            &state,
+            &dir,
+            &staged,
+            InstallStagedOptions::normal_restore_with_failpoint(
+                || {},
+                RestoreFailpoint::AfterRestoreEpochMint,
+            ),
+        )
+        .expect_err("the failpoint aborts the restore before replacement");
+
+        let declared_after = with_db_state(&state, |db| {
+            db.with_conn(|conn| Ok(declaration_rows(conn)?))
+        })
+        .expect("read live declarations again");
+        assert_eq!(declared_after, declared_before);
+        assert_eq!(
+            declared_after
+                .iter()
+                .filter(|row| row.2.is_some() && row.3.is_some())
+                .count(),
+            3
+        );
         assert_no_internal_restore_files(&dir);
         let _ = std::fs::remove_dir_all(dir);
     }

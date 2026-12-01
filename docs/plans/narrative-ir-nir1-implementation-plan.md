@@ -4,7 +4,11 @@
 
 2026-09-08追記: [A5候補2](nir1-a5-candidate-2.md)のIR専用floor、Raw順序維持＋最大1件追加、復旧正例probeの別版実装とL5検証が承認された。以下の初回A5算法は比較履歴として残し、現候補は追加policy版に従う。固定Gold・B/D/T・安全境界・受入れ条件は維持する。
 
-## Current snapshot (2026-09-24, post-#608)
+## Current snapshot (2026-10-12, post-#629)
+
+R-hook（#609、`689261c3`）、D-final内部候補とcurrent-turn Human capture（#611、`902a7e79`）、C-query worker（#610、`13e3f6c6`）、通常CIの自動実行（#627）、自動maintenanceの一時失敗の正常解放（#628）はmasterに入った。C-body、C-product、H-store／H-current、D-transport、D-dispatch、Eは未完了で、製品Graph入口とlocal送信は閉じている。C-resourceの受入れは、2026-10-13のCR-RECで [C-query受入れ台帳](nir1-c-query-acceptance-2026-10.md) に記録し、HOLDを解除済み。条件：CR-1（#636）のmergeと最終headのQuick・PR checks・lane 6本のgreen（CR-1 の squash commit：750741183cf4d75ccf18b3904a5751b762284bda）。U7（2026-10-13のユーザー決定）により Full は merge 後の master で走らせる。台帳の未充足はHOLDのまま。残HOLDの状態は[L6〜L9実行計画](nir1-l6-l9-execution-plan.md)の残HOLD表、ユーザー決定・委任範囲・レーン・merge列は[NIR-1続行計画の作業記録](nir1-continuation-2026-10.md)を正本とする。2026-09-25/26のoff-master承認とWIPは採用せず、契約はK1〜K6として最新master前提で起案し直す。2 MiB／8 msは前提にせず、資源契約は防御用の上限へ簡素化した（2026-10-12にK1、`nir1-l6-l9-contract-proposal/6` の2行を確認）。Graph公開とlocal生成公開のAND条件を維持する。downstream threat modelはdraft。NIR-1 overall acceptance remains incomplete.
+
+### Previous snapshot (2026-09-24, post-#608)
 
 #608の内部基盤はmaster `fb967eb9` にマージ済み。生成attempt／receipt／bounded recovery、canonical Graph reader、共通snapshot Packingと標準ビルド証跡producerは利用可能だが、実Open／Restore hook、最終request接続、履歴の実authority、Graphの同時資源上限・target-body開示・製品評価、local送信は未完了である。最初の実装PRはR-hook、並行してD-final（内部のみ）とC-resource（診断・既存契約内改善）を進める。[L6〜L9実行計画](nir1-l6-l9-execution-plan.md)のpost-#608 HOLD対応表と[post-B実行計画](nir1-post-b-execution-plan.md)を参照。Graph公開とlocal生成公開のAND条件を維持し、Graph単独公開で送信を開かない。旧候補 `cdc2580` のQuickは#608 HEAD `27ae54e` の検証証跡ではない。
 
@@ -29,7 +33,7 @@ L6–L9は全体計画に保持する。L6正例に必要なL7入力adapterの�
 2026-09-12追記: 基点 master@96654340ddd2a0407f2fe8aea41a940c3aa516ce で、L6〜L9の実装順序・公開条件・送信境界・互換profile・受入れ区分を
 [L6〜L9実行計画](nir1-l6-l9-execution-plan.md)へ分離して文書化した。L0〜L5はマージ済みで、#572のtyped基盤runtimeは実装済みだが、L6〜L9のproduction runtime integration、activation、受入れは未完了である。
 本追記以降、L6〜L9の実行契約は新文書を参照する。従前の「今回の継続実装範囲はL0〜L5」という記述は、2026-09-08時点の承認範囲を示す履歴であり、現在のL6〜L9実行契約を制限しない。
-公開条件は、restricted plaintextを返すすべてのentrypointに対する先行送信基盤 D2a、Graphは A3＋B＋C＋D2a、Packingは C＋D1＋D2a＋D2b-1＋D2b-2 とする。
+公開条件は、restricted plaintextを返すすべてのentrypointに対する先行送信基盤 D2a、Graphは A3＋B＋C（K3/2R-1でD2aを外した）、Packingは C＋D1＋D2a＋D2b-1＋D2b-2 とする。
 
 ### Historical R0 ledger snapshot (2026-09-13)
 
@@ -40,7 +44,7 @@ R0は文書・既存quality contract test・manifest traceだけを変更し、r
 `evals/nir1-retrieval/manifest.json`であり、Graph G-01〜G-08、Packing P-01〜P-12（文体／台詞／描写／exact quote／長距離関係／構造の各2件）の詳細表と、
 事前指定改善G-01／P-12、Packing baselineの費用境界はL6〜L9実行計画へ集約する。
 R0 merged with five proposal/3 contract rows (proposal scope only). PR #579 records the sixth proposal/4 Option B Entity／Relation-only assertion family `typed-revision-material`; the exact user confirmation makes this row explicitly ratified and effective as a contract. The exact ref `nir1-l6-l9-contract-proposal/4#typed-revision-material` and user confirmation are recorded in the execution-plan ledger. A2 becomes ready only after A1＋D2a. These records do not complete the downstream threat model or activate any runtime or consumer.
-Graphの製品公開条件は A3＋B＋C＋D2a、Packingの製品公開条件は C＋D1＋D2a＋D2b-1＋D2b-2 とし、
+Graphの製品公開条件は A3＋B＋C（K3/2R-1でD2aを外した）、Packingの製品公開条件は C＋D1＋D2a＋D2b-1＋D2b-2 とし、
 standaloneのPR-P固定性能gateは解決済みで、残るのは Graph-integrated recheck pending/Hold（Graph統合再確認）だけとする。`author-value: not-measured` は保持する。R0自体の開始判定はreadyだが、下流laneのproduction runtime integration開始・activation・受入れはblockedのままである。
 
 2026-09-08、`codex/nir1-material-replay` の clean HEAD
@@ -293,6 +297,8 @@ canonical Freshnessをこのsourceへ重複保存しない。query時にもRevis
 | restore / `backup_restore.rs`、`restore_rebuild.rs`、migration                      | workspace公開前に旧generationを無効化                                | 最古未release schemaからupgrade、cold restart、restore途中失敗                                             |
 | import/replay・その他入口                                                           | `change-feed-writers.json` / `protected-writers.json` と実入口を照合 | 全writerをcoveredまたは根拠付き対象外にする。未調査入口が残ればactivationしない                            |
 
+**追補（2026-11-26、確認 138）**　`nir1-chronicle-scene-review-apply-delta/1#chronicle-event-existence-sync`。Apply 後の撤回の禁止は、作者・AI・MCP が呼べる撤回操作に掛かる。取り込んだ出来事が無くなると、Native は同じ transaction で対象の提案に却下を 1 件追記する。試験も既存の削除操作を通し、撤回専用の入口を設けない。
+
 source resolver / producer registry / protected writer / change feed / D1 / metadata / consumer reader / restore / UI通知を
 一つの影響マトリクスで追跡する。新しい実装場所を見つけても、承認した意味と保存範囲が同じなら継続して表を完成させる。
 
@@ -456,18 +462,12 @@ pnpm ci:local:quick -- --base "$candidate_base" --head "$candidate_head"
 pnpm ci:local:verify -- quick --base "$candidate_base" --head "$candidate_head"
 ```
 
-最終NIR-1受入れ、および別途承認されたmerge前は、最新origin/masterを含むcleanなcommit済みHEADで
-`full_base`／`full_head`を一度だけ解決し、同じ値でFullと直後のverifyを実行する。
-
-```sh
-full_base="$(git rev-parse 'origin/master^{commit}')"
-full_head="$(git rev-parse 'HEAD^{commit}')"
-pnpm ci:local:full -- --base "$full_base" --head "$full_head"
-pnpm ci:local:verify -- full --base "$full_base" --head "$full_head"
-```
-
-merge直前にも同じFull verify。base/HEADが変わればFullをstage 1から再実行する。
-release tagが別途承認された場合はmerge後release commit自身で同じFull/verifyを再実行する。
+最終NIR-1受入れのFull/verifyは、最後のPRのmerge後にmasterのheadで走らせたhostedのcanonical Fullで確認する。#610以降、
+Full admissionはGitHub-hosted job以外を拒否するため、ローカルのFullは証跡にならない。全part jobと`full-aggregate`が成功したrunだけを
+証跡にし、dispatchと赤のときの扱いは[GDX-TRACE-001](../../policies/quality/iron-laws.md#GDX-TRACE-001)と`/ship-branch`に従う。
+通常のPRのmerge前に求めるのは、上のQuickと直後verify、同じheadの`ci.yml` checksの成功で、`--match-head-commit`を含む手順は
+[L6〜L9実行計画](nir1-l6-l9-execution-plan.md)の全PR共通 merge gate Mに従う。
+release PRのmerge前と、release tagが別途承認された場合のmerge後release commit自身には、従来どおりcompleteなhosted Full/verifyを要求する。
 P1/P2/P3の途中候補をmergeする場合も同じmerge gateを満たす。hosted PR checkが無いことをgreen根拠にしない。
 `--from`、`--dry-run`、古いreceipt、skipped/deferredを成功証跡としない。
 
@@ -518,5 +518,5 @@ L9では必須機能、意図的に停止した補助機能、停止経路の必
 2026-09-13のPR-R0では、上記の現在地を#572基点へ更新した。R0はproposal/3の五つのcontract rowを明示確認済みとしてmergeした。PR #579は、proposal/4 Option BのEntity／Relation-only assertion family `typed-revision-material`という第六行を記録し、正確なユーザー確認により明示批准済み・契約として有効となった。ref `nir1-l6-l9-contract-proposal/4#typed-revision-material`、正確なユーザー確認、A1＋D2a後にA2をreadyとする依存は、execution-plan ledgerに記録する。これらはdownstream threat modelを完了させず、runtime／consumerをactivateしない。
 評価は既存24検索case、8 Graph case（G-01〜G-08）、12 Packing task（P-01〜P-12）の識別子と、
 `R / R+IR / R+IR+Graph`、seed-only診断、共通seed/context、同一token budget、事前指定改善caseの比較条件を実行計画へ対応付けた。
-Graph改善はR+IRを比較対象とし、D1 fixtureとD2b-2／P3最終requestは別証跡とする。全PRのmerge gate M（clean candidateのFull＋verify）は維持する。
-初回static draft時点の「runtime journey・activation・merge gate MのFull／verifyは未実施」という記録は過去の静的draftに限り、現在候補の免除ではない。今後の実装候補は全PR共通 merge gate Mの対象であり、merge前のclean HEADのFull＋直後verifyを必須とする。R0の機能受入れではruntime journey・activationは対象外である。
+Graph改善はR+IRを比較対象とし、D1 fixtureとD2b-2／P3最終requestは別証跡とする。全PRのmerge gate M（通常のPRはrebase済みclean candidateのQuick＋verifyと同じheadのPR checks、release PRはFull＋verify）は維持する。
+初回static draft時点の「runtime journey・activation・merge gate MのFull／verifyは未実施」という記録は過去の静的draftに限り、現在候補の免除ではない。今後の実装候補は全PR共通 merge gate Mの対象であり、通常のPRはmerge前のrebase済みclean HEADでQuick＋直後verifyを必須とする。R0の機能受入れではruntime journey・activationは対象外である。

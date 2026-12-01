@@ -1,7 +1,8 @@
 import { memo, useCallback, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
+import "../outputTruncationTranslations";
 import { toast } from "sonner";
-import { Sparkles } from "lucide-react";
+import { AlertTriangle, Sparkles } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ChatMessage as ChatMessageType } from "../chatTypes";
@@ -12,6 +13,7 @@ import { formatCost } from "../modelPricing";
 import { looksLikeMissingInfo } from "../agentSuggestion";
 import { stripToolProtocol } from "../toolProtocol";
 import { useChatStore } from "../chatStore";
+import { regenerationSourceUser } from "../chatMessageRows";
 import { resolveModelCapabilities } from "../agent/modelLimits";
 import { useAiSettingsStore } from "../store";
 import {
@@ -23,6 +25,7 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import { MessageBadge } from "./MessageBadge";
 import { ToolCallBlock } from "./ToolCallBlock";
 import { AnsweredQuestionBlock } from "./AnsweredQuestionBlock";
+import { SettingProposalCard } from "./SettingProposalCard";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { SummaryBlock } from "./SummaryBlock";
 import { CodexItemList } from "./CodexItemList";
@@ -49,6 +52,8 @@ interface ParsedMetadata {
   cost?: number;
   codex_items?: unknown[];
   codex_warnings?: string[];
+  /** 応答が出力の上限などで途中で切れた。 */
+  output_truncated?: boolean;
 }
 
 function parseMetadata(metadata: string | null | undefined): ParsedMetadata {
@@ -111,6 +116,12 @@ function ChatMessageImpl({
     state.streamingDraft?.messageId === msg.id
       ? state.streamingDraft.content
       : null,
+  );
+  // 直前に user の無い assistant（失敗・停止した turn が残した行）は再生成させない。
+  const canRegenerate = useChatStore(
+    (state) =>
+      msg.role !== "assistant" ||
+      regenerationSourceUser(state.messages, msg.id) !== null,
   );
   const messageContent = streamingContent ?? msg.content;
   const parsedMeta = useMemo(() => parseMetadata(msg.metadata), [msg.metadata]);
@@ -190,6 +201,7 @@ function ChatMessageImpl({
     !agentMode &&
     toolCalls.length === 0 &&
     !!onRetryWithAgent &&
+    canRegenerate &&
     agentSupportsTools &&
     looksLikeMissingInfo(safeContent);
 
@@ -250,6 +262,12 @@ function ChatMessageImpl({
                 {toolCalls.map((record, i) =>
                   record.name === "ask_user" ? (
                     <AnsweredQuestionBlock key={i} record={record} />
+                  ) : record.name === "propose_setting_change" &&
+                    record.settingProposal ? (
+                    <div key={i}>
+                      <ToolCallBlock record={record} />
+                      <SettingProposalCard proposal={record.settingProposal} />
+                    </div>
                   ) : (
                     <ToolCallBlock key={i} record={record} />
                   ),
@@ -272,6 +290,18 @@ function ChatMessageImpl({
               </ReactMarkdown>
             </div>
             {citations.length > 0 && <CitationList citations={citations} />}
+            {parsedMeta.output_truncated && (
+              <p
+                data-testid={`output-truncated-${msg.id}`}
+                className="mt-2 flex items-start gap-1.5 text-xs text-amber-700 dark:text-amber-300"
+              >
+                <AlertTriangle
+                  className="mt-0.5 h-3 w-3 shrink-0"
+                  aria-hidden
+                />
+                {t("chat.outputTruncated")}
+              </p>
+            )}
             {/* G3: Meta info row */}
             {(msg.model ||
               msg.tokensIn != null ||
@@ -317,10 +347,21 @@ function ChatMessageImpl({
                 onSaveSnippetQuick={onSaveSnippetQuick}
                 onSaveSnippetDetailed={onSaveSnippetDetailed}
                 onCopy={handleCopy}
-                onRegenerate={onRegenerate}
+                onRegenerate={canRegenerate ? onRegenerate : undefined}
                 onDelete={onDelete}
               />
             )}
+            {/* 本文が空の打ち切り行も保存するので、削除と再生成はできるようにする。 */}
+            {!isStreaming &&
+              parsedMeta.output_truncated &&
+              safeContent.length === 0 && (
+                <ChatMessageActions
+                  messageId={msg.id}
+                  messageRole="assistant"
+                  onRegenerate={canRegenerate ? onRegenerate : undefined}
+                  onDelete={onDelete}
+                />
+              )}
             {isAssistant && selectionInfo && (
               <SelectionToolbar
                 selectionInfo={selectionInfo}

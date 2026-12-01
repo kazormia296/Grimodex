@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useRef, useState, useCallback } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useCallback,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Trash2, X } from "lucide-react";
@@ -66,6 +74,7 @@ import {
   mergeLaneOrder,
 } from "./chronicleLaneOrder";
 import { formatChronicleDate } from "./chronicleTime";
+import { chronicleCreateDay } from "./chronicleCreateDate";
 import type { ChronicleCalendar, DateLang } from "./chronicleTime";
 import { createEditorInstanceId } from "@/features/editor/document/documentKey";
 import { announcePersistedBinding } from "@/features/editor/editorSaveRegistry";
@@ -85,7 +94,6 @@ import {
   type ChronicleEventListItem,
 } from "./ChronicleEventList";
 import { CodexEntryPicker } from "./CodexEntryPicker";
-import { ChronicleExtractDialog } from "./ChronicleExtractDialog";
 import { computeGlobalSceneOrder } from "@/features/codex/phaseResolver";
 import { useSeasonConflicts } from "./useSeasonConflicts";
 import { useChronicleQuery } from "./useChronicleQuery";
@@ -97,11 +105,19 @@ import { useChronicleViewportController } from "./useChronicleViewportController
 import { announce } from "@/lib/a11y/announcer";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import { AlreadyNotifiedSaveError } from "@/hooks/useAutoSave";
+import { notifyIfWorkspaceQuarantined } from "@/features/concurrency/notifyWorkspaceQuarantined";
 import {
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import type { SlotPanelProps } from "@/features/layout/layoutTypes";
+
+// 重いので、初めて開くときに読み込む。
+const ChronicleExtractDialog = lazy(() =>
+  import("./ChronicleExtractDialog").then((module) => ({
+    default: module.ChronicleExtractDialog,
+  })),
+);
 
 type EventAggregateWriteResult = { version: number };
 type ChronicleAbsoluteDateFields = Pick<
@@ -559,12 +575,15 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               : event,
           ),
         );
-        toast.error(t("chronicle.actionFailed", "操作に失敗しました"));
+        if (!notifyIfWorkspaceQuarantined(error)) {
+          toast.error(t("chronicle.actionFailed", "操作に失敗しました"));
+        }
         if (options?.propagateFailure) {
           throw error instanceof AlreadyNotifiedSaveError
             ? error
             : new AlreadyNotifiedSaveError(
                 error instanceof Error ? error.message : String(error),
+                { cause: error },
               );
         }
       }
@@ -580,6 +599,8 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   const [showInspector, setShowInspector] = useState(true);
   const [showEdges, setShowEdges] = useState(true);
   const [extractOpen, setExtractOpen] = useState(false);
+  // 一度開いたら mount したままにする（閉じる動きと Run 投影の復元のため）。
+  const [extractMounted, setExtractMounted] = useState(false);
   // インスペクタ高さ（上端グリップでリサイズ。選択をまたいで保持）。
   const [inspectorWidth, setInspectorWidth] = useState(360);
   // 「レーンを追加」で増やす空の未割当レーン群（id）。出来事を入れると laneGroup で永続。
@@ -839,7 +860,6 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         title: e.title,
         kind: e.kind,
         precision: e.precision,
-        secret: e.secret,
         // シーンイベントは常に on-page（scene そのもの）。実 event は scene_events で判定。
         sceneLinked: isSceneEventId(e.id) || scenedEventIds.has(e.id),
         startDay: ed.startDay,
@@ -961,7 +981,6 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         title: e.title,
         kind: e.kind,
         precision: e.precision,
-        secret: e.secret,
         sceneLinked: isScene || scenedEventIds.has(e.id),
         primaryCodexId: e.primaryCodexId,
         isScene,
@@ -1085,7 +1104,6 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         title: e.title,
         kind: e.kind,
         precision: e.precision,
-        secret: e.secret,
         isInterval: e.endTime != null,
         primaryCodexId: e.primaryCodexId,
         laneName: e.primaryCodexId
@@ -1139,13 +1157,36 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     [rulerLevelRef],
   );
 
+  // 新しい出来事には常に日時を入れる（CED/1 の N5）。選んだ位置、ビュー中央、
+  // どちらも無ければ年表と場面の最も後の日の翌日（確度は「不明」）。
+  const createDatePatch = useCallback(
+    (selectedDay: number | null) => {
+      const { day, precision } = chronicleCreateDay({
+        selectedDay,
+        viewCenterDay: defaultCreateDay(),
+        events: latestEventsRef.current.filter(
+          (event) => event.projectId === projectId,
+        ),
+        sceneDates: nodes
+          .filter((n) => n.nodeType === "scene" && !n.archivedAt)
+          .map((n) => ({
+            startTime: n.chronicleStartTime ?? null,
+            startGranularity: n.chronicleStartGranularity ?? "none",
+          })),
+      });
+      return precision === "exact"
+        ? { ...createTimePatch(day), precision }
+        : { startTime: day, startGranularity: "day" as const, precision };
+    },
+    [defaultCreateDay, createTimePatch, nodes, projectId],
+  );
+
   // 新規作成は「選択中の位置」（空白クリック/ダブルクリック由来）、無ければビュー中央へ置く。
   const handleAdd = useCallback(async () => {
     if (!projectId || creating) return;
     setCreating(true);
     try {
       const st = useChronicleStore.getState();
-      const day = st.selectedDay ?? defaultCreateDay();
       const { primaryCodexId, laneGroup } = decodeLaneTarget(
         st.selectedLaneKey,
       );
@@ -1154,7 +1195,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           title: t("chronicle.newEvent", "新しいイベント"),
           ...(primaryCodexId ? { primaryCodexId } : {}),
           ...(laneGroup ? { laneGroup } : {}),
-          ...(day != null ? createTimePatch(day) : {}),
+          ...createDatePatch(st.selectedDay),
         },
         chronicleCommandPorts,
       );
@@ -1171,8 +1212,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     t,
     setSelectedEventId,
     setSelectedPosition,
-    defaultCreateDay,
-    createTimePatch,
+    createDatePatch,
     chronicleCommandPorts,
   ]);
 
@@ -1470,7 +1510,6 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   const handleCreateAt = useCallback(
     async (day: number | null, codexId: string | null) => {
       if (!projectId || creating) return;
-      const d = day ?? defaultCreateDay();
       const { primaryCodexId, laneGroup } = decodeLaneTarget(codexId);
       setCreating(true);
       try {
@@ -1479,7 +1518,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
             title: t("chronicle.newEvent", "新しいイベント"),
             ...(primaryCodexId ? { primaryCodexId } : {}),
             ...(laneGroup ? { laneGroup } : {}),
-            ...(d != null ? createTimePatch(d) : {}),
+            ...createDatePatch(day),
           },
           chronicleCommandPorts,
         );
@@ -1497,8 +1536,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
       t,
       setSelectedEventId,
       setSelectedPosition,
-      defaultCreateDay,
-      createTimePatch,
+      createDatePatch,
       chronicleCommandPorts,
     ],
   );
@@ -1811,12 +1849,15 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               : undefined,
           );
         } catch (error) {
-          toast.error(t("chronicle.actionFailed", "操作に失敗しました"));
+          if (!notifyIfWorkspaceQuarantined(error)) {
+            toast.error(t("chronicle.actionFailed", "操作に失敗しました"));
+          }
           if (options?.propagateFailure) {
             throw error instanceof AlreadyNotifiedSaveError
               ? error
               : new AlreadyNotifiedSaveError(
                   error instanceof Error ? error.message : String(error),
+                  { cause: error },
                 );
           }
         }
@@ -2174,7 +2215,10 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         creating={creating}
         disabled={!chronicleInteractive}
         onNew={handleAdd}
-        onExtract={() => setExtractOpen(true)}
+        onExtract={() => {
+          setExtractMounted(true);
+          setExtractOpen(true);
+        }}
         onSaveCalendar={saveCalendar}
         onToggleLock={toggleLock}
         onGotoConflict={handleGotoConflict}
@@ -2439,13 +2483,17 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         </div>
       )}
 
-      <ChronicleExtractDialog
-        open={extractOpen}
-        onOpenChange={setExtractOpen}
-        onImported={refresh}
-        scope={chronicleScope}
-        isActive={isActive && workspaceReady}
-      />
+      {extractMounted && (
+        <Suspense fallback={null}>
+          <ChronicleExtractDialog
+            open={extractOpen}
+            onOpenChange={setExtractOpen}
+            onImported={refresh}
+            scope={chronicleScope}
+            isActive={isActive && workspaceReady}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

@@ -44,9 +44,19 @@ describe("narrative maintenance Change Feed schema (SCHEMA 22)", () => {
   it("is emitted by the SCHEMA 22 Native migration contract", () => {
     // SCHEMA 23 added reservation columns to narrative_change_cursors. SCHEMA 41
     // removes stale project epoch-marker heads without changing the
-    // narrative_change_* table/index definitions. Keep this exact guard so
-    // each schema bump revisits the contract assertions below.
-    expect(contractJson.schemaVersion).toBe(41);
+    // narrative_change_* table/index definitions, SCHEMA 42 only indexes
+    // narrative_proposal_decisions, and SCHEMA 43 only adds two nullable
+    // narrative_scene_scope_bindings declaration columns, SCHEMA 44 only
+    // adds the narrative_scope_project_defaults table, SCHEMA 45 has no DDL
+    // (a Freshness dead-letter reservation release), and SCHEMA 46 only adds
+    // the Native-owned commit sequence/lineage tables and their grimodex_clock_*
+    // triggers. SCHEMA 47 adds the closed Mastra memory tables and their
+    // cascade edges. SCHEMA 48 adds the closed immutable ERM tables
+    // (DR-M3-39). SCHEMA 49 adds the closed chronicle_date_migration_events
+    // table (CED/1 I5, DR-CED-22). SCHEMA 50 adds the closed AgentRun tables
+    // and their cascade edges (DR-A3-1). Keep this exact guard so each schema
+    // bump revisits the contract assertions below.
+    expect(contractJson.schemaVersion).toBe(51);
     expect(
       contractJson.tables.narrative_change_transactions.columns
         .source_change_event_uid,
