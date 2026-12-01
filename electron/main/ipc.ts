@@ -656,10 +656,11 @@ function recheckApprovedAgentPolicy(
 
 /** Reads the tool's current policy axis and fails closed when the tool is unknown. */
 export async function isAgentToolPolicyAllowed(
-  backend: NapiBackendLike,
+  backend: Pick<NapiBackendLike, "dbExecute">,
   projectId: string,
   toolName: string,
   callerIdentity?: MainIssuedCallerIdentity,
+  requireBodyWrite = false,
 ): Promise<boolean> {
   const definition = AGENT_TOOL_COMMANDS[toolName];
   return definition
@@ -668,6 +669,7 @@ export async function isAgentToolPolicyAllowed(
         projectId,
         definition.policy,
         callerIdentity,
+        requireBodyWrite,
       )
     : false;
 }
@@ -1276,6 +1278,77 @@ function bindMainOwnedAgentMutation(
     ).map(({ lane: _lane, ...span }) => span);
   }
   return bound;
+}
+
+type LegacyReplyRecorder = Pick<
+  ReturnType<typeof import("./agentRunRecorder.js").createAgentRunRecorder>,
+  "recordResponse" | "recordSubagentExecution"
+>;
+
+export type LegacyRunRecording =
+  | { readonly enabled: false }
+  | { readonly enabled: true; readonly recorder: LegacyReplyRecorder };
+
+/** DR-A3-23: only the legacy provider loop passes through this hook. */
+export async function recordLegacyAgentResponse(
+  recorder: LegacyReplyRecorder,
+  senderId: number,
+  args: CommandArgs,
+  response: unknown,
+  model: unknown,
+): Promise<boolean> {
+  const audit = args.auditContext;
+  if (!isRecord(audit)) return false;
+  if (
+    audit.pathId !== "chat_agent_main" &&
+    audit.pathId !== "agent_research_subagent"
+  )
+    return true;
+  const { operationId, projectId, executionId } = audit;
+  if (
+    !isNonEmptyTrimmedString(operationId) ||
+    !isNonEmptyTrimmedString(projectId) ||
+    !isNonEmptyTrimmedString(executionId)
+  )
+    return false;
+  const execution = { senderId, operationId, projectId, executionId };
+  try {
+    if (audit.pathId === "agent_research_subagent") {
+      await recorder.recordSubagentExecution(execution);
+      return true;
+    }
+    const { chatMessageId } = args;
+    if (!isNonEmptyTrimmedString(chatMessageId)) return false;
+    if (
+      typeof model !== "string" ||
+      !isRecord(response) ||
+      !Array.isArray(response.blocks)
+    )
+      return false;
+    const toolUses = [];
+    for (const block of response.blocks) {
+      if (!isRecord(block)) return false;
+      if (block.type !== "tool_use") continue;
+      if (
+        typeof block.id !== "string" ||
+        !isNonEmptyTrimmedString(block.name) ||
+        !Object.hasOwn(block, "input")
+      )
+        return false;
+      toolUses.push({ id: block.id, name: block.name, input: block.input });
+    }
+    return (
+      (await recorder.recordResponse({
+        ...execution,
+        chatMessageId,
+        model,
+        toolUses,
+      })) === "recorded"
+    );
+  } catch {
+    // Keep the provider reply available for normal display/save after a recording failure.
+    return false;
+  }
 }
 
 /** Main-only authority issuer shared by the legacy invoke and Mastra turn loop. */
@@ -1920,6 +1993,7 @@ export function registerIpcRouter(
    * the workspace switch's lease.
    */
   mastraTurnOwner?: MastraTurnOwner,
+  legacyRunRecording: LegacyRunRecording = { enabled: false },
 ): void {
   // NIR-1 local generation (DD-1b): Main's gate is open only when the journey
   // seam opened Native's gate at this registration (DR-DD1B-3, DR-DD1B-4).
@@ -2197,6 +2271,16 @@ export function registerIpcRouter(
               },
               secrets,
               broadcast,
+              recordLegacyAgentResponse: legacyRunRecording.enabled
+                ? (args, response, model) =>
+                    recordLegacyAgentResponse(
+                      legacyRunRecording.recorder,
+                      event.sender.id,
+                      args,
+                      response,
+                      model,
+                    )
+                : undefined,
               issueAgentAuthorityCapabilities: (agentArgs, response) =>
                 issueAgentAuthorityCapabilitiesForSender(
                   event.sender.id,

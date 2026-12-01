@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import i18next from "@/lib/i18n";
 
 // Mock deps so executors can be dispatched without a real Tauri / DB runtime.
 const {
@@ -272,8 +273,9 @@ describe("executeTool — main authorization for protected writes", () => {
       expect(result).toEqual({
         toolCallId: "call-1",
         name,
-        error: "Tool execution requires authorization.",
-        summary: "Error: Tool execution requires authorization.",
+        error:
+          "The tool input contains unsupported fields. Remove fields not listed in the tool schema and try again.",
+        summary: i18next.t("chat.toolInputUnsupported"),
         tokensUsed: 0,
         content: null,
       });
