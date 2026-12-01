@@ -10,6 +10,7 @@ import { useTranslation } from "react-i18next";
 import { useEditor } from "@tiptap/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
+import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { createEditorProjectionGuardExtension } from "@/features/editor/editorProjectionGuard";
 import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
@@ -3551,6 +3552,7 @@ export function EditorPane({
 
   const handlePaletteSubmitAb = useCallback(
     (command: InlineAiCommand, prompt: string) => {
+      if (blockIfPolicyOff("bodyWrite")) return;
       if (
         !editor ||
         !inputProjectionReadyRef.current ||
