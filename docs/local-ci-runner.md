@@ -651,7 +651,7 @@ as it is, so it includes the two `native-current-human-capture` steps of the
 `integration` shard (described below) as well. Default/reusable CI is
 not unchanged for this job and for `frontend` (split as described here and
 above); the other jobs keep their commands. The shards run the target kinds of the former single
-`cargo test --workspace --exclude grimodex --features
+`cargo test --workspace --features
 grimodex-semantic/semantic-embedding`, with the same workspace build and
 therefore the same test cfg (except for the two `native-current-human-capture`
 steps of `integration`, below): `lib-graph` runs `--lib` with the filter
@@ -660,7 +660,7 @@ renamed module cannot silently drop the parallelism), `lib-rest` runs `--lib`
 with the same string as `--skip` (so a new test module lands in `lib-rest`), and
 `integration` runs the targets `--lib` does not select (`--bins --test '*'` and
 `--doc`). The examples are **built, not run**, as the former `cargo test` did:
-`integration` runs `cargo build --workspace --exclude grimodex --features
+`integration` runs `cargo build --workspace --features
 grimodex-semantic/semantic-embedding --profile test --examples`, which compiles
 them as plain executables under the test profile (verified against `cargo test
 -v`; `cargo test --examples --no-run` would compile a `--test` harness

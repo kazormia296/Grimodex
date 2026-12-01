@@ -166,7 +166,7 @@ WebKitGTK 起因の縦書きエンジンバグ6種（button縦書き拒否 / inl
 - **Phase 2 — Electron シェル**: main/preload、ウィンドウクローム（app-region CSS）、db_execute ブリッジ、イベントチャネル、close veto / パネル別窓（BrowserWindow）再設計
 - **Phase 3 — ネイティブ再結線**: napi-rs パッケージング CI（3OS）、chokidar、safeStorage 移行、queryLocalFonts（日本語 family 名優先ロジックの実機確認）、vivliostyle 子プロセス、MCP extraResources
 - **Phase 4 — リリース/updater（実装完了、リリース実行前）**: electron-builder 全ターゲット、electron-updater + Apple 署名/notarization、Tauri v1.0.0 Draft asset / bridge key の凍結、最終公開 v0.10.4 の移行fixture、tauri 形式 latest.json の immutable 同梱ジョブ、userData/API キー移行、release-only native feature、Linux GLIBC 2.39 / RPM posttrans gate。v2 tag / Draft release は未作成
-- **Phase 5 — 撤去（実装完了）**: WebKitGTK専用回避を41対象ファイルで `+87/-2,157`（net `-2,070`）削除。`webkit_features.rs`、NVIDIA DMABUF回避、直接`webkit2gtk`/`glib`依存、WebKit browser gateを撤去し、Chromium固有caret・CSS prefixは維持。CI/devcontainer/skill/MANUAL_TEST_CHECKLISTをElectronへ更新し、version正本を`package.json`へ一本化、v2.0.0 release notesを追加。Tauri root shell全撤去は純ロジックテスト80件の移設を伴うため別フェーズ
+- **Phase 5 — 撤去（実装完了）**: WebKitGTK専用回避を41対象ファイルで `+87/-2,157`（net `-2,070`）削除。`webkit_features.rs`、NVIDIA DMABUF回避、直接`webkit2gtk`/`glib`依存、WebKit browser gateを撤去し、Chromium固有caret・CSS prefixは維持。CI/devcontainer/skill/MANUAL_TEST_CHECKLISTをElectronへ更新し、version正本を`package.json`へ一本化、v2.0.0 release notesを追加。Tauri root shell は2026-12-01に撤去した。テストの移設先は [Phase 3 設計書 §9](Grimodex_Electron移行Phase3設計書.md#9-tauri-root-shell-の撤去2026-12-01) を参照
 
 ### 移行期間中の運用
 

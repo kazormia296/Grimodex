@@ -1952,14 +1952,14 @@ jobs:
         if: matrix.shard == 'lib-graph'
         working-directory: src-tauri
         run: >-
-          cargo check --workspace --exclude grimodex
+          cargo check --workspace
           --features grimodex-semantic/semantic-embedding
 
       - name: cargo clippy
         if: matrix.shard == 'lib-graph'
         working-directory: src-tauri
         run: >-
-          cargo clippy --workspace --exclude grimodex --all-targets
+          cargo clippy --workspace --all-targets
           --features grimodex-semantic/semantic-embedding
           -- -D warnings
 
@@ -1972,7 +1972,7 @@ jobs:
         run: |
           set -euo pipefail
           log="$(mktemp)"
-          cargo test --workspace --exclude grimodex --features grimodex-semantic/semantic-embedding --lib -- narrative_extraction::nir1_graph 2>&1 | tee "$log"
+          cargo test --workspace --features grimodex-semantic/semantic-embedding --lib -- narrative_extraction::nir1_graph 2>&1 | tee "$log"
           passed="$(awk '/^test result: /{for(i=2;i<=NF;i++)if($i=="passed;")s+=$(i-1)}END{print s+0}' "$log")"
           echo "lib-graph: $passed tests passed"
           if [ "$passed" -eq 0 ]; then
@@ -1984,7 +1984,7 @@ jobs:
         if: matrix.shard == 'lib-rest'
         working-directory: src-tauri
         run: >-
-          cargo test --workspace --exclude grimodex
+          cargo test --workspace
           --features grimodex-semantic/semantic-embedding
           --lib -- --skip narrative_extraction::nir1_graph
 
@@ -1992,7 +1992,7 @@ jobs:
         if: matrix.shard == 'integration'
         working-directory: src-tauri
         run: >-
-          cargo test --workspace --exclude grimodex
+          cargo test --workspace
           --features grimodex-semantic/semantic-embedding
           --bins --test '*'
 
@@ -2000,7 +2000,7 @@ jobs:
         if: matrix.shard == 'integration'
         working-directory: src-tauri
         run: >-
-          cargo test --workspace --exclude grimodex
+          cargo test --workspace
           --features grimodex-semantic/semantic-embedding
           --doc
 
@@ -2011,7 +2011,7 @@ jobs:
         if: matrix.shard == 'integration'
         working-directory: src-tauri
         run: >-
-          cargo build --workspace --exclude grimodex
+          cargo build --workspace
           --features grimodex-semantic/semantic-embedding
           --profile test --examples
 

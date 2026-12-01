@@ -120,8 +120,7 @@ test("uses non-open-source metadata for first-party JavaScript and Rust packages
   const workspaceManifest = await read("src-tauri/Cargo.toml");
   assert.match(workspaceManifest, /\[workspace\.package\]/);
   assert.match(workspaceManifest, /license-file = "\.\.\/LICENSE"/);
-  assert.match(workspaceManifest, /license-file\.workspace = true/);
-  assert.match(workspaceManifest, /publish\.workspace = true/);
+  assert.match(workspaceManifest, /^publish = false$/m);
 
   const cratesRoot = path.join(ROOT, "src-tauri", "crates");
   const crateDirectories = (await readdir(cratesRoot, { withFileTypes: true }))

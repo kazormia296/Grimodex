@@ -87,9 +87,9 @@ _Chat — AIチャットと会話履歴を並べたビュー_
 - **MCP:** standalone Rust sidecar sharing the application crates
 - **Test:** Vitest + Playwright Electron smoke tests
 
-The supported runtime is Electron. The Tauri app package at the `src-tauri` root remains in the tree as frozen legacy code for v1 compatibility and migration validation; active Rust domain crates under `src-tauri/crates/` are shared by the Electron N-API module and the standalone MCP server.
+The Electron N-API module and the standalone MCP server share the Rust workspace under `src-tauri/crates/`. The v1 updater bridge and data migration still use the original Tauri application identity.
 
-サポート対象のランタイムは Electron です。`src-tauri` 直下の Tauri app package は v1 互換・移行検証用の frozen legacy として残しています。一方、`src-tauri/crates/` の Rust ドメイン実装は Electron の N-API モジュールと standalone MCP サーバーから引き続き共用します。
+Electron の N-API モジュールと standalone MCP サーバーは、`src-tauri/crates/` の Rust 実装を共用します。v1 のアップデーターとデータ移行には旧 Tauri アプリの識別子を引き続き使います。
 
 ---
 
@@ -111,7 +111,7 @@ pnpm lint:fix
 npx tsc --noEmit        # type check
 
 cargo check --manifest-path electron/native/grimodex-node/Cargo.toml
-cargo test --manifest-path src-tauri/Cargo.toml --workspace --exclude grimodex --features grimodex-semantic/semantic-embedding
+cargo test --manifest-path src-tauri/Cargo.toml --workspace --features grimodex-semantic/semantic-embedding
 ```
 
 ### Working with coding agents / コーディングエージェントとの開発

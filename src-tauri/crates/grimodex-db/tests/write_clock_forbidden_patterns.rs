@@ -22,8 +22,8 @@
 //!
 //! # 走査の範囲と除外の仕組み
 //!
-//! 走査するのは製品のソース `src-tauri/crates/*/src`、`src-tauri/src`（frozen legacy の
-//! Tauri shell）、`electron/native/grimodex-node/src` の `*.rs` と、各 crate の `Cargo.toml`。
+//! 走査するのは製品のソース `src-tauri/crates/*/src`、`electron/native/grimodex-node/src`
+//! の `*.rs` と、各 crate の `Cargo.toml`。
 //! 単純な文字列検索だが、次を取り除いてから探す（誤検知で許可リストが膨らまないように）。
 //!
 //! 1. コメント（`//`、`/* */`）。説明文に禁止語を書いてよい。
@@ -549,10 +549,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn product_source_roots(root: &Path) -> Vec<PathBuf> {
-    let mut roots = vec![
-        root.join("src-tauri/src"),
-        root.join("electron/native/grimodex-node/src"),
-    ];
+    let mut roots = vec![root.join("electron/native/grimodex-node/src")];
     for entry in std::fs::read_dir(root.join("src-tauri/crates")).expect("read crates") {
         let src = entry.expect("crate entry").path().join("src");
         if src.is_dir() {

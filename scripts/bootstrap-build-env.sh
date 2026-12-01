@@ -181,9 +181,9 @@ cat <<'EOF'
   pnpm test:electron --run
 
   # 共有 Rust crates（凍結した root Tauri shell は除外）
-  cargo check --manifest-path src-tauri/Cargo.toml --workspace --exclude grimodex --features grimodex-semantic/semantic-embedding
-  cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --exclude grimodex --all-targets --features grimodex-semantic/semantic-embedding -- -D warnings
-  cargo test --manifest-path src-tauri/Cargo.toml --workspace --exclude grimodex --features grimodex-semantic/semantic-embedding
+  cargo check --manifest-path src-tauri/Cargo.toml --workspace --features grimodex-semantic/semantic-embedding
+  cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets --features grimodex-semantic/semantic-embedding -- -D warnings
+  cargo test --manifest-path src-tauri/Cargo.toml --workspace --features grimodex-semantic/semantic-embedding
 
   # 起動 / リリースビルド
   pnpm electron:dev

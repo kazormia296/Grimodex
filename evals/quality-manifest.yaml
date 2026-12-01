@@ -49,7 +49,7 @@ requirements:
       - src/lib/browser-mock.ai-runtime.test.ts
     heavyTests:
       - src/features/ai-verification/singleShot.live.test.ts
-      - src-tauri/src/commands/post_effect.rs
+      - src-tauri/crates/grimodex-post-effect/tests/post_effect_live.rs
     evaluatedBy:
       - eval-prompt-post-effect-json
       - eval-route-search-codex
@@ -1148,7 +1148,7 @@ requirements:
       - src/features/ai-context/nir1Packing.test.ts
       - src/features/ai-context/finalizeTurnPayload.test.ts
     heavyTests:
-      - src-tauri/src/commands/post_effect.rs
+      - src-tauri/crates/grimodex-post-effect/tests/post_effect_live.rs
       - src/features/codex/candidateJudgment.live.test.ts
       - src/features/codex/codexYomi.live.test.ts
       - experiments/lfm25-encoder-phase0/grimodex_lfm_eval/impact_gate4_runner.py
@@ -2234,7 +2234,7 @@ heavyEvaluations:
     reason: Requires both pinned local FP32 model snapshots and several minutes of isolated CPU time to measure every window from 30 complete scenes plus the saturated 30-window stress.
   - id: heavy-rust-post-effect-live
     suiteId: prompt-contract
-    command: cargo test --manifest-path src-tauri/Cargo.toml --no-default-features post_effect_live -- --nocapture
+    command: cargo test --manifest-path src-tauri/Cargo.toml -p grimodex-post-effect --test post_effect_live -- --ignored --nocapture
     reason: Maintainer-local live model qualification for the desktop Rust route; requires a billed OpenRouter model and isolated credentials.
   - id: heavy-codex-prompt-surfaces
     suiteId: prompt-contract

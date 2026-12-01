@@ -689,8 +689,6 @@
             "test",
             "--workspace",
             "--exclude",
-            "grimodex",
-            "--exclude",
             "grimodex-db",
             "--features",
             "grimodex-semantic/semantic-embedding"
@@ -712,8 +710,6 @@
           "args": [
             "check",
             "--workspace",
-            "--exclude",
-            "grimodex",
             "--features",
             "grimodex-semantic/semantic-embedding"
           ],
@@ -732,8 +728,6 @@
           "args": [
             "clippy",
             "--workspace",
-            "--exclude",
-            "grimodex",
             "--all-targets",
             "--features",
             "grimodex-semantic/semantic-embedding",
@@ -771,8 +765,6 @@
           "args": [
             "test",
             "--workspace",
-            "--exclude",
-            "grimodex",
             "--features",
             "grimodex-semantic/semantic-embedding",
             "--no-run"

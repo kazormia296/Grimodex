@@ -490,8 +490,7 @@ function productionMutationSites(table: string): MutationSite[] {
   );
   const sites: MutationSite[] = [];
   // scripts/ と electron/scripts/ は使い捨ての DB を操作する開発・CI の harness で、製品に同梱されない。
-  // src-tauri/src は frozen legacy の Tauri shell だが、製品に同梱されうるので対象に含める。
-  for (const root of ["src-tauri/crates", "src-tauri/src", "electron", "src"]) {
+  for (const root of ["src-tauri/crates", "electron", "src"]) {
     const absoluteRoot = path.join(REPO_ROOT, root);
     for (const absolute of walkFiles(absoluteRoot)) {
       const relative = path.relative(REPO_ROOT, absolute).replaceAll("\\", "/");

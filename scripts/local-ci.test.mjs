@@ -4600,8 +4600,6 @@ test("Full task plan preserves obligations across Cargo-native Rust shards", asy
         "test",
         "--workspace",
         "--exclude",
-        "grimodex",
-        "--exclude",
         "grimodex-db",
         "--features",
         "grimodex-semantic/semantic-embedding",
@@ -4636,8 +4634,6 @@ test("Full task plan preserves obligations across Cargo-native Rust shards", asy
   assert.deepEqual(tasksById.get("rust.tests").command.args, [
     "test",
     "--workspace",
-    "--exclude",
-    "grimodex",
     "--features",
     "grimodex-semantic/semantic-embedding",
     "--no-run",

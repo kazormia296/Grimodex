@@ -1,6 +1,6 @@
 {
   "version": "full-workload-allocation/1",
-  "registryDigest": "sha256:4d7594c626640f164dc840cad20470fd87279bc248c98bcd3271537a0a316b2b",
+  "registryDigest": "sha256:6753079da17ea05f570d7dc6f2d150bd60827b78e8ae2a03341612cf02e3f1d5",
   "maxParallelTasks": 1,
   "sources": [
     {
@@ -9,7 +9,7 @@
     },
     {
       "path": "scripts/local-ci-registry.json",
-      "sha256": "466bb0483e84a7306736da8898c2c356523ea935f66497daef44e33260c97191"
+      "sha256": "88862178a1222b9572b9c525c846061ad53e49a2eebe51aa3e6944ff5b868eb1"
     },
     {
       "path": "scripts/local-ci-full-admission.mjs",
@@ -49,11 +49,11 @@
     },
     {
       "path": "src-tauri/Cargo.toml",
-      "sha256": "a8939cb7b0b67e4898fc252d610fc42b2bcf646c1ec5c132a23ca5b46e4cd4a2"
+      "sha256": "ceb019be86b41e5902e4d154d0029be862baa135cf1102935769d767bf2acb88"
     },
     {
       "path": "src-tauri/Cargo.lock",
-      "sha256": "d744509045573dccbb02860b371567a4de5c030829798a60a95eced01fade388"
+      "sha256": "ae03ea777cbd0843f7a35266f762f0451c327f6428af2a7678f40eb21b45cd16"
     },
     {
       "path": "electron/native/grimodex-node/Cargo.toml",
@@ -69,7 +69,7 @@
     },
     {
       "path": "src-tauri/crates/grimodex-db/Cargo.toml",
-      "sha256": "e21df6b68adb25b730f664323bc73c9a47f181fcf1fb600208d52c3492db55ff"
+      "sha256": "67726010a171764f9f0c219fe1acd6ddfc8640303192cc72802763fc0b044a3c"
     },
     {
       "path": "src-tauri/crates/grimodex-lint/Cargo.toml",
@@ -5436,7 +5436,7 @@
     },
     {
       "id": "rust.tests-other-workspace",
-      "commandDigest": "50a4dd06870dea427677f77a7cf7608c435c41e7dc314d584201301ed3d6cb9f",
+      "commandDigest": "fe76d575b5361ef7849e6ed6e567ccc1fb715ab58f57404d58653b3514973f23",
       "timeoutMs": 900000,
       "terms": [
         {
@@ -5483,7 +5483,7 @@
     },
     {
       "id": "rust.check",
-      "commandDigest": "6d85457b7f5933fef8238180cfb488eb4fd20fbf658fea7065a6aa13c91acd3a",
+      "commandDigest": "6c4ce1c767ff596989451e063239f835374d1347f833cc883b833deedefee7cb",
       "timeoutMs": 900000,
       "terms": [
         {
@@ -5530,7 +5530,7 @@
     },
     {
       "id": "rust.clippy",
-      "commandDigest": "702b2086fd76cb951fe37d4cefea403da0ba66864aedf49498703b7ee22f0aab",
+      "commandDigest": "499cd448107f56699d77f535fe1536617f3463f75a88fad2f98ef651338a1bf0",
       "timeoutMs": 900000,
       "terms": [
         {
@@ -5577,7 +5577,7 @@
     },
     {
       "id": "rust.tests",
-      "commandDigest": "135783ab425cdd6cc4d65f838e6d4ec89dfda282841546abe0d92ad0627306e0",
+      "commandDigest": "796878304b88a03b76391849544ca9da8fabc3a98ed0d337e027d8c467fc58f6",
       "timeoutMs": 900000,
       "terms": [
         {

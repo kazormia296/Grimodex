@@ -10,8 +10,8 @@ Electron + React 19 + TypeScript、TipTap、SQLite の小説執筆エディタ�
 - IPC の正本は `electron/shared/ipcContract.ts`。main で引数を再検証する。
   renderer は `src/lib/` の wrapper 経由で `window.grimodex` を利用する。
 - Rust ドメイン実装は `src-tauri/crates/`、Electron binding は
-  `electron/native/grimodex-node/`。`src-tauri` 直下の Tauri shell は v1 互換・移行確認用の
-  frozen legacy で、新機能の実装先にしない。共有 crates と standalone MCP は現役。
+  `electron/native/grimodex-node/`。`src-tauri/Cargo.toml` は standalone MCP を含む
+  共有 crates の仮想 workspace。v1 からの更新・データ移行の互換性を維持する。
 - React は関数コンポーネントと hooks、グローバル状態は Zustand、局所状態は Jotai。
   ES modules、TypeScript strict、2スペースインデントを使う。
 - renderer の DB 操作は Drizzle 経由。schema／migration の正本は `grimodex-db`。

@@ -130,19 +130,61 @@ describe("register", () => {
     expect(scan.dirs.some((d) => d.relPath === "chapter")).toBe(true);
   });
 
-  it("重複（子）root を overlap で拒否（Rust try_register_rejects_child_of_existing）", async () => {
-    const { manager } = build();
-    const parent = tempDir("ov-parent");
-    const child = path.join(parent, "sub");
-    mkdirSync(child);
-    await manager.register("parent", parent, "Parent");
-    await expect(manager.register("child", child, "Child")).rejects.toThrow(
-      /overlaps/,
-    );
-    // child は未登録 → scan は unknown root
-    await expect(manager.scan("child")).rejects.toThrow(
+  it.each([
+    ["parent", "parent"],
+    ["parent", "child"],
+    ["child", "parent"],
+  ] as const)(
+    "%s を登録した後は %s の重複を watcher 起動前に拒否する",
+    async (first, second) => {
+      const { manager, watchers } = build();
+      const parent = tempDir("ov-parent");
+      const child = path.join(parent, "sub");
+      mkdirSync(child);
+      const paths = { parent, child };
+      await manager.register("first", paths[first], "First");
+      await expect(
+        manager.register("second", paths[second], "Second"),
+      ).rejects.toThrow(/overlaps/);
+      expect(watchers).toHaveLength(1);
+      await expect(manager.scan("second")).rejects.toThrow(
+        /unknown external root/,
+      );
+      await expect(manager.scan("first")).resolves.toBeDefined();
+    },
+  );
+
+  it("別名で選んだディレクトリも実体が重なれば拒否する", async () => {
+    const { manager, watchers } = build();
+    const root = withFiles("ov-real");
+    const alias = path.join(tempDir("ov-alias"), "link");
+    symlinkSync(root, alias, "junction");
+    await manager.register("root", root, "Root");
+    await expect(
+      manager.register(
+        "alias-child",
+        path.join(alias, "chapter"),
+        "Alias child",
+      ),
+    ).rejects.toThrow(/overlaps/);
+    expect(watchers).toHaveLength(1);
+  });
+
+  it("登録済みディレクトリが消えても別の root を登録でき、存在しない新規 root は拒否する", async () => {
+    const { manager, watchers } = build();
+    const first = withFiles("gone");
+    await manager.register("first", first, "First");
+    rmSync(first, { recursive: true });
+    const second = withFiles("live");
+    await expect(
+      manager.register("missing", path.join(second, "missing"), "Missing"),
+    ).rejects.toThrow(/not a directory/);
+    await expect(manager.scan("missing")).rejects.toThrow(
       /unknown external root/,
     );
+    await manager.register("second", second, "Second");
+    await expect(manager.readFile("second", "a.md")).resolves.toBe("alpha");
+    expect(watchers).toHaveLength(2);
   });
 
   it("watcher 起動失敗時に root をロールバック（Rust register_with_rollback）", async () => {

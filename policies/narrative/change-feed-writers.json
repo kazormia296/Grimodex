@@ -113,7 +113,7 @@
       "pnpm electron:product-journeys",
       "pnpm test --run src/features/concurrency/externalWriteFeed.test.ts src/lib/browser-mock.undo-change-feed.test.ts",
       "pnpm --dir electron/native/grimodex-node test",
-      "cargo test --manifest-path src-tauri/Cargo.toml --workspace --exclude grimodex --features grimodex-semantic/semantic-embedding",
+      "cargo test --manifest-path src-tauri/Cargo.toml --workspace --features grimodex-semantic/semantic-embedding",
       "pnpm verify:quality"
     ],
     "testFiles": [

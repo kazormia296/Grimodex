@@ -525,7 +525,8 @@ const RELATION_EVAL_TEST =
 const CODEX_YOMI_TEST = "src/features/codex/codexYomi.live.test.ts";
 const CANDIDATE_JUDGMENT_TEST =
   "src/features/codex/candidateJudgment.live.test.ts";
-const POST_EFFECT_RUST = "src-tauri/src/commands/post_effect.rs";
+const POST_EFFECT_RUST =
+  "src-tauri/crates/grimodex-post-effect/tests/post_effect_live.rs";
 const BROWSER_BYOK_CONTRACT_TEST = "src/lib/browser-ai.test.ts";
 const BROWSER_BYOK_CONSENT_CONTRACT_TEST =
   "src/lib/browser-mock.ai-runtime.test.ts";
@@ -1379,7 +1380,7 @@ export const AI_PATHS: AiPathEntry[] = [
     verifier: "rust-live",
     testRef: POST_EFFECT_RUST,
     testName: "intent_drift_live",
-    note: "Rust 側 #[cfg(test)] ライブテストが実 OpenRouter を叩き、extract_json + JSON parse の到達経路を検証（プロンプト/解析が Rust 側のため Rust で検証）。",
+    note: "共有 Rust のライブテストが OpenRouter に代表プロンプトを送り、extract_json と JSON parse を検証。",
   },
   {
     id: "post_effect_review",

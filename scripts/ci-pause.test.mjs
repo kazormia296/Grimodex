@@ -1026,7 +1026,7 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   assert.deepEqual(rust.strategy, { "fail-fast": false, matrix: { shard: ["lib-graph", "lib-rest", "integration"] } });
   assert.equal(rust.name, "Shared Rust crates (${{ matrix.shard }})");
   assert.equal(rust.steps.find(({ uses }) => uses?.startsWith("Swatinem/rust-cache@")).with.key, "${{ matrix.shard }}");
-  const base = "cargo test --workspace --exclude grimodex --features grimodex-semantic/semantic-embedding";
+  const base = "cargo test --workspace --features grimodex-semantic/semantic-embedding";
   const graphFilter = "narrative_extraction::nir1_graph";
   // The lib-graph test step runs the filtered `--lib` tests inside a guard
   // script (asserted below); it is represented here by its `cargo test` line.
@@ -1049,8 +1049,8 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   assert.deepEqual(nativeLibStep.run.trim().split("\n"), nativeCaptureLibRunLines);
   const nativeLibRepresentative = `for each of ${nativeCaptureLibFilters.length} filters: ${nativeCaptureLibCargo}`;
   assert.deepEqual(rust.steps.filter((step) => step["working-directory"] === "src-tauri").map((step) => [step.if, step === graphStep ? graphCargo : step === nativeLibStep ? nativeLibRepresentative : step.run.trim()]), [
-    ["matrix.shard == 'lib-graph'", "cargo check --workspace --exclude grimodex --features grimodex-semantic/semantic-embedding"],
-    ["matrix.shard == 'lib-graph'", "cargo clippy --workspace --exclude grimodex --all-targets --features grimodex-semantic/semantic-embedding -- -D warnings"],
+    ["matrix.shard == 'lib-graph'", "cargo check --workspace --features grimodex-semantic/semantic-embedding"],
+    ["matrix.shard == 'lib-graph'", "cargo clippy --workspace --all-targets --features grimodex-semantic/semantic-embedding -- -D warnings"],
     // `--lib` selects every unit test of the workspace libraries. The same
     // string is the filter in one shard and the `--skip` in the other, so the two
     // are exact complements and a new test module falls into lib-rest.
@@ -1065,7 +1065,7 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
     // builds them. `cargo test --examples` would compile them as a test harness
     // instead, and `cargo build --examples` without `--profile test` would use
     // the dev profile; neither is the same compilation.
-    ["matrix.shard == 'integration'", "cargo build --workspace --exclude grimodex --features grimodex-semantic/semantic-embedding --profile test --examples"],
+    ["matrix.shard == 'integration'", "cargo build --workspace --features grimodex-semantic/semantic-embedding --profile test --examples"],
     ["matrix.shard == 'integration'", "cargo test -p grimodex-db --features test-failpoints --test workspace_migration_supervisor"],
     ["matrix.shard == 'integration'", "cargo test -p grimodex-db --test narrative_runtime_authority"],
     ["matrix.shard == 'integration'", "cargo test -p grimodex-license --features licensing"],

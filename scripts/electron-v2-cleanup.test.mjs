@@ -50,7 +50,7 @@ describe("Electron v2 cleanup contract", () => {
     );
   });
 
-  it("removes WebKitGTK-only frontend and Rust workarounds", () => {
+  it("removes WebKitGTK-only frontend workarounds", () => {
     const removedFiles = [
       "scripts/setup-webkit-host-libs.sh",
       "src/lib/verticalFormControls.ts",
@@ -58,7 +58,6 @@ describe("Electron v2 cleanup contract", () => {
       "src/features/editor/useEmphasisDotsFallback.ts",
       "src/features/editor/useWebKitGtkVerticalScrollResetGuard.ts",
       "src/features/editor/webkitFocusScrollGuard.ts",
-      "src-tauri/src/webkit_features.rs",
     ];
     for (const relativePath of removedFiles) {
       assert.equal(
@@ -71,12 +70,15 @@ describe("Electron v2 cleanup contract", () => {
     assert.doesNotMatch(read("src/index.css"), /data-engine=["']webkitgtk/);
     assert.doesNotMatch(read("src/index.css"), /data-vfc/);
     assert.doesNotMatch(read("src/lib/platform.ts"), /isWebKit|isLinux/);
-    assert.doesNotMatch(
-      read("src-tauri/src/lib.rs"),
-      /WEBKIT_|webkit_features/,
-    );
-    assert.doesNotMatch(read("src-tauri/Cargo.toml"), /^webkit2gtk\s*=/m);
-    assert.doesNotMatch(read("src-tauri/Cargo.toml"), /^glib\s*=/m);
+  });
+
+  it("keeps the Rust workspace free of a root app package and Tauri shell", () => {
+    assert.equal(existsSync(path.join(repoRoot, "src-tauri/src")), false);
+    const manifest = read("src-tauri/Cargo.toml");
+    assert.match(manifest, /^\[workspace\]$/m);
+    assert.doesNotMatch(manifest, /^\[package\]$/m);
+    assert.doesNotMatch(manifest, /^webkit2gtk\s*=/m);
+    assert.doesNotMatch(manifest, /^glib\s*=/m);
   });
 
   it("keeps browser and development gates Chromium-only", () => {
@@ -90,10 +92,9 @@ describe("Electron v2 cleanup contract", () => {
     assert.doesNotMatch(browserConfig, /browser:\s*["']webkit["']/);
     assert.doesNotMatch(ci, /playwright[^\n]*chromium[^\n]*webkit/);
     assert.doesNotMatch(ci, /libwebkit2gtk|libayatana-appindicator/);
-    assert.match(ci, /--workspace --exclude grimodex/);
     assert.match(
       ci,
-      /cargo test --workspace --exclude grimodex\s+--features grimodex-semantic\/semantic-embedding/,
+      /cargo test --workspace\s+--features grimodex-semantic\/semantic-embedding/,
     );
     assert.doesNotMatch(container, /webkit2gtk|WEBKIT_DISABLE|tauri-vscode/);
   });
