@@ -1,0 +1,1596 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentRunErrorCode } from "../shared/agentRunTypes.js";
+import {
+  bindCanonicalAuthorityContext,
+  NAPI_COMMANDS,
+  type NapiBackendLike,
+} from "../shared/ipcContract.js";
+import {
+  AGENT_APPROVAL_CAPABILITY_TTL_MS,
+  createAgentApprovalExchange,
+  type AgentApprovalPendingInfo,
+} from "./agentApprovalExchange.js";
+import { createMainAgentApprovalExchange } from "./agentApprovalMainReads.js";
+import { createAgentApprovalTargetReader } from "./agentApprovalTargetReader.js";
+import { createAgentRunRecorder } from "./agentRunRecorder.js";
+import type {
+  AgentRunApprovalPort,
+  AgentRunLedgerEntry,
+} from "./agentRunRecorderPort.js";
+import { agentToolInputDigest } from "./agentToolInputDigest.js";
+import {
+  agentAuthorityRequestId,
+  bindRendererAuthorityForIpc,
+  consumeAndBindAgentAuthorityCapability,
+  isAgentToolPolicyAllowed,
+  prepareAgentAuthorityCapability,
+  recordLegacyAgentResponse,
+} from "./ipc.js";
+import { createMainReadDb } from "./mastraRead/db.js";
+import { createProfileEgressGate } from "./profileEgress.js";
+
+vi.mock("electron", () => ({ dialog: {} }));
+
+type NativeBackendInstance = NapiBackendLike &
+  Parameters<typeof createAgentRunRecorder>[0]["backend"] &
+  Required<
+    Pick<
+      NapiBackendLike,
+      | "openWorkspace"
+      | "dbExecute"
+      | "seedSampleWorkspace"
+      | "shutdownWorkspaceLifecycle"
+    >
+  >;
+
+// path は部品から組み立てる。scripts/ci-change-scope.test.mjs は相対の import を
+// すべて解決できることを求め、CI のその段には .node がまだ無い。
+const ADDON = path.join(
+  path.resolve(__dirname, "..", ".."),
+  "electron",
+  "native",
+  "grimodex-node",
+  "grimodex-node.node",
+);
+const require = createRequire(import.meta.url);
+const { Backend } = require(ADDON) as {
+  Backend: new (appData: string) => NativeBackendInstance;
+};
+
+let root: string | undefined;
+let backend: NativeBackendInstance | undefined;
+
+afterEach(async () => {
+  try {
+    await backend?.shutdownWorkspaceLifecycle();
+  } finally {
+    if (root) await rm(root, { recursive: true, force: true });
+    backend = undefined;
+    root = undefined;
+  }
+});
+
+const fixtureDigest = "a".repeat(64);
+
+async function openFixture({
+  route = "legacy",
+  readPersistence = false,
+  toolInputDigest = () => fixtureDigest,
+}: {
+  route?: TurnFixture["route"];
+  readPersistence?: boolean;
+  toolInputDigest?: typeof agentToolInputDigest;
+} = {}) {
+  root = await mkdtemp(path.join(os.tmpdir(), "grimodex-agentrun-"));
+  const appData = path.join(root, "app-data");
+  await mkdir(appData);
+  const native = new Backend(appData);
+  backend = native;
+  const { path: workspacePath, projectId } = JSON.parse(
+    await native.seedSampleWorkspace(
+      "ja",
+      '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}',
+    ),
+  ) as { path: string; projectId: string };
+  const openResult = await native.openWorkspace(workspacePath);
+  const turn = {
+    senderId: 7,
+    projectId,
+    chatSessionId: "chat",
+    operationId: "turn",
+    route,
+    userMessageId: "user-message",
+    assistantMessageId: "assistant-message",
+    providerId: "fixture-provider",
+    modelId: "fixture-model",
+    endpointHash: "fixture-endpoint-hash",
+  } as const;
+  const recorder = createAgentRunRecorder({
+    backend: native,
+    isEnabled: () => true,
+    toolInputDigest,
+    newRunId: randomUUID,
+    readTurnPersistence: readPersistence
+      ? async ({
+          projectId,
+          chatSessionId,
+          userMessageId,
+          assistantMessageId,
+        }) => {
+          const { rows } = JSON.parse(
+            await native.dbExecute(
+              `SELECT m.role FROM chat_messages m
+                JOIN chat_sessions s ON s.id = m.session_id
+               WHERE s.project_id = ? AND s.id = ?
+                 AND ((m.id = ? AND m.role = 'user')
+                   OR (m.id = ? AND m.role = 'assistant'
+                       AND (m.content <> '' OR m.metadata IS NOT NULL)))`,
+              [projectId, chatSessionId, userMessageId, assistantMessageId],
+              "all",
+            ),
+          ) as { rows: { role: string }[] };
+          return {
+            userMessageComplete: rows.some(({ role }) => role === "user"),
+            assistantMessageComplete: rows.some(
+              ({ role }) => role === "assistant",
+            ),
+          };
+        }
+      : undefined,
+  });
+  async function startRun(input: TurnFixture) {
+    await native.dbExecute(
+      "INSERT INTO chat_sessions (id, project_id, title) VALUES (?, ?, ?)",
+      [input.chatSessionId, input.projectId, "Chat"],
+      "run",
+    );
+    const started = await recorder.start(input);
+    if (started.kind !== "recorded") throw new Error("expected a recorded Run");
+    return { turn: input, runId: started.runId };
+  }
+
+  const { runId } = await startRun(turn);
+  const status = async (): Promise<unknown> =>
+    JSON.parse(await native.agentRunGetStatus({ runId }));
+  return {
+    native,
+    appData,
+    openResult,
+    workspacePath,
+    recorder,
+    turn,
+    digest: fixtureDigest,
+    runId,
+    status,
+    startAnotherRun: (label: string) =>
+      startRun({ ...turn, chatSessionId: `chat-${label}`, operationId: label }),
+  };
+}
+
+type TurnFixture = Parameters<
+  ReturnType<typeof createAgentRunRecorder>["start"]
+>[0];
+type OpenApproval = Parameters<AgentRunApprovalPort["openApproval"]>[0];
+type Fixture = Awaited<ReturnType<typeof openFixture>>;
+
+async function recordToolCall(
+  { recorder, turn }: { recorder: Fixture["recorder"]; turn: TurnFixture },
+  {
+    executionId,
+    toolCallId,
+    toolName,
+  }: Pick<OpenApproval, "executionId" | "toolCallId" | "toolName">,
+  modelInput: Record<string, unknown> = {},
+) {
+  expect(
+    await recorder.recordResponse({
+      ...turn,
+      executionId,
+      chatMessageId: turn.assistantMessageId,
+      model: turn.modelId,
+      toolUses: [{ id: toolCallId, name: toolName, input: modelInput }],
+    }),
+  ).toBe("recorded");
+}
+
+async function approvalFixture(record = true) {
+  const fixture = await openFixture();
+  const { runId, digest, turn } = fixture;
+  const entry: AgentRunLedgerEntry = {
+    executionId: "execution",
+    toolCallId: "tool-call",
+    name: "update_fixture",
+    argsDigest: digest,
+    canonicalArgs: {},
+    chatMessageId: turn.assistantMessageId,
+    mainOwnedProvenanceId: "",
+    model: turn.modelId,
+    capabilityState: "not_issued",
+    executionState: "pending",
+  };
+  const approval: OpenApproval = {
+    runId,
+    expectedVersion: 0,
+    interactionId: "approval",
+    executionId: entry.executionId,
+    toolCallId: entry.toolCallId,
+    toolName: entry.name,
+    argsDigest: entry.argsDigest,
+    request: "Apply the proposed change?",
+    targetBasis: null,
+  };
+  if (record) await recordToolCall(fixture, approval);
+  const pending = {
+    runId,
+    expectedVersion: 1,
+    interactionId: approval.interactionId,
+    interactionVersion: 0,
+  };
+  return { ...fixture, entry, approval, pending };
+}
+
+async function expectCode(promise: Promise<unknown>, code: AgentRunErrorCode) {
+  await expect(promise).rejects.toHaveProperty("message", code);
+}
+
+async function readInteraction(
+  native: NativeBackendInstance,
+  interactionId: string,
+) {
+  const { rows } = JSON.parse(
+    await native.dbExecute(
+      "SELECT status, request, resolution FROM agent_run_interactions WHERE interaction_id = ?",
+      [interactionId],
+      "all",
+    ),
+  ) as {
+    rows: { status: string; request: string; resolution: string | null }[];
+  };
+  return rows[0];
+}
+
+async function readLedger(native: NativeBackendInstance, runId: string) {
+  const { rows } = JSON.parse(
+    await native.dbExecute(
+      "SELECT tool_call_ledger FROM agent_runs WHERE run_id = ?",
+      [runId],
+      "all",
+    ),
+  ) as { rows: { tool_call_ledger: string }[] };
+  return JSON.parse(rows[0].tool_call_ledger) as AgentRunLedgerEntry[];
+}
+
+async function checkReopenedDeletion(
+  { native, appData, workspacePath, turn, runId }: Fixture,
+  eventId: string,
+  committed: boolean,
+) {
+  expect(JSON.parse(await native.shutdownWorkspaceLifecycle()).status).toBe(
+    "closed",
+  );
+  backend = undefined;
+  // execFile resolves only after the reopened Native backend closes, the
+  // child exits successfully and its output streams have ended.
+  const probe = path.resolve(
+    __dirname,
+    "../test-fixtures/inspect-reopened-event-deletion.cjs",
+  );
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    [probe, ADDON, appData, workspacePath, turn.chatSessionId, eventId],
+    { timeout: 30_000, killSignal: "SIGKILL" },
+  );
+  const {
+    run: unfinished,
+    ledger,
+    receipts,
+    counts,
+  } = JSON.parse(stdout) as {
+    run: { runId: string; projectId: string; resumable: boolean };
+    ledger: AgentRunLedgerEntry[];
+    receipts: {
+      requestId: string;
+      receipt: string;
+      changePayload: string | null;
+    }[];
+    counts: { remaining: number; deletions: number };
+  };
+  expect(unfinished).toMatchObject({
+    runId,
+    projectId: turn.projectId,
+    resumable: false,
+  });
+  expect(ledger).toHaveLength(1);
+  const [call] = ledger;
+  if (!call) throw new Error("missing tool call after reopening");
+  expect(call).toMatchObject({
+    name: "delete_event",
+    canonicalArgs: { eventId },
+    executionState: "pending",
+    mainOwnedProvenanceId: expect.stringMatching(/\S/),
+  });
+  // Rebuild the request ID from the reopened ledger. The one-shot grant,
+  // writer response and payload from the old Backend are not recovery inputs.
+  const requestId = agentAuthorityRequestId(
+    call.name,
+    unfinished.projectId,
+    call.toolCallId,
+  );
+  const matching = receipts.filter((row) => row.requestId === requestId);
+  if (committed) {
+    expect(matching).toHaveLength(1);
+    const proof = matching[0]!;
+    expect(JSON.parse(proof.receipt)).toMatchObject({
+      entityId: eventId,
+      undoJournalId: requestId,
+    });
+    expect(JSON.parse(proof.changePayload ?? "null")).toMatchObject({
+      authorityEvidence: {
+        validated: true,
+        provenance: {
+          requestId,
+          mainOwnedProvenanceId: call.mainOwnedProvenanceId,
+          toolCallId: call.toolCallId,
+          executionId: call.executionId,
+        },
+      },
+    });
+  } else {
+    expect(matching).toEqual([]);
+  }
+  expect(counts).toEqual(
+    committed ? { remaining: 0, deletions: 1 } : { remaining: 1, deletions: 0 },
+  );
+}
+
+async function saveTurnMessages(
+  native: NativeBackendInstance,
+  turn: TurnFixture,
+) {
+  for (const [id, role] of [
+    [turn.userMessageId, "user"],
+    [turn.assistantMessageId, "assistant"],
+  ]) {
+    await native.dbExecute(
+      "INSERT INTO chat_messages (id, session_id, role, content) VALUES (?, ?, ?, ?)",
+      [id, turn.chatSessionId, role, "Fixture message"],
+      "run",
+    );
+  }
+}
+
+describe("AgentRun recorder against the real Native addon", () => {
+  it("opens and decides a recorded tool call through the real approval exchange", async () => {
+    const { native, recorder, turn, runId, status } = await openFixture({
+      toolInputDigest: agentToolInputDigest,
+    });
+    const executionId = "execution";
+    const toolCallId = "tool-call";
+    const toolName = "update_codex_entry";
+    // Padding makes the model digest differ from the recorder's raw-input fallback.
+    const modelInput = { id: "entry-1", name: " Revised " };
+    const invocation = {
+      executionId,
+      chatMessageId: turn.assistantMessageId,
+      model: turn.modelId,
+    };
+    expect(
+      await recorder.recordResponse({
+        ...turn,
+        ...invocation,
+        toolUses: [{ id: toolCallId, name: toolName, input: modelInput }],
+      }),
+    ).toBe("recorded");
+    const owner = { senderId: turn.senderId, projectId: turn.projectId };
+    const run = recorder.resolveRun({ ...owner, executionId });
+    if (run.kind !== "recorded") throw new Error("expected ledger binding");
+
+    const interactionId = "approval";
+    const target = {
+      summary: "Rename the codex entry",
+      basis: null,
+      baseVersions: [{ id: modelInput.id, version: 1 }],
+      expected: null,
+    };
+    const grant = { mainOwnedProvenanceId: "provenance" };
+    let notify!: (info: AgentApprovalPendingInfo) => void;
+    const pending = new Promise<AgentApprovalPendingInfo>((resolve) => {
+      notify = resolve;
+    });
+    const controller = new AbortController();
+    const exchange = createAgentApprovalExchange({
+      port: recorder,
+      inputDigest: agentToolInputDigest,
+      isPolicyAllowed: () => true,
+      readTarget: () => target,
+      prepareCapability: () => ({ grant, activate() {}, revoke() {} }),
+      onPending: notify,
+      setTimer: () => () => {},
+      newId: () => interactionId,
+    });
+    const request = exchange.request({
+      ...owner,
+      ...invocation,
+      toolCallId,
+      toolName,
+      modelInput,
+      observed: target,
+      run,
+      signal: controller.signal,
+    });
+    try {
+      expect(await Promise.race([pending, request])).toMatchObject({
+        interactionId,
+        executionId,
+        toolCallId,
+        toolName,
+      });
+      expect(await status()).toMatchObject({
+        runId,
+        version: 1,
+        status: "waiting_approval",
+      });
+      expect(
+        exchange.resolve({ ...owner, interactionId, decision: "approved" }),
+      ).toBe("accepted");
+      expect(await request).toEqual({ kind: "approved", interactionId, grant });
+      expect(await status()).toMatchObject({
+        runId,
+        version: 2,
+        status: "running",
+      });
+      expect(await readInteraction(native, interactionId)).toMatchObject({
+        status: "resolved",
+        resolution: "approved",
+      });
+    } finally {
+      controller.abort();
+      await request;
+    }
+  });
+
+  it.each([
+    "allowed",
+    "body disabled",
+    "invalid policy",
+    "target deleted",
+    "origin closed",
+    "workspace closed",
+    "closed before notification",
+  ])(
+    "rereads the originating project's policy and tree target on approval: %s",
+    async (scenario) => {
+      const fixture = await openFixture({
+        toolInputDigest: agentToolInputDigest,
+      });
+      const { native, recorder, turn, openResult, workspacePath } = fixture;
+      const { senderId, projectId } = turn;
+      const profile = await createProfileEgressGate(native);
+      profile.observeWorkspaceOpenResult?.(openResult, workspacePath);
+      const identity = profile.issueCallerIdentity(senderId);
+      const dbExecute = vi.fn(
+        (...args: Parameters<NapiBackendLike["dbExecute"]>) =>
+          native.dbExecute(...args),
+      );
+      const { rows } = JSON.parse(
+        await native.dbExecute(
+          "SELECT id, version FROM tree_nodes WHERE project_id = ? AND node_type='scene' ORDER BY id LIMIT 1",
+          [projectId],
+          "get",
+        ),
+      ) as { rows: { id: string; version: number }[] };
+      const node = rows[0]!;
+      const modelInput = {
+        kind: "reorganize",
+        ops: [
+          {
+            op: "create",
+            tempId: "tmp:new",
+            nodeType: "scene",
+            parentRef: null,
+            title: "Scene",
+            synopsis: "Synopsis",
+          },
+          { op: "rename", nodeId: node.id, title: "Revised" },
+        ],
+      };
+      const call = {
+        senderId,
+        projectId,
+        executionId: "tree-execution",
+        toolCallId: "tree-call",
+        toolName: "apply_ai_tree_plan",
+        modelInput,
+        chatMessageId: turn.assistantMessageId,
+        model: turn.modelId,
+      };
+      await recordToolCall(fixture, call, modelInput);
+      const run = recorder.resolveRun(call);
+      if (run.kind !== "recorded") throw new Error("expected a recorded Run");
+      let closed = false;
+      let notify!: (value: AgentApprovalPendingInfo) => void;
+      const pending = new Promise<AgentApprovalPendingInfo>((resolve) => {
+        notify = resolve;
+      });
+      if (scenario === "closed before notification") {
+        const originalOpen = recorder.openApproval.bind(recorder);
+        vi.spyOn(recorder, "openApproval").mockImplementation(
+          async (...args) => {
+            const opened = await originalOpen(...args);
+            closed = true;
+            return opened;
+          },
+        );
+      }
+      const exchange = createMainAgentApprovalExchange(
+        {
+          projectId,
+          profile,
+          identity,
+          sender: { id: senderId, isDestroyed: () => closed },
+          backend: { dbExecute },
+        },
+        {
+          port: recorder,
+          onPending: notify,
+          newId: () => "tree-approval",
+          setTimer: () => () => {},
+        },
+      );
+      expect(
+        await exchange.observeResponse({ ...call, projectId: "different" }),
+      ).toBeNull();
+      expect(
+        await exchange.observeResponse({ ...call, senderId: senderId + 1 }),
+      ).toBeNull();
+      expect(dbExecute).not.toHaveBeenCalled();
+      const openApproval = await exchange.observeResponse(call);
+      if (!openApproval) throw new Error("expected an observed tree target");
+      // Mutating the provider's object after the response must never change
+      // the policy axes or the arguments compared against the durable ledger.
+      modelInput.ops.splice(0, 1);
+      const controller = new AbortController();
+      const outcome = openApproval(run, controller.signal);
+      try {
+        if (scenario === "closed before notification") {
+          expect(await Promise.race([pending, outcome])).toEqual({
+            kind: "aborted",
+          });
+          return;
+        }
+        expect(await Promise.race([pending, outcome])).toMatchObject({
+          interactionId: "tree-approval",
+        });
+        if (scenario === "body disabled" || scenario === "invalid policy") {
+          const policy =
+            scenario === "invalid policy"
+              ? "{}"
+              : JSON.stringify({
+                  preset: "custom",
+                  toggles: {
+                    chat: true,
+                    bodyWrite: false,
+                    analysis: true,
+                    structureWrite: true,
+                    knowledgeWrite: true,
+                  },
+                });
+          const { rows } = JSON.parse(
+            await native.dbExecute(
+              "SELECT updated_at FROM projects WHERE id = ?",
+              [projectId],
+              "get",
+            ),
+          ) as { rows: { updated_at: string }[] };
+          await native.projectPatch!(
+            bindCanonicalAuthorityContext(
+              {
+                projectId,
+                requestId: "policy-change",
+                sessionId: "author",
+                writerSessionId: "author",
+                baseUpdatedAt: rows[0]!.updated_at,
+                updatedAt: new Date().toISOString(),
+                patch: { aiPolicy: policy },
+              },
+              "human-direct",
+            ),
+          );
+        } else if (scenario === "target deleted") {
+          await native.treeNodeDelete(
+            bindCanonicalAuthorityContext(
+              {
+                projectId,
+                sessionId: "author",
+                requestId: "author-deletes-target",
+                nodeId: node.id,
+              },
+              "human-direct",
+            ),
+          );
+        } else if (scenario === "origin closed") {
+          closed = true;
+        } else if (scenario === "workspace closed") {
+          await native.shutdownWorkspaceLifecycle();
+          profile.observeBackendEvent?.(
+            "workspace:lifecycle-state",
+            JSON.parse(await native.getWorkspaceLifecycleView!()),
+          );
+          expect(profile.isIssuedCallerIdentity(identity)).toBe(false);
+        }
+        const ownerLost = closed || scenario === "workspace closed";
+        expect(
+          exchange.resolve({
+            senderId,
+            projectId,
+            interactionId: "tree-approval",
+            decision: scenario === "workspace closed" ? "rejected" : "approved",
+          }),
+        ).toBe(ownerLost ? "unknown" : "accepted");
+        const kind = ownerLost
+          ? "aborted"
+          : scenario === "allowed"
+            ? "approved"
+            : "superseded";
+        const decision = await outcome;
+        expect(decision).toMatchObject({ kind });
+        if (decision.kind === "approved") {
+          expect(decision.grant).toMatchObject({
+            capability: expect.any(String),
+            executionId: call.executionId,
+          });
+        } else {
+          expect(decision).not.toHaveProperty("grant");
+        }
+        const policyReads = dbExecute.mock.calls.filter(([sql]) =>
+          sql.includes("SELECT ai_policy"),
+        );
+        expect(policyReads).toHaveLength(ownerLost ? 1 : 2);
+        for (const [, params, , caller] of policyReads) {
+          expect(params).toEqual([projectId]);
+          expect(caller).toBe(JSON.stringify(identity));
+        }
+      } finally {
+        controller.abort();
+        await outcome;
+      }
+    },
+  );
+
+  it.each([
+    {
+      changeRelation: true,
+      outcome: "preserves the event when a child changes",
+    },
+    { changeRelation: false, outcome: "deletes once and replays the receipt" },
+    {
+      interruptAt: "before",
+      outcome:
+        "leaves the event intact when the workspace closes before dispatch",
+    },
+    {
+      interruptAt: "rollback",
+      changeRelation: true,
+      outcome: "keeps a rolled-back deletion unapplied after reopening",
+    },
+    {
+      interruptAt: "after",
+      outcome:
+        "retains proof of a committed deletion when the writer result is lost",
+    },
+  ])("approved delete_event $outcome", async (testCase) => {
+    const { changeRelation, interruptAt } = testCase;
+    const fixture = await openFixture({
+      route: interruptAt ? "mastra" : "legacy",
+      toolInputDigest: agentToolInputDigest,
+    });
+    const { native, recorder, turn, openResult, workspacePath } = fixture;
+    const { projectId, senderId } = turn;
+    const eventId = "approval-delete-target";
+    const causeId = "approval-delete-cause";
+    const effectId = "approval-delete-effect";
+    const seedWrite = (id: string) =>
+      bindCanonicalAuthorityContext(
+        {
+          projectId,
+          requestId: `agent-tool:seed-${id}`,
+          sessionId: "seed-session",
+          executionId: `seed-execution-${id}`,
+          mainOwnedProvenanceId: `seed-provenance-${id}`,
+        },
+        "interactive-agent-command",
+      );
+    for (const id of [eventId, causeId, effectId]) {
+      await native.agentEventCreate({
+        ...seedWrite(id),
+        eventId: id,
+        title: id,
+        startTime: 0,
+      });
+    }
+    await native.agentEventRelationAdd({
+      ...seedWrite("relation"),
+      causeEventId: causeId,
+      effectEventId: eventId,
+    });
+
+    const gate = await createProfileEgressGate(native);
+    gate.observeWorkspaceOpenResult?.(openResult, workspacePath);
+    const identity = gate.issueCallerIdentity(senderId);
+    const readTarget = createAgentApprovalTargetReader({
+      readDb: createMainReadDb({ backend: native, identity }),
+    });
+    const toolName = "delete_event";
+    const modelInput = { eventId };
+    const call = {
+      toolName,
+      toolCallId: "delete-call",
+      executionId: "delete-execution",
+    };
+    await recordToolCall(fixture, call, modelInput);
+    const run = recorder.resolveRun({
+      senderId,
+      projectId,
+      executionId: call.executionId,
+    });
+    if (run.kind !== "recorded")
+      throw new Error("expected a recorded tool call");
+    const observed = await readTarget({ projectId, toolName, modelInput });
+    const children = {
+      participants: [],
+      sceneLinks: [],
+      causeEventIds: [causeId],
+      effectEventIds: [],
+    };
+    expect(observed).toMatchObject({
+      baseVersions: [{ id: eventId, version: 1 }],
+      expected: { kind: "delete_event", ...children },
+    });
+
+    const interactionId = "approve-delete";
+    const controller = new AbortController();
+    let notify!: (info: AgentApprovalPendingInfo) => void;
+    const pending = new Promise<AgentApprovalPendingInfo>((resolve) => {
+      notify = resolve;
+    });
+    const exchange = createAgentApprovalExchange({
+      port: recorder,
+      isPolicyAllowed: (request) =>
+        isAgentToolPolicyAllowed(
+          native,
+          request.projectId,
+          request.toolName,
+          identity,
+        ),
+      inputDigest: agentToolInputDigest,
+      readTarget,
+      prepareCapability: (request, approvedTarget) => {
+        const canonicalInputDigest = agentToolInputDigest(
+          request.toolName,
+          request.modelInput,
+        );
+        if (!canonicalInputDigest) return null;
+        return prepareAgentAuthorityCapability({
+          ...request,
+          canonicalInputDigest,
+          approvedTarget,
+          origin: "approval-exchange",
+          ttlMs: AGENT_APPROVAL_CAPABILITY_TTL_MS,
+        });
+      },
+      onPending: notify,
+      setTimer: () => () => {},
+      newId: () => interactionId,
+    });
+    const request = exchange.request({
+      ...call,
+      senderId,
+      projectId,
+      modelInput,
+      observed,
+      run,
+      model: turn.modelId,
+      chatMessageId: turn.assistantMessageId,
+      signal: controller.signal,
+    });
+    try {
+      expect(await Promise.race([pending, request])).toMatchObject({
+        interactionId,
+        toolName,
+      });
+      expect(
+        exchange.resolve({
+          senderId,
+          projectId,
+          interactionId,
+          decision: "approved",
+        }),
+      ).toBe("accepted");
+      const approval = await request;
+      if (approval.kind !== "approved")
+        throw new Error(`expected approval, got ${approval.kind}`);
+      if (changeRelation) {
+        const command = "event_relation_add";
+        const payload = {
+          causeEventId: eventId,
+          effectEventId: effectId,
+          projectId,
+          requestId: "editor-add-relation",
+          eventUid: "editor-add-relation:event",
+          sessionId: "editor-session",
+          surface: "manual",
+          origin: "human",
+          originalTransactionId: null,
+          undoJournalId: null,
+        };
+        await NAPI_COMMANDS[command]!.run(
+          native,
+          bindRendererAuthorityForIpc(command, { payload }, senderId),
+          { backend: native, shell: {} },
+        );
+      }
+
+      const command = "agent_event_delete";
+      const requestId = agentAuthorityRequestId(
+        toolName,
+        projectId,
+        call.toolCallId,
+      );
+      const { grant } = approval;
+      const payload = {
+        ...modelInput,
+        projectId,
+        requestId,
+        sessionId: "writer-session",
+        eventUid: `${requestId}:event`,
+        origin: "ai-apply",
+        originalTransactionId: null,
+        undoJournalId: null,
+        toolCallId: call.toolCallId,
+        executionId: grant.executionId,
+        chatMessageId: grant.chatMessageId,
+        mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
+        agentAuthorityCapability: grant.capability,
+      };
+      const bound = await consumeAndBindAgentAuthorityCapability(
+        command,
+        payload,
+        senderId,
+        native,
+      );
+      expect(bound?.expected).toEqual(children);
+      expect(bound?.baseVersion).toBe(1);
+      expect(
+        await consumeAndBindAgentAuthorityCapability(
+          command,
+          payload,
+          senderId,
+          native,
+        ),
+      ).toBeNull();
+      if (!bound) throw new Error("expected a Main-bound deletion");
+      const write = (args: typeof bound) =>
+        NAPI_COMMANDS[command]!.run(
+          native,
+          { payload: args },
+          { backend: native, shell: {} },
+        );
+      if (interruptAt) {
+        // After a commit the writer reply is deliberately discarded. No
+        // tool result reaches the recorder before the old workspace closes.
+        if (interruptAt === "after") await write(bound);
+        if (interruptAt === "rollback") {
+          await expect(write(bound)).rejects.toThrow(
+            /version conflict: relations/,
+          );
+        }
+        await checkReopenedDeletion(fixture, eventId, interruptAt === "after");
+        return;
+      }
+      const state = async () =>
+        JSON.parse(
+          await native.dbExecute(
+            `SELECT (SELECT version FROM events WHERE id = ?1) AS version,
+                (SELECT COUNT(*) FROM events WHERE id IN (?2, ?3)) AS neighborCount,
+                (SELECT COUNT(*) FROM event_relations WHERE cause_event_id = ?1 OR effect_event_id = ?1) AS relationCount,
+                (SELECT COUNT(*) FROM change_events WHERE entity_id = ?1 AND op_type = 'event.delete') AS deleteCount,
+                (SELECT COUNT(*) FROM idempotency_requests WHERE domain = 'agent_event_delete' AND request_id = ?4) AS receiptCount`,
+            [eventId, causeId, effectId, requestId],
+            "all",
+          ),
+        ).rows[0];
+      if (changeRelation) {
+        await expect(write(bound)).rejects.toThrow(
+          /version conflict: relations/,
+        );
+        expect(await state()).toEqual({
+          version: 1,
+          neighborCount: 2,
+          relationCount: 2,
+          deleteCount: 0,
+          receiptCount: 0,
+        });
+      } else {
+        const deleted = await write(bound);
+        expect(deleted).toMatchObject({
+          entityId: eventId,
+          undoJournalId: requestId,
+        });
+        expect(await write(bound)).toEqual(deleted);
+        await expect(
+          write({ ...bound, expected: { ...children, causeEventIds: [] } }),
+        ).rejects.toThrow(/AGENT_EVENT_DELETE_IDEMPOTENCY_CONFLICT/);
+        expect(await state()).toEqual({
+          version: null,
+          neighborCount: 2,
+          relationCount: 0,
+          deleteCount: 1,
+          receiptCount: 1,
+        });
+      }
+    } finally {
+      controller.abort();
+      await request;
+    }
+  });
+
+  it("writes the observed legacy response and only a child research execution ID to the real ledger", async () => {
+    const { native, recorder, turn, runId } = await openFixture();
+    const call = {
+      type: "tool_use",
+      id: "read",
+      name: "get_scene",
+      input: { sceneId: "s" },
+    };
+    const auditContext = {
+      operationId: turn.operationId,
+      projectId: turn.projectId,
+      executionId: "primary",
+      pathId: "chat_agent_main",
+    };
+    const reply = {
+      blocks: [{ type: "text", text: "assistant text" }, call],
+      stopReason: "tool_use",
+    };
+    expect(
+      await recordLegacyAgentResponse(
+        recorder,
+        turn.senderId,
+        { auditContext, chatMessageId: turn.assistantMessageId },
+        reply,
+        "model",
+      ),
+    ).toBe(true);
+    expect(await readLedger(native, runId)).toEqual([
+      expect.objectContaining({
+        executionId: "primary",
+        toolCallId: "read",
+        name: "get_scene",
+        canonicalArgs: call.input,
+        model: "model",
+      }),
+    ]);
+    expect(
+      await recordLegacyAgentResponse(
+        recorder,
+        turn.senderId,
+        {
+          auditContext: {
+            ...auditContext,
+            pathId: "agent_research_subagent",
+            executionId: "child",
+          },
+        },
+        reply,
+        "model",
+      ),
+    ).toBe(true);
+    expect(await readLedger(native, runId)).toHaveLength(1);
+    const wire = JSON.parse(
+      await native.dbExecute(
+        "SELECT audit_execution_ids FROM agent_runs WHERE run_id = ?",
+        [runId],
+        "all",
+      ),
+    );
+    expect(JSON.parse(wire.rows[0].audit_execution_ids)).toEqual([
+      "primary",
+      "child",
+    ]);
+  });
+
+  it("records a response, approves its tool, updates the ledger and finalizes", async () => {
+    const { native, recorder, turn, digest, runId, status } =
+      await openFixture();
+    expect(await status()).toMatchObject({
+      runId,
+      status: "running",
+      version: 0,
+      ownedByCaller: true,
+    });
+    const call = { executionId: "execution", toolCallId: "tool-call" };
+    const toolName = "update_fixture";
+    expect(
+      await recorder.recordResponse({
+        ...turn,
+        executionId: call.executionId,
+        chatMessageId: turn.assistantMessageId,
+        model: turn.modelId,
+        toolUses: [
+          { id: call.toolCallId, name: toolName, input: { title: "Revised" } },
+        ],
+      }),
+    ).toBe("recorded");
+    const resolution = recorder.resolveRun({
+      ...turn,
+      executionId: call.executionId,
+    });
+    if (resolution.kind !== "recorded")
+      throw new Error("expected ledger binding");
+    const interactionId = "approval";
+    const opened = await resolution.transact((expectedVersion) =>
+      recorder.openApproval({
+        ...call,
+        runId,
+        expectedVersion,
+        interactionId,
+        toolName,
+        argsDigest: digest,
+        request: "Update the title",
+        targetBasis: null,
+      }),
+    );
+    expect(opened).toEqual({
+      runId,
+      version: 1,
+      status: "waiting_approval",
+      interactionVersion: 0,
+    });
+    const pending = await recorder.getPendingApproval(runId);
+    expect(pending).toEqual({
+      ...call,
+      interactionId,
+      version: 0,
+      toolName,
+      argsDigest: digest,
+      targetBasis: null,
+    });
+    const decided = await resolution.transact((expectedVersion) =>
+      recorder.decideApproval({
+        runId,
+        expectedVersion,
+        interactionId,
+        interactionVersion: opened.interactionVersion,
+        decision: "approved",
+      }),
+    );
+    expect(decided).toEqual({ runId, version: 2, status: "running" });
+    expect(await readInteraction(native, interactionId)).toMatchObject({
+      status: "resolved",
+      request: "Update the title",
+      resolution: "approved",
+    });
+    expect(await recorder.getPendingApproval(runId)).toBeNull();
+    await recorder.updateToolCall(runId, call, {
+      mainOwnedProvenanceId: "provenance",
+      capabilityState: "issued",
+    });
+    await recorder.updateToolCall(runId, call, {
+      capabilityState: "consumed",
+      executionState: "committed",
+    });
+    expect(
+      await recorder.beginFinalizing(
+        turn,
+        "completed",
+        turn.assistantMessageId,
+      ),
+    ).toEqual({
+      runId,
+      version: 3,
+      status: "finalizing",
+    });
+    await saveTurnMessages(native, turn);
+    expect(await recorder.finishFinalizing(turn)).toEqual({
+      runId,
+      version: 4,
+      status: "completed",
+    });
+    expect(await status()).toMatchObject({
+      status: "completed",
+      terminalReason: "completed",
+      version: 4,
+    });
+    expect(
+      recorder.resolveRun({ ...turn, executionId: call.executionId }),
+    ).toEqual({ kind: "unrecorded" });
+  });
+
+  // 呼び出し側の試験（grimodex-node の main-pipeline-specs）は、出力に「失敗」を表す
+  // 英単語があると落ちる。試験名に戻り値の語を埋め込まない。
+  it.each([
+    { result: "recorded", label: "the non-resumable mark is written" },
+    { result: "failed", label: "the non-resumable mark cannot be written" },
+  ] as const)(
+    "keeps only valid tool call IDs when $label",
+    async ({ result }) => {
+      const { native, recorder, turn, runId, status } = await openFixture();
+      const executionId = "execution";
+      const mark = vi.spyOn(native, "agentRunMarkNotResumable");
+      if (result === "failed") {
+        mark.mockRejectedValueOnce(
+          new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH"),
+        );
+      }
+      try {
+        expect(
+          await recorder.recordResponse({
+            ...turn,
+            executionId,
+            chatMessageId: turn.assistantMessageId,
+            model: turn.modelId,
+            toolUses: ["", " \t", " padded", "padded ", "tool-call"].map(
+              (id) => ({
+                id,
+                name: "update_fixture",
+                input: { title: "Revised" },
+              }),
+            ),
+          }),
+        ).toBe(result);
+        expect(mark).toHaveBeenCalledOnce();
+      } finally {
+        mark.mockRestore();
+      }
+      expect(await readLedger(native, runId)).toEqual([
+        expect.objectContaining({ toolCallId: "tool-call", executionId }),
+      ]);
+      const resolution = recorder.resolveRun({ ...turn, executionId });
+      if (result === "failed") {
+        expect(resolution).toEqual({ kind: "unrecorded" });
+        expect(await status()).toMatchObject({
+          status: "running",
+          resumable: true,
+        });
+      } else {
+        expect(resolution).toMatchObject({ kind: "recorded", runId });
+        expect(await status()).toMatchObject({
+          resumable: false,
+          notResumableReason: "ledger_write_failed",
+        });
+      }
+    },
+  );
+
+  it("interrupts active and incomplete finalizing Runs before a workspace switch", async () => {
+    const { native, recorder, turn, status, startAnotherRun } =
+      await openFixture();
+    const active = await startAnotherRun("switch");
+    await recorder.beginFinalizing(turn, "completed", turn.assistantMessageId);
+    expect(await recorder.interruptForSwitch("workspace_switched")).toEqual([]);
+    expect(await status()).toMatchObject({
+      status: "interrupted",
+      interruptReason: "workspace_switched",
+      version: 2,
+      resumable: true,
+    });
+    expect(
+      JSON.parse(await native.agentRunGetStatus({ runId: active.runId })),
+    ).toMatchObject({
+      status: "interrupted",
+      interruptReason: "workspace_switched",
+      version: 1,
+    });
+  });
+
+  it("recovers a Stop after both messages are saved and the renderer is lost", async () => {
+    const { native, recorder, turn, runId, status } = await openFixture({
+      readPersistence: true,
+    });
+    await recorder.beginFinalizing(turn, "user_stop", turn.assistantMessageId);
+    for (const [id, role, content] of [
+      [turn.userMessageId, "user", "Fixture user message"],
+      [turn.assistantMessageId, "assistant", ""],
+    ]) {
+      await native.dbExecute(
+        "INSERT INTO chat_messages (id, session_id, role, content) VALUES (?, ?, ?, ?)",
+        [id, turn.chatSessionId, role, content],
+        "run",
+      );
+    }
+    expect(
+      await recorder.interruptSender(turn.senderId, "renderer_lost"),
+    ).toEqual([runId]);
+    expect(await status()).toMatchObject({ status: "finalizing", version: 1 });
+
+    await native.dbExecute(
+      "UPDATE chat_messages SET content = ? WHERE id = ? AND session_id = ?",
+      [
+        "Fixture assistant message",
+        turn.assistantMessageId,
+        turn.chatSessionId,
+      ],
+      "run",
+    );
+    expect(
+      await recorder.interruptSender(turn.senderId, "renderer_lost"),
+    ).toEqual([]);
+    expect(await status()).toMatchObject({
+      status: "cancelled",
+      terminalReason: "user_stop",
+      version: 2,
+    });
+  });
+});
+
+describe("AgentRun approval port contract against Native", () => {
+  it("stores a null resolution when an approval is superseded", async () => {
+    const { native, recorder, runId, approval, pending } =
+      await approvalFixture();
+    await recorder.openApproval(approval);
+    expect(
+      await recorder.invalidateApproval({
+        ...pending,
+        outcome: "superseded",
+      }),
+    ).toEqual({ runId, version: 2, status: "running" });
+    expect(await readInteraction(native, approval.interactionId)).toMatchObject(
+      {
+        status: "superseded",
+        request: approval.request,
+        resolution: null,
+      },
+    );
+  });
+
+  it("rejects an approval whose tool call has no ledger row", async () => {
+    const { recorder, approval } = await approvalFixture(false);
+    await expectCode(
+      recorder.openApproval(approval),
+      "AGENT_RUN_UNKNOWN_TOOL_CALL_ID",
+    );
+  });
+
+  it("requires the expected run and interaction versions and statuses", async () => {
+    const { recorder, approval, pending } = await approvalFixture();
+    await expectCode(
+      recorder.openApproval({ ...approval, expectedVersion: 1 }),
+      "AGENT_RUN_VERSION_OR_STATUS_MISMATCH",
+    );
+    await recorder.openApproval(approval);
+    const decision = { ...pending, decision: "rejected" } as const;
+    await expectCode(
+      recorder.decideApproval({ ...decision, expectedVersion: 0 }),
+      "AGENT_RUN_VERSION_OR_STATUS_MISMATCH",
+    );
+    await expectCode(
+      recorder.decideApproval({ ...decision, interactionVersion: 1 }),
+      "AGENT_RUN_VERSION_OR_STATUS_MISMATCH",
+    );
+  });
+
+  it("rejects a second pending interaction, malformed basis, and oversized UTF-8 request", async () => {
+    const { recorder, approval } = await approvalFixture();
+    for (const targetBasis of [
+      [],
+      Array.from({ length: 65 }, () => ({
+        sourceKind: "entry",
+        sourceId: "1",
+        version: "v1",
+      })),
+      Array.from({ length: 64 }, () => ({
+        sourceKind: "k".repeat(64),
+        sourceId: "i".repeat(256),
+        version: "v".repeat(256),
+      })),
+      [{ sourceKind: "é".repeat(33), sourceId: "1", version: "v1" }],
+    ]) {
+      await expectCode(
+        recorder.openApproval({ ...approval, targetBasis }),
+        "AGENT_RUN_TARGET_BASIS_INVALID",
+      );
+    }
+    // These shapes fail Native deserialization before it attaches an AGENT_RUN code.
+    for (const targetBasis of [
+      [
+        {
+          sourceKind: "entry",
+          sourceId: "1",
+          version: "v1",
+          contentHash: "hash",
+        },
+      ],
+      [{ sourceKind: "entry", sourceId: "1" }],
+    ]) {
+      await expect(
+        recorder.openApproval({
+          ...approval,
+          targetBasis: targetBasis as unknown as OpenApproval["targetBasis"],
+        }),
+      ).rejects.toBeDefined();
+    }
+    await expectCode(
+      recorder.openApproval({ ...approval, request: "é".repeat(32_769) }),
+      "AGENT_RUN_REQUEST_TOO_LARGE",
+    );
+    await recorder.openApproval(approval);
+    await expectCode(
+      recorder.openApproval({
+        ...approval,
+        expectedVersion: 1,
+        interactionId: "second-approval",
+      }),
+      "AGENT_RUN_PENDING_INTERACTION_EXISTS",
+    );
+  });
+
+  it("keeps an approval pending on timeout", async () => {
+    const { native, recorder, runId, approval, pending } =
+      await approvalFixture();
+    await recorder.openApproval(approval);
+    expect(
+      await recorder.interruptForApprovalTimeout({
+        runId,
+        expectedVersion: pending.expectedVersion,
+      }),
+    ).toEqual({ runId, version: 2, status: "interrupted" });
+    expect(await readInteraction(native, approval.interactionId)).toMatchObject(
+      {
+        status: "pending",
+        request: approval.request,
+      },
+    );
+    expect(await recorder.getPendingApproval(runId)).toMatchObject({
+      interactionId: approval.interactionId,
+      version: 0,
+    });
+  });
+
+  it("cancels and scrubs a pending approval and ledger when the run stops", async () => {
+    const { native, recorder, runId, turn, approval } = await approvalFixture();
+    await recorder.openApproval(approval);
+    await recorder.beginFinalizing(turn, "user_stop", turn.assistantMessageId);
+    await saveTurnMessages(native, turn);
+    expect(await recorder.finishFinalizing(turn)).toEqual({
+      runId,
+      version: 3,
+      status: "cancelled",
+    });
+    expect(await readInteraction(native, approval.interactionId)).toMatchObject(
+      {
+        status: "cancelled",
+        request: "",
+      },
+    );
+    expect(await recorder.getPendingApproval(runId)).toBeNull();
+    expect(await readLedger(native, runId)).toEqual([]);
+  });
+
+  it("matches ledger rejection rules without incrementing run version", async () => {
+    const { recorder, runId, entry, status } = await approvalFixture();
+    await expectCode(
+      recorder.appendToolCalls(runId, [entry]),
+      "AGENT_RUN_DUPLICATE_TOOL_CALL_ID",
+    );
+    const key = {
+      executionId: entry.executionId,
+      toolCallId: entry.toolCallId,
+    };
+    await expectCode(
+      recorder.updateToolCall(
+        runId,
+        { ...key, toolCallId: "missing" },
+        {
+          capabilityState: "issued",
+        },
+      ),
+      "AGENT_RUN_UNKNOWN_TOOL_CALL_ID",
+    );
+    await recorder.updateToolCall(runId, key, {
+      capabilityState: "issued",
+      executionState: "committed",
+    });
+    await expectCode(
+      recorder.updateToolCall(runId, key, {
+        capabilityState: "awaiting_approval",
+      }),
+      "AGENT_RUN_TOOL_CALL_TRANSITION_INVALID",
+    );
+    await expectCode(
+      recorder.updateToolCall(runId, key, { executionState: "failed" }),
+      "AGENT_RUN_TOOL_CALL_TRANSITION_INVALID",
+    );
+    expect(await status()).toMatchObject({
+      runId,
+      version: 0,
+      status: "running",
+    });
+  });
+
+  it("validates batched ledger keys and blocks appending the pending tool call ID", async () => {
+    const { recorder, runId, entry, approval, startAnotherRun } =
+      await approvalFixture(false);
+    const otherExecution = { ...entry, executionId: "other-execution" };
+    await expectCode(
+      recorder.appendToolCalls(runId, []),
+      "AGENT_RUN_EMPTY_TOOL_CALL_BATCH",
+    );
+    await expectCode(
+      recorder.appendToolCalls(runId, [{ ...entry, toolCallId: "" }]),
+      "AGENT_RUN_TOOL_CALL_ID_INVALID",
+    );
+    await expectCode(
+      recorder.appendToolCalls(runId, [entry, otherExecution]),
+      "AGENT_RUN_TOOL_CALL_BATCH_EXECUTION_MISMATCH",
+    );
+    await recorder.appendToolCalls(runId, [entry]);
+    await expectCode(
+      recorder.appendToolCalls(runId, [entry]),
+      "AGENT_RUN_DUPLICATE_TOOL_CALL_ID",
+    );
+    await recorder.openApproval(approval);
+    await expectCode(
+      recorder.appendToolCalls(runId, [otherExecution]),
+      "AGENT_RUN_PENDING_INTERACTION_EXISTS",
+    );
+    const second = await startAnotherRun("execution-scoped-keys");
+    await recorder.appendToolCalls(second.runId, [
+      { ...entry, executionId: "scoped-execution-1" },
+    ]);
+    await recorder.appendToolCalls(second.runId, [
+      { ...entry, executionId: "scoped-execution-2" },
+    ]);
+  });
+
+  it("rejects ledger appends after interruption but permits updates", async () => {
+    const { native, recorder, runId, entry, approval } =
+      await approvalFixture();
+    await recorder.openApproval(approval);
+    await recorder.interruptForApprovalTimeout({ runId, expectedVersion: 1 });
+    await expectCode(
+      recorder.appendToolCalls(runId, [{ ...entry, toolCallId: "later-call" }]),
+      "AGENT_RUN_VERSION_OR_STATUS_MISMATCH",
+    );
+    await recorder.updateToolCall(
+      runId,
+      { executionId: entry.executionId, toolCallId: entry.toolCallId },
+      { executionState: "failed" },
+    );
+    expect(await readLedger(native, runId)).toEqual([
+      expect.objectContaining({
+        executionId: entry.executionId,
+        toolCallId: entry.toolCallId,
+        executionState: "failed",
+      }),
+    ]);
+  });
+
+  it("opens only the latest matching tool call row and exposes its execution ID", async () => {
+    const fixture = await approvalFixture();
+    const { recorder, runId, approval, pending } = fixture;
+    await recorder.openApproval(approval);
+    expect(await recorder.getPendingApproval(runId)).toMatchObject({
+      executionId: approval.executionId,
+      toolCallId: approval.toolCallId,
+    });
+    await recorder.decideApproval({ ...pending, decision: "rejected" });
+    await recordToolCall(fixture, { ...approval, executionId: "execution-2" });
+    await expectCode(
+      recorder.openApproval({
+        ...approval,
+        expectedVersion: 2,
+        interactionId: "latest-again",
+      }),
+      "AGENT_RUN_TOOL_CALL_EXECUTION_MISMATCH",
+    );
+  });
+
+  it("rejects approval when the latest tool name or input digest differs", async () => {
+    const { recorder, approval, pending } = await approvalFixture();
+    await recorder.openApproval(approval);
+    await recorder.decideApproval({ ...pending, decision: "rejected" });
+    const next = { ...approval, expectedVersion: 2 };
+    await expectCode(
+      recorder.openApproval({
+        ...next,
+        interactionId: "wrong-digest",
+        argsDigest: "different",
+      }),
+      "AGENT_RUN_TOOL_CALL_MISMATCH",
+    );
+    await expectCode(
+      recorder.openApproval({
+        ...next,
+        interactionId: "wrong-name",
+        toolName: "different",
+      }),
+      "AGENT_RUN_TOOL_CALL_MISMATCH",
+    );
+  });
+
+  it("allows ledger updates only with a valid composite key", async () => {
+    const { recorder, runId, entry } = await approvalFixture();
+    await expectCode(
+      recorder.updateToolCall(
+        runId,
+        { executionId: "wrong", toolCallId: entry.toolCallId },
+        {
+          capabilityState: "issued",
+        },
+      ),
+      "AGENT_RUN_UNKNOWN_TOOL_CALL_ID",
+    );
+    await expectCode(
+      recorder.updateToolCall(
+        runId,
+        { executionId: "", toolCallId: entry.toolCallId },
+        {
+          capabilityState: "issued",
+        },
+      ),
+      "AGENT_RUN_EXECUTION_ID_INVALID",
+    );
+  });
+
+  it("enforces the Native audit execution ID limit", async () => {
+    const { recorder, runId, entry } = await approvalFixture(false);
+    for (let index = 0; index < 512; index += 1) {
+      await recorder.appendToolCalls(runId, [
+        {
+          ...entry,
+          executionId: `execution-${index}`,
+          toolCallId: `call-${index}`,
+        },
+      ]);
+    }
+    await expectCode(
+      recorder.appendToolCalls(runId, [entry]),
+      "AGENT_RUN_AUDIT_EXECUTION_IDS_LIMIT",
+    );
+  });
+
+  it("never reuses an interaction ID after its first use", async () => {
+    const { recorder, approval, pending, startAnotherRun } =
+      await approvalFixture();
+    await recorder.openApproval(approval);
+    await recorder.decideApproval({ ...pending, decision: "rejected" });
+    const second = await startAnotherRun("second");
+    const reused = {
+      ...approval,
+      runId: second.runId,
+      executionId: "execution-2",
+    };
+    await recordToolCall({ recorder, turn: second.turn }, reused);
+    // The global interaction_id primary key rejects this without an AGENT_RUN code.
+    await expect(recorder.openApproval(reused)).rejects.toBeDefined();
+  });
+
+  it("reports missing and terminal runs using Native error codes", async () => {
+    const { recorder, turn, runId, approval, entry } =
+      await approvalFixture(false);
+    await expectCode(
+      recorder.openApproval({ ...approval, runId: "missing" }),
+      "AGENT_RUN_NOT_FOUND",
+    );
+    expect(await recorder.finishWithoutMessages(turn, "user_stop")).toEqual({
+      runId,
+      version: 1,
+      status: "cancelled",
+    });
+    await expectCode(
+      recorder.openApproval({ ...approval, expectedVersion: 1 }),
+      "AGENT_RUN_TERMINAL",
+    );
+    await expectCode(
+      recorder.appendToolCalls(runId, [entry]),
+      "AGENT_RUN_TERMINAL",
+    );
+  });
+});

@@ -95,6 +95,46 @@ impl EventSink for EventQueue {
     }
 }
 
+/// The owner's `graph-ready` notice as an event: the project ID only.
+pub(crate) fn graph_ready_notifier(
+    events: EventQueue,
+) -> crate::nir1_graph_product::GraphReadyNotifier {
+    Arc::new(
+        move |notice: &crate::nir1_graph_product::GraphReadyNotice| {
+            events.emit(
+                "related-scenes:graph-ready",
+                serde_json::json!({"projectId": notice.project_id}),
+            );
+        },
+    )
+}
+
+/// The owner's Graph Index demand as an observer-only event for Main (DR-PUBG-5-14):
+/// the project ID only. The owner raises it only while the product token exists.
+pub(crate) fn graph_index_demand_notifier(
+    events: EventQueue,
+) -> crate::nir1_graph_product::GraphIndexDemandNotifier {
+    Arc::new(
+        move |notice: &crate::nir1_graph_product::GraphIndexDemandNotice| {
+            events.emit(
+                crate::nir1_graph_product::GRAPH_INDEX_DEMAND_EVENT,
+                serde_json::json!({"projectId": notice.project_id}),
+            );
+        },
+    )
+}
+
+#[cfg(test)]
+impl EventQueue {
+    /// The events not yet handed to a registered callback, oldest first.
+    pub(crate) fn pending_for_test(&self) -> Vec<(String, String)> {
+        match &*self.inner.lock().expect("event queue") {
+            SinkState::Pending(buffered) => buffered.clone(),
+            SinkState::Registered(_) => Vec::new(),
+        }
+    }
+}
+
 /// grimodex-ai のストリーミング emit（`send_chat_stream` の chunk/done）を同じ
 /// EventQueue（＝TSFn → main → 全窓 broadcast）へ載せる（Phase 3 バッチ3a）。
 /// Tauri 側の `AppHandle::emit` と同じくベストエフォート。EventSink の実装へ委譲する。
@@ -344,7 +384,7 @@ fn process_narrative_maintenance_generation_seed() -> u64 {
 fn cursor_narrative_maintenance_generation() -> u64 {
     let seed = process_narrative_maintenance_generation_seed();
     let previous = NARRATIVE_MAINTENANCE_GENERATION_CURSOR
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
             Some(if current == 0 {
                 seed
             } else {
@@ -1418,7 +1458,7 @@ impl Drop for NarrativeMaintenanceWaiterAdmission {
     fn drop(&mut self) {
         let _ = self
             .waiter_count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 count.checked_sub(1)
             });
     }
@@ -2365,6 +2405,7 @@ impl NarrativeMaintenanceAttemptRegistry {
 #[derive(Debug)]
 pub struct StreamCancellation {
     abort: Arc<AtomicBool>,
+    abort_notify: Notify,
     quiesced: AtomicBool,
     quiesced_notify: Notify,
 }
@@ -2373,6 +2414,7 @@ impl StreamCancellation {
     fn new(aborted: bool) -> Self {
         Self {
             abort: Arc::new(AtomicBool::new(aborted)),
+            abort_notify: Notify::new(),
             quiesced: AtomicBool::new(false),
             quiesced_notify: Notify::new(),
         }
@@ -2384,6 +2426,19 @@ impl StreamCancellation {
 
     fn request_abort(&self) {
         self.abort.store(true, Ordering::Release);
+        self.abort_notify.notify_waiters();
+    }
+
+    pub async fn wait_abort_requested(&self) {
+        loop {
+            let notified = self.abort_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.abort.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     fn mark_quiesced(&self) {
@@ -2394,6 +2449,8 @@ impl StreamCancellation {
     async fn wait_quiesced(&self) {
         loop {
             let notified = self.quiesced_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.quiesced.load(Ordering::Acquire) {
                 return;
             }
@@ -2507,9 +2564,14 @@ impl StreamAbortRegistry {
         Ok(true)
     }
 
-    /// Abort every currently registered stream and wait for each one to
-    /// quiesce. D2a invokes this before exposing the persistent profile gate.
-    pub async fn abort_all(&self) -> usize {
+    /// Ask every currently registered stream to abort, synchronously, and
+    /// return the streams whose quiescence the caller may then wait for. The
+    /// D2a stop barrier asks every kind of in-flight AI work to stop before
+    /// it waits for any of them, so a bound that ends the wait cannot leave a
+    /// stream that was never asked (DA-2 ST1 review F1). A stream registers
+    /// before it takes its dispatch permit, so every stream that holds a
+    /// permit is in this snapshot.
+    pub fn request_abort_all(&self) -> StreamQuiescence {
         let active: Vec<Arc<StreamCancellation>> = {
             let state = self.lock();
             state.active.values().cloned().collect()
@@ -2517,10 +2579,28 @@ impl StreamAbortRegistry {
         for cancellation in &active {
             cancellation.request_abort();
         }
-        for cancellation in &active {
+        StreamQuiescence { active }
+    }
+}
+
+/// The streams one [`StreamAbortRegistry::request_abort_all`] asked to stop.
+/// Waiting is a Notify wait only, so dropping [`Self::wait`] at a bound
+/// leaves the abort requests in place.
+#[derive(Debug)]
+pub struct StreamQuiescence {
+    active: Vec<Arc<StreamCancellation>>,
+}
+
+impl StreamQuiescence {
+    /// How many streams were asked to stop.
+    pub fn count(&self) -> usize {
+        self.active.len()
+    }
+
+    pub async fn wait(&self) {
+        for cancellation in &self.active {
             cancellation.wait_quiesced().await;
         }
-        active.len()
     }
 }
 
@@ -2554,6 +2634,7 @@ pub struct AppState {
     /// and is loaded before any renderer or workspace event is published.
     pub profile_egress: ProfileEgressState,
     pub chat_streams: StreamAbortRegistry,
+    pub agent_sends: StreamAbortRegistry,
     pub inline_ai_streams: StreamAbortRegistry,
     /// post-effect run_id 単位の中止レジストリ。start/multi/abort が同じ Backend
     /// インスタンス上で共有し、並走runの一方だけを中止する。
@@ -2566,6 +2647,14 @@ pub struct AppState {
     /// backend.onEvent → main → 全窓broadcastへ載る。
     pub semantic: Arc<grimodex_semantic::runtime::SemanticRuntime>,
     pub(crate) related_scenes: crate::related_scenes::RelatedScenesService,
+    /// chat IR S1-A: the in-flight limit and the record of issued items.
+    /// Process-local; nothing here is persisted.
+    pub(crate) chat_ir: crate::chat_ir::ChatIrState,
+    /// Process-local C-query product owner (CP-2a). Never activated before PUB-G (A-1).
+    pub(crate) nir1_graph: crate::nir1_graph_product::Nir1GraphProductOwner,
+    /// MG-1 (CB-2): Main's one-time confirmation slot and the closed-by-default
+    /// pre-publication gate. Process-local; nothing here persists.
+    pub(crate) main_grant: crate::main_grant::MainGrantState,
     /// Gate 2 cross-encoder cache shared by diagnostic shadow and opt-in apply.
     /// The outer mutex is both the non-queuing native concurrency=1 guard and
     /// Session::run's mutable owner. Callers must use `try_lock` and return the
@@ -2598,16 +2687,29 @@ pub struct AppState {
     pub workspace_operation_active: Arc<AtomicUsize>,
     pub workspace_operation_notify: Arc<Notify>,
     pub workspace_shutdown_requested: Arc<AtomicBool>,
+    /// One retained shutdown task; cancelling a response only drops its borrowed
+    /// waiter, never the task or its DB path fences.
+    pub(crate) workspace_shutdown: OnceLock<tokio::sync::Mutex<WorkspaceShutdownTask>>,
     /// Exact-binding single-flight keys for unpublished NIR-1 cold recovery.
     pub(crate) nir1_generation_recovery_bindings: Mutex<Vec<LiveBinding>>,
     /// Monotonic, single-binding ledger for best-effort post-Ready recovery.
     pub(crate) nir1_generation_recovery_statuses: Mutex<GenerationRecoveryHookLedger>,
+    /// Process-local in-flight attempt slots, one per chat session (DT-2).
+    pub(crate) nir1_generation_registry: crate::nir1_generation_owner::Nir1GenerationRegistry,
+    /// DD-1a: the handles and the start record of the local generation entry.
+    /// Process-local; a restart starts empty.
+    pub(crate) nir1_local_entry: Arc<crate::nir1_local_entry::Nir1LocalEntryState>,
     #[cfg(test)]
     pub(crate) nir1_generation_recovery_worker_probe:
         Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     #[cfg(test)]
+    pub(crate) nir1_generation_recovery_completion_probe:
+        Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    #[cfg(test)]
     pub(crate) nir1_generation_recovery_launch_probe:
         Mutex<Option<std::sync::mpsc::Sender<GenerationRecoveryLaunchObservation>>>,
+    #[cfg(test)]
+    pub(crate) nir1_generation_recovery_try_probe: Mutex<Option<GenerationRecoveryTryProbe>>,
     /// Lease-only baton for a retired maintenance authority. The SQLite
     /// handle inside the pinned authority has already been closed and marked
     /// unusable; retaining this Arc keeps the shared lease continuous until a
@@ -2628,6 +2730,10 @@ pub struct AppState {
     /// Bounded-by-watermark ACK tombstones make recovery ACK retry idempotent
     /// after the first call has already retired its process-local receipt.
     pub(crate) narrative_maintenance_recovery_acks: Mutex<NarrativeMaintenanceRecoveryAckLedger>,
+    /// Main-only AgentRun の owner（DR-A3-19）。workspace の切替・復元・終了の前に、main が
+    /// 自分の実行中の Run を `agentRunInterrupt` で中断する。lock を手放すのはその後（PR 4）。
+    #[cfg(not(test))]
+    pub(crate) agent_run_owner: Mutex<Option<Arc<crate::agent_runs::WorkspaceOwner>>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2653,8 +2759,25 @@ pub(crate) struct GenerationRecoveryLaunchObservation {
     pub(crate) participant_count: usize,
 }
 
+/// Test-only hook run before each recovery write try of the sweep, with the
+/// try number of the current pending attempt.
+#[cfg(test)]
+pub(crate) type GenerationRecoveryTryProbe = Box<dyn FnMut(usize) + Send>;
+
+pub(crate) enum WorkspaceShutdownTask {
+    Pending(tokio::task::JoinHandle<std::result::Result<(), String>>),
+    /// Actual cleanup Join is sticky; a later ACK may unblock only publication.
+    Joined(std::result::Result<(), String>),
+    Closed(String),
+}
+
 #[derive(Default)]
 pub(crate) struct GenerationRecoveryHookLedger {
+    /// Reserved before spawn and released only after a successful blocking-task
+    /// Join. Failed/lost Join keeps this fence sticky, even with zero counters.
+    pub(crate) worker_active: bool,
+    /// Latest admitted Ready callback deferred while the actual worker lives.
+    pub(crate) pending_ready_revision: Option<u64>,
     pub(crate) latest_ready_revision: u64,
     pub(crate) entry: Option<GenerationRecoveryHookEntry>,
 }
@@ -2720,12 +2843,22 @@ impl AppState {
         ));
         let switching = grimodex_db::WorkspaceLifecycleCompatibilityView::default();
         let lifecycle_core = switching.core();
+        let nir1_graph = crate::nir1_graph_product::Nir1GraphProductOwner::new(&lifecycle_core);
+        // CP-3a: a late Graph result is announced with the project ID only
+        // (K3/2's `related-scenes:graph-ready`); the payload never carries data.
+        nir1_graph.set_graph_ready_notifier(graph_ready_notifier(events.clone()));
+        // DR-PUBG-5-14: a refused Graph registration asks Main for a Graph Index
+        // build wake of that project (the project ID only; closed until PUB-G).
+        nir1_graph.set_graph_index_demand_notifier(graph_index_demand_notifier(events.clone()));
+        let main_grant = crate::main_grant::MainGrantState::new(&lifecycle_core);
         Ok(Self {
+            #[cfg(not(test))]
+            agent_run_owner: Default::default(),
             ws: WorkspaceState {
                 inner: Mutex::new(None),
                 safe_mode: grimodex_db::recovery::SafeModeState::default(),
                 switching,
-                open_lock: Mutex::new(()),
+                open_lock: Mutex::new(Default::default()),
             },
             workspace_lifecycle:
                 crate::workspace_lifecycle_view::WorkspaceLifecycleViewAdapter::new(lifecycle_core),
@@ -2742,6 +2875,7 @@ impl AppState {
             ai_settings_path: dir.join("ai-settings.json"),
             profile_egress: ProfileEgressState::new(dir.join("profile-egress.json"))?,
             chat_streams: StreamAbortRegistry::new(),
+            agent_sends: StreamAbortRegistry::new(),
             inline_ai_streams: StreamAbortRegistry::new(),
             post_effect_abort: grimodex_post_effect::PostEffectAbortRegistry::new(),
             license: Arc::new(grimodex_license::LicenseRuntime::new(
@@ -2749,6 +2883,9 @@ impl AppState {
             )),
             semantic,
             related_scenes: crate::related_scenes::RelatedScenesService::default(),
+            chat_ir: crate::chat_ir::ChatIrState::default(),
+            nir1_graph,
+            main_grant,
             semantic_reranker: Mutex::new(grimodex_semantic::reranker::RerankerRuntime::new(
                 reranker_resource_root,
             )),
@@ -2763,12 +2900,19 @@ impl AppState {
             workspace_operation_active: Arc::new(AtomicUsize::new(0)),
             workspace_operation_notify: Arc::new(Notify::new()),
             workspace_shutdown_requested: Arc::new(AtomicBool::new(false)),
+            workspace_shutdown: OnceLock::new(),
             nir1_generation_recovery_bindings: Mutex::new(Vec::new()),
             nir1_generation_recovery_statuses: Mutex::new(GenerationRecoveryHookLedger::default()),
+            nir1_generation_registry: Default::default(),
+            nir1_local_entry: Default::default(),
             #[cfg(test)]
             nir1_generation_recovery_worker_probe: Mutex::new(None),
             #[cfg(test)]
+            nir1_generation_recovery_completion_probe: Mutex::new(None),
+            #[cfg(test)]
             nir1_generation_recovery_launch_probe: Mutex::new(None),
+            #[cfg(test)]
+            nir1_generation_recovery_try_probe: Mutex::new(None),
             narrative_maintenance_recovery_batons: Mutex::new(HashMap::new()),
             narrative_maintenance_recovery_bindings: Mutex::new(HashMap::new()),
             narrative_maintenance_recovery_receipts: Mutex::new(BTreeMap::new()),
@@ -2809,7 +2953,12 @@ impl AppState {
             // guard can decrement to zero and notify between the read and
             // `notified()`, leaving shutdown asleep until its outer deadline.
             let notified = self.workspace_operation_notify.notified();
-            if self.workspace_operation_active.load(Ordering::Acquire) == 0 {
+            let recovery_active = self
+                .nir1_generation_recovery_statuses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .worker_active;
+            if self.workspace_operation_active.load(Ordering::Acquire) == 0 && !recovery_active {
                 return;
             }
             notified.await;

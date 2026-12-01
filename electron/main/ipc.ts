@@ -7,25 +7,26 @@
  * - 送信元窓の解決（保存ダイアログなど窓単位コマンドへの束縛）
  * - fail-soft outcome の main 側ログ（A6 監査の集計ポイント）
  */
-import { BrowserWindow, ipcMain } from "electron";
+import { app, BrowserWindow, ipcMain } from "electron";
 import { createHash, randomUUID } from "node:crypto";
-import { getSchema } from "@tiptap/core";
-import { Node as ProseMirrorNode } from "@tiptap/pm/model";
-import StarterKit from "@tiptap/starter-kit";
-import {
-  defaultMarkdownParser,
-  MarkdownParser,
-  type ParseSpec,
-} from "prosemirror-markdown";
 
 import {
   bindCanonicalAuthorityContext,
+  D2A_DB_OWN_DATA_READ,
   dispatchInvoke,
   IPC,
   IPC_BACKEND_UNAVAILABLE_MARKER,
   IPC_UNIMPLEMENTED_MARKER,
+  isNir1LocalGenerationCommand,
   toErrorString,
 } from "../shared/ipcContract.js";
+import { classifyAiPolicy } from "../shared/aiPolicy/classifyAiPolicy.js";
+import {
+  hasMastraAgentTurnForbiddenKey,
+  isMastraAgentTurnCommand,
+  MASTRA_AGENT_TURN_ANSWER_COMMAND,
+  mastraAgentTurnRefusalValue,
+} from "../shared/mastraAgentTurnWire.js";
 import type {
   CanonicalAuthorityRoute,
   CommandArgs,
@@ -51,7 +52,45 @@ import {
 import type { NarrativeMaintenanceCiSeam } from "./narrativeMaintenanceCiSeam.js";
 import type { LicenseValidationScheduler } from "./licenseValidation.js";
 import { createRelatedScenesSearchAuthority } from "./relatedScenesSearchAuthority.js";
+import {
+  MAIN_GRANT_REQUIRED,
+  isGrantRequiredCommand,
+  stripRendererGrantFields,
+  type MainGrantController,
+} from "./mainGrant.js";
 import { createRelatedScenesReconciler } from "./relatedScenesReconciler.js";
+import type { ProfileActivationController } from "./profileActivation.js";
+import type { AiStreamTerminalTracker } from "./aiStreamTerminals.js";
+import {
+  createNir1LocalGenerationRoute,
+  parseNir1LocalGenerationCiSeam,
+  startNir1LocalGenerationCiSeam,
+  type Nir1LocalGenerationLaunch,
+} from "./nir1LocalGeneration.js";
+import { chatAgentIrGateRefusal } from "./chatAgentIr.js";
+import {
+  AGENT_APPROVAL_VERSIONED_TOOLS,
+  agentApprovalExpectedKind,
+  agentApprovalRequiresBodyWrite,
+  normalizeAgentEventDeleteExpected,
+  type AgentApprovalApprovedTarget,
+  agentTreePlanRequiresVersion,
+} from "./agentApprovalProtectedTools.js";
+import {
+  createMastraAgentTurnRoute,
+  openMastraAgentTurnGate,
+  parseMastraAgentTurnCiSeam,
+} from "./mastraAgentTurnGate.js";
+import { defaultUserDataDirectoriesForApp } from "./userData.js";
+import { mastraOriginalEnv } from "./mastraEnv.js";
+import type {
+  MastraTurnOwner,
+  MastraTurnSwitchLease,
+} from "./mastraTurnOwner.js";
+import {
+  PROFILE_ACTIVATION_REQUEST_COMMAND,
+  PROFILE_EGRESS_STATUS_COMMAND,
+} from "../shared/profileEgressStatusWire.js";
 import type {
   MainIssuedCallerIdentity,
   ProfileEgressGate,
@@ -64,6 +103,27 @@ import type {
   NarrativeFreshnessQuiesceLease,
   NarrativeFreshnessScheduler,
 } from "./narrativeFreshness.js";
+import {
+  AGENT_TOOL_INPUT_DEFAULTS,
+  applyMainOwnedAuthorshipMarks,
+  agentToolInputDigest,
+  canonicalAgentInputValue,
+  canonicalAgentToolInput,
+  canonicalAgentToolInputDigest,
+  EFFECTIVE_NATIVE_MUTATION_SPECS,
+  isRecord,
+  isAgentEventSecretInputSupported,
+  isAgentForeshadowSecretInputSupported,
+  stableCanonicalJson,
+  type AgentToolInputProjection,
+  type AgentToolInputSpec,
+} from "./agentToolInputDigest.js";
+export {
+  applyMainOwnedAuthorshipMarks,
+  agentToolInputDigest,
+  canonicalAgentToolInputDigest,
+} from "./agentToolInputDigest.js";
+export type { MainOwnedAuthorshipMarkAttrs } from "./agentToolInputDigest.js";
 
 const GENERIC_CANONICAL_WRITER_COMMANDS = new Set([
   "snippet_create",
@@ -122,6 +182,9 @@ const RENDERER_CHRONICLE_COMMANDS = new Set([
 ]);
 
 const HUMAN_ONLY_CANONICAL_WRITER_COMMANDS = new Set([
+  // entity_tags_set stays in this set so that an origin without a route is
+  // still blanked (bound) below; authorityRouteForRendererCommand gives it
+  // import-apply as well, before the human-only branch.
   "entity_tags_set",
   "project_create",
   "project_patch",
@@ -132,6 +195,13 @@ const HUMAN_ONLY_CANONICAL_WRITER_COMMANDS = new Set([
   "foreshadow_set_setup_strength",
   "foreshadow_resolve_orphan",
   "foreshadow_save_anchors_for_scene",
+]);
+
+// These immutable revisions are human-only but never create undo journals.
+const IDENTITY_CORRECTION_RULE_WRITER_COMMANDS = new Set([
+  "identity_correction_rule_create",
+  "identity_correction_rule_supersede",
+  "identity_correction_rule_retire",
 ]);
 
 // `sessionId` remains the renderer recorder/writer correlation identity. The
@@ -155,9 +225,12 @@ const AGENT_CHRONICLE_COMMANDS = new Set([
   "agent_event_relation_remove",
 ]);
 
-type AgentAuthorityPolicy = "knowledgeWrite" | "structureWrite" | "bodyWrite";
+export type AgentAuthorityPolicy =
+  | "knowledgeWrite"
+  | "structureWrite"
+  | "bodyWrite";
 
-interface AgentAuthorityCapabilityRecord {
+export interface AgentAuthorityCapabilityRecord {
   readonly senderId: number;
   readonly projectId: string;
   readonly toolName: string;
@@ -172,11 +245,13 @@ interface AgentAuthorityCapabilityRecord {
   readonly expectedEntityId: string | null;
   readonly canonicalInputDigest: string;
   readonly mainOwnedProvenanceId: string;
+  readonly origin?: "approval-exchange";
+  readonly approvedTarget?: AgentApprovalApprovedTarget;
   readonly issuedAt: number;
   readonly expiresAt: number;
 }
 
-interface AgentAuthorityCapabilityGrant {
+export interface AgentAuthorityCapabilityGrant {
   readonly capability: string;
   readonly executionId: string;
   readonly chatMessageId: string;
@@ -191,7 +266,7 @@ const agentAuthorityCapabilities = new Map<
   AgentAuthorityCapabilityRecord
 >();
 
-const AGENT_TOOL_COMMANDS: Readonly<
+export const AGENT_TOOL_COMMANDS: Readonly<
   Record<string, { command: string; policy: AgentAuthorityPolicy }>
 > = {
   create_codex_entry: {
@@ -249,6 +324,7 @@ const AGENT_AUTHORITY_COMMANDS = new Set([
   // payload as interactive, so they must not become a capability bypass
   // merely because no current chat tool targets them directly.
   "agent_codex_mutate",
+  "agent_codex_delete",
   ...AGENT_CHRONICLE_COMMANDS,
 ]);
 
@@ -287,8 +363,12 @@ const RELATED_SCENES_MUTATION_WAKE_COMMANDS = new Set([
   "nir1_entity_relation_revision_prepare",
   "narrative_extraction_create_human_derived_revision",
   "narrative_extraction_append_revision",
+  "identity_correction_extraction_apply",
+  "identity_correction_rule_reapply",
   "narrative_extraction_append_decision",
   "narrative_extraction_append_human_decision",
+  "narrative_extraction_chronicle_bulk_approve",
+  "narrative_extraction_reapprove_applied_proposals",
   "narrative_extraction_revise_and_decide",
   "narrative_extraction_revise_and_decide_as_human",
   "narrative_extraction_apply_commit",
@@ -341,6 +421,26 @@ function hasRendererHistoryJournal(
   );
 }
 
+function postprocessSuccessfulWriter(
+  cmd: string,
+  args: CommandArgs,
+  value: unknown,
+  senderId: number,
+  wakeRelatedScenes: () => void,
+): void {
+  if (RELATED_SCENES_MUTATION_WAKE_COMMANDS.has(cmd)) wakeRelatedScenes();
+  if (!HISTORY_JOURNAL_WRITER_COMMANDS.has(cmd) || !isRecord(value)) return;
+  const payload = isRecord(args.payload) ? args.payload : args;
+  const projectId = payload.projectId;
+  const journalId = value.undoJournalId;
+  if (
+    isNonEmptyTrimmedString(projectId) &&
+    isNonEmptyTrimmedString(journalId)
+  ) {
+    recordRendererHistoryJournalForIpc(senderId, projectId, journalId);
+  }
+}
+
 function isNonEmptyTrimmedString(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -349,7 +449,7 @@ function isNonEmptyTrimmedString(value: unknown): value is string {
   );
 }
 
-function agentToolRequestId(
+export function agentAuthorityRequestId(
   toolName: string,
   projectId: string,
   toolCallId: string,
@@ -360,641 +460,97 @@ function agentToolRequestId(
   return `agent-tool:${digest}`;
 }
 
-type AgentToolInputSpec = {
-  readonly fields: readonly string[];
-  readonly aliases?: Readonly<Record<string, string>>;
-};
-
-type AgentToolInputProjection = "model" | "effective";
-
-// This is the exact model-facing contract. It intentionally mirrors the
-// public schemas in `toolDefinitions.ts`; renderer/native-only fields must not
-// become accepted model keys merely because the renderer uses them on the
-// effectful wire payload.
-const MODEL_TOOL_INPUT_SPECS: Readonly<Record<string, AgentToolInputSpec>> = {
-  create_codex_entry: {
-    fields: ["type", "name", "summary", "content", "aliases", "parentId"],
-  },
-  update_codex_entry: {
-    fields: ["id", "name", "summary", "content", "aliases"],
-  },
-  create_foreshadow: {
-    fields: ["title", "intent", "notes", "loadBearing", "secret"],
-  },
-  update_foreshadow: {
-    fields: [
-      "id",
-      "baseVersion",
-      "title",
-      "intent",
-      "notes",
-      "loadBearing",
-      "payoffConfirmed",
-      "abandoned",
-      "secret",
-    ],
-  },
-  create_snippet: { fields: ["title", "content", "sceneId"] },
-  create_event: {
-    fields: [
-      "title",
-      "note",
-      "kind",
-      "primaryCodexId",
-      "locationCodexId",
-      "startTime",
-      "endTime",
-      "startMinute",
-      "endMinute",
-      "startGranularity",
-      "endGranularity",
-      "secret",
-      "revealSceneId",
-      "participantCodexIds",
-      "sceneIds",
-    ],
-  },
-  update_event: {
-    fields: [
-      "eventId",
-      "title",
-      "note",
-      "kind",
-      "primaryCodexId",
-      "locationCodexId",
-      "startTime",
-      "endTime",
-      "startMinute",
-      "endMinute",
-      "startGranularity",
-      "endGranularity",
-      "secret",
-      "revealSceneId",
-    ],
-  },
-  delete_event: { fields: ["eventId"] },
-  stamp_scene_event: { fields: ["sceneId", "eventId"] },
-  unstamp_scene_event: { fields: ["sceneId", "eventId"] },
-  set_event_participants: { fields: ["eventId", "codexEntryIds"] },
-  add_event_relation: { fields: ["causeEventId", "effectEventId"] },
-  remove_event_relation: { fields: ["causeEventId", "effectEventId"] },
-  apply_ai_tree_plan: { fields: ["kind", "ops"] },
-  propose_scene_body: { fields: ["sceneId", "text", "mode"] },
-};
-
-// This is the effectful native projection. It includes renderer-derived
-// fields and compatibility aliases that are intentionally absent from the
-// model contract above. The capability still compares these fields after the
-// renderer has resolved OCC/request metadata, so the distinction is only
-// about what the model is allowed to request.
-const EFFECTIVE_NATIVE_MUTATION_SPECS: Readonly<
-  Record<string, AgentToolInputSpec>
-> = {
-  create_codex_entry: {
-    fields: [
-      "type",
-      "name",
-      "summary",
-      "content",
-      "aliases",
-      "parentId",
-      "excludedAliases",
-      "readings",
-      "tagsCache",
-      "contextMode",
-      "icon",
-      "childrenBudget",
-      "notes",
-    ],
-    aliases: { type: "typeSlug" },
-  },
-  update_codex_entry: {
-    fields: [
-      "id",
-      "type",
-      "name",
-      "summary",
-      "content",
-      "aliases",
-      "excludedAliases",
-      "readings",
-      "tagsCache",
-      "parentId",
-      "contextMode",
-      "icon",
-      "childrenBudget",
-      "notes",
-    ],
-    aliases: { id: "entryId", type: "typeSlug" },
-  },
-  create_foreshadow: {
-    fields: ["title", "intent", "notes", "loadBearing", "secret"],
-  },
-  update_foreshadow: {
-    fields: [
-      "id",
-      "baseVersion",
-      "title",
-      "intent",
-      "notes",
-      "loadBearing",
-      "payoffConfirmed",
-      "abandoned",
-      "secret",
-    ],
-    aliases: { id: "foreshadowId" },
-  },
-  create_snippet: {
-    fields: ["title", "content", "sceneId"],
-  },
-  create_event: {
-    fields: [
-      "title",
-      "note",
-      "detail",
-      "ordinal",
-      "laneGroup",
-      "kind",
-      "precision",
-      "primaryCodexId",
-      "locationCodexId",
-      "startTime",
-      "endTime",
-      "startMinute",
-      "endMinute",
-      "startGranularity",
-      "endGranularity",
-      "secret",
-      "revealSceneId",
-      "participantCodexIds",
-      "sceneIds",
-    ],
-  },
-  update_event: {
-    fields: [
-      "eventId",
-      "title",
-      "note",
-      "detail",
-      "ordinal",
-      "laneGroup",
-      "kind",
-      "precision",
-      "primaryCodexId",
-      "locationCodexId",
-      "startTime",
-      "endTime",
-      "startMinute",
-      "endMinute",
-      "startGranularity",
-      "endGranularity",
-      "secret",
-      "revealSceneId",
-    ],
-  },
-  delete_event: { fields: ["eventId"] },
-  stamp_scene_event: { fields: ["sceneId", "eventId"] },
-  unstamp_scene_event: { fields: ["sceneId", "eventId"] },
-  set_event_participants: {
-    fields: ["eventId", "codexEntryIds", "participantRoles"],
-  },
-  add_event_relation: {
-    fields: ["causeEventId", "effectEventId"],
-  },
-  remove_event_relation: {
-    fields: ["causeEventId", "effectEventId"],
-  },
-  apply_ai_tree_plan: { fields: ["kind", "ops"] },
-  propose_scene_body: {
-    fields: ["sceneId", "text", "mode", "replaceFrom", "replaceTo"],
-    aliases: { text: "proposedContent" },
-  },
-};
-
-const AGENT_TOOL_INPUT_DEFAULTS: Readonly<
-  Record<string, Readonly<Record<string, unknown>>>
-> = {
-  create_codex_entry: {
-    summary: null,
-    content: null,
-    aliases: null,
-    parentId: null,
-    excludedAliases: null,
-    readings: null,
-    tagsCache: null,
-    contextMode: null,
-    icon: null,
-    childrenBudget: null,
-    notes: null,
-  },
-  create_foreshadow: {
-    intent: null,
-    notes: null,
-    loadBearing: null,
-    secret: true,
-  },
-  update_foreshadow: {
-    title: null,
-    intent: null,
-    notes: null,
-    loadBearing: null,
-    payoffConfirmed: null,
-    abandoned: null,
-    secret: null,
-  },
-  create_snippet: { content: null, sceneId: null },
-  create_event: {
-    note: null,
-    detail: null,
-    laneGroup: null,
-    kind: "generic",
-    precision: "exact",
-    primaryCodexId: null,
-    locationCodexId: null,
-    startTime: null,
-    endTime: null,
-    startMinute: null,
-    endMinute: null,
-    secret: false,
-    revealSceneId: null,
-    participantCodexIds: [],
-    sceneIds: [],
-  },
-  propose_scene_body: {
-    mode: "append",
-    replaceFrom: null,
-    replaceTo: null,
-  },
-};
-
-function stableCanonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") {
-    const primitive = JSON.stringify(value);
-    return primitive === undefined ? "null" : primitive;
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map(stableCanonicalJson).join(",")}]`;
-  }
-  const object = value as Record<string, unknown>;
-  return `{${Object.keys(object)
-    .filter((key) => object[key] !== undefined)
-    .sort()
-    .map((key) => `${JSON.stringify(key)}:${stableCanonicalJson(object[key])}`)
-    .join(",")}}`;
-}
-
-let agentAuthoritySchema: ReturnType<typeof getSchema> | null = null;
-let agentAuthorityMarkdownParser: MarkdownParser | null = null;
-
-const AGENT_MARKDOWN_NODE_NAMES: Readonly<Record<string, string>> = {
-  list_item: "listItem",
-  bullet_list: "bulletList",
-  ordered_list: "orderedList",
-  code_block: "codeBlock",
-  horizontal_rule: "horizontalRule",
-  hard_break: "hardBreak",
-};
-const AGENT_MARKDOWN_MARK_NAMES: Readonly<Record<string, string>> = {
-  em: "italic",
-  strong: "bold",
-};
-
-function getAgentAuthorityMarkdownParser(): MarkdownParser {
-  if (agentAuthorityMarkdownParser !== null) {
-    return agentAuthorityMarkdownParser;
-  }
-  agentAuthoritySchema = getSchema([StarterKit.configure()]);
-  const tokens = Object.fromEntries(
-    Object.entries(defaultMarkdownParser.tokens).flatMap(([name, spec]) => {
-      const remapped = remapAgentMarkdownSpec(spec, agentAuthoritySchema!);
-      return remapped ? [[name, remapped]] : [];
-    }),
-  );
-  agentAuthorityMarkdownParser = new MarkdownParser(
-    agentAuthoritySchema,
-    defaultMarkdownParser.tokenizer,
-    tokens,
-  );
-  return agentAuthorityMarkdownParser;
-}
-
-function getAgentAuthoritySchema(): ReturnType<typeof getSchema> {
-  getAgentAuthorityMarkdownParser();
-  if (agentAuthoritySchema === null) {
-    throw new Error("agent authority schema is unavailable");
-  }
-  return agentAuthoritySchema;
-}
-
-function remapAgentMarkdownSpec(
-  spec: ParseSpec,
-  schema: ReturnType<typeof getSchema>,
-): ParseSpec | null {
-  if (spec.node) {
-    const node = AGENT_MARKDOWN_NODE_NAMES[spec.node] ?? spec.node;
-    return schema.nodes[node] ? { ...spec, node } : null;
-  }
-  if (spec.block) {
-    const block = AGENT_MARKDOWN_NODE_NAMES[spec.block] ?? spec.block;
-    return schema.nodes[block] ? { ...spec, block } : null;
-  }
-  if (spec.mark) {
-    const mark = AGENT_MARKDOWN_MARK_NAMES[spec.mark] ?? spec.mark;
-    return schema.marks[mark] ? { ...spec, mark } : null;
-  }
-  return spec;
-}
-
-function stripAuthorshipMarks(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stripAuthorshipMarks);
-  if (!isRecord(value)) return value;
-  const normalized: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(value)) {
-    if (key === "marks" && Array.isArray(child)) {
-      normalized[key] = child
-        .filter((mark) => !isRecord(mark) || mark.type !== "authorship")
-        .map(stripAuthorshipMarks);
-    } else if (key === "content" && Array.isArray(child)) {
-      normalized[key] = child.map(stripAuthorshipMarks);
-    } else {
-      normalized[key] = stripAuthorshipMarks(child);
-    }
-  }
-  return normalized;
-}
-
-function invalidRichTextValue(value: unknown): Record<string, unknown> {
-  return {
-    __grimodexInvalidRichText: true,
-    value: typeof value === "string" ? value : String(value),
-  };
-}
-
-/** The model contract is Markdown, even when its text happens to be JSON. */
-function canonicalModelRichText(value: unknown): unknown {
-  if (value === null) return null;
-  if (typeof value !== "string") return invalidRichTextValue(value);
-  try {
-    return stripAuthorshipMarks(
-      getAgentAuthorityMarkdownParser().parse(value).toJSON(),
-    );
-  } catch {
-    return invalidRichTextValue(value);
-  }
-}
-
-/** The native wire contract is schema-validated serialized ProseMirror JSON. */
-function canonicalEffectiveRichText(value: unknown): unknown {
-  if (value === null) return null;
-  if (typeof value !== "string") return invalidRichTextValue(value);
-  try {
-    const parsed: unknown = JSON.parse(value);
-    if (!isRecord(parsed)) return invalidRichTextValue(value);
-    const withoutRendererAuthorship = stripAuthorshipMarks(parsed);
-    const document = ProseMirrorNode.fromJSON(
-      getAgentAuthoritySchema(),
-      withoutRendererAuthorship,
-    );
-    document.check();
-    if (document.type.name !== "doc") return invalidRichTextValue(value);
-    return stripAuthorshipMarks(document.toJSON());
-  } catch {
-    return invalidRichTextValue(value);
-  }
-}
-
-export interface MainOwnedAuthorshipMarkAttrs {
-  readonly source: "ai";
-  readonly timestamp: string;
-  readonly model: string | null;
+export interface PrepareAgentAuthorityCapabilityInput {
+  readonly senderId: number;
+  readonly projectId: string;
+  readonly toolName: string;
+  readonly toolCallId: string;
+  readonly executionId: string;
   readonly chatMessageId: string;
-  readonly traceId: string;
+  readonly model: string | null;
+  readonly modelInput: Record<string, unknown>;
+  readonly canonicalInputDigest: string;
+  readonly ttlMs: number;
+  readonly origin?: "approval-exchange";
+  readonly approvedTarget?: AgentApprovalApprovedTarget;
 }
 
-function parentAllowsInlineMarks(
-  schema: ReturnType<typeof getSchema>,
-  parentTypeName: string | null,
-): boolean {
-  if (parentTypeName === null) return true;
-  // A NodeSpec with marks: "" rejects every inline mark. StarterKit's
-  // codeBlock uses this contract, so its text remains attributable through
-  // authorship_spans rather than receiving an invalid inline mark.
-  return schema.nodes[parentTypeName]?.spec.marks !== "";
-}
-
-/**
- * Rebuild authorship marks after the renderer-authorship projection has been
- * stripped. The capability boundary owns these values; renderer-provided
- * source/model/chat/trace attrs must never be persisted as provenance.
- */
-export function applyMainOwnedAuthorshipMarks(
-  value: unknown,
-  attrs: MainOwnedAuthorshipMarkAttrs,
-): unknown {
-  const schema = getAgentAuthoritySchema();
-  const apply = (current: unknown, parentTypeName: string | null): unknown => {
-    if (Array.isArray(current)) {
-      return current.map((child) => apply(child, parentTypeName));
-    }
-    if (!isRecord(current)) return current;
-
-    const normalized: CommandArgs = { ...current };
-    const nodeTypeName =
-      typeof normalized.type === "string" ? normalized.type : null;
-    if (nodeTypeName === "text" && typeof normalized.text === "string") {
-      const marks = Array.isArray(normalized.marks)
-        ? normalized.marks.filter(
-            (mark) => !isRecord(mark) || mark.type !== "authorship",
-          )
-        : [];
-      normalized.marks = parentAllowsInlineMarks(schema, parentTypeName)
-        ? [
-            ...marks,
-            {
-              type: "authorship",
-              attrs: { ...attrs },
-            },
-          ]
-        : [];
-    }
-    if (Array.isArray(normalized.content)) {
-      normalized.content = normalized.content.map((child) =>
-        apply(child, nodeTypeName),
-      );
-    }
-    return normalized;
-  };
-  return apply(value, null);
-}
-
-function canonicalAgentInputValue(
-  field: string,
-  value: unknown,
-  projection: AgentToolInputProjection,
-): unknown {
-  if (field === "content" || field === "detail") {
-    return projection === "model"
-      ? canonicalModelRichText(value)
-      : canonicalEffectiveRichText(value);
+/** Builds an inactive capability; activate() issues it and revoke() removes it. */
+export function prepareAgentAuthorityCapability(
+  input: PrepareAgentAuthorityCapabilityInput,
+): {
+  readonly grant: AgentAuthorityCapabilityGrant;
+  activate(): void;
+  revoke(): void;
+} | null {
+  const definition = AGENT_TOOL_COMMANDS[input.toolName];
+  if (!definition || !Number.isSafeInteger(input.ttlMs) || input.ttlMs <= 0) {
+    return null;
   }
-  if (
-    field === "aliases" ||
-    field === "participantCodexIds" ||
-    field === "sceneIds"
-  ) {
-    const normalizeStringArray = (items: unknown[]): string[] =>
-      items
-        .map((item) => String(item).trim())
-        .filter((item) => item.length > 0);
-    if (Array.isArray(value)) return normalizeStringArray(value);
-    if (typeof value === "string") {
-      try {
-        const parsed: unknown = JSON.parse(value);
-        if (Array.isArray(parsed)) {
-          return normalizeStringArray(parsed);
-        }
-      } catch {
-        // Keep malformed/non-JSON values bound as strings; Native will reject them.
-      }
-    }
-  }
-  if (
-    field === "excludedAliases" ||
-    field === "readings" ||
-    field === "tagsCache"
-  ) {
-    if (typeof value === "string") {
-      try {
-        return JSON.parse(value) as unknown;
-      } catch {
-        // Keep malformed/non-JSON values bound as strings; Native will reject them.
-      }
-    }
-  }
-  if (
-    field === "title" ||
-    field === "name" ||
-    field === "type" ||
-    field === "id" ||
-    field === "eventId" ||
-    field === "foreshadowId" ||
-    field === "entryId" ||
-    field === "text"
-  ) {
-    return typeof value === "string" ? value.trim() : value;
-  }
-  return value;
-}
-
-function canonicalAgentToolInput(
-  toolName: string,
-  source: unknown,
-  enforceModelShape = false,
-  projection: AgentToolInputProjection = enforceModelShape
-    ? "model"
-    : "effective",
-  valueProjection: AgentToolInputProjection = projection,
-): string | null {
-  const spec = (
-    projection === "model"
-      ? MODEL_TOOL_INPUT_SPECS
-      : EFFECTIVE_NATIVE_MUTATION_SPECS
-  )[toolName];
-  if (!spec || !isRecord(source)) return null;
-  if (enforceModelShape) {
-    const acceptedKeys = new Set(spec.fields);
-    if (Object.keys(source).some((key) => !acceptedKeys.has(key))) return null;
-  }
-  const defaults = AGENT_TOOL_INPUT_DEFAULTS[toolName] ?? {};
-  const wireAliases =
-    projection === "model"
-      ? EFFECTIVE_NATIVE_MUTATION_SPECS[toolName]?.aliases
-      : spec.aliases;
-  const normalized: Record<string, unknown> = {};
-  for (const field of spec.fields) {
-    const wireField = wireAliases?.[field] ?? field;
-    const raw = Object.hasOwn(source, field)
-      ? source[field]
-      : source[wireField];
-    const value = raw === undefined ? defaults[field] : raw;
-    if (value !== undefined) {
-      normalized[field] = canonicalAgentInputValue(
-        field,
-        value,
-        valueProjection,
-      );
-    }
-  }
-  return stableCanonicalJson(normalized);
-}
-
-function canonicalAgentToolInputDigest(
-  toolName: string,
-  source: unknown,
-  enforceModelShape = false,
-  projection: AgentToolInputProjection = enforceModelShape
-    ? "model"
-    : "effective",
-  valueProjection: AgentToolInputProjection = projection,
-): string | null {
-  const canonical = canonicalAgentToolInput(
-    toolName,
-    source,
-    enforceModelShape,
-    projection,
-    valueProjection,
+  const token = randomUUID();
+  const requestId = agentAuthorityRequestId(
+    input.toolName,
+    input.projectId,
+    input.toolCallId,
   );
-  if (canonical === null) return null;
-  return createHash("sha256").update(canonical).digest("hex");
-}
-
-function parsePolicyAllows(
-  raw: unknown,
-  policy: AgentAuthorityPolicy,
-): boolean {
-  // `parseAiPolicy` treats a legacy NULL policy as the documented default
-  // (full). Keep this main-side gate aligned with that canonical policy
-  // contract while still failing closed for an unknown serialized preset.
-  if (raw === null || raw === undefined) return true;
-  if (typeof raw !== "string" || raw.trim().length === 0) return false;
-  try {
-    const parsed = JSON.parse(raw) as {
-      preset?: unknown;
-      toggles?: Record<string, unknown>;
-    };
-    const preset = parsed.preset;
-    const toggles = parsed.toggles;
-    if (toggles && typeof toggles === "object") {
-      if (typeof toggles[policy] === "boolean") return toggles[policy] === true;
-    }
-    const presetDefaults: Record<
-      string,
-      Record<AgentAuthorityPolicy, boolean>
-    > = {
-      full: { knowledgeWrite: true, structureWrite: true, bodyWrite: true },
-      "assist-off": {
-        knowledgeWrite: true,
-        structureWrite: true,
-        bodyWrite: false,
-      },
-      "review-only": {
-        knowledgeWrite: false,
-        structureWrite: false,
-        bodyWrite: false,
-      },
-      off: { knowledgeWrite: false, structureWrite: false, bodyWrite: false },
-      custom: {
-        knowledgeWrite: false,
-        structureWrite: false,
-        bodyWrite: false,
-      },
-    };
-    return typeof preset !== "string"
-      ? false
-      : (presetDefaults[preset]?.[policy] ?? false);
-  } catch {
-    return false;
-  }
+  const expectedEntityId = mainOwnedEntityId(input.toolName, requestId);
+  const mainOwnedProvenanceId = randomUUID();
+  const grant: AgentAuthorityCapabilityGrant = {
+    capability: token,
+    executionId: input.executionId,
+    chatMessageId: input.chatMessageId,
+    mainOwnedProvenanceId,
+    ...(expectedEntityId ? { expectedEntityId } : {}),
+  };
+  const record = {
+    senderId: input.senderId,
+    projectId: input.projectId,
+    toolName: input.toolName,
+    command: definition.command,
+    requestId,
+    toolCallId: input.toolCallId,
+    policy: definition.policy,
+    executionId: input.executionId,
+    chatMessageId: input.chatMessageId,
+    model: input.model,
+    modelInput: cloneJsonRecord(input.modelInput),
+    expectedEntityId,
+    canonicalInputDigest: input.canonicalInputDigest,
+    mainOwnedProvenanceId,
+    ...(input.origin ? { origin: input.origin } : {}),
+    ...(input.approvedTarget !== undefined
+      ? {
+          approvedTarget: {
+            baseVersions:
+              input.approvedTarget.baseVersions?.map((entry) => ({
+                id: entry.id,
+                version: entry.version,
+              })) ?? null,
+            expected: structuredClone(input.approvedTarget.expected),
+          },
+        }
+      : {}),
+  };
+  let activated = false;
+  let revoked = false;
+  return {
+    grant,
+    activate() {
+      if (activated || revoked) return;
+      const issuedAt = Date.now();
+      pruneAgentAuthorityCapabilities(issuedAt);
+      agentAuthorityCapabilities.set(token, {
+        ...record,
+        issuedAt,
+        expiresAt: issuedAt + input.ttlMs,
+      });
+      activated = true;
+    },
+    revoke() {
+      revoked = true;
+      agentAuthorityCapabilities.delete(token);
+    },
+  };
 }
 
 function pruneAgentAuthorityCapabilities(now = Date.now()): void {
@@ -1003,11 +559,32 @@ function pruneAgentAuthorityCapabilities(now = Date.now()): void {
   }
 }
 
+const UNREADABLE_POLICY_ROW = Symbol("unreadable-policy-row");
+
+/**
+ * Native `db_execute` returns each row as an object (column name -> value;
+ * `grimodex-db` `execute_impl`), so the object branch is the real path. The
+ * positional array branch is never produced by Native; it exists only for
+ * compatibility with test mocks (main does not receive array rows from
+ * Native). Anything else, or an object without the `ai_policy` column, is
+ * unreadable (fail closed by the caller).
+ */
+function aiPolicyColumn(row: unknown): unknown {
+  if (Array.isArray(row)) {
+    return row.length >= 1 ? row[0] : UNREADABLE_POLICY_ROW;
+  }
+  if (isRecord(row) && Object.hasOwn(row, "ai_policy")) {
+    return row.ai_policy;
+  }
+  return UNREADABLE_POLICY_ROW;
+}
+
 async function policyAllowsAgentTool(
-  backend: NapiBackendLike,
+  backend: Pick<NapiBackendLike, "dbExecute">,
   projectId: string,
   policy: AgentAuthorityPolicy,
   callerIdentity?: MainIssuedCallerIdentity,
+  requireBodyWrite = false,
 ): Promise<boolean> {
   const raw =
     callerIdentity === undefined
@@ -1024,9 +601,77 @@ async function policyAllowsAgentTool(
         );
   const parsed = JSON.parse(raw) as { rows?: unknown };
   const rows = Array.isArray(parsed.rows) ? parsed.rows : [];
-  if (rows.length === 0) return false;
-  const first = Array.isArray(rows[0]) ? rows[0][0] : undefined;
-  return parsePolicyAllows(first, policy);
+  // A missing row or more than one row is a broken answer, not a policy.
+  if (rows.length !== 1) return false;
+  const column = aiPolicyColumn(rows[0]);
+  // A row whose shape cannot be read is never treated as a NULL policy: that
+  // would grant the NULL default to a project whose real policy is unknown.
+  if (column === UNREADABLE_POLICY_ROW) return false;
+  const { toggles } = classifyAiPolicy(column);
+  return toggles[policy] && (!requireBodyWrite || toggles.bodyWrite);
+}
+
+/** Check the approved grant's axes from the same policy row, before one-shot consumption. */
+function recheckApprovedAgentPolicy(
+  cmd: string,
+  payload: unknown,
+  senderId: number,
+  backend: Pick<NapiBackendLike, "dbExecute"> | null | undefined,
+  callerIdentity: MainIssuedCallerIdentity | undefined,
+  assertAdmitted?: () => void,
+): Promise<boolean> | undefined {
+  if (
+    !isRecord(payload) ||
+    typeof payload.agentAuthorityCapability !== "string"
+  )
+    return;
+  const token = payload.agentAuthorityCapability;
+  const record = agentAuthorityCapabilities.get(token);
+  if (
+    record?.origin !== "approval-exchange" ||
+    record.command !== cmd ||
+    record.senderId !== senderId ||
+    record.projectId !== payload.projectId
+  )
+    return;
+  const deny = () => {
+    agentAuthorityCapabilities.delete(token);
+    return false;
+  };
+  if (!backend || record.expiresAt <= Date.now())
+    return Promise.resolve(deny());
+  try {
+    assertAdmitted?.();
+  } catch {
+    return Promise.resolve(deny());
+  }
+  return policyAllowsAgentTool(
+    backend,
+    record.projectId,
+    record.policy,
+    callerIdentity,
+    agentApprovalRequiresBodyWrite(record.toolName, record.modelInput),
+  ).then((allowed) => allowed || deny(), deny);
+}
+
+/** Reads the tool's current policy axis and fails closed when the tool is unknown. */
+export async function isAgentToolPolicyAllowed(
+  backend: Pick<NapiBackendLike, "dbExecute">,
+  projectId: string,
+  toolName: string,
+  callerIdentity?: MainIssuedCallerIdentity,
+  requireBodyWrite = false,
+): Promise<boolean> {
+  const definition = AGENT_TOOL_COMMANDS[toolName];
+  return definition
+    ? policyAllowsAgentTool(
+        backend,
+        projectId,
+        definition.policy,
+        callerIdentity,
+        requireBodyWrite,
+      )
+    : false;
 }
 
 function responseBlocks(response: unknown): Array<Record<string, unknown>> {
@@ -1123,6 +768,8 @@ function agentMutationProjectionMatches(
   const spec = EFFECTIVE_NATIVE_MUTATION_SPECS[toolName];
   if (
     !spec ||
+    !isAgentEventSecretInputSupported(toolName, modelInput) ||
+    !isAgentForeshadowSecretInputSupported(toolName, modelInput) ||
     canonicalAgentToolInput(toolName, modelInput, true, "model", "model") ===
       null
   ) {
@@ -1419,6 +1066,101 @@ function bindMainOwnedRichTextFields(
   }
 }
 
+function approvedVersionForAgentTarget(
+  id: unknown,
+  versions: readonly { readonly id: string; readonly version: number }[],
+): number | null {
+  if (!isNonEmptyTrimmedString(id)) return null;
+  const matches = versions.filter((entry) => entry.id === id);
+  if (
+    matches.length !== 1 ||
+    !Number.isSafeInteger(matches[0]?.version) ||
+    (matches[0]?.version ?? -1) < 0
+  ) {
+    return null;
+  }
+  return matches[0]!.version;
+}
+
+function bindApprovedAgentTarget(
+  bound: CommandArgs,
+  capability: AgentAuthorityCapabilityRecord,
+): boolean {
+  delete bound.expected;
+  if (capability.origin !== "approval-exchange") return true;
+  const approvedTarget = capability.approvedTarget;
+  if (!approvedTarget) return false;
+  const expected = approvedTarget.expected;
+  const kind = expected === null ? null : expected.kind;
+  if (kind !== agentApprovalExpectedKind(capability.toolName)) return false;
+  if (expected !== null) {
+    const checked =
+      expected.kind === "delete_event"
+        ? normalizeAgentEventDeleteExpected(expected)
+        : expected;
+    if (!checked) return false;
+    // Native accepts the snapshot fields only. The discriminant belongs to main.
+    const { kind: _kind, ...nativeExpected } = checked;
+    bound.expected = nativeExpected;
+  }
+  const versions = approvedTarget.baseVersions;
+  const treePlanVersionRequirement =
+    capability.toolName === "apply_ai_tree_plan"
+      ? agentTreePlanRequiresVersion(capability.modelInput.ops)
+      : null;
+  if (
+    capability.toolName === "apply_ai_tree_plan" &&
+    treePlanVersionRequirement === null
+  ) {
+    return false;
+  }
+  const requiresVersion =
+    capability.toolName !== "apply_ai_tree_plan" ||
+    treePlanVersionRequirement === true;
+  if (
+    AGENT_APPROVAL_VERSIONED_TOOLS.has(capability.toolName) &&
+    requiresVersion &&
+    (!versions || versions.length === 0)
+  ) {
+    return false;
+  }
+  if (versions === null) return true;
+  let requiresTargetVersion = true;
+  let targetId: unknown;
+  switch (capability.toolName) {
+    case "update_codex_entry":
+      targetId = bound.entryId ?? bound.id;
+      break;
+    case "update_foreshadow":
+      targetId = bound.foreshadowId ?? bound.id;
+      break;
+    case "update_event":
+    case "delete_event":
+    case "set_event_participants":
+      targetId = bound.eventId;
+      break;
+    default:
+      requiresTargetVersion = false;
+  }
+  if (requiresTargetVersion) {
+    const version = approvedVersionForAgentTarget(targetId, versions);
+    if (version === null) return false;
+    bound.baseVersion = version;
+  }
+  if (capability.toolName === "apply_ai_tree_plan") {
+    if (!Array.isArray(bound.updates)) return false;
+    const updates: CommandArgs[] = [];
+    for (const update of bound.updates) {
+      if (!isRecord(update)) return false;
+      const version = approvedVersionForAgentTarget(update.id, versions);
+      if (version === null) return false;
+      updates.push({ ...update, baseVersion: version });
+    }
+    bound.updates = updates;
+  }
+  return true;
+}
+
 function bindMainOwnedAgentMutation(
   payload: CommandArgs,
   capability: AgentAuthorityCapabilityRecord,
@@ -1448,6 +1190,13 @@ function bindMainOwnedAgentMutation(
     traceId: capability.mainOwnedProvenanceId,
     model: capability.model,
   };
+  if (!bindApprovedAgentTarget(bound, capability)) return null;
+  if (
+    capability.toolName === "create_event" ||
+    capability.toolName === "update_event"
+  ) {
+    delete bound.secret;
+  }
   if (
     capability.toolName === "create_codex_entry" ||
     capability.toolName === "update_codex_entry" ||
@@ -1531,12 +1280,85 @@ function bindMainOwnedAgentMutation(
   return bound;
 }
 
-async function issueAgentAuthorityCapabilitiesForSender(
+type LegacyReplyRecorder = Pick<
+  ReturnType<typeof import("./agentRunRecorder.js").createAgentRunRecorder>,
+  "recordResponse" | "recordSubagentExecution"
+>;
+
+export type LegacyRunRecording =
+  | { readonly enabled: false }
+  | { readonly enabled: true; readonly recorder: LegacyReplyRecorder };
+
+/** DR-A3-23: only the legacy provider loop passes through this hook. */
+export async function recordLegacyAgentResponse(
+  recorder: LegacyReplyRecorder,
+  senderId: number,
+  args: CommandArgs,
+  response: unknown,
+  model: unknown,
+): Promise<boolean> {
+  const audit = args.auditContext;
+  if (!isRecord(audit)) return false;
+  if (
+    audit.pathId !== "chat_agent_main" &&
+    audit.pathId !== "agent_research_subagent"
+  )
+    return true;
+  const { operationId, projectId, executionId } = audit;
+  if (
+    !isNonEmptyTrimmedString(operationId) ||
+    !isNonEmptyTrimmedString(projectId) ||
+    !isNonEmptyTrimmedString(executionId)
+  )
+    return false;
+  const execution = { senderId, operationId, projectId, executionId };
+  try {
+    if (audit.pathId === "agent_research_subagent") {
+      await recorder.recordSubagentExecution(execution);
+      return true;
+    }
+    const { chatMessageId } = args;
+    if (!isNonEmptyTrimmedString(chatMessageId)) return false;
+    if (
+      typeof model !== "string" ||
+      !isRecord(response) ||
+      !Array.isArray(response.blocks)
+    )
+      return false;
+    const toolUses = [];
+    for (const block of response.blocks) {
+      if (!isRecord(block)) return false;
+      if (block.type !== "tool_use") continue;
+      if (
+        typeof block.id !== "string" ||
+        !isNonEmptyTrimmedString(block.name) ||
+        !Object.hasOwn(block, "input")
+      )
+        return false;
+      toolUses.push({ id: block.id, name: block.name, input: block.input });
+    }
+    return (
+      (await recorder.recordResponse({
+        ...execution,
+        chatMessageId,
+        model,
+        toolUses,
+      })) === "recorded"
+    );
+  } catch {
+    // Keep the provider reply available for normal display/save after a recording failure.
+    return false;
+  }
+}
+
+/** Main-only authority issuer shared by the legacy invoke and Mastra turn loop. */
+export async function issueAgentAuthorityCapabilitiesForSender(
   senderId: number,
   args: CommandArgs,
   response: unknown,
   backend: NapiBackendLike | null,
   callerIdentity?: MainIssuedCallerIdentity,
+  deferActivation?: (activate: () => void) => void,
 ): Promise<unknown> {
   if (!backend || !isRecord(args.auditContext)) return response;
   if (args.auditContext.pathId !== "chat_agent_main") return response;
@@ -1576,49 +1398,32 @@ async function issueAgentAuthorityCapabilitiesForSender(
     ) {
       continue;
     }
-    const canonicalInputDigest = canonicalAgentToolInputDigest(
-      toolName,
-      block.input,
-      true,
-    );
-    if (!canonicalInputDigest) continue;
     if (!isRecord(block.input)) continue;
-    const now = Date.now();
-    const token = randomUUID();
-    const mainOwnedProvenanceId = randomUUID();
-    const requestId = agentToolRequestId(toolName, projectId, toolCallId);
-    const expectedEntityId = mainOwnedEntityId(toolName, requestId);
-    agentAuthorityCapabilities.set(token, {
+    const canonicalInputDigest = agentToolInputDigest(toolName, block.input);
+    if (!canonicalInputDigest) continue;
+    const prepared = prepareAgentAuthorityCapability({
       senderId,
       projectId,
       toolName,
-      command: definition.command,
-      requestId,
       toolCallId,
-      policy: definition.policy,
       executionId,
       chatMessageId,
       model: typeof args.model === "string" ? args.model : null,
       modelInput: cloneJsonRecord(block.input),
-      expectedEntityId,
       canonicalInputDigest,
-      mainOwnedProvenanceId,
-      issuedAt: now,
-      expiresAt: now + AGENT_AUTHORITY_CAPABILITY_TTL_MS,
+      ttlMs: AGENT_AUTHORITY_CAPABILITY_TTL_MS,
     });
-    issued[toolCallId] = {
-      capability: token,
-      executionId,
-      chatMessageId,
-      mainOwnedProvenanceId,
-      ...(expectedEntityId ? { expectedEntityId } : {}),
-    };
+    if (!prepared) continue;
+    if (deferActivation) deferActivation(prepared.activate);
+    else prepared.activate();
+    issued[toolCallId] = prepared.grant;
   }
   if (Object.keys(issued).length === 0 || !isRecord(response)) return response;
   return { ...response, agentAuthorityCapabilities: issued };
 }
 
-function consumeAgentAuthorityCapability(
+/** Main-only one-shot capability consumer shared by renderer and Main writers. */
+export function consumeAgentAuthorityCapability(
   cmd: string,
   payload: CommandArgs,
   senderId: number,
@@ -1667,6 +1472,30 @@ function consumeAgentAuthorityCapability(
   return bindMainOwnedAgentMutation(payload, record) ? record : null;
 }
 
+/** Consumes one grant and returns its main-bound Native payload. */
+export async function consumeAndBindAgentAuthorityCapability(
+  cmd: string,
+  payload: CommandArgs,
+  senderId: number,
+  backend?: Pick<NapiBackendLike, "dbExecute"> | null,
+  callerIdentity?: MainIssuedCallerIdentity,
+): Promise<CommandArgs | null> {
+  if (!Number.isInteger(senderId)) return null;
+  const policy = recheckApprovedAgentPolicy(
+    cmd,
+    payload,
+    senderId,
+    backend,
+    callerIdentity,
+  );
+  if (policy && !(await policy)) return null;
+  const args = bindRendererAuthorityForIpc(cmd, { payload }, senderId);
+  return isRecord(args.payload) &&
+    args.payload.authorityRoute === "interactive-agent-command"
+    ? args.payload
+    : null;
+}
+
 function authorityRouteForUnambiguousOrigin(
   origin: unknown,
   allowedRoutes?: readonly CanonicalAuthorityRoute[],
@@ -1691,6 +1520,9 @@ function authorityRouteForUnambiguousOrigin(
     ? route
     : undefined;
 }
+
+/** index.ts は ./ の import だけを使う（rendererContainment.startupOrder の試験の前提）ので、ここから型を再 export する。 */
+export type { CommandArgs };
 
 export type ExtraShellHandlers =
   | ShellCommandHandlers
@@ -1717,10 +1549,6 @@ function logWorkspaceOpenMainTrace(
   } catch {
     // Development diagnostics must never replace the existing IPC outcome.
   }
-}
-
-function isRecord(value: unknown): value is CommandArgs {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 const NATIVE_DB_RESULT_KIND_KEY = "__grimodexDbResultKind";
@@ -1862,6 +1690,20 @@ function authorityRouteForRendererCommand(
     return authorityRouteForUnambiguousOrigin(payload.origin, ["import-apply"]);
   }
 
+  // The Codex import sets an imported entry's tags in the same import session
+  // as the entry itself (importApi.ts), so the tag writer takes import-apply
+  // as well as human-direct, like the other typed writers the import uses.
+  if (cmd === "entity_tags_set") {
+    return authorityRouteForUnambiguousOrigin(payload.origin, [
+      "human-direct",
+      "import-apply",
+    ]);
+  }
+
+  if (IDENTITY_CORRECTION_RULE_WRITER_COMMANDS.has(cmd)) {
+    return payload.origin === "human" ? "human-direct" : undefined;
+  }
+
   if (HUMAN_ONLY_CANONICAL_WRITER_COMMANDS.has(cmd)) {
     return payload.origin === "human" ? "human-direct" : undefined;
   }
@@ -1892,6 +1734,27 @@ function authorityRouteForRendererCommand(
   }
 }
 
+function commandRequiresRendererAuthority(cmd: string): boolean {
+  return (
+    GENERIC_CANONICAL_WRITER_COMMANDS.has(cmd) ||
+    IMPORT_ONLY_CANONICAL_WRITER_COMMANDS.has(cmd) ||
+    CODEX_RENDERER_COMMANDS.has(cmd) ||
+    RENDERER_CHRONICLE_COMMANDS.has(cmd) ||
+    HUMAN_ONLY_CANONICAL_WRITER_COMMANDS.has(cmd) ||
+    IDENTITY_CORRECTION_RULE_WRITER_COMMANDS.has(cmd) ||
+    AGENT_AUTHORITY_COMMANDS.has(cmd) ||
+    HISTORY_REPLAY_COMMANDS.has(cmd) ||
+    cmd === "foreshadow_create" ||
+    cmd === "foreshadow_update" ||
+    cmd === "foreshadow_delete" ||
+    cmd === "tree_node_create" ||
+    cmd === "tree_node_patch" ||
+    cmd === "tree_node_delete" ||
+    cmd === "ai_tree_plan_apply" ||
+    cmd === "ai_tree_plan_undo"
+  );
+}
+
 /**
  * Main-process trust boundary for canonical renderer writers. The preload
  * bridge intentionally remains a generic transport; this function is the
@@ -1909,24 +1772,20 @@ export function bindRendererAuthorityForIpc(
       ? "patch"
       : "payload";
   const payload = directPayloadCommand ? args : args[payloadKey];
-  if (!isRecord(payload)) return args;
+  if (!isRecord(payload)) {
+    if (
+      !commandRequiresRendererAuthority(cmd) &&
+      cmd !== "foreshadow_update_setup"
+    ) {
+      return args;
+    }
+    const { [payloadKey]: _discardedPayload, ...remainingArgs } = args;
+    return remainingArgs;
+  }
   const route = authorityRouteForRendererCommand(cmd, payload);
   if (!route) {
     const requiresAuthority =
-      GENERIC_CANONICAL_WRITER_COMMANDS.has(cmd) ||
-      IMPORT_ONLY_CANONICAL_WRITER_COMMANDS.has(cmd) ||
-      CODEX_RENDERER_COMMANDS.has(cmd) ||
-      RENDERER_CHRONICLE_COMMANDS.has(cmd) ||
-      HUMAN_ONLY_CANONICAL_WRITER_COMMANDS.has(cmd) ||
-      AGENT_AUTHORITY_COMMANDS.has(cmd) ||
-      cmd === "foreshadow_create" ||
-      cmd === "foreshadow_update" ||
-      cmd === "foreshadow_delete" ||
-      cmd === "tree_node_create" ||
-      cmd === "tree_node_patch" ||
-      cmd === "tree_node_delete" ||
-      cmd === "ai_tree_plan_apply" ||
-      cmd === "ai_tree_plan_undo" ||
+      commandRequiresRendererAuthority(cmd) ||
       isHistoryReplayCommand(cmd, payload);
     if (!requiresAuthority) return args;
     const invalidPayload = { ...payload, authorityRoute: "" };
@@ -1983,6 +1842,8 @@ export function bindRendererAuthorityForIpc(
     rendererAuthoritySessions.set(senderId, authoritySession);
   }
   const boundPayload = bindCanonicalAuthorityContext(payloadForBinding, route);
+  // The approval exchange owns Native's optional expected snapshot.
+  if (RENDERER_CHRONICLE_COMMANDS.has(cmd)) delete boundPayload.expected;
   if (HISTORY_REPLAY_COMMANDS.has(cmd)) {
     // The replay direction is part of the typed request, but the route,
     // caller, and controls are Main-owned. This prevents a renderer from
@@ -2041,6 +1902,55 @@ export function bindRendererAuthorityForIpc(
 }
 
 /**
+ * Release the pending Related Scenes operation of a `related_scenes_begin`
+ * result the D2a completion check refused to publish (K3/2 `nir1-publication`).
+ * Best effort: a failure leaves the lease to its fixed TTL and the owner
+ * cleanup on sender destruction, and never reaches the renderer.
+ */
+function releaseUnpublishedRelatedScenesOperation(
+  backend: NapiBackendLike | null | undefined,
+  ownerKey: string,
+  value: unknown,
+): void {
+  if (!isRecord(value) || !isRecord(value.ir)) return;
+  const ticket = value.ir.operationTicket;
+  if (typeof ticket !== "string" || !backend?.relatedScenesRelease) return;
+  try {
+    Promise.resolve(backend.relatedScenesRelease(ownerKey, ticket)).catch(() =>
+      console.warn("[related-scenes] unpublished operation release failed"),
+    );
+  } catch {
+    console.warn("[related-scenes] unpublished operation release failed");
+  }
+}
+
+/**
+ * The launch facts of the NIR-1 local generation journey seam (DR-DD1B-1),
+ * read once from Electron's `app` and `process.env` when the router is
+ * registered. Anything unreadable is a packaged (closed) launch; a packaged
+ * launch reads no environment value (K5/3 必須防御 17).
+ */
+export function nir1LocalGenerationLaunchFromApp(): Nir1LocalGenerationLaunch {
+  const closed: Nir1LocalGenerationLaunch = {
+    isPackaged: true,
+    env: {},
+    userDataDir: "",
+    defaultUserDataDirs: () => [],
+  };
+  try {
+    if (app.isPackaged !== false) return closed;
+    return {
+      isPackaged: false,
+      env: mastraOriginalEnv(),
+      userDataDir: app.getPath("userData"),
+      defaultUserDataDirs: () => defaultUserDataDirectoriesForApp(app),
+    };
+  } catch {
+    return closed;
+  }
+}
+
+/**
  * app ready 後に 1 回だけ呼ぶ。`backend` は .node ロード失敗時 null
  * （napi コマンドは IPC_BACKEND_UNAVAILABLE の明示エラーで落ちる）。
  * `extraShellHandlers` は per-invoke に再生成できないステートフルな main-TS
@@ -2056,10 +1966,7 @@ export function registerIpcRouter(
   broadcast?: (channel: string, payload: unknown) => void,
   narrativeMaintenanceCiSeam: NarrativeMaintenanceCiSeam = { active: false },
   profileEgress?: ProfileEgressGate,
-  licenseValidation?: Pick<
-    LicenseValidationScheduler,
-    "runManualOperation"
-  >,
+  licenseValidation?: Pick<LicenseValidationScheduler, "runManualOperation">,
   narrativeMaintenance?: Pick<
     NarrativeMaintenanceScheduler,
     | "quiesceForWorkspaceSwitch"
@@ -2071,18 +1978,68 @@ export function registerIpcRouter(
     NarrativeFreshnessScheduler,
     "quiesceForWorkspaceSwitch"
   >,
+  mainGrant?: MainGrantController,
+  profileActivation?: ProfileActivationController,
+  aiStreamTerminals?: AiStreamTerminalTracker,
+  /**
+   * The local generation journey seam's launch facts (DR-DD1B-1). The product
+   * omits it, and the router reads Electron's `app` once; tests pass it.
+   */
+  nir1LocalGenerationLaunch: Nir1LocalGenerationLaunch = nir1LocalGenerationLaunchFromApp(),
+  /**
+   * The Mastra agent turn owner (MP-3c). Optional so that the route alone can be
+   * registered (tests, and 3b's shape): without it an admitted start is
+   * `unsupported`. The owner holds the turns; this router holds the gate and
+   * the workspace switch's lease.
+   */
+  mastraTurnOwner?: MastraTurnOwner,
+  legacyRunRecording: LegacyRunRecording = { enabled: false },
 ): void {
+  // NIR-1 local generation (DD-1b): Main's gate is open only when the journey
+  // seam opened Native's gate at this registration (DR-DD1B-3, DR-DD1B-4).
+  const nir1LocalGeneration = createNir1LocalGenerationRoute({
+    open: startNir1LocalGenerationCiSeam({
+      seam: parseNir1LocalGenerationCiSeam(nir1LocalGenerationLaunch),
+      backend,
+      isPackaged: nir1LocalGenerationLaunch.isPackaged,
+    }),
+    backend,
+    secrets,
+    profileEgress,
+  });
+  // Mastra agent turn (MP-3b, gate L, DR-MP3-17): Main's gate is open only for
+  // the journey seam; it reads the same launch facts, once, as the seam above
+  // and has no Native entry to open.
+  const mastraAgentTurn = createMastraAgentTurnRoute({
+    // The owner's own flag when there is one (index.ts reads the seam once and
+    // the owner, the loader and this route share that answer).
+    open:
+      mastraTurnOwner?.open ??
+      openMastraAgentTurnGate({
+        seam: parseMastraAgentTurnCiSeam(nir1LocalGenerationLaunch),
+        isPackaged: nir1LocalGenerationLaunch.isPackaged,
+      }),
+    profileEgress,
+    owner: mastraTurnOwner,
+  });
   const relatedScenesReconciler = createRelatedScenesReconciler({
-    reconcile: async () => {
+    reconcile: async (periodic) => {
       if (!backend?.relatedScenesReconcile)
         throw new Error("RELATED_SCENES_RECONCILIATION_UNAVAILABLE");
-      return JSON.parse(await backend.relatedScenesReconcile()) as {
+      return JSON.parse(await backend.relatedScenesReconcile(periodic)) as {
         activeOperations: number;
       };
     },
     reportFailure: () =>
       console.warn("[related-scenes] Native generation reconciliation failed"),
   });
+  if (typeof mastraTurnOwner?.setSuccessfulWriteProcessor === "function") {
+    mastraTurnOwner.setSuccessfulWriteProcessor((cmd, args, value, senderId) =>
+      postprocessSuccessfulWriter(cmd, args, value, senderId, () =>
+        relatedScenesReconciler.wake(),
+      ),
+    );
+  }
   const relatedScenesAuthority = createRelatedScenesSearchAuthority({
     releaseOwner: (ownerKey) => {
       relatedScenesReconciler.releaseOwner(ownerKey);
@@ -2099,7 +2056,9 @@ export function registerIpcRouter(
         : null;
       let workspaceOpenResult: "success" | "failure" = "failure";
       let workspaceSwitchLeases: Array<
-        NarrativeMaintenanceQuiesceLease | NarrativeFreshnessQuiesceLease
+        | NarrativeMaintenanceQuiesceLease
+        | NarrativeFreshnessQuiesceLease
+        | MastraTurnSwitchLease
       > = [];
       try {
         if (typeof cmd !== "string") {
@@ -2108,6 +2067,18 @@ export function registerIpcRouter(
             error: "IPC_INVALID_REQUEST: command name must be a string",
           };
         }
+        // Main's gate of the local generation route comes first: while it is
+        // closed nothing of the invoke (identity, D2a, key store, Native) is
+        // reached (K5/3 必須防御 16).
+        const nir1LocalGateRefusal = nir1LocalGeneration.gateRefusal(cmd);
+        if (nir1LocalGateRefusal) return nir1LocalGateRefusal;
+        // chat IR (DR-CHATIR-S1-27): closed in every launch, with no seam.
+        const chatAgentIrRefusal = chatAgentIrGateRefusal(cmd);
+        if (chatAgentIrRefusal) return chatAgentIrRefusal;
+        // Mastra agent turn (gate L): closed in every product launch; first for
+        // the same reason, nothing of the invoke is reached while it is closed.
+        const mastraAgentTurnRefusal = mastraAgentTurn.gateRefusal(cmd);
+        if (mastraAgentTurnRefusal) return mastraAgentTurnRefusal;
         if (
           cmd === "capture_current_chat_input" &&
           event.sender.isDestroyed()
@@ -2123,6 +2094,39 @@ export function registerIpcRouter(
             ? extraShellHandlers(win)
             : extraShellHandlers;
         const rawArgs = isRecord(args) ? args : {};
+        const callerIdentity = profileEgress?.issueCallerIdentity(
+          event.sender.id,
+        );
+        const approvalOwnerIsCurrent = () =>
+          !event.sender.isDestroyed?.() &&
+          !win?.isDestroyed?.() &&
+          (!profileEgress ||
+            (!profileEgress.activating &&
+              !profileEgress.unavailable &&
+              profileEgress.isIssuedCallerIdentity?.(callerIdentity) === true));
+        const policy = recheckApprovedAgentPolicy(
+          cmd,
+          rawArgs.payload,
+          event.sender.id,
+          backend,
+          callerIdentity,
+          () => {
+            if (!approvalOwnerIsCurrent())
+              throw new Error("approval owner changed");
+            profileEgress?.assertInvoke(cmd, { callerIdentity });
+          },
+        );
+        if (policy && (!(await policy) || !approvalOwnerIsCurrent())) {
+          // Revoke even if the policy read succeeded after its window or workspace ended.
+          if (
+            isRecord(rawArgs.payload) &&
+            typeof rawArgs.payload.agentAuthorityCapability === "string"
+          )
+            agentAuthorityCapabilities.delete(
+              rawArgs.payload.agentAuthorityCapability,
+            );
+          return { ok: false, error: "AGENT_TOOL_POLICY_DENIED" };
+        }
         const canonicalArgs = bindRendererAuthorityForIpc(
           cmd,
           rawArgs,
@@ -2136,19 +2140,27 @@ export function registerIpcRouter(
         // `attemptId` is a main-issued lifecycle identity. Strip any value
         // supplied by a renderer before the profile gate and only add the
         // exact scheduler-owned id below after admission succeeds.
-        const rendererSafeArgs =
-          MANUAL_NARRATIVE_MAINTENANCE_COMMANDS.has(cmd) &&
-          isRecord(boundArgs) &&
-          isRecord(boundArgs.payload)
+        // Grant-shaped fields a renderer put next to a request that needs
+        // Main's one-time grant are dropped; the grant is attached only by
+        // `mainGrant`, as a non-enumerable sidecar after the dialog.
+        const rendererSafeArgs = isGrantRequiredCommand(cmd)
+          ? stripRendererGrantFields(boundArgs)
+          : MANUAL_NARRATIVE_MAINTENANCE_COMMANDS.has(cmd) &&
+              isRecord(boundArgs) &&
+              isRecord(boundArgs.payload)
             ? (() => {
                 const { attemptId: _rendererAttemptId, ...payload } =
                   boundArgs.payload;
                 return { ...boundArgs, payload };
               })()
             : boundArgs;
-        const callerIdentity = profileEgress?.issueCallerIdentity(
-          event.sender.id,
-        );
+        // The Mastra turn route refuses a renderer that sends a key that is
+        // Main's (the identity below replaces `callerIdentity`, so it is read
+        // here, before that).
+        const mastraForgedKey =
+          (isMastraAgentTurnCommand(cmd) ||
+            cmd === MASTRA_AGENT_TURN_ANSWER_COMMAND) &&
+          hasMastraAgentTurnForbiddenKey(rendererSafeArgs);
         // Keep the main-issued identity available to the profile gate and the
         // generic DB adapter without changing the enumerable wire shape of
         // typed commands. A number of existing Native requests deliberately
@@ -2161,26 +2173,127 @@ export function registerIpcRouter(
               configurable: true,
             })
           : rendererSafeArgs;
+        // DA-2 (DR-DA2-9, DR-DA2-16): Main answers these two itself, before
+        // the invoke check, with closed codes only; they never reach Native.
+        // The state also answers while unavailable or after a failed caller
+        // registration.
+        if (cmd === PROFILE_EGRESS_STATUS_COMMAND) {
+          return {
+            ok: true,
+            value: profileEgress?.statusView?.() ?? {
+              state: "unavailable",
+              reason: "backend-unavailable",
+            },
+          };
+        }
+        if (cmd === PROFILE_ACTIVATION_REQUEST_COMMAND) {
+          return {
+            ok: true,
+            value: profileActivation
+              ? await profileActivation.request({
+                  sender: event.sender,
+                  win,
+                  callerIdentity,
+                })
+              : { status: "unavailable" },
+          };
+        }
         try {
           profileEgress?.assertInvoke(cmd, dispatchArgs);
         } catch (error) {
           return { ok: false, error: toErrorString(error) };
         }
-        const dispatch = (): Promise<Envelope> =>
-          dispatchInvoke(cmd, dispatchArgs, {
-            backend,
-            shell: { ...buildShellCommandHandlers(win), ...injectedHandlers },
-            secrets,
-            broadcast,
-            issueAgentAuthorityCapabilities: (agentArgs, response) =>
-              issueAgentAuthorityCapabilitiesForSender(
-                event.sender.id,
-                agentArgs,
-                response,
-                backend,
-                callerIdentity,
-              ),
+        // `own-data-read` (K3/2): Main's own classification of a generic DB
+        // statement travels to Native as a non-enumerable, symbol-keyed
+        // sidecar so Native can require a read-only statement. Any value of
+        // that key a caller supplied is discarded first; it is never used.
+        if (cmd === "db_execute" || cmd === "db_execute_batch") {
+          Reflect.deleteProperty(dispatchArgs, D2A_DB_OWN_DATA_READ);
+          const ownDataRead = profileEgress?.classifyOwnDataRead?.(
+            cmd,
+            dispatchArgs,
+          );
+          if (ownDataRead !== undefined) {
+            Object.defineProperty(dispatchArgs, D2A_DB_OWN_DATA_READ, {
+              value: ownDataRead,
+              enumerable: false,
+              configurable: true,
+            });
+          }
+        }
+        const nir1LocalContext = isNir1LocalGenerationCommand(cmd)
+          ? { sender: event.sender, win, callerIdentity }
+          : null;
+        if (isNir1LocalGenerationCommand(cmd) && nir1LocalContext) {
+          const refusal = await nir1LocalGeneration.admit(
+            cmd,
+            nir1LocalContext,
+            dispatchArgs,
+          );
+          if (refusal) return refusal;
+        }
+        if (isMastraAgentTurnCommand(cmd)) {
+          const refusal = mastraAgentTurn.admit(cmd, {
+            sender: event.sender,
+            win,
+            callerIdentity,
           });
+          if (refusal) return refusal;
+          if (mastraForgedKey) {
+            return {
+              ok: true,
+              value: mastraAgentTurnRefusalValue(cmd, "invalid"),
+            };
+          }
+        }
+        if (cmd === MASTRA_AGENT_TURN_ANSWER_COMMAND && mastraForgedKey) {
+          return { ok: true, value: { status: "refused", reason: "invalid" } };
+        }
+        const dispatch = async (args = dispatchArgs): Promise<Envelope> => {
+          // D-10 (DR-DA2-18): an admitted stream is recorded until its invoke
+          // settles, so stage 2 can send it a typed terminal.
+          const releaseStream =
+            aiStreamTerminals?.track(event.sender.id, cmd, args) ?? null;
+          try {
+            return await dispatchInvoke(cmd, args, {
+              backend,
+              shell: {
+                ...buildShellCommandHandlers(win),
+                ...injectedHandlers,
+                ...(isMastraAgentTurnCommand(cmd) ||
+                cmd === MASTRA_AGENT_TURN_ANSWER_COMMAND
+                  ? mastraAgentTurn.handlersFor({
+                      sender: event.sender,
+                      win,
+                      callerIdentity,
+                    })
+                  : {}),
+              },
+              secrets,
+              broadcast,
+              recordLegacyAgentResponse: legacyRunRecording.enabled
+                ? (args, response, model) =>
+                    recordLegacyAgentResponse(
+                      legacyRunRecording.recorder,
+                      event.sender.id,
+                      args,
+                      response,
+                      model,
+                    )
+                : undefined,
+              issueAgentAuthorityCapabilities: (agentArgs, response) =>
+                issueAgentAuthorityCapabilitiesForSender(
+                  event.sender.id,
+                  agentArgs,
+                  response,
+                  backend,
+                  callerIdentity,
+                ),
+            });
+          } finally {
+            releaseStream?.();
+          }
+        };
         let envelope: Envelope;
         let manualMaintenanceAttemptId: string | null = null;
         try {
@@ -2200,9 +2313,19 @@ export function registerIpcRouter(
               );
             }
             const acquired: Array<
-              NarrativeMaintenanceQuiesceLease | NarrativeFreshnessQuiesceLease
+              | NarrativeMaintenanceQuiesceLease
+              | NarrativeFreshnessQuiesceLease
+              | MastraTurnSwitchLease
             > = [];
             try {
+              // Mastra agent turns first (DR-MP3-12): admission closes and every
+              // turn is aborted synchronously, and each one's ambiguous terminal
+              // is written to the OLD workspace (bounded) before Native's open,
+              // which could not write to it afterwards. Native's send is not
+              // stopped; the open still waits for it as it does today.
+              const mastraLease =
+                await mastraTurnOwner?.quiesceForWorkspaceSwitch?.();
+              if (mastraLease) acquired.push(mastraLease);
               const maintenanceLease =
                 await narrativeMaintenance?.quiesceForWorkspaceSwitch?.();
               if (
@@ -2274,10 +2397,24 @@ export function registerIpcRouter(
               }
             }
           }
-          envelope =
-            licenseValidation && MANUAL_LICENSE_COMMANDS.has(cmd)
-              ? await licenseValidation.runManualOperation(dispatch)
-              : await dispatch();
+          if (isGrantRequiredCommand(cmd)) {
+            // Never dispatched on the renderer's word: Main's confirmation
+            // (preview, dialog, issue) comes first, or the command is refused.
+            envelope = mainGrant
+              ? await mainGrant.run({
+                  command: cmd,
+                  sender: event.sender,
+                  win,
+                  args: dispatchArgs,
+                  dispatch,
+                })
+              : { ok: false, error: MAIN_GRANT_REQUIRED };
+          } else {
+            envelope =
+              licenseValidation && MANUAL_LICENSE_COMMANDS.has(cmd)
+                ? await licenseValidation.runManualOperation(dispatch)
+                : await dispatch();
+          }
         } catch (error) {
           envelope = { ok: false, error: toErrorString(error) };
         }
@@ -2434,6 +2571,7 @@ export function registerIpcRouter(
               error: "D2A_EGRESS_DENIED: invalid native database result kind",
             };
           } else if (!isOpaqueCommittedDbMutationReceipt(cmd, envelope.value)) {
+            const admittedValue = envelope.value;
             try {
               // A result admitted before activation may finish after the
               // profile gate closes. Re-check only plaintext publication
@@ -2454,10 +2592,37 @@ export function registerIpcRouter(
                 // protected RETURNING/plaintext data.
                 envelope = { ok: true, value: { rows: [], committed: true } };
               } else {
+                if (
+                  cmd === "related_scenes_begin" &&
+                  typeof boundArgs.ownerKey === "string"
+                ) {
+                  // Native created the pending operation before this check
+                  // refused its result. Nothing was tracked or returned, so
+                  // release it here instead of leaving an owner/ticket that
+                  // only the lease TTL would reclaim.
+                  releaseUnpublishedRelatedScenesOperation(
+                    backend,
+                    boundArgs.ownerKey,
+                    admittedValue,
+                  );
+                }
+                if (isNir1LocalGenerationCommand(cmd)) {
+                  // A start whose handle is not returned leaves no running
+                  // generation behind (DR-DD1B-7).
+                  nir1LocalGeneration.onUnpublished(cmd, event.sender.id);
+                }
                 envelope = { ok: false, error: toErrorString(error) };
               }
             }
           }
+        }
+        if (isNir1LocalGenerationCommand(cmd) && nir1LocalContext) {
+          envelope = nir1LocalGeneration.settle(
+            cmd,
+            nir1LocalContext,
+            dispatchArgs,
+            envelope,
+          );
         }
         if (envelope.ok && typeof boundArgs.ownerKey === "string") {
           if (cmd === "related_scenes_begin" && isRecord(envelope.value)) {
@@ -2482,8 +2647,14 @@ export function registerIpcRouter(
             );
           }
         }
-        if (envelope.ok && RELATED_SCENES_MUTATION_WAKE_COMMANDS.has(cmd)) {
-          relatedScenesReconciler.wake();
+        if (envelope.ok) {
+          postprocessSuccessfulWriter(
+            cmd,
+            boundArgs,
+            envelope.value,
+            event.sender.id,
+            () => relatedScenesReconciler.wake(),
+          );
         }
         if (
           narrativeMaintenanceCiSeam.active &&
@@ -2509,27 +2680,6 @@ export function registerIpcRouter(
                 claimedRunId,
               );
             }
-          }
-        }
-        if (
-          envelope.ok &&
-          HISTORY_JOURNAL_WRITER_COMMANDS.has(cmd) &&
-          isRecord(envelope.value)
-        ) {
-          const payload = isRecord(boundArgs.payload)
-            ? boundArgs.payload
-            : boundArgs;
-          const projectId = payload.projectId;
-          const journalId = envelope.value.undoJournalId;
-          if (
-            isNonEmptyTrimmedString(projectId) &&
-            isNonEmptyTrimmedString(journalId)
-          ) {
-            recordRendererHistoryJournalForIpc(
-              event.sender.id,
-              projectId,
-              journalId,
-            );
           }
         }
         if (workspaceSwitchLeases.length > 0) {

@@ -84,6 +84,8 @@ vi.mock("./editorStickyStore", () => {
   );
   return {
     loadEditorStickies: vi.fn().mockResolvedValue(undefined),
+    settleEditorStickyMutations: vi.fn().mockResolvedValue(undefined),
+    reloadLoadedEditorStickies: vi.fn().mockResolvedValue(undefined),
     useEditorStickyStore,
   };
 });

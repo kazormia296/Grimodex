@@ -29,16 +29,31 @@ import {
 } from "./chatTurnPayload";
 import { maybeRunSummarization } from "./chatSummarization";
 import {
+  createAskUserToolHandler,
+  createChatTurnToolContext,
+  createGuardedExecuteTool,
+  withUiOperationLimit,
+  createChatResearchSubagentHandler,
+} from "./chatAgentToolHandlers";
+import {
   isCapturedProjectCurrent,
   isCapturedWorkspaceCurrent,
 } from "./chatSessionAuthority";
 import {
   ChatTurnPersistenceError,
   MAX_RATE_LIMIT_RETRIES,
+  aiFailureToastText,
   classifyError,
+  createAssistantRowReservation,
   createRetryableCompletedTurnPersistence,
+  createTurnRecovery,
   createSessionForCurrentRuntime,
   fetchRequiredProjectContext,
+  isTruncatedStopReason,
+  agentContinuationReason,
+  streamAssistantMetadata,
+  sendableHistory,
+  turnErrorText,
 } from "./chatStoreSupport";
 import {
   countTokens,
@@ -52,14 +67,6 @@ import {
   executeTool,
   executeReadOnlyTool,
 } from "@/features/chat/agent/toolExecutors";
-import {
-  getResearchSubagentTools,
-  RESEARCH_SUBAGENT_TOOL,
-} from "@/features/chat/agent/toolDefinitions";
-import {
-  invalidAskUserResult,
-  normalizeAskUserSpec,
-} from "@/features/chat/agent/askUser";
 import {
   getToolTokenBudgetForContext,
   getAgentToolCallBudgetForContext,
@@ -111,7 +118,7 @@ import type {
 } from "@/features/chat/codexAppApi";
 import { resolveScopeSessionKey } from "@/features/chat/chatScope";
 import { getPromptCatalog } from "@/prompts/index";
-import type { ChatStoreActionPorts } from "./chatStoreActionPorts";
+import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
 import type { ChatState } from "./chatStoreTypes";
 import type {
   ChatTurnPreflightDecision,
@@ -119,9 +126,7 @@ import type {
 } from "./chatTurnPreflight";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
-import { advanceActiveLifecycleTransition } from "@/application/lifecycle/lifecycleTrace";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
-import { reserveChatMessageAdds } from "@/features/timelapse/captureChat";
 import { cliApi, codexAppApi } from "@/features/chat/lazyRuntimeApi";
 import {
   createChatTurnLifecycle,
@@ -129,7 +134,7 @@ import {
 } from "./chatTurnLifecycle";
 import type { CaptureCurrentChatInputSubmission } from "@/lib/tauri";
 
-interface ChatTurnStoreActionCompositionPorts extends ChatStoreActionPorts {
+interface ChatTurnStoreActionCompositionPorts extends ChatTurnStorePorts {
   prepareChatTurn: (input: ChatTurnPreflightInput) => ChatTurnPreflightDecision;
   turnRuntime: ChatTurnRuntime;
   userQuestionRuntime: ChatUserQuestionRuntime;
@@ -212,7 +217,6 @@ function createChatTurnStoreActions(
     debugLog,
     errorDetail,
   });
-
   return {
     sendMessage: async (
       content: string,
@@ -300,76 +304,6 @@ function createChatTurnStoreActions(
         routeAuthorityKey: turnRouteAuthorityKey,
       });
       const sendTurnId = turnRequest.requestId;
-      const persistCompletedTurn = async (input: {
-        retry: () => Promise<void>;
-        sessionId: string;
-        userMetadata?: string;
-        assistantMessage?: ChatMessage;
-      }): Promise<void> => {
-        await turnRuntime.persistCompletedTurn({
-          turnId: sendTurnId,
-          workspaceIdentity: turnWorkspaceIdentity,
-          projectId: turnProjectId,
-          sessionId: input.sessionId,
-          userMessage: {
-            ...userMsg,
-            sessionId: input.sessionId,
-            content,
-            ...(input.userMetadata ? { metadata: input.userMetadata } : {}),
-          },
-          ...(input.assistantMessage
-            ? {
-                assistantMessage: {
-                  ...input.assistantMessage,
-                  sessionId: input.sessionId,
-                },
-              }
-            : {}),
-          onRegister: () => {
-            const reservation = reserveChatMessageAdds([
-              {
-                projectId: turnProjectId,
-                sessionId: input.sessionId,
-                messageId: userMsg.id,
-                role: "user",
-                text: content,
-                createdAt: userMsg.createdAt,
-              },
-              ...(input.assistantMessage
-                ? [
-                    {
-                      projectId: turnProjectId,
-                      sessionId: input.sessionId,
-                      messageId: input.assistantMessage.id,
-                      role: input.assistantMessage.role,
-                      text: input.assistantMessage.content,
-                      model: input.assistantMessage.model,
-                      createdAt: input.assistantMessage.createdAt,
-                    },
-                  ]
-                : []),
-            ]);
-            return {
-              onPersisted: reservation.commit,
-              onDiscarded: reservation.discard,
-            };
-          },
-          retry: async () => {
-            // A completed turn can predate a later retrying lifecycle. Emit
-            // both durability boundaries in whichever transition drains the
-            // retained old-scope payload.
-            advanceActiveLifecycleTransition("old-stream-completed");
-            try {
-              await input.retry();
-            } catch (error) {
-              throw error instanceof ChatTurnPersistenceError
-                ? error
-                : new ChatTurnPersistenceError(error);
-            }
-            advanceActiveLifecycleTransition("old-scope-persisted");
-          },
-        });
-      };
       const sendControl = createTurnControl({
         request: turnRequest,
         surface: useAgentPath ? "agent" : "chat",
@@ -384,6 +318,7 @@ function createChatTurnStoreActions(
       // session it creates below. Any other session transition invalidates it.
       let turnSessionId = activeSessionId;
       let transportStarted = false;
+      let observedResponseText = "";
       const captureTurn = turnLifecycle.createTurn(sendControl, turnRoute);
       turnRuntime.setStoppedStreamFinalizer(null);
       const isCurrentTurn = (): boolean =>
@@ -394,6 +329,8 @@ function createChatTurnStoreActions(
         isCapturedProjectCurrent(turnProjectId, ports);
       const capturedWorkspaceIsCurrent = (): boolean =>
         isCapturedWorkspaceCurrent(turnWorkspaceIdentity);
+      const capturedBindingIsCurrent = (): boolean =>
+        capturedWorkspaceIsCurrent() && capturedProjectIsCurrent();
       const capturedChatAuthorityIsCurrent = (): boolean => {
         const current = get();
         const currentProjectId =
@@ -424,13 +361,11 @@ function createChatTurnStoreActions(
           ) === turnRouteAuthorityKey
         );
       };
-      const capturedTurnAuthorityIsCurrent = (): boolean => {
-        return (
-          capturedWorkspaceIsCurrent() &&
-          capturedProjectIsCurrent() &&
-          capturedChatAuthorityIsCurrent()
-        );
-      };
+      let mastraTurnAdmitted = false;
+      const capturedTurnAuthorityIsCurrent = (): boolean =>
+        mastraTurnAdmitted && transportStarted
+          ? !shouldAbortTurn()
+          : capturedBindingIsCurrent() && capturedChatAuthorityIsCurrent();
       let replacementCommitted = false;
       const commitAssistantReplacement = async (): Promise<void> => {
         if (
@@ -461,15 +396,26 @@ function createChatTurnStoreActions(
           }
         }
       };
+      const mastraAuthorityLost = (): boolean =>
+        turnRuntime.shouldAbortMastraTurn({
+          explicitlyAborted: sendControl.aborted,
+          isCurrentTurn: isCurrentTurn(),
+          workspaceIsCurrent: capturedWorkspaceIsCurrent(),
+          projectIsCurrent: capturedProjectIsCurrent(),
+          chatPolicyAllows: !isAiFeatureBlockedByPolicy("chat"),
+          licenseAllows: !isWriteRestrictedByLicense(),
+          quiescenceAllowsMutation: canScheduleQuiescenceMutation(),
+        });
       const shouldAbortTurn = (): boolean =>
-        sendControl.aborted ||
-        !isCurrentTurn() ||
-        (!transportStarted && !canScheduleQuiescenceMutation()) ||
-        !capturedWorkspaceIsCurrent() ||
-        !capturedProjectIsCurrent() ||
-        !capturedChatAuthorityIsCurrent() ||
-        isAiFeatureBlockedByPolicy("chat") ||
-        isWriteRestrictedByLicense();
+        mastraTurnAdmitted && transportStarted
+          ? mastraAuthorityLost()
+          : sendControl.aborted ||
+            !isCurrentTurn() ||
+            (!transportStarted && !canScheduleQuiescenceMutation()) ||
+            !capturedBindingIsCurrent() ||
+            !capturedChatAuthorityIsCurrent() ||
+            isAiFeatureBlockedByPolicy("chat") ||
+            isWriteRestrictedByLicense();
       const assertTurnAuthority = (): void => {
         if (shouldAbortTurn()) {
           // Emit the specific user-facing reason once at the transport boundary.
@@ -483,8 +429,7 @@ function createChatTurnStoreActions(
         const currentState = get();
         const keepCapturedHuman =
           captureTurn.committed &&
-          capturedWorkspaceIsCurrent() &&
-          capturedProjectIsCurrent() &&
+          capturedBindingIsCurrent() &&
           currentState.activeSessionId ===
             captureTurn.submission?.chatSessionId &&
           currentState.chatScope === chatScope &&
@@ -532,10 +477,7 @@ function createChatTurnStoreActions(
         }
         sendControl.aborted = true;
         removeOwnedTurnMessages();
-        set({
-          isStreaming: false,
-          error: error instanceof Error ? error.message : String(error),
-        });
+        set({ isStreaming: false, error: turnErrorText(error) });
         turnRuntime.clearActiveRouteIf(turnRoute);
         turnCoordinator.release(sendControl, "failed");
       };
@@ -561,7 +503,7 @@ function createChatTurnStoreActions(
             messages: visiblePrevMessages,
             streamingDraft: null,
             isStreaming: false,
-            error: error instanceof Error ? error.message : String(error),
+            error: turnErrorText(error),
           });
           turnCoordinator.release(sendControl, "failed");
         } else {
@@ -665,6 +607,65 @@ function createChatTurnStoreActions(
         }
       }
       if (cancelBeforeTransport()) return;
+      const mastraTurnAttempt = useAgentPath
+        ? await turnRuntime.tryMastraTurn({
+            turnId: sendTurnId,
+            provider: turnRoute?.provider,
+            chatSessionId: sessionIdForPersist,
+            projectId: turnProjectId,
+            activeSceneId,
+            tools: turnAgentToolsSnapshot,
+            userMessage: userMsg,
+            toolProtocol: turnRoute?.toolProtocol,
+            publicWebSearch: publicWebSearchPath,
+            cancelBeforeTransport,
+          })
+        : null;
+      mastraTurnAdmitted = Boolean(mastraTurnAttempt);
+      // Scope changes clear the live session list while the captured turn still
+      // owns its persisted session and may need to finish its first title.
+      const recovery = createTurnRecovery({
+        runtime: turnRuntime,
+        turnId: sendTurnId,
+        workspaceIdentity: turnWorkspaceIdentity,
+        projectId: turnProjectId,
+        userMessage: userMsg,
+        content,
+        chatApi,
+        get,
+        set,
+        getSessionId: () => sessionIdForPersist,
+        isCapturedWorkspaceCurrent: capturedWorkspaceIsCurrent,
+        isCapturedProjectCurrent: capturedProjectIsCurrent,
+        isCurrentTurn,
+        isAborted: () => sendControl.aborted,
+        transportStarted: () => transportStarted,
+        isAgentPath: useAgentPath,
+        transport: sendControl.transport,
+        chatScope,
+        scopeAnchorId,
+        options,
+        assistantMessage: assistantMsg,
+        getObservedResponseText: () => observedResponseText,
+        model: chatModelEarly,
+        routeModel: turnRoute?.model,
+        isAiFeatureBlockedByPolicy,
+        isWriteRestrictedByLicense,
+        classifyError,
+        aiFailureToastText,
+        toast,
+        i18next,
+        debugLog,
+        errorDetail,
+      });
+      const persistCompletedTurn = recovery.persistCompletedTurn;
+      const preserveFailedAnchoredTurn = recovery.preserveFailedAnchoredTurn;
+      const hasManualSessionTitleInStore =
+        recovery.hasManualSessionTitleInStore;
+      const hasManualSessionTitle = recovery.hasManualSessionTitle;
+      const titleEligibleAtTurnStart =
+        get().sessions.find((session) => session.id === sessionIdForPersist)
+          ?.titleManual === 0;
       // -----------------------------------------------------------------------
       // Agent mode path — tool-use loop
       //
@@ -679,141 +680,48 @@ function createChatTurnStoreActions(
         let sentAgentContextLayers: LayerBreakdown[] = [];
         let sentAgentContextTokenCount: number | null = null;
         let currentAgentModel = "";
+        const assistantRow = createAssistantRowReservation({
+          chatApi,
+          getSessionId: () => sessionIdForPersist,
+          message: assistantMsg,
+          getMessages: () => get().messages,
+          assertCurrent: assertTurnAuthority,
+          writeGuards: [capturedWorkspaceIsCurrent, capturedProjectIsCurrent],
+          debugLog,
+          errorDetail,
+        });
         const canFinalizeStoppedAgentTurn = (): boolean =>
-          sendControl.aborted && isCurrentTurn() && transportStarted;
-        const finalizeStoppedAgentTurnAfterTransport =
-          async (): Promise<boolean> => {
-            if (!canFinalizeStoppedAgentTurn()) return false;
-
-            const assistant = get().messages.find(
-              (message) => message.id === assistantMsg.id,
-            );
-            let metadata: Record<string, unknown> = {};
-            if (assistant?.metadata) {
-              try {
-                const parsed = JSON.parse(assistant.metadata);
-                if (
-                  parsed &&
-                  typeof parsed === "object" &&
-                  !Array.isArray(parsed)
-                ) {
-                  metadata = parsed as Record<string, unknown>;
-                }
-              } catch {
-                metadata = {};
-              }
-            }
-            const stoppedMetadata = JSON.stringify({
-              ...metadata,
-              stopped: true,
-            });
-            set((s) => ({
-              messages: s.messages.map((message) =>
-                message.id === assistantMsg.id
-                  ? { ...message, metadata: stoppedMetadata }
-                  : message,
-              ),
-            }));
-
-            const userMetadata =
-              options?.mentionedSceneIds && options.mentionedSceneIds.length > 0
-                ? JSON.stringify({
-                    mentioned_scene_ids: options.mentionedSceneIds,
-                  })
-                : undefined;
-            const promptSnapshot =
-              sentSystemPromptForAgent || systemPromptForAgent;
-            const latestAssistant = get().messages.find(
-              (message) => message.id === assistantMsg.id,
-            );
-            const recoverableStoppedAssistant =
-              latestAssistant?.role === "assistant" &&
-              latestAssistant.content &&
-              sessionIdForPersist
-                ? {
-                    ...latestAssistant,
-                    sessionId: sessionIdForPersist,
-                    model: currentAgentModel || null,
-                    metadata: stoppedMetadata,
-                  }
-                : undefined;
-            turnCoordinator.transition(sendControl, "persisting");
-            const persistStoppedAgentTurn =
-              createRetryableCompletedTurnPersistence({
-                persistUser: async () => {
-                  if (!sessionIdForPersist) return;
-                  await chatApi.addMessage(
-                    sessionIdForPersist,
-                    "user",
-                    content,
-                    {
-                      id: userMsg.id,
-                      createdAt: userMsg.createdAt,
-                      recordTimelapse: false,
-                      ...(userMetadata ? { metadata: userMetadata } : {}),
-                    },
-                  );
-                  if (promptSnapshot) {
-                    void chatApi
-                      .saveMessagePrompt(userMsg.id, {
-                        systemPrompt: promptSnapshot,
-                        layers: sentAgentContextLayers,
-                        totalTokens: sentAgentContextTokenCount,
-                        model: currentAgentModel || null,
-                        provider: turnRoute?.provider ?? null,
-                        contextWindow: turnRoute?.contextWindow ?? null,
-                      })
-                      .catch((error) =>
-                        debugLog.warn(
-                          "ChatStore",
-                          "saveMessagePrompt",
-                          errorDetail(error),
-                        ),
-                      );
-                  }
-                },
-                ...(sessionIdForPersist &&
-                latestAssistant?.role === "assistant" &&
-                latestAssistant.content
-                  ? {
-                      persistAssistant: async () => {
-                        await chatApi.addMessage(
-                          sessionIdForPersist,
-                          "assistant",
-                          latestAssistant.content,
-                          {
-                            id: assistantMsg.id,
-                            model: currentAgentModel || undefined,
-                            metadata: stoppedMetadata,
-                            createdAt: assistantMsg.createdAt,
-                            recordTimelapse: false,
-                          },
-                        );
-                        await commitAssistantReplacement();
-                      },
-                    }
-                  : {}),
-              });
-            try {
-              await persistCompletedTurn({
-                retry: persistStoppedAgentTurn,
-                sessionId: sessionIdForPersist,
-                ...(userMetadata ? { userMetadata } : {}),
-                ...(recoverableStoppedAssistant
-                  ? { assistantMessage: recoverableStoppedAssistant }
-                  : {}),
-              });
-            } catch (error) {
-              debugLog.warn(
-                "ChatStore",
-                "persist stopped agent turn",
-                errorDetail(error),
-              );
-              throw error;
-            }
-            return true;
-          };
+          sendControl.aborted &&
+          isCurrentTurn() &&
+          transportStarted &&
+          (!mastraTurnAdmitted || capturedBindingIsCurrent());
+        const finalizeStoppedAgentTurnAfterTransport = (): Promise<boolean> =>
+          recovery.finalizeStoppedAgentTurnAfterTransport({
+            canFinalize: canFinalizeStoppedAgentTurn,
+            get,
+            set,
+            assistantMessageId: assistantMsg.id,
+            getSessionId: () => sessionIdForPersist,
+            options,
+            userMessage: userMsg,
+            content,
+            getPromptSnapshot: () => sentSystemPromptForAgent,
+            getSystemPrompt: () => systemPromptForAgent,
+            getLayers: () => sentAgentContextLayers,
+            getTokenCount: () => sentAgentContextTokenCount,
+            getModel: () => currentAgentModel,
+            route: turnRoute,
+            chatApi,
+            assistantRow,
+            persistCompletedTurn,
+            commitAssistantReplacement,
+            turnCoordinator,
+            sendControl,
+            debugLog,
+            errorDetail,
+          });
         try {
+          if (await mastraTurnAttempt?.preflight) return;
           const projectCtx = await fetchRequiredProjectContext(turnProjectId);
           if (cancelBeforeTransport()) return;
 
@@ -852,7 +760,7 @@ function createChatTurnStoreActions(
             );
             if (cancelBeforeTransport()) return;
           }
-          const summarizedAgentHistory = agentMessages.filter(
+          const summarizedAgentHistory = sendableHistory(agentMessages).filter(
             (message) =>
               message.id !== userMsg.id &&
               message.id !== assistantMsg.id &&
@@ -971,8 +879,6 @@ function createChatTurnStoreActions(
           // run_research（サブエージェント）の 1 ターンあたり呼び出し上限。
           // 各サブエージェントは独立したループ（高コスト）なので、親予算とは別枠で
           // 厳しめに絞る。各呼び出しは parentMaxToolCalls も 1 消費する。
-          const MAX_SUBAGENT_CALLS = 4;
-          let subAgentCallCount = 0;
           let parentAuditExecutionId: string | null = null;
           const agentThinkingParams =
             turnRoute?.thinking ??
@@ -994,265 +900,80 @@ function createChatTurnStoreActions(
           const agentControl = getPromptCatalog(
             projectCtx?.language ?? "ja",
           ).agentControl;
-          const guardedExecuteTool: typeof executeTool = async (
-            name,
-            toolCallId,
-            params,
-            authorization,
-          ) => {
-            assertTurnAuthority();
-            // ask_user: 遅延 Promise を返し、UI の回答で resolve されるまでループを
-            // 待機させる。resolve クロージャは module-local に退避し、renderable な
-            // 仕様のみ state に置く。
-            if (name === "ask_user") {
-              const spec = normalizeAskUserSpec(params);
-              if (!spec) {
-                return invalidAskUserResult(
-                  toolCallId,
-                  "ask_user requires a non-empty questions[] array.",
-                );
-              }
-              const sessionId = sessionIdForPersist ?? activeSessionId;
-              const dismissNote = agentControl.userDismissMessage;
-              return await new Promise<Awaited<ReturnType<typeof executeTool>>>(
-                (resolve) => {
-                  userQuestionRuntime.register(resolve);
-                  set({
-                    pendingUserQuestion: {
-                      sessionId,
-                      toolCallId,
-                      spec,
-                      dismissNote,
-                    },
-                  });
-                },
-              );
-            }
-            // run_research: 読み取り専用のサブエージェントを別ループで起動し、
-            // 要約だけを tool_result として親に返す。親のツール予算を温存しつつ
-            // 大規模な調査を1呼び出しに圧縮する。子は read-only ツールのみ宣言され、
-            // executeReadOnlyTool で dispatch されるため、書き込み・質問・再帰
-            // （run_research 自身）は構造的に不可（depth=1）。
-            if (name === RESEARCH_SUBAGENT_TOOL) {
-              const task = String(params?.["task"] ?? "").trim();
-              if (!task) {
-                const msg = "run_research requires a non-empty 'task'.";
-                return {
-                  toolCallId,
-                  name,
-                  content: null,
-                  summary: msg,
-                  tokensUsed: 0,
-                  error: msg,
-                };
-              }
-              if (subAgentCallCount >= MAX_SUBAGENT_CALLS) {
-                const msg = `Research sub-agent limit reached (${MAX_SUBAGENT_CALLS} per turn). Summarize with the information you already have.`;
-                return {
-                  toolCallId,
-                  name,
-                  content: null,
-                  summary: msg,
-                  tokensUsed: 0,
-                  error: msg,
-                };
-              }
-              subAgentCallCount++;
-              // 予算分割: 子は親の半分（トークン / 呼び出し）。子の重い文脈は
-              // 親予算を消費せず、返す要約のみが親に積まれる。
-              const childTokenBudget = Math.max(
-                2_000,
-                Math.floor(tokenBudget * 0.5),
-              );
-              const childMaxCalls = Math.max(
-                3,
-                Math.floor(parentMaxToolCalls / 2),
-              );
-              const childMessages: AgentMessagePayload[] = [
-                {
-                  role: "system",
-                  content: agentControl.researchSubagentSystem,
-                },
-                { role: "user", content: task },
-              ];
-              let researchInputTokenDrift = createInputTokenDriftTotals();
-              let researchAuditExecutionId = parentAuditExecutionId;
-              let childResult;
-              try {
-                childResult = await runAgentLoop({
-                  messages: childMessages,
-                  tools: getResearchSubagentTools(),
-                  tokenBudget: childTokenBudget,
-                  maxToolCalls: childMaxCalls,
-                  // 親 Stop / セッション切替を子にも伝播させる。
-                  shouldAbort: shouldAbortTurn,
-                  // 子内部の上限メッセージは「続行」ボタン案内を含まない専用文言。
-                  // 子に Continue ボタンは無く、その案内を要約へ取り込んで親へ
-                  // 漏らさないようにする。
-                  callLimitMessage: agentControl.researchLimitMessage,
-                  tokenBudgetMessage: agentControl.researchLimitMessage,
-                  sendToLLM: async (msgs, tools) => {
-                    assertTurnAuthority();
-                    const finalized = turnRoute
-                      ? finalizeChatTurnPayload({
-                          route: turnRoute,
-                          fallbackSystemPrompt: msgs
-                            .filter((message) => message.role === "system")
-                            .map((message) => message.content)
-                            .join("\n"),
-                          messages: msgs,
-                          tools,
-                        })
-                      : null;
-                    const executionId = crypto.randomUUID();
-                    const response = await chatApi.sendAgentMessage(
-                      msgs,
-                      tools,
-                      {
-                        projectId: turnProjectId,
-                        pathId: "agent_research_subagent",
-                        operationId: sendTurnId,
-                        executionId,
-                        parentExecutionId: researchAuditExecutionId,
-                      },
-                      agentThinkingParams,
-                      // 子は親の cacheSegments / volatileTail を使わず、専用の
-                      // system prompt を持つ。Web 検索も無効（null）。
-                      finalized?.transport.systemCacheSegments,
-                      agentApiVariant,
-                      null,
-                      finalized?.transport.systemVolatileTail,
-                      turnRoute?.model ??
-                        (xprov
-                          ? xprov.model
-                          : (agentRole?.model ??
-                            resolveModelForPath(
-                              "agent_research_subagent",
-                              undefined,
-                              aiSettings?.provider,
-                            ))),
-                      turnRoute
-                        ? turnRoute.providerOverride
-                        : (xprov?.provider ?? agentRole?.provider ?? null),
-                      turnRoute
-                        ? turnRoute.endpointId
-                        : (xprov?.endpointId ?? agentRole?.endpointId ?? null),
-                      turnRoute?.outputBudget.requestMaxOutputTokens ?? null,
-                      turnRoute?.provider ?? null,
-                      turnRoute?.resolvedEndpointId ?? null,
-                      turnRoute?.toolProtocol ?? null,
-                      turnRoute?.resolvedOllamaEndpoint ?? null,
-                    );
-                    researchAuditExecutionId = executionId;
-                    researchInputTokenDrift = accumulateInputTokenDrift(
-                      researchInputTokenDrift,
-                      currentProvider,
-                      {
-                        estimatedInputTokens:
-                          finalized?.usage.inputTokens ?? null,
-                        safetyMarginTokens:
-                          finalized?.usage.safetyMarginTokens ?? null,
-                        inputTokens: response.inputTokens,
-                        cacheReadTokens: response.cacheReadTokens,
-                        cacheWriteTokens: response.cacheWriteTokens,
-                      },
-                    );
-                    return response;
-                  },
-                  executeTool: async (name, toolCallId, params) => {
-                    assertTurnAuthority();
-                    return executeReadOnlyTool(name, toolCallId, params);
-                  },
-                  onProgress: (p) => {
-                    if (isCurrentTurn()) set({ subAgentProgress: p });
-                  },
-                  onTextChunk: () => {},
-                });
-              } catch (e) {
-                // 子の LLM / ネットワーク失敗で親ターン全体を破棄しない。
-                // error ToolResult として返し、親 LLM が回復・継続できるようにする
-                // （他ツールと同じ「失敗は tool_result 化」契約に揃える）。
-                const msg = e instanceof Error ? e.message : String(e);
-                return {
-                  toolCallId,
-                  name,
-                  content: null,
-                  summary: `Research sub-agent failed: ${msg}`,
-                  tokensUsed: 0,
-                  error: msg,
-                };
-              } finally {
-                if (isCurrentTurn()) set({ subAgentProgress: null });
-              }
-              // 子の LLM usage（input/output/コスト）は親メッセージと同じ traceId で
-              // 台帳に記録する（同一論理ターンにロールアップ）。
-              void recordAiUsage({
-                surface: "agent",
-                model: currentModel,
-                provider: currentProvider,
-                projectId: turnProjectId,
-                tokensIn: childResult.tokensIn,
-                tokensOut: childResult.tokensOut,
-                cacheReadTokens: researchInputTokenDrift.cacheReadTokens,
-                cacheWriteTokens: researchInputTokenDrift.cacheWriteTokens,
-                costUsd: childResult.cost,
-                traceId: assistantMsg.id,
-                refId: assistantMsg.id,
-                metadata: agentUsageRoute
-                  ? buildInputTokenDriftMetadata({
-                      scope: "agent-research",
-                      projectId: turnProjectId,
-                      route: agentUsageRoute,
-                      estimatorFamily: tokenEstimatorFamily,
-                      language: projectCtxLang,
-                      contextPlanDigest: null,
-                      totals: researchInputTokenDrift,
-                    })
-                  : null,
-              });
-
-              const findings = childResult.finalText.trim() || "(no findings)";
-              const content = {
-                findings,
-                toolCalls: childResult.toolCallRecords.length,
-              };
-              return {
-                toolCallId,
-                name,
-                content,
-                summary: `Research sub-agent completed (${childResult.toolCallRecords.length} read calls)`,
-                tokensUsed: countTokens(JSON.stringify(content)),
-              };
-            }
-            if (name === "get_codex_entry") {
-              const id = String(params?.["id"] ?? "");
-              if (id && fullyInjectedIds.has(id)) {
-                const note =
-                  "This entry is already fully injected in the system prompt — refer to the 登場キャラクター・設定情報 section above (id, aliases, summary, custom details, full body are all there). Do not call get_codex_entry on this id again.";
-                const content = { id, note };
-                const json = JSON.stringify(content);
-                return {
-                  toolCallId,
-                  name,
-                  content,
-                  summary: "Already injected (short-circuited)",
-                  tokensUsed: countTokens(json),
-                };
-              }
-            }
-            return authorization
-              ? executeTool(name, toolCallId, params, {
-                  ...authorization,
-                  chatMessageId: assistantMsg.id,
-                })
-              : executeTool(name, toolCallId, params);
-          };
-          // クライアントツールは private Agent のときだけ渡す。Public RAG は
-          // tools=[] とし、Web検索だけを使う分離済み経路にする。
+          const toolContext = createChatTurnToolContext({
+            executeTool,
+            executeReadOnlyTool,
+            enabled: agentModeForThisSend,
+            projectId: turnProjectId,
+            workspacePath: turnWorkspaceIdentity?.path ?? null,
+            currentSceneId: activeSceneId,
+            tokenBudget,
+            assertTurnAuthority,
+          });
+          const runResearchSubagent = createChatResearchSubagentHandler({
+            set,
+            sendAgentMessage: chatApi.sendAgentMessage,
+            executeReadOnlyTool: toolContext.executeReadOnlyTool,
+            recordAiUsage,
+            assertTurnAuthority,
+            isCurrentTurn,
+            shouldAbortTurn,
+            signal: sendControl.abortController.signal,
+            getParentAuditExecutionId: () => parentAuditExecutionId,
+            resolveTransportOverride: () => ({
+              model:
+                turnRoute?.model ??
+                (xprov
+                  ? xprov.model
+                  : (agentRole?.model ??
+                    resolveModelForPath(
+                      "agent_research_subagent",
+                      undefined,
+                      aiSettings?.provider,
+                    ))),
+              provider: turnRoute
+                ? turnRoute.providerOverride
+                : (xprov?.provider ?? agentRole?.provider ?? null),
+              endpointId: turnRoute
+                ? turnRoute.endpointId
+                : (xprov?.endpointId ?? agentRole?.endpointId ?? null),
+            }),
+            turnRoute,
+            turnProjectId,
+            operationId: sendTurnId,
+            assistantMessageId: assistantMsg.id,
+            projectLanguage: projectCtxLang,
+            model: currentModel,
+            provider: currentProvider,
+            usageRoute: agentUsageRoute,
+            tokenEstimatorFamily,
+            apiVariant: agentApiVariant,
+            thinkingParams: agentThinkingParams,
+            tokenBudget,
+            parentMaxToolCalls,
+            systemPrompt: agentControl.researchSubagentSystem,
+            limitMessage: agentControl.researchLimitMessage,
+          });
+          const handleAskUserTool = createAskUserToolHandler({
+            set,
+            runtime: userQuestionRuntime,
+            getSessionId: () => sessionIdForPersist ?? activeSessionId,
+            dismissNote: agentControl.userDismissMessage,
+          });
+          const guardedExecuteTool = createGuardedExecuteTool({
+            executeTool: toolContext.executeTool,
+            assertTurnAuthority,
+            handleAskUserTool,
+            runResearchSubagent,
+            beforeExecute: (name, toolCallId, authorized) =>
+              assistantRow.before(name, toolCallId, authorized),
+            fullyInjectedIds,
+            chatMessageId: assistantMsg.id,
+          });
+          // client tool は private Agent だけ。Public RAG は tools=[] の Web 検索のみ。
           const agentTools = agentModeForThisSend ? turnAgentToolsSnapshot : [];
-          // Web検索設定はpublic RAGにだけ渡す。private Agentでは常にnull。
-          // Phase 2: 永続設定 (settingsStore の ai.webSearch.*) のドメイン制御 /
-          // content cap を載せる。
+          // Web検索設定（ai.webSearch.* のドメイン制御と content cap）は public RAG
+          // にだけ渡す。private Agent では常に null。
           const webSearchConfig = webSearchConfigAtTurnStart;
           let parentInputTokenDrift = createInputTokenDriftTotals();
           const agentTextBatcher = createAgentTextBatcher((text) => {
@@ -1273,138 +994,207 @@ function createChatTurnStoreActions(
             });
           });
           let agentLoopResult!: Awaited<ReturnType<typeof runAgentLoop>>;
+          let outputTruncatedForContinuation: boolean | undefined;
           try {
-            agentLoopResult = await runAgentLoop({
-              messages: agentMsgs,
-              tools: agentTools,
-              tokenBudget,
-              maxToolCalls: parentMaxToolCalls,
-              shouldAbort: shouldAbortTurn,
-              callLimitMessage: agentControl.callLimitMessage,
-              tokenBudgetMessage: agentControl.tokenBudgetMessage,
-              userQuestionLimitMessage: agentControl.userQuestionLimitMessage,
-              sendToLLM: async (msgs, tools) => {
-                assertTurnAuthority();
-                await captureTurn.retirePriorCapture(sessionIdForPersist);
-                if (cancelBeforeTransport()) {
-                  throw new Error("CHAT_TURN_CANCELLED_BEFORE_TRANSPORT");
-                }
-                const finalized = turnRoute
-                  ? finalizeChatTurnPayload({
-                      route: turnRoute,
-                      fallbackSystemPrompt: systemPromptForAgent,
-                      cacheSegments: systemCacheSegmentsForAgent,
-                      volatileTail: systemVolatileTailForAgent,
-                      messages: msgs,
-                      tools,
-                      webSearch: webSearchConfig,
-                    })
-                  : null;
-                if (finalized) {
-                  sentSystemPromptForAgent =
-                    materializeSystemDeliverySnapshot(finalized);
-                  sentAgentContextTokenCount = finalized.usage.inputTokens;
-                  set({
-                    contextTokenCount: finalized.usage.inputTokens,
-                    contextWindowUsage: contextWindowUsageFromTurnPayloadUsage(
-                      finalized.usage,
-                    ),
-                    contextWindowSize: finalized.route.contextWindow,
-                    contextModel: finalized.route.model,
-                    contextProvider: finalized.route.provider,
-                    contextRouteAuthorityKey:
-                      resolvedChatTurnRouteAuthorityKey(turnRoute),
-                    ...(finalized.cacheDowngradeReason === "budget"
-                      ? { cacheInvalidatedReason: "budget" as const }
-                      : {}),
-                  });
-                }
-                captureTurn.notifyAccepted(options?._onAccepted);
-                assertTurnAuthority();
-                turnCoordinator.transition(sendControl, "agent-running");
-                transportStarted = true;
-                sendControl.transportStarted = true;
-                const executionId = crypto.randomUUID();
-                const response = await chatApi.sendAgentMessage(
-                  msgs,
-                  tools,
-                  {
-                    projectId: turnProjectId,
-                    pathId: "chat_agent_main",
-                    operationId: sendTurnId,
-                    executionId,
-                    parentExecutionId: parentAuditExecutionId,
-                    chatMessageId: assistantMsg.id,
+            const mastraResult = mastraTurnAttempt
+              ? await mastraTurnAttempt.run({
+                  turnId: sendTurnId,
+                  chatSessionId: sessionIdForPersist,
+                  projectId: turnProjectId,
+                  currentSceneId: effectiveSceneId,
+                  chatMessageId: assistantMsg.id,
+                  assistantMessage: assistantMsg,
+                  messages: agentMsgs,
+                  route: turnRoute,
+                  systemCacheSegments: systemCacheSegmentsForAgent ?? null,
+                  systemVolatileTail: systemVolatileTailForAgent ?? null,
+                  fullyInjectedIds,
+                  tokenBudget,
+                  maxToolCalls: parentMaxToolCalls,
+                  contextWindow: effectiveContextWindow,
+                  language: projectCtxLang === "en" ? "en" : "ja",
+                  callLimitMessage: agentControl.callLimitMessage,
+                  tokenBudgetMessage: agentControl.tokenBudgetMessage,
+                  userQuestionLimitMessage:
+                    agentControl.userQuestionLimitMessage,
+                  fallbackSystem: systemPromptForAgent,
+                  tools: agentTools,
+                  set,
+                  userQuestionRuntime,
+                  dismissNote: agentControl.userDismissMessage,
+                  assertAuthority: assertTurnAuthority,
+                  signal: sendControl.abortController.signal,
+                  subscribeChat: ports.subscribe,
+                  bindingIsCurrent: capturedBindingIsCurrent,
+                  checkRunningAuthority: () => {
+                    if (mastraAuthorityLost())
+                      turnCoordinator.abort(sendControl);
                   },
-                  agentThinkingParams,
-                  finalized
-                    ? finalized.transport.systemCacheSegments
-                    : systemCacheSegmentsForAgent,
-                  agentApiVariant,
-                  webSearchConfig,
-                  finalized
-                    ? finalized.transport.systemVolatileTail
-                    : systemVolatileTailForAgent,
-                  turnRoute?.model ??
-                    (xprov
-                      ? xprov.model
-                      : (agentRole?.model ?? chatModelOverride ?? null)),
-                  turnRoute
-                    ? turnRoute.providerOverride
-                    : (xprov?.provider ?? agentRole?.provider ?? null),
-                  turnRoute
-                    ? turnRoute.endpointId
-                    : (xprov?.endpointId ?? agentRole?.endpointId ?? null),
-                  turnRoute?.outputBudget.requestMaxOutputTokens ?? null,
-                  turnRoute?.provider ?? null,
-                  turnRoute?.resolvedEndpointId ?? null,
-                  turnRoute?.toolProtocol ?? null,
-                  turnRoute?.resolvedOllamaEndpoint ?? null,
-                );
-                parentAuditExecutionId = executionId;
-                parentInputTokenDrift = accumulateInputTokenDrift(
-                  parentInputTokenDrift,
-                  currentProvider,
-                  {
-                    estimatedInputTokens: finalized?.usage.inputTokens ?? null,
-                    safetyMarginTokens:
-                      finalized?.usage.safetyMarginTokens ?? null,
-                    inputTokens: response.inputTokens,
-                    cacheReadTokens: response.cacheReadTokens,
-                    cacheWriteTokens: response.cacheWriteTokens,
+                  isCurrentTurn,
+                  isAborted: () => sendControl.aborted,
+                  onSendAccepted: () => {
+                    transportStarted = true;
+                    sendControl.transportStarted = true;
+                    sentSystemPromptForAgent = systemPromptForAgent;
+                    captureTurn.notifyAccepted(options?._onAccepted);
                   },
-                );
-                return response;
-              },
-              executeTool: guardedExecuteTool,
-              onProgress: (progress) => {
-                if (isCurrentTurn() && !sendControl.aborted) {
-                  set({ agentProgress: progress });
-                }
-              },
-              onToolComplete: (record) => {
-                if (!isCurrentTurn() || sendControl.aborted) return;
-                accToolCalls.push(record);
-                set((s) => {
-                  const msgs = [...s.messages];
-                  const index = msgs.findIndex(
-                    (message) => message.id === assistantMsg.id,
-                  );
-                  const assistant = index >= 0 ? msgs[index] : undefined;
-                  if (assistant?.role === "assistant") {
-                    msgs[index] = {
-                      ...assistant,
-                      metadata: JSON.stringify({ tool_calls: accToolCalls }),
-                    };
+                  onResponseText: (text) => {
+                    observedResponseText = text;
+                    assistantRow.observeText(text);
+                  },
+                  routeAuthorityKey: turnRouteAuthorityKey,
+                  updateContextUsage: (usage) => {
+                    sentAgentContextTokenCount = usage.inputTokens;
+                  },
+                  cancelBeforeTransport,
+                  onLegacyFallback: () => {
+                    mastraTurnAdmitted = false;
+                  },
+                  transitionAgentRunning: () =>
+                    turnCoordinator.transition(sendControl, "agent-running"),
+                })
+              : null;
+            if (mastraResult?.kind === "cancelled") return;
+            if (mastraResult?.kind === "completed") {
+              agentLoopResult = mastraResult.result;
+              outputTruncatedForContinuation =
+                mastraResult.outputTruncatedForContinuation;
+            } else {
+              agentLoopResult = await runAgentLoop({
+                messages: agentMsgs,
+                tools: agentTools,
+                tokenBudget,
+                maxToolCalls: parentMaxToolCalls,
+                shouldAbort: shouldAbortTurn,
+                callLimitMessage: agentControl.callLimitMessage,
+                tokenBudgetMessage: agentControl.tokenBudgetMessage,
+                userQuestionLimitMessage: agentControl.userQuestionLimitMessage,
+                sendToLLM: async (msgs, tools) => {
+                  assertTurnAuthority();
+                  await captureTurn.retirePriorCapture(sessionIdForPersist);
+                  if (cancelBeforeTransport()) {
+                    throw new Error("CHAT_TURN_CANCELLED_BEFORE_TRANSPORT");
                   }
-                  return { messages: msgs };
-                });
-              },
-              onTextChunk: (text) => {
-                if (!isCurrentTurn() || sendControl.aborted) return;
-                agentTextBatcher.push(text);
-              },
-            });
+                  const finalized = turnRoute
+                    ? finalizeChatTurnPayload({
+                        route: turnRoute,
+                        fallbackSystemPrompt: systemPromptForAgent,
+                        cacheSegments: systemCacheSegmentsForAgent,
+                        volatileTail: systemVolatileTailForAgent,
+                        messages: msgs,
+                        tools,
+                        webSearch: webSearchConfig,
+                      })
+                    : null;
+                  if (finalized) {
+                    sentSystemPromptForAgent =
+                      materializeSystemDeliverySnapshot(finalized);
+                    sentAgentContextTokenCount = finalized.usage.inputTokens;
+                    set({
+                      contextTokenCount: finalized.usage.inputTokens,
+                      contextWindowUsage:
+                        contextWindowUsageFromTurnPayloadUsage(finalized.usage),
+                      contextWindowSize: finalized.route.contextWindow,
+                      contextModel: finalized.route.model,
+                      contextProvider: finalized.route.provider,
+                      contextRouteAuthorityKey:
+                        resolvedChatTurnRouteAuthorityKey(turnRoute),
+                      ...(finalized.cacheDowngradeReason === "budget"
+                        ? { cacheInvalidatedReason: "budget" as const }
+                        : {}),
+                    });
+                  }
+                  captureTurn.notifyAccepted(options?._onAccepted);
+                  assertTurnAuthority();
+                  turnCoordinator.transition(sendControl, "agent-running");
+                  transportStarted = true;
+                  sendControl.transportStarted = true;
+                  const executionId = crypto.randomUUID();
+                  const response = await chatApi.sendAgentMessage(
+                    msgs,
+                    tools,
+                    {
+                      projectId: turnProjectId,
+                      pathId: "chat_agent_main",
+                      operationId: sendTurnId,
+                      executionId,
+                      parentExecutionId: parentAuditExecutionId,
+                      chatMessageId: assistantMsg.id,
+                    },
+                    agentThinkingParams,
+                    finalized
+                      ? finalized.transport.systemCacheSegments
+                      : systemCacheSegmentsForAgent,
+                    agentApiVariant,
+                    webSearchConfig,
+                    finalized
+                      ? finalized.transport.systemVolatileTail
+                      : systemVolatileTailForAgent,
+                    turnRoute?.model ??
+                      (xprov
+                        ? xprov.model
+                        : (agentRole?.model ?? chatModelOverride ?? null)),
+                    turnRoute
+                      ? turnRoute.providerOverride
+                      : (xprov?.provider ?? agentRole?.provider ?? null),
+                    turnRoute
+                      ? turnRoute.endpointId
+                      : (xprov?.endpointId ?? agentRole?.endpointId ?? null),
+                    turnRoute?.outputBudget.requestMaxOutputTokens ?? null,
+                    turnRoute?.provider ?? null,
+                    turnRoute?.resolvedEndpointId ?? null,
+                    turnRoute?.toolProtocol ?? null,
+                    turnRoute?.resolvedOllamaEndpoint ?? null,
+                    sendControl.abortController.signal,
+                  );
+                  parentAuditExecutionId = executionId;
+                  parentInputTokenDrift = accumulateInputTokenDrift(
+                    parentInputTokenDrift,
+                    currentProvider,
+                    {
+                      estimatedInputTokens:
+                        finalized?.usage.inputTokens ?? null,
+                      safetyMarginTokens:
+                        finalized?.usage.safetyMarginTokens ?? null,
+                      inputTokens: response.inputTokens,
+                      cacheReadTokens: response.cacheReadTokens,
+                      cacheWriteTokens: response.cacheWriteTokens,
+                    },
+                  );
+                  return response;
+                },
+                executeTool: withUiOperationLimit(guardedExecuteTool),
+                onProgress: (progress) => {
+                  if (isCurrentTurn() && !sendControl.aborted) {
+                    set({ agentProgress: progress });
+                  }
+                },
+                onToolComplete: (record) => {
+                  toolContext.attachUsedIds(record);
+                  if (!isCurrentTurn() || sendControl.aborted) return;
+                  accToolCalls.push(record);
+                  set((s) => {
+                    const msgs = [...s.messages];
+                    const index = msgs.findIndex(
+                      (message) => message.id === assistantMsg.id,
+                    );
+                    const assistant = index >= 0 ? msgs[index] : undefined;
+                    if (assistant?.role === "assistant") {
+                      msgs[index] = {
+                        ...assistant,
+                        metadata: JSON.stringify({ tool_calls: accToolCalls }),
+                      };
+                    }
+                    return { messages: msgs };
+                  });
+                },
+                onTextChunk: (text) => {
+                  assistantRow.observeText(text);
+                  if (!isCurrentTurn() || sendControl.aborted) return;
+                  agentTextBatcher.push(text);
+                },
+              });
+            }
           } finally {
             agentTextBatcher.flush();
             agentTextBatcher.dispose();
@@ -1416,7 +1206,7 @@ function createChatTurnStoreActions(
             cost,
             tokensIn: agentTokensIn,
             tokensOut: agentTokensOut,
-            stoppedReason: agentStoppedReason,
+            outputTruncated,
           } = agentLoopResult;
 
           const stoppedAgentTurnCanFinalize = canFinalizeStoppedAgentTurn();
@@ -1425,16 +1215,21 @@ function createChatTurnStoreActions(
               "ChatStore",
               `Agent completion lost turn authority: aborted=${sendControl.aborted} current=${isCurrentTurn()} transport=${transportStarted} workspace=${capturedWorkspaceIsCurrent()} project=${capturedProjectIsCurrent()} chat=${capturedChatAuthorityIsCurrent()}`,
             );
-            return;
+            return await assistantRow.settleAbandoned(currentAgentModel);
           }
 
-          // 上限で打ち切られたターンには「続行」ボタンを出す。質問上限(ask_user)は
-          // 続行対象外（ユーザー回答待ちで止まる性質なので新予算で再開しても無意味）。
-          if (
-            agentStoppedReason === "limit_calls" ||
-            agentStoppedReason === "limit_tokens"
-          ) {
-            set({ agentContinuation: { sessionId: sessionIdForPersist } });
+          const reason = agentContinuationReason(
+            {
+              outputTruncated:
+                outputTruncatedForContinuation ?? outputTruncated,
+              stoppedReason: agentLoopResult.stoppedReason,
+            },
+            agentModeForThisSend && !stoppedAgentTurnCanFinalize,
+          );
+          if (reason) {
+            set({
+              agentContinuation: { sessionId: sessionIdForPersist, reason },
+            });
           }
 
           // 引用の事後検証: 不正 URL を排除 + 本文中の裏付けなし URL を検出。
@@ -1456,6 +1251,7 @@ function createChatTurnStoreActions(
           const finalAgentMetadata = JSON.stringify({
             tool_calls: toolCallRecords,
             ...(stoppedAgentTurnCanFinalize ? { stopped: true } : {}),
+            ...(outputTruncated ? { output_truncated: true } : {}),
             ...(finalThinkingBlocks.length > 0
               ? { thinking_blocks: finalThinkingBlocks }
               : {}),
@@ -1490,155 +1286,55 @@ function createChatTurnStoreActions(
           // 実際に使用したモデル（xprov / agent ロール / chat 一時 override）を
           // 完了payloadへ固定し、retryでも同じID・同じ値を使用する。
           const agentModel = currentModel || undefined;
-          const recoverableAgentAssistant =
-            lastMsg?.role === "assistant" &&
-            lastMsg.content &&
-            sessionIdForPersist
-              ? {
-                  ...lastMsg,
-                  sessionId: sessionIdForPersist,
-                  model: agentModel ?? null,
-                  tokensIn: agentTokensIn ?? null,
-                  tokensOut: agentTokensOut ?? null,
-                  metadata: finalAgentMetadata,
-                }
-              : undefined;
-          const persistAgentTurn = createRetryableCompletedTurnPersistence({
-            persistUser: async () => {
-              if (!sessionIdForPersist) return;
-              await chatApi.addMessage(sessionIdForPersist, "user", content, {
-                id: userMsg.id,
-                createdAt: userMsg.createdAt,
-                recordTimelapse: false,
-                ...(userMetadata ? { metadata: userMetadata } : {}),
-              });
-              // Cache/plain のうち最後の Agent iteration が実際に送った
-              // system representation を、user行の確定後に保存する。
-              if (promptSnapshot) {
-                void chatApi
-                  .saveMessagePrompt(userMsg.id, {
-                    systemPrompt: promptSnapshot,
-                    layers: sentAgentContextLayers,
-                    totalTokens: sentAgentContextTokenCount,
-                    model: currentModel || null,
-                    provider: turnRoute?.provider ?? null,
-                    contextWindow: turnRoute?.contextWindow ?? null,
-                  })
-                  .catch((e) =>
-                    debugLog.warn(
-                      "ChatStore",
-                      "saveMessagePrompt",
-                      errorDetail(e),
-                    ),
-                  );
-              }
-            },
-            ...(sessionIdForPersist &&
-            lastMsg?.role === "assistant" &&
-            lastMsg.content
-              ? {
-                  persistAssistant: async () => {
-                    await chatApi.addMessage(
-                      sessionIdForPersist,
-                      "assistant",
-                      lastMsg.content,
-                      {
-                        id: assistantMsg.id,
-                        model: agentModel,
-                        tokensIn: agentTokensIn ?? undefined,
-                        tokensOut: agentTokensOut ?? undefined,
-                        metadata: finalAgentMetadata,
-                        createdAt: assistantMsg.createdAt,
-                        recordTimelapse: false,
-                      },
-                    );
-                    await commitAssistantReplacement();
-                  },
-                }
-              : {}),
-            finalize: async () => {
-              if (
-                !sessionIdForPersist ||
-                lastMsg?.role !== "assistant" ||
-                !lastMsg.content
-              ) {
-                return;
-              }
-              // N4: エージェントターンの usage を台帳にも記録
-              // (cost は OpenRouter 実値)。
-              void recordAiUsage({
-                surface: "agent",
+          const assistantForPersistence =
+            mastraTurnAdmitted &&
+            transportStarted &&
+            !stoppedAgentTurnCanFinalize
+              ? (mastraTurnAttempt?.recoverAssistant(
+                  lastMsg,
+                  agentLoopResult.finalText ||
+                    (outputTruncated ? "" : undefined),
+                  agentModel,
+                  finalAgentMetadata,
+                ) ?? lastMsg)
+              : lastMsg;
+          // 表示先から消えた返信は保存用に復元する。
+          // 使用量と題名の確定には、従来どおり表示中の行を使う。
+          await recovery.persistAgentTurn({
+            sessionId: sessionIdForPersist,
+            userMetadata,
+            promptSnapshot,
+            layers: sentAgentContextLayers,
+            totalTokens: sentAgentContextTokenCount,
+            model: currentModel || null,
+            route: turnRoute,
+            assistantRow,
+            lastMessage: assistantForPersistence,
+            agentModel,
+            agentTokensIn,
+            agentTokensOut,
+            metadata: finalAgentMetadata,
+            outputTruncated,
+            commitAssistantReplacement,
+            finalize: async () =>
+              recovery.finalizeAgentTurn({
+                sessionId: sessionIdForPersist,
+                lastMessage: lastMsg,
+                previousMessages: prevMessages,
+                content,
                 model: agentModel,
                 provider: currentProvider,
-                projectId: turnProjectId,
                 tokensIn: agentTokensIn,
                 tokensOut: agentTokensOut,
-                cacheReadTokens: parentInputTokenDrift.cacheReadTokens,
-                cacheWriteTokens: parentInputTokenDrift.cacheWriteTokens,
-                costUsd: cost,
-                traceId: assistantMsg.id,
-                refId: assistantMsg.id,
-                metadata: agentUsageRoute
-                  ? buildInputTokenDriftMetadata({
-                      scope: "agent-parent",
-                      projectId: turnProjectId,
-                      route: agentUsageRoute,
-                      estimatorFamily: tokenEstimatorFamily,
-                      language: projectCtxLang,
-                      contextPlanDigest: agentContextPlanDigest,
-                      totals: parentInputTokenDrift,
-                    })
-                  : null,
-              });
-
-              const isFirstAgentResponse =
-                prevMessages.filter((m) => m.role === "assistant").length === 0;
-              const currentSession = get().sessions.find(
-                (s) => s.id === sessionIdForPersist,
-              );
-              if (isFirstAgentResponse && currentSession?.titleManual === 0) {
-                const titleModel =
-                  useAiSettingsStore.getState().settings?.model ?? "";
-                const titleGeneration = chatApi
-                  .generateSessionTitle(
-                    content,
-                    lastMsg.content,
-                    titleModel,
-                    projectCtx?.language ?? "ja",
-                    turnProjectId,
-                  )
-                  .then(async (title) => {
-                    if (!title) {
-                      title = content.slice(0, 30);
-                    }
-                    await chatApi.updateSessionTitle(
-                      sessionIdForPersist,
-                      title,
-                    );
-                    set((state) => ({
-                      sessions: state.sessions.map((s) =>
-                        s.id === sessionIdForPersist ? { ...s, title } : s,
-                      ),
-                    }));
-                  })
-                  .catch((e) => {
-                    debugLog.error(
-                      "ChatStore",
-                      "agent title generation",
-                      errorDetail(e),
-                    );
-                  });
-                void turnRuntime.trackTurn(titleGeneration);
-              }
-            },
-          });
-          await persistCompletedTurn({
-            retry: persistAgentTurn,
-            sessionId: sessionIdForPersist,
-            ...(userMetadata ? { userMetadata } : {}),
-            ...(recoverableAgentAssistant
-              ? { assistantMessage: recoverableAgentAssistant }
-              : {}),
+                cacheTotals: parentInputTokenDrift,
+                cost,
+                messageId: assistantMsg.id,
+                usageRoute: agentUsageRoute,
+                estimatorFamily: tokenEstimatorFamily,
+                language: projectCtxLang,
+                contextPlanDigest: agentContextPlanDigest,
+                titleLanguage: projectCtx?.language ?? "ja",
+              }),
           });
         } catch (caught) {
           let e: unknown = caught;
@@ -1663,6 +1359,7 @@ function createChatTurnStoreActions(
               }
             }
             if (!(e instanceof ChatTurnPersistenceError)) {
+              await assistantRow.settleAbandoned(currentAgentModel);
               cancelBeforeTransport();
               return;
             }
@@ -1670,12 +1367,13 @@ function createChatTurnStoreActions(
           const kind = classifyError(e);
           const msg = e instanceof Error ? e.message : String(e);
           if (!transportStarted) removeOwnedTurnMessages();
+          await assistantRow.finalizeAfterFailure(e, msg, currentAgentModel);
           if (kind === "auth") {
             toast.error(i18next.t("chat.invalidApiKey"));
           } else if (kind === "network") {
             toast.error(i18next.t("chat.networkError"));
           } else {
-            toast.error(i18next.t("chat.agentFailed", { message: msg }));
+            toast.error(aiFailureToastText("chat.agentFailed", msg));
           }
           const failedContextWindowUsage = contextWindowUsageFromError(e);
           set({
@@ -1693,6 +1391,8 @@ function createChatTurnStoreActions(
               : {}),
           });
         } finally {
+          // Preparation may stop before run() owns the attempt's cleanup.
+          mastraTurnAttempt?.release();
           // 例外で抜けた場合も含め、回答待ちの ask_user を確実に解決して
           // awaiting 中のループ Promise をリークさせない。中断フラグもリセット。
           if (isCurrentTurn()) {
@@ -1792,7 +1492,7 @@ function createChatTurnStoreActions(
         // contains this turn's optimistic user/assistant pair. Keep a single
         // explicit pre-turn projection for App Server bootstrap and revision
         // hashing so the current user message is never imported and sent twice.
-        const priorHistoryMessages = currentMessages.filter(
+        const priorHistoryMessages = sendableHistory(currentMessages).filter(
           (message) =>
             message.id !== userMsg.id && message.id !== assistantMsg.id,
         );
@@ -2037,6 +1737,7 @@ function createChatTurnStoreActions(
           const callbacks: StreamCallbacks = {
             onTextDelta: (delta: string) => {
               if (!isCurrentTurn()) return;
+              observedResponseText += delta;
               pendingDelta += delta;
               scheduleFlush();
             },
@@ -2113,40 +1814,21 @@ function createChatTurnStoreActions(
                   : null,
               });
 
-              // Build metadata: thinking blocks + stopped flag
-              const metadataObj: Record<string, unknown> = {};
-              if (thinkingAccumulator) {
-                metadataObj.thinking_blocks = [
-                  { thinking: thinkingAccumulator },
-                ];
-              }
-              if (sendControl.transport === "codex-app-server") {
-                metadataObj.runtime = "codex-app-server";
-                metadataObj.usage_source = "app-server";
-                metadataObj.stop_reason = info.stopReason;
-                if (codexThreadId) metadataObj.codex_thread_id = codexThreadId;
-                if (codexTurnId) metadataObj.codex_turn_id = codexTurnId;
-                if (codexItems.size > 0) {
-                  metadataObj.codex_item_ids = [...codexItems.keys()];
-                  metadataObj.codex_items = [...codexItems.values()].map(
-                    (item) => {
-                      const safeItem = { ...item };
-                      delete safeItem.raw;
-                      return safeItem;
-                    },
-                  );
-                }
-                if (codexWarnings.length > 0) {
-                  metadataObj.codex_warnings = codexWarnings;
-                }
-              }
-              if (info.stopReason === "stopped") {
-                metadataObj.stopped = true;
-              }
-              const chatMetadata =
-                Object.keys(metadataObj).length > 0
-                  ? JSON.stringify(metadataObj)
-                  : undefined;
+              // Build metadata: thinking blocks + codex records + stop flags
+              const outputTruncated = isTruncatedStopReason(info.stopReason);
+              const chatMetadata = streamAssistantMetadata({
+                stopReason: info.stopReason,
+                thinking: thinkingAccumulator,
+                codex:
+                  sendControl.transport === "codex-app-server"
+                    ? {
+                        threadId: codexThreadId,
+                        turnId: codexTurnId,
+                        items: codexItems,
+                        warnings: codexWarnings,
+                      }
+                    : null,
+              });
 
               // draft を一度だけ確定 messages へ移し、以後は通常 message として扱う。
               finalizeStreamingDraft(chatMetadata);
@@ -2194,7 +1876,10 @@ function createChatTurnStoreActions(
               // Persist to DB
               const lastMsg = get().messages.find(
                 (message) => message.id === assistantMsg.id,
-              );
+              ) ?? {
+                ...assistantMsg,
+                content: observedResponseText,
+              };
               const userMetadata =
                 options?.mentionedSceneIds &&
                 options.mentionedSceneIds.length > 0
@@ -2205,7 +1890,7 @@ function createChatTurnStoreActions(
               turnCoordinator.transition(sendControl, "persisting");
               const recoverableAssistant =
                 lastMsg?.role === "assistant" &&
-                lastMsg.content &&
+                (lastMsg.content || outputTruncated) &&
                 sessionIdForPersist
                   ? {
                       ...lastMsg,
@@ -2254,7 +1939,7 @@ function createChatTurnStoreActions(
                 },
                 ...(sessionIdForPersist &&
                 lastMsg?.role === "assistant" &&
-                lastMsg.content
+                (lastMsg.content || outputTruncated)
                   ? {
                       persistAssistant: async () => {
                         await chatApi.addMessage(
@@ -2318,10 +2003,12 @@ function createChatTurnStoreActions(
                   const currentSession = get().sessions.find(
                     (s) => s.id === sessionIdForPersist,
                   );
+                  const titleEligible = currentSession
+                    ? currentSession.titleManual === 0
+                    : titleEligibleAtTurnStart;
                   if (
                     isFirstResponse &&
-                    currentSession &&
-                    currentSession.titleManual === 0 &&
+                    titleEligible &&
                     lastMsg?.role === "assistant" &&
                     lastMsg.content
                   ) {
@@ -2338,10 +2025,21 @@ function createChatTurnStoreActions(
                           title = content.slice(0, 30);
                         }
                         if (sessionIdForPersist) {
-                          await chatApi.updateSessionTitle(
-                            sessionIdForPersist,
-                            title,
-                          );
+                          const updated =
+                            await chatApi.updateSessionTitleIfAutomatic(
+                              sessionIdForPersist,
+                              title,
+                            );
+                          if (!updated) return;
+                          if (
+                            (await hasManualSessionTitle(
+                              sessionIdForPersist,
+                              turnProjectId,
+                            )) ||
+                            hasManualSessionTitleInStore(sessionIdForPersist)
+                          ) {
+                            return;
+                          }
                           if (isCodexAppServer && turnWorkspaceIdentity) {
                             void codexAppApi
                               .setCodexSessionThreadName({
@@ -2369,11 +2067,11 @@ function createChatTurnStoreActions(
                         }
                       })
                       .catch((e) => {
-                        debugLog.error(
-                          "ChatStore",
-                          "title generation",
-                          errorDetail(e),
-                        );
+                        const detail = errorDetail(e);
+                        const log = /IPC_\w+_CANCELLED/.test(detail)
+                          ? debugLog.warn // a lifecycle switch cancelled it
+                          : debugLog.error;
+                        log("ChatStore", "title generation", detail);
                       });
                     void turnRuntime.trackTurn(titleGeneration);
                   }
@@ -2619,6 +2317,9 @@ function createChatTurnStoreActions(
           // completed turn could not become durable in that old scope.
           throw e;
         }
+        if (!captureCleanupFailed && (await preserveFailedAnchoredTurn(e))) {
+          return;
+        }
         if (
           shouldAbortTurn() &&
           !(e instanceof ChatTurnPersistenceError) &&
@@ -2683,7 +2384,8 @@ function createChatTurnStoreActions(
         } else if (kind === "network") {
           toast.error(i18next.t("chat.networkError"));
         } else {
-          toast.error(i18next.t("chat.sendFailed", { message: msg }));
+          // D-10 (a), DR-DA2-34: the activation's AI stop has a fixed reason.
+          toast.error(aiFailureToastText("chat.sendFailed", msg));
         }
 
         const failedContextWindowUsage = contextWindowUsageFromError(e);

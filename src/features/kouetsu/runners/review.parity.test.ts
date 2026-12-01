@@ -83,17 +83,15 @@ vi.mock("@/features/settings/settingsStore", () => ({
   },
 }));
 vi.mock("@/prompts/index", () => ({
-  getPromptCatalog: () => ({
-    postEffect: {
-      typoSystem: "TYPO",
-      reviewSystem:
-        "批評指示。\n以下の形式の JSON オブジェクトだけを返してください: {}",
-      consistencySystem: "CONS",
-      intraSystem: "INTRA",
-      metaStructureSystem: "META",
-      timelineConsistencySystem: "TIMELINE",
-      intentDriftSystem: "INTENT",
-    },
+  loadPostEffectPrompts: async () => ({
+    typoSystem: "TYPO",
+    reviewSystem:
+      "批評指示。\n以下の形式の JSON オブジェクトだけを返してください: {}",
+    consistencySystem: "CONS",
+    intraSystem: "INTRA",
+    metaStructureSystem: "META",
+    timelineConsistencySystem: "TIMELINE",
+    intentDriftSystem: "INTENT",
   }),
 }));
 vi.mock("@/features/post-effect/reviewPayloadBuilder", () => ({

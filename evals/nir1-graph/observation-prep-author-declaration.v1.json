@@ -1,0 +1,786 @@
+{
+  "schemaVersion": "nir1-cp4-observation-prep-author/1",
+  "graphRuntimeOutputObserved": false,
+  "author": {
+    "role": "CP-4 S2 の作者（addendum、観測前の記録、trace、K6/4 の手順のファイルの起草）",
+    "model": "claude-opus-5-5",
+    "effort": "high"
+  },
+  "declaredAt": "2026-10-27",
+  "statement": "S2 の作者は、Graph の実行出力（Graph の run の receipt、log、net log、trace の実測値、worker の frame、Graph を含む Related Scenes の結果、.artifacts の下の出力）と、観測の記録（nir1-lane-decisions の cp4-decisions.md、cq-deferred-decisions.md、rsj-* と rs-join-decisions.md、実測を含む DP-H・DA-2・DD-1 の decisions、scratchpad の run の結果、cp4-task.md・cp4-hardening-task.md・cp4-s1f-task.md・cp4-k64-task.md、他の agent の transcript）を読んでいない。実 Electron、実 build、Graph の実行はしていない。値は契約と第一原理から決め、観測した値で閾値や待ちの上限を選んでいない。 例外として、2026-10-27 の追補で、integrator の依頼により cp4-decisions.md の DR-CP4-L-1〜L-15（claude/cp4-s1j2）と DR-CP4-TR-1〜TR-14（claude/cp4-trace）の行に限って読んだ（readFiles の permittedRows。DR の本文に含まれる dev の実行の要約は decisionSummariesSeen）。 2026-10-28 の追補 #2 では、同じく integrator の依頼で master（3a6e65e4）の cp4-decisions.md の DR-CP4-L-18〜L-24 と L-27 の行に限って読み、S3 の 6 回目の記録を読んだ。 2026-10-28 の追補 #3 では、integrator の依頼で master（b1a87b0b）の cp4-decisions.md の DR-CP4-L-28 の行に限って読んだ。",
+  "contractObservationsSeen": "読んでよい範囲の契約と計画の文書には、観測の要約が本文として含まれる。K6/4 の「事実」の節（H5 と RS-JOIN の測定値。q1〜q3 の分布、子の到着、D の超過など）と「判断を求める点」の導出、K6/2 の S1／S3／S6 の記述、続行計画の CP-4 の行（DR-CP4-S1C2-19〜22 の原因の要約、D′、DR-CP3A-53 の見込み）を、契約の一部として読んだ。これらから値を選んでいない: 作者が決めた値は r1r4WaitMs（契約の上限 10 s と DEFERRED_RELEASE_LIMIT の意味から 10,000 ms）、parity の unrestricted run の数（契約の下限 1）、trace の長さ（200 回の台本と最初の query で Q=201）、stall の guard（10,000 ms。判定に使う値を変えない）、trace の project（G-02 base。fixture の構造で選んだ）で、どれも観測値を使っていない。 SP/1 の本文の dev fixture の記録の要約（SeedChanged の 4/4、遅い Raw-ready の 2/30 など）も契約の一部として読んだが、値の選択に使っていない。",
+  "decisionSummariesSeen": "許された DR の行には、dev fixture（凍結した G-case の材料ではない合成の材料）での実行の要約が本文として含まれる: DR-CP4-L-7、L-9、L-12〜L-15（dev の setup の結果。B の seal の publish の有無、maintenance の run の数、測定点の probe の状態、session の problem と副作用）と、DR-CP4-TR-6（V-11 の dev の trace の短い 1 回。製品の自動保存の commit と query の発行、Native の記録の整列、境の counter、最初の query の follow-up の結果〔graph-late の親から Cached の子〕、B の封印が dirty で子が出なかったこと）、TR-12〜TR-14。これは DR の文として読んだもので、.artifacts の下の実行の出力そのもの（receipt、log、net log）は開いていない。凍結した G-case の Graph の出力は読んでいない。この追補で S2 に書いた値（待ち 120 s と開き直し 2 回、30 s の再試行、measurementSpecs、probe の定義、開始時の封印の分類、maintenance の env）は integrator の決定と harness の code の定数の写しで、作者が観測から選んだ値は無い。reviewerQuestions は論点・根拠・選択肢を並べただけで、dev の結果から推奨を選んでいない。 追補 #2 で読んだ DR-CP4-L-20、L-23、L-27 にも dev fixture の setup の実機の数値（setup-complete の回数、開き直しの回数と契機、maintenance の cancel の件数、C が使えるまでの時間）が本文として含まれる。これも凍結した G-case の Graph の出力ではなく、作者が値を選ぶのに使っていない（写した定数は integrator の決定と harness の code の値）。",
+  "readFiles": [
+    {
+      "path": "docs/plans/nir1-c-body-disclosure-proposal-4-draft.md",
+      "sha256": "efc30cca32f2c91386baf3061836427ae7df3499c18188d31b5e2ba422a2fcfd",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "K2/4。確認の扱い、宣言の値、利用時の判定、Main の一回限りの確認、COMMIT、canonical locator、setup の addendum、資源の節"
+    },
+    {
+      "path": "docs/plans/nir1-final-request-eval-proposal-2-draft.md",
+      "sha256": "4ccca08314c022fd969308fa969e6fcb3e2c439fe12757bfec0e901b905676f8",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "K6/2。事前登録の凍結、graph-eval-procedure（条件、Mandatory defenses、測定の手順、(b) の判定の規則）、確認後の記録の CP-0 の項"
+    },
+    {
+      "path": "docs/plans/nir1-final-request-eval-proposal-4-draft.md",
+      "sha256": "d205b35f71da6db3fe94ae881e1e500941090a8261b95343a3a50def5f6323c3",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "K6/4。全文（「事実」の節の H5 と RS-JOIN の測定値を含む。契約の一部として読んだ）"
+    },
+    {
+      "path": "docs/plans/nir1-continuation-2026-10.md",
+      "sha256": "4791f735cbf9d56b3f4c716e9131e37c122ad5d5a970afe8d73223c1b130d796",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "§10.4 と、CP-4 を含む行（grep）"
+    },
+    {
+      "path": "evals/nir1-g01/fixture.v1.json",
+      "sha256": "996ef1c05b261a1d17618fea26342eb63418c050ae39246bb8b67c705ac84e79",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "全文"
+    },
+    {
+      "path": "evals/nir1-graph/freeze.v1.json",
+      "sha256": "6080530adc0a7d2d45896005664f6f498d5f28c3eeed517875f8f599faa8bae7",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "cases 以外の項目と cases の digest"
+    },
+    {
+      "path": "evals/nir1-graph/g02-directed-relation.v1.json",
+      "sha256": "c9e9ea0c41e6818d19722d6e2c4255cac96b54cd55f0808f88357ad74416946c",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "query、scenes、pins、revisions、variants、setupOrder ほか"
+    },
+    {
+      "path": "evals/nir1-graph/g03-bounded-two-hop.v1.json",
+      "sha256": "39aec43a66f3ede60249cc74f5524fbe8201ca20ff629c98d54fc05cc360f76d",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "query、pins、revisions、variants の要約"
+    },
+    {
+      "path": "evals/nir1-graph/g04-scope-exact-unknown.v1.json",
+      "sha256": "4d002261b1230d2a3fd355d97bb53a146f94515f3c513872337e7176a893abcf",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "同上"
+    },
+    {
+      "path": "evals/nir1-graph/g05-current-revision-freshness.v1.json",
+      "sha256": "52c5ac72bf5886bcc6fc1c901575bc91e36a17c7d236191a610d5dcb31093c28",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "同上"
+    },
+    {
+      "path": "evals/nir1-graph/g06-evidence-anchor-path.v1.json",
+      "sha256": "acb55cbd352949ced010dbbc2e3b06fed4dad9144488172cbe76cd6105d7b40a",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "同上"
+    },
+    {
+      "path": "evals/nir1-graph/g07-reading-before-reveal.v1.json",
+      "sha256": "385eaa732f48c10417a775430615ee4b0e245818e87b525ce7c1509ea83d12d0",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "query、foreshadows、variants、setupOrder、追加 Scene"
+    },
+    {
+      "path": "evals/nir1-graph/g08-graph-index-fallback.v1.json",
+      "sha256": "0415561e3834eff5c1f04d1a66e49177209b6755c79015d3b7944f374600a4c9",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "query、variants、setupOrder、追加 Scene"
+    },
+    {
+      "path": "evals/nir1-graph/README.md",
+      "sha256": "fed96a764cd6e45bfdc7b83418464406e702214a5b83ae5cfddc0519daf48ce0",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "seed と d2a の grep"
+    },
+    {
+      "path": "evals/nir1-graph/manifest.v1.json",
+      "sha256": "6958613fa5a4c7b18e1306a3f5360fd4f263113a2acc25b374dc0b2c12a2a1c4",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "seed と d2a の grep"
+    },
+    {
+      "path": "scripts/quality/nir1-graph/contract.mjs",
+      "sha256": "56f15d8e15a491714ae54bcddae5b0543362e32dec5f049276ce6d6af8949356",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "冒頭と validateNir1GraphCases"
+    },
+    {
+      "path": "scripts/quality/eval-fixtures.mjs",
+      "sha256": "62f07959f66cba13d2f3a24e628ab5344003a37d381850ed6f3c457c22bb0f50",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "nir1 の report の部分"
+    },
+    {
+      "path": "evals/quality-manifest.yaml",
+      "sha256": "8dc847172c3a812ca26e1f90bf21a43330c805d6222c1a57548247bc59dc61ef",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "nir1-graph の登録の部分"
+    },
+    {
+      "path": "evals/impact-map.yaml",
+      "sha256": "4de20279b026d67d371fa89aead8d5252574a92c31292b77a1c0cc4d2b9aa389",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "nir1-graph の分類の部分"
+    },
+    {
+      "path": "scripts/quality/impact-map.mjs",
+      "sha256": "b857ed136c195305e1946912835c3510f09c9a559741d27d0f1401f4293fe1eb",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "LIGHT_SUITE_DEFINITIONS の nir1 の部分"
+    },
+    {
+      "path": "scripts/quality/impact-map.test.mjs",
+      "sha256": "783749df01bec73adf5c95fd729da05ffba7c6db5866a839b43e515e1f87818f",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "登録の検査の部分"
+    },
+    {
+      "path": "src/features/related-scenes/useNir1RelatedScenes.ts",
+      "sha256": "7675927f6a7e37f7e14cfac9072190a2b0570274decaeefdd95ada634af76068",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "query の契機と debounce"
+    },
+    {
+      "path": "src/features/settings/types.ts",
+      "sha256": "f7da1b7af08edc4328d4febf7a47662b6ea61621931184c5d11c7c68a0d8899e",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "editor.autoSaveDelay（grep）"
+    },
+    {
+      "path": "electron/main/narrativeMaintenanceCiSeam.ts",
+      "sha256": "1051004039eefec8ce59de92241a63cc63562ecf3b9608ba1ef1340e19342e77",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "env の名前と trigger"
+    },
+    {
+      "path": "electron/main/bodyDeclarationCiSeam.ts",
+      "sha256": "247341c16a35c890e6f8bc701b292c948eddfd0721029ee27f8dccf29f506e00",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "env の名前（grep）"
+    },
+    {
+      "path": "src-tauri/crates/grimodex-db/src/narrative_extraction/maintenance_runtime.rs",
+      "sha256": "2eadbd776f97c50e4f67317a6899481c32da620ec3a79c2f021c14c3a436d143",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "journey seam の gate と CI config"
+    },
+    {
+      "path": "electron/native/grimodex-node/src/nir1_graph_product.rs",
+      "sha256": "86e8b6e152d4450987b6a6483ce2a9993f3ca6b7a93e27f5e634ea2d4393f468",
+      "source": "origin/master 7a10dd11（作業 branch の基点）",
+      "scope": "DEFERRED_RELEASE_LIMIT と GraphOwnerConfig"
+    },
+    {
+      "path": "claude/nir1-cp4@cdc5451087df985f4b830a35e0c11981220dd070:scripts/quality/nir1-graph-eval/procedure-file.mjs",
+      "sha256": "98efbb8d1cd41ea127b95c1a2ce4831d3af7c516a51889a580ec800dcf5a6574",
+      "source": "統合 branch（git show で読むだけ）",
+      "scope": "全文（schema と loader）"
+    },
+    {
+      "path": "claude/nir1-cp4@cdc5451087df985f4b830a35e0c11981220dd070:scripts/quality/nir1-graph-eval/constants.mjs",
+      "sha256": "ab0eb03229f47e76df04b50c314cbd6905b919717d6850182254f821c4786e5a",
+      "source": "統合 branch（git show で読むだけ）",
+      "scope": "全文"
+    },
+    {
+      "path": "claude/nir1-cp4@cdc5451087df985f4b830a35e0c11981220dd070:scripts/quality/nir1-graph-eval/seed-pin.mjs",
+      "sha256": "54c502a5aa898dc0f69760807c6eb4cab441d879cc0164244b9da8b6f7d9b7f4",
+      "source": "統合 branch（git show で読むだけ）",
+      "scope": "全文"
+    },
+    {
+      "path": "claude/nir1-cp4@cdc5451087df985f4b830a35e0c11981220dd070:scripts/quality/nir1-graph-eval/receipt.mjs",
+      "sha256": "2b7bef5e49cfe414e3e25951e5d031531ff96f15924772d29afd85f576bddf05",
+      "source": "統合 branch（git show で読むだけ）",
+      "scope": "冒頭、head と settings の検査"
+    },
+    {
+      "path": "claude/nir1-cp4@cdc5451087df985f4b830a35e0c11981220dd070:scripts/quality/nir1-graph-eval/availability.mjs",
+      "sha256": "dacb44f967e8d5f26f592931e34de6a55a586adf3bb9cba22c3ca4f181e9e1ac",
+      "source": "統合 branch（git show で読むだけ）",
+      "scope": "冒頭、schedule、trace の事象の検査"
+    },
+    {
+      "path": "claude/nir1-cp4@cdc5451087df985f4b830a35e0c11981220dd070:scripts/quality/nir1-graph-eval/setup-driver.mjs",
+      "sha256": "54661a39f9822decc7f3b018237c5417691eb4e6aecec502e875490c1efb1a5f",
+      "source": "統合 branch（git show で読むだけ）",
+      "scope": "冒頭"
+    },
+    {
+      "path": "claude/nir1-cp4@cdc5451087df985f4b830a35e0c11981220dd070:scripts/quality/nir1-graph-eval/runner.mjs",
+      "sha256": "f705f388da69ea5dfd33b85e63020d55ea9afbdfe370126c52912b911912882b",
+      "source": "統合 branch（git show で読むだけ）",
+      "scope": "冒頭と宣言の段"
+    },
+    {
+      "path": "claude/nir1-cp4@cdc5451087df985f4b830a35e0c11981220dd070:scripts/quality/nir1-retrieval/contract.mjs",
+      "sha256": "0dd5cae5dbad3e5e32bffb2d04c9c3e59539f09ec0c2f73dda7faa3e8c913fce",
+      "source": "統合 branch（git show で読むだけ）",
+      "scope": "observationPrepRecordErrors と assertObservationPrepAdmits"
+    },
+    {
+      "path": "scratchpad/s3/observation-prep-review.v1.json（S3 の独立 reviewer の記録。実測値を含まない）",
+      "sha256": "0fea6f649171bc9f1f1200611f14df43fcd4702dc3e75552aeb2ef36bfde3dc2",
+      "source": "session の scratchpad",
+      "scope": "全文（findings と checks）"
+    },
+    {
+      "path": "claude/seed-pin-draft:docs/plans/nir1-graph-case-seed-pin-proposal-1-draft.md（SP/1。git -C /home/grimodex/worktrees/Grimodex/claude-seedpin-draft show で読んだ）",
+      "sha256": "8ccdf5345a50ab710a61039e8abd09803086bef3f8337bb83667ea9274b4e547",
+      "source": "SP/1 の draft の branch（確認済みの bytes。編集していない）",
+      "scope": "全文（事実 (a)〜(e) の製品の code の読取と、dev fixture についての cp4 の記録の参照〔例: requalification が SeedChanged で落とした dev fixture の 4/4、DR-CP4-F-2〕を含む。契約の一部として読んだ）"
+    },
+    {
+      "path": "scratchpad/s3/observation-prep-review.v2.json（S3 の再レビューの記録。実測値を含まない）",
+      "sha256": "2eff4230439d63e3f5345713c5d8c75ef2b00d31b75d72eb327112b12b98be6f",
+      "source": "session の scratchpad",
+      "scope": "verdict と findings"
+    },
+    {
+      "path": "scratchpad/s3/observation-prep-review.v3.json（S3 の 3 回目のレビューの記録。実測値を含まない）",
+      "sha256": "97bd4c3cf5f01a8c2d5447f0bc0da264728884418ecfcd09dd0282c0def2192b",
+      "source": "session の scratchpad",
+      "scope": "verdict と findings"
+    },
+    {
+      "path": "scratchpad/s3/observation-prep-review.v4.json（S3 の 4 回目のレビューの記録。実測値を含まない）",
+      "sha256": "4cd3ea8c6ae0277482512e1af7bd022e1f849507b4dfb5309b803ab910b55718",
+      "source": "session の scratchpad",
+      "scope": "verdict と findings"
+    },
+    {
+      "path": "claude/cp4-s1j2@14ccf6ac3470de28c37b9a9dd1e8d3db7d19adc9:docs/plans/nir1-lane-decisions/cp4-decisions.md",
+      "sha256": "24c0e0eb9c5323c36345aec6ec0b9afd8cda1acbd021be3ea144bca6fa18b6d6",
+      "source": "S1j-2 の branch（git -C /home/grimodex/worktrees/Grimodex/claude-cp4-s1j2 show で読むだけ）",
+      "scope": "S1j-2 の節（699〜734 行）だけ: 節の前置き、DR-CP4-L-1〜L-15、⑤ 用の完全な setup の手順、S1j-2 の追補の前置き。ほかの節は見出しの行だけ（accidentalReads）",
+      "permittedRows": [
+        "DR-CP4-L-1",
+        "DR-CP4-L-2",
+        "DR-CP4-L-3",
+        "DR-CP4-L-4",
+        "DR-CP4-L-5",
+        "DR-CP4-L-6",
+        "DR-CP4-L-7",
+        "DR-CP4-L-8",
+        "DR-CP4-L-9",
+        "DR-CP4-L-10",
+        "DR-CP4-L-11",
+        "DR-CP4-L-12",
+        "DR-CP4-L-13",
+        "DR-CP4-L-14",
+        "DR-CP4-L-15"
+      ],
+      "permittedBy": "integrator（S2 追補の依頼。2026-10-27）"
+    },
+    {
+      "path": "claude/cp4-trace@994aee6148f9a65969207f30fd1c64936ad0e367:docs/plans/nir1-lane-decisions/cp4-decisions.md",
+      "sha256": "cbd1d9193c745defd2e402f7f550c89858cc744ab29cc5f0bddb488d9ae6920c",
+      "source": "TR の branch（git -C /home/grimodex/worktrees/Grimodex/claude-cp4-trace show で読むだけ）",
+      "scope": "DR-CP4-TR-1〜TR-14 の行（714〜727 行）と TR の節の見出し（708 行）だけ。ほかの節は見出しの行だけ（accidentalReads）",
+      "permittedRows": [
+        "DR-CP4-TR-1",
+        "DR-CP4-TR-2",
+        "DR-CP4-TR-3",
+        "DR-CP4-TR-4",
+        "DR-CP4-TR-5",
+        "DR-CP4-TR-6",
+        "DR-CP4-TR-7",
+        "DR-CP4-TR-8",
+        "DR-CP4-TR-9",
+        "DR-CP4-TR-10",
+        "DR-CP4-TR-11",
+        "DR-CP4-TR-12",
+        "DR-CP4-TR-13",
+        "DR-CP4-TR-14"
+      ],
+      "permittedBy": "integrator（S2 追補の依頼。2026-10-27）"
+    },
+    {
+      "path": "claude/cp4-s1j2@14ccf6ac3470de28c37b9a9dd1e8d3db7d19adc9:scripts/quality/nir1-graph-eval/frozen-setup-plan.mjs",
+      "sha256": "9b17bb54f1360487ebcfb23e20b6769b4a18a0d1854b68b7152ba50fbe1cd552",
+      "source": "claude/cp4-s1j2（git show で読むだけ。checkout も編集もしていない）",
+      "scope": "冒頭（1〜36 行）、phaseCategories から HARNESS_CHOICES まで（337〜520 行。SETUP_SESSIONS、MEASUREMENT_SPECS）、段の組み立て（880〜995 行）と grep"
+    },
+    {
+      "path": "claude/cp4-s1j2@14ccf6ac3470de28c37b9a9dd1e8d3db7d19adc9:scripts/quality/nir1-graph-eval/frozen-setup-driver.mjs",
+      "sha256": "cc690fe6818da634c513ffd5623c3b0d9b58701d245b3ca1515df4795daee823",
+      "source": "claude/cp4-s1j2（git show で読むだけ。checkout も編集もしていない）",
+      "scope": "B_SEAL_WAIT_MS と B_SEAL_REOPENS、select の WORKSPACE_SWITCHING の再試行（225〜250 行）、measurement-point と qualified-ir の段と indexStateProbe（770〜890 行）、IR の読み戻し（1640〜1660 行）、seal の開き直し（1835〜1930 行）と grep"
+    },
+    {
+      "path": "claude/cp4-s1j2@14ccf6ac3470de28c37b9a9dd1e8d3db7d19adc9:scripts/quality/nir1-graph-eval/setup-main-build.mjs",
+      "sha256": "c9b97ec62c7eb37a15c0bd258fd65031e0e170ae1ba357658ffb670aade7151a",
+      "source": "claude/cp4-s1j2（git show で読むだけ。checkout も編集もしていない）",
+      "scope": "冒頭の注釈と定数（grep）"
+    },
+    {
+      "path": "claude/cp4-s1j2@14ccf6ac3470de28c37b9a9dd1e8d3db7d19adc9:scripts/quality/nir1-graph-eval/setup-receipt.mjs",
+      "sha256": "e02997c54edf335f16bd802dbe892901dfbf004f408c5a9a899811d88e098565",
+      "source": "claude/cp4-s1j2（git show で読むだけ。checkout も編集もしていない）",
+      "scope": "定数と export（grep）"
+    },
+    {
+      "path": "claude/cp4-trace@994aee6148f9a65969207f30fd1c64936ad0e367:scripts/quality/nir1-graph-eval/trace-seal.mjs",
+      "sha256": "d4459c38654eac64a71b5af3339bcc45a0f36ef6965bc7fd4c1aa2a9c6294f79",
+      "source": "claude/cp4-trace（git show で読むだけ。checkout も編集もしていない）",
+      "scope": "冒頭の注釈と定数（grep）"
+    },
+    {
+      "path": "claude/cp4-trace@994aee6148f9a65969207f30fd1c64936ad0e367:scripts/quality/nir1-graph-eval/trace-record.mjs",
+      "sha256": "5fbadf15b980cbfac26d17b6ae6c5cd66fcd72a5ca1eaf8995dfd0b703663ab8",
+      "source": "claude/cp4-trace（git show で読むだけ。checkout も編集もしていない）",
+      "scope": "startSealOf、startSealCounts、TRACE_MAINTENANCE_SEAM と traceMaintenanceEnv（557〜650 行の一部）"
+    },
+    {
+      "path": "claude/cp4-trace@994aee6148f9a65969207f30fd1c64936ad0e367:scripts/quality/nir1-graph-eval/trace-runner.mjs",
+      "sha256": "685db0ebc675d3b9a126f20227b3f5f05101d4fcc3e9d30954d8dbf3c36eb281",
+      "source": "claude/cp4-trace（git show で読むだけ。checkout も編集もしていない）",
+      "scope": "admitTraceRun、traceMaintenanceStart、checkTraceAttempt（110〜170 行）と grep"
+    },
+    {
+      "path": "claude/cp4-trace@994aee6148f9a65969207f30fd1c64936ad0e367:scripts/quality/nir1-graph-eval/renderer/cp4-trace-probe.tsx",
+      "sha256": "0a89661aacbc81a903acf1e2043375fc9049f73acf2f1a1c89e33b72028e6b5d",
+      "source": "claude/cp4-trace（git show で読むだけ。checkout も編集もしていない）",
+      "scope": "navigate と awaitPublished（320〜345 行）"
+    },
+    {
+      "path": "claude/cp4-trace@994aee6148f9a65969207f30fd1c64936ad0e367:scripts/quality/nir1-graph-eval/renderer/trace-cycle.ts",
+      "sha256": "bef2fde68e64175ae42b30edb9e1ae4eec62051cfd534d6cee25f6bd5a89ed4c",
+      "source": "claude/cp4-trace（git show で読むだけ。checkout も編集もしていない）",
+      "scope": "publishedOf の completed の判定（grep）"
+    },
+    {
+      "path": "master@3a6e65e400cac5d72e761f58eb1ae8eaec514e18:docs/plans/nir1-lane-decisions/cp4-decisions.md",
+      "sha256": "91103aa31c3cfdc520d84fc5a643fb18ca28a726219c5534e2d4ee56b119ec2d",
+      "source": "origin/master 3a6e65e4（git show で読むだけ）",
+      "scope": "DR-CP4-L-18〜L-24 と L-27 の行（753〜776 行のうちその 8 行）だけ。ほかの行と節は読んでいない（行番号は grep の出力の先頭 40 文字だけで探した）",
+      "permittedRows": [
+        "DR-CP4-L-18",
+        "DR-CP4-L-19",
+        "DR-CP4-L-20",
+        "DR-CP4-L-21",
+        "DR-CP4-L-22",
+        "DR-CP4-L-23",
+        "DR-CP4-L-24",
+        "DR-CP4-L-27"
+      ],
+      "permittedBy": "integrator（S2 追補 #2 の依頼。2026-10-28）"
+    },
+    {
+      "path": "scratchpad/s3/observation-prep-review.v6.json（S3 の 6 回目の記録。実測値を含まない）",
+      "sha256": "11dd8ac0a441b8c1b00da248c6beaf116017d6350de91275247a50583d952201",
+      "source": "session の scratchpad",
+      "scope": "全文（findings と decisions）。同じ directory のほかの file（L-rows、TR-rows、mut6、v6-validator.diff、mini* など）は開いていない"
+    },
+    {
+      "path": "master@3a6e65e400cac5d72e761f58eb1ae8eaec514e18:scripts/quality/nir1-graph-eval/frozen-setup-driver.mjs",
+      "sha256": "e20da89fe0051036f0e678e638b0b9330ef33fae0c6abca4591440524b6f6420",
+      "source": "origin/master 3a6e65e4（作業 branch に merge。読むだけ）",
+      "scope": "定数（115〜215 行。B_SEAL、MAINTENANCE、INDEX_BUILD、blockedRecord、README_PRECONDITION_ORDER）、測定点の段（930〜975 行）、assertSealedBeforeMutation（1335〜1370 行）と grep"
+    },
+    {
+      "path": "master@3a6e65e400cac5d72e761f58eb1ae8eaec514e18:scripts/quality/nir1-graph-eval/frozen-setup-plan.mjs",
+      "sha256": "2ac6bb9d8c4fe238938b4bec959f12d86e47e9a687ad8c811139c9225549da71",
+      "source": "origin/master 3a6e65e4（作業 branch に merge。読むだけ）",
+      "scope": "SETUP_SESSIONS から measurementSpecOf まで（前の版との diff だけ。同じだった）"
+    },
+    {
+      "path": "master@3a6e65e400cac5d72e761f58eb1ae8eaec514e18:scripts/quality/nir1-graph-eval/setup-main-build.mjs",
+      "sha256": "0b4fec10416404849f3e8aca9dcec36ee17ca5a954d30be62f85115d473925ef",
+      "source": "origin/master 3a6e65e4（作業 branch に merge。読むだけ）",
+      "scope": "冒頭の注釈と SETUP_TABLE_PARENT（grep）"
+    },
+    {
+      "path": "master@3a6e65e400cac5d72e761f58eb1ae8eaec514e18:scripts/quality/nir1-graph-eval/setup-receipt.mjs",
+      "sha256": "dcc742371fe2328a2a88eaa048ff0a7ab428b4343fe7d25f65ecd32a4c8259d3",
+      "source": "origin/master 3a6e65e4（作業 branch に merge。読むだけ）",
+      "scope": "SEAL_OPENINGS_MAX と MAINTENANCE_OPENINGS_MAX の周辺（grep）"
+    },
+    {
+      "path": "master@3a6e65e400cac5d72e761f58eb1ae8eaec514e18:scripts/quality/nir1-graph-eval/launcher.mjs",
+      "sha256": "41653af87884ac89fa135c19d51eaee6b74dc677b21a5037f348056bc0c3b671",
+      "source": "origin/master 3a6e65e4（作業 branch に merge。読むだけ）",
+      "scope": "REMOVED_LAUNCH_ENV_PREFIX（grep）"
+    },
+    {
+      "path": "master@3a6e65e400cac5d72e761f58eb1ae8eaec514e18:scripts/quality/nir1-graph-eval/trace-record.mjs",
+      "sha256": "5fbadf15b980cbfac26d17b6ae6c5cd66fcd72a5ca1eaf8995dfd0b703663ab8",
+      "source": "origin/master 3a6e65e4（作業 branch に merge。読むだけ）",
+      "scope": "seal-read と outside-q の grep（bytes は前に読んだ 994aee61 の file と同じ）"
+    },
+    {
+      "path": "master@3a6e65e400cac5d72e761f58eb1ae8eaec514e18:scripts/quality/nir1-graph-eval/trace-runner.mjs",
+      "sha256": "685db0ebc675d3b9a126f20227b3f5f05101d4fcc3e9d30954d8dbf3c36eb281",
+      "source": "origin/master 3a6e65e4（作業 branch に merge。読むだけ）",
+      "scope": "seal-read と now() の grep（bytes は前に読んだ file と同じ）"
+    },
+    {
+      "path": "master@b1a87b0b81fbdce7f3d280e0671bced51306be1d:docs/plans/nir1-lane-decisions/cp4-decisions.md",
+      "sha256": "6d9ea2e04f2239d81b9bb6c7908022f9004e742e03cbfccccd55efbc868e9c71",
+      "source": "origin/master b1a87b0b（git show で読むだけ）",
+      "scope": "DR-CP4-L-28 の行だけ（grep で行を探して、その行を読んだ）。ほかの行と節は読んでいない",
+      "permittedRows": ["DR-CP4-L-28"],
+      "permittedBy": "integrator（S2 追補 #3 の依頼。2026-10-28）"
+    },
+    {
+      "path": "master@b1a87b0b81fbdce7f3d280e0671bced51306be1d:scripts/quality/nir1-graph-eval/frozen-setup-driver.mjs",
+      "sha256": "78f36edf75c2b78ccbc36961d121d719eb6947e09068ef1bb8621e05dfe8eb1d",
+      "source": "origin/master b1a87b0b（作業 branch に merge。読むだけ）",
+      "scope": "README_PRECONDITION_ORDER の末尾から BLOCKED_CONTRACT_TABLE と isG01Plan まで（180〜250 行）"
+    }
+  ],
+  "forbiddenFilesNotRead": true,
+  "accidentalReads": [
+    {
+      "what": "cp4-decisions.md（claude/cp4-s1j2 と claude/cp4-trace）の節の見出しの一覧（grep の出力の見出しの行だけ。S1c-1 の V-9／V-10 の smoke、D′ の実機の確認、H5 の診断などの節の題を含むが、節の本文と値は読んでいない）",
+      "at": "2026-10-27"
+    }
+  ],
+  "notes": [
+    "統合 branch（claude/nir1-cp4、worktree /home/grimodex/worktrees/Grimodex/claude-nir1-cb4）は git show で読むだけで、checkout も編集もしていない。git grep の対象は scripts、electron、src、evals に限った（docs/plans/nir1-lane-decisions を含めていない）。",
+    "統合 branch の procedure/k64-procedure.draft-1.json は、値の独立性のために読んでいない（loader と constants.mjs だけを読んだ）。",
+    "/home/grimodex/Grimodex（root の checkout）は読んでも編集してもいない（CLAUDE.md と AGENTS.md は harness が文脈に入れたもの）。",
+    "追補 #1 の readFiles の claude/cp4-s1j2@14ccf6ac と claude/cp4-trace@994aee61 の行は、そのときに読んだ bytes の記録として残す（branch の rebase で到達できなくなった可能性がある。bytes は sha256 で特定できる）。S2 の source の pin は master の commit（setupReadings.source.pins）に替えた。trace の runner の 5 file は 994aee61 と master の 35537447 で同じ bytes だった。",
+    "追補 #3 では、git show --stat で b1a87b0b（#751）と 02837f02（#752）の変更 file の一覧と、pin する harness の file の sha256（3a6e65e4 と b1a87b0b の bytes）を確かめた。#752 の本文（製品の Rust と journey-flake-decisions.md）は読んでいない。"
+  ],
+  "revisions": [
+    {
+      "at": "2026-10-27",
+      "reason": "S3 のレビュー（changes-required。P1 1、P2 4、P3 6）への対応。読んだのは S3 の記録と、これまでに読んだ file だけで、Graph の実行出力は読んでいない。"
+    },
+    {
+      "at": "2026-10-27",
+      "reason": "SP/1（2026-10-27 06:47 JST に推奨のまま確認）の seed の pin の addendum、validator、観測前の記録の更新（S1g-B）。読んだのは SP/1 の draft と既に読んだ file だけで、Graph の実行出力、cp4-decisions.md、.artifacts、run の結果、他の agent の transcript は読んでいない。SP/1 の本文にある dev fixture の記録の要約は G-case の Graph の出力ではなく、どの値の選択にも使っていない（seed と問いの Scene は fixture の値をそのまま写した）。"
+    },
+    {
+      "at": "2026-10-27",
+      "reason": "S3 の再レビュー（P2 1、P3 4）への対応。読んだのは再レビューの記録だけで、Graph の実行出力は読んでいない。"
+    },
+    {
+      "at": "2026-10-27",
+      "reason": "S3 の 3 回目のレビュー（accept、P3 2）と integrator の決定（CP-4 の候補の commit を S5 の台帳で決める）への対応。Graph の実行出力は読んでいない。"
+    },
+    {
+      "at": "2026-10-27",
+      "reason": "integrator の順序の決定（① R5 の照合の run → ② K6/4 の凍結 → ③ S4 → ④ SP-P4 と合成 → ⑤ Graph arm）を記録と validator に入れた。新しく読んだ file はなく、Graph の実行出力は読んでいない。"
+    },
+    {
+      "at": "2026-10-27",
+      "reason": "S3 の 4 回目のレビュー（P2 1、P3 3）への対応。Graph の実行出力は読んでいない。"
+    },
+    {
+      "at": "2026-10-27",
+      "reason": "S2 追補（S1j-2 の setup の読み〔DR-CP4-L-11〕、d2 の読み替え、trace の runner の提案〔TR-8〜TR-10〕、P-4 などの reviewerQuestions）。新しく読んだのは readFiles の追補の行（cp4-decisions.md の許された DR の行と、claude/cp4-s1j2 と claude/cp4-trace の harness の code）だけ。.artifacts の下の実行の出力、claude/nir1-contracts の nir1-cp4-records、許された範囲の外の DR の本文は読んでいない。Graph の実行出力は読んでいない（DR の本文にある dev の要約は decisionSummariesSeen に開示）。"
+    },
+    {
+      "at": "2026-10-28",
+      "reason": "S2 追補 #2（S3 の 6 回目の条件 P2-1〜P2-3、P3-1〜P3-4。master の harness への pin、開き直しの閉じた集合、blocked の写しの表、P-4 (b) の配線）。新しく読んだのは readFiles の追補 #2 の行（master の cp4-decisions.md の許された DR の行、S3 の 6 回目の記録、master の harness の code）だけ。.artifacts の下の実行の出力、claude/nir1-contracts の nir1-cp4-records、許された範囲の外の DR の本文は読んでいない。凍結した G-case の材料での Graph の実行出力は読んでいない。"
+    },
+    {
+      "at": "2026-10-28",
+      "reason": "S2 追補 #3（P-S2-5 の integrator の決定〔DR-CP4-L-28〕を blockedCaseJudgement に写し、harness の BLOCKED_CONTRACT_TABLE と行ごとに照合。source の pin を b1a87b0b、02837f02 まで更新）。新しく読んだのは readFiles の追補 #3 の 2 行だけ。凍結した G-case の材料での Graph の実行出力、.artifacts、nir1-cp4-records は読んでいない。"
+    },
+    {
+      "at": "2026-10-30",
+      "reason": "S2 追補 #4（968f6782、DR-CP4-P-1 は bc2500da）: pin を master の harness（950751d0）にし、S5-B の規則（K24-G01-N2〜N4 の afterMutationReadings、SP-P4 の sparse の読み直し・共通追加枠・測定だけの取り直し・比較の規則、d10.parity、trace の setup の受領書と R5 の 1 行）を S2 と setup-addendum、trace に写し、reviewerQuestions に P-S2-6〜P-S2-9 を足した。宣言はこの追補で更新されていない。S2 の本文はこの追補の写しの出所として、readFiles の permittedRows（DR-CP4-L-1〜L-15、L-18〜L-24、L-27、L-28、TR-1〜TR-14）の外の行（DR-CP4-O-1〜O-7、O-14、O-15、N-14、P-1。O-14 と O-15 は dev の実機の要約を含む）を挙げる。この追補の作者が読んだ file を readFiles の行として記録したものは無い。この行は S4a(3) で S4 の builder が commit message、DR と S2 の本文から書いた（追補の作者の申告ではない）。"
+    },
+    {
+      "at": "2026-10-30",
+      "reason": "S2 追補 #5（c5d481c4、DR-CP4-P-2）: 正式の入口の閉包の 36 file を bytes の pin に足し、K24-G01-N4 の beforeDeclaration を harness に合わせ、S3 の 7 回目の決定（P-S2-6 e、P-S2-7 a、P-S2-8 a、P-S2-9 b）を reviewerQuestions に写した。宣言はこの追補で更新されていない。S2 の本文はこの追補の写しの出所として、readFiles の permittedRows（DR-CP4-L-1〜L-15、L-18〜L-24、L-27、L-28、TR-1〜TR-14）の外の行（DR-CP4-P-2 と、S3 の 7 回目の判定）を挙げる。この追補の作者が読んだ file を readFiles の行として記録したものは無い。この行は S4a(3) で S4 の builder が commit message、DR と S2 の本文から書いた（追補の作者の申告ではない）。"
+    },
+    {
+      "at": "2026-10-30",
+      "reason": "S2 追補 #6（94fc8ed4、DR-CP4-P-3）: #757（43e3f40b）に pin し直し、SP-P4 の comparisonRule を ir-complete-pairs（C1〜C3、K は harness の SP_P4_IR_TIMEOUT_LIMIT＝6）の in force にし、K24-G01 の retry.rule と graphTries を harness の記録に合わせた。宣言はこの追補で更新されていない。S2 の本文はこの追補の写しの出所として、readFiles の permittedRows（DR-CP4-L-1〜L-15、L-18〜L-24、L-27、L-28、TR-1〜TR-14）の外の行（DR-CP4-O-5、O-7、P-3、Q-1。Q-1 は K＝3 を採らない理由に dev の期限切れの率〔2/35〕を挙げる）を挙げる。この追補の作者が読んだ file を readFiles の行として記録したものは無い。この行は S4a(3) で S4 の builder が commit message、DR と S2 の本文から書いた（追補の作者の申告ではない）。"
+    },
+    {
+      "at": "2026-10-31",
+      "reason": "S2 追補 #7（9fc5221d、DR-CP4-P-4 は 0749a4b4）: #758（82d42746）に pin し直し、harness の外の eval 専用 script 10 file を bytes の pin に足し、S4 の手順（DR-CP4-S4-1）を s4StagesRule に書いた。宣言はこの追補で更新されていない。S2 の本文はこの追補の写しの出所として、readFiles の permittedRows（DR-CP4-L-1〜L-15、L-18〜L-24、L-27、L-28、TR-1〜TR-14）の外の行（DR-CP4-P-4、S4-1）を挙げる。この追補の作者が読んだ file を readFiles の行として記録したものは無い。この行は S4a(3) で S4 の builder が commit message、DR と S2 の本文から書いた（追補の作者の申告ではない）。"
+    },
+    {
+      "at": "2026-10-31",
+      "reason": "S4a（a107af77）と S4a(2)（17d9cc09）: addendum 3 件と trace 2 件の status と review、K6/4 の手順の v1。この宣言の bytes は変えていない（S4 の builder の記録）。"
+    },
+    {
+      "at": "2026-10-31",
+      "reason": "S4a(3)（S4 の builder、Claude の agent）: 独立 reviewer（S4 の最終関門）の P2-2 に従い、上の追補 #4〜#7 と S4 の revisions と、readingsChosenAfterDevObservation の 2 行（g01-retry-limit、sp-p4-ir-timeout-limit）を足した。値・測り方・閾値・fixture は変えていない。S4 の builder はこの行を書くために、cp4-decisions.md の DR-CP4-O-5 の (xi)、O-6、O-7、O-14、O-15、P-1、Q-1 の行（dev の実機の要約を含む）、S3 の 7 回目の記録と、追補 #4〜#7 の commit message を読んだ。凍結した G-case の材料での Graph の実行出力と .artifacts の下の出力は読んでいない。この版は S4b（S2 の S4 の placeholder を埋める commit）が束縛する bytes。"
+    },
+    {
+      "at": "2026-10-31",
+      "reason": "#757（DR-CP4-Q-1）の K＝6 の説明（「各側に IR を比べる sample を 24 以上残す最小数」）は、S3 の 7 回目の C2 の「最小の組数（24 以上）」の 24（組の数）と取り違えていた。側ごとの K＝6 だけでは組は最少 18 になる。#759（DR-CP4-Q-2）が IR を外した組の上限 6（SP_P4_IR_TIMEOUT_PAIR_LIMIT）を足して直した（S4 の builder の記録）。"
+    },
+    {
+      "at": "2026-10-31",
+      "reason": "S2 追補 #8（DR-CP4-Q-2）: frozen-diagnostics.mjs と diagnostic-runner.mjs を #759 の pin（sp-p4-ir-pair-limit）へ移し、組の上限 SP_P4_IR_TIMEOUT_PAIR_LIMIT を pin の bytes から読んで照合し、C2 の本文と受領書の読みを組の上限に合わせ、P-S2-6 の帰属を書いた。あわせて S4 の最終関門の P3-1、P3-2、P3-3 を S2 と validator に入れた。この行は S4 の builder が書いた（追補の作者の申告ではない）。"
+    },
+    {
+      "at": "2026-10-31",
+      "reason": "S4a(4)（S4 の builder、Claude の agent）: addendum 3 件と trace 2 件の review.conditions の C2 の文を組の上限に合わせ、通知の記録の所在を contracts の bf5b3799（訂正の節を足した版）にした。readingsChosenAfterDevObservation の sp-p4-ir-timeout-limit を組の上限を含む読みに直し、この行と上の 2 行を足した。値・測り方・閾値・fixture は変えていない。S4 の builder はこのために cp4-decisions.md の DR-CP4-Q-2 の行、通知の記録の訂正の節と #759 の harness の差分を読んだ。凍結した G-case の材料での Graph の実行出力と .artifacts の下の出力は読んでいない。S4a(3) の行の「この版は S4b が束縛する bytes」は S4a(4) で改めたので、S4b が束縛するのはこの S4a(4) の版。"
+    },
+    {
+      "at": "2026-10-31",
+      "reason": "旧 S4b（b7d7495034ee693e82b9a6e55bbcbfd433215012）の後に、凍結した材料で ④ SP-P4 の試行 sp-p4-1（2026-10-30、台帳の status completed、結果 passed。seed なしの R+IR の arm を seed の pin の段の前後の写しで比べる診断で、Graph arm は動かしていない）と、⑤ parity の試行 parity-1（同日、台帳の status incomplete-blocked。G-08/graph-index-unusable が blocked:index-state-holding、ほかの 11 variant は measured。parity は R と R+IR だけで Graph arm を含まない）が実施された（この行は S4 の凍結のやり直しの S4 の builder〔Claude の agent〕が書いた。追補の作者の申告ではない）。parity-1 の cold DB と測定の写しの read-only の読取から、完全な setup が製品の Freshness の未処理を cold DB に残し、測定の process がそれを処理して B と C を無効化する harness の欠陥が分かり（DR-CP4-T-1。sp-p4-1 の G-02/base の写しも同じ仕組みで汚れていた。DR-CP4-T-2）、harness の修正 DR-CP4-T-1〜T-5（枝 claude/cp4-freshness-settle）を生んだ。修正の途中で dev fixture の通し稽古（dev の完全な setup → parity → gold〔Graph arm を含む dev の preview〕、G-01 の負例 N2〜N4、SP-P4 の dev、trace の editing と browsing）を行った。成果物は worktree の .artifacts にあり repo に無く、dev の行列は記録上 harness の修正を担当した subagent の自己申告。凍結した G-case の Graph arm は一度も走らせていない。続いて凍結した 13 fixture の完全な setup の予行（run 名 rh-*、2026-10-31 01:14〜01:31Z、候補 fc7770fd67f24f974509fd7aad5e16ddebff1eb6、setup だけで Graph arm なし）を行い、13/13 が setup-complete、どの cold DB も Freshness の cursor が feed の head に届き、running の maintenance の run は 0。G-03/frontier-exceeded は maintenance の静止の待ちが 2 回待ち切れになり、止めずに開示した。T-4 の V-10 の READY の読み（決定 (a)）は、dev の DEV-HARBOR/graph-index-unusable の gold で READY が来ないことを見た後に integrator が決めた。ユーザーは 2026-10-31 に S4 の凍結のやり直しを確認した（contracts の docs/plans/nir1-cp4-records/user-confirmation-2026-10-31-refreeze.md、bd835621）。事実の出所は contracts の docs/plans/nir1-cp4-records/ の attempts/sp-p4-1.json、attempts/parity-1.json、sp-p4-1/README.md、refreeze-rehearsal-2026-10-31.md（e79ec8b4。予行の表はその記録のとおり）、user-confirmation-2026-10-31-refreeze.md と、cp4-decisions.md の DR-CP4-T-1〜T-5 の行。"
+    },
+    {
+      "at": "2026-10-31",
+      "reason": "S2 追補 #9（DR-CP4-P-5）と S4a'（S4 の凍結のやり直し。S4 の builder、Claude の agent）: S2 の pin を T-1〜T-5 の harness（b0df31f0、354b1ba6）へ移し、harness の定数（setup の FRESHNESS_SETTLE_WAIT_MS 60000・FRESHNESS_SETTLE_INTERVAL_MS 250、測定の FRESHNESS_SETTLE_LIMIT_MS 15000・FRESHNESS_SETTLE_INTERVAL_MS 100）と readyProbeOf を pin の bytes から読んで照合し、SR-14〜SR-16、freshnessSettle、readyProbe を S2 に書いた。readingsChosenAfterDevObservation に freshness-settle と ready-probe-not-applicable を足し、validator の READINGS_AFTER_DEV にも足した。addendum 3 件、trace 2 件、K6/4 の手順の v1 は事実が変わらないので bytes を変えていない。値・測り方・閾値・fixture は変えていない（待ちの上限と間隔は harness の定数の写しで、S2 の作者が選んだ値ではない）。S4 の builder はこのために cp4-decisions.md の DR-CP4-T-1〜T-5、S4-1〜S4-4、P-1〜P-4 の行（dev の実機と parity-1 の読取の要約を含む）、上の contracts の記録、harness の 4 file の差分を読んだ。parity-1/ の run-report.json と G-08_graph-index-unusable.blocked-record.json、sp-p4-1/ の sp-p4-receipt.json・head.json・run-report.json、.artifacts の下の出力、dev の run の log は開いていない。凍結した G-case の材料での Graph の実行出力は存在せず、読んでいない。S3 が追補 #9 と S4a' を見た記録は無い。この版は S4b'（S2 の S4 の placeholder を埋め直す commit）が束縛する bytes。"
+    },
+    {
+      "at": "2026-11-01",
+      "reason": "旧 S4b'（9f52e7da37b84603424d0b7e6ecee8e019d1c7c9）の後の事実（この行は 3 回目の凍結のやり直しの S4 の builder〔Claude の agent〕が書いた。追補の作者の申告ではない。日時は UTC の 2026-10-31）。④ SP-P4 は、候補 94bb9b83 の sp-p4-s5r-1 が G-03/base の without 側の IR の期限切れ 7/30 で C2 の側ごとの上限（6）を超えて [precheck] で止まり（contracts 1d42959e）、ユーザーが同じ上限での取り直しを確認し（7398dd6a）、候補 ed8e3fb9 の sp-p4-s5r2-1 も G-06/base の with 側の 7/30 で止まった（bf9c9260。取り直しは 2 回まで）。integrator が IR の期限切れの原因を調べ（a783d731、233384b8）、ユーザーが「製品側で IR の経路を短くする」を確認し（69603d64）、製品の IR の経路の短縮（DR-CP4-V-1、#768）を入れた候補 0b1984dd で sp-p4-s5r3-1 が passed になった（8 variant の差異 0、measured 480 件の IR の期限切れ 0。9e269c39）。続いて同じ候補と旧 S4b' で、⑤ parity-s5r3-1 が completed（12 variant が measured、前回 blocked の G-08/graph-index-unusable も measured。62472d4c）、Gold の gold-s5r3-1 が completed（13 variant が measured・valid。7c6d00ee）、診断の負例 K24-G01-N2〜N4 が 3 件とも established（254d86ce）、(b) trace の trace-editing-s5r3-1 と trace-browsing-s5r3-1 が 2 件とも完走したが受領書が invalid になった（51874b1a）。trace の無効の原因は harness の trace の経路の不備で、editing は観測の窓が閉じた後の末尾の Native の記録 1 件で整列が壊れ全行が defect row、browsing は K6/4 の F-6 の Revision 単位の一致の resolver が trace の経路に配線されていなかった（ほかに parseArgs の既定が凍結の fallback を隠し、最初の起動が [precheck] で止まった）。ユーザーは 2026-10-31 に「直して S4 を凍結し直し、全部やり直す」を確認し（contracts の user-confirmation-2026-10-31-trace-refreeze.md、8913f127。Gold と negative の観測の後の再凍結であることを示された上での確認）、正式の測定はローカルで行うことを確認した（user-confirmation-2026-10-31-measure-locally.md、68180464。先の確認のクラウドでの実行を置き換える）。harness の修正は DR-CP4-V-2〜V-4（枝 claude/cp4-trace-path-fix）で、integrator によれば独立レビューを 3 回受けて受け入れた（V-3 が 1 回目の P2-2 と P3、V-4 が 2 回目と 3 回目の P3 を反映）。旧 S4b' の下の run（上の SP-P4 の 3 回、parity、Gold、負例 3 件、trace 2 件）は台帳と contracts の記録に開示して残し、新しい S4（S4b''）の下で取り直し、新しい S4 の結果だけを使う（旧新から選ばない）。事実の出所は contracts の docs/plans/nir1-cp4-records/ の sp-p4-s5r-1/、sp-p4-s5r2-1/、sp-p4-s5r3-1/、parity-s5r3-1/、gold-s5r3-1/、negatives-s5r3-1/、traces-s5r3-1/ の README.md、上の 2 つの確認の記録、s4-revocation-2026-10-31.md と、cp4-decisions.md の DR-CP4-V-2〜V-4 の行（DR-CP4-V-1 は sp-p4-s5r3-1 の README の参照）。"
+    },
+    {
+      "at": "2026-11-01",
+      "reason": "S2 追補 #10（DR-CP4-P-6）と S4a''（3 回目の凍結のやり直し。DR-CP4-S4-6。S4 の builder、Claude の agent）: S2 の pin を V-2〜V-4 の harness（262be7a9 の renderer/cp4-trace-probe.tsx、527589b6 の trace-record.mjs、2854aa31 の followup.mjs、759a4679 の trace-runner.mjs）へ移し、traceRunnerReadings（TP-1〜TP-7）に DR-CP4-V-2〜V-4 の読みを、その limits に editing の失効 (i)、規則の時期、凍結の前の観測の開示を書き、s4StagesRule に (f) を足した。readingsChosenAfterDevObservation に trace-path-after-first-trace を足し、validator の READINGS_AFTER_DEV にも足した。graphRuntimeOutputObservedScope に旧 S4b' の下の観測の範囲を書き足した。addendum 3 件、trace 2 件、K6/4 の手順の v1 は事実が変わらないので bytes を変えていない。値・測り方・閾値・fixture・harness の定数は変えていない。S4 の builder はこのために cp4-decisions.md の DR-CP4-V-2〜V-4、S4-5、P-5 の行（正式の trace の observation.json と gold-s5r3-1 の G-02/base の子の read-only の読取の要約、dev の稽古の要約を含む）、上の contracts の README と確認の記録、s4-revocation-2026-10-31.md を読んだ。README には凍結した G-case の Graph arm の測定の要約（Gold と負例の観測の分布、trace の無効の内訳）が含まれる。受領書、run-report.json、observation.json、.artifacts の下の出力、dev の run の log は開いていない。S3 が追補 #10 と S4a'' を見た記録は無い。この版は S4b''（S2 の S4 の placeholder を埋め直す commit）が束縛する bytes。"
+    },
+    {
+      "at": "2026-11-01",
+      "reason": "旧 S4b''（557e683ccd884955e220f21bd15119f115995d29）の後の事実（この行は 4 回目の凍結のやり直しの S4 の builder〔B2b-2、Claude の agent〕が書いた。追補の作者の申告ではない）。旧 S4b'' と候補 86427ee5 の下で、④ SP-P4 と ⑤ の trace 2 件・parity・Gold・negative 3 件が走り（DR-CP4-S6-1 によれば、すべて attempt 1 で台帳 completed）、S6 の集計と S7 の報告で、CP-4 の Graph arm は可用性を満たしたと主張しない（HOLD）になった。理由は編集中の trace の失効と、Gold の K6/4 の pool の欠落 30/270 がすべて G-04/base だったこと（DR-CP4-S6-1、ユーザーの確認の記録 a7027915 の質問 4 の文）。ユーザーは編集中の失効について「案2:失効の範囲を絞る」の方向を確認し（contracts 57176fb1）、続いて X1-5 の形で起案を進めること（bcfb4b0d）と X1 /3 の内容（b70f5f6c）を確認し、X1-5（本文だけの保存と Chronicle の IR の Freshness では Graph の Index を dirty にしない。編集中の失効への対策）が #773 で master（8187fbfc）に入った。G-04 については、ユーザーの確認（4206df12、9bf7654b、02e2e680）を経て、IR に依存しない新しい版 v2（案 C）を作ることを確認した（a7027915。構成、規則文の改訂、K2/4 の適用範囲の 5 件目、結果への影響の開示と S7 での v1 と v2 の並記）。構成の選択は、v1 の前提（IR が g04-lio-landing を補完する）が実測で成り立たなかったことと旧 S4b'' の下の観測の要約を知った上で行い、IR を採らない前提を与えられた事実として設計した（設計 C の §1.3。DR-CP4-G4-1）。凍結前の再 probe は構造の条件だけを直した script で 1 回行い合格した（a27660e0）が、rv-unknown の Raw 0.4293 は条件 0.43 との余裕が 0.0007 と薄い（DR-CP4-G4-3）。独立期待値レビューは受入れ可（8857f618）、規則文の意味の独立期待値レビューは意味の不変（12a738ac。7635e880 の bytes について）、B1、B2a、B2b-1 の独立コードレビュー（f2ebdd98、33042487、294f708f）はどれも修正してから受入れ可で、指摘は反映した。旧 S4b'' の下の run は台帳と contracts の記録に開示して残し、S6 の集計と S7 の判定に入れず、新しい S4（S4b'''）の結果だけを使う。〔推測〕G-04 v2 は観測の後に作り直した case なので、1% の判定は Graph に有利な向きに動きうる（DR-CP4-G4-4 (3)）。事実の出所は cp4-decisions.md の DR-CP4-S6-1、G4-1〜G4-7、S4-7 の行、設計 C（docs/plans/nir1-g04-fixture-v2c-design-draft.md）と、contracts の docs/plans/nir1-cp4-records/ のうち builder が本文を読んだ user-confirmation-2026-11-01-g04-v2c-build.md（a7027915）、user-confirmation-2026-11-01-x1-5-direction.md（bcfb4b0d）、g04-v2c-b2a-code-review-2026-11-01/ と g04-v2c-b2b1-code-review-2026-11-01/ の README とレビューの本文。ほかの確認の記録（57176fb1、b70f5f6c、4206df12、9bf7654b、02e2e680）と、再 probe（a27660e0）・独立期待値レビュー（8857f618）・規則文の意味のレビュー（12a738ac）・B1 のレビュー（f2ebdd98）の記録は、hash と要旨を DR の行と contracts の commit の題から引いたもので、builder は本文を読んでいない。"
+    },
+    {
+      "at": "2026-11-01",
+      "reason": "S2 追補 #11（DR-CP4-P-7）と S4a'''（4 回目の凍結のやり直し。DR-CP4-S4-7。S4 の builder〔B2b-2〕、Claude の agent）: 失効の commit（d50b0a48）で旧 S4b'' の record を消して S2 を draft に戻し、3 つの addendum の新しい版（宣言、seed-pin、G-01 の setup）を独立コードレビューの記録で凍結し（c65e352d。status と review だけ）、S2 を G-04 v2 に pin し直した（daadd9f3。references.graphCaseFreeze を freeze.v2.json に、boundFiles と d1.addenda を新しい版に、d1.runs を 6 run に、K24-G04-N1、harness の 4 file を G-04 v2 の 4 つの pin に、g04RevisionReadings の開示、s4StagesRule の (g)）。readingsChosenAfterDevObservation に g04-v2-after-observation を足し、validator の READINGS_AFTER_DEV にも足した。graphRuntimeOutputObservedScope に旧 S4b'' の下の観測の範囲を書き足した。trace 2 件と K6/4 の手順の v1 は事実が変わらないので bytes を変えていない。閾値・Gold・pool・δ・F6／X5・fixture・harness の定数は変えていない。S4 の builder はこのために cp4-decisions.md の DR-CP4-S4-5、S4-6、P-5、P-6、S6-1、G4-1〜G4-7 の行（S6-1 と G4 の行には凍結した G-case の Graph arm の測定の要約〔pool の欠落、trace の失効〕が含まれる）、設計 C の §1.3、§6〜§9、contracts の user-confirmation-2026-11-01-g04-v2c-build.md と user-confirmation-2026-11-01-x1-5-direction.md（ほかの確認の記録は本文を読んでいない。前の行のとおり）、s4-revocation-9f52e7da-2026-11-01.md、g04-v2c-b2a-code-review-2026-11-01/ と g04-v2c-b2b1-code-review-2026-11-01/ の README とレビューの本文、sp-synthetic-detection-record.md の取り直しの規則の節と前後の数行を読んだ（r5-check-r5-1027/README.md は語の検索をしたが該当がなく、本文は読んでいない）。受領書、run-report.json、observation.json、.artifacts の下の出力、gold-s5r4-1/、traces-*、parity-*、negatives-*、s6-aggregation-s5r4/、s7-report-* は開いていない。S3 が追補 #11 と S4a''' を見た記録は無い。この版は S4b'''（S2 の S4 の placeholder を埋め直す commit）が束縛する bytes。S4b''' は、SP-N の記録の取り直しと、① の記録と K6/4 :317 の順についての integrator の判断の後に作る（DR-CP4-S4-7 の (A)(B)）。"
+    },
+    {
+      "at": "2026-11-02",
+      "reason": "S4b''' の前の独立レビュー（別の agent、Opus、read-only。対象 cedbd867..eae0c79d。contracts e42e99900f80a3e10f58702f6eaa884e3e478649 の g04-v2c-s4pre-review-2026-11-02/review-s4pre.md、SHA-256 de0ccae2…1176。判定 (b) 修正してから受入れ可、P1 なし、P2×3、P3×6）の反映（S4 の builder〔B2b-2〕、Claude の agent。builder はこの記録の本文を読んだ）。integrator の判断（DR-CP4-S4-7 の追記 2）：SP-N の記録と ① の記録は integrator が取り直す、K6/4 :317 の順からの逸脱は開示して進む（ユーザーには事前に確認していない。異議があれば止める）、trace は v1 のまま（K6/2 の手順 4）、宣言の addendum v2 の K2/4 :418 の記録にこのレビューを束縛する、dev の形の写しは pin しない。builder の変更：宣言の addendum v2 の review を書き直した（fdb1fc9b。sha256 は ec0f1b85… から bbe3379f…）。S2 の g04RevisionReadings.limits に (i)（K6/4 :317 の逸脱）を足し、(f)（flag、:418 の束縛）、(h)（trace の宣言の addendum v1 と K6/2 の手順 4）、s4StagesRule (g)（integrator の読み）を直し、validator の SP-P4 の source の検査を締め、開示の語を足した（5e0c5f05）。seed-pin v2 と setup v2、trace 2 件、K6/4 の手順の v1、harness の code は変えていない。この版は S4b''' が束縛する bytes の候補で、S4b''' は SP-N の記録と ① の記録の取り直しの後に作る。S3 がこの反映を見た記録は無い。"
+    },
+    {
+      "at": "2026-11-03",
+      "reason": "S2 追補 #12（DR-CP4-P-8）と S4a''''（5 回目の凍結のやり直し。DR-CP4-S4-8）。この行は S4 の builder（Claude の agent）が integrator の判断（DR-CP4-S4-8、P-8）を写して書いた。追補の作者の申告ではない。行ったこと：失効の commit（0d456ee2）で旧 S4b'''（60bf9dc4）の freeze record を消し、S2 を 179139b4 の bytes に戻した。harness の封印待ちを直した（8e8aea2e、独立コードレビューの反映 f31d99e0。g01-negatives.mjs、g01-negative-run.mjs、g01-negative-preview.mjs と試験）。G-01 の setup addendum v3（evals/nir1-g01/setup-addendum.v3.json）を草案 e112d2dc で書き、独立コードレビュー（contracts 0423cfe0）の指摘を 7b128636 と 38b464ea で反映し、bfc5a609 で凍結した（sha256 dd1fb8721e5cf084025e22e4912912c5da7685074380cc14d9d824ff57a8082c）。path を v3 に向け直した（ee43c197。frozen-k64-admission.mjs、test-support.mjs、frozen-k64-plan.test.mjs）。S2 追補 #12（383133bb、訂正 2cad25f3、独立コードレビューの反映 e2c23781）で、pin を移し替えた（s4-5-g01-reseal-current〔f31d99e0。g01-negatives.mjs、g01-negative-preview.mjs、g01-negative-run.mjs〕と s4-5-addendum-v3-paths〔ee43c197。frozen-k64-admission.mjs〕を足し、sp-p4-ir-timeout と g4-b2b1-addendum-v2-paths は ancestor の pin にした）。validator を v3 にした（OBSERVATION_PREP_FILES.setupAddendum、SETUP_ADDENDUM_ID、G01_RESEAL、sealPoints と records の完全一致の照合、383133bb と e2c23781）。S4a'''' では readingsChosenAfterDevObservation に seal-rule-after-blocked を足し、validator の READINGS_AFTER_DEV にも足し、graphRuntimeOutputObservedScope に旧 S4b''' の下の観測の範囲を書き足した。値・閾値・Gold・pool・δ・F6／X5・fixture・読みは変えていない。harness の定数（HARNESS_CONSTANTS の g01-negatives.mjs の 4 定数と G01_NEGATIVE_POLL_MS）の値も同じ（DR-CP4-P-8 の追記）。変えたのは mutation の後の B の封印の規則（v3 の afterMutationReadings.resealAfterMutation）だけで、その中身と選んだ経緯は readingsChosenAfterDevObservation の seal-rule-after-blocked に書く。trace 2 件、宣言の addendum v2、seed-pin v2、K6/4 の手順の v1 は bytes を変えていない。S4a'''' の builder（この行を書いた agent）は、cp4-decisions.md の DR-CP4-S4-8 の行と追記（第 1 段、追記 2、dev の予告の結果、追記 3）、DR-CP4-P-8 の行の冒頭と追記・追記 2、DR-CP4-S6-2 の行（凍結した G-case の Graph arm の測定の要約〔失効率、窓外率、pool の欠落、N2／N4 の blocked〕を含む）、DR-CP4-LPD-1 の行と追記、DR-CP4-S4-7 の S4b''' の結果の節、docs/plans/nir1-cp4-lapse-lane-design-draft.md（改訂 2）の見出しと語の検索で当たった行、v3 の status・review・reviewPlan・resealAfterMutation.limits、contracts の docs/plans/nir1-cp4-records/ のうち user-confirmation-2026-11-03-remeasure-plan.md（c7f02c7e、訂正 68953a67）、user-confirmation-2026-11-03-s4-5th-design.md（ac2e93d6）、user-confirmation-2026-11-02-lapse-hold-n2n4-blocked.md（5cefa6da）、user-confirmation-2026-11-03-lapse-next-steps.md（02a8555a）、s4-5th-v3-code-review-2026-11-03/README.md（0423cfe0）の本文と、diag-lpd-2026-11-02/README.md の冒頭と第 1〜5 回の結果の表の節を読んだ。diag-lpd の分岐・gate の counter・副作用・限界の節、review-v3.md と review-v3-recheck.md の本文、contracts 8edd6496 の本文は読んでいない。受領書、run-report.json、observation.json、.artifacts の下の出力、gold-*、traces-*、parity-*、negatives-*、s6-aggregation-*、s7-report-* は開いていない。前の段（harness の修正、v3、S2 追補 #12）の builder が読んだ範囲は、この行を書いた builder は確かめていない（DR-CP4-S4-8 の行の信頼境界の列は『読むのは git の object と repo の file、contracts の記録〔read-only。測定の受領書は読まない〕』と書く）。S3 が追補 #12 と S4a'''' を見た記録は無い。この版は S4b''''（S2 の S4 の placeholder を埋め直す commit）が束縛する bytes の候補。"
+    },
+    {
+      "at": "2026-11-03",
+      "reason": "S4a'''' で開示する限界（S4 の builder〔Claude の agent〕が DR-CP4-S4-8 (6)(8)、v3 の afterMutationReadings.resealAfterMutation.limits、DR-CP4-P-8 の追記 2、contracts ac2e93d6 から写した）。(1) 世代不変の分岐（sealBranch unchanged）の有効性は、製品の X1-5 の分類（本文だけの保存は同じ transaction で Chronicle だけを dirty にし、B の世代は上がらない。#773、8187fbfc）と Freshness の静止に依る。producer と sourceDigest／dependencySetDigest の照合は『同じ世代の行が mutation の前後で書き換わっていない』ことの検査でしかなく、B の入力が変わっていないことの保証ではない（v3 の limits (i)）。(2) 世代不変の分岐では『B が current』の意味が、『B が mutation の後に新しく作られ封印された』から『B が mutation の前と同じ世代のまま dirty でない』に変わる（(ii)）。静止は 1 回の開きで 1 回だけ待ち、Chronicle の build の後の再判定でも待ち直さない（(iii)）。(3) 開き直しで宣言が失われる製品の欠陥があると、N2／N3／N4 は宣言の失効と区別できない形で g01-mira が返らない。v2 の規則でも同じで、開き直しの後に宣言が残ることを確かめる段は足していない（(v)）。ユーザーは AskUserQuestion でこれを『限界として開示する (推奨)』と答えた（contracts ac2e93d6）。その後の 2026-11-03 に、ユーザーは integrator に『前に出てた、「開き直しで宣言が失われる」っていうのはどういうことですか？』と自由記述で質問した。integrator は、負例の『出ない』が本文の変更による宣言の失効と、開き直しだけで宣言が消える製品の欠陥とを区別できない限界だと説明し、選択（限界として開示）を見直すかと、dev で開き直しだけの確認をするかを尋ねた。この行を書いた時点で返答は無い。この経緯の出典は integrator から S4a'''' の builder への指示書で、builder が見た contracts の commit の題（8edd6496 まで）に、この質問の記録は無い。(4) validator が機械で照合するのは v3 の sealPoints と records の構造（完全一致）までで、prose（resealAfterMutation.rule、measurementPointDefinition、records.rule、limits の本文、reviewPlan）は照合しない。凍結の後は S2 の boundFiles[0] の sha256（S4b'''' で v3 の dd1fb8721e5cf084025e22e4912912c5da7685074380cc14d9d824ff57a8082c）が束縛する（DR-CP4-P-8 の追記 2）。v3 の reviewPlan は limits を (i)〜(vi) と書くが、limits は (i)〜(viii) である。v3 は凍結済みなので直していない（DR-CP4-P-8 の追記 2 の P3-4）。(5) v3 の limits (vii) によれば、X1-5（#773、8187fbfc）は旧 S4b'''（60bf9dc4）の基点に入っていたが、封印待ちの前提を X1-5 の下で確かめた記録は、v3 の limits (vii) が挙げる読んだ範囲（S4b''' の前の独立レビューの記録、作者の宣言、最終関門の記録）に無い。(6) K6/4 :317 の R5 の順からの逸脱は、ユーザーが新しい S4b'''' と新しい候補にも再承認した（contracts ac2e93d6。① の記録 56d4ec54 をそのまま使い、① の閉包の file を変えないことが前提）。(7) SP-N の検出力の記録（②'）は、test-support.mjs が ee43c197 で変わったので integrator が取り直す（DR-CP4-S4-8 (6)）。contracts には 8edd6496（2026-11-03 11:52 JST、題『SP-N の検出力の記録を取り直す（候補 ddccf426。test-support.mjs が ee43c197 で変わったため）』、sp-synthetic-detection-record.md と results-ddccf426.json を変更）がある。builder は題と変更 file の一覧だけを見て、本文と結果は読んでいない。S4a'''' は test-support.mjs を変えない。K6/4 の検出力の記録は、新しい候補が決まった後、再測定の前に取り直す（ユーザーの回答 contracts 02a8555a、DR-CP4-S4-8 (6)）。候補は S4b'''' の子で（DR-CP4-S4-8 (7) の (10)）、この行を書いた時点で S4b'''' は無い。"
+    },
+    {
+      "at": "2026-11-03",
+      "reason": "S4a'''' の追補（S4b'''' の前の独立レビューの反映。DR-CP4-S4-8 の実装後の追記 5）。この行は S4 の builder（Claude の agent）が integrator の指示書と contracts の記録から写して書いた。追補の作者の申告ではない。(1) 2026-11-03、ユーザーは integrator の説明（『開き直しで宣言が失われる』の限界と、選択肢〔このまま限界として開示する／選択を変えて C′ を足す／dev の確認を足す〕）に、自由記述で『安い代わりの方法を試してもらえますか？』と返した（contracts 55861126、docs/plans/nir1-cp4-records/user-confirmation-2026-11-03-reopen-declaration-dev-check.md。原文。AskUserQuestion の回答ではない）。integrator はこれを、dev の確認（本文を変えずに開き直しだけを行い、宣言が残るかを見る。CP-4 に数えない）の許可と読んだ。同じ記録の読みの 3 により、封印の規則（案 A′）、限界として開示する扱い（ac2e93d6）、v3 は変えていない。同じ記録は、結果が『開き直しだけで宣言が消える』なら止まって S4b'''' の前に判断を仰ぐと書く。前の行の限界 (3) の『この行を書いた時点で返答は無い』は、その行を書いた時点では真で、返答はその後に来た。(2) dev の確認の結果（contracts d58a7cad、dev-reopen-only-check-2026-11-03/README.md）：dev-lantern fixture、2 run（reopen-only-1、reopen-only-2）×3 sample。mutation をせずに開き直した後も、宣言は declared、effective: true、expiredBy は空で、宣言の DB の行（declarationId、bodyDeclarationToken、version、本文の version、canonicalDigest）は開き直しの前後で同一、sample は 2 run とも 3/3 が frameReached・graph-ready で target（dev fixture では cp4-dev-jars）が返った。直前の dev の予告（s45-preview-n2、同じ fixture と build）では、N2（同じ本文の再保存）の後の宣言は effective: false、expiredBy は content、N3・N4（restore）の後は none。README の読みは『開き直しだけでは宣言は消えなかった』『「開き直しで宣言が失われる製品の欠陥」の仮説（v3 limits (v)）を支持する観測は得られなかった』。同じ README の限界：dev fixture 1 つで 2 run×3 sample、凍結した G-case の材料ではない、N3・N4 の restore の経路だけを開き直しなしで分けた確認はしていない、N2 の失効が再保存の時点か開き直しの時点かは分けていない、製品の実装を読んだ確認ではなく観測。dev fixture での参考の確認で、CP-4 の結果に数えない。v3 の limits (v) は凍結済みの文面のまま残る。(3) S4b'''' の前の独立レビュー（判定 (b)。P1×1、P2×2、P3×6。記録は integrator の scratchpad の review-s4pre.md、SHA-256 49b41a7fc722ddde8d7f93f6120f12ae697e41887c6320d628c58cda7b018480。この行を書いた時点で contracts に置かれた記録ではない）の対応：P1-1（ユーザーへの未回答の問い）は (1) と (2) で閉じた。P2-1（K6/4 の R5 の順の開示が古い）は S2 追補 #13（565a1115）で、S2 の g04RevisionReadings.limits (i) に 665abc0f（2026-11-02 のユーザーの承認）と ac2e93d6 の再承認を書き足し、placeholders の S4:r5-check-record ほかの fill を書き直した。P2-2（G-01 の setup addendum v3 について K2/4 :418 の記録がどれかの明記）と P3-1（宣言の addendum v2 の :198 が setup addendum の v2 を名指す）は、S4b'''' で S2 の review.conditions に書く予定。(4) SP-N の検出力の記録の取り直し（contracts 8edd6496、候補 ddccf426）は、S4b'''' の前の独立レビューより前に行った（DR-CP4-S4-8 (5) の順と違う）。レビューは git diff --name-only ddccf426..HEAD（HEAD 19fbcb83）が規則の外の 4 file だけで、規則の 16 file が変わっていないことを確かめた。この行を書いた builder も 19fbcb83 で同じ 4 file を得た。S4b'''' の直前にもう一度確かめる。(5) ① の閉包の file の数は、r5-check-runner.mjs からの静的 import の解決で 42、setup-main-build.mjs が dynamic import で読む electron/scripts/build.mjs を足して 43。どれも 179139b4..HEAD で不変（レビューと integrator が別々に確かめた。この行を書いた builder も、レビューの道具 closure.mjs と git diff --name-only で 19fbcb83 の上で 42、dynamic の build.mjs、変更 0 を得た）。DR-CP4-S4-8 (6) と ac2e93d6 の『43 file』はこの数え方。(6) 作者の宣言の sha256 はこの行の追補で 07279a0e06577b11105c20f7876950a062f9b98931c4d8118f90d2e6c32062bc から変わる。S4b'''' の S4:author-declaration-sha256 はこの追補の後の値。この行を書いた builder が読んだのは、指示書、review-s4pre.md の全文、contracts の user-confirmation-2026-11-02-k64-r5-order.md（665abc0f）・user-confirmation-2026-11-03-reopen-declaration-dev-check.md（55861126）・dev-reopen-only-check-2026-11-03/README.md（d58a7cad）・user-confirmation-2026-11-03-s4-5th-design.md（ac2e93d6）・s4-5th-v3-code-review-2026-11-03/README.md の本文と、sp-synthetic-detection-record.md（8edd6496）の冒頭（目的と規則、実行、合成の記録の作り方の冒頭）。r5-check-record.json は git show の出力の SHA-256 だけを取った。dev の確認の summary.json・reopen-only-check.mjs・run.sh、results-ddccf426.json、review-v3.md と review-v3-recheck.md の本文、受領書、.artifacts の下の出力、gold-*、traces-*、parity-*、negatives-*、s6-aggregation-*、s7-report-* は開いていない。"
+    },
+    {
+      "at": "2026-11-07",
+      "reason": "S2 追補 #14（DR-CP4-P-9）と S4a（6 回目の凍結のやり直し。DR-CP4-S4-9）。この行は S4 の builder（Claude の agent）が integrator の指示書、cp4-decisions.md、PR #827 の本文、contracts の記録から写して書いた。追補の作者の申告ではない。行ったこと：失効の commit（8ac459d4）で旧 S4b''''（3734e501c456f3fef22ded01a0084be457a60c1a）の freeze record を消し、S2 を S4b'''' の直前の draft の形に戻した（placeholder 20 個、review は null、k64-procedure-v1-* の token 名は v2-* に直した）。K6/5（nir1-final-request-eval-proposal/5）の harness（PR #827。bf0b4f75、f24dc704、26993142、e6abddd2、94d3e133。constants.mjs の K65_FREEZE、手順のファイル draft-3 と v2、admission.mjs の head.k65 と G-01 の診断 run の経路、receipt.mjs、followup.mjs、quality-verdict、pubg16-e2e-run.mjs ほか）と、C7（#826、master a1492815）を取り込んだ枝の上で、S2 追補 #14（6aad102d）が contracts.k65 と確認の記録、v2 の値の理由、TP-1 の C7 の読み、診断 run G01-E2E、k65Readings、s4StagesRule の (i) を S2 に写した。S4a ではこの宣言（この行と次の行、graphRuntimeOutputObservedScope への 1 節、readingsChosenAfterDevObservation への 3 つの reading）と validator の READINGS_AFTER_DEV、宣言の試験だけを変えた。S4a は harness の file、pin、S2 の JSON を変えていない。値・閾値（K6/5 が確認した D、B、Hybrid p95 の上限を除く）、Gold、pool、δ、F6／X5、fixture、読みは変えていない。trace 2 件、宣言の addendum v2、seed-pin v2、G-01 の setup addendum v3、K6/4 の手順の v1 は bytes を変えていない（git diff cbf33077 HEAD --stat -- evals/nir1-graph evals/nir1-g01 scripts/quality/nir1-graph-eval/procedure が、observation-prep.v1.json の変更、freeze record の削除、procedure の draft-3 と v2 の新設だけを示すことで確かめた。HEAD は S4a の commit の前）。S4a の builder（この行を書いた agent）は、cp4-decisions.md の DR-CP4-S6-3 の行（正式の再測定 s5r6 の要約を含む）、DR-CP4-LAPSE-1〜4、DR-CP4-QV-0 の見出し、DR-CP4-S4-8 と P-8 の追記、irw-decisions.md の DR-IRW-1〜3 の行、PR #827 の本文と C7（#826）の commit の本文、harness の file のうち trace-record.mjs の C7 の部分・followup.mjs の親の窓の照合・observation-prep.mjs の差分、contracts の docs/plans/nir1-cp4-records/ のうち user-confirmation-2026-11-07-k65-graph-eval-procedure.md（07fc80ec）、k65-freeze-record.md（109eb523）、sp-synthetic-detection-record.md（8edd6496）、K6/5 の draft（96c657cf）の改訂履歴・緩和の一覧・変える点の表の一部、irw3-procedure-draft-2026-11-07.md の §4.1・§5・§6 と末尾の「ユーザーの決定」、dev 専用の枝（claude/cp4-lp-diag）の lpd-large-db-begin-2026-11-07.md（c9b1397c）と k65-dev-rehearsal-2026-11-07.md（92763b25）の本文を読んだ。受領書、run-report.json、observation.json、.artifacts の下の出力、s6-aggregation-s5r6/ と s7-report-s5r6/ の本文、diag-lpd-2026-11-02/ の本文、gold-*、traces-*、parity-*、negatives-*、dev の run の生の出力は開いていない。K6/5 の draft の本文の全体、irw3 の起案の §1〜§4（C7 の設計の本文）、harness の PR #827 の全差分も読んでいない（差分の読みは上に挙げた範囲）。S3 が S2 追補 #14 と S4a を見た記録は無い。この版は S4b が束縛する bytes の候補ではなく、S3 の独立レビューを受ける版（S4b の前に S3 の反映の追補が入りうる）。"
+    },
+    {
+      "at": "2026-11-07",
+      "reason": "S4a（6 回目）で開示する限界（S4 の builder〔Claude の agent〕が DR-CP4-S4-9、S2 の k65Readings.limits、contracts の K6/5 の確認の記録と irw3 の起案の末尾から写した）。(1) K6/5 は観測の後の改訂で、合格基準の緩和（R-1〜R-5：窓内の D、親の IR の締切、子の IR の deadline、Hybrid p95 の上限 65.04→94.2 ms、「D の後の Graph」の違反の境界）を含む。ユーザーは緩和であることを質問の文で示された上で確認した（contracts 07fc80ec。2 回目の質問「確認する (推奨)」。1 回目は識別子を名指さず確認として扱わない）。旧 S4b''''・候補 cbf33077 の正式の測定（DR-CP4-S6-3）は K6/4 の下で失効 0/201、表示の欠落 1/201、Gold の pool の欠落 0/270 で、規則は HOLD を指さなかった。K6/5 の契機は DR-IRW-1〜3（製品の D を 10.84→40 ms にした）で、K6/5 はそれを契約に取り込む。s5r6 の結果を見た後に D と p95 の上限を緩めたことは変わらず、結果が緩和の選択に影響していないとは言い切れない。T_late は 100 ms のまま、1％・2 件の物差しは変えていない。(2) DR-CP4-LAPSE-2 は追加の正式な再測定を製品を変えるときだけ手順 R0〜R8 で測るとした。今回の版は R1 を満たせず、ユーザーは問 3 で LAPSE-2 の例外として正式の測定を始めることと C7 を入れることを了解した（contracts の irw3-procedure-draft-2026-11-07.md の末尾の「ユーザーの決定」。AskUserQuestion の回答で、確認の台帳の形の記録ではない）。(3) C7（#826）は整列の防御を緩め（record の無い begin を整列の失敗にしない）、同時に外した親を失効 (i) の i-chronicle-stop として数え、混入の検査を当てる。「外す条件を満たす begin には Native の record が無い」は code と dev の観測からの読みで、Native の record に印は無く、外した begin の Chronicle の停止の理由は renderer の値から区別できない。decisions に DR-CP4-C7 の行は無く、DR-CP4-P-9 が写した。(4) G-01 の診断 run（g01-e2e-diagnostic）は admission の新しい経路で、新しい authority の候補なので許す範囲を絞った（G-01 の凍結 fixture の読込みが返した object だけ、診断の run だけ、評価 build の .node の起動だけ。判定に数えない）。実機の run は dev の予行 1 回で、G-01 の setup receipt は s5r6 のものを写して使った。(5) 凍結の前に、integrator だけが見る dev の観測を 3 つ取り（Chronicle の遅れの診断 12／1,200、大きい DB の計測 30/30、K6/5 harness の予行 C1 の後の停止 1/603 ほか）、手順の選択（C7 の細部、G-01 の扱い、候補の選び方）に効きうるものとして開示する。判定・集計・閾値の選択に使わない（DR-CP4-LPD-1 の (4)）。どの観測がどの選択にどの程度効いたかは分けて記録しておらず、効いた可能性は排除できない。(6) #826 を単独で master に入れたので、master の pin の検査が followup.mjs で赤になった（git log -1 origin/master -- followup.mjs が pin の commit と違う）。S4b で pin を取り直す（DR-CP4-S4-9 の一覧）まで、pin の bytes の試験の 4 件が落ちる。(7) K6/4 の R5 の照合の run（①。contracts 56d4ec54）の閉包 42 file のうち、179139b4 から admission.mjs、constants.mjs、followup.mjs、procedure-file.mjs、receipt.mjs が変わった。ユーザーの再承認（contracts ac2e93d6）は「① の閉包の file を変えないことが前提」だったので、K6/4 :317 の順からの逸脱の再承認は今の閉包に及ばない。SP-N の合成の検出の記録（8edd6496）の規則の file も ddccf426 から 5 file が変わり、K6/4 の検出力の記録も取り直しが要る。S4a ではどれも取り直しておらず、①の閉包の変更が ① の結果を変えるかは確かめていない。S4b の前に取り直し、新しい確認が要るかを決める。(8) 旧 S4b''''・候補 cbf33077 の下の run は S6 の集計と S7 の判定に入れず、新しい S4 の結果だけを使う。S4a''''、v3、旧 S4b'''' までの限界（宣言の喪失の限界、K6/4 :317 の順の逸脱 など）は、この宣言の前の行のとおり残る。"
+    },
+    {
+      "at": "2026-11-07",
+      "reason": "S4a の追補（S2 追補 #15。S3 の 8 回目の指摘の反映。DR-CP4-S4-9 の S3 の反映の追記）。この行は S4 の builder（Claude の agent）が integrator の指示書（S3 の指摘 B1、M1、M2、minor の写しを含む。写しは docs/plans/nir1-cp4-records/s3-review-8-k65-observation-prep.md）、contracts の確認の記録、cp4-decisions.md から写して書いた。追補の作者の申告ではない。S3（Opus の agent）は head 280ff921（追補 #14、S4a）を見て blocker 1、major 2、minor を指摘した。直したもの：(B1) C7 と G-01 の admission の新しい経路は、S2 追補 #14 と S4a の時点で、手順の起案（irw3）の問 3・問 5 の指示を「ユーザーの決定」「了解した」と書いていたが、起案の指示はユーザーの確認ではなかった。ユーザーは S3 の後の 2026-11-07 に C7（LAPSE-2 の例外を含む）、G-01 の admission の経路 g01-e2e-diagnostic、R5 の記録の再利用の維持を AskUserQuestion で確認した（contracts 0600ec041259f66607907587ea237f23b97c57e7。SHA-256 c9083e81613e56a4c0a9bb92cb687ee43ff5446d5278159f2dadc6df2d6f4674。R5 の再利用は別に 6b47c177fb9c424f6a4fcfe2caba0bfb5c213a6d、SHA-256 a62d8a9b76de2b9e6a141cbdbfc614e7f85f47e9eaa41bc283713826258aebea）。この宣言の readingsChosenAfterDevObservation の c7-after-dev-observation と g01-e2e-diagnostic-decision の chosenBy を上の確認を根拠に書き直した。上の行（revisions の 2026-11-07 の 2 行）の「問 3 で…了解した（…確認の台帳の形の記録ではない）」「ユーザーは問 3 で LAPSE-2 の例外として…」は、その時点の事実の記述として消さず、この行が置き換える。(M1) R5 の記録の再利用は 6b47c177 と 0600ec04 の質問 3 で、閉包の変更と製品の変更を示した上で確認された。① の閉包は静的 42＋dynamic import 1＝43 file（上の行の「42 file」は静的の数だけ）。① の順は K6/5 の変える点 7（/5 の bytes）で読むと満たす。① の候補 179139b4 の後の製品の変更（#777、#782、#793、#797、#802、#811、#814、#817、C1〔#824〕。seed の規則の file nir1GraphSeed.ts は不変）を S2 の k65Readings.limits (g) に開示した。(M2) 検出力の記録（SP-N と、K6/4 に K6/5-N1〜N4、P1、C7 の例を足したもの）は S4b の中で取り直し、S2 の placeholder S4:sp-synthetic-detection-record と新しい S4:k65-detection-record が指し、正式の入口の門が commit の bytes と祖先関係を確かめる。(minor) 上の行の限界 (5)「dev の観測を 3 つ」は、LAPSE-4 の隙間 3 の dev の診断（DR-CP4-LAPSE-4。contracts の diag-lpd-2026-11-02/gap3-*）と QV-1 の s5r6 の p95 を含めて 5 つ。R-4（p95 の上限 94.2 ms）を選ぶ前に s5r6 の p95（R+IR arm 55.30 ms、Graph arm 31.50 ms）を見ていたので、選択に効いた可能性は排除できない。p95 を判定する quality-verdict（quality-verdict.mjs、quality-verdict-cli.mjs）は閉包の外で bytes の pin が無い。限界 (6)「master の pin の検査が followup.mjs で赤になった」は、a1492815 では followup.mjs だけでなく trace-record.mjs も pin から外れている（#826 が変える 2 file）。S4a の追補は S2、validator（TP-1 の C7 の語、G01-E2E の notCountedAs の全 7 名、確認の記録の SHA-256 と commit、frozen のときの review.userConfirmations、K6/5 の凍結の commit が祖先にあることの門）と試験を足した（変異つき）。harness の file、pin、手順のファイル、freeze record は変えていない。この追補の builder が読んだもの：S3 の指摘の写し、contracts の user-confirmation-2026-11-07-k65-c7-g01-r5.md と user-confirmation-2026-11-07-k65-r5-reuse.md の本文、user-confirmation-2026-11-07-k65-graph-eval-procedure.md の SHA-256（git show のみ）、cp4-decisions.md の DR-CP4-LAPSE-4 と DR-CP4-P-9／S4-9 の行、K6/4 :317 と K6/5 の変える点 7 の行、observation-prep.mjs の関連部分、① の閉包の計算（git show による静的 import の解決。179139b4 と 280ff921 で同じ 43 file）。受領書、.artifacts の出力、diag-lpd-2026-11-02/ の本文は開いていない。S3 は反映後の bytes を見ていない。"
+    },
+    {
+      "at": "2026-11-07",
+      "reason": "S4b の前の取り直し（S2 追補 #15 の後。DR-CP4-S4-9）。この行は S4 の builder（Claude の agent）が書いた。追補の作者の申告ではない。行ったこと：(1) origin/claude/nir1-contracts を merge commit で取り込み（166b0640。K6/5 の凍結 07fc80ec、確認の記録 0600ec04 と 6b47c177、R5 の記録 56d4ec54、SP-N の前の記録 8edd6496 が祖先になった。変わったのは docs/plans/ の下だけ）。(2) bytes の pin の取り直し（8159f083。K6/5・C7・G-01 の診断が変えた harness の 14 file を 7 つの新しい pin に移した。harness の file は変えていない。PENDING_S4_PINS を外した）。(3) C7 の試験に irStatus だけを変える variant を 2 つ足した（1d58a1eb。検出力の変異 C7-irStatus が最初の run で生き残ったため。製品の code と harness の規則の file は変えていない）。(4) SP-N と K6/4・K6/5・C7 の検出力の記録を候補 1d58a1eb で取り直した（3675c50e の docs/plans/nir1-cp4-records/k65-detection-2026-11-07/）。SP-N は 23 変異すべてが表どおりに落ち（exact 23）、K6/4・K6/5・C7 の記録は K6/5・C7 の 23 変異のうち 21 件を検出し、2 件は置換しても判定が変わらない等価の変異（試験が落ちないことが期待）だった。期待の行は変異の前に決めたものではなく、最初の run の観測から写した（記録の限界 1）。どちらも node の試験と読込み時の置換だけで、Graph の実行出力、受領書、.artifacts の出力、diag-lpd-2026-11-02/ の本文は開いていない。この builder が読んだもの：検出力の run の結果の JSON と TAP の要約（試験の題と件数、変異ごとに落ちた試験の題）、git diff --name-only の出力、contracts の確認の記録の SHA-256（git show のみ）。S3 は追補 #15 以後の bytes（この宣言の追補、pin の取り直し、検出力の記録）を見ていない。値・閾値、Gold、pool、δ、F6／X5、fixture、trace の file、読みは変えていない。"
+    },
+    {
+      "at": "2026-11-08",
+      "reason": "S2 追補 #16（DR-CP4-P-10）と S4a（7 回目の凍結のやり直し。DR-CP4-S4-10）。この行は S4 の builder（Claude の agent）が integrator の指示書、cp4-decisions.md〔DR-CP4-K66-1、QV-2、QV-3〕、contracts の記録〔K6/6 の確認と凍結の記録、品質判定 v2 の確定の記録、dev の予行の記録〕、K6/6 の draft から写して書いた。追補の作者の申告ではない。行ったこと：失効の commit（1e0200b7a419e0e713ca15d6e52b2bbe14ffe523）で 6 回目の S4b（63bc9b903d5b7dbba3533ea32da9bdd7fe649861）の freeze record を消し、S2 を draft（placeholder 21 個、review は null）に戻した（63bc9b90 と 18d8f07d の git revert -n。衝突なし）。取り込んだ枝：K6/6 の harness と品質判定 v2 の実装（PR #840、枝 claude/k66-harness、head 7652a86e2252eec55a22143921c33f81a481e48c。00f9c999、1fdeed6f、dda975bc、6342a02d、720509a7、bf5ec217、57c13dc5、99699dda ほか。品質判定の quality-verdict.mjs と quality-verdict-cli.mjs は pin の外で、実装の commit は 7652a86e に固定し、この追補と S4a は変えない）。S2 追補 #16（fb9973e4）：contracts.k66（K6/6 の bytes、確認の記録 56fb4fad、凍結の記録 d69c000b）、k66Readings（限界 (a)〜(j)）、s4StagesRule の (j)、promotion の K6/6 の例外、placeholder の fill の 7 回目の読み、validator と試験（変異つき）。bytes を変えていないもの（git diff 63bc9b90 HEAD で確かめた）：evals/nir1-g01/setup-addendum.v3.json、declaration-addendum.v2.json、trace-editing.v1.json、trace-browsing.v1.json、seed-pin-addendum.v2.json、手順のファイル v2（procedure/k64-procedure.v2.json。review は 6 回目の S3 の記録 f186d10b のまま。S3 の 9 回目の反映でも変えていない）、freeze.v2.json、Gold・G-case の fixture、trace-record.mjs、K64_VALUES、CONTRACTS.k64。製品のコードはこの列に含めない：この枝（PR #840）の commit（merge を除く）は製品を変えていない（git log --first-parent --no-merges e3721221..HEAD -- src electron src-tauri が 0 件）が、枝の基点の master e3721221 には 6 回目の S4b（63bc9b90）の後の製品の変更が入っており（#828〜#831。18 file）、その後の master の取り込み（8caecc7f）で #832〜#841 のうち製品の file を変えた PR（#832、#833、#834、#836、#837、#839、#841）も入った（git diff --name-only 63bc9b90 HEAD -- src electron src-tauri は 51 file）。63bc9b90 から HEAD までで製品が変わっていないわけではない（S2 の k66Readings.limits (k) に開示した。S3 の B1-2）。この builder が読んだもの：K6/6 の draft（git show のみ。冒頭、緩和の一覧、批准、改訂の履歴、変える点、変わる harness の file の表、確かめられなかったこと、確認の扱い。threat model、受入れ、範囲の節と鮮度の印の句の節は読んでいない。SHA-256 58c634fa… の一致は確かめた）、確認の記録と凍結の記録、品質判定 v2 の確定の記録と確定版の冒頭・§0 の関係箇所、dev の予行の README と予行 6 の本文（予行 1 と 2 は見出しと表の一部だけ）、cp4-decisions.md の DR-CP4-K66-1・QV-2・QV-3 と DR-CP4-P-9／S4-9 の行、observation-prep.mjs の関連部分、① の閉包の計算（git show による静的 import の解決。179139b4 と HEAD で同じ 43 file）、pin の bytes の照合。読んでいないもの：s6r1 の受領書・集計・品質判定の本文、Gold・凍結の fixture の本文、.artifacts の出力、diag-lpd-2026-11-02/ の本文。S3 の 9 回目は K6/6 の追補（S2 追補 #16 と S4a）を見て changes-required を返した（contracts 2ee32ac1）。この行と S2 はその指摘を受けて直した（下の 3 行目）。S3 は反映の後の bytes を未だ見ていない。"
+    },
+    {
+      "at": "2026-11-08",
+      "reason": "S4a（7 回目）で開示する限界（S4 の builder〔Claude の agent〕が DR-CP4-S4-10、S2 の k66Readings.limits、contracts の K6/6 の確認の記録・凍結の記録・品質判定 v2 の確定の記録・dev の予行の記録から写した）。(1) K6/6 は観測の後の改訂で、合格基準の緩和（R-6：準備の句の読み替え、R-7：stamp0-missing の親を ② を条件に数える）を含む。s6r1（旧 S4b〔6 回目〕・候補 a2309b95 の正式の測定。Gold の定常状態の pool の欠落 163/270 で HOLD）の受領書・集計・品質判定と、独立検査・独立レビューを見た後に規則を選んだので、結果が選択に影響していないとは言い切れない。ユーザーは緩和と示された上で確認した（contracts 56fb4fad。回答「確認する (推奨)」。2026-11-07 の回答 1e6ede44 と e704f28f は起案の指示と選択で、確認ではない）。D・B・Hybrid p95 の上限・T_late・1％・2 件、手順のファイル、follow-up の数え方は変えていない。(2) R-7 の実効：② は今の harness では合流した stamp0-missing の親を独立に落とさず、実効は unavailable を除くだけ。数える根拠はコードの読み（実機未確認）。品質の FAIL の条件（窓内に合流して Graph が表示に寄与した親が first-render の条件を欠くと、Scene の一覧が同じでも FAIL。1% の許容は効かない）と、親の寄与の記録が欠けた親は X10 の欠落に数えられるだけで FAIL にならない残余（parentContributed）を、ユーザーは質問の文で示された上で確認した。(3) FR-1〜FR-8、N-a〜N-d、品質の FAIL の判定の条件、harness の表、dev の予行の形は、起案者が integrator の指示とレビュー（Opus、Sonnet の 4 観点、Fable の最終 pass。どれも完全な盲検ではなかった）を受けて置いたもので、ユーザーの選択を経ていない。(4) dev の予行 1〜6 の全回を contracts 8eb23fa6 に写した。確認の前の予行 1〜5（予行 3→4→5 で dev の fixture を直して取り直した。予行 5 の FR-7 125/125 を見て確認に出した）と確認の後の予行 6（harness 7652a86e。FR-7 130/130）は判定に使わない。ただし、予行の結果が K6/6 の文面と harness の形の選択に効いた可能性は排除できない。ユーザーへの確認の質問は予行 5 の結果だけを示し、予行 3 が止める条件（30/130 > 1/30）を超えたことと dev の fixture の直し（予行 3→4→5）は質問の文に無かった（確認の記録の経緯と dev の予行の記録にだけある。S3 の B2-2）。dev 枝 claude/k66-harness-proto は未 push。(5) 品質判定 v2（pin の外）は観測の後に確定し、integrator が決めた（ユーザーの確認の対象ではない）。v1 に対して、v2 の D2・D3 は s6r1 の条件 5 の (a) の fail を消す方向に働く緩和である（ユーザーの問 2 の選択。確定版 §0）。草稿から確定版への差分は明確化・狭める側に加えて、草稿 D4 の字義からの除外が 1 つある（C5 の前半。R+IR の arm の最上位の requeries の行を対象から外す。今の runner は requeries を [] に固定しているので今は効かない）。C3（記録の無い子を pass とする案）は入れなかった。v2 の起案者が見たもの：s5r6 と s6r1 の判定、s6r1 の Gold の受領書の G-08 の 5 variant の sample、fixture の forbiddenSceneIds・blockedCandidates。D3 (d) の実装は予行 5 の G-08/chronicle-index-unusable の予告の FAIL を見た後に入った（S3 の B1-4）。D3 (d) の「最新」の Revision の読みは起案者が置いた読みで、確認ではない。実装の 2 file は bytes の pin の外で、実装の commit は 7652a86e に固定し、v2 の §0 の検査が束縛する。remote 側の時刻は repository activity で、PushEvent は取得時に未確認。(6) 旧 S4b（6 回目）・候補 a2309b95 の下の run（s6r1 ほか）は S6 の集計と S7 の判定に入れず、新しい S4 の結果だけを使う。s6r1 は HOLD のまま。(7) ① の R5 の記録の閉包 43 file のうち、179139b4 から admission.mjs、availability.mjs、constants.mjs、followup.mjs、join.mjs、procedure-file.mjs、receipt.mjs の 7 file が変わった。ユーザーの確認 6b47c177 は 6 回目の S4 と K6/5 の下の正式の run に限り、閉包の 5 file の変更を示した上のものだったので、availability.mjs と join.mjs の変更と K6/6 の下の run には及ばない。再承認はユーザーの確認 82119012（contracts。2026-11-08。「前回の記録を使う」）で得た。その質問は閉包の 7 file の変更を示したが、#828〜#831 の製品の変更は示さなかった（S3 の B1-1、B2-3）。製品の変更は seed の規則の file にも G-case の fixture にも触れないという読みは integrator と S3 の reviewer のもの。SP-N の合成の検出の記録（規則の file 6 つが変わった）と K6/4・K6/5・C7 の検出力の記録（規則の file 9 つが変わった）も取り直しが要る。K6/6 の検出力の記録（k66-detection-2026-11-08）も、本体と追補 1 は候補 dda975bc・720509a7 の後に followup.mjs と quality-verdict*.mjs が変わったので今の bytes に対して取られておらず、取り直して S4:k66-detection-record が束縛する（S3 の B1-3）。S4a ではどれも取り直しておらず、閉包の変更が ① の結果を変えるかは確かめていない。bytes の pin（17 file）も S4b の前に取り直す。(8) G-01 の診断 run の runner（pubg16-e2e-run.mjs）が head を書くようになった（admission の許す範囲は変えず、authority を足さない）。実リポジトリの git での書き出しは dev の予行 6 で 1 回確かめただけ。(9) 前の限界（宣言の喪失の限界、K6/4 :317 の順の逸脱、6 回目の S4a の限界 (1)〜(8) など）は、この宣言の前の行のとおり残る。"
+    },
+    {
+      "at": "2026-11-08",
+      "reason": "S3 の 9 回目の独立レビュー（K6/6。contracts docs/plans/nir1-cp4-records/s3-review-k66-2026-11-08.md、commit 2ee32ac1b4f88638319673535e657244200c1ef4、SHA-256 24f0f791f2aee0bbdcc0b4e2706d0068fdeb4ac1cab649d485d7b02b19402543。head 68bce44d。changes-required、B1 4・B2 3・B3 4）の指摘の反映（S2 追補 #17。DR-CP4-P-10／S4-10 の追記 2）。この行は S4 の builder（Claude の agent）が指示書と S3 の記録から写して書いた。追補の作者の申告ではない。S3 の記録は agent の報告で、ユーザーの確認ではない。直したこと：(1) 前の 2 行の誤りを直した（上の 1 行目の「製品のコードは変えていない」に当たる書き方を事実に、2 行目の (4)(5)(7)）。(2) B1-1：ユーザーの確認 82119012 を S2 の contracts.k66.confirmation.additional、validator、frozen の review.userConfirmations、k66FormalRows、fill、DR に入れた。(3) B1-2・B2-3：63bc9b90 からの製品の変更（#828〜#831、18 file）を S2 の k66Readings.limits (k) に開示した（#828・#829 は R-7 の根拠に関わりうる。82119012 の質問はこれらを示していなかった）。(4) B1-3：新しい placeholder S4:k66-detection-record（placeholder は 22 個）。(5) B1-4：品質判定 v2 の開示を確定版の正本に合わせた（D2・D3 は v1 に対する緩和、C5 の前半は字義からの除外、C3 は入れなかった）。(6) B2-1：手順のファイル v2 は変えず、validator が S2 の review.record と v2 の review の一致を求めていた規則を直した（S2 の review は 9 回目の S3 の記録を引く）。(7) B2-2：確認の質問が予行 3 の止める条件の超えを示していなかったことを書いた。(8) B3-1〜B3-3：FR-1〜FR-8 の要旨、G-01 の診断の head、検出力の期待の行の「観測」の読み。S3 は反映の後の bytes・取り直した記録・S4b を見ていない（B3-4）ので、反映の後に S3 の再確認を置く（統合者が依頼する）。品質判定の実装の 2 file、手順のファイル、trace の file、trace-record.mjs、K64_VALUES、CONTRACTS.k64、Gold、凍結の fixture、製品のコードは変えていない。この builder が読んだもの：S3 の記録の全文、確認 82119012 の記録、品質判定 v2 の確定版、K6/6 の draft の変える点 3、cp4-decisions.md の DR-CP4-P-10・S4-10、observation-prep.mjs の関連部分、git の log・diff（製品の変更の範囲）。読んでいないもの：s6r1 の受領書・集計・品質判定の本文、Gold・凍結の fixture の本文、.artifacts の出力、#828〜#831 の差分の本文（commit の題と body、名前だけの diff）。"
+    },
+    {
+      "at": "2026-11-08",
+      "reason": "master と contracts の取り込み（S3 の 9 回目の再確認の推奨の順の ②③④。DR-CP4-P-10／S4-10 の追記 4）。この行は S4 の builder（Claude の agent）が指示書と git の事実から写して書いた。追補の作者の申告ではない。行ったこと：origin/master（918d3def。#841 の merge）を merge commit 8caecc7f で、origin/claude/nir1-contracts（1c821c4b。S3 の 9 回目の再確認の記録を含む）を merge commit 0f050d74 で取り込んだ。取り込みで衝突はなく、品質判定の実装 2 file（quality-verdict.mjs、quality-verdict-cli.mjs）、手順のファイル（procedure-file.mjs、procedure/）、scripts/quality/nir1-graph-eval と scripts/quality/nir1-graph と evals/nir1-graph と evals/nir1-g01 は取り込みで変わっていない（git diff が空）。contracts の 56fb4fad、d69c000b、8b2a5daf、5dc4ca39、8eb23fa6、82119012、2ee32ac1、1c821c4b は HEAD の祖先になった。取り込みで入った製品の変更（#832、#833、#834、#836、#837、#839、#841。#835 は docs だけ）を S2 の k66Readings.limits (k) とこの宣言の 1 行目に足した。#832 と #839 は R-7 の根拠と stamp0-missing の頻度、first-render の準備の回数に関わりうる。この builder が読んだもの：PR の題・body・commit ごとの file 名と git diff --name-only。読んでいないもの：#832〜#841 の差分の本文、s6r1 の受領書・集計・品質判定の本文、Gold・凍結の fixture の本文。取り込んだ bytes は S3 が見ていない（S3 の再確認は取り込みの前の head ec981eb3 を見た）ので、S4b の review.conditions に書く。検出力の記録 5 組の取り直しと pin の取り直しは行っていない。"
+    },
+    {
+      "at": "2026-11-16",
+      "reason": "S2 追補 #18（DR-CP4-P-11）と S4a（9 回目の凍結のやり直し。DR-CP4-S4-11）。この行は S4 の builder（Claude の agent）が統合者の指示書、DR-DBC-7、contracts の記録、fusion-eval-data の db-stage1-pr3-2026-11-15/ の記録から写して書いた。追補の作者の申告ではない。行ったこと：(1) DR-DBC-7 に dev gate の結果を追記した（3d2bfc24。訂正 ae715392）。(2) 失効の commit（2a28e1a2c940ccf2b553c62f90cde074e87ac97a）で 7 回目の S4b（f2f99b13e18bcf4dd84ff6778de56189a3e1ef9b）の freeze record と manifest の行を消し、S2 を draft（placeholder 22 個、review は null）に戻した（4180bc35 と f2f99b13 の git revert -n。衝突なし。ユーザーが個別に確認した。contracts 7a03eaf92a98eef4b4444bcbfda7f88c31f5e4e2）。(3) S2 追補 #18（訂正 27ea444d は (l)(1) の pin の file を HEAD の 23 file に直した。5c51ca73ff099b0b9fd5610fd3e946049301319f）：contracts.k67、k67Readings（限界 (a)〜(l)）、s4StagesRule の (k)、promotion の K6/7 の例外、placeholder 23 個、validator と試験（変異つき）。(4) S4 の枝の中身（基点 master 3948eeb2）：DB 段 1 の PR-3（6e264035、f9d93b4c、098e9db3、176c88e7、4e71d100。61 file）とそのコードレビューの修正（2f434310、4734794c）、項目 B（a4e26ea7。merge c58bc480）、項目 C（d1b21a16、22e2fc29、c3262f49、13080b8e、533018d9、db7c1234、98bc09d4、19bf11a2、977d30be。merge 73e80716）。品質判定 v3 の実装 3 file（quality-verdict.mjs、quality-evidence-items.mjs、quality-verdict-cli.mjs）は pin の外で、実装 commit は db7c1234 に固定し（K67_QUALITY_VERDICT_V3）、この追補と S4a は変えない（git log -1 で db7c1234 のままであることを確かめた）。〔S2 追補 #19 で更新〕S3 10 回目の B1-2 で判定 file を字義に合わせて直し、実装 commit を 11d5e430 に取り直した（3 つ目の行）。(5) bytes を変えていないもの（git diff --name-only f2f99b13 HEAD で確かめた。evals/nir1-g01 と evals/nir1-graph で変わったのは S2 と freeze record〔削除〕だけ）：setup-addendum.v3.json、declaration-addendum.v2.json、trace-editing.v1.json、trace-browsing.v1.json、seed-pin-addendum.v2.json、手順のファイル v2（procedure/k64-procedure.v2.json）、Gold・G-case の fixture。製品のコードは不変ではない：f2f99b13 から HEAD までに src／electron／src-tauri は 445 file が変わった（git diff --shortstat。master の 126 commit〔DB 段 1 の PR-1・PR-2 と WAL の先払い〔DR-DBC-3・5・6〕ほか。PR-3 は master に無い〕と、この枝の PR-3・項目 B・項目 C）。builder はこの 445 file の中身を読んでおらず、件数だけを書く（7 回目の B1-2 の「製品のコードは不変」の誤りを避ける）。(6) pin の赤：observation-prep.test の 8 件が落ちる（setupReadings.source.pins の bytes と SOURCE_PINS 5 件、新しい閉包の file evidence-fields.mjs に pin が無い 2 件、origin/master〔3948eeb2 から eb1d4ad3 に進んだ〕が祖先でない 1 件）。S4b の前の pin の取り直しと master の取り込みで解消する。(7) ① の R5 の閉包：179139b4 と 4e71d100 は 43 file、HEAD は 44 file（evidence-fields.mjs が足された。git show による静的 import の解決）。179139b4 から変わった file は 11 file（10 file と evidence-fields.mjs）。ユーザーの確認 7a03eaf9 は 10 file を示したので、11 file 目は確認の範囲を満たさなかった（S4a の時点）。その後ユーザーは 44 file・11 file を示されて「11 file で前回の記録を使う」を選んだ（contracts 7361041f。S2 追補 #19 で写した）。この builder が読んだもの：統合者の指示書、s4a-draft.md（read-only の調査の下書き。その【確認】は draft の調査による。builder が再確認したもの：K6/7 の bytes と contracts の記録の SHA-256 と commit〔git show と sha256sum〕、失効の revert、判定 3 file の git log、閉包の再計算、f2f99b13 からの evals の差分）、K6/7 の凍結の bytes（contracts b9559a22。長い行は行頭の 1000〜1800 字までしか読んでいない。冒頭の最終確認で決めること、冒頭の開示、緩和の一覧、前書きの起案の経緯と改訂の履歴、dev の予行、確かめられなかったこと、決めた点、確認の扱い。読んでいない：変える点の表、受入れ・threat model の置換、本文に入れないもの、最終確認の質問文の案、確認までの手順）、品質判定 v3（contracts 160f5fa5。冒頭、改訂の履歴、§0 と節の見出し。限界 (h) の文言は §2.0・§8 の 7・9・§11 を grep で確かめた。§2 の 4 件の定義の本文と §3〜§12 の全文は読んでいない）、contracts の確認の記録（K6/7 の確認の記録、refreeze-9th-and-r5、dev-gate、pr3-q5-q7、item-c、k67 の freeze record は全文）、DR-DBC-7（gate・持ち越し・試験の追補・項目 C の開示）、impl-verify.md、item-c-impl.md、revisions.md の末尾、pr-body-draft.md、dev gate 3 回の README・summary.txt・table.txt と dev-shape の受領書 1 件（hd-g03h2。凍結の受領書ではない）、probe-gc の README、R-10 の記録、followup.mjs の firstRenderOf 周辺と join.mjs の classifyJoin、observation-prep.mjs と試験の関連部分、constants.mjs の K67_FREEZE。読んでいないもの：s6r1・s7r1・s7r2 の受領書・集計・品質判定（K6/7 の冒頭の開示の数字を写しただけ）、Gold・凍結の fixture の本文、.artifacts の出力、diag-lpd-2026-11-02/ の本文、PR-3 の Rust のコード（DR と impl-verify の要約だけ）、項目 C の実装コード、v3 の §2〜§12 の本文、K6/7 の変える点・受入れの節、製品の 445 file。S3 は K6/7 の追補（S2 追補 #18 と S4a）を未だ見ていない。"
+    },
+    {
+      "at": "2026-11-16",
+      "reason": "S4a（9 回目）で開示する限界（S4 の builder〔Claude の agent〕が DR-CP4-S4-11、S2 の k67Readings.limits、K6/7 の凍結の bytes、contracts の記録、DR-DBC-7 から写した）。(1) K6/7 は観測の後の改訂で、合格基準の緩和 5 つ（R-8：unavailable の親を ② を通れば数える〔2026-11-07 の問 2 で選ばなかった数え方〕、R-9：stamp の記録が無い親を ② だけで決める、R-10：S0≠S1 の Stale で合流しなかった親が worker で答えて合流しうる〔製品の挙動の変更。DR-CQD-8 の窓を registration の preflight 以降に狭める〕、R-12：k62SteadyStateInWindow の stamp の一致の要求を外す、R-13：K6/6 の畳みの消去で主な理由が「なし」だった trace が「その他」になる 1 組。R-11 は欠番）を含む。s6r1・s7r1・s7r2 の受領書・集計と PR-3 の read-only の調査を見た後に規則を選んだので、結果が選択に影響していないとは言い切れない。R-12 は k62 の regime〔candidate の証拠が欠けた summary〕では判定に届く（k67Readings.limits (a)。S3 10 回目の B2-5）。R1 でない候補には当てはまらない〔推測〕。ユーザーは緩和と示された上で確認した（contracts b9559a22。選択の記録 5bbd6ebb と f628efb2 は確認ではない）。D・B・Hybrid p95 の上限・T_late・1％・2 件、手順のファイルは変えていない。(2) FR-8 の stale の検査を削除した（代替は無い）。(3) R-8 の実効は、合流していれば実質無条件で数えること。根拠は K6/7 の本文とコードの読みで、実機では確かめていない。(4) FR-3 の ②-1〜②-3、N-e〜N-h、N3b′ほか、攻撃 23′〜25′・32′・33、変える点 7 の形は、起案者と統合者が Opus の独立レビューを受けて置いたもので、ユーザーの選択を経ていない部分がある。7a〜7d は選択の段で伺わず最終確認の質問文で示した。(5) s6r1・s7r1・s7r2 は K6/6 の下の run で、/7 の判定に使わない。s7r2 の合格は PR-3 の後の候補に持ち越さない（Q7）。(6) 独立レビューは完全な盲検ではなかった。1 回目は K6/7:225 が「起案者の結論は渡さない」と書く（起案側の申告）が、依頼文は残っておらず確かめられない（S3 10 回目の B2-2）。(7) dev の gate は base→head の差が PR-3 だけではなく、PR-3 単独には帰せない。3 回目（静かな時間帯、HDD、各 side 4 run）は stall が 0 対 0、幅の外の超過 3 件（+6.0、+0.2、+0.9 ms）と逆向きの外れがあり、ユーザーは「悪化なしとして進める」と回答した。registration の窓 W と begin→query は未測。head の hd-g03h2 の ownerReady の確認に drift_at_query 1 の記録がある（3 回目の質問はこの 1 件を示さずに伺っていた。7361041f の再回答は「判断は変えず、重なった commit だけ調べる」。調査の結論は限界 (g)：maintenance の依存検証の再試行の commit が有力で、drift の枝は Graph を返さない〔コードで確定。worker が見落としたときの requalify は読んでいない〕）。R-10 は real worker の dev 試験で 1 回だけ（head は Available、base は Stale）。(8) 品質判定 v3（pin の外）は fixture と README から決めたが、s7r2・s7r1 の観測の後に起案した。観測の後に変えた読みは 1 点（22e2fc29：raw-excerpt-unchanged の世代の関係を＋1 から「＞」に）。ほかに fail を hold に動かす読みが 1 点ある：読めない行の hold（コードレビュー由来の db7c1234。観測の後ではない。字義にある）。path 単位の hold（S3 10 回目の B1-2 が見つけた）は 11d5e430 で『evidenceId で行を引く』形に直したが、製品の Evidence ID が Entity 単位で Revision をまたいで重なるため、fail→pass・fail→hold・hold→fail の 3 つの差が残っていた（S3 の再確認の必須 1。開示が無かった）。S2 追補 #20 で字義（v2 C2・v3:87 の edge 単位の対応）に合わせ、fixture の relation を入力に足して edge ごとに自分の Revision の行で判定する形に直した（閾値・定義は変えていない）。残る差は、Revision を引けない edge の hold（edge-revision-unresolved）で、新しい hold の code。これが fail を hold に動かす 2 点目で（1 点目は db7c1234）、凍結の fixture に整合した受領書では到達しない（候補が必ず 1 本）。表示側の hash が食い違う edge の revision-of-path-unresolved の hold（既存の性質）は限界 (h) に書いた（S2 追補 #21）。実装の commit は 1dd6fb35（S2 追補 #20。それまでは 11d5e430、db7c1234）。(9) PR-3 の harness は await_request 経由の ②-2 の試験が無く、削除前の checkout での Stale の実測と lifecycle script は未実施で、verify:quality は S2 追補 #18 の時点で未実行（S4a の push の前に実行する）。(10) 項目 B は検査器の正規表現を強める方向で、pin の対象 file の bytes が変わった。(11) 項目 C の harness は受領書に範囲・hash・ID・件数だけの field を足し、平文の混入を拒む規則を入れた（保存範囲は拡げない）。新しい閉包の file evidence-fields.mjs に pin が無い。(12) S4b の前に残る取り直し：bytes の pin、検出力の記録 6 組、R5 の記録の使用（① の閉包が 44 file・変更 11 file に広がったことは 7361041f で確認済み。凍結の直前の再計算は残る）。(13) master と contracts の取り込み（②③）で入る製品の変更は S4 の枝の HEAD に含まれず、S3 も見ていない。取り込みの後に ④ の開示で足す。(14) setup が maintenance の実行中に DB を写しうる（k67Readings.limits (n)）：S2 追補 #20 で harness を直した（DR-CP4-L-27。ユーザーの回答 contracts 337ff239。setup は maintenance が静止した閉じた workspace からだけ cold DB を写し、静止しなければ開き直し、尽きたら止まる。測定の入口も running／retry の予定のある cold を弾く）。dev で確かめた（1 回目の確認では開き直しの経路を通らず、S2 追補 #21 で dev 専用の枝により開き直しの経路を 2 回、dev-shape の g03 で通した。凍結の fixture では走らせていない）。preempt の連鎖そのもの（A′、DR-MP-8）は別の lane の課題として残る。前の限界（7 回目の S4a の (1)〜(9) ほか）は変わらず残る。"
+    },
+    {
+      "at": "2026-11-16",
+      "reason": "S2 追補 #19（S3 の 10 回目の反映。DR-CP4-P-11／S4-11 の追記 1）。この行は S4 の builder（Claude の agent）が統合者の指示書、S3 の記録、contracts の確認の記録、drift の調査の記録から写して書いた。追補の作者の申告ではない。S3（10 回目。Opus の agent。read-only。head 55885c62）は changes-required（B1 3、B2 7、B3 8）を返した。記録は contracts の docs/plans/nir1-cp4-records/s3-review-k67-2026-11-16.md（commit 4aa34626d42d67d692e591188c6ad95d0a280178、SHA-256 fba38a31130057959eee7dd6447619a7ffbd8604712130a802284702baa28d28）で、agent の報告でありユーザーの確認ではない。S3 は反映の後の bytes・取り直した pin・検出力の記録・S4b を見ていないので、反映の後に再確認を置く（B3-8）。対応：B1-1 contracts 7361041f（R5 の 11 file の再確認と gate の drift の再回答）を additional の 5 行目、K67_CONFIRMATION_RECORDS、frozen の review.userConfirmations、(l)(3)・fill・(k)、DR に写した。B1-2 判定 file を字義に合わせて直し（行単位。11d5e430）、K67_QUALITY_VERDICT_V3.implementationCommit を取り直した。B1-3 §2.3 の field の読みを限界 (m) に書いた。B2-1 K67_S3_REVIEW を新設し review.record の要求を K6/7 の側に替えた（K66_S3_REVIEW は歴史の行）。B2-2 (f) を事実に直した。B2-3 DR-DBC-7 の根拠と null の書き方を直した。B2-4 宣言と注釈の「2 点」を 1 点＋1 点に直した。B2-5 R-12 の k62 の regime を (a) に足した。B2-6 drift の調査を S4b の前に終えた（結論：重なった commit は maintenance の依存検証の再試行の開始が有力。drift の枝は Graph を返さず〔requalify は読んでいない〕、古い Graph を返す経路は見つかっていないので止まる条件に当たらない）。B2-7 run の入口は assertObservationPrepFormal の前半だけであること、S4b で「frozen の S2 が HEAD で正式の門を通る」試験を戻すこと（frozen のときは skip を許さない）を s4StagesRule の (c)(k) と DR-CP4-S4-11 に書いた。B3 は B3-1（作者の宣言の SHA-256 の変遷）、B3-2、B3-3、B3-4、B3-5（試験の skip を frozen のときは fail に）、B3-6、B3-7 を直すか記録し、B3-8 は (k) の再確認で受ける。追加の開示：setup が maintenance の実行中に DB を写しうる件を限界 (n) と DR-DBC-7 に書いた（正式 run でも起こりうる。worker が検出して Stale になる側。別の lane の課題）。この builder が読んだもの：S3 の記録の全文、contracts 7361041f の確認の記録の全文、drift-ownerready.md の全文。読んでいないもの：製品の Rust・N-API・renderer のコード（drift の結論は調査の記録の引用で、コードは読んでいない）、品質判定 v3 の §2〜§12 の全文。bytes を変えていないもの（git diff で確かめる）：閾値、Gold、fixture、契約の bytes、手順のファイル v2、trace、K6/7 の bytes。"
+    },
+    {
+      "at": "2026-11-16",
+      "reason": "S2 追補 #20（S3 の 10 回目の再確認の反映と setup の静止。DR-CP4-P-11／S4-11 の追記 2）。この行は S4 の builder（Claude の agent）が統合者の指示書、S3 の再確認の記録（fusion-eval-data の s3-review-10-recheck.md。agent の報告でユーザーの確認ではない。changes-required、必須 1・推奨 7）、setup の静止の設計（setup-quiesce-design.md）、contracts の確認の記録（337ff239）から写して書いた。追補の作者の申告ではない。対応：必須 1 は統合者の決定（案 A。字義に寄せる直しでユーザーの確認は要らない）で、utf16-range の判定を fixture の relation を入力に足して edge 単位の対応にし（1dd6fb35。実装 commit の定数を取り直した。remote の時刻は push の後に取った）、(i) fail→pass、(ii) fail→hold、(iii) hold→fail の 3 つの差を無くした。推奨 1〜7 はすべて直した（観測の後の読みの注釈、k62 の regime の宣言の側、drift の結論の範囲〔drift の枝は Graph を返さない。requalify は読んでいない〕、remote 時刻の記録の commit を 40 桁で書くこと、(a)〜(n) のコメント、引けない edge の hold の開示、DR に再確認が 11d5e430 の独立レビューにあたる旨）。setup の静止：ユーザーの回答（contracts 337ff239 の user-confirmation-2026-11-16-setup-quiesce-and-pubg-a.md、SHA-256 ad89ebfb…）に従い、DR-CP4-L-27 の『記録だけ』を『止める』に変えた（案 B を主、最後の枝を案 A の stop、測定の入口に案 C）。pin 対象の harness の file（frozen-setup-driver.mjs、workspace-db.mjs、setup-receipt.mjs）が変わった。dev で 1 回確かめた（開き直しの経路は実機では通っていない。fake の試験で確かめた）。この builder が読んだもの：S3 の再確認の記録の全文、setup の静止の設計の全文、contracts 337ff239 の記録の全文（SHA-256 を bytes から再計算して一致）、判定 3 file と frozen-setup-driver.mjs・workspace-db.mjs・setup-receipt.mjs・launcher.mjs・session.mjs の関係箇所、製品の Rust の attempts／runs の schema（migrate.rs の列）と maintenance_lifecycle.rs の retry の書き方。読んでいないもの：製品の起動時の復旧が作る retry の行の実物、requalify の全体、品質判定 v3 の §2〜§12 の全文。bytes を変えていないもの：閾値、Gold、fixture、契約の bytes、手順のファイル v2、trace、K6/7 と v3 の bytes。"
+    },
+    {
+      "at": "2026-11-16",
+      "reason": "S2 追補 #21（S3 の 10 回目の 3 回目の確認の反映。DR-CP4-P-11／S4-11 の追記 3）。この行は S4 の builder（Claude の agent）が統合者の指示書、S3 の 3 回目の確認の記録（fusion-eval-data の s3-review-10-recheck2.md。agent の報告でユーザーの確認ではない。changes-required、必須 1・推奨 5）、dev の確認の記録（setup-quiesce-dev.md）から写して書いた。追補の作者の申告ではない。対応：必須 1（setupReadings の reopen.quiesce、freshnessSettle.setup の maintenanceStillWhen・coldDbRunningRuns・coldDbRetryPending、receiptFields の readBack.maintenance・quiesce、validator の定数、DR-CP4-L-24・T-5 の行を、39b89bc3 の後の挙動に揃えた。静止の枠は L-24 の閉じた集合の外の別枠）、推奨 1（開き直しの経路を dev 専用の枝で 2 回実機で通した。限界 (n)。凍結の fixture では走らせていない）、推奨 2（限界 (h) に、表示側の hash が食い違う edge の revision-of-path-unresolved の hold を書いた。前回の記録は実物に無かった）、推奨 3（開き直しが Index metadata を動かしたとき止まる試験）、推奨 4（dev の記録の誤りの訂正。S4 の外の file）、推奨 5（fail→hold の数え方。edge-revision-unresolved が 2 点目で、凍結の fixture では到達しない）。S3 の 3 回目の確認は 1dd6fb35 の差分を読んだ独立のレビューにあたるが、依頼文に builder の結論が入っていたので完全な盲検ではない（v3 §10 の 3 の『起案者の結論は渡さない』との差）。次の確認は結論を渡さない形にする。読んでいないもの：製品の Rust・N-API・renderer のコード、requalify の全体、品質判定 v3 の §2〜§12 の全文。bytes を変えていないもの：閾値、Gold、fixture、契約の bytes、判定 3 file（1dd6fb35 のまま）、手順のファイル v2、trace、K6/7 と v3 の bytes、frozen-setup-driver.mjs・workspace-db.mjs・setup-receipt.mjs。"
+    },
+    {
+      "at": "2026-11-16",
+      "reason": "S2 追補 #22（S3 の 10 回目の 4 回目の確認の反映。DR-CP4-P-11／S4-11 の追記 4）。この行は S4 の builder（Claude の agent）が統合者の指示書、S3 の 4 回目の確認の記録（fusion-eval-data の s3-review-10-recheck3.md。agent の報告でユーザーの確認ではない。ok-with-notes、必須 0・推奨 7）、dev の確認の記録（setup-quiesce-dev.md）から写して書いた。追補の作者の申告ではない。S3 の 4 回目の確認の依頼文には builder の結論が入っていなかった（ただし確認の対象の S2・宣言・DR には結論が書かれていて、reviewer はコードと実物を読んだ後に記述を読んだと記録している）。S3 の 3 回目の確認の必須 1・推奨 1〜5 はすべて閉じていた。対応：推奨 1（限界 (n) の古い『起動時の復旧が作る行の実物は見ていない〔推測〕』を、qzo1 で 1 件見た〔推測ではなくなった〕に直した）、推奨 2（freshnessSettle.setup.maintenanceStillAt に quiesce の地点を足した。validator と試験も）、推奨 3（plannedRetryGraceMs に定数名 plannedRetryGraceConstant＝RETRY_DISPATCH_GRACE_MS を添え、validator の spec と試験で固定した。値 5000 は frozen-setup-complete.test.mjs が harness の定数に固定し、S2 の値とも照らす。MAINTENANCE_QUIESCE_REOPENS・MAINTENANCE_QUIESCE_WAIT_MS・RETRY_DISPATCH_GRACE_MS を HARNESS_CONSTANTS〔pin の bytes から読む〕へ移すのは S4b の前の pin の取り直し〔⑥〕のときに行い、今は literal で持つ。そのとき『pin の bytes に無い』の説明も直す）、推奨 4（dev の記録の 2 点：run は 67cf9453 の未 commit の作業木に hook を当てて走り、後に 11c12fb9 として commit した〔patch は同じ bytes〕。受領書の signalled の signal は SIGTERM の名で出るが、dev の kill は常に SIGKILL を送り、app.close() を 1 ms 待ってから SIGKILL で止める。S2 の限界 (n)、setup-quiesce-dev.md、DR-DBC-7 を直した）、推奨 5（観測の後に選んだ読みに setup-quiesce-after-dev の行を足した。validator の READINGS_AFTER_DEV も。静止の定数と止め方は hd-g03h2 の drift を見た後に置き、dev の 3 回の後に変えていない。向きは止まる側）、推奨 6（k67Readings.status と s4StagesRule に #21 と 4 回目の確認を足した）、推奨 7（『dev の受領書は通らない』を『この検査の対象外』に直し、S2 の readBack.maintenance・freshnessSettle.setup.rule・限界 (n)(3) と revisions[37] の (14) の『測定の入口も弾く』に『frozen の受領書』を添えた。限界 (n) の中の小見出しを (a)(b)(c) からア・イ・ウに替えた）。宣言の行の扱いを 1 通りにした：revisions[37]（S4a の限界の行）だけが生きた行で、限界の最新の状態を写して直す。それを除く過去の行は書き換えず、訂正は新しい行に書く。S2 追補 #21 が書き換えた revisions[39]（S2 追補 #20 の行）の括弧書き『この項は実物に書かれていなかった』は元に戻した（その訂正は revisions[40] と DR 追記 3 が持つ）。DR の側は、追記の表の旧い行を当時の記述として残し新しい行が置き換える（追記 3 が追記 2 の表をそうした）。『dev の受領書は通らない』の言い回しだけは、その日付つきの追記の中で直した（事実の言い換え）。読んでいないもの：製品の Rust・N-API・renderer のコード、requalify の全体、品質判定 v3 の §2〜§12 の全文。S3 は S2 追補 #22 の後の bytes、取り直した pin、検出力の記録、S4b を見ていない。bytes を変えていないもの：閾値、Gold、fixture、契約の bytes、判定 3 file（1dd6fb35 のまま）、手順のファイル v2、trace、K6/7 と v3 の bytes、frozen-setup-driver.mjs・workspace-db.mjs・setup-receipt.mjs。"
+    },
+    {
+      "at": "2026-11-16",
+      "reason": "9 回目の S4 の段取り ②（origin/master の取り込み）・③（contracts の取り込み）・④（開示）。この行は S4 の builder（Claude の agent）が統合者の指示書と git の事実から写して書いた。追補の作者の申告ではない。行ったこと：② origin/master（f4fe9f25。#918 の merge）を merge commit d73e2986 で取り込んだ（3948eeb2 から 7 commit〔#912〜#918〕。衝突なし。git fetch の後に ls-remote の 40 桁を取って merge した）。③ origin/claude/nir1-contracts（1d372660）を merge commit 92ca2e24 で取り込んだ（衝突なし。docs/plans/nir1-cp4-records の 262 file と docs/plans/nir1-pubg-records の 1 file だけ）。b9559a22、ba1e1a05、160f5fa5、fd1f69ce、f7ea87a6、7a03eaf9、235e0c67、7361041f、4aa34626、337ff239、1d372660 と contracts の head が真の祖先であることを git merge-base --is-ancestor で 1 つずつ確かめた（どれも終了コード 0。HEAD 自身ではない）。確かめたこと：取り込みで scripts/quality/nir1-graph-eval、scripts/quality/nir1-graph、scripts/quality/nir1-packing、evals/nir1-graph、evals/nir1-g01、判定 3 file（git log -1 は 1dd6fb35 のまま）、maintenance の lifecycle／runtime（src-tauri/crates/grimodex-db の narrative_extraction）、electron/main は変わっていない（git diff が空）。pin 対象の harness の file（frozen-setup-driver.mjs、workspace-db.mjs、setup-receipt.mjs）も S2 追補 #22 の前と同じ bytes。製品の起動時の復旧が変わらなかったので、開き直しの経路の dev での取り直しは行っていない。製品の変更：② で入ったのは 82 file（src 77、electron 4、src-tauri 1。docs を除く）。AI ヘルプ（#912〜#915。chat・settings・commands・help・prompts・locales、electron/shared の ipcContract と agentSettingCatalog、grimodex-ai の tool 名の試験）、PUB-G #48（#917。graph_tests.rs と fetchRelatedScenes.nir1.test.ts の試験だけ）、profile-egress の左下の表示（#918）。#916 は K6/7 の確認の台帳への取り込み（docs だけ）。読んでいないもの：82 file の中身（件数と file の一覧、harness・maintenance・Graph の経路の file が変わっていないことだけを git diff で確かめた）。settings の store・ipcContract の変更が起動や測定の process の経路に触れないかは確かめていない〔推測〕。取り込んだ bytes は S3 が見ていない。pin・検出力の記録の取り直しは未実施。"
+    },
+    {
+      "at": "2026-11-16",
+      "reason": "S2 追補 #22 と段取り ②③④ の行の訂正（push の後の点検。DR-CP4-P-11／S4-11 の追記 4・5 の訂正も含む）。この行は S4 の builder（Claude の agent）が書いた。追補の作者の申告ではない。訂正：(1) revisions[41] の『値 5000 は frozen-setup-complete.test.mjs が harness の定数に固定し、S2 の値とも照らす』のうち、S2 の値と harness の定数（RETRY_DISPATCH_GRACE_MS、MAINTENANCE_QUIESCE_REOPENS・MAINTENANCE_QUIESCE_WAIT_MS）の照合は observation-prep.test.mjs が行う（frozen-setup-complete.test.mjs は 5000 の固定だけ）。(2) revisions[41] の『revisions[37] だけが生きた行』は、統合者の指示の字義（never edit に従い、書き換えた revisions[39] は元に戻し、訂正は新しい行に書く）からの逸脱で、builder の読みである（統合者の確認を経ていない）。revisions[39] は元に戻し、67cf9453 の bytes と完全に一致することを確かめた。revisions[37] は生きた行として直した（S2 追補 #21 の (14)、段取り ④ の (13)、S2 追補 #22 の (14)）。字義どおりなら revisions[37] も S2 追補 #21 の前の bytes に戻して新しい行で訂正する。(3) revisions[42]（段取り ②③④）に足す：S2 の pin の 84 path と、② で変わった file（git diff --name-only 3948eeb2 f4fe9f25）に重なりは無い。② で変わった scripts/quality の file（impact-map.mjs、eval-fixtures.mjs）を、graph の評価の harness の試験でない .mjs は import していない（native-architecture.mjs が impact-map.mjs を許可リストの path として名指すだけ）。① の R5 の閉包 44 file は再計算していない（⑦ で行い、11 file の外が変わっていたら止まって伺う）。nir1-packing/final-request の試験は 291 件中 290 件成功（1 skip）、architecture.test は 37／37（取り込みの後）。(4) readingsChosenAfterDevObservation の setup-quiesce-after-dev の chosenBy を直した：案 B・A・C の組み合わせは設計文書（agent の起案）の推奨で、ユーザーが問 1 で『今回の S4 に入れる (Recommended)』を選んだ。『統合者が案を決めた』という書き方は誤りだった。開き直し 2 回・待ち 60 s・猶予 5 s の値は設計文書に無く、builder が置いた（その値を誰が決めたかの記録は無い）。(5) DR の追記 5 の『origin/master が祖先でない』の 1 件の扱いを直した（消えたが、同じ試験が次の assert で落ちて失敗は 8 件のまま）。読んでいないもの：製品の Rust・N-API・renderer のコード、取り込んだ 82 file の中身。S3 は S2 追補 #22 の後の bytes と取り込んだ bytes を見ていない。bytes を変えていないもの：閾値、Gold、fixture、契約の bytes、判定 3 file（1dd6fb35 のまま）、pin 対象の harness の file。"
+    },
+    {
+      "at": "2026-11-16",
+      "reason": "9 回目の S4 の ⑤ の前の訂正（統合者の指示。DR-CP4-P-11／S4-11 の追記 6）。この行は S4 の builder（Claude の agent）が統合者の指示から写して書いた。追補の作者の申告ではない。訂正：(1) revisions[37]（S4a の限界の行）を、never edit の規則に従い、068cf3a6 の時点の bytes に戻した（git show 068cf3a6 の同じ行と完全に一致することを確かめた）。直前の行（revisions[43]）の (2) が『字義どおりなら revisions[37] も S2 追補 #21 の前の bytes に戻して新しい行で訂正する』と書いた部分を、この行で行った。戻したことで revisions[37] から消えた書き換えは 2 つで、いずれもここで訂正として残す。(a) revisions[37] の (13) は戻した後は『master と contracts の取り込み（②③）で入る製品の変更は S4 の枝の HEAD に含まれず、S3 も見ていない。取り込みの後に ④ の開示で足す』という、②③ の前の時点の書き方になる。これは今は古い。②③④ は行った（origin/master f4fe9f25 を d73e2986 で、contracts 1d372660 を 92ca2e24 で取り込み、製品の変更 82 file〔#912〜#918〕を開示した）。事実は revisions[42]（段取り ②③④）と k67Readings.limits (l)(5) が持つ。(b) revisions[37] の (14) は戻した後は『測定の入口も running／retry の予定のある cold を弾く』という書き方になる。正しい範囲は、この検査（maintenanceQuiet）が当たるのは fixture.kind が frozen のときだけで、dev の受領書はこの検査の対象外である（S2 の receiptFields と DR-CP4-P-11／S4-11 の追記 4 の表）。(2) 開き直しの値（2 回、待ち 60 s、猶予 5 s）は、setup の静止の設計文書（setup-quiesce-design.md）に無く、builder が置いた値である。この値を採ることは統合者が決めた：worker／owner／終了処理／lifecycle の技術判断として、ユーザーが事前に委任した範囲の中で採った（2026-11-16。ユーザーが個別に確認した値ではない）。閾値（D 40 ms、B 54.2 ms、上限 94.2 ms、T_late、1％・2 件）でも Gold・fixture・契約の bytes でもなく、setup の静止の待ち方の定数である。revisions[43] の (4) の『その値を誰が決めたかの記録は無い』は、この行と DR-CP4-P-11／S4-11 の追記 6 が記録になる。限界 (n)（開き直しの経路は凍結の fixture では走らせていない。dev 専用の枝で実機 2 回）は変わらない。読んでいないもの：製品の Rust・N-API・renderer のコード、取り込んだ 82 file の中身。S3 はこの行の後の bytes を見ていない。bytes を変えていないもの：閾値、Gold、fixture、契約の bytes、判定 3 file（1dd6fb35 のまま）、pin 対象の harness の file。"
+    },
+    {
+      "at": "2026-11-16",
+      "reason": "9 回目の S4 の ⑥ の数字と束縛の訂正（S3 の 5 回目の確認〔068cf3a6..dee4d00e。ok-with-notes、必須 0・推奨 6。contracts 74e4d8df の s3-review-k67-2026-11-16-check5.md〕の反映。DR-CP4-P-11／S4-11 の追記 8）。この行は S4 の builder（Claude の agent）が書いた。追補の作者の申告ではない。過去の行は書き換えず、この行が訂正する。訂正：(1) revisions[42]（段取り ②③④）の『src 77・electron 4・src-tauri 1 の計 82 file（docs を除く）』は事実と合わない。② で入った 97 file（git diff --name-only 3948eeb2 f4fe9f25）のうち docs は 5 file で、docs を除くと 92 file である。82 は製品の分（src 77・electron 4・src-tauri 1）で、残りの 10 file は品質ゲートの資産（agent-tool-manifest.json、evals/fixtures の grounding-artifact・routing・tool-safety の yaml 3 本、evals/impact-map.yaml、evals/quality-manifest.yaml、policies/architecture/large-module-debt.json、scripts/quality の eval-fixtures.mjs・eval-fixtures.test.mjs・impact-map.mjs。出所は #913〜#915）を数えていなかった。この 10 file は CP-4 の測定に効かない（eval-fixtures.mjs の light の corpus の上限 32→35 は AI ヘルプの case のため）。結論（測定に効かない）は変えない。S2 の限界 (l)(5)・DR 追記 5・K67_LIMIT_WORDS・試験の語は 92 file に直した。(2) revisions[43] の (3) の『S2 の pin の 84 path』は、pin の path が 73（④ の時点。⑥ の後は 74）で、84 は pin 73・closureExclusions 5・boundFiles 6 の合計だった。重なりが無い結論はどの数え方でも成り立つ（⑥ の後の 85 path と ② の 97 file の交差も空）。(3) 枝と master の両方が変えた file は graph_tests.rs・evals/quality-manifest.yaml・docs/plans/nir1-continuation-2026-10.md の 3 file で、3-way で merge した（git merge-tree --write-tree 61b44652 f4fe9f25 の tree は d73e2986 の tree と同じで、merge のときに中身は足していない）。revisions[42] はこれを書いていなかった。(4) S3 の 10 回目の 2〜5 回目の確認の記録（agent の報告でユーザーの確認ではない）を contracts 74e4d8df に byte 同一で置き、K67_S3_REVIEW.rechecks が commit と SHA-256 で束縛し、frozen の review.record が引く（S2 の限界 (l)(4)）。3 回目の確認は依頼文に builder の結論（案 (A) を選んだこと、edge 単位にしたこと）が入っていて、完全な盲検でない。4 回目・5 回目は依頼文に結論が入っていなかった。2 回目の記録は依頼文の盲検について書いていない。(5) ⑤ の検出力の欠け 11 件への回答（contracts 516bb3fe）を K67_CONFIRMATION_RECORDS.additional の 7 行目と、S2 の contracts.k67.confirmation.additional に足した。(6) ⑥ で pin を取り直した（SOURCE_PINS と S2 の pins を同時に。27 file を最後に変えた commit ごとの 9 role へ。pin は 45 から 54、path は 73 から 74）。取り込み（②③）と contracts の再取り込みは harness の file を変えていない。(7) ⑦ の R5 の閉包の再計算の結果は DR-CP4-P-11／S4-11 の追記 8 に書いた：閉包 44 file、179139b4 から変わる file は 14 file で、確認 7361041f が示した 11 file の外に frozen-setup-driver.mjs・setup-receipt.mjs・workspace-db.mjs（setup の静止。39b89bc3）の 3 file がある。7361041f の条件に当たり、ユーザーの確認待ちである。読んでいないもの：製品の Rust・N-API・renderer のコード、取り込んだ製品の 82 file の大半の中身、⑤ の検出力の記録の変異の中身。S3 は 6430b75b 以降の commit、取り直した pin、検出力の記録、S4b を見ていない。bytes を変えていないもの：閾値、Gold、fixture、契約の bytes、判定 3 file（1dd6fb35 のまま）、pin 対象の harness の非試験 file、規則の file（scripts/quality/nir1-graph-eval。c3209e1d から変わっていない）。"
+    },
+    {
+      "at": "2026-11-16",
+      "reason": "9 回目の S4 の ⑧ の前の記録（R5 の 14 file の確認、② の 2 回目、宣言の行の方針。DR-CP4-P-11／S4-11 の追記 9）。この行は S4 の builder（Claude の agent）が統合者の指示から写して書いた。追補の作者の申告ではない。(1) R5 の閉包が 14 file になったこと（revisions[45] の (7)）について、ユーザーは「14 file で前回の記録を使う」を選んだ（contracts 448a5956 の user-confirmation-2026-11-16-r5-14files.md、SHA-256 5becc8cda99f92c2c7036d1951d4cfb38b43a19ef30965302cddaa3f32b186c7。使う記録は R5 の記録 56d4ec54 と確認 82119012。条件は、凍結の直前に閉包を再計算し、14 file の外が変わっていたら改めて伺うこと）。K67_CONFIRMATION_RECORDS.additional の 8 行目と S2 に束縛した。R5 の部分実行が 39b89bc3 の変更の分岐に入らないことは、コードを読んだ範囲の判断で、R5 は走らせていない。(2) ② の 2 回目（統合者の決定）：contracts 448a5956 を merge commit 33abaad1 で、origin/master cea3988b（#919・#920。② の基点 f4fe9f25 から 2 commit）を merge commit b391981b で取り込んだ。どちらも終了コード 0・競合なし・競合の印なしを確かめてから commit した。入った変更は 12 file：src 9 file（#919 の PUB-G の前提 #35：App.tsx の Toaster を AppToaster に、AppToaster.tsx と試験の新設、MobileWorkspaceSurfaces に AI の終端の文言の登録、PhoneChatSurface の data-phone-chat-composer、phoneWorkspace.css、profile-egress の配置とその試験）と docs 3 file（#920 ほか）。harness（scripts）・evals・electron・src-tauri・src/lib・src/db・related-scenes・codex・maintenance の lifecycle／runtime・electron/main は変わっていない（git diff --name-only が 0 件）。builder が diff を読んだのは App.tsx・MobileWorkspaceSurfaces.tsx・PhoneChatSurface.tsx・profileEgressStatusPlacement.ts で、phone の見た目と toast の位置・AI の終端の文言の登録であり、CP-4 の測定・R5 の閉包・seed・pin・Graph の経路に効かないと読んだ。AppToaster.tsx・phoneWorkspace.css・試験は読んでいない（推測）。S3 はこの取り込みを見ていない。(3) 閉包を計算し直した：44 file のまま、179139b4 から変わる file は 14 file で、2 回目の取り込みで変わった閉包の file は無い。(4) 宣言の行の方針（統合者の指示）：never edit は readingsChosenAfterDevObservation にも及ぶ。既存の行は書き換えず、訂正は新しい行で行う。readingsChosenAfterDevObservation の [21]（k67-quality-verdict-v3-design の chosenBy）は S2 追補 #21（2d70fa10）で、この方針の前に書き換えられたままである（今は戻さない。書き換え前の文は git の 2d70fa10^ にある。書き換えの中身は、edge 単位の直し 1dd6fb35 の後の事実への訂正）。(5) S2 の S4b（⑧）で、S2 の placeholder 23 個を埋め、freeze record を導入する。読んでいないもの：製品の Rust・N-API・renderer のコード、取り込んだ製品の大半の中身。S3 は 6430b75b 以降の commit、取り直した pin、検出力の記録、S4b を見ていない。bytes を変えていないもの：閾値、Gold、fixture、契約の bytes、判定 3 file（1dd6fb35 のまま）、pin 対象の harness の非試験 file、規則の file（scripts/quality/nir1-graph-eval。c3209e1d から変わっていない）。"
+    }
+  ],
+  "graphRuntimeOutputObservedScope": "graphRuntimeOutputObserved:false は、凍結した G-case の材料（G-01〜G-08 の凍結した fixture）での Graph の実行出力（receipt、log、net log、trace の実測値、Related Scenes の結果）を作者が見ていないことを指す。許された DR の本文にある dev fixture の実行の要約は decisionSummariesSeen に開示し、dev の観測の後に integrator や builder が選んだ読みは readingsChosenAfterDevObservation に挙げる。 3 回目の凍結のやり直し（DR-CP4-S4-6）の前に、旧 S4b'（9f52e7da）の下で凍結した G-case の Graph arm を含む run（gold-s5r3-1、K24-G01-N2〜N4、trace の 2 件）が走り、その要約（contracts の README）と正式の trace の observation.json の読取（DR-CP4-V-2〜V-4）を integrator、harness の builder、S4 の builder が読んだ。false は S2 の作者（2026-10-27〜10-31 の起草と追補）についての申告で、その後の読みと読んだ範囲は revisions の 2026-11-01 の行と readingsChosenAfterDevObservation の trace-path-after-first-trace、S2 の traceRunnerReadings.limits に開示する。 4 回目の凍結のやり直し（DR-CP4-S4-7）の前に、旧 S4b''（557e683c）の下でも凍結した G-case の Graph arm を含む run（⑤ の Gold、negative、trace）が走り、その集計（DR-CP4-S6-1）を integrator が書いた。G-04 v2 の設計の作者は contracts の g04-base-diagnosis.md の Graph の子の要約を読み（設計 C の §1.3 の 3。期待値はこれを使わず規則から導いた）、B1〜B2b-2 の builder は DR と contracts の README の要約を読んだ。false は S2 の作者（2026-10-27〜10-31 の起草と追補）についての申告で、その後の読みと読んだ範囲は revisions の 2026-11-01 の行、readingsChosenAfterDevObservation の trace-path-after-first-trace と g04-v2-after-observation、S2 の traceRunnerReadings.limits と g04RevisionReadings.limits に開示する。 5 回目の凍結のやり直し（DR-CP4-S4-8）の前に、旧 S4b'''（60bf9dc4）と候補 22b74a25 の下でも凍結した G-case の Graph arm を含む run（④ SP-P4、⑤ の trace 2 件・parity・Gold・negative）が走った。DR-CP4-S6-2 によれば、S6／S7 で CP-4 の Graph arm は HOLD になった（編集 trace の失効率〔K6/2 の読み 8/201、K6/4 の再計算 15/201〕と K6/4 の読みの窓外率〔20/201〕が物差し 1% を超えた）。Gold の K6/4 の pool の欠落は 0、K24-G01-N3 は established、K24-G01-N2 と N4 は blocked:b-seal-not-published（DR-CP4-S6-2 (3)(5)）。その集計（DR-CP4-S6-2）を integrator が書き、S4a'''' の builder は DR の要約を読んだ（受領書は読んでいない）。その後、失効の原因の read-only の調査、LP-A1（#776、8dd7a9c0）と LP-GATE（#777、2014ac50）の merge、診断の枝（claude/cp4-lp-diag。dev 専用で merge しない。DR-CP4-LPD-1）での dev の診断 run 5 回（gate を含まない build の第 1・2 回で表示の欠落が各 11/201、gate を取り込んだ build の第 3〜5 回で計 1/603。dev fixture の結果で、CP-4 の結果ではない。contracts の diag-lpd-2026-11-02/README.md）、docs PR #778（a1cd6675。設計草稿の改訂 2 と DR-CP4-LPD-1）があった。5 回目の S4 の dev の予告（DR-CP4-S4-8 の『dev の予告の結果』。候補 fcea1624、dev-lantern fixture、g01-negative-preview.mjs で N3、N2、N4 を 1 回ずつ。台帳なし・受領書なし・countsInCaseJudgement false）は integrator が走らせ、CP-4 の結果に数えない。freeze record の graphRuntimeObservedBeforeFreeze: false の字義と事実の食い違い（DR-CP4-S4-7 の運用条件 (6) と残る穴 (b)、DR-CP4-S6-2 (8)）は、旧 S4b'''（候補 22b74a25）の下の run の分だけさらに広がった。この宣言の graphRuntimeOutputObserved:false は S2 の作者（2026-10-27〜10-31 の起草と追補）についての申告で、その後の読みと読んだ範囲は revisions の 2026-11-03 の行、readingsChosenAfterDevObservation の seal-rule-after-blocked、v3 の afterMutationReadings.resealAfterMutation.limits (iv) に開示する。 6 回目の凍結のやり直し（DR-CP4-S4-9）の前に、旧 S4b''''（3734e501）と候補 cbf33077 の下でも凍結した G-case の Graph arm を含む run（④ SP-P4、⑤ の trace 2 件・parity・Gold・negative）が走った。DR-CP4-S6-3 によれば、K6/4 の読みで Gold の pool の欠落は 0/270、編集 trace の失効は 0/201、表示の欠落は 1/201、SP-P4 は passed で、規則は HOLD を指さなかった。その集計（DR-CP4-S6-3）を integrator が書き、S4a の builder は DR の要約を読んだ（受領書は読んでいない）。その後、品質の判定の段（DR-CP4-QV-0・QV-1。手順外の補助の記録）、失効 lane の診断（DR-CP4-LAPSE-4：隙間 3 は dev の trace 3 回で 0/603、Chronicle の publish の遅れ 4/201 と graph-late 2/603）、DR-IRW-1〜3（製品の D の 40 ms 化）、dev 専用の枝（claude/cp4-lp-diag）での大きい DB の計測（c9b1397c）と K6/5 harness の dev の予行（92763b25）があった。いずれも dev の観測または手順外の記録で、CP-4 の結果に数えない。freeze record の graphRuntimeObservedBeforeFreeze: false の字義と事実の食い違いは、旧 S4b''''（候補 cbf33077）の下の run の分だけさらに広がった。この宣言の graphRuntimeOutputObserved:false は S2 の作者（2026-10-27〜10-31 の起草と追補）についての申告で、その後の読みと読んだ範囲は revisions の 2026-11-07 の行、readingsChosenAfterDevObservation の k65-values-after-observation・c7-after-dev-observation・g01-e2e-diagnostic-decision、S2 の k65Readings.limits に開示する。 7 回目の凍結のやり直し（DR-CP4-S4-10）の前に、旧 S4b（6 回目、63bc9b90）・候補 a2309b95 の下でも凍結した G-case の Graph arm を含む run（s6r1。Gold・parity・negative・trace 2 件・SP-P4・G-01 の診断）が走り、Gold の定常状態の pool の欠落が 163/270 で HOLD になった（K6/6 の draft の冒頭の開示）。その集計と品質判定を integrator が書き、S4a（7 回目）の builder は DR と draft の冒頭の開示の要約を読んだ（受領書は読んでいない）。その後、K6/6 の起案・独立レビュー・ユーザーの確認、dev の予行 1〜6（dev の fixture、FR-7 の取得）、品質判定 v2 の確定があった。いずれも dev の観測または手順外の記録で、CP-4 の結果に数えない。freeze record の graphRuntimeObservedBeforeFreeze: false の字義と事実の食い違いは、旧 S4b（6 回目）の下の run の分だけさらに広がった。この宣言の graphRuntimeOutputObserved:false は S2 の作者（2026-10-27〜10-31 の起草と追補）についての申告で、その後の読みと読んだ範囲は revisions の 2026-11-08 の行、readingsChosenAfterDevObservation の k66-*、S2 の k66Readings.limits に開示する。 9 回目の凍結のやり直し（DR-CP4-S4-11）の前に、7 回目の S4b（f2f99b13）の下でも凍結した G-case の Graph arm を含む run（s7r1、s7r2。K6/6 の下）が走った。K6/7 の冒頭の開示は Gold の stamp を s7r1 で stamp0-missing 269・fresh 1、s7r2 で 266・4・unavailable 0 と書く（K6/7 の写しで、受領書は読んでいない）。s7r1 は Gold が V-10 で停止し、取り直し 1 回で 13/13 になった。s7r2 の集計は DR-CP4-S6-6 に integrator が書いた。8 回目は凍結をそのままにして再凍結しなかった。S4a（9 回目）の builder は DR と K6/7 の要約を読んだ（受領書は読んでいない）。その後、PR-3 の dev の gate（dev-shape の g06・g03。base＝master 3948eeb2、head＝977d30be。3 回。fetch→return と ticket→settled の p50・p95・max、stall、late、drift_at_query、ownerReady の診断を builder が集計と dev-shape の受領書 1 件から読んだ）、probe-gc（項目 C の probe の evidence 計算の on／off）、R-10 の real worker の dev 試験、項目 C の設計と実装が見た fixture・README と、contracts の過去の Gold（gold-s5r3-1、gold-s7r1-2、gold-s7r2-1）の read-only の読み（平文の走査と raw-excerpt の世代の確認。item-c-impl.md）があった。いずれも dev の観測または read-only の確認で、CP-4 の結果に数えない。freeze record の graphRuntimeObservedBeforeFreeze: false の字義と事実の食い違いは、旧 S4b（7 回目）の下の run の分だけさらに広がった。この宣言の graphRuntimeOutputObserved:false は S2 の作者（2026-10-27〜10-31 の起草と追補）についての申告で、その後の読みと読んだ範囲は revisions の 2026-11-16 の行、readingsChosenAfterDevObservation の k67-*、S2 の k67Readings.limits に開示する。 S2 追補 #19（S3 10 回目の反映）の builder は、drift_at_query の調査の結果（fusion-eval-data の drift-ownerready.md。dev gate の受領書と DB の写しの read-only の読み）を読み、dev の観測として CP-4 の結果に数えない。",
+  "readingsChosenAfterDevObservation": [
+    {
+      "id": "reopen-triggers",
+      "reading": "setupReadings の SR-11 と reopen（開き直しの契機の閉じた集合、上限、待ち）",
+      "chosenBy": "integrator（P-0 (a)、P-5 (a)）と S1j-2 の builder",
+      "basis": "DR-CP4-L-12、L-21、L-24（dev の setup の実機で B の seal が来ない回と maintenance の待ち切れを見た後）"
+    },
+    {
+      "id": "sealed-then-dirty",
+      "reading": "開き直しの契機 sealed-then-dirty（B と C の両方が dirty に戻る回を含む）",
+      "chosenBy": "S1j-2 の builder（DR-BSEAM-3）",
+      "basis": "DR-CP4-L-21、L-23、L-24（dev の type-edit 型の実機）"
+    },
+    {
+      "id": "start-seal-two-reads",
+      "reading": "trace の runnerReadings.startSeal（開始時の封印の 2 回読みと分類）",
+      "chosenBy": "integrator（TR-7 (1) を (a)）と TR の builder",
+      "basis": "DR-CP4-TR-7、TR-9、TR-13（V-11 の dev の trace の後）"
+    },
+    {
+      "id": "maintenance-launch",
+      "reading": "trace の runnerReadings.maintenanceLaunch（trace の測定の起動にだけ seam の env を足す）",
+      "chosenBy": "integrator（TR-7 (2)）と TR の builder",
+      "basis": "DR-CP4-TR-7、TR-10（V-11 の dev の trace の後）"
+    },
+    {
+      "id": "d2-variant-readings",
+      "reading": "d2.variantReadings（G-08 の unusable の 3 variant の読み替え）と README :175 の読み（SR-13）",
+      "chosenBy": "integrator（P-3）と S1j-2 の builder",
+      "basis": "DR-CP4-L-8、L-11、L-19（dev の G-08 型の実機の後）"
+    },
+    {
+      "id": "index-build-constants",
+      "reading": "setupReadings.indexBuild（間隔 500 ms、待ち 120 s）",
+      "chosenBy": "integrator（P-6 (b)）",
+      "basis": "DR-CP4-L-27（dev の実機の cancel の件数と、変えた後の実機の数値）"
+    },
+    {
+      "id": "one-shot-measurement",
+      "reading": "measurementSpecs の one-shot と samplePlan.variantExceptions",
+      "chosenBy": "integrator（B4）と S3（P-4 (b)）",
+      "basis": "DR-CP4-L-4、L-15 と S3v6（one-shot の形は dev の G-08 型の実機の後に決まった）"
+    },
+    {
+      "id": "g01-retry-limit",
+      "reading": "setup-addendum の afterMutationReadings.retry の上限（K24-G01-N2〜N4 の対照と sample ごとの聞き直し、30 回から 60 回。間隔 250 ms は変えていない）",
+      "chosenBy": "integrator（DR-CP4-O-14、O-5 (xi)。harness の commit dc1c9b29〔S5-B の branch。#756 の squash 950751d0 に入った〕）",
+      "basis": "DR-CP4-O-14 と O-15（dev の実機で N2 の sample が上限 30 の 30 回目でようやく決まった後に引き上げた）。S3 の 7 回目は P-S2-8 で、dev の fixture を見た後の決定だが凍結した G-case の観測の前で、効果は undetermined を decided に変えることだけと判定した（決定 a）"
+    },
+    {
+      "id": "sp-p4-ir-timeout-limit",
+      "reading": "diagnosticRuns SP-P4 の comparisonRule の ir-complete-pairs（C1〜C3）と、C2 の側ごとの上限 K＝6（harness の SP_P4_IR_TIMEOUT_LIMIT）と IR を外した組の上限 6（SP_P4_IR_TIMEOUT_PAIR_LIMIT）",
+      "chosenBy": "規則の改訂の提案は integrator（DR-CP4-O-7 の更新）、C1〜C3 の形は S3 の 7 回目（P-S2-6 の決定 e）、側ごとの K＝6 は integrator（#757、DR-CP4-Q-1）、組の上限 6 は S3 の 7 回目の C2 の数値（組の最少 24）を満たすために integrator が足した（#759、DR-CP4-Q-2）。S3 は K の例として 3 と書いた",
+      "basis": "DR-CP4-O-7（dev で IR の期限切れが 35 sample のうち 2 件あり、current では SP-P4 が [precheck] になることを見た後の提案）、DR-CP4-Q-1（側ごとの K は各側 24 以上を残すことから決め、K＝3 は dev の期限切れの率〔2/35〕では止まりやすいので採らない）と DR-CP4-Q-2（組の上限 6 は S3 の数値そのもの。側ごとの K＝3 は dev の率で止まりやすいので引き続き採らない。止まる確率の目安を dev の率から見積もった）"
+    },
+    {
+      "id": "freshness-settle",
+      "reading": "setupReadings.freshnessSettle と SR-14、SR-15（完全な setup の Freshness と maintenance の静止の待ち〔上限 60 s、間隔 250 ms、Freshness の待ち切れは [precheck]、maintenance の待ち切れは開示〕と、測定の process の Freshness の待ち〔上限 15 s、間隔 100 ms、待ち切れは index-build-timeout〕）",
+      "chosenBy": "harness の修正を担当した builder（Opus の subagent）の設計を integrator の依頼の範囲で実装（DR-CP4-T-1、T-3、T-5）。maintenance の待ち切れを止めずに開示する形は T-5 の実装後の追記で変えた",
+      "basis": "⑤ parity-1（G-08/graph-index-unusable の blocked:index-state-holding）の cold DB と測定の写しの read-only の読取（DR-CP4-T-1。凍結した G-case の R と R+IR だけの試行の成果物で、Graph arm の出力ではない）、④ sp-p4-1 の G-02/base の写しの読取（DR-CP4-T-2）、dev の通し稽古（T-1 の t1-dev-*、T-3 の t3-probe-type と t3r-setup-*、T-5 の t3r-a-*〔dev の gold、Graph arm を含む〕と t3r-c）。上限と間隔は DR に、製品の scheduler の周期（INITIAL 250 ms、IDLE_POLL 1 s）と setup の既存の待ちの範囲から決めたと書かれている（T-1 (c)、T-3 (3)）。maintenance の待ち切れを開示にしたのは、dev の G-03/frontier-exceeded 型で idle の session でも Verify が完了しないことを見た後（T-5）"
+    },
+    {
+      "id": "ready-probe-not-applicable",
+      "reading": "setupReadings.readyProbe、SR-16 と measurementSpecs の readyProbe（V-10 の READY は steady-state だけ。graph-held-unusable は ownerReady.skipped に開示し、Graph arm は fallback を測る）",
+      "chosenBy": "integrator（DR-CP4-T-4 の決定 (a)、2026-10-31）",
+      "basis": "dev の DEV-HARBOR/graph-index-unusable の gold（Graph arm を含む dev の preview）で、T-1 の前も後も T-3 の後も V-10 の READY の probe が 90 s で来ないことと、一時的な計装で worker の prepare が毎回失敗することを見た後（DR-CP4-T-4）。決定の後の dev の確認（t4-harbor-graph-index-unusable-gold）で measured まで進んだ。凍結した case の Graph arm は決定の前後で走らせていない"
+    },
+    {
+      "id": "trace-path-after-first-trace",
+      "reading": "S2 の traceRunnerReadings の TP-1（M ≠ N の整列の独立の時計の同期）、TP-4（begin の前に取り消された counted parent、規則 P-b）、TP-5（cycle end の後に呼ばれた fetch を子にしない）と、TP-6 の guard の引締め",
+      "chosenBy": "integrator（advisor の助言に基づく。DR-CP4-V-3、V-4。B は独立レビューの P2-2 と P3 の反映の範囲を integrator が決めた）。実装は harness の修正を担当した builder（Claude の agent）",
+      "basis": "旧 S4b' の下の正式の trace（trace-editing-s5r3-1／trace-browsing-s5r3-1。凍結した G-02/base の Graph arm を含む）の observation.json の read-only の読取（DR-CP4-V-2〜V-4 の事実の欄）、gold-s5r3-1 の G-02/base の子 35 件の読取（V-2 (2) の resolver の確認）、dev の稽古（tfx-trace-editing、tfx-trace-editing-v3、tfx-trace-editing-v4、tfx-trace-browsing-v4）、独立レビューの P2-2 と P3。dev だけの観測ではなく、凍結した G-case の Graph の実行出力を見た後の読み。どれも事前登録の文言を当てた厳しい側か中立の読みで、成功の方向へ動く判定は無い（S2 の traceRunnerReadings.limits (2)）"
+    },
+    {
+      "id": "g04-v2-after-observation",
+      "reading": "S2 の references.graphCaseFreeze（freeze.v2.json と G-04 v2）、boundFiles と d1.addenda の addendum の新しい版、d1.runs の G-04/base（K2/4 の 5 件目）、diagnosticRuns の K24-G04-N1、g04RevisionReadings",
+      "chosenBy": "構成・規則文の改訂・K2/4 の 5 件目・結果への影響の開示はユーザーの確認（contracts a7027915）、I1〜I6、trace の扱い、flag の読みは integrator の判断（DR-CP4-G4-1〜G4-7）。S2 への写しと葉ごとの判断は B2b-2 の builder（Claude の agent。DR-CP4-P-7）",
+      "basis": "旧 S4b'' の下の観測（S6／S7 の HOLD、G-04/base の pool の欠落 30/270、v1 の前提が実測で成り立たなかったこと）の後。DR と contracts の README の要約、設計の作者が読んだ diagnosis の Graph の子の要約による。期待値は規則だけから導き、独立期待値レビュー（8857f618）が一致を確かめた。凍結した G-case の Graph の実行出力を見た後の読みで、1% の判定を Graph に有利な向きに動かしうる（S2 の g04RevisionReadings.limits (c)）"
+    },
+    {
+      "id": "seal-rule-after-blocked",
+      "reading": "S2 の boundFiles[0] と d1.addenda が束縛する G-01 の setup addendum v3 の afterMutationReadings.resealAfterMutation（mutation の後の B の封印の規則。sealRule new-b-generation-not-dirty-or-unchanged-after-freshness-settle-at-body-only-save、measurementPoint reopened-main-current-generation）と、validator の G01_RESEAL と sealPoints の照合。本文だけの保存の地点（N2 の mutation、N4 の宣言の前の保存）では、Freshness の静止（FRESHNESS_SETTLE_WAIT_MS）を待った後に、B が mutation の前より新しい世代で dirty でない（new-generation）か、mutation の前と同じ世代（previous >= 1）で dirty でない（unchanged）かのどちらかで通す。restore の地点（N3、N4 の mutation）は v2 のまま新しい世代だけを通す。reason・定数・上限（B_SEAL_WAIT_MS、B_SEAL_REOPENS）は足さず変えていない（DR-CP4-S4-8 (1)）",
+      "chosenBy": "封印の規則を変えることは、ユーザーが案 A′ の文面を示されて『案 A′ で進める (推奨)』と答えた（AskUserQuestion。contracts ac2e93d6）。設計と地点ごとの規則は integrator の技術判断（DR-CP4-S4-8 (1)〜(3)）。実装は builder（Claude の agent。harness 8e8aea2e・f31d99e0、v3 の草案 e112d2dc、S2 追補 #12 の 383133bb・2cad25f3・e2c23781）で、v3 のレビューの指摘の反映（7b128636、38b464ea）は integrator が行った（contracts 0423cfe0）。独立レビューは 4 回：設計の草稿（別の Opus。条件つき go、P1 2、P2 6、P3 7。DR-CP4-S4-8 の advisor の列）、harness の実装（別の agent、read-only。条件つき go、P1 なし。DR-CP4-S4-8 の追記 2）、v3（Opus の subagent、read-only。判定 (b)、修正差分の再確認で (a)。contracts 0423cfe0）、S2 追補 #12（別の agent、read-only、敵対的。判定 (b)、P1 なし、P2 1、P3 6。DR-CP4-P-8 の追記 2）。harness の実装と S2 追補 #12 のレビューの reviewer の model は、builder が読んだ記録に書かれていない",
+      "basis": "formal の測定（旧 S4b''' 60bf9dc4、候補 22b74a25）で K24-G01-N2 と N4 が blocked:b-seal-not-published になったのを見た後に決めた（DR-CP4-S6-2 (5)、v3 の limits (iv)）。S2 追補 #4 の読みの変更にあたる（DR-CP4-S4-8）。原因の根拠はコードの読みで、X1-5（#773、8187fbfc）の下で本文だけの保存は Chronicle だけを dirty にし B の世代は上がらない（change_feed.rs:2923-2931）が、封印待ちの式は B の世代が mutation の前より上がることを要求していた（frozen-setup-driver.mjs:128-134、g01-negatives.mjs:137-142・:404-408）。規則は harness の修正の前に DR-CP4-S4-8 の行に記録し、実装の後・凍結の前に integrator が dev の予告を走らせた（候補 fcea1624、dev-lantern fixture。N2 の mutation と N4 の宣言の前の保存は sealBranch unchanged で通り settleCoversMutation true、N3 と N4 の restore は new-generation、3 件とも established。CP-4 の結果に数えない。DR-CP4-S4-8 の dev の予告の結果）。凍結した G-case の Graph の実行出力（N2／N4 の blocked）を見た後の読みで、N2／N4 の結果を成功の方向へ動かしうる（blocked だった測定が測れるようになる）。restore の地点（N3、N4 の mutation）の規則は v2 から変えていない"
+    },
+    {
+      "id": "k65-values-after-observation",
+      "reading": "S2 の contracts.k65 と k64Procedure.values（D 40 ms、B 54.2 ms、Hybrid p95 の上限 94.2 ms。T_late 100 ms は変えない）、validator の CONTRACTS.k65 と K64_VALUES、constants.mjs の K65_FREEZE。D は製品の固定値で式から導かず、B と上限は D から導かない",
+      "chosenBy": "D=40 ms は製品の固定値（DR-IRW-1・2。#802 a7e96946）で、契約に取り込むことと緩和 R-1〜R-5 は、ユーザーが問 1（新しい契約を起案）、U-1（上限 94.2 ms）、U-2（T_late は 100 ms のまま）に答え、K6/5 を確認した（contracts 07fc80ec）。実装は builder（Claude の agent。PR #827）。S4a の builder は DR-IRW-1〜3 の行の本文だけを読んだ",
+      "basis": "旧 S4b''''・候補 cbf33077 の正式の測定（DR-CP4-S6-3）と、PD 評価の診断に基づく DR-IRW-1〜3 の後に決めた。R-4 の上限の見積りは s5r6 の値（R+IR arm 55.30 ms、Graph arm 31.50 ms）に D の拡大が 1 call に足しうる最大 29.16 ms を足した推測で、D=40 ms の G-case の値は未測定（K6/5 の draft）。観測の後の改訂で、緩和を含み、窓内・表示の可用性・p95 の判定を成功の方向へ動かしうる"
+    },
+    {
+      "id": "c7-after-dev-observation",
+      "reading": "S2 の traceRunnerReadings.items の TP-1 の C7 の読み（外す条件、E と条件を満たす fetch の数の照合、E が 0 より大きいときの読取の時計の範囲、外した親への混入の検査）と、trace-record.mjs・followup.mjs の C7（#826。DR-CP4-C7）",
+      "chosenBy": "C7 を入れること、外す条件を絞ること（querySupported===true かつ IR の理由 index-unavailable、renderer の値 graph-unavailable:cancelled）、E が 0 より大きいとき読取の時計の範囲を必須にすること、LAPSE-2 の例外として S4 を変えた上で正式の再測定を行うことは、手順の起案（contracts の irw3-procedure-draft-2026-11-07.md の問 3）の指示だった。起案の指示はユーザーの確認ではない（S3 の B1）。ユーザーは S3 の独立レビューの後の 2026-11-07 に、AskUserQuestion の質問 1 で、S2 追補 #14 の C7 の読み（外す条件、E と条件を満たす fetch の数の照合、E＞0 の時計の範囲、外した親への混入の検査）と LAPSE-2 の例外を CP-4 の手順の変更として確認した（回答「確認する (推奨)」。contracts 0600ec041259f66607907587ea237f23b97c57e7 の user-confirmation-2026-11-07-k65-c7-g01-r5.md の 1。確認の範囲は同記録の「確認の範囲」の 1）。コードと試験は builder（Claude の agent。#826。2 つ目の commit は「レビュー」の反映で、reviewer は builder が読んだ記録に書かれていない）",
+      "basis": "編集 trace の dev の run で、保存の直後の begin が Chronicle の build の途中に入って整列の失敗（run の無効）になるのを見た後に決めた（contracts の diag-lpd-2026-11-02/ の chronicle-late-publish-2026-11-07.md。dev の頻度 12／1,200）。整列の防御を緩めると同時に、外した親を失効 (i) に数え、混入の検査を当てる。外す条件が狭いほど緩和は小さいが、失効に数える範囲は C7 の条件の内側に限られる"
+    },
+    {
+      "id": "g01-e2e-diagnostic-decision",
+      "reading": "S2 の diagnosticRuns G01-E2E（purpose g01-e2e-diagnostic、countsInCaseJudgement false、別 session、reachedEndToEnd だけを基準にする）と、admission.mjs の admitG01E2eDiagnostic、readG01E2eDiagnosticFixture、pubg16-e2e-run.mjs の --mode g01-frozen（PR #827）",
+      "chosenBy": "PUB-G #16 の後続（G-01 相当）を今回の凍結に同梱することは、手順の起案（irw3 の問 5）の指示だった。起案の指示はユーザーの確認ではない（S3 の B1）。ユーザーは S3 の独立レビューの後の 2026-11-07 に、AskUserQuestion の質問 2 で、admission の新しい経路 g01-e2e-diagnostic（新しい authority の候補。G-01 の凍結素材だけ、診断の run だけ、判定に数えない〔countsInCaseJudgement false〕、別の session、DB への新しい書込みなし。ほかの purpose が凍結素材を使えないことは変えない）を確認した（回答「確認する (推奨)」。contracts 0600ec041259f66607907587ea237f23b97c57e7 の user-confirmation-2026-11-07-k65-c7-g01-r5.md の 2。確認の範囲は同記録の「確認の範囲」の 2）。keep_click が DB に書かないことは integrator の read-only の調査（同じ記録の追記）。admission の許す範囲を最小にした設計と実装は builder（Claude の agent。PR #827）。許す範囲の独立レビューの記録は builder が読んだ範囲に無い",
+      "basis": "PUB-G 前提 #16（DR-PUBG-16-1。決定 (C) の第一段＝(A)、到達の有無だけ）の後に決めた。判定に数えない診断で、到達の有無は CP-4 の判定を変えない。dev の予行（92763b25）で 1 回到達した（G-01 の setup receipt は s5r6 のものを写して使い、#827 の head での frozen setup は動かしていない）"
+    },
+    {
+      "id": "k66-readings-after-s6r1",
+      "reading": "S2 の contracts.k66、k66Readings（R-6、R-7、FR-1〜FR-8、N-a〜N-d、品質の FAIL の条件）と、harness の first-render の読み（followup.mjs、join.mjs、outcome.mjs、availability.mjs、run-sample.mjs、k64-record.mjs。PR #840）",
+      "chosenBy": "R-6 と R-7 の方向（準備の句の読み替え、stamp0-missing を ② を条件に数える。案 (ii′)）は、ユーザーが s6r1 の HOLD の後に問 1・問 2 に答え（contracts 1e6ede44、e704f28f。起案の指示と選択で、確認ではない）、K6/6 を確認した（contracts 56fb4fad。回答「確認する (推奨)」。改訂 3）。FR-1〜FR-8、N-a〜N-d、品質の FAIL の条件、harness の表は起案者と integrator が置いた（ユーザーの選択を経ていない）。実装は builder（Claude の agent。PR #840）。S4a の builder は draft の要約と DR の行を読んだ",
+      "basis": "s6r1 の正式の run の結果（Gold の定常状態の pool の欠落 163/270、HOLD）を見た後に決めた。原因は R1 の下の startSlot.readyFresh と stamp0-missing（267/270）で、D の値ではなかった。緩和 R-6、R-7 を含み、窓内・表示の可用性・品質の判定を成功の方向へ動かしうる観測の後の改訂。レビューは完全な盲検ではなかった"
+    },
+    {
+      "id": "k66-quality-verdict-v2-after-s6r1",
+      "reading": "contracts quality-verdict-prereg-v2.md（確定版 8b2a5daf）と実装 quality-verdict.mjs・quality-verdict-cli.mjs（7652a86e。bytes の pin の外）の D2・D3・D4・D8 の読み、D3 (d) の「最新」の Revision の読み、§0 の検査",
+      "chosenBy": "根拠はユーザーの決定（2026-11-07、user-confirmation-2026-11-07-s6r1-hold-k66.md の問 2「契約の『子』の定義にそろえる (推奨)」）。確定版は integrator が決めた（ユーザーの確認の対象ではない。草稿 §5 の 2）。D3 (d) の「最新」の読み（DR-CP4-QV-2、QV-3 (6)）は起案者が置いた読みで、確認ではない。実装は builder（Claude の agent）。独立のコードレビューは Opus で 3 回（最後は P1 0・P2 0。2 回目以降は前回の自分の指摘を知った上での再レビュー）",
+      "basis": "s6r1 の品質判定（v1）と、G-08/chronicle-index-unusable の FAIL の切り分け（予行 5）を見た後に確定した。v1 に対して D2・D3 は s6r1 の条件 5 の (a) の fail を消す方向の緩和（ユーザーの問 2 の選択）。確定版は草稿の範囲を明確にする・狭める差分に加えて、草稿 D4 の字義からの除外を 1 つ入れ（C5 の前半。R+IR の arm の requeries の行。今の runner では効かない）、C3（記録の無い子を pass とする案）は入れなかった。D3 (d) の実装は予行 5 の G-08/chronicle-index-unusable の予告の FAIL を見た後に入った。v2 の起案者は s5r6・s6r1 の判定、s6r1 の Gold の受領書の G-08 の sample、fixture の forbiddenSceneIds を見た後に書いた。判定の読みが結果の見えた後に選ばれたことは変わらない"
+    },
+    {
+      "id": "k66-harness-and-rehearsal-choices",
+      "reading": "K66_FREEZE と head.k66 の受け渡し・照合（K6/6-N9）、dev の予行の止める条件（落ちた割合が 1/30 を超えること）と dev fixture（dev-shape-g02／g03／g06／g08）、FR-7 の記録（followUp.parent.contribution）の実装の読み（parentContributed は宣言 used を要求し、記録が欠けた親は X10 の欠落に数える）",
+      "chosenBy": "integrator の指示書と builder（Claude の agent。DR-CP4-K66-1）。dev の fixture を直して取り直したこと（予行 3→4→5）は、確認の前の非判定の予行で、K6/6 改訂 3 の「fixture の直しで取り直すのは件数不足のときだけ」との関係を含め integrator の判断（contracts の dev の予行の記録）。確認の後の予行 6 では fixture の直しも取り直しもしていない",
+      "basis": "dev の予行 1〜6（予行 3 の G-08/graph-recovered の 30 件落ち、予行 5 の FR-7 125/125、予行 6 の FR-7 130/130）を見た後に選んだ。判定に使わないが、手順の選択に効いた可能性は排除できない。確認の質問は予行 5 の結果だけを示し、予行 3 の止める条件の超え（30/130）と fixture の直しは示していない"
+    },
+    {
+      "id": "k67-readings-after-s7r2",
+      "reading": "S2 の contracts.k67、k67Readings（R-8・R-9・R-10・R-12・R-13、FR-8 の stale の検査の削除、窓外の query の区分の読み替え、(ii-b)）と、harness の first-render の読み（followup.mjs、join.mjs、availability.mjs、k64-record.mjs、native-sample.mjs ほか。PR-3 の 4e71d100）",
+      "chosenBy": "方向（stamp を消す、数え方だけを統一する、診断 JSON の stamp の key を消す、(ii-b) を同時に行う）はユーザーが 2026-11-15 に決め（contracts 5bbd6ebb、f628efb2。選択の段で、確認ではない）、K6/7 を確認した（contracts b9559a22。「承認する」）。FR-3 の ②-1〜②-3、N-e〜N-h、7a〜7d、R-13 の番号付けは起案者と統合者が置いた（ユーザーの選択を経ていない）。実装は PR-3 の builder（Claude の agent）。S4a の builder は K6/7 の凍結の bytes の一部と DR の行を読んだ",
+      "basis": "s6r1・s7r1・s7r2 の観測と PR-3 の read-only の調査を見た後に決めた。緩和 R-8・R-9・R-10・R-12・R-13 を含み、窓内・表示の可用性・品質の判定を成功の方向へ動かしうる観測の後の改訂。レビューは完全な盲検ではなかった"
+    },
+    {
+      "id": "k67-quality-verdict-v3-design",
+      "reading": "contracts quality-verdict-prereg-v3.md（確定版 160f5fa5）と実装 3 file（quality-verdict.mjs、quality-evidence-items.mjs、quality-verdict-cli.mjs。11d5e430。直前は db7c1234。bytes の pin の外）の 4 項目の読み、utf16-range の読み、G-01 の規則、raw-excerpt-unchanged の世代の関係の読み（22e2fc29）、読めない行の hold（db7c1234）、行単位の hold（11d5e430）",
+      "chosenBy": "範囲と方針はユーザーの回答（contracts 3f977b32 と fd1f69ce：U1a＝FAIL を受け入れる、U2「D」＝evidence 4 件だけを測る、utf16-range は node-entity-evidence、G-01 は他の variant と同じ規則）と、v3 の確定の確認（contracts 160f5fa5。SHA-256 を名指し）。v3 の本文の読みは起案者が置いた（ユーザーの選択を経ていない）。実装の読みは builder（Claude の agent）が置き、観測の後に変えた読みは 1 点（22e2fc29：世代の関係を＋1 から「＞」に）。ほかに、コードレビュー由来の fail→hold の読み 1 点（db7c1234：読めない行を fail でなく hold に。字義にある）と、S3 の再確認の指摘で字義に合わせて edge 単位にした 1 点（1dd6fb35：Revision を引けない edge の hold〔edge-revision-unresolved〕。凍結の fixture に整合した受領書では到達しない。11d5e430 の path 単位の hold は無くなった）",
+      "basis": "v3 は fixture と README だけから決めて測る前に固定したが、s7r2・s7r1 の観測を見た後に起案した。実装の読みの 1 点は contracts の過去の Gold（s7r2 の G-02）を見た後に直した。pass になりうる側へ動く読みを含み、緩和に当たりうる"
+    },
+    {
+      "id": "k67-harness-and-dev-ab-choices",
+      "reading": "PR-3 の dev の gate の手順（base と head の交互、各 side の run 数、HDD と tmpfs、静かな時間帯、数値の線を置かず「head が base の run 間の幅の外に悪い方へ出たら止まって報告する」を合図とすること）、R-10 の real worker の確認の形（create の中の commit）、K67_FREEZE と head.k67 の受け渡し・照合（K6/7-N9′）",
+      "chosenBy": "gate の定義は DR-DBC-7（数値の線は置かない）。本数・時間帯・取り直しの形はユーザーの回答 3 回（contracts 235e0c67）。dev の fixture と run の形は統合者と builder（Claude の agent）の判断。K67_FREEZE と head.k67 は PR-3 の builder の実装",
+      "basis": "gate の 1 回目の結果（head の g03 の裾が base の幅の外に出た）を見た後に、本数と時間帯を変えて 2 回目・3 回目を取った。3 回目の質問は、後で見つかった drift_at_query 1 件（hd-g03h2）を示していなかった（contracts 7361041f で再回答を得た：「判断は変えず、重なった commit だけ調べる」。調査の結論は S2 の k67Readings.limits (g)）。判定に使わないが、手順の選択（PR-3 を進めるか）に効いたことは排除できない"
+    },
+    {
+      "id": "setup-quiesce-after-dev",
+      "reading": "setup の静止（DR-CP4-L-27。setupReadings.reopen.quiesce、freshnessSettle.setup、receiptFields の readBack.maintenance・quiesce）：最後の session を閉じた workspace の静止の定義（running の run 0、retry の予定 0、2 回連続の読みの一致）、静止していなければ quiesce の session で開き直して待つ枠（最大 2 回・各 60 s。L-24 の閉じた集合の外の別枠で、使い切れば [precheck] S1i maintenance-quiesce）、retry の予定の猶予 5 s（RETRY_DISPATCH_GRACE_MS）、cold DB の running・retryPending を止める読み、開き直しが Index metadata を動かしたら止める読み、測定の入口の検査（frozen の受領書。dev の受領書は対象外）",
+      "chosenBy": "ユーザーの回答（contracts 337ff239。問 1『今回の S4 に入れる (Recommended)』。範囲は dev での効果の確認 1 回と、L-27 の『記録だけ』を『止める』に変えること）。案 B（開き直して静止まで待つ）を主、最後の枝を案 A の stop、測定側の入口に案 C という組み合わせは、設計文書（fusion-eval-data の setup-quiesce-design.md。agent の起案）の推奨で、ユーザーへの質問に入っていた。実装は builder（Claude の agent。39b89bc3）。定数（開き直し 2 回、待ち 60 s、猶予 5 s）は設計文書に無く、builder が置いた値で、ユーザーの選択を経ていない（その値を誰が決めたかを示す記録は無い）",
+      "basis": "dev gate の hd-g03h2 の drift_at_query 1 件（setup が dependency-verify の running 行を残したまま DB を写し、測定 session の起動時の復旧がその run を INTERRUPTED で閉じ、同じ work_key の retry が probe の時点で走っていた）を見た後に置いた。定数は 39b89bc3 で置き、その後の dev の 3 回（qz1：開き直し 0 回。qzo1・qzo2：dev 専用の枝で開き直しの経路を通した）を見ても変えていない（git diff 39b89bc3..HEAD は harness の 3 file について空）。向きは止まる側で、閾値の緩和ではない（偏りは『止まりすぎ』）。前例は freshness-settle の行（session の中の maintenance の待ち切れは開示のまま。最後の session の後と cold DB の読み返しは L-27 で止める）。凍結の G-03/frontier-exceeded と、2 回を使い切って止まる経路は実機で通していない"
+    }
+  ]
+}

@@ -1,3 +1,4 @@
+import { d2aFailureText } from "@/lib/d2aFailureText";
 import { useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -20,7 +21,7 @@ import {
   listAnnotationsForScene,
   runPostEffect,
 } from "@/features/post-effect/api";
-import { getPromptCatalog } from "@/prompts/index";
+import { loadPostEffectPrompts } from "@/prompts/index";
 import { appendKouetsuGuidance } from "@/features/post-effect/customInstruction";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { applyAnnotationsToEditor } from "@/features/post-effect/applyAnnotationsToEditor";
@@ -98,6 +99,7 @@ export function usePseudoCommentRun({
         customKouetsu,
         { provider: ov.provider, endpointId: ov.endpointId },
       );
+      const prompts = await loadPostEffectPrompts(lang);
       const outcome = await new Promise<{
         ok: boolean;
         e?: PostEffectDoneEvent;
@@ -121,10 +123,7 @@ export function usePseudoCommentRun({
             // custom は区切り行の前 (appendKouetsuGuidance)、READER PERSONA は
             // JSON スキーマの後 (buildPseudoCommentSystemPrompt) に入る。
             system_prompt: buildPseudoCommentSystemPrompt(
-              appendKouetsuGuidance(
-                getPromptCatalog(lang).postEffect.pseudoCommentSystem,
-                customKouetsu,
-              ),
+              appendKouetsuGuidance(prompts.pseudoCommentSystem, customKouetsu),
               brief,
             ),
             persona,
@@ -133,7 +132,9 @@ export function usePseudoCommentRun({
             onDone: (e) => resolve({ ok: true, e }),
             onError: (e) => resolve({ ok: false, error: e.error }),
           },
-        ).catch((err) => resolve({ ok: false, error: String(err) }));
+        ).catch((err) =>
+          resolve({ ok: false, error: d2aFailureText(err, String(err)) }),
+        );
       });
 
       // 生成後、対象シーンの annotation を再取得して annotationStore と本文の
@@ -169,7 +170,7 @@ export function usePseudoCommentRun({
       setLaunching(false);
       postEffectErrorToast(
         t("kouetsu.pseudoComment.launchFailed"),
-        e instanceof Error ? e.message : String(e),
+        d2aFailureText(e, e instanceof Error ? e.message : String(e)),
       );
     }
   }, [

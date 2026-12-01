@@ -15,6 +15,32 @@ import type { AiSettings } from "./types";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
+import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
+import {
+  admitConversationEdit,
+  isEditTargetCurrent,
+  readPendingCommand,
+  snapshotEditTarget,
+} from "./chatEgressClosure";
+
+/**
+ * The extraction record (CW 8; DR-DA2B-R2). The entry already exists when its
+ * record fails (a typed refusal, or a temporary D2a refusal from activation
+ * stage 4 to the stop confirmation), so the dialog still closes and the
+ * failure is shown instead of leaving the dialog open, where pressing again
+ * would create the entry twice. No automatic retry.
+ */
+export async function recordExtraction(
+  messageId: string,
+  patch: Parameters<typeof chatApi.updateMessageMetadata>[1],
+): Promise<void> {
+  try {
+    await chatApi.updateMessageMetadata(messageId, patch);
+  } catch (error) {
+    console.error("chat extraction record failed", error);
+    toast.error(i18next.t("common.error"));
+  }
+}
 
 export interface ChatExtractionDialogState {
   open: boolean;
@@ -41,6 +67,12 @@ interface UseChatMessageActionsOptions {
   aiSettings: AiSettings | null;
   chatEditorRef: RefObject<Editor | null>;
   syncInsertedToEditorMetadata: (messageId: string) => void;
+  /**
+   * The edit-and-resend entrance is closed (K3/2 "chat の書込みの入口" 4: a
+   * conversation that is not a scene's, while restricted; DR-DA2B-R6). Its
+   * resend could not be saved, so the edit would only delete. Deletion stays.
+   */
+  editClosed?: boolean;
 }
 
 const emptyCodexDialog = (): ChatExtractionDialogState => ({
@@ -61,6 +93,7 @@ export function useChatMessageActions({
   aiSettings,
   chatEditorRef,
   syncInsertedToEditorMetadata,
+  editClosed,
 }: UseChatMessageActionsOptions) {
   const editUserMessage = useChatStore((s) => s.editUserMessage);
   const deleteMessage = useChatStore((s) => s.deleteMessage);
@@ -116,7 +149,7 @@ export function useChatMessageActions({
         sourceChatMessageId: messageId,
       });
       if (!entry) return;
-      await chatApi.updateMessageMetadata(messageId, {
+      await recordExtraction(messageId, {
         extractedCodex: [entry.id],
       });
       void requestOpenInCodex(entry.id);
@@ -160,7 +193,7 @@ export function useChatMessageActions({
         { silent: true },
       );
       if (!snippet) return;
-      await chatApi.updateMessageMetadata(messageId, {
+      await recordExtraction(messageId, {
         extractedSnippets: [snippet.id],
       });
       useLayoutStore.getState().showPanel("snippets");
@@ -179,7 +212,7 @@ export function useChatMessageActions({
       }
       const entry = await createCodexEntry(data);
       if (entry && extractionDialog.messageId) {
-        await chatApi.updateMessageMetadata(extractionDialog.messageId, {
+        await recordExtraction(extractionDialog.messageId, {
           extractedCodex: [entry.id],
         });
       }
@@ -199,7 +232,7 @@ export function useChatMessageActions({
       }
       const snippet = await createSnippet(data, { silent: true });
       if (snippet && snippetDialog.messageId) {
-        await chatApi.updateMessageMetadata(snippetDialog.messageId, {
+        await recordExtraction(snippetDialog.messageId, {
           extractedSnippets: [snippet.id],
         });
       }
@@ -232,16 +265,43 @@ export function useChatMessageActions({
 
   const handleEditMessage = useCallback(
     (messageId: string) => {
-      const { content, mentionedSceneIds } = editUserMessage(messageId);
-      const editor = chatEditorRef.current;
-      if (!content || !editor) return;
-      editor.commands.setContent(content);
-      if (mentionedSceneIds && mentionedSceneIds.length > 0) {
-        restoreSceneMentionChips(editor, mentionedSceneIds);
+      if (PROFILE_ACTIVATION_UI_ENABLED && editClosed) {
+        toast.info(i18next.t("profileEgress.chat.editClosed"));
+        return;
       }
-      editor.commands.focus("end");
+      // 再送が capture に入らない（場面の会話でない、または route が capture の外）
+      // ときは、定数に依らず状態を読んでから進む（DR-DA2B-R17、R29）。
+      // 入力欄に保留中の slash command は再送に付くので判定に含める（R32）。
+      const target = snapshotEditTarget(
+        useChatStore.getState(),
+        messageId,
+        readPendingCommand(chatEditorRef.current),
+      );
+      void admitConversationEdit({
+        target,
+        // 削除の前提：本文を戻す先の editor が生きていること（読取の間に ChatPanel を
+        // 閉じても、行だけを消さない。DR-DA2B-R21）。
+        isCurrent: () => {
+          const editor = chatEditorRef.current;
+          return (
+            editor !== null &&
+            !editor.isDestroyed &&
+            isEditTargetCurrent(target, useChatStore.getState())
+          );
+        },
+        proceed: () => {
+          const { content, mentionedSceneIds } = editUserMessage(messageId);
+          const editor = chatEditorRef.current;
+          if (!content || !editor) return;
+          editor.commands.setContent(content);
+          if (mentionedSceneIds && mentionedSceneIds.length > 0) {
+            restoreSceneMentionChips(editor, mentionedSceneIds);
+          }
+          editor.commands.focus("end");
+        },
+      });
     },
-    [chatEditorRef, editUserMessage],
+    [chatEditorRef, editClosed, editUserMessage],
   );
 
   const handleDeleteMessage = useCallback(

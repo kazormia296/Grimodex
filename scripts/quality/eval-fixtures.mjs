@@ -3,6 +3,9 @@ import path from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 import yaml from "js-yaml";
+import { validateNir1FinalRequestFixtures } from "./nir1-packing/final-request/contract.mjs";
+import { validateNir1GraphCases } from "./nir1-graph/contract.mjs";
+import { validateNir1ObservationPrep } from "./nir1-graph/observation-prep.mjs";
 
 const DEFAULT_REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 
@@ -208,9 +211,9 @@ export async function validateQualityModel(
   if (
     !Array.isArray(model.cases) ||
     model.cases.length < 20 ||
-    model.cases.length > 32
+    model.cases.length > 35
   ) {
-    errors.push("light evaluation corpus must contain 20-32 cases");
+    errors.push("light evaluation corpus must contain 20-35 cases");
   }
 
   const requirementIds = new Set();
@@ -873,12 +876,83 @@ function buildBlockedEvaluationReport(model) {
   }));
 }
 
+/**
+ * NIR-1 C-product Graph cases (G-01..G-08): schema, l6-l9 class rows, Raw
+ * prediction guard and rule-derived expectations. No runtime is executed.
+ */
+export async function buildNir1GraphCaseReport({
+  repoRoot = DEFAULT_REPO_ROOT,
+} = {}) {
+  const result = await validateNir1GraphCases({ repoRoot });
+  return {
+    status: result.errors.length === 0 ? "passed" : "failed",
+    scope:
+      "Predeclared fixture shape, l6-l9 class rows, Raw-prediction lexical guard and rule-derived Graph expectations only; no Raw, IR or Graph runtime result.",
+    cases: result.cases,
+    freeze: result.freeze,
+    errors: result.errors,
+  };
+}
+
+/**
+ * NIR-1 CP-4 observation-prep documents (K2/4 addenda, observation-prep
+ * record, (b) traces, K6/4 procedure draft, author declaration): copies of the
+ * contracts and the frozen fixtures, referenced digests, Q >= 200, the editing
+ * density and no approval operation. A draft with S4 placeholders validates
+ * but is reported as not formal-ready. No runtime result is read.
+ */
+export async function buildNir1ObservationPrepReport({
+  repoRoot = DEFAULT_REPO_ROOT,
+} = {}) {
+  const result = await validateNir1ObservationPrep({ repoRoot });
+  return {
+    status: result.status,
+    formalReady: result.formalReady,
+    placeholders: result.placeholders,
+    scope:
+      "Pre-observation documents only (contract copies, frozen-fixture digests, trace density and length, procedure values); no Raw, IR or Graph runtime result.",
+    errors: result.errors,
+  };
+}
+
+/**
+ * NIR-1 final-request (DP-H) fixture: shape, freeze record, independent review
+ * and sha256 bindings of every fixture version. The state is the evidence
+ * version's (`not-placed` until its file is placed, not an error); `versions`
+ * lists each version, including the superseded HOLD record. No Native, Raw, IR
+ * or model result is read.
+ */
+export async function buildNir1FinalRequestFixtureReport({
+  repoRoot = DEFAULT_REPO_ROOT,
+} = {}) {
+  const result = await validateNir1FinalRequestFixtures({ repoRoot });
+  return {
+    status: result.errors.length === 0 ? "passed" : "failed",
+    state: result.status,
+    fixtureVersion: result.fixtureVersion,
+    scope:
+      "Fixture shape, freeze-record and independent-review bindings only, for every fixture version (the state is the evidence version's); no Native packer, renderer, D-final or model result is read, and a missing fixture is reported as not-placed.",
+    cases: result.cases,
+    freeze: result.freeze,
+    versions: (result.versions ?? []).map((entry) => ({
+      fixtureVersion: entry.fixtureVersion,
+      supersededBy: entry.supersededBy,
+      state: entry.status,
+      freeze: entry.freeze,
+    })),
+    errors: result.errors,
+  };
+}
+
 async function main() {
   const model = await loadQualityModel();
   const validation = await validateQualityModel(model);
   const fixtureContracts = evaluateFixtureContracts(model);
   const heavy = buildHeavyEvaluationReport(model);
   const blocked = buildBlockedEvaluationReport(model);
+  const nir1Graph = await buildNir1GraphCaseReport();
+  const nir1FinalRequest = await buildNir1FinalRequestFixtureReport();
+  const nir1ObservationPrep = await buildNir1ObservationPrepReport();
   const report = {
     version: 1,
     generatedAt: new Date().toISOString(),
@@ -895,9 +969,18 @@ async function main() {
     },
     heavy,
     blocked,
+    nir1Graph,
+    nir1FinalRequest,
+    nir1ObservationPrep,
   };
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-  if (validation.errors.length > 0 || fixtureContracts.failed > 0)
+  if (
+    validation.errors.length > 0 ||
+    fixtureContracts.failed > 0 ||
+    nir1Graph.errors.length > 0 ||
+    nir1FinalRequest.errors.length > 0 ||
+    nir1ObservationPrep.errors.length > 0
+  )
     process.exitCode = 1;
 }
 

@@ -3,7 +3,7 @@
 //! napi 側は `Backend` の `AppState` でこの型をそのまま保持する。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::error::{AppError, AppResult};
@@ -20,21 +20,50 @@ use crate::Database;
 ///
 /// Background tasks must pin [`Arc<WorkspaceAuthority>`] (via
 /// [`active_workspace_snapshot`] / [`active_database`]), never a bare
-/// `Arc<Database>`. Dropping the last authority Arc releases the lease and
-/// allows cross-process exclusive migration / restore.
+/// `Arc<Database>`. Dropping the last authority Arc releases the DB/index;
+/// a C-query child claim may independently retain its exact shared lease/slot
+/// fence after READY through retirement, or until process exit if quarantined.
 pub struct WorkspaceAuthority {
     db: Database,
     path: PathBuf,
-    lease: WorkspaceLease,
-    identity: u64,
+    retention: Arc<WorkspaceRetentionFence>,
     nir_chronicle_index:
         crate::narrative_extraction::nir1_chronicle_index::NirChronicleIndexRuntime,
+}
+
+/// A C-query child claim keeps the exact file lease and one-child slot alive
+/// independently of DB/index authority from READY through retirement, or
+/// process-lifetime if cleanup cannot be proved.
+struct WorkspaceRetentionFence {
+    lease: WorkspaceLease,
+    identity: u64,
+    c_query_child_claimed: AtomicBool,
 }
 
 static NEXT_WORKSPACE_AUTHORITY_ID: AtomicU64 = AtomicU64::new(1);
 
 impl WorkspaceAuthority {
     pub fn new(db: Database, path: PathBuf, lease: WorkspaceLease) -> Self {
+        // DR-DBC-1: the published authority's connection hands its WAL
+        // checkpoints to a background connection instead of running them
+        // inside a foreground commit. Best effort: when it cannot start, the
+        // connection keeps SQLite's own autocheckpoint (the WAL stays bounded
+        // either way) and the open must not fail.
+        match db.start_background_checkpoint() {
+            Ok(outcome) => tracing::debug!(?outcome, "workspace WAL background checkpoint"),
+            Err(error) => {
+                tracing::warn!("workspace WAL background checkpoint not started: {error}");
+            }
+        }
+        // DR-DBC-5: the in-memory audit-only lists (V-6) are keyed by file path
+        // and lineage. A file replaced by an older copy of itself keeps both, so
+        // a new authority never inherits lists recorded before it opened.
+        if let Err(error) = db.with_conn(|conn| {
+            crate::narrative_extraction::nir1_chronicle_index::read_identity::forget_audit_only_states(conn);
+            Ok(())
+        }) {
+            tracing::warn!("audit-only lists of the opened file were not dropped: {error}");
+        }
         let identity = NEXT_WORKSPACE_AUTHORITY_ID.fetch_add(1, Ordering::Relaxed);
         let nir_chronicle_index =
             crate::narrative_extraction::nir1_chronicle_index::NirChronicleIndexRuntime::new(
@@ -43,8 +72,11 @@ impl WorkspaceAuthority {
         Self {
             db,
             path,
-            lease,
-            identity,
+            retention: Arc::new(WorkspaceRetentionFence {
+                lease,
+                identity,
+                c_query_child_claimed: AtomicBool::new(false),
+            }),
             nir_chronicle_index,
         }
     }
@@ -58,14 +90,54 @@ impl WorkspaceAuthority {
     }
 
     pub fn lease(&self) -> &WorkspaceLease {
-        &self.lease
+        &self.retention.lease
     }
 
     /// Monotonic process-local authority instance identity. Unlike an Arc
     /// address, it cannot be reused when a same-path restore drops and
     /// replaces the previous authority.
     pub fn identity(&self) -> u64 {
-        self.identity
+        self.retention.identity
+    }
+
+    /// Stable identity of this authority's opened SQLite main database file.
+    /// This stays internal to Native lifecycle checks and is never serialized.
+    #[doc(hidden)]
+    pub fn main_database_file_identity(&self) -> anyhow::Result<String> {
+        let path = self.db.with_conn(|conn| {
+            let path: String = conn.query_row(
+                "SELECT file FROM pragma_database_list WHERE name = 'main'",
+                [],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                !path.trim().is_empty(),
+                "physical main database identity is unavailable"
+            );
+            Ok(PathBuf::from(path))
+        })?;
+        Self::database_file_identity_for_path(&path)
+    }
+
+    /// Capture a target's stable file identity before Native Open admission.
+    /// Missing/unavailable identity is handled fail-closed by a live quarantine.
+    #[doc(hidden)]
+    pub fn database_file_identity_for_path(path: &Path) -> anyhow::Result<String> {
+        #[cfg(not(any(unix, windows)))]
+        anyhow::bail!("physical main database identity is unavailable on this platform");
+
+        #[cfg(any(unix, windows))]
+        crate::narrative_extraction::sqlite_database_file_identity(path)
+    }
+
+    pub(crate) fn claim_c_query_child(self: &Arc<Self>) -> Option<CQueryChildClaim> {
+        self.retention
+            .c_query_child_claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| CQueryChildClaim {
+                retention: Arc::clone(&self.retention),
+            })
     }
 
     pub fn nir_chronicle_index_runtime(
@@ -79,6 +151,26 @@ impl WorkspaceAuthority {
         std::fs::create_dir_all(&path).map_err(anyhow::Error::from)?;
         let lease = crate::workspace_lease::try_acquire_shared(&path)?;
         Ok(Arc::new(Self::new(db, path, lease)))
+    }
+}
+
+/// Never released by Drop: only a dropped result lease plus proved child
+/// exit+EOF+reader-join allow the owner to reopen admission. After READY this
+/// exact lease/slot fence remains pinned independently of the DB/index
+/// authority; cleanup-unproved detachment may keep it process-lifetime.
+pub(crate) struct CQueryChildClaim {
+    retention: Arc<WorkspaceRetentionFence>,
+}
+impl CQueryChildClaim {
+    #[cfg(test)]
+    pub(crate) fn is_held_for_test(&self) -> bool {
+        self.retention.c_query_child_claimed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn release(self) {
+        self.retention
+            .c_query_child_claimed
+            .store(false, Ordering::Release);
     }
 }
 
@@ -135,7 +227,8 @@ pub struct WorkspaceState {
     /// 併走 migrate (add_column_if_missing の check-then-act) と二重
     /// VACUUM INTO を防ぐ。ガードは絶対に await を跨がないこと
     /// (std::sync::MutexGuard は !Send)。
-    pub open_lock: Mutex<()>,
+    /// Also owns scheduled maintenance workers and retained shutdown fences.
+    pub open_lock: Mutex<crate::open::WorkspaceMaintenanceOwner>,
 }
 
 impl WorkspaceState {
@@ -156,6 +249,9 @@ impl WorkspaceState {
 #[derive(Clone)]
 pub struct ActiveWorkspaceSnapshot {
     pub authority: PinnedWorkspaceDb,
+    /// Exact Ready binding captured with this participant, absent only on the
+    /// frozen legacy NoWorkspace compatibility path.
+    binding: Option<crate::workspace_lifecycle::LiveBinding>,
     /// Keeps the lifecycle core aware of the pinned DB operation until this
     /// snapshot (and any intentional clone) is dropped.
     _participant: crate::workspace_lifecycle::WorkspaceParticipant,
@@ -173,8 +269,139 @@ impl ActiveWorkspaceSnapshot {
         &self._participant
     }
 
+    /// The exact Ready binding captured with this participant (`None` only on
+    /// the frozen legacy NoWorkspace compatibility path).
+    #[cfg_attr(not(feature = "native-current-human-capture"), allow(dead_code))]
+    pub(crate) fn live_binding(&self) -> Option<&crate::workspace_lifecycle::LiveBinding> {
+        self.binding.as_ref()
+    }
+
+    pub(crate) fn check_current_binding(&self) -> anyhow::Result<()> {
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("NEX_WORKSPACE_BINDING_UNAVAILABLE"))?;
+        self._participant.with_current_binding(binding, || ())?;
+        Ok(())
+    }
+
+    pub(crate) fn detach_c_query_quarantine(
+        &self,
+    ) -> Option<crate::workspace_lifecycle::WorkspaceQuarantineFence> {
+        self._participant
+            .detach_c_query_quarantine(self.binding.as_ref()?)
+    }
+
+    /// Transfer the exact binding and participant after the C-query reader has
+    /// published READY, then drop only this snapshot's authority reference.
+    pub(crate) fn into_c_query_ready_owner(self) -> Result<CQueryReadyWorkspace, Self> {
+        let Self {
+            authority,
+            binding,
+            _participant,
+        } = self;
+        let Some(binding) = binding else {
+            return Err(Self {
+                authority,
+                binding: None,
+                _participant,
+            });
+        };
+        drop(authority);
+        Ok(CQueryReadyWorkspace {
+            binding,
+            _participant,
+        })
+    }
+
+    /// Drop this snapshot's authority/binding references but retain its exact
+    /// lifecycle participant only while the core still counts it as a safe
+    /// pre-I/O drain barrier. Refusal returns the intact snapshot.
+    pub(crate) fn into_c_query_fallback_participant(
+        self,
+    ) -> Result<crate::workspace_lifecycle::WorkspaceParticipant, Self> {
+        let Self {
+            authority,
+            binding,
+            _participant,
+        } = self;
+        match _participant.try_retain_for_c_query_fallback() {
+            Ok(_participant) => Ok(_participant),
+            Err(_participant) => Err(Self {
+                authority,
+                binding,
+                _participant,
+            }),
+        }
+    }
+
     pub fn path(&self) -> &Path {
         self.authority.path()
+    }
+
+    /// Durable workspace identity captured once when this workspace became
+    /// Ready. `None` when the snapshot has no Ready binding or the identity
+    /// was unavailable (non-Unicode or unresolvable root, unreadable id).
+    /// Consumed by the HS-1 history context builder (HS1-4).
+    #[allow(dead_code)]
+    pub(crate) fn durable_workspace_identity(
+        &self,
+    ) -> Option<&crate::nir1_generation::history_context::DurableWorkspaceIdentity> {
+        self.binding.as_ref()?.durable_workspace_identity()
+    }
+}
+
+/// Cross-crate test support only: emulate a cleanup-unproved C-query by
+/// detaching this unique snapshot's exact participant into a process-lifetime
+/// quarantine fence (leaked, as production detachment does). False when the
+/// fence cannot be taken; the snapshot is then dropped normally.
+#[cfg(any(test, feature = "workspace-maintenance-test-support"))]
+#[doc(hidden)]
+pub fn leak_c_query_quarantine_fence_for_test(snapshot: ActiveWorkspaceSnapshot) -> bool {
+    match snapshot.detach_c_query_quarantine() {
+        Some(fence) => {
+            drop(snapshot);
+            std::mem::forget(fence);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The exact C-query binding and lifecycle barrier retained after READY,
+/// without pinning the workspace DB/index authority.
+pub(crate) struct CQueryReadyWorkspace {
+    binding: crate::workspace_lifecycle::LiveBinding,
+    _participant: crate::workspace_lifecycle::WorkspaceParticipant,
+}
+
+impl CQueryReadyWorkspace {
+    pub(crate) fn check_current_binding(&self) -> anyhow::Result<()> {
+        self._participant
+            .with_current_binding(&self.binding, || ())?;
+        Ok(())
+    }
+
+    pub(crate) fn detach_c_query_quarantine(
+        &self,
+    ) -> Option<crate::workspace_lifecycle::WorkspaceQuarantineFence> {
+        self._participant.detach_c_query_quarantine(&self.binding)
+    }
+
+    pub(crate) fn into_c_query_fallback_participant(
+        self,
+    ) -> Result<crate::workspace_lifecycle::WorkspaceParticipant, Self> {
+        let Self {
+            binding,
+            _participant,
+        } = self;
+        match _participant.try_retain_for_c_query_fallback() {
+            Ok(_participant) => Ok(_participant),
+            Err(_participant) => Err(Self {
+                binding,
+                _participant,
+            }),
+        }
     }
 }
 
@@ -223,6 +450,7 @@ fn db_participant(
     };
     result.map_err(|error| match error {
         LifecycleError::ActiveOperations => AppError::WorkspaceSwitching,
+        LifecycleError::WorkspaceQuarantined => AppError::WorkspaceQuarantined,
         other => AppError::from(other),
     })
 }
@@ -296,6 +524,7 @@ fn resolve_workspace_snapshot(
                 if let Some(ws) = inner.as_ref() {
                     return Ok(ActiveWorkspaceSnapshot {
                         authority: Arc::clone(&ws.authority),
+                        binding: None,
                         _participant: participant,
                     });
                 }
@@ -329,6 +558,7 @@ fn resolve_workspace_snapshot(
         }
         Ok(ActiveWorkspaceSnapshot {
             authority: Arc::clone(&ws.authority),
+            binding: Some(binding),
             _participant: participant,
         })
     }
@@ -432,6 +662,48 @@ mod tests {
         ).expect_err("compatibility refusal");
         assert!(matches!(error, AppError::WorkspaceSwitching));
         assert_eq!(core.workspace_participant_count().expect("released"), 0);
+    }
+
+    #[test]
+    fn quarantined_workspace_refuses_db_with_its_own_marker_not_switching() {
+        let path = std::env::temp_dir().join(format!(
+            "grimodex-state-quarantine-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
+        let authority = WorkspaceAuthority::from_database_for_test(db, path).expect("authority");
+        let state = WorkspaceState {
+            inner: Mutex::new(Some(ActiveWorkspace::new(authority.clone()))),
+            safe_mode: crate::recovery::SafeModeState::default(),
+            switching: WorkspaceLifecycleCompatibilityView::new(false),
+            open_lock: Mutex::new(Default::default()),
+        };
+        // A fence needs a Ready binding with a physical file identity.
+        state
+            .switching
+            .core()
+            .set_ready(
+                LiveBinding::new(
+                    authority.path().to_string_lossy(),
+                    "ws-quarantine",
+                    authority.identity(),
+                    0,
+                )
+                .with_main_database_file_identity("test-db-quarantine".to_string()),
+            )
+            .expect("ready");
+        let snapshot = active_workspace_snapshot(&state).expect("snapshot");
+        assert!(leak_c_query_quarantine_fence_for_test(snapshot));
+        let error = with_db_state(&state, |_db| -> anyhow::Result<()> {
+            panic!("no DB under quarantine")
+        })
+        .expect_err("quarantine refusal");
+        assert!(matches!(error, AppError::WorkspaceQuarantined));
+        let wire = error.to_string();
+        assert!(wire.contains("WORKSPACE_QUARANTINED"));
+        // The unsaved-edit guard on the renderer must not mistake it for a
+        // transient switch that clears by retrying.
+        assert!(!wire.contains("WORKSPACE_SWITCHING"));
     }
 
     #[test]
@@ -545,7 +817,7 @@ mod tests {
             inner: Mutex::new(Some(ActiveWorkspace::new(authority))),
             safe_mode: crate::recovery::SafeModeState::default(),
             switching: WorkspaceLifecycleCompatibilityView::new(false),
-            open_lock: Mutex::new(()),
+            open_lock: Mutex::new(Default::default()),
         };
         let authority = state
             .inner
@@ -566,6 +838,48 @@ mod tests {
             ))
             .expect("test lifecycle ready");
         state
+    }
+
+    #[test]
+    fn active_snapshot_exposes_the_durable_workspace_identity_of_its_ready_binding() {
+        let state = workspace_state_with_db();
+        // Ready bindings built without an identity expose none.
+        let snapshot = active_workspace_snapshot(&state).expect("snapshot");
+        assert_eq!(snapshot.durable_workspace_identity(), None);
+        drop(snapshot);
+
+        let identity =
+            crate::nir1_generation::history_context::DurableWorkspaceIdentity::from_parts(
+                "ws",
+                "/canonical/root",
+            )
+            .expect("identity");
+        drop(state);
+        let path =
+            std::env::temp_dir().join(format!("grimodex-state-hs1-{}", uuid::Uuid::new_v4()));
+        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
+        let authority = WorkspaceAuthority::from_database_for_test(db, path).expect("authority");
+        let state = WorkspaceState {
+            inner: Mutex::new(Some(ActiveWorkspace::new(authority.clone()))),
+            safe_mode: crate::recovery::SafeModeState::default(),
+            switching: WorkspaceLifecycleCompatibilityView::new(false),
+            open_lock: Mutex::new(Default::default()),
+        };
+        state
+            .switching
+            .core()
+            .set_ready(
+                LiveBinding::new(
+                    authority.path().to_string_lossy(),
+                    "ws",
+                    authority.identity(),
+                    0,
+                )
+                .with_durable_workspace_identity(Some(identity.clone())),
+            )
+            .expect("ready");
+        let snapshot = active_workspace_snapshot(&state).expect("snapshot");
+        assert_eq!(snapshot.durable_workspace_identity(), Some(&identity));
     }
 
     #[test]
@@ -648,7 +962,7 @@ mod tests {
             inner: Mutex::new(None),
             safe_mode: crate::recovery::SafeModeState::default(),
             switching: WorkspaceLifecycleCompatibilityView::new(false),
-            open_lock: Mutex::new(()),
+            open_lock: Mutex::new(Default::default()),
         };
         let err = with_db_state(&state, |_db| Ok(())).expect_err("未オープンはエラー");
         assert!(err.to_string().contains("No workspace is open"));
@@ -660,7 +974,7 @@ mod tests {
             inner: Mutex::new(None),
             safe_mode: crate::recovery::SafeModeState::default(),
             switching: WorkspaceLifecycleCompatibilityView::new(false),
-            open_lock: Mutex::new(()),
+            open_lock: Mutex::new(Default::default()),
         };
         let err = active_database(&state)
             .err()
@@ -691,6 +1005,132 @@ mod tests {
         assert!(error.to_string().contains("WORKSPACE_SWITCHING"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn main_database_file_identity_matches_directory_symlink_alias() -> anyhow::Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "grimodex-state-file-identity-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&path)?;
+        let db = Database::new(&path.join("grimodex.db"))?;
+        let authority = WorkspaceAuthority::from_database_for_test(db, path.clone())?;
+        let identity = authority.main_database_file_identity()?;
+        let alias = path.with_file_name(format!(
+            "{}-alias",
+            path.file_name().expect("unique temp dir").to_string_lossy()
+        ));
+        std::os::unix::fs::symlink(&path, &alias)?;
+        let alias_path = alias.join("grimodex.db");
+        let alias_identity = WorkspaceAuthority::database_file_identity_for_path(&alias_path)?;
+        assert_eq!(identity, alias_identity);
+        let hard_link = path.with_file_name(format!(
+            "{}-hard-link.db",
+            path.file_name().expect("unique temp dir").to_string_lossy()
+        ));
+        std::fs::hard_link(path.join("grimodex.db"), &hard_link)?;
+        let hard_link_identity = WorkspaceAuthority::database_file_identity_for_path(&hard_link)?;
+        assert_eq!(identity, hard_link_identity);
+
+        drop(authority);
+        std::fs::remove_file(alias)?;
+        std::fs::remove_file(hard_link)?;
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn child_claim_retains_file_lease_without_retaining_database_authority() {
+        let path = std::env::temp_dir().join(format!(
+            "grimodex-state-retention-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
+        let authority =
+            WorkspaceAuthority::from_database_for_test(db, path.clone()).expect("test authority");
+        let weak = Arc::downgrade(&authority);
+        let claim = authority.claim_c_query_child().expect("child slot");
+        assert!(authority.claim_c_query_child().is_none());
+
+        drop(authority);
+        assert!(
+            weak.upgrade().is_none(),
+            "claim must not retain DB/index authority"
+        );
+        assert!(
+            crate::workspace_lease::acquire_exclusive(&path, std::time::Duration::ZERO).is_err(),
+            "detached child claim must retain its original shared file lease"
+        );
+
+        claim.release();
+        crate::workspace_lease::acquire_exclusive(&path, std::time::Duration::ZERO)
+            .expect("proved claim release drops the shared file lease");
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn active_workspace_snapshot_shares_live_binding_payloads() {
+        let state = workspace_state_with_db();
+        let (locator, authority_instance) = {
+            let workspace = state.inner.lock().expect("workspace lock");
+            let authority = &workspace.as_ref().expect("active workspace").authority;
+            (
+                authority.path().to_string_lossy().into_owned(),
+                authority.identity(),
+            )
+        };
+        let workspace_id = "w".repeat(16_384);
+        let binding = LiveBinding::new(locator, workspace_id, authority_instance, 1);
+        let core = state.lifecycle_core();
+        core.set_ready(binding.clone())
+            .expect("long-ID binding ready");
+
+        let snapshot = active_workspace_snapshot(&state).expect("workspace snapshot");
+        let captured = snapshot.binding.as_ref().expect("Ready binding");
+        let lifecycle_snapshot = core.snapshot().expect("lifecycle snapshot");
+        let LifecycleState::Ready(ready_binding) = lifecycle_snapshot.state else {
+            panic!("expected Ready binding");
+        };
+
+        assert_eq!(captured, &binding);
+        assert_eq!(captured.workspace_id.len(), 16_384);
+        assert!(Arc::ptr_eq(&binding.locator, &captured.locator));
+        assert!(Arc::ptr_eq(&binding.workspace_id, &captured.workspace_id));
+        assert!(Arc::ptr_eq(&ready_binding.locator, &captured.locator));
+        assert!(Arc::ptr_eq(
+            &ready_binding.workspace_id,
+            &captured.workspace_id
+        ));
+        let separately_allocated = LiveBinding::new(
+            captured.locator.as_ref(),
+            captured.workspace_id.as_ref(),
+            authority_instance,
+            1,
+        );
+        assert_eq!(captured, &separately_allocated);
+        assert!(!Arc::ptr_eq(
+            &captured.workspace_id,
+            &separately_allocated.workspace_id
+        ));
+
+        let serialized = serde_json::to_value(captured).expect("serialize binding");
+        let fields = serialized.as_object().expect("binding object");
+        assert_eq!(fields.len(), 4);
+        assert_eq!(
+            serialized["locator"].as_str(),
+            Some(captured.locator.as_ref())
+        );
+        assert_eq!(
+            serialized["workspace_id"].as_str(),
+            Some(captured.workspace_id.as_ref())
+        );
+        assert_eq!(
+            serialized["authority_instance"].as_u64(),
+            Some(authority_instance)
+        );
+        assert_eq!(serialized["recovery_generation"].as_u64(), Some(1));
+    }
+
     #[test]
     fn active_workspace_snapshot_pins_authority_including_lease() {
         let state = workspace_state_with_db();
@@ -713,9 +1153,7 @@ mod tests {
             Ok(_) => panic!("a direct authority replacement must fail closed until activation"),
             Err(error) => error,
         };
-        assert!(error
-            .to_string()
-            .contains("NEX_WORKSPACE_BINDING_CHANGED"));
+        assert!(error.to_string().contains("NEX_WORKSPACE_BINDING_CHANGED"));
         // Pinned snapshot still holds the original shared lease.
         let exclusive = crate::workspace_lease::acquire_exclusive(
             &original_path,
@@ -726,5 +1164,43 @@ mod tests {
             "snapshot must keep shared lease alive after workspace swap"
         );
         drop(snapshot);
+    }
+
+    #[test]
+    fn c_query_fallback_split_drops_owner_authority_and_keeps_transition_barrier() {
+        let state = workspace_state_with_db();
+        let core = state.lifecycle_core();
+        let authority_weak = {
+            let workspace = state.inner.lock().expect("workspace lock");
+            Arc::downgrade(&workspace.as_ref().expect("active workspace").authority)
+        };
+        let snapshot = active_workspace_snapshot(&state).expect("snapshot");
+        let participant = match snapshot.into_c_query_fallback_participant() {
+            Ok(participant) => participant,
+            Err(_) => panic!("live participant must be transferable"),
+        };
+        assert_eq!(core.workspace_participant_count().expect("count"), 1);
+        assert!(authority_weak
+            .upgrade()
+            .is_some_and(|authority| Arc::strong_count(&authority) == 2));
+
+        let ticket = match core
+            .begin_transition(crate::workspace_lifecycle::AdmissionKind::Open)
+            .expect("Open admission")
+        {
+            crate::workspace_lifecycle::AdmissionOutcome::Admitted(ticket) => ticket,
+            crate::workspace_lifecycle::AdmissionOutcome::NotAdmitted { .. } => {
+                panic!("Open must wait for the retained participant")
+            }
+        };
+        assert!(matches!(
+            core.physical_exclusive_for_ticket(&ticket),
+            Err(crate::workspace_lifecycle::LifecycleError::ActiveOperations)
+        ));
+        drop(participant);
+        let exclusive = core
+            .physical_exclusive_for_ticket(&ticket)
+            .expect("retired participant permits protected transition");
+        drop(exclusive);
     }
 }

@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  NARRATIVE_MAINTENANCE_NONCE_ENV,
   NARRATIVE_MAINTENANCE_OWNER_TOKEN,
   NARRATIVE_MAINTENANCE_OWNER_TOKEN_ENV,
+  NARRATIVE_MAINTENANCE_TRIGGER_ENV,
   parseNarrativeMaintenanceCiSeam,
   type NarrativeMaintenanceCiSeam,
 } from "./narrativeMaintenanceCiSeam.js";
@@ -135,6 +137,107 @@ describe("C2-5B production maintenance bootstrap", () => {
     }
   });
 
+  it("DR-PUBG-5-17: onCycleAccepted asks for a rediscovery unless the cycle was demand-only, and always drains the wake outbox", () => {
+    const scheduler = fakeScheduler();
+    const coordinator = fakeCoordinator();
+    const createScheduler = vi.fn(
+      (_backend: unknown, _options: { onCycleAccepted?: unknown }) =>
+        scheduler,
+    );
+    bootstrapNarrativeMaintenance(null, parseNarrativeMaintenanceCiSeam({}), {
+      createScheduler: createScheduler as never,
+      createCoordinator: (() => coordinator) as never,
+    });
+    const onCycleAccepted = createScheduler.mock.calls[0]?.[1]
+      .onCycleAccepted as (cycle: { demandOnly: boolean }) => void;
+
+    onCycleAccepted({ demandOnly: false });
+    expect(coordinator.requestRediscovery).toHaveBeenCalledTimes(1);
+    expect(coordinator.drainWakeOutbox).toHaveBeenCalledTimes(1);
+
+    onCycleAccepted({ demandOnly: true });
+    expect(coordinator.requestRediscovery).toHaveBeenCalledTimes(1);
+    expect(coordinator.drainWakeOutbox).toHaveBeenCalledTimes(2);
+  });
+
+  it("DR-PUBG-5-14: every launch that runs maintenance lets the coordinator accept Graph Index wakes (DR-BSEAM-1 accepted them for the B-ROUTE launch only)", () => {
+    const bRouteEnv = {
+      CI: "true",
+      [NARRATIVE_MAINTENANCE_OWNER_TOKEN_ENV]:
+        NARRATIVE_MAINTENANCE_OWNER_TOKEN,
+      [NARRATIVE_MAINTENANCE_NONCE_ENV]: "00000000-0000-4000-8000-000000000001",
+      [NARRATIVE_MAINTENANCE_TRIGGER_ENV]: "nir1-graph-index-build",
+    };
+    const cases: Array<{
+      name: string;
+      seam: NarrativeMaintenanceCiSeam;
+    }> = [
+      {
+        name: "b-route",
+        seam: parseNarrativeMaintenanceCiSeam(bRouteEnv, { isPackaged: false }),
+      },
+      {
+        name: "packaged",
+        seam: parseNarrativeMaintenanceCiSeam(bRouteEnv, { isPackaged: true }),
+      },
+      {
+        name: "not-ci",
+        seam: parseNarrativeMaintenanceCiSeam(
+          { ...bRouteEnv, CI: "false" },
+          { isPackaged: false },
+        ),
+      },
+      {
+        name: "wrong-owner",
+        seam: parseNarrativeMaintenanceCiSeam(
+          { ...bRouteEnv, [NARRATIVE_MAINTENANCE_OWNER_TOKEN_ENV]: "other" },
+          { isPackaged: false },
+        ),
+      },
+      { name: "no-trigger", seam: activeSeam() },
+      {
+        name: "other-trigger",
+        seam: activeSeam({ trigger: "graphContractDigest-changed" }),
+      },
+      // The product launch: no CI seam at all.
+      {
+        name: "product",
+        seam: parseNarrativeMaintenanceCiSeam({}, { isPackaged: true }),
+      },
+    ];
+    for (const { name, seam } of cases) {
+      const createScheduler = vi.fn(() => fakeScheduler());
+      const createCoordinator = vi.fn(
+        (_backend: unknown, _scheduler: unknown, _options?: unknown) =>
+          fakeCoordinator(),
+      );
+      bootstrapNarrativeMaintenance(null, seam, {
+        createScheduler: createScheduler as never,
+        createCoordinator: createCoordinator as never,
+      });
+      expect(createCoordinator, name).toHaveBeenCalledOnce();
+      // Native opens its gate (the const or the seam); main holds no second
+      // switch. Nothing else is passed to the coordinator.
+      expect(createCoordinator.mock.calls[0]?.[2], name).toEqual({
+        acceptGraphIndexBuildWakes: true,
+      });
+    }
+
+    // A B-ROUTE launch without a valid nonce never becomes an active seam.
+    expect(() =>
+      parseNarrativeMaintenanceCiSeam(
+        { ...bRouteEnv, [NARRATIVE_MAINTENANCE_NONCE_ENV]: "not-a-uuid" },
+        { isPackaged: false },
+      ),
+    ).toThrow();
+    expect(() =>
+      parseNarrativeMaintenanceCiSeam(
+        { ...bRouteEnv, [NARRATIVE_MAINTENANCE_NONCE_ENV]: undefined },
+        { isPackaged: false },
+      ),
+    ).toThrow();
+  });
+
   it("does not wire maintenance or scheduler observations into CI evidence", () => {
     const scheduler = fakeScheduler();
     const coordinator = fakeCoordinator();
@@ -159,7 +262,8 @@ describe("C2-5B production maintenance bootstrap", () => {
       | undefined;
     expect(schedulerOptions).not.toHaveProperty("onCycleSettled");
     expect(schedulerOptions).not.toHaveProperty("runtimeStateReader");
-    expect(coordinatorOptions).toBeUndefined();
+    // Only the acceptance of Native's wakes: no observer or evidence callback.
+    expect(coordinatorOptions).toEqual({ acceptGraphIndexBuildWakes: true });
   });
 });
 

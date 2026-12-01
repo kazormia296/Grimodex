@@ -12,9 +12,22 @@ const h = vi.hoisted(() => ({
     | { undo: () => Promise<void>; redo: () => Promise<void> }
     | undefined,
   isReplaying: false,
+  stickyCapture: vi.fn(async (_id: string) => undefined),
+  stickyRestore: vi.fn(async (_id: string) => undefined),
 }));
 
 vi.mock("@/lib/tauri", () => ({ invoke: vi.fn() }));
+// 付箋の読み戻しは別の試験。ここでは呼ぶ順序だけを見る（invoke の並びに混ぜない）。
+vi.mock(
+  "@/features/editor/stickies/ownerStickyMemory",
+  async (importOriginal) => ({
+    ...(await importOriginal<object>()),
+    createOwnerStickyMemory: () => ({
+      capture: h.stickyCapture,
+      restore: h.stickyRestore,
+    }),
+  }),
+);
 vi.mock("../treeStore", () => ({
   useTreeStore: {
     getState: () => ({ nodes: h.nodes, reloadTreeOrThrow: h.reloadImpl }),
@@ -217,6 +230,7 @@ describe("applyAiTreePlan — orchestration", () => {
     expect(invoke).toHaveBeenCalledTimes(1);
     expect((invoke as Mock).mock.calls[0][0]).toBe("ai_tree_plan_apply");
     expect(h.reloadImpl).toHaveBeenCalledTimes(1);
+    expect(res.undoId).toBe("tree-journal-1");
     const payload = (invoke as Mock).mock.calls[0][1].payload;
     expect(payload).toMatchObject({
       projectId: "proj-1",
@@ -256,6 +270,32 @@ describe("applyAiTreePlan — orchestration", () => {
       },
     });
     expect(h.closeTab).toHaveBeenCalled();
+  });
+
+  it("reads the created nodes' stickies before the undo and restores them after the redo", async () => {
+    setGroupNodes();
+    const { createdIds } = await applyAiTreePlan(groupPlan, ctx());
+    (invoke as Mock).mockClear();
+    h.stickyCapture.mockClear();
+    h.stickyRestore.mockClear();
+    h.isReplaying = true;
+
+    await h.pushed!.undo();
+    expect(h.stickyCapture.mock.calls.map((call) => call[0])).toEqual(
+      createdIds,
+    );
+    expect(h.stickyCapture.mock.invocationCallOrder.at(-1)!).toBeLessThan(
+      (invoke as Mock).mock.invocationCallOrder[0],
+    );
+    expect(h.stickyRestore).not.toHaveBeenCalled();
+
+    await h.pushed!.redo();
+    expect(h.stickyRestore.mock.calls.map((call) => call[0])).toEqual(
+      createdIds,
+    );
+    expect(h.stickyRestore.mock.invocationCallOrder[0]).toBeGreaterThan(
+      (invoke as Mock).mock.invocationCallOrder.at(-1)!,
+    );
   });
 
   it("still records + pushes undo when reload fails AFTER commit (M1: committed change must stay undoable)", async () => {

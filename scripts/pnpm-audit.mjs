@@ -1,46 +1,43 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-// The unpatched advisory is currently reachable only as a dev-tool dependency with got's HTTP cache disabled.
-// Revisit this exception by the end of 2026-10-17 in Asia/Tokyo.
-if (Date.now() >= Date.parse("2026-10-18T00:00:00+09:00")) {
-  throw new Error("GHSA-ch52-4w7c-c8xp audit exception expired");
-}
-
-// Any change to the reviewed dependency tree or builder options requires a fresh risk decision.
-const auditFiles = new Map();
-for (const [path, expected] of Object.entries({
-  "package.json":
-    "76591ad836c797506eadf1ca6d62ced37c3b657c836e1978206104eeac7fcbec",
-  "pnpm-lock.yaml":
-    "29075bd6d20ba4a82d3ec817855665b9274a5d0691efe4551aa20ea004d6f9bc",
-  "pnpm-workspace.yaml":
-    "9a7f624ee97d15d408101a966bd90cd5583553bd369f1f8559dbf808e0e775b0",
-  "electron-builder.yml":
-    "5c78bc304e01c550c03beabb422907ca86fcf8921f5136e87ae49676d60a1bf4",
-})) {
-  const contents = readFileSync(path);
-  if (createHash("sha256").update(contents).digest("hex") !== expected) {
-    throw new Error(
-      `GHSA-ch52-4w7c-c8xp audit exception needs review: ${path} changed`,
-    );
+// Audit a scratch copy of the manifests with a pinned pnpm.
+// GHSA-ch52-4w7c-c8xp was resolved by http-cache-semantics 4.3.0 (the registry marks <=4.2.0 as vulnerable).
+//
+// Temporary exception (decided by the user on 2026-11-18): GHSA-fc5q-39xc-vjpf (picomatch <=4.0.7, ReDoS
+// through single-branch repeated extglobs) has no published fix; the registry's latest picomatch is 4.0.7.
+// In pnpm-lock.yaml picomatch is pulled by build and test tools (vite, vitest, rollup plugins,
+// tinyglobby, fdir), and now also directly by `@mastra/core` (Mastra migration MP-1, 2026-11-19), which
+// depends on picomatch 4.0.7. The product bundle `dist-electron/mastra-agent.cjs` includes `@mastra/core`
+// from MP-3a. Decided 2026-11-19: the exception continues, and the Mastra workspace is never enabled,
+// which keeps user input away from picomatch (docs/plans/mastra-mp3-decisions.md DR-MP3-14 and DR-MP3-15).
+// Two checks keep that true: a static check that no product code enables a Mastra workspace or skills
+// (electron/main/mastra/mastraWorkspaceDisabled.static.test.ts), and `mastra-ee-check.mjs --dist`, which pins
+// the only importer of picomatch in the bundle to the workspace-skills chunk of `@mastra/core`.
+// When a fixed picomatch is published, raise it and remove this exception.
+// The exception ends at 2026-12-18 00:00 JST; extending it needs a fresh decision.
+const TEMPORARY_IGNORED_GHSAS = [
+  { id: "GHSA-fc5q-39xc-vjpf", expiresAt: "2026-12-18T00:00:00+09:00" },
+];
+for (const { id, expiresAt } of TEMPORARY_IGNORED_GHSAS) {
+  if (Date.now() >= Date.parse(expiresAt)) {
+    throw new Error(`${id} audit exception expired at ${expiresAt}`);
   }
-  if (path !== "electron-builder.yml") auditFiles.set(path, contents);
 }
 
-// Seed the scratch config; pnpm audit --ignore only writes config and skips the audit.
+// Seed the scratch config; the ignore flag of pnpm audit only writes config and skips the audit.
 const auditRoot = mkdtempSync(join(tmpdir(), "grimodex-pnpm-audit-"));
 try {
-  for (const [path, contents] of auditFiles) {
+  for (const path of ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"]) {
+    const contents = readFileSync(path);
     writeFileSync(
       join(auditRoot, path),
       path === "pnpm-workspace.yaml"
         ? Buffer.concat([
             Buffer.from(
-              "auditConfig:\n  ignoreGhsas:\n    - GHSA-ch52-4w7c-c8xp\n\n",
+              `auditConfig:\n  ignoreGhsas:\n${TEMPORARY_IGNORED_GHSAS.map(({ id }) => `    - ${id}\n`).join("")}\n`,
             ),
             contents,
           ])

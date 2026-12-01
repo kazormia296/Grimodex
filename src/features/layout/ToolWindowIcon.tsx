@@ -5,7 +5,8 @@ import {
   PANEL_COMMAND_ID,
   useMergedBindings,
 } from "@/features/settings/keybindings";
-import { CSS_DURATIONS } from "@/lib/animation";
+import { motion } from "motion/react";
+import { CSS_DURATIONS, EASINGS, useReducedMotion } from "@/lib/animation";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -26,9 +27,10 @@ import { useStripeIconPointerDrag } from "./useStripeIconPointerDrag";
 import { stripeAxisForRegion } from "./layoutStripeSwap";
 import type { PanelId } from "./panelIds";
 import { PANEL_ICON_MAP } from "./panelIcons";
-import { useAnyPostEffectRunning } from "@/features/post-effect/runStore";
+import { usePanelBusy } from "./usePanelBusy";
+import { preloadPanel } from "./panelPreload";
 import { KEYBOARD_SHORTCUT_MAP } from "./panelRegions";
-import type { LayoutRegionId, RegionId } from "./layoutTypes";
+import type { LayoutRegionId, OverlayId, RegionId } from "./layoutTypes";
 
 interface ToolWindowIconProps {
   panelId: Exclude<PanelId, "editor">;
@@ -41,6 +43,7 @@ interface ToolWindowIconProps {
 }
 
 const ALL_REGIONS: RegionId[] = ["left", "right", "bottom"];
+const OVERLAY_IDS: OverlayId[] = ["left", "right"];
 
 /**
  * Stripe icon — 3 states:
@@ -55,8 +58,11 @@ export function ToolWindowIcon({
   slotOpen,
 }: ToolWindowIconProps) {
   const { t } = useTranslation();
+  const reduced = useReducedMotion();
+  const layoutReplaceSeq = useLayoutStore((s) => s.layoutReplaceSeq);
   const Icon = PANEL_ICON_MAP[panelId];
   const movePanelToRegion = useLayoutStore((s) => s.movePanelToRegion);
+  const movePanelToOverlay = useLayoutStore((s) => s.movePanelToOverlay);
   const removePanelFromStripe = useLayoutStore((s) => s.removePanelFromStripe);
   const showPanel = useLayoutStore((s) => s.showPanel);
   const toggleMaximizePanel = useLayoutStore((s) => s.toggleMaximizePanel);
@@ -77,10 +83,9 @@ export function ToolWindowIcon({
     layoutLocked,
   });
 
-  // 校閲 (post-effect) 実行中はパネルを閉じていても分かるよう kouetsu の
-  // stripe アイコンにドットバッジを出す。他パネルへ広げる時は map 化する。
-  const anyPostEffectRunning = useAnyPostEffectRunning();
-  const showBusyBadge = panelId === "kouetsu" && anyPostEffectRunning;
+  // 処理中はパネルを閉じていても分かるよう、アイコンにドットバッジを出す
+  // （判定はつまみと共有する usePanelBusy）。
+  const showBusyBadge = usePanelBusy(panelId);
 
   const label = t(`layout.panel.${panelId}`);
   // Prefer the live (possibly rebound) binding from the registry; fall back to
@@ -107,6 +112,9 @@ export function ToolWindowIcon({
           aria-label={label}
           aria-pressed={active}
           onPointerDown={handlePointerDown}
+          // 押す直前に chunk の評価を始める（初回表示のもたつきを減らす）。
+          onPointerEnter={() => void preloadPanel(panelId)}
+          onFocus={() => void preloadPanel(panelId)}
           style={
             swapOffset != null
               ? {
@@ -119,20 +127,41 @@ export function ToolWindowIcon({
               : undefined
           }
           className={cn(
-            "relative z-30 flex shrink-0 items-center justify-center rounded-full transition-colors",
+            "gx-press-button relative flex shrink-0 items-center justify-center rounded-full",
+            // ボタンはドロップの当たり領域（z-20）より上に置く。アクティブの
+            // ボタン（滑ってくる pill を持つ）だけ 1 段下げる。pill が途中の
+            // アイコンの上を通っても、その記号を隠さない（DOM の順に依らない）。
+            active ? "z-[29]" : "z-30",
             compact ? "h-[27px] w-[27px]" : "h-7 w-7",
-            "transition-transform duration-75 active:scale-[0.94]",
+            "active:scale-[0.94]",
             "touch-none select-none",
             passThroughDrop && "pointer-events-none",
             draggingPanel === panelId &&
               stripeSwapMode !== "axis-locked" &&
               "opacity-40",
+            // active の面は下の pill（同じ slot のアイコン間を滑る）が描く。
             active
-              ? "bg-accent text-foreground"
+              ? "text-foreground"
               : "hover:bg-accent/30 hover:text-foreground",
             !active && (slotOpen ? "text-foreground" : "text-muted-foreground"),
           )}
         >
+          {active && (
+            <motion.span
+              // layoutId は mount の時にだけ登録されるので、一括の差し替えで
+              // mount し直して新しい layoutId に載せる。
+              key={layoutReplaceSeq}
+              aria-hidden
+              data-stripe-active-pill
+              // 同じ slot の中で active が移ると、前のアイコンの位置から滑る。
+              // プリセットなどの一括の差し替えをまたいでは滑らせない（slot id は
+              // プリセット間で使い回される）。測るのは active が変わった時だけ。
+              layoutId={`stripe-active:${layoutReplaceSeq}:${region}:${slotId}`}
+              layoutDependency={panelId}
+              className="pointer-events-none absolute inset-0 -z-10 rounded-full bg-accent"
+              transition={reduced ? { duration: 0 } : EASINGS.spring}
+            />
+          )}
           <Icon className="h-4 w-4" />
           {showBusyBadge && (
             <span
@@ -182,6 +211,17 @@ export function ToolWindowIcon({
                 onSelect={() => movePanelToRegion(panelId, r)}
               >
                 {t(`layout.stripe.region.${r}`)}
+              </ContextMenuItem>
+            ))}
+            <ContextMenuSeparator />
+            {OVERLAY_IDS.map((o) => (
+              <ContextMenuItem
+                key={o}
+                data-testid={`ctx-move-to-overlay-${o}-${panelId}`}
+                disabled={layoutLocked}
+                onSelect={() => movePanelToOverlay(panelId, o)}
+              >
+                {t(`layout.overlay.moveTo.${o}`)}
               </ContextMenuItem>
             ))}
           </ContextMenuSubContent>

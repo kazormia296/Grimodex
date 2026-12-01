@@ -50,6 +50,27 @@ import {
 } from "./c2zc-rust-acceptance-receipt.mjs";
 import { validateWebEditorArtifact } from "./validate-web-editor-artifact.mjs";
 import { runLocalCiTasks, validateLocalCiTasks } from "./local-ci-runner.mjs";
+import {
+  FULL_PART_REPORT_VERSION,
+  assembleFullFromParts,
+  buildFullPartTasks,
+  canonicalGithubRunId,
+  fullPartReportPath,
+  fullPartsDigest,
+  readFullParts,
+  supportLogDirectory,
+  validateFullParts,
+} from "./local-ci-full-parts.mjs";
+import {
+  QUICK_PART_REPORT_VERSION,
+  assembleQuickFromParts,
+  buildQuickPartTasks,
+  checkQuickPartCoverage,
+  quickPartReportPath,
+  quickParts,
+  quickPartsDigest,
+  summarizeQuickPartImpact,
+} from "./local-ci-quick-parts.mjs";
 import { runLocalCiCommand } from "./local-ci-process-supervisor.mjs";
 
 const repoRoot = path.resolve(
@@ -335,6 +356,12 @@ export function validateLocalCiRegistry(registry) {
       ) {
         throw new Error(`${label} comparison must be boolean`);
       }
+      if (command.report !== undefined) {
+        requireString(command.report, `${label} report`);
+        if (!command.comparison || !/^\.artifacts\/local-ci\/[A-Za-z0-9._-]+\.json$/u.test(command.report)) {
+          throw new Error(`${label} report must be a .artifacts/local-ci JSON file of a comparison command`);
+        }
+      }
     }
     if (stageId === C2ZC_RESTORE_FIXTURE_STAGE) {
       validateC2ZcRestoreFixtureStage(stage);
@@ -421,7 +448,7 @@ function resolveCommand(command, stage, comparison) {
       comparison.head,
       "--run",
       "--report",
-      ".artifacts/local-ci/impact.json",
+      command.report ?? ".artifacts/local-ci/impact.json",
     );
   }
   return {
@@ -768,7 +795,7 @@ function fixtureCommandOperation(command) {
   return null;
 }
 
-function assertOutsideRepository(root, candidatePath, label) {
+export function assertOutsideRepository(root, candidatePath, label) {
   const relative = path.relative(
     path.resolve(root),
     path.resolve(candidatePath),
@@ -2735,7 +2762,12 @@ export function parseLocalCiArgs(argv) {
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === "--") continue;
-    if (argument === "--dry-run") result.dryRun = true;
+    // Split canonical Full: run one part, or assemble every part's report.
+    if (argument === "--part") {
+      result.part = readOptionValue(argv, argument, index);
+      index += 1;
+    } else if (argument === "--aggregate") result.aggregate = true;
+    else if (argument === "--dry-run") result.dryRun = true;
     else if (argument === "--list") result.list = true;
     else if (argument === "--recover-lock") result.recoverLock = true;
     else if (argument === "--verify") result.verify = true;
@@ -2905,7 +2937,7 @@ export function expectedC2ZcAcceptanceForPlan(plan) {
   return catalog.some((journey) => journey?.id === C2ZC_PRODUCT_JOURNEY_ID);
 }
 
-async function bindC2ZcProductJourneyCommand(
+export async function bindC2ZcProductJourneyCommand(
   command,
   stageId,
   {
@@ -3136,7 +3168,10 @@ async function runConcurrentLocalCiPlan(
     resolveNativeTargetDirectory,
     root,
     runId,
+    scheduleTasks,
     signal,
+    supportLogDirectory,
+    supportTaskIds,
   },
 ) {
   const startedAt = new Date().toISOString();
@@ -3147,7 +3182,9 @@ async function runConcurrentLocalCiPlan(
   let c2zcRestoreFixtureDiagnostic = null;
   let c2zcRestoreFixtureEvidenceOwned = false;
 
-  const scheduled = await runLocalCiTasks(plan.tasks, {
+  // A split Full part schedules only its owned and support tasks. Support
+  // executions keep their logs outside the canonical per-task log path.
+  const scheduled = await runLocalCiTasks(scheduleTasks ?? plan.tasks, {
     deadlineMs,
     maxSlots: plan.maxSlots,
     maxParallelTasks: plan.maxParallelTasks ?? plan.maxSlots,
@@ -3200,7 +3237,9 @@ async function runConcurrentLocalCiPlan(
       let execution;
       try {
         execution = await execute(command, {
-          logDirectory,
+          logDirectory: supportTaskIds?.has(task.id)
+            ? supportLogDirectory
+            : logDirectory,
           root,
           signal,
           taskId: task.id,
@@ -3399,6 +3438,9 @@ export async function runLocalCiPlan(
     concurrent = false,
     deadlineMs = Number.POSITIVE_INFINITY,
     logDirectory = null,
+    scheduleTasks = null,
+    supportTaskIds = new Set(),
+    supportLogDirectory = null,
     signal = null,
   } = {},
 ) {
@@ -3417,7 +3459,10 @@ export async function runLocalCiPlan(
       resolveNativeTargetDirectory,
       root,
       runId,
+      scheduleTasks,
       signal,
+      supportLogDirectory,
+      supportTaskIds,
     });
   }
   const stages = [];
@@ -4357,8 +4402,30 @@ async function verifyLocalCiReportAtPath({
     await resolveLocalCiCandidate(plan),
   );
   const receipt = JSON.parse(await readFile(reportPath, "utf8"));
+  let partedJourneyEvidence;
+  if (plan.profile === "quick" && receipt.parts !== undefined) {
+    await verifyPartedQuickReceipt(receipt, { candidate, plan, root });
+  }
+  if (plan.profile === "full" && receipt.parts !== undefined) {
+    ({ productJourneyEvidence: partedJourneyEvidence } = await verifyPartedFullResources(receipt, { plan, root }));
+  } else if (plan.profile === "full") {
+    const resources = receipt.fullResourceAdmission;
+    if (resources?.state !== "private-accepted" || resources.private?.localRunId !== receipt.runId) {
+      throw new Error("Full requires the actual late private gate, not host-only admission");
+    }
+    const { readFullHostAdmission, verifyFullPrivateAdmission } = await import("./local-ci-full-admission.mjs");
+    const binding = resources.private.binding;
+    const host = await readFullHostAdmission(root, { head: candidate.resolvedHeadSha, base: candidate.resolvedBaseSha,
+      tree: candidate.resolvedHeadTreeSha, localRunId: receipt.runId, runId: binding.runId, attempt: binding.attempt });
+    if (JSON.stringify(resources.host) !== JSON.stringify({ path: host.path, sha256: host.sha256 }) ||
+        JSON.stringify(resources.private) !== JSON.stringify(await verifyFullPrivateAdmission(root, host.decision))) {
+      throw new Error("Full staged resource artifacts changed since execution");
+    }
+  }
   const currentProductJourneyEvidence =
-    plan.profile === "full"
+    partedJourneyEvidence !== undefined
+      ? partedJourneyEvidence
+      : plan.profile === "full"
       ? await collectProductJourneyEvidence(plan, {
           candidate,
           restoreFixtureEvidence: receipt.c2zcRestoreFixture,
@@ -4401,6 +4468,343 @@ export async function verifyLocalCiStagingReport({
     reportPath,
     root,
   });
+}
+
+function printCommandEvent(event) {
+  if (event.type === "command-start") {
+    process.stdout.write(`[local-ci] $ ${formatCommand(event.command)}\n`);
+  } else if (event.type === "command-end") {
+    process.stdout.write(`[local-ci] ${event.status.toUpperCase()} ${event.command.label}\n`);
+    if (event.status === "failed") {
+      if (event.execution?.error) process.stderr.write(`[local-ci] error=${event.execution.error}\n`);
+      for (const stream of ["stderr", "stdout"]) {
+        const logPath = event.execution?.logs?.[stream]?.path;
+        if (logPath) process.stderr.write(`[local-ci] ${stream}=${logPath}\n`);
+      }
+    }
+  } else if (event.type === "build-cache-cleanup") {
+    process.stdout.write(`[local-ci] removed ${event.target} after ${event.taskId}\n`);
+  }
+}
+
+// One split canonical Full part on its own hosted VM: the same checkout lock,
+// candidate binding and host admission as Full, scheduling only this part's
+// owned and support tasks, then a part report for the aggregate job.
+async function runFullPartInvocation({ args, plan }) {
+  const parts = await readFullParts(repoRoot);
+  const { privateGatePart } = validateFullParts(parts, plan);
+  const { part, tasks, owned, support } = buildFullPartTasks(plan, parts, args.part);
+  const runId = canonicalGithubRunId();
+  const reportFile = path.resolve(repoRoot, fullPartReportPath(part.id));
+  const cliAbort = new AbortController();
+  const interrupt = (name) => { if (!cliAbort.signal.aborted) cliAbort.abort(new Error(`Local CI interrupted by ${name}.`)); };
+  const onSigint = () => interrupt("SIGINT"), onSigterm = () => interrupt("SIGTERM");
+  process.once("SIGINT", onSigint);
+  process.once("SIGTERM", onSigterm);
+  let checkoutLock = null, result = null, runStarted = false;
+  const report = { version: FULL_PART_REPORT_VERSION, part: part.id, partsDigest: fullPartsDigest(parts),
+    registryDigest: plan.registryDigest, planDigest: digestJson(createLocalCiPlanDescriptor(plan)), runId, status: "failed" };
+  try {
+    checkoutLock = await acquireCheckoutLock(repoRoot, { runId });
+    const candidate = validateLocalCiCandidate(plan, await resolveLocalCiCandidate(plan));
+    report.candidate = candidate;
+    await prepareLocalCiArtifacts(plan);
+    runStarted = true;
+    const { admitFullResources, readFullHostAdmission, verifyFullPrivateAdmission } = await import("./local-ci-full-admission.mjs");
+    const host = await admitFullResources({ root: repoRoot, base: candidate.resolvedBaseSha, head: candidate.resolvedHeadSha,
+      maxParallelTasks: plan.maxParallelTasks, signal: cliAbort.signal, localRunId: runId });
+    process.stdout.write(`[local-ci] full part=${part.id} owned=${owned.size} support=${support.size} run=${runId}\n`);
+    result = await runLocalCiInvocationTasks(plan, { candidate, notify: printCommandEvent, root: repoRoot, runId,
+      signal: cliAbort.signal, scheduleTasks: tasks, supportTaskIds: support,
+      supportLogDirectory: supportLogDirectory(runId, part.id) });
+    const after = validateLocalCiCandidate(plan, await resolveLocalCiCandidate(plan));
+    verifyCandidateBinding(candidate, after);
+    report.candidateAfter = after;
+    const ownedTasks = result.tasks.filter(({ id }) => owned.has(id));
+    const commands = Object.fromEntries(result.stages.flatMap(({ commands }) => commands)
+      .filter(({ id }) => owned.has(id)).map((command) => [command.id, command]));
+    Object.assign(report, { startedAt: result.startedAt, finishedAt: result.finishedAt, durationMs: result.durationMs,
+      tasks: ownedTasks, commands, support: result.tasks.filter(({ id }) => support.has(id)),
+      c2zcRestoreFixtureDiagnostic: result.c2zcRestoreFixtureDiagnostic ?? null });
+    let passed = result.status === "passed" && !result.deadlineExceeded && !result.interrupted;
+    if (passed && part.id === privateGatePart) {
+      const hostAdmission = await readFullHostAdmission(repoRoot, { head: after.resolvedHeadSha, base: after.resolvedBaseSha,
+        tree: after.resolvedHeadTreeSha, localRunId: runId, runId: host.binding.runId, attempt: host.binding.attempt });
+      const privateRecord = await verifyFullPrivateAdmission(repoRoot, hostAdmission.decision);
+      const outcome = await resolveArtifactEvidence(
+        `.artifacts/local-ci/runs/${runId}/product-journeys/shard-1/native-resource-admission.json`, { root: repoRoot });
+      Object.assign(report, {
+        c2zcRestoreFixture: result.c2zcRestoreFixture,
+        fullResourceAdmission: { state: "private-accepted", host: { path: hostAdmission.path, sha256: hostAdmission.sha256 }, private: privateRecord },
+        privateOutcome: { path: outcome.path, size: outcome.size, sha256: outcome.sha256 },
+        productJourneyEvidence: await collectProductJourneyEvidence(plan, { candidate: after,
+          restoreFixtureEvidence: result.c2zcRestoreFixture, runId }),
+      });
+    }
+    report.status = passed ? "passed" : "failed";
+  } catch (error) {
+    report.error = boundedError(error);
+    throw error;
+  } finally {
+    try {
+      await writeReport(reportFile, report);
+      process.stdout.write(`[local-ci] part-report=${relativePath(repoRoot, reportFile)} status=${report.status}\n`);
+      const lock = await finalizeCheckoutLock(checkoutLock, { result, runId, runStarted });
+      if (lock.retained) process.stderr.write(`[local-ci] checkout lock retained for cleanup recovery: ${checkoutLock.path}\n`);
+    } finally {
+      process.removeListener("SIGINT", onSigint);
+      process.removeListener("SIGTERM", onSigterm);
+    }
+  }
+  if (report.status !== "passed") process.exitCode = 1;
+}
+
+async function readPartReports(parts) {
+  const reports = new Map();
+  const identities = [];
+  for (const { id } of parts.parts) {
+    const evidence = await resolveArtifactEvidence(fullPartReportPath(id), { root: repoRoot });
+    reports.set(id, JSON.parse(await readFile(evidence.realPath, "utf8")));
+    identities.push({ id, report: { path: evidence.path, size: evidence.size, sha256: evidence.sha256 } });
+  }
+  return { reports, identities };
+}
+
+// The host decision records a bare hex digest, artifact evidence a
+// `sha256:`-prefixed one; both name the same content hash.
+export function stagedArtifactMatches(current, recorded) {
+  const hex = (digest) => (typeof digest === "string" ? digest.replace(/^sha256:/u, "") : null);
+  return /^[0-9a-f]{64}$/u.test(hex(recorded?.sha256) ?? "") && hex(current.sha256) === hex(recorded.sha256) &&
+    (recorded.size === undefined || current.size === recorded.size);
+}
+
+// Hash-bound transfer of the private gate: the owning part VM performed the
+// complete live host/private revalidation before writing its report. Mode/uid
+// facts do not survive artifact transfer, so content identity binds them here.
+async function verifyPartedFullResources(receipt, { plan, root = repoRoot }) {
+  const parts = await readFullParts(root);
+  const { privateGatePart } = validateFullParts(parts, plan);
+  if (receipt.partsDigest !== fullPartsDigest(parts) ||
+      JSON.stringify(receipt.parts?.map(({ id }) => id)) !== JSON.stringify(parts.parts.map(({ id }) => id))) {
+    throw new Error("Split Full receipt does not match the current part partition");
+  }
+  let gateReport = null;
+  for (const entry of receipt.parts) {
+    const current = await resolveArtifactEvidence(entry.report?.path, { root });
+    if (entry.report.path !== fullPartReportPath(entry.id) || current.size !== entry.report.size || current.sha256 !== entry.report.sha256) {
+      throw new Error(`Split Full part ${entry.id} report identity changed`);
+    }
+    if (entry.id === privateGatePart) gateReport = JSON.parse(await readFile(current.realPath, "utf8"));
+  }
+  const resources = receipt.fullResourceAdmission;
+  if (resources?.state !== "private-accepted" || resources.private?.localRunId !== receipt.runId ||
+      JSON.stringify(resources) !== JSON.stringify(gateReport?.fullResourceAdmission) ||
+      JSON.stringify(receipt.privateOutcome) !== JSON.stringify(gateReport?.privateOutcome)) {
+    throw new Error("Full requires the private gate accepted in its owning part");
+  }
+  for (const file of [resources.host, receipt.privateOutcome]) {
+    const current = await resolveArtifactEvidence(file?.path, { root });
+    if (!stagedArtifactMatches(current, file)) {
+      throw new Error("Full staged resource artifacts changed since execution");
+    }
+  }
+  // Journey evidence needs the journeys VM's build outputs, so it is collected
+  // live there and transferred inside the hash-bound part report.
+  if (JSON.stringify(receipt.productJourneyEvidence) !== JSON.stringify(gateReport.productJourneyEvidence) ||
+      JSON.stringify(receipt.c2zcRestoreFixture) !== JSON.stringify(gateReport.c2zcRestoreFixture)) {
+    throw new Error("Split Full journey evidence differs from its owning part");
+  }
+  return { productJourneyEvidence: gateReport.productJourneyEvidence };
+}
+
+// The aggregate job: same candidate on a clean checkout, every part report
+// downloaded, then the single Full receipt finalized and verified as usual.
+async function aggregateFullInvocation({ args, plan, reportPath }) {
+  const aggregateStarted = performance.now();
+  const parts = await readFullParts(repoRoot);
+  const runId = canonicalGithubRunId();
+  const candidate = validateLocalCiCandidate(plan, await resolveLocalCiCandidate(plan));
+  const { reports, identities } = await readPartReports(parts);
+  const planDescriptor = createLocalCiPlanDescriptor(plan);
+  const assembled = assembleFullFromParts({ plan, config: parts, reports, candidate, runId, planDescriptor });
+  const productJourneyEvidence = assembled.productJourneyEvidence;
+  // Execution is the parts' wall-clock span; the aggregate's own work counts as
+  // finalization, keeping durationMs = execution + finalization.
+  const invocationStarted = aggregateStarted - assembled.executionDurationMs;
+  const result = {
+    version: LOCAL_CI_RECEIPT_VERSION, profile: plan.profile, comparison: plan.comparison, coverage: plan.coverage,
+    candidate, runId, startedAt: assembled.startedAt, finishedAt: assembled.finishedAt,
+    durationMs: assembled.executionDurationMs, status: "passed", deadlineExceeded: false, interrupted: false,
+    registryDigest: plan.registryDigest, plan: planDescriptor, tasks: assembled.tasks,
+    c2zcRestoreFixture: assembled.c2zcRestoreFixture, c2zcRestoreFixtureDiagnostic: null,
+    productJourneyEvidence, releaseOnlyJobs: plan.releaseOnlyJobs, stages: assembled.stages,
+    candidateAfter: candidate, executionDurationMs: assembled.executionDurationMs,
+    fullResourceAdmission: assembled.fullResourceAdmission, privateOutcome: assembled.privateOutcome,
+    partsDigest: fullPartsDigest(parts), parts: identities,
+  };
+  await verifyPartedFullResources(result, { plan });
+  await finalizeAssembledAggregate({ args, plan, reportPath, candidate, runId, result, assembled, invocationStarted });
+}
+
+// Shared tail of both aggregate roles: publish the assembled receipt through
+// the unchanged external verification and finalization.
+async function finalizeAssembledAggregate({ args, plan, reportPath, candidate, runId, result, assembled, invocationStarted }) {
+  const stagingReceiptPath = path.join(path.dirname(reportPath), `.${path.basename(reportPath)}.${runId}.staging`);
+  // The external verifier subprocess requires an abort signal, as in a direct run.
+  const cliAbort = new AbortController();
+  const interrupt = (name) => { if (!cliAbort.signal.aborted) cliAbort.abort(new Error(`Local CI interrupted by ${name}.`)); };
+  const onSigint = () => interrupt("SIGINT"), onSigterm = () => interrupt("SIGTERM");
+  process.once("SIGINT", onSigint);
+  process.once("SIGTERM", onSigterm);
+  const finalized = await finalizeLocalCiExecution({
+    args: { ...args, aggregate: undefined },
+    signal: cliAbort.signal,
+    executionDurationMs: assembled.executionDurationMs,
+    invocationStarted,
+    reportPath,
+    result,
+    root: repoRoot,
+    runId,
+    stagingReceiptPath,
+    validateFinal: async (finalResult) => {
+      verifyLocalCiReceipt(finalResult, { profile: plan.profile, candidate, plan,
+        currentProductJourneyEvidence: finalResult.productJourneyEvidence,
+        currentC2ZcRestoreFixtureEvidence: finalResult.productJourneyEvidence?.c2zcRestoreFixture ?? null,
+        requireTaskEvidence: true });
+      await verifyLocalCiTaskEvidence(finalResult, { allowPrePublication: true, requireFinalization: true, root: repoRoot });
+    },
+  }).finally(() => {
+    process.removeListener("SIGINT", onSigint);
+    process.removeListener("SIGTERM", onSigterm);
+  });
+  process.stdout.write(`[local-ci] report=${finalized.reportPath}\n[local-ci] status=${finalized.result.status}\n`);
+  if (finalized.result.status !== "passed") process.exitCode = 1;
+}
+
+// One split canonical Quick part on its own hosted VM: the same checkout lock
+// and candidate binding as a direct run, scheduling only this part's task, then
+// a part report (task receipt plus the selector's coverage summary) for the
+// aggregate job.
+async function runQuickPartInvocation({ args, plan }) {
+  const { part, tasks, owned } = buildQuickPartTasks(plan, args.part);
+  const runId = canonicalGithubRunId(process.env, "quick");
+  const reportFile = path.resolve(repoRoot, quickPartReportPath(part.id));
+  const cliAbort = new AbortController();
+  const interrupt = (name) => { if (!cliAbort.signal.aborted) cliAbort.abort(new Error(`Local CI interrupted by ${name}.`)); };
+  const onSigint = () => interrupt("SIGINT"), onSigterm = () => interrupt("SIGTERM");
+  process.once("SIGINT", onSigint);
+  process.once("SIGTERM", onSigterm);
+  let checkoutLock = null, result = null, runStarted = false;
+  const report = { version: QUICK_PART_REPORT_VERSION, part: part.id, partsDigest: quickPartsDigest(plan),
+    registryDigest: plan.registryDigest, planDigest: digestJson(createLocalCiPlanDescriptor(plan)), runId, status: "failed" };
+  try {
+    checkoutLock = await acquireCheckoutLock(repoRoot, { runId });
+    const candidate = validateLocalCiCandidate(plan, await resolveLocalCiCandidate(plan));
+    report.candidate = candidate;
+    await prepareLocalCiArtifacts(plan);
+    runStarted = true;
+    process.stdout.write(`[local-ci] quick part=${part.id} tasks=${tasks.length} run=${runId}\n`);
+    result = await runLocalCiInvocationTasks(plan, { candidate, notify: printCommandEvent, root: repoRoot, runId,
+      signal: cliAbort.signal, scheduleTasks: tasks });
+    const after = validateLocalCiCandidate(plan, await resolveLocalCiCandidate(plan));
+    verifyCandidateBinding(candidate, after);
+    report.candidateAfter = after;
+    const commands = Object.fromEntries(result.stages.flatMap(({ commands }) => commands)
+      .filter(({ id }) => owned.has(id)).map((command) => [command.id, command]));
+    Object.assign(report, { startedAt: result.startedAt, finishedAt: result.finishedAt, durationMs: result.durationMs,
+      tasks: result.tasks.filter(({ id }) => owned.has(id)), commands });
+    const passed = result.status === "passed" && !result.deadlineExceeded && !result.interrupted;
+    if (passed) {
+      const reportArgs = tasks[0].command.args;
+      const impact = await resolveArtifactEvidence(reportArgs[reportArgs.indexOf("--report") + 1], { root: repoRoot });
+      report.impact = summarizeQuickPartImpact(JSON.parse(await readFile(impact.realPath, "utf8")));
+    }
+    report.status = passed ? "passed" : "failed";
+  } catch (error) {
+    report.error = boundedError(error);
+    throw error;
+  } finally {
+    try {
+      await writeReport(reportFile, report);
+      process.stdout.write(`[local-ci] part-report=${relativePath(repoRoot, reportFile)} status=${report.status}\n`);
+      const lock = await finalizeCheckoutLock(checkoutLock, { result, runId, runStarted });
+      if (lock.retained) process.stderr.write(`[local-ci] checkout lock retained for cleanup recovery: ${checkoutLock.path}\n`);
+    } finally {
+      process.removeListener("SIGINT", onSigint);
+      process.removeListener("SIGTERM", onSigterm);
+    }
+  }
+  if (report.status !== "passed") process.exitCode = 1;
+}
+
+// What the unsplit selector selects for this comparison (and which part runs
+// each command), recomputed from base/head independently of every part.
+async function computeQuickSelection(plan) {
+  const { stdout } = await execFileAsync(process.execPath, [
+    path.join(repoRoot, "scripts/quality/impact-map.mjs"),
+    "--base", plan.comparison.base, "--head", plan.comparison.head, "--format", "json", "--command-plan",
+  ], { cwd: repoRoot, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GITHUB_STEP_SUMMARY: "" } });
+  const { selection, commandPlan } = JSON.parse(stdout);
+  return { selection, commandPlan };
+}
+
+// Hash-bound check of a parted Quick receipt: every part report is the file the
+// receipt names, the receipt's task results come from those reports, and the
+// parts together ran exactly the selection that base/head selects.
+export async function verifyPartedQuickReceipt(receipt, { candidate, plan, root = repoRoot, computeSelection = computeQuickSelection }) {
+  const parts = quickParts(plan);
+  if (receipt.partsDigest !== quickPartsDigest(plan) ||
+      JSON.stringify(receipt.parts?.map(({ id }) => id)) !== JSON.stringify(parts.map(({ id }) => id))) {
+    throw new Error("Split Quick receipt does not match the current part partition");
+  }
+  const reports = new Map();
+  for (const entry of receipt.parts) {
+    const current = await resolveArtifactEvidence(entry.report?.path, { root });
+    if (entry.report.path !== quickPartReportPath(entry.id) || current.size !== entry.report.size || current.sha256 !== entry.report.sha256) {
+      throw new Error(`Split Quick part ${entry.id} report identity changed`);
+    }
+    reports.set(entry.id, JSON.parse(await readFile(current.realPath, "utf8")));
+  }
+  const assembled = assembleQuickFromParts({ plan, reports, candidate, runId: receipt.runId, planDescriptor: createLocalCiPlanDescriptor(plan) });
+  if (JSON.stringify(receipt.tasks) !== JSON.stringify(assembled.tasks)) {
+    throw new Error("Split Quick receipt tasks differ from its part reports");
+  }
+  checkQuickPartCoverage({ reports, ...(await computeSelection(plan)) });
+}
+
+async function readQuickPartReports(plan, { root = repoRoot } = {}) {
+  const reports = new Map();
+  const identities = [];
+  for (const { id } of quickParts(plan)) {
+    const evidence = await resolveArtifactEvidence(quickPartReportPath(id), { root });
+    reports.set(id, JSON.parse(await readFile(evidence.realPath, "utf8")));
+    identities.push({ id, report: { path: evidence.path, size: evidence.size, sha256: evidence.sha256 } });
+  }
+  return { reports, identities };
+}
+
+// The Quick aggregate job: same candidate on a clean checkout, every part
+// report downloaded, then the single Quick receipt finalized and verified.
+async function aggregateQuickInvocation({ args, plan, reportPath }) {
+  const aggregateStarted = performance.now();
+  const runId = canonicalGithubRunId(process.env, "quick");
+  const candidate = validateLocalCiCandidate(plan, await resolveLocalCiCandidate(plan));
+  const { reports, identities } = await readQuickPartReports(plan);
+  const planDescriptor = createLocalCiPlanDescriptor(plan);
+  const assembled = assembleQuickFromParts({ plan, reports, candidate, runId, planDescriptor });
+  const invocationStarted = aggregateStarted - assembled.executionDurationMs;
+  const result = {
+    version: LOCAL_CI_RECEIPT_VERSION, profile: plan.profile, comparison: plan.comparison, coverage: plan.coverage,
+    candidate, runId, startedAt: assembled.startedAt, finishedAt: assembled.finishedAt,
+    durationMs: assembled.executionDurationMs, status: "passed", deadlineExceeded: false, interrupted: false,
+    registryDigest: plan.registryDigest, plan: planDescriptor, tasks: assembled.tasks,
+    c2zcRestoreFixture: null, c2zcRestoreFixtureDiagnostic: null,
+    productJourneyEvidence: null, releaseOnlyJobs: plan.releaseOnlyJobs, stages: assembled.stages,
+    candidateAfter: candidate, executionDurationMs: assembled.executionDurationMs,
+    partsDigest: quickPartsDigest(plan), parts: identities,
+  };
+  await verifyPartedQuickReceipt(result, { candidate, plan });
+  await finalizeAssembledAggregate({ args, plan, reportPath, candidate, runId, result, assembled, invocationStarted });
 }
 
 async function main() {
@@ -4455,6 +4859,18 @@ async function main() {
     repoRoot,
     args.report ?? `.artifacts/local-ci/${plan.profile}.json`,
   );
+  if (args.part !== undefined || args.aggregate) {
+    if ((plan.profile !== "full" && plan.profile !== "quick") || args.verify || args.dryRun || args.from !== null ||
+        (args.part !== undefined && args.aggregate)) {
+      throw new Error("--part and --aggregate select exactly one split Full or Quick role");
+    }
+    if (plan.profile === "quick") {
+      if (args.aggregate) await aggregateQuickInvocation({ args, plan, reportPath });
+      else await runQuickPartInvocation({ args, plan });
+    } else if (args.aggregate) await aggregateFullInvocation({ args, plan, reportPath });
+    else await runFullPartInvocation({ args, plan });
+    return;
+  }
   if (args.verify) {
     if (args.dryRun) {
       throw new Error("--verify cannot be combined with --dry-run");
@@ -4518,6 +4934,7 @@ async function main() {
   let result = null;
   const runId = randomUUID();
   let runStarted = false;
+  let fullHostAdmission = null;
   try {
     checkoutLock = await acquireCheckoutLock(repoRoot, { runId });
     if (cliAbort.signal.aborted) throw cliAbort.signal.reason;
@@ -4527,6 +4944,12 @@ async function main() {
     );
     await prepareLocalCiArtifacts(plan);
     runStarted = true;
+    if (plan.profile === "full") {
+      if (plan.coverage.completeness !== "complete") throw new Error("Full native resource admission requires stage 1");
+      const { admitFullResources } = await import("./local-ci-full-admission.mjs");
+      fullHostAdmission = await admitFullResources({ root: repoRoot, base: candidate.resolvedBaseSha, head: candidate.resolvedHeadSha,
+        maxParallelTasks: plan.maxParallelTasks ?? plan.maxSlots, signal: cliAbort.signal, localRunId: runId });
+    }
     try {
       result = await runLocalCiInvocationTasks(plan, {
         candidate,
@@ -4541,10 +4964,13 @@ async function main() {
           ...error.result,
           runId: error.result.runId ?? runId,
           status: "failed",
+          ...(fullHostAdmission ? { fullResourceAdmission: { state: "failed", hostState: "admitted", privateState: "unaccepted", binding: fullHostAdmission.binding } } : {}),
         };
+        await writeReport(failureReportPath(reportPath, runId), result);
       }
       throw error;
     }
+    if (fullHostAdmission) result.fullResourceAdmission = { state: "failed", hostState: "admitted", privateState: "unaccepted", binding: fullHostAdmission.binding };
     const finishedCandidate = validateLocalCiCandidate(
       plan,
       await resolveLocalCiCandidate(plan),
@@ -4558,6 +4984,12 @@ async function main() {
     try {
       verifyCandidateBinding(result.candidate, finishedCandidate);
       if (plan.profile === "full" && result.status === "passed") {
+        const { readFullHostAdmission, verifyFullPrivateAdmission } = await import("./local-ci-full-admission.mjs");
+        const host = await readFullHostAdmission(repoRoot, { head: finishedCandidate.resolvedHeadSha,
+          base: finishedCandidate.resolvedBaseSha, tree: finishedCandidate.resolvedHeadTreeSha, localRunId: runId,
+          runId: fullHostAdmission.binding.runId, attempt: fullHostAdmission.binding.attempt });
+        result.fullResourceAdmission = { state: "private-accepted", host: { path: host.path, sha256: host.sha256 },
+          private: await verifyFullPrivateAdmission(repoRoot, host.decision) };
         result.productJourneyEvidence = await collectProductJourneyEvidence(
           plan,
           {
@@ -4610,8 +5042,11 @@ async function main() {
       result = finalized.result;
       process.stdout.write(`[local-ci] report=${finalized.reportPath}\n`);
     } else {
-      await writeReport(reportPath, result);
-      process.stdout.write(`[local-ci] report=${reportPath}\n`);
+      // A late private gate may fail after real canonical tasks ran. Preserve
+      // that attempt/partial outcomes without overwriting an earlier receipt.
+      const outcomePath = plan.profile === "full" ? failureReportPath(reportPath, runId) : reportPath;
+      await writeReport(outcomePath, result);
+      process.stdout.write(`[local-ci] report=${outcomePath}\n`);
     }
   } finally {
     try {

@@ -21,6 +21,10 @@ import type { AiTreePlan, ApplyContext, ApplyResult } from "./types";
 import { runTreeTopologyMutation } from "@/application/tree/treeTopologyMutationRegistry";
 import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
 import { runTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
+import {
+  createOwnerStickyMemory,
+  treeStickyKeys,
+} from "@/features/editor/stickies/ownerStickyMemory";
 
 export class AiTreePlanError extends Error {
   constructor(public readonly errors: ValidationError[]) {
@@ -467,16 +471,29 @@ async function applyAiTreePlanWithAuthority(
 
   // ── 単一 composite undo を push(redo は forward を直接再実行=二重 push 回避) ──
   if (!useGlobalHistoryStore.getState().isReplaying) {
+    // 作った node は undo で削除され、後で貼った付箋も cascade で消える。
+    const stickies = createOwnerStickyMemory(ctx.projectId);
     useGlobalHistoryStore.getState().push({
       kind: "scenes",
       label:
         plan.kind === "scaffold"
           ? i18next.t("aiTree.historyScaffold")
           : i18next.t("aiTree.historyReorganize"),
-      undo: () => runTreeTopologyMutation(runUndoBatch),
-      redo: () => runTreeTopologyMutation(runForwardBatch),
+      undo: async () => {
+        for (const id of createdIds) {
+          await stickies.capture(id, treeStickyKeys(id));
+        }
+        await runTreeTopologyMutation(runUndoBatch);
+      },
+      redo: async () => {
+        await runTreeTopologyMutation(runForwardBatch);
+        for (const id of createdIds) await stickies.restore(id);
+      },
     });
   }
 
-  return { createdIds, movedIds, renamedIds };
+  if (!originalUndoJournalId) {
+    throw new Error("AI tree plan Native undo receipt is unavailable");
+  }
+  return { createdIds, movedIds, renamedIds, undoId: originalUndoJournalId };
 }

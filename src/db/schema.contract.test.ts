@@ -20,6 +20,7 @@ type SchemaForeignKey = {
 };
 
 type SchemaContract = {
+  schemaVersion: number;
   tables: Record<
     string,
     {
@@ -50,6 +51,9 @@ type SchemaContract = {
 };
 
 const RUST_ONLY_TABLES = new Set([
+  "agent_run_interactions",
+  "agent_runs",
+  "chronicle_date_migration_events",
   "fts_meta",
   "codex_fts",
   "codex_fts_en",
@@ -63,6 +67,26 @@ const RUST_ONLY_TABLES = new Set([
   "post_effect_annotations_fts_en",
   "nir1_chat_input_captures",
   "nir1_chat_input_submission_keys",
+  "identity_correction_applications",
+  "identity_correction_rule_revisions",
+  "identity_lineage_mappings",
+  "identity_lineage_operations",
+  "identity_lineage_reference_assignments",
+  // SDEF/1 MD5: the project Scene Scope default is Native-owned; the renderer
+  // reads and writes it only through typed commands, never through Drizzle.
+  "narrative_scope_project_defaults",
+  // MP-7 stores Mastra memory behind the main-only typed writer added in 7b.
+  "mastra_message_parts",
+  "mastra_thread_metadata",
+  "mastra_resources",
+  "mastra_observational_memory",
+  "mastra_memory_vectors",
+  "mastra_memory_vector_indexes",
+  // DB stage 1 (DR-DBC-3): Native-owned commit sequence and lineage. The
+  // grimodex_clock_* triggers write the clock table, so they are excluded from
+  // the browser trigger comparison through the same table-name match.
+  "grimodex_write_clock",
+  "grimodex_db_lineage",
 ]);
 
 // FTS and Native-owned authority tables remain Rust-only physical storage.
@@ -72,6 +96,12 @@ const BROWSER_UNAVAILABLE_TABLES = new Set([...RUST_ONLY_TABLES]);
 
 const RUST_ONLY_COLUMNS: Record<string, Set<string>> = {
   projects: new Set(["is_sample"]),
+  // CB-1: Scene 本文の宣言は Native の宣言 writer だけが書く。renderer の
+  // Drizzle には載せず、generic SQL からは table 保護で拒否する。
+  narrative_scene_scope_bindings: new Set([
+    "body_declaration_json",
+    "body_declaration_token",
+  ]),
 };
 
 // browser mock は時刻と一部 UUID を呼び出し側から決定論的に注入する。

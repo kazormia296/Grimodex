@@ -6,6 +6,10 @@ import {
   contextPromptKey,
   useChatStore,
 } from "./chatStore";
+import {
+  getChatInputDraftPurges,
+  hashChatInputDraftWorkspace,
+} from "./chatInputDraftPurge";
 import { useAiSettingsStore, DEFAULT_AI_SETTINGS } from "./store";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useTabStore } from "@/features/editor/tabStore";
@@ -16,9 +20,14 @@ import {
 import type { ChatMessage, ChatSession } from "./chatTypes";
 import type { AiModel } from "./types";
 import { toast } from "sonner";
+import { collectQuiescenceProviderRecovery } from "@/lib/quiescenceProviders";
 import { registerChatContextPreparation } from "@/application/chat/chatContextPreparation";
+import { trackSceneContentWrite } from "@/features/tree/pendingSceneWrites";
 import { chatContextPreparationComposition } from "@/application/composition/chatContextPreparationComposition";
 import { IpcInvokeError } from "@/lib/tauri";
+import { DrizzleQueryError } from "drizzle-orm/errors";
+import { D2A_RESTRICTED_DB_EXECUTE_DENIAL } from "@/lib/d2aRestrictedGenericSql.testSupport";
+import { rootCause } from "@/lib/debugLog";
 import {
   LIFECYCLE_TRACE_OPT_IN_KEY,
   activateLifecycleTransition,
@@ -36,6 +45,12 @@ import {
   isQuiescenceLeaseActive,
 } from "@/application/lifecycle/quiescenceLease";
 import {
+  confirmStopActiveTurn,
+  useChatStopConfirmStore,
+} from "@/application/lifecycle/chatStopConfirm";
+import { registerActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
+import {
+  isChatSceneTransitionBlocked,
   tryAcquireChatAnchorDeletionLease,
   tryAcquireTreeCreationLease,
   tryAcquireTreeNavigationLease,
@@ -97,9 +112,11 @@ vi.mock("./chatApi", () => ({
   markMessagesSummarized: vi.fn(() => Promise.resolve()),
   addMessage: vi.fn(),
   deleteMessage: vi.fn(() => Promise.resolve()),
+  deleteMessages: vi.fn(() => Promise.resolve()),
   saveMessagePrompt: vi.fn(() => Promise.resolve()),
   getMessagePrompt: vi.fn(() => Promise.resolve(null)),
   updateSessionTitle: vi.fn(),
+  updateSessionTitleIfAutomatic: vi.fn(),
   generateSessionTitle: vi.fn(() => Promise.resolve(null)),
   listPinnedCodexEntries: vi.fn(() => Promise.resolve([])),
   listPinnedSnippetEntries: vi.fn(() => Promise.resolve([])),
@@ -156,7 +173,10 @@ vi.mock("@/features/tree/treeStore", async (importOriginal) => {
     ...actual,
     useTreeStore: Object.assign(
       vi.fn(() => ({ nodes: [] })),
-      { getState: vi.fn(() => ({ nodes: [] })) },
+      {
+        getState: vi.fn(() => ({ nodes: [] })),
+        subscribe: actual.useTreeStore.subscribe,
+      },
     ),
   };
 });
@@ -264,6 +284,14 @@ vi.mock("@/features/snippets/api", () => ({
   getSnippet: vi.fn(() => Promise.resolve(undefined)),
 }));
 
+const { mockAgentCreateSnippet } = vi.hoisted(() => ({
+  mockAgentCreateSnippet: vi.fn(),
+}));
+vi.mock("@/features/agent-writes/snippet", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/agent-writes/snippet")>()),
+  agentCreateSnippet: mockAgentCreateSnippet,
+}));
+
 vi.mock("@/features/map/mapApi", () => ({
   getMapBoard: vi.fn(() => Promise.resolve(null)),
   listStickies: vi.fn(() => Promise.resolve([])),
@@ -325,6 +353,9 @@ const mockAdvanceCodexHistoryRevision = vi.mocked(
 const mockSendAgentMessage = vi.mocked(chatApi.sendAgentMessage);
 const mockGenerateSessionTitle = vi.mocked(chatApi.generateSessionTitle);
 const mockUpdateSessionTitle = vi.mocked(chatApi.updateSessionTitle);
+const mockUpdateSessionTitleIfAutomatic = vi.mocked(
+  chatApi.updateSessionTitleIfAutomatic,
+);
 const mockBuildSystemPrompt = vi.mocked(contextBuilder.buildSystemPrompt);
 const mockCountTokens = vi.mocked(contextBuilder.countTokens);
 const mockRecordAiUsage = vi.mocked(recordAiUsage);
@@ -394,6 +425,48 @@ function chatQuiescenceDependencies(options?: {
     flushTimelapse: async () => {},
     awaitIpcActualTasks: async () => {},
   };
+}
+
+/**
+ * 終了や切替の入口と同じ順番（確認 → 停止 → 静止の lease と flush）で project を
+ * 切り替える。確認は直ちに了承する。
+ */
+function switchAfterConfirmingStop(): {
+  switching: Promise<void>;
+  isSwitched: () => boolean;
+} {
+  registerActiveTurnStopper({
+    isActive: () => useChatStore.getState().isStreaming,
+    stop: () => useChatStore.getState().stopGeneration(),
+  });
+  let switched = false;
+  const switching = (async () => {
+    const decision = confirmStopActiveTurn("switch");
+    if (decision !== true && !(await decision)) return;
+    const lease = acquireQuiescenceLease("project-load", {
+      transition: {
+        kind: "project",
+        from: {
+          workspacePath: "/workspace/chat-store-test",
+          workspaceOpenRevision: 1,
+          projectId: "proj-1",
+        },
+        to: {
+          workspacePath: "/workspace/chat-store-test",
+          workspaceOpenRevision: 1,
+          projectId: "proj-2",
+        },
+      },
+    });
+    try {
+      await flushStrictQuiescence(chatQuiescenceDependencies());
+      switched = true;
+    } finally {
+      lease.release();
+    }
+  })();
+  useChatStopConfirmStore.getState().request?.answer(true);
+  return { switching, isSwitched: () => switched };
 }
 
 function resetStore() {
@@ -562,6 +635,39 @@ function captureAcceptedEnvelope(args?: Record<string, unknown>) {
       messageId: submission.messageId,
     },
   };
+}
+
+function registerChatTurnContextFixture(prompt = "Codex turn context") {
+  return registerChatContextPreparation({
+    prepare: async (input) => ({
+      privacy: input.privacy,
+      prompt,
+      totalTokens: 1,
+      layers: [],
+      contextPlan: {
+        requestId: input.requestId,
+        items: [],
+        decisions: [],
+        usage: {
+          candidateTokens: 0,
+          selectedTokens: 0,
+          trimmedTokens: 0,
+          budgetTokens: null,
+        },
+        digest: "chat-store-test-context",
+      },
+      detectedEntries: [],
+      alwaysEntries: [],
+      fullyInjectedIds: [],
+      stableContextIds: [],
+      recalledMessages: [],
+      scopeAnchor: null,
+      projectOutline: undefined,
+      chapterOutlines: [],
+      authority: { chronicleRevision: 0 },
+    }),
+    isAuthorityCurrent: () => true,
+  });
 }
 
 describe("useChatStore", () => {
@@ -1280,6 +1386,47 @@ describe("useChatStore", () => {
         ).toBe(false);
         expect(mockCreateSession).toHaveBeenCalledOnce();
         expect(mockSendChatMessageStream).toHaveBeenCalledOnce();
+      } finally {
+        useAiSettingsStore.setState({ settings: previousSettings });
+        vi.unstubAllGlobals();
+      }
+    });
+
+    // DA-2b (Negative (11); DR-DA2B-R5): restricted, the new conversation's
+    // INSERT … RETURNING is refused as generic SQL and Drizzle wraps the
+    // refusal with the statement and its params. The panel shows the generic
+    // text, never the statement, the params nor the raw marker.
+    it("shows a refused new conversation as the generic error, not Drizzle's statement", async () => {
+      const previousSettings = useAiSettingsStore.getState().settings;
+      configurePlainCaptureTurn();
+      useChatStore.setState({
+        activeSessionId: null,
+        sessions: [],
+        messages: [],
+      });
+      const refusal = new DrizzleQueryError(
+        'insert into "chat_sessions" ("id", "project_id", "title") values (?, ?, ?) returning "id"',
+        ["new-session-id", "proj-1", "New session"],
+        new Error(D2A_RESTRICTED_DB_EXECUTE_DENIAL),
+      );
+      mockCreateSession.mockRejectedValueOnce(refusal);
+      installChatCaptureBridge(async () => ({ ok: true, value: [] }));
+      try {
+        await useChatStore.getState().sendMessage("restricted first turn");
+
+        const shown = useChatStore.getState().error;
+        expect(shown).toBe(rootCause(refusal));
+        for (const raw of [
+          "Failed query",
+          "chat_sessions",
+          "params",
+          "new-session-id",
+          "D2A_EGRESS_DENIED",
+        ]) {
+          expect(shown).not.toContain(raw);
+        }
+        expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+        expect(useChatStore.getState().isStreaming).toBe(false);
       } finally {
         useAiSettingsStore.setState({ settings: previousSettings });
         vi.unstubAllGlobals();
@@ -2123,7 +2270,7 @@ describe("useChatStore", () => {
         useChatStore.setState({
           activeSessionId: "session-1",
           sessions: [session1],
-          agentContinuation: { sessionId: "session-1" },
+          agentContinuation: { sessionId: "session-1", reason: "limit" },
           sendMessage,
           ...loadingState,
         });
@@ -2134,6 +2281,7 @@ describe("useChatStore", () => {
           expect(sendMessage).not.toHaveBeenCalled();
           expect(useChatStore.getState().agentContinuation).toEqual({
             sessionId: "session-1",
+            reason: "limit",
           });
         } finally {
           useChatStore.setState({ sendMessage: originalSendMessage });
@@ -2269,7 +2417,10 @@ describe("useChatStore", () => {
         type ProjectRow = Awaited<ReturnType<typeof projectApi.getProject>>;
         const pendingProject = deferred<ProjectRow>();
         mockGetProject.mockReturnValueOnce(pendingProject.promise);
-        const continuation = { sessionId: session1.id };
+        const continuation = {
+          sessionId: session1.id,
+          reason: "limit" as const,
+        };
         const originalSendMessage = useChatStore.getState().sendMessage;
         const sendMessage = vi.fn(async () => {});
         useChatStore.setState({
@@ -3293,6 +3444,13 @@ describe("useChatStore", () => {
         sessionId: "session-1",
         expectedWorkspacePath: "/workspace/chat-store-test",
       });
+      // 削除した session の書きかけ（入力欄の下書き）も消す。
+      expect(getChatInputDraftPurges()).toContainEqual([
+        hashChatInputDraftWorkspace("/workspace/chat-store-test"),
+        "proj-1",
+        "session-1",
+        true,
+      ]);
     });
 
     it("does not clear selection when deleting non-active session", async () => {
@@ -3466,6 +3624,12 @@ describe("useChatStore", () => {
         await clear;
 
         expect(mockClearProjectChatHistory).toHaveBeenCalledWith("proj-1");
+        expect(getChatInputDraftPurges()).toContainEqual([
+          hashChatInputDraftWorkspace("/workspace/chat-store-test"),
+          "proj-1",
+          null,
+          false,
+        ]);
         expect(useChatStore.getState()).toMatchObject({
           sessions: [],
           activeSessionId: null,
@@ -3693,6 +3857,283 @@ describe("useChatStore", () => {
   // --- sendMessage tests ---
 
   describe("sendMessage", () => {
+    it("keeps legacy authority while the first Mastra turn waits for scene writes", async () => {
+      let releaseSceneWrite!: () => void;
+      let resolveWaitStarted!: () => void;
+      let catchCalls = 0;
+      const waitStarted = new Promise<void>((resolve) => {
+        resolveWaitStarted = resolve;
+      });
+      const sceneWrite = new Promise<void>((resolve) => {
+        releaseSceneWrite = resolve;
+      });
+      const originalCatch = sceneWrite.catch.bind(sceneWrite);
+      sceneWrite.catch = ((onRejected) => {
+        if (++catchCalls === 2) resolveWaitStarted();
+        return originalCatch(onRejected);
+      }) as typeof sceneWrite.catch;
+      trackSceneContentWrite("scene-1", sceneWrite);
+      useProjectStore.setState({ currentProjectId: "proj-1" });
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "openrouter",
+          model: "openrouter/anthropic/claude-sonnet-4.6",
+        },
+      });
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        activeSceneId: "scene-1",
+        messages: [],
+        agentMode: true,
+        sessionAgentToolsSnapshot: [{ name: "search_codex" } as never],
+      });
+
+      const send = useChatStore
+        .getState()
+        .sendMessage("hold during preparation");
+      await waitStarted;
+      expect(mockSendAgentMessage).not.toHaveBeenCalled();
+      useAiSettingsStore.setState({ chatModelOverride: "changed-model" });
+      releaseSceneWrite();
+      await send;
+
+      expect(mockSendAgentMessage).not.toHaveBeenCalled();
+      expect(mockSendChatMessageStream).not.toHaveBeenCalled();
+      expect(chatApi.listSummaries).not.toHaveBeenCalled();
+      expect(useChatStore.getState().isStreaming).toBe(false);
+    });
+
+    it("releases a Mastra attempt stopped after the scene flush but before engine start", async () => {
+      const sceneWrites = await import("@/features/tree/pendingSceneWrites");
+      const flush = vi.spyOn(sceneWrites, "awaitPendingSceneContentWrite");
+      const getProject = () =>
+        new Promise<never>((_resolve, reject) => {
+          finishRead = () => reject(new Error("project read stopped"));
+        });
+      let finishRead!: () => void;
+      useProjectStore.setState({ currentProjectId: "proj-1" });
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "openrouter",
+          model: "openrouter/anthropic/claude-sonnet-4.6",
+        },
+      });
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        activeSceneId: "scene-1",
+        messages: [],
+        agentMode: true,
+        sessionAgentToolsSnapshot: [{ name: "search_codex" } as never],
+      });
+      try {
+        for (let turn = 1; turn <= 2; turn++) {
+          mockGetProject.mockImplementationOnce(getProject);
+          const sending = useChatStore
+            .getState()
+            .sendMessage("stop while preparing");
+          await vi.waitFor(() =>
+            expect(mockGetProject).toHaveBeenCalledTimes(turn),
+          );
+          expect(flush).toHaveBeenCalledTimes(turn);
+          useChatStore.getState().stopGeneration();
+          finishRead();
+          await sending;
+        }
+        expect(mockSendAgentMessage).not.toHaveBeenCalled();
+      } finally {
+        flush.mockRestore();
+      }
+    });
+
+    it.each([
+      "Stop",
+      "lease",
+      "workspace",
+      "project",
+      "policy",
+      "license",
+      "view switch",
+    ] as const)(
+      "handles %s for an accepted Mastra turn after view and model changes",
+      async (cause) => {
+        const transport = await import("@/lib/mastraAgentTurn");
+        const { useLicenseStore } = await import("@/features/license/store");
+        const previousLicense = useLicenseStore.getState();
+        const progress = vi
+          .spyOn(transport, "listenMastraAgentTurnProgress")
+          .mockResolvedValue(() => undefined);
+        const questions = vi
+          .spyOn(transport, "listenMastraAgentTurnQuestion")
+          .mockResolvedValue(() => undefined);
+        const cancel = vi
+          .spyOn(transport, "cancelMastraAgentTurn")
+          .mockResolvedValue({ kind: "ok", found: true });
+        let finish!: () => void;
+        const start = vi
+          .spyOn(transport, "startMastraAgentTurn")
+          .mockImplementation(async ({ turnId }, dispatch) => {
+            if (!dispatch?.()) return { kind: "cancelled-before-dispatch" };
+            progress.mock.calls[0]![1]({
+              turnId,
+              sequence: 1,
+              event: {
+                kind: "send-accepted",
+                sendIndex: 0,
+                cacheDowngradeReason: null,
+                usage: {
+                  contextTokens: 0,
+                  toolTokens: 0,
+                  envelopeTokens: 0,
+                  safetyMarginTokens: 0,
+                  inputTokens: 1,
+                  outputReservedTokens: 0,
+                  reservedTotalTokens: 1,
+                  contextWindow: 10,
+                  remainingTokens: 9,
+                  overflowTokens: 0,
+                },
+              },
+            });
+            await new Promise<void>((resolve) => {
+              finish = resolve;
+            });
+            return {
+              kind: "completed",
+              turnId,
+              executionId: "test-execution",
+              response: {
+                blocks: [{ type: "text", content: "last response" }],
+              },
+              loopResult: null,
+            };
+          });
+        let lease: ReturnType<typeof acquireQuiescenceLease> | undefined;
+        const prepare = useChatStore.getState().refreshContextLayers;
+        const { AGENT_TOOLS } = await import("./agent/toolDefinitions");
+        useProjectStore.setState({ currentProjectId: "proj-1" });
+        useAiSettingsStore.setState({
+          settings: {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "openrouter",
+            model: "openrouter/anthropic/claude-sonnet-4.6",
+          },
+        });
+        useChatStore.setState({
+          sessions: [session1],
+          activeSessionId: session1.id,
+          activeSceneId: "scene-1",
+          messages: [],
+          agentMode: true,
+          ragEnabled: false,
+          sessionAgentToolsSnapshot: AGENT_TOOLS.filter(
+            (tool) => tool.name === "search_codex",
+          ),
+          refreshContextLayers: vi
+            .fn()
+            .mockResolvedValue({ prompt: "test", layers: [], totalTokens: 1 }),
+        });
+        const running = useChatStore
+          .getState()
+          .sendMessage("observe the active turn");
+        try {
+          await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+          const otherViewMessage = {
+            ...msg1,
+            id: "other-visible",
+            sessionId: session2.id,
+          };
+          useChatStore.setState({
+            activeSessionId:
+              cause === "view switch" ? session2.id : "session-other",
+            activeSceneId: "scene-2",
+            ...(cause === "view switch"
+              ? { messages: [otherViewMessage] }
+              : {}),
+          });
+          useAiSettingsStore.setState({ chatModelOverride: "changed-model" });
+          expect(cancel).not.toHaveBeenCalled();
+          if (cause === "view switch") {
+            finish();
+            await running;
+            expect(cancel).not.toHaveBeenCalled();
+            expect(
+              mockAddMessage.mock.calls.filter(
+                ([, role]) => role === "assistant",
+              ),
+            ).toEqual([
+              [
+                session1.id,
+                "assistant",
+                "last response",
+                expect.objectContaining({
+                  id: start.mock.calls[0]![0].chatMessageId,
+                }),
+              ],
+            ]);
+            expect(useChatStore.getState().messages).toEqual([
+              otherViewMessage,
+            ]);
+            expect(chatApi.generateSessionTitle).not.toHaveBeenCalled();
+            return;
+          }
+          if (cause === "Stop") useChatStore.getState().stopGeneration();
+          if (cause === "lease")
+            lease = acquireQuiescenceLease("workspace-open");
+          if (cause === "project")
+            useChatStore.setState({ activeProjectId: "project-other" });
+          if (cause === "workspace")
+            setCurrentImeWorkspaceIdentity({
+              path: "/workspace/other",
+              openRevision: 2,
+            });
+          if (cause === "policy")
+            useProjectStore.setState({
+              projects: [
+                {
+                  id: "proj-1",
+                  aiPolicy: JSON.stringify({
+                    preset: "review-only",
+                    toggles: { chat: false, bodyWrite: false, analysis: true },
+                  }),
+                },
+              ] as never,
+            });
+          if (cause === "license")
+            useLicenseStore.setState({
+              licensingEnabled: true,
+              status: "revoked",
+            });
+          expect(cancel).toHaveBeenCalledExactlyOnceWith({
+            turnId: start.mock.calls[0]![0].turnId,
+          });
+          finish();
+          await running;
+          if (cause === "project" || cause === "workspace") {
+            expect(mockAddMessage).not.toHaveBeenCalled();
+            expect(
+              useChatStore
+                .getState()
+                .messages.map((message) => message.content),
+            ).not.toContain("last response");
+          }
+        } finally {
+          finish?.();
+          await running;
+          lease?.release();
+          useLicenseStore.setState(previousLicense);
+          useChatStore.setState({ refreshContextLayers: prepare });
+          start.mockRestore();
+          cancel.mockRestore();
+          questions.mockRestore();
+          progress.mockRestore();
+        }
+      },
+    );
+
     it("does not admit a turn while Tree navigation holds authority", async () => {
       useChatStore.setState({
         sessions: [session1],
@@ -3848,6 +4289,324 @@ describe("useChatStore", () => {
       expect(messages[1].role).toBe("assistant");
       expect(messages[1].content).toBe("こんにちは！");
       expect(isStreaming).toBe(false);
+    });
+
+    it.each([
+      ["max_tokens", true],
+      ["end_turn", false],
+    ])(
+      "stores stream truncation for stopReason=%s",
+      async (stopReason, truncated) => {
+        useChatStore.setState({
+          sessions: [session1],
+          activeSessionId: session1.id,
+        });
+        mockSendChatMessageStream.mockImplementationOnce(
+          async (_messages, _params, callbacks: StreamCallbacks) => {
+            callbacks.onTextDelta("answer");
+            callbacks.onDone({ stopReason });
+            return () => {};
+          },
+        );
+
+        await useChatStore.getState().sendMessage("question");
+
+        const assistant = useChatStore.getState().messages.at(-1)!;
+        const metadata = JSON.parse(assistant.metadata ?? "{}");
+        if (truncated) {
+          expect(metadata.output_truncated).toBe(true);
+          expect(mockAddMessage).toHaveBeenCalledWith(
+            session1.id,
+            "assistant",
+            "answer",
+            expect.objectContaining({
+              metadata: expect.stringContaining('"output_truncated":true'),
+            }),
+          );
+        } else {
+          expect(metadata).not.toHaveProperty("output_truncated");
+        }
+      },
+    );
+
+    it("persists an empty truncated stream row but excludes it from the next send history", async () => {
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+      });
+      mockSendChatMessageStream.mockImplementationOnce(
+        async (_messages, _params, callbacks: StreamCallbacks) => {
+          callbacks.onDone({ stopReason: "max_tokens" });
+          return () => {};
+        },
+      );
+
+      await useChatStore.getState().sendMessage("cut off");
+
+      const truncatedAssistant = useChatStore.getState().messages.at(-1)!;
+      expect(truncatedAssistant).toMatchObject({
+        role: "assistant",
+        content: "",
+      });
+      expect(JSON.parse(truncatedAssistant.metadata ?? "{}")).toMatchObject({
+        output_truncated: true,
+      });
+      expect(mockAddMessage).toHaveBeenCalledWith(
+        session1.id,
+        "assistant",
+        "",
+        expect.objectContaining({
+          metadata: expect.stringContaining('"output_truncated":true'),
+        }),
+      );
+
+      mockStreamResponse("next answer");
+      await useChatStore.getState().sendMessage("next question");
+
+      expect(mockSendChatMessageStream.mock.calls[1]?.[0]).not.toContainEqual(
+        expect.objectContaining({ role: "assistant", content: "" }),
+      );
+    });
+
+    it("persists Agent truncation metadata and offers an output continuation", async () => {
+      const previousSettings = useAiSettingsStore.getState().settings;
+      const activeSession = configurePlainCaptureTurn();
+      useChatStore.setState({
+        agentMode: true,
+        ragEnabled: false,
+        sessionAgentToolsSnapshot: null,
+      });
+      installChatCaptureBridge(async () => ({ ok: true, value: [] }));
+      mockSendAgentMessage.mockResolvedValueOnce({
+        blocks: [{ type: "text", content: "partial answer" }],
+        stopReason: "max_tokens",
+      });
+
+      try {
+        await useChatStore.getState().sendMessage("Agent question");
+
+        const assistant = useChatStore.getState().messages.at(-1)!;
+        expect(JSON.parse(assistant.metadata ?? "{}")).toMatchObject({
+          output_truncated: true,
+        });
+        expect(useChatStore.getState().agentContinuation).toEqual({
+          sessionId: activeSession.id,
+          reason: "output",
+        });
+        expect(mockAddMessage).toHaveBeenCalledWith(
+          activeSession.id,
+          "assistant",
+          "partial answer",
+          expect.objectContaining({
+            metadata: expect.stringContaining('"output_truncated":true'),
+          }),
+        );
+      } finally {
+        useChatStore.setState({ agentMode: false, ragEnabled: false });
+        useAiSettingsStore.setState({ settings: previousSettings });
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("does not offer Agent continuation when the user stops during a truncated response", async () => {
+      const previousSettings = useAiSettingsStore.getState().settings;
+      configurePlainCaptureTurn();
+      useChatStore.setState({
+        agentMode: true,
+        ragEnabled: false,
+        sessionAgentToolsSnapshot: null,
+      });
+      installChatCaptureBridge(async () => ({ ok: true, value: [] }));
+      const response =
+        deferred<Awaited<ReturnType<typeof chatApi.sendAgentMessage>>>();
+      mockSendAgentMessage.mockReturnValueOnce(response.promise);
+
+      try {
+        const send = useChatStore.getState().sendMessage("Stop Agent");
+        await vi.waitFor(() =>
+          expect(mockSendAgentMessage).toHaveBeenCalledOnce(),
+        );
+        useChatStore.getState().stopGeneration();
+        response.resolve({
+          blocks: [{ type: "text", content: "partial answer" }],
+          stopReason: "max_tokens",
+        });
+        await send;
+
+        expect(useChatStore.getState().agentContinuation).toBeNull();
+        expect(
+          JSON.parse(useChatStore.getState().messages.at(-1)?.metadata ?? "{}"),
+        ).toMatchObject({ stopped: true });
+        expect(
+          JSON.parse(useChatStore.getState().messages.at(-1)?.metadata ?? "{}"),
+        ).not.toHaveProperty("output_truncated");
+      } finally {
+        useChatStore.setState({ agentMode: false, ragEnabled: false });
+        useAiSettingsStore.setState({ settings: previousSettings });
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("labels an Agent call-limit continuation as limit", async () => {
+      const previousSettings = useAiSettingsStore.getState().settings;
+      const activeSession = configurePlainCaptureTurn();
+      useChatStore.setState({
+        agentMode: true,
+        ragEnabled: false,
+        sessionAgentToolsSnapshot: null,
+      });
+      installChatCaptureBridge(async () => ({ ok: true, value: [] }));
+      for (let index = 0; index < 10; index++) {
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [
+            {
+              type: "tool_use",
+              id: `tool-${index}`,
+              name: "search_codex",
+              input: { query: "continuation limit test" },
+            },
+          ],
+          stopReason: "tool_use",
+        });
+      }
+      mockSendAgentMessage.mockResolvedValueOnce({
+        blocks: [{ type: "text", content: "limited answer" }],
+        stopReason: "end_turn",
+      });
+
+      try {
+        await useChatStore.getState().sendMessage("Agent search");
+
+        expect(mockSendAgentMessage).toHaveBeenCalledTimes(11);
+        expect(useChatStore.getState().agentContinuation).toEqual({
+          sessionId: activeSession.id,
+          reason: "limit",
+        });
+      } finally {
+        useChatStore.setState({ agentMode: false, ragEnabled: false });
+        useAiSettingsStore.setState({ settings: previousSettings });
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("keeps a switch waiting for the chat turn stopped by its confirmation", async () => {
+      Object.assign(globalThis, { [LIFECYCLE_TRACE_OPT_IN_KEY]: true });
+      const persistence = deferred<void>();
+      mockAddMessage.mockImplementation(async () => {
+        await persistence.promise;
+        return msg1;
+      });
+      mockSendChatMessageStream.mockImplementation(
+        async (_messages, _params, _callbacks: StreamCallbacks) => () => {},
+      );
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+      });
+      const events: LifecycleTraceEvent[] = [];
+      const unsubscribe = subscribeLifecycleTrace((event) =>
+        events.push(event),
+      );
+      try {
+        const send = useChatStore.getState().sendMessage("Stop then switch");
+        await vi.waitFor(
+          () => expect(mockSendChatMessageStream).toHaveBeenCalledOnce(),
+          { timeout: 10_000 },
+        );
+
+        const run = switchAfterConfirmingStop();
+        await vi.waitFor(() => expect(mockAddMessage).toHaveBeenCalledOnce());
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(run.isSwitched()).toBe(false);
+
+        persistence.resolve();
+        await run.switching;
+        await send;
+        expect(run.isSwitched()).toBe(true);
+        // The stop settles before the lease exists, so the transition cannot
+        // observe the end of the old stream. Its persistence is still awaited.
+        expect(events.map((event) => event.phase)).toEqual([
+          "switch-requested",
+          "quiescence-started",
+          "old-scope-persisted",
+        ]);
+      } finally {
+        persistence.resolve();
+        unsubscribe();
+        Reflect.deleteProperty(globalThis, LIFECYCLE_TRACE_OPT_IN_KEY);
+      }
+    });
+
+    it("keeps a switch waiting for the agent turn stopped by its confirmation", async () => {
+      Object.assign(globalThis, { [LIFECYCLE_TRACE_OPT_IN_KEY]: true });
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "openrouter",
+          model: "openrouter/anthropic/claude-sonnet-4.6",
+        },
+      });
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        messages: [],
+        agentMode: true,
+      });
+      let rejectSend!: (error: Error) => void;
+      mockSendAgentMessage.mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectSend = reject;
+          }),
+      );
+      const persistence = deferred<void>();
+      mockAddMessage.mockImplementation(async () => {
+        await persistence.promise;
+        return msg1;
+      });
+      const events: LifecycleTraceEvent[] = [];
+      const unsubscribe = subscribeLifecycleTrace((event) =>
+        events.push(event),
+      );
+      try {
+        const send = useChatStore.getState().sendMessage("Agentを止めて切替");
+        await vi.waitFor(
+          () => expect(mockSendAgentMessage).toHaveBeenCalledOnce(),
+          { timeout: 10_000 },
+        );
+
+        const run = switchAfterConfirmingStop();
+        await vi.waitFor(() =>
+          expect(events.map((event) => event.phase)).toContain(
+            "quiescence-started",
+          ),
+        );
+        // The abort reaches the transport only after an IPC round trip.
+        rejectSend(new Error("AI_REQUEST_STOPPED_BY_USER"));
+        await vi.waitFor(() => expect(mockAddMessage).toHaveBeenCalledOnce());
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(run.isSwitched()).toBe(false);
+
+        persistence.resolve();
+        await run.switching;
+        await send;
+        expect(run.isSwitched()).toBe(true);
+        expect(events.map((event) => event.phase)).toEqual([
+          "switch-requested",
+          "quiescence-started",
+          "old-stream-completed",
+          "old-scope-persisted",
+        ]);
+        // Stop before any output persists only the user message.
+        expect(mockAddMessage).toHaveBeenCalledOnce();
+        expect(mockAddMessage.mock.calls[0]?.[1]).toBe("user");
+      } finally {
+        persistence.resolve();
+        unsubscribe();
+        useChatStore.setState({ agentMode: false, ragEnabled: false });
+        useAiSettingsStore.setState({ settings: null });
+        Reflect.deleteProperty(globalThis, LIFECYCLE_TRACE_OPT_IN_KEY);
+      }
     });
 
     it("traces Stop finalization before the stopped turn finishes persistence", async () => {
@@ -4020,10 +4779,11 @@ describe("useChatStore", () => {
       const titleGeneration = deferred<string | null>();
       const titleUpdateWorkspacePaths: Array<string | null> = [];
       mockGenerateSessionTitle.mockReturnValueOnce(titleGeneration.promise);
-      mockUpdateSessionTitle.mockImplementationOnce(async () => {
+      mockUpdateSessionTitleIfAutomatic.mockImplementationOnce(async () => {
         titleUpdateWorkspacePaths.push(
           getCurrentImeWorkspaceIdentity()?.path ?? null,
         );
+        return true;
       });
       mockSendChatMessageStream.mockImplementation(
         async (_messages, _params, streamCallbacks: StreamCallbacks) => {
@@ -4070,13 +4830,14 @@ describe("useChatStore", () => {
         titleGeneration.resolve("Scoped title");
         await switching;
 
-        expect(mockUpdateSessionTitle).toHaveBeenCalledWith(
+        expect(mockUpdateSessionTitleIfAutomatic).toHaveBeenCalledWith(
           session1.id,
           "Scoped title",
         );
         expect(titleUpdateWorkspacePaths).toEqual([
           "/workspace/chat-store-test",
         ]);
+        expect(useChatStore.getState().sessions[0]?.title).toBe("Scoped title");
       } finally {
         titleGeneration.resolve("Scoped title");
         await switching;
@@ -4418,6 +5179,7 @@ describe("useChatStore", () => {
         const after = useChatStore.getState();
         expect(editResult).toEqual({ content: "" });
         expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+        expect(chatApi.deleteMessages).not.toHaveBeenCalled();
         expect(mockDeleteSession).not.toHaveBeenCalled();
         expect(mockListMessages).not.toHaveBeenCalled();
         expect(after.activeSessionId).toBe(before.activeSessionId);
@@ -4647,6 +5409,171 @@ describe("useChatStore", () => {
         mockAdvanceCodexHistoryRevision.mock.calls[0]?.[0].nextHistoryRevision,
       ).not.toBe(startPayload?.historyRevision);
       useAiSettingsStore.setState({ settings: null });
+    });
+
+    it("does not publish a generated title after a manual rename wins during Codex generation", async () => {
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "cli",
+          model: "gpt-5",
+          cli: {
+            kind: "codex",
+            binaryPath: "/usr/bin/codex",
+            model: "gpt-5",
+            codexTransport: "app-server",
+          },
+        },
+      });
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        agentMode: false,
+        ragEnabled: false,
+      });
+      const titleGeneration = deferred<string | null>();
+      const manualSession = {
+        ...session1,
+        title: "Manual title",
+        titleManual: 1,
+      };
+      mockGenerateSessionTitle.mockReturnValueOnce(titleGeneration.promise);
+      mockUpdateSessionTitleIfAutomatic.mockResolvedValueOnce(false);
+      mockSendCodexAppTurn.mockImplementationOnce(
+        async (_payload, callbacks) => {
+          callbacks.onTurnStarted?.({
+            threadId: "codex-title-race",
+            turnId: "codex-title-race-turn",
+          });
+          callbacks.onTextDelta("Codex response");
+          callbacks.onDone({ stopReason: "completed" });
+          return () => {};
+        },
+      );
+      mockAdvanceCodexHistoryRevision.mockResolvedValueOnce({
+        status: "advanced",
+      });
+
+      try {
+        const send = useChatStore.getState().sendMessage("Codex question");
+        await send;
+        await vi.waitFor(() =>
+          expect(mockGenerateSessionTitle).toHaveBeenCalledOnce(),
+        );
+
+        await chatApi.updateSessionTitle(session1.id, manualSession.title);
+        useChatStore.setState({ sessions: [manualSession] });
+        titleGeneration.resolve("Stale generated title");
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+        expect(mockUpdateSessionTitleIfAutomatic).toHaveBeenCalledWith(
+          session1.id,
+          "Stale generated title",
+        );
+        expect(useChatStore.getState().sessions).toEqual([manualSession]);
+        expect(codexAppApi.setCodexSessionThreadName).not.toHaveBeenCalled();
+      } finally {
+        titleGeneration.resolve("Stale generated title");
+        useAiSettingsStore.setState({ settings: null });
+      }
+    });
+
+    it("does not publish or sync a generated Codex title when a manual rename commits before session reload", async () => {
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "cli",
+          model: "gpt-5",
+          cli: {
+            kind: "codex",
+            binaryPath: "/usr/bin/codex",
+            model: "gpt-5",
+            codexTransport: "app-server",
+          },
+        },
+      });
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        agentMode: false,
+        ragEnabled: false,
+      });
+      const titleGeneration = deferred<string | null>();
+      const titleUpdate = deferred<boolean>();
+      const persistedRead = deferred<ChatSession | null>();
+      const persistedReadStarted = deferred<void>();
+      const manualSession = {
+        ...session1,
+        title: "Manual title during IPC",
+        titleManual: 1,
+      };
+      mockGenerateSessionTitle.mockReturnValueOnce(titleGeneration.promise);
+      mockUpdateSessionTitleIfAutomatic.mockReturnValueOnce(
+        titleUpdate.promise,
+      );
+      mockSendCodexAppTurn.mockImplementationOnce(
+        async (_payload, callbacks) => {
+          callbacks.onTurnStarted?.({
+            threadId: "codex-title-pending",
+            turnId: "codex-title-pending-turn",
+          });
+          callbacks.onTextDelta("Codex response");
+          callbacks.onDone({ stopReason: "completed" });
+          return () => {};
+        },
+      );
+      mockAdvanceCodexHistoryRevision.mockResolvedValueOnce({
+        status: "advanced",
+      });
+
+      try {
+        await useChatStore.getState().sendMessage("Codex question");
+        await vi.waitFor(() =>
+          expect(mockGenerateSessionTitle).toHaveBeenCalledOnce(),
+        );
+
+        titleGeneration.resolve("Stale generated title");
+        await vi.waitFor(() =>
+          expect(mockUpdateSessionTitleIfAutomatic).toHaveBeenCalledOnce(),
+        );
+        mockGetSessionForProject.mockImplementationOnce(() => {
+          persistedReadStarted.resolve();
+          return persistedRead.promise;
+        });
+        titleUpdate.resolve(true);
+        await persistedReadStarted.promise;
+
+        await chatApi.updateSessionTitle(session1.id, manualSession.title);
+        mockListSessions.mockResolvedValueOnce([manualSession]);
+        await expect(
+          useChatStore.getState().loadSessions("scene-1"),
+        ).resolves.toBe(true);
+        expect(useChatStore.getState().sessions).toEqual([manualSession]);
+
+        // The query started before the manual commit and resolves with its
+        // captured titleManual=0 snapshot after loadSessions publishes 1.
+        persistedRead.resolve({
+          ...session1,
+          title: "Stale generated title",
+        });
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+        expect(mockUpdateSessionTitle).toHaveBeenCalledWith(
+          session1.id,
+          manualSession.title,
+        );
+        expect(useChatStore.getState().sessions).toEqual([manualSession]);
+        expect(mockGetSessionForProject).toHaveBeenLastCalledWith(
+          session1.id,
+          session1.projectId,
+        );
+        expect(codexAppApi.setCodexSessionThreadName).not.toHaveBeenCalled();
+      } finally {
+        titleGeneration.resolve("Stale generated title");
+        titleUpdate.resolve(true);
+        persistedRead.resolve(manualSession);
+        useAiSettingsStore.setState({ settings: null });
+      }
     });
 
     it("keeps the current user message out of App Server bootstrap after summarization", async () => {
@@ -6219,6 +7146,493 @@ describe("useChatStore", () => {
       });
     });
 
+    describe("assistant row reserved for a source-bearing write tool", () => {
+      const setupAgentTurn = () => {
+        useAiSettingsStore.setState({
+          settings: {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "openrouter",
+            model: "openrouter/anthropic/claude-sonnet-4.6",
+          },
+        });
+        useChatStore.setState({
+          sessions: [session1],
+          activeSessionId: session1.id,
+          messages: [],
+          agentMode: true,
+          sessionAgentToolsSnapshot: null,
+        });
+        // 実 DB の `chat_messages` と同じく、保存された行だけが「保存済み」。Rust の
+        // source 検証（snippet／agent_writes）と codex_entries／snippets の FK は、
+        // この集合に無い id を拒否する。
+        const rows = new Map<string, { role: string; content: string }>();
+        const events: string[] = [];
+        vi.mocked(chatApi.addMessage).mockImplementation(
+          async (sessionId, role, content, extra) => {
+            const id = extra?.id ?? crypto.randomUUID();
+            const replace = extra?.replaceReservedAssistant === true;
+            events.push(`${replace ? "replace" : "add"}:${role}`);
+            if (replace && rows.get(id)?.role !== "assistant") {
+              throw new Error("reserved row not found");
+            }
+            rows.set(id, { role, content });
+            return {
+              id,
+              sessionId,
+              role,
+              content,
+              createdAt: extra?.createdAt ?? "2026-01-01T00:00:00.000Z",
+            } as ChatMessage;
+          },
+        );
+        return { rows, events };
+      };
+      const toolUseResponse =
+        (name: string, capture: { id?: string }) =>
+        async (...args: unknown[]) => {
+          capture.id = (args[2] as { chatMessageId?: string }).chatMessageId;
+          return {
+            blocks: [
+              { type: "tool_use", id: "tool-1", name, input: { title: "t" } },
+            ],
+            stopReason: "tool_use",
+            // Main は sendAgentMessage に渡された chatMessageId をそのまま
+            // capability の chatMessageId にする（ipc.ts）。
+            agentAuthorityCapabilities: {
+              "tool-1": {
+                capability: "cap-1",
+                executionId: "exec-1",
+                chatMessageId: capture.id ?? "",
+                mainOwnedProvenanceId: "prov-1",
+              },
+            },
+          } as never;
+        };
+      afterEach(() => {
+        vi.mocked(chatApi.addMessage).mockReset();
+        mockAgentCreateSnippet.mockReset();
+      });
+
+      it("reserves the assistant row before create_snippet and finalizes it by UPDATE", async () => {
+        const { rows, events } = setupAgentTurn();
+        let toolSourceId: string | null | undefined;
+        let sourceSavedAtToolTime: boolean | null = null;
+        let eventsAtToolTime: string[] = [];
+        mockAgentCreateSnippet.mockImplementation(
+          async (_input: unknown, chatMessageId?: string | null) => {
+            toolSourceId = chatMessageId;
+            sourceSavedAtToolTime = rows.has(chatMessageId ?? "");
+            eventsAtToolTime = [...events];
+            return { id: "snippet-1", title: "t" };
+          },
+        );
+        const sent: { id?: string } = {};
+        mockSendAgentMessage
+          .mockImplementationOnce(toolUseResponse("create_snippet", sent))
+          .mockResolvedValueOnce({
+            blocks: [{ type: "text", content: "done" }],
+            stopReason: "end_turn",
+          });
+
+        await useChatStore.getState().sendMessage("スニペットを作って");
+
+        expect(mockAgentCreateSnippet).toHaveBeenCalledOnce();
+        expect(sent.id).toBeTruthy();
+        expect(toolSourceId).toBe(sent.id);
+        // tool の実行時点で、出典の assistant 行は保存済み。
+        expect(sourceSavedAtToolTime).toBe(true);
+        // user の行は tool の時点では作らない（NIR-1 の user INSERT の時点を保つ）。
+        expect(eventsAtToolTime).toEqual(["add:assistant"]);
+        // 完了時の保存は、同じ id の assistant 行を最終の内容へ UPDATE する。
+        expect(events).toEqual([
+          "add:assistant",
+          "add:user",
+          "replace:assistant",
+        ]);
+        expect(rows.get(sent.id ?? "")).toEqual({
+          role: "assistant",
+          content: "done",
+        });
+        expect(chatApi.addMessage).toHaveBeenLastCalledWith(
+          session1.id,
+          "assistant",
+          "done",
+          expect.objectContaining({
+            id: sent.id,
+            replaceReservedAssistant: true,
+          }),
+        );
+      });
+
+      it("keeps the reserved row with the partial content when the turn fails after the tool", async () => {
+        const { rows, events } = setupAgentTurn();
+        mockAgentCreateSnippet.mockResolvedValue({ id: "s", title: "t" });
+        const sent: { id?: string } = {};
+        mockSendAgentMessage
+          .mockImplementationOnce(toolUseResponse("create_snippet", sent))
+          .mockRejectedValueOnce(new Error("provider down"));
+
+        await useChatStore.getState().sendMessage("スニペットを作って");
+
+        expect(mockAgentCreateSnippet).toHaveBeenCalledOnce();
+        // user の行は作られず、出典の assistant 行だけが残る。
+        expect(events).toEqual(["add:assistant", "replace:assistant"]);
+        expect(rows.get(sent.id ?? "")?.role).toBe("assistant");
+        expect(chatApi.addMessage).toHaveBeenLastCalledWith(
+          session1.id,
+          "assistant",
+          expect.any(String),
+          expect.objectContaining({
+            id: sent.id,
+            replaceReservedAssistant: true,
+            metadata: expect.stringContaining("provider down"),
+          }),
+        );
+      });
+
+      it("finalizes the reserved row with stopped metadata when the turn is stopped after the tool", async () => {
+        const { rows, events } = setupAgentTurn();
+        mockAgentCreateSnippet.mockResolvedValue({ id: "s", title: "t" });
+        const sent: { id?: string } = {};
+        let rejectSecondCall!: (error: Error) => void;
+        mockSendAgentMessage
+          .mockImplementationOnce(toolUseResponse("create_snippet", sent))
+          .mockImplementationOnce(
+            () =>
+              new Promise((_, reject) => {
+                rejectSecondCall = reject;
+              }),
+          );
+
+        const sendPromise = useChatStore
+          .getState()
+          .sendMessage("スニペットを作って");
+        await vi.waitFor(() => {
+          expect(mockAgentCreateSnippet).toHaveBeenCalledOnce();
+          expect(mockSendAgentMessage).toHaveBeenCalledTimes(2);
+        });
+        useChatStore.getState().stopGeneration();
+        rejectSecondCall(new Error("aborted by stop"));
+        await sendPromise;
+
+        // user の行は完了（停止）後の保存の時点。assistant の行は同じ id を更新する。
+        expect(events).toEqual([
+          "add:assistant",
+          "add:user",
+          "replace:assistant",
+        ]);
+        expect(rows.get(sent.id ?? "")?.role).toBe("assistant");
+        expect(chatApi.addMessage).toHaveBeenLastCalledWith(
+          session1.id,
+          "assistant",
+          expect.any(String),
+          expect.objectContaining({
+            id: sent.id,
+            replaceReservedAssistant: true,
+            metadata: expect.stringContaining('"stopped":true'),
+          }),
+        );
+      });
+
+      // 失敗・停止した turn が残した行（出典用の assistant 行。user の行は無い）。
+      const leftoverRows = (): ChatMessage[] => [
+        makeMessage("user", "前の質問", "prev-user"),
+        makeMessage("assistant", "前の回答", "prev-assistant"),
+        { ...makeMessage("assistant", "", "left-empty"), metadata: null },
+        {
+          ...makeMessage("assistant", "途中の本文", "left-failed"),
+          metadata: JSON.stringify({ runtime_error: "provider down" }),
+        },
+      ];
+
+      it("does not send the rows a failed or stopped turn left behind (agent path)", async () => {
+        setupAgentTurn();
+        useChatStore.setState({ messages: leftoverRows() });
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "plain" }],
+          stopReason: "end_turn",
+        });
+
+        await useChatStore.getState().sendMessage("次の質問");
+
+        const sent = (mockSendAgentMessage.mock.calls[0]?.[0] ?? []) as {
+          role: string;
+          content: unknown;
+        }[];
+        const texts = sent.map((message) => JSON.stringify(message.content));
+        expect(texts.some((text) => text.includes("前の回答"))).toBe(true);
+        expect(texts.some((text) => text.includes("途中の本文"))).toBe(false);
+        expect(
+          sent.filter(
+            (message) =>
+              message.role === "assistant" &&
+              (message.content === "" ||
+                (Array.isArray(message.content) &&
+                  message.content.length === 0)),
+          ),
+        ).toEqual([]);
+      });
+
+      /** 要約が走る通常経路の準備（l5 を 1 にして、過去の行をすべて要約の対象にする）。 */
+      const setupSummarizationTurn = () => {
+        const history = Array.from({ length: 5 }, (_, index) => [
+          makeMessage("user", `past-user-${index}`, `past-user-${index}`),
+          makeMessage(
+            "assistant",
+            `past-assistant-${index}`,
+            `past-assistant-${index}`,
+          ),
+        ]).flat();
+        useChatStore.setState({
+          sessions: [session1],
+          activeSessionId: session1.id,
+          // 残り行は古い側（要約の対象になる範囲）に置く。
+          messages: [
+            ...history.slice(0, 4),
+            ...leftoverRows(),
+            ...history.slice(4),
+          ],
+          agentMode: false,
+          ragEnabled: false,
+        });
+        vi.mocked(contextBuilder.allocateLayerBudgets).mockReturnValueOnce({
+          responseReservation: 1,
+          l1: 1,
+          l2: 1,
+          l3: 1,
+          l4: 1,
+          l5: 1,
+          degraded: false,
+        });
+        vi.mocked(chatApi.sendChatMessageWithThinking).mockResolvedValueOnce({
+          text: "SUMMARY-MARKER-TEXT",
+          thinkingBlocks: [],
+          inputTokens: 1,
+          outputTokens: 1,
+        });
+        mockAddMessage.mockImplementation(
+          async (sessionId, role, content, extra) =>
+            ({
+              id: extra?.id ?? crypto.randomUUID(),
+              sessionId,
+              role,
+              content,
+              createdAt: "2026-01-01T00:00:00.000Z",
+            }) as ChatMessage,
+        );
+        mockStreamResponse("新しい回答");
+      };
+
+      it("does not send the left rows but keeps the summary marker after summarization (normal path)", async () => {
+        setupSummarizationTurn();
+
+        await useChatStore.getState().sendMessage("新しい質問");
+
+        expect(chatApi.addSummary).toHaveBeenCalledOnce();
+        const passed = mockSendChatMessageStream.mock.calls[0]?.[0] ?? [];
+        const contents = passed.map((message) =>
+          typeof message.content === "string"
+            ? message.content
+            : JSON.stringify(message.content),
+        );
+        expect(
+          contents.some((text) => text.includes("SUMMARY-MARKER-TEXT")),
+        ).toBe(true);
+        expect(contents).not.toContain("途中の本文");
+        expect(
+          passed.filter(
+            (message) => message.role === "assistant" && message.content === "",
+          ),
+        ).toEqual([]);
+        expect(contents.at(-1)).toBe("新しい質問");
+      });
+
+      it("keeps the rows a failed or stopped turn left behind out of the summarization input", async () => {
+        setupSummarizationTurn();
+
+        await useChatStore.getState().sendMessage("新しい質問");
+
+        const summarizationInput = JSON.stringify(
+          vi.mocked(chatApi.sendChatMessageWithThinking).mock.calls[0]?.[0],
+        );
+        expect(summarizationInput).toContain("past-assistant-0");
+        expect(summarizationInput).not.toContain("途中の本文");
+        // 要約済みの印は、要約に入れた行にだけ付く（残り行は対象外のまま）。
+        const markedIds = vi.mocked(chatApi.markMessagesSummarized).mock
+          .calls[0]?.[0];
+        expect(markedIds).toContain("past-assistant-0");
+        expect(markedIds).not.toContain("left-failed");
+        expect(markedIds).not.toContain("left-empty");
+      });
+
+      it("inserts the summary marker right after the last summarized candidate, before the left rows", async () => {
+        setupSummarizationTurn();
+
+        await useChatStore.getState().sendMessage("新しい質問");
+
+        const ids = useChatStore.getState().messages.map((m) => m.id);
+        const markerIndex = useChatStore
+          .getState()
+          .messages.findIndex((m) => m.metadata?.includes("summary_id"));
+        const summarized = vi.mocked(chatApi.markMessagesSummarized).mock
+          .calls[0]?.[0] as string[];
+        const lastCandidateIndex = Math.max(
+          ...summarized.map((id) => ids.indexOf(id)),
+        );
+        expect(markerIndex).toBe(lastCandidateIndex + 1);
+        // 残り行は要約の対象外のまま、マーカーの後ろに並ぶ。
+        expect(markerIndex).toBeLessThan(ids.indexOf("left-failed"));
+        expect(markerIndex).toBeLessThan(ids.indexOf("left-empty"));
+      });
+
+      it("does not regenerate from an earlier turn's user when the assistant row has no user before it", async () => {
+        setupAgentTurn();
+        const sendMessage = vi.fn(async () => {});
+        const originalSendMessage = useChatStore.getState().sendMessage;
+        // 再読込の後の形（user の行は完了時にしか保存されないので、残り行の前は前の turn）。
+        useChatStore.setState({ messages: leftoverRows(), sendMessage });
+        try {
+          await useChatStore.getState().regenerate("left-failed");
+          await useChatStore.getState().regenerate("left-empty");
+          expect(sendMessage).not.toHaveBeenCalled();
+
+          // 通常の assistant（直前が user）は従来どおり、その user を再送する。
+          await useChatStore.getState().regenerate("prev-assistant");
+          expect(sendMessage).toHaveBeenCalledOnce();
+          expect(sendMessage).toHaveBeenCalledWith(
+            "前の質問",
+            undefined,
+            expect.objectContaining({
+              _replaceAssistantMessageId: "prev-assistant",
+            }),
+          );
+        } finally {
+          useChatStore.setState({ sendMessage: originalSendMessage });
+        }
+      });
+
+      it("still regenerates a failed row whose user row is in the store (same session)", async () => {
+        setupAgentTurn();
+        const sendMessage = vi.fn(async () => {});
+        const originalSendMessage = useChatStore.getState().sendMessage;
+        useChatStore.setState({
+          messages: [
+            makeMessage("user", "失敗した質問", "failed-user"),
+            {
+              ...makeMessage("assistant", "途中の本文", "failed-assistant"),
+              metadata: JSON.stringify({ runtime_error: "provider down" }),
+            },
+          ],
+          sendMessage,
+        });
+        try {
+          await useChatStore.getState().regenerate("failed-assistant");
+          expect(sendMessage).toHaveBeenCalledWith(
+            "失敗した質問",
+            undefined,
+            expect.objectContaining({
+              _replaceAssistantMessageId: "failed-assistant",
+            }),
+          );
+        } finally {
+          useChatStore.setState({ sendMessage: originalSendMessage });
+        }
+      });
+
+      it("settles the reserved row as stopped when the completion loses turn authority", async () => {
+        const { rows, events } = setupAgentTurn();
+        mockAgentCreateSnippet.mockResolvedValue({ id: "s", title: "t" });
+        const sent: { id?: string } = {};
+        mockSendAgentMessage
+          .mockImplementationOnce(toolUseResponse("create_snippet", sent))
+          .mockImplementationOnce(async () => {
+            // 2 回目の応答の前に別の session へ移る（turn は current のまま、停止もしない）。
+            useChatStore.setState({ activeSessionId: "another-session" });
+            return {
+              blocks: [{ type: "text", content: "late" }],
+              stopReason: "end_turn",
+            } as never;
+          });
+
+        await useChatStore.getState().sendMessage("スニペットを作って");
+
+        expect(mockAgentCreateSnippet).toHaveBeenCalledOnce();
+        // user の行は保存されず、予約した行は空・metadata なしのまま残らない。
+        expect(events).toEqual(["add:assistant", "replace:assistant"]);
+        expect(rows.get(sent.id ?? "")).toEqual({
+          role: "assistant",
+          content: "late",
+        });
+        const settled = vi.mocked(chatApi.addMessage).mock.lastCall;
+        expect(settled?.[3]).toMatchObject({
+          id: sent.id,
+          replaceReservedAssistant: true,
+        });
+        // tool の記録を残したまま stopped を重ねる。
+        expect(JSON.parse(settled?.[3]?.metadata ?? "{}")).toMatchObject({
+          stopped: true,
+          tool_calls: [expect.objectContaining({ name: "create_snippet" })],
+        });
+      });
+
+      it("settles the reserved row as stopped when the transport fails after the turn lost its session", async () => {
+        const { events } = setupAgentTurn();
+        mockAgentCreateSnippet.mockResolvedValue({ id: "s", title: "t" });
+        const sent: { id?: string } = {};
+        let rejectSecondCall!: (error: Error) => void;
+        mockSendAgentMessage
+          .mockImplementationOnce(toolUseResponse("create_snippet", sent))
+          .mockImplementationOnce(
+            () =>
+              new Promise((_, reject) => {
+                rejectSecondCall = reject;
+              }),
+          );
+
+        const sendPromise = useChatStore
+          .getState()
+          .sendMessage("スニペットを作って");
+        await vi.waitFor(() => {
+          expect(mockSendAgentMessage).toHaveBeenCalledTimes(2);
+        });
+        // 停止ではなく別の session へ移った後に transport が失敗する（停止の確定の
+        // 経路に入らず、catch の「turn の権限を失った」枝で抜ける）。
+        useChatStore.setState({ activeSessionId: "another-session" });
+        rejectSecondCall(new Error("transport closed"));
+        await sendPromise;
+
+        expect(events).toEqual(["add:assistant", "replace:assistant"]);
+        expect(chatApi.addMessage).toHaveBeenLastCalledWith(
+          session1.id,
+          "assistant",
+          expect.any(String),
+          expect.objectContaining({
+            id: sent.id,
+            replaceReservedAssistant: true,
+            metadata: expect.stringContaining('"stopped":true'),
+          }),
+        );
+      });
+
+      it("does not reserve a row for a turn without a source-bearing write tool", async () => {
+        const { events } = setupAgentTurn();
+        mockSendAgentMessage.mockResolvedValueOnce({
+          blocks: [{ type: "text", content: "plain" }],
+          stopReason: "end_turn",
+        });
+
+        await useChatStore.getState().sendMessage("調べて");
+
+        expect(events).toEqual(["add:user", "add:assistant"]);
+        expect(chatApi.addMessage).not.toHaveBeenCalledWith(
+          expect.anything(),
+          expect.anything(),
+          expect.anything(),
+          expect.objectContaining({ replaceReservedAssistant: true }),
+        );
+      });
+    });
+
     it("preserves a stopped agent turn when the in-flight transport rejects", async () => {
       useAiSettingsStore.setState({
         settings: {
@@ -6263,7 +7677,10 @@ describe("useChatStore", () => {
           );
         });
 
+        const signal = mockSendAgentMessage.mock.calls.at(-1)?.[16];
+        expect(signal?.aborted).toBe(false);
         useChatStore.getState().stopGeneration();
+        expect(signal?.aborted).toBe(true);
         rejectSecondCall(new Error("aborted by stop"));
         await sendPromise;
 
@@ -6557,10 +7974,11 @@ describe("useChatStore", () => {
       const titleUpdateWorkspacePaths: Array<string | null> = [];
       mockSendAgentMessage.mockImplementationOnce(() => agentResponse.promise);
       mockGenerateSessionTitle.mockReturnValueOnce(titleGeneration.promise);
-      mockUpdateSessionTitle.mockImplementationOnce(async () => {
+      mockUpdateSessionTitleIfAutomatic.mockImplementationOnce(async () => {
         titleUpdateWorkspacePaths.push(
           getCurrentImeWorkspaceIdentity()?.path ?? null,
         );
+        return true;
       });
 
       const send = useChatStore
@@ -6598,13 +8016,16 @@ describe("useChatStore", () => {
         titleGeneration.resolve("Scoped Agent title");
         await switching;
 
-        expect(mockUpdateSessionTitle).toHaveBeenCalledWith(
+        expect(mockUpdateSessionTitleIfAutomatic).toHaveBeenCalledWith(
           session1.id,
           "Scoped Agent title",
         );
         expect(titleUpdateWorkspacePaths).toEqual([
           "/workspace/chat-store-test",
         ]);
+        expect(useChatStore.getState().sessions[0]?.title).toBe(
+          "Scoped Agent title",
+        );
       } finally {
         titleGeneration.resolve("Scoped Agent title");
         await switching;
@@ -6613,7 +8034,141 @@ describe("useChatStore", () => {
       }
     });
 
-    it("public RAGはprivate historyを除外しつつcommandInstructionを保持する", async () => {
+    it("does not publish a generated Agent title after a manual rename wins", async () => {
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "openrouter",
+          model: "openrouter/anthropic/claude-sonnet-4.6",
+        },
+      });
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        messages: [],
+        agentMode: true,
+        ragEnabled: false,
+      });
+      const titleGeneration = deferred<string | null>();
+      const manualSession = {
+        ...session1,
+        title: "Manual Agent title",
+        titleManual: 1,
+      };
+      mockSendAgentMessage.mockResolvedValueOnce({
+        blocks: [{ type: "text", content: "first Agent response" }],
+        stopReason: "end_turn",
+      });
+      mockGenerateSessionTitle.mockReturnValueOnce(titleGeneration.promise);
+      mockUpdateSessionTitleIfAutomatic.mockResolvedValueOnce(false);
+
+      try {
+        await useChatStore.getState().sendMessage("Agent question");
+        await vi.waitFor(() =>
+          expect(mockGenerateSessionTitle).toHaveBeenCalledOnce(),
+        );
+
+        await chatApi.updateSessionTitle(session1.id, manualSession.title);
+        useChatStore.setState({ sessions: [manualSession] });
+        titleGeneration.resolve("Stale Agent title");
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+        expect(mockUpdateSessionTitleIfAutomatic).toHaveBeenCalledWith(
+          session1.id,
+          "Stale Agent title",
+        );
+        expect(useChatStore.getState().sessions).toEqual([manualSession]);
+      } finally {
+        titleGeneration.resolve("Stale Agent title");
+        useChatStore.setState({ agentMode: false, ragEnabled: false });
+        useAiSettingsStore.setState({ settings: null });
+      }
+    });
+
+    it("does not publish a generated Agent title when a manual rename commits before session reload", async () => {
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "openrouter",
+          model: "openrouter/anthropic/claude-sonnet-4.6",
+        },
+      });
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        messages: [],
+        agentMode: true,
+        ragEnabled: false,
+      });
+      const titleGeneration = deferred<string | null>();
+      const titleUpdate = deferred<boolean>();
+      const persistedRead = deferred<ChatSession | null>();
+      const persistedReadStarted = deferred<void>();
+      const manualSession = {
+        ...session1,
+        title: "Manual Agent title during IPC",
+        titleManual: 1,
+      };
+      mockSendAgentMessage.mockResolvedValueOnce({
+        blocks: [{ type: "text", content: "first Agent response" }],
+        stopReason: "end_turn",
+      });
+      mockGenerateSessionTitle.mockReturnValueOnce(titleGeneration.promise);
+      mockUpdateSessionTitleIfAutomatic.mockReturnValueOnce(
+        titleUpdate.promise,
+      );
+
+      try {
+        await useChatStore.getState().sendMessage("Agent question");
+        await vi.waitFor(() =>
+          expect(mockGenerateSessionTitle).toHaveBeenCalledOnce(),
+        );
+
+        titleGeneration.resolve("Stale Agent title");
+        await vi.waitFor(() =>
+          expect(mockUpdateSessionTitleIfAutomatic).toHaveBeenCalledOnce(),
+        );
+        mockGetSessionForProject.mockImplementationOnce(() => {
+          persistedReadStarted.resolve();
+          return persistedRead.promise;
+        });
+        titleUpdate.resolve(true);
+        await persistedReadStarted.promise;
+
+        await chatApi.updateSessionTitle(session1.id, manualSession.title);
+        mockListSessions.mockResolvedValueOnce([manualSession]);
+        await expect(
+          useChatStore.getState().loadSessions("scene-1"),
+        ).resolves.toBe(true);
+        expect(useChatStore.getState().sessions).toEqual([manualSession]);
+
+        // The query started before the manual commit and resolves with its
+        // captured titleManual=0 snapshot after loadSessions publishes 1.
+        persistedRead.resolve({
+          ...session1,
+          title: "Stale Agent title",
+        });
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+        expect(mockUpdateSessionTitle).toHaveBeenCalledWith(
+          session1.id,
+          manualSession.title,
+        );
+        expect(useChatStore.getState().sessions).toEqual([manualSession]);
+        expect(mockGetSessionForProject).toHaveBeenLastCalledWith(
+          session1.id,
+          session1.projectId,
+        );
+      } finally {
+        titleGeneration.resolve("Stale Agent title");
+        titleUpdate.resolve(true);
+        persistedRead.resolve(manualSession);
+        useChatStore.setState({ agentMode: false, ragEnabled: false });
+        useAiSettingsStore.setState({ settings: null });
+      }
+    });
+
+    it("public RAG excludes private history and records truncation without Agent continuation", async () => {
       useAiSettingsStore.setState({
         settings: {
           ...DEFAULT_AI_SETTINGS,
@@ -6629,8 +8184,8 @@ describe("useChatStore", () => {
         ragEnabled: true,
       });
       mockSendAgentMessage.mockResolvedValueOnce({
-        blocks: [{ type: "text", content: "public answer" }],
-        stopReason: "end_turn",
+        blocks: [{ type: "text", content: "public partial answer" }],
+        stopReason: "max_tokens",
       });
 
       try {
@@ -6648,6 +8203,20 @@ describe("useChatStore", () => {
           content: "public question",
         });
         expect(JSON.stringify(sentMessages)).not.toContain("PRIVATE HISTORY");
+        const assistant = useChatStore.getState().messages.at(-1)!;
+        expect(JSON.parse(assistant.metadata ?? "{}")).toMatchObject({
+          output_truncated: true,
+        });
+        expect(useChatStore.getState().agentContinuation).toBeNull();
+        expect(mockSendAgentMessage.mock.calls[0]?.[1]).toEqual([]);
+        expect(mockAddMessage).toHaveBeenCalledWith(
+          session1.id,
+          "assistant",
+          "public partial answer",
+          expect.objectContaining({
+            metadata: expect.stringContaining('"output_truncated":true'),
+          }),
+        );
       } finally {
         useChatStore.setState({ agentMode: false, ragEnabled: false });
         useAiSettingsStore.setState({ settings: null });
@@ -6721,6 +8290,13 @@ describe("useChatStore", () => {
 
       try {
         await useChatStore.getState().sendMessage("調べて");
+
+        const sendSignals = mockSendAgentMessage.mock.calls.map(
+          (call) => call[16],
+        );
+        expect(sendSignals[0]).toBeInstanceOf(AbortSignal);
+        expect(sendSignals[1]).toBe(sendSignals[0]);
+        expect(sendSignals[2]).toBe(sendSignals[0]);
 
         const agentUsage = mockRecordAiUsage.mock.calls
           .map(([input]) => input)
@@ -6801,6 +8377,56 @@ describe("useChatStore", () => {
       const { error, isStreaming } = useChatStore.getState();
       expect(error).toBe("API error");
       expect(isStreaming).toBe(false);
+    });
+
+    it("toasts the reason of the profile activation's AI terminal, keeping the raw code in the store (DA-2 D-10 (a))", async () => {
+      const { ensureProfileEgressAiStopTranslations } =
+        await import("@/features/profile-egress/profileEgressAiStopText");
+      ensureProfileEgressAiStopTranslations();
+      vi.mocked(toast.error).mockClear();
+      mockStreamError("D2A_EGRESS_DENIED: profile-activation-stopped");
+
+      await useChatStore.getState().sendMessage("テスト");
+
+      expect(useChatStore.getState().error).toBe(
+        "D2A_EGRESS_DENIED: profile-activation-stopped",
+      );
+      expect(toast.error).toHaveBeenCalledOnce();
+      const shown = String(vi.mocked(toast.error).mock.calls[0]?.[0]);
+      expect(shown).not.toContain("D2A_EGRESS_DENIED");
+      expect(shown).toBe(
+        "外部送信の制限を有効にする処理が始まったため、AI の処理を止めました。",
+      );
+    });
+
+    it("toasts the reason of a discarded legacy AI result on the Agent path (DA-2 D-10 (a), R3-6)", async () => {
+      const { ensureProfileEgressAiStopTranslations } =
+        await import("@/features/profile-egress/profileEgressAiStopText");
+      ensureProfileEgressAiStopTranslations();
+      const discarded =
+        "D2A_EGRESS_DENIED: old-external-ai: route send_agent_message completed after profile restriction began";
+      const previousSettings = useAiSettingsStore.getState().settings;
+      configurePlainCaptureTurn();
+      useChatStore.setState({
+        agentMode: true,
+        sessionAgentToolsSnapshot: null,
+      });
+      installChatCaptureBridge(async () => ({ ok: true, value: [] }));
+      mockSendAgentMessage.mockRejectedValueOnce(new Error(discarded));
+      vi.mocked(toast.error).mockClear();
+      try {
+        await useChatStore.getState().sendMessage("Agent の質問");
+
+        expect(mockSendAgentMessage).toHaveBeenCalledOnce();
+        expect(useChatStore.getState().error).toBe(discarded);
+        expect(toast.error).toHaveBeenCalledOnce();
+        expect(String(vi.mocked(toast.error).mock.calls[0]?.[0])).toBe(
+          "外部送信の制限が始まった後に完了した AI の結果は返しません。",
+        );
+      } finally {
+        useAiSettingsStore.setState({ settings: previousSettings });
+        vi.unstubAllGlobals();
+      }
     });
 
     it("does not send when already streaming", async () => {
@@ -7042,6 +8668,673 @@ describe("useChatStore", () => {
       useChatStore.getState().clearMessages();
 
       expect(useChatStore.getState().messages).toHaveLength(0);
+    });
+
+    it("preserves a manually renamed folder title after a stream switches scope", async () => {
+      const { useTreeStore } = await import("@/features/tree/treeStore");
+      vi.mocked(useTreeStore.getState).mockReturnValue({
+        nodes: [
+          {
+            id: "folder-a",
+            parentId: null,
+            nodeType: "folder",
+            title: "Folder A",
+            sortOrder: "a0",
+            synopsis: null,
+            charCount: 0,
+          },
+          {
+            id: "folder-b",
+            parentId: null,
+            nodeType: "folder",
+            title: "Folder B",
+            sortOrder: "a1",
+            synopsis: null,
+            charCount: 0,
+          },
+        ],
+        projectId: "proj-1",
+      } as never);
+      let callbacks: StreamCallbacks | undefined;
+      const folderSession = {
+        ...session1,
+        id: "folder-a-session",
+        nodeId: "folder-a",
+        title: "Manually renamed A",
+        titleManual: 1,
+      };
+      await chatApi.updateSessionTitle(folderSession.id, folderSession.title);
+      mockSendChatMessageStream.mockImplementation(
+        async (_messages, _params, streamCallbacks: StreamCallbacks) => {
+          callbacks = streamCallbacks;
+          return () => {};
+        },
+      );
+      useChatStore.setState({
+        activeSceneId: "",
+        activeProjectId: "proj-1",
+        activeSessionId: folderSession.id,
+        sessions: [folderSession],
+        chatScope: "folder",
+        scopeAnchorId: "folder-a",
+      });
+
+      const send = useChatStore.getState().sendMessage("folder A prompt");
+      await vi.waitFor(() => expect(callbacks).toBeDefined());
+      callbacks?.onTextDelta("FOLDER-EARLY-");
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().streamingDraft?.content).toBe(
+          "FOLDER-EARLY-",
+        ),
+      );
+
+      useChatStore.getState().setChatScope("folder", "folder-b");
+      expect(useChatStore.getState()).toMatchObject({
+        chatScope: "folder",
+        scopeAnchorId: "folder-b",
+        activeSessionId: null,
+        sessions: [],
+        messages: [],
+        streamingDraft: null,
+        isStreaming: true,
+      });
+
+      callbacks?.onTextDelta("FOLDER-LATE");
+      callbacks?.onDone({ stopReason: "end_turn" });
+      await send;
+      vi.mocked(useTreeStore.getState).mockReturnValue({ nodes: [] } as never);
+
+      expect(mockAddMessage.mock.calls).toEqual(
+        expect.arrayContaining([
+          [folderSession.id, "user", "folder A prompt", expect.any(Object)],
+          [
+            folderSession.id,
+            "assistant",
+            "FOLDER-EARLY-FOLDER-LATE",
+            expect.any(Object),
+          ],
+        ]),
+      );
+      expect(mockGenerateSessionTitle).not.toHaveBeenCalled();
+      expect(mockUpdateSessionTitle).toHaveBeenCalledWith(
+        folderSession.id,
+        "Manually renamed A",
+      );
+      expect(mockUpdateSessionTitleIfAutomatic).not.toHaveBeenCalled();
+      expect(useChatStore.getState()).toMatchObject({
+        chatScope: "folder",
+        scopeAnchorId: "folder-b",
+        sessions: [],
+        messages: [],
+        streamingDraft: null,
+        isStreaming: false,
+      });
+    });
+
+    it("persists a snippet stream switch only to its captured snippet A", async () => {
+      const { getSnippet } = await import("@/features/snippets/api");
+      vi.mocked(getSnippet).mockResolvedValueOnce({
+        id: "snippet-a",
+        projectId: "proj-1",
+        title: "Snippet A",
+        content: "snippet A content",
+      } as never);
+      let callbacks: StreamCallbacks | undefined;
+      const snippetSession: ChatSession = {
+        ...session1,
+        id: "snippet-a-session",
+        nodeId: null,
+        snippetAnchorId: "snippet-a",
+        title: "Manually renamed snippet A",
+        titleManual: 1,
+      };
+      await chatApi.updateSessionTitle(snippetSession.id, snippetSession.title);
+      mockSendChatMessageStream.mockImplementationOnce(
+        async (_messages, _params, streamCallbacks: StreamCallbacks) => {
+          callbacks = streamCallbacks;
+          return () => {};
+        },
+      );
+      useChatStore.setState({
+        activeSceneId: "",
+        activeProjectId: "proj-1",
+        activeSessionId: snippetSession.id,
+        sessions: [snippetSession],
+        chatScope: "snippet",
+        scopeAnchorId: "snippet-a",
+      });
+
+      const send = useChatStore.getState().sendMessage("snippet A prompt");
+      await vi.waitFor(() => expect(callbacks).toBeDefined());
+      callbacks?.onTextDelta("SNIPPET-EARLY-");
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().streamingDraft?.content).toBe(
+          "SNIPPET-EARLY-",
+        ),
+      );
+
+      useChatStore.getState().setChatScope("snippet", "snippet-b");
+      expect(useChatStore.getState()).toMatchObject({
+        chatScope: "snippet",
+        scopeAnchorId: "snippet-b",
+        activeSessionId: null,
+        sessions: [],
+        messages: [],
+        streamingDraft: null,
+        isStreaming: true,
+      });
+
+      // The active request still owns A; a second switch or cross-kind change
+      // must not reuse the exception after the live anchor has become B.
+      useChatStore.getState().setChatScope("snippet", "snippet-c");
+      useChatStore.getState().setChatScope("folder", "folder-b");
+      expect(useChatStore.getState()).toMatchObject({
+        chatScope: "snippet",
+        scopeAnchorId: "snippet-b",
+        isStreaming: true,
+      });
+
+      callbacks?.onTextDelta("SNIPPET-LATE");
+      callbacks?.onDone({ stopReason: "end_turn" });
+      await send;
+
+      expect(mockAddMessage.mock.calls).toEqual(
+        expect.arrayContaining([
+          [snippetSession.id, "user", "snippet A prompt", expect.any(Object)],
+          [
+            snippetSession.id,
+            "assistant",
+            "SNIPPET-EARLY-SNIPPET-LATE",
+            expect.any(Object),
+          ],
+        ]),
+      );
+      expect(mockGenerateSessionTitle).not.toHaveBeenCalled();
+      expect(mockUpdateSessionTitleIfAutomatic).not.toHaveBeenCalled();
+      expect(useChatStore.getState()).toMatchObject({
+        chatScope: "snippet",
+        scopeAnchorId: "snippet-b",
+        sessions: [],
+        messages: [],
+        streamingDraft: null,
+        isStreaming: false,
+      });
+    });
+
+    it("retains a failed anchored stream for its captured scope after switching", async () => {
+      const { useTreeStore } = await import("@/features/tree/treeStore");
+      vi.mocked(useTreeStore.getState).mockReturnValue({
+        nodes: [
+          {
+            id: "folder-a",
+            parentId: null,
+            nodeType: "folder",
+            title: "Folder A",
+            sortOrder: "a0",
+            synopsis: null,
+            charCount: 0,
+          },
+        ],
+        projectId: "proj-1",
+      } as never);
+      const folderSession = {
+        ...session1,
+        id: "folder-a-failed-session",
+        nodeId: "folder-a",
+        titleManual: 1,
+      };
+      const persistenceFailure = new Error("old-scope assistant write failed");
+      mockAddMessage.mockImplementation(
+        async (sessionId, role, content, extra) => {
+          if (role === "assistant") throw persistenceFailure;
+          return {
+            id: extra?.id ?? crypto.randomUUID(),
+            sessionId,
+            role,
+            content,
+            model: extra?.model ?? null,
+            tokensIn: extra?.tokensIn ?? null,
+            tokensOut: extra?.tokensOut ?? null,
+            durationMs: extra?.durationMs ?? null,
+            metadata: extra?.metadata ?? null,
+            createdAt: extra?.createdAt ?? "2026-01-01T00:00:00.000Z",
+          };
+        },
+      );
+      let callbacks: StreamCallbacks | undefined;
+      mockSendChatMessageStream.mockImplementationOnce(
+        async (_messages, _params, streamCallbacks: StreamCallbacks) => {
+          callbacks = streamCallbacks;
+          return () => {};
+        },
+      );
+      useChatStore.setState({
+        activeSceneId: "scene-a",
+        activeProjectId: "proj-1",
+        activeSessionId: folderSession.id,
+        sessions: [folderSession],
+        chatScope: "folder",
+        scopeAnchorId: "folder-a",
+      });
+
+      try {
+        const send = useChatStore
+          .getState()
+          .sendMessage("folder A failed prompt");
+        await vi.waitFor(() => expect(callbacks).toBeDefined());
+        callbacks?.onTextDelta("PARTIAL-OLD-ANSWER");
+        await vi.waitFor(() =>
+          expect(useChatStore.getState().streamingDraft?.content).toBe(
+            "PARTIAL-OLD-ANSWER",
+          ),
+        );
+
+        useChatStore.getState().setChatScope("folder", "folder-b");
+        expect(useChatStore.getState()).toMatchObject({
+          chatScope: "folder",
+          scopeAnchorId: "folder-b",
+          isStreaming: true,
+        });
+        expect(isChatSceneTransitionBlocked()).toBe(false);
+        useChatStore.getState().setActiveSceneId("scene-c");
+        expect(useChatStore.getState()).toMatchObject({
+          activeSceneId: "scene-c",
+          chatScope: "folder",
+          scopeAnchorId: "folder-b",
+          isStreaming: true,
+        });
+        callbacks?.onError("network connection failed");
+        await send;
+
+        expect(mockAddMessage.mock.calls).toEqual([
+          [
+            folderSession.id,
+            "user",
+            "folder A failed prompt",
+            expect.any(Object),
+          ],
+          [
+            folderSession.id,
+            "assistant",
+            "PARTIAL-OLD-ANSWER",
+            expect.any(Object),
+          ],
+        ]);
+        expect(useChatStore.getState()).toMatchObject({
+          chatScope: "folder",
+          scopeAnchorId: "folder-b",
+          activeSessionId: null,
+          messages: [],
+          streamingDraft: null,
+          isStreaming: false,
+          error: null,
+        });
+        expect(collectQuiescenceProviderRecovery()).toContainEqual(
+          expect.objectContaining({
+            kind: "chat-completed-turn",
+            projectId: "proj-1",
+            sessionId: folderSession.id,
+            userMessage: expect.objectContaining({
+              content: "folder A failed prompt",
+            }),
+            assistantMessage: expect.objectContaining({
+              content: "PARTIAL-OLD-ANSWER",
+              metadata: expect.stringContaining("network connection failed"),
+            }),
+          }),
+        );
+        expect(toast.error).toHaveBeenCalled();
+      } finally {
+        __discardPendingCompletedChatTurnsForTests();
+        mockAddMessage.mockReset();
+        mockSendChatMessageStream.mockReset();
+        vi.mocked(useTreeStore.getState).mockReturnValue({
+          nodes: [],
+        } as never);
+      }
+    });
+
+    it("toasts the reason of the profile activation's AI terminal for a failed anchored stream kept after switching (DA-2 D-10 (a), R3-6)", async () => {
+      const { ensureProfileEgressAiStopTranslations } =
+        await import("@/features/profile-egress/profileEgressAiStopText");
+      ensureProfileEgressAiStopTranslations();
+      const { useTreeStore } = await import("@/features/tree/treeStore");
+      vi.mocked(useTreeStore.getState).mockReturnValue({
+        nodes: [
+          {
+            id: "folder-a",
+            parentId: null,
+            nodeType: "folder",
+            title: "Folder A",
+            sortOrder: "a0",
+            synopsis: null,
+            charCount: 0,
+          },
+        ],
+        projectId: "proj-1",
+      } as never);
+      const folderSession = {
+        ...session1,
+        id: "folder-a-stopped-session",
+        nodeId: "folder-a",
+        titleManual: 1,
+      };
+      mockAddMessage.mockImplementation(
+        async (sessionId, role, content, extra) => ({
+          id: extra?.id ?? crypto.randomUUID(),
+          sessionId,
+          role,
+          content,
+          model: extra?.model ?? null,
+          tokensIn: extra?.tokensIn ?? null,
+          tokensOut: extra?.tokensOut ?? null,
+          durationMs: extra?.durationMs ?? null,
+          metadata: extra?.metadata ?? null,
+          createdAt: extra?.createdAt ?? "2026-01-01T00:00:00.000Z",
+        }),
+      );
+      let callbacks: StreamCallbacks | undefined;
+      mockSendChatMessageStream.mockImplementationOnce(
+        async (_messages, _params, streamCallbacks: StreamCallbacks) => {
+          callbacks = streamCallbacks;
+          return () => {};
+        },
+      );
+      useChatStore.setState({
+        activeSceneId: "scene-a",
+        activeProjectId: "proj-1",
+        activeSessionId: folderSession.id,
+        sessions: [folderSession],
+        chatScope: "folder",
+        scopeAnchorId: "folder-a",
+      });
+      vi.mocked(toast.error).mockClear();
+
+      try {
+        const send = useChatStore
+          .getState()
+          .sendMessage("folder A stopped prompt");
+        await vi.waitFor(() => expect(callbacks).toBeDefined());
+        callbacks?.onTextDelta("PARTIAL");
+        await vi.waitFor(() =>
+          expect(useChatStore.getState().streamingDraft?.content).toBe(
+            "PARTIAL",
+          ),
+        );
+        useChatStore.getState().setChatScope("folder", "folder-b");
+        callbacks?.onError("D2A_EGRESS_DENIED: profile-activation-stopped");
+        await send;
+
+        expect(mockAddMessage).toHaveBeenCalledWith(
+          folderSession.id,
+          "assistant",
+          "PARTIAL",
+          expect.any(Object),
+        );
+        const shown = vi
+          .mocked(toast.error)
+          .mock.calls.map(([message]) => String(message));
+        expect(shown).toEqual([
+          "外部送信の制限を有効にする処理が始まったため、AI の処理を止めました。",
+        ]);
+      } finally {
+        __discardPendingCompletedChatTurnsForTests();
+        mockAddMessage.mockReset();
+        mockSendChatMessageStream.mockReset();
+        vi.mocked(useTreeStore.getState).mockReturnValue({
+          nodes: [],
+        } as never);
+      }
+    });
+
+    it("persists a Codex stream switch only to its captured Codex A", async () => {
+      const restoreContext = registerChatTurnContextFixture();
+      const previousSettings = useAiSettingsStore.getState().settings;
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "openrouter",
+          model: "openrouter/anthropic/claude-sonnet-4.6",
+        },
+      });
+      let callbacks: StreamCallbacks | undefined;
+      const codexSession: ChatSession = {
+        ...session1,
+        id: "codex-a-session",
+        nodeId: null,
+        codexAnchorId: "codex-a",
+        titleManual: 1,
+      };
+      mockSendChatMessageStream.mockImplementationOnce(
+        async (_messages, _params, streamCallbacks: StreamCallbacks) => {
+          callbacks = streamCallbacks;
+          return () => {};
+        },
+      );
+      useChatStore.setState({
+        activeSceneId: "",
+        activeProjectId: "proj-1",
+        activeSessionId: codexSession.id,
+        sessions: [codexSession],
+        chatScope: "codex",
+        scopeAnchorId: "codex-a",
+      });
+
+      let send: Promise<void> | undefined;
+      let streamFinished = false;
+      try {
+        send = useChatStore.getState().sendMessage("Codex A prompt");
+        await vi.waitFor(() => expect(callbacks).toBeDefined());
+        callbacks?.onTextDelta("CODEX-EARLY-");
+        await vi.waitFor(() =>
+          expect(useChatStore.getState().streamingDraft?.content).toBe(
+            "CODEX-EARLY-",
+          ),
+        );
+
+        useChatStore.getState().setChatScope("codex", "codex-b");
+        expect(useChatStore.getState()).toMatchObject({
+          chatScope: "codex",
+          scopeAnchorId: "codex-b",
+          activeSessionId: null,
+          sessions: [],
+          messages: [],
+          streamingDraft: null,
+          isStreaming: true,
+        });
+
+        useChatStore.getState().setChatScope("codex", "codex-c");
+        useChatStore.getState().setChatScope("snippet", "snippet-b");
+        expect(useChatStore.getState()).toMatchObject({
+          chatScope: "codex",
+          scopeAnchorId: "codex-b",
+          isStreaming: true,
+        });
+
+        callbacks?.onTextDelta("CODEX-LATE");
+        callbacks?.onDone({ stopReason: "end_turn" });
+        streamFinished = true;
+        await send;
+
+        const userWrite = mockAddMessage.mock.calls.find(
+          ([sessionId, role, content]) =>
+            sessionId === codexSession.id &&
+            role === "user" &&
+            content === "Codex A prompt",
+        );
+        expect(userWrite).toBeDefined();
+        expect(mockAddMessage.mock.calls).toEqual(
+          expect.arrayContaining([
+            [codexSession.id, "user", "Codex A prompt", expect.any(Object)],
+            [
+              codexSession.id,
+              "assistant",
+              "CODEX-EARLY-CODEX-LATE",
+              expect.any(Object),
+            ],
+          ]),
+        );
+        expect(chatApi.saveMessagePrompt).toHaveBeenCalledWith(
+          userWrite?.[3]?.id,
+          expect.objectContaining({ systemPrompt: expect.any(String) }),
+        );
+        expect(mockSendChatMessageStream.mock.calls[0]?.[3]).toMatchObject({
+          pathId: "chat_stream_non_agent",
+        });
+        expect(mockGenerateSessionTitle).not.toHaveBeenCalled();
+        expect(useChatStore.getState()).toMatchObject({
+          chatScope: "codex",
+          scopeAnchorId: "codex-b",
+          sessions: [],
+          messages: [],
+          streamingDraft: null,
+          isStreaming: false,
+        });
+      } finally {
+        if (!streamFinished && callbacks && send) {
+          callbacks.onDone({ stopReason: "end_turn" });
+          await send;
+        }
+        restoreContext();
+        useAiSettingsStore.setState({ settings: previousSettings });
+      }
+    });
+
+    it("blocks a Codex-scope switch during Codex App Server streaming", async () => {
+      const restoreContext = registerChatTurnContextFixture();
+      const previousSettings = useAiSettingsStore.getState().settings;
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "cli",
+          model: "gpt-5",
+          cli: {
+            kind: "codex",
+            binaryPath: "/usr/bin/codex",
+            model: "gpt-5",
+            codexTransport: "app-server",
+          },
+        },
+      });
+      let callbacks:
+        | Parameters<typeof codexAppApi.sendCodexAppTurn>[1]
+        | undefined;
+      mockSendCodexAppTurn.mockImplementationOnce(async (_payload, stream) => {
+        callbacks = stream;
+        stream.onTextDelta("Codex App Server early");
+        return () => {};
+      });
+      const codexSession: ChatSession = {
+        ...session1,
+        id: "codex-app-server-session",
+        nodeId: null,
+        codexAnchorId: "codex-a",
+        titleManual: 1,
+      };
+      useChatStore.setState({
+        activeSceneId: "",
+        activeProjectId: "proj-1",
+        activeSessionId: codexSession.id,
+        sessions: [codexSession],
+        chatScope: "codex",
+        scopeAnchorId: "codex-a",
+      });
+
+      const send = useChatStore
+        .getState()
+        .sendMessage("Codex App Server prompt");
+      try {
+        await vi.waitFor(() =>
+          expect(mockSendCodexAppTurn).toHaveBeenCalledOnce(),
+        );
+        await vi.waitFor(() =>
+          expect(useChatStore.getState().streamingDraft?.content).toBe(
+            "Codex App Server early",
+          ),
+        );
+        useChatStore.getState().setChatScope("codex", "codex-b");
+        expect(useChatStore.getState()).toMatchObject({
+          isStreaming: true,
+          chatScope: "codex",
+          scopeAnchorId: "codex-a",
+          activeSessionId: codexSession.id,
+        });
+      } finally {
+        callbacks?.onDone({ stopReason: "completed" });
+        await send;
+        restoreContext();
+        useAiSettingsStore.setState({ settings: previousSettings });
+      }
+    });
+
+    it("blocks a snippet switch during an Agent turn", async () => {
+      const { getSnippet } = await import("@/features/snippets/api");
+      vi.mocked(getSnippet).mockResolvedValueOnce({
+        id: "snippet-a",
+        projectId: "proj-1",
+        title: "Snippet A",
+        content: "snippet A content",
+      } as never);
+      useAiSettingsStore.setState({
+        settings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "openrouter",
+          model: "openrouter/anthropic/claude-sonnet-4.6",
+        },
+      });
+      const snippetSession: ChatSession = {
+        ...session1,
+        id: "agent-snippet-session",
+        nodeId: null,
+        snippetAnchorId: "snippet-a",
+      };
+      useChatStore.setState({
+        activeSceneId: "",
+        activeProjectId: "proj-1",
+        activeSessionId: snippetSession.id,
+        sessions: [snippetSession],
+        chatScope: "snippet",
+        scopeAnchorId: "snippet-a",
+        agentMode: true,
+      });
+      const agentResponse =
+        deferred<Awaited<ReturnType<typeof chatApi.sendAgentMessage>>>();
+      mockSendAgentMessage.mockImplementationOnce(() => agentResponse.promise);
+      const send = useChatStore.getState().sendMessage("Agent snippet turn");
+
+      try {
+        await vi.waitFor(() => expect(mockSendAgentMessage).toHaveBeenCalled());
+        useChatStore.getState().setChatScope("snippet", "snippet-b");
+        expect(useChatStore.getState()).toMatchObject({
+          isStreaming: true,
+          chatScope: "snippet",
+          scopeAnchorId: "snippet-a",
+          activeSessionId: snippetSession.id,
+        });
+      } finally {
+        agentResponse.resolve({
+          blocks: [{ type: "text", content: "Agent response" }],
+          stopReason: "end_turn",
+        });
+        await send;
+        useAiSettingsStore.setState({ settings: null });
+      }
+    });
+
+    it("blocks a folder switch without an active folder chat turn", () => {
+      useChatStore.setState({
+        isStreaming: true,
+        chatScope: "folder",
+        scopeAnchorId: "folder-a",
+      });
+
+      useChatStore.getState().setChatScope("folder", "folder-b");
+
+      expect(useChatStore.getState()).toMatchObject({
+        isStreaming: true,
+        chatScope: "folder",
+        scopeAnchorId: "folder-a",
+      });
     });
 
     it("preserves destructive scope and history mutations during a stream", () => {
@@ -10352,6 +12645,24 @@ describe("useChatStore", () => {
       const s = useChatStore.getState();
       expect(s.chatScope).toBe("scene");
       expect(s.includeBodies).toBe(true);
+    });
+
+    it("loadSessions shows a D2a refusal as the load failure, not an empty history (DR-DA2B-R5)", async () => {
+      vi.mocked(toast.error).mockClear();
+      mockListSessions.mockRejectedValueOnce(
+        new Error(
+          "db_execute rejected: D2A_EGRESS_DENIED: plaintext-publication: route db_execute is unavailable in profile local-only mode",
+        ),
+      );
+      useChatStore.setState({ chatScope: "codex", scopeAnchorId: "codex-1" });
+      await expect(
+        useChatStore.getState().loadSessions(undefined, "codex-1"),
+      ).resolves.toBe(false);
+      expect(toast.error).toHaveBeenCalledTimes(1);
+      expect(String(vi.mocked(toast.error).mock.calls[0][0])).not.toContain(
+        "D2A_EGRESS_DENIED",
+      );
+      expect(useChatStore.getState().isLoadingSessions).toBe(false);
     });
 
     it("loadSessions passes codexAnchorId to chatApi", async () => {

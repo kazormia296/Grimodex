@@ -1,14 +1,23 @@
 import { useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { ChronicleEvidencePane } from "./ChronicleEvidencePane";
-import { ChronicleProposalCard } from "./ChronicleProposalCard";
+import { appliedState, ChronicleProposalCard } from "./ChronicleProposalCard";
+import { ChronicleBulkApproveOutcomeNote } from "./ChronicleBulkApproveOutcomeNote";
+import { ChronicleReapproveOutcomeNote } from "./ChronicleReapproveOutcomeNote";
+import { describeRemoval } from "./chronicleReapprovalText";
+import { orderProposalsForReview } from "./chronicleBulkApprovalReasons";
 import {
-  bulkApproveSafeChronicleProposals,
+  bulkApproveChronicleProposals,
+  ChronicleBulkApproveCommandError,
   decideChronicleProbableDuplicate,
   decideChronicleProposal,
+  reapproveChronicleProposals,
   reviseChronicleProposal,
+  type ChronicleBulkApproveOutcome,
+  type ChronicleReapprovalOutcome,
 } from "./chronicleExtractionApi";
 import {
-  isSafeForBulkApprove,
+  isBulkApprovalTarget,
   useChronicleExtractionStore,
   type ChronicleReviewEvidenceQuote,
   type ChronicleReviewProposal,
@@ -52,9 +61,16 @@ export function ChronicleProposalReview({
     (s) => s.applyMutationInFlight,
   );
 
+  const { t } = useTranslation();
   const proposals = useMemo(
     () => proposalsProp ?? storeProjection?.proposals ?? EMPTY_PROPOSALS,
     [proposalsProp, storeProjection?.proposals],
+  );
+  // Display order only: proposals with a "show the author" reason go first.
+  // The store's order is unchanged (DR-BAO-9).
+  const displayProposals = useMemo(
+    () => orderProposalsForReview(proposals),
+    [proposals],
   );
   const selectedProposalId =
     selectedProp !== undefined
@@ -76,6 +92,12 @@ export function ChronicleProposalReview({
   const [persistError, setPersistError] = useState<string | null>(null);
   const [persisting, setPersisting] = useState(false);
   const persistingRef = useRef(false);
+  const [bulkOutcome, setBulkOutcome] =
+    useState<ChronicleBulkApproveOutcome | null>(null);
+  const [reapproveOutcome, setReapproveOutcome] = useState<{
+    readonly runId: string | undefined;
+    readonly outcome: ChronicleReapprovalOutcome;
+  } | null>(null);
 
   const titleValue =
     draftTitle ?? selected?.payload?.title ?? selected?.displayTitle ?? "";
@@ -112,7 +134,10 @@ export function ChronicleProposalReview({
     status: ChronicleReviewProposal["status"],
   ) => {
     if (!boundToStore) return;
-    void runPersist(() => decideChronicleProposal({ proposalId, status }));
+    void runPersist(async () => {
+      await decideChronicleProposal({ proposalId, status });
+      setBulkOutcome(null);
+    });
   };
 
   const handleDuplicateChoice = (
@@ -122,6 +147,7 @@ export function ChronicleProposalReview({
     if (!boundToStore) return;
     void runPersist(async () => {
       await decideChronicleProbableDuplicate({ proposalId, choice });
+      setBulkOutcome(null);
     });
   };
 
@@ -131,21 +157,97 @@ export function ChronicleProposalReview({
       title?: string;
       note?: string | null;
       secret?: boolean;
-      revealDocumentRef?: string;
     },
   ) => {
     if (!boundToStore) return;
-    void runPersist(() => reviseChronicleProposal({ proposalId, patch }));
+    void runPersist(async () => {
+      await reviseChronicleProposal({ proposalId, patch });
+      setBulkOutcome(null);
+    });
   };
 
-  const safeCount = proposals.filter(
+  // Native's judgement is the only source of the count (BAO/1, B3).
+  const bulkTargetCount = proposals.filter(isBulkApprovalTarget).length;
+  // A proposal still to review whose judgement is unknown (the read failed or
+  // is not in yet): "no targets" would be a guess.
+  const bulkUnknownCount = proposals.filter(
     (proposal) =>
       proposal.applicability === "applicable" &&
       proposal.application === null &&
       proposal.status === "unreviewed" &&
-      isSafeForBulkApprove(proposal.safety),
+      (proposal.bulkApproval === null || proposal.bulkApproval === undefined),
   ).length;
+  const bulkJudgementLoading = useChronicleExtractionStore(
+    (state) => state.bulkJudgementReads > 0,
+  );
   const reviewControlsDisabled = persisting || applyMutationInFlight;
+
+  // SRD/1 RA7: Native's RD1/RD2 only; the screen never decides.
+  const removedCount = proposals.filter(
+    (proposal) => appliedState(proposal) === "removed",
+  ).length;
+  const reapproveCount = proposals.filter(
+    (proposal) =>
+      appliedState(proposal) === "removed" &&
+      proposal.redecide !== null &&
+      proposal.redecide !== "unverified" &&
+      proposal.redecide.reapproval.available,
+  ).length;
+
+  const handleReapprove = (proposalIds?: readonly string[]) => {
+    if (!boundToStore) return;
+    const runId = storeProjection?.runId;
+    void runPersist(async () => {
+      try {
+        const outcome = await reapproveChronicleProposals(proposalIds);
+        setBulkOutcome(null);
+        setReapproveOutcome({ runId, outcome });
+      } catch (error) {
+        const listRefreshed =
+          error instanceof ChronicleBulkApproveCommandError &&
+          error.listRefreshed;
+        throw new Error(
+          listRefreshed
+            ? t(
+                "chronicle.extract.reapproveFailed",
+                "承認し直しに失敗しました。一覧を読み直しました。もう一度試してください。",
+              )
+            : t(
+                "chronicle.extract.reapproveFailedNoRefresh",
+                "承認し直しに失敗しました。一覧も読み直せませんでした。画面を開き直してください。",
+              ),
+          { cause: error },
+        );
+      }
+    });
+  };
+
+  const handleBulkApprove = () => {
+    if (!boundToStore) return;
+    setBulkOutcome(null);
+    void runPersist(async () => {
+      try {
+        setBulkOutcome(await bulkApproveChronicleProposals());
+      } catch (error) {
+        // An unknown exception did not re-read anything.
+        const listRefreshed =
+          error instanceof ChronicleBulkApproveCommandError &&
+          error.listRefreshed;
+        throw new Error(
+          listRefreshed
+            ? t(
+                "chronicle.extract.bulkApproveFailed",
+                "まとめて承認に失敗しました。一覧を読み直しました。もう一度試してください。",
+              )
+            : t(
+                "chronicle.extract.bulkApproveFailedNoRefresh",
+                "まとめて承認に失敗しました。一覧も読み直せませんでした。画面を開き直してください。",
+              ),
+          { cause: error },
+        );
+      }
+    });
+  };
 
   return (
     <div
@@ -153,24 +255,101 @@ export function ChronicleProposalReview({
       data-testid="chronicle-proposal-review"
     >
       <div className="flex max-h-80 flex-col border-b border-border md:border-b-0 md:border-r">
-        <div className="flex items-center justify-between gap-2 border-b border-border px-2 py-1.5">
-          <span className="text-xs font-medium text-foreground">
-            Proposal一覧
-          </span>
-          {boundToStore && (
-            <button
-              type="button"
-              className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-40"
-              disabled={safeCount === 0 || reviewControlsDisabled}
-              onClick={() =>
-                void runPersist(() => bulkApproveSafeChronicleProposals())
-              }
-              data-testid="chronicle-bulk-approve-safe"
-            >
-              安全な提案をまとめて承認
-              {safeCount > 0 ? ` (${safeCount})` : ""}
-            </button>
+        <div className="flex flex-col gap-1 border-b border-border px-2 py-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-foreground">
+              Proposal一覧
+            </span>
+            {boundToStore && (
+              <button
+                type="button"
+                className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-40"
+                disabled={bulkTargetCount === 0 || reviewControlsDisabled}
+                onClick={handleBulkApprove}
+                data-testid="chronicle-bulk-approve-safe"
+              >
+                {t(
+                  "chronicle.extract.bulkApprove",
+                  "見せる理由の無い提案をまとめて承認",
+                )}
+                {bulkTargetCount > 0 ? ` (${bulkTargetCount})` : ""}
+              </button>
+            )}
+          </div>
+          {boundToStore && removedCount > 0 && (
+            <div className="flex justify-end">
+              <button
+                type="button"
+                className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-40"
+                disabled={reapproveCount === 0 || reviewControlsDisabled}
+                onClick={() => handleReapprove()}
+                data-testid="chronicle-reapprove-all"
+              >
+                {t(
+                  "chronicle.extract.reapproveAll",
+                  "出来事を消して外れた提案をまとめて承認し直す",
+                )}
+                {reapproveCount > 0 ? ` (${reapproveCount})` : ""}
+              </button>
+            </div>
           )}
+          {boundToStore && bulkUnknownCount > 0 && bulkJudgementLoading && (
+            <p
+              className="text-[10px] leading-snug text-muted-foreground"
+              data-testid="chronicle-bulk-approve-loading"
+            >
+              {t(
+                "chronicle.extract.bulkApproveLoading",
+                "まとめて承認の対象を確かめています。",
+              )}
+            </p>
+          )}
+          {boundToStore && bulkUnknownCount > 0 && !bulkJudgementLoading && (
+            <p
+              className="text-[10px] leading-snug text-muted-foreground"
+              data-testid="chronicle-bulk-approve-unknown"
+            >
+              {t(
+                "chronicle.extract.bulkApproveUnknown",
+                "まとめて承認の対象を確かめられませんでした。画面を開き直してください。",
+              )}
+            </p>
+          )}
+          {boundToStore && bulkUnknownCount === 0 && bulkTargetCount === 0 && (
+            <p
+              className="text-[10px] leading-snug text-muted-foreground"
+              data-testid="chronicle-bulk-approve-description"
+            >
+              {t(
+                "chronicle.extract.bulkApproveNone",
+                "まとめて承認の対象はありません。",
+              )}
+            </p>
+          )}
+          {boundToStore && bulkUnknownCount === 0 && bulkTargetCount > 0 && (
+            <p
+              className="text-[10px] leading-snug text-muted-foreground"
+              data-testid="chronicle-bulk-approve-description"
+            >
+              {t(
+                "chronicle.extract.bulkApproveDescription",
+                "見せる理由の無い提案 {{count}} 件の秘密の印を外して承認します。場面の Scope が設定されていれば、根拠の本文が、後の場面の関連場面に出るようになります。年表に入れたいだけの提案は、1 件ずつ承認してください。",
+                { count: bulkTargetCount },
+              )}
+            </p>
+          )}
+          {boundToStore &&
+            bulkOutcome &&
+            bulkOutcome.runId === storeProjection?.runId && (
+              <ChronicleBulkApproveOutcomeNote outcome={bulkOutcome} />
+            )}
+          {boundToStore &&
+            reapproveOutcome &&
+            reapproveOutcome.runId === storeProjection?.runId && (
+              <ChronicleReapproveOutcomeNote
+                outcome={reapproveOutcome.outcome}
+              />
+            )}
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto">
           {proposals.length === 0 ? (
@@ -178,7 +357,7 @@ export function ChronicleProposalReview({
               抽出できるイベントが見つかりませんでした。
             </p>
           ) : (
-            proposals.map((proposal) => (
+            displayProposals.map((proposal) => (
               <ChronicleProposalCard
                 key={proposal.proposalId}
                 proposal={proposal}
@@ -188,6 +367,7 @@ export function ChronicleProposalReview({
                 onDuplicateChoice={(choice) =>
                   handleDuplicateChoice(proposal.proposalId, choice)
                 }
+                onReapprove={() => handleReapprove([proposal.proposalId])}
                 disabled={reviewControlsDisabled}
               />
             ))
@@ -212,8 +392,26 @@ export function ChronicleProposalReview({
         ) : selected.application !== null ? (
           <div className="flex flex-col gap-2">
             <p className="text-sm font-medium">{selected.displayTitle}</p>
-            <p className="text-xs text-muted-foreground">
-              このProposalは取り込み済みです。編集・判断・再適用はできません。
+            <p
+              className="text-xs text-muted-foreground"
+              data-testid="chronicle-proposal-applied-detail"
+            >
+              {appliedState(selected) === "removed" &&
+              selected.redecide !== null &&
+              selected.redecide !== "unverified"
+                ? `${t(
+                    "chronicle.extract.removedDetail",
+                    "取り込んだ出来事が年表から消えたため、この提案の承認は外れています。編集・判断・再適用はできません。承認し直すと、取り込み済みに戻ります。",
+                  )}（${describeRemoval(
+                    selected.redecide,
+                    (key, fallback, values) => t(key, fallback, values),
+                  )}）`
+                : appliedState(selected) === "unverified"
+                  ? t(
+                      "chronicle.extract.appliedUnverifiedDetail",
+                      "このProposalは取り込み済みですが、取り込んだ出来事が今も年表にあるかを確かめられませんでした。編集・判断・再適用はできません。",
+                    )
+                  : "このProposalは取り込み済みです。編集・判断・再適用はできません。"}
             </p>
             <ChronicleEvidencePane
               proposal={selected}
@@ -280,22 +478,6 @@ export function ChronicleProposalReview({
                     data-testid="chronicle-proposal-secret-input"
                   />
                   <span className="text-muted-foreground">secret</span>
-                </label>
-                <label className="inline-flex min-w-0 flex-1 items-center gap-1.5">
-                  <span className="shrink-0 text-muted-foreground">
-                    reveal Scene
-                  </span>
-                  <input
-                    className="min-w-0 flex-1 rounded border border-border bg-background px-2 py-0.5 text-[11px] focus:outline-none"
-                    value={selected.payload.disclosure.revealDocumentRef}
-                    disabled={!boundToStore || reviewControlsDisabled}
-                    onChange={(event) =>
-                      handleRevise(selected.proposalId, {
-                        revealDocumentRef: event.target.value,
-                      })
-                    }
-                    data-testid="chronicle-proposal-reveal-input"
-                  />
                 </label>
               </div>
             )}

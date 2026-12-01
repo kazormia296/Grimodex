@@ -84,6 +84,9 @@ fn request(run_kind: AutomaticRunKind) -> MaintenanceCycleRequest {
         AutomaticRunKind::Backfill => (LEGACY_BACKFILL_WORK_KEY, None),
         AutomaticRunKind::Verify => (VERIFY_WORK_KEY_PREFIX, Some(EPOCH_ID)),
         AutomaticRunKind::RebuildDerived => (REBUILD_DERIVED_WORK_KEY, Some(EPOCH_ID)),
+        AutomaticRunKind::Nir1GraphIndexBuild => {
+            unreachable!("the gated Graph Index build is ledgerless")
+        }
     };
     let work_key = if run_kind == AutomaticRunKind::Verify {
         format!("{work_key}{EPOCH_ID}")
@@ -594,12 +597,15 @@ fn completed_foreground_duplicate_validates_phase_outcome_before_idempotency() {
                         AutomaticRunKind::RebuildDerived => {
                             outcome["summaryDigest"] = json!("sha256:tampered");
                         }
+                        AutomaticRunKind::Nir1GraphIndexBuild => {
+                            unreachable!("the gated Graph Index build is ledgerless")
+                        }
                     }
                     Some(outcome.to_string())
                 }
                 other => unreachable!("unknown completed outcome tamper {other}"),
             };
-            db.with_conn(|conn| {
+            db.with_conn_mut(|conn| {
                 conn.execute(
                     "UPDATE narrative_extraction_runs
                         SET outcome_summary_json = ?1
@@ -643,7 +649,7 @@ fn completed_foreground_duplicate_validates_phase_outcome_before_idempotency() {
                     report_digest: None,
                 };
                 let decision = db
-                    .with_conn(|conn| evaluate_completed_run_skip(conn, &expected))
+                    .with_conn_mut(|conn| evaluate_completed_run_skip(conn, &expected))
                     .expect("evaluate tampered completed Verify for rediscovery");
                 assert!(
                     matches!(decision, CompletedRunSkipDecision::Rerun { .. }),

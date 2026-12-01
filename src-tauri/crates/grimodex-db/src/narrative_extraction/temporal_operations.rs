@@ -6,7 +6,8 @@
 //! invariant every other narrative apply commit patch already enforces.
 
 use grimodex_core::chronicle_time::{
-    validate_canonical_chronicle_date_range, ChronicleDateRange, ChronicleTimestamp,
+    require_event_date, validate_canonical_chronicle_date_range, ChronicleDateRange,
+    ChronicleTimestamp,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -195,15 +196,16 @@ pub(crate) fn apply_scene_metadata_patch_in_tx(
         "NEX_TEMPORAL_SCENE_VERSION_MISMATCH: scene '{}' patch conflict",
         payload.target_id
     );
-    let scope_refresh_event =
-        super::refresh_scene_scope_source_token_in_tx(conn, project_id, &payload.target_id, now)?;
+    // Chronicle start/end are not Scope fields: the Scope generation is not
+    // advanced. The body Source token advances through `version` above and is
+    // delivered by the caller's `scene` feed event (X1-2).
     let after_snapshot = collect_scene_chronicle_snapshot(conn, &payload.target_id)?;
     Ok(TemporalPatchTxResult {
         entity_id: payload.target_id.clone(),
         version: next_version,
         after_snapshot,
         before_snapshot,
-        scope_refresh_event: Some(scope_refresh_event),
+        scope_refresh_event: None,
     })
 }
 
@@ -213,7 +215,7 @@ pub(crate) fn restore_scene_chronicle_patch(
     before_snapshot: &Value,
     expected_after_version: i64,
     now: &str,
-) -> anyhow::Result<(i64, NarrativeChangeEventInput)> {
+) -> anyhow::Result<i64> {
     let live_version: i64 = conn.query_row(
         "SELECT version FROM tree_nodes WHERE id = ?1",
         params![scene_id],
@@ -264,9 +266,8 @@ pub(crate) fn restore_scene_chronicle_patch(
         updated == 1,
         "NEX_COMMIT_SCENE_EDITED: scene '{scene_id}' restore conflict"
     );
-    let scope_refresh_event =
-        super::refresh_scene_scope_source_token_for_scene_in_tx(conn, scene_id, now)?;
-    Ok((next_version, scope_refresh_event))
+    // Chronicle start/end are not Scope fields: no Scope generation refresh (X1-2).
+    Ok(next_version)
 }
 
 pub(crate) fn collect_event_chronicle_snapshot(
@@ -291,12 +292,50 @@ pub(crate) fn collect_event_chronicle_snapshot(
     serde_json::from_str(&raw).map_err(Into::into)
 }
 
+impl TemporalChronicleMetadataPatchPayload {
+    fn matches_dates(&self, snapshot: &Value) -> bool {
+        snapshot["startTime"].as_i64() == self.start_time
+            && snapshot["startMinute"].as_i64() == self.start_minute
+            && snapshot["startGranularity"].as_str() == Some(self.start_granularity.as_str())
+            && snapshot["endTime"].as_i64() == self.end_time
+            && snapshot["endMinute"].as_i64() == self.end_minute
+            && snapshot["endGranularity"].as_str() == Some(self.end_granularity.as_str())
+    }
+
+    /// Only an exact retransmission of an undated range can generate system-owned fields.
+    pub(super) fn needs_system_date(
+        &self,
+        conn: &Connection,
+        project: &str,
+    ) -> anyhow::Result<bool> {
+        if require_event_date(self.start_time, &self.start_granularity).is_ok() {
+            return Ok(false);
+        }
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE project_id = ?1 AND id = ?2 AND version = ?3)",
+            params![project, self.target_id, self.base_version], |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(false);
+        }
+        let snapshot = collect_event_chronicle_snapshot(conn, &self.target_id)?;
+        if !self.matches_dates(&snapshot) {
+            return Ok(false);
+        }
+        if snapshot["precision"].as_str() != Some(self.precision.as_str()) {
+            require_event_date(self.start_time, &self.start_granularity)?;
+        }
+        Ok(true)
+    }
+}
+
 /// Patch one Event's Chronicle range (exact-after replace) under `events.version` OCC.
 pub(crate) fn apply_event_metadata_patch_in_tx(
     conn: &Connection,
     project_id: &str,
     payload: &TemporalChronicleMetadataPatchPayload,
     now: &str,
+    repair: Option<crate::chronicle_date_migration::DateRepair>,
 ) -> anyhow::Result<TemporalPatchTxResult> {
     let live_version: Option<i64> = conn
         .query_row(
@@ -320,9 +359,34 @@ pub(crate) fn apply_event_metadata_patch_in_tx(
             live_version
         );
     }
-    validate_range(payload)?;
-
     let before_snapshot = collect_event_chronicle_snapshot(conn, &payload.target_id)?;
+    let mut patch = payload.clone();
+    if let Some(repair) = repair {
+        anyhow::ensure!(
+            payload.matches_dates(&before_snapshot)
+                && before_snapshot["precision"].as_str() == Some(payload.precision.as_str()),
+            "event date changed after provisional placement"
+        );
+        let range = repair.range(ChronicleTimestamp {
+            day: payload.end_time,
+            minute: payload.end_minute,
+            granularity: &payload.end_granularity,
+        });
+        patch.start_time = range.start.day;
+        patch.start_minute = range.start.minute;
+        patch.start_granularity = range.start.granularity.into();
+        patch.end_time = range.end.day;
+        patch.end_minute = range.end.minute;
+        patch.end_granularity = range.end.granularity.into();
+        if let Some(precision) = repair.precision() {
+            patch.precision = precision.into();
+        }
+    } else {
+        require_event_date(payload.start_time, &payload.start_granularity)?;
+        if !payload.matches_dates(&before_snapshot) {
+            validate_range(payload)?;
+        }
+    }
     let next_version = live_version
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("event version overflow"))?;
@@ -339,13 +403,13 @@ pub(crate) fn apply_event_metadata_patch_in_tx(
                 updated_at = ?9
           WHERE id = ?10 AND version = ?11",
         params![
-            payload.start_time,
-            payload.start_minute,
-            payload.start_granularity,
-            payload.end_time,
-            payload.end_minute,
-            payload.end_granularity,
-            payload.precision,
+            patch.start_time,
+            patch.start_minute,
+            patch.start_granularity,
+            patch.end_time,
+            patch.end_minute,
+            patch.end_granularity,
+            patch.precision,
             next_version,
             now,
             payload.target_id,
@@ -498,7 +562,7 @@ pub(crate) fn apply_scene_temporal_patch_in_tx(
     project_id: &str,
     payload: &TemporalScenePatchPayload,
     now: &str,
-) -> anyhow::Result<(Value, NarrativeChangeEventInput)> {
+) -> anyhow::Result<(Value, Option<NarrativeChangeEventInput>)> {
     let live_version: Option<i64> = conn
         .query_row(
             "SELECT version FROM tree_nodes
@@ -532,6 +596,7 @@ pub(crate) fn apply_scene_temporal_patch_in_tx(
         end_granularity: payload.end_granularity.clone(),
         precision: payload.precision.clone(),
     })?;
+    let story_time_order_before = read_story_time_order(conn, &payload.target_id)?;
     let next_version = live_version
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("scene version overflow"))?;
@@ -571,8 +636,19 @@ pub(crate) fn apply_scene_temporal_patch_in_tx(
         "NEX_TEMPORAL_SCENE_VERSION_MISMATCH: scene '{}' patch conflict",
         payload.target_id
     );
-    let scope_refresh_event =
-        super::refresh_scene_scope_source_token_in_tx(conn, project_id, &payload.target_id, now)?;
+    // Only a real storyTimeOrder change moves the Scene in the Scope's reading
+    // order. storyTimeLabel and the Chronicle range advance the body Source
+    // token (`version`) but not the Scope generation (X1-2).
+    let scope_refresh_event = if story_time_order_before == payload.story_time_order {
+        None
+    } else {
+        Some(super::refresh_scene_scope_source_token_in_tx(
+            conn,
+            project_id,
+            &payload.target_id,
+            now,
+        )?)
+    };
     Ok((
         serde_json::json!({
             "sceneId": payload.target_id,
@@ -675,15 +751,29 @@ pub(crate) fn apply_story_order_materialize_in_tx(
         "NEX_TEMPORAL_SCENE_VERSION_MISMATCH: scene '{}' story-order conflict",
         payload.scene_id
     );
-    let scope_refresh_event =
-        super::refresh_scene_scope_source_token_in_tx(conn, project_id, &payload.scene_id, now)?;
+    // Advance the Scope generation only when storyTimeOrder really changed; a
+    // label-only materialize moves only the body Source token (X1-2).
+    let scope_refresh_event = if before_snapshot
+        .get("storyTimeOrder")
+        .and_then(Value::as_str)
+        == Some(payload.story_time_order.as_str())
+    {
+        None
+    } else {
+        Some(super::refresh_scene_scope_source_token_in_tx(
+            conn,
+            project_id,
+            &payload.scene_id,
+            now,
+        )?)
+    };
     let after_snapshot = collect_scene_story_order_snapshot(conn, &payload.scene_id)?;
     Ok(TemporalPatchTxResult {
         entity_id: payload.scene_id.clone(),
         version: next_version,
         after_snapshot,
         before_snapshot,
-        scope_refresh_event: Some(scope_refresh_event),
+        scope_refresh_event,
     })
 }
 
@@ -693,7 +783,7 @@ pub(crate) fn restore_scene_story_order_patch(
     before_snapshot: &Value,
     expected_after_version: i64,
     now: &str,
-) -> anyhow::Result<(i64, NarrativeChangeEventInput)> {
+) -> anyhow::Result<(i64, Option<NarrativeChangeEventInput>)> {
     let live_version: i64 = conn.query_row(
         "SELECT version FROM tree_nodes WHERE id = ?1",
         params![scene_id],
@@ -702,6 +792,11 @@ pub(crate) fn restore_scene_story_order_patch(
     if live_version != expected_after_version {
         anyhow::bail!("NEX_COMMIT_SCENE_EDITED: scene '{scene_id}' was modified after commit");
     }
+    let story_time_order_before = read_story_time_order(conn, scene_id)?;
+    let story_time_order_restored = before_snapshot
+        .get("storyTimeOrder")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let next_version = live_version
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("scene version overflow during undo"))?;
@@ -729,9 +824,24 @@ pub(crate) fn restore_scene_story_order_patch(
         updated == 1,
         "NEX_COMMIT_SCENE_EDITED: scene '{scene_id}' restore conflict"
     );
-    let scope_refresh_event =
-        super::refresh_scene_scope_source_token_for_scene_in_tx(conn, scene_id, now)?;
+    // The Scope generation moves only when storyTimeOrder really changed back.
+    let scope_refresh_event = if story_time_order_before == story_time_order_restored {
+        None
+    } else {
+        Some(super::refresh_scene_scope_source_token_for_scene_in_tx(
+            conn, scene_id, now,
+        )?)
+    };
     Ok((next_version, scope_refresh_event))
+}
+
+fn read_story_time_order(conn: &Connection, scene_id: &str) -> anyhow::Result<Option<String>> {
+    conn.query_row(
+        "SELECT story_time_order FROM tree_nodes WHERE id = ?1",
+        params![scene_id],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
 }
 
 /// OCC for `project_calendar.version`, checked once at commit start whenever

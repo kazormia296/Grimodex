@@ -9,8 +9,8 @@ use std::cell::Cell;
 
 use super::human_material_basis::{MaterialBasis, MaterialSourceBasisEntry};
 use super::material_membership_root::{
-    read_root_material, Material, RequestProof, RosterIssue, RosterStatus, VerifiedArtifact,
-    VerifiedReceipt,
+    read_root_material_with_memo, Material, RequestProof, RosterIssue, RosterStatus, RunProofMemo,
+    VerifiedArtifact, VerifiedReceipt,
 };
 
 #[cfg(test)]
@@ -49,6 +49,8 @@ pub struct RevisionMaterialMembership {
     pub material_basis: MaterialBasis,
     /// Selected material controls, distinct from historical context provenance.
     pub active_scope_controls: Vec<MaterialSourceBasisEntry>,
+    /// These three are emptied by `preflight_build_candidate` once it has used
+    /// them: after a preflight they are empty. Do not read them there.
     pub materials: Vec<Material>,
     pub replayed_requests: Vec<RequestProof>,
     pub verified_receipts: Vec<VerifiedReceipt>,
@@ -75,6 +77,45 @@ pub fn read_revision_material_membership(
     project_id: &str,
     revision_id: &str,
 ) -> Result<MaterialMembershipRead> {
+    read_revision_material_membership_with_memo(
+        conn,
+        project_id,
+        revision_id,
+        &mut RunProofMemo::default(),
+    )
+}
+
+/// 取り込み（prepare／apply）が、作者が編集した版の系譜を検証して、最初の AI の版の
+/// id と Envelope を得るための入口。検証は `read_revision_material_membership` と同じ
+/// `lineage::read` で、最初の版の材料の再生（`read_root_material_with_memo`）は呼ばない。
+/// 呼び出し側は読み取りを含む transaction を持つ。系譜が通らないときは `Err`、
+/// 版が見つからないときは `Ok(None)`。
+pub(in crate::narrative_extraction) fn read_lineage_root_for_apply(
+    conn: &Connection,
+    project_id: &str,
+    revision_id: &str,
+) -> Result<Option<(String, serde_json::Value)>> {
+    ensure!(
+        !conn.is_autocommit(),
+        "lineage verification requires a read transaction"
+    );
+    ensure!(
+        !project_id.trim().is_empty() && !revision_id.trim().is_empty(),
+        "nonempty identity required"
+    );
+    Ok(lineage::read(conn, project_id, revision_id)?
+        .and_then(|chain| chain.into_iter().next())
+        .map(|root| (root.id.clone(), root.envelope().clone())))
+}
+
+/// The same read, reusing the Run-level proofs that `memo` collected from
+/// other Roots read under this same read transaction (see `RunProofMemo`).
+pub(in crate::narrative_extraction) fn read_revision_material_membership_with_memo(
+    conn: &Connection,
+    project_id: &str,
+    revision_id: &str,
+    memo: &mut RunProofMemo,
+) -> Result<MaterialMembershipRead> {
     #[cfg(test)]
     MATERIAL_MEMBERSHIP_READ_COUNT.with(|count| count.set(count.get() + 1));
     ensure!(
@@ -100,7 +141,7 @@ pub fn read_revision_material_membership(
     };
     let root = &chain[0];
     let selected = &chain[chain.len() - 1];
-    let replay = read_root_material(conn, project_id, &root.id)?;
+    let replay = read_root_material_with_memo(conn, project_id, &root.id, memo)?;
     if replay.status != RosterStatus::Complete {
         return Ok(MaterialMembershipRead::Unavailable {
             status: replay.status,

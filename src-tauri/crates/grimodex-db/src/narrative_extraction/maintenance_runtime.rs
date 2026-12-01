@@ -41,15 +41,21 @@ use super::maintenance_skip_evidence::{
     evaluate_completed_run_skip, persist_completed_run_skip_evidence_in_tx,
     CompletedRunSkipDecision, CompletedRunSkipEvidence, CompletedRunSkipExpectation,
 };
+use super::nir1_chronicle_index::NirChronicleIndexRuntime;
 use super::nir1_entity_relation_index::{
     GraphProgressCallback, GraphWorkControl, GraphWorkStage,
+};
+use super::nir1_graph_index_maintenance::{
+    Nir1GraphCycleContext, Nir1GraphIndexBuildGate, Nir1GraphProductPublication,
+    NIR1_GRAPH_INDEX_BUILD_WORK_KEY,
 };
 use super::restore_rebuild::{
     is_canonical_graph_state_digest, validate_canonical_verify_outcome_digest,
     validate_graph_state_digest, validate_graph_state_digest_with_control,
     validate_report_rebuild_required, validate_report_rebuild_required_with_control,
     validate_verify_check_coverage, DependencyGraphVerifyReport, RebuildDerivedStateSummary,
-    REBUILD_CONTRACT_VERSION, VERIFY_CONTRACT_VERSION, VERIFY_RUN_KIND,
+    MAINTENANCE_CONNECTION_PREEMPTED_CODE, REBUILD_CONTRACT_VERSION, VERIFY_CONTRACT_VERSION,
+    VERIFY_RUN_KIND,
 };
 use super::source_revision::is_validation_terminated;
 use super::task_leases::with_immediate_transaction;
@@ -75,6 +81,15 @@ pub enum AutomaticRunKind {
     Verify,
     #[serde(rename = "semantic-index-rebuild")]
     RebuildDerived,
+    /// Whole-project NIR-1 Graph Index build (B), gated closed until PUB-G.
+    /// It is ledgerless: no Run is ever created with this value (the
+    /// `narrative_extraction_runs.run_kind` CHECK and the maintenance
+    /// lifecycle both reject it), it is not part of [`Self::all`] or the
+    /// production route registry, and only the Rust cycle can discover it
+    /// while the validated journey seam opens its gate. A wire request that
+    /// carries it is rejected before any lifecycle work.
+    #[serde(rename = "nir1-graph-index-build")]
+    Nir1GraphIndexBuild,
 }
 
 /// Result of dispatching one automatic adapter.
@@ -88,23 +103,38 @@ pub enum AutomaticRunKind {
 pub(crate) enum MaintenanceDispatchOutcome {
     Completed,
     ForegroundHeld,
+    /// A gated, ledgerless adapter finished without taking a finalization
+    /// grant: nothing to publish, a typed refusal, a gate refusal, or an owned
+    /// validation result. The queue execution settles as a no-op completion.
+    /// `rediscover` asks the cycle to plan the follow-up now (a failed
+    /// validation hands over to a fresh rebuild attempt); otherwise the key is
+    /// halted for the rest of this cycle.
+    CompletedWithoutFinalization {
+        rediscover: bool,
+    },
 }
 
 impl AutomaticRunKind {
-    /// Persisted `narrative_extraction_runs.run_kind` value.
+    /// Canonical identity value. For the three Run-backed kinds this is the
+    /// persisted `narrative_extraction_runs.run_kind`; the gated Graph build
+    /// value is used only in canonical work keys and is never persisted.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Backfill => "backfill",
             Self::Verify => "dependency-verify",
             Self::RebuildDerived => "semantic-index-rebuild",
+            Self::Nir1GraphIndexBuild => "nir1-graph-index-build",
         }
     }
 
     /// Stable product route identity. This is intentionally distinct from
     /// [`Self::as_str`], whose values are persisted SQLite Run Kind values.
+    /// The gated pre-activation route has an identity for diagnostics only;
+    /// it is never part of the production registry.
     pub fn route_id(self) -> &'static str {
         super::maintenance_route_registry::route_id_for_run_kind(self)
-            .expect("every AutomaticRunKind must have a registered route")
+            .or_else(|| super::maintenance_route_registry::gated_route_id_for_run_kind(self))
+            .expect("every AutomaticRunKind must have a registered or gated route")
     }
 
     /// All automatic kinds.  Keeping this list closed is an architecture
@@ -300,6 +330,11 @@ pub enum NarrativeMaintenanceCiTrigger {
     RuleRegistryDigestChanged,
     #[serde(rename = "producerGenerationSetDigest-changed")]
     ProducerGenerationSetDigestChanged,
+    /// Opens the gated NIR-1 Graph Index build route for this validated,
+    /// unpackaged CI launch only. It selects no coordinate; production and
+    /// ordinary launches never carry a seam, so the route stays closed.
+    #[serde(rename = "nir1-graph-index-build")]
+    Nir1GraphIndexBuild,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,7 +454,8 @@ pub fn effective_maintenance_coordinates(
         }
         Some(
             NarrativeMaintenanceCiTrigger::DependencyGap
-            | NarrativeMaintenanceCiTrigger::ForegroundWorkspaceWake,
+            | NarrativeMaintenanceCiTrigger::ForegroundWorkspaceWake
+            | NarrativeMaintenanceCiTrigger::Nir1GraphIndexBuild,
         )
         | None => {}
     }
@@ -562,7 +598,9 @@ pub fn find_running_foreground_system_work_run(
 
 /// Find the durable marker that reserves the foreground slot for the current
 /// authority, including an older recovery generation or terminalized phase
-/// row left by a prior cycle/process. This is intentionally not an ownership
+/// row left by a prior cycle/process. A Run cancelled by a no-wait connection
+/// preemption is the only exception: its requeued replacement carries the
+/// marker instead. This is intentionally not an ownership
 /// lookup: the caller must still use [`find_running_foreground_system_work_run`]
 /// and a process-local Run handle before suppressing recovery or releasing a
 /// Run.
@@ -595,7 +633,7 @@ fn find_running_foreground_system_work_scoped(
     db.with_conn(|conn| {
         let mut statement = conn.prepare(
             "SELECT id, project_id, run_kind, work_key, semantic_epoch_id, spec_json, status,
-                    outcome_summary_json
+                    outcome_summary_json, terminal_reason_code
                FROM narrative_extraction_runs
               WHERE run_kind IN ('backfill', 'dependency-verify', 'semantic-index-rebuild')
               ORDER BY created_at ASC, id ASC",
@@ -610,6 +648,7 @@ fn find_running_foreground_system_work_scoped(
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, String>(6)?,
                 row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
             ))
         })?;
         let mut matches = Vec::new();
@@ -623,8 +662,19 @@ fn find_running_foreground_system_work_scoped(
                 spec_json,
                 status,
                 outcome_summary_json,
+                terminal_reason_code,
             ) = row?;
             if require_running_status && status != "running" {
+                continue;
+            }
+            // A no-wait connection preemption cancels the Run before it
+            // produced any outcome, and the scheduler requeues the same
+            // WorkKey as a fresh Run. That cancelled row did not consume the
+            // barrier: the replacement inherits the marker so the journey
+            // still observes exactly one marked Run that can reach the hold.
+            if status == "cancelled"
+                && terminal_reason_code.as_deref() == Some(MAINTENANCE_CONNECTION_PREEMPTED_CODE)
+            {
                 continue;
             }
             let Some(spec_json) = spec_json else {
@@ -950,7 +1000,7 @@ pub fn complete_foreground_system_work_run(
     barrier: &ForegroundSystemWorkRun,
 ) -> anyhow::Result<()> {
     barrier.marker.validate()?;
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             let row: Option<(String, String, String, String, Option<String>, String)> = conn
                 .query_row(
@@ -1372,6 +1422,12 @@ impl MaintenanceCycleRequest {
                     .iter()
                     .any(|reason| reason == BEFORE_CUTOVER_FOLLOW_UP_REASON),
                 "NEX_MAINTENANCE_INVALID_REQUEST: C2-ZC follow-up reason is Rust-internal"
+            );
+            // The gated Graph Index build is planned only by the Rust cycle
+            // behind its closed-by-default gate. Main never names it.
+            anyhow::ensure!(
+                item.run_kind != AutomaticRunKind::Nir1GraphIndexBuild,
+                "NEX_MAINTENANCE_INVALID_REQUEST: the gated NIR-1 Graph Index build is Rust-internal"
             );
             let epoch = item
                 .semantic_epoch_id
@@ -2026,7 +2082,7 @@ pub fn discover_before_cutover_maintenance_work_with_coordinates(
         return Ok(discovered);
     }
 
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             if is_scan_staging_project_in_tx(conn, project_id)? {
                 return Ok(None);
@@ -2156,7 +2212,7 @@ pub fn discover_durable_maintenance_work_with_coordinates(
 ) -> anyhow::Result<Option<DesiredWork>> {
     let project_id = require_component(project_id.to_string(), "projectId")?;
     let reason = require_component(reason.to_string(), "reason")?;
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         // Keep candidate selection, Verify outcome validation, and the
         // clean-skip decision on one SQLite snapshot. A concurrent writer
         // must not change report/reportDigest/epoch between those decisions.
@@ -2214,14 +2270,228 @@ pub(crate) fn discover_durable_maintenance_work_with_coordinates_and_control(
     result.into_result()
 }
 
+/// Main's discovery answer for one project (DR-BSEAM-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaintenanceProjectDiscovery {
+    /// Durable phase work that main queues as an ordinary cycle item.
+    Work(DesiredWork),
+    /// Nothing to do: main starts no cycle for this project.
+    Idle,
+    /// B-ROUTE seam only: main wakes the project (an empty-work cycle with
+    /// `wake_project_ids`). Main still never names the gated Graph build; the
+    /// controlled cycle judges it and re-judges the durable chain under its
+    /// own validation context.
+    GraphIndexBuildWake,
+}
+
+/// Whether main's discovery wakes a project for the gated Graph Index build.
+/// True only when the validated, unpackaged CI journey seam selected
+/// `nir1-graph-index-build` (the same gate as the cycle) and the wake is not
+/// part of the C2-ZC BeforeCutover flow, which the gated route never judges.
+/// Every product launch has no seam, so this is false there.
+pub fn nir1_graph_index_build_wakes_main_discovery(
+    ci_config: Option<&NarrativeMaintenanceCiConfig>,
+    reason: &str,
+) -> bool {
+    nir1_graph_index_build_wakes_main_discovery_with_product(ci_config, None, reason)
+}
+
+/// [`nir1_graph_index_build_wakes_main_discovery`] with the product
+/// publication token (DR-PUBG-5-13). The product gate follows the same rule as
+/// the seam: no wake for the BeforeCutover flow, a wake otherwise. With no
+/// token (the product constant is `false`) the answer is the seam's.
+pub fn nir1_graph_index_build_wakes_main_discovery_with_product(
+    ci_config: Option<&NarrativeMaintenanceCiConfig>,
+    product: Option<Nir1GraphProductPublication>,
+    reason: &str,
+) -> bool {
+    reason != "before-cutover"
+        && reason != BEFORE_CUTOVER_FOLLOW_UP_REASON
+        && Nir1GraphIndexBuildGate::for_launch(ci_config, product).is_open()
+}
+
+pub(crate) fn is_context_unavailable_termination(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<super::source_revision::ValidationTerminated>()
+            .is_some_and(|terminated| {
+                terminated.reason
+                    == super::source_revision::ValidationTerminationReason::ContextUnavailable
+            })
+    })
+}
+
+/// Whether a project's own discovery failure is determined by that project's
+/// state alone, so that retrying cannot change it and it must not stop the
+/// discovery of the workspace's other projects (DR-PUBG-5-15).
+///
+/// An allowlist of exactly the one typed termination that main's discovery was
+/// observed to fail with: `context-unavailable` (an uncontrolled read of a
+/// sealed Graph or Chronicle binding; V0 (b), DR-BSEAM-5). `capacity-exceeded`
+/// is not admitted: it was observed only as a cycle's Verify failure, never as
+/// main's discovery failing. Cancellation, timeout, close, workspace-generation
+/// change, foreground preemption, cleanup failure, retryable busy or lock
+/// failures and every unknown failure stay errors: they are workspace or timing
+/// failures that main retries or reports.
+pub fn is_project_local_discovery_failure(error: &anyhow::Error) -> bool {
+    is_context_unavailable_termination(error)
+}
+
+/// Whether a failure of the Graph build judgement belongs to that one read
+/// alone, so that the cycle can go on without B for the project (GDV/1 case
+/// C-2, DR-PUBG-5-16). Local are: a SQL failure of the judgement's own reads
+/// (any `rusqlite::Error` except SQLITE_BUSY, SQLITE_LOCKED and a raw SQLite
+/// interruption), and the no-wait maintenance connection being refused
+/// (`NEX_MAINTENANCE_CONNECTION_PREEMPTED`, which the judgement raises as a
+/// plain, untyped error). A retryable busy or lock stays an `Err`, as in
+/// DR-PUBG-5-15 (it is a contention the cycle's caller retries, not a fact of
+/// this read). A typed validation termination of any reason (a typed
+/// foreground-preempted included), the attempt's own cancellation, a lifecycle
+/// stop and a connection cleanup failure are never local: they end the cycle
+/// and propagate.
+pub(crate) fn is_graph_judgement_local_failure(error: &anyhow::Error) -> bool {
+    if is_validation_terminated(error)
+        || is_maintenance_connection_cleanup_failure(error)
+        || error_chain_contains(error, "NEX_MAINTENANCE_ATTEMPT_CANCELLED")
+        || error_chain_contains(error, "NEX_MAINTENANCE_LIFECYCLE_STOP")
+        || error_chain_contains(error, "NEX_VALIDATION_TERMINATED:")
+    {
+        return false;
+    }
+    // A raw SQLite interruption is the progress hook stopping the work (the
+    // connection scope turns it into a typed termination only when its latch
+    // names a reason): it is a stop, not a failure of this read. BUSY and
+    // LOCKED are retryable contention and propagate like in DR-PUBG-5-15.
+    let propagates = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<rusqlite::Error>()
+            .is_some_and(|sqlite| {
+                matches!(
+                    sqlite,
+                    rusqlite::Error::SqliteFailure(code, _)
+                        if matches!(
+                            code.code,
+                            rusqlite::ErrorCode::OperationInterrupted
+                                | rusqlite::ErrorCode::DatabaseBusy
+                                | rusqlite::ErrorCode::DatabaseLocked
+                        )
+                )
+            })
+    });
+    if propagates {
+        return false;
+    }
+    error_chain_contains(error, MAINTENANCE_CONNECTION_PREEMPTED_CODE)
+        || error
+            .chain()
+            .any(|cause| cause.downcast_ref::<rusqlite::Error>().is_some())
+}
+
+/// The SQLite error code of a judgement failure that is a SQL failure (the
+/// first `rusqlite::Error` in the chain), for the warn log. Code only: the
+/// message may carry a path or a statement.
+fn graph_judgement_sql_failure_code(error: &anyhow::Error) -> Option<rusqlite::ErrorCode> {
+    error
+        .chain()
+        .find_map(|cause| match cause.downcast_ref::<rusqlite::Error>() {
+            Some(rusqlite::Error::SqliteFailure(code, _)) => Some(code.code),
+            Some(_) => Some(rusqlite::ErrorCode::Unknown),
+            None => None,
+        })
+}
+
+/// Main's (uncontrolled) discovery for one project.
+///
+/// The gated Graph Index build (B) is judged only inside a controlled cycle,
+/// and main starts a cycle only for what this discovery returns. Under the
+/// B-ROUTE seam two states would otherwise start no cycle at all:
+///
+/// * the durable chain is idle, so a missing or dirty B is never judged;
+/// * a sealed Graph or Chronicle binding makes the durable planner re-resolve
+///   an Entity/Relation or Chronicle eligibility Source, which this
+///   uncontrolled read refuses as `context-unavailable` (only a cycle owns a
+///   full-eligibility validation context).
+///
+/// In both cases the B-ROUTE asks main to wake the project instead.
+///
+/// GDV/1 narrows the second state: a Graph binding that is coherent but not
+/// current (dirty, or Freshness/epoch not current) no longer makes the
+/// uncontrolled planner fail, so main then receives `Work(Verify)` (or the same
+/// wake when the durable chain has no work) and the Graph producer's judgement
+/// moves into the cycle (DR-PUBG-5-16). A current Graph binding and a
+/// Chronicle binding still end in `context-unavailable` and the wake.
+///
+/// Without the seam the result is exactly the durable planner's answer, and its
+/// errors propagate unchanged.
+pub fn discover_maintenance_project_for_main(
+    db: &Database,
+    project_id: &str,
+    reason: &str,
+    coordinates: Option<&MaintenanceContractCoordinates>,
+    ci_config: Option<&NarrativeMaintenanceCiConfig>,
+) -> anyhow::Result<MaintenanceProjectDiscovery> {
+    discover_maintenance_project_for_main_with_product(
+        db,
+        project_id,
+        reason,
+        coordinates,
+        ci_config,
+        None,
+    )
+}
+
+/// [`discover_maintenance_project_for_main`] with the product publication
+/// token (DR-PUBG-5-13): the product gate wakes and re-judges exactly like the
+/// seam (W1, V4), and with no token the answer is the seam's.
+pub fn discover_maintenance_project_for_main_with_product(
+    db: &Database,
+    project_id: &str,
+    reason: &str,
+    coordinates: Option<&MaintenanceContractCoordinates>,
+    ci_config: Option<&NarrativeMaintenanceCiConfig>,
+    product: Option<Nir1GraphProductPublication>,
+) -> anyhow::Result<MaintenanceProjectDiscovery> {
+    let graph_wake =
+        nir1_graph_index_build_wakes_main_discovery_with_product(ci_config, product, reason);
+    match discover_durable_maintenance_work_with_coordinates(db, project_id, reason, coordinates) {
+        Ok(Some(work)) => Ok(MaintenanceProjectDiscovery::Work(work)),
+        Ok(None) if graph_wake => Ok(MaintenanceProjectDiscovery::GraphIndexBuildWake),
+        Ok(None) => Ok(MaintenanceProjectDiscovery::Idle),
+        Err(error) if graph_wake && is_context_unavailable_termination(&error) => {
+            tracing::debug!(
+                target: "narrative.nir1_graph_index_build",
+                project_id,
+                "NIR1_GRAPH_INDEX_BUILD_DISCOVERY_WAKE_CONTEXT_UNAVAILABLE"
+            );
+            Ok(MaintenanceProjectDiscovery::GraphIndexBuildWake)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Plan the next cycle work for one project. The gated Graph Index build is
+/// judged first; its gate is checked before any SQL, so a closed gate (the
+/// product default) leaves this function exactly as before. With the gate
+/// open, a stale existing Graph binding is repaired by its own producer before
+/// the durable Backfill -> Verify -> conditional Rebuild -> Verify chain runs
+/// (GDV/1: Verify excludes a coherent but not-current binding instead of
+/// treating it as a manual defect; an incoherent one is still manual); a
+/// missing binding is built only after the durable chain has nothing to do.
 fn discover_cycle_work(
     db: &Database,
     project_id: &str,
     reason: &str,
     coordinates: Option<&MaintenanceContractCoordinates>,
     control: Option<&MaintenanceCycleControl<'_>>,
+    graph: &Nir1GraphCycleContext<'_>,
 ) -> anyhow::Result<Option<DesiredWork>> {
-    match control {
+    let graph_plan = super::nir1_graph_index_maintenance::plan_graph_index_build(
+        db, project_id, reason, control, graph,
+    )?;
+    if graph_plan.preempts_durable_chain() {
+        return Ok(graph_plan.into_work());
+    }
+    let durable = match control {
         Some(control) if reason == "before-cutover" => {
             discover_before_cutover_maintenance_work_with_coordinates_and_control(
                 db,
@@ -2243,7 +2513,23 @@ fn discover_cycle_work(
             reason,
             coordinates,
         ),
+    }?;
+    if durable.is_some() {
+        return Ok(durable);
     }
+    Ok(graph_plan.into_work())
+}
+
+/// Whether `projects` has the row. A missing project owns no durable
+/// maintenance state (the foreign keys cascade), so discovery has nothing to
+/// do for it.
+fn project_exists_in_tx(conn: &Connection, project_id: &str) -> anyhow::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+        [project_id],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
 }
 
 pub(crate) fn is_scan_staging_project_in_tx(
@@ -2265,7 +2551,7 @@ pub(crate) fn is_scan_staging_project_in_tx(
 }
 
 pub(crate) fn discover_durable_maintenance_work_in_tx(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     reason: &str,
     coordinates: Option<&MaintenanceContractCoordinates>,
@@ -2281,7 +2567,7 @@ pub(crate) fn discover_durable_maintenance_work_in_tx(
 }
 
 pub(crate) fn discover_durable_maintenance_work_in_tx_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     reason: &str,
     coordinates: Option<&MaintenanceContractCoordinates>,
@@ -2343,16 +2629,24 @@ pub(crate) fn discover_durable_maintenance_work_in_tx_with_control(
         // Backfill is the only phase allowed to create the initial Epoch.
         // Restore/Epoch wakes fail closed until the restore installer has
         // durably minted its restore Epoch.
-        return if is_backfill_wake(reason) {
-            Ok(Some(DesiredWork::new(
-                project_id.to_string(),
-                AutomaticRunKind::Backfill,
-                LEGACY_BACKFILL_WORK_KEY,
-                reason.to_string(),
-            )?))
-        } else {
-            Ok(None)
-        };
+        //
+        // DR-PUBG-5-19: a wake for a project the workspace does not have (a
+        // stale Graph Index demand, or a project deleted while its hasMore
+        // continuation or completion wake waited) has no durable state to
+        // discover. Minting a Backfill for it makes the cycle fail on the
+        // `projects` foreign key, which main retried without end. The read
+        // shares this transaction's snapshot, and a project row commits in one
+        // transaction, so a project that is being created is not a missing
+        // project here: no wake names it before it commits.
+        if !is_backfill_wake(reason) || !project_exists_in_tx(conn, project_id)? {
+            return Ok(None);
+        }
+        return Ok(Some(DesiredWork::new(
+            project_id.to_string(),
+            AutomaticRunKind::Backfill,
+            LEGACY_BACKFILL_WORK_KEY,
+            reason.to_string(),
+        )?));
     };
 
     // A restored image may already contain a current Epoch while carrying no
@@ -2559,7 +2853,7 @@ fn completed_rebuild_outcome_is_current(
     .is_ok()
 }
 
-const BEFORE_CUTOVER_FOLLOW_UP_REASON: &str = "before-cutover-follow-up";
+pub(crate) const BEFORE_CUTOVER_FOLLOW_UP_REASON: &str = "before-cutover-follow-up";
 
 fn maintenance_rediscovery_reason(item: &DesiredWork) -> &str {
     if item.run_kind == AutomaticRunKind::Verify
@@ -2579,7 +2873,7 @@ fn maintenance_rediscovery_reason(item: &DesiredWork) -> &str {
 }
 
 fn validate_discovered_verify_outcome(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     work_key: &str,
     semantic_epoch_id: &str,
@@ -2630,7 +2924,7 @@ fn validate_discovered_verify_outcome(
 }
 
 fn validate_live_verify_outcome_rebuild_requirement(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     outcome: &Value,
 ) -> anyhow::Result<()> {
@@ -2689,6 +2983,8 @@ fn durable_run_work(
                 .as_deref()
                 .is_some_and(|epoch| { work_key == format!("{VERIFY_WORK_KEY_PREFIX}{epoch}") }),
             AutomaticRunKind::RebuildDerived => work_key == REBUILD_DERIVED_WORK_KEY,
+            // Ledgerless: the string match above never yields this kind.
+            AutomaticRunKind::Nir1GraphIndexBuild => false,
         },
         "NEX_MAINTENANCE_ACTIVE_LEDGER_INVALID: Run workKey does not match its phase"
     );
@@ -2850,8 +3146,60 @@ pub fn run_system_work_cycle_with_modes_and_config_and_foreground_owner_with_con
     request: &MaintenanceCycleRequest,
     mode_for: impl Fn(&DesiredWork) -> RecoveryMode,
     ci_config: Option<&NarrativeMaintenanceCiConfig>,
+    foreground_owner: Option<&ForegroundSystemWorkRun>,
+    control: Option<&MaintenanceCycleControl<'_>>,
+) -> anyhow::Result<MaintenanceCycleResult> {
+    run_system_work_cycle_with_nir1_graph_runtime(
+        db,
+        request,
+        mode_for,
+        ci_config,
+        foreground_owner,
+        control,
+        None,
+    )
+}
+
+/// Execute a controlled cycle that may also own the gated whole-project NIR-1
+/// Graph Index build. The Native owner passes its pinned authority's runtime;
+/// the build is still discovered only when the validated journey seam opens
+/// the gate (`trigger = nir1-graph-index-build`). With no seam (every product
+/// launch) or no runtime, the cycle behaves exactly like the form above.
+pub fn run_system_work_cycle_with_nir1_graph_runtime(
+    db: &Database,
+    request: &MaintenanceCycleRequest,
+    mode_for: impl Fn(&DesiredWork) -> RecoveryMode,
+    ci_config: Option<&NarrativeMaintenanceCiConfig>,
+    foreground_owner: Option<&ForegroundSystemWorkRun>,
+    control: Option<&MaintenanceCycleControl<'_>>,
+    nir1_graph_runtime: Option<&NirChronicleIndexRuntime>,
+) -> anyhow::Result<MaintenanceCycleResult> {
+    run_system_work_cycle_with_nir1_graph_runtime_and_product(
+        db,
+        request,
+        mode_for,
+        ci_config,
+        foreground_owner,
+        control,
+        nir1_graph_runtime,
+        None,
+    )
+}
+
+/// [`run_system_work_cycle_with_nir1_graph_runtime`] with the product
+/// publication token (DR-PUBG-5-13): the gate opens for the validated journey
+/// seam or the token. With no token (the product constant is `false`) the
+/// cycle is the seam-only form above.
+#[allow(clippy::too_many_arguments)]
+pub fn run_system_work_cycle_with_nir1_graph_runtime_and_product(
+    db: &Database,
+    request: &MaintenanceCycleRequest,
+    mode_for: impl Fn(&DesiredWork) -> RecoveryMode,
+    ci_config: Option<&NarrativeMaintenanceCiConfig>,
     _foreground_owner: Option<&ForegroundSystemWorkRun>,
     control: Option<&MaintenanceCycleControl<'_>>,
+    nir1_graph_runtime: Option<&NirChronicleIndexRuntime>,
+    product: Option<Nir1GraphProductPublication>,
 ) -> anyhow::Result<MaintenanceCycleResult> {
     if let Some(control) = control {
         (control.should_stop)()?;
@@ -2860,7 +3208,102 @@ pub fn run_system_work_cycle_with_modes_and_config_and_foreground_owner_with_con
     if let Some(binding) = request.workspace_binding.as_ref() {
         binding.validate()?;
     }
+    let graph = Nir1GraphCycleContext::new(
+        Nir1GraphIndexBuildGate::for_launch(ci_config, product),
+        nir1_graph_runtime,
+    );
     let mut work = preflight_maintenance_cycle_request(request)?;
+    // GDV/1 case C-2 (DR-PUBG-5-16): main-supplied durable work reaches the
+    // cycle without `discover_cycle_work`, so the Graph producer's judgement
+    // (B preempts the durable chain for a stale binding) would not run first.
+    // It is judged here, once per project, and only in front of a Verify item:
+    // Verify is the step that validates the repaired Graph in full. In front of
+    // a RebuildDerived item the judgement is not taken, because it left one
+    // extra Graph publish behind (measured; DR-PUBG-5-16). A closed gate
+    // returns before any SQL, so the product default is unchanged.
+    if !work.is_empty() {
+        // Revision 5 (section 7, binding): the gated route never judges the
+        // C2-ZC BeforeCutover flow. A project is skipped when ANY of its items
+        // carries `before-cutover` or the follow-up reason, not only the first.
+        let before_cutover_projects: BTreeSet<String> = work
+            .iter()
+            .filter(|item| {
+                item.reasons.iter().any(|reason| {
+                    reason == "before-cutover" || reason == BEFORE_CUTOVER_FOLLOW_UP_REASON
+                })
+            })
+            .map(|item| item.project_id.clone())
+            .collect();
+        let mut judged = BTreeSet::new();
+        let mut preempting: Vec<(usize, DesiredWork)> = Vec::new();
+        for (index, item) in work.iter().enumerate() {
+            if item.run_kind != AutomaticRunKind::Verify
+                || before_cutover_projects.contains(&item.project_id)
+                || !judged.insert(item.project_id.clone())
+            {
+                continue;
+            }
+            let plan = match super::nir1_graph_index_maintenance::plan_graph_index_build(
+                db,
+                &item.project_id,
+                "durable-wake",
+                control,
+                &graph,
+            ) {
+                Ok(plan) => plan,
+                // The judgement is an optimisation in front of the durable
+                // chain, not a step the chain needs: when it fails for a reason
+                // that belongs to this read alone (a SQL failure other than
+                // busy/locked/interrupted, or the no-wait connection being
+                // refused), the project keeps its Verify and no Graph build is
+                // put in front of it. The later rediscovery after the Verify
+                // (`discover_cycle_work`, unchanged) judges again: if that
+                // succeeds, B stands up behind the Verify in the same cycle; if
+                // it fails, that Err propagates as it always did. What ends the
+                // cycle itself propagates unchanged: cancel, timeout, close,
+                // lifecycle stop, a typed foreground-preempted termination and a
+                // cleanup failure. The plain NEX_MAINTENANCE_CONNECTION_PREEMPTED
+                // (the connection could not be taken) is swallowed here and the
+                // dispatch side yields.
+                Err(error) if is_graph_judgement_local_failure(&error) => {
+                    if let Some(control) = control {
+                        // A stop that arrived meanwhile still wins.
+                        (control.should_stop)()?;
+                        if control
+                            .stop_signal
+                            .as_ref()
+                            .is_some_and(|stop| stop.load(Ordering::Acquire))
+                        {
+                            return Err(error);
+                        }
+                    }
+                    if let Some(code) = graph_judgement_sql_failure_code(&error) {
+                        tracing::warn!(
+                            target: "narrative.nir1_graph_index_build",
+                            sqlite_code = ?code,
+                            "NIR1_GRAPH_INDEX_BUILD_JUDGEMENT_FAILED_LOCAL"
+                        );
+                    } else {
+                        tracing::debug!(
+                            target: "narrative.nir1_graph_index_build",
+                            "NIR1_GRAPH_INDEX_BUILD_JUDGEMENT_FAILED_LOCAL"
+                        );
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if plan.preempts_durable_chain() {
+                if let Some(graph_work) = plan.into_work() {
+                    preempting.push((index, graph_work));
+                }
+            }
+        }
+        // Insert from the back so the earlier indices stay valid.
+        for (index, graph_work) in preempting.into_iter().rev() {
+            work.insert(index, graph_work);
+        }
+    }
     if work.is_empty() {
         for project_id in &request.wake_project_ids {
             if let Some(next) = discover_cycle_work(
@@ -2869,6 +3312,7 @@ pub fn run_system_work_cycle_with_modes_and_config_and_foreground_owner_with_con
                 "durable-wake",
                 Some(&effective_coordinates),
                 control,
+                &graph,
             )? {
                 work.push(next);
             }
@@ -3068,7 +3512,7 @@ pub fn run_system_work_cycle_with_modes_and_config_and_foreground_owner_with_con
                     .unwrap_or_default(),
                 Some(&effective_coordinates),
             )?;
-            let decision = db.with_conn(|conn| evaluate_completed_run_skip(conn, &expected))?;
+            let decision = db.with_conn_mut(|conn| evaluate_completed_run_skip(conn, &expected))?;
             if matches!(decision, CompletedRunSkipDecision::Skip { .. }) {
                 let next = discover_cycle_work(
                     db,
@@ -3076,6 +3520,7 @@ pub fn run_system_work_cycle_with_modes_and_config_and_foreground_owner_with_con
                     maintenance_rediscovery_reason(&item),
                     Some(&effective_coordinates),
                     control,
+                    &graph,
                 )?;
                 match next {
                     Some(next) if next.canonical_key() != item.canonical_key() => {
@@ -3134,6 +3579,7 @@ pub fn run_system_work_cycle_with_modes_and_config_and_foreground_owner_with_con
                         maintenance_rediscovery_reason(&item),
                         Some(&effective_coordinates),
                         control,
+                        &graph,
                     )? {
                         enqueue_discovered(&mut queue, next)?;
                     }
@@ -3285,6 +3731,7 @@ pub fn run_system_work_cycle_with_modes_and_config_and_foreground_owner_with_con
                         maintenance_rediscovery_reason(&item),
                         Some(&effective_coordinates),
                         control,
+                        &graph,
                     )?;
                     match next {
                         Some(next) if next.canonical_key() != item.canonical_key() => {
@@ -3328,6 +3775,7 @@ pub fn run_system_work_cycle_with_modes_and_config_and_foreground_owner_with_con
                         maintenance_rediscovery_reason(&item),
                         Some(&effective_coordinates),
                         control,
+                        &graph,
                     )? {
                         enqueue_discovered(&mut queue, next)?;
                     }
@@ -3351,6 +3799,7 @@ pub fn run_system_work_cycle_with_modes_and_config_and_foreground_owner_with_con
                         &effective_item,
                         Some(&effective_coordinates),
                         control,
+                        &graph,
                     )
                 }) {
                     Ok(outcome) => outcome,
@@ -3379,6 +3828,43 @@ pub fn run_system_work_cycle_with_modes_and_config_and_foreground_owner_with_con
                     mark_deferred(&effective_item)?;
                     break;
                 }
+                if let MaintenanceDispatchOutcome::CompletedWithoutFinalization { rediscover } =
+                    dispatch_outcome
+                {
+                    // The gated, ledgerless Graph build route took no
+                    // finalization grant (nothing to publish, a typed
+                    // refusal, or an owned validation result). Settle the
+                    // queue execution as a no-op. Only a failed validation
+                    // asks for its follow-up now; every other outcome is
+                    // halted for this cycle so the final rediscovery cannot
+                    // turn it into a retry wake.
+                    handled_non_coalesced = true;
+                    if rediscover {
+                        if let Some(next) = discover_cycle_work(
+                            db,
+                            &item.project_id,
+                            maintenance_rediscovery_reason(&item),
+                            Some(&effective_coordinates),
+                            control,
+                            &graph,
+                        )? {
+                            enqueue_discovered(&mut queue, next)?;
+                        }
+                    } else {
+                        terminal_halted_work.insert(recovery_work_key);
+                    }
+                    mark_noop_completed(&effective_item)?;
+                    continue;
+                }
+                // Test-only: something that happens after the adapter's
+                // durable terminal commit and before the follow-up discovery
+                // (a Main cancellation, a foreground owner, or an ordinary
+                // failure). Production builds compile no hook.
+                #[cfg(any(test, feature = "workspace-maintenance-test-support"))]
+                if let Err(error) = post_commit_race_for_test::fire(db) {
+                    mark_completed(&effective_item)?;
+                    return Err(error);
+                }
                 // Register the next phase before marking this item complete.
                 // The per-work completion transition may close the attempt
                 // when this was the final registered item.
@@ -3388,6 +3874,7 @@ pub fn run_system_work_cycle_with_modes_and_config_and_foreground_owner_with_con
                     maintenance_rediscovery_reason(&item),
                     Some(&effective_coordinates),
                     control,
+                    &graph,
                 ) {
                     Ok(next) => next,
                     Err(error) => {
@@ -3448,6 +3935,7 @@ pub fn run_system_work_cycle_with_modes_and_config_and_foreground_owner_with_con
                 "durable-wake",
                 Some(&effective_coordinates),
                 control,
+                &graph,
             )? {
                 let next_key = recovery_work_key_for_item(db, &next)?.canonical_key();
                 if !terminal_halted_work.contains(&next_key) {
@@ -3632,6 +4120,14 @@ fn validate_dispatch_contract(item: &DesiredWork) -> anyhow::Result<()> {
             );
             Ok(())
         }
+        AutomaticRunKind::Nir1GraphIndexBuild => {
+            anyhow::ensure!(
+                item.work_key == NIR1_GRAPH_INDEX_BUILD_WORK_KEY
+                    && item.semantic_epoch_id.is_some(),
+                "NEX_MAINTENANCE_UNKNOWN_NIR1_GRAPH_WORK_KEY: Graph Index build work must use its canonical key and a Semantic Epoch"
+            );
+            Ok(())
+        }
     }
 }
 
@@ -3640,12 +4136,72 @@ fn dispatch_enabled_work(
     item: &DesiredWork,
     coordinates: Option<&MaintenanceContractCoordinates>,
     control: Option<&MaintenanceCycleControl<'_>>,
+    graph: &Nir1GraphCycleContext<'_>,
 ) -> anyhow::Result<MaintenanceDispatchOutcome> {
     validate_dispatch_contract(item)?;
     // This adapter uses the exact Database supplied by the live
     // WorkspaceAuthority. It owns its transaction phases but never opens a
     // second filesystem connection.
-    super::maintenance_route_registry::dispatch_enabled_work(db, item, coordinates, control)
+    super::maintenance_route_registry::dispatch_enabled_work(db, item, coordinates, control, graph)
+}
+
+/// Test-only interposition after one automatic adapter has durably committed
+/// its terminal (completed) Run and before the cycle continues, keyed by the
+/// [`Database`] the cycle runs on. A hook may perform a side effect (cancel the
+/// attempt, occupy the connection) or return an ordinary error, which the
+/// cycle then returns exactly like a failed follow-up discovery. The seam is
+/// compiled only for tests and the cross-crate test-support feature.
+#[cfg(any(test, feature = "workspace-maintenance-test-support"))]
+pub mod post_commit_race_for_test {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use crate::Database;
+
+    type Hook = Box<dyn FnOnce(&Database) -> anyhow::Result<()> + Send>;
+
+    static HOOKS: Mutex<BTreeMap<usize, Hook>> = Mutex::new(BTreeMap::new());
+
+    fn key(db: &Database) -> usize {
+        db as *const Database as usize
+    }
+
+    fn hooks() -> std::sync::MutexGuard<'static, BTreeMap<usize, Hook>> {
+        HOOKS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Keeps the hook armed; dropping it (also on a test panic) removes a
+    /// hook that has not fired.
+    #[must_use = "the hook is removed when this guard drops"]
+    pub struct ArmedPostCommitRace {
+        key: usize,
+    }
+
+    impl Drop for ArmedPostCommitRace {
+        fn drop(&mut self) {
+            hooks().remove(&self.key);
+        }
+    }
+
+    /// Run `hook` once, after the next adapter commit of a cycle on `db`.
+    pub fn arm(
+        db: &Database,
+        hook: impl FnOnce(&Database) -> anyhow::Result<()> + Send + 'static,
+    ) -> ArmedPostCommitRace {
+        let key = key(db);
+        hooks().insert(key, Box::new(hook));
+        ArmedPostCommitRace { key }
+    }
+
+    pub(super) fn fire(db: &Database) -> anyhow::Result<()> {
+        let hook = hooks().remove(&key(db));
+        match hook {
+            Some(hook) => hook(db),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Classify foreground/no-wait contention as a transient queue outcome.  It
@@ -3663,7 +4219,7 @@ fn is_maintenance_connection_cleanup_failure(error: &anyhow::Error) -> bool {
         || error_chain_contains(error, "NEX_MAINTENANCE_CONNECTION_UNUSABLE")
 }
 
-fn is_maintenance_control_or_cleanup_error(error: &anyhow::Error) -> bool {
+pub(crate) fn is_maintenance_control_or_cleanup_error(error: &anyhow::Error) -> bool {
     is_transient_maintenance_preemption(error)
         || (!super::source_revision::is_validation_capacity_exceeded(error)
             && (is_validation_terminated(error)
@@ -3672,7 +4228,7 @@ fn is_maintenance_control_or_cleanup_error(error: &anyhow::Error) -> bool {
         || error_chain_contains(error, "NIR1_MAINTENANCE_CONNECTION_")
 }
 
-fn error_chain_contains(error: &anyhow::Error, marker: &str) -> bool {
+pub(crate) fn error_chain_contains(error: &anyhow::Error, marker: &str) -> bool {
     error
         .chain()
         .any(|cause| cause.to_string().contains(marker))
@@ -3740,7 +4296,7 @@ impl DesiredWork {
         Self::new_with_epoch(project_id, run_kind, work_key, None, reason)
     }
 
-    fn new_with_epoch(
+    pub(crate) fn new_with_epoch(
         project_id: impl Into<String>,
         run_kind: AutomaticRunKind,
         work_key: impl Into<String>,
@@ -3939,6 +4495,10 @@ pub fn decide_execution(
         AutomaticRunKind::Backfill => MaintenanceExecutionDecision::ExecuteBackfill,
         AutomaticRunKind::Verify => MaintenanceExecutionDecision::ExecuteVerify,
         AutomaticRunKind::RebuildDerived => MaintenanceExecutionDecision::ExecuteRebuildDerived,
+        // Never planned from a wire trigger; only the gated cycle owns it.
+        AutomaticRunKind::Nir1GraphIndexBuild => MaintenanceExecutionDecision::Deferred {
+            reason: "nir1-graph-index-build-cycle-internal".to_string(),
+        },
     }
 }
 
@@ -4878,6 +5438,9 @@ mod tests {
             AutomaticRunKind::Backfill => LEGACY_BACKFILL_WORK_KEY.to_owned(),
             AutomaticRunKind::Verify => format!("{VERIFY_WORK_KEY_PREFIX}{epoch_id}"),
             AutomaticRunKind::RebuildDerived => REBUILD_DERIVED_WORK_KEY.to_owned(),
+            AutomaticRunKind::Nir1GraphIndexBuild => {
+                unreachable!("the gated Graph Index build is ledgerless")
+            }
         };
         WorkKey::new_for_epoch("project-1", kind, work_key, epoch_id).expect("recovery work")
     }
@@ -4893,6 +5456,9 @@ mod tests {
                 format!(r#"{{"verifyContractVersion":"{VERIFY_CONTRACT_VERSION}"}}"#)
             }
             AutomaticRunKind::RebuildDerived => "{}".to_string(),
+            AutomaticRunKind::Nir1GraphIndexBuild => {
+                unreachable!("the gated Graph Index build is ledgerless")
+            }
         }
     }
 
@@ -4901,6 +5467,9 @@ mod tests {
             AutomaticRunKind::Backfill => "maintenance-backfill",
             AutomaticRunKind::Verify => "maintenance-dependency-verify",
             AutomaticRunKind::RebuildDerived => "maintenance-semantic-index-rebuild",
+            AutomaticRunKind::Nir1GraphIndexBuild => {
+                unreachable!("the gated Graph Index build is ledgerless")
+            }
         }
     }
 
@@ -6061,6 +6630,106 @@ mod tests {
     }
 
     #[test]
+    fn preempted_foreground_marker_does_not_consume_the_barrier_slot() {
+        let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
+        db.migrate().expect("migrate database");
+        let config = NarrativeMaintenanceCiConfig {
+            is_packaged: false,
+            ci: "true".to_string(),
+            owner_token: NARRATIVE_MAINTENANCE_PRODUCT_JOURNEY_OWNER_TOKEN.to_string(),
+            fault: None,
+            trigger: Some(NarrativeMaintenanceCiTrigger::ForegroundWorkspaceWake),
+            setup: None,
+            freshness_hold_project_id: None,
+            product_journey_barrier_id: Some("barrier-1".to_string()),
+            correlation: Some("correlation-1".to_string()),
+        };
+        let binding = MaintenanceWorkspaceBinding {
+            authority_id: "authority:workspace-1".to_string(),
+            generation: 1,
+        };
+        let work = DesiredWork::new(
+            "project-1",
+            AutomaticRunKind::Backfill,
+            LEGACY_BACKFILL_WORK_KEY,
+            "workspace-opened",
+        )
+        .expect("desired work");
+        let marker = config
+            .foreground_marker(&work, &binding)
+            .expect("foreground marker");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, title) VALUES ('project-1', 'Project')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO narrative_semantic_epochs
+                    (id, project_id, epoch_number, reason, created_at)
+                 VALUES ('epoch-1', 'project-1', 0, 'initial',
+                         '2026-01-01T00:00:00.000Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed project authority");
+        let create_marked_run = || -> String {
+            with_system_work_marker(Some(marker.clone()), || {
+                db.with_conn(|conn| {
+                    create_system_run_in_tx(
+                        conn,
+                        "project-1",
+                        "backfill",
+                        "epoch-1",
+                        LEGACY_BACKFILL_WORK_KEY,
+                        &json!({ "phase": "foreground-test" }),
+                        "sha256:test",
+                        SystemRunWorkKeyReuse::None,
+                        None,
+                    )
+                })
+            })
+            .expect("insert marked Run")["runId"]
+                .as_str()
+                .expect("Run id")
+                .to_string()
+        };
+        let terminalize = |run_id: &str, status: &str, reason: &str| {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE narrative_extraction_runs
+                        SET status = ?1, terminal_reason_code = ?2,
+                            completed_at = started_at
+                      WHERE id = ?3",
+                    params![status, reason, run_id],
+                )?;
+                Ok(())
+            })
+            .expect("terminalize marked Run");
+        };
+
+        let preempted = create_marked_run();
+        terminalize(
+            &preempted,
+            "cancelled",
+            MAINTENANCE_CONNECTION_PREEMPTED_CODE,
+        );
+        assert!(
+            find_running_foreground_system_work_slot(&db, &config, &binding)
+                .expect("slot lookup")
+                .is_none(),
+            "a Run cancelled by connection preemption must leave the marker for its replacement"
+        );
+
+        let interrupted = create_marked_run();
+        terminalize(&interrupted, "cancelled", "NEX_MAINTENANCE_INTERRUPTED");
+        let slot = find_running_foreground_system_work_slot(&db, &config, &binding)
+            .expect("slot lookup")
+            .expect("any other terminal marked Run still consumes the slot");
+        assert_eq!(slot.run_id, interrupted);
+    }
+
+    #[test]
     fn foreground_verify_stays_running_until_exact_release_then_seals_skip_evidence() {
         let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
         db.migrate().expect("migrate database");
@@ -6154,7 +6823,7 @@ mod tests {
             report_digest: Some(outcome.report_digest),
         };
         let decision = db
-            .with_conn(|conn| evaluate_completed_run_skip(conn, &expected))
+            .with_conn_mut(|conn| evaluate_completed_run_skip(conn, &expected))
             .expect("evaluate released Verify evidence");
         assert!(matches!(decision, CompletedRunSkipDecision::Skip { .. }));
 
@@ -6919,7 +7588,7 @@ mod tests {
         let preempt_verify_for_hook = Arc::clone(&preempt_verify);
         let preempted_for_hook = Arc::clone(&preempted);
         let waiters_for_hook = Arc::clone(&db.foreground_connection_waiters);
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             conn.authorizer(Some(move |context: AuthContext<'_>| {
                 if matches!(
                     context.action,
@@ -6990,7 +7659,7 @@ mod tests {
                 .fetch_sub(1, Ordering::SeqCst);
         }
         let (completed_backfills, verify_runs) = db
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
                 assert!(conn.is_autocommit(), "preemption must roll back its phase");
                 conn.query_row(
@@ -7455,7 +8124,7 @@ mod tests {
 
         let select_count = Arc::new(AtomicUsize::new(0));
         let select_count_for_hook = Arc::clone(&select_count);
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             conn.authorizer(Some(move |context: AuthContext<'_>| {
                 if matches!(context.action, AuthAction::Select) {
                     select_count_for_hook.fetch_add(1, Ordering::SeqCst);

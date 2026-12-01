@@ -10,9 +10,13 @@ import path from "node:path";
 import { realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 
-import { app, dialog, safeStorage } from "electron";
+import { BrowserWindow, app, dialog, safeStorage, webContents } from "electron";
 
-import { getBackend, initBackend } from "./backend.js";
+import {
+  getBackend,
+  getBackendConstructionFailure,
+  initBackend,
+} from "./backend.js";
 import { createCliAiManager } from "./cliAi.js";
 import { createCodexAppServerManager } from "./codexAppServer/manager.js";
 import { readPersistedCodexAppServerSettings } from "./codexAppServer/persistedSettings.js";
@@ -23,21 +27,69 @@ import {
   broadcastMainEvent,
   registerEventBus,
   refreshWorkspaceLifecycleView,
+  sendAiStreamTerminalToWindow,
   setBackendEventEgressGate,
   sendBackendEventToWindow,
   sendMainEventToWindow,
 } from "./events.js";
+import { shouldRegisterAppProtocol } from "./devRendererUrl.js";
+import { installProductDownloadGuard } from "./downloadGuardElectron.js";
 import { createExternalMountManager } from "./externalMount.js";
 import { registerImeShutdown } from "./imeShutdown.js";
-import { registerIpcRouter } from "./ipc.js";
+import {
+  parseBodyDeclarationCiSeam,
+  startBodyDeclarationCiSeam,
+} from "./bodyDeclarationCiSeam.js";
+import {
+  agentAuthorityRequestId,
+  consumeAndBindAgentAuthorityCapability,
+  issueAgentAuthorityCapabilitiesForSender,
+  nir1LocalGenerationLaunchFromApp,
+  registerIpcRouter,
+} from "./ipc.js";
+import type { CommandArgs } from "./ipc.js";
+import { createMastraAgentLoader } from "./mastraAgentLoader.js";
+import {
+  createMainO200kTokenizer,
+  resolveMainTokenizerAssetPaths,
+} from "./mastraRead/o200kTokenizer.js";
+import {
+  openMastraAgentTurnGate,
+  parseMastraAgentTurnCiSeam,
+} from "./mastraAgentTurnGate.js";
+import { createMastraTurnOwner } from "./mastraTurnOwner.js";
+import {
+  createMainGrantController,
+  createMainGrantInFlight,
+} from "./mainGrant.js";
+import { createAiStreamTerminalTracker } from "./aiStreamTerminals.js";
+import {
+  createProfileActivationController,
+  createProfileEgressStatusNotifier,
+} from "./profileActivation.js";
+import {
+  parseProfileActivationCiSeam,
+  startProfileActivationCiSeam,
+} from "./profileActivationCiSeam.js";
 import { buildKeyStoreShellHandlers, createKeyStore } from "./keyStore.js";
-import { createLicenseValidationScheduler } from "./licenseValidation.js";
+import {
+  createLicenseValidationScheduler,
+  shouldStartLicenseValidation,
+} from "./licenseValidation.js";
+import {
+  createModelCapabilityRuntime,
+  resolveBundledSnapshotPath,
+} from "./modelCapabilityRuntime.js";
 import { createNarrativeFreshnessScheduler } from "./narrativeFreshness.js";
 import { bootstrapNarrativeMaintenance } from "./narrativeMaintenanceBootstrap.js";
 import {
   createNarrativeMaintenanceQuitFinalizer,
   runIndependentShutdownCleanups,
 } from "./narrativeMaintenanceShutdown.js";
+import {
+  createUnsavedEditsGuard,
+  showUnsavedFatalExitDialog,
+} from "./unsavedEditsGuard.js";
 import type { NarrativeMaintenanceTriggerCoordinator } from "./narrativeMaintenanceTriggers.js";
 import { configureLinuxGraphics } from "./linuxGraphics.js";
 import { createMozkeyInstallerManager } from "./mozkeyInstaller.js";
@@ -51,15 +103,26 @@ import {
   registerAppProtocolHandler,
   registerAppProtocolScheme,
 } from "./protocol.js";
+import { getDefaultProfileDataGuard } from "./profileDataGuardDefault.js";
+import { createRendererContainment } from "./rendererContainmentStartup.js";
 import { showSavePathDialog } from "./shellCommands.js";
-import { configureAppUserData } from "./userData.js";
+import {
+  configureAppUserData,
+  defaultUserDataDirectoriesForApp,
+} from "./userData.js";
 import {
   createElectronUpdaterManager,
   resolveElectronUpdaterAvailability,
 } from "./updater.js";
 import { createVivliostyleManager } from "./vivliostyle.js";
-import { createMainWindow, getWindow } from "./windows.js";
+import {
+  createMainWindow,
+  getWindow,
+  resetWindowTitles,
+  setWindowTitleLock,
+} from "./windows.js";
 import { createProfileEgressGate } from "./profileEgress.js";
+import type { MainIssuedCallerIdentity } from "./profileEgress.js";
 import {
   applySessionPermissionPolicy,
   registerSecurityHandlers,
@@ -115,7 +178,13 @@ async function initializeNarrativeMaintenanceStartup(
     // D2a is the first main/native boundary after backend construction. It
     // must complete before CI seams, workspace events, schedulers, or a
     // renderer can publish profile plaintext.
-    const profileEgress = await createProfileEgressGate(initializedBackend);
+    // R-7: an unreadable profile state file stops the Backend's construction;
+    // the gate keeps that closed reason (not the message) for the renderer.
+    const profileEgress = await createProfileEgressGate(initializedBackend, {
+      backendConstructionFailure: initializedBackend
+        ? null
+        : getBackendConstructionFailure(),
+    });
     setBackendEventEgressGate(profileEgress);
     // The product-journey seam is deliberately configured at this one startup
     // point: after native initialization, before any scheduler can observe a
@@ -194,6 +263,15 @@ const configuredUserDataDir = configureAppUserData(app);
 // dev（ELECTRON_RENDERER_URL あり）でも登録自体は無害 — ハンドラは本番のみ。
 registerAppProtocolScheme();
 
+// NC-1（K3/3）: renderer の外向き通信を Main の network 層で塞ぐ。`app://bundle` を
+// 読む起動（packaged は常に。dev server を読む非 packaged の起動だけ除く）にだけ適用し、
+// 除くときは policy の handler も登録しない。`host-resolver-rules` は ready の前にしか
+// 当てられない。
+const rendererContainment = shouldRegisterAppProtocol()
+  ? createRendererContainment()
+  : null;
+rendererContainment?.appendResolverSwitch();
+
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 
 if (!gotSingleInstanceLock) {
@@ -224,17 +302,25 @@ if (!gotSingleInstanceLock) {
   });
 
   registerSecurityHandlers(app);
+  // NC-1: 最初の webContents が作られる前に、全 webContents への policy の handler を登録する。
+  rendererContainment?.registerWebContentsPolicy();
 
   void app.whenReady().then(async () => {
     performance.mark("grimodex:electron-when-ready");
+    // NC-1: default session の最初の接触。listener → setProxy → closeAllConnections →
+    // 自己確認を 5 秒の共有の期限で包み、(A)(B) の接触と initBackend と最初の窓より前に
+    // 完了させる。失敗は固定コードを stderr に出して app.quit() し、窓を作らない。
+    if (rendererContainment && !(await rendererContainment.start())) return;
     // Migration / audit metadata must see the desktop app version, not the
     // grimodex-db crate version. Prefer an explicit override when present.
     const { resolveAppVersion } = await import("./shellCommands.js");
     process.env.GRIMODEX_APP_VERSION ??= resolveAppVersion();
     applySessionPermissionPolicy();
+    // SF-1: Chromium の download の保存先を、書く前に検査する。
+    installProductDownloadGuard();
     // 本番ロード（§8 S8）: vite build 成果物 dist/ を app://bundle/ で配信。
     // main.cjs は <repo>/dist-electron/ に出るため dist は 1 つ上の隣。
-    if (!process.env.ELECTRON_RENDERER_URL) {
+    if (shouldRegisterAppProtocol()) {
       registerAppProtocolHandler(path.join(__dirname, "..", "dist"));
     }
     const startup = await initializeNarrativeMaintenanceStartup(
@@ -248,10 +334,29 @@ if (!gotSingleInstanceLock) {
       narrativeMaintenanceCiHeldFreshnessWriter,
     } = startup;
     setExternalEgressGate(() => profileEgress.assertExternalUrl());
-    const backend = wrapBackendForProductJourneyAi(
-      initializedBackend,
-      shouldUseProductJourneyAi({ isPackaged: app.isPackaged }),
+    // restricted（unavailable を含む）の間は、renderer の document.title を窓の
+    // title に反映しない。
+    setWindowTitleLock(
+      () => profileEgress.restricted || profileEgress.unavailable,
     );
+    // モデル能力の registry の写し（PR-C2）。「モデル情報の自動更新」を AiSettings の往復に載せるため、
+    // backend をここで包む（以降の `backend` はこの包んだもの）。取得 scheduler と読み取り専用の IPC もここ。
+    const modelCapability = createModelCapabilityRuntime({
+      // 取得は packaged のときだけ（updater と同じ app.isPackaged の gating）。
+      isPackaged: app.isPackaged,
+      userDataDir: configuredUserDataDir,
+      bundledPath: resolveBundledSnapshotPath({
+        isPackaged: app.isPackaged,
+        resourcesPath: process.resourcesPath,
+        mainDir: __dirname,
+      }),
+      backend: wrapBackendForProductJourneyAi(
+        initializedBackend,
+        shouldUseProductJourneyAi({ isPackaged: app.isPackaged }),
+      ),
+      profile: profileEgress,
+    });
+    const backend = modelCapability.backend;
     // Phase 4: final Tauri releaseのOS keyringかsafeStorageへ、1回だけ
     // copyする。旧keyringはrollback用に残し、plaintextはmainから出さない。
     // 全キーの暗号化・復号検証が成功するまでmarker/暗号文を確定しない。
@@ -301,7 +406,13 @@ if (!gotSingleInstanceLock) {
     // マネージャを 1 個生成し、その shell コマンドハンドラを invoke ルーターへ
     // 注入する。watcher イベントは backend event として全窓へ配信（external-mount://
     // の全窓 broadcast 契約）。
-    const externalMount = createExternalMountManager(broadcastBackendEvent);
+    const externalMount = createExternalMountManager(broadcastBackendEvent, {
+      // SF-1: profile data directory に重なる root と対象を拒否する。
+      profileDataGuard: getDefaultProfileDataGuard(),
+      // E-3: restricted（unavailable を含む）の間は read／write／mtime を .md に限る。
+      isProfileRestricted: () =>
+        profileEgress.restricted || profileEgress.unavailable,
+    });
     // CLI AI（バッチ3c）: active child / abort / process-tree kill を invoke を跨いで
     // 共有する単一 manager。イベントは固定 cli:stream-* を全窓へ配信する。
     const cliAi = createCliAiManager(broadcastBackendEvent, {
@@ -488,26 +599,104 @@ if (!gotSingleInstanceLock) {
       backend,
       broadcastBackendEvent,
       {
-        startEnabled: !profileEgress.restricted && !profileEgress.unavailable,
+        startEnabled: shouldStartLicenseValidation(profileEgress),
       },
     );
     // D2a activation is main-owned: close and drain all main-owned external
-    // transports before Native persists the restricted profile state. These
-    // callbacks never cross the renderer/preload contract.
+    // transports before Native persists the restricted profile state (stage
+    // 3, bounded). These callbacks never cross the renderer/preload contract.
+    // The license check is not a participant: it keeps running (L-1, D-8);
+    // Native picks the restricted client from the reservation on.
+    // Mastra agent turn owner (MP-3c, DR-MP3-11, -12, -13). It reads the same
+    // launch facts as the router's gate (one read, shared), so a launch the
+    // gate keeps closed never loads the runtime: the loader refuses first. The
+    // owner is created in every launch (it holds no turn and no runtime until a
+    // start reaches it, which only an open gate allows).
+    const mastraAgentTurnLaunch = nir1LocalGenerationLaunchFromApp();
+    const mastraAgentTurnOpen = openMastraAgentTurnGate({
+      seam: parseMastraAgentTurnCiSeam(mastraAgentTurnLaunch),
+      isPackaged: mastraAgentTurnLaunch.isPackaged,
+    });
+    const mastraAgentLoader = createMastraAgentLoader({
+      isOpen: () => mastraAgentTurnOpen,
+    });
+    const mastraTurnOwner = createMastraTurnOwner({
+      open: mastraAgentTurnOpen,
+      backend,
+      tokenizer: createMainO200kTokenizer(() =>
+        resolveMainTokenizerAssetPaths({
+          isPackaged: app.isPackaged,
+          resourcesPath: process.resourcesPath,
+          mainDir: __dirname,
+        }),
+      ),
+      secrets: keyStore,
+      profile: profileEgress,
+      loadRuntime: () => mastraAgentLoader.load(),
+      loadReadBindings: () => import("./mastraTurnReadBindings.js"),
+      issueWriteCapabilities: (
+        senderId,
+        args,
+        response,
+        writer,
+        identity,
+        deferActivation,
+      ) =>
+        issueAgentAuthorityCapabilitiesForSender(
+          senderId,
+          args as unknown as CommandArgs,
+          response,
+          writer,
+          identity as MainIssuedCallerIdentity,
+          deferActivation,
+        ),
+      agentAuthorityRequestId,
+      bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+      appVersion: app.getVersion(),
+      log: (level, message) => {
+        console[level](`[mastra-turn-owner] ${message}`);
+      },
+    });
     if (!profileEgress.unavailable) {
-      profileEgress.registerMainEgressParticipant("cli-ai", () =>
-        cliAi.quiesceForProfileEgress(),
+      // The turn owner is an egress participant: quiesce closes admission,
+      // aborts what is reserved, and waits (inside the 30 s frame) for each
+      // turn's terminal row, before Native persists the restriction.
+      profileEgress.registerMainEgressParticipant(
+        "mastra-turn-owner",
+        (context) => mastraTurnOwner.quiesceForProfileEgress(context),
+        () => mastraTurnOwner.forceStopForProfileEgress(),
       );
-      profileEgress.registerMainEgressParticipant("codex-app-server", () =>
-        codexApp.quiesceForProfileEgress(),
+      profileEgress.registerMainEgressParticipant(
+        "cli-ai",
+        () => cliAi.quiesceForProfileEgress(),
+        () => cliAi.disposeAll(),
       );
-      profileEgress.registerMainEgressParticipant("license-validation", () =>
-        licenseValidation.quiesceForProfileEgress(),
+      profileEgress.registerMainEgressParticipant(
+        "codex-app-server",
+        () => codexApp.quiesceForProfileEgress(),
+        () => codexApp.dispose(),
       );
-      profileEgress.registerMainEgressParticipant("vivliostyle", () =>
-        vivliostyle.quiesceForProfileEgress(),
+      profileEgress.registerMainEgressParticipant(
+        "vivliostyle",
+        () => vivliostyle.quiesceForProfileEgress(),
+        () => vivliostyle.disposeAll(),
       );
     }
+    // DA-2 (DR-DA2-17, DR-DA2-18): the activation's notices. Stage 2 resets
+    // every window title to the product name and ends the streams in flight
+    // with a typed terminal; every change reaches every window as a closed
+    // state; becoming unavailable stops the periodic license check (P2-4).
+    const aiStreamTerminals = createAiStreamTerminalTracker({
+      send: sendAiStreamTerminalToWindow,
+    });
+    profileEgress.onStatusChange(
+      createProfileEgressStatusNotifier({
+        resetWindowTitles,
+        terminateAiStreams: () => aiStreamTerminals.terminateAll(),
+        disposeLicenseValidation: () => licenseValidation.dispose(),
+        broadcast: broadcastMainEvent,
+      }),
+    );
     let narrativeMaintenanceTriggers: NarrativeMaintenanceTriggerCoordinator | null =
       null;
     const narrativeFreshness = createNarrativeFreshnessScheduler(backend, {
@@ -536,6 +725,8 @@ if (!gotSingleInstanceLock) {
       bootstrapNarrativeMaintenance(backend, narrativeMaintenanceCiSeam);
     narrativeMaintenanceTriggers = coordinator;
     licenseValidation.start();
+    // packaged のときだけ、初回の取得は 30 秒後の背景（起動・描画を待たせない）。設定が無効なら cache を削除する。
+    modelCapability.start();
     if (!shouldDisableNarrativeFreshnessForLaunch(narrativeMaintenanceCiSeam)) {
       narrativeFreshness.start();
     }
@@ -546,7 +737,22 @@ if (!gotSingleInstanceLock) {
     // lifecycle shutdown so Native cannot enter Transition while the
     // renderer still needs its workspace authority to flush.
     let rendererTeardown: Promise<void> = Promise.resolve();
+    // PUB-G #36 (DR-PUBG-36-1): each window reports whether it still holds
+    // unsaved edits; a fatal shutdown failure asks before it calls exit(1).
+    const unsavedEditsGuard = createUnsavedEditsGuard({
+      isOwnerAlive: (ownerId) => {
+        const target = webContents.fromId(ownerId);
+        return target !== undefined && !target.isDestroyed();
+      },
+      liveWindowCount: () =>
+        BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed())
+          .length,
+      confirm: () => showUnsavedFatalExitDialog(dialog),
+      notifyRetained: (ownerId, channel, payload) =>
+        sendMainEventToWindow(ownerId, channel, payload),
+    });
     const quitFinalizer = createNarrativeMaintenanceQuitFinalizer({
+      confirmFatalExit: () => unsavedEditsGuard.confirmBeforeFatalExit(),
       dispose: async () => {
         // Native shutdown observes Open/Restore through the shared lifecycle
         // owner. Always issue that idempotent request even when the scheduler
@@ -583,11 +789,18 @@ if (!gotSingleInstanceLock) {
             () => undefined,
             (error) => error,
           );
+        // The Mastra turn owner ends its turns (their ambiguous terminals are
+        // written while the workspace is still open) before Native's shutdown;
+        // bounded by T_quit, idempotent, never rejects (DR-MP3-13).
+        const mastraResult = Promise.resolve().then(() =>
+          mastraTurnOwner.shutdown(),
+        );
         const nativeResult = Promise.all([
           rendererTeardown,
           coordinatorResult,
           schedulerResult,
           freshnessResult,
+          mastraResult,
         ])
           .then(() => backend?.shutdownWorkspaceLifecycle?.())
           .then(
@@ -632,12 +845,16 @@ if (!gotSingleInstanceLock) {
           () => vivliostyle.disposeAll(),
           () => updater.dispose(),
           () => licenseValidation.dispose(),
+          // 待ちは短い上限つきで、reject しない（失敗は fatal exit の判断に混ぜない）。
+          () => modelCapability.dispose(),
           () => narrativeFreshness.dispose(),
           () => narrativeMaintenanceTriggers?.dispose(),
           () => narrativeMaintenanceCiHeldFreshnessWriter?.dispose(),
           () => cliAi.disposeAll(),
           () => codexApp.dispose(),
           () => externalMount.disposeAll(),
+          // The same call as dispose's (idempotent), for a quit that reaches here without it.
+          () => mastraTurnOwner.shutdown(),
         ]),
       quit: () => app.quit(),
       exit: (code) => {
@@ -648,6 +865,9 @@ if (!gotSingleInstanceLock) {
       },
     });
     app.on("will-quit", (event) => {
+      // DA-2 (L-3): an activation still in stage 2 or 3 does not go on to
+      // Native's stages 4 and 5 once the app is quitting.
+      profileEgress.noteAppQuitting();
       // The finalizer vetoes the current quit synchronously, then waits for a
       // validated Native terminal receipt before releasing the rest of the
       // process teardown. Reentrant will-quit events only observe the same
@@ -664,7 +884,47 @@ if (!gotSingleInstanceLock) {
       ...updater.handlers,
       ...mozkeyInstaller.handlers,
       ...mcpConfigHandlers,
+      ...modelCapability.handlers,
     };
+    // MG-1: Main's one-time confirmation. The pre-publication gate is closed
+    // in every launch except an unpackaged `CI=true` evaluation launch that
+    // carries the public owner token and a per-launch nonce; only that seam
+    // opens it (once, here) and replaces the dialog's display and press.
+    const bodyDeclarationCiSeam = await startBodyDeclarationCiSeam({
+      seam: parseBodyDeclarationCiSeam(process.env, {
+        isPackaged: app.isPackaged,
+      }),
+      backend,
+      isPackaged: app.isPackaged,
+      userDataDir: configuredUserDataDir,
+    });
+    // DA-2 (DR-DA2-10): the profile activation's journey seam. Inert unless
+    // unpackaged, `CI=true`, the public owner token, a nonce, a response and
+    // the journey's own userData (an override that is neither the
+    // development nor the product data directory); only then is the `profile-activation` entry
+    // opened, once, and the dialog replaced.
+    const profileActivationCiSeam = startProfileActivationCiSeam({
+      seam: parseProfileActivationCiSeam(process.env, {
+        isPackaged: app.isPackaged,
+        userDataDir: configuredUserDataDir,
+        defaultUserDataDirs: defaultUserDataDirectoriesForApp(app),
+      }),
+      backend,
+      isPackaged: app.isPackaged,
+    });
+    // One in-flight confirmation for the whole process, whatever its kind.
+    const mainGrantInFlight = createMainGrantInFlight();
+    const mainGrant = createMainGrantController({
+      backend,
+      confirm: bodyDeclarationCiSeam?.confirm,
+      inFlight: mainGrantInFlight,
+    });
+    const profileActivation = createProfileActivationController({
+      backend,
+      gate: profileEgress,
+      inFlight: mainGrantInFlight,
+      confirm: profileActivationCiSeam?.confirm,
+    });
     const codexOwnerLifecycleBound = new Set<number>();
     registerIpcRouter(
       backend,
@@ -682,6 +942,9 @@ if (!gotSingleInstanceLock) {
         return {
           ...sharedShellHandlers,
           ...(win ? codexApp.handlersForOwner(win.webContents.id) : {}),
+          ...(win
+            ? unsavedEditsGuard.handlersForOwner(win.webContents.id)
+            : {}),
         };
       },
       keyStore,
@@ -691,6 +954,13 @@ if (!gotSingleInstanceLock) {
       licenseValidation,
       narrativeMaintenance ?? undefined,
       narrativeFreshness,
+      mainGrant,
+      profileActivation,
+      aiStreamTerminals,
+      mastraAgentTurnLaunch,
+      mastraTurnOwner,
+      // DR-A3-23: keep recording closed until PR 5 and the author approves enabling it.
+      { enabled: false },
     );
     // TSFn 配線（backend.onEvent → 全窓 broadcast）を含む（§7.1、S7）。
     // 登録時に flush される backend:ready は窓生成前のため renderer には
@@ -701,6 +971,9 @@ if (!gotSingleInstanceLock) {
       (channel, payload) => {
         narrativeFreshness.handleBackendEvent(channel, payload);
         narrativeMaintenanceTriggers?.handleBackendEvent(channel, payload);
+        // A replaced workspace binding ends the Mastra turns whose identity
+        // is no longer issued (the profile gate has observed the event first).
+        mastraTurnOwner.handleBackendEvent(channel, payload);
         if (channel === "workspace:opened") {
           void codexApp.handleWorkspaceChanged();
         }

@@ -3,7 +3,7 @@
  * review ロールのモデル/プロバイダ override を反映する。scene は storyContext を注入。
  */
 
-import { getPromptCatalog } from "@/prompts/index";
+import { loadPostEffectPrompts } from "@/prompts/index";
 import { resolveRoleSendOverride } from "@/features/chat/modelRouting";
 import {
   appendKouetsuGuidance,
@@ -46,7 +46,7 @@ export async function runReviewCheck(
     api_variant_override: ov.apiVariant,
     endpoint_id_override: ov.endpointId,
   };
-  const reviewSystem = getPromptCatalog(lang).postEffect.reviewSystem;
+  const reviewSystem = (await loadPostEffectPrompts(lang)).reviewSystem;
 
   if (scope.type === "scene") {
     const storyContext = selectStoryContext(

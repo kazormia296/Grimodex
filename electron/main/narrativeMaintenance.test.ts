@@ -158,6 +158,97 @@ describe("narrative maintenance scheduler", () => {
     expect(exit).toHaveBeenCalledExactlyOnceWith(86);
   });
 
+  it("exits the interrupted process without Electron environment teardown by default", async () => {
+    const binding = { authorityId: "authority-1", generation: 7 };
+    const ack: Parameters<
+      typeof scheduleNarrativeMaintenanceProcessInterruption
+    >[1] = {
+      status: "ci-process-interruption-pending",
+      fault: "process-interruption",
+      runId: "run-1",
+      authorityId: binding.authorityId,
+      generation: binding.generation,
+    };
+    const reallyExit = vi.fn();
+    const processExit = vi.fn();
+    const processLike = process as unknown as {
+      reallyExit?: unknown;
+      exit: unknown;
+    };
+    const savedReallyExit = processLike.reallyExit;
+    const savedExit = processLike.exit;
+    processLike.reallyExit = reallyExit;
+    processLike.exit = processExit;
+    try {
+      const scheduled: Array<() => void> = [];
+      const pending = scheduleNarrativeMaintenanceProcessInterruption(
+        { getNarrativeMaintenanceWorkspaceBinding: () => binding },
+        ack,
+        binding,
+        () => true,
+        (callback) => {
+          scheduled.push(callback);
+        },
+      );
+      expect(scheduled).toHaveLength(1);
+      scheduled[0]?.();
+      await expect(pending).resolves.toBe(true);
+      // app.exit 相当の process.exit は環境の解放で async N-API の resolver を
+      // env=null で呼び、SIGABRT になる。exit code 86 を保つため通さない。
+      expect(reallyExit).toHaveBeenCalledExactlyOnceWith(86);
+      expect(processExit).not.toHaveBeenCalled();
+    } finally {
+      processLike.reallyExit = savedReallyExit;
+      processLike.exit = savedExit;
+    }
+  });
+
+  it("falls back to process.exit by default when process.reallyExit is unavailable", async () => {
+    const binding = { authorityId: "authority-1", generation: 7 };
+    const ack: Parameters<
+      typeof scheduleNarrativeMaintenanceProcessInterruption
+    >[1] = {
+      status: "ci-process-interruption-pending",
+      fault: "process-interruption",
+      runId: "run-1",
+      authorityId: binding.authorityId,
+      generation: binding.generation,
+    };
+    const processExit = vi.fn();
+    const processLike = process as unknown as {
+      reallyExit?: unknown;
+      exit: unknown;
+    };
+    const hadReallyExit = Object.prototype.hasOwnProperty.call(
+      processLike,
+      "reallyExit",
+    );
+    const savedReallyExit = processLike.reallyExit;
+    const savedExit = processLike.exit;
+    processLike.reallyExit = undefined;
+    processLike.exit = processExit;
+    try {
+      const scheduled: Array<() => void> = [];
+      const pending = scheduleNarrativeMaintenanceProcessInterruption(
+        { getNarrativeMaintenanceWorkspaceBinding: () => binding },
+        ack,
+        binding,
+        () => true,
+        (callback) => {
+          scheduled.push(callback);
+        },
+      );
+      expect(scheduled).toHaveLength(1);
+      scheduled[0]?.();
+      await expect(pending).resolves.toBe(true);
+      expect(processExit).toHaveBeenCalledExactlyOnceWith(86);
+    } finally {
+      if (hadReallyExit) processLike.reallyExit = savedReallyExit;
+      else delete processLike.reallyExit;
+      processLike.exit = savedExit;
+    }
+  });
+
   it("keeps an interruption cycle in flight until the scheduled exit boundary", async () => {
     const binding = { authorityId: "authority-1", generation: 7 };
     const ack: NarrativeMaintenanceCycleResult = {
@@ -3632,6 +3723,210 @@ describe("narrative maintenance scheduler", () => {
     });
   });
 
+  it("DR-BSEAM-1: a B-ROUTE Graph Index wake starts one empty-work cycle bound to the discovery", async () => {
+    const binding = { authorityId: "authority-b-route", generation: 3 };
+    const runNarrativeMaintenanceCycle = vi
+      .fn()
+      .mockResolvedValue(acceptedCycle());
+    const { scheduler } = createScheduler({
+      getNarrativeMaintenanceWorkspaceBinding: () => binding,
+      runNarrativeMaintenanceCycle,
+    });
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(INITIAL_DELAY_MS);
+    expect(runNarrativeMaintenanceCycle).not.toHaveBeenCalled();
+
+    scheduler.requestGraphIndexBuildWakesWithBinding?.(["project-b"], binding);
+    await vi.advanceTimersByTimeAsync(BACKLOG_DELAY_MS);
+    expect(runNarrativeMaintenanceCycle).toHaveBeenCalledOnce();
+    expect(runNarrativeMaintenanceCycle.mock.calls[0]?.[0]).toEqual({
+      work: [],
+      wakeProjectIds: ["project-b"],
+      workspaceBinding: binding,
+    });
+
+    // An accepted wake is consumed: no idle loop of further cycles.
+    await vi.advanceTimersByTimeAsync(IDLE_POLL_INTERVAL_MS * 5);
+    expect(runNarrativeMaintenanceCycle).toHaveBeenCalledOnce();
+
+    expect(() =>
+      scheduler.requestGraphIndexBuildWakesWithBinding?.([" padded "], binding),
+    ).toThrow(/invalid Graph Index wake project/);
+    expect(() =>
+      scheduler.requestGraphIndexBuildWakesWithBinding?.([], binding),
+    ).toThrow(/invalid Graph Index wake project/);
+    await vi.advanceTimersByTimeAsync(IDLE_POLL_INTERVAL_MS);
+    expect(runNarrativeMaintenanceCycle).toHaveBeenCalledOnce();
+  });
+
+  // DR-PUBG-5-19 (F-1). A wake or a work item for a project the workspace
+  // does not have (a stale Graph Index demand, a hasMore continuation or a
+  // completion wake of a project that was deleted meanwhile) ends. Native's
+  // cycle fails with a FOREIGN KEY error for the missing project and, after the
+  // bounded retries, its delivery-failure receipt is refused with
+  // NEX_MAINTENANCE_DELIVERY_FAILURE_PROJECT_MISSING. That refusal is terminal:
+  // the trigger is dropped, not queued again about once a second (4,270 cycles
+  // in an hour of fake time before the fix).
+  const FOREIGN_KEY_FAILURE =
+    "FOREIGN KEY constraint failed\n\nCaused by:\n    Error code 787: constraint failed";
+  const PROJECT_MISSING_RECEIPT =
+    "NEX_MAINTENANCE_DELIVERY_FAILURE_PROJECT_MISSING: project 'gone' does not exist";
+
+  const MISSING_PROJECT_BINDING = {
+    authorityId: "authority-missing-project",
+    generation: 4,
+  };
+
+  it("a Graph Index wake for a project the workspace does not have settles instead of retrying forever", async () => {
+    const binding = MISSING_PROJECT_BINDING;
+    const runNarrativeMaintenanceCycle = vi
+      .fn()
+      .mockRejectedValue(new Error(FOREIGN_KEY_FAILURE));
+    const recordNarrativeMaintenanceDeliveryFailure = vi
+      .fn()
+      .mockRejectedValue(new Error(PROJECT_MISSING_RECEIPT));
+    const { scheduler } = createScheduler({
+      getNarrativeMaintenanceWorkspaceBinding: () => binding,
+      runNarrativeMaintenanceCycle,
+      recordNarrativeMaintenanceDeliveryFailure,
+    });
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(INITIAL_DELAY_MS);
+    scheduler.requestGraphIndexBuildWakesWithBinding?.(["gone"], binding);
+    await vi.advanceTimersByTimeAsync(600_000);
+    // The first attempt and its bounded retries, not one cycle a second.
+    expect(runNarrativeMaintenanceCycle).toHaveBeenCalledTimes(
+      NARRATIVE_MAINTENANCE_MAX_RETRIES + 1,
+    );
+    expect(recordNarrativeMaintenanceDeliveryFailure).toHaveBeenCalledOnce();
+    expect(recordNarrativeMaintenanceDeliveryFailure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope: "wake",
+        projectId: "gone",
+        workspaceBinding: binding,
+      }),
+    );
+    expect(scheduler.getQuiescenceState?.().queueIdle).toBe(true);
+  });
+
+  it("a hasMore continuation for a project deleted meanwhile settles instead of retrying forever", async () => {
+    const binding = MISSING_PROJECT_BINDING;
+    const runNarrativeMaintenanceCycle = vi
+      .fn()
+      .mockResolvedValueOnce(acceptedCycle(true))
+      .mockRejectedValue(new Error(FOREIGN_KEY_FAILURE));
+    const recordNarrativeMaintenanceDeliveryFailure = vi
+      .fn()
+      .mockRejectedValue(new Error(PROJECT_MISSING_RECEIPT));
+    const { scheduler } = createScheduler({
+      getNarrativeMaintenanceWorkspaceBinding: () => binding,
+      runNarrativeMaintenanceCycle,
+      recordNarrativeMaintenanceDeliveryFailure,
+    });
+    scheduler.request(work("project-1", "backfill", "backfill:v2", "open"));
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(INITIAL_DELAY_MS);
+    await vi.advanceTimersByTimeAsync(600_000);
+    // The accepted hasMore cycle, then the continuation wake's first attempt
+    // and its bounded retries.
+    expect(runNarrativeMaintenanceCycle).toHaveBeenCalledTimes(
+      NARRATIVE_MAINTENANCE_MAX_RETRIES + 2,
+    );
+    expect(recordNarrativeMaintenanceDeliveryFailure).toHaveBeenCalledOnce();
+    expect(recordNarrativeMaintenanceDeliveryFailure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope: "wake",
+        projectId: "project-1",
+        workspaceBinding: binding,
+      }),
+    );
+    expect(scheduler.getQuiescenceState?.().queueIdle).toBe(true);
+  });
+
+  it("a work item for a project deleted meanwhile settles instead of retrying forever", async () => {
+    const binding = MISSING_PROJECT_BINDING;
+    const runNarrativeMaintenanceCycle = vi
+      .fn()
+      .mockRejectedValue(new Error(FOREIGN_KEY_FAILURE));
+    const recordNarrativeMaintenanceDeliveryFailure = vi
+      .fn()
+      .mockRejectedValue(new Error(PROJECT_MISSING_RECEIPT));
+    const { scheduler } = createScheduler({
+      getNarrativeMaintenanceWorkspaceBinding: () => binding,
+      runNarrativeMaintenanceCycle,
+      recordNarrativeMaintenanceDeliveryFailure,
+    });
+    scheduler.request(work("gone", "backfill", "backfill:v2", "open"));
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(INITIAL_DELAY_MS);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(runNarrativeMaintenanceCycle).toHaveBeenCalledTimes(
+      NARRATIVE_MAINTENANCE_MAX_RETRIES + 1,
+    );
+    expect(recordNarrativeMaintenanceDeliveryFailure).toHaveBeenCalledOnce();
+    expect(recordNarrativeMaintenanceDeliveryFailure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope: "work",
+        projectId: "gone",
+        workspaceBinding: binding,
+      }),
+    );
+    expect(scheduler.getQuiescenceState?.().queueIdle).toBe(true);
+  });
+
+  it("a refused receipt that is not PROJECT_MISSING keeps retrying a work item and a wake (a transient failure is not terminal)", async () => {
+    const binding = MISSING_PROJECT_BINDING;
+    for (const scope of ["work", "wake"] as const) {
+      for (const refusal of [
+        new Error("SQLITE_BUSY: database is locked"),
+        new Error(
+          "NEX_MAINTENANCE_DELIVERY_FAILURE_INVALID: projectId is required",
+        ),
+        // Only the exact code prefix is terminal.
+        new Error(`wrapped ${PROJECT_MISSING_RECEIPT}`),
+        { status: "workspace-binding-mismatch" },
+      ]) {
+        const runNarrativeMaintenanceCycle = vi
+          .fn()
+          .mockRejectedValue(new Error("NEX_MAINTENANCE_TRANSIENT: busy"));
+        const recordNarrativeMaintenanceDeliveryFailure =
+          refusal instanceof Error
+            ? vi.fn().mockRejectedValue(refusal)
+            : vi.fn().mockResolvedValue(refusal);
+        const { scheduler } = createScheduler({
+          getNarrativeMaintenanceWorkspaceBinding: () => binding,
+          runNarrativeMaintenanceCycle,
+          recordNarrativeMaintenanceDeliveryFailure,
+        });
+        scheduler.start();
+        if (scope === "work") {
+          scheduler.request(
+            work("project-1", "backfill", "backfill:v2", "open"),
+          );
+          await vi.advanceTimersByTimeAsync(INITIAL_DELAY_MS);
+        } else {
+          await vi.advanceTimersByTimeAsync(INITIAL_DELAY_MS);
+          scheduler.requestGraphIndexBuildWakesWithBinding?.(
+            ["project-1"],
+            binding,
+          );
+        }
+        await vi.advanceTimersByTimeAsync(60_000);
+        // The exhausted retries are not a terminal outcome: the trigger stays
+        // queued, its receipt is asked for again and the cycle keeps running.
+        expect(
+          runNarrativeMaintenanceCycle.mock.calls.length,
+          `${scope}: ${String(refusal instanceof Error ? refusal.message : "typed non-ACK")}`,
+        ).toBeGreaterThan(NARRATIVE_MAINTENANCE_MAX_RETRIES + 2);
+        expect(recordNarrativeMaintenanceDeliveryFailure).toHaveBeenCalledWith(
+          expect.objectContaining({ scope }),
+        );
+        expect(scheduler.getQuiescenceState?.().queueIdle).toBe(false);
+        await scheduler.dispose();
+      }
+    }
+  });
+
   it("hasMore keeps a durable backlog wake and invokes the next cycle with an empty batch", async () => {
     const runNarrativeMaintenanceCycle = vi
       .fn()
@@ -4392,6 +4687,295 @@ describe("narrative maintenance scheduler", () => {
     const rendered = renderedWarnings(warn).join("\n");
     expect(rendered).toMatch(/retry exhausted/i);
     expect(rendered).toMatch(/\b(?:error|errors|failed|failure)\b/i);
+  });
+
+  it("retries a normally released Native transient error as a fresh supervised execution", async () => {
+    // Models the Native contract after a post-Join Err whose lifecycle permit
+    // was released normally: the delivery record is terminal with the
+    // `maintenance-native-error` placeholder, the attempt receipt is an
+    // uncancelled interruption with a clean reusable connection, and no
+    // recovery descriptor exists.
+    const binding = {
+      authorityId: "authority-transient-release",
+      generation: 3,
+    };
+    const workItem = work(
+      "project-transient-release",
+      "backfill",
+      "backfill:v2",
+      "opened",
+    );
+    const workKey = canonicalNarrativeMaintenanceWorkKey(workItem);
+    let highWater = 0;
+    const records = new Map<number, string>();
+    const fenced = new Set<number>();
+    const attemptOutcomes = new Map<string, "failed" | "succeeded">();
+    const freshExecutions: NarrativeMaintenanceCycleRequest[] = [];
+    const runNarrativeMaintenanceCycle = vi.fn(
+      async (request: NarrativeMaintenanceCycleRequest) => {
+        const sequence = request.deliverySequence;
+        if (sequence === undefined)
+          throw new Error("delivery sequence required");
+        const replay = records.get(sequence);
+        if (replay !== undefined) return replay;
+        if (sequence !== highWater + 1) {
+          return JSON.stringify({
+            status: "workspace-unavailable",
+            reason: "maintenance-delivery-sequence-invalid",
+          });
+        }
+        highWater = sequence;
+        freshExecutions.push(request);
+        if (freshExecutions.length === 1) {
+          records.set(
+            sequence,
+            JSON.stringify({
+              status: "workspace-unavailable",
+              reason: "maintenance-native-error",
+            }),
+          );
+          if (request.attemptId)
+            attemptOutcomes.set(request.attemptId, "failed");
+          throw new Error(
+            "NEX_MAINTENANCE_TRANSIENT: injected maintenance fault",
+          );
+        }
+        const accepted = JSON.stringify(acceptedCycle());
+        records.set(sequence, accepted);
+        if (request.attemptId)
+          attemptOutcomes.set(request.attemptId, "succeeded");
+        return accepted;
+      },
+    );
+    const beginNarrativeMaintenanceAttempt = vi.fn(
+      (attemptId: string, receivedBinding: typeof binding) =>
+        JSON.stringify({
+          status: "open",
+          attemptId,
+          authorityId: receivedBinding.authorityId,
+          generation: receivedBinding.generation,
+        }),
+    );
+    const cancelNarrativeMaintenanceAttempt = vi.fn((attemptId: string) => {
+      const succeeded = attemptOutcomes.get(attemptId) === "succeeded";
+      return JSON.stringify({
+        schemaVersion: 1,
+        attemptId,
+        state: succeeded ? "succeeded" : "interrupted",
+        stopReason: null,
+        generation: binding.generation,
+        workspaceBinding: binding,
+        publishedGeneration: succeeded ? binding.generation : null,
+        works: succeeded ? [{ workKey, status: "succeeded" }] : [],
+        cleanup: { status: "clean" },
+        connectionReusable: true,
+      });
+    });
+    const resolveNarrativeMaintenanceDelivery = vi.fn(
+      async (sequence: number) => {
+        if (sequence === highWater + 1) {
+          highWater = sequence;
+          fenced.add(sequence);
+          return { Fenced: { sequence } };
+        }
+        return fenced.has(sequence)
+          ? { AlreadyFenced: { sequence } }
+          : { OutOfOrder: { expected: highWater + 1, received: sequence } };
+      },
+    );
+    const ackNarrativeMaintenanceDelivery = vi.fn(async (sequence: number) => {
+      fenced.delete(sequence);
+      records.delete(sequence);
+      return { status: "retired" as const };
+    });
+    const recordNarrativeMaintenanceDeliveryFailure = vi
+      .fn()
+      .mockResolvedValue({
+        status: "accepted",
+        receiptId: "unexpected-delivery-failure",
+      });
+    const { scheduler, warn } = createScheduler({
+      getNarrativeMaintenanceWorkspaceBinding: () => binding,
+      runNarrativeMaintenanceCycle,
+      beginNarrativeMaintenanceAttempt,
+      cancelNarrativeMaintenanceAttempt,
+      resolveNarrativeMaintenanceDelivery,
+      ackNarrativeMaintenanceDelivery,
+      recordNarrativeMaintenanceDeliveryFailure,
+    });
+
+    scheduler.request(workItem);
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(INITIAL_DELAY_MS);
+    expect(freshExecutions).toHaveLength(1);
+    for (
+      let step = 0;
+      step < NARRATIVE_MAINTENANCE_MAX_RETRIES + 2;
+      step += 1
+    ) {
+      await vi.advanceTimersByTimeAsync(ERROR_RETRY_DELAY_MS);
+    }
+
+    // The released transient error consumes one bounded retry and is then
+    // dispatched as a new supervised delivery and attempt. Replaying the
+    // terminal `maintenance-native-error` placeholder would park the work as
+    // an unresolved workspace completion instead.
+    expect(freshExecutions).toHaveLength(2);
+    expect(freshExecutions[1]?.deliverySequence).toBe(2);
+    expect(freshExecutions[1]?.attemptId).toBeTypeOf("string");
+    expect(freshExecutions[1]?.attemptId).not.toBe(
+      freshExecutions[0]?.attemptId,
+    );
+    expect(freshExecutions[1]?.work).toEqual(freshExecutions[0]?.work);
+    expect(ackNarrativeMaintenanceDelivery).toHaveBeenCalledWith(1);
+    expect(recordNarrativeMaintenanceDeliveryFailure).not.toHaveBeenCalled();
+    const rendered = renderedWarnings(warn).join("\n");
+    expect(rendered).toContain(
+      "NEX_MAINTENANCE_TRANSIENT retry scheduled (1 queued, attempt 1/",
+    );
+    expect(rendered).not.toContain("parking trigger");
+    expect(records.size).toBe(0);
+    await expect(scheduler.dispose()).resolves.toBeUndefined();
+  });
+
+  it("treats a released lifecycle stop request as a controlled interruption without spending retries", async () => {
+    // Models the Native contract after a post-Join Err whose lifecycle permit
+    // was released normally: the delivery record is terminal with the
+    // `maintenance-native-error` placeholder, the attempt receipt is an
+    // uncancelled interruption with a clean reusable connection, and no
+    // recovery descriptor exists.
+    const binding = {
+      authorityId: "authority-stop-release",
+      generation: 3,
+    };
+    const workItem = work(
+      "project-stop-release",
+      "backfill",
+      "backfill:v2",
+      "opened",
+    );
+    const workKey = canonicalNarrativeMaintenanceWorkKey(workItem);
+    // More consecutive transition drains than the bounded retry budget.
+    const stopRequestedCycles = NARRATIVE_MAINTENANCE_MAX_RETRIES + 1;
+    let highWater = 0;
+    const records = new Map<number, string>();
+    const fenced = new Set<number>();
+    const attemptOutcomes = new Map<string, "failed" | "succeeded">();
+    const freshExecutions: NarrativeMaintenanceCycleRequest[] = [];
+    const runNarrativeMaintenanceCycle = vi.fn(
+      async (request: NarrativeMaintenanceCycleRequest) => {
+        const sequence = request.deliverySequence;
+        if (sequence === undefined)
+          throw new Error("delivery sequence required");
+        const replay = records.get(sequence);
+        if (replay !== undefined) return replay;
+        if (sequence !== highWater + 1) {
+          return JSON.stringify({
+            status: "workspace-unavailable",
+            reason: "maintenance-delivery-sequence-invalid",
+          });
+        }
+        highWater = sequence;
+        freshExecutions.push(request);
+        if (freshExecutions.length <= stopRequestedCycles) {
+          records.set(
+            sequence,
+            JSON.stringify({
+              status: "workspace-unavailable",
+              reason: "maintenance-native-error",
+            }),
+          );
+          if (request.attemptId)
+            attemptOutcomes.set(request.attemptId, "failed");
+          throw new Error(
+            "NEX_MAINTENANCE_LIFECYCLE_STOP_REQUESTED: workspace transition is draining maintenance",
+          );
+        }
+        const accepted = JSON.stringify(acceptedCycle());
+        records.set(sequence, accepted);
+        if (request.attemptId)
+          attemptOutcomes.set(request.attemptId, "succeeded");
+        return accepted;
+      },
+    );
+    const beginNarrativeMaintenanceAttempt = vi.fn(
+      (attemptId: string, receivedBinding: typeof binding) =>
+        JSON.stringify({
+          status: "open",
+          attemptId,
+          authorityId: receivedBinding.authorityId,
+          generation: receivedBinding.generation,
+        }),
+    );
+    const cancelNarrativeMaintenanceAttempt = vi.fn((attemptId: string) => {
+      const succeeded = attemptOutcomes.get(attemptId) === "succeeded";
+      return JSON.stringify({
+        schemaVersion: 1,
+        attemptId,
+        state: succeeded ? "succeeded" : "interrupted",
+        stopReason: null,
+        generation: binding.generation,
+        workspaceBinding: binding,
+        publishedGeneration: succeeded ? binding.generation : null,
+        works: succeeded ? [{ workKey, status: "succeeded" }] : [],
+        cleanup: { status: "clean" },
+        connectionReusable: true,
+      });
+    });
+    const resolveNarrativeMaintenanceDelivery = vi.fn(
+      async (sequence: number) => {
+        if (sequence === highWater + 1) {
+          highWater = sequence;
+          fenced.add(sequence);
+          return { Fenced: { sequence } };
+        }
+        return fenced.has(sequence)
+          ? { AlreadyFenced: { sequence } }
+          : { OutOfOrder: { expected: highWater + 1, received: sequence } };
+      },
+    );
+    const ackNarrativeMaintenanceDelivery = vi.fn(async (sequence: number) => {
+      fenced.delete(sequence);
+      records.delete(sequence);
+      return { status: "retired" as const };
+    });
+    const recordNarrativeMaintenanceDeliveryFailure = vi
+      .fn()
+      .mockResolvedValue({
+        status: "accepted",
+        receiptId: "unexpected-delivery-failure",
+      });
+    const { scheduler, warn } = createScheduler({
+      getNarrativeMaintenanceWorkspaceBinding: () => binding,
+      runNarrativeMaintenanceCycle,
+      beginNarrativeMaintenanceAttempt,
+      cancelNarrativeMaintenanceAttempt,
+      resolveNarrativeMaintenanceDelivery,
+      ackNarrativeMaintenanceDelivery,
+      recordNarrativeMaintenanceDeliveryFailure,
+    });
+
+    scheduler.request(workItem);
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(INITIAL_DELAY_MS);
+    expect(freshExecutions).toHaveLength(1);
+    for (let step = 0; step < stopRequestedCycles + 2; step += 1) {
+      await vi.advanceTimersByTimeAsync(ERROR_RETRY_DELAY_MS);
+    }
+
+    // A transition drain is a controlled interruption: each one requeues the
+    // work as a fresh delivery without consuming the bounded retry budget, so
+    // repeated drains never persist a "retry exhausted" delivery failure.
+    expect(freshExecutions).toHaveLength(stopRequestedCycles + 1);
+    expect(
+      new Set(freshExecutions.map((request) => request.attemptId)).size,
+    ).toBe(stopRequestedCycles + 1);
+    expect(recordNarrativeMaintenanceDeliveryFailure).not.toHaveBeenCalled();
+    const rendered = renderedWarnings(warn).join("\n");
+    expect(rendered).not.toContain("background cycle failed");
+    expect(rendered).not.toContain("parking trigger");
+    expect(records.size).toBe(0);
+    await expect(scheduler.dispose()).resolves.toBeUndefined();
   });
 
   it("malformed native cycle JSON is retried instead of being treated as a successful drain", async () => {

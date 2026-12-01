@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import childProcess, { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import fs, { existsSync, readFileSync } from "node:fs";
+import { once } from "node:events";
+import { get } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import {
   access,
   chmod,
@@ -23,7 +26,12 @@ import { promisify } from "node:util";
 
 import yaml from "js-yaml";
 
+import { stripScopeGate } from "./ci-change-scope.test-support.mjs";
 import { runLocalCiTasks } from "./local-ci-runner.mjs";
+import {
+  closeMockServer,
+  startMockServer,
+} from "../electron/native/grimodex-node/test/mock-http.mjs";
 
 import {
   PRODUCT_JOURNEY_CATALOG,
@@ -31,6 +39,7 @@ import {
 } from "../electron/scripts/product-journey-catalog.mjs";
 
 import {
+  assertOutsideRepository,
   buildLocalCiPlan,
   captureC2ZcRestoreFixtureEvidence,
   collectProductJourneyEvidence,
@@ -276,15 +285,300 @@ function passedStagesForPlan(plan) {
   }));
 }
 
+test("native test bootstrap keeps exhausted cleanup strict without spawning a worker", async () => {
+  const originalRmSync = fs.rmSync;
+  const originalMkdtempSync = fs.mkdtempSync;
+  const originalSpawn = childProcess.spawn;
+  const calls = [];
+  let removalError;
+  let spawnCalls = 0;
+  let root;
+  fs.rmSync = (...args) => {
+    calls.push(args);
+    if (removalError) throw removalError;
+    return "removed";
+  };
+  childProcess.spawn = () => {
+    spawnCalls += 1;
+    assert.fail("fixture cleanup must not start a child");
+  };
+  syncBuiltinESMExports();
+  try {
+    await import("../electron/native/grimodex-node/test/test-bootstrap.mjs");
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "grimodex-bootstrap-"));
+    const { rmSync } = await import("node:fs");
+    const recursive = { recursive: true, force: true };
+    assert.equal(rmSync(root, recursive), "removed");
+    assert.deepEqual(calls.at(-1), [root, {
+      maxRetries: 20, retryDelay: 50, ...recursive,
+    }]);
+    for (const code of ["EBUSY", "EMFILE", "ENFILE", "ENOTEMPTY", "EPERM", "EACCES"]) {
+      removalError = Object.assign(new Error("synthetic removal failure"), { code });
+      for (const target of [root, path.join(root, "nested"), "unregistered-root"]) {
+        assert.throws(() => rmSync(target, recursive), (error) => error === removalError);
+      }
+    }
+    removalError = undefined;
+    const override = { ...recursive, maxRetries: 0, retryDelay: 1 };
+    assert.equal(rmSync(root, override), "removed");
+    assert.deepEqual(calls.at(-1), [root, override]);
+    const nonrecursive = { force: true };
+    assert.equal(rmSync(root, nonrecursive), "removed");
+    assert.equal(calls.at(-1)[1], nonrecursive);
+    removalError = new Error("synthetic nonrecursive failure");
+    assert.throws(() => rmSync(root), (error) => error === removalError);
+    assert.equal(calls.at(-1)[1], undefined);
+    assert.equal(spawnCalls, 0);
+  } finally {
+    fs.rmSync = originalRmSync;
+    fs.mkdtempSync = originalMkdtempSync;
+    childProcess.spawn = originalSpawn;
+    syncBuiltinESMExports();
+    if (root) originalRmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("native chat mock reports bind failure without closing its existing owner", async () => {
+  const controller = new AbortController();
+  const { server } = await startMockServer((_req, res) => res.end(), {
+    signal: controller.signal,
+  });
+  try {
+    const { port } = server.address();
+    await assert.rejects(startMockServer((_req, res) => res.end(), { port }), {
+      code: "EADDRINUSE",
+    });
+    controller.abort();
+    assert.equal(server.listening, true, "startup cancellation detaches after readiness");
+  } finally {
+    await closeMockServer(server);
+  }
+  assert.equal(server.listening, false);
+});
+
+test("native chat mock drains pre-aborted and pending startup before port reuse", async () => {
+  const handler = (_req, res) => res.end();
+  const preAborted = new AbortController();
+  preAborted.abort();
+  await assert.rejects(startMockServer(handler, { signal: preAborted.signal }), {
+    name: "AbortError",
+  });
+  const { server } = await startMockServer(handler);
+  const { port } = server.address();
+  await closeMockServer(server);
+  const pendingAbort = new AbortController();
+  const pending = startMockServer(handler, { port, signal: pendingAbort.signal });
+  pendingAbort.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  const replacement = await startMockServer(handler, { port });
+  await closeMockServer(replacement.server);
+  assert.equal(replacement.server.listening, false);
+});
+
+test("native chat mock awaits listener and unfinished HTTP connection close", async () => {
+  const { server, baseUrl } = await startMockServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write("data: first\n\n");
+    // Deliberately leave the response unfinished, as in the Native abort fixture.
+  });
+  let request;
+  try {
+    request = get(baseUrl);
+    const [response] = await once(request, "response", {
+      signal: AbortSignal.timeout(5000),
+    });
+    let responseError;
+    response.on("error", (error) => { responseError = error; });
+    const closed = new Promise((resolve) => response.once("close", resolve));
+    await closeMockServer(server);
+    await closed;
+    assert.equal(server.listening, false);
+    assert.equal(response.destroyed, true);
+    assert.equal(response.complete, false);
+    if (responseError) assert.equal(responseError.code, "ECONNRESET");
+  } finally {
+    request?.destroy();
+    await closeMockServer(server);
+  }
+});
+
+test("native HTTP fixtures share startup and close ownership without losing stream failures", async () => {
+  for (const file of ["ai-batch3b", "post-effect-run"]) {
+    const source = await read(`electron/native/grimodex-node/test/${file}.test.mjs`);
+    assert.ok(source.includes('import { closeMockServer as closeServer, startMockServer } from "./mock-http.mjs";'));
+    assert.equal(source.includes("function startMockServer("), false);
+    assert.equal(source.includes("function closeServer("), false);
+    assert.equal(source.includes("createServer"), false);
+  }
+  const inline = await read("electron/native/grimodex-node/test/ai-batch3b.test.mjs");
+  assert.equal(inline.includes("bothStarted"), false);
+  assert.match(inline, /await waitForEvent\(events, "chat:stream-chunk"\);\s*await waitForEvent\(events, "inline-ai:stream-chunk"\);/);
+  assert.match(inline, /await closeServer\(server\);\s*} finally {\s*await Promise\.all\(streams\);\s*if \(streamFailure\) throw streamFailure\.error;/);
+  const paired = await read("electron/native/grimodex-node/test/post-effect-run.test.mjs");
+  assert.match(paired, /try {\s*\/\/[^\n]*\n\s*roleMock = await startMockServer/);
+  assert.match(paired, /if \(roleMock\) await closeServer\(roleMock\.server\);\s*} finally {\s*await closeServer\(defaultMock\.server\);/);
+});
+
+// Exercise the same sequential owner boundary without loading the native module.
+test("native paired mocks drain the first listener when the second startup fails", async () => {
+  const first = await startMockServer((_req, res) => res.end());
+  const { port } = first.server.address();
+  let second;
+  await assert.rejects(async () => {
+    try {
+      second = await startMockServer((_req, res) => res.end(), { port });
+    } finally {
+      try {
+        if (second) await closeMockServer(second.server);
+      } finally {
+        await closeMockServer(first.server);
+      }
+    }
+  }, { code: "EADDRINUSE" });
+  assert.equal(first.server.listening, false);
+});
+
+// Keep the intentionally pinned close-failure case last among real mock starts.
+test("native chat mock retains a failed close and refuses replacement startup", async () => {
+  const error = new Error("synthetic close failure");
+  const owner = {
+    close: (callback) => queueMicrotask(() => callback(error)),
+    closeAllConnections: () => {},
+  };
+  await assert.rejects(closeMockServer(owner), (actual) => actual === error);
+  await assert.rejects(startMockServer(() => {}), (actual) => actual === error);
+});
+
 test("local CI registry accounts for every hosted Full CI job", async () => {
   const registry = await readRegistry();
   const workflow = yaml.load(await read(".github/workflows/ci.yml"));
 
   validateLocalCiRegistry(registry);
-  assert.deepEqual(
-    Object.keys(registry.hostedJobs).sort(),
-    Object.keys(workflow.jobs).sort(),
+  // The adapter reuses these profiles; the OS owner is separately opt-in, not Full.
+  assert.equal(workflow.jobs.canonical.uses, "./.github/workflows/canonical-ci.yml");
+  assert.equal(
+    workflow.jobs["existing-os-suitability"].if,
+    "${{ startsWith(inputs.canonical_profile, 'os-') }}",
   );
+  assert.equal(workflow.on.workflow_dispatch.inputs.canonical_profile.default, "");
+  assert.equal(workflow.on.workflow_call.inputs.canonical_profile, undefined);
+  assert.equal(Object.hasOwn(registry.hostedJobs, "existing-os-suitability"), false);
+  assert.equal(Object.hasOwn(registry.stages, "existing-os-suitability"), false);
+  assert.equal(registry.profiles.full.includes("existing-os-suitability"), false);
+  // The hosted product journey build, C2-ZC evidence and aggregate jobs only
+  // split the one electron-product-journeys stage across runners.
+  const productJourneySplitJobs = [
+    "electron-product-journeys-build",
+    "electron-product-journeys-c2zc",
+    "electron-product-journeys-aggregate",
+  ];
+  // The shared Rust aggregate carries the required check name of the three
+  // `rust` shards. The local `rust` stage runs the whole suite, so the aggregate
+  // has no stage of its own.
+  const rustSplitJobs = ["rust-aggregate"];
+  // `frontend` stays the one hosted job mapped to the frontend stage; the
+  // static checks and the three Vitest shards run as these two split jobs.
+  const frontendSplitJobs = ["frontend-static", "frontend-unit"];
+  // `changes` is the pull-request-only change-scope job. It is not a Full CI
+  // stage, so it is deliberately absent from registry.hostedJobs.
+  const ordinaryJobs = Object.keys(workflow.jobs).filter(
+    (id) =>
+      id !== "canonical" &&
+      id !== "existing-os-suitability" &&
+      id !== "changes" &&
+      !productJourneySplitJobs.includes(id) &&
+      !rustSplitJobs.includes(id) &&
+      !frontendSplitJobs.includes(id),
+  );
+  assert.equal(ordinaryJobs.length, 15);
+  for (const id of [...productJourneySplitJobs, ...rustSplitJobs, ...frontendSplitJobs]) {
+    assert.ok(Object.hasOwn(workflow.jobs, id), id);
+  }
+  assert.deepEqual(Object.keys(registry.hostedJobs).sort(), ordinaryJobs.sort());
+
+  const workerScript = "scripts/nir1-c-query-worker-ci.sh";
+  const allocatorTest =
+    "q_s_origins_no_fallback_failed_realloc_and_zero_live_seal";
+  const workerScriptBody = await read(workerScript);
+  const allocatorSource = await read(
+    "src-tauri/crates/grimodex-db/src/bin/support/c_query_fixed_allocator.rs",
+  );
+  assert.ok(
+    workerScriptBody.includes(`--bin nir1-c-query-worker ${allocatorTest}`),
+  );
+  assert.match(allocatorSource, new RegExp(`fn ${allocatorTest}\\(`));
+  assert.ok(
+    workerScriptBody.includes(
+      '"id":"Q512/R2/A3-eligible-shared","qualifiedMaterials":164,"qualifiedRevisions":1,"ineligibleCandidates":0',
+    ),
+  );
+  assert.ok(
+    workerScriptBody.includes(
+      'fixture "$manifest_path" Q512/R2/A3-eligible-shared "$q512_fixture_builder_path"',
+    ),
+  );
+  const q512Test =
+    "native_worker_returns_canonical_512_a3_eligible_seed_local_graph";
+  const q513Test =
+    "native_worker_refuses_exact_2049_seed_local_unrelated_reverse_index_edges";
+  // Practical invokes Q512 earlier on a different copy; check DEFAULT ordering.
+  const defaultWorkerScriptBody = workerScriptBody.match(
+    /^q2_fixture_checksum=[\s\S]*$/m,
+  )?.[0];
+  assert.ok(defaultWorkerScriptBody, "worker gate omits the default branch");
+  for (const testName of [q512Test, q513Test]) {
+    assert.ok(
+      defaultWorkerScriptBody.includes(testName),
+      `worker gate omits ${testName}`,
+    );
+  }
+  assert.ok(
+    defaultWorkerScriptBody.includes(
+      'NIR1_Q2_FIXTURE_PATH="$q512_worker_fixture_path"',
+    ) &&
+      defaultWorkerScriptBody.indexOf(
+        'NIR1_Q2_FIXTURE_PATH="$q512_worker_fixture_path"',
+      ) < defaultWorkerScriptBody.indexOf(q512Test),
+    "Q512 Gold test must use its private copy of the canonical fixture",
+  );
+  assert.ok(
+    defaultWorkerScriptBody.includes(
+      'NIR1_Q2_FIXTURE_PATH="$q513_worker_fixture_path"',
+    ) &&
+      defaultWorkerScriptBody.indexOf(
+        'NIR1_Q2_FIXTURE_PATH="$q513_worker_fixture_path"',
+      ) < defaultWorkerScriptBody.indexOf(q513Test),
+    "Q513 test must use a separate disposable copy",
+  );
+  assert.ok(
+    workerScriptBody.includes(
+      'cp -- "$q512_fixture_file" "$q512_test_fixture_file"',
+    ),
+  );
+  assert.ok(
+    workerScriptBody.includes(
+      'cp -- "$q512_fixture_file" "$q513_test_fixture_file"',
+    ),
+  );
+  assert.ok(workerScriptBody.includes("-wal -shm -journal"));
+  assert.equal(
+    (workerScriptBody.match(/^assert_q512_source_unchanged$/gm) ?? []).length,
+    2,
+  );
+  assert.ok(workerScriptBody.includes("trap cleanup_fixture EXIT"));
+  assert.ok(workerScriptBody.includes('rm -rf -- "$fixture_dir"'));
+  const workerStep = workflow.jobs["nir1-c-query-worker"].steps.find(
+    ({ name }) =>
+      name ===
+      "Build private Q2/Q512 fixtures and run focused real-worker tests",
+  );
+  const workerTask = registry.stages.rust.commands.find(
+    ({ id }) => id === "rust.c-query-worker",
+  );
+  assert.equal(workerStep.shell, "bash");
+  assert.equal(workerStep.run, `bash ${workerScript}`);
+  assert.equal(workerTask.command, "bash");
+  assert.deepEqual(workerTask.args, [workerScript]);
 
   for (const [jobId, coverage] of Object.entries(registry.hostedJobs)) {
     if (coverage.releaseOnly) {
@@ -296,6 +590,79 @@ test("local CI registry accounts for every hosted Full CI job", async () => {
       `${jobId} must map to a stage in the full local profile`,
     );
   }
+});
+
+test("hosted frontend job aggregates one static job and three complementary Vitest shards", async () => {
+  const registry = await readRegistry();
+  const workflow = yaml.load(await read(".github/workflows/ci.yml"));
+  const gate = yaml.load(await read("evals/certifications/gate-b2.yaml"));
+  const { frontend } = workflow.jobs;
+  const staticJob = workflow.jobs["frontend-static"];
+  const unitJob = workflow.jobs["frontend-unit"];
+  const runs = (job) => job.steps.map((step) => step.run ?? "");
+
+  // The Gate B2 required job name stays on the aggregate, not on a matrix leg
+  // (a matrix job would be reported as "<name> (1)" and miss the contract).
+  assert.ok(gate.fullCi.requiredJobs.includes(frontend.name));
+  assert.equal(frontend.strategy, undefined);
+  assert.deepEqual(frontend.needs, ["frontend-static", "frontend-unit"]);
+  assert.ok(frontend.steps.every((step) => step.uses === undefined));
+  const verdict = frontend.steps.at(-1);
+  assert.deepEqual(verdict.env, {
+    STATIC_RESULT: "${{ needs.frontend-static.result }}",
+    UNIT_RESULT: "${{ needs.frontend-unit.result }}",
+  });
+  assert.match(
+    verdict.run,
+    /\[ "\$STATIC_RESULT" != "success" \] \|\| \[ "\$UNIT_RESULT" != "success" \][\s\S]*exit 1/u,
+  );
+
+  // The split jobs keep the admission of the original frontend job inside the change-scope gate of the `frontend`
+  // lane (a docs-only pull request skips them). The aggregate adds `!cancelled()` so that a failed leg turns it
+  // red, and is skipped together with its first child, as `rust-aggregate` is.
+  const staticGate = stripScopeGate(staticJob.if);
+  const unitGate = stripScopeGate(unitJob.if);
+  assert.deepEqual([staticGate.gated, staticGate.lane], [true, "frontend"]);
+  assert.deepEqual([unitGate.gated, unitGate.lane], [true, "frontend"]);
+  assert.deepEqual(staticJob.needs, ["changes"]);
+  assert.deepEqual(unitJob.needs, ["changes"]);
+  const admission = staticGate.original;
+  assert.equal(unitGate.original, admission);
+  assert.equal(frontend.if, `\${{ !cancelled() && (${admission}) && needs.frontend-static.result != 'skipped' }}`);
+
+  // Static checks run once; the full Vitest run exists only as shards.
+  assert.deepEqual(
+    staticJob.steps.filter((step) => step.run).map((step) => step.run),
+    [
+      "pnpm install --frozen-lockfile",
+      "pnpm build:workspace:dependencies",
+      "pnpm exec tsc --noEmit",
+      "pnpm lint",
+      "pnpm validate:architecture",
+      "pnpm test:browser-ci",
+      "pnpm build:web-editor",
+    ],
+  );
+  assert.equal(staticJob.strategy, undefined);
+  assert.deepEqual(unitJob.strategy, { "fail-fast": false, matrix: { shard: [1, 2, 3] } });
+  assert.deepEqual(
+    runs(unitJob).filter((run) => run.includes("test:node")),
+    ["pnpm test:node --run --shard=${{ matrix.shard }}/3"],
+  );
+  for (const job of [frontend, staticJob, unitJob]) {
+    for (const run of runs(job)) {
+      assert.equal(/test:node --run\s*$/u.test(run), false, "no unsharded Vitest run");
+    }
+  }
+
+  // Hosted shards and the local registry shards are the same 1/3..3/3 partition.
+  const localShards = registry.stages.frontend.commands
+    .filter((command) => command.id.startsWith("frontend.unit"))
+    .map((command) => command.args[command.args.indexOf("--shard") + 1]);
+  assert.deepEqual(
+    localShards,
+    unitJob.strategy.matrix.shard.map((index) => `${index}/${unitJob.strategy.matrix.shard.length}`),
+  );
 });
 
 test("C2-ZC fixture builder is candidate-bound and rejects a missing Cargo manifest path", async () => {
@@ -434,16 +801,28 @@ test("quick and full profiles resolve deterministic command plans", async () => 
     fromStage: "security",
   });
 
-  const impactArgs = quick.stages[0].commands[0].args;
-  assert.deepEqual(impactArgs.slice(-7), [
-    "--base",
-    "origin/master",
-    "--head",
-    "HEAD",
-    "--run",
-    "--report",
-    ".artifacts/local-ci/impact.json",
-  ]);
+  // Quick is three serial parts (one process locally, three VMs when hosted);
+  // each runs one part of the selected commands and keeps its own report.
+  assert.deepEqual(
+    quick.stages[0].commands.map(({ id, after }) => [id, after]),
+    [
+      ["impact.select.1", undefined],
+      ["impact.select.2", ["impact.select.1"]],
+      ["impact.select.3", ["impact.select.2"]],
+    ],
+  );
+  for (const [index, command] of quick.stages[0].commands.entries()) {
+    assert.deepEqual(command.args.slice(0, 4), ["eval:impact", "--", "--part", `${index + 1}/3`]);
+    assert.deepEqual(command.args.slice(-7), [
+      "--base",
+      "origin/master",
+      "--head",
+      "HEAD",
+      "--run",
+      "--report",
+      `.artifacts/local-ci/impact-${index + 1}.json`,
+    ]);
+  }
 });
 
 test("local Full product stage masks both inherited journey subset selectors", async () => {
@@ -606,6 +985,25 @@ test("local Full orders the candidate-bound Rust gate before Electron journeys a
   assert.equal(
     C2ZC_RUST_ACCEPTANCE_GATES[2].contract.proof,
     "direct persisted Rebuild evidence corruption blocks readiness",
+  );
+});
+
+test("C2-ZC fixture output boundary accepts external paths and rejects repository paths", () => {
+  const temporaryRoot = path.resolve(os.tmpdir(), "grimodex-c2zc-boundary");
+  const repository = path.join(temporaryRoot, "repository");
+  const external = path.join(temporaryRoot, "runner-temp");
+
+  assert.doesNotThrow(() =>
+    assertOutsideRepository(repository, external, "C2-ZC fixture output"),
+  );
+  assert.throws(
+    () =>
+      assertOutsideRepository(
+        repository,
+        path.join(repository, "fixture"),
+        "C2-ZC fixture output",
+      ),
+    /must be outside the candidate repository/u,
   );
 });
 
@@ -3846,7 +4244,7 @@ test("package scripts expose canonical local CI entrypoints", async () => {
   );
   assert.equal(
     packageJson.scripts["ci:build:desktop"],
-    "node electron/scripts/build.mjs && pnpm exec vite build",
+    "node electron/scripts/build.mjs && node electron/scripts/mastra-ee-check.mjs --dist && pnpm exec vite build",
   );
   assert.equal(
     packageJson.scripts["ci:verify:quality"],
@@ -3926,6 +4324,7 @@ test("Full task plan preserves obligations across Cargo-native Rust shards", asy
     plan.stages.find(({ id }) => id === "rust").commands.map(({ id }) => id),
     [
       "rust.supervisor-failpoints",
+      "rust.c-query-worker",
       "rust.tests-db-integrations",
       "rust.tests-db-lib",
       "rust.tests-db-nir1-capacity",
@@ -3939,6 +4338,18 @@ test("Full task plan preserves obligations across Cargo-native Rust shards", asy
       "rust.license",
     ],
   );
+  const cQueryWorkerTask = tasksById.get("rust.c-query-worker");
+  assert.equal(cQueryWorkerTask.command.command, "bash");
+  assert.deepEqual(cQueryWorkerTask.command.args, [
+    "scripts/nir1-c-query-worker-ci.sh",
+  ]);
+  assert.equal(cQueryWorkerTask.command.cwd, ".");
+  assert.deepEqual(cQueryWorkerTask.after, ["bootstrap.install"]);
+  assert.equal(cQueryWorkerTask.lane, "cargo-shared");
+  assert.equal(cQueryWorkerTask.slots, 2);
+  assert.equal(cQueryWorkerTask.timeoutMs, 2700000);
+  assert.equal(cQueryWorkerTask.command.env.CARGO_BUILD_JOBS, "2");
+  assert.deepEqual(cQueryWorkerTask.obligations, []);
   assert.deepEqual(
     plan.stages
       .find(({ id }) => id === "frontend")
@@ -4019,8 +4430,8 @@ test("Full task plan preserves obligations across Cargo-native Rust shards", asy
       "journeys.run",
     ],
   );
-  assert.equal(plan.tasks.length, 67);
-  assert.equal(tasksById.size, 67);
+  assert.equal(plan.tasks.length, 68);
+  assert.equal(tasksById.size, 68);
   assert.equal(obligations.length, 52);
   assert.equal(new Set(obligations).size, 52);
   assert.equal(
@@ -4583,28 +4994,19 @@ test("receipt plan binding rejects descriptor changes and unclean task results",
     durationMs: 10,
     registryDigest: plan.registryDigest,
     plan: createLocalCiPlanDescriptor(plan),
-    tasks: [
-      {
-        id: "impact.select",
-        status: "passed",
-        exitCode: 0,
-        signal: null,
-        cleanup: { complete: true },
-        durationMs: 1,
-        logs: {
-          stdout: {
-            path: `.artifacts/local-ci/runs/${LOCAL_CI_TEST_RUN_ID}/logs/impact.select.stdout.log`,
-            size: 0,
-            sha256: `sha256:${"0".repeat(64)}`,
-          },
-          stderr: {
-            path: `.artifacts/local-ci/runs/${LOCAL_CI_TEST_RUN_ID}/logs/impact.select.stderr.log`,
-            size: 0,
-            sha256: `sha256:${"0".repeat(64)}`,
-          },
-        },
-      },
-    ],
+    tasks: plan.tasks.map(({ id }) => ({
+      id,
+      status: "passed",
+      exitCode: 0,
+      signal: null,
+      cleanup: { complete: true },
+      durationMs: 1,
+      logs: Object.fromEntries(["stdout", "stderr"].map((stream) => [stream, {
+        path: `.artifacts/local-ci/runs/${LOCAL_CI_TEST_RUN_ID}/logs/${id}.${stream}.log`,
+        size: 0,
+        sha256: `sha256:${"0".repeat(64)}`,
+      }])),
+    })),
   };
   assert.equal(
     verifyLocalCiReceipt(receipt, { candidate, plan, profile: "quick" }),
@@ -5265,8 +5667,478 @@ test("AI workflow authorities require local Quick and complete Full evidence", a
   assert.match(shipBranch, /pnpm ci:local:full/);
   assert.match(shipBranch, /pnpm ci:local:verify/);
   assert.match(shipBranch, /--from/);
-  assert.match(bumpVersion, /pnpm ci:local:full/);
+  assert.match(bumpVersion, /gh workflow run canonical-ci\.yml --ref master -f profile=full/);
+  assert.doesNotMatch(bumpVersion, /^\s*pnpm ci:local:full -- --base/m);
   assert.match(bumpVersion, /release commit/);
   assert.match(policy, /clean candidate run local Quick.*immediately verified/s);
   assert.match(policy, /Partial `--from` runs.*never\s+converted into merge or release passes/s);
+});
+
+// Split canonical Full: parts on separate hosted VMs, one aggregate receipt.
+const fullParts = await import("./local-ci-full-parts.mjs");
+
+async function splitFullPlan() {
+  const registry = JSON.parse(await fs.promises.readFile(path.join(repoRoot, "scripts/local-ci-registry.json"), "utf8"));
+  const config = JSON.parse(await fs.promises.readFile(path.join(repoRoot, fullParts.FULL_PARTS_PATH), "utf8"));
+  const plan = buildLocalCiPlan(registry, { profile: "full", base: "a".repeat(40), head: "b".repeat(40), maxParallelTasks: 1 });
+  return { config, plan };
+}
+
+test("split Full parts partition every task once and keep the private gate with all journeys", async () => {
+  const { config, plan } = await splitFullPlan();
+  const { owner, privateGatePart } = fullParts.validateFullParts(config, plan);
+  assert.equal(privateGatePart, "journeys");
+  assert.equal(owner.size, plan.tasks.length);
+  for (const { id } of plan.tasks) if (/^(journeys|c2zc)\./u.test(id)) assert.equal(owner.get(id), "journeys", id);
+  const reject = (mutate, pattern) => {
+    const changed = structuredClone(config);
+    mutate(changed);
+    assert.throws(() => fullParts.validateFullParts(changed, plan), pattern);
+  };
+  reject((c) => c.parts[0].owned.pop(), /not owned by any part/u);
+  reject((c) => c.parts[1].owned.push(c.parts[0].owned[0]), /more than one part/u);
+  reject((c) => c.parts[1].support.push(c.parts[1].owned[0]), /distinct task owned elsewhere/u);
+  reject((c) => { c.parts[0].owned.push("journeys.run"); c.parts[2].owned = c.parts[2].owned.filter((id) => id !== "journeys.run"); }, /share the private-gate part/u);
+  reject((c) => { c.parts[1].id = c.parts[0].id; }, /unique/u);
+  reject((c) => { c.version = "local-ci-full-parts/0"; }, /local-ci-full-parts\/1/u);
+});
+
+test("a split Full part schedules owned and support tasks and drops ordering-only dependencies", async () => {
+  const { config, plan } = await splitFullPlan();
+  const { tasks, owned, support } = fullParts.buildFullPartTasks(plan, config, "journeys");
+  const ids = new Set(tasks.map(({ id }) => id));
+  assert.deepEqual([...ids].sort(), [...owned, ...support].sort());
+  const shard = tasks.find(({ id }) => id === "journeys.shard-1");
+  assert.ok(shard.after.includes("journeys.mcp-build") && shard.after.includes("c2zc.fixture-verify"));
+  assert.ok(!shard.after.includes("webgl.tests") && !shard.after.includes("native.public-tests"), "ordering-only edges are verified by the aggregate");
+  for (const task of tasks) for (const dependency of task.after) assert.ok(ids.has(dependency), `${task.id} -> ${dependency}`);
+  assert.throws(() => fullParts.buildFullPartTasks(plan, config, "missing"), /Unknown Full part/u);
+});
+
+test("split Full shares one deterministic UUIDv4 per hosted workflow attempt", () => {
+  const env = { RUNNER_ENVIRONMENT: "github-hosted", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1", GITHUB_REPOSITORY: "owner/repo" };
+  const runId = fullParts.canonicalGithubRunId(env);
+  assert.match(runId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
+  assert.equal(fullParts.canonicalGithubRunId({ ...env }), runId);
+  assert.notEqual(fullParts.canonicalGithubRunId({ ...env, GITHUB_RUN_ATTEMPT: "2" }), runId);
+  for (const change of [{ RUNNER_ENVIRONMENT: "self-hosted" }, { GITHUB_RUN_ID: "" }, { GITHUB_RUN_ATTEMPT: "0" }]) {
+    assert.throws(() => fullParts.canonicalGithubRunId({ ...env, ...change }), /GitHub-hosted/u);
+  }
+});
+
+test("split Full aggregate binds every part to one candidate, plan and run in plan order", async () => {
+  const { config, plan } = await splitFullPlan();
+  const planDescriptor = createLocalCiPlanDescriptor(plan);
+  const runId = fullParts.canonicalGithubRunId({ RUNNER_ENVIRONMENT: "github-hosted", GITHUB_RUN_ID: "9", GITHUB_RUN_ATTEMPT: "1" });
+  const candidate = { requestedBase: "a".repeat(40), requestedHead: "b".repeat(40), resolvedBaseSha: "a".repeat(40), resolvedHeadSha: "b".repeat(40),
+    resolvedHeadTreeSha: "c".repeat(40), currentHeadSha: "b".repeat(40), worktreeClean: true, worktreeFingerprint: "f", worktreeStatusHash: "s" };
+  const digest = (value) => `sha256:${createHash("sha256").update(JSON.stringify(value)).digest("hex")}`;
+  const { owner, privateGatePart } = fullParts.validateFullParts(config, plan);
+  const makeReports = () => new Map(config.parts.map((part, index) => {
+    const ids = plan.tasks.filter(({ id }) => owner.get(id) === part.id).map(({ id }) => id);
+    return [part.id, {
+      version: fullParts.FULL_PART_REPORT_VERSION, part: part.id, partsDigest: fullParts.fullPartsDigest(config),
+      registryDigest: plan.registryDigest, planDigest: digest(planDescriptor), runId, status: "passed", candidate, candidateAfter: candidate,
+      startedAt: new Date(1_000 + index).toISOString(), finishedAt: new Date(5_000 + index).toISOString(),
+      tasks: ids.map((id) => ({ id, status: "passed", durationMs: 1 })),
+      commands: Object.fromEntries(ids.map((id) => [id, { id, label: id }])),
+      ...(part.id === privateGatePart ? { fullResourceAdmission: { state: "private-accepted" }, productJourneyEvidence: { journeys: true }, c2zcRestoreFixture: { fixture: true } } : {}),
+    }];
+  }));
+  const assembled = fullParts.assembleFullFromParts({ plan, config, reports: makeReports(), candidate, runId, planDescriptor });
+  assert.deepEqual(assembled.tasks.map(({ id }) => id), plan.tasks.map(({ id }) => id));
+  assert.deepEqual(assembled.stages.map(({ id }) => id), plan.stages.map(({ id }) => id));
+  assert.ok(assembled.stages.every(({ status }) => status === "passed"));
+  assert.deepEqual(assembled.fullResourceAdmission, { state: "private-accepted" });
+  assert.equal(assembled.executionDurationMs, 5_000 + config.parts.length - 1 - 1_000);
+  const reject = (mutate, pattern) => {
+    const reports = makeReports();
+    mutate(reports);
+    assert.throws(() => fullParts.assembleFullFromParts({ plan, config, reports, candidate, runId, planDescriptor }), pattern);
+  };
+  reject((r) => r.delete("rust"), /missing, failed or bound/u);
+  reject((r) => { r.get("rust").status = "failed"; }, /missing, failed or bound/u);
+  reject((r) => { r.get("rust").runId = randomUUID(); }, /missing, failed or bound/u);
+  reject((r) => { r.get("rust").planDigest = "sha256:other"; }, /missing, failed or bound/u);
+  reject((r) => { r.get("native").candidateAfter = { ...candidate, worktreeClean: false }; }, /worktreeClean/u);
+  reject((r) => { r.get("frontend").tasks.pop(); }, /exactly its owned tasks/u);
+  reject((r) => { r.get("frontend").tasks.push({ id: "journeys.run", status: "passed" }); }, /exactly its owned tasks/u);
+  reject((r) => { r.get("rust").fullResourceAdmission = { state: "private-accepted" }; }, /private-gate or journey evidence/u);
+});
+
+test("split Full staged artifacts compare bare host and prefixed evidence digests", async () => {
+  const { stagedArtifactMatches } = await import("./local-ci.mjs");
+  const hex = "a".repeat(64);
+  const current = { size: 7, sha256: `sha256:${hex}` };
+  assert.equal(stagedArtifactMatches(current, { path: "decision.json", sha256: hex }), true);
+  assert.equal(stagedArtifactMatches(current, { path: "outcome.json", size: 7, sha256: `sha256:${hex}` }), true);
+  assert.equal(stagedArtifactMatches(current, { size: 8, sha256: hex }), false);
+  assert.equal(stagedArtifactMatches(current, { sha256: "b".repeat(64) }), false);
+  assert.equal(stagedArtifactMatches(current, { sha256: "sha256:" }), false);
+  assert.equal(stagedArtifactMatches({ size: 7, sha256: undefined }, {}), false);
+});
+
+test("split Full CLI roles and hosted aggregate job keep one tuple and the unchanged verify", async () => {
+  assert.equal(parseLocalCiArgs(["full", "--part", "rust"]).part, "rust");
+  assert.equal(parseLocalCiArgs(["full", "--aggregate"]).aggregate, true);
+  assert.equal(parseLocalCiArgs(["full"]).part, undefined);
+  const workflow = yaml.load(await fs.promises.readFile(path.join(repoRoot, ".github/workflows/canonical-ci.yml"), "utf8"));
+  const { config } = await splitFullPlan();
+  assert.equal(workflow.jobs.canonical.strategy["fail-fast"], false);
+  assert.ok(workflow.jobs.canonical.strategy.matrix.part.includes(JSON.stringify(config.parts.map(({ id }) => id))),
+    "workflow part list equals the reviewed partition");
+  const aggregate = workflow.jobs["full-aggregate"];
+  assert.equal(aggregate.if, "inputs.profile == 'full'");
+  assert.equal(aggregate.needs, "canonical");
+  assert.equal(aggregate["runs-on"], "ubuntu-24.04");
+  const download = aggregate.steps.find(({ uses }) => uses?.startsWith("actions/download-artifact@"));
+  assert.deepEqual(download.with, { pattern: "canonical-full-part-*-${{ github.run_id }}-${{ github.run_attempt }}", path: ".artifacts", "merge-multiple": true });
+  const run = aggregate.steps.find(({ id }) => id === "aggregate").run;
+  const tuple = '--base "$candidate_base" --head "$candidate_head" --max-parallel-tasks "$MAX_PARALLEL_TASKS"';
+  assert.ok(run.indexOf("git merge-base --is-ancestor") < run.indexOf(`pnpm ci:local:full -- --aggregate ${tuple}`));
+  assert.ok(run.indexOf(`pnpm ci:local:full -- --aggregate ${tuple}`) < run.indexOf(`pnpm ci:local:verify -- full ${tuple}`));
+  assert.match(run, /git status --porcelain --untracked-files=all/u);
+  const upload = workflow.jobs.canonical.steps.find(({ name }) => name === "Upload Full part evidence");
+  assert.match(upload.with.path, /\.artifacts\/\.canonical-full-part-\$\{\{ matrix\.part \}\}/u);
+  assert.match(upload.with.path, /matrix\.part == 'journeys' && '\.artifacts\/local-ci\/full-admission\/\*-host\/decision\.json'/u);
+});
+
+// Split canonical Quick: three parts of the selected Light commands on
+// separate hosted VMs, one aggregate receipt.
+const quickParts = await import("./local-ci-quick-parts.mjs");
+const impactParts = await import("./local-ci-impact-parts.mjs");
+const impactMap = await import("./quality/impact-map.mjs");
+
+async function splitQuickPlan() {
+  const registry = await readRegistry();
+  return buildLocalCiPlan(registry, { profile: "quick", base: "a".repeat(40), head: "b".repeat(40) });
+}
+
+const QUICK_ENV = { RUNNER_ENVIRONMENT: "github-hosted", GITHUB_RUN_ID: "9", GITHUB_RUN_ATTEMPT: "1", GITHUB_REPOSITORY: "owner/repo" };
+
+function subsetsOf(values, size) {
+  if (size === 0) return [[]];
+  return values.flatMap((value, index) => subsetsOf(values.slice(index + 1), size - 1).map((rest) => [value, ...rest]));
+}
+
+test("Quick parts together run exactly the unsplit selection, each command once", () => {
+  const definitions = impactMap.LIGHT_SUITE_DEFINITIONS;
+  const suiteIds = Object.keys(definitions);
+  const selections = [
+    suiteIds,
+    ...suiteIds.map((id) => [id]),
+    ...subsetsOf(suiteIds, 2),
+    suiteIds.slice().reverse(),
+    [],
+  ];
+  for (const ids of selections) {
+    const selection = { suiteIds: ids };
+    const all = ids.flatMap((suiteId) => definitions[suiteId].commands.map((command, stepIndex) => `${suiteId}#${stepIndex}:${JSON.stringify(command)}`));
+    const parts = impactParts.partitionImpactCommands(selection, definitions);
+    assert.equal(parts.length, impactParts.IMPACT_PART_COUNT);
+    const split = parts.flat().map(({ suiteId, stepIndex, command }) => `${suiteId}#${stepIndex}:${JSON.stringify(command)}`);
+    assert.equal(new Set(split).size, split.length, "no command is run twice");
+    assert.deepEqual([...split].sort(), [...all].sort(), `parts differ from the selection ${ids.join(",")}`);
+    // Selection order is kept inside every part.
+    for (const part of parts) {
+      const order = part.map(({ suiteId, stepIndex }) => ids.indexOf(suiteId) * 1000 + stepIndex);
+      assert.deepEqual(order, [...order].sort((left, right) => left - right));
+    }
+    assert.deepEqual(impactParts.partitionImpactCommands(selection, definitions), parts, "the assignment is deterministic");
+  }
+  const everything = impactParts.partitionImpactCommands({ suiteIds }, definitions);
+  assert.ok(everything.every((part) => part.length > 0), "every part has work when everything is selected");
+});
+
+test("Quick part assignment keeps src-tauri, src-tauri features and the N-API crate on their own build trees", () => {
+  const cargo = (manifest, ...rest) => ["cargo", "test", "--manifest-path", manifest, ...rest];
+  assert.equal(impactParts.impactCommandPart(cargo("src-tauri/Cargo.toml", "-p", "grimodex-db", "--lib"), 0), 1);
+  assert.equal(impactParts.impactCommandPart(cargo("src-tauri/crates/grimodex-db/Cargo.toml", "--lib"), 0), 1);
+  assert.equal(impactParts.impactCommandPart(cargo("src-tauri/Cargo.toml", "-p", "grimodex-db", "--features", "native-current-human-capture"), 0), 2);
+  assert.equal(impactParts.impactCommandPart(cargo("src-tauri/Cargo.toml", "--all-features"), 0), 2);
+  assert.equal(impactParts.impactCommandPart(cargo("electron/native/grimodex-node/Cargo.toml", "--lib"), 0), 3);
+  assert.equal(impactParts.impactCommandPart(cargo("electron/native/grimodex-node/Cargo.toml", "--features", "licensing"), 0), 3);
+  // Non-cargo commands are dealt out in selection order; part 3 takes every other one.
+  assert.deepEqual([0, 1, 2, 3, 4, 5].map((ordinal) => impactParts.impactCommandPart(["pnpm", "test:quality"], ordinal)), [3, 1, 3, 2, 3, 1]);
+  assert.throws(() => impactParts.impactCommandPart([], 0), /non-empty argv/u);
+  for (const bad of ["", "1", "0/3", "4/3", "1/2", "a/3", "1/3/3"]) {
+    assert.throws(() => impactParts.parseImpactPart(bad), /--part/u, bad);
+  }
+  assert.deepEqual(impactParts.parseImpactPart("2/3"), { index: 2, count: 3 });
+});
+
+test("the selector runs only its part, in selection order, and keeps fail-fast inside the part", async () => {
+  const definitions = {
+    alpha: { failureClasses: ["a"], commands: [["cargo", "test", "--manifest-path", "src-tauri/Cargo.toml"], ["node", "one"], ["cargo", "check", "--manifest-path", "electron/native/grimodex-node/Cargo.toml"]] },
+    beta: { failureClasses: ["b"], commands: [["node", "two"], ["cargo", "test", "--manifest-path", "src-tauri/Cargo.toml", "--features", "x"], ["node", "three"]] },
+  };
+  const selection = { suiteIds: ["alpha", "beta"] };
+  const ran = [];
+  const runner = async (command, args) => {
+    ran.push([command, ...args].join(" "));
+    return { status: "passed", exitCode: 0, durationMs: 1 };
+  };
+  const results = [];
+  for (const index of [1, 2, 3]) {
+    ran.length = 0;
+    const part = await impactMap.runSelectedSuites(selection, { definitions, runner, part: { index, count: 3 } });
+    results.push({ index, ran: [...ran], part });
+    for (const suite of part) {
+      assert.deepEqual(suite.steps.map((step) => step.command), suite.commands);
+      assert.equal(suite.status, "passed");
+    }
+  }
+  const everything = [];
+  const unsplit = await impactMap.runSelectedSuites(selection, { definitions, runner });
+  assert.equal(unsplit.flatMap(({ steps }) => steps).length, 6);
+  for (const { ran: commands } of results) everything.push(...commands);
+  assert.deepEqual(everything.sort(), unsplit.flatMap(({ steps }) => steps.map(({ command }) => command.join(" "))).sort());
+  assert.equal(results[0].part.map(({ suiteId }) => suiteId).includes("alpha"), true);
+  // A failing command stops the rest of its own part only.
+  const failing = await impactMap.runSelectedSuites(selection, {
+    definitions,
+    runner: async () => ({ status: "failed", exitCode: 1, durationMs: 1 }),
+    part: { index: 1, count: 3 },
+  });
+  assert.equal(failing[0].status, "failed");
+  assert.ok(failing.slice(1).every(({ status }) => status === "not-run"));
+});
+
+test("split Quick registry tasks are the three parts, chained only for the one-process local run", async () => {
+  const plan = await splitQuickPlan();
+  const parts = quickParts.quickParts(plan);
+  assert.deepEqual(parts, [
+    { id: "1", taskId: "impact.select.1" },
+    { id: "2", taskId: "impact.select.2" },
+    { id: "3", taskId: "impact.select.3" },
+  ]);
+  assert.equal(parts.length, impactParts.IMPACT_PART_COUNT);
+  assert.deepEqual(plan.tasks.map(({ after }) => after), [[], ["impact.select.1"], ["impact.select.2"]]);
+  // On its own VM a part runs alone, with no ordering edge left.
+  for (const { id } of parts) {
+    const { tasks, owned } = quickParts.buildQuickPartTasks(plan, id);
+    assert.deepEqual(tasks.map((task) => [task.id, task.after]), [[`impact.select.${id}`, []]]);
+    assert.deepEqual([...owned], [`impact.select.${id}`]);
+  }
+  assert.throws(() => quickParts.buildQuickPartTasks(plan, "4"), /Unknown Quick part/u);
+  const mutate = (change) => {
+    const changed = structuredClone(plan);
+    change(changed);
+    assert.throws(() => quickParts.quickParts(changed), /Quick/u);
+  };
+  mutate((p) => { p.tasks.pop(); });
+  mutate((p) => { p.tasks[1].command.args[p.tasks[1].command.args.indexOf("--part") + 1] = "1/3"; });
+  mutate((p) => { p.tasks[2].id = "impact.select.9"; });
+  mutate((p) => { p.tasks[0].command.args.splice(p.tasks[0].command.args.indexOf("--part"), 2); });
+  assert.throws(() => quickParts.quickParts({ ...plan, profile: "full" }), /Quick parts require/u);
+  assert.equal(parseLocalCiArgs(["quick", "--part", "2"]).part, "2");
+  assert.equal(parseLocalCiArgs(["quick", "--aggregate"]).aggregate, true);
+});
+
+test("split Quick derives its own deterministic run id and keeps Full's unchanged", () => {
+  const { canonicalGithubRunId } = fullParts;
+  const quickId = canonicalGithubRunId(QUICK_ENV, "quick");
+  assert.match(quickId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
+  assert.equal(canonicalGithubRunId({ ...QUICK_ENV }, "quick"), quickId);
+  assert.notEqual(quickId, canonicalGithubRunId(QUICK_ENV));
+  assert.equal(canonicalGithubRunId(QUICK_ENV), canonicalGithubRunId(QUICK_ENV, "full"));
+  assert.throws(() => canonicalGithubRunId({ ...QUICK_ENV, RUNNER_ENVIRONMENT: "self-hosted" }, "quick"), /Quick requires a GitHub-hosted/u);
+});
+
+function quickPartFixture(plan) {
+  const definitions = {
+    alpha: { commands: [["cargo", "test", "--manifest-path", "src-tauri/Cargo.toml"], ["node", "one"], ["cargo", "check", "--manifest-path", "electron/native/grimodex-node/Cargo.toml"]] },
+    beta: { commands: [["node", "two"], ["cargo", "test", "--manifest-path", "src-tauri/Cargo.toml", "--features", "x"], ["node", "three"]] },
+  };
+  const selection = { suiteIds: ["alpha", "beta"], fallback: false };
+  const commandPlan = impactParts.planImpactCommands(selection, definitions);
+  const planDescriptor = createLocalCiPlanDescriptor(plan);
+  const runId = fullParts.canonicalGithubRunId(QUICK_ENV, "quick");
+  const candidate = completeCandidate({ requestedBase: "a".repeat(40), requestedHead: "b".repeat(40) });
+  const digest = (value) => `sha256:${createHash("sha256").update(JSON.stringify(value)).digest("hex")}`;
+  const makeReports = () => new Map(quickParts.quickParts(plan).map(({ id, taskId }, position) => {
+    const index = Number(id);
+    const executed = quickParts.expectedQuickPartExecution(commandPlan, index).map(({ suiteId, commands }) => ({
+      suiteId, commands, status: "passed", stepStatuses: commands.map(() => "passed"),
+    }));
+    return [id, {
+      version: quickParts.QUICK_PART_REPORT_VERSION, part: id, partsDigest: quickParts.quickPartsDigest(plan),
+      registryDigest: plan.registryDigest, planDigest: digest(planDescriptor), runId, status: "passed", candidate, candidateAfter: candidate,
+      startedAt: new Date(1_000 + position).toISOString(), finishedAt: new Date(5_000 + position).toISOString(),
+      tasks: [{ id: taskId, status: "passed", durationMs: 1 }],
+      commands: { [taskId]: { id: taskId, label: taskId } },
+      impact: { part: { index, count: 3 }, selectionDigest: impactParts.impactSelectionDigest(selection), suiteIds: selection.suiteIds, executed },
+    }];
+  }));
+  return { candidate, commandPlan, makeReports, planDescriptor, runId, selection };
+}
+
+test("split Quick coverage fails on any omitted, duplicated, foreign or failed command", async () => {
+  const plan = await splitQuickPlan();
+  const { commandPlan, makeReports, selection } = quickPartFixture(plan);
+  assert.deepEqual(quickParts.checkQuickPartCoverage({ reports: makeReports(), selection, commandPlan }), { selectedCommands: 6 });
+  const reject = (mutate, pattern, overrides = {}) => {
+    const reports = makeReports();
+    mutate(reports);
+    assert.throws(() => quickParts.checkQuickPartCoverage({ reports, selection, commandPlan, ...overrides }), pattern);
+  };
+  const firstWithWork = (reports) => [...reports.values()].find(({ impact }) => impact.executed.length > 0).impact;
+  reject((r) => r.delete("2"), /Quick part 2 impact summary is missing/u);
+  reject((r) => { r.get("1").impact.part = { index: 2, count: 3 }; }, /Quick part 1 impact summary is missing or names another part/u);
+  reject((r) => { firstWithWork(r).executed[0].commands.pop(); }, /did not run exactly its assigned commands/u);
+  reject((r) => {
+    const impact = firstWithWork(r);
+    impact.executed[0].commands.push(impact.executed[0].commands[0]);
+    impact.executed[0].stepStatuses.push("passed");
+  }, /did not run exactly its assigned commands/u);
+  reject((r) => { firstWithWork(r).executed.pop(); }, /did not run exactly its assigned commands/u);
+  reject((r) => { firstWithWork(r).selectionDigest = "sha256:other"; }, /different impact selection/u);
+  reject((r) => { firstWithWork(r).suiteIds = ["alpha"]; }, /different impact selection/u);
+  reject((r) => { firstWithWork(r).executed[0].stepStatuses[0] = "failed"; }, /did not pass/u);
+  reject((r) => { firstWithWork(r).executed[0].status = "failed"; }, /did not pass/u);
+  reject(() => {}, /unselected|duplicate/u, { commandPlan: [...commandPlan, commandPlan[0]] });
+  reject(() => {}, /unselected|duplicate/u, { commandPlan: [...commandPlan, { suiteId: "gamma", stepIndex: 0, command: ["node"], part: 1 }] });
+  reject(() => {}, /unselected|unassigned/u, { commandPlan: commandPlan.map((entry, index) => (index === 0 ? { ...entry, part: 4 } : entry)) });
+  // A command dropped from the plan while every part still runs it is not the selection either.
+  reject(() => {}, /ran 6 commands but the selection has 5|did not run exactly/u, { commandPlan: commandPlan.slice(1) });
+});
+
+test("split Quick passes coverage for docs-only, Rust, empty and mixed changes and the parts sum to the unsplit run", async () => {
+  const map = impactMap.parseImpactMap(await fs.promises.readFile(path.join(repoRoot, "evals/impact-map.yaml"), "utf8"));
+  const runner = async () => ({ status: "passed", exitCode: 0, durationMs: 1 });
+  const changes = {
+    "docs only": ["docs/local-ci-runner.md", "docs/plans/x.md"],
+    "docs only (single)": ["docs/a.md"],
+    rust: ["src-tauri/crates/grimodex-db/src/lib.rs"],
+    empty: [],
+    "docs and src": ["docs/a.md", "src/lib/foo.ts"],
+  };
+  for (const [name, paths] of Object.entries(changes)) {
+    const selection = impactMap.selectImpact(map, paths);
+    // What the unsplit selection runs: the narrowed commands of each non-skipped suite.
+    const unsplit = (await impactMap.runSelectedSuites(selection, { runner }))
+      .flatMap(({ suiteId, steps }) => steps.map(({ command }) => `${suiteId}:${JSON.stringify(command)}`));
+    const reports = new Map();
+    const split = [];
+    for (const index of [1, 2, 3]) {
+      const part = { index, count: 3 };
+      const execution = await impactMap.runSelectedSuites(selection, { part, runner });
+      assert.ok(execution.every(({ status, commands }) => status === "passed" && commands.length > 0), `${name}: part ${index} reports only suites that ran`);
+      reports.set(String(index), { impact: quickParts.summarizeQuickPartImpact({ selection, execution, part }) });
+      split.push(...execution.flatMap(({ suiteId, steps }) => steps.map(({ command }) => `${suiteId}:${JSON.stringify(command)}`)));
+    }
+    assert.equal(selection.docsMarkdownOnly, name.startsWith("docs only"), name);
+    const commandPlan = impactMap.planSelectedCommands(selection);
+    assert.equal(commandPlan.length, unsplit.length, `${name}: the plan lists exactly the commands that run`);
+    assert.deepEqual([...split].sort(), [...unsplit].sort(), `${name}: parts sum to the unsplit run`);
+    assert.equal(new Set(split).size, split.length, `${name}: no command runs twice`);
+    assert.deepEqual(quickParts.checkQuickPartCoverage({ reports, selection, commandPlan }), { selectedCommands: unsplit.length }, name);
+  }
+  // The docs-only plan indexes the narrowed commands, not the 80 unnarrowed ones.
+  const docs = impactMap.selectImpact(map, ["docs/a.md"]);
+  assert.ok(impactMap.planSelectedCommands(docs).length < impactParts.planImpactCommands(docs, impactMap.LIGHT_SUITE_DEFINITIONS).length);
+  assert.ok(impactMap.planSelectedCommands(docs).every(({ command }) => command[0] !== "cargo"));
+});
+
+test("split Quick aggregate binds every part to one candidate, plan and run in plan order", async () => {
+  const plan = await splitQuickPlan();
+  const { candidate, makeReports, planDescriptor, runId } = quickPartFixture(plan);
+  const assembled = quickParts.assembleQuickFromParts({ plan, reports: makeReports(), candidate, runId, planDescriptor });
+  assert.deepEqual(assembled.tasks.map(({ id }) => id), plan.tasks.map(({ id }) => id));
+  assert.deepEqual(assembled.stages.map(({ id }) => id), ["impact"]);
+  assert.equal(assembled.stages[0].status, "passed");
+  assert.equal(assembled.executionDurationMs, 5_000 + 2 - 1_000);
+  const reject = (mutate, pattern) => {
+    const reports = makeReports();
+    mutate(reports);
+    assert.throws(() => quickParts.assembleQuickFromParts({ plan, reports, candidate, runId, planDescriptor }), pattern);
+  };
+  reject((r) => r.delete("3"), /missing, failed or bound/u);
+  reject((r) => { r.get("2").status = "failed"; }, /missing, failed or bound/u);
+  reject((r) => { r.get("2").runId = randomUUID(); }, /missing, failed or bound/u);
+  reject((r) => { r.get("1").planDigest = "sha256:other"; }, /missing, failed or bound/u);
+  reject((r) => { r.get("1").registryDigest = "sha256:other"; }, /missing, failed or bound/u);
+  reject((r) => { r.get("3").partsDigest = "sha256:other"; }, /missing, failed or bound/u);
+  reject((r) => { r.get("3").version = "local-ci-quick-part/0"; }, /missing, failed or bound/u);
+  reject((r) => { r.get("2").part = "3"; }, /missing, failed or bound/u);
+  reject((r) => { r.get("1").candidateAfter = { ...candidate, worktreeClean: false }; }, /worktreeClean/u);
+  reject((r) => { r.get("2").candidate = { ...candidate, resolvedHeadSha: "d".repeat(40) }; }, /resolvedHeadSha/u);
+  reject((r) => { r.get("1").tasks[0].id = "impact.select.2"; }, /exactly its owned task/u);
+  reject((r) => { r.get("1").tasks.push({ id: "impact.select.2", status: "passed" }); }, /exactly its owned task/u);
+  assert.throws(() => quickParts.assembleQuickFromParts({ plan, reports: makeReports(), candidate, runId: "not-a-uuid", planDescriptor }), /UUIDv4/u);
+});
+
+test("a parted Quick receipt is bound to hash-pinned part reports and the independently recomputed selection", async (t) => {
+  const { verifyPartedQuickReceipt } = await import("./local-ci.mjs");
+  const plan = await splitQuickPlan();
+  const { candidate, commandPlan, makeReports, planDescriptor, runId, selection } = quickPartFixture(plan);
+  const root = await mkdtemp(path.join(os.tmpdir(), "grimodex-quick-parts-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(path.join(root, ".artifacts/local-ci/parts"), { recursive: true });
+  const reports = makeReports();
+  const identities = [];
+  for (const [id, report] of reports) {
+    const file = quickParts.quickPartReportPath(id);
+    const bytes = `${JSON.stringify(report, null, 2)}\n`;
+    await writeFile(path.join(root, file), bytes);
+    identities.push({ id, report: { path: file, size: Buffer.byteLength(bytes), sha256: `sha256:${createHash("sha256").update(bytes).digest("hex")}` } });
+  }
+  const assembled = quickParts.assembleQuickFromParts({ plan, reports, candidate, runId, planDescriptor });
+  const receipt = { runId, partsDigest: quickParts.quickPartsDigest(plan), parts: identities, tasks: assembled.tasks };
+  const computeSelection = async () => ({ selection, commandPlan });
+  await verifyPartedQuickReceipt(receipt, { candidate, plan, root, computeSelection });
+  const reject = (mutated, pattern, options = {}) => assert.rejects(
+    verifyPartedQuickReceipt(mutated, { candidate, plan, root, computeSelection, ...options }), pattern);
+  await reject({ ...receipt, partsDigest: "sha256:other" }, /part partition/u);
+  await reject({ ...receipt, parts: receipt.parts.slice(1) }, /part partition/u);
+  await reject({ ...receipt, tasks: assembled.tasks.slice(1) }, /tasks differ/u);
+  await reject({ ...receipt, tasks: assembled.tasks.map((task) => ({ ...task, durationMs: 99 })) }, /tasks differ/u);
+  await reject({ ...receipt, parts: receipt.parts.map((entry, index) => (index === 0 ? { ...entry, report: { ...entry.report, sha256: `sha256:${"0".repeat(64)}` } } : entry)) }, /identity changed/u);
+  await reject(receipt, /different impact selection/u, { computeSelection: async () => ({ selection: { ...selection, fallback: true }, commandPlan }) });
+  await reject(receipt, /did not run exactly/u, { computeSelection: async () => ({ selection, commandPlan: commandPlan.map((entry) => ({ ...entry, part: entry.part === 1 ? 2 : entry.part })) }) });
+  // The part report changes after the receipt names it: identity check fails.
+  const tampered = structuredClone(reports.get("2"));
+  tampered.impact.executed = [];
+  await writeFile(path.join(root, quickParts.quickPartReportPath("2")), `${JSON.stringify(tampered)}\n`);
+  await reject(receipt, /identity changed/u);
+});
+
+test("the hosted Quick runs three part jobs and a quick-aggregate that keeps one tuple and the unchanged verify", async () => {
+  const workflow = yaml.load(await fs.promises.readFile(path.join(repoRoot, ".github/workflows/canonical-ci.yml"), "utf8"));
+  const canonical = workflow.jobs.canonical;
+  assert.equal(canonical.strategy["fail-fast"], false);
+  const matrix = canonical.strategy.matrix.part;
+  assert.match(matrix, /inputs\.profile == 'quick' && '\["1","2","3"\]'/u);
+  assert.equal(JSON.stringify(quickParts.quickParts(await splitQuickPlan()).map(({ id }) => id)), '["1","2","3"]', "workflow part list equals the registry's parts");
+  assert.match(canonical.name, /format\('quick-\{0\}', matrix\.part\)/u);
+  const part = canonical.steps.find(({ id }) => id === "canonical");
+  assert.match(part.run, /\[\[ "\$QUICK_PART" =~ \^\[1-3\]\$ \]\]/u);
+  assert.match(part.run, /pnpm ci:local:quick -- --part "\$QUICK_PART" --base "\$candidate_base" --head "\$candidate_head" --max-parallel-tasks "\$MAX_PARALLEL_TASKS"/u);
+  assert.doesNotMatch(part.run, /ci:local:verify/u, "a Quick part leaves assembly and verify to quick-aggregate");
+  assert.match(part.run, /export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0/u);
+  // canonical Quick runs only on PR branches, so a cache is never restored from
+  // master and each branch would save ~3 GB; the job uses no rust-cache.
+  assert.equal(canonical.steps.some(({ uses }) => uses?.startsWith("Swatinem/rust-cache@")), false);
+  const uploads = canonical.steps.filter(({ uses }) => uses?.startsWith("actions/upload-artifact@"));
+  const names = uploads.map(({ with: { name } }) => name);
+  assert.ok(names.some((name) => /canonical-quick-part-\$\{\{ matrix\.part \}\}-/u.test(name)));
+  assert.ok(names.some((name) => /canonical-quick-diagnostics-\{0\}', matrix\.part/u.test(name)), "matrix jobs never share one artifact name");
+  const upload = uploads.find(({ name }) => name === "Upload Quick part evidence");
+  assert.match(upload.with.path, /\.artifacts\/\.canonical-quick-part-\$\{\{ matrix\.part \}\}/u);
+  assert.match(upload.with.path, /\.artifacts\/local-ci\/impact-\$\{\{ matrix\.part \}\}\.json/u);
+  const aggregate = workflow.jobs["quick-aggregate"];
+  assert.equal(aggregate.if, "inputs.profile == 'quick'");
+  assert.equal(aggregate.needs, "canonical");
+  assert.equal(aggregate["runs-on"], "ubuntu-24.04");
+  const download = aggregate.steps.find(({ uses }) => uses?.startsWith("actions/download-artifact@"));
+  assert.deepEqual(download.with, { pattern: "canonical-quick-part-*-${{ github.run_id }}-${{ github.run_attempt }}", path: ".artifacts", "merge-multiple": true });
+  const run = aggregate.steps.find(({ id }) => id === "aggregate").run;
+  const tuple = '--base "$candidate_base" --head "$candidate_head" --max-parallel-tasks "$MAX_PARALLEL_TASKS"';
+  assert.ok(run.indexOf("git merge-base --is-ancestor") < run.indexOf(`pnpm ci:local:quick -- --aggregate ${tuple}`));
+  assert.ok(run.indexOf(`pnpm ci:local:quick -- --aggregate ${tuple}`) < run.indexOf(`pnpm ci:local:verify -- quick ${tuple}`));
+  assert.match(run, /git status --porcelain --untracked-files=all/u);
+  const final = aggregate.steps.at(-1);
+  assert.equal(final.with.name, "canonical-ci-${{ github.run_id }}-${{ github.run_attempt }}", "the receipt keeps its artifact name");
+  // Full's jobs are untouched by the Quick split.
+  assert.equal(workflow.jobs["full-aggregate"].if, "inputs.profile == 'full'");
 });

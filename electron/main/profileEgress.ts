@@ -5,6 +5,11 @@ import {
   type CommandArgs,
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
+import {
+  PROFILE_EGRESS_UNAVAILABLE_REASONS,
+  type ProfileEgressStatusView,
+  type ProfileEgressUnavailableReason,
+} from "../shared/profileEgressStatusWire.js";
 import { parseWorkspaceRestoreOutcome } from "../shared/workspaceRestoreOutcome.js";
 
 export const D2A_EGRESS_DENIED_MARKER = "D2A_EGRESS_DENIED:";
@@ -27,45 +32,263 @@ interface NativeProfileEgressStatus {
   sqlPolicy?: unknown;
 }
 
-const PROFILE_EGRESS_POLICY_VERSION = 1;
+/** Native `sqlPolicy` wire version (K3/2 plus the MP-7 closed tables). */
+const PROFILE_EGRESS_POLICY_VERSION = 3;
+
+/**
+ * Whether Electron main routes `own-data-read` (the read-open reading of the
+ * author's own data) as such in a restricted profile.  While `false` every
+ * `own-data-read` classification is routed as `plaintext-publication`, i.e.
+ * rejected, which is the a153743b behavior.  Native's matching switch is
+ * `PROFILE_EGRESS_READ_OPEN_ENABLED` in `grimodex-db`'s
+ * `profile_egress_policy.rs`; both were flipped by the single opening commit
+ * (DR-DA1-35 in `docs/plans/nir1-lane-decisions/da1-decisions.md`), after the
+ * renderer-isolation finding (Y-1) was closed by NC-1.
+ */
+export const D2A_OWN_DATA_READ_OPEN = true;
 
 interface NativeProfileEgressPolicy {
-  readonly protectedTables: ReadonlySet<string>;
-  readonly protectedColumns: ReadonlySet<string>;
+  /** `closed`: neither readable nor writable through generic SQL. */
+  readonly closedTables: ReadonlySet<string>;
+  /** `read-open`: readable as `own-data-read` once opened; never writable. */
+  readonly readOpenTables: ReadonlySet<string>;
+  /** `table.column` references of read-open columns on unlisted tables. */
+  readonly readOpenColumns: ReadonlySet<string>;
 }
 
-type MainProfileEgressBackend = NapiBackendLike & {
-  /** Main-only N-API method; never part of the renderer command contract. */
-  activateProfileEgress?: () => Promise<string>;
-};
+function emptyNativeProfileEgressPolicy(): NativeProfileEgressPolicy {
+  return {
+    closedTables: new Set(),
+    readOpenTables: new Set(),
+    readOpenColumns: new Set(),
+  };
+}
 
-type D2aRoute =
+/**
+ * The Native surface the gate uses. There is no grant-less activation: the
+ * only way to restricted is `profileActivationCommit`, which Native refuses
+ * without the reservation of a consumed ProfileActivation grant (DR-DA2-3),
+ * and which the gate calls only from `beginProfileActivation` with a token
+ * that `consumeProfileActivation` returned (DR-DA2-17).
+ */
+type MainProfileEgressBackend = NapiBackendLike;
+
+/**
+ * Stage 3 bound (K3/2 "待ちの上限": 30 s or less, fail closed; DR-DA2-17).
+ * A test may pass a shorter bound; a longer one is cut to this value.
+ */
+export const PROFILE_EGRESS_PARTICIPANT_BOUND_MS = 30_000;
+
+/** Typed terminal reason of a legacy AI result refused after stage 2. */
+export const PROFILE_ACTIVATION_STOPPED_MESSAGE = `${D2A_EGRESS_DENIED_MARKER} profile-activation-stopped`;
+
+declare const consumedProfileActivationBrand: unique symbol;
+
+/**
+ * Mark that Main called Native's consume of a ProfileActivation grant
+ * (stage 1) and it returned without an error. Opaque; only
+ * `consumeProfileActivation` creates one, and the gate accepts each one once.
+ * It is not a proof of Native's consume (the function is exported and takes
+ * any backend): what enforces the activation is Native's reservation, without
+ * which Native refuses the commit (DR-DA2-25, R-8 (b)).
+ */
+export interface ConsumedProfileActivation {
+  readonly [consumedProfileActivationBrand]: true;
+}
+
+const consumedProfileActivations = new WeakSet<object>();
+
+/**
+ * Stage 1: Native's synchronous consume of the grant into the activation's
+ * reservation. On success the caller goes to `beginProfileActivation` in the
+ * same JS task (P3-1). A refusal throws Native's closed code and closes
+ * nothing.
+ */
+export function consumeProfileActivation(
+  backend: Pick<NapiBackendLike, "profileActivationConsume"> | null,
+  grantId: string,
+  senderId: number,
+  windowId: number,
+): ConsumedProfileActivation {
+  const consume = backend?.profileActivationConsume;
+  if (typeof consume !== "function") {
+    throw new Error("PROFILE_ACTIVATION_REFUSED:unavailable");
+  }
+  consume.call(backend, grantId, senderId, windowId);
+  const token = Object.freeze({}) as ConsumedProfileActivation;
+  consumedProfileActivations.add(token);
+  return token;
+}
+
+const NATIVE_UNAVAILABLE_REASON =
+  /PROFILE_EGRESS_UNAVAILABLE:(state-file-unreadable|state-file-unwritable|barrier-timeout|activation-failed)\b/u;
+
+/** The closed reason of a Native unavailable error; never its detail. */
+function nativeUnavailableReason(
+  error: unknown,
+  fallback: ProfileEgressUnavailableReason,
+): ProfileEgressUnavailableReason {
+  const message = error instanceof Error ? error.message : String(error);
+  const code = NATIVE_UNAVAILABLE_REASON.exec(message)?.[1];
+  return code !== undefined &&
+    (PROFILE_EGRESS_UNAVAILABLE_REASONS as readonly string[]).includes(code)
+    ? (code as ProfileEgressUnavailableReason)
+    : fallback;
+}
+
+class ProfileActivationStageError extends Error {
+  constructor(
+    readonly reason: ProfileEgressUnavailableReason,
+    message: string,
+    options?: { cause?: unknown },
+  ) {
+    super(message, options);
+  }
+}
+
+/**
+ * Route classes (K3/2 "restricted 下の route 区分"). The five publication
+ * classes are `nir1-publication`, `nir1-restricted-only`, `own-data-read`,
+ * `license-control` and `plaintext-publication`; the rest are the existing
+ * deny/allow classes.
+ */
+export type D2aRoute =
   | "old-external-ai"
   | "old-local-ai"
   | "plaintext-publication"
+  | "nir1-publication"
+  | "nir1-restricted-only"
+  | "own-data-read"
+  | "license-control"
   | "external-url"
   | "native-mutation"
   | "internal"
   | "unclassified";
 
 /**
- * Renderer-visible typed results that are not safe to expose while D2a is
- * restricted.  The `satisfies` key check makes adding a stale/nonexistent
- * command to this small exception ledger a compile-time error; all other
- * commands remain covered by the route ledger below.
+ * `own-data-read` (K3/2): typed reads of the author's own data that publish
+ * nothing outside the profile.  46 commands, each checked by K3/2 to have no
+ * write in its function body.  A command belongs here, in `DENIED_COMMANDS`,
+ * in `INTERNAL_COMMANDS`, in the license ledger or in the typed-result
+ * ledger, never two; adding or removing a command here needs a new draftRef.
+ * Typed reads carry no Native re-authorization or Main completion check
+ * (Q-1).  Unrestricted passes them unchecked.
  */
-export type D2aTypedResultPolicy = "plaintext-publication";
-export const D2A_TYPED_RESULT_POLICY = {
-  project_snapshot_restore_context: "plaintext-publication",
-  lint_ignore_list: "plaintext-publication",
-  lint_ignore_list_scene: "plaintext-publication",
-  lint_term_dictionary_list: "plaintext-publication",
-  nir1_entity_relation_revision_read: "plaintext-publication",
-  nir1_entity_relation_revision_read_current: "plaintext-publication",
-  nir1_entity_relation_revision_restore: "plaintext-publication",
-} as const satisfies Partial<
-  Record<keyof typeof NAPI_COMMANDS, D2aTypedResultPolicy>
->;
+const OWN_DATA_READ_COMMANDS = [
+  // Search (7)
+  "fts_search",
+  "semantic_search",
+  "semantic_chunk_context",
+  "semantic_debug_dump",
+  "codex_semantic_search",
+  "events_semantic_search",
+  "chat_message_search",
+  // Codex analysis (3)
+  "codex_match_text",
+  "extract_codex_candidates",
+  "extract_codex_entity_seeds",
+  // Foreshadows (9)
+  "foreshadow_list_with_labels",
+  "foreshadow_list_open_for_context",
+  "foreshadow_get_scene_info",
+  "foreshadow_get_scene_context",
+  "foreshadow_list_by_codex_entry",
+  "foreshadow_get_chapter_stats",
+  "foreshadow_get_setup",
+  "foreshadow_get",
+  "foreshadow_list_linked_codex",
+  // Identity correction rules and resolution (2)
+  "identity_correction_rules_list",
+  "identity_correction_resolve_surfaces",
+  // Plot (2)
+  "plot_thread_list",
+  "plot_thread_list_links",
+  // Lint (3)
+  "lint_ignore_list",
+  "lint_ignore_list_scene",
+  "lint_term_dictionary_list",
+  // Trash and snapshot-restore context (2)
+  "trash_bin_list",
+  "project_snapshot_restore_context",
+  // AI records (6)
+  "ai_audit_read_snapshot",
+  "ai_audit_verify",
+  "list_post_effect_runs",
+  "list_scene_lens_for_project",
+  "list_annotations_for_scene",
+  "list_annotations_for_project",
+  // Extraction review and maintenance inbox (13)
+  "narrative_extraction_get_run",
+  "narrative_extraction_get_run_review_bundle",
+  "narrative_extraction_list_resumable_runs",
+  "narrative_extraction_is_run_resumable_for_review",
+  "narrative_extraction_list_chronicle_task_resume_candidates",
+  "narrative_extraction_get_commit_status",
+  "narrative_extraction_list_scene_proposals",
+  // confirmedRef=nir1-chronicle-scene-review-apply-delta/1#caller-profile-egress
+  "narrative_extraction_list_redecidable_proposals",
+  // confirmedRef=nir1-d2a-codex-carryover-read-proposal/1#caller-profile-egress
+  "narrative_extraction_codex_carryover_source",
+  "narrative_maintenance_inbox_list",
+  "narrative_maintenance_health_summary",
+  "narrative_maintenance_stale_proposal_count",
+  "narrative_maintenance_stale_proposal_scenes",
+] as const satisfies readonly (keyof typeof NAPI_COMMANDS)[];
+
+/**
+ * `nir1-publication` (K3/2): the NIR plaintext a restricted profile may still
+ * publish to the renderer, each behind a Native admission at start and at
+ * return (`publication_guard.rs`) and a Main completion check.  Related Scenes
+ * R/IR, the Graph wait/settle (`related_scenes_graph_continue`, CP-3a; one
+ * command carries both) and Evidence navigation (4) and the A2 review reads
+ * (3).  Unrestricted passes them unchecked.  `related_scenes_release` and
+ * `related_scenes_release_owner` carry no plaintext and stay `internal`.  The
+ * Graph itself stays closed by Native's own gate (PUB-G), not by this ledger.
+ *
+ * `nir1-restricted-only` (K3/2 D-dispatch, K5/3 "IPC の command"): the six
+ * commands of the local generation route, named by K5/3 (DD-1b). Refused
+ * while unrestricted; restricted needs a Main-issued identity outside an
+ * activation, and the result passes the same completion check as
+ * `nir1-publication`. The route stays closed by Main's gate and Native's gate
+ * until PUB-L (`nir1LocalGeneration.ts`), not by this ledger.  Both ledgers
+ * are `satisfies`-bound to `NAPI_COMMANDS`, and a command is in at most one
+ * ledger (`d2aRouteLedgersForTest`).
+ */
+const NIR1_PUBLICATION_COMMANDS = [
+  // Related Scenes R/IR and Evidence navigation
+  "related_scenes_begin",
+  "related_scenes_continue",
+  "related_scenes_graph_continue",
+  "nir1_evidence_qualify",
+  // A2 review reads
+  "nir1_entity_relation_revision_read",
+  "nir1_entity_relation_revision_read_current",
+  "nir1_entity_relation_revision_restore",
+] as const satisfies readonly (keyof typeof NAPI_COMMANDS)[];
+const NIR1_RESTRICTED_ONLY_COMMANDS = [
+  "nir1_local_generation_start",
+  "nir1_local_generation_continue",
+  "nir1_local_generation_cancel",
+  "nir1_local_conversation_create",
+  "nir1_local_conversation_list",
+  "nir1_local_conversation_read",
+] as const satisfies readonly (keyof typeof NAPI_COMMANDS)[];
+
+/**
+ * `license-control` (K3/2 L-1): the three license mutations carry no
+ * manuscript, chat or AI plaintext (the only renderer-supplied value is the
+ * `activate_license` key, which Native checks against an exact grammar while
+ * restricted) and go to the fixed license origin only. They pass in both
+ * unrestricted and restricted profiles and are refused while unavailable.
+ * `get_license_state` stays `internal`. The `satisfies` check keeps a
+ * stale/nonexistent command out of this ledger at compile time; a command
+ * belongs here or in `DENIED_COMMANDS` / `INTERNAL_COMMANDS`, never two.
+ */
+const LICENSE_CONTROL_COMMANDS = [
+  "activate_license",
+  "revalidate_license",
+  "deactivate_license",
+] as const satisfies readonly (keyof typeof NAPI_COMMANDS)[];
 
 const DENIED_COMMANDS = new Map<string, D2aRoute>([
   ["send_chat_message", "old-external-ai"],
@@ -74,9 +297,6 @@ const DENIED_COMMANDS = new Map<string, D2aRoute>([
   ["send_agent_message", "old-external-ai"],
   ["list_ai_models", "old-external-ai"],
   ["test_ai_connection", "external-url"],
-  ["activate_license", "external-url"],
-  ["revalidate_license", "external-url"],
-  ["deactivate_license", "external-url"],
   ["start_post_effect_run", "old-external-ai"],
   ["start_post_effect_run_multi", "old-external-ai"],
   ["send_cli_chat_stream", "old-external-ai"],
@@ -93,53 +313,23 @@ const DENIED_COMMANDS = new Map<string, D2aRoute>([
   ["codex_app_set_thread_name", "old-external-ai"],
   ["vivliostyle_build", "external-url"],
   ["vivliostyle_preview_start", "external-url"],
+  // The CLI probe runs a login shell and the CLI's `--version` on a
+  // restricted-restarted process, so it is as closed as build/preview.
+  ["vivliostyle_detect", "external-url"],
   ["get_mcp_config", "old-external-ai"],
   ["narrative_extraction_claim_task", "plaintext-publication"],
-  ["narrative_extraction_get_run_review_bundle", "plaintext-publication"],
-  ["ai_audit_read_snapshot", "plaintext-publication"],
-  ["ai_audit_verify", "plaintext-publication"],
-  ["list_post_effect_runs", "plaintext-publication"],
-  ["list_scene_lens_for_project", "plaintext-publication"],
-  ["list_annotations_for_scene", "plaintext-publication"],
-  ["list_annotations_for_project", "plaintext-publication"],
-  ["codex_index_entry", "plaintext-publication"],
-  ["codex_semantic_search", "plaintext-publication"],
-  ["codex_match_text", "plaintext-publication"],
-  ["extract_codex_candidates", "plaintext-publication"],
-  ["extract_codex_entity_seeds", "plaintext-publication"],
-  ["semantic_search", "plaintext-publication"],
-  ["semantic_chunk_context", "plaintext-publication"],
-  ["semantic_debug_dump", "plaintext-publication"],
-  ["fts_search", "plaintext-publication"],
-  ["nir1_evidence_qualify", "plaintext-publication"],
   ["nir1_pack_context", "plaintext-publication"],
-  ["related_scenes_begin", "plaintext-publication"],
-  ["related_scenes_continue", "plaintext-publication"],
-  ["events_index_entry", "plaintext-publication"],
-  ["events_semantic_search", "plaintext-publication"],
-  ["chat_index_message", "plaintext-publication"],
-  ["chat_message_search", "plaintext-publication"],
-  ["plot_thread_list", "plaintext-publication"],
-  ["plot_thread_list_links", "plaintext-publication"],
-  ["foreshadow_list_with_labels", "plaintext-publication"],
-  ["foreshadow_list_open_for_context", "plaintext-publication"],
-  ["foreshadow_get_scene_info", "plaintext-publication"],
-  ["foreshadow_get_scene_context", "plaintext-publication"],
-  ["foreshadow_list_by_codex_entry", "plaintext-publication"],
-  ["foreshadow_get_chapter_stats", "plaintext-publication"],
-  ["foreshadow_get_setup", "plaintext-publication"],
-  ["foreshadow_get", "plaintext-publication"],
-  ["foreshadow_list_linked_codex", "plaintext-publication"],
-  ["narrative_extraction_get_run", "plaintext-publication"],
-  ["narrative_extraction_list_resumable_runs", "plaintext-publication"],
-  ["narrative_extraction_is_run_resumable_for_review", "plaintext-publication"],
-  [
-    "narrative_extraction_list_chronicle_task_resume_candidates",
-    "plaintext-publication",
-  ],
-  ["narrative_extraction_get_commit_status", "plaintext-publication"],
-  ["narrative_maintenance_inbox_list", "plaintext-publication"],
-  ["trash_bin_list", "plaintext-publication"],
+  // chat IR (DR-CHATIR-S1-27): the approved IR of a chat turn is plaintext a
+  // restricted profile does not publish. The route is closed in every launch
+  // regardless (Main's gate comes first); this is the restricted profile's own
+  // refusal, for the day the gate is opened.
+  ["chat_agent_ir_select", "plaintext-publication"],
+  // Mastra agent turn (MP-3b, DR-MP3-11): a turn sends the chat to the user's
+  // provider, as `send_agent_message` does, so a restricted profile refuses
+  // it. Main's gate L answers first and is closed in every product launch
+  // (`mastraAgentTurnGate.ts`); this is the restricted profile's own refusal,
+  // for the day the gate is opened.
+  ["mastra_agent_turn_start", "old-external-ai"],
 ]);
 
 const ALLOWED_STOP_COMMANDS = new Set([
@@ -148,6 +338,9 @@ const ALLOWED_STOP_COMMANDS = new Set([
   "abort_post_effect_run",
   "abort_cli_chat_stream",
   "codex_app_interrupt_turn",
+  // The cancel of a Mastra agent turn (DR-MP3-11): like `abort_chat_stream`, it
+  // stops work and publishes nothing, so a restricted profile lets it through.
+  "mastra_agent_turn_cancel",
 ]);
 
 // Every current non-egress command is classified explicitly. New commands
@@ -157,7 +350,6 @@ const INTERNAL_COMMANDS = new Set([
   "abort_cli_chat_stream",
   "abort_inline_ai_stream",
   "abort_post_effect_run",
-  "activate_license",
   "agent_accept_prose_stage",
   "agent_apply_undo_journal",
   "agent_chronicle_bulk_mutate",
@@ -188,7 +380,21 @@ const INTERNAL_COMMANDS = new Set([
   "cancel_current_chat_input",
   "retire_current_chat_input",
   "chat_index_status",
+  // Derived-index updates (K3/2 "派生 index の更新"): they take ids only and
+  // return counts only, like `semantic_index_scene` and the `*_reindex_all`
+  // commands, so they publish no plaintext and stay available while restricted.
+  "chat_index_message",
+  "codex_index_entry",
+  "events_index_entry",
   "chat_reindex_all",
+  // DA-2b typed writers (DR-DA2-50..53; also `impact_review_baseline_update_visibility`,
+  // `project_snapshot_delete`, `revision_create`, `revision_prune` below): they
+  // return counts and typed results only, so they stay available while restricted.
+  "chat_message_metadata_record",
+  "chat_messages_delete",
+  "chat_project_history_clear",
+  "chat_session_delete",
+  "chat_session_rename",
   "chronicle_bulk_mutate",
   "codex_create",
   "codex_delete",
@@ -201,7 +407,6 @@ const INTERNAL_COMMANDS = new Set([
   "codex_update",
   "db_execute",
   "db_execute_batch",
-  "deactivate_license",
   "delete_api_key",
   "editor_sticky_create",
   "editor_sticky_delete",
@@ -241,19 +446,33 @@ const INTERNAL_COMMANDS = new Set([
   "foreshadow_unlink_codex",
   "foreshadow_update",
   "foreshadow_update_setup",
+  "identity_correction_extraction_apply",
+  "identity_correction_rule_reapply",
+  "identity_correction_rule_create",
+  "identity_correction_rule_supersede",
+  "identity_correction_rule_retire",
   "fts_optimize",
   "fts_rebuild",
   "fts_rebuild_en",
   "get_ai_settings",
   "get_global_settings",
   "get_license_state",
+  // Read-only: the adopted model-capability snapshot (the cache, else the
+  // bundled copy). Public metadata only, no plaintext and no egress, so it
+  // stays available while restricted (Q2).
+  "get_model_capability_snapshot",
   "get_narrative_backfill_status",
+  // DA-2 (DR-DA2-9): Main answers the closed state itself, before the invoke
+  // check, so it also answers while unavailable or after a failed caller
+  // registration. Never forwarded to Native.
+  "get_profile_egress_status",
   "has_api_key",
   "ime_export_clear_all",
   "ime_export_get_status",
   "ime_export_refresh",
   "ime_export_remove_project",
   "ime_export_set_active_project",
+  "impact_review_baseline_update_visibility",
   "import_web_editor_workspace",
   "integrity_check",
   "lint_ignore_copy",
@@ -268,6 +487,11 @@ const INTERNAL_COMMANDS = new Set([
   "list_backups",
   "list_recovery_candidates",
   "list_system_fonts",
+  // The cancel of a Mastra agent turn (DR-MP3-11): it also stops, see the stop
+  // ledger above; both ledgers list it by design (as `abort_chat_stream`).
+  "mastra_agent_turn_cancel",
+  // MP-5a answer carries a bounded UI-tool result and has no Native egress.
+  "mastra_agent_turn_answer",
   "map_write_bundle",
   "mozkey_download_and_install",
   "narrative_extraction_append_decision",
@@ -276,12 +500,18 @@ const INTERNAL_COMMANDS = new Set([
   "narrative_extraction_apply_commit",
   "narrative_extraction_cancel_run",
   "narrative_extraction_capture_workspace_binding",
+  "narrative_extraction_chronicle_bulk_approve",
   "narrative_extraction_create_human_derived_revision",
   "narrative_extraction_create_run",
   "narrative_extraction_fail_task",
   "narrative_extraction_finish_task",
   "narrative_extraction_prepare_commit",
+  "narrative_extraction_reapprove_applied_proposals",
   "narrative_extraction_redo_commit",
+  // DR-CSX-1: returns only the Native sha256 revision token of the author's own
+  // Codex catalog (no plaintext, no egress), pinned to the captured extraction
+  // workspace binding like the create/save commands around it.
+  "narrative_extraction_resolve_codex_catalog_revision",
   "narrative_extraction_revise_and_decide",
   "narrative_extraction_revise_and_decide_as_human",
   "narrative_extraction_save_proposal_set",
@@ -291,9 +521,23 @@ const INTERNAL_COMMANDS = new Set([
   "narrative_maintenance_attention_set",
   "narrative_runtime_policy_get",
   "narrative_runtime_policy_set",
+  // Scene body declaration (CB-2, K3/2 "宣言 UI"): internal. Native's entry
+  // checks the registered caller and workspace while restricted and only the
+  // workspace while unrestricted. The declaration needs Main's one-time
+  // grant (`GRANT_REQUIRED_COMMANDS`); the revoke entry needs none (K2-3).
+  // The state entry (CB-3) only reads the author's Scene and needs none.
+  "narrative_scene_body_declaration_declare",
+  "narrative_scene_body_declaration_revoke",
+  "narrative_scene_body_declaration_state",
   "narrative_scene_scope_read",
   "narrative_scene_scope_registry_update",
   "narrative_scene_scope_update",
+  // Project Scene Scope default (SDEF/1 MD5, DR-SDEF-27): local DB only; the
+  // reader returns the closed default value and its version, never prose. Like
+  // the Scope commands above, Native's entry checks the registered caller and
+  // workspace while restricted, and no Main grant is needed.
+  "narrative_scope_project_default_read",
+  "narrative_scope_project_default_update",
   "nir1_entity_relation_revision_create",
   // Prepare resolves live identities and persists only a typed draft. The
   // renderer receives an opaque metadata receipt; qualified material is read
@@ -319,16 +563,25 @@ const INTERNAL_COMMANDS = new Set([
   "project_patch",
   "project_snapshot_apply_restore",
   "project_snapshot_create",
+  "project_snapshot_delete",
   "quarantine_live_database",
   "rebuild_narrative_derived_state",
   "related_scenes_release",
   "repair_integrity",
   "repair_narrative_dependency_declarations",
   "reply_to_annotation",
+  // PUB-G #36 (DR-PUBG-36-1): the renderer reports one boolean ("has unsaved
+  // edits") to Main for the fatal-exit confirmation. Main-local, carries no
+  // text, never forwarded to Native, and must keep working while restricted.
+  "report_unsaved_edits",
+  // DA-2 (DR-DA2-16): Main's confirmation runs the activation; the renderer
+  // receives a closed status code only. Never forwarded to Native.
+  "request_profile_activation",
   "restore_backup",
   "restore_recovery_candidate",
   "retry_narrative_legacy_backfill",
-  "revalidate_license",
+  "revision_create",
+  "revision_prune",
   "revision_scene_restore",
   "runtime_performance_seed",
   "save_ai_settings",
@@ -377,9 +630,6 @@ const INTERNAL_COMMANDS = new Set([
   "verify_narrative_dependency_graph",
   "verify_recovery_candidate",
   "vivliostyle_abort_build",
-  "vivliostyle_build",
-  "vivliostyle_detect",
-  "vivliostyle_preview_start",
   "vivliostyle_preview_stop",
   "vivliostyle_save_output",
 ]);
@@ -399,14 +649,14 @@ function sqlTableNames(sql: string): Array<string | undefined> {
   ].map((match) => normalizeSqlTableName(match[1] ?? ""));
 }
 
-function hasProtectedColumnReference(
+function hasReadOpenColumnReference(
   sql: string,
   tableNames: ReadonlyArray<string | undefined>,
   policy: NativeProfileEgressPolicy,
 ): boolean {
   // This is an early route classification only. Native's SQLite authorizer
   // consumes the same policy and remains the enforcement authority.
-  return [...policy.protectedColumns].some((reference) => {
+  return [...policy.readOpenColumns].some((reference) => {
     const [table, column] = reference.split(".");
     if (!table || !column) return false;
     if (!tableNames.some((name) => name === table)) return false;
@@ -416,44 +666,49 @@ function hasProtectedColumnReference(
   });
 }
 
-function dbReadRoute(
-  sql: unknown,
-  hasBoundCaller = false,
-  policy: NativeProfileEgressPolicy,
-): D2aRoute {
-  if (typeof sql !== "string") return "unclassified";
-  const tableNames = sqlTableNames(sql);
-  if (
-    tableNames.some((table) => table && policy.protectedTables.has(table)) ||
-    hasProtectedColumnReference(sql, tableNames, policy)
-  ) {
-    return "plaintext-publication";
-  }
-  if (
-    /^\s*(?:select|pragma|with)\b/i.test(sql) &&
-    tableNames.length > 0 &&
-    hasBoundCaller
-  ) {
-    return "internal";
-  }
-  return "unclassified";
-}
-
+/**
+ * Early classification of one generic-SQL statement (K3/2 "区分の規則" 汎用 DB).
+ * Main only advises; Native's authorizer and, for `own-data-read`, its
+ * read-only check are the authority.
+ *
+ *  - touches a `closed` table: `plaintext-publication`
+ *  - touches a `read-open` table or column:
+ *      - SELECT / WITH (decided by the first keyword, so `WITH ... INSERT` is
+ *        also here and Native's checks reject the write): `own-data-read`
+ *      - anything else (DML on the ledger, a comment-prefixed statement,
+ *        EXPLAIN, ...): `plaintext-publication`
+ *  - otherwise the pre-D2a classification (`internal` / `native-mutation` /
+ *    `unclassified`).
+ * The classification deliberately is not "reads only read-open tables": Main's
+ * extraction cannot tell a read from a write target.
+ *
+ * While the own-data-read opening is off, `own-data-read` is reported as
+ * `plaintext-publication`, which is what every read-open reference was.
+ */
 function dbStatementRoute(
   sql: unknown,
-  hasBoundCaller = false,
+  hasBoundCaller: boolean,
   policy: NativeProfileEgressPolicy,
+  ownDataReadOpen: boolean,
 ): D2aRoute {
   if (typeof sql !== "string") return "unclassified";
   const tableNames = sqlTableNames(sql);
-  if (
-    tableNames.some((table) => table && policy.protectedTables.has(table)) ||
-    hasProtectedColumnReference(sql, tableNames, policy)
-  ) {
+  if (tableNames.some((table) => table && policy.closedTables.has(table))) {
     return "plaintext-publication";
   }
-  if (/^\s*(select|pragma|with)\b/i.test(sql)) {
-    return dbReadRoute(sql, hasBoundCaller, policy);
+  const touchesReadOpen =
+    tableNames.some((table) => table && policy.readOpenTables.has(table)) ||
+    hasReadOpenColumnReference(sql, tableNames, policy);
+  if (touchesReadOpen) {
+    if (/^\s*(?:select|with)\b/i.test(sql)) {
+      return ownDataReadOpen ? "own-data-read" : "plaintext-publication";
+    }
+    return "plaintext-publication";
+  }
+  if (/^\s*(?:select|pragma|with)\b/i.test(sql)) {
+    return tableNames.length > 0 && hasBoundCaller
+      ? "internal"
+      : "unclassified";
   }
   if (
     /^\s*(insert|update|delete|replace|create|alter|drop)\b/i.test(sql) &&
@@ -465,12 +720,6 @@ function dbStatementRoute(
   return "unclassified";
 }
 
-function typedResultRoute(command: string): D2aRoute | undefined {
-  return D2A_TYPED_RESULT_POLICY[
-    command as keyof typeof D2A_TYPED_RESULT_POLICY
-  ];
-}
-
 const ALLOWED_BACKEND_EVENTS = new Set([
   "backend:ready",
   "workspace:opened",
@@ -480,6 +729,7 @@ const ALLOWED_BACKEND_EVENTS = new Set([
   "semantic:reindex_progress",
   "related-scenes:invalidated",
   "related-scenes:index-ready",
+  "related-scenes:graph-ready",
   "vivliostyle:log",
   "vivliostyle:preview-exited",
   "external-mount://file-added",
@@ -490,20 +740,38 @@ const ALLOWED_BACKEND_EVENTS = new Set([
   "vivliostyle:error",
 ]);
 
+/** Reports an `own-data-read` route as `plaintext-publication` while closed. */
+function effectiveRoute(route: D2aRoute, ownDataReadOpen: boolean): D2aRoute {
+  return route === "own-data-read" && !ownDataReadOpen
+    ? "plaintext-publication"
+    : route;
+}
+
 function commandRoute(
   command: string,
   args: CommandArgs,
   policy: NativeProfileEgressPolicy,
+  ownDataReadOpen: boolean,
 ): D2aRoute {
-  const typedResult = typedResultRoute(command);
-  if (typedResult) return typedResult;
   const explicit = DENIED_COMMANDS.get(command);
   if (explicit) return explicit;
+  if ((LICENSE_CONTROL_COMMANDS as readonly string[]).includes(command)) {
+    return "license-control";
+  }
+  if ((OWN_DATA_READ_COMMANDS as readonly string[]).includes(command)) {
+    return effectiveRoute("own-data-read", ownDataReadOpen);
+  }
+  if ((NIR1_PUBLICATION_COMMANDS as readonly string[]).includes(command)) {
+    return "nir1-publication";
+  }
+  if ((NIR1_RESTRICTED_ONLY_COMMANDS as readonly string[]).includes(command)) {
+    return "nir1-restricted-only";
+  }
   if (ALLOWED_STOP_COMMANDS.has(command)) return "native-mutation";
   const hasBoundCaller =
     args.callerIdentity !== undefined && args.callerIdentity !== null;
   if (command === "db_execute") {
-    return dbStatementRoute(args.sql, hasBoundCaller, policy);
+    return dbStatementRoute(args.sql, hasBoundCaller, policy, ownDataReadOpen);
   }
   if (command === "db_execute_batch") {
     const statements = args.statements;
@@ -513,42 +781,270 @@ function commandRoute(
         return "unclassified" as const;
       }
       const sql = (statement as Record<string, unknown>).sql;
-      return dbStatementRoute(sql, hasBoundCaller, policy);
+      return dbStatementRoute(sql, hasBoundCaller, policy, ownDataReadOpen);
     });
     if (routes.some((route) => route === "plaintext-publication")) {
       return "plaintext-publication";
     }
-    return routes.some((route) => route === "unclassified")
-      ? "unclassified"
+    if (routes.some((route) => route === "unclassified")) return "unclassified";
+    return routes.some((route) => route === "own-data-read")
+      ? "own-data-read"
       : "native-mutation";
   }
   return INTERNAL_COMMANDS.has(command) ? "internal" : "unclassified";
+}
+
+/**
+ * Per-statement `own-data-read` classification of a generic DB command, for
+ * Native's read-only check.  Computed by Main from the gate's own policy and
+ * attached by the router; a value a renderer sends is never used.
+ */
+function dbOwnDataReadClassification(
+  command: string,
+  args: CommandArgs,
+  policy: NativeProfileEgressPolicy,
+): boolean | boolean[] | undefined {
+  if (command === "db_execute") {
+    return dbStatementRoute(args.sql, true, policy, true) === "own-data-read";
+  }
+  if (command === "db_execute_batch") {
+    const statements = args.statements;
+    if (!Array.isArray(statements)) return undefined;
+    return statements.map((statement) => {
+      if (statement === null || typeof statement !== "object") return false;
+      return (
+        dbStatementRoute(
+          (statement as Record<string, unknown>).sql,
+          true,
+          policy,
+          true,
+        ) === "own-data-read"
+      );
+    });
+  }
+  return undefined;
+}
+
+/**
+ * Read-only view of the route ledgers for the "no command is in two ledgers"
+ * invariant test (K3/2 Negative (20)). Not used by production code.
+ */
+export function d2aRouteLedgersForTest(): {
+  readonly denied: readonly string[];
+  readonly internal: readonly string[];
+  readonly licenseControl: readonly string[];
+  readonly ownDataRead: readonly string[];
+  readonly nir1Publication: readonly string[];
+  readonly nir1RestrictedOnly: readonly string[];
+  readonly stop: readonly string[];
+} {
+  return {
+    denied: [...DENIED_COMMANDS.keys()],
+    internal: [...INTERNAL_COMMANDS],
+    licenseControl: [...LICENSE_CONTROL_COMMANDS],
+    ownDataRead: [...OWN_DATA_READ_COMMANDS],
+    nir1Publication: [...NIR1_PUBLICATION_COMMANDS],
+    nir1RestrictedOnly: [...NIR1_RESTRICTED_ONLY_COMMANDS],
+    stop: [...ALLOWED_STOP_COMMANDS],
+  };
+}
+
+/**
+ * The route a command takes under `policy` with the own-data-read opening in
+ * the given state. Exposed for tests so the ledger and the SQL classifier can
+ * be pinned without a gate.
+ */
+export function d2aCommandRouteForTest(
+  command: string,
+  args: CommandArgs,
+  policy: {
+    readonly closedTables: readonly string[];
+    readonly readOpenTables: readonly string[];
+    readonly readOpenColumns: readonly string[];
+  },
+  ownDataReadOpen: boolean,
+): D2aRoute {
+  return commandRoute(
+    command,
+    args,
+    {
+      closedTables: new Set(policy.closedTables),
+      readOpenTables: new Set(policy.readOpenTables),
+      readOpenColumns: new Set(policy.readOpenColumns),
+    },
+    ownDataReadOpen,
+  );
+}
+
+export interface D2aRouteCondition {
+  readonly restricted: boolean;
+  readonly unavailable: boolean;
+  /** A first-restricted activation is in flight (its Native step is pending). */
+  readonly activating: boolean;
+  /** The call carries a caller identity Main issued and still holds. */
+  readonly identityIssued: boolean;
+}
+
+export type D2aRouteDecision =
+  | { readonly allow: true }
+  | { readonly allow: false; readonly reason: string };
+
+/**
+ * Invoke-time decision for one route (K3/2 "区分の意味"). One exhaustive
+ * switch: adding a route class without deciding it is a compile error.
+ *
+ *  - unrestricted: everything passes except `nir1-restricted-only`
+ *  - unavailable: only `internal` and `native-mutation` pass
+ *  - restricted: `internal`, `native-mutation`, `license-control` pass; the
+ *    three identity-bound classes pass only with a Main-issued identity and
+ *    outside an activation; the rest are refused
+ */
+export function d2aRouteDecision(
+  route: D2aRoute,
+  condition: D2aRouteCondition,
+): D2aRouteDecision {
+  const allow: D2aRouteDecision = { allow: true };
+  const refuse = (reason: string): D2aRouteDecision => ({
+    allow: false,
+    reason,
+  });
+  const localOnly = "is unavailable in profile local-only mode";
+  const closed = condition.restricted || condition.unavailable;
+  if (!closed) {
+    return route === "nir1-restricted-only"
+      ? refuse("is only available in profile local-only mode")
+      : allow;
+  }
+  switch (route) {
+    case "internal":
+    case "native-mutation":
+      return allow;
+    case "license-control":
+      return condition.unavailable
+        ? refuse("is unavailable until the Native profile gate is ready")
+        : allow;
+    case "own-data-read":
+    case "nir1-publication":
+    case "nir1-restricted-only":
+      if (condition.unavailable) {
+        return refuse("is unavailable until the Native profile gate is ready");
+      }
+      if (condition.activating) {
+        return refuse("is unavailable while the profile is being restricted");
+      }
+      if (!condition.identityIssued) {
+        return refuse("requires a main-issued caller identity");
+      }
+      return allow;
+    case "old-external-ai":
+    case "old-local-ai":
+    case "plaintext-publication":
+    case "external-url":
+    case "unclassified":
+      return refuse(localOnly);
+    default: {
+      const exhaustive: never = route;
+      return refuse(`unknown route ${String(exhaustive)}`);
+    }
+  }
 }
 
 function denied(route: D2aRoute, detail: string): Error {
   return new Error(`${D2A_EGRESS_DENIED_MARKER} ${route}: ${detail}`);
 }
 
+/**
+ * What a main egress participant's `quiesce` is given (stage 3). A participant
+ * that has no use for it ignores the argument.
+ */
+export interface MainEgressParticipantContext {
+  /**
+   * Native's stop request for the AI in flight, valid while the activation holds
+   * its reservation (stage 3). It never throws and returns whether Native took
+   * it. Calling it again repeats the same request.
+   */
+  abortNativeInFlight(): boolean;
+}
+
 export interface ProfileEgressGate {
   readonly restricted: boolean;
   readonly unavailable: boolean;
+  /** Stages 2 to 6 of an activation are running. */
+  readonly activating?: boolean;
+  /** The closed state for the renderer (DR-DA2-9). */
+  statusView?(): ProfileEgressStatusView;
+  /**
+   * Called synchronously at stage 2 (`activating`), at stage 6
+   * (`restricted`) and when the gate becomes unavailable. A listener that
+   * throws during stage 2 fails the activation closed.
+   */
+  onStatusChange?(
+    listener: (view: ProfileEgressStatusView) => void,
+  ): () => void;
   issueCallerIdentity(senderId: number): MainIssuedCallerIdentity;
+  /** Whether `identity` is exactly the one Main issued to its sender. */
+  isIssuedCallerIdentity?(identity: unknown): boolean;
   assertInvoke(command: string, args: CommandArgs): void;
+  /**
+   * `own-data-read` classification of a generic DB command, for Native's
+   * read-only check: `true` / `false` for `db_execute`, one flag per statement
+   * for `db_execute_batch`. `undefined` when no classification applies (not a
+   * generic DB command, an unrestricted or unavailable profile, or the
+   * own-data-read opening is off). Call after `assertInvoke` succeeded.
+   */
+  classifyOwnDataRead?(
+    command: string,
+    args: CommandArgs,
+  ): boolean | boolean[] | undefined;
   /** Re-authorize a result admitted before profile restriction began. */
   assertPlaintextPublication(command: string, args: CommandArgs): void;
   allowsBackendEvent(channel: string): boolean;
   assertExternalUrl(): void;
-  /** Main-only lifecycle participants; never exposed through renderer IPC. */
+  /**
+   * Main-only lifecycle participants; never exposed through renderer IPC.
+   * `forceStop` is requested (not awaited) when stage 3 runs out of time.
+   */
   registerMainEgressParticipant(
     name: string,
-    quiesce: () => Promise<void>,
+    quiesce: (context: MainEgressParticipantContext) => Promise<void>,
+    forceStop?: () => unknown,
   ): void;
-  activateFirstRestrictedPublication?(): Promise<void>;
+  /**
+   * Stages 2 to 7 of the profile activation (DR-DA2-17). Stage 2 runs inside
+   * this call, synchronously; the promise settles after stage 6 with the
+   * resulting state (`restricted`, or `unavailable` with its reason). Only a
+   * token from `consumeProfileActivation` is accepted, once.
+   */
+  beginProfileActivation?(
+    consumed: ConsumedProfileActivation,
+  ): Promise<ProfileEgressStatusView>;
+  /**
+   * The app is quitting (`will-quit`). An activation still in stage 2 or 3
+   * does not go on to Native's stages 4 and 5; it fails closed instead.
+   */
+  noteAppQuitting?(): void;
   observeBackendEvent?(channel: string, payload: unknown): void;
   /** Main-only proof from a Native restore result; never exposed to renderer. */
   observeWorkspaceLifecycleResult?(payload: unknown): void;
   /** Trusted successful Native Open result plus the main-validated target. */
   observeWorkspaceOpenResult?(payload: unknown, workspacePath: string): void;
+}
+
+/**
+ * The gate `createProfileEgressGate` returns: the DA-2 members are required,
+ * so that the product's wiring (`index.ts`, the router, the controller)
+ * cannot lose one without a type error. Test fakes keep using
+ * `ProfileEgressGate` (DR-DA2-25, R-4).
+ */
+export interface ProductProfileEgressGate extends ProfileEgressGate {
+  readonly activating: boolean;
+  statusView(): ProfileEgressStatusView;
+  onStatusChange(listener: (view: ProfileEgressStatusView) => void): () => void;
+  isIssuedCallerIdentity(identity: unknown): boolean;
+  beginProfileActivation(
+    consumed: ConsumedProfileActivation,
+  ): Promise<ProfileEgressStatusView>;
+  noteAppQuitting(): void;
 }
 
 interface ReadyWorkspaceBinding {
@@ -557,9 +1053,33 @@ interface ReadyWorkspaceBinding {
   readonly revision: number;
 }
 
-class NativeBoundProfileEgressGate implements ProfileEgressGate {
+interface NativeBoundProfileEgressGateInit {
+  readonly status: NativeProfileEgressStatus | null;
+  /** Set when the gate starts unavailable; the reason is kept. */
+  readonly unavailableReason: ProfileEgressUnavailableReason | null;
+  readonly policy: NativeProfileEgressPolicy;
+  readonly registerCaller?: (identity: MainIssuedCallerIdentity) => void;
+  readonly invalidateCallers?: () => void;
+  /** Native stages 4 and 5; refused by Native without the reservation. */
+  readonly commitActivation?: () => Promise<string>;
+  /**
+   * Native's stop request for the AI in flight after a stage 2 or 3 failure
+   * (DR-DA2-24); `true` when a reservation existed.
+   */
+  readonly abortInFlight?: () => boolean;
+  readonly ownDataReadOpen: boolean;
+  readonly participantBoundMs: number;
+}
+
+interface MainEgressParticipant {
+  readonly quiesce: (context: MainEgressParticipantContext) => Promise<void>;
+  readonly forceStop: (() => unknown) | null;
+}
+
+class NativeBoundProfileEgressGate implements ProductProfileEgressGate {
   private _restricted: boolean;
   private _unavailable: boolean;
+  private _unavailableReason: ProfileEgressUnavailableReason | null;
   private profileId: string;
   private callerEpoch: number;
   private readonly registerCaller:
@@ -567,13 +1087,20 @@ class NativeBoundProfileEgressGate implements ProfileEgressGate {
     | null;
   private readonly invalidateCallers: (() => void) | null;
   private policy: NativeProfileEgressPolicy;
-  private readonly activateProfileEgress: (() => Promise<string>) | null;
-  private activationPromise: Promise<void> | null = null;
+  private readonly commitActivation: (() => Promise<string>) | null;
+  private readonly abortInFlight: (() => boolean) | null;
+  private readonly participantBoundMs: number;
+  private appQuitting = false;
+  private activationPromise: Promise<ProfileEgressStatusView> | null = null;
+  private activationStarted = false;
   private activationCompleted = false;
   private mainEgressRegistrationOpen = true;
   private readonly mainEgressParticipants = new Map<
     string,
-    () => Promise<void>
+    MainEgressParticipant
+  >();
+  private readonly statusListeners = new Set<
+    (view: ProfileEgressStatusView) => void
   >();
   private workspaceId: string | null = null;
   // Safe Mode/restore-only keeps a restricted authorization target even while
@@ -605,22 +1132,26 @@ class NativeBoundProfileEgressGate implements ProfileEgressGate {
     return this._unavailable;
   }
 
-  constructor(
-    status: NativeProfileEgressStatus | null,
-    unavailable: boolean,
-    policy: NativeProfileEgressPolicy,
-    registerCaller?: (identity: MainIssuedCallerIdentity) => void,
-    invalidateCallers?: () => void,
-    activateProfileEgress?: () => Promise<string>,
-  ) {
+  private readonly ownDataReadOpen: boolean;
+
+  constructor(init: NativeBoundProfileEgressGateInit) {
+    const { status } = init;
+    const unavailable = init.unavailableReason !== null;
+    this.ownDataReadOpen = init.ownDataReadOpen;
     const profileId = status?.profileId;
     const callerEpoch = status?.callerEpoch;
     this._restricted = unavailable || status?.restricted === true;
     this._unavailable = unavailable;
-    this.policy = policy;
-    this.registerCaller = registerCaller ?? null;
-    this.invalidateCallers = invalidateCallers ?? null;
-    this.activateProfileEgress = activateProfileEgress ?? null;
+    this._unavailableReason = init.unavailableReason;
+    this.policy = init.policy;
+    this.registerCaller = init.registerCaller ?? null;
+    this.invalidateCallers = init.invalidateCallers ?? null;
+    this.commitActivation = init.commitActivation ?? null;
+    this.abortInFlight = init.abortInFlight ?? null;
+    this.participantBoundMs = Math.min(
+      Math.max(0, init.participantBoundMs),
+      PROFILE_EGRESS_PARTICIPANT_BOUND_MS,
+    );
     this.profileId =
       typeof profileId === "string" &&
       profileId.trim() === profileId &&
@@ -633,6 +1164,63 @@ class NativeBoundProfileEgressGate implements ProfileEgressGate {
       callerEpoch >= 0
         ? callerEpoch
         : 0;
+  }
+
+  get activating(): boolean {
+    return this.activationPromise !== null;
+  }
+
+  statusView(): ProfileEgressStatusView {
+    if (this._unavailable) {
+      return {
+        state: "unavailable",
+        reason: this._unavailableReason ?? "activation-failed",
+      };
+    }
+    if (this.activationPromise !== null) return { state: "activating" };
+    return this._restricted
+      ? { state: "restricted" }
+      : { state: "unrestricted" };
+  }
+
+  onStatusChange(
+    listener: (view: ProfileEgressStatusView) => void,
+  ): () => void {
+    this.statusListeners.add(listener);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
+
+  /** Every listener runs; the first error is rethrown after all ran. */
+  private notifyStatus(view: ProfileEgressStatusView): void {
+    let failure: unknown = null;
+    for (const listener of [...this.statusListeners]) {
+      try {
+        listener(view);
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    if (failure !== null) throw failure;
+  }
+
+  isIssuedCallerIdentity(identity: unknown): boolean {
+    if (
+      identity === null ||
+      typeof identity !== "object" ||
+      Array.isArray(identity)
+    ) {
+      return false;
+    }
+    const candidate = identity as Partial<MainIssuedCallerIdentity>;
+    if (typeof candidate.senderId !== "number") return false;
+    const issued = this.identities.get(candidate.senderId);
+    return (
+      issued !== undefined &&
+      issued === identity &&
+      !this.registrationErrors.has(candidate.senderId)
+    );
   }
 
   issueCallerIdentity(senderId: number): MainIssuedCallerIdentity {
@@ -673,7 +1261,28 @@ class NativeBoundProfileEgressGate implements ProfileEgressGate {
   }
 
   assertInvoke(command: string, args: CommandArgs): void {
-    if (!this.restricted && !this.unavailable) return;
+    if (!this.restricted && !this.unavailable) {
+      // Unrestricted: nothing is checked, except that a restricted-only
+      // command is refused (K3/2 `nir1-restricted-only`). Decided by command
+      // name so ordinary SQL is not classified on the unrestricted hot path.
+      if (
+        (NIR1_RESTRICTED_ONLY_COMMANDS as readonly string[]).includes(command)
+      ) {
+        const decision = d2aRouteDecision("nir1-restricted-only", {
+          restricted: false,
+          unavailable: false,
+          activating: false,
+          identityIssued: false,
+        });
+        if (!decision.allow) {
+          throw denied(
+            "nir1-restricted-only",
+            `route ${command} ${decision.reason}`,
+          );
+        }
+      }
+      return;
+    }
     if (
       this.unavailable &&
       (command === "db_execute" || command === "db_execute_batch")
@@ -683,7 +1292,7 @@ class NativeBoundProfileEgressGate implements ProfileEgressGate {
         `route ${command} is unavailable until the Native profile gate is ready`,
       );
     }
-    const route = commandRoute(command, args, this.policy);
+    const route = this.route(command, args);
     const callerIdentity = args.callerIdentity;
     const requiresBoundCaller =
       command === "db_execute" || command === "db_execute_batch";
@@ -697,22 +1306,67 @@ class NativeBoundProfileEgressGate implements ProfileEgressGate {
       );
     }
     this.assertIssuedCallerIdentity(callerIdentity, command);
-    if (
-      route === "old-external-ai" ||
-      route === "old-local-ai" ||
-      route === "plaintext-publication" ||
-      route === "external-url" ||
-      route === "unclassified"
-    ) {
-      throw denied(
-        route,
-        `route ${command} is unavailable in profile local-only mode`,
-      );
+    const decision = d2aRouteDecision(route, {
+      restricted: this.restricted,
+      unavailable: this.unavailable,
+      activating: this.activationPromise !== null,
+      identityIssued: callerIdentity !== undefined && callerIdentity !== null,
+    });
+    if (!decision.allow) {
+      throw denied(route, `route ${command} ${decision.reason}`);
     }
   }
 
+  classifyOwnDataRead(
+    command: string,
+    args: CommandArgs,
+  ): boolean | boolean[] | undefined {
+    if (!this.ownDataReadOpen || !this.restricted || this.unavailable) {
+      return undefined;
+    }
+    return dbOwnDataReadClassification(command, args, this.policy);
+  }
+
+  private route(command: string, args: CommandArgs): D2aRoute {
+    return commandRoute(command, args, this.policy, this.ownDataReadOpen);
+  }
+
   assertPlaintextPublication(command: string, args: CommandArgs): void {
-    if (commandRoute(command, args, this.policy) !== "plaintext-publication") {
+    const route = this.route(command, args);
+    if (route === "own-data-read") {
+      // Q-1: a typed read of the author's own data publishes nothing outside
+      // the profile, so a result admitted before activation may complete
+      // after it. No Native re-authorization and no completion check.
+      return;
+    }
+    if (route === "nir1-publication" || route === "nir1-restricted-only") {
+      // The issued identity must still be the one the request was admitted
+      // with: activation and workspace changes clear/rotate it.
+      this.assertIssuedCallerIdentity(args.callerIdentity, command);
+      if (!this.restricted && !this.unavailable) return;
+      if (
+        this.unavailable ||
+        this.activationPromise !== null ||
+        args.callerIdentity === undefined ||
+        args.callerIdentity === null
+      ) {
+        throw denied(
+          route,
+          `route ${command} completed after profile restriction began`,
+        );
+      }
+      return;
+    }
+    if (route === "old-external-ai" || route === "old-local-ai") {
+      // I-7 (DR-DA2-18): a legacy AI result that completes after stage 2 is
+      // not returned. Unrestricted keeps its behavior: no identity check.
+      if (!this.restricted && !this.unavailable) return;
+      throw denied(
+        route,
+        `route ${command} completed after profile restriction began`,
+      );
+    }
+    if (route !== "plaintext-publication") {
       return;
     }
 
@@ -785,16 +1439,17 @@ class NativeBoundProfileEgressGate implements ProfileEgressGate {
 
   registerMainEgressParticipant(
     name: string,
-    quiesce: () => Promise<void>,
+    quiesce: (context: MainEgressParticipantContext) => Promise<void>,
+    forceStop?: () => unknown,
   ): void {
     if (name.trim() !== name || name.length === 0) {
       throw new Error("main egress participant name must be non-empty");
     }
-    if (this.activationPromise) {
-      throw new Error("main egress activation has already started");
-    }
     if (this.activationCompleted || this.unavailable) {
       throw new Error("main egress activation has already completed");
+    }
+    if (this.activationStarted) {
+      throw new Error("main egress activation has already started");
     }
     if (!this.mainEgressRegistrationOpen) {
       throw new Error("main egress activation has already started");
@@ -802,84 +1457,257 @@ class NativeBoundProfileEgressGate implements ProfileEgressGate {
     if (this.mainEgressParticipants.has(name)) {
       throw new Error(`main egress participant is already registered: ${name}`);
     }
-    this.mainEgressParticipants.set(name, quiesce);
+    this.mainEgressParticipants.set(name, {
+      quiesce,
+      forceStop: forceStop ?? null,
+    });
   }
 
-  async activateFirstRestrictedPublication(): Promise<void> {
-    if (this.activationPromise) return this.activationPromise;
-    if (this.unavailable) {
-      throw denied("unclassified", "profile egress activation is unavailable");
+  beginProfileActivation(
+    consumed: ConsumedProfileActivation,
+  ): Promise<ProfileEgressStatusView> {
+    if (
+      consumed === null ||
+      typeof consumed !== "object" ||
+      !consumedProfileActivations.has(consumed)
+    ) {
+      return Promise.reject(
+        new Error(
+          "PROFILE_ACTIVATION_REFUSED:not-reserved: no consumed profile activation grant",
+        ),
+      );
     }
-    if (this.restricted) return;
+    consumedProfileActivations.delete(consumed);
+    if (this.activationStarted || this.restricted || this.unavailable) {
+      // Native consumed nothing it could commit (it refuses an activation of
+      // a restricted or reserved profile); Main closes nothing new.
+      return Promise.reject(
+        new Error(
+          "PROFILE_ACTIVATION_REFUSED:not-reserved: the profile is not unrestricted",
+        ),
+      );
+    }
 
-    // Close all egress synchronously while Native performs the durable
-    // transition and quiescence barrier. No invoke/event/url can slip through
-    // the activation window.
+    // Stage 2: close everything synchronously, in the same JS task as the
+    // consume. From here no new class is admitted at invoke time and results
+    // admitted before are refused at completion.
+    this.activationStarted = true;
     this.mainEgressRegistrationOpen = false;
     this._restricted = true;
-    const activate = this.activateProfileEgress;
-    this.activationPromise = (async () => {
+    let settle!: (view: ProfileEgressStatusView) => void;
+    const promise = new Promise<ProfileEgressStatusView>((resolve) => {
+      settle = resolve;
+    });
+    this.activationPromise = promise;
+    let stageTwoFailure: unknown = null;
+    try {
+      this.notifyStatus({ state: "activating" });
+    } catch (error) {
+      stageTwoFailure = error;
+    }
+
+    // Set once Native's stages 4 and 5 have been asked for. Before that, a
+    // failure leaves Native unrestricted with its admissions open, so the
+    // gate asks Native to stop the AI in flight (DR-DA2-24, DR-DA2-25). After
+    // it, Native has already asked for the same stop itself.
+    let commitRequested = false;
+    void (async (): Promise<ProfileEgressStatusView> => {
       try {
-        const participants = [...this.mainEgressParticipants.entries()];
-        if (participants.length > 0) {
-          const results = await Promise.allSettled(
-            participants.map(async ([name, quiesce]) => {
-              try {
-                await quiesce();
-              } catch (error) {
-                throw new Error(
-                  `main egress participant failed to drain: ${name}: ${error instanceof Error ? error.message : String(error)}`,
-                  { cause: error },
-                );
-              }
-            }),
-          );
-          const failed = results.find(
-            (result): result is PromiseRejectedResult =>
-              result.status === "rejected",
-          );
-          if (failed) throw failed.reason;
-        }
-        if (!activate) {
-          throw denied(
-            "unclassified",
-            "profile egress activation is unavailable",
+        if (stageTwoFailure !== null) {
+          throw new ProfileActivationStageError(
+            "activation-failed",
+            "profile activation stage 2 failed",
+            { cause: stageTwoFailure },
           );
         }
-        const raw = await activate();
+        await this.stopMainParticipants();
+        if (this.appQuitting) {
+          // L-3: a quit that began during stages 2 and 3 does not go on to
+          // stage 4; the state file stays unrestricted.
+          throw new ProfileActivationStageError(
+            "activation-failed",
+            "the app is quitting",
+          );
+        }
+        const commit = this.commitActivation;
+        if (!commit) {
+          throw new ProfileActivationStageError(
+            "activation-failed",
+            "profile activation commit is unavailable",
+          );
+        }
+        let raw: string;
+        try {
+          commitRequested = true;
+          raw = await commit();
+        } catch (error) {
+          throw new ProfileActivationStageError(
+            nativeUnavailableReason(error, "activation-failed"),
+            "profile activation commit failed",
+            { cause: error },
+          );
+        }
         const status = JSON.parse(raw) as NativeProfileEgressStatus;
         const policy = parseNativeProfileEgressPolicy(status);
-        if (!isValidNativeProfileEgressStatus(status, policy, true)) {
-          throw denied(
-            "unclassified",
-            "profile egress activation returned an invalid restricted status",
-          );
-        }
         if (
+          !isValidNativeProfileEgressStatus(status, policy, true) ||
           typeof status.profileId !== "string" ||
           typeof status.callerEpoch !== "number" ||
           !policy
         ) {
-          throw denied(
-            "unclassified",
+          throw new ProfileActivationStageError(
+            "activation-failed",
             "profile egress activation returned an invalid restricted status",
           );
         }
+        // Stage 6.
         this.profileId = status.profileId;
         this.callerEpoch = status.callerEpoch;
         this.policy = policy;
         this.identities.clear();
         this.registrationErrors.clear();
         this.activationCompleted = true;
+        this.activationPromise = null;
+        const view: ProfileEgressStatusView = { state: "restricted" };
+        try {
+          this.notifyStatus(view);
+        } catch (error) {
+          console.warn(
+            `[grimodex-electron] profile egress listener failed after stage 6: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+        // Stage 7: the next invoke registers each caller at the new epoch.
+        return view;
       } catch (error) {
+        const reason =
+          error instanceof ProfileActivationStageError
+            ? error.reason
+            : "activation-failed";
+        console.error(
+          `[grimodex-electron] D2a profile activation failed closed: ${reason}: ${error instanceof Error ? error.message : String(error)}`,
+        );
         this._unavailable = true;
         this._restricted = true;
-        throw error;
-      } finally {
+        this._unavailableReason = reason;
         this.activationPromise = null;
+        // Before the notice: the AI admitted before stage 2 must not keep
+        // sending on Native, which is still unrestricted here.
+        if (!commitRequested) this.requestNativeInFlightAbort();
+        const view: ProfileEgressStatusView = { state: "unavailable", reason };
+        try {
+          this.notifyStatus(view);
+        } catch (listenerError) {
+          console.warn(
+            `[grimodex-electron] profile egress listener failed while unavailable: ${listenerError instanceof Error ? listenerError.message : String(listenerError)}`,
+          );
+        }
+        return view;
       }
-    })();
-    return this.activationPromise;
+    })().then(settle);
+    return promise;
+  }
+
+  /**
+   * Native's stop request for the AI in flight (DR-DA2-24). A missing or
+   * failing call is logged and never stops the move to unavailable: Main
+   * refuses every new class and every late result from here on either way.
+   */
+  private requestNativeInFlightAbort(): boolean {
+    const abort = this.abortInFlight;
+    if (!abort) {
+      console.error(
+        "[grimodex-electron] D2a profile activation: Native cannot stop the AI in flight (no abort call)",
+      );
+      return false;
+    }
+    try {
+      if (abort() !== true) {
+        console.error(
+          "[grimodex-electron] D2a profile activation: Native held no reservation to stop the AI in flight",
+        );
+        return false;
+      }
+      return true;
+    } catch (error) {
+      console.error(
+        `[grimodex-electron] D2a profile activation: Native's stop request failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return false;
+    }
+  }
+
+  noteAppQuitting(): void {
+    this.appQuitting = true;
+  }
+
+  /**
+   * Stage 3: every registered participant once, in parallel, inside one
+   * bound. A participant that has not finished when the bound runs out is
+   * asked to force-stop; the activation does not wait for it.
+   */
+  private async stopMainParticipants(): Promise<void> {
+    const participants = [...this.mainEgressParticipants.entries()];
+    if (participants.length === 0) return;
+    // The stop request Native offers while the activation holds its
+    // reservation (stage 3). The gate lends it to a participant whose work is
+    // in Native, so that work can end before the participant's own bound runs
+    // out. It is the request stage 5 (or a failed stage 4) makes anyway, made
+    // early; it opens and closes nothing.
+    // Valid only for stage 3: the stop request is lent while the reservation is
+    // held, and a call after the stage (a participant that kept the context)
+    // does nothing.
+    let participantContextValid = true;
+    const participantContext: MainEgressParticipantContext = {
+      abortNativeInFlight: () =>
+        participantContextValid ? this.requestNativeInFlightAbort() : false,
+    };
+    const pending = new Set(participants.map(([name]) => name));
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), this.participantBoundMs);
+    });
+    const all = Promise.allSettled(
+      participants.map(async ([name, participant]) => {
+        try {
+          await participant.quiesce(participantContext);
+        } catch (error) {
+          throw new ProfileActivationStageError(
+            "participant-failed",
+            `main egress participant failed to drain: ${name}`,
+            { cause: error },
+          );
+        } finally {
+          pending.delete(name);
+        }
+      }),
+    );
+    try {
+      const outcome = await Promise.race([all, timeout]);
+      if (outcome === "timeout") {
+        for (const [name, participant] of participants) {
+          if (!pending.has(name) || !participant.forceStop) continue;
+          try {
+            void Promise.resolve(participant.forceStop()).catch(
+              () => undefined,
+            );
+          } catch {
+            // The activation is failing closed either way.
+          }
+        }
+        throw new ProfileActivationStageError(
+          "participant-timeout",
+          `main egress participants did not stop within ${this.participantBoundMs} ms: ${[...pending].join(", ")}`,
+        );
+      }
+      const failed = outcome.find(
+        (result): result is PromiseRejectedResult =>
+          result.status === "rejected",
+      );
+      if (failed) throw failed.reason;
+    } finally {
+      participantContextValid = false;
+      if (timer !== null) clearTimeout(timer);
+    }
   }
 
   /**
@@ -922,10 +1750,7 @@ class NativeBoundProfileEgressGate implements ProfileEgressGate {
 
     // A successful replacement or a different workspace event supersedes an
     // old proof.  Never overwrite that binding with the retained old target.
-    if (
-      this.workspaceId !== null &&
-      this.workspaceId !== proof.workspaceId
-    ) {
+    if (this.workspaceId !== null && this.workspaceId !== proof.workspaceId) {
       this.pendingUnchangedWorkspaceBinding = null;
       return;
     }
@@ -1009,10 +1834,7 @@ class NativeBoundProfileEgressGate implements ProfileEgressGate {
       this.pendingUnchangedWorkspaceBinding = null;
       return;
     }
-    if (
-      this.workspaceId !== null &&
-      this.workspaceId !== proof.workspaceId
-    ) {
+    if (this.workspaceId !== null && this.workspaceId !== proof.workspaceId) {
       this.pendingUnchangedWorkspaceBinding = null;
       return;
     }
@@ -1216,33 +2038,31 @@ function parseNativeProfileEgressPolicy(
     return null;
   }
   const policy = status.sqlPolicy as Record<string, unknown>;
+  // Unknown keys and unknown versions are unavailable (fail closed).
   if (
     Object.keys(policy).some(
       (key) =>
         key !== "version" &&
-        key !== "protectedTables" &&
-        key !== "protectedColumns",
+        key !== "closedTables" &&
+        key !== "readOpenTables" &&
+        key !== "readOpenColumns",
     )
   ) {
     return null;
   }
   if (policy.version !== PROFILE_EGRESS_POLICY_VERSION) return null;
-  if (!Array.isArray(policy.protectedTables)) return null;
-  if (!Array.isArray(policy.protectedColumns)) return null;
 
-  const protectedTables = new Set<string>();
-  for (const value of policy.protectedTables) {
-    if (typeof value !== "string" || value.trim() !== value || value === "") {
-      return null;
-    }
-    const normalized = value.toLowerCase();
-    if (protectedTables.has(normalized)) return null;
-    protectedTables.add(normalized);
+  const closedTables = parseTableSet(policy.closedTables);
+  const readOpenTables = parseTableSet(policy.readOpenTables);
+  if (closedTables === null || readOpenTables === null) return null;
+  // A table is declared in exactly one class.
+  for (const table of readOpenTables) {
+    if (closedTables.has(table)) return null;
   }
-  if (protectedTables.size === 0) return null;
 
-  const protectedColumns = new Set<string>();
-  for (const value of policy.protectedColumns) {
+  if (!Array.isArray(policy.readOpenColumns)) return null;
+  const readOpenColumns = new Set<string>();
+  for (const value of policy.readOpenColumns) {
     if (value === null || typeof value !== "object" || Array.isArray(value)) {
       return null;
     }
@@ -1265,10 +2085,24 @@ function parseNativeProfileEgressPolicy(
       return null;
     }
     const key = `${table.toLowerCase()}.${column.toLowerCase()}`;
-    if (protectedColumns.has(key)) return null;
-    protectedColumns.add(key);
+    if (readOpenColumns.has(key)) return null;
+    readOpenColumns.add(key);
   }
-  return { protectedTables, protectedColumns };
+  return { closedTables, readOpenTables, readOpenColumns };
+}
+
+function parseTableSet(value: unknown): Set<string> | null {
+  if (!Array.isArray(value)) return null;
+  const tables = new Set<string>();
+  for (const entry of value) {
+    if (typeof entry !== "string" || entry.trim() !== entry || entry === "") {
+      return null;
+    }
+    const normalized = entry.toLowerCase();
+    if (tables.has(normalized)) return null;
+    tables.add(normalized);
+  }
+  return tables.size === 0 ? null : tables;
 }
 
 function isValidNativeProfileEgressStatus(
@@ -1291,54 +2125,85 @@ function isValidNativeProfileEgressStatus(
   );
 }
 
+export interface ProfileEgressGateOptions {
+  /**
+   * Test seam for the own-data-read opening. Production code does not pass it:
+   * the gate follows `D2A_OWN_DATA_READ_OPEN`.
+   */
+  readonly ownDataReadOpen?: boolean;
+  /**
+   * Test seam for a shorter stage 3 bound. Production code does not pass it;
+   * a value above `PROFILE_EGRESS_PARTICIPANT_BOUND_MS` is cut to it.
+   */
+  readonly participantBoundMs?: number;
+  /**
+   * The closed reason Native's Backend construction failed with, when
+   * `backend` is null because of it (R-7: `state-file-unreadable` is the
+   * state file's row 6). Without it a null backend is `backend-unavailable`.
+   */
+  readonly backendConstructionFailure?: ProfileEgressUnavailableReason | null;
+}
+
 export async function createProfileEgressGate(
   backend: MainProfileEgressBackend | null,
-): Promise<ProfileEgressGate> {
+  options: ProfileEgressGateOptions = {},
+): Promise<ProductProfileEgressGate> {
+  const ownDataReadOpen = options.ownDataReadOpen ?? D2A_OWN_DATA_READ_OPEN;
+  const participantBoundMs =
+    options.participantBoundMs ?? PROFILE_EGRESS_PARTICIPANT_BOUND_MS;
+  const unavailableGate = (
+    reason: ProfileEgressUnavailableReason,
+  ): ProductProfileEgressGate =>
+    new NativeBoundProfileEgressGate({
+      status: null,
+      unavailableReason: reason,
+      policy: emptyNativeProfileEgressPolicy(),
+      ownDataReadOpen,
+      participantBoundMs,
+    });
+  if (!backend) {
+    const failure = options.backendConstructionFailure;
+    return unavailableGate(
+      failure === "state-file-unreadable" ? failure : "backend-unavailable",
+    );
+  }
   if (
-    !backend?.initializeProfileEgress ||
+    !backend.initializeProfileEgress ||
     !backend.registerProfileEgressCaller ||
     !backend.invalidateProfileEgressCallers
   ) {
-    return new NativeBoundProfileEgressGate(null, true, {
-      protectedTables: new Set(),
-      protectedColumns: new Set(),
-    });
+    return unavailableGate("backend-unavailable");
   }
   try {
     const raw = await backend.initializeProfileEgress!();
     const status = JSON.parse(raw) as NativeProfileEgressStatus;
     const policy = parseNativeProfileEgressPolicy(status);
-    if (!isValidNativeProfileEgressStatus(status, policy, false)) {
-      return new NativeBoundProfileEgressGate(null, true, {
-        protectedTables: new Set(),
-        protectedColumns: new Set(),
-      });
+    if (!isValidNativeProfileEgressStatus(status, policy, false) || !policy) {
+      return unavailableGate("status-invalid");
     }
-    if (!policy) {
-      return new NativeBoundProfileEgressGate(null, true, {
-        protectedTables: new Set(),
-        protectedColumns: new Set(),
-      });
-    }
-    return new NativeBoundProfileEgressGate(
+    return new NativeBoundProfileEgressGate({
       status,
-      false,
+      unavailableReason: null,
       policy,
-      (identity) => {
+      registerCaller: (identity) => {
         backend.registerProfileEgressCaller!(JSON.stringify(identity));
       },
-      () => backend.invalidateProfileEgressCallers!(),
-      backend.activateProfileEgress
-        ? () => backend.activateProfileEgress!()
+      invalidateCallers: () => backend.invalidateProfileEgressCallers!(),
+      commitActivation: backend.profileActivationCommit
+        ? () => backend.profileActivationCommit!()
         : undefined,
-    );
+      abortInFlight: backend.profileActivationAbortInFlight
+        ? () => backend.profileActivationAbortInFlight!()
+        : undefined,
+      ownDataReadOpen,
+      participantBoundMs,
+    });
   } catch (error) {
+    // The closed reason only; the detail (Native keeps paths out of it, but
+    // the message is not part of the renderer contract) stays in this log.
     console.error(
       `[grimodex-electron] D2a profile egress startup failed: ${error instanceof Error ? error.message : String(error)}`,
     );
-    return new NativeBoundProfileEgressGate(null, true, {
-      protectedTables: new Set(),
-      protectedColumns: new Set(),
-    });
+    return unavailableGate(nativeUnavailableReason(error, "status-invalid"));
   }
 }

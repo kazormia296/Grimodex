@@ -163,6 +163,33 @@ export const PRODUCT_JOURNEY_CATALOG = freezeEntries([
     capabilities: ["electron", "napi"],
   },
   {
+    id: "chat-stream-folder-switch",
+    domains: ["chat", "scene-scope"],
+    interactions: ["scene-scope->chat", "chat->sqlite"],
+    contracts: ["scope-transition:chat-stream:folder"],
+    capabilities: ["electron", "napi"],
+    description:
+      "real folder picker -> pending regular chat stream -> captured folder session and correlated terminal audit persist without new-folder leakage",
+  },
+  {
+    id: "chat-stream-snippet-switch",
+    domains: ["chat", "snippet"],
+    interactions: ["snippet->chat", "chat->sqlite"],
+    contracts: ["scope-transition:chat-stream:snippet"],
+    capabilities: ["electron", "napi"],
+    description:
+      "real snippet picker -> pending regular chat stream -> captured snippet session and correlated terminal audit persist without new-snippet leakage",
+  },
+  {
+    id: "chat-stream-codex-switch",
+    domains: ["chat", "codex"],
+    interactions: ["codex->chat", "chat->sqlite"],
+    contracts: ["scope-transition:chat-stream:codex"],
+    capabilities: ["electron", "napi"],
+    description:
+      "real Codex picker -> pending regular chat stream -> Codex A transcript, prompt and audit ownership persist without Codex B leakage",
+  },
+  {
     id: "workspace-switch-authority",
     domains: ["workspace-lifecycle", "editor", "scene-persistence"],
     interactions: [
@@ -218,17 +245,19 @@ export const PRODUCT_JOURNEY_CATALOG = freezeEntries([
     capabilities: ["electron", "napi"],
   },
   {
-    id: "chat-stream-workspace-switch",
-    domains: ["chat", "workspace-lifecycle"],
-    interactions: ["workspace-lifecycle->chat"],
-    contracts: ["scope-transition:chat-stream:workspace"],
-    capabilities: ["electron", "napi"],
-  },
-  {
     id: "agent-stream-project-switch",
     domains: ["chat", "project-lifecycle"],
     interactions: ["project-lifecycle->chat"],
     contracts: ["scope-transition:agent-stream:project"],
+    capabilities: ["electron", "napi"],
+    description:
+      "Agent-mode send_agent_message -> strict project quiescence -> old-project transcript/audit persistence",
+  },
+  {
+    id: "chat-stream-workspace-switch",
+    domains: ["chat", "workspace-lifecycle"],
+    interactions: ["workspace-lifecycle->chat"],
+    contracts: ["scope-transition:chat-stream:workspace"],
     capabilities: ["electron", "napi"],
   },
   {
@@ -237,27 +266,17 @@ export const PRODUCT_JOURNEY_CATALOG = freezeEntries([
     interactions: ["workspace-lifecycle->chat"],
     contracts: ["scope-transition:agent-stream:workspace"],
     capabilities: ["electron", "napi"],
+    description:
+      "Agent-mode send_agent_message -> strict workspace quiescence -> old-workspace transcript/audit persistence",
   },
   {
-    id: "chat-stream-folder-scope",
-    domains: ["chat", "scene-scope"],
-    interactions: [],
-    contracts: ["scope-transition:chat-stream:folder"],
+    id: "mastra-agent-turn-gate-load-audit",
+    domains: ["chat", "sqlite"],
+    interactions: ["chat->sqlite"],
+    contracts: ["mastra:agent-turn-gate-load-audit"],
     capabilities: ["electron", "napi"],
-  },
-  {
-    id: "chat-stream-codex-scope",
-    domains: ["chat", "codex"],
-    interactions: [],
-    contracts: ["scope-transition:chat-stream:codex"],
-    capabilities: ["electron", "napi"],
-  },
-  {
-    id: "chat-stream-snippet-scope",
-    domains: ["chat", "snippet"],
-    interactions: [],
-    contracts: ["scope-transition:chat-stream:snippet"],
-    capabilities: ["electron", "napi"],
+    description:
+      "gate L opened by its own seam -> typed refusals write nothing -> admitted start lazy-loads the third bundle, then ok:false for the missing key before the Agent runs -> no audit row, nothing sent",
   },
   {
     id: "editor-pending-project-switch",
@@ -320,6 +339,30 @@ export const PRODUCT_JOURNEY_CATALOG = freezeEntries([
       "fixed provider response -> production extraction and quote display -> human review -> Native V2 Prepare/Apply -> restart without duplicate Events",
   },
   {
+    id: "chronicle-extract-edit-approve-apply-reopen",
+    domains: ["chronicle-extraction"],
+    interactions: [
+      "chronicle-extraction->sqlite",
+      "sqlite->chronicle-extraction",
+    ],
+    contracts: ["chronicle:extract-edit-approve-apply-reopen"],
+    capabilities: ["electron", "napi"],
+    description:
+      "fixed provider response -> production extraction -> human edit of one proposal (secret off, human-derived child) -> approve all -> Native V2 Prepare/Apply of the edited revision with secret Events -> restart without duplicate Events",
+  },
+  {
+    id: "chronicle-extract-current-scene-apply-reopen",
+    domains: ["chronicle-extraction"],
+    interactions: [
+      "chronicle-extraction->sqlite",
+      "sqlite->chronicle-extraction",
+    ],
+    contracts: ["chronicle:extract-current-scene-apply-reopen"],
+    capabilities: ["electron", "napi"],
+    description:
+      "folder with sibling scenes -> open scene selected as the extraction target -> one-scene Run (scope, one window, sealed body of that scene only) -> human edit (secret off) and approval -> readable IR admission preconditions -> Native V2 Prepare/Apply with secret Events -> restart without duplicate Events",
+  },
+  {
     id: "codex-entity-relation-review-apply-reopen",
     domains: ["codex", "scene-persistence", "workspace-lifecycle"],
     interactions: ["codex->sqlite", "sqlite->codex"],
@@ -327,6 +370,15 @@ export const PRODUCT_JOURNEY_CATALOG = freezeEntries([
     capabilities: ["electron", "napi"],
     description:
       "normal Codex entry creation -> typed Entity/Relation relation selection -> direct scope/material -> Native evidence review -> explicit approval -> target-bound cold reopen",
+  },
+  {
+    id: "nir1-scene-scope-projection-acceptance",
+    domains: ["codex", "scene-persistence", "workspace-lifecycle"],
+    interactions: ["codex->sqlite", "sqlite->codex"],
+    contracts: ["scene-scope-projection:acceptance"],
+    capabilities: ["electron", "napi"],
+    description:
+      "typed Entity/Relation Revisions approved for an anchor and another Scene -> editor body saves keep both available -> cold reopen -> anchor move invalidates only the anchor Revision",
   },
   ...NARRATIVE_MAINTENANCE_PRODUCT_JOURNEY_CATALOG,
   ...NARRATIVE_C2ZC_PRODUCT_JOURNEY_CATALOG,
@@ -418,8 +470,10 @@ export const NARRATIVE_MAINTENANCE_ELECTRON_OWNER_PATHS = Object.freeze([
   "electron/main/narrativeMaintenance.review-fixes.test.ts",
   "electron/main/narrativeMaintenance.reacceptance.test.ts",
   "electron/main/narrativeMaintenance.reacceptance.wire.test.ts",
+  "electron/main/narrativeMaintenance.preemptBackoff.test.ts",
   "electron/main/narrativeMaintenance.wiring.test.ts",
   "electron/main/narrativeMaintenance.electronRoute.test.ts",
+  "electron/main/narrativeMaintenance.wakeOrigin.test.ts",
   "electron/main/narrativeMaintenanceBootstrap.ts",
   "electron/main/narrativeMaintenanceBootstrap.test.ts",
   "electron/main/narrativeMaintenanceCiSeam.ts",
@@ -430,6 +484,8 @@ export const NARRATIVE_MAINTENANCE_ELECTRON_OWNER_PATHS = Object.freeze([
   "electron/main/narrativeMaintenanceDelivery.test.ts",
   "electron/main/narrativeMaintenanceTriggers.ts",
   "electron/main/narrativeMaintenanceTriggers.test.ts",
+  "electron/main/narrativeMaintenanceTriggers.stall.test.ts",
+  "electron/main/narrativeMaintenanceTriggers.graphDemand.test.ts",
 ]);
 export const NARRATIVE_MAINTENANCE_ELECTRON_OWNER_GLOB =
   "electron/main/narrativeMaintenance*.ts";
@@ -453,6 +509,12 @@ export const PRODUCT_DOMAIN_RULES = freezeEntries([
       "electron/shared/productJourneyChronicleFixture.json",
       "electron/scripts/chronicle-extraction-product-journey.mjs",
       "scripts/chronicle-extraction-product-journey.test.mjs",
+      "electron/scripts/chronicle-edited-apply-product-journey.mjs",
+      "scripts/chronicle-edited-apply-product-journey.test.mjs",
+      "electron/scripts/chronicle-current-scene-product-journey.mjs",
+      "scripts/chronicle-current-scene-product-journey.test.mjs",
+      "electron/scripts/mastra-agent-turn-product-journey.mjs",
+      "scripts/mastra-agent-turn-product-journey.test.mjs",
       "scripts/product-journey-*.test.mjs",
       "scripts/electron-product-journey-*.test.mjs",
       "scripts/electron-product-journeys.test.mjs",
@@ -517,6 +579,23 @@ export const PRODUCT_DOMAIN_RULES = freezeEntries([
     paths: ["src/features/chat/**", "src/application/chat/**"],
   },
   {
+    id: "mastra-agent-turn",
+    domains: ["chat", "sqlite"],
+    contracts: ["mastra:agent-turn-gate-load-audit"],
+    paths: [
+      "electron/main/mastraTurnOwner.ts",
+      "electron/main/mastraAgentLoader.ts",
+      "electron/main/mastraAgentTurnGate.ts",
+      "electron/main/mastraEnv.ts",
+      "electron/main/mastra/**",
+      "electron/shared/mastraAgentTurnWire.ts",
+      "electron/shared/aiAuditEvents.ts",
+      "electron/scripts/build.mjs",
+      "electron/scripts/mastra-agent-turn-product-journey.mjs",
+      "scripts/mastra-agent-turn-product-journey.test.mjs",
+    ],
+  },
+  {
     id: "scene-scope",
     domains: ["scene-scope"],
     paths: [
@@ -556,6 +635,18 @@ export const PRODUCT_DOMAIN_RULES = freezeEntries([
     paths: ["src/features/project/**", "src/application/project/**"],
   },
   {
+    // ヘッダーの統合メニューは workspace 配下にあるが、プロジェクトの切り替えも
+    // このトリガーとパネルを通る。メニューの枠だけを変えたときにも
+    // project-switch の journey を選ぶ。
+    id: "workspace-menu-project-switch",
+    domains: ["project-lifecycle"],
+    paths: [
+      "src/features/workspace/WorkspaceMenu.tsx",
+      "src/features/workspace/WorkspaceMenuTrigger.tsx",
+      "src/features/workspace/useWorkspaceMenuKeyboard.ts",
+    ],
+  },
+  {
     id: "chat-project-scope-picker",
     domains: ["project-lifecycle"],
     contracts: ["scope-transition:chat-stream:project"],
@@ -588,7 +679,11 @@ export const PRODUCT_DOMAIN_RULES = freezeEntries([
   {
     id: "chronicle-extraction",
     domains: ["chronicle-extraction"],
-    contracts: ["chronicle:extract-review-apply-reopen"],
+    contracts: [
+      "chronicle:extract-review-apply-reopen",
+      "chronicle:extract-edit-approve-apply-reopen",
+      "chronicle:extract-current-scene-apply-reopen",
+    ],
     paths: [
       "src/features/chronicle/ChronicleExtractDialog.*",
       "src/features/chronicle/ChronicleEvidencePane.*",
@@ -686,7 +781,19 @@ export const PRODUCT_CONTRACT_REQUIREMENTS = freezeEntries([
     domains: ["chronicle-extraction"],
   },
   {
+    id: "chronicle:extract-edit-approve-apply-reopen",
+    domains: ["chronicle-extraction"],
+  },
+  {
+    id: "chronicle:extract-current-scene-apply-reopen",
+    domains: ["chronicle-extraction"],
+  },
+  {
     id: "codex:entity-relation-review-apply-reopen",
+    domains: ["codex", "sqlite", "scene-persistence", "workspace-lifecycle"],
+  },
+  {
+    id: "scene-scope-projection:acceptance",
     domains: ["codex", "sqlite", "scene-persistence", "workspace-lifecycle"],
   },
   {
@@ -737,16 +844,20 @@ export const PRODUCT_CONTRACT_REQUIREMENTS = freezeEntries([
     domains: ["chat", "project-lifecycle"],
   },
   {
-    id: "scope-transition:chat-stream:workspace",
-    domains: ["chat", "workspace-lifecycle"],
-  },
-  {
     id: "scope-transition:agent-stream:project",
     domains: ["chat", "project-lifecycle"],
   },
   {
+    id: "scope-transition:chat-stream:workspace",
+    domains: ["chat", "workspace-lifecycle"],
+  },
+  {
     id: "scope-transition:agent-stream:workspace",
     domains: ["chat", "workspace-lifecycle"],
+  },
+  {
+    id: "mastra:agent-turn-gate-load-audit",
+    domains: ["chat", "sqlite"],
   },
   {
     id: "scope-transition:editor-pending:project",
@@ -878,6 +989,7 @@ export const PRODUCT_INTERACTION_REQUIREMENTS = freezeEntries([
   { id: "editor->sqlite", domains: ["editor", "sqlite"] },
   { id: "sqlite->editor", domains: ["sqlite", "editor"] },
   { id: "scene-scope->chat", domains: ["scene-scope", "chat"] },
+  { id: "snippet->chat", domains: ["snippet", "chat"] },
   { id: "chat->sqlite", domains: ["chat", "sqlite"] },
   {
     id: "editor->workspace-lifecycle",

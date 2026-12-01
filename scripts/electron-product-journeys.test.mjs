@@ -20,11 +20,18 @@ import { fileURLToPath } from "node:url";
 
 import yaml from "js-yaml";
 
+import { stripScopeGate, unwrapIf } from "./ci-change-scope.test-support.mjs";
 import { closeElectronAppWithDiagnostics } from "../electron/scripts/close-electron-app.mjs";
-import { PRODUCT_JOURNEY_CATALOG } from "../electron/scripts/product-journey-catalog.mjs";
+import { FIXED_PRODUCT_JOURNEY_SHARDS } from "../electron/scripts/product-journey-shards.mjs";
+import {
+  digestProductJourneyCatalog,
+  PRODUCT_JOURNEY_CATALOG,
+} from "../electron/scripts/product-journey-catalog.mjs";
 import {
   createProductJourneyJournal,
   createProductJourneyHarness,
+  classifyDbusAddress,
+  inspectProductJourneyDbusEnvironment,
   invokeOk,
   isMainProcessErrorMessage,
   killProcessTree,
@@ -47,13 +54,23 @@ import {
   readNarrativeMaintenanceCiHeldFreshness,
   narrativeMaintenanceReceiptRoot,
   MAIN_PROCESS_NOISE_ALLOWLIST,
+  ProductJourneyOperationTimeoutError,
   runWithLaneWatchdog,
+  timeoutAbortReason,
   waitUntil,
   withOperationTimeout,
 } from "../electron/scripts/product-journey-harness.mjs";
 import {
+  assertSingleCreatedNode,
+  awaitCreatedNodes,
+  clickCreateMenuItem,
   configureWorkspace,
+  createFolderScopeAnchor,
+  createFolderThroughUi,
+  createSceneThroughUi,
   PRODUCT_JOURNEYS,
+  runProductJourneys,
+  selectCreatedNodes,
   selectPersistedFolderScopeAnchor,
 } from "../electron/scripts/product-journeys.mjs";
 import {
@@ -80,6 +97,510 @@ test("folder scope anchor waits for the new folder's persisted rename", () => {
     id: "new-folder",
     title,
   });
+});
+
+// A click that Playwright reports as failed can still have been handled by the
+// app, which then has created the node. Repeating the click creates a second
+// node whose create entry stays in the undo history. These tests drive the real
+// helpers with fake Playwright and harness objects; no Electron is started.
+
+function clickTimeout() {
+  return new Error(
+    "locator.click: Timeout 5000ms exceeded.\nCall log:\n  - waiting for getByRole('menuitem')",
+  );
+}
+
+/** A clock whose sleeps advance time by exactly the requested amount. */
+function fakeClock() {
+  let time = 0;
+  return {
+    now: () => time,
+    sleep: async (ms) => {
+      time += ms;
+    },
+  };
+}
+
+const OPEN_CREATE_MENU = 'open button[title="新規作成"]';
+
+function createMenuFakes(clickResults) {
+  const results = [...clickResults];
+  const calls = [];
+  return {
+    calls,
+    header: {
+      locator: (selector) => ({
+        click: async () => {
+          calls.push(`open ${selector}`);
+        },
+      }),
+    },
+    page: {
+      getByRole: (role, { name }) => ({
+        click: async ({ timeout }) => {
+          calls.push(`click ${role} ${name} ${timeout}`);
+          const result = results.shift();
+          if (result instanceof Error) throw result;
+        },
+      }),
+      keyboard: {
+        press: async (key) => {
+          calls.push(`press ${key}`);
+        },
+      },
+    },
+  };
+}
+
+/**
+ * Just enough of the scenes panel and of the db_execute bridge for the create
+ * helpers. Every menu item click creates a node, like the real app;
+ * `afterMenuItemClick` can then make that click fail or create more nodes.
+ */
+function createFakeTreeUi({
+  existing = [],
+  afterMenuItemClick = () => undefined,
+  onEditorLoaded = () => undefined,
+  renameInputVisible = false,
+} = {}) {
+  const nodes = existing.map((node) => ({
+    projectId: "project-1",
+    title: "",
+    content: "",
+    ...node,
+  }));
+  const calls = [];
+  let created = 0;
+  const addNode = (nodeType) => {
+    created += 1;
+    const node = {
+      id: `${nodeType}-created-${created}`,
+      nodeType,
+      projectId: "project-1",
+      title: nodeType === "scene" ? "シーン 2" : "Part.1",
+      content: "",
+    };
+    nodes.push(node);
+    return node;
+  };
+  let typedTitle = null;
+  const renameInput = {
+    waitFor: async () => {
+      if (!renameInputVisible) throw new Error("rename input is not visible");
+    },
+    fill: async (value) => {
+      typedTitle = value;
+    },
+    press: async () => {
+      if (typedTitle !== null) nodes.at(-1).title = typedTitle;
+    },
+  };
+  const editorSurface = {
+    waitFor: async () => {
+      await onEditorLoaded({ addNode });
+    },
+    locator: () => ({ first: () => ({ waitFor: async () => undefined }) }),
+  };
+  const header = {
+    waitFor: async () => undefined,
+    locator: () => ({
+      click: async () => {
+        calls.push("open-menu");
+      },
+    }),
+  };
+  let clicks = 0;
+  const page = {
+    locator(selector) {
+      if (selector.startsWith("[data-panel-header]")) return header;
+      if (selector.includes('data-droptarget-id="scenes-panel"')) {
+        return renameInput;
+      }
+      if (selector.includes("data-editor-loaded-document-id")) {
+        return { last: () => editorSurface };
+      }
+      throw new Error(`unexpected selector ${selector}`);
+    },
+    getByRole: (_role, { name }) => ({
+      click: async () => {
+        clicks += 1;
+        calls.push(`click ${name}`);
+        const node = addNode(name === "新しいシーン" ? "scene" : "folder");
+        await afterMenuItemClick({ clickIndex: clicks, node, addNode });
+      },
+    }),
+    keyboard: {
+      press: async (key) => {
+        calls.push(`press ${key}`);
+      },
+    },
+  };
+  const harness = {
+    invokeOk: async (_page, command, { sql, params }) => {
+      assert.equal(command, "db_execute");
+      const nodeType = /node_type = '(\w+)'/u.exec(sql)?.[1] ?? params[0];
+      return {
+        rows: nodes
+          .filter((node) => node.nodeType === nodeType)
+          .reverse()
+          .map(({ id, projectId, title, content }) => ({
+            id,
+            projectId,
+            title,
+            content,
+          })),
+      };
+    },
+    waitUntil: async (predicate, label) => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const value = await predicate();
+        if (value) return value;
+      }
+      throw new Error(`timeout waiting for ${label}`);
+    },
+  };
+  return {
+    harness,
+    page,
+    calls,
+    nodeIds: (nodeType) =>
+      nodes.filter((node) => node.nodeType === nodeType).map((node) => node.id),
+    clickCalls: () => calls.filter((call) => call.startsWith("click ")),
+  };
+}
+
+test("created node selection compares ids as strings in the given order", () => {
+  const existing = new Set(["1", "scene-old"]);
+  const rows = [{ id: 3 }, { id: "scene-old" }, { id: 1 }, { id: "scene-new" }];
+  assert.deepEqual(selectCreatedNodes(rows, existing), [
+    { id: 3 },
+    { id: "scene-new" },
+  ]);
+  assert.deepEqual(selectCreatedNodes(undefined, existing), []);
+});
+
+test("one UI create action must add exactly one node and names the ids otherwise", () => {
+  const only = { id: "scene-a" };
+  assert.equal(assertSingleCreatedNode([only], "scene"), only);
+  assert.throws(
+    () => assertSingleCreatedNode([], "folder"),
+    /exactly one folder node, but none exists/,
+  );
+  assert.throws(
+    () =>
+      assertSingleCreatedNode([{ id: "scene-b" }, { id: "scene-a" }], "scene"),
+    /exactly one scene node, but 2 new ones exist: scene-b, scene-a/,
+  );
+});
+
+test("awaitCreatedNodes polls within its bound and stops at the first node", async () => {
+  const clock = fakeClock();
+  const sleeps = [];
+  const recordedClock = {
+    now: clock.now,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      await clock.sleep(ms);
+    },
+  };
+  let asked = 0;
+  const appearsOnThirdAsk = async () => (++asked >= 3 ? [{ id: "late" }] : []);
+  assert.deepEqual(
+    await awaitCreatedNodes(appearsOnThirdAsk, {
+      settleMs: 1_000,
+      pollMs: 250,
+      ...recordedClock,
+    }),
+    [{ id: "late" }],
+  );
+  assert.equal(asked, 3);
+  assert.deepEqual(sleeps, [250, 250]);
+
+  // Never appearing: ask until the deadline, clamping the last sleep to it.
+  const never = async () => {
+    asked += 1;
+    return [];
+  };
+  asked = 0;
+  sleeps.length = 0;
+  const startedAt = clock.now();
+  assert.equal(
+    await awaitCreatedNodes(never, {
+      settleMs: 1_000,
+      pollMs: 300,
+      ...recordedClock,
+    }),
+    null,
+  );
+  assert.deepEqual(sleeps, [300, 300, 300, 100]);
+  assert.equal(asked, 5);
+  assert.equal(clock.now() - startedAt, 1_000);
+
+  // It always asks once, even when there is no time to settle.
+  asked = 0;
+  assert.equal(
+    await awaitCreatedNodes(never, { settleMs: 0, ...recordedClock }),
+    null,
+  );
+  assert.equal(asked, 1);
+
+  // Not knowing whether the node exists must not look like "not created".
+  const readError = new Error("db_execute rejected: database is locked");
+  await assert.rejects(
+    awaitCreatedNodes(async () => {
+      throw readError;
+    }, recordedClock),
+    (error) => error === readError,
+  );
+});
+
+test("a click reported as failed is not repeated once its node exists", async (t) => {
+  const log = t.mock.method(console, "log", () => undefined);
+  const fakes = createMenuFakes([clickTimeout()]);
+  let asked = 0;
+  // The node is persisted a moment after Playwright gave up on the click.
+  const findCreatedNodes = async () =>
+    ++asked < 2 ? [] : [{ id: "scene-new" }];
+
+  const created = await clickCreateMenuItem(
+    fakes.header,
+    fakes.page,
+    "新しいシーン",
+    { findCreatedNodes, settle: fakeClock() },
+  );
+
+  assert.deepEqual(created, [{ id: "scene-new" }]);
+  assert.deepEqual(fakes.calls, [
+    OPEN_CREATE_MENU,
+    "click menuitem 新しいシーン 5000",
+  ]);
+  assert.match(
+    log.mock.calls[0].arguments[0],
+    /"新しいシーン": click reported as failed on attempt 1 \(locator\.click: Timeout 5000ms exceeded\.\) but the node exists \(scene-new\); not retrying$/u,
+  );
+});
+
+test("a failed click is retried after Escape when no node appears within the bound", async () => {
+  const fakes = createMenuFakes([clickTimeout(), undefined]);
+  let asked = 0;
+  const findCreatedNodes = async () => {
+    asked += 1;
+    return [];
+  };
+
+  assert.equal(
+    await clickCreateMenuItem(fakes.header, fakes.page, "新しいフォルダー", {
+      findCreatedNodes,
+      settle: fakeClock(),
+    }),
+    null,
+  );
+
+  assert.deepEqual(fakes.calls, [
+    OPEN_CREATE_MENU,
+    "click menuitem 新しいフォルダー 5000",
+    "press Escape",
+    OPEN_CREATE_MENU,
+    "click menuitem 新しいフォルダー 5000",
+  ]);
+  // The default 1.5 s window is polled every 250 ms, both ends included.
+  assert.equal(asked, 7);
+});
+
+test("the last click error is rethrown only after every attempt found no node", async () => {
+  const errors = [1, 2, 3, 4].map((n) => new Error(`click ${n} failed`));
+  const fakes = createMenuFakes(errors);
+
+  await assert.rejects(
+    clickCreateMenuItem(fakes.header, fakes.page, "新しいシーン", {
+      findCreatedNodes: async () => [],
+      settle: fakeClock(),
+    }),
+    (error) => error === errors[3],
+  );
+
+  assert.equal(
+    fakes.calls.filter((call) => call === OPEN_CREATE_MENU).length,
+    4,
+  );
+  assert.equal(fakes.calls.filter((call) => call === "press Escape").length, 3);
+});
+
+test("the last attempt also accepts the node of the click it reported as failed", async (t) => {
+  t.mock.method(console, "log", () => undefined);
+  const errors = [1, 2, 3, 4].map((n) => new Error(`click ${n} failed`));
+  const fakes = createMenuFakes(errors);
+  // Only the fourth click's node ever shows up.
+  const findCreatedNodes = async () =>
+    fakes.calls.filter((call) => call.startsWith("click ")).length >= 4
+      ? [{ id: "scene-late" }]
+      : [];
+
+  assert.deepEqual(
+    await clickCreateMenuItem(fakes.header, fakes.page, "新しいシーン", {
+      findCreatedNodes,
+      settle: fakeClock(),
+    }),
+    [{ id: "scene-late" }],
+  );
+  assert.equal(fakes.calls.filter((call) => call === "press Escape").length, 3);
+});
+
+test("without a node finder a failed click is retried exactly as before", async () => {
+  const recovered = createMenuFakes([clickTimeout(), undefined]);
+  assert.equal(
+    await clickCreateMenuItem(recovered.header, recovered.page, "新しいシーン"),
+    null,
+  );
+  assert.deepEqual(recovered.calls, [
+    OPEN_CREATE_MENU,
+    "click menuitem 新しいシーン 5000",
+    "press Escape",
+    OPEN_CREATE_MENU,
+    "click menuitem 新しいシーン 5000",
+  ]);
+
+  const errors = [1, 2, 3, 4].map((n) => new Error(`click ${n} failed`));
+  const exhausted = createMenuFakes(errors);
+  await assert.rejects(
+    clickCreateMenuItem(exhausted.header, exhausted.page, "新しいシーン"),
+    (error) => error === errors[3],
+  );
+  assert.equal(
+    exhausted.calls.filter((call) => call === "press Escape").length,
+    3,
+  );
+});
+
+test("failing to open the menu or to read the nodes is not retried", async () => {
+  const openError = new Error("menu button detached");
+  await assert.rejects(
+    clickCreateMenuItem(
+      {
+        locator: () => ({
+          click: async () => {
+            throw openError;
+          },
+        }),
+      },
+      createMenuFakes([]).page,
+      "新しいシーン",
+    ),
+    (error) => error === openError,
+  );
+
+  const fakes = createMenuFakes([clickTimeout(), undefined]);
+  const readError = new Error("db_execute rejected: database is locked");
+  await assert.rejects(
+    clickCreateMenuItem(fakes.header, fakes.page, "新しいシーン", {
+      findCreatedNodes: async () => {
+        throw readError;
+      },
+      settle: fakeClock(),
+    }),
+    (error) => error === readError,
+  );
+  assert.equal(fakes.calls.includes("press Escape"), false);
+});
+
+test("scene creation does not repeat a click that the app already handled", async (t) => {
+  t.mock.method(console, "log", () => undefined);
+  const ui = createFakeTreeUi({
+    existing: [{ id: "scene-old", nodeType: "scene" }],
+    afterMenuItemClick: ({ clickIndex }) => {
+      // Playwright gives up on the first click although the scene was created.
+      if (clickIndex === 1) throw clickTimeout();
+    },
+  });
+
+  const scene = await createSceneThroughUi(ui.harness, ui.page);
+
+  assert.equal(scene.sceneId, "scene-created-1");
+  assert.deepEqual(ui.clickCalls(), ["click 新しいシーン"]);
+  assert.equal(ui.calls.includes("press Escape"), false);
+  assert.deepEqual(ui.nodeIds("scene"), ["scene-old", "scene-created-1"]);
+});
+
+test("scene creation fails with the count and ids when one action adds two scenes", async () => {
+  const ui = createFakeTreeUi({
+    afterMenuItemClick: ({ addNode }) => {
+      addNode("scene");
+    },
+  });
+
+  await assert.rejects(
+    createSceneThroughUi(ui.harness, ui.page),
+    /exactly one scene node, but 2 new ones exist: scene-created-2, scene-created-1/,
+  );
+});
+
+test("scene creation also catches a duplicate that lands while the editor loads", async () => {
+  const ui = createFakeTreeUi({
+    onEditorLoaded: ({ addNode }) => {
+      addNode("scene");
+    },
+  });
+
+  await assert.rejects(
+    createSceneThroughUi(ui.harness, ui.page),
+    /exactly one scene node, but 2 new ones exist/,
+  );
+});
+
+test("folder creation does not repeat a click that the app already handled", async (t) => {
+  t.mock.method(console, "log", () => undefined);
+  const ui = createFakeTreeUi({
+    afterMenuItemClick: ({ clickIndex }) => {
+      if (clickIndex === 1) throw clickTimeout();
+    },
+  });
+
+  assert.deepEqual(await createFolderThroughUi(ui.harness, ui.page), {
+    folderId: "folder-created-1",
+    projectId: "project-1",
+    title: "Part.1",
+  });
+  assert.deepEqual(ui.clickCalls(), ["click 新しいフォルダー"]);
+  assert.deepEqual(ui.nodeIds("folder"), ["folder-created-1"]);
+});
+
+test("folder creation fails with the count and ids when one action adds two folders", async () => {
+  const ui = createFakeTreeUi({
+    afterMenuItemClick: ({ addNode }) => {
+      addNode("folder");
+    },
+  });
+
+  await assert.rejects(
+    createFolderThroughUi(ui.harness, ui.page),
+    /exactly one folder node, but 2 new ones exist: folder-created-2, folder-created-1/,
+  );
+});
+
+test("folder scope anchor creation neither repeats a handled click nor accepts a duplicate", async (t) => {
+  t.mock.method(console, "log", () => undefined);
+  const handled = createFakeTreeUi({
+    renameInputVisible: true,
+    afterMenuItemClick: ({ clickIndex }) => {
+      if (clickIndex === 1) throw clickTimeout();
+    },
+  });
+  const anchor = await createFolderScopeAnchor(handled.harness, handled.page);
+  assert.equal(anchor.id, "folder-created-1");
+  assert.equal(anchor.title, "Product Journey Folder");
+  assert.deepEqual(handled.clickCalls(), ["click 新しいフォルダー"]);
+  assert.deepEqual(handled.nodeIds("folder"), ["folder-created-1"]);
+
+  const doubled = createFakeTreeUi({
+    renameInputVisible: true,
+    afterMenuItemClick: ({ addNode }) => {
+      addNode("folder");
+    },
+  });
+  await assert.rejects(
+    createFolderScopeAnchor(doubled.harness, doubled.page),
+    /exactly one folder node, but 2 new ones exist/,
+  );
 });
 
 async function read(relativePath) {
@@ -120,6 +641,61 @@ test("Native lifecycle evidence preserves existing stderr classifications", () =
   }
 });
 
+test("Native lifecycle evidence with a fixed code or a pump exit is not a stderr error", () => {
+  // DR-MPS-12/13: a fixed NEX_ code on a handoff and the recovery-pump exits
+  // are values-only metadata. Their words must not trip the stderr verdict.
+  const base = {
+    version: 1,
+    pid: 1,
+    timestampMs: 1,
+    site: null,
+    revision: 3,
+    shutdownRequested: false,
+    descriptorId: 1,
+    owner: "Maintenance",
+    rootOperationId: 1,
+  };
+  const line = (record) =>
+    `[workspace-lifecycle-diag] ${JSON.stringify({ ...base, ...record })}`;
+  const code = "NEX_C2ZC_SCHEDULER_LIVENESS_CYCLE_STALE";
+  const records = [
+    line({
+      producer: "freshness",
+      cause: "E",
+      boundary: "handoff",
+      state: "recovery-required",
+      code,
+    }),
+  ];
+  for (const exit of [
+    "transition-pending",
+    "binding-unproven",
+    "authority-unopened",
+    "admission-pending",
+    "no-actionable-descriptor",
+  ]) {
+    for (const withCode of [false, true]) {
+      records.push(
+        line({
+          producer: "recovery-pump",
+          cause: "D",
+          boundary: "recovery-pump",
+          state: "ready",
+          exit,
+          ...(withCode ? { code } : {}),
+        }),
+      );
+    }
+  }
+  for (const record of records) {
+    assert.equal(isMainProcessErrorMessage(record), false, record);
+    assert.equal(
+      isMainProcessErrorMessage(`${record}\nactual worker failed`),
+      true,
+    );
+  }
+});
+
 test("package.json exposes the runner and canonical product journey contracts", async () => {
   const packageJson = JSON.parse(await read("package.json"));
   assert.equal(
@@ -138,6 +714,447 @@ test("package.json exposes the runner and canonical product journey contracts", 
       .includes("scripts/codex-entity-relation-product-journey.test.mjs"),
     "canonical product journey contracts must include the NIR-1 Entity/Relation journey",
   );
+  for (const file of [
+    "scripts/chronicle-extraction-product-journey.test.mjs",
+    "scripts/chronicle-edited-apply-product-journey.test.mjs",
+    "scripts/chronicle-current-scene-product-journey.test.mjs",
+    "scripts/mastra-agent-turn-product-journey.test.mjs",
+  ]) {
+    assert.ok(
+      packageJson.scripts["test:product-journey-contracts"]
+        .split(/\s+/)
+        .includes(file),
+      `canonical product journey contracts must include ${file}`,
+    );
+  }
+});
+
+test("D-Bus address classification never exposes or contacts unsupported addresses", async () => {
+  const sessionAddress =
+    "tcp:host=198.51.100.17,port=4312,noncefile=never-log-this";
+  const systemAddress = "autolaunch:guid=never-log-this";
+  assert.deepEqual(classifyDbusAddress(undefined), {
+    presence: "absent",
+    transport: "other",
+    syntax: "unsupported/unknown",
+  });
+  assert.deepEqual(classifyDbusAddress(""), {
+    presence: "empty",
+    transport: "other",
+    syntax: "unsupported/unknown",
+  });
+  assert.deepEqual(
+    classifyDbusAddress(
+      "unix:path=%2Frun%2Fuser%2F1000%2Fbus,guid=0123456789abcdef0123456789abcdef",
+    ),
+    {
+      presence: "present",
+      transport: "local-unix",
+      syntax: "valid-supported-subset",
+    },
+  );
+  assert.deepEqual(classifyDbusAddress("unix:path=relative"), {
+    presence: "present",
+    transport: "local-unix",
+    syntax: "invalid",
+  });
+  assert.deepEqual(
+    classifyDbusAddress("unix:path=/run/user/1000/bus;tcp:host=remote"),
+    {
+      presence: "present",
+      transport: "local-unix",
+      syntax: "unsupported/unknown",
+    },
+  );
+
+  let invoked = false;
+  const state = await inspectProductJourneyDbusEnvironment(
+    {
+      DBUS_SESSION_BUS_ADDRESS: sessionAddress,
+      DBUS_SYSTEM_BUS_ADDRESS: systemAddress,
+    },
+    {
+      execFile: () => {
+        invoked = true;
+        throw new Error("unsupported address must not be contacted");
+      },
+    },
+  );
+  assert.equal(invoked, false);
+  assert.deepEqual(state.sessionBus, {
+    presence: "present",
+    transport: "network",
+    syntax: "unsupported/unknown",
+    availability: "unprobed/unknown",
+    retirement: "not-started",
+  });
+  assert.deepEqual(state.systemBus, {
+    presence: "present",
+    transport: "autolaunch",
+    syntax: "unsupported/unknown",
+    availability: "unprobed/unknown",
+  });
+  assert.equal(JSON.stringify(state).includes("never-log-this"), false);
+  assert.equal(JSON.stringify(state).includes("198.51.100.17"), false);
+});
+
+test("D-Bus query uses a private local address and waits for the owned child close", async () => {
+  const address =
+    "unix:path=%2Frun%2Fuser%2F1000%2Fprivate-probe.sock,guid=0123456789abcdef0123456789abcdef";
+  let command;
+  let trackedChild;
+  const state = await inspectProductJourneyDbusEnvironment(
+    {
+      DBUS_SESSION_BUS_ADDRESS: address,
+      DBUS_SYSTEM_BUS_ADDRESS: "unix:path=/run/dbus/system_bus_socket",
+    },
+    {
+      execFile(executable, args, options, callback) {
+        command = { executable, args, options };
+        const child = new EventEmitter();
+        child.kill = () => true;
+        process.nextTick(() => {
+          callback(
+            null,
+            "method return time=1 sender=org.freedesktop.DBus -> :1.1 serial=2 reply_serial=1\n   boolean true\n",
+            "",
+          );
+          child.emit("close", 0, null);
+        });
+        return child;
+      },
+      trackChild: (child) => {
+        trackedChild = child;
+      },
+    },
+  );
+
+  assert.equal(command.executable, "dbus-send");
+  assert.deepEqual(command.args, [
+    "--session",
+    "--dest=org.freedesktop.DBus",
+    "--print-reply",
+    "--reply-timeout=1000",
+    "/org/freedesktop/DBus",
+    "org.freedesktop.DBus.NameHasOwner",
+    "string:org.freedesktop.DBus",
+  ]);
+  assert.equal(JSON.stringify(command.args).includes(address), false);
+  assert.deepEqual(Object.keys(command.options.env).sort(), [
+    "DBUS_SESSION_BUS_ADDRESS",
+    "LANG",
+    "PATH",
+  ]);
+  assert.equal(command.options.env.DBUS_SESSION_BUS_ADDRESS, address);
+  assert.equal(command.options.maxBuffer, 1_024);
+  assert.ok(trackedChild);
+  assert.equal(state.sessionBus.availability, "available");
+  assert.equal(state.sessionBus.retirement, "closed");
+  assert.equal(state.systemBus.availability, "unprobed/unknown");
+  assert.equal(JSON.stringify(state).includes(address), false);
+  assert.equal(JSON.stringify(state).includes("boolean true"), false);
+
+  const rejected = await inspectProductJourneyDbusEnvironment(
+    { DBUS_SESSION_BUS_ADDRESS: address },
+    {
+      execFile(_executable, _args, _options, callback) {
+        const child = new EventEmitter();
+        process.nextTick(() => {
+          callback(
+            new Error("private child failure"),
+            "",
+            `Connection refused: ${address}`,
+          );
+          child.emit("close", 1, null);
+        });
+        return child;
+      },
+    },
+  );
+  assert.equal(rejected.sessionBus.availability, "connection rejected");
+  assert.equal(JSON.stringify(rejected).includes(address), false);
+});
+
+test("D-Bus probe requires both callback and close in either event order", async () => {
+  const reply =
+    "method return time=1 sender=org.freedesktop.DBus -> :1.1 serial=2 reply_serial=1\n   boolean true\n";
+  for (const order of ["close-first", "callback-first"]) {
+    const child = new EventEmitter();
+    child.kill = () => true;
+    let callback;
+    let retirement;
+    let ownerRetained = true;
+    let settled = false;
+    const statePromise = inspectProductJourneyDbusEnvironment(
+      { DBUS_SESSION_BUS_ADDRESS: "unix:abstract=grimodex-order-test" },
+      {
+        execFile(_executable, _args, _options, childCallback) {
+          callback = childCallback;
+          return child;
+        },
+        trackChild(_child, childRetirement) {
+          retirement = childRetirement;
+          childRetirement.then(() => {
+            ownerRetained = false;
+          });
+        },
+      },
+    );
+    statePromise.then(() => {
+      settled = true;
+    });
+
+    if (order === "close-first") {
+      child.emit("close", 0, null);
+      await new Promise(setImmediate);
+      assert.equal(settled, false);
+      assert.equal(ownerRetained, true);
+      callback(null, reply, "");
+    } else {
+      callback(null, reply, "");
+      await new Promise(setImmediate);
+      assert.equal(settled, false);
+      assert.equal(ownerRetained, true);
+      child.emit("close", 0, null);
+    }
+
+    const state = await statePromise;
+    await retirement;
+    assert.equal(state.sessionBus.availability, "available");
+    assert.equal(state.sessionBus.retirement, "closed");
+    assert.equal(ownerRetained, false);
+  }
+});
+
+test("D-Bus NameHasOwner false reply is unavailable", async () => {
+  const state = await inspectProductJourneyDbusEnvironment(
+    { DBUS_SESSION_BUS_ADDRESS: "unix:abstract=grimodex-no-owner-test" },
+    {
+      execFile(_executable, _args, _options, callback) {
+        const child = new EventEmitter();
+        process.nextTick(() => {
+          child.emit("close", 0, null);
+          callback(
+            null,
+            "method return time=1 sender=org.freedesktop.DBus -> :1.1 serial=2 reply_serial=1\n   boolean false\n",
+            "",
+          );
+        });
+        return child;
+      },
+    },
+  );
+  assert.equal(state.sessionBus.availability, "unavailable endpoint");
+  assert.equal(state.sessionBus.retirement, "closed");
+});
+
+test("only the first Linux Actions journey opts into the configure D-Bus probe", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "journey-dbus-runner-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const catalog = [{ id: "first-case" }, { id: "second-case" }];
+  const journeys = catalog.map((entry) => ({
+    ...entry,
+    run: async () => undefined,
+  }));
+  const harnessOptions = [];
+
+  await runProductJourneys({
+    createHarness: (options) => {
+      harnessOptions.push(options);
+      return {
+        finalizeDiagnostics: async () => undefined,
+        dispose: async () => undefined,
+      };
+    },
+    journeys,
+    catalog,
+    artifactJourneys: [],
+    assertArtifacts: async () => [],
+    expectedCatalogDigest: digestProductJourneyCatalog(catalog),
+    environment: { GITHUB_ACTIONS: "true" },
+    root,
+    resultsPath: "results.json",
+  });
+
+  assert.deepEqual(
+    harnessOptions.map(({ probeDbusAtFirstConfigure, journeyId }) => ({
+      probeDbusAtFirstConfigure,
+      journeyId,
+    })),
+    [
+      {
+        probeDbusAtFirstConfigure: process.platform === "linux",
+        journeyId: "first-case",
+      },
+      { probeDbusAtFirstConfigure: false, journeyId: "second-case" },
+    ],
+  );
+});
+
+test("first configure launch records redacted D-Bus state before Electron launch", async (t) => {
+  const rawAddress = "tcp:host=198.51.100.23,port=4312,secret=never-log-this";
+  const priorAddress = process.env.DBUS_SESSION_BUS_ADDRESS;
+  process.env.DBUS_SESSION_BUS_ADDRESS = rawAddress;
+  const events = [];
+  const originalInfo = console.info;
+  console.info = (...args) => events.push(args.join(" "));
+  const mainStderr = new EventEmitter();
+  const page = {
+    isClosed: () => false,
+    on: () => undefined,
+    waitForFunction: async () => undefined,
+    screenshot: async () => undefined,
+  };
+  const app = {
+    firstWindow: async () => page,
+    process: () => childProcessStub({ stderr: mainStderr }),
+  };
+  const harness = createProductJourneyHarness({
+    mainCjs: "/tmp/fake-main.cjs",
+    electronBin: "/tmp/fake-electron",
+    probeDbusAtFirstConfigure: true,
+    journeyId: "editor-persistence",
+    electronLauncher: {
+      launch: async () => {
+        events.push("electron-launch");
+        return app;
+      },
+    },
+    closeApp: async () => mainStderr.emit("end"),
+  });
+  t.after(async () => {
+    console.info = originalInfo;
+    if (priorAddress === undefined) delete process.env.DBUS_SESSION_BUS_ADDRESS;
+    else process.env.DBUS_SESSION_BUS_ADDRESS = priorAddress;
+    await rm(harness.tmpRoot, { recursive: true, force: true });
+  });
+
+  const launched = await harness.launch("configure");
+  await harness.close(launched.app, launched.page, "configure");
+  await harness.finalizeDiagnostics();
+
+  assert.equal(events[1], "electron-launch");
+  assert.match(events[0], /"phase":"configure"/u);
+  assert.match(events[0], /"journeyId":"editor-persistence"/u);
+  assert.match(events[0], /"transport":"network"/u);
+  assert.equal(events.join(" ").includes(rawAddress), false);
+  assert.equal(events.join(" ").includes("never-log-this"), false);
+});
+
+test("D-Bus harness retains an exit-first child until close is verified", async (t) => {
+  const previousAddress = process.env.DBUS_SESSION_BUS_ADDRESS;
+  process.env.DBUS_SESSION_BUS_ADDRESS =
+    "unix:abstract=grimodex-exit-close-stalled-test";
+  const signals = [];
+  let child;
+  let disposed = false;
+  const harness = createProductJourneyHarness({
+    mainCjs: "/tmp/fake-main.cjs",
+    probeDbusAtFirstConfigure: true,
+    dbusExecFile(_executable, _args, _options) {
+      child = new EventEmitter();
+      child.kill = (signal) => {
+        signals.push(signal);
+        return true;
+      };
+      process.nextTick(() => child.emit("exit", 0, null));
+      return child;
+    },
+    electronLauncher: {
+      launch: async () => {
+        throw new Error("Electron must not launch before probe retirement");
+      },
+    },
+  });
+  t.after(async () => {
+    if (!disposed) {
+      await harness.dispose({
+        success: false,
+        name: "dbus-exit-close-stalled",
+      });
+    }
+    if (previousAddress === undefined) {
+      delete process.env.DBUS_SESSION_BUS_ADDRESS;
+    } else {
+      process.env.DBUS_SESSION_BUS_ADDRESS = previousAddress;
+    }
+    await rm(harness.tmpRoot, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    harness.launch("configure"),
+    /D-Bus probe client retirement was not verified/u,
+  );
+  assert.ok(child);
+  assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
+  await harness.dispose({
+    success: false,
+    name: "dbus-exit-close-stalled",
+  });
+  disposed = true;
+  assert.deepEqual(signals, ["SIGTERM", "SIGKILL", "SIGTERM", "SIGKILL"]);
+});
+
+test("D-Bus probe refuses to claim retirement when the child never closes", async () => {
+  const signals = [];
+  let trackedChild;
+  const state = await inspectProductJourneyDbusEnvironment(
+    { DBUS_SESSION_BUS_ADDRESS: "unix:abstract=grimodex-unclosed-test" },
+    {
+      execFile() {
+        const child = new EventEmitter();
+        child.kill = (signal) => {
+          signals.push(signal);
+          return true;
+        };
+        return child;
+      },
+      trackChild: (child) => {
+        trackedChild = child;
+      },
+    },
+  );
+
+  assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
+  assert.ok(trackedChild);
+  assert.equal(state.sessionBus.availability, "unprobed/unknown");
+  assert.equal(state.sessionBus.retirement, "unverified");
+});
+
+test("D-Bus cancellation terminates only the probe child and remains unknown", async () => {
+  const controller = new AbortController();
+  const signals = [];
+  const address = "unix:abstract=grimodex-test-bus";
+  const statePromise = inspectProductJourneyDbusEnvironment(
+    { DBUS_SESSION_BUS_ADDRESS: address },
+    {
+      signal: controller.signal,
+      execFile(_executable, _args, _options, callback) {
+        const child = new EventEmitter();
+        child.kill = (signal) => {
+          signals.push(signal);
+          process.nextTick(() => {
+            callback(
+              Object.assign(new Error("private failure"), {
+                code: "ABORT_ERR",
+              }),
+              "",
+              "",
+            );
+            child.emit("close", null, signal);
+          });
+          return true;
+        };
+        process.nextTick(() => controller.abort("test-cancel"));
+        return child;
+      },
+    },
+  );
+  const state = await statePromise;
+  assert.deepEqual(signals, ["SIGTERM"]);
+  assert.equal(state.sessionBus.availability, "unprobed/unknown");
+  assert.equal(state.sessionBus.retirement, "closed");
+  assert.equal(JSON.stringify(state).includes(address), false);
 });
 
 const RECEIPT_NONCE = "00000000-0000-4000-8000-000000000001";
@@ -355,6 +1372,17 @@ function heldFreshnessReceipt(
 }
 
 const HELD_FRESHNESS_STUCK_LAUNCH_TIMEOUT_MS = 3_000;
+// before-request の再検証が終わった後の受領書の待ち（deadline）。実時間の待ちは
+// 受領書が見えた時点で終わるので、余裕を持たせても成功経路は遅くならない。
+const HELD_FRESHNESS_FILE_LAUNCH_TIMEOUT_MS = 3_000;
+// 受領書の検査が理由を述べて拒むことを確かめる試験の launch 待ち。短いと、遅い
+// runner で検査より先に electron-launch の timeout が切れ、拒む理由が
+// ProductJourneyOperationTimeoutError に化ける。拒む検査は即座に終わるので、
+// 余裕を持たせても試験は遅くならない。
+const RECEIPT_REJECTION_LAUNCH_TIMEOUT_MS = 3_000;
+// 受領書が「無い」「書きかけ」の拒みは deadline（launchTimeoutMs）の満了で起きるため、
+// 長くすると試験が待つ。launch 自体の timeout は避けつつ、待ちを短く保つ。
+const RECEIPT_DEADLINE_REJECTION_LAUNCH_TIMEOUT_MS = 500;
 const HELD_FRESHNESS_BEFORE_REQUEST_BARRIER_TIMEOUT_MS = 2_500;
 const HELD_FRESHNESS_BEFORE_REQUEST_BARRIER_ITERATION_TIMEOUT_MS = 250;
 const HELD_FRESHNESS_BEFORE_REQUEST_BARRIER_POLL_INTERVAL_MS = 10;
@@ -608,7 +1636,17 @@ test("held-Freshness receipt is exact, digest-bound, nonce-bound, and size-bound
   );
 });
 
-test("harness accepts a file held-Freshness sequence independently of stdout", async (t) => {
+// 受領書を temp に書いてから rename で公開する。product の writer と同じく、
+// harness は公開前の途中状態を最終ファイルとして見ない。
+async function publishHeldFreshnessReceiptAtomically(finalPath, receipt) {
+  const temporaryPath = `${finalPath}.tmp`;
+  await writeFile(temporaryPath, canonicalValueText(receipt), { mode: 0o600 });
+  await rename(temporaryPath, finalPath);
+}
+
+// 「file の held-Freshness」の試験が共有する launch 済みの harness。launch の
+// 予算は、遅い runner でも before-request の再検証の後の待ちが切れない余裕を持つ。
+async function launchHeldFreshnessFileHarness(t) {
   const previousCi = process.env.CI;
   const previousOwner = process.env[NARRATIVE_MAINTENANCE_OWNER_TOKEN_ENV];
   const previousNonce = process.env[NARRATIVE_MAINTENANCE_NONCE_ENV];
@@ -630,47 +1668,18 @@ test("harness accepts a file held-Freshness sequence independently of stdout", a
   const harness = createProductJourneyHarness({
     mainCjs: "/tmp/fake-main.cjs",
     electronBin: "/tmp/fake-electron",
-    launchTimeoutMs: 100,
+    launchTimeoutMs: HELD_FRESHNESS_FILE_LAUNCH_TIMEOUT_MS,
     electronLauncher: {
       launch: async ({ env }) => {
-        const expected = expectedNarrativeMaintenanceCiReceipt(env);
-        const nonceDir = path.join(
-          env.GRIMODEX_USER_DATA_DIR,
-          NARRATIVE_MAINTENANCE_RECEIPT_ROOT_NAME,
-          expected.nonce,
-        );
-        await mkdir(nonceDir, { recursive: true });
-        await writeFile(
-          path.join(nonceDir, "receipt.json"),
-          canonicalReceiptText(expected),
-          { mode: 0o600 },
-        );
-        await writeFile(
+        const launchExpected = expectedNarrativeMaintenanceCiReceipt(env);
+        assert.deepEqual(launchExpected, expected);
+        await rename(
+          stagedNonceDir,
           path.join(
-            nonceDir,
-            NARRATIVE_MAINTENANCE_HELD_FRESHNESS_REQUEST_FILE,
+            env.GRIMODEX_USER_DATA_DIR,
+            NARRATIVE_MAINTENANCE_RECEIPT_ROOT_NAME,
+            launchExpected.nonce,
           ),
-          canonicalValueText({
-            version: NARRATIVE_MAINTENANCE_RECEIPT_VERSION,
-            type: NARRATIVE_MAINTENANCE_HELD_FRESHNESS_REQUEST_TYPE,
-            nonce: expected.nonce,
-            requestNonce: HELD_FRESHNESS_INITIAL_REQUEST_NONCE,
-            phase: "held-freshness-file",
-            workspaceBinding: { authorityId: "authority-1", generation: 1 },
-            requestedAt: "1970-01-01T00:00:00.000Z",
-          }),
-          { mode: 0o600 },
-        );
-        await writeFile(
-          path.join(nonceDir, "held-freshness-0000000001.json"),
-          canonicalValueText(
-            heldFreshnessReceipt(
-              1,
-              RECEIPT_NONCE,
-              HELD_FRESHNESS_INITIAL_REQUEST_NONCE,
-            ),
-          ),
-          { mode: 0o600 },
         );
         return app;
       },
@@ -692,8 +1701,54 @@ test("harness accepts a file held-Freshness sequence independently of stdout", a
       process.env[NARRATIVE_MAINTENANCE_NONCE_ENV] = previousNonce;
     }
   });
+  // Prepare fixture I/O outside the launch budget, keeping the receipt root
+  // empty until the mock launcher atomically publishes the complete sequence.
+  const expected = expectedNarrativeMaintenanceCiReceipt(process.env);
+  const stagedNonceDir = path.join(
+    harness.tmpRoot,
+    "held-freshness-fixture",
+    expected.nonce,
+  );
+  await mkdir(stagedNonceDir, { recursive: true, mode: 0o700 });
+  await writeFile(
+    path.join(stagedNonceDir, "receipt.json"),
+    canonicalReceiptText(expected),
+    { mode: 0o600 },
+  );
+  await writeFile(
+    path.join(
+      stagedNonceDir,
+      NARRATIVE_MAINTENANCE_HELD_FRESHNESS_REQUEST_FILE,
+    ),
+    canonicalValueText({
+      version: NARRATIVE_MAINTENANCE_RECEIPT_VERSION,
+      type: NARRATIVE_MAINTENANCE_HELD_FRESHNESS_REQUEST_TYPE,
+      nonce: expected.nonce,
+      requestNonce: HELD_FRESHNESS_INITIAL_REQUEST_NONCE,
+      phase: "held-freshness-file",
+      workspaceBinding: { authorityId: "authority-1", generation: 1 },
+      requestedAt: "1970-01-01T00:00:00.000Z",
+    }),
+    { mode: 0o600 },
+  );
+  await writeFile(
+    path.join(stagedNonceDir, "held-freshness-0000000001.json"),
+    canonicalValueText(
+      heldFreshnessReceipt(
+        1,
+        RECEIPT_NONCE,
+        HELD_FRESHNESS_INITIAL_REQUEST_NONCE,
+      ),
+    ),
+    { mode: 0o600 },
+  );
   const launched = await harness.launch("held-freshness-file");
   assert.equal(launched.heldFreshnessArtifact.receipt.sequence, 1);
+  return { harness, launched };
+}
+
+test("harness accepts a file held-Freshness sequence independently of stdout", async (t) => {
+  const { harness, launched } = await launchHeldFreshnessFileHarness(t);
   const firstHeldFreshnessPath = path.join(
     harness.receiptRoot,
     RECEIPT_NONCE,
@@ -777,38 +1832,11 @@ test("harness accepts a file held-Freshness sequence independently of stdout", a
     ),
     /previousSequence/i,
   );
-  const secondReceipt = (async () => {
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    const request = JSON.parse(
-      await readFile(
-        path.join(
-          harness.receiptRoot,
-          RECEIPT_NONCE,
-          NARRATIVE_MAINTENANCE_HELD_FRESHNESS_REQUEST_FILE,
-        ),
-        "utf8",
-      ),
-    );
-    await writeFile(
-      path.join(
-        harness.receiptRoot,
-        RECEIPT_NONCE,
-        "held-freshness-0000000002.json",
-      ),
-      canonicalValueText(
-        heldFreshnessReceipt(
-          2,
-          RECEIPT_NONCE,
-          request.requestNonce,
-          request.phase,
-          request.requestedAt,
-          new Date().toISOString(),
-        ),
-      ),
-      { mode: 0o600 },
-    );
-  })();
-  const fresh = await harness.awaitHeldFreshness(
+  // harness が新しい request を公開し、before-request の再検証を終えるまで待つ。
+  // 固定時間の待ちの後に request を読むと、遅い runner では harness が書く前の
+  // 古い request（INITIAL の nonce）を読み、seq 1 と同じ requestNonce の
+  // 受領書を書いて replay の検出に当たる。
+  const freshWait = harness.awaitHeldFreshness(
     launched.app,
     "held-freshness-file/fresh",
     {
@@ -819,6 +1847,45 @@ test("harness accepts a file held-Freshness sequence independently of stdout", a
       workspaceBinding: { authorityId: "authority-1", generation: 1 },
     },
   );
+  try {
+    await awaitHeldFreshnessBeforeRequestBarrier(harness, {
+      phase: "held-freshness-file/fresh",
+      requestNonce: HELD_FRESHNESS_REQUEST_NONCE,
+      workspaceBinding: { authorityId: "authority-1", generation: 1 },
+    });
+  } catch (error) {
+    await freshWait.catch(() => undefined);
+    throw error;
+  }
+  const secondReceipt = (async () => {
+    const request = JSON.parse(
+      await readFile(
+        path.join(
+          harness.receiptRoot,
+          RECEIPT_NONCE,
+          NARRATIVE_MAINTENANCE_HELD_FRESHNESS_REQUEST_FILE,
+        ),
+        "utf8",
+      ),
+    );
+    assert.equal(request.requestNonce, HELD_FRESHNESS_REQUEST_NONCE);
+    await publishHeldFreshnessReceiptAtomically(
+      path.join(
+        harness.receiptRoot,
+        RECEIPT_NONCE,
+        "held-freshness-0000000002.json",
+      ),
+      heldFreshnessReceipt(
+        2,
+        RECEIPT_NONCE,
+        request.requestNonce,
+        request.phase,
+        request.requestedAt,
+        new Date().toISOString(),
+      ),
+    );
+  })();
+  const fresh = await freshWait;
   await secondReceipt;
   assert.equal(fresh.receipt.sequence, 2);
   assert.equal(
@@ -887,6 +1954,60 @@ test("harness accepts a file held-Freshness sequence independently of stdout", a
   assert.deepEqual(await readdir(harness.receiptRoot), []);
 });
 
+test("harness rejects a held-Freshness sequence that replays an earlier request nonce", async (t) => {
+  const { harness, launched } = await launchHeldFreshnessFileHarness(t);
+  const replayWait = harness.awaitHeldFreshness(
+    launched.app,
+    "held-freshness-file/replay",
+    {
+      previousSequence: 1,
+      requestNonce: HELD_FRESHNESS_REQUEST_NONCE,
+      authorityId: "authority-1",
+      generation: 1,
+      workspaceBinding: { authorityId: "authority-1", generation: 1 },
+    },
+  );
+  try {
+    await awaitHeldFreshnessBeforeRequestBarrier(harness, {
+      phase: "held-freshness-file/replay",
+      requestNonce: HELD_FRESHNESS_REQUEST_NONCE,
+      workspaceBinding: { authorityId: "authority-1", generation: 1 },
+    });
+  } catch (error) {
+    await replayWait.catch(() => undefined);
+    throw error;
+  }
+  // seq 1 と同じ（古い）requestNonce を echo する seq 2。新しい request の公開後に
+  // 書くので、起動順の揺れに依存せず、duplicate/replay の検出だけで落ちる。
+  const request = JSON.parse(
+    await readFile(
+      path.join(
+        harness.receiptRoot,
+        RECEIPT_NONCE,
+        NARRATIVE_MAINTENANCE_HELD_FRESHNESS_REQUEST_FILE,
+      ),
+      "utf8",
+    ),
+  );
+  assert.equal(request.requestNonce, HELD_FRESHNESS_REQUEST_NONCE);
+  await publishHeldFreshnessReceiptAtomically(
+    path.join(
+      harness.receiptRoot,
+      RECEIPT_NONCE,
+      "held-freshness-0000000002.json",
+    ),
+    heldFreshnessReceipt(
+      2,
+      RECEIPT_NONCE,
+      HELD_FRESHNESS_INITIAL_REQUEST_NONCE,
+      request.phase,
+      request.requestedAt,
+      new Date().toISOString(),
+    ),
+  );
+  await assert.rejects(replayWait, /duplicate\/replay/);
+});
+
 test("harness tolerates the current held-Freshness temp until atomic rename", async (t) => {
   const previousCi = process.env.CI;
   const previousOwner = process.env[NARRATIVE_MAINTENANCE_OWNER_TOKEN_ENV];
@@ -909,7 +2030,7 @@ test("harness tolerates the current held-Freshness temp until atomic rename", as
   const harness = createProductJourneyHarness({
     mainCjs: "/tmp/fake-main.cjs",
     electronBin: "/tmp/fake-electron",
-    launchTimeoutMs: 120,
+    launchTimeoutMs: HELD_FRESHNESS_FILE_LAUNCH_TIMEOUT_MS,
     electronLauncher: {
       launch: async ({ env }) => {
         const expected = expectedNarrativeMaintenanceCiReceipt(env);
@@ -1069,8 +2190,30 @@ test("harness retries only the current held-Freshness temp and reports a stuck t
 
   const launched = await harness.launch("held-freshness-retry");
   const nextRequestNonce = "00000000-0000-4000-8000-000000000004";
+  const freshWait = harness.awaitHeldFreshness(
+    launched.app,
+    "held-freshness-retry",
+    {
+      previousSequence: 1,
+      requestNonce: nextRequestNonce,
+      authorityId: "authority-1",
+      generation: 1,
+      workspaceBinding: { authorityId: "authority-1", generation: 1 },
+    },
+  );
+  // before-request の再検証が終わる前に temp を置くと、再検証は「変わった」と
+  // 判定する。stuck 側と同じ barrier で再検証完了後に書き込む。
+  try {
+    await awaitHeldFreshnessBeforeRequestBarrier(harness, {
+      phase: "held-freshness-retry",
+      requestNonce: nextRequestNonce,
+      workspaceBinding: { authorityId: "authority-1", generation: 1 },
+    });
+  } catch (error) {
+    await freshWait.catch(() => undefined);
+    throw error;
+  }
   const transientWrite = (async () => {
-    await new Promise((resolve) => setTimeout(resolve, 5));
     const nonceDir = path.join(harness.receiptRoot, RECEIPT_NONCE);
     const request = JSON.parse(
       await readFile(
@@ -1099,17 +2242,7 @@ test("harness retries only the current held-Freshness temp and reports a stuck t
     await new Promise((resolve) => setTimeout(resolve, 20));
     await rename(temporaryPath, temporaryPath.slice(0, -4));
   })();
-  const fresh = await harness.awaitHeldFreshness(
-    launched.app,
-    "held-freshness-retry",
-    {
-      previousSequence: 1,
-      requestNonce: nextRequestNonce,
-      authorityId: "authority-1",
-      generation: 1,
-      workspaceBinding: { authorityId: "authority-1", generation: 1 },
-    },
-  );
+  const fresh = await freshWait;
   await transientWrite;
   assert.equal(fresh.receipt.sequence, 2);
 
@@ -1195,7 +2328,7 @@ test("file receipt is accepted even when Playwright consumed stdout before launc
     const harness = createProductJourneyHarness({
       mainCjs: "/tmp/fake-main.cjs",
       electronBin: "/tmp/fake-electron",
-      launchTimeoutMs: 100,
+      launchTimeoutMs: HELD_FRESHNESS_FILE_LAUNCH_TIMEOUT_MS,
       electronLauncher: {
         launch: async ({ env }) => {
           // Simulate Playwright consuming the old stdout event before launch
@@ -1278,12 +2411,14 @@ test("receipt root rejects stale, wrong, partial, symlink, and duplicate artifac
       },
       {
         name: "missing",
+        launchTimeoutMs: RECEIPT_DEADLINE_REJECTION_LAUNCH_TIMEOUT_MS,
         writeAfterLaunch: true,
         write: async () => undefined,
         pattern: /missing|receipt/i,
       },
       {
         name: "partial",
+        launchTimeoutMs: RECEIPT_DEADLINE_REJECTION_LAUNCH_TIMEOUT_MS,
         writeAfterLaunch: true,
         write: async (root) => {
           const nonceDir = path.join(root, expected.nonce);
@@ -1362,7 +2497,8 @@ test("receipt root rejects stale, wrong, partial, symlink, and duplicate artifac
       const harness = createProductJourneyHarness({
         mainCjs: "/tmp/fake-main.cjs",
         electronBin: "/tmp/fake-electron",
-        launchTimeoutMs: 20,
+        launchTimeoutMs:
+          testCase.launchTimeoutMs ?? RECEIPT_REJECTION_LAUNCH_TIMEOUT_MS,
         electronLauncher: {
           launch: async ({ env }) => {
             if (testCase.writeAfterLaunch) {
@@ -1391,7 +2527,12 @@ test("receipt root rejects stale, wrong, partial, symlink, and duplicate artifac
       if (!testCase.writeAfterLaunch) {
         await testCase.write(harness.receiptRoot, harness);
       }
-      await assert.rejects(harness.launch(testCase.name), testCase.pattern);
+      await assert.rejects(harness.launch(testCase.name), (error) => {
+        assert.match(String(error?.message), testCase.pattern);
+        // 検査が拒んだことの確認。launch の timeout に化けた拒みは通さない。
+        assert.doesNotMatch(String(error?.message), /operation timed out/i);
+        return true;
+      });
       await harness.dispose({ success: false, name: testCase.name });
     }
   } finally {
@@ -3384,7 +4525,7 @@ test("production launch ignores consumed stdout but rejects any receipt file", a
     const harness = createProductJourneyHarness({
       mainCjs: "/tmp/fake-main.cjs",
       electronBin: "/tmp/fake-electron",
-      launchTimeoutMs: 30,
+      launchTimeoutMs: RECEIPT_REJECTION_LAUNCH_TIMEOUT_MS,
       electronLauncher: {
         launch: async () => {
           stdout.emit(
@@ -3414,7 +4555,7 @@ test("production launch ignores consumed stdout but rejects any receipt file", a
     const failingHarness = createProductJourneyHarness({
       mainCjs: "/tmp/fake-main.cjs",
       electronBin: "/tmp/fake-electron",
-      launchTimeoutMs: 30,
+      launchTimeoutMs: RECEIPT_REJECTION_LAUNCH_TIMEOUT_MS,
       electronLauncher: {
         launch: async ({ env }) => {
           const nonceDir = path.join(
@@ -3463,30 +4604,291 @@ test("production launch ignores consumed stdout but rejects any receipt file", a
   }
 });
 
-test("CI has a dedicated product-journeys gate with native Electron and SQLite", async () => {
+const PRODUCT_JOURNEY_GUARD =
+  "${{ !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks && !inputs.independent_gates }}";
+
+function namedStep(job, name) {
+  const step = job.steps.find((candidate) => candidate.name === name);
+  assert.ok(step, `${name} step is required`);
+  return step;
+}
+
+function assertRestoresSharedEvidence(job, label) {
+  const restore = namedStep(job, "Restore build outputs and C2-ZC evidence");
+  const evidence = namedStep(
+    job,
+    "Bind candidate-bound product journey evidence",
+  );
+  assert.match(
+    restore.run,
+    /tar -xf "\$RUNNER_TEMP\/product-journey-build\/product-journey-build\.tar"/,
+  );
+  assert.match(
+    restore.run,
+    /mv "\$RUNNER_TEMP\/c2zc-evidence\/fixture" "\$RUNNER_TEMP\/grimodex-c2zc-restore-fixture"/,
+  );
+  assert.match(
+    restore.run,
+    /test -z "\$\(git status --porcelain\)"/,
+    `${label} must bind a clean candidate`,
+  );
+  assert.equal(
+    evidence.env.GRIMODEX_C2ZC_RESTORE_FIXTURE_BUILD_DIR,
+    "${{ runner.temp }}/grimodex-c2zc-restore-fixture",
+  );
+  assert.match(
+    evidence.run,
+    /node scripts\/prepare-electron-product-journey-evidence\.mjs/,
+  );
+  assert.ok(
+    job.steps.indexOf(restore) < job.steps.indexOf(evidence),
+    `${label} must restore outputs before binding evidence`,
+  );
+  for (const name of [
+    "electron-product-journeys-build",
+    "electron-product-journeys-c2zc",
+  ]) {
+    assert.ok(job.needs.includes(name), `${label} must need ${name}`);
+  }
+  assert.equal(
+    job.env.GRIMODEX_C2ZC_RUST_RECEIPT_PATH,
+    ".artifacts/local-ci/c2-zc-rust-acceptance.json",
+  );
+  return evidence;
+}
+
+test("CI prepares candidate-bound C2-ZC product evidence before journeys", async () => {
   const workflow = yaml.load(await read(".github/workflows/ci.yml"));
-  const job = workflow.jobs["electron-product-journeys"];
+  const build = workflow.jobs["electron-product-journeys-build"];
+  const c2zc = workflow.jobs["electron-product-journeys-c2zc"];
+  const shards = workflow.jobs["electron-product-journeys"];
+  const aggregate = workflow.jobs["electron-product-journeys-aggregate"];
   const electronJob = workflow.jobs.electron;
 
-  assert.ok(job, "electron-product-journeys job is required");
-  assert.equal(job["runs-on"], "ubuntu-24.04");
-  const commands = runCommands(job);
-  assert.match(commands, /pnpm exec playwright install-deps chromium/);
-  assert.match(commands, /pnpm napi:build/);
-  assert.match(commands, /pnpm electron:build/);
+  for (const job of [build, c2zc, shards, aggregate]) {
+    assert.ok(job, "every product journey job is required");
+    assert.equal(job["runs-on"], "ubuntu-24.04");
+    const checkout = job.steps.find((step) =>
+      step.uses?.startsWith("actions/checkout@"),
+    );
+    assert.ok(checkout, "product journey checkout is required");
+    assert.equal(checkout.with["fetch-depth"], 0);
+    assert.notEqual(checkout.with.clean, false, "checkout must be clean");
+  }
+
+  // N-API, app and MCP are built once and shipped with their modes intact.
+  const appBuild = namedStep(
+    build,
+    "Build native module and production Electron app",
+  );
+  const mcpBuild = namedStep(build, "Build selected MCP journey dependency");
+  const packageStep = namedStep(build, "Package product journey build outputs");
+  assert.match(appBuild.run, /pnpm napi:build/);
+  assert.match(appBuild.run, /pnpm electron:build/);
+  assert.equal(mcpBuild.run, "pnpm mcp:build");
+  for (const output of [
+    "dist",
+    "dist-electron",
+    "electron/native/grimodex-node/grimodex-node.node",
+    "src-tauri/target/debug/grimodex-mcp",
+  ]) {
+    assert.ok(packageStep.run.includes(output), output);
+  }
+  assert.match(packageStep.run, /tar -cf "\$RUNNER_TEMP\/product-journey-build\.tar"/);
+  assert.ok(
+    build.steps.indexOf(appBuild) < build.steps.indexOf(packageStep) &&
+      build.steps.indexOf(mcpBuild) < build.steps.indexOf(packageStep),
+    "packaging must follow all selected artifact builds",
+  );
+  for (const job of [shards, aggregate]) {
+    assert.doesNotMatch(runCommands(job), /napi:build|electron:build|mcp:build|cargo /);
+  }
+
+  // The evidence job resolves origin/master once and every consumer verifies
+  // the receipt against that SHA, so a master push during the run (or a
+  // re-run of only the failed consumers) cannot become a base mismatch.
+  assert.equal(c2zc.env.GRIMODEX_C2ZC_RUST_REQUESTED_BASE, undefined);
+  assert.equal(c2zc.env.GRIMODEX_C2ZC_RUST_REQUESTED_HEAD, "HEAD");
+  const pinBase = namedStep(c2zc, "Pin the C2-ZC base for this run");
+  assert.equal(pinBase.id, "c2zc-base");
   assert.match(
-    commands,
-    /xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" pnpm electron:product-journeys/,
+    pinBase.run,
+    /echo "sha=\$\(git rev-parse 'origin\/master\^\{commit\}'\)" >> "\$GITHUB_OUTPUT"/,
+  );
+  assert.equal(c2zc.outputs?.["c2zc-base-sha"], "${{ steps.c2zc-base.outputs.sha }}");
+  for (const job of [shards, aggregate]) {
+    assert.equal(
+      job.env.GRIMODEX_C2ZC_RUST_REQUESTED_BASE,
+      "${{ needs.electron-product-journeys-c2zc.outputs.c2zc-base-sha }}",
+    );
+    assert.ok(
+      [job.needs].flat().includes("electron-product-journeys-c2zc"),
+      "a consumer of the pinned base must need the evidence job",
+    );
+  }
+  const receipt = namedStep(c2zc, "Candidate-bound C2-ZC Rust acceptance gate");
+  assert.equal(
+    receipt.env.GRIMODEX_C2ZC_RUST_REQUESTED_BASE,
+    "${{ steps.c2zc-base.outputs.sha }}",
+  );
+  assert.ok(
+    c2zc.steps.indexOf(pinBase) < c2zc.steps.indexOf(receipt),
+    "the base must be pinned before the receipt is produced",
+  );
+  const fixture = namedStep(
+    c2zc,
+    "Build and verify candidate-bound C2-ZC restore fixture",
+  );
+  const stage = namedStep(c2zc, "Stage C2-ZC evidence");
+  assert.equal(receipt.env.CARGO_BUILD_JOBS, "2");
+  assert.equal(receipt.env.RUST_TEST_THREADS, "2");
+  assert.match(receipt.run, /node scripts\/c2zc-rust-acceptance-receipt\.mjs/);
+  assert.match(receipt.run, /--base "\$GRIMODEX_C2ZC_RUST_REQUESTED_BASE"/);
+  assert.match(receipt.run, /--head "\$GRIMODEX_C2ZC_RUST_REQUESTED_HEAD"/);
+  assert.match(receipt.run, /--output "\$GRIMODEX_C2ZC_RUST_RECEIPT_PATH"/);
+  assert.equal(fixture.env.CARGO_BUILD_JOBS, "2");
+  assert.match(
+    fixture.run,
+    /output_dir="\$RUNNER_TEMP\/grimodex-c2zc-restore-fixture"/,
+  );
+  assert.match(fixture.run, /--features c2zc-fixture-builder/);
+  assert.match(fixture.run, /--bin c2zc-restore-fixture/);
+  assert.match(fixture.run, /expected_head="\$\(git rev-parse HEAD\)"/);
+  assert.match(
+    fixture.run,
+    /expected_tree="\$\(git rev-parse 'HEAD\^\{tree\}'\)"/,
+  );
+  assert.match(fixture.run, /--expected-head "\$expected_head"/);
+  assert.match(fixture.run, /--expected-tree "\$expected_tree"/);
+  assert.match(fixture.run, /--output-dir "\$output_dir"/);
+  assert.match(
+    fixture.run,
+    /--manifest "\$output_dir\/c2zc-restore-fixture\.manifest\.json"/,
+  );
+  assert.match(fixture.run, /--candidate HEAD/);
+  assert.match(
+    stage.run,
+    /"\$GRIMODEX_C2ZC_RUST_RECEIPT_PATH" "\$GRIMODEX_C2ZC_RUST_RECEIPT_PATH\.sha256"/,
+  );
+  assert.ok(
+    c2zc.steps.indexOf(receipt) < c2zc.steps.indexOf(fixture) &&
+      c2zc.steps.indexOf(fixture) < c2zc.steps.indexOf(stage),
+    "Rust acceptance and fixture validation must precede staging",
   );
 
-  const upload = job.steps.find(
+  const shardEvidence = assertRestoresSharedEvidence(shards, "each shard");
+  const aggregateEvidence = assertRestoresSharedEvidence(aggregate, "aggregate");
+  const shardRun = namedStep(shards, "Product journey shard");
+  const gate = namedStep(aggregate, "Product journey gate");
+  assert.ok(shards.steps.indexOf(shardEvidence) < shards.steps.indexOf(shardRun));
+  assert.ok(
+    aggregate.steps.indexOf(aggregateEvidence) < aggregate.steps.indexOf(gate),
+  );
+  for (const step of [shardRun, gate]) {
+    for (const variable of [
+      "GRIMODEX_C2ZC_RUST_RECEIPT_PATH",
+      "GRIMODEX_C2ZC_RUST_REQUESTED_BASE",
+      "GRIMODEX_C2ZC_RUST_REQUESTED_HEAD",
+      "GRIMODEX_PRODUCT_JOURNEY_BUILD_RECEIPT",
+      "GRIMODEX_C2ZC_RESTORE_FIXTURE",
+    ]) {
+      assert.equal(
+        step.env?.[variable],
+        undefined,
+        `${variable} must stay shared and consumer-verified`,
+      );
+    }
+  }
+  const evidenceScript = await read(
+    "scripts/prepare-electron-product-journey-evidence.mjs",
+  );
+  for (const requiredSource of [
+    "readC2ZcRustAcceptanceEvidence",
+    "assertOutsideRepository,",
+    "assertOutsideRepository(\n    repository,\n    fixtureDirectory,",
+    "bindC2ZcProductJourneyCommand",
+    "readC2ZcRestoreFixtureEvidence",
+    "captureC2ZcRestoreFixtureEvidence",
+    "buildStagePassed: true",
+    "restoreFixtureEvidence: fixtureEvidence",
+    "GRIMODEX_PRODUCT_JOURNEY_BUILD_RECEIPT",
+    "GRIMODEX_C2ZC_RESTORE_FIXTURE",
+    "GRIMODEX_C2ZC_RUST_RECEIPT_SHA256",
+    "await appendFile(",
+    "GITHUB_ENV",
+  ]) {
+    assert.ok(evidenceScript.includes(requiredSource), requiredSource);
+  }
+
+  // Seven fixed shards run in parallel and merge in the aggregate.
+  assert.deepEqual(
+    shards.strategy.matrix.shard,
+    FIXED_PRODUCT_JOURNEY_SHARDS.map((_, index) => index + 1),
+  );
+  assert.equal(shards.strategy["fail-fast"], false);
+  assert.match(runCommands(shards), /pnpm exec playwright install-deps chromium/);
+  // Shards 2-7 run inside the canonical private Xvfb wrapper; shard 1 keeps
+  // editor-persistence on plain Xvfb instead of the canonical-only native B.
+  assert.match(
+    shardRun.run,
+    /if \[\[ "\$SHARD" == 1 \]\]; then\n\s*xvfb=\(xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24"\)\n\s*else\n\s*xvfb=\(node scripts\/local-ci-xvfb\.mjs\)\n\s*fi/,
+  );
+  assert.match(
+    shardRun.run,
+    /"\$\{xvfb\[@\]\}" node electron\/scripts\/product-journey-shards\.mjs run \\\n\s+--shard "\$SHARD" \\\n\s+--output-dir "\$GRIMODEX_PRODUCT_JOURNEY_ARTIFACT_DIR"/,
+  );
+  // The wrapper admits only the canonical local-CI run layout.
+  for (const job of [shards, aggregate]) {
+    assert.equal(
+      job.env.GRIMODEX_PRODUCT_JOURNEY_ARTIFACT_DIR,
+      ".artifacts/local-ci/runs/ci-${{ github.run_id }}/product-journeys",
+    );
+  }
+  assert.match(
+    "ci-1234567890",
+    /^[A-Za-z0-9_-]+$/u,
+    "the run segment must satisfy the wrapper's output-dir pattern",
+  );
+  assert.equal(shardRun.env.SHARD, "${{ matrix.shard }}");
+  assert.ok(aggregate.needs.includes("electron-product-journeys"));
+  assert.match(
+    gate.run,
+    /node electron\/scripts\/product-journey-shards\.mjs aggregate/,
+  );
+  const shardDownload = aggregate.steps.find(
+    (step) => step.name === "Download product journey shard results",
+  );
+  assert.equal(
+    shardDownload.with.pattern,
+    "electron-product-journeys-shard-*-${{ github.run_id }}",
+  );
+  // Re-running only failed jobs reuses the other jobs' run-scoped artifacts.
+  for (const [job, name] of [
+    [build, "Upload product journey build outputs"],
+    [c2zc, "Upload C2-ZC evidence"],
+    [shards, "Upload product journey shard artifacts"],
+  ]) {
+    const step = namedStep(job, name);
+    assert.doesNotMatch(step.with.name, /run_attempt/);
+    assert.equal(step.with.overwrite, true);
+  }
+  assert.equal(
+    shardDownload.with.path,
+    "${{ env.GRIMODEX_PRODUCT_JOURNEY_ARTIFACT_DIR }}",
+  );
+  assert.equal(shardDownload.with["merge-multiple"], true);
+
+  const upload = shards.steps.find(
     (step) =>
       typeof step.uses === "string" &&
       step.uses.startsWith("actions/upload-artifact@"),
   );
   assert.ok(upload, "product journey failures must upload artifacts");
   assert.equal(upload.if, "always()");
-  assert.equal(upload.with.path, ".artifacts/product-journeys");
+  assert.equal(
+    upload.with.path,
+    "${{ env.GRIMODEX_PRODUCT_JOURNEY_ARTIFACT_DIR }}",
+  );
   assert.equal(upload.with["retention-days"], 14);
   assert.match(
     runCommands(electronJob),
@@ -3494,11 +4896,11 @@ test("CI has a dedicated product-journeys gate with native Electron and SQLite",
   );
 });
 
-test("CI pauses automatic triggers while preserving manual and reusable controls", async () => {
+test("CI keeps automatic triggers alongside manual and reusable controls", async () => {
   const workflow = yaml.load(await read(".github/workflows/ci.yml"));
   const input = workflow.on.workflow_call.inputs.product_journey_mode;
   const manualInput = workflow.on.workflow_dispatch.inputs.product_journey_mode;
-  const job = workflow.jobs["electron-product-journeys"];
+  const job = workflow.jobs["electron-product-journeys-build"];
   const checkoutIndex = job.steps.findIndex((step) =>
     step.uses?.startsWith("actions/checkout@"),
   );
@@ -3522,9 +4924,9 @@ test("CI pauses automatic triggers while preserving manual and reusable controls
     default: "all",
     options: ["all", "shadow"],
   });
-  assert.equal(workflow.on.push, undefined);
-  assert.equal(workflow.on.pull_request, undefined);
-  assert.equal(workflow.on.schedule, undefined);
+  assert.deepEqual(workflow.on.push, { branches: ["master"] });
+  assert.ok(workflow.on.pull_request);
+  assert.ok(workflow.on.schedule);
   assert.ok(checkoutIndex >= 0, "product journey checkout is required");
   assert.equal(job.steps[checkoutIndex].with["fetch-depth"], 0);
   assert.equal(
@@ -3535,6 +4937,10 @@ test("CI pauses automatic triggers while preserving manual and reusable controls
   assert.ok(
     selectorIndex < nativeDependenciesIndex,
     "selector must run before native dependency setup",
+  );
+  assert.equal(
+    job.outputs.catalog_digest,
+    "${{ steps.product-journey-impact.outputs.catalog_digest }}",
   );
 
   const selector = job.steps[selectorIndex];
@@ -3574,11 +4980,13 @@ test("CI pauses automatic triggers while preserving manual and reusable controls
     /--report "\$GRIMODEX_PRODUCT_JOURNEY_ARTIFACT_DIR\/impact\.json"/,
   );
 
-  const gate = job.steps.find((step) => step.name === "Product journey gate");
   const shouldRunCondition =
     "steps.product-journey-impact.outputs.should_run == 'true'";
-  const gateIndex = job.steps.indexOf(gate);
-  for (const step of job.steps.slice(nativeDependenciesIndex, gateIndex + 1)) {
+  const uploadIndex = job.steps.findIndex(
+    (step) => step.name === "Upload product journey build outputs",
+  );
+  assert.ok(uploadIndex > nativeDependenciesIndex);
+  for (const step of job.steps.slice(nativeDependenciesIndex, uploadIndex + 1)) {
     if (step.name === "Build selected MCP journey dependency") continue;
     assert.equal(
       step.if,
@@ -3586,19 +4994,6 @@ test("CI pauses automatic triggers while preserving manual and reusable controls
       `${step.name ?? step.uses ?? step.run} must skip expensive setup when no journey is selected`,
     );
   }
-  assert.equal(gate.if, shouldRunCondition);
-  assert.equal(gate.env.GRIMODEX_PRODUCT_JOURNEY_IDS, undefined);
-  assert.equal(gate.env.GRIMODEX_PRODUCT_JOURNEY_REQUIRE_ALL, "true");
-  assert.match(
-    gate.env.GRIMODEX_PRODUCT_JOURNEY_CATALOG_DIGEST,
-    /steps\.product-journey-impact\.outputs\.catalog_digest/,
-  );
-  assert.match(gate.run, /GRIMODEX_PRODUCT_JOURNEY_IDS/);
-  assert.match(gate.run, /GRIMODEX_PRODUCT_JOURNEY_SET/);
-  assert.match(
-    gate.run,
-    /xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" pnpm electron:product-journeys/,
-  );
 
   const mcpBuild = job.steps.find(
     (step) => step.name === "Build selected MCP journey dependency",
@@ -3611,35 +5006,105 @@ test("CI pauses automatic triggers while preserving manual and reusable controls
 
 test("Full CI product journey gate cannot receive a subset and binds the catalog", async () => {
   const workflow = yaml.load(await read(".github/workflows/ci.yml"));
-  const gate = workflow.jobs["electron-product-journeys"].steps.find(
+  const gate = workflow.jobs["electron-product-journeys-aggregate"].steps.find(
     (step) => step.name === "Product journey gate",
+  );
+  const shard = workflow.jobs["electron-product-journeys"].steps.find(
+    (step) => step.name === "Product journey shard",
   );
 
   assert.equal(gate.env.GRIMODEX_PRODUCT_JOURNEY_IDS, undefined);
   assert.equal(gate.env.GRIMODEX_PRODUCT_JOURNEY_REQUIRE_ALL, "true");
-  assert.match(
-    gate.env.GRIMODEX_PRODUCT_JOURNEY_CATALOG_DIGEST,
-    /steps\.product-journey-impact\.outputs\.catalog_digest/,
-  );
+  for (const step of [gate, shard]) {
+    assert.equal(step.env.GRIMODEX_PRODUCT_JOURNEY_IDS, undefined);
+    assert.equal(step.env.GRIMODEX_PRODUCT_JOURNEY_SET, undefined);
+    assert.equal(
+      step.env.GRIMODEX_PRODUCT_JOURNEY_CATALOG_DIGEST,
+      "${{ needs.electron-product-journeys-build.outputs.catalog_digest }}",
+    );
+  }
   assert.match(gate.run, /GRIMODEX_PRODUCT_JOURNEY_IDS/);
   assert.match(gate.run, /subset|must not be set/i);
 });
 
 test("paused CI keeps every product journey job definition available", async () => {
   const workflow = yaml.load(await read(".github/workflows/ci.yml"));
-  const productJourneyJobId = "electron-product-journeys";
+  const productJourneyJobIds = [
+    "electron-product-journeys-build",
+    "electron-product-journeys-c2zc",
+    "electron-product-journeys",
+    "electron-product-journeys-aggregate",
+  ];
   const jobEntries = Object.entries(workflow.jobs);
 
-  assert.ok(
-    jobEntries.some(([jobId]) => jobId === productJourneyJobId),
-    "electron-product-journeys job is required",
+  for (const id of productJourneyJobIds) {
+    assert.ok(
+      jobEntries.some(([jobId]) => jobId === id),
+      `${id} job is required`,
+    );
+  }
+  assert.equal(
+    workflow.jobs["electron-product-journeys-aggregate"].name,
+    "Electron product journeys (persistence / workspace authority)",
+    "the Gate B2 required job name stays on the aggregate",
   );
+  const canonicalExclusion =
+    " && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks";
   for (const [jobId, job] of jobEntries) {
-    if (jobId === productJourneyJobId) continue;
+    if (jobId === "canonical") {
+      assert.equal(job.uses, "./.github/workflows/canonical-ci.yml");
+      continue;
+    }
+    // Like canonical, the OS-suitability owner runs only for its own profiles.
+    if (jobId === "existing-os-suitability") {
+      assert.equal(job.if, "${{ startsWith(inputs.canonical_profile, 'os-') }}");
+      continue;
+    }
+    // The pull-request change scope runs wherever the journeys run, so a
+    // failed or skipped `changes` can never be what skips a journey root.
+    if (jobId === "changes") {
+      assert.equal(job.if, PRODUCT_JOURNEY_GUARD, jobId);
+      continue;
+    }
+    // Only the two journey roots carry the change-scope gate; the shards, the
+    // aggregate and runtime-performance keep their guard and skip through needs.
+    const gate = stripScopeGate(job.if);
+    if (productJourneyJobIds.includes(jobId)) {
+      const isRoot = ["electron-product-journeys-build", "electron-product-journeys-c2zc"].includes(jobId);
+      assert.equal(gate.lane, isRoot ? "journeys" : undefined, jobId);
+      assert.equal(unwrapIf(gate.original), unwrapIf(PRODUCT_JOURNEY_GUARD), jobId);
+      continue;
+    }
+    const independentExclusion = ["electron-runtime-performance", "electron-native", "rust", "rust-aggregate", "migration-recovery-gate"].includes(jobId)
+      ? " && !inputs.independent_gates" : "";
+    // The runtime-performance job is not a pull request check (thresholds are absolute times on a shared VM).
+    const eventCondition = jobId === "electron-runtime-performance"
+      ? "github.event_name != 'schedule' && github.event_name != 'pull_request'"
+      : "github.event_name != 'schedule'";
+    // A job may additionally be selected by its own exact canonical profiles;
+    // its ordinary guard must still be the exact grouped alternative. The
+    // change-scope gate, when present, is peeled off first.
+    // `rust-aggregate` wraps the same expression in `!cancelled() && (...) && needs.rust.result != 'skipped'`.
+    const aggregateWrap = jobId === "rust-aggregate"
+      ? /^\$\{\{ !cancelled\(\) && \((.+)\) && needs\.rust\.result != 'skipped' \}\}$/su.exec(job.if ?? "")
+      : null;
+    if (jobId === "rust-aggregate") assert.ok(aggregateWrap, "rust-aggregate must wrap its guard in the shard-result gate");
+    const guardSource = aggregateWrap ? `\${{ ${aggregateWrap[1]} }}` : gate.gated ? `\${{ ${gate.original} }}` : job.if ?? "";
+    const selected = /^\$\{\{ ((?:inputs\.canonical_profile == '[a-z0-9-]+' \|\| )+)\((.+)\) \}\}$/u.exec(guardSource);
+    // The frontend aggregate adds `!cancelled()` so a failed split job turns the check red instead of skipped,
+    // and (like rust-aggregate) is skipped when its first child is; its admission is still the ordinary guard.
+    const aggregate = jobId === "frontend" ? /^!cancelled\(\) && \((.+)\) && needs\.frontend-static\.result != 'skipped'$/su.exec(unwrapIf(job.if)) : null;
+    if (jobId === "frontend") assert.ok(aggregate, "frontend aggregate must run after a failed split job");
+    const ordinaryGuard = aggregate ? aggregate[1] : selected ? selected[2] : unwrapIf(guardSource);
     assert.equal(
-      job.if,
-      "github.event_name != 'schedule'",
-      `${jobId} must retain its non-scheduled execution guard`,
+      ordinaryGuard,
+      jobId === "electron"
+        ? `github.event_name != 'schedule'${canonicalExclusion}`
+        : jobId === "quality" || jobId === "nir1-c-query-worker"
+          ? // The Quality job and the C-query worker (macOS and Windows only) also run on the nightly schedule: they have no event condition.
+            `!inputs.source_focused && !inputs.source_canonical_contracts${canonicalExclusion}${independentExclusion}`
+          : `${eventCondition} && !inputs.source_focused && !inputs.source_canonical_contracts${canonicalExclusion}${independentExclusion}`,
+      `${jobId} must retain its ordinary execution guard and exact canonical/independent exclusions`,
     );
   }
 });
@@ -3648,6 +5113,75 @@ test("catalog and runner implementation IDs match in deterministic order", () =>
   assert.deepEqual(
     PRODUCT_JOURNEYS.map((journey) => journey.id),
     PRODUCT_JOURNEY_CATALOG.map((journey) => journey.id),
+  );
+});
+
+test("active anchor-stream journeys retain coverage and outer-lane ownership", async () => {
+  const source = await read("electron/scripts/product-journeys.mjs");
+  for (const [runner, kind] of [
+    ["runFolderStreamSwitchJourney", "folder"],
+    ["runSnippetStreamSwitchJourney", "snippet"],
+    ["runCodexStreamSwitchJourney", "codex"],
+  ]) {
+    const start = source.indexOf(`async function ${runner}(`);
+    const end = source.indexOf("\nasync function ", start + 1);
+    assert.notEqual(start, -1, `${runner} must remain implemented`);
+    assert.notEqual(end, -1, `${runner} must remain a distinct journey`);
+    const runnerBody = source.slice(start, end);
+    assert.match(
+      runnerBody,
+      new RegExp(
+        `runIsolatedChatStreamAnchorScopeJourney\\(\\s*harness,\\s*"${kind}",\\s*laneContext,`,
+      ),
+    );
+    assert.match(runnerBody, /return \{ anchorScopeDiagnostics \}/);
+  }
+  const anchorStart = source.indexOf(
+    "async function runChatStreamAnchorScopeJourney(",
+  );
+  const anchorEnd = source.indexOf("\nasync function ", anchorStart + 1);
+  assert.notEqual(
+    anchorStart,
+    -1,
+    "the anchor-scope journey must remain implemented",
+  );
+  assert.notEqual(
+    anchorEnd,
+    -1,
+    "the anchor-scope journey must remain a distinct helper",
+  );
+  const anchorJourney = source.slice(anchorStart, anchorEnd);
+  const isolatedStart = source.indexOf(
+    "async function runIsolatedChatStreamAnchorScopeJourney(",
+  );
+  const isolatedEnd = source.indexOf("\nasync function ", isolatedStart + 1);
+  assert.notEqual(isolatedStart, -1);
+  assert.notEqual(isolatedEnd, -1);
+  const isolatedJourney = source.slice(isolatedStart, isolatedEnd);
+  assert.match(isolatedJourney, /createProductJourneyHarness\(/);
+  assert.match(isolatedJourney, /onChildProcess: laneContext\.registerChild/);
+  assert.match(isolatedJourney, /scopeHarness\.withLaneWatchdog\(/);
+  assert.match(isolatedJourney, /signal: laneContext\.signal/);
+  assert.match(isolatedJourney, /laneContext\.registerCleanup\(/);
+  assert.match(isolatedJourney, /scopeHarness\.finalizeDiagnostics\(\)/);
+  assert.match(isolatedJourney, /error\.diagnostics = diagnostics/);
+  assert.match(isolatedJourney, /error\.nestedDiagnostics = diagnostics/);
+  assert.match(
+    isolatedJourney,
+    /await runChatStreamAnchorScopeJourney\(scopeHarness, kind\)/,
+  );
+  assert.match(
+    isolatedJourney,
+    /scopeHarness\.dispose\(\{ success: succeeded, name \}/,
+  );
+  assert.match(isolatedJourney, /diagnostics,/);
+  assert.match(anchorJourney, /scope changed during the old stream/);
+  assert.match(anchorJourney, /scope did not commit after stream completion/);
+  assert.match(anchorJourney, /new scope persistence/);
+  assert.match(anchorJourney, /scope reused the old stream session authority/);
+  assert.match(
+    source,
+    /const runJourney = \(laneContext\) => journey\.run\(harness, laneContext\)/,
   );
 });
 
@@ -3681,7 +5215,7 @@ test("receipt is reverified after bridge readiness and after process close", asy
     const bridgeHarness = createProductJourneyHarness({
       mainCjs: "/tmp/fake-main.cjs",
       electronBin: "/tmp/fake-electron",
-      launchTimeoutMs: 50,
+      launchTimeoutMs: RECEIPT_REJECTION_LAUNCH_TIMEOUT_MS,
       electronLauncher: {
         launch: async ({ env }) => {
           bridgeReceiptPath = path.join(
@@ -3721,7 +5255,7 @@ test("receipt is reverified after bridge readiness and after process close", asy
     const closeHarness = createProductJourneyHarness({
       mainCjs: "/tmp/fake-main.cjs",
       electronBin: "/tmp/fake-electron",
-      launchTimeoutMs: 50,
+      launchTimeoutMs: RECEIPT_REJECTION_LAUNCH_TIMEOUT_MS,
       electronLauncher: {
         launch: async ({ env }) => {
           closeReceiptPath = path.join(
@@ -4238,8 +5772,30 @@ test("product runner keeps the real boundary assertions", async () => {
   assert.match(source, /promptIncludedCodex:\s*true/);
   assert.match(source, /aiAttributionPersisted:\s*true/);
   assert.match(source, /cross-feature-authoring-restored/);
-  assert.match(source, /project-chat-stream-drained/);
-  assert.match(source, /workspace-chat-stream-drained/);
+  assert.match(source, /project-chat-switch-cancelled/);
+  assert.match(source, /project-chat-stream-stopped/);
+  assert.match(source, /runAgentStreamProjectSwitchJourney/);
+  assert.match(source, /pathId:\s*"chat_agent_main"/);
+  assert.match(source, /transport:\s*"send_agent_message"/);
+  assert.match(source, /responseContinuedAfterCancel:\s*true/);
+  assert.match(source, /agent-project-switch-cancelled/);
+  assert.match(source, /agent-project-switch-stopped/);
+  assert.match(source, /runAgentStreamWorkspaceSwitchJourney/);
+  assert.match(source, /AGENT_WORKSPACE_SWITCH_PROMPT/);
+  assert.match(
+    source,
+    /workspace authority revision changed when the Agent switch was cancelled/,
+  );
+  assert.match(source, /agent-workspace-switch-cancelled/);
+  assert.match(source, /agent-workspace-switch-stopped/);
+  assert.match(source, /workspace-chat-switch-cancelled/);
+  assert.match(source, /workspace-chat-stream-stopped/);
+  assert.match(source, /chat-stop-confirm/);
+  assert.match(source, /chat-stop-confirm-accept/);
+  assert.match(source, /chat-stop-confirm-cancel/);
+  assert.match(source, /assertNoLifecycleTransition/);
+  assert.match(source, /assertAiTurnCancelled/);
+  assert.match(source, /oldScopeStoppedAndPersisted:\s*true/);
   assert.match(source, /project-pending-editor-restored/);
   assert.match(source, /mcp-d2a-pre-dispatch-denial/);
   assert.match(source, /D2A_EGRESS_DENIED/);
@@ -4965,25 +6521,24 @@ test("expired default Ubuntu Xvfb allowances leave every error unallowed", async
   });
   t.after(() => rm(harness.tmpRoot, { recursive: true, force: true }));
 
-  assert.equal(MAIN_PROCESS_NOISE_ALLOWLIST.length, 5);
-  const launched = await harness.launch("configure");
-  mainStderr.emit(
-    "data",
+  assert.equal(MAIN_PROCESS_NOISE_ALLOWLIST.length, 4);
+  assert.ok(
+    MAIN_PROCESS_NOISE_ALLOWLIST.every(
+      (allowance) =>
+        allowance.id !== "ubuntu-xvfb-restore-reload-shared-image-skia" &&
+        !allowance.pattern.source.includes("ProduceSkia"),
+    ),
+    "the restore reload ProduceSkia exception was removed after #710",
+  );
+  const mainMessages = [
     '[6341:0730/134519.105645:ERROR:dbus/bus.cc:405] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")\n',
-  );
-  mainStderr.emit(
-    "data",
     "[6341:0730/134519.106425:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: \n",
-  );
-  mainStderr.emit(
-    "data",
     "[6468:0730/134521.502865:ERROR:gpu/command_buffer/service/context_group.cc:148] ContextResult::kFatalFailure: WebGL2 blocklisted\n",
-  );
-  mainStderr.emit(
-    "data",
     "[8054:0730/135929.157713:ERROR:gpu/command_buffer/service/shared_image/shared_image_manager.cc:395] SharedImageManager::ProduceMemory: Trying to Produce a Memory representation from a non-existent mailbox.\n",
-  );
-  mainStderr.emit("data", "Fatal: database corruption\n");
+    "Fatal: database corruption\n",
+  ];
+  const launched = await harness.launch("configure");
+  for (const message of mainMessages) mainStderr.emit("data", message);
   await harness.close(launched.app, launched.page, "configure");
 
   const error = await harness.finalizeDiagnostics().then(
@@ -4991,72 +6546,50 @@ test("expired default Ubuntu Xvfb allowances leave every error unallowed", async
     (cause) => cause,
   );
   assert.equal(error?.name, "MainProcessDiagnosticsError");
-  assert.equal(error.diagnostics.mainErrorCount, 5);
+  assert.equal(error.diagnostics.mainErrorCount, mainMessages.length);
+  assert.equal(error.diagnostics.mainCleanPass, false);
   assert.deepEqual(
     error.diagnostics.unallowedMainErrors.map(({ phase, message }) => ({
       phase,
       message,
     })),
-    [
-      {
-        phase: "configure",
-        message:
-          '[6341:0730/134519.105645:ERROR:dbus/bus.cc:405] Failed to connect to the bus: Could not parse server address: Unknown address type (examples of valid types are "tcp" and on UNIX "unix")\n',
-      },
-      {
-        phase: "configure",
-        message:
-          "[6341:0730/134519.106425:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: \n",
-      },
-      {
-        phase: "configure",
-        message:
-          "[6468:0730/134521.502865:ERROR:gpu/command_buffer/service/context_group.cc:148] ContextResult::kFatalFailure: WebGL2 blocklisted\n",
-      },
-      {
-        phase: "configure",
-        message:
-          "[8054:0730/135929.157713:ERROR:gpu/command_buffer/service/shared_image/shared_image_manager.cc:395] SharedImageManager::ProduceMemory: Trying to Produce a Memory representation from a non-existent mailbox.\n",
-      },
-      { phase: "configure", message: "Fatal: database corruption\n" },
-    ],
+    mainMessages.map((message) => ({ phase: "configure", message })),
   );
 });
 
-test("restore reload warning has no static phase-and-message allowance", async (t) => {
+test("restore reload ProduceSkia warning has no allowance in any phase", async (t) => {
   const exact =
     "[146128:0824/022134.434622:ERROR:gpu/command_buffer/service/shared_image/shared_image_manager.cc:254] SharedImageManager::ProduceSkia: Trying to Produce a Skia representation from a non-existent mailbox.\n";
-  for (const { name, phase, message, allowed, now = "2026-10-03" } of [
-    {
-      name: "exact restore message",
-      phase: "c2-5b-restore-verify-rebuild-verify/restore",
+  for (const { name, phase, message, now = "2026-10-31" } of [
+    ...[
+      "c2-5b-restore-verify-rebuild-verify/restore",
+      "c2-zc-canonical-authority-cutover/restore",
+      "c2-zc-post-marker-lifecycle/bootstrap-restore",
+    ].map((phase) => ({
+      name: `exact message in former allowance phase ${phase}`,
+      phase,
       message: exact,
-      allowed: false,
-    },
+    })),
     {
-      name: "old open phase is rejected",
+      name: "exact message in an open phase",
       phase: "c2-5b-restore-verify-rebuild-verify/open",
       message: exact,
-      allowed: false,
     },
     {
-      name: "near match in restore is rejected",
+      name: "near match in restore",
       phase: "c2-5b-restore-verify-rebuild-verify/restore",
       message: exact.replace("ProduceSkia:", "ProduceSkiaNearMatch:"),
-      allowed: false,
     },
     {
-      name: "other GPU error in restore is rejected",
+      name: "other GPU error in restore",
       phase: "c2-5b-restore-verify-rebuild-verify/restore",
       message: exact.replace("ProduceSkia:", "ProduceMemory:"),
-      allowed: false,
     },
     {
-      name: "expired exact restore message is rejected",
+      name: "exact message before the former expiry date",
       phase: "c2-5b-restore-verify-rebuild-verify/restore",
       message: exact,
-      allowed: false,
-      now: "2026-10-18",
+      now: "2026-10-03",
     },
   ]) {
     await t.test(name, async (t) => {
@@ -5097,19 +6630,16 @@ test("restore reload warning has no static phase-and-message allowance", async (
         () => null,
         (cause) => cause,
       );
-      assert.equal(
-        error?.name ?? null,
-        allowed ? null : "MainProcessDiagnosticsError",
-      );
+      assert.equal(error?.name ?? null, "MainProcessDiagnosticsError");
       const diagnostics = harness.diagnostics();
       assert.equal(diagnostics.mainErrorCount, 1);
-      assert.equal(diagnostics.mainCleanPass, allowed);
+      assert.equal(diagnostics.mainCleanPass, false);
       assert.deepEqual(
         diagnostics.unallowedMainErrors.map(({ phase, message }) => ({
           phase,
           message,
         })),
-        allowed ? [] : [{ phase, message }],
+        [{ phase, message }],
       );
       await harness.captureFailureArtifact("boundary");
       const records = JSON.parse(
@@ -5128,28 +6658,16 @@ test("restore reload warning has no static phase-and-message allowance", async (
       assert.equal(records[0].phase, phase);
       assert.equal(records[0].message, message);
       assert.equal(records[0].classification, "error");
-      assert.equal(
-        records[0].allowance?.id ?? null,
-        allowed ? "ubuntu-xvfb-restore-reload-shared-image-skia" : null,
-      );
+      assert.equal(records[0].allowance, null);
+      assert.equal(Object.hasOwn(records[0], "deferredAllowanceId"), false);
+      assert.equal(Object.hasOwn(records[0], "guardReceiptId"), false);
     });
   }
 });
 
-test("restore reload guard binds one Skia warning to a recovered Xvfb WebGL reload", async (t) => {
+test("restore reload guard verifies a recovered WebGL reload and never allows a Skia warning", async (t) => {
   const exact =
     "[146128:0824/022134.434622:ERROR:gpu/command_buffer/service/shared_image/shared_image_manager.cc:254] SharedImageManager::ProduceSkia: Trying to Produce a Skia representation from a non-existent mailbox.\n";
-  const runtime = {
-    electron: "43.5.0",
-    chrome: "150.0.7871.250",
-    platform: "linux",
-    x11Session: true,
-    display: true,
-    waylandDisplay: false,
-    waylandSocket: false,
-    xvfbMarker: true,
-    swiftshader: true,
-  };
   const png = Buffer.alloc(24);
   Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(png);
   png.write("IHDR", 12, "ascii");
@@ -5160,15 +6678,22 @@ test("restore reload guard binds one Skia warning to a recovered Xvfb WebGL relo
     "c2-zc-canonical-authority-cutover/restore",
     "c2-zc-post-marker-lifecycle/bootstrap-restore",
   ];
+  // Without a warning a recovered reload passes. Any ProduceSkia warning, even
+  // one bound to a recovered reload inside the former allowance phases and
+  // before its former expiry, is an ordinary main-process error.
   const cases = [
     ...phases.map((phase) => ({
       name: `recovered ${phase}`,
       phase,
-      allowed: true,
+      message: null,
     })),
-    { name: "warning before the guard", emission: "before", allowed: false },
-    { name: "warning after the callback", emission: "after", allowed: false },
-    { name: "two exact warnings", warningCount: 2, allowed: false },
+    ...phases.map((phase) => ({
+      name: `recovered ${phase} with one exact warning`,
+      phase,
+    })),
+    { name: "warning before the guard", emission: "before" },
+    { name: "warning after the callback", emission: "after" },
+    { name: "two exact warnings", warningCount: 2 },
     {
       name: "no main-frame navigation",
       navigationCount: 0,
@@ -5211,36 +6736,22 @@ test("restore reload guard binds one Skia warning to a recovered Xvfb WebGL relo
       recoveryFails: true,
     },
     {
-      name: "wrong Chromium runtime",
-      runtime: { chrome: "150.0.7871.251" },
-      allowed: false,
-    },
-    {
-      name: "Wayland socket is still present",
-      runtime: { waylandSocket: true },
-      allowed: false,
-    },
-    {
-      name: "wrong restore phase",
+      name: "exact warning in a non-restore phase",
       phase: "c2-zc-canonical-authority-cutover/open",
-      allowed: false,
     },
-    { name: "expired exception", now: "2026-10-18", allowed: false },
+    { name: "exact warning after the former expiry date", now: "2026-11-11" },
     {
       name: "near-match GPU warning",
       message: exact.replace("ProduceSkia:", "ProduceSkiaNearMatch:"),
-      allowed: false,
     },
     {
-      name: "warning too early for navigation",
+      name: "warning long after the navigation",
       earlyMs: 5_001,
-      allowed: false,
     },
     {
-      name: "unsupported runtime without warning still runs",
-      runtime: { xvfbMarker: false },
+      name: "recovered non-restore phase without warning",
+      phase: "c2-zc-canonical-authority-cutover/open",
       message: null,
-      allowed: true,
     },
   ];
 
@@ -5293,10 +6804,6 @@ test("restore reload guard binds one Skia warning to a recovered Xvfb WebGL relo
         process: () => childProcessStub({ stderr }),
         evaluate: async (_fn, screenshotBase64) => {
           appEvaluations += 1;
-          if (appEvaluations === 1) {
-            assert.equal(screenshotBase64, undefined);
-            return { ...runtime, ...scenario.runtime };
-          }
           assert.equal(screenshotBase64, png.toString("base64"));
           return {
             width: 8,
@@ -5380,7 +6887,7 @@ test("restore reload guard binds one Skia warning to a recovered Xvfb WebGL relo
         () => null,
         (error) => error,
       );
-      const allowed = scenario.allowed === true;
+      const allowed = message === null && scenario.recoveryFails !== true;
       assert.equal(
         diagnosticError?.name ?? null,
         allowed ? null : "MainProcessDiagnosticsError",
@@ -5393,10 +6900,31 @@ test("restore reload guard binds one Skia warning to a recovered Xvfb WebGL relo
       );
       assert.equal(diagnostics.restoreReloadGuards.length, 1);
       assert.equal(page.listenerCount("framenavigated"), 0);
+      const receipt = diagnostics.restoreReloadGuards[0];
+      assert.equal(
+        receipt.status,
+        scenario.recoveryFails ? "failed" : "verified",
+      );
+      for (const removed of [
+        "runtime",
+        "armedSequence",
+        "completedSequence",
+        "exactWarningCount",
+        "allowanceApplied",
+      ]) {
+        assert.equal(Object.hasOwn(receipt, removed), false, removed);
+      }
+      if (!scenario.recoveryFails) assert.equal(appEvaluations, 1);
+      if (scenario.name === `recovered ${phases[0]} with one exact warning`) {
+        assert.deepEqual(
+          diagnostics.unallowedMainErrors.map(({ phase, message }) => ({
+            phase,
+            message,
+          })),
+          [{ phase: phases[0], message: exact }],
+        );
+      }
       if (scenario.name === `recovered ${phases[0]}`) {
-        const receipt = diagnostics.restoreReloadGuards[0];
-        assert.equal(receipt.status, "eligible");
-        assert.equal(receipt.allowanceApplied, true);
         assert.equal(receipt.proof.pixelSampleCount, 64);
         assert.equal(receipt.proof.nonBlankPixels, true);
         assert.equal(
@@ -5417,8 +6945,7 @@ test("restore reload guard binds one Skia warning to a recovered Xvfb WebGL relo
             "utf8",
           ),
         );
-        assert.equal(records[0].launchId, launched.launchId);
-        assert.equal(records[0].allowance.guardReceiptId, receipt.id);
+        assert.deepEqual(records, []);
         const timeline = JSON.parse(
           await readFile(
             path.join(
@@ -5434,8 +6961,6 @@ test("restore reload guard binds one Skia warning to a recovered Xvfb WebGL relo
         assert.ok(
           timeline.some((entry) => entry.event === "restore-reload-guard"),
         );
-        t.mock.timers.setTime(new Date("2026-10-18T00:00:00Z").getTime());
-        assert.equal(harness.diagnostics().mainCleanPass, false);
       }
     });
   }
@@ -5473,13 +6998,25 @@ test("expired C2-ZC Skia mailbox allowance fails clean diagnostics", async (t) =
   );
   await harness.close(launched.app, launched.page, phase);
 
-  await assert.rejects(
-    harness.finalizeDiagnostics(),
-    (error) =>
-      error.name === "MainProcessDiagnosticsError" &&
-      error.diagnostics.mainErrorCount === 1 &&
-      error.diagnostics.unallowedMainErrors.length === 1 &&
-      error.diagnostics.mainCleanPass === false,
+  const error = await harness.finalizeDiagnostics().then(
+    () => null,
+    (cause) => cause,
+  );
+  assert.equal(error?.name, "MainProcessDiagnosticsError");
+  assert.equal(error.diagnostics.mainErrorCount, 1);
+  assert.equal(error.diagnostics.mainCleanPass, false);
+  assert.deepEqual(
+    error.diagnostics.unallowedMainErrors.map(({ phase, message }) => ({
+      phase,
+      message,
+    })),
+    [
+      {
+        phase,
+        message:
+          "[1145775:0828/155801.947748:ERROR:gpu/command_buffer/service/shared_image/shared_image_manager.cc:254] SharedImageManager::ProduceSkia: Trying to Produce a Skia representation from a non-existent mailbox.\n",
+      },
+    ],
   );
 });
 
@@ -6005,6 +7542,204 @@ test("lane watchdog captures partial evidence and kills registered children", as
   );
 });
 
+test("harness lane watchdog relays outer-lane cancellation", async (t) => {
+  const artifactRoot = await mkdtemp(
+    path.join(os.tmpdir(), "grimodex-product-linked-watchdog-"),
+  );
+  const harness = createProductJourneyHarness({
+    mainCjs: "/tmp/fake-main.cjs",
+    electronBin: "/tmp/fake-electron",
+    artifactRoot,
+  });
+  const outerController = new AbortController();
+  const started = createPromiseBarrier();
+  let nestedSignal;
+  t.after(async () => {
+    await rm(harness.tmpRoot, { recursive: true, force: true });
+    await rm(artifactRoot, { recursive: true, force: true });
+  });
+
+  const running = harness.withLaneWatchdog(
+    ({ signal }) => {
+      nestedSignal = signal;
+      started.resolve();
+      return new Promise((resolve) =>
+        signal.addEventListener("abort", resolve, { once: true }),
+      );
+    },
+    {
+      phase: "observability/linked-watchdog",
+      timeoutMs: 1_000,
+      signal: outerController.signal,
+    },
+  );
+  await started.promise;
+  outerController.abort("outer-lane-timeout");
+  await assert.rejects(running, /aborted.*outer-lane-timeout/i);
+  assert.equal(nestedSignal.aborted, true);
+  await harness.dispose({ success: false, name: "linked-watchdog" });
+});
+
+test("timeout abort reasons name what timed out and stay bounded", () => {
+  assert.equal(timeoutAbortReason(new Error("anything")), "timeout");
+  assert.equal(
+    timeoutAbortReason(new Error("anything"), {
+      label: "external write history invalidation",
+    }),
+    "timeout (waiting for external write history invalidation)",
+  );
+  assert.equal(
+    timeoutAbortReason(
+      new ProductJourneyOperationTimeoutError({
+        phase: "external-write-conflict",
+        operation: "ipc:db_execute",
+        command: "db_execute",
+        requestId: "request-1",
+        timeoutMs: 30_000,
+      }),
+    ),
+    "timeout (db_execute timed out after 30000ms)",
+  );
+  // A label wins over the error shape, whitespace collapses, length is capped.
+  const reason = timeoutAbortReason(new Error("anything"), {
+    label: `first\n  second ${"x".repeat(500)}`,
+  });
+  assert.match(reason, /^timeout \(waiting for first second x+…\)$/u);
+  assert.ok(reason.length < 160, reason);
+});
+
+test("a waitUntil timeout aborts its lane naming the awaited label", async (t) => {
+  const artifactRoot = await mkdtemp(
+    path.join(os.tmpdir(), "grimodex-product-wait-label-"),
+  );
+  const harness = createProductJourneyHarness({
+    mainCjs: "/tmp/fake-main.cjs",
+    electronBin: "/tmp/fake-electron",
+    artifactRoot,
+    operationTimeoutMs: 100,
+  });
+  t.after(async () => {
+    await rm(harness.tmpRoot, { recursive: true, force: true });
+    await rm(artifactRoot, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    harness.withLaneWatchdog(
+      () =>
+        harness.waitUntil(
+          async () => null,
+          "external write history invalidation",
+          40,
+          5,
+        ),
+      { phase: "observability/wait-label", timeoutMs: 5_000 },
+    ),
+    (error) => {
+      // The lane failure is the primary message of the results report, so it
+      // must say what was awaited, not only that the lane timed out.
+      assert.equal(error.name, "ProductJourneyLaneAbortError");
+      assert.match(
+        error.message,
+        /aborted by timeout \(waiting for external write history invalidation\)/,
+      );
+      assert.match(error.message, /observability\/wait-label/);
+      return true;
+    },
+  );
+  await harness.dispose({ success: false, name: "wait-label" });
+});
+
+test("an operation timeout aborts its lane naming the command", async (t) => {
+  const artifactRoot = await mkdtemp(
+    path.join(os.tmpdir(), "grimodex-product-command-timeout-"),
+  );
+  const harness = createProductJourneyHarness({
+    mainCjs: "/tmp/fake-main.cjs",
+    electronBin: "/tmp/fake-electron",
+    artifactRoot,
+    operationTimeoutMs: 100,
+  });
+  t.after(async () => {
+    await rm(harness.tmpRoot, { recursive: true, force: true });
+    await rm(artifactRoot, { recursive: true, force: true });
+  });
+
+  await assert.rejects(
+    harness.withLaneWatchdog(
+      () =>
+        harness.invokeOk(
+          { evaluate: async () => new Promise(() => {}) },
+          "hung_command",
+          {},
+          { timeoutMs: 30 },
+        ),
+      { phase: "observability/command-timeout", timeoutMs: 5_000 },
+    ),
+    (error) => {
+      assert.equal(error.name, "ProductJourneyLaneAbortError");
+      assert.match(
+        error.message,
+        /aborted by timeout \(hung_command timed out after 30ms\)/,
+      );
+      return true;
+    },
+  );
+  await harness.dispose({ success: false, name: "command-timeout" });
+});
+
+test("lane watchdog owns dynamic children and awaits registered cleanup", async () => {
+  const child = new EventEmitter();
+  child.pid = 424246;
+  child.exitCode = null;
+  child.signalCode = null;
+  let cleanupSettled = false;
+  let captureAfterCleanup = false;
+  let terminationVerified = false;
+  await assert.rejects(
+    runWithLaneWatchdog(
+      ({ registerChild, registerCleanup }) => {
+        registerChild(child);
+        registerCleanup(async ({ status, error }) => {
+          assert.equal(status, "timeout");
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          cleanupSettled = true;
+          error.cleanupDiagnosticsAttached = true;
+        });
+        return new Promise(() => {});
+      },
+      {
+        phase: "observability/registered-cleanup",
+        timeoutMs: 20,
+        killGraceMs: 0,
+        killChildren: async (registeredChild) => {
+          assert.equal(registeredChild, child);
+          registeredChild.exitCode = 0;
+          terminationVerified = true;
+          return { terminationVerified: true, failures: [] };
+        },
+        cleanup: async () => {
+          assert.equal(cleanupSettled, true);
+        },
+        captureFailureArtifact: async () => {
+          captureAfterCleanup = cleanupSettled;
+        },
+      },
+    ),
+    (error) => {
+      assert.match(
+        error.message,
+        /watchdog.*observability\/registered-cleanup/i,
+      );
+      assert.equal(error.cleanupDiagnosticsAttached, true);
+      return true;
+    },
+  );
+  assert.equal(cleanupSettled, true);
+  assert.equal(captureAfterCleanup, true);
+  assert.equal(terminationVerified, true);
+  assert.equal(child.exitCode, 0);
+});
+
 test("harness bounds lifecycle init-script installation and retains a partial lane artifact", async (t) => {
   const artifactRoot = await mkdtemp(
     path.join(os.tmpdir(), "grimodex-product-init-timeout-"),
@@ -6220,7 +7955,7 @@ test("lane timeout owns late Electron cleanup before publishing one artifact", a
     path.join(os.tmpdir(), "grimodex-product-lane-late-owned-"),
   );
   const child = new EventEmitter();
-  child.pid = 424251;
+  child.pid = 0x7ffffff3;
   child.exitCode = null;
   child.signalCode = null;
   child.killSignals = [];
@@ -6384,7 +8119,7 @@ test("late Electron close rejection is retained as a fatal diagnostic", async (t
     path.join(os.tmpdir(), "grimodex-product-late-close-reject-"),
   );
   const child = new EventEmitter();
-  child.pid = 424252;
+  child.pid = 0x7ffffff4;
   child.exitCode = null;
   child.signalCode = null;
   child.killSignals = [];
@@ -6476,7 +8211,7 @@ test("late Electron close hang is bounded and retained as a fatal diagnostic", a
     path.join(os.tmpdir(), "grimodex-product-late-close-hang-"),
   );
   const child = new EventEmitter();
-  child.pid = 424253;
+  child.pid = 0x7ffffff0;
   child.exitCode = null;
   child.signalCode = null;
   child.killSignals = [];
@@ -6546,19 +8281,39 @@ test("late Electron close hang is bounded and retained as a fatal diagnostic", a
     ),
   );
   assert.equal(artifactDiagnostics.cleanPass, false);
-  assert.equal(artifactDiagnostics.closeDiagnostics.length, 2);
-  const closeDiagnostic = artifactDiagnostics.closeDiagnostics.find(
-    (issue) => issue.errorName === "ProductJourneyOperationTimeoutError",
+  // 負荷の高い runner では late cleanup の完了が awaitLateElectronLaunches の期限
+  // (failureCleanupBudget + 250ms) に競り負け、期限競合の fatal
+  // (ElectronChildProcessCaptureError "Late Electron cleanup did not settle") が
+  // 3 件目として入りうる。件数は固定せず、必須の 2 種が各 1 件、全件 fatal、
+  // 許す追加は期限競合の 1 種だけ、と確かめる。
+  const diagnosticsJson = JSON.stringify(artifactDiagnostics);
+  const closeDiagnostics = artifactDiagnostics.closeDiagnostics;
+  const watchdogDiagnostics = closeDiagnostics.filter(
+    (issue) => issue.errorName === "ProductJourneyLaneWatchdogError",
   );
-  assert.ok(closeDiagnostic, JSON.stringify(artifactDiagnostics));
-  assert.equal(closeDiagnostic.fatal, true);
-  assert.match(closeDiagnostic.message, /after 500ms/u);
+  const closeTimeoutDiagnostics = closeDiagnostics.filter(
+    (issue) =>
+      issue.errorName === "ProductJourneyOperationTimeoutError" &&
+      /after 500ms/u.test(issue.message),
+  );
+  assert.equal(watchdogDiagnostics.length, 1, diagnosticsJson);
+  assert.equal(closeTimeoutDiagnostics.length, 1, diagnosticsJson);
   assert.ok(
-    artifactDiagnostics.closeDiagnostics.some(
-      (issue) => issue.errorName === "ProductJourneyLaneWatchdogError",
-    ),
-    JSON.stringify(artifactDiagnostics),
+    closeDiagnostics.every((issue) => issue.fatal === true),
+    diagnosticsJson,
   );
+  const deadlineRaceDiagnostics = closeDiagnostics.filter(
+    (issue) =>
+      issue.errorName === "ElectronChildProcessCaptureError" &&
+      /Late Electron cleanup did not settle/u.test(issue.message),
+  );
+  assert.ok(deadlineRaceDiagnostics.length <= 1, diagnosticsJson);
+  assert.equal(
+    closeDiagnostics.length,
+    2 + deadlineRaceDiagnostics.length,
+    diagnosticsJson,
+  );
+  const closeDiagnostic = closeTimeoutDiagnostics[0];
   assert.match(closeDiagnostic.message, /timed out/u);
   assert.deepEqual(child.killSignals, ["SIGTERM"]);
 });
@@ -6577,7 +8332,7 @@ test("late Electron child kill false or throw is fatal and preserves tracking", 
       path.join(os.tmpdir(), `grimodex-product-late-kill-${label}-`),
     );
     const child = new EventEmitter();
-    child.pid = label === "false" ? 424254 : 424255;
+    child.pid = label === "false" ? 0x7ffffff1 : 0x7ffffff2;
     child.exitCode = null;
     child.signalCode = null;
     child.killSignals = [];
@@ -7001,6 +8756,7 @@ test("late old launch cleanup does not touch an active replacement app", async (
   const oldLaunch = new Promise((resolve) => {
     resolveOldLaunch = resolve;
   });
+  const oldLaunchStarted = createPromiseBarrier();
   let launchCount = 0;
   const closeCalls = [];
   const oldClosed = new Promise((resolve) => {
@@ -7012,7 +8768,11 @@ test("late old launch cleanup does not touch an active replacement app", async (
     operationTimeoutMs: 20,
     launchTimeoutMs: 30,
     electronLauncher: {
-      launch: async () => (launchCount++ === 0 ? replacementApp : oldLaunch),
+      launch: async () => {
+        if (launchCount++ === 0) return replacementApp;
+        oldLaunchStarted.resolve();
+        return oldLaunch;
+      },
     },
     closeApp: async (app) => {
       closeCalls.push(app);
@@ -7026,9 +8786,17 @@ test("late old launch cleanup does not touch an active replacement app", async (
     await rm(harness.tmpRoot, { recursive: true, force: true });
   });
 
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const replacement = await harness.launch("observability/replacement-active");
+  const oldLaunchAttempt = harness.launch("observability/old-launch");
+  await oldLaunchStarted.promise;
+  try {
+    t.mock.timers.tick(30);
+  } finally {
+    t.mock.timers.reset();
+  }
   await assert.rejects(
-    harness.launch("observability/old-launch"),
+    oldLaunchAttempt,
     /timed out.*observability\/old-launch/i,
   );
   assert.equal(replacementApp.closed, undefined);

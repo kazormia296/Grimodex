@@ -1,0 +1,181 @@
+{
+  "args": {
+    "mode": "product-none",
+    "env": "localhost",
+    "preDelay": "0",
+    "nc1Delay": "0",
+    "repeat": 3,
+    "tunnel": false,
+    "rules": "1"
+  },
+  "rows": [
+    {
+      "run": 0,
+      "mode": "product-none",
+      "env": "localhost",
+      "preDelay": 0,
+      "nc1Delay": 0,
+      "tunnel": false,
+      "rules": "1",
+      "timelineMsFromReady": {
+        "registerSecurityHandlers (before ready)": -50,
+        "ready": 0,
+        "applySessionPermissionPolicy done": 2,
+        "installProductDownloadGuard done": 3,
+        "registerAppProtocolHandler done": 3,
+        "BrowserWindow created": 22,
+        "window loaded": 107
+      },
+      "dictionaryRequests": [
+        {
+          "url": "https://redirector.gvt1.com/edgedl/chrome/dict/en-us-10-1.bdic",
+          "startMsFromReady": 43,
+          "startBeforeSetProxyDone": null,
+          "proxyInfo": [
+            "PROXY localhost:40937"
+          ],
+          "hostResolver": [],
+          "netError": -111
+        }
+      ],
+      "nc1Ms": null,
+      "nc1Marks": {
+        "registerSecurityHandlers (before ready)": -50,
+        "applySessionPermissionPolicy done": 2,
+        "installProductDownloadGuard done": 3,
+        "registerAppProtocolHandler done": 3,
+        "BrowserWindow created": 22,
+        "window loaded": 107
+      },
+      "readyToWindowLoadedMs": 107,
+      "envProxyConnects": [
+        {
+          "msFromReady": 45,
+          "line": "CONNECT redirector.gvt1.com:443"
+        }
+      ],
+      "blackholeHits": 0,
+      "dictionaries": [],
+      "spellcheck": {
+        "enabled": true,
+        "langs": [
+          "en-US"
+        ]
+      },
+      "electron": "43.8.3",
+      "ok": true
+    },
+    {
+      "run": 1,
+      "mode": "product-none",
+      "env": "localhost",
+      "preDelay": 0,
+      "nc1Delay": 0,
+      "tunnel": false,
+      "rules": "1",
+      "timelineMsFromReady": {
+        "registerSecurityHandlers (before ready)": -46,
+        "ready": 0,
+        "applySessionPermissionPolicy done": 2,
+        "installProductDownloadGuard done": 3,
+        "registerAppProtocolHandler done": 3,
+        "BrowserWindow created": 22,
+        "window loaded": 102
+      },
+      "dictionaryRequests": [
+        {
+          "url": "https://redirector.gvt1.com/edgedl/chrome/dict/en-us-10-1.bdic",
+          "startMsFromReady": 42,
+          "startBeforeSetProxyDone": null,
+          "proxyInfo": [
+            "PROXY localhost:34735"
+          ],
+          "hostResolver": [],
+          "netError": -111
+        }
+      ],
+      "nc1Ms": null,
+      "nc1Marks": {
+        "registerSecurityHandlers (before ready)": -46,
+        "applySessionPermissionPolicy done": 2,
+        "installProductDownloadGuard done": 3,
+        "registerAppProtocolHandler done": 3,
+        "BrowserWindow created": 22,
+        "window loaded": 102
+      },
+      "readyToWindowLoadedMs": 102,
+      "envProxyConnects": [
+        {
+          "msFromReady": 44,
+          "line": "CONNECT redirector.gvt1.com:443"
+        }
+      ],
+      "blackholeHits": 0,
+      "dictionaries": [],
+      "spellcheck": {
+        "enabled": true,
+        "langs": [
+          "en-US"
+        ]
+      },
+      "electron": "43.8.3",
+      "ok": true
+    },
+    {
+      "run": 2,
+      "mode": "product-none",
+      "env": "localhost",
+      "preDelay": 0,
+      "nc1Delay": 0,
+      "tunnel": false,
+      "rules": "1",
+      "timelineMsFromReady": {
+        "registerSecurityHandlers (before ready)": -49,
+        "ready": 0,
+        "applySessionPermissionPolicy done": 3,
+        "installProductDownloadGuard done": 3,
+        "registerAppProtocolHandler done": 3,
+        "BrowserWindow created": 22,
+        "window loaded": 124
+      },
+      "dictionaryRequests": [
+        {
+          "url": "https://redirector.gvt1.com/edgedl/chrome/dict/en-us-10-1.bdic",
+          "startMsFromReady": 43,
+          "startBeforeSetProxyDone": null,
+          "proxyInfo": [
+            "PROXY localhost:44863"
+          ],
+          "hostResolver": [],
+          "netError": -111
+        }
+      ],
+      "nc1Ms": null,
+      "nc1Marks": {
+        "registerSecurityHandlers (before ready)": -49,
+        "applySessionPermissionPolicy done": 3,
+        "installProductDownloadGuard done": 3,
+        "registerAppProtocolHandler done": 3,
+        "BrowserWindow created": 22,
+        "window loaded": 124
+      },
+      "readyToWindowLoadedMs": 124,
+      "envProxyConnects": [
+        {
+          "msFromReady": 45,
+          "line": "CONNECT redirector.gvt1.com:443"
+        }
+      ],
+      "blackholeHits": 0,
+      "dictionaries": [],
+      "spellcheck": {
+        "enabled": true,
+        "langs": [
+          "en-US"
+        ]
+      },
+      "electron": "43.8.3",
+      "ok": true
+    }
+  ]
+}

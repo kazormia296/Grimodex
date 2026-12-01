@@ -92,6 +92,7 @@ import {
 } from "@/features/narrative-extraction/reconciler/stageProvenance";
 import {
   buildProjectNarrativeSnapshot,
+  type NarrativeSceneScopeMode,
   type ProjectSnapshotAdapterServices,
   type ProjectNarrativeSnapshotResult,
 } from "./projectSnapshotAdapter";
@@ -191,6 +192,13 @@ export interface ChronicleExtractionRequest {
   readonly existingEvents?: readonly ExistingChronicleEventCatalogRecord[];
   /** Optional evidence protocol override; omitted AI runs use citation-id-v2. */
   readonly evidenceMode?: ObservationEvidenceMode;
+  /**
+   * How the Snapshot adapter checks `sceneIds` against `folderId`. Omitted is
+   * `folder-exact`. Used only to build the Snapshot: never written to the Run
+   * scope, the sealed spec/digest, or any sealed value. Resume rebuilds no
+   * Snapshot, so it never needs it.
+   */
+  readonly sceneScopeMode?: NarrativeSceneScopeMode;
 }
 
 export interface ChronicleExtractionResult {
@@ -381,6 +389,9 @@ function captureChronicleExtractionRequest(
     ...(request.evidenceMode === undefined
       ? {}
       : { evidenceMode: request.evidenceMode }),
+    ...(request.sceneScopeMode === undefined
+      ? {}
+      : { sceneScopeMode: request.sceneScopeMode }),
   };
 }
 
@@ -1274,7 +1285,12 @@ async function executeTask(
       if (!snapshotPayload) {
         throw new Error("Missing source.snapshot@1 artifact");
       }
-      const plan = planExtractionWindows(snapshotPayload.snapshot);
+      // Same input as the run-creation plan (the sealed catalog travels in the
+      // snapshot companion), so this re-plan cannot diverge from the source
+      // views that were sealed with the snapshot.
+      const plan = planExtractionWindows(snapshotPayload.snapshot, {
+        evidenceCatalog: snapshotPayload.evidence?.catalog ?? undefined,
+      });
       const draft = buildInlineJsonArtifact(
         CHRONICLE_EXTRACT_ARTIFACT_KINDS.windowPlan,
         { windows: plan.windows },
@@ -2161,6 +2177,9 @@ export async function runChronicleExtractionCoordinator(
         language: sealedRequest.language,
         sceneIds: sealedRequest.sceneIds,
         authority: sealedRequest.authority,
+        ...(sealedRequest.sceneScopeMode === undefined
+          ? {}
+          : { sceneScopeMode: sealedRequest.sceneScopeMode }),
       },
       sealedDeps.snapshotServices,
     );
@@ -2186,7 +2205,9 @@ export async function runChronicleExtractionCoordinator(
           evidenceCatalog,
         )
       : undefined;
-    const windowPlan = planExtractionWindows(snapshotResult.snapshot);
+    const windowPlan = planExtractionWindows(snapshotResult.snapshot, {
+      evidenceCatalog: evidenceCatalog ?? undefined,
+    });
     const sourceViews = await buildSourceViewsForPlan(
       snapshotResult.snapshot,
       windowPlan,
@@ -2524,6 +2545,20 @@ export async function runChronicleExtractionCoordinator(
             throw new Error(
               "Missing synthesis clusters for proposal persistence",
             );
+          // The window plan comes from the persisted artifact (the same one
+          // the observe Task read, also on resume), never from the in-memory
+          // plan: DMS/1 names the scenes each proposal's observations came
+          // from by looking their windows up here.
+          const windowPlanPayload =
+            await loadCoordinatorInlineArtifact<WindowPlanArtifactPayload>(
+              runId,
+              sealedRequest.authority,
+              CHRONICLE_EXTRACT_ARTIFACT_KINDS.windowPlan,
+              sealedRequest.resume === true,
+            );
+          if (!windowPlanPayload) {
+            throw new Error("Missing window plan for proposal material scope");
+          }
           productionV2 = await buildChronicleProductionV2Envelopes({
             projectId: sealedRequest.projectId,
             runId,
@@ -2535,6 +2570,10 @@ export async function runChronicleExtractionCoordinator(
             evidenceAnchors: evidencePayload.anchors,
             snapshot: snapshotResult.snapshot,
             sourceBasis,
+            windowPlan: windowPlanPayload.windows.map((window) => ({
+              windowId: window.windowId,
+              documentRef: window.documentRef,
+            })),
             stageReceipts,
           });
         }

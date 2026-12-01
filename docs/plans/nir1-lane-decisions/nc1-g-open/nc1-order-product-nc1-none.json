@@ -1,0 +1,358 @@
+{
+  "args": {
+    "mode": "product-nc1",
+    "env": "none",
+    "preDelay": "0",
+    "nc1Delay": "0",
+    "repeat": 5,
+    "tunnel": false,
+    "rules": "1"
+  },
+  "rows": [
+    {
+      "run": 0,
+      "mode": "product-nc1",
+      "env": "none",
+      "preDelay": 0,
+      "nc1Delay": 0,
+      "tunnel": false,
+      "rules": "1",
+      "timelineMsFromReady": {
+        "appendSwitch host-resolver-rules (before ready)": -47,
+        "registerSecurityHandlers (before ready)": -46,
+        "registerWebContentsPolicy (before ready)": -46,
+        "ready": 0,
+        "nc1 start begin": 0,
+        "listener up": 4,
+        "defaultSession first touch": 7,
+        "setProxy start": 7,
+        "setProxy done": 10,
+        "closeAllConnections done": 40,
+        "nc1 start done": 43,
+        "applySessionPermissionPolicy done": 43,
+        "installProductDownloadGuard done": 43,
+        "registerAppProtocolHandler done": 43,
+        "BrowserWindow created": 67,
+        "window loaded": 148
+      },
+      "dictionaryRequests": [
+        {
+          "url": "https://redirector.gvt1.com/edgedl/chrome/dict/en-us-10-1.bdic",
+          "startMsFromReady": 41,
+          "startBeforeSetProxyDone": false,
+          "proxyInfo": [
+            "SOCKS5 127.0.0.1:41301"
+          ],
+          "hostResolver": [],
+          "netError": -120
+        }
+      ],
+      "nc1Ms": 43,
+      "nc1Marks": {
+        "appendSwitch host-resolver-rules (before ready)": -47,
+        "registerSecurityHandlers (before ready)": -46,
+        "registerWebContentsPolicy (before ready)": -46,
+        "nc1 start begin": 0,
+        "listener up": 4,
+        "defaultSession first touch": 7,
+        "setProxy start": 7,
+        "setProxy done": 10,
+        "closeAllConnections done": 40,
+        "nc1 start done": 43,
+        "applySessionPermissionPolicy done": 43,
+        "installProductDownloadGuard done": 43,
+        "registerAppProtocolHandler done": 43,
+        "BrowserWindow created": 67,
+        "window loaded": 148
+      },
+      "readyToWindowLoadedMs": 148,
+      "envProxyConnects": [],
+      "blackholeHits": 1,
+      "dictionaries": [],
+      "spellcheck": {
+        "enabled": true,
+        "langs": [
+          "en-US"
+        ]
+      },
+      "electron": "43.8.3",
+      "ok": true
+    },
+    {
+      "run": 1,
+      "mode": "product-nc1",
+      "env": "none",
+      "preDelay": 0,
+      "nc1Delay": 0,
+      "tunnel": false,
+      "rules": "1",
+      "timelineMsFromReady": {
+        "appendSwitch host-resolver-rules (before ready)": -47,
+        "registerSecurityHandlers (before ready)": -46,
+        "registerWebContentsPolicy (before ready)": -46,
+        "ready": 0,
+        "nc1 start begin": 0,
+        "listener up": 4,
+        "defaultSession first touch": 7,
+        "setProxy start": 7,
+        "setProxy done": 11,
+        "closeAllConnections done": 36,
+        "nc1 start done": 38,
+        "applySessionPermissionPolicy done": 38,
+        "installProductDownloadGuard done": 38,
+        "registerAppProtocolHandler done": 38,
+        "BrowserWindow created": 63,
+        "window loaded": 148
+      },
+      "dictionaryRequests": [
+        {
+          "url": "https://redirector.gvt1.com/edgedl/chrome/dict/en-us-10-1.bdic",
+          "startMsFromReady": 36,
+          "startBeforeSetProxyDone": false,
+          "proxyInfo": [
+            "SOCKS5 127.0.0.1:44041"
+          ],
+          "hostResolver": [],
+          "netError": -120
+        }
+      ],
+      "nc1Ms": 38,
+      "nc1Marks": {
+        "appendSwitch host-resolver-rules (before ready)": -47,
+        "registerSecurityHandlers (before ready)": -46,
+        "registerWebContentsPolicy (before ready)": -46,
+        "nc1 start begin": 0,
+        "listener up": 4,
+        "defaultSession first touch": 7,
+        "setProxy start": 7,
+        "setProxy done": 11,
+        "closeAllConnections done": 36,
+        "nc1 start done": 38,
+        "applySessionPermissionPolicy done": 38,
+        "installProductDownloadGuard done": 38,
+        "registerAppProtocolHandler done": 38,
+        "BrowserWindow created": 63,
+        "window loaded": 148
+      },
+      "readyToWindowLoadedMs": 148,
+      "envProxyConnects": [],
+      "blackholeHits": 1,
+      "dictionaries": [],
+      "spellcheck": {
+        "enabled": true,
+        "langs": [
+          "en-US"
+        ]
+      },
+      "electron": "43.8.3",
+      "ok": true
+    },
+    {
+      "run": 2,
+      "mode": "product-nc1",
+      "env": "none",
+      "preDelay": 0,
+      "nc1Delay": 0,
+      "tunnel": false,
+      "rules": "1",
+      "timelineMsFromReady": {
+        "appendSwitch host-resolver-rules (before ready)": -50,
+        "registerSecurityHandlers (before ready)": -49,
+        "registerWebContentsPolicy (before ready)": -49,
+        "ready": 0,
+        "nc1 start begin": 0,
+        "listener up": 4,
+        "defaultSession first touch": 7,
+        "setProxy start": 7,
+        "setProxy done": 11,
+        "closeAllConnections done": 32,
+        "nc1 start done": 35,
+        "applySessionPermissionPolicy done": 35,
+        "installProductDownloadGuard done": 35,
+        "registerAppProtocolHandler done": 35,
+        "BrowserWindow created": 60,
+        "window loaded": 147
+      },
+      "dictionaryRequests": [
+        {
+          "url": "https://redirector.gvt1.com/edgedl/chrome/dict/en-us-10-1.bdic",
+          "startMsFromReady": 33,
+          "startBeforeSetProxyDone": false,
+          "proxyInfo": [
+            "SOCKS5 127.0.0.1:43333"
+          ],
+          "hostResolver": [],
+          "netError": -120
+        }
+      ],
+      "nc1Ms": 35,
+      "nc1Marks": {
+        "appendSwitch host-resolver-rules (before ready)": -50,
+        "registerSecurityHandlers (before ready)": -49,
+        "registerWebContentsPolicy (before ready)": -49,
+        "nc1 start begin": 0,
+        "listener up": 4,
+        "defaultSession first touch": 7,
+        "setProxy start": 7,
+        "setProxy done": 11,
+        "closeAllConnections done": 32,
+        "nc1 start done": 35,
+        "applySessionPermissionPolicy done": 35,
+        "installProductDownloadGuard done": 35,
+        "registerAppProtocolHandler done": 35,
+        "BrowserWindow created": 60,
+        "window loaded": 147
+      },
+      "readyToWindowLoadedMs": 147,
+      "envProxyConnects": [],
+      "blackholeHits": 1,
+      "dictionaries": [],
+      "spellcheck": {
+        "enabled": true,
+        "langs": [
+          "en-US"
+        ]
+      },
+      "electron": "43.8.3",
+      "ok": true
+    },
+    {
+      "run": 3,
+      "mode": "product-nc1",
+      "env": "none",
+      "preDelay": 0,
+      "nc1Delay": 0,
+      "tunnel": false,
+      "rules": "1",
+      "timelineMsFromReady": {
+        "appendSwitch host-resolver-rules (before ready)": -48,
+        "registerSecurityHandlers (before ready)": -47,
+        "registerWebContentsPolicy (before ready)": -47,
+        "ready": 0,
+        "nc1 start begin": 0,
+        "listener up": 4,
+        "defaultSession first touch": 6,
+        "setProxy start": 6,
+        "setProxy done": 10,
+        "closeAllConnections done": 35,
+        "nc1 start done": 37,
+        "applySessionPermissionPolicy done": 37,
+        "installProductDownloadGuard done": 38,
+        "registerAppProtocolHandler done": 38,
+        "BrowserWindow created": 63,
+        "window loaded": 147
+      },
+      "dictionaryRequests": [
+        {
+          "url": "https://redirector.gvt1.com/edgedl/chrome/dict/en-us-10-1.bdic",
+          "startMsFromReady": 35,
+          "startBeforeSetProxyDone": false,
+          "proxyInfo": [
+            "SOCKS5 127.0.0.1:43861"
+          ],
+          "hostResolver": [],
+          "netError": -120
+        }
+      ],
+      "nc1Ms": 37,
+      "nc1Marks": {
+        "appendSwitch host-resolver-rules (before ready)": -48,
+        "registerSecurityHandlers (before ready)": -47,
+        "registerWebContentsPolicy (before ready)": -47,
+        "nc1 start begin": 0,
+        "listener up": 4,
+        "defaultSession first touch": 6,
+        "setProxy start": 6,
+        "setProxy done": 10,
+        "closeAllConnections done": 35,
+        "nc1 start done": 37,
+        "applySessionPermissionPolicy done": 37,
+        "installProductDownloadGuard done": 38,
+        "registerAppProtocolHandler done": 38,
+        "BrowserWindow created": 63,
+        "window loaded": 147
+      },
+      "readyToWindowLoadedMs": 147,
+      "envProxyConnects": [],
+      "blackholeHits": 1,
+      "dictionaries": [],
+      "spellcheck": {
+        "enabled": true,
+        "langs": [
+          "en-US"
+        ]
+      },
+      "electron": "43.8.3",
+      "ok": true
+    },
+    {
+      "run": 4,
+      "mode": "product-nc1",
+      "env": "none",
+      "preDelay": 0,
+      "nc1Delay": 0,
+      "tunnel": false,
+      "rules": "1",
+      "timelineMsFromReady": {
+        "appendSwitch host-resolver-rules (before ready)": -49,
+        "registerSecurityHandlers (before ready)": -48,
+        "registerWebContentsPolicy (before ready)": -47,
+        "ready": 0,
+        "nc1 start begin": 1,
+        "listener up": 4,
+        "defaultSession first touch": 7,
+        "setProxy start": 7,
+        "setProxy done": 11,
+        "closeAllConnections done": 31,
+        "nc1 start done": 34,
+        "applySessionPermissionPolicy done": 34,
+        "installProductDownloadGuard done": 34,
+        "registerAppProtocolHandler done": 34,
+        "BrowserWindow created": 58,
+        "window loaded": 160
+      },
+      "dictionaryRequests": [
+        {
+          "url": "https://redirector.gvt1.com/edgedl/chrome/dict/en-us-10-1.bdic",
+          "startMsFromReady": 31,
+          "startBeforeSetProxyDone": false,
+          "proxyInfo": [
+            "SOCKS5 127.0.0.1:38755"
+          ],
+          "hostResolver": [],
+          "netError": -120
+        }
+      ],
+      "nc1Ms": 33,
+      "nc1Marks": {
+        "appendSwitch host-resolver-rules (before ready)": -49,
+        "registerSecurityHandlers (before ready)": -48,
+        "registerWebContentsPolicy (before ready)": -47,
+        "nc1 start begin": 1,
+        "listener up": 4,
+        "defaultSession first touch": 7,
+        "setProxy start": 7,
+        "setProxy done": 11,
+        "closeAllConnections done": 31,
+        "nc1 start done": 34,
+        "applySessionPermissionPolicy done": 34,
+        "installProductDownloadGuard done": 34,
+        "registerAppProtocolHandler done": 34,
+        "BrowserWindow created": 58,
+        "window loaded": 160
+      },
+      "readyToWindowLoadedMs": 160,
+      "envProxyConnects": [],
+      "blackholeHits": 1,
+      "dictionaries": [],
+      "spellcheck": {
+        "enabled": true,
+        "langs": [
+          "en-US"
+        ]
+      },
+      "electron": "43.8.3",
+      "ok": true
+    }
+  ]
+}

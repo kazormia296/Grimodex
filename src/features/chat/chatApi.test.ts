@@ -37,6 +37,7 @@ vi.mock("@/db/schema", () => ({
     codexAnchorId: "codexAnchorId",
     snippetAnchorId: "snippetAnchorId",
     updatedAt: "updatedAt",
+    titleManual: "titleManual",
     projectId: "projectId",
   },
   chatMessages: { id: "id", sessionId: "sessionId", createdAt: "createdAt" },
@@ -104,7 +105,7 @@ import {
   listMessages,
   addMessage,
   updateMessageMetadata,
-  updateSessionTitle,
+  updateSessionTitleIfAutomatic,
   unpinStickyEntry,
   saveMessagePrompt,
   getMessagePrompt,
@@ -154,7 +155,8 @@ function mockSelectLimitChain(rows: Record<string, unknown>[]) {
 function mockUpdateChain() {
   const chain = {
     set: vi.fn().mockReturnThis(),
-    where: vi.fn().mockResolvedValue(undefined),
+    where: vi.fn().mockReturnThis(),
+    returning: vi.fn().mockResolvedValue([]),
   };
   mockDb.update.mockReturnValue(chain as never);
   return chain;
@@ -490,15 +492,9 @@ describe("chatApi - session/message persistence", () => {
     });
   });
 
+  // The typed CW writers (delete, clear, rename, record) are fixed against a
+  // real SQLite in `chatApi.cw.test.ts` (DR-DA2B-R2).
   describe("deleteSession", () => {
-    it("deletes a session by id", async () => {
-      mockDeleteChain();
-
-      await deleteSession("session-1");
-
-      expect(mockDb.delete).toHaveBeenCalled();
-    });
-
     it("refuses to delete a Session owned by an unresolved turn", async () => {
       await registerPendingCompletedTurn();
 
@@ -861,12 +857,30 @@ describe("chatApi - session/message persistence", () => {
   });
 
   describe("updateSessionTitle", () => {
-    it("updates the session title", async () => {
-      mockUpdateChain();
+    it("reports whether the conditional generated-title update matched", async () => {
+      const chain = mockUpdateChain();
 
-      await updateSessionTitle("session-1", "新しいタイトル");
+      await expect(
+        updateSessionTitleIfAutomatic("session-1", "自動タイトル"),
+      ).resolves.toBe(false);
 
-      expect(mockDb.update).toHaveBeenCalled();
+      expect(chain.set).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "自動タイトル" }),
+      );
+      expect(chain.set.mock.calls[0][0]).not.toHaveProperty("titleManual");
+      expect(chain.where).toHaveBeenCalledWith({
+        and: [{ eq: ["id", "session-1"] }, { eq: ["titleManual", 0] }],
+      });
+      expect(chain.returning).toHaveBeenCalledWith({ id: "id" });
+    });
+
+    it("returns true when an automatic title row was updated", async () => {
+      const chain = mockUpdateChain();
+      chain.returning.mockResolvedValueOnce([{ id: "session-1" }]);
+
+      await expect(
+        updateSessionTitleIfAutomatic("session-1", "自動タイトル"),
+      ).resolves.toBe(true);
     });
   });
 

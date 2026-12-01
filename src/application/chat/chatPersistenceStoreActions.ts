@@ -1,6 +1,10 @@
 import type { ChatStoreActionPorts } from "./chatStoreActionPorts";
 import type { ChatState } from "./chatStoreTypes";
 import type { ChatMessage, MessageRole } from "@/features/chat/chatTypes";
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
+import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
+import { useAiSettingsStore } from "@/features/chat/store";
 
 interface ChatPersistenceRepository {
   addMessage: (
@@ -21,7 +25,8 @@ interface ChatPersistenceRepository {
       model: string | null;
     },
   ) => Promise<void>;
-  deleteMessage: (messageId: string) => Promise<void>;
+  /** One session's messages, all-or-nothing in one typed call (CW). */
+  deleteMessages: (messageIds: string[]) => Promise<void>;
 }
 
 interface ChatPersistenceRuntime {
@@ -85,6 +90,16 @@ export function createChatPersistenceStoreActions(
       model,
     }) => {
       if (blockForPendingCompletedTurn()) return false;
+      // DA-2b の PUB-G 前の必須 3 の C（DR-DA2B-R22）：外部送信の制限で AI の入口が閉じて
+      // いる間は、会話の作成も行の追加（汎用の INSERT。Main の gate が拒否する）もしない。
+      // 定数が false の間は分岐ごと消える（同じ chunk の import だけを使う）。
+      if (
+        PROFILE_ACTIVATION_UI_ENABLED &&
+        useAiSettingsStore.getState().profileEgressClosed === true
+      ) {
+        toast.info(i18next.t("profileEgress.chat.abAdoptClosed"));
+        return false;
+      }
       // A/B ダイアログはスコープを変えずに開くため、ensureSession は現在のスコープ
       // (scene/folder/project/codex/snippet) に対応する正しいセッションを返す。
       const sessionId = await get().ensureSession();
@@ -162,14 +177,14 @@ export function createChatPersistenceStoreActions(
             .slice(index)
             .filter((candidate) => candidate.role !== "system");
           if (activeSessionId) {
-            for (const candidate of toDelete) {
-              await repository.deleteMessage(candidate.id);
-            }
+            await repository.deleteMessages(
+              toDelete.map((candidate) => candidate.id),
+            );
           }
           set({ messages: messages.slice(0, index) });
         } else {
           if (activeSessionId) {
-            await repository.deleteMessage(messageId);
+            await repository.deleteMessages([messageId]);
           }
           set({
             messages: messages.filter(
@@ -197,9 +212,14 @@ export function createChatPersistenceStoreActions(
         .slice(index)
         .filter((candidate) => candidate.role !== "system");
       if (activeSessionId) {
-        Promise.all(
-          toDelete.map((candidate) => repository.deleteMessage(candidate.id)),
-        ).catch((error) => runtime.reportError("editUserMessage", error));
+        // The rows leave the list at once; a failed deletion is not silent
+        // (K3/2 "D の扱い": they come back on the next load).
+        repository
+          .deleteMessages(toDelete.map((candidate) => candidate.id))
+          .catch((error) => {
+            runtime.notifyDeleteFailure();
+            runtime.reportError("editUserMessage", error);
+          });
       }
       set({ messages: messages.slice(0, index) });
       return mentionedSceneIds ? { content, mentionedSceneIds } : { content };

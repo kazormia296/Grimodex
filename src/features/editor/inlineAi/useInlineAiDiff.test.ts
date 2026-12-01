@@ -27,6 +27,7 @@ import { useInlineAiDiff } from "./useInlineAiDiff";
 import { useInlineAiStore } from "./inlineAiStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useProjectStore } from "@/features/project/projectStore";
+import { seedWritableProject } from "@/test-utils/writableProject";
 
 const createdEditors: Editor[] = [];
 const hookUnmounts: Array<() => void> = [];
@@ -70,9 +71,9 @@ describe("useInlineAiDiff", () => {
     vi.clearAllMocks();
     useInlineAiStore.getState().reset();
     useTreeStore.setState({ activeSceneId: "scene-1", projectId: "project-1" });
-    // policy 既定はクリア（projects 空 → fail-open=full）。bodyWrite ガードを
-    // 素通りさせ、既存テストの generate を従来どおり走らせる。
+    // 作品はいったん空にし、末尾で全部許可の作品を置き直す。
     useProjectStore.setState({ currentProjectId: null, projects: [] });
+    seedWritableProject();
   });
 
   afterEach(() => {
@@ -290,5 +291,53 @@ describe("useInlineAiDiff", () => {
 
     expect(generateInlineAi).not.toHaveBeenCalled();
     expect(useInlineAiStore.getState().status).toBe("idle");
+  });
+
+  // 末尾に追加する提案（propose_scene_body の既定）は、文書の末尾＝段落の外に
+  // 挿入して段落が作られる。範囲を文字数で数えると末尾の 1 文字が外れる。
+  it("showProvidedText at the document end: reject removes the whole proposal", () => {
+    const editor = makeEditor("<p>本文。</p>");
+    const { result } = renderInlineAiDiffHook(editor);
+
+    act(() => {
+      result.current.showProvidedText("追加の文。", {
+        mode: "insert",
+        insertPos: editor.state.doc.content.size,
+      });
+    });
+    expect(useInlineAiStore.getState().status).toBe("diffShown");
+    act(() => {
+      result.current.reject();
+    });
+
+    expect(editor.getHTML()).toBe("<p>本文。</p>");
+  });
+
+  it("showProvidedText at the document end: accept marks the whole proposal as AI", () => {
+    const editor = makeEditor("<p>本文。</p>");
+    const { result } = renderInlineAiDiffHook(editor);
+
+    act(() => {
+      result.current.showProvidedText("追加の文。", {
+        mode: "insert",
+        insertPos: editor.state.doc.content.size,
+      });
+    });
+    act(() => {
+      result.current.accept();
+    });
+
+    const runs: Array<[string, boolean]> = [];
+    editor.state.doc.descendants((node) => {
+      if (!node.isText) return;
+      runs.push([
+        node.text ?? "",
+        node.marks.some((mark) => mark.type.name === "authorship"),
+      ]);
+    });
+    expect(runs).toEqual([
+      ["本文。", false],
+      ["追加の文。", true],
+    ]);
   });
 });

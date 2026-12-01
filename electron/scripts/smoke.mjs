@@ -26,6 +26,10 @@ import { _electron } from "playwright";
 import { rootDir } from "./build.mjs";
 import { closeElectronAppWithDiagnostics } from "./close-electron-app.mjs";
 import {
+  createGpuChannelFailureScanner,
+  measureProjectOpen,
+} from "./runtime-performance-retry.mjs";
+import {
   aggregateAppProcessMemory,
   appMemoryMeasurement,
 } from "./process-memory.mjs";
@@ -61,6 +65,15 @@ import {
   extractInteractionFrameMetrics,
 } from "../../scripts/runtime-performance-budget.mjs";
 import { invokeOk, waitUntil } from "./product-journey-harness.mjs";
+import {
+  aggregateAppProcessCpu,
+  buildRuntimeOpenEvidence,
+  formatRuntimeOpenEvidenceLine,
+  readClockTicksPerSecond,
+  readHostPressureSnapshot,
+  readProcessResourceSnapshot,
+  summarizeWorkspaceOpenTraceRecords,
+} from "./runtime-performance-open-evidence.mjs";
 
 const require = createRequire(import.meta.url);
 
@@ -93,7 +106,7 @@ const PERF_FILTER_TARGET_TITLE = `PERF SCENE ${String(
 ).padStart(3, "0")}`;
 const SCENES_PANEL_TITLE = "シーン"; // ja.json layout.panel.scenes
 const CREATE_BUTTON_TITLE = "新規作成"; // ja.json scenes.create
-const NEW_SCENE_MENU_ITEM = "New scene"; // ja.json scenes.newScene
+const NEW_SCENE_MENU_ITEM = "新しいシーン"; // ja.json scenes.newScene
 const DEFAULT_SCENE_TITLE = "シーン 1"; // ja.json tree.defaultScene + 連番
 const LAUNCH_TIMEOUT_MS = 60_000;
 const MEMORY_SAMPLE_INTERVAL_MS = 100;
@@ -216,7 +229,12 @@ const performanceMetrics = {
     actualCardinality: null,
   },
   coldStartMs: null,
+  coldStartBootstrapMs: null,
+  coldStartFirstFrameMs: null,
+  coldStartGpuChannelFailureOffsetsMs: null,
   projectOpenMs: null,
+  projectOpenTotalMs: null,
+  projectOpenStartedAtFirstFrame: null,
   editorInput: null,
   autosave: null,
   memory: {
@@ -255,6 +273,8 @@ const performanceMetrics = {
     mapDrag: null,
   },
   diagnostics: null,
+  // Evidence only: never read by budgets, retry classification, or PASS/FAIL.
+  openEvidence: null,
 };
 const performanceTimeoutArtifactPath =
   buildRuntimePerformanceTimeoutArtifactPath(
@@ -268,6 +288,7 @@ const runtimeContext = {
   app: null,
   page: null,
   memorySampler: null,
+  launchGpuChannelFailures: null,
   memoryStopPromise: null,
   closePromise: null,
   foreground: null,
@@ -528,11 +549,17 @@ async function launchApp(phase, { deferMemorySampler = false } = {}) {
       ? startMemorySampler(app, phase)
       : null;
   runtimeContext.memorySampler = memorySampler;
-  // main プロセスの標準出力を prefix 付きで透過（CI 調査用）
+  // main プロセスの標準出力を prefix 付きで透過（CI 調査用）。起動ごとに GPU の
+  // 通信路の失敗の行を受け取った時刻を記録し、coldStart のやり直しの判定に使う
+  // （runtime-performance-retry、DR-PIS-8）。
+  const gpuChannelFailures = createGpuChannelFailureScanner();
+  runtimeContext.launchGpuChannelFailures = gpuChannelFailures;
   app.process().stdout?.on("data", (d) => {
+    gpuChannelFailures.scan("stdout", d);
     process.stdout.write(`  [main] ${String(d)}`);
   });
   app.process().stderr?.on("data", (d) => {
+    gpuChannelFailures.scan("stderr", d);
     process.stderr.write(`  [main] ${String(d)}`);
   });
 
@@ -1020,6 +1047,22 @@ async function waitForRuntimePostSaveDrain(page, requireAutoRevision) {
   );
 }
 
+async function readRendererClockEdge(page, label) {
+  try {
+    return await page.evaluate((edgeLabel) => {
+      const nowMs = performance.now();
+      return {
+        label: edgeLabel,
+        nowMs,
+        timeOriginMs: performance.timeOrigin,
+        epochMs: performance.timeOrigin + nowMs,
+      };
+    }, label);
+  } catch (error) {
+    return { label, error: String(error?.message ?? error) };
+  }
+}
+
 async function measureRuntimeAutosaveSample(
   page,
   {
@@ -1036,44 +1079,111 @@ async function measureRuntimeAutosaveSample(
   // measured under Chromium's occluded-window timer policy.
   await ensureBenchmarkPageForeground(page);
   const inputTarget = await focusRuntimeInputAnchor(page, anchorText);
-  await page.evaluate(() => globalThis.startPerfSession?.());
-  const cpuProfiler = cpuProfilePath
-    ? await page.context().newCDPSession(page)
+  const rendererClockEdges = cpuProfilePath ? [] : null;
+  const recordClockEdge = rendererClockEdges
+    ? async (label) => {
+        rendererClockEdges.push(await readRendererClockEdge(page, label));
+      }
     : null;
-  if (cpuProfiler) {
-    await cpuProfiler.send("Profiler.enable");
-    await cpuProfiler.send("Profiler.setSamplingInterval", {
-      interval: 1_000,
-    });
-    await cpuProfiler.send("Profiler.start");
-  }
+  let cpuProfiler = null;
+  let profilerStarted = false;
+  let session = null;
+  let operationError = null;
+  let profileCleanupError = null;
+
   try {
+    await page.evaluate(() => globalThis.startPerfSession?.());
+    if (recordClockEdge) await recordClockEdge("session-started");
+    if (cpuProfilePath) {
+      cpuProfiler = await page.context().newCDPSession(page);
+      await cpuProfiler.send("Profiler.enable");
+      await cpuProfiler.send("Profiler.setSamplingInterval", {
+        interval: 1_000,
+      });
+      await recordClockEdge("profiler-start-requested");
+      await cpuProfiler.send("Profiler.start");
+      profilerStarted = true;
+      await recordClockEdge("profiler-started");
+    }
+
+    if (recordClockEdge) await recordClockEdge("typing-started");
     await page.keyboard.type(inputText, { delay: 10 });
+    if (recordClockEdge) await recordClockEdge("typing-finished");
+    await assertRuntimeInputLandedInAnchor(page, anchorText, inputText);
+    await page.evaluate(() => globalThis.checkpointPerfSession?.("typing"));
+    await waitUntil(
+      () => sceneContainsTextInDb(page, sceneId, inputText),
+      `${sceneId} autosave reaches tree_nodes.content`,
+      30_000,
+    );
+    if (recordClockEdge) await recordClockEdge("durable-save-observed");
+    await waitForRuntimePostSaveDrain(page, requireAutoRevision);
+    await page.evaluate(() =>
+      globalThis.checkpointPerfSession?.("postSaveDrain"),
+    );
+    if (recordClockEdge) await recordClockEdge("post-save-drain-checkpoint");
+    session = await page.evaluate(() => globalThis.endPerfSession?.());
+    if (recordClockEdge) await recordClockEdge("session-ended");
+    if (!session?.segments?.durableSave || !session?.segments?.postSaveDrain) {
+      throw new Error(`${sceneId} performance segment evidence is incomplete`);
+    }
+    setRuntimeInteraction(null);
+  } catch (error) {
+    operationError = error;
   } finally {
-    if (cpuProfiler && cpuProfilePath) {
-      const { profile } = await cpuProfiler.send("Profiler.stop");
-      await mkdir(path.dirname(cpuProfilePath), { recursive: true });
-      await writeFile(cpuProfilePath, `${JSON.stringify(profile)}\n`);
-      await cpuProfiler.detach();
-      log(`  input CPU profile: ${cpuProfilePath}`);
+    if (cpuProfiler) {
+      try {
+        if (profilerStarted) {
+          await recordClockEdge("profiler-stop-requested");
+          const { profile } = await cpuProfiler.send("Profiler.stop");
+          profilerStarted = false;
+          await recordClockEdge("profiler-stopped");
+          if (!profile) {
+            profileCleanupError = new Error(
+              "Profiler.stop returned no profile",
+            );
+          } else {
+            const longTaskSession =
+              session ??
+              (await page
+                .evaluate(() => globalThis.snapshotPerfSession?.())
+                .catch((error) => ({
+                  unavailable: String(error?.message ?? error),
+                })));
+            await mkdir(path.dirname(cpuProfilePath), { recursive: true });
+            await writeFile(
+              cpuProfilePath,
+              `${JSON.stringify({
+                schemaVersion: 1,
+                profile,
+                rendererClockEdges,
+                longTaskSession,
+              })}\n`,
+            );
+            log(`  autosave CPU profile: ${cpuProfilePath}`);
+          }
+        }
+      } catch (error) {
+        profileCleanupError = error;
+      }
+      try {
+        await cpuProfiler.detach();
+      } catch (error) {
+        profileCleanupError ??= error;
+      }
     }
   }
-  await assertRuntimeInputLandedInAnchor(page, anchorText, inputText);
-  await page.evaluate(() => globalThis.checkpointPerfSession?.("typing"));
-  await waitUntil(
-    () => sceneContainsTextInDb(page, sceneId, inputText),
-    `${sceneId} autosave reaches tree_nodes.content`,
-    30_000,
-  );
-  await waitForRuntimePostSaveDrain(page, requireAutoRevision);
-  await page.evaluate(() =>
-    globalThis.checkpointPerfSession?.("postSaveDrain"),
-  );
-  const session = await page.evaluate(() => globalThis.endPerfSession?.());
-  if (!session?.segments?.durableSave || !session?.segments?.postSaveDrain) {
-    throw new Error(`${sceneId} performance segment evidence is incomplete`);
+
+  if (operationError) {
+    if (profileCleanupError) {
+      console.error(
+        `[electron:smoke] CPU profile finalization failed: ${profileCleanupError?.stack ?? profileCleanupError}`,
+      );
+    }
+    throw operationError;
   }
-  setRuntimeInteraction(null);
+  if (profileCleanupError) throw profileCleanupError;
+  if (rendererClockEdges) session.rendererClockEdges = rendererClockEdges;
   return { inputTarget, session };
 }
 
@@ -2447,15 +2557,101 @@ async function phaseSeed() {
 
 // ── フェーズ 2: 執筆（シーン作成 → 本文入力 → オートセーブ着弾） ───────────────
 
+/**
+ * Evidence-only snapshot after the measured cold start / project open. All
+ * reads are best-effort and bounded; failures are recorded as unavailable and
+ * never change the measured values or the gate result.
+ */
+async function collectRuntimeOpenEvidence({
+  app,
+  page,
+  mainPid,
+  hostBeforeLaunch,
+  mainBridgeReady,
+}) {
+  try {
+    const hostAfterMeasurement = readHostPressureSnapshot({
+      atMs: performance.now(),
+    });
+    const mainAfterMeasurement = readProcessResourceSnapshot(mainPid, {
+      atMs: performance.now(),
+    });
+    const renderer = await page
+      .evaluate(
+        ({ workspaceOpenMark, editorReadyMark }) => {
+          const last = (name) =>
+            performance.getEntriesByName(name, "mark").at(-1)?.startTime ??
+            null;
+          const read = globalThis.readRuntimePerformanceWorkspaceOpenTraces;
+          let traces;
+          try {
+            traces = typeof read === "function" ? read() : null;
+          } catch {
+            traces = null;
+          }
+          return {
+            marks: {
+              rendererBootstrapMs: last("grimodex:renderer-bootstrap"),
+              rendererFirstFrameMs: last("grimodex:renderer-first-frame"),
+              workspaceOpenStartMs: last(workspaceOpenMark),
+              editorInputReadyMs: last(editorReadyMark),
+            },
+            traces,
+          };
+        },
+        {
+          workspaceOpenMark: WORKSPACE_OPEN_START_MARK,
+          editorReadyMark: EDITOR_INPUT_READY_MARK,
+        },
+      )
+      .catch(() => null);
+    const appMetrics = await app
+      .evaluate(({ app: electronApp }) =>
+        electronApp.getAppMetrics().map((metric) => ({
+          type: metric.type,
+          cumulativeCpuSeconds: metric.cpu?.cumulativeCPUUsage,
+        })),
+      )
+      .catch(() => null);
+    return buildRuntimeOpenEvidence({
+      rendererMarks: renderer?.marks ?? null,
+      workspaceOpen: summarizeWorkspaceOpenTraceRecords(
+        renderer?.traces ?? null,
+        { workspaceOpenStartMs: renderer?.marks?.workspaceOpenStartMs ?? null },
+      ),
+      hostBeforeLaunch,
+      hostAfterMeasurement,
+      clockTicks: readClockTicksPerSecond(),
+      mainBridgeReady,
+      mainAfterMeasurement,
+      appProcessCpu: aggregateAppProcessCpu(appMetrics),
+    });
+  } catch {
+    return buildRuntimeOpenEvidence({
+      workspaceOpen: { status: "unavailable", reason: "collection-failed" },
+    });
+  }
+}
+
 async function phaseWrite() {
   assertRuntimePhaseActive("phase write");
   setRuntimePhase("write");
   log("phase 2/3: write — シーン作成と本文入力");
+  // Evidence only (host PSI before the measured launch); never gates.
+  const openEvidenceBeforeLaunch = performanceOutputPath
+    ? readHostPressureSnapshot({ atMs: performance.now() })
+    : null;
   const launched = await launchApp("write", {
     deferMemorySampler: Boolean(performanceOutputPath),
   });
   const { app, page } = launched;
   let { memorySampler } = launched;
+  const openEvidenceMainPid = app.process?.()?.pid ?? null;
+  const openEvidenceBridgeReady = performanceOutputPath
+    ? readProcessResourceSnapshot(openEvidenceMainPid, {
+        atMs: performance.now(),
+      })
+    : null;
   try {
     const header = scenesPanelHeader(page);
     await header.waitFor({ state: "visible", timeout: LAUNCH_TIMEOUT_MS });
@@ -2493,11 +2689,15 @@ async function phaseWrite() {
         state: "visible",
         timeout: LAUNCH_TIMEOUT_MS,
       });
+      // projectOpenMs の測り始めは「開き始めと最初の描画の遅い方」（DR-PIS-10）。
+      // 3 つの値は同じ renderer の performance の時計で、この 1 回の読取りで取る
+      // （main の時計や Node の performance.now() は混ぜない）。
       const projectOpenTiming = await page.evaluate((markName) => {
-        const marks = performance.getEntriesByName(markName, "mark");
-        const startedAt = marks.at(-1)?.startTime;
+        const lastStart = (name) =>
+          performance.getEntriesByName(name, "mark").at(-1)?.startTime ?? null;
         return {
-          startedAt: startedAt ?? null,
+          startedAt: lastStart(markName),
+          firstFrameAt: lastStart("grimodex:renderer-first-frame"),
           editorReadyAt: performance.now(),
         };
       }, WORKSPACE_OPEN_START_MARK);
@@ -2506,8 +2706,21 @@ async function phaseWrite() {
           `workspace open start mark not found: ${WORKSPACE_OPEN_START_MARK}`,
         );
       }
-      performanceMetrics.projectOpenMs =
-        projectOpenTiming.editorReadyAt - projectOpenTiming.startedAt;
+      const projectOpen = measureProjectOpen({
+        workspaceOpenStartMs: projectOpenTiming.startedAt,
+        firstFrameMs: projectOpenTiming.firstFrameAt,
+        editorReadyAtMs: projectOpenTiming.editorReadyAt,
+      });
+      if (projectOpen.projectOpenMs == null) {
+        throw new Error("project open timing is invalid");
+      }
+      performanceMetrics.projectOpenMs = projectOpen.projectOpenMs;
+      // 今までの定義（開き始めからの合計）。記録だけで gate にしない。
+      performanceMetrics.projectOpenTotalMs = projectOpen.projectOpenTotalMs;
+      // false = 最初の描画の印が使えず（欠落・読取りより後など）total に倒れた。
+      // その run では stall の取り直しが効かないことを metrics から読めるように残す。
+      performanceMetrics.projectOpenStartedAtFirstFrame =
+        projectOpen.startedAtFirstFrame;
       log("  seed scene の Editor surface を確認（projectOpen完了）");
 
       const perfEditor = perfEditorSurface
@@ -2519,7 +2732,19 @@ async function phaseWrite() {
       const editorReadyHandle = await page.waitForFunction(
         (markName) => {
           const mark = performance.getEntriesByName(markName, "mark").at(-1);
-          return mark ? { startTime: mark.startTime } : false;
+          // 同じ起動の bootstrap と最初のフレームの印も一緒に取る（coldStart の
+          // やり直しの判定用、DR-PIS-8）。timeOrigin は GPU の行の時刻との照合用。
+          const lastStart = (name) =>
+            performance.getEntriesByName(name, "mark").at(-1)?.startTime ??
+            null;
+          return mark
+            ? {
+                startTime: mark.startTime,
+                bootstrapStartTime: lastStart("grimodex:renderer-bootstrap"),
+                firstFrameStartTime: lastStart("grimodex:renderer-first-frame"),
+                timeOrigin: performance.timeOrigin,
+              }
+            : false;
         },
         EDITOR_INPUT_READY_MARK,
         { timeout: 30_000 },
@@ -2529,7 +2754,31 @@ async function phaseWrite() {
         throw new Error("seed scene editor input-ready mark is invalid");
       }
       performanceMetrics.coldStartMs = editorReadyTiming.startTime;
+      const finiteOrNull = (value) => (Number.isFinite(value) ? value : null);
+      performanceMetrics.coldStartBootstrapMs = finiteOrNull(
+        editorReadyTiming.bootstrapStartTime,
+      );
+      performanceMetrics.coldStartFirstFrameMs = finiteOrNull(
+        editorReadyTiming.firstFrameStartTime,
+      );
+      performanceMetrics.coldStartGpuChannelFailureOffsetsMs =
+        runtimeContext.launchGpuChannelFailures?.offsetsFrom(
+          Number.isFinite(editorReadyTiming.timeOrigin) &&
+            Number.isFinite(editorReadyTiming.firstFrameStartTime)
+            ? editorReadyTiming.timeOrigin + editorReadyTiming.firstFrameStartTime
+            : null,
+        ) ?? null;
       log("  seed scene editor が入力可能（coldStart完了）");
+      performanceMetrics.openEvidence = await collectRuntimeOpenEvidence({
+        app,
+        page,
+        mainPid: openEvidenceMainPid,
+        hostBeforeLaunch: openEvidenceBeforeLaunch,
+        mainBridgeReady: openEvidenceBridgeReady,
+      });
+      console.log(
+        formatRuntimeOpenEvidenceLine(performanceMetrics.openEvidence),
+      );
 
       memorySampler = startMemorySampler(app, "write", page);
       runtimeContext.memorySampler = memorySampler;
@@ -2647,7 +2896,7 @@ async function phaseWrite() {
           .filter(Boolean),
       );
 
-    // シーン作成: パネルヘッダの「＋」→ New scene → インライン rename を Enter で確定
+    // シーン作成: パネルヘッダの「＋」→ 新しいシーン → インライン rename を Enter で確定
     await header.locator(`button[title="${CREATE_BUTTON_TITLE}"]`).click();
     await page
       .getByRole("menuitem", { name: NEW_SCENE_MENU_ITEM, exact: true })

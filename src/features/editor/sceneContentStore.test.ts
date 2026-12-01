@@ -154,6 +154,33 @@ describe("subscribeLiveContentRafCoalesced", () => {
     vi.unstubAllGlobals();
   });
 
+  it("同じ frame で後着が版の読み手の無い写しでも、相手の画面の写しがあったことを渡す", () => {
+    const apply = vi.fn();
+    const unsub = subscribeLiveContentRafCoalesced("scene-1", 0, apply);
+    const reader = () => 3;
+    const { setLiveContent } = useSceneContentStore.getState();
+    setLiveContent("scene-1", { type: "doc", n: 1 }, 1, reader);
+    setLiveContent("scene-1", { type: "doc", n: 2 }, -1);
+    flushRaf();
+    expect(apply).toHaveBeenLastCalledWith(
+      { type: "doc", n: 2 },
+      undefined,
+      true,
+    );
+
+    // 次の frame には持ち越さない。
+    setLiveContent("scene-1", { type: "doc", n: 3 }, -1);
+    flushRaf();
+    expect(apply.mock.lastCall).toEqual([{ type: "doc", n: 3 }]);
+
+    // 後着が相手の画面の写しなら、その読み手を渡す。
+    setLiveContent("scene-1", { type: "doc", n: 4 }, -1);
+    setLiveContent("scene-1", { type: "doc", n: 5 }, 1, reader);
+    flushRaf();
+    expect(apply.mock.lastCall).toEqual([{ type: "doc", n: 5 }, reader]);
+    unsub();
+  });
+
   it("coalesces a burst of N updates into 1 apply per frame (last-write-wins)", () => {
     const apply = vi.fn();
     const unsub = subscribeLiveContentRafCoalesced("scene-1", 0, apply);
