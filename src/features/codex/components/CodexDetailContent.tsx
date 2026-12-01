@@ -86,6 +86,9 @@ import {
   type TimelapseDocumentRef,
 } from "@/features/timelapse/documentCoverage";
 
+/** 中央が閉じた後の読み直しで、古い行しか読めない時にやめる回数。 */
+const MAX_BODY_RELOADS = 3;
+
 type VersionedWriter = (baseVersion: number) => Promise<VersionedSaveOutcome>;
 
 function getTabs() {
@@ -688,9 +691,17 @@ export function CodexDetailContent({
           flushSummarySave(),
           flushNotesSave(),
         ]);
-        await writeTailRef.current;
-        const latest = await getCodexEntry(getCurrentProjectId(), entry.id);
-        await usePhaseStore.getState().loadPhasesForEntry(entry.id);
+        // 手元の版より古い行は、本文にも欄にも当てずに読み直す。
+        let latest: Awaited<ReturnType<typeof getCodexEntry>>;
+        for (let attempt = 1; ; attempt += 1) {
+          await writeTailRef.current;
+          latest = await getCodexEntry(getCurrentProjectId(), entry.id);
+          await usePhaseStore.getState().loadPhasesForEntry(entry.id);
+          if (!latest || latest.version >= loadedVersionRef.current) break;
+          if (attempt === MAX_BODY_RELOADS) {
+            throw new Error("codex entry stayed behind the editor version");
+          }
+        }
         return () => {
           if (!latest) return;
           // 詳細欄自身の印だけを見る（同じ本文を開くほかの editor は数えない）。
@@ -698,14 +709,12 @@ export function CodexDetailContent({
             useEditorSessionStore.getState().dirtyEditorInstances[
               encodeDocumentKey(documentKey)
             ];
-          // 読んだ後にこの欄の保存が着地すると、読んだ行は版もほかの欄も古い。
-          const outdated = latest.version < loadedVersionRef.current;
           // 書けなかった下書きと、読む間に打った分は DB に無い。
           const unsaved =
             flushed.some((result) => result.status === "rejected") ||
             generation !== editGenerationRef.current;
-          if (unsaved || outdated || dirty?.has(editorInstanceIdRef.current)) {
-            // 今の欄を残して本文だけ替える。版は保存の通知で進む。
+          if (unsaved || dirty?.has(editorInstanceIdRef.current)) {
+            // 欄を残して本文だけ替える。版は進めない（版は保存の通知で進む）。
             contentRef.current =
               !latest.content || latest.content === "{}" ? "" : latest.content;
           } else {

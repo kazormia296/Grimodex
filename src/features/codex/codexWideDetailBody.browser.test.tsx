@@ -29,6 +29,10 @@ const h = vi.hoisted(() => ({
   failText: false,
   /** 設定すると要約とメモの保存の応答を待たせる。 */
   holdText: null as null | Promise<void>,
+  /** 次の Phase の行の読込み 1 回だけを待たせる（行は要求の時点のもの）。 */
+  holdPhaseReadOnce: null as null | Promise<void>,
+  /** 設定すると、項目の読込みはこの古い行を返す。 */
+  oldRead: null as null | Record<string, unknown>,
   /** 設定すると Phase の行の読込みの応答を待たせる。 */
   holdPhaseRead: null as null | Promise<void>,
   /** 設定すると本文の保存の応答を待たせる。 */
@@ -75,6 +79,7 @@ import { useSceneContentStore } from "@/features/editor/sceneContentStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { _resetDocumentSaveCoordinatorForTests } from "@/features/editor/document/documentSaveCoordinator";
 import { _resetRetainedEditorRecoveryDraftsForTests } from "@/features/editor/editorSaveRegistry";
+import { EditorPane } from "@/features/editor/EditorPane";
 import { useFocusedContentEditorStore } from "@/store/focusedContentEditorStore";
 import { processExternalEventsForTest } from "@/features/concurrency/externalWriteFeed";
 import { registerExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
@@ -132,20 +137,26 @@ function installBridge() {
         ) {
           if (h.failRead) return { ok: false, error: "read failed" };
           const row: Record<string, unknown> = {};
+          const source = h.oldRead ?? h.row;
           for (const [key, column] of columns) {
-            row[column.name] = key in h.row ? h.row[key] : null;
+            row[column.name] = key in source ? source[key] : null;
           }
           return { ok: true, value: { rows: [row] } };
         }
         const phaseColumns = Object.entries(getTableColumns(codexEntryPhases));
-        if (/from "codex_entry_phases"/.test(sql) && h.holdPhaseRead) {
-          await h.holdPhaseRead;
+        // 応答を待たせても、行は要求の時点のものを返す。
+        const phaseAtRequest = h.phase;
+        if (/from "codex_entry_phases"/.test(sql)) {
+          const once = h.holdPhaseReadOnce;
+          h.holdPhaseReadOnce = null;
+          if (once) await once;
+          if (h.holdPhaseRead) await h.holdPhaseRead;
         }
-        if (/from "codex_entry_phases"/.test(sql) && h.phase) {
+        if (/from "codex_entry_phases"/.test(sql) && phaseAtRequest) {
           if (h.failPhaseRead) return { ok: false, error: "read failed" };
           const row: Record<string, unknown> = {};
           for (const [key, column] of phaseColumns) {
-            row[column.name] = h.phase[key] ?? null;
+            row[column.name] = phaseAtRequest[key] ?? null;
           }
           return { ok: true, value: { rows: [row] } };
         }
@@ -194,6 +205,7 @@ function installBridge() {
           notes?: string;
           name?: string;
           contextMode?: string;
+          readings?: string;
         };
         if (content !== undefined && h.hold) await h.hold;
         if (
@@ -226,6 +238,7 @@ function installBridge() {
           ...(summary !== undefined ? { summary } : {}),
           ...(extra.notes !== undefined ? { notes: extra.notes } : {}),
           ...(extra.name !== undefined ? { name: extra.name } : {}),
+          ...(extra.readings !== undefined ? { readings: extra.readings } : {}),
           ...(extra.contextMode !== undefined
             ? { contextMode: extra.contextMode }
             : {}),
@@ -282,6 +295,8 @@ async function setup(width: number, options: { phase?: boolean } = {}) {
   h.failText = false;
   h.holdText = null;
   h.holdPhaseRead = null;
+  h.holdPhaseReadOnce = null;
+  h.oldRead = null;
   h.hold = null;
   h.phase = options.phase
     ? {
@@ -1316,6 +1331,81 @@ describe("幅を切り替える直前に打った、遅れて保存する欄", (
         name: field(s, "codex-detail-name").value,
         saved: h.row!.name,
       }).toEqual({ name: "N", saved: "N" });
+    },
+    T,
+  );
+});
+
+describe("読み直しと版の組", () => {
+  it.each(["base", "Phase"])(
+    "読み直しの途中にエディタ領域のタブが %s の本文を保存しても、その文を消さない",
+    async (kind) => {
+      const phase = kind === "Phase";
+      const s = await setup(WIDE, { phase });
+      const initial = phase ? "phase." : "start.";
+      const stored = () =>
+        phase ? textOf(h.phase!.contentOverride) : dbText();
+      await s.centralReady(initial);
+      const tabView = render(
+        <div style={{ width: 600, height: 400 }}>
+          <EditorPane
+            nodeId={s.id}
+            contentType="codex"
+            groupIndex={1}
+            onFocus={() => {}}
+          />
+        </div>,
+      );
+      const tabEditor = () =>
+        (h.editors as TiptapEditor[]).find(
+          (e) => !e.isDestroyed && tabView.container.contains(e.view.dom),
+        );
+      await waitFor(() => {
+        expect(tabEditor()?.isEditable).toBe(true);
+        expect(tabEditor()!.state.doc.textContent).toBe(initial);
+      }, SAVED);
+      await sleep(300);
+      let release!: () => void;
+      h.holdPhaseReadOnce = new Promise<void>((resolve) => (release = resolve));
+      s.resize(NARROW);
+      await sleep(400);
+      await s.typeAtEnd(tabEditor()!, "(T1)");
+      await waitFor(() => expect(stored()).toBe(`${initial}(T1)`), SAVED);
+      await sleep(300);
+      release();
+      await waitFor(() => expect(s.detailVisible()).toBe(true), SAVED);
+      await sleep(500);
+      await s.typeAtEnd(s.detail()!, "(D1)");
+      await waitFor(() => expect(stored()).toContain("(D1)"), SAVED);
+      expect(stored()).toBe(`${initial}(T1)(D1)`);
+    },
+    T,
+  );
+
+  it(
+    "手元より古い行しか読めない時は、当てずに読み直し失敗の扱いにする",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      const old = { ...h.row! };
+      await s.typeAtEnd(s.central()!, "(T1)");
+      await waitFor(() => expect(dbText()).toBe("start.(T1)"), SAVED);
+      const toastError = vi.spyOn(toast, "error");
+      h.oldRead = old;
+      s.resize(NARROW);
+      await waitFor(
+        () =>
+          expect(toastError).toHaveBeenCalledWith(
+            i18next.t("codex.store.loadFailed"),
+          ),
+        SAVED,
+      );
+      expect(s.detailVisible()).toBe(false);
+      h.oldRead = null;
+      s.resize(WIDE);
+      await s.centralReady("start.(T1)");
+      s.resize(NARROW);
+      await s.detailReady("start.(T1)");
     },
     T,
   );
