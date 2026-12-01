@@ -33,6 +33,8 @@ function setup(language) {
         parentExecutionId: dispatched.parentExecutionId,
       });
       assert.deepEqual(events.at(-2).payload.request, {
+        language,
+        texts,
         inputSha256: createHash("sha256")
           .update(JSON.stringify([language, texts]))
           .digest("hex"),

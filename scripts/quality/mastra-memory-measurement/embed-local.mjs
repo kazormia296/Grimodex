@@ -65,7 +65,11 @@ export async function measureEmbedding(
       ["execution.started"],
       [
         "request.prepared",
-        { credentialsExcluded: true, request: { inputSha256 } },
+        // GDX-AI-AUDIT-001: 入力そのものを残す。Native は inputSha256 を照合する。
+        {
+          credentialsExcluded: true,
+          request: { language, texts, inputSha256 },
+        },
       ],
     ]);
     await append([["request.dispatched"]]);
