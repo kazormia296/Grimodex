@@ -1337,6 +1337,20 @@ describe("幅を切り替える直前に打った、遅れて保存する欄", (
 });
 
 describe("読み直しと版の組", () => {
+  type Setup = Awaited<ReturnType<typeof setup>>;
+  const phaseSummary = (s: Setup) =>
+    s.view.getByPlaceholderText(
+      i18n.t("codex.detail.phaseSummaryPlaceholder"),
+    ) as HTMLTextAreaElement;
+  /** ほかの窓が Phase の要約を保存した。 */
+  const peerWritesPhaseSummary = (value: string) => {
+    h.phase = {
+      ...h.phase,
+      summaryOverride: value,
+      version: Number(h.phase!.version) + 1,
+    };
+  };
+
   it.each(["base", "Phase"])(
     "読み直しの途中にエディタ領域のタブが %s の本文を保存しても、その文を消さない",
     async (kind) => {
@@ -1406,6 +1420,79 @@ describe("読み直しと版の組", () => {
       await s.centralReady("start.(T1)");
       s.resize(NARROW);
       await s.detailReady("start.(T1)");
+    },
+    T,
+  );
+
+  it(
+    "ほかの窓が直した Phase の要約は、狭くした後の欄に出て、続けて打っても消えない",
+    async () => {
+      const s = await setup(WIDE, { phase: true });
+      await s.centralReady("phase.");
+      peerWritesPhaseSummary("peer");
+      s.resize(NARROW);
+      await s.detailReady("phase.");
+      await userEvent.type(phaseSummary(s), "{End}x");
+      await sleep(2000);
+      expect({
+        screen: phaseSummary(s).value,
+        db: h.phase!.summaryOverride,
+      }).toEqual({ screen: "peerx", db: "peerx" });
+    },
+    T,
+  );
+
+  /** 広い表示で打った Phase の要約が版の衝突で失敗した後、狭くする。 */
+  const narrowWithRejectedPhaseSummary = async () => {
+    const s = await setup(WIDE, { phase: true });
+    await s.centralReady("phase.");
+    peerWritesPhaseSummary("peer");
+    await userEvent.type(phaseSummary(s), "S1");
+    await waitFor(
+      () => expect(h.saves.some((save) => !save.ok)).toBe(true),
+      SAVED,
+    );
+    s.resize(NARROW);
+    await s.detailReady("phase.");
+    expect(phaseSummary(s).value).toBe("S1");
+    return s;
+  };
+
+  it(
+    "版の衝突で失敗した Phase の要約は、狭くした後の再試行でも相手の要約を上書きしない",
+    async () => {
+      const s = await narrowWithRejectedPhaseSummary();
+      // タブの切替え（unmount の再試行）。
+      await userEvent.click(s.view.getByTestId("detail-tab-tracking"));
+      await sleep(1500);
+      expect(h.phase!.summaryOverride).toBe("peer");
+    },
+    T,
+  );
+
+  it(
+    "失敗した Phase の要約が残る間は本文の保存も拒否され、タブを移り直すと書ける",
+    async () => {
+      const s = await narrowWithRejectedPhaseSummary();
+      const toastError = vi.spyOn(toast, "error");
+      await s.typeAtEnd(s.detail()!, "(D1)");
+      await waitFor(
+        () =>
+          expect(toastError).toHaveBeenCalledWith(i18n.t("phase.editConflict")),
+        SAVED,
+      );
+      expect(textOf(h.phase!.contentOverride)).toBe("phase.");
+      await userEvent.click(s.view.getByTestId("detail-tab-tracking"));
+      await sleep(1500);
+      await userEvent.click(s.view.getByTestId("detail-tab-details"));
+      await waitFor(() => expect(phaseSummary(s).value).toBe("peer"), SAVED);
+      await s.detailReady("phase.");
+      await s.typeAtEnd(s.detail()!, "(D2)");
+      await waitFor(
+        () => expect(textOf(h.phase!.contentOverride)).toBe("phase.(D2)"),
+        SAVED,
+      );
+      expect(h.phase!.summaryOverride).toBe("peer");
     },
     T,
   );

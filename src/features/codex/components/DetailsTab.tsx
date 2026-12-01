@@ -303,9 +303,8 @@ export function DetailsTab({
     // Same-id store refreshes must not advance the base under a stale buffer.
     phaseVersionsRef.current.set(activePhaseId, activePhase.version ?? 0);
     // intentional: reset only when the active Phase identity changes
-    // (and when its body is re-read from the DB)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activePhaseId, bodyReloadToken]);
+  }, [activePhaseId]);
 
   useEffect(() => {
     if (!activePhaseDocumentKey || !activePhaseId) return;
@@ -427,6 +426,17 @@ export function DetailsTab({
     // intentional: sync only when phase identity changes, not on value update
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activePhase?.id]);
+
+  // 中央が閉じて読み直した行は、版と要約を組で受ける。要約の下書き（未保存、
+  // 失敗中）がある間は欄を残し、版も進めない（保存は版の拒否になり、通知が出る）。
+  useEffect(() => {
+    if (!bodyReloadToken || !activePhase || !activePhaseId) return;
+    if (pendingPhaseSummariesRef.current.has(activePhaseId)) return;
+    phaseVersionsRef.current.set(activePhaseId, activePhase.version ?? 0);
+    setPhaseSummaryLocal(activePhaseEditState?.summary ?? "");
+    // intentional: only when the body was re-read
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bodyReloadToken]);
 
   // Phase summaryの自動保存（1秒デバウンス）
   const {
