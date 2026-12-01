@@ -20514,7 +20514,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 </details>
 
-### sql.js (1.14.1)
+### sql.js (1.15.1)
 
 - License: MIT
 - Repository: http://github.com/sql-js/sql.js
