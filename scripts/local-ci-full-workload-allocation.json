@@ -5,7 +5,7 @@
   "sources": [
     {
       "path": ".github/workflows/canonical-ci.yml",
-      "sha256": "46dc0fda6ce9ff77ee4cf1535cbebf80de5ca56e26f9568cf55acfdd075db953"
+      "sha256": "414a93afb80219ed2ef1cedc4bccfbf86e7efa988dff30801d54f18b1e40225b"
     },
     {
       "path": "scripts/local-ci-registry.json",
