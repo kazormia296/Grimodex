@@ -66,6 +66,7 @@ test("the current catalog has complete journey, contract, and interaction covera
     "agent-stream-project-switch",
     "chat-stream-workspace-switch",
     "agent-stream-workspace-switch",
+  "mastra-agent-turn-gate-load-audit",
     "editor-pending-project-switch",
     "mcp-external-write-conflict",
     "chronicle-native-roundtrip",
@@ -73,6 +74,8 @@ test("the current catalog has complete journey, contract, and interaction covera
     "map-native-roundtrip",
     "snapshot-native-roundtrip",
     "chronicle-extract-review-apply-reopen",
+    "chronicle-extract-edit-approve-apply-reopen",
+    "chronicle-extract-current-scene-apply-reopen",
     "codex-entity-relation-review-apply-reopen",
     "nir1-scene-scope-projection-acceptance",
     ...NARRATIVE_MAINTENANCE_PRODUCT_JOURNEY_CATALOG.map(
@@ -253,7 +256,35 @@ test("each newly classified lifecycle or MCP domain selects its declared journey
       ],
     ],
     [
+      // 統合メニューはプロジェクトの切り替えの入口でもあるので、project-switch も選ぶ。
       "src/features/workspace/WorkspaceMenu.tsx",
+      [
+        "workspace-switch-authority",
+        "chat-stream-project-switch",
+        "agent-stream-project-switch",
+        "chat-stream-workspace-switch",
+        "agent-stream-workspace-switch",
+        "editor-pending-project-switch",
+        "codex-entity-relation-review-apply-reopen",
+        "nir1-scene-scope-projection-acceptance",
+      ],
+    ],
+    [
+      "src/features/workspace/WorkspaceMenuTrigger.tsx",
+      [
+        "workspace-switch-authority",
+        "chat-stream-project-switch",
+        "agent-stream-project-switch",
+        "chat-stream-workspace-switch",
+        "agent-stream-workspace-switch",
+        "editor-pending-project-switch",
+        "codex-entity-relation-review-apply-reopen",
+        "nir1-scene-scope-projection-acceptance",
+      ],
+    ],
+    [
+      // メニュー以外の workspace のファイルは、従来どおり workspace 側だけ。
+      "src/features/workspace/store.ts",
       [
         "workspace-switch-authority",
         "chat-stream-workspace-switch",

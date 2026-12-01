@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { useRevisionStore } from "@/features/revision/revisionStore";
 import { createRevision, pruneRevisions } from "@/features/revision/api";
+import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { debugLog, errorDetail, rootCause } from "@/lib/debugLog";
 import { useAutoSave } from "@/hooks/useAutoSave";
@@ -29,7 +30,8 @@ import {
   needsAiReading,
   type ReadingMap,
 } from "../reading";
-import { inferReadings } from "../codexYomi";
+import { inferReadings, listYomiHiddenIds } from "../codexYomi";
+import { isCodexContextModeHiddenFromAi } from "../context/codexVisibilityPolicy";
 import { prepareRenamePropagation } from "../rename/renameEngine";
 import { useRenamePropagationStore } from "../rename/renamePropagationStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
@@ -50,9 +52,10 @@ import { ResearchTab } from "./ResearchTab";
 import { TimelineTab } from "./TimelineTab";
 import { ForeshadowTab } from "./ForeshadowTab";
 import { ConsistencyTab } from "./ConsistencyTab";
+import { ImpactPendingTabMarker } from "./ImpactPendingTabMarker";
 import { isJapaneseProjectLanguage } from "@/features/ime/language";
 import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
-import type { VersionedSaveOutcome } from "@/lib/saveOutcome";
+import { saveOutcomeCause, type VersionedSaveOutcome } from "@/lib/saveOutcome";
 import {
   createEditorInstanceId,
   type DocumentKey,
@@ -71,7 +74,10 @@ import {
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
-import type { TimelapseDocumentRef } from "@/features/timelapse/documentCoverage";
+import {
+  openOwnSaveCapture,
+  type TimelapseDocumentRef,
+} from "@/features/timelapse/documentCoverage";
 
 type VersionedWriter = (baseVersion: number) => Promise<VersionedSaveOutcome>;
 
@@ -420,23 +426,50 @@ export function CodexDetailContent({
       data: Parameters<typeof updateText>[1],
       context?: QuiescenceProviderFlushOptions,
     ) => {
-      const outcome = await enqueueVersionedWrite((baseVersion) =>
-        updateText(entry.id, data, {
-          baseVersion,
-          ...(data.content !== undefined && timelapseDocumentRef.current
-            ? { timelapseDocument: timelapseDocumentRef.current }
-            : {}),
-          ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
-        }),
-      );
-      if (!outcome.persisted) {
-        throw new AlreadyNotifiedSaveError(
-          `codex text save not persisted: ${entry.id}`,
-        );
+      // content を捕捉した呼び手と同じ同期区間で hold を開く（EAR-12）。
+      // `writeTailRef` の先行書込みを待つ間に打たれた step も hold に預かり、
+      // 本文 snapshot の後に元の順で放流する。editor は read-only にならない。
+      const capture =
+        data.content !== undefined
+          ? openOwnSaveCapture({
+              projectId: entry.projectId,
+              document: {
+                projectId: entry.projectId,
+                domain: "codex",
+                entityType: "codex_entry",
+                entityId: entry.id,
+              },
+            })
+          : undefined;
+      try {
+        const outcome = await enqueueVersionedWrite(async (baseVersion) => {
+          try {
+            return await updateText(entry.id, data, {
+              baseVersion,
+              ...(data.content !== undefined && timelapseDocumentRef.current
+                ? { timelapseDocument: timelapseDocumentRef.current }
+                : {}),
+              ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
+              ...(capture ? { ownSaveCapture: capture } : {}),
+            });
+          } finally {
+            // api に届いた場合は内側で release 済み（冪等）。届かない経路
+            // （store の早期 return、例外）の release の owner はここと下の finally。
+            capture?.release();
+          }
+        });
+        if (!outcome.persisted) {
+          throw new AlreadyNotifiedSaveError(
+            `codex text save not persisted: ${entry.id}`,
+            { cause: saveOutcomeCause(outcome) },
+          );
+        }
+        return outcome;
+      } finally {
+        capture?.release();
       }
-      return outcome;
     },
-    [enqueueVersionedWrite, entry.id, updateText],
+    [enqueueVersionedWrite, entry.id, entry.projectId, updateText],
   );
 
   const persistStructuralPatch = useCallback(
@@ -528,6 +561,8 @@ export function CodexDetailContent({
     useCallback(
       async (context?: QuiescenceProviderFlushOptions) => {
         const content = contentRef.current;
+        // The entry's project and the workspace of this save (DR-DA2B-R3).
+        const revisionScope = captureWorkspaceWriteScope(entry.projectId);
         await persistTextPatch({ content }, context);
         try {
           const intervalMs =
@@ -536,6 +571,7 @@ export function CodexDetailContent({
             1000;
           if (shouldAutoRevision(entry.id, intervalMs)) {
             const rev = await createRevision({
+              scope: revisionScope,
               entityType: "codex_entry",
               entityId: entry.id,
               content,
@@ -546,9 +582,12 @@ export function CodexDetailContent({
               const keepCount = useSettingsStore
                 .getState()
                 .getNumber("revision.keepCount", 50);
-              pruneRevisions("codex_entry", entry.id, keepCount).catch(
-                console.error,
-              );
+              pruneRevisions(
+                revisionScope,
+                "codex_entry",
+                entry.id,
+                keepCount,
+              ).catch(console.error);
             }
           }
         } catch (e) {
@@ -559,7 +598,13 @@ export function CodexDetailContent({
           );
         }
       },
-      [entry.id, persistTextPatch, shouldAutoRevision, recordAutoRevision],
+      [
+        entry.id,
+        entry.projectId,
+        persistTextPatch,
+        shouldAutoRevision,
+        recordAutoRevision,
+      ],
     ),
     2000,
   );
@@ -615,6 +660,7 @@ export function CodexDetailContent({
       if (!outcome.persisted) {
         throw new AlreadyNotifiedSaveError(
           `codex structural save not persisted: ${entry.id}`,
+          { cause: saveOutcomeCause(outcome) },
         );
       }
     }
@@ -778,11 +824,15 @@ export function CodexDetailContent({
     return ct?.label ?? entry.type;
   }, [entry.type]);
 
+  const estimateBlockedHidden = isCodexContextModeHiddenFromAi(contextMode);
+
   // 指定表記のうち漢字を含み読み未設定のものを AI 推定し、readings へ即マージ保存する。
   // 既存の読みは上書きしない (ユーザー編集を尊重)。fire-and-forget で UI を止めない。
   const estimateReadingsFor = useCallback(
     async (targetSurfaces: string[], base: ReadingMap) => {
       if (!showReadings) return;
+      // hidden（AI に秘匿）の項目の名前・別名は AI へ送らない。読みは作者が手で入れる。
+      if (estimateBlockedHidden) return;
       const need = targetSurfaces.filter(
         (s) => needsAiReading(s) && !(base[s]?.length ?? 0),
       );
@@ -790,6 +840,14 @@ export function CodexDetailContent({
       setEstimatingReadings(true);
       let m: Awaited<ReturnType<typeof inferReadings>>;
       try {
+        // base は公開でも、Phase が hidden にする項目は `inferReadings` が送信前に落とす
+        // （DR-MP4-41）。落ちた空の結果を「モデル設定の不具合」と誤って伝えないよう、AI を
+        // 呼ぶ前に同じ判定で確かめ、hidden なら秘匿の案内を出して終える。
+        const hiddenIds = await listYomiHiddenIds([entry.id], entry.projectId);
+        if (hiddenIds.has(entry.id)) {
+          toast.info(i18next.t("codex.readings.estimateHidden"));
+          return;
+        }
         m = await inferReadings([
           { id: entry.id, category: resolveCategoryLabel(), surfaces: need },
         ]);
@@ -803,7 +861,11 @@ export function CodexDetailContent({
         setEstimatingReadings(false);
       }
       const results = m.get(entry.id);
-      if (!results?.length) return;
+      if (!results?.length) {
+        // 空の結果は黙って終わらせない（hidden の再判定による空も区別できないため同じ文言）。
+        toast.warning(i18next.t("codex.readings.estimateNoResult"));
+        return;
+      }
       // 最新の永続 readings (store が真実源) へ非破壊マージする。AI 応答待ちの間に
       // 入った編集を保つため base ではなく store の現値を起点にする。
       const storeEntry = useCodexStore
@@ -829,7 +891,14 @@ export function CodexDetailContent({
       setReadings(next);
       await persistStructuralPatch({ readings: serializeReadings(next) });
     },
-    [entry.id, persistStructuralPatch, resolveCategoryLabel, showReadings],
+    [
+      entry.id,
+      entry.projectId,
+      estimateBlockedHidden,
+      persistStructuralPatch,
+      resolveCategoryLabel,
+      showReadings,
+    ],
   );
 
   const handleEstimateReadings = () => {
@@ -976,7 +1045,19 @@ export function CodexDetailContent({
       {/* Tab bar */}
       <div className="mt-[22px] px-7">
         <DetailTabs
-          tabs={getTabs()}
+          tabs={getTabs().map((tab) =>
+            tab.id === "consistency"
+              ? {
+                  ...tab,
+                  marker: (
+                    <ImpactPendingTabMarker
+                      entryId={entry.id}
+                      refreshKey={`${activeTab}:${entry.updatedAt}`}
+                    />
+                  ),
+                }
+              : tab,
+          )}
           activeTab={activeTab}
           onTabChange={handleTabChange}
         />
@@ -995,6 +1076,7 @@ export function CodexDetailContent({
             }}
             contentReloadToken={contentReloadToken}
             readOnly={readOnly}
+            onOpenTimeline={() => handleTabChange("timeline")}
           />
         )}
         {activeTab === "relations" && (
@@ -1015,6 +1097,7 @@ export function CodexDetailContent({
             onReadingsChange={(next) => void handleReadingsChange(next)}
             onEstimateReadings={handleEstimateReadings}
             estimatingReadings={estimatingReadings}
+            estimateBlockedHidden={estimateBlockedHidden}
             showReadings={showReadings}
           />
         )}
@@ -1036,7 +1119,10 @@ export function CodexDetailContent({
           <ForeshadowTab codexEntryId={entry.id} />
         )}
         {activeTab === "consistency" && (
-          <ConsistencyTab codexEntryId={entry.id} />
+          <ConsistencyTab
+            codexEntryId={entry.id}
+            impactRefreshKey={entry.updatedAt}
+          />
         )}
       </div>
     </div>

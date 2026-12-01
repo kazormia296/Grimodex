@@ -1,3 +1,5 @@
+import { d2aFailureText, d2aMessageText } from "@/lib/d2aFailureText";
+import { isElectron } from "@/lib/shell";
 import { AlertTriangle, Check, X } from "lucide-react";
 import { useState, useEffect, useCallback } from "react";
 import { useTranslation } from "react-i18next";
@@ -236,6 +238,7 @@ export function AiCategory() {
     isLoadingModels,
     loadSettings,
     saveSettings,
+    setModelInfoAutoUpdate,
     saveApiKey,
     deleteApiKey,
     testConnection,
@@ -961,10 +964,14 @@ export function AiCategory() {
                           t("settings.ai.connectionSuccessToast", { version }),
                         );
                       } catch (e) {
+                        // A D2a refusal is not a connection failure.
                         toast.error(
-                          t("settings.ai.connectionFailedToast", {
-                            error: e instanceof Error ? e.message : String(e),
-                          }),
+                          d2aFailureText(
+                            e,
+                            t("settings.ai.connectionFailedToast", {
+                              error: e instanceof Error ? e.message : String(e),
+                            }),
+                          ),
                         );
                       }
                     }}
@@ -988,10 +995,18 @@ export function AiCategory() {
                             );
                           } catch (e) {
                             toast.error(
-                              t("settings.ai.codexAppServerConnectionFailed", {
-                                error:
-                                  e instanceof Error ? e.message : String(e),
-                              }),
+                              d2aFailureText(
+                                e,
+                                t(
+                                  "settings.ai.codexAppServerConnectionFailed",
+                                  {
+                                    error:
+                                      e instanceof Error
+                                        ? e.message
+                                        : String(e),
+                                  },
+                                ),
+                              ),
                             );
                           }
                         }}
@@ -1459,6 +1474,34 @@ export function AiCategory() {
             </SettingRow>
           )}
 
+        {/* モデル情報の自動更新（Electron のみ）。取得先と、止めたときの挙動を説明文で開示する。 */}
+        {isElectron() && (
+          <SettingRow
+            label={t("settings.ai.modelInfoAutoUpdate")}
+            description={t("settings.ai.modelInfoAutoUpdateDesc")}
+          >
+            <Switch
+              checked={localSettings.modelInfoAutoUpdate !== false}
+              onCheckedChange={async (checked) => {
+                // 明示の切替の経路だけが変える（完全な設定の save には載せない）。
+                try {
+                  await setModelInfoAutoUpdate(checked);
+                  setLocalSettings((s) =>
+                    s ? { ...s, modelInfoAutoUpdate: checked } : s,
+                  );
+                } catch (error) {
+                  toast.error(
+                    t("settings.ai.modelInfoAutoUpdateSaveFailed", {
+                      message: String(error),
+                    }),
+                  );
+                }
+              }}
+              aria-label={t("settings.ai.modelInfoAutoUpdate")}
+            />
+          </SettingRow>
+        )}
+
         {/* Test connection (CLI は専用ボタンが上にあるためここでは非表示) */}
         {localSettings.provider !== "cli" && (
           <div className="mt-2">
@@ -1495,7 +1538,11 @@ export function AiCategory() {
                 ) : (
                   <X className="h-3.5 w-3.5 shrink-0" aria-hidden />
                 )}
-                <span>{connectionTestResult.message}</span>
+                <span>
+                  {connectionTestResult.success
+                    ? connectionTestResult.message
+                    : d2aMessageText(connectionTestResult.message)}
+                </span>
               </p>
             )}
           </div>

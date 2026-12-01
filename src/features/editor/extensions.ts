@@ -49,6 +49,7 @@ import {
 } from "@/features/codex/CodexMentionExtension";
 import i18next from "@/lib/i18n";
 import type { Extensions } from "@tiptap/core";
+import { ConsumeUndoKeysExtension } from "./ConsumeUndoKeysExtension";
 
 export interface EditorExtensionOptions {
   /** When set, registers the Codex @mention extension and routes suggestion state here. */
@@ -252,6 +253,8 @@ export function getEditorExtensions(
     AnnotationMark,
     AnnotationDecorationExtension,
     GutterMarksExtension,
+    // 記録が空でも Mod-z などを browser の元に戻すへ渡さない（分割表示）
+    ConsumeUndoKeysExtension,
   ];
 
   // mention の「ノード型」は常に登録する。popup 未配線のサーフェス

@@ -606,10 +606,18 @@ test("harness-setup-uses-product-writers: a connection outside the workspace mod
       /outside the workspace module/.test(violation.message),
     ),
   );
+  // DR-DBC-4（rusqlite 0.41）: workspace.rs installs the audit hook through
+  // exactly one `with_conn_mut`; one more connection use (either spelling)
+  // must trip the single-use rule.
+  assert.equal(
+    checkHarness(real).filter((v) => /more than once/.test(v.message)).length,
+    0,
+  );
   const twice = checkHarness(
     mutated(
       HARNESS("workspace.rs"),
-      (text) => `${text}\nfn _x(d: &D) { d.with_conn(|c| Ok(())); }\n`,
+      (text) =>
+        `${text}\nfn _x(d: &D) { d.with_conn_mut(|c| Ok(())); }\n`,
     ),
   );
   assert.ok(
@@ -706,6 +714,13 @@ test("harness-freeze-order: a run without the gate, a call outside evidence_run 
       HARNESS("tests.rs"),
       (text) =>
         `${text}\nfn _x(root: &Path) { let _ = std::fs::read_to_string(root.join(FIXTURE_PATH)); }\n`,
+      /read outside/,
+    ],
+    [
+      "a test that reads the superseded version-1 fixture",
+      HARNESS("tests.rs"),
+      (text) =>
+        `${text}\nfn _y(root: &Path) { let _ = std::fs::read_to_string(root.join(SUPERSEDED_FIXTURE_PATH)); }\n`,
       /read outside/,
     ],
   ]) {

@@ -12,6 +12,7 @@ import type {
   DragStartEvent,
 } from "@dnd-kit/core";
 import type { Editor } from "@tiptap/react";
+import { blockUnplacedBeatEditing } from "./inlineAi/inlineAiPeerGuard";
 
 import {
   moveBeatToPosition,
@@ -75,6 +76,13 @@ export function useBeatDragDrop({
       }
       const unplacedSceneId =
         (event.active.data.current?.sceneId as string | undefined) ?? nodeId;
+      if (
+        event.active.data.current?.beat &&
+        blockUnplacedBeatEditing(unplacedSceneId)
+      ) {
+        dragContextRef.current = null;
+        return;
+      }
       dragContextRef.current = {
         nodeId,
         projectionKey: projectionKeyRef?.current ?? null,
@@ -119,6 +127,14 @@ export function useBeatDragDrop({
       const ed = editorRef.current;
 
       if (!over) return;
+      if (
+        (active.data.current?.beat || over.id === "unplaced-drop-zone") &&
+        blockUnplacedBeatEditing(
+          (active.data.current?.sceneId as string | undefined) ?? nodeId,
+        )
+      ) {
+        return;
+      }
 
       // Reorder within the unplaced list: over.id is a sibling beat id
       // (sortable items register their own droppable zones).

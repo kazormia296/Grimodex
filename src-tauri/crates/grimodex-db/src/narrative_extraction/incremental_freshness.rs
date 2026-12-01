@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::{read_sqlite_source_revision, Database};
+use crate::{read_db_clock, Database};
 use grimodex_core::narrative_dependency::{
     aggregate_dependency_build_actions, evaluate_dependency_effect, load_dependency_role_registry,
     DependencyEffectInput, DependencyEffectRegistry, DependencyRole,
@@ -71,6 +71,31 @@ const MAX_CANONICAL_SEQUENCES_PER_BATCH: i64 = 32;
 const TASK_LEASE_DURATION_SECS: i64 = 300;
 const FAILURE_POLICY_VERSION: &str = "v1";
 pub(crate) const MAX_ATTEMPTS_PER_BATCH: i64 = 3;
+/// Failure code of a Run closed because publication lost its guard race to a
+/// foreground writer on the last Attempt (DR-JF-9). Unlike retry exhaustion it
+/// is not a dead-letter: the cursor reservation is returned unacknowledged and
+/// the next cycle evaluates the range again under a new Run.
+const PUBLISH_CONTENDED: &str = "NEX_INCREMENTAL_FRESHNESS_PUBLISH_CONTENDED";
+/// Message prefixes of the four publication guards below. They are the only
+/// messages a guard race stores in `narrative_extraction_attempts.error_message`
+/// (the cycle stores `{error:#}` of an unwrapped guard error), so the
+/// Freshness contention release migration (DR-JF-9 M1) recognizes a
+/// contention-caused retry exhaustion by them. Keep the guards below built from
+/// these constants; a changed prefix would silently stop the migration from
+/// matching.
+pub(crate) const GUARD_EDGE_CHANGED_PREFIX: &str = "NEX_INCREMENTAL_FRESHNESS_EDGE_CHANGED: ";
+pub(crate) const GUARD_SOURCE_CHANGED_PREFIX: &str = "NEX_INCREMENTAL_FRESHNESS_SOURCE_CHANGED: ";
+pub(crate) const GUARD_TYPED_SOURCE_CHANGED_PREFIX: &str =
+    "NEX_INCREMENTAL_FRESHNESS_TYPED_SOURCE_CHANGED: ";
+pub(crate) const GUARD_PRODUCER_EPOCH_CHANGED_MESSAGE: &str =
+    "NEX_SEMANTIC_EPOCH_CHANGED: Edge producer Epoch changed before publication";
+/// The four guard messages' stored prefixes, in the order above.
+pub(crate) const PUBLISH_GUARD_MESSAGE_PREFIXES: [&str; 4] = [
+    GUARD_EDGE_CHANGED_PREFIX,
+    GUARD_SOURCE_CHANGED_PREFIX,
+    GUARD_TYPED_SOURCE_CHANGED_PREFIX,
+    GUARD_PRODUCER_EPOCH_CHANGED_MESSAGE,
+];
 const LEASE_HEARTBEAT_EDGE_INTERVAL: usize = 64;
 pub const NARRATIVE_DEPENDENCY_V2_SHADOW_RUNTIME: &str = "NARRATIVE_DEPENDENCY_V2_SHADOW_RUNTIME";
 
@@ -80,6 +105,190 @@ pub const NARRATIVE_DEPENDENCY_V2_SHADOW_RUNTIME: &str = "NARRATIVE_DEPENDENCY_V
 // objects around the same workspace authority. The follower then observes
 // the durable acknowledgement and returns Idle.
 static CYCLE_SERIALIZER: Mutex<()> = Mutex::new(());
+
+/// A publication guard saw that a Source, Edge or producer Epoch changed
+/// after the bounded evaluation read it (optimistic concurrency with a
+/// foreground writer). Only these guards construct it, so the cycle can
+/// classify the race by type instead of by message text.
+#[derive(Debug)]
+struct PublishGuardConflict(String);
+
+impl std::fmt::Display for PublishGuardConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PublishGuardConflict {}
+
+fn publish_guard_conflict(message: String) -> anyhow::Error {
+    anyhow::Error::new(PublishGuardConflict(message))
+}
+
+/// Only an unwrapped guard conflict is a publication race. `downcast_ref`
+/// follows the context chain, so look at the outermost error: a guard error
+/// that a failed cleanup wrapped (for example
+/// `NEX_DB_TRANSACTION_CLEANUP_UNPROVEN` when ROLLBACK is not proven) stays an
+/// ordinary failure for the owner's recovery path.
+fn is_publish_guard_race(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .next()
+        .is_some_and(|outermost| outermost.is::<PublishGuardConflict>())
+}
+
+/// The cycle lost a publication race to a foreground writer and its Attempt
+/// was durably requeued as retryable in the same authority (Attempt failed
+/// with `NEX_INCREMENTAL_FRESHNESS_RETRYABLE`, Task queued, cursor reservation
+/// kept for this Run). The next cycle resumes the same range.
+///
+/// It is still an `Err`: the cycle did not complete, so no liveness
+/// capability is minted. Only the shared crate constructs it, after the
+/// requeue transaction committed; a non-retryable failure (retry exhaustion,
+/// lost lease, evaluation or lifecycle failure, failed requeue) never takes
+/// this form. Its message is the guard's original message.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct IncrementalFreshnessCycleRequeued {
+    project_id: String,
+    run_id: String,
+    through_sequence_inclusive: i64,
+    message: String,
+}
+
+impl IncrementalFreshnessCycleRequeued {
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    pub fn through_sequence_inclusive(&self) -> i64 {
+        self.through_sequence_inclusive
+    }
+}
+
+impl std::fmt::Display for IncrementalFreshnessCycleRequeued {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for IncrementalFreshnessCycleRequeued {}
+
+/// The last Attempt of a batch lost a publication race to a foreground writer
+/// and its Run was durably closed in the same authority (Attempt, Task and Run
+/// failed with `NEX_INCREMENTAL_FRESHNESS_PUBLISH_CONTENDED`, cursor reservation
+/// returned without acknowledging the range). The next cycle reserves the same
+/// range again under a new Run with a fresh Attempt budget.
+///
+/// It is still an `Err` and a different type from
+/// [`IncrementalFreshnessCycleRequeued`]: that one means the same Run resumes
+/// the same range, this one means the Run is closed. Only the shared crate
+/// constructs it, after the closing transaction committed; any other failure
+/// (retry exhaustion without a guard race, lost lease, evaluation or lifecycle
+/// failure, failed requeue) never takes this form. Its message is the guard's
+/// original message.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct IncrementalFreshnessCycleContended {
+    project_id: String,
+    run_id: String,
+    through_sequence_inclusive: i64,
+    message: String,
+}
+
+impl IncrementalFreshnessCycleContended {
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    pub fn through_sequence_inclusive(&self) -> i64 {
+        self.through_sequence_inclusive
+    }
+}
+
+impl std::fmt::Display for IncrementalFreshnessCycleContended {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for IncrementalFreshnessCycleContended {}
+
+/// What `requeue_after_failure` durably recorded for the failed Attempt.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum RequeueOutcome {
+    /// The Attempt was no longer running (another owner won); nothing changed.
+    NotApplied,
+    Retryable,
+    Terminal,
+    /// A publication guard race on the last Attempt: the Run was closed as
+    /// `NEX_INCREMENTAL_FRESHNESS_PUBLISH_CONTENDED` and the cursor
+    /// reservation was returned unacknowledged (not a dead-letter).
+    ContendedRunClosed,
+}
+
+/// Test-only interposition between a successful evaluation and its
+/// publication, keyed by the [`Database`] the cycle runs on. It lets a test
+/// make the foreground write that races a real cycle deterministically.
+/// The seam is compiled only for tests and the cross-crate test-support
+/// feature; production builds have no hook.
+#[cfg(any(test, feature = "workspace-maintenance-test-support"))]
+pub mod publish_race_for_test {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use crate::Database;
+
+    type Hook = Box<dyn FnOnce(&Database) + Send>;
+
+    static HOOKS: Mutex<BTreeMap<usize, Hook>> = Mutex::new(BTreeMap::new());
+
+    fn key(db: &Database) -> usize {
+        db as *const Database as usize
+    }
+
+    fn hooks() -> std::sync::MutexGuard<'static, BTreeMap<usize, Hook>> {
+        HOOKS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Keeps the hook armed; dropping it (also on a test panic) removes a
+    /// hook that has not fired, so a later `Database` at the same address
+    /// can never run it.
+    #[must_use = "the hook is removed when this guard drops"]
+    pub struct ArmedPublishRace {
+        key: usize,
+    }
+
+    impl Drop for ArmedPublishRace {
+        fn drop(&mut self) {
+            hooks().remove(&self.key);
+        }
+    }
+
+    /// Run `hook` once, on the next cycle of `db`, after its evaluation and
+    /// before its publication transaction, while the returned guard lives.
+    /// The hook may use `db`.
+    pub fn arm(db: &Database, hook: impl FnOnce(&Database) + Send + 'static) -> ArmedPublishRace {
+        let key = key(db);
+        hooks().insert(key, Box::new(hook));
+        ArmedPublishRace { key }
+    }
+
+    pub(super) fn fire(db: &Database) {
+        let hook = hooks().remove(&key(db));
+        if let Some(hook) = hook {
+            hook(db);
+        }
+    }
+}
 
 /// Lifecycle-owned cancellation for a bounded Freshness cycle.  The public
 /// API deliberately exposes only a no-argument checkpoint: the Graph/NIR
@@ -174,14 +383,17 @@ pub enum IncrementalFreshnessCycleOutcome {
 /// never by a public arbitrary heartbeat call.
 #[derive(Debug)]
 pub struct SuccessfulIncrementalFreshnessCycle {
-    connection_epoch: String,
+    /// The database lineage the cycle ran on (DR-DBC-5). A restore, a shadow
+    /// migration or a handoff replaces it; the same file reopened keeps it (the
+    /// N-API revalidate refuses that, not this crate).
+    lineage: String,
     completed_at: Instant,
     _private: (),
 }
 
 impl SuccessfulIncrementalFreshnessCycle {
-    pub(crate) fn connection_epoch(&self) -> &str {
-        &self.connection_epoch
+    pub(crate) fn lineage(&self) -> &str {
+        &self.lineage
     }
 
     pub(crate) fn is_fresh_for_liveness(&self, max_age: Duration) -> bool {
@@ -203,6 +415,11 @@ struct ClaimedBatch {
     preparation_error: Option<String>,
     has_more: bool,
     idle_checkpoint: bool,
+    /// The project's Change Feed head when this Attempt was claimed, read in
+    /// the claiming transaction. Evaluation starts after the claim, so a head
+    /// that moved by the time the Attempt fails is evidence that a foreground
+    /// write landed during it (DR-JF-9).
+    feed_head_at_claim: i64,
 }
 
 #[derive(Debug)]
@@ -382,15 +599,14 @@ pub fn run_incremental_freshness_cycle_with_liveness_capability_and_hold(
     let outcome = run_incremental_freshness_cycle_with_hold(db, freshness_hold_project_id)?;
     let completed_at = Instant::now();
     // The capability must belong to the same live SQLite authority that will
-    // mint the scheduler receipt.  Capturing its connection epoch here keeps
+    // mint the scheduler receipt.  Capturing its lineage here keeps
     // a completed cycle from another Database wrapper from being reused as
     // liveness proof for this workspace.
-    let connection_epoch =
-        db.with_conn(|conn| Ok(read_sqlite_source_revision(conn)?.connection_epoch))?;
+    let lineage = db.with_conn(|conn| Ok(read_db_clock(conn)?.lineage))?;
     Ok((
         outcome,
         SuccessfulIncrementalFreshnessCycle {
-            connection_epoch,
+            lineage,
             completed_at,
             _private: (),
         },
@@ -416,12 +632,11 @@ where
         lifecycle_control,
     )?;
     let completed_at = Instant::now();
-    let connection_epoch =
-        db.with_conn(|conn| Ok(read_sqlite_source_revision(conn)?.connection_epoch))?;
+    let lineage = db.with_conn(|conn| Ok(read_db_clock(conn)?.lineage))?;
     Ok((
         outcome,
         SuccessfulIncrementalFreshnessCycle {
-            connection_epoch,
+            lineage,
             completed_at,
             _private: (),
         },
@@ -439,7 +654,7 @@ where
 /// read from the same authority connection, so no caller-shaped epoch can be
 /// attached to the seed.
 pub(crate) fn initialize_application_freshness_in_tx(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     application_id: &str,
     updated_at: &str,
@@ -473,7 +688,7 @@ fn run_serialized_cycle_with_control(
     mut control: Option<&mut dyn GraphWorkControl>,
 ) -> anyhow::Result<IncrementalFreshnessCycleOutcome> {
     check_cycle_control(&mut control, GraphWorkStage::Page)?;
-    let reservation = db.with_conn(|conn| {
+    let reservation = db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             reserve_or_resume_batch_in_tx(conn, freshness_hold_project_id)
         })
@@ -503,8 +718,10 @@ fn run_serialized_cycle_with_control(
             return Err(error);
         }
     };
+    #[cfg(any(test, feature = "workspace-maintenance-test-support"))]
+    publish_race_for_test::fire(db);
 
-    let publish_result = db.with_conn(|conn| {
+    let publish_result = db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             publish_batch_in_tx_with_control(conn, &batch, &plan, &mut control)
         })
@@ -515,7 +732,31 @@ fn run_serialized_cycle_with_control(
             // A stale Epoch/reservation intentionally cannot publish.
             // Requeue is best effort and CAS-scoped to this attempt, so it
             // cannot disturb a newer owner that won the race.
-            requeue_after_failure(db, &batch, &error)?;
+            let requeue = requeue_after_failure(db, &batch, &error)?;
+            // A publication guard race with a foreground writer is expected
+            // concurrency, not a broken authority. Report it by type only
+            // after the retryable requeue committed; every other failure,
+            // retry exhaustion and an unapplied requeue keep the original
+            // error for the owner's recovery path.
+            if requeue == RequeueOutcome::Retryable && is_publish_guard_race(&error) {
+                return Err(anyhow::Error::new(IncrementalFreshnessCycleRequeued {
+                    project_id: batch.project_id.clone(),
+                    run_id: batch.run_id.clone(),
+                    through_sequence_inclusive: batch.through_sequence_inclusive,
+                    message: format!("{error:#}"),
+                }));
+            }
+            // The last Attempt lost the guard race: the Run is closed and the
+            // reservation returned (DR-JF-9). The owner releases its permit
+            // normally; the next cycle makes a new Run for the same range.
+            if requeue == RequeueOutcome::ContendedRunClosed && is_publish_guard_race(&error) {
+                return Err(anyhow::Error::new(IncrementalFreshnessCycleContended {
+                    project_id: batch.project_id.clone(),
+                    run_id: batch.run_id.clone(),
+                    through_sequence_inclusive: batch.through_sequence_inclusive,
+                    message: format!("{error:#}"),
+                }));
+            }
             return Err(error);
         }
     };
@@ -741,7 +982,8 @@ fn select_next_project(conn: &Connection) -> anyhow::Result<Option<String>> {
                WHERE epoch.project_id = event.project_id
             )
           GROUP BY event.project_id
-          ORDER BY MIN(event.canonical_sequence) ASC, event.project_id ASC
+          ORDER BY MIN(COALESCE(julianday(cursor.updated_at), 0)) ASC,
+                   MIN(event.canonical_sequence) ASC, event.project_id ASC
           LIMIT 1",
         [CURSOR_CONSUMER_ID],
         |row| row.get(0),
@@ -805,7 +1047,8 @@ fn select_next_project_excluding(
                WHERE epoch.project_id = event.project_id
             )
           GROUP BY event.project_id
-          ORDER BY MIN(event.canonical_sequence) ASC, event.project_id ASC
+          ORDER BY MIN(COALESCE(julianday(cursor.updated_at), 0)) ASC,
+                   MIN(event.canonical_sequence) ASC, event.project_id ASC
           LIMIT 1",
         params![CURSOR_CONSUMER_ID, excluded_project_id],
         |row| row.get(0),
@@ -1970,6 +2213,7 @@ fn claim_reserved_batch_in_tx(
     };
     let idle_checkpoint = from_sequence_exclusive == through_sequence_inclusive
         || task_input_has_idle_checkpoint_tag(&claimed.input_json);
+    let feed_head_at_claim = current_feed_head(conn, project_id)?;
     if idle_checkpoint {
         let lifecycle_at = idle_checkpoint_lifecycle_timestamp_in_tx(conn, run_id)?;
         if claimed.attempt_number == 1 {
@@ -2022,6 +2266,7 @@ fn claim_reserved_batch_in_tx(
         preparation_error,
         has_more,
         idle_checkpoint,
+        feed_head_at_claim,
     })))
 }
 
@@ -2329,7 +2574,7 @@ fn evaluate_batch_with_control(
         let source_state = if let Some(state) = source_states.get(&source_cache_key) {
             state.clone()
         } else {
-            let state = db.with_conn(|conn| {
+            let state = db.with_conn_mut(|conn| {
                 if let Some(control) = control.as_deref_mut() {
                     resolve_edge_source_state_with_control(
                         conn,
@@ -2948,7 +3193,7 @@ fn evaluate_v2_shadow<'a>(
 }
 
 fn renew_batch_lease(db: &Database, batch: &ClaimedBatch) -> anyhow::Result<()> {
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             let lease_modifier = format!("+{TASK_LEASE_DURATION_SECS} seconds");
             let task_updated = conn.execute(
@@ -3046,7 +3291,7 @@ fn check_v2_declaration_inputs_in_tx(
 
 #[allow(dead_code)]
 fn publish_batch_in_tx(
-    conn: &Connection,
+    conn: &mut Connection,
     batch: &ClaimedBatch,
     plan: &EvaluationPlan,
 ) -> anyhow::Result<Option<String>> {
@@ -3055,7 +3300,7 @@ fn publish_batch_in_tx(
 }
 
 fn publish_batch_in_tx_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     batch: &ClaimedBatch,
     plan: &EvaluationPlan,
     control: &mut Option<&mut dyn GraphWorkControl>,
@@ -3076,11 +3321,12 @@ fn publish_batch_in_tx_with_control(
     }
     for edge in &plan.edge_declaration_guards {
         let current_edge = load_edge_by_id(conn, &edge.project_id, &edge.id)?;
-        anyhow::ensure!(
-            current_edge.as_ref() == Some(edge),
-            "NEX_INCREMENTAL_FRESHNESS_EDGE_CHANGED: '{}' changed after evaluation",
-            edge.id
-        );
+        if current_edge.as_ref() != Some(edge) {
+            return Err(publish_guard_conflict(format!(
+                "{GUARD_EDGE_CHANGED_PREFIX}'{}' changed after evaluation",
+                edge.id
+            )));
+        }
     }
     for guard in &plan.source_state_guards {
         let current = if let Some(control) = control.as_deref_mut() {
@@ -3099,11 +3345,12 @@ fn publish_batch_in_tx_with_control(
                 &guard.edge,
             )?
         };
-        anyhow::ensure!(
-            current == guard.state,
-            "NEX_INCREMENTAL_FRESHNESS_SOURCE_CHANGED: '{}' changed after evaluation",
-            guard.edge.source_object_identity
-        );
+        if current != guard.state {
+            return Err(publish_guard_conflict(format!(
+                "{GUARD_SOURCE_CHANGED_PREFIX}'{}' changed after evaluation",
+                guard.edge.source_object_identity
+            )));
+        }
     }
     // The guards re-read inside the publish transaction; the anchors share
     // one Scope read.
@@ -3115,19 +3362,21 @@ fn publish_batch_in_tx_with_control(
             &guard.source_object_identity,
             &mut shared_scope,
         )?;
-        anyhow::ensure!(
-            current == guard.revision_token,
-            "NEX_INCREMENTAL_FRESHNESS_TYPED_SOURCE_CHANGED: '{}' changed after evaluation",
-            guard.source_object_identity
-        );
+        if current != guard.revision_token {
+            return Err(publish_guard_conflict(format!(
+                "{GUARD_TYPED_SOURCE_CHANGED_PREFIX}'{}' changed after evaluation",
+                guard.source_object_identity
+            )));
+        }
     }
     for guard in &plan.producer_epoch_guards {
         check_cycle_control(control, GraphWorkStage::Publish)?;
         let current = edge_producer_epoch_matches(conn, &guard.edge, &batch.semantic_epoch_id)?;
-        anyhow::ensure!(
-            current == guard.matched,
-            "NEX_SEMANTIC_EPOCH_CHANGED: Edge producer Epoch changed before publication"
-        );
+        if current != guard.matched {
+            return Err(publish_guard_conflict(
+                GUARD_PRODUCER_EPOCH_CHANGED_MESSAGE.to_owned(),
+            ));
+        }
     }
     check_cycle_control(control, GraphWorkStage::Publish)?;
     // D2 is shadow-only: drift in the selected V2 head/key/state snapshot is
@@ -3422,8 +3671,8 @@ fn requeue_after_failure(
     db: &Database,
     batch: &ClaimedBatch,
     error: &anyhow::Error,
-) -> anyhow::Result<()> {
-    db.with_conn(|conn| {
+) -> anyhow::Result<RequeueOutcome> {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             let message = format!("{error:#}");
             let attempt_count: i64 = conn.query_row(
@@ -3434,7 +3683,24 @@ fn requeue_after_failure(
                 |row| row.get(0),
             )?;
             let terminal = attempt_count >= MAX_ATTEMPTS_PER_BATCH;
-            let failure_code = if terminal {
+            // Only an unwrapped publication guard race on the last Attempt of a
+            // non-idle batch, with evidence of a foreground write during that
+            // Attempt, closes the Run instead of dead-lettering it (DR-JF-9).
+            // The classification is the crate's private guard type, never
+            // message text. The evidence is the Change Feed head having moved
+            // since this Attempt was claimed: a foreground write that changes
+            // a guarded Source commits its Feed event in the same transaction.
+            // Without it (a deterministic evaluation/publication mismatch, or
+            // a write the Feed does not record) the failure keeps the
+            // dead-letter and recovery path, so it stays visible and the number
+            // of closed Runs is bounded by the number of Feed events.
+            let contended = terminal
+                && !batch.idle_checkpoint
+                && is_publish_guard_race(error)
+                && current_feed_head(conn, &batch.project_id)? > batch.feed_head_at_claim;
+            let failure_code = if contended {
+                PUBLISH_CONTENDED
+            } else if terminal {
                 "NEX_INCREMENTAL_FRESHNESS_RETRY_EXHAUSTED"
             } else {
                 "NEX_INCREMENTAL_FRESHNESS_RETRYABLE"
@@ -3483,7 +3749,7 @@ fn requeue_after_failure(
                 )?
             };
             if attempt_updated == 0 {
-                return Ok(());
+                return Ok(RequeueOutcome::NotApplied);
             }
             let task_status = if terminal { "failed" } else { "queued" };
             let task_updated = if let Some(lifecycle_at) = lifecycle_at.as_deref() {
@@ -3555,7 +3821,26 @@ fn requeue_after_failure(
                 cursor_updated == 1,
                 "NEX_INCREMENTAL_FRESHNESS_LEASE_LOST: failed Attempt lost its cursor reservation"
             );
-            Ok(())
+            if contended {
+                // Return the sealed range without acknowledging it, in the same
+                // transaction that closed the Run, so a crash cannot leave a
+                // failed Run holding a reservation that nothing releases. The
+                // reservation identity is the same one the UPDATE above matched.
+                release_cursor_reservation_in_tx(
+                    conn,
+                    &batch.project_id,
+                    CURSOR_CONSUMER_ID,
+                    &batch.run_id,
+                    &batch.semantic_epoch_id,
+                    batch.through_sequence_inclusive,
+                )?;
+                return Ok(RequeueOutcome::ContendedRunClosed);
+            }
+            Ok(if terminal {
+                RequeueOutcome::Terminal
+            } else {
+                RequeueOutcome::Retryable
+            })
         })
     })
 }
@@ -3642,6 +3927,18 @@ fn source_identity_for_event(
         // one, so the event is accepted and attributed to nothing.
         "scene-body-declaration" => {
             required("sceneId")?;
+            None
+        }
+        // Until ERM PR 3 makes dependent proposals the Source of rule
+        // application, no Dependency, Revision or Index reads this known kind.
+        "identity-correction-rule" => {
+            required("ruleId")?;
+            None
+        }
+        // Application records are review metadata. No Dependency, Revision or
+        // Index reads them as a Source.
+        "identity-correction-application" => {
+            required("applicationId")?;
             None
         }
         "temporal-projection" => Some(format!("projection:{}", required("projectionId")?)),
@@ -4611,6 +4908,11 @@ mod tests {
 
     fn held_project_fixture_db() -> Database {
         let db = fixture_db();
+        seed_held_project(&db);
+        db
+    }
+
+    fn seed_held_project(db: &Database) {
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO projects (id, title) VALUES (?1, 'Held project')",
@@ -4677,7 +4979,6 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })
         .expect("seed held-project fixture");
-        db
     }
 
     fn empty_held_project_fixture_db() -> Database {
@@ -4863,6 +5164,28 @@ mod tests {
             .collect()
     }
 
+    /// 陽性の対照（DR-DBC-5。`write_clock::tests::idle_freshness_cycles_do_not_advance_the_clock`
+    /// の「idle の cycle は seq を進めない」が空振りでないことの確認）：仕事がある cycle
+    /// （Feed の先頭に zero-width の checkpoint を書く）は、同じ DB の seq を進める。
+    #[test]
+    fn a_freshness_cycle_with_work_advances_the_write_clock() {
+        let db = rotated_idle_checkpoint_db();
+        let before = db.with_conn(crate::read_db_clock).expect("clock");
+        let outcome = run_incremental_freshness_cycle(&db).expect("cycle with work");
+        assert!(matches!(
+            outcome,
+            IncrementalFreshnessCycleOutcome::Processed(_)
+        ));
+        let after = db.with_conn(crate::read_db_clock).expect("clock");
+        assert_eq!(after.lineage, before.lineage);
+        assert!(
+            after.seq > before.seq,
+            "a cycle that writes must move the clock ({} -> {})",
+            before.seq,
+            after.seq
+        );
+    }
+
     #[test]
     fn idle_current_epoch_checkpoint_after_epoch_rotation_is_not_idle() {
         let db = rotated_idle_checkpoint_db();
@@ -5010,7 +5333,7 @@ mod tests {
         ));
 
         let readiness = db
-            .with_conn(|conn| inspect_project_cutover_readiness(conn, PROJECT_ID))
+            .with_conn_mut(|conn| inspect_project_cutover_readiness(conn, PROJECT_ID))
             .expect("inspect current-Epoch readiness after idle checkpoint");
         assert_eq!(
             readiness.incremental_runtime.state,
@@ -5037,7 +5360,7 @@ mod tests {
         ));
 
         let readiness = db
-            .with_conn(|conn| inspect_project_cutover_readiness(conn, PROJECT_ID))
+            .with_conn_mut(|conn| inspect_project_cutover_readiness(conn, PROJECT_ID))
             .expect("inspect current-Epoch readiness after future lifecycle checkpoint");
         assert_eq!(
             readiness.incremental_runtime.state,
@@ -5076,7 +5399,7 @@ mod tests {
 
     fn reserve_claimed_idle_checkpoint(db: &Database) -> ClaimedBatch {
         let reservation = db
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 with_immediate_transaction(conn, |conn| reserve_or_resume_batch_in_tx(conn, None))
             })
             .expect("reserve idle checkpoint for recovery fixture");
@@ -5179,7 +5502,7 @@ mod tests {
                     && summary.through_sequence_inclusive == 1
         ));
 
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             let readiness = inspect_project_cutover_readiness(conn, PROJECT_ID)?;
             assert_eq!(
                 readiness.incremental_runtime.reasons,
@@ -5237,7 +5560,7 @@ mod tests {
             second,
             IncrementalFreshnessCycleOutcome::Processed(_)
         ));
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             let mut rows = conn.prepare(
                 "SELECT attempt_number, status, completed_at, failure_code,
                         retry_disposition, policy_version, next_attempt_at
@@ -5282,6 +5605,7 @@ mod tests {
             assert_eq!(attempts[2].4, None);
             assert_eq!(attempts[2].5, None);
             assert_eq!(attempts[2].6, None);
+            drop(rows);
             let readiness = inspect_project_cutover_readiness(conn, PROJECT_ID)?;
             assert_eq!(
                 readiness.incremental_runtime.reasons,
@@ -5330,7 +5654,7 @@ mod tests {
             IncrementalFreshnessCycleOutcome::Processed(_)
         ));
 
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             let mut rows = conn.prepare(
                 "SELECT attempt_number, status, started_at, completed_at, next_attempt_at
                    FROM narrative_extraction_attempts
@@ -5368,6 +5692,7 @@ mod tests {
                     "failed Attempt timestamps must be monotonic: {attempt:?}"
                 );
             }
+            drop(rows);
             let readiness = inspect_project_cutover_readiness(conn, PROJECT_ID)?;
             assert_eq!(
                 readiness.incremental_runtime.reasons,
@@ -6018,7 +6343,7 @@ mod tests {
             })
             .expect("mutate idle checkpoint publish authority");
             let error = db
-                .with_conn(|conn| {
+                .with_conn_mut(|conn| {
                     with_immediate_transaction(conn, |conn| {
                         publish_batch_in_tx(conn, &batch, &EvaluationPlan::empty())
                     })
@@ -6065,7 +6390,7 @@ mod tests {
 
     fn reserve_and_evaluate_batch(db: &Database) -> (ClaimedBatch, EvaluationPlan) {
         let reservation = db
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 with_immediate_transaction(conn, |conn| reserve_or_resume_batch_in_tx(conn, None))
             })
             .expect("reserve deterministic Feed range");
@@ -6530,6 +6855,856 @@ mod tests {
         .expect("inspect rolled-back publication");
     }
 
+    /// Make the foreground write that races the next cycle of `db`: bump the
+    /// Scene's version after the evaluation read it, before publication.
+    fn arm_scene_publish_race(db: &Database) -> publish_race_for_test::ArmedPublishRace {
+        publish_race_for_test::arm(db, |db| {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE tree_nodes SET version = version + 1
+                      WHERE id = ?1 AND project_id = ?2",
+                    params![SCENE_ID, PROJECT_ID],
+                )?;
+                Ok(())
+            })
+            .expect("foreground write between evaluation and publication");
+        })
+    }
+
+    fn latest_attempt(db: &Database) -> (String, Option<String>, Option<String>) {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT status, failure_code, retry_disposition
+                   FROM narrative_extraction_attempts
+                  ORDER BY rowid DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .expect("latest Freshness Attempt")
+    }
+
+    fn freshness_cursor(db: &Database) -> (i64, Option<String>) {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT acknowledged_through_sequence, active_run_id
+                   FROM narrative_change_cursors
+                  WHERE project_id = ?1 AND consumer_id = ?2",
+                params![PROJECT_ID, CURSOR_CONSUMER_ID],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .expect("Freshness cursor")
+    }
+
+    #[test]
+    fn identity_correction_rule_event_advances_freshness_cursor() {
+        let db = fixture_db();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_entries (id, project_id, type, name)
+                 VALUES ('entry-freshness-rule', ?1, 'character', 'Freshness rule target')",
+                [PROJECT_ID],
+            )?;
+            Ok(())
+        })
+        .expect("seed the identity correction target");
+
+        let authority = crate::agent_writes::RendererCanonicalWriteContext {
+            request_id: "freshness-identity-rule-request".to_owned(),
+            event_uid: "freshness-identity-rule-event".to_owned(),
+            authority_session_id: None,
+            origin: super::super::change_feed::NarrativeChangeOrigin::Human,
+            authority_route: "human-direct".to_owned(),
+            caller: "human-ui".to_owned(),
+            controls: [
+                "runtime-policy",
+                "actor-context",
+                "typed-writer",
+                "occ",
+                "change-event",
+                "change-feed",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            provenance: None,
+            writes_authority_protected_field: false,
+            original_transaction_id: None,
+            undo_journal_id: None,
+            context_mode: None,
+            icon: None,
+            children_budget: None,
+            notes: None,
+            canonical_payload: None,
+        };
+        run_incremental_freshness_cycle(&db).expect("the fixture's own events are processed first");
+        let freshness_before = consumer_freshness_rows(&db);
+        assert!(!freshness_before.is_empty(), "the fixture has Consumer freshness rows to compare");
+        crate::change_events::with_renderer_authority_context(
+            json!({"authorityRoute":"human-direct", "caller":"human-ui"}),
+            || {
+                crate::identity_correction::create_rule_revision(
+                    &db,
+                    crate::identity_correction::RuleRevisionPayload {
+                        project_id: PROJECT_ID.to_owned(),
+                        fields: crate::identity_correction::RuleRevisionFields {
+                            kind: "must-link-surface".to_owned(),
+                            scope_kind: "exact".to_owned(),
+                            scope_scene_id: Some(SCENE_ID.to_owned()),
+                            surface_text: Some("Freshness target".to_owned()),
+                            entry_id: Some("entry-freshness-rule".to_owned()),
+                            other_entry_id: None,
+                            canonical_name: None,
+                            keep_previous_as_alias: None,
+                            reason: None,
+                        },
+                        context: crate::identity_correction::RuleRevisionWriteContext {
+                            session_id: "freshness-identity-rule-session".to_owned(),
+                        },
+                    },
+                    authority,
+                )
+            },
+        )
+        .expect("write an identity correction rule revision");
+
+        let outcome = run_incremental_freshness_cycle(&db)
+            .expect("cycle accepts identity correction rule events");
+        let IncrementalFreshnessCycleOutcome::Processed(summary) = outcome else {
+            panic!("the rule event should be processed: {outcome:?}");
+        };
+        assert_eq!(summary.through_sequence_inclusive, 2);
+        assert_eq!(freshness_cursor(&db), (2, None), "the cursor acknowledges the rule event");
+        assert_eq!(
+            consumer_freshness_rows(&db),
+            freshness_before,
+            "a rule revision has no Source yet, so no Consumer's freshness changes (ERM PR 3 revisits)"
+        );
+    }
+
+    fn consumer_freshness_rows(db: &Database) -> Vec<String> {
+        db.with_conn(|conn| {
+            // Every column, so a change to any of them (epoch, run, time) fails.
+            let mut statement = conn.prepare(
+                "SELECT * FROM narrative_consumer_freshness ORDER BY consumer_kind, consumer_key",
+            )?;
+            let columns = statement.column_count();
+            let rows = statement
+                .query_map([], |row| {
+                    (0..columns)
+                        .map(|index| row.get_ref(index).map(|value| format!("{value:?}")))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map(|values| values.join("|"))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .expect("read consumer freshness rows")
+    }
+
+    #[test]
+    fn publish_race_is_a_typed_durable_requeue_and_the_next_cycle_publishes() {
+        let db = fixture_db();
+        let _race = arm_scene_publish_race(&db);
+        let error =
+            run_incremental_freshness_cycle(&db).expect_err("a raced publication never commits");
+        let requeued = error
+            .downcast_ref::<IncrementalFreshnessCycleRequeued>()
+            .unwrap_or_else(|| panic!("a publish race must be the typed requeue: {error:#}"));
+        assert!(
+            requeued
+                .to_string()
+                .contains("NEX_INCREMENTAL_FRESHNESS_SOURCE_CHANGED"),
+            "the guard's message is kept: {requeued}"
+        );
+        assert_eq!(requeued.project_id(), PROJECT_ID);
+        assert_eq!(requeued.through_sequence_inclusive(), 1);
+        assert_eq!(
+            latest_attempt(&db),
+            (
+                "failed".to_owned(),
+                Some("NEX_INCREMENTAL_FRESHNESS_RETRYABLE".to_owned()),
+                Some("retryable".to_owned()),
+            ),
+            "the requeue is durable before the typed result is returned"
+        );
+        assert_eq!(
+            freshness_cursor(&db),
+            (0, Some(requeued.run_id().to_owned())),
+            "the range stays reserved for the same Run"
+        );
+
+        let outcome =
+            run_incremental_freshness_cycle(&db).expect("the next cycle resumes the range");
+        let IncrementalFreshnessCycleOutcome::Processed(summary) = outcome else {
+            panic!("the next cycle must publish the requeued range: {outcome:?}");
+        };
+        assert_eq!(summary.run_id, requeued.run_id());
+        assert_eq!(freshness_cursor(&db), (1, None), "the cursor advances");
+    }
+
+    /// Append one more canonical Feed event on the fixture Scene, as a real
+    /// foreground save does in the same transaction as its Source write.
+    fn append_scene_feed_event(conn: &Connection, sequence: i64) -> anyhow::Result<()> {
+        conn.execute(
+            "INSERT INTO change_events
+                (event_uid, project_id, scene_id, domain, op_type, entity_type, entity_id,
+                 payload, session_id, sequence, timestamp, prev_hash, hash)
+             VALUES (?1, ?2, ?3, 'scene', 'scene.update', 'scene', ?3,
+                     '{}', 'c2-1-phase-cas', ?4, 1787078400000, 'fixture-prev', 'fixture-hash')",
+            params![format!("canonical-feed-{sequence}"), PROJECT_ID, SCENE_ID, sequence],
+        )?;
+        conn.execute(
+            "INSERT INTO narrative_change_transactions
+                (id, project_id, request_id, source_domain, source_change_event_uid,
+                 source_change_event_sequence, cause_kind, origin, application_ids_json,
+                 payload_digest, created_at)
+             VALUES (?1, ?2, ?3, 'scene.update', ?4, ?5, 'forward', 'human', '[]', ?6, ?7)",
+            params![
+                format!("transaction-feed-{sequence}"),
+                PROJECT_ID,
+                format!("request-feed-{sequence}"),
+                format!("canonical-feed-{sequence}"),
+                sequence,
+                format!("sha256:feed-{sequence}-payload"),
+                OCCURRED_AT,
+            ],
+        )?;
+        conn.execute(
+            r#"INSERT INTO narrative_change_events
+                (id, project_id, transaction_id, canonical_change_event_uid,
+                 canonical_sequence, event_ordinal, object_key_json, change_kind,
+                 mutation_kind, before_version, before_digest, after_version,
+                 after_digest, changed_paths_json, text_impact_json,
+                 structural_impact_json, occurred_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 'content', 'update',
+                     1, 'sha256:before', 2, ?7, '["/content"]',
+                     '{"normalizerVersion":"gdx-canonical-text/1"}', NULL, ?8)"#,
+            params![
+                format!("event-feed-{sequence}"),
+                PROJECT_ID,
+                format!("transaction-feed-{sequence}"),
+                format!("canonical-feed-{sequence}"),
+                sequence,
+                format!(r#"{{"kind":"scene","sceneId":"{SCENE_ID}"}}"#),
+                format!("sha256:feed-{sequence}-after"),
+                OCCURRED_AT,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The foreground write that races the next cycle, recorded in the Change
+    /// Feed like a real save: bump the Scene's version and append a Feed event.
+    fn arm_scene_publish_race_with_feed_write(
+        db: &Database,
+    ) -> publish_race_for_test::ArmedPublishRace {
+        publish_race_for_test::arm(db, |db| {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE tree_nodes SET version = version + 1
+                      WHERE id = ?1 AND project_id = ?2",
+                    params![SCENE_ID, PROJECT_ID],
+                )?;
+                let head = current_feed_head(conn, PROJECT_ID)?;
+                append_scene_feed_event(conn, head + 1)?;
+                Ok(())
+            })
+            .expect("foreground write with a Feed event between evaluation and publication");
+        })
+    }
+
+    /// Lose the publication race on the first `attempts` Attempts of one
+    /// batch; each is a typed, durable requeue of the same Run.
+    fn lose_race_as_requeue(db: &Database, attempts: i64) {
+        for attempt in 1..=attempts {
+            let _race = arm_scene_publish_race(db);
+            let error = run_incremental_freshness_cycle(db).expect_err("raced publication");
+            assert!(
+                error
+                    .downcast_ref::<IncrementalFreshnessCycleRequeued>()
+                    .is_some(),
+                "attempt {attempt} is still retryable: {error:#}"
+            );
+        }
+    }
+
+    /// The last Attempt of a batch loses the race to a foreground write that
+    /// advanced the Change Feed: the Run is closed and the typed contended
+    /// result is returned.
+    fn lose_race_on_last_attempt(db: &Database) -> IncrementalFreshnessCycleContended {
+        lose_race_as_requeue(db, MAX_ATTEMPTS_PER_BATCH - 1);
+        let _race = arm_scene_publish_race_with_feed_write(db);
+        let error = run_incremental_freshness_cycle(db).expect_err("raced last attempt");
+        assert!(
+            error
+                .downcast_ref::<IncrementalFreshnessCycleRequeued>()
+                .is_none(),
+            "the closed Run is never reported as a requeue: {error:#}"
+        );
+        error
+            .downcast_ref::<IncrementalFreshnessCycleContended>()
+            .unwrap_or_else(|| panic!("a raced last attempt must be the typed result: {error:#}"))
+            .clone()
+    }
+
+    /// Freshness Runs in creation order: (status, terminal reason code).
+    fn freshness_runs(db: &Database) -> Vec<(String, Option<String>)> {
+        db.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT status, terminal_reason_code
+                   FROM narrative_extraction_runs
+                  WHERE consumer_id = ?1
+                  ORDER BY rowid",
+            )?;
+            let rows = statement
+                .query_map([CURSOR_CONSUMER_ID], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .expect("Freshness Runs")
+    }
+
+    fn freshness_attempt_count(db: &Database) -> i64 {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM narrative_extraction_attempts attempt
+                   JOIN narrative_extraction_tasks task ON task.id = attempt.task_id
+                   JOIN narrative_extraction_runs run ON run.id = task.run_id
+                  WHERE run.consumer_id = ?1",
+                [CURSOR_CONSUMER_ID],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("Freshness Attempt count")
+    }
+
+    const CONTENDED_CODE: &str = "NEX_INCREMENTAL_FRESHNESS_PUBLISH_CONTENDED";
+    const EXHAUSTED_CODE: &str = "NEX_INCREMENTAL_FRESHNESS_RETRY_EXHAUSTED";
+
+    #[test]
+    fn publish_race_on_the_last_attempt_closes_the_run_and_returns_the_reservation() {
+        let db = fixture_db();
+        let contended = lose_race_on_last_attempt(&db);
+        assert!(
+            contended
+                .to_string()
+                .contains("NEX_INCREMENTAL_FRESHNESS_SOURCE_CHANGED"),
+            "the guard's message is kept: {contended}"
+        );
+        assert_eq!(contended.project_id(), PROJECT_ID);
+        assert_eq!(contended.through_sequence_inclusive(), 1);
+        assert_eq!(
+            latest_attempt(&db),
+            (
+                "failed".to_owned(),
+                Some(CONTENDED_CODE.to_owned()),
+                Some("terminal".to_owned()),
+            )
+        );
+        db.with_conn(|conn| {
+            let (task_status, next_attempt_at): (String, Option<String>) = conn.query_row(
+                "SELECT task.status, attempt.next_attempt_at
+                   FROM narrative_extraction_tasks task
+                   JOIN narrative_extraction_attempts attempt ON attempt.task_id = task.id
+                  WHERE task.run_id = ?1
+                  ORDER BY attempt.attempt_number DESC LIMIT 1",
+                [contended.run_id()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(task_status, "failed");
+            assert_eq!(next_attempt_at, None, "a terminal Attempt has no next time");
+            let (reserved, lease_owner, last_error): (Option<i64>, Option<String>, Option<String>) =
+                conn.query_row(
+                    "SELECT reserved_through_sequence, lease_owner, last_error
+                       FROM narrative_change_cursors
+                      WHERE project_id = ?1 AND consumer_id = ?2",
+                    params![PROJECT_ID, CURSOR_CONSUMER_ID],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+            assert_eq!(reserved, None);
+            assert_eq!(lease_owner, None);
+            assert!(
+                last_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("SOURCE_CHANGED")),
+                "the cursor keeps the last error: {last_error:?}"
+            );
+            Ok(())
+        })
+        .expect("inspect the closed Run");
+        assert_eq!(
+            freshness_runs(&db),
+            vec![("failed".to_owned(), Some(CONTENDED_CODE.to_owned()))],
+            "the Run is failed with the contended reason, not a dead-letter"
+        );
+        assert_eq!(
+            freshness_cursor(&db),
+            (0, None),
+            "the range is returned, not acknowledged and not skipped"
+        );
+    }
+
+    #[test]
+    fn a_contended_run_is_replaced_and_the_next_cycle_publishes_the_range() {
+        let db = fixture_db();
+        let contended = lose_race_on_last_attempt(&db);
+        let outcome = run_incremental_freshness_cycle(&db)
+            .expect("once the writes stop the next cycle catches up");
+        let IncrementalFreshnessCycleOutcome::Processed(summary) = outcome else {
+            panic!("the next cycle must publish the returned range: {outcome:?}");
+        };
+        assert_ne!(summary.run_id, contended.run_id(), "a new Run owns it");
+        assert_eq!(summary.from_sequence_exclusive, 0);
+        assert_eq!(
+            summary.through_sequence_inclusive, 2,
+            "the new Run also covers the foreground write's Feed event"
+        );
+        assert_eq!(freshness_cursor(&db), (2, None), "the cursor advances");
+        let runs = freshness_runs(&db);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].1.as_deref(), Some(CONTENDED_CODE));
+        assert_eq!(runs[1].0, "completed");
+    }
+
+    #[test]
+    fn repeated_contention_keeps_replacing_runs_and_catches_up_when_the_writes_stop() {
+        let db = fixture_db();
+        let first = lose_race_on_last_attempt(&db);
+        let second = lose_race_on_last_attempt(&db);
+        assert_ne!(first.run_id(), second.run_id());
+        assert_eq!(freshness_cursor(&db), (0, None));
+        let outcome = run_incremental_freshness_cycle(&db).expect("writes have stopped");
+        assert!(
+            matches!(outcome, IncrementalFreshnessCycleOutcome::Processed(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(freshness_cursor(&db), (3, None));
+        let runs = freshness_runs(&db);
+        assert_eq!(runs.len(), 3, "{runs:?}");
+        assert!(
+            runs.iter()
+                .all(|(_, reason)| reason.as_deref() != Some(EXHAUSTED_CODE)),
+            "contention never dead-letters: {runs:?}"
+        );
+        assert_eq!(
+            freshness_attempt_count(&db),
+            2 * MAX_ATTEMPTS_PER_BATCH + 1,
+            "three Attempts per contended Run, then one that publishes"
+        );
+    }
+
+    #[test]
+    fn a_contended_close_defers_its_project_so_another_project_progresses() {
+        let db = fixture_db();
+        lose_race_on_last_attempt(&db);
+        // The other project's only pending event is later in the Feed than the
+        // contended project's range, so ordering by the oldest pending
+        // sequence alone would pick the contended project first every time.
+        seed_held_project(&db);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE narrative_change_events SET canonical_sequence = 10
+                  WHERE project_id = ?1",
+                [HELD_PROJECT_ID],
+            )?;
+            conn.execute(
+                "UPDATE narrative_change_transactions SET source_change_event_sequence = 10
+                  WHERE project_id = ?1",
+                [HELD_PROJECT_ID],
+            )?;
+            conn.execute(
+                "UPDATE change_events SET sequence = 10 WHERE project_id = ?1",
+                [HELD_PROJECT_ID],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .expect("move the other project's event after the contended range");
+        // Contention keeps going: the next race is armed, yet the other
+        // project is served first and the contended one right after.
+        let mut order = Vec::new();
+        let _race = arm_scene_publish_race_with_feed_write(&db);
+        for _ in 0..2 {
+            let IncrementalFreshnessCycleOutcome::Processed(summary) =
+                run_incremental_freshness_cycle(&db).expect("both projects stay runnable")
+            else {
+                panic!("a pending project must be processed");
+            };
+            order.push(summary.project_id);
+        }
+        assert_eq!(
+            order,
+            vec![HELD_PROJECT_ID.to_owned(), PROJECT_ID.to_owned()],
+            "the other project progresses before the project that just closed contended"
+        );
+        assert!(matches!(
+            run_incremental_freshness_cycle(&db).expect("drained"),
+            IncrementalFreshnessCycleOutcome::Idle
+        ));
+    }
+
+    #[test]
+    fn a_last_attempt_guard_race_without_a_feed_advance_keeps_the_dead_letter_path() {
+        let db = fixture_db();
+        lose_race_as_requeue(&db, MAX_ATTEMPTS_PER_BATCH - 1);
+        // The Source changed but the Change Feed did not move: a deterministic
+        // evaluation/publication mismatch looks like this, so it must stay
+        // visible instead of becoming an unbounded stream of closed Runs.
+        let _race = arm_scene_publish_race(&db);
+        let error = run_incremental_freshness_cycle(&db).expect_err("raced last attempt");
+        assert!(
+            error
+                .downcast_ref::<IncrementalFreshnessCycleContended>()
+                .is_none()
+                && error
+                    .downcast_ref::<IncrementalFreshnessCycleRequeued>()
+                    .is_none(),
+            "no Feed advance, no contended close: {error:#}"
+        );
+        assert!(format!("{error:#}").contains("NEX_INCREMENTAL_FRESHNESS_SOURCE_CHANGED"));
+        assert_eq!(
+            latest_attempt(&db),
+            (
+                "failed".to_owned(),
+                Some(EXHAUSTED_CODE.to_owned()),
+                Some("terminal".to_owned()),
+            )
+        );
+        assert_eq!(
+            freshness_runs(&db),
+            vec![("failed".to_owned(), Some(EXHAUSTED_CODE.to_owned()))]
+        );
+        let (_, active_run_id) = freshness_cursor(&db);
+        assert!(active_run_id.is_some(), "a dead-letter keeps its reservation");
+        assert!(matches!(
+            run_incremental_freshness_cycle(&db).expect("a dead-letter is idle"),
+            IncrementalFreshnessCycleOutcome::Idle
+        ));
+    }
+
+    #[test]
+    fn a_feed_write_before_the_last_attempt_is_not_evidence_for_that_attempt() {
+        let db = fixture_db();
+        // A Feed event lands between attempts 1 and 2, then the Source changes
+        // without a new Feed event on the last attempt: the head moved before
+        // that Attempt was claimed, so it does not count for it.
+        {
+            let _race = arm_scene_publish_race_with_feed_write(&db);
+            let error = run_incremental_freshness_cycle(&db).expect_err("attempt 1");
+            assert!(error
+                .downcast_ref::<IncrementalFreshnessCycleRequeued>()
+                .is_some());
+        }
+        lose_race_as_requeue(&db, MAX_ATTEMPTS_PER_BATCH - 2);
+        let _race = arm_scene_publish_race(&db);
+        let error = run_incremental_freshness_cycle(&db).expect_err("raced last attempt");
+        assert!(
+            error
+                .downcast_ref::<IncrementalFreshnessCycleContended>()
+                .is_none(),
+            "{error:#}"
+        );
+        assert_eq!(
+            freshness_runs(&db),
+            vec![("failed".to_owned(), Some(EXHAUSTED_CODE.to_owned()))]
+        );
+    }
+
+    #[test]
+    fn a_last_attempt_failure_that_is_not_a_guard_race_stays_a_dead_letter() {
+        struct StopAtPublish;
+        impl GraphWorkControl for StopAtPublish {
+            fn check(&mut self, stage: GraphWorkStage) -> anyhow::Result<()> {
+                anyhow::ensure!(
+                    stage != GraphWorkStage::Publish,
+                    "NEX_VALIDATION_TERMINATED:workspace-transition-in-progress"
+                );
+                Ok(())
+            }
+        }
+        let db = fixture_db();
+        lose_race_as_requeue(&db, MAX_ATTEMPTS_PER_BATCH - 1);
+        let mut control = StopAtPublish;
+        let error = db
+            .with_background_connection_priority(|| {
+                run_serialized_cycle_with_control(&db, None, Some(&mut control))
+            })
+            .expect_err("a lifecycle stop on the last attempt fails the cycle");
+        assert!(format!("{error:#}").contains("NEX_VALIDATION_TERMINATED"));
+        assert!(
+            error
+                .downcast_ref::<IncrementalFreshnessCycleContended>()
+                .is_none()
+                && error
+                    .downcast_ref::<IncrementalFreshnessCycleRequeued>()
+                    .is_none(),
+            "only a guard race is typed: {error:#}"
+        );
+        assert_eq!(
+            latest_attempt(&db),
+            (
+                "failed".to_owned(),
+                Some(EXHAUSTED_CODE.to_owned()),
+                Some("terminal".to_owned()),
+            )
+        );
+        assert_eq!(
+            freshness_runs(&db),
+            vec![("failed".to_owned(), Some(EXHAUSTED_CODE.to_owned()))]
+        );
+        let run_id = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT active_run_id FROM narrative_change_cursors
+                      WHERE project_id = ?1 AND consumer_id = ?2",
+                    params![PROJECT_ID, CURSOR_CONSUMER_ID],
+                    |row| row.get::<_, Option<String>>(0),
+                )?)
+            })
+            .expect("cursor reservation");
+        assert!(run_id.is_some(), "a dead-letter keeps its reservation");
+        assert!(matches!(
+            run_incremental_freshness_cycle(&db).expect("a dead-letter is idle"),
+            IncrementalFreshnessCycleOutcome::Idle
+        ));
+    }
+
+    #[test]
+    fn a_wrapped_guard_error_on_the_last_attempt_is_not_a_contended_close() {
+        let db = fixture_db();
+        lose_race_as_requeue(&db, MAX_ATTEMPTS_PER_BATCH - 1);
+        let reservation = db
+            .with_conn_mut(|conn| {
+                with_immediate_transaction(conn, |conn| reserve_or_resume_batch_in_tx(conn, None))
+            })
+            .expect("resume the requeued range");
+        let ReservationOutcome::Claimed(batch) = reservation else {
+            panic!("the requeued range must be claimed again");
+        };
+        db.with_conn(|conn| append_scene_feed_event(conn, 2))
+            .expect("a foreground write advances the Feed after the claim");
+        let wrapped = publish_guard_conflict(
+            "NEX_INCREMENTAL_FRESHNESS_SOURCE_CHANGED: 'x' changed after evaluation".to_owned(),
+        )
+        .context("NEX_DB_TRANSACTION_CLEANUP_UNPROVEN: rollback did not restore autocommit");
+        assert_eq!(
+            requeue_after_failure(&db, &batch, &wrapped).expect("requeue"),
+            RequeueOutcome::Terminal,
+            "a guard error that a failed cleanup wrapped stays on the recovery path"
+        );
+        assert_eq!(
+            freshness_runs(&db),
+            vec![("failed".to_owned(), Some(EXHAUSTED_CODE.to_owned()))]
+        );
+    }
+
+    #[test]
+    fn a_last_attempt_guard_race_that_another_owner_ended_is_not_a_contended_close() {
+        let db = fixture_db();
+        lose_race_as_requeue(&db, MAX_ATTEMPTS_PER_BATCH - 1);
+        let _race = publish_race_for_test::arm(&db, |db| {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE tree_nodes SET version = version + 1
+                      WHERE id = ?1 AND project_id = ?2",
+                    params![SCENE_ID, PROJECT_ID],
+                )?;
+                let head = current_feed_head(conn, PROJECT_ID)?;
+                append_scene_feed_event(conn, head + 1)?;
+                conn.execute(
+                    "UPDATE narrative_extraction_attempts SET status = 'failed'
+                      WHERE status = 'running'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("race the guard and end the Attempt elsewhere");
+        });
+        let error = run_incremental_freshness_cycle(&db).expect_err("raced publication");
+        assert!(format!("{error:#}").contains("NEX_INCREMENTAL_FRESHNESS_SOURCE_CHANGED"));
+        assert!(
+            error
+                .downcast_ref::<IncrementalFreshnessCycleContended>()
+                .is_none()
+                && error
+                    .downcast_ref::<IncrementalFreshnessCycleRequeued>()
+                    .is_none(),
+            "an unapplied requeue is never typed: {error:#}"
+        );
+        assert_eq!(
+            freshness_runs(&db),
+            vec![("running".to_owned(), None)],
+            "nothing was closed"
+        );
+    }
+
+    /// The raced cycle is a typed, durable requeue whose message carries
+    /// `code`, and the next cycle publishes the same range.
+    fn assert_requeued_then_published(db: &Database, code: &str) {
+        let error =
+            run_incremental_freshness_cycle(db).expect_err("a raced publication never commits");
+        let requeued = error
+            .downcast_ref::<IncrementalFreshnessCycleRequeued>()
+            .unwrap_or_else(|| panic!("{code} must be the typed requeue: {error:#}"));
+        assert!(
+            requeued.to_string().contains(code),
+            "the {code} guard caught the race: {requeued}"
+        );
+        assert_eq!(
+            latest_attempt(db),
+            (
+                "failed".to_owned(),
+                Some("NEX_INCREMENTAL_FRESHNESS_RETRYABLE".to_owned()),
+                Some("retryable".to_owned()),
+            )
+        );
+        assert_eq!(
+            freshness_cursor(db),
+            (0, Some(requeued.run_id().to_owned()))
+        );
+        let outcome = run_incremental_freshness_cycle(db).expect("the next cycle resumes");
+        assert!(
+            matches!(
+                outcome,
+                IncrementalFreshnessCycleOutcome::Processed(ref summary)
+                    if summary.run_id == requeued.run_id()
+            ),
+            "the next cycle publishes the requeued range: {outcome:?}"
+        );
+        assert_eq!(freshness_cursor(db), (1, None));
+    }
+
+    #[test]
+    fn edge_redeclared_during_publication_is_a_typed_requeue() {
+        let db = fixture_db();
+        let _race = publish_race_for_test::arm(&db, |db| {
+            db.with_conn(|conn| {
+                let replacement_run_id = "consumer-run-c2-1-phase-cas-raced";
+                seed_completed_consumer_run(conn, replacement_run_id)?;
+                conn.execute(
+                    r#"UPDATE narrative_dependency_edges
+                        SET read_set_json = '["v99@2026-08-19T00:00:03.000Z"]',
+                            owning_run_id = ?1
+                      WHERE id = ?2 AND project_id = ?3"#,
+                    params![replacement_run_id, EDGE_ID, PROJECT_ID],
+                )?;
+                Ok(())
+            })
+            .expect("redeclare the Edge between evaluation and publication");
+        });
+        assert_requeued_then_published(&db, "NEX_INCREMENTAL_FRESHNESS_EDGE_CHANGED");
+    }
+
+    #[test]
+    fn producer_epoch_changed_during_publication_is_a_typed_requeue() {
+        let db = fixture_db();
+        let _race = publish_race_for_test::arm(&db, |db| {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE narrative_extraction_runs SET semantic_epoch_id = NULL
+                      WHERE id = ?1 AND project_id = ?2",
+                    params![CONSUMER_RUN_ID, PROJECT_ID],
+                )?;
+                Ok(())
+            })
+            .expect("move the producer Epoch between evaluation and publication");
+        });
+        assert_requeued_then_published(&db, "NEX_SEMANTIC_EPOCH_CHANGED");
+    }
+
+    #[test]
+    fn a_guard_race_whose_attempt_another_owner_ended_is_not_a_requeue() {
+        let db = fixture_db();
+        let _race = publish_race_for_test::arm(&db, |db| {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE tree_nodes SET version = version + 1
+                      WHERE id = ?1 AND project_id = ?2",
+                    params![SCENE_ID, PROJECT_ID],
+                )?;
+                conn.execute(
+                    "UPDATE narrative_extraction_attempts SET status = 'failed'
+                      WHERE status = 'running'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("race the guard and end the Attempt elsewhere");
+        });
+        let error = run_incremental_freshness_cycle(&db).expect_err("raced publication");
+        assert!(format!("{error:#}").contains("NEX_INCREMENTAL_FRESHNESS_SOURCE_CHANGED"));
+        assert!(
+            error
+                .downcast_ref::<IncrementalFreshnessCycleRequeued>()
+                .is_none(),
+            "an unapplied requeue is never reported as one: {error:#}"
+        );
+    }
+
+    #[test]
+    fn only_an_unwrapped_guard_conflict_is_a_publish_race() {
+        let guard = publish_guard_conflict(
+            "NEX_INCREMENTAL_FRESHNESS_TYPED_SOURCE_CHANGED: 'x' changed after evaluation"
+                .to_owned(),
+        );
+        assert!(is_publish_guard_race(&guard));
+        let unproven = publish_guard_conflict(
+            "NEX_INCREMENTAL_FRESHNESS_SOURCE_CHANGED: 'x' changed after evaluation".to_owned(),
+        )
+        .context("NEX_DB_TRANSACTION_CLEANUP_UNPROVEN: rollback did not restore autocommit");
+        assert!(
+            unproven.downcast_ref::<PublishGuardConflict>().is_some(),
+            "downcast_ref alone would see through the cleanup context"
+        );
+        assert!(
+            !is_publish_guard_race(&unproven),
+            "an unproven cleanup stays on the recovery path"
+        );
+        assert!(!is_publish_guard_race(&anyhow::anyhow!(
+            "NEX_INCREMENTAL_FRESHNESS_SOURCE_CHANGED: untyped"
+        )));
+    }
+
+    #[test]
+    fn a_dropped_publish_race_guard_never_fires() {
+        let db = fixture_db();
+        drop(arm_scene_publish_race(&db));
+        let outcome = run_incremental_freshness_cycle(&db).expect("no race after the guard drops");
+        assert!(matches!(
+            outcome,
+            IncrementalFreshnessCycleOutcome::Processed(_)
+        ));
+    }
+
+    #[test]
+    fn a_non_guard_publication_failure_is_not_a_requeue() {
+        struct StopAtPublish;
+        impl GraphWorkControl for StopAtPublish {
+            fn check(&mut self, stage: GraphWorkStage) -> anyhow::Result<()> {
+                anyhow::ensure!(
+                    stage != GraphWorkStage::Publish,
+                    "NEX_VALIDATION_TERMINATED:workspace-transition-in-progress"
+                );
+                Ok(())
+            }
+        }
+        let db = fixture_db();
+        let mut control = StopAtPublish;
+        let error = db
+            .with_background_connection_priority(|| {
+                run_serialized_cycle_with_control(&db, None, Some(&mut control))
+            })
+            .expect_err("a lifecycle stop at publication fails the cycle");
+        assert!(
+            error
+                .downcast_ref::<IncrementalFreshnessCycleRequeued>()
+                .is_none(),
+            "only a publication guard race is a requeue: {error:#}"
+        );
+        assert!(format!("{error:#}").contains("NEX_VALIDATION_TERMINATED"));
+    }
+
     #[test]
     fn publish_rejects_a_scene_source_token_changed_after_evaluation() {
         let db = current_schema_fixture_db();
@@ -6547,7 +7722,7 @@ mod tests {
         .expect("mutate live Source after evaluation");
 
         let error = db
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 with_immediate_transaction(conn, |conn| publish_batch_in_tx(conn, &batch, &plan))
             })
             .expect_err("source CAS must reject a stale evaluation plan");
@@ -6838,7 +8013,7 @@ mod tests {
         .expect("redeclare Dependency Edge after evaluation");
 
         let error = db
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 with_immediate_transaction(conn, |conn| publish_batch_in_tx(conn, &batch, &plan))
             })
             .expect_err("edge CAS must reject a stale evaluation plan");
@@ -6878,7 +8053,7 @@ mod tests {
         .expect("redeclare the reserved Consumer Edge after evaluation");
 
         let error = db
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 with_immediate_transaction(conn, |conn| publish_batch_in_tx(conn, &batch, &plan))
             })
             .expect_err("unknown Consumer Edge CAS must reject a stale plan");
@@ -6902,7 +8077,7 @@ mod tests {
         );
 
         let drift = db
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 with_immediate_transaction(conn, |conn| publish_batch_in_tx(conn, &batch, &plan))
             })
             .expect("a new affected V2 head is drift, not a V1 failure")
@@ -6945,7 +8120,7 @@ mod tests {
         );
 
         let drift = db
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 with_immediate_transaction(conn, |conn| publish_batch_in_tx(conn, &batch, &plan))
             })
             .expect("a changed affected V2 head is drift, not a V1 failure")
@@ -6980,7 +8155,7 @@ mod tests {
         seed_component_shadow_head(&db, PROJECT_ID, CONSUMER_RUN_ID, 0, 1);
 
         let drift = db
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 with_immediate_transaction(conn, |conn| publish_batch_in_tx(conn, &batch, &plan))
             })
             .expect("a new project-wide V2 head is drift, not a V1 failure")
@@ -7012,7 +8187,7 @@ mod tests {
         seed_component_shadow_head(&db, PROJECT_ID, CONSUMER_RUN_ID, 1, 2);
 
         let drift = db
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 with_immediate_transaction(conn, |conn| publish_batch_in_tx(conn, &batch, &plan))
             })
             .expect("a changed project-wide V2 head is drift, not a V1 failure")
@@ -7051,7 +8226,7 @@ mod tests {
         seed_component_shadow_head(&db, "unrelated-project", "unrelated-consumer", 0, 1);
 
         let drift = db
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 with_immediate_transaction(conn, |conn| publish_batch_in_tx(conn, &batch, &plan))
             })
             .expect("unrelated project V2 head must stay outside the global project guard");
@@ -7084,7 +8259,7 @@ mod tests {
         );
 
         let drift = db
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 with_immediate_transaction(conn, |conn| publish_batch_in_tx(conn, &batch, &plan))
             })
             .expect("unrelated V2 head must stay outside the bounded publication guard");
@@ -7158,5 +8333,629 @@ mod tests {
         run_incremental_freshness_cycle_with_lifecycle_control(&db, None, &mut allowed)
             .expect("valid lifecycle context should allow a bounded cycle");
         assert!(allowed.checks >= 2, "cycle did not use lifecycle checkpoints");
+    }
+
+    /// DR-JF-9 M1 (SCHEMA 45): the migration gives back the reservation of a
+    /// Run that a publication guard race dead-lettered before the DR-JF-9 fix,
+    /// and nothing else.
+    mod contention_release {
+        use super::*;
+
+        const EXHAUSTED: &str = "NEX_INCREMENTAL_FRESHNESS_RETRY_EXHAUSTED";
+
+        /// A project left in the state a build before DR-JF-9 produced: the
+        /// last Attempt lost a publication guard race, so the Run is failed with
+        /// `RETRY_EXHAUSTED` and the cursor keeps its reservation, lease-free.
+        /// (A guard race without a Feed advance still takes this path today.)
+        fn dead_lettered_by_contention() -> Database {
+            let db = fixture_db();
+            lose_race_as_requeue(&db, MAX_ATTEMPTS_PER_BATCH - 1);
+            let race = arm_scene_publish_race(&db);
+            let error = run_incremental_freshness_cycle(&db).expect_err("raced last attempt");
+            drop(race);
+            assert!(
+                error
+                    .downcast_ref::<IncrementalFreshnessCycleContended>()
+                    .is_none(),
+                "{error:#}"
+            );
+            assert_eq!(
+                latest_attempt(&db),
+                (
+                    "failed".to_owned(),
+                    Some(EXHAUSTED.to_owned()),
+                    Some("terminal".to_owned()),
+                )
+            );
+            assert!(matches!(
+                run_incremental_freshness_cycle(&db).expect("a dead-letter is idle"),
+                IncrementalFreshnessCycleOutcome::Idle
+            ));
+            db
+        }
+
+        fn release(db: &Database) -> usize {
+            db.with_conn(Database::release_contended_freshness_exhaustions_v45)
+                .expect("release contention-caused dead-letters")
+        }
+
+        /// Every Run, Task, Attempt and cursor column the release must not
+        /// disturb, rendered to comparable strings.
+        fn terminal_records(db: &Database) -> Vec<String> {
+            db.with_conn(|conn| {
+                let mut rows = Vec::new();
+                for sql in [
+                    "SELECT id || '|' || status || '|' || COALESCE(terminal_reason_code, '-')
+                       FROM narrative_extraction_runs WHERE consumer_id = ?1 ORDER BY rowid",
+                    "SELECT task.id || '|' || task.status || '|' || task.attempt_count
+                       FROM narrative_extraction_tasks task
+                       JOIN narrative_extraction_runs run ON run.id = task.run_id
+                      WHERE run.consumer_id = ?1 ORDER BY task.rowid",
+                    "SELECT attempt.id || '|' || attempt.attempt_number || '|' || attempt.status
+                            || '|' || COALESCE(attempt.failure_code, '-')
+                            || '|' || COALESCE(attempt.retry_disposition, '-')
+                            || '|' || COALESCE(attempt.error_message, '-')
+                       FROM narrative_extraction_attempts attempt
+                       JOIN narrative_extraction_tasks task ON task.id = attempt.task_id
+                       JOIN narrative_extraction_runs run ON run.id = task.run_id
+                      WHERE run.consumer_id = ?1 ORDER BY attempt.rowid",
+                ] {
+                    let mut statement = conn.prepare(sql)?;
+                    let part = statement
+                        .query_map([CURSOR_CONSUMER_ID], |row| row.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    rows.extend(part);
+                }
+                Ok(rows)
+            })
+            .expect("terminal records")
+        }
+
+        /// (active run, reserved through, reservation Epoch, acknowledged,
+        /// last error).
+        #[allow(clippy::type_complexity)]
+        fn reservation(
+            db: &Database,
+        ) -> (Option<String>, Option<i64>, Option<String>, i64, Option<String>) {
+            db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT active_run_id, reserved_through_sequence, semantic_epoch_id,
+                            acknowledged_through_sequence, last_error
+                       FROM narrative_change_cursors
+                      WHERE project_id = ?1 AND consumer_id = ?2",
+                    params![PROJECT_ID, CURSOR_CONSUMER_ID],
+                    |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                    },
+                )?)
+            })
+            .expect("Freshness cursor reservation")
+        }
+
+        fn set_last_attempt_message(db: &Database, message: Option<&str>) {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE narrative_extraction_attempts SET error_message = ?1
+                      WHERE rowid = (SELECT MAX(rowid) FROM narrative_extraction_attempts)",
+                    params![message],
+                )?;
+                Ok(())
+            })
+            .expect("rewrite the last Attempt message");
+        }
+
+        fn assert_still_dead_lettered(db: &Database, context: &str) {
+            let before = terminal_records(db);
+            let reserved = reservation(db);
+            assert_eq!(release(db), 0, "{context}");
+            assert_eq!(terminal_records(db), before, "{context}");
+            assert_eq!(reservation(db), reserved, "{context}");
+            assert!(reserved.0.is_some() && reserved.1.is_some(), "{context}");
+        }
+
+        #[test]
+        fn a_contention_dead_letter_is_released_and_the_next_cycle_catches_up() {
+            let db = dead_lettered_by_contention();
+            let before = terminal_records(&db);
+            let (run_id, reserved, epoch, acknowledged, last_error) = reservation(&db);
+            let run_id = run_id.expect("the dead-letter keeps its reservation");
+            assert_eq!(reserved, Some(1));
+            assert_eq!(epoch.as_deref(), Some(EPOCH_ID));
+            assert_eq!(acknowledged, 0);
+
+            assert_eq!(release(&db), 1);
+
+            let after = reservation(&db);
+            assert_eq!(
+                after,
+                (None, None, None, 0, last_error),
+                "only the reservation goes back; nothing is acknowledged or skipped"
+            );
+            assert_eq!(
+                terminal_records(&db),
+                before,
+                "the Run, Task and Attempt records stay terminal"
+            );
+            assert_eq!(release(&db), 0, "a second pass matches nothing");
+            assert_eq!(reservation(&db), after);
+
+            let outcome = run_incremental_freshness_cycle(&db).expect("catches up");
+            let IncrementalFreshnessCycleOutcome::Processed(summary) = outcome else {
+                panic!("the released range must be evaluated again: {outcome:?}");
+            };
+            assert_ne!(summary.run_id, run_id, "a new Run owns the range");
+            assert_eq!(summary.from_sequence_exclusive, 0);
+            assert_eq!(summary.through_sequence_inclusive, 1);
+            assert_eq!(freshness_cursor(&db), (1, None));
+            let runs = freshness_runs(&db);
+            assert_eq!(runs.len(), 2, "{runs:?}");
+            assert_eq!(
+                runs[0],
+                ("failed".to_owned(), Some(EXHAUSTED.to_owned())),
+                "the old Run is not rewritten"
+            );
+            assert_eq!(runs[1].0, "completed");
+        }
+
+        #[test]
+        fn every_guard_message_prefix_qualifies() {
+            for prefix in PUBLISH_GUARD_MESSAGE_PREFIXES {
+                let db = dead_lettered_by_contention();
+                set_last_attempt_message(
+                    &db,
+                    Some(&format!("{prefix}'x' changed after evaluation")),
+                );
+                assert_eq!(release(&db), 1, "{prefix}");
+                assert_eq!(reservation(&db).0, None, "{prefix}");
+            }
+            // The constants are the guards' own prefixes (the guards format them).
+            let guard_messages = [
+                format!("{GUARD_EDGE_CHANGED_PREFIX}'e' changed after evaluation"),
+                format!("{GUARD_SOURCE_CHANGED_PREFIX}'s' changed after evaluation"),
+                format!("{GUARD_TYPED_SOURCE_CHANGED_PREFIX}'t' changed after evaluation"),
+                GUARD_PRODUCER_EPOCH_CHANGED_MESSAGE.to_owned(),
+            ];
+            for (message, prefix) in guard_messages.iter().zip(PUBLISH_GUARD_MESSAGE_PREFIXES) {
+                assert!(message.starts_with(prefix), "{message}");
+            }
+        }
+
+        /// Exhaust the retry budget with a race that a real guard catches on
+        /// every Attempt (no Feed advance, so it dead-letters), then check that
+        /// what the cycle itself stored is what the migration releases.
+        fn exhaust_with_real_guard(
+            code: &str,
+            race: impl Fn(&Database, usize) -> publish_race_for_test::ArmedPublishRace,
+        ) {
+            let db = fixture_db();
+            for attempt in 1..=MAX_ATTEMPTS_PER_BATCH as usize {
+                let armed = race(&db, attempt);
+                let error = run_incremental_freshness_cycle(&db).expect_err("raced attempt");
+                drop(armed);
+                assert!(format!("{error:#}").contains(code), "{code}: {error:#}");
+            }
+            assert_eq!(
+                latest_attempt(&db),
+                (
+                    "failed".to_owned(),
+                    Some(EXHAUSTED.to_owned()),
+                    Some("terminal".to_owned()),
+                ),
+                "{code}"
+            );
+            let stored: String = db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT error_message FROM narrative_extraction_attempts
+                          WHERE rowid = (SELECT MAX(rowid) FROM narrative_extraction_attempts)",
+                        [],
+                        |row| row.get(0),
+                    )?)
+                })
+                .expect("stored message");
+            assert!(
+                PUBLISH_GUARD_MESSAGE_PREFIXES
+                    .iter()
+                    .any(|prefix| stored.starts_with(prefix)),
+                "{code}: the stored message {stored:?} begins with a guard prefix"
+            );
+            assert_eq!(release(&db), 1, "{code}: a real guard exhaustion is released");
+            assert_eq!(reservation(&db).0, None);
+        }
+
+        #[test]
+        fn what_the_source_guard_stores_is_released() {
+            exhaust_with_real_guard("NEX_INCREMENTAL_FRESHNESS_SOURCE_CHANGED", |db, _| {
+                arm_scene_publish_race(db)
+            });
+        }
+
+        #[test]
+        fn what_the_edge_guard_stores_is_released() {
+            exhaust_with_real_guard("NEX_INCREMENTAL_FRESHNESS_EDGE_CHANGED", |db, attempt| {
+                publish_race_for_test::arm(db, move |db| {
+                    db.with_conn(|conn| {
+                        let replacement = format!("consumer-run-c2-1-phase-cas-raced-{attempt}");
+                        seed_completed_consumer_run(conn, &replacement)?;
+                        conn.execute(
+                            "UPDATE narrative_dependency_edges
+                                SET read_set_json = ?1, owning_run_id = ?2
+                              WHERE id = ?3 AND project_id = ?4",
+                            params![
+                                format!(r#"["v{}@2026-08-19T00:00:03.000Z"]"#, 90 + attempt),
+                                replacement,
+                                EDGE_ID,
+                                PROJECT_ID
+                            ],
+                        )?;
+                        Ok(())
+                    })
+                    .expect("redeclare the Edge between evaluation and publication");
+                })
+            });
+        }
+
+        #[test]
+        fn what_the_producer_epoch_guard_stores_is_released() {
+            exhaust_with_real_guard("NEX_SEMANTIC_EPOCH_CHANGED", |db, attempt| {
+                publish_race_for_test::arm(db, move |db| {
+                    // Flip the producer Epoch every Attempt so the evaluation's
+                    // answer and the publication's answer always differ.
+                    let epoch = (attempt % 2 == 0).then_some(EPOCH_ID);
+                    db.with_conn(|conn| {
+                        conn.execute(
+                            "UPDATE narrative_extraction_runs SET semantic_epoch_id = ?1
+                              WHERE id = ?2 AND project_id = ?3",
+                            params![epoch, CONSUMER_RUN_ID, PROJECT_ID],
+                        )?;
+                        Ok(())
+                    })
+                    .expect("move the producer Epoch between evaluation and publication");
+                })
+            });
+        }
+
+        #[test]
+        fn a_non_contention_exhaustion_stays_dead_lettered() {
+            let source = GUARD_SOURCE_CHANGED_PREFIX;
+            let wrapped = format!(
+                "NEX_DB_TRANSACTION_CLEANUP_UNPROVEN: rollback was not proven: \
+                 {source}'x' changed after evaluation"
+            );
+            let underscores_as_dashes = source.replace('_', "-");
+            let first_underscore_wildcard = source.replacen('_', "X", 1);
+            let all_underscores_wildcard = source.replace('_', "X");
+            let lowercase = source.to_ascii_lowercase();
+            let embedded = format!("evaluation failed after {source}'x' changed");
+            let leading_space = format!(" {source}'x' changed after evaluation");
+            for (context, message) in [
+                (
+                    "a deterministic evaluation failure",
+                    Some("NEX_INCREMENTAL_FRESHNESS_EVALUATION_FAILED: nope".to_owned()),
+                ),
+                (
+                    "an interrupted worker's exhaustion",
+                    Some(
+                        "incremental Freshness worker was interrupted and exhausted its retry budget"
+                            .to_owned(),
+                    ),
+                ),
+                ("a guard error wrapped by a cleanup failure", Some(wrapped)),
+                ("`_` matched as a LIKE wildcard (dashes)", Some(underscores_as_dashes)),
+                ("`_` matched as a LIKE wildcard (first)", Some(first_underscore_wildcard)),
+                ("`_` matched as a LIKE wildcard (all)", Some(all_underscores_wildcard)),
+                ("a case-insensitive LIKE match", Some(lowercase)),
+                ("the guard text only inside the message", Some(embedded)),
+                ("a leading space before the guard text", Some(leading_space)),
+                ("an empty message", Some(String::new())),
+                ("no message", None),
+            ] {
+                let db = dead_lettered_by_contention();
+                set_last_attempt_message(&db, message.as_deref());
+                assert_still_dead_lettered(&db, context);
+            }
+        }
+
+        #[test]
+        fn an_earlier_guard_attempt_does_not_qualify_a_different_last_attempt() {
+            // Attempts 1 and 2 are retryable guard races; only the last
+            // Attempt's message decides.
+            let db = dead_lettered_by_contention();
+            set_last_attempt_message(&db, Some("NEX_INCREMENTAL_FRESHNESS_EVALUATION_FAILED: x"));
+            let guard_attempts: i64 = db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT COUNT(*) FROM narrative_extraction_attempts
+                          WHERE error_message LIKE 'NEX_INCREMENTAL_FRESHNESS_SOURCE_CHANGED%'",
+                        [],
+                        |row| row.get(0),
+                    )?)
+                })
+                .expect("count guard attempts");
+            assert_eq!(guard_attempts, MAX_ATTEMPTS_PER_BATCH - 1);
+            assert_still_dead_lettered(&db, "earlier guard attempts only");
+        }
+
+        #[test]
+        fn a_reservation_under_another_epoch_is_left_to_the_epoch_path() {
+            let db = dead_lettered_by_contention();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO narrative_semantic_epochs
+                        (id, project_id, epoch_number, reason, created_at)
+                     VALUES ('epoch-m1-next', ?1, 1, 'manual-rebuild', ?2)",
+                    params![PROJECT_ID, OCCURRED_AT],
+                )?;
+                Ok(())
+            })
+            .expect("rotate the Semantic Epoch");
+            assert_still_dead_lettered(&db, "the reservation belongs to a previous Epoch");
+        }
+
+        #[test]
+        fn only_a_lease_free_failed_exhausted_run_with_a_terminal_last_attempt_qualifies() {
+            // A lease still held.
+            let db = dead_lettered_by_contention();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE narrative_change_cursors
+                        SET lease_owner = 'worker', lease_expires_at = '2999-01-01T00:00:00.000Z'
+                      WHERE consumer_id = ?1",
+                    [CURSOR_CONSUMER_ID],
+                )?;
+                Ok(())
+            })
+            .expect("hold a lease");
+            assert_still_dead_lettered(&db, "a held lease");
+
+            // The last Attempt is not terminal.
+            let db = dead_lettered_by_contention();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE narrative_extraction_attempts
+                        SET retry_disposition = 'retryable',
+                            next_attempt_at = '2026-08-19T00:00:00.000Z'
+                      WHERE rowid = (SELECT MAX(rowid) FROM narrative_extraction_attempts)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("make the last Attempt retryable");
+            assert_still_dead_lettered(&db, "a retryable last Attempt");
+
+            // The last Attempt carries another failure code.
+            let db = dead_lettered_by_contention();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE narrative_extraction_attempts
+                        SET failure_code = 'NEX_INCREMENTAL_FRESHNESS_INTERRUPTED'
+                      WHERE rowid = (SELECT MAX(rowid) FROM narrative_extraction_attempts)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("recode the last Attempt");
+            assert_still_dead_lettered(&db, "another failure code");
+
+            // The Run ended for another reason.
+            let db = dead_lettered_by_contention();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE narrative_extraction_runs
+                        SET terminal_reason_code = 'NEX_INCREMENTAL_FRESHNESS_INTERRUPTED'
+                      WHERE consumer_id = ?1",
+                    [CURSOR_CONSUMER_ID],
+                )?;
+                Ok(())
+            })
+            .expect("recode the Run");
+            assert_still_dead_lettered(&db, "another terminal reason");
+        }
+
+        #[test]
+        fn a_run_that_is_not_exhausted_or_has_no_reservation_is_untouched() {
+            // Retryable: the Run is still running and keeps its reservation.
+            let db = fixture_db();
+            lose_race_as_requeue(&db, 1);
+            let before = terminal_records(&db);
+            let reserved = reservation(&db);
+            assert_eq!(release(&db), 0);
+            assert_eq!(terminal_records(&db), before);
+            assert_eq!(reservation(&db), reserved);
+            assert!(reserved.0.is_some());
+
+            // A contended close already returned its reservation.
+            let db = fixture_db();
+            lose_race_on_last_attempt(&db);
+            let before = terminal_records(&db);
+            let reserved = reservation(&db);
+            assert_eq!(reserved.0, None);
+            assert_eq!(release(&db), 0);
+            assert_eq!(terminal_records(&db), before);
+            assert_eq!(reservation(&db), reserved);
+        }
+
+        fn set_user_version(db: &Database, version: i32) {
+            db.with_conn(|conn| {
+                conn.pragma_update(None, "user_version", version)?;
+                Ok(())
+            })
+            .expect("set user_version");
+        }
+
+        fn user_version(db: &Database) -> i32 {
+            db.with_conn(|conn| Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?))
+                .expect("user_version")
+        }
+
+        fn assert_released_and_caught_up(db: &Database, before: &[String]) {
+            assert_eq!(user_version(db), grimodex_core::SCHEMA_VERSION);
+            let reserved = reservation(db);
+            assert_eq!((reserved.0, reserved.1, reserved.2), (None, None, None));
+            assert_eq!(terminal_records(db), before, "terminal records are kept");
+            let outcome = run_incremental_freshness_cycle(db).expect("catches up");
+            assert!(
+                matches!(outcome, IncrementalFreshnessCycleOutcome::Processed(_)),
+                "{outcome:?}"
+            );
+            assert_eq!(freshness_cursor(db), (1, None));
+        }
+
+        #[test]
+        fn previous_marker_finalize_does_not_release_v45_dead_letters() {
+            // Both marker-only finalization and a full pass without the clock leave the
+            // dead-letters a 45 build created: the release is the 45 migration's.
+            let db = dead_lettered_by_contention();
+            let before = terminal_records(&db);
+            let reserved = reservation(&db);
+            set_user_version(&db, grimodex_core::PREVIOUS_COMPATIBLE_SCHEMA_VERSION);
+            db.migrate().expect("finalize the previous marker");
+            assert_eq!(user_version(&db), grimodex_core::SCHEMA_VERSION);
+            assert_eq!(terminal_records(&db), before);
+            assert_eq!(reservation(&db), reserved);
+            assert!(reserved.0.is_some());
+
+            // A previous schema without the clock must take the full migration path.
+            let db = dead_lettered_by_contention();
+            let before = terminal_records(&db);
+            let reserved = reservation(&db);
+            db.with_conn(|conn| {
+                let triggers: Vec<String> = conn
+                    .prepare(
+                        "SELECT name FROM sqlite_master
+                          WHERE type = 'trigger' AND name GLOB 'grimodex_clock_*'",
+                    )?
+                    .query_map([], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?;
+                for name in triggers {
+                    conn.execute_batch(&format!("DROP TRIGGER \"{name}\""))?;
+                }
+                conn.execute_batch(&format!(
+                    "DROP TABLE grimodex_write_clock; DROP TABLE grimodex_db_lineage;
+                     PRAGMA user_version = {};",
+                    grimodex_core::PREVIOUS_COMPATIBLE_SCHEMA_VERSION
+                ))?;
+                Ok(())
+            })
+            .expect("remove the clock at the previous marker");
+            db.migrate().expect("full pass from the previous marker");
+            assert_eq!(user_version(&db), grimodex_core::SCHEMA_VERSION);
+            assert!(db
+                .with_conn(grimodex_core::write_clock::has_v46_write_clock)
+                .expect("clock"));
+            assert_eq!(terminal_records(&db), before);
+            assert_eq!(reservation(&db), reserved);
+        }
+
+        #[test]
+        fn the_full_migration_from_an_older_schema_releases_before_the_stamp() {
+            let db = dead_lettered_by_contention();
+            let before = terminal_records(&db);
+            // SCHEMA 45 introduced this release; these source markers stay below that boundary.
+            set_user_version(&db, 44);
+            db.migrate().expect("full migration");
+            assert_released_and_caught_up(&db, &before);
+        }
+
+        #[test]
+        fn a_current_schema_open_never_releases_a_dead_letter() {
+            // A dead-letter born at SCHEMA 45 (a guard race without Feed
+            // evidence, a deterministic mismatch) must stay visible.
+            let db = dead_lettered_by_contention();
+            let before = terminal_records(&db);
+            let reserved = reservation(&db);
+            assert_eq!(user_version(&db), grimodex_core::SCHEMA_VERSION);
+            db.migrate().expect("current-schema open");
+            assert_eq!(terminal_records(&db), before);
+            assert_eq!(reservation(&db), reserved);
+        }
+
+        #[test]
+        fn the_restore_preflight_of_a_current_workspace_leaves_its_dead_letters() {
+            // The restore preflight migrates a copy that is then installed as
+            // live, so a full pass over a 45 workspace must not release what a
+            // 45 build left visible (a guard race without Feed evidence, a
+            // deterministic mismatch). The supervisor's current-version
+            // invariant-repair path is the same full pass.
+            let db = dead_lettered_by_contention();
+            assert_eq!(user_version(&db), grimodex_core::SCHEMA_VERSION);
+            let before = terminal_records(&db);
+            let reserved = reservation(&db);
+            db.migrate_for_restore_preflight().expect("first full pass");
+            db.migrate_for_restore_preflight().expect("second full pass");
+            assert_eq!(terminal_records(&db), before);
+            assert_eq!(reservation(&db), reserved);
+            assert!(reserved.0.is_some());
+        }
+
+        #[test]
+        fn the_restore_preflight_of_an_older_workspace_releases() {
+            for from in [
+                44,
+                40,
+            ] {
+                let db = dead_lettered_by_contention();
+                let before = terminal_records(&db);
+                set_user_version(&db, from);
+                db.migrate_for_restore_preflight().expect("full pass");
+                assert_released_and_caught_up(&db, &before);
+            }
+        }
+
+        /// Fail every write of `user_version`, as an interrupted stamp would.
+        fn deny_user_version_stamp(db: &Database) {
+            db.with_conn_mut(|conn| {
+                conn.authorizer(Some(
+                    |context: rusqlite::hooks::AuthContext<'_>| match context.action {
+                        rusqlite::hooks::AuthAction::Pragma {
+                            pragma_name: "user_version",
+                            pragma_value: Some(_),
+                        } => rusqlite::hooks::Authorization::Deny,
+                        _ => rusqlite::hooks::Authorization::Allow,
+                    },
+                ))?;
+                Ok(())
+            })
+            .expect("install the stamp failure hook");
+        }
+
+        fn allow_everything(db: &Database) {
+            db.with_conn_mut(|conn| {
+                conn.authorizer(None::<
+                    fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization,
+                >)?;
+                Ok(())
+            })
+            .expect("remove the stamp failure hook");
+        }
+
+        #[test]
+        fn a_failure_after_the_release_rolls_it_back_and_a_later_open_retries() {
+            for from in [
+                44,
+                43,
+            ] {
+                let db = dead_lettered_by_contention();
+                let before = terminal_records(&db);
+                let reserved = reservation(&db);
+                set_user_version(&db, from);
+                deny_user_version_stamp(&db);
+                let error = db
+                    .migrate()
+                    .expect_err("the stamp after the release fails the migration");
+                assert!(format!("{error:#}").contains("not authorized"), "{error:#}");
+                allow_everything(&db);
+                assert_eq!(user_version(&db), from, "the marker does not advance");
+                assert_eq!(
+                    reservation(&db),
+                    reserved,
+                    "from {from}: the release rolled back with the stamp"
+                );
+                assert_eq!(terminal_records(&db), before);
+
+                db.migrate().expect("a later open retries");
+                assert_released_and_caught_up(&db, &before);
+            }
+        }
     }
 }

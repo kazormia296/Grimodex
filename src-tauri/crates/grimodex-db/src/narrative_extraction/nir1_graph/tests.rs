@@ -36,7 +36,11 @@ const PROJECT: &str = "default-project";
 const STARTUP_REFUSAL_PROJECT_ID: &str = "nir1-project-that-does-not-exist";
 
 mod cq_avail;
+mod a3_axes_fail_closed;
 mod cq_opt;
+mod registration_pinned;
+mod registration_shared_reads;
+mod registration_statements;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Q2WorkerScenario {
@@ -352,14 +356,14 @@ impl Fixture {
     /// Deterministic A2/A3 usage for the seed Revision: one progress callback
     /// per SQLite VM instruction, the same unit charged against QUERY_SQL_STEPS.
     fn seed_a2_a3_usage(&self) -> Result<SeedAdmissionUsage> {
-        let conn = rusqlite::Connection::open_with_flags(
+        let mut conn = rusqlite::Connection::open_with_flags(
             self._directory.0.join("grimodex.db"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         let steps = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let counter = Arc::clone(&steps);
         crate::set_sqlite_progress_handler(
-            &conn,
+            &mut conn,
             1,
             Some(move || {
                 counter.fetch_add(1, Ordering::Relaxed);
@@ -386,7 +390,7 @@ impl Fixture {
             MAX_GRAPH_INPUT_BYTES - a2.bytes,
         )?;
         let total_steps = steps.load(Ordering::Relaxed);
-        crate::set_sqlite_progress_handler(&conn, 0, None::<fn() -> bool>)?;
+        crate::set_sqlite_progress_handler(&mut conn, 0, None::<fn() -> bool>)?;
         Ok(SeedAdmissionUsage {
             a2_steps,
             a3_steps: total_steps - a2_steps,
@@ -543,14 +547,7 @@ fn worker_reader_uses_one_authority_connection_for_registration_and_query() -> R
     fixture.authority.db().with_conn(|conn| {
         conn.busy_timeout(Duration::ZERO)?;
         conn.execute_batch(
-            "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;
-             CREATE TEMP TABLE IF NOT EXISTS grimodex_connection_meta(
-                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch TEXT NOT NULL
-             );",
-        )?;
-        conn.execute(
-            "INSERT OR REPLACE INTO temp.grimodex_connection_meta VALUES(1,?1)",
-            [uuid::Uuid::new_v4().to_string()],
+            "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;",
         )?;
         conn.execute_batch("PRAGMA query_only=ON")?;
         Ok(())
@@ -584,11 +581,7 @@ fn worker_reader_uses_one_authority_connection_for_registration_and_query() -> R
         .is_some_and(|graph| !graph.nodes.is_empty()));
     fixture.authority.db().with_conn(|conn| {
         assert!(conn.is_autocommit());
-        conn.query_row(
-            "SELECT 1 FROM temp.grimodex_connection_meta WHERE singleton=1",
-            [],
-            |_| Ok(()),
-        )?;
+        crate::read_db_clock(conn)?;
         Ok(())
     })?;
     Ok(())
@@ -611,14 +604,7 @@ fn worker_reader_restore_admitted_during_query_read_refuses_result() -> Result<(
     fixture.authority.db().with_conn(|conn| {
         conn.busy_timeout(Duration::ZERO)?;
         conn.execute_batch(
-            "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;
-             CREATE TEMP TABLE IF NOT EXISTS grimodex_connection_meta(
-                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch TEXT NOT NULL
-             );",
-        )?;
-        conn.execute(
-            "INSERT OR REPLACE INTO temp.grimodex_connection_meta VALUES(1,?1)",
-            [uuid::Uuid::new_v4().to_string()],
+            "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;",
         )?;
         conn.execute_batch("PRAGMA query_only=ON")?;
         Ok(())
@@ -638,7 +624,7 @@ fn worker_reader_restore_admitted_during_query_read_refuses_result() -> Result<(
     let triggered_for_authorizer = Arc::clone(&restore_triggered);
     let result_for_authorizer = Arc::clone(&restore_result);
     let lifecycle_for_authorizer = fixture.lifecycle.clone();
-    fixture.authority.db().with_conn(|conn| {
+    fixture.authority.db().with_conn_mut(|conn| {
         conn.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
             if matches!(
                 context.action,
@@ -665,7 +651,7 @@ fn worker_reader_restore_admitted_during_query_read_refuses_result() -> Result<(
         &graph_request("nir1-alice"),
         Duration::from_secs(2),
     );
-    fixture.authority.db().with_conn(|conn| {
+    fixture.authority.db().with_conn_mut(|conn| {
         conn.authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> Authorization>)?;
         ensure!(
             conn.is_autocommit(),
@@ -734,14 +720,7 @@ fn worker_registration_is_not_published_when_scratch_seal_fails() -> Result<()> 
     fixture.authority.db().with_conn(|conn| {
         conn.busy_timeout(Duration::ZERO)?;
         conn.execute_batch(
-            "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;
-             CREATE TEMP TABLE IF NOT EXISTS grimodex_connection_meta(
-                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch TEXT NOT NULL
-             );",
-        )?;
-        conn.execute(
-            "INSERT OR REPLACE INTO temp.grimodex_connection_meta VALUES(1,?1)",
-            [uuid::Uuid::new_v4().to_string()],
+            "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;",
         )?;
         conn.execute_batch("PRAGMA query_only=ON")?;
         Ok(())
@@ -791,14 +770,7 @@ fn worker_registration_observes_cancellation_during_postflight_identity() -> Res
     fixture.authority.db().with_conn(|conn| {
         conn.busy_timeout(Duration::ZERO)?;
         conn.execute_batch(
-            "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;
-             CREATE TEMP TABLE IF NOT EXISTS grimodex_connection_meta(
-                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch TEXT NOT NULL
-             );",
-        )?;
-        conn.execute(
-            "INSERT OR REPLACE INTO temp.grimodex_connection_meta VALUES(1,?1)",
-            [uuid::Uuid::new_v4().to_string()],
+            "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;",
         )?;
         conn.execute_batch("PRAGMA query_only=ON")?;
         Ok(())
@@ -1858,6 +1830,16 @@ fn canonical_single_node_gold_frame(
     Ok(frame)
 }
 
+/// A live C-query quarantine still refuses same-workspace admission, now with
+/// its own restart-only marker instead of the transient `WORKSPACE_SWITCHING`
+/// (DR-PUBG-36-1). Refusal itself is unchanged; only the reported kind is.
+fn is_quarantine_refusal(error: &crate::AppError) -> bool {
+    let wire = error.to_string();
+    matches!(error, crate::AppError::WorkspaceQuarantined)
+        && wire.contains("WORKSPACE_QUARANTINED")
+        && !wire.contains("WORKSPACE_SWITCHING")
+}
+
 fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
     const PROJECT: &str = "nir1-capacity-fixture-project";
     const SOURCE_SCENE: &str = "nir1-capacity-scene"; // reading rank a0
@@ -1888,7 +1870,7 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
 
     fn maintenance<T>(
         db: &crate::Database,
-        operation: impl FnOnce(&rusqlite::Connection, &mut dyn GraphWorkControl) -> Result<T>,
+        operation: impl FnOnce(&mut rusqlite::Connection, &mut dyn GraphWorkControl) -> Result<T>,
     ) -> Result<T> {
         with_narrative_maintenance_graph_control(
             db,
@@ -1977,17 +1959,26 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
     let current = authority
         .with_read_transaction(|conn| read_narrative_scene_scope(conn, PROJECT, SOURCE_SCENE))?;
     let mut registry = current.registry;
+    // SDEF/1 R13: a new project's registry starts with the main-line
+    // vocabulary; a preseed made before R13 has an empty one. Either way the
+    // variant ends with exactly the main-line vocabulary.
+    let main_line = (
+        vec!["timeline:main".to_owned()],
+        vec!["worldline:prime".to_owned()],
+        vec!["layer:manuscript".to_owned()],
+    );
+    let refs = (
+        registry.timeline_refs.clone(),
+        registry.worldline_refs.clone(),
+        registry.narrative_layer_refs.clone(),
+    );
     ensure!(
-        registry.timeline_refs.is_empty()
-            && registry.worldline_refs.is_empty()
-            && registry.narrative_layer_refs.is_empty(),
+        refs == (Vec::new(), Vec::new(), Vec::new()) || refs == main_line,
         "Q2 preseed registry changed"
     );
-    registry.timeline_refs.push("timeline:main".into());
-    registry.worldline_refs.push("worldline:prime".into());
-    registry
-        .narrative_layer_refs
-        .push("layer:manuscript".into());
+    registry.timeline_refs = main_line.0;
+    registry.worldline_refs = main_line.1;
+    registry.narrative_layer_refs = main_line.2;
     update_narrative_scene_scope_registry(
         &authority,
         NarrativeSceneScopeRegistryUpdatePayload {
@@ -2111,15 +2102,15 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
 
     let runtime = authority.nir_chronicle_index_runtime();
     let snapshot = maintenance(&authority, |conn, control| {
-        let tx = conn.unchecked_transaction()?;
-        let snapshot = prepare_graph_index_build_with_control(&tx, runtime, PROJECT, control)?;
+        let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
+        let snapshot = prepare_graph_index_build_with_control(&mut tx, runtime, PROJECT, control)?;
         tx.commit()?;
         Ok(snapshot)
     })?;
     let published = maintenance(&authority, |conn, control| {
-        let tx = conn.unchecked_transaction()?;
+        let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
         let published =
-            publish_nir1_entity_relation_index_in_tx_with_control(&tx, runtime, snapshot, control)?;
+            publish_nir1_entity_relation_index_in_tx_with_control(&mut tx, runtime, snapshot, control)?;
         tx.commit()?;
         Ok(published)
     })?;
@@ -2551,7 +2542,7 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
                 Err(error) => error,
             };
             ensure!(
-                immediate_reloan_error.to_string().contains("WORKSPACE_SWITCHING"),
+                is_quarantine_refusal(&immediate_reloan_error),
                 "live quarantine did not fence same-workspace admission: {immediate_reloan_error:#}"
             );
 
@@ -2588,7 +2579,7 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
                 Err(error) => error,
             };
             ensure!(
-                reloan_error.to_string().contains("WORKSPACE_SWITCHING"),
+                is_quarantine_refusal(&reloan_error),
                 "quarantine did not reject same-workspace admission: {reloan_error:#}"
             );
             assert!(
@@ -3000,7 +2991,7 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
                 Err(error) => error,
             };
             ensure!(
-                workspace_reloan_error.to_string().contains("WORKSPACE_SWITCHING"),
+                is_quarantine_refusal(&workspace_reloan_error),
                 "request-writer quarantine failed to retain workspace protection: {workspace_reloan_error:#}"
             );
 
@@ -3727,7 +3718,7 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
                     Err(error) => error,
                 };
                 ensure!(
-                    reloan_error.to_string().contains("WORKSPACE_SWITCHING"),
+                    is_quarantine_refusal(&reloan_error),
                     "same-workspace reloan was not rejected: {reloan_error:#}"
                 );
                 eprintln!(
@@ -3795,7 +3786,7 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
                     Err(error) => error,
                 };
                 ensure!(
-                    reloan_error.to_string().contains("WORKSPACE_SWITCHING"),
+                    is_quarantine_refusal(&reloan_error),
                     "same-workspace reloan was not rejected: {reloan_error:#}"
                 );
                 eprintln!(
@@ -3842,7 +3833,7 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
                     Err(error) => error,
                 };
                 ensure!(
-                    reloan_error.to_string().contains("WORKSPACE_SWITCHING"),
+                    is_quarantine_refusal(&reloan_error),
                     "same-workspace reloan was not rejected: {reloan_error:#}"
                 );
                 eprintln!(
@@ -4197,7 +4188,8 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
 // The A3 rows of the two official fixtures under the two-part accounting
 // (`input::preflight_project_reads` once, `preflight_disclosure_revision` per
 // Revision). Each fixture is sized so that the seed's candidate rows, its A2
-// rows and these add up to 511, and the traversal's own first row makes 512.
+// rows and these added up to 511 (512 with the traversal's own first row) before
+// DR-CQA-6 (below).
 // Those fixtures were sized for the former query limit of 512 and are bound to
 // their dataset hash, so they stay as they are: a 512-record load is now an
 // ordinary query well inside `MAX_GRAPH_QUERY_RECORDS` (2,048), and the
@@ -4206,13 +4198,27 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
 // Q512 is a project of 62 Scenes (60 of them hold no material) and 82
 // Entities; the registry33 fixture keeps the two Scenes, a 33-row registry
 // and 144 Entities, the heavier Entity work for the same 512.
-const CANONICAL_CHARGED_ROWS: usize = 512;
+//
+// DR-CQA-6 charges each binding once instead of twice, so the same fixtures
+// now charge fewer rows (the Q512 project has 62 bindings, the registry33 one
+// 2): the shared part is 263 - 62 = 201 and 77 - 2 = 75, the 512 charged rows
+// 450 and 510. DR-CQA-7 charges each tree node once instead of twice (62 nodes
+// and 2) and adds the Codex rows of the principals (none here: the Scenes'
+// principals are readers), and the project row and the query Scene's row twice
+// each, as the query reads them (+2): 201 - 62 + 2 = 141 and 75 - 2 + 2 = 75,
+// the charged rows 390 and 510. The fixtures, the dataset hash and the entity counts are
+// unchanged; only the charge of the tree and binding rows moved. The 512 was
+// the former limit these fixtures were sized to, not a value anything
+// accepts on: what stays is the 2,049 refusal below, whose unrelated edges are
+// packed again so that it is one over the (unchanged) limit of 2,048.
+const Q512_CHARGED_ROWS: usize = 390;
+const REGISTRY33_CHARGED_ROWS: usize = 510;
 const Q512_ENTITIES: usize = 82;
 const Q512_REGISTRY_ROWS: usize = 6;
-const Q512_SHARED_ROWS: usize = 263;
+const Q512_SHARED_ROWS: usize = 141;
 const Q512_REVISION_ROWS: usize = 1 + Q512_ENTITIES;
 const REGISTRY33_ENTITIES: usize = 144;
-const REGISTRY33_SHARED_ROWS: usize = 77;
+const REGISTRY33_SHARED_ROWS: usize = 75;
 const REGISTRY33_REVISION_ROWS: usize = 1 + REGISTRY33_ENTITIES;
 
 #[test]
@@ -4223,6 +4229,7 @@ fn native_worker_returns_canonical_512_a3_eligible_seed_local_graph() -> Result<
         entity_count: Q512_ENTITIES,
         registry_rows: Q512_REGISTRY_ROWS,
         shared_rows: Q512_SHARED_ROWS,
+        charged_rows: Q512_CHARGED_ROWS,
         revision_rows: Q512_REVISION_ROWS,
         unrelated_seed_edges: 0,
         native_runs: 1,
@@ -4237,6 +4244,7 @@ fn native_worker_practical_retention_q512_30x() -> Result<()> {
         entity_count: Q512_ENTITIES,
         registry_rows: Q512_REGISTRY_ROWS,
         shared_rows: Q512_SHARED_ROWS,
+        charged_rows: Q512_CHARGED_ROWS,
         revision_rows: Q512_REVISION_ROWS,
         unrelated_seed_edges: 0,
         native_runs: 30,
@@ -4251,9 +4259,10 @@ fn native_worker_refuses_exact_2049_seed_local_unrelated_reverse_index_edges() -
         entity_count: Q512_ENTITIES,
         registry_rows: Q512_REGISTRY_ROWS,
         shared_rows: Q512_SHARED_ROWS,
+        charged_rows: Q512_CHARGED_ROWS,
         revision_rows: Q512_REVISION_ROWS,
-        // 512 charged rows + 1,537 = 2,049: one over the query limit.
-        unrelated_seed_edges: MAX_GRAPH_QUERY_RECORDS + 1 - CANONICAL_CHARGED_ROWS,
+        // 390 charged rows + 1,659 = 2,049: one over the query limit.
+        unrelated_seed_edges: MAX_GRAPH_QUERY_RECORDS + 1 - Q512_CHARGED_ROWS,
         native_runs: 1,
     })
 }
@@ -4266,6 +4275,7 @@ fn native_worker_returns_canonical_512_a3_eligible_registry33_seed_local_graph()
         entity_count: REGISTRY33_ENTITIES,
         registry_rows: 33,
         shared_rows: REGISTRY33_SHARED_ROWS,
+        charged_rows: REGISTRY33_CHARGED_ROWS,
         revision_rows: REGISTRY33_REVISION_ROWS,
         unrelated_seed_edges: 0,
         native_runs: 1,
@@ -4277,9 +4287,12 @@ struct Canonical512FixtureCase {
     label: &'static str,
     entity_count: usize,
     registry_rows: usize,
-    /// A3 rows read once for the query: the project's tree, Scene bindings and
-    /// registry (twice), its phase mode, the latest Epoch and the query Scene.
+    /// A3 rows read once for the query: the project's tree, Scene bindings, the
+    /// Codex rows of their principals and registry (twice), its phase mode, the
+    /// latest Epoch and the query Scene.
     shared_rows: usize,
+    /// Every row the seed query charges, the traversal's own first row included.
+    charged_rows: usize,
     /// A3 rows bound to the one Revision: its Decision and its Entities' Codex
     /// rows.
     revision_rows: usize,
@@ -4445,7 +4458,7 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
     // The fixtures charge the former limit's 511 + 1 rows; the limits they now
     // run under are the query's (2,048 records, 600,000 steps) and the
     // Revision's own 512 (the one Revision here is well inside it).
-    assert_eq!(charged_rows, CANONICAL_CHARGED_ROWS - 1);
+    assert_eq!(charged_rows, case.charged_rows - 1);
     assert_eq!(MAX_GRAPH_QUERY_RECORDS, 2_048);
     assert_eq!(MAX_GRAPH_RECORDS, 512);
     assert_eq!(MAX_GRAPH_INPUT_BYTES, 6_291_456);
@@ -4454,9 +4467,9 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
     drop(source_db);
     if observe_practical {
         eprintln!(
-            "Native practical fixture: label={}; os={}; arch={}; source_bytes={}; materials={}; revisions=1; registry_rows={}; charged_rows=512; runs={}; usage_unit=KiB; snapshots_not_peak=true",
+            "Native practical fixture: label={}; os={}; arch={}; source_bytes={}; materials={}; revisions=1; registry_rows={}; charged_rows={}; runs={}; usage_unit=KiB; snapshots_not_peak=true",
             case.label, std::env::consts::OS, std::env::consts::ARCH,
-            std::fs::metadata(&source)?.len(), material_rows, registry_rows, case.native_runs
+            std::fs::metadata(&source)?.len(), material_rows, registry_rows, case.charged_rows, case.native_runs
         );
     }
 
@@ -4532,8 +4545,8 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
         Arc::new(AtomicBool::new(false)),
         NarrativeMaintenanceGraphControlConfig::default(),
         |conn, control| {
-            let tx = conn.unchecked_transaction()?;
-            let snapshot = prepare_graph_index_build_with_control(&tx, runtime, PROJECT, control)?;
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
+            let snapshot = prepare_graph_index_build_with_control(&mut tx, runtime, PROJECT, control)?;
             tx.commit()?;
             Ok(snapshot)
         },
@@ -4547,9 +4560,9 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
         Arc::new(AtomicBool::new(false)),
         NarrativeMaintenanceGraphControlConfig::default(),
         |conn, control| {
-            let tx = conn.unchecked_transaction()?;
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             let published = publish_nir1_entity_relation_index_in_tx_with_control(
-                &tx, runtime, snapshot, control,
+                &mut tx, runtime, snapshot, control,
             )?;
             tx.commit()?;
             Ok(published)
@@ -4781,7 +4794,7 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
             case.shared_rows,
             if extra == 0 { case.revision_rows } else { 0 },
             if extra == 0 {
-                CANONICAL_CHARGED_ROWS
+                case.charged_rows
             } else {
                 2 + extra + 2 * case.entity_count + case.shared_rows
             },
@@ -5825,6 +5838,7 @@ fn scene_join_reads_a1_binding_tokens_for_bound_scenes() -> Result<()> {
             PROJECT,
             "bound",
             SCENE_UPDATED_AT,
+            crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
         )
     })?;
     let (incarnation, scope): (String, String) = db.with_conn(|conn| {
@@ -6240,11 +6254,12 @@ fn scene_join_never_reads_scene_body() -> Result<()> {
             PROJECT,
             "scene-c",
             SCENE_UPDATED_AT,
+            crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
         )
     })?;
     let reads = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
     let observed = Arc::clone(&reads);
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         conn.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
             if let AuthAction::Read {
                 table_name,
@@ -6270,7 +6285,7 @@ fn scene_join_never_reads_scene_body() -> Result<()> {
             )
             .ok())
     })?;
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         conn.authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> Authorization>)?;
         Ok(())
     })?;
@@ -6717,6 +6732,7 @@ fn measure_scene_join_capacity_and_frame_bytes() -> Result<()> {
                 )?;
                 crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
                     conn, PROJECT, scene, updated_at,
+                    crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
                 )?;
             }
             Ok(())
@@ -6883,9 +6899,9 @@ fn publish_graph_index(authority: &WorkspaceAuthority) -> Result<()> {
     let runtime = authority.nir_chronicle_index_runtime();
     let snapshot = authority
         .with_read_transaction(|conn| prepare_graph_index_build(conn, runtime, PROJECT))?;
-    authority.with_conn(|conn| {
-        let tx = conn.unchecked_transaction()?;
-        publish_nir1_entity_relation_index_in_tx(&tx, runtime, snapshot)?;
+    authority.with_conn_mut(|conn| {
+        let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
+        publish_nir1_entity_relation_index_in_tx(&mut tx, runtime, snapshot)?;
         tx.commit()?;
         Ok(())
     })
@@ -7998,14 +8014,7 @@ impl Fixture {
         self.authority.db().with_conn(|conn| {
             conn.busy_timeout(Duration::ZERO)?;
             conn.execute_batch(
-                "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;
-                 CREATE TEMP TABLE IF NOT EXISTS grimodex_connection_meta(
-                     singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch TEXT NOT NULL
-                 );",
-            )?;
-            conn.execute(
-                "INSERT OR REPLACE INTO temp.grimodex_connection_meta VALUES(1,?1)",
-                [uuid::Uuid::new_v4().to_string()],
+                "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;",
             )?;
             conn.execute_batch("PRAGMA query_only=ON")?;
             Ok(())
@@ -8404,4 +8413,45 @@ fn native_worker_registers_multiple_payload_shaped_revisions() -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// K25P2（2-pre）の後、Graph の本番の reader は本文の宣言の module を参照しない。
+/// 2b2 が `scene_body_declaration` を消すとき、本番のコードに残る依存が無いことを固定する
+/// （試験の file は 2b2 で付け替えるので対象外）。参照を足すと、ここで落ちる。
+#[test]
+fn production_graph_sources_do_not_reference_the_body_declaration_module() {
+    use std::path::{Path, PathBuf};
+    fn is_test_file(path: &Path) -> bool {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        name == "tests.rs"
+            || name.ends_with("_tests.rs")
+            || path.components().any(|c| c.as_os_str() == "tests")
+    }
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read nir1_graph dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") && !is_test_file(&path) {
+                out.push(path);
+            }
+        }
+    }
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/narrative_extraction");
+    let mut files = vec![base.join("nir1_graph.rs")];
+    collect(&base.join("nir1_graph"), &mut files);
+    assert!(files.len() > 5, "scanned {} files", files.len());
+    let offenders: Vec<String> = files
+        .iter()
+        .filter(|path| {
+            std::fs::read_to_string(path)
+                .expect("read source")
+                .contains("scene_body_declaration::")
+        })
+        .map(|path| path.strip_prefix(&base).unwrap_or(path).display().to_string())
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "production Graph sources reference scene_body_declaration: {offenders:?}"
+    );
 }

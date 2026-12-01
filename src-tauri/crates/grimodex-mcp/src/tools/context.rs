@@ -4,7 +4,7 @@
 //! chapter outlines / L3 current scene / L4 codex) as structured JSON so an
 //! external MCP client gets in one call what would otherwise take a dozen
 //! orchestrated read tools. Read-only; every query is scoped to the active
-//! project (XPROJ defense). Secret foreshadows are excluded everywhere.
+//! project (XPROJ defense). Secret foreshadows are included in AI context.
 //!
 //! Deliberate v1 cuts (documented, not oversights): no token budgeting/trim
 //! (the caller sees char counts and can trim), no codex relation BFS /
@@ -129,9 +129,9 @@ pub struct WritingContext {
     pub story_so_far_dropped: usize,
     pub scene: SceneContext,
     pub timeline_neighbors: SceneTimelineNeighbors,
-    /// Foreshadows planted or resolved in this scene (secret excluded).
+    /// Foreshadows planted or resolved in this scene (abandoned excluded).
     pub scene_foreshadows: Vec<SceneForeshadowRef>,
-    /// Project-wide unresolved foreshadows (secret excluded).
+    /// Project-wide unresolved foreshadows, including secret ones.
     pub open_foreshadows: Vec<OpenForeshadowSummary>,
     pub codex: CodexContextLayer,
 }
@@ -152,9 +152,23 @@ pub(crate) fn build_writing_context(
     };
 
     let project = db::get_project(conn, project_id)?;
-    let all_nodes = db::list_tree_nodes(conn, project_id, &TreeFilter::default())?;
+    // archived の行は出さず、その下の live の場面は archived の行の位置へ繰り上げる
+    // （`db::collapse_archived_nodes`。Q-E1）。読む順と章の概要の祖先の辿りが途切れない。
+    let all_nodes = db::collapse_archived_nodes(db::list_tree_nodes_with_archived(
+        conn,
+        project_id,
+        &TreeFilter::default(),
+    )?);
 
-    let chapter_outlines = collect_chapter_outlines(&all_nodes, &scene_meta);
+    // 辿りの起点は、付け替えの後の行（`parent_id` が最も近い live の祖先）から取る。
+    // `scene_meta` の生の `parent_id` は archived の folder を指しうり、`all_nodes` に無いので
+    // そこで辿りが止まって上の live の章の概要まで消える。root から届かない場面は従来どおり
+    // `scene_meta` に落ちる。
+    let anchor = all_nodes
+        .iter()
+        .find(|n| n.id == scene_id)
+        .unwrap_or(&scene_meta);
+    let chapter_outlines = collect_chapter_outlines(&all_nodes, anchor);
     let (story_so_far, story_so_far_dropped) = collect_story_so_far(&all_nodes, scene_id);
 
     // Scene extras not carried by TreeNode (intent), plus the body.
@@ -169,7 +183,7 @@ pub(crate) fn build_writing_context(
 
     let timeline_neighbors = db::get_scene_timeline_neighbors(conn, project_id, scene_id)?;
     let scene_foreshadows = collect_scene_foreshadows(conn, project_id, scene_id)?;
-    let open_foreshadows = db::list_open_foreshadows(conn, project_id)?;
+    let open_foreshadows = db::list_open_foreshadows(conn, project_id, false)?;
 
     // Mention scan covers title + synopsis + intent + body so codex resolves
     // even while the scene body is still an empty draft.
@@ -302,8 +316,7 @@ fn collect_story_so_far(all_nodes: &[TreeNode], scene_id: &str) -> (Vec<StorySyn
 }
 
 /// Foreshadows planted (setup rows) or resolved (payoff_scene_id) in this
-/// scene. Secret and abandoned foreshadows are excluded — this payload goes to
-/// an external AI, and `secret` exists precisely to keep a twist out of AI
+/// scene. Abandoned foreshadows are excluded; secret ones remain in the AI
 /// context. Scoping runs through foreshadows.project_id (XPROJ).
 fn collect_scene_foreshadows(
     conn: &Connection,
@@ -321,7 +334,7 @@ fn collect_scene_foreshadows(
          FROM foreshadow_setups s
          JOIN foreshadows f ON f.id = s.foreshadow_id
          WHERE s.scene_id = ?1 AND f.project_id = ?2
-           AND f.secret = 0 AND f.abandoned = 0 AND s.is_orphan = 0
+           AND f.abandoned = 0 AND s.is_orphan = 0
          ORDER BY s.created_at",
     )?;
     let setups = setup_stmt.query_map(rusqlite::params![scene_id, project_id], |row| {
@@ -346,7 +359,7 @@ fn collect_scene_foreshadows(
         "SELECT id, title, intent, load_bearing
          FROM foreshadows
          WHERE payoff_scene_id = ?1 AND project_id = ?2
-           AND secret = 0 AND abandoned = 0",
+           AND abandoned = 0",
     )?;
     let payoffs = payoff_stmt.query_map(rusqlite::params![scene_id, project_id], |row| {
         Ok(SceneForeshadowRef {
@@ -1091,20 +1104,37 @@ mod tests {
     // ---------------- foreshadows ----------------
 
     #[test]
-    fn scene_foreshadows_setup_payoff_and_secret_exclusion() {
+    fn scene_foreshadows_include_secret_and_open_list_filters_closed_rows() {
         let conn = make_simple_db();
         seed_project(&conn, "p1", "N");
         seed_node(&conn, "s1", "p1", None, "scene", "S1", None, "a0", "{}");
-        // non-secret with a setup in this scene
+        // Non-secret with a setup in this scene.
         seed_foreshadow(&conn, "f1", "p1", "刻印の謎", false);
         seed_setup(&conn, "su1", "f1", "s1");
-        // secret with a setup in this scene → must be invisible
+        // Secret with a setup in this scene remains in AI context.
         seed_foreshadow(&conn, "f2", "p1", "黒幕の正体", true);
         seed_setup(&conn, "su2", "f2", "s1");
         // non-secret paid off in this scene
         seed_foreshadow(&conn, "f3", "p1", "古い約束", false);
         conn.execute(
             "UPDATE foreshadows SET payoff_scene_id = 's1' WHERE id = 'f3'",
+            [],
+        )
+        .unwrap();
+        // Secret foreshadow planned for payoff in this scene also remains.
+        seed_foreshadow(&conn, "f4", "p1", "古い誓い", true);
+        conn.execute(
+            "UPDATE foreshadows SET payoff_scene_id = 's1' WHERE id = 'f4'",
+            [],
+        )
+        .unwrap();
+        seed_foreshadow(&conn, "f5", "p1", "放棄された謎", false);
+        conn.execute("UPDATE foreshadows SET abandoned = 1 WHERE id = 'f5'", [])
+            .unwrap();
+        seed_setup(&conn, "su5", "f5", "s1");
+        seed_foreshadow(&conn, "f6", "p1", "回収済みの謎", false);
+        conn.execute(
+            "UPDATE foreshadows SET payoff_confirmed = 1 WHERE id = 'f6'",
             [],
         )
         .unwrap();
@@ -1116,15 +1146,18 @@ mod tests {
             .map(|f| (f.foreshadow_id.as_str(), f.role.as_str()))
             .collect();
         assert!(roles.contains(&("f1", "setup")), "got: {roles:?}");
+        assert!(roles.contains(&("f2", "setup")), "got: {roles:?}");
         assert!(roles.contains(&("f3", "payoff")), "got: {roles:?}");
-        assert!(
-            !roles.iter().any(|(id, _)| *id == "f2"),
-            "secret foreshadow leaked: {roles:?}"
-        );
-        // open_foreshadows integration: f1/f3 open & non-secret; f2 excluded.
+        assert!(roles.contains(&("f4", "payoff")), "got: {roles:?}");
+        assert!(!roles.iter().any(|(id, _)| *id == "f5"));
+        // Secret open rows are included; resolved and abandoned rows stay out.
         let open_ids: Vec<&str> = ctx.open_foreshadows.iter().map(|f| f.id.as_str()).collect();
         assert!(open_ids.contains(&"f1"));
-        assert!(!open_ids.contains(&"f2"), "secret leaked into open list");
+        assert!(open_ids.contains(&"f2"));
+        assert!(open_ids.contains(&"f3"));
+        assert!(open_ids.contains(&"f4"));
+        assert!(!open_ids.contains(&"f5"));
+        assert!(!open_ids.contains(&"f6"));
     }
 
     #[test]
@@ -1275,5 +1308,143 @@ mod tests {
             1,
             "intent text participates in mention scan"
         );
+    }
+
+    // ---------------- archived（lane E2-c / DR-ARC-2） ----------------
+
+    fn archive_world() -> Connection {
+        let conn = make_simple_db();
+        crate::db::tests::archived_reads::seed_archive_tree(&conn);
+        conn
+    }
+
+    fn story_ids(ctx: &WritingContext) -> Vec<&str> {
+        ctx.story_so_far
+            .iter()
+            .map(|s| s.scene_id.as_str())
+            .collect()
+    }
+
+    fn outline_titles(ctx: &WritingContext) -> Vec<&str> {
+        ctx.chapter_outlines
+            .iter()
+            .map(|o| o.title.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn writing_context_drops_archived_scenes_but_keeps_reading_order() {
+        let conn = archive_world();
+        // 読む順：s1, a-s2（archived。出ない）, s3, s4（archived の folder の下。繰り上げで残る）, s5。
+        let ctx = build_writing_context(&conn, "p1", "s5").unwrap().unwrap();
+        assert_eq!(story_ids(&ctx), ["s1", "s3", "s4"]);
+        assert_eq!(ctx.story_so_far_dropped, 0);
+    }
+
+    #[test]
+    fn writing_context_for_scene_under_archived_folder_keeps_story_so_far() {
+        let conn = archive_world();
+        // 対象が archived の folder の下の live の場面でも、あらすじは空にならない。
+        let ctx = build_writing_context(&conn, "p1", "s4").unwrap().unwrap();
+        assert_eq!(story_ids(&ctx), ["s1", "s3"]);
+        // archived の folder の章の概要は出ない（祖先を辿るのは途切れない）。
+        assert!(
+            outline_titles(&ctx).is_empty(),
+            "{:?}",
+            outline_titles(&ctx)
+        );
+    }
+
+    #[test]
+    fn writing_context_outline_walk_continues_above_an_archived_folder() {
+        // live の folder L（概要あり）＞ archived の folder A（概要あり）＞ 場面 s。
+        // A の概要は出ず、L の概要は残る（辿りは上へ続ける）。
+        let conn = make_simple_db();
+        seed_project(&conn, "p1", "My Novel");
+        seed_node(
+            &conn,
+            "L",
+            "p1",
+            None,
+            "folder",
+            "Live L",
+            Some("L-outline"),
+            "a0",
+            "{}",
+        );
+        seed_node(
+            &conn,
+            "A",
+            "p1",
+            Some("L"),
+            "folder",
+            "Archived A",
+            Some("A-outline"),
+            "a0",
+            "{}",
+        );
+        seed_node(
+            &conn,
+            "s",
+            "p1",
+            Some("A"),
+            "scene",
+            "Scene s",
+            Some("s-syn"),
+            "a0",
+            "{}",
+        );
+        conn.execute("UPDATE tree_nodes SET archived_at = 'x' WHERE id = 'A'", [])
+            .unwrap();
+        let ctx = build_writing_context(&conn, "p1", "s").unwrap().unwrap();
+        assert_eq!(outline_titles(&ctx), ["Live L"]);
+        // archived が無ければ従来どおり 2 段。
+        conn.execute("UPDATE tree_nodes SET archived_at = NULL", [])
+            .unwrap();
+        let ctx = build_writing_context(&conn, "p1", "s").unwrap().unwrap();
+        assert_eq!(outline_titles(&ctx), ["Live L", "Archived A"]);
+    }
+
+    #[test]
+    fn writing_context_keeps_live_chapter_outline_and_skips_archived_siblings() {
+        let conn = archive_world();
+        let ctx = build_writing_context(&conn, "p1", "s3").unwrap().unwrap();
+        assert_eq!(outline_titles(&ctx), ["Live Chapter"]);
+        assert_eq!(story_ids(&ctx), ["s1"]);
+        assert_eq!(
+            ctx.timeline_neighbors
+                .previous
+                .iter()
+                .map(|n| n.id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1"]
+        );
+    }
+
+    #[test]
+    fn writing_context_for_archived_scene_is_not_found() {
+        let conn = archive_world();
+        assert!(build_writing_context(&conn, "p1", "a-s2")
+            .unwrap()
+            .is_none());
+        // archived の folder の id も、場面でないので not found。
+        assert!(build_writing_context(&conn, "p1", "a-fold")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn writing_context_open_foreshadows_do_not_count_archived_setups() {
+        let conn = archive_world();
+        conn.execute(
+            "INSERT INTO foreshadows (id, project_id, title, intent, secret, created_at, updated_at)
+             VALUES ('f1', 'p1', 'Gun', 'hint', 0, 1, 1)",
+            [],
+        )
+        .unwrap();
+        seed_setup(&conn, "su1", "f1", "s1");
+        seed_setup(&conn, "su2", "f1", "a-s2");
+        let ctx = build_writing_context(&conn, "p1", "s5").unwrap().unwrap();
+        assert_eq!(ctx.open_foreshadows[0].setup_count, 1);
     }
 }

@@ -50,10 +50,13 @@ import type {
 import type { Nir1InitialUsabilitySnapshot } from "./nir1RelatedScenesDeadline";
 import {
   RELATED_SCENES_FETCH_LIMIT,
+  RELATED_SCENES_FOLLOW_UP_GRAPH_WINDOW_MS,
+  RELATED_SCENES_IR_EXTRA_WAIT_MS,
   RELATED_SCENES_MAX,
   RELATED_SCENES_RELATIVE_GAP,
 } from "./relatedScenesConfig";
-import { buildSparseQuery } from "./seedTerms";
+import { useCodexStore } from "@/features/codex/codexStore";
+import { buildRelatedScenesSparseQuery } from "./relatedScenesSparseQuery";
 
 let nextQueryGeneration = 0;
 
@@ -89,6 +92,10 @@ export async function fetchNir1RelatedPastScenes(
   let rawStatus: Nir1RelatedScenesFetchResult["rawStatus"] = "not-started";
   let tRawReadyMs: number | null = null;
   let nativeTiming: Nir1RelatedScenesFetchResult["timing"]["native"];
+  // K6/4 の批准 12（DR-WF-3・4）：`graph-ready` を契機にした取り直しの合流にだけ W_f。
+  const refreshTrigger =
+    options.refreshTrigger === "graph-ready" ? "graph-ready" : null;
+  let joinedGraphWindowMs: number | null = null;
   const isCurrent = () =>
     Boolean(
       workspace &&
@@ -149,6 +156,8 @@ export async function fetchNir1RelatedPastScenes(
         tRawReadyMs,
         tReturnMs: performance.now(),
         ...(nativeTiming ? { native: nativeTiming } : {}),
+        refreshTrigger,
+        graphWindowMs: joinedGraphWindowMs,
       },
     };
   }
@@ -188,9 +197,17 @@ export async function fetchNir1RelatedPastScenes(
       rescueMargin: SEMANTIC_RECALL_RESCUE_MARGIN,
       relativeRescue: { gap: RELATED_SCENES_RELATIVE_GAP },
     };
+    // 日本語は Codex の言及とルビで組む（同期・IPC なし）。英語は従来の文字列のまま。
+    // Native の query binding は tail だけを束ね、Codex の変更では取り直さない。
     const sparse = fetchSparseSceneIds({
       projectId,
-      query: buildSparseQuery(query, body),
+      query: buildRelatedScenesSparseQuery({
+        tailQuery: query,
+        body,
+        docJson: json ?? "",
+        language,
+        codexTargets: useCodexStore.getState().completionTargets,
+      }),
     }).catch(() => {
       debugLog.warn(
         "RelatedScenes",
@@ -201,6 +218,7 @@ export async function fetchNir1RelatedPastScenes(
     if (!listening) {
       if (!options.rawOnly && session.stopReason !== "listener-unavailable")
         return output("cancelled", "invalidated");
+      options.onBeginDecision?.(false);
       const denseHits = await semanticSearch({
         projectId,
         query,
@@ -226,6 +244,8 @@ export async function fetchNir1RelatedPastScenes(
         options.rawOnly ? "invalidated" : "failed",
       );
     }
+    // LP-A1（DR-WF-9）：begin を送る印は呼出しの直前に同期で立てる。
+    options.onBeginDecision?.(true);
     const response = await beginRelatedScenes({
       expectedWorkspacePath: workspace.path,
       projectId,
@@ -292,7 +312,12 @@ export async function fetchNir1RelatedPastScenes(
         session,
         isCurrent,
         onGraphSettled: graphWait.settle,
+        graphWindowMs:
+          refreshTrigger === "graph-ready"
+            ? RELATED_SCENES_FOLLOW_UP_GRAPH_WINDOW_MS
+            : RELATED_SCENES_IR_EXTRA_WAIT_MS,
       });
+      joinedGraphWindowMs = completed.graphWindowMs;
       return output(
         completed.status,
         "failed",

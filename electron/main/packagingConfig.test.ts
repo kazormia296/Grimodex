@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { load } from "js-yaml";
@@ -24,7 +24,7 @@ interface BuilderConfig {
   extraResources?: Array<{
     from: string;
     to: string;
-    filter: string[];
+    filter?: string[];
   }>;
   win?: Record<string, unknown>;
   nsis?: Record<string, unknown>;
@@ -64,7 +64,14 @@ describe("Electron release packaging contract", () => {
       "pnpm --dir electron/native/grimodex-node exec napi build --release --features licensing,legacy-keyring-migration",
     );
     expect(pkg.scripts?.["electron:native:release"]).toBe(
-      "pnpm napi:build:release && pnpm napi:verify:release && pnpm mcp:build:release",
+      "pnpm napi:build:release && pnpm napi:verify:release && pnpm mcp:build:release && pnpm worker:build:release && pnpm worker:verify:release",
+    );
+    // CP-2b: the NIR-1 C-query worker is built without the test seam.
+    expect(pkg.scripts?.["worker:build:release"]).toBe(
+      "cargo build --locked --release --manifest-path src-tauri/Cargo.toml -p grimodex-db --bin nir1-c-query-worker",
+    );
+    expect(pkg.scripts?.["worker:verify:release"]).toBe(
+      "node electron/scripts/verify-release-graph-worker.mjs",
     );
     expect(pkg.scripts?.["electron:package:dir"]).toBe(
       "pnpm electron:native:release && pnpm electron:build && electron-builder --dir",
@@ -100,14 +107,19 @@ describe("Electron release packaging contract", () => {
     ]);
   });
 
-  it("places MCP, semantic tokenizers, and selected rerankers at runtime paths", () => {
+  it("places MCP, tokenizers, selected rerankers, and the model-capability snapshot at runtime paths", () => {
     const config = readBuilderConfig();
 
     expect(config.extraResources).toEqual([
       {
         from: "src-tauri/target/release",
         to: "bin",
-        filter: ["grimodex-mcp", "grimodex-mcp.exe"],
+        filter: [
+          "grimodex-mcp",
+          "grimodex-mcp.exe",
+          "nir1-c-query-worker",
+          "nir1-c-query-worker.exe",
+        ],
       },
       {
         from: "src-tauri/resources/semantic",
@@ -119,7 +131,27 @@ describe("Electron release packaging contract", () => {
         to: "resources/reranker",
         filter: ["phase0b/ja_xsmall/**", "phase0b/en_minilm_l4/**"],
       },
+      {
+        from: "electron/resources",
+        to: "resources/model-capabilities",
+        filter: ["model-capabilities.json"],
+      },
+      {
+        from: "node_modules/tiktoken/encoders/o200k_base.json",
+        to: "resources/tokenizer/o200k_base.json",
+      },
+      {
+        from: "node_modules/tiktoken/lite/tiktoken_bg.wasm",
+        to: "resources/tokenizer/tiktoken_bg.wasm",
+      },
     ]);
+
+    for (const source of [
+      "node_modules/tiktoken/encoders/o200k_base.json",
+      "node_modules/tiktoken/lite/tiktoken_bg.wasm",
+    ]) {
+      expect(statSync(path.join(repoRoot, source)).isFile()).toBe(true);
+    }
   });
 
   it("defines every desktop target, stable artifact names, and GitHub publish", () => {

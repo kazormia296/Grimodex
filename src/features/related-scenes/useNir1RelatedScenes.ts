@@ -20,8 +20,10 @@ let nextQueryGeneration = 0;
 
 /**
  * A Graph that was not usable yet but may be now: a late arrival, or one still
- * warming, stale or busy. Native emits `graph-ready` when such a result is
- * cached; every other outcome has nothing to wait for.
+ * warming, stale or busy, or one whose registration was refused. Native emits
+ * `graph-ready` when such a result is cached, and (DR-PUBG-5-21) when the Graph
+ * Index build of the refused project publishes, which is what can fix a refused
+ * registration; every other outcome has nothing to wait for.
  */
 function awaitsGraphReady(value: Nir1RelatedScenesFetchResult): boolean {
   const outcome = value.graphOutcome;
@@ -29,7 +31,8 @@ function awaitsGraphReady(value: Nir1RelatedScenesFetchResult): boolean {
     outcome === "graph-late" ||
     outcome === "graph-unavailable:warming" ||
     outcome === "graph-unavailable:stale" ||
-    outcome === "graph-unavailable:busy"
+    outcome === "graph-unavailable:busy" ||
+    outcome === "graph-unavailable:registration-unavailable"
   );
 }
 
@@ -67,6 +70,35 @@ export function useNir1RelatedScenes(enabled: boolean) {
     generation: number;
     sceneIds: Set<string>;
   } | null>(null);
+  // RS-JOIN (DR-RSJ-6): a `graph-ready` refresh of the same query keeps the
+  // shown result (and its session, with its invalidation watch) until the new
+  // generation publishes or ends, instead of showing "loading" in between.
+  const graphReadyRefresh = useRef(false);
+  // Whether the running generation was itself a `graph-ready` refresh: only
+  // the first refresh of such a chain skips the debounce (P2-A, DR-RSJ-6).
+  const startedByGraphReady = useRef(false);
+  // LP-A1 (DR-WF-9〜11): the `index-ready` notice is judged synchronously, not
+  // through React state. `indexReadyHold` is the generation that will send
+  // begin and has not yet (a notice there is only noted: the begin it sends
+  // comes after the notice). `indexReadyRearm` restarts the plain 400 ms timer
+  // of the query effect while it waits. Neither is a `graph-ready` mark.
+  const indexReadyHold = useRef<{
+    generation: number;
+    noticed: boolean;
+  } | null>(null);
+  const indexReadyRearm = useRef<(() => void) | null>(null);
+  const queryKey = useRef<readonly unknown[] | null>(null);
+  const carried = useRef<{
+    value: Nir1RelatedScenesFetchResult;
+    unsubscribe?: () => void;
+  } | null>(null);
+  const dropCarried = useRef(() => {
+    const kept = carried.current;
+    carried.current = null;
+    kept?.unsubscribe?.();
+    kept?.value.session?.release();
+    return kept !== null;
+  }).current;
 
   // A revoke of the author's declaration in this window hides the shown
   // Graph-only row of that Scene and queries once more. Closed with the UI.
@@ -117,6 +149,7 @@ export function useNir1RelatedScenes(enabled: boolean) {
       }
       if (awaited !== current.current) return;
       graphReadyGeneration.current = null;
+      graphReadyRefresh.current = true;
       setRefresh((value) => value + 1);
     })
       .then((release) => {
@@ -125,8 +158,15 @@ export function useNir1RelatedScenes(enabled: boolean) {
       })
       .catch(() => {});
     void listenRelatedScenesIndexReady((readyProject) => {
-      if (!disposed && readyProject === projectId)
-        setRefresh((value) => value + 1);
+      if (disposed || readyProject !== projectId) return;
+      const hold = indexReadyHold.current;
+      if (hold !== null && hold.generation === current.current) {
+        hold.noticed = true;
+        return;
+      }
+      const rearm = indexReadyRearm.current;
+      if (rearm !== null) rearm();
+      else setRefresh((value) => value + 1);
     })
       .then(async (release) => {
         await graphReady;
@@ -145,6 +185,7 @@ export function useNir1RelatedScenes(enabled: boolean) {
       unlistenGraph?.();
       graphReadyGeneration.current = null;
       graphReadyDuringFetch.current = null;
+      indexReadyHold.current = null;
       setListening(false);
     };
   }, [enabled, sceneId, projectId, workspace, openRevision]);
@@ -154,7 +195,36 @@ export function useNir1RelatedScenes(enabled: boolean) {
     graphReadyGeneration.current = null;
     fetchingGeneration.current = null;
     graphReadyDuringFetch.current = null;
-    setFetch(null);
+    const key = [
+      enabled,
+      sceneId,
+      nodes,
+      mode,
+      projectId,
+      workspace,
+      openRevision,
+      listening,
+    ];
+    const sameQuery =
+      queryKey.current?.every((value, at) => Object.is(value, key[at])) ??
+      false;
+    queryKey.current = key;
+    const byGraphReady = graphReadyRefresh.current && sameQuery;
+    graphReadyRefresh.current = false;
+    const chained = startedByGraphReady.current;
+    startedByGraphReady.current = byGraphReady;
+    const kept = byGraphReady ? carried.current : null;
+    if (kept) {
+      // The kept result is withdrawn on its own invalidation, as it was while
+      // it was the current generation's.
+      kept.unsubscribe?.();
+      kept.unsubscribe = kept.value.session?.subscribeInvalidation(() => {
+        if (carried.current === kept && dropCarried()) setFetch(null);
+      });
+    } else {
+      dropCarried();
+      setFetch(null);
+    }
     if (!enabled || !sceneId || !listening) {
       setLoading(false);
       return;
@@ -169,12 +239,16 @@ export function useNir1RelatedScenes(enabled: boolean) {
     const recoverRaw = () => {
       // An IR lease can be revoked for a source mutation too. Never publish
       // its old Raw snapshot; re-read the current S2 without waiting on IR.
+      // Both callers come after this generation's answer, which has already
+      // dropped any kept result (DR-RSJ-6).
       setFetch(null);
       graphReadyGeneration.current = null;
       clearTimeout(timer);
       timer = setTimeout(() => run(true), FETCH_DEBOUNCE_MS);
     };
-    const run = (rawOnly = false) => {
+    // K6/4 の批准 12（DR-WF-3）：`graph-ready` を契機にした取り直しの最初の run
+    // だけが子。同じ effect の再試行と Raw の取り直しは別の契機（印なし）。
+    const run = (rawOnly = false, trigger: "graph-ready" | null = null) => {
       if (disposed) return;
       const generation = ++nextQueryGeneration;
       current.current = generation;
@@ -185,6 +259,8 @@ export function useNir1RelatedScenes(enabled: boolean) {
       graphReadyGeneration.current = null;
       fetchingGeneration.current = generation;
       graphReadyDuringFetch.current = null;
+      // A `rawOnly` run never sends begin: a notice refreshes it (DR-WF-11).
+      indexReadyHold.current = rawOnly ? null : { generation, noticed: false };
       setLoading(true);
       observeNir1RelatedScenesQuery(sceneId);
       const isCurrent = () => current.current === generation && !disposed;
@@ -192,13 +268,13 @@ export function useNir1RelatedScenes(enabled: boolean) {
       // sent; otherwise begin is byte-identical to the one before CP-3a. A
       // failed read is no seed; Raw and IR still run. `rawOnly` has no begin.
       if (rawOnly || !isNir1GraphUiEnabled() || !projectId) {
-        start(rawOnly, generation, isCurrent, null);
+        start(rawOnly, generation, isCurrent, null, trigger);
         return;
       }
       void selectNir1GraphSeed(projectId, sceneId)
         .catch(() => null)
         .then((seed) => {
-          if (isCurrent()) start(false, generation, isCurrent, seed);
+          if (isCurrent()) start(false, generation, isCurrent, seed, trigger);
           else if (fetchingGeneration.current === generation)
             fetchingGeneration.current = null;
         });
@@ -208,7 +284,22 @@ export function useNir1RelatedScenes(enabled: boolean) {
       generation: number,
       isCurrent: () => boolean,
       seed: string | null,
+      trigger: "graph-ready" | null,
     ) => {
+      // Ends this generation's hold; whether a notice came while it was held.
+      const releaseHold = () => {
+        const hold = indexReadyHold.current;
+        if (hold?.generation !== generation) return false;
+        indexReadyHold.current = null;
+        return hold.noticed;
+      };
+      // Called synchronously right before begin is sent (true), or when the
+      // fetch takes a path with no begin (false): a notice held for such a
+      // generation refreshes now, as it did before (DR-WF-10・11).
+      const onBeginDecision = (sendsBegin: boolean) => {
+        if (releaseHold() && !sendsBegin && isCurrent())
+          setRefresh((count) => count + 1);
+      };
       void fetchRelatedPastScenes(sceneId, {
         mode: "hybrid",
         ...(rawOnly ? { rawOnly: true } : {}),
@@ -216,6 +307,8 @@ export function useNir1RelatedScenes(enabled: boolean) {
         queryGeneration: generation,
         isCurrent,
         ...(seed !== null ? { graphSeedEntityId: seed } : {}),
+        ...(trigger !== null ? { refreshTrigger: trigger } : {}),
+        onBeginDecision,
       })
         .then((value) => {
           const readyDuringFetch = graphReadyDuringFetch.current === generation;
@@ -223,14 +316,25 @@ export function useNir1RelatedScenes(enabled: boolean) {
             fetchingGeneration.current = null;
             graphReadyDuringFetch.current = null;
           }
+          const missedIndexReady = releaseHold();
           if (disposed || current.current !== generation) {
             value.session?.release();
             return;
           }
+          // DR-WF-11: it ended without sending begin after a notice. Query
+          // again instead of showing it, as the notice did before LP-A1.
+          if (missedIndexReady) {
+            value.session?.release();
+            setRefresh((count) => count + 1);
+            return;
+          }
           published = value;
+          // The new generation has an answer: a kept result leaves now.
+          const hadKept = dropCarried();
           if (value.status !== "completed") {
             value.session?.release();
             if (value.status === "invalidated") recoverRaw();
+            else if (hadKept) setFetch(null);
             return;
           }
           setFetch(value);
@@ -252,8 +356,10 @@ export function useNir1RelatedScenes(enabled: boolean) {
           if (awaitsGraphReady(value)) {
             // A notice that came during the fetch is this generation's one
             // refresh; otherwise wait for the next one.
-            if (readyDuringFetch) setRefresh((count) => count + 1);
-            else graphReadyGeneration.current = generation;
+            if (readyDuringFetch) {
+              graphReadyRefresh.current = true;
+              setRefresh((count) => count + 1);
+            } else graphReadyGeneration.current = generation;
           }
           unsubscribe = value.session?.subscribeInvalidation(() => {
             if (disposed || current.current !== generation) return;
@@ -277,19 +383,47 @@ export function useNir1RelatedScenes(enabled: boolean) {
             fetchingGeneration.current = null;
             graphReadyDuringFetch.current = null;
           }
-          if (!disposed && current.current === generation) setFetch(null);
+          const missedIndexReady = releaseHold();
+          if (!disposed && current.current === generation) {
+            dropCarried();
+            setFetch(null);
+            if (missedIndexReady) setRefresh((count) => count + 1);
+          }
         })
         .finally(() => {
           if (!disposed && current.current === generation) setLoading(false);
         });
     };
-    timer = setTimeout(() => run(), FETCH_DEBOUNCE_MS);
+    // DR-RSJ-6: the first `graph-ready` refresh runs at once; the Graph it
+    // waits for is cached already. Every other start keeps the debounce.
+    const first = () => {
+      if (indexReadyRearm.current === rearm) indexReadyRearm.current = null;
+      run(false, byGraphReady ? "graph-ready" : null);
+    };
+    // LP-A1 (DR-WF-9): an `index-ready` notice restarts only this plain 400 ms
+    // timer, in place. The `graph-ready` timers, `recoverRaw` and the timeout
+    // retry are not registered; a notice there refreshes as before.
+    const rearm = () => {
+      clearTimeout(timer);
+      timer = setTimeout(first, FETCH_DEBOUNCE_MS);
+    };
+    if (!byGraphReady) indexReadyRearm.current = rearm;
+    timer = setTimeout(first, byGraphReady && !chained ? 0 : FETCH_DEBOUNCE_MS);
     return () => {
       disposed = true;
+      if (indexReadyRearm.current === rearm) indexReadyRearm.current = null;
+      indexReadyHold.current = null;
       clearTimeout(timer);
       abort.abort();
-      unsubscribe?.();
-      published?.session?.release();
+      // The shown result is carried to the next run, which keeps or drops it
+      // (the unmount effect below drops it when there is no next run).
+      dropCarried();
+      if (published !== null && published === shown.current)
+        carried.current = { value: published, unsubscribe };
+      else {
+        unsubscribe?.();
+        published?.session?.release();
+      }
     };
   }, [
     enabled,
@@ -301,6 +435,15 @@ export function useNir1RelatedScenes(enabled: boolean) {
     openRevision,
     listening,
     refresh,
+    dropCarried,
   ]);
+  // Declared after the query effect: on unmount its cleanup runs after that
+  // effect's cleanup has carried the shown result, and releases it.
+  useEffect(
+    () => () => {
+      dropCarried();
+    },
+    [dropCarried],
+  );
   return { sceneId, fetch, loading };
 }

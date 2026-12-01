@@ -58,8 +58,9 @@ use super::models::{
 };
 use super::reconciliation_envelope::{
     ensure_v2_proposal_payload_digest, envelope_schema_version,
+    validate_envelope_source_tokens_with_memo,
     validate_envelope_source_tokens_with_validation_context, validate_reconciliation_envelope,
-    SourceBasisRow, ORIGIN_ENVELOPED, ORIGIN_LEGACY_UNBOUND,
+    CatalogTokenMemo, SourceBasisRow, ORIGIN_ENVELOPED, ORIGIN_LEGACY_UNBOUND,
 };
 use super::task_leases::{
     claim_next_task, claimed_task_to_value, load_task_row, persist_task_artifacts,
@@ -69,7 +70,7 @@ use super::INCREMENTAL_FRESHNESS_CURSOR_CONSUMER_ID;
 use crate::narrative_runtime_policy::require_narrative_extraction_allowed;
 use crate::Database;
 
-const CHRONICLE_EXTRACT_SURFACE_PATH: &str = "chronicle.extract";
+pub(crate) const CHRONICLE_EXTRACT_SURFACE_PATH: &str = "chronicle.extract";
 const RUN_CANCELLED_ATTEMPT_ERROR_MESSAGE: &str = "NEX_RUN_CANCELLED: Run cancelled";
 const RUN_CANCELLED_ATTEMPT_FAILURE_CODE: &str = "NEX_RUN_CANCELLED";
 const RUN_CANCELLED_ATTEMPT_POLICY_VERSION: &str = "v1";
@@ -377,7 +378,7 @@ const CHRONICLE_RAW_OBSERVATIONS_ARTIFACT_KIND: &str = "chronicle.raw-observatio
 const CHRONICLE_WINDOW_PLAN_ARTIFACT_KIND: &str = "source.window-plan@1";
 const CHRONICLE_EVENT_CLUSTERS_ARTIFACT_KIND: &str = "chronicle.event-clusters@1";
 const CHRONICLE_EVENT_HYPOTHESES_ARTIFACT_KIND: &str = "chronicle.event-hypotheses@1";
-const CHRONICLE_PROPOSAL_SET_KIND: &str = "chronicle.extract.review@1";
+pub(crate) const CHRONICLE_PROPOSAL_SET_KIND: &str = "chronicle.extract.review@1";
 const CHRONICLE_PLAN_BINDING_FIELD: &str = "chroniclePlanTaskBinding";
 const CHRONICLE_PLAN_BINDING_KIND: &str = "chronicle.plan-proposal-set-binding@1";
 const CHRONICLE_PLAN_MANIFEST_KIND: &str = "chronicle.plan-proposal-set-manifest@1";
@@ -1057,7 +1058,7 @@ pub fn create_run(db: &Database, payload: CreateRunPayload) -> anyhow::Result<Va
         "running"
     };
 
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             require_narrative_extraction_allowed(conn)?;
             let semantic_epoch_id = current_c2zc_run_epoch_in_tx(conn, &payload.project_id)?;
@@ -1156,7 +1157,7 @@ pub(crate) fn create_system_run(
     reuse: SystemRunWorkKeyReuse,
     request: Option<&RunRequestIdentity<'_>>,
 ) -> anyhow::Result<Value> {
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             create_system_run_in_tx(
                 conn,
@@ -3046,7 +3047,7 @@ pub fn cancel_run_with_expectation(
     project_id: String,
     chronicle_blocked_discard: Option<ChronicleBlockedDiscardExpectation>,
 ) -> anyhow::Result<Value> {
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             ensure_run_project(conn, &run_id, &project_id)?;
             ensure_generic_task_api_allowed(conn, &run_id)?;
@@ -3125,7 +3126,7 @@ pub fn claim_task(
     db: &Database,
     payload: super::models::ClaimTaskPayload,
 ) -> anyhow::Result<Value> {
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             require_narrative_extraction_allowed(conn)?;
             ensure_run_project(conn, &payload.run_id, &payload.project_id)?;
@@ -3541,12 +3542,287 @@ pub(crate) struct CurrentChronicleProposalPlanAuthority {
     pub(crate) planned_title: String,
 }
 
-pub(crate) fn load_current_chronicle_proposal_matches(
+/// The sealed plan roster of one current Chronicle ProposalSet, with the Run
+/// it was verified for. The roster is only ever built by
+/// [`ChroniclePlanAuthority::load_verified`] (the full binding verification of
+/// [`load_current_chronicle_proposal_matches`]) or
+/// [`ChroniclePlanAuthority::from_bundle_verified`] (a caller that has just
+/// verified the binding itself); the Decision writer reuses only the first kind.
+pub(crate) struct ChroniclePlanAuthority {
+    project_id: String,
+    run_id: String,
+    proposal_set_id: String,
+    matches: HashMap<String, CurrentChronicleProposalPlanAuthority>,
+    /// The whole binding (owner Task/Attempt, manifest digest, receipt roster,
+    /// artifact digest) was verified by this load.
+    binding_verified: bool,
+}
+
+impl ChroniclePlanAuthority {
+    /// The full verification the Decision writer does for one Proposal.
+    pub(crate) fn load_verified(
+        conn: &Connection,
+        project_id: &str,
+        run_id: &str,
+        proposal_set_id: &str,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            project_id: project_id.to_owned(),
+            run_id: run_id.to_owned(),
+            proposal_set_id: proposal_set_id.to_owned(),
+            matches: load_current_chronicle_proposal_matches(
+                conn,
+                project_id,
+                run_id,
+                proposal_set_id,
+            )?,
+            binding_verified: true,
+        })
+    }
+
+    /// For a caller that verified the binding of `(verified_task_id,
+    /// verified_attempt_id)` just before (the review bundle). Not reusable by
+    /// the Decision writer.
+    pub(crate) fn from_bundle_verified(
+        conn: &Connection,
+        project_id: &str,
+        run_id: &str,
+        proposal_set_id: &str,
+        verified_task_id: &str,
+        verified_attempt_id: &str,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            project_id: project_id.to_owned(),
+            run_id: run_id.to_owned(),
+            proposal_set_id: proposal_set_id.to_owned(),
+            matches: load_validated_chronicle_proposal_matches(
+                conn,
+                run_id,
+                proposal_set_id,
+                verified_task_id,
+                verified_attempt_id,
+            )?,
+            binding_verified: false,
+        })
+    }
+
+    pub(crate) fn matches(&self) -> &HashMap<String, CurrentChronicleProposalPlanAuthority> {
+        &self.matches
+    }
+
+    /// Whether the Decision writer may reuse this roster (see
+    /// [`ChronicleDecisionReuse`]).
+    pub(crate) fn is_fully_verified(&self) -> bool {
+        self.binding_verified
+    }
+}
+
+/// Sealed authority a caller that decides many Proposals of one Run in a row
+/// (the Chronicle bulk approval) verified once, so each Decision does not
+/// verify it again (DR-BAO-10).
+///
+/// Not repeated per Decision, and why none of it needs to be:
+/// - the plan artifact lookup (exactly one, inline-json, canonical digest) and
+///   the `Native` task binding with its owner Task/Attempt state: a completed
+///   Task, its Attempt and its artifacts are never rewritten (every writer of
+///   those rows filters on `queued` / `running`, and the Run cancellation on a
+///   non-terminal Run);
+/// - the manifest digest over the revision-1 payloads and Envelopes (protected
+///   by `narrative_proposal_revisions_v2_immutable_update_guard`) and the
+///   ProposalSet summary (written once, when the plan Task finishes);
+/// - the receipt roster and stage receipts (append-only Run records);
+/// - the Snapshot/catalog proof (the completed snapshot Task, its artifact and
+///   the Run's digests and spec, none written after completion).
+///
+/// Still read by the writer for every Decision, inside its own transaction:
+/// consumption of the set and Application rows, the Run spec, the Proposal's
+/// current Revision and status, its Entity/Relation lock, the Decision's own
+/// target Revision (whose title is compared with the sealed one) and the
+/// Proposal's own entry of the roster. A rewrite of the sealed rows made before
+/// the command is noticed by the up-front verification (it fails and the writer
+/// verifies for itself). One made during the command is noticed, for the rows
+/// the verification stood on, by [`ChronicleReuseWitness`]: the caller compares
+/// it inside every Decision's transaction and stops reusing on a difference.
+pub(crate) struct ChronicleDecisionReuse<'a> {
+    pub(crate) plan: &'a ChroniclePlanAuthority,
+    pub(crate) review: &'a VerifiedChronicleRevisionReviewAuthority,
+}
+
+impl ChronicleDecisionReuse<'_> {
+    /// The authority must belong to the Proposal's own project, Run and set.
+    fn ensure_binds(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        proposal_set_id: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.plan.binding_verified,
+            "NEX_CHRONICLE_DECISION_AUTHORITY_UNVERIFIED: the reused plan roster was not fully verified"
+        );
+        anyhow::ensure!(
+            self.plan.project_id == project_id
+                && self.plan.run_id == run_id
+                && self.plan.proposal_set_id == proposal_set_id
+                && self.review.project_id == project_id
+                && self.review.run_id == run_id,
+            "NEX_CHRONICLE_DECISION_AUTHORITY_MISMATCH: the reused authority belongs to another project, Run or ProposalSet"
+        );
+        Ok(())
+    }
+}
+
+/// What the sealed plan roster and the Snapshot proof were read from, and what
+/// those rows held when they were verified (DR-BAO-10).
+///
+/// The heavy verification (the binding, the manifest, the canonical digests of
+/// the plan artifact and the Snapshot) runs once, before the per-Proposal
+/// transactions. Each Proposal's transaction then re-reads, by primary key
+/// only and in one SELECT, the rows the verification stood on and compares them
+/// with this value: the Run (project, the Snapshot and catalog digests), the
+/// plan owner Task and Attempt (status, version, ownership, attempt number),
+/// the Snapshot owner Task and Attempt (the same) and the two artifacts
+/// (owner, kind, payload digest). A difference means the verified material is
+/// not the material of the transaction, and the writer verifies everything for
+/// itself (the one-Decision path).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ChronicleReuseWitness {
+    ids: ChronicleReuseWitnessIds,
+    seen: Vec<rusqlite::types::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChronicleReuseWitnessIds {
+    plan_task_id: String,
+    plan_attempt_id: String,
+    plan_artifact_id: String,
+    snapshot_task_id: String,
+    snapshot_attempt_id: String,
+    snapshot_artifact_id: String,
+}
+
+impl ChronicleReuseWitness {
+    /// Read the identity of the verified rows and what they hold now. Call it in
+    /// the transaction that verified the plan and the Snapshot.
+    pub(crate) fn capture(
+        conn: &Connection,
+        project_id: &str,
+        run_id: &str,
+    ) -> anyhow::Result<Self> {
+        let (plan_task_id, plan_attempt_id) = sole_chronicle_plan_artifact_owner(conn, run_id)?;
+        let plan_artifact_id: String = conn.query_row(
+            "SELECT id FROM narrative_extraction_artifacts
+              WHERE run_id = ?1 AND task_id = ?2 AND attempt_id = ?3 AND artifact_kind = ?4",
+            params![run_id, plan_task_id, plan_attempt_id, CHRONICLE_PLAN_ARTIFACT_KIND],
+            |row| row.get(0),
+        )?;
+        let snapshot_rows = conn
+            .prepare(
+                "SELECT task.id, attempt.id, artifact.id
+                   FROM narrative_extraction_tasks task
+                   JOIN narrative_extraction_attempts attempt
+                     ON attempt.task_id = task.id
+                    AND attempt.attempt_number = task.attempt_count
+                    AND attempt.status = 'completed'
+                   JOIN narrative_extraction_artifacts artifact
+                     ON artifact.run_id = task.run_id
+                    AND artifact.task_id = task.id
+                    AND artifact.attempt_id = attempt.id
+                    AND artifact.artifact_kind = 'source.snapshot@1'
+                  WHERE task.run_id = ?1
+                    AND task.task_kind = 'source.snapshot@1'
+                    AND task.status = 'completed'",
+            )?
+            .query_map(params![run_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let [(snapshot_task_id, snapshot_attempt_id, snapshot_artifact_id)] =
+            <[_; 1]>::try_from(snapshot_rows).map_err(|_| {
+                anyhow::anyhow!(
+                    "NEX_CHRONICLE_RESUME_TOPOLOGY_INVALID: current Chronicle Run needs exactly one Snapshot Task, Attempt and artifact"
+                )
+            })?;
+        let ids = ChronicleReuseWitnessIds {
+            plan_task_id,
+            plan_attempt_id,
+            plan_artifact_id,
+            snapshot_task_id,
+            snapshot_attempt_id,
+            snapshot_artifact_id,
+        };
+        let seen = Self::read(conn, project_id, run_id, &ids)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "NEX_CHRONICLE_RESUME_TOPOLOGY_INVALID: the verified Run row is no longer readable"
+            )
+        })?;
+        Ok(Self { ids, seen })
+    }
+
+    /// Whether every row this witness stands on still holds what it held at
+    /// capture. One SELECT, primary keys only. An unreadable row is a difference.
+    pub(crate) fn still_holds(&self, conn: &Connection, project_id: &str, run_id: &str) -> bool {
+        matches!(
+            Self::read(conn, project_id, run_id, &self.ids),
+            Ok(Some(now)) if now == self.seen
+        )
+    }
+
+    fn read(
+        conn: &Connection,
+        project_id: &str,
+        run_id: &str,
+        ids: &ChronicleReuseWitnessIds,
+    ) -> rusqlite::Result<Option<Vec<rusqlite::types::Value>>> {
+        const COLUMNS: usize = 24;
+        conn.query_row(
+            "SELECT run.project_id, run.snapshot_digest, run.catalog_digest,
+                    plan_task.run_id, plan_task.task_kind, plan_task.status,
+                    plan_task.version, plan_task.attempt_count,
+                    plan_attempt.task_id, plan_attempt.attempt_number, plan_attempt.status,
+                    plan_artifact.run_id, plan_artifact.task_id, plan_artifact.attempt_id,
+                    plan_artifact.artifact_kind, plan_artifact.payload_digest,
+                    snap_task.run_id, snap_task.status, snap_task.version,
+                    snap_task.attempt_count,
+                    snap_attempt.task_id, snap_attempt.attempt_number, snap_attempt.status,
+                    snap_artifact.payload_digest
+               FROM narrative_extraction_runs run
+               LEFT JOIN narrative_extraction_tasks plan_task ON plan_task.id = ?3
+               LEFT JOIN narrative_extraction_attempts plan_attempt ON plan_attempt.id = ?4
+               LEFT JOIN narrative_extraction_artifacts plan_artifact ON plan_artifact.id = ?5
+               LEFT JOIN narrative_extraction_tasks snap_task ON snap_task.id = ?6
+               LEFT JOIN narrative_extraction_attempts snap_attempt ON snap_attempt.id = ?7
+               LEFT JOIN narrative_extraction_artifacts snap_artifact ON snap_artifact.id = ?8
+              WHERE run.id = ?1 AND run.project_id = ?2",
+            params![
+                run_id,
+                project_id,
+                ids.plan_task_id,
+                ids.plan_attempt_id,
+                ids.plan_artifact_id,
+                ids.snapshot_task_id,
+                ids.snapshot_attempt_id,
+                ids.snapshot_artifact_id,
+            ],
+            |row| {
+                (0..COLUMNS)
+                    .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            },
+        )
+        .optional()
+    }
+}
+
+/// The (Task, Attempt) that owns the one proposal-plan artifact of the Run.
+fn sole_chronicle_plan_artifact_owner(
     conn: &Connection,
-    project_id: &str,
     run_id: &str,
-    proposal_set_id: &str,
-) -> anyhow::Result<HashMap<String, CurrentChronicleProposalPlanAuthority>> {
+) -> anyhow::Result<(String, String)> {
     let mut coordinate_statement = conn.prepare(
         "SELECT task_id, attempt_id
            FROM narrative_extraction_artifacts
@@ -3579,6 +3855,16 @@ pub(crate) fn load_current_chronicle_proposal_matches(
             "NEX_CHRONICLE_PLAN_PROPOSAL_SET_INCONSISTENT: proposal-plan artifact has no Attempt owner"
         )
     })?;
+    Ok((task_id, attempt_id))
+}
+
+pub(crate) fn load_current_chronicle_proposal_matches(
+    conn: &Connection,
+    project_id: &str,
+    run_id: &str,
+    proposal_set_id: &str,
+) -> anyhow::Result<HashMap<String, CurrentChronicleProposalPlanAuthority>> {
+    let (task_id, attempt_id) = sole_chronicle_plan_artifact_owner(conn, run_id)?;
     let validated_set_id = validate_chronicle_plan_proposal_set_binding_for_resume(
         conn,
         project_id,
@@ -3590,7 +3876,50 @@ pub(crate) fn load_current_chronicle_proposal_matches(
         validated_set_id == proposal_set_id,
         "NEX_CHRONICLE_PLAN_PROPOSAL_SET_INCONSISTENT: Native terminal plan binding does not own the Commit ProposalSet"
     );
-    let (artifact, _) = load_chronicle_plan_artifact_payload(conn, run_id, &task_id, &attempt_id)?;
+    chronicle_proposal_matches_of_verified_plan(
+        conn,
+        run_id,
+        proposal_set_id,
+        &task_id,
+        &attempt_id,
+    )
+}
+
+/// The same roster as [`load_current_chronicle_proposal_matches`], for a caller
+/// that has just run `validate_chronicle_plan_proposal_set_binding_for_resume`
+/// for `(verified_task_id, verified_attempt_id)` and the ProposalSet it
+/// returned (the review bundle). The Run must still own exactly one plan
+/// artifact and it must belong to that same Task / Attempt; the binding is not
+/// verified a second time.
+pub(crate) fn load_validated_chronicle_proposal_matches(
+    conn: &Connection,
+    run_id: &str,
+    proposal_set_id: &str,
+    verified_task_id: &str,
+    verified_attempt_id: &str,
+) -> anyhow::Result<HashMap<String, CurrentChronicleProposalPlanAuthority>> {
+    let (task_id, attempt_id) = sole_chronicle_plan_artifact_owner(conn, run_id)?;
+    anyhow::ensure!(
+        task_id == verified_task_id && attempt_id == verified_attempt_id,
+        "NEX_CHRONICLE_PLAN_PROPOSAL_SET_INCONSISTENT: the plan artifact is not owned by the verified Task and Attempt"
+    );
+    chronicle_proposal_matches_of_verified_plan(
+        conn,
+        run_id,
+        proposal_set_id,
+        &task_id,
+        &attempt_id,
+    )
+}
+
+fn chronicle_proposal_matches_of_verified_plan(
+    conn: &Connection,
+    run_id: &str,
+    proposal_set_id: &str,
+    task_id: &str,
+    attempt_id: &str,
+) -> anyhow::Result<HashMap<String, CurrentChronicleProposalPlanAuthority>> {
+    let (artifact, _) = load_chronicle_plan_artifact_payload(conn, run_id, task_id, attempt_id)?;
     anyhow::ensure!(
         artifact.get("proposalSetId").and_then(Value::as_str) == Some(proposal_set_id),
         "NEX_CHRONICLE_PLAN_PROPOSAL_SET_INCONSISTENT: proposal-plan artifact does not bind the Commit ProposalSet"
@@ -3802,7 +4131,7 @@ fn load_chronicle_plan_proposal_manifest(
 }
 
 fn save_chronicle_plan_proposal_set_in_tx(
-    conn: &Connection,
+    conn: &mut Connection,
     payload: &FinishTaskPayload,
     finish: &ChroniclePlanProposalSetFinish,
     validation_owner: &mut dyn GraphWorkControl,
@@ -4121,7 +4450,7 @@ pub fn finish_task_with_control(
         .unwrap_or_else(default_object_json);
     let output_json = serde_json::to_string(&output_value)?;
 
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             validation_owner.check(super::nir1_entity_relation_index::GraphWorkStage::Source)?;
             ensure_run_project(conn, &payload.run_id, &payload.project_id)?;
@@ -4238,7 +4567,7 @@ pub fn fail_task(db: &Database, payload: FailTaskPayload) -> anyhow::Result<Valu
     let requeue = payload.requeue.unwrap_or(false);
     let next_status = if requeue { "queued" } else { "failed" };
 
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             ensure_run_project(conn, &payload.run_id, &payload.project_id)?;
             ensure_generic_task_api_allowed(conn, &payload.run_id)?;
@@ -4441,6 +4770,7 @@ pub fn get_run_review_bundle(
         // not select the most recently inserted set: bind the review bundle
         // to the immutable first revision, the exact finishing Task/Attempt,
         // its canonical plan artifact, and the Native manifest instead.
+        let mut verified_plan_coordinates: Option<(String, String)> = None;
         let current_chronicle_proposal_set_id = if current_chronicle_spec {
             let plan_attempt: Option<(String, String)> = conn
                 .query_row(
@@ -4459,13 +4789,15 @@ pub fn get_run_review_bundle(
                 .optional()?;
             match plan_attempt {
                 Some((task_id, attempt_id)) => {
-                    Some(validate_chronicle_plan_proposal_set_binding_for_resume(
+                    let proposal_set_id = validate_chronicle_plan_proposal_set_binding_for_resume(
                         conn,
                         &project_id,
                         &run_id,
                         &task_id,
                         &attempt_id,
-                    )?)
+                    )?;
+                    verified_plan_coordinates = Some((task_id, attempt_id));
+                    Some(proposal_set_id)
                 }
                 None => {
                     let proposal_set_count: i64 = conn.query_row(
@@ -4626,6 +4958,24 @@ pub fn get_run_review_bundle(
                     obj.insert("application".to_string(), json!(application));
                 }
                 proposals.push(proposal);
+            }
+        }
+
+        // Native's bulk-approval judgement (BAO/1), computed from stored values
+        // only. Current Chronicle reviews only; other surfaces share this read.
+        if current_chronicle_spec {
+            if let Some(proposal_set_id) = current_chronicle_proposal_set_id.as_deref() {
+                super::bulk_approval::attach_bulk_approval(
+                    conn,
+                    &project_id,
+                    &run_id,
+                    proposal_set_id,
+                    verified_plan_coordinates
+                        .as_ref()
+                        .map(|(task_id, attempt_id)| (task_id.as_str(), attempt_id.as_str())),
+                    &mut proposals,
+                );
+                super::redecidable_proposals::attach_redecide_status(conn, &project_id, &mut proposals)?;
             }
         }
 
@@ -4820,7 +5170,7 @@ fn save_proposal_set_atomic(
         Some(control) => control,
         None => &mut compatibility_owner,
     };
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             validation_owner.check(super::nir1_entity_relation_index::GraphWorkStage::Source)?;
             require_narrative_extraction_allowed(conn)?;
@@ -4838,7 +5188,7 @@ fn save_proposal_set_atomic(
 /// in its own immediate transaction; Chronicle's typed plan finish invokes it
 /// from the Task terminal transaction so save and completion cannot diverge.
 fn save_proposal_set_in_tx(
-    conn: &Connection,
+    conn: &mut Connection,
     payload: &SaveProposalSetPayload,
     validation_owner: &mut dyn GraphWorkControl,
 ) -> anyhow::Result<Value> {
@@ -4892,7 +5242,7 @@ fn save_proposal_set_in_tx(
 }
 
 fn insert_proposal_seed(
-    conn: &Connection,
+    conn: &mut Connection,
     proposal_set_id: &str,
     run_id: &str,
     project_id: &str,
@@ -5048,7 +5398,7 @@ fn insert_proposal_seed(
 /// the ProposalSet transaction: a V2 root without these authorities would be
 /// reviewable but could never safely enter the Human writer.
 fn materialize_initial_v2_authorities_in_tx(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     run_id: &str,
     revision_id: &str,
@@ -5316,7 +5666,7 @@ pub fn append_revision_with_control(
     payload: AppendRevisionPayload,
     control: &mut dyn GraphWorkControl,
 ) -> anyhow::Result<Value> {
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             require_narrative_extraction_allowed(conn)?;
             control.check(super::nir1_entity_relation_index::GraphWorkStage::Source)?;
@@ -5328,10 +5678,21 @@ pub fn append_revision_with_control(
 /// Append a new revision on an existing connection/transaction.
 /// Callers own the surrounding `with_immediate_transaction` so this can be
 /// composed atomically with other writes (see `revise_and_decide`).
-fn append_revision_on_conn(
-    conn: &Connection,
+pub(super) fn append_revision_on_conn(
+    conn: &mut Connection,
     payload: &AppendRevisionPayload,
     validation_owner: &mut dyn GraphWorkControl,
+) -> anyhow::Result<Value> {
+    append_revision_on_conn_with_catalog_tokens(conn, payload, validation_owner, None)
+}
+
+/// [`append_revision_on_conn`] for a writer that appends many revisions in one
+/// transaction and writes no Codex data (see [`CatalogTokenMemo`]).
+pub(super) fn append_revision_on_conn_with_catalog_tokens(
+    conn: &mut Connection,
+    payload: &AppendRevisionPayload,
+    validation_owner: &mut dyn GraphWorkControl,
+    catalog_tokens: Option<&mut CatalogTokenMemo>,
 ) -> anyhow::Result<Value> {
     ensure_proposal_not_applied(conn, &payload.proposal_id)?;
     ensure_current_chronicle_proposal_set_unconsumed(conn, &payload.proposal_id)?;
@@ -5453,12 +5814,13 @@ fn append_revision_on_conn(
             "NEX_NARRATIVE_V2_ACTIVATION_DISABLED: production revision append cannot activate Envelope V2"
         );
         ensure_v2_proposal_payload_digest(envelope, &payload.payload_json)?;
-        let mut validation = validation_context(conn, validation_owner);
-        validate_envelope_source_tokens_with_validation_context(
-            &mut validation,
+        validate_envelope_source_tokens_with_memo(
+            conn,
             &payload.project_id,
             &payload.run_id,
             envelope,
+            validation_owner,
+            catalog_tokens,
         )?;
     }
     let origin_kind = if validated_envelope.is_some() {
@@ -5568,12 +5930,35 @@ pub fn append_human_decision(
     )
 }
 
+/// Human decision on an existing transaction. The actor is the same fixed
+/// `electron:human-review` that [`append_human_decision`] records; the caller
+/// owns the surrounding `with_immediate_transaction` (the Chronicle bulk
+/// approval composes this with the Human-derived child creation).
+///
+/// `reuse` is for a caller that decides many Proposals of one Run and verified
+/// the Run's sealed authority once. `None` is the one-Decision path: the writer
+/// verifies everything itself.
+pub(crate) fn append_human_decision_in_tx_with_reuse(
+    conn: &Connection,
+    payload: &AppendDecisionPayload,
+    reuse: Option<&ChronicleDecisionReuse<'_>>,
+) -> anyhow::Result<Value> {
+    append_decision_on_conn_with_reuse(
+        conn,
+        payload,
+        &TrustedDecisionActor::Human {
+            actor_id: "electron:human-review".to_string(),
+        },
+        reuse,
+    )
+}
+
 fn append_decision_with_actor(
     db: &Database,
     payload: AppendDecisionPayload,
     actor: TrustedDecisionActor,
 ) -> anyhow::Result<Value> {
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             require_narrative_extraction_allowed(conn)?;
             append_decision_on_conn(conn, &payload, &actor)
@@ -5588,6 +5973,15 @@ fn append_decision_on_conn(
     conn: &Connection,
     payload: &AppendDecisionPayload,
     actor: &TrustedDecisionActor,
+) -> anyhow::Result<Value> {
+    append_decision_on_conn_with_reuse(conn, payload, actor, None)
+}
+
+fn append_decision_on_conn_with_reuse(
+    conn: &Connection,
+    payload: &AppendDecisionPayload,
+    actor: &TrustedDecisionActor,
+    reuse: Option<&ChronicleDecisionReuse<'_>>,
 ) -> anyhow::Result<Value> {
     let proposal_status = map_decision_to_status(&payload.decision)?;
     ensure_nir1_entity_relation_decision_is_appendable(conn, payload)?;
@@ -5604,6 +5998,7 @@ fn append_decision_on_conn(
         payload,
         proposal_status,
         &decision_value,
+        reuse,
     )?;
     let decision_json = serde_json::to_string(&decision_value)?;
     let decision_id = Uuid::new_v4().to_string();
@@ -5694,6 +6089,181 @@ fn append_decision_on_conn(
     }))
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum RemovedVia {
+    ScreenDelete,
+    UndoRedo,
+    SnapshotRestore,
+    CommitUndo,
+    McpDelete,
+    AgentDelete,
+}
+
+// Keep Applications outermost so SQLite visits them once for the entire removal set.
+const REMOVED_EVENT_PROPOSALS_SQL: &str = "
+    SELECT p.id, r.id, MIN(a.applied_entity_id), d.id
+      FROM narrative_proposal_applications a
+      CROSS JOIN narrative_apply_commits c ON c.id = a.commit_id
+      CROSS JOIN narrative_proposal_sets s ON s.id = c.proposal_set_id
+                                    AND s.run_id = c.run_id AND s.project_id = c.project_id
+      CROSS JOIN narrative_extraction_runs run ON run.id = s.run_id AND run.project_id = s.project_id
+      CROSS JOIN narrative_proposals p ON p.id = a.proposal_id AND p.proposal_set_id = s.id
+      CROSS JOIN narrative_proposal_revisions r ON r.proposal_id = p.id AND r.id = p.current_revision_id
+      CROSS JOIN narrative_proposal_decisions d ON d.id = (
+           SELECT latest.id FROM narrative_proposal_decisions latest
+            WHERE latest.proposal_id = p.id ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1)
+     WHERE c.project_id = ?1 AND a.applied_entity_id IN (SELECT value FROM json_each(?2))
+       AND a.application_kind = 'normal' AND a.applied_entity_kind = 'event'
+       AND NOT EXISTS (SELECT 1 FROM narrative_proposal_applications compensation
+                        WHERE compensation.application_kind = 'compensation'
+                          AND compensation.compensates_application_id = a.id)
+       AND p.kind <> ?3 AND r.id = a.revision_id AND p.status = 'approved'
+       AND d.revision_id = r.id AND d.decision = 'approved'
+     GROUP BY p.id, r.id, d.id";
+
+pub(crate) fn count_removed_event_proposals(
+    conn: &Connection,
+    project_id: &str,
+    event_ids: &[String],
+) -> anyhow::Result<usize> {
+    if event_ids.is_empty() {
+        return Ok(0);
+    }
+    Ok(conn.query_row(
+        &format!("SELECT count(*) FROM ({REMOVED_EVENT_PROPOSALS_SQL})"),
+        params![
+            project_id,
+            serde_json::to_string(event_ids)?,
+            NIR1_ENTITY_RELATION_PROPOSAL_KIND
+        ],
+        |row| row.get::<_, i64>(0),
+    )?
+    .try_into()?)
+}
+
+pub(crate) enum EventExistenceChange<'a> {
+    /// The author's re-approval (SRD/1 RA). The writer judges the target itself.
+    Reapproved {
+        target: &'a super::ChronicleBulkApproveTarget,
+        decision_id: &'a str,
+    },
+    Removed {
+        event_ids: &'a [String],
+        via: RemovedVia,
+    },
+}
+
+/// Only Native selects the targets, actor and decision. Finish the read before mutating
+/// the tables it depends on. The caller owns the transaction and must propagate errors.
+pub(crate) fn append_event_existence_decisions_in_tx(
+    conn: &Connection,
+    project_id: &str,
+    change: EventExistenceChange<'_>,
+) -> anyhow::Result<usize> {
+    anyhow::ensure!(
+        !conn.is_autocommit(),
+        "event existence decisions require a transaction"
+    );
+    let (decision, actor, targets) = match change {
+        EventExistenceChange::Removed { event_ids, via } => {
+            if event_ids.is_empty() {
+                return Ok(0);
+            }
+            let targets = conn
+                .prepare(REMOVED_EVENT_PROPOSALS_SQL)?
+                .query_map(
+                    params![
+                        project_id,
+                        serde_json::to_string(event_ids)?,
+                        NIR1_ENTITY_RELATION_PROPOSAL_KIND
+                    ],
+                    |row| {
+                        let detail = json!({
+                            "cause": "event-removed",
+                            "removedVia": via,
+                            "removedEventId": row.get::<_, String>(2)?,
+                            "revokesDecisionId": row.get::<_, String>(3)?,
+                        });
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            detail,
+                            Uuid::new_v4().to_string(),
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            (
+                "rejected",
+                TrustedDecisionActor::Automated {
+                    actor_id: "native:event-existence-sync".into(),
+                },
+                targets,
+            )
+        }
+        EventExistenceChange::Reapproved {
+            target,
+            decision_id,
+        } => {
+            let rejection_id = match super::reapproval::judge_reapproval(conn, project_id, target)?
+            {
+                super::reapproval::Eligibility::Eligible { rejection_id } => rejection_id,
+                super::reapproval::Eligibility::Skip(reason) => {
+                    anyhow::bail!("NEX_REAPPROVE_NOT_ELIGIBLE: {reason}")
+                }
+            };
+            (
+                "approved",
+                TrustedDecisionActor::Human {
+                    actor_id: "electron:human-review".into(),
+                },
+                vec![(
+                    target.proposal_id.clone(),
+                    target.revision_id.clone(),
+                    json!({"cause": "event-reapproved", "reapprovesDecisionId": rejection_id}),
+                    decision_id.to_owned(),
+                )],
+            )
+        }
+    };
+    for (proposal, revision, detail, decision_id) in &targets {
+        let authority = derive_decision_authority(&actor, project_id, proposal, revision, detail)?;
+        conn.execute(
+            "INSERT INTO narrative_proposal_decisions
+                (id, proposal_id, revision_id, decision, decision_json, created_at, created_by,
+                 actor_kind, actor_id, authority_scope, override_field_paths_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7, ?9, ?10)",
+            params![
+                decision_id,
+                proposal,
+                revision,
+                decision,
+                detail.to_string(),
+                next_decision_created_at(conn, proposal)?,
+                authority.actor_id,
+                authority.actor_kind,
+                authority.authority_scope,
+                serde_json::to_string(&authority.override_field_paths)?
+            ],
+        )?;
+        let updated = conn.execute(
+            "UPDATE narrative_proposals SET status = ?1, updated_at = datetime('now')
+              WHERE id = ?2 AND current_revision_id = ?3",
+            params![map_decision_to_status(decision)?, proposal, revision],
+        )?;
+        anyhow::ensure!(
+            updated == 1,
+            "NEX_PROPOSAL_REVISION_MISMATCH: current revision changed"
+        );
+    }
+    if !targets.is_empty() {
+        super::nir1_chronicle_index::invalidate::suspend_project_in_tx(conn, project_id)?;
+    }
+    Ok(targets.len())
+}
+
 /// A typed Entity/Relation Revision is an immutable human-review decision
 /// point. Generic Proposal decision replay must not turn a rejected/deferred
 /// Revision back into an approved one. The one intentional transition kept
@@ -5758,6 +6328,7 @@ fn validate_current_chronicle_decision_against_plan(
     payload: &AppendDecisionPayload,
     proposal_status: &str,
     decision_value: &Value,
+    reuse: Option<&ChronicleDecisionReuse<'_>>,
 ) -> anyhow::Result<()> {
     let context: Option<(String, String, String, String)> = conn
         .query_row(
@@ -5781,13 +6352,22 @@ fn validate_current_chronicle_decision_against_plan(
     if !current_chronicle_run_spec_for_run(conn, &project_id, &run_id)? {
         return Ok(());
     }
-    let plan_authority = load_current_chronicle_proposal_matches(
-        conn,
-        &project_id,
-        &run_id,
-        &proposal_set_id,
-    )?
-    .remove(&proposal_key)
+    // Reused authority: the sealed plan roster was verified in full once by the
+    // caller (see `ChronicleDecisionReuse`); the lookup of this Proposal's own
+    // entry and everything below stays per Decision.
+    let plan_authority = match reuse {
+        Some(reuse) => {
+            reuse.ensure_binds(&project_id, &run_id, &proposal_set_id)?;
+            reuse.plan.matches.get(&proposal_key).cloned()
+        }
+        None => load_current_chronicle_proposal_matches(
+            conn,
+            &project_id,
+            &run_id,
+            &proposal_set_id,
+        )?
+        .remove(&proposal_key),
+    }
     .ok_or_else(|| {
         anyhow::anyhow!(
             "NEX_CHRONICLE_PLAN_PROPOSAL_SET_INCONSISTENT: current Proposal has no sealed match metadata"
@@ -5813,12 +6393,19 @@ fn validate_current_chronicle_decision_against_plan(
             "NEX_CHRONICLE_APPLY_REVIEW_INCOMPLETE: current Chronicle Proposal cannot be terminalized as deferred/already-satisfied; the planner omits already-satisfied hypotheses instead of creating a Proposal"
         );
     }
-    let revision_review_authority =
-        load_verified_chronicle_revision_review_authority(conn, &project_id, &run_id)?;
+    let loaded_review_authority;
+    let revision_review_authority = match reuse {
+        Some(reuse) => reuse.review,
+        None => {
+            loaded_review_authority =
+                load_verified_chronicle_revision_review_authority(conn, &project_id, &run_id)?;
+            &loaded_review_authority
+        }
+    };
     let current_revision_requires_probable_duplicate_review =
         current_chronicle_revision_requires_probable_duplicate_review(
             conn,
-            &revision_review_authority,
+            revision_review_authority,
             &proposal_set_id,
             &payload.proposal_id,
             &payload.revision_id,
@@ -5915,7 +6502,7 @@ fn revise_and_decide_with_actor(
     actor: TrustedDecisionActor,
     validation_owner: &mut dyn GraphWorkControl,
 ) -> anyhow::Result<Value> {
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             require_narrative_extraction_allowed(conn)?;
             validation_owner.check(super::nir1_entity_relation_index::GraphWorkStage::Source)?;
@@ -6444,6 +7031,12 @@ mod unit_tests {
         SetNarrativeRuntimePolicyInput,
     };
     use serde_json::json;
+
+    // The file drives the product delete paths (SRD/1 X), so it lives outside
+    // the semantic boundary of this directory, whose code must not call writers.
+    mod event_existence_tests {
+        include!("../event_existence_tests.rs");
+    }
 
     #[test]
     fn project_creation_reservations_count_and_release_without_run_id_leaks() {
@@ -9571,7 +10164,7 @@ mod unit_tests {
                 .to_string()
                 .contains("NEX_SYSTEM_RUN_API_FORBIDDEN"));
 
-            db.with_conn(|conn| {
+            db.with_conn_mut(|conn| {
                 with_immediate_transaction(conn, |conn| {
                     transition_run_status_in_tx(conn, &run_id, NarrativeRunStatus::Completed)?;
                     record_run_outcome_in_tx(
@@ -10382,5 +10975,74 @@ mod unit_tests {
         assert_eq!(first["reused"], false);
         assert_eq!(second["reused"], false);
         assert_ne!(first["runId"], second["runId"]);
+    }
+}
+
+#[cfg(test)]
+mod chronicle_decision_reuse_tests {
+    use super::*;
+
+    fn plan(project: &str, run: &str, set: &str, verified: bool) -> ChroniclePlanAuthority {
+        ChroniclePlanAuthority {
+            project_id: project.to_owned(),
+            run_id: run.to_owned(),
+            proposal_set_id: set.to_owned(),
+            matches: HashMap::new(),
+            binding_verified: verified,
+        }
+    }
+
+    fn review(project: &str, run: &str) -> VerifiedChronicleRevisionReviewAuthority {
+        VerifiedChronicleRevisionReviewAuthority {
+            project_id: project.to_owned(),
+            run_id: run.to_owned(),
+        }
+    }
+
+    fn bind(
+        plan: &ChroniclePlanAuthority,
+        review: &VerifiedChronicleRevisionReviewAuthority,
+    ) -> anyhow::Result<()> {
+        ChronicleDecisionReuse { plan, review }.ensure_binds("p", "r", "s")
+    }
+
+    #[test]
+    fn a_reused_authority_binds_only_its_own_project_run_and_set() {
+        bind(&plan("p", "r", "s", true), &review("p", "r")).expect("its own project, Run and set");
+        for (label, plan, review) in [
+            (
+                "other project",
+                plan("p2", "r", "s", true),
+                review("p", "r"),
+            ),
+            ("other Run", plan("p", "r2", "s", true), review("p", "r")),
+            ("other set", plan("p", "r", "s2", true), review("p", "r")),
+            (
+                "review of another Run",
+                plan("p", "r", "s", true),
+                review("p", "r2"),
+            ),
+            (
+                "review of another project",
+                plan("p", "r", "s", true),
+                review("p2", "r"),
+            ),
+        ] {
+            let error = bind(&plan, &review).expect_err(label);
+            assert!(
+                format!("{error:#}").contains("NEX_CHRONICLE_DECISION_AUTHORITY_MISMATCH"),
+                "{label}: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plan_roster_that_was_not_fully_verified_is_never_reused() {
+        let error = bind(&plan("p", "r", "s", false), &review("p", "r"))
+            .expect_err("a bundle-verified roster is not the writer's own verification");
+        assert!(
+            format!("{error:#}").contains("NEX_CHRONICLE_DECISION_AUTHORITY_UNVERIFIED"),
+            "{error:#}"
+        );
     }
 }

@@ -13,6 +13,11 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { UnplacedBeatItem } from "@/features/editor/UnplacedBeatItem";
 import { PlacedBeatList } from "@/features/editor/PlacedBeatList";
 import { generateBeatsFromSynopsis } from "@/features/editor/beat/generateBeatsFromSynopsis";
+import { useAiGate } from "@/features/ai-policy/useAiGate";
+import { isSceneDisplayedInBothGroups } from "./inlineAi/editorDocumentRegistry";
+import { isUnplacedBeatEditingLocked } from "./inlineAi/inlineAiPeerGuard";
+import { useInlineAiStore } from "./inlineAi/inlineAiStore";
+import { useTabStore } from "./tabStore";
 import { useTranslation } from "react-i18next";
 import type { CodexMentionPopupState } from "@/features/codex/CodexMentionExtension";
 
@@ -48,6 +53,10 @@ export function BeatsHeader({
     (s) => s.sceneBeats[sceneId] ?? EMPTY_BEATS,
   );
   const addBeat = useUnplacedBeatsStore((s) => s.addBeat);
+  const split = useTabStore((s) => isSceneDisplayedInBothGroups(sceneId, s));
+  const locked = useInlineAiStore(
+    (s) => split && isUnplacedBeatEditingLocked(sceneId, s),
+  );
 
   const placedCount = countPlacedBeats(editor);
 
@@ -55,9 +64,11 @@ export function BeatsHeader({
     (s) => s.nodes.find((n) => n.id === sceneId)?.synopsis ?? "",
   );
   const hasSynopsis = synopsis.trim().length > 0;
+  // ビートの生成は本文の提案（bodyWrite）。オフなら入口を隠す（実行側でも止める）。
+  const bodyWriteGate = useAiGate("bodyWrite");
 
   const { setNodeRef: setUnplacedDropRef, isOver: isOverUnplaced } =
-    useDroppable({ id: "unplaced-drop-zone" });
+    useDroppable({ id: "unplaced-drop-zone", disabled: locked });
 
   const [collapsed, setCollapsed] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
@@ -125,12 +136,12 @@ export function BeatsHeader({
             </span>
           )}
         </button>
-        {hasSynopsis && (
+        {hasSynopsis && bodyWriteGate.presentation !== "hidden" && (
           <button
             type="button"
             data-testid="beats-generate-from-synopsis"
             onClick={handleGenerateFromSynopsis}
-            disabled={isGenerating}
+            disabled={isGenerating || locked}
             title={t("editor.beat.generateFromSynopsis")}
             className="rounded p-0.5 hover:bg-muted disabled:opacity-50"
           >
@@ -141,6 +152,7 @@ export function BeatsHeader({
           type="button"
           data-testid="beats-add-button"
           onClick={handleAddBeat}
+          disabled={locked}
           title={t("editor.beat.panel.addBeat")}
           className="rounded p-0.5 hover:bg-muted"
         >
@@ -148,6 +160,11 @@ export function BeatsHeader({
         </button>
       </div>
 
+      {locked && (
+        <p role="status" className="px-3 pb-1 text-xs text-muted-foreground">
+          {t("inlineAi.unplacedBeatsLocked")}
+        </p>
+      )}
       {!collapsed && (
         <div className="px-2 pb-2">
           {isGenerating && (
@@ -178,6 +195,7 @@ export function BeatsHeader({
                           beat={beat}
                           mainEditor={editor}
                           setMentionPopup={setMentionPopup}
+                          locked={locked}
                         />
                       </li>
                     ))}

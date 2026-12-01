@@ -22,7 +22,13 @@ import process from "node:process";
 import { rootDir } from "./build.mjs";
 import { buildRuntimePerformanceFixtureForReview } from "./runtime-performance-fixture.mjs";
 import {
+  buildRuntimePerformanceIoSettlePath,
+  runRuntimePerformanceIoSettleStep,
+} from "./runtime-performance-io-settle.mjs";
+import {
   buildRuntimePerformanceAttemptPaths,
+  describeRecoveredPerformanceRetry,
+  describeStartedPerformanceRetry,
   runRuntimePerformanceWithRetry,
 } from "./runtime-performance-retry.mjs";
 import {
@@ -316,6 +322,7 @@ export function prepareRuntimePerformanceArtifacts(metricsPath) {
     ...Object.values(attemptPaths).map(
       buildRuntimePerformanceTimeoutArtifactPath,
     ),
+    buildRuntimePerformanceIoSettlePath(attemptPaths.canonical),
   ];
   mkdirSync(path.dirname(attemptPaths.canonical), { recursive: true });
   for (const evidencePath of evidencePaths) {
@@ -360,6 +367,10 @@ export function runPerformanceBenchmark(argv = process.argv) {
   const expectedFixture = buildRuntimePerformanceFixtureForReview(
     options.reviewFixtureId,
   );
+  const ioSettlePath = buildRuntimePerformanceIoSettlePath(
+    attemptPaths.canonical,
+  );
+  const ioSettleAttempts = [];
   const executeAttempt = ({ attempt, metricsPath: attemptMetricsPath }) => {
     rmSync(attemptMetricsPath, { force: true });
     const smokeEnvironment = {
@@ -390,6 +401,13 @@ export function runPerformanceBenchmark(argv = process.argv) {
       smokeEnv.GDK_BACKEND = "x11";
       smokeEnv.QT_QPA_PLATFORM = "xcb";
     }
+    // Linux CI only: flush and wait (bounded) for host I/O to settle before
+    // the measured launch. Never fails or skips the measurement.
+    runRuntimePerformanceIoSettleStep({
+      attempt,
+      evidencePath: ioSettlePath,
+      attempts: ioSettleAttempts,
+    });
     console.log(
       `[electron:perf] measurement attempt ${attempt}${useFreshXvfb ? " (fresh Electron + Xvfb)" : ""}`,
     );
@@ -466,18 +484,29 @@ export function runPerformanceBenchmark(argv = process.argv) {
     retryTransientOnce: options.retryTransientOnce,
     executeAttempt,
     copyMetrics: copyFileSync,
+    onRetry: (decision) => {
+      console.warn(
+        `[electron:perf] WARNING ${describeStartedPerformanceRetry(decision)}`,
+      );
+    },
     onRecovered: (decision) => {
-      const message =
-        `Recovered after one transient performance retry: ` +
-        `${decision.interaction} ${decision.durationMs}ms Long Task, ` +
-        `${(decision.unattributedRatio * 100).toFixed(2)}% unattributed. ` +
-        `Both attempt artifacts were retained.`;
+      const message = describeRecoveredPerformanceRetry(decision);
       console.warn(`[electron:perf] WARNING ${message}`);
       if (process.env.GITHUB_ACTIONS === "true") {
         console.warn(`::warning title=Transient performance retry::${message}`);
       }
     },
   });
+  if (result.attemptCount === 2 && !result.recovered) {
+    console.error(
+      `[electron:perf] retry did not recover (${result.retryDecision.reason}); both attempt artifacts were retained`,
+    );
+  }
+  if (result.retryDecision && !result.retryDecision.eligible) {
+    console.error(
+      `[electron:perf] not retried: ${result.retryDecision.reason}`,
+    );
+  }
   if (
     process.env.GRIMODEX_PERF_CAPTURE_BUILD_IDENTITY === "1" &&
     !captureRuntimePerformanceBuildIdentity(

@@ -31,7 +31,6 @@ import type {
 } from "./chatTypes";
 import {
   recordChatMessageAdd,
-  recordChatMessageDelete,
   recordChatMessagesDeleteFrom,
 } from "@/features/timelapse/captureChat";
 import type { CodexEntry } from "@/features/codex/api";
@@ -41,16 +40,27 @@ import { scheduleChatIndex } from "@/features/semantic-search/scheduler";
 import type { TurnToolProtocol } from "@/features/ai-context/finalizeTurnPayload";
 import type { AiProvider } from "./types";
 import { getCurrentImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
+import { isRetryCompatibleMetadata } from "./chatMessageRetryCompat";
 import { pendingCompletedTurnPersistence } from "@/application/chat/pendingCompletedTurnPersistence";
 import type { AiAuditTransportContext } from "@/features/ai-audit/transportContext";
 import type { AiAuditJsonObject } from "@/features/ai-audit/types";
 import {
   abortChatStream,
+  runStoppableAgentSend,
   loadAiAuditRuntime,
   loadSingleShotTransport,
   sendChatMessageStream,
 } from "./lazyTransportApi";
 
+// The CW typed writers (DR-DA2B-R2) live in `chatTypedWrites.ts`.
+export { deleteMessage, deleteMessages } from "./chatTypedWrites";
+import {
+  chatScope,
+  invokeTypedWriter,
+  recordMessageMetadata,
+  sessionWriteScope,
+} from "./chatTypedWrites";
+import type { ChatMessageRecordPatch } from "@/lib/typedWriters";
 export {
   generateSessionTitle,
   generateSynopsisFromContent,
@@ -143,6 +153,12 @@ import type {
   WebSearchConfig,
 } from "./agent/agentTypes";
 import type { ThinkingParams } from "./agent/modelLimits";
+import {
+  toChatMessageResult,
+  type ChatMessageResult,
+} from "./chatMessageResult";
+
+export type { ChatMessageResult };
 
 /** Send a tool-aware agent message and return a structured response. */
 export async function sendAgentMessage(
@@ -175,6 +191,7 @@ export async function sendAgentMessage(
   resolvedToolProtocol?: TurnToolProtocol | null,
   /** Ollama endpoint authority snapshot; backend compares but never trusts it as a URL. */
   expectedOllamaEndpoint?: string | null,
+  signal?: AbortSignal,
 ): Promise<AgentLLMResponse> {
   const auditRuntime = await loadAiAuditRuntime();
   const chatMessageId = auditContext.chatMessageId;
@@ -208,15 +225,9 @@ export async function sendAgentMessage(
     audit,
     auditRuntime.beforeIpcDispatchDetails("send_agent_message"),
   );
-  let response: AgentLLMResponse;
-  try {
-    response = await invoke<AgentLLMResponse>("send_agent_message", args);
-  } catch (error) {
-    await auditRuntime.failAiAuditExecution(audit, {
-      error: auditRuntime.auditErrorSnapshot(error),
-    });
-    throw error;
-  }
+  const response = await runStoppableAgentSend(signal, audit, () =>
+    invoke<AgentLLMResponse>("send_agent_message", args),
+  );
   await auditRuntime.completeAiAuditExecution(audit, {
     response: response as unknown as AiAuditJsonObject,
     usage: {
@@ -229,17 +240,6 @@ export async function sendAgentMessage(
     },
   });
   return response;
-}
-
-export interface ChatMessageResult {
-  text: string;
-  thinkingBlocks: Array<{
-    thinking: string;
-    summary?: string;
-    signature?: string;
-  }>;
-  inputTokens?: number;
-  outputTokens?: number;
 }
 
 /**
@@ -290,31 +290,7 @@ export async function sendChatMessageWithThinking(
     },
     auditContext,
   );
-  const text = response.blocks
-    .filter((b) => b.type === "text")
-    .map((b) => (b as { type: "text"; content: string }).content)
-    .join("\n");
-  const thinkingBlocks = response.blocks
-    .filter((b) => b.type === "thinking")
-    .map((b) => {
-      const tb = b as {
-        type: "thinking";
-        content: string;
-        summary?: string;
-        signature?: string;
-      };
-      return {
-        thinking: tb.content,
-        summary: tb.summary,
-        signature: tb.signature,
-      };
-    });
-  return {
-    text,
-    thinkingBlocks,
-    inputTokens: response.inputTokens,
-    outputTokens: response.outputTokens,
-  };
+  return toChatMessageResult(response);
 }
 
 export type { StreamCallbacks } from "./chatStreamTransport";
@@ -485,15 +461,15 @@ export async function deleteSession(id: string): Promise<void> {
     kind: "session-id",
     sessionId: id,
   });
-  await db.delete(chatSessions).where(eq(chatSessions.id, id));
+  // CW typed writer (DR-DA2B-R2): the same rows as the legacy DELETE; an
+  // unknown id deletes nothing, as before.
+  const scope = await sessionWriteScope(id);
+  if (scope) await invokeTypedWriter("chat_session_delete", { payload: scope });
 }
 
 /**
- * プロジェクトのチャット履歴を全消去する。chat_sessions を 1 文で消すだけで、
- * chat_messages / chat_summaries / chat_summary_messages / chat_message_prompts /
- * chat_session_pinned_codex はすべて FK ON DELETE CASCADE (foreign_keys=ON) で
- * 連鎖削除される。子テーブルを個別に DELETE すると N+1 かつ非原子（別 IPC ごとに
- * lock/unlock され、途中失敗で中途半端に消える）になるため、単一 statement に閉じる。
+ * プロジェクトのチャット履歴を全消去する（CW 6）。typed writer が 1 transaction で
+ * chat_sessions を消し、子の表は FK ON DELETE CASCADE で連鎖削除される。
  */
 export async function clearProjectChatHistory(
   projectId: string,
@@ -503,7 +479,9 @@ export async function clearProjectChatHistory(
     workspaceIdentity: getCurrentImeWorkspaceIdentity(),
     projectId,
   });
-  await db.delete(chatSessions).where(eq(chatSessions.projectId, projectId));
+  await invokeTypedWriter("chat_project_history_clear", {
+    payload: chatScope(projectId),
+  });
 }
 
 export async function getSessionTitleForMessage(
@@ -527,49 +505,6 @@ export async function listMessages(sessionId: string): Promise<ChatMessage[]> {
   return rows.map(toMessage);
 }
 
-function isJsonRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isJsonSubset(expected: unknown, actual: unknown): boolean {
-  if (Object.is(expected, actual)) {
-    return true;
-  }
-  if (Array.isArray(expected)) {
-    return (
-      Array.isArray(actual) &&
-      expected.length === actual.length &&
-      expected.every((value, index) => isJsonSubset(value, actual[index]))
-    );
-  }
-  if (!isJsonRecord(expected) || !isJsonRecord(actual)) {
-    return false;
-  }
-  return Object.entries(expected).every(
-    ([key, value]) =>
-      Object.hasOwn(actual, key) && isJsonSubset(value, actual[key]),
-  );
-}
-
-function isRetryCompatibleMetadata(
-  expected: string | null,
-  actual: string | null,
-): boolean {
-  if (expected === actual) {
-    return true;
-  }
-  try {
-    const actualValue = actual === null ? null : JSON.parse(actual);
-    if (expected === null) {
-      return isJsonRecord(actualValue);
-    }
-    return isJsonSubset(JSON.parse(expected), actualValue);
-  } catch {
-    // Legacy non-JSON metadata remains byte-for-byte only.
-    return false;
-  }
-}
-
 export async function addMessage(
   sessionId: string,
   role: MessageRole,
@@ -588,6 +523,10 @@ export async function addMessage(
      * durable write. Their retries disable the legacy insert-time capture.
      */
     recordTimelapse?: boolean;
+    /**
+     * 出典用に先に作った同じ session の未確定の assistant 行（空の本文、metadata なし）だけ更新する（無ければ INSERT。確定済みは下の照合へ）。
+     */
+    replaceReservedAssistant?: boolean;
   },
 ): Promise<ChatMessage> {
   const id = extra?.id ?? crypto.randomUUID();
@@ -605,11 +544,27 @@ export async function addMessage(
     metadata: extra?.metadata ?? null,
     createdAt,
   };
-  const rows = await db
-    .insert(chatMessages)
-    .values(values)
-    .onConflictDoNothing({ target: chatMessages.id })
-    .returning();
+  const insert = db.insert(chatMessages).values(values);
+  const rows = await (
+    extra?.replaceReservedAssistant && role === "assistant"
+      ? insert.onConflictDoUpdate({
+          target: chatMessages.id,
+          set: {
+            content: values.content,
+            model: values.model,
+            tokensIn: values.tokensIn,
+            tokensOut: values.tokensOut,
+            metadata: values.metadata,
+          },
+          setWhere: and(
+            eq(chatMessages.sessionId, sessionId),
+            eq(chatMessages.role, "assistant"),
+            eq(chatMessages.content, ""),
+            isNull(chatMessages.metadata),
+          ),
+        })
+      : insert.onConflictDoNothing({ target: chatMessages.id })
+  ).returning();
   const inserted = rows[0] !== undefined;
   let stored = rows[0];
   if (!stored) {
@@ -668,12 +623,6 @@ export async function addMessage(
   return toMessage(stored);
 }
 
-export async function deleteMessage(messageId: string): Promise<void> {
-  assertMessageMutationAllowed(messageId);
-  await db.delete(chatMessages).where(eq(chatMessages.id, messageId));
-  recordChatMessageDelete({ messageId });
-}
-
 export async function deleteMessagesFrom(
   sessionId: string,
   fromCreatedAt: string,
@@ -693,26 +642,17 @@ export async function deleteMessagesFrom(
   recordChatMessagesDeleteFrom({ sessionId, fromCreatedAt });
 }
 
+/**
+ * The extraction and insertion record (CW 8; `recordMessageMetadata`). Only
+ * the three record keys are accepted; the episodic index is re-scheduled after
+ * a recorded write, as before.
+ */
 export async function updateMessageMetadata(
   messageId: string,
-  metadataUpdate: Record<string, unknown>,
+  metadataUpdate: ChatMessageRecordPatch,
 ): Promise<void> {
   assertMessageMutationAllowed(messageId);
-  const rows = await db
-    .select({ metadata: chatMessages.metadata })
-    .from(chatMessages)
-    .where(eq(chatMessages.id, messageId));
-  if (!rows[0]) return;
-
-  const existing: Record<string, unknown> = rows[0].metadata
-    ? (JSON.parse(rows[0].metadata) as Record<string, unknown>)
-    : {};
-  const merged = { ...existing, ...metadataUpdate };
-
-  await db
-    .update(chatMessages)
-    .set({ metadata: JSON.stringify(merged) })
-    .where(eq(chatMessages.id, messageId));
+  if (!(await recordMessageMetadata(messageId, metadataUpdate))) return;
 
   // 効果信号 (insertedToEditor / extractedCodex 等) が変わったので episodic index の
   // weight 列を更新するため再 index をスケジュール。content 不変でも hash に signal を
@@ -1093,16 +1033,21 @@ export async function togglePinChildren(
   codexEntryId: string,
   withChildren: boolean,
 ): Promise<void> {
-  const result = await db
+  const pin = and(
+    eq(chatSessionPinnedCodex.sessionId, sessionId),
+    eq(chatSessionPinnedCodex.codexEntryId, codexEntryId),
+  );
+  // No RETURNING (T, D-12 (a)): restricted refuses it. The re-read of the same
+  // key tells whether the UPDATE matched a row, as RETURNING did.
+  await db
     .update(chatSessionPinnedCodex)
     .set({ withChildren: withChildren ? 1 : 0 })
-    .where(
-      and(
-        eq(chatSessionPinnedCodex.sessionId, sessionId),
-        eq(chatSessionPinnedCodex.codexEntryId, codexEntryId),
-      ),
-    )
-    .returning({ id: chatSessionPinnedCodex.id });
+    .where(pin);
+  const result = await db
+    .select({ id: chatSessionPinnedCodex.id })
+    .from(chatSessionPinnedCodex)
+    .where(pin)
+    .limit(1);
   if (result.length === 0) {
     // No pin row matched — most likely the caller passed a snippet id by
     // mistake. Surface it instead of failing silently.

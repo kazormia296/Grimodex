@@ -1,5 +1,5 @@
 // NIR-1 DA-1 ST4 (K3/2 `nir1-publication` と Scope の Native の検査): 6 つの NIR
-// command と Scope の 3 command が、restricted の profile では Main が発行して
+// command と Scope の 3 command（SDEF/1 で既定の 2 command を加えた）が、restricted の profile では Main が発行して
 // 登録した caller identity でだけ開始でき、unrestricted は現行どおり検査なしで
 // 通ることを、実 Backend の N-API で固定する。identity は末尾の任意引数（Main の
 // non-enumerable な sidecar の wire）で、typed request の形は変えない。
@@ -10,11 +10,12 @@
 // 成功経路は、ここでは扱わない。
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { placeRestrictedProfile } from "./profile-activation-helper.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -72,6 +73,18 @@ function entries(backend, workspace) {
             workspaceRequest(workspace, {
               projectId: "no-project",
               revisionId: "no-revision",
+            }),
+          ],
+          identity,
+        ),
+      ),
+    nir1_entity_relation_approved_codex_filter: (identity) =>
+      backend.nir1EntityRelationApprovedCodexFilter(
+        ...withIdentity(
+          [
+            workspaceRequest(workspace, {
+              projectId: "no-project",
+              codexEntryIds: ["no-entry"],
             }),
           ],
           identity,
@@ -135,6 +148,26 @@ function entries(backend, workspace) {
           identity,
         ),
       ),
+    // SDEF/1 (DR-SDEF-13): the project Scene Scope default entries take the
+    // same admission as the other Scope entries.
+    narrative_scope_project_default_read: (identity) =>
+      backend.narrativeScopeProjectDefaultRead(
+        ...withIdentity(
+          [workspaceRequest(workspace, { projectId: "no-project" })],
+          identity,
+        ),
+      ),
+    narrative_scope_project_default_update: (identity) =>
+      backend.narrativeScopeProjectDefaultUpdate(
+        ...withIdentity(
+          [
+            workspaceRequest(workspace, {
+              payload: { projectId: "no-project" },
+            }),
+          ],
+          identity,
+        ),
+      ),
   };
 }
 
@@ -144,18 +177,22 @@ const COMMANDS = [
   "related_scenes_graph_continue",
   "nir1_evidence_qualify",
   "nir1_entity_relation_revision_read",
+  "nir1_entity_relation_approved_codex_filter",
   "nir1_entity_relation_revision_read_current",
   "nir1_entity_relation_revision_restore",
   "narrative_scene_scope_read",
   "narrative_scene_scope_update",
   "narrative_scene_scope_registry_update",
+  "narrative_scope_project_default_read",
+  "narrative_scope_project_default_update",
 ];
 
 async function restrictedRig(label) {
   const root = mkdtempSync(join(tmpdir(), `grimodex-nir-pub-${label}-`));
+  // DA-2 (D-7): a restricted state file, not an activation (K3/2 "公開" (b)).
+  placeRestrictedProfile(join(root, "app-data"));
   const backend = new Backend(join(root, "app-data"));
-  await backend.initializeProfileEgress();
-  const status = JSON.parse(await backend.activateProfileEgress());
+  const status = JSON.parse(await backend.initializeProfileEgress());
   const workspace = join(root, "workspace");
   await backend.openWorkspace(workspace);
   const identity = {
@@ -318,6 +355,40 @@ test("restricted: a workspace switch revokes the identity before the next call",
         command,
       );
     }
+  } finally {
+    await rig.close();
+  }
+});
+
+test("approved Codex filter is bound to the expected workspace", async () => {
+  const rig = await restrictedRig("approved-codex-filter");
+  try {
+    const otherWorkspace = join(rig.root, "other-workspace");
+    mkdirSync(otherWorkspace);
+    const request = {
+      expectedWorkspacePath: rig.workspace,
+      projectId: "no-project",
+      codexEntryIds: ["no-entry"],
+    };
+    assert.deepEqual(
+      JSON.parse(
+        await rig.backend.nir1EntityRelationApprovedCodexFilter(
+          request,
+          rig.wire,
+        ),
+      ),
+      { status: "available", approvedCodexEntryIds: [] },
+    );
+    await assert.rejects(
+      rig.backend.nir1EntityRelationApprovedCodexFilter(
+        {
+          ...request,
+          expectedWorkspacePath: otherWorkspace,
+        },
+        rig.wire,
+      ),
+      /NEX_CHRONICLE_WORKSPACE_AUTHORITY_CHANGED/,
+    );
   } finally {
     await rig.close();
   }

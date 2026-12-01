@@ -1,0 +1,140 @@
+import type { ModelMessage } from "ai";
+import { M4_READ_TOOL_NAMES } from "../../shared/agentReadToolDefinitions.js";
+import type { AgentWireToolUse } from "./agentWire.js";
+import type {
+  MemoryStepCall,
+  MemoryStepIdentity,
+} from "./napiMemoryBackend.js";
+
+export type SavedMastraStep = MemoryStepIdentity & {
+  readonly stepNumber: number;
+  readonly sdkMessageId: string;
+  readonly calls: readonly (Omit<MemoryStepCall, "args"> & {
+    readonly args: unknown;
+  })[];
+};
+
+type SourceDisposition = "current" | "changed" | "hidden";
+
+const CHANGED_SOURCE_RESULT =
+  "This result was removed because its source changed while the run was paused. Read the source again if needed.";
+const readTools: ReadonlySet<string> = new Set(M4_READ_TOOL_NAMES);
+
+function invalidHistory(): Error {
+  return new Error("MASTRA_MEMORY_REENTRY_HISTORY_INVALID");
+}
+
+function savedOutput(value: unknown) {
+  if (typeof value === "string") return { type: "text" as const, value };
+  if (
+    value &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.keys(value).length === 2 &&
+    "type" in value &&
+    value.type === "error-text" &&
+    "value" in value &&
+    typeof value.value === "string"
+  ) {
+    return { type: "error-text" as const, value: value.value };
+  }
+  throw invalidHistory();
+}
+
+/** Assemble completed batches in their persisted order, after source revalidation. */
+export async function restoreDurableMastraHistory(input: {
+  readonly scope: MemoryStepIdentity;
+  readonly lastCompletedStep: number;
+  readonly steps: readonly SavedMastraStep[];
+  readonly toolNames: ReadonlySet<string>;
+  readonly signal: AbortSignal;
+  readonly evaluate: (
+    call: SavedMastraStep["calls"][number],
+  ) => Promise<SourceDisposition>;
+}): Promise<{ messages: ModelMessage[]; priorToolUses: AgentWireToolUse[] }> {
+  const { scope, steps, lastCompletedStep, toolNames, signal, evaluate } =
+    input;
+  signal.throwIfAborted();
+  if (
+    !Number.isSafeInteger(lastCompletedStep) ||
+    lastCompletedStep < 0 ||
+    steps.length !== lastCompletedStep
+  )
+    throw invalidHistory();
+
+  const messages: ModelMessage[] = [];
+  const priorToolUses: AgentWireToolUse[] = [];
+  const originalById = new Map<string, string>();
+
+  for (const [index, step] of steps.entries()) {
+    if (
+      step.runId !== scope.runId ||
+      step.projectId !== scope.projectId ||
+      step.chatSessionId !== scope.chatSessionId ||
+      step.turnId !== scope.turnId ||
+      step.stepNumber !== index + 1 ||
+      !step.sdkMessageId.trim() ||
+      !step.calls.length
+    )
+      throw invalidHistory();
+
+    const assistantContent: Exclude<
+      Extract<ModelMessage, { role: "assistant" }>["content"],
+      string
+    > = [];
+    const resultContent: Extract<ModelMessage, { role: "tool" }>["content"] =
+      [];
+    const callsInBatch = new Set<string>();
+
+    for (const saved of step.calls) {
+      signal.throwIfAborted();
+      const { toolCallId, toolName, args, result } = saved;
+      if (
+        !toolCallId.trim() ||
+        toolCallId !== toolCallId.trim() ||
+        !toolNames.has(toolName) ||
+        callsInBatch.has(toolCallId) ||
+        !args ||
+        typeof args !== "object" ||
+        Array.isArray(args)
+      )
+        throw invalidHistory();
+      callsInBatch.add(toolCallId);
+
+      const toolInput = structuredClone(args) as Record<string, unknown>;
+      const fingerprint = JSON.stringify([toolName, toolInput]);
+      const original = originalById.get(toolCallId);
+      // The adapter restores the original JSON key order by tool call ID.
+      if (original !== undefined && original !== fingerprint)
+        throw invalidHistory();
+      originalById.set(toolCallId, fingerprint);
+
+      const disposition = await evaluate(saved);
+      signal.throwIfAborted();
+      if (disposition === "hidden")
+        throw new Error("MASTRA_MEMORY_REENTRY_HIDDEN_SOURCE");
+      if (disposition !== "current" && disposition !== "changed")
+        throw invalidHistory();
+      const output = savedOutput(result);
+      if (
+        disposition === "changed" ||
+        (readTools.has(toolName) && !saved.sourceBasis?.length)
+      )
+        output.value = CHANGED_SOURCE_RESULT;
+
+      priorToolUses.push({ id: toolCallId, name: toolName, input: toolInput });
+      assistantContent.push({
+        type: "tool-call",
+        toolCallId,
+        toolName,
+        input: toolInput,
+      });
+      resultContent.push({ type: "tool-result", toolCallId, toolName, output });
+    }
+    messages.push(
+      { role: "assistant", content: assistantContent },
+      { role: "tool", content: resultContent },
+    );
+  }
+  return { messages, priorToolUses };
+}

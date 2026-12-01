@@ -2,13 +2,26 @@
 
 pub(crate) mod application_contributions;
 mod attention;
+mod bulk_approval;
+mod reapproval;
+mod redecidable_proposals;
+pub use redecidable_proposals::{
+    narrative_extraction_list_redecidable_proposals, ListRedecidableProposalsPayload,
+    Reapproval, RedecidableProposalItem, RedecidableProposalPage, RedecideStatus,
+};
 mod c2z_preparation;
 pub(crate) mod c2zb_application_rekey;
 mod c2zc_canonical_cutover;
 #[cfg(feature = "c2zc-fixture-builder")]
 pub mod c2zc_restore_fixture;
 pub mod change_feed;
+mod chronicle_approval_date;
 mod chronicle_operations;
+mod codex_carryover;
+pub use codex_carryover::{
+    narrative_extraction_codex_carryover_source, CodexCarryoverSourcePayload,
+    CodexCarryoverSourceResult,
+};
 mod codex_operations;
 mod codex_snapshots;
 mod codex_undo;
@@ -28,17 +41,31 @@ mod foreshadow_operations;
 mod foreshadow_undo;
 mod inbox_read_model;
 mod incremental_freshness;
+mod identity_correction_apply;
+mod identity_correction_reapply;
 mod legacy_backfill;
 pub mod maintenance_contracts;
 mod maintenance_lifecycle;
 pub mod maintenance_route_registry;
 pub mod maintenance_runtime;
 pub mod maintenance_skip_evidence;
+mod nir1_change_review_downstream;
+mod nir1_change_review_read;
 pub mod nir1_chronicle_index;
 mod nir1_entity_relation;
 pub mod nir1_entity_relation_index;
 pub mod nir1_graph;
+#[cfg(feature = "nir1-graph-eval")]
+pub mod nir1_graph_eval;
 mod nir1_graph_index_maintenance;
+pub use nir1_graph_index_maintenance::Nir1GraphProductPublication;
+pub use bulk_approval::{
+    BulkApprovalReason, BulkApprovalVerdict,
+    ChronicleBulkApprovePayload, ChronicleBulkApproveTarget, BULK_APPROVE_MAX_TARGETS,
+};
+pub use reapproval::{
+    narrative_extraction_reapprove_applied_proposals, ReapproveAppliedProposalsPayload,
+};
 pub use declaration_storage::{
     read_active_dependency_declaration_set, verify_dependency_declaration_storage,
     write_dependency_declaration_set, write_dependency_declaration_set_in_tx,
@@ -58,11 +85,21 @@ pub use maintenance_skip_evidence::{
 };
 #[cfg(test)]
 pub(crate) use material_membership::MATERIAL_MEMBERSHIP_READ_COUNT;
+pub use nir1_change_review_downstream::{
+    read_all_downstream_consumers, read_downstream_consumers_page, DownstreamConsumer,
+    DownstreamCursor, DownstreamPage, DOWNSTREAM_PAGE_MAX,
+};
+pub use nir1_change_review_read::{
+    read_nir1_change_review, EvidenceChange, Nir1ChangeReviewFreshness,
+    Nir1ChangeReviewObjectChange, Nir1ChangeReviewRead, Nir1ChangeReviewResult, ObjectChange,
+    CHANGE_REVIEW_PRIOR_SCAN_MAX,
+};
 pub use nir1_entity_relation::{
     evaluate_nir1_entity_relation_disclosure, find_nir1_entity_relation_revision_run,
     nir1_entity_relation_revision_current_read_for_renderer,
     nir1_entity_relation_revision_prepare_receipt, nir1_entity_relation_revision_read_for_renderer,
-    prepare_nir1_entity_relation_revision, read_nir1_entity_relation_revision,
+    prepare_nir1_entity_relation_revision, read_nir1_entity_relation_approved_codex_filter,
+    read_nir1_entity_relation_revision,
     read_nir1_entity_relation_revision_current,
     read_nir1_entity_relation_revision_current_for_revision,
     revalidate_nir1_entity_relation_disclosure, Nir1EntityRelationDisclosure,
@@ -71,7 +108,8 @@ pub use nir1_entity_relation::{
     Nir1EntityRelationRevisionPrepareRequest, Nir1EntityRelationRevisionRead,
     Nir1EntityRelationRevisionRequest, Nir1EntityRelationRevisionRestoreMatch,
     NIR1_ENTITY_RELATION_DECISION_LOCKED, NIR1_ENTITY_RELATION_REVIEW_SURFACE_PATH,
-    NIR1_ENTITY_RELATION_SET_KIND,
+    NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_EDGE_CANDIDATES_PER_ID,
+    NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_MAX_IDS, NIR1_ENTITY_RELATION_SET_KIND,
 };
 #[cfg(feature = "native-current-human-capture")]
 pub use nir1_graph::{
@@ -93,6 +131,10 @@ pub use nir1_graph::{
 pub use reconciliation_envelope::SourceBasisRow;
 pub use repository::project_lifecycle_namespace_for_database;
 pub use repository::PROPOSAL_REVISION_D1_PRODUCER_GENERATION;
+pub(crate) use repository::{
+    append_event_existence_decisions_in_tx, count_removed_event_proposals, EventExistenceChange,
+    RemovedVia,
+};
 pub(crate) use repository::{
     project_creation_reservation_active_for_database,
     release_project_destructive_permit_in_namespace,
@@ -121,6 +163,13 @@ pub use scene_scope::{
     update_narrative_scene_scope_registry, NarrativeSceneScopeReadV1,
     NarrativeSceneScopeRegistryUpdatePayload, NarrativeSceneScopeUpdatePayload,
     NarrativeSceneScopeUpdateV1,
+};
+pub(crate) use scene_scope::{scene_scope_init_for_create, SceneCreateLineage, SceneScopeInit};
+pub(crate) use scene_scope_default::write_main_line_project_default_in_tx;
+pub use scene_scope_default::{
+    read_narrative_scope_project_default, update_narrative_scope_project_default,
+    NarrativeScopeProjectDefaultReadV1, NarrativeScopeProjectDefaultUpdatePayload,
+    NarrativeScopeProjectDefaultValueV1, NARRATIVE_SCOPE_PROJECT_DEFAULT_CONTRACT_ID,
 };
 mod human_derivation;
 pub mod human_material_basis;
@@ -159,7 +208,18 @@ mod publish_runtime;
 mod reconciliation_envelope;
 mod repair;
 mod retrieval_admission;
+mod scene_proposals;
+pub use scene_proposals::{
+    effective_scene_proposals_limit, narrative_extraction_list_scene_proposals,
+    scene_proposal_reason_code, ListSceneProposalsPayload, SceneProposalChronicleState,
+    SceneProposalDuplicateSuspicion, SceneProposalEvidence, SceneProposalItem, SceneProposalPage,
+    SceneProposalRelatedUse, SceneProposalReviewState, SceneProposalSourceState,
+    SCENE_PROPOSALS_EVIDENCE_MAX, SCENE_PROPOSALS_PAGE_DEFAULT, SCENE_PROPOSALS_PAGE_MAX,
+};
 mod scene_scope;
+mod scene_scope_default;
+#[cfg(test)]
+pub(crate) mod scene_scope_default_tests;
 pub mod scene_body_declaration;
 mod scene_scope_projection;
 mod scope_dependency_projection;
@@ -167,6 +227,8 @@ mod scope_dependency_projection;
 mod scene_scope_projection_tests;
 #[cfg(test)]
 mod scope_storage_authority_tests;
+#[cfg(test)]
+mod graph_index_dirty_tests;
 #[cfg(feature = "native-current-human-capture")]
 pub use nir1_history_context::{HistoryContextStage, NativeNir1HistoryDraft};
 #[cfg(feature = "nir1-final-request-eval")]
@@ -223,6 +285,8 @@ mod semantic_bindings;
 mod semantic_epoch;
 mod semantic_index_diagnostics;
 mod source_revision;
+#[cfg(test)]
+mod reprepare_cost_tests;
 #[allow(unused_imports)]
 pub(crate) use source_revision::{
     resolve_current_source_state_with_control, resolve_source_revision_with_control,
@@ -321,15 +385,22 @@ pub use c2zc_canonical_cutover::{
     canonical_application_freshness, cut_over_workspace_freshness,
     inspect_workspace_cutover_readiness_with_liveness, record_live_scheduler_heartbeat,
     CanonicalCutoverReadiness, CanonicalCutoverReceipt, CanonicalFreshnessAuthority,
-    CanonicalFreshnessRow, SchedulerLivenessEvidence, C2_ZC_CUTOVER_CONTRACT_VERSION,
-    C2_ZC_CUTOVER_MIGRATION_ID,
+    CanonicalFreshnessRow, SchedulerLivenessCycleStale, SchedulerLivenessEvidence,
+    C2_ZC_CUTOVER_CONTRACT_VERSION, C2_ZC_CUTOVER_MIGRATION_ID,
 };
 pub(crate) use c2zc_canonical_cutover::{
     mint_c2zc_import_project_birth_epoch_in_tx, mint_c2zc_project_birth_epoch_in_tx,
     mint_c2zc_scan_publish_project_birth_epoch_in_tx,
 };
-pub use inbox_read_model::{build_maintenance_inbox, InboxEntry, InboxEntryKind};
+pub use inbox_read_model::{
+    build_maintenance_inbox, count_stale_proposals, maintenance_health_summary,
+    stale_proposal_scenes, InboxEntry, InboxEntryKind, MaintenanceHealthSummary,
+    StaleProposalBreakdown, StaleProposalSceneCount, StaleProposalScenesPage,
+};
+#[cfg(any(test, feature = "workspace-maintenance-test-support"))]
+pub use incremental_freshness::publish_race_for_test as incremental_freshness_publish_race_for_test;
 pub use incremental_freshness::FreshnessLifecycleControl;
+pub(crate) use incremental_freshness::PUBLISH_GUARD_MESSAGE_PREFIXES;
 pub use incremental_freshness::{
     run_incremental_freshness_cycle, run_incremental_freshness_cycle_with_hold,
     run_incremental_freshness_cycle_with_lifecycle_control,
@@ -337,9 +408,10 @@ pub use incremental_freshness::{
     run_incremental_freshness_cycle_with_liveness_capability_and_hold,
     run_incremental_freshness_cycle_with_liveness_capability_and_hold_and_lifecycle_control,
     IncrementalFreshnessBatchSummary, IncrementalFreshnessCycleOutcome,
-    IncrementalFreshnessHeldSummary, IncrementalFreshnessShadowConsumerSummary,
-    IncrementalFreshnessShadowSummary, SuccessfulIncrementalFreshnessCycle,
-    NARRATIVE_DEPENDENCY_V2_SHADOW_RUNTIME,
+    IncrementalFreshnessCycleContended, IncrementalFreshnessCycleRequeued,
+    IncrementalFreshnessHeldSummary,
+    IncrementalFreshnessShadowConsumerSummary, IncrementalFreshnessShadowSummary,
+    SuccessfulIncrementalFreshnessCycle, NARRATIVE_DEPENDENCY_V2_SHADOW_RUNTIME,
 };
 pub use maintenance_route_registry::{
     route_descriptor_by_id, route_descriptor_for_run_kind, route_descriptors,
@@ -351,18 +423,22 @@ pub use maintenance_runtime::{
     decide_execution, decide_run_recovery, decide_run_recovery_for_epoch,
     discover_before_cutover_maintenance_work_with_coordinates, discover_durable_maintenance_work,
     discover_durable_maintenance_work_with_config,
-    discover_durable_maintenance_work_with_coordinates, effective_maintenance_coordinates,
-    is_transient_maintenance_preemption, plan_maintenance_trigger,
+    discover_durable_maintenance_work_with_coordinates, discover_maintenance_project_for_main,
+    discover_maintenance_project_for_main_with_product, effective_maintenance_coordinates,
+    is_project_local_discovery_failure, is_transient_maintenance_preemption,
+    nir1_graph_index_build_wakes_main_discovery,
+    nir1_graph_index_build_wakes_main_discovery_with_product, plan_maintenance_trigger,
     preflight_maintenance_cycle_request, read_run_ledger, read_run_ledger_for_epoch,
     recovery_canonical_key, retry_backoff_ms, terminalize_interrupted_runs,
     terminalize_interrupted_runs_for_epoch, terminalize_stale_interrupted_runs,
     terminalize_stale_interrupted_runs_for_epoch, AutomaticRunKind, DesiredWork, FailureClass,
     FailureClassification, InterruptedRunTerminalization, MaintenanceExecutionDecision,
-    MaintenanceExecutionMode, MaintenanceTrigger, NarrativeMaintenanceCiConfig,
-    NarrativeMaintenanceCiFault, NarrativeMaintenanceCiSetup, NarrativeMaintenanceCiTrigger,
-    NarrativeSystemWorkMarker, RecoveryAction, RecoveryDecision, RecoveryMode, RunLedgerCounts,
-    StaleActiveRun, WorkKey, LEGACY_BACKFILL_WORK_KEY, MAX_AUTOMATIC_RETRIES,
-    NARRATIVE_MAINTENANCE_MAX_SAFE_GENERATION, REBUILD_DERIVED_WORK_KEY, VERIFY_WORK_KEY_PREFIX,
+    MaintenanceExecutionMode, MaintenanceProjectDiscovery, MaintenanceTrigger,
+    NarrativeMaintenanceCiConfig, NarrativeMaintenanceCiFault, NarrativeMaintenanceCiSetup,
+    NarrativeMaintenanceCiTrigger, NarrativeSystemWorkMarker, RecoveryAction, RecoveryDecision,
+    RecoveryMode, RunLedgerCounts, StaleActiveRun, WorkKey, LEGACY_BACKFILL_WORK_KEY,
+    MAX_AUTOMATIC_RETRIES, NARRATIVE_MAINTENANCE_MAX_SAFE_GENERATION, REBUILD_DERIVED_WORK_KEY,
+    VERIFY_WORK_KEY_PREFIX,
 };
 pub use maintenance_runtime::{
     complete_foreground_system_work_run, find_running_foreground_system_work_run,
@@ -409,7 +485,9 @@ pub use legacy_backfill::{
     BackfillStatus, BackfillSummary, LegacyBackfillBootstrapOutcome, LegacyBackfillFaultOutcome,
 };
 pub use maintenance_lifecycle::resolve_reused_maintenance_run;
-pub(crate) use maintenance_lifecycle::sqlite_database_file_identity;
+pub(crate) use maintenance_lifecycle::{
+    sqlite_database_file_identity, sqlite_database_file_identity_in_tx, sqlite_database_path_in_tx,
+};
 pub use repair::{
     repair_narrative_dependency_declarations_for_project,
     repair_narrative_dependency_declarations_for_request, seal_repair_plan, RepairOutcome,
@@ -458,6 +536,7 @@ pub(crate) use temporal_snapshots::{
 pub use commit::digest_plan;
 pub(crate) use field_authority::{
     legacy_value_present, propagate_source_change_freshness_in_tx, record_human_field_write,
+    TEMPORAL_FIELD_PATHS,
 };
 pub use models::{
     AppendDecisionPayload, AppendRevisionPayload, ApplyCommitPayload, ArtifactInput,
@@ -469,12 +548,24 @@ pub use models::{
     HumanFieldLockPayload, IsRunResumableForReviewPayload, IsRunResumableForReviewResult,
     ListChronicleTaskResumeCandidatesPayload, ListResumableRunsPayload, NarrativeAdapterIdentity,
     NarrativeMaintenanceAttentionClearPayload, NarrativeMaintenanceAttentionSetPayload,
-    NarrativeMaintenanceInboxListPayload, PrepareCommitPayload, ProposalSeed,
-    RebuildNarrativeDerivedStatePayload, ReconciliationEnvelopeInheritance,
-    RepairNarrativeDependencyDeclarationsPayload, RetryNarrativeLegacyBackfillPayload,
-    ReviseAndDecidePayload, RunRefPayload, SaveProposalSetPayload, TrustedHumanDerivationScope,
-    TrustedRevealBasis, TrustedScopeBoundary, TrustedScopeInterval, TrustedUnresolvedConstraint,
-    UndoCommitPayload, VerifyNarrativeDependencyGraphPayload,
+    NarrativeMaintenanceHealthSummaryPayload, NarrativeMaintenanceInboxListPayload,
+    NarrativeMaintenanceStaleProposalScenesPayload,
+    PrepareCommitPayload, ProposalSeed, RebuildNarrativeDerivedStatePayload,
+    ReconciliationEnvelopeInheritance, RepairNarrativeDependencyDeclarationsPayload,
+    ResolveCodexCatalogRevisionPayload, ResolveCodexCatalogRevisionResult,
+    RetryNarrativeLegacyBackfillPayload, ReviseAndDecidePayload, RunRefPayload,
+    SaveProposalSetPayload, TrustedHumanDerivationScope, TrustedRevealBasis, TrustedScopeBoundary,
+    TrustedScopeInterval, TrustedUnresolvedConstraint, UndoCommitPayload,
+    VerifyNarrativeDependencyGraphPayload,
+};
+pub use identity_correction_apply::{
+    identity_correction_extraction_apply,
+    identity_correction_extraction_apply_with_control,
+    IdentityCorrectionExtractionApplyPayload,
+};
+pub use identity_correction_reapply::{
+    identity_correction_rule_reapply, identity_correction_rule_reapply_with_control,
+    IdentityCorrectionRuleReapplyCounts, IdentityCorrectionRuleReapplyPayload,
 };
 pub use repository::ensure_test_schema;
 pub use scope_authority_runtime::{
@@ -584,6 +675,35 @@ pub fn narrative_extraction_is_run_resumable_for_review(
     payload: IsRunResumableForReviewPayload,
 ) -> anyhow::Result<IsRunResumableForReviewResult> {
     repository::is_run_resumable_for_review(db, payload)
+}
+
+/// The current Native revision token of the Project's Codex catalog Source
+/// (`project:codex-catalog:<projectId>`), read with the same resolver that
+/// `save_proposal_set` and Apply use to check a ReadSet (DR-CSX-1). Read-only.
+pub fn narrative_extraction_resolve_codex_catalog_revision(
+    db: &Database,
+    payload: ResolveCodexCatalogRevisionPayload,
+) -> anyhow::Result<ResolveCodexCatalogRevisionResult> {
+    let project_id = payload.project_id;
+    anyhow::ensure!(
+        !project_id.is_empty() && project_id.trim() == project_id,
+        "NEX_SOURCE_KEY_INVALID: projectId must be a non-empty exact string"
+    );
+    let source_key = format!("project:codex-catalog:{project_id}");
+    let current = db.with_conn(|conn| {
+        source_revision::resolve_source_revision(
+            conn,
+            &project_id,
+            "",
+            "codex-catalog",
+            &source_key,
+        )
+    })?;
+    Ok(ResolveCodexCatalogRevisionResult {
+        source_kind: "codex-catalog".to_owned(),
+        source_key,
+        revision_token: current.revision_token,
+    })
 }
 
 pub fn narrative_extraction_list_chronicle_task_resume_candidates(
@@ -702,6 +822,17 @@ pub fn narrative_extraction_append_human_decision(
     repository::append_human_decision(db, payload)
 }
 
+/// Chronicle "bulk approve" (BAO/1): per proposal, one transaction that writes
+/// the unsealed Human-derived child and its Human approval. `should_stop` is
+/// asked between proposals (shutdown / workspace switch).
+pub fn narrative_extraction_chronicle_bulk_approve(
+    db: &Database,
+    payload: ChronicleBulkApprovePayload,
+    should_stop: &mut dyn FnMut() -> bool,
+) -> anyhow::Result<Value> {
+    bulk_approval::chronicle_bulk_approve(db, payload, should_stop)
+}
+
 pub fn narrative_extraction_revise_and_decide(
     db: &Database,
     payload: ReviseAndDecidePayload,
@@ -789,7 +920,7 @@ pub fn narrative_extraction_set_human_field_lock(
     db: &Database,
     payload: HumanFieldLockPayload,
 ) -> anyhow::Result<Value> {
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         crate::narrative_runtime_policy::require_narrative_extraction_allowed(conn)?;
         task_leases::with_immediate_transaction(conn, |conn| {
             field_authority::set_human_field_lock_in_tx(conn, &payload)

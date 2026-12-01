@@ -479,6 +479,7 @@ fn seed_catalog_and_authorities(
                 NIR1_CAPACITY_FIXTURE_PROJECT_ID,
                 scene_id,
                 NIR1_CAPACITY_UPDATED_AT,
+                crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
             )?;
         }
         for ordinal in 0..filler_scenes {
@@ -499,6 +500,7 @@ fn seed_catalog_and_authorities(
                 NIR1_CAPACITY_FIXTURE_PROJECT_ID,
                 &scene_id,
                 NIR1_CAPACITY_UPDATED_AT,
+                crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
             )?;
         }
         for entry in entries {
@@ -785,7 +787,7 @@ fn mutate_source_drift_candidates(db: &Database, source_drift_ids: &[String]) ->
 /// Freshness gate and reports `canonical-freshness-unavailable`, rather than
 /// stopping at the earlier live-Source validation gate.
 fn seed_stale_freshness_candidates(db: &Database, revision_ids: &[String]) -> Result<()> {
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         super::with_immediate_transaction(conn, |conn| {
             let epoch = super::get_current_epoch(conn, NIR1_CAPACITY_FIXTURE_PROJECT_ID)?
                 .context("capacity fixture has no current Semantic Epoch")?;
@@ -837,11 +839,18 @@ fn make_fixture_scope_a3_eligible(db: &Database, registry_reference_count: usize
         registry_reference_count >= 3,
         "A3-eligible fixture needs three explicit scope references"
     );
-    registry.timeline_refs.push("timeline:main".to_owned());
-    registry.worldline_refs.push("worldline:prime".to_owned());
-    registry
-        .narrative_layer_refs
-        .push("layer:manuscript".to_owned());
+    // SDEF/1 R13: a registry created for a new project already holds the
+    // main-line vocabulary, so add each main-line reference only when absent.
+    // The resulting registry is the same as before R13 (main line first).
+    for (refs, reference) in [
+        (&mut registry.timeline_refs, "timeline:main"),
+        (&mut registry.worldline_refs, "worldline:prime"),
+        (&mut registry.narrative_layer_refs, "layer:manuscript"),
+    ] {
+        if !refs.iter().any(|existing| existing == reference) {
+            refs.push(reference.to_owned());
+        }
+    }
     for ordinal in 0..registry_reference_count - 3 {
         registry
             .timeline_refs

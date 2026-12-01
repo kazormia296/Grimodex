@@ -59,7 +59,7 @@ fn same_project_receipt_cannot_cross_database_authority() {
     let evidence = scheduler_heartbeat(&authority_a, "authority-a", 1);
 
     authority_b
-        .with_conn(|conn| {
+        .with_conn_mut(|conn| {
             let readiness =
                 inspect_workspace_cutover_readiness_with_liveness(conn, Some(&evidence))?;
             assert_eq!(readiness.state, ReadinessState::Blocked);
@@ -101,6 +101,12 @@ fn completed_cycle_capability_expires_before_a_late_heartbeat() {
     assert!(error
         .to_string()
         .contains("NEX_C2ZC_SCHEDULER_LIVENESS_CYCLE_STALE"));
+    assert!(
+        error
+            .downcast_ref::<grimodex_db::narrative_extraction::SchedulerLivenessCycleStale>()
+            .is_some(),
+        "the scheduler classifies a stale attestation by type (DR-MPS-8)"
+    );
 }
 
 #[test]
@@ -110,7 +116,7 @@ fn authority_generation_replacement_rejects_the_previous_receipt() {
     let previous = scheduler_heartbeat(&db, "authority-a", 1);
     let _current = scheduler_heartbeat(&db, "authority-b", 2);
 
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         let readiness = inspect_workspace_cutover_readiness_with_liveness(conn, Some(&previous))?;
         assert_eq!(readiness.state, ReadinessState::Blocked);
         assert!(readiness

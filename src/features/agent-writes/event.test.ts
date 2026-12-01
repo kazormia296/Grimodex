@@ -10,6 +10,12 @@ const h = vi.hoisted(() => ({
   scheduleEventIndex: vi.fn(),
   notifySameRendererDocumentWrite: vi.fn(),
   currentProjectId: "p1",
+  captureSticky: vi.fn().mockResolvedValue(undefined),
+  restoreSticky: vi.fn().mockResolvedValue(undefined),
+  createOwnerStickyMemory: vi.fn(() => ({
+    capture: vi.fn((...args: unknown[]) => h.captureSticky(...args)),
+    restore: vi.fn((...args: unknown[]) => h.restoreSticky(...args)),
+  })),
 }));
 
 vi.mock("i18next", () => ({ default: { t: (k: string) => k } }));
@@ -30,6 +36,9 @@ vi.mock("@/features/chronicle/chronicleStore", () => ({
 }));
 vi.mock("@/features/semantic-search/scheduler", () => ({
   scheduleEventIndex: h.scheduleEventIndex,
+}));
+vi.mock("@/features/editor/stickies/ownerStickyMemory", () => ({
+  createOwnerStickyMemory: h.createOwnerStickyMemory,
 }));
 vi.mock("@/features/concurrency/documentWriteNotification", () => ({
   notifySameRendererDocumentWrite: h.notifySameRendererDocumentWrite,
@@ -243,6 +252,10 @@ describe("event detail の AI 帰属焼込 (#2)", () => {
     h.push.mockClear();
     h.notifySameRendererDocumentWrite.mockClear();
     h.scheduleEventIndex.mockClear();
+    h.captureSticky.mockClear();
+    h.restoreSticky.mockClear();
+    h.createOwnerStickyMemory.mockClear();
+    h.applyUndoJournal.mockClear();
     h.isReplaying = false;
     h.currentProjectId = "p1";
   });
@@ -320,6 +333,7 @@ describe("event detail の AI 帰属焼込 (#2)", () => {
       startMinute: 720,
       endTime: 11,
       endGranularity: "day",
+      secret: false,
     });
   });
 
@@ -489,6 +503,64 @@ describe("event detail の AI 帰属焼込 (#2)", () => {
     );
   });
 
+  it("delete の undo/redo/undo は付箋を capture・restore し、復元時だけ索引を予約する", async () => {
+    await agentDeleteEvent("e1", { baseVersion: 7 });
+    const command = h.push.mock.calls[0][0];
+    const stickyKey = { kind: "chronicle-event", id: "e1" };
+
+    expect(h.captureSticky).toHaveBeenCalledTimes(1);
+    expect(h.captureSticky).toHaveBeenCalledWith("e1", [stickyKey]);
+    expect(h.captureSticky.mock.invocationCallOrder[0]).toBeLessThan(
+      h.invoke.mock.invocationCallOrder[0],
+    );
+
+    await command.undo();
+    expect(h.restoreSticky).toHaveBeenCalledTimes(1);
+    expect(h.restoreSticky).toHaveBeenLastCalledWith("e1");
+    expect(h.restoreSticky.mock.invocationCallOrder[0]).toBeGreaterThan(
+      h.applyUndoJournal.mock.invocationCallOrder[0],
+    );
+    expect(h.scheduleEventIndex).toHaveBeenCalledTimes(1);
+    expect(h.scheduleEventIndex).toHaveBeenLastCalledWith("e1");
+
+    await command.redo();
+    expect(h.captureSticky).toHaveBeenCalledTimes(2);
+    expect(h.captureSticky.mock.invocationCallOrder[1]).toBeLessThan(
+      h.applyUndoJournal.mock.invocationCallOrder[1],
+    );
+    expect(h.restoreSticky).toHaveBeenCalledTimes(1);
+    expect(h.scheduleEventIndex).toHaveBeenCalledTimes(1);
+
+    await command.undo();
+    expect(h.restoreSticky).toHaveBeenCalledTimes(2);
+    expect(h.scheduleEventIndex).toHaveBeenCalledTimes(2);
+  });
+
+  it("create の undo は削除前に付箋を capture し、redo 復元後に付箋と索引を戻す", async () => {
+    await agentCreateEvent({ requestId: "event-create-sticky", title: "t" });
+    const command = h.push.mock.calls[0][0];
+    const stickyKey = { kind: "chronicle-event", id: "e1" };
+
+    expect(h.captureSticky).not.toHaveBeenCalled();
+    expect(h.scheduleEventIndex).toHaveBeenCalledTimes(1);
+
+    await command.undo();
+    expect(h.captureSticky).toHaveBeenCalledWith("e1", [stickyKey]);
+    expect(h.captureSticky.mock.invocationCallOrder[0]).toBeLessThan(
+      h.applyUndoJournal.mock.invocationCallOrder[0],
+    );
+    expect(h.restoreSticky).not.toHaveBeenCalled();
+    expect(h.scheduleEventIndex).toHaveBeenCalledTimes(1);
+
+    await command.redo();
+    expect(h.restoreSticky).toHaveBeenCalledWith("e1");
+    expect(h.restoreSticky.mock.invocationCallOrder[0]).toBeGreaterThan(
+      h.applyUndoJournal.mock.invocationCallOrder[1],
+    );
+    expect(h.scheduleEventIndex).toHaveBeenCalledTimes(2);
+    expect(h.scheduleEventIndex).toHaveBeenLastCalledWith("e1");
+  });
+
   it("手動 delete も選択行の version を伝播する", async () => {
     await uiDeleteEvent("e1", { baseVersion: 4 });
     expect(h.invoke).toHaveBeenCalledWith("event_delete", {
@@ -543,6 +615,9 @@ describe("event detail の AI 帰属焼込 (#2)", () => {
 
     await command.redo();
     expect(h.notifySameRendererDocumentWrite).toHaveBeenCalledTimes(2);
+    expect(h.createOwnerStickyMemory).not.toHaveBeenCalled();
+    expect(h.captureSticky).not.toHaveBeenCalled();
+    expect(h.restoreSticky).not.toHaveBeenCalled();
   });
 
   it("手動 UI 経路 uiCreateEvent は detail に AI マークを足さない (surface=manual)", async () => {

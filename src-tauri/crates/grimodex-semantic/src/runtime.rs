@@ -85,6 +85,15 @@ pub use audited_query::{
 };
 
 #[cfg(feature = "semantic-embedding")]
+#[path = "runtime_chat_ir.rs"]
+mod chat_ir;
+#[cfg(feature = "semantic-embedding")]
+pub use chat_ir::{
+    ChatIrPrepareOutcome, ChatIrQuery, ChatIrScoreOutcome, ChatIrUnavailable, PendingTerminalAudit,
+    TERMINAL_BACKFILL_BUDGET,
+};
+
+#[cfg(feature = "semantic-embedding")]
 #[path = "runtime_nir1_documents.rs"]
 mod nir1_documents;
 #[cfg(feature = "semantic-embedding")]
@@ -97,6 +106,10 @@ mod audited_query_tests;
 #[cfg(all(test, feature = "semantic-embedding"))]
 #[path = "runtime_nir1_document_tests.rs"]
 mod nir1_document_tests;
+
+#[cfg(all(test, feature = "semantic-embedding"))]
+#[path = "runtime_chat_ir_tests.rs"]
+mod chat_ir_tests;
 
 pub const REINDEX_PROGRESS_EVENT: &str = "semantic:reindex_progress";
 pub const MODEL_DOWNLOAD_PROGRESS_EVENT: &str = "semantic:model_download_progress";
@@ -331,6 +344,37 @@ pub struct SemanticRuntime {
     downloads_inflight: Mutex<HashSet<&'static str>>,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryEmbeddings {
+    pub model_id: String,
+    pub dimension: usize,
+    pub vectors: Vec<Vec<f32>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum MemoryEmbeddingError {
+    InvalidCount,
+    InvalidText,
+    InvalidLanguage,
+    ModelUnavailable,
+    Inference(String),
+}
+
+impl std::fmt::Display for MemoryEmbeddingError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidCount => formatter.write_str("MEMORY_EMBED_INVALID_COUNT"),
+            Self::InvalidText => formatter.write_str("MEMORY_EMBED_INVALID_TEXT"),
+            Self::InvalidLanguage => formatter.write_str("MEMORY_EMBED_INVALID_LANGUAGE"),
+            Self::ModelUnavailable => formatter.write_str("MEMORY_EMBED_MODEL_UNAVAILABLE"),
+            Self::Inference(reason) => write!(formatter, "MEMORY_EMBED_INFERENCE_FAILED: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for MemoryEmbeddingError {}
+
 impl SemanticRuntime {
     pub fn new(paths: SemanticPaths, events: Arc<dyn EventSink + Send + Sync>) -> Self {
         Self {
@@ -353,6 +397,49 @@ impl SemanticRuntime {
 
     pub fn paths(&self) -> &SemanticPaths {
         &self.paths
+    }
+
+    /// Embed bounded arbitrary text locally with the language's configured ONNX model.
+    #[cfg(feature = "semantic-embedding")]
+    pub fn memory_embed_texts(
+        &self,
+        language: &str,
+        texts: &[String],
+    ) -> std::result::Result<MemoryEmbeddings, MemoryEmbeddingError> {
+        use crate::spec::{SPEC_EN, SPEC_JA};
+        if !(1..=64).contains(&texts.len()) {
+            return Err(MemoryEmbeddingError::InvalidCount);
+        }
+        if !texts
+            .iter()
+            .all(|text| !text.is_empty() && text.chars().count() <= 16_384)
+        {
+            return Err(MemoryEmbeddingError::InvalidText);
+        }
+        let spec = match language {
+            "ja" => &SPEC_JA,
+            "en" => &SPEC_EN,
+            _ => return Err(MemoryEmbeddingError::InvalidLanguage),
+        };
+        let vectors = self
+            .with_embedder(spec, |embedder| {
+                texts
+                    .iter()
+                    .map(|text| embedder.embed_document(text))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .map_err(|error| {
+                if error.to_string().contains("is not installed") {
+                    MemoryEmbeddingError::ModelUnavailable
+                } else {
+                    MemoryEmbeddingError::Inference(error.to_string())
+                }
+            })?;
+        Ok(MemoryEmbeddings {
+            model_id: spec.full_model_id(),
+            dimension: spec.embedding_dim,
+            vectors,
+        })
     }
 
     pub fn snapshot_epoch(&self) -> SemanticEpoch {
@@ -875,9 +962,29 @@ fn start_embedding_audit(
     tokenizer_may_truncate: bool,
     preflight_before_dispatch: bool,
 ) -> Result<crate::audit::SemanticAuditSession> {
-    use crate::audit::{
-        sha256_hex, SemanticAuditAppender, SemanticAuditContext, SemanticAuditSession,
-    };
+    let appender: Arc<dyn crate::audit::SemanticAuditAppender> = request.database();
+    start_embedding_audit_with_appender(
+        appender,
+        request,
+        project_id,
+        input,
+        tokenizer_may_truncate,
+        preflight_before_dispatch,
+    )
+}
+
+/// `start_embedding_audit` with the appender chosen by the caller (DR-CHATIR-S1-11:
+/// the chat IR query appends through a deadline-bound, waiter-free appender).
+#[cfg(feature = "semantic-embedding")]
+fn start_embedding_audit_with_appender(
+    appender: Arc<dyn crate::audit::SemanticAuditAppender>,
+    request: &SemanticRequest,
+    project_id: &str,
+    input: AuditedEmbeddingInput<'_>,
+    tokenizer_may_truncate: bool,
+    preflight_before_dispatch: bool,
+) -> Result<crate::audit::SemanticAuditSession> {
+    use crate::audit::{sha256_hex, SemanticAuditContext, SemanticAuditSession};
 
     let AuditedEmbeddingInput {
         path_id,
@@ -890,7 +997,6 @@ fn start_embedding_audit(
         metadata,
     } = input;
     let model_text = format!("{model_prefix}{raw_text}");
-    let appender: Arc<dyn SemanticAuditAppender> = request.database();
     let context = SemanticAuditContext {
         project_id: Some(project_id.to_string()),
         operation_id: request.operation_id().to_string(),
@@ -2092,6 +2198,29 @@ mod tests {
             },
             events,
         ))
+    }
+
+    #[cfg(feature = "semantic-embedding")]
+    #[test]
+    fn memory_embedding_returns_vectors_or_typed_missing_model_error() {
+        let runtime = runtime(Arc::new(RecordingEvents::default()));
+        let result = runtime.memory_embed_texts("ja", &["試験文".to_string()]);
+        match result {
+            Ok(output) => {
+                assert_eq!(output.model_id, crate::spec::SPEC_JA.full_model_id());
+                assert_eq!(output.dimension, crate::spec::SPEC_JA.embedding_dim);
+                assert_eq!(output.vectors.len(), 1);
+                assert_eq!(output.vectors[0].len(), output.dimension);
+            }
+            Err(MemoryEmbeddingError::ModelUnavailable) => {}
+            Err(error) => panic!("unexpected embedding error: {error}"),
+        }
+        assert_eq!(
+            runtime
+                .memory_embed_texts("xx", &["test".into()])
+                .unwrap_err(),
+            MemoryEmbeddingError::InvalidLanguage
+        );
     }
 
     #[test]

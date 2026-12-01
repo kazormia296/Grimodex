@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { placeRestrictedProfile } from "./profile-activation-helper.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -28,9 +29,10 @@ const NOT_READ_ONLY = /D2A_EGRESS_DENIED.*own-data-read statement is not read-on
 
 async function restrictedRig(label) {
   const root = mkdtempSync(join(tmpdir(), `grimodex-own-data-${label}-`));
+  // DA-2 (D-7): a restricted state file, not an activation (K3/2 "公開" (b)).
+  placeRestrictedProfile(join(root, "app-data"));
   const backend = new Backend(join(root, "app-data"));
-  await backend.initializeProfileEgress();
-  const status = JSON.parse(await backend.activateProfileEgress());
+  const status = JSON.parse(await backend.initializeProfileEgress());
   const workspace = join(root, "workspace");
   await backend.openWorkspace(workspace);
   const identity = {
@@ -60,7 +62,7 @@ const run = (rig, sql, params = [], method = "all", own) =>
     ? rig.backend.dbExecute(sql, params, method, rig.wire)
     : rig.backend.dbExecute(sql, params, method, rig.wire, own);
 
-test("the startup status publishes policy version 2 as closed / read-open / read-open columns", async () => {
+test("the startup status publishes policy version 3 as closed / read-open / read-open columns", async () => {
   const rig = await restrictedRig("policy");
   try {
     const policy = rig.status.sqlPolicy;
@@ -70,8 +72,13 @@ test("the startup status publishes policy version 2 as closed / read-open / read
       "readOpenTables",
       "version",
     ]);
-    assert.equal(policy.version, 2);
-    assert.equal(policy.closedTables.length, 26);
+    assert.equal(policy.version, 3);
+    assert.equal(policy.closedTables.length, 40);
+    assert.ok(policy.closedTables.includes("agent_run_interactions"));
+    assert.ok(policy.closedTables.includes("agent_runs"));
+    assert.ok(policy.closedTables.includes("chronicle_date_migration_events"));
+    assert.ok(policy.closedTables.includes("identity_correction_rule_revisions"));
+    assert.ok(policy.closedTables.includes("mastra_memory_vector_indexes"));
     assert.equal(policy.readOpenTables.length, 58);
     assert.deepEqual(policy.readOpenColumns, [
       { table: "change_events", column: "payload" },
@@ -90,6 +97,49 @@ test("the startup status publishes policy version 2 as closed / read-open / read
     for (const table of ["chat_messages", "chat_sessions", "foreshadows"]) {
       assert.ok(policy.readOpenTables.includes(table), table);
     }
+  } finally {
+    await rig.close();
+  }
+});
+
+test("typed identity correction surface resolution reads the Native-only rule table", async () => {
+  const rig = await restrictedRig("identity-correction-resolution");
+  try {
+    const result = JSON.parse(
+      await rig.backend.identityCorrectionResolveSurfaces("project-1", [
+        { surface: "Mika", sceneIds: [] },
+      ]),
+    );
+    assert.deepEqual(result, {
+      resolutions: [
+        { byScene: [{ sceneId: null, outcome: { kind: "none" } }] },
+      ],
+      unmatchedRuleCounts: { deletedEntry: 0, otherProjectEntry: 0 },
+    });
+  } finally {
+    await rig.close();
+  }
+});
+
+test("typed Codex carryover read works for a restricted profile and returns only its fields", async () => {
+  const rig = await restrictedRig("codex-carryover");
+  try {
+    const binding = JSON.parse(
+      await rig.backend.narrativeExtractionCaptureWorkspaceBinding(
+        join(rig.root, "workspace"),
+      ),
+    );
+    const result = JSON.parse(
+      await rig.backend.narrativeExtractionCodexCarryoverSource(
+        { projectId: "project-1", folderId: "folder-1" },
+        binding,
+      ),
+    );
+    assert.deepEqual(result, {
+      latestRunId: null,
+      judgments: [],
+      truncated: false,
+    });
   } finally {
     await rig.close();
   }

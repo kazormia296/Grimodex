@@ -8,8 +8,8 @@ allSuites:
   - narrative-runtime
   - narrative-extraction
   - narrative-semantic-contract
-  - nir1-entity-relation-review
   - nir1-capacity-diagnostics
+  - nir1-entity-relation-review
 rules:
   - id: quality-foundation
     reason: Quality policy, instruction entrypoints, skills, selectors, and evaluation metadata affect every gate.
@@ -27,6 +27,8 @@ rules:
       - docs/plans/nir1-l6-l9-execution-plan.md
       - docs/plans/nir1-l6-l9-contract-proposal-*.md
       - policies/quality/**
+      - architecture-baseline.json
+      - policies/architecture/**
       - evals/**
       - scripts/quality/**
     requirements:
@@ -50,6 +52,8 @@ rules:
       - .github/workflows/**
       - docs/DEVELOPMENT_SETUP.md
       - scripts/local-ci.mjs
+      - scripts/local-ci-impact-parts.mjs
+      - scripts/local-ci-quick-parts.mjs
       - scripts/local-ci-registry.json
       - scripts/local-ci-full-workload-allocation.json
       - scripts/local-ci.test.mjs
@@ -59,6 +63,7 @@ rules:
       - scripts/local-ci-process-supervisor.test.mjs
       - docs/local-ci-runner.md
       - scripts/ci-pause.test.mjs
+      - scripts/ci-cross-os-scope.*
       - scripts/nir1-c-query-worker-ci.sh
     requirements:
       - GDX-TRACE-001
@@ -147,6 +152,48 @@ rules:
       - src/features/ai-policy/**
       - src/features/chat/agent/**
       - src/features/chat/toolProtocolParse.ts
+      - src/features/commands/**
+      - src/help/**
+      - electron/shared/agentSettingCatalog.ts
+      - electron/shared/agentSettingGlobalSettingsIpc.test.ts
+      - electron/shared/ipcCallerTimeouts.ts
+      - electron/shared/ipcCallerTimeouts.test.ts
+      - electron/shared/agentReadToolDefinitions.ts
+      - electron/shared/agentReadToolDefinitions.static.test.ts
+      - electron/shared/readDomain/db/schema.ts
+      - electron/shared/readDomain/core/readExecutors.ts
+      - electron/shared/readDomain/core/treeReadTools.ts
+      - electron/shared/readDomain/core/plotThreadTools.ts
+      - electron/shared/readDomain/core/codexTagTools.ts
+      - electron/shared/readDomain/core/searchTools.ts
+      - electron/shared/readDomain/core/searchHelpers.ts
+      - electron/shared/readDomain/core/foreshadowTools.ts
+      - electron/shared/readDomain/core/chronicleTools.ts
+      - electron/shared/readDomain/core/chronicleSearchTools.ts
+      - electron/shared/readDomain/core/chronicleReadExecutors.ts
+      - electron/shared/readDomain/core/codexTools.ts
+      - electron/shared/readDomain/core/codexReadExecutors.ts
+      - electron/shared/readDomain/core/codexEntryTools.ts
+      - electron/shared/readDomain/core/codexEntryExecutors.ts
+      - electron/shared/readDomain/core/sharedLoader.ts
+      - electron/shared/readDomain/core/readContext.ts
+      - electron/shared/readDomain/core/toolResult.ts
+      - electron/shared/readDomain/core/readExecutors.test.ts
+      - electron/shared/readDomain/core/searchTools.test.ts
+      - electron/shared/readDomain/core/foreshadowTools.test.ts
+      - electron/shared/readDomain/features/foreshadow/readRows.test.ts
+      - electron/shared/readDomain/core/chronicleTools.test.ts
+      - electron/shared/readDomain/core/chronicleSearchTools.test.ts
+      - electron/shared/readDomain/core/codexTools.test.ts
+      - electron/shared/readDomain/core/codexEntryTools.test.ts
+      - electron/shared/readDomain/core/chronicleMainContext.test.ts
+      - electron/shared/readDomain/features/chronicle/readRows.test.ts
+      - electron/shared/readDomain/core/core.static.test.ts
+      - electron/main/mastraReadParity.pipeline.spec.ts
+      - src/features/settings/agentSettingApply.ts
+      - src/features/settings/agentSettingCatalog.test.ts
+      - src/features/chat/components/SettingProposalCard.tsx
+      - src/features/chat/components/SettingProposalCard.test.tsx
       - src-tauri/crates/grimodex-ai/build.rs
     requirements:
       - GDX-PRECHECK-001
@@ -312,16 +359,22 @@ rules:
       - electron/main/narrativeMaintenance.followup.test.ts
       - electron/main/narrativeMaintenance.reacceptance.test.ts
       - electron/main/narrativeMaintenance.reacceptance.wire.test.ts
+      - electron/main/narrativeMaintenance.preemptBackoff.test.ts
       - electron/main/narrativeMaintenance.wiring.test.ts
       - electron/main/narrativeMaintenanceTriggers.ts
       - electron/main/narrativeMaintenanceTriggers.test.ts
+      - electron/main/narrativeMaintenanceTriggers.stall.test.ts
+      - electron/main/narrativeMaintenanceTriggers.graphDemand.test.ts
       - src-tauri/crates/grimodex-db/tests/narrative_terminal_failure_projection.rs
       - src-tauri/crates/grimodex-db/tests/narrative_scope_authority_runtime.rs
       - scripts/quality/validate-semantic-core-boundary.mjs
       - scripts/quality/validate-semantic-core-boundary.test.mjs
       - electron/main/ipc.ts
+      - electron/main/agentToolInputDigest.ts
       - electron/main/ipc.test.ts
       - src/lib/tauri.ts
+      - electron/shared/ipcCallerTimeouts.ts
+      - electron/shared/ipcCallerTimeouts.test.ts
       - src/lib/tauri.electron.test.ts
     requirements:
       - GDX-NARR-SEMANTIC-CONTRACT-001
@@ -363,6 +416,7 @@ rules:
       - evals/nir1-g01/**
       - evals/nir1-graph/**
       - scripts/quality/nir1-graph/**
+      - scripts/quality/nir1-graph-eval/**
       - docs/plans/nir1-c-scene-connection-candidate.md
       - docs/plans/nir1-d1-snapshot-candidate.md
       - docs/plans/nir1-d2b-dispatch-candidate.md
@@ -379,11 +433,16 @@ rules:
       - src/features/related-scenes/nir1RelatedScenesFusion.test.ts
       - src/lib/tauri.electron.test.ts
       - src/lib/tauri.ts
+      - electron/shared/ipcCallerTimeouts.ts
+      - electron/shared/ipcCallerTimeouts.test.ts
       - electron/main/ipc.test.ts
       - electron/main/ipc.ts
+      - electron/main/agentToolInputDigest.ts
       - electron/main/profileEgress.test.ts
       - electron/main/profileEgress.ts
       - electron/native/grimodex-node/index.d.ts
+      - electron/native/grimodex-node/Cargo.toml
+      - electron/native/grimodex-node/build.rs
       - electron/native/grimodex-node/src/lib.rs
       - electron/native/grimodex-node/src/nir1_generation.rs
       - electron/native/grimodex-node/src/nir1_prepared_request.rs
@@ -392,6 +451,9 @@ rules:
       - electron/native/grimodex-node/src/nir1_graph_reach_tests.rs
       - electron/native/grimodex-node/src/nir1_history_turns_tests.rs
       - electron/native/grimodex-node/src/nir1_graph_activation_tests.rs
+      - electron/scripts/chronicle-extraction-product-journey.mjs
+      - electron/scripts/chronicle-edited-apply-product-journey.mjs
+      - electron/scripts/chronicle-current-scene-product-journey.mjs
       - electron/scripts/codex-entity-relation-product-journey.mjs
       - electron/scripts/nir1-scene-scope-projection-product-journey.mjs
       - electron/scripts/product-journey-catalog.mjs
@@ -404,6 +466,9 @@ rules:
       - electron/shared/ipcContract.ts
       - electron/shared/nir1GraphIpcContract.test.ts
       - electron/shared/nir1EntityRelationIpcContract.test.ts
+      - scripts/chronicle-extraction-product-journey.test.mjs
+      - scripts/chronicle-edited-apply-product-journey.test.mjs
+      - scripts/chronicle-current-scene-product-journey.test.mjs
       - scripts/codex-entity-relation-product-journey.test.mjs
       - scripts/nir1-scene-scope-projection-product-journey.test.mjs
       - scripts/product-journey-backlog.test.mjs
@@ -545,6 +610,143 @@ rules:
       - src/features/license/store.ts
       - src/features/license/store.test.ts
       - vitest.electron-native.config.ts
+      - electron/main/profileActivation*.ts
+      - electron/main/profileEgressStateFile.pipeline.spec.ts
+      - electron/main/aiStreamTerminals.ts
+      - electron/main/aiStreamTerminals.test.ts
+      - electron/main/backend.ts
+      - electron/main/backend.test.ts
+      - electron/main/userData.ts
+      - electron/main/userData.test.ts
+      - electron/shared/profileEgressStatusWire.ts
+      - electron/shared/profileEgressStatusWire.test.ts
+      - electron/native/grimodex-node/src/profile_activation*.rs
+      - electron/native/grimodex-node/test/profile-activation*.mjs
+      - src/features/profile-egress/**
+      - src/lib/profileEgressStatus.ts
+      - src/lib/profileEgressStatus.electron.test.ts
+      - src/components/ApplicationDialogs.tsx
+      - src/application/chat/chatStoreSupport.ts
+      - src/features/chat/ChatPanel.tsx
+      - src/features/chat/ChatPanel.test.tsx
+      - src/features/chat/cliApi.test.ts
+      - src/features/chat/codexAppApi.test.ts
+      - src/features/settings/categories/DataCategory.tsx
+      - src/features/settings/categories/DataCategory.test.tsx
+      - src-tauri/crates/grimodex-db/src/chat_typed_writes.rs
+      - src-tauri/crates/grimodex-db/src/revision_writes.rs
+      - src-tauri/crates/grimodex-db/src/impact_review_baselines.rs
+      - src-tauri/crates/grimodex-db/tests/chat_typed_writers.rs
+      - src-tauri/crates/grimodex-db/tests/d2a_m_t_typed_writers.rs
+      - src-tauri/crates/grimodex-db/tests/d2a_restricted_generic_sql_shapes.rs
+      - electron/native/grimodex-node/src/typed_writers.rs
+      - electron/native/grimodex-node/src/typed_writers_tests.rs
+      - electron/main/d2bTypedWriters.test.ts
+      - electron/main/d2bRendererWriters.pipeline.spec.ts
+      - electron/main/pubgRendererWriters.pipeline.spec.ts
+      - src/application/chat/chatOllamaPreflight.test.ts
+      - src/application/chat/chatOllamaPreflight.ts
+      - src/application/chat/chatPersistenceStoreActions.test.ts
+      - src/application/chat/chatPersistenceStoreActions.ts
+      - src/application/chat/chatSessionStoreActions.ts
+      - src/application/chat/chatStoreSupport.turnErrorText.test.ts
+      - src/features/chat/chatApi.cw.test.ts
+      - src/features/chat/chatHistoryApi.ts
+      - src/features/chat/chatTypedWrites.ts
+      - src/features/chat/chatEgressClosure.test.ts
+      - src/features/chat/chatEgressClosure.captureRoute.test.ts
+      - src/features/chat/chatEgressClosure.ts
+      - src/features/chat/editCaptureRoute.testSupport.ts
+      - src/features/chat/chatEgressScope.test.ts
+      - src/features/chat/ChatPanel.egressScope.test.tsx
+      - src/features/chat/closeProfileEgressEntrances.ts
+      - src/features/chat/useChatPinsController.ts
+      - src/features/chat/useChatPinsController.test.tsx
+      - src/application/chat/chatEntrances.egressClosure.test.ts
+      - src/features/ai-policy/useAiGate.ts
+      - src/features/ai-policy/useAiGate.egressClosure.test.tsx
+      - src/features/layout/adaptive/MobileWorkspaceSurfaces.tsx
+      - src/features/layout/adaptive/MobileWorkspaceSurfaces.egress.test.tsx
+      - src/lib/tauri.ts
+      - electron/shared/ipcCallerTimeouts.ts
+      - electron/shared/ipcCallerTimeouts.test.ts
+      - src/lib/tauri.egressClosure.test.ts
+      - src/features/chat/components/ChatInput.editClosed.test.tsx
+      - src/features/chat/components/ChatInput.nonSceneEdit.test.tsx
+      - src/features/chat/components/ChatInput.tsx
+      - src/features/chat/components/ContextCreatorDialog.tsx
+      - src/features/chat/store.ts
+      - src/features/chat/useChatMessageActions.editClosed.test.tsx
+      - src/features/chat/useChatMessageActions.nonSceneEdit.test.tsx
+      - src/features/chat/useChatMessageActions.record.test.ts
+      - src/features/chat/useChatMessageActions.ts
+      - src/features/codex/components/CodexDetailContent.tsx
+      - src/features/codex/components/TagSelector.tsx
+      - src/features/codex/impactBaselineVisibility.ts
+      - src/features/concurrency/externalWriteFeed.test.ts
+      - src/features/concurrency/externalWriteFeed.ts
+      - src/features/concurrency/externalWriteFeedRead.ts
+      - src/features/concurrency/mutationAuthority.ts
+      - src/features/editor/EditorPane.tsx
+      - src/features/editor/document/sceneSidecars.test.ts
+      - src/features/editor/document/sceneSidecars.ts
+      - src/features/editor/editorStore.test.ts
+      - src/features/editor/editorStore.ts
+      - src/features/export/ExportDialog.tsx
+      - src/features/export/NovelExportDialog.tsx
+      - src/features/export/ZipExportDialog.tsx
+      - src/features/foreshadow/foreshadowStore.revisionRefusal.test.ts
+      - src/features/foreshadow/foreshadowStore.test.ts
+      - src/features/foreshadow/foreshadowStore.ts
+      - src/features/import/chatImportNotice.enabled.test.ts
+      - src/features/import/chatImportNotice.ts
+      - src/features/import/flows/NovelcrafterImportFlow.tsx
+      - src/features/import/importApi.ts
+      - src/features/import/importChat.restricted.test.ts
+      - src/features/kouetsu/fullCheck.ts
+      - src/features/kouetsu/runners/consistency.ts
+      - src/features/kouetsu/runners/shared.ts
+      - src/features/kouetsu/triage/issueActions.ts
+      - src/features/kouetsu/usePseudoCommentRun.ts
+      - src/features/labels/labelApi.ts
+      - src/features/map/MapCanvas.tsx
+      - src/features/map/hooks/useFrameDrawing.ts
+      - src/features/map/hooks/useMapContextMenu.ts
+      - src/features/map/hooks/useMapExport.ts
+      - src/features/map/hooks/useMapPositionPersistence.test.ts
+      - src/features/map/hooks/useMapPositionPersistence.ts
+      - src/features/map/mapApi.test.ts
+      - src/features/map/mapApi.ts
+      - src/features/map/restrictedGenericSqlT.test.ts
+      - src/features/matrix/MatrixPanel.tsx
+      - src/features/prompt-library/api.test.ts
+      - src/features/prompt-library/api.ts
+      - src/features/revision/api.createRevision.test.ts
+      - src/features/revision/api.ts
+      - src/features/revision/autoRevisionScheduler.test.ts
+      - src/features/revision/autoRevisionScheduler.ts
+      - src/features/revision/projectSnapshotApi.revisionRefusal.test.ts
+      - src/features/settings/categories/LicenseCategory.tsx
+      - src/features/snippets/SnippetDetailContent.tsx
+      - src/features/sticky/stickyDraftController.w1.test.ts
+      - src/features/trash-bin/trashBinStore.idempotency.test.ts
+      - src/features/trash-bin/trashBinStore.ts
+      - src/features/vivliostyle/CliStatusBanner.tsx
+      - src/features/vivliostyle/VivliostyleExportSection.test.tsx
+      - src/features/vivliostyle/VivliostyleExportSection.tsx
+      - src/features/vivliostyle/runStore.ts
+      - src/lib/d2aFailureText.test.ts
+      - src/lib/d2aFailureText.ts
+      - src/lib/d2aRestrictedGenericSql.testSupport.ts
+      - src/lib/debugLog.test.ts
+      - src/lib/debugLog.ts
+      - src/lib/i18n.ts
+      - src/lib/typedWriters.test.ts
+      - src/lib/typedWriters.ts
+      - src/features/chat/nir1/**
+      - src/features/chat/ChatPanel.nir1Local.test.tsx
+      - src/application/chat/nir1LocalGenerationTurn.ts
+      - src/application/chat/nir1LocalGenerationTurn.test.ts
     requirements:
       - GDX-PRECHECK-001
       - GDX-AI-CONSENT-001
@@ -584,6 +786,7 @@ rules:
     paths:
       - docs/plans/narrative-evidence-id-v1.md
       - docs/plans/chronicle-evaluation-contract-v2.md
+      - docs/plans/nir-extraction-artifact-contract.md
       - src/features/narrative-extraction/**
       - src/features/chronicle/extraction/**
       - src/application/narrative-extraction/aiTasks/**
@@ -609,6 +812,7 @@ rules:
       - src/features/revision/projectSnapshotNative.ts
       - src/features/revision/projectSnapshotScopes.ts
       - src/db/schema.ts
+      - electron/shared/readDomain/db/schema.ts
       - src/db/generated/schema-contract.json
       - src/db/projectCalendarSchema.test.ts
       - src/lib/browser-mock.ts
@@ -1185,12 +1389,16 @@ rules:
       - electron/main/narrativeMaintenance.followup.test.ts
       - electron/main/narrativeMaintenance.reacceptance.test.ts
       - electron/main/narrativeMaintenance.reacceptance.wire.test.ts
+      - electron/main/narrativeMaintenance.preemptBackoff.test.ts
       - electron/main/narrativeMaintenance.wiring.test.ts
       - electron/main/narrativeMaintenanceTriggers.ts
       - electron/main/narrativeMaintenanceTriggers.test.ts
+      - electron/main/narrativeMaintenanceTriggers.stall.test.ts
+      - electron/main/narrativeMaintenanceTriggers.graphDemand.test.ts
       - electron/main/narrativeFreshness.ts
       - electron/main/narrativeFreshness.test.ts
       - electron/main/ipc.ts
+      - electron/main/agentToolInputDigest.ts
       - electron/main/ipc.test.ts
       - electron/main/relatedScenesSearchAuthority.ts
       - electron/main/relatedScenesSearchAuthority.test.ts

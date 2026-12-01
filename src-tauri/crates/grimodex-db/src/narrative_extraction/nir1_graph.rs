@@ -11,7 +11,6 @@
 //! product query is the isolated worker (`open_for_worker`,
 //! `query_for_worker_with_maintenance`).
 
-pub mod c_query_freshness;
 pub mod c_query_worker;
 mod candidates;
 mod input;
@@ -41,12 +40,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Result};
+use grimodex_core::canonical_json_digest;
 use grimodex_core::narrative_nir1::{
     EntityInput, GraphEdgeInput, ScopeBinding, ScopeValue, MAX_GRAPH_EDGES, MAX_GRAPH_HOPS,
     MAX_GRAPH_INPUT_BYTES, MAX_GRAPH_NODES, MAX_GRAPH_QUERY_RECORDS, MAX_GRAPH_SCENES,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use super::nir1_capacity::{self, CapacityBudget};
 use super::nir1_chronicle_index::read_identity::ReadIdentity;
@@ -66,7 +67,7 @@ use super::source_revision::{
 use crate::narrative_maintenance_connection::{
     with_narrative_maintenance_graph_control, NarrativeMaintenanceGraphControlConfig,
 };
-use crate::nir1_pinned_snapshot::with_pinned_snapshot;
+use crate::nir1_pinned_snapshot::pinned_snapshot_scope;
 use crate::state::WorkspaceAuthority;
 use crate::workspace_lifecycle::WorkspaceParticipant;
 
@@ -97,6 +98,73 @@ use self::worker_frame::{
 pub(crate) const QUERY_SQL_STEPS: u64 = 600_000;
 pub(crate) const QUERY_DEADLINE: Duration = Duration::from_millis(100);
 const QUERY_MAX_PAGES: usize = 128;
+
+// ---- Body limits and title/archive identity shared by the Graph reader --------
+//
+// These were defined next to the declaration writer (`scene_body_declaration`
+// `display.rs`, `limits.rs`, `facts.rs`). The reader keeps using them after the
+// writer is removed (K2/5 PR-2), so they live here, in a module that is compiled
+// without the `native-current-human-capture` feature. Values and the title
+// digest's domain string are unchanged (K25P1-3, K25P2-2..4).
+
+/// Largest `octet_length` of the saved body (and of the canonical text) that
+/// the reader reads at all, checked before the body is read into memory. The
+/// shared canonical-text reader refuses a saved body above 32 KiB on its own
+/// (`CANONICAL_PARSE_INPUT_LIMIT`), so that smaller value is the effective
+/// limit; this one is the early, cheap check in front of it.
+pub const SCENE_BODY_READ_MAX_BYTES: usize = 64 * 1024;
+
+/// Largest conservative estimate of the working memory of one body read. The
+/// shared reader charges every JSON string twice the size of the saved body
+/// before it parses it, so the estimate grows with the number of strings; the
+/// real allocation stays small because the parse is a stream. The estimate is
+/// checked before the work it describes. 64 MiB is the existing approved scope
+/// of one Native query's working memory (K1's S); it is reused, not a new value
+/// (DR-CB2-7).
+pub const SCENE_BODY_READ_PEAK_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Largest `octet_length` of a Scene title that is read at all. It only bounds
+/// the title digest's input.
+pub const SCENE_BODY_TITLE_MAX_BYTES: usize = 8192;
+
+const TITLE_DIGEST_DOMAIN: &str = "grimodex/narrative-scene-body-title/1";
+
+/// Digest of a Scene title, domain separated, over the whole title (not a
+/// shortened one). The reader's click handle binds to this value.
+pub fn scene_body_title_digest(title: &str) -> Result<String> {
+    Ok(canonical_json_digest(&json!({
+        "domain": TITLE_DIGEST_DOMAIN,
+        "value": title,
+    }))?)
+}
+
+/// True when the Scene, or a folder above it, is archived. The chain is
+/// followed for 256 levels; a chain that is still going after that (or that
+/// loops) counts as archived, so a truncated walk can only refuse, never
+/// declare a Scene live. Every liveness judgement of a Scene body goes through
+/// this one function, so two readers cannot judge liveness differently.
+#[cfg(feature = "native-current-human-capture")]
+pub(in crate::narrative_extraction) fn archived_in_chain(
+    conn: &Connection,
+    project_id: &str,
+    scene_id: &str,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        "WITH RECURSIVE chain(id, parent_id, archived, depth) AS (
+             SELECT id, parent_id, archived_at IS NOT NULL, 0
+               FROM tree_nodes WHERE id = ?1 AND project_id = ?2
+             UNION ALL
+             SELECT t.id, t.parent_id, t.archived_at IS NOT NULL, c.depth + 1
+               FROM tree_nodes t JOIN chain c ON t.id = c.parent_id
+              WHERE t.project_id = ?2 AND c.depth < 256
+         )
+         SELECT COALESCE(MAX(archived OR (depth >= 256 AND parent_id IS NOT NULL)), 0)
+           FROM chain",
+        params![scene_id, project_id],
+        |row| row.get(0),
+    )?)
+}
+
 // JSON/A2/A3 parsing allocates typed values and fixed per-record metadata
 // before the qualified material can be moved into the shared cache.  Reserve
 // a deliberately conservative amount before entering that Rust phase.  This
@@ -499,11 +567,8 @@ impl Nir1GraphReader {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(Duration::ZERO)?;
-        conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;
-            CREATE TEMP TABLE grimodex_connection_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1),epoch TEXT NOT NULL);")?;
-        conn.execute(
-            "INSERT INTO temp.grimodex_connection_meta VALUES(1,?1)",
-            [uuid::Uuid::new_v4().to_string()],
+        conn.execute_batch(
+            "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;",
         )?;
         conn.execute_batch("PRAGMA query_only=ON")?;
         Self::new(authority, participant, ReaderConnection::Owned(conn))
@@ -560,13 +625,13 @@ impl Nir1GraphReader {
         project: &str,
         owner: &mut dyn GraphWorkControl,
     ) -> Result<bool> {
-        let conn = self.take_owned_connection()?;
+        let mut conn = self.take_owned_connection()?;
         let mut current_heap = |operation: &mut dyn FnMut()| {
             operation();
             true
         };
         let result =
-            self.register_with_control_observed(&conn, project, owner, None, &mut current_heap);
+            self.register_with_control_observed(&mut conn, project, owner, None, &mut current_heap);
         self.connection = ReaderConnection::Owned(conn);
         match result {
             Ok(true) => {
@@ -586,7 +651,7 @@ impl Nir1GraphReader {
 
     fn register_with_control_observed(
         &mut self,
-        conn: &Connection,
+        conn: &mut Connection,
         project: &str,
         owner: &mut dyn GraphWorkControl,
         mut observer: Option<&mut Nir1GraphRegistrationStage>,
@@ -645,26 +710,46 @@ impl Nir1GraphReader {
             // auto-allocate positive rowids; reject malformed imported cursors.
             set_registration_stage(&mut observer, Nir1GraphRegistrationStage::SemanticIndex);
             let nonpositive: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM narrative_dependency_edges WHERE project_id=?1 AND rowid<=0)", [project], |r| r.get(0))?;
-            if nonpositive
-                || !is_complete_registered_with_scratch(
+            if nonpositive {
+                return Ok(None);
+            }
+            // The cache may answer a presence check only after an ordinary
+            // statement that reads a table has run in this transaction: that
+            // is when SQLite compares the pinned snapshot's schema cookie with
+            // the connection's schema cache and reloads the cache if they
+            // differ.  `ReadIdentity::read` (one SELECT over the clock tables and
+            // the `pragma_*` functions, DR-DBC-5) pins the snapshot, but this
+            // argument does not rest on what that statement does to the cache.
+            // The statement above is the explicit table read, and it runs before
+            // the first presence check inside the scope; it stays outside the
+            // scope, so the scope never rests on a stale cache.  Inside the scope table presence is answered
+            // from the cache without VM steps.  The scope ends before
+            // `finish_read`'s ROLLBACK, the scratch (allocator) scope runs
+            // inside it, and nothing in this range ends the transaction.
+            let _pinned = pinned_snapshot_scope(conn);
+            {
+                if !is_complete_registered_with_scratch(
                     conn,
                     project,
                     INDEX_KEY,
                     &mut registration_owner,
                     scratch_scope,
                     Some(input::REVISION_A2_BYTES),
-                )?
-            {
-                return Ok(None);
+                )? {
+                    return Ok(None);
+                }
+                set_registration_stage(&mut observer, Nir1GraphRegistrationStage::SourceIndex);
+                if !candidates::verify_complete_source_index(
+                    conn,
+                    project,
+                    &mut registration_owner,
+                )? {
+                    return Ok(None);
+                }
+                lifecycle.check(GraphWorkStage::CompleteRegistration)?;
+                set_registration_stage(&mut observer, Nir1GraphRegistrationStage::Seal);
+                read_seal(conn, project)
             }
-            set_registration_stage(&mut observer, Nir1GraphRegistrationStage::SourceIndex);
-            if !candidates::verify_complete_source_index(conn, project, &mut registration_owner)? {
-                return Ok(None);
-            }
-            lifecycle.check(GraphWorkStage::CompleteRegistration)?;
-            set_registration_stage(&mut observer, Nir1GraphRegistrationStage::Seal);
-            let seal = read_seal(conn, project)?;
-            Ok(seal)
         })();
         let result = self.finish_read(conn, result, owner_scope)?;
         let result = match result {
@@ -821,9 +906,9 @@ impl Nir1GraphReader {
     /// transient estimates that the product worker's fixed arena replaces.
     #[cfg(any(test, feature = "nir1-material-diagnostics"))]
     pub fn query(&mut self, request: &Nir1GraphRequest) -> Result<Nir1GraphResponse> {
-        let conn = self.take_owned_connection()?;
+        let mut conn = self.take_owned_connection()?;
         let result = self.query_with_deadline_observed(
-            &conn,
+            &mut conn,
             request,
             QUERY_DEADLINE,
             QUERY_SQL_STEPS,
@@ -839,9 +924,9 @@ impl Nir1GraphReader {
     #[cfg(any(test, feature = "nir1-material-diagnostics"))]
     #[doc(hidden)]
     pub fn query_for_worker(&mut self, request: &Nir1GraphRequest) -> Result<Nir1GraphResponse> {
-        let conn = self.take_owned_connection()?;
+        let mut conn = self.take_owned_connection()?;
         let result = self.query_with_deadline_observed(
-            &conn,
+            &mut conn,
             request,
             QUERY_DEADLINE,
             QUERY_SQL_STEPS,
@@ -901,9 +986,9 @@ impl Nir1GraphReader {
         duration: Duration,
         sql_steps: u64,
     ) -> Result<Nir1GraphResponse> {
-        let conn = self.take_owned_connection()?;
+        let mut conn = self.take_owned_connection()?;
         let result = self.query_with_deadline_observed(
-            &conn,
+            &mut conn,
             request,
             duration,
             sql_steps,
@@ -930,12 +1015,12 @@ impl Nir1GraphReader {
         sql_steps: u64,
     ) -> (Result<Nir1GraphResponse>, StageObservation) {
         let mut observation = StageObservation::default();
-        let conn = match self.take_owned_connection() {
+        let mut conn = match self.take_owned_connection() {
             Ok(conn) => conn,
             Err(error) => return (Err(error), observation),
         };
         let result = self.query_with_deadline_observed(
-            &conn,
+            &mut conn,
             request,
             duration,
             sql_steps,
@@ -948,7 +1033,7 @@ impl Nir1GraphReader {
 
     fn query_with_deadline_observed(
         &mut self,
-        conn: &Connection,
+        conn: &mut Connection,
         request: &Nir1GraphRequest,
         duration: Duration,
         sql_steps: u64,
@@ -1011,7 +1096,7 @@ impl Nir1GraphReader {
             conn,
             Some(Arc::clone(&budget)),
             &mut owner,
-            |_, control| {
+            |conn, _, control| {
                 #[cfg(feature = "nir1-material-diagnostics")]
                 let pre_snapshot_started = _observation.as_ref().map(|_| Instant::now());
                 let pre_snapshot_result = (|| -> Result<()> {
@@ -1059,19 +1144,19 @@ impl Nir1GraphReader {
                 // The seal read above is an ordinary table-reading statement of
                 // this transaction: SQLite compared the pinned snapshot's schema
                 // cookie with the connection's schema cache when it started, so
-                // the cache is now the snapshot's schema. Only this window
-                // answers table presence from it; registration and every other
-                // reader keep their SQL checks.
-                with_pinned_snapshot(conn, || {
-                    query_in_snapshot(
-                        conn,
-                        request,
-                        &expected_seal,
-                        control,
-                        &mut _observation,
-                        worker_path,
-                    )
-                })
+                // the cache is now the snapshot's schema. Only this window and
+                // the registration's (opened in `register_with_control_observed`
+                // after its own first table read) answer table presence from
+                // it; every other reader keeps its SQL check.
+                let _pinned = pinned_snapshot_scope(conn);
+                query_in_snapshot(
+                    conn,
+                    request,
+                    &expected_seal,
+                    control,
+                    &mut _observation,
+                    worker_path,
+                )
             },
         );
         let pre_cleanup_status = worker_path.then(|| {
@@ -1095,7 +1180,7 @@ impl Nir1GraphReader {
                 conn,
                 Some(Arc::clone(&budget)),
                 &mut owner,
-                |_, control| {
+                |conn, _, control| {
                     let identity = ReadIdentity::read_unpinned(conn)?;
                     control.check(GraphWorkStage::ResultAssembly)?;
                     Ok(identity)
@@ -1215,7 +1300,7 @@ impl Nir1GraphReader {
 
     fn install_owner_with_stop(
         &self,
-        conn: &Connection,
+        conn: &mut Connection,
         owner_check_stop: Option<Arc<AtomicBool>>,
         external_stop: Option<Arc<AtomicBool>>,
         external_deadline: Option<Instant>,
@@ -1245,7 +1330,7 @@ impl Nir1GraphReader {
     /// query may use it; explicit close or Drop still owns physical teardown.
     fn finish_read<T>(
         &mut self,
-        conn: &Connection,
+        conn: &mut Connection,
         result: Result<T>,
         owner_scope: nir1_capacity::ProgressOwnerRestore,
     ) -> Result<Result<T>> {

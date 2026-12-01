@@ -3,7 +3,13 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, fireEvent, act, waitFor } from "@testing-library/react";
 import { SnippetDetailContent } from "./SnippetDetailContent";
 import type { Snippet } from "./api";
-import { flushAllAutoSaves } from "@/hooks/useAutoSave";
+import {
+  AlreadyNotifiedSaveError,
+  discardAllAutoSaves,
+  flushAllAutoSaves,
+  hasAnyPendingOrFailedAutoSave,
+} from "@/hooks/useAutoSave";
+import { isWorkspaceQuarantinedError } from "@/features/concurrency/workspaceQuarantined";
 import {
   copyWithAttribution,
   handleCopyWithAttribution,
@@ -33,6 +39,8 @@ const snippetEditorCaptureMocks = vi.hoisted(() => ({
     current: undefined as ((content: object) => void) | undefined,
   },
   recordChangeEvent: vi.fn(),
+  ownSaveCaptureRelease: vi.fn(),
+  openOwnSaveCapture: vi.fn(),
 }));
 const snippetStoreStateMock = vi.hoisted(() => ({
   entries: [] as Snippet[],
@@ -46,7 +54,20 @@ const stableEditor = {
   getHTML: () => editorHtml,
   getJSON: () => ({}),
   getText: () => "",
-  commands: { setContent: setContentMock },
+  // 写しと再読込は chain().setMeta().setContent().run() で当てる。
+  chain: () => {
+    const chain = {
+      setMeta: () => chain,
+      setContent: (...args: unknown[]) => {
+        setContentMock(...args);
+        return chain;
+      },
+      run: () => true,
+    };
+    return chain;
+  },
+  // 写しを受けた後に元に戻すの記録を空にする。
+  commands: { command: () => true },
   on: onMock,
   off: offMock,
   setEditable: vi.fn(),
@@ -63,17 +84,10 @@ vi.mock("@tiptap/react", () => ({
 
 vi.mock("@/features/timelapse/recorder", () => ({
   recordChangeEvent: snippetEditorCaptureMocks.recordChangeEvent,
+  openOwnSaveCapture: snippetEditorCaptureMocks.openOwnSaveCapture,
   breakTimelapseDocumentCapture: vi.fn(),
   isTimelapseReplacementFenceActiveForDocument: vi.fn(() => false),
   subscribeTimelapseReplacementFence: vi.fn(() => () => {}),
-}));
-
-vi.mock("@tiptap/starter-kit", () => ({
-  default: { configure: () => ({}) },
-}));
-
-vi.mock("@/features/attribution/AuthorshipMark", () => ({
-  AuthorshipMark: {},
 }));
 
 vi.mock("@/features/attribution/useAttribution", () => ({
@@ -452,6 +466,39 @@ describe("SnippetDetailContent — autosave flush on unmount", () => {
     await flushAllAutoSaves();
   });
 
+  it("carries a store quarantine cause through AlreadyNotifiedSaveError and stops retrying", async () => {
+    const quarantined = Object.assign(
+      new Error("WORKSPACE_QUARANTINED: fenced"),
+      { code: "WORKSPACE_QUARANTINED" },
+    );
+    const onSave = vi
+      .fn()
+      .mockResolvedValue({ persisted: false, cause: quarantined });
+    const { getByTestId } = render(
+      <SnippetDetailContent
+        snippet={fakeSnippet({ version: 6 })}
+        onSave={onSave}
+        onDelete={vi.fn()}
+      />,
+    );
+    fireEvent.change(getByTestId("snippet-detail-title"), {
+      target: { value: "unsaved" },
+    });
+
+    const first = await flushAllAutoSaves().catch((e: unknown) => e);
+    const reason =
+      first instanceof AggregateError ? (first.errors[0] as unknown) : first;
+    expect(reason).toBeInstanceOf(AlreadyNotifiedSaveError);
+    expect((reason as AlreadyNotifiedSaveError).cause).toBe(quarantined);
+    expect(isWorkspaceQuarantinedError(reason)).toBe(true);
+    expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+
+    // The fence cannot clear: a second quiesce does not write again.
+    await flushAllAutoSaves().catch(() => undefined);
+    expect(onSave).toHaveBeenCalledTimes(1);
+    discardAllAutoSaves();
+  });
+
   it("adopts a peer title save and never writes the stale title with a later body save", async () => {
     const onSave = vi.fn().mockResolvedValue({ persisted: true, version: 5 });
     snippetStoreStateMock.entries = [
@@ -485,8 +532,83 @@ describe("SnippetDetailContent — autosave flush on unmount", () => {
     expect(onSave).toHaveBeenCalledWith(
       "snippet-1",
       { content: "<p>edited body</p>" },
-      { baseVersion: 4 },
+      expect.objectContaining({ baseVersion: 4 }),
     );
+  });
+
+  it("content の保存では hold を開いて onSave に渡し、必ず release する（EAR-12）", async () => {
+    const capture = { commit: vi.fn(), release: vi.fn() };
+    snippetEditorCaptureMocks.openOwnSaveCapture.mockReturnValueOnce(capture);
+    const onSave = vi.fn().mockResolvedValue({ persisted: true, version: 1 });
+    const { unmount } = render(
+      <SnippetDetailContent
+        snippet={fakeSnippet()}
+        onSave={onSave}
+        onDelete={vi.fn()}
+      />,
+    );
+    editorHtml = "<p>edited body</p>";
+    const updateHandler = onMock.mock.calls.find(
+      ([eventName]) => eventName === "update",
+    )?.[1] as (() => void) | undefined;
+    act(() => updateHandler?.());
+    unmount();
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+
+    expect(snippetEditorCaptureMocks.openOwnSaveCapture).toHaveBeenCalledWith({
+      projectId: "default-project",
+      document: {
+        projectId: "default-project",
+        domain: "snippet",
+        entityType: "snippet",
+        entityId: "snippet-1",
+      },
+    });
+    expect(onSave.mock.calls[0]?.[2]).toMatchObject({
+      ownSaveCapture: capture,
+    });
+    await waitFor(() => expect(capture.release).toHaveBeenCalled());
+  });
+
+  it("onSave が失敗しても hold を release する（EAR-12）", async () => {
+    const capture = { commit: vi.fn(), release: vi.fn() };
+    snippetEditorCaptureMocks.openOwnSaveCapture.mockReturnValueOnce(capture);
+    const onSave = vi.fn().mockRejectedValue(new Error("boom"));
+    const { unmount } = render(
+      <SnippetDetailContent
+        snippet={fakeSnippet()}
+        onSave={onSave}
+        onDelete={vi.fn()}
+      />,
+    );
+    editorHtml = "<p>edited body</p>";
+    const updateHandler = onMock.mock.calls.find(
+      ([eventName]) => eventName === "update",
+    )?.[1] as (() => void) | undefined;
+    act(() => updateHandler?.());
+    unmount();
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+    await waitFor(() => expect(capture.release).toHaveBeenCalled());
+    discardAllAutoSaves();
+  });
+
+  it("title だけの保存では hold を開かない（EAR-12）", async () => {
+    const onSave = vi.fn().mockResolvedValue({ persisted: true, version: 1 });
+    const { getByTestId } = render(
+      <SnippetDetailContent
+        snippet={fakeSnippet()}
+        onSave={onSave}
+        onDelete={vi.fn()}
+      />,
+    );
+    fireEvent.change(getByTestId("snippet-detail-title"), {
+      target: { value: "title だけ" },
+    });
+    await act(async () => {
+      await flushAllAutoSaves();
+    });
+    expect(onSave).toHaveBeenCalledOnce();
+    expect(snippetEditorCaptureMocks.openOwnSaveCapture).not.toHaveBeenCalled();
   });
 });
 

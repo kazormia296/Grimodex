@@ -11,6 +11,10 @@ pub mod ai_responses;
 pub mod emit;
 pub mod params;
 
+// Mastra adapter と現行の経路で、Rust が送る body が bytes で同一かを確かめる試験（test 専用）。
+#[cfg(test)]
+mod mastra_wire_parity_tests;
+
 include!(concat!(env!("OUT_DIR"), "/agent_tool_manifest.rs"));
 
 // チャット送信パラメータ準備の pure helper（Tauri / napi 共用）を crate root へ
@@ -196,10 +200,7 @@ impl AiProvider {
         match self {
             AiProvider::OpenRouter => "https://openrouter.ai/api/v1/models".to_string(),
             AiProvider::OpenAI => "https://api.openai.com/v1/models".to_string(),
-            AiProvider::Anthropic => {
-                // Anthropic doesn't have a list models endpoint; return empty
-                String::new()
-            }
+            AiProvider::Anthropic => "https://api.anthropic.com/v1/models".to_string(),
             AiProvider::Ollama => format!("{}/api/tags", ep.ollama.trim_end_matches('/')),
             AiProvider::OpenaiCompatible => {
                 format!("{}/models", ep.openai_compat_custom.trim_end_matches('/'))
@@ -545,6 +546,15 @@ pub struct AiModel {
         skip_serializing_if = "Option::is_none"
     )]
     pub pricing_completion: Option<String>,
+    /// Anthropic `/v1/models` の `capabilities` object を、そのまま運ぶ（thinking の方式、
+    /// effort の段階など）。Anthropic 以外の provider では出さない。`capabilities` は
+    /// Ollama などの別の意味と衝突しないよう `anthropicCapabilities` と名付ける。
+    #[serde(
+        default,
+        rename = "anthropicCapabilities",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub anthropic_capabilities: Option<serde_json::Value>,
 }
 
 /// Parse a single OpenRouter model entry from the /api/v1/models response.
@@ -571,7 +581,173 @@ fn parse_openrouter_model(m: &serde_json::Value) -> Option<AiModel> {
         effective_context_source: None,
         pricing_prompt,
         pricing_completion,
+        anthropic_capabilities: None,
     })
+}
+
+/// Anthropic `/v1/models` の 1 ページあたりの取得件数（API の上限）。
+const ANTHROPIC_MODELS_PAGE_LIMIT: u32 = 1000;
+/// `has_more` が真のまま終わらない異常な応答でも無限ループしないための page 数の上限。
+const ANTHROPIC_MODELS_MAX_PAGES: usize = 10;
+const ANTHROPIC_MODELS_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// 通信断のとき固定の予備へ戻るまでの待ちを 30 秒の request timeout より短くする。
+const ANTHROPIC_MODELS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Anthropic `/v1/models` の 1 件を `AiModel` に写す。
+/// `supported_parameters` は意図して `None` のまま: renderer の動的能力
+/// （`mergeDynamicCaps` が thinking／effort を落とす）に流さない。Anthropic の能力は
+/// renderer の能力表が正本で、`capabilities` の object は `anthropic_capabilities` として
+/// そのまま運ぶ（表に無い id の thinking の方式を決める材料。解釈は renderer）。
+fn parse_anthropic_model(m: &serde_json::Value) -> Option<AiModel> {
+    let id = m["id"].as_str().filter(|id| !id.is_empty())?;
+    let name = m["display_name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(id);
+    Some(AiModel {
+        id: id.to_string(),
+        name: name.to_string(),
+        api_variant: None,
+        context_length: m["max_input_tokens"].as_u64().filter(|n| *n > 0),
+        max_completion_tokens: m["max_tokens"].as_u64().filter(|n| *n > 0),
+        supported_parameters: None,
+        effective_context_length: None,
+        effective_context_source: None,
+        pricing_prompt: None,
+        pricing_completion: None,
+        anthropic_capabilities: m["capabilities"]
+            .is_object()
+            .then(|| m["capabilities"].clone()),
+    })
+}
+
+/// `models_url`（`.../v1/models`）を `limit`／`after_id` で辿り、全ページの一覧を返す。
+/// header は chat と同じ `x-api-key`／`anthropic-version`。HTTP エラーは本文の message を出す。
+async fn fetch_anthropic_models(
+    client: &reqwest::Client,
+    models_url: &str,
+    api_key: &str,
+) -> anyhow::Result<Vec<AiModel>> {
+    let mut models: Vec<AiModel> = Vec::new();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut after_id: Option<String> = None;
+    for _ in 0..ANTHROPIC_MODELS_MAX_PAGES {
+        let mut url = reqwest::Url::parse(models_url)?;
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("limit", &ANTHROPIC_MODELS_PAGE_LIMIT.to_string());
+            if let Some(after_id) = after_id.as_deref() {
+                query.append_pair("after_id", after_id);
+            }
+        }
+        let resp = client
+            .get(url)
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01")
+            .timeout(ANTHROPIC_MODELS_REQUEST_TIMEOUT)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body_text = resp.text().await.unwrap_or_default();
+            return Err(parse_anthropic_http_error(status, &body_text));
+        }
+        let body: serde_json::Value = resp.json().await?;
+        if let Some(data) = body["data"].as_array() {
+            // 異常な応答で同じ ID が重なっても一覧に二重に並べない（先勝ち）。
+            models.extend(
+                data.iter()
+                    .filter_map(parse_anthropic_model)
+                    .filter(|model| seen_ids.insert(model.id.clone())),
+            );
+        }
+        let next = body["last_id"].as_str().filter(|id| !id.is_empty());
+        match (body["has_more"].as_bool().unwrap_or(false), next) {
+            (true, Some(last_id)) if after_id.as_deref() != Some(last_id) => {
+                after_id = Some(last_id.to_string());
+            }
+            (true, _) => {
+                tracing::warn!("Anthropic /v1/models paging did not advance; stopping");
+                return Ok(models);
+            }
+            _ => return Ok(models),
+        }
+    }
+    tracing::warn!("Anthropic /v1/models exceeded the page limit; returning the pages read so far");
+    Ok(models)
+}
+
+/// 一覧の取得用 client。`x-api-key` は独自 header で redirect 越しに別 host へ転送され得る
+/// ので redirect は辿らない（3xx は失敗として予備へ戻る）。
+fn anthropic_models_client() -> reqwest::Client {
+    #[cfg(feature = "local-memory-measurement")]
+    if let Ok(client) = MP10_LOCAL_CLIENT.try_with(Clone::clone) {
+        return client;
+    }
+    reqwest::Client::builder()
+        .connect_timeout(ANTHROPIC_MODELS_CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Anthropic の一覧。キー未登録（空白のみ含む）なら HTTP を呼ばずに、取得失敗・空応答なら
+/// warn を残して、固定の予備を返す。キーは trim して header に渡す。
+async fn anthropic_models_or_fallback(
+    client: &reqwest::Client,
+    models_url: &str,
+    api_key: &str,
+) -> Vec<AiModel> {
+    let api_key = api_key.trim();
+    if api_key.is_empty() {
+        return anthropic_fallback_models();
+    }
+    match fetch_anthropic_models(client, models_url, api_key).await {
+        Ok(models) if !models.is_empty() => models,
+        Ok(_) => {
+            tracing::warn!("Anthropic /v1/models returned no usable models; using built-in list");
+            anthropic_fallback_models()
+        }
+        Err(error) => {
+            tracing::warn!("Anthropic /v1/models unavailable; using built-in list: {error:#}");
+            anthropic_fallback_models()
+        }
+    }
+}
+
+/// キー未登録・取得失敗のときの固定の予備（新しい順、限定提供の mythos は含めない）。
+/// haiku-4-5 は保存済みの設定との互換のため日付つきの ID を残す
+/// （renderer の能力表は日付なしの別名も持つ）。
+fn anthropic_fallback_models() -> Vec<AiModel> {
+    [
+        ("claude-fable-5-1", "Claude Fable 5.1"),
+        ("claude-fable-5", "Claude Fable 5"),
+        ("claude-opus-5-5", "Claude Opus 5.5"),
+        ("claude-opus-5", "Claude Opus 5"),
+        ("claude-opus-4-8", "Claude Opus 4.8"),
+        ("claude-opus-4-7", "Claude Opus 4.7"),
+        ("claude-opus-4-6", "Claude Opus 4.6"),
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+        ("claude-sonnet-5", "Claude Sonnet 5"),
+        ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+        ("claude-haiku-5-5", "Claude Haiku 5.5"),
+        ("claude-haiku-4-5-20251001", "Claude Haiku 4.5"),
+    ]
+    .into_iter()
+    .map(|(id, name)| AiModel {
+        id: id.to_string(),
+        name: name.to_string(),
+        api_variant: None,
+        context_length: None,
+        max_completion_tokens: None,
+        supported_parameters: None,
+        effective_context_length: None,
+        effective_context_source: None,
+        pricing_prompt: None,
+        pricing_completion: None,
+        anthropic_capabilities: None,
+    })
+    .collect()
 }
 
 const OLLAMA_METADATA_CONCURRENCY: usize = 4;
@@ -762,6 +938,7 @@ fn build_ollama_model(
         effective_context_source,
         pricing_prompt: None,
         pricing_completion: None,
+        anthropic_capabilities: None,
     })
 }
 
@@ -942,6 +1119,7 @@ fn legacy_ainoverist_model(id: &str, name: &str) -> AiModel {
         effective_context_source: None,
         pricing_prompt: None,
         pricing_completion: None,
+        anthropic_capabilities: None,
     }
 }
 
@@ -957,6 +1135,7 @@ fn v1_ainoverist_model(id: &str, name: &str) -> AiModel {
         effective_context_source: None,
         pricing_prompt: None,
         pricing_completion: None,
+        anthropic_capabilities: None,
     }
 }
 
@@ -1071,15 +1250,20 @@ fn is_ainoverist_v1(params: &ChatParams<'_>) -> bool {
 /// OpenRouter 経由でも OpenAI o系 / gpt-5系などの reasoning モデルは hidden
 /// reasoning トークンが `max_tokens` に課金されるため、4096 では content が空
 /// (finish_reason:length)になりうる。該当モデルを検出して予算に余裕を持たせる
-/// (OpenAI 直叩きの 32k 余裕と同根)。`gpt-5-chat` は非 reasoning なので除外する。
+/// (OpenAI 直叩きの 32k 余裕と同根)。gpt は世代の数が 5 以上を reasoning とみなす
+/// (`gpt-6-luna` など。`gpt-5` だけを見ていた頃は 4096 で JSON が途中で切れた)。
+/// `gpt-N-chat` は非 reasoning なので除外する。
 pub(crate) fn is_openrouter_reasoning_model(model: &str) -> bool {
     // provider プレフィックス(`openai/` `deepseek/` 等)を剥がして素のモデル名で判定。
     let m = model.rsplit('/').next().unwrap_or(model);
-    if m.starts_with("gpt-5-chat") {
-        return false;
+    if let Some(rest) = m.strip_prefix("gpt-") {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            let generation: u32 = rest[..digits].parse().unwrap_or(0);
+            return generation >= 5 && !rest[digits..].starts_with("-chat");
+        }
     }
-    m.starts_with("gpt-5")
-        || m.starts_with("o1")
+    m.starts_with("o1")
         || m.starts_with("o3")
         || m.starts_with("o4")
         || m.starts_with("deepseek-r1")
@@ -1099,6 +1283,29 @@ fn openai_max_tokens(params: &ChatParams<'_>) -> u32 {
     } else {
         4096
     }
+}
+
+/// thinking を既定で常に使う（切れない、または既定で on の）Anthropic の世代か。Fable／Mythos の
+/// 全版と、Opus／Sonnet／Haiku の世代 5 以降。4.x（adaptive は任意、Haiku 4.5 は thinking なし）
+/// は従来どおり。`anthropic/` の接頭辞（OpenRouter の表記）も受ける。
+pub(crate) fn anthropic_model_thinking_always_on(model: &str) -> bool {
+    let m = model.rsplit('/').next().unwrap_or(model);
+    let Some(rest) = m.strip_prefix("claude-") else {
+        return false;
+    };
+    if rest.starts_with("fable-") || rest.starts_with("mythos-") {
+        return true;
+    }
+    for family in ["opus-", "sonnet-", "haiku-"] {
+        if let Some(version) = rest.strip_prefix(family) {
+            let digits = version.bytes().take_while(u8::is_ascii_digit).count();
+            return digits > 0
+                && version[..digits]
+                    .parse::<u32>()
+                    .is_ok_and(|major| major >= 5);
+        }
+    }
+    false
 }
 
 /// Resolve the exact output-token limit written to the provider request body.
@@ -1122,7 +1329,13 @@ pub fn effective_request_max_output_tokens(params: &ChatParams<'_>) -> u32 {
         return ai_novelist::length_for(params.model);
     }
     if matches!(params.provider, AiProvider::Anthropic) {
-        return 4096;
+        // thinking を切れない世代は、thinking の token も max_tokens に数えられる。4096 では
+        // 抽出の JSON が途中で切れた（claude-opus-5-5、2026-11-04）。
+        return if anthropic_model_thinking_always_on(params.model) {
+            32_000
+        } else {
+            4096
+        };
     }
     openai_max_tokens(params)
 }
@@ -1302,83 +1515,14 @@ pub async fn fetch_models_for(
     endpoints: ProviderEndpoints<'_>,
     selected_model: Option<&str>,
 ) -> anyhow::Result<Vec<AiModel>> {
-    // 静的リストを持つプロバイダは HTTP を叩かずに返す
+    // 静的リストを持つプロバイダは HTTP を叩かずに返す。Anthropic だけは
+    // GET /v1/models で最新の一覧を取り、キー未登録・取得失敗のときに固定の予備を返す。
     match provider {
         AiProvider::Anthropic => {
-            return Ok(vec![
-                AiModel {
-                    id: "claude-fable-5".to_string(),
-                    name: "Claude Fable 5".to_string(),
-                    api_variant: None,
-                    context_length: None,
-                    max_completion_tokens: None,
-                    supported_parameters: None,
-                    effective_context_length: None,
-                    effective_context_source: None,
-                    pricing_prompt: None,
-                    pricing_completion: None,
-                },
-                AiModel {
-                    id: "claude-opus-4-8".to_string(),
-                    name: "Claude Opus 4.8".to_string(),
-                    api_variant: None,
-                    context_length: None,
-                    max_completion_tokens: None,
-                    supported_parameters: None,
-                    effective_context_length: None,
-                    effective_context_source: None,
-                    pricing_prompt: None,
-                    pricing_completion: None,
-                },
-                AiModel {
-                    id: "claude-opus-4-7".to_string(),
-                    name: "Claude Opus 4.7".to_string(),
-                    api_variant: None,
-                    context_length: None,
-                    max_completion_tokens: None,
-                    supported_parameters: None,
-                    effective_context_length: None,
-                    effective_context_source: None,
-                    pricing_prompt: None,
-                    pricing_completion: None,
-                },
-                AiModel {
-                    id: "claude-opus-4-6".to_string(),
-                    name: "Claude Opus 4.6".to_string(),
-                    api_variant: None,
-                    context_length: None,
-                    max_completion_tokens: None,
-                    supported_parameters: None,
-                    effective_context_length: None,
-                    effective_context_source: None,
-                    pricing_prompt: None,
-                    pricing_completion: None,
-                },
-                AiModel {
-                    id: "claude-sonnet-4-6".to_string(),
-                    name: "Claude Sonnet 4.6".to_string(),
-                    api_variant: None,
-                    context_length: None,
-                    max_completion_tokens: None,
-                    supported_parameters: None,
-                    effective_context_length: None,
-                    effective_context_source: None,
-                    pricing_prompt: None,
-                    pricing_completion: None,
-                },
-                AiModel {
-                    id: "claude-haiku-4-5-20251001".to_string(),
-                    name: "Claude Haiku 4.5".to_string(),
-                    api_variant: None,
-                    context_length: None,
-                    max_completion_tokens: None,
-                    supported_parameters: None,
-                    effective_context_length: None,
-                    effective_context_source: None,
-                    pricing_prompt: None,
-                    pricing_completion: None,
-                },
-            ]);
+            let url = provider.models_url(endpoints, None);
+            return Ok(
+                anthropic_models_or_fallback(&anthropic_models_client(), &url, api_key).await,
+            );
         }
         AiProvider::AiNovelist => {
             let legacy = static_legacy_ainoverist_models();
@@ -1468,6 +1612,7 @@ pub async fn fetch_models_for(
                         effective_context_source: None,
                         pricing_prompt: None,
                         pricing_completion: None,
+                        anthropic_capabilities: None,
                     })
                 })
                 .collect()
@@ -2721,6 +2866,24 @@ fn log_ai_route(surface: &str, params: &ChatParams<'_>, tool_count: usize) {
     );
 }
 
+#[cfg(feature = "local-memory-measurement")]
+tokio::task_local! { static MP10_LOCAL_CLIENT: reqwest::Client; }
+
+/// The local measurement's test process uses the regular Anthropic adapters, with
+/// one network attempt and no redirect. The handle is scoped to this one future.
+#[cfg(feature = "local-memory-measurement")]
+pub async fn with_mp10_measurement_client<F: std::future::Future>(
+    run: F,
+) -> anyhow::Result<F::Output> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(240))
+        .build()?;
+    Ok(MP10_LOCAL_CLIENT.scope(client, run).await)
+}
+
 pub async fn send_chat(
     params: &ChatParams<'_>,
     messages: &[(&str, &str)],
@@ -2741,6 +2904,8 @@ pub async fn send_chat(
 
     match params.provider {
         AiProvider::Anthropic => {
+            #[cfg(feature = "local-memory-measurement")]
+            let client = MP10_LOCAL_CLIENT.try_with(Clone::clone).unwrap_or(client);
             let body = build_anthropic_chat_body(params, messages, false);
 
             let resp = anthropic_send(
@@ -2876,7 +3041,13 @@ pub enum ResponseBlock {
     },
     Thinking {
         content: String,
+        // None は key ごと出さない。renderer の single-shot transport
+        // （`singleShotTransport.ts`）は key があれば string を要求するので、
+        // `null` を出すと OpenRouter の `reasoning`／Ollama の `thinking` を返す応答で
+        // 抽出が失敗する。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
 }
@@ -4309,9 +4480,15 @@ pub fn prepare_post_effect_request(
 ) -> anyhow::Result<PreparedPostEffectRequest> {
     match settings.provider {
         AiProvider::Anthropic => {
+            // thinking を切れない世代は thinking も max_tokens に数えられる（chat と同じ規則）。
+            let max_tokens = if anthropic_model_thinking_always_on(&settings.model) {
+                32_000
+            } else {
+                4096
+            };
             let body = serde_json::json!({
                 "model": settings.model,
-                "max_tokens": 4096,
+                "max_tokens": max_tokens,
                 "system": system_prompt,
                 "messages": [{
                     "role": "user",
@@ -4321,7 +4498,7 @@ pub fn prepare_post_effect_request(
             Ok(PreparedPostEffectRequest {
                 route: PostEffectRequestRoute::AnthropicMessages,
                 body,
-                output_token_limit: explicit_post_effect_limit("max_tokens", 4096),
+                output_token_limit: explicit_post_effect_limit("max_tokens", max_tokens),
             })
         }
         AiProvider::AiNovelist => {
@@ -5860,6 +6037,58 @@ mod tests {
     }
 
     #[test]
+    fn prepared_post_effect_anthropic_uses_32k_for_thinking_always_on_models() {
+        for (model, expected) in [
+            ("claude-opus-5-5", 32_000),
+            ("claude-fable-5-1", 32_000),
+            ("claude-sonnet-4-6", 4096),
+        ] {
+            let prepared = prepare_post_effect_request(
+                &post_effect_settings(AiProvider::Anthropic, model),
+                "system exact",
+                None,
+                "scene exact",
+            )
+            .expect("prepare Anthropic request");
+            assert_eq!(prepared.body["max_tokens"], expected, "model={model}");
+            assert_eq!(
+                prepared.output_token_limit,
+                explicit_post_effect_limit("max_tokens", expected),
+                "model={model}"
+            );
+        }
+    }
+
+    #[test]
+    fn anthropic_thinking_always_on_generations() {
+        for model in [
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-1",
+            "claude-fable-5",
+            "claude-mythos-5-1",
+            "anthropic/claude-opus-5-5",
+            "claude-opus-6",
+        ] {
+            assert!(anthropic_model_thinking_always_on(model), "{model}");
+        }
+        for model in [
+            "claude-opus-4-8",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5-20251001",
+            "claude-test",
+            "gpt-5",
+            "claude-opus-",
+        ] {
+            assert!(!anthropic_model_thinking_always_on(model), "{model}");
+        }
+    }
+
+    #[test]
     fn prepared_post_effect_responses_body_is_exact_for_every_supported_provider() {
         for (provider, expected_limit) in [
             (AiProvider::OpenAI, 32_000),
@@ -6511,6 +6740,10 @@ mod tests {
             "openai/gpt-5-pro",
             "gpt-5",
             "openai/gpt-5-2025-08-01", // 日付サフィックスでも検出
+            "openai/gpt-5.1",
+            "openai/gpt-6-luna", // 次の世代も検出(4096 で JSON が切れた)
+            "gpt-6",
+            "openai/gpt-7-mini",
             "openai/o1",
             "openai/o1-mini",
             "openai/o3-mini",
@@ -6524,7 +6757,9 @@ mod tests {
         for m in [
             "openai/gpt-5-chat",
             "gpt-5-chat",
+            "openai/gpt-6-chat",
             "openai/gpt-4o-mini",
+            "openai/gpt-4.1",
             "openai/gpt-4o",
             "anthropic/claude-opus-4-8",
             "meta-llama/llama-3.1-70b-instruct",
@@ -6594,6 +6829,46 @@ mod tests {
             ),
             32_000
         );
+        // 次の世代の gpt も 32k(gpt-6-luna は 4096 で JSON が途中で切れた)。
+        assert_eq!(
+            mt(
+                &settings,
+                &AiProvider::OpenRouter,
+                "openai/gpt-6-luna",
+                None,
+                None,
+                None
+            ),
+            32_000
+        );
+        // thinking を切れない Anthropic の世代は 32k（claude-opus-5-5 は 4096 で JSON が切れた）。
+        for model in [
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-1",
+            "claude-fable-5",
+        ] {
+            assert_eq!(
+                mt(&settings, &AiProvider::Anthropic, model, None, None, None),
+                32_000,
+                "model={model}"
+            );
+        }
+        // 4.x は従来どおり 4096（renderer が予約値を渡さないとき）。
+        for model in [
+            "claude-opus-4-8",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5-20251001",
+        ] {
+            assert_eq!(
+                mt(&settings, &AiProvider::Anthropic, model, None, None, None),
+                4096,
+                "model={model}"
+            );
+        }
         // 非 reasoning は従来どおり 4096。
         for (provider, model) in [
             (AiProvider::OpenRouter, "openai/gpt-4o-mini"),
@@ -6652,6 +6927,61 @@ mod tests {
             })
             .collect();
         assert_eq!(thinking, vec!["考えた内容".to_string()]);
+    }
+
+    #[test]
+    fn test_thinking_block_omits_absent_summary_and_signature_when_serialized() {
+        // OpenRouter の `reasoning` から作る Thinking は summary／signature を持たない。
+        // 直列化で `null` を出すと renderer の single-shot transport が拒むので、key を出さない。
+        let json = serde_json::json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "content": "本文", "reasoning": "考えた内容" }
+            }],
+            "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+        });
+        let resp = parse_openai_response(&json, &ParseOpenAIOptions::default()).unwrap();
+        let blocks = serde_json::to_value(&resp.blocks).unwrap();
+        let thinking = blocks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["type"] == "thinking")
+            .expect("thinking block");
+        let object = thinking.as_object().unwrap();
+        assert_eq!(
+            object.get("content"),
+            Some(&serde_json::json!("考えた内容"))
+        );
+        assert!(
+            !object.contains_key("summary"),
+            "summary must be omitted: {thinking}"
+        );
+        assert!(
+            !object.contains_key("signature"),
+            "signature must be omitted: {thinking}"
+        );
+
+        // 値があるときは string のまま出し、読み戻しても同じになる。
+        let with_values = ResponseBlock::Thinking {
+            content: "c".to_string(),
+            summary: Some("s".to_string()),
+            signature: Some("sig".to_string()),
+        };
+        let value = serde_json::to_value(&with_values).unwrap();
+        assert_eq!(value["summary"], serde_json::json!("s"));
+        assert_eq!(value["signature"], serde_json::json!("sig"));
+        let without: ResponseBlock =
+            serde_json::from_value(serde_json::json!({ "type": "thinking", "content": "c" }))
+                .unwrap();
+        assert!(matches!(
+            without,
+            ResponseBlock::Thinking {
+                summary: None,
+                signature: None,
+                ..
+            }
+        ));
     }
 
     // ----- Hermes tool protocol -----
@@ -6949,6 +7279,7 @@ mod tests {
             "create_snippet",
             "delete_event",
             "propose_scene_body",
+            "propose_setting_change",
             "remove_event_relation",
             "set_event_participants",
             "stamp_scene_event",
@@ -6956,6 +7287,8 @@ mod tests {
             "update_codex_entry",
             "update_event",
             "update_foreshadow",
+            "run_app_command",
+            "apply_layout_preset",
         ];
         want.sort_unstable();
         assert_eq!(got, want);
@@ -7960,6 +8293,456 @@ mod tests {
         let err = super::parse_anthropic_http_error(reqwest::StatusCode::BAD_REQUEST, body);
         assert!(err.to_string().contains("400"));
         assert!(err.to_string().contains("Extra inputs are not permitted"));
+    }
+
+    #[test]
+    fn parse_anthropic_model_maps_limits_and_carries_capabilities_verbatim() {
+        let capabilities = serde_json::json!({
+            "thinking": {
+                "supported": true,
+                "types": {
+                    "adaptive": { "supported": true },
+                    "enabled": { "supported": false }
+                }
+            },
+            "effort": { "supported": true, "high": { "supported": true } }
+        });
+        let m = serde_json::json!({
+            "type": "model",
+            "id": "claude-opus-5-5",
+            "display_name": "Claude Opus 5.5",
+            "created_at": "2026-10-01T00:00:00Z",
+            "max_input_tokens": 1000000,
+            "max_tokens": 128000,
+            "capabilities": capabilities
+        });
+        let model = super::parse_anthropic_model(&m).unwrap();
+        assert_eq!(model.id, "claude-opus-5-5");
+        assert_eq!(model.name, "Claude Opus 5.5");
+        assert_eq!(model.context_length, Some(1_000_000));
+        assert_eq!(model.max_completion_tokens, Some(128_000));
+        // renderer の動的能力経路（thinking／effort を落とす）には流さない。
+        assert!(model.supported_parameters.is_none());
+        assert!(model.pricing_prompt.is_none());
+        // capabilities は解釈せず、そのまま運ぶ（解釈は renderer）。
+        assert_eq!(model.anthropic_capabilities.as_ref(), Some(&capabilities));
+        let wire = serde_json::to_value(&model).unwrap();
+        assert_eq!(wire["anthropicCapabilities"], capabilities);
+        // Ollama 等の別の意味の `capabilities` とは別名にする。
+        assert!(wire.get("capabilities").is_none());
+    }
+
+    #[test]
+    fn parse_anthropic_model_omits_capabilities_when_absent_or_not_an_object() {
+        for m in [
+            serde_json::json!({ "id": "claude-x-1" }),
+            serde_json::json!({ "id": "claude-x-1", "capabilities": null }),
+            serde_json::json!({ "id": "claude-x-1", "capabilities": "none" }),
+        ] {
+            let model = super::parse_anthropic_model(&m).unwrap();
+            assert!(model.anthropic_capabilities.is_none());
+            let wire = serde_json::to_value(&model).unwrap();
+            assert!(wire.get("anthropicCapabilities").is_none());
+        }
+    }
+
+    /// Rust↔TS の field 名の境界。`/v1/models` の実機 fixture を `parse_anthropic_model` で写して
+    /// serialize した JSON が、TS 側（`anthropicLiveMerge.test.ts` の wire 試験）が読む fixture と
+    /// 一致することを固定する。Rust の serde の field 名（`contextLength`／`maxCompletionTokens`／
+    /// `anthropicCapabilities`）を変えるとここが落ち、TS 側の読み取りを直す必要が出る。
+    /// TS 側が読む名前を変えるときは、この fixture を直してこの試験を通す（両側が同じ file を見る）。
+    #[test]
+    fn anthropic_models_wire_json_matches_the_fixture_the_renderer_reads() {
+        let raw: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../src/features/chat/agent/__fixtures__/anthropic-models-2023-06-01.json"
+        ))
+        .unwrap();
+        let wire: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../src/features/chat/agent/__fixtures__/anthropic-ai-model-wire.json"
+        ))
+        .unwrap();
+        let raw = raw.as_array().unwrap();
+        let wire = wire.as_array().unwrap();
+        assert_eq!(raw.len(), wire.len());
+        for (m, expected) in raw.iter().zip(wire) {
+            let model = super::parse_anthropic_model(m).unwrap();
+            assert_eq!(&serde_json::to_value(&model).unwrap(), expected);
+        }
+        // field 名そのものも固定する（fixture 側が空でも気づけるように）。
+        let first = serde_json::to_value(super::parse_anthropic_model(&raw[0]).unwrap()).unwrap();
+        let mut keys: Vec<&str> = first
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "anthropicCapabilities",
+                "contextLength",
+                "id",
+                "maxCompletionTokens",
+                "name"
+            ]
+        );
+    }
+
+    #[test]
+    fn non_anthropic_models_do_not_emit_anthropic_capabilities_on_the_wire() {
+        let openrouter = super::parse_openrouter_model(&serde_json::json!({
+            "id": "anthropic/claude-sonnet-4.5",
+            "name": "Claude Sonnet 4.5",
+            "context_length": 200000,
+            "capabilities": { "thinking": { "supported": true } }
+        }))
+        .unwrap();
+        assert!(openrouter.anthropic_capabilities.is_none());
+        let wire = serde_json::to_value(&openrouter).unwrap();
+        assert!(wire.get("anthropicCapabilities").is_none());
+        assert!(wire.get("capabilities").is_none());
+    }
+
+    #[test]
+    fn parse_anthropic_model_falls_back_to_id_and_rejects_missing_id() {
+        let model =
+            super::parse_anthropic_model(&serde_json::json!({ "id": "claude-x-1" })).unwrap();
+        assert_eq!(model.name, "claude-x-1");
+        assert_eq!(model.context_length, None);
+        assert_eq!(model.max_completion_tokens, None);
+        assert!(
+            super::parse_anthropic_model(&serde_json::json!({ "display_name": "n" })).is_none()
+        );
+        assert!(super::parse_anthropic_model(&serde_json::json!({ "id": "" })).is_none());
+    }
+
+    #[test]
+    fn anthropic_fallback_models_cover_the_current_generation_without_mythos() {
+        let models = super::anthropic_fallback_models();
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids[0], "claude-fable-5-1");
+        for id in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-haiku-4-5-20251001",
+        ] {
+            assert!(ids.contains(&id), "missing {id}");
+        }
+        assert!(ids.iter().all(|id| !id.contains("mythos")));
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len());
+    }
+
+    #[test]
+    fn anthropic_models_url_points_at_the_models_endpoint() {
+        let ep = ProviderEndpoints {
+            ollama: "",
+            openai_compat_custom: "",
+        };
+        assert_eq!(
+            AiProvider::Anthropic.models_url(ep, None),
+            "https://api.anthropic.com/v1/models"
+        );
+    }
+
+    async fn read_test_http_head(stream: &mut TcpStream) -> anyhow::Result<String> {
+        let mut request = Vec::new();
+        loop {
+            let mut chunk = [0u8; 4096];
+            let read = stream.read(&mut chunk).await?;
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..read]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        Ok(String::from_utf8(request)?)
+    }
+
+    /// 与えた応答（status, body）を順に返し、受け取った request の先頭部を記録する server。
+    async fn spawn_anthropic_models_server(
+        responses: Vec<(&'static str, String)>,
+    ) -> anyhow::Result<(String, tokio::task::JoinHandle<Vec<String>>)> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let url = format!("http://{}/v1/models", listener.local_addr()?);
+        let handle = tokio::spawn(async move {
+            let mut heads = Vec::new();
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                heads.push(read_test_http_head(&mut stream).await.unwrap());
+                write_test_http_response(&mut stream, status, &[], &body)
+                    .await
+                    .unwrap();
+            }
+            heads
+        });
+        Ok((url, handle))
+    }
+
+    fn anthropic_models_page(ids: &[&str], has_more: bool) -> String {
+        serde_json::json!({
+            "data": ids.iter().map(|id| serde_json::json!({
+                "type": "model",
+                "id": id,
+                "display_name": format!("Name {id}"),
+                "max_input_tokens": 1000000,
+                "max_tokens": 128000
+            })).collect::<Vec<_>>(),
+            "has_more": has_more,
+            "first_id": ids.first(),
+            "last_id": ids.last()
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn fetch_anthropic_models_follows_has_more_with_after_id_and_sends_headers(
+    ) -> anyhow::Result<()> {
+        let (url, server) = spawn_anthropic_models_server(vec![
+            (
+                "200 OK",
+                anthropic_models_page(&["claude-a", "claude-b"], true),
+            ),
+            ("200 OK", anthropic_models_page(&["claude-c"], false)),
+        ])
+        .await?;
+
+        let models =
+            super::fetch_anthropic_models(&reqwest::Client::new(), &url, "sk-ant-test").await?;
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["claude-a", "claude-b", "claude-c"]);
+        assert_eq!(models[0].name, "Name claude-a");
+
+        let heads = server.await?;
+        assert_eq!(heads.len(), 2);
+        assert!(
+            heads[0].starts_with("GET /v1/models?limit=1000 "),
+            "{}",
+            heads[0]
+        );
+        assert!(
+            heads[1].starts_with("GET /v1/models?limit=1000&after_id=claude-b "),
+            "{}",
+            heads[1]
+        );
+        for head in &heads {
+            let lower = head.to_ascii_lowercase();
+            assert!(lower.contains("x-api-key: sk-ant-test"), "{head}");
+            assert!(lower.contains("anthropic-version: 2023-06-01"), "{head}");
+            assert!(!lower.contains("authorization:"), "{head}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_anthropic_models_stops_when_paging_does_not_advance_and_dedupes_ids(
+    ) -> anyhow::Result<()> {
+        // has_more が真のまま last_id が進まない異常な応答でも 2 回で止まり、重なった ID は 1 件。
+        let (url, server) = spawn_anthropic_models_server(vec![
+            ("200 OK", anthropic_models_page(&["claude-a"], true)),
+            ("200 OK", anthropic_models_page(&["claude-a"], true)),
+        ])
+        .await?;
+        let models =
+            super::fetch_anthropic_models(&reqwest::Client::new(), &url, "sk-ant-test").await?;
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["claude-a"]);
+        assert_eq!(server.await?.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_anthropic_models_stops_when_has_more_has_no_last_id() -> anyhow::Result<()> {
+        let body = serde_json::json!({
+            "data": [{ "type": "model", "id": "claude-a" }],
+            "has_more": true
+        })
+        .to_string();
+        let (url, server) = spawn_anthropic_models_server(vec![("200 OK", body)]).await?;
+        let models =
+            super::fetch_anthropic_models(&reqwest::Client::new(), &url, "sk-ant-test").await?;
+        assert_eq!(models.len(), 1);
+        assert_eq!(server.await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_anthropic_models_stops_at_the_page_limit() -> anyhow::Result<()> {
+        // has_more が真で last_id が毎回進む異常な応答でも MAX_PAGES 回で止まる。
+        // server は MAX_PAGES 回しか応答せず閉じるので、11 回目を要求すれば Err になる。
+        let ids: Vec<String> = (0..super::ANTHROPIC_MODELS_MAX_PAGES)
+            .map(|i| format!("claude-{i}"))
+            .collect();
+        let (url, server) = spawn_anthropic_models_server(
+            ids.iter()
+                .map(|id| ("200 OK", anthropic_models_page(&[id.as_str()], true)))
+                .collect(),
+        )
+        .await?;
+        let models =
+            super::fetch_anthropic_models(&reqwest::Client::new(), &url, "sk-ant-test").await?;
+        assert_eq!(models.len(), super::ANTHROPIC_MODELS_MAX_PAGES);
+        assert_eq!(server.await?.len(), super::ANTHROPIC_MODELS_MAX_PAGES);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_anthropic_models_reports_http_error_message() -> anyhow::Result<()> {
+        let body = r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
+        let (url, server) =
+            spawn_anthropic_models_server(vec![("401 Unauthorized", body.to_string())]).await?;
+        let error = super::fetch_anthropic_models(&reqwest::Client::new(), &url, "bad")
+            .await
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("401"), "{text}");
+        assert!(text.contains("invalid x-api-key"), "{text}");
+        server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn anthropic_models_or_fallback_without_key_makes_no_request() -> anyhow::Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let url = format!("http://{}/v1/models", listener.local_addr()?);
+        for key in ["", "   ", "\n\t"] {
+            let models =
+                super::anthropic_models_or_fallback(&reqwest::Client::new(), &url, key).await;
+            assert_eq!(models.len(), super::anthropic_fallback_models().len());
+            assert_eq!(models[0].id, "claude-fable-5-1");
+        }
+        // 1 回も接続されていない（空の x-api-key を送らない）。
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), listener.accept())
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn anthropic_models_or_fallback_returns_the_live_list_and_sends_a_trimmed_key(
+    ) -> anyhow::Result<()> {
+        let (url, server) = spawn_anthropic_models_server(vec![(
+            "200 OK",
+            anthropic_models_page(&["claude-opus-9", "claude-sonnet-9"], false),
+        )])
+        .await?;
+        let models =
+            super::anthropic_models_or_fallback(&reqwest::Client::new(), &url, " sk-ant-test\n")
+                .await;
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["claude-opus-9", "claude-sonnet-9"]);
+        let heads = server.await?;
+        assert!(
+            heads[0]
+                .to_ascii_lowercase()
+                .contains("x-api-key: sk-ant-test\r\n"),
+            "{}",
+            heads[0]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn anthropic_models_or_fallback_uses_the_built_in_list_on_failure_or_empty_data(
+    ) -> anyhow::Result<()> {
+        let unauthorized = r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
+        let cases: Vec<(&'static str, String)> = vec![
+            ("401 Unauthorized", unauthorized.to_string()),
+            ("500 Internal Server Error", "{}".to_string()),
+            ("200 OK", r#"{"data":[],"has_more":false}"#.to_string()),
+            ("200 OK", r#"{"data":[{"type":"model"}]}"#.to_string()),
+            ("200 OK", "not json".to_string()),
+        ];
+        for (status, body) in cases {
+            let (url, server) = spawn_anthropic_models_server(vec![(status, body.clone())]).await?;
+            let models =
+                super::anthropic_models_or_fallback(&reqwest::Client::new(), &url, "sk-ant-test")
+                    .await;
+            server.await?;
+            let ids: Vec<String> = models.into_iter().map(|m| m.id).collect();
+            let expected: Vec<String> = super::anthropic_fallback_models()
+                .into_iter()
+                .map(|m| m.id)
+                .collect();
+            assert_eq!(ids, expected, "{status} {body}");
+        }
+        // 接続できない（通信断）ときも予備へ戻る。
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let url = format!("http://{}/v1/models", listener.local_addr()?);
+        drop(listener);
+        let models =
+            super::anthropic_models_or_fallback(&super::anthropic_models_client(), &url, "k").await;
+        assert_eq!(models.len(), super::anthropic_fallback_models().len());
+        Ok(())
+    }
+
+    #[cfg(feature = "local-memory-measurement")]
+    #[tokio::test]
+    async fn mp10_measurement_uses_one_post_for_each_response() -> anyhow::Result<()> {
+        for status in ["200 OK", "307 Temporary Redirect", "429 Too Many Requests"] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let url = format!("http://{}/messages", listener.local_addr()?);
+            let location = url.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await?;
+                let first = read_test_http_head(&mut stream).await?;
+                assert!(first.starts_with("POST /messages "));
+                write_test_http_response(&mut stream, status, &[("Location", &location)], "{}")
+                    .await?;
+                let repeated =
+                    tokio::time::timeout(Duration::from_millis(150), listener.accept()).await;
+                anyhow::ensure!(repeated.is_err(), "unexpected repeated request");
+                Ok::<(), anyhow::Error>(())
+            });
+            let result = super::with_mp10_measurement_client(async {
+                let client = super::MP10_LOCAL_CLIENT.with(Clone::clone);
+                super::anthropic_send(client.post(url).json(&serde_json::json!({})), None).await
+            })
+            .await?;
+            server.await??;
+            assert_eq!(result.is_ok(), status == "200 OK");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn anthropic_models_client_does_not_follow_redirects_with_the_api_key(
+    ) -> anyhow::Result<()> {
+        let other = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let location = format!("http://{}/v1/models", other.local_addr()?);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let url = format!("http://{}/v1/models", listener.local_addr()?);
+        let redirecting = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_test_http_head(&mut stream).await.unwrap();
+            write_test_http_response(
+                &mut stream,
+                "302 Found",
+                &[("Location", location.as_str())],
+                "",
+            )
+            .await
+            .unwrap();
+        });
+        let models =
+            super::anthropic_models_or_fallback(&super::anthropic_models_client(), &url, "sk-ant")
+                .await;
+        redirecting.await?;
+        assert_eq!(models.len(), super::anthropic_fallback_models().len());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), other.accept())
+                .await
+                .is_err()
+        );
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -9160,6 +9943,7 @@ mod tests {
             effective_context_source: None,
             pricing_prompt: None,
             pricing_completion: None,
+            anthropic_capabilities: None,
         };
         let json = serde_json::to_value(&model).unwrap();
         // camelCase rename

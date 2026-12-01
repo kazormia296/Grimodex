@@ -12,7 +12,7 @@
  * 既定 SKIP（キー無しは describe.skipIf でスキップ）。実行（実トークン課金あり）:
  *   OPENROUTER_API_KEY=sk-... pnpm test --run \
  *     src/features/impact-review/impactReview.live.test.ts
- *   モデル上書き: OPENROUTER_MODEL（既定 openai/gpt-4o-mini。本番 impact_review は
+ *   モデル上書き: OPENROUTER_MODEL（既定 openai/gpt-6-luna。本番 impact_review は
  *   ロール設定で Opus へルーティングされるため anthropic 系での実行を推奨）。
  */
 import { describe, it, expect, vi } from "vitest";
@@ -24,7 +24,7 @@ vi.mock("@/features/chat/contextBuilder", () => ({
   countTokens: (s: string) => (s ? s.length : 0),
 }));
 
-import { getPromptCatalog } from "@/prompts/index";
+import { loadPostEffectPrompts } from "@/prompts/index";
 import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import {
   liveApiKey,
@@ -107,7 +107,7 @@ describe.skipIf(!KEY)(`impact-review live E2E (${liveModel()})`, () => {
         changes,
       };
 
-      const system = getPromptCatalog("ja").postEffect.impactReviewSystem;
+      const system = (await loadPostEffectPrompts("ja")).impactReviewSystem;
       // call_post_effect_api と同じ [Codex]/[Scene] フレーミング。
       const user = `[Codex]\n${JSON.stringify(diffPayload)}\n\n[Scene]\n${SCENE}`;
 
