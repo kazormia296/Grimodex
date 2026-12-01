@@ -39,6 +39,7 @@ vi.mock("@/features/editor/editorNavigationPorts", () => ({
 }));
 
 import { useCursorSettingsStore } from "@/features/editor/cursorSettingsStore";
+import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { useTabStore } from "@/features/editor/tabStore";
 import { SceneEditor } from "./SceneEditor";
 import { useSceneStore } from "./store";
@@ -48,6 +49,7 @@ import { useRevisionStore } from "@/features/revision/revisionStore";
 describe("SceneEditor Zen projection", () => {
   beforeEach(() => {
     useRevisionStore.setState({ isOpen: false });
+    useInlineAiStore.getState().reset();
     useCursorSettingsStore.setState({ zenMode: true });
     useSceneStore.setState({ activeSceneId: "scene-2" } as never);
     useTreeStore.setState({
@@ -97,6 +99,25 @@ describe("SceneEditor Zen projection", () => {
     );
     expect(primaryGroup).not.toHaveAttribute("aria-hidden");
     expect(container.querySelectorAll("[data-tab-bar]")).toHaveLength(2);
+  });
+
+  it("shows the pane that owns an AI diff while it is pending", () => {
+    const { container } = render(<SceneEditor />);
+    const primaryGroup = container.querySelector('[data-editor-group="0"]');
+    const secondaryGroup = container.querySelector('[data-editor-group="1"]');
+
+    act(() =>
+      useInlineAiStore.setState({
+        status: "diffShown",
+        activeEditorGroup: 0,
+      }),
+    );
+    expect(primaryGroup).not.toHaveAttribute("aria-hidden");
+    expect(secondaryGroup).toHaveAttribute("aria-hidden", "true");
+
+    act(() => useInlineAiStore.getState().reset());
+    expect(secondaryGroup).not.toHaveAttribute("aria-hidden");
+    expect(primaryGroup).toHaveAttribute("aria-hidden", "true");
   });
 
   it("loads the linear editor on first mode entry and restores the normal editor on exit", async () => {

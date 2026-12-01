@@ -1,4 +1,5 @@
 import { runAgentLoop } from "@/features/chat/agent/agentLoop";
+import { writeGrantFailure } from "@/features/chat/agent/toolWriteAuthorization";
 import {
   getResearchSubagentTools,
   RESEARCH_SUBAGENT_TOOL,
@@ -388,7 +389,7 @@ const AGENT_LOOP_TOOL_RESULT_TOKEN_CAP_RATIO = 0.25;
 /**
  * ターンの `executeTool`。authority を最初に確かめ、ask_user・run_research・既に
  * system prompt へ全文を入れた Codex entry の 3 つをここで横取りし、残りを注入された
- * `executeTool` へ渡す。`authorization` があれば、この turn の assistant message の id を足す。
+ * `executeTool` へ渡す。書き込みの権限がこの turn の assistant message に結び付いているか、行の予約前に確かめる。
  */
 export function createGuardedExecuteTool(input: {
   executeTool: ExecuteTool;
@@ -429,13 +430,20 @@ export function createGuardedExecuteTool(input: {
       fullyInjectedIds,
     );
     if (injectedEntryResult) return injectedEntryResult;
-    const failed = await beforeExecute(name, toolCallId, !!authorization);
+    const denied = writeGrantFailure(
+      name,
+      toolCallId,
+      authorization,
+      chatMessageId,
+    );
+    if (denied) return denied;
+    const boundAuthorization = authorization
+      ? { ...authorization, chatMessageId }
+      : undefined;
+    const failed = await beforeExecute(name, toolCallId, !!boundAuthorization);
     if (failed) return failed;
-    return authorization
-      ? executeTool(name, toolCallId, params, {
-          ...authorization,
-          chatMessageId,
-        })
+    return boundAuthorization
+      ? executeTool(name, toolCallId, params, boundAuthorization)
       : executeTool(name, toolCallId, params);
   };
 }

@@ -1,3 +1,4 @@
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { describe, expect, it, vi } from "vitest";
 
 import type {
@@ -36,6 +37,7 @@ const doc = (text: string): string =>
 function makeCtx(
   opts: {
     answers?: Record<string, unknown[][]>;
+    read?: CoreReadDbClient;
     fts?: CoreNativeReads["fts"];
     projectId?: string | (() => string);
   } = {},
@@ -43,6 +45,7 @@ function makeCtx(
   const captured: Captured[] = [];
   const client: CoreReadDbClient = async (sql, params, method) => {
     captured.push({ sql, params, method });
+    if (opts.read) return opts.read(sql, params, method);
     const table = /from "([a-z_]+)"/u.exec(sql)?.[1] ?? "";
     return { rows: opts.answers?.[table] ?? [] };
   };
@@ -159,6 +162,78 @@ describe("search_scenes", () => {
     ]);
     expect(result.content).toEqual([{ id: "n1", title: "T", excerpt: "魔法" }]);
   });
+
+  it.each(["旅立ち", "旅"])(
+    "M の検索 %s は表示順で同じ SQL 行の版だけを返す",
+    async (query) => {
+      const sqlite = new DatabaseSync(":memory:");
+      try {
+        sqlite.exec(`CREATE TABLE tree_nodes (
+        id TEXT PRIMARY KEY, project_id TEXT, node_type TEXT, archived_at TEXT,
+        title TEXT, content TEXT, version INTEGER
+      )`);
+        const insert = sqlite.prepare(
+          "INSERT INTO tree_nodes VALUES (?, ?, ?, ?, ?, ?, ?)",
+        );
+        const ids = Array.from({ length: 12 }, (_, i) => `n${i}`);
+        for (const [i, id] of ids.entries()) {
+          insert.run(
+            id,
+            "p1",
+            "scene",
+            null,
+            "旅立ち",
+            doc(`旅立ち前の本文 ${id}`),
+            i,
+          );
+        }
+        insert.run("archived", "p1", "scene", "2026-01-01", "旅立ち", "", 31);
+        insert.run("foreign", "p2", "scene", null, "旅立ち", "", 32);
+        insert.run("folder", "p1", "folder", null, "旅立ち", "", 33);
+        const ranked = [...ids].reverse();
+        const h = makeCtx({
+          fts: async () =>
+            ["foreign", "folder", "archived", "missing", ...ranked].map(
+              (id) => ({ sourceType: "scene", id }),
+            ),
+          read: async (sql, params) => {
+            const selected = sqlite
+              .prepare(sql)
+              .all(...(params as SQLInputValue[]));
+            if (sql.includes('"version"')) {
+              sqlite.exec(
+                "UPDATE tree_nodes SET version = version + 100, content = ''",
+              );
+            }
+            return { rows: selected.map((row) => Object.values(row)) };
+          },
+        });
+        const params = { query };
+        const legacy = await h.executors.search_scenes(params);
+        const { sourceBasis, ...recorded } = await h.executors.search_scenes(
+          params,
+          true,
+        );
+        const expectedIds = (query === "旅立ち" ? ranked : ids).slice(0, 10);
+        expect(h.captured).toHaveLength(2);
+        expect(h.captured[0]!.sql).not.toContain('"version"');
+        expect(h.captured[1]!.sql).toContain('"version"');
+        expect(JSON.stringify(recorded)).toBe(JSON.stringify(legacy));
+        expect(
+          (recorded.content as Array<{ id: string }>).map((row) => row.id),
+        ).toEqual(expectedIds);
+        expect(sourceBasis).toEqual(
+          expectedIds.map((id) => ({
+            sourceKind: "tree_node",
+            sourceId: id,
+            version: String(ids.indexOf(id)),
+          })),
+        );
+      } finally {
+        sqlite.close();
+      }
+    },
+  );
 
   it("fails closed on a malformed fts answer instead of turning it into 0 found", async () => {
     for (const bad of [

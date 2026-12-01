@@ -70,6 +70,7 @@ import {
 import {
   narrativeExtractionClaimTask,
   captureNarrativeExtractionWorkspaceBinding,
+  narrativeExtractionCodexCarryoverSource,
   narrativeExtractionFailTask,
   narrativeExtractionFinishTask,
   type ClaimTaskResult,
@@ -129,6 +130,7 @@ import {
   type CodexStructureCatalogSnapshot,
   type CodexStructureExtractionCoverage,
   type CodexStructureExtractionReviewProjection,
+  type CodexStructureCarryoverNotice,
   type CodexStructureFoldedDismissedSurface,
   type CodexStructureSkippedRelationalTerm,
   type StartCodexStructureExtractionRequest,
@@ -136,6 +138,21 @@ import {
 import { relationalTermKind } from "./extraction/relationalTerms";
 import { loadDismissedCandidateKeys } from "./codexCandidateDismissals";
 import { candidateKey } from "./codexCandidates";
+import {
+  applyIdentityCorrectionExtraction,
+  resolveIdentityCorrectionSurfaces,
+} from "./identityCorrectionApi";
+import {
+  carryOverCodexJudgments,
+  markCarriedOverProposals,
+} from "./codexStructureCarryover";
+import {
+  catalogRefForEntry,
+  bindPayloadToRuleEntry,
+  isBoundToRef,
+  summarizeRuleOutcome,
+  type IdentityCorrectionRuleSummary,
+} from "./extraction/identityCorrectionBinding";
 import {
   BUILTIN_CODEX_RELATION_VOCABULARY,
   buildCodexRelationSemanticKey,
@@ -259,6 +276,8 @@ interface CodexStructureReviewArtifactPayload {
    */
   readonly baseDetailProposals?: readonly CodexBaseDetailReviewProposal[];
   readonly phaseProposals?: readonly CodexPhaseReviewProposal[];
+  /** 前の解析の判断の引き継ぎの件数と印（本文や名前は入れない）。 */
+  readonly carryover?: CodexStructureCarryoverNotice;
 }
 
 export interface CodexStructureExtractionHeuristicSeed {
@@ -1509,8 +1528,26 @@ async function resyncReviewAfterEditFailure(
     // Native から組み直した projection には live の診断が無いので、同じ run の分を引き継ぐ。
     const skippedRelationalTerms = current?.skippedRelationalTerms;
     const foldedDismissedSurfaces = current?.foldedDismissedSurfaces;
+    // 引き継ぎの印は、版も状態も変わっていない提案に残す。
+    const carried = new Map(
+      current?.proposals
+        .filter((proposal) => proposal.carriedOver)
+        .map((proposal) => [proposal.proposalId, proposal] as const),
+    );
     useCodexStructureExtractionStore.getState().setProjection({
       ...refreshed,
+      ...(carried.size > 0
+        ? {
+            proposals: refreshed.proposals.map((proposal) => {
+              const before = carried.get(proposal.proposalId);
+              return before?.revisionId === proposal.revisionId &&
+                before.status === proposal.status
+                ? { ...proposal, carriedOver: true }
+                : proposal;
+            }),
+          }
+        : {}),
+      ...(current?.carryover ? { carryover: current.carryover } : {}),
       ...(skippedRelationalTerms && skippedRelationalTerms.length > 0
         ? { skippedRelationalTerms }
         : {}),
@@ -1519,6 +1556,15 @@ async function resyncReviewAfterEditFailure(
         : {}),
       ...(current?.dismissalsUnavailable
         ? { dismissalsUnavailable: true as const }
+        : {}),
+      ...(current?.identityCorrectionsUnavailable
+        ? { identityCorrectionsUnavailable: true as const }
+        : {}),
+      ...(current?.identityCorrectionRulesWithoutCatalogEntry
+        ? {
+            identityCorrectionRulesWithoutCatalogEntry:
+              current.identityCorrectionRulesWithoutCatalogEntry,
+          }
         : {}),
     });
   } catch {
@@ -1575,6 +1621,14 @@ export async function startCodexStructureExtraction(
   const skippedRelationalTerms: CodexStructureSkippedRelationalTerm[] = [];
   const foldedDismissedSurfaces: CodexStructureFoldedDismissedSurface[] = [];
   let dismissalsUnavailable = false;
+  let identityCorrectionsUnavailable = false;
+  let identityCorrectionRulesWithoutCatalogEntry = 0;
+  const seedIdentityCorrectionBindings: {
+    readonly summary: IdentityCorrectionRuleSummary | null;
+    readonly entityRef: string | null;
+    /** 規則を読んだときの場面（適用で Native が解き直すのに使う）。 */
+    readonly sceneIds: readonly string[];
+  }[] = [];
   let coverageDocumentCount = request.sceneIds.length;
   let coverageWindowCount = Math.max(1, request.sceneIds.length);
   let snapshotDigest: string | null = null;
@@ -1663,37 +1717,86 @@ export async function startCodexStructureExtraction(
     });
     seeds = [];
     if (prepass.status === "complete") {
-      for (const seed of prepass.seeds) {
+      const identityCorrectionInputs = prepass.seeds.map((seed) => ({
+        surface: seed.surface,
+        sceneIds: [
+          ...new Set(
+            seed.occurrences.flatMap((occurrence) => {
+              const sceneId = documentScenesByRef.get(
+                occurrence.evidence.documentRef,
+              )?.sceneId;
+              return sceneId ? [sceneId] : [];
+            }),
+          ),
+        ],
+      }));
+      const identityCorrectionResolutions: Awaited<
+        ReturnType<typeof resolveIdentityCorrectionSurfaces>
+      >["resolutions"][number][] = [];
+      try {
+        // 読み取りの IPC は 1 回 2,000 表記まで（ipcContract.ts）。
+        for (let at = 0; at < identityCorrectionInputs.length; at += 2_000) {
+          const batch = await resolveIdentityCorrectionSurfaces(
+            request.projectId,
+            identityCorrectionInputs.slice(at, at + 2_000),
+          );
+          identityCorrectionResolutions.push(...batch.resolutions);
+        }
+      } catch {
+        identityCorrectionsUnavailable = true;
+      }
+      const identityCorrectionBindingsBySeed = prepass.seeds.map(
+        (_seed, index) => {
+          const sceneIds = identityCorrectionInputs[index]!.sceneIds;
+          const summary = identityCorrectionsUnavailable
+            ? null
+            : summarizeRuleOutcome(
+                identityCorrectionResolutions[index]?.byScene ?? [],
+              );
+          if (summary?.kind !== "rule") {
+            return { summary, entityRef: null, sceneIds };
+          }
+          const entityRef = catalogRefForEntry(
+            catalogSnapshot,
+            summary.entryId,
+          );
+          if (!entityRef) {
+            identityCorrectionRulesWithoutCatalogEntry += 1;
+            return { summary: null, entityRef: null, sceneIds };
+          }
+          return { summary, entityRef, sceneIds };
+        },
+      );
+
+      for (const [seedIndex, seed] of prepass.seeds.entries()) {
+        const identityCorrectionBinding =
+          identityCorrectionBindingsBySeed[seedIndex]!;
         const existingResolution = matchExistingEntity(
           { surfaces: [seed.surface] },
           existingCatalog,
         );
-        // 関係の呼び名（姉ちゃん・あなた 等）は名簿に当たらなければ新規の人物の提案にしない。
-        // 作者が名前・別名に入れた語は上の照合で resolved／ambiguous になり、ここでは落とさない。
-        // 黙って消さず、件数と表記を run の診断に残す。
-        const relationalKind =
-          existingResolution.status === "none"
-            ? relationalTermKind(seed.surface)
-            : null;
-        if (relationalKind) {
-          skippedRelationalTerms.push({
-            surface: seed.surface,
-            kind: relationalKind,
-          });
-          continue;
-        }
-        // 名簿にまったく当たらない表記だけを畳む（敬称・接頭・部分一致で当たるものは畳まない）。
-        // 黙って消さず、表記を run に残して画面から戻せるようにする。
-        const surfaceKey = candidateKey(seed.surface);
+        // 規則が当たる表記（場面で分かれる・食い違う場合も）は落とさず、確認待ちに出す。
         if (
-          existingResolution.status === "none" &&
-          dismissedKeys.has(surfaceKey)
+          !identityCorrectionBinding.summary &&
+          existingResolution.status === "none"
         ) {
-          foldedDismissedSurfaces.push({
-            surface: seed.surface,
-            key: surfaceKey,
-          });
-          continue;
+          // 関係の呼び名と見送り済み表記は、通常どおり名簿に当たらなければ落とす。
+          const relationalKind = relationalTermKind(seed.surface);
+          if (relationalKind) {
+            skippedRelationalTerms.push({
+              surface: seed.surface,
+              kind: relationalKind,
+            });
+            continue;
+          }
+          const surfaceKey = candidateKey(seed.surface);
+          if (dismissedKeys.has(surfaceKey)) {
+            foldedDismissedSurfaces.push({
+              surface: seed.surface,
+              key: surfaceKey,
+            });
+            continue;
+          }
         }
         const typeResolution = resolveEntityType({
           existingResolution,
@@ -1720,6 +1823,7 @@ export async function startCodexStructureExtraction(
             documentScenesByRef,
           ),
         );
+        seedIdentityCorrectionBindings.push(identityCorrectionBinding);
         seeds.push({
           surface: seed.surface,
           form: seed.features.appearsAsProperName ? "proper-name" : "alias",
@@ -1741,6 +1845,13 @@ export async function startCodexStructureExtraction(
       }
     }
   } else {
+    seedIdentityCorrectionBindings.push(
+      ...(seeds ?? []).map(() => ({
+        summary: null,
+        entityRef: null,
+        sceneIds: [],
+      })),
+    );
     for (const seed of seeds) {
       if (seed.evidence?.length) {
         evidenceBySurface.set(seed.surface, [...seed.evidence]);
@@ -1780,6 +1891,20 @@ export async function startCodexStructureExtraction(
   const hypotheses = (seeds ?? []).map((seed, index) =>
     buildHeuristicEntityHypothesis(seed, index, createId),
   );
+  const identityCorrectionByHypothesisId = new Map<
+    string,
+    (typeof seedIdentityCorrectionBindings)[number]
+  >();
+  hypotheses.forEach((hypothesis, index) => {
+    identityCorrectionByHypothesisId.set(
+      hypothesis.hypothesisId,
+      seedIdentityCorrectionBindings[index] ?? {
+        summary: null,
+        entityRef: null,
+        sceneIds: [],
+      },
+    );
+  });
 
   const planned = planBindCodexEntityProposals({
     hypotheses,
@@ -2053,6 +2178,9 @@ export async function startCodexStructureExtraction(
   let runId = createId();
   let proposalSetId: string | null = `proposal-set-${runId}`;
   let finalProposals: CodexEntityReviewProposal[];
+  // 前の解析の判断の引き継ぎ（画面の通知と印だけで、native の出力には足さない）。
+  let carryoverNotice: CodexStructureExtractionReviewProjection["carryover"];
+  let carriedProposalIds: ReadonlySet<string> = new Set();
   let finalRelations: CodexRelationReviewProposal[];
   let finalBaseDetailProposals: CodexBaseDetailReviewProposal[];
   let finalPhaseProposals: CodexPhaseReviewProposal[];
@@ -2347,6 +2475,193 @@ export async function startCodexStructureExtraction(
         };
       });
 
+      const correctionRuleCounts = {
+        applied: 0,
+        unchanged: 0,
+        conflict: 0,
+        sceneSplit: 0,
+        stale: 0,
+        failed: 0,
+        entryMissing: identityCorrectionRulesWithoutCatalogEntry,
+        resolveUnavailable: identityCorrectionsUnavailable ? 1 : 0,
+      };
+      type CorrectionApplyItem = Parameters<
+        typeof applyIdentityCorrectionExtraction
+      >[2][number];
+      const correctionItems: CorrectionApplyItem[] = [];
+      for (const proposal of finalProposals) {
+        const binding = identityCorrectionByHypothesisId.get(
+          proposal.proposalKey,
+        );
+        const summary = binding?.summary;
+        if (!summary || !proposal.revisionId) continue;
+        const baseItem = {
+          proposalId: proposal.proposalId,
+          expectedRevisionId: proposal.revisionId,
+          surface: proposal.proposal.payload.canonicalName,
+          sceneIds: binding.sceneIds,
+          ruleRevisionIds: summary.ruleRevisionIds,
+        };
+        if (summary.kind === "rule") {
+          if (!binding.entityRef) continue;
+          if (isBoundToRef(proposal.proposal.payload, binding.entityRef)) {
+            correctionItems.push({
+              ...baseItem,
+              outcome: "unchanged",
+              reasonCode: "already-bound",
+            });
+          } else if (!proposal.reconciliationEnvelopeDigest) {
+            correctionRuleCounts.failed += 1;
+          } else {
+            correctionItems.push({
+              ...baseItem,
+              outcome: "applied",
+              reasonCode: "rule-bound",
+              payloadJson: buildCodexReviewRevisionEnvelope({
+                reviewPayload: bindPayloadToRuleEntry(
+                  proposal.proposal.payload,
+                  binding.entityRef,
+                ),
+              }) as unknown as Record<string, unknown>,
+              inheritReconciliationEnvelope: {
+                parentRevisionId: proposal.revisionId,
+                expectedEnvelopeDigest: proposal.reconciliationEnvelopeDigest,
+              },
+            });
+          }
+        } else {
+          correctionItems.push({
+            ...baseItem,
+            outcome: summary.kind,
+            reasonCode:
+              summary.kind === "conflict" ? "rule-conflict" : "scene-split",
+          });
+        }
+      }
+
+      for (let at = 0; at < correctionItems.length; at += 2_000) {
+        const batch = correctionItems.slice(at, at + 2_000);
+        try {
+          const outcome = await runAuthoritativeMutation(
+            request.authority,
+            () =>
+              applyIdentityCorrectionExtraction(
+                request.projectId,
+                runId,
+                batch,
+              ),
+          );
+          if (outcome.status !== "current") {
+            correctionRuleCounts.failed += batch.length;
+            continue;
+          }
+          const result = outcome.value;
+          correctionRuleCounts.applied += result.outcomeCounts.applied;
+          correctionRuleCounts.unchanged += result.outcomeCounts.unchanged;
+          correctionRuleCounts.conflict += result.outcomeCounts.conflict;
+          correctionRuleCounts.sceneSplit +=
+            result.outcomeCounts["scene-split"];
+          correctionRuleCounts.stale += result.outcomeCounts.stale;
+          const resultByProposalId = new Map(
+            result.items.map((item) => [item.proposalId, item] as const),
+          );
+          finalProposals = finalProposals.map((proposal) => {
+            const applied = resultByProposalId.get(proposal.proposalId);
+            const entityRef = identityCorrectionByHypothesisId.get(
+              proposal.proposalKey,
+            )?.entityRef;
+            if (applied?.outcome !== "applied" || !entityRef) return proposal;
+
+            const payload = bindPayloadToRuleEntry(
+              proposal.proposal.payload,
+              entityRef,
+            );
+            const nextProposal = bindExistingCodexEntityProposal(payload, {
+              proposalId: proposal.proposal.proposalId,
+              dependencies: proposal.proposal.dependencies,
+            });
+            const evidenceResolved = hasResolvedReviewEvidence(
+              proposal.evidence,
+            );
+            const applicability = evidenceResolved
+              ? ("applicable" as const)
+              : ("blocked" as const);
+            return {
+              ...proposal,
+              proposal: nextProposal,
+              revisionId: applied.revisionId,
+              reconciliationEnvelopeDigest:
+                applied.reconciliationEnvelopeDigest,
+              status: "unreviewed",
+              applicability,
+              blockedReason: evidenceResolved
+                ? undefined
+                : BLOCKED_REASON_EVIDENCE_UNRESOLVED,
+              safety: buildCodexEntityProposalSafetyFlags({
+                bindingKind: payload.binding.kind,
+                typeStatus: payload.typeResolution.status,
+                evidenceMethods: proposal.evidence.map((row) => row.method),
+                hasExistingCandidates: true,
+                hasProperNameMention: true,
+                aliasesAllExplicit: payload.aliases.every(
+                  (alias) => alias.status === "explicit",
+                ),
+              }),
+              compiledOperation: null,
+              application: null,
+            };
+          });
+        } catch {
+          correctionRuleCounts.failed += batch.length;
+        }
+      }
+
+      // 前の解析で作者がした判断を写す（訂正の規則の後。規則が当たった提案には写さない）。
+      const carried = await carryOverCodexJudgments({
+        projectId: request.projectId,
+        folderId: request.folderId,
+        runId,
+        workspaceBinding,
+        authority: request.authority,
+        proposals: finalProposals,
+        // 適用の記録に載らなかった提案（結び先が名簿に無いなど）も、規則が当たった扱いにする。
+        ruleProposalIds: new Set(
+          finalProposals
+            .filter(
+              (proposal) =>
+                identityCorrectionByHypothesisId.get(proposal.proposalKey)
+                  ?.summary,
+            )
+            .map((proposal) => proposal.proposalId),
+        ),
+        catalog: catalogSnapshot,
+        refresh: withRefreshedEntityState,
+        canAddSurfaceAlias: async (review, proposals) =>
+          surfaceAliasVerdictForReview(
+            review,
+            { proposals, catalog: catalogSnapshot },
+            await readCurrentCodexEntries(request.projectId).catch(
+              () => undefined,
+            ),
+          ).ok,
+      });
+      finalProposals = carried.proposals;
+      carryoverNotice = carried.notice;
+      carriedProposalIds = carried.carriedProposalIds;
+
+      // 結び先が変わったときだけ関係を引き直す。規則も写しも無ければ抽出の結果は変わらない。
+      if (correctionRuleCounts.applied > 0 || carried.bindingChanged) {
+        finalRelations = [
+          ...rematchCodexRelationProposals({
+            entities: finalProposals,
+            relations: finalRelations,
+            projectId: request.projectId,
+            existingRelations,
+            catalog: catalogSnapshot,
+          }),
+        ];
+      }
+
       // Terminal "適用不要" decisions so already-satisfied rows leave resumable
       // unreviewed queues and survive cold-start without Apply attempts.
       for (const proposal of finalRelations) {
@@ -2401,6 +2716,8 @@ export async function startCodexStructureExtraction(
           relationLabelsByProposalId,
           baseDetailProposals: finalBaseDetailProposals,
           phaseProposals: finalPhaseProposals,
+          // 引き継ぎが関わらなかった解析では、保存する形を変えない。
+          ...(carryoverNotice ? { carryover: carryoverNotice } : {}),
         } as unknown as Record<string, unknown>,
       );
 
@@ -2417,6 +2734,13 @@ export async function startCodexStructureExtraction(
             relationProposalCount: finalRelations.length,
             baseDetailProposalCount: finalBaseDetailProposals.length,
             phaseProposalCount: finalPhaseProposals.length,
+            // 規則が関わらなかった抽出では、保存する出力を変えない。
+            ...(correctionItems.length > 0 ||
+            correctionRuleCounts.failed > 0 ||
+            correctionRuleCounts.entryMissing > 0 ||
+            correctionRuleCounts.resolveUnavailable > 0
+              ? { correctionRules: correctionRuleCounts }
+              : {}),
           },
           artifacts: [reviewDraft.artifactInput],
         },
@@ -2493,7 +2817,7 @@ export async function startCodexStructureExtraction(
     finalBaseDetailProposals,
     finalPhaseProposals,
   );
-  const projection: CodexStructureExtractionReviewProjection = {
+  const analyzed: CodexStructureExtractionReviewProjection = {
     runId,
     projectId: request.projectId,
     workspacePath: request.workspacePath,
@@ -2518,11 +2842,106 @@ export async function startCodexStructureExtraction(
     ...(skippedRelationalTerms.length > 0 ? { skippedRelationalTerms } : {}),
     ...(foldedDismissedSurfaces.length > 0 ? { foldedDismissedSurfaces } : {}),
     ...(dismissalsUnavailable ? { dismissalsUnavailable: true as const } : {}),
+    ...(identityCorrectionsUnavailable
+      ? { identityCorrectionsUnavailable: true as const }
+      : {}),
+    ...(identityCorrectionRulesWithoutCatalogEntry > 0
+      ? { identityCorrectionRulesWithoutCatalogEntry }
+      : {}),
+    ...(carryoverNotice ? { carryover: carryoverNotice } : {}),
     ...counts,
   };
+  // 引き継ぎで写した提案は、保存した内容に置き換える。
+  const projection = await withStoredCarriedProposals(
+    analyzed,
+    carriedProposalIds,
+  );
 
   // Intentionally do not setProjection — Dialog publishes after generation checks.
   return refreshEntityBindSafety(projection);
+}
+
+/** 中身を直した提案の適用可否と安全の印を、今の中身で決め直す（関係の引き直しが読む）。 */
+function withRefreshedEntityState(
+  review: CodexEntityReviewProposal,
+): CodexEntityReviewProposal {
+  const payload = review.proposal.payload;
+  const bindingKind = payload.binding.kind;
+  const typeStatus = payload.typeResolution.status;
+  const evidenceResolved = hasResolvedReviewEvidence(review.evidence);
+  const blockedReason = !evidenceResolved
+    ? BLOCKED_REASON_EVIDENCE_UNRESOLVED
+    : bindingKind === "unresolved"
+      ? review.blockedReason
+      : bindingKind === "create-new" && typeStatus !== "resolved"
+        ? "Codex Type が未解決です"
+        : undefined;
+  return {
+    ...review,
+    applicability:
+      !evidenceResolved ||
+      bindingKind === "unresolved" ||
+      (bindingKind === "create-new" && typeStatus !== "resolved")
+        ? "blocked"
+        : "applicable",
+    blockedReason,
+    safety: buildCodexEntityProposalSafetyFlags({
+      bindingKind,
+      typeStatus,
+      evidenceMethods: review.evidence.map((item) => item.method),
+      hasExistingCandidates: bindingKind === "unresolved",
+      hasProperNameMention: review.safety.explicitProperName,
+      aliasesAllExplicit: payload.aliases.every(
+        (alias) => alias.status === "explicit",
+      ),
+      hasRelationDeps: !review.safety.noRelationDeps,
+    }),
+  };
+}
+
+/**
+ * 写した提案は、開き直した時と同じになるように、保存した内容から組み直す。
+ * 組み直せなくても解析は失わない（手元の内容に印を付けたまま返す）。
+ */
+async function withStoredCarriedProposals(
+  projection: CodexStructureExtractionReviewProjection,
+  carriedProposalIds: ReadonlySet<string>,
+): Promise<CodexStructureExtractionReviewProjection> {
+  if (carriedProposalIds.size === 0) return projection;
+  let stored: CodexStructureExtractionReviewProjection;
+  try {
+    stored = await getCodexStructureExtractionReview(
+      projection.runId,
+      {
+        projectId: projection.projectId,
+        workspacePath: projection.workspacePath ?? undefined,
+        openRevision: projection.openRevision ?? undefined,
+        folderId: projection.folderId ?? undefined,
+      },
+      { forceNative: true },
+    );
+  } catch {
+    return projection;
+  }
+  const byId = new Map(
+    stored.proposals.map((proposal) => [proposal.proposalId, proposal]),
+  );
+  const proposals = projection.proposals.map((proposal) => {
+    const saved = carriedProposalIds.has(proposal.proposalId)
+      ? byId.get(proposal.proposalId)
+      : undefined;
+    return saved ? { ...saved, carriedOver: true } : proposal;
+  });
+  return {
+    ...projection,
+    proposals,
+    ...recountProjection(
+      proposals,
+      projection.relationProposals,
+      projection.baseDetailProposals,
+      projection.phaseProposals,
+    ),
+  };
 }
 
 export function getCodexStructureReview(): CodexStructureExtractionReviewProjection | null {
@@ -2772,6 +3191,30 @@ function assertReviewEvidenceComplete(args: {
   void args;
 }
 
+function parseCarryoverNotice(
+  value: unknown,
+): CodexStructureCarryoverNotice | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  const count = (key: "applied" | "skipped" | "failed") => {
+    const found = record[key];
+    return typeof found === "number" && Number.isInteger(found) && found >= 0
+      ? found
+      : null;
+  };
+  const applied = count("applied");
+  const skipped = count("skipped");
+  const failed = count("failed");
+  if (applied === null || skipped === null || failed === null) return undefined;
+  return {
+    applied,
+    skipped,
+    failed,
+    truncated: record.truncated === true,
+    ...(record.unavailable === true ? { unavailable: true as const } : {}),
+  };
+}
+
 function parseEvidenceArtifact(
   raw: CodexStructureReviewArtifactPayload | null,
 ): {
@@ -2786,6 +3229,7 @@ function parseEvidenceArtifact(
   >;
   readonly baseDetailProposals: readonly CodexBaseDetailReviewProposal[];
   readonly phaseProposals: readonly CodexPhaseReviewProposal[];
+  readonly carryover?: CodexStructureCarryoverNotice;
 } {
   const evidenceByProposalId = new Map<
     string,
@@ -2836,6 +3280,7 @@ function parseEvidenceArtifact(
   return {
     proposalSetId:
       typeof raw.proposalSetId === "string" ? raw.proposalSetId : undefined,
+    carryover: parseCarryoverNotice(raw.carryover),
     evidenceByProposalId,
     relationLabelsByProposalId,
     baseDetailProposals: Array.isArray(raw.baseDetailProposals)
@@ -3474,6 +3919,7 @@ export async function getCodexStructureExtractionReview(
     phaseProposals,
   );
   const projection: CodexStructureExtractionReviewProjection = {
+    ...(artifact.carryover ? { carryover: artifact.carryover } : {}),
     runId,
     projectId: scope.projectId,
     workspacePath: scope.workspacePath ?? null,
@@ -3517,6 +3963,22 @@ export async function restoreCodexStructureExtractionReview(scope: {
     current.folderId === scope.folderId
   ) {
     return current;
+  }
+
+  // 直近の解析を開く（全件を拒否した解析も含む）。読めない時は開き直せる解析の一覧に戻る。
+  try {
+    const source = await narrativeExtractionCodexCarryoverSource(
+      { projectId: scope.projectId, folderId: scope.folderId },
+      await captureNarrativeExtractionWorkspaceBinding(scope.workspacePath),
+    );
+    if (source.latestRunId) {
+      return markCarriedOverProposals(
+        await getCodexStructureExtractionReview(source.latestRunId, scope),
+        source,
+      );
+    }
+  } catch {
+    // 下の経路で探す。
   }
 
   try {
@@ -3778,6 +4240,7 @@ async function excludeStaleEntityApprovals(
                 bulkApprovedExactBind: false,
                 staleBind: true,
                 staleBindCause: item.reason,
+                carriedOver: false,
               }
             : row,
         );
@@ -4622,6 +5085,7 @@ export async function decideCodexStructureProposal(args: {
                   args.status === "approved" && args.bulkExactBind === true,
                 staleBind: false,
                 staleBindCause: undefined,
+                carriedOver: false,
               }
             : item,
         ),
@@ -4951,6 +5415,7 @@ export async function reviseCodexStructureProposal(args: {
               bulkApprovedExactBind: false,
               staleBind: false,
               staleBindCause: undefined,
+              carriedOver: false,
             }
           : proposal,
       ),

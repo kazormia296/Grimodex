@@ -27,7 +27,22 @@ export const AGENT_APPROVAL_VERSIONED_TOOLS: ReadonlySet<string> = new Set([
   "apply_ai_tree_plan",
 ]);
 
+export interface AgentEventDeleteExpected {
+  readonly kind: "delete_event";
+  readonly participants: readonly {
+    readonly codexEntryId: string;
+    readonly role: string | null;
+  }[];
+  readonly sceneLinks: readonly {
+    readonly sceneId: string;
+    readonly linkIncarnation: string;
+  }[];
+  readonly effectEventIds: readonly string[];
+  readonly causeEventIds: readonly string[];
+}
+
 export type AgentApprovalExpected =
+  | AgentEventDeleteExpected
   | {
       readonly kind: "scene_event_link";
       readonly linkIncarnation: string | null;
@@ -39,6 +54,117 @@ export type AgentApprovalExpected =
       readonly causeVersion: number;
       readonly effectVersion: number;
     };
+
+export function agentApprovalExpectedKind(
+  toolName: string,
+): AgentApprovalExpected["kind"] | null {
+  switch (toolName) {
+    case "delete_event":
+      return "delete_event";
+    case "stamp_scene_event":
+    case "unstamp_scene_event":
+      return "scene_event_link";
+    case "add_event_relation":
+    case "remove_event_relation":
+      return "event_relation";
+    default:
+      return null;
+  }
+}
+
+function hasFields(value: unknown, fields: readonly string[]): boolean {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.keys(value).length === fields.length &&
+    fields.every((field) => Object.hasOwn(value, field))
+  );
+}
+
+function distinctIds(ids: readonly string[]): boolean {
+  const seen = new Set<string>();
+  for (const id of ids) {
+    if (typeof id !== "string" || id.length === 0 || seen.has(id)) return false;
+    seen.add(id);
+  }
+  return true;
+}
+
+function compareIds(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/** DR-A2T-3 compares sets. Keep roles and link incarnations verbatim. */
+export function normalizeAgentEventDeleteExpected(
+  expected: AgentEventDeleteExpected,
+): AgentEventDeleteExpected | null {
+  if (
+    !hasFields(expected, [
+      "kind",
+      "participants",
+      "sceneLinks",
+      "effectEventIds",
+      "causeEventIds",
+    ]) ||
+    expected.kind !== "delete_event"
+  )
+    return null;
+  const { participants, sceneLinks, effectEventIds, causeEventIds } = expected;
+  if (
+    !Array.isArray(participants) ||
+    !Array.isArray(sceneLinks) ||
+    !Array.isArray(effectEventIds) ||
+    !Array.isArray(causeEventIds) ||
+    !participants.every(
+      (row) =>
+        hasFields(row, ["codexEntryId", "role"]) &&
+        (row.role === null || typeof row.role === "string"),
+    ) ||
+    !sceneLinks.every(
+      (row) =>
+        hasFields(row, ["sceneId", "linkIncarnation"]) &&
+        typeof row.linkIncarnation === "string",
+    ) ||
+    !distinctIds(participants.map(({ codexEntryId }) => codexEntryId)) ||
+    !distinctIds(sceneLinks.map(({ sceneId }) => sceneId)) ||
+    !distinctIds(effectEventIds) ||
+    !distinctIds(causeEventIds)
+  )
+    return null;
+  return {
+    kind: "delete_event",
+    participants: participants
+      .map(({ codexEntryId, role }) => ({ codexEntryId, role }))
+      .sort((a, b) => compareIds(a.codexEntryId, b.codexEntryId)),
+    sceneLinks: sceneLinks
+      .map(({ sceneId, linkIncarnation }) => ({ sceneId, linkIncarnation }))
+      .sort((a, b) => compareIds(a.sceneId, b.sceneId)),
+    effectEventIds: [...effectEventIds].sort(),
+    causeEventIds: [...causeEventIds].sort(),
+  };
+}
+
+export function agentApprovalRequiresBodyWrite(
+  toolName: string,
+  modelInput: Record<string, unknown>,
+): boolean {
+  if (toolName !== "apply_ai_tree_plan") return false;
+  const ops = modelInput.ops;
+  return (
+    Array.isArray(ops) &&
+    ops.some(
+      (op) =>
+        op !== null &&
+        typeof op === "object" &&
+        "op" in op &&
+        op.op === "create" &&
+        "synopsis" in op &&
+        typeof op.synopsis === "string" &&
+        op.synopsis.trim() !== "",
+    )
+  );
+}
 
 export interface AgentApprovalObservation {
   readonly basis: readonly AnalysisReadBasisEntryV1[] | null;

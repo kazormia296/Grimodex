@@ -634,13 +634,21 @@ if (!gotSingleInstanceLock) {
       profile: profileEgress,
       loadRuntime: () => mastraAgentLoader.load(),
       loadReadBindings: () => import("./mastraTurnReadBindings.js"),
-      issueWriteCapabilities: (senderId, args, response, writer, identity) =>
+      issueWriteCapabilities: (
+        senderId,
+        args,
+        response,
+        writer,
+        identity,
+        deferActivation,
+      ) =>
         issueAgentAuthorityCapabilitiesForSender(
           senderId,
           args as unknown as CommandArgs,
           response,
           writer,
           identity as MainIssuedCallerIdentity,
+          deferActivation,
         ),
       agentAuthorityRequestId,
       bindWriteCapability: consumeAndBindAgentAuthorityCapability,

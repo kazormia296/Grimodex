@@ -9,9 +9,9 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::chat_typed_writes::{self, DeleteMessagesByIdsRequest, DeleteSessionRequest};
+use crate::mastra_tool_result::digest_value;
 use crate::Database;
 
 const NIR1_LOCAL_PREFIX: &str = "nir1-local-";
@@ -713,7 +713,7 @@ fn thread_row(conn: &Connection, thread_id: &str) -> Result<Option<Value>> {
 }
 
 pub fn thread_read(db: &Database, request: ThreadReadCommand) -> Result<Value> {
-    db.with_conn(|conn| match request {
+    db.with_read_transaction(|conn| match request {
         ThreadReadCommand::Get {
             thread_id,
             resource_id,
@@ -946,11 +946,6 @@ fn text_content(content: &Value) -> String {
         })
 }
 
-fn digest_value(value: &Value) -> String {
-    let bytes = serde_json::to_vec(value).unwrap_or_default();
-    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
-}
-
 fn redact_tool_result(value: &mut Value, in_tool_result: bool) {
     match value {
         Value::Array(items) => {
@@ -1001,6 +996,18 @@ fn sanitized_content(mut content: Value) -> Result<Value> {
                 Some("image" | "file")
             )
         });
+        for part in parts {
+            if part["type"] == "tool-invocation"
+                && part["toolInvocation"]["state"] == "output-error"
+            {
+                if let Some(error) = part["toolInvocation"]
+                    .get_mut("errorText")
+                    .filter(|v| v.is_string())
+                {
+                    *error = Value::String(digest_value(error));
+                }
+            }
+        }
     }
     redact_tool_result(&mut content, false);
     Ok(content)
@@ -1087,6 +1094,16 @@ fn write_message(conn: &Connection, message: MemoryMessageInput) -> Result<Optio
         if session_id != &message.thread_id || role != &message.role {
             return refuse(MemoryRefusal::ScopeMismatch);
         }
+    }
+    let conflicts_with_step: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mastra_message_parts
+            WHERE sdk_message_id=?1 AND run_id IS NOT NULL
+              AND (chat_session_id<>?2 OR ?3<>'assistant'))",
+        params![message.id, message.thread_id, message.role],
+        |r| r.get(0),
+    )?;
+    if conflicts_with_step {
+        return refuse(MemoryRefusal::ScopeMismatch);
     }
     let captured = captured_message(conn, &message.id)?;
     if !captured {
@@ -1268,7 +1285,7 @@ fn sort_messages(messages: &mut [Value], direction: SortDirection) {
 }
 
 pub fn message_read(db: &Database, request: MessageReadCommand) -> Result<Value> {
-    db.with_conn(|conn| {
+    db.with_read_transaction(|conn| {
         let (mut messages, page, limit, direction) = match request {
             MessageReadCommand::List {
                 thread_id,
@@ -1631,22 +1648,111 @@ const OM_COLUMNS: &[(&str, &str)] = &[
     ("metadata", "metadata_json"),
 ];
 
+/// Keep single-record reads, history and initialization in the same Native order.
+fn recent_om_records(
+    conn: &Connection,
+    scope: &str,
+    owner: Option<&str>,
+    resource_id: &str,
+    limit: i64,
+) -> Result<Vec<Value>> {
+    let predicate = if scope == "thread" {
+        "scope='thread' AND thread_id=?1 AND resource_id=?2"
+    } else {
+        "scope='resource' AND project_id=?1 AND resource_id=?2"
+    };
+    let sql = format!(
+        "SELECT {} FROM mastra_observational_memory WHERE {predicate}
+         ORDER BY updated_at DESC,id DESC LIMIT ?3",
+        om_json_select(),
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![owner, resource_id, limit], |row| {
+        row.get::<_, String>(0)
+    })?;
+    rows.map(|raw| Ok(serde_json::from_str(&raw?)?)).collect()
+}
+
 pub fn observational_memory_read(
     db: &Database,
     request: ObservationalMemoryReadCommand,
 ) -> Result<Value> {
     db.with_conn(|conn| {
         let (thread_id, resource_id, limit, history) = match request {
-            ObservationalMemoryReadCommand::Get { thread_id, resource_id } => (thread_id, resource_id, 1usize, false),
-            ObservationalMemoryReadCommand::History { thread_id, resource_id, limit } => (thread_id, resource_id, limit.unwrap_or(100).min(1000), true),
+            ObservationalMemoryReadCommand::Get {
+                thread_id,
+                resource_id,
+            } => (thread_id, resource_id, 1, false),
+            ObservationalMemoryReadCommand::History {
+                thread_id,
+                resource_id,
+                limit,
+            } => (thread_id, resource_id, limit.unwrap_or(100).min(1000), true),
         };
-        let (scope, thread, project) = observational_scope(conn, thread_id.as_deref(), &resource_id)?;
-        let where_sql = if scope == "thread" { "scope='thread' AND thread_id=?1 AND resource_id=?2" } else { "scope='resource' AND project_id=?1 AND resource_id=?2" };
-        let limit = i64::try_from(limit).map_err(|_| anyhow::Error::new(MemoryRefusal::InvalidRequest))?;
-        let sql = format!("SELECT {} FROM mastra_observational_memory WHERE {where_sql} ORDER BY updated_at DESC,id DESC LIMIT ?3", om_json_select());
-        let rows = conn.prepare(&sql)?.query_map(params![thread.or(project), resource_id, limit], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let values = rows.into_iter().map(|raw| serde_json::from_str(&raw)).collect::<std::result::Result<Vec<Value>,_>>()?;
-        Ok(if history { json!(values) } else { values.into_iter().next().unwrap_or(Value::Null) })
+        let (scope, thread, project) =
+            observational_scope(conn, thread_id.as_deref(), &resource_id)?;
+        let owner = thread.as_deref().or(project.as_deref());
+        let limit =
+            i64::try_from(limit).map_err(|_| anyhow::Error::new(MemoryRefusal::InvalidRequest))?;
+        let records = recent_om_records(conn, &scope, owner, &resource_id, limit)?;
+        if history {
+            Ok(Value::Array(records))
+        } else {
+            Ok(records.into_iter().next().unwrap_or(Value::Null))
+        }
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InitialObservationalMemory {
+    thread_id: Option<String>,
+    resource_id: String,
+    scope: String,
+    config: Map<String, Value>,
+    observed_timezone: Option<String>,
+}
+
+/// The SDK's initialize request has no record ID. Reuse the latest record
+/// and create generation zero, if needed, under one SQLite write reservation.
+fn initialize_observational_memory(db: &Database, record: Value) -> Result<Value> {
+    let input: InitialObservationalMemory = serde_json::from_value(record)
+        .map_err(|_| anyhow::Error::new(MemoryRefusal::InvalidRequest))?;
+    require_id(&input.resource_id)?;
+    with_immediate_transaction(db, |conn| {
+        let (scope, thread, project) =
+            observational_scope(conn, input.thread_id.as_deref(), &input.resource_id)?;
+        if scope != input.scope {
+            return refuse(MemoryRefusal::ScopeMismatch);
+        }
+        let owner = thread.as_deref().or(project.as_deref());
+        if let Some(record) = recent_om_records(conn, &scope, owner, &input.resource_id, 1)?.pop() {
+            return Ok(record);
+        }
+        let sql = format!(
+            "INSERT INTO mastra_observational_memory
+                (id, scope, thread_id, project_id, resource_id, created_at, updated_at,
+                 origin_type, generation_count, active_observations, config_json,
+                 observed_timezone, metadata_json)
+             VALUES (?1,?2,?3,?4,?5,?6,?6,'initial',0,'',?7,?8,'{{}}')
+             RETURNING {}",
+            om_json_select()
+        );
+        let raw: String = conn.query_row(
+            &sql,
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                scope,
+                thread,
+                project,
+                input.resource_id,
+                now_iso(),
+                serde_json::to_string(&input.config)?,
+                input.observed_timezone
+            ],
+            |row| row.get(0),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
     })
 }
 
@@ -1680,6 +1786,9 @@ pub fn observational_memory_write(
         ObservationalMemoryWriteCommand::Save { record } => {
             if !record.is_object() {
                 return refuse(MemoryRefusal::InvalidRequest);
+            }
+            if record.get("id").is_none() {
+                return initialize_observational_memory(db, record);
             }
             let id = record
                 .get("id")
@@ -1897,6 +2006,104 @@ mod tests {
     use super::*;
     use rusqlite::Connection;
     use std::path::Path;
+
+    // Commit through a separate WAL connection between ID selection and record
+    // materialization. The authorizer is called before preparing the latter SELECT.
+    fn update_at_record_read(
+        reader: &Database,
+        path: &Path,
+        table: &'static str,
+        column: &'static str,
+        update: &'static str,
+    ) -> Result<std::sync::mpsc::Receiver<rusqlite::Result<usize>>> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let writer = Connection::open(path)?;
+        let (send, done) = std::sync::mpsc::channel();
+        let mut pending = Some((writer, send));
+        reader.with_conn_mut(|conn| {
+            conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                if matches!(ctx.action, AuthAction::Read { table_name, column_name }
+                    if table_name == table && column_name == column)
+                {
+                    if let Some((writer, send)) = pending.take() {
+                        let _ = send.send(writer.execute(update, []));
+                    }
+                }
+                Authorization::Allow
+            }))?;
+            Ok(())
+        })?;
+        Ok(done)
+    }
+
+    #[test]
+    fn scoped_reads_keep_the_same_snapshot_through_ordering_and_pagination() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("mastra-read-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::new(&path)?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects(id,title) VALUES ('p','Project');
+                 INSERT INTO mastra_resources(id,project_id) VALUES ('r','p');
+                 INSERT INTO chat_sessions(id,project_id,title) VALUES ('s','p','Original');
+                 INSERT INTO chat_messages(id,session_id,role,content,created_at) VALUES
+                    ('a','s','assistant','first','2026-11-01T00:00:00Z'),
+                    ('b','s','assistant','second','2026-11-02T00:00:00Z');",
+            )?;
+            Ok(())
+        })?;
+
+        let threads = || {
+            thread_read(
+                &db,
+                serde_json::from_value(json!({
+                    "operation":"list", "resourceId":"r", "perPage":1,
+                }))?,
+            )
+        };
+        let done = update_at_record_read(
+            &db,
+            &path,
+            "chat_sessions",
+            "title",
+            "UPDATE chat_sessions SET title='Revised' WHERE id='s'",
+        )?;
+        let page = threads()?;
+        assert_eq!(done.try_recv()??, 1);
+        assert_eq!(page["threads"][0]["title"], "Original");
+        assert_eq!(threads()?["threads"][0]["title"], "Revised");
+
+        let messages = || {
+            message_read(
+                &db,
+                serde_json::from_value(json!({
+                    "operation":"list", "threadId":"s", "resourceId":"r", "page":1, "perPage":1,
+                    "orderBy":{"field":"createdAt","direction":"asc"},
+                }))?,
+            )
+        };
+        let done = update_at_record_read(
+            &db,
+            &path,
+            "chat_messages",
+            "content",
+            "UPDATE chat_messages SET content='revised second' WHERE id='b'",
+        )?;
+        let page = messages()?;
+        assert_eq!(done.try_recv()??, 1);
+        assert_eq!(page["messages"][0]["id"], "b");
+        assert_eq!(page["messages"][0]["content"]["content"], "second");
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["page"], 1);
+        assert_eq!(page["hasMore"], false);
+        assert_eq!(
+            messages()?["messages"][0]["content"]["content"],
+            "revised second"
+        );
+        drop(db);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 
     const CREATED: &str = "2026-11-01T00:00:00.000Z";
 
@@ -2439,6 +2646,123 @@ mod tests {
             .unwrap()["deleted"],
             2
         );
+    }
+
+    #[test]
+    fn separate_wal_writer_contends_with_observation_and_vector_transactions() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("grimodex-mastra-wal-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("workspace.db");
+        let memory = Database::new(&path)?;
+        memory.migrate()?;
+        let foreground = Database::new(&path)?;
+        memory.with_conn(|conn| {
+            let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+            assert_eq!(mode, "wal");
+            // Only this fixture fails immediately when the other connection holds its lock.
+            conn.busy_timeout(std::time::Duration::ZERO)?;
+            conn.execute_batch(
+                "INSERT INTO projects(id) VALUES ('p');
+                 INSERT INTO mastra_resources(id,project_id) VALUES ('r','p');
+                 INSERT INTO chat_sessions(id,project_id) VALUES ('s','p');
+                 INSERT INTO chat_messages(id,session_id,role,content) VALUES
+                   ('kept','s','assistant','one'), ('removed','s','assistant','two');",
+            )?;
+            Ok(())
+        })?;
+        vector_create_index(&memory, "p:memory", 2)?;
+        let save_om = || {
+            observational_memory_write(
+                &memory,
+                ObservationalMemoryWriteCommand::Save {
+                    record: om_record("observation", "r", Some("s")),
+                },
+            )
+        };
+        let save_vectors = |revision| {
+            let batch = ["kept", "removed"].map(|id| MemoryVectorInput {
+                id: format!("v-{id}"),
+                vector: vec![1.0, 0.0],
+                metadata: Some(json!({"revision": revision})),
+                message_id: id.into(),
+                project_id: "p".into(),
+            });
+            vector_upsert(&memory, "p:memory", &batch)
+        };
+        let assert_busy = |error: anyhow::Error| {
+            assert_eq!(
+                error
+                    .downcast_ref::<rusqlite::Error>()
+                    .and_then(|e| e.sqlite_error())
+                    .map(|e| e.extended_code),
+                Some(rusqlite::ffi::SQLITE_BUSY),
+                "{error:#}",
+            );
+        };
+        // The open foreground transaction itself synchronizes the two connections.
+        // No scheduling delay is needed to hit the typed writers' BEGIN IMMEDIATE.
+        foreground.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            assert_eq!(
+                tx.execute("DELETE FROM chat_messages WHERE id='removed'", [])?,
+                1
+            );
+            assert_busy(save_om().unwrap_err());
+            assert_busy(save_vectors(1).unwrap_err());
+            let rows: (i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM mastra_observational_memory),
+                        (SELECT count(*) FROM mastra_memory_vectors)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(rows, (0, 0));
+            tx.rollback()?;
+            Ok(())
+        })?;
+
+        // Retrying the same IDs after rollback must commit just one copy.
+        for _ in 0..2 {
+            save_om()?;
+            assert_eq!(save_vectors(1)?, ["v-kept", "v-removed"]);
+        }
+        foreground.with_conn_mut(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let rows: (String, i64, i64) = tx.query_row(
+                "SELECT active_observations, (SELECT count(*) FROM mastra_observational_memory),
+                        (SELECT count(*) FROM mastra_memory_vectors)
+                 FROM mastra_observational_memory WHERE id='observation' AND resource_id='r' AND thread_id='s'",
+                [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(rows, ("memory".into(), 1, 2));
+            assert_eq!(tx.execute("DELETE FROM chat_messages WHERE id='removed'", [])?, 1);
+            assert_busy(save_vectors(2).unwrap_err());
+            tx.commit()?;
+            Ok(())
+        })?;
+
+        // The deleted message makes the second item stale. The first update
+        // must roll back with it, even though the first message still exists.
+        assert_eq!(
+            save_vectors(2).unwrap_err().downcast_ref::<MemoryRefusal>(),
+            Some(&MemoryRefusal::ScopeMismatch),
+        );
+        memory.with_conn(|conn| {
+            assert!(conn.is_autocommit(), "failed batch left its transaction open");
+            // Inspect the table directly; vector_query's join would hide orphans.
+            let mut stmt = conn.prepare(
+                "SELECT id, message_id, json_extract(metadata_json, '$.revision') FROM mastra_memory_vectors",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(rows, [("v-kept".into(), "kept".into(), 1)]);
+            assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
+            Ok(())
+        })?;
+        drop(foreground);
+        drop(memory);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

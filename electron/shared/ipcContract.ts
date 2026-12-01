@@ -568,6 +568,115 @@ export interface CancelCurrentChatInputReceipt {
   readonly messageId: string;
 }
 
+export interface IdentityCorrectionSurfaceInput {
+  readonly surface: string;
+  readonly sceneIds: readonly string[];
+}
+
+export type IdentityCorrectionSurfaceOutcome =
+  | {
+      readonly kind: "bound";
+      readonly entryId: string;
+      readonly ruleRevisionId: string;
+      readonly scope: "scene" | "project";
+    }
+  | { readonly kind: "conflict"; readonly ruleRevisionIds: readonly string[] }
+  | { readonly kind: "none" };
+
+export interface IdentityCorrectionSurfaceResolution {
+  readonly byScene: readonly {
+    readonly sceneId: string | null;
+    readonly outcome: IdentityCorrectionSurfaceOutcome;
+  }[];
+}
+
+export interface IdentityCorrectionSurfaceResolveResult {
+  readonly resolutions: readonly IdentityCorrectionSurfaceResolution[];
+  readonly unmatchedRuleCounts: {
+    readonly deletedEntry: number;
+    readonly otherProjectEntry: number;
+  };
+}
+
+export type IdentityCorrectionExtractionApplyOutcome =
+  | "applied"
+  | "unchanged"
+  | "conflict"
+  | "scene-split";
+
+export interface IdentityCorrectionExtractionApplyItemInput {
+  readonly proposalId: string;
+  readonly expectedRevisionId: string;
+  /** The proposal's surface and the scenes the rules were read for; Native re-resolves them. */
+  readonly surface: string;
+  readonly sceneIds: readonly string[];
+  readonly ruleRevisionIds: readonly string[];
+  readonly outcome: IdentityCorrectionExtractionApplyOutcome;
+  readonly reasonCode:
+    | "rule-bound"
+    | "already-bound"
+    | "rule-conflict"
+    | "scene-split";
+  readonly payloadJson?: Readonly<Record<string, unknown>>;
+  readonly inheritReconciliationEnvelope?: {
+    readonly parentRevisionId: string;
+    readonly expectedEnvelopeDigest: string;
+  };
+}
+
+export interface IdentityCorrectionExtractionApplyRequest {
+  readonly projectId: string;
+  readonly runId: string;
+  readonly items: readonly IdentityCorrectionExtractionApplyItemInput[];
+}
+
+export type IdentityCorrectionExtractionApplyItemResult =
+  | {
+      readonly proposalId: string;
+      readonly outcome: "applied";
+      readonly revisionId: string;
+      readonly reconciliationEnvelopeDigest: string;
+    }
+  | {
+      readonly proposalId: string;
+      readonly outcome: "unchanged" | "conflict" | "scene-split" | "stale";
+      readonly revisionId?: never;
+      readonly reconciliationEnvelopeDigest?: never;
+    };
+
+export interface IdentityCorrectionExtractionApplyResult {
+  readonly items: readonly IdentityCorrectionExtractionApplyItemResult[];
+  readonly outcomeCounts: {
+    readonly applied: number;
+    readonly unchanged: number;
+    readonly conflict: number;
+    readonly "scene-split": number;
+    readonly stale: number;
+  };
+}
+
+export interface IdentityCorrectionRuleReapplyPayload {
+  readonly projectId: string;
+  readonly ruleRevisionId: string;
+}
+
+export interface IdentityCorrectionRuleReapplyResult {
+  readonly counts: {
+    readonly bound: number;
+    readonly restored: number;
+    readonly unchanged: number;
+    readonly conflict: number;
+    readonly sceneSplit: number;
+    readonly stale: number;
+    readonly authorEdited: number;
+    readonly heldByAuthor: number;
+    readonly approved: number;
+    readonly relatedDecided: number;
+    readonly entryUnavailable: number;
+    readonly unsupported: number;
+  };
+}
+
 export interface NapiBackendLike {
   // Main-only AgentRun storage (DR-A3-19). These methods return JSON strings.
   agentRunStart?(payload: unknown): Promise<string>;
@@ -1224,6 +1333,16 @@ export interface NapiBackendLike {
   ): Promise<string>;
   identityCorrectionRuleRetire?(payload: unknown): Promise<string>;
   identityCorrectionRulesList?(projectId: string): Promise<string>;
+  identityCorrectionResolveSurfaces?(
+    projectId: string,
+    inputs: readonly IdentityCorrectionSurfaceInput[],
+  ): Promise<string>;
+  identityCorrectionExtractionApply?(
+    payload: IdentityCorrectionExtractionApplyRequest,
+  ): Promise<string>;
+  identityCorrectionRuleReapply?(
+    payload: IdentityCorrectionRuleReapplyPayload,
+  ): Promise<string>;
   foreshadowListWithLabels(projectId: string): Promise<string>;
   foreshadowListOpenForContext(projectId: string): Promise<string>;
   foreshadowGetSceneInfo(sceneId: string): Promise<string>;
@@ -1296,6 +1415,10 @@ export interface NapiBackendLike {
   ): Promise<string>;
   narrativeExtractionGetRun(payload: unknown): Promise<string>;
   narrativeExtractionResolveCodexCatalogRevision?(
+    payload: unknown,
+    workspaceBinding: unknown,
+  ): Promise<string>;
+  narrativeExtractionCodexCarryoverSource?(
     payload: unknown,
     workspaceBinding: unknown,
   ): Promise<string>;
@@ -1860,6 +1983,43 @@ function requireResolveCodexCatalogRevisionArgs(
     );
   }
   return [{ projectId }, workspaceBinding];
+}
+
+/**
+ * `narrative_extraction_codex_carryover_source`: read-only. The payload names
+ * the Project and the Codex folder; Native chooses the earlier structure
+ * extraction Runs itself, so the renderer cannot ask for any other record.
+ * confirmedRef=nir1-d2a-codex-carryover-read-proposal/1#caller-profile-egress
+ */
+function requireCodexCarryoverSourceArgs(
+  args: CommandArgs,
+): readonly [CommandArgs, CommandArgs] {
+  const command = "narrative_extraction_codex_carryover_source";
+  const [, workspaceBinding] = requireNarrativeExtractionBoundMutation(
+    args,
+    command,
+  );
+  const payload = requireRecord(args, "payload", command);
+  for (const key of Object.keys(payload)) {
+    if (key !== "projectId" && key !== "folderId") {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  const exact = (key: "projectId" | "folderId"): string => {
+    const value = requireNonEmptyString(payload, key, command);
+    if (value.trim() !== value) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected a non-empty exact string`,
+      );
+    }
+    return value;
+  };
+  return [
+    { projectId: exact("projectId"), folderId: exact("folderId") },
+    workspaceBinding,
+  ];
 }
 
 function requireNarrativeExtractionCaptureWorkspacePath(
@@ -2427,6 +2587,8 @@ const IDENTITY_CORRECTION_WRITE_CONTEXT_KEYS = [
   "requestId",
   "sessionId",
   "writerSessionId",
+  // Main binds this to every renderer write with an authority route.
+  "authoritySessionId",
   "eventUid",
   "origin",
   "authorityRoute",
@@ -2542,6 +2704,263 @@ function requireIdentityCorrectionWritePayload(
     requireNonEmptyString(args, "previousRevisionId", command);
   }
   return payload;
+}
+
+function requireIdentityCorrectionSurfaceInputs(
+  args: CommandArgs,
+): IdentityCorrectionSurfaceInput[] {
+  const command = "identity_correction_resolve_surfaces";
+  requireExactKeys(args, ["projectId", "inputs"], command);
+  requireNonEmptyString(args, "projectId", command);
+  const inputs = requireArray(args, "inputs", command);
+  if (inputs.length > 2_000) {
+    throw new Error(
+      `invalid args \`inputs\` for command \`${command}\`: maximum length is 2000`,
+    );
+  }
+  return inputs.map((value, index) => {
+    const key = `inputs[${index}]`;
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected an object`,
+      );
+    }
+    const input = value as CommandArgs;
+    requireExactKeys(input, ["surface", "sceneIds"], command);
+    const surface = requireNonEmptyString(input, "surface", command);
+    if (surface.length > 512) {
+      throw new Error(
+        `invalid args \`${key}.surface\` for command \`${command}\`: maximum length is 512`,
+      );
+    }
+    const sceneIds = requireArray(input, "sceneIds", command);
+    if (sceneIds.length > 2_000) {
+      throw new Error(
+        `invalid args \`${key}.sceneIds\` for command \`${command}\`: maximum length is 2000`,
+      );
+    }
+    return {
+      surface,
+      sceneIds: sceneIds.map((sceneId, sceneIndex) => {
+        if (typeof sceneId !== "string") {
+          throw new Error(
+            `invalid args \`${key}.sceneIds[${sceneIndex}]\` for command \`${command}\`: expected a string`,
+          );
+        }
+        return sceneId;
+      }),
+    };
+  });
+}
+
+function requireIdentityCorrectionExtractionApply(
+  args: CommandArgs,
+): IdentityCorrectionExtractionApplyRequest {
+  const command = "identity_correction_extraction_apply";
+  requireExactKeys(args, ["projectId", "runId", "items"], command);
+  const projectId = requireNonEmptyString(args, "projectId", command);
+  const runId = requireNonEmptyString(args, "runId", command);
+  const items = requireArray(args, "items", command);
+  if (items.length > 2_000) {
+    throw new Error(
+      `invalid args \`items\` for command \`${command}\`: maximum length is 2000`,
+    );
+  }
+
+  const seenProposalIds = new Set<string>();
+  const normalizedItems = items.map((value, index) => {
+    const key = `items[${index}]`;
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected an object`,
+      );
+    }
+    const item = value as CommandArgs;
+    requireExactKeys(
+      item,
+      [
+        "proposalId",
+        "expectedRevisionId",
+        "surface",
+        "sceneIds",
+        "ruleRevisionIds",
+        "outcome",
+        "reasonCode",
+        "payloadJson",
+        "inheritReconciliationEnvelope",
+      ],
+      command,
+    );
+    const proposalId = requireNonEmptyString(item, "proposalId", command);
+    if (seenProposalIds.has(proposalId)) {
+      throw new Error(
+        `invalid args \`${key}.proposalId\` for command \`${command}\`: duplicate proposalId`,
+      );
+    }
+    seenProposalIds.add(proposalId);
+    const expectedRevisionId = requireNonEmptyString(
+      item,
+      "expectedRevisionId",
+      command,
+    );
+    const surface = requireNonEmptyString(item, "surface", command);
+    if (surface.length > 512) {
+      throw new Error(
+        `invalid args \`${key}.surface\` for command \`${command}\`: maximum length is 512`,
+      );
+    }
+    const sceneIds = requireArray(item, "sceneIds", command);
+    if (
+      sceneIds.length > 2_000 ||
+      !sceneIds.every(
+        (sceneId): sceneId is string =>
+          typeof sceneId === "string" && sceneId.length > 0,
+      )
+    ) {
+      throw new Error(
+        `invalid args \`${key}.sceneIds\` for command \`${command}\`: expected up to 2000 non-empty strings`,
+      );
+    }
+    const ruleRevisionIds = requireArray(item, "ruleRevisionIds", command);
+    if (ruleRevisionIds.length < 1 || ruleRevisionIds.length > 16) {
+      throw new Error(
+        `invalid args \`${key}.ruleRevisionIds\` for command \`${command}\`: expected 1 to 16 ids`,
+      );
+    }
+    const normalizedRuleRevisionIds = ruleRevisionIds.map(
+      (ruleRevisionId, ruleIndex) => {
+        if (typeof ruleRevisionId !== "string" || ruleRevisionId.length === 0) {
+          throw new Error(
+            `invalid args \`${key}.ruleRevisionIds[${ruleIndex}]\` for command \`${command}\`: expected a non-empty string`,
+          );
+        }
+        return ruleRevisionId;
+      },
+    );
+
+    const outcome = requireString(item, "outcome", command);
+    let expectedReasonCode: IdentityCorrectionExtractionApplyItemInput["reasonCode"];
+    switch (outcome) {
+      case "applied":
+        expectedReasonCode = "rule-bound";
+        break;
+      case "unchanged":
+        expectedReasonCode = "already-bound";
+        break;
+      case "conflict":
+        expectedReasonCode = "rule-conflict";
+        break;
+      case "scene-split":
+        expectedReasonCode = "scene-split";
+        break;
+      case "stale":
+        throw new Error(
+          `invalid args \`${key}.outcome\` for command \`${command}\`: stale is Native-owned`,
+        );
+      default:
+        throw new Error(
+          `invalid args \`${key}.outcome\` for command \`${command}\`: unsupported outcome`,
+        );
+    }
+    const reasonCode = requireString(item, "reasonCode", command);
+    if (expectedReasonCode !== reasonCode) {
+      throw new Error(
+        `invalid args \`${key}.reasonCode\` for command \`${command}\`: does not match outcome`,
+      );
+    }
+
+    const hasPayloadJson = Object.hasOwn(item, "payloadJson");
+    const hasInheritance = Object.hasOwn(item, "inheritReconciliationEnvelope");
+    if (outcome === "applied") {
+      if (!hasPayloadJson || !hasInheritance) {
+        throw new Error(
+          `invalid args \`${key}\` for command \`${command}\`: applied items require payloadJson and inheritReconciliationEnvelope`,
+        );
+      }
+      const payloadJson = requireRecord(item, "payloadJson", command);
+      let payloadBytes: number;
+      try {
+        const encoded = JSON.stringify(payloadJson);
+        if (encoded === undefined) throw new Error("not JSON");
+        payloadBytes = new TextEncoder().encode(encoded).byteLength;
+      } catch {
+        throw new Error(
+          `invalid args \`${key}.payloadJson\` for command \`${command}\`: expected a JSON object`,
+        );
+      }
+      if (payloadBytes > 256 * 1024) {
+        throw new Error(
+          `invalid args \`${key}.payloadJson\` for command \`${command}\`: maximum encoded size is 256 KiB`,
+        );
+      }
+      const inheritance = requireRecord(
+        item,
+        "inheritReconciliationEnvelope",
+        command,
+      );
+      requireExactKeys(
+        inheritance,
+        ["parentRevisionId", "expectedEnvelopeDigest"],
+        command,
+      );
+      const parentRevisionId = requireNonEmptyString(
+        inheritance,
+        "parentRevisionId",
+        command,
+      );
+      if (parentRevisionId !== expectedRevisionId) {
+        throw new Error(
+          `invalid args \`${key}.inheritReconciliationEnvelope.parentRevisionId\` for command \`${command}\`: must match expectedRevisionId`,
+        );
+      }
+      const expectedEnvelopeDigest = requireNonEmptyString(
+        inheritance,
+        "expectedEnvelopeDigest",
+        command,
+      );
+      return {
+        proposalId,
+        expectedRevisionId,
+        surface,
+        sceneIds,
+        ruleRevisionIds: normalizedRuleRevisionIds,
+        outcome,
+        reasonCode: expectedReasonCode,
+        payloadJson,
+        inheritReconciliationEnvelope: {
+          parentRevisionId,
+          expectedEnvelopeDigest,
+        },
+      };
+    }
+    if (hasPayloadJson || hasInheritance) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: only applied items may carry payloadJson or inheritReconciliationEnvelope`,
+      );
+    }
+    return {
+      proposalId,
+      expectedRevisionId,
+      surface,
+      sceneIds,
+      ruleRevisionIds: normalizedRuleRevisionIds,
+      outcome,
+      reasonCode: expectedReasonCode,
+    };
+  });
+
+  return { projectId, runId, items: normalizedItems };
+}
+
+function requireIdentityCorrectionRuleReapply(
+  args: CommandArgs,
+): IdentityCorrectionRuleReapplyPayload {
+  const command = "identity_correction_rule_reapply";
+  requireExactKeys(args, ["projectId", "ruleRevisionId"], command);
+  return {
+    projectId: requireNonEmptyString(args, "projectId", command),
+    ruleRevisionId: requireNonEmptyString(args, "ruleRevisionId", command),
+  };
 }
 
 function requireForeshadowMutationIdentity(
@@ -11315,7 +11734,12 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b,
           b.identityCorrectionRuleCreate,
           "identityCorrectionRuleCreate",
-        )(requireIdentityCorrectionWritePayload(a, "identity_correction_rule_create")),
+        )(
+          requireIdentityCorrectionWritePayload(
+            a,
+            "identity_correction_rule_create",
+          ),
+        ),
       ),
   },
   identity_correction_rule_supersede: {
@@ -11370,6 +11794,43 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       );
     },
+  },
+  identity_correction_resolve_surfaces: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.identityCorrectionResolveSurfaces,
+          "identityCorrectionResolveSurfaces",
+        )(
+          requireNonEmptyString(
+            a,
+            "projectId",
+            "identity_correction_resolve_surfaces",
+          ),
+          requireIdentityCorrectionSurfaceInputs(a),
+        ),
+      ),
+  },
+  identity_correction_extraction_apply: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.identityCorrectionExtractionApply,
+          "identityCorrectionExtractionApply",
+        )(requireIdentityCorrectionExtractionApply(a)),
+      ),
+  },
+  identity_correction_rule_reapply: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.identityCorrectionRuleReapply,
+          "identityCorrectionRuleReapply",
+        )(requireIdentityCorrectionRuleReapply(a)),
+      ),
   },
   // foreshadow 20 コマンド（Phase 3 バッチ1 — grimodex-db::foreshadow を Tauri と
   // 共用。到達不能だった旧 foreshadow_list は両ランタイムから撤去済み）。
@@ -12017,6 +12478,18 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b,
           b.narrativeExtractionResolveCodexCatalogRevision,
           "narrativeExtractionResolveCodexCatalogRevision",
+        )(payload, workspaceBinding),
+      );
+    },
+  },
+  narrative_extraction_codex_carryover_source: {
+    run: async (b, a) => {
+      const [payload, workspaceBinding] = requireCodexCarryoverSourceArgs(a);
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeExtractionCodexCarryoverSource,
+          "narrativeExtractionCodexCarryoverSource",
         )(payload, workspaceBinding),
       );
     },

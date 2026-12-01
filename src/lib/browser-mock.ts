@@ -28484,6 +28484,9 @@ export async function createBrowserMock(
     args: Record<string, unknown> = {},
   ): Promise<T> {
     switch (cmd) {
+      case "narrative_extraction_codex_carryover_source":
+        // Native-less preview には前の解析の判断が無い。
+        return { latestRunId: null, judgments: [], truncated: false } as T;
       case "narrative_extraction_get_run_review_bundle": {
         const payload = browserCommandPayload(cmd, args);
         if (
@@ -29207,6 +29210,11 @@ export async function createBrowserMock(
         return "" as T;
       case "external_mount_scan":
         return { dirs: [], files: [] } as T;
+      case "identity_correction_rules_list":
+      case "identity_correction_resolve_surfaces":
+      case "identity_correction_extraction_apply":
+      case "identity_correction_rule_reapply":
+        throw new Error(`[browser-mock] Unknown Tauri command: ${cmd}`);
       default:
         throw new Error(`[browser-mock] Unknown Tauri command: ${cmd}`);
     }

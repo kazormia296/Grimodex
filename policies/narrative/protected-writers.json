@@ -64,6 +64,13 @@
     "enforcement": "active"
   },
   {
+    "aggregate": "identity-correction",
+    "table": "identity_correction_applications",
+    "protection": "table",
+    "writer": "identity-correction.application",
+    "enforcement": "active"
+  },
+  {
     "aggregate": "foreshadow",
     "table": "foreshadow_setups",
     "protection": "table",

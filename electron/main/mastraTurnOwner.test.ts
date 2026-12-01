@@ -41,7 +41,7 @@ import {
   consumeProfileActivation,
   createProfileEgressGate,
 } from "./profileEgress.js";
-import type { NapiBackendLike } from "../shared/ipcContract.js";
+import type { CommandArgs, NapiBackendLike } from "../shared/ipcContract.js";
 import {
   agentAuthorityRequestId,
   consumeAndBindAgentAuthorityCapability,
@@ -68,6 +68,11 @@ import {
 import { AgentModelError } from "./mastra/agentModelPolicy.js";
 import { createMastraAgentTools } from "./mastra/agentToolAdapter.js";
 import { runNativeRead } from "./mastraRead/nativeCall.js";
+import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
+import type {
+  NativeMemoryBackend,
+  ScopedMemoryBackend,
+} from "./mastra/napiMemoryBackend.js";
 import type {
   MastraAgentRuntimeModule,
   MastraAgentTurnInput,
@@ -3326,7 +3331,16 @@ describe("restricted: the egress participant (DR-MP3-11)", () => {
   });
 
   it("a terminal that cannot be written fails the quiesce (the activation fails closed)", async () => {
-    const h = harness({ native: "hold" });
+    const held = deferred<string>();
+    const memoryOwner = new MemoryRuntimeOwner({
+      memoryMessageWrite: () => held.promise,
+    } as unknown as NativeMemoryBackend);
+    const wait = vi.spyOn(memoryOwner, "waitForIdle");
+    const pending = memoryOwner.withTurn(
+      () => {},
+      (backend) => backend.memoryMessageWrite({}),
+    );
+    const h = harness({ native: "hold", memoryOwner });
     const c = h.newContext();
     const started = h.owner.start(c.context, startRequest(TURN_A));
     started.catch(() => undefined);
@@ -3335,6 +3349,12 @@ describe("restricted: the egress participant (DR-MP3-11)", () => {
     await expect(
       h.owner.quiesceForProfileEgress({ abortNativeInFlight: () => true }),
     ).rejects.toThrow();
+    // Terminal failure releases the quiesce's wait, not the Native command.
+    await expect(wait.mock.results[0]!.value.settled).resolves.toBeUndefined();
+    expect(memoryOwner.inFlight).toBe(1);
+    held.resolve("late");
+    await expect(pending).rejects.toThrow("ADAPTER_CLOSED");
+    expect(memoryOwner.inFlight).toBe(0);
   });
 
   it("the profile gate's own state also stops a send: a turn that began is ended at the send", async () => {
@@ -3351,6 +3371,413 @@ describe("restricted: the egress participant (DR-MP3-11)", () => {
     h.appendBehavior.hang.resolve();
     expect(await outcome).toMatch(/ABORTED: restricted/);
     expect(h.sends).toHaveLength(0);
+  });
+});
+
+describe("workspace lifecycle with the optional M participant", () => {
+  function memoryRun() {
+    let running = true;
+    return {
+      memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+      memoryRunRecorder: {
+        resolveMastraMemoryRun: () => (running ? "trusted-run" : undefined),
+      },
+      revoke: () => {
+        running = false;
+      },
+    };
+  }
+
+  it.each(["prepare", "policy", "send", "reply", "issuer"] as const)(
+    "stops a superseded M turn at the %s boundary",
+    async (phase) => {
+      const memory = memoryRun();
+      const activate = vi.fn();
+      const stage = vi.fn();
+      const responseConsumed = vi.fn();
+      const issueWriteCapabilities: NonNullable<
+        MastraTurnOwnerOptions["issueWriteCapabilities"]
+      > = vi.fn(async (sender, args, response, backend, identity, defer) => {
+        const issued = await issueAgentAuthorityCapabilitiesForSender(
+          sender,
+          args as never,
+          response,
+          backend,
+          identity as never,
+          (publish) => {
+            stage();
+            defer!(() => {
+              activate();
+              publish();
+            });
+          },
+        );
+        if (phase === "issuer") await Promise.resolve().then(memory.revoke);
+        return issued;
+      });
+      const h = harness({
+        ...memory,
+        native: phase === "reply" ? "hold" : "immediate",
+        responses: [
+          {
+            blocks: [
+              {
+                type: "tool_use",
+                id: "cap",
+                name: "create_foreshadow",
+                input: { title: "Clue" },
+              },
+            ],
+            stopReason: "tool_use",
+          },
+        ],
+        issueWriteCapabilities,
+        policyDbExecute: async () => {
+          if (phase === "policy") await Promise.resolve().then(memory.revoke);
+          return readAnswer([{ ai_policy: FULL_AI_POLICY_JSON }]);
+        },
+        runTurn: async (input) => {
+          if (phase === "prepare") memory.revoke();
+          await sendPreparedRequest(
+            {
+              ...input,
+              send: async (...args) => {
+                if (phase === "send")
+                  await Promise.resolve().then(memory.revoke);
+                return input.send(...args);
+              },
+            },
+            auditRequestFor(input),
+            0,
+          );
+          responseConsumed();
+        },
+      });
+      const result = h.owner.start(
+        h.newContext().context,
+        startRequest(TURN_A),
+      );
+      const refusal = expect(result).rejects.toThrow(
+        "MASTRA_MEMORY_RUN_MISMATCH",
+      );
+      if (phase === "reply") {
+        await vi.waitFor(() => expect(h.nativeSends).toHaveLength(1));
+        memory.revoke();
+        h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
+      }
+      await refusal;
+      expect(h.sends).toHaveLength(
+        phase === "reply" || phase === "issuer" ? 1 : 0,
+      );
+      expect(issueWriteCapabilities).toHaveBeenCalledTimes(
+        phase === "issuer" ? 1 : 0,
+      );
+      expect(stage).toHaveBeenCalledTimes(phase === "issuer" ? 1 : 0);
+      expect(activate).not.toHaveBeenCalled();
+      expect(responseConsumed).not.toHaveBeenCalled();
+      if (phase === "prepare") expect(h.dbQueries).toHaveLength(0);
+    },
+  );
+
+  it("keeps the Native writer closed when M changes during capability binding", async () => {
+    const memory = memoryRun();
+    const write = vi.fn();
+    const tool = {
+      type: "tool_use",
+      id: "write-call",
+      name: "create_foreshadow",
+      input: { title: "clue" },
+    } as const;
+    const bindWriteCapability = vi.fn(
+      async (_command: string, payload: CommandArgs) => {
+        await Promise.resolve().then(memory.revoke);
+        return payload;
+      },
+    );
+    const h = harness({
+      ...memory,
+      responses: [{ blocks: [tool], stopReason: "tool_use" }],
+      issueWriteCapabilities: (
+        sender,
+        args,
+        response,
+        backend,
+        identity,
+        defer,
+      ) =>
+        issueAgentAuthorityCapabilitiesForSender(
+          sender,
+          args as never,
+          response,
+          backend,
+          identity as never,
+          defer,
+        ),
+      agentAuthorityRequestId,
+      bindWriteCapability,
+      nativeWriterMethods: { agentForeshadowCreate: write },
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        await input
+          .bindings!.find((binding) => binding.name === tool.name)!
+          .execute(tool.input, {
+            toolCallId: tool.id,
+            signal: input.signal,
+          });
+      },
+    });
+    await expect(
+      h.owner.start(
+        h.newContext().context,
+        startRequest(TURN_A, { tools: [tool.name] }),
+      ),
+    ).rejects.toThrow("MASTRA_MEMORY_RUN_MISMATCH");
+    expect(bindWriteCapability).toHaveBeenCalledOnce();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("accepts the pending question while its M run is waiting for the user", async () => {
+    let waiting = false;
+    const session = await startPendingUiQuestion("ask_user", ASK_USER_ARGS, {
+      memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+      memoryRunRecorder: {
+        resolveMastraMemoryRun: (_key, allowed) =>
+          !waiting || allowed === "waiting_user" ? "trusted-run" : undefined,
+      },
+    });
+    waiting = true;
+    const resumed = session.pending.then((result) => {
+      waiting = false;
+      return result;
+    });
+    const answer = answerForQuestion(session.question);
+    await expect(
+      session.h.owner.answer(session.context, answer),
+    ).resolves.toMatchObject({ status: "accepted" });
+    await expect(resumed).resolves.toEqual(answer.result);
+    await session.start;
+  });
+
+  it("does not deliver a UI request when M changes during its policy read", async () => {
+    const memory = memoryRun();
+    const sendQuestion = vi.fn(() => true);
+    const h = harness({
+      ...memory,
+      sendQuestion,
+      policyDbExecute: async () => {
+        await Promise.resolve().then(memory.revoke);
+        return readAnswer([{ ai_policy: FULL_AI_POLICY_JSON }]);
+      },
+      runTurn: async () => {
+        await h.owner.requestUiTool(TURN_A, "ui-call", "get_ui_state", {});
+      },
+    });
+    await expect(
+      h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    ).rejects.toThrow("MASTRA_MEMORY_RUN_MISMATCH");
+    expect(sendQuestion).not.toHaveBeenCalled();
+    expect(h.sends).toHaveLength(0);
+  });
+
+  it("uses only the recorder's Run for this turn and rejects a scope that outlives it", async () => {
+    const memoryStepPersist = vi.fn();
+    const memoryOwner = new MemoryRuntimeOwner({
+      memoryStepPersist,
+    } as unknown as NativeMemoryBackend);
+    let currentRun: string | undefined = "trusted-run";
+    const resolveMastraMemoryRun = vi.fn(() => currentRun);
+    const h = harness({
+      memoryOwner,
+      memoryRunRecorder: { resolveMastraMemoryRun },
+      runTurn: async (input) => {
+        expect(input.memory?.durableRun).toEqual({
+          runId: "trusted-run",
+          turnId: TURN_A,
+        });
+        currentRun = "later-run";
+        await input.memory!.backend.memoryStepPersist({} as never);
+      },
+    });
+    const c = h.newContext();
+    const request = startRequest(TURN_A);
+    await expect(h.owner.start(c.context, request)).rejects.toThrow(
+      "MASTRA_MEMORY_RUN_MISMATCH",
+    );
+    expect(resolveMastraMemoryRun).toHaveBeenCalledWith({
+      senderId: c.context.sender.id,
+      operationId: TURN_A,
+      projectId: request.projectId,
+      chatSessionId: request.chatSessionId,
+      assistantMessageId: request.chatMessageId,
+    });
+    currentRun = undefined;
+    await expect(h.owner.start(c.context, request)).rejects.toThrow(
+      "MASTRA_MEMORY_RUN_MISMATCH",
+    );
+    expect(memoryStepPersist).not.toHaveBeenCalled();
+    expect(h.sends).toHaveLength(0);
+  });
+
+  it.each(["switch", "profile", "quit"] as const)(
+    "refuses old commands and waits for Native on %s",
+    async (cause) => {
+      const held = deferred<string>();
+      const started = deferred<ScopedMemoryBackend>();
+      const memoryRead = vi.fn(() => held.promise);
+      const memoryWrite = vi.fn();
+      const memoryOwner = new MemoryRuntimeOwner({
+        memoryResourceRead: memoryRead,
+        memoryMessageWrite: memoryWrite,
+      } as unknown as NativeMemoryBackend);
+      const lateRead = deferred<unknown>();
+      const h = harness({
+        memoryOwner,
+        runTurn: async (input) => {
+          const memory = input.memory!;
+          started.resolve(memory.backend);
+          await memory.backend
+            .memoryResourceRead({
+              operation: "get",
+              projectId: memory.projectId,
+            })
+            .then(lateRead.resolve, lateRead.resolve);
+        },
+      });
+      const first = h.newContext();
+      const outcome = h.owner
+        .start(first.context, startRequest(TURN_A))
+        .catch((e: Error) => e);
+      const old = await started.promise;
+      expect(memoryRead).toHaveBeenCalledOnce();
+      const transition =
+        cause === "switch"
+          ? h.owner.quiesceForWorkspaceSwitch()
+          : cause === "profile"
+            ? h.owner.quiesceForProfileEgress()
+            : h.owner.shutdown();
+      let settled = false;
+      void transition.then(() => {
+        settled = true;
+      });
+      await expect(old.memoryMessageWrite({})).rejects.toThrow(
+        "ADAPTER_CLOSED",
+      );
+      expect(memoryWrite).not.toHaveBeenCalled();
+      expect(settled).toBe(false);
+      expect(memoryOwner.inFlight).toBe(1);
+      held.resolve("old workspace result");
+      expect(await lateRead.promise).toEqual(new Error("ADAPTER_CLOSED"));
+      const lease = await transition;
+      expect(await outcome).toBeInstanceOf(Error);
+      expect(memoryOwner.inFlight).toBe(0);
+      expect(memoryOwner.accepting).toBe(false);
+      if (lease) {
+        await lease.resume(true);
+        expect(memoryOwner.accepting).toBe(true);
+        await expect(old.memoryMessageWrite({})).rejects.toThrow(
+          "ADAPTER_CLOSED",
+        );
+      }
+    },
+  );
+
+  it("checks the workspace binding of an outstanding Native call after the SDK turn returns", async () => {
+    const held = deferred<string>();
+    const nativeResult = deferred<unknown>();
+    const nativeRead = vi.fn(() => held.promise);
+    const memoryOwner = new MemoryRuntimeOwner({
+      memoryThreadRead: nativeRead,
+    } as unknown as NativeMemoryBackend);
+    const h = harness({
+      native: "immediate",
+      memoryOwner,
+      runTurn: async (input) => {
+        void input
+          .memory!.backend.memoryThreadRead({})
+          .then(nativeResult.resolve, nativeResult.resolve);
+        await driveOwnerLoop(input);
+      },
+    });
+    const old = h.newContext();
+    completed(await h.owner.start(old.context, startRequest(TURN_A)));
+    expect(h.owner.activeTurnCount()).toBe(0);
+    h.owner.handleBackendEvent("workspace:lifecycle-state", {});
+    expect(memoryOwner.accepting).toBe(true);
+    h.issued.delete(old.identity);
+    h.owner.handleBackendEvent("workspace:opened", {});
+    const fresh = h.newContext();
+    expect(
+      refusalReason(await h.owner.start(fresh.context, startRequest(uuid()))),
+    ).toBe("busy");
+    expect(nativeRead).toHaveBeenCalledOnce();
+    held.resolve("old");
+    expect(await nativeResult.promise).toEqual(new Error("ADAPTER_CLOSED"));
+    expect(memoryOwner.accepting).toBe(true);
+  });
+
+  it("refuses a Native write when the profile becomes restricted before the participant runs", async () => {
+    const ready = deferred<void>();
+    const proceed = deferred<void>();
+    const memoryWrite = vi.fn();
+    const memoryOwner = new MemoryRuntimeOwner({
+      memoryMessageWrite: memoryWrite,
+    } as unknown as NativeMemoryBackend);
+    const h = harness({
+      memoryOwner,
+      runTurn: async (input) => {
+        ready.resolve();
+        await proceed.promise;
+        await input.memory!.backend.memoryMessageWrite({});
+      },
+    });
+    const turn = h.owner
+      .start(h.newContext().context, startRequest(TURN_A))
+      .catch((e: Error) => e);
+    await ready.promise;
+    h.profile.restricted = true;
+    proceed.resolve();
+    expect(await turn).toBeInstanceOf(Error);
+    expect(memoryWrite).not.toHaveBeenCalled();
+    expect(memoryOwner.inFlight).toBe(0);
+  });
+
+  it("keeps the next M turn closed after the existing switch bound until Native settles", async () => {
+    vi.useFakeTimers();
+    const held = deferred<string>();
+    const memoryRead = vi
+      .fn()
+      .mockReturnValueOnce(held.promise)
+      .mockResolvedValue("new");
+    const memoryOwner = new MemoryRuntimeOwner({
+      memoryResourceRead: memoryRead,
+    } as unknown as NativeMemoryBackend);
+    const h = harness({
+      memoryOwner,
+      native: "immediate",
+      runTurn: async (input) => {
+        await input.memory!.backend.memoryResourceRead({});
+        await driveOwnerLoop(input);
+      },
+    });
+    const c = h.newContext();
+    const first = h.owner
+      .start(c.context, startRequest(TURN_A))
+      .catch((e: Error) => e);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(memoryRead).toHaveBeenCalledTimes(1);
+    const switching = h.owner.quiesceForWorkspaceSwitch();
+    await vi.advanceTimersByTimeAsync(MASTRA_TURN_FORCED_BOUND_MS);
+    await (await switching).resume(true);
+    expect(
+      refusalReason(await h.owner.start(c.context, startRequest(uuid()))),
+    ).toBe("busy");
+    expect(memoryRead).toHaveBeenCalledTimes(1);
+    held.resolve("old");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await first).toBeInstanceOf(Error);
+    completed(await h.owner.start(c.context, startRequest(uuid())));
+    expect(memoryRead).toHaveBeenCalledTimes(2);
+    expect(h.sends).toHaveLength(1);
   });
 });
 
@@ -5852,20 +6279,30 @@ describe("MP-6 Main bindings for the tree plan and staged scene body", () => {
     name: "apply_ai_tree_plan" | "propose_scene_body",
     args: Record<string, unknown>,
     sendWriteCompleted: (senderId: number, payload: unknown) => boolean,
+    memory?: Pick<MastraTurnOwnerOptions, "memoryOwner" | "memoryRunRecorder">,
   ) {
     const response: AgentWireResponse = {
       blocks: [{ type: "tool_use", id: `call-${name}`, name, input: args }],
       stopReason: "tool_use",
     };
     const h = harness({
+      ...memory,
       responses: [response, { blocks: [], stopReason: "end_turn" }],
-      issueWriteCapabilities: (senderId, request, result, backend, identity) =>
+      issueWriteCapabilities: (
+        senderId,
+        request,
+        result,
+        backend,
+        identity,
+        defer,
+      ) =>
         issueAgentAuthorityCapabilitiesForSender(
           senderId,
           request as never,
           result,
           backend,
           identity as never,
+          defer,
         ),
       agentAuthorityRequestId,
       bindWriteCapability: consumeAndBindAgentAuthorityCapability,
@@ -5909,10 +6346,15 @@ describe("MP-6 Main bindings for the tree plan and staged scene body", () => {
 
   it("routes propose_scene_body to the renderer staging handler without completing a body write", async () => {
     const sendWriteCompleted = vi.fn(() => true);
+    const resolveMastraMemoryRun = vi.fn(() => "trusted-run");
     const { h, context, started, question } = await startWrite(
       "propose_scene_body",
       { sceneId: "scene-1", text: "Proposal", mode: "append" },
       sendWriteCompleted,
+      {
+        memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+        memoryRunRecorder: { resolveMastraMemoryRun },
+      },
     );
     expect(question).toMatchObject({
       toolName: "propose_scene_body",
@@ -5924,12 +6366,20 @@ describe("MP-6 Main bindings for the tree plan and staged scene body", () => {
       result: {
         toolCallId: question.toolCallId,
         name: "propose_scene_body",
-        content: { stagingId: "stage-1", sceneId: "scene-1", status: "proposed" },
+        content: {
+          stagingId: "stage-1",
+          sceneId: "scene-1",
+          status: "proposed",
+        },
         summary: "staged",
         tokensUsed: 1,
       },
     });
     const result = completed(await started);
+    expect(resolveMastraMemoryRun).toHaveBeenCalledWith(
+      expect.anything(),
+      "waiting_approval",
+    );
     expect(result.loopResult?.toolCallRecords[0]).toMatchObject({
       name: "propose_scene_body",
       content: { stagingId: "stage-1", status: "proposed" },
@@ -5966,9 +6416,12 @@ describe("MP-6 Main bindings for the tree plan and staged scene body", () => {
       undoId: "undo-tree-1",
       content: { createdIds: ["scene-1"], undoId: "undo-tree-1" },
     });
-    expect(sendWriteCompleted).toHaveBeenCalledExactlyOnceWith(context.sender.id, {
-      targetId: "scene-1",
-      undoId: "undo-tree-1",
-    });
+    expect(sendWriteCompleted).toHaveBeenCalledExactlyOnceWith(
+      context.sender.id,
+      {
+        targetId: "scene-1",
+        undoId: "undo-tree-1",
+      },
+    );
   });
 });

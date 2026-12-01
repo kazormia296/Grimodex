@@ -447,4 +447,56 @@ describe("CodexEntityProposalReview: 完全一致の既存への結び付け", (
       }),
     );
   });
+
+  it("解析の後に本文か Codex が変わって承認できないときは、内部の文でなく直し方を知らせる（ほかの失敗は従来どおり）", async () => {
+    publish([bindProposal({ status: "deferred" })]);
+    toastMocks.error.mockClear();
+    vi.mocked(decideCodexStructureProposal)
+      .mockRejectedValueOnce(
+        new Error(
+          "NEX_READ_SET_STALE: input 'project:codex-catalog:p' expected 'sha256:a' but found 'sha256:b'",
+        ),
+      )
+      .mockRejectedValueOnce(new Error("db down"));
+    render(<CodexEntityProposalReview readEntries={async () => []} />);
+    fireEvent.click(screen.getByRole("button", { name: "承認" }));
+    await waitFor(() =>
+      expect(toastMocks.error).toHaveBeenLastCalledWith(
+        "解析の後に本文か Codex が変わったため、保存できませんでした。もう一度「解析」してください。",
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "承認" }));
+    await waitFor(() =>
+      expect(toastMocks.error).toHaveBeenLastCalledWith("db down"),
+    );
+  });
+
+  it("まとめて承認が古さで失敗したときは、件数に直し方を添える", async () => {
+    toastMocks.error.mockClear();
+    vi.mocked(bulkApproveSafeCodexStructureProposals).mockResolvedValueOnce({
+      approved: 0,
+      approvedCreateNew: 0,
+      approvedBindExisting: 0,
+      failed: [
+        {
+          proposalId: "b1",
+          error:
+            "NEX_READ_SET_STALE: input 'project:scene:s1' expected 'v1@a' but found 'v2@b'",
+        },
+      ],
+      excluded: [],
+    });
+    publish([bindProposal()]);
+    render(<CodexEntityProposalReview readEntries={async () => []} />);
+    fireEvent.click(screen.getByTestId("codex-bulk-approve-safe"));
+    await waitFor(() =>
+      expect(toastMocks.error).toHaveBeenCalledWith(
+        "承認に失敗した提案が 1 件あります",
+        {
+          description:
+            "解析の後に本文か Codex が変わったため、保存できませんでした。もう一度「解析」してください。",
+        },
+      ),
+    );
+  });
 });

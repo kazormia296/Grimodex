@@ -70,6 +70,9 @@ import {
 import { chatAgentIrGateRefusal } from "./chatAgentIr.js";
 import {
   AGENT_APPROVAL_VERSIONED_TOOLS,
+  agentApprovalExpectedKind,
+  agentApprovalRequiresBodyWrite,
+  normalizeAgentEventDeleteExpected,
   type AgentApprovalApprovedTarget,
   agentTreePlanRequiresVersion,
 } from "./agentApprovalProtectedTools.js";
@@ -360,6 +363,8 @@ const RELATED_SCENES_MUTATION_WAKE_COMMANDS = new Set([
   "nir1_entity_relation_revision_prepare",
   "narrative_extraction_create_human_derived_revision",
   "narrative_extraction_append_revision",
+  "identity_correction_extraction_apply",
+  "identity_correction_rule_reapply",
   "narrative_extraction_append_decision",
   "narrative_extraction_append_human_decision",
   "narrative_extraction_chronicle_bulk_approve",
@@ -521,9 +526,7 @@ export function prepareAgentAuthorityCapability(
                 id: entry.id,
                 version: entry.version,
               })) ?? null,
-            expected: input.approvedTarget.expected
-              ? { ...input.approvedTarget.expected }
-              : null,
+            expected: structuredClone(input.approvedTarget.expected),
           },
         }
       : {}),
@@ -548,14 +551,6 @@ export function prepareAgentAuthorityCapability(
       agentAuthorityCapabilities.delete(token);
     },
   };
-}
-
-function parsePolicyAllows(
-  raw: unknown,
-  policy: AgentAuthorityPolicy,
-): boolean {
-  // NULL は新しい作品の既定（bodyWrite だけ可）。読めない値・壊れた値は 3 軸とも不可。
-  return classifyAiPolicy(raw).toggles[policy];
 }
 
 function pruneAgentAuthorityCapabilities(now = Date.now()): void {
@@ -585,10 +580,11 @@ function aiPolicyColumn(row: unknown): unknown {
 }
 
 async function policyAllowsAgentTool(
-  backend: NapiBackendLike,
+  backend: Pick<NapiBackendLike, "dbExecute">,
   projectId: string,
   policy: AgentAuthorityPolicy,
   callerIdentity?: MainIssuedCallerIdentity,
+  requireBodyWrite = false,
 ): Promise<boolean> {
   const raw =
     callerIdentity === undefined
@@ -611,7 +607,51 @@ async function policyAllowsAgentTool(
   // A row whose shape cannot be read is never treated as a NULL policy: that
   // would grant the NULL default to a project whose real policy is unknown.
   if (column === UNREADABLE_POLICY_ROW) return false;
-  return parsePolicyAllows(column, policy);
+  const { toggles } = classifyAiPolicy(column);
+  return toggles[policy] && (!requireBodyWrite || toggles.bodyWrite);
+}
+
+/** Check the approved grant's axes from the same policy row, before one-shot consumption. */
+function recheckApprovedAgentPolicy(
+  cmd: string,
+  payload: unknown,
+  senderId: number,
+  backend: Pick<NapiBackendLike, "dbExecute"> | null | undefined,
+  callerIdentity: MainIssuedCallerIdentity | undefined,
+  assertAdmitted?: () => void,
+): Promise<boolean> | undefined {
+  if (
+    !isRecord(payload) ||
+    typeof payload.agentAuthorityCapability !== "string"
+  )
+    return;
+  const token = payload.agentAuthorityCapability;
+  const record = agentAuthorityCapabilities.get(token);
+  if (
+    record?.origin !== "approval-exchange" ||
+    record.command !== cmd ||
+    record.senderId !== senderId ||
+    record.projectId !== payload.projectId
+  )
+    return;
+  const deny = () => {
+    agentAuthorityCapabilities.delete(token);
+    return false;
+  };
+  if (!backend || record.expiresAt <= Date.now())
+    return Promise.resolve(deny());
+  try {
+    assertAdmitted?.();
+  } catch {
+    return Promise.resolve(deny());
+  }
+  return policyAllowsAgentTool(
+    backend,
+    record.projectId,
+    record.policy,
+    callerIdentity,
+    agentApprovalRequiresBodyWrite(record.toolName, record.modelInput),
+  ).then((allowed) => allowed || deny(), deny);
 }
 
 /** Reads the tool's current policy axis and fails closed when the tool is unknown. */
@@ -1044,39 +1084,22 @@ function bindApprovedAgentTarget(
   bound: CommandArgs,
   capability: AgentAuthorityCapabilityRecord,
 ): boolean {
+  delete bound.expected;
   if (capability.origin !== "approval-exchange") return true;
   const approvedTarget = capability.approvedTarget;
   if (!approvedTarget) return false;
   const expected = approvedTarget.expected;
-  delete bound.expected;
+  const kind = expected === null ? null : expected.kind;
+  if (kind !== agentApprovalExpectedKind(capability.toolName)) return false;
   if (expected !== null) {
-    if (
-      ((capability.toolName === "stamp_scene_event" ||
-        capability.toolName === "unstamp_scene_event") &&
-        expected.kind !== "scene_event_link") ||
-      ((capability.toolName === "add_event_relation" ||
-        capability.toolName === "remove_event_relation") &&
-        expected.kind !== "event_relation") ||
-      !(
-        capability.toolName === "stamp_scene_event" ||
-        capability.toolName === "unstamp_scene_event" ||
-        capability.toolName === "add_event_relation" ||
-        capability.toolName === "remove_event_relation"
-      )
-    ) {
-      return false;
-    }
-    // Native の期待状態の欄だけを渡す。kind は main の中の区別で、Native は未知の欄を拒む。
-    const nativeExpected: Record<string, unknown> = { ...expected };
-    delete nativeExpected.kind;
+    const checked =
+      expected.kind === "delete_event"
+        ? normalizeAgentEventDeleteExpected(expected)
+        : expected;
+    if (!checked) return false;
+    // Native accepts the snapshot fields only. The discriminant belongs to main.
+    const { kind: _kind, ...nativeExpected } = checked;
     bound.expected = nativeExpected;
-  } else if (
-    capability.toolName === "stamp_scene_event" ||
-    capability.toolName === "unstamp_scene_event" ||
-    capability.toolName === "add_event_relation" ||
-    capability.toolName === "remove_event_relation"
-  ) {
-    return false;
   }
   const versions = approvedTarget.baseVersions;
   const treePlanVersionRequirement =
@@ -1262,6 +1285,7 @@ export async function issueAgentAuthorityCapabilitiesForSender(
   response: unknown,
   backend: NapiBackendLike | null,
   callerIdentity?: MainIssuedCallerIdentity,
+  deferActivation?: (activate: () => void) => void,
 ): Promise<unknown> {
   if (!backend || !isRecord(args.auditContext)) return response;
   if (args.auditContext.pathId !== "chat_agent_main") return response;
@@ -1317,7 +1341,8 @@ export async function issueAgentAuthorityCapabilitiesForSender(
       ttlMs: AGENT_AUTHORITY_CAPABILITY_TTL_MS,
     });
     if (!prepared) continue;
-    prepared.activate();
+    if (deferActivation) deferActivation(prepared.activate);
+    else prepared.activate();
     issued[toolCallId] = prepared.grant;
   }
   if (Object.keys(issued).length === 0 || !isRecord(response)) return response;
@@ -1375,12 +1400,22 @@ export function consumeAgentAuthorityCapability(
 }
 
 /** Consumes one grant and returns its main-bound Native payload. */
-export function consumeAndBindAgentAuthorityCapability(
+export async function consumeAndBindAgentAuthorityCapability(
   cmd: string,
   payload: CommandArgs,
   senderId: number,
-): CommandArgs | null {
+  backend?: Pick<NapiBackendLike, "dbExecute"> | null,
+  callerIdentity?: MainIssuedCallerIdentity,
+): Promise<CommandArgs | null> {
   if (!Number.isInteger(senderId)) return null;
+  const policy = recheckApprovedAgentPolicy(
+    cmd,
+    payload,
+    senderId,
+    backend,
+    callerIdentity,
+  );
+  if (policy && !(await policy)) return null;
   const args = bindRendererAuthorityForIpc(cmd, { payload }, senderId);
   return isRecord(args.payload) &&
     args.payload.authorityRoute === "interactive-agent-command"
@@ -1734,6 +1769,8 @@ export function bindRendererAuthorityForIpc(
     rendererAuthoritySessions.set(senderId, authoritySession);
   }
   const boundPayload = bindCanonicalAuthorityContext(payloadForBinding, route);
+  // The approval exchange owns Native's optional expected snapshot.
+  if (RENDERER_CHRONICLE_COMMANDS.has(cmd)) delete boundPayload.expected;
   if (HISTORY_REPLAY_COMMANDS.has(cmd)) {
     // The replay direction is part of the typed request, but the route,
     // caller, and controls are Main-owned. This prevents a renderer from
@@ -1983,6 +2020,39 @@ export function registerIpcRouter(
             ? extraShellHandlers(win)
             : extraShellHandlers;
         const rawArgs = isRecord(args) ? args : {};
+        const callerIdentity = profileEgress?.issueCallerIdentity(
+          event.sender.id,
+        );
+        const approvalOwnerIsCurrent = () =>
+          !event.sender.isDestroyed?.() &&
+          !win?.isDestroyed?.() &&
+          (!profileEgress ||
+            (!profileEgress.activating &&
+              !profileEgress.unavailable &&
+              profileEgress.isIssuedCallerIdentity?.(callerIdentity) === true));
+        const policy = recheckApprovedAgentPolicy(
+          cmd,
+          rawArgs.payload,
+          event.sender.id,
+          backend,
+          callerIdentity,
+          () => {
+            if (!approvalOwnerIsCurrent())
+              throw new Error("approval owner changed");
+            profileEgress?.assertInvoke(cmd, { callerIdentity });
+          },
+        );
+        if (policy && (!(await policy) || !approvalOwnerIsCurrent())) {
+          // Revoke even if the policy read succeeded after its window or workspace ended.
+          if (
+            isRecord(rawArgs.payload) &&
+            typeof rawArgs.payload.agentAuthorityCapability === "string"
+          )
+            agentAuthorityCapabilities.delete(
+              rawArgs.payload.agentAuthorityCapability,
+            );
+          return { ok: false, error: "AGENT_TOOL_POLICY_DENIED" };
+        }
         const canonicalArgs = bindRendererAuthorityForIpc(
           cmd,
           rawArgs,
@@ -2017,9 +2087,6 @@ export function registerIpcRouter(
           (isMastraAgentTurnCommand(cmd) ||
             cmd === MASTRA_AGENT_TURN_ANSWER_COMMAND) &&
           hasMastraAgentTurnForbiddenKey(rendererSafeArgs);
-        const callerIdentity = profileEgress?.issueCallerIdentity(
-          event.sender.id,
-        );
         // Keep the main-issued identity available to the profile gate and the
         // generic DB adapter without changing the enumerable wire shape of
         // typed commands. A number of existing Native requests deliberately

@@ -341,8 +341,9 @@ export const useTrashBinStore = create<TrashBinStore>()((set, get) => ({
 
         // Structural restore consumes the Trash row inside its Native
         // aggregate transaction. Text fragments are editor-local, so only
-        // that path needs the separate Trash delete; a failed delete must keep
-        // the store row and report failure instead of pretending atomicity.
+        // that path needs the separate Trash delete. The editor reports success
+        // only after applying the insertion. A failed delete must keep the
+        // store row and report failure instead of pretending atomicity.
         if (item.kind === "text-fragment") {
           try {
             await trashApi.deleteTrashItem(itemId);

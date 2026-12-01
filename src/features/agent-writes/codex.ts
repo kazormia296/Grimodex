@@ -11,6 +11,7 @@ import {
   type AgentAuthorshipSpanInput,
 } from "./authorshipSpans";
 import { pushCommittedWriteHistory } from "./committedWriteHistory";
+import { codexStickyKeys } from "@/features/codex/codexStickyKeys";
 import type { CodexEntry } from "@/features/codex/api";
 import { getCodexEntryVersion } from "@/features/codex/version";
 import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
@@ -221,6 +222,7 @@ export async function projectCodexWrite(
           .loadEntries({ afterWrite: isProjectCurrent });
         if (isProjectCurrent()) scheduleImeExportRefresh(projectId);
       },
+      updated ? undefined : () => codexStickyKeys(entityId),
     );
   };
   // The verified Native journal remains undoable even if this view cannot refresh.

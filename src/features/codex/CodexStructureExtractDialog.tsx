@@ -23,6 +23,7 @@ import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigation
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { captureMutationAuthority } from "@/features/concurrency/mutationAuthority";
 import { CodexStructureFoldedDismissals } from "./CodexStructureFoldedDismissals";
+import { CodexStructureCarryoverNote } from "./CodexStructureCarryoverNote";
 import { CodexStructureExtractionProgress } from "./CodexStructureExtractionProgress";
 import { CodexEntityProposalReview } from "./CodexEntityProposalReview";
 import { CodexRelationProposalReview } from "./CodexRelationProposalReview";
@@ -474,6 +475,10 @@ export function CodexStructureExtractDialog({
               unresolvedCount={projection?.unresolvedCount ?? 0}
               skippedRelationalTerms={projection?.skippedRelationalTerms}
             />
+          )}
+
+          {projection?.carryover && (
+            <CodexStructureCarryoverNote notice={projection.carryover} />
           )}
 
           {projection && (

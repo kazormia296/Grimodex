@@ -44,6 +44,10 @@ function makeDb() {
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
       version INTEGER NOT NULL
     );
+    CREATE TABLE event_participants (
+      event_id TEXT NOT NULL, codex_entry_id TEXT NOT NULL, role TEXT,
+      PRIMARY KEY(event_id, codex_entry_id)
+    );
     CREATE TABLE scene_events (
       scene_id TEXT NOT NULL, event_id TEXT NOT NULL,
       incarnation_token TEXT NOT NULL, PRIMARY KEY(scene_id, event_id)
@@ -132,6 +136,127 @@ function insertNode(
 }
 
 describe("createAgentApprovalTargetReader", () => {
+  it("reads every deletion child in one snapshot and stores only its canonical hash", async () => {
+    const { sqlite, readDb, statements } = makeDb();
+    const read = () =>
+      createAgentApprovalTargetReader({ readDb })(
+        requestFor("p1", "delete_event", { eventId: "event-1" }),
+      );
+    sqlite.exec(`
+      INSERT INTO codex_entries VALUES ('entry-2', 'p1', 'Second', 1);
+      INSERT INTO event_participants VALUES ('event-1', 'entry-2', NULL), ('event-1', 'entry-1', 'private role');
+      INSERT INTO scene_events VALUES ('scene-1', 'event-1', '');
+      INSERT INTO events VALUES ('event-3', 'p1', 'Third', 1);
+      INSERT INTO event_relations VALUES ('p1', 'event-1', 'event-2'), ('p1', 'event-3', 'event-1');
+    `);
+    const initial = await read();
+    expect(statements).toHaveLength(1);
+    expect(initial?.expected).toEqual({
+      kind: "delete_event",
+      participants: [
+        { codexEntryId: "entry-1", role: "private role" },
+        { codexEntryId: "entry-2", role: null },
+      ],
+      sceneLinks: [{ sceneId: "scene-1", linkIncarnation: "" }],
+      effectEventIds: ["event-2"],
+      causeEventIds: ["event-3"],
+    });
+    expect(JSON.parse(initial!.summary)).toEqual({
+      v: 1,
+      tool: "delete_event",
+      count: 1,
+      targets: [{ kind: "event", id: "event-1" }],
+    });
+    expect(initial?.basis).toEqual([
+      { sourceKind: "event", sourceId: "event-1", version: "7" },
+      {
+        sourceKind: "event_delete_children",
+        sourceId: "event-1",
+        contentHash: expect.stringMatching(/^[a-f0-9]{64}$/u),
+      },
+    ]);
+    sqlite.exec("PRAGMA reverse_unordered_selects = ON");
+    expect(await read()).toEqual(initial);
+    let previous = initial;
+    for (const mutation of [
+      "UPDATE event_participants SET role = '' WHERE codex_entry_id = 'entry-2'",
+      "UPDATE scene_events SET incarnation_token = 'new'",
+      "DELETE FROM event_relations WHERE cause_event_id = 'event-3'",
+      "DELETE FROM event_relations WHERE effect_event_id = 'event-2'",
+    ]) {
+      sqlite.exec(mutation);
+      const changed = await read();
+      expect(changed?.baseVersions).toEqual([{ id: "event-1", version: 7 }]);
+      expect(changed?.basis).not.toEqual(previous?.basis);
+      expect(changed?.expected).not.toEqual(previous?.expected);
+      previous = changed;
+    }
+  });
+
+  it.each([
+    "INSERT INTO event_participants VALUES ('event-1', 'entry-other', 'role')",
+    "INSERT INTO scene_events VALUES ('scene-other', 'event-1', '')",
+    "INSERT INTO event_relations VALUES ('p1', 'event-1', 'event-other')",
+    "INSERT INTO event_relations VALUES ('p1', 'event-other', 'event-1')",
+    "INSERT INTO event_relations VALUES ('p2', 'event-1', 'event-2')",
+  ])(
+    "refuses an event deletion with an out-of-project child (%s)",
+    async (insert) => {
+      const { sqlite, readDb } = makeDb();
+      sqlite.exec(insert);
+      await expect(
+        createAgentApprovalTargetReader({ readDb })(
+          requestFor("p1", "delete_event", { eventId: "event-1" }),
+        ),
+      ).resolves.toBeNull();
+    },
+  );
+
+  it("reads past the durable summary's display limit and refuses an incomplete or failed read", async () => {
+    const { sqlite, readDb } = makeDb();
+    const request = requestFor("p1", "delete_event", { eventId: "event-1" });
+    const read = (db: CoreReadDbClient) =>
+      createAgentApprovalTargetReader({ readDb: db })(request);
+    const empty = await read(readDb);
+    expect(empty?.expected).toEqual({
+      kind: "delete_event",
+      participants: [],
+      sceneLinks: [],
+      effectEventIds: [],
+      causeEventIds: [],
+    });
+    for (let i = 0; i < 65; i++) {
+      const id = `participant-${i}`;
+      sqlite
+        .prepare("INSERT INTO codex_entries VALUES (?, 'p1', '', 1)")
+        .run(id);
+      sqlite
+        .prepare("INSERT INTO event_participants VALUES ('event-1', ?, NULL)")
+        .run(id);
+    }
+    const complete = await read(readDb);
+    expect(
+      complete?.expected?.kind === "delete_event" &&
+        complete.expected.participants,
+    ).toHaveLength(65);
+    expect(complete?.summary).toEqual(empty?.summary);
+    const partial: CoreReadDbClient = async (...args) => ({
+      rows: (await readDb(...args)).rows.slice(0, -1),
+    });
+    expect(await read(partial)).toBeNull();
+    expect(
+      await read(() => Promise.reject(new Error("read timed out"))),
+    ).toBeNull();
+    const oversizedId = "é".repeat(129);
+    sqlite
+      .prepare("INSERT INTO codex_entries VALUES (?, 'p1', '', 1)")
+      .run(oversizedId);
+    sqlite
+      .prepare("INSERT INTO event_participants VALUES ('event-1', ?, NULL)")
+      .run(oversizedId);
+    expect(await read(readDb)).toBeNull();
+  });
+
   it("reads every protected tool and emits only checked SQL", async () => {
     const db = makeDb();
     const readTarget = createAgentApprovalTargetReader({ readDb: db.readDb });

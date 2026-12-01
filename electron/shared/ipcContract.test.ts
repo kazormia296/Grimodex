@@ -1318,6 +1318,67 @@ describe("dispatchInvoke", () => {
     ]);
   });
 
+  it("Codex carryover read forwards only the Project, folder and workspace binding", async () => {
+    const calls: unknown[] = [];
+    const { backend } = fakeBackend();
+    backend.narrativeExtractionCodexCarryoverSource = async (
+      payload: unknown,
+      workspaceBinding: unknown,
+    ) => {
+      calls.push([payload, workspaceBinding]);
+      return JSON.stringify({
+        latestRunId: null,
+        judgments: [],
+        truncated: false,
+      });
+    };
+    const payload = { projectId: "p1", folderId: "f1" };
+    const result = await dispatchInvoke(
+      "narrative_extraction_codex_carryover_source",
+      { payload, workspaceBinding: extractionWorkspaceBinding },
+      { backend, shell: noShell },
+    );
+    expect(result).toEqual({
+      ok: true,
+      value: { latestRunId: null, judgments: [], truncated: false },
+    });
+    expect(calls).toEqual([[payload, extractionWorkspaceBinding]]);
+
+    for (const args of [
+      { workspaceBinding: extractionWorkspaceBinding },
+      { payload },
+      {
+        payload: { projectId: "p1" },
+        workspaceBinding: extractionWorkspaceBinding,
+      },
+      {
+        payload: { projectId: "p1", folderId: "" },
+        workspaceBinding: extractionWorkspaceBinding,
+      },
+      {
+        payload: { projectId: " p1", folderId: "f1" },
+        workspaceBinding: extractionWorkspaceBinding,
+      },
+      {
+        payload: { ...payload, runId: "r1" },
+        workspaceBinding: extractionWorkspaceBinding,
+      },
+      {
+        payload,
+        workspaceBinding: extractionWorkspaceBinding,
+        extra: true,
+      },
+    ]) {
+      const rejected = await dispatchInvoke(
+        "narrative_extraction_codex_carryover_source",
+        args,
+        { backend, shell: noShell },
+      );
+      expect(rejected.ok).toBe(false);
+    }
+    expect(calls).toHaveLength(1);
+  });
+
   it("Codex catalog revision rejects malformed payloads, bindings and backend skew", async () => {
     const { backend, calls } = fakeBackend();
     for (const args of [
@@ -7393,7 +7454,10 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "get_global_settings",
       "get_license_state",
       "get_narrative_backfill_status",
+      "identity_correction_extraction_apply",
+      "identity_correction_resolve_surfaces",
       "identity_correction_rule_create",
+      "identity_correction_rule_reapply",
       "identity_correction_rule_retire",
       "identity_correction_rule_supersede",
       "identity_correction_rules_list",
@@ -7434,6 +7498,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "narrative_extraction_capture_workspace_binding",
       "narrative_extraction_chronicle_bulk_approve",
       "narrative_extraction_claim_task",
+      "narrative_extraction_codex_carryover_source",
       "narrative_extraction_create_human_derived_revision",
       "narrative_extraction_create_run",
       "narrative_extraction_fail_task",
@@ -9570,6 +9635,8 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       ...mutationIdentity("rule-create"),
       sessionId: "writer-session",
       writerSessionId: "writer-session",
+      // Main binds this to renderer writes with an authority route.
+      authoritySessionId: "authority-session",
       fields,
       context: { sessionId: "writer-session" },
     };
@@ -9600,6 +9667,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       sessionId: "writer-session",
       writerSessionId: "writer-session",
       previousRevisionId: "rule-revision-2",
+      authoritySessionId: "authority-session",
       context: { sessionId: "writer-session" },
     };
     expect(
@@ -9727,6 +9795,267 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     );
     expect(result).toMatchObject({ ok: false });
     if (!result.ok) expect(result.error).toContain("IPC_BACKEND_UNAVAILABLE");
+  });
+
+  it("identity correction surface resolution validates exact keys and all input bounds", async () => {
+    const resolve = vi.fn(async () =>
+      JSON.stringify({
+        resolutions: [],
+        unmatchedRuleCounts: { deletedEntry: 0, otherProjectEntry: 0 },
+      }),
+    );
+    const { backend } = fakeBackend({
+      identityCorrectionResolveSurfaces: resolve,
+    });
+    const valid = {
+      projectId: "p1",
+      inputs: [{ surface: "Mika", sceneIds: ["scene-1"] }],
+    };
+
+    expect(
+      await dispatchInvoke("identity_correction_resolve_surfaces", valid, {
+        backend,
+        shell: noShell,
+      }),
+    ).toMatchObject({ ok: true });
+    expect(resolve).toHaveBeenCalledWith("p1", valid.inputs);
+
+    for (const args of [
+      { ...valid, unexpected: true },
+      { ...valid, inputs: [{ ...valid.inputs[0], extra: true }] },
+      { ...valid, inputs: [{ surface: "", sceneIds: [] }] },
+      { ...valid, inputs: [{ surface: "x".repeat(513), sceneIds: [] }] },
+      {
+        ...valid,
+        inputs: [{ surface: "x", sceneIds: Array(2_001).fill("s") }],
+      },
+      { ...valid, inputs: Array(2_001).fill(valid.inputs[0]) },
+    ]) {
+      const result = await dispatchInvoke(
+        "identity_correction_resolve_surfaces",
+        args,
+        { backend, shell: noShell },
+      );
+      expect(result).toMatchObject({ ok: false });
+    }
+    expect(resolve).toHaveBeenCalledTimes(1);
+  });
+
+  it("identity correction extraction application maps only bounded Native writer inputs", async () => {
+    const result = {
+      items: [
+        {
+          proposalId: "proposal-1",
+          outcome: "applied",
+          revisionId: "revision-2",
+          reconciliationEnvelopeDigest: "digest-2",
+        },
+        { proposalId: "proposal-2", outcome: "unchanged" },
+        { proposalId: "proposal-3", outcome: "conflict" },
+        { proposalId: "proposal-4", outcome: "scene-split" },
+      ],
+      outcomeCounts: {
+        applied: 1,
+        unchanged: 1,
+        conflict: 1,
+        "scene-split": 1,
+        stale: 0,
+      },
+    };
+    const apply = vi.fn(async () => JSON.stringify(result));
+    const { backend } = fakeBackend({
+      identityCorrectionExtractionApply: apply,
+    });
+    const applied = {
+      proposalId: "proposal-1",
+      expectedRevisionId: "revision-1",
+      surface: "Mira",
+      sceneIds: ["scene-1"],
+      ruleRevisionIds: ["rule-revision-1"],
+      outcome: "applied",
+      reasonCode: "rule-bound",
+      payloadJson: { value: "reconciled" },
+      inheritReconciliationEnvelope: {
+        parentRevisionId: "revision-1",
+        expectedEnvelopeDigest: "expected-digest",
+      },
+    };
+    const unchanged = {
+      proposalId: "proposal-2",
+      expectedRevisionId: "revision-3",
+      surface: "Mira",
+      sceneIds: ["scene-1"],
+      ruleRevisionIds: ["rule-revision-2"],
+      outcome: "unchanged",
+      reasonCode: "already-bound",
+    };
+    const conflict = {
+      proposalId: "proposal-3",
+      expectedRevisionId: "revision-4",
+      surface: "Mira",
+      sceneIds: ["scene-1"],
+      ruleRevisionIds: ["rule-revision-3"],
+      outcome: "conflict",
+      reasonCode: "rule-conflict",
+    };
+    const sceneSplit = {
+      proposalId: "proposal-4",
+      expectedRevisionId: "revision-5",
+      surface: "Mira",
+      sceneIds: ["scene-1"],
+      ruleRevisionIds: ["rule-revision-4"],
+      outcome: "scene-split",
+      reasonCode: "scene-split",
+    };
+    const args = {
+      projectId: "p1",
+      runId: "run-1",
+      items: [applied, unchanged, conflict, sceneSplit],
+    };
+
+    expect(
+      await dispatchInvoke("identity_correction_extraction_apply", args, {
+        backend,
+        shell: noShell,
+      }),
+    ).toEqual({ ok: true, value: result });
+    expect(apply).toHaveBeenCalledWith(args);
+
+    for (const invalidArgs of [
+      { ...args, unexpected: true },
+      { ...args, items: [{ ...unchanged, unexpected: true }] },
+      { ...args, items: [{ ...unchanged, outcome: "stale" }] },
+      { ...args, items: [{ ...unchanged, outcome: "unsupported" }] },
+      { ...args, items: [{ ...unchanged, reasonCode: "rule-bound" }] },
+      { ...args, items: [{ ...unchanged, ruleRevisionIds: [] }] },
+      { ...args, items: [{ ...unchanged, ruleRevisionIds: [""] }] },
+      {
+        ...args,
+        items: [{ ...unchanged, ruleRevisionIds: Array(17).fill("r") }],
+      },
+      { ...args, items: [unchanged, unchanged] },
+      { ...args, items: [{ ...unchanged, surface: "" }] },
+      { ...args, items: [{ ...unchanged, surface: "x".repeat(513) }] },
+      { ...args, items: [{ ...unchanged, sceneIds: "scene-1" }] },
+      { ...args, items: [{ ...unchanged, sceneIds: [""] }] },
+      { ...args, items: [{ ...unchanged, sceneIds: Array(2_001).fill("s") }] },
+      {
+        ...args,
+        items: [
+          {
+            proposalId: applied.proposalId,
+            expectedRevisionId: applied.expectedRevisionId,
+            surface: applied.surface,
+            sceneIds: applied.sceneIds,
+            ruleRevisionIds: applied.ruleRevisionIds,
+            outcome: applied.outcome,
+            reasonCode: applied.reasonCode,
+            inheritReconciliationEnvelope:
+              applied.inheritReconciliationEnvelope,
+          },
+        ],
+      },
+      {
+        ...args,
+        items: [
+          {
+            proposalId: applied.proposalId,
+            expectedRevisionId: applied.expectedRevisionId,
+            surface: applied.surface,
+            sceneIds: applied.sceneIds,
+            ruleRevisionIds: applied.ruleRevisionIds,
+            outcome: applied.outcome,
+            reasonCode: applied.reasonCode,
+            payloadJson: applied.payloadJson,
+          },
+        ],
+      },
+      {
+        ...args,
+        items: [
+          {
+            ...applied,
+            inheritReconciliationEnvelope: {
+              ...applied.inheritReconciliationEnvelope,
+              parentRevisionId: "other-revision",
+            },
+          },
+        ],
+      },
+      {
+        ...args,
+        items: [
+          {
+            ...applied,
+            inheritReconciliationEnvelope: {
+              ...applied.inheritReconciliationEnvelope,
+              unexpected: true,
+            },
+          },
+        ],
+      },
+      { ...args, items: [{ ...applied, payloadJson: [] }] },
+      {
+        ...args,
+        items: [{ ...applied, payloadJson: { body: "x".repeat(256 * 1024) } }],
+      },
+      { ...args, items: [{ ...unchanged, payloadJson: {} }] },
+      { ...args, items: Array(2_001).fill(unchanged) },
+    ]) {
+      const invalid = await dispatchInvoke(
+        "identity_correction_extraction_apply",
+        invalidArgs,
+        { backend, shell: noShell },
+      );
+      expect(invalid).toMatchObject({ ok: false });
+    }
+    expect(apply).toHaveBeenCalledTimes(1);
+  });
+
+  it("identity correction rule reapplication validates its exact Native payload", async () => {
+    const result = {
+      counts: {
+        bound: 1,
+        restored: 2,
+        unchanged: 3,
+        conflict: 4,
+        sceneSplit: 5,
+        stale: 6,
+        authorEdited: 7,
+        heldByAuthor: 8,
+        approved: 9,
+        relatedDecided: 10,
+        entryUnavailable: 11,
+        unsupported: 12,
+      },
+    };
+    const reapply = vi.fn(async () => JSON.stringify(result));
+    const { backend } = fakeBackend({
+      identityCorrectionRuleReapply: reapply,
+    });
+    const args = { projectId: "project-1", ruleRevisionId: "rule-r2" };
+    expect(
+      await dispatchInvoke("identity_correction_rule_reapply", args, {
+        backend,
+        shell: noShell,
+      }),
+    ).toEqual({ ok: true, value: result });
+    expect(reapply).toHaveBeenCalledWith(args);
+
+    for (const invalidArgs of [
+      { ...args, extra: true },
+      { ...args, projectId: "" },
+      { ...args, ruleRevisionId: "" },
+      { projectId: "project-1" },
+    ]) {
+      expect(
+        await dispatchInvoke("identity_correction_rule_reapply", invalidArgs, {
+          backend,
+          shell: noShell,
+        }),
+      ).toMatchObject({ ok: false });
+    }
+    expect(reapply).toHaveBeenCalledTimes(1);
   });
 
   // ── foreshadow 20 コマンド（Phase 3 バッチ1） ──────────────────────────

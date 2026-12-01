@@ -2387,6 +2387,15 @@
       "staleBind": "The bound entry was edited. Approve again against the current version",
       "staleBindTargetMissing": "The bound entry was not found. This binding cannot be applied; reject it",
       "errorSave": "Could not save the approval",
+      "sourceStale": "Could not save because the manuscript or Codex changed after the analysis. Run Analyze again.",
+      "carryover": {
+        "mark": "Carried over from the previous analysis",
+        "applied": "Carried over {{count}} judgment(s) from the previous analysis.",
+        "skipped": "{{count}} judgment(s) were not carried over because there is no matching proposal or its content changed.",
+        "failed": "{{count}} judgment(s) were not carried over because they could not be saved or the alias safety check did not pass.",
+        "truncated": "Some judgments from older analyses were not carried over.",
+        "unavailable": "Could not carry over judgments from the previous analysis."
+      },
       "applyExcluded": "{{count}} binding(s) ({{names}}) were not applied because the bound entry changed after approval. They were set back to deferred; reopen the structure extraction to approve them again against the current version",
       "boundList": {
         "title": "Bindings approved in bulk ({{count}})",
@@ -2478,7 +2487,8 @@
         "details": "Details",
         "selectProposal": "Select a proposal",
         "appliedReadonly": "Cannot edit because this was already applied",
-        "alreadySatisfiedReadonly": "Cannot edit because this matches an existing Relation"
+        "alreadySatisfiedReadonly": "Cannot edit because this matches an existing Relation",
+        "saveFailed": "Could not save the relation"
       },
       "relationCard": {
         "directionality": { "directed": "Directed", "symmetric": "Symmetric" },
@@ -3943,6 +3953,9 @@
   "editor": {
     "placeholder": "Start writing here…",
     "loadingContent": "Loading…",
+    "detailUnreadable": "This text can't be shown in the detail field, so it can't be edited here.",
+    "stickyRestoreFailed": "Some sticky notes couldn't be restored",
+    "linearBlockedUnsaved": "Couldn't switch to linear view because some text isn't saved.",
     "beat": {
       "label": "Beat",
       "collapse": "Collapse",
@@ -4339,8 +4352,16 @@
     "accept": "Accept",
     "reject": "Reject",
     "generateFailed": "Generation failed",
+    "splitStartFailed": {
+      "changed": "The text, selection, or editor state changed. The AI diff could not start.",
+      "busy": "Another AI diff is already in progress.",
+      "composition": "The AI diff could not start while text composition was still in progress.",
+      "save": "The AI diff could not start because both panes could not be saved."
+    },
     "proposalAlreadyFinalized": "This AI proposal was already applied or discarded elsewhere. The outdated preview has been dismissed.",
     "pendingBlocked": "You have an unconfirmed AI generation. Press Tab to accept or Esc to discard before continuing.",
+    "peerLocked": "This pane is read-only while the other pane is showing an AI diff.",
+    "unplacedBeatsLocked": "Unplaced beats can’t be changed in either pane while an AI diff is shown.",
     "additionalPrompt": "Additional instructions (optional)",
     "commands": {
       "continue": {

@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -5,23 +7,37 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentRunErrorCode } from "../shared/agentRunTypes.js";
-import type { NapiBackendLike } from "../shared/ipcContract.js";
 import {
+  bindCanonicalAuthorityContext,
+  NAPI_COMMANDS,
+  type NapiBackendLike,
+} from "../shared/ipcContract.js";
+import {
+  AGENT_APPROVAL_CAPABILITY_TTL_MS,
   createAgentApprovalExchange,
   type AgentApprovalPendingInfo,
 } from "./agentApprovalExchange.js";
+import { createAgentApprovalTargetReader } from "./agentApprovalTargetReader.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type {
   AgentRunApprovalPort,
   AgentRunLedgerEntry,
 } from "./agentRunRecorderPort.js";
 import { agentToolInputDigest } from "./agentToolInputDigest.js";
+import {
+  agentAuthorityRequestId,
+  bindRendererAuthorityForIpc,
+  consumeAndBindAgentAuthorityCapability,
+  isAgentToolPolicyAllowed,
+  prepareAgentAuthorityCapability,
+} from "./ipc.js";
+import { createMainReadDb } from "./mastraRead/db.js";
+import { createProfileEgressGate } from "./profileEgress.js";
 
 vi.mock("electron", () => ({ dialog: {} }));
 
-type NativeBackendInstance = Parameters<
-  typeof createAgentRunRecorder
->[0]["backend"] &
+type NativeBackendInstance = NapiBackendLike &
+  Parameters<typeof createAgentRunRecorder>[0]["backend"] &
   Required<
     Pick<
       NapiBackendLike,
@@ -62,9 +78,11 @@ afterEach(async () => {
 const fixtureDigest = "a".repeat(64);
 
 async function openFixture({
+  route = "legacy",
   readPersistence = false,
   toolInputDigest = () => fixtureDigest,
 }: {
+  route?: TurnFixture["route"];
   readPersistence?: boolean;
   toolInputDigest?: typeof agentToolInputDigest;
 } = {}) {
@@ -79,13 +97,13 @@ async function openFixture({
       '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}',
     ),
   ) as { path: string; projectId: string };
-  await native.openWorkspace(workspacePath);
+  const openResult = await native.openWorkspace(workspacePath);
   const turn = {
     senderId: 7,
     projectId,
     chatSessionId: "chat",
     operationId: "turn",
-    route: "legacy",
+    route,
     userMessageId: "user-message",
     assistantMessageId: "assistant-message",
     providerId: "fixture-provider",
@@ -141,6 +159,9 @@ async function openFixture({
     JSON.parse(await native.agentRunGetStatus({ runId }));
   return {
     native,
+    appData,
+    openResult,
+    workspacePath,
     recorder,
     turn,
     digest: fixtureDigest,
@@ -164,6 +185,7 @@ async function recordToolCall(
     toolCallId,
     toolName,
   }: Pick<OpenApproval, "executionId" | "toolCallId" | "toolName">,
+  modelInput: Record<string, unknown> = {},
 ) {
   expect(
     await recorder.recordResponse({
@@ -171,7 +193,7 @@ async function recordToolCall(
       executionId,
       chatMessageId: turn.assistantMessageId,
       model: turn.modelId,
-      toolUses: [{ id: toolCallId, name: toolName, input: {} }],
+      toolUses: [{ id: toolCallId, name: toolName, input: modelInput }],
     }),
   ).toBe("recorded");
 }
@@ -241,6 +263,89 @@ async function readLedger(native: NativeBackendInstance, runId: string) {
     ),
   ) as { rows: { tool_call_ledger: string }[] };
   return JSON.parse(rows[0].tool_call_ledger) as AgentRunLedgerEntry[];
+}
+
+async function checkReopenedDeletion(
+  { native, appData, workspacePath, turn, runId }: Fixture,
+  eventId: string,
+  committed: boolean,
+) {
+  expect(JSON.parse(await native.shutdownWorkspaceLifecycle()).status).toBe(
+    "closed",
+  );
+  backend = undefined;
+  // execFile resolves only after the reopened Native backend closes, the
+  // child exits successfully and its output streams have ended.
+  const probe = path.resolve(
+    __dirname,
+    "../test-fixtures/inspect-reopened-event-deletion.cjs",
+  );
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    [probe, ADDON, appData, workspacePath, turn.chatSessionId, eventId],
+    { timeout: 30_000, killSignal: "SIGKILL" },
+  );
+  const {
+    run: unfinished,
+    ledger,
+    receipts,
+    counts,
+  } = JSON.parse(stdout) as {
+    run: { runId: string; projectId: string; resumable: boolean };
+    ledger: AgentRunLedgerEntry[];
+    receipts: {
+      requestId: string;
+      receipt: string;
+      changePayload: string | null;
+    }[];
+    counts: { remaining: number; deletions: number };
+  };
+  expect(unfinished).toMatchObject({
+    runId,
+    projectId: turn.projectId,
+    resumable: false,
+  });
+  expect(ledger).toHaveLength(1);
+  const [call] = ledger;
+  if (!call) throw new Error("missing tool call after reopening");
+  expect(call).toMatchObject({
+    name: "delete_event",
+    canonicalArgs: { eventId },
+    executionState: "pending",
+    mainOwnedProvenanceId: expect.stringMatching(/\S/),
+  });
+  // Rebuild the request ID from the reopened ledger. The one-shot grant,
+  // writer response and payload from the old Backend are not recovery inputs.
+  const requestId = agentAuthorityRequestId(
+    call.name,
+    unfinished.projectId,
+    call.toolCallId,
+  );
+  const matching = receipts.filter((row) => row.requestId === requestId);
+  if (committed) {
+    expect(matching).toHaveLength(1);
+    const proof = matching[0]!;
+    expect(JSON.parse(proof.receipt)).toMatchObject({
+      entityId: eventId,
+      undoJournalId: requestId,
+    });
+    expect(JSON.parse(proof.changePayload ?? "null")).toMatchObject({
+      authorityEvidence: {
+        validated: true,
+        provenance: {
+          requestId,
+          mainOwnedProvenanceId: call.mainOwnedProvenanceId,
+          toolCallId: call.toolCallId,
+          executionId: call.executionId,
+        },
+      },
+    });
+  } else {
+    expect(matching).toEqual([]);
+  }
+  expect(counts).toEqual(
+    committed ? { remaining: 0, deletions: 1 } : { remaining: 1, deletions: 0 },
+  );
 }
 
 async function saveTurnMessages(
@@ -343,6 +448,283 @@ describe("AgentRun recorder against the real Native addon", () => {
         status: "resolved",
         resolution: "approved",
       });
+    } finally {
+      controller.abort();
+      await request;
+    }
+  });
+
+  it.each([
+    {
+      changeRelation: true,
+      outcome: "preserves the event when a child changes",
+    },
+    { changeRelation: false, outcome: "deletes once and replays the receipt" },
+    {
+      interruptAt: "before",
+      outcome:
+        "leaves the event intact when the workspace closes before dispatch",
+    },
+    {
+      interruptAt: "rollback",
+      changeRelation: true,
+      outcome: "keeps a rolled-back deletion unapplied after reopening",
+    },
+    {
+      interruptAt: "after",
+      outcome:
+        "retains proof of a committed deletion when the writer result is lost",
+    },
+  ])("approved delete_event $outcome", async (testCase) => {
+    const { changeRelation, interruptAt } = testCase;
+    const fixture = await openFixture({
+      route: interruptAt ? "mastra" : "legacy",
+      toolInputDigest: agentToolInputDigest,
+    });
+    const { native, recorder, turn, openResult, workspacePath } = fixture;
+    const { projectId, senderId } = turn;
+    const eventId = "approval-delete-target";
+    const causeId = "approval-delete-cause";
+    const effectId = "approval-delete-effect";
+    const seedWrite = (id: string) =>
+      bindCanonicalAuthorityContext(
+        {
+          projectId,
+          requestId: `agent-tool:seed-${id}`,
+          sessionId: "seed-session",
+          executionId: `seed-execution-${id}`,
+          mainOwnedProvenanceId: `seed-provenance-${id}`,
+        },
+        "interactive-agent-command",
+      );
+    for (const id of [eventId, causeId, effectId]) {
+      await native.agentEventCreate({
+        ...seedWrite(id),
+        eventId: id,
+        title: id,
+        startTime: 0,
+      });
+    }
+    await native.agentEventRelationAdd({
+      ...seedWrite("relation"),
+      causeEventId: causeId,
+      effectEventId: eventId,
+    });
+
+    const gate = await createProfileEgressGate(native);
+    gate.observeWorkspaceOpenResult?.(openResult, workspacePath);
+    const identity = gate.issueCallerIdentity(senderId);
+    const readTarget = createAgentApprovalTargetReader({
+      readDb: createMainReadDb({ backend: native, identity }),
+    });
+    const toolName = "delete_event";
+    const modelInput = { eventId };
+    const call = {
+      toolName,
+      toolCallId: "delete-call",
+      executionId: "delete-execution",
+    };
+    await recordToolCall(fixture, call, modelInput);
+    const run = recorder.resolveRun({
+      senderId,
+      projectId,
+      executionId: call.executionId,
+    });
+    if (run.kind !== "recorded")
+      throw new Error("expected a recorded tool call");
+    const observed = await readTarget({ projectId, toolName, modelInput });
+    const children = {
+      participants: [],
+      sceneLinks: [],
+      causeEventIds: [causeId],
+      effectEventIds: [],
+    };
+    expect(observed).toMatchObject({
+      baseVersions: [{ id: eventId, version: 1 }],
+      expected: { kind: "delete_event", ...children },
+    });
+
+    const interactionId = "approve-delete";
+    const controller = new AbortController();
+    let notify!: (info: AgentApprovalPendingInfo) => void;
+    const pending = new Promise<AgentApprovalPendingInfo>((resolve) => {
+      notify = resolve;
+    });
+    const exchange = createAgentApprovalExchange({
+      port: recorder,
+      isPolicyAllowed: (request) =>
+        isAgentToolPolicyAllowed(
+          native,
+          request.projectId,
+          request.toolName,
+          identity,
+        ),
+      inputDigest: agentToolInputDigest,
+      readTarget,
+      prepareCapability: (request, approvedTarget) => {
+        const canonicalInputDigest = agentToolInputDigest(
+          request.toolName,
+          request.modelInput,
+        );
+        if (!canonicalInputDigest) return null;
+        return prepareAgentAuthorityCapability({
+          ...request,
+          canonicalInputDigest,
+          approvedTarget,
+          origin: "approval-exchange",
+          ttlMs: AGENT_APPROVAL_CAPABILITY_TTL_MS,
+        });
+      },
+      onPending: notify,
+      setTimer: () => () => {},
+      newId: () => interactionId,
+    });
+    const request = exchange.request({
+      ...call,
+      senderId,
+      projectId,
+      modelInput,
+      observed,
+      run,
+      model: turn.modelId,
+      chatMessageId: turn.assistantMessageId,
+      signal: controller.signal,
+    });
+    try {
+      expect(await Promise.race([pending, request])).toMatchObject({
+        interactionId,
+        toolName,
+      });
+      expect(
+        exchange.resolve({
+          senderId,
+          projectId,
+          interactionId,
+          decision: "approved",
+        }),
+      ).toBe("accepted");
+      const approval = await request;
+      if (approval.kind !== "approved")
+        throw new Error(`expected approval, got ${approval.kind}`);
+      if (changeRelation) {
+        const command = "event_relation_add";
+        const payload = {
+          causeEventId: eventId,
+          effectEventId: effectId,
+          projectId,
+          requestId: "editor-add-relation",
+          eventUid: "editor-add-relation:event",
+          sessionId: "editor-session",
+          surface: "manual",
+          origin: "human",
+          originalTransactionId: null,
+          undoJournalId: null,
+        };
+        await NAPI_COMMANDS[command]!.run(
+          native,
+          bindRendererAuthorityForIpc(command, { payload }, senderId),
+          { backend: native, shell: {} },
+        );
+      }
+
+      const command = "agent_event_delete";
+      const requestId = agentAuthorityRequestId(
+        toolName,
+        projectId,
+        call.toolCallId,
+      );
+      const { grant } = approval;
+      const payload = {
+        ...modelInput,
+        projectId,
+        requestId,
+        sessionId: "writer-session",
+        eventUid: `${requestId}:event`,
+        origin: "ai-apply",
+        originalTransactionId: null,
+        undoJournalId: null,
+        toolCallId: call.toolCallId,
+        executionId: grant.executionId,
+        chatMessageId: grant.chatMessageId,
+        mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
+        agentAuthorityCapability: grant.capability,
+      };
+      const bound = await consumeAndBindAgentAuthorityCapability(
+        command,
+        payload,
+        senderId,
+        native,
+      );
+      expect(bound?.expected).toEqual(children);
+      expect(bound?.baseVersion).toBe(1);
+      expect(
+        await consumeAndBindAgentAuthorityCapability(
+          command,
+          payload,
+          senderId,
+          native,
+        ),
+      ).toBeNull();
+      if (!bound) throw new Error("expected a Main-bound deletion");
+      const write = (args: typeof bound) =>
+        NAPI_COMMANDS[command]!.run(
+          native,
+          { payload: args },
+          { backend: native, shell: {} },
+        );
+      if (interruptAt) {
+        // After a commit the writer reply is deliberately discarded. No
+        // tool result reaches the recorder before the old workspace closes.
+        if (interruptAt === "after") await write(bound);
+        if (interruptAt === "rollback") {
+          await expect(write(bound)).rejects.toThrow(
+            /version conflict: relations/,
+          );
+        }
+        await checkReopenedDeletion(fixture, eventId, interruptAt === "after");
+        return;
+      }
+      const state = async () =>
+        JSON.parse(
+          await native.dbExecute(
+            `SELECT (SELECT version FROM events WHERE id = ?1) AS version,
+                (SELECT COUNT(*) FROM events WHERE id IN (?2, ?3)) AS neighborCount,
+                (SELECT COUNT(*) FROM event_relations WHERE cause_event_id = ?1 OR effect_event_id = ?1) AS relationCount,
+                (SELECT COUNT(*) FROM change_events WHERE entity_id = ?1 AND op_type = 'event.delete') AS deleteCount,
+                (SELECT COUNT(*) FROM idempotency_requests WHERE domain = 'agent_event_delete' AND request_id = ?4) AS receiptCount`,
+            [eventId, causeId, effectId, requestId],
+            "all",
+          ),
+        ).rows[0];
+      if (changeRelation) {
+        await expect(write(bound)).rejects.toThrow(
+          /version conflict: relations/,
+        );
+        expect(await state()).toEqual({
+          version: 1,
+          neighborCount: 2,
+          relationCount: 2,
+          deleteCount: 0,
+          receiptCount: 0,
+        });
+      } else {
+        const deleted = await write(bound);
+        expect(deleted).toMatchObject({
+          entityId: eventId,
+          undoJournalId: requestId,
+        });
+        expect(await write(bound)).toEqual(deleted);
+        await expect(
+          write({ ...bound, expected: { ...children, causeEventIds: [] } }),
+        ).rejects.toThrow(/AGENT_EVENT_DELETE_IDEMPOTENCY_CONFLICT/);
+        expect(await state()).toEqual({
+          version: null,
+          neighborCount: 2,
+          relationCount: 0,
+          deleteCount: 1,
+          receiptCount: 1,
+        });
+      }
     } finally {
       controller.abort();
       await request;

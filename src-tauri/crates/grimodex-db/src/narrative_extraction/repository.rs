@@ -58,8 +58,9 @@ use super::models::{
 };
 use super::reconciliation_envelope::{
     ensure_v2_proposal_payload_digest, envelope_schema_version,
+    validate_envelope_source_tokens_with_memo,
     validate_envelope_source_tokens_with_validation_context, validate_reconciliation_envelope,
-    SourceBasisRow, ORIGIN_ENVELOPED, ORIGIN_LEGACY_UNBOUND,
+    CatalogTokenMemo, SourceBasisRow, ORIGIN_ENVELOPED, ORIGIN_LEGACY_UNBOUND,
 };
 use super::task_leases::{
     claim_next_task, claimed_task_to_value, load_task_row, persist_task_artifacts,
@@ -5677,10 +5678,21 @@ pub fn append_revision_with_control(
 /// Append a new revision on an existing connection/transaction.
 /// Callers own the surrounding `with_immediate_transaction` so this can be
 /// composed atomically with other writes (see `revise_and_decide`).
-fn append_revision_on_conn(
+pub(super) fn append_revision_on_conn(
     conn: &mut Connection,
     payload: &AppendRevisionPayload,
     validation_owner: &mut dyn GraphWorkControl,
+) -> anyhow::Result<Value> {
+    append_revision_on_conn_with_catalog_tokens(conn, payload, validation_owner, None)
+}
+
+/// [`append_revision_on_conn`] for a writer that appends many revisions in one
+/// transaction and writes no Codex data (see [`CatalogTokenMemo`]).
+pub(super) fn append_revision_on_conn_with_catalog_tokens(
+    conn: &mut Connection,
+    payload: &AppendRevisionPayload,
+    validation_owner: &mut dyn GraphWorkControl,
+    catalog_tokens: Option<&mut CatalogTokenMemo>,
 ) -> anyhow::Result<Value> {
     ensure_proposal_not_applied(conn, &payload.proposal_id)?;
     ensure_current_chronicle_proposal_set_unconsumed(conn, &payload.proposal_id)?;
@@ -5802,12 +5814,13 @@ fn append_revision_on_conn(
             "NEX_NARRATIVE_V2_ACTIVATION_DISABLED: production revision append cannot activate Envelope V2"
         );
         ensure_v2_proposal_payload_digest(envelope, &payload.payload_json)?;
-        let mut validation = validation_context(conn, validation_owner);
-        validate_envelope_source_tokens_with_validation_context(
-            &mut validation,
+        validate_envelope_source_tokens_with_memo(
+            conn,
             &payload.project_id,
             &payload.run_id,
             envelope,
+            validation_owner,
+            catalog_tokens,
         )?;
     }
     let origin_kind = if validated_envelope.is_some() {

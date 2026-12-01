@@ -798,8 +798,9 @@ pub fn has_v13_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> 
 /// Version 48 adds the five immutable ERM tables (DR-M3-39).
 /// Version 49 records repaired Chronicle events and completion of the date migration.
 /// Version 50 adds the closed durable AgentRun and Interaction tables (DR-A3).
+/// Version 51 binds private Mastra step parts to their Run, project, and session.
 pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
-    Ok(SCHEMA_VERSION == 50
+    Ok(SCHEMA_VERSION == 51
         && has_v3_physical_invariants(conn)?
         && has_v13_checkpoint_invariants(conn)?
         && table_exists(conn, "import_captures")?
@@ -872,7 +873,8 @@ pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Re
         && has_v48_identity_correction_storage(conn)?
         && has_chronicle_date_migration_marker(conn)?
         && has_chronicle_date_migration_table(conn)?
-        && has_v50_agent_run_storage(conn)?)
+        && has_v50_agent_run_storage(conn)?
+        && has_v51_mastra_step_storage(conn)?)
 }
 
 pub const CHRONICLE_DATE_MIGRATION_ID: &str = "chronicle-event-date-v49";
@@ -940,6 +942,7 @@ fn has_v50_agent_run_storage(conn: &Connection) -> anyhow::Result<bool> {
                 "checkpoint_step",
                 "checkpoint_digest",
                 "tool_call_ledger",
+                "mastra_memory_turn",
             ][..],
         ),
         (
@@ -1013,6 +1016,90 @@ fn has_v50_agent_run_storage(conn: &Connection) -> anyhow::Result<bool> {
             ),
         ],
     )
+}
+
+pub const MASTRA_MEMORY_TURN_COLUMN: &str = "INTEGER NOT NULL DEFAULT 0
+    CHECK(mastra_memory_turn IN (0,1) AND (mastra_memory_turn=0 OR route='mastra'))";
+
+pub const MASTRA_MEMORY_TURN_GUARD: &str =
+    "CREATE TRIGGER mastra_memory_turn_immutable BEFORE UPDATE OF mastra_memory_turn ON agent_runs
+     WHEN NEW.mastra_memory_turn <> OLD.mastra_memory_turn
+     BEGIN SELECT RAISE(ABORT, 'Mastra memory admission is immutable'); END";
+
+/// A chat message owns a normal history row. A Run owns a private step row.
+/// SQLite rowid tables permit NULL in a TEXT PRIMARY KEY. The CHECK restricts
+/// that case to steps, so existing message upserts and history joins still work.
+pub const MASTRA_MESSAGE_PARTS_V51_DDL: &str = "CREATE TABLE mastra_message_parts (
+    message_id TEXT PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,
+    parts_json TEXT NOT NULL CHECK(json_valid(parts_json)),
+    run_id TEXT,
+    project_id TEXT,
+    chat_session_id TEXT,
+    step_number INTEGER,
+    sdk_message_id TEXT,
+    UNIQUE(run_id, step_number),
+    FOREIGN KEY(run_id, project_id, chat_session_id)
+        REFERENCES agent_runs(run_id, project_id, chat_session_id) ON DELETE CASCADE,
+    FOREIGN KEY(chat_session_id, project_id)
+        REFERENCES chat_sessions(id, project_id) ON DELETE CASCADE,
+    CHECK (
+        (message_id IS NOT NULL AND run_id IS NULL AND project_id IS NULL
+            AND chat_session_id IS NULL AND step_number IS NULL AND sdk_message_id IS NULL)
+        OR (message_id IS NULL AND run_id IS NOT NULL AND project_id IS NOT NULL
+            AND chat_session_id IS NOT NULL AND typeof(step_number) = 'integer'
+            AND step_number >= 1 AND sdk_message_id IS NOT NULL AND length(trim(sdk_message_id)) > 0)
+    )
+)";
+
+// (table, index name, canonical DDL)
+pub const MASTRA_STEP_PARENT_INDEXES: &[(&str, &str, &str)] = &[
+    ("agent_runs", "idx_agent_runs_step_scope",
+     "CREATE UNIQUE INDEX idx_agent_runs_step_scope ON agent_runs(run_id, project_id, chat_session_id)"),
+    ("chat_sessions", "idx_chat_sessions_step_scope",
+     "CREATE UNIQUE INDEX idx_chat_sessions_step_scope ON chat_sessions(id, project_id)"),
+];
+pub const MASTRA_STEP_PART_INDEXES: &[(&str, &str, &str)] = &[
+    ("mastra_message_parts", "idx_mastra_parts_step_sdk",
+     "CREATE INDEX idx_mastra_parts_step_sdk ON mastra_message_parts(sdk_message_id, run_id)
+        WHERE run_id IS NOT NULL"),
+    ("mastra_message_parts", "idx_mastra_parts_step_session",
+     "CREATE INDEX idx_mastra_parts_step_session ON mastra_message_parts(chat_session_id, project_id)
+        WHERE chat_session_id IS NOT NULL"),
+];
+
+fn has_v51_mastra_step_storage(conn: &Connection) -> anyhow::Result<bool> {
+    if compact_sql(&table_sql(conn, "mastra_message_parts")?)
+        != compact_sql(MASTRA_MESSAGE_PARTS_V51_DDL)
+    {
+        return Ok(false);
+    }
+    let run_sql = compact_sql(&table_sql(conn, "agent_runs")?);
+    if !run_sql.contains(&compact_sql(&format!("mastra_memory_turn {MASTRA_MEMORY_TURN_COLUMN}"))) {
+        return Ok(false);
+    }
+    let guard: Option<String> = conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='mastra_memory_turn_immutable' AND tbl_name='agent_runs'",
+        [], |row| row.get(0),
+    ).optional()?;
+    if !guard.is_some_and(|sql| compact_sql(&sql) == compact_sql(MASTRA_MEMORY_TURN_GUARD)) {
+        return Ok(false);
+    }
+    for &(table, name, ddl) in MASTRA_STEP_PARENT_INDEXES
+        .iter()
+        .chain(MASTRA_STEP_PART_INDEXES)
+    {
+        let sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name=?1 AND tbl_name=?2",
+                [name, table],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if !sql.is_some_and(|sql| compact_sql(&sql) == compact_sql(ddl)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn has_v47_mastra_memory_storage(conn: &Connection) -> anyhow::Result<bool> {

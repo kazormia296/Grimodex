@@ -261,12 +261,11 @@ describe("(e) packaged で ELECTRON_RENDERER_URL を見ない", () => {
 });
 
 describe("Main-only native commands", () => {
-  it("Mastra memory N-API は renderer の command contract に登録されない", () => {
+  it("Mastra memory N-API は renderer IPC、preload、MCP に公開しない", () => {
     const repo = path.resolve(MAIN_DIR, "../..");
-    const contract = stripComments(
-      readFileSync(path.join(repo, "electron/shared/ipcContract.ts"), "utf8"),
-    );
     const commands = [
+      "memoryStepPersist",
+      "memoryStepRead",
       "memoryThreadRead",
       "memoryThreadWrite",
       "memoryThreadDelete",
@@ -287,11 +286,24 @@ describe("Main-only native commands", () => {
       "memoryVectorDelete",
       "memoryVectorDeleteMany",
     ];
-    expect(
-      commands.filter((command) =>
-        new RegExp(`\\b${command}\\b`).test(contract),
-      ),
-    ).toEqual([]);
+    for (const surface of [
+      "electron/shared/ipcContract.ts",
+      "electron/preload/index.ts",
+      "src-tauri/crates/grimodex-mcp/src/server.rs",
+    ]) {
+      const source = stripComments(
+        readFileSync(path.join(repo, surface), "utf8"),
+      );
+      for (const command of commands) {
+        const snake = command.replace(
+          /[A-Z]/g,
+          (letter) => `_${letter.toLowerCase()}`,
+        );
+        expect(source, surface).not.toMatch(
+          new RegExp(`\\b(?:${command}|${snake})\\b`),
+        );
+      }
+    }
   });
 });
 

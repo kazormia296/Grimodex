@@ -21,7 +21,7 @@ import {
   listAnnotationsForScene,
   runPostEffect,
 } from "@/features/post-effect/api";
-import { getPromptCatalog } from "@/prompts/index";
+import { loadPostEffectPrompts } from "@/prompts/index";
 import { appendKouetsuGuidance } from "@/features/post-effect/customInstruction";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { applyAnnotationsToEditor } from "@/features/post-effect/applyAnnotationsToEditor";
@@ -99,6 +99,7 @@ export function usePseudoCommentRun({
         customKouetsu,
         { provider: ov.provider, endpointId: ov.endpointId },
       );
+      const prompts = await loadPostEffectPrompts(lang);
       const outcome = await new Promise<{
         ok: boolean;
         e?: PostEffectDoneEvent;
@@ -122,10 +123,7 @@ export function usePseudoCommentRun({
             // custom は区切り行の前 (appendKouetsuGuidance)、READER PERSONA は
             // JSON スキーマの後 (buildPseudoCommentSystemPrompt) に入る。
             system_prompt: buildPseudoCommentSystemPrompt(
-              appendKouetsuGuidance(
-                getPromptCatalog(lang).postEffect.pseudoCommentSystem,
-                customKouetsu,
-              ),
+              appendKouetsuGuidance(prompts.pseudoCommentSystem, customKouetsu),
               brief,
             ),
             persona,

@@ -680,6 +680,10 @@ async fn fetch_anthropic_models(
 /// 一覧の取得用 client。`x-api-key` は独自 header で redirect 越しに別 host へ転送され得る
 /// ので redirect は辿らない（3xx は失敗として予備へ戻る）。
 fn anthropic_models_client() -> reqwest::Client {
+    #[cfg(feature = "local-memory-measurement")]
+    if let Ok(client) = MP10_LOCAL_CLIENT.try_with(Clone::clone) {
+        return client;
+    }
     reqwest::Client::builder()
         .connect_timeout(ANTHROPIC_MODELS_CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
@@ -2862,6 +2866,24 @@ fn log_ai_route(surface: &str, params: &ChatParams<'_>, tool_count: usize) {
     );
 }
 
+#[cfg(feature = "local-memory-measurement")]
+tokio::task_local! { static MP10_LOCAL_CLIENT: reqwest::Client; }
+
+/// The local measurement's test process uses the regular Anthropic adapters, with
+/// one network attempt and no redirect. The handle is scoped to this one future.
+#[cfg(feature = "local-memory-measurement")]
+pub async fn with_mp10_measurement_client<F: std::future::Future>(
+    run: F,
+) -> anyhow::Result<F::Output> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(240))
+        .build()?;
+    Ok(MP10_LOCAL_CLIENT.scope(client, run).await)
+}
+
 pub async fn send_chat(
     params: &ChatParams<'_>,
     messages: &[(&str, &str)],
@@ -2882,6 +2904,8 @@ pub async fn send_chat(
 
     match params.provider {
         AiProvider::Anthropic => {
+            #[cfg(feature = "local-memory-measurement")]
+            let client = MP10_LOCAL_CLIENT.try_with(Clone::clone).unwrap_or(client);
             let body = build_anthropic_chat_body(params, messages, false);
 
             let resp = anthropic_send(
@@ -8657,6 +8681,35 @@ mod tests {
         let models =
             super::anthropic_models_or_fallback(&super::anthropic_models_client(), &url, "k").await;
         assert_eq!(models.len(), super::anthropic_fallback_models().len());
+        Ok(())
+    }
+
+    #[cfg(feature = "local-memory-measurement")]
+    #[tokio::test]
+    async fn mp10_measurement_uses_one_post_for_each_response() -> anyhow::Result<()> {
+        for status in ["200 OK", "307 Temporary Redirect", "429 Too Many Requests"] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let url = format!("http://{}/messages", listener.local_addr()?);
+            let location = url.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await?;
+                let first = read_test_http_head(&mut stream).await?;
+                assert!(first.starts_with("POST /messages "));
+                write_test_http_response(&mut stream, status, &[("Location", &location)], "{}")
+                    .await?;
+                let repeated =
+                    tokio::time::timeout(Duration::from_millis(150), listener.accept()).await;
+                anyhow::ensure!(repeated.is_err(), "unexpected repeated request");
+                Ok::<(), anyhow::Error>(())
+            });
+            let result = super::with_mp10_measurement_client(async {
+                let client = super::MP10_LOCAL_CLIENT.with(Clone::clone);
+                super::anthropic_send(client.post(url).json(&serde_json::json!({})), None).await
+            })
+            .await?;
+            server.await??;
+            assert_eq!(result.is_ok(), status == "200 OK");
+        }
         Ok(())
     }
 

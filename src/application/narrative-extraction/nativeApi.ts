@@ -715,6 +715,68 @@ export async function narrativeExtractionResolveCodexCatalogRevision(
   );
 }
 
+/** 結び方（参照番号ではなく Codex の項目の ID）。 */
+export type CodexCarryoverBinding =
+  | { readonly kind: "create-new" }
+  | { readonly kind: "bind-existing"; readonly entryId: string }
+  | { readonly kind: "unresolved"; readonly entryIds: readonly string[] };
+
+/** 種類（参照番号ではなく slug）。 */
+export type CodexCarryoverType =
+  | { readonly status: "resolved"; readonly slug: string }
+  | { readonly status: "ambiguous"; readonly slugs: readonly string[] }
+  | { readonly status: "unresolved" };
+
+/** 前の構造抽出の解析で作者がした判断 1 件。 */
+export interface CodexCarryoverJudgment {
+  /** 最初の版の形。 */
+  readonly key: {
+    readonly surface: string;
+    readonly binding: CodexCarryoverBinding;
+    readonly type: CodexCarryoverType;
+  };
+  readonly decision: "approved" | "rejected" | "deferred" | "held" | null;
+  /** 直していない欄は無い。 */
+  readonly edits: {
+    readonly canonicalName?: string;
+    readonly summary?: string | null;
+    readonly type?: CodexCarryoverType;
+    readonly aliases?: readonly string[];
+    readonly addSurfaceAlias?: boolean;
+    readonly binding?: CodexCarryoverBinding;
+  };
+  readonly source: {
+    readonly runId: string;
+    readonly proposalId: string;
+    /** 決定も直しも、前の引き継ぎが写したものだけ。 */
+    readonly carried: boolean;
+  };
+}
+
+export interface CodexCarryoverSource {
+  readonly latestRunId: string | null;
+  readonly judgments: readonly CodexCarryoverJudgment[];
+  readonly truncated: boolean;
+}
+
+/**
+ * 同じ作品・同じフォルダの前の解析で作者がした判断を読む（読み取りだけ）。
+ * confirmedRef=nir1-d2a-codex-carryover-read-proposal/1#caller-profile-egress
+ */
+export async function narrativeExtractionCodexCarryoverSource(
+  payload: { readonly projectId: string; readonly folderId: string },
+  binding: NarrativeExtractionWorkspaceBinding,
+): Promise<CodexCarryoverSource> {
+  const workspaceBinding = assertNarrativeExtractionWorkspaceBinding(binding);
+  return invoke<CodexCarryoverSource>(
+    "narrative_extraction_codex_carryover_source",
+    {
+      payload: { projectId: payload.projectId, folderId: payload.folderId },
+      workspaceBinding,
+    },
+  );
+}
+
 export async function narrativeExtractionGetRun(
   payload: RunRefPayload,
 ): Promise<NarrativeExtractionRunProjection> {

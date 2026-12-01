@@ -1,23 +1,62 @@
 import { MemoryStorage, type StorageOrderBy } from "@mastra/core/storage";
+import { parseStoredInstant } from "../../shared/parseStoredInstant.js";
 import type { NapiMemoryBackendLike } from "./napiMemoryBackend.js";
 
-function decode<T>(wire: string): T {
-  const fromWire = (value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map(fromWire);
-    if (value && typeof value === "object") {
-      return Object.fromEntries(
-        Object.entries(value).map(([key, entry]) => [
-          key,
-          (key === "createdAt" || key === "updatedAt") &&
-          typeof entry === "string"
-            ? new Date(entry)
-            : fromWire(entry),
-        ]),
+type RecordKind = "record" | "threads" | "messages" | "observations";
+
+const dateFields: Record<RecordKind, readonly string[]> = {
+  record: ["createdAt", "updatedAt"],
+  threads: ["createdAt", "updatedAt"],
+  messages: ["createdAt"],
+  observations: [
+    "createdAt",
+    "updatedAt",
+    "lastObservedAt",
+    "lastBufferedAtTime",
+  ],
+};
+
+function reviveDates(row: Record<string, unknown>, fields: readonly string[]) {
+  for (const field of fields) {
+    const value = row[field];
+    if (typeof value === "string")
+      row[field] = new Date(
+        parseStoredInstant(value)?.epochMilliseconds ?? value,
       );
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Convert only SDK record timestamps, leaving tool content and metadata as JSON. */
+function decode<T>(wire: string, kind: RecordKind = "record"): T {
+  const result: unknown = JSON.parse(wire);
+  const records =
+    (kind === "messages" || kind === "threads") && isRecord(result)
+      ? result[kind]
+      : result;
+  for (const row of Array.isArray(records) ? records : [records]) {
+    if (!isRecord(row)) continue;
+    reviveDates(row, dateFields[kind]);
+    if (kind === "observations") {
+      for (const flag of [
+        "isObserving",
+        "isReflecting",
+        "isBufferingObservation",
+        "isBufferingReflection",
+      ]) {
+        if (row[flag] === 0 || row[flag] === 1) row[flag] = row[flag] === 1;
+      }
+      if (!Array.isArray(row.bufferedObservationChunks)) continue;
+      for (const chunk of row.bufferedObservationChunks) {
+        if (isRecord(chunk))
+          reviveDates(chunk, ["createdAt", "lastObservedAt"]);
+      }
     }
-    return value;
-  };
-  return fromWire(JSON.parse(wire)) as T;
+  }
+  return result as T;
 }
 
 function unsupported(method: string): Error {
@@ -97,6 +136,7 @@ export class NativeMemoryStorage extends MemoryStorage {
   constructor(
     private readonly backend: NapiMemoryBackendLike,
     private readonly projectId: string,
+    private readonly assertMessagesCanBeSaved?: () => void,
   ) {
     super();
   }
@@ -175,6 +215,7 @@ export class NativeMemoryStorage extends MemoryStorage {
         ...(orderBy === undefined ? {} : { orderBy: nativeOrderBy(orderBy) }),
         ...filter,
       }),
+      "threads",
     );
   }
 
@@ -195,6 +236,7 @@ export class NativeMemoryStorage extends MemoryStorage {
           ? {}
           : { metadata: filter.metadata }),
       }),
+      "messages",
     );
   }
 
@@ -203,10 +245,12 @@ export class NativeMemoryStorage extends MemoryStorage {
   ) {
     return decode<Awaited<ReturnType<MemoryStorage["listMessagesById"]>>>(
       await this.backend.memoryMessageRead({ operation: "byId", ...args }),
+      "messages",
     );
   }
 
   async saveMessages(args: Parameters<MemoryStorage["saveMessages"]>[0]) {
+    this.assertMessagesCanBeSaved?.();
     return decode<Awaited<ReturnType<MemoryStorage["saveMessages"]>>>(
       await this.backend.memoryMessageWrite({
         operation: "save",
@@ -224,6 +268,7 @@ export class NativeMemoryStorage extends MemoryStorage {
           };
         }),
       }),
+      "messages",
     );
   }
 
@@ -233,6 +278,7 @@ export class NativeMemoryStorage extends MemoryStorage {
         operation: "update",
         messages: args.messages.map(({ id, content }) => ({ id, content })),
       }),
+      "messages",
     );
   }
 
@@ -242,15 +288,17 @@ export class NativeMemoryStorage extends MemoryStorage {
     await this.backend.memoryMessageDelete({ messageIds: args[0] });
   }
 
-  async getResourceById(args: Parameters<MemoryStorage["getResourceById"]>[0]) {
-    const resource = decode<
-      Awaited<ReturnType<MemoryStorage["getResourceById"]>>
-    >(
+  async getProjectResource() {
+    return decode<Awaited<ReturnType<MemoryStorage["getResourceById"]>>>(
       await this.backend.memoryResourceRead({
         operation: "get",
         projectId: this.projectId,
       }),
     );
+  }
+
+  async getResourceById(args: Parameters<MemoryStorage["getResourceById"]>[0]) {
+    const resource = await this.getProjectResource();
     return resource?.id === args.resourceId ? resource : null;
   }
 
@@ -424,7 +472,7 @@ export class NativeMemoryStorage extends MemoryStorage {
         resourceId,
         ...(operation === "history" && limit !== undefined ? { limit } : {}),
       })
-      .then((wire) => decode(wire));
+      .then((wire) => decode(wire, "observations"));
   }
 
   private saveObservationalMemory(record: unknown) {
@@ -434,7 +482,7 @@ export class NativeMemoryStorage extends MemoryStorage {
         : record;
     return this.backend
       .memoryObservationalMemoryWrite({ operation: "save", record: value })
-      .then((wire) => decode(wire));
+      .then((wire) => decode(wire, "observations"));
   }
 
   private updateObservationalMemory(args: unknown[], field?: string) {
@@ -446,13 +494,7 @@ export class NativeMemoryStorage extends MemoryStorage {
       fields[field] = value ?? args[1];
     return this.backend
       .memoryObservationalMemoryWrite({ operation: "update", id, fields })
-      .then((wire) => decode(wire));
-  }
-
-  private writeObservationalMemory(request: unknown) {
-    return this.backend
-      .memoryObservationalMemoryWrite(request)
-      .then((wire) => decode(wire));
+      .then((wire) => decode(wire, "observations"));
   }
 
   private async updateObservationalMemoryVoid(
@@ -467,6 +509,6 @@ export class NativeMemoryStorage extends MemoryStorage {
   }
 
   private async writeObservationalMemoryVoid(request: unknown): Promise<void> {
-    await this.writeObservationalMemory(request);
+    JSON.parse(await this.backend.memoryObservationalMemoryWrite(request));
   }
 }

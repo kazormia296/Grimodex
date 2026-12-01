@@ -1,5 +1,12 @@
 import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
 import { invoke } from "@/lib/tauri";
+import type {
+  IdentityCorrectionExtractionApplyItemInput,
+  IdentityCorrectionExtractionApplyResult,
+  IdentityCorrectionRuleReapplyResult,
+  IdentityCorrectionSurfaceInput,
+  IdentityCorrectionSurfaceResolveResult,
+} from "../../../electron/shared/ipcContract";
 
 export type IdentityCorrectionRuleKind =
   | "must-link-surface"
@@ -41,6 +48,37 @@ export interface IdentityCorrectionRuleRevisionRow {
   actor_id: string;
   created_at: string;
   request_id: string;
+}
+
+export function resolveIdentityCorrectionSurfaces(
+  projectId: string,
+  inputs: readonly IdentityCorrectionSurfaceInput[],
+): Promise<IdentityCorrectionSurfaceResolveResult> {
+  return invoke<IdentityCorrectionSurfaceResolveResult>(
+    "identity_correction_resolve_surfaces",
+    { projectId, inputs },
+  );
+}
+
+export function applyIdentityCorrectionExtraction(
+  projectId: string,
+  runId: string,
+  items: readonly IdentityCorrectionExtractionApplyItemInput[],
+): Promise<IdentityCorrectionExtractionApplyResult> {
+  return invoke<IdentityCorrectionExtractionApplyResult>(
+    "identity_correction_extraction_apply",
+    { projectId, runId, items },
+  );
+}
+
+export function reapplyIdentityCorrectionRule(
+  projectId: string,
+  ruleRevisionId: string,
+): Promise<IdentityCorrectionRuleReapplyResult> {
+  return invoke<IdentityCorrectionRuleReapplyResult>(
+    "identity_correction_rule_reapply",
+    { projectId, ruleRevisionId },
+  );
 }
 
 function writePayload(

@@ -267,6 +267,35 @@ fn reject_untrusted_c2zc_boundary(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn reject_native_mastra_turn_data(conn: &Connection) -> anyhow::Result<()> {
+    // Only the Native turn owner admits an M Run and writes its private steps.
+    // Pre-v51 images can contain ordinary message parts without either column.
+    for (table, column, has_rows_sql) in [
+        (
+            "mastra_message_parts",
+            "run_id",
+            "SELECT EXISTS(SELECT 1 FROM mastra_message_parts WHERE run_id IS NOT NULL)",
+        ),
+        (
+            "agent_runs",
+            "mastra_memory_turn",
+            "SELECT EXISTS(SELECT 1 FROM agent_runs WHERE mastra_memory_turn <> 0)",
+        ),
+    ] {
+        let has_column: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            [table, column],
+            |row| row.get(0),
+        )?;
+        if has_column && conn.query_row(has_rows_sql, [], |row| row.get::<_, bool>(0))? {
+            anyhow::bail!(
+                "MASTRA_WEB_EDITOR_HANDOFF_AUTHORITY_REJECTED: '{table}' contains Native-owned M turn data"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn validate_staged_sqlite(path: &Path) -> anyhow::Result<()> {
     let conn = Connection::open_with_flags(
         path,
@@ -274,6 +303,7 @@ fn validate_staged_sqlite(path: &Path) -> anyhow::Result<()> {
     )?;
     harden_untrusted_connection(&conn)?;
     reject_untrusted_c2zc_boundary(&conn)?;
+    reject_native_mastra_turn_data(&conn)?;
     let quick_check: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
     if quick_check != "ok" {
         anyhow::bail!("Web Editor SQLite integrity check failed: {quick_check}");
@@ -512,6 +542,8 @@ fn import_web_editor_workspace_inner(
         anyhow::bail!("Web Editor SQLite integrity check failed: {report}");
     }
     validate_manifest_project(&database, &handoff.project_id, &handoff.title)?;
+    // Check the rows on the schema and indexes that will actually be published.
+    database.with_conn(reject_native_mastra_turn_data)?;
     drop(database);
 
     workspace::ensure_workspace_meta(

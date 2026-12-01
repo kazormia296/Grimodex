@@ -238,3 +238,109 @@ fn schema_47_checkpoint_rejects_missing_mastra_indexes_and_vector_dimensions() {
     })
     .expect("schema 47 rejects missing vector dimension constraint");
 }
+
+#[test]
+fn schema_51_upgrades_history_and_isolates_run_steps() {
+    let db = Database::new(Path::new(":memory:")).expect("open database");
+    db.migrate().expect("create current schema");
+    let history = r#"{"format":2,"parts":[{"type":"text","text":"original"}]}"#;
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "DROP TABLE mastra_message_parts;
+             DROP INDEX idx_agent_runs_step_scope;
+             DROP INDEX idx_chat_sessions_step_scope;
+             DROP TRIGGER mastra_memory_turn_immutable;
+             ALTER TABLE agent_runs DROP COLUMN mastra_memory_turn;
+             CREATE TABLE mastra_message_parts (
+                 message_id TEXT PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,
+                 parts_json TEXT NOT NULL CHECK(json_valid(parts_json))
+             );
+             INSERT INTO projects(id,title) VALUES ('p1','One'), ('p2','Two');
+             INSERT INTO chat_sessions(id,project_id,title) VALUES
+                 ('s1','p1','One'), ('s2','p1','Another'), ('s3','p2','Other project');
+             INSERT INTO chat_messages(id,session_id,role,content) VALUES ('history','s1','assistant','original');
+             INSERT INTO agent_runs(run_id,root_run_id,project_id,chat_session_id,turn_id,route,
+                 origin_user_message_id,model_provider_id,model_id,endpoint_hash,execution_owner,status)
+             VALUES ('old','old','p1','s1','old','mastra','origin','test','model','hash','owner','interrupted');
+             PRAGMA user_version = 50;",
+        )?;
+        conn.execute("INSERT INTO mastra_message_parts VALUES ('history',?1)", [history])?;
+        assert!(!has_current_schema_checkpoint_invariants(conn)?);
+        Ok(())
+    })
+    .expect("prepare v50 fixture");
+    db.migrate().expect("upgrade v50");
+    // A current image may retain the child FK while losing either named
+    // parent key. The full repair must restore the key before older FK checks.
+    for drop_parent_key in [
+        "DROP INDEX idx_agent_runs_step_scope",
+        "DROP INDEX idx_chat_sessions_step_scope",
+    ] {
+        db.with_conn(|conn| {
+            conn.execute_batch(drop_parent_key)?;
+            assert!(!has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })
+        .unwrap();
+        db.migrate().expect("repair v51 FK parent key");
+        db.with_conn(|conn| {
+            assert!(has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })
+        .unwrap();
+    }
+    db.with_conn(|conn| {
+        assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?, 51);
+        assert!(has_current_schema_checkpoint_invariants(conn)?);
+        assert_eq!(conn.query_row(
+            "SELECT parts_json FROM mastra_message_parts WHERE message_id='history' AND run_id IS NULL",
+            [], |r| r.get::<_, String>(0),
+        )?, history);
+
+        assert_eq!(conn.query_row("SELECT mastra_memory_turn FROM agent_runs WHERE run_id='old'", [],
+            |r| r.get::<_, i64>(0))?, 0);
+        assert!(conn.execute("UPDATE agent_runs SET mastra_memory_turn=1 WHERE run_id='old'", []).is_err());
+        for (id, project, session) in [("run", "p1", "s1"), ("mismatched-parent", "p2", "s1")] {
+            conn.execute(
+                "INSERT INTO agent_runs(run_id,root_run_id,project_id,chat_session_id,turn_id,route,
+                    origin_user_message_id,model_provider_id,model_id,endpoint_hash,execution_owner,
+                    status,resumable,not_resumable_reason,mastra_memory_turn)
+                 VALUES (?1,?1,?2,?3,?1,'mastra','origin','test','model','hash','owner',
+                    'interrupted',0,'route_unsupported',1)",
+                params![id, project, session],
+            )?;
+        }
+        assert!(conn.execute("UPDATE agent_runs SET route='legacy' WHERE run_id='run'", []).is_err());
+        assert!(conn.execute("UPDATE agent_runs SET mastra_memory_turn=0 WHERE run_id='run'", []).is_err());
+        conn.execute_batch("SAVEPOINT missing_guard; DROP TRIGGER mastra_memory_turn_immutable;")?;
+        assert!(!has_current_schema_checkpoint_invariants(conn)?);
+        conn.execute_batch("ROLLBACK TO missing_guard; RELEASE missing_guard;")?;
+
+        let step = "INSERT INTO mastra_message_parts
+            (run_id,project_id,chat_session_id,step_number,sdk_message_id,parts_json)
+            VALUES (?1,?2,?3,?4,'history','[]')";
+        conn.execute(step, params!["run", "p1", "s1", 1])?;
+        conn.execute(step, params!["run", "p1", "s1", 2])?;
+        for (run, project, session, number) in [
+            ("run", "p1", "s1", 1),
+            ("missing", "p1", "s1", 3),
+            ("run", "p1", "s2", 3),
+            ("run", "p2", "s3", 3),
+            ("mismatched-parent", "p2", "s1", 3),
+            ("run", "p1", "s1", 0),
+        ] {
+            assert!(conn.execute(step, params![run, project, session, number]).is_err());
+        }
+        assert!(conn.execute("INSERT INTO mastra_message_parts(parts_json) VALUES ('[]')", []).is_err());
+        assert!(conn.execute("UPDATE mastra_message_parts SET run_id='run' WHERE message_id='history'", []).is_err());
+        assert_eq!(conn.query_row(
+            "SELECT count(*) FROM chat_messages m JOIN mastra_message_parts p ON p.message_id=m.id",
+            [], |r| r.get::<_, i64>(0),
+        )?, 1);
+        conn.execute("DELETE FROM agent_runs WHERE run_id='run'", [])?;
+        assert_eq!(count(conn, "SELECT count(*) FROM mastra_message_parts WHERE run_id=?1", "run")?, 0);
+        assert_eq!(count(conn, "SELECT count(*) FROM mastra_message_parts WHERE message_id=?1", "history")?, 1);
+        Ok(())
+    })
+    .expect("enforce scoped run steps independently of history");
+}

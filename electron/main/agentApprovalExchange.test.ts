@@ -14,6 +14,7 @@ import type {
   AgentRunState,
 } from "./agentRunRecorderPort.js";
 import { FakeAgentRunApprovalPort } from "./agentRunApprovalPort.fake.js";
+import type { AgentEventDeleteExpected } from "./agentApprovalProtectedTools.js";
 
 interface TestGrant {
   readonly capability: string;
@@ -594,6 +595,236 @@ describe("agent approval exchange", () => {
     const openApproval = vi.spyOn(f.port, "openApproval");
     void f.exchange.request(f.request);
     await vi.waitFor(() => expect(openApproval).toHaveBeenCalledTimes(1));
+  });
+
+  describe("delete_event expected children", () => {
+    const expected: AgentEventDeleteExpected = {
+      kind: "delete_event",
+      participants: [
+        { codexEntryId: "c1", role: null },
+        { codexEntryId: "c2", role: "" },
+      ],
+      sceneLinks: [
+        { sceneId: "s1", linkIncarnation: "" },
+        { sceneId: "s2", linkIncarnation: "current" },
+      ],
+      effectEventIds: ["e1", "e2"],
+      causeEventIds: ["e2", "e3"],
+    };
+    const target = {
+      ...defaultTarget,
+      summary: "Delete event event-1",
+      expected,
+    };
+    const deleteEvent = {
+      toolName: "delete_event",
+      input: { eventId: "event-1" },
+    };
+    const approve = (f: ReturnType<typeof makeFixture>) =>
+      f.exchange.resolve({
+        interactionId: "interaction-1",
+        senderId: 11,
+        projectId: "project-1",
+        decision: "approved",
+      });
+
+    it("approves an event observed to have no children", async () => {
+      const empty: AgentEventDeleteExpected = {
+        kind: "delete_event",
+        participants: [],
+        sceneLinks: [],
+        effectEventIds: [],
+        causeEventIds: [],
+      };
+      const f = makeFixture({
+        ...deleteEvent,
+        target: { ...target, expected: empty },
+      });
+      await f.appendToolCall();
+      const completion = f.exchange.request(f.request);
+      await f.pendingEntered;
+      approve(f);
+      await expect(completion).resolves.toMatchObject({ kind: "approved" });
+      expect(f.dependencies.prepareCapability).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ expected: empty }),
+      );
+    });
+
+    it("compares all four sets independent of row and field order, retaining the same values for Native", async () => {
+      const reordered = {
+        ...expected,
+        participants: [...expected.participants]
+          .reverse()
+          .map(({ codexEntryId, role }) => ({ role, codexEntryId })),
+        sceneLinks: [...expected.sceneLinks].reverse(),
+        effectEventIds: [...expected.effectEventIds].reverse(),
+        causeEventIds: [...expected.causeEventIds].reverse(),
+      };
+      const f = makeFixture({
+        ...deleteEvent,
+        target,
+        readTarget: vi
+          .fn()
+          .mockReturnValueOnce({ ...target, expected: reordered })
+          .mockReturnValueOnce(target),
+      });
+      await f.appendToolCall();
+      const completion = f.exchange.request(f.request);
+      await f.pendingEntered;
+      approve(f);
+      await expect(completion).resolves.toMatchObject({ kind: "approved" });
+      expect(f.dependencies.prepareCapability).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ expected }),
+      );
+    });
+
+    it.each([
+      [
+        "role",
+        {
+          participants: [
+            { codexEntryId: "c1", role: "" },
+            expected.participants[1]!,
+          ],
+        },
+      ],
+      [
+        "participant membership",
+        { participants: expected.participants.slice(1) },
+      ],
+      [
+        "link incarnation",
+        {
+          sceneLinks: [
+            { sceneId: "s1", linkIncarnation: "new" },
+            expected.sceneLinks[1]!,
+          ],
+        },
+      ],
+      ["scene membership", { sceneLinks: [] }],
+      ["effects", { effectEventIds: ["e2"] }],
+      ["causes", { causeEventIds: ["e1", "e3"] }],
+      [
+        "direction",
+        {
+          effectEventIds: expected.causeEventIds,
+          causeEventIds: expected.effectEventIds,
+        },
+      ],
+    ] as const)(
+      "rejects a change in %s before opening and before issuing",
+      async (_label, change) => {
+        const changed = { ...target, expected: { ...expected, ...change } };
+        const early = makeFixture({
+          ...deleteEvent,
+          target,
+          readTarget: () => changed,
+        });
+        await early.appendToolCall();
+        await expect(early.exchange.request(early.request)).resolves.toEqual({
+          kind: "refused",
+          reason: "target_changed",
+        });
+        expect(early.dependencies.onPending).not.toHaveBeenCalled();
+        const late = makeFixture({
+          ...deleteEvent,
+          target,
+          readTarget: vi
+            .fn()
+            .mockReturnValueOnce(target)
+            .mockReturnValueOnce(changed),
+        });
+        await late.appendToolCall();
+        const completion = late.exchange.request(late.request);
+        await late.pendingEntered;
+        approve(late);
+        await expect(completion).resolves.toEqual({ kind: "superseded" });
+        expect(late.dependencies.prepareCapability).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ["missing role", { participants: [{ codexEntryId: "a" }] }],
+      [
+        "missing incarnation",
+        { sceneLinks: [{ sceneId: "s", linkIncarnation: null }] },
+      ],
+      ["unknown field", { other: [] }],
+      [
+        "unknown link field",
+        { sceneLinks: [{ sceneId: "s", linkIncarnation: "", extra: "" }] },
+      ],
+      ["missing set", { causeEventIds: undefined }],
+      [
+        "duplicate participant",
+        {
+          participants: [
+            { codexEntryId: "c", role: null },
+            { codexEntryId: "c", role: "x" },
+          ],
+        },
+      ],
+      [
+        "duplicate scene",
+        {
+          sceneLinks: [
+            { sceneId: "s", linkIncarnation: "" },
+            { sceneId: "s", linkIncarnation: "x" },
+          ],
+        },
+      ],
+      ["duplicate effect", { effectEventIds: ["e", "e"] }],
+      ["duplicate cause", { causeEventIds: ["e", "e"] }],
+    ] as const)(
+      "refuses an incomplete child observation (%s)",
+      async (_label, fields) => {
+        const malformed = {
+          ...expected,
+          ...fields,
+        } as unknown as AgentEventDeleteExpected;
+        const f = makeFixture({
+          ...deleteEvent,
+          target: { ...target, expected: malformed },
+        });
+        await f.appendToolCall();
+        await expect(f.exchange.request(f.request)).resolves.toMatchObject({
+          kind: "refused",
+        });
+        expect(f.dependencies.onPending).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ["delete_event", null],
+      [
+        "delete_event",
+        {
+          kind: "event_relation",
+          causeVersion: 7,
+          effectVersion: 7,
+          related: true,
+        },
+      ],
+      ["update_event", expected],
+      ["stamp_scene_event", expected],
+      ["add_event_relation", expected],
+    ] as const)(
+      "requires the expected kind specific to %s",
+      async (toolName, wrongExpected) => {
+        const f = makeFixture({
+          toolName,
+          target: { ...target, expected: wrongExpected },
+        });
+        await f.appendToolCall();
+        await expect(f.exchange.request(f.request)).resolves.toEqual({
+          kind: "refused",
+          reason: "version_missing",
+        });
+        expect(f.dependencies.onPending).not.toHaveBeenCalled();
+      },
+    );
   });
 
   it("refuses a stale model baseVersion and tools without a versioned target", async () => {

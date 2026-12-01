@@ -82,7 +82,7 @@ async function waitForNewBackup(backend, workspace, before, timeoutMs = 30000) {
   throw new Error(`automatic backup was not created within ${timeoutMs}ms`);
 }
 
-async function writeBackupViaTrustedOpen(backend, workspace, path) {
+async function createAutomaticBackup(backend, workspace) {
   const before = new Set(
     JSON.parse(await backend.listBackups()).map(({ fileName }) => fileName),
   );
@@ -94,7 +94,11 @@ async function writeBackupViaTrustedOpen(backend, workspace, path) {
   };
   await backend.saveGlobalSettings(settings);
   await backend.openWorkspace(workspace);
-  const created = await waitForNewBackup(backend, workspace, before);
+  return waitForNewBackup(backend, workspace, before);
+}
+
+async function writeBackupViaTrustedOpen(backend, workspace, path) {
+  const created = await createAutomaticBackup(backend, workspace);
   const compressed = readFileSync(join(workspace, "backups", created.fileName));
   writeFileSync(
     path,
@@ -285,6 +289,121 @@ test("restoreBackupは.db.gzを展開してroundtripする", async (t) => {
 
   await fixture.backend.restoreBackup(backupName);
   assert.equal(await readVersion(fixture.backend), "gz-v1");
+});
+
+test("automatic backup restores working memory, observations and the linked vector", async (t) => {
+  const fixture = makeFixture("mastra-memory");
+  const { backend, workspace } = fixture;
+  t.after(async () => {
+    try {
+      await backend.shutdownWorkspaceLifecycle();
+    } finally {
+      fixture.cleanup();
+    }
+  });
+  await backend.openWorkspace(workspace);
+  const projectId = "default-project";
+  const resourceId = projectId;
+  const threadId = "backup-thread";
+  const messageId = "backup-message";
+  const indexName = "backup-index";
+  const createdAt = "2026-11-30T00:00:00.000Z";
+  await backend.memoryResourceWrite({
+    operation: "save",
+    id: resourceId,
+    projectId,
+    workingMemory: "Write in the first person.",
+  });
+  await backend.memoryThreadWrite({
+    operation: "save",
+    thread: { id: threadId, resourceId, title: "The crossing" },
+  });
+  await backend.memoryMessageWrite({
+    operation: "save",
+    messages: [
+      {
+        id: messageId,
+        threadId,
+        role: "user",
+        createdAt,
+        content: { text: "A ferry arrives." },
+      },
+    ],
+  });
+  await backend.memoryObservationalMemoryWrite({
+    operation: "save",
+    record: {
+      id: "backup-observation",
+      resourceId,
+      threadId,
+      createdAt,
+      updatedAt: createdAt,
+      originType: "initial",
+      generationCount: 0,
+      activeObservations: "The ferry has arrived.",
+      observedMessageIds: [messageId],
+    },
+  });
+  await backend.memoryVectorCreateIndex(indexName, 2);
+  const metadata = { messageId };
+  await backend.memoryVectorUpsert(indexName, [
+    {
+      id: "ferry",
+      vector: [0, 1],
+      metadata,
+      messageId,
+      projectId,
+    },
+  ]);
+
+  async function readMemory() {
+    const resource = JSON.parse(
+      await backend.memoryResourceRead({ operation: "get", projectId }),
+    );
+    const observation = JSON.parse(
+      await backend.memoryObservationalMemoryRead({
+        operation: "get",
+        threadId,
+        resourceId,
+      }),
+    );
+    const vectors = JSON.parse(
+      await backend.memoryVectorQuery(indexName, [0, 1], 1),
+    );
+    return { workingMemory: resource.workingMemory, observation, vectors };
+  }
+  const original = await readMemory();
+  assert.equal(original.workingMemory, "Write in the first person.");
+  assert.equal(
+    original.observation.activeObservations,
+    "The ferry has arrived.",
+  );
+  assert.deepEqual(original.observation.observedMessageIds, [messageId]);
+  assert.deepEqual(original.vectors, [
+    { id: "ferry", score: 1, metadata, messageId },
+  ]);
+  const backup = await createAutomaticBackup(backend, workspace);
+
+  await backend.memoryResourceWrite({
+    operation: "update",
+    id: resourceId,
+    workingMemory: null,
+  });
+  await backend.memoryObservationalMemoryWrite({
+    operation: "clear",
+    threadId,
+    resourceId,
+  });
+  await backend.memoryVectorDelete(indexName, "ferry");
+  assert.deepEqual(await readMemory(), {
+    workingMemory: null,
+    observation: null,
+    vectors: [],
+  });
+
+  const result = JSON.parse(await backend.restoreBackup(backup.fileName));
+  assert.equal(result.status, "restored");
+  assert.deepEqual(await readMemory(), original);
 });
 
 test("traversalと破損backupは現行DBを変更しない", async (t) => {

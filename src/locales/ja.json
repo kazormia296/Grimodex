@@ -2386,6 +2386,15 @@
       "staleBind": "結び先が編集されたため、今の版で承認し直してください",
       "staleBindTargetMissing": "結び先の Entry が見つかりません。この結び付けは取り込めないので、却下してください",
       "errorSave": "承認の保存に失敗しました",
+      "sourceStale": "解析の後に本文か Codex が変わったため、保存できませんでした。もう一度「解析」してください。",
+      "carryover": {
+        "mark": "前の解析から引き継ぎ",
+        "applied": "前の解析の判断を {{count}} 件引き継ぎました。",
+        "skipped": "{{count}} 件は、同じ提案が無いか中身が変わったため、引き継いでいません。",
+        "failed": "{{count}} 件は、保存できなかったか、別名の安全確認を通らなかったため、引き継いでいません。",
+        "truncated": "古い解析の判断は一部引き継いでいません。",
+        "unavailable": "前の解析の判断を引き継げませんでした。"
+      },
       "applyExcluded": "{{count}} 件の結び付け（{{names}}）は、承認の後に結び先が変わったため取り込まず、保留に戻しました。構造抽出を開き直すと、今の版で承認し直せます",
       "boundList": {
         "title": "一括で通した結び付け（{{count}}）",
@@ -2477,7 +2486,8 @@
         "details": "詳細",
         "selectProposal": "提案を選択してください",
         "appliedReadonly": "適用済みのため編集できません",
-        "alreadySatisfiedReadonly": "既存Relationと一致するため編集できません"
+        "alreadySatisfiedReadonly": "既存Relationと一致するため編集できません",
+        "saveFailed": "関係の保存に失敗しました"
       },
       "relationCard": {
         "directionality": { "directed": "一方向", "symmetric": "双方向" },
@@ -3934,6 +3944,9 @@
   "editor": {
     "placeholder": "ここに書き始める…",
     "loadingContent": "読み込み中…",
+    "detailUnreadable": "この本文は詳細欄で表示できないため、ここでは編集できません",
+    "stickyRestoreFailed": "一部の付箋を元に戻せませんでした",
+    "linearBlockedUnsaved": "保存できていない本文があるため、リニア表示に切り替えませんでした。",
     "beat": {
       "label": "Beat",
       "collapse": "折りたたむ",
@@ -4329,8 +4342,16 @@
     "accept": "反映",
     "reject": "破棄",
     "generateFailed": "生成に失敗しました",
+    "splitStartFailed": {
+      "changed": "本文や選択範囲、編集状態が変わったため、AIの差分を開始できませんでした",
+      "busy": "別のAI差分が進行中のため、開始できませんでした",
+      "composition": "文字変換が続いているため、AIの差分を開始できませんでした",
+      "save": "左右の画面の保存が終わらなかったため、AIの差分を開始できませんでした"
+    },
     "proposalAlreadyFinalized": "このAI提案は別の経路で処理済みだったため、古いプレビューを閉じました",
     "pendingBlocked": "未確定のAI生成があります。Tab で反映 / Esc で破棄してから操作できます",
+    "peerLocked": "AI の差分を表示している間は、こちらでは編集できません",
+    "unplacedBeatsLocked": "AI の差分を表示している間は、左右どちらでも未配置ビートを編集できません",
     "additionalPrompt": "追加の指示（省略可）",
     "commands": {
       "continue": {

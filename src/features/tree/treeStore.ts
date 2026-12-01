@@ -42,6 +42,11 @@ import {
 } from "@/application/tree/deleteTreeSubtree";
 import { requestOpenEditorDocument } from "@/application/editor/editorNavigationRegistry";
 import {
+  createOwnerStickyMemory,
+  toDatabaseTreeKey,
+  treeStickyKeys,
+} from "@/features/editor/stickies/ownerStickyMemory";
+import {
   getCurrentWorkspaceIdentity,
   isCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
@@ -1356,6 +1361,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       );
     };
     let forwardReceipt: ReturnType<typeof api.treeWriteReceipt>;
+    const stickies = createOwnerStickyMemory(projectId);
     return createTreeNode(
       { nodeType, parentId, afterId, title, interaction },
       {
@@ -1380,12 +1386,12 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           forwardReceipt = api.treeWriteReceipt(created);
           return toNodeData(created);
         },
-        deletePersisted: (id) =>
-          api
-            .deleteNode(id, projectId, {
-              writeContext: api.historyWriteContext("undo", forwardReceipt),
-            })
-            .then(() => {}),
+        deletePersisted: async (id) => {
+          await stickies.capture(id, treeStickyKeys(id));
+          await api.deleteNode(id, projectId, {
+            writeContext: api.historyWriteContext("undo", forwardReceipt),
+          });
+        },
         recreatePersisted: async (node) => {
           const recreated = await api.createNode(
             {
@@ -1402,6 +1408,7 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
               writeContext: api.historyWriteContext("redo", forwardReceipt),
             },
           );
+          await stickies.restore(node.id);
           return toNodeData(recreated);
         },
         tryAcquireCreationAuthority: tryAcquireTreeCreationAuthority,
@@ -1534,13 +1541,18 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
 
   async deleteNode(id) {
     let forwardReceipt: ReturnType<typeof api.treeWriteReceipt>;
+    const stickies = createOwnerStickyMemory(get().projectId);
     await deleteTreeSubtree(id, {
       guardPending: guardInlineAiPending,
       tryAcquireNavigationAuthority: tryAcquireTreeNavigationAuthority,
       getNodes: () => get().nodes,
       getActiveSceneId: () => get().activeSceneId,
       loadSceneContent: (nodeId) => api.loadSceneContent(nodeId),
-      loadRestoreSnapshot: (nodeId) => api.loadTreeNodeRestoreSnapshot(nodeId),
+      // Undo のために削除の直前に読むもの。付箋は削除の cascade で消える。
+      loadRestoreSnapshot: async (nodeId) => {
+        await stickies.capture(nodeId, treeStickyKeys(nodeId));
+        return api.loadTreeNodeRestoreSnapshot(nodeId);
+      },
       deletePersisted: async (nodeId) => {
         const replaying = useGlobalHistoryStore.getState().isReplaying;
         const receipt = await api.deleteNode(nodeId, get().projectId, {
@@ -1625,6 +1637,10 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             fields.locationId = created.locationId ?? null;
           }
         }
+        await stickies.restore(
+          node.id,
+          fields.sourceUri === null ? toDatabaseTreeKey : undefined,
+        );
         return fields;
       },
       applyNodes: (nodes, activeSceneId) =>

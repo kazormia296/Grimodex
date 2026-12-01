@@ -41,15 +41,14 @@ import type {
   AgentSend,
   AgentWireToolDefinition,
 } from "./agentWire.js";
-import type {
-  NapiMemoryBackendLike,
-  NapiMemoryVectorBackendLike,
-} from "./napiMemoryBackend.js";
+import type { ScopedMemoryBackend } from "./napiMemoryBackend.js";
+import { createDurableMemorySteps } from "./durableMemorySteps.js";
 import { NativeMemoryStorage } from "./nativeMemoryStorage.js";
 import { NativeMemoryVector } from "./nativeMemoryVector.js";
 import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "../../shared/mastraWriteToolDefinitions.js";
 
 export type { MastraAgentToolBinding } from "./agentToolAdapter.js";
+export type { MemoryRuntimeOwner } from "./memoryRuntimeOwner.js";
 
 /** M4 read and MP-5 UI tools; the bundle test pins these names to shared definitions. */
 export const MASTRA_AGENT_TOOL_ALLOWLIST: readonly string[] = Object.freeze([
@@ -115,8 +114,10 @@ export interface MastraAgentTurnInput {
   }[];
   /** Omitted while flag M is closed; supplied only by its journey seam. */
   readonly memory?: {
-    readonly backend: NapiMemoryBackendLike & NapiMemoryVectorBackendLike;
+    readonly backend: ScopedMemoryBackend;
     readonly projectId: string;
+    readonly chatSessionId: string;
+    readonly durableRun?: { readonly runId: string; readonly turnId: string };
   };
   /** renderer が解決した route（`AgentRoute` と同形）。 */
   readonly route: AgentRoute;
@@ -219,30 +220,14 @@ function createMastraLogger(sink: MastraAgentLogSink): MastraLogger {
 }
 
 /** M4 turn tools の Agent を作る。workspace・skills・mcp・browser は渡さない。 */
-function createAgent(
+async function createAgent(
   model: ConstructorParameters<typeof Agent>[0]["model"],
   instructions: string,
   logger: MastraLogger,
   tools?: ReturnType<typeof createMastraAgentTools>,
   memoryInput?: MastraAgentTurnInput["memory"],
+  assertMessagesCanBeSaved?: () => void,
 ) {
-  const memory = memoryInput
-    ? new Memory({
-        storage: new MastraCompositeStore({
-          id: `grimodex-memory:${memoryInput.projectId}`,
-          domains: {
-            memory: new NativeMemoryStorage(
-              memoryInput.backend,
-              memoryInput.projectId,
-            ),
-          },
-        }),
-        vector: new NativeMemoryVector(
-          memoryInput.backend,
-          memoryInput.projectId,
-        ),
-      })
-    : undefined;
   const config: ConstructorParameters<typeof Agent>[0] = {
     id: "grimodex-main-agent",
     name: "grimodex-main-agent",
@@ -253,10 +238,43 @@ function createAgent(
     errorProcessorDefaults: AGENT_NO_RETRY_CONFIG.errorProcessorDefaults,
     tools: tools ?? {},
   };
-  if (memory) config.memory = memory;
+  let threadOptions: { memory?: { thread: string; resource: string } } = {};
+  if (memoryInput) {
+    const { backend, projectId, chatSessionId } = memoryInput;
+    const storage = new NativeMemoryStorage(
+      backend,
+      projectId,
+      assertMessagesCanBeSaved,
+    );
+    const resource = await storage.getProjectResource();
+    const thread =
+      resource &&
+      (await storage.getThreadById({
+        threadId: chatSessionId,
+        resourceId: resource.id,
+      }));
+    if (!thread) throw new Error("MASTRA_AGENT_MEMORY_THREAD_UNAVAILABLE");
+    config.memory = new Memory({
+      // The closed-M journey exercises session history only.
+      options: {
+        generateTitle: false,
+        semanticRecall: false,
+        observationalMemory: false,
+        workingMemory: { enabled: false },
+      },
+      storage: new MastraCompositeStore({
+        id: `grimodex-memory:${projectId}`,
+        domains: { memory: storage },
+      }),
+      vector: new NativeMemoryVector(backend, projectId),
+    });
+    threadOptions = {
+      memory: { thread: thread.id, resource: thread.resourceId },
+    };
+  }
   const agent = new Agent(config);
   agent.__setLogger(logger);
-  return agent;
+  return { agent, threadOptions };
 }
 
 export function createMastraAgentRuntime(
@@ -265,6 +283,18 @@ export function createMastraAgentRuntime(
   const logger = createMastraLogger(options.log ?? (() => undefined));
   return {
     async runTurn(input) {
+      const memory = input.memory;
+      const steps =
+        memory?.durableRun &&
+        createDurableMemorySteps(
+          memory.backend,
+          {
+            ...memory.durableRun,
+            projectId: memory.projectId,
+            chatSessionId: memory.chatSessionId,
+          },
+          input.signal,
+        );
       const bindings = input.bindings ?? [];
       const bindingNames = bindings.map(({ name }) => name);
       assertAgentToolsAllowed(bindingNames);
@@ -321,6 +351,7 @@ export function createMastraAgentRuntime(
               isTurnStopped: input.isTurnStopped,
               onToolStart: input.onToolStart,
               onToolResult: input.onToolResult,
+              onSourceBasis: steps?.recordSource,
             })
           : undefined;
       const { model } = createAgentLanguageModel({
@@ -328,19 +359,40 @@ export function createMastraAgentRuntime(
         audit: input.audit,
         originalTools: toolDefinitions,
         prepareSend,
-        assertSendAllowed: input.assertSendAllowed,
-        observeResponse: input.observeResponse,
+        assertSendAllowed: steps
+          ? async (context) => {
+              steps.assertReady();
+              await input.assertSendAllowed?.(context);
+            }
+          : input.assertSendAllowed,
+        observeResponse: steps
+          ? (response) => {
+              steps.observeResponse(response);
+              input.observeResponse?.(response);
+            }
+          : input.observeResponse,
       });
-      const agent = createAgent(
+      let messages = input.messages;
+      if (input.memory) {
+        input.signal.throwIfAborted();
+        const current = messages.at(-1);
+        if (current?.role !== "user")
+          throw new Error("MASTRA_AGENT_MEMORY_USER_MESSAGE_REQUIRED");
+        // Mastra reads the previous turns from the bound thread.
+        messages = [current];
+      }
+      const { agent, threadOptions } = await createAgent(
         model,
         input.instructions,
         logger,
         tools,
         input.memory,
+        steps?.assertReady,
       );
       assertAgentToolsAllowed(Object.keys(await agent.listTools()));
+      if (input.memory) input.signal.throwIfAborted();
       await agent.generate(
-        input.messages.map(
+        messages.map(
           (
             message,
           ):
@@ -352,6 +404,13 @@ export function createMastraAgentRuntime(
         ),
         {
           ...AGENT_CALL_OPTIONS,
+          ...threadOptions,
+          ...(steps && memory?.durableRun
+            ? {
+                runId: memory.durableRun.runId,
+                onIterationComplete: steps.finish,
+              }
+            : {}),
           maxSteps:
             bindings.length === 0
               ? 1
@@ -366,6 +425,7 @@ export function createMastraAgentRuntime(
           }),
         },
       );
+      steps?.assertReady();
     },
   };
 }

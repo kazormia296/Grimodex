@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 50,
+  "schemaVersion": 51,
   "tables": {
     "ab_comparison_runs": {
       "kind": "table",
@@ -376,6 +376,13 @@
           "default": null,
           "primaryKey": 0
         },
+        "mastra_memory_turn": {
+          "ordinal": 32,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": "0",
+          "primaryKey": 0
+        },
         "model_id": {
           "ordinal": 8,
           "declaredType": "TEXT",
@@ -533,7 +540,7 @@
         }
       ],
       "uniqueConstraints": [],
-      "createSql": "CREATE TABLE agent_runs ( run_id TEXT PRIMARY KEY NOT NULL, root_run_id TEXT NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, chat_session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE, turn_id TEXT NOT NULL, route TEXT NOT NULL, origin_user_message_id TEXT NOT NULL, model_provider_id TEXT NOT NULL, model_id TEXT NOT NULL, endpoint_hash TEXT NOT NULL, execution_owner TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('running','waiting_user','waiting_approval','finalizing','interrupted','completed','failed','cancelled','discarded')), terminal_reason TEXT, interrupt_reason TEXT, resumable INTEGER NOT NULL DEFAULT 1 CHECK(resumable IN (0,1)), not_resumable_reason TEXT, version INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0), resume_block_detail TEXT, resume_blocked_at TEXT, finalizing_target_status TEXT, finalizing_target_reason TEXT, origin_assistant_message_id TEXT, activity_at TEXT NOT NULL DEFAULT (datetime('now')), created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), audit_execution_ids TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(audit_execution_ids) AND json_type(audit_execution_ids) = 'array'), continuation_of TEXT, task_id TEXT, checkpoint TEXT, checkpoint_step INTEGER NOT NULL DEFAULT 0 CHECK(checkpoint_step >= 0), checkpoint_digest TEXT, tool_call_ledger TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(tool_call_ledger) AND json_type(tool_call_ledger) = 'array'), CHECK ((resumable = 1 AND not_resumable_reason IS NULL) OR (resumable = 0 AND not_resumable_reason IS NOT NULL)), CHECK ( (status = 'completed' AND terminal_reason IS NOT NULL AND terminal_reason IN ('completed','limit_tokens','output_truncated','context_window_exceeded')) OR (status = 'failed' AND terminal_reason IS NOT NULL AND terminal_reason IN ('provider_error','record_failed','timeout')) OR (status = 'cancelled' AND terminal_reason IS NOT NULL AND terminal_reason IN ('user_stop','policy_revoked','license_restricted','permission_denied','authority_lost','resume_unsupported')) OR (status = 'discarded' AND terminal_reason IS NOT NULL AND terminal_reason IN ('discarded_by_author','superseded_by_new_turn')) OR (status NOT IN ('completed','failed','cancelled','discarded') AND terminal_reason IS NULL) ), CHECK (status != 'finalizing' OR (finalizing_target_status IS NOT NULL AND finalizing_target_reason IS NOT NULL AND origin_assistant_message_id IS NOT NULL)), CHECK ((finalizing_target_status IS NULL) = (finalizing_target_reason IS NULL)) )"
+      "createSql": "CREATE TABLE agent_runs ( run_id TEXT PRIMARY KEY NOT NULL, root_run_id TEXT NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, chat_session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE, turn_id TEXT NOT NULL, route TEXT NOT NULL, origin_user_message_id TEXT NOT NULL, model_provider_id TEXT NOT NULL, model_id TEXT NOT NULL, endpoint_hash TEXT NOT NULL, execution_owner TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('running','waiting_user','waiting_approval','finalizing','interrupted','completed','failed','cancelled','discarded')), terminal_reason TEXT, interrupt_reason TEXT, resumable INTEGER NOT NULL DEFAULT 1 CHECK(resumable IN (0,1)), not_resumable_reason TEXT, version INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0), resume_block_detail TEXT, resume_blocked_at TEXT, finalizing_target_status TEXT, finalizing_target_reason TEXT, origin_assistant_message_id TEXT, activity_at TEXT NOT NULL DEFAULT (datetime('now')), created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), audit_execution_ids TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(audit_execution_ids) AND json_type(audit_execution_ids) = 'array'), continuation_of TEXT, task_id TEXT, checkpoint TEXT, checkpoint_step INTEGER NOT NULL DEFAULT 0 CHECK(checkpoint_step >= 0), checkpoint_digest TEXT, tool_call_ledger TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(tool_call_ledger) AND json_type(tool_call_ledger) = 'array'), mastra_memory_turn INTEGER NOT NULL DEFAULT 0 CHECK(mastra_memory_turn IN (0,1) AND (mastra_memory_turn=0 OR route='mastra')), CHECK ((resumable = 1 AND not_resumable_reason IS NULL) OR (resumable = 0 AND not_resumable_reason IS NOT NULL)), CHECK ( (status = 'completed' AND terminal_reason IS NOT NULL AND terminal_reason IN ('completed','limit_tokens','output_truncated','context_window_exceeded')) OR (status = 'failed' AND terminal_reason IS NOT NULL AND terminal_reason IN ('provider_error','record_failed','timeout')) OR (status = 'cancelled' AND terminal_reason IS NOT NULL AND terminal_reason IN ('user_stop','policy_revoked','license_restricted','permission_denied','authority_lost','resume_unsupported')) OR (status = 'discarded' AND terminal_reason IS NOT NULL AND terminal_reason IN ('discarded_by_author','superseded_by_new_turn')) OR (status NOT IN ('completed','failed','cancelled','discarded') AND terminal_reason IS NULL) ), CHECK (status != 'finalizing' OR (finalizing_target_status IS NOT NULL AND finalizing_target_reason IS NOT NULL AND origin_assistant_message_id IS NOT NULL)), CHECK ((finalizing_target_status IS NULL) = (finalizing_target_reason IS NULL)) )"
     },
     "ai_audit_events": {
       "kind": "table",
@@ -7218,6 +7225,13 @@
     "mastra_message_parts": {
       "kind": "table",
       "columns": {
+        "chat_session_id": {
+          "ordinal": 4,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
         "message_id": {
           "ordinal": 0,
           "declaredType": "TEXT",
@@ -7231,11 +7245,89 @@
           "notNull": true,
           "default": null,
           "primaryKey": 0
+        },
+        "project_id": {
+          "ordinal": 3,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "run_id": {
+          "ordinal": 2,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "sdk_message_id": {
+          "ordinal": 6,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "step_number": {
+          "ordinal": 5,
+          "declaredType": "INTEGER",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
         }
       },
       "foreignKeys": [
         {
           "id": 0,
+          "sequence": 0,
+          "table": "chat_sessions",
+          "from": "chat_session_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        },
+        {
+          "id": 0,
+          "sequence": 1,
+          "table": "chat_sessions",
+          "from": "project_id",
+          "to": "project_id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        },
+        {
+          "id": 1,
+          "sequence": 0,
+          "table": "agent_runs",
+          "from": "run_id",
+          "to": "run_id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        },
+        {
+          "id": 1,
+          "sequence": 1,
+          "table": "agent_runs",
+          "from": "project_id",
+          "to": "project_id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        },
+        {
+          "id": 1,
+          "sequence": 2,
+          "table": "agent_runs",
+          "from": "chat_session_id",
+          "to": "chat_session_id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        },
+        {
+          "id": 2,
           "sequence": 0,
           "table": "chat_messages",
           "from": "message_id",
@@ -7245,8 +7337,15 @@
           "match": "NONE"
         }
       ],
-      "uniqueConstraints": [],
-      "createSql": "CREATE TABLE mastra_message_parts ( message_id TEXT PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE, parts_json TEXT NOT NULL CHECK(json_valid(parts_json)) )"
+      "uniqueConstraints": [
+        {
+          "columns": [
+            "run_id",
+            "step_number"
+          ]
+        }
+      ],
+      "createSql": "CREATE TABLE mastra_message_parts ( message_id TEXT PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE, parts_json TEXT NOT NULL CHECK(json_valid(parts_json)), run_id TEXT, project_id TEXT, chat_session_id TEXT, step_number INTEGER, sdk_message_id TEXT, UNIQUE(run_id, step_number), FOREIGN KEY(run_id, project_id, chat_session_id) REFERENCES agent_runs(run_id, project_id, chat_session_id) ON DELETE CASCADE, FOREIGN KEY(chat_session_id, project_id) REFERENCES chat_sessions(id, project_id) ON DELETE CASCADE, CHECK ( (message_id IS NOT NULL AND run_id IS NULL AND project_id IS NULL AND chat_session_id IS NULL AND step_number IS NULL AND sdk_message_id IS NULL) OR (message_id IS NULL AND run_id IS NOT NULL AND project_id IS NOT NULL AND chat_session_id IS NOT NULL AND typeof(step_number) = 'integer' AND step_number >= 1 AND sdk_message_id IS NOT NULL AND length(trim(sdk_message_id)) > 0) ) )"
     },
     "mastra_observational_memory": {
       "kind": "table",
@@ -15733,6 +15832,26 @@
       ],
       "createSql": "CREATE INDEX idx_agent_runs_project_id ON agent_runs(project_id)"
     },
+    "idx_agent_runs_step_scope": {
+      "table": "agent_runs",
+      "unique": true,
+      "partial": false,
+      "columns": [
+        {
+          "ordinal": 0,
+          "column": "run_id"
+        },
+        {
+          "ordinal": 1,
+          "column": "project_id"
+        },
+        {
+          "ordinal": 2,
+          "column": "chat_session_id"
+        }
+      ],
+      "createSql": "CREATE UNIQUE INDEX idx_agent_runs_step_scope ON agent_runs(run_id, project_id, chat_session_id)"
+    },
     "idx_ai_audit_scope_execution": {
       "table": "ai_audit_events",
       "unique": false,
@@ -16132,6 +16251,22 @@
         }
       ],
       "createSql": "CREATE INDEX idx_chat_sessions_snippet_anchor ON chat_sessions(project_id, snippet_anchor_id)"
+    },
+    "idx_chat_sessions_step_scope": {
+      "table": "chat_sessions",
+      "unique": true,
+      "partial": false,
+      "columns": [
+        {
+          "ordinal": 0,
+          "column": "id"
+        },
+        {
+          "ordinal": 1,
+          "column": "project_id"
+        }
+      ],
+      "createSql": "CREATE UNIQUE INDEX idx_chat_sessions_step_scope ON chat_sessions(id, project_id)"
     },
     "idx_chat_summaries_generation": {
       "table": "chat_summaries",
@@ -17556,6 +17691,38 @@
         }
       ],
       "createSql": "CREATE INDEX idx_mastra_observational_memory_thread ON mastra_observational_memory(thread_id, updated_at)"
+    },
+    "idx_mastra_parts_step_sdk": {
+      "table": "mastra_message_parts",
+      "unique": false,
+      "partial": true,
+      "columns": [
+        {
+          "ordinal": 0,
+          "column": "sdk_message_id"
+        },
+        {
+          "ordinal": 1,
+          "column": "run_id"
+        }
+      ],
+      "createSql": "CREATE INDEX idx_mastra_parts_step_sdk ON mastra_message_parts(sdk_message_id, run_id) WHERE run_id IS NOT NULL"
+    },
+    "idx_mastra_parts_step_session": {
+      "table": "mastra_message_parts",
+      "unique": false,
+      "partial": true,
+      "columns": [
+        {
+          "ordinal": 0,
+          "column": "chat_session_id"
+        },
+        {
+          "ordinal": 1,
+          "column": "project_id"
+        }
+      ],
+      "createSql": "CREATE INDEX idx_mastra_parts_step_session ON mastra_message_parts(chat_session_id, project_id) WHERE chat_session_id IS NOT NULL"
     },
     "idx_narrative_application_contributions_application": {
       "table": "narrative_application_contributions",
@@ -19868,6 +20035,7 @@
     "identity_lineage_mappings_immutable_update": "CREATE TRIGGER identity_lineage_mappings_immutable_update BEFORE UPDATE ON identity_lineage_mappings BEGIN SELECT RAISE(ABORT, 'ERM_IDENTITY_LINEAGE_MAPPING_IMMUTABLE'); END",
     "identity_lineage_operations_immutable_update": "CREATE TRIGGER identity_lineage_operations_immutable_update BEFORE UPDATE ON identity_lineage_operations BEGIN SELECT RAISE(ABORT, 'ERM_IDENTITY_LINEAGE_OPERATION_IMMUTABLE'); END",
     "identity_lineage_reference_assignments_immutable_update": "CREATE TRIGGER identity_lineage_reference_assignments_immutable_update BEFORE UPDATE ON identity_lineage_reference_assignments BEGIN SELECT RAISE(ABORT, 'ERM_IDENTITY_LINEAGE_REFERENCE_ASSIGNMENT_IMMUTABLE'); END",
+    "mastra_memory_turn_immutable": "CREATE TRIGGER mastra_memory_turn_immutable BEFORE UPDATE OF mastra_memory_turn ON agent_runs WHEN NEW.mastra_memory_turn <> OLD.mastra_memory_turn BEGIN SELECT RAISE(ABORT, 'Mastra memory admission is immutable'); END",
     "narrative_application_compensation_guard": "CREATE TRIGGER narrative_application_compensation_guard BEFORE INSERT ON narrative_proposal_applications WHEN (NEW.application_kind = 'normal' AND NEW.compensates_application_id IS NOT NULL) OR (NEW.application_kind = 'compensation' AND NEW.compensates_application_id IS NULL) BEGIN SELECT RAISE(ABORT, 'NEX_APPLICATION_COMPENSATION_SHAPE_INVALID'); END",
     "narrative_application_immutable_delete": "CREATE TRIGGER narrative_application_immutable_delete BEFORE DELETE ON narrative_proposal_applications BEGIN SELECT RAISE(ABORT, 'NEX_IMMUTABLE_APPLICATION'); END",
     "narrative_application_immutable_update": "CREATE TRIGGER narrative_application_immutable_update BEFORE UPDATE ON narrative_proposal_applications BEGIN SELECT RAISE(ABORT, 'NEX_IMMUTABLE_APPLICATION'); END",

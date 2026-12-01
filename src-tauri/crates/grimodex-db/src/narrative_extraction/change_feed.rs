@@ -2179,6 +2179,20 @@ fn ensure_feed_object_project_scope(
             anyhow::ensure!(exists, "Narrative Change Feed rule does not exist in project");
             None
         }
+        "identity-correction-application" => {
+            let application_id = identity("applicationId")?;
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM identity_correction_applications
+                 WHERE project_id = ?1 AND id = ?2)",
+                params![project_id, application_id],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                exists,
+                "Narrative Change Feed identity-correction application does not exist in project"
+            );
+            None
+        }
         "codex-relation" => Some((
             "SELECT project_id FROM codex_relations WHERE id = ?1",
             identity("relationId")?,
@@ -3751,6 +3765,7 @@ pub(crate) fn object_key_identity_field(kind: &str) -> anyhow::Result<&'static s
         "chronicle-event" => "eventId",
         "codex-entry" => "entryId",
         "identity-correction-rule" => "ruleId",
+        "identity-correction-application" => "applicationId",
         "codex-relation" => "relationId",
         "codex-phase" => "phaseId",
         "codex-detail-definition" => "definitionId",

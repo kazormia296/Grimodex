@@ -107,6 +107,7 @@ import {
   type MainAgentAuditSink,
 } from "./mastra/agentAuditSink.js";
 import { projectAiChatPolicyAllows } from "./mastraChatPolicy.js";
+import type { MastraMemoryRunLookup } from "./agentRunRecorder.js";
 import type {
   AgentAuditCompletion,
   AgentAuditRequest,
@@ -119,6 +120,8 @@ import type {
 import type {
   MastraAgentRuntime,
   MastraAgentRuntimeModule,
+  MastraAgentTurnInput,
+  MemoryRuntimeOwner,
 } from "./mastra/agentRuntime.js";
 import type {
   MastraAgentTurnSender,
@@ -251,6 +254,9 @@ export interface MastraTurnProfile {
 export type MastraTurnBackend = NapiBackendLike;
 
 export interface MastraTurnOwnerOptions {
+  /** Main's optional M journey participant. The app does not supply it while M is closed. */
+  readonly memoryOwner?: MemoryRuntimeOwner;
+  readonly memoryRunRecorder?: MastraMemoryRunLookup;
   /** Whether the journey seam opened Main's gate. A closed owner loads nothing. */
   readonly open: boolean;
   readonly backend: MastraTurnBackend | null;
@@ -286,6 +292,7 @@ export interface MastraTurnOwnerOptions {
     response: AgentWireResponse,
     backend: MastraTurnBackend,
     callerIdentity: unknown,
+    deferActivation?: (activate: () => void) => void,
   ) => Promise<unknown>;
   readonly agentAuthorityRequestId?: (
     toolName: string,
@@ -296,7 +303,9 @@ export interface MastraTurnOwnerOptions {
     command: string,
     payload: CommandArgs,
     senderId: number,
-  ) => CommandArgs | null;
+    backend: MastraTurnBackend,
+    identity: MainIssuedCallerIdentity,
+  ) => CommandArgs | null | Promise<CommandArgs | null>;
   readonly sendWriteCompleted?: (
     webContentsId: number,
     payload: unknown,
@@ -373,6 +382,8 @@ export interface MastraTurnOwner {
 // The turn table.
 // ---------------------------------------------------------------------------
 
+type MemoryRunWait = "waiting_user" | "waiting_approval";
+
 interface Turn {
   readonly turnId: string;
   readonly sender: MastraTurnSender;
@@ -390,7 +401,8 @@ interface Turn {
   readonly writerSessionId: string;
   readonly currentSceneId: string | null;
   readonly chatMessageId: string;
-  readonly identity: unknown;
+  readonly identity: MainIssuedCallerIdentity;
+  readonly assertCurrentMemoryRun?: (waiting?: MemoryRunWait) => void;
   readonly controller: AbortController;
   sink: MainAgentAuditSink;
   handle: MainAgentAuditHandle | null;
@@ -689,14 +701,15 @@ export function createMastraTurnOwner(
     !turn.finished || turn.forcedCause !== null || turn.nativeInFlight > 0;
 
   /**
-   * The reads Native still holds, over `turns`: `settled` resolves once every
-   * turn has none left (never rejects). `release` takes the waiters out and
+   * The reads Native still holds and the optional memory participant. The read wait
+   * ends once each covered turn has none left. `release` takes the waiters out and
    * resolves it, for a wait the bound cut (an unsettled read would otherwise
    * leave one waiter behind per wait).
    */
-  const readDrains = (
+  const nativeCommandDrains = (
     turns: Turn[],
   ): { settled: Promise<void>; release: () => void } => {
+    const memoryDrain = options.memoryOwner?.waitForIdle();
     const waiters: { turn: Turn; resolve: () => void }[] = [];
     const settled = Promise.all(
       turns.map((turn) =>
@@ -709,8 +722,11 @@ export function createMastraTurnOwner(
       ),
     ).then(() => undefined);
     return {
-      settled,
+      settled: memoryDrain
+        ? Promise.all([settled, memoryDrain.settled]).then(() => undefined)
+        : settled,
       release: () => {
+        memoryDrain?.release();
         for (const { turn, resolve } of waiters) {
           turn.readIdleWaiters = turn.readIdleWaiters.filter(
             (waiter) => waiter !== resolve,
@@ -783,6 +799,11 @@ export function createMastraTurnOwner(
     }
   };
 
+  const assertActionLive = (turn: Turn): void => {
+    assertLive(turn);
+    turn.assertCurrentMemoryRun?.();
+  };
+
   // -------------------------------------------------------------------------
   // The turn's reads (DR-MP4-5, W11): the hooks `runNativeRead` puts around a
   // Native read. Nothing connects a read to a turn yet; tests use `readHooks`.
@@ -831,8 +852,10 @@ export function createMastraTurnOwner(
   const assertTurnAuthority = async (
     turn: Turn,
     backend: MastraTurnBackend,
+    waiting?: MemoryRunWait,
   ): Promise<void> => {
     assertLive(turn);
+    turn.assertCurrentMemoryRun?.(waiting);
     const rawPolicy = await runNativeRead(
       () =>
         backend.dbExecute(
@@ -848,6 +871,7 @@ export function createMastraTurnOwner(
       },
     );
     assertLive(turn);
+    turn.assertCurrentMemoryRun?.(waiting);
     if (!projectAiChatPolicyAllows(rawPolicy)) {
       turn.userStop = true;
       turn.cancelObserved = true;
@@ -864,7 +888,7 @@ export function createMastraTurnOwner(
     const inner = turn.sink;
     return {
       async begin(request: AgentAuditRequest) {
-        assertLive(turn);
+        assertActionLive(turn);
         const begun = inner.begin(request).then((handle) => {
           // Set inside the chain: a forced abort waiting for this begin sees it.
           turn.handle = handle;
@@ -877,7 +901,7 @@ export function createMastraTurnOwner(
         return handle;
       },
       async dispatched(handle) {
-        assertLive(turn);
+        assertActionLive(turn);
         await inner.dispatched(handle);
       },
       async complete(handle, completion: AgentAuditCompletion) {
@@ -914,7 +938,7 @@ export function createMastraTurnOwner(
     capabilities: Map<string, AgentWireCapabilityGrant>,
   ): AgentSend => {
     return async (args: AgentWireArgs) => {
-      assertLive(turn);
+      assertActionLive(turn);
       // Native does not take the caller identity here: a legacy permit, and the
       // identity was checked just above (DR-MP3-5). Never forwarded.
       const { callerIdentity: _identity, ...nativeArgs } = args;
@@ -944,6 +968,10 @@ export function createMastraTurnOwner(
       pending.then(settled, settled);
       const raw = await pending;
       const response = JSON.parse(raw) as AgentWireResponse;
+      if (turn.assertCurrentMemoryRun) assertActionLive(turn);
+      // An M run can change while the issuer reads policy for each tool. Keep
+      // these grants inactive until the whole response is back in this turn.
+      const pendingGrants: Array<() => void> = [];
       const withCapabilities = options.issueWriteCapabilities
         ? await options.issueWriteCapabilities(
             turn.senderId,
@@ -951,8 +979,13 @@ export function createMastraTurnOwner(
             response,
             backend,
             turn.identity,
+            turn.assertCurrentMemoryRun
+              ? (activate) => pendingGrants.push(activate)
+              : undefined,
           )
         : response;
+      if (turn.assertCurrentMemoryRun) assertActionLive(turn);
+      for (const activate of pendingGrants) activate();
       const issued = (withCapabilities as AgentWireResponse)
         .agentAuthorityCapabilities;
       const writeToolNames = new Set<string>(MASTRA_AGENT_WRITE_TOOL_NAMES);
@@ -1057,6 +1090,7 @@ export function createMastraTurnOwner(
     if (questionsByRequest.has(payload.requestId)) {
       throw new Error("MASTRA_AGENT_TURN_QUESTION_ID_COLLISION");
     }
+    turn.assertCurrentMemoryRun?.();
 
     let pending!: PendingQuestion;
     const result = new Promise<MastraAgentTurnUiToolResult>(
@@ -1120,7 +1154,16 @@ export function createMastraTurnOwner(
     try {
       const backend = options.backend;
       if (!backend) throw new Error("IPC_BACKEND_UNAVAILABLE: dbExecute");
-      await assertTurnAuthority(pending.turn, backend);
+      // The recorder can legitimately be waiting for this exact interaction.
+      const waiting =
+        pending.toolName === "ask_user"
+          ? "waiting_user"
+          : pending.toolName === "apply_ai_tree_plan" ||
+              pending.toolName === "propose_scene_body"
+            ? "waiting_approval"
+            : undefined;
+      await assertTurnAuthority(pending.turn, backend, waiting);
+      pending.turn.assertCurrentMemoryRun?.(waiting);
     } catch (error) {
       if (questionsByRequest.get(pending.requestId) !== pending) {
         return { status: "refused", reason: "no-pending" };
@@ -1207,7 +1250,8 @@ export function createMastraTurnOwner(
     request: MastraAgentTurnStartRequest,
   ): MastraAgentTurnStartResult | null => {
     const { sender } = context;
-    if (switchDepth > 0) return refusal("busy");
+    if (switchDepth > 0 || options.memoryOwner?.accepting === false)
+      return refusal("busy");
     if (
       attached.has(request.turnId) ||
       bySession.has(sessionKeyOf(sender.id, request.chatSessionId)) ||
@@ -1328,7 +1372,31 @@ export function createMastraTurnOwner(
       expectedWorkspacePath: workspacePath,
       randomUUID,
     });
+    const memoryRunRecorder = options.memoryOwner && options.memoryRunRecorder;
+    const memoryRunKey = {
+      senderId: sender.id,
+      operationId: request.turnId,
+      projectId: request.projectId,
+      chatSessionId: request.chatSessionId,
+      assistantMessageId: request.chatMessageId,
+    };
+    const memoryRunId = memoryRunRecorder?.resolveMastraMemoryRun(memoryRunKey);
+    if (memoryRunRecorder && !memoryRunId)
+      throw new Error("MASTRA_MEMORY_RUN_MISMATCH");
     const turn: Turn = {
+      assertCurrentMemoryRun: memoryRunRecorder
+        ? (waiting) => {
+            if (
+              turn.finished ||
+              attached.get(turn.turnId) !== turn ||
+              memoryRunRecorder.resolveMastraMemoryRun(
+                memoryRunKey,
+                waiting,
+              ) !== memoryRunId
+            )
+              throw new Error("MASTRA_MEMORY_RUN_MISMATCH");
+          }
+        : undefined,
       turnId: request.turnId,
       sender,
       senderId: sender.id,
@@ -1339,7 +1407,7 @@ export function createMastraTurnOwner(
       writerSessionId: request.writerSessionId,
       currentSceneId: request.currentSceneId,
       chatMessageId: request.chatMessageId,
-      identity: callerIdentity,
+      identity: callerIdentity as MainIssuedCallerIdentity,
       controller: new AbortController(),
       sink,
       handle: null,
@@ -1546,7 +1614,7 @@ export function createMastraTurnOwner(
             args: unknown,
             { toolCallId }: { toolCallId: string },
           ) => {
-            assertLive(turn);
+            assertActionLive(turn);
             const grant = writeCapabilities.get(toolCallId);
             writeCapabilities.delete(toolCallId);
             if (!grant || !options.issueWriteCapabilities) {
@@ -1602,7 +1670,9 @@ export function createMastraTurnOwner(
                 const content = result.content as Record<string, unknown>;
                 const targetId = ["createdIds", "movedIds", "renamedIds"]
                   .flatMap((key) =>
-                    Array.isArray(content?.[key]) ? content[key] as unknown[] : [],
+                    Array.isArray(content?.[key])
+                      ? (content[key] as unknown[])
+                      : [],
                   )
                   .find((id): id is string => typeof id === "string");
                 sendWriteCompleted(turn.senderId, {
@@ -1671,13 +1741,17 @@ export function createMastraTurnOwner(
               mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
               agentAuthorityCapability: grant.capability,
             };
-            const bound = options.bindWriteCapability(
+            turn.assertCurrentMemoryRun?.();
+            const bound = await options.bindWriteCapability(
               command,
               payload,
               turn.senderId,
+              backend,
+              turn.identity,
             );
             if (!bound)
               throw new Error("MASTRA_AGENT_WRITE_CAPABILITY_INVALID");
+            assertActionLive(turn);
             const content = await spec.run(
               backend,
               { payload: bound },
@@ -1724,7 +1798,7 @@ export function createMastraTurnOwner(
         ...uiToolBindings,
         ...writeToolBindings,
       ];
-      const run = runtime.runTurn({
+      const runtimeInput: MastraAgentTurnInput = {
         instructions: split.instructions,
         messages: split.messages,
         route: request.route as unknown as AgentRoute,
@@ -1734,6 +1808,7 @@ export function createMastraTurnOwner(
         audit: guardedSink(turn),
         assertSendAllowed: async ({ sendIndex }) => {
           await assertTurnAuthority(turn, backend);
+          turn.assertCurrentMemoryRun?.();
           const prepared = preparedSendProgress;
           if (prepared?.sendIndex !== sendIndex) {
             throw new Error("MASTRA_AGENT_SEND_PROGRESS_MISSING");
@@ -1754,7 +1829,7 @@ export function createMastraTurnOwner(
         isTurnStopped: () => {
           if (turn.finished) return true;
           try {
-            assertLive(turn);
+            assertActionLive(turn);
             return false;
           } catch {
             return true;
@@ -1767,6 +1842,7 @@ export function createMastraTurnOwner(
         prepareSend: (auditRequest, ctx) => {
           if (ctx.sendIndex > 0 && turn.userStop)
             throw new MastraAgentLoopStopped();
+          turn.assertCurrentMemoryRun?.();
 
           let messages = auditRequest.messages;
           const limitReason = getAgentLimitReason(loopState);
@@ -1972,7 +2048,29 @@ export function createMastraTurnOwner(
           }
         },
         signal: turn.controller.signal,
-      });
+      };
+      const run = (() => {
+        if (!options.memoryOwner) return runtime.runTurn(runtimeInput);
+        return options.memoryOwner.withTurn(
+          () => {
+            assertReadLive(turn);
+            turn.assertCurrentMemoryRun?.();
+          },
+          (backend) =>
+            runtime.runTurn({
+              ...runtimeInput,
+              memory: {
+                backend,
+                projectId: turn.projectId,
+                chatSessionId: turn.chatSessionId,
+                ...(memoryRunId
+                  ? { durableRun: { runId: memoryRunId, turnId: turn.turnId } }
+                  : {}),
+              },
+            }),
+          () => options.profile.isIssuedCallerIdentity(turn.identity),
+        );
+      })();
       // A turn the owner stopped waiting on keeps running in the background
       // until its send settles; its late rejection is dropped.
       run.catch(() => undefined);
@@ -2113,8 +2211,9 @@ export function createMastraTurnOwner(
       // Admission first, and for good (a restricted or unavailable profile
       // does not reopen until the process restarts).
       closed ??= "profile";
+      options.memoryOwner?.close();
       const turns = coveredTurns();
-      if (turns.length === 0) return;
+      if (turns.length === 0 && !options.memoryOwner?.inFlight) return;
       const inNative = turns.some((turn) => turn.nativeInFlight > 0);
       const terminals = turns
         .filter(needsAbort)
@@ -2128,16 +2227,18 @@ export function createMastraTurnOwner(
       // bound (no timer here): a read that never settles ends as the gate's
       // participant timeout, the same fail-closed end as a terminal that never
       // lands. `Promise.all` keeps a failed terminal failing the quiesce.
-      const drains = readDrains(turns);
+      const drains = nativeCommandDrains(turns);
       profileDrains.add(drains.release);
       try {
         await Promise.all([...terminals, drains.settled]);
       } finally {
+        drains.release();
         profileDrains.delete(drains.release);
       }
     },
 
     forceStopForProfileEgress() {
+      options.memoryOwner?.close();
       for (const turn of attachedTurns()) void forceAbort(turn, "restricted");
       // The gate's bound ran out: its wait is over, so the read waiters go too.
       for (const release of [...profileDrains]) release();
@@ -2145,20 +2246,22 @@ export function createMastraTurnOwner(
 
     async quiesceForWorkspaceSwitch() {
       switchDepth += 1;
+      const resumeMemory = options.memoryOwner?.beginSwitch();
       let resumed = false;
       const lease: MastraTurnSwitchLease = {
         async resume() {
           if (resumed) return;
           resumed = true;
           switchDepth = Math.max(0, switchDepth - 1);
+          resumeMemory?.();
         },
       };
       const turns = coveredTurns();
-      if (turns.length === 0) return lease;
+      if (turns.length === 0 && !options.memoryOwner?.inFlight) return lease;
       const terminals = turns
         .filter(needsAbort)
         .map((turn) => forceAbort(turn, "workspace-switch"));
-      const drains = readDrains(turns);
+      const drains = nativeCommandDrains(turns);
       let timer: ReturnType<typeof setTimeout> | null = null;
       const bound = new Promise<"timeout">((resolve) => {
         timer = setTimeout(() => resolve("timeout"), forcedBoundMs);
@@ -2185,19 +2288,20 @@ export function createMastraTurnOwner(
     shutdown() {
       if (shutdownPromise !== null) return shutdownPromise;
       closed = "quit";
+      options.memoryOwner?.close();
       shutdownPromise = (async () => {
         let timer: ReturnType<typeof setTimeout> | null = null;
-        let drains: ReturnType<typeof readDrains> | null = null;
+        let drains: ReturnType<typeof nativeCommandDrains> | null = null;
         try {
           const turns = coveredTurns();
-          if (turns.length === 0) return;
+          if (turns.length === 0 && !options.memoryOwner?.inFlight) return;
           const terminals = turns.filter(needsAbort).map((turn) =>
             forceAbort(turn, "quit").then(
               () => undefined,
               () => undefined,
             ),
           );
-          drains = readDrains(turns);
+          drains = nativeCommandDrains(turns);
           const bound = new Promise<void>((resolve) => {
             timer = setTimeout(resolve, quitBoundMs);
           });
@@ -2225,6 +2329,7 @@ export function createMastraTurnOwner(
       }
       // Only a replaced identity ends a turn (a lifecycle event that changes
       // nothing does not): the profile gate has already observed the event.
+      options.memoryOwner?.observeWorkspaceChange();
       for (const turn of attachedTurns()) {
         if (!options.profile.isIssuedCallerIdentity(turn.identity)) {
           void forceAbort(turn, "workspace-switch");

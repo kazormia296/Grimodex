@@ -8,6 +8,10 @@ import { isBeatType, type BeatType } from "./beatTypes";
 import { getPromptCatalog } from "@/prompts/index";
 import i18next from "@/lib/i18n";
 import {
+  blockUnplacedBeatEditing,
+  waitForUnplacedBeatUnlock,
+} from "../inlineAi/inlineAiPeerGuard";
+import {
   assertAiOperationAuthorityCurrent,
   captureAiOperationAuthority,
 } from "@/features/ai-audit/projectScope";
@@ -75,6 +79,11 @@ export async function generateBeatsFromSynopsis(
     return true;
   };
   if (stopped()) return;
+  // 分割表示で AI の差分が出ている間は始めない。
+  if (blockUnplacedBeatEditing(sceneId)) {
+    callbacks?.onDone?.();
+    return;
+  }
   const auditAuthority = captureAiOperationAuthority(state.projectId, sceneId);
 
   const projectTitle = useWorkspaceStore.getState().activeWorkspaceName ?? "";
@@ -113,6 +122,8 @@ export async function generateBeatsFromSynopsis(
     return;
   }
 
+  // 生成の間に差分が出たら、結果を捨てずに差分が終わってから足す。
+  await waitForUnplacedBeatUnlock(sceneId);
   assertAiOperationAuthorityCurrent(
     auditAuthority,
     useTreeStore.getState().projectId,

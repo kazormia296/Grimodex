@@ -1,3 +1,4 @@
+import { parseStoredInstant } from "../../parseStoredInstant.js";
 import { Temporal } from "./temporal.js";
 
 export { Temporal } from "./temporal.js";
@@ -5,20 +6,6 @@ export { Temporal } from "./temporal.js";
 export type InstantInput = string | number | Date | Temporal.Instant;
 
 const ISO_DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-const SQLITE_UTC_TIMESTAMP_PATTERN =
-  /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?)$/;
-
-/**
- * SQLite の `datetime('now')` が返すタイムゾーンなし文字列だけを UTC とみなす。
- * その他の文字列は Temporal の RFC 3339 / ISO 8601 パーサーへそのまま渡す。
- */
-function normalizeInstantString(value: string): string {
-  const trimmed = value.trim();
-  const sqliteTimestamp = SQLITE_UTC_TIMESTAMP_PATTERN.exec(trimmed);
-  return sqliteTimestamp
-    ? `${sqliteTimestamp[1]}T${sqliteTimestamp[2]}Z`
-    : trimmed;
-}
 
 /** DB・IPC のプリミティブ値を Temporal.Instant へ変換する共通境界。 */
 export function instantFrom(input: InstantInput): Temporal.Instant | null {
@@ -35,10 +22,7 @@ export function instantFrom(input: InstantInput): Temporal.Instant | null {
         : null;
     }
 
-    if (typeof input === "string") {
-      const normalized = normalizeInstantString(input);
-      return normalized.length > 0 ? Temporal.Instant.from(normalized) : null;
-    }
+    if (typeof input === "string") return parseStoredInstant(input);
 
     return Temporal.Instant.from(input);
   } catch {

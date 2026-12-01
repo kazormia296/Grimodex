@@ -26,10 +26,19 @@ const h = vi.hoisted(() => ({
   toastError: vi.fn(),
 }));
 
-vi.mock("@/features/agent-writes/proseStagingStore", () => ({
-  useProseStagingStore: (selector: (s: unknown) => unknown) =>
-    selector({ pending: null, clear: h.clear, enqueue: h.enqueue }),
-}));
+vi.mock("@/features/agent-writes/proseStagingStore", () => {
+  const getState = () => ({
+    pending: null,
+    clear: h.clear,
+    enqueue: h.enqueue,
+  });
+  return {
+    useProseStagingStore: Object.assign(
+      (selector: (s: unknown) => unknown) => selector(getState()),
+      { getState },
+    ),
+  };
+});
 vi.mock("@/features/agent-writes/prose", () => ({
   loadLatestProposedProse: h.loadLatestProposedProse,
   agentAcceptProseStage: h.agentAcceptProseStage,
@@ -53,9 +62,15 @@ vi.mock("@/features/agent-writes/autoAcceptGate", () => ({
 vi.mock("@/features/project/projectStore", () => ({
   getCurrentProjectId: () => "proj-1",
 }));
-vi.mock("@/features/editor/inlineAi/inlineAiStore", () => ({
-  useInlineAiStore: { getState: () => ({ status: "idle" }) },
-}));
+vi.mock("@/features/editor/inlineAi/inlineAiStore", () => {
+  const getState = () => ({ status: "idle" });
+  return {
+    useInlineAiStore: Object.assign(
+      (selector: (s: unknown) => unknown) => selector(getState()),
+      { getState },
+    ),
+  };
+});
 
 import { useAgentProseStaging } from "./useAgentProseStaging";
 

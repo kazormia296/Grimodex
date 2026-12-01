@@ -86,9 +86,49 @@ describe("NativeMemoryVector", () => {
       ["describeIndex", "p1:memory"],
       ["update", "p1:memory", "v1", undefined, { tag: "x" }],
       ["delete", "p1:memory", "v1"],
-      ["deleteMany", "p1:memory", { messageIds: ["m1"] }],
+      ["deleteMany", "p1:memory", { message_ids: ["m1"] }],
       ["deleteIndex", "p1:memory"],
     ]);
+  });
+
+  it("refuses filtered queries before reading from Native", async () => {
+    const { vector, calls } = mockVector();
+    const query = { indexName: "memory", queryVector: [1, 0] };
+    const thread = { thread_id: "t1" };
+    const resource = { resource_id: "p1" };
+    for (const filter of [thread, resource, { $and: [thread, resource] }]) {
+      await expect(vector.query({ ...query, filter })).rejects.toThrow(
+        "Mastra vector query filters are unsupported",
+      );
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it.each([undefined, null, {}])(
+    "queries the project index with the empty filter %j",
+    async (filter) => {
+      const { vector, calls } = mockVector();
+      await expect(
+        vector.query({ indexName: "memory", queryVector: [0, 1], filter }),
+      ).resolves.toMatchObject([{ id: "v1" }]);
+      expect(calls).toEqual([["query", "p1:memory", [0, 1], 10]]);
+    },
+  );
+
+  it("refuses deletion when Native cannot apply the full selector", async () => {
+    const { vector, calls } = mockVector();
+    const byMessage = { message_id: { $in: ["m1"] } };
+    for (const selector of [
+      { ids: { message_ids: ["m1"] } as unknown as string[] },
+      { ids: ["v1"], filter: byMessage },
+      { filter: { ...byMessage, thread_id: "t2" } },
+      { filter: { message_id: { $in: ["m1"], $ne: "m1" } } },
+    ]) {
+      await expect(
+        vector.deleteVectors({ indexName: "memory", ...selector }),
+      ).rejects.toThrow("requires ids or message_id.$in");
+    }
+    expect(calls).toEqual([]);
   });
 
   it("keeps an InMemory comparison frame for vector upsert, query, and delete", async () => {

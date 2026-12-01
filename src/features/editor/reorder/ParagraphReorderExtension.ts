@@ -3,6 +3,7 @@ import { Plugin, PluginKey } from "@tiptap/pm/state";
 import type { EditorState } from "@tiptap/pm/state";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { getCurrentProjectLanguage } from "@/features/project/projectStore";
+import { isEditorLockedByInlineAiPeer } from "../inlineAi/inlineAiPeerGuard";
 import type { ReorderGranularity } from "./types";
 import { resolveSelectionUnits } from "./selectionUnit";
 import { getSelectionFlatRange } from "./reorderUnits";
@@ -114,6 +115,7 @@ function performUnitSwap(
 }
 
 function swapWithFlash(editor: Editor, dir: -1 | 1): boolean {
+  if (isEditorLockedByInlineAiPeer(editor)) return false;
   const language = getCurrentProjectLanguage();
   const granularity = effectiveGranularity(editor.state, language);
 
@@ -169,7 +171,8 @@ export const ParagraphReorderExtension = Extension.create({
     return {
       swapUnitUpInner:
         () =>
-        ({ state, tr, dispatch }) => {
+        ({ editor, state, tr, dispatch }) => {
+          if (isEditorLockedByInlineAiPeer(editor)) return false;
           const language = getCurrentProjectLanguage();
           const granularity = effectiveGranularity(state, language);
           const bunsetsuUnits =
@@ -217,7 +220,8 @@ export const ParagraphReorderExtension = Extension.create({
         },
       swapUnitDownInner:
         () =>
-        ({ state, tr, dispatch }) => {
+        ({ editor, state, tr, dispatch }) => {
+          if (isEditorLockedByInlineAiPeer(editor)) return false;
           const language = getCurrentProjectLanguage();
           const granularity = effectiveGranularity(state, language);
           const bunsetsuUnits =

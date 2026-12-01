@@ -17,6 +17,11 @@ pub mod c2zc_restore_fixture;
 pub mod change_feed;
 mod chronicle_approval_date;
 mod chronicle_operations;
+mod codex_carryover;
+pub use codex_carryover::{
+    narrative_extraction_codex_carryover_source, CodexCarryoverSourcePayload,
+    CodexCarryoverSourceResult,
+};
 mod codex_operations;
 mod codex_snapshots;
 mod codex_undo;
@@ -36,6 +41,8 @@ mod foreshadow_operations;
 mod foreshadow_undo;
 mod inbox_read_model;
 mod incremental_freshness;
+mod identity_correction_apply;
+mod identity_correction_reapply;
 mod legacy_backfill;
 pub mod maintenance_contracts;
 mod maintenance_lifecycle;
@@ -550,6 +557,15 @@ pub use models::{
     SaveProposalSetPayload, TrustedHumanDerivationScope, TrustedRevealBasis, TrustedScopeBoundary,
     TrustedScopeInterval, TrustedUnresolvedConstraint, UndoCommitPayload,
     VerifyNarrativeDependencyGraphPayload,
+};
+pub use identity_correction_apply::{
+    identity_correction_extraction_apply,
+    identity_correction_extraction_apply_with_control,
+    IdentityCorrectionExtractionApplyPayload,
+};
+pub use identity_correction_reapply::{
+    identity_correction_rule_reapply, identity_correction_rule_reapply_with_control,
+    IdentityCorrectionRuleReapplyCounts, IdentityCorrectionRuleReapplyPayload,
 };
 pub use repository::ensure_test_schema;
 pub use scope_authority_runtime::{

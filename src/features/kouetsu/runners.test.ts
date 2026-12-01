@@ -74,16 +74,14 @@ vi.mock("@/features/project/projectStore", () => ({
   getCurrentProjectLanguage: () => "ja",
 }));
 vi.mock("@/prompts/index", () => ({
-  getPromptCatalog: () => ({
-    postEffect: {
-      typoSystem: "TYPO",
-      reviewSystem: "REVIEW",
-      consistencySystem: "CONS",
-      intraSystem: "INTRA",
-      metaStructureSystem: "META",
-      timelineConsistencySystem: "TIMELINE",
-      intentDriftSystem: "INTENT",
-    },
+  loadPostEffectPrompts: async () => ({
+    typoSystem: "TYPO",
+    reviewSystem: "REVIEW",
+    consistencySystem: "CONS",
+    intraSystem: "INTRA",
+    metaStructureSystem: "META",
+    timelineConsistencySystem: "TIMELINE",
+    intentDriftSystem: "INTENT",
   }),
 }));
 vi.mock("@/features/post-effect/customInstruction", () => ({

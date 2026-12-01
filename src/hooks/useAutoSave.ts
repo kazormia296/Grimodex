@@ -35,6 +35,8 @@ export interface AutoSaveSaveOptions extends QuiescenceProviderFlushOptions {
    * 外部置換の lease への入場拒否の silent retry は、この保存でだけ許される。
    */
   background?: boolean;
+  /** Recheck split-scene admission at the actual save capture point. */
+  canSaveBeforeInlineAi?: () => boolean;
 }
 
 /**
@@ -59,6 +61,7 @@ export const SILENT_RETRY_WARN_MS = 10_000;
  */
 export interface AutoSaveFlushOptions extends QuiescenceProviderFlushOptions {
   editorStaysOpen?: boolean;
+  canSaveBeforeInlineAi?: () => boolean;
 }
 
 export interface AutoSave {
@@ -410,11 +413,13 @@ export function createAutoSave(
 
   async function runSave(
     label: "save" | "flush",
+    canSaveBeforeInlineAi?: () => boolean,
   ): Promise<"done" | "retry" | "defer"> {
     try {
       const options: AutoSaveSaveOptions = {
         ...(preexistingDraftPermit ? { preexistingDraft: true } : {}),
         ...(label === "save" ? { background: true } : {}),
+        ...(canSaveBeforeInlineAi ? { canSaveBeforeInlineAi } : {}),
       };
       if (Object.keys(options).length > 0) {
         await saveFn(options);
@@ -430,7 +435,8 @@ export function createAutoSave(
     } catch (e) {
       // 背景の保存だけが受ける「失敗ではない」2 つ。toast も lastFailed も無しで、
       // dirty（pending）を維持して後で再試行する。flush は従来どおり失敗として伝える。
-      if (label === "save") {
+      // 分割ペインの AI 開始前 flush も延期できる。その場合、最終判定が再試行を決める。
+      if (label === "save" || canSaveBeforeInlineAi) {
         // T0 より前に返る延期（伏線 mark の更新が変換中）。短い間隔で張り直す。
         if (e instanceof SaveDeferredError) {
           noteSilentOutcome("save-defer");
@@ -438,7 +444,7 @@ export function createAutoSave(
         }
         // 保存中に打った分の追従保存が、外部置換の lease に当たった。
         // lease が外れるまで通常の debounce で再試行する（競合の案内が本文を守る）。
-        if (e instanceof DocumentMutationLeaseActiveError) {
+        if (label === "save" && e instanceof DocumentMutationLeaseActiveError) {
           noteSilentOutcome("lease-retry");
           return "retry";
         }
@@ -481,6 +487,7 @@ export function createAutoSave(
   async function drain(
     label: "save" | "flush",
     singlePass = false,
+    canSaveBeforeInlineAi?: () => boolean,
   ): Promise<void> {
     let runs = 0;
     while (pending) {
@@ -510,7 +517,7 @@ export function createAutoSave(
       // schedule / flush まで自動再試行しない。
       pending = false;
       const epochAtStart = cancelEpoch;
-      const outcome = await runSave(label);
+      const outcome = await runSave(label, canSaveBeforeInlineAi);
       if (outcome !== "done") {
         // 失敗ではなく「今は保存しない」。dirty を戻して通常の経路（startDrain の
         // finally）に timer を張らせる。drain は pending=false にしてから呼ぶので、
@@ -538,12 +545,13 @@ export function createAutoSave(
   function startDrain(
     label: "save" | "flush",
     singlePass = false,
+    canSaveBeforeInlineAi?: () => boolean,
   ): Promise<void> {
     if (inFlight) return inFlight;
     // drain の開始を microtask へ送ってから inFlight を公開する。saveFn が
     // 同期的に schedule しても「idle」と誤認して timer を作らない。
     const run = Promise.resolve()
-      .then(() => drain(label, singlePass))
+      .then(() => drain(label, singlePass, canSaveBeforeInlineAi))
       .finally(() => {
         if (inFlight !== run) return;
         inFlight = null;
@@ -667,7 +675,7 @@ export function createAutoSave(
         // 1 回再試行する。再失敗は runSave からそのまま伝播する。
         if (!pending && lastFailed) pending = true;
         clearTimer();
-        await startDrain("flush", singlePass);
+        await startDrain("flush", singlePass, options?.canSaveBeforeInlineAi);
         // editor を閉じない flush は、今の snapshot を保存したらそこで返す。窓内の入力
         // （pending）は startDrain の finally が通常の debounce の timer に載せている。
         // ここで loop に戻ると先頭の clearTimer が timer を消し、即時に反復してしまう。

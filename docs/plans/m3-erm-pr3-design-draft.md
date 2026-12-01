@@ -33,6 +33,7 @@ Status: 草稿（起案者 WrokLayer/M3、2026-11-27）。ADR 015（Proposed）�
 - 1 つの表記が複数の場面に出るときは、場面ごとに当てる（場面の規則は作品全体の規則に優先する。ADR 015 §1）。場面で結果が分かれたら、提案を 1 つの結び付けに強制せず、確認待ちに残す（ADR 015 §5）。
 - 当たる規則：後継の無い active の revision で、同じ作品、指す項目が今もあるもの。消えた項目・別の作品の規則は当たらない（数えて返す）。
 - 競合：同じ優先度で別の項目を指す `must-link-surface`／`preferred-binding`、`cannot-link-entries` に反する結び付けは、勝者を選ばず「競合」として返す。
+- 【11-28 の改め】2 本目で当てるのは `must-link-surface` だけ（§11）。
 - `cannot-link-entries`・`suppressed-merge-candidate` は「同一人物・別名の候補」を出す所に当てる。今の製品では候補画面の AI 判定（`candidateJudgment.ts` の `aliasOfId`）が該当する【要確認：これを PR 3 に含めるか、PR 2 の統合の候補と一緒にするか】。
 - `preferred-canonical-name` は表示名の提案にだけ使い、照合には使わない。
 
@@ -90,6 +91,24 @@ Status: 草稿（起案者 WrokLayer/M3、2026-11-27）。ADR 015（Proposed）�
 
 - 初稿では、規則で足す版を V2 の envelope の `revisionBasis.kind`＝`interpretation` にする案だった。下調べ（`codex-jobs/m3-erm-pr3b-facts-ts.out.md`）と照合の結果、これは成り立たない：構造抽出の提案は V1 の envelope（`buildNativeReconciliationEnvelope`、`revisionBasis` を持たない）で保存され、本番の版の追加は V2 の envelope を拒む（`repository.rs` の `NEX_NARRATIVE_V2_ACTIVATION_DISABLED`）。V2 の禁止を開けるのはこの PR の範囲の外とする。
 - V1 の提案に 2 つ目の版を足したときの扱い：一括承認（`bulk_approval.rs`）の対象は年表の提案だけで、構造抽出の提案には掛からない。V2 の apply の系譜の確認（`v2_apply_sources.rs`）も V2 の envelope にだけ掛かる。作者が確認画面で結び先を選ぶ経路（`resolveCodexStructureBinding`）は、すでに V1 の 2 つ目の版を、親の reconciliation envelope を引き継いで足している。
-- 【起案者案】規則で足す版は、作者が結び先を選ぶ経路と同じ V1 の形で足す（payload は `resolveBindCodexEntityPayload` で作り、親の reconciliation envelope を引き継ぎ、OCC は今の版の ID）。人の編集の扱いは V1 には無いので付かない。「規則で足した版」であることは、適用の記録（`identity_correction_applications` の output）で辿る。取り決め（envelope の語彙）は変えない。
+- 規則で足す版は V1 の形で足す（親の reconciliation envelope を引き継ぎ、OCC は今の版の ID）。人の編集の扱いは V1 には無いので付かない。「規則で足した版」であることは、適用の記録（`identity_correction_applications` の output）で辿る。取り決め（envelope の語彙）は変えない。【11-28 の改め】作者の経路 `resolveBindCodexEntityPayload` は `unresolved` の提案だけを差し替え、それ以外はそのまま返す。規則は create-new と別の項目への一致も差し替えるので、専用の関数（`bindPayloadToRuleEntry`）で binding だけを差し替える。
 - 【限界】構造抽出が V2 に移るときは、規則で足す版の basis をそのときに決める（`human-derived` にしない方針は保つ）。
 - 引き継ぐ envelope は source token を live と照合する（V1 でも readSet に token があれば厳密）。抽出の直後は同じ token なので通る。3 本目の当て直しの owner の問題は、親の envelope を引き継ぐ形なら新しい run を作らずに済む（3 本目の前に確かめる）。
+
+## 11. 2 本目の実装（2026-11-28、DR-M3-41）
+
+- **当てる規則**：`must-link-surface` だけ。`preferred-binding` は「exact の候補が複数あるときの選択」（ADR 015 §2）なので、候補の条件と一緒に後の PR。場面の例外の結び先が消えた場面は、作品全体の規則に戻さず当てない。
+- **抽出**（prepass の経路）：表記と出現の場面で読み（2,000 表記ずつ）、全場面が同じ項目→規則／競合／場面で分かれる／なし。抽出の名簿に無い項目は規則なし。関係の呼び名と見送りの除外は、規則が当たる表記には掛けない（作者の回答）。最初の版は規則の前の形で保存し、結び先が変わる提案に binding だけを差し替えた版を足す（別名・要約は書かない：作者の回答）。型が違っても結ぶ。場面で分かれる・食い違う表記も除外しない。適用した提案があるときだけ関係を引き直し、適用不要の判定の前に行う。失敗しても抽出は止めない。
+- **適用の writer**：書き込みの transaction の中で今の規則を解き直し、申告（outcome・規則の版・結び先）が成り立たなければ版を足さず `stale`（理由 `revision-stale`／`rules-changed`／`proposal-decided`）。`unreviewed` 以外の提案には版を足さない。表記が提案と違う・版の根拠の場面と呼び手の場面が違う・作品に無い規則・規則の項目以外への結び付けは、呼び手の誤りとして全体を拒む。結び先は提案セットの保存名簿で解決して照合する。
+- **時間**：版の追加は参照元の token を毎回解き直すので、適用の transaction の中だけ codex-catalog の token を使い回す。参照元が codex-catalog 1 件だけの版では 1,000 項目・100 件が 24 秒→0.56 秒（debug build）。実際の版は全場面と snapshot も参照元に持ち、その形は未測定。
+- **残る限界**：DR-M3-41。
+
+## 12. 3 本目の実装（2026-11-29、DR-M3-42）
+
+当て直しは別の命令 `identity_correction_rule_reapply` にした。規則の writer の transaction には入れない。判断・限界・検証は DR-M3-42。§4 の草案から決めた点は次のとおり。
+
+- 呼び手は、規則の保存・置き換え・撤回の直後にこの命令を呼ぶ（画面の PR）。入力は project と規則の版の ID だけ、応答は理由ごとの件数だけ。
+- 対象は版の lineage の全表記と、`codex/structure-extract` の再開できる run すべての項目の提案。確認待ちと、規則で結んだ版のまま保留にした提案に当てる。名前を直した提案は元の表記でも対象に選び、変えずに数える。
+- 規則は書き込みの中で解き直し、結び先が変わる時だけ版を足す。撤回・食い違い・場面の分かれは規則の前の結び先に戻す。
+- 版の追加が古い場合は、その提案を savepoint で戻して「古い」に数える。全体は 1 つの transaction。
+- 件数の上限は無い。時間の実測と、版を足す処理の全走査（`narrative_proposals.current_revision_id` に索引が無い）は DR-M3-42 の限界 (7)。

@@ -41,11 +41,11 @@
     },
     {
       "path": "package.json",
-      "sha256": "8566d0aca4b48fd8129b87c52faad6968d1f3770fc5d7f4f47907b5c7acae21f"
+      "sha256": "9577b8d7f476c5404b7fd347c5bc2765dae5243638595f92679f595f3635a7d3"
     },
     {
       "path": "pnpm-lock.yaml",
-      "sha256": "6dd1cde43ceadd8dd815efaad721f87e6beedccf8f6564c5f9659a52b627b633"
+      "sha256": "595f8af66ce6865bbb0ce2feeefedc2b61f076a05bc6af823f7a20d085c763d0"
     },
     {
       "path": "src-tauri/Cargo.toml",
@@ -57,7 +57,7 @@
     },
     {
       "path": "electron/native/grimodex-node/Cargo.toml",
-      "sha256": "e253ce65b420ebdfa1c262ce8002f464e911996aef4212f58791563e1e2bcb8d"
+      "sha256": "627130901880af04db574489237c3d0841def2a378b75a03028094c55a8317ae"
     },
     {
       "path": "electron/native/grimodex-node/Cargo.lock",
@@ -69,7 +69,7 @@
     },
     {
       "path": "src-tauri/crates/grimodex-db/Cargo.toml",
-      "sha256": "2c92d5127a64dbba2a050e14425a3cd6ca5fe03602c89cf2ab8011a7e5acf0d9"
+      "sha256": "e21df6b68adb25b730f664323bc73c9a47f181fcf1fb600208d52c3492db55ff"
     },
     {
       "path": "src-tauri/crates/grimodex-lint/Cargo.toml",
@@ -117,7 +117,7 @@
     },
     {
       "path": "src/db/generated/schema-contract.json",
-      "sha256": "c2b034af2bba78286f42fb3f04edc3342e2d9a8b13d93e5045f91fa25fb3d27d"
+      "sha256": "d6f087d68483d42a2262522b8c0a94fcd839d54e27099df09a19dedce5acf6cf"
     },
     {
       "path": "docs/pr610-full-workload-risk.md",
@@ -195,8 +195,8 @@
         "operation": "Review current locked CPU workload and explicit whole-environment working hypothesis; no acquisition replay or free-RAM inference from disk"
       },
       {
-        "component": "other-full-consumers", "kind": "transient", "bytes": "371859456", "sources": [21, 22, 23, 29],
-        "basis": "All7 Q2 plus3 Q512 inventory images plus official C2-ZC fixture as ADDITIONAL full-residency/copy working-set hypotheses. Existing schema-density scenarios and DB38007676893/1 scoped provenance/hashes in risk doc are payload references, not SQLite RSS/cache/step maxima. No file-cache release/alias saving assumed.",
+        "component": "other-full-consumers", "kind": "transient", "bytes": "371859456", "sources": [16, 21, 22, 23, 28, 29],
+        "basis": "All7 Q2 plus3 Q512 inventory images plus official C2-ZC fixture as ADDITIONAL full-residency/copy working-set hypotheses. Existing schema-density scenarios and DB38007676893/1 scoped provenance/hashes in risk doc are payload references, not SQLite RSS/cache/step maxima. No file-cache release/alias saving assumed. SQLite online backup uses a private temporary database that can spill to disk. Its page cache can coexist with the source and destination caches during VACUUM INTO. This fixture scenario has no measured cache high-water mark.",
         "operation": "Review synthetic DB working-image credibility and copy topology; preserve Q2/Q512/fullGold, no unchanged fixture/test replay"
       },
       {
@@ -4076,9 +4076,11 @@
       "id": "fixtures.uncertainty",
       "sources": [
         2,
+        16,
+        28,
         29
       ],
-      "basis": "Independent additional full SQLite/WAL replacement image, one extra whole userData/cache/failure-diagnostics image and unsampled DB/log construction image at EACH of worker-temp/Node-temp/artifact devices; no default percentage or borrowing alias capacity.",
+      "basis": "Independent additional full SQLite/WAL replacement image, one extra whole userData/cache/failure-diagnostics image and unsampled DB/log construction image at EACH of worker-temp/Node-temp/artifact devices; no default percentage or borrowing alias capacity. The SQLite replacement image covers a fixture-sized private backup database alongside the scrubbed destination on the charged devices. Automatic backup also stages a compressed output. Schema 51 adds AgentRun and session indexes plus per-step Mastra indexes; the Q2 and Q512 fixtures do not write a Mastra step per narrative revision or material. The SQLite spill device and peak size depend on the host and fixture.",
       "operation": "Construct declared finite source-grounded scenario from candidate sources and directly bound accepted metadata; not a peak or resource receipt",
       "items": [
         {

@@ -4,7 +4,15 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import type {
   NapiMemoryBackendLike,
@@ -19,7 +27,10 @@ import {
 import {
   createRecordingAudit,
   loadMastraForTest,
+  type MastraTestKit,
 } from "./mastra/agentModel.testSupport.js";
+import type { MastraAgentTurnInput } from "./mastra/agentRuntime.js";
+import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
 import {
   AGENT_CALL_OPTIONS,
   AGENT_NO_RETRY_CONFIG,
@@ -73,6 +84,19 @@ const { Backend: NativeBackend } = require(ADDON) as {
 };
 let backend: NativeBackendInstance | undefined;
 let workspaceRoot: string | undefined;
+let kit: MastraTestKit;
+
+beforeAll(async () => {
+  kit = await loadMastraForTest();
+});
+
+afterAll(() => {
+  try {
+    expect(kit.guard.external()).toEqual([]);
+  } finally {
+    kit.guard.restore();
+  }
+});
 
 afterEach(async () => {
   if (backend) await backend.shutdownWorkspaceLifecycle!();
@@ -122,6 +146,520 @@ async function openSampleWorkspace() {
 }
 
 describe("Mastra memory adapters against the real Native addon", () => {
+  it("pages Native threads through the SDK without advertising observation history search", async () => {
+    const ws = await openSampleWorkspace();
+    const { AgentController } = await import("@mastra/core/agent-controller");
+    const { MastraCompositeStore } = await import("@mastra/core/storage");
+    const { noopObserve } = await import("@mastra/core/tools");
+    const { Memory } = await import("@mastra/memory");
+    const { MockLanguageModelV4 } = await import("ai/test");
+    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const resourceId = "capability-resource";
+    const threadId = "visible-thread";
+    const now = new Date();
+    await storage.saveResource({
+      resource: { id: resourceId, createdAt: now, updatedAt: now },
+    });
+    await storage.saveThread({
+      thread: {
+        id: threadId,
+        resourceId,
+        title: "Visible thread",
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    // Fill the pinned SDK's first page with threads its caller excludes.
+    for (let index = 1; index <= 50; index++) {
+      const later = new Date(now.getTime() + index * 1000);
+      await storage.saveThread({
+        thread: {
+          id: `forked-thread-${index}`,
+          resourceId,
+          title: `Forked thread ${index}`,
+          createdAt: later,
+          updatedAt: later,
+          metadata: { forkedSubagent: true },
+        },
+      });
+    }
+
+    const store = new MastraCompositeStore({
+      id: "capabilities",
+      domains: { memory: storage },
+    });
+    const controller = new AgentController({
+      id: "read-only",
+      storage: store,
+      modes: [{ id: "read" }],
+    });
+    const listThreads = vi.spyOn(storage, "listThreads");
+    expect(storage.listThreadsPaginatesInMemory).toBe(false);
+    const threads = await controller.queryThreads({ resourceId, limit: 1 });
+    expect(threads.map((thread) => thread.id)).toEqual([threadId]);
+    expect(listThreads.mock.calls.map(([request]) => request)).toEqual(
+      [50, 100].map((perPage) => ({
+        filter: { resourceId },
+        page: 0,
+        perPage,
+        orderBy: { field: "updatedAt", direction: "DESC" },
+      })),
+    );
+
+    const initial = await storage.initializeObservationalMemory({
+      scope: "thread",
+      threadId,
+      resourceId,
+      config: {},
+    });
+    const history = vi.spyOn(storage, "getObservationalMemoryHistory");
+    expect(
+      await storage.getObservationalMemoryHistory(threadId, resourceId, 1),
+    ).toMatchObject([{ id: initial.id, threadId }]);
+    history.mockClear();
+
+    const model = new MockLanguageModelV4();
+    const doEmbed = vi.fn(async () => {
+      throw new Error("Observation history grouping does not use embeddings");
+    });
+    const memory = new Memory({
+      storage: store,
+      vector: new NativeMemoryVector(ws.backend, ws.projectId),
+      embedder: {
+        specificationVersion: "v2",
+        provider: "fixture",
+        modelId: "fixture-embedder",
+        maxEmbeddingsPerCall: 1,
+        supportsParallelCalls: false,
+        doEmbed,
+      },
+      options: {
+        semanticRecall: false,
+        observationalMemory: {
+          scope: "thread",
+          model,
+          retrieval: { scope: "thread", vector: true },
+        },
+      },
+    });
+    const recall = memory.listTools().recall?.execute;
+    if (!recall) throw new Error("Expected the SDK recall tool");
+    const context = {
+      memory,
+      observe: noopObserve,
+      agent: {
+        agentId: "read-only",
+        toolCallId: "group-paging",
+        messages: [],
+        suspend: vi.fn<() => Promise<void>>().mockResolvedValue(undefined),
+        threadId,
+        resourceId,
+      },
+    };
+    expect(storage.supportsObservationalMemoryHistorySearch).toBe(false);
+    await expect(
+      recall({ mode: "observations", groupId: "synthetic-group" }, context),
+    ).resolves.toMatchObject({
+      count: 0,
+      results: expect.stringContaining("supporting observation history search"),
+    });
+    expect(history).not.toHaveBeenCalled();
+    expect(doEmbed).not.toHaveBeenCalled();
+    expect(model.doGenerateCalls).toEqual([]);
+    expect(model.doStreamCalls).toEqual([]);
+  });
+
+  it("reloads only the bound session across two runTurn calls through the closed-M journey seam", async () => {
+    const ws = await openSampleWorkspace();
+    const memoryOwner = new MemoryRuntimeOwner(ws.backend);
+    const { createMastraAgentRuntime } =
+      await import("./mastra/agentRuntime.js");
+    const now = new Date();
+    const otherProjectId = "journey-other-project";
+    await ws.backend.projectCreate!({
+      projectId: otherProjectId,
+      requestId: "create-project",
+      sessionId: "fixture",
+      eventUid: "create-project-event",
+      origin: "human",
+      title: "Other project",
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    });
+    async function setupProject(projectId: string, threadIds: string[]) {
+      const storage = new NativeMemoryStorage(ws.backend, projectId);
+      const resourceId = `resource-for-${projectId}`;
+      await storage.saveResource({
+        resource: { id: resourceId, createdAt: now, updatedAt: now },
+      });
+      for (const id of threadIds) {
+        await storage.saveThread({
+          thread: { id, resourceId, title: id, createdAt: now, updatedAt: now },
+        });
+      }
+      return { storage, resourceId };
+    }
+    const first = await setupProject(ws.projectId, ["journey", "peer"]);
+    await setupProject(otherProjectId, ["other-project-thread"]);
+    const user = (content: string) => ({ role: "user", content }) as const;
+    const assistant = (content: string) =>
+      ({ role: "assistant", content }) as const;
+    const system = { role: "system", content: "system" };
+    const requests: AgentWireMessage[][] = [];
+    async function run(
+      projectId: string,
+      chatSessionId: string,
+      messages: MastraAgentTurnInput["messages"],
+      reply: string,
+      signal = new AbortController().signal,
+    ) {
+      // A fresh runtime for each call makes SQLite the only source of earlier turns.
+      const input: MastraAgentTurnInput = {
+        instructions: system.content,
+        messages,
+        route: {
+          provider: "anthropic",
+          model: "fixture",
+          apiVariant: null,
+          endpointId: null,
+          expectedOllamaEndpoint: null,
+          thinking: null,
+          effort: null,
+          reasoningEnabled: null,
+          reasoningEffort: null,
+          webSearch: null,
+        },
+        systemCacheSegments: null,
+        systemVolatileTail: null,
+        signal,
+        audit: createRecordingAudit({
+          expectedWorkspacePath: "/fixture",
+          projectId,
+          operationId: chatSessionId,
+          parentExecutionId: null,
+          pathId: "journey",
+        }),
+        send: async ({ messages }) => {
+          requests.push(messages);
+          return {
+            blocks: [{ type: "text", content: reply }],
+            stopReason: "end_turn",
+          };
+        },
+      };
+      await memoryOwner.withTurn(
+        () => signal.throwIfAborted(),
+        (backend) =>
+          createMastraAgentRuntime().runTurn({
+            ...input,
+            memory: { backend, projectId, chatSessionId },
+          }),
+      );
+    }
+    await run(ws.projectId, "journey", [user("first")], "one");
+    // The memory seam must not replay history supplied by a renderer.
+    await run(
+      ws.projectId,
+      "peer",
+      [user("first"), assistant("one"), user("peer only")],
+      "peer reply",
+    );
+    await run(
+      otherProjectId,
+      "other-project-thread",
+      [user("other only")],
+      "other reply",
+    );
+    await run(ws.projectId, "journey", [user("second")], "two");
+    expect(requests).toEqual([
+      [system, user("first")],
+      [system, user("peer only")],
+      [system, user("other only")],
+      [system, user("first"), assistant("one"), user("second")],
+    ]);
+    const messages = (
+      await first.storage.listMessages({
+        threadId: "journey",
+        resourceId: first.resourceId,
+        perPage: false,
+      })
+    ).messages;
+    expect(
+      messages.map(({ role, content }) => ({ role, content: content.content })),
+    ).toEqual([
+      user("first"),
+      assistant("one"),
+      user("second"),
+      assistant("two"),
+    ]);
+    for (const thread of ["other-project-thread", "missing-thread"]) {
+      await expect(
+        run(ws.projectId, thread, [user("wrong scope")], "unreachable"),
+      ).rejects.toThrow("MASTRA_AGENT_MEMORY_THREAD_UNAVAILABLE");
+    }
+    await expect(
+      run(ws.projectId, "journey", [assistant("no new user")], "unreachable"),
+    ).rejects.toThrow("MASTRA_AGENT_MEMORY_USER_MESSAGE_REQUIRED");
+    expect(requests).toHaveLength(4);
+    // Abort once the Native thread lookup succeeds, before the SDK starts its run.
+    const controller = new AbortController();
+    const stopped = new Error("fixture stopped during scope lookup");
+    const storage = NativeMemoryStorage.prototype;
+    const saveThread = vi.spyOn(storage, "saveThread");
+    const saveMessages = vi.spyOn(storage, "saveMessages");
+    const original = storage.getThreadById;
+    const readThread = vi
+      .spyOn(storage, "getThreadById")
+      .mockImplementationOnce(async function (this: NativeMemoryStorage, args) {
+        const thread = await original.call(this, args);
+        controller.abort(stopped);
+        return thread;
+      });
+    try {
+      await expect(
+        run(
+          ws.projectId,
+          "journey",
+          [user("cancelled")],
+          "unreachable",
+          controller.signal,
+        ),
+      ).rejects.toBe(stopped);
+      expect(saveThread).not.toHaveBeenCalled();
+      expect(saveMessages).not.toHaveBeenCalled();
+    } finally {
+      readThread.mockRestore();
+      saveThread.mockRestore();
+      saveMessages.mockRestore();
+    }
+    expect(requests).toHaveLength(4);
+    expect(
+      (
+        await first.storage.listMessages({
+          threadId: "journey",
+          resourceId: first.resourceId,
+          perPage: false,
+        })
+      ).messages,
+    ).toEqual(messages);
+  });
+
+  it("initializes one Native observation generation through independent SDK owners", async () => {
+    const { ObservationalMemory } = await import("@mastra/memory/processors");
+    const ws = await openSampleWorkspace();
+    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const resourceId = "observation-resource";
+    const threadId = "observation-thread";
+    const now = new Date();
+    await storage.saveResource({
+      resource: { id: resourceId, createdAt: now, updatedAt: now },
+    });
+    await storage.saveThread({
+      thread: {
+        id: threadId,
+        resourceId,
+        title: "Conversation",
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    const first = new ObservationalMemory({ storage, scope: "thread" });
+    const second = new ObservationalMemory({ storage, scope: "thread" });
+    const [initial, same] = await Promise.all([
+      first.getOrCreateRecord(threadId, resourceId),
+      second.getOrCreateRecord(threadId, resourceId),
+    ]);
+    expect(same).toEqual(initial);
+    expect(initial).toMatchObject({
+      id: expect.any(String),
+      threadId,
+      resourceId,
+      scope: "thread",
+      originType: "initial",
+      generationCount: 0,
+      activeObservations: "",
+      createdAt: expect.any(Date),
+      updatedAt: expect.any(Date),
+      config: { scope: "thread" },
+      observedTimezone: expect.any(String),
+      isObserving: false,
+      isReflecting: false,
+      isBufferingObservation: false,
+      isBufferingReflection: false,
+      totalTokensObserved: 0,
+      observationTokenCount: 0,
+      pendingMessageTokens: 0,
+      metadata: {},
+    });
+    expect(
+      await storage.getObservationalMemoryHistory(threadId, resourceId),
+    ).toEqual([initial]);
+    const reflected = {
+      ...initial,
+      id: "reflected",
+      originType: "reflection" as const,
+      generationCount: 1,
+      activeObservations: "Existing generation",
+      createdAt: new Date(0),
+      updatedAt: new Date(initial.updatedAt.getTime() + 1000),
+    };
+    await storage.insertObservationalMemoryRecord(reflected);
+    expect((await first.getOrCreateRecord(threadId, resourceId)).id).toBe(
+      "reflected",
+    );
+    const initialize = () =>
+      storage.initializeObservationalMemory({
+        scope: "thread",
+        threadId,
+        resourceId,
+        config: {},
+      });
+    expect(await initialize()).toMatchObject({
+      id: "reflected",
+      activeObservations: "Existing generation",
+    });
+    // Full-record writes can share a timestamp. Native reads then sort by ID descending.
+    const tied = {
+      ...reflected,
+      id: "reflected-b",
+      activeObservations: "Tied generation",
+    };
+    await storage.insertObservationalMemoryRecord(tied);
+    const latest = await storage.getObservationalMemory(threadId, resourceId);
+    expect(latest).toMatchObject({
+      id: tied.id,
+      activeObservations: tied.activeObservations,
+    });
+    expect(await first.getOrCreateRecord(threadId, resourceId)).toEqual(latest);
+    expect(await initialize()).toEqual(latest);
+    expect(
+      (await storage.getObservationalMemoryHistory(threadId, resourceId)).map(
+        (row) => row.id,
+      ),
+    ).toEqual([tied.id, reflected.id, initial.id]);
+    const resourceOm = new ObservationalMemory({ storage, scope: "resource" });
+    const independent = await resourceOm.getOrCreateRecord(
+      threadId,
+      resourceId,
+    );
+    expect(independent).toMatchObject({
+      scope: "resource",
+      threadId: null,
+      resourceId,
+    });
+    await first.clear(threadId, resourceId);
+    const replacement = await first.getOrCreateRecord(threadId, resourceId);
+    expect(replacement.id).not.toEqual(initial.id);
+    expect(replacement).toMatchObject({
+      originType: "initial",
+      generationCount: 0,
+      activeObservations: "",
+    });
+    expect(await resourceOm.getRecord(threadId, resourceId)).toEqual(
+      independent,
+    );
+    await expect(
+      storage.initializeObservationalMemory({
+        scope: "thread",
+        threadId,
+        resourceId: "missing",
+        config: {},
+      }),
+    ).rejects.toThrow(/scope-mismatch/);
+    await expect(
+      ws.backend.memoryObservationalMemoryWrite({
+        operation: "save",
+        record: {
+          scope: "thread",
+          threadId,
+          resourceId,
+          config: {},
+          activeObservations: "invalid initializer",
+        },
+      }),
+    ).rejects.toThrow(/invalid-request/);
+  });
+
+  it("refuses SDK thread copying and cloning without creating a partial Native thread", async () => {
+    const ws = await openSampleWorkspace();
+    const { InMemoryStore, MastraCompositeStore } =
+      await import("@mastra/core/storage");
+    const { Memory } = await import("@mastra/memory");
+    const native = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const reference = new InMemoryStore();
+    const inMemory = await reference.getStore("memory");
+    if (!inMemory) throw new Error("Expected an SDK memory domain");
+
+    const resourceId = "thread-copy-resource";
+    const threadId = "source-thread";
+    const now = new Date("2026-11-27T00:00:00.000Z");
+    const thread = {
+      id: threadId,
+      resourceId,
+      title: "Source thread",
+      createdAt: now,
+      updatedAt: now,
+    };
+    const message = {
+      id: "source-message",
+      threadId,
+      resourceId,
+      role: "user" as const,
+      createdAt: now,
+      content: {
+        format: 2 as const,
+        parts: [{ type: "text" as const, text: "Keep the original" }],
+      },
+    };
+    await native.saveResource({
+      resource: { id: resourceId, createdAt: now, updatedAt: now },
+    });
+    for (const storage of [native, inMemory]) {
+      await storage.saveThread({ thread });
+      await storage.saveMessages({ messages: [message] });
+    }
+    const sourceArgs = { threadId, resourceId, perPage: false as const };
+    const threadArgs = { filter: { resourceId }, perPage: false as const };
+    const originalThreads = await native.listThreads(threadArgs);
+    expect(originalThreads.threads.map(({ id }) => id)).toContain(threadId);
+    const original = await native.listMessages(sourceArgs);
+    expect(original.messages).toMatchObject([
+      { id: message.id, content: message.content },
+    ]);
+
+    const options = {
+      semanticRecall: false,
+      workingMemory: { enabled: false },
+    } as const;
+    const nativeSdk = new Memory({
+      storage: new MastraCompositeStore({
+        id: "native-thread-copy",
+        domains: { memory: native },
+      }),
+      options,
+    });
+    const referenceSdk = new Memory({ storage: reference, options });
+    for (const method of ["copyThread", "cloneThread"] as const) {
+      const newThreadId = `requested-${method}`;
+      const args = { sourceThreadId: threadId, newThreadId, resourceId };
+      expect((await referenceSdk[method](args)).thread).toMatchObject({
+        id: newThreadId,
+        resourceId,
+      });
+      expect(
+        (await inMemory.listMessages({ threadId: newThreadId, resourceId }))
+          .messages,
+      ).toMatchObject([{ content: message.content }]);
+
+      // The fixed SDK sends both public operations through storage.copyThread.
+      await expect(nativeSdk[method](args)).rejects.toThrow(
+        "Mastra memory storage method is not implemented: copyThread",
+      );
+    }
+    expect(await native.listThreads(threadArgs)).toEqual(originalThreads);
+    expect(await native.listMessages(sourceArgs)).toEqual(original);
+  });
+
   it("round-trips resource dates and OM, and cascades vector chunks with message deletion", async () => {
     const ws = await openSampleWorkspace();
     const storage = new NativeMemoryStorage(
@@ -220,17 +758,56 @@ describe("Mastra memory adapters against the real Native addon", () => {
     await expect(
       vector.query({ indexName: "memory", queryVector: [1, 0], topK: 1 }),
     ).resolves.toHaveLength(1);
-    await storage.deleteMessages([messageId]);
+    const keptMessageId = `${messageId}-kept`;
+    await storage.saveMessages({
+      messages: [
+        {
+          id: keptMessageId,
+          threadId,
+          resourceId,
+          role: "user",
+          createdAt: now,
+          content: {
+            format: 2,
+            parts: [{ type: "text", text: "another message" }],
+          },
+        },
+      ],
+    });
+    await vector.upsert({
+      indexName: "memory",
+      ids: ["second-chunk", "kept-chunk"],
+      vectors: [
+        [1, 0],
+        [0, 1],
+      ],
+      metadata: [{ message_id: messageId }, { message_id: keptMessageId }],
+    });
+    await vector.deleteVectors({
+      indexName: "memory",
+      filter: { message_id: { $in: [messageId] } },
+    });
+    const remaining = await vector.query({
+      indexName: "memory",
+      queryVector: [1, 0],
+    });
+    expect(remaining.map((row) => row.id)).toEqual(["kept-chunk"]);
+    await storage.deleteMessages([keptMessageId]);
     await expect(
       vector.query({ indexName: "memory", queryVector: [1, 0], topK: 1 }),
     ).resolves.toEqual([]);
     await vector.deleteIndex({ indexName: "memory" });
   });
 
-  it("characterizes R-2 for one tool round trip against Native message storage", async () => {
+  const r2Cases = [
+    { method: "generate", rounds: 1 },
+    { method: "generate", rounds: 2 },
+    { method: "stream", rounds: 2 },
+  ] as const;
+  it.each(r2Cases)("R-2 $method, $rounds tool rounds", async (scenario) => {
+    const { method, rounds } = scenario;
     const ws = await openSampleWorkspace();
-    const { Agent, createTool, jsonSchema, guard } = await loadMastraForTest();
-    onTestFinished(() => guard.restore());
+    const { Agent, createTool, jsonSchema, guard } = kit;
     const { Memory } = await import("@mastra/memory");
     const { MastraCompositeStore } = await import("@mastra/core/storage");
     const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
@@ -261,18 +838,22 @@ describe("Mastra memory adapters against the real Native addon", () => {
     const readMessages = async () =>
       (await reader.listMessages({ threadId, resourceId, perPage: false }))
         .messages;
-    const toolResult = "synthetic tool result";
+    const inputSchema = {
+      type: "object" as const,
+      properties: { step: { type: "integer" as const } },
+      required: ["step"],
+    };
     const sends: Array<{
       messages: AgentWireMessage[];
       saved: Awaited<ReturnType<typeof readMessages>>;
       saveCount: number;
     }> = [];
-    const { model } = createAgentLanguageModel({
+    const { model, stats } = createAgentLanguageModel({
       originalTools: [
         {
           name: "probe",
           description: "probe",
-          inputSchema: { type: "object", properties: {}, required: [] },
+          inputSchema,
         },
       ],
       audit: createRecordingAudit({
@@ -288,10 +869,16 @@ describe("Mastra memory adapters against the real Native addon", () => {
           saved: await readMessages(),
           saveCount: saves.mock.calls.length,
         });
-        if (sends.length === 1) {
+        const step = sends.length;
+        if (step <= rounds) {
           return {
             blocks: [
-              { type: "tool_use", id: "call-r2", name: "probe", input: {} },
+              {
+                type: "tool_use",
+                id: `call-r2-${step}`,
+                name: "probe",
+                input: { step },
+              },
             ],
             stopReason: "tool_use",
           };
@@ -313,17 +900,14 @@ describe("Mastra memory adapters against the real Native addon", () => {
         probe: createTool({
           id: "probe",
           description: "probe",
-          inputSchema: jsonSchema<Record<string, never>>({
-            type: "object",
-            properties: {},
-          }),
-          execute: async () => toolResult,
+          inputSchema: jsonSchema<{ step: number }>(inputSchema),
+          execute: async ({ step }) => `synthetic tool result ${step}`,
         }),
       },
     });
-    const result = await agent.generate("synthetic input", {
+    const options = {
       ...AGENT_CALL_OPTIONS,
-      maxSteps: 2,
+      maxSteps: rounds + 1,
       memory: { thread: threadId, resource: resourceId },
       providerOptions: grimodexProviderOptions({
         route: {
@@ -341,30 +925,36 @@ describe("Mastra memory adapters against the real Native addon", () => {
         systemCacheSegments: null,
         systemVolatileTail: null,
       }),
-    });
+    };
+    let resultText: string;
+    if (method === "stream") {
+      const result = await agent.stream("synthetic input", options);
+      for await (const chunk of result.fullStream) void chunk;
+      resultText = await result.text;
+    } else {
+      resultText = (await agent.generate("synthetic input", options)).text;
+    }
     await memory.settled();
-    expect(result.text).toBe("finished");
-    expect(sends.map(({ saved, saveCount }) => ({ saved, saveCount }))).toEqual(
-      [
-        { saved: [], saveCount: 0 },
-        { saved: [], saveCount: 0 },
-      ],
-    );
-    expect(sends[1]?.messages).toContainEqual({
-      role: "tool_result",
-      toolUseId: "call-r2",
-      content: toolResult,
-      isError: false,
+    expect(resultText).toBe("finished");
+    expect(stats).toEqual({
+      doGenerateCalls: method === "generate" ? rounds + 1 : 0,
+      doStreamCalls: method === "stream" ? rounds + 1 : 0,
     });
+    expect(sends).toHaveLength(rounds + 1);
+    for (const { saved, saveCount } of sends) {
+      expect(saved).toEqual([]);
+      expect(saveCount).toBe(0);
+    }
     expect(
       saves.mock.calls.map(([args]) =>
         args.messages.map((message) => message.role),
       ),
     ).toEqual([["user", "assistant"]]);
     const rows = await readMessages();
-    const digest = createHash("sha256")
-      .update(JSON.stringify(toolResult))
-      .digest("hex");
+    // These are the SDK's message IDs. This fixture has no A3 Run or checkpoint.
+    expect(rows.map((row) => row.id)).toEqual(
+      saves.mock.calls[0][0].messages.map((message) => message.id),
+    );
     expect(rows).toMatchObject([
       {
         threadId,
@@ -376,24 +966,45 @@ describe("Mastra memory adapters against the real Native addon", () => {
         threadId,
         resourceId,
         role: "assistant",
-        content: {
-          content: "finished",
-          parts: expect.arrayContaining([
-            expect.objectContaining({
-              type: "tool-invocation",
-              toolInvocation: {
-                state: "result",
-                args: {},
-                toolCallId: "call-r2",
-                toolName: "probe",
-                result: `sha256:${digest}`,
-              },
-            }),
-          ]),
-        },
+        content: { content: "finished" },
       },
     ]);
-    expect(JSON.stringify(rows)).not.toContain(toolResult);
-    expect(guard.external()).toEqual([]);
+    const storedParts = rows[1].content.parts;
+    for (let step = 1; step <= rounds; step++) {
+      const toolResult = `synthetic tool result ${step}`;
+      const toolCallId = `call-r2-${step}`;
+      expect(sends[step]?.messages).toContainEqual({
+        role: "tool_result",
+        toolUseId: toolCallId,
+        content: toolResult,
+        isError: false,
+      });
+      const digest = createHash("sha256")
+        .update(JSON.stringify(toolResult))
+        .digest("hex");
+      expect(storedParts).toContainEqual(
+        expect.objectContaining({
+          type: "tool-invocation",
+          toolInvocation: {
+            state: "result",
+            args: { step },
+            toolCallId,
+            toolName: "probe",
+            result: `sha256:${digest}`,
+          },
+        }),
+      );
+      expect(JSON.stringify(rows)).not.toContain(toolResult);
+    }
+    // An already-aborted loopback request reaches the guard without opening a socket.
+    const recordCount = guard.records.length;
+    await expect(
+      fetch("http://127.0.0.1/", { signal: AbortSignal.abort() }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(guard.records.slice(recordCount)).toContainEqual({
+      kind: "fetch",
+      target: "127.0.0.1",
+      local: true,
+    });
   });
 });

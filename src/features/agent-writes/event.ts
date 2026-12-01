@@ -6,6 +6,7 @@ import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useChronicleStore } from "@/features/chronicle/chronicleStore";
+import { createOwnerStickyMemory } from "@/features/editor/stickies/ownerStickyMemory";
 import { scheduleEventIndex } from "@/features/semantic-search/scheduler";
 import { markCodexContentAsAi } from "./codex";
 import { applyUndoJournal } from "./undoJournal";
@@ -183,6 +184,10 @@ async function trackedEventWrite(
   }
   const authority = capturedAuthority ?? captureEventWriteAuthority(opts);
   const { projectId } = authority;
+  const ownerStickies =
+    commandKind === "agent_event_create" || commandKind === "agent_event_delete"
+      ? createOwnerStickyMemory(projectId)
+      : undefined;
   const requiresRequestId = commandKind !== null;
   const suppliedRequestId =
     opts?.requestId ??
@@ -225,6 +230,15 @@ async function trackedEventWrite(
         })
       : createCanonicalWriteContext(authorityOrigin, undefined, requestId)
     : null;
+  if (
+    commandKind === "agent_event_delete" &&
+    !useGlobalHistoryStore.getState().isReplaying
+  ) {
+    const eventId = payload.eventId as string;
+    await ownerStickies?.capture(eventId, [
+      { kind: "chronicle-event", id: eventId },
+    ]);
+  }
   const outcome = await runAuthoritativeMutation(
     authority,
     async () => {
@@ -265,6 +279,7 @@ async function trackedEventWrite(
     result,
     historyLabelKey,
     opts?.suppressDocumentNotification,
+    ownerStickies,
   );
   return result;
 }
@@ -275,9 +290,18 @@ export function projectChronicleWrite(
   result: Pick<AgentWriteResult, "entityId" | "undoJournalId">,
   historyLabelKey: string,
   suppressDocumentNotification = false,
+  capturedOwnerStickies?: ReturnType<typeof createOwnerStickyMemory>,
 ): void {
   const commandKind = canonicalEventCommand(command);
   const documentOp = eventDocumentOp(command);
+  const ownerStickies =
+    capturedOwnerStickies ??
+    (commandKind === "agent_event_create"
+      ? createOwnerStickyMemory(getCurrentProjectId())
+      : undefined);
+  const stickyKeys = [
+    { kind: "chronicle-event", id: result.entityId },
+  ] as const;
   if (!suppressDocumentNotification && documentOp) {
     notifyEventDocumentWrite(result.entityId, documentOp);
   }
@@ -302,14 +326,28 @@ export function projectChronicleWrite(
       documentKey: { kind: "chronicle-event", id: result.entityId },
       retainOnVersionConflict: true,
       async undo() {
+        if (commandKind === "agent_event_create") {
+          await ownerStickies?.capture(result.entityId, stickyKeys);
+        }
         await applyUndoJournal(journalId, "undo");
+        if (commandKind === "agent_event_delete") {
+          await ownerStickies?.restore(result.entityId);
+        }
         const replayOp = eventDocumentOp(command, "undo");
+        if (replayOp === "event.create") scheduleEventIndex(result.entityId);
         if (replayOp) notifyEventDocumentWrite(result.entityId, replayOp);
         bump();
       },
       async redo() {
+        if (commandKind === "agent_event_delete") {
+          await ownerStickies?.capture(result.entityId, stickyKeys);
+        }
         await applyUndoJournal(journalId, "redo");
+        if (commandKind === "agent_event_create") {
+          await ownerStickies?.restore(result.entityId);
+        }
         const replayOp = eventDocumentOp(command, "redo");
+        if (replayOp === "event.create") scheduleEventIndex(result.entityId);
         if (replayOp) notifyEventDocumentWrite(result.entityId, replayOp);
         bump();
       },

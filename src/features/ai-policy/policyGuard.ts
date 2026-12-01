@@ -8,6 +8,7 @@ import { getAiPolicyClassification } from "./parse";
 import { refreshProjectListOnceIfCurrentMissing } from "./refreshMissingProject";
 import { aiDisabledReasonTooltipKey } from "./evaluateAiCapability";
 import type { AiFeature } from "./types";
+import { AiPolicyWriteBlockedError } from "./writeBlockedError";
 
 export type AiPolicyBlockReason = "policy" | "invalid" | "unavailable";
 
@@ -21,6 +22,7 @@ const WRITE_FEATURES: ReadonlySet<AiFeature> = new Set([
 /** 現在の機能が止まる理由。画面・会話の表示と実行ゲートで共有する。 */
 export function getAiFeatureBlockReason(
   feature: AiFeature,
+  { refreshMissingProject = true }: { refreshMissingProject?: boolean } = {},
 ): AiPolicyBlockReason | null {
   const projectId = getCurrentProjectId();
   const project = useProjectStore
@@ -28,7 +30,7 @@ export function getAiFeatureBlockReason(
     .projects.find((candidate) => candidate.id === projectId);
   if (!project) {
     // 後ろで 1 回だけ読み直す。止める判定は変えない。
-    refreshProjectListOnceIfCurrentMissing();
+    if (refreshMissingProject) refreshProjectListOnceIfCurrentMissing();
     return WRITE_FEATURES.has(feature) ? "unavailable" : null;
   }
 
@@ -53,10 +55,25 @@ const STOP_TEXT_KEYS = {
  * （設定どおりのオフ、止まらない）は null。
  */
 export function aiPolicyStopText(feature: AiFeature): string | null {
-  const reason = getAiFeatureBlockReason(feature);
+  return stopTextForReason(getAiFeatureBlockReason(feature));
+}
+
+function stopTextForReason(reason: AiPolicyBlockReason | null): string | null {
   return reason === "invalid" || reason === "unavailable"
     ? i18next.t(STOP_TEXT_KEYS[reason])
     : null;
+}
+
+/** 承認前の拒否に使う診断。作品の一覧を読み直さず、会話行とモデルの既定の文を返す。 */
+export function cachedAiPolicyWriteFailure(
+  feature: AiFeature,
+): { error: string; summary: string } | null {
+  const reason = getAiFeatureBlockReason(feature, {
+    refreshMissingProject: false,
+  });
+  if (!reason) return null;
+  const error = new AiPolicyWriteBlockedError(feature).message;
+  return { error, summary: stopTextForReason(reason) ?? error };
 }
 
 /** policy で止めた操作に、その理由を toast して早期 return する。 */
