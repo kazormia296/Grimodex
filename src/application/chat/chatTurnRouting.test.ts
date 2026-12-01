@@ -30,8 +30,13 @@ function captureSend() {
     ),
     agentModeForThisSend: true,
     capturedRagEnabled: false,
+    useAgentPath: true,
   };
 }
+
+/** 送信を始めた後の agent の回の比較。 */
+const unchangedAfterSend = (send: ReturnType<typeof captureSend>) =>
+  isTurnSendConditionUnchanged(send, true);
 
 const changeSettings = (patch: Record<string, unknown>) =>
   useAiSettingsStore.setState((state) => ({
@@ -73,7 +78,17 @@ describe("isTurnSendConditionUnchanged", () => {
   ])("keeps the send condition after %s", (_label, patch) => {
     const send = captureSend();
     changeSettings(patch);
-    expect(isTurnSendConditionUnchanged(send)).toBe(true);
+    expect(unchangedAfterSend(send)).toBe(true);
+  });
+
+  it.each([
+    ["before the first send", { useAgentPath: true }, false],
+    ["on a turn without the agent loop", { useAgentPath: false }, true],
+  ])("compares Thinking as it is %s", (_label, turn, transportStarted) => {
+    const send = { ...captureSend(), ...turn };
+    expect(isTurnSendConditionUnchanged(send, transportStarted)).toBe(true);
+    changeSettings({ thinkingEnabled: false });
+    expect(isTurnSendConditionUnchanged(send, transportStarted)).toBe(false);
   });
 
   it("ignores only the key order of the settings", () => {
@@ -83,7 +98,7 @@ describe("isTurnSendConditionUnchanged", () => {
         Object.entries(SENT).reverse(),
       ) as unknown as AiSettings,
     });
-    expect(isTurnSendConditionUnchanged(send)).toBe(true);
+    expect(unchangedAfterSend(send)).toBe(true);
   });
 
   it.each<[string, Record<string, unknown>]>([
@@ -111,7 +126,7 @@ describe("isTurnSendConditionUnchanged", () => {
   ])("reports a change of %s", (_label, patch) => {
     const send = captureSend();
     changeSettings(patch);
-    expect(isTurnSendConditionUnchanged(send)).toBe(false);
+    expect(unchangedAfterSend(send)).toBe(false);
   });
 
   it.each([
@@ -122,7 +137,7 @@ describe("isTurnSendConditionUnchanged", () => {
   ])("reports a change of the composer %s", (_label, patch) => {
     const send = captureSend();
     useAiSettingsStore.setState(patch);
-    expect(isTurnSendConditionUnchanged(send)).toBe(false);
+    expect(unchangedAfterSend(send)).toBe(false);
   });
 
   it.each([
@@ -134,6 +149,6 @@ describe("isTurnSendConditionUnchanged", () => {
     useSettingsStore.setState((state) => ({
       cache: { ...state.cache, [key]: '{"agent":{"provider":"anthropic"}}' },
     }));
-    expect(isTurnSendConditionUnchanged(send)).toBe(false);
+    expect(unchangedAfterSend(send)).toBe(false);
   });
 });

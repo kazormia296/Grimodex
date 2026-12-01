@@ -332,7 +332,7 @@ function createChatTurnStoreActions(
           turnSessionId,
         });
       const sendConditionIsCurrent = (): boolean =>
-        isTurnSendConditionUnchanged(preflight);
+        isTurnSendConditionUnchanged(preflight, transportStarted);
       const capturedChatAuthorityIsCurrent = (): boolean =>
         capturedConversationIsCurrent() && sendConditionIsCurrent();
       let mastraTurnAdmitted = false;

@@ -4736,6 +4736,23 @@ describe("useChatStore", () => {
         }
       });
 
+      it("does not send when Thinking changes before the first send", async () => {
+        const preparing = deferred<unknown>();
+        const refresh = vi.fn().mockReturnValue(preparing.promise);
+        useChatStore.setState({ refreshContextLayers: refresh });
+        const send = useChatStore.getState().sendMessage("送る前に変える");
+        await vi.waitFor(() => expect(refresh).toHaveBeenCalled(), {
+          timeout: 10_000,
+        });
+        changeSettings({ thinkingEnabled: false });
+        preparing.resolve({ prompt: "test", layers: [], totalTokens: 1 });
+        await send;
+
+        expect(mockSendAgentMessage).not.toHaveBeenCalled();
+        expect(stored()).toEqual([]);
+        expect(useChatStore.getState().messages).toEqual([]);
+      });
+
       it("stores nothing when the active conversation changes", async () => {
         const { send, first } = await startPendingTurn();
         useChatStore.setState({ activeSessionId: "session-other" });

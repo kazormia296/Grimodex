@@ -373,26 +373,41 @@ const canonicalJson = (value: unknown): string =>
 
 /**
  * 送った回の途中で、送信時の条件（AI の設定と経路）が保たれているか。
- * Thinking と推論の強さは送信時の値を引数に固定して送るので、今の設定のこの 2 項目を
- * 送信時の値に置き換えてから比べる。置き換えるのはこの 2 項目だけで、ほかの項目の
- * 変化は（後で足す項目も含めて）不一致になる。
+ *
+ * agent の回で送信を始めた後は、Thinking と推論の強さを送信時の値に置き換えて比べる
+ * （各回はこの 2 項目を送信時の値で引数に固定して送る）。置き換えるのはこの 2 項目
+ * だけで、ほかの項目の変化は（後で足す項目も含めて）不一致になる。送信を始める前と
+ * agent でない回は、そのまま比べる（要約などが今の値を読むため）。
  */
-export function isTurnSendConditionUnchanged(input: {
-  preflightAuthority: AgentPreflightAuthority;
-  turnRouteAuthorityKey: string | null;
-  agentModeForThisSend: boolean;
-  capturedRagEnabled: boolean;
-}): boolean {
+export function isTurnSendConditionUnchanged(
+  input: {
+    preflightAuthority: AgentPreflightAuthority;
+    turnRouteAuthorityKey: string | null;
+    agentModeForThisSend: boolean;
+    capturedRagEnabled: boolean;
+    useAgentPath: boolean;
+  },
+  transportStarted: boolean,
+): boolean {
+  const current = captureAgentPreflightAuthority();
   const sent = JSON.parse(
     input.preflightAuthority.settings,
   ) as AiSettings | null;
-  const pinned: TurnPinnedAiSettings | undefined = sent
-    ? {
-        thinkingEnabled: sent.thinkingEnabled,
-        reasoningEffortOverride: sent.reasoningEffortOverride,
-      }
-    : undefined;
-  const current = captureAgentPreflightAuthority();
+  if (!(input.useAgentPath && transportStarted && sent)) {
+    return (
+      isSameAgentPreflightAuthority(input.preflightAuthority, current) &&
+      resolvedChatTurnRouteAuthorityKey(
+        resolveCurrentChatTurnPolicy({
+          agentMode: input.agentModeForThisSend,
+          ragEnabled: input.capturedRagEnabled,
+        }).route,
+      ) === input.turnRouteAuthorityKey
+    );
+  }
+  const pinned: TurnPinnedAiSettings = {
+    thinkingEnabled: sent.thinkingEnabled,
+    reasoningEffortOverride: sent.reasoningEffortOverride,
+  };
   const now = JSON.parse(current.settings) as AiSettings | null;
   const sameSettings = isSameAgentPreflightAuthority(
     { ...input.preflightAuthority, settings: canonicalJson(sent) },
