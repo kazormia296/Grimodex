@@ -899,7 +899,8 @@ function assembleCanonical(
 /**
  * Convert persisted ProseMirror JSON to canonical UTF-16 text and a mapping
  * back to the original document. Invalid or unsupported input never degrades
- * to an empty document; an explicit `doc` with no blocks is the one empty form.
+ * to an empty document; the only empty forms are `{}` and a `doc` with an empty
+ * `content` array.
  */
 export function serializeProseMirrorDocument(
   input: string,
@@ -934,16 +935,18 @@ export function serializeProseMirrorDocument(
     };
   }
 
-  // Importers save a scene without text as `{"type":"doc","content":[]}`. The
-  // editor schema requires a block, so read exactly this form as one empty
-  // paragraph. Every other shape still goes through validation unchanged.
+  // A scene without text is stored as `{}` until it is first written, and as
+  // `{"type":"doc","content":[]}` by importers. The editor opens both as empty,
+  // while its schema requires a block, so read exactly these two forms as one
+  // empty paragraph. Every other shape still goes through validation unchanged.
   if (
     isRecord(parsed) &&
-    parsed.type === "doc" &&
-    Array.isArray(parsed.content) &&
-    parsed.content.length === 0
+    (Object.keys(parsed).length === 0 ||
+      (parsed.type === "doc" &&
+        Array.isArray(parsed.content) &&
+        parsed.content.length === 0))
   ) {
-    parsed = { ...parsed, content: [{ type: "paragraph" }] };
+    parsed = { ...parsed, type: "doc", content: [{ type: "paragraph" }] };
   }
 
   const rawValidation = validateNode(parsed, "$root", "root");
