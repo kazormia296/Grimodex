@@ -25,6 +25,10 @@ const h = vi.hoisted(() => ({
   panelWidth: 0,
   /** 版の照合の後、応答を返す前に待たせる（中央の本文の保存の応答待ち）。 */
   holdReply: null as null | Promise<void>,
+  /** 次の保存を、版の照合の前（DB に届く前）で待たせる。 */
+  holdArrival: null as null | Promise<void>,
+  /** Phase の行（版は項目と別）。 */
+  phase: null as null | Record<string, unknown>,
   /** 次の行の読込みを、呼ばれた時の行のまま待たせる。 */
   holdRead: null as null | Promise<void>,
   saves: [] as { fields: string[]; base: number; ok: boolean }[],
@@ -280,18 +284,25 @@ import { useSceneContentStore } from "./sceneContentStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { CodexDetailContent } from "@/features/codex/components/CodexDetailContent";
 import { SnippetDetailContent } from "@/features/snippets/SnippetDetailContent";
+import { applyRenamePropagation } from "@/features/codex/rename/renameEngine";
+import { useRenamePropagationStore } from "@/features/codex/rename/renamePropagationStore";
 import { DraftTextField } from "@/features/chronicle/ChronicleInspector";
 import { uiUpdateEvent } from "@/features/agent-writes/event";
 import type { EventRow } from "@/features/chronicle/api";
 import { useCodexStore } from "@/features/codex/codexStore";
+import { DetailsTab } from "@/features/codex/components/DetailsTab";
+import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
+import type { CodexEntryPhase } from "@/features/codex/phaseApi";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import { useTreeStore } from "@/features/tree/treeStore";
 import type { CodexEntry } from "@/features/codex/api";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import type { Snippet } from "@/features/snippets/api";
 import { useProjectStore } from "@/features/project/projectStore";
-import { codexEntries, events, snippets } from "@/db/schema";
+import { codexEntries, codexEntryPhases, events, snippets } from "@/db/schema";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 
 type Kind = "codex" | "snippet" | "event";
 
@@ -340,6 +351,22 @@ function installBridge(kind: Kind) {
       args?: { sql?: string; payload?: Record<string, unknown> },
     ) => {
       if (cmd === "db_execute") {
+        // 行は列の順で読まれるので、1 列だけの問合せには 1 列で返す。
+        if (/^select "project_id" from "codex_entries"/.test(args?.sql ?? "")) {
+          return {
+            ok: true,
+            value: { rows: [{ project_id: PROJECT_ID }] },
+          };
+        }
+        if (h.phase && /from "codex_entry_phases"/.test(args?.sql ?? "")) {
+          const row: Record<string, unknown> = {};
+          for (const [key, column] of Object.entries(
+            getTableColumns(codexEntryPhases),
+          )) {
+            row[column.name] = h.phase[key] ?? null;
+          }
+          return { ok: true, value: { rows: [row] } };
+        }
         if (!new RegExp(`from "${tableName}"`).test(args?.sql ?? "")) {
           return { ok: true, value: { rows: [] } };
         }
@@ -352,8 +379,65 @@ function installBridge(kind: Kind) {
       if (cmd === "timelapse_append_batch") {
         return { ok: true, value: { tailSequence: 1 } };
       }
+      if (cmd === "codex_rename_apply") {
+        // domain_writes.rs と同じく、集めた時の版が違えば全体を拒む。
+        const updates = args!.payload!.updates as {
+          kind: string;
+          baseVersion: number;
+          value: string;
+        }[];
+        const version = Number(h.row!.version);
+        const ok = updates.every(
+          (u) => u.kind.startsWith("codex-") && u.baseVersion === version,
+        );
+        const fields = updates.map((u) => u.kind.slice("codex-".length));
+        h.saves.push({ fields, base: updates[0]!.baseVersion, ok });
+        if (!ok) {
+          return { ok: false, error: "CODEX_RENAME_VERSION_MISMATCH" };
+        }
+        const next: Record<string, unknown> = { ...h.row };
+        updates.forEach((u, index) => {
+          next[fields[index]!] = u.value;
+          next.version = version + index + 1;
+        });
+        h.row = next;
+        return {
+          ok: true,
+          value: {
+            versions: updates.map((_, index) => ({
+              version: version + index + 1,
+            })),
+            maintenanceTransactionId: `tx-rename-${version}`,
+            undoJournalId: `undo-rename-${version}`,
+          },
+        };
+      }
+      if (
+        cmd === "codex_mutate" &&
+        args!.payload!.operation === "phase.update"
+      ) {
+        const payload = args!.payload!;
+        const base = Number(payload.baseVersion);
+        const version = Number(h.phase!.version);
+        const fields = ["summaryOverride", "contentOverride"].filter(
+          (k) => payload[k] !== undefined,
+        );
+        const ok = base === version;
+        h.saves.push({ fields, base, ok });
+        if (!ok) return { ok: false, error: "PHASE_VERSION_CONFLICT" };
+        const next: Record<string, unknown> = {
+          ...h.phase,
+          version: version + 1,
+        };
+        for (const key of fields) next[key] = payload[key];
+        h.phase = next;
+        return { ok: true, value: null };
+      }
       if (command.test(cmd)) {
         const payload = args!.payload!;
+        const arrival = h.holdArrival;
+        h.holdArrival = null;
+        if (arrival) await arrival;
         const base = Number(payload.baseVersion);
         const version = Number(h.row!.version);
         const fields = ["name", "title", "summary", "content", "detail"].filter(
@@ -496,6 +580,8 @@ function seed(kind: Kind) {
   h.saves.length = 0;
   h.holdRead = null;
   h.holdReply = null;
+  h.holdArrival = null;
+  h.phase = null;
   const common = {
     id,
     projectId: PROJECT_ID,
@@ -621,6 +707,45 @@ const field = (d: Doc) =>
 const waitField = (d: Doc, value: string) =>
   waitFor(() => expect(field(d)).toBe(value), { timeout: 8_000 });
 
+/** 実物の欄の離脱（handleNameBlur）で改名する。 */
+async function renameByBlur(detail: Detail, name: string) {
+  const el = detail.view.getByTestId("codex-detail-name");
+  act(() => {
+    fireEvent.focus(el);
+    fireEvent.change(el, { target: { value: name } });
+  });
+  await act(async () => {
+    fireEvent.blur(el);
+  });
+  await waitFor(() => expect(h.row!.name).toBe(name));
+}
+
+/** 詳細欄の欄に今入っている値。 */
+function shownField(d: Doc, detail: Detail, value: string) {
+  return d.kind === "codex"
+    ? (detail.view.getByTestId("codex-detail-summary") as HTMLTextAreaElement)
+        .value
+    : (detail.view.getByDisplayValue(value) as HTMLInputElement).value;
+}
+
+/** 中央の保存を始める。応答や到着を待たせている間は done が false のまま。 */
+function startSave(d: Doc) {
+  const state = { done: false, failed: false, finished: Promise.resolve() };
+  act(() => {
+    state.finished = saveScene(d.id)
+      .catch(() => {
+        state.failed = true;
+      })
+      .then(() => {
+        state.done = true;
+      });
+  });
+  return state;
+}
+
+/** 本文を運ぶ保存の欄の名前。 */
+const bodyField = (kind: Kind) => (kind === "event" ? "detail" : "content");
+
 async function save(d: Doc) {
   let failed = false;
   await act(async () => {
@@ -662,6 +787,7 @@ afterEach(async () => {
   _resetDocumentSaveCoordinatorForTests();
   _resetRetainedEditorRecoveryDraftsForTests();
   useExternalWriteStore.setState({ conflicts: [] });
+  useRenamePropagationStore.getState().close();
 });
 
 const KINDS: Kind[] = ["codex", "snippet", "event"];
@@ -688,24 +814,48 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     },
   );
 
-  it("codex: 詳細欄の名前の保存は版を引き継がない（改名の波及が本文を書き換え得る）", async () => {
+  it("codex: 詳細欄の名前の保存は版を引き継がない（拒まれた中央の文は画面に残る）", async () => {
     const d = seed("codex");
     const tab = await openTab(d);
     const detail = await openDetail(d);
     await type(tab, "[T1]");
-    const el = detail.view.getByTestId("codex-detail-name");
-    act(() => {
-      fireEvent.focus(el);
-      fireEvent.change(el, { target: { value: "N2" } });
-    });
-    await act(async () => {
-      fireEvent.blur(el);
-    });
-    await waitFor(() => expect(h.row!.name).toBe("N2"));
+    await renameByBlur(detail, "N2");
     await sleep(60);
     expect(await save(d)).toBe(false);
     expect(bodyText("codex")).toBe("start.");
     expect(tab.state.doc.textContent).toBe("start.[T1]");
+  });
+
+  // 名前の保存に版を引き継がせると、波及の前の保存で中央が通って出現が見つかる。詳細欄の
+  // 本文欄はこの保存の対象外で、その自動保存（2 秒）より早く適用すると、打った文が適用後の
+  // 本文に置き換わって消える。
+  it("codex: 詳細欄の本文欄も未保存で改名しても、詳細欄で打った文が残る", async () => {
+    const d = seed("codex");
+    const tab = await openTab(d);
+    const detail = await openDetail(d);
+    await type(tab, " Alice [T1]");
+    await type(detail.editor!, "[D]");
+    h.row = { ...h.row, name: "Alice" };
+    useCodexStore.setState({
+      entries: [h.row as unknown as CodexEntry],
+      selectedEntry: h.row as unknown as CodexEntry,
+    });
+    await renameByBlur(detail, "Bobby");
+    await sleep(900);
+    const pending = useRenamePropagationStore.getState().pending;
+    if (pending) {
+      await act(async () => {
+        await applyRenamePropagation({
+          projectId: PROJECT_ID,
+          entryId: pending.entryId,
+          oldName: pending.oldName,
+          newName: pending.newName,
+          selected: pending.result.occurrences.filter((o) => !o.ruby),
+        });
+      });
+    }
+    await sleep(2_600);
+    expect(bodyText("codex")).toContain("[T1][D]");
   });
 
   it.each(["codex", "snippet"] as Kind[])(
@@ -737,18 +887,19 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
       // 中央の保存を版の照合の後で待たせ、その間に詳細欄がもう 1 度保存する。
       const reply = gate();
       h.holdReply = reply.promise;
-      let pending!: Promise<void>;
-      act(() => {
-        pending = saveScene(d.id).catch(() => {});
-      });
+      const central = startSave(d);
       await waitFor(() => expect(h.saves).toHaveLength(2));
+      // 待たせたのは中央の本文の保存。
+      expect(h.holdReply).toBeNull();
+      expect(h.saves[1]!.fields).toEqual([bodyField(kind)]);
       changeField(d, detail, "meta2", "meta");
       await waitFor(() => expect(h.saves).toHaveLength(3), { timeout: 8_000 });
       // 詳細欄はまだ中央の版を知らないので 1 回拒まれる。
       expect(h.saves[2]!.ok).toBe(false);
+      expect(central.done).toBe(false);
       await act(async () => {
         reply.open();
-        await pending;
+        await central.finished;
       });
       await sleep(80);
       expect(bodyText(kind)).toBe("start.[T1]");
@@ -771,27 +922,31 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
       await type(tab, "[T1]");
       const detailReply = gate();
       h.holdReply = detailReply.promise;
+      const peer = watch(d.key);
       changeField(d, detail, "meta");
       await waitFor(() => expect(h.saves).toHaveLength(1), { timeout: 8_000 });
+      expect(h.holdReply).toBeNull();
       const tabReply = gate();
       h.holdReply = tabReply.promise;
-      let failed = false;
-      let pending!: Promise<void>;
-      act(() => {
-        pending = saveScene(d.id).catch(() => {
-          failed = true;
-        });
-      });
+      const central = startSave(d);
       await waitFor(() => expect(h.saves).toHaveLength(2));
+      // 詳細欄の通知はまだ出ていない。2 つ目の hold は中央の本文の保存が取った。
+      expect(h.holdReply).toBeNull();
+      expect(h.saves[1]!.fields).toEqual([bodyField(kind)]);
+      expect(peer.seen).toEqual([]);
       await act(async () => {
         detailReply.open();
       });
       await sleep(80);
+      // 詳細欄の通知が届いた時、中央はまだ応答待ち。
+      expect(peer.seen).toEqual([{ to: 1, from: 0 }]);
+      expect(central.done).toBe(false);
+      peer.stop();
       await act(async () => {
         tabReply.open();
-        await pending;
+        await central.finished;
       });
-      expect(failed).toBe(true);
+      expect(central.failed).toBe(true);
       expect(useExternalWriteStore.getState().conflicts).toEqual([]);
       expect(tab.state.doc.textContent).toBe("start.[T1]");
       expect(await save(d)).toBe(true);
@@ -809,11 +964,19 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
       await type(tab, "[T1]");
       const reply = gate();
       h.holdReply = reply.promise;
+      const peer = watch(d.key);
       changeField(d, detail, "meta");
       await waitFor(() => expect(h.saves).toHaveLength(1), { timeout: 8_000 });
+      expect(h.holdReply).toBeNull();
       // DB は先に進んでいる。中央の保存は 1 回だけ拒まれる。
       h.toasts.length = 0;
       expect(await save(d)).toBe(false);
+      // 拒まれた時、詳細欄はまだ応答待ち（通知が出ていない）。
+      expect(h.saves[1]).toMatchObject({
+        fields: [bodyField(kind)],
+        ok: false,
+      });
+      expect(peer.seen).toEqual([]);
       expect(useExternalWriteStore.getState().conflicts).toEqual([]);
       // 拒否は今までと同じ通知だけ（年表は保存の失敗を呼び手に返すだけ）。
       expect(h.toasts).toHaveLength(kind === "event" ? 0 : 1);
@@ -821,9 +984,86 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
         reply.open();
       });
       await sleep(80);
+      expect(peer.seen).toEqual([{ to: 1, from: 0 }]);
+      peer.stop();
       expect(tab.state.doc.textContent).toBe("start.[T1]");
       expect(await save(d)).toBe(true);
       expect(bodyText(kind)).toBe("start.[T1]");
+      expect(field(d)).toBe("meta");
+    },
+  );
+
+  it.each(KINDS)(
+    "%s: 中央の保存が DB に届く前に詳細欄の保存が届いても、次の保存が通る",
+    async (kind) => {
+      const d = seed(kind);
+      const tab = await openTab(d);
+      const detail = await openDetail(d);
+      await type(tab, "[T1]");
+      const arrival = gate();
+      h.holdArrival = arrival.promise;
+      const central = startSave(d);
+      await waitFor(() => expect(h.holdArrival).toBeNull());
+      changeField(d, detail, "meta");
+      await waitField(d, "meta");
+      await sleep(60);
+      // 詳細欄の保存が通った時、中央の保存は DB に届いていない。
+      expect(central.done).toBe(false);
+      expect(h.saves.map((x) => x.fields)).not.toContainEqual([
+        bodyField(kind),
+      ]);
+      expect(h.saves).toHaveLength(1);
+      await act(async () => {
+        arrival.open();
+        await central.finished;
+      });
+      expect(h.saves[1]!.fields).toEqual([bodyField(kind)]);
+      // 中央の拒否はこの 1 回だけ。
+      expect(central.failed).toBe(true);
+      expect(h.saves.map((x) => x.ok)).toEqual([true, false]);
+      expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+      expect(tab.state.doc.textContent).toBe("start.[T1]");
+      expect(await save(d)).toBe(true);
+      expect(bodyText(kind)).toBe("start.[T1]");
+      expect(field(d)).toBe("meta");
+    },
+  );
+
+  it.each(KINDS)(
+    "%s: 詳細欄の保存が 1 回拒まれても、打った値が欄に残り、次の保存が通る",
+    async (kind) => {
+      const d = seed(kind);
+      const tab = await openTab(d);
+      const detail = await openDetail(d);
+      await type(tab, "[T1]");
+      const reply = gate();
+      h.holdReply = reply.promise;
+      const central = startSave(d);
+      await waitFor(() => expect(h.saves).toHaveLength(1));
+      expect(h.holdReply).toBeNull();
+      expect(h.saves[0]!.fields).toEqual([bodyField(kind)]);
+      changeField(d, detail, "meta");
+      await waitFor(() => expect(h.saves).toHaveLength(2), { timeout: 8_000 });
+      expect(h.saves[1]!.ok).toBe(false);
+      expect(central.done).toBe(false);
+      await act(async () => {
+        reply.open();
+        await central.finished;
+      });
+      await sleep(80);
+      expect(shownField(d, detail, "meta")).toBe("meta");
+      expect(field(d)).not.toBe("meta");
+      // 打ち直さずに、次の保存（切替や終了の flush）を起こす。中央に残る予約の
+      // 再保存（本文は DB と同じ）が同じ flush に並ぶと、そちらは拒まれ得る。
+      await act(async () => {
+        await flushAllAutoSaves().catch(() => {});
+      });
+      await sleep(80);
+      expect(field(d)).toBe("meta");
+      expect(shownField(d, detail, "meta")).toBe("meta");
+      await type(tab, "[T2]");
+      expect(await save(d)).toBe(true);
+      expect(bodyText(kind)).toBe("start.[T1][T2]");
       expect(field(d)).toBe("meta");
     },
   );
@@ -912,9 +1152,16 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     const before = h.editors.length;
     render(pane(d));
     await sleep(80);
+    // 待たせたのは中央の読込み。
+    expect(h.holdRead).toBeNull();
     changeField(d, detail, "meta");
     await waitField(d, "meta");
     await sleep(60);
+    // 詳細欄の保存が届いた時、中央はまだ本文を読み終えていない。
+    expect(
+      (h.editors[before] as TiptapEditor | undefined)?.state.doc.textContent ??
+        "",
+    ).toBe("");
     await act(async () => {
       read.open();
     });
@@ -1027,5 +1274,79 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     });
     await sleep(2_600);
     expect(field(d)).toBe("peer");
+  });
+
+  it("codex: 中央が Phase の本文を未保存で開いている時に、詳細欄の Phase の要約を保存しても、中央の保存が通る", async () => {
+    const d = seed("codex");
+    h.phase = {
+      id: "phase-1",
+      entryId: d.id,
+      label: "P",
+      anchorNodeId: "scene-1",
+      summaryOverride: "s0",
+      contentOverride: pmDoc("phase."),
+      contextModeOverride: null,
+      version: 0,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    useTreeStore.setState({ activeSceneId: "scene-1" });
+    usePhaseStore.setState({
+      phasesByEntry: { [d.id]: [h.phase as unknown as CodexEntryPhase] },
+      sceneTimeIndex: buildSceneTimeIndex([
+        {
+          id: "scene-1",
+          projectId: PROJECT_ID,
+          parentId: null,
+          nodeType: "scene",
+          sortOrder: "a0",
+          storyTimeOrder: null,
+        } as never,
+      ]),
+      resolutionMode: "reading",
+    });
+    const phaseBody = () =>
+      (
+        JSON.parse(h.phase!.contentOverride as string) as {
+          content: { content: { text: string }[] }[];
+        }
+      ).content[0]!.content[0]!.text;
+    const before = h.editors.length;
+    render(
+      <EditorPane
+        nodeId={d.id}
+        contentType="codex"
+        groupIndex={0}
+        phaseIdOverride="phase-1"
+        onFocus={() => {}}
+      />,
+    );
+    const tab = await editorAfter(before, "phase.");
+    const view = render(
+      <DetailsTab
+        entry={h.row as unknown as CodexEntry}
+        summary=""
+        onSummaryChange={() => {}}
+        onContentChange={() => {}}
+      />,
+    );
+    await editorAfter(before + 1, "phase.");
+    await type(tab, "[T1]");
+    act(() => {
+      fireEvent.change(view.getByDisplayValue("s0"), {
+        target: { value: "meta" },
+      });
+    });
+    await waitFor(() => expect(h.phase!.summaryOverride).toBe("meta"), {
+      timeout: 8_000,
+    });
+    await sleep(60);
+    expect(tab.state.doc.textContent).toBe("phase.[T1]");
+    expect(await save(d)).toBe(true);
+    expect(phaseBody()).toBe("phase.[T1]");
+    expect(h.phase!.summaryOverride).toBe("meta");
+    expect(h.saves.every((x) => x.ok)).toBe(true);
+    // 項目の版は変わらない。
+    expect(h.row!.version).toBe(0);
   });
 });

@@ -484,8 +484,9 @@ export function CodexDetailContent({
         ...patch,
       };
       markDirty();
-      // 改名の波及はこの項目の本文も書き換え得るので、名前の保存は本文を運ぶ保存として
-      // 扱う（中央の版を引き継がない）。
+      // 名前の保存は中央の版を引き継がない。改名の波及の前の保存は詳細欄の本文欄に
+      // 届かないので、中央が保存できて適用まで通ると、詳細欄の未保存の本文が上書き
+      // されうる。
       const writesBody =
         patch.content !== undefined || patch.name !== undefined;
       const write = enqueueVersionedWrite(async (baseVersion) => {
