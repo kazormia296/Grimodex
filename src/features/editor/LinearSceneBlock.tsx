@@ -13,6 +13,7 @@ import { useEditor, EditorContent } from "@tiptap/react";
 import type { Editor } from "@tiptap/core";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
+import { blankIfEmptyDoc } from "@/features/editor/document/blankIfEmptyDoc";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { createEditorProjectionGuardExtension } from "@/features/editor/editorProjectionGuard";
 import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
@@ -1118,7 +1119,9 @@ function MountedSceneBlock({
         } catch {
           useUnplacedBeatsStore.getState().setBeats(sceneId, [], "load");
         }
-        const parsed = content && content !== "{}" ? JSON.parse(content) : "";
+        const parsed = blankIfEmptyDoc(
+          content && content !== "{}" ? JSON.parse(content) : "",
+        );
         // errorOnInvalidContent: スキーマ未知ノードを TipTap の silent
         // fallback (console.warn + 空 doc) に流さず throw させる。silent に
         // 流すと次の autosave が空 doc を DB に書き戻して本文が消える。
