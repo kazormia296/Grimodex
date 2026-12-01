@@ -696,6 +696,24 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
   - 理由の語は増やさない（Rust・N-API・TS の enum は変えない）。鍵を送信者・作品でも分ける案は、挙動が変わるので採らず、必要になれば別に決める。
 - **実 Native**：偽の backend の試験が写している Native の規則は、追記は active の Run だけ、という点まで。印の拒否（終端と状態の不一致）は写していない。実 Native の確認は、実 `.node` の pipeline spec で後続の PR に足す。
 
+### DR-A3-26 切替の受付：受付済みの `transact` の通し方と、取りやめでの受付の戻し方（2026-12-02）
+
+要件と合格条件の形で書く（DR-A3-24 の切替の規則の補足。担当の技術判断で、保存の範囲・schema・IPC の公開形は変えない。製品の呼び手は 4c で足す）。
+
+- **受付済みの `transact` は、最初の 1 回の port 呼出しまで通す**：切替の開始前に受け付けた `transact` の、最初の 1 回の port 呼出し（`fromPort`・`getPendingApproval`）は、quiesce 中も通し、drain の中で終える。新しい `transact`、`transact` の外の port 呼出し、同じ `transact` の 2 回目、op の後の継続は拒む。旗が閉じたとき・workspace が変わったときの拒否は変えない。
+  - 合格条件：op が port 呼出しの前に待っている間・別の `transact` の後ろで待っている間・状態の読みの間に切替が始まっても、その port 呼出しが通り、Native の呼出し順が「port の呼出し → 中断」になる。上の拒む 4 つの形は拒まれる。旗が閉じたときは `AGENT_RUN_NOT_RECORDING`。
+  - 「最初の 1 回」を使うのは、`transact` の op の本体から直接呼ぶ port 呼出しとする。op が切り離した非同期の処理（`setTimeout`・待たない Promise）から呼ぶ形は契約の外（DR-A3-24 の「`transact` の中で列を通らない port の呼出しは 1 回だけ」）。
+  - 承認の交換 service の多段の流れ（`updateToolCall` → `transact` → 通知）の途中で切替が始まる窓は、recorder だけでは閉じない。結合試験が終状態を固定している：request・期限切れの最中は interaction が `pending`、承認の確定の最中は interaction が `resolved` のまま capability が `awaiting_approval`、いずれも Run は `interrupted`。**再開の処理（PR 5）は、この台帳を「承認が完了していない」ものとして扱い、実行せずに承認を出し直す**（DR-A3-21 の「承認待ちを記録して出し直す」）。4c の受入れ：承認の signal の abort を記録の中断より先にする。切替の drain の後に、旧 workspace の承認カードを出さない。
+- **切替の lease**：呼び手は `beginSwitch(reason)` で、受付を閉じて非終端の Run を中断し、中断できなかった Run の ID（`unsettled`）と `resume(success)` を持つ lease を受け取る（DR-A3-24 の「`interruptForSwitch` → `forgetAll`」を置き換える形。既存の 2 つは互換のために残す）。
+  - `resume(true)`：Native が新しい workspace を受け入れたことを呼び手が確かめてから渡す（`open_workspace` は未許可でも ok を返すことがある）。旧 workspace の対応を捨てる。
+  - `resume(false)`：切替が取りやめ・失敗になった。対応（operations・runs・executions）を保持したまま受付を戻す。重なった切替が残る間は閉じたままにする。
+  - 1 つの lease の `resume` は 1 回だけ効く。すでに別の workspace になっていれば何もしない。`beginSwitch` の中断処理の途中で、先行の lease が `resume(true)` して workspace が変わったときは、`AGENT_RUN_WORKSPACE_CHANGED` で reject する。
+  - 旧 API（`quiesce()`・`interruptForSwitch()`）は `beginSwitch` と併用しない（4c は `beginSwitch` だけを使う）。lease の保持中に旧 API を呼ぶと、最後の `resume(false)` が受付を開ける。
+  - 閉じていた間に、応答の記録・port 呼出し・`transact` の入口が拒まれた Run は、Run ごとに記録する（start がまだ終わっていない operation への応答の拒否も、受付を戻す時点で Run が決まっていれば同じ）。受付を戻す時点でまだ active の Run にだけ、再開不可の印（`ledger_write_failed`）を付ける。`transact` の中から別の Run を指す port 呼出しは記録しない。印は、await を含まない同期区間で各 Run の列に積んでから受付を戻す（印の完了を待つ間に別の Run の拒否が起きても、印が漏れない）。印の書込みが失敗しても `resume` は失敗せず、Run は次の操作で状態を読み直す。lifecycle・interrupt・start・`resolveRun` の拒否は記録しない（呼び手が再試行する）。
+  - 旗が閉じている間は Native を呼ばない。
+  - 合格条件：取りやめで同じ workspace の対応が残り、置き換え指定つきの start が通る／`resume(true)` で旧 Run の `resolveRun` が `unrecorded`／重なった lease は最後の 1 つで開く／印の書込みの最中でも別の Run の応答は受け付けられる／印の対象は、受付を戻す時点で active で、閉じていた間に拒否が記録された Run だけ。
+  - 4c の呼び手の責務：切替が取りやめになった後、同じ会話の次の turn は、`interrupted` の Run を置き換えて start する（Native は `interrupted` も未完とみなす）。閉じていた間に拒まれた lifecycle・interrupt は、呼び手が再実行する。中断できない Run が残るときに切替を止めるか進めるかは、利用者の判断（DR-A3-24 の確認事項）。
+
 ## 4. owner／lifecycle の表（GDX-PRECHECK-001）
 
 | 場面                | 持ち主                                            | 受付を閉じる点                                           | 取り消し                                      | 待ちの上限                          | 終わった証拠                          | 再起動の後                     |

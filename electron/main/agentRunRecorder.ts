@@ -144,6 +144,8 @@ function createWorkspace() {
     pending: new Set<Promise<unknown>>(),
     quiescing: false,
     switching: undefined as Promise<string[]> | undefined,
+    switchLeases: 0,
+    refused: new Set<TrackedRun | Operation>(),
   };
 }
 
@@ -155,6 +157,12 @@ export interface MastraMemoryRunLookup {
     key: RunBinding & { assistantMessageId: string },
     waiting?: "waiting_user" | "waiting_approval",
   ): string | undefined;
+}
+
+interface AgentRunSwitchLease {
+  readonly unsettled: readonly string[];
+  /** Consumed once. Pass true only after confirming Native accepted the new workspace. */
+  resume(success: boolean): Promise<void>;
 }
 
 interface AgentRunRecorder
@@ -178,6 +186,7 @@ interface AgentRunRecorder
   ): Promise<AgentRunState | undefined>;
   interruptAll(reason: InterruptReason): Promise<string[]>;
   interruptSender(senderId: number, reason: InterruptReason): Promise<string[]>;
+  beginSwitch(reason: InterruptReason): Promise<AgentRunSwitchLease>;
   interruptForSwitch(reason: InterruptReason): Promise<string[]>;
   /** Drains admitted calls. Use interruptForSwitch before switching workspaces. */
   quiesce(): Promise<void>;
@@ -226,20 +235,21 @@ export function createAgentRunRecorder({
     if (!isEnabled()) throw new Error("AGENT_RUN_NOT_RECORDING");
   }
 
-  function assertAdmission(scope: Workspace) {
+  function assertAdmission(scope: Workspace, run?: TrackedRun) {
     if (scope.quiescing && scope === workspace) {
+      if (run && isEnabled()) scope.refused.add(run);
       throw new Error("AGENT_RUN_QUIESCING");
     }
     assertAvailable(scope);
   }
 
-  function assertPortAdmission(scope: Workspace) {
+  function assertPortAdmission(scope: Workspace, run?: TrackedRun) {
     const tx = transactions.getStore();
     if (tx && tx.scope === scope && tx.active && !tx.portCall) {
       assertAvailable(scope);
       return;
     }
-    assertAdmission(scope);
+    assertAdmission(scope, tx && tx.run !== run ? undefined : run);
   }
 
   function track<T>(scope: Workspace, promise: Promise<T>): Promise<T> {
@@ -435,8 +445,8 @@ export function createAgentRunRecorder({
     access: RunOperation = "checked",
   ): Promise<T> {
     const scope = workspace;
-    assertPortAdmission(scope);
     const run = scope.runs.get(runId);
+    assertPortAdmission(scope, run);
     if (!run) throw new Error("AGENT_RUN_NOT_FOUND");
     return scheduleRun(scope, run, access, () => op(scope, run), queuePort);
   }
@@ -699,6 +709,26 @@ export function createAgentRunRecorder({
     }
   }
 
+  function interruptForSwitch(scope: Workspace, reason: InterruptReason) {
+    scope.switching ??= quiesce(scope)
+      .then(() => {
+        if (scope !== workspace) throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
+        return isEnabled() ? interruptKnown(scope, reason) : [];
+      })
+      .finally(() => {
+        scope.switching = undefined;
+      });
+    return scope.switching;
+  }
+
+  function forgetAll() {
+    workspace.operations.clear();
+    workspace.runs.clear();
+    workspace.executions.clear();
+    workspace.refused.clear();
+    workspace = createWorkspace();
+  }
+
   return {
     resolveMastraMemoryRun(key, waiting) {
       if (!isEnabled() || workspace.quiescing) return undefined;
@@ -754,7 +784,17 @@ export function createAgentRunRecorder({
 
     async recordResponse(input) {
       const scope = workspace;
-      if (scope.quiescing) return "failed";
+      if (scope.quiescing) {
+        const operation = scope.operations.get(operationKey(input));
+        if (
+          operation &&
+          operation.binding.projectId === input.projectId &&
+          isEnabled()
+        ) {
+          scope.refused.add(operation.run ?? operation);
+        }
+        return "failed";
+      }
       if (!isEnabled()) return "not_recording";
       const { executionId, chatMessageId, model, toolUses } = input;
       try {
@@ -902,30 +942,62 @@ export function createAgentRunRecorder({
       return interruptAdmitted(reason, senderId);
     },
 
-    interruptForSwitch(reason) {
+    async beginSwitch(reason) {
       const scope = workspace;
-      scope.switching ??= quiesce(scope)
-        .then(() => {
-          if (scope !== workspace)
-            throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
-          return isEnabled() ? interruptKnown(scope, reason) : [];
-        })
-        .finally(() => {
-          scope.switching = undefined;
-        });
-      return scope.switching;
+      scope.switchLeases += 1;
+      let resumed = false;
+      const resume: AgentRunSwitchLease["resume"] = async (success) => {
+        if (resumed || scope !== workspace) return;
+        resumed = true;
+        scope.switchLeases -= 1;
+        if (success) {
+          forgetAll();
+          return;
+        }
+        if (scope.switchLeases !== 0) return;
+
+        const refused = new Set(
+          [...scope.refused]
+            .map((target) => ("ready" in target ? target.run : target))
+            .filter((run) => run !== undefined),
+        );
+        scope.refused.clear();
+        // Queue each mark before reopening so later writes on that Run wait for it.
+        const marks = [...refused].map((run) =>
+          enqueue(scope, run, async () => {
+            const { runId, status } = run.state;
+            if (!activeStatuses.has(status)) return;
+            await writeState(scope, run, "agentRunMarkNotResumable", {
+              runId,
+              expectedStatus: status,
+              reason: "ledger_write_failed",
+            });
+          }),
+        );
+        scope.quiescing = false;
+        // Native logs write errors, and mutate leaves the Run dirty for the next read.
+        await Promise.allSettled(marks);
+      };
+
+      try {
+        const unsettled = await interruptForSwitch(scope, reason);
+        if (scope !== workspace) throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
+        return { unsettled, resume };
+      } catch (error) {
+        await resume(false);
+        throw error;
+      }
+    },
+
+    interruptForSwitch(reason) {
+      return interruptForSwitch(workspace, reason);
     },
 
     quiesce() {
       return quiesce(workspace);
     },
 
-    forgetAll() {
-      workspace.operations.clear();
-      workspace.runs.clear();
-      workspace.executions.clear();
-      workspace = createWorkspace();
-    },
+    forgetAll,
 
     openApproval(input) {
       return fromPort(
@@ -983,7 +1055,7 @@ export function createAgentRunRecorder({
     async getPendingApproval(runId) {
       const scope = workspace;
       if (!scope.quiescing && !isEnabled()) return null;
-      assertPortAdmission(scope);
+      assertPortAdmission(scope, scope.runs.get(runId));
       const read = () =>
         native<
           | (Omit<PendingApproval, "version"> & { interactionVersion: number })
@@ -1045,7 +1117,7 @@ export function createAgentRunRecorder({
         kind: "recorded",
         runId: run.state.runId,
         async transact(op) {
-          assertAdmission(scope);
+          assertAdmission(scope, run);
           if (transactions.getStore()) {
             throw new Error("AGENT_RUN_REENTRANT_TRANSACTION");
           }
