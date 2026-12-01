@@ -237,6 +237,8 @@ export function CodexDetailContent({
   const phaseBodyFlushesRef = useRef(new Set<() => Promise<void>>());
   const bodySavedRef = useRef<() => void>(() => {});
 
+  /** 名前欄に打って、まだ確定していない。 */
+  const nameDraftRef = useRef(false);
   const summaryRef = useRef(summary);
   const loadedVersionRef = useRef(entry.version);
   const writeTailRef = useRef<Promise<void>>(Promise.resolve());
@@ -274,6 +276,7 @@ export function CodexDetailContent({
   const replaceDraftFromEntry = useCallback((latest: CodexEntry) => {
     loadedVersionRef.current = latest.version;
     setType(latest.type as CodexEntryType);
+    nameDraftRef.current = false;
     setName(latest.name);
     setSummary(latest.summary ?? "");
     summaryRef.current = latest.summary ?? "";
@@ -709,8 +712,9 @@ export function CodexDetailContent({
             useEditorSessionStore.getState().dirtyEditorInstances[
               encodeDocumentKey(documentKey)
             ];
-          // 書けなかった下書きと、読む間に打った分は DB に無い。
+          // 書けなかった下書き、読む間に打った分、確定前の名前は DB に無い。
           const unsaved =
+            nameDraftRef.current ||
             flushed.some((result) => result.status === "rejected") ||
             generation !== editGenerationRef.current;
           if (unsaved || dirty?.has(editorInstanceIdRef.current)) {
@@ -793,6 +797,7 @@ export function CodexDetailContent({
   };
 
   const handleNameBlur = async () => {
+    nameDraftRef.current = false;
     const trimmed = name.trim();
     // Read the live current name from the store, not the `entry` prop: the prop
     // can lag a prior rename, which would make oldName the name from two edits
@@ -1115,7 +1120,10 @@ export function CodexDetailContent({
         showReading={showReadings}
         selectedTags={selectedTags}
         tagsLoading={tagsLoading}
-        onNameChange={setName}
+        onNameChange={(value) => {
+          nameDraftRef.current = true;
+          setName(value);
+        }}
         onNameCommit={() => void handleNameBlur()}
         onPrimaryReadingCommit={(reading) =>
           void handlePrimaryReadingCommit(reading)

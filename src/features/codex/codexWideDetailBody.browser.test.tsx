@@ -80,6 +80,7 @@ import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore
 import { _resetDocumentSaveCoordinatorForTests } from "@/features/editor/document/documentSaveCoordinator";
 import { _resetRetainedEditorRecoveryDraftsForTests } from "@/features/editor/editorSaveRegistry";
 import { EditorPane } from "@/features/editor/EditorPane";
+import { useSettingsStore } from "@/features/settings/settingsStore";
 import { useFocusedContentEditorStore } from "@/store/focusedContentEditorStore";
 import { processExternalEventsForTest } from "@/features/concurrency/externalWriteFeed";
 import { registerExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
@@ -1322,15 +1323,15 @@ describe("幅を切り替える直前に打った、遅れて保存する欄", (
   );
 
   it(
-    "確定前の名前は、またぐと DB の名前に戻る",
+    "確定前の名前は、またいでも欄に残り、確定するまで保存しない",
     async () => {
       const s = await open(WIDE);
-      await userEvent.type(field(s, "codex-detail-name"), "X");
+      await userEvent.type(field(s, "codex-detail-name"), "{End}X");
       await narrowed(s);
       expect({
         name: field(s, "codex-detail-name").value,
         saved: h.row!.name,
-      }).toEqual({ name: "N", saved: "N" });
+      }).toEqual({ name: "NX", saved: "N" });
     },
     T,
   );
@@ -1342,6 +1343,8 @@ describe("読み直しと版の組", () => {
     s.view.getByPlaceholderText(
       i18n.t("codex.detail.phaseSummaryPlaceholder"),
     ) as HTMLTextAreaElement;
+  const input = (s: Setup, id: string) =>
+    s.view.getByTestId(id) as HTMLInputElement;
   /** ほかの窓が Phase の要約を保存した。 */
   const peerWritesPhaseSummary = (value: string) => {
     h.phase = {
@@ -1493,6 +1496,50 @@ describe("読み直しと版の組", () => {
         SAVED,
       );
       expect(h.phase!.summaryOverride).toBe("peer");
+    },
+    T,
+  );
+
+  it(
+    "打ちかけの名前は、狭くしても残り、続きを打って確定できる",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      await userEvent.type(input(s, "codex-detail-name"), "{End}X");
+      s.resize(NARROW);
+      await s.detailReady("start.");
+      await sleep(300);
+      expect(document.activeElement).toBe(input(s, "codex-detail-name"));
+      await userEvent.keyboard("Y");
+      await userEvent.tab();
+      await sleep(1500);
+      expect({
+        screen: input(s, "codex-detail-name").value,
+        db: h.row!.name,
+      }).toEqual({ screen: "NXY", db: "NXY" });
+    },
+    T,
+  );
+
+  it(
+    "打ちかけの読みは、狭くしても残り、続きを打って確定できる",
+    async () => {
+      useSettingsStore.setState({ projectLanguage: "ja" });
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      const reading = () => input(s, "codex-hero-reading-input");
+      await userEvent.type(reading(), "{End}あ");
+      const typed = reading().value;
+      s.resize(NARROW);
+      await s.detailReady("start.");
+      await sleep(300);
+      await userEvent.keyboard("い");
+      await userEvent.tab();
+      await sleep(1500);
+      expect({
+        screen: reading().value,
+        db: String(h.row!.readings).includes(`${typed}い`),
+      }).toEqual({ screen: `${typed}い`, db: true });
     },
     T,
   );
