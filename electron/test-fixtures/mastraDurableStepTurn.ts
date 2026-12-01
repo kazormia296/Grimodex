@@ -11,10 +11,12 @@ import { loadMastraForTest } from "../main/mastra/agentModel.testSupport.js";
 import type { AgentWireArgs } from "../main/mastra/agentWire.js";
 import {
   fixtureAudit,
+  fixtureTreeMutation,
   instructions,
   lostReplyError,
   missingSceneId,
   question,
+  readFixtureScene,
   route,
   snippetCallId,
   snippetRequestId,
@@ -44,6 +46,9 @@ export type FixtureBackend = NativeMemoryBackend &
       | "openWorkspace"
       | "shutdownWorkspaceLifecycle"
       | "dbExecute"
+      | "treeNodeCreate"
+      | "treeNodeDelete"
+      | "treeNodePatch"
       | "getGlobalSettings"
       | "saveGlobalSettings"
     >
@@ -60,14 +65,17 @@ assert.ok(root && (mode === "continuous" || mode === "interrupt"));
 assert.ok(
   [
     "read",
+    "scene-revision",
     "missing-scene",
     "lost-reply",
     "before-native-write",
     "after-native-commit",
   ].includes(scenario),
 );
-const definition = scenario === "read" ? tool : snippetTool;
-const finalSend = scenario === "read" ? 2 : 1;
+const readScenario = scenario === "read" || scenario === "scene-revision";
+const definition = readScenario ? tool : snippetTool;
+const readBatches = [["alpha", "beta"], ["gamma"]] as const;
+const finalSend = readScenario ? 2 : 1;
 const appData = path.join(root, "app-data");
 mkdirSync(appData, { recursive: true });
 const addon = fileURLToPath(
@@ -118,6 +126,19 @@ try {
     },
   });
   await native.openWorkspace(workspacePath);
+  if (scenario === "scene-revision") {
+    for (const id of readBatches.flat()) {
+      await native.treeNodeCreate({
+        ...fixtureTreeMutation(projectId, `mp9-create-${id}`),
+        id,
+        parentId: null,
+        nodeType: "scene",
+        title: "body for " + id,
+        sortOrder: `mp9-${id}`,
+        content: "{}",
+      });
+    }
+  }
   const chatSessionId = "mp9-thread";
   const turnId = "mp9-turn";
   const runId = "mp9-run";
@@ -191,7 +212,7 @@ try {
             description: definition.description,
             async execute(args, { toolCallId, includeSourceBasis }) {
               assert.equal(includeSourceBasis, true);
-              if (scenario !== "read") {
+              if (!readScenario) {
                 assert.equal(toolCallId, snippetCallId);
                 const { title, sceneId } = args as {
                   title: string;
@@ -229,16 +250,25 @@ try {
                 throw new Error(lostReplyError);
               }
               const { id } = args as { id: string };
+              const scene =
+                scenario === "scene-revision"
+                  ? await readFixtureScene(native, projectId, id)
+                  : { title: "body for " + id, version: 7 };
+              assert.ok(scene);
               appendFileSync(
                 path.join(root, "effects.jsonl"),
                 JSON.stringify({ toolCallId, id }) + "\n",
               );
               return {
-                text: "body for " + id,
+                text: scene.title,
                 summary: "read",
                 tokensUsed: 1,
                 sourceBasis: [
-                  { sourceKind: "tree_node", sourceId: id, version: "7" },
+                  {
+                    sourceKind: "tree_node",
+                    sourceId: id,
+                    version: String(scene.version),
+                  },
                 ],
               };
             },
@@ -288,7 +318,7 @@ try {
               stopReason: "end_turn",
             };
           }
-          if (scenario !== "read") {
+          if (!readScenario) {
             return {
               blocks: [
                 {
@@ -306,7 +336,7 @@ try {
               stopReason: "tool_use",
             };
           }
-          const ids = sends === 1 ? ["alpha", "beta"] : ["gamma"];
+          const ids = sends === 1 ? readBatches[0] : readBatches[1];
           return {
             blocks: ids.map((id) => ({
               type: "tool_use" as const,
