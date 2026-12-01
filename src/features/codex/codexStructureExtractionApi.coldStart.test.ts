@@ -8,6 +8,7 @@ afterEach(() => {
 const getRunReviewBundleMock = vi.hoisted(() => vi.fn());
 const getRunMock = vi.hoisted(() => vi.fn());
 const listResumableRunsMock = vi.hoisted(() => vi.fn());
+const carryoverSourceMock = vi.hoisted(() => vi.fn());
 
 vi.mock(
   "@/application/narrative-extraction/nativeApi",
@@ -20,6 +21,8 @@ vi.mock(
       ...actual,
       narrativeExtractionGetRunReviewBundle: getRunReviewBundleMock,
       narrativeExtractionGetRun: getRunMock,
+      captureNarrativeExtractionWorkspaceBinding: async () => ({}),
+      narrativeExtractionCodexCarryoverSource: carryoverSourceMock,
     };
   },
 );
@@ -131,6 +134,8 @@ describe("getCodexStructureExtractionReview cold-start restore", () => {
         anchorId: "a1",
         quote: "ライカは友人だ",
         documentRef: "doc:scene-1",
+        sceneId: "s1",
+        sceneTitle: "Scene 1",
         method: "exact" as const,
       },
     ];
@@ -299,6 +304,10 @@ describe("getCodexStructureExtractionReview cold-start restore", () => {
       "codex.entry.create",
     );
     expect(restored.proposals[0]?.evidence[0]?.quote).toBe("ライカは友人だ");
+    expect(restored.proposals[0]?.evidence[0]).toMatchObject({
+      sceneId: "s1",
+      sceneTitle: "Scene 1",
+    });
     expect(restored.relationProposals[0]?.proposal.dependencies).toEqual([
       { kind: "requires-resolution", proposalId: "prop-entity-cold" },
     ]);
@@ -2044,9 +2053,18 @@ describe("restoreCodexStructureExtractionReview folder + candidate fallback", ()
     getRunReviewBundleMock.mockReset();
     getRunMock.mockReset();
     listResumableRunsMock.mockReset();
+    carryoverSourceMock.mockReset();
+    carryoverSourceMock.mockRejectedValue(new Error("unavailable"));
   });
 
-  it("skips other-folder and broken runs, restores matching folder review", async () => {
+  const scope = {
+    projectId: "project-cold",
+    workspacePath: "/ws/cold",
+    openRevision: 3,
+    folderId: "folder-a",
+  };
+
+  function mockReviewRuns() {
     listResumableRunsMock.mockResolvedValue([
       {
         run: {
@@ -2179,16 +2197,49 @@ describe("restoreCodexStructureExtractionReview folder + candidate fallback", ()
         };
       },
     );
+  }
 
-    const restored = await restoreCodexStructureExtractionReview({
-      projectId: "project-cold",
-      workspacePath: "/ws/cold",
-      openRevision: 3,
-      folderId: "folder-a",
-    });
+  it("skips other-folder and broken runs, restores matching folder review", async () => {
+    mockReviewRuns();
+    const restored = await restoreCodexStructureExtractionReview(scope);
 
     expect(restored?.runId).toBe("run-old-review");
     expect(restored?.folderId).toBe("folder-a");
     expect(useCodexStructureExtractionStore.getState().projection).toBeNull();
+  });
+
+  it("opens the latest analysis named by the carryover read and marks carried proposals", async () => {
+    mockReviewRuns();
+    carryoverSourceMock.mockResolvedValue({
+      latestRunId: "run-old-review",
+      truncated: false,
+      judgments: [
+        {
+          source: {
+            runId: "run-old-review",
+            proposalId: "prop-old",
+            carried: true,
+          },
+        },
+      ],
+    });
+    const restored = await restoreCodexStructureExtractionReview(scope);
+
+    expect(restored?.runId).toBe("run-old-review");
+    expect(restored?.proposals.map((row) => row.carriedOver)).toEqual([true]);
+    expect(listResumableRunsMock).not.toHaveBeenCalled();
+  });
+
+  it("falls back to the resumable runs when the latest analysis cannot be opened", async () => {
+    mockReviewRuns();
+    carryoverSourceMock.mockResolvedValue({
+      latestRunId: "run-crash",
+      truncated: false,
+      judgments: [],
+    });
+    const restored = await restoreCodexStructureExtractionReview(scope);
+
+    expect(restored?.runId).toBe("run-old-review");
+    expect(listResumableRunsMock).toHaveBeenCalledOnce();
   });
 });

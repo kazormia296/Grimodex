@@ -1022,7 +1022,7 @@ pub fn narrative_extraction_apply_commit_with_control(
             )?;
             let validation_commit_map =
                 build_validation_commit_map(&sealed_plan.entity_bindings, &sealed_plan.operations)?;
-            validate_operation_field_authority(
+            let date_repairs = validate_operation_field_authority(
                 conn,
                 &sealed_plan.project_id,
                 &applications,
@@ -1117,6 +1117,9 @@ pub fn narrative_extraction_apply_commit_with_control(
             let mut after_snapshots = Vec::new();
             let mut scene_scope_refresh_events = Vec::new();
             let mut application_ids = Vec::with_capacity(payload.applications.len());
+            let repair_ids = date_repairs.values().map(String::as_str).collect();
+            let repairs = crate::chronicle_date_migration::update_date_repairs(conn, &payload.project_id, &repair_ids)?;
+            let mut system_dated_operations = HashMap::new();
             // Kept so each Contribution can name the operation that produced
             // it (SCHEMA 29). 1:1 with `payload.operations` by construction,
             // the same way `application_ids` is.
@@ -1136,16 +1139,20 @@ pub fn narrative_extraction_apply_commit_with_control(
                         let event_payload = parse_event_create_payload(&op.payload)?;
                         let ordinal = &ordinals[ordinal_index];
                         ordinal_index += 1;
-                        let result = apply_chronicle_event_create(ChronicleEventCreateContext {
-                            conn,
-                            project_id: &payload.project_id,
-                            session_id: &payload.session_id,
-                            surface: payload.surface.as_deref(),
-                            payload: &event_payload,
-                            ordinal,
-                            now: &now,
-                            timestamp,
-                        })?;
+                        let (result, assigned_date) =
+                            apply_chronicle_event_create(ChronicleEventCreateContext {
+                                conn,
+                                project_id: &payload.project_id,
+                                session_id: &payload.session_id,
+                                surface: payload.surface.as_deref(),
+                                payload: &event_payload,
+                                ordinal,
+                                now: &now,
+                                timestamp,
+                            })?;
+                        if assigned_date {
+                            system_dated_operations.insert(index, super::TEMPORAL_FIELD_PATHS);
+                        }
                         (
                             "event",
                             result.entity_id,
@@ -1383,11 +1390,16 @@ pub fn narrative_extraction_apply_commit_with_control(
                     }
                     OP_KIND_EVENT_METADATA_PATCH => {
                         let event_payload = parse_event_metadata_patch_payload(&op.payload)?;
+                        let repair = date_repairs.get(&index).map(|id| repairs[id]);
+                        if let Some(repair) = repair {
+                            system_dated_operations.insert(index, repair.field_paths());
+                        }
                         let result = apply_event_metadata_patch_in_tx(
                             conn,
                             &payload.project_id,
                             &event_payload,
                             &now,
+                            repair,
                         )?;
                         (
                             "temporal_event_chronicle",
@@ -1736,6 +1748,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                 &payload.operations,
                 &now,
                 &commit_map,
+                &system_dated_operations,
             )?;
 
             let after_json = json!({
@@ -1993,6 +2006,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                 || message.contains("NEX_SCOPE_AUTHORITY_CORPUS_ARTIFACT_INVALID")
                 || message.contains("NEX_CHRONICLE_APPLY_REVIEW_INCOMPLETE")
                 || message.contains("NEX_CHRONICLE_APPLY_COVERAGE_MISMATCH")
+                || message.contains("NEX_CHRONICLE_APPLY_SECRET_FORBIDDEN")
                 || message.contains("NEX_CHRONICLE_PLAN_PROPOSAL_SET_INCONSISTENT")
                 || message.contains("NEX_PROPOSAL_PAYLOAD_MISMATCH")
                 || message.contains("NEX_PREPARED_POLICY_CHANGED")
@@ -2284,12 +2298,15 @@ fn validate_commit_plan(
         match op.kind.as_str() {
             OP_KIND_EVENT_CREATE => {
                 let payload = parse_event_create_payload(&op.payload)?;
-                // 抽出の取り込みは、年表の出来事を常に secret で作る（DR-CAS-2）。
-                // 提案への束縛や形式の枝より前に、操作そのものへ掛ける。
                 anyhow::ensure!(
-                    payload.secret,
-                    "NEX_CHRONICLE_APPLY_SECRET_REQUIRED: extraction commit must create Chronicle events as secret (operation '{}')",
-                    payload.event_id
+                    !payload.secret,
+                    "NEX_CHRONICLE_APPLY_SECRET_FORBIDDEN: chronicle events must not be created secret"
+                );
+                // 開示シーンも取り込みは入れない（確認 104）。旧形式は operation の payload を
+                // そのまま比較するので、組み立て直しの照合には頼らず、共通の検査で拒む。
+                anyhow::ensure!(
+                    payload.reveal_scene_id.as_deref().is_none_or(str::is_empty),
+                    "NEX_CHRONICLE_APPLY_SECRET_FORBIDDEN: chronicle events must not be created with a reveal scene"
                 );
                 ensure_event_id_available(conn, ctx.project_id, &payload.event_id)?;
                 ensure_scene_versions(conn, ctx.project_id, &payload.evidence_scene_links)?;
@@ -3121,7 +3138,7 @@ fn compile_current_chronicle_event_operation_payload(
                 "NEX_PROPOSAL_PAYLOAD_MISMATCH: current Chronicle proposal has no disclosure.revealDocumentRef"
             )
         })?;
-    let (reveal_scene_id, _) = document_authority.get(reveal_document_ref).ok_or_else(|| {
+    document_authority.get(reveal_document_ref).ok_or_else(|| {
         anyhow::anyhow!(
             "NEX_PROPOSAL_PAYLOAD_MISMATCH: unknown reveal document ref '{reveal_document_ref}'"
         )
@@ -3133,10 +3150,9 @@ fn compile_current_chronicle_event_operation_payload(
         "kind": "generic",
         "precision": "unknown",
         "placement": { "mode": "append-tail", "afterOrdinal": null },
-        // 版の disclosure.secret は IR の関門。年表の出来事は版の値に関わらず
-        // 常に secret で作る（DR-CAS-1）。画面側の compiler.ts と同時に変えること。
-        "secret": true,
-        "revealSceneId": reveal_scene_id,
+        // revealDocumentRef は版の参照検査にだけ使い、出来事へは投影しない。
+        "secret": false,
+        "revealSceneId": null,
         "evidenceSceneLinks": evidence_scene_links,
         "detail": null,
         "primaryCodexId": null,

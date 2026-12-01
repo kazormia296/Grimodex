@@ -100,3 +100,24 @@ describe("ToolCallBlock — 元に戻す", () => {
     expect(useUiUndoStore.getState().entries[id]?.status).toBe("available");
   });
 });
+
+it.each([{ params: null }, { params: ["synthetic"] }])(
+  "renders the saved refusal when the model returned non-object params %j",
+  ({ params }) => {
+    const saved = record({
+      name: "create_event",
+      params: params as unknown as Record<string, unknown>,
+      resultSummary: "ツールの入力形式または項目に問題があります。",
+    });
+    render(<ToolCallBlock record={saved} />);
+    expect(
+      screen.getByText(/ツールの入力形式または項目に問題があります。/),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /create_event/ }));
+    expect(
+      screen.getByText("Params:").parentElement?.querySelector("pre")
+        ?.textContent,
+    ).toBe(JSON.stringify(params, null, 2));
+  },
+);

@@ -65,6 +65,22 @@ import {
   deleteNode as deletePersistedNode,
 } from "./api";
 
+// 付箋の読み戻し自体は ownerStickyMemory.test.ts。ここでは呼ぶ順序だけを見る。
+const stickyMemory = vi.hoisted(() => ({
+  capture: vi.fn(async (_id: string, _keys: unknown) => undefined),
+  restore: vi.fn(async (_id: string, _remap?: unknown) => undefined),
+}));
+vi.mock(
+  "@/features/editor/stickies/ownerStickyMemory",
+  async (importOriginal) => ({
+    ...(await importOriginal<object>()),
+    createOwnerStickyMemory: () => stickyMemory,
+  }),
+);
+
+const order = (mock: { mock: { invocationCallOrder: number[] } }) =>
+  mock.mock.invocationCallOrder.at(-1)!;
+
 const mockCreatePersistedNode = vi.mocked(createPersistedNode);
 const mockDeletePersistedNode = vi.mocked(deletePersistedNode);
 
@@ -633,5 +649,32 @@ describe("createNode pendingRevealId (scroll trigger)", () => {
       .createNode({ nodeType: "folder", parentId: null });
 
     expect(useTreeStore.getState().pendingRevealId).toBeNull();
+  });
+});
+
+describe("createNode keeps editor stickies across undo and redo", () => {
+  it("reads them before the undo deletes the node and restores them after the redo", async () => {
+    const created = await useTreeStore
+      .getState()
+      .createNode({ nodeType: "scene", parentId: null });
+    const command = useGlobalHistoryStore.getState().past.at(-1)!;
+    expect(stickyMemory.capture).not.toHaveBeenCalled();
+
+    await command.undo();
+    expect(stickyMemory.capture).toHaveBeenCalledWith(
+      created!.id,
+      expect.arrayContaining([
+        { kind: "tree", id: created!.id, storage: "database" },
+      ]),
+    );
+    expect(order(stickyMemory.capture)).toBeLessThan(
+      order(mockDeletePersistedNode),
+    );
+
+    await command.redo();
+    expect(stickyMemory.restore).toHaveBeenCalledWith(created!.id);
+    expect(order(stickyMemory.restore)).toBeGreaterThan(
+      order(mockCreatePersistedNode),
+    );
   });
 });

@@ -28,6 +28,11 @@ import {
   findInvalidAgentSettingChanges,
 } from "./agentSettingCatalog.js";
 import { MODEL_CAPABILITY_SNAPSHOT_COMMAND } from "./modelCapabilitySnapshotWire.js";
+import {
+  MASTRA_AGENT_TURN_ANSWER_COMMAND,
+  MASTRA_AGENT_TURN_CANCEL_COMMAND,
+  MASTRA_AGENT_TURN_START_COMMAND,
+} from "./mastraAgentTurnWire.js";
 import { nir1LocalAuditReservedField } from "./nir1LocalAuditNamespace.js";
 import {
   PROFILE_ACTIVATION_REQUEST_COMMAND,
@@ -348,7 +353,67 @@ export const BACKEND_EVENT_CHANNEL_ALLOWLIST = [
 ] as const;
 
 /** Electron main 専用のイベント。renderer / backend callback からは送れない。 */
+export const MASTRA_AGENT_TURN_PROGRESS_EVENT = "mastra:agent-turn-progress";
+/** Main asks the renderer to run one UI tool; the event carries its bounded arguments. */
+export const MASTRA_AGENT_TURN_QUESTION_EVENT = "mastra:agent-turn-question";
+/** Main reports a completed write to the originating renderer without its body. */
+export const MASTRA_AGENT_WRITE_COMPLETED_EVENT =
+  "mastra:agent-write-completed";
+
+export interface MastraAgentWriteCompletedEvent {
+  readonly targetId: string;
+  readonly undoId: string;
+}
+
+const MASTRA_AGENT_WRITE_EVENT_ID_UTF16_MAX = 200;
+
+/** Parse the exact identifier-only completion event payload. */
+export function parseMastraAgentWriteCompletedEvent(
+  value: unknown,
+): MastraAgentWriteCompletedEvent | null {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    Array.isArray(value) ||
+    (Object.getPrototypeOf(value) !== Object.prototype &&
+      Object.getPrototypeOf(value) !== null)
+  ) {
+    return null;
+  }
+  const payload = value as Record<string, unknown>;
+  const keys = Object.keys(payload);
+  const validId = (id: unknown): id is string => {
+    if (
+      typeof id !== "string" ||
+      id.length === 0 ||
+      id.length > MASTRA_AGENT_WRITE_EVENT_ID_UTF16_MAX ||
+      id.trim() !== id
+    ) {
+      return false;
+    }
+    for (const character of id) {
+      const code = character.charCodeAt(0);
+      if (code < 32 || code === 127) return false;
+    }
+    return true;
+  };
+  if (
+    keys.length !== 2 ||
+    !keys.includes("targetId") ||
+    !keys.includes("undoId") ||
+    !validId(payload.targetId) ||
+    !validId(payload.undoId)
+  ) {
+    return null;
+  }
+  return { targetId: payload.targetId, undoId: payload.undoId };
+}
+
 export const MAIN_EVENT_CHANNEL_ALLOWLIST = [
+  MASTRA_AGENT_TURN_QUESTION_EVENT,
+  MASTRA_AGENT_WRITE_COMPLETED_EVENT,
+  // Mastra agent turn progress is a numeric / identifier-only main event.
+  MASTRA_AGENT_TURN_PROGRESS_EVENT,
   // electron-updater の byte progress（Phase 4）
   "updater:download-progress",
   // Web Editor handoff deep link: UIを開く合図のみ。path/contentは含めない。
@@ -503,7 +568,143 @@ export interface CancelCurrentChatInputReceipt {
   readonly messageId: string;
 }
 
+export interface IdentityCorrectionSurfaceInput {
+  readonly surface: string;
+  readonly sceneIds: readonly string[];
+}
+
+export type IdentityCorrectionSurfaceOutcome =
+  | {
+      readonly kind: "bound";
+      readonly entryId: string;
+      readonly ruleRevisionId: string;
+      readonly scope: "scene" | "project";
+    }
+  | { readonly kind: "conflict"; readonly ruleRevisionIds: readonly string[] }
+  | { readonly kind: "none" };
+
+export interface IdentityCorrectionSurfaceResolution {
+  readonly byScene: readonly {
+    readonly sceneId: string | null;
+    readonly outcome: IdentityCorrectionSurfaceOutcome;
+  }[];
+}
+
+export interface IdentityCorrectionSurfaceResolveResult {
+  readonly resolutions: readonly IdentityCorrectionSurfaceResolution[];
+  readonly unmatchedRuleCounts: {
+    readonly deletedEntry: number;
+    readonly otherProjectEntry: number;
+  };
+}
+
+export type IdentityCorrectionExtractionApplyOutcome =
+  | "applied"
+  | "unchanged"
+  | "conflict"
+  | "scene-split";
+
+export interface IdentityCorrectionExtractionApplyItemInput {
+  readonly proposalId: string;
+  readonly expectedRevisionId: string;
+  /** The proposal's surface and the scenes the rules were read for; Native re-resolves them. */
+  readonly surface: string;
+  readonly sceneIds: readonly string[];
+  readonly ruleRevisionIds: readonly string[];
+  readonly outcome: IdentityCorrectionExtractionApplyOutcome;
+  readonly reasonCode:
+    | "rule-bound"
+    | "already-bound"
+    | "rule-conflict"
+    | "scene-split";
+  readonly payloadJson?: Readonly<Record<string, unknown>>;
+  readonly inheritReconciliationEnvelope?: {
+    readonly parentRevisionId: string;
+    readonly expectedEnvelopeDigest: string;
+  };
+}
+
+export interface IdentityCorrectionExtractionApplyRequest {
+  readonly projectId: string;
+  readonly runId: string;
+  readonly items: readonly IdentityCorrectionExtractionApplyItemInput[];
+}
+
+export type IdentityCorrectionExtractionApplyItemResult =
+  | {
+      readonly proposalId: string;
+      readonly outcome: "applied";
+      readonly revisionId: string;
+      readonly reconciliationEnvelopeDigest: string;
+    }
+  | {
+      readonly proposalId: string;
+      readonly outcome: "unchanged" | "conflict" | "scene-split" | "stale";
+      readonly revisionId?: never;
+      readonly reconciliationEnvelopeDigest?: never;
+    };
+
+export interface IdentityCorrectionExtractionApplyResult {
+  readonly items: readonly IdentityCorrectionExtractionApplyItemResult[];
+  readonly outcomeCounts: {
+    readonly applied: number;
+    readonly unchanged: number;
+    readonly conflict: number;
+    readonly "scene-split": number;
+    readonly stale: number;
+  };
+}
+
+export interface IdentityCorrectionRuleReapplyPayload {
+  readonly projectId: string;
+  readonly ruleRevisionId: string;
+}
+
+export interface IdentityCorrectionRuleReapplyResult {
+  readonly counts: {
+    readonly bound: number;
+    readonly restored: number;
+    readonly unchanged: number;
+    readonly conflict: number;
+    readonly sceneSplit: number;
+    readonly stale: number;
+    readonly authorEdited: number;
+    readonly heldByAuthor: number;
+    readonly approved: number;
+    readonly relatedDecided: number;
+    readonly entryUnavailable: number;
+    readonly unsupported: number;
+  };
+}
+
 export interface NapiBackendLike {
+  // Main-only AgentRun storage (DR-A3-19). These methods return JSON strings.
+  agentRunStart?(payload: unknown): Promise<string>;
+  agentRunStartSuperseding?(payload: unknown): Promise<string>;
+  agentRunInterrupt?(payload: unknown): Promise<string>;
+  agentRunBeginFinalizing?(payload: unknown): Promise<string>;
+  agentRunFinishFinalizing?(payload: unknown): Promise<string>;
+  agentRunFinishWithoutMessages?(payload: unknown): Promise<string>;
+  agentRunDiscard?(payload: unknown): Promise<string>;
+  agentRunClaim?(payload: unknown): Promise<string>;
+  agentRunAppendToolCalls?(payload: unknown): Promise<string>;
+  agentRunAddAuditExecutionId?(payload: unknown): Promise<string>;
+  agentRunUpdateToolCall?(payload: unknown): Promise<string>;
+  agentRunWriteCheckpoint?(payload: unknown): Promise<string>;
+  agentRunMarkNotResumable?(payload: unknown): Promise<string>;
+  agentRunTouchActivity?(payload: unknown): Promise<string>;
+  agentRunOpenQuestion?(payload: unknown): Promise<string>;
+  agentRunAnswer?(payload: unknown): Promise<string>;
+  agentRunOpenApproval?(payload: unknown): Promise<string>;
+  agentRunDecideApproval?(payload: unknown): Promise<string>;
+  agentRunInvalidateApproval?(payload: unknown): Promise<string>;
+  agentRunGetPendingApproval?(payload: unknown): Promise<string>;
+  agentRunRecover?(payload: unknown): Promise<string>;
+  agentRunRecoverFinalizing?(payload: unknown): Promise<string>;
+  agentRunListOwned?(payload: unknown): Promise<string>;
+  agentRunListFinalizing?(payload: unknown): Promise<string>;
+  agentRunGetStatus?(payload: unknown): Promise<string>;
+  agentRunGetUnfinishedForSession?(payload: unknown): Promise<string>;
   /** Main-only D2a startup barrier; never registered in renderer IPC. */
   initializeProfileEgress?(): Promise<string>;
   /** Main-only registration of a main-issued caller identity. */
@@ -881,6 +1082,16 @@ export interface NapiBackendLike {
     payload: unknown,
     callerIdentity?: string,
   ): Promise<string>;
+  /** Bounded Codex-ID reader for current, human-approved typed Revisions. */
+  nir1EntityRelationApprovedCodexFilter?(
+    payload: unknown,
+    callerIdentity?: string,
+  ): Promise<string>;
+  /** Read-only typed change review; unavailable results retain their reason. */
+  nir1ChangeReviewRead?(
+    payload: unknown,
+    callerIdentity?: string,
+  ): Promise<string>;
   /** Dedicated typed current-by-review-Run reader for cold reopen. */
   nir1EntityRelationRevisionReadCurrent?(
     payload: unknown,
@@ -1115,6 +1326,23 @@ export interface NapiBackendLike {
   foreshadowCreate(payload: unknown): Promise<string>;
   foreshadowUpdate(id: string, patch: unknown): Promise<string>;
   foreshadowDelete(payload: unknown): Promise<string>;
+  identityCorrectionRuleCreate?(payload: unknown): Promise<string>;
+  identityCorrectionRuleSupersede?(
+    previousRevisionId: string,
+    payload: unknown,
+  ): Promise<string>;
+  identityCorrectionRuleRetire?(payload: unknown): Promise<string>;
+  identityCorrectionRulesList?(projectId: string): Promise<string>;
+  identityCorrectionResolveSurfaces?(
+    projectId: string,
+    inputs: readonly IdentityCorrectionSurfaceInput[],
+  ): Promise<string>;
+  identityCorrectionExtractionApply?(
+    payload: IdentityCorrectionExtractionApplyRequest,
+  ): Promise<string>;
+  identityCorrectionRuleReapply?(
+    payload: IdentityCorrectionRuleReapplyPayload,
+  ): Promise<string>;
   foreshadowListWithLabels(projectId: string): Promise<string>;
   foreshadowListOpenForContext(projectId: string): Promise<string>;
   foreshadowGetSceneInfo(sceneId: string): Promise<string>;
@@ -1190,11 +1418,19 @@ export interface NapiBackendLike {
     payload: unknown,
     workspaceBinding: unknown,
   ): Promise<string>;
+  narrativeExtractionCodexCarryoverSource?(
+    payload: unknown,
+    workspaceBinding: unknown,
+  ): Promise<string>;
   narrativeExtractionListResumableRuns(payload: unknown): Promise<string>;
   narrativeExtractionIsRunResumableForReview?(
     payload: unknown,
   ): Promise<string>;
   narrativeExtractionListChronicleTaskResumeCandidates?(
+    payload: unknown,
+  ): Promise<string>;
+  narrativeExtractionListSceneProposals?(payload: unknown): Promise<string>;
+  narrativeExtractionListRedecidableProposals?(
     payload: unknown,
   ): Promise<string>;
   narrativeExtractionCancelRun(
@@ -1225,6 +1461,9 @@ export interface NapiBackendLike {
   narrativeExtractionAppendDecision(payload: unknown): Promise<string>;
   narrativeExtractionAppendHumanDecision(payload: unknown): Promise<string>;
   narrativeExtractionChronicleBulkApprove(payload: unknown): Promise<string>;
+  narrativeExtractionReapproveAppliedProposals(
+    payload: unknown,
+  ): Promise<string>;
   narrativeExtractionReviseAndDecide(payload: unknown): Promise<string>;
   narrativeExtractionReviseAndDecideAsHuman(payload: unknown): Promise<string>;
   narrativeExtractionSetHumanFieldLock(payload: unknown): Promise<string>;
@@ -1237,6 +1476,9 @@ export interface NapiBackendLike {
   narrativeMaintenanceAttentionSet?(payload: unknown): Promise<string>;
   narrativeMaintenanceAttentionClear?(payload: unknown): Promise<string>;
   narrativeMaintenanceInboxList?(payload: unknown): Promise<string>;
+  narrativeMaintenanceHealthSummary?(payload: unknown): Promise<string>;
+  narrativeMaintenanceStaleProposalCount?(payload: unknown): Promise<string>;
+  narrativeMaintenanceStaleProposalScenes?(payload: unknown): Promise<string>;
   // Gate C2 Run Kind Policy: the five named operations replacing the old
   // two-value rebuildNarrativeDependencyIndex(mode: verify|repair)
   verifyNarrativeDependencyGraph?(payload: unknown): Promise<string>;
@@ -1504,6 +1746,128 @@ function requireChronicleTaskResumeCandidatesPayload(
   return { projectId, limit };
 }
 
+/**
+ * The page size cap lives in Native (SCENE_PROPOSALS_PAGE_MAX) and cuts a larger
+ * request down to it; Main only keeps the value a Rust `u32` can hold.
+ */
+const SCENE_PROPOSALS_LIMIT_WIRE_MAX = 0xffff_ffff;
+/**
+ * An identity or cursor longer than this cannot be one of ours. Native counts
+ * UTF-8 bytes (`IDENTITY_MAX_BYTES`) and is the final authority; Main counts the
+ * same unit so a multi-byte id is refused here with the same limit.
+ */
+const SCENE_PROPOSALS_ID_MAX_BYTES = 256;
+
+function requireProposalPagePayload(
+  args: CommandArgs,
+  command:
+    | "narrative_extraction_list_scene_proposals"
+    | "narrative_extraction_list_redecidable_proposals",
+): CommandArgs {
+  const payload = requireRecord(args, "payload", command);
+  const allowedKeys = new Set(["projectId", "cursor", "limit"]);
+  const sceneScoped = command === "narrative_extraction_list_scene_proposals";
+  if (sceneScoped) allowedKeys.add("sceneId");
+  for (const key of Object.keys(payload)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  const exactString = (key: "projectId" | "sceneId" | "cursor") => {
+    const value = requireNonEmptyString(payload, key, command);
+    if (
+      value.trim().length === 0 ||
+      value.trim() !== value ||
+      new TextEncoder().encode(value).length > SCENE_PROPOSALS_ID_MAX_BYTES
+    ) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected a non-empty exact string of at most ${SCENE_PROPOSALS_ID_MAX_BYTES} bytes`,
+      );
+    }
+    return value;
+  };
+  const validated: CommandArgs = {
+    projectId: exactString("projectId"),
+  };
+  if (sceneScoped) validated.sceneId = exactString("sceneId");
+  if (Object.hasOwn(payload, "cursor") && payload.cursor !== undefined) {
+    validated.cursor = exactString("cursor");
+  }
+  if (Object.hasOwn(payload, "limit") && payload.limit !== undefined) {
+    const limit = requireSafeInteger(payload, "limit", command);
+    if (limit < 1 || limit > SCENE_PROPOSALS_LIMIT_WIRE_MAX) {
+      throw new Error(
+        `invalid args \`limit\` for command \`${command}\`: expected a positive integer`,
+      );
+    }
+    validated.limit = limit;
+  }
+  return validated;
+}
+
+function requireReapproveAppliedProposalsPayload(
+  args: CommandArgs,
+): CommandArgs {
+  const command = "narrative_extraction_reapprove_applied_proposals";
+  const payload = requireRecord(args, "payload", command);
+  const allowedKeys = new Set(["projectId", "targets"]);
+  for (const key of Object.keys(payload)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  const exactString = (
+    record: CommandArgs,
+    key: string,
+    path: string,
+  ): string => {
+    const value = requireNonEmptyString(record, key, command);
+    if (value.trim() !== value) {
+      throw new Error(
+        `invalid args \`${path}\` for command \`${command}\`: expected a non-empty exact string`,
+      );
+    }
+    return value;
+  };
+  const projectId = exactString(payload, "projectId", "projectId");
+  const rawTargets = requireArray(payload, "targets", command);
+  if (rawTargets.length < 1 || rawTargets.length > 4096) {
+    throw new Error(
+      `invalid args \`targets\` for command \`${command}\`: expected 1..4096 items`,
+    );
+  }
+  const seenProposalIds = new Set<string>();
+  const targets = rawTargets.map((value, index) => {
+    const path = `targets[${index}]`;
+    const target = requireRecord({ value }, "value", command);
+    if (
+      Object.keys(target).length !== 2 ||
+      !Object.hasOwn(target, "proposalId") ||
+      !Object.hasOwn(target, "revisionId")
+    ) {
+      throw new Error(
+        `invalid args \`${path}\` for command \`${command}\`: expected exactly proposalId and revisionId`,
+      );
+    }
+    const proposalId = exactString(target, "proposalId", `${path}.proposalId`);
+    if (seenProposalIds.has(proposalId)) {
+      throw new Error(
+        `invalid args \`${path}.proposalId\` for command \`${command}\`: duplicate proposalId`,
+      );
+    }
+    seenProposalIds.add(proposalId);
+    return {
+      proposalId,
+      revisionId: exactString(target, "revisionId", `${path}.revisionId`),
+    };
+  });
+  return { projectId, targets };
+}
+
 function requireReviewResumabilityPayload(args: CommandArgs): CommandArgs {
   const command = "narrative_extraction_is_run_resumable_for_review";
   const payload = requireRecord(args, "payload", command);
@@ -1619,6 +1983,43 @@ function requireResolveCodexCatalogRevisionArgs(
     );
   }
   return [{ projectId }, workspaceBinding];
+}
+
+/**
+ * `narrative_extraction_codex_carryover_source`: read-only. The payload names
+ * the Project and the Codex folder; Native chooses the earlier structure
+ * extraction Runs itself, so the renderer cannot ask for any other record.
+ * confirmedRef=nir1-d2a-codex-carryover-read-proposal/1#caller-profile-egress
+ */
+function requireCodexCarryoverSourceArgs(
+  args: CommandArgs,
+): readonly [CommandArgs, CommandArgs] {
+  const command = "narrative_extraction_codex_carryover_source";
+  const [, workspaceBinding] = requireNarrativeExtractionBoundMutation(
+    args,
+    command,
+  );
+  const payload = requireRecord(args, "payload", command);
+  for (const key of Object.keys(payload)) {
+    if (key !== "projectId" && key !== "folderId") {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  const exact = (key: "projectId" | "folderId"): string => {
+    const value = requireNonEmptyString(payload, key, command);
+    if (value.trim() !== value) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected a non-empty exact string`,
+      );
+    }
+    return value;
+  };
+  return [
+    { projectId: exact("projectId"), folderId: exact("folderId") },
+    workspaceBinding,
+  ];
 }
 
 function requireNarrativeExtractionCaptureWorkspacePath(
@@ -1822,6 +2223,81 @@ function requireNarrativeMaintenanceInboxListPayload(
   }
   requireNonEmptyString(payload, "projectId", command);
   return payload;
+}
+
+function requireNarrativeMaintenanceHealthSummaryPayload(
+  args: CommandArgs,
+): CommandArgs {
+  const command = "narrative_maintenance_health_summary";
+  const payload = requireRecord(args, "payload", command);
+  const allowedKeys = new Set(["projectId"]);
+  for (const key of Object.keys(payload)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  requireNonEmptyString(payload, "projectId", command);
+  return payload;
+}
+
+function requireNarrativeMaintenanceStaleProposalCountPayload(
+  args: CommandArgs,
+): CommandArgs {
+  const command = "narrative_maintenance_stale_proposal_count";
+  const payload = requireRecord(args, "payload", command);
+  const allowedKeys = new Set(["projectId"]);
+  for (const key of Object.keys(payload)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  requireNonEmptyString(payload, "projectId", command);
+  return payload;
+}
+
+function requireNarrativeMaintenanceStaleProposalScenesPayload(
+  args: CommandArgs,
+): CommandArgs {
+  const command = "narrative_maintenance_stale_proposal_scenes";
+  const payload = requireRecord(args, "payload", command);
+  const allowedKeys = new Set(["projectId", "cursor", "limit"]);
+  for (const key of Object.keys(payload)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  const validated: CommandArgs = {
+    projectId: requireNonEmptyString(payload, "projectId", command),
+  };
+  if (payload.cursor !== undefined) {
+    const cursor = requireNonEmptyString(payload, "cursor", command);
+    if (
+      cursor.trim().length === 0 ||
+      cursor.trim() !== cursor ||
+      new TextEncoder().encode(cursor).byteLength > SCENE_PROPOSALS_ID_MAX_BYTES
+    ) {
+      throw new Error(
+        `invalid args \`cursor\` for command \`${command}\`: expected a non-empty exact string of at most ${SCENE_PROPOSALS_ID_MAX_BYTES} bytes`,
+      );
+    }
+    validated.cursor = cursor;
+  }
+  if (payload.limit !== undefined) {
+    const limit = requireSafeInteger(payload, "limit", command);
+    if (limit < 1) {
+      throw new Error(
+        `invalid args \`limit\` for command \`${command}\`: expected a positive integer`,
+      );
+    }
+    validated.limit = limit;
+  }
+  return validated;
 }
 
 // Gate C2 Run Kind Policy: the five named operations replacing the old
@@ -2105,6 +2581,386 @@ function requireForeshadowVersionedPatch(
     );
   }
   return patch;
+}
+
+const IDENTITY_CORRECTION_WRITE_CONTEXT_KEYS = [
+  "requestId",
+  "sessionId",
+  "writerSessionId",
+  // Main binds this to every renderer write with an authority route.
+  "authoritySessionId",
+  "eventUid",
+  "origin",
+  "authorityRoute",
+  "caller",
+  "controls",
+  "provenance",
+  "writesAuthorityProtectedField",
+  "originalTransactionId",
+  "undoJournalId",
+] as const;
+
+const IDENTITY_CORRECTION_RULE_FIELDS_KEYS = [
+  "kind",
+  "scopeKind",
+  "scopeSceneId",
+  "surfaceText",
+  "entryId",
+  "otherEntryId",
+  "canonicalName",
+  "keepPreviousAsAlias",
+  "reason",
+] as const;
+
+function requireIdentityCorrectionWritePayload(
+  args: CommandArgs,
+  command: string,
+): CommandArgs {
+  requireExactKeys(
+    args,
+    command === "identity_correction_rule_supersede"
+      ? ["previousRevisionId", "payload"]
+      : ["payload"],
+    command,
+  );
+  const payload = requireRecord(args, "payload", command);
+  const isRetire = command === "identity_correction_rule_retire";
+  requireExactKeys(
+    payload,
+    [
+      ...(isRetire
+        ? ["projectId", "previousRevisionId", "context"]
+        : ["projectId", "fields", "context"]),
+      ...IDENTITY_CORRECTION_WRITE_CONTEXT_KEYS,
+    ],
+    command,
+  );
+  requireNonEmptyString(payload, "projectId", command);
+  if (isRetire) {
+    requireNonEmptyString(payload, "previousRevisionId", command);
+  } else {
+    const fields = requireRecord(payload, "fields", command);
+    requireExactKeys(fields, IDENTITY_CORRECTION_RULE_FIELDS_KEYS, command);
+    requireNonEmptyString(fields, "kind", command);
+    requireNonEmptyString(fields, "scopeKind", command);
+    for (const key of [
+      "scopeSceneId",
+      "surfaceText",
+      "entryId",
+      "otherEntryId",
+      "canonicalName",
+      "reason",
+    ]) {
+      if (
+        Object.hasOwn(fields, key) &&
+        fields[key] !== null &&
+        typeof fields[key] !== "string"
+      ) {
+        throw new Error(
+          `invalid args \`${key}\` for command \`${command}\`: expected a string or null`,
+        );
+      }
+    }
+    if (
+      Object.hasOwn(fields, "keepPreviousAsAlias") &&
+      fields.keepPreviousAsAlias !== null &&
+      typeof fields.keepPreviousAsAlias !== "boolean"
+    ) {
+      throw new Error(
+        `invalid args \`keepPreviousAsAlias\` for command \`${command}\`: expected a boolean or null`,
+      );
+    }
+  }
+  const context = requireRecord(payload, "context", command);
+  requireExactKeys(context, ["sessionId"], command);
+  requireNonEmptyString(context, "sessionId", command);
+  if (
+    Object.hasOwn(payload, "sessionId") &&
+    payload.sessionId !== context.sessionId
+  ) {
+    throw new Error(
+      `invalid args \`context.sessionId\` for command \`${command}\`: expected to match \`sessionId\``,
+    );
+  }
+  if (
+    requireString(payload, "origin", command) !== "human" ||
+    requireString(payload, "authorityRoute", command) !== "human-direct"
+  ) {
+    throw new Error(
+      `invalid authority route for command \`${command}\`: only human-direct writes are allowed`,
+    );
+  }
+  if (
+    payload.provenance !== null ||
+    payload.originalTransactionId !== null ||
+    payload.undoJournalId !== null
+  ) {
+    throw new Error(
+      `invalid authority context for command \`${command}\`: revision writes are forward human mutations`,
+    );
+  }
+  requireCanonicalAuthorityContext(payload, command);
+  if (command === "identity_correction_rule_supersede") {
+    requireNonEmptyString(args, "previousRevisionId", command);
+  }
+  return payload;
+}
+
+function requireIdentityCorrectionSurfaceInputs(
+  args: CommandArgs,
+): IdentityCorrectionSurfaceInput[] {
+  const command = "identity_correction_resolve_surfaces";
+  requireExactKeys(args, ["projectId", "inputs"], command);
+  requireNonEmptyString(args, "projectId", command);
+  const inputs = requireArray(args, "inputs", command);
+  if (inputs.length > 2_000) {
+    throw new Error(
+      `invalid args \`inputs\` for command \`${command}\`: maximum length is 2000`,
+    );
+  }
+  return inputs.map((value, index) => {
+    const key = `inputs[${index}]`;
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected an object`,
+      );
+    }
+    const input = value as CommandArgs;
+    requireExactKeys(input, ["surface", "sceneIds"], command);
+    const surface = requireNonEmptyString(input, "surface", command);
+    if (surface.length > 512) {
+      throw new Error(
+        `invalid args \`${key}.surface\` for command \`${command}\`: maximum length is 512`,
+      );
+    }
+    const sceneIds = requireArray(input, "sceneIds", command);
+    if (sceneIds.length > 2_000) {
+      throw new Error(
+        `invalid args \`${key}.sceneIds\` for command \`${command}\`: maximum length is 2000`,
+      );
+    }
+    return {
+      surface,
+      sceneIds: sceneIds.map((sceneId, sceneIndex) => {
+        if (typeof sceneId !== "string") {
+          throw new Error(
+            `invalid args \`${key}.sceneIds[${sceneIndex}]\` for command \`${command}\`: expected a string`,
+          );
+        }
+        return sceneId;
+      }),
+    };
+  });
+}
+
+function requireIdentityCorrectionExtractionApply(
+  args: CommandArgs,
+): IdentityCorrectionExtractionApplyRequest {
+  const command = "identity_correction_extraction_apply";
+  requireExactKeys(args, ["projectId", "runId", "items"], command);
+  const projectId = requireNonEmptyString(args, "projectId", command);
+  const runId = requireNonEmptyString(args, "runId", command);
+  const items = requireArray(args, "items", command);
+  if (items.length > 2_000) {
+    throw new Error(
+      `invalid args \`items\` for command \`${command}\`: maximum length is 2000`,
+    );
+  }
+
+  const seenProposalIds = new Set<string>();
+  const normalizedItems = items.map((value, index) => {
+    const key = `items[${index}]`;
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected an object`,
+      );
+    }
+    const item = value as CommandArgs;
+    requireExactKeys(
+      item,
+      [
+        "proposalId",
+        "expectedRevisionId",
+        "surface",
+        "sceneIds",
+        "ruleRevisionIds",
+        "outcome",
+        "reasonCode",
+        "payloadJson",
+        "inheritReconciliationEnvelope",
+      ],
+      command,
+    );
+    const proposalId = requireNonEmptyString(item, "proposalId", command);
+    if (seenProposalIds.has(proposalId)) {
+      throw new Error(
+        `invalid args \`${key}.proposalId\` for command \`${command}\`: duplicate proposalId`,
+      );
+    }
+    seenProposalIds.add(proposalId);
+    const expectedRevisionId = requireNonEmptyString(
+      item,
+      "expectedRevisionId",
+      command,
+    );
+    const surface = requireNonEmptyString(item, "surface", command);
+    if (surface.length > 512) {
+      throw new Error(
+        `invalid args \`${key}.surface\` for command \`${command}\`: maximum length is 512`,
+      );
+    }
+    const sceneIds = requireArray(item, "sceneIds", command);
+    if (
+      sceneIds.length > 2_000 ||
+      !sceneIds.every(
+        (sceneId): sceneId is string =>
+          typeof sceneId === "string" && sceneId.length > 0,
+      )
+    ) {
+      throw new Error(
+        `invalid args \`${key}.sceneIds\` for command \`${command}\`: expected up to 2000 non-empty strings`,
+      );
+    }
+    const ruleRevisionIds = requireArray(item, "ruleRevisionIds", command);
+    if (ruleRevisionIds.length < 1 || ruleRevisionIds.length > 16) {
+      throw new Error(
+        `invalid args \`${key}.ruleRevisionIds\` for command \`${command}\`: expected 1 to 16 ids`,
+      );
+    }
+    const normalizedRuleRevisionIds = ruleRevisionIds.map(
+      (ruleRevisionId, ruleIndex) => {
+        if (typeof ruleRevisionId !== "string" || ruleRevisionId.length === 0) {
+          throw new Error(
+            `invalid args \`${key}.ruleRevisionIds[${ruleIndex}]\` for command \`${command}\`: expected a non-empty string`,
+          );
+        }
+        return ruleRevisionId;
+      },
+    );
+
+    const outcome = requireString(item, "outcome", command);
+    let expectedReasonCode: IdentityCorrectionExtractionApplyItemInput["reasonCode"];
+    switch (outcome) {
+      case "applied":
+        expectedReasonCode = "rule-bound";
+        break;
+      case "unchanged":
+        expectedReasonCode = "already-bound";
+        break;
+      case "conflict":
+        expectedReasonCode = "rule-conflict";
+        break;
+      case "scene-split":
+        expectedReasonCode = "scene-split";
+        break;
+      case "stale":
+        throw new Error(
+          `invalid args \`${key}.outcome\` for command \`${command}\`: stale is Native-owned`,
+        );
+      default:
+        throw new Error(
+          `invalid args \`${key}.outcome\` for command \`${command}\`: unsupported outcome`,
+        );
+    }
+    const reasonCode = requireString(item, "reasonCode", command);
+    if (expectedReasonCode !== reasonCode) {
+      throw new Error(
+        `invalid args \`${key}.reasonCode\` for command \`${command}\`: does not match outcome`,
+      );
+    }
+
+    const hasPayloadJson = Object.hasOwn(item, "payloadJson");
+    const hasInheritance = Object.hasOwn(item, "inheritReconciliationEnvelope");
+    if (outcome === "applied") {
+      if (!hasPayloadJson || !hasInheritance) {
+        throw new Error(
+          `invalid args \`${key}\` for command \`${command}\`: applied items require payloadJson and inheritReconciliationEnvelope`,
+        );
+      }
+      const payloadJson = requireRecord(item, "payloadJson", command);
+      let payloadBytes: number;
+      try {
+        const encoded = JSON.stringify(payloadJson);
+        if (encoded === undefined) throw new Error("not JSON");
+        payloadBytes = new TextEncoder().encode(encoded).byteLength;
+      } catch {
+        throw new Error(
+          `invalid args \`${key}.payloadJson\` for command \`${command}\`: expected a JSON object`,
+        );
+      }
+      if (payloadBytes > 256 * 1024) {
+        throw new Error(
+          `invalid args \`${key}.payloadJson\` for command \`${command}\`: maximum encoded size is 256 KiB`,
+        );
+      }
+      const inheritance = requireRecord(
+        item,
+        "inheritReconciliationEnvelope",
+        command,
+      );
+      requireExactKeys(
+        inheritance,
+        ["parentRevisionId", "expectedEnvelopeDigest"],
+        command,
+      );
+      const parentRevisionId = requireNonEmptyString(
+        inheritance,
+        "parentRevisionId",
+        command,
+      );
+      if (parentRevisionId !== expectedRevisionId) {
+        throw new Error(
+          `invalid args \`${key}.inheritReconciliationEnvelope.parentRevisionId\` for command \`${command}\`: must match expectedRevisionId`,
+        );
+      }
+      const expectedEnvelopeDigest = requireNonEmptyString(
+        inheritance,
+        "expectedEnvelopeDigest",
+        command,
+      );
+      return {
+        proposalId,
+        expectedRevisionId,
+        surface,
+        sceneIds,
+        ruleRevisionIds: normalizedRuleRevisionIds,
+        outcome,
+        reasonCode: expectedReasonCode,
+        payloadJson,
+        inheritReconciliationEnvelope: {
+          parentRevisionId,
+          expectedEnvelopeDigest,
+        },
+      };
+    }
+    if (hasPayloadJson || hasInheritance) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: only applied items may carry payloadJson or inheritReconciliationEnvelope`,
+      );
+    }
+    return {
+      proposalId,
+      expectedRevisionId,
+      surface,
+      sceneIds,
+      ruleRevisionIds: normalizedRuleRevisionIds,
+      outcome,
+      reasonCode: expectedReasonCode,
+    };
+  });
+
+  return { projectId, runId, items: normalizedItems };
+}
+
+function requireIdentityCorrectionRuleReapply(
+  args: CommandArgs,
+): IdentityCorrectionRuleReapplyPayload {
+  const command = "identity_correction_rule_reapply";
+  requireExactKeys(args, ["projectId", "ruleRevisionId"], command);
+  return {
+    projectId: requireNonEmptyString(args, "projectId", command),
+    ruleRevisionId: requireNonEmptyString(args, "ruleRevisionId", command),
+  };
 }
 
 function requireForeshadowMutationIdentity(
@@ -3050,6 +3906,33 @@ function validateAiAuditRedactions(
   });
 }
 
+/**
+ * `ai_audit_append_batch` of the NAPI table, as a function: the checks of the
+ * arguments (the workspace path, the project, 1..256 events of the exact keys,
+ * the NIR-1 local namespace reservation) and the call into Native.
+ *
+ * Electron main's agent audit sink (MP-3b, DR-MP3-23) appends through this too,
+ * so a batch Main writes passes the same checks as one the renderer sends and
+ * the two cannot drift. It adds no command: the sink calls it with the backend
+ * Main holds, and no renderer reaches it except through the NAPI entry above.
+ */
+export async function runAiAuditAppendBatch(
+  backend: Pick<NapiBackendLike, "aiAuditAppendBatch">,
+  args: CommandArgs,
+): Promise<unknown> {
+  return parseWire(
+    await backend.aiAuditAppendBatch(
+      requireNonEmptyString(
+        args,
+        "expectedWorkspacePath",
+        "ai_audit_append_batch",
+      ),
+      requireAiAuditProjectId(args, "ai_audit_append_batch"),
+      requireAiAuditEvents(args),
+    ),
+  );
+}
+
 function requireAiAuditEvents(args: CommandArgs): CommandArgs[] {
   const command = "ai_audit_append_batch";
   const value = requirePresent(args, "events", command);
@@ -3898,6 +4781,7 @@ function requireEntityTagsSetPayload(args: CommandArgs): CommandArgs {
   const command = "entity_tags_set";
   const payload = requireCanonicalWriterIdentity(args, command, [
     "human-direct",
+    "import-apply",
   ]);
   const kind = requireString(payload, "entityKind", command);
   if (kind !== "codex" && kind !== "snippet") {
@@ -4333,6 +5217,133 @@ function requireAiTreePlanUndoPayload(args: CommandArgs): CommandArgs {
   return payload;
 }
 
+/**
+ * DR-UND-1: the columns a delete's Undo writes after the INSERT. Same keys as
+ * Rust `TreeNodeRestoreState`. The seven `chronicle*` keys are one group (the
+ * Scene's date range): none of them, or all three NOT NULL ones (the two
+ * granularities and the precision).
+ */
+export const TREE_NODE_RESTORE_STATE_KEYS = [
+  "intent",
+  "storyTimeOrder",
+  "storyTimeLabel",
+  "povCharacterId",
+  "locationId",
+  "contextMode",
+  "aliases",
+  "excludedAliases",
+  "unplacedBeatsDoc",
+  "unplacedBeatPreview",
+  "placedBeatPreview",
+  "createdAt",
+  "chronicleStartTime",
+  "chronicleStartMinute",
+  "chronicleStartGranularity",
+  "chronicleEndTime",
+  "chronicleEndMinute",
+  "chronicleEndGranularity",
+  "chroniclePrecision",
+] as const;
+
+export const TREE_NODE_RESTORE_STATE_INTEGER_KEYS: readonly string[] = [
+  "chronicleStartTime",
+  "chronicleStartMinute",
+  "chronicleEndTime",
+  "chronicleEndMinute",
+];
+const TREE_NODE_RESTORE_STATE_CHRONICLE_REQUIRED_KEYS = [
+  "chronicleStartGranularity",
+  "chronicleEndGranularity",
+  "chroniclePrecision",
+] as const;
+
+function requireTreeNodeRestoreState(
+  payload: CommandArgs,
+  command: string,
+): void {
+  if (payload.origin !== "undo") {
+    throw new Error(
+      `invalid args \`restoreState\` for command \`${command}\`: only accepted for undo`,
+    );
+  }
+  const restoreState = requireRecord(payload, "restoreState", command);
+  for (const key of Object.keys(restoreState)) {
+    if (!(TREE_NODE_RESTORE_STATE_KEYS as readonly string[]).includes(key)) {
+      throw new Error(
+        `invalid args \`restoreState.${key}\` for command \`${command}\`: unknown key`,
+      );
+    }
+  }
+  for (const key of TREE_NODE_RESTORE_STATE_KEYS) {
+    if (!Object.hasOwn(restoreState, key)) continue;
+    if (TREE_NODE_RESTORE_STATE_INTEGER_KEYS.includes(key)) {
+      const value = requirePresent(restoreState, key, command);
+      if (value !== null && !Number.isSafeInteger(value)) {
+        throw new Error(
+          `invalid args \`restoreState.${key}\` for command \`${command}\`: expected a safe integer or null`,
+        );
+      }
+    } else {
+      requireNullableStringField(restoreState, key, command);
+    }
+  }
+  // The date range is one group: a range with only some of its parts present
+  // would restore an inconsistent date.
+  const chronicleKeys = TREE_NODE_RESTORE_STATE_KEYS.filter(
+    (key) =>
+      key.startsWith("chronicle") &&
+      restoreState[key] !== undefined &&
+      restoreState[key] !== null,
+  );
+  if (
+    chronicleKeys.length > 0 &&
+    !TREE_NODE_RESTORE_STATE_CHRONICLE_REQUIRED_KEYS.every(
+      (key) => typeof restoreState[key] === "string",
+    )
+  ) {
+    throw new Error(
+      `invalid args \`restoreState\` for command \`${command}\`: the chronicle keys are one group (chronicleStartGranularity, chronicleEndGranularity and chroniclePrecision are required with any of them)`,
+    );
+  }
+  if (chronicleKeys.length > 0) {
+    requireTreeNodeRestoreChronicleWords(restoreState, command);
+  }
+}
+
+/**
+ * The shape of the date range's words (Rust `validate_chronicle_group`): the
+ * known granularities and precision. The range's *consistency* (an end before
+ * the start, a `time` without a day or a minute) is not checked: an Undo puts
+ * back a row that existed, and `tree_node_patch` writes those columns with no
+ * check, so a legacy row can hold such a range and its Undo must not stop.
+ */
+function requireTreeNodeRestoreChronicleWords(
+  restoreState: CommandArgs,
+  command: string,
+): void {
+  const invalid = (message: string): never => {
+    throw new Error(
+      `invalid args \`restoreState\` for command \`${command}\`: chronicle ${message}`,
+    );
+  };
+  const granularities = ["none", "season", "year", "month", "day", "time"];
+  for (const key of [
+    "chronicleStartGranularity",
+    "chronicleEndGranularity",
+  ] as const) {
+    if (!granularities.includes(restoreState[key] as string)) {
+      invalid(`${key} is not a supported granularity`);
+    }
+  }
+  if (
+    !["exact", "approx", "unknown"].includes(
+      restoreState.chroniclePrecision as string,
+    )
+  ) {
+    invalid("chroniclePrecision must be exact, approx, or unknown");
+  }
+}
+
 function requireTreeNodeCreatePayload(args: CommandArgs): CommandArgs {
   const command = "tree_node_create";
   const payload = requireCanonicalWriterIdentity(args, command, [
@@ -4360,6 +5371,9 @@ function requireTreeNodeCreatePayload(args: CommandArgs): CommandArgs {
   ]) {
     if (Object.hasOwn(payload, key))
       requireNullableStringField(payload, key, command);
+  }
+  if (Object.hasOwn(payload, "restoreState")) {
+    requireTreeNodeRestoreState(payload, command);
   }
   return payload;
 }
@@ -7012,6 +8026,38 @@ function requireNir1EntityRelationRevisionCreateRequest(
   return [payload, workspaceBinding];
 }
 
+function requireNir1ChangeReviewReadRequest(args: CommandArgs): CommandArgs {
+  const command = "nir1_change_review_read";
+  requireExactKeys(
+    args,
+    ["expectedWorkspacePath", "projectId", "revisionId"],
+    command,
+  );
+  const workspacePath = requireNonEmptyString(
+    args,
+    "expectedWorkspacePath",
+    command,
+  );
+  if (workspacePath.trim() !== workspacePath) {
+    throw new Error(
+      `invalid args \`expectedWorkspacePath\` for command \`${command}\`: expected an exact string`,
+    );
+  }
+  for (const key of ["projectId", "revisionId"] as const) {
+    const value = requireNonEmptyString(args, key, command);
+    if (value.trim() !== value || value.length > 512) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected an exact non-empty string of at most 512 characters`,
+      );
+    }
+  }
+  return {
+    expectedWorkspacePath: args.expectedWorkspacePath,
+    projectId: args.projectId,
+    revisionId: args.revisionId,
+  };
+}
+
 function requireNir1EntityRelationRevisionReadRequest(
   args: CommandArgs,
 ): CommandArgs {
@@ -7044,6 +8090,57 @@ function requireNir1EntityRelationRevisionReadRequest(
     expectedWorkspacePath: args.expectedWorkspacePath,
     projectId: args.projectId,
     revisionId: args.revisionId,
+  };
+}
+
+const NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_MAX_IDS = 64;
+const NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_MAX_ID_LENGTH = 512;
+
+function requireNir1EntityRelationApprovedCodexFilterRequest(
+  args: CommandArgs,
+): CommandArgs {
+  const command = "nir1_entity_relation_approved_codex_filter";
+  requireExactKeys(
+    args,
+    ["expectedWorkspacePath", "projectId", "codexEntryIds"],
+    command,
+  );
+  const expectedWorkspacePath = requireNonEmptyString(
+    args,
+    "expectedWorkspacePath",
+    command,
+  );
+  const projectId = requireNonEmptyString(args, "projectId", command);
+  const hasSurroundingWhitespace = (value: string) =>
+    /^[\s\u0085]|[\s\u0085]$/u.test(value);
+  if (
+    hasSurroundingWhitespace(expectedWorkspacePath) ||
+    hasSurroundingWhitespace(projectId)
+  ) {
+    throw new Error(
+      `IPC_INVALID_REQUEST: ${command} requires exact workspace and project IDs`,
+    );
+  }
+  const codexEntryIds = args.codexEntryIds;
+  const idOk = (id: string) =>
+    id.length > 0 &&
+    !hasSurroundingWhitespace(id) &&
+    id.length <= NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_MAX_ID_LENGTH;
+  if (
+    !Array.isArray(codexEntryIds) ||
+    codexEntryIds.length === 0 ||
+    codexEntryIds.length > NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_MAX_IDS ||
+    !codexEntryIds.every((id) => typeof id === "string" && idOk(id)) ||
+    new Set(codexEntryIds).size !== codexEntryIds.length
+  ) {
+    throw new Error(
+      `IPC_INVALID_REQUEST: ${command} expects 1 to ${NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_MAX_IDS} distinct Codex IDs`,
+    );
+  }
+  return {
+    expectedWorkspacePath,
+    projectId,
+    codexEntryIds: [...codexEntryIds],
   };
 }
 
@@ -7553,6 +8650,7 @@ function callerIdentityWire(args: CommandArgs): string | undefined {
       `invalid args \`callerIdentity\` for database command: ${
         error instanceof Error ? error.message : String(error)
       }`,
+      { cause: error },
     );
   }
 }
@@ -9618,18 +10716,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     },
   },
   ai_audit_append_batch: {
-    run: async (b, a) =>
-      parseWire(
-        await b.aiAuditAppendBatch(
-          requireNonEmptyString(
-            a,
-            "expectedWorkspacePath",
-            "ai_audit_append_batch",
-          ),
-          requireAiAuditProjectId(a, "ai_audit_append_batch"),
-          requireAiAuditEvents(a),
-        ),
-      ),
+    run: (b, a) => runAiAuditAppendBatch(b, a),
   },
   ai_audit_read_snapshot: {
     run: async (b, a) =>
@@ -10081,6 +11168,16 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       );
     },
   },
+  nir1_change_review_read: {
+    run: async (b, a) =>
+      parseWire(
+        await callPublicationEntry1(
+          requireNapiMethod(b, b.nir1ChangeReviewRead, "nir1ChangeReviewRead"),
+          requireNir1ChangeReviewReadRequest(a),
+          callerIdentityWire(a),
+        ),
+      ),
+  },
   nir1_entity_relation_revision_read: {
     run: async (b, a) =>
       parseWire(
@@ -10091,6 +11188,20 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
             "nir1EntityRelationRevisionRead",
           ),
           requireNir1EntityRelationRevisionReadRequest(a),
+          callerIdentityWire(a),
+        ),
+      ),
+  },
+  nir1_entity_relation_approved_codex_filter: {
+    run: async (b, a) =>
+      parseWire(
+        await callPublicationEntry1(
+          requireNapiMethod(
+            b,
+            b.nir1EntityRelationApprovedCodexFilter,
+            "nir1EntityRelationApprovedCodexFilter",
+          ),
+          requireNir1EntityRelationApprovedCodexFilterRequest(a),
           callerIdentityWire(a),
         ),
       ),
@@ -10614,6 +11725,111 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         await b.plotThreadListLinks(
           requireString(a, "projectId", "plot_thread_list_links"),
         ),
+      ),
+  },
+  identity_correction_rule_create: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.identityCorrectionRuleCreate,
+          "identityCorrectionRuleCreate",
+        )(
+          requireIdentityCorrectionWritePayload(
+            a,
+            "identity_correction_rule_create",
+          ),
+        ),
+      ),
+  },
+  identity_correction_rule_supersede: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.identityCorrectionRuleSupersede,
+          "identityCorrectionRuleSupersede",
+        )(
+          requireNonEmptyString(
+            a,
+            "previousRevisionId",
+            "identity_correction_rule_supersede",
+          ),
+          requireIdentityCorrectionWritePayload(
+            a,
+            "identity_correction_rule_supersede",
+          ),
+        ),
+      ),
+  },
+  identity_correction_rule_retire: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.identityCorrectionRuleRetire,
+          "identityCorrectionRuleRetire",
+        )(
+          requireIdentityCorrectionWritePayload(
+            a,
+            "identity_correction_rule_retire",
+          ),
+        ),
+      ),
+  },
+  identity_correction_rules_list: {
+    run: async (b, a) => {
+      requireExactKeys(a, ["projectId"], "identity_correction_rules_list");
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.identityCorrectionRulesList,
+          "identityCorrectionRulesList",
+        )(
+          requireNonEmptyString(
+            a,
+            "projectId",
+            "identity_correction_rules_list",
+          ),
+        ),
+      );
+    },
+  },
+  identity_correction_resolve_surfaces: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.identityCorrectionResolveSurfaces,
+          "identityCorrectionResolveSurfaces",
+        )(
+          requireNonEmptyString(
+            a,
+            "projectId",
+            "identity_correction_resolve_surfaces",
+          ),
+          requireIdentityCorrectionSurfaceInputs(a),
+        ),
+      ),
+  },
+  identity_correction_extraction_apply: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.identityCorrectionExtractionApply,
+          "identityCorrectionExtractionApply",
+        )(requireIdentityCorrectionExtractionApply(a)),
+      ),
+  },
+  identity_correction_rule_reapply: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.identityCorrectionRuleReapply,
+          "identityCorrectionRuleReapply",
+        )(requireIdentityCorrectionRuleReapply(a)),
       ),
   },
   // foreshadow 20 コマンド（Phase 3 バッチ1 — grimodex-db::foreshadow を Tauri と
@@ -11266,6 +12482,18 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       );
     },
   },
+  narrative_extraction_codex_carryover_source: {
+    run: async (b, a) => {
+      const [payload, workspaceBinding] = requireCodexCarryoverSourceArgs(a);
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeExtractionCodexCarryoverSource,
+          "narrativeExtractionCodexCarryoverSource",
+        )(payload, workspaceBinding),
+      );
+    },
+  },
   narrative_extraction_get_run: {
     run: async (b, a) =>
       parseWire(
@@ -11304,6 +12532,36 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b.narrativeExtractionListChronicleTaskResumeCandidates,
           "narrativeExtractionListChronicleTaskResumeCandidates",
         )(requireChronicleTaskResumeCandidatesPayload(a)),
+      ),
+  },
+  narrative_extraction_list_scene_proposals: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeExtractionListSceneProposals,
+          "narrativeExtractionListSceneProposals",
+        )(
+          requireProposalPagePayload(
+            a,
+            "narrative_extraction_list_scene_proposals",
+          ),
+        ),
+      ),
+  },
+  narrative_extraction_list_redecidable_proposals: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeExtractionListRedecidableProposals,
+          "narrativeExtractionListRedecidableProposals",
+        )(
+          requireProposalPagePayload(
+            a,
+            "narrative_extraction_list_redecidable_proposals",
+          ),
+        ),
       ),
   },
   narrative_extraction_cancel_run: {
@@ -11438,6 +12696,16 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
+  narrative_extraction_reapprove_applied_proposals: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeExtractionReapproveAppliedProposals,
+          "narrativeExtractionReapproveAppliedProposals",
+        )(requireReapproveAppliedProposalsPayload(a)),
+      ),
+  },
   narrative_extraction_revise_and_decide: {
     run: async (b, a) =>
       parseWire(
@@ -11553,6 +12821,36 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b.narrativeMaintenanceInboxList,
           "narrativeMaintenanceInboxList",
         )(requireNarrativeMaintenanceInboxListPayload(a)),
+      ),
+  },
+  narrative_maintenance_health_summary: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeMaintenanceHealthSummary,
+          "narrativeMaintenanceHealthSummary",
+        )(requireNarrativeMaintenanceHealthSummaryPayload(a)),
+      ),
+  },
+  narrative_maintenance_stale_proposal_count: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeMaintenanceStaleProposalCount,
+          "narrativeMaintenanceStaleProposalCount",
+        )(requireNarrativeMaintenanceStaleProposalCountPayload(a)),
+      ),
+  },
+  narrative_maintenance_stale_proposal_scenes: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeMaintenanceStaleProposalScenes,
+          "narrativeMaintenanceStaleProposalScenes",
+        )(requireNarrativeMaintenanceStaleProposalScenesPayload(a)),
       ),
   },
   // Gate C2 Run Kind Policy: the five named operations replacing the old
@@ -12086,8 +13384,21 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "send_agent_message",
       );
       const response = parseWire(await sendAgentMessage(a, settings, apiKey));
+      let authorityArgs = a;
+      if (d.recordLegacyAgentResponse) {
+        // Match Native apply_provider_override using the settings captured for this send.
+        const model =
+          typeof a.model === "string" && a.model !== ""
+            ? a.model
+            : settings && typeof settings === "object" && "model" in settings
+              ? settings.model
+              : undefined;
+        if (!(await d.recordLegacyAgentResponse(a, response, model)))
+          return response;
+        authorityArgs = { ...a, model };
+      }
       return d.issueAgentAuthorityCapabilities
-        ? d.issueAgentAuthorityCapabilities(a, response)
+        ? d.issueAgentAuthorityCapabilities(authorityArgs, response)
         : response;
     },
   },
@@ -12200,8 +13511,11 @@ async function resolvePostEffectAiSnapshot(
  * TOCTOU で「read#1 の provider のキーが read#2 の endpoint へ」流れる事故を防ぐ）。
  * secrets 不在は構成エラーとして明示。キー未設定時は resolveApiKeyForRequest が Tauri と
  * 同じ `No API key configured for <provider>` を throw する。
+ *
+ * MP-3b（DR-MP3-13）: Main の agent 送信も、この関数を共有する（再実装しない。
+ * 設定を 1 回だけ読む規則はここにしかない）。
  */
-async function resolveRequiredAiKeyAndSettings(
+export async function resolveRequiredAiKeyAndSettings(
   backend: NapiBackendLike,
   args: CommandArgs,
   deps: DispatchDeps,
@@ -12425,6 +13739,13 @@ export const SHELL_COMMAND_NAMES: readonly string[] = [
   // モデル能力の registry の写し（PR-C2、Q17）: 採用済みの写し（cache、無ければ同梱）を返す読み取り
   // 専用の 1 本。main の常駐 manager が持ち、Native へは行かない。取得を始める command は無い。
   MODEL_CAPABILITY_SNAPSHOT_COMMAND,
+  // Mastra agent turn (MP-3b, DR-MP3-4): a start that settles when the turn
+  // does, and its cancel. Both are Main-owned; the route is closed in every
+  // product launch (`mastraAgentTurnGate.ts`) and never reaches Native.
+  MASTRA_AGENT_TURN_START_COMMAND,
+  MASTRA_AGENT_TURN_CANCEL_COMMAND,
+  // MP-5a: renderer answers one Main-owned UI-tool question.
+  MASTRA_AGENT_TURN_ANSWER_COMMAND,
 ];
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -12446,6 +13767,12 @@ export interface DispatchDeps {
    * 呼出元以外のZustand storeにも即時反映するために使う。
    */
   broadcast?: (channel: string, payload: unknown) => void;
+  /** Only the legacy send records before Main considers issuing tool capabilities. */
+  recordLegacyAgentResponse?: (
+    args: CommandArgs,
+    response: unknown,
+    model: unknown,
+  ) => Promise<boolean>;
   /** Main-owned, turn-scoped capabilities are issued only by Electron main. */
   issueAgentAuthorityCapabilities?: (
     args: CommandArgs,

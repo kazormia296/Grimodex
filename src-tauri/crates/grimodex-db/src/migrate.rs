@@ -463,7 +463,7 @@ impl Database {
     }
 
     fn migrate_impl(&self, force_full: bool) -> anyhow::Result<()> {
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
         const SCHEMA_VERSION: i32 = grimodex_core::SCHEMA_VERSION;
         let current: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         anyhow::ensure!(
@@ -850,6 +850,87 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_chat_messages_session
                 ON chat_messages(session_id, created_at);
+
+            CREATE TABLE IF NOT EXISTS mastra_thread_metadata (
+                session_id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,
+                metadata_json TEXT NOT NULL DEFAULT '{}'
+                    CHECK(json_valid(metadata_json) AND json_type(metadata_json) = 'object')
+            );
+
+            CREATE TABLE IF NOT EXISTS mastra_resources (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL UNIQUE REFERENCES projects(id) ON DELETE CASCADE,
+                working_memory TEXT,
+                metadata_json TEXT NOT NULL DEFAULT '{}'
+                    CHECK(json_valid(metadata_json) AND json_type(metadata_json) = 'object'),
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS mastra_observational_memory (
+                id TEXT PRIMARY KEY,
+                scope TEXT NOT NULL CHECK(scope IN ('thread', 'resource')),
+                thread_id TEXT REFERENCES chat_sessions(id) ON DELETE CASCADE,
+                project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+                resource_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_observed_at TEXT,
+                origin_type TEXT NOT NULL CHECK(origin_type IN ('initial', 'reflection')),
+                generation_count INTEGER NOT NULL CHECK(generation_count >= 0),
+                superseded_by TEXT,
+                active_observations TEXT NOT NULL,
+                buffered_observation_chunks_json TEXT
+                    CHECK(buffered_observation_chunks_json IS NULL OR json_valid(buffered_observation_chunks_json)),
+                buffered_observations TEXT,
+                buffered_observation_tokens INTEGER,
+                buffered_message_ids_json TEXT
+                    CHECK(buffered_message_ids_json IS NULL OR json_valid(buffered_message_ids_json)),
+                buffered_reflection TEXT,
+                buffered_reflection_tokens INTEGER,
+                buffered_reflection_input_tokens INTEGER,
+                reflected_observation_line_count INTEGER,
+                observed_message_ids_json TEXT
+                    CHECK(observed_message_ids_json IS NULL OR json_valid(observed_message_ids_json)),
+                observed_timezone TEXT,
+                total_tokens_observed INTEGER NOT NULL DEFAULT 0,
+                observation_token_count INTEGER NOT NULL DEFAULT 0,
+                pending_message_tokens INTEGER NOT NULL DEFAULT 0,
+                is_reflecting INTEGER NOT NULL DEFAULT 0 CHECK(is_reflecting IN (0, 1)),
+                is_observing INTEGER NOT NULL DEFAULT 0 CHECK(is_observing IN (0, 1)),
+                is_buffering_observation INTEGER NOT NULL DEFAULT 0
+                    CHECK(is_buffering_observation IN (0, 1)),
+                is_buffering_reflection INTEGER NOT NULL DEFAULT 0
+                    CHECK(is_buffering_reflection IN (0, 1)),
+                last_buffered_at_tokens INTEGER NOT NULL DEFAULT 0,
+                last_buffered_at_time TEXT,
+                config_json TEXT NOT NULL DEFAULT '{}'
+                    CHECK(json_valid(config_json) AND json_type(config_json) = 'object'),
+                metadata_json TEXT
+                    CHECK(metadata_json IS NULL OR (json_valid(metadata_json) AND json_type(metadata_json) = 'object')),
+                CHECK ((scope = 'thread' AND thread_id IS NOT NULL AND project_id IS NULL)
+                    OR (scope = 'resource' AND thread_id IS NULL AND project_id IS NOT NULL))
+            );
+            CREATE INDEX IF NOT EXISTS idx_mastra_observational_memory_thread
+                ON mastra_observational_memory(thread_id, updated_at);
+            CREATE INDEX IF NOT EXISTS idx_mastra_observational_memory_project
+                ON mastra_observational_memory(project_id, updated_at);
+
+            CREATE TABLE IF NOT EXISTS mastra_memory_vectors (
+                index_name TEXT NOT NULL,
+                id TEXT NOT NULL,
+                vector BLOB NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}'
+                    CHECK(json_valid(metadata_json) AND json_type(metadata_json) = 'object'),
+                message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+                PRIMARY KEY (index_name, id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_mastra_memory_vectors_message
+                ON mastra_memory_vectors(message_id);
+            CREATE TABLE IF NOT EXISTS mastra_memory_vector_indexes (
+                index_name TEXT PRIMARY KEY,
+                dimension INTEGER NOT NULL CHECK(dimension > 0)
+            );
 
             -- Per-message prompt snapshot: the finalized system prompt actually
             -- sent for a chat turn, keyed to the triggering user message. Side-table
@@ -1527,6 +1608,26 @@ impl Database {
               SELECT 'default-project', 'Untitled Project', 'ja', datetime('now'), datetime('now')
                WHERE NOT EXISTS (SELECT 1 FROM projects);",
         )?;
+
+        // The v51 child can survive in a partial or Web handoff image without
+        // its named UNIQUE parent keys. Older migrations check FKs before the
+        // v51 installer. chat_sessions now exists; a missing agent_runs is
+        // created by v50 and receives its key in the following v51 installer.
+        let has_mastra_step_fk: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list('mastra_message_parts')
+                            WHERE \"table\" = 'agent_runs')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_mastra_step_fk {
+            let repair = conn.savepoint()?;
+            for &(parent, _, ddl) in grimodex_core::workspace_schema::MASTRA_STEP_PARENT_INDEXES {
+                if Self::table_exists_for_v28(&repair, parent)? {
+                    Self::install_mastra_step_index(&repair, ddl)?;
+                }
+            }
+            repair.commit()?;
+        }
 
         // Foreshadow register tables (added post-initial schema)
         conn.execute_batch(
@@ -3665,7 +3766,6 @@ impl Database {
         // default to a populated table, so rebuild the SCHEMA 21 parent while
         // preserving its child events and deterministic transaction identity.
         Self::migrate_narrative_change_transactions_v22(&conn)?;
-        Self::backfill_narrative_change_object_heads(&conn)?;
 
         // SCHEMA_VERSION 23: Gate C2-01 Semantic Build Graph persistence.
         // ADR 005 fixes the contract this schema implements: Dependency Edge,
@@ -4310,24 +4410,6 @@ impl Database {
         Self::repair_narrative_v2_monotonicity_trigger(&conn)?;
         Self::repair_timelapse_creation_baseline_triggers(&conn)?;
 
-        // Epoch markers used to advance the durable Project object head with
-        // their synthetic reset state; the writer no longer does, and any
-        // head still pointing at a marker event is deleted so the next real
-        // Project mutation chains from genuine domain state instead of
-        // reporting a discontinuity against the sentinel.
-        conn.execute(
-            "DELETE FROM narrative_change_object_heads
-              WHERE EXISTS (
-                    SELECT 1
-                      FROM narrative_change_events e
-                     WHERE e.project_id = narrative_change_object_heads.project_id
-                       AND e.id = narrative_change_object_heads.event_id
-                       AND json_extract(e.object_key_json, '$.kind') = 'project'
-                       AND json_extract(e.structural_impact_json, '$.event')
-                               IN ('project-restored', 'semantic-epoch-reset'))",
-            [],
-        )?;
-
         // New Run columns: run_kind distinguishes cursor-bound Runs (the
         // Freshness evaluator) from non-cursor-bound Runs (interpretation,
         // Semantic Index rebuild, manual rebuild, backfill); the Cursor
@@ -4560,6 +4642,26 @@ impl Database {
         // `user_version` remains unchanged until the checkpoint below.
         conn.execute_batch("SAVEPOINT narrative_c2_schema_32")?;
         let c2zb_result = (|| -> anyhow::Result<()> {
+            // Keep reconstructed heads and their migration-specific pruning atomic.
+            Self::backfill_narrative_change_object_heads(&conn)?;
+            // Epoch markers used to advance the durable Project object head with
+            // their synthetic reset state; the writer no longer does, and any
+            // head still pointing at a marker event is deleted so the next real
+            // Project mutation chains from genuine domain state instead of
+            // reporting a discontinuity against the sentinel.
+            conn.execute(
+                "DELETE FROM narrative_change_object_heads
+                  WHERE EXISTS (
+                        SELECT 1
+                          FROM narrative_change_events e
+                         WHERE e.project_id = narrative_change_object_heads.project_id
+                           AND e.id = narrative_change_object_heads.event_id
+                           AND json_extract(e.object_key_json, '$.kind') = 'project'
+                           AND json_extract(e.structural_impact_json, '$.event')
+                                   IN ('project-restored', 'semantic-epoch-reset'))",
+                [],
+            )?;
+
             // A1 owns the SCHEMA 36 boundary. A schema-35 user_version is the
             // durable marker for the ordinary pre-A1 upgrade path; current /
             // post-A1 workspaces retain fail-closed missing-row semantics.
@@ -4614,6 +4716,255 @@ impl Database {
             if current < 45 {
                 Self::release_contended_freshness_exhaustions_v45(&conn)?;
             }
+            // SCHEMA 48 / DR-M3-39: immutable identity correction rules,
+            // lineage records, and rule application history. Codex and scene
+            // IDs intentionally remain unlinked so scoped snapshot restores
+            // cannot erase these records or be blocked by them.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS identity_correction_rule_revisions (
+                    id                       TEXT PRIMARY KEY NOT NULL,
+                    project_id               TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    rule_id                  TEXT NOT NULL,
+                    revision_no              INTEGER NOT NULL CHECK(revision_no >= 1),
+                    supersedes_revision_id   TEXT UNIQUE,
+                    state                    TEXT NOT NULL CHECK(state IN ('active', 'retired')),
+                    kind                     TEXT NOT NULL CHECK(kind IN (
+                        'must-link-surface',
+                        'cannot-link-entries',
+                        'preferred-binding',
+                        'preferred-canonical-name',
+                        'suppressed-merge-candidate'
+                    )),
+                    scope_kind               TEXT NOT NULL CHECK(scope_kind IN ('any', 'exact')),
+                    scope_scene_id           TEXT,
+                    surface_text             TEXT,
+                    entry_id                 TEXT,
+                    other_entry_id           TEXT,
+                    canonical_name           TEXT,
+                    keep_previous_as_alias  INTEGER CHECK(keep_previous_as_alias IN (0, 1)),
+                    reason                   TEXT,
+                    provenance_kind          TEXT NOT NULL,
+                    provenance_ref           TEXT,
+                    actor_id                 TEXT NOT NULL,
+                    created_at               TEXT NOT NULL,
+                    request_id               TEXT NOT NULL,
+                    UNIQUE(rule_id, revision_no),
+                    UNIQUE(project_id, request_id),
+                    UNIQUE(project_id, id),
+                    FOREIGN KEY(project_id, supersedes_revision_id)
+                        REFERENCES identity_correction_rule_revisions(project_id, id) ON DELETE CASCADE,
+                    CHECK((revision_no = 1 AND supersedes_revision_id IS NULL)
+                       OR (revision_no > 1 AND supersedes_revision_id IS NOT NULL)),
+                    CHECK((scope_kind = 'any' AND scope_scene_id IS NULL)
+                       OR (scope_kind = 'exact' AND scope_scene_id IS NOT NULL)),
+                    CHECK(
+                        (kind IN ('must-link-surface', 'preferred-binding')
+                         AND surface_text IS NOT NULL AND entry_id IS NOT NULL
+                         AND other_entry_id IS NULL AND canonical_name IS NULL
+                         AND keep_previous_as_alias IS NULL)
+                        OR
+                        (kind IN ('cannot-link-entries', 'suppressed-merge-candidate')
+                         AND entry_id IS NOT NULL AND other_entry_id IS NOT NULL
+                         AND entry_id < other_entry_id AND surface_text IS NULL
+                         AND canonical_name IS NULL AND keep_previous_as_alias IS NULL)
+                        OR
+                        (kind = 'preferred-canonical-name'
+                         AND entry_id IS NOT NULL AND canonical_name IS NOT NULL
+                         AND keep_previous_as_alias IS NOT NULL
+                         AND keep_previous_as_alias IN (0, 1)
+                         AND surface_text IS NULL AND other_entry_id IS NULL)
+                    )
+                );
+                CREATE INDEX IF NOT EXISTS idx_identity_correction_rules_project_kind
+                    ON identity_correction_rule_revisions(project_id, kind);
+                CREATE INDEX IF NOT EXISTS idx_identity_correction_rules_project_entry
+                    ON identity_correction_rule_revisions(project_id, entry_id);
+                CREATE INDEX IF NOT EXISTS idx_identity_correction_rules_project_other_entry
+                    ON identity_correction_rule_revisions(project_id, other_entry_id);
+                CREATE INDEX IF NOT EXISTS idx_identity_correction_rules_project_scope_scene
+                    ON identity_correction_rule_revisions(project_id, scope_scene_id);
+
+                CREATE TABLE IF NOT EXISTS identity_lineage_operations (
+                    id                    TEXT PRIMARY KEY NOT NULL,
+                    project_id            TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    op_kind               TEXT NOT NULL CHECK(op_kind IN ('merge', 'split', 'undo')),
+                    undoes_operation_id   TEXT UNIQUE,
+                    reason                TEXT,
+                    actor_id              TEXT NOT NULL,
+                    created_at            TEXT NOT NULL,
+                    request_id            TEXT NOT NULL,
+                    narrative_commit_id   TEXT,
+                    applied_change_sequence INTEGER NOT NULL,
+                    ai_disclosure_choice  TEXT,
+                    UNIQUE(project_id, id),
+                    UNIQUE(project_id, request_id),
+                    CHECK((op_kind = 'undo' AND undoes_operation_id IS NOT NULL)
+                       OR (op_kind IN ('merge', 'split') AND undoes_operation_id IS NULL)),
+                    FOREIGN KEY(project_id, undoes_operation_id)
+                        REFERENCES identity_lineage_operations(project_id, id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS identity_lineage_mappings (
+                    operation_id       TEXT NOT NULL REFERENCES identity_lineage_operations(id) ON DELETE CASCADE,
+                    ordinal             INTEGER NOT NULL,
+                    source_entry_id     TEXT NOT NULL,
+                    target_entry_id     TEXT NOT NULL,
+                    source_disposition  TEXT NOT NULL CHECK(source_disposition IN ('retired', 'retained')),
+                    PRIMARY KEY(operation_id, ordinal)
+                );
+
+                CREATE TABLE IF NOT EXISTS identity_lineage_reference_assignments (
+                    operation_id    TEXT NOT NULL REFERENCES identity_lineage_operations(id) ON DELETE CASCADE,
+                    ordinal          INTEGER NOT NULL,
+                    reference_kind   TEXT NOT NULL,
+                    reference_id     TEXT NOT NULL,
+                    from_entry_id    TEXT NOT NULL,
+                    to_entry_id      TEXT NOT NULL,
+                    PRIMARY KEY(operation_id, ordinal)
+                );
+                CREATE INDEX IF NOT EXISTS idx_identity_lineage_reference_assignments_reference
+                    ON identity_lineage_reference_assignments(reference_kind, reference_id);
+
+                CREATE TABLE IF NOT EXISTS identity_correction_applications (
+                    id                           TEXT PRIMARY KEY NOT NULL,
+                    project_id                   TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    origin_proposal_revision_id  TEXT NOT NULL REFERENCES narrative_proposal_revisions(id) ON DELETE CASCADE,
+                    input_proposal_revision_id   TEXT NOT NULL REFERENCES narrative_proposal_revisions(id) ON DELETE CASCADE,
+                    output_proposal_revision_id  TEXT REFERENCES narrative_proposal_revisions(id) ON DELETE CASCADE,
+                    rule_revision_id             TEXT NOT NULL REFERENCES identity_correction_rule_revisions(id) ON DELETE CASCADE,
+                    route                        TEXT NOT NULL,
+                    outcome                      TEXT NOT NULL,
+                    reason_code                  TEXT NOT NULL,
+                    reapply_batch_id             TEXT NOT NULL,
+                    created_at                   TEXT NOT NULL,
+                    UNIQUE(reapply_batch_id, input_proposal_revision_id, rule_revision_id),
+                    CHECK((outcome = 'applied' AND output_proposal_revision_id IS NOT NULL)
+                       OR (outcome <> 'applied' AND output_proposal_revision_id IS NULL))
+                );
+                CREATE INDEX IF NOT EXISTS idx_identity_correction_applications_project_batch
+                    ON identity_correction_applications(project_id, reapply_batch_id);
+                CREATE INDEX IF NOT EXISTS idx_identity_correction_applications_origin_revision
+                    ON identity_correction_applications(origin_proposal_revision_id);
+                CREATE INDEX IF NOT EXISTS idx_identity_correction_applications_input_revision
+                    ON identity_correction_applications(input_proposal_revision_id);
+                CREATE INDEX IF NOT EXISTS idx_identity_correction_applications_output_revision
+                    ON identity_correction_applications(output_proposal_revision_id);
+                CREATE INDEX IF NOT EXISTS idx_identity_correction_applications_rule_revision
+                    ON identity_correction_applications(rule_revision_id);
+
+                CREATE TRIGGER IF NOT EXISTS identity_correction_rule_revisions_immutable_update
+                    BEFORE UPDATE ON identity_correction_rule_revisions BEGIN
+                        SELECT RAISE(ABORT, 'ERM_IDENTITY_RULE_REVISION_IMMUTABLE');
+                    END;
+                CREATE TRIGGER IF NOT EXISTS identity_lineage_operations_immutable_update
+                    BEFORE UPDATE ON identity_lineage_operations BEGIN
+                        SELECT RAISE(ABORT, 'ERM_IDENTITY_LINEAGE_OPERATION_IMMUTABLE');
+                    END;
+                CREATE TRIGGER IF NOT EXISTS identity_lineage_mappings_immutable_update
+                    BEFORE UPDATE ON identity_lineage_mappings BEGIN
+                        SELECT RAISE(ABORT, 'ERM_IDENTITY_LINEAGE_MAPPING_IMMUTABLE');
+                    END;
+                CREATE TRIGGER IF NOT EXISTS identity_lineage_reference_assignments_immutable_update
+                    BEFORE UPDATE ON identity_lineage_reference_assignments BEGIN
+                        SELECT RAISE(ABORT, 'ERM_IDENTITY_LINEAGE_REFERENCE_ASSIGNMENT_IMMUTABLE');
+                    END;
+                CREATE TRIGGER IF NOT EXISTS identity_correction_applications_immutable_update
+                    BEFORE UPDATE ON identity_correction_applications BEGIN
+                        SELECT RAISE(ABORT, 'ERM_IDENTITY_CORRECTION_APPLICATION_IMMUTABLE');
+                    END;",
+            )?;
+            // The marker covers the entire workspace, including an empty or new one.
+            if !grimodex_core::workspace_schema::has_chronicle_date_migration_marker(&conn)? {
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS chronicle_date_migration_events (
+                        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                        event_id TEXT NOT NULL,
+                        recorded_at TEXT NOT NULL,
+                        PRIMARY KEY(project_id, event_id)
+                    );",
+                )?;
+                let report = crate::chronicle_date_migration::fill_missing_chronicle_dates(&conn)?;
+                crate::chronicle_date_migration::record_date_changes(&conn, &report)?;
+                conn.execute(
+                    "INSERT INTO schema_data_migrations (migration_id, contract_version, applied_at)
+                     VALUES (?1, 1, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+                    [grimodex_core::workspace_schema::CHRONICLE_DATE_MIGRATION_ID],
+                )?;
+            }
+            crate::chronicle_date_migration::prune_stale_heads(&conn)?;
+            // SCHEMA 50 / DR-A3-1: replay the idempotent DDL here for a
+            // current-version workspace with missing AgentRun schema objects too.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS agent_runs (
+                        run_id TEXT PRIMARY KEY NOT NULL,
+                        root_run_id TEXT NOT NULL,
+                        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                        chat_session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+                        turn_id TEXT NOT NULL,
+                        route TEXT NOT NULL,
+                        origin_user_message_id TEXT NOT NULL,
+                        model_provider_id TEXT NOT NULL,
+                        model_id TEXT NOT NULL,
+                        endpoint_hash TEXT NOT NULL,
+                        execution_owner TEXT NOT NULL,
+                        status TEXT NOT NULL CHECK(status IN ('running','waiting_user','waiting_approval','finalizing','interrupted','completed','failed','cancelled','discarded')),
+                        terminal_reason TEXT,
+                        interrupt_reason TEXT,
+                        resumable INTEGER NOT NULL DEFAULT 1 CHECK(resumable IN (0,1)),
+                        not_resumable_reason TEXT,
+                        version INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0),
+                        resume_block_detail TEXT,
+                        resume_blocked_at TEXT,
+                        finalizing_target_status TEXT,
+                        finalizing_target_reason TEXT,
+                        origin_assistant_message_id TEXT,
+                        activity_at TEXT NOT NULL DEFAULT (datetime('now')),
+                        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                        audit_execution_ids TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(audit_execution_ids) AND json_type(audit_execution_ids) = 'array'),
+                        continuation_of TEXT,
+                        task_id TEXT,
+                        checkpoint TEXT,
+                        checkpoint_step INTEGER NOT NULL DEFAULT 0 CHECK(checkpoint_step >= 0),
+                        checkpoint_digest TEXT,
+                        tool_call_ledger TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(tool_call_ledger) AND json_type(tool_call_ledger) = 'array'),
+                        CHECK ((resumable = 1 AND not_resumable_reason IS NULL) OR
+                               (resumable = 0 AND not_resumable_reason IS NOT NULL)),
+                        CHECK (
+                            (status = 'completed' AND terminal_reason IS NOT NULL AND terminal_reason IN ('completed','limit_tokens','output_truncated','context_window_exceeded')) OR
+                            (status = 'failed' AND terminal_reason IS NOT NULL AND terminal_reason IN ('provider_error','record_failed','timeout')) OR
+                            (status = 'cancelled' AND terminal_reason IS NOT NULL AND terminal_reason IN ('user_stop','policy_revoked','license_restricted','permission_denied','authority_lost','resume_unsupported')) OR
+                            (status = 'discarded' AND terminal_reason IS NOT NULL AND terminal_reason IN ('discarded_by_author','superseded_by_new_turn')) OR
+                            (status NOT IN ('completed','failed','cancelled','discarded') AND terminal_reason IS NULL)
+                        ),
+                        CHECK (status != 'finalizing' OR (finalizing_target_status IS NOT NULL AND finalizing_target_reason IS NOT NULL AND origin_assistant_message_id IS NOT NULL)),
+                        CHECK ((finalizing_target_status IS NULL) = (finalizing_target_reason IS NULL))
+                    );
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_runs_one_active_session ON agent_runs(chat_session_id)
+                        WHERE status IN ('running','waiting_user','waiting_approval','finalizing');
+                    CREATE INDEX IF NOT EXISTS idx_agent_runs_owner_status ON agent_runs(execution_owner,status);
+                    CREATE INDEX IF NOT EXISTS idx_agent_runs_chat_session_id ON agent_runs(chat_session_id);
+                    CREATE INDEX IF NOT EXISTS idx_agent_runs_project_id ON agent_runs(project_id);
+                    CREATE TABLE IF NOT EXISTS agent_run_interactions (
+                        interaction_id TEXT PRIMARY KEY NOT NULL,
+                        run_id TEXT NOT NULL REFERENCES agent_runs(run_id) ON DELETE CASCADE,
+                        root_run_id TEXT NOT NULL,
+                        chat_session_id TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        tool_call_id TEXT NOT NULL,
+                        tool_name TEXT NOT NULL,
+                        args_digest TEXT NOT NULL,
+                        request TEXT NOT NULL,
+                        resolution TEXT,
+                        target_basis TEXT CHECK(target_basis IS NULL OR (json_valid(target_basis) AND json_type(target_basis)='array')),
+                        status TEXT NOT NULL,
+                        version INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0)
+                    );
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_run_interactions_one_pending_root
+                        ON agent_run_interactions(root_run_id) WHERE status = 'pending';
+                    CREATE INDEX IF NOT EXISTS idx_agent_run_interactions_run_id ON agent_run_interactions(run_id);",
+            )?;
+            Self::install_mastra_step_storage(&conn)?;
             // SCHEMA 46 / DR-DBC-3: the write clock, its lineage row and the
             // per-table triggers. Idempotent and last, so every table the
             // passes above created is covered; inside the same savepoint as
@@ -6197,6 +6548,59 @@ impl Database {
             foreign_key_errors == 0,
             "SCHEMA 22 Change Feed origin migration left foreign key violations"
         );
+        Ok(())
+    }
+
+    fn install_mastra_step_index(conn: &Connection, ddl: &str) -> anyhow::Result<()> {
+        conn.execute_batch(&ddl.replacen("INDEX ", "INDEX IF NOT EXISTS ", 1))?;
+        Ok(())
+    }
+
+    // The caller owns the schema savepoint. Only the v50 shape needs a
+    // rebuild. No chat rows, inferred Run owners, or step bodies are created.
+    fn install_mastra_step_storage(conn: &Connection) -> anyhow::Result<()> {
+        use grimodex_core::workspace_schema::{
+            MASTRA_MESSAGE_PARTS_V51_DDL, MASTRA_STEP_PARENT_INDEXES, MASTRA_STEP_PART_INDEXES,
+        };
+        Self::add_column_if_missing(
+            conn,
+            "agent_runs",
+            "mastra_memory_turn",
+            grimodex_core::workspace_schema::MASTRA_MEMORY_TURN_COLUMN,
+        )?;
+        conn.execute_batch(
+            &grimodex_core::workspace_schema::MASTRA_MEMORY_TURN_GUARD.replacen(
+                "TRIGGER ",
+                "TRIGGER IF NOT EXISTS ",
+                1,
+            ),
+        )?;
+        let (exists, has_step): (bool, bool) = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='mastra_message_parts'),
+                    EXISTS(SELECT 1 FROM pragma_table_info('mastra_message_parts') WHERE name='run_id')",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if exists && !has_step {
+            conn.execute_batch(
+                "ALTER TABLE mastra_message_parts RENAME TO mastra_message_parts_v50",
+            )?;
+        }
+        if !has_step {
+            conn.execute_batch(MASTRA_MESSAGE_PARTS_V51_DDL)?;
+        }
+        for &(_, _, ddl) in MASTRA_STEP_PARENT_INDEXES
+            .iter()
+            .chain(MASTRA_STEP_PART_INDEXES)
+        {
+            Self::install_mastra_step_index(conn, ddl)?;
+        }
+        if exists && !has_step {
+            conn.execute_batch(
+                "INSERT INTO mastra_message_parts (message_id, parts_json)
+                    SELECT message_id, parts_json FROM mastra_message_parts_v50;
+                 DROP TABLE mastra_message_parts_v50;",
+            )?;
+        }
         Ok(())
     }
 

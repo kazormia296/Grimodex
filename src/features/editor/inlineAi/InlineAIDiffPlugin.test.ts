@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { EditorState, type Transaction } from "@tiptap/pm/state";
 import { schema } from "prosemirror-schema-basic";
 import { DecorationSet } from "@tiptap/pm/view";
@@ -10,6 +10,8 @@ import {
   createInlineAIDiffPlugin,
 } from "./InlineAIDiffPlugin";
 import { useInlineAiStore } from "./inlineAiStore";
+import { registerEditorDocument } from "./editorDocumentRegistry";
+import { encodeDocumentKey } from "../document/documentKey";
 
 function makeState(text: string, owner?: Editor): EditorState {
   return EditorState.create({
@@ -266,6 +268,78 @@ describe("InlineAIDiffPlugin: diffShown 編集ロック (B1)", () => {
     useInlineAiStore.getState().finishGeneration("m");
     const next = state.apply(state.tr.insertText("X", 1));
     expect(next.doc.textContent).toContain("X");
+  });
+
+  describe("同じ場面を開く分割ペイン", () => {
+    const sceneKey = encodeDocumentKey({
+      kind: "tree",
+      storage: "database",
+      id: "scene",
+    });
+    const otherKey = encodeDocumentKey({
+      kind: "tree",
+      storage: "database",
+      id: "other",
+    });
+    let peerKey: typeof sceneKey;
+    let unregister: (() => void)[];
+
+    beforeEach(() => {
+      peerKey = sceneKey;
+      unregister = [
+        registerEditorDocument(OWNER_A, () => sceneKey),
+        registerEditorDocument(OWNER_B, () => peerKey),
+      ];
+      startSession(OWNER_A);
+      useInlineAiStore.getState().finishGeneration("m");
+    });
+
+    afterEach(() => {
+      for (const cleanup of unregister) cleanup();
+    });
+
+    it("持ち主と同じ本文の相手をロックし、相手が別の場面に変わると解除する", () => {
+      expect(useInlineAiStore.getState().activeDocumentKey).toBe(sceneKey);
+      const owner = makeState("hello world", OWNER_A);
+      const peer = makeState("hello world", OWNER_B);
+      expect(owner.apply(owner.tr.insertText("X", 1)).doc).toBe(owner.doc);
+      expect(peer.apply(peer.tr.insertText("X", 1)).doc).toBe(peer.doc);
+      expect(decoSet(forceUpdate(peer))).toBe(DecorationSet.empty);
+
+      peerKey = otherKey;
+      expect(peer.apply(peer.tr.insertText("X", 1)).doc.textContent).toBe(
+        "Xhello world",
+      );
+      peerKey = sceneKey;
+      useInlineAiStore.getState().reset();
+      expect(useInlineAiStore.getState().activeDocumentKey).toBeNull();
+      expect(peer.apply(peer.tr.insertText("X", 1)).doc.textContent).toBe(
+        "Xhello world",
+      );
+    });
+
+    it.each([
+      ["addToHistory", false],
+      ["preventUpdate", true],
+      ["foreshadowVersionRefresh", true],
+    ] as const)("同じ本文の相手にも %s 付きの反映を通す", (meta, value) => {
+      const peer = makeState("hello world", OWNER_B);
+      const next = peer.apply(peer.tr.insertText("X", 1).setMeta(meta, value));
+      expect(next.doc.textContent).toBe("Xhello world");
+    });
+
+    it("持ち主は preventUpdate 付きの反映も拒む (差分の位置を守る)", () => {
+      const owner = makeState("hello world", OWNER_A);
+      const next = owner.apply(
+        owner.tr.insertText("X", 1).setMeta("preventUpdate", true),
+      );
+      expect(next.doc.textContent).toBe("hello world");
+    });
+
+    it("相手の選択変更だけのトランザクションを通す", () => {
+      const peer = makeState("hello world", OWNER_B);
+      expect(peer.applyTransaction(peer.tr).transactions).toHaveLength(1);
+    });
   });
 });
 

@@ -144,7 +144,7 @@ impl BulkApprovalVerdict {
     pub fn to_value(&self) -> Value {
         json!({
             "eligible": self.eligible,
-            "reasons": self.reasons.iter().map(|reason| reason.code()).collect::<Vec<_>>(),
+            "reasons": self.reasons,
         })
     }
 }
@@ -722,6 +722,22 @@ fn evidence_corresponds(envelope: &Value, evidence_anchors: &EvidenceAnchors) ->
     true
 }
 
+/// The sealed duplicate judgement of extraction time for one proposal: `Some(true)`
+/// when the sealed Plan marked it a probable duplicate or its current title is not
+/// the title the Plan sealed (Native has no second title normalizer), `Some(false)`
+/// when it is neither, `None` when the Plan cannot be read. The one rule behind the
+/// bulk-approval reason (c) and the Scene read's duplicate flag.
+pub(crate) fn sealed_probable_duplicate(
+    conn: &Connection,
+    ctx: &BulkApprovalContext,
+    proposal_key: &str,
+    title: Option<&str>,
+) -> Option<bool> {
+    let plan = ctx.plan(conn).and_then(|plan| plan.get(proposal_key))?;
+    let status = plan.match_value.get("status").and_then(Value::as_str);
+    Some(status != Some("none") || title != Some(plan.planned_title.as_str()))
+}
+
 /// The one judgement. `conn` must be inside a transaction.
 pub(crate) fn evaluate(
     conn: &Connection,
@@ -808,24 +824,19 @@ pub(crate) fn evaluate(
     }
 
     // (c) the sealed duplicate judgement of extraction time.
-    match ctx
-        .plan(conn)
-        .and_then(|plan| plan.get(&facts.proposal_key))
-    {
+    let title = facts
+        .payload
+        .as_ref()
+        .and_then(|payload| payload.get("title"))
+        .and_then(Value::as_str);
+    match sealed_probable_duplicate(conn, ctx, &facts.proposal_key, title) {
         None => {
             reasons.insert(BulkApprovalReason::PlanUnavailable);
         }
-        Some(plan) => {
-            let status = plan.match_value.get("status").and_then(Value::as_str);
-            let title = facts
-                .payload
-                .as_ref()
-                .and_then(|payload| payload.get("title"))
-                .and_then(Value::as_str);
-            if status != Some("none") || title != Some(plan.planned_title.as_str()) {
-                reasons.insert(BulkApprovalReason::ProbableDuplicate);
-            }
+        Some(true) => {
+            reasons.insert(BulkApprovalReason::ProbableDuplicate);
         }
+        Some(false) => {}
     }
 
     // (g) can the unsealed child be created now? Only read-only prerequisites;
@@ -1022,13 +1033,13 @@ fn validate_payload(payload: &ChronicleBulkApprovePayload) -> anyhow::Result<()>
     Ok(())
 }
 
-enum Outcome {
+pub(super) enum Outcome<R = BulkApprovalReason> {
     Approved {
         proposal_id: String,
         revision_id: String,
         decision_id: String,
     },
-    Skipped(Vec<BulkApprovalReason>),
+    Skipped(Vec<R>),
 }
 
 /// One proposal, inside the caller's transaction: re-judge, build the child
@@ -1133,7 +1144,7 @@ fn approve_one(
 }
 
 /// The stable `NEX_...` code at the head of an error chain.
-fn failure_code(error: &anyhow::Error) -> String {
+pub(super) fn failure_code(error: &anyhow::Error, fallback: &str) -> String {
     for cause in error.chain() {
         let text = cause.to_string();
         let head = text.split(':').next().unwrap_or("");
@@ -1145,7 +1156,7 @@ fn failure_code(error: &anyhow::Error) -> String {
             return head.to_owned();
         }
     }
-    "NEX_BULK_APPROVE_FAILED".to_owned()
+    fallback.to_owned()
 }
 
 /// Bulk approval. One transaction per proposal; a failed proposal is rolled
@@ -1199,6 +1210,19 @@ fn run_targets(
     should_stop: &mut dyn FnMut() -> bool,
     attempt: &mut dyn FnMut(&ChronicleBulkApproveTarget) -> anyhow::Result<anyhow::Result<Outcome>>,
 ) -> anyhow::Result<Value> {
+    run_approval_targets(targets, should_stop, attempt, |error| {
+        failure_code(error, "NEX_BULK_APPROVE_FAILED")
+    })
+}
+
+pub(super) fn run_approval_targets<R: Serialize>(
+    targets: &[ChronicleBulkApproveTarget],
+    should_stop: &mut dyn FnMut() -> bool,
+    attempt: &mut dyn FnMut(
+        &ChronicleBulkApproveTarget,
+    ) -> anyhow::Result<anyhow::Result<Outcome<R>>>,
+    code: impl Fn(&anyhow::Error) -> String,
+) -> anyhow::Result<Value> {
     let mut approved = Vec::new();
     let mut skipped = Vec::new();
     let mut failed = Vec::new();
@@ -1215,7 +1239,7 @@ fn run_targets(
                 // workspace): nothing after this proposal can run either.
                 failed.push(json!({
                     "proposalId": target.proposal_id,
-                    "code": failure_code(&error),
+                    "code": code(&error),
                 }));
                 stopped = true;
                 break;
@@ -1233,7 +1257,7 @@ fn run_targets(
             })),
             Ok(Outcome::Skipped(reasons)) => skipped.push(json!({
                 "proposalId": target.proposal_id,
-                "reasons": reasons.iter().map(|reason| reason.code()).collect::<Vec<_>>(),
+                "reasons": reasons,
             })),
             Err(error) => {
                 // An unproven rollback leaves the connection unreliable:
@@ -1243,7 +1267,7 @@ fn run_targets(
                 }
                 failed.push(json!({
                     "proposalId": target.proposal_id,
-                    "code": failure_code(&error),
+                    "code": code(&error),
                 }));
             }
         }

@@ -3,7 +3,7 @@
 ## Status
 
 - **Lifecycle:** Active mutable roadmap
-- **Last updated:** 2026-08-18
+- **Last updated:** 2026-11-29（Release B の前提に Mastra の再入の実装と実証を明記）
 - **Current focus:** Release A — Background Agent
 - **North star:** **AIとの会話を、途中状態・承認・来歴・検証を保持できる持続的な仕事へ変える**
 
@@ -36,6 +36,7 @@ PR descriptionとChat historyはRoadmap authorityではない。
 
 1. 後段の投機的system contractを固定する前に、確実なユーザー価値を持つ最小Releaseを出す。
 2. Task進捗を表示する前にBackground executionを成立させる。
+   例外（2026-11-26、DR-ST-6）：Release BはRelease AのA3（とR1・F0-lite）だけを前提にし、A4a以降を待たない。
 3. WorkTask、AgentRun、pending interaction、Workspace、AI Audit、Change Feed、
    Semantic Verificationは別recordとして保持する。
 4. Scene／Session navigationはUI projectionをdetachするが、Runをcancelしない。
@@ -73,7 +74,7 @@ PR descriptionとChat historyはRoadmap authorityではない。
 | Turn authority | **Planned** | `src/application/chat/chatTurnStoreActions.ts`はactive Session／scope／anchor driftをabort条件として扱う。 |
 | Durable AgentRun | **Planned** | Background AgentのCanonicalなdurable Run／Interaction authorityは未実装。 |
 | Session status UI | **Planned** | Session cardとscope selectorにはbackground run／question／unread statusがない。 |
-| SessionTasks | **Release A後のDecision Gate** | Background Agent dogfoodingでpersistent plan価値が確認された場合だけ実装する。 |
+| SessionTasks | **Blocked** | 2026-11-26にDecision Gate Aを前提から外した（DR-ST-6）。Write-Safety RoadmapのGate A（A1・A2）、Release AのA3、Mastra移行のMP-6・MP-9と[再入の実装と実証](#再入の実装と実証)の後に着手する。 |
 | Agent Workspace | **Gate BでBlocked** | Background Agent／SessionTasksの利用知見前にcontractを固定しない。 |
 | Deterministic Semantic CI | **Workspace merge receiptとSemantic Core readinessでBlocked** | 既存Narrative Run／Freshness authorityを利用し、複製しない。 |
 | Implicit semantic discovery | **Experimental** | annotated corpusでprecision／recallを測定するまで完了へ影響させない。 |
@@ -92,9 +93,10 @@ Release A: Background Agent
   Minimal Session-local status UI
   Race / recovery hardening
         ↓
-Decision Gate A: persistent planは実際に必要か
+Decision Gate A: 2026-11-26にRelease Bの前提から外した（DR-ST-6。問いは振り返りの観点として残す）
+Mastra の再入の実装と実証（承認待ちの出し直しと、生成途中からの再開）
         ↓
-Release B: SessionTasks Minimal
+Release B: SessionTasks Minimal（前提：Write-Safety Gate A〔A1・A2〕、Release AのA3、Mastra移行のMP-6・MP-9と再入の実証）
         ↓
 Decision Gate B: staged mutationと richer reviewへ投資するか
         ↓
@@ -182,6 +184,14 @@ force-kill delay after explicit cancellation
 F0-liteはRelease Aと最小Task integrationが実際に使うcontractだけを固定する。
 Workspace／Semantic contractは明示的にscope外とする。
 
+> 注記（2026-11-27、[A3 の判断記録](a3-durable-agentrun-decisions.md) の DR-A3-13）：
+> F0-lite を 2 つに分ける。
+>
+> - F0-lite-A（A3 の lane）：`TransportExecutionHandle`、`AgentRunStatus`、`AgentRunInteractionStatus`、`ExecutionAuthority`、`ProjectionAttachment`、`AnalysisReadBasisEntryV1`。
+> - F0-lite-B（Release B の lane）：`WorkTaskStatus`、`minimal TaskContractSnapshotV1`、`AnalysisReadBasisV1`。
+>
+> Release B の前提にある「F0-lite」は、F0-lite-A と読む。
+
 ### Contracts
 
 ```text
@@ -248,6 +258,15 @@ result
 ## A3 — Durable AgentRun and durable interactions
 
 **State:** R1およびF0-lite state contractでBlocked。
+
+> 注記（2026-11-27）：
+> 利用者の決定により、A3 を「中断した瞬間の状態から、読み直しなしで同じ Run が続く」途中再開に拡張した（[A3 の判断記録](a3-durable-agentrun-decisions.md)、[ADR 007 の同日の追補](../adr/007-agent-collaboration-execution-boundary.md)）。
+> 下の Interaction contract の「明示的continuation contractがない限りRunを`interrupted`へ遷移」は、次のように読む。
+>
+> - legacy の API の agent loop には、その continuation contract がある。
+> - `interrupted` は非終端で、作者の操作で同じ Run を再開する。
+>
+> `AgentRunStatus` の値は判断記録の DR-A3-2 による（成功は `completed`）。
 
 ### Durable records
 
@@ -404,7 +423,8 @@ A3 → A4a → A4b → A6 / AH
 
 ## Decision Gate A — SessionTasksは必要か
 
-**State:** Release A dogfooding後のDecision Gate。
+**State:** 2026-11-26にRelease Bの前提から外した（[DR-ST-6](session-tasks-decisions-2026-11.md#dr-st-6-decision-gate-a)、利用者の決定）。
+以下の問いは、Release Bを作った後の振り返りの観点として残す。
 
 GrimodexはこのGateのために外部telemetryを追加しない。以下を含む、およそ10件の実作業Runを
 定性的に記録する。
@@ -428,32 +448,50 @@ GrimodexはこのGateのために外部telemetryを追加しない。以下を�
 
 ### Gate outcome
 
-persistent plan、progress、acceptance、Evidence問題が繰り返し発生した場合にRelease Bへ進む。
+2026-11-26以前のoutcome：persistent plan、progress、acceptance、Evidence問題が繰り返し発生した場合にRelease Bへ進む。
 Session-local statusだけで十分なら、従来のfull SessionTasks設計を既定実装せず縮小または延期する。
+
+2026-11-26以降（DR-ST-6）：Release Bの着手はこのGateで決めない。上の問いでRelease Bの振り返りを行い、
+不要と分かった部分を縮小する。
 
 ---
 
 # Release B — SessionTasks Minimal
 
-**State:** Decision Gate AでBlocked。
+**State:** Blocked。前提は[Write-Safety Roadmap](agent-auto-write-safety-roadmap.md)のGate A（A1・A2の承認境界）、Release AのA3（durable interaction。その前提のR1・F0-liteを含む）、
+Mastra移行のMP-6（write toolとcapability）・MP-9（履歴の持ち主と保存の移動）と[再入の実装と実証](#再入の実装と実証)。
+Decision Gate Aは待たない（DR-ST-6）。判断の経緯と要件の振り分けは[SessionTasksの判断記録](session-tasks-decisions-2026-11.md)。
+設計の起案（未確認）は[Release Bの設計](release-b-session-tasks-design.md)。実装の担当は起案の後に決める（DR-ST-11）。
 
 ## Product promise
 
-> 長い依頼の目的、現在位置、未完了項目、確認待ちを会話履歴の外に保持する。
+> 長い依頼の現在位置、未完了項目、確認待ちを会話履歴の外に保持する。
+
+2026-11-26に「目的」と、作者が書く目的・条件の欄を外した（DR-ST-9）。
 
 ## Initial domain
 
 - Session WorkPlan。
 - `ready`、`in_progress`、`blocked`、`review`、`done`、`cancelled`を持つWorkTask。
-- Completion policyは`manual`と`agent_proposes`だけ。
-- required criterionはplain text。metric／predicate engineは作らない。
+- Completion policy（DR-ST-3）：本文などの書き換え（ADR 008の`mutate`・`destructive`）を伴わない手順は、
+  読む手順もまとめる手順もAgentが`done`にできる。作者は後から戻せる。
+  `mutate`を伴う手順はADR 008の承認（Task Grantの範囲、または個別の承認）を経て、`destructive`は毎回の個別承認を経て`done`になる。
+  `stage`は提案の作成までで、適用を目的とする手順を`done`にしない。
+- 手順ごとのrequired criterionは任意のplain text。metric／predicate engineは作らない。
+- Task Grant（承認した範囲の定義と保存。Write-Safety RoadmapのGate C）。
 - AI Audit execution、Run、message、将来ArtifactへのEvidence link。
-- 圧縮された会話履歴と独立して注入するTask Contract。
 
 ## Approval rules
 
 Agentは内部SessionTaskを自動作成・更新できる。scope拡張、permission昇格、required criterion緩和、
 Project Task昇格には明示authorityが必要である。
+
+- 承認した範囲での連続実行は、ADR 008の`mutate / task-scope`（承認済みTask Grantの範囲内なら確認なしで実行）を使い、
+  別の承認の仕組みを作らない。MP-6でMastraの承認を「止めて、人が押したら再開する」部品として使う案は候補で、
+  mockで確かめてから採る（DR-ST-4）。（2026-11-28 追記：この候補は採らないと決まった。承認は作者の出来事の承認と同じmainの仕組み。判断記録の第9節）
+- 親turnのtool回数の上限（modelの文脈の窓で10〜25回）は撤廃する。tool結果のtoken予算（`limit_tokens`）は残す。
+  条件は、停止が効く経路から外すことと、予算や文脈で止まったときに成果を消さない扱いを決めること。（2026-11-28 追記：予算や文脈の超過では、要約して自動で続ける。判断記録のDR-ST-12）
+  子の予算、画面操作と質問の回数の上限は対象外（DR-ST-5）。
 
 ## UI
 
@@ -464,10 +502,30 @@ Project Task昇格には明示authorityが必要である。
 
 ## Exit criteria
 
-- model switchまたは会話要約後も同じobjective／required criterionを参照する。
-- 主観Taskは`review`へ進めるが、Agentの自己申告だけで`done`にならない。
+- 書き換えを伴う手順は、ADR 008の承認なしに`done`にならない。Agentが`done`にした手順を作者が戻せる。
+- 承認した範囲の外の書き換えは止まり、範囲の中では回数の区切りで止まらない。
 - stale Task updateをOCCで拒否する。
 - Task管理が恒常的なmanual cleanupを要求しない。
+
+## Mastra移行との接続
+
+要件ごとの正本と、Mastra移行計画の段は[DR-ST-7](session-tasks-decisions-2026-11.md#dr-st-7-release-b-の要件と-mastra-移行計画の振り分け)。
+測定（承認した範囲、回数の上限の撤廃の後）はMP-6の後に旗Lの製品の経路で行う（DR-ST-8）。
+
+### 再入の実装と実証
+
+Mastra の経路で、承認待ちの出し直しと生成途中からの再開を実装する。両方について同じ入力・設定で中断なしの回と比較し、次の provider 要求の内容と順序が一致し、確定済みの副作用の重複が 0 件であることを完了条件とする。
+
+- **承認待ちの出し直し**では、再起動や時間切れの後に同じ Run の承認を出し直す。新しい承認前の書き込みは 0 件、承認後に同じ回答が再送されても対象への反映は 1 回であることを確かめる。
+- **生成途中からの再開**では、書き込みの確定直前・直後のそれぞれで中断し、最後に保存した段から再開する。次の要求と対象の最終状態の両方を照合する。
+
+旗 M の保存を使った合成試験では、`create_snippet` が存在しない場面を指定して Native に拒否された場合と、確定後に返答を失った場合を検証した。エラーの段を保存した後でプロセスを終了し、その段から新しい SDK で組み立てた次の要求は、送信ごとの監査 executionId を除き中断なしの回とバイト単位で一致した。ツールの再実行は両方とも 0 回で、抜粋・Undo・変更イベント・変更フィードの件数はそれぞれ拒否時に 0 件、返答喪失時に 1 件だった。[試験](../../electron/main/mastraDurableSteps.pipeline.spec.ts)
+
+同じ `create_snippet` の Native 呼び出し直前と、確定の返り値を受け取って SDK に返す直前で、それぞれ実行プロセスを強制終了した。次のモデル要求と SDK の結果段は両方とも 0 件で、別プロセスから見た抜粋・Undo・変更イベント・変更フィードの件数はそれぞれ 0 件と 1 件だった。Native はどちらの Run も中断として回収し、同じ Run の claim を `route_unsupported` の条件で拒否した。失われた結果から次の要求を組み直すことと、再承認後に一度だけ反映することは引き続き実証する。[試験](../../electron/main/mastraDurableSteps.pipeline.spec.ts)
+
+まず合成 provider で検証する。実 provider を使う試験は、送信先・送る内容・費用を利用者に確認してから行う。副作用の重複を防げない場合は、その操作と中断位置を特定し、継続の可否を利用者に伺う。
+
+**13a に残る判断。** DR-A3-8 は段ごとの記録を MP-9 に委ね、DR-MP9-9(1) の保存合意は旗 M の turn に限られる。一方、13a は M を待たずに L を開ける計画で、途中再開もその条件に含む。L 単独の turn で両方の合格条件を満たせるかは未確認。L 単独まで保存を広げるか、旗を開く条件を変えるかは、利用者に伺ってから決める。[DR-A3-8](a3-durable-agentrun-decisions.md#dr-a3-8-mastra-の経路)／[DR-MP9-9](mastra-mp9-decisions.md)／[Mastra 移行計画](mastra-migration-plan.md)
 
 ## Decision Gate B — staged mutationへ進むか
 

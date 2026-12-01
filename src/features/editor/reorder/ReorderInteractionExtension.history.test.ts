@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Editor } from "@tiptap/core";
+import { undoDepth } from "@tiptap/pm/history";
+import { resetHistory } from "../document/historyReset";
 import { getEditorExtensions } from "../extensions";
 import { useReorderModifierStore } from "./reorderModifierStore";
 
@@ -114,5 +116,109 @@ describe("ReorderInteractionExtension altShift undo batch", () => {
     // reorder の undo は段落1だけを戻し、段落2の「!」は保持する。
     expect(editor.commands.undo()).toBe(true);
     expect(editor.state.doc.textContent).toBe("AAA. BBB. CCC.Keep me.!");
+  });
+});
+
+describe("Alt+Shift 押下中に分割の相手の本文が届く（記録を空にする差し替え）", () => {
+  let editor: Editor;
+
+  afterEach(() => {
+    editor?.destroy();
+    useReorderModifierStore.setState({ mode: "none", granularity: "sentence" });
+  });
+
+  const text = () => editor.state.doc.textContent;
+  const swapDown = () =>
+    pressKey(editor, "ArrowRight", { altKey: true, shiftKey: true });
+  const release = () => useReorderModifierStore.getState().setMode("none");
+
+  function hold(content: string): void {
+    editor = new Editor({
+      extensions: getEditorExtensions({ setMentionPopup: vi.fn() }),
+      content,
+    });
+    editor.commands.setReorderGranularity("sentence");
+    editor.commands.setTextSelection(1);
+    editor.view.hasFocus = () => true;
+    useReorderModifierStore.getState().setMode("altShift");
+  }
+
+  // EditorPane の 2 つの経路と同じ組み方（写しは本文の後、保存の通知は本文の前に空にする）。
+  const receivers = {
+    写し: (next: string) =>
+      editor
+        .chain()
+        .setContent(next, { emitUpdate: false })
+        .command(({ tr }) => resetHistory(tr))
+        .run(),
+    保存の通知: (next: string) =>
+      editor
+        .chain()
+        .command(({ tr }) => resetHistory(tr))
+        .setContent(next, { emitUpdate: false })
+        .run(),
+  };
+
+  it.each(["写し", "保存の通知"] as const)(
+    "%sを受けた後、何も動かさず離すと undo の記録は増えない",
+    (route) => {
+      hold("<p>AAA. BBB.</p>");
+      receivers[route]("<p>AAA. BBB. PEER.</p>");
+
+      release();
+
+      expect(undoDepth(editor.state)).toBe(0);
+      expect(editor.commands.undo()).toBe(false);
+      expect(text()).toBe("AAA. BBB. PEER.");
+    },
+  );
+
+  it.each(["写し", "保存の通知"] as const)(
+    "%sを受けた後に入れ替えて離すと、undo は入れ替えた分だけを戻す",
+    (route) => {
+      hold("<p>AAA. BBB.</p>");
+      receivers[route]("<p>AAA. BBB. PEER.</p>");
+      editor.commands.setTextSelection(1);
+      expect(swapDown()).toBe(true);
+      expect(text()).toBe("BBB. AAA. PEER.");
+
+      release();
+
+      expect(undoDepth(editor.state)).toBe(1);
+      expect(editor.commands.undo()).toBe(true);
+      expect(text()).toBe("AAA. BBB. PEER.");
+      expect(editor.commands.undo()).toBe(false);
+    },
+  );
+
+  it("押した時の caret より短い本文を受けても、入れ替えた分を undo できる", () => {
+    hold("<p>AAA. BBB. CCC. DDD.</p>");
+    editor.commands.setTextSelection(editor.state.doc.content.size - 1);
+    // 起点の caret は長い本文の末尾。差し替え後の本文には無い位置になる。
+    release();
+    useReorderModifierStore.getState().setMode("altShift");
+    receivers["写し"]("<p>EE. FF.</p>");
+    editor.commands.setTextSelection(1);
+    expect(swapDown()).toBe(true);
+
+    release();
+
+    expect(editor.commands.undo()).toBe(true);
+    expect(text()).toBe("EE. FF.");
+    expect(editor.commands.undo()).toBe(false);
+  });
+
+  // 実際の EditorPane は未保存の画面に相手の本文を当てないので、この順は起きない見込み。
+  // 起きた場合の振る舞いを固定する: 受ける前に入れ替えた分は元に戻せなくなる。
+  it("入れ替えた後に受けた場合は、受けた本文が起点になり、前の入れ替えは戻せない", () => {
+    hold("<p>AAA. BBB.</p>");
+    expect(swapDown()).toBe(true);
+    receivers["写し"]("<p>BBB. AAA. PEER.</p>");
+
+    release();
+
+    expect(undoDepth(editor.state)).toBe(0);
+    expect(editor.commands.undo()).toBe(false);
+    expect(text()).toBe("BBB. AAA. PEER.");
   });
 });

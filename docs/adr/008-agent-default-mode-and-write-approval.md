@@ -280,3 +280,55 @@ Agent Auto既定化後、設定破損が自動書き込み許可へ変換され�
 - [ADR 007: Agent共同作業の実行・Task・投機的Workspace境界](007-agent-collaboration-execution-boundary.md)
 - [Agent Auto / Write-Safety Roadmap](../plans/agent-auto-write-safety-roadmap.md)
 - [Agent Collaboration / Background Agent Roadmap](../plans/agent-collaboration-roadmap.md)
+
+## 追補（2026-11-23）：作者の出来事の更新・削除に限る、承認つきの書き込みの先行実装（AWA/1）
+
+2026-11-23 の確認 141（`nir1-agent-event-write-approval-proposal/1#agent-event-write-approval`）・確認 142（`nir1-agent-event-write-approval-proposal/1#mcp-author-event-write`）。
+
+本 ADR の本文は書き換えない。AWA/1 が確認されたので、承認つきの書き込みの一部を、Gate A より先に実装することの扱いを、ここに記す。規則の正本は AWA/1 である。この追補は、本文のどの文がどう読み替わるかを示すだけで、規則を足さない。
+
+- 起案：AWA/1（[nir1-agent-event-write-approval-proposal-1-draft.md](../plans/nir1-agent-event-write-approval-proposal-1-draft.md)。draftRef `nir1-agent-event-write-approval-proposal/1`、下書きの SHA-256 `1dd0fdf64700393b0b8d6a9e5c7034f14edddf7be9dcf6dc87a4f8b31a650d0e`）。
+- 確認の記録：`claude/nir1-contracts` の commit `2778cf5abbbc25114b40c9ce8e1233543515ddc8` の `docs/plans/nir1-pubg-records/user-confirmation-2026-11-22-chronicle-scene-review-apply.md`。AWA/1-1（`#agent-event-write-approval`。アプリ内の AI の承認）は確認 141、AWA/1-2（`#mcp-author-event-write`。MCP）は確認 142。それぞれ、その行だけに掛かる。
+- 順番：この追補（amendment）が、実装より先である（agent-auto-write-safety-roadmap の保守規則 3。[agent-auto-write-safety-roadmap.md](../plans/agent-auto-write-safety-roadmap.md)）。
+
+1. **範囲。** 承認つきの書き込みを先に実装するのは、アプリ内の AI の `update_event` と `delete_event` のうち、作者の項目（手書き・承認して入れたもの。削除では因果で結ばれた出来事の作者の欄も含む）に触れる呼出しだけである。作者のものに触れるとき、チャットのカードで 1 回ずつ承認する。
+2. **「承認」の形。** `human-authorized override` は、ApprovalRequest の一形とする。承認の要求は main が作り、承認が確定するまで capability を発行しない（Decision §4）。承認は、新しい一回限りの capability に交換する（Decision §4）。
+3. **Invariants 2・3・4。** 上の範囲だけを満たす。AI が自分で作った出来事の `update_event`（と、因果で作者の出来事に触れない、AI が作った出来事の `delete_event`）と、ほかの変更系ツール 16 本は、Gate A までは今のままで、Invariants 2・3・4 を満たさない状態が続く（`allow` は、LLM の応答の時点で capability を発行するので、4 も満たさない）。roadmap の Gate A の A1・A2 と Exit criteria 1・2（無承認実行が不可能であることの機械的な試験）も、この範囲では、字義どおりには満たされない。
+4. **交換のときの policy の再検査。** Decision §5 の「ポリシーが現在も有効、…を検証してから新Capabilityを発行する」と、roadmap の A2（交換のときの policy の再検査）は、AWA/1 の規則（A5〜A7）が満たす。
+5. **ApprovalRequest の保持。** 「承認はdurableなApprovalRequestとして表現する」（Decision §5）は、メモリだけに置き、永続形式に合わせた型・digest・交換の API で実装する（「初期実装ではApprovalRequestをメモリ上に置いてよい」が許す範囲）。ADR 007 の AgentRunInteraction の節（保留中の承認を durable state とする）に対しては、renderer を失った後の Evidence の保持を満たさない（ADR 007 の同日の追補）。
+   - **2026-11-27 の改訂（問 22〜23。記録は contracts `2bb2083ee` の `docs/plans/nir1-pubg-records/user-confirmation-2026-11-26-integrator-s11-leftovers.md`）。** ユーザーが、Gate A で承認が要る書き換え系の tool の承認待ちを DB に記録し（問 22「記録する」）、AWA/1 の作者の出来事の更新・削除の承認にも同じ記録を及ぼす（問 23「及ぼす」）と決めた。この項目の「メモリだけに置く」は、この範囲で改める。承認待ちは A3 の `agent_run_interactions`（`kind=approval`、Run は `waiting_approval`）に記録し、再起動の後も承認待ちのカードを起点の会話に出し直して続けられる。保存した承認はそのまま認可に使わず、続けるとき（一回限りの capability に交換する時点）に main が確かめ直す。記録の中身は対象の要約と作者の判断で、Run の終端で承認・却下・期限切れの記録の中身を消す（行は Run の行と一緒に残る）。承認待ちの期限が切れたときは、承認待ちのまま残して Run を中断し、後から「続ける」で承認できる（DR-AWA-2）。承認してから使えなくなるまでの 60 秒と、承認の数の上限（確認 133 (3)）は変えない。型・指紋・交換の API は、この記録に合わせる。**その後の確定との関係（2026-11-29 の注）：** 記録には、提案した時点の対象の版（種類・ID・版か内容の照合値。本文なし）も保存する（問 29）。Mastra の経路の Run は当面、再起動の後に出し直せない（問 22・23 への注、[A2 の判断記録](../plans/gate-a2-approval-decisions.md)）。AWA/1 の起案と A2 の判断記録は、Stop・作品の切り替えの扱いと、承認待ちの期限（5 分と 30 分）が違う。どちらに寄せるかは未決で、この追補はどちらも決めない（DR-AWA-3）。
+6. **Invariant 12（renderer 単独の確認 UI は承認境界とみなさない）。** 承認を main が握るので、capability を持つ renderer の迂回は防ぐ。ただし、main は、承認の IPC の呼び手が人かを区別できない。「満たす」とは書かず、AWA/1 の受け入れる残り（乗っ取られた renderer は範囲外）と対応づける。
+7. **MCP。** MCP は、本 ADR の対象の文面に無い。MCP は、設定で許した、1 つの作品に固定した接続だけ、作者の出来事を承認なしで更新・削除できる（AWA/1-2。確認 70・73・74・76・77）。MCP の削除が承認なしであることを、ここに書く。
+8. **変えないもの。** Invariants 5・6（承認つきの経路で満たす）。Invariant 4 は、承認が要る（`needs-approval` の）呼出しについてだけ満たす（上の 3）。Gate A の全体（`effect`／`approvalMode` の導入、Task Grant、AiPolicy の fail-closed）。`requiresUserConfirmation`（tool manifest の宣言）は、AWA/1 では実行時に読まない。AWA/1 の承認は、持ち主の欄で決める別の仕組みで、`effect`／`approvalMode` への置き換えの前倒しではない。
+
+## 追補（2026-11-27）：途中再開での capability の扱い（A3 の拡張）
+
+判断の経緯と規則の正本は [A3 の判断記録](../plans/a3-durable-agentrun-decisions.md)（DR-A3-4・DR-A3-6・DR-A3-14）。本 ADR の本文は書き換えない。
+
+1. **Decision §4 の発行の時点は変えない。**
+   - 中断した Run の途中再開のために、main は、model の応答から tool の呼出しを受け取った時点で、tool 呼出しの台帳を Native に書く。
+   - 台帳は、main が見た provider の応答だけから作る。renderer から受け取った tool 呼出しは、根拠にしない。
+   - 台帳から capability を発行し直す経路は置かない。
+     - capability を使うのは、変更系と stage の tool だけ。
+     - 読む tool は、capability なしで再実行できる。
+2. **変更系（`mutate`・`destructive`）と stage の tool**：
+   - 落ちたときに実行中だった呼出しは、Gate A の前は再実行しない。
+   - commit 済みか（stage なら提案が作られたか）を、台帳の元の値（provenance と requestId）で照会して、AI に知らせるだけにする。
+   - 再開の後に新しく出た呼出しは、今どおりの経路と承認による。
+3. **Decision §4「承認待ちの間、既発行Capabilityを保存して延命してはならない。」は変えない。**
+   - 台帳には、capability の token を保存しない。保存するのは、状態（未発行・承認待ち・発行・消費）だけ。
+   - 保存した回答や承認は、認可に使わない。
+4. **2026-11-23 の追補 5（ApprovalRequest はメモリだけ）を改める**（利用者の回答、問 22・23）。ApprovalRequest の durable な実体は、A3 の `approval` の AgentRunInteraction とする。交換の状態（capability の発行・消費）は、memory の中だけに置く。再起動の後は、A3 の記録から承認のカードを出し直し、交換で確かめ直す。AWA/1 の承認にも及ぼす（AWA/1 の判断記録 DR-AWA-2）。
+
+## 追補（2026-11-28）：画面の操作の分類 `ui`（Gate A の A1）
+
+判断の経緯と規則の正本は [Gate A の判断記録](../plans/gate-a-write-safety-decisions.md)（DR-GA-6）。本 ADR の本文は書き換えない。§3 の `effect` に、画面の操作を表す `ui` を足す。
+
+1. **理由。** §3 の 4 値には、作品の内容を変えず、画面の表示や設定の提案だけを行う tool に当たる値が無い。利用者は、画面の操作（UI 系の 3 本）を承認なしのままにすると決めた（Gate A の判断記録の第 7 節の問 2、2026-11-27）。
+2. **範囲。** `ui` は次の 3 本の名指しに限る。TS と Rust の build の検査が、ほかの tool の `ui` を拒む。
+   - `run_app_command`：登録簿で `agent: true` かつ `risk: "view"` の command だけを実行する。
+   - `apply_layout_preset`：組み込みと利用者の既存の preset を適用するだけ。
+   - `propose_setting_change`：提案を返すだけで、適用は利用者の操作だけ。
+3. **扱い。** `ui` の `approvalMode` は `none`。正規状態（Canonical SQLite）は変えない。
+4. **変えないもの。** §4 の Capability の発行の時点、Invariants、`requiresUserConfirmation`（A1 では読まない）。
+5. **広げる場合。** この 3 本以外へ `ui` を広げる、承認の有無を変える、または 3 本のどれかが作品の内容を変えうるようになる場合は、利用者に確認し、本 ADR を改める。

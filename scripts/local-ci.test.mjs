@@ -26,6 +26,7 @@ import { promisify } from "node:util";
 
 import yaml from "js-yaml";
 
+import { stripScopeGate } from "./ci-change-scope.test-support.mjs";
 import { runLocalCiTasks } from "./local-ci-runner.mjs";
 import {
   closeMockServer,
@@ -471,6 +472,13 @@ test("local CI registry accounts for every hosted Full CI job", async () => {
     "electron-product-journeys-c2zc",
     "electron-product-journeys-aggregate",
   ];
+  // The shared Rust aggregate carries the required check name of the three
+  // `rust` shards. The local `rust` stage runs the whole suite, so the aggregate
+  // has no stage of its own.
+  const rustSplitJobs = ["rust-aggregate"];
+  // `frontend` stays the one hosted job mapped to the frontend stage; the
+  // static checks and the three Vitest shards run as these two split jobs.
+  const frontendSplitJobs = ["frontend-static", "frontend-unit"];
   // `changes` is the pull-request-only change-scope job. It is not a Full CI
   // stage, so it is deliberately absent from registry.hostedJobs.
   const ordinaryJobs = Object.keys(workflow.jobs).filter(
@@ -478,10 +486,12 @@ test("local CI registry accounts for every hosted Full CI job", async () => {
       id !== "canonical" &&
       id !== "existing-os-suitability" &&
       id !== "changes" &&
-      !productJourneySplitJobs.includes(id),
+      !productJourneySplitJobs.includes(id) &&
+      !rustSplitJobs.includes(id) &&
+      !frontendSplitJobs.includes(id),
   );
   assert.equal(ordinaryJobs.length, 15);
-  for (const id of productJourneySplitJobs) {
+  for (const id of [...productJourneySplitJobs, ...rustSplitJobs, ...frontendSplitJobs]) {
     assert.ok(Object.hasOwn(workflow.jobs, id), id);
   }
   assert.deepEqual(Object.keys(registry.hostedJobs).sort(), ordinaryJobs.sort());
@@ -580,6 +590,79 @@ test("local CI registry accounts for every hosted Full CI job", async () => {
       `${jobId} must map to a stage in the full local profile`,
     );
   }
+});
+
+test("hosted frontend job aggregates one static job and three complementary Vitest shards", async () => {
+  const registry = await readRegistry();
+  const workflow = yaml.load(await read(".github/workflows/ci.yml"));
+  const gate = yaml.load(await read("evals/certifications/gate-b2.yaml"));
+  const { frontend } = workflow.jobs;
+  const staticJob = workflow.jobs["frontend-static"];
+  const unitJob = workflow.jobs["frontend-unit"];
+  const runs = (job) => job.steps.map((step) => step.run ?? "");
+
+  // The Gate B2 required job name stays on the aggregate, not on a matrix leg
+  // (a matrix job would be reported as "<name> (1)" and miss the contract).
+  assert.ok(gate.fullCi.requiredJobs.includes(frontend.name));
+  assert.equal(frontend.strategy, undefined);
+  assert.deepEqual(frontend.needs, ["frontend-static", "frontend-unit"]);
+  assert.ok(frontend.steps.every((step) => step.uses === undefined));
+  const verdict = frontend.steps.at(-1);
+  assert.deepEqual(verdict.env, {
+    STATIC_RESULT: "${{ needs.frontend-static.result }}",
+    UNIT_RESULT: "${{ needs.frontend-unit.result }}",
+  });
+  assert.match(
+    verdict.run,
+    /\[ "\$STATIC_RESULT" != "success" \] \|\| \[ "\$UNIT_RESULT" != "success" \][\s\S]*exit 1/u,
+  );
+
+  // The split jobs keep the admission of the original frontend job inside the change-scope gate of the `frontend`
+  // lane (a docs-only pull request skips them). The aggregate adds `!cancelled()` so that a failed leg turns it
+  // red, and is skipped together with its first child, as `rust-aggregate` is.
+  const staticGate = stripScopeGate(staticJob.if);
+  const unitGate = stripScopeGate(unitJob.if);
+  assert.deepEqual([staticGate.gated, staticGate.lane], [true, "frontend"]);
+  assert.deepEqual([unitGate.gated, unitGate.lane], [true, "frontend"]);
+  assert.deepEqual(staticJob.needs, ["changes"]);
+  assert.deepEqual(unitJob.needs, ["changes"]);
+  const admission = staticGate.original;
+  assert.equal(unitGate.original, admission);
+  assert.equal(frontend.if, `\${{ !cancelled() && (${admission}) && needs.frontend-static.result != 'skipped' }}`);
+
+  // Static checks run once; the full Vitest run exists only as shards.
+  assert.deepEqual(
+    staticJob.steps.filter((step) => step.run).map((step) => step.run),
+    [
+      "pnpm install --frozen-lockfile",
+      "pnpm build:workspace:dependencies",
+      "pnpm exec tsc --noEmit",
+      "pnpm lint",
+      "pnpm validate:architecture",
+      "pnpm test:browser-ci",
+      "pnpm build:web-editor",
+    ],
+  );
+  assert.equal(staticJob.strategy, undefined);
+  assert.deepEqual(unitJob.strategy, { "fail-fast": false, matrix: { shard: [1, 2, 3] } });
+  assert.deepEqual(
+    runs(unitJob).filter((run) => run.includes("test:node")),
+    ["pnpm test:node --run --shard=${{ matrix.shard }}/3"],
+  );
+  for (const job of [frontend, staticJob, unitJob]) {
+    for (const run of runs(job)) {
+      assert.equal(/test:node --run\s*$/u.test(run), false, "no unsharded Vitest run");
+    }
+  }
+
+  // Hosted shards and the local registry shards are the same 1/3..3/3 partition.
+  const localShards = registry.stages.frontend.commands
+    .filter((command) => command.id.startsWith("frontend.unit"))
+    .map((command) => command.args[command.args.indexOf("--shard") + 1]);
+  assert.deepEqual(
+    localShards,
+    unitJob.strategy.matrix.shard.map((index) => `${index}/${unitJob.strategy.matrix.shard.length}`),
+  );
 });
 
 test("C2-ZC fixture builder is candidate-bound and rejects a missing Cargo manifest path", async () => {
@@ -4161,7 +4244,7 @@ test("package scripts expose canonical local CI entrypoints", async () => {
   );
   assert.equal(
     packageJson.scripts["ci:build:desktop"],
-    "node electron/scripts/build.mjs && pnpm exec vite build",
+    "node electron/scripts/build.mjs && node electron/scripts/mastra-ee-check.mjs --dist && pnpm exec vite build",
   );
   assert.equal(
     packageJson.scripts["ci:verify:quality"],
@@ -5584,7 +5667,8 @@ test("AI workflow authorities require local Quick and complete Full evidence", a
   assert.match(shipBranch, /pnpm ci:local:full/);
   assert.match(shipBranch, /pnpm ci:local:verify/);
   assert.match(shipBranch, /--from/);
-  assert.match(bumpVersion, /pnpm ci:local:full/);
+  assert.match(bumpVersion, /gh workflow run canonical-ci\.yml --ref master -f profile=full/);
+  assert.doesNotMatch(bumpVersion, /^\s*pnpm ci:local:full -- --base/m);
   assert.match(bumpVersion, /release commit/);
   assert.match(policy, /clean candidate run local Quick.*immediately verified/s);
   assert.match(policy, /Partial `--from` runs.*never\s+converted into merge or release passes/s);

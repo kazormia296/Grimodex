@@ -2,6 +2,7 @@ import type { Editor } from "@tiptap/core";
 import { toast } from "sonner";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { sendInlineAiStream } from "@/features/editor/inlineAi/inlineAiStreamLoader";
+import { isEditorLockedByInlineAiPeer } from "../inlineAi/inlineAiPeerGuard";
 import {
   insertGenerationLog,
   serializePromptMessages,
@@ -31,6 +32,7 @@ export async function generateBeatOnce(
   beatId: string,
   sceneId: string,
 ): Promise<void> {
+  if (isEditorLockedByInlineAiPeer(editor)) return;
   // On-demand body prose generation — gate on bodyWrite like its sibling
   // useBeatGeneration.ts (the hook path). This fire-and-forget entry was the
   // one Beat path missing the gate.

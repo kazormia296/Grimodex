@@ -8,7 +8,7 @@
  */
 
 import { d2aFailureText } from "@/lib/d2aFailureText";
-import { getPromptCatalog } from "@/prompts/index";
+import { loadPostEffectPrompts } from "@/prompts/index";
 import { resolveRoleSendOverride } from "@/features/chat/modelRouting";
 import { appendKouetsuGuidance } from "@/features/post-effect/customInstruction";
 import { flushPendingSceneSaves } from "@/features/post-effect/api";
@@ -59,7 +59,7 @@ export async function runConsistencyCheck(
     api_variant_override: ov.apiVariant,
     endpoint_id_override: ov.endpointId,
   };
-  const catalog = getPromptCatalog(lang).postEffect;
+  const catalog = await loadPostEffectPrompts(lang);
 
   const models = { codex: codexModel, intra: model };
 

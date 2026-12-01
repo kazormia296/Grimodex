@@ -246,10 +246,8 @@ fn event_create_payload(event_id: &str, title: &str, scene_id: &str, version: i6
         "kind": "generic",
         "precision": "unknown",
         "placement": { "mode": "append-tail", "afterOrdinal": null },
-        // 取り込みの操作は、年表の出来事を常に secret で作る（DR-CAS-2）。
-        // 版の disclosure.secret は current_chronicle_plan_proposal 側で別に与える。
-        "secret": true,
-        "revealSceneId": scene_id,
+        "secret": false,
+        "revealSceneId": null,
         "evidenceSceneLinks": [{
             "sceneId": scene_id,
             "expectedSceneVersion": version,
@@ -1138,6 +1136,15 @@ fn apply_current_chronicle_event(
     title: &str,
 ) -> Value {
     insert_scene(db, "scene-1", 0);
+    apply_current_chronicle_event_in_existing_scene(db, run_id, event_id, title)
+}
+
+fn apply_current_chronicle_event_in_existing_scene(
+    db: &Database,
+    run_id: &str,
+    event_id: &str,
+    title: &str,
+) -> Value {
     let payload = event_create_payload(event_id, title, "scene-1", 0);
     let proposal_set_id = current_chronicle_proposal_set_id(run_id);
     let mut pairs = seed_current_chronicle_proposals(
@@ -1752,6 +1759,170 @@ fn cancel_run_rolls_back_run_and_task_when_attempt_terminalization_fails() {
         cancellation_ledger_state(&db, "run-cancel-rollback"),
         before,
         "Run, Task, Attempt, and lease evidence remain unchanged after rollback"
+    );
+}
+
+fn approved_event_date(db: &Database, id: &str) -> Value {
+    db.with_conn(|conn| {
+        let raw: String = conn.query_row(
+            "SELECT json_array(start_time, start_minute, start_granularity,
+                               end_time, end_minute, end_granularity, precision)
+               FROM events WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn approval_copies_first_live_dated_evidence_and_records_only_assigned_fields_as_system() {
+    let db = migrated_db();
+    for id in ["archived", "child", "first", "last"] {
+        insert_scene(&db, id, 0);
+    }
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order, archived_at)
+             VALUES ('folder', 'project-1', 'folder', 'Archived folder', 'a0', '2026-01-01');
+             UPDATE tree_nodes SET parent_id = 'folder' WHERE id = 'child';
+             UPDATE tree_nodes SET archived_at = '2026-01-01' WHERE id = 'archived';
+             UPDATE tree_nodes SET chronicle_start_time = 99, chronicle_start_granularity = 'day';
+             UPDATE tree_nodes SET sort_order = 'a1', chronicle_start_time = 5,
+                    chronicle_start_granularity = 'time', chronicle_start_minute = 61,
+                    chronicle_end_time = 7, chronicle_end_granularity = 'day',
+                    chronicle_end_minute = 23 WHERE id = 'first';
+             UPDATE tree_nodes SET sort_order = 'a2' WHERE id = 'last';",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let mut copied = event_create_payload("copied", "Copied", "last", 0);
+    copied["evidenceSceneLinks"] =
+        json!(["last", "child", "archived", "first"].map(|id|
+        json!({"sceneId": id, "expectedSceneVersion": 0, "evidenceAnchorIds": ["anchor:one"]})
+    ));
+    let mut supplied = event_create_payload("supplied", "Supplied", "last", 0);
+    supplied["startTime"] = json!(17);
+    supplied["startGranularity"] = json!("month");
+    supplied["precision"] = json!("approx");
+    let payloads = [copied, supplied];
+    let pairs = seed_approved_proposals(&db, "run-date", "set-date", &payloads);
+    let ops = pairs
+        .into_iter()
+        .zip(payloads)
+        .map(|((p, r), op)| (p, r, op))
+        .collect();
+    prepare_and_apply(
+        &db,
+        build_prepare("req-date", "digest-date", "set-date", "run-date", ops),
+    );
+    assert_eq!(
+        approved_event_date(&db, "copied"),
+        json!([5, 61, "time", 7, null, "day", "unknown"])
+    );
+    assert_eq!(
+        approved_event_date(&db, "supplied"),
+        json!([17, null, "month", null, null, "none", "approx"])
+    );
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT field_path, owner_kind FROM narrative_field_authority
+              WHERE project_id = 'project-1' AND entity_kind = 'event' AND entity_id = ?1",
+        )?;
+        for id in ["copied", "supplied"] {
+            let mut rows = stmt.query([id])?;
+            let mut system_count = 0;
+            let mut title_found = false;
+            while let Some(row) = rows.next()? {
+                let path: String = row.get(0)?;
+                let owner: String = row.get(1)?;
+                let assigned = id == "copied"
+                    && matches!(
+                        path.as_str(),
+                        "/startTime"
+                            | "/startMinute"
+                            | "/startGranularity"
+                            | "/endTime"
+                            | "/endMinute"
+                            | "/endGranularity"
+                            | "/precision"
+                    );
+                assert_eq!(
+                    owner,
+                    if assigned { "system" } else { "human" },
+                    "{id}{path}"
+                );
+                system_count += usize::from(assigned);
+                title_found |= path == "/title";
+            }
+            assert!(title_found);
+            assert_eq!(system_count, if id == "copied" { 7 } else { 0 });
+        }
+        Ok(())
+    })
+    .unwrap();
+    let update = serde_json::from_value(json!({
+        "projectId": "project-1", "sessionId": "sess", "eventId": "copied",
+        "baseVersion": 1, "startTime": 6
+    }))
+    .unwrap();
+    grimodex_db::agent_writes::agent_event_update_impl(&db, update)
+        .expect("AI can revise the date");
+    assert_eq!(approved_event_date(&db, "copied")[0], 6);
+}
+
+#[test]
+fn approval_uses_the_first_evidence_scenes_anchor_before_the_provisional_day() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    insert_scene(&db, "prior", 0);
+    insert_scene(&db, "later", 0);
+    db.execute(
+        "UPDATE tree_nodes SET sort_order = 'Zz', chronicle_start_time = 15,
+                chronicle_start_granularity = 'month' WHERE id = 'prior'",
+        &[],
+        "run",
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE tree_nodes SET sort_order = 'a2' WHERE id = 'later'",
+        &[],
+        "run",
+    )
+    .unwrap();
+    let mut later = event_create_payload("stamped", "Stamped", "later", 0);
+    later["startTime"] = json!(99);
+    later["startGranularity"] = json!("day");
+    later["precision"] = json!("exact");
+    let mut borrowed = event_create_payload("borrowed", "Borrowed", "later", 0);
+    borrowed["evidenceSceneLinks"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "sceneId": "scene-1", "expectedSceneVersion": 0
+        }));
+    let payloads = [later, borrowed];
+    let pairs = seed_approved_proposals(&db, "run-anchor", "set-anchor", &payloads);
+    let ops = pairs
+        .into_iter()
+        .zip(payloads)
+        .map(|((p, r), op)| (p, r, op))
+        .collect();
+    prepare_and_apply(
+        &db,
+        build_prepare(
+            "req-anchor",
+            "digest-anchor",
+            "set-anchor",
+            "run-anchor",
+            ops,
+        ),
+    );
+    assert_eq!(
+        approved_event_date(&db, "borrowed"),
+        json!([15, null, "day", null, null, "none", "unknown"])
     );
 }
 
@@ -2897,6 +3068,11 @@ fn current_chronicle_native_compiler_rejects_renderer_field_tampering() {
     title["title"] = json!("Renderer forged title");
     let mut reveal = payload.clone();
     reveal["revealSceneId"] = json!("scene-forged");
+    let mut reveal_omitted = payload.clone();
+    reveal_omitted
+        .as_object_mut()
+        .expect("payload object")
+        .remove("revealSceneId");
     let mut evidence_version = payload.clone();
     evidence_version["evidenceSceneLinks"][0]["expectedSceneVersion"] = json!(99);
     let mut anchors = payload.clone();
@@ -2909,7 +3085,18 @@ fn current_chronicle_native_compiler_rejects_renderer_field_tampering() {
     for (case, tampered, expected_code) in [
         ("event-id", event_id, "NEX_PROPOSAL_PAYLOAD_MISMATCH"),
         ("title", title, "NEX_PROPOSAL_PAYLOAD_MISMATCH"),
-        ("reveal-scene", reveal, "NEX_PROPOSAL_PAYLOAD_MISMATCH"),
+        // 取り込みは開示シーンを入れない：非 null の書き換えは、組み立て直しの照合より前の
+        // 共通の検査（SECRET_FORBIDDEN）が拒む。キーの欠落（null との差）は、照合が拒む。
+        (
+            "reveal-scene",
+            reveal,
+            "NEX_CHRONICLE_APPLY_SECRET_FORBIDDEN",
+        ),
+        (
+            "reveal-omitted",
+            reveal_omitted,
+            "NEX_PROPOSAL_PAYLOAD_MISMATCH",
+        ),
         (
             "evidence-version",
             evidence_version,
@@ -2974,7 +3161,7 @@ fn current_chronicle_shared_snapshot_authority_rejects_later_proposal_tampering(
     enable_manual_apply(&db);
 
     let mut tampered_second = payloads[1].clone();
-    tampered_second["revealSceneId"] = json!("scene-renderer-forged");
+    tampered_second["detail"] = json!("renderer-forged-detail");
     let error = narrative_extraction::narrative_extraction_prepare_commit(
         &db,
         build_prepare(
@@ -3703,8 +3890,17 @@ fn apply_commit_rejects_same_request_with_different_digest() {
 fn undo_commit_removes_all_events_and_refuses_edited() {
     let db = migrated_db();
     insert_scene(&db, "scene-1", 0);
+    // Apply in reverse reading order so neither evidence scene has a C4 anchor.
+    insert_scene(&db, "scene-2", 0);
+    db.execute("UPDATE tree_nodes SET sort_order = 'a1' WHERE id = 'scene-2'", &[], "run").unwrap();
+    insert_scene(&db, "stored", 0);
+    db.execute(
+        "UPDATE tree_nodes SET archived_at = '2026-01-01', chronicle_start_time = 100,
+                chronicle_start_granularity = 'day' WHERE id = 'stored'",
+        &[], "run",
+    ).unwrap();
     let payloads = [
-        event_create_payload("event-u1", "A", "scene-1", 0),
+        event_create_payload("event-u1", "A", "scene-2", 0),
         event_create_payload("event-u2", "B", "scene-1", 0),
     ];
     let pairs = seed_approved_proposals(&db, "run-commit-5", "set-5", &payloads);
@@ -3715,6 +3911,13 @@ fn undo_commit_removes_all_events_and_refuses_edited() {
     let payload = build_prepare("req-undo-1", "digest-undo-1", "set-5", "run-commit-5", ops);
     let applied = prepare_and_apply(&db, payload);
     let commit_id = applied["commitId"].as_str().unwrap().to_string();
+
+    let assert_dates = || {
+        for (id, day) in [("event-u1", 0), ("event-u2", 1)] {
+            assert_eq!(approved_event_date(&db, id), json!([day, null, "day", null, null, "none", "unknown"]));
+        }
+    };
+    assert_dates();
 
     let undone = narrative_extraction::narrative_extraction_undo_commit(
         &db,
@@ -3734,6 +3937,11 @@ fn undo_commit_removes_all_events_and_refuses_edited() {
         .unwrap();
     assert_eq!(event_count, 0);
 
+    db.execute(
+        "UPDATE tree_nodes SET chronicle_start_time = 42, chronicle_start_granularity = 'day'",
+        &[], "run",
+    ).unwrap();
+
     // Redo then edit one event → undo must refuse.
     narrative_extraction::narrative_extraction_redo_commit(
         &db,
@@ -3746,6 +3954,7 @@ fn undo_commit_removes_all_events_and_refuses_edited() {
         },
     )
     .expect("redo");
+    assert_dates();
 
     db.execute(
         "UPDATE events SET title = 'edited by human', version = version + 1 WHERE id = 'event-u1'",
@@ -3812,6 +4021,11 @@ fn legacy_null_run_commit_supports_status_undo_redo_and_idempotent_replay() {
     .expect("legacy NULL run Commit must remain readable");
     assert_eq!(status["status"], "applied");
 
+    db.execute(
+        "UPDATE tree_nodes SET chronicle_start_time = 42, chronicle_start_granularity = 'day'
+          WHERE id = 'scene-1'",
+        &[], "run",
+    ).unwrap();
     let apply_replay = narrative_extraction::narrative_extraction_apply_commit(
         &db,
         ApplyCommitPayload {
@@ -3824,6 +4038,7 @@ fn legacy_null_run_commit_supports_status_undo_redo_and_idempotent_replay() {
     )
     .expect("legacy NULL run Apply lost-response replay must decode");
     assert_eq!(apply_replay["idempotentReplay"], true);
+    assert_eq!(approved_event_date(&db, "event-legacy-null-run"), json!([0, null, "day", null, null, "none", "unknown"]));
 
     let undo_payload = UndoCommitPayload {
         project_id: "project-1".to_string(),
@@ -5590,10 +5805,14 @@ fn seed_current_chronicle_approved_with_disclosure_secret(
     (set_id, pairs.remove(0), payload)
 }
 
+fn count_events(db: &Database) -> i64 {
+    db.with_conn(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))?))
+        .expect("count events")
+}
+
 #[test]
-fn current_chronicle_apply_creates_secret_event_from_nonsecret_or_secret_revision() {
-    // 版が false（作者が IR に出すと承認）でも true でも、年表の出来事は secret。
-    // reveal の場面は版の reveal の文書の場面のまま。IR の資格の永続状態は変わらない。
+fn current_chronicle_apply_creates_unmarked_event_from_nonsecret_or_secret_revision() {
+    // 版の disclosure.secret がどちらでも、取り込む出来事には印も reveal scene も付かない。
     for (case, version_secret) in [("nonsecret", false), ("secret", true)] {
         let db = migrated_db();
         let run_id = format!("run-cas-create-{case}");
@@ -5624,8 +5843,8 @@ fn current_chronicle_apply_creates_secret_event_from_nonsecret_or_secret_revisio
 
         assert_eq!(
             event_secret_and_reveal(&db, &event_id),
-            (1, Some("scene-1".to_string())),
-            "{case}: Chronicle Event must be secret with the Revision's reveal Scene"
+            (0, None),
+            "{case}: Chronicle Event must be unmarked with no reveal Scene"
         );
         // IR の資格が読む状態（提案の状態・現行の版・最新の承認・版の secret と envelope）は
         // 取り込みで変わらない。版の secret は取り込み後も承認時の値のまま。
@@ -5643,49 +5862,53 @@ fn current_chronicle_apply_creates_secret_event_from_nonsecret_or_secret_revisio
 }
 
 #[test]
-fn current_chronicle_apply_rejects_nonsecret_operation_even_for_nonsecret_revision() {
+fn current_chronicle_apply_rejects_secret_operation_even_for_nonsecret_revision() {
     let db = migrated_db();
-    let run_id = "run-cas-current-nonsecret-op";
+    let run_id = "run-cas-current-secret-op";
     let (set_id, pair, payload) = seed_current_chronicle_approved_with_disclosure_secret(
         &db,
         run_id,
-        "event-cas-current-nonsecret-op",
+        "event-cas-current-secret-op",
         json!(false),
     );
     let mut forged = payload.clone();
-    forged["secret"] = json!(false);
+    forged["secret"] = json!(true);
     enable_manual_apply(&db);
 
     let error = narrative_extraction::narrative_extraction_prepare_commit(
         &db,
         build_prepare(
-            "req-cas-current-nonsecret-op",
+            "req-cas-current-secret-op",
             "ignored",
             &set_id,
             run_id,
             vec![(pair.0.clone(), pair.1.clone(), forged)],
         ),
     )
-    .expect_err("a non-secret Chronicle Event operation must be refused");
+    .expect_err("a secret Chronicle Event operation must be refused");
     assert!(
         error
             .to_string()
-            .contains("NEX_CHRONICLE_APPLY_SECRET_REQUIRED"),
-        "unexpected non-secret operation error: {error:#}"
+            .contains("NEX_CHRONICLE_APPLY_SECRET_FORBIDDEN"),
+        "unexpected secret operation error: {error:#}"
     );
     assert_eq!(count_apply_commits(&db), 0);
+    assert_eq!(count_events(&db), 0);
 }
 
 #[test]
-fn legacy_chronicle_apply_rejects_nonsecret_operation() {
+fn legacy_chronicle_apply_rejects_reveal_scene_operation() {
+    // 旧形式は operation の payload をそのまま比較する。secret: false でも、非 null の
+    // 開示シーンを持つ操作は、共通の検査で拒む（取り込みは開示シーンを入れない。確認 104）。
     let db = migrated_db();
     insert_scene(&db, "scene-1", 0);
-    let mut payload = event_create_payload("event-cas-legacy-nonsecret", "Legacy", "scene-1", 0);
+    let mut payload = event_create_payload("event-cas-legacy-reveal", "Legacy", "scene-1", 0);
     payload["secret"] = json!(false);
+    payload["revealSceneId"] = json!("scene-1");
     let pairs = seed_approved_proposals(
         &db,
-        "run-cas-legacy-nonsecret",
-        "set-cas-legacy-nonsecret",
+        "run-cas-legacy-reveal",
+        "set-cas-legacy-reveal",
         std::slice::from_ref(&payload),
     );
     enable_manual_apply(&db);
@@ -5693,21 +5916,57 @@ fn legacy_chronicle_apply_rejects_nonsecret_operation() {
     let error = narrative_extraction::narrative_extraction_prepare_commit(
         &db,
         build_prepare(
-            "req-cas-legacy-nonsecret",
+            "req-cas-legacy-reveal",
             "ignored",
-            "set-cas-legacy-nonsecret",
-            "run-cas-legacy-nonsecret",
+            "set-cas-legacy-reveal",
+            "run-cas-legacy-reveal",
             vec![(pairs[0].0.clone(), pairs[0].1.clone(), payload)],
         ),
     )
-    .expect_err("the legacy branch must not create a non-secret Chronicle Event");
+    .expect_err("the legacy branch must not create a Chronicle Event with a reveal scene");
     assert!(
         error
             .to_string()
-            .contains("NEX_CHRONICLE_APPLY_SECRET_REQUIRED"),
-        "unexpected legacy non-secret operation error: {error:#}"
+            .contains("NEX_CHRONICLE_APPLY_SECRET_FORBIDDEN"),
+        "unexpected legacy reveal operation error: {error:#}"
     );
     assert_eq!(count_apply_commits(&db), 0);
+    assert_eq!(count_events(&db), 0);
+}
+
+#[test]
+fn legacy_chronicle_apply_rejects_secret_operation() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let mut payload = event_create_payload("event-cas-legacy-secret", "Legacy", "scene-1", 0);
+    payload["secret"] = json!(true);
+    let pairs = seed_approved_proposals(
+        &db,
+        "run-cas-legacy-secret",
+        "set-cas-legacy-secret",
+        std::slice::from_ref(&payload),
+    );
+    enable_manual_apply(&db);
+
+    let error = narrative_extraction::narrative_extraction_prepare_commit(
+        &db,
+        build_prepare(
+            "req-cas-legacy-secret",
+            "ignored",
+            "set-cas-legacy-secret",
+            "run-cas-legacy-secret",
+            vec![(pairs[0].0.clone(), pairs[0].1.clone(), payload)],
+        ),
+    )
+    .expect_err("the legacy branch must not create a secret Chronicle Event");
+    assert!(
+        error
+            .to_string()
+            .contains("NEX_CHRONICLE_APPLY_SECRET_FORBIDDEN"),
+        "unexpected legacy secret operation error: {error:#}"
+    );
+    assert_eq!(count_apply_commits(&db), 0);
+    assert_eq!(count_events(&db), 0);
 }
 
 #[test]
@@ -5787,7 +6046,7 @@ fn current_chronicle_revision_with_non_boolean_disclosure_secret_cannot_be_appro
 }
 
 #[test]
-fn current_chronicle_secret_event_survives_undo_and_redo() {
+fn current_chronicle_unmarked_event_survives_undo_and_redo() {
     let db = migrated_db();
     let run_id = "run-cas-undo-redo";
     let event_id = "event-cas-undo-redo";
@@ -5819,15 +6078,31 @@ fn current_chronicle_secret_event_survives_undo_and_redo() {
         .expect("redo");
     assert_eq!(
         event_secret_and_reveal(&db, event_id),
-        (1, Some("scene-1".to_string())),
-        "Redo must restore the Event as secret"
+        (0, None),
+        "Redo must restore the Event without a secret mark or reveal scene"
     );
-    assert_eq!(retrieval_gate_state(&db, &pair.0), gate_after_apply);
+    // SRD/1 X (確認 138): undo removes the Event, so Native revokes the approval.
+    // Redo restores the Event, never the approval; the revision is untouched.
+    let gate = retrieval_gate_state(&db, &pair.0);
+    assert_eq!(gate["status"], json!("rejected"));
+    assert_eq!(gate["latestDecision"][2], json!("rejected"));
+    let detail: Value = serde_json::from_str(gate["latestDecision"][3].as_str().expect("detail"))
+        .expect("decision detail");
+    assert_eq!(detail["cause"], json!("event-removed"));
+    assert_eq!(detail["removedVia"], json!("commit-undo"));
+    for unchanged in [
+        "currentRevisionId",
+        "payloadJson",
+        "envelopeDigest",
+        "envelopeJson",
+    ] {
+        assert_eq!(gate[unchanged], gate_after_apply[unchanged], "{unchanged}");
+    }
 }
 
 #[test]
 fn current_chronicle_prepared_before_the_rule_is_refused_and_can_be_prepared_again() {
-    // DR-CAS-5：規則の前に prepare された計画（操作に secret:false が残る）は、apply で拒否される。
+    // 規則の前に prepare された計画（secret=true の操作）は、apply で拒否・無効化される。
     // その後、同じ提案の組を新しい request で prepare し直して取り込める。
     let db = migrated_db();
     let run_id = "run-cas-stale-plan";
@@ -5846,7 +6121,7 @@ fn current_chronicle_prepared_before_the_rule_is_refused_and_can_be_prepared_aga
         .expect("prepare");
     let prepared_commit_id = prepared["preparedCommitId"].as_str().unwrap().to_string();
 
-    // 規則の前に準備された計画を再現する：保存済みの計画の操作を secret:false に戻す。
+    // 規則の前に準備された計画を再現する。
     db.with_conn(|conn| {
         let raw: String = conn.query_row(
             "SELECT prepared_plan_json FROM narrative_apply_commits WHERE id = ?1",
@@ -5854,7 +6129,8 @@ fn current_chronicle_prepared_before_the_rule_is_refused_and_can_be_prepared_aga
             |row| row.get(0),
         )?;
         let mut plan: Value = serde_json::from_str(&raw)?;
-        plan["operations"][0]["payload"]["secret"] = json!(false);
+        plan["operations"][0]["payload"]["secret"] = json!(true);
+        plan["operations"][0]["payload"]["revealSceneId"] = json!("scene-1");
         conn.execute(
             "UPDATE narrative_apply_commits SET prepared_plan_json = ?1 WHERE id = ?2",
             rusqlite::params![plan.to_string(), prepared_commit_id],
@@ -5873,17 +6149,24 @@ fn current_chronicle_prepared_before_the_rule_is_refused_and_can_be_prepared_aga
             expected_version: prepared["version"].as_i64(),
         },
     )
-    .expect_err("a pre-rule plan with a non-secret operation must be refused at Apply");
+    .expect_err("a pre-rule plan with a secret operation must be refused at Apply");
     assert!(
         error
             .to_string()
-            .contains("NEX_CHRONICLE_APPLY_SECRET_REQUIRED"),
+            .contains("NEX_CHRONICLE_APPLY_SECRET_FORBIDDEN"),
         "unexpected stale plan error: {error:#}"
     );
-    let events: i64 = db
-        .with_conn(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))?))
+    let commit_status: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT status FROM narrative_apply_commits WHERE id = ?1",
+                [&prepared_commit_id],
+                |row| row.get(0),
+            )?)
+        })
         .unwrap();
-    assert_eq!(events, 0);
+    assert_eq!(commit_status, "invalidated");
+    assert_eq!(count_events(&db), 0);
 
     let applied = prepare_and_apply(
         &db,
@@ -5896,8 +6179,649 @@ fn current_chronicle_prepared_before_the_rule_is_refused_and_can_be_prepared_aga
         ),
     );
     assert_eq!(applied["status"], "applied");
-    assert_eq!(
-        event_secret_and_reveal(&db, event_id),
-        (1, Some("scene-1".to_string()))
-    );
+    assert_eq!(event_secret_and_reveal(&db, event_id), (0, None));
+}
+
+// --- 取り込みの取り消し・やり直しと、スナップショットの復元（DR-SRC-12） --------
+//
+// 復元の後も、取り込み（Chronicle の commit）の取り消し・やり直しはできる。
+// 取り消しには専用の守りがある（出来事が、取り込んだ時の snapshot のままでなければ
+// NEX_COMMIT_EVENT_EDITED で拒む）。復元の後の編集が、取り消しで巻き戻らないことを、
+// 実際の復元（apply_project_snapshot_restore）を通して確かめる。
+
+#[path = "../test-support/snapshot_restore.rs"]
+mod snapshot_restore;
+
+mod commit_undo_after_restore {
+    use super::*;
+    use grimodex_db::agent_writes::{
+        agent_event_delete_with_authority_impl, agent_event_set_participants_with_authority_impl,
+        agent_event_update_with_authority_impl, agent_scene_event_mutate_with_authority_impl,
+        AgentEventIdPayload, AgentEventParticipantsPayload, AgentEventUpdatePayload,
+        AgentSceneEventPayload, RendererCanonicalWriteContext,
+    };
+    use grimodex_db::narrative_extraction::change_feed::NarrativeChangeOrigin;
+    use grimodex_db::project_snapshots::RestoreScope;
+
+    const PROJECT: &str = "project-1";
+    const RESTORE_SESSION: &str = "sess-restore";
+
+    fn human_context(request_id: &str) -> RendererCanonicalWriteContext {
+        RendererCanonicalWriteContext {
+            request_id: request_id.to_string(),
+            event_uid: format!("uid-{request_id}"),
+            authority_session_id: None,
+            origin: NarrativeChangeOrigin::Human,
+            authority_route: "human-direct".to_string(),
+            caller: "human-ui".to_string(),
+            controls: [
+                "runtime-policy",
+                "actor-context",
+                "typed-writer",
+                "occ",
+                "change-event",
+                "change-feed",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+            provenance: None,
+            writes_authority_protected_field: false,
+            original_transaction_id: None,
+            undo_journal_id: None,
+            context_mode: None,
+            icon: None,
+            children_budget: None,
+            notes: None,
+            canonical_payload: None,
+        }
+    }
+
+    fn scalar(db: &Database, sql: &str) -> i64 {
+        db.with_conn(|conn| Ok(conn.query_row(sql, [], |row| row.get(0))?))
+            .expect("scalar query")
+    }
+
+    fn event_version(db: &Database, id: &str) -> i64 {
+        scalar(db, &format!("SELECT version FROM events WHERE id = '{id}'"))
+    }
+
+    fn event_title(db: &Database, id: &str) -> String {
+        db.with_conn(|conn| {
+            Ok(conn
+                .query_row("SELECT title FROM events WHERE id = ?1", [id], |row| {
+                    row.get::<_, String>(0)
+                })
+                .unwrap_or_else(|_| "ABSENT".to_string()))
+        })
+        .expect("event title")
+    }
+
+    /// 作者が画面で出来事を編集する（人の書き込み経路。版は 1 つ進む）。
+    fn author_edit_title(db: &Database, id: &str, request_id: &str, title: &str) {
+        agent_event_update_with_authority_impl(
+            db,
+            serde_json::from_value::<AgentEventUpdatePayload>(json!({
+                "projectId": PROJECT, "sessionId": "sess-author", "surface": "manual",
+                "eventId": id, "baseVersion": event_version(db, id), "title": title
+            }))
+            .expect("update payload"),
+            human_context(request_id),
+        )
+        .expect("author edits the event title");
+    }
+
+    fn author_delete(db: &Database, id: &str, request_id: &str) {
+        agent_event_delete_with_authority_impl(
+            db,
+            serde_json::from_value::<AgentEventIdPayload>(json!({
+                "projectId": PROJECT, "sessionId": "sess-author", "surface": "manual",
+                "eventId": id, "baseVersion": event_version(db, id)
+            }))
+            .expect("delete payload"),
+            human_context(request_id),
+        )
+        .expect("author deletes the event");
+    }
+
+    fn author_set_participants(db: &Database, id: &str, request_id: &str, codex: &[&str]) {
+        agent_event_set_participants_with_authority_impl(
+            db,
+            serde_json::from_value::<AgentEventParticipantsPayload>(json!({
+                "projectId": PROJECT, "sessionId": "sess-author", "surface": "manual",
+                "eventId": id, "baseVersion": event_version(db, id), "codexEntryIds": codex
+            }))
+            .expect("participants payload"),
+            human_context(request_id),
+        )
+        .expect("author sets the participants");
+    }
+
+    fn author_unlink_scene(db: &Database, id: &str, scene: &str, request_id: &str) {
+        agent_scene_event_mutate_with_authority_impl(
+            db,
+            serde_json::from_value::<AgentSceneEventPayload>(json!({
+                "requestId": request_id, "projectId": PROJECT, "sessionId": "sess-author",
+                "surface": "manual", "sceneId": scene, "eventId": id
+            }))
+            .expect("scene link payload"),
+            false,
+            Some(human_context(request_id)),
+        )
+        .expect("author unlinks the scene");
+    }
+
+    fn snapshot(db: &Database, snapshot_id: &str) {
+        snapshot_restore::snapshot(db, PROJECT, snapshot_id);
+    }
+
+    /// 実際の復元（Body の scope。出来事・場面の紐づき・参加者を含む）。
+    fn restore_body(db: &Database, request_id: &str, snapshot_id: &str) -> bool {
+        snapshot_restore::restore(
+            db,
+            PROJECT,
+            RESTORE_SESSION,
+            request_id,
+            snapshot_id,
+            vec![RestoreScope::Body],
+        )
+        .expect("restore the snapshot")
+    }
+
+    fn replay_payload(commit_id: &str, request_id: &str) -> UndoCommitPayload {
+        UndoCommitPayload {
+            project_id: PROJECT.to_string(),
+            session_id: "sess-replay".to_string(),
+            surface: None,
+            commit_id: Some(commit_id.to_string()),
+            request_id: Some(request_id.to_string()),
+        }
+    }
+
+    fn undo(db: &Database, commit_id: &str, request_id: &str) -> anyhow::Result<Value> {
+        narrative_extraction::narrative_extraction_undo_commit(
+            db,
+            replay_payload(commit_id, request_id),
+        )
+    }
+
+    fn redo(db: &Database, commit_id: &str, request_id: &str) -> anyhow::Result<Value> {
+        narrative_extraction::narrative_extraction_redo_commit(
+            db,
+            replay_payload(commit_id, request_id),
+        )
+    }
+
+    fn commit_status(db: &Database, commit_id: &str) -> String {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT status FROM narrative_apply_commits WHERE id = ?1",
+                [commit_id],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .expect("commit status")
+    }
+
+    fn prepared_db() -> Database {
+        let db = migrated_db();
+        snapshot_restore::seed_restore_prerequisites(&db, PROJECT, RESTORE_SESSION);
+        db.execute(
+            "INSERT INTO codex_entries (id, project_id, type, name, version, created_at, updated_at)
+             VALUES ('codex-p1', 'project-1', 'character', '参加者', 0, 't', 't')",
+            &[],
+            "run",
+        )
+        .expect("seed a codex entry (participants, and a Codex-only restore)");
+        db
+    }
+
+    /// 取り込みの 1 件（current Chronicle の経路。場面 1 つに紐づく出来事 1 つ）。
+    fn apply_one(db: &Database) -> String {
+        let applied = apply_current_chronicle_event(
+            db,
+            "run-restore-one",
+            "event-restore-one",
+            "取り込んだ出来事",
+        );
+        assert_eq!(applied["status"], "applied");
+        applied["commitId"].as_str().expect("commit id").to_string()
+    }
+
+    /// 取り込みの 3 件（出来事 3 つ、いずれも場面 1 つに紐づく。1 つに参加者）。
+    fn apply_three(db: &Database) -> String {
+        insert_scene(db, "scene-1", 3);
+        let payloads = [
+            event_create_payload("event-a", "A", "scene-1", 3),
+            event_create_payload("event-b", "B", "scene-1", 3),
+            event_create_payload("event-c", "C", "scene-1", 3),
+        ];
+        let pairs = seed_approved_proposals(db, "run-restore-three", "set-three", &payloads);
+        let ops = pairs
+            .iter()
+            .zip(payloads.iter())
+            .map(|(pair, payload)| (pair.0.clone(), pair.1.clone(), payload.clone()))
+            .collect();
+        let applied = prepare_and_apply(
+            db,
+            build_prepare(
+                "req-restore-three",
+                "digest-restore-three",
+                "set-three",
+                "run-restore-three",
+                ops,
+            ),
+        );
+        assert_eq!(applied["status"], "applied");
+        applied["commitId"].as_str().expect("commit id").to_string()
+    }
+
+    fn assert_code(result: anyhow::Result<Value>, code: &str, what: &str) {
+        let error = result.expect_err(what);
+        assert!(
+            format!("{error:#}").contains(code),
+            "{what}: expected {code}, got {error:#}"
+        );
+    }
+
+    fn event_count(db: &Database) -> i64 {
+        scalar(
+            db,
+            "SELECT COUNT(*) FROM events WHERE project_id = 'project-1'",
+        )
+    }
+
+    /// (a) 取り込み → スナップショット → 編集 → 復元 → 編集 → 取り消し。
+    /// 復元の後の編集は、取り消しで消えない。
+    #[test]
+    fn undo_after_restore_and_a_later_edit_is_refused_and_the_edit_stays() {
+        let db = prepared_db();
+        let commit = apply_one(&db);
+        snapshot(&db, "snap-a");
+        author_edit_title(&db, "event-restore-one", "a-edit-1", "復元の前の編集");
+        assert!(!restore_body(&db, "restore-a", "snap-a"));
+        assert_eq!(event_title(&db, "event-restore-one"), "取り込んだ出来事");
+
+        author_edit_title(&db, "event-restore-one", "a-edit-2", "復元の後の編集");
+        let version = event_version(&db, "event-restore-one");
+        assert_code(
+            undo(&db, &commit, "a-undo"),
+            "NEX_COMMIT_EVENT_EDITED",
+            "undo after an edit that followed the restore",
+        );
+        assert_eq!(event_title(&db, "event-restore-one"), "復元の後の編集");
+        assert_eq!(event_version(&db, "event-restore-one"), version);
+        assert_eq!(commit_status(&db, &commit), "applied");
+    }
+
+    /// (b) 取り込み → スナップショット → 編集 → 復元（Body）→ 取り消し。Body の復元は場面の
+    /// 紐づきの incarnation token を振り直すので、出来事は取り込んだ時の snapshot と一致せず、
+    /// 取り消しは拒まれる（編集が無くても。拒まれるのは安全な側。復元の後の編集は無い）。
+    #[test]
+    fn undo_right_after_a_body_restore_is_refused_because_the_scene_link_was_reissued() {
+        let db = prepared_db();
+        let commit = apply_one(&db);
+        snapshot(&db, "snap-b");
+        author_edit_title(&db, "event-restore-one", "b-edit-1", "復元の前の編集");
+        assert!(!restore_body(&db, "restore-b", "snap-b"));
+        assert_eq!(event_title(&db, "event-restore-one"), "取り込んだ出来事");
+
+        assert_code(
+            undo(&db, &commit, "b-undo"),
+            "NEX_COMMIT_EVENT_EDITED",
+            "undo right after a Body restore",
+        );
+        assert_eq!(event_count(&db), 1);
+        assert_eq!(event_title(&db, "event-restore-one"), "取り込んだ出来事");
+        assert_eq!(commit_status(&db, &commit), "applied");
+    }
+
+    /// 確認 88 の点検（peer の指摘 6）。出来事の作成は、版だけでなく出来事の全体を比べる。
+    /// 復元が枝を作っても（取り込み → 作者が編集 → S1 を取る → さらに編集 → S1 へ復元）、
+    /// 復元の後に作者が書いていない出来事は、取り込んだ時の内容と一致せず、取り消しは拒まれ、
+    /// 復元で戻した出来事は残る。
+    #[test]
+    fn undo_after_a_restore_to_a_branch_never_removes_the_restored_event() {
+        let db = prepared_db();
+        let commit = apply_one(&db);
+        author_edit_title(&db, "event-restore-one", "br-edit-1", "枝の題");
+        snapshot(&db, "snap-branch");
+        author_edit_title(&db, "event-restore-one", "br-edit-2", "枝の後の編集");
+        assert!(!restore_body(&db, "restore-branch", "snap-branch"));
+        assert_eq!(event_title(&db, "event-restore-one"), "枝の題");
+
+        assert_code(
+            undo(&db, &commit, "br-undo"),
+            "NEX_COMMIT_EVENT_EDITED",
+            "undo after a restore to a branch the commit never made",
+        );
+        assert_eq!(event_count(&db), 1);
+        assert_eq!(event_title(&db, "event-restore-one"), "枝の題");
+        assert_eq!(commit_status(&db, &commit), "applied");
+    }
+
+    /// (b) 出来事に触れない復元（Codex の scope）の後は、取り込んだ時のままなので、取り消し・
+    /// やり直しが通る。取り消しは出来事と紐づきを消し、やり直しは戻す。
+    #[test]
+    fn undo_and_redo_after_a_codex_only_restore_work_as_before() {
+        let db = prepared_db();
+        let commit = apply_one(&db);
+        snapshot(&db, "snap-b2");
+        db.execute(
+            "UPDATE codex_entries SET name = '復元の前の編集' WHERE id = 'codex-p1'",
+            &[],
+            "run",
+        )
+        .expect("edit the codex entry before the restore");
+        let no_op = snapshot_restore::restore(
+            &db,
+            PROJECT,
+            RESTORE_SESSION,
+            "restore-b2",
+            "snap-b2",
+            vec![RestoreScope::Codex],
+        )
+        .expect("restore the Codex scope");
+        assert!(!no_op);
+        assert_eq!(
+            scalar(&db, "SELECT COUNT(*) FROM narrative_change_transactions WHERE source_domain = 'project.snapshot.restore'"),
+            1
+        );
+
+        let undone = undo(&db, &commit, "b2-undo").expect("undo after a Codex-only restore");
+        assert_eq!(undone["status"], "undone");
+        assert_eq!(event_count(&db), 0);
+        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM scene_events"), 0);
+
+        let redone = redo(&db, &commit, "b2-redo").expect("redo after a Codex-only restore");
+        assert_eq!(redone["status"], "redone");
+        assert_eq!(event_count(&db), 1);
+        assert_eq!(event_title(&db, "event-restore-one"), "取り込んだ出来事");
+        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM scene_events"), 1);
+    }
+
+    /// (b) 出来事に触れない復元の後でも、出来事を編集してから取り消せば拒まれ、編集は残る。
+    #[test]
+    fn undo_after_a_codex_only_restore_and_an_event_edit_is_refused_and_the_edit_stays() {
+        let db = prepared_db();
+        let commit = apply_one(&db);
+        snapshot(&db, "snap-b3");
+        db.execute(
+            "UPDATE codex_entries SET name = '復元の前の編集' WHERE id = 'codex-p1'",
+            &[],
+            "run",
+        )
+        .expect("edit the codex entry before the restore");
+        snapshot_restore::restore(
+            &db,
+            PROJECT,
+            RESTORE_SESSION,
+            "restore-b3",
+            "snap-b3",
+            vec![RestoreScope::Codex],
+        )
+        .expect("restore the Codex scope");
+        author_edit_title(&db, "event-restore-one", "b3-edit", "復元の後の編集");
+
+        assert_code(
+            undo(&db, &commit, "b3-undo"),
+            "NEX_COMMIT_EVENT_EDITED",
+            "undo after a Codex-only restore and an event edit",
+        );
+        assert_eq!(event_title(&db, "event-restore-one"), "復元の後の編集");
+    }
+
+    /// (c) 取り込み → スナップショット → 取り消し（出来事が消える）→ 復元（出来事が戻る）→
+    /// 編集 → やり直し。出来事が既にあるので、やり直しは拒まれ、復元の後の編集は残る。
+    #[test]
+    fn redo_after_a_restore_brought_the_event_back_is_refused_and_the_edit_stays() {
+        let db = prepared_db();
+        let commit = apply_one(&db);
+        snapshot(&db, "snap-c");
+        undo(&db, &commit, "c-undo").expect("undo before the restore");
+        assert_eq!(event_count(&db), 0);
+        assert!(!restore_body(&db, "restore-c", "snap-c"));
+        assert_eq!(event_count(&db), 1);
+
+        author_edit_title(&db, "event-restore-one", "c-edit", "復元の後の編集");
+        let version = event_version(&db, "event-restore-one");
+        let error = redo(&db, &commit, "c-redo").expect_err("redo over the restored event");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("NEX_COMMIT_EVENT_EDITED")
+                || message.contains("NEX_CHRONICLE_RESUME_LIVE_CATALOG_DRIFT"),
+            "unexpected redo refusal: {message}"
+        );
+        assert_eq!(event_title(&db, "event-restore-one"), "復元の後の編集");
+        assert_eq!(event_version(&db, "event-restore-one"), version);
+        assert_eq!(commit_status(&db, &commit), "undone");
+        assert_eq!(event_count(&db), 1);
+    }
+
+    /// (c) 編集が無くても、出来事が既にあれば、やり直しは拒まれる（二重に作らない）。
+    #[test]
+    fn redo_after_a_restore_brought_the_event_back_never_creates_a_second_one() {
+        let db = prepared_db();
+        let commit = apply_one(&db);
+        snapshot(&db, "snap-c2");
+        undo(&db, &commit, "c2-undo").expect("undo before the restore");
+        assert!(!restore_body(&db, "restore-c2", "snap-c2"));
+        assert_eq!(event_count(&db), 1);
+
+        assert!(redo(&db, &commit, "c2-redo").is_err());
+        assert_eq!(event_count(&db), 1);
+        assert_eq!(commit_status(&db, &commit), "undone");
+    }
+
+    /// (d) 取り込み → スナップショット → 出来事を画面で消す → 復元（戻る）→ 取り消し。
+    /// 復元で戻った出来事の場面の紐づきは token が振り直されているので、取り消しは拒まれ、
+    /// 戻った出来事はそのまま残る（作者の編集も、取り消しによる削除も起きない）。
+    #[test]
+    fn undo_after_the_event_was_deleted_and_restored_is_refused_and_the_event_stays() {
+        let db = prepared_db();
+        let commit = apply_one(&db);
+        snapshot(&db, "snap-d");
+        author_delete(&db, "event-restore-one", "d-delete");
+        assert_eq!(event_count(&db), 0);
+        assert!(!restore_body(&db, "restore-d", "snap-d"));
+        assert_eq!(event_count(&db), 1);
+
+        assert_code(
+            undo(&db, &commit, "d-undo"),
+            "NEX_COMMIT_EVENT_EDITED",
+            "undo of the restored event",
+        );
+        assert_eq!(event_count(&db), 1);
+        assert_eq!(commit_status(&db, &commit), "applied");
+    }
+
+    /// (d) 復元で戻った出来事を、作者が編集すれば、取り消しは拒まれる。
+    #[test]
+    fn undo_after_the_event_was_deleted_restored_and_edited_is_refused() {
+        let db = prepared_db();
+        let commit = apply_one(&db);
+        snapshot(&db, "snap-d2");
+        author_delete(&db, "event-restore-one", "d2-delete");
+        assert!(!restore_body(&db, "restore-d2", "snap-d2"));
+        author_edit_title(&db, "event-restore-one", "d2-edit", "復元の後の編集");
+
+        assert_code(
+            undo(&db, &commit, "d2-undo"),
+            "NEX_COMMIT_EVENT_EDITED",
+            "undo after deleting, restoring and editing",
+        );
+        assert_eq!(event_title(&db, "event-restore-one"), "復元の後の編集");
+    }
+
+    /// (f) 3 つの出来事を取り込む。出来事に触れない復元の後に、一部だけを編集したら、取り消し
+    /// 全体が拒まれる（一部だけ巻き戻らない）。編集の種類は、題名・参加者・場面の紐づき。
+    fn three_events_with_one_edited_after_restore(
+        tag: &str,
+        edit: impl Fn(&Database),
+    ) -> (Database, String) {
+        let db = prepared_db();
+        let commit = apply_three(&db);
+        snapshot(&db, &format!("snap-{tag}"));
+        // 復元で戻す差を作る。出来事・紐づきに触れない復元（Codex の scope）にして、
+        // 場面の紐づきの token の振り直しが拒否の原因にならないようにする（拒否の原因を
+        // 復元の後の編集だけにする）。
+        db.execute(
+            "UPDATE codex_entries SET name = '復元の前の編集' WHERE id = 'codex-p1'",
+            &[],
+            "run",
+        )
+        .expect("edit the codex entry before the restore");
+        let no_op = snapshot_restore::restore(
+            &db,
+            PROJECT,
+            RESTORE_SESSION,
+            &format!("restore-{tag}"),
+            &format!("snap-{tag}"),
+            vec![RestoreScope::Codex],
+        )
+        .expect("restore the Codex scope");
+        assert!(!no_op);
+        assert_eq!(event_title(&db, "event-a"), "A");
+        edit(&db);
+        let before = (
+            event_count(&db),
+            scalar(&db, "SELECT COUNT(*) FROM scene_events"),
+        );
+        assert_code(
+            undo(&db, &commit, &format!("{tag}-undo")),
+            "NEX_COMMIT_EVENT_EDITED",
+            "undo of the whole commit",
+        );
+        assert_eq!(
+            (
+                event_count(&db),
+                scalar(&db, "SELECT COUNT(*) FROM scene_events")
+            ),
+            before,
+            "a refused undo leaves every event and link"
+        );
+        assert_eq!(event_count(&db), 3);
+        assert_eq!(commit_status(&db, &commit), "applied");
+        (db, commit)
+    }
+
+    #[test]
+    fn undo_of_three_events_is_refused_as_a_whole_when_one_title_was_edited_after_the_restore() {
+        let (db, _) = three_events_with_one_edited_after_restore("f-title", |db| {
+            author_edit_title(db, "event-b", "f-title-edit", "Bの復元後の編集");
+        });
+        assert_eq!(event_title(&db, "event-b"), "Bの復元後の編集");
+        assert_eq!(event_title(&db, "event-a"), "A");
+        assert_eq!(event_title(&db, "event-c"), "C");
+    }
+
+    #[test]
+    fn undo_of_three_events_is_refused_as_a_whole_when_participants_were_edited_after_the_restore()
+    {
+        let (db, _) = three_events_with_one_edited_after_restore("f-part", |db| {
+            author_set_participants(db, "event-a", "f-part-edit", &["codex-p1"]);
+        });
+        assert_eq!(
+            scalar(
+                &db,
+                "SELECT COUNT(*) FROM event_participants WHERE event_id = 'event-a'"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn undo_of_three_events_is_refused_as_a_whole_when_a_scene_link_was_removed_after_the_restore()
+    {
+        let (db, _) = three_events_with_one_edited_after_restore("f-link", |db| {
+            author_unlink_scene(db, "event-c", "scene-1", "f-link-edit");
+        });
+        assert_eq!(
+            scalar(
+                &db,
+                "SELECT COUNT(*) FROM scene_events WHERE event_id = 'event-c'"
+            ),
+            0
+        );
+    }
+
+    /// (f) 復元の後に何も編集しなくても、Body の復元は紐づきの token を振り直すので、3 つとも
+    /// 取り消しは拒まれ、何も消えない（一部だけ消えることはない）。
+    #[test]
+    fn undo_of_three_events_right_after_a_body_restore_is_refused_as_a_whole() {
+        let db = prepared_db();
+        let commit = apply_three(&db);
+        snapshot(&db, "snap-f-ok");
+        author_edit_title(&db, "event-b", "f-ok-pre", "復元の前の編集");
+        assert!(!restore_body(&db, "restore-f-ok", "snap-f-ok"));
+
+        assert_code(
+            undo(&db, &commit, "f-ok-undo"),
+            "NEX_COMMIT_EVENT_EDITED",
+            "undo of three events right after a Body restore",
+        );
+        assert_eq!(event_count(&db), 3);
+        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM scene_events"), 3);
+    }
+
+    /// (c) 取り込みの前のスナップショットへ復元して出来事が消えた後に、やり直し。出来事が
+    /// 無いので、やり直しは取り込んだ出来事を作り直し、ほかの内容（場面の題名）は変えない。
+    #[test]
+    fn redo_after_a_restore_to_before_the_commit_recreates_only_the_committed_event() {
+        let db = prepared_db();
+        insert_scene(&db, "scene-1", 0);
+        snapshot(&db, "snap-c3");
+        let applied = apply_current_chronicle_event_in_existing_scene(
+            &db,
+            "run-restore-c3",
+            "event-restore-c3",
+            "取り込んだ出来事",
+        );
+        let commit = applied["commitId"].as_str().expect("commit id").to_string();
+        undo(&db, &commit, "c3-undo").expect("undo before the restore");
+        db.execute(
+            "UPDATE tree_nodes SET title = '場面の編集' WHERE id = 'scene-1'",
+            &[],
+            "run",
+        )
+        .expect("edit the scene before the restore");
+        assert!(!restore_body(&db, "restore-c3", "snap-c3"));
+        assert_eq!(event_count(&db), 0);
+
+        let redone = redo(&db, &commit, "c3-redo").expect("redo after the restore");
+        assert_eq!(redone["status"], "redone");
+        assert_eq!(event_count(&db), 1);
+        assert_eq!(event_title(&db, "event-restore-c3"), "取り込んだ出来事");
+        assert_eq!(
+            scalar(
+                &db,
+                "SELECT COUNT(*) FROM tree_nodes WHERE id = 'scene-1' AND title = 'Scene'"
+            ),
+            1,
+            "the restored scene is not touched by the redo"
+        );
+    }
+
+    /// 取り込みの前のスナップショットへ復元すると出来事が消える。commit はまだ applied なので、
+    /// 取り消しは出来事が無くて拒まれる（何も壊さない）。
+    #[test]
+    fn undo_after_a_restore_that_removed_the_event_is_refused_and_changes_nothing() {
+        let db = prepared_db();
+        insert_scene(&db, "scene-1", 0);
+        snapshot(&db, "snap-g");
+        let applied = apply_current_chronicle_event_in_existing_scene(
+            &db,
+            "run-restore-g",
+            "event-restore-g",
+            "取り込んだ出来事",
+        );
+        let commit = applied["commitId"].as_str().expect("commit id").to_string();
+        assert_eq!(event_count(&db), 1);
+        assert!(!restore_body(&db, "restore-g", "snap-g"));
+        assert_eq!(event_count(&db), 0);
+
+        assert!(undo(&db, &commit, "g-undo").is_err());
+        assert_eq!(event_count(&db), 0);
+        assert_eq!(commit_status(&db, &commit), "applied");
+    }
 }
