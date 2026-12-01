@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { measureEmbedding } from "./embed-local.mjs";
 
@@ -20,10 +21,24 @@ function setup(language) {
       time += 1_000;
       return JSON.stringify({ insertedCount: rows.length });
     },
-    async memoryEmbedTexts(lang, texts) {
+    async memoryEmbedTexts(lang, texts, audit) {
       assert.equal(lang, language);
-      assert.equal(events.at(-1).eventType, "request.dispatched");
-      assert.deepEqual(events.at(-2).payload.request, { language, texts });
+      const dispatched = events.at(-1);
+      assert.equal(dispatched.eventType, "request.dispatched");
+      assert.deepEqual(audit, {
+        expectedWorkspacePath: "/temp/workspace",
+        projectId: "default-project",
+        executionId: dispatched.executionId,
+        operationId: dispatched.operationId,
+        parentExecutionId: dispatched.parentExecutionId,
+      });
+      assert.deepEqual(events.at(-2).payload.request, {
+        language,
+        texts,
+        inputSha256: createHash("sha256")
+          .update(JSON.stringify([language, texts]))
+          .digest("hex"),
+      });
       // Non-monotonic samples make inclusion of the first call and incorrect percentile ranks visible.
       time += calls === 0 ? 900 : 21 - calls;
       calls++;
