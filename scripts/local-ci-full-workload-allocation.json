@@ -81,7 +81,7 @@
     },
     {
       "path": "experiments/lfm25-encoder-phase0/pyproject.toml",
-      "sha256": "a505d22c39a93f7861766128a5d6eeb30f758da3434c19d0c7eb04b61cefa5d0"
+      "sha256": "d84c21315285cc81992b110fce6fe51744375b4506e720d5a96133a85efdabb0"
     },
     {
       "path": "experiments/lfm25-encoder-phase0/uv.lock",
