@@ -29,7 +29,17 @@ export interface MemoryStepInput extends MemoryStepRead {
 export interface NapiMemoryBackendLike {
   memoryStepPersist(payload: MemoryStepInput): Promise<string>;
   memoryStepRead(payload: MemoryStepRead): Promise<string>;
-  memoryEmbedTexts(language: string, texts: string[]): Promise<string>;
+  memoryEmbedTexts(
+    language: string,
+    texts: string[],
+    audit?: {
+      readonly expectedWorkspacePath: string;
+      readonly projectId: string;
+      readonly executionId: string;
+      readonly operationId: string;
+      readonly parentExecutionId?: string | null;
+    },
+  ): Promise<string>;
   memoryThreadRead(payload: unknown): Promise<string>;
   memoryThreadWrite(payload: unknown): Promise<string>;
   memoryThreadDelete(payload: unknown): Promise<string>;
