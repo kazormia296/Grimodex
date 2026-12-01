@@ -1,3 +1,4 @@
+import { captureSceneDeletion } from "@/features/trash-bin/captureHooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
 import {
@@ -81,6 +82,7 @@ vi.mock("@/features/codex/phaseStore", () => ({
 const stickyMemory = vi.hoisted(() => ({
   capture: vi.fn(async (_id: string, _keys: unknown) => undefined),
   restore: vi.fn(async (_id: string, _remap?: unknown) => undefined),
+  captured: vi.fn((_id: string): unknown[] => []),
 }));
 vi.mock(
   "@/features/editor/stickies/ownerStickyMemory",
@@ -89,6 +91,15 @@ vi.mock(
     createOwnerStickyMemory: () => stickyMemory,
   }),
 );
+
+vi.mock("@/features/trash-bin/captureHooks", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/features/trash-bin/captureHooks")>();
+  return {
+    ...actual,
+    captureSceneDeletion: vi.fn(actual.captureSceneDeletion),
+  };
+});
 
 const order = (mock: { mock: { invocationCallOrder: number[] } }) =>
   mock.mock.invocationCallOrder.at(-1)!;
@@ -573,6 +584,21 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     expect(stickyMemory.capture).toHaveBeenCalledTimes(1);
     expect(order(stickyMemory.capture)).toBeLessThan(
       order(vi.mocked(api.deleteNode)),
+    );
+  });
+
+  it("passes the stickies read before the delete to the Trash record", async () => {
+    const remembered = [{ id: "sticky-1" }];
+    stickyMemory.captured.mockReturnValueOnce(remembered);
+    // 渡す引数だけを見る。記録の組み立ては captureHooks.test.ts。
+    vi.mocked(captureSceneDeletion).mockImplementationOnce(() => undefined);
+    useTreeStore.setState({ nodes: [sceneNode] });
+
+    await useTreeStore.getState().deleteNode(sceneNode.id);
+
+    expect(stickyMemory.captured).toHaveBeenLastCalledWith(sceneNode.id);
+    expect(captureSceneDeletion).toHaveBeenLastCalledWith(
+      expect.objectContaining({ stickies: remembered }),
     );
   });
 

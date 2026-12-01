@@ -1,3 +1,4 @@
+import { captureCodexDeletion } from "@/features/trash-bin/captureHooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setCodexEditConflictHandler, useCodexStore } from "./codexStore";
 import type { CodexEntry, CodexEntryWriteResult, CodexMatchRow } from "./api";
@@ -82,6 +83,7 @@ vi.mock("./api", () => ({
 const stickyMemory = vi.hoisted(() => ({
   capture: vi.fn(async (_id: string, _keys: unknown) => undefined),
   restore: vi.fn(async (_id: string, _remap?: unknown) => undefined),
+  captured: vi.fn((_id: string): unknown[] => []),
 }));
 vi.mock(
   "@/features/editor/stickies/ownerStickyMemory",
@@ -95,6 +97,15 @@ vi.mock("./codexStickyKeys", () => ({
     { kind: "codex", id, phaseId: null },
   ]),
 }));
+vi.mock("@/features/trash-bin/captureHooks", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/features/trash-bin/captureHooks")>();
+  return {
+    ...actual,
+    captureCodexDeletion: vi.fn(actual.captureCodexDeletion),
+  };
+});
+
 const order = (mock: { mock: { invocationCallOrder: number[] } }) =>
   mock.mock.invocationCallOrder.at(-1)!;
 
@@ -1295,6 +1306,26 @@ describe("codexStore", () => {
       await command.redo();
       expect(order(stickyMemory.capture)).toBeLessThan(
         order(mockDeleteCodexEntry),
+      );
+    });
+
+    it("passes the stickies read before the delete to the Trash record", async () => {
+      const remembered = [
+        {
+          id: "sticky-1",
+          documentKey: { kind: "codex", id: "codex-1", phaseId: null },
+        },
+      ];
+      stickyMemory.captured.mockReturnValueOnce(remembered);
+      useCodexStore.setState({ entries: [mockEntry] });
+      mockDeleteCodexEntry.mockResolvedValue(TEST_WRITE_RECEIPT);
+      mockListCodexEntries.mockResolvedValue([]);
+
+      await useCodexStore.getState().remove("codex-1");
+
+      expect(stickyMemory.captured).toHaveBeenLastCalledWith("codex-1");
+      expect(captureCodexDeletion).toHaveBeenLastCalledWith(
+        expect.objectContaining({ stickies: remembered }),
       );
     });
 
