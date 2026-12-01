@@ -129,7 +129,7 @@ pub(crate) struct Store {
     directory: PathBuf,
     lock: Mutex<()>,
     #[cfg(test)]
-    lock_waiting: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    lock_waiting: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     observer_generation: watch::Sender<()>,
     reflector_generation: watch::Sender<()>,
 }
@@ -304,30 +304,37 @@ impl Store {
 mod tests {
     use super::*;
     use crate::Backend;
-    use tokio::sync::oneshot;
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
 
-    #[tokio::test]
+    // Two workers: the save task must keep running while this task blocks on a
+    // channel, so that no std lock guard is held across an await.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn saving_ai_settings_waits_for_consent_without_holding_profile_locks() {
         let root =
             std::env::temp_dir().join(format!("grimodex-settings-lock-{}", uuid::Uuid::new_v4()));
-        let backend = Backend::new(root.to_string_lossy().into_owned(), None, None).unwrap();
+        let backend =
+            Arc::new(Backend::new(root.to_string_lossy().into_owned(), None, None).unwrap());
         let consent = &backend.state.mastra_memory_consent;
         let profile = &backend.state.profile_egress;
-        let (waiting, reached_consent) = oneshot::channel();
+        let (waiting, reached_consent) = mpsc::channel();
         *consent.lock_waiting.lock().unwrap() = Some(waiting);
         let settings = serde_json::to_value(AiSettings::default()).unwrap();
-        let mut save = Box::pin(backend.save_ai_settings(settings));
 
-        let admission = {
+        let (admission, save) = {
             let _consent = consent.lock.lock().unwrap();
-            tokio::select! {
-                reached = reached_consent => reached.unwrap(),
-                result = &mut save => panic!("settings save returned before reaching consent: {result:?}"),
-            }
-            profile.with_route_capture_commit(|| Ok(profile.status()))
+            let saver = Arc::clone(&backend);
+            let save = tokio::spawn(async move { saver.save_ai_settings(settings).await });
+            reached_consent
+                .recv_timeout(Duration::from_secs(60))
+                .expect("settings save did not reach consent");
+            (
+                profile.with_route_capture_commit(|| Ok(profile.status())),
+                save,
+            )
         };
 
-        save.await.unwrap();
+        save.await.unwrap().unwrap();
         fs::remove_dir_all(root).unwrap();
         assert!(
             admission.is_ok(),
