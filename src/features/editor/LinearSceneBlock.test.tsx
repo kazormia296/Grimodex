@@ -291,6 +291,9 @@ class StubResizeObserver {
 vi.stubGlobal("ResizeObserver", StubResizeObserver);
 
 import { LinearSceneBlock } from "./LinearSceneBlock";
+import { EMPTY_PROSEMIRROR_DOC } from "@/features/import/core/importSourceDocument";
+import { kakuyomuBodyToProseMirror } from "@/features/import/kakuyomuMarkup";
+import { novelBodyToProseMirror } from "@/features/import/novelImporter";
 
 const MENTION_CONTENT = JSON.stringify({
   type: "doc",
@@ -470,6 +473,33 @@ describe("LinearSceneBlock: 本文消失ガード", () => {
     lastEditor().commands.insertContentAt(0, "x");
     unmount();
     expect(mockPersist).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["取込みの共通の空の本文", EMPTY_PROSEMIRROR_DOC],
+    [".novel の本文の無い話", novelBodyToProseMirror("")],
+    ["カクヨム記法の本文の無い話", kakuyomuBodyToProseMirror("")],
+    ["content の無い doc", JSON.stringify({ type: "doc" })],
+  ])("%s は空の本文として開け、打つと保存される", async (_name, content) => {
+    mockLoadSceneFull.mockResolvedValue(sceneFull(content));
+    const { unmount } = renderBlock();
+
+    await waitFor(() => {
+      expect(lastEditor().isEditable).toBe(true);
+    });
+    expect(mockToastError).not.toHaveBeenCalled();
+    expect(getDocText(lastEditor().state.doc)).toBe("");
+    await saveScene("scene-0001");
+    expect(mockPersist).not.toHaveBeenCalled();
+
+    lastEditor().commands.insertContentAt(1, "追記");
+    await saveScene("scene-0001");
+    expect(mockPersist).toHaveBeenCalledTimes(1);
+    const [, savedDoc] = mockPersist.mock.calls[0]!;
+    expect(getDocText(savedDoc as Parameters<typeof getDocText>[0])).toBe(
+      "追記",
+    );
+    unmount();
   });
 
   it("mount で editor registry に登録され、unmount で解除される", async () => {
