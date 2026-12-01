@@ -80,8 +80,6 @@ it.each([
     const { SemanticRecall } = await import("@mastra/core/processors");
     const { parseMemoryRequestContext } = await import("@mastra/core/memory");
     const { MockLanguageModelV4 } = await import("ai/test");
-    const { createMastraMemoryConfiguration } =
-      await import("./mastra/memoryConfiguration.js");
     const { NativeMemoryStorage } =
       await import("./mastra/nativeMemoryStorage.js");
     const { NativeMemoryVector } =
@@ -240,36 +238,22 @@ it.each([
         }),
         execute: lookup,
       });
-      const memoryEmbedTexts = vi.fn(
-        async (_language: string, values: string[]) =>
-          JSON.stringify({
-            dimension: 384,
-            vectors: values.map(() =>
-              Array.from({ length: 384 }, (_, i) => (i === 0 ? 1 : 0)),
-            ),
-          }),
-      );
-      // The test supplies an output processor and leaves SDK recall queries disabled.
-      const configuration = createMastraMemoryConfiguration({
-        enabled: true,
-        language: "en",
-        primaryModel: model,
-        storage: new MastraCompositeStore({
-          id: "r15-probe",
-          domains: { memory: storage },
-        }),
-        vector,
-        backend: { memoryEmbedTexts },
-      })!;
-      const { embedder } = configuration;
-      if (!embedder || typeof embedder === "string") {
-        throw new Error("The fixture requires an injected embedder");
-      }
+      const doEmbed = vi.fn(async ({ values }: { values: string[] }) => ({
+        embeddings: values.map(() => [1, 0]),
+      }));
+      const embedder = {
+        specificationVersion: "v2" as const,
+        provider: "fixture",
+        modelId: "persisted-vector-identity",
+        maxEmbeddingsPerCall: 64,
+        supportsParallelCalls: false,
+        doEmbed,
+      };
       const recall = new CanonicalSemanticRecall({
         storage,
         vector,
         embedder,
-        embeddingDimension: configuration.embeddingDimension,
+        embeddingDimension: 2,
         scope: "thread",
       });
       class CanonicalIndexMemory extends Memory {
@@ -282,11 +266,21 @@ it.each([
         }
       }
       const memory = new CanonicalIndexMemory({
-        ...configuration,
+        storage: new MastraCompositeStore({
+          id: "r15-probe",
+          domains: { memory: storage },
+        }),
         options: {
-          ...configuration.options,
           semanticRecall: false,
-          ...(observe ? {} : { observationalMemory: false }),
+          generateTitle: false,
+          lastMessages: 20,
+          observationalMemory: observe
+            ? {
+                model,
+                retrieval: false,
+                observation: { messageTokens: 30_000, bufferTokens: false },
+              }
+            : false,
         },
       });
       const agent = new kit.Agent({
@@ -321,8 +315,8 @@ it.each([
         ([args]) => args.metadata ?? [],
       );
 
-      const embeddedTexts = memoryEmbedTexts.mock.calls.flatMap(
-        ([, values]) => values,
+      const embeddedTexts = doEmbed.mock.calls.flatMap(
+        ([{ values }]) => values,
       );
       expect(embeddedTexts).toEqual(expect.arrayContaining([question, reply]));
       expect(embeddedTexts.join("\n")).not.toContain(toolOnlyText);
