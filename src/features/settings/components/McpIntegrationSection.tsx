@@ -111,7 +111,7 @@ export function McpIntegrationSection() {
         <p className="mb-3 text-xs text-muted-foreground">
           {t(
             "settings.ai.mcp.authorEventNote",
-            "「この作品」を「ポリシー準拠（書込可）」で接続した外部の AI は、あなたが書いた年表の出来事も、確認なしで書き換えられます。「全作品」の接続では書き換えられません。",
+            "「この作品」を「ポリシー準拠（書込可）」で接続した外部の AI は、あなたが年表の出来事に書いた内容も、確認なしで書き換えられます。「全作品」の接続では、あなたが書いた内容は書き換えられません。",
           )}
         </p>
         <SettingRow
