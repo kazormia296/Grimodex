@@ -53,7 +53,7 @@
     },
     {
       "path": "src-tauri/Cargo.lock",
-      "sha256": "d744509045573dccbb02860b371567a4de5c030829798a60a95eced01fade388"
+      "sha256": "93ba3dfc39e855198d5447aca2e71bb60028a4f7509d3a8892e82148f2f410ca"
     },
     {
       "path": "electron/native/grimodex-node/Cargo.toml",

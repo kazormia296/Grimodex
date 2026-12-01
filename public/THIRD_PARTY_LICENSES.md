@@ -125923,7 +125923,7 @@ DEALINGS IN THE SOFTWARE.
 ```
 </details>
 
-### thiserror (2.0.19)
+### thiserror (2.0.21)
 
 - License: MIT OR Apache-2.0
 - Repository: https://github.com/dtolnay/thiserror
@@ -126577,7 +126577,7 @@ DEALINGS IN THE SOFTWARE.
 ```
 </details>
 
-### thiserror-impl (2.0.19)
+### thiserror-impl (2.0.21)
 
 - License: MIT OR Apache-2.0
 - Repository: https://github.com/dtolnay/thiserror
