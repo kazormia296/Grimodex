@@ -8,6 +8,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import type { useEditor } from "@tiptap/react";
+import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
 import { Toolbar } from "@/features/editor/Toolbar";
 import type { ToolbarActions } from "@/features/editor/Toolbar";
@@ -1639,6 +1640,7 @@ export function EditorPane({
 
   const handlePaletteSubmitAb = useCallback(
     (command: InlineAiCommand, prompt: string) => {
+      if (blockIfPolicyOff("bodyWrite")) return;
       if (
         !editor ||
         !inputProjectionReadyRef.current ||

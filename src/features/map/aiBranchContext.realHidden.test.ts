@@ -48,6 +48,7 @@ vi.mock("@/features/ai-policy/policyGuard", async (importOriginal) => ({
     typeof import("@/features/ai-policy/policyGuard")
   >()),
   blockIfPolicyOff: () => false,
+  aiPolicyStopText: () => null,
 }));
 vi.mock("@/features/license/gate", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/license/gate")>()),
