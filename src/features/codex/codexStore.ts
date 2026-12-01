@@ -33,7 +33,10 @@ import {
   blockIfUnlicensed,
   LICENSE_WRITE_RESTRICTED_ERROR,
 } from "@/features/license/gate";
-import type { TimelapseDocumentRef } from "@/features/timelapse/documentCoverage";
+import type {
+  TimelapseDocumentRef,
+  TimelapseOwnSaveCapture,
+} from "@/features/timelapse/documentCoverage";
 import {
   parseReadings,
   resolveUnsetReadingTargetForSurface,
@@ -58,6 +61,8 @@ import {
   type CanonicalHistoryWriteLease,
   type CanonicalWriteReceipt,
 } from "@/features/native-writes/writeContext";
+import { createOwnerStickyMemory } from "@/features/editor/stickies/ownerStickyMemory";
+import { codexStickyKeys } from "./codexStickyKeys";
 
 export type CodexSortOrder =
   | "category"
@@ -180,7 +185,10 @@ interface CodexState {
   previewPhaseByEntry: Record<string, string | null>;
   setPreviewPhase: (entryId: string, phaseId: string | null) => void;
 
-  loadEntries: (options?: { propagateError?: boolean }) => Promise<void>;
+  loadEntries: (options?: {
+    propagateError?: boolean;
+    afterWrite?: () => boolean;
+  }) => Promise<void>;
   /** mount 用の dedup 付きロード。同一キー (projectId|filterType) のロードが
    *  進行中ならそれに相乗りする。settle 後は毎回ロードする (remount での
    *  再フェッチ = MCP 等の外部書き込み追従は維持)。 */
@@ -240,6 +248,8 @@ interface CodexState {
       baseVersion?: number;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: boolean;
+      /** editor の autosave が開いた capture hold。api が引き取る（EAR-12）。 */
+      ownSaveCapture?: TimelapseOwnSaveCapture;
     },
   ) => Promise<VersionedSaveOutcome>;
   remove: (id: string) => Promise<void>;
@@ -253,6 +263,8 @@ interface CodexState {
 // mount eager load の in-flight dedup (詳細は ensureEntriesLoaded の docs)
 const entriesLoadTracker = createInFlightTracker();
 let entriesLoadGeneration = 0;
+// The search field retains its text when the author switches back to a type-filtered list.
+let entriesUseSearch = false;
 
 function entriesLoadKey(
   projectId: string,
@@ -356,26 +368,37 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const projectId = getCurrentProjectId();
     const filterType = get().filterType;
     const key = entriesLoadKey(projectId, filterType);
-    const inFlight = entriesLoadTracker.peek(key);
+    const afterWrite = options?.afterWrite;
+    const query = afterWrite && entriesUseSearch ? get().searchQuery : "";
+    // A read already in flight can predate the committed write.
+    const inFlight = !afterWrite && entriesLoadTracker.peek(key);
     if (inFlight) {
       return options?.propagateError
         ? inFlight
         : swallowEntriesLoadFailure(inFlight);
     }
+    if (!afterWrite) entriesUseSearch = false;
     const generation = ++entriesLoadGeneration;
     const run = (async () => {
       set({ isLoading: true });
       try {
         const [entries, types, completionTargets] = await Promise.all([
-          listCodexEntries(projectId, filterType ?? undefined),
+          query.trim()
+            ? searchCodexEntries(query, projectId)
+            : listCodexEntries(projectId, filterType ?? undefined),
           listCodexTypes(projectId),
           listCodexMatchTargets(projectId),
         ]);
         if (generation !== entriesLoadGeneration) return;
+        if (afterWrite?.() === false) {
+          set({ isLoading: false });
+          return;
+        }
         set({ entries, types, completionTargets, isLoading: false });
       } catch (e) {
         if (generation === entriesLoadGeneration) {
           set({ isLoading: false });
+          if (afterWrite?.() === false) return;
           if (!isIpcLifecycleCancellation(e)) {
             toast.error(i18next.t("codex.store.loadFailed"));
             debugLog.error("CodexStore", "loadEntries failed", errorDetail(e));
@@ -403,6 +426,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   },
 
   search: async (query: string) => {
+    entriesUseSearch = !!query.trim();
+    const generation = ++entriesLoadGeneration;
+    entriesLoadTracker.clear();
     set({ searchQuery: query, isLoading: true });
     try {
       if (query.trim() === "") {
@@ -411,9 +437,11 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           getCurrentProjectId(),
           filterType ?? undefined,
         );
+        if (generation !== entriesLoadGeneration) return;
         set({ entries, isLoading: false });
       } else {
         const entries = await searchCodexEntries(query, getCurrentProjectId());
+        if (generation !== entriesLoadGeneration) return;
         set({ entries, isLoading: false });
         // 成功パスは toast を出さないため、SR には結果件数が無音になる。
         // 呼び出し側 (パネル) が debounce 済みなので確定検索ごとに 1 回だけ、
@@ -425,6 +453,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         }
       }
     } catch (e) {
+      if (generation !== entriesLoadGeneration) return;
       set({ isLoading: false });
       toast.error(i18next.t("codex.store.searchFailed"));
       debugLog.error("CodexStore", "search failed", errorDetail(e));
@@ -468,11 +497,13 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         const receipt = entry.__writeReceipt;
         const undoWrite = codexHistoryWriteLease("undo", receipt);
         const redoWrite = codexHistoryWriteLease("redo", receipt);
+        const stickies = createOwnerStickyMemory(projectId);
         useGlobalHistoryStore.getState().push({
           kind: "codex",
           label: i18next.t("codex.history.created"),
           entityId: captured.id,
           async undo() {
+            await stickies.capture(captured.id, codexStickyKeys(captured.id));
             await deleteCodexEntry(captured.projectId, captured.id, {
               writeContext: undoWrite.acquire(),
               baseVersion: captured.version,
@@ -511,6 +542,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
                 writeContext: redoWrite.acquire(),
               },
             );
+            await stickies.restore(captured.id);
             redoWrite.committed();
             if (!isCurrentMutationAuthority(authority)) return;
             const { filterType } = get();
@@ -931,6 +963,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           ? { timelapseDocument: options.timelapseDocument }
           : {}),
         ...(options?.preexistingDraft ? { preexistingDraft: true } : {}),
+        ...(options?.ownSaveCapture
+          ? { ownSaveCapture: options.ownSaveCapture }
+          : {}),
       });
       if (!updated) {
         toast.error(i18next.t("codex.store.updateFailed"));
@@ -960,6 +995,10 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
 
   remove: async (id) => {
     const before = get().entries.find((e) => e.id === id);
+    const stickies = createOwnerStickyMemory(getCurrentProjectId());
+    if (before && !useGlobalHistoryStore.getState().isReplaying) {
+      await stickies.capture(id, codexStickyKeys(id));
+    }
     let deletionReceipt: CanonicalWriteReceipt | undefined;
     try {
       deletionReceipt = await deleteCodexEntry(getCurrentProjectId(), id);
@@ -1017,9 +1056,11 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           );
           redoBaseVersion = restored.version;
           undoWrite.committed();
+          await stickies.restore(captured.id);
           await get().loadEntries();
         },
         async redo() {
+          await stickies.capture(captured.id, codexStickyKeys(captured.id));
           await deleteCodexEntry(captured.projectId, captured.id, {
             baseVersion: redoBaseVersion,
             writeContext: redoWrite.acquire(),
@@ -1034,6 +1075,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   requestSelectEntry: (id) => set({ pendingEntryId: id }),
   clearPendingEntry: () => set({ pendingEntryId: null }),
   resetForProject: () => {
+    entriesUseSearch = false;
     entriesLoadGeneration++;
     entriesLoadTracker.clear();
     _clearCodexCrossMentionCaches();
@@ -1051,14 +1093,19 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   },
 
   setFilterType: async (type) => {
+    entriesUseSearch = false;
+    const generation = ++entriesLoadGeneration;
+    entriesLoadTracker.clear();
     set({ filterType: type, isLoading: true });
     try {
       const entries = await listCodexEntries(
         getCurrentProjectId(),
         type ?? undefined,
       );
+      if (generation !== entriesLoadGeneration) return;
       set({ entries, isLoading: false });
     } catch (e) {
+      if (generation !== entriesLoadGeneration) return;
       set({ isLoading: false });
       toast.error(i18next.t("codex.store.filterFailed"));
       debugLog.error("CodexStore", "setFilterType failed", errorDetail(e));

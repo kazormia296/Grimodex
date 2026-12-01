@@ -232,8 +232,9 @@ export function SceneBeatNodeView({
   const handleUnplace = () => {
     runMenuAction(() => {
       if (!editor || !beatId || !sceneId) return;
-      unplaceBeat(editor, beatId, sceneId);
-      toast.info(t("editor.beat.unplaceToast"));
+      if (unplaceBeat(editor, beatId, sceneId)) {
+        toast.info(t("editor.beat.unplaceToast"));
+      }
     });
   };
 

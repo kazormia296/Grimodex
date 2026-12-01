@@ -34,6 +34,7 @@ import {
   createNativeProjectSnapshot,
   loadNativeProjectSnapshotRestoreContext,
   type ProjectSnapshotRestoreContext,
+  type RestoreLossNotice,
   type SnapshotInsertPlan,
   type SnapshotRestoreTable,
 } from "./projectSnapshotNative";
@@ -54,6 +55,32 @@ export interface RestoreResult {
   safetySnapshotId: string;
   format: RestoreFormat;
   skipped: SkipReport;
+  dropped: RestoreLossNotice[];
+  noOp: boolean;
+}
+
+export async function previewProjectSnapshotRestoreLoss(
+  snapshotId: string,
+  scopes: ReadonlySet<RestoreScope>,
+): Promise<{
+  structural: boolean;
+  lossNotices: RestoreLossNotice[];
+  /** `null` when Native did not say (an older build). */
+  approvalLossCount: number | null;
+}> {
+  const context = await loadNativeProjectSnapshotRestoreContext(
+    getCurrentProjectId(),
+    snapshotId,
+    scopes,
+  );
+  return {
+    structural: context.structural,
+    lossNotices: context.lossNotices ?? [],
+    approvalLossCount:
+      typeof context.approvalLossCount === "number"
+        ? context.approvalLossCount
+        : null,
+  };
 }
 
 /**
@@ -362,6 +389,8 @@ async function restoreStructural(
   restoredCount: number;
   skipped: SkipReport;
   canonicalSequence: number;
+  dropped: RestoreLossNotice[];
+  noOp: boolean;
 }> {
   const skipped = emptySkipReport();
   const inserts: SnapshotInsertPlan[] = [];
@@ -692,7 +721,14 @@ async function restoreStructural(
           source_chat_message_id:
             (row.source_chat_message_id as string | null) ?? null,
           content,
-          source_marker: null,
+          // Same columns as the Native canonical plan (project_snapshots.rs,
+          // canonical_core_rows): Native rejects any other shape with
+          // "does not match the owned snapshot". The snapshot keeps neither
+          // the tags cache nor the usage counters.
+          tags_cache: null,
+          content_source: null,
+          usage_count: 0,
+          version: 0,
           created_at: (row.created_at as string | null) ?? fallbackNow,
           updated_at: (row.updated_at as string | null) ?? fallbackNow,
         }),
@@ -845,32 +881,14 @@ async function restoreStructural(
     for (const row of auxByScope.get("map_frames") ?? []) {
       pushStmt(buildInsert("map_frames", row));
     }
+    // A card is sent as the snapshot has it. The references of a card are never
+    // cleared here: a card names exactly one thing (a CHECK), so a card whose
+    // scene, Codex entry or Snippet is gone cannot be NULLed. Native decides
+    // what falls away, after it has checked this plan against its own
+    // (restore_missing_parents.rs, DR-SRX-27); a plan that already left it out
+    // would not match.
     for (const row of auxByScope.get("map_node_positions") ?? []) {
-      let treeNodeId = (row.tree_node_id as string | null) ?? null;
-      let codexEntryId = (row.codex_entry_id as string | null) ?? null;
-      if (
-        !scopes.has("body") &&
-        typeof treeNodeId === "string" &&
-        !liveTreeNodeIds.has(treeNodeId)
-      ) {
-        treeNodeId = null;
-        skipped.mapNodePositionsLinkCleared++;
-      }
-      if (
-        !scopes.has("codex") &&
-        typeof codexEntryId === "string" &&
-        !liveCodexIds.has(codexEntryId)
-      ) {
-        codexEntryId = null;
-        skipped.mapNodePositionsLinkCleared++;
-      }
-      pushStmt(
-        buildInsert("map_node_positions", {
-          ...row,
-          tree_node_id: treeNodeId,
-          codex_entry_id: codexEntryId,
-        }),
-      );
+      pushStmt(buildInsert("map_node_positions", row));
     }
     for (const row of auxByScope.get("map_edges") ?? []) {
       pushStmt(buildInsert("map_edges", row));
@@ -913,6 +931,8 @@ async function restoreStructural(
     restoredCount,
     skipped,
     canonicalSequence: applyResult.canonicalSequence,
+    dropped: applyResult.dropped ?? [],
+    noOp: applyResult.noOp ?? false,
   };
 }
 
@@ -992,7 +1012,7 @@ async function restoreProjectSnapshotWithAuthority(
     projectId,
   );
 
-  const { restoredCount, skipped } = await restoreStructural(
+  const { restoredCount, skipped, dropped, noOp } = await restoreStructural(
     projectId,
     snapshotId,
     scopes,
@@ -1007,5 +1027,7 @@ async function restoreProjectSnapshotWithAuthority(
     safetySnapshotId: safety.id,
     format: "structural",
     skipped,
+    dropped,
+    noOp,
   };
 }

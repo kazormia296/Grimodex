@@ -14,6 +14,8 @@
 //! - エラーは `AppError` の Display 文字列をそのまま reason に載せる (§5.2 の
 //!   文字列ワイヤ契約。convert.rs 参照)。
 
+#[cfg(not(test))]
+mod agent_runs;
 mod body_declaration_entry;
 #[cfg(test)]
 mod body_declaration_entry_tests;
@@ -24,6 +26,9 @@ mod lifecycle_failure_diagnostics;
 mod legacy_keyring;
 mod license_mode;
 mod main_grant;
+#[cfg(test)]
+mod mastra_memory_measurement;
+mod memory_task;
 mod narrative_maintenance;
 mod nir1_generation;
 mod nir1_generation_owner;
@@ -57,6 +62,7 @@ mod sqlite_compile_options_tests;
 mod typed_writers;
 mod workspace_lifecycle_view;
 use lifecycle_failure_diagnostics::{FailureClass, Producer};
+use memory_task::{run_memory_operation, run_memory_payload};
 use nir1_graph_commit_gate::FreshnessAdmission;
 
 use std::io::Write;
@@ -85,7 +91,7 @@ use grimodex_db::domain_writes::{
     self, ApplyAiTreePlanPayload, CodexRenameApplyPayload, CodexRenameUndoPayload,
     CreateScanStagingProjectPayload, ProjectCreatePayload, ProjectDeletePayload,
     ProjectPatchPayload, ReplaceAuthorshipLanePayload, ScanStagingProjectPublishPayload,
-    SetEntityTagsPayload, TreeNodeCreatePayload, TreeNodeDeletePayload, TreeNodePatchPayload,
+    SetEntityTagsPayload, TreeNodeCreateWire, TreeNodeDeletePayload, TreeNodePatchPayload,
     UndoAiTreePlanPayload,
 };
 use grimodex_db::editor_stickies;
@@ -104,6 +110,7 @@ use grimodex_db::lint_terms::{
     self, InsertPayload as LintTermInsertPayload, UpdatePayload as LintTermUpdatePayload,
 };
 use grimodex_db::map_writes::{self, MapWritePayload};
+use grimodex_db::mastra_memory::{self as memory, MemoryVectorInput};
 use grimodex_db::narrative_extraction::{
     self, is_transient_maintenance_preemption, AttentionDisposition, AutomaticRunKind,
     FreshnessLifecycleControl, GetNarrativeBackfillStatusPayload, GraphWorkControl, GraphWorkStage,
@@ -112,10 +119,11 @@ use grimodex_db::narrative_extraction::{
     MaintenanceCycleRequest, MaintenanceCycleStatus, MaintenanceWorkspaceBinding,
     NarrativeMaintenanceAttentionClearPayload, NarrativeMaintenanceAttentionSetPayload,
     NarrativeMaintenanceCiConfig, NarrativeMaintenanceCiFault, NarrativeMaintenanceCiTrigger,
-    NarrativeMaintenanceInboxListPayload, RebuildDerivedStateOutcome,
-    RebuildNarrativeDerivedStatePayload, RepairNarrativeDependencyDeclarationsPayload,
-    RetryNarrativeLegacyBackfillPayload, RunRefPayload, TemporalScenePatchPayload,
-    VerifyNarrativeDependencyGraphPayload, WorkKey,
+    NarrativeMaintenanceHealthSummaryPayload, NarrativeMaintenanceInboxListPayload,
+    NarrativeMaintenanceStaleProposalScenesPayload,
+    RebuildDerivedStateOutcome, RebuildNarrativeDerivedStatePayload,
+    RepairNarrativeDependencyDeclarationsPayload, RetryNarrativeLegacyBackfillPayload,
+    RunRefPayload, TemporalScenePatchPayload, VerifyNarrativeDependencyGraphPayload, WorkKey,
 };
 use grimodex_db::narrative_extraction::{validation_terminated, ValidationTerminationReason};
 use grimodex_db::open::{
@@ -626,6 +634,19 @@ mod narrative_extraction_workspace_binding_tests {
             }))
             .await;
         assert!(unknown_field.is_err(), "unknown payload fields are refused");
+        for unexpected in [
+            serde_json::json!({"projectId":"p","targets":[],"authorityRoute":"review"}),
+            serde_json::json!({"projectId":"p","targets":[{"proposalId":"p","revisionId":"r","actor":"human"}]}),
+        ] {
+            let error = backend
+                .narrative_extraction_reapprove_applied_proposals(unexpected)
+                .await
+                .expect_err("RA accepts only project and target identities");
+            assert!(
+                error.reason.starts_with("NEX_REAPPROVE_INVALID:"),
+                "{error}"
+            );
+        }
         let unknown_run = backend
             .narrative_extraction_chronicle_bulk_approve(serde_json::json!({
                 "projectId": "project-1",
@@ -10925,6 +10946,233 @@ impl Backend {
         .await
     }
 
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_thread_read(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::thread_read)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_thread_write(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::thread_write)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_thread_delete(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::thread_delete)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_message_read(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::message_read)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_message_write(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::message_write)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_message_delete(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::message_delete)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_resource_read(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::resource_read)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_resource_write(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::resource_write)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_observational_memory_read(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, payload, memory::observational_memory_read)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_observational_memory_write(
+        &self,
+        env: Env,
+        payload: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(
+            env,
+            &self.state,
+            payload,
+            memory::observational_memory_write,
+        )
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_create_index(
+        &self,
+        env: Env,
+        index_name: String,
+        dimension: u32,
+    ) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, move |db| {
+            memory::vector_create_index(db, &index_name, dimension as usize)
+        })
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_upsert(
+        &self,
+        env: Env,
+        index_name: String,
+        vectors: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(
+            env,
+            &self.state,
+            vectors,
+            move |db, vectors: Vec<MemoryVectorInput>| {
+                memory::vector_upsert(db, &index_name, &vectors)
+            },
+        )
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_query(
+        &self,
+        env: Env,
+        index_name: String,
+        query: Vec<f64>,
+        top_k: u32,
+    ) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, move |db| {
+            let query = query
+                .into_iter()
+                .map(|value| value as f32)
+                .collect::<Vec<_>>();
+            memory::vector_query(db, &index_name, &query, top_k as usize)
+        })
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_list_indexes(&self, env: Env) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, memory::vector_list_indexes)
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_describe_index(
+        &self,
+        env: Env,
+        index_name: String,
+    ) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, move |db| {
+            memory::vector_describe_index(db, &index_name)
+        })
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_delete_index(
+        &self,
+        env: Env,
+        index_name: String,
+    ) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, move |db| {
+            memory::vector_delete_index(db, &index_name)
+        })
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_update(
+        &self,
+        env: Env,
+        index_name: String,
+        id: String,
+        vector: Option<Vec<f64>>,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, move |db| {
+            let vector: Option<Vec<f32>> =
+                vector.map(|values| values.into_iter().map(|value| value as f32).collect());
+            memory::vector_update(db, &index_name, &id, vector.as_deref(), metadata.as_ref())
+        })
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_delete(
+        &self,
+        env: Env,
+        index_name: String,
+        id: String,
+    ) -> Result<napi::JsObject> {
+        run_memory_operation(env, &self.state, move |db| {
+            memory::vector_delete(db, &index_name, &id)
+        })
+    }
+
+    /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn memory_vector_delete_many(
+        &self,
+        env: Env,
+        index_name: String,
+        request: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        run_memory_payload(env, &self.state, request, move |db, request| {
+            memory::vector_delete_many_request(db, &index_name, request)
+        })
+    }
+
     /// DA-2b CW (DR-DA2-50): delete messages of one chat session. Typed
     /// `internal` writer; Main attaches the caller identity as the trailing
     /// sidecar. Returns `{"deleted":n}`.
@@ -11359,8 +11607,8 @@ impl Backend {
             Arc::clone(&self.state),
             "payload",
             payload,
-            |db, payload: TreeNodeCreatePayload, context| {
-                domain_writes::tree_node_create_with_authority(db, payload, Some(context))
+            |db, wire: TreeNodeCreateWire, context| {
+                domain_writes::tree_node_create_wire_with_authority(db, wire, Some(context))
             },
         )
         .await
@@ -13413,8 +13661,9 @@ impl Backend {
 
     /// `nir1-publication` (K3/2). One command carries both the wait for the
     /// Graph and the renderer's settle declaration (CP-3a D5). The Graph is
-    /// handed out only when it is restricted, stopped and published (PUB-G),
-    /// and again here at return.
+    /// handed out only when the product gate is open (PUB-G) and the profile is
+    /// unrestricted or, if restricted, its stop barrier is confirmed; checked
+    /// again here at return (and before a Graph-only click handle is kept).
     #[napi]
     pub async fn related_scenes_graph_continue(
         &self,
@@ -13424,10 +13673,12 @@ impl Backend {
     ) -> Result<String> {
         let guard = publication_guard::PublicationGuard::admit(&self.state, caller_identity)
             .map_err(publication_err_to_napi)?;
-        let value = related_scenes::graph_continue(Arc::clone(&self.state), owner_key, request)
-            .await
-            .map_err(related_scenes_err_to_napi)?;
-        guard.finish(&self.state).map_err(publication_err_to_napi)?;
+        // The return-time recheck runs inside, once, before a Graph-only click
+        // handle is kept (K32R-4); there is none to run here.
+        let value =
+            related_scenes::graph_continue(Arc::clone(&self.state), owner_key, request, guard)
+                .await
+                .map_err(related_scenes_err_to_napi)?;
         Ok(value.to_string())
     }
 
@@ -13582,6 +13833,77 @@ impl Backend {
             })?;
             let response =
                 narrative_extraction::nir1_entity_relation_revision_read_for_renderer(response)?;
+            let wire = serde_json::to_string(&response).map_err(anyhow::Error::from)?;
+            finish_publication_entry(&state, &guard)?;
+            Ok(wire)
+        })
+        .await
+    }
+
+    /// Filter caller-supplied Codex IDs through current, human-approved typed
+    /// Entity/Relation Revisions in the workspace pinned by Main.
+    #[napi]
+    pub async fn nir1_entity_relation_approved_codex_filter(
+        &self,
+        payload: serde_json::Value,
+        caller_identity: Option<String>,
+    ) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Request {
+            expected_workspace_path: String,
+            project_id: String,
+            codex_entry_ids: Vec<String>,
+        }
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let guard = admit_publication_entry(&state, caller_identity)?;
+            let request: Request = from_wire("payload", payload)?;
+            let workspace = active_workspace_snapshot(&state.ws)?;
+            validate_narrative_extraction_workspace(&workspace, &request.expected_workspace_path)?;
+            let response = workspace.authority.db().with_read_transaction(|conn| {
+                narrative_extraction::read_nir1_entity_relation_approved_codex_filter(
+                    conn,
+                    &request.project_id,
+                    &request.codex_entry_ids,
+                )
+            })?;
+            let wire = serde_json::to_string(&response).map_err(anyhow::Error::from)?;
+            finish_publication_entry(&state, &guard)?;
+            Ok(wire)
+        })
+        .await
+    }
+
+    /// Read the project-scoped typed change review without changing stored state.
+    #[napi]
+    pub async fn nir1_change_review_read(
+        &self,
+        payload: serde_json::Value,
+        caller_identity: Option<String>,
+    ) -> Result<String> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Request {
+            expected_workspace_path: String,
+            project_id: String,
+            revision_id: String,
+        }
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let guard = admit_publication_entry(&state, caller_identity)?;
+            let request: Request = from_wire("payload", payload)?;
+            let workspace = active_workspace_snapshot(&state.ws)?;
+            validate_narrative_extraction_workspace(&workspace, &request.expected_workspace_path)?;
+            let response = workspace.authority.db().with_read_transaction(|conn| {
+                narrative_extraction::read_nir1_change_review(
+                    conn,
+                    &request.project_id,
+                    &request.revision_id,
+                )
+            })?;
             let wire = serde_json::to_string(&response).map_err(anyhow::Error::from)?;
             finish_publication_entry(&state, &guard)?;
             Ok(wire)
@@ -13940,6 +14262,26 @@ impl Backend {
             });
         }
         serde_json::to_string(&status).map_err(|error| Error::from_reason(error.to_string()))
+    }
+
+    /// Embed arbitrary bounded text locally for main-process memory adapters.
+    #[napi]
+    pub async fn memory_embed_texts(&self, language: String, texts: Vec<String>) -> Result<String> {
+        if !(1..=64).contains(&texts.len())
+            || texts
+                .iter()
+                .any(|text| text.is_empty() || text.chars().count() > 16_384)
+        {
+            return Err(Error::from_reason("MEMORY_EMBED_INVALID_INPUT"));
+        }
+        let semantic = Arc::clone(&self.state.semantic);
+        run_blocking(move || {
+            let response = semantic
+                .memory_embed_texts(&language, &texts)
+                .map_err(anyhow::Error::from)?;
+            Ok(serde_json::to_string(&response).map_err(anyhow::Error::from)?)
+        })
+        .await
     }
 
     #[napi]
@@ -14613,6 +14955,104 @@ impl Backend {
         .await
     }
 
+    // ───────────────── identity correction rule revisions (ADR 015) ───────
+
+    #[napi]
+    pub async fn identity_correction_rule_create(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        canonical_agent_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            |db, payload: grimodex_db::identity_correction::RuleRevisionPayload, context| {
+                grimodex_db::identity_correction::create_rule_revision(db, payload, context)
+            },
+        )
+        .await
+    }
+
+    #[napi]
+    pub async fn identity_correction_rule_supersede(
+        &self,
+        previous_revision_id: String,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        canonical_agent_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            move |db, payload: grimodex_db::identity_correction::RuleRevisionPayload, context| {
+                grimodex_db::identity_correction::supersede_rule_revision(
+                    db,
+                    &previous_revision_id,
+                    payload,
+                    context,
+                )
+            },
+        )
+        .await
+    }
+
+    #[napi]
+    pub async fn identity_correction_rule_retire(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        canonical_agent_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            |db, payload: grimodex_db::identity_correction::RetireRuleRevisionPayload, context| {
+                grimodex_db::identity_correction::retire_rule_revision(db, payload, context)
+            },
+        )
+        .await
+    }
+
+    #[napi]
+    pub async fn identity_correction_rules_list(&self, project_id: String) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            with_db_state(&state.ws, |db| {
+                let rows = db.with_conn(|conn| {
+                    grimodex_db::identity_correction::list_current_rule_revisions(
+                        conn,
+                        &project_id,
+                    )
+                })?;
+                Ok(serde_json::to_string(&rows)?)
+            })
+        })
+        .await
+    }
+
+    /// Resolves surface-binding rules for the supplied project and scene contexts.
+    #[napi]
+    pub async fn identity_correction_resolve_surfaces(
+        &self,
+        project_id: String,
+        inputs: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let inputs: Vec<grimodex_db::identity_correction_resolve::SurfaceInput> =
+                from_wire("inputs", inputs)?;
+            with_db_state(&state.ws, |db| {
+                let result = db.with_conn(|conn| {
+                    grimodex_db::identity_correction_resolve::resolve_surfaces(
+                        conn,
+                        &project_id,
+                        &inputs,
+                    )
+                })?;
+                Ok(serde_json::to_string(&result)?)
+            })
+        })
+        .await
+    }
+
     // ─────────────────────── foreshadow (Phase 3 バッチ1 — grimodex-db の
     // foreshadow モジュールを Tauri と共用。commands/foreshadow.rs の写像) ──
     //
@@ -15170,6 +15610,23 @@ impl Backend {
     }
 
     #[napi]
+    pub async fn agent_event_write_probe(&self, payload: serde_json::Value) -> Result<String> {
+        use grimodex_db::agent_event_write_probe::{
+            agent_event_write_probe, AgentEventWriteDenial, AgentEventWriteProbeResult,
+        };
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let result = with_db_state(&state.ws, |db| Ok(agent_event_write_probe(db, payload)))
+                .unwrap_or(AgentEventWriteProbeResult::Denied {
+                    reason: AgentEventWriteDenial::InvalidInput,
+                });
+            serde_json::to_string(&result).map_err(|error| AppError::Anyhow(error.into()))
+        })
+        .await
+    }
+
+    #[napi]
     pub async fn agent_event_delete(&self, payload: serde_json::Value) -> Result<String> {
         canonical_agent_write_cmd(
             Arc::clone(&self.state),
@@ -15539,6 +15996,29 @@ impl Backend {
         .await
     }
 
+    /// Read-only: what the author decided on earlier Codex structure extraction
+    /// Runs of one Project and folder, for carrying it over to a new Run.
+    /// confirmedRef=nir1-d2a-codex-carryover-read-proposal/1#caller-profile-egress
+    #[napi]
+    pub async fn narrative_extraction_codex_carryover_source(
+        &self,
+        payload: serde_json::Value,
+        workspace_binding: serde_json::Value,
+    ) -> Result<String> {
+        narrative_extraction_bound_write_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            workspace_binding,
+            |db, dto| {
+                Ok(serde_json::to_value(
+                    narrative_extraction::narrative_extraction_codex_carryover_source(db, dto)?,
+                )?)
+            },
+        )
+        .await
+    }
+
     #[napi]
     pub async fn narrative_extraction_get_run(&self, payload: serde_json::Value) -> Result<String> {
         let state = Arc::clone(&self.state);
@@ -15568,6 +16048,46 @@ impl Backend {
             with_db_state(&state.ws, |db| {
                 Ok(serde_json::to_string(
                     &narrative_extraction::narrative_extraction_list_resumable_runs(db, dto)?,
+                )?)
+            })
+        })
+        .await
+    }
+
+    /// Read-only: the current revisions of the Chronicle Proposals that cite one
+    /// Scene as evidence, one page (SRA/1 R1-R3). Native checks the project
+    /// binding and caps the page size.
+    #[napi]
+    pub async fn narrative_extraction_list_scene_proposals(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let dto: narrative_extraction::ListSceneProposalsPayload =
+                from_wire("payload", payload)?;
+            with_db_state(&state.ws, |db| {
+                Ok(serde_json::to_string(
+                    &narrative_extraction::narrative_extraction_list_scene_proposals(db, dto)?,
+                )?)
+            })
+        })
+        .await
+    }
+
+    /// Read-only: list applied proposals eligible for reapproval in one project, one page.
+    #[napi]
+    pub async fn narrative_extraction_list_redecidable_proposals(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let dto: narrative_extraction::ListRedecidableProposalsPayload =
+                from_wire("payload", payload).map_err(|error| anyhow::anyhow!("NEX_REDECIDABLE_PROPOSALS_INPUT_INVALID: {error}"))?;
+            with_db_state(&state.ws, |db| {
+                Ok(serde_json::to_string(
+                    &narrative_extraction::narrative_extraction_list_redecidable_proposals(db, dto)?,
                 )?)
             })
         })
@@ -15746,6 +16266,34 @@ impl Backend {
     }
 
     #[napi]
+    pub async fn identity_correction_extraction_apply(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        foreground_commit_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            narrative_extraction::identity_correction_extraction_apply_with_control,
+        )
+        .await
+    }
+
+    #[napi]
+    pub async fn identity_correction_rule_reapply(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        foreground_commit_cmd(
+            Arc::clone(&self.state),
+            "payload",
+            payload,
+            narrative_extraction::identity_correction_rule_reapply_with_control,
+        )
+        .await
+    }
+
+    #[napi]
     pub async fn narrative_extraction_append_decision(
         &self,
         payload: serde_json::Value,
@@ -15798,6 +16346,32 @@ impl Backend {
                 )
             },
         )
+        .await
+    }
+
+    /// Reapprove restored Chronicle events as the human reviewer, checking each target before writing.
+    #[napi]
+    pub async fn narrative_extraction_reapprove_applied_proposals(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let _workspace_operation = state
+                .begin_workspace_operation()
+                .map_err(AppError::Anyhow)?;
+            let dto = serde_json::from_value(payload)
+                .map_err(|e| AppError::Anyhow(anyhow::anyhow!("NEX_REAPPROVE_INVALID: {e}")))?;
+            with_db_state(&state.ws, |db| {
+                let result =
+                    narrative_extraction::narrative_extraction_reapprove_applied_proposals(
+                        db,
+                        dto,
+                        &mut || chronicle_bulk_approve_stop_requested(&state),
+                    )?;
+                Ok(serde_json::to_string(&result)?)
+            })
+        })
         .await
     }
 
@@ -16311,6 +16885,73 @@ impl Backend {
                     narrative_extraction::build_maintenance_inbox(conn, &dto.project_id, &now)
                 })?;
                 Ok(serde_json::to_string(&entries)?)
+            })
+        })
+        .await
+    }
+
+    /// Read-only aggregate maintenance health counts for one project as of now.
+    #[napi]
+    pub async fn narrative_maintenance_health_summary(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let dto: NarrativeMaintenanceHealthSummaryPayload = from_wire("payload", payload)?;
+            with_db_state(&state.ws, |db| {
+                let now = grimodex_core::now_rfc3339_millis();
+                let summary = db.with_conn(|conn| {
+                    narrative_extraction::maintenance_health_summary(conn, &dto.project_id, &now)
+                })?;
+                Ok(serde_json::to_string(&summary)?)
+            })
+        })
+        .await
+    }
+
+    /// Read-only count of stale proposals for one project as of now.
+    #[napi]
+    pub async fn narrative_maintenance_stale_proposal_count(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let dto: NarrativeMaintenanceInboxListPayload = from_wire("payload", payload)?;
+            with_db_state(&state.ws, |db| {
+                let now = grimodex_core::now_rfc3339_millis();
+                let count = db.with_conn(|conn| {
+                    narrative_extraction::count_stale_proposals(conn, &dto.project_id, &now)
+                })?;
+                Ok(serde_json::to_string(&serde_json::json!({ "count": count }))?)
+            })
+        })
+        .await
+    }
+
+    /// Read-only scene counts for stale proposals in one project.
+    #[napi]
+    pub async fn narrative_maintenance_stale_proposal_scenes(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let dto: NarrativeMaintenanceStaleProposalScenesPayload =
+                from_wire("payload", payload)?;
+            with_db_state(&state.ws, |db| {
+                let now = grimodex_core::now_rfc3339_millis();
+                let page = db.with_conn(|conn| {
+                    narrative_extraction::stale_proposal_scenes(
+                        conn,
+                        &dto.project_id,
+                        &now,
+                        dto.cursor.as_deref(),
+                        dto.limit,
+                    )
+                })?;
+                Ok(serde_json::to_string(&page)?)
             })
         })
         .await
@@ -16973,11 +17614,14 @@ impl Backend {
     /// 未登録 ID は将来の同 ID 登録だけに効く bounded tombstone となり false を返す。
     #[napi]
     pub async fn abort_chat_stream(&self, stream_id: String) -> Result<bool> {
-        self.state
-            .chat_streams
-            .abort(&stream_id)
-            .await
-            .map_err(native_ai_error_to_napi)
+        // One execution ID can own either a chat stream or a non-stream agent send.
+        let (agent_aborted, chat_aborted) = tokio::join!(
+            self.state.agent_sends.abort(&stream_id),
+            self.state.chat_streams.abort(&stream_id),
+        );
+        let agent_aborted = agent_aborted.map_err(native_ai_error_to_napi)?;
+        let chat_aborted = chat_aborted.map_err(native_ai_error_to_napi)?;
+        Ok(agent_aborted || chat_aborted)
     }
 
     /// インライン AI のストリーミング送信。`inline-ai:stream-*` へ emit し、
@@ -17114,68 +17758,94 @@ impl Backend {
         api_key: String,
     ) -> Result<String> {
         let req: AgentRequest = from_wire("args", args).map_err(app_err_to_napi)?;
-        let dispatch = begin_profile_egress_dispatch(&self.state, req.caller_identity.as_ref())?;
-        let audit_context = req.audit_context.clone();
-        let audit_workspace =
-            pin_native_ai_audit_workspace(&self.state, &audit_context).map_err(app_err_to_napi)?;
-        let settings: grimodex_ai::AiSettings =
-            from_wire("settings", settings).map_err(app_err_to_napi)?;
-        let settings_for_call = grimodex_ai::apply_provider_override(
-            settings,
-            req.model.as_deref(),
-            req.provider,
-            req.endpoint_id.as_deref(),
-        );
-        grimodex_ai::validate_expected_ollama_endpoint(
-            &settings_for_call.provider,
-            &settings_for_call.ollama_endpoint,
-            req.expected_ollama_endpoint.as_deref(),
-        )
-        .map_err(native_ai_error_to_napi)?;
-        let variant = req.api_variant.as_deref();
-        let extra_body = grimodex_ai::build_ai_novelist_extra_body(&settings_for_call, variant);
-        let retry_429 = grimodex_ai::should_retry_429(&settings_for_call);
-        let resolved_variant =
-            grimodex_ai::resolve_api_variant(variant, &settings_for_call, &settings_for_call.model);
-        let mut params = grimodex_ai::build_chat_params(
-            &settings_for_call,
-            &api_key,
-            extra_body,
-            retry_429,
-            grimodex_ai::AiNovelistMode::Chat,
-            resolved_variant,
-            req.thinking,
-            req.effort,
-            req.reasoning_enabled,
-            req.reasoning_effort,
-            req.system_cache_segments,
-            req.system_volatile_tail,
-            req.web_search,
-        );
-        params.request_max_output_tokens = req.request_max_output_tokens;
-        if let Some(resolved_tool_protocol) = req.resolved_tool_protocol {
-            params.resolved_tool_protocol = resolved_tool_protocol;
-        }
-        attach_native_ai_http_observer(
-            &mut params,
-            &settings_for_call,
-            &audit_workspace,
-            audit_context,
-        );
-        dispatch
-            .ensure_open()
-            .map_err(|error| Error::from_reason(format!("{error:#}")))?;
-        let result = dispatch
-            .until_cancelled(grimodex_ai::send_chat_with_tools(
-                &params,
-                &req.messages,
-                &req.tools,
-            ))
-            .await
-            .map_err(|error| Error::from_reason(format!("{error:#}")))?
+        let execution_id = req.audit_context.execution_id.clone();
+        let cancellation = self
+            .state
+            .agent_sends
+            .register(&execution_id)
             .map_err(native_ai_error_to_napi)?;
-        serde_json::to_string(&result)
-            .map_err(|e| Error::from_reason(format!("failed to serialize ChatResponse: {e}")))
+        let outcome: Result<String> = async {
+            let dispatch =
+                begin_profile_egress_dispatch(&self.state, req.caller_identity.as_ref())?;
+            let audit_context = req.audit_context.clone();
+            let audit_workspace = pin_native_ai_audit_workspace(&self.state, &audit_context)
+                .map_err(app_err_to_napi)?;
+            let settings: grimodex_ai::AiSettings =
+                from_wire("settings", settings).map_err(app_err_to_napi)?;
+            let settings_for_call = grimodex_ai::apply_provider_override(
+                settings,
+                req.model.as_deref(),
+                req.provider,
+                req.endpoint_id.as_deref(),
+            );
+            grimodex_ai::validate_expected_ollama_endpoint(
+                &settings_for_call.provider,
+                &settings_for_call.ollama_endpoint,
+                req.expected_ollama_endpoint.as_deref(),
+            )
+            .map_err(native_ai_error_to_napi)?;
+            let variant = req.api_variant.as_deref();
+            let extra_body = grimodex_ai::build_ai_novelist_extra_body(&settings_for_call, variant);
+            let retry_429 = grimodex_ai::should_retry_429(&settings_for_call);
+            let resolved_variant = grimodex_ai::resolve_api_variant(
+                variant,
+                &settings_for_call,
+                &settings_for_call.model,
+            );
+            let mut params = grimodex_ai::build_chat_params(
+                &settings_for_call,
+                &api_key,
+                extra_body,
+                retry_429,
+                grimodex_ai::AiNovelistMode::Chat,
+                resolved_variant,
+                req.thinking,
+                req.effort,
+                req.reasoning_enabled,
+                req.reasoning_effort,
+                req.system_cache_segments,
+                req.system_volatile_tail,
+                req.web_search,
+            );
+            params.request_max_output_tokens = req.request_max_output_tokens;
+            if let Some(resolved_tool_protocol) = req.resolved_tool_protocol {
+                params.resolved_tool_protocol = resolved_tool_protocol;
+            }
+            attach_native_ai_http_observer(
+                &mut params,
+                &settings_for_call,
+                &audit_workspace,
+                audit_context,
+            );
+            dispatch
+                .ensure_open()
+                .map_err(|error| Error::from_reason(format!("{error:#}")))?;
+            let result = tokio::select! {
+                biased;
+                () = cancellation.wait_abort_requested() => {
+                    // 停止の障壁が同時に働いていれば、利用者の停止に隠さず拒否を返す。
+                    dispatch
+                        .ensure_open()
+                        .map_err(|error| Error::from_reason(format!("{error:#}")))?;
+                    return Err(Error::from_reason("AI_REQUEST_STOPPED_BY_USER".to_string()));
+                }
+                result = dispatch.until_cancelled(grimodex_ai::send_chat_with_tools(
+                    &params,
+                    &req.messages,
+                    &req.tools,
+                )) => {
+                    result.map_err(|error| Error::from_reason(format!("{error:#}")))?
+                        .map_err(native_ai_error_to_napi)?
+                }
+            };
+            serde_json::to_string(&result)
+                .map_err(|e| Error::from_reason(format!("failed to serialize ChatResponse: {e}")))
+        }
+        .await;
+        self.state
+            .agent_sends
+            .complete(&execution_id, &cancellation);
+        outcome
     }
 
     /// provider のモデル一覧を取得する。`settings` はmainが1回読んだsnapshot、

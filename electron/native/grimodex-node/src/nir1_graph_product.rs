@@ -50,6 +50,7 @@ use grimodex_db::{
 
 use crate::nir1_graph_commit_gate::{GateCounters, GraphCommitGate, WindowLease};
 use crate::nir1_graph_dfinal::GraphWaitPlan;
+use crate::profile_egress::ProfileEgressStatus;
 use crate::state::AppState;
 
 #[cfg(test)]
@@ -182,6 +183,19 @@ impl GraphUnavailable {
     fn index(self) -> usize {
         self as usize
     }
+}
+
+/// K3/2 (Graph row, K32R-1): the one profile gate of the Graph, shared by
+/// `begin` (admit_and_route), the owner thread (`admit`), the query start
+/// (`serve_query`) and the return-time `gate_reason`.
+///
+/// An unrestricted profile never closes it: its `in_flight_stopped` is true by
+/// construction, and the Graph answer is for the screen only (no egress). A
+/// restricted profile closes it until the stop barrier is confirmed. The
+/// reason is `NotActivated`; `ProfileNotRestricted` stays in the closed set
+/// but is no longer produced.
+pub(crate) fn profile_gate(status: &ProfileEgressStatus) -> Option<GraphUnavailable> {
+    (status.restricted && !status.in_flight_stopped).then_some(GraphUnavailable::NotActivated)
 }
 
 #[derive(Clone, Debug)]
@@ -553,6 +567,10 @@ struct Shared {
     /// owner thread with no lock of this owner held.
     #[cfg(test)]
     admit_hook_for_test: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test-only: runs in `serve_query` just before the profile gate is read
+    /// (owner thread, no lock of this owner held).
+    #[cfg(test)]
+    query_hook_for_test: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Shared {
@@ -564,6 +582,7 @@ impl Shared {
                 rebuild: RebuildLedger::default(),
                 exited: Vec::new(),
                 deferred: None,
+                refusals: Vec::new(),
             }),
             edge_epoch: AtomicU64::new(0),
             ready_generation: AtomicU64::new(0),
@@ -592,6 +611,8 @@ impl Shared {
             publication_open_for_eval: AtomicBool::new(false),
             #[cfg(test)]
             admit_hook_for_test: Mutex::new(None),
+            #[cfg(test)]
+            query_hook_for_test: Mutex::new(None),
         }
     }
 
@@ -780,6 +801,8 @@ impl Shared {
             } else if !matches!(slot.phase, Phase::Quarantined { .. }) {
                 slot.phase = Phase::Closed;
             }
+            // DR-PUBG-5-21: nothing is announced after a close.
+            slot.refusals.clear();
         }
         self.signal_ready();
     }
@@ -859,6 +882,88 @@ struct SlotState {
     /// CQ-DEFER: the one held Related Scenes query. Some exactly while the
     /// phase is `Deferred`; only the owner thread of the slot's session takes it.
     deferred: Option<DeferredDemand>,
+    /// DR-PUBG-5-21: the projects whose registration was refused, and who waits
+    /// for each one's Graph Index build. Under the slot lock, like the ledger.
+    refusals: Vec<RefusalWatch>,
+}
+
+/// DR-PUBG-5-21: one refused project (a Graph Index build of it can fix the
+/// registration) and the projects whose demand was answered
+/// `registration-unavailable` meanwhile. `edge_epoch` is the lifecycle epoch the
+/// refusal belongs to: a row of another epoch is never announced.
+struct RefusalWatch {
+    refused_project: String,
+    edge_epoch: u64,
+    waiting: Vec<String>,
+}
+
+impl SlotState {
+    /// Records that `waiting` was answered `registration-unavailable` because
+    /// `refused`'s registration was refused. Distinct and bounded like
+    /// `unserved`; a row of another epoch is replaced.
+    fn watch_refusal(&mut self, refused: &str, waiting: &str, edge_epoch: u64) {
+        let at = self
+            .refusals
+            .iter()
+            .position(|row| row.refused_project == refused);
+        let mut row = match at {
+            Some(index) => {
+                let row = self.refusals.remove(index);
+                if row.edge_epoch == edge_epoch {
+                    row
+                } else {
+                    RefusalWatch {
+                        refused_project: refused.to_owned(),
+                        edge_epoch,
+                        waiting: Vec::new(),
+                    }
+                }
+            }
+            None => RefusalWatch {
+                refused_project: refused.to_owned(),
+                edge_epoch,
+                waiting: Vec::new(),
+            },
+        };
+        if !row.waiting.iter().any(|existing| existing == waiting) {
+            if row.waiting.len() == MAX_UNSERVED_PROJECTS {
+                row.waiting.remove(0);
+            }
+            row.waiting.push(waiting.to_owned());
+        }
+        // The most recently refused (or waited on) row is the last one.
+        if self.refusals.len() == MAX_UNSERVED_PROJECTS {
+            self.refusals.remove(0);
+        }
+        self.refusals.push(row);
+    }
+
+    /// A demand answered from the failure backoff names no refused project: it
+    /// joins the latest refusal of this epoch, or (none left) its own project.
+    fn watch_latest_refusal(&mut self, waiting: &str, edge_epoch: u64) {
+        let refused = match self.refusals.last() {
+            Some(row) if row.edge_epoch == edge_epoch => row.refused_project.clone(),
+            _ => waiting.to_owned(),
+        };
+        self.watch_refusal(&refused, waiting, edge_epoch);
+    }
+
+    /// A session of `project` reached READY: its refusal is over, so its row is
+    /// dropped without an announcement (the READY announces for the key itself).
+    fn drop_refusal(&mut self, project: &str) {
+        self.refusals.retain(|row| row.refused_project != project);
+    }
+
+    /// B's publish for `project`: the waiting projects of its refusal, once, if
+    /// that refusal belongs to `edge_epoch`. Rows of another epoch are dropped.
+    fn take_refusal(&mut self, project: &str, edge_epoch: u64) -> Option<Vec<String>> {
+        self.refusals.retain(|row| row.edge_epoch == edge_epoch);
+        let at = self
+            .refusals
+            .iter()
+            .position(|row| row.refused_project == project)?;
+        Some(self.refusals.remove(at).waiting)
+    }
 }
 
 /// CQ-DEFER: a Related Scenes query held until its begin's own commits are
@@ -916,6 +1021,11 @@ struct Session {
     thread_id: u64,
     key: GraphKey,
     epoch: u64,
+    /// K32R-2: the `caller_epoch` the current worker was admitted under (set
+    /// where it is created, under the slot lock). A READY worker is reused only
+    /// for a caller of the same epoch: an activation bumps it, so a worker made
+    /// while the profile was unrestricted never answers a restricted caller.
+    worker_caller_epoch: Option<u64>,
     last_demand: Instant,
     commands: SyncSender<Command>,
     join: Option<JoinHandle<()>>,
@@ -951,6 +1061,29 @@ fn note_held_unserved(slot: &mut SlotState, result: &GraphBegin, project_id: &st
         waiting.remove(0);
     }
     waiting.push(project_id.to_owned());
+}
+
+/// DR-PUBG-5-21: a demand answered `registration-unavailable` (from the
+/// Suspended slot, or from the failure backoff) waits for the refused project's
+/// Graph Index build. `refused` is the Suspended slot's refused project when it
+/// answered. Under the slot lock, in both begin entries.
+fn note_registration_wait(
+    slot: &mut SlotState,
+    result: &GraphBegin,
+    project_id: &str,
+    refused: Option<&str>,
+    edge_epoch: u64,
+) {
+    if !matches!(
+        result,
+        GraphBegin::Unavailable(GraphUnavailable::RegistrationUnavailable)
+    ) {
+        return;
+    }
+    match refused {
+        Some(refused) => slot.watch_refusal(refused, project_id, edge_epoch),
+        None => slot.watch_latest_refusal(project_id, edge_epoch),
+    }
 }
 
 /// The other key a READY session is asked to rekey to, and when that demand
@@ -1300,8 +1433,8 @@ impl Nir1GraphProductOwner {
             return shared.count_unavailable(GraphUnavailable::NotActivated);
         }
         let status = state.profile_egress.status();
-        if !(status.restricted && status.in_flight_stopped) {
-            return shared.count_unavailable(GraphUnavailable::ProfileNotRestricted);
+        if let Some(reason) = profile_gate(&status) {
+            return shared.count_unavailable(reason);
         }
         let Some(factory) = shared.worker.get().cloned() else {
             return shared.count_unavailable(GraphUnavailable::WorkerUnavailable);
@@ -1454,14 +1587,27 @@ impl Nir1GraphProductOwner {
     ) {
         if item.run_kind == grimodex_db::narrative_extraction::AutomaticRunKind::Nir1GraphIndexBuild
         {
-            self.resume_after_graph_index_change();
+            self.resume_after_graph_index_publish(Some(&item.project_id));
         }
     }
 
     /// Called after B's publish (B-ROUTE/CP-3a, CP2a-D47) to leave Suspended.
     pub(crate) fn resume_after_graph_index_change(&self) {
+        self.resume_after_graph_index_publish(None);
+    }
+
+    /// B's publish. Leaves Suspended (CP2a-D47). DR-PUBG-5-21: when `published`
+    /// is a project whose registration was refused, the refusal can be fixed
+    /// now: its failure wait is lifted once (the failure count stays, as in
+    /// D49) and the projects that waited on it are announced `graph-ready`,
+    /// once each, after the slot lock is released. A refusal of another epoch,
+    /// or a closed or quarantined owner, announces nothing.
+    fn resume_after_graph_index_publish(&self, published: Option<&str>) {
         let resumed_failures = resumed_failure_count(&self.shared.config());
         let mut slot = lock(&self.shared.slot);
+        // Read before the Suspended resume below clears the reason.
+        let registration_failure =
+            slot.rebuild.last_failure == Some(GraphUnavailable::RegistrationUnavailable);
         // CP2a-D48: under the slot lock, so `SessionGuard::drop` orders itself
         // before or after this publish.
         self.shared.graph_index_change.fetch_add(1, Ordering::SeqCst);
@@ -1470,6 +1616,26 @@ impl Nir1GraphProductOwner {
             // CP2a-D49: one retry against the new index, not five.
             slot.rebuild.consecutive_failures = resumed_failures;
             slot.rebuild.last_failure = None;
+        }
+        let mut announce = Vec::new();
+        if let Some(project) = published {
+            let edge_epoch = self.shared.edge_epoch.load(Ordering::SeqCst);
+            let waiting = slot.take_refusal(project, edge_epoch);
+            let live = !self.shared.closed.load(Ordering::SeqCst)
+                && !matches!(slot.phase, Phase::Quarantined { .. } | Phase::Closed);
+            if let (Some(waiting), true) = (waiting, live) {
+                // The next demand may start a session at once (the rebuild
+                // minimum interval still applies), not after the failure wait.
+                // Only a wait that a refusal set is lifted.
+                if registration_failure {
+                    slot.rebuild.last_failure_at = None;
+                }
+                announce = waiting;
+            }
+        }
+        drop(slot);
+        for project in announce {
+            self.shared.notify_ready(&project);
         }
     }
 
@@ -1630,6 +1796,11 @@ impl Nir1GraphProductOwner {
     #[cfg(test)]
     pub(crate) fn set_admit_hook_for_test(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *lock(&self.shared.admit_hook_for_test) = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_query_hook_for_test(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *lock(&self.shared.query_hook_for_test) = Some(hook);
     }
 
     #[cfg(test)]
@@ -1801,6 +1972,7 @@ impl Shared {
         config: GraphOwnerConfig,
     ) -> (GraphBegin, Vec<JoinHandle<()>>) {
         let project_id = demand.key.project_id.clone();
+        let demand_epoch = demand.epoch;
         let mut index_demand: Option<String> = None;
         let mut slot = lock(&self.slot);
         let finished = take_finished(&mut slot.exited);
@@ -1860,6 +2032,13 @@ impl Shared {
                 self.unserved(GraphUnavailable::Busy, &demand.key.project_id)
             }
         };
+        note_registration_wait(
+            &mut slot,
+            &result,
+            &project_id,
+            index_demand.as_deref(),
+            demand_epoch,
+        );
         note_held_unserved(&mut slot, &result, &project_id);
         drop(slot);
         if let Some(project) = index_demand {
@@ -1950,6 +2129,7 @@ impl Shared {
                     thread_id,
                     key,
                     epoch,
+                    worker_caller_epoch: None,
                     last_demand: now,
                     commands,
                     join: Some(join),
@@ -1980,6 +2160,7 @@ impl Shared {
     ) -> (GraphBegin, Vec<JoinHandle<()>>) {
         let limit = *lock(&self.deferred_limit);
         let project_id = demand.key.project_id.clone();
+        let demand_epoch = demand.epoch;
         let mut index_demand: Option<String> = None;
         let mut slot = lock(&self.slot);
         let finished = take_finished(&mut slot.exited);
@@ -2040,6 +2221,13 @@ impl Shared {
                 self.unserved(GraphUnavailable::Busy, &demand.key.project_id)
             }
         };
+        note_registration_wait(
+            &mut slot,
+            &result,
+            &project_id,
+            index_demand.as_deref(),
+            demand_epoch,
+        );
         note_held_unserved(&mut slot, &result, &project_id);
         drop(slot);
         if let Some(project) = index_demand {
@@ -2166,6 +2354,21 @@ impl Shared {
                 crate::nir1_graph_eval::note_busy_cause("edge-before-query");
                 return self.unserved(GraphUnavailable::Busy, &demand.key.project_id);
             }
+            if session.worker_caller_epoch != Some(demand.cache_key.caller_epoch) {
+                // K32R-2: the worker was made under another caller_epoch (an
+                // activation came after it). Retire it unqueried and rebuild
+                // through the rekey path (the same key, a cold worker). The
+                // answer is `warming` (the demand is announced at READY), not
+                // `busy`: the Busy answers and their cause hooks are a closed,
+                // pinned set (K32R-5).
+                session.pending_rekey = Some(PendingRekey {
+                    key: demand.key.clone(),
+                    demand_at: demand.now,
+                });
+                let _ = session.commands.try_send(Command::Retire);
+                slot.phase = Phase::Retiring;
+                return self.unserved(GraphUnavailable::Warming, &demand.key.project_id);
+            }
             session.last_demand = demand.now;
             let cache_key = demand.cache_key;
             let ticket = TicketShared::new(Arc::clone(self), cache_key, demand.epoch, false);
@@ -2239,6 +2442,10 @@ struct SessionGuard {
     /// CQ-DEFER: filled by the Drop with the held session's waiting projects;
     /// `session_main` announces them once the slot shows the session's end.
     announce_after: Rc<RefCell<Vec<String>>>,
+    /// DR-PUBG-5-21: projects whose refusal ended after B had already published
+    /// during the prepare; `session_main` announces them (unconditionally, once)
+    /// when the slot shows the session's end.
+    refusal_announce: Rc<RefCell<Vec<String>>>,
 }
 
 impl Drop for SessionGuard {
@@ -2329,6 +2536,7 @@ impl Drop for SessionGuard {
 fn session_main(context: SessionContext) {
     let shared = Arc::clone(&context.shared);
     let announce_after = Rc::new(RefCell::new(Vec::new()));
+    let refusal_announce = Rc::new(RefCell::new(Vec::new()));
     {
         let mut guard = SessionGuard {
             shared: Arc::clone(&shared),
@@ -2340,6 +2548,7 @@ fn session_main(context: SessionContext) {
             quarantined: false,
             index_change_at_prepare: None,
             announce_after: Rc::clone(&announce_after),
+            refusal_announce: Rc::clone(&refusal_announce),
         };
         let outcome = catch_unwind(AssertUnwindSafe(|| run_session(&mut guard, &context)));
         if outcome.is_err() {
@@ -2363,6 +2572,12 @@ fn session_main(context: SessionContext) {
         if shared.take_unserved(&project_id) {
             shared.notify_ready(&project_id);
         }
+    }
+    // DR-PUBG-5-21: B published while the prepare that was then refused ran, so
+    // no later publish will announce it. Now that the slot is free, once.
+    let refused = std::mem::take(&mut *refusal_announce.borrow_mut());
+    for project_id in refused {
+        shared.notify_ready(&project_id);
     }
 }
 
@@ -2428,6 +2643,7 @@ fn build_and_serve(
         slot.phase = Phase::Ready;
         slot.rebuild.consecutive_failures = 0;
         slot.rebuild.last_failure = None;
+        slot.drop_refusal(&key.project_id);
     }
     bump(&shared.diagnostics.prepares_ready);
     shared.signal_ready();
@@ -2467,7 +2683,7 @@ fn build_worker(
             ticket.attach_window(window);
         }
     }
-    let Some((snapshot, core)) = admit(context, key, epoch) else {
+    let Some((snapshot, core, caller_epoch)) = admit(context, key, epoch) else {
         return Built::Exit(GraphUnavailable::Invalidated);
     };
     // DR-PUBG-5-18 (追補 4): the generation a refusal is recorded under is read
@@ -2486,6 +2702,18 @@ fn build_worker(
         binding: key.binding.clone(),
         core,
     }));
+    // K32R-2: the epoch read at the admission above (never newer than the
+    // worker), so a later activation always differs from it.
+    {
+        let mut slot = lock(&shared.slot);
+        if let Some(session) = slot
+            .session
+            .as_mut()
+            .filter(|session| session.thread_id == context.thread_id)
+        {
+            session.worker_caller_epoch = Some(caller_epoch);
+        }
+    }
     let prepare_started = Instant::now();
     bump(&shared.diagnostics.prepares_started);
     guard.index_change_at_prepare = Some(shared.graph_index_change.load(Ordering::SeqCst));
@@ -2518,6 +2746,29 @@ fn build_worker(
                     slot.rebuild.consecutive_failures.saturating_add(1);
                 slot.rebuild.last_failure_at = Some(Instant::now());
                 slot.rebuild.last_failure = Some(reason);
+                // DR-PUBG-5-21: the refused project, and the demand that met
+                // the refusal, wait for its Graph Index build's publish. Under
+                // the same slot lock as the ledger, and before the demand
+                // below can wake B. A refusal of an old epoch is not recorded.
+                //
+                // If B published while this prepare ran (the same comparison as
+                // D48), the refusal judged an index that is gone and no later
+                // publish will announce it: no row is made. The failure wait is
+                // lifted once (the count stays) and the project is announced
+                // once, when the session has ended.
+                if reason == GraphUnavailable::RegistrationUnavailable
+                    && !edge_or_closed(&shared, epoch)
+                {
+                    let published_during_prepare = guard
+                        .index_change_at_prepare
+                        .is_some_and(|seen| seen != shared.graph_index_change.load(Ordering::SeqCst));
+                    if published_during_prepare {
+                        slot.rebuild.last_failure_at = None;
+                        guard.refusal_announce.borrow_mut().push(key.project_id.clone());
+                    } else {
+                        slot.watch_refusal(&key.project_id, &key.project_id, epoch);
+                    }
+                }
                 let failures = slot.rebuild.consecutive_failures;
                 drop(slot);
                 guard.exit = Some(if failures >= config.failures_before_suspend {
@@ -2604,6 +2855,7 @@ fn run_deferred(
         slot.phase = Phase::InUse;
         slot.rebuild.consecutive_failures = 0;
         slot.rebuild.last_failure = None;
+        slot.drop_refusal(&key.project_id);
     }
     bump(&shared.diagnostics.prepares_ready);
     let _ = serve_query(
@@ -2792,7 +3044,7 @@ fn admit(
     context: &SessionContext,
     key: &GraphKey,
     epoch: u64,
-) -> Option<(ActiveWorkspaceSnapshot, WorkspaceLifecycleCore)> {
+) -> Option<(ActiveWorkspaceSnapshot, WorkspaceLifecycleCore, u64)> {
     let shared = &context.shared;
     if edge_or_closed(shared, epoch) {
         return None;
@@ -2806,7 +3058,7 @@ fn admit(
     }
     let state = context.state.upgrade()?;
     let status = state.profile_egress.status();
-    if !(status.restricted && status.in_flight_stopped) {
+    if profile_gate(&status).is_some() {
         return None;
     }
     let snapshot = active_workspace_snapshot(&state.ws).ok()?;
@@ -2822,7 +3074,7 @@ fn admit(
     if edge_or_closed(shared, epoch) {
         return None;
     }
-    Some((snapshot, core))
+    Some((snapshot, core, status.caller_epoch))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2967,6 +3219,44 @@ fn serve_query(
             return_to_ready(shared);
         }
         return ServeNext::Ready;
+    }
+    // K32R-2: a worker made while the profile was unrestricted can outlive the
+    // restricted barrier. Look at the gate once more where the query starts:
+    // while it is closed nothing is queried and the worker is retired (never
+    // returned to READY). The worker's input holds nothing profile-derived and
+    // it reads the local database only; what is handed out is decided by
+    // `gate_reason` and `PublicationGuard::finish`. The profile mutex is taken
+    // here exactly as in `admit` (owner thread, no Graph lock held).
+    #[cfg(test)]
+    {
+        let hook = lock(&shared.query_hook_for_test).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    // The same read also compares the caller_epoch the worker was admitted
+    // under: an activation after it retires the worker unqueried (the slot lock
+    // is taken after the profile mutex is released, never nested).
+    let status = context
+        .state
+        .upgrade()
+        .map(|state| state.profile_egress.status());
+    let worker_epoch = lock(&shared.slot)
+        .session
+        .as_ref()
+        .filter(|session| session.thread_id == context.thread_id)
+        .and_then(|session| session.worker_caller_epoch);
+    let closed = match status {
+        Some(status) => profile_gate(&status).or_else(|| {
+            (worker_epoch != Some(status.caller_epoch)).then_some(GraphUnavailable::Invalidated)
+        }),
+        None => Some(GraphUnavailable::Invalidated),
+    };
+    if let Some(reason) = closed {
+        ticket.deliver(GraphTicketOutcome::Unavailable(reason));
+        guard.in_flight = None;
+        retire_current(guard);
+        return ServeNext::Exit;
     }
     let Some(worker) = guard.worker.as_mut() else {
         ticket.deliver(GraphTicketOutcome::Unavailable(GraphUnavailable::Failed));

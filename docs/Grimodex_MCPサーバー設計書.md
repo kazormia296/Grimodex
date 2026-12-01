@@ -403,6 +403,12 @@ FTS5 トリグラムインデックスを使った横断検索。日本語対応
 
 Codex エントリの一覧を取得する。
 
+> **AI に秘匿（`context_mode = 'hidden'`）の Codex は、Codex の読み出し系 tool のどれにも返さない。**
+> 一覧、`get_codex_entry`（子の列挙を含む）、`find_related_entries`、`search_codex_by_tags`、
+> `search_project` の Codex 検索が対象で、判定は `get_writing_context` と同じ base の `context_mode`。
+> `get_codex_entry` に hidden の `entry_id` を渡した応答は、存在しない id と同じ「not found」。
+> suppress・mentioned・always は従来どおり返す。
+
 ```json
 {
   "name": "list_codex_entries",
@@ -497,6 +503,14 @@ Codex エントリの詳細を取得する。
   ]
 }
 ```
+
+> **`phases` は、hidden の Phase の分を返さない。** `context_mode_override` が `hidden`（または不明な値）の Phase は、
+> 行ごと（id・label・要約／本文の上書き・mode・anchor）除き、外した印は付けない（Phase が元から無い項目と同じ形になる）。
+> 同じ項目に hidden の Phase が 1 つでもあるときは、`context_mode_override` が空（NULL）の Phase も返さない
+> （アプリ内の Phase 解決は、空の override が前の mode を継承するため。MCP は場面の位置を解決しないので、保守的に除く）。
+> `always`・`mentioned`・`suppress` を明示した Phase は返す。項目そのもの（名前・要約・本文・タグ・子）と、
+> 一覧・検索・関連・`get_writing_context` は、従来どおり base の `context_mode` の判定のまま。
+> tool の `description` と入出力の形は変えない（DR-MP4-45）。
 
 #### `create_codex_entry`
 
@@ -770,22 +784,22 @@ Codex エントリの詳細を取得する。
 | `search_codex_by_tags` | R | o | タグ OR 検索で Codex エントリ取得 |
 | `find_related_entries` | R | o | 起点エントリ名/別名から関連 Codex 探索 |
 | `get_chapter_summaries` | R | o | folder 単位のシーン synopsis 一覧 |
-| `list_open_foreshadows` | R | o | 未回収伏線一覧（secret 除外） |
+| `list_open_foreshadows` | R | o | 未回収・未放棄伏線一覧（secret 値にかかわらず。`include_settled=true` で回収済みも含め、`settled: true` を表示。放棄は常に除外） |
 | `get_foreshadow_detail` | R | o | 単一伏線の詳細（setups / payoff） |
-| `create_foreshadow` | W | o | 伏線新規作成（knowledgeWrite gate・secret 既定 true・tracked: undo_journal+change_event を 1tx 記録） |
-| `update_foreshadow` | W | o | 伏線更新（knowledgeWrite gate・project スコープ・tracked 同上。undo は updated_at 楽観ガードの versionless 設計） |
+| `create_foreshadow` | W | o | 伏線新規作成（knowledgeWrite gate・secret は schema 非公開。true は拒否、false／省略は 0・tracked: undo_journal+change_event を 1tx 記録） |
+| `update_foreshadow` | W | o | 伏線更新（knowledgeWrite gate・project スコープ・secret 指定は true／false とも拒否・tracked 同上。undo は updated_at 楽観ガードの versionless 設計） |
 | `get_scene_timeline_neighbors` | R | o | story-time 前後シーン（最大各3件） |
-| `get_writing_context` | R | o | curated context 一発集約（project / 章outline / storySoFar / シーン本文MD+intent / timeline近傍 / シーン伏線+未回収伏線(secret除外) / codex mention+always。cap超過はdropped数で報告） |
-| `list_events` | R | o | 作中年表イベント一覧（作中順・kind フィルタ可・primaryCharacter は codex 名解決） |
-| `get_event_detail` | R | o | 単一イベント詳細（参加者 / 紐づきシーン / 因果。XPROJ=project の events に在ること） |
-| `get_character_timeline` | R | o | 人物の作中経歴（primary/participant 関与イベントを作中順・各時点の ageAtEvent） |
-| `get_chronicle_state` | R | o | シーン作中時刻の世界状態スナップショット（resolveSceneAnchor→pick→derive を Rust 移植。**in-app と同一 JSON schema**・fixture で TS↔Rust drift を gate） |
-| `create_event` | W | o | 作中年表イベント作成（knowledgeWrite gate・tracked: change_event domain='event' + undo_journal surface='mcp'） |
-| `update_event` | W | o | イベント更新（渡したフィールドのみ・project スコープ・tracked。XPROJ=他プロジェクト id は no-op→not found） |
-| `delete_event` | W | o | イベント削除（participants/scene/relation を cascade・削除前スナップショットを undo before に格納） |
+| `get_writing_context` | R | o | curated context 一発集約（project / 章outline / storySoFar / シーン本文MD+intent / timeline近傍 / シーン伏線+未回収・未放棄伏線(secret 値にかかわらず) / codex mention+always。cap超過はdropped数で報告） |
+| `list_events` | R | o | 作中年表イベント一覧（作中順・`events.secret` による除外なし・kind フィルタ可・primaryCharacter は codex 名解決）。任意の `scene_id`（執筆中の場面）を受け付ける。読む順にある `reveal_scene_id` を持つ出来事には `revealScene: {id, title, revealedToReader?}` を付与し、`scene_id` が開示場面と同じか後なら `revealedToReader: true`、前なら `false`。省略時は `revealedToReader` を省略する。指定した `scene_id` が読む順に無く、印の付く出来事がある場合は `revealSceneNote` を返す。 |
+| `get_event_detail` | R | o | 単一イベント詳細（`events.secret` にかかわらず project 内の出来事を返す。参加者 / 紐づきシーン / 因果）。任意の `scene_id` を受け付け、読む順にある `reveal_scene_id` は `revealScene: {id, title, revealedToReader?}` として返す。`revealedToReader` の判定と `revealSceneNote` は `list_events` と同じ。 |
+| `get_character_timeline` | R | o | 人物の作中経歴（primary/participant 関与イベントを作中順・secret 値による除外なし・各時点の ageAtEvent。存在しない・使えない codex_id は null）。任意の `scene_id` を受け付け、読む順にある `reveal_scene_id` は `revealScene: {id, title, revealedToReader?}` として返す。`revealedToReader` の判定と `revealSceneNote` は `list_events` と同じ。 |
+| `get_chronicle_state` | R | o | シーン作中時刻の世界状態スナップショット（全イベントを入力。現在地と前後は日時で決める（`grimodex-core` の `chronicle_order`）。**in-app と同一 JSON schema**・fixture で TS↔Rust drift を gate） |
+| `create_event` | W | o | 作中年表イベント作成（knowledgeWrite gate・tracked: change_event domain='event' + undo_journal surface='mcp'）。`secret` は廃止（`true` は拒否、`false` は無視）。`reveal_scene_id` は読む順の開示場面 id。年表の読み道具はその出来事に `revealScene` を付け、開示場面より前の場面を読者が既知として書かないよう示す。出来事を隠す機能ではない。省略・空文字は未指定。 |
+| `update_event` | W | o | イベント更新（渡したフィールドのみ・project スコープ・tracked。XPROJ=他プロジェクト id は no-op→not found。**現在の主な人物・場所が AI に秘匿（hidden）の人物の出来事は、その欄を変更できない**〔hidden は Phase だけの人物を含む。他の欄の更新は通る。拒否は汎用の internal error〕）。`secret` は廃止（`true` は拒否、`false` は無視）。`reveal_scene_id` は読む順の開示場面 id。年表の読み道具はその出来事に `revealScene` を付け、開示場面より前の場面を読者が既知として書かないよう示す。出来事を隠す機能ではない。省略は変更なし、空文字は解除。AWA/1 実装後は固定作品の書込可接続で、作者の欄（開示場面を含む）も個別承認なしで変更できる。 |
+| `delete_event` | W | o | イベント削除（participants/scene/relation を cascade・削除前スナップショットを undo before に格納）AWA/1 の削除有効化後は同じ条件で作者の出来事も個別承認なしで削除できる。 |
 | `stamp_scene_event` | W | o | シーンにイベントを stamp（scene/event とも active project 必須） |
 | `unstamp_scene_event` | W | o | scene↔event の stamp 解除 |
-| `set_event_participants` | W | o | イベント参加者集合を置換（全削除→再挿入） |
+| `set_event_participants` | W | o | イベント参加者集合を置換（全削除→再挿入。**AI に秘匿（hidden。base または Phase の上書き）の既存の参加者は、要求に無くても残す**〔読みが伏せる集合と同じ。MCP の AI は、見えない参加者を消せない〕） |
 | `add_event_relation` | W | o | 因果エッジ追加（cause→effect。自己ループ禁止・両端 active project 必須） |
 | `remove_event_relation` | W | o | 因果エッジ削除 |
 | `write_scene` | W | v2 | シーン本文書き込み |
@@ -808,6 +822,8 @@ write_scene 等の scene 書き込みは v2 で未実装ゆえ tools/list に出
 **`--readonly` 付きで起動する**ことを推奨。ただし `--readonly` は **call-time gate** であり、
 write 14 ツールは tools/list には**載る**が、呼び出すと「readonly mode」エラーを返す
 （list-time で隠れるわけではない）。
+
+AWA/1 の設計では、免除は `--readonly` なしで `knowledgeWrite` が有効な固定作品接続に限る。手書き・承認して取り込んだ出来事や、以前「AI に秘匿」を付けていた出来事も対象になる。これが SRA/1 決定 13・D6・H5・★5 の前提を満たす。削除の有効化は SRD/1 の X1〜X5 に依存し、再承認は同案の RA に従って作者が画面から行う。MCP の出来事の更新・削除はアプリの「元に戻す」から戻せない。削除した出来事だけを戻すには、その出来事を含むスナップショットを復元する。承認は外れたままで、DB バックアップ全体を復元する場合は承認も当時の状態に戻る。2026-11-23 の確認 141（`nir1-agent-event-write-approval-proposal/1#agent-event-write-approval`）・確認 142（`nir1-agent-event-write-approval-proposal/1#mcp-author-event-write`）。
 
 ### 3.9 In-app チャット executor との能力パリティ
 
@@ -848,7 +864,8 @@ Grimodex 内蔵 Agent の read-only executor 14 種のうち、専用 MCP ツー
   チャット executor / 旧 docs の `chapter` / `part` は legacy 表現。
   MCP `get_chapter_summaries` は **`folder` を章として扱う**。
 - **`list_open_foreshadows`**: `derivedLabel`（seeded / needs_strengthening / critical_weak /
-  planned 等）を **JSON に含める**（`id`, `title`, `intent`, `loadBearing`, `setupCount`, `derivedLabel`）。
+  planned 等）を **JSON に含める**（`id`, `title`, `intent`, `loadBearing`, `setupCount`, `version`, `derivedLabel`）。
+  `include_settled=true` では回収済み（`payoff_confirmed=1`）も含め、その行に `settled: true` を付ける。省略・`false` は従来どおり未回収のみで、この印を出力しない。
   チャット executor は最終出力から `derivedLabel` を落とすが、toolDefinitions の宣言契約と伏線整理
   ユースケースに合わせ MCP は返す。**意図的な差分**でありチャット出力との byte-for-byte parity は非対象。
 - **`get_foreshadow_detail` setup.strength**: チャットは `strength ?? aiStrength ?? null`。
@@ -857,8 +874,9 @@ Grimodex 内蔵 Agent の read-only executor 14 種のうち、専用 MCP ツー
   MCP は `story_time_order COLLATE BINARY` の SQL 近傍クエリ（fractional key 文字列順は同等）。
   なお **target scene は `server.project_id` で必ず絞る**（単一 DB に全プロジェクトを持つため、
   他プロジェクトの scene_id でタイムラインを読まれないようにする XPROJ 防御）。
-- **`get_chronicle_state`**: TS の `resolveSceneAnchor → pickSnapshotCharacters →
-  deriveChronicleSnapshot` を Rust に移植（`grimodex-mcp/src/chronicle_snapshot.rs`）。
+- **`get_chronicle_state`**: 現在地と前後の判定は `grimodex-core` の `chronicle_order`（日時。CED/1 の K・C・B）を使い、
+  組み立ては TS の `deriveChronicleSnapshot` と同じ数え方（`grimodex-mcp/src/chronicle_snapshot.rs`）。
+  読む順・場面の日付・暦の読み込みは `grimodex-db` の `chronicle_read`。
   **構造化 JSON は in-app と同一 schema** を要求し、両者が読む共有 fixture
   （`src/features/chronicle/fixtures/chronicle-snapshot/*.json`）で TS 側
   （`chronicleSnapshot.fixtures.test.ts`）・Rust 側（`chronicle_snapshot::tests`）が
@@ -1041,7 +1059,7 @@ cargo run -- mcp --workspace /abs/ws --readonly
 
 ### .mcp.json（Claude Code / Desktop）
 
-**クラウド LLM では `--readonly` を必ず付ける**（write 14 ツールを call-time で無効化）。
+**クラウド LLM では `--readonly` を必ず付ける**（write 14 ツールを call-time で無効化）。AWA/1 の更新・削除もこの制限に従う。
 
 Tauri（本体アプリ + `mcp` subcommand）:
 
@@ -1089,7 +1107,7 @@ Electron Linux（stable standalone sidecar + main-owned license path）:
 Tauri の `args` prefix は `"mcp"`、Electron の prefix は
 `"--license-file", "<absolute path>"` であり、相互に置換できない。Electron の
 license path は renderer や MCP client の入力ではなく Electron main が現在の `userData` から
-生成する。ローカルで Codex 書き込みも使う場合のみ末尾の `"--readonly"` を外す。
+生成する。ローカルで Codex 書き込みも使う場合のみ末尾の `"--readonly"` を外す。AWA/1 有効化後、固定作品で書き込みを許すと、外部 AI に作者の出来事の更新・削除も許すことになる。
 
 ### Hermes Agent `mcp_servers`
 
@@ -1167,7 +1185,7 @@ Options:
 - `--all-projects` は **明示オプトイン**。`select_project(project_id)` で current を
   切り替えられ、`list_projects` が全プロジェクトを列挙する。接続スコープが DB 全体に
   広がるため **ローカル/信頼クライアント専用**。クラウド用途では `--all-projects` を
-  付けない（付けるなら最低限 `--readonly` と併用）。
+  付けない（付けるなら最低限 `--readonly` と併用）。AWA/1 の作者所有の免除は全作品接続では効かず、`select_project` の前後とも作者の欄への書き込みは拒否される。
 - read-by-id 系はモードに関わらず常に **current project でスコープ**する（`--all-projects`
   でも、別プロジェクトの id を読むには先に `select_project` で切り替える）。XPROJ 防御
   （[[#3.9]]）は不変。
@@ -1213,6 +1231,19 @@ DB スキーマの詳細は `docs/Grimodex_統合DBスキーマ.md` を参照。
   全作品にアクセスし得るため **ローカル/信頼クライアント専用**。なおピン留めが守るのは
   「どの作品を見せるか」であり、見せた作品の本文がクラウドへ exfil されること自体は
   防げない（秘匿原稿はクラウド MCP に繋がない/ローカルモデルを使う）。
+- **archived の場面・folder は読み系 tool の結果から外す（lane E2-c、DR-ARC-2）**:
+  外部 Markdown のマウントがファイルの消失・重複で自動 archive した行（`tree_nodes.archived_at`）は、
+  外部の AI クライアントに出さない。規則は**行単位**で、場面または folder 自身の `archived_at` だけを
+  見る（祖先は見ない。アプリ内の agent tool と同じ）。対象は `list_tree`・`read_scene`・
+  `read_scenes_batch`・`get_chapter_summaries`・`get_scene_timeline_neighbors`・
+  `get_writing_context`（これまでのあらすじ・章の概要・前後の場面）・`search_project`（場面）・
+  `get_foreshadow_detail`（payoff の場面・setups）・`list_open_foreshadows`（setup の数え方）。
+  `list_tree` と `get_writing_context` では、archived の folder の下にある live の場面は
+  archived の行の位置へ繰り上げて出す（読む順を保つ。archived の folder の章の概要は出さない）。
+  `get_chapter_summaries` は folder ごとの一覧なので、その場面は出ない。tool の description・
+  schema は変えない。変えないもの：`get_project_stats`・`get_attribution_report`・チャット履歴の
+  場面名・年表系・書き込み系。`archived_at` 列が無い古い DB では、列の有無を調べず、読みが
+  失敗するか空・not found を返す（archived の行は漏れない）。
 
 ### ライセンスゲート (Phase 2 / 2026-06-11)
 
@@ -1258,8 +1289,7 @@ write 系ツールはライセンス状態でも制限する（`--readonly` と�
     project スコープしない（アプリ内なら安全）。外部ライターである MCP では
     cross-project 書き込みの穴になるため、MCP 版 `update_foreshadow` は
     `WHERE id = ? AND project_id = ?` で必ず絞り、0 件なら not-found エラーを返す
-  - `secret` は create の任意パラメータ（既定 true）。既定固定だと
-    「作成したのに `list_open_foreshadows` に出ない」不整合になるため公開した
+  - `secret` は互換入力として読み続けるが schema には出さない。create の `true` と update の指定値（`true`／`false`）は拒否し、create の `false`／省略は `false` として保存する
   - payoff 位置アンカー（`payoff_from_pos` 等）はエディタ座標が必要なため MCP では非公開
 - DB の `busy_timeout` を 5000ms に設定し、`SQLITE_BUSY` をエラーとして返す
 

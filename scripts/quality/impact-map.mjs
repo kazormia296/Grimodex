@@ -94,6 +94,7 @@ export const LIGHT_SUITE_DEFINITIONS = Object.freeze({
         "src/features/ai-policy",
         "src/features/chat/agent/agentLoop.test.ts",
         "src/features/chat/agent/agentPrivacy.test.ts",
+        "src/features/chat/agent/agentReadToolDefinitions.drift.test.ts",
         "src/features/chat/agent/agentTextBatcher.test.ts",
         "src/features/chat/agent/aiLiveHarness.test.ts",
         "src/features/chat/agent/appHelpTools.test.ts",
@@ -106,7 +107,25 @@ export const LIGHT_SUITE_DEFINITIONS = Object.freeze({
         "src/features/chat/agent/dynamicModelCaps.test.ts",
         "src/features/chat/agent/modelLimits.test.ts",
         "src/features/chat/agent/settingProposalTools.test.ts",
+        "src/features/chat/agent/toolDefinitions.chatIr.test.ts",
+        "src/features/chat/agent/toolDefinitions.legacyGolden.test.ts",
+        "src/features/chat/agent/readCore.mainAdapter.test.ts",
+        "src/features/chat/agent/readOpenForeshadowWire.test.ts",
+        "src/features/chat/agent/toolExecutors.chronicleCharacterization.test.ts",
+        "src/features/chat/agent/toolExecutors.searchEventsCharacterization.test.ts",
+        "src/features/chat/agent/chronicleSearchPort.test.ts",
+        "src/features/chat/agent/toolExecutors.codexHidden.test.ts",
+        "src/features/chat/agent/toolExecutors.codexCharacterization.test.ts",
+        "src/features/chat/agent/toolExecutors.codexEntryCharacterization.test.ts",
+        "src/features/chat/agent/toolExecutors.codexCalls.test.ts",
+        "src/features/chat/agent/codexEntryReadContext.test.ts",
+        "src/features/codex/context/codexHiddenFromAi.test.ts",
+        "src/features/codex/context/codexHiddenFromAi.characterization.test.ts",
+        "src/features/codex/context/codexHiddenFromAi.coreParity.test.ts",
         "src/features/chat/agent/toolDefinitions.test.ts",
+        "src/features/chat/agent/toolExecutors.legacyGolden.test.ts",
+        "src/features/chat/agent/toolExecutors.legacyNativePort.test.ts",
+        "src/features/chat/agent/toolExecutors.searchScenesArchived.test.ts",
         "src/features/chat/agent/toolExecutors.test.ts",
         "src/features/chat/agent/toolTurnCache.test.ts",
         "src/features/chat/components/SettingProposalCard.test.tsx",
@@ -120,7 +139,26 @@ export const LIGHT_SUITE_DEFINITIONS = Object.freeze({
         "pnpm",
         "test:electron",
         "--run",
+        "electron/shared/agentReadToolDefinitions.static.test.ts",
         "electron/shared/agentSettingGlobalSettingsIpc.test.ts",
+        "electron/shared/mastraRead/tables.test.ts",
+        "electron/shared/readDomain/core/core.static.test.ts",
+        "electron/shared/readDomain/core/readExecutors.test.ts",
+        "electron/shared/readDomain/core/searchTools.test.ts",
+        "electron/shared/readDomain/core/foreshadowTools.test.ts",
+        "electron/shared/readDomain/features/foreshadow/readRows.test.ts",
+        "electron/shared/readDomain/core/chronicleTools.test.ts",
+        "electron/shared/readDomain/core/chronicleSearchTools.test.ts",
+        "electron/shared/readDomain/core/codexTools.test.ts",
+        "electron/shared/readDomain/core/codexEntryTools.test.ts",
+        "electron/shared/readDomain/core/chronicleReaders.test.ts",
+        "electron/shared/readDomain/core/chronicleMainContext.test.ts",
+        "electron/shared/readDomain/features/chronicle/readRows.test.ts",
+        "electron/shared/readDomain/core/codexVisibility.test.ts",
+        "electron/shared/readDomain/core/codexMainContext.test.ts",
+        "electron/shared/readDomain/features/codex/context/codexAiVisibility.test.ts",
+        "electron/main/mastraRead/db.test.ts",
+        "electron/main/mastraRead/irClosure.static.test.ts",
       ],
       [
         "cargo",
@@ -534,15 +572,6 @@ export const LIGHT_SUITE_DEFINITIONS = Object.freeze({
       [
         "node",
         "--test",
-        // CP-4 S2: the documents fixed before the first Graph observation
-        // (K2/4 addenda, observation prep, (b) traces, K6/4 procedure draft).
-        "scripts/quality/nir1-graph/observation-prep.test.mjs",
-        // CP-4 S1g-B: the SP/1 seed pin addendum.
-        "scripts/quality/nir1-graph/seed-pin-addendum.test.mjs",
-      ],
-      [
-        "node",
-        "--test",
         "scripts/quality/nir1-packing/contract.test.mjs",
         "scripts/quality/nir1-packing/runner.test.mjs",
         "scripts/quality/nir1-packing/scorer.test.mjs",
@@ -890,6 +919,48 @@ export const LIGHT_SUITE_DEFINITIONS = Object.freeze({
         "--",
         "--test-threads=1",
       ],
+      [
+        "cargo",
+        "test",
+        "--manifest-path",
+        "src-tauri/Cargo.toml",
+        "-p",
+        "grimodex-db",
+        "--features",
+        "native-current-human-capture",
+        "--lib",
+        "narrative_extraction::nir1_graph::scene_disclosure",
+        "--",
+        "--test-threads=1",
+      ],
+      [
+        "cargo",
+        "test",
+        "--manifest-path",
+        "src-tauri/Cargo.toml",
+        "-p",
+        "grimodex-db",
+        "--features",
+        "native-current-human-capture",
+        "--lib",
+        "narrative_extraction::nir1_graph::related_scenes_requalification",
+        "--",
+        "--test-threads=1",
+      ],
+      [
+        "cargo",
+        "test",
+        "--manifest-path",
+        "src-tauri/Cargo.toml",
+        "-p",
+        "grimodex-db",
+        "--features",
+        "native-current-human-capture",
+        "--lib",
+        "narrative_extraction::scene_body_declaration",
+        "--",
+        "--test-threads=1",
+      ],
       // DA-2b typed writers (DR-DA2-57): the CW tests compile only with the
       // feature, so the default `--test '*'` runs an empty binary.
       [
@@ -983,6 +1054,18 @@ export const LIGHT_SUITE_DEFINITIONS = Object.freeze({
         "scripts/product-journey-backlog.test.mjs",
         "scripts/product-journey-impact.test.mjs",
         "electron/scripts/product-journey-shards.test.mjs",
+      ],
+      [
+        "node",
+        "--test",
+        // Keep this command last, and keep this suite last in allSuites: the
+        // ancestor check below fails whenever master has moved past the head,
+        // and the runner skips every command after a failed one.
+        // CP-4 S2: the documents fixed before the first Graph observation
+        // (K2/4 addenda, observation prep, (b) traces, K6/4 procedure draft).
+        "scripts/quality/nir1-graph/observation-prep.test.mjs",
+        // CP-4 S1g-B: the SP/1 seed pin addendum.
+        "scripts/quality/nir1-graph/seed-pin-addendum.test.mjs",
       ],
     ],
   },
@@ -1378,10 +1461,8 @@ export function selectImpact(map, changedPaths, options = {}) {
   });
   const suiteIds = allSelected
     ? [...map.allSuites]
-    : unique(
-        matchedRules.flatMap((rule) =>
-          rule.suites.filter((suite) => suite !== "all"),
-        ),
+    : map.allSuites.filter(
+        (suite) => matchedRules.some((rule) => rule.suites.includes(suite)),
       );
   const requirementIds = allSelected
     ? allRequirementIds

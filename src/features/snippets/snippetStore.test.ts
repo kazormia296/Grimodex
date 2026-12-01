@@ -28,6 +28,22 @@ vi.mock("@/features/agent-writes/undoJournal", () => ({
   applyUndoJournal: vi.fn(() => Promise.resolve()),
 }));
 
+// 付箋の読み戻し自体は ownerStickyMemory.test.ts。ここでは呼ぶ順序だけを見る。
+const stickyMemory = vi.hoisted(() => ({
+  capture: vi.fn(async (_id: string, _keys: unknown) => undefined),
+  restore: vi.fn(async (_id: string, _remap?: unknown) => undefined),
+}));
+vi.mock(
+  "@/features/editor/stickies/ownerStickyMemory",
+  async (importOriginal) => ({
+    ...(await importOriginal<object>()),
+    createOwnerStickyMemory: () => stickyMemory,
+  }),
+);
+
+const order = (mock: { mock: { invocationCallOrder: number[] } }) =>
+  mock.mock.invocationCallOrder.at(-1)!;
+
 import * as snippetApi from "./api";
 import * as snippetSearch from "./search";
 import { applyUndoJournal } from "@/features/agent-writes/undoJournal";
@@ -121,6 +137,29 @@ describe("snippetStore", () => {
       expect(mockListSnippets).toHaveBeenCalled();
       expect(useSnippetStore.getState().entries).toEqual(items);
       expect(useSnippetStore.getState().isLoading).toBe(false);
+    });
+
+    it("keeps the current search and selection when a pre-write search finishes last", async () => {
+      const selected = fakeSnippet();
+      useSnippetStore.setState({ selectedSnippet: selected });
+      let finish!: (entries: snippetApi.Snippet[]) => void;
+      mockSearchSnippets
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+        )
+        .mockResolvedValueOnce([selected]);
+      const oldSearch = useSnippetStore.getState().search("検索");
+      await useSnippetStore.getState().loadEntries({ afterWrite: () => true });
+      finish([]);
+      await oldSearch;
+      expect(useSnippetStore.getState()).toMatchObject({
+        entries: [selected],
+        searchQuery: "検索",
+        selectedSnippet: selected,
+      });
+      expect(mockListSnippets).not.toHaveBeenCalled();
     });
 
     it("sets isLoading during fetch", async () => {
@@ -583,6 +622,58 @@ describe("snippetStore", () => {
       );
       expect(useSnippetStore.getState().entries).toHaveLength(1);
       expect(useSnippetStore.getState().entries[0].id).toBe("snippet-2");
+    });
+  });
+
+  describe("editor stickies across history", () => {
+    it("reads before a delete, restores after its undo, and re-reads before the redo", async () => {
+      useSnippetStore.setState({ entries: [fakeSnippet()] });
+      mockDeleteSnippet.mockResolvedValue(TEST_WRITE_RECEIPT);
+      mockGetSnippet.mockResolvedValue(fakeSnippet());
+
+      await useSnippetStore.getState().remove("snippet-1");
+      expect(stickyMemory.capture).toHaveBeenLastCalledWith("snippet-1", [
+        { kind: "snippet", id: "snippet-1" },
+      ]);
+      expect(order(stickyMemory.capture)).toBeLessThan(
+        order(mockDeleteSnippet),
+      );
+
+      const command = useGlobalHistoryStore.getState().past.at(-1)!;
+      await command.undo();
+      expect(order(stickyMemory.restore)).toBeGreaterThan(
+        order(mockApplyUndoJournal),
+      );
+
+      stickyMemory.capture.mockClear();
+      await command.redo();
+      expect(stickyMemory.capture).toHaveBeenCalledTimes(1);
+      expect(order(stickyMemory.capture)).toBeLessThan(
+        order(mockApplyUndoJournal),
+      );
+    });
+
+    it("reads before a create is undone and restores after the redo", async () => {
+      mockCreateSnippet.mockResolvedValue(
+        fakeWriteSnippet({ id: "snippet-10" }),
+      );
+      mockGetSnippet.mockResolvedValue(fakeSnippet({ id: "snippet-10" }));
+      await useSnippetStore
+        .getState()
+        .create({ title: "新規", content: "内容" });
+      const command = useGlobalHistoryStore.getState().past.at(-1)!;
+      expect(stickyMemory.capture).not.toHaveBeenCalled();
+
+      await command.undo();
+      expect(order(stickyMemory.capture)).toBeLessThan(
+        order(mockApplyUndoJournal),
+      );
+
+      await command.redo();
+      expect(stickyMemory.restore).toHaveBeenCalledWith("snippet-10");
+      expect(order(stickyMemory.restore)).toBeGreaterThan(
+        order(mockApplyUndoJournal),
+      );
     });
   });
 });
