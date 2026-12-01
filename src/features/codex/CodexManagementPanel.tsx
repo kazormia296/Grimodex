@@ -26,10 +26,7 @@ import { listCodexTypes, ensureBuiltinTypes } from "./typeApi";
 import { getTypeLabel } from "@/features/chat/utils/typeLabels";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import { CodexDetailContent } from "./components/CodexDetailContent";
-import {
-  CURRENT_WINDOW_ID,
-  useCodexEditLock,
-} from "./multiwindow/codexEditLockStore";
+import { useCodexEditLock } from "./multiwindow/codexEditLockStore";
 import { CodexEditLockBanner } from "./multiwindow/CodexEditLockBanner";
 import { EntryCard, parseTags } from "./components/EntryCard";
 import { EntryContextMenu } from "./components/EntryContextMenu";
@@ -643,8 +640,7 @@ export function CodexManagementPanel({
       const wide = width >= 1200;
       fitsWideRef.current = wide;
       setFitsWide(wide);
-      // 別窓は従来どおり、幅だけで切り替える。
-      if (!wide || CURRENT_WINDOW_ID !== "main") setIsWideMode(wide);
+      if (!wide) setIsWideMode(false);
     });
     observer.observe(container);
     return () => observer.disconnect();
@@ -657,14 +653,7 @@ export function CodexManagementPanel({
   const handleCenterReady = useCallback(() => {
     if (fitsWideRef.current) setIsWideMode(true);
   }, []);
-  const isMainWindow = CURRENT_WINDOW_ID === "main";
-  const detailCenter = !isMainWindow
-    ? "none"
-    : isWideMode
-      ? "mounted"
-      : fitsWide
-        ? "preparing"
-        : "none";
+  const detailCenter = isWideMode ? "mounted" : fitsWide ? "preparing" : "none";
 
   const initiateDelete = useCallback((id: string) => {
     setDeleteConfirmId(id);
@@ -1112,10 +1101,7 @@ export function CodexManagementPanel({
   // --- Detail panel content ---
   const detailPanelContent = selectedEntry ? (
     <CodexDetailContent
-      // 別窓は従来どおり、広い表示の切替えで作り直す。
-      key={
-        isMainWindow ? selectedEntry.id : `${selectedEntry.id}:${isWideMode}`
-      }
+      key={selectedEntry.id}
       center={detailCenter}
       onCenterReady={handleCenterReady}
       entry={selectedEntry}
