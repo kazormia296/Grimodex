@@ -14264,9 +14264,14 @@ impl Backend {
         serde_json::to_string(&status).map_err(|error| Error::from_reason(error.to_string()))
     }
 
-    /// Embed arbitrary bounded text locally for main-process memory adapters.
+    /// Embed bounded text locally after the scoped memory audit has been recorded.
     #[napi]
-    pub async fn memory_embed_texts(&self, language: String, texts: Vec<String>) -> Result<String> {
+    pub async fn memory_embed_texts(
+        &self,
+        language: String,
+        texts: Vec<String>,
+        audit: Option<serde_json::Value>,
+    ) -> Result<String> {
         if !(1..=64).contains(&texts.len())
             || texts
                 .iter()
@@ -14274,13 +14279,36 @@ impl Backend {
         {
             return Err(Error::from_reason("MEMORY_EMBED_INVALID_INPUT"));
         }
-        let semantic = Arc::clone(&self.state.semantic);
-        run_blocking(move || {
-            let response = semantic
-                .memory_embed_texts(&language, &texts)
-                .map_err(anyhow::Error::from)?;
-            Ok(serde_json::to_string(&response).map_err(anyhow::Error::from)?)
-        })
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct EmbeddingAudit {
+            expected_workspace_path: String,
+            project_id: String,
+            execution_id: String,
+            operation_id: String,
+            parent_execution_id: Option<String>,
+        }
+        let audit: EmbeddingAudit = serde_json::from_value(
+            audit.ok_or_else(|| Error::from_reason("MEMORY_EMBED_AUDIT_REQUIRED"))?,
+        )
+        .map_err(|_| Error::from_reason("MEMORY_EMBED_INVALID_AUDIT"))?;
+        run_scoped_semantic_wire(
+            Arc::clone(&self.state),
+            audit.expected_workspace_path,
+            move |runtime, request| {
+                request.db().claim_memory_embedding_ai_audit_dispatch(
+                    &audit.project_id,
+                    &audit.execution_id,
+                    &audit.operation_id,
+                    audit.parent_execution_id.as_deref(),
+                    &language,
+                    &texts,
+                )?;
+                runtime
+                    .memory_embed_texts(&language, &texts)
+                    .map_err(anyhow::Error::from)
+            },
+        )
         .await
     }
 

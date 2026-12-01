@@ -4,6 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import {
   mkdirSync,
@@ -21,17 +22,99 @@ const here = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 const { Backend } = require(join(here, "..", "grimodex-node.node"));
 
-test("memoryEmbedTexts enforces native bounds and returns the typed model error", async (t) => {
-  const fixture = makeFixture("memory-embed");
-  t.after(fixture.cleanup);
+test("memoryEmbedTexts checks the scoped durable audit before loading a model", async (t) => {
+  const { root, backend, cleanup } = makeFixture("memory-embed");
+  t.after(cleanup);
   await assert.rejects(
-    fixture.backend.memoryEmbedTexts("ja", ["本文"]),
-    /MEMORY_EMBED_MODEL_UNAVAILABLE/,
-  );
-  await assert.rejects(
-    fixture.backend.memoryEmbedTexts("ja", Array(65).fill("本文")),
+    backend.memoryEmbedTexts("ja", Array(65).fill("本文")),
     /MEMORY_EMBED_INVALID_INPUT/,
   );
+  await assert.rejects(
+    backend.memoryEmbedTexts("ja", ["本文"]),
+    /MEMORY_EMBED_AUDIT_REQUIRED/,
+  );
+
+  const audit = {
+    expectedWorkspacePath: join(root, "workspace"),
+    projectId: "default-project",
+    executionId: "memory-embedding-test",
+    operationId: "memory-embedding-turn",
+    parentExecutionId: null,
+  };
+  await backend.openWorkspace(audit.expectedWorkspacePath);
+  const embed = (context = audit, texts = ["本文"]) =>
+    backend.memoryEmbedTexts("ja", texts, context);
+  await assert.rejects(embed(), /AI_AUDIT_DISPATCH_PRECONDITION_FAILED/);
+
+  const events = [
+    ["execution.started", {}],
+    [
+      "request.prepared",
+      {
+        credentialsExcluded: true,
+        request: {
+          inputSha256: createHash("sha256")
+            .update(JSON.stringify(["ja", ["本文"]]))
+            .digest("hex"),
+        },
+      },
+    ],
+    ["request.dispatched", {}],
+  ].map(([eventType, payload]) => ({
+    executionId: audit.executionId,
+    operationId: audit.operationId,
+    parentExecutionId: audit.parentExecutionId,
+    pathId: "memory_embedding",
+    eventId: `${audit.executionId}-${eventType}`,
+    eventType,
+    timestamp: Date.now(),
+    payload: { captureState: "complete", ...payload },
+  }));
+  await backend.aiAuditAppendBatch(
+    audit.expectedWorkspacePath,
+    audit.projectId,
+    events.slice(0, 2),
+  );
+  await assert.rejects(embed(), /AI_AUDIT_DISPATCH_PRECONDITION_FAILED/);
+  await backend.aiAuditAppendBatch(
+    audit.expectedWorkspacePath,
+    audit.projectId,
+    events.slice(2),
+  );
+  await assert.rejects(
+    embed({ ...audit, operationId: "other-turn" }),
+    /AI_AUDIT_DISPATCH_PRECONDITION_FAILED/,
+  );
+  await assert.rejects(
+    embed(audit, ["別の本文"]),
+    /AI_AUDIT_DISPATCH_PRECONDITION_FAILED/,
+  );
+  const concurrent = await Promise.allSettled([embed(), embed()]);
+  for (const result of concurrent) assert.equal(result.status, "rejected");
+  assert.equal(
+    concurrent.filter(({ reason }) =>
+      /MEMORY_EMBED_MODEL_UNAVAILABLE/.test(String(reason)),
+    ).length,
+    1,
+  );
+  assert.equal(
+    concurrent.filter(({ reason }) =>
+      /already has a memory embedding dispatch claim/.test(String(reason)),
+    ).length,
+    1,
+  );
+  await backend.aiAuditAppendBatch(
+    audit.expectedWorkspacePath,
+    audit.projectId,
+    [
+      {
+        ...events[0],
+        eventId: `${audit.executionId}-execution.failed`,
+        eventType: "execution.failed",
+      },
+    ],
+  );
+  await assert.rejects(embed(), /execution already has a terminal event/);
 });
 
 function makeFixture(label) {
