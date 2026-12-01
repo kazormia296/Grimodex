@@ -867,6 +867,259 @@ describe("AgentRun recorder", () => {
     expect(backend.agentRunOpenApproval).toHaveBeenCalledOnce();
   });
 
+  // Contract-level tests with a fake Native backend.
+  describe("transaction admission during a workspace switch", () => {
+    it("drains an awaiting op before interrupting the Run", async () => {
+      const { backend, recorder, recordedRun } = fixture();
+      const { transact } = await recordedRun();
+      const entered = defer();
+      const release = defer();
+      const opening = transact(async (expectedVersion) => {
+        entered.release();
+        await release.promise;
+        return recorder.openApproval({ ...approval, expectedVersion });
+      });
+      await entered.promise;
+      const switching = recorder.interruptForSwitch("workspace_switched");
+      release.release();
+
+      await expect(opening).resolves.toMatchObject({
+        status: "waiting_approval",
+      });
+      await expect(switching).resolves.toEqual([]);
+      expect(backend.agentRunOpenApproval).toHaveBeenCalledBefore(
+        backend.agentRunInterrupt,
+      );
+      expect(backend.agentRunInterrupt).toHaveBeenCalledExactlyOnceWith({
+        runId: approval.runId,
+        version: 1,
+        expectedStatus: "waiting_approval",
+        reason: "workspace_switched",
+      });
+    });
+
+    it("drains a transaction queued behind another transaction", async () => {
+      const { backend, recorder, recordedRun, rows } = fixture();
+      const { runId, transact } = await recordedRun();
+      const entered = defer();
+      const release = defer();
+      const first = transact(async () => {
+        entered.release();
+        await release.promise;
+        return rows.get(runId)!;
+      });
+      await entered.promise;
+      const queued = vi.fn((expectedVersion: number) =>
+        recorder.openApproval({ ...approval, expectedVersion }),
+      );
+      const opening = transact(queued);
+      const switching = recorder.interruptForSwitch("workspace_switched");
+      expect(queued).not.toHaveBeenCalled();
+      release.release();
+
+      await first;
+      await expect(opening).resolves.toMatchObject({
+        status: "waiting_approval",
+      });
+      await expect(switching).resolves.toEqual([]);
+      expect(backend.agentRunOpenApproval).toHaveBeenCalledBefore(
+        backend.agentRunInterrupt,
+      );
+    });
+
+    it("drains a transaction preparing with a Native status read", async () => {
+      const { backend, recorder, recordedRun } = fixture();
+      const { transact } = await recordedRun();
+      await expect(
+        transact(() => Promise.reject(new Error("refresh required"))),
+      ).rejects.toThrow("refresh required");
+      const entered = defer();
+      const release = defer();
+      const readStatus = backend.agentRunGetStatus.getMockImplementation()!;
+      backend.agentRunGetStatus.mockImplementationOnce(async (payload) => {
+        entered.release();
+        await release.promise;
+        return readStatus(payload);
+      });
+      const opening = transact((expectedVersion) =>
+        recorder.openApproval({ ...approval, expectedVersion }),
+      );
+      await entered.promise;
+      const switching = recorder.interruptForSwitch("workspace_switched");
+      release.release();
+
+      await expect(opening).resolves.toMatchObject({
+        status: "waiting_approval",
+      });
+      await expect(switching).resolves.toEqual([]);
+      expect(backend.agentRunOpenApproval).toHaveBeenCalledBefore(
+        backend.agentRunInterrupt,
+      );
+    });
+
+    it("rejects new transactions and calls outside an admitted transaction", async () => {
+      const { backend, recorder, recordedRun } = fixture();
+      const { runId, transact } = await recordedRun();
+      const switching = recorder.interruptForSwitch("workspace_switched");
+      const op = vi.fn();
+
+      await expect(transact(op)).rejects.toThrow("AGENT_RUN_QUIESCING");
+      await expect(
+        recorder.openApproval({ ...approval, expectedVersion: 0 }),
+      ).rejects.toThrow("AGENT_RUN_QUIESCING");
+      await expect(recorder.getPendingApproval(runId)).rejects.toThrow(
+        "AGENT_RUN_QUIESCING",
+      );
+      await switching;
+      expect(op).not.toHaveBeenCalled();
+      expect(backend.agentRunOpenApproval).not.toHaveBeenCalled();
+      expect(backend.agentRunGetPendingApproval).not.toHaveBeenCalled();
+    });
+
+    it("rejects a second port call after admission closes", async () => {
+      const { backend, recorder, recordedRun } = fixture();
+      const { runId, transact } = await recordedRun();
+      const entered = defer();
+      const release = defer();
+      const transaction = transact(async (expectedVersion) => {
+        const opened = await recorder.openApproval({
+          ...approval,
+          expectedVersion,
+        });
+        entered.release();
+        await release.promise;
+        await expect(recorder.getPendingApproval(runId)).rejects.toThrow(
+          "AGENT_RUN_QUIESCING",
+        );
+        return opened;
+      });
+      await entered.promise;
+      const switching = recorder.interruptForSwitch("workspace_switched");
+      release.release();
+
+      await transaction;
+      await switching;
+      expect(backend.agentRunGetPendingApproval).not.toHaveBeenCalled();
+    });
+
+    it("rejects a continuation after the op has returned", async () => {
+      const { backend, recorder, recordedRun, rows } = fixture();
+      const { runId, transact } = await recordedRun();
+      const resume = defer();
+      let read!: Promise<unknown>;
+      await transact(async () => {
+        read = resume.promise.then(() => recorder.getPendingApproval(runId));
+        return rows.get(runId)!;
+      });
+      const switching = recorder.interruptForSwitch("workspace_switched");
+      resume.release();
+
+      await expect(read).rejects.toThrow("AGENT_RUN_QUIESCING");
+      await switching;
+      expect(backend.agentRunGetPendingApproval).not.toHaveBeenCalled();
+    });
+
+    it("drains the first pending approval read only", async () => {
+      const { backend, recorder, recordedRun } = fixture();
+      const { runId, transact } = await recordedRun();
+      const opened = await recorder.openApproval({
+        ...approval,
+        expectedVersion: 0,
+      });
+      const release = defer();
+      const reading = transact(async () => {
+        await release.promise;
+        await expect(recorder.getPendingApproval(runId)).resolves.toMatchObject(
+          {
+            interactionId: approval.interactionId,
+            version: 2,
+          },
+        );
+        await expect(
+          recorder.decideApproval({
+            runId,
+            interactionId: approval.interactionId,
+            interactionVersion: 2,
+            expectedVersion: opened.version,
+            decision: "approved",
+          }),
+        ).rejects.toThrow("AGENT_RUN_QUIESCING");
+        return opened;
+      });
+      const switching = recorder.interruptForSwitch("workspace_switched");
+      release.release();
+
+      await reading;
+      await switching;
+      expect(backend.agentRunGetPendingApproval).toHaveBeenCalledOnce();
+      expect(backend.agentRunDecideApproval).not.toHaveBeenCalled();
+    });
+
+    it.each(["open", "read"])(
+      "rejects an admitted %s when recording is disabled",
+      async (operation) => {
+        const { backend, recorder, recordedRun, rows, disable } = fixture();
+        const { runId, transact } = await recordedRun();
+        const entered = defer();
+        const release = defer();
+        const transaction = transact(async (expectedVersion) => {
+          entered.release();
+          await release.promise;
+          if (operation === "open")
+            return recorder.openApproval({ ...approval, expectedVersion });
+          await recorder.getPendingApproval(runId);
+          return rows.get(runId)!;
+        });
+        await entered.promise;
+        const switching = recorder.interruptForSwitch("workspace_switched");
+        disable();
+        release.release();
+
+        await expect(transaction).rejects.toThrow("AGENT_RUN_NOT_RECORDING");
+        await expect(switching).resolves.toEqual([]);
+        expect(backend.agentRunGetPendingApproval).not.toHaveBeenCalled();
+        expect(backend.agentRunOpenApproval).not.toHaveBeenCalled();
+        expect(backend.agentRunInterrupt).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["open", "read"])(
+      "rejects a cross-Run %s during a switch before Native",
+      async (operation) => {
+        const { backend, recorder, recordedRun } = fixture();
+        const { transact } = await recordedRun();
+        await recorder.start({
+          ...turn,
+          operationId: "other",
+          chatSessionId: "other",
+        });
+        const release = defer();
+        const transaction = transact(async (expectedVersion) => {
+          await release.promise;
+          if (operation === "open")
+            return recorder.openApproval({
+              ...approval,
+              runId: "run-2",
+              expectedVersion,
+            });
+          await recorder.getPendingApproval("run-2");
+          return {
+            runId: "run-1",
+            version: expectedVersion,
+            status: "running",
+          };
+        });
+        const switching = recorder.interruptForSwitch("workspace_switched");
+        release.release();
+
+        await expect(transaction).rejects.toThrow();
+        await switching;
+        expect(backend.agentRunOpenApproval).not.toHaveBeenCalled();
+        expect(backend.agentRunGetPendingApproval).not.toHaveBeenCalled();
+      },
+    );
+  });
+
   it("rejects a stale transaction result when the admitted approval finishes after the callback", async () => {
     const { backend, recorder, recordedRun, rows } = fixture();
     const { runId, transact } = await recordedRun();

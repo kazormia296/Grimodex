@@ -122,6 +122,7 @@ interface ExecutionBinding {
 
 interface Transaction {
   run: TrackedRun;
+  scope: Workspace;
   active: boolean;
   portCall?: Promise<unknown>;
 }
@@ -230,6 +231,15 @@ export function createAgentRunRecorder({
       throw new Error("AGENT_RUN_QUIESCING");
     }
     assertAvailable(scope);
+  }
+
+  function assertPortAdmission(scope: Workspace) {
+    const tx = transactions.getStore();
+    if (tx && tx.scope === scope && tx.active && !tx.portCall) {
+      assertAvailable(scope);
+      return;
+    }
+    assertAdmission(scope);
   }
 
   function track<T>(scope: Workspace, promise: Promise<T>): Promise<T> {
@@ -425,7 +435,7 @@ export function createAgentRunRecorder({
     access: RunOperation = "checked",
   ): Promise<T> {
     const scope = workspace;
-    assertAdmission(scope);
+    assertPortAdmission(scope);
     const run = scope.runs.get(runId);
     if (!run) throw new Error("AGENT_RUN_NOT_FOUND");
     return scheduleRun(scope, run, access, () => op(scope, run), queuePort);
@@ -973,7 +983,7 @@ export function createAgentRunRecorder({
     async getPendingApproval(runId) {
       const scope = workspace;
       if (!scope.quiescing && !isEnabled()) return null;
-      assertAdmission(scope);
+      assertPortAdmission(scope);
       const read = () =>
         native<
           | (Omit<PendingApproval, "version"> & { interactionVersion: number })
@@ -1044,7 +1054,7 @@ export function createAgentRunRecorder({
               throw new Error("AGENT_RUN_NOT_FOUND");
             }
             return mutate(run, async () => {
-              const transaction: Transaction = { run, active: true };
+              const transaction: Transaction = { run, scope, active: true };
               let state;
               try {
                 state = await transactions.run(transaction, () =>
