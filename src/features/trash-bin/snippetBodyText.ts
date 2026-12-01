@@ -18,6 +18,15 @@ export function snippetBodyText(raw: string | null | undefined): string {
   if (typeof content !== "string" && content.type === "doc") {
     return extractPlainText(raw!);
   }
+  try {
+    return storedBodyText(raw);
+  } catch {
+    // 読めない本文でも退避を落とさず、削除の後の処理（元に戻すの記録）を止めない。
+    return raw?.trim() ? raw : "";
+  }
+}
+
+function storedBodyText(raw: string | null | undefined): string {
   const body = readStoredBody(raw);
   if (!body) return "";
   const doc = centralSchema().nodeFromJSON(body);
