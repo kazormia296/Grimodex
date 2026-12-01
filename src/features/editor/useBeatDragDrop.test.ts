@@ -14,7 +14,7 @@
 //        構造/統合の問題で、合成 over を渡す本テストでは捕まらない。検証には実 DndContext +
 //        実ジェスチャ (programmatic には flaky) が要るため対象外とする。
 // → 「onDragEnd 全分岐を gate」ではなく「handler 分岐 + collision seam を gate / 登録位置は非対象」。
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
@@ -27,6 +27,10 @@ import type {
   DragStartEvent,
 } from "@dnd-kit/core";
 import { useBeatDragDrop } from "./useBeatDragDrop";
+import { encodeDocumentKey } from "./document/documentKey";
+import { registerEditorDocument } from "./inlineAi/editorDocumentRegistry";
+import { useInlineAiStore } from "./inlineAi/inlineAiStore";
+import { toast } from "sonner";
 import {
   useUnplacedBeatsStore,
   type UnplacedBeat,
@@ -93,11 +97,91 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  useInlineAiStore.getState().reset();
   for (const editor of editors) editor.destroy();
   editors.clear();
 });
 
 describe("useBeatDragDrop.onDragEnd (happy-dom: 非 geometry 分岐)", () => {
+  it("blocks unplaced beat mutations and dragging in both panes until the split closes", () => {
+    const store = useUnplacedBeatsStore.getState();
+    const initial = [beat("b1"), beat("b2")];
+    const changed = vi.fn();
+    const unsubscribe = store.subscribe(SCENE, changed);
+    store.setBeats(SCENE, initial, "load");
+    const owner = createEditor();
+    const peer = createEditor();
+    const key = encodeDocumentKey({
+      kind: "tree",
+      id: SCENE,
+      storage: "database",
+    });
+    const unregisterOwner = registerEditorDocument(
+      owner,
+      () => key,
+      () => true,
+    );
+    const unregisterPeer = registerEditorDocument(
+      peer,
+      () => key,
+      () => true,
+    );
+    const notice = vi.spyOn(toast, "info");
+    const { result } = renderHook(() =>
+      useBeatDragDrop({ editorRef: { current: owner }, nodeId: SCENE }),
+    );
+    const active = {
+      id: "b1",
+      data: { current: { beat: initial[0], sceneId: SCENE } },
+    };
+    const start = () =>
+      result.current.onDragStart({ active } as unknown as DragStartEvent);
+    const end = () =>
+      result.current.onDragEnd({
+        active,
+        over: { id: "b2" },
+        delta: { x: 0, y: 0 },
+        activatorEvent: {} as Event,
+      } as unknown as DragEndEvent);
+    try {
+      act(start);
+      expect(result.current.draggingBeat).toEqual(initial[0]);
+      const ai = useInlineAiStore.getState();
+      ai.startGeneration({
+        commandId: "test",
+        mode: "insert",
+        originalRange: null,
+        originalText: "",
+        insertPos: 1,
+        abortController: new AbortController(),
+        activeEditor: owner,
+      });
+      ai.finishGeneration("test");
+      act(end);
+      act(start);
+      expect(result.current.draggingBeat).toBeNull();
+      store.addBeat(SCENE, beat("b3"));
+      store.updateBeat(SCENE, "b1", { beatType: "free", content: [] });
+      store.removeBeat(SCENE, "b1");
+      store.reorder(SCENE, 0, 1);
+      expect(store.getBeats(SCENE)).toBe(initial);
+      expect(changed).not.toHaveBeenCalled();
+      expect(notice).toHaveBeenCalled();
+
+      unregisterPeer();
+      act(start);
+      expect(result.current.draggingBeat).toEqual(initial[0]);
+      act(end);
+      expect(unplacedIds()).toEqual(["b2", "b1"]);
+      expect(changed).toHaveBeenCalledOnce();
+    } finally {
+      unsubscribe();
+      unregisterOwner();
+      unregisterPeer();
+      notice.mockRestore();
+    }
+  });
+
   it("projection が drag 中に切り替わった drop は無視する", () => {
     useUnplacedBeatsStore
       .getState()

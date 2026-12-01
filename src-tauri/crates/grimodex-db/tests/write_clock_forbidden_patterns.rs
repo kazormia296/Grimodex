@@ -9,8 +9,9 @@
 //!   TRIGGER が走らない）。rusqlite の `blob` feature も同じ理由で製品の Cargo.toml に置かない
 //! - (c) `rusqlite::backup::Backup::new` と、`Connection::backup`／`Connection::restore`
 //!   （`nir1-material-diagnostics` が `rusqlite/backup` を有効にする）。ページ単位の複製で、
-//!   書込み先の clock・lineage をそのまま持ち込む。製品の backup は `VACUUM INTO`。
-//!   `#[cfg(test)]` と test 専用の feature（[`TEST_ONLY_FEATURES`]）以外は不可。
+//!   書込み先の clock・lineage をそのまま持ち込む。製品の backup の出力は `VACUUM INTO`。
+//!   出力前の本文消去に使う `SnapshotCopy::capture` の新規匿名 DB への複製 1 件を
+//!   [`ALLOWLIST`] に固定する。試験・fixture 用の例外は後述。
 //!   `Connection::backup`／`restore` は名前が一般的なので、先頭の引数が文字列リテラルか
 //!   `DatabaseName` の呼び出しだけを検出する（自前の `restore()` の誤検知を避ける）
 //! - (d) `writable_schema` を有効にする設定（`sqlite_master` の直接編集で TRIGGER を消せる）、
@@ -75,8 +76,18 @@ struct Allowed {
     reason: &'static str,
 }
 
+const SCRATCH_PAGE_COPY: &str = "let step = Backup::new(source, &mut copy)?.step(-1)?;";
+
 /// 既存の使用のうち、clock を迂回しないと判断したもの。新規に足すときは理由を書く。
 const ALLOWLIST: &[Allowed] = &[
+    Allowed {
+        file: "src-tauri/crates/grimodex-db/src/lib.rs",
+        rule: Rule::BackupNew,
+        snippet: SCRATCH_PAGE_COPY,
+        count: 1,
+        reason: "SnapshotCopy::capture が引数の接続を読み、内部で新規に開いた匿名 DB に複製する。\
+                 この写しの途中本文を消去し、名前付きの出力には VACUUM INTO だけを使う",
+    },
     Allowed {
         file: "src-tauri/crates/grimodex-db/src/bin/support/private_fixture.rs",
         rule: Rule::BackupNew,
@@ -745,6 +756,32 @@ fn product_source_has_no_forbidden_write_clock_bypass() {
         mismatched.is_empty(),
         "ALLOWLIST no longer matches the product source:\n{}",
         mismatched.join("\n")
+    );
+}
+
+#[test]
+fn snapshot_page_copy_only_accepts_a_source_and_creates_its_own_anonymous_destination() {
+    let (mut code, structure) = mask(include_str!("../src/lib.rs"));
+    remove_cfg_test_items(&mut code, &structure);
+    let header = b"impl SnapshotCopy {";
+    let open = find_sub(&code, 0, header).expect("SnapshotCopy implementation") + header.len() - 1;
+    let close = matching_close(&structure, open, b'{', b'}').expect("end of SnapshotCopy impl");
+    let implementation = std::str::from_utf8(&code[open + 1..close]).expect("Rust source");
+    let statements: Vec<_> = implementation
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && *line != "use rusqlite::backup::{Backup, StepResult};")
+        .collect();
+    let capture = [
+        "fn capture(source: &Connection) -> anyhow::Result<Self> {",
+        r#"let mut copy = Connection::open("")?;"#,
+        SCRATCH_PAGE_COPY,
+    ];
+    assert!(
+        statements
+            .windows(capture.len())
+            .any(|window| window == capture),
+        "the permitted page copy must open its own anonymous destination in SnapshotCopy::capture"
     );
 }
 

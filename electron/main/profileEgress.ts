@@ -32,8 +32,8 @@ interface NativeProfileEgressStatus {
   sqlPolicy?: unknown;
 }
 
-/** Native `sqlPolicy` wire version (K3/2 "表の台帳"). Unknown versions are unavailable. */
-const PROFILE_EGRESS_POLICY_VERSION = 2;
+/** Native `sqlPolicy` wire version (K3/2 plus the MP-7 closed tables). */
+const PROFILE_EGRESS_POLICY_VERSION = 3;
 
 /**
  * Whether Electron main routes `own-data-read` (the read-open reading of the
@@ -167,7 +167,7 @@ export type D2aRoute =
 
 /**
  * `own-data-read` (K3/2): typed reads of the author's own data that publish
- * nothing outside the profile.  39 commands, each checked by K3/2 to have no
+ * nothing outside the profile.  46 commands, each checked by K3/2 to have no
  * write in its function body.  A command belongs here, in `DENIED_COMMANDS`,
  * in `INTERNAL_COMMANDS`, in the license ledger or in the typed-result
  * ledger, never two; adding or removing a command here needs a new draftRef.
@@ -197,6 +197,9 @@ const OWN_DATA_READ_COMMANDS = [
   "foreshadow_get_setup",
   "foreshadow_get",
   "foreshadow_list_linked_codex",
+  // Identity correction rules and resolution (2)
+  "identity_correction_rules_list",
+  "identity_correction_resolve_surfaces",
   // Plot (2)
   "plot_thread_list",
   "plot_thread_list_links",
@@ -214,14 +217,22 @@ const OWN_DATA_READ_COMMANDS = [
   "list_scene_lens_for_project",
   "list_annotations_for_scene",
   "list_annotations_for_project",
-  // Extraction review and maintenance inbox (7)
+  // Extraction review and maintenance inbox (13)
   "narrative_extraction_get_run",
   "narrative_extraction_get_run_review_bundle",
   "narrative_extraction_list_resumable_runs",
   "narrative_extraction_is_run_resumable_for_review",
   "narrative_extraction_list_chronicle_task_resume_candidates",
   "narrative_extraction_get_commit_status",
+  "narrative_extraction_list_scene_proposals",
+  // confirmedRef=nir1-chronicle-scene-review-apply-delta/1#caller-profile-egress
+  "narrative_extraction_list_redecidable_proposals",
+  // confirmedRef=nir1-d2a-codex-carryover-read-proposal/1#caller-profile-egress
+  "narrative_extraction_codex_carryover_source",
   "narrative_maintenance_inbox_list",
+  "narrative_maintenance_health_summary",
+  "narrative_maintenance_stale_proposal_count",
+  "narrative_maintenance_stale_proposal_scenes",
 ] as const satisfies readonly (keyof typeof NAPI_COMMANDS)[];
 
 /**
@@ -435,6 +446,11 @@ const INTERNAL_COMMANDS = new Set([
   "foreshadow_unlink_codex",
   "foreshadow_update",
   "foreshadow_update_setup",
+  "identity_correction_extraction_apply",
+  "identity_correction_rule_reapply",
+  "identity_correction_rule_create",
+  "identity_correction_rule_supersede",
+  "identity_correction_rule_retire",
   "fts_optimize",
   "fts_rebuild",
   "fts_rebuild_en",
@@ -474,6 +490,8 @@ const INTERNAL_COMMANDS = new Set([
   // The cancel of a Mastra agent turn (DR-MP3-11): it also stops, see the stop
   // ledger above; both ledgers list it by design (as `abort_chat_stream`).
   "mastra_agent_turn_cancel",
+  // MP-5a answer carries a bounded UI-tool result and has no Native egress.
+  "mastra_agent_turn_answer",
   "map_write_bundle",
   "mozkey_download_and_install",
   "narrative_extraction_append_decision",
@@ -488,6 +506,7 @@ const INTERNAL_COMMANDS = new Set([
   "narrative_extraction_fail_task",
   "narrative_extraction_finish_task",
   "narrative_extraction_prepare_commit",
+  "narrative_extraction_reapprove_applied_proposals",
   "narrative_extraction_redo_commit",
   // DR-CSX-1: returns only the Native sha256 revision token of the author's own
   // Codex catalog (no plaintext, no egress), pinned to the captured extraction
@@ -934,6 +953,19 @@ function denied(route: D2aRoute, detail: string): Error {
   return new Error(`${D2A_EGRESS_DENIED_MARKER} ${route}: ${detail}`);
 }
 
+/**
+ * What a main egress participant's `quiesce` is given (stage 3). A participant
+ * that has no use for it ignores the argument.
+ */
+export interface MainEgressParticipantContext {
+  /**
+   * Native's stop request for the AI in flight, valid while the activation holds
+   * its reservation (stage 3). It never throws and returns whether Native took
+   * it. Calling it again repeats the same request.
+   */
+  abortNativeInFlight(): boolean;
+}
+
 export interface ProfileEgressGate {
   readonly restricted: boolean;
   readonly unavailable: boolean;
@@ -974,7 +1006,7 @@ export interface ProfileEgressGate {
    */
   registerMainEgressParticipant(
     name: string,
-    quiesce: () => Promise<void>,
+    quiesce: (context: MainEgressParticipantContext) => Promise<void>,
     forceStop?: () => unknown,
   ): void;
   /**
@@ -1040,7 +1072,7 @@ interface NativeBoundProfileEgressGateInit {
 }
 
 interface MainEgressParticipant {
-  readonly quiesce: () => Promise<void>;
+  readonly quiesce: (context: MainEgressParticipantContext) => Promise<void>;
   readonly forceStop: (() => unknown) | null;
 }
 
@@ -1407,7 +1439,7 @@ class NativeBoundProfileEgressGate implements ProductProfileEgressGate {
 
   registerMainEgressParticipant(
     name: string,
-    quiesce: () => Promise<void>,
+    quiesce: (context: MainEgressParticipantContext) => Promise<void>,
     forceStop?: () => unknown,
   ): void {
     if (name.trim() !== name || name.length === 0) {
@@ -1580,24 +1612,27 @@ class NativeBoundProfileEgressGate implements ProductProfileEgressGate {
    * failing call is logged and never stops the move to unavailable: Main
    * refuses every new class and every late result from here on either way.
    */
-  private requestNativeInFlightAbort(): void {
+  private requestNativeInFlightAbort(): boolean {
     const abort = this.abortInFlight;
     if (!abort) {
       console.error(
         "[grimodex-electron] D2a profile activation: Native cannot stop the AI in flight (no abort call)",
       );
-      return;
+      return false;
     }
     try {
       if (abort() !== true) {
         console.error(
           "[grimodex-electron] D2a profile activation: Native held no reservation to stop the AI in flight",
         );
+        return false;
       }
+      return true;
     } catch (error) {
       console.error(
         `[grimodex-electron] D2a profile activation: Native's stop request failed: ${error instanceof Error ? error.message : String(error)}`,
       );
+      return false;
     }
   }
 
@@ -1613,6 +1648,19 @@ class NativeBoundProfileEgressGate implements ProductProfileEgressGate {
   private async stopMainParticipants(): Promise<void> {
     const participants = [...this.mainEgressParticipants.entries()];
     if (participants.length === 0) return;
+    // The stop request Native offers while the activation holds its
+    // reservation (stage 3). The gate lends it to a participant whose work is
+    // in Native, so that work can end before the participant's own bound runs
+    // out. It is the request stage 5 (or a failed stage 4) makes anyway, made
+    // early; it opens and closes nothing.
+    // Valid only for stage 3: the stop request is lent while the reservation is
+    // held, and a call after the stage (a participant that kept the context)
+    // does nothing.
+    let participantContextValid = true;
+    const participantContext: MainEgressParticipantContext = {
+      abortNativeInFlight: () =>
+        participantContextValid ? this.requestNativeInFlightAbort() : false,
+    };
     const pending = new Set(participants.map(([name]) => name));
     let timer: ReturnType<typeof setTimeout> | null = null;
     const timeout = new Promise<"timeout">((resolve) => {
@@ -1621,7 +1669,7 @@ class NativeBoundProfileEgressGate implements ProductProfileEgressGate {
     const all = Promise.allSettled(
       participants.map(async ([name, participant]) => {
         try {
-          await participant.quiesce();
+          await participant.quiesce(participantContext);
         } catch (error) {
           throw new ProfileActivationStageError(
             "participant-failed",
@@ -1657,6 +1705,7 @@ class NativeBoundProfileEgressGate implements ProductProfileEgressGate {
       );
       if (failed) throw failed.reason;
     } finally {
+      participantContextValid = false;
       if (timer !== null) clearTimeout(timer);
     }
   }

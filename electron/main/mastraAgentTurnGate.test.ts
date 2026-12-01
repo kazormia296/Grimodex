@@ -17,10 +17,12 @@ import {
   MASTRA_AGENT_TURN_COMMANDS,
   MASTRA_AGENT_TURN_START_COMMAND,
   MASTRA_AGENT_TURN_CANCEL_COMMAND,
+  MASTRA_AGENT_TURN_ANSWER_COMMAND,
 } from "../shared/mastraAgentTurnWire.js";
-import { nativeSqlPolicyV2 } from "./d2aSqlPolicyFixture.js";
+import { nativeSqlPolicyV3 } from "./d2aSqlPolicyFixture.js";
 import {
   createMastraAgentTurnRoute,
+  type MastraAgentTurnOwnerPort,
   MASTRA_AGENT_TURN_CI_ENV_NAMES,
   MASTRA_AGENT_TURN_CI_NONCE_ENV,
   MASTRA_AGENT_TURN_CI_OWNER_TOKEN,
@@ -85,6 +87,10 @@ const TURN_ID = "0b9a2f5e-1c3d-4e6f-8a7b-9c0d1e2f3a4b";
 const START = {
   turnId: TURN_ID,
   chatSessionId: "session-1",
+  writerSessionId: "writer-session-1",
+  projectId: "project-1",
+  currentSceneId: "scene-1",
+  chatMessageId: "message-1",
   messages: [
     { role: "system", content: "You write." },
     { role: "user", content: "Continue." },
@@ -104,6 +110,21 @@ const START = {
   systemCacheSegments: null,
   systemVolatileTail: null,
   tools: [],
+  fullyInjectedIds: [],
+  loop: {
+    tokenBudget: 2000,
+    maxToolCalls: 10,
+    maxUserQuestions: 8,
+    contextWindow: 8000,
+    requestMaxOutputTokens: 4096,
+    language: "ja",
+    controlMessages: {
+      callLimitMessage: "calls",
+      tokenBudgetMessage: "tokens",
+      userQuestionLimitMessage: "questions",
+    },
+    fallbackSystem: "system",
+  },
 };
 const CANCEL = { turnId: TURN_ID };
 const ARGS: Record<string, Record<string, unknown>> = {
@@ -192,7 +213,7 @@ function status(restricted: boolean) {
     restricted,
     handlesInvalidated: restricted,
     inFlightStopped: true,
-    sqlPolicy: nativeSqlPolicyV2(),
+    sqlPolicy: nativeSqlPolicyV3(),
   };
 }
 
@@ -215,6 +236,7 @@ async function rig(
     restricted?: boolean;
     launch?: MastraAgentTurnLaunch;
     wrapGate?: (gate: ProfileEgressGate) => ProfileEgressGate;
+    owner?: MastraAgentTurnOwnerPort;
   } = {},
 ): Promise<Rig> {
   mocks.handlers.clear();
@@ -238,6 +260,10 @@ async function rig(
     mainOpenPrePublicationGate: record("mainOpenPrePublicationGate"),
     sendAgentMessage: record("sendAgentMessage"),
     aiAuditAppendBatch: record("aiAuditAppendBatch"),
+    openWorkspace: async (workspacePath: string) => {
+      calls.push("openWorkspace");
+      return JSON.stringify({ path: workspacePath });
+    },
   } as unknown as NapiBackendLike;
   const real = await createProfileEgressGate(backend);
   const gate = options.wrapGate ? options.wrapGate(real) : real;
@@ -262,6 +288,7 @@ async function rig(
     undefined,
     undefined,
     options.launch,
+    options.owner as never,
   );
   const handler = mocks.handlers.get(IPC.invoke) as (
     event: unknown,
@@ -473,6 +500,52 @@ describe("the journey seam's launch (DR-MP3-17)", () => {
 });
 
 describe("Main's gate", () => {
+  it("validates an answer and refuses it when there is no pending question", async () => {
+    const route = createMastraAgentTurnRoute({ open: false });
+    const valid = {
+      requestId: "0f14e45f-ceea-467e-a5d4-1b9c6d0e2f3a",
+      refusal: "authority-revoked",
+    };
+    await expect(
+      route.handlers[MASTRA_AGENT_TURN_ANSWER_COMMAND]!(valid),
+    ).resolves.toEqual({ status: "refused", reason: "no-pending" });
+    await expect(
+      route.handlers[MASTRA_AGENT_TURN_ANSWER_COMMAND]!({
+        ...valid,
+        approved: true,
+      }),
+    ).resolves.toEqual({ status: "refused", reason: "invalid" });
+  });
+
+  it("routes a parsed answer to the owner with the sending window and issued identity", async () => {
+    const answer = vi.fn(async (_context, request) => ({
+      status: "accepted",
+      requestId: request.requestId,
+    }));
+    const owner: MastraAgentTurnOwnerPort = {
+      start: async () => ({}),
+      cancel: () => ({}),
+      answer,
+    };
+    const r = await rig({ launch: activeLaunch(), owner });
+    const request = {
+      requestId: "0f14e45f-ceea-467e-a5d4-1b9c6d0e2f3a",
+      refusal: "authority-revoked",
+    };
+    expect(
+      valueOf(await r.invoke(MASTRA_AGENT_TURN_ANSWER_COMMAND, request)),
+    ).toEqual({ status: "accepted", requestId: request.requestId });
+    expect(answer).toHaveBeenCalledOnce();
+    expect(answer.mock.calls[0]![0]).toMatchObject({
+      sender: r.sender,
+      win: r.win,
+    });
+    expect(
+      r.gate.isIssuedCallerIdentity?.(answer.mock.calls[0]![0].callerIdentity),
+    ).toBe(true);
+    expect(answer.mock.calls[0]![1]).toEqual(request);
+  });
+
   it("refuses both commands with a typed gate-closed value before identity, the profile gate and any backend call", async () => {
     mocks.app.isPackaged = true;
     const r = await rig();
@@ -756,6 +829,128 @@ describe("with the gate open (3b: the checks run, a start is not run)", () => {
     expect(
       valueOf(await r.invoke(MASTRA_AGENT_TURN_CANCEL_COMMAND, CANCEL)),
     ).toEqual({ status: "ok", turnId: TURN_ID, found: false });
+  });
+
+  it("an admitted start and cancel go to the owner with the invoke's sender, window and issued identity (MP-3c)", async () => {
+    const seen: { command: string; context: unknown; request: unknown }[] = [];
+    const owner: MastraAgentTurnOwnerPort = {
+      start: async (context, request) => {
+        seen.push({ command: "start", context, request });
+        return { status: "completed", turnId: request.turnId };
+      },
+      cancel: (context, request) => {
+        seen.push({ command: "cancel", context, request });
+        return { status: "ok", turnId: request.turnId, found: true };
+      },
+      answer: async (_context, request) => ({
+        status: "accepted",
+        requestId: request.requestId,
+      }),
+    };
+    const r = await rig({ launch: activeLaunch(), owner });
+    expect(
+      valueOf(await r.invoke(MASTRA_AGENT_TURN_START_COMMAND, START)),
+    ).toEqual({ status: "completed", turnId: TURN_ID });
+    expect(
+      valueOf(await r.invoke(MASTRA_AGENT_TURN_CANCEL_COMMAND, CANCEL)),
+    ).toEqual({ status: "ok", turnId: TURN_ID, found: true });
+    expect(seen.map((entry) => entry.command)).toEqual(["start", "cancel"]);
+    const context = seen[0]!.context as {
+      sender: unknown;
+      win: unknown;
+      callerIdentity: unknown;
+    };
+    expect(context.sender).toBe(r.sender);
+    expect(context.win).toBe(r.win);
+    // The identity is the one Main issued to this sender, never one the renderer sent.
+    expect(r.gate.isIssuedCallerIdentity?.(context.callerIdentity)).toBe(true);
+    expect(seen[0]!.request).toEqual(START);
+  });
+
+  it("an owner that rejects reaches the renderer as an error envelope, not as a typed value", async () => {
+    const owner: MastraAgentTurnOwnerPort = {
+      start: () => Promise.reject(new Error("MASTRA_AGENT_TURN_ABORTED: quit")),
+      cancel: () => ({ status: "ok", turnId: TURN_ID, found: false }),
+      answer: async () => ({ status: "refused", reason: "no-pending" }),
+    };
+    const r = await rig({ launch: activeLaunch(), owner });
+    const start = await r.invoke(MASTRA_AGENT_TURN_START_COMMAND, START);
+    expect(start.ok).toBe(false);
+    if (!start.ok) expect(start.error).toContain("MASTRA_AGENT_TURN_ABORTED");
+  });
+
+  it("an invalid request never reaches the owner, and a closed gate never reaches it either", async () => {
+    const start = vi.fn(async () => ({}));
+    const cancel = vi.fn(() => ({}));
+    const owner: MastraAgentTurnOwnerPort = {
+      start,
+      cancel,
+      answer: vi.fn(async () => ({ status: "refused", reason: "no-pending" })),
+    };
+    const open = await rig({ launch: activeLaunch(), owner });
+    expect(
+      valueOf(
+        await open.invoke(MASTRA_AGENT_TURN_START_COMMAND, {
+          ...START,
+          tools: [{ name: "x" }],
+        }),
+      ),
+    ).toEqual(REFUSED("start", "invalid"));
+    expect(
+      valueOf(await open.invoke(MASTRA_AGENT_TURN_CANCEL_COMMAND, {})),
+    ).toEqual(REFUSED("cancel", "invalid"));
+    const closed = await rig({ owner });
+    expect(
+      valueOf(await closed.invoke(MASTRA_AGENT_TURN_START_COMMAND, START)),
+    ).toEqual(REFUSED("start", "gate-closed"));
+    expect(start).not.toHaveBeenCalled();
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it("the context-less handlers never reach an owner (a start is unsupported)", async () => {
+    const start = vi.fn(async () => ({}));
+    const route = createMastraAgentTurnRoute({
+      open: true,
+      owner: {
+        start,
+        cancel: vi.fn(() => ({})),
+        answer: async () => ({ status: "refused", reason: "no-pending" }),
+      },
+    });
+    expect(
+      await route.handlers[MASTRA_AGENT_TURN_START_COMMAND]!(START),
+    ).toEqual(REFUSED("start", "unsupported"));
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it("a workspace switch takes the owner's lease before Native's open and resumes it after, with the open's result (MP-3c, DR-MP3-12)", async () => {
+    const order: string[] = [];
+    const owner = {
+      start: async () => ({}),
+      cancel: () => ({}),
+      quiesceForWorkspaceSwitch: async () => {
+        order.push("lease");
+        return {
+          resume: async (success: boolean) => {
+            order.push(`resume ${success}`);
+          },
+        };
+      },
+    } as unknown as MastraAgentTurnOwnerPort;
+    const r = await rig({ launch: activeLaunch(), owner });
+    r.calls.length = 0;
+    const result = await r.invoke("open_workspace", { path: "/work/new" });
+    expect(result.ok).toBe(true);
+    // Native's open ran between the lease and its resume.
+    expect(r.calls).toContain("openWorkspace");
+    expect(order).toEqual(["lease", "resume true"]);
+    // A switch that fails resumes with false, and nothing is left closed.
+    const failing = await rig({ launch: activeLaunch(), owner });
+    order.length = 0;
+    const refused = await failing.invoke("open_workspace", { path: "" });
+    expect(refused.ok).toBe(false);
+    // An invalid path is refused before any lease: no turn is aborted for nothing.
+    expect(order).toEqual([]);
   });
 
   it("does not change what other commands see", async () => {

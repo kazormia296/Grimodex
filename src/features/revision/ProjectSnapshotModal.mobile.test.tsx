@@ -6,6 +6,7 @@ import { ProjectSnapshotModal } from "./ProjectSnapshotModal";
 
 const mocks = vi.hoisted(() => ({
   listProjectSnapshots: vi.fn(),
+  previewProjectSnapshotRestoreLoss: vi.fn(),
   restoreProjectSnapshot: vi.fn(),
   deleteProjectSnapshot: vi.fn(),
 }));
@@ -18,6 +19,10 @@ vi.mock("react-i18next", () => ({
 
 vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() },
+}));
+
+vi.mock("@/hooks/useAutoSave", () => ({
+  flushAllAutoSaves: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("@/features/editor/inlineAi/pendingGuard", () => ({
@@ -39,6 +44,7 @@ vi.mock("@/components/ui/animated-overlay", () => ({
 vi.mock("./projectSnapshotApi", () => ({
   createProjectSnapshot: vi.fn(),
   listProjectSnapshots: mocks.listProjectSnapshots,
+  previewProjectSnapshotRestoreLoss: mocks.previewProjectSnapshotRestoreLoss,
   restoreProjectSnapshot: mocks.restoreProjectSnapshot,
   deleteProjectSnapshot: mocks.deleteProjectSnapshot,
 }));
@@ -46,6 +52,10 @@ vi.mock("./projectSnapshotApi", () => ({
 describe("ProjectSnapshotModal phone confirms", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.previewProjectSnapshotRestoreLoss.mockResolvedValue({
+      structural: true,
+      lossNotices: [],
+    });
     mocks.listProjectSnapshots.mockResolvedValue([
       {
         id: "snapshot-1",

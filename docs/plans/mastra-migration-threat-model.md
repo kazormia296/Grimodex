@@ -1,10 +1,14 @@
 # Mastra 移行の脅威モデルと owner／lifecycle の表（2026-11-19 確定）
 
 - 状態：**確定（U-1、2026-11-19 にユーザーが「このまま確定」と回答）**。変更は新しい確認を要する。
+- 改訂の記録（2026-11-27、ユーザー確認済み、4c-2）：Q5 の停止通知までの窓と、会話・表示対象・model／接続先・scene の変更中も開始時の値で継続する条件を追記。
+- 改訂の記録（2026-11-21、ユーザー確認済み）：[MP-4 の判断](mastra-mp4-decisions.md)の決定 3 と回答 3 により、T13・D16・W11 と残るリスクの 1 行を足し、chat IR の文言を「IR を開ける lane まで閉（MP-4 を含む）」に揃えた。
+- 改訂の記録（2026-11-26、ユーザー確認済み）：[MP-5 の判断](mastra-mp5-decisions.md)の Q2 により、W12 を足した。
+- 改訂の記録（2026-11-29、問 45 の 2）：X10 と D10 に、発言削除時に対象会話の要約全世代を消去する条件と、手入力メモの保持を反映した。
 - 同時の回答：
   - 残るリスクのうち、次の 3 つを、旗を開ける前の受入れの条件に上げる。
     - P5(c)：tool の本文を observer と題名から絞る。
-    - X10：message の削除で、由来する OM の部分を消す。
+    - X10：message 削除時の OM の消去を確かめる。方式は 2026-11-29 の問 45 の 2 で決定した。
     - X13：実 key で、token 数の POST が起きないことを測る。実在の provider へ送る測定で、U-18 として承認された。
   - 選ばれなかった残るリスクは、開示して受け入れる。
   - 旗 L・M の新しい `PrePublicationEntry`（closed gate。開けられるのは journey の seam だけ）は、U-3 の承認に含める。
@@ -49,7 +53,7 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 | X7  | semantic recall の索引（vector の保存）          | 無し                                            | `mastra_memory_vectors`（新）       | T4、T7、T12     |
 | X8  | observer への attachment（画像・PDF）            | 利用者の provider                               | 同上（X1）                          | T12             |
 | X9  | 既存 session への OM の初回投入                  | 利用者の provider                               | `mastra_observational_memory`       | T2              |
-| X10 | message 削除後の OM・WM・索引の消去／再構築      | 利用者の provider（再構築する場合）             | OM、WM、vector                      | T2、T7          |
+| X10 | 発言削除時の OM と索引の消去、手入力 WM の保持    | 端末内                                           | OM、WM、vector                      | T2、T7          |
 | X11 | 画像 URL の直接 GET（`probe-image-size`）        | 画像 URL のホスト（第三者）                     | 無し                                | T1              |
 | X12 | core の asset download（`fetch`）                | 画像 URL のホスト                               | 無し                                | T1              |
 | X13 | provider 3 社への attachment の token 数の POST  | `api.openai.com` ほか 2 社                      | 無し                                | T1、T10         |
@@ -120,8 +124,9 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 
 - データ：**message 本文（chunk）が vector の metadata `content` に入る**（実行。S-M9）。
 - 削除：`deleteVectors({filter:{message_id:{$in:[…]}}})` は呼ばれたが、対応する vector が無く検証できなかった（実行。S-M12）。
-  **assistant の vector の message_id が storage の統合行の id と食い違い、hit が orphan になりうる**（実行。S-M9 追補。原因の確定は未了）。
-- 決定：metadata に本文が入ることを許し、削除・export・backup の範囲に含める（2026-11-18）。削除の保証は message_id の対応づけが前提（R-15、U-13）。
+  **assistant の vector の message_id が storage の統合行の id と食い違い、hit が orphan になりうる**（実行。S-M9 追補）。
+- 固定 SDK と実 Native の合成試験で、発言保存前の自動索引は対象行の照合で拒否された。保存後に SDK から索引を保存した場合は、発言行と vector の `message_id` が一致し、発言の削除で vector も消えた。履歴保存を先にしても、2 段の生成では SDK の保存用に統合した ID と索引に渡す最終段の ID が食い違い、Native が拒否した。 [計画書 MP-8](mastra-migration-plan.md#mp-8-ts-の-storagevector-adapter)
+- 決定：metadata に本文が入ることを許す（2026-11-18）。vector とその metadata は削除と自動バックアップの対象とし、作品 ZIP から除く（問 45 の 10）。削除の保証は message_id の対応づけが前提（R-15、P3）。
 - 根拠：S-M9、S-M12。
 
 **X8 observer への attachment（画像・PDF）**
@@ -136,12 +141,11 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 - 止め方：`commitActiveObservations({observedMessageIds:[全 id]})` で record を seed すると observer 呼出しは 0 回（実行。S-M5）。seed の実装は未。
 - 根拠：S-M5。
 
-**X10 message 削除後の OM・WM・索引の消去／再構築**
+**X10 発言削除時の OM と索引の消去、手入力 WM の保持**
 
-- 事実：`deleteMessages` 後も OM の `activeObservations`・`observedMessageIds`・WM が残り、adapter に OM／WM の無効化は届かない。
+- spike の結果：`deleteMessages` 後も OM の `activeObservations`・`observedMessageIds`・WM が残り、adapter に OM／WM の無効化は届かない。
   `deleteThread` では OM record は消え、WM（resource）は残る（実行。S-M12）。
-- 決定：由来する OM の部分だけ消し、再構築しない（P4）。project 削除では WM と OM を必ず消す（P3）。
-  部分削除の方式と、WM の扱いは**未設計**（R-16、U-13）。再構築の起動・取消し・終了証跡も未設計。
+- 決定（問 45 の 2）：要約済みの発言を削除した場合や、要約済みか判定できない場合は、対象会話の OM 全世代と付随するメタデータを消去する。発言が未要約と確認できた場合は OM を保持する。発言削除時は手入力の WM を保持する。消去時の要約の初期投入は行わず、残った発言を通常の観測へ渡す。project 削除は P3 に従う。
 - 根拠：S-M12、設計 §13。
 
 ### 2.3 B. 直接通信（Rust を経由しない）と、止める手当て（X11〜X20）
@@ -265,8 +269,9 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 | T8  | 配布物に、入れないと決めたコード（ee 由来）が混入する                                                                                                                                   | X16                       | P10、決定 2026-11-18（**この文書で足した**）       |
 | T9  | 会話・tool 結果に混ざる指示文が、tool の誤実行や、WM・OM を通じた永続化に使われる                                                                                                       | X1、X5                    | 設計 §5.3 の「信頼しない」、M20                    |
 | T10 | 利用者の shell の env（API key、`OM_DEBUG` など）が継承され、Mastra に使われる                                                                                                          | X13、X18                  | 設計 §5.3 の「信頼しない」                         |
-| T11 | loop が main に移ることで、製品認可（capability）と、確認済みの chat IR S1 の脅威モデルの前提が落ちる                                                                                   | -（loop 側。MP-3〜MP-6）  | 計画書 R-5、R-25（**この文書で足した**）           |
+| T11 | loop が main に移ることで、製品認可（capability）と、確認済みの chat IR S1 の脅威モデルの前提が落ちる（chat IR S1 は **IR を開ける lane まで閉（MP-4 を含む）**。再確認はその lane で行う。2026-11-21 のユーザー決定） | -（loop 側。MP-3〜MP-6）  | 計画書 R-5、R-25（**この文書で足した**）           |
 | T12 | 保存・送信の範囲の拡大が、開示と consent なしに起きる                                                                                                                                   | X1〜X8                    | P7、P8、GDX-AI-CONSENT-001（**この文書で足した**） |
+| T13 | main の agent loop が read tool のために `dbExecute` と typed read を直接呼ぶ。JS の profile gate を通らず、unrestricted では Native に read-only の強制も workspace の pin も無い。read が書込みや IR の表・他の表に触れる、workspace の切替をまたいで読む | -（loop 側。MP-4） | [MP-4 の判断](mastra-mp4-decisions.md)の決定 3、回答 3（**2026-11-21 に足した**） |
 
 ### 3.2 範囲外
 
@@ -275,7 +280,7 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 - Mastra Gateway（`msk_` key）の利用。使わない（D2）。
 - Web Editor の handoff。廃止済みなので考慮しない。
 
-### 3.3 必須の防御（D1〜D15）
+### 3.3 必須の防御（D1〜D16）
 
 | D   | 防御                                                                                                                                                                                                                                                                                           | 効く T  | MP                         |
 | --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | -------------------------- |
@@ -288,14 +293,15 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 | D7  | resource＝project。WM は嗜好・文体の template だけ。recall と OM は thread scope（P13）。OM の `retrieval` は off 固定。`workingMemory.agentManaged:false`（P15）                                                                                                                              | T4、T9  | 10                         |
 | D8  | ee：`@mastra/core` の ee 由来のコードは、stub と build の検査で配布物に入れない。version を上げるたびに検査する（P10）                                                                                                                                                                         | T8      | 1、3、13、計画書の第 11 節 |
 | D9  | adapter の書込み規則（P9）：`ON CONFLICT DO UPDATE`。`REPLACE` 禁止。role='signal' を除外。差し込みを user で INSERT しない（system／`context` で渡す）。`parts_json` だけ更新。別 session の id 衝突は失敗。typed refusal。新表の台帳登録（P18＝`closed`）                                    | T6      | 7、8                       |
-| D10 | 削除：message 削除で由来する OM の部分を消す（P4）。project 削除で WM・OM を必ず消す（P3）。vector は削除・export・backup の範囲                                                                                                                                                               | T7      | 11、12                     |
+| D10 | 発言削除時の OM 消去と手入力 WM の保持は X10・P4 に従う。project 削除で WM・OM・vector を消す。vector は削除と自動バックアップの対象とし、作品 ZIP から除く（P3、問 45 の 10）。                                                                                                                 | T7      | 11、12                     |
 | D11 | lifecycle：admission closure、inflight 計数、audit の terminal と Native の terminal receipt を終了証跡にする。`settled()` は証跡にしない。届かない仕事は ambiguous の audit 行で閉じる（X21、X22）                                                                                            | T5      | 3、11                      |
 | D12 | 通信の観測：packaged の main で、起動から終了まで OS 側の捕捉（P1(b)）。hook の自己試験を毎回付ける。15 分間隔の telemetry を含む長さと、終了時                                                                                                                                                | T1      | 1、3、10、13               |
-| D13 | capability の維持（one-shot、`senderId`・projectId・入力 digest の束縛）。chat IR S1 の確認済み脅威モデルの再確認（U-4(f)）                                                                                                                                                                    | T11     | 3、6                       |
+| D13 | capability の維持（one-shot、`senderId`・projectId・入力 digest の束縛）。chat IR S1 の確認済み脅威モデルの再確認（U-4(f)）は、**IR を開ける lane まで閉（MP-4 を含む）**。再確認はその lane で行い、MP-4 は静的試験で閉を固定する（2026-11-21 のユーザー決定）                                                     | T11     | 3、6                       |
 | D14 | 開示と consent（policy version・route・provider・実際の接続先に束縛）。機能ごとの on／off、`memoryModel`、WM の閲覧・編集・消去、観測の消去（P8）                                                                                                                                              | T12     | 12                         |
 | D15 | Mastra の storage は memory の domain だけ。observability・workflows・agents ほか全 domain を `false`（traces を保存しない）                                                                                                                                                                   | T4      | 8                          |
+| D16 | main の read の防御（MP-4。回答 3）：(1) 送信前の SELECT 検査（先頭が SELECT、method は `all`／`values`、params は配列。外れたら Native を呼ばない）、(2) 返りの marker が `'read'` でなければ事後に fail-closed、(3) core が参照する表の allowlist と、IR を参照しないことの静的試験、(4) read の開始の直前と await の後に `assertLive`（`profileClosed()` の 3 状態を含む）、(5) caller の timeout（legacy と同じ既存の定数を共有 module に出す。`db_execute`・`fts_search` は 10 秒、semantic 2 本は 5 分。`foreshadow_list_open_for_context` は legacy も timeout が無く、MP-4 の判断で扱う）、(6) in-flight の計数と待ち（W11） | T13 | 4（4b） |
 
-## 4. owner／lifecycle の表 W1〜W10
+## 4. owner／lifecycle の表 W1〜W11
 
 要件の正本は GDX-PRECHECK-001。表は、全 entry／start／retry／reentrant、admission closure、pending-start、active handle の所有、取消し、有限の待ち、
 実際の終了証跡、error／timeout／onClosed の所有、永続 restart state を覆う。
@@ -432,6 +438,21 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 - error／timeout／onClosed：finalizer が `quit-memory-timeout` を記録して先へ進む。残った仕事は ambiguous の audit 行として閉じる（X21）。
 - 永続 restart state：W6 の flag が残りうる。次回起動で stale 回復（M12）。
 
+**W11 main の read tool の呼出し（`dbExecute`・typed read。MP-4。2026-11-21 に足した）**
+
+- owner：main の turn owner（Turn が所有する）。
+- entry・再入：read tool の execute。1 turn の tool は直列（`toolCallConcurrency: 1` を固定。`electron/main/mastra/agentModelPolicy.ts:30-34`）。
+- admission closure：`profileClosed()`（restricted／unavailable／activating）、workspace の切替、quit、forced で closed。開始の直前に同期で `assertLive` を通す。
+- pending-start：無し（検査を通れば即呼ぶ）。
+- active handle：N-API 呼出しの Promise。owner が send とは別の counter で数える。
+- 取消し：呼出しは止められない。await の後に `forcedCause` と `assertLive` を再確認し、外れていれば結果を捨てて turn の abort に合流する。
+- 有限の待ち：D16 の (5) の対象（`db_execute`・`fts_search`・semantic 2 本）は caller の timeout。`foreshadow_list_open_for_context` は legacy も caller timeout が無いので付けず、abort との race と下の上限だけ。slot の解放と quiesce の待ちは、既存の forced の上限（`MASTRA_TURN_FORCED_BOUND_MS`＝30 秒）と quit の上限（`MASTRA_TURN_QUIT_BOUND_MS`＝5 秒。暫定。`electron/main/mastraTurnOwner.ts:68-71`）に乗せ、新しい値を置かない。
+- 終了の証跡：呼出しの返り（settle）。**slot の計数だけに使う**。永続化の終了証跡ではない（D11 の「`settled()` は証跡にしない」と区別する。read は何も永続しない）。
+- error／timeout／onClosed：owner が所有する。失敗と timeout は turn の失敗。caller の timeout は Native を止めないので、計数は settle まで残す。
+- 永続 restart state：無し（read だけ）。
+
+**W12 main→画面の保留中の問い合わせ（MP-5、Q2、2026-11-26）**：owner は main の turn owner。回答は認可に使わず、MP-5 の問い合わせ（UI 系 7 本）では Mastra 組込みの承認・suspend／resume・`resumeData` を使わない（MP-6 の write の承認は MP-6 で決める）。`ask_user` は 30 分、他の 6 本は 10 秒。Stop・強制中断（profile の制限・workspace の切替・quit）・画面の喪失で閉じ、遅い回答は捨て、再起動後に復元しない。待ちの間 turn は main と書込み行列の枠を持ち続け、workspace の切替が進まず、W9 の 30 秒上限の前提が崩れる。
+
 ### 4.2 GDX-PRECHECK-001 の項目ごとの、spike で確かめたことと未確認
 
 | 項目                              | spike で確かめたこと                                                                                                                                                                     | 未確認・未解決                                                                    |
@@ -444,7 +465,7 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 | bounded wait                      | `settled()` は 613 ms で解決した例のみ（fake）                                                                                                                                           | `T_settle`、`T_title`、`T_embed` などは未導出（記号のまま）                       |
 | 実際の終了証跡                    | `settled()` は証跡にならない（X22）。inflight 計数・audit の terminal・Native の terminal receipt が必要                                                                                 | 実 Rust での terminal receipt との結合（spike は fake backend）                   |
 | error／timeout／onClosed の所有   | 同期 observer の abort は reject せず `finishReason:"other"`（S-M6）。flag の解除は adapter の finally（設計）                                                                           | observer・reflector・題名の失敗時の Mastra の挙動（再試行・伝播）                 |
-| 永続 restart state                | process 死亡後の flag は再起動で回復し、未完の buffering の結果は失われる（S-M5）                                                                                                        | 削除後の再構築（X10）の途中で落ちた場合の state（未設計）                         |
+| 永続 restart state                | process 死亡後の flag は再起動で回復し、未完の buffering の結果は失われる（S-M5）                                                                                                        | 発言削除と OM 消去の同一トランザクションでの実行を #1306 で検証                         |
 
 ### 4.3 待ち時間の値
 
@@ -458,14 +479,17 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 
 記録済みの未確認と、決定が残した点だけを挙げる（新しい脅威は作らない）。受入れ条件に上げたものは冒頭の「同時の回答」のとおり（2026-11-19）。
 
+- **main の read は Native の read-only の強制に頼れない**（T13、D16）：unrestricted では Native の `db_execute` に read-only の強制も workspace の pin も無い（pin があるのは semantic 系だけ）。補いは JS の防御（D16）で、各層は read-only の証明ではない。2026-11-21 のユーザー確認（回答 3）で受け入れた。
 - **通信の観測の限界**（X19、X20、R-8）：hook の盲点。packaged の OS 側の捕捉（D12）で補うが、15 分間隔の telemetry、gateway、ee の bridge、`child_process` の全 call site は未確認。
 - **key ありの token 数の POST**（X13、R-9）：実測なし。止める条件を要件にしただけ。ダミー key の対照は MP-1、実 key は U-18。
 - **tool 結果の本文が、題名と同 turn の step 間の observer に入る**（X1、X4、P5(c)、R-13）：暫定で開示して許容。絞る手当てを確かめたら要件に昇格する。
-- **vector の削除の保証**（X7、R-15）：message_id の食い違いの原因は未確定。成り立たなければ U-13。
-- **OM の部分削除の方式と、WM の扱い**（X10、R-16）：未設計。決まるまで、message 削除後も OM・WM に内容が残りうる。
+- **vector の削除の保証**（X7、R-15）：履歴保存の順と、複数段の生成で統合した発言 ID の対応づけを検証する。
+- **発言削除と要約の書込みの競合**（X10、R-16）：削除済みの発言に由来する世代や付随するメタデータが、並行処理から書き戻されないことを [#1306](https://github.com/kazormia296/Grimodex/pull/1306) で確かめる。手入力の WM の保持は問 45 の 2 の決定に従う。
 - **背景仕事の取りこぼし**（X21、X22、R-17）：AbortSignal が届かない仕事は、quit で ambiguous の audit 行になりうる。件数は MP-11 で audit から数える。`T_quit` は暫定。
+- **4c-2 の停止の合図が届くまでの窓**（2026-11-27、Q5 のうち確定文書への追記を確認した部分）：workspace・project・AI policy・license の変化から cancel が main に届くまで、もう 1 回の送信か tool 呼出しが進みうる（AI policy の store の変更が DB に永続化されるまでの窓を含む。license の変化は画面の watcher だけが検知する）。Q5 のほかの時間差（DB が古い間の解除のずれ、本文を読む時点、途中の並び替えを再計算しないこと、年表の cache）は判断記録 `mastra-mp4-decisions.md` の Q5（2026-11-24 受容）にあり、この文書に足すかは旗 L を開ける前に改めて確認する。
+- **4c-2 開始時 context の継続**（2026-11-27）：会話・表示対象・model／接続先・scene の変更では停止せず、開始時の会話・model・scene で処理を続け、応答は開始時の会話へ保存する。送信の後に、より前の scene へ移ると、その scene の位置では hidden になる情報を含む応答が見える可能性がある（開示は送信時点の scene で計算する。閲覧者は作者本人）。
 - **背景仕事の失敗時の挙動**（X1、X3、X5、X6、X9、R-35）：未確認。縮退の実行の裏付けが無い（P12）。
-- **clock の増加と Graph／IR の失効**（T6、R-3）：1 turn で clock は +10（chat と NIR-1 だけなら +6）。模型の通しの値で、実 Mastra の保存回数で増える。失効への影響は未測定。閾値は緩めない。
+- **clock の増加と Graph／IR の失効**（T6、R-3）：固定 SDK と実 Native を使った合成試験で clock の増分を測定した。Graph／IR の失効率と閾値の比較は未測定。[計画書 §8.4](mastra-migration-plan.md#84-clock-と失効mp-7mp-8mp-9)
 - **adapter が模型であること**（T6、P9）：全 schema の試験は模型の adapter。製品の adapter で、MP-7・MP-8 でやり直す。
 - **並行性**（R-4）：別接続の書込み、WAL、busy、背景と前景の重なりは未測定。
 - **file 書込み**（X18、R-36）：読解のみ。実行での確認は MP-1。
@@ -478,14 +502,14 @@ Mastra の既定の送信先（google／gemini、同 provider の低価格 model
 2. actor（信頼する／しない）と、範囲外（第 1 節、第 3.2 節）。
 3. T1〜T12 に過不足がないか。**T7、T8、T11、T12 は、spike の脅威モデルに無く、この文書で足した**（第 3.1 節の「出所」）。T6 は設計 Q10 に由来する。
 4. 必須の防御 D1〜D15 を要件にすること。特に、D3（provider 名の中立。3 provider 対応で必須）、D4（URL 画像と attachment を通さない）、D11（届かない仕事は ambiguous で閉じる）。
-5. 残るリスク（第 5 節）のうち、受け入れるものと、MP の受入れ条件に昇格させるもの。特に、P5(c)（tool 本文が observer と題名に入る）、X13 の key あり、X10 の部分削除。
+5. 残るリスク（第 5 節）のうち、受け入れるものと、MP の受入れ条件に昇格させるもの。特に、P5(c)（tool 本文が observer と題名に入る）、X13 の key あり、X10 の発言削除時の消去。
 6. W 表を spike の結果で変えた点（W3 の保存の束ね方、W4・W6・W7 の取消し、W10 の `T_quit`）が、決定済み（P11、X21）の範囲に収まるか。
 7. 付随して残る点：新しい `PrePublicationEntry`（旗 L・M）が新しい authority に当たるか（計画書の第 7.1 節 U-3）。
-   chat IR S1 の確認済み脅威モデルの再確認（U-4(f)）。
+   chat IR S1 の確認済み脅威モデルの再確認（U-4(f)）は、**IR を開ける lane まで閉（MP-4 を含む）**（2026-11-21 のユーザー決定）。再確認はその lane で行う。
 
 ## 7. この文書が確認していないこと
 
 - 本物の Rust・N-API・ONNX、packaged の Electron main、Chromium 側の通信。
 - 製品の build への stub の導入（spike の枝のみ）。
 - 欄の「owner」「開示」「設定」は未実装。
-- T の ID と、D の番号は、この文書で振った。
+- T の ID と、D の番号は、この文書で振った。T13・D16・W11 は MP-4 の判断で足した（2026-11-21）。

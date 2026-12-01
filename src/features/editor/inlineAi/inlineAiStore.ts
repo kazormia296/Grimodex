@@ -2,6 +2,8 @@ import { create } from "zustand";
 import type { Editor } from "@tiptap/core";
 import type { InlineAiState, InlineAiMode } from "./inlineAiTypes";
 import type { GroupIndex } from "../tabStore";
+import { getEditorDocumentKey } from "./editorDocumentRegistry";
+import type { EncodedDocumentKey } from "../document/documentKey";
 
 interface InlineAiStoreState extends InlineAiState {
   /**
@@ -12,11 +14,11 @@ interface InlineAiStoreState extends InlineAiState {
   /**
    * このセッションを所有するエディタ。グローバル単一 store を複数エディタが
    * 共有するリニアモード (1シーン1エディタ) / 分割ビュー (2ペイン) で、diff
-   * 装飾とストリーミング中の入力ガード (InlineAIDiffPlugin) を「生成中のエディタ
-   * だけ」に効かせるための識別子。null のときはゲートしない (= 旧挙動)。
+   * 装飾と入力ガードの対象を識別する。null は旧経路のセッション。
    * 永続化対象外。
    */
   activeEditor: Editor | null;
+  activeDocumentKey: EncodedDocumentKey | null;
   /** Split-pane owner of activeEditor. Null for linear/legacy editors. */
   activeEditorGroup: GroupIndex | null;
   /**
@@ -74,6 +76,7 @@ export const useInlineAiStore = create<InlineAiStoreState>()((set, get) => ({
   ...INITIAL_STATE,
   abortController: null,
   activeEditor: null,
+  activeDocumentKey: null,
   activeEditorGroup: null,
   attentionNonce: 0,
 
@@ -113,6 +116,7 @@ export const useInlineAiStore = create<InlineAiStoreState>()((set, get) => ({
       stagingId: null,
       abortController,
       activeEditor,
+      activeDocumentKey: getEditorDocumentKey(activeEditor),
       activeEditorGroup,
       projectionKey,
     });
@@ -150,6 +154,7 @@ export const useInlineAiStore = create<InlineAiStoreState>()((set, get) => ({
       ...INITIAL_STATE,
       abortController: null,
       activeEditor: null,
+      activeDocumentKey: null,
       activeEditorGroup: null,
     });
   },

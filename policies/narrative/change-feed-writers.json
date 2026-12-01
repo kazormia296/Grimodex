@@ -93,11 +93,14 @@
         "narrative_extraction_capture_workspace_binding",
         "narrative_extraction_get_run",
         "narrative_extraction_resolve_codex_catalog_revision",
+        "narrative_extraction_codex_carryover_source",
         "narrative_extraction_is_run_resumable_for_review",
         "narrative_extraction_list_resumable_runs",
         "narrative_extraction_list_chronicle_task_resume_candidates",
         "narrative_extraction_get_run_review_bundle",
-        "narrative_extraction_get_commit_status"
+        "narrative_extraction_get_commit_status",
+        "narrative_extraction_list_scene_proposals",
+        "narrative_extraction_list_redecidable_proposals"
       ]
     }
   },
@@ -1225,6 +1228,35 @@
       "canonical": null
     },
     {
+      "id": "narrative.proposal.reapprove-applied-proposals",
+      "authorityRoute": "interpreter-projection",
+      "controls": ["proposal-revision","decision","prepared-commit","application-id","source-basis-occ","field-authority","typed-writer"],
+      "feedPolicy": "excluded",
+      "coverageStatus": "verified",
+      "reason": "The author's reapproval records a human decision for an applied proposal whose prior approval was invalidated after its Chronicle event disappeared; this is authority metadata and does not emit a domain Feed transaction.",
+      "exclusionReason": "authority-metadata",
+      "implementation": {
+        "module": "src-tauri/crates/grimodex-db/src/narrative_extraction/reapproval.rs",
+        "symbol": "narrative_extraction_reapprove_applied_proposals"
+      },
+      "routes": [
+        {
+          "surface": "electron-ipc",
+          "name": "narrative_extraction_reapprove_applied_proposals",
+          "module": "electron/shared/ipcContract.ts"
+        },
+        {
+          "surface": "napi",
+          "name": "narrative_extraction_reapprove_applied_proposals",
+          "module": "electron/native/grimodex-node/src/lib.rs"
+        }
+      ],
+      "writerIds": ["narrative.authority"],
+      "scope": "project",
+      "requiredIdentities": ["projectId"],
+      "canonical": null
+    },
+    {
       "id": "narrative.proposal.revise-and-decide",
       "authorityRoute": "interpreter-projection",
       "controls": ["proposal-revision","decision","prepared-commit","application-id","source-basis-occ","field-authority","typed-writer"],
@@ -1672,6 +1704,18 @@
       "id": "codex.tags.set.renderer",
       "authorityRoute": "human-direct",
       "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+      "authorityVariants": [
+        {
+          "authorityRoute": "human-direct",
+          "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+          "allowedCallers": ["human-ui","manual-wrapper","typed-domain-api"]
+        },
+        {
+          "authorityRoute": "import-apply",
+          "controls": ["import-policy","source-package-evidence","typed-writer","occ","change-event","change-feed"],
+          "allowedCallers": ["import-session","import-review"]
+        }
+      ],
       "feedPolicy": "required",
       "coverageStatus": "verified",
       "reason": "Codex or Snippet tag changes affect context selection and derived artifact dependencies.",
@@ -2107,7 +2151,8 @@
         "codex.entry",
         "codex.relation",
         "codex.phase",
-        "codex.detail"
+        "codex.detail",
+        "narrative.authority"
       ],
       "scope": "project",
       "requiredIdentities": [
@@ -2648,6 +2693,79 @@
         "transactionId"
       ],
       "canonical": { "origin": "renderer", "opType": "foreshadow.create" }
+    },
+    {
+      "id": "identity-correction.rule.revise.renderer",
+      "authorityRoute": "human-direct",
+      "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+      "feedPolicy": "required",
+      "coverageStatus": "verified",
+      "reason": "Rule revisions keep sensitive correction data out of Change Feed rows while invalidating by rule id.",
+      "implementation": {
+        "module": "src-tauri/crates/grimodex-db/src/identity_correction.rs",
+        "symbol": "create_rule_revision"
+      },
+      "routes": [],
+      "writerIds": ["identity-correction.rule-revision"],
+      "scope": "project",
+      "requiredIdentities": ["projectId", "requestId", "sessionId", "eventUid", "transactionId"],
+      "canonical": { "origin": "renderer", "opType": "rule.revise" }
+    },
+    {
+      "id": "identity-correction.application.extraction",
+      "authorityRoute": "interpreter-projection",
+      "controls": ["proposal-revision","decision","prepared-commit","application-id","source-basis-occ","field-authority","typed-writer","change-event","change-feed"],
+      "feedPolicy": "required",
+      "coverageStatus": "verified",
+      "reason": "Applying correction rules to extraction proposals appends review revisions and records which rule revision grounded them. The feed rows carry the application ID and kind only. Controls list the interpreter-projection route as the other staging operations do: this writer records no decision and writes nothing to canon; the human decision and the prepared commit stay with the later commit operations.",
+      "implementation": {
+        "module": "src-tauri/crates/grimodex-db/src/narrative_extraction/identity_correction_apply.rs",
+        "symbol": "identity_correction_extraction_apply"
+      },
+      "routes": [
+        {
+          "surface": "electron-ipc",
+          "name": "identity_correction_extraction_apply",
+          "module": "electron/shared/ipcContract.ts"
+        },
+        {
+          "surface": "napi",
+          "name": "identity_correction_extraction_apply",
+          "module": "electron/native/grimodex-node/src/lib.rs"
+        }
+      ],
+      "writerIds": ["identity-correction.application", "narrative.authority", "narrative.revision-envelope"],
+      "scope": "project",
+      "requiredIdentities": ["projectId", "requestId", "sessionId", "eventUid", "transactionId"],
+      "canonical": { "origin": "narrative", "opType": "identity-correction.application" }
+    },
+    {
+      "id": "identity-correction.application.reapply",
+      "authorityRoute": "interpreter-projection",
+      "controls": ["proposal-revision","decision","prepared-commit","application-id","source-basis-occ","field-authority","typed-writer","change-event","change-feed"],
+      "feedPolicy": "required",
+      "coverageStatus": "verified",
+      "reason": "Reapplying correction rules after an author saves, replaces or retires a rule appends review revisions to pending extraction proposals and records which rule revision grounded them. No AI is involved; the origin matches the extraction writer. Controls list the interpreter-projection route as the other staging operations do: this writer records no decision and writes nothing to canon. The feed rows carry the application ID and kind only.",
+      "implementation": {
+        "module": "src-tauri/crates/grimodex-db/src/narrative_extraction/identity_correction_reapply.rs",
+        "symbol": "identity_correction_rule_reapply"
+      },
+      "routes": [
+        {
+          "surface": "electron-ipc",
+          "name": "identity_correction_rule_reapply",
+          "module": "electron/shared/ipcContract.ts"
+        },
+        {
+          "surface": "napi",
+          "name": "identity_correction_rule_reapply",
+          "module": "electron/native/grimodex-node/src/lib.rs"
+        }
+      ],
+      "writerIds": ["identity-correction.application", "narrative.authority", "narrative.revision-envelope"],
+      "scope": "project",
+      "requiredIdentities": ["projectId", "requestId", "sessionId", "eventUid", "transactionId"],
+      "canonical": { "origin": "narrative", "opType": "identity-correction.application" }
     },
     {
       "id": "foreshadow.update.renderer",
@@ -3348,7 +3466,7 @@
       "reason":"Human/import/history/restore Chronicle event deletion uses an explicit renderer command and the shared cascade writer.",
       "implementation":{"module":"src-tauri/crates/grimodex-db/src/agent_writes.rs","symbol":"agent_event_delete_impl"},
       "routes":[{"surface":"electron-ipc","name":"event_delete","module":"electron/shared/ipcContract.ts"},{"surface":"napi","name":"event_delete","module":"electron/native/grimodex-node/src/lib.rs"}],
-      "writerIds":["chronicle.event"],"scope":"project","requiredIdentities":["projectId","requestId","sessionId","transactionId"],"canonical":{"origin":"renderer","opType":"event.delete"}
+      "writerIds":["chronicle.event","narrative.authority"],"scope":"project","requiredIdentities":["projectId","requestId","sessionId","transactionId"],"canonical":{"origin":"renderer","opType":"event.delete"}
     },
     {
       "id": "chronicle.bulk.renderer",
@@ -3364,7 +3482,7 @@
       "reason":"Human/import/history/restore Chronicle bulk mutations use an explicit renderer command and one shared transaction writer.",
       "implementation":{"module":"src-tauri/crates/grimodex-db/src/chronicle_bulk.rs","symbol":"agent_chronicle_bulk_mutate_impl"},
       "routes":[{"surface":"electron-ipc","name":"chronicle_bulk_mutate","module":"electron/shared/ipcContract.ts"},{"surface":"napi","name":"chronicle_bulk_mutate","module":"electron/native/grimodex-node/src/lib.rs"}],
-      "writerIds":["chronicle.event","tree.node"],"scope":"project","requiredIdentities":["projectId","requestId","sessionId","transactionId"],"canonical":{"origin":"renderer","opType":"chronicle.bulk"}
+      "writerIds":["chronicle.event","tree.node","narrative.authority"],"scope":"project","requiredIdentities":["projectId","requestId","sessionId","transactionId"],"canonical":{"origin":"renderer","opType":"chronicle.bulk"}
     },
     {
       "id": "chronicle.event.participants.renderer",
@@ -3729,7 +3847,8 @@
         "codex.entry",
         "codex.relation",
         "codex.phase",
-        "codex.detail"
+        "codex.detail",
+        "narrative.authority"
       ],
       "scope": "project",
       "requiredIdentities": [
@@ -3916,7 +4035,7 @@
           "module": "electron/native/grimodex-node/src/lib.rs"
         }
       ],
-      "writerIds": ["chronicle.event"],
+      "writerIds": ["chronicle.event", "narrative.authority"],
       "scope": "project",
       "requiredIdentities": [
         "projectId",
@@ -3956,7 +4075,7 @@
           "module": "electron/native/grimodex-node/src/lib.rs"
         }
       ],
-      "writerIds": ["chronicle.event", "tree.node"],
+      "writerIds": ["chronicle.event", "tree.node", "narrative.authority"],
       "scope": "project",
       "requiredIdentities": [
         "projectId",
@@ -4526,7 +4645,7 @@
           "module": "src-tauri/crates/grimodex-mcp/src/server.rs"
         }
       ],
-      "writerIds": ["chronicle.event"],
+      "writerIds": ["chronicle.event", "narrative.authority"],
       "scope": "project",
       "requiredIdentities": [
         "projectId",

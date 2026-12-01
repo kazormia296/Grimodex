@@ -114,14 +114,14 @@ import {
   listSceneEventsForProject,
 } from "@/features/chronicle/api";
 import { assembleChronicleSnapshotText } from "@/features/chronicle/chronicleSnapshot";
-import type { SceneChronicle } from "@/features/chronicle/resolveSceneAnchor";
+import {
+  collectChronicleCandidateCodexIds,
+  dropHiddenCodexFromChronicleInput,
+} from "@/../electron/shared/readDomain/features/chronicle/chronicleHiddenCodex";
 import { calendarFromRow } from "@/features/chronicle/chronicleTime";
 import { useChronicleStore } from "@/features/chronicle/chronicleStore";
-import {
-  PLOT_PHASE_TYPES,
-  type EventPrecision,
-  type PlotPhaseType,
-} from "@/db/schema";
+import { listCodexIdsHiddenFromAi } from "@/features/codex/context/codexHiddenFromAi";
+import { PLOT_PHASE_TYPES, type PlotPhaseType } from "@/db/schema";
 import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
 import { computeSceneThreadContext } from "@/features/plot-threads/sceneThreadTracks";
 import {
@@ -980,7 +980,7 @@ async function loadMapBoardMarkdown(
   }
 }
 
-async function buildChronicleSnapshotTextForScene(
+export async function buildChronicleSnapshotTextForScene(
   projectId: string,
   sceneId: string,
   treeNodes: readonly TreeNodeData[],
@@ -992,22 +992,11 @@ async function buildChronicleSnapshotTextForScene(
 ): Promise<string | undefined> {
   if (!enabled) return undefined;
   const events = await listEvents(projectId);
-  const sceneChronicle = new Map<string, SceneChronicle>();
-  for (const node of treeNodes) {
-    if (node.nodeType !== "scene") continue;
-    sceneChronicle.set(node.id, {
-      startTime: node.chronicleStartTime ?? null,
-      startMinute: node.chronicleStartMinute ?? null,
-      startGranularity: node.chronicleStartGranularity ?? "none",
-      precision: (node.chroniclePrecision ?? "exact") as EventPrecision,
-    });
-  }
-  const current = sceneChronicle.get(sceneId);
-  const currentHasDate =
-    !!current &&
-    current.startGranularity !== "none" &&
-    current.startTime != null;
-  if (events.length === 0 && !currentHasDate) return undefined;
+  if (
+    events.length === 0 &&
+    !treeNodes.some((node) => node.chronicleStartTime != null)
+  )
+    return undefined;
 
   const [participants, sceneEvents, calendarRow, relations] = await Promise.all(
     [
@@ -1017,20 +1006,47 @@ async function buildChronicleSnapshotTextForScene(
       listEventRelations(projectId),
     ],
   );
-  return assembleChronicleSnapshotText({
+  const readingOrder = computeGlobalSceneOrder([...treeNodes]);
+  const args = {
     sceneId,
     events,
     participants,
     relations,
     sceneEvents,
     calendar: calendarRow ? calendarFromRow(calendarRow) : null,
-    readingOrder: computeGlobalSceneOrder([...treeNodes]),
+    readingOrder,
+    revealSceneView: {
+      nodes: treeNodes,
+      currentSceneId: sceneId,
+      readingOrder,
+    },
     codexNames,
     sceneCodexIds,
     mentionedCodexIds,
-    sceneChronicle,
+    nodes: treeNodes,
     lang: language,
-  });
+  };
+  const entryIds = collectChronicleCandidateCodexIds(args);
+  let hidden = new Set<string>();
+  if (entryIds.length > 0) {
+    try {
+      hidden = await listCodexIdsHiddenFromAi({
+        entryIds,
+        projectId,
+        sceneId,
+      });
+    } catch (cause) {
+      debugLog.warn(
+        "ChatContextPreparation",
+        "Chronicle snapshot skipped because hidden Codex resolution failed",
+        errorDetail(cause),
+      );
+      return undefined;
+    }
+  }
+  return assembleChronicleSnapshotText(
+    dropHiddenCodexFromChronicleInput(args, hidden),
+  );
 }
 
 function snapshotPlotThreadScenes(

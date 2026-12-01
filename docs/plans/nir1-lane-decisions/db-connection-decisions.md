@@ -339,6 +339,10 @@ lease の timeout の案内文を出す画面の場所、SQLite が TRIGGER 本�
 
 **no-op の書込みの意味（PR-2 の前提）**：SQLite は同一内容の書込みをページに書かない。基点では、値が変わらない UPDATE／UPSERT は WAL に何も足さず、`data_version` も動かさない。一方、clock の trigger は行が一致する限り発火するので、**値が変わらない UPDATE でも `'*'` が進み、commit が実際に書かれる**。PR-2 で clock を鮮度の物差しにすると、基点の `data_version`／`total_changes` より「変わった」と判定する場面が増えうる（周期的な no-op の書込みがあれば失効が増える）。**この PR の範囲では、open の経路にそのような書込みは見つからなかった**（上の 2 の実測。収束した open は WAL を変えない）。ほかの経路（背景の処理、heartbeat、周期の更新など）の洗い出しは行っていない。PR-2 の設計で、周期的な no-op の書込みの洗い出しと対処（書込み側で no-op を避ける、など）を扱う。
 
+### MP-9 の匿名コピー
+
+2026-11-29 の利用者承認により、通常のバックアップ、復元前の論理コピー、移行前の snapshot に共通する `grimodex-db` の `SnapshotCopy::capture` 1 箇所で `Backup::new` を許可する。ページコピーでは原本を読み取り元としてのみ使い、書き込み先の SQLite 匿名一時 DB を毎回 `Connection::open("")` で新規作成する。未完了 Run の途中本文をこの一時 DB から消した後、`VACUUM INTO` で初めて名前付きファイルへ内容を書き出す。配布対象外の `private_fixture.rs` には、試験用ファイルの作成に限る既存の例外が別に 1 箇所ある。
+
 ## DR-DBC-5 段 1 の PR-2：鮮度の物差しを接続ごとの値から DbClock に切り替える（2026-11-12）
 
 **番号について**：`origin/master`（a067f7f7）の最大は DR-DBC-3。rusqlite の lane が同じ文書に別の DR（DR-DBC-4 の想定）を足すので、衝突を避けて「既存の最大＋2」の 5 を使う。

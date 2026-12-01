@@ -232,6 +232,7 @@ requirements:
       - agent-tool-manifest.json
       - src/features/chat/agent/toolManifest.ts
       - src/features/chat/agent/toolDefinitions.ts
+      - electron/shared/agentReadToolDefinitions.ts
       - src/features/chat/agent/appHelpTools.ts
       - src/help/helpCatalog.ts
       - src/help/helpDocs.ts
@@ -245,7 +246,45 @@ requirements:
       - src-tauri/crates/grimodex-ai/build.rs
     lightTests:
       - src/features/chat/agent/toolDefinitions.test.ts
+      - src/features/chat/agent/toolDefinitions.legacyGolden.test.ts
+      - src/features/chat/agent/agentReadToolDefinitions.drift.test.ts
+      - electron/shared/agentReadToolDefinitions.static.test.ts
       - src/features/chat/agent/toolExecutors.test.ts
+      - src/features/chat/agent/toolExecutors.legacyGolden.test.ts
+      - src/features/chat/agent/toolExecutors.legacyNativePort.test.ts
+      - src/features/chat/agent/toolExecutors.searchScenesArchived.test.ts
+      - src/features/chat/agent/readCore.mainAdapter.test.ts
+      - src/features/chat/agent/readOpenForeshadowWire.test.ts
+      - src/features/chat/agent/toolExecutors.chronicleCharacterization.test.ts
+      - src/features/chat/agent/toolExecutors.searchEventsCharacterization.test.ts
+      - src/features/chat/agent/chronicleSearchPort.test.ts
+      - src/features/chat/agent/toolExecutors.codexHidden.test.ts
+      - src/features/chat/agent/toolExecutors.codexCharacterization.test.ts
+      - src/features/chat/agent/toolExecutors.codexEntryCharacterization.test.ts
+      - src/features/chat/agent/toolExecutors.codexCalls.test.ts
+      - src/features/chat/agent/codexEntryReadContext.test.ts
+      - src/features/codex/context/codexHiddenFromAi.test.ts
+      - src/features/codex/context/codexHiddenFromAi.characterization.test.ts
+      - src/features/codex/context/codexHiddenFromAi.coreParity.test.ts
+      - electron/shared/readDomain/core/core.static.test.ts
+      - electron/shared/readDomain/core/readExecutors.test.ts
+      - electron/shared/readDomain/core/searchTools.test.ts
+      - electron/shared/readDomain/core/foreshadowTools.test.ts
+      - electron/shared/readDomain/features/foreshadow/readRows.test.ts
+      - electron/shared/readDomain/core/chronicleTools.test.ts
+      - electron/shared/readDomain/core/chronicleSearchTools.test.ts
+      - electron/shared/readDomain/core/codexTools.test.ts
+      - electron/shared/readDomain/core/codexEntryTools.test.ts
+      - electron/shared/readDomain/core/chronicleReaders.test.ts
+      - electron/shared/readDomain/core/chronicleMainContext.test.ts
+      - electron/shared/readDomain/features/chronicle/readRows.test.ts
+      - electron/shared/readDomain/core/codexVisibility.test.ts
+      - electron/shared/readDomain/core/codexMainContext.test.ts
+      - electron/shared/readDomain/features/codex/context/codexAiVisibility.test.ts
+      - electron/shared/mastraRead/tables.test.ts
+      - electron/main/mastraRead/db.test.ts
+      - electron/main/mastraRead/irClosure.static.test.ts
+      - electron/main/mastraReadParity.pipeline.spec.ts
       - src/features/chat/agent/appHelpTools.test.ts
       - src/help/helpIndex.test.ts
       - src/help/uiState.test.ts
@@ -269,6 +308,27 @@ requirements:
       - .agents/skills/rerun-sandbox-eperm/SKILL.md
       - src/features/ai-policy/policyGuard.ts
       - src/features/chat/agent/toolExecutors.ts
+      - electron/shared/readDomain/core/readExecutors.ts
+      - electron/shared/readDomain/core/treeReadTools.ts
+      - electron/shared/readDomain/core/plotThreadTools.ts
+      - electron/shared/readDomain/core/codexTagTools.ts
+      - electron/shared/readDomain/core/searchTools.ts
+      - electron/shared/readDomain/core/searchHelpers.ts
+      - electron/shared/readDomain/core/foreshadowTools.ts
+      - electron/shared/readDomain/features/foreshadow/readRows.ts
+      - electron/shared/readDomain/core/chronicleTools.ts
+      - electron/shared/readDomain/core/chronicleSearchTools.ts
+      - electron/shared/readDomain/core/chronicleReadExecutors.ts
+      - electron/shared/readDomain/core/codexTools.ts
+      - electron/shared/readDomain/core/codexReadExecutors.ts
+      - electron/shared/readDomain/core/codexEntryTools.ts
+      - electron/shared/readDomain/core/codexEntryExecutors.ts
+      - electron/shared/readDomain/core/sharedLoader.ts
+      - electron/shared/readDomain/features/chronicle/readRows.ts
+      - electron/shared/readDomain/core/sceneBody.ts
+      - electron/shared/readDomain/core/readContext.ts
+      - electron/shared/readDomain/core/readDb.ts
+      - electron/shared/readDomain/core/toolResult.ts
       - src-tauri/crates/grimodex-core/src/nir1_local_send_policy.rs
       - src-tauri/crates/grimodex-db/src/nir1_generation/project_ai_policy.rs
       - electron/native/grimodex-node/src/nir1_local_send_policy.rs
@@ -354,6 +414,7 @@ requirements:
       - scripts/product-journey-impact.test.mjs
       - electron/shared/nir1EntityRelationIpcContract.test.ts
       - electron/main/ipc.ts
+      - electron/main/agentToolInputDigest.ts
       - electron/main/profileEgress.ts
       - electron/main/d2aSqlPolicyFixture.ts
       - electron/main/devRendererUrl.ts
@@ -578,6 +639,25 @@ requirements:
       - electron/main/d2aEgressRows.pipeline.spec.ts
       - electron/main/d2aOwnDataPaths.pipeline.spec.ts
       - electron/main/d2aOwnDataRead.pipeline.spec.ts
+      - electron/main/mastraRead/db.ts
+      - electron/main/mastraRead/db.test.ts
+      - electron/main/mastraRead/errors.ts
+      - electron/main/mastraRead/nativeCall.ts
+      - electron/main/mastraRead/nativeCall.test.ts
+      - electron/main/mastraRead/typed.ts
+      - electron/main/mastraRead/typed.test.ts
+      - electron/main/mastraRead/irClosure.static.test.ts
+      - electron/main/mastraMainRead.pipeline.spec.ts
+      - electron/shared/ipcCallerTimeouts.ts
+      - electron/shared/ipcCallerTimeouts.test.ts
+      - electron/shared/mastraRead/sql.ts
+      - electron/shared/mastraRead/sql.test.ts
+      - electron/shared/mastraRead/tables.ts
+      - electron/shared/mastraRead/tables.test.ts
+      - electron/shared/mastraRead/ports.ts
+      - electron/shared/mastraRead/ports.test.ts
+      - electron/shared/mastraRead/tokenizer.ts
+      - electron/shared/mastraRead/tokenizer.testSupport.ts
       - electron/main/d2aActivation.pipeline.spec.ts
       - electron/main/profileEgressStateFile.pipeline.spec.ts
       - electron/main/profileActivation.test.ts
@@ -947,6 +1027,27 @@ requirements:
       - scripts/quality/validate-semantic-core-boundary.mjs
       - .agents/skills/adversarial-review/SKILL.md
       - src/features/chat/agent/toolExecutors.ts
+      - electron/shared/readDomain/core/readExecutors.ts
+      - electron/shared/readDomain/core/treeReadTools.ts
+      - electron/shared/readDomain/core/plotThreadTools.ts
+      - electron/shared/readDomain/core/codexTagTools.ts
+      - electron/shared/readDomain/core/searchTools.ts
+      - electron/shared/readDomain/core/searchHelpers.ts
+      - electron/shared/readDomain/core/foreshadowTools.ts
+      - electron/shared/readDomain/features/foreshadow/readRows.ts
+      - electron/shared/readDomain/core/chronicleTools.ts
+      - electron/shared/readDomain/core/chronicleSearchTools.ts
+      - electron/shared/readDomain/core/chronicleReadExecutors.ts
+      - electron/shared/readDomain/core/codexTools.ts
+      - electron/shared/readDomain/core/codexReadExecutors.ts
+      - electron/shared/readDomain/core/codexEntryTools.ts
+      - electron/shared/readDomain/core/codexEntryExecutors.ts
+      - electron/shared/readDomain/core/sharedLoader.ts
+      - electron/shared/readDomain/features/chronicle/readRows.ts
+      - electron/shared/readDomain/core/sceneBody.ts
+      - electron/shared/readDomain/core/readContext.ts
+      - electron/shared/readDomain/core/readDb.ts
+      - electron/shared/readDomain/core/toolResult.ts
       - src/features/chat/agent/chronicleWriteTools.ts
       - src/features/post-effect/api.ts
       - src/features/post-effect/canonicalize.ts
@@ -1314,6 +1415,7 @@ requirements:
       - policies/narrative/narrative-scope-relation-contract.json
       - policies/narrative/narrative-dependency-role-registry.json
       - policies/narrative/narrative-dependency-producer-registry.json
+      - policies/narrative/narrative-object-identity-declarations.json
       - policies/narrative/fixtures/dependency-role-contract.json
       - policies/narrative/fixtures/canonical-json-number-parity.json
       - policies/narrative/fixtures/narrative-ir/scope-authority-basis-v2.json
@@ -1327,6 +1429,7 @@ requirements:
       - policies/narrative/schemas/narrative-scope-authority-basis-v2.schema.json
       - policies/narrative/schemas/narrative-dependency-role-registry.schema.json
       - policies/narrative/schemas/narrative-dependency-producer-registry.schema.json
+      - policies/narrative/schemas/narrative-object-identity-declarations.schema.json
       - policies/narrative/schemas/narrative-artifact-authority.schema.json
       - policies/narrative/schemas/narrative-ir-contract.schema.json
       - policies/narrative/schemas/narrative-finding-contract.schema.json
@@ -1606,6 +1709,7 @@ requirements:
       - src/features/codex/details/presetSemanticBindings.ts
       - src/features/codex/detailPresets.ts
       - src/db/schema.ts
+      - electron/shared/readDomain/db/schema.ts
       - src-tauri/crates/grimodex-db/src/migrate.rs
       - src-tauri/crates/grimodex-db/src/project_snapshots.rs
       - src/features/revision/projectSnapshotApi.ts
@@ -1655,6 +1759,9 @@ requirements:
       - src/features/revision/projectSnapshotNative.ts
       - src/features/revision/projectSnapshotScopes.ts
       - src/db/schema.ts
+      - electron/shared/readDomain/db/schema.ts
+      - electron/shared/readDomain/features/narrative-extraction/temporal/types.ts
+      - electron/shared/readDomain/features/chronicle/eventRows.ts
       - src/lib/browser-mock.ts
       - src-tauri/crates/grimodex-core/src/workspace_schema.rs
       - src-tauri/crates/grimodex-db/src/migrate.rs
@@ -1940,6 +2047,9 @@ requirements:
       - .agents/skills/test-feature/SKILL.md
       - docs/local-ci-runner.md
       - scripts/nir1-c-query-worker-ci.sh
+      - scripts/ci-cross-os-scope.mjs
+      - scripts/ci-cross-os-scope.json
+      - scripts/ci-cross-os-scope.test.mjs
       - scripts/local-ci.mjs
       - scripts/local-ci-impact-parts.mjs
       - scripts/local-ci-quick-parts.mjs
