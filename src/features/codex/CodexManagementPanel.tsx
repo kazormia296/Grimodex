@@ -524,7 +524,7 @@ export function CodexManagementPanel({
   const [searchQuery, setSearchQuery] = useState("");
   const [isStackMode, setIsStackMode] = useState(initialStackMode);
   const [isWideMode, setIsWideMode] = useState(false);
-  // 幅は 1200px 以上。main の窓では、詳細欄の保存の後に isWideMode にする。
+  // 幅は 1200px 以上。詳細欄があれば、その保存の後に isWideMode にする。
   const [fitsWide, setFitsWide] = useState(false);
   const fitsWideRef = useRef(false);
   const [showDetail, setShowDetail] = useState(false);
