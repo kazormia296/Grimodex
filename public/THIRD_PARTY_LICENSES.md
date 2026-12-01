@@ -8527,7 +8527,7 @@ THE SOFTWARE.
 ```
 </details>
 
-### @types/d3-selection (3.0.11)
+### @types/d3-selection (3.0.12)
 
 - License: MIT
 - Repository: https://github.com/DefinitelyTyped/DefinitelyTyped
@@ -8595,7 +8595,7 @@ THE SOFTWARE.
 ```
 </details>
 
-### @types/d3-zoom (3.0.8)
+### @types/d3-zoom (3.0.9)
 
 - License: MIT
 - Repository: https://github.com/DefinitelyTyped/DefinitelyTyped
@@ -9618,7 +9618,7 @@ See the LICENSE file in the root of this repository.
 ```
 </details>
 
-### @xyflow/react (12.11.2)
+### @xyflow/react (12.12.0)
 
 - License: MIT
 - Repository: https://github.com/xyflow/xyflow
@@ -9652,7 +9652,7 @@ SOFTWARE.
 ```
 </details>
 
-### @xyflow/system (0.0.79)
+### @xyflow/system (0.0.83)
 
 - License: MIT
 - Repository: https://github.com/xyflow/xyflow
@@ -21669,6 +21669,40 @@ SOFTWARE.
 
 - License: MIT
 - Repository: https://github.com/facebook/react
+
+<details>
+<summary>License Text</summary>
+
+```
+MIT License
+
+Copyright (c) Meta Platforms, Inc. and affiliates.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+```
+</details>
+
+### use-sync-external-store (1.7.0)
+
+- License: MIT
+- Repository: https://github.com/react/react
 
 <details>
 <summary>License Text</summary>
