@@ -928,7 +928,8 @@
         "copyReadonly": "Read-only",
         "copyPolicy": "Per policy (writable)",
         "copySuccess": ".mcp.json copied to clipboard",
-        "copyFail": "Failed to get MCP config (is a workspace open?)"
+        "copyFail": "Failed to get MCP config (is a workspace open?)",
+        "authorEventNote": "An external AI connected to “This project” with “Per policy (writable)” can also overwrite Chronicle events you wrote, without asking you. An all-projects connection cannot."
       },
       "provider": "Provider",
       "ollamaLocal": "Ollama (local)",

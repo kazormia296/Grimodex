@@ -9116,7 +9116,12 @@ fn agent_event_update_with_request_and_authority_impl(
                 );
                 anyhow::bail!("NEX_EVENT_UPDATE_NO_CHANGE: event update must change at least one field");
             }
-            let (approved, mcp_override_paths) = if is_interactive || mcp_exemption.is_some() {
+            // An MCP call without an exemption (an all-projects connection) is refused on the
+            // same author fields, including the reveal Scene of an author event (F1, M2).
+            let (approved, mcp_override_paths) = if is_interactive
+                || mcp_exemption.is_some()
+                || payload.surface.as_deref() == Some("mcp")
+            {
                 let touched: Vec<_> = authority_paths
                     .iter()
                     .map(|path| AgentEventWriteProbeField {

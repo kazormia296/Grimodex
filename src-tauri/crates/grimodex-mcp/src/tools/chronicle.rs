@@ -2902,6 +2902,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn update_event_all_projects_cannot_set_the_reveal_scene_of_an_author_event() {
+        use serde_json::json;
+
+        let server = make_server_with_scope(false, true);
+        seed_scene(&server, "p1", "reveal-scene");
+        seed_event(&server, "p1", "author-reveal", "Author", "a0");
+        seed_event(&server, "p1", "ai-reveal", "Generated", "a1");
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE events SET start_time = 5, start_granularity = 'day';
+             DELETE FROM narrative_field_authority WHERE field_path = '/revealSceneId';
+             UPDATE narrative_field_authority SET owner_kind = 'ai';
+             UPDATE narrative_field_authority SET owner_kind = 'human'
+              WHERE entity_id = 'author-reveal' AND field_path = '/title';",
+            )
+            .unwrap();
+        let before = event_write_counts(&server);
+        let input = |event: &str, request: &str| {
+            serde_json::from_value(json!({
+                "request_id": request, "event_id": event, "base_version": 0,
+                "reveal_scene_id": "reveal-scene",
+            }))
+            .unwrap()
+        };
+
+        let error = update_event(&server, input("author-reveal", "reveal-author"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, "internal error");
+        assert_eq!(
+            scalar(
+                &server,
+                "SELECT version = 0 AND reveal_scene_id IS NULL FROM events WHERE id = ?1",
+                "author-reveal"
+            ),
+            1
+        );
+        assert_eq!(event_write_counts(&server), before);
+
+        // An event whose fields are all AI-owned is not an author event.
+        update_event(&server, input("ai-reveal", "reveal-ai"))
+            .await
+            .unwrap();
+        assert_eq!(
+            scalar(
+                &server,
+                "SELECT reveal_scene_id = 'reveal-scene' FROM events WHERE id = ?1",
+                "ai-reveal"
+            ),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn update_event_pinned_override_is_project_bound_and_respects_locks() {
         use grimodex_db::agent_writes::agent_event_update_with_request_impl;
         use serde_json::json;
