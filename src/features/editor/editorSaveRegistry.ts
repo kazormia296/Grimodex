@@ -12,13 +12,27 @@ import {
   type EditorInstanceId,
 } from "./document/documentKey";
 import type { LoadedEditorBinding } from "./document/types";
+import type { Lineage } from "./document/splitLineage";
+import type { ForeshadowRow } from "@/features/foreshadow/types";
 
-type SaveHandler = () => Promise<void>;
+type SaveHandler = (canSaveBeforeInlineAi?: () => boolean) => Promise<void>;
 type DiscardHandler = () => void;
 type DocumentReference = string | DocumentKey;
+/** 分割の相手が版を進めてよいか判定するための、tree の本文の保存の付記。 */
+export interface PersistedPeerContext {
+  /** 保存の前の版。 */
+  baseVersion: number | undefined;
+  /** 保存した本文の回数表。本文を取るのと同じ同期区間で取る。 */
+  lineage: Lineage;
+  /** 保存した本文（送り手の schema の文書）。 */
+  savedDoc: { toJSON(): object };
+  /** 保存後の伏線の版。相手の印の版を進める。 */
+  foreshadowRows?: readonly ForeshadowRow[];
+}
 type PersistedBindingHandler = (
   binding: LoadedEditorBinding,
   persistedContent?: object,
+  context?: PersistedPeerContext,
 ) => void;
 export interface EditorRecoveryDraft {
   documentId: string;
@@ -389,12 +403,13 @@ export function announcePersistedBinding(
   originInstanceId: EditorInstanceId,
   binding: LoadedEditorBinding,
   persistedContent?: object,
+  context?: PersistedPeerContext,
 ): void {
   const bucket = persistedBindingHandlers.get(encodeDocumentKey(documentKey));
   if (!bucket) return;
   for (const [instanceId, handler] of bucket) {
     if (instanceId !== originInstanceId) {
-      handler(binding, persistedContent);
+      handler(binding, persistedContent, context);
     }
   }
 }
@@ -410,10 +425,22 @@ export async function saveScene(nodeId: string): Promise<void> {
 }
 
 /** Save only instances that display the exact canonical document. */
-export async function saveDocument(key: DocumentKey): Promise<void> {
+export async function saveDocument(
+  key: DocumentKey,
+  canSaveBeforeInlineAi?: () => boolean,
+): Promise<void> {
   const bucket = handlers.get(encodeDocumentKey(key));
   if (!bucket) return;
-  await Promise.all([...bucket.handlers.values()].map((fn) => fn()));
+  if (!canSaveBeforeInlineAi) {
+    await Promise.all([...bucket.handlers.values()].map((fn) => fn()));
+    return;
+  }
+  const results = await Promise.allSettled(
+    [...bucket.handlers.values()].map(async (fn) => fn(canSaveBeforeInlineAi)),
+  );
+  for (const result of results) {
+    if (result.status === "rejected") throw result.reason;
+  }
 }
 
 /** Save every mounted variant of one entity without crossing document kinds. */
@@ -441,6 +468,23 @@ export async function saveDocumentsForKind(
     for (const fn of bucket.handlers.values()) pending.push(fn());
   }
   await Promise.all(pending);
+}
+
+/**
+ * Whether an editor that saveScene(nodeId) can flush is still dirty. Detail
+ * fields that mark themselves dirty without a save handler are not counted.
+ */
+export function hasDirtyRegisteredEditor(
+  nodeId: string,
+  dirtyEditorInstances: Readonly<Record<string, ReadonlySet<string>>>,
+): boolean {
+  return [...handlers].some(
+    ([encoded, bucket]) =>
+      bucket.documentId === nodeId &&
+      [...bucket.handlers.keys()].some((instanceId) =>
+        dirtyEditorInstances[encoded]?.has(instanceId),
+      ),
+  );
 }
 
 /**

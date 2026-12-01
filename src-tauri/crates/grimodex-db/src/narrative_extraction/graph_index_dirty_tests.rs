@@ -1500,12 +1500,15 @@ fn feed_writers_in(files: &[(String, String)]) -> (BTreeMap<String, usize>, BTre
     let mut scene_builders = BTreeSet::new();
     for (name, source) in files {
         let production = production_source(source);
+        // The restore-only entry (DR-SRC-8) is a feed append too: it is counted
+        // with the two public ones so project_snapshots.rs stays classified.
         let calls = production
             .matches("append_narrative_change_transaction_in_tx(")
             .count()
             + production
                 .matches("append_canonical_and_narrative_change_in_tx(")
-                .count();
+                .count()
+            + production.matches("append_snapshot_restore_in_tx(").count();
         if calls > 0 {
             callers.insert(name.clone(), calls);
         }
@@ -1519,20 +1522,30 @@ fn feed_writers_in(files: &[(String, String)]) -> (BTreeMap<String, usize>, BTre
     (callers, scene_builders)
 }
 
-/// The production feed append callers per file (both append functions).
-const FEED_APPEND_CALLERS: [(&str, usize); 22] = [
+/// The production feed append callers per file (the two public append
+/// functions and the crate-private restore entry).
+///
+/// The count is of occurrences of the three names followed by `(`, so for
+/// `change_feed.rs` it is the three definitions (before the restore entry it
+/// was two definitions plus the one call the canonical entry made to the
+/// narrative one; the bodies now call the private `*_with_mode_*` helpers).
+/// `change_feed.rs` is the writer's own file, kept here as a fixed number so a
+/// new entry or call inside it is noticed.
+const FEED_APPEND_CALLERS: [(&str, usize); 24] = [
     ("agent_writes.rs", 4),
     ("chronicle.rs", 2),
     ("chronicle_bulk.rs", 1),
     ("codex_writes.rs", 1),
     ("domain_writes.rs", 7),
     ("foreshadow.rs", 1),
+    ("identity_correction.rs", 1),
     ("import/commit.rs", 1),
     ("integrity.rs", 1),
     ("map_writes.rs", 1),
     ("migrate.rs", 1),
     ("narrative_extraction/change_feed.rs", 3),
     ("narrative_extraction/commit.rs", 1),
+    ("narrative_extraction/identity_correction_apply.rs", 1),
     ("narrative_extraction/mod.rs", 1),
     ("narrative_extraction/scene_body_declaration/writer.rs", 1),
     ("narrative_extraction/scene_scope.rs", 2),
@@ -1614,4 +1627,19 @@ fn x15_feed_writer_scan_detects_unlisted_callers() {
     let (callers, _) = feed_writers_in(&files);
     assert_eq!(callers.get("new_writer.rs"), Some(&1));
     assert_eq!(callers.get("narrative_extraction/mod.rs"), Some(&1));
+}
+
+#[test]
+fn renderer_authority_context_bypass_is_scoped_to_identity_correction() {
+    let callers: BTreeSet<String> = production_files()
+        .into_iter()
+        .filter(|(_, source)| {
+            production_source(source).contains("without_renderer_authority_context(")
+        })
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(
+        callers,
+        BTreeSet::from(["identity_correction.rs".to_owned()])
+    );
 }

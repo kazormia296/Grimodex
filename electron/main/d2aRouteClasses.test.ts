@@ -1,5 +1,5 @@
 // NIR-1 DA-1 ST3 (K3/2 "restricted 下の route 区分"): the five publication route
-// classes, the 39-command own-data-read ledger, the generic-SQL early
+// classes, the 45-command own-data-read ledger, the generic-SQL early
 // classification, and the Main -> Native own-data-read classification.
 //
 // The own-data-read opening is a single switch (`D2A_OWN_DATA_READ_OPEN`, true
@@ -29,7 +29,7 @@ import {
   NATIVE_CLOSED_TABLES,
   NATIVE_READ_OPEN_COLUMNS,
   NATIVE_READ_OPEN_TABLES,
-  nativeSqlPolicyV2,
+  nativeSqlPolicyV3,
 } from "./d2aSqlPolicyFixture.js";
 
 const mocks = vi.hoisted(() => ({
@@ -70,7 +70,7 @@ vi.mock("./windows.js", () => ({
 
 const { registerIpcRouter } = await import("./ipc.js");
 
-/** K3/2 "区分の構成": the 39 own-data-read commands, by group. */
+/** K3/2 "区分の構成": the 45 own-data-read commands, by group. */
 const OWN_DATA_READ_BY_GROUP = {
   search: [
     "fts_search",
@@ -97,6 +97,10 @@ const OWN_DATA_READ_BY_GROUP = {
     "foreshadow_get",
     "foreshadow_list_linked_codex",
   ],
+  identityCorrection: [
+    "identity_correction_rules_list",
+    "identity_correction_resolve_surfaces",
+  ],
   plot: ["plot_thread_list", "plot_thread_list_links"],
   lint: [
     "lint_ignore_list",
@@ -119,7 +123,13 @@ const OWN_DATA_READ_BY_GROUP = {
     "narrative_extraction_is_run_resumable_for_review",
     "narrative_extraction_list_chronicle_task_resume_candidates",
     "narrative_extraction_get_commit_status",
+    "narrative_extraction_list_scene_proposals",
+    "narrative_extraction_list_redecidable_proposals",
+    "narrative_extraction_codex_carryover_source",
     "narrative_maintenance_inbox_list",
+    "narrative_maintenance_health_summary",
+    "narrative_maintenance_stale_proposal_count",
+    "narrative_maintenance_stale_proposal_scenes",
   ],
 } as const;
 const OWN_DATA_READ_COMMANDS: readonly string[] = Object.values(
@@ -167,7 +177,7 @@ function backend(restricted: boolean, activate?: () => Promise<string>) {
     restricted,
     handlesInvalidated: restricted,
     inFlightStopped: true,
-    sqlPolicy: nativeSqlPolicyV2(),
+    sqlPolicy: nativeSqlPolicyV3(),
   };
   return {
     initializeProfileEgress: async () => JSON.stringify(status),
@@ -186,22 +196,38 @@ const ACTIVATED_STATUS = JSON.stringify({
   restricted: true,
   handlesInvalidated: true,
   inFlightStopped: true,
-  sqlPolicy: nativeSqlPolicyV2(),
+  sqlPolicy: nativeSqlPolicyV3(),
 });
 
 const DENIED = (route: string) =>
   new RegExp(`^${D2A_EGRESS_DENIED_MARKER} ${route}:`);
 
 describe("own-data-read ledger (K3/2 区分の構成)", () => {
-  it("holds exactly the 39 confirmed commands, each a real NAPI command", () => {
+  it("classifies identity correction rules list by command name", () => {
+    const command = "identity_correction_rules_list";
     const ledgers = d2aRouteLedgersForTest();
-    expect(OWN_DATA_READ_COMMANDS).toHaveLength(39);
-    expect(new Set(OWN_DATA_READ_COMMANDS).size).toBe(39);
+    expect(ledgers.ownDataRead, command).toContain(command);
+    expect(ledgers.internal, command).not.toContain(command);
+    expect(route(command), command).toBe("own-data-read");
+  });
+
+  it("classifies identity correction surface resolution as own-data-read", () => {
+    const command = "identity_correction_resolve_surfaces";
+    const ledgers = d2aRouteLedgersForTest();
+    expect(ledgers.ownDataRead, command).toContain(command);
+    expect(ledgers.internal, command).not.toContain(command);
+    expect(route(command), command).toBe("own-data-read");
+  });
+
+  it("holds exactly the 47 confirmed commands, each a real NAPI command", () => {
+    const ledgers = d2aRouteLedgersForTest();
+    expect(OWN_DATA_READ_COMMANDS).toHaveLength(47);
+    expect(new Set(OWN_DATA_READ_COMMANDS).size).toBe(47);
     expect([...ledgers.ownDataRead].sort()).toEqual(
       [...OWN_DATA_READ_COMMANDS].sort(),
     );
     expect(Object.values(OWN_DATA_READ_BY_GROUP).map((g) => g.length)).toEqual([
-      7, 3, 9, 2, 3, 2, 6, 7,
+      7, 3, 9, 2, 2, 3, 2, 6, 13,
     ]);
     for (const command of OWN_DATA_READ_COMMANDS) {
       expect(Object.hasOwn(NAPI_COMMANDS, command), command).toBe(true);
@@ -271,12 +297,107 @@ describe("own-data-read ledger (K3/2 区分の構成)", () => {
     expect(ledgers.internal).not.toContain("chat_agent_ir_select");
   });
 
+  it("classifies the Mastra turn: start is provider-bound, cancel is stop, and answer is internal (MP-3b / MP-5a)", async () => {
+    const ledgers = d2aRouteLedgersForTest();
+    // The start sends the chat to the user's provider, like send_agent_message.
+    expect(ledgers.denied).toContain("mastra_agent_turn_start");
+    expect(route("mastra_agent_turn_start", {}, true)).toBe("old-external-ai");
+    expect(ledgers.ownDataRead).not.toContain("mastra_agent_turn_start");
+    expect(ledgers.nir1Publication).not.toContain("mastra_agent_turn_start");
+    expect(ledgers.internal).not.toContain("mastra_agent_turn_start");
+    expect(ledgers.stop).not.toContain("mastra_agent_turn_start");
+    // The cancel is in both the stop and the internal ledger, as abort_chat_stream.
+    expect(ledgers.stop).toContain("mastra_agent_turn_cancel");
+    expect(ledgers.internal).toContain("mastra_agent_turn_cancel");
+    expect(ledgers.denied).not.toContain("mastra_agent_turn_cancel");
+    expect(ledgers.internal).toContain("mastra_agent_turn_answer");
+    expect(ledgers.denied).not.toContain("mastra_agent_turn_answer");
+    expect(ledgers.stop).not.toContain("mastra_agent_turn_answer");
+    expect(ledgers.stop).toContain("abort_chat_stream");
+    expect(ledgers.internal).toContain("abort_chat_stream");
+    // The gate: restricted refuses the start and passes the cancel.
+    const gate = await createProfileEgressGate(backend(true));
+    const callerIdentity = gate.issueCallerIdentity(11);
+    expect(() =>
+      gate.assertInvoke("mastra_agent_turn_start", { callerIdentity }),
+    ).toThrow(DENIED("old-external-ai"));
+    expect(() =>
+      gate.assertInvoke("mastra_agent_turn_cancel", { callerIdentity }),
+    ).not.toThrow();
+    expect(() =>
+      gate.assertInvoke("mastra_agent_turn_answer", { callerIdentity }),
+    ).not.toThrow();
+    // Unrestricted passes both.
+    const open = await createProfileEgressGate(backend(false));
+    const openIdentity = open.issueCallerIdentity(11);
+    for (const command of [
+      "mastra_agent_turn_start",
+      "mastra_agent_turn_cancel",
+      "mastra_agent_turn_answer",
+    ]) {
+      expect(() =>
+        open.assertInvoke(command, { callerIdentity: openIdentity }),
+      ).not.toThrow();
+    }
+  });
+
   it("moves the three derived-index updates to internal", () => {
     const ledgers = d2aRouteLedgersForTest();
     for (const command of DERIVED_INDEX_COMMANDS) {
       expect(ledgers.internal, command).toContain(command);
       expect(ledgers.denied, command).not.toContain(command);
       expect(route(command), command).toBe("internal");
+    }
+  });
+
+  it.each([
+    "identity_correction_rule_create",
+    "identity_correction_rule_supersede",
+    "identity_correction_rule_retire",
+  ] as const)("keeps %s internal in restricted profiles", (command) => {
+    const ledgers = d2aRouteLedgersForTest();
+    const restricted = {
+      restricted: true,
+      unavailable: false,
+      activating: false,
+      identityIssued: true,
+    } as const;
+    expect(ledgers.internal, command).toContain(command);
+    expect(route(command), command).toBe("internal");
+    expect(d2aRouteDecision("internal", restricted).allow, command).toBe(true);
+  });
+
+  it("classifies identity correction extraction application as internal", () => {
+    const command = "identity_correction_extraction_apply";
+    const ledgers = d2aRouteLedgersForTest();
+    expect(Object.hasOwn(NAPI_COMMANDS, command)).toBe(true);
+    expect(ledgers.internal, command).toContain(command);
+    expect(route(command)).toBe("internal");
+    for (const other of [
+      "denied",
+      "licenseControl",
+      "ownDataRead",
+      "nir1Publication",
+      "nir1RestrictedOnly",
+    ] as const) {
+      expect(ledgers[other], `${other} / ${command}`).not.toContain(command);
+    }
+  });
+
+  it("classifies identity correction rule reapplication as internal", () => {
+    const command = "identity_correction_rule_reapply";
+    const ledgers = d2aRouteLedgersForTest();
+    expect(Object.hasOwn(NAPI_COMMANDS, command)).toBe(true);
+    expect(ledgers.internal, command).toContain(command);
+    expect(route(command)).toBe("internal");
+    for (const other of [
+      "denied",
+      "licenseControl",
+      "ownDataRead",
+      "nir1Publication",
+      "nir1RestrictedOnly",
+    ] as const) {
+      expect(ledgers[other], `${other} / ${command}`).not.toContain(command);
     }
   });
 
@@ -695,6 +816,21 @@ describe("gate: own-data-read with the opening forced off (test seam)", () => {
 describe("gate: own-data-read with the opening on", () => {
   const open = { ownDataReadOpen: true } as const;
 
+  it("requires a Main-issued identity for identity correction rules list in restricted profiles", async () => {
+    const command = "identity_correction_rules_list";
+    const gate = await createProfileEgressGate(backend(true), open);
+    const callerIdentity = gate.issueCallerIdentity(11);
+    expect(() => gate.assertInvoke(command, {})).toThrow(
+      DENIED("own-data-read"),
+    );
+    expect(() => gate.assertInvoke(command, { callerIdentity })).not.toThrow();
+    expect(() =>
+      gate.assertInvoke(command, {
+        callerIdentity: { ...callerIdentity, callerId: "forged" },
+      }),
+    ).toThrow(DENIED("unclassified"));
+  });
+
   it("passes ledger commands and own-data SQL with a Main-issued identity", async () => {
     const gate = await createProfileEgressGate(backend(true), open);
     const callerIdentity = gate.issueCallerIdentity(11);
@@ -876,7 +1012,7 @@ describe("gate: own-data-read with the opening on", () => {
       restricted: true,
       handlesInvalidated: true,
       inFlightStopped: true,
-      sqlPolicy: nativeSqlPolicyV2({ version: 3 }),
+      sqlPolicy: nativeSqlPolicyV3({ version: 4 }),
     };
     const gate = await createProfileEgressGate(
       {

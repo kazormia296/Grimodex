@@ -398,7 +398,7 @@ test("snippet / agent foreshadow / event request IDs are idempotent through napi
     intent: null,
     notes: null,
     loadBearing: "critical",
-    secret: true,
+    secret: false,
   };
   const invalidForeshadowCaller = {
     ...foreshadow,
@@ -420,6 +420,11 @@ test("snippet / agent foreshadow / event request IDs are idempotent through napi
   assert.equal(foreshadowFirst.undoJournalId, foreshadow.requestId);
   assert.equal(foreshadowFirst.changeEventUid, foreshadow.eventUid);
   assert.notEqual(foreshadowFirst.entityId, foreshadow.requestId);
+  const foreshadowRow = await rows(
+    "SELECT secret FROM foreshadows WHERE id = ?",
+    [foreshadowFirst.entityId],
+  );
+  assert.equal(foreshadowRow[0].secret, 0);
   const foreshadowEvent = await rows(
     "SELECT payload FROM change_events WHERE event_uid = ?",
     [foreshadowFirst.changeEventUid],
@@ -444,7 +449,6 @@ test("snippet / agent foreshadow / event request IDs are idempotent through napi
     loadBearing: "critical",
     payoffConfirmed: null,
     abandoned: null,
-    secret: true,
   };
   const foreshadowUpdateResult = JSON.parse(
     await backend.agentForeshadowUpdate(foreshadowUpdate),
@@ -465,6 +469,21 @@ test("snippet / agent foreshadow / event request IDs are idempotent through napi
     "interactive-agent-command",
   );
   assert.equal(foreshadowUpdateEventPayload.authorityEvidence.validated, true);
+  const beforeSecretUpdate = await writeCounts();
+  await assert.rejects(
+    backend.agentForeshadowUpdate({
+      ...foreshadowUpdate,
+      ...canonical("agent-tool:foreshadow-update-napi-secret", "ai-apply"),
+      projectId: PROJECT,
+      sessionId: "sess-update-secret",
+      baseVersion: 1,
+      requestId: "agent-tool:foreshadow-update-napi-secret",
+      eventUid: "agent-tool:foreshadow-update-napi-secret:event",
+      secret: true,
+    }),
+    /secret is no longer supported: foreshadows cannot be hidden from the AI/,
+  );
+  assert.deepEqual(await writeCounts(), beforeSecretUpdate);
   await assert.rejects(
     backend.agentForeshadowUpdate({
       ...foreshadowUpdate,
@@ -496,6 +515,7 @@ test("snippet / agent foreshadow / event request IDs are idempotent through napi
   const event = {
     ...canonical("agent-tool:event-napi-request-1", "ai-apply"),
     eventId: "event-napi-entity-attempt-1",
+    startTime: 0,
     title: "到着",
   };
   const eventFirst = JSON.parse(await backend.agentEventCreate(event));
@@ -627,6 +647,7 @@ test("agentEventSetParticipants preserves canonical authority evidence through n
     await backend.agentEventCreate({
       ...canonical("agent-tool:participant-event", "ai-apply"),
       eventId: "participant-event-napi",
+      startTime: 0,
       title: "参加者証跡",
     }),
   );
@@ -959,4 +980,271 @@ test("agentChronicleBulkMutate: mixed selection は1 journalで原子的に往�
     chronicle_end_minute: null,
     chronicle_end_granularity: "none",
   });
+});
+
+test("版の列が無い関係の書き込みは、N-API 越しでも期待状態を照らす", async () => {
+  const agent = (requestId, payload) => ({
+    ...canonical(requestId, "ai-apply"),
+    ...payload,
+  });
+  const sceneId = "napi-expected-scene";
+  await backend.treeNodeCreate({
+    ...canonical(`tree-create:${sceneId}`, "human"),
+    id: sceneId,
+    projectId: PROJECT,
+    parentId: null,
+    nodeType: "scene",
+    title: "Expected state scene",
+    sortOrder: "z-expected",
+    content: "{}",
+  });
+  const createEvent = async (eventId) =>
+    JSON.parse(
+      await backend.agentEventCreate(
+        agent(`agent-tool:${eventId}`, {
+          eventId,
+          startTime: 0,
+          title: eventId,
+        }),
+      ),
+    );
+  const cause = await createEvent("napi-expected-cause");
+  const effect = await createEvent("napi-expected-effect");
+  const link = async () =>
+    (
+      await rows(
+        "SELECT incarnation_token FROM scene_events WHERE scene_id = ? AND event_id = ?",
+        [sceneId, cause.entityId],
+      )
+    ).map((row) => row.incarnation_token);
+  const relation = async () =>
+    (
+      await rows(
+        "SELECT COUNT(*) AS n FROM event_relations WHERE cause_event_id = ? AND effect_event_id = ?",
+        [cause.entityId, effect.entityId],
+      )
+    )[0].n;
+  const changeEvents = async () =>
+    (await rows("SELECT COUNT(*) AS n FROM change_events"))[0].n;
+  const rejects = async (call, pattern) => {
+    const before = [await link(), await relation(), await changeEvents()];
+    await assert.rejects(call, pattern);
+    assert.deepEqual(
+      [await link(), await relation(), await changeEvents()],
+      before,
+    );
+  };
+
+  const stampTarget = { sceneId, eventId: cause.entityId };
+  await rejects(
+    () =>
+      backend.agentSceneEventLink(
+        agent("agent-tool:expected-stamp-stale", {
+          ...stampTarget,
+          expected: { linkIncarnation: null, eventVersion: cause.version + 1 },
+        }),
+      ),
+    /version conflict/,
+  );
+  const stamp = agent("agent-tool:expected-stamp", {
+    ...stampTarget,
+    expected: { linkIncarnation: null, eventVersion: cause.version },
+  });
+  const stamped = await backend.agentSceneEventLink(stamp);
+  const [incarnation] = await link();
+  assert.equal(typeof incarnation, "string");
+  assert.equal(await backend.agentSceneEventLink(stamp), stamped);
+
+  const unstamp = (requestId, expected) =>
+    backend.agentSceneEventUnlink(
+      agent(requestId, { ...stampTarget, expected }),
+    );
+  await rejects(
+    () =>
+      unstamp("agent-tool:expected-unstamp-other", {
+        linkIncarnation: "not-the-approved-link",
+        eventVersion: cause.version,
+      }),
+    /version conflict/,
+  );
+  for (const [index, malformed] of [
+    {},
+    { eventVersion: cause.version },
+    { linkIncarnation: incarnation, eventVersion: cause.version, extra: 1 },
+  ].entries()) {
+    await rejects(
+      () => unstamp(`agent-tool:expected-unstamp-shape-${index}`, malformed),
+      /missing field|unknown field/,
+    );
+  }
+  await unstamp("agent-tool:expected-unstamp", {
+    linkIncarnation: incarnation,
+    eventVersion: cause.version,
+  });
+  assert.deepEqual(await link(), []);
+
+  const pair = {
+    causeEventId: cause.entityId,
+    effectEventId: effect.entityId,
+  };
+  const versions = {
+    causeVersion: cause.version,
+    effectVersion: effect.version,
+  };
+  await rejects(
+    () =>
+      backend.agentEventRelationAdd(
+        agent("agent-tool:expected-add-stale", {
+          ...pair,
+          expected: { related: true, ...versions },
+        }),
+      ),
+    /version conflict/,
+  );
+  await backend.agentEventRelationAdd(
+    agent("agent-tool:expected-add", {
+      ...pair,
+      expected: { related: false, ...versions },
+    }),
+  );
+  assert.equal(await relation(), 1);
+  await rejects(
+    () =>
+      backend.agentEventRelationRemove(
+        agent("agent-tool:expected-remove-stale", {
+          ...pair,
+          expected: {
+            related: true,
+            causeVersion: cause.version,
+            effectVersion: effect.version + 1,
+          },
+        }),
+      ),
+    /version conflict/,
+  );
+  await backend.agentEventRelationRemove(
+    agent("agent-tool:expected-remove", {
+      ...pair,
+      expected: { related: true, ...versions },
+    }),
+  );
+  assert.equal(await relation(), 0);
+
+  // expected を送らない呼び手は今のまま。
+  await backend.agentEventRelationAdd(agent("agent-tool:plain-add", pair));
+  assert.equal(await relation(), 1);
+  await backend.agentSceneEventLink(
+    agent("agent-tool:plain-stamp", stampTarget),
+  );
+  assert.equal((await link()).length, 1);
+});
+
+test("出来事の削除は、N-API 越しでも参加者・紐付け・関係の期待状態を照らす", async () => {
+  const agent = (requestId, payload) => ({
+    ...canonical(requestId, "ai-apply"),
+    ...payload,
+  });
+  const sceneId = "napi-delete-scene";
+  await backend.treeNodeCreate({
+    ...canonical(`tree-create:${sceneId}`, "human"),
+    id: sceneId,
+    projectId: PROJECT,
+    parentId: null,
+    nodeType: "scene",
+    title: "Delete expected scene",
+    sortOrder: "z-delete-expected",
+    content: "{}",
+  });
+  const codex = JSON.parse(
+    await backend.agentCodexCreate(
+      agent("agent-tool:delete-codex", {
+        entryId: "napi-delete-codex",
+        typeSlug: "character",
+        name: "participant",
+        summary: null,
+        content: "{}",
+        authorshipSpans: [],
+      }),
+    ),
+  );
+  const createEvent = async (eventId) =>
+    JSON.parse(
+      await backend.agentEventCreate(
+        agent(`agent-tool:${eventId}`, {
+          eventId,
+          startTime: 0,
+          title: eventId,
+        }),
+      ),
+    );
+  const target = await createEvent("napi-delete-target");
+  const effect = await createEvent("napi-delete-effect");
+  const withParticipant = JSON.parse(
+    await backend.agentEventSetParticipants(
+      agent("agent-tool:delete-participants", {
+        eventId: target.entityId,
+        baseVersion: target.version,
+        codexEntryIds: [codex.entityId],
+        participantRoles: [null],
+      }),
+    ),
+  );
+  await backend.agentSceneEventLink(
+    agent("agent-tool:delete-stamp", {
+      sceneId,
+      eventId: target.entityId,
+    }),
+  );
+  await backend.agentEventRelationAdd(
+    agent("agent-tool:delete-relation", {
+      causeEventId: target.entityId,
+      effectEventId: effect.entityId,
+    }),
+  );
+  const [link] = await rows(
+    "SELECT incarnation_token FROM scene_events WHERE event_id = ?",
+    [target.entityId],
+  );
+  const expected = {
+    participants: [{ codexEntryId: codex.entityId, role: null }],
+    sceneLinks: [{ sceneId, linkIncarnation: link.incarnation_token }],
+    effectEventIds: [effect.entityId],
+    causeEventIds: [],
+  };
+  const remains = async () =>
+    (
+      await rows("SELECT COUNT(*) AS n FROM events WHERE id = ?", [
+        target.entityId,
+      ])
+    )[0].n;
+  const remove = (requestId, state) =>
+    backend.agentEventDelete(
+      agent(requestId, {
+        eventId: target.entityId,
+        baseVersion: withParticipant.version,
+        expected: state,
+      }),
+    );
+
+  await assert.rejects(
+    remove("agent-tool:delete-stale", { ...expected, effectEventIds: [] }),
+    /version conflict: relations/,
+  );
+  const withoutRole = {
+    ...expected,
+    participants: [{ codexEntryId: codex.entityId }],
+  };
+  for (const [index, malformed] of [
+    {},
+    withoutRole,
+    { ...expected, extra: [] },
+  ].entries()) {
+    await assert.rejects(
+      remove(`agent-tool:delete-shape-${index}`, malformed),
+      /missing field|unknown field/,
+    );
+  }
+  assert.equal(await remains(), 1);
+  await remove("agent-tool:delete-matching", expected);
+  assert.equal(await remains(), 0);
 });

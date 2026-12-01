@@ -70,6 +70,7 @@ import {
   detectCliBinary,
   listCliModels,
   sendCliChatStream,
+  startCliChatStream,
   testCliConnection,
 } from "./cliApi";
 
@@ -167,18 +168,100 @@ describe("chat/cliApi", () => {
     expect(listeners.size).toBe(0);
   });
 
+  it.each([
+    ["end_turn", "completed"],
+    ["stopped", "stopped"],
+  ] as const)(
+    "waits for the observed CLI terminal %s after detach and Stop",
+    async (stopReason, status) => {
+      const projection = {
+        onTextDelta: vi.fn(),
+        onThinkingDelta: vi.fn(),
+        onDone: vi.fn(),
+        onError: vi.fn(),
+      };
+      const stream = await startCliChatStream(
+        { cli: "codex", prompt: "hi" },
+        auditContext,
+        projection,
+      );
+      const observed = vi.fn();
+      void stream.result.then(observed);
+      stream.detach();
+      expect(invokeMock).not.toHaveBeenCalledWith(
+        "abort_cli_chat_stream",
+        expect.anything(),
+      );
+      stream.cancel();
+      stream.cancel();
+      const next = {
+        onTextDelta: vi.fn(),
+        onThinkingDelta: vi.fn(),
+        onDone: vi.fn(),
+        onError: vi.fn(),
+      };
+      stream.subscribe(next);
+      await Promise.resolve();
+      expect(observed).not.toHaveBeenCalled();
+      expect(
+        invokeMock.mock.calls.filter(
+          ([command]) => command === "abort_cli_chat_stream",
+        ),
+      ).toHaveLength(1);
+      emit("cli:stream-chunk", { block_type: "text", delta: "still audited" });
+      emit("cli:stream-done", { stop_reason: stopReason, input_tokens: 2 });
+      emit("cli:stream-error", { message: "late" });
+      expect(await stream.result).toMatchObject({
+        status,
+        text: "still audited",
+        info: { stopReason, inputTokens: 2 },
+      });
+      expect(observed).toHaveBeenCalledOnce();
+      expect(next.onDone).toHaveBeenCalledOnce();
+      const terminal =
+        status === "completed"
+          ? vi.mocked(auditApi.completeAiAuditExecution).mock.lastCall
+          : vi.mocked(auditApi.cancelAiAuditExecution).mock.lastCall;
+      expect(terminal?.[1].metadata).toMatchObject({
+        uiDeliveryEnded: true,
+        transportAbortRequested: true,
+      });
+      expect(terminal?.[1].metadata).not.toHaveProperty(
+        "cleanupReturnedBeforeTerminalAuditDurable",
+      );
+      expect(projection.onTextDelta).not.toHaveBeenCalled();
+      expect(projection.onDone).not.toHaveBeenCalled();
+      expect(projection.onError).not.toHaveBeenCalled();
+      expect(auditApi.recordAiAuditPartial).toHaveBeenCalledOnce();
+      expect(auditApi.failAiAuditExecution).not.toHaveBeenCalled();
+      expect(auditApi.completeAiAuditExecution).toHaveBeenCalledTimes(
+        status === "completed" ? 1 : 0,
+      );
+      expect(auditApi.cancelAiAuditExecution).toHaveBeenCalledTimes(
+        status === "stopped" ? 1 : 0,
+      );
+    },
+  );
+
   it("invoke rejectもonErrorへ渡す", async () => {
     invokeMock.mockRejectedValueOnce(new Error("spawn failed"));
     const onError = vi.fn();
-    await sendCliChatStream({ cli: "claude", prompt: "hello" }, auditContext, {
-      onTextDelta: vi.fn(),
-      onThinkingDelta: vi.fn(),
-      onDone: vi.fn(),
-      onError,
-    });
-    await vi.waitFor(() =>
-      expect(onError).toHaveBeenCalledWith("spawn failed"),
+    const stream = await startCliChatStream(
+      { cli: "claude", prompt: "hello" },
+      auditContext,
+      {
+        onTextDelta: vi.fn(),
+        onThinkingDelta: vi.fn(),
+        onDone: vi.fn(),
+        onError,
+      },
     );
+    expect(await stream.result).toEqual({
+      status: "failed",
+      source: "transport",
+      message: "spawn failed",
+    });
+    expect(onError).toHaveBeenCalledWith("spawn failed");
   });
 
   it("Main が段 2 で合成した終端は transport の終了を観測していないと記録する（DA-2 L-6）", async () => {

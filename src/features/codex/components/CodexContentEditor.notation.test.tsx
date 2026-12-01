@@ -1,0 +1,458 @@
+// @vitest-environment happy-dom
+/**
+ * Codex の詳細欄（実物の部品と実物の TipTap）が、中央のエディタの記法を落とさないことと、
+ * 読めない本文を上書きしないことを固定する。
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, render, screen } from "@testing-library/react";
+import { Editor, type JSONContent } from "@tiptap/core";
+import { CodexContentEditor } from "./CodexContentEditor";
+import { useSceneContentStore } from "@/features/editor/sceneContentStore";
+import StarterKit from "@tiptap/starter-kit";
+import { getEditorExtensions } from "@/features/editor/extensions";
+import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
+import type { DocumentKey } from "@/features/editor/document/documentKey";
+import {
+  FIRST_TEXT,
+  NOTATION_DOC,
+  RUBY_NODE,
+  SINGLE_NOTATION_DOCS,
+  STRING_BODIES,
+  TYPED,
+  UNREADABLE_DOC,
+  normalizeDoc,
+  pressHistoryKey,
+  savedDoc,
+  typeText,
+} from "@/test-utils/detailNotationFixture";
+
+const h = vi.hoisted(() => ({ editors: [] as unknown[] }));
+
+vi.mock("@tiptap/react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@tiptap/react")>();
+  return {
+    ...actual,
+    useEditor: (config: never, deps?: never) => {
+      const editor = actual.useEditor(config, deps);
+      if (editor && !h.editors.includes(editor)) h.editors.push(editor);
+      return editor;
+    },
+  };
+});
+
+vi.mock("@/features/timelapse/recorder", () => ({
+  recordChangeEvent: vi.fn(),
+  breakTimelapseDocumentCapture: vi.fn(),
+  isTimelapseReplacementFenceActiveForDocument: vi.fn(() => false),
+  subscribeTimelapseReplacementFence: vi.fn(() => () => {}),
+}));
+
+const UNREADABLE_MESSAGE =
+  /この本文は詳細欄で表示できないため、ここでは編集できません/;
+const KEY: DocumentKey = { kind: "codex", id: "e1", phaseId: null };
+const MINI_SOURCE = 99;
+
+const settle = () =>
+  act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+
+const currentEditor = () => h.editors.at(-1) as Editor;
+
+const typeAtStart = () =>
+  act(() => {
+    currentEditor().commands.insertContentAt(1, TYPED);
+  });
+
+const send = async (content: JSONContent) => {
+  act(() => {
+    useSceneContentStore.getState().setLiveContent(KEY, content, "peer-pane");
+  });
+  await settle();
+};
+
+const docOf = (...content: JSONContent[]): JSONContent => ({
+  type: "doc",
+  content,
+});
+const para = (value: string): JSONContent => ({
+  type: "paragraph",
+  content: [{ type: "text", text: value }],
+});
+const rubyDoc = (value: string): JSONContent =>
+  docOf(para(value), { type: "paragraph", content: [RUBY_NODE] });
+
+/** DetailsTab の preview の欄の渡し方（entryId なし、写しなし）。 */
+const PREVIEW_PROPS = { entryId: undefined, liveDocumentKey: null } as const;
+
+/** この欄が sceneContentStore に出した写し。 */
+const broadcasts: object[] = [];
+let unsubscribe: () => void = () => {};
+
+function blockModified(editor: Editor): unknown {
+  let modified: unknown = "block-missing";
+  editor.state.doc.descendants((node) => {
+    if (node.type.name === "generatedProseBlock") {
+      modified = node.attrs.modified;
+    }
+  });
+  return modified;
+}
+
+async function open(
+  content: string,
+  props: Partial<Parameters<typeof CodexContentEditor>[0]> = {},
+) {
+  const saved: string[] = [];
+  const synced: string[] = [];
+  const element = (next: Partial<Parameters<typeof CodexContentEditor>[0]>) => (
+    <CodexContentEditor
+      content={content}
+      onContentChange={(value) => saved.push(value)}
+      onExternalSync={(value) => synced.push(value)}
+      entryId="e1"
+      projectId="p1"
+      {...next}
+    />
+  );
+  const view = render(element(props));
+  await settle();
+  return {
+    saved,
+    synced,
+    update: async (next: Partial<Parameters<typeof CodexContentEditor>[0]>) => {
+      view.rerender(element(next));
+      await settle();
+    },
+  };
+}
+
+beforeEach(() => {
+  h.editors.length = 0;
+  broadcasts.length = 0;
+  useSceneContentStore.getState().resetForProject();
+  unsubscribe = useSceneContentStore
+    .getState()
+    .subscribe(KEY, (content, source) => {
+      if (source === MINI_SOURCE) broadcasts.push(content);
+    });
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+});
+
+afterEach(() => {
+  unsubscribe();
+  vi.restoreAllMocks();
+});
+
+describe("詳細欄の記法", () => {
+  it.each([
+    ...SINGLE_NOTATION_DOCS,
+    ["全記法", NOTATION_DOC] as [string, JSONContent],
+  ])("%s を含む本文を開いて打っても元の内容が残る", async (_name, content) => {
+    const { saved } = await open(JSON.stringify(content));
+
+    typeAtStart();
+
+    expect(saved.length).toBeGreaterThan(0);
+    expect(savedDoc(saved.at(-1)!)).toEqual(normalizeDoc(content));
+    expect(broadcasts.length).toBeGreaterThan(0);
+    // 記法入りの本文には守りが掛からない。
+    expect(currentEditor().isEditable).toBe(true);
+    expect(screen.queryByText(UNREADABLE_MESSAGE)).toBeNull();
+  });
+
+  it("相手の写し（ルビ入り）を受けても残り、生成ブロックの手直しの印は立たない", async () => {
+    const mirrored = structuredClone(NOTATION_DOC);
+    const block = mirrored.content!.find(
+      (node) => node.type === "generatedProseBlock",
+    )!;
+    block.content = [para("相手の画面で作り直した本文")];
+    const { saved, synced } = await open(JSON.stringify(NOTATION_DOC));
+
+    await send(mirrored);
+
+    expect(synced.at(-1)).toBe(JSON.stringify(mirrored));
+    expect(saved).toEqual([]);
+    const modified = blockModified(currentEditor());
+    typeAtStart();
+    expect(savedDoc(saved.at(-1)!)).toEqual(normalizeDoc(mirrored));
+    expect(modified).toBe(false);
+  });
+
+  it("利用者が生成ブロックの中を打てば、手直しの印は立つ", async () => {
+    const { saved } = await open(JSON.stringify(NOTATION_DOC));
+    let inside = 0;
+    currentEditor().state.doc.descendants((node, pos) => {
+      if (node.type.name === "generatedProseBlock") inside = pos + 2;
+    });
+
+    act(() => {
+      currentEditor().commands.insertContentAt(inside, TYPED);
+    });
+
+    expect(blockModified(currentEditor())).toBe(true);
+    expect(saved.length).toBeGreaterThan(0);
+  });
+
+  it("Phase の preview に記法を出し、戻すと元の本文が残る", async () => {
+    const base = rubyDoc("元の本文");
+    const preview = docOf(para("開示後の本文"), {
+      type: "paragraph",
+      content: [
+        { type: "text", text: "傍点", marks: [{ type: "emphasisDots" }] },
+      ],
+    });
+    const { saved, update } = await open(JSON.stringify(base), {
+      ...PREVIEW_PROPS,
+      externalContent: JSON.stringify(preview),
+    });
+
+    expect(currentEditor().state.doc.textContent).toContain("開示後の本文");
+    await update(PREVIEW_PROPS);
+
+    typeAtStart();
+    expect(savedDoc(saved.at(-1)!)).toEqual(normalizeDoc(base));
+  });
+
+  it("青空記法の入力（ルビ・傍点・縦中横）が効く", async () => {
+    const { saved } = await open("");
+
+    act(() => {
+      typeText(
+        currentEditor(),
+        "｜親《おや》と《《傍点》》と［＃縦中横］12［＃縦中横終わり］",
+      );
+    });
+
+    const json = JSON.parse(saved.at(-1)!) as JSONContent;
+    const inline = json.content![0].content!;
+    expect(inline).toContainEqual(
+      expect.objectContaining({
+        type: "ruby",
+        attrs: { base: "親", annotation: "おや" },
+      }),
+    );
+    const marked = (name: string) =>
+      inline.find((node) => node.marks?.some((mark) => mark.type === name))
+        ?.text;
+    expect(marked("emphasisDots")).toBe("傍点");
+    expect(marked("tcy")).toBe("12");
+  });
+});
+
+describe("読めない本文の守り", () => {
+  const raw = JSON.stringify(UNREADABLE_DOC);
+
+  const expectReadOnly = () => {
+    expect(currentEditor().isEditable).toBe(false);
+    expect(screen.getByText(UNREADABLE_MESSAGE)).toBeInTheDocument();
+  };
+
+  it("初期の本文が読めなければ、保存も写しも出さない", async () => {
+    const { saved } = await open(raw);
+
+    typeAtStart();
+
+    expect(saved).toEqual([]);
+    expect(broadcasts).toEqual([]);
+    expectReadOnly();
+  });
+
+  it("相手の写しが読めなければ、古い本文で編集させず、親には受けた生の本文を渡す", async () => {
+    const { saved, synced } = await open(JSON.stringify(rubyDoc("元の本文")));
+
+    await send(UNREADABLE_DOC);
+
+    typeAtStart();
+    expect(saved).toEqual([]);
+    expect(broadcasts).toEqual([]);
+    expect(synced.at(-1)).toBe(raw);
+    expectReadOnly();
+    // 読めない間は、当てていない古い本文を見せない。
+    expect(currentEditor().view.dom.closest("[hidden]")).not.toBeNull();
+
+    // 次の写しが読めれば、編集に戻る。
+    const readable = rubyDoc("読める本文に戻った");
+    await send(readable);
+    expect(currentEditor().view.dom.closest("[hidden]")).toBeNull();
+    expect(currentEditor().isEditable).toBe(true);
+    expect(screen.queryByText(UNREADABLE_MESSAGE)).toBeNull();
+    typeAtStart();
+    expect(savedDoc(saved.at(-1)!)).toEqual(normalizeDoc(readable));
+  });
+
+  it("Phase の preview が読めなければ保存せず、戻すと編集できる", async () => {
+    const base = rubyDoc("元の本文");
+    const { saved, update } = await open(JSON.stringify(base), {
+      ...PREVIEW_PROPS,
+      externalContent: raw,
+    });
+
+    typeAtStart();
+    expect(saved).toEqual([]);
+    expectReadOnly();
+
+    await update(PREVIEW_PROPS);
+    expect(currentEditor().isEditable).toBe(true);
+    expect(screen.queryByText(UNREADABLE_MESSAGE)).toBeNull();
+    typeAtStart();
+    expect(savedDoc(saved.at(-1)!)).toEqual(normalizeDoc(base));
+  });
+
+  it.each([
+    ["平文", "一行目の平文\n\n二行目の平文", ["一行目の平文", "二行目の平文"]],
+    ["{ で始まる壊れた JSON", "{壊れた本文", ["{壊れた本文"]],
+    ["HTML", "<p>HTML の本文</p>", ["HTML の本文"]],
+  ])(
+    "%s の本文は空にならず、打っても消えない",
+    async (_name, content, lines) => {
+      const { saved } = await open(content);
+
+      typeAtStart();
+
+      const flat = JSON.stringify(savedDoc(saved.at(-1)!));
+      for (const line of lines) expect(flat).toContain(line);
+      expect(currentEditor().isEditable).toBe(true);
+    },
+  );
+
+  it.each(STRING_BODIES)(
+    "初期の本文: $name は開いて打っても落ちない",
+    async ({ raw, kept }) => {
+      const { saved } = await open(raw);
+
+      typeAtStart();
+
+      expect(saved.at(-1)).toContain(TYPED);
+      expect(saved.at(-1)).toContain(kept);
+      expect(currentEditor().isEditable).toBe(true);
+    },
+  );
+
+  it.each(STRING_BODIES)(
+    "Phase の preview: $name は落ちず、戻した元の文字列も落ちない",
+    async ({ raw, kept }) => {
+      const { saved, update } = await open(raw, {
+        ...PREVIEW_PROPS,
+        externalContent: raw,
+      });
+      expect(JSON.stringify(currentEditor().getJSON())).toContain(kept);
+
+      await update(PREVIEW_PROPS);
+      typeAtStart();
+
+      expect(saved.at(-1)).toContain(kept);
+    },
+  );
+
+  it("空の doc は読めない本文にしない", async () => {
+    const { saved } = await open('{"type":"doc","content":[]}');
+
+    expect(currentEditor().isEditable).toBe(true);
+    expect(screen.queryByText(UNREADABLE_MESSAGE)).toBeNull();
+    act(() => {
+      currentEditor().commands.insertContent(FIRST_TEXT);
+    });
+    expect(saved.at(-1)).toContain(FIRST_TEXT);
+  });
+});
+
+describe("元に戻す", () => {
+  it("打って Mod-z で戻り、Mod-y でやり直せて、別の中央の editor は動かない", async () => {
+    const central = new Editor({
+      extensions: getEditorExtensions(),
+      content: rubyDoc("中央の本文"),
+    });
+    act(() => {
+      central.commands.insertContentAt(1, "中");
+    });
+    const centralText = central.state.doc.textContent;
+    const { saved } = await open(JSON.stringify(rubyDoc("元の本文")));
+    act(() => {
+      typeText(currentEditor(), TYPED);
+    });
+    expect(currentEditor().state.doc.textContent).toContain(TYPED);
+
+    act(() => pressHistoryKey(currentEditor(), "z"));
+    expect(savedDoc(saved.at(-1)!)).toEqual(normalizeDoc(rubyDoc("元の本文")));
+    expect(saved.at(-1)).not.toContain(TYPED);
+
+    act(() => pressHistoryKey(currentEditor(), "y"));
+    expect(saved.at(-1)).toContain(TYPED);
+    expect(central.state.doc.textContent).toBe(centralText);
+    central.destroy();
+  });
+
+  it.each([
+    ["打ってから受ける", true],
+    ["打たずに受ける", false],
+  ])(
+    "相手の写しを受けた後の Mod-z は、相手の本文を戻さない（%s）",
+    async (_name, typed) => {
+      const { saved } = await open(JSON.stringify(rubyDoc("元の本文")));
+      if (typed) {
+        act(() => {
+          typeText(currentEditor(), TYPED);
+        });
+      }
+      await send(rubyDoc("相手の本文"));
+      const savedBefore = saved.length;
+      const broadcastsBefore = broadcasts.length;
+
+      act(() => pressHistoryKey(currentEditor(), "z"));
+
+      expect(currentEditor().state.doc.textContent).toContain("相手の本文");
+      expect(saved).toHaveLength(savedBefore);
+      expect(broadcasts).toHaveLength(broadcastsBefore);
+    },
+  );
+});
+
+describe("リンク", () => {
+  it("詳細欄のリンクはクリックで開く", async () => {
+    const opened = vi.spyOn(window, "open").mockImplementation(() => null);
+    await open('<p><a href="https://example.invalid/page">参照</a></p>');
+    const view = currentEditor().view;
+    const anchor = view.dom.querySelector("a")!;
+
+    view.someProp("handleClick", (handler) =>
+      handler(view, 2, { button: 0, target: anchor } as unknown as MouseEvent),
+    );
+
+    expect(opened).toHaveBeenCalledWith(
+      "https://example.invalid/page",
+      "_blank",
+    );
+  });
+});
+
+describe("素の欄（basic）", () => {
+  it("拡張、読み方、打鍵、守りは StarterKit と帰属だけのまま", async () => {
+    const { saved } = await open(JSON.stringify(docOf(para("元の本文"))), {
+      basic: true,
+    });
+
+    expect(
+      currentEditor().extensionManager.extensions.map((e) => e.name),
+    ).toEqual(
+      new Editor({
+        extensions: [StarterKit.configure(), AuthorshipMark],
+      }).extensionManager.extensions.map((e) => e.name),
+    );
+    act(() => {
+      typeText(currentEditor(), "｜親《おや》");
+    });
+    expect(saved.at(-1)).toContain("｜親《おや》");
+  });
+
+  it.each(["平文の本文", "<p>HTML の本文</p>", "{壊れた本文"])(
+    "JSON でない %j はこれまでどおり空で開く",
+    async (content) => {
+      await open(content, { basic: true });
+
+      expect(currentEditor().state.doc.textContent).toBe("");
+      expect(currentEditor().isEditable).toBe(true);
+      expect(screen.queryByText(UNREADABLE_MESSAGE)).toBeNull();
+    },
+  );
+});

@@ -7,7 +7,13 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Editor } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
-import { dispatchDrop } from "./pickupHandlers";
+import { encodeDocumentKey } from "@/features/editor/document/documentKey";
+import { registerEditorDocument } from "@/features/editor/inlineAi/editorDocumentRegistry";
+import { createInlineAIDiffPlugin } from "@/features/editor/inlineAi/InlineAIDiffPlugin";
+import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
+import { useProjectStore } from "@/features/project/projectStore";
+import { dispatchDrop, pickupAndDispatch } from "./pickupHandlers";
+import { useTrashBinStore } from "./trashBinStore";
 import {
   useFocusedContentEditorStore,
   getFocusedEditor,
@@ -15,11 +21,13 @@ import {
 import type { DropTarget } from "@/store/dropTargetRegistry";
 import type { TrashItemData } from "./types";
 
-const { restoreStructuralTrashItemMock } = vi.hoisted(() => ({
+const { restoreStructuralTrashItemMock, deleteTrashItem } = vi.hoisted(() => ({
   restoreStructuralTrashItemMock: vi.fn(),
+  deleteTrashItem: vi.fn(),
 }));
 vi.mock("./api", () => ({
   restoreStructuralTrashItem: restoreStructuralTrashItemMock,
+  deleteTrashItem,
 }));
 
 function makeEditor(initial = "<p></p>"): Editor {
@@ -86,9 +94,64 @@ describe("dispatchDrop editor target", () => {
   });
 
   afterEach(() => {
+    useInlineAiStore.getState().reset();
     focusedEditor.destroy();
     droppedEditor.destroy();
     useFocusedContentEditorStore.getState().setCurrent(null, null);
+  });
+
+  it("keeps the original when a peer diff locks the drop target", async () => {
+    const key = encodeDocumentKey({
+      kind: "tree",
+      id: "scene",
+      storage: "database",
+    });
+    const unregisterOwner = registerEditorDocument(focusedEditor, () => key);
+    const unregisterTarget = registerEditorDocument(droppedEditor, () => key);
+    const fragment = makeFragment("削除済み");
+    useProjectStore.setState({ currentProjectId: fragment.projectId });
+    useTrashBinStore.setState({
+      activeProjectId: fragment.projectId,
+      items: new Map([[fragment.id, fragment]]),
+    });
+    const ai = useInlineAiStore.getState();
+    ai.startGeneration({
+      commandId: "test",
+      mode: "insert",
+      originalRange: null,
+      originalText: "",
+      insertPos: 1,
+      abortController: new AbortController(),
+      activeEditor: focusedEditor,
+    });
+    ai.finishGeneration("test");
+    const editor = droppedEditor;
+    editor.registerPlugin(createInlineAIDiffPlugin(editor));
+    const pickup = () =>
+      useTrashBinStore.getState().pickup(fragment.id, () =>
+        pickupAndDispatch(fragment, makeTarget("scene-editor", editor), {
+          x: 0,
+          y: 0,
+        }),
+      );
+    try {
+      await expect(pickup()).resolves.toMatchObject({
+        ok: false,
+        reason: "rejected",
+        message: expect.any(String),
+      });
+      expect(editor.getText()).toBe("");
+      expect(deleteTrashItem).not.toHaveBeenCalled();
+      expect(useTrashBinStore.getState().items.get(fragment.id)).toBe(fragment);
+      ai.reset();
+      await expect(pickup()).resolves.toMatchObject({ ok: true });
+      expect(editor.getText()).toBe("削除済み");
+      expect(deleteTrashItem).toHaveBeenCalledWith(fragment.id);
+      expect(useTrashBinStore.getState().items.has(fragment.id)).toBe(false);
+    } finally {
+      unregisterOwner();
+      unregisterTarget();
+    }
   });
 
   it("inserts into target.getEditor() editor, not the focused one", async () => {

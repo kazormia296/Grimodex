@@ -1,8 +1,11 @@
 import { useMemo } from "react";
+import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import { CodexExtractionEvidencePane } from "./CodexExtractionEvidencePane";
 import { CodexRelationEditor } from "./CodexRelationEditor";
 import { CodexRelationProposalCard } from "./CodexRelationProposalCard";
 import { decideCodexStructureProposal } from "./codexStructureExtractionApi";
+import { isCodexStructureSourceStale } from "./codexStructureSaveFailure";
 import {
   reviseCodexStructureRelation,
   swapCodexStructureRelationEndpoints,
@@ -32,6 +35,14 @@ export function CodexRelationProposalReview({
   onEvidenceClick,
   boundToStore = true,
 }: CodexRelationProposalReviewProps) {
+  const { t } = useTranslation();
+  const reportSaveFailure = (error: unknown) => {
+    toast.error(
+      isCodexStructureSourceStale(error)
+        ? t("codex.structureReview.sourceStale")
+        : t("codex.structureReview.relationReview.saveFailed"),
+    );
+  };
   const storeProjection = useCodexStructureExtractionStore((s) => s.projection);
   const storeSelected = useCodexStructureExtractionStore(
     (s) => s.selectedRelationProposalId,
@@ -40,7 +51,10 @@ export function CodexRelationProposalReview({
     (s) => s.selectRelationProposal,
   );
 
-  const proposals = proposalsProp ?? storeProjection?.relationProposals ?? [];
+  const proposals = useMemo(
+    () => proposalsProp ?? storeProjection?.relationProposals ?? [],
+    [proposalsProp, storeProjection?.relationProposals],
+  );
   const selectedProposalId =
     selectedProp !== undefined
       ? selectedProp
@@ -69,20 +83,20 @@ export function CodexRelationProposalReview({
       <div className="flex max-h-80 flex-col border-b border-border md:border-b-0 md:border-r">
         <div className="flex items-center justify-between gap-2 border-b border-border px-2 py-1.5">
           <span className="text-xs font-medium text-foreground">
-            Relation Proposal
+            {t("codex.structureReview.relationReview.title")}
           </span>
           <span
             className="text-[10px] text-muted-foreground"
             data-testid="codex-relation-bulk-approve-disabled"
-            title="v1 では Relation の一括承認は無効です"
+            title={t("codex.structureReview.relationReview.bulkApproveTitle")}
           >
-            一括承認なし
+            {t("codex.structureReview.relationReview.noBulkApprove")}
           </span>
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto">
           {proposals.length === 0 ? (
             <p className="px-3 py-3 text-xs text-muted-foreground">
-              抽出できる Relation が見つかりませんでした。
+              {t("codex.structureReview.relationReview.noRelations")}
             </p>
           ) : (
             proposals.map((proposal) => (
@@ -97,7 +111,7 @@ export function CodexRelationProposalReview({
                     proposalId: proposal.proposalId,
                     status,
                     kind: "relation",
-                  });
+                  }).catch(reportSaveFailure);
                 }}
               />
             ))
@@ -106,10 +120,12 @@ export function CodexRelationProposalReview({
       </div>
 
       <div className="flex max-h-80 min-w-0 flex-col gap-3 overflow-y-auto px-3 py-2">
-        <span className="text-xs font-medium text-foreground">詳細</span>
+        <span className="text-xs font-medium text-foreground">
+          {t("codex.structureReview.relationReview.details")}
+        </span>
         {!selected ? (
           <p className="text-xs text-muted-foreground">
-            提案を選択してください
+            {t("codex.structureReview.relationReview.selectProposal")}
           </p>
         ) : (
           <>
@@ -122,12 +138,12 @@ export function CodexRelationProposalReview({
                     void reviseCodexStructureRelation({
                       proposalId: selected.proposalId,
                       patch,
-                    })
+                    }).catch(reportSaveFailure)
                   }
                   onSwapEndpoints={() =>
                     void swapCodexStructureRelationEndpoints({
                       proposalId: selected.proposalId,
-                    })
+                    }).catch(reportSaveFailure)
                   }
                 />
               )}
@@ -136,7 +152,7 @@ export function CodexRelationProposalReview({
                 className="text-[10px] text-muted-foreground"
                 data-testid="codex-relation-applied-readonly"
               >
-                適用済みのため編集できません
+                {t("codex.structureReview.relationReview.appliedReadonly")}
               </p>
             )}
             {!selected.application &&
@@ -145,7 +161,9 @@ export function CodexRelationProposalReview({
                   className="text-[10px] text-muted-foreground"
                   data-testid="codex-relation-already-satisfied-readonly"
                 >
-                  既存Relationと一致するため編集できません
+                  {t(
+                    "codex.structureReview.relationReview.alreadySatisfiedReadonly",
+                  )}
                 </p>
               )}
             <CodexExtractionEvidencePane

@@ -1,7 +1,11 @@
 import type { BrowserMock } from "./browser-mock";
-import { enqueueIpc } from "./ipcQueue";
+import { enqueueIpc, enqueueTrackedMutationIpc } from "./ipcQueue";
 import { electronBridge, isElectron } from "./shell";
 import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
+import {
+  AI_IPC_TIMEOUT_MS,
+  IPC_TIMEOUT_MS,
+} from "@/../electron/shared/ipcCallerTimeouts";
 export type { BrowserMock };
 
 /** Check at call time, not module-load time, to avoid race with Tauri bridge injection. */
@@ -15,8 +19,6 @@ export function isTauri(): boolean {
  * 分岐順は isTauri → isElectron → browser-mock。
  */
 export { isElectron } from "./shell";
-
-const IPC_TIMEOUT_MS = 10_000;
 
 const D2A_EGRESS_DENIED_MARKER = "D2A_EGRESS_DENIED:";
 
@@ -51,8 +53,9 @@ export function isD2aEgressDenied(error: unknown): boolean {
   return false;
 }
 
-/** AI inference can take several minutes on local hardware (Ollama etc.) */
-const AI_IPC_TIMEOUT_MS = 300_000; // 5 minutes
+// IPC_TIMEOUT_MS (10 s) and AI_IPC_TIMEOUT_MS (5 min, AI inference on local
+// hardware) come from the shared module, which Electron main's read port uses
+// too (MP-4b, DR-MP4-4). The values are unchanged.
 /**
  * Caller timeout of `chat_agent_ir_select` (chat IR, DR-CHATIR-S1-3). Longer
  * than the longest end of a Native call: its 10 s deadline plus one inference
@@ -74,6 +77,8 @@ export type IpcInvokeErrorCode =
   | "IPC_DERIVED_CANCELLED"
   | "IPC_MUTATION_CANCELLED"
   | "IPC_TIMEOUT"
+  /** A history replay was rolled back because approvals could not be revoked. */
+  | "NEX_EXISTENCE_SYNC_FAILED"
   | "UNKNOWN";
 
 export type IpcInvokeOutcome = "failed" | "unknown";
@@ -159,6 +164,9 @@ function classifyLegacyIpcError(message: string): IpcInvokeFailureInfo {
   if (message.includes("WORKSPACE_QUARANTINED")) {
     return { ...base, code: "WORKSPACE_QUARANTINED", retryable: false };
   }
+  if (message.includes("NEX_EXISTENCE_SYNC_FAILED:")) {
+    return { ...base, code: "NEX_EXISTENCE_SYNC_FAILED", retryable: true };
+  }
   if (/No workspace is open/i.test(message)) {
     return { ...base, code: "NO_WORKSPACE_OPEN", retryable: true };
   }
@@ -239,12 +247,17 @@ const READ_ONLY_COMMAND_TIMEOUTS = new Map<string, number>([
   ["nir1_evidence_qualify", IPC_TIMEOUT_MS],
   ["nir1_pack_context", IPC_TIMEOUT_MS],
   ["nir1_entity_relation_revision_read", IPC_TIMEOUT_MS],
+  ["nir1_entity_relation_approved_codex_filter", IPC_TIMEOUT_MS],
   ["nir1_entity_relation_revision_read_current", IPC_TIMEOUT_MS],
   ["nir1_entity_relation_revision_restore", IPC_TIMEOUT_MS],
+  ["nir1_change_review_read", IPC_TIMEOUT_MS],
   // chat IR (DR-CHATIR-S1-3): a read lane with a caller timeout. Left out, the
   // command would be a mutation: no timeout, and a hold on the workspace
   // switch and close quiescence. The route itself is closed (S1-A).
   ["chat_agent_ir_select", CHAT_AGENT_IR_TIMEOUT_MS],
+  // The Mastra start settles when the whole turn does, so it is a mutation with
+  // no caller timeout. Answer and cancel use the tracked turn-control lane below
+  // to bypass queue slots while remaining visible to lifecycle drains.
   // CB-3: the author's screen reads a Scene's declaration state. It must not
   // wait behind a declare (a confirmation dialog of up to 60 s) in the
   // mutation queue.
@@ -558,9 +571,61 @@ export async function emit<T = unknown>(
   window.dispatchEvent(new CustomEvent(event, { detail: payload }));
 }
 
-export async function invoke<T = unknown>(
+type MastraAgentTurnControlCommand =
+  | "mastra_agent_turn_answer"
+  | "mastra_agent_turn_cancel";
+
+export function invokeMastraAgentTurnControl<T = unknown>(
+  cmd: MastraAgentTurnControlCommand,
+  args?: Record<string, unknown>,
+): Promise<T> {
+  return invokeCommand<T>(cmd, args, true);
+}
+
+interface IpcDispatchGuard<T> {
+  allow: () => boolean;
+  cancelledValue: T;
+}
+
+export function invoke<T = unknown>(
   cmd: string,
   args?: Record<string, unknown>,
+  guard?: IpcDispatchGuard<T>,
+): Promise<T> {
+  return invokeCommand<T>(cmd, args, false, guard);
+}
+
+function enqueueCommand<T>(
+  cmd: string,
+  run: () => Promise<T>,
+  timeoutMs: number | null,
+  category: "mutation" | "read" | "derived",
+  pair: string | null,
+  urgentMutation: boolean,
+  guard?: IpcDispatchGuard<T>,
+): Promise<T> {
+  if (!urgentMutation) {
+    // A turn withdrawn while queued never reaches the bridge. Its local
+    // cancellation is a settled admission decision for lifecycle drains.
+    const dispatch = guard
+      ? () => (guard.allow() ? run() : Promise.resolve(guard.cancelledValue))
+      : run;
+    return enqueueIpc(cmd, dispatch, timeoutMs, category, pair);
+  }
+  if (
+    cmd === "mastra_agent_turn_answer" ||
+    cmd === "mastra_agent_turn_cancel"
+  ) {
+    return enqueueTrackedMutationIpc(cmd, run);
+  }
+  return Promise.reject(new Error(`Unsupported turn-control command: ${cmd}`));
+}
+
+async function invokeCommand<T = unknown>(
+  cmd: string,
+  args: Record<string, unknown> | undefined,
+  urgentMutation: boolean,
+  guard?: IpcDispatchGuard<T>,
 ): Promise<T> {
   // DA-2b の PUB-G 前の必須 3（DR-DA2B-R22、R25）：閉なら（lazy な状態の表示が台帳の
   // 関数を global に置いたら）、Main の gate が拒否する command を IPC に出さず、Main と
@@ -579,11 +644,14 @@ export async function invoke<T = unknown>(
     const { invoke: tauriInvoke } = await import("@tauri-apps/api/core");
     const ms = callerTimeoutForCommand(cmd, args);
     try {
-      return await enqueueIpc(
+      return await enqueueCommand(
         cmd,
         () => tauriInvoke<T>(cmd, args),
         ms,
         ipcCategoryForCommand(cmd, args),
+        null,
+        urgentMutation,
+        guard,
       );
     } catch (error) {
       throw normalizeIpcFailure(cmd, error);
@@ -598,7 +666,7 @@ export async function invoke<T = unknown>(
         ? createRelatedScenesBeginLateResultCleanup()
         : null;
     try {
-      return await enqueueIpc(
+      return await enqueueCommand(
         cmd,
         async () => {
           const envelope = await bridge.invoke<T>(cmd, args);
@@ -628,6 +696,8 @@ export async function invoke<T = unknown>(
         ms,
         ipcCategoryForCommand(cmd, args),
         derivedPairForCommand(cmd, args),
+        urgentMutation,
+        guard,
       );
     } catch (error) {
       const normalized = normalizeIpcFailure(cmd, error);
@@ -637,7 +707,7 @@ export async function invoke<T = unknown>(
   }
   const ms = callerTimeoutForCommand(cmd, args);
   try {
-    return await enqueueIpc(
+    return await enqueueCommand(
       cmd,
       async () => {
         const mock = await getBrowserMock();
@@ -645,6 +715,9 @@ export async function invoke<T = unknown>(
       },
       ms,
       ipcCategoryForCommand(cmd, args),
+      null,
+      urgentMutation,
+      guard,
     );
   } catch (error) {
     throw normalizeIpcFailure(cmd, error);

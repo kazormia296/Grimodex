@@ -248,13 +248,40 @@ const SLIM_EN_FTS_TABLES: &[&str] = &[
     "post_effect_annotations_fts_en",
 ];
 
-/// `VACUUM INTO` 出力のコピー（never the live DB）を開き、再生成可能な派生データを削って
-/// 最後に `VACUUM` する。DELETE だけでは解放ページが freelist に残ってファイルが縮まず、
-/// 解放ページ上の埋め込み BLOB バイトが物理的に残って圧縮率を殺す（`secure_delete` は
-/// 既定 OFF）ため、`VACUUM` が必須。
-fn slim_backup_copy(path: &Path) -> anyhow::Result<()> {
-    // foreign_keys は既定 OFF のまま（チャンク表に FK は無いが cascade 事故を避ける）。
-    let conn = Connection::open(path)?;
+/// SQLite opens an empty filename as a private temporary database that can spill to disk.
+struct SnapshotCopy(Connection);
+
+impl SnapshotCopy {
+    fn capture(source: &Connection) -> anyhow::Result<Self> {
+        use rusqlite::backup::{Backup, StepResult};
+        let mut copy = Connection::open("")?;
+        let step = Backup::new(source, &mut copy)?.step(-1)?;
+        anyhow::ensure!(
+            matches!(step, StepResult::Done),
+            "SQLite snapshot is busy or incomplete"
+        );
+        // No rollback file is needed for a disposable scratch image. Any
+        // modification error discards it before a destination can be written.
+        copy.pragma_update(None, "journal_mode", "OFF")?;
+        Ok(Self(copy))
+    }
+
+    /// Named files contain only live, scrubbed rows, including after a crash
+    /// partway through writing. VACUUM INTO also omits source freelist pages.
+    fn write_scrubbed(mut self, destination: &Path) -> anyhow::Result<()> {
+        agent_runs::scrub_snapshot_copy_on_connection(&mut self.0).map_err(|error| {
+            let message = format!("AGENT_RUN_SNAPSHOT_SCRUB_FAILED: {error:#}");
+            error.context(message)
+        })?;
+        let path = destination
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("backup path is not valid UTF-8"))?;
+        self.0.execute("VACUUM INTO ?1", [path])?;
+        Ok(())
+    }
+}
+
+fn slim_backup_copy(conn: &Connection) -> anyhow::Result<()> {
     for table in SLIM_CHUNK_TABLES {
         conn.execute(&format!("DELETE FROM {table}"), [])?;
     }
@@ -274,7 +301,6 @@ fn slim_backup_copy(path: &Path) -> anyhow::Result<()> {
         "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('fts.slim_backup', '1')",
         [],
     )?;
-    conn.execute_batch("VACUUM")?;
     Ok(())
 }
 
@@ -711,9 +737,8 @@ impl Database {
         Ok(())
     }
 
-    /// Write a consistent, compacted copy of the whole database to `dest` using
-    /// `VACUUM INTO`. This is the automatic-backup primitive — it runs against
-    /// the live connection (DB health audit 2026-07).
+    /// Back up a consistent snapshot of the live connection. Strip transient
+    /// data from the private copy before writing the first named SQLite file.
     ///
     /// - When `dest` ends in `.gz` the compacted copy is **gzip-compressed**
     ///   (backup restore Phase 2). SQLite pages of text/JSON typically shrink
@@ -726,26 +751,17 @@ impl Database {
     ///   live generation in `rotate_backups` (evicting a real one). Temp names end
     ///   in `.tmp`, invisible to `is_backup_file`.
     pub fn backup_to(&self, dest: &Path) -> anyhow::Result<()> {
-        // 1. `VACUUM INTO` a plain sqlite temp (consistent, compacted, no sidecars).
-        let sqlite_tmp = with_suffix(dest, ".sqlite.tmp");
-        {
+        let snapshot = {
             let conn = self.lock_conn()?;
+            SnapshotCopy::capture(&conn)?
+        };
+        let sqlite_tmp = with_suffix(dest, ".sqlite.tmp");
+        let result = (|| -> anyhow::Result<()> {
             if sqlite_tmp.exists() {
                 std::fs::remove_file(&sqlite_tmp)?;
             }
-            let s = sqlite_tmp
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("backup temp path is not valid UTF-8"))?;
-            conn.execute("VACUUM INTO ?1", rusqlite::params![s])?;
-            // Release the connection lock before the (possibly slow) gzip/rename.
-        }
-
-        // 2. Slim + materialize `dest`: strip recomputable derived data (embeddings
-        //    + FTS index) so each backup is ~half size before compression, then
-        //    gzip when `dest` ends in `.gz`, else plain rename. Writes to `<dest>.tmp`
-        //    first so a crash never leaves a partial `dest` (backup restore Phase 3).
-        let result = (|| -> anyhow::Result<()> {
-            slim_backup_copy(&sqlite_tmp)?;
+            slim_backup_copy(&snapshot.0)?;
+            snapshot.write_scrubbed(&sqlite_tmp)?;
             if dest.extension().and_then(|e| e.to_str()) == Some("gz") {
                 let gz_tmp = with_suffix(dest, ".tmp");
                 gzip_file(&sqlite_tmp, &gz_tmp)?;
@@ -915,21 +931,30 @@ impl Database {
     }
 }
 
+pub mod agent_event_write_probe;
+pub mod agent_runs;
 pub mod agent_writes;
 pub mod ai_audit;
 pub mod backup_restore;
 pub(crate) mod canonical_feed_snapshots;
 pub mod change_events;
-#[cfg(feature = "native-current-human-capture")]
+#[cfg(any(test, feature = "native-current-human-capture"))]
 pub mod chat_typed_writes;
+#[cfg(any(test, feature = "native-current-human-capture"))]
+pub mod mastra_memory;
+mod mastra_tool_result;
 pub mod chronicle;
 pub mod chronicle_bulk;
+pub mod chronicle_date_migration;
+pub mod chronicle_read;
 pub mod codex_relation_keys;
 pub mod codex_writes;
 pub mod domain_writes;
 pub mod editor_stickies;
 mod execute;
 pub mod foreshadow;
+pub mod identity_correction;
+pub mod identity_correction_resolve;
 pub mod fs_replace;
 mod fts;
 mod idempotency;
@@ -1028,6 +1053,10 @@ pub use state::{
 
 #[cfg(test)]
 mod background_checkpoint_tests;
+#[cfg(test)]
+mod identity_correction_schema_tests;
+#[cfg(test)]
+mod agent_runs_schema_tests;
 #[cfg(test)]
 mod seed_schema_parity;
 #[cfg(test)]

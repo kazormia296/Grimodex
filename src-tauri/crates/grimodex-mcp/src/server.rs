@@ -76,6 +76,11 @@ pub(crate) fn internal_err(e: impl std::fmt::Display) -> ErrorData {
     ErrorData::internal_error("internal error".to_string(), None)
 }
 
+pub(crate) const INVALID_POLICY_WRITE_DENIAL: &str =
+    "AI policy is invalid; write tools are disabled";
+pub(crate) const PROJECT_UNAVAILABLE_WRITE_DENIAL: &str =
+    "Project is unavailable; write tools are disabled";
+
 pub struct GrimodexServer {
     pub conn: grimodex_db::Database,
     /// The project all tools currently scope to. Mutable so `--all-projects`
@@ -163,7 +168,20 @@ impl GrimodexServer {
     /// `select_project` in all-projects mode (not the startup project).
     pub fn reload_policy(&self) -> Result<grimodex_core::policy::AiPolicyToggles, ErrorData> {
         let conn = self.conn.lock().map_err(internal_err)?;
-        grimodex_core::policy::load_policy(&conn, &self.project_id()).map_err(internal_err)
+        let policy = match grimodex_core::policy::load_policy(&conn, &self.project_id()) {
+            Ok(policy) => policy,
+            Err(grimodex_core::policy::PolicyLoadError::ProjectNotFound) => {
+                return Err(ErrorData::invalid_params(
+                    PROJECT_UNAVAILABLE_WRITE_DENIAL,
+                    None,
+                ));
+            }
+            Err(error) => return Err(internal_err(error)),
+        };
+        if policy.state == grimodex_core::policy::AiPolicyState::Invalid {
+            return Err(ErrorData::invalid_params(INVALID_POLICY_WRITE_DENIAL, None));
+        }
+        Ok(policy.toggles)
     }
 
     /// ライセンスゲート (ライセンス認証設計書 §6)。write 系ツールは制限状態
@@ -327,12 +345,15 @@ impl GrimodexServer {
         tools::tree::get_chapter_summaries(self).await
     }
 
-    /// List unresolved foreshadowing items (excludes secret, abandoned, payoff-confirmed).
+    /// List unresolved foreshadowing items regardless of secret status. Optionally include settled items.
     #[tool(
-        description = "List open (unresolved) foreshadowing items: id, title, intent, loadBearing, setupCount, and version. Pass version unchanged as base_version to update_foreshadow. Sorted by loadBearing priority then updatedAt."
+        description = "List unresolved foreshadowing items regardless of secret status: id, title, intent, loadBearing, setupCount, version, and derivedLabel. Pass include_settled=true to also include payoff-confirmed items after the unresolved ones, each marked settled: true; abandoned items are always excluded. Omitted or false returns unresolved items only. Pass version unchanged as base_version to update_foreshadow. Unresolved items are sorted by loadBearing priority then updatedAt, followed by settled items."
     )]
-    async fn list_open_foreshadows(&self) -> Result<CallToolResult, ErrorData> {
-        tools::foreshadow::list_open_foreshadows(self).await
+    async fn list_open_foreshadows(
+        &self,
+        params: Parameters<tools::foreshadow::ListOpenForeshadowsParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        tools::foreshadow::list_open_foreshadows(self, params.0).await
     }
 
     /// Get full detail for a single foreshadowing item including setups and payoff scene.
@@ -346,9 +367,9 @@ impl GrimodexServer {
         tools::foreshadow::get_foreshadow_detail(self, params.0).await
     }
 
-    /// Create a new foreshadowing item. Disabled in readonly mode. knowledgeWrite gate.
+    /// Create a visible foreshadowing item. The retired `secret` input is omitted from the schema; `true` is rejected, while `false` or omission stores `false`.
     #[tool(
-        description = "Create a new foreshadowing (plant/payoff) item: title, optional intent, notes, load_bearing ('critical'|'supporting'|'optional'), and secret flag (defaults true). Returns the initial version for the next update. Disabled in readonly mode."
+        description = "Create a new visible foreshadowing (plant/payoff) item: title, optional intent, notes, and load_bearing ('critical'|'supporting'|'optional'). The retired secret input is omitted from the schema; if supplied, true is rejected and false is accepted as false. Returns the initial version for the next update. Disabled in readonly mode."
     )]
     async fn create_foreshadow(
         &self,
@@ -357,9 +378,9 @@ impl GrimodexServer {
         tools::foreshadow::create_foreshadow(self, params.0).await
     }
 
-    /// Update fields of an existing foreshadowing item. Only provided fields change. Disabled in readonly mode. knowledgeWrite gate.
+    /// Update fields of an existing foreshadowing item. The retired `secret` input is omitted from the schema and any supplied value is rejected.
     #[tool(
-        description = "Update an existing foreshadowing item (title, intent, notes, load_bearing, payoff_confirmed, abandoned, secret). base_version is required and must equal the version returned by create/list/detail/the previous update; stale versions fail without mutation. Returns the incremented version. Scoped to the active project. Disabled in readonly mode."
+        description = "Update an existing foreshadowing item (title, intent, notes, load_bearing, payoff_confirmed, abandoned). The retired secret input is omitted from the schema; if supplied, true or false is rejected. base_version is required and must equal the version returned by create/list/detail/the previous update; stale versions fail without mutation. Returns the incremented version. Scoped to the active project. Disabled in readonly mode."
     )]
     async fn update_foreshadow(
         &self,
@@ -467,7 +488,7 @@ impl GrimodexServer {
 
     /// One-shot curated writing context for a scene (read-only aggregate).
     #[tool(
-        description = "Get a one-shot curated writing context for a scene: project info, chapter outlines, story-so-far synopses (reading order), the scene itself as Markdown (with synopsis/status/intent), story-time neighbors, foreshadows planted or resolved in the scene, project-wide open foreshadows, and Codex entries mentioned in the scene plus always-include entries. Call this FIRST before drafting or analyzing prose for a scene — it replaces a dozen individual read calls. Read-only; secret foreshadows are excluded; hard caps report dropped counts."
+        description = "Get a one-shot curated writing context for a scene: project info, chapter outlines, story-so-far synopses (reading order), the scene itself as Markdown (with synopsis/status/intent), story-time neighbors, foreshadows planted or resolved in the scene, project-wide open foreshadows, and Codex entries mentioned in the scene plus always-include entries. Both foreshadow sections include secret-marked items. Call this FIRST before drafting or analyzing prose for a scene — it replaces a dozen individual read calls. Read-only; hard caps report dropped counts."
     )]
     async fn get_writing_context(
         &self,
@@ -491,7 +512,7 @@ impl GrimodexServer {
 
     /// List chronicle events in story (ordinal) order. Optional kind filter.
     #[tool(
-        description = "List chronicle (作中年表) events in story order (ordinal). Each item includes id, title, kind, ordinal, version, startTime, startDate (calendar-formatted date string; null when there is no calendar or the granularity is unset), and primaryCharacter (resolved codex name). Pass an item's version unchanged as base_version to the next update_event, delete_event, or set_event_participants call. Optional kind filter: 'birth'|'death'|'generic'."
+        description = "List chronicle (作中年表) events in story order (ordinal). Each item includes id, title, kind, ordinal, version, startTime, startDate (calendar-formatted date string; null when there is no calendar or the granularity is unset), and primaryCharacter (resolved codex name). Pass an item's version unchanged as base_version to the next update_event, delete_event, or set_event_participants call. Optional kind filter: 'birth'|'death'|'generic'. Events may include revealScene {id, title, revealedToReader}: the scene where the author reveals the event to readers. Pass scene_id (the scene you are writing) to get revealedToReader. When it is false, or when you did not pass scene_id and you are writing a scene before revealScene, readers do not know the event yet, so do not write it as something readers already know."
     )]
     async fn list_events(
         &self,
@@ -502,7 +523,7 @@ impl GrimodexServer {
 
     /// Get one event's full detail: participants, scene links, causal relations.
     #[tool(
-        description = "Get a chronicle event's full detail by event_id: title, note, kind, ordinal, version, start/end time, startDate/endDate (calendar-formatted date strings; null when there is no calendar or the granularity is unset), precision, primaryCharacter and location (resolved names), participants (codexId/name/role), stamped scenes (sceneId/title), and causal relations (cause/effect titles). Pass version unchanged as base_version to the next Event aggregate write. Returns null if the event is not in this project."
+        description = "Get a chronicle event's full detail by event_id: title, note, kind, ordinal, version, start/end time, startDate/endDate (calendar-formatted date strings; null when there is no calendar or the granularity is unset), precision, primaryCharacter and location (resolved names), participants (codexId/name/role), stamped scenes (sceneId/title), and causal relations (cause/effect titles). Pass version unchanged as base_version to the next Event aggregate write. Returns null if the event is not in this project. Events may include revealScene {id, title, revealedToReader}: the scene where the author reveals the event to readers. Pass scene_id (the scene you are writing) to get revealedToReader. When it is false, or when you did not pass scene_id and you are writing a scene before revealScene, readers do not know the event yet, so do not write it as something readers already know."
     )]
     async fn get_event_detail(
         &self,
@@ -513,7 +534,7 @@ impl GrimodexServer {
 
     /// Get a character's in-story career: involved events in order, with ages.
     #[tool(
-        description = "Get a character's chronicle timeline by codex_id: the events they are primary in or participate in, in story order, each with ageAtEvent (computed from their birth event and the project calendar when both are known)."
+        description = "Get a character's chronicle timeline by codex_id: the events they are primary in or participate in, in story order, each with ageAtEvent (computed from their birth event and the project calendar when both are known). Returns null if the codex entry is not found in this project. Events may include revealScene {id, title, revealedToReader}: the scene where the author reveals the event to readers. Pass scene_id (the scene you are writing) to get revealedToReader. When it is false, or when you did not pass scene_id and you are writing a scene before revealScene, readers do not know the event yet, so do not write it as something readers already know."
     )]
     async fn get_character_timeline(
         &self,
@@ -524,7 +545,7 @@ impl GrimodexServer {
 
     /// Derive the world-state snapshot at a scene's story time (structured JSON).
     #[tool(
-        description = "Get the chronicle world-state snapshot anchored at a scene (scene_id required): time (source/startTime/season), character statuses (alive/dead/unborn/unknown, age, last-known location), recent events, unresolved causal pairs, and off-page background. Identical structured JSON to the in-app get_chronicle_state tool. Returns null if there are no events or no scene_id."
+        description = "Get the chronicle world-state snapshot anchored at a scene (scene_id required): time (source/startTime/season), character statuses (alive/dead/unborn/unknown, age, last-known location), recent events, unresolved causal pairs, and off-page background. Includes a calendar summary when the project has a calendar. Identical structured JSON to the in-app get_chronicle_state tool. Returns null if there are no events or no scene_id. Events may include revealScene {id, title, revealedToReader}: the scene where the author reveals the event to readers. When revealedToReader is false, readers do not know it yet at the requested scene, so do not write it as something readers already know; when revealedToReader is absent, it was not judged."
     )]
     async fn get_chronicle_state(
         &self,
@@ -535,7 +556,7 @@ impl GrimodexServer {
 
     /// Create a chronicle event (tracked; undo-able). knowledgeWrite gate.
     #[tool(
-        description = "Create a chronicle event: title (required), note, kind ('generic'|'birth'|'death', default generic), primary_codex_id, location_codex_id, start_time/end_time (days from epoch), start_minute/end_minute (time of day, 0-1439, 24h clock), start_granularity/end_granularity ('none'|'season'|'year'|'month'|'day'|'time', default 'none'), participant_codex_ids, scene_ids. Returns id, title, and the initial version; pass that version as base_version to the next Event aggregate write. Tracked (undo_journal + change_event). Disabled in readonly mode."
+        description = "Create a chronicle event: title, start_time (required, days from the in-world epoch), and precision (required: exact|approx|unknown); note, kind ('generic'|'birth'|'death', default generic), primary_codex_id, location_codex_id, end_time, start_minute/end_minute (time of day, 0-1439, 24h clock), start_granularity ('season'|'year'|'month'|'day'|'time'; omitted values are inferred from the supplied date/time), end_granularity ('none'|'season'|'year'|'month'|'day'|'time'), participant_codex_ids, scene_ids. start_granularity cannot be 'none'. If the date is uncertain, provide an estimated date and express the uncertainty with precision. Returns id, title, and the initial version; pass that version as base_version to the next Event aggregate write. Tracked (undo_journal + change_event). Disabled in readonly mode."
     )]
     async fn create_event(
         &self,
@@ -546,7 +567,7 @@ impl GrimodexServer {
 
     /// Update a chronicle event (only provided fields). knowledgeWrite gate.
     #[tool(
-        description = "Update a chronicle event by event_id. base_version is required and must equal the version returned by create/list/detail/the previous write; stale versions fail without mutation. Only provided fields change (title, note, kind, primary_codex_id, location_codex_id, start_time, end_time, start_minute/end_minute (0-1439, 24h clock), start_granularity/end_granularity ('none'|'season'|'year'|'month'|'day'|'time')). Returns the incremented version for the next write. Scoped to the active project. Tracked. Disabled in readonly mode."
+        description = "Update a chronicle event by event_id. base_version is required and must equal the version returned by create/list/detail/the previous write; stale versions fail without mutation. Only provided fields change (title, note, kind, precision (optional: exact|approx|unknown), primary_codex_id, location_codex_id, start_time, end_time, start_minute/end_minute (0-1439, 24h clock), start_granularity/end_granularity ('season'|'year'|'month'|'day'|'time')). start_time cannot be null and start_granularity cannot be 'none'. If the date is uncertain, provide an estimated date and express the uncertainty with precision. Returns the incremented version for the next write. Scoped to the active project. Tracked. Disabled in readonly mode."
     )]
     async fn update_event(
         &self,
@@ -620,6 +641,7 @@ impl GrimodexServer {
     ) -> Result<CallToolResult, ErrorData> {
         tools::chronicle::remove_event_relation(self, params.0).await
     }
+
 }
 
 #[tool_handler]
@@ -806,5 +828,142 @@ mod tool_route_tests {
             "every generated router tool must have an explicit egress disposition"
         );
         assert!(ledger_names.contains("select_project"));
+    }
+
+    #[test]
+    fn standalone_mcp_tool_names_are_pinned_without_identity_correction() {
+        let mut router_names: Vec<String> = GrimodexServer::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|tool| tool.name.into_owned())
+            .collect();
+        router_names.sort();
+        assert!(!router_names
+            .iter()
+            .any(|name| name.contains("identity_correction")));
+        assert_eq!(
+            router_names,
+            [
+                "add_event_relation",
+                "create_codex_entry",
+                "create_event",
+                "create_foreshadow",
+                "create_snippet",
+                "delete_event",
+                "find_related_entries",
+                "get_attribution_report",
+                "get_chapter_summaries",
+                "get_character_timeline",
+                "get_chronicle_state",
+                "get_codex_entry",
+                "get_event_detail",
+                "get_foreshadow_detail",
+                "get_project",
+                "get_project_stats",
+                "get_scene_timeline_neighbors",
+                "get_writing_context",
+                "list_chat_sessions",
+                "list_codex_entries",
+                "list_codex_tags",
+                "list_events",
+                "list_open_foreshadows",
+                "list_projects",
+                "list_snippets",
+                "list_tree",
+                "propose_scene_body",
+                "read_chat_history",
+                "read_scene",
+                "read_scenes_batch",
+                "remove_event_relation",
+                "search_codex_by_tags",
+                "search_project",
+                "select_project",
+                "set_event_participants",
+                "stamp_scene_event",
+                "unstamp_scene_event",
+                "update_codex_entry",
+                "update_event",
+                "update_foreshadow",
+            ]
+        );
+    }
+
+    #[test]
+    fn registered_event_write_tools_do_not_publish_secret() {
+        let tools = GrimodexServer::tool_router().list_all();
+        for name in ["create_event", "update_event"] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("{name} is registered"));
+            let properties = tool
+                .input_schema
+                .get("properties")
+                .and_then(|value| value.as_object())
+                .unwrap_or_else(|| panic!("{name} publishes input properties"));
+            assert!(
+                !properties.contains_key("secret"),
+                "{name} must not publish the retired secret input"
+            );
+            assert!(
+                properties.contains_key("reveal_scene_id"),
+                "{name} still publishes the disclosure scene input"
+            );
+        }
+    }
+
+    #[test]
+    fn registered_chronicle_read_tools_accept_scene_id() {
+        let tools = GrimodexServer::tool_router().list_all();
+        for name in ["list_events", "get_event_detail", "get_character_timeline"] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("{name} is registered"));
+            let properties = tool
+                .input_schema
+                .get("properties")
+                .and_then(|value| value.as_object())
+                .unwrap_or_else(|| panic!("{name} publishes input properties"));
+            assert!(
+                properties.contains_key("scene_id"),
+                "{name} accepts the optional scene_id"
+            );
+        }
+    }
+
+    #[test]
+    fn registered_foreshadow_write_tools_do_not_publish_secret() {
+        let tools = GrimodexServer::tool_router().list_all();
+        for name in ["create_foreshadow", "update_foreshadow"] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("{name} is registered"));
+            let properties = tool
+                .input_schema
+                .get("properties")
+                .and_then(|value| value.as_object())
+                .unwrap_or_else(|| panic!("{name} publishes input properties"));
+            assert!(
+                !properties.contains_key("secret"),
+                "{name} must not publish the retired secret input"
+            );
+        }
+    }
+
+    #[test]
+    fn registered_list_open_foreshadows_publishes_include_settled() {
+        let tools = GrimodexServer::tool_router().list_all();
+        let tool = tools
+            .iter()
+            .find(|tool| tool.name == "list_open_foreshadows")
+            .expect("list_open_foreshadows is registered");
+        let properties = tool
+            .input_schema
+            .get("properties")
+            .and_then(|value| value.as_object())
+            .expect("list_open_foreshadows publishes input properties");
+        assert!(properties.contains_key("include_settled"));
     }
 }

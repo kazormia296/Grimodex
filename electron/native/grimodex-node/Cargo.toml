@@ -89,6 +89,7 @@ tokio = { version = "1", features = ["sync"] }
 napi-build = "2"
 
 [dev-dependencies]
+grimodex-ai = { path = "../../../src-tauri/crates/grimodex-ai", features = ["local-memory-measurement"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 grimodex-db = { path = "../../../src-tauri/crates/grimodex-db", features = ["workspace-maintenance-test-support"] }
 

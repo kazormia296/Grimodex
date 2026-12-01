@@ -113,6 +113,20 @@ export interface CodexReviewProposalApplication {
   readonly appliedEntityId: string;
 }
 
+/** 前の解析の判断の引き継ぎの結果。 */
+export interface CodexStructureCarryoverNotice {
+  /** 写した提案の数。 */
+  readonly applied: number;
+  /** 直前の解析の判断のうち、同じ提案が無いか中身が変わったため写さなかった数。 */
+  readonly skipped: number;
+  /** 保存の失敗や別名の安全確認で写せなかった数。 */
+  readonly failed: number;
+  /** 古い解析の判断を上限で読み残した。 */
+  readonly truncated: boolean;
+  /** 前の解析を読めず、何も写していない。 */
+  readonly unavailable?: true;
+}
+
 export interface CodexEntityReviewProposal {
   readonly proposalId: string;
   readonly revisionId: string | null;
@@ -145,6 +159,11 @@ export interface CodexEntityReviewProposal {
   readonly staleBind?: boolean;
   /** `staleBind` の原因（decisionJson.cause）。結び先が見つからないときは文言を分ける。 */
   readonly staleBindCause?: string;
+  /**
+   * 前の解析の判断を写した提案（画面の印）。作者が手を加えると外れる。開き直した時は
+   * 前の解析の読み取り（Native）から付け直す。
+   */
+  readonly carriedOver?: boolean;
 }
 
 export interface CodexRelationReviewProposal {
@@ -316,6 +335,12 @@ export interface CodexStructureExtractionReviewProjection {
   readonly foldedDismissedSurfaces?: readonly CodexStructureFoldedDismissedSurface[];
   /** 見送りの記録を読めず、畳まずに全件を出した run（live の診断）。 */
   readonly dismissalsUnavailable?: true;
+  /** 訂正規則を読めず、規則なしとして処理した run（live の診断）。 */
+  readonly identityCorrectionsUnavailable?: true;
+  /** 規則の結び先が抽出名簿に無く、規則なしとして処理した表記数。 */
+  readonly identityCorrectionRulesWithoutCatalogEntry?: number;
+  /** 解析の直後に前の解析の判断を写した結果。件数と印だけを解析の記録に残す。 */
+  readonly carryover?: CodexStructureCarryoverNotice;
 }
 /** 新規作成の一括承認の条件（従来どおり）。 */
 export function isSafeCreateNewForCodexEntityBulkApprove(
@@ -802,6 +827,7 @@ export const useCodexStructureExtractionStore =
               bulkApprovedExactBind: false,
               staleBind: false,
               staleBindCause: undefined,
+              carriedOver: false,
             }
           : {}),
       });
@@ -907,6 +933,7 @@ export const useCodexStructureExtractionStore =
         bulkApprovedExactBind: false,
         staleBind: false,
         staleBindCause: undefined,
+        carriedOver: false,
         safety: buildCodexEntityProposalSafetyFlags({
           bindingKind: nextProposal.payload.binding.kind,
           typeStatus: nextProposal.payload.typeResolution.status,
@@ -969,6 +996,7 @@ export const useCodexStructureExtractionStore =
         bulkApprovedExactBind: false,
         staleBind: false,
         staleBindCause: undefined,
+        carriedOver: false,
         applicability,
         blockedReason:
           applicability === "blocked"

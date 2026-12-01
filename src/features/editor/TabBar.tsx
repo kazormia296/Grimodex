@@ -28,6 +28,7 @@ import {
 } from "./tabMotion";
 import { UnsavedDialog } from "./UnsavedDialog";
 import { discardDocumentInGroup, saveScene } from "./editorSaveRegistry";
+import { toggleLinearModeAfterSave } from "./toggleLinearModeAfterSave";
 import type { GroupIndex, TabEntry } from "./tabStore";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import { resolveApplicablePhases } from "@/features/codex/context/resolveApplicablePhases";
@@ -571,7 +572,7 @@ export function TabBar({ groupIndex = 0 }: TabBarProps) {
           <button
             type="button"
             disabled={linearDisabled}
-            onClick={() => useTabStore.getState().toggleLinearMode()}
+            onClick={() => void toggleLinearModeAfterSave()}
             className={cn(
               "flex h-full flex-shrink-0 items-center border-l border-border px-2 text-muted-foreground hover:bg-accent hover:text-foreground active:scale-[0.97] transition-transform duration-75",
               isLinearMode && "bg-accent text-foreground",

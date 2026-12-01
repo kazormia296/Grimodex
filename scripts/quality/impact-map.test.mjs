@@ -19,6 +19,7 @@ import {
   selectImpact,
   validateAcceptanceGateRegistration,
 } from "./impact-map.mjs";
+import { planImpactCommands } from "../local-ci-impact-parts.mjs";
 import {
   C2ZC_RUST_ACCEPTANCE_GATES,
   C2ZC_RUST_ACCEPTANCE_RUNNER_COMMAND,
@@ -57,6 +58,23 @@ test("the current Human capture preload test selects the AI routing contract", a
       .find((requirement) => requirement.id === "GDX-ROUTE-001")
       .lightTests.includes("electron/preload/index.test.ts"),
   );
+});
+
+test("agent tool input digest edits retain the IPC authority evaluation coverage", async () => {
+  const source = await readFile(new URL("../../evals/impact-map.yaml", import.meta.url), "utf8");
+  const map = parseImpactMap(source);
+  const ipc = selectImpact(map, ["electron/main/ipc.ts"]);
+  const digest = selectImpact(map, ["electron/main/agentToolInputDigest.ts"]);
+
+  assert.equal(digest.fallback, false);
+  for (const id of ipc.suiteIds) assert.ok(digest.suiteIds.includes(id), id);
+  for (const id of ipc.requirementIds) assert.ok(digest.requirementIds.includes(id), id);
+  const runsIpcTests = digest.suiteIds.some((id) =>
+    LIGHT_SUITE_DEFINITIONS[id].commands.some((command) =>
+      command.includes("electron/main/ipc.test.ts"),
+    ),
+  );
+  assert.ok(runsIpcTests, "run the capability and digest integration tests");
 });
 
 test("Windows command runners invoke pnpm shims directly", async () => {
@@ -688,9 +706,9 @@ test("NIR-1 post-B paths select executable core/DB checks and retain separate Na
   assert.equal(postBSelection.fallback, false);
   assert.equal(postBSelection.allSelected, false);
   assert.deepEqual(postBSelection.suiteIds, [
-    "nir1-entity-relation-review",
-    "narrative-runtime",
     "tool-policy",
+    "narrative-runtime",
+    "nir1-entity-relation-review",
   ]);
   assert.ok(
     postBSelection.matchedRuleIds.includes("narrative-runtime-authority"),
@@ -729,6 +747,9 @@ test("NIR-1 post-B paths select executable core/DB checks and retain separate Na
     "cargo test --manifest-path electron/native/grimodex-node/Cargo.toml --lib nir1_prepared_request::history_turns_tests -- --test-threads=1",
     "cargo test --manifest-path src-tauri/Cargo.toml -p grimodex-db --features native-current-human-capture --lib nir1_generation::tests::hc1_reads -- --test-threads=1",
     "cargo test --manifest-path src-tauri/Cargo.toml -p grimodex-db --features native-current-human-capture --lib narrative_extraction::nir1_packing -- --test-threads=1",
+    "cargo test --manifest-path src-tauri/Cargo.toml -p grimodex-db --features native-current-human-capture --lib narrative_extraction::nir1_graph::scene_disclosure -- --test-threads=1",
+    "cargo test --manifest-path src-tauri/Cargo.toml -p grimodex-db --features native-current-human-capture --lib narrative_extraction::nir1_graph::related_scenes_requalification -- --test-threads=1",
+    "cargo test --manifest-path src-tauri/Cargo.toml -p grimodex-db --features native-current-human-capture --lib narrative_extraction::scene_body_declaration -- --test-threads=1",
     "cargo test --manifest-path electron/native/grimodex-node/Cargo.toml --lib nir1_generation::tests -- --test-threads=1",
     "cargo test --manifest-path src-tauri/Cargo.toml -p grimodex-db --lib nir1_generation_history::tests -- --test-threads=1",
     "cargo test --manifest-path src-tauri/Cargo.toml -p grimodex-db --lib nir1_generation_history::generation_storage_adapter::adapter_tests -- --test-threads=1",
@@ -1144,6 +1165,7 @@ test("Temporal IR, adapter, and Calendar changes select the Temporal requirement
     "src/features/chronicle/ChronicleCalendarPopover.test.tsx",
     "src/features/revision/projectSnapshotApi.ts",
     "src/db/schema.ts",
+    "electron/shared/readDomain/db/schema.ts",
     "src/db/generated/schema-contract.json",
     "src/db/projectCalendarSchema.test.ts",
     "src/lib/browser-mock.ts",
@@ -1156,6 +1178,262 @@ test("Temporal IR, adapter, and Calendar changes select the Temporal requirement
     assert.ok(selection.requirementIds.includes("GDX-NARR-TEMPORAL-001"));
     assert.ok(selection.suiteIds.includes("narrative-extraction"));
     assert.equal(selection.fallback, false);
+  }
+});
+
+test("the Drizzle schema moved to electron/shared keeps its narrative selection and joins the read-tool policy", async () => {
+  const source = await readFile(
+    new URL("../../evals/impact-map.yaml", import.meta.url),
+    "utf8",
+  );
+  const map = parseImpactMap(source);
+  const legacy = selectImpact(map, ["src/db/schema.ts"]);
+  const canonical = selectImpact(map, [
+    "electron/shared/readDomain/db/schema.ts",
+  ]);
+
+  assert.equal(canonical.fallback, false);
+  assert.ok(canonical.matchedRuleIds.includes("narrative-extraction"));
+  assert.ok(canonical.matchedRuleIds.includes("tool-policy"));
+  assert.ok(canonical.requirementIds.includes("GDX-NARR-DETAIL-001"));
+  assert.ok(canonical.requirementIds.includes("GDX-NARR-TEMPORAL-001"));
+  // Moving the file must never select less than editing it at the old path did.
+  for (const id of legacy.suiteIds) assert.ok(canonical.suiteIds.includes(id), id);
+  for (const id of legacy.requirementIds)
+    assert.ok(canonical.requirementIds.includes(id), id);
+  // time.ts and temporal.ts matched no rule before the move and still fall back to all suites.
+  for (const moved of [
+    "electron/shared/readDomain/lib/time.ts",
+    "electron/shared/readDomain/lib/temporal.ts",
+  ]) {
+    assert.equal(selectImpact(map, [moved]).fallback, true, moved);
+  }
+});
+
+test("the pure modules moved to electron/shared/readDomain (MP-4b PR-3b-2) never select less than editing them at the old path", async () => {
+  const source = await readFile(new URL("../../evals/impact-map.yaml", import.meta.url), "utf8");
+  const map = parseImpactMap(source);
+  // 22 files moved from src/ (the old path is now a one-line re-export) and 3 modules split out of
+  // api.ts, nodes.ts, resolveStoryRanks.ts and semanticRecall.ts. None of them is added to a rule on purpose
+  // (DR-MP4-3e): adding one would narrow the selection from every suite to a few, so they stay fail-open.
+  const moved = [
+    "lib/fts",
+    "lib/prosemirror",
+    "lib/createResultMetadata",
+    "lib/nativeMutationMetadata",
+    "features/tree/fractionalIndex",
+    "features/tree/treeReadingOrder",
+    "features/tree/types",
+    "features/chronicle/chronicleSecrecy",
+    "features/chronicle/chronicleSnapshot",
+    "features/chronicle/chronicleTime",
+    "features/chronicle/chronicleReform",
+    "features/chronicle/resolveSceneAnchor",
+    "features/codex/context/codexVisibilityPolicy",
+    "features/codex/context/resolvedCodexContext",
+    "features/codex/context/resolveApplicablePhases",
+    "features/codex/context/sceneTimeIndex",
+    "features/codex/phaseResolver",
+    "features/codex/prosemirrorTextExtractor",
+    "features/foreshadow/deriveLabel",
+    "features/foreshadow/normalizeForeshadowRow",
+    "features/foreshadow/types",
+    // MP-4b PR-8b: the dense+sparse fusion of search_codex (one file moved from src/features/chat/agent/
+    // codexHybridSearch.ts, the old path now a one-line re-export). Not listed in a rule on purpose: the
+    // canonical path matches no rule (every suite), which is never narrower than the old tool-policy selection.
+    "features/chat/agent/codexHybridSearch",
+  ];
+  const created = [
+    "features/chronicle/eventRows",
+    "features/narrative-extraction/temporal/types",
+    "features/chat/rrfK",
+    // MP-4b PR-5b: the read side of the foreshadow rows, split out of src/features/foreshadow/api.ts
+    // (and the coercions shared with normalizeForeshadowRow). Not listed in a rule on purpose: api.ts
+    // matches no rule (every suite), so a rule here would narrow the selection below what editing api.ts gave.
+    "features/foreshadow/readRows",
+    "features/foreshadow/coerce",
+    // MP-4b PR-7a: the read side of the chronicle rows (event, participant, scene-event, relation and
+    // calendar normalizers, plus main's fail-closed event normalizer), split out of
+    // src/features/chronicle/api.ts. Not listed in a rule on purpose, for the same reason as above.
+    "features/chronicle/readRows",
+    // MP-4b PR-8a: the pure Codex visibility decision (the body of the renderer's resolveCodexForAi),
+    // split out of src/features/codex/context/codexHiddenFromAi.ts. Not listed in a rule on purpose:
+    // codexHiddenFromAi.ts matches no rule (every suite), so a rule here would narrow the selection.
+    "features/codex/context/codexAiVisibility",
+  ];
+  const splitFrom = [
+    "src/features/chronicle/api.ts",
+    "src/features/narrative-extraction/temporal/nodes.ts",
+    "src/features/narrative-extraction/temporal/solver/resolveStoryRanks.ts",
+    "src/features/chat/semanticRecall.ts",
+    "src/features/foreshadow/api.ts",
+    "src/features/codex/context/codexHiddenFromAi.ts",
+  ];
+  assert.equal(moved.length, 22);
+  for (const name of moved) {
+    const legacy = selectImpact(map, [`src/${name}.ts`]);
+    const canonical = selectImpact(map, [`electron/shared/readDomain/${name}.ts`]);
+    if (canonical.fallback) continue; // all suites is never narrower than the old selection
+    assert.equal(legacy.fallback, false, name);
+    for (const id of legacy.suiteIds)
+      assert.ok(canonical.suiteIds.includes(id), `${name}: ${id}`);
+    for (const id of legacy.requirementIds)
+      assert.ok(canonical.requirementIds.includes(id), `${name}: ${id}`);
+  }
+  // A new module must select at least what editing the file it was split out of selected. A path that
+  // matches no rule falls back to every suite (suiteIds and requirementIds both become the full set).
+  const sourceSelections = splitFrom.map((path) => selectImpact(map, [path]));
+  assert.ok(sourceSelections.every((selection) => selection.suiteIds.length > 0));
+  for (const name of created) {
+    const canonical = selectImpact(map, [`electron/shared/readDomain/${name}.ts`]);
+    for (const selection of sourceSelections) {
+      for (const id of selection.suiteIds)
+        assert.ok(canonical.suiteIds.includes(id), `${name}: ${id}`);
+      for (const id of selection.requirementIds)
+        assert.ok(canonical.requirementIds.includes(id), `${name}: ${id}`);
+    }
+  }
+});
+
+test("the shared read core (MP-4b PR-4) selects at least what editing the file it was moved from selected", async () => {
+  const source = await readFile(new URL("../../evals/impact-map.yaml", import.meta.url), "utf8");
+  const map = parseImpactMap(source);
+  // A path that matches no rule falls back to every suite (suiteIds and requirementIds become the full
+  // set), so "at least" is a plain superset check and a fallback is never narrower than its source.
+  const covers = (canonical, legacy, label) => {
+    for (const id of legacy.suiteIds)
+      assert.ok(canonical.suiteIds.includes(id), `${label}: ${id}`);
+    for (const id of legacy.requirementIds)
+      assert.ok(canonical.requirementIds.includes(id), `${label}: ${id}`);
+  };
+  // (1) The code moved out of src/features/chat/agent/toolExecutors.ts, whose edits select the tool-policy
+  // suite. Those files are listed one by one in the tool-policy rule (DR-MP4-32h); a directory glob would
+  // also have caught the two main-only files below and narrowed them.
+  const legacy = selectImpact(map, ["src/features/chat/agent/toolExecutors.ts"]);
+  assert.equal(legacy.fallback, false);
+  assert.ok(legacy.suiteIds.includes("tool-policy"));
+  for (const name of [
+    "readExecutors",
+    "treeReadTools",
+    "plotThreadTools",
+    "codexTagTools",
+    "searchTools",
+    "searchHelpers",
+    "foreshadowTools",
+    "chronicleTools",
+    "chronicleSearchTools",
+    "chronicleReadExecutors",
+    // MP-4b PR-8b/10b で移設した Codex tool は、他の core file と同様に1本ずつ列挙する。
+    "codexTools",
+    "codexReadExecutors",
+    "codexEntryTools",
+    "codexEntryExecutors",
+    "sharedLoader",
+    "readContext",
+    "toolResult",
+  ]) {
+    const canonical = selectImpact(map, [`electron/shared/readDomain/core/${name}.ts`]);
+    assert.equal(canonical.fallback, false, name);
+    covers(canonical, legacy, name);
+  }
+  // (2) The two files that are not code moved out of toolExecutors.ts are the main-side counterparts of
+  // files that select more than tool-policy, so each must select at least what its counterpart selects.
+  // sceneBody.ts is main's body reader, the counterpart of the renderer's loadSceneContent(s) in
+  // src/features/tree/api.ts; readDb.ts is main's Drizzle wrapper, the counterpart of src/db/client.ts
+  // and electron/main/mastraRead/db.ts. They match no rule, so they fall back to every suite.
+  const treeApi = selectImpact(map, ["src/features/tree/api.ts"]);
+  const sceneBody = selectImpact(map, ["electron/shared/readDomain/core/sceneBody.ts"]);
+  assert.equal(sceneBody.fallback, true, "sceneBody.ts stays fail-open (every suite)");
+  covers(sceneBody, treeApi, "sceneBody vs tree/api.ts");
+  const readDb = selectImpact(map, ["electron/shared/readDomain/core/readDb.ts"]);
+  assert.equal(readDb.fallback, true, "readDb.ts stays fail-open (every suite)");
+  for (const counterpart of ["src/db/client.ts", "electron/main/mastraRead/db.ts"])
+    covers(readDb, selectImpact(map, [counterpart]), `readDb vs ${counterpart}`);
+  // chronicleReaders.ts holds the Drizzle selects moved out of the renderer's src/features/chronicle/api.ts,
+  // and chronicleMainContext.ts is main's context of the chronicle tools (the counterpart of the renderer's
+  // chronicle store loaders). Neither is listed on a rule, so each falls back to every suite.
+  const chronicleApi = selectImpact(map, ["src/features/chronicle/api.ts"]);
+  for (const name of ["chronicleReaders", "chronicleMainContext"]) {
+    const selected = selectImpact(map, [`electron/shared/readDomain/core/${name}.ts`]);
+    assert.equal(selected.fallback, true, `${name}.ts stays fail-open (every suite)`);
+    covers(selected, chronicleApi, `${name} vs chronicle/api.ts`);
+  }
+  // PR-8a/10a: the Codex visibility decision and its detail readers. codexVisibility.ts and codexReaders.ts are
+  // the asynchronous entry and Drizzle selects of the renderer's resolveCodexForAi / listPhasesByEntryIds /
+  // detail readers (src/features/codex/context/codexHiddenFromAi.ts, src/features/codex/phaseApi.ts and
+  // src/features/codex/detailApi.ts), and codexMainContext.ts is main's counterpart of the renderer's live
+  // phase store. None is listed on a rule, so each falls back to every suite; the pure
+  // features/codex/context/codexAiVisibility.ts does too.
+  const hiddenFromAi = selectImpact(map, ["src/features/codex/context/codexHiddenFromAi.ts"]);
+  const phaseApi = selectImpact(map, ["src/features/codex/phaseApi.ts"]);
+  assert.equal(hiddenFromAi.fallback, true, "codexHiddenFromAi.ts matches no rule (every suite)");
+  for (const file of [
+    "electron/shared/readDomain/core/codexVisibility.ts",
+    "electron/shared/readDomain/core/codexReaders.ts",
+    "electron/shared/readDomain/core/codexMainContext.ts",
+    "electron/shared/readDomain/features/codex/context/codexAiVisibility.ts",
+  ]) {
+    const selected = selectImpact(map, [file]);
+    assert.equal(selected.fallback, true, `${file} stays fail-open (every suite)`);
+    covers(selected, hiddenFromAi, `${file} vs codexHiddenFromAi.ts`);
+    covers(selected, phaseApi, `${file} vs phaseApi.ts`);
+  }
+  // PR-10a also changes the shared read ports and Main's table allowlist. They intentionally stay out of
+  // tool-policy paths: the default selects every suite, while a rule here would narrow those edits.
+  for (const file of [
+    "electron/shared/mastraRead/ports.ts",
+    "electron/shared/mastraRead/tables.ts",
+  ]) {
+    const selected = selectImpact(map, [file]);
+    assert.equal(selected.fallback, true, `${file} stays fail-open (every suite)`);
+    covers(selected, hiddenFromAi, `${file} vs codexHiddenFromAi.ts`);
+    covers(selected, phaseApi, `${file} vs phaseApi.ts`);
+  }
+  // (3) A file a later PR adds to the core matches no rule either, so it selects every suite (safe by
+  // default) until someone lists it on purpose.
+  const later = selectImpact(map, ["electron/shared/readDomain/core/somethingNew.ts"]);
+  assert.equal(later.fallback, true);
+});
+
+test("the tool-policy light suite runs the executors' golden and the shared core's tests", () => {
+  const commandText = JSON.stringify(LIGHT_SUITE_DEFINITIONS["tool-policy"].commands);
+  for (const test of [
+    "src/features/chat/agent/toolExecutors.legacyGolden.test.ts",
+    "src/features/chat/agent/toolExecutors.legacyNativePort.test.ts",
+    "src/features/chat/agent/toolExecutors.searchScenesArchived.test.ts",
+    "src/features/chat/agent/readCore.mainAdapter.test.ts",
+    "src/features/chat/agent/readOpenForeshadowWire.test.ts",
+    "src/features/chat/agent/toolExecutors.chronicleCharacterization.test.ts",
+    "src/features/chat/agent/toolExecutors.searchEventsCharacterization.test.ts",
+    "src/features/chat/agent/chronicleSearchPort.test.ts",
+    "src/features/chat/agent/toolExecutors.codexHidden.test.ts",
+    "src/features/chat/agent/toolExecutors.codexCharacterization.test.ts",
+    "src/features/chat/agent/toolExecutors.codexEntryCharacterization.test.ts",
+    "src/features/chat/agent/toolExecutors.codexCalls.test.ts",
+    "src/features/chat/agent/codexEntryReadContext.test.ts",
+    "src/features/codex/context/codexHiddenFromAi.test.ts",
+    "src/features/codex/context/codexHiddenFromAi.characterization.test.ts",
+    "src/features/codex/context/codexHiddenFromAi.coreParity.test.ts",
+    "electron/shared/readDomain/core/core.static.test.ts",
+    "electron/shared/readDomain/core/readExecutors.test.ts",
+    "electron/shared/readDomain/core/searchTools.test.ts",
+    "electron/shared/readDomain/core/foreshadowTools.test.ts",
+    "electron/shared/readDomain/features/foreshadow/readRows.test.ts",
+    "electron/shared/readDomain/core/chronicleTools.test.ts",
+    "electron/shared/readDomain/core/chronicleSearchTools.test.ts",
+    "electron/shared/readDomain/core/codexTools.test.ts",
+    "electron/shared/readDomain/core/codexEntryTools.test.ts",
+    "electron/shared/readDomain/core/chronicleReaders.test.ts",
+    "electron/shared/readDomain/core/chronicleMainContext.test.ts",
+    "electron/shared/readDomain/features/chronicle/readRows.test.ts",
+    "electron/shared/readDomain/core/codexVisibility.test.ts",
+    "electron/shared/readDomain/core/codexMainContext.test.ts",
+    "electron/shared/readDomain/features/codex/context/codexAiVisibility.test.ts",
+    "electron/shared/mastraRead/tables.test.ts",
+    "electron/main/mastraRead/db.test.ts",
+    "electron/main/mastraRead/irClosure.static.test.ts",
+  ]) {
+    assert.ok(commandText.includes(test), test);
   }
 });
 
@@ -2024,6 +2302,46 @@ test("a docs-markdown-only selection keeps the suite selection but drops every c
       /cargo/,
       `${script} must not run cargo`,
     );
+  }
+});
+
+test("observation prep runs last in its hosted Quick part for full and partial selections", async () => {
+  const map = await loadImpactMap();
+  const suiteId = "nir1-entity-relation-review";
+  const definitions = LIGHT_SUITE_DEFINITIONS;
+  const observationCommand = definitions[suiteId].commands.findIndex((command) =>
+    command.includes("scripts/quality/nir1-graph/observation-prep.test.mjs"),
+  );
+  assert.notEqual(observationCommand, -1);
+
+  const assertObservationLastInPart = (selection) => {
+    const plan = planImpactCommands(selection, definitions);
+    const observation = plan.find(
+      (entry) => entry.suiteId === suiteId && entry.stepIndex === observationCommand,
+    );
+    assert.ok(observation, "selection includes the observation prep command");
+    const samePart = plan.filter((entry) => entry.part === observation.part);
+    assert.equal(samePart.at(-1), observation);
+  };
+
+  const full = selectImpact(map, ["docs/some-new-note.md"]);
+  assert.equal(full.allSelected, true);
+  assertObservationLastInPart(full);
+
+  const partialRules = map.rules.filter(
+    (candidate) => candidate.suites.includes(suiteId) && !candidate.suites.includes("all"),
+  );
+  assert.ok(partialRules.length > 0);
+  for (const rule of partialRules) {
+    const matchingPath = rule.paths
+      .map((pattern) => pattern.replace(/\*\*/gu, "sample").replace(/\*/gu, "sample"))
+      .find((changedPath) =>
+        selectImpact(map, [changedPath]).matchedRuleIds.includes(rule.id),
+      );
+    assert.ok(matchingPath, `a representative path matches ${rule.id}`);
+    const selection = selectImpact(map, [matchingPath]);
+    assert.equal(selection.allSelected, false, rule.id);
+    assertObservationLastInPart(selection);
   }
 });
 

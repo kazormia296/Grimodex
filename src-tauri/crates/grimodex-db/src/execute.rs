@@ -4916,7 +4916,20 @@ mod tests {
             .iter()
             .filter(|table| is_read_open_table(table.name))
             .count();
-        assert_eq!((closed, read_open), (26, 58));
+        assert_eq!((closed, read_open), (40, 58));
+        for name in [
+            "agent_run_interactions",
+            "agent_runs",
+            "chronicle_date_migration_events",
+            "mastra_message_parts",
+            "mastra_thread_metadata",
+            "mastra_resources",
+            "mastra_observational_memory",
+            "mastra_memory_vectors",
+            "mastra_memory_vector_indexes",
+        ] {
+            assert!(is_closed_table(name), "{name}");
+        }
 
         // The `narrative_` tables outside the ledger stay
         // "unlisted" (K3/2: 27 at schema 41).  They are not closed by prefix

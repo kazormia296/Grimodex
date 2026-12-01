@@ -13,6 +13,7 @@ const buildSnapshotMock = vi.hoisted(() => vi.fn());
 const runPrepassMock = vi.hoisted(() => vi.fn());
 const getProjectSettingMock = vi.hoisted(() => vi.fn());
 const captureCodexCatalogRevisionMock = vi.hoisted(() => vi.fn());
+const resolveIdentityCorrectionSurfacesMock = vi.hoisted(() => vi.fn());
 
 vi.mock("./codexCatalogRevision", () => ({
   captureCodexCatalogRevision: captureCodexCatalogRevisionMock,
@@ -22,6 +23,9 @@ vi.mock("@/application/narrative-extraction/projectSnapshotAdapter", () => ({
 }));
 vi.mock("./extraction/entityCandidatePrepass", () => ({
   runEntityCandidatePrepass: runPrepassMock,
+}));
+vi.mock("./identityCorrectionApi", () => ({
+  resolveIdentityCorrectionSurfaces: resolveIdentityCorrectionSurfacesMock,
 }));
 vi.mock("@/features/settings/api", async (importOriginal) => {
   const actual =
@@ -206,6 +210,21 @@ describe("startCodexStructureExtraction: 見送り済みの表記を畳む（打
           "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
       }),
     );
+    resolveIdentityCorrectionSurfacesMock.mockReset();
+    resolveIdentityCorrectionSurfacesMock.mockImplementation(
+      async (
+        _projectId: string,
+        inputs: readonly { readonly sceneIds: readonly string[] }[],
+      ) => ({
+        resolutions: inputs.map(({ sceneIds }) => ({
+          byScene: (sceneIds.length > 0 ? sceneIds : [null]).map((sceneId) => ({
+            sceneId,
+            outcome: { kind: "none" as const },
+          })),
+        })),
+        unmatchedRuleCounts: { deletedEntry: 0, otherProjectEntry: 0 },
+      }),
+    );
   });
 
   it("却下済みで名簿に当たらない種を提案から外し、{surface,key} で run に残す", async () => {
@@ -223,6 +242,22 @@ describe("startCodexStructureExtraction: 見送り済みの表記を畳む（打
       { surface: "ミナト", key: "ミナト" },
     ]);
     expect(projection.dismissalsUnavailable).toBeUndefined();
+  });
+
+  it("Entity と Relation の引用に場面 id と題を設定する", async () => {
+    const projection = await runExtraction({
+      text: "ライカはベルカの友人だ",
+      surfaces: ["ライカ", "ベルカ"],
+    });
+    expect(projection.proposals.flatMap((row) => row.evidence)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ sceneId: "s1", sceneTitle: "Scene" }),
+      ]),
+    );
+    expect(projection.relationProposals).toHaveLength(1);
+    expect(projection.relationProposals[0]?.evidence[0]).toEqual(
+      expect.objectContaining({ sceneId: "s1", sceneTitle: "Scene" }),
+    );
   });
 
   it("名簿に完全一致する種は、却下済みでも畳まない", async () => {

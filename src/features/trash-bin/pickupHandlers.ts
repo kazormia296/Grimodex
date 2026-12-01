@@ -17,6 +17,7 @@ import type { RestoreOutcome } from "./restorers";
 import { restoreStructuralTrashItem } from "./api";
 import type { DropTarget, DropPoint } from "@/store/dropTargetRegistry";
 import { getFocusedEditor } from "@/store/focusedContentEditorStore";
+import { isEditorLockedByInlineAiPeer } from "@/features/editor/inlineAi/inlineAiPeerGuard";
 import { insertTrashItemIntoEditor } from "./editorInsert";
 import type { TrashItemData, TrashSubKind } from "./types";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -120,12 +121,18 @@ export async function dispatchDrop(
         message: "no editor available",
       };
     }
+    if (isEditorLockedByInlineAiPeer(editor)) {
+      return {
+        ok: false,
+        reason: "rejected",
+        message: i18next.t("inlineAi.peerLocked"),
+      };
+    }
     const inserted = insertTrashItemIntoEditor(editor, item);
     if (inserted === 0) {
       return {
         ok: false,
         reason: "rejected",
-        message: "empty payload",
       };
     }
     // 挿入は副作用。新 ID は発行しないので previewText を識別子として返す。

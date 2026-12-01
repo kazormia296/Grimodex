@@ -95,6 +95,13 @@ struct FakePlan {
     retire_release: AtomicBool,
     retire_quarantines: AtomicBool,
     retire_leaks_participant: AtomicBool,
+    /// DR-PUBG-5-18 (追補 4): a failing prepare releases the participant and
+    /// then stalls until `prepare_stall_release`, as the real worker does (its
+    /// cleanup drops the workspace pin inside `prepare`, before the owner thread
+    /// sees the `Err`). `prepare_stalled` counts the stalls that began.
+    prepare_failure_stalls: AtomicBool,
+    prepare_stalled: AtomicUsize,
+    prepare_stall_release: AtomicBool,
     create_times: Mutex<Vec<Instant>>,
 }
 
@@ -167,7 +174,16 @@ impl GraphWorker for FakeWorker {
         let mode = *lock(&self.plan.prepare_mode);
         match mode {
             PrepareMode::Ok => Ok(()),
-            PrepareMode::Fail(text) => Err(anyhow!(text)),
+            PrepareMode::Fail(text) => {
+                if self.plan.prepare_failure_stalls.load(Ordering::SeqCst) {
+                    drop(self.snapshot.take());
+                    self.plan.prepare_stalled.fetch_add(1, Ordering::SeqCst);
+                    while !self.plan.prepare_stall_release.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                Err(anyhow!(text))
+            }
             PrepareMode::Hold => self.hold(),
             PrepareMode::HoldThenFail(text) => {
                 self.hold()?;
@@ -412,17 +428,446 @@ fn a1_owner_is_not_activated_before_pub_g() {
 }
 
 #[test]
+fn profile_gate_closes_only_a_restricted_profile_without_a_confirmed_stop() {
+    // K32R-1: the one pure judgement the four call sites share.
+    let fixture = ProductFixture::with(true, false, true);
+    let unrestricted = fixture.state.profile_egress.status();
+    assert!(!unrestricted.restricted && unrestricted.in_flight_stopped);
+    assert_eq!(profile_gate(&unrestricted), None);
+    // The inputs of the judgement, one by one.
+    for (restricted, stopped, closed) in [
+        (false, true, false),
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let status = ProfileEgressStatus {
+            restricted,
+            in_flight_stopped: stopped,
+            ..unrestricted.clone()
+        };
+        assert_eq!(
+            profile_gate(&status),
+            closed.then_some(GraphUnavailable::NotActivated),
+            "restricted={restricted} stopped={stopped}"
+        );
+    }
+}
+
+/// A restricted profile whose stop barrier has begun and is not confirmed
+/// (the state a restricted startup is in until the stop is confirmed).
+fn enter_barrier(fixture: &ProductFixture) {
+    let status = fixture
+        .state
+        .profile_egress
+        .begin_startup_barrier()
+        .expect("barrier");
+    assert!(status.restricted && !status.in_flight_stopped);
+}
+
+fn leave_barrier(fixture: &ProductFixture) {
+    let status = fixture
+        .state
+        .profile_egress
+        .confirm_in_flight_stopped()
+        .expect("stop confirmed");
+    assert!(status.restricted && status.in_flight_stopped);
+}
+
+#[test]
+fn a_restricted_profile_before_its_stop_is_confirmed_is_not_activated() {
+    let fixture = ProductFixture::new();
+    enter_barrier(&fixture);
+    assert!(matches!(
+        fixture.begin("entity"),
+        GraphBegin::Unavailable(GraphUnavailable::NotActivated)
+    ));
+    assert_eq!(creates_of(&fixture), 0);
+    let diagnostics = fixture.diagnostics();
+    assert_eq!(
+        diagnostics.unavailable[GraphUnavailable::NotActivated.index()],
+        1
+    );
+    assert_eq!(
+        diagnostics.unavailable[GraphUnavailable::ProfileNotRestricted.index()],
+        0,
+        "the old reason is no longer produced"
+    );
+    // Once the stop is confirmed the same begin goes on.
+    leave_barrier(&fixture);
+    assert!(matches!(
+        fixture.begin("entity"),
+        GraphBegin::Unavailable(GraphUnavailable::Warming)
+    ));
+}
+
+fn creates_of(fixture: &ProductFixture) -> usize {
+    fixture.plan.creates.load(Ordering::SeqCst)
+}
+
+#[test]
+fn the_owner_thread_admits_no_worker_while_the_barrier_is_on() {
+    // The barrier begins after `begin` passed and before the owner thread
+    // admits: nothing is created or queried.
+    let fixture = ProductFixture::new();
+    let weak = Arc::downgrade(&fixture.state);
+    fixture
+        .state
+        .nir1_graph
+        .set_admit_hook_for_test(Arc::new(move || {
+            if let Some(state) = weak.upgrade() {
+                let _ = state.profile_egress.begin_startup_barrier();
+            }
+        }));
+    assert!(matches!(
+        fixture.begin("entity"),
+        GraphBegin::Unavailable(GraphUnavailable::Warming)
+    ));
+    wait_until("the owner thread to give up", || {
+        fixture.kind() != GraphSlotKind::Preparing
+    });
+    assert_eq!(creates_of(&fixture), 0, "no worker while the barrier is on");
+    assert_eq!(fixture.plan.queries.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_query_does_not_start_across_the_barrier_and_its_worker_is_retired() {
+    // K32R-2: a worker made while the profile admitted the Graph is retired,
+    // not returned to READY, when the barrier is on where its query would
+    // start. The held query (the product's Related Scenes path) is answered
+    // not-activated and no query reaches the worker.
+    let fixture = ProductFixture::new();
+    *lock(&fixture.plan.prepare_mode) = PrepareMode::Hold;
+    let ticket = pending(
+        fixture
+            .state
+            .nir1_graph
+            .begin_deferred(&fixture.state, fixture.query("entity")),
+    );
+    ticket.release_after_own_commits();
+    wait_until("the prepare to be under way", || {
+        fixture.plan.prepares.load(Ordering::SeqCst) == 1
+    });
+    enter_barrier(&fixture);
+    fixture.plan.release.store(true, Ordering::SeqCst);
+    match ticket.wait_timeout(Duration::from_secs(5)) {
+        Some(GraphTicketOutcome::Unavailable(reason)) => {
+            assert_eq!(reason, GraphUnavailable::NotActivated)
+        }
+        _ => panic!("expected not-activated"),
+    }
+    wait_until("the slot to be free", || {
+        fixture.kind() == GraphSlotKind::Empty
+    });
+    assert_eq!(fixture.plan.queries.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.plan.retires.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.state.nir1_graph.cache_len_for_test(), 0);
+    ticket.finish(GraphTicketUse::Unused);
+}
+
+#[test]
+fn a_begin_query_does_not_start_across_the_barrier_and_its_worker_is_retired() {
+    // K32R-2 on the `begin` path (held = false): a READY worker is queried
+    // through `serve_ready`. The barrier begins between that begin (which
+    // passed) and the owner thread's query start: no query reaches the worker,
+    // it is retired (not returned to READY), and the ticket is not-activated.
+    let fixture = ProductFixture::new();
+    fixture.warm();
+    assert_eq!(creates_of(&fixture), 1);
+    let weak = Arc::downgrade(&fixture.state);
+    fixture
+        .state
+        .nir1_graph
+        .set_query_hook_for_test(Arc::new(move || {
+            if let Some(state) = weak.upgrade() {
+                let _ = state.profile_egress.begin_startup_barrier();
+            }
+        }));
+    let ticket = pending(fixture.begin("entity"));
+    match ticket.wait_timeout(Duration::from_secs(5)) {
+        Some(GraphTicketOutcome::Unavailable(reason)) => {
+            assert_eq!(reason, GraphUnavailable::NotActivated)
+        }
+        _ => panic!("expected not-activated"),
+    }
+    wait_until("the slot to be free", || {
+        fixture.kind() == GraphSlotKind::Empty
+    });
+    assert_eq!(fixture.plan.queries.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.plan.retires.load(Ordering::SeqCst), 1);
+    assert_eq!(creates_of(&fixture), 1, "nothing is rebuilt across the barrier");
+    ticket.finish(GraphTicketUse::Unused);
+}
+
+#[test]
+fn a_ready_worker_made_unrestricted_is_not_reused_after_activation() {
+    // K32R-2 (caller_epoch): the worker was admitted at caller_epoch 0. The
+    // first restricted activation (stop confirmed) moves the epoch to 1, so the
+    // READY worker answers no restricted caller: it is retired unqueried and a
+    // cold worker is built through the rekey path.
+    let fixture = ProductFixture::with(true, false, true);
+    fixture.warm();
+    assert_eq!(creates_of(&fixture), 1);
+    assert_eq!(fixture.state.profile_egress.status().caller_epoch, 0);
+    let status = fixture
+        .state
+        .profile_egress
+        .activate_first_restricted_publication(
+            &crate::main_grant::ConsumedProfileActivation::for_test(),
+            true,
+        )
+        .expect("restricted profile");
+    assert_eq!(status.caller_epoch, 1);
+    assert!(status.restricted && status.in_flight_stopped);
+    assert!(
+        matches!(
+            fixture.begin("entity"),
+            GraphBegin::Unavailable(GraphUnavailable::Warming)
+        ),
+        "the old worker is not queried"
+    );
+    wait_until("the cold rebuild to be READY", || {
+        creates_of(&fixture) == 2 && fixture.kind() == GraphSlotKind::Ready
+    });
+    assert_eq!(fixture.plan.retires.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.plan.queries.load(Ordering::SeqCst), 0);
+    // The new worker carries epoch 1 and is used.
+    let ticket = pending(fixture.begin("entity"));
+    assert!(matches!(
+        ticket.wait_timeout(Duration::from_secs(5)),
+        Some(GraphTicketOutcome::Available(_))
+    ));
+    assert_eq!(fixture.plan.queries.load(Ordering::SeqCst), 1);
+    assert_eq!(creates_of(&fixture), 2);
+    ticket.finish(GraphTicketUse::Unused);
+}
+
+#[test]
+fn a_ready_worker_of_the_same_epoch_is_reused() {
+    // The counterpart: same caller_epoch, the READY worker answers as before.
+    let fixture = ProductFixture::new();
+    fixture.warm();
+    let ticket = pending(fixture.begin("entity"));
+    assert!(matches!(
+        ticket.wait_timeout(Duration::from_secs(5)),
+        Some(GraphTicketOutcome::Available(_))
+    ));
+    assert_eq!(creates_of(&fixture), 1);
+    assert_eq!(fixture.plan.queries.load(Ordering::SeqCst), 1);
+    ticket.finish(GraphTicketUse::Unused);
+}
+
+#[test]
+fn a_queued_query_of_a_worker_from_an_older_epoch_is_not_started() {
+    // The same epoch check where the query starts: the activation (stop
+    // confirmed, so the barrier gate is open) comes after the query was queued.
+    let fixture = ProductFixture::with(true, false, true);
+    fixture.warm();
+    let weak = Arc::downgrade(&fixture.state);
+    fixture
+        .state
+        .nir1_graph
+        .set_query_hook_for_test(Arc::new(move || {
+            if let Some(state) = weak.upgrade() {
+                let _ = state.profile_egress.activate_first_restricted_publication(
+                    &crate::main_grant::ConsumedProfileActivation::for_test(),
+                    true,
+                );
+            }
+        }));
+    let ticket = pending(fixture.begin("entity"));
+    match ticket.wait_timeout(Duration::from_secs(5)) {
+        Some(GraphTicketOutcome::Unavailable(reason)) => {
+            assert_eq!(reason, GraphUnavailable::Invalidated)
+        }
+        _ => panic!("expected invalidated"),
+    }
+    wait_until("the slot to be free", || {
+        fixture.kind() == GraphSlotKind::Empty
+    });
+    assert_eq!(fixture.plan.queries.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.plan.retires.load(Ordering::SeqCst), 1);
+    ticket.finish(GraphTicketUse::Unused);
+}
+
+#[test]
+fn a_query_made_before_the_barrier_is_not_touched_by_the_new_check() {
+    // The same flow without the barrier still queries (the check opens).
+    let fixture = ProductFixture::new();
+    *lock(&fixture.plan.prepare_mode) = PrepareMode::Hold;
+    let ticket = pending(
+        fixture
+            .state
+            .nir1_graph
+            .begin_deferred(&fixture.state, fixture.query("entity")),
+    );
+    ticket.release_after_own_commits();
+    wait_until("the prepare to be under way", || {
+        fixture.plan.prepares.load(Ordering::SeqCst) == 1
+    });
+    fixture.plan.release.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        ticket.wait_timeout(Duration::from_secs(5)),
+        Some(GraphTicketOutcome::Available(_))
+    ));
+    assert_eq!(fixture.plan.queries.load(Ordering::SeqCst), 1);
+    ticket.finish(GraphTicketUse::Unused);
+}
+
+#[test]
+fn an_unrestricted_graph_cached_under_epoch_zero_is_not_reused_after_activation() {
+    // §3.5 (6): the cache key carries `caller_epoch`; the first restricted
+    // activation moves it, so what an unrestricted profile cached is never
+    // handed to the restricted caller. The entry is not consumed before the
+    // activation and the TTL is long, so only the key can make it unusable.
+    let fixture = ProductFixture::with(true, false, true);
+    fixture.state.nir1_graph.set_config_for_test(GraphOwnerConfig {
+        cache_ttl: Duration::from_secs(60),
+        ..fast_config()
+    });
+    assert_eq!(fixture.state.profile_egress.status().caller_epoch, 0);
+    let ticket = pending(
+        fixture
+            .state
+            .nir1_graph
+            .begin_deferred(&fixture.state, fixture.query("entity")),
+    );
+    ticket.release_after_own_commits();
+    assert!(matches!(
+        ticket.wait_timeout(Duration::from_secs(5)),
+        Some(GraphTicketOutcome::Available(_))
+    ));
+    ticket.finish(GraphTicketUse::Unused);
+    wait_until("the late cache", || {
+        fixture.state.nir1_graph.cache_len_for_test() == 1
+    });
+    wait_until("the end of the session", || {
+        fixture.kind() == GraphSlotKind::Empty
+    });
+    let status = fixture
+        .state
+        .profile_egress
+        .activate_first_restricted_publication(
+            &crate::main_grant::ConsumedProfileActivation::for_test(),
+            true,
+        )
+        .expect("restricted profile");
+    assert_eq!(status.caller_epoch, 1);
+    assert_eq!(
+        fixture.state.nir1_graph.cache_len_for_test(),
+        1,
+        "the entry is still there: nothing but the key is under test"
+    );
+    let again = fixture
+        .state
+        .nir1_graph
+        .begin_deferred(&fixture.state, fixture.query("entity"));
+    assert!(
+        !matches!(again, GraphBegin::Cached(_)),
+        "the epoch of the key differs"
+    );
+    if let GraphBegin::Pending(ticket) = again {
+        ticket.finish(GraphTicketUse::Cancelled);
+    }
+}
+
+#[test]
+fn a_worker_made_unrestricted_does_not_query_after_the_profile_restricts_and_barriers() {
+    // K32R-2, the case the check exists for: the worker was prepared while the
+    // profile was unrestricted; the profile is then restricted and its stop is
+    // not confirmed (a restart's barrier) where the query would start.
+    let fixture = ProductFixture::with(true, false, true);
+    *lock(&fixture.plan.prepare_mode) = PrepareMode::Hold;
+    let ticket = pending(
+        fixture
+            .state
+            .nir1_graph
+            .begin_deferred(&fixture.state, fixture.query("entity")),
+    );
+    ticket.release_after_own_commits();
+    wait_until("the prepare to be under way", || {
+        fixture.plan.prepares.load(Ordering::SeqCst) == 1
+    });
+    fixture
+        .state
+        .profile_egress
+        .activate_first_restricted_publication(
+            &crate::main_grant::ConsumedProfileActivation::for_test(),
+            false,
+        )
+        .expect("restricted, stop not confirmed");
+    let status = fixture.state.profile_egress.status();
+    assert!(status.restricted && !status.in_flight_stopped);
+    fixture.plan.release.store(true, Ordering::SeqCst);
+    match ticket.wait_timeout(Duration::from_secs(5)) {
+        Some(GraphTicketOutcome::Unavailable(reason)) => {
+            assert_eq!(reason, GraphUnavailable::NotActivated)
+        }
+        _ => panic!("expected not-activated"),
+    }
+    wait_until("the slot to be free", || {
+        fixture.kind() == GraphSlotKind::Empty
+    });
+    assert_eq!(fixture.plan.queries.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.plan.retires.load(Ordering::SeqCst), 1);
+    ticket.finish(GraphTicketUse::Unused);
+}
+
+#[test]
+fn with_authorized_preparation_still_refuses_an_unrestricted_profile_with_the_graph_gate_open() {
+    // §3.5 (4), narrowed to what this checks: opening the Graph gate for an
+    // unrestricted profile does not change `with_authorized_preparation`, which
+    // stays restricted-only (its closure is never run). What keeps an
+    // unrestricted capture out of the Graph owner end to end is the test
+    // `napi_unrestricted_capture_and_retirement_are_legacy_only_without_db_writes`
+    // in `nir1_prepared_request.rs`.
+    let fixture = ProductFixture::with(true, false, true);
+    assert!(fixture.state.nir1_graph.publication_is_open());
+    let status = fixture.state.profile_egress.status();
+    assert!(!status.restricted);
+    let caller = crate::profile_egress::CallerIdentity {
+        profile_id: status.profile_id,
+        caller_id: "unrestricted-caller".into(),
+        caller_epoch: status.caller_epoch,
+        sender_id: 1,
+        workspace_id: Some("workspace".into()),
+        session_id: "session".into(),
+    };
+    let mut reached = false;
+    let refused =
+        fixture
+            .state
+            .profile_egress
+            .with_authorized_preparation(&caller, "workspace", || {
+                reached = true;
+                Ok(())
+            });
+    assert!(refused.is_err());
+    assert!(!reached, "the preparation closure is never run");
+    assert_eq!(fixture.diagnostics().begins, 0);
+    assert_eq!(creates_of(&fixture), 0);
+}
+
+#[test]
 fn a1_module_has_no_napi_entry() {
     assert!(!include_str!("nir1_graph_product.rs").contains("#[napi"));
 }
 
 #[test]
-fn activation_requires_registration_restricted_profile_and_worker() {
+fn activation_requires_registration_the_profile_gate_and_worker() {
+    // K3/2 (Graph row): an unrestricted profile is not refused. It goes on to
+    // the worker like a restricted one (here: the first begin warms).
     let unrestricted = ProductFixture::with(true, false, true);
+    assert!(!unrestricted.state.profile_egress.status().restricted);
     assert!(matches!(
         unrestricted.begin("entity"),
-        GraphBegin::Unavailable(GraphUnavailable::ProfileNotRestricted)
+        GraphBegin::Unavailable(GraphUnavailable::Warming)
     ));
+    wait_until("READY", || unrestricted.kind() == GraphSlotKind::Ready);
+    assert_eq!(
+        unrestricted.diagnostics().unavailable[GraphUnavailable::ProfileNotRestricted.index()],
+        0
+    );
     let no_worker = ProductFixture::with(true, true, false);
     assert!(matches!(
         no_worker.begin("entity"),
@@ -571,15 +1016,11 @@ fn ready_publication_and_startup_never_prewarm() {
 #[test]
 fn cancelled_ticket_never_publishes_or_caches() {
     let fixture = ProductFixture::new();
+    let notices = recording_notifier(&fixture);
     fixture.warm();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&calls);
-    assert!(fixture
-        .state
-        .nir1_graph
-        .set_graph_ready_notifier(Arc::new(move |_notice: &GraphReadyNotice| {
-            counted.fetch_add(1, Ordering::SeqCst);
-        })));
+    wait_until("announcement of the first READY", || {
+        lock(&notices).len() == 1
+    });
     *lock(&fixture.plan.query_mode) = QueryMode::Hold;
     let ticket = pending(fixture.begin("entity"));
     let waiter = ticket.waiter();
@@ -601,7 +1042,8 @@ fn cancelled_ticket_never_publishes_or_caches() {
     assert_eq!(fixture.plan.queries.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.diagnostics().retired_idle, 0);
     assert_eq!(fixture.state.nir1_graph.cache_len_for_test(), 0);
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    // Only the first READY was announced.
+    assert_eq!(lock(&notices).len(), 1);
 }
 
 /// DR-DBC-7: replaces `cancel_before_the_freshness_read_never_queries`, which
@@ -655,15 +1097,11 @@ fn cancel_before_the_owner_receives_the_query_never_queries() {
 #[test]
 fn late_unused_result_fills_the_single_entry_cache_and_notifies() {
     let fixture = ProductFixture::new();
+    let notices = recording_notifier(&fixture);
     fixture.warm();
-    let notices = Arc::new(Mutex::new(Vec::<String>::new()));
-    let recorded = Arc::clone(&notices);
-    assert!(fixture
-        .state
-        .nir1_graph
-        .set_graph_ready_notifier(Arc::new(move |notice: &GraphReadyNotice| {
-            lock(&recorded).push(notice.project_id.clone());
-        })));
+    wait_until("announcement of the first READY", || {
+        lock(&notices).len() == 1
+    });
     *lock(&fixture.plan.query_mode) = QueryMode::Hold;
     let ticket = pending(fixture.begin("entity"));
     ticket.finish(GraphTicketUse::Unused);
@@ -671,7 +1109,11 @@ fn late_unused_result_fills_the_single_entry_cache_and_notifies() {
     wait_until("late cache", || {
         fixture.state.nir1_graph.cache_len_for_test() == 1
     });
-    assert_eq!(lock(&notices).clone(), vec![PROJECT.to_string()]);
+    // The first READY, then the late-cache announcement.
+    assert_eq!(
+        lock(&notices).clone(),
+        vec![PROJECT.to_string(), PROJECT.to_string()]
+    );
     match fixture.begin("entity") {
         GraphBegin::Cached(cached) => {
             assert_eq!(cached.graph.seed_entity_id, "entity");
@@ -1603,6 +2045,12 @@ fn cache_entry_is_usable_only_before_ttl_with_the_same_epochs() {
         ..key.clone()
     };
     assert!(!cache_entry_usable(&entry, &other_caller, 7, stored_at, ttl));
+    // An unrestricted profile's epoch (0) never matches the activated one (1).
+    let unrestricted = CacheKey {
+        caller_epoch: 0,
+        ..key.clone()
+    };
+    assert!(!cache_entry_usable(&entry, &unrestricted, 7, stored_at, ttl));
 }
 
 #[test]
@@ -2051,14 +2499,11 @@ fn preparing_refuses_another_key_as_busy_without_reserving_it() {
 #[test]
 fn quarantined_late_unused_result_never_refills_the_cache() {
     let fixture = ProductFixture::new();
+    let notices = recording_notifier(&fixture);
     fixture.warm();
-    let notified = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&notified);
-    assert!(fixture.state.nir1_graph.set_graph_ready_notifier(Arc::new(
-        move |_notice: &GraphReadyNotice| {
-            counter.fetch_add(1, Ordering::SeqCst);
-        }
-    )));
+    wait_until("announcement of the first READY", || {
+        lock(&notices).len() == 1
+    });
     // The result is delivered, but its cleanup cannot be proved: quarantine.
     *lock(&fixture.plan.query_mode) = QueryMode::OkThenQuarantine;
     let ticket = pending(fixture.begin("entity"));
@@ -2072,7 +2517,8 @@ fn quarantined_late_unused_result_never_refills_the_cache() {
     // The caller finishes late and unused, after the quarantine.
     ticket.finish(GraphTicketUse::Unused);
     assert_eq!(fixture.state.nir1_graph.cache_len_for_test(), 0);
-    assert_eq!(notified.load(Ordering::SeqCst), 0);
+    // Only the first READY was announced.
+    assert_eq!(lock(&notices).len(), 1);
     assert!(matches!(
         fixture.begin("entity"),
         GraphBegin::Unavailable(GraphUnavailable::RestartRequired)
@@ -2348,8 +2794,11 @@ fn unserved_projects_are_distinct_bounded_and_taken_once() {
 #[test]
 fn a_result_finished_unused_after_it_arrived_fills_the_cache_and_announces() {
     let fixture = ProductFixture::new();
-    fixture.warm();
     let notices = recording_notifier(&fixture);
+    fixture.warm();
+    wait_until("announcement of the first READY", || {
+        lock(&notices).len() == 1
+    });
     let ticket = pending(fixture.begin("entity"));
     assert!(matches!(
         ticket.wait_timeout(Duration::from_secs(2)),
@@ -2359,15 +2808,22 @@ fn a_result_finished_unused_after_it_arrived_fills_the_cache_and_announces() {
     assert_eq!(fixture.state.nir1_graph.cache_len_for_test(), 0);
     ticket.finish(GraphTicketUse::Unused);
     assert_eq!(fixture.state.nir1_graph.cache_len_for_test(), 1);
-    assert_eq!(lock(&notices).clone(), vec![PROJECT.to_string()]);
+    // The first READY, then the late-cache announcement.
+    assert_eq!(
+        lock(&notices).clone(),
+        vec![PROJECT.to_string(), PROJECT.to_string()]
+    );
     assert_eq!(fixture.diagnostics().late_cached, 1);
 }
 
 #[test]
 fn dropping_an_unfinished_ticket_cancels_the_query_and_never_caches() {
     let fixture = ProductFixture::new();
-    fixture.warm();
     let notices = recording_notifier(&fixture);
+    fixture.warm();
+    wait_until("announcement of the first READY", || {
+        lock(&notices).len() == 1
+    });
     *lock(&fixture.plan.query_mode) = QueryMode::Hold;
     let ticket = pending(fixture.begin("entity"));
     let waiter = ticket.waiter();
@@ -2385,7 +2841,8 @@ fn dropping_an_unfinished_ticket_cancels_the_query_and_never_caches() {
         fixture.plan.retires.load(Ordering::SeqCst) == 1
     });
     assert_eq!(fixture.state.nir1_graph.cache_len_for_test(), 0);
-    assert!(lock(&notices).is_empty());
+    // Only the first READY was announced; the cancelled query announced nothing.
+    assert_eq!(lock(&notices).clone(), vec![PROJECT.to_string()]);
 }
 
 #[test]

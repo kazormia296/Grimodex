@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolResult } from "@/features/chat/agent/agentTypes";
 import type { ChatIrUsedIds } from "@/features/chat/agent/chatTurnToolScope";
+import {
+  ALREADY_INJECTED_CODEX_ENTRY_SUMMARY,
+  alreadyInjectedCodexEntryContent,
+} from "@/../electron/shared/readDomain/features/codex/alreadyInjectedEntry";
 
 const gate = vi.hoisted(() => ({ enabled: false }));
 vi.mock("@/features/chat/agent/chatAgentIrAvailability", () => ({
@@ -25,6 +29,112 @@ type ExecuteReadOnlyTool = Parameters<
 function result(name: string, toolCallId: string): ToolResult {
   return { toolCallId, name, content: {}, summary: name, tokensUsed: 0 };
 }
+
+describe("createChatResearchSubagentHandler", () => {
+  function setup() {
+    type Options = Parameters<typeof createChatResearchSubagentHandler>[0];
+    const send = vi.fn<Options["sendAgentMessage"]>().mockResolvedValue({
+      blocks: [{ type: "text", content: "findings" }],
+      stopReason: "end_turn",
+    });
+    const read = vi.fn<ExecuteReadOnlyTool>(async (name, id) =>
+      result(name, id),
+    );
+    const set = vi.fn<Options["set"]>();
+    const createTurn = () =>
+      createChatResearchSubagentHandler({
+        set,
+        sendAgentMessage: send,
+        executeReadOnlyTool: read,
+        recordAiUsage: vi.fn(),
+        assertTurnAuthority: () => {},
+        isCurrentTurn: () => true,
+        shouldAbortTurn: () => false,
+        signal: new AbortController().signal,
+        getParentAuditExecutionId: () => "parent-send",
+        resolveTransportOverride: () => ({}),
+        turnRoute: null,
+        turnProjectId: "project",
+        operationId: "turn",
+        assistantMessageId: "assistant",
+        projectLanguage: "ja",
+        model: "test-model",
+        provider: "test-provider",
+        usageRoute: null,
+        tokenEstimatorFamily: "o200k_base",
+        apiVariant: null,
+        thinkingParams: {},
+        tokenBudget: 8_000,
+        parentMaxToolCalls: 10,
+        systemPrompt: "Research",
+        limitMessage: "Summarize",
+      });
+    return { createTurn, send, read, set };
+  }
+
+  it("starts at most four research children per parent turn", async () => {
+    const { createTurn, send } = setup();
+    const run = createTurn();
+    const task = { task: "Find references" };
+    for (let i = 0; i < 4; i++) {
+      expect((await run("run_research", `child-${i}`, task))?.content).toEqual({
+        findings: "findings",
+        toolCalls: 0,
+      });
+    }
+    const refused = await run("run_research", "fifth", task);
+    expect(refused?.error).toContain("limit reached");
+    expect(send).toHaveBeenCalledTimes(4);
+
+    const nextTurn = createTurn();
+    expect((await nextTurn("run_research", "next", task))?.content).toEqual({
+      findings: "findings",
+      toolCalls: 0,
+    });
+    expect(send).toHaveBeenCalledTimes(5);
+  });
+
+  it("runs a read in the child budget and links the reply to the child send when nesting is refused", async () => {
+    const { createTurn, send, read, set } = setup();
+    send.mockResolvedValueOnce({
+      blocks: [
+        { type: "tool_use", name: "list_chapters", id: "read", input: {} },
+        {
+          type: "tool_use",
+          name: "run_research",
+          id: "nested",
+          input: { task: "More" },
+        },
+      ],
+      stopReason: "tool_use",
+    });
+    await createTurn()("run_research", "child", { task: "Find references" });
+
+    expect(read).toHaveBeenCalledExactlyOnceWith("list_chapters", "read", {});
+    expect(set).toHaveBeenCalledWith({
+      subAgentProgress: expect.objectContaining({
+        maxCalls: 5,
+        tokenBudget: 4_000,
+      }),
+    });
+    expect(send).toHaveBeenCalledTimes(2);
+    const [[, , first], [messages, , second]] = send.mock.calls;
+    expect(messages).toContainEqual(
+      expect.objectContaining({
+        role: "tool_result",
+        toolUseId: "nested",
+        isError: true,
+      }),
+    );
+    expect(first).toMatchObject({
+      pathId: "agent_research_subagent",
+      parentExecutionId: "parent-send",
+      executionId: expect.any(String),
+    });
+    expect(second.parentExecutionId).toBe(first.executionId);
+    expect(second.executionId).not.toBe(first.executionId);
+  });
+});
 
 describe("createGuardedExecuteTool", () => {
   function setup(
@@ -101,7 +211,10 @@ describe("createGuardedExecuteTool", () => {
   it("short-circuits an entry that is already injected", async () => {
     const s = setup();
     const out = await s.guarded("get_codex_entry", "t1", { id: "injected-1" });
-    expect(out.summary).toBe("Already injected (short-circuited)");
+    // Main's Mastra path answers from the shared helper; this file keeps its own literals
+    // so the startup graph does not grow. Hold the two together here.
+    expect(out.content).toEqual(alreadyInjectedCodexEntryContent("injected-1"));
+    expect(out.summary).toBe(ALREADY_INJECTED_CODEX_ENTRY_SUMMARY);
     expect(s.executeTool).not.toHaveBeenCalled();
   });
 
@@ -181,20 +294,34 @@ describe("createChatTurnToolContext", () => {
     vi.clearAllMocks();
   });
 
-  it("B-T5: returns the very same functions while the constant is false", () => {
-    const context = createChatTurnToolContext(input);
-    expect(context.executeTool).toBe(executeTool);
-    expect(context.executeReadOnlyTool).toBe(executeReadOnlyTool);
+  it("passes only the pinned scene while the IR gate is false", async () => {
+    const turn = { ...input };
+    const context = createChatTurnToolContext(turn);
+    turn.currentSceneId = "scene-2";
+    await context.executeTool("search_events", "t1", {});
+    await context.executeReadOnlyTool("search_events", "t2", {});
+    expect(executeTool.mock.calls[0]![4]).toEqual({
+      currentSceneId: "scene-1",
+    });
+    expect(executeReadOnlyTool.mock.calls[0]![3]).toEqual({
+      currentSceneId: "scene-1",
+    });
     const record = { params: {} } as { params: object; usedIds?: unknown };
     context.attachUsedIds(record as never);
     expect(record.usedIds).toBeUndefined();
   });
 
-  it("returns the same functions for a send that is not a private Agent's", () => {
+  it("passes only the pinned scene for a send that is not a private Agent's", async () => {
     gate.enabled = true;
     const context = createChatTurnToolContext({ ...input, enabled: false });
-    expect(context.executeTool).toBe(executeTool);
-    expect(context.executeReadOnlyTool).toBe(executeReadOnlyTool);
+    await context.executeTool("search_events", "t1", {});
+    await context.executeReadOnlyTool("search_events", "t2", {});
+    expect(executeTool.mock.calls[0]![4]).toEqual({
+      currentSceneId: "scene-1",
+    });
+    expect(executeReadOnlyTool.mock.calls[0]![3]).toEqual({
+      currentSceneId: "scene-1",
+    });
   });
 
   it("binds scope and ir to the main agent, and the scope only to the sub-agent", async () => {
@@ -206,6 +333,7 @@ describe("createChatTurnToolContext", () => {
     await context.executeTool("search_events", "t1", params, authorization);
     const [, , , auth, main] = executeTool.mock.calls[0]!;
     expect(auth).toBe(authorization);
+    expect(main?.currentSceneId).toBe("scene-1");
     expect(main?.scope).toEqual({ projectId: "p1", currentSceneId: "scene-1" });
     expect(main?.ir).toMatchObject({
       workspacePath: "/w",
@@ -217,9 +345,10 @@ describe("createChatTurnToolContext", () => {
     await context.executeReadOnlyTool("search_events", "t2", params);
     const sub = executeReadOnlyTool.mock.calls[0]![3];
     expect(sub).toEqual({
+      currentSceneId: "scene-1",
       scope: { projectId: "p1", currentSceneId: "scene-1" },
     });
-    expect(Object.keys(sub!)).toEqual(["scope"]);
+    expect(Object.keys(sub!)).toEqual(["currentSceneId", "scope"]);
   });
 
   it("normalizes an empty Scene id to null and floors the cap at 1 token", async () => {
@@ -232,6 +361,7 @@ describe("createChatTurnToolContext", () => {
     });
     await context.executeTool("search_events", "t1", {});
     const main = executeTool.mock.calls[0]![4];
+    expect(main?.currentSceneId).toBeNull();
     expect(main?.scope?.currentSceneId).toBeNull();
     expect(main?.ir?.workspacePath).toBeNull();
     expect(main?.ir?.tokenCap).toBe(1);

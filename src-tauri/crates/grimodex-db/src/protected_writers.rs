@@ -282,6 +282,12 @@ mod tests {
             .get("narrative_protected_fixture")
             .expect("fixture");
         assert_eq!(fixture.enforcement, WriterEnforcement::Active);
+        let applications = registry
+            .get("identity_correction_applications")
+            .expect("identity correction applications");
+        assert_eq!(applications.enforcement, WriterEnforcement::Active);
+        assert_eq!(applications.protection, WriterProtection::Table);
+        assert_eq!(applications.writer, "identity-correction.application");
     }
 
     #[test]

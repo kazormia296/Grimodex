@@ -24,6 +24,11 @@ export function runGridBeatMutation<T>(
   return run;
 }
 
+/** Grid がこの場面の置き場と DB を書いている間は true。 */
+export function isGridBeatMutationRunning(sceneId: string): boolean {
+  return sceneTails.has(sceneId);
+}
+
 export function _resetGridBeatMutationQueueForTests(): void {
   sceneTails.clear();
 }

@@ -1,5 +1,6 @@
 import type { Editor } from "@tiptap/core";
 import { BEAT_STREAM_META } from "@/features/editor/GeneratedProseBlockNode";
+import { isEditorLockedByInlineAiPeer } from "../inlineAi/inlineAiPeerGuard";
 
 export interface BeatLocation {
   /** Position of the sceneBeat node start. */
@@ -62,6 +63,7 @@ export function ensureGeneratedBlock(
   editor: Editor,
   beatId: string,
 ): { blockPos: number; blockSize: number } | null {
+  if (isEditorLockedByInlineAiPeer(editor)) return null;
   const existing = findGeneratedBlockForBeat(editor, beatId);
   if (existing) return existing;
 
@@ -96,8 +98,8 @@ export function ensureGeneratedBlock(
  * upstream edits during streaming don't drift the insertion point, and a
  * mid-stream beat deletion makes this a clean no-op.
  *
- * Returns `true` when the chunk was applied, `false` when the linked block
- * is no longer reachable (orphaned stream — caller should stop streaming).
+ * Returns `false` when the caller should stop streaming: the linked block
+ * is no longer reachable or the peer pane now owns an inline-AI diff.
  *
  * `\n` in the chunk triggers a fresh paragraph inside the block.
  */
@@ -108,6 +110,7 @@ export function appendBeatChunk(
   authorship: { model: string; traceId: string; timestamp?: string },
 ): boolean {
   if (chunk.length === 0) return true;
+  if (isEditorLockedByInlineAiPeer(editor)) return false;
 
   const block = findGeneratedBlockForBeat(editor, beatId);
   if (!block) return false;
