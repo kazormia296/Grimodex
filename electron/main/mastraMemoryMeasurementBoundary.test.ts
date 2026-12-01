@@ -42,6 +42,7 @@ describe("MP-10 local measurement", () => {
         directory + "/campaign.test.mjs",
         directory + "/session.test.mjs",
         directory + "/compare-local.test.mjs",
+        directory + "/embed-local.test.mjs",
       ],
       {
         cwd: repo,
