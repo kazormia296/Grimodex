@@ -1,3 +1,4 @@
+import type { ChatState } from "./chatStoreTypes";
 import { resolveAgentPrivacyPlan } from "@/features/chat/agent/agentPrivacy";
 import { getEffortForTask } from "@/features/chat/agent/modelLimits";
 import type { WebSearchConfig } from "@/features/chat/agent/agentTypes";
@@ -407,5 +408,51 @@ export function isTurnSendConditionUnchanged(input: {
   return (
     routeKey(resolvedChatTurnRouteAuthorityKey(route)) ===
     routeKey(input.capturedRouteKey)
+  );
+}
+
+type TurnConversationState = Pick<
+  ChatState,
+  | "activeProjectId"
+  | "activeSessionId"
+  | "chatScope"
+  | "scopeAnchorId"
+  | "threadFocusOverride"
+  | "activeSceneId"
+>;
+
+/** 送信開始時の会話（作品・会話・範囲・時点）。 */
+export interface CapturedTurnConversation {
+  turnProjectId: string;
+  turnSessionId: string | null;
+  chatScope: ChatState["chatScope"];
+  scopeAnchorId: ChatState["scopeAnchorId"];
+  threadFocusOverride: ChatState["threadFocusOverride"];
+  effectiveSceneId: string | null;
+  activeSceneId: ChatState["activeSceneId"];
+}
+
+/** この回の会話のままか。 */
+export function isTurnConversationCurrent(
+  current: TurnConversationState,
+  fallbackProjectId: () => string | null,
+  captured: CapturedTurnConversation,
+): boolean {
+  const currentProjectId = current.activeProjectId ?? fallbackProjectId();
+  const sameThreadFocus =
+    current.threadFocusOverride?.threadId ===
+    captured.threadFocusOverride?.threadId;
+  const sameScene = current.activeSceneId === captured.activeSceneId;
+  const sameTemporalAnchor =
+    captured.effectiveSceneId !== null
+      ? captured.turnSessionId !== null || sameScene
+      : sameScene;
+  return (
+    currentProjectId === captured.turnProjectId &&
+    current.activeSessionId === captured.turnSessionId &&
+    current.chatScope === captured.chatScope &&
+    current.scopeAnchorId === captured.scopeAnchorId &&
+    sameThreadFocus &&
+    sameTemporalAnchor
   );
 }

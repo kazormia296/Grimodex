@@ -4425,6 +4425,9 @@ describe("useChatStore", () => {
         ],
         stopReason: "tool_use",
       };
+      let useLicenseStore: Awaited<
+        typeof import("@/features/license/store")
+      >["useLicenseStore"];
       let previousSettings: ReturnType<
         typeof useAiSettingsStore.getState
       >["settings"];
@@ -4434,6 +4437,7 @@ describe("useChatStore", () => {
 
       beforeEach(async () => {
         const { AGENT_TOOLS } = await import("./agent/toolDefinitions");
+        ({ useLicenseStore } = await import("@/features/license/store"));
         previousSettings = useAiSettingsStore.getState().settings;
         prepare = useChatStore.getState().refreshContextLayers;
         useAiSettingsStore.setState({
@@ -4529,6 +4533,56 @@ describe("useChatStore", () => {
         expect(stored()[1]!.content).toBe("続きの返答");
       });
 
+      it.each([
+        [
+          "the model",
+          () => changeSettings({ model: "openrouter/openai/gpt-5.2" }),
+        ],
+        [
+          "the composer model",
+          () =>
+            useAiSettingsStore.setState({
+              chatModelOverride: "openrouter/openai/gpt-5.2",
+            }),
+        ],
+        ["the provider", () => changeSettings({ provider: "anthropic" })],
+      ])(
+        "stores what arrived without a new send after %s changes",
+        async (_label, change) => {
+          const { send, first } = await startPendingTurn();
+          change();
+          first.resolve(textReply("返答"));
+          await send;
+
+          expect(mockSendAgentMessage).toHaveBeenCalledOnce();
+          expect(mockGenerateSessionTitle).not.toHaveBeenCalled();
+          expect(stored().map((row) => [row.role, row.content])).toEqual([
+            ["user", "設定を変える前の依頼"],
+            ["assistant", "返答"],
+          ]);
+        },
+      );
+
+      it("stops before the tool and the next send after the model changes, keeping the request", async () => {
+        const { send, first } = await startPendingTurn();
+        changeSettings({ model: "openrouter/openai/gpt-5.2" });
+        first.resolve(toolReply);
+        await send;
+
+        expect(mockSendAgentMessage).toHaveBeenCalledOnce();
+        expect(stored()[0]).toMatchObject({
+          role: "user",
+          content: "設定を変える前の依頼",
+        });
+        const assistant = useChatStore
+          .getState()
+          .messages.find((message) => message.role === "assistant");
+        expect(
+          JSON.parse(assistant?.metadata ?? "{}").tool_calls ?? [],
+        ).toEqual([]);
+        expect(mockGenerateSessionTitle).not.toHaveBeenCalled();
+      });
+
       it("stores nothing when AI use for chat is turned off", async () => {
         useProjectStore.setState({
           currentProjectId: "proj-1",
@@ -4552,6 +4606,52 @@ describe("useChatStore", () => {
 
         expect(stored()).toEqual([]);
       });
+
+      it("keeps the request when the send fails after the model changed", async () => {
+        const { send, first } = await startPendingTurn();
+        changeSettings({ model: "openrouter/openai/gpt-5.2" });
+        first.reject(new Error("provider unavailable"));
+        await send;
+
+        expect(mockSendAgentMessage).toHaveBeenCalledOnce();
+        expect(stored().map((row) => [row.role, row.content])).toEqual([
+          ["user", "設定を変える前の依頼"],
+        ]);
+      });
+
+      it.each([
+        [
+          "the project",
+          () => useChatStore.setState({ activeProjectId: "project-other" }),
+        ],
+        [
+          "the license",
+          () =>
+            useLicenseStore.setState({
+              licensingEnabled: true,
+              status: "revoked",
+            }),
+        ],
+      ])(
+        "stores nothing when %s changes along with the model",
+        async (_label, change) => {
+          const previousLicense = useLicenseStore.getState();
+          const previousProject = useChatStore.getState().activeProjectId;
+          try {
+            const { send, first } = await startPendingTurn();
+            changeSettings({ model: "openrouter/openai/gpt-5.2" });
+            change();
+            first.resolve(textReply("返答"));
+            await send;
+
+            expect(mockSendAgentMessage).toHaveBeenCalledOnce();
+            expect(stored()).toEqual([]);
+          } finally {
+            useLicenseStore.setState(previousLicense);
+            useChatStore.setState({ activeProjectId: previousProject });
+          }
+        },
+      );
 
       it("stores nothing when the active conversation changes", async () => {
         const { send, first } = await startPendingTurn();

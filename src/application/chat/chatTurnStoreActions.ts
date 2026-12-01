@@ -16,6 +16,7 @@ import {
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import {
   getChatApiVariant,
+  isTurnConversationCurrent,
   isTurnSendConditionUnchanged,
 } from "./chatTurnRouting";
 import {
@@ -42,6 +43,7 @@ import {
   MAX_RATE_LIMIT_RETRIES,
   aiFailureToastText,
   classifyError,
+  createAssistantReplacement,
   createAssistantRowReservation,
   createRetryableCompletedTurnPersistence,
   createTurnRecovery,
@@ -325,67 +327,47 @@ function createChatTurnStoreActions(
         isCapturedWorkspaceCurrent(turnWorkspaceIdentity);
       const capturedBindingIsCurrent = (): boolean =>
         capturedWorkspaceIsCurrent() && capturedProjectIsCurrent();
-      const capturedChatAuthorityIsCurrent = (): boolean => {
-        const current = get();
-        const currentProjectId =
-          current.activeProjectId ?? getCurrentProjectId();
-        const sameThreadFocus =
-          current.threadFocusOverride?.threadId ===
-          threadFocusOverride?.threadId;
-        const sameTemporalAnchor =
-          effectiveSceneId !== null
-            ? turnSessionId !== null || current.activeSceneId === activeSceneId
-            : current.activeSceneId === activeSceneId;
-        return (
-          currentProjectId === turnProjectId &&
-          current.activeSessionId === turnSessionId &&
-          current.chatScope === chatScope &&
-          current.scopeAnchorId === scopeAnchorId &&
-          sameThreadFocus &&
-          sameTemporalAnchor &&
-          isTurnSendConditionUnchanged({
-            captured: preflightAuthority,
-            capturedRouteKey: turnRouteAuthorityKey,
-            agentMode: agentModeForThisSend,
-            ragEnabled: capturedRagEnabled,
-          })
-        );
-      };
+      const capturedConversationIsCurrent = (): boolean =>
+        isTurnConversationCurrent(get(), getCurrentProjectId, {
+          turnProjectId,
+          turnSessionId,
+          chatScope,
+          scopeAnchorId,
+          threadFocusOverride,
+          effectiveSceneId,
+          activeSceneId,
+        });
+      const capturedChatAuthorityIsCurrent = (): boolean =>
+        capturedConversationIsCurrent() &&
+        isTurnSendConditionUnchanged({
+          captured: preflightAuthority,
+          capturedRouteKey: turnRouteAuthorityKey,
+          agentMode: agentModeForThisSend,
+          ragEnabled: capturedRagEnabled,
+        });
       let mastraTurnAdmitted = false;
       const capturedTurnAuthorityIsCurrent = (): boolean =>
         mastraTurnAdmitted && transportStarted
           ? !shouldAbortTurn()
           : capturedBindingIsCurrent() && capturedChatAuthorityIsCurrent();
-      let replacementCommitted = false;
-      const commitAssistantReplacement = async (): Promise<void> => {
-        if (
-          !replacementAssistantMessageId ||
-          replacementCommitted ||
-          !capturedTurnAuthorityIsCurrent()
-        ) {
-          return;
-        }
-        try {
-          await chatApi.deleteMessage(replacementAssistantMessageId);
-          replacementCommitted = true;
-          if (capturedTurnAuthorityIsCurrent()) {
-            set((state) => ({
-              messages: state.messages.filter(
-                (message) => message.id !== replacementAssistantMessageId,
-              ),
-            }));
-          }
-        } catch (error) {
+      const commitAssistantReplacement = createAssistantReplacement({
+        replacementMessageId: replacementAssistantMessageId,
+        defaultMayReplace: capturedTurnAuthorityIsCurrent,
+        deleteMessage: (messageId) => chatApi.deleteMessage(messageId),
+        removeFromView: (messageId) =>
+          set((state) => ({
+            messages: state.messages.filter(
+              (message) => message.id !== messageId,
+            ),
+          })),
+        logFailure: (error) =>
           debugLog.error(
             "ChatStore",
             "regenerate replacement cleanup",
             errorDetail(error),
-          );
-          if (capturedTurnAuthorityIsCurrent()) {
-            toast.error(i18next.t("chat.deleteMessageFailed"));
-          }
-        }
-      };
+          ),
+        notifyFailure: () => toast.error(i18next.t("chat.deleteMessageFailed")),
+      });
       const mastraAuthorityLost = (): boolean =>
         turnRuntime.shouldAbortMastraTurn({
           explicitlyAborted: sendControl.aborted,
@@ -685,9 +667,27 @@ function createChatTurnStoreActions(
           isCurrentTurn() &&
           transportStarted &&
           (!mastraTurnAdmitted || capturedBindingIsCurrent());
+        // 送信の条件（モデルや接続先）だけが途中で変わった回。次の送信と tool は
+        // shouldAbortTurn が止め続ける。受け取った分は、同じ会話で AI の利用が
+        // 許されている間は保存する。Mastra の回は自分の判定のまま。
+        const mayStoreReceivedTurn = (): boolean =>
+          !mastraTurnAdmitted &&
+          transportStarted &&
+          !sendControl.aborted &&
+          isCurrentTurn() &&
+          canScheduleQuiescenceMutation() &&
+          capturedBindingIsCurrent() &&
+          capturedConversationIsCurrent() &&
+          !isAiFeatureBlockedByPolicy("chat") &&
+          !isWriteRestrictedByLicense();
+        const commitAgentReplacement = (): Promise<void> =>
+          commitAssistantReplacement(
+            () => capturedTurnAuthorityIsCurrent() || mayStoreReceivedTurn(),
+          );
         const finalizeStoppedAgentTurnAfterTransport = (): Promise<boolean> =>
           recovery.finalizeStoppedAgentTurnAfterTransport({
-            canFinalize: canFinalizeStoppedAgentTurn,
+            canFinalize: () =>
+              canFinalizeStoppedAgentTurn() || mayStoreReceivedTurn(),
             get,
             set,
             assistantMessageId: assistantMsg.id,
@@ -704,7 +704,7 @@ function createChatTurnStoreActions(
             chatApi,
             assistantRow,
             persistCompletedTurn,
-            commitAssistantReplacement,
+            commitAssistantReplacement: commitAgentReplacement,
             turnCoordinator,
             sendControl,
             debugLog,
@@ -1200,7 +1200,9 @@ function createChatTurnStoreActions(
           } = agentLoopResult;
 
           const stoppedAgentTurnCanFinalize = canFinalizeStoppedAgentTurn();
-          if (shouldAbortTurn() && !stoppedAgentTurnCanFinalize) {
+          const sendConditionLost =
+            !stoppedAgentTurnCanFinalize && shouldAbortTurn();
+          if (sendConditionLost && !mayStoreReceivedTurn()) {
             debugLog.warn(
               "ChatStore",
               `Agent completion lost turn authority: aborted=${sendControl.aborted} current=${isCurrentTurn()} transport=${transportStarted} workspace=${capturedWorkspaceIsCurrent()} project=${capturedProjectIsCurrent()} chat=${capturedChatAuthorityIsCurrent()}`,
@@ -1214,7 +1216,9 @@ function createChatTurnStoreActions(
                 outputTruncatedForContinuation ?? outputTruncated,
               stoppedReason: agentLoopResult.stoppedReason,
             },
-            agentModeForThisSend && !stoppedAgentTurnCanFinalize,
+            agentModeForThisSend &&
+              !stoppedAgentTurnCanFinalize &&
+              !sendConditionLost,
           );
           if (reason) {
             set({
@@ -1240,7 +1244,11 @@ function createChatTurnStoreActions(
           // in-memory メッセージ (UI 即時表示) と DB 永続化で共有する。
           const finalAgentMetadata = JSON.stringify({
             tool_calls: toolCallRecords,
-            ...(stoppedAgentTurnCanFinalize ? { stopped: true } : {}),
+            // 条件の変化で loop が途中で止まった回は、停止した回と同じ印で残す。
+            ...(stoppedAgentTurnCanFinalize ||
+            (sendConditionLost && agentLoopResult.stoppedReason === "aborted")
+              ? { stopped: true }
+              : {}),
             ...(outputTruncated ? { output_truncated: true } : {}),
             ...(finalThinkingBlocks.length > 0
               ? { thinking_blocks: finalThinkingBlocks }
@@ -1305,9 +1313,11 @@ function createChatTurnStoreActions(
             agentTokensOut,
             metadata: finalAgentMetadata,
             outputTruncated,
-            commitAssistantReplacement,
+            commitAssistantReplacement: commitAgentReplacement,
             finalize: async () =>
               recovery.finalizeAgentTurn({
+                // 条件が変わった回は、題の自動生成を新しい接続先へ送らない。
+                generateTitle: !sendConditionLost,
                 sessionId: sessionIdForPersist,
                 lastMessage: lastMsg,
                 previousMessages: prevMessages,
