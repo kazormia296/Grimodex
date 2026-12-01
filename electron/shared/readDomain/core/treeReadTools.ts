@@ -22,6 +22,7 @@ import type { CoreToolResult } from "./toolResult.js";
 
 export async function listChapters(
   ctx: CoreReadContext,
+  includeSourceBasis = false,
 ): Promise<CoreToolResult> {
   const projectId = requireCoreProjectId(ctx);
   const db = ctx.getDb();
@@ -33,6 +34,7 @@ export async function listChapters(
       title: treeNodes.title,
       status: treeNodes.status,
       sortOrder: treeNodes.sortOrder,
+      ...(includeSourceBasis && { version: treeNodes.version }),
     })
     .from(treeNodes)
     .where(
@@ -46,7 +48,8 @@ export async function listChapters(
     );
 
   // tree の読む順（DFS。兄弟ごとの sortOrder）。全体を 1 回の sortOrder で並べない。
-  const content = orderNodesInReadingOrder(nodes).map(({ node: n }) => ({
+  const ordered = orderNodesInReadingOrder(nodes).map(({ node }) => node);
+  const content = ordered.map((n) => ({
     id: n.id,
     parentId: n.parentId ?? null,
     nodeType: n.nodeType,
@@ -57,6 +60,9 @@ export async function listChapters(
   return {
     name: "list_chapters",
     content,
+    ...(includeSourceBasis && ordered.length
+      ? { sourceBasis: ordered.map(treeNodeBasis) }
+      : {}),
     summary: `${content.length} nodes (parts/chapters/scenes)`,
     tokensUsed: ctx.countTokens(json),
   };
@@ -64,6 +70,7 @@ export async function listChapters(
 
 export async function getChapterSummaries(
   ctx: CoreReadContext,
+  includeSourceBasis = false,
 ): Promise<CoreToolResult> {
   const projectId = requireCoreProjectId(ctx);
   const db = ctx.getDb();
@@ -77,6 +84,7 @@ export async function getChapterSummaries(
       title: treeNodes.title,
       synopsis: treeNodes.synopsis,
       sortOrder: treeNodes.sortOrder,
+      ...(includeSourceBasis && { version: treeNodes.version }),
     })
     .from(treeNodes)
     .where(
@@ -113,8 +121,25 @@ export async function getChapterSummaries(
   return {
     name: "get_chapter_summaries",
     content,
+    ...(includeSourceBasis && chapters.length
+      ? {
+          sourceBasis: chapters.flatMap((chapter) => [
+            treeNodeBasis(chapter),
+            ...(scenesByParent.get(chapter.id) ?? []).map(treeNodeBasis),
+          ]),
+        }
+      : {}),
     summary: `${chapters.length} chapters with scene summaries`,
     tokensUsed: ctx.countTokens(json),
+  };
+}
+
+function treeNodeBasis(node: { id: string; version?: number }) {
+  if (node.version === undefined) throw new Error("Missing tree node version");
+  return {
+    sourceKind: "tree_node",
+    sourceId: node.id,
+    version: String(node.version),
   };
 }
 
