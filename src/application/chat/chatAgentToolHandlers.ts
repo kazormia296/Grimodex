@@ -433,6 +433,7 @@ export function createGuardedExecuteTool(input: {
     const denied = writeGrantFailure(
       name,
       toolCallId,
+      params,
       authorization,
       chatMessageId,
     );

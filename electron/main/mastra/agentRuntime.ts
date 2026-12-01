@@ -18,6 +18,7 @@
 import { Agent } from "@mastra/core/agent";
 import { MastraCompositeStore } from "@mastra/core/storage";
 import { Memory } from "@mastra/memory";
+import type { ModelMessage } from "ai";
 
 import {
   type AgentSendGuard,
@@ -39,9 +40,11 @@ import type {
   AgentAuditSink,
   AgentRoute,
   AgentSend,
+  AgentWireArgs,
   AgentWireToolDefinition,
 } from "./agentWire.js";
 import type { ScopedMemoryBackend } from "./napiMemoryBackend.js";
+import type { restoreDurableMastraHistory } from "./durableMemoryHistory.js";
 import { createDurableMemorySteps } from "./durableMemorySteps.js";
 import { NativeMemoryStorage } from "./nativeMemoryStorage.js";
 import { NativeMemoryVector } from "./nativeMemoryVector.js";
@@ -277,13 +280,18 @@ async function createAgent(
   return { agent, threadOptions };
 }
 
-export function createMastraAgentRuntime(
-  options: MastraAgentRuntimeOptions = {},
+type RestoredHistory = Awaited<ReturnType<typeof restoreDurableMastraHistory>>;
+
+function createRuntime(
+  options: MastraAgentRuntimeOptions,
+  fixtureHistory?: RestoredHistory,
 ): MastraAgentRuntime {
   const logger = createMastraLogger(options.log ?? (() => undefined));
   return {
     async runTurn(input) {
       const memory = input.memory;
+      if (fixtureHistory && memory)
+        throw new Error("MASTRA_AGENT_REENTRY_PROBE_MEMORY_FORBIDDEN");
       const steps =
         memory?.durableRun &&
         createDurableMemorySteps(
@@ -358,6 +366,7 @@ export function createMastraAgentRuntime(
         send: input.send,
         audit: input.audit,
         originalTools: toolDefinitions,
+        priorToolUses: fixtureHistory?.priorToolUses,
         prepareSend,
         assertSendAllowed: steps
           ? async (context) => {
@@ -391,17 +400,14 @@ export function createMastraAgentRuntime(
       );
       assertAgentToolsAllowed(Object.keys(await agent.listTools()));
       if (input.memory) input.signal.throwIfAborted();
+      const prompt = messages.map(
+        (message): ModelMessage =>
+          message.role === "user"
+            ? { role: "user", content: message.content }
+            : { role: "assistant", content: message.content },
+      );
       await agent.generate(
-        messages.map(
-          (
-            message,
-          ):
-            | { role: "user"; content: string }
-            | { role: "assistant"; content: string } =>
-            message.role === "user"
-              ? { role: "user", content: message.content }
-              : { role: "assistant", content: message.content },
-        ),
+        fixtureHistory ? [...prompt, ...fixtureHistory.messages] : prompt,
         {
           ...AGENT_CALL_OPTIONS,
           ...threadOptions,
@@ -412,7 +418,7 @@ export function createMastraAgentRuntime(
               }
             : {}),
           maxSteps:
-            bindings.length === 0
+            fixtureHistory || bindings.length === 0
               ? 1
               : deriveAgentMaxSteps(input.maxToolCalls, input.maxUserQuestions),
           abortSignal: input.signal,
@@ -428,6 +434,31 @@ export function createMastraAgentRuntime(
       steps?.assertReady();
     },
   };
+}
+
+export function createMastraAgentRuntime(
+  options: MastraAgentRuntimeOptions = {},
+): MastraAgentRuntime {
+  return createRuntime(options);
+}
+
+/** A single synthetic next send after replaying completed M tool steps. */
+export function createClosedMReentryProbe(
+  history: RestoredHistory,
+  captureRequest: (request: AgentWireArgs) => void,
+) {
+  const runtime = createRuntime({}, history);
+  return (input: Omit<MastraAgentTurnInput, "memory" | "send">) =>
+    runtime.runTurn({
+      ...input,
+      async send(request) {
+        captureRequest(request);
+        return {
+          blocks: [{ type: "text", content: "finished" }],
+          stopReason: "end_turn",
+        };
+      },
+    });
 }
 
 export { Agent };

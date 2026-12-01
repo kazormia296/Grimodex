@@ -3956,8 +3956,9 @@ describe("useChatStore", () => {
       "project",
       "policy",
       "license",
+      "view switch",
     ] as const)(
-      "delivers %s to an accepted Mastra turn after view and model changes",
+      "handles %s for an accepted Mastra turn after view and model changes",
       async (cause) => {
         const transport = await import("@/lib/mastraAgentTurn");
         const { useLicenseStore } = await import("@/features/license/store");
@@ -4040,12 +4041,45 @@ describe("useChatStore", () => {
           .sendMessage("observe the active turn");
         try {
           await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+          const otherViewMessage = {
+            ...msg1,
+            id: "other-visible",
+            sessionId: session2.id,
+          };
           useChatStore.setState({
-            activeSessionId: "session-other",
+            activeSessionId:
+              cause === "view switch" ? session2.id : "session-other",
             activeSceneId: "scene-2",
+            ...(cause === "view switch"
+              ? { messages: [otherViewMessage] }
+              : {}),
           });
           useAiSettingsStore.setState({ chatModelOverride: "changed-model" });
           expect(cancel).not.toHaveBeenCalled();
+          if (cause === "view switch") {
+            finish();
+            await running;
+            expect(cancel).not.toHaveBeenCalled();
+            expect(
+              mockAddMessage.mock.calls.filter(
+                ([, role]) => role === "assistant",
+              ),
+            ).toEqual([
+              [
+                session1.id,
+                "assistant",
+                "last response",
+                expect.objectContaining({
+                  id: start.mock.calls[0]![0].chatMessageId,
+                }),
+              ],
+            ]);
+            expect(useChatStore.getState().messages).toEqual([
+              otherViewMessage,
+            ]);
+            expect(chatApi.generateSessionTitle).not.toHaveBeenCalled();
+            return;
+          }
           if (cause === "Stop") useChatStore.getState().stopGeneration();
           if (cause === "lease")
             lease = acquireQuiescenceLease("workspace-open");

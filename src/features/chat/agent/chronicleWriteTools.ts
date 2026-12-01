@@ -13,6 +13,7 @@ import {
   type TrackedWriteOpts,
 } from "@/features/agent-writes/event";
 import { toolFailureScreenText } from "./toolFailureScreenText";
+import { UNSUPPORTED_EVENT_SECRET_ERROR } from "./toolWriteInputError";
 import {
   EVENT_KINDS,
   EVENT_GRANULARITIES,
@@ -115,10 +116,7 @@ export async function createEventTool(
   authorization?: import("./agentTypes").AgentToolAuthorization,
 ): Promise<ToolReturn> {
   if (Object.hasOwn(params, "secret") && params["secret"] !== false) {
-    return fail(
-      "create_event",
-      "secret is no longer supported: events cannot be hidden from the AI. Omit it.",
-    );
+    return fail("create_event", UNSUPPORTED_EVENT_SECRET_ERROR);
   }
   const title = str(params["title"]);
   if (!title) return fail("create_event", "title is required");
@@ -195,10 +193,7 @@ export async function updateEventTool(
   authorization?: import("./agentTypes").AgentToolAuthorization,
 ): Promise<ToolReturn> {
   if (Object.hasOwn(params, "secret") && params["secret"] !== false) {
-    return fail(
-      "update_event",
-      "secret is no longer supported: events cannot be hidden from the AI. Omit it.",
-    );
+    return fail("update_event", UNSUPPORTED_EVENT_SECRET_ERROR);
   }
   const eventId = str(params["eventId"]);
   if (!eventId) return fail("update_event", "eventId is required");

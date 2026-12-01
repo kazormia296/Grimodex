@@ -64,7 +64,7 @@ function stopTextForReason(reason: AiPolicyBlockReason | null): string | null {
     : null;
 }
 
-/** 承認前の拒否に使う診断。作品の一覧を読み直さず、会話行とモデルの既定の文を返す。 */
+/** 許可が無い書き込みを止めたとき、一覧を読み直さずに通知し、結果の文を返す。 */
 export function cachedAiPolicyWriteFailure(
   feature: AiFeature,
 ): { error: string; summary: string } | null {
@@ -72,6 +72,7 @@ export function cachedAiPolicyWriteFailure(
     refreshMissingProject: false,
   });
   if (!reason) return null;
+  notifyAiPolicyBlock(reason);
   const error = new AiPolicyWriteBlockedError(feature).message;
   return { error, summary: stopTextForReason(reason) ?? error };
 }
@@ -80,10 +81,14 @@ export function cachedAiPolicyWriteFailure(
 export function blockIfPolicyOff(feature: AiFeature): boolean {
   const reason = getAiFeatureBlockReason(feature);
   if (!reason) return false;
+  notifyAiPolicyBlock(reason);
+  return true;
+}
+
+function notifyAiPolicyBlock(reason: AiPolicyBlockReason): void {
   const key =
     reason === "policy"
       ? aiDisabledReasonTooltipKey("policy")
       : STOP_TEXT_KEYS[reason];
   toast.error(i18next.t(key));
-  return true;
 }
