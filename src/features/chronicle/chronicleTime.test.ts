@@ -14,6 +14,8 @@ import {
   formatRelativeDays,
   type ChronicleCalendar,
 } from "./chronicleTime";
+import appendOrdinals from "./fixtures/event-append-ordinals.json";
+import { generateKeyBetween } from "../tree/fractionalIndex";
 
 describe("activeTimeZone / 時刻ラベル（TZ・DST）", () => {
   const cal: ChronicleCalendar = {
@@ -222,9 +224,29 @@ describe("seasonOf", () => {
 });
 
 describe("nextEventOrdinal", () => {
+  for (const [tail, expected] of appendOrdinals as [
+    string | null,
+    string[],
+  ][]) {
+    it(`adds valid keys after ${tail ?? "an empty timeline"}`, () => {
+      const existing = tail === null ? [] : [tail];
+      for (const key of expected) {
+        expect(nextEventOrdinal(existing)).toBe(key);
+        expect(() => generateKeyBetween(key, null)).not.toThrow();
+        if (existing.length) {
+          expect(key > existing[existing.length - 1]).toBe(true);
+        }
+        existing.push(key);
+      }
+    });
+  }
+
   it("空配列なら初期キーを返す", () => {
     expect(typeof nextEventOrdinal([])).toBe("string");
     expect(nextEventOrdinal([]).length).toBeGreaterThan(0);
+  });
+  it("後ろに続けられない形のキーは失敗のまま", () => {
+    expect(() => nextEventOrdinal(["zz"])).toThrow();
   });
   it("既存の最大キーより後（cmpKeys で大）のキーを返す", () => {
     const a = nextEventOrdinal([]);
