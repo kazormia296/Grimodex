@@ -486,7 +486,8 @@ export function CodexDetailContent({
       markDirty();
       // 名前の保存は中央の版を引き継がない。改名の波及の前の保存は詳細欄の本文欄に
       // 届かないので、中央が保存できて適用まで通ると、詳細欄の未保存の本文が上書き
-      // されうる。
+      // されうる。名前を除いても、要約の保存をはさむと同じ順に届く：要約の保存で中央が
+      // 版を引き継ぎ、改名の前に中央が保存できると、適用まで通る。
       const writesBody =
         patch.content !== undefined || patch.name !== undefined;
       const write = enqueueVersionedWrite(async (baseVersion) => {

@@ -251,6 +251,7 @@ vi.mock("./ChronicleInspector", () => ({
     onPull,
     onPatchDraft,
     onPatchDetail,
+    onSetParticipants,
   }: {
     event: EventRow;
     isScene?: boolean;
@@ -264,6 +265,7 @@ vi.mock("./ChronicleInspector", () => ({
       baseVersion: number,
       options?: { preexistingDraft?: boolean },
     ) => Promise<{ version: number }>;
+    onSetParticipants?: (codexEntryIds: string[]) => void;
     onDelete: () => void;
     onLinkScene?: (sceneId: string, mode: "event" | "scene") => void;
     onUnlinkScene?: (sceneId: string) => void;
@@ -326,6 +328,12 @@ vi.mock("./ChronicleInspector", () => ({
         }}
       >
         parallel-patch
+      </button>
+      <button
+        data-testid="participants-btn"
+        onClick={() => onSetParticipants?.(["c1"])}
+      >
+        participants
       </button>
       <button data-testid="delete-btn" onClick={() => onDelete()}>
         delete
@@ -1435,6 +1443,35 @@ describe("ChroniclePanel の保存の通知", () => {
 
     await waitFor(() => {
       expect(from).toEqual([5, undefined]);
+    });
+    unregisterPersistedBindingHandler(key, peer);
+  });
+
+  it("参加者の保存は保存前の版を知らせる", async () => {
+    apiMocks.listEvents.mockResolvedValue([
+      makeEvent({ id: "ea", title: "原題", version: 5 }),
+    ]);
+    eventMocks.uiSetEventParticipants.mockResolvedValueOnce({ version: 6 });
+    const seen: { to: number; from: number | undefined }[] = [];
+    const key = { kind: "chronicle-event" as const, id: "ea" };
+    const peer = createEditorInstanceId("peer-watch");
+    registerPersistedBindingHandler(key, peer, (binding, _c, _x, from) => {
+      seen.push({
+        to: (binding as { loadedVersion: number }).loadedVersion,
+        from,
+      });
+    });
+
+    useProjectStore.setState({ currentProjectId: "p1" });
+    render(<ChroniclePanel />);
+    await screen.findByTestId("viewport");
+    act(() => {
+      useChronicleStore.getState().setSelectedEventId("ea");
+    });
+    fireEvent.click(screen.getByTestId("participants-btn"));
+
+    await waitFor(() => {
+      expect(seen).toEqual([{ to: 6, from: 5 }]);
     });
     unregisterPersistedBindingHandler(key, peer);
   });

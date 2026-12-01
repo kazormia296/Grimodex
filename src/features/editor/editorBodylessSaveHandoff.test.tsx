@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 /**
- * 本文を運ばない保存（要約・名前・題）は項目の版を進める。保存前の版を持つ未保存の中央は
- * 版だけを引き継ぐ。引き継がないと以後の保存が拒まれ続け、打った文が DB に入らない。
+ * 本文を運ばない保存は項目の版を進める。保存前の版を持つ未保存の中央は版だけを引き継ぐ
+ * （要約、題、中央の題からの改名など。詳細欄の名前の保存は対象外で、中央の保存は拒まれる）。
+ * 引き継がないと以後の保存が拒まれ続け、打った文が DB に入らない。
  * 中央は実物の拡張、native は版の一致を確かめる偽物。
  */
 import {
@@ -284,7 +285,6 @@ import { useSceneContentStore } from "./sceneContentStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { CodexDetailContent } from "@/features/codex/components/CodexDetailContent";
 import { SnippetDetailContent } from "@/features/snippets/SnippetDetailContent";
-import { applyRenamePropagation } from "@/features/codex/rename/renameEngine";
 import { useRenamePropagationStore } from "@/features/codex/rename/renamePropagationStore";
 import { DraftTextField } from "@/features/chronicle/ChronicleInspector";
 import { uiUpdateEvent } from "@/features/agent-writes/event";
@@ -379,39 +379,6 @@ function installBridge(kind: Kind) {
       if (cmd === "timelapse_append_batch") {
         return { ok: true, value: { tailSequence: 1 } };
       }
-      if (cmd === "codex_rename_apply") {
-        // domain_writes.rs と同じく、集めた時の版が違えば全体を拒む。
-        const updates = args!.payload!.updates as {
-          kind: string;
-          baseVersion: number;
-          value: string;
-        }[];
-        const version = Number(h.row!.version);
-        const ok = updates.every(
-          (u) => u.kind.startsWith("codex-") && u.baseVersion === version,
-        );
-        const fields = updates.map((u) => u.kind.slice("codex-".length));
-        h.saves.push({ fields, base: updates[0]!.baseVersion, ok });
-        if (!ok) {
-          return { ok: false, error: "CODEX_RENAME_VERSION_MISMATCH" };
-        }
-        const next: Record<string, unknown> = { ...h.row };
-        updates.forEach((u, index) => {
-          next[fields[index]!] = u.value;
-          next.version = version + index + 1;
-        });
-        h.row = next;
-        return {
-          ok: true,
-          value: {
-            versions: updates.map((_, index) => ({
-              version: version + index + 1,
-            })),
-            maintenanceTransactionId: `tx-rename-${version}`,
-            undoJournalId: `undo-rename-${version}`,
-          },
-        };
-      }
       if (
         cmd === "codex_mutate" &&
         args!.payload!.operation === "phase.update"
@@ -483,6 +450,8 @@ const panelOrigin = createEditorInstanceId("test-panel");
 /**
  * ChroniclePanel の版の持ち方と通知の写し（送り手は ChroniclePanel.test で見る）。
  * 中央の保存の版は、保存が返った後に知る（実物は再読込み、ここでは通知）。
+ * 偽の host なので、実物が版を得る再読込みの経路（uiUpdateEvent が年表の revision を進め、
+ * ChroniclePanel が読み直す）は通らない。その経路は ChroniclePanel.test で見る。
  */
 function EventHost({ id }: { id: string }) {
   const row = h.row as unknown as EventRow;
@@ -828,8 +797,9 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
 
   // 名前の保存に版を引き継がせると、波及の前の保存で中央が通って出現が見つかる。詳細欄の
   // 本文欄はこの保存の対象外で、その自動保存（2 秒）より早く適用すると、打った文が適用後の
-  // 本文に置き換わって消える。
-  it("codex: 詳細欄の本文欄も未保存で改名しても、詳細欄で打った文が残る", async () => {
+  // 本文に置き換わって消える。ここは旧名が中央の未保存の文だけにある場合を見る：中央の
+  // 保存が拒まれて旧名が DB に入らず、適用の画面が出ないので、適用は走らない。
+  it("codex: 中央が一度も保存できていない改名では、波及の適用が出ず、詳細欄の文が残る", async () => {
     const d = seed("codex");
     const tab = await openTab(d);
     const detail = await openDetail(d);
@@ -842,18 +812,9 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     });
     await renameByBlur(detail, "Bobby");
     await sleep(900);
-    const pending = useRenamePropagationStore.getState().pending;
-    if (pending) {
-      await act(async () => {
-        await applyRenamePropagation({
-          projectId: PROJECT_ID,
-          entryId: pending.entryId,
-          oldName: pending.oldName,
-          newName: pending.newName,
-          selected: pending.result.occurrences.filter((o) => !o.ruby),
-        });
-      });
-    }
+    expect(useRenamePropagationStore.getState().pending).toBeNull();
+    // 波及の前の保存は走った（中央は版が古く拒まれた）。
+    expect(h.saves).toContainEqual({ fields: ["content"], base: 0, ok: false });
     await sleep(2_600);
     expect(bodyText("codex")).toContain("[T1][D]");
   });
