@@ -4715,6 +4715,44 @@ describe("useChatStore", () => {
         ).toEqual(complete ? [msg2.id] : []);
       });
 
+      it("keeps the previous reply when the model is switched back while saving", async () => {
+        useChatStore.setState({ messages: [msg1, msg2] });
+        const saving = deferred<ChatMessage>();
+        const first = deferred<AgentReply>();
+        mockSendAgentMessage.mockImplementationOnce(() => first.promise);
+        const run = useChatStore.getState().regenerate(msg2.id);
+        await vi.waitFor(
+          () => expect(mockSendAgentMessage).toHaveBeenCalledOnce(),
+          { timeout: 10_000 },
+        );
+        vi.mocked(chatApi.deleteMessage).mockClear();
+        mockAddMessage.mockImplementationOnce(() => saving.promise);
+        const unsubscribe = useChatStore.subscribe((state) => {
+          if (!state.messages.at(-1)?.metadata?.includes("search_codex"))
+            return;
+          unsubscribe();
+          changeSettings({ model: "openrouter/openai/gpt-5.2" });
+        });
+        try {
+          first.resolve({
+            blocks: [
+              { type: "text", content: "途中の返答" },
+              ...toolReply.blocks,
+            ],
+            stopReason: "tool_use",
+          });
+          await vi.waitFor(() => expect(mockAddMessage).toHaveBeenCalledOnce());
+          changeSettings({ model: "openrouter/anthropic/claude-sonnet-4.6" });
+          saving.resolve(msg1);
+          await run;
+        } finally {
+          unsubscribe();
+        }
+
+        expect(stored().map((row) => row.role)).toContain("assistant");
+        expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+      });
+
       it("does not mark the turn stopped after its save failed", async () => {
         mockAddMessage.mockImplementation(async (_session, role) => {
           if (role === "assistant") throw new Error("disk full");

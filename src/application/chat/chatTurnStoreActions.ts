@@ -670,13 +670,13 @@ function createChatTurnStoreActions(
           capturedConversationIsCurrent() &&
           !isAiFeatureBlockedByPolicy("chat") &&
           !isWriteRestrictedByLicense();
-        // 条件が変わった回は、返答が最後まで届いたときだけ元の返答を置き換える。
-        let replaceAfterConditionChange = false;
+        // 条件が変わった回は、全部届いたときだけ置き換える（設定を戻しても同じ）。
+        let replaceAfterConditionChange: boolean | undefined;
         const commitAgentReplacement = (): Promise<void> =>
-          commitAssistantReplacement(
-            () =>
-              capturedTurnAuthorityIsCurrent() ||
-              (replaceAfterConditionChange && mayStoreReceivedTurn()),
+          commitAssistantReplacement(() =>
+            replaceAfterConditionChange === undefined
+              ? capturedTurnAuthorityIsCurrent()
+              : replaceAfterConditionChange && mayStoreReceivedTurn(),
           );
         const finalizeStoppedAgentTurnAfterTransport = (): Promise<boolean> =>
           recovery.finalizeStoppedAgentTurnAfterTransport({
@@ -1205,8 +1205,9 @@ function createChatTurnStoreActions(
             );
             return await assistantRow.settleAbandoned(currentAgentModel);
           }
-          replaceAfterConditionChange =
-            sendConditionLost && agentLoopResult.stoppedReason !== "aborted";
+          replaceAfterConditionChange = sendConditionLost
+            ? agentLoopResult.stoppedReason !== "aborted"
+            : undefined;
 
           const reason = agentContinuationReason(
             {
