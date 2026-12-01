@@ -1040,6 +1040,15 @@ export function createAgentRunRecorder({
               }
               if (scope !== workspace)
                 throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
+              // A port call can commit after the callback has chosen its result.
+              // Pass a conflict through the usual Native refresh before the next mutation.
+              if (
+                state.version < run.state.version ||
+                (state.version === run.state.version &&
+                  state.status !== run.state.status)
+              ) {
+                throw new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH");
+              }
               return save(run, state);
             });
           });

@@ -716,6 +716,53 @@ describe("AgentRun recorder", () => {
     expect(backend.agentRunOpenApproval).toHaveBeenCalledOnce();
   });
 
+  it("rejects a stale transaction result when the admitted approval finishes after the callback", async () => {
+    const { backend, recorder, recordedRun, rows } = fixture();
+    const { runId, transact } = await recordedRun();
+    const previous = rows.get(runId)!;
+    const entered = defer();
+    const release = defer();
+    const nativeOpen = backend.agentRunOpenApproval.getMockImplementation()!;
+    backend.agentRunOpenApproval.mockImplementationOnce(async (payload) => {
+      entered.release();
+      await release.promise;
+      return nativeOpen(payload);
+    });
+
+    const transaction = transact(async (expectedVersion) => {
+      void recorder.openApproval({ ...approval, expectedVersion });
+      await entered.promise;
+      return previous;
+    });
+    await entered.promise;
+    const next = recorder.beginFinalizing(
+      turn,
+      "completed",
+      turn.assistantMessageId,
+    );
+    release.release();
+    const [outcome, finalizing] = await Promise.allSettled([transaction, next]);
+    expect(outcome).toMatchObject({
+      status: "rejected",
+      reason: new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH"),
+    });
+    expect(finalizing).toMatchObject({
+      status: "fulfilled",
+      value: { runId, status: "finalizing", version: 2 },
+    });
+    expect(backend.agentRunOpenApproval).toHaveBeenCalledOnce();
+    expect(backend.agentRunGetStatus).toHaveBeenCalledExactlyOnceWith({
+      runId,
+    });
+    expect(backend.agentRunBeginFinalizing).toHaveBeenCalledExactlyOnceWith({
+      runId,
+      version: 1,
+      expectedStatus: "waiting_approval",
+      target: "completed",
+      assistantMessageId: turn.assistantMessageId,
+    });
+  });
+
   it("queues finalization behind a standalone openApproval", async () => {
     const { backend, recorder, recordedRun } = fixture();
     const { transact } = await recordedRun();
