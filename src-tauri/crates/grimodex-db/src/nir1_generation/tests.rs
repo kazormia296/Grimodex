@@ -6,6 +6,7 @@ use crate::state::{
     active_workspace_snapshot, ActiveWorkspace, ActiveWorkspaceSnapshot, WorkspaceAuthority,
     WorkspaceState,
 };
+use crate::test_support::current_schema_memory;
 use crate::workspace_lifecycle::{LiveBinding, WorkspaceLifecycleCompatibilityView};
 use std::path::Path;
 use std::sync::{
@@ -32,9 +33,17 @@ const GENERATION_SCENE_INCARNATION: &str = "generation-scene-incarnation";
 const GENERATION_SCENE_UPDATED_AT: &str = "2026-10-11 00:00:00";
 const GENERATION_SCENE_BODY: &str = r#"{"type":"doc","content":[]}"#;
 
-fn database(path: &Path) -> Database {
+fn memory_database() -> Database {
+    seed_database(current_schema_memory().expect("current-schema fixture"))
+}
+
+fn file_database(path: &Path) -> Database {
     let db = Database::new(path).expect("database");
     db.migrate().expect("migrate");
+    seed_database(db)
+}
+
+fn seed_database(db: Database) -> Database {
     db.with_conn(|conn| {
         conn.execute("INSERT OR IGNORE INTO projects(id,title) VALUES ('generation-project','Project')",[])?;
         conn.execute(
@@ -95,7 +104,7 @@ fn workspace_snapshot() -> (WorkspaceState, ActiveWorkspaceSnapshot) {
         "grimodex-generation-sql-budget-{}",
         uuid::Uuid::new_v4()
     ));
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let authority = WorkspaceAuthority::from_database_for_test(db, path).expect("test authority");
     let state = WorkspaceState {
         inner: Mutex::new(Some(ActiveWorkspace::new(Arc::clone(&authority)))),
@@ -278,7 +287,7 @@ fn human(db: &Database, id: &str, content: &str) -> MessageVersion {
 
 #[test]
 fn captured_human_message_requires_exact_version_session_and_pre_body_budget() -> Result<()> {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let version = human(&db, "captured-human", "続けて😀この場面を書いてください。");
     let mut reserved = None;
     let (read_version, body) = db.with_read_transaction(|conn| {
@@ -398,7 +407,7 @@ fn finish_success(
 
 #[test]
 fn two_level_lineage_keeps_only_adopted_inputs_and_qualification_refs() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let input = human(&db, "human-x", "current user input");
     let unrelated = human(&db, "unselected", "never adopted");
     let source = InputReference {
@@ -961,7 +970,7 @@ fn history_project_authority_rows_share_one_turn_ledger_and_reject_n_plus_one() 
 
 #[test]
 fn history_snapshot_reader_returns_owned_rows_and_reuses_attempt_reads() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let input = human(&db, "history-snapshot-human", "snapshot body");
     let attempt =
         create_attempt(&db, request(vec![message_input(&input)], vec![])).expect("attempt");
@@ -994,7 +1003,7 @@ fn history_snapshot_reader_returns_owned_rows_and_reuses_attempt_reads() {
 
 #[test]
 fn history_snapshot_reader_observes_owner_stop_between_typed_reads() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let first = create_attempt(&db, request(vec![], vec![])).expect("first attempt");
     let second = create_attempt(&db, request(vec![], vec![])).expect("second attempt");
     let stop = Arc::new(AtomicBool::new(false));
@@ -1042,7 +1051,7 @@ fn history_snapshot_reader_observes_owner_stop_between_typed_reads() {
 
 #[test]
 fn history_snapshot_reader_shares_attempt_budget_across_rows() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let first = create_attempt(&db, request(vec![], vec![])).expect("first attempt");
     let second = create_attempt(&db, request(vec![], vec![])).expect("second attempt");
     let mut caller_budget = GenerationHistoryReadBudget {
@@ -1069,7 +1078,7 @@ fn history_snapshot_reader_shares_attempt_budget_across_rows() {
 
 #[test]
 fn history_snapshot_reader_negative_caches_missing_attempt_for_shared_candidates() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let valid = create_attempt(&db, request(vec![], vec![])).expect("valid attempt");
     let mut caller_budget = GenerationHistoryReadBudget {
         max_attempts: 2,
@@ -1103,7 +1112,7 @@ fn history_snapshot_reader_negative_caches_missing_attempt_for_shared_candidates
 
 #[test]
 fn history_snapshot_reader_negative_caches_missing_terminal_for_shared_candidates() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let valid = create_attempt(&db, request(vec![], vec![])).expect("valid attempt");
     let mut caller_budget = GenerationHistoryReadBudget {
         max_attempts: 2,
@@ -1137,7 +1146,7 @@ fn history_snapshot_reader_negative_caches_missing_terminal_for_shared_candidate
 
 #[test]
 fn history_snapshot_reader_rejects_body_before_materialization_budget() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let input = human(&db, "history-budget-human", "body larger than budget");
     let attempt =
         create_attempt(&db, request(vec![message_input(&input)], vec![])).expect("attempt");
@@ -1172,7 +1181,7 @@ fn history_snapshot_reader_rejects_body_before_materialization_budget() {
 
 #[test]
 fn history_snapshot_reader_rejects_attempt_metadata_before_materialization() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     // A known-version context: the history gate (HS1-2) returns a gated
     // attempt without reserving body bytes, so the reservation applies to
     // the attempts the reader goes on to read.
@@ -1202,7 +1211,7 @@ fn history_snapshot_reader_rejects_attempt_metadata_before_materialization() {
 
 #[test]
 fn history_snapshot_reader_rejects_terminal_and_version_before_materialization() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let attempt = create_attempt(&db, request(vec![], vec![])).expect("attempt");
     let terminal = finish_success(&db, &attempt, "history-budget-terminal", "answer");
     assert!(terminal.message_version.is_some());
@@ -1231,7 +1240,7 @@ fn history_snapshot_reader_rejects_terminal_and_version_before_materialization()
 
 #[test]
 fn history_snapshot_reader_rejects_oversized_version_identifier_before_fetch() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let message_id = "x".repeat(MAX_ID_BYTES + 1);
     db.with_conn(|conn| {
         conn.execute(
@@ -1282,7 +1291,7 @@ fn history_snapshot_reader_rejects_oversized_version_identifier_before_fetch() {
 
 #[test]
 fn history_snapshot_reader_and_traversal_share_one_turn_ledger() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let attempt = create_attempt(&db, request(vec![], vec![])).expect("attempt");
     let mut caller_budget = GenerationHistoryReadBudget {
         max_attempts: 1,
@@ -1316,7 +1325,7 @@ fn history_snapshot_reader_and_traversal_share_one_turn_ledger() {
 
 #[test]
 fn concurrent_claims_consume_one_durable_right() {
-    let db = Arc::new(database(Path::new(":memory:")));
+    let db = Arc::new(memory_database());
     let attempt = create_attempt(&db, request(vec![], vec![])).expect("attempt");
     let barrier = Arc::new(Barrier::new(3));
     let workers = (0..2)
@@ -1353,14 +1362,14 @@ fn file_backed_restart_terminalizes_prepared_and_claimed_once_without_resend() {
     std::fs::create_dir(&directory).expect("directory");
     let path = directory.join("workspace.db");
     let (prepared, claimed) = {
-        let db = database(&path);
+        let db = file_database(&path);
         let prepared = create_attempt(&db, request(vec![], vec![])).expect("prepared");
         let claimed = create_attempt(&db, request(vec![], vec![])).expect("claimed");
         assert!(claim_attempt(&db, &claimed.id, &claimed.binding, 1_100, budget()).expect("claim"));
         (prepared, claimed)
     };
     {
-        let db = database(&path);
+        let db = file_database(&path);
         let mut pending = Vec::new();
         loop {
             let page = pending_attempt_ids(
@@ -1398,7 +1407,7 @@ fn file_backed_restart_terminalizes_prepared_and_claimed_once_without_resend() {
 
 #[test]
 fn recovery_clamps_regressed_clock_without_relaxing_live_completion() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let prepared = create_attempt(&db, request(vec![], vec![])).expect("prepared");
     let claimed = create_attempt(&db, request(vec![], vec![])).expect("claimed");
     assert!(claim_attempt(&db, &claimed.id, &claimed.binding, 1_100, budget()).expect("claim"));
@@ -1443,7 +1452,7 @@ fn recovery_clamps_regressed_clock_without_relaxing_live_completion() {
 
 #[test]
 fn body_and_receipt_commit_together_and_exact_terminal_retry_is_idempotent() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let attempt = create_attempt(&db, request(vec![], vec![])).expect("attempt");
     assert!(claim_attempt(&db, &attempt.id, &attempt.binding, 1_100, budget()).expect("claim"));
     db.with_conn(|conn| {
@@ -1501,7 +1510,7 @@ fn body_and_receipt_commit_together_and_exact_terminal_retry_is_idempotent() {
 
 #[test]
 fn changed_or_deleted_body_cannot_rebind_existing_version_or_receipt() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let version = human(&db, "immutable-human", "original");
     let attempt =
         create_attempt(&db, request(vec![message_input(&version)], vec![])).expect("attempt");
@@ -1542,7 +1551,7 @@ fn changed_or_deleted_body_cannot_rebind_existing_version_or_receipt() {
 
 #[test]
 fn frozen_order_and_joint_child_budget_are_checked_before_claim() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let human = human(&db, "budget-human", "input");
     let qualification =
         QualificationReference::present(0, QualificationKind::Source, "source", "version");
@@ -1592,7 +1601,7 @@ fn frozen_order_and_joint_child_budget_are_checked_before_claim() {
 
 #[test]
 fn imported_oversized_reference_is_rejected_before_json_materialization() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let version = human(&db, "oversized-reference-human", "input");
     let attempt =
         create_attempt(&db, request(vec![message_input(&version)], vec![])).expect("attempt");
@@ -1615,7 +1624,7 @@ fn file_backed_restored_reference_page_rejects_extra_rows_before_materialization
     std::fs::create_dir(&directory).expect("directory");
     let path = directory.join("workspace.db");
     let attempt = {
-        let db = database(&path);
+        let db = file_database(&path);
         let attempt = create_attempt(&db, request(vec![], vec![])).expect("attempt");
         let input_json = serde_json::to_string(&json!({
             "role": "context",
@@ -1654,7 +1663,7 @@ fn file_backed_restored_reference_page_rejects_extra_rows_before_materialization
         attempt
     };
     {
-        let db = database(&path);
+        let db = file_database(&path);
         let error = read_attempt(
             &db,
             &attempt.id,
@@ -1671,7 +1680,7 @@ fn file_backed_restored_reference_page_rejects_extra_rows_before_materialization
 
 #[test]
 fn imported_oversized_binding_is_rejected_before_json_materialization() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let attempt = create_attempt(&db, request(vec![], vec![])).expect("attempt");
     let oversized = format!(
         r#"{{"oversized":"{}"}}"#,
@@ -1691,7 +1700,7 @@ fn imported_oversized_binding_is_rejected_before_json_materialization() {
 
 #[test]
 fn imported_oversized_message_body_is_rejected_before_digest_materialization() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let content = "x".repeat(MAX_MESSAGE_BODY_BYTES + 1);
     db.with_conn(|conn| {
         conn.execute(
@@ -1717,7 +1726,7 @@ fn imported_oversized_message_body_is_rejected_before_digest_materialization() {
 
 #[test]
 fn imported_oversized_terminal_receipt_is_rejected_before_json_materialization() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let attempt = create_attempt(&db, request(vec![], vec![])).expect("attempt");
     let oversized = format!("\"{}\"", "x".repeat(MAX_TERMINAL_JSON_BYTES + 1));
     db.with_conn(|conn| {
@@ -1735,7 +1744,7 @@ fn imported_oversized_terminal_receipt_is_rejected_before_json_materialization()
 
 #[test]
 fn self_consistent_corrupt_terminal_receipt_cannot_qualify_parent() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let attempt = create_attempt(&db, request(vec![], vec![])).expect("attempt");
     let terminal = finish_success(&db, &attempt, "corrupt-payload-message", "answer");
     let mut corrupt = terminal;
@@ -1760,7 +1769,7 @@ fn self_consistent_corrupt_terminal_receipt_cannot_qualify_parent() {
 
 #[test]
 fn self_consistent_invalid_terminal_observation_is_rejected() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let attempt = create_attempt(&db, request(vec![], vec![])).expect("attempt");
     let terminal = finish_success(&db, &attempt, "corrupt-observation-message", "answer");
     let mut corrupt = terminal;
@@ -1785,7 +1794,7 @@ fn self_consistent_invalid_terminal_observation_is_rejected() {
 
 #[test]
 fn self_consistent_terminal_classification_mismatch_is_rejected() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let attempt = create_attempt(&db, request(vec![], vec![])).expect("attempt");
     let terminal = finish_success(&db, &attempt, "corrupt-classification-message", "answer");
     let mut corrupt = terminal;
@@ -1811,7 +1820,7 @@ fn self_consistent_terminal_classification_mismatch_is_rejected() {
 
 #[test]
 fn terminal_rejects_cross_project_output_version_and_child_reference() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let attempt = create_attempt(&db, request(vec![], vec![])).expect("attempt");
     let terminal = finish_success(&db, &attempt, "cross-project-original", "answer");
     let cross_project_version = db
@@ -1882,7 +1891,7 @@ fn terminal_rejects_cross_project_output_version_and_child_reference() {
 
 #[test]
 fn terminal_rejects_binding_json_that_disagrees_with_attempt_identity() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let attempt = create_attempt(&db, request(vec![], vec![])).expect("attempt");
     let terminal = finish_success(&db, &attempt, "binding-mismatch-message", "answer");
     let mut wrong_binding = attempt.binding.clone();
@@ -1908,7 +1917,7 @@ fn terminal_rejects_binding_json_that_disagrees_with_attempt_identity() {
 
 #[test]
 fn child_create_and_claim_reject_parent_refs_changed_after_receipt() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let parent = create_attempt(&db, request(vec![], vec![])).expect("parent");
     let terminal = finish_success(&db, &parent, "parent-ref-integrity-message", "answer");
     let parent_version = terminal.message_version.clone().expect("parent version");
@@ -1949,7 +1958,7 @@ fn child_create_and_claim_reject_parent_refs_changed_after_receipt() {
 
 #[test]
 fn imported_message_origin_must_match_current_chat_role() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let version = human(&db, "imported-role-human", "body");
     db.with_conn(|conn| {
         conn.execute(
@@ -1971,7 +1980,7 @@ fn imported_message_origin_must_match_current_chat_role() {
 
 #[test]
 fn wrong_binding_expired_attempt_missing_terminal_and_body_mismatch_fail_closed() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let attempt = create_attempt(&db, request(vec![], vec![])).expect("attempt");
     let mut other = attempt.binding.clone();
     other.workspace_binding_digest = test_digest("copy of workspace");
@@ -2001,7 +2010,7 @@ fn wrong_binding_expired_attempt_missing_terminal_and_body_mismatch_fail_closed(
 
 #[test]
 fn non_success_terminal_cannot_create_a_generated_message_version() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let attempt = create_attempt(&db, request(vec![], vec![])).expect("attempt");
     let cancelled = OutputObserver::new().finish(Completion::Cancelled);
     let error = finish_attempt(
@@ -2038,7 +2047,7 @@ fn non_success_terminal_cannot_create_a_generated_message_version() {
 
 #[test]
 fn cancellation_before_claim_is_terminal_and_has_no_reusable_output() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let attempt = create_attempt(&db, request(vec![], vec![])).expect("attempt");
     let cancelled = OutputObserver::new().finish(Completion::Cancelled);
     let terminal = finish_attempt(&db, &attempt.id, &cancelled, None, 1_100).expect("cancel");
@@ -2051,7 +2060,7 @@ fn cancellation_before_claim_is_terminal_and_has_no_reusable_output() {
 
 #[test]
 fn renderer_sql_cannot_mutate_or_publish_generation_reference_tables() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     for table in [
         "nir1_generation_attempts",
         "nir1_generation_message_versions",
@@ -2075,7 +2084,7 @@ fn renderer_sql_cannot_mutate_or_publish_generation_reference_tables() {
 
 #[test]
 fn exact_restore_and_edit_undo_do_not_revive_invalidated_message_identity() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let version = human(&db, "restore-human", "original");
     let created: String = db
         .with_conn(|conn| {
@@ -2146,7 +2155,7 @@ fn exact_restore_and_edit_undo_do_not_revive_invalidated_message_identity() {
 
 #[test]
 fn unrelated_ui_metadata_does_not_revoke_the_body_version() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let version = human(&db, "ui-human", "unchanged");
     db.execute_renderer(
         "UPDATE chat_messages SET metadata='{}',is_starred=1 WHERE id='ui-human'",
@@ -2162,7 +2171,7 @@ fn unrelated_ui_metadata_does_not_revoke_the_body_version() {
 
 #[test]
 fn insert_replace_and_update_replace_do_not_revive_displaced_versions() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let replaced = human(&db, "replace-human", "identical");
     db.with_conn(|conn| {
         conn.execute(
@@ -2217,7 +2226,7 @@ mod bounded {
     /// A Ready workspace over the database file under `path`, served by a new
     /// authority instance.
     fn ready_state(path: &Path) -> WorkspaceState {
-        let db = database(&path.join("workspace.db"));
+        let db = file_database(&path.join("workspace.db"));
         let authority =
             WorkspaceAuthority::from_database_for_test(db, path.to_path_buf()).expect("authority");
         let state = WorkspaceState {
@@ -4192,7 +4201,7 @@ fn s4_old_attempt_cannot_claim_after_scene_delete_recreate_restore_or_id_reuse()
         S4SceneReplacement::SnapshotRestore,
         S4SceneReplacement::IdReuse,
     ] {
-        let db = database(Path::new(":memory:"));
+        let db = memory_database();
         s4_insert_scene(&db, S4_UPDATED_AT, S4_BODY);
         let (old_token, old_incarnation) = s4_scene_state(&db);
         let attempt = create_attempt(&db, s4_scene_request(&db))
@@ -4226,7 +4235,7 @@ fn s4_old_attempt_cannot_claim_after_scene_delete_recreate_restore_or_id_reuse()
 
 #[test]
 fn s4_old_attempt_cannot_claim_archived_scene() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     s4_insert_scene(&db, S4_UPDATED_AT, S4_BODY);
     let before = s4_scene_state(&db);
     let attempt = create_attempt(&db, s4_scene_request(&db)).expect("attempt for the Scene");
@@ -4253,7 +4262,7 @@ fn s4_old_attempt_cannot_claim_archived_scene() {
 
 #[test]
 fn s4_main_issued_caller_session_is_not_the_db_chat_session() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     s4_insert_scene(&db, S4_UPDATED_AT, S4_BODY);
     let attempt = create_attempt(&db, s4_production_request(&db, S4_MAIN_CALLER_SESSION))
         .unwrap_or_else(|error| {
@@ -4383,7 +4392,7 @@ fn history_budget() -> GenerationHistoryReadBudget {
 
 #[test]
 fn dt3_scene_reader_returns_the_bound_incarnation_token_and_body_digest() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     assert_eq!(
         read_generation_scene_binding(&db).expect("fixture Scene binding"),
         generation_scene_binding()
@@ -4762,7 +4771,7 @@ fn dt3_legacy_v1_row_is_terminalized_but_never_claimed_or_read_as_current() {
 
 #[test]
 fn dt3_legacy_v1_receipt_stays_readable_but_cannot_parent_or_feed_history() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let parent = create_attempt(&db, request(vec![], vec![])).expect("parent");
     let terminal = finish_success(&db, &parent, "legacy-parent-message", "answer");
     let parent_version = terminal.message_version.clone().expect("parent version");
@@ -4798,7 +4807,7 @@ fn dt3_legacy_v1_receipt_stays_readable_but_cannot_parent_or_feed_history() {
 
 #[test]
 fn dt3_unknown_binding_version_row_is_never_claimed_or_recovered() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let attempt = create_attempt(&db, request(vec![], vec![])).expect("attempt");
     let mut future = binding_value(&attempt.binding);
     future["bindingVersion"] = json!(3);
@@ -4830,7 +4839,7 @@ fn dt3_unknown_binding_version_row_is_never_claimed_or_recovered() {
 /// v2 row at all, so it can neither claim nor terminalize one.
 #[test]
 fn dt3_v1_only_reader_rejects_v2_rows_fail_closed() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let attempt = create_attempt(&db, request(vec![], vec![])).expect("attempt");
     let stored: String = db
         .with_read_transaction(|conn| {
@@ -4853,7 +4862,7 @@ fn dt3_v1_only_reader_rejects_v2_rows_fail_closed() {
 
 #[test]
 fn dt3_session_confusion_and_detached_sessions_are_rejected() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let mut confused = request(vec![], vec![]);
     confused.binding.caller.caller_session_id = confused.binding.chat_session_id.clone();
     assert_error_code(
@@ -4907,7 +4916,7 @@ fn dt3_session_confusion_and_detached_sessions_are_rejected() {
 
 #[test]
 fn dt3_in_place_scene_changes_and_missing_incarnation_reject_the_attempt() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let attempt = create_attempt(&db, request(vec![], vec![])).expect("attempt");
 
     // A tree patch may change the body without bumping the version and with a
@@ -4961,7 +4970,7 @@ fn dt3_in_place_scene_changes_and_missing_incarnation_reject_the_attempt() {
 
 #[test]
 fn dt3_scene_body_over_the_packing_ceiling_is_rejected_before_materialization() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let attempt = create_attempt(&db, request(vec![], vec![])).expect("attempt");
     // A BLOB cannot be read as the String body, so only the scalar length
     // admission can produce the limit error below.
@@ -5000,7 +5009,7 @@ fn dt3_scene_body_over_the_packing_ceiling_is_rejected_before_materialization() 
 
 #[test]
 fn dt3_v2_binding_over_64_kib_is_rejected_at_create_and_before_parse() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     // Every identity stays within MAX_ID_BYTES, but JSON escaping makes the
     // canonical binding larger than the storage ceiling.
     let escaped = "\u{1}".repeat(MAX_ID_BYTES);
@@ -6273,7 +6282,7 @@ mod df_plus_reference_format {
                 .is_err()
         );
         // Stored rows: v2 is written; v1 stays readable but is not exposed.
-        let db = database(Path::new(":memory:"));
+        let db = memory_database();
         let human = human(&db, "reference-human", "input");
         let current = create_attempt(
             &db,
@@ -6388,7 +6397,7 @@ mod df_plus_reference_format {
     fn writer_rejects_open_shapes_but_stores_incomplete_attempts() -> Result<()> {
         use NotApplicableReason as N;
         use QualificationKind as K;
-        let db = database(Path::new(":memory:"));
+        let db = memory_database();
         let human = human(&db, "shape-human", "input");
         let current = message_input(&human);
         let create = |inputs: Vec<InputReference>, refs: Vec<QualificationReference>| {
@@ -6489,7 +6498,7 @@ mod df_plus_reference_format {
 
     #[test]
     fn d1_selection_digest_is_recomputable_from_stored_rows() -> Result<()> {
-        let db = database(Path::new(":memory:"));
+        let db = memory_database();
         let human = human(&db, "d1-human", "input");
         let inputs = vec![message_input(&human), raw("project:scene:generation-scene")];
         let parameters = D1SelectionParameters {
@@ -6596,7 +6605,7 @@ mod df_plus_reference_format {
         }))?;
         assert_ne!(old_domain, expected);
         // A stored attempt carries the v2 digest.
-        let db = database(Path::new(":memory:"));
+        let db = memory_database();
         let human = human(&db, "digest-human", "input");
         let stored = create_attempt(
             &db,
@@ -7061,7 +7070,7 @@ mod hs1_slots {
 
     #[test]
     fn slots_over_64_kib_downgrade_to_binding_limit_and_attempt_is_created() {
-        let db = database(Path::new(":memory:"));
+        let db = memory_database();
         let mut attempt = with_context(vec![], vec![]);
         // Without the slots the binding fits with 100 B to spare; the slots
         // do not.
@@ -7088,7 +7097,7 @@ mod hs1_slots {
 
     #[test]
     fn binding_limit_boundary_is_exact() {
-        let db = database(Path::new(":memory:"));
+        let db = memory_database();
         let created = 1_000;
         let mut exact = with_context(vec![], vec![]);
         // The writer sets this value, so the measured length is the stored one.
@@ -7130,7 +7139,7 @@ mod hs1_slots {
 
     #[test]
     fn binding_over_64_kib_without_slots_is_still_rejected() {
-        let db = database(Path::new(":memory:"));
+        let db = memory_database();
         // Slots empty (null) or closed reasons: nothing to drop, so refused.
         for slot in [
             None,
@@ -7165,7 +7174,7 @@ mod hs1_slots {
 
     #[test]
     fn binding_that_fits_only_without_any_slot_is_stored_with_null_slots() {
-        let db = database(Path::new(":memory:"));
+        let db = memory_database();
         let mut attempt = with_context(vec![], vec![]);
         // 10 B below the ceiling without slots: even the closed reason
         // (about 70 B) does not fit, but the send must not stop for it.
@@ -7181,7 +7190,7 @@ mod hs1_slots {
 
     #[test]
     fn incomplete_structure_overrides_caller_context_with_d_final_incomplete() {
-        let db = database(Path::new(":memory:"));
+        let db = memory_database();
         let (inputs, qualifications) = incomplete_inputs();
         let incomplete = with_context(inputs, qualifications);
         assert!(check_attempt_completeness(
@@ -7223,7 +7232,7 @@ mod hs1_slots {
 
     #[test]
     fn context_without_a_durable_identity_is_workspace_identity_unavailable() {
-        let db = database(Path::new(":memory:"));
+        let db = memory_database();
         let mut attempt = with_context(vec![], vec![]);
         attempt.binding.durable_workspace_identity = None;
         let stored = create_attempt(&db, attempt).expect("stored");
@@ -7237,7 +7246,7 @@ mod hs1_slots {
 
     #[test]
     fn eligible_until_is_created_at_plus_30_days_from_the_stored_row() {
-        let db = database(Path::new(":memory:"));
+        let db = memory_database();
         let mut attempt = with_context(vec![], vec![]);
         attempt.created_at_ms = 1_234_567;
         attempt.expires_at_ms = 1_234_567 + 60_000;
@@ -7383,7 +7392,7 @@ mod hs1_slots {
 
     #[test]
     fn effective_binding_function_predicts_the_stored_binding() {
-        let db = database(Path::new(":memory:"));
+        let db = memory_database();
         let (incomplete_inputs, incomplete_qualifications) = incomplete_inputs();
         let mut identity_missing = with_context(vec![], vec![]);
         identity_missing.binding.durable_workspace_identity = None;
@@ -7432,7 +7441,7 @@ mod hs1_slots {
 
     #[test]
     fn context_slot_has_no_update_path_and_attempts_stay_immutable() {
-        let db = database(Path::new(":memory:"));
+        let db = memory_database();
         let stored = create_attempt(&db, with_context(vec![], vec![])).expect("attempt");
         let before = stored_binding_json(&db, &stored.id);
         finish_success(&db, &stored, "immutable-message", "answer");
@@ -7469,7 +7478,7 @@ mod hs1_slots {
 
     #[test]
     fn slot_with_unknown_contract_does_not_fail_claim_and_recovery() {
-        let db = database(Path::new(":memory:"));
+        let db = memory_database();
         let claimed = create_attempt(&db, with_context(vec![], vec![])).expect("attempt");
         let recovered = create_attempt(
             &db,
@@ -7600,7 +7609,7 @@ mod hs1_gate {
 
     #[test]
     fn history_gate_does_not_read_reference_rows_for_gated_attempts() {
-        let db = database(Path::new(":memory:"));
+        let db = memory_database();
         // The discriminating control: the same unreadable rows under a
         // known context fail the snapshot, so the gate is what saves a
         // gated attempt.
@@ -7638,7 +7647,7 @@ mod hs1_gate {
 
     #[test]
     fn history_gate_consumes_one_attempt_node_and_no_reference_budget() {
-        let db = database(Path::new(":memory:"));
+        let db = memory_database();
         let known = attempt_with_input(&db, "known");
         let gated = attempt_with_input(&db, "gated");
         store_slot(&db, &gated.id, Some(unavailable("d-final-incomplete")));

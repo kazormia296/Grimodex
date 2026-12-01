@@ -2794,7 +2794,6 @@ mod tests {
     use crate::Database;
     use rusqlite::{params, Connection};
     use serde_json::json;
-    use std::path::Path;
 
     use super::super::restore_rebuild::{
         durable_graph_state_digest, rebuild_narrative_derived_state_for_project,
@@ -2824,8 +2823,7 @@ mod tests {
     );
 
     fn test_db() -> Database {
-        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-        db.migrate().expect("migrate db");
+        let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| seed_project(conn, PROJECT_ID))
             .expect("seed project");
         db

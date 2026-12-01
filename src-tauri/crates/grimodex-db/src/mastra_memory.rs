@@ -2196,8 +2196,7 @@ mod tests {
     const CREATED: &str = "2026-11-01T00:00:00.000Z";
 
     fn db() -> Database {
-        let db = Database::new(Path::new(":memory:")).unwrap();
-        db.migrate().unwrap();
+        let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             conn.execute_batch(
                 "INSERT INTO projects(id) VALUES ('p1'), ('p2');

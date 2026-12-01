@@ -36,7 +36,7 @@ enum Surface {
 }
 
 fn memory() -> crate::Database {
-    let db = crate::test_support::fresh_migrated_memory().expect("database");
+    let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
     db.with_conn(|conn| {
         conn.execute("INSERT INTO projects (id, title, language, created_at, updated_at) VALUES ('other-project', 'Other', 'ja', ?1, ?1)", [NOW])?;
         for key in [CHRONICLE_INDEX_KEY, GRAPH_INDEX_KEY] {
