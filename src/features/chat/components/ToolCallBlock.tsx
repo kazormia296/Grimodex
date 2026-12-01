@@ -60,6 +60,11 @@ function UiUndoControl({ undoId }: { undoId: string }) {
 
 export function ToolCallBlock({ record }: ToolCallBlockProps) {
   const [expanded, setExpanded] = useState(false);
+  const { params } = record;
+  const paramEntries =
+    params && typeof params === "object" && !Array.isArray(params)
+      ? Object.entries(params)
+      : [];
 
   return (
     <div className="my-1 rounded border border-border bg-muted/40 text-xs">
@@ -74,7 +79,7 @@ export function ToolCallBlock({ record }: ToolCallBlockProps) {
         </span>
         <span className="text-muted-foreground">
           (
-          {Object.entries(record.params)
+          {paramEntries
             .map(([k, v]) => `${k}: ${JSON.stringify(v)}`)
             .join(", ")}
           )

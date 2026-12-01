@@ -1,4 +1,6 @@
 import { cachedAiPolicyWriteFailure } from "@/features/ai-policy/policyGuard";
+import i18next from "@/lib/i18n";
+import { unsupportedWriteToolInput } from "./toolWriteInputError";
 import type { AgentToolAuthorization, ToolResult } from "./agentTypes";
 import { AGENT_TOOL_MANIFEST } from "./toolManifest";
 
@@ -12,6 +14,7 @@ export const PROTECTED_TOOLS: ReadonlyMap<string, string | null> = new Map(
 export function writeGrantFailure(
   name: string,
   toolCallId: string,
+  params: Record<string, unknown>,
   grant: AgentToolAuthorization | undefined,
   expectedMessageId?: string,
 ): ToolResult | null {
@@ -32,18 +35,52 @@ export function writeGrantFailure(
     return null;
   }
   const feature = PROTECTED_TOOLS.get(name);
-  const error = "Tool execution requires authorization.";
-  const policyFailure =
+  let policyFailure =
     feature === "knowledgeWrite" ||
     feature === "structureWrite" ||
     feature === "bodyWrite"
       ? cachedAiPolicyWriteFailure(feature)
       : null;
+  // The tree writer checks structure first, then body writing for a synopsis.
+  if (
+    !policyFailure &&
+    name === "apply_ai_tree_plan" &&
+    (params?.kind === "scaffold" || params?.kind === "reorganize") &&
+    hasCreateSynopsis(params.ops)
+  )
+    policyFailure = cachedAiPolicyWriteFailure("bodyWrite");
+  // Diagnostics do not affect whether a grant is accepted or a writer is called.
+  const inputError = policyFailure
+    ? null
+    : unsupportedWriteToolInput(name, params);
   return {
     toolCallId,
     name,
     content: null,
     tokensUsed: 0,
-    ...(policyFailure ?? { error, summary: `Error: ${error}` }),
+    ...(policyFailure ?? {
+      error: inputError ?? "Tool execution requires authorization.",
+      summary: i18next.t(
+        inputError
+          ? "chat.toolInputUnsupported"
+          : "chat.toolAuthorizationRequired",
+      ),
+    }),
   };
+}
+
+function hasCreateSynopsis(ops: unknown): boolean {
+  return (
+    Array.isArray(ops) &&
+    ops.some(
+      (op) =>
+        op !== null &&
+        typeof op === "object" &&
+        "op" in op &&
+        op.op === "create" &&
+        "synopsis" in op &&
+        typeof op.synopsis === "string" &&
+        op.synopsis.trim() !== "",
+    )
+  );
 }
