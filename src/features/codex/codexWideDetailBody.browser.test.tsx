@@ -1522,6 +1522,43 @@ describe("読み直しと版の組", () => {
   );
 
   it(
+    "打ちかけの名前の間にほかの書き手が行を直し、狭くしてから確定しても、相手の変更を上書きしない",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      await userEvent.type(input(s, "codex-detail-name"), "{End}X");
+      // 詳細欄が知らないうちに、要約と版が進んだ。
+      h.row = { ...h.row, summary: "external", version: 1 };
+      const toastError = vi.spyOn(toast, "error");
+      s.resize(NARROW);
+      await s.detailReady("start.");
+      await sleep(300);
+      const typed = input(s, "codex-detail-name").value;
+      expect(document.activeElement).toBe(input(s, "codex-detail-name"));
+      await userEvent.tab();
+      await sleep(1500);
+      expect({
+        typed,
+        notified: toastError.mock.calls.some(
+          ([message]) => message === i18next.t("codex.store.editConflict"),
+        ),
+        saves: h.saves,
+        name: h.row!.name,
+        summary: h.row!.summary,
+        version: h.row!.version,
+      }).toEqual({
+        typed: "NX",
+        notified: true,
+        saves: [{ ok: false }],
+        name: "N",
+        summary: "external",
+        version: 1,
+      });
+    },
+    T,
+  );
+
+  it(
     "打ちかけの読みは、狭くしても残り、続きを打って確定できる",
     async () => {
       useSettingsStore.setState({ projectLanguage: "ja" });
