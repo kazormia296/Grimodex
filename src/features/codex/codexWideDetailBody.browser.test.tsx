@@ -25,6 +25,8 @@ const h = vi.hoisted(() => ({
   /** true の間は項目の読込みを失敗させる。 */
   failRead: false,
   failPhaseRead: false,
+  /** 設定すると Phase の行の読込みの応答を待たせる。 */
+  holdPhaseRead: null as null | Promise<void>,
   /** 設定すると本文の保存の応答を待たせる。 */
   hold: null as null | Promise<void>,
   seq: 0,
@@ -70,6 +72,9 @@ import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore
 import { _resetDocumentSaveCoordinatorForTests } from "@/features/editor/document/documentSaveCoordinator";
 import { _resetRetainedEditorRecoveryDraftsForTests } from "@/features/editor/editorSaveRegistry";
 import { useFocusedContentEditorStore } from "@/store/focusedContentEditorStore";
+import { processExternalEventsForTest } from "@/features/concurrency/externalWriteFeed";
+import { registerExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
+import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import i18n from "@/lib/i18n";
 
 const PROJECT_ID = "project-1";
@@ -129,6 +134,9 @@ function installBridge() {
           return { ok: true, value: { rows: [row] } };
         }
         const phaseColumns = Object.entries(getTableColumns(codexEntryPhases));
+        if (/from "codex_entry_phases"/.test(sql) && h.holdPhaseRead) {
+          await h.holdPhaseRead;
+        }
         if (/from "codex_entry_phases"/.test(sql) && h.phase) {
           if (h.failPhaseRead) return { ok: false, error: "read failed" };
           const row: Record<string, unknown> = {};
@@ -249,6 +257,7 @@ async function setup(width: number, options: { phase?: boolean } = {}) {
   h.failContent = false;
   h.failRead = false;
   h.failPhaseRead = false;
+  h.holdPhaseRead = null;
   h.hold = null;
   h.phase = options.phase
     ? {
@@ -366,6 +375,8 @@ async function setup(width: number, options: { phase?: boolean } = {}) {
 }
 
 afterEach(async () => {
+  // 途中で落ちた試験の spy を、次の試験へ持ち越さない。
+  vi.restoreAllMocks();
   discardAllAutoSaves();
   cleanup();
   await new Promise((resolve) => setTimeout(resolve, 100));
@@ -661,9 +672,10 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
     T,
   );
 
-  it(
-    "Phase の行の読み直しが失敗しても、中央が保存した本文は消えない",
-    async () => {
+  // phaseStore は読込みの例外を握るので、失敗は検出されない。欄は手元の行を出す。
+  it.each(["外部の変更なし", "外部の変更あり"])(
+    "Phase の行の読み直しが失敗すると手元の行を出す（%s）",
+    async (external) => {
       const s = await setup(WIDE, { phase: true });
       await s.centralReady("phase.");
       await userEvent.click(s.view.getByTestId("detail-tab-tracking"));
@@ -673,15 +685,34 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
         SAVED,
       );
       await userEvent.click(s.view.getByTestId("detail-tab-details"));
+      if (external === "外部の変更あり") {
+        h.phase = {
+          ...h.phase,
+          contentOverride: doc("external"),
+          version: Number(h.phase!.version) + 1,
+        };
+      }
+      const toastError = vi.spyOn(toast, "error");
       h.failPhaseRead = true;
       s.resize(NARROW);
-      await sleep(800);
+      // 通知は出ず、中央がこのアプリで保存した本文が書ける状態で出る。
+      await s.detailReady("phase.(T1)");
+      expect(toastError).not.toHaveBeenCalled();
       h.failPhaseRead = false;
-      if (s.detailVisible()) {
-        await s.typeAtEnd(s.detail()!, "(D1)");
-        await sleep(2800);
+      await s.typeAtEnd(s.detail()!, "(D1)");
+      if (external === "外部の変更なし") {
+        await waitFor(
+          () => expect(textOf(h.phase!.contentOverride)).toBe("phase.(T1)(D1)"),
+          SAVED,
+        );
+        expect(h.saves.every((save) => save.ok)).toBe(true);
+      } else {
+        // 手元の版は古いので、保存は版の拒否になり、外部の本文は残る。
+        await waitFor(() => expect(toastError).toHaveBeenCalled(), SAVED);
+        expect(textOf(h.phase!.contentOverride)).toBe("external");
+        expect(h.saves.at(-1)!.ok).toBe(false);
       }
-      expect(textOf(h.phase!.contentOverride)).toContain("(T1)");
+      toastError.mockRestore();
     },
     T,
   );
@@ -709,6 +740,132 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
         SAVED,
       );
       expect(h.saves.every((save) => save.ok)).toBe(true);
+    },
+    T,
+  );
+
+  it(
+    "読み直しの途中に要約の保存が着地しても、版と要約を古い読み取りに戻さない",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      let release!: () => void;
+      h.holdPhaseRead = new Promise<void>((resolve) => (release = resolve));
+      s.resize(NARROW);
+      // 項目の行は読み終え、Phase の行の読込みを待っている間に要約を保存する。
+      await sleep(300);
+      const summary = () =>
+        s.view.getByTestId("codex-detail-summary") as HTMLTextAreaElement;
+      await userEvent.type(summary(), "S1");
+      await waitFor(() => expect(h.row!.summary).toBe("S1"), SAVED);
+      await sleep(200);
+      expect(s.detailVisible()).toBe(false);
+      h.holdPhaseRead = null;
+      release();
+      await s.detailReady("start.");
+      expect(summary().value).toBe("S1");
+      await userEvent.type(summary(), "S2");
+      await s.typeAtEnd(s.detail()!, "(D1)");
+      await waitFor(() => {
+        expect(h.row!.summary).toBe("S1S2");
+        expect(dbText()).toBe("start.(D1)");
+      }, SAVED);
+      expect(h.saves.every((save) => save.ok)).toBe(true);
+    },
+    T,
+  );
+
+  it.each(["base", "Phase"])(
+    "外部の書込みで版がずれた %s でも、詳細欄の「自分の版を残す」で中央の文が保存される",
+    async (kind) => {
+      const phase = kind === "Phase";
+      const s = await setup(WIDE, { phase });
+      const initial = phase ? "phase." : "start.";
+      await s.centralReady(initial);
+      await s.typeAtEnd(s.central()!, "(T1)");
+      const stored = () =>
+        phase ? textOf(h.phase!.contentOverride) : dbText();
+      // 中央が未保存のうちに、外部が本文と版を進める。
+      expect(stored()).toBe(initial);
+      await act(async () => {
+        if (phase) {
+          h.phase = {
+            ...h.phase,
+            contentOverride: doc("external"),
+            version: 5,
+          };
+          notifySameRendererDocumentWrite(
+            { kind: "codex", id: s.id, phaseId: h.phase.id as string },
+            { domain: "codex", opType: "phase.update" },
+          );
+        } else {
+          // 項目の変更では使わないが、登録が無いと受け口が動かない。
+          registerExternalWriteProjectors({
+            reloadForeshadows: async () => {},
+            bumpChronicleRevision: () => {},
+            reloadPlotThreads: async () => {},
+            reloadLabels: async () => {},
+          });
+          h.row = { ...h.row, content: doc("external"), version: 5 };
+          await processExternalEventsForTest(
+            [
+              {
+                id: 1,
+                projectId: PROJECT_ID,
+                sequence: 1,
+                sessionId: "external",
+                domain: "codex",
+                sceneId: null,
+                entityType: "codex_entry",
+                entityId: s.id,
+                opType: "entry.update",
+                payload: "{}",
+              } as never,
+            ],
+            PROJECT_ID,
+          );
+        }
+      });
+      const panel = s.view.getByTestId("codex-detail-panel");
+      const keep = await waitFor(() => {
+        const button = panel.querySelector<HTMLElement>(
+          '[data-testid="external-edit-keep"]',
+        );
+        expect(button).not.toBeNull();
+        return button!;
+      });
+      await sleep(2500);
+      expect(stored()).toBe("external");
+      await userEvent.click(keep);
+      await waitFor(() => expect(stored()).toBe(`${initial}(T1)`), SAVED);
+      await s.typeAtEnd(s.central()!, "(T2)");
+      await waitFor(() => expect(stored()).toBe(`${initial}(T1)(T2)`), SAVED);
+      expect(s.contentSaves().every((save) => save.ok)).toBe(true);
+    },
+    T,
+  );
+
+  it(
+    "区画の幅は狭い表示で 40/60、広い表示で 22/50/28 のまま往復する",
+    async () => {
+      const s = await setup(NARROW);
+      const shares = () => {
+        // 中央の editor の中の区画は数えない。
+        const widths = [
+          ...s.view.container.querySelectorAll(
+            '[data-testid="codex-management-panel"] > [data-group] > [data-panel]',
+          ),
+        ].map((panel) => panel.getBoundingClientRect().width);
+        const total = widths.reduce((sum, width) => sum + width, 0);
+        return widths.map((width) => Math.round((width / total) * 100));
+      };
+      await waitFor(() => expect(shares()).toEqual([40, 60]));
+      for (let round = 0; round < 2; round += 1) {
+        s.resize(WIDE);
+        await waitFor(() => expect(shares()).toEqual([22, 50, 28]), SAVED);
+        s.resize(NARROW);
+        await waitFor(() => expect(shares()).toEqual([40, 60]), SAVED);
+      }
     },
     T,
   );

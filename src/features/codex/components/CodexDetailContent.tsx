@@ -690,8 +690,10 @@ export function CodexDetailContent({
             useEditorSessionStore.getState().dirtyEditorInstances[
               encodeDocumentKey(documentKey)
             ];
-          if (dirty?.has(editorInstanceIdRef.current)) {
-            // 未保存の欄を残して本文だけ替える。版は保存の通知で進む。
+          // 読んだ後にこの欄の保存が着地すると、読んだ行は版もほかの欄も古い。
+          const outdated = latest.version < loadedVersionRef.current;
+          if (outdated || dirty?.has(editorInstanceIdRef.current)) {
+            // 今の欄を残して本文だけ替える。版は保存の通知で進む。
             contentRef.current =
               !latest.content || latest.content === "{}" ? "" : latest.content;
           } else {
