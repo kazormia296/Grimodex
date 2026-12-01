@@ -8,6 +8,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { useEditor } from "@tiptap/react";
+import type { Editor as TiptapEditor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { createEditorProjectionGuardExtension } from "@/features/editor/editorProjectionGuard";
@@ -18,7 +19,15 @@ import { Toolbar } from "@/features/editor/Toolbar";
 import type { ToolbarActions } from "@/features/editor/Toolbar";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getSceneVersion } from "@/features/tree/api";
-import { refreshForeshadowPayoffMarkVersions } from "@/features/foreshadow/saveAnchors";
+import {
+  applyPendingForeshadowRefresh,
+  applyPendingForeshadowRefreshForFlush,
+  deferForeshadowRefresh,
+  discardPendingForeshadowRefresh,
+  hasPendingForeshadowRefresh,
+  installCompositionIdleListener,
+  isEditorComposing,
+} from "@/features/editor/pendingForeshadowRefresh";
 import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
 import { extractUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
@@ -33,7 +42,14 @@ import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
-import { buildInlineAiContext } from "@/features/editor/inlineAi/inlineAiContext";
+import { buildInlineAiContextForSend } from "@/features/editor/inlineAi/inlineAiContext";
+import {
+  captureEditorSendSnapshot,
+  isEditorSendSnapshotCurrent,
+  requestAttentionIfInlineAiBusy,
+  requestInlineAiAttention,
+  sendWhenFresh,
+} from "@/features/editor/inlineAi/sendWhenFresh";
 import {
   getCurrentProjectId,
   getCurrentProjectLanguage,
@@ -43,7 +59,8 @@ import {
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
-import { useAutoSave } from "@/hooks/useAutoSave";
+import { useAutoSave, type AutoSaveSaveOptions } from "@/hooks/useAutoSave";
+import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import {
   defaultEditorDocumentServices,
   saveEditorDocument,
@@ -72,6 +89,7 @@ import {
   type EditorInputScopeKey,
 } from "@/features/editor/editorInputReady";
 import { createRevision } from "@/features/revision/api";
+import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import { scheduleAutoRevision } from "@/features/revision/autoRevisionScheduler";
 import { useRevisionStore } from "@/features/revision/revisionStore";
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -134,6 +152,19 @@ import {
   buildUserPrompt as buildInlineUserPrompt,
 } from "@/features/editor/inlineAi/inlineAiApi";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
+import {
+  isSceneDisplayedInGroup,
+  registerEditorDocument,
+} from "@/features/editor/inlineAi/editorDocumentRegistry";
+import {
+  areSplitInlineAiDocumentsEqual,
+  needsSplitInlineAiPreparation,
+  notifySplitInlineAiFailure,
+} from "@/features/editor/inlineAi/prepareSplitInlineAi";
+import {
+  isInlineAiPeerLocked,
+  peerPersistedBindingDisposition,
+} from "@/features/editor/inlineAi/inlineAiPeerGuard";
 import type { InlineAiCommand } from "@/features/editor/inlineAi/inlineAiTypes";
 import { resolvePhoneEditorGroup } from "@/features/editor/phoneEditorGroup";
 import { useTabStore } from "@/features/editor/tabStore";
@@ -152,12 +183,26 @@ import {
   unregisterDiscardHandler,
   unregisterRecoveryDraftProvider,
   dirtyGatedSaveHandler,
+  type PersistedPeerContext,
 } from "@/features/editor/editorSaveRegistry";
 import {
   useSceneContentStore,
   hasOtherLiveContentSubscriber,
   subscribeLiveContentRafCoalesced,
 } from "@/features/editor/sceneContentStore";
+import { applyPeerDocument, resetPeerUndo } from "./document/applyPeerDocument";
+import { blankIfEmptyDoc } from "./document/blankIfEmptyDoc";
+import {
+  createSplitLineage,
+  isOlderMirror,
+  joinLiveMirror,
+  mayUnsavedApplyMirror,
+  peerSaveStep,
+} from "./document/splitLineage";
+import {
+  createSenderVersionReader,
+  isStaleLiveMirror,
+} from "@/features/editor/document/liveMirrorVersion";
 import { shouldAutoDraftTransition } from "@/features/editor/autoStatusTransition";
 import { shouldPromptSynopsis } from "@/features/editor/synopsisSuggestion";
 import { useSynopsisSuggestionStore } from "@/features/editor/synopsisSuggestionStore";
@@ -220,6 +265,7 @@ import { hasPendingNir1EvidenceNavigation } from "@/features/related-scenes/nir1
 import {
   AlreadyNotifiedSaveError,
   INLINE_AI_SAVE_BLOCKED_MESSAGE,
+  SaveDeferredError,
 } from "@/features/editor/document/saveErrors";
 import {
   shouldClearRetainedEditorRecoveryDraft,
@@ -332,6 +378,7 @@ export function EditorPane({
   const [isSceneContentLoading, setIsSceneContentLoading] = useState(true);
   const workspaceViewportProfile = useWorkspaceViewportProfile();
   const phoneWorkspace = workspaceViewportProfile === "phone";
+  const zenMode = useCursorSettingsStore((s) => s.zenMode);
   const activeMobileSurface = useCompactNavigationStore(
     (state) => state.activeSurface,
   );
@@ -516,7 +563,18 @@ export function EditorPane({
   const [palettePreselect, setPalettePreselect] =
     useState<InlineAiCommand | null>(null);
   // A/B 比較 (③): インライン AI を 2 構成で並列生成して見比べるモーダル。
-  const [abInline, setAbInline] = useState<AbInlineState | null>(null);
+  const [abInline, setAbInlineState] = useState<AbInlineState | null>(null);
+  const abInlineRef = useRef<AbInlineState | null>(null);
+  const setAbInline = useCallback((next: AbInlineState | null) => {
+    abInlineRef.current = next;
+    setAbInlineState(next);
+  }, []);
+  useLayoutEffect(
+    () => () => {
+      abInlineRef.current = null;
+    },
+    [],
+  );
   const [mentionPopup, setMentionPopupState] =
     useState<CodexMentionPopupState | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -537,6 +595,15 @@ export function EditorPane({
   } = useEditorDocumentSession();
   const activeLoadedDocumentKey =
     loadedDocumentKey?.id === nodeId ? loadedDocumentKey : null;
+  // 分割の AI 差分の守り（もう片側の停止・版の防御・開始前の保存）の対象。
+  // 場面と同じく tree の本文であるノートも含める。
+  const sceneDocumentKey =
+    (activeNode?.nodeType === "scene" || activeNode?.nodeType === "note") &&
+    activeLoadedDocumentKey?.kind === "tree"
+      ? activeLoadedDocumentKey
+      : null;
+  const usesSplitSceneInlineAi =
+    inputProjectionAuthority === "workspace" && !phoneWorkspace && !zenMode;
   const documentTargetKey = useMemo<DocumentKey | null>(
     () =>
       isEntryMode
@@ -632,6 +699,24 @@ export function EditorPane({
   const inlineAiProjectionKeySeenRef = useRef("");
 
   const saveSceneIdRef = useRef(nodeId);
+  // 分割の相手の本文を含むかを判定する、本文の由来（document/splitLineage）。
+  const [splitLineage] = useState(() =>
+    createSplitLineage(editorInstanceIdRef.current),
+  );
+  // 変換中に届いた peer の保存の通知（変換が終わったら処理し直す）。
+  const deferredPeerPersistRef = useRef<{
+    binding: Parameters<typeof mutationGate.advancePeerSave>[0];
+    persistedContent: object | undefined;
+    context?: PersistedPeerContext;
+  } | null>(null);
+  const persistedBindingHandlerRef = useRef<
+    | ((
+        binding: Parameters<typeof mutationGate.advancePeerSave>[0],
+        persistedContent?: object,
+        context?: PersistedPeerContext,
+      ) => void)
+    | null
+  >(null);
   // EditorStatsFooter が tree 同期時に fire 時点のロード済み id を読むための
   // stable getter（inline arrow だと footer の購読が毎レンダー再構築される）。
   const getStatsSceneId = useCallback(() => saveSceneIdRef.current, []);
@@ -706,10 +791,42 @@ export function EditorPane({
     [],
   );
 
+  // 伏線 mark の baseVersion の更新（pending）を適用する囲み。dirty を立てない
+  // programmatic な dispatch（保存結果の反映と同形）。
+  const runForeshadowRefresh = useCallback(
+    (apply: () => void) => {
+      mutationGate.runProgrammatic(() => {
+        runProgrammaticProjectionUpdate(apply);
+      });
+    },
+    [mutationGate, runProgrammaticProjectionUpdate],
+  );
+
   const saveLatestFn = useCallback(
     async (
       context: DocumentSaveContext = {},
     ): Promise<EditorSaveAttemptResult> => {
+      // T0 の直前（doc の捕捉より前）：前の保存で未適用の伏線 mark の baseVersion を
+      // 適用する。適用できない（日本語の変換中）背景の保存は、doc の捕捉・setIsSaving・
+      // hold・native の呼び出しより前に延期する（古い baseVersion で FORESHADOW_VERSION_MISMATCH
+      // にならないため。EAR-7）。flush（閉じる・切替・手動保存）は延期せず、変換を確定させて適用する。
+      const preEditor = editorRef.current;
+      if (
+        preEditor &&
+        !preEditor.isDestroyed &&
+        hasPendingForeshadowRefresh(preEditor)
+      ) {
+        if (context.background === true) {
+          if (!applyPendingForeshadowRefresh(preEditor, runForeshadowRefresh)) {
+            throw new SaveDeferredError();
+          }
+        } else {
+          applyPendingForeshadowRefreshForFlush(
+            preEditor,
+            runForeshadowRefresh,
+          );
+        }
+      }
       const snapshot = mutationGate.captureSave();
       const doc = editorRef.current?.state.doc;
       if (!snapshot || !doc) {
@@ -732,9 +849,15 @@ export function EditorPane({
         throw new AlreadyNotifiedSaveError(INLINE_AI_SAVE_BLOCKED_MESSAGE);
       }
       setIsSaving(true);
+      // 本文（doc）と同じ同期区間で取る。保存の完了後の表は、後の打鍵を含む。
+      const savedLineage = splitLineage.current();
       let result: Awaited<ReturnType<typeof coreSave>>;
       try {
         result = await coreSave(snapshot, doc, context);
+        splitLineage.noteSaveResult(true);
+      } catch (error) {
+        splitLineage.noteSaveResult(false);
+        throw error;
       } finally {
         setIsSaving(false);
       }
@@ -745,15 +868,10 @@ export function EditorPane({
         currentEditor &&
         !currentEditor.isDestroyed
       ) {
-        mutationGate.runProgrammatic(() => {
-          runProgrammaticProjectionUpdate(() => {
-            refreshForeshadowPayoffMarkVersions((apply) => {
-              const tr = currentEditor.state.tr;
-              apply(tr);
-              if (tr.steps.length > 0) currentEditor.view.dispatch(tr);
-            }, persistedForeshadows);
-          });
-        });
+        // 変換中でなければ従来どおり直ちに適用する。変換中なら pending に残し、
+        // compositionend／blur／次の保存の T0 で必ず適用する（捨てない。§3.3a）。
+        deferForeshadowRefresh(currentEditor, persistedForeshadows);
+        applyPendingForeshadowRefresh(currentEditor, runForeshadowRefresh);
       }
       markStart("editor.save.durableComplete");
       let committed: boolean;
@@ -763,6 +881,7 @@ export function EditorPane({
         // the new baseVersion on the coalesced follow-up save.
         committed = mutationGate.commitSave(snapshot, result.binding);
         if (committed) {
+          splitLineage.markSaved();
           setIsDirtyRef.current(false);
           useEditorSessionStore
             .getState()
@@ -772,11 +891,22 @@ export function EditorPane({
               editorInstanceIdRef.current,
             );
         }
+        // 保存中に打たれた分があれば（committed が偽）、doc は T0 の本文で、peer は live
+        // mirror で既に T0 より新しい本文を持っている。T0 を content として渡すと、
+        // 受け手が clean のとき setContent で巻き戻して打鍵を失う（EAR-23）。
+        // その場合は content を付けずに版だけ announce する（受け手は setContent せず
+        // 版だけ進める）。続く追従保存が最新の本文を content 付きで announce する。
         announcePersistedBinding(
           documentKeyFromBinding(result.binding),
           editorInstanceIdRef.current,
           result.binding,
-          doc.toJSON(),
+          committed ? doc.toJSON() : undefined,
+          savedLineage && {
+            baseVersion: snapshot.binding.loadedVersion,
+            lineage: savedLineage,
+            savedDoc: doc,
+            foreshadowRows: persistedForeshadows,
+          },
         );
       } finally {
         markEnd("editor.save.durableComplete");
@@ -818,25 +948,36 @@ export function EditorPane({
     [
       coreSave,
       mutationGate,
-      runProgrammaticProjectionUpdate,
+      runForeshadowRefresh,
       setIsDirtyRef,
       setIsSaving,
+      splitLineage,
     ],
   );
   const saveFn = useCallback(
-    async (context?: DocumentSaveContext) => {
+    async (context?: AutoSaveSaveOptions) => {
       const saveKey = activeLoadedDocumentKey ?? loadedDocumentKeyRef.current;
+      const canSave = context?.canSaveBeforeInlineAi;
+      const saveLatest = canSave
+        ? (saveContext?: DocumentSaveContext) => {
+            if (loadedDocumentKeyRef.current !== saveKey || !canSave()) {
+              throw new SaveDeferredError();
+            }
+            return saveLatestFn({ ...saveContext, background: true });
+          }
+        : saveLatestFn;
       if (!saveKey) {
-        const result = await saveLatestFn(context);
+        const result = await saveLatest(context);
         if (!result.persisted && isDirtyRef.current) {
           throw new Error("Cannot save an editor document before it is loaded");
         }
         return;
       }
-      const result = await runCoordinatedDocumentSave(saveKey, saveLatestFn, {
+      const result = await runCoordinatedDocumentSave(saveKey, saveLatest, {
         session: documentSaveSession,
         didPersist: (attempt) => attempt.persisted,
         ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
+        ...(context?.background ? { background: true } : {}),
       });
       if (shouldClearRetainedEditorRecoveryDraft(result)) {
         clearRetainedEditorRecoveryDraft(saveKey, editorInstanceIdRef.current);
@@ -845,13 +986,39 @@ export function EditorPane({
     [activeLoadedDocumentKey, documentSaveSession, isDirtyRef, saveLatestFn],
   );
 
+  const editorSettings = useEditorSettings();
+  const { schedule, cancel, pause, resume, flush } = useAutoSave(
+    saveFn,
+    editorSettings.autoSaveDelay,
+    {
+      onActivate: documentSaveSession.activate,
+      onRetire: () => documentSaveSession.retire(loadedDocumentKeyRef.current),
+      documentKey: () => loadedDocumentKeyRef.current,
+    },
+  );
+
   // Register this pane's save function so external callers (tab context menu,
   // agent writes, rename cascade, …) can flush it. dirty ゲート付き:
   // clean な editor への外部 flush は no-op (詳細は dirtyGatedSaveHandler)。
   useEffect(() => {
     if (!activeLoadedDocumentKey) return;
     const editorInstanceId = editorInstanceIdRef.current;
-    const handler = dirtyGatedSaveHandler(() => isDirtyRef.current, saveFn);
+    const saveIfDirty = dirtyGatedSaveHandler(() => isDirtyRef.current, saveFn);
+    const saveStateKey = externalDocumentStateKey(activeLoadedDocumentKey);
+    const handler = async (canSave?: () => boolean) => {
+      if (!canSave) return saveIfDirty();
+      const canSaveThisPane = () =>
+        loadedDocumentKeyRef.current === activeLoadedDocumentKey &&
+        !hasExternalEditConflictForStateKey(saveStateKey) &&
+        canSave();
+      if (!canSaveThisPane()) return;
+      // A direct save leaves the debounce timer (or failed attempt) armed.
+      if (isDirtyRef.current && !schedule()) return;
+      await flush({
+        editorStaysOpen: true,
+        canSaveBeforeInlineAi: canSaveThisPane,
+      });
+    };
     registerSaveHandler(activeLoadedDocumentKey, editorInstanceId, handler);
     const recoveryProvider = () => {
       const editor = editorRef.current;
@@ -866,32 +1033,176 @@ export function EditorPane({
       editorInstanceId,
       recoveryProvider,
     );
+    const encodedSceneKey =
+      sceneDocumentKey && encodeDocumentKey(sceneDocumentKey);
+    let deferredInlineAiPeerWrite: {
+      editor: NonNullable<typeof editorRef.current>;
+      projectionKey: string;
+    } | null = null;
+    let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
+    const unsubscribeInlineAi = sceneDocumentKey
+      ? useInlineAiStore.subscribe((ai, previous) => {
+          if (
+            !deferredInlineAiPeerWrite ||
+            ai.status !== "idle" ||
+            previous.status === "idle"
+          ) {
+            return;
+          }
+          clearTimeout(reconcileTimer);
+          // Accept/Reject dispatch the final deletion or marks after reset().
+          reconcileTimer = setTimeout(() => {
+            const deferred = deferredInlineAiPeerWrite;
+            if (!deferred) return;
+            if (
+              editorRef.current !== deferred.editor ||
+              deferred.editor.isDestroyed ||
+              !inputProjectionReadyRef.current ||
+              inputProjectionKeyRef.current !== deferred.projectionKey ||
+              loadedDocumentKeyRef.current !== sceneDocumentKey
+            ) {
+              deferredInlineAiPeerWrite = null;
+              return;
+            }
+            const activeAi = useInlineAiStore.getState();
+            if (
+              activeAi.status !== "idle" &&
+              activeAi.activeDocumentKey === encodedSceneKey
+            ) {
+              return;
+            }
+            deferredInlineAiPeerWrite = null;
+            const external = useExternalWriteStore.getState();
+            // Reload is shared by both panes, so protect drafts in either pane.
+            if (
+              isDirtyRef.current ||
+              useEditorSessionStore.getState().isDocumentDirty(sceneDocumentKey)
+            ) {
+              external.pushConflict({
+                documentKey: sceneDocumentKey,
+                sceneId: sceneDocumentKey.id,
+                domain: "editor",
+                opType: "doc.step",
+                entityId: sceneDocumentKey.id,
+              });
+            } else {
+              external.bumpReloadNonce(sceneDocumentKey);
+            }
+          }, 0);
+        })
+      : undefined;
+    // 相手の保存した本文を持った後：伏線の版を取り込み、失敗した保存は予約し直す。
+    // 版の取込みは本文の編集ではない。保存済みの受け手を未保存にすると、写しがまだ
+    // 届いていない古い本文を発行・保存する道になるので、外からの反映として当てる。
+    const adoptPeerForeshadows = (
+      currentEditor: TiptapEditor,
+      context: PersistedPeerContext | undefined,
+    ) => {
+      deferForeshadowRefresh(currentEditor, context?.foreshadowRows ?? []);
+      const finishExternalUpdate = beginApplyingExternalUpdate();
+      try {
+        applyPendingForeshadowRefresh(currentEditor, runForeshadowRefresh);
+      } finally {
+        finishExternalUpdate();
+      }
+      if (splitLineage.takeSaveFailed() && isDirtyRef.current) schedule();
+    };
     const persistedBindingHandler = (
       binding: Parameters<typeof mutationGate.advancePeerSave>[0],
       persistedContent?: object,
+      context?: PersistedPeerContext,
     ) => {
-      if (!inputProjectionReadyRef.current || isDirtyRef.current) return;
+      if (!inputProjectionReadyRef.current) return;
       const currentBinding = mutationGate.captureSave()?.binding;
+      const currentEditor = editorRef.current;
+      const ai = useInlineAiStore.getState();
+      const unsaved = isDirtyRef.current;
+      const step = peerSaveStep({
+        mine: splitLineage.current(),
+        saved: context?.lineage,
+        baseVersion: context?.baseVersion,
+        ownVersion: currentBinding?.loadedVersion,
+        unsaved,
+      });
+      const disposition = peerPersistedBindingDisposition({
+        currentVersion: currentBinding?.loadedVersion,
+        incomingVersion: binding.loadedVersion,
+        dirty: step === "ignore",
+        ownsInlineAiDiff:
+          sceneDocumentKey !== null &&
+          currentEditor !== null &&
+          isInlineAiSaveBlocked({
+            inlineAiStatus: ai.status,
+            activeEditor: ai.activeEditor,
+            editor: currentEditor,
+          }),
+      });
+      if (disposition === "ignore") return;
+      if (disposition === "defer" && currentEditor) {
+        deferredInlineAiPeerWrite = {
+          editor: currentEditor,
+          projectionKey: inputProjectionKeyRef.current,
+        };
+        return;
+      }
+      // 本文の無い通知で版を進めるのは、保存した本文を持つ（advance）か当てる（adopt）
+      // 時だけ。古い本文のまま版だけ進めると、次の保存が相手の保存済みの文を消す。
+      // 付記の無い通知（読込み時の埋め戻し、改名など）は今までどおり版を進める。
       if (
-        !currentBinding ||
-        binding.loadedVersion < currentBinding.loadedVersion
+        step === "clean" &&
+        !persistedContent &&
+        context &&
+        splitLineage.current()
       ) {
         return;
       }
-      const currentEditor = editorRef.current;
-      if (persistedContent && currentEditor && !currentEditor.isDestroyed) {
+      const content =
+        step === "advance"
+          ? undefined
+          : step === "adopt"
+            ? context!.savedDoc.toJSON()
+            : persistedContent;
+      if (content && currentEditor && !currentEditor.isDestroyed) {
+        try {
+          const persistedDoc = currentEditor.schema.nodeFromJSON(content);
+          if (currentEditor.state.doc.eq(persistedDoc)) {
+            if (!mutationGate.advancePeerSave(binding)) return;
+            if (context && splitLineage.adopt(context.lineage)) {
+              resetPeerUndo(currentEditor);
+            }
+            adoptPeerForeshadows(currentEditor, context);
+            return;
+          }
+        } catch {
+          // setContent 側の既存の変換とエラー処理に任せる。
+        }
+        // 自分の autosave は editor を read-only にしないので、peer の保存の通知が
+        // 日本語の変換中に届きうる。変換中の setContent は入力を乱すので、変換が
+        // 終わった後（compositionend／blur）に同じ通知を処理し直す。版は進めない
+        // （古い本文のまま版だけ進めて、後の保存が peer の編集を上書きするのを防ぐ）。
+        if (isEditorComposing(currentEditor)) {
+          deferredPeerPersistRef.current = {
+            binding,
+            persistedContent,
+            context,
+          };
+          return;
+        }
         const finishExternalUpdate = beginApplyingExternalUpdate();
         try {
           mutationGate.runProgrammatic(() => {
             runProgrammaticProjectionUpdate(() => {
-              currentEditor.commands.setContent(persistedContent, {
-                emitUpdate: false,
-                ...((binding.kind === "tree" || binding.kind === "codex") && {
-                  errorOnInvalidContent: true,
-                }),
+              // 届くのは同じ文書を開いた別の editor の本文なので、記録を空にする。
+              applyPeerDocument(currentEditor, content, {
+                strict: binding.kind === "tree" || binding.kind === "codex",
+                resetUndo: true,
+                asSent: true,
               });
             });
           });
+          // doc が peer の最新の本文で置き換わったので、古い pending で
+          // baseVersion を巻き戻さない。
+          discardPendingForeshadowRefresh(currentEditor);
         } catch (error) {
           debugLog.error(
             "EditorPane",
@@ -903,14 +1214,33 @@ export function EditorPane({
           finishExternalUpdate();
         }
       }
-      mutationGate.advancePeerSave(binding);
+      if (!mutationGate.advancePeerSave(binding)) return;
+      // 保存済みの受け手に残った予約に書くものは無い。残すと、両方を直接保存した後の
+      // linear などで、外れる時の flush が「古い下書き」の失敗になる。
+      if (context && !unsaved) cancel();
+      if (!currentEditor || currentEditor.isDestroyed) return;
+      // 本文を当てた時だけ、回数表を当てた本文のものにする。
+      if (content) splitLineage.adopt(context?.lineage);
+      // 未保存の印と保存の予約は残す。保存中なら、その保存で「保存済み」にしない。
+      if (step === "adopt" && unsaved) {
+        setIsDirtyRef.current(true);
+        schedule();
+      }
+      adoptPeerForeshadows(currentEditor, context);
     };
     registerPersistedBindingHandler(
       activeLoadedDocumentKey,
       editorInstanceId,
       persistedBindingHandler,
     );
+    persistedBindingHandlerRef.current = persistedBindingHandler;
     return () => {
+      unsubscribeInlineAi?.();
+      clearTimeout(reconcileTimer);
+      if (persistedBindingHandlerRef.current === persistedBindingHandler) {
+        persistedBindingHandlerRef.current = null;
+      }
+      deferredPeerPersistRef.current = null;
       const draft = recoveryProvider();
       if (draft) {
         retainEditorRecoveryDraft(
@@ -938,6 +1268,13 @@ export function EditorPane({
     mutationGate,
     runProgrammaticProjectionUpdate,
     saveFn,
+    sceneDocumentKey,
+    flush,
+    schedule,
+    runForeshadowRefresh,
+    setIsDirtyRef,
+    splitLineage,
+    cancel,
   ]);
 
   // Sync isDirty to the tab store for unsaved-changes detection
@@ -952,17 +1289,6 @@ export function EditorPane({
         .getState()
         .setDocumentDirty(activeLoadedDocumentKey, false, editorInstanceId);
   }, [activeLoadedDocumentKey, isDirty]);
-
-  const editorSettings = useEditorSettings();
-  const { schedule, cancel, pause, resume, flush } = useAutoSave(
-    saveFn,
-    editorSettings.autoSaveDelay,
-    {
-      onActivate: documentSaveSession.activate,
-      onRetire: () => documentSaveSession.retire(loadedDocumentKeyRef.current),
-      documentKey: () => loadedDocumentKeyRef.current,
-    },
-  );
 
   // "Close without saving" is the one lifecycle path allowed to destroy a
   // dirty/conflicted EditorPane. Cancel its queued AutoSave synchronously
@@ -1203,6 +1529,11 @@ export function EditorPane({
         schedule();
         markEnd("editor.onUpdate.schedule");
         markStart("editor.onUpdate.setDirty");
+        // 伏線の印の版の取込みは本文の変更に数えない。画面ごとに起きるので、
+        // 数えると同じ本文の 2 画面が互いを含まなくなる。
+        if (!transaction.getMeta("foreshadowVersionRefresh")) {
+          splitLineage.edited();
+        }
         setIsDirtyRef.current(true);
         const dirtyDocumentKey = loadedDocumentKeyRef.current;
         if (dirtyDocumentKey) {
@@ -1260,6 +1591,7 @@ export function EditorPane({
                 documentKey,
                 e.getJSON(),
                 editorInstanceIdRef.current,
+                createSenderVersionReader(mutationGate, splitLineage.current()),
               );
             markEnd("editor.setLiveContent");
           }
@@ -1332,6 +1664,33 @@ export function EditorPane({
   );
 
   const editorViewReady = useEditorViewReady(editor);
+  const isLockedByPeerDiff = useInlineAiStore(
+    (s) =>
+      editor !== null &&
+      sceneDocumentKey !== null &&
+      isInlineAiPeerLocked(s, editor, encodeDocumentKey(sceneDocumentKey)),
+  );
+  useLayoutEffect(() => {
+    if (!editor || !sceneDocumentKey) return;
+    const encoded = encodeDocumentKey(sceneDocumentKey);
+    return registerEditorDocument(
+      editor,
+      () =>
+        inputProjectionReadyRef.current &&
+        loadedDocumentKeyRef.current === sceneDocumentKey
+          ? encoded
+          : null,
+      usesSplitSceneInlineAi
+        ? () =>
+            !useCursorSettingsStore.getState().zenMode &&
+            isSceneDisplayedInGroup(
+              sceneDocumentKey.id,
+              groupIndex,
+              useTabStore.getState(),
+            )
+        : undefined,
+    );
+  }, [editor, groupIndex, sceneDocumentKey, usesSplitSceneInlineAi]);
   // Preserve the historical variable name at the editor-admission boundary,
   // but make it the committed loaded key.  The render-time target above is
   // still used for external reload/conflict routing only.
@@ -1364,7 +1723,7 @@ export function EditorPane({
     if (ai.activeEditor === editor && ai.status !== "idle") {
       rollbackInlineAiSession(editor, inlineAiProjection, ai.sessionId);
     }
-    setAbInline((current) => (current ? null : current));
+    setAbInline(null);
     setPaletteOpen(false);
     setPalettePreselect(null);
   }, [
@@ -1373,6 +1732,7 @@ export function EditorPane({
     inlineAiProjection,
     inputProjectionReady,
     inputTargetProjectionKey,
+    setAbInline,
   ]);
   const inputReadyMarkedDocumentRef = useRef<string | null>(null);
   useEffect(() => {
@@ -1703,7 +2063,11 @@ export function EditorPane({
       guardInlineAiPending();
       throw new AlreadyNotifiedSaveError(INLINE_AI_SAVE_BLOCKED_MESSAGE);
     }
-    await flush();
+    // The scene's project (the loaded tree's) and the workspace of this save.
+    const scope = captureWorkspaceWriteScope(useTreeStore.getState().projectId);
+    // editor は開いたまま作者が打ち続けるので、保存中に打った分の追従は通常の
+    // debounce に戻す（即時に反復して MAX_DRAIN_RUNS に達しない。EAR-25）。
+    await flush({ editorStaysOpen: true });
     if (isEntryMode) return; // Codex/snippet entries: no revision on manual save
     // 未ロード doc は手動保存リビジョンにも残さない (空 doc 汚染防止)
     const snapshot = mutationGate.captureSave();
@@ -1713,6 +2077,7 @@ export function EditorPane({
     if (!id || !ed) return;
     const content = JSON.stringify(ed.getJSON());
     await createRevision({
+      scope,
       entityType: "scene",
       entityId: id,
       content,
@@ -1763,7 +2128,6 @@ export function EditorPane({
   useFocusMode(editor);
   const typewriterMode = useCursorSettingsStore((s) => s.typewriterMode);
   const focusMode = useCursorSettingsStore((s) => s.focusMode);
-  const zenMode = useCursorSettingsStore((s) => s.zenMode);
   const storedShowForeshadowMarks = useCursorSettingsStore(
     (s) => s.showForeshadowMarks,
   );
@@ -1919,6 +2283,7 @@ export function EditorPane({
     dbNativeEditor,
     groupIndex,
     inlineAiProjection,
+    usesSplitSceneInlineAi ? sceneDocumentKey : null,
   );
   const { generate, retry, showProvidedText } = inlineAiDiff;
   // 分割ビューで両ペインが同じツールバーを二重表示しないよう、pending セッションを
@@ -1930,6 +2295,7 @@ export function EditorPane({
     dbNativeEditor,
     nodeId,
     inlineAiDiff,
+    usesSplitSceneInlineAi && !isEntryMode ? groupIndex : undefined,
   );
   // inline-AI がこのペインで生成/プレビュー中 (非 idle = 未 accept のテキスト
   // が doc に入っている) は、arm 済みの autosave タイマーも解除する。
@@ -2001,13 +2367,33 @@ export function EditorPane({
         "The editor document changed while resolving the conflict",
       );
     }
+    // 残した本文は外部の版に含まれないので、自分の変更として数える。
+    splitLineage.edited();
     schedule();
-  }, [mutationGate, schedule]);
+  }, [mutationGate, schedule, splitLineage]);
 
   const handleReloadExternalEdit = useCallback(() => {
     cancel();
   }, [cancel]);
 
+  // 変換（IME）が終わったとき・editor が blur したときに、変換中で遅らせた
+  // 伏線 mark の baseVersion の更新と peer の保存の通知を適用する（EAR-7）。
+  // editor の破棄で pending は WeakMap ごと消える。doc の再ロードでの破棄は load 側。
+  useEffect(() => {
+    if (!mountedEditor) return;
+    return installCompositionIdleListener(mountedEditor, () => {
+      applyPendingForeshadowRefresh(mountedEditor, runForeshadowRefresh);
+      const deferred = deferredPeerPersistRef.current;
+      if (deferred) {
+        deferredPeerPersistRef.current = null;
+        persistedBindingHandlerRef.current?.(
+          deferred.binding,
+          deferred.persistedContent,
+          deferred.context,
+        );
+      }
+    });
+  }, [mountedEditor, runForeshadowRefresh]);
   useCursorOverlay(mountedEditor);
   useImeDiagnostics(mountedEditor);
   useCharacterFade(mountedEditor);
@@ -2038,19 +2424,43 @@ export function EditorPane({
         setPaletteOpen(true);
         return;
       }
-      const node = useTreeStore.getState().nodes.find((n) => n.id === nodeId);
-      const projectTitle =
-        useWorkspaceStore.getState().activeWorkspaceName ?? "";
-      const matchedCodexIds = useCodexHighlightStore.getState().matchedEntryIds;
-      const codexEntries = useCodexStore.getState().entries;
-      const context = buildInlineAiContext({
-        editor: ed,
-        projectTitle,
-        sceneTitle: node?.title ?? "",
-        matchedCodexIds,
-        codexEntries,
+      // hidden 判定が DB を引くので非同期。送信時点の文書・選択・projection・書込み可否を
+      // 控え、判定の間に変わっていたら今の状態で 1 回だけ作り直す（別の文書へ移った
+      // ときは送らない）。
+      // 別のインライン AI が進行中なら、送らずに注意喚起だけ出す（generate の従来の通知）。
+      if (requestAttentionIfInlineAiBusy()) return;
+      sendWhenFresh({
+        onAbandon: requestInlineAiAttention,
+        capture: () => ({
+          ...captureEditorSendSnapshot(ed),
+          projectionKey: inputProjectionKeyRef.current,
+        }),
+        build: () => {
+          const node = useTreeStore
+            .getState()
+            .nodes.find((n) => n.id === nodeId);
+          return buildInlineAiContextForSend({
+            editor: ed,
+            projectTitle:
+              useWorkspaceStore.getState().activeWorkspaceName ?? "",
+            sceneTitle: node?.title ?? "",
+            matchedCodexIds: useCodexHighlightStore.getState().matchedEntryIds,
+            codexEntries: useCodexStore.getState().entries,
+            projectId: useTreeStore.getState().projectId,
+            sceneId: node?.id ?? null,
+          });
+        },
+        isFresh: (snapshot) =>
+          inputProjectionReadyRef.current &&
+          editorWritableRef.current &&
+          inputProjectionKeyRef.current === snapshot.projectionKey &&
+          isEditorSendSnapshotCurrent(ed, snapshot),
+        canRebuild: (snapshot) =>
+          inputProjectionReadyRef.current &&
+          editorWritableRef.current &&
+          inputProjectionKeyRef.current === snapshot.projectionKey,
+        run: (context) => generate(cmd, context),
       });
-      generate(cmd, context);
     },
     [dbNativeEditor, nodeId, generate],
   );
@@ -2085,10 +2495,10 @@ export function EditorPane({
     if (!editor || !activeLoadedDocumentKey) return;
     const subscribedProjectionKey = inputProjectionKeyRef.current;
     const subscribedDocumentKey = encodeDocumentKey(activeLoadedDocumentKey);
-    return subscribeLiveContentRafCoalesced(
+    const unsubscribe = subscribeLiveContentRafCoalesced(
       activeLoadedDocumentKey,
       editorInstanceIdRef.current,
-      (next) => {
+      (next, senderVersion, droppedPaneMirror) => {
         if (
           !inputProjectionReadyRef.current ||
           inputProjectionKeyRef.current !== subscribedProjectionKey ||
@@ -2101,24 +2511,104 @@ export function EditorPane({
         // Full-document peer sync is only a mirror update. Never replace a
         // local dirty draft or advance its OCC baseline from a queued peer
         // snapshot; the local writer must resolve the conflict explicitly.
-        if (isDirtyRef.current) return;
+        // 例外：本文を自分で変えていない（未配置ビートだけの）未保存の側。
+        const unsaved = isDirtyRef.current;
+        const origin = {
+          mine: splitLineage.current(),
+          sent: senderVersion?.lineage,
+          senderVersion: senderVersion?.(),
+          ownVersion: mutationGate.captureSave()?.binding.loadedVersion,
+        };
+        if (
+          unsaved &&
+          (splitLineage.bodyEdited() ||
+            isEditorComposing(editor) ||
+            !mayUnsavedApplyMirror(origin))
+        ) {
+          return;
+        }
+        // 版の古い送り手や遅れて届いた古い写しは、保存済みの本文を消すので当てない。
+        if (
+          isStaleLiveMirror(senderVersion, mutationGate) ||
+          isOlderMirror(origin)
+        ) {
+          return;
+        }
+        const ai = useInlineAiStore.getState();
+        if (
+          sceneDocumentKey &&
+          ai.status !== "idle" &&
+          ai.activeEditor === editor
+        ) {
+          return;
+        }
+        // 本文が同じ写しは当てない（caret を保つ）。本文は相手と同じなので、由来は
+        // 相手の画面のものを引き継ぐ。相手が打っていた分があれば記録は空にする。
+        try {
+          if (editor.state.doc.eq(editor.schema.nodeFromJSON(next))) {
+            if (senderVersion && splitLineage.adopt(senderVersion.lineage)) {
+              resetPeerUndo(editor);
+            }
+            return;
+          }
+        } catch {
+          // setContent 側の既存の変換に任せる。
+        }
         const finishExternalUpdate = beginApplyingExternalUpdate();
         try {
           mutationGate.runProgrammatic(() => {
             markStart("editor.externalSync.setContent");
             runProgrammaticProjectionUpdate(() => {
-              editor.commands.setContent(
-                next as Parameters<typeof editor.commands.setContent>[0],
-                { emitUpdate: false },
-              );
+              // 版の読み手を渡すのは分割の相手の EditorPane だけ。AI の反映、改名、
+              // 小さい編集欄の写しは、今まで通り記録に積む。
+              applyPeerDocument(editor, next, {
+                resetUndo: !!senderVersion || !!droppedPaneMirror,
+                asSent: !!senderVersion,
+              });
             });
             markEnd("editor.externalSync.setContent");
           });
         } finally {
           finishExternalUpdate();
         }
+        splitLineage.adopt(senderVersion?.lineage);
+        // 未保存の印と保存の予約は残す。保存中なら、その保存で「保存済み」にしない。
+        if (unsaved) {
+          setIsDirtyRef.current(true);
+          schedule();
+        }
       },
     );
+    // 後から開いた側は DB の本文を読むので、未保存の側に今の本文を写し直してもらう。
+    const leave = joinLiveMirror(activeLoadedDocumentKey, () => {
+      const lineage = splitLineage.current();
+      if (!lineage || !isDirtyRef.current || !inputProjectionReadyRef.current) {
+        return;
+      }
+      // 未採用の AI の文は発行しない（onUpdate と同じ条件）。
+      const ai = useInlineAiStore.getState();
+      if (
+        isInlineAiSaveBlocked({
+          inlineAiStatus: ai.status,
+          activeEditor: ai.activeEditor,
+          editor,
+        })
+      ) {
+        return;
+      }
+      useSceneContentStore
+        .getState()
+        .setLiveContent(
+          activeLoadedDocumentKey,
+          editor.getJSON(),
+          editorInstanceIdRef.current,
+          createSenderVersionReader(mutationGate, lineage),
+        );
+    });
+    return () => {
+      leave();
+      unsubscribe();
+    };
   }, [
     activeLoadedDocumentKey,
     beginApplyingExternalUpdate,
@@ -2126,6 +2616,10 @@ export function EditorPane({
     isDirtyRef,
     mutationGate,
     runProgrammaticProjectionUpdate,
+    sceneDocumentKey,
+    schedule,
+    setIsDirtyRef,
+    splitLineage,
   ]);
 
   // Subscribe to unplaced beats changes → mark dirty and schedule save,
@@ -2271,6 +2765,12 @@ export function EditorPane({
         // old binding remains valid only until the pre-switch flush completes.
         loadStarted = true;
         mutationGate.beginLoad();
+        splitLineage.reset();
+        // 再ロードする doc は DB の現在の version を持つ。古い pending の
+        // baseVersion で巻き戻さない。変換中に届いた peer の通知も無効。
+        if (editorRef.current)
+          discardPendingForeshadowRefresh(editorRef.current);
+        deferredPeerPersistRef.current = null;
         loadedTimelapseDescriptorRef.current = null;
         loadedDocumentKeyRef.current = null;
         setLoadedDocumentKey(null);
@@ -2322,7 +2822,10 @@ export function EditorPane({
             loaded.binding.kind === "tree" || loaded.binding.kind === "codex";
           mutationGate.runProgrammatic(() => {
             markStart(`sceneLoad.setContent.${loaded.binding.kind}`);
-            editor!.commands.setContent(loaded.content, {
+            const body = strictContent
+              ? blankIfEmptyDoc(loaded.content)
+              : loaded.content;
+            editor!.commands.setContent(body, {
               emitUpdate: false,
               ...(strictContent ? { errorOnInvalidContent: true } : {}),
             });
@@ -2392,6 +2895,7 @@ export function EditorPane({
             loadedBinding.kind === "codex" ? loadedBinding.phaseId : null,
           );
           mutationGate.commitLoad(loadedBinding);
+          splitLineage.load(loadedBinding.kind);
           const committedProjectId = loaded.projectId ?? loadProjectId;
           loadedTimelapseDescriptorRef.current =
             createLoadedTimelapseDescriptor(committedProjectId, loadedBinding);
@@ -2690,6 +3194,7 @@ export function EditorPane({
     runProgrammaticProjectionUpdate,
     setIsDirtyRef,
     setLoadedPhaseId,
+    splitLineage,
   ]);
 
   const isNote = !isEntryMode && activeNode?.nodeType === "note";
@@ -3003,22 +3508,43 @@ export function EditorPane({
   const handlePaletteSubmit = useCallback(
     (command: InlineAiCommand, prompt: string) => {
       if (!editor) return;
-      const node = useTreeStore
-        .getState()
-        .nodes.find((candidate) => candidate.id === nodeId);
-      const projectTitle =
-        useWorkspaceStore.getState().activeWorkspaceName ?? "";
-      const matchedCodexIds = useCodexHighlightStore.getState().matchedEntryIds;
-      const codexEntries = useCodexStore.getState().entries;
-      const context = buildInlineAiContext({
-        editor,
-        projectTitle,
-        sceneTitle: node?.title ?? "",
-        matchedCodexIds,
-        codexEntries,
-        arg: prompt || undefined,
+      // hidden 判定が DB を引くので非同期。判定の間に文書・選択・projection・書込み可否が
+      // 変わっていたら今の状態で 1 回だけ作り直す（別の文書へ移ったときは送らない）。
+      // 別のインライン AI が進行中なら、送らずに注意喚起だけ出す（generate の従来の通知）。
+      if (requestAttentionIfInlineAiBusy()) return;
+      sendWhenFresh({
+        onAbandon: requestInlineAiAttention,
+        capture: () => ({
+          ...captureEditorSendSnapshot(editor),
+          projectionKey: inputProjectionKeyRef.current,
+        }),
+        build: () => {
+          const node = useTreeStore
+            .getState()
+            .nodes.find((candidate) => candidate.id === nodeId);
+          return buildInlineAiContextForSend({
+            editor,
+            projectTitle:
+              useWorkspaceStore.getState().activeWorkspaceName ?? "",
+            sceneTitle: node?.title ?? "",
+            matchedCodexIds: useCodexHighlightStore.getState().matchedEntryIds,
+            codexEntries: useCodexStore.getState().entries,
+            arg: prompt || undefined,
+            projectId: useTreeStore.getState().projectId,
+            sceneId: node?.id ?? null,
+          });
+        },
+        isFresh: (snapshot) =>
+          inputProjectionReadyRef.current &&
+          editorWritableRef.current &&
+          inputProjectionKeyRef.current === snapshot.projectionKey &&
+          isEditorSendSnapshotCurrent(editor, snapshot),
+        canRebuild: (snapshot) =>
+          inputProjectionReadyRef.current &&
+          editorWritableRef.current &&
+          inputProjectionKeyRef.current === snapshot.projectionKey,
+        run: (context) => generate(command, context),
       });
-      generate(command, context);
     },
     [editor, generate, nodeId],
   );
@@ -3032,67 +3558,112 @@ export function EditorPane({
       ) {
         return;
       }
-      const node = useTreeStore
-        .getState()
-        .nodes.find((candidate) => candidate.id === nodeId);
-      const projectTitle =
-        useWorkspaceStore.getState().activeWorkspaceName ?? "";
-      const matchedCodexIds = useCodexHighlightStore.getState().matchedEntryIds;
-      const codexEntries = useCodexStore.getState().entries;
-      const context = buildInlineAiContext({
-        editor,
-        projectTitle,
-        sceneTitle: node?.title ?? "",
-        matchedCodexIds,
-        codexEntries,
-        arg: prompt || undefined,
-      });
       const lang = getCurrentProjectLanguage();
-      const messages: AbInlineState["messages"] = [
-        {
-          role: "system",
-          content: buildInlineSystemPrompt(command, context, lang),
+      // hidden（AI に秘匿）の Codex を除く判定が DB を引くので非同期。送信時点の
+      // 選択・文書・projection を控え、判定の間に変わっていたら今の状態で 1 回だけ
+      // 作り直す（別の文書へ移ったときは送らない）。適用先の範囲は context を作った
+      // 時点の選択を使う。
+      sendWhenFresh({
+        capture: () => ({
+          ...captureEditorSendSnapshot(editor),
+          projectionKey: inputProjectionKeyRef.current,
+        }),
+        build: () => {
+          const node = useTreeStore
+            .getState()
+            .nodes.find((candidate) => candidate.id === nodeId);
+          return buildInlineAiContextForSend({
+            editor,
+            projectTitle:
+              useWorkspaceStore.getState().activeWorkspaceName ?? "",
+            sceneTitle: node?.title ?? "",
+            matchedCodexIds: useCodexHighlightStore.getState().matchedEntryIds,
+            codexEntries: useCodexStore.getState().entries,
+            arg: prompt || undefined,
+            projectId: useTreeStore.getState().projectId,
+            sceneId: node?.id ?? null,
+          });
         },
-        {
-          role: "user",
-          content: buildInlineUserPrompt(command, context, lang),
+        isFresh: (snapshot) =>
+          inputProjectionReadyRef.current &&
+          editorWritableRef.current &&
+          inputProjectionKeyRef.current === snapshot.projectionKey &&
+          isEditorSendSnapshotCurrent(editor, snapshot),
+        canRebuild: (snapshot) =>
+          inputProjectionReadyRef.current &&
+          editorWritableRef.current &&
+          inputProjectionKeyRef.current === snapshot.projectionKey,
+        run: (context, snapshot) => {
+          const { from, to, projectionKey, doc: documentSnapshot } = snapshot;
+          const messages: AbInlineState["messages"] = [
+            {
+              role: "system",
+              content: buildInlineSystemPrompt(command, context, lang),
+            },
+            {
+              role: "user",
+              content: buildInlineUserPrompt(command, context, lang),
+            },
+          ];
+          const isReplace = command.mode === "replace" && from !== to;
+          setAbInline({
+            messages,
+            mode: isReplace ? "replace" : "insert",
+            originalRange: isReplace ? { from, to } : null,
+            insertPos: isReplace ? null : from,
+            projectId: getCurrentProjectId(),
+            projectionKey,
+            documentSnapshot,
+          });
         },
-      ];
-      const { from, to } = editor.state.selection;
-      const isReplace = command.mode === "replace" && from !== to;
-      setAbInline({
-        messages,
-        mode: isReplace ? "replace" : "insert",
-        originalRange: isReplace ? { from, to } : null,
-        insertPos: isReplace ? null : from,
-        projectId: getCurrentProjectId(),
-        projectionKey: inputProjectionKeyRef.current,
-        documentSnapshot: editor.state.doc,
       });
     },
-    [editor, nodeId],
+    [editor, nodeId, setAbInline],
   );
+
+  const closeAbInline = useCallback(() => {
+    if (abInlineRef.current === abInline) setAbInline(null);
+  }, [abInline, setAbInline]);
 
   const handleAdoptAb = useCallback(
     (text: string) => {
-      if (
-        !abInline ||
-        !inputProjectionReadyRef.current ||
-        !editorWritableRef.current ||
-        abInline.projectionKey !== inputProjectionKeyRef.current ||
-        !editor.state.doc.eq(abInline.documentSnapshot)
-      ) {
-        setAbInline(null);
+      const isCurrent = () =>
+        abInline !== null &&
+        abInlineRef.current === abInline &&
+        inputProjectionReadyRef.current &&
+        editorWritableRef.current &&
+        abInline.projectionKey === inputProjectionKeyRef.current &&
+        (needsSplitInlineAiPreparation(editor, sceneDocumentKey)
+          ? areSplitInlineAiDocumentsEqual(
+              editor.state.doc,
+              abInline.documentSnapshot,
+            )
+          : editor.state.doc.eq(abInline.documentSnapshot));
+      if (!abInline || !isCurrent()) {
+        if (editor && needsSplitInlineAiPreparation(editor, sceneDocumentKey)) {
+          notifySplitInlineAiFailure("changed");
+        }
+        closeAbInline();
         return;
       }
-      showProvidedText(text, {
+      const started = showProvidedText(text, {
         mode: abInline.mode,
         originalRange: abInline.originalRange ?? undefined,
         insertPos: abInline.insertPos ?? undefined,
+        isCurrent,
       });
-      setAbInline(null);
+      // 画面が 1 つのときは同期で返り、今までどおり閉じる。分割のときは両側の
+      // 保存を待つので、始められなければ閉じずに残す。
+      if (typeof started === "boolean") {
+        closeAbInline();
+        return;
+      }
+      return started.then((ok) => {
+        if (ok) closeAbInline();
+        return ok;
+      });
     },
-    [abInline, editor?.state.doc, showProvidedText],
+    [abInline, closeAbInline, editor, sceneDocumentKey, showProvidedText],
   );
 
   const handleStatusChange = useCallback(
@@ -3177,6 +3748,7 @@ export function EditorPane({
           documentKey={activeLoadedDocumentKey}
           editorInstanceId={editorInstanceIdRef.current}
           onKeepExternalEdit={handleKeepExternalEdit}
+          isLockedByPeerDiff={isLockedByPeerDiff}
           onReloadExternalEdit={handleReloadExternalEdit}
         />
         <EditorPaneViewport
@@ -3211,7 +3783,7 @@ export function EditorPane({
           onSubmitPalette={handlePaletteSubmit}
           onSubmitPaletteAb={handlePaletteSubmitAb}
           abInline={abInline}
-          onCloseAb={() => setAbInline(null)}
+          onCloseAb={closeAbInline}
           onAdoptAb={handleAdoptAb}
           onAccept={acceptWithStaging}
           onReject={rejectWithStaging}

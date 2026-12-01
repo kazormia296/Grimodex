@@ -28,7 +28,11 @@ vi.mock("@/components/ui/popover", () => ({
 
 import { ChronicleInspector, DraftTextField } from "./ChronicleInspector";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
-import { flushAllAutoSaves } from "@/hooks/useAutoSave";
+import {
+  AlreadyNotifiedSaveError,
+  discardAllAutoSaves,
+  flushAllAutoSaves,
+} from "@/hooks/useAutoSave";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 
 const NOW = "2026-06-27T00:00:00.000Z";
@@ -65,18 +69,26 @@ function ev(over: Partial<EventRow> = {}): EventRow {
   };
 }
 
-function renderInspector() {
+function renderInspector(
+  over: {
+    event?: EventRow;
+    isScene?: boolean;
+    scenes?: { id: string; title: string; hasDate?: boolean }[];
+    onPatch?: (patch: Partial<EventRow>) => void;
+  } = {},
+) {
   return render(
     <ChronicleInspector
-      event={ev()}
+      event={over.event ?? ev()}
       laneOptions={[]}
       locations={[]}
-      scenes={[]}
+      scenes={over.scenes ?? []}
       calendar={{ daysPerYear: 360, seasonBoundaries: [] }}
       allEvents={[]}
-      onPatch={() => {}}
+      onPatch={over.onPatch ?? (() => {})}
       onDelete={() => {}}
       onClose={() => {}}
+      isScene={over.isScene}
       onLinkScene={() => {}}
       onUnlinkScene={() => {}}
     />,
@@ -88,6 +100,102 @@ afterEach(() => {
   useExternalWriteStore.getState().clear();
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+describe("ChronicleInspector — 開示シーン", () => {
+  it.each([true, false])("secret=%s でも秘匿チェックを描かない", (secret) => {
+    const { queryByRole } = renderInspector({ event: ev({ secret }) });
+    expect(queryByRole("checkbox")).toBeNull();
+  });
+
+  it("secret=false の通常イベントにも表示し、選択 patch に secret を含めない", () => {
+    const onPatch = vi.fn();
+    const { getByLabelText } = renderInspector({
+      event: ev({ secret: false }),
+      scenes: [{ id: "s2", title: "第二章" }],
+      onPatch,
+    });
+
+    const select = getByLabelText("開示シーン") as HTMLSelectElement;
+    expect(select).toBeTruthy();
+    expect([...select.options].map((option) => option.textContent)).toContain(
+      "指定なし",
+    );
+    fireEvent.change(select, { target: { value: "s2" } });
+    expect(onPatch).toHaveBeenCalledWith({ revealSceneId: "s2" });
+  });
+
+  it("候補に無いシーン（アーカイブ済みなど）を指すとき、「指定なし」に見せず、その値の option を選択して出し、解除できる", () => {
+    const onPatch = vi.fn();
+    const { getByLabelText } = renderInspector({
+      event: ev({ revealSceneId: "gone-scene" }),
+      scenes: [{ id: "s2", title: "第二章" }],
+      onPatch,
+    });
+
+    const select = getByLabelText("開示シーン") as HTMLSelectElement;
+    expect(select.value).toBe("gone-scene");
+    expect(select.selectedOptions[0]?.textContent).toBe(
+      "（見つからないシーン）",
+    );
+    expect([...select.options].map((option) => option.textContent)).toEqual([
+      "指定なし",
+      "（見つからないシーン）",
+      "第二章",
+    ]);
+    // 「指定なし」を選ぶと、空文字（解除）で patch する。
+    fireEvent.change(select, { target: { value: "" } });
+    expect(onPatch).toHaveBeenCalledWith({ revealSceneId: "" });
+  });
+
+  it.each([
+    ["指定なし（null）", null],
+    ["候補にあるシーン", "s2"],
+  ])("%s のときは「見つからないシーン」の option を出さない", (_name, id) => {
+    const { getByLabelText } = renderInspector({
+      event: ev({ revealSceneId: id }),
+      scenes: [{ id: "s2", title: "第二章" }],
+    });
+    const select = getByLabelText("開示シーン") as HTMLSelectElement;
+    expect(select.value).toBe(id ?? "");
+    expect([...select.options].map((option) => option.textContent)).toEqual([
+      "指定なし",
+      "第二章",
+    ]);
+  });
+
+  it("シーンイベントには表示せず、指定なしは空文字（解除）で patch する", () => {
+    const onPatch = vi.fn();
+    const { queryByLabelText, rerender, getByLabelText } = render(
+      <ChronicleInspector
+        event={ev({ revealSceneId: "s2" })}
+        laneOptions={[]}
+        locations={[]}
+        scenes={[{ id: "s2", title: "第二章" }]}
+        calendar={{ daysPerYear: 360, seasonBoundaries: [] }}
+        onPatch={onPatch}
+        onDelete={() => {}}
+        onClose={() => {}}
+        isScene
+      />,
+    );
+    expect(queryByLabelText("開示シーン")).toBeNull();
+
+    rerender(
+      <ChronicleInspector
+        event={ev({ revealSceneId: "s2" })}
+        laneOptions={[]}
+        locations={[]}
+        scenes={[{ id: "s2", title: "第二章" }]}
+        calendar={{ daysPerYear: 360, seasonBoundaries: [] }}
+        onPatch={onPatch}
+        onDelete={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    fireEvent.change(getByLabelText("開示シーン"), { target: { value: "" } });
+    expect(onPatch).toHaveBeenCalledWith({ revealSceneId: "" });
+  });
 });
 
 describe("DraftTextField — ローカル下書き＋trailing debounce commit", () => {
@@ -111,6 +219,28 @@ describe("DraftTextField — ローカル下書き＋trailing debounce commit", 
     await vi.advanceTimersByTimeAsync(500);
     expect(onCommit).toHaveBeenCalledTimes(1);
     expect(onCommit).toHaveBeenCalledWith("あいう");
+  });
+
+  it("commit の失敗は元の error を cause に載せた AlreadyNotifiedSaveError で再 throw する", async () => {
+    const cause = Object.assign(new Error("WORKSPACE_QUARANTINED: fenced"), {
+      code: "WORKSPACE_QUARANTINED",
+    });
+    const onCommit = vi.fn().mockRejectedValue(cause);
+    const { getByRole } = render(
+      <DraftTextField
+        value="初期"
+        onCommit={onCommit}
+        documentKey={draftDocumentKey}
+      />,
+    );
+    fireEvent.change(getByRole("textbox"), { target: { value: "編集後" } });
+
+    const reason = await flushAllAutoSaves().catch((e: unknown) =>
+      e instanceof AggregateError ? e.errors[0] : e,
+    );
+    expect(reason).toBeInstanceOf(AlreadyNotifiedSaveError);
+    expect((reason as AlreadyNotifiedSaveError).cause).toBe(cause);
+    discardAllAutoSaves();
   });
 
   it("blur で pending を即 flush する", async () => {
@@ -425,5 +555,24 @@ describe("ChronicleInspector — 下部アクションの narrow 縮退", () => 
       "button",
     ) as HTMLButtonElement;
     expect(btn.getAttribute("title")).toBeTruthy();
+  });
+});
+
+describe("ChronicleInspector の開始の粒度（CED/1 の N6）", () => {
+  const hasNone = (isScene: boolean) => {
+    const { getByRole } = renderInspector({ isScene });
+    const select = getByRole("combobox", { name: "開始の粒度" });
+    return Array.from(
+      select.querySelectorAll("option"),
+      (o) => o.value,
+    ).includes("none");
+  };
+
+  it("出来事の欄には「なし」が無い", () => {
+    expect(hasNone(false)).toBe(false);
+  });
+
+  it("場面の欄には「なし」が残る", () => {
+    expect(hasNone(true)).toBe(true);
   });
 });

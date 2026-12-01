@@ -9,11 +9,15 @@ use serde::Serialize;
 
 use grimodex_db::narrative_extraction::{
     discover_before_cutover_maintenance_work_with_coordinates,
-    discover_durable_maintenance_work_with_coordinates, effective_maintenance_coordinates,
-    DesiredWork, MaintenanceWorkRequest, MaintenanceWorkspaceBinding, NarrativeMaintenanceCiConfig,
+    discover_maintenance_project_for_main_with_product, effective_maintenance_coordinates,
+    is_project_local_discovery_failure, DesiredWork, MaintenanceContractCoordinates,
+    MaintenanceProjectDiscovery, MaintenanceWorkRequest, MaintenanceWorkspaceBinding,
+    NarrativeMaintenanceCiConfig, Nir1GraphProductPublication,
     MAX_MAINTENANCE_WORK_ITEMS_PER_CYCLE,
 };
 use grimodex_db::Database;
+
+const TRACE_TARGET: &str = "narrative.maintenance_discovery";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WakeReason {
@@ -57,6 +61,11 @@ pub(crate) struct DiscoveryWorkPage {
 pub(crate) struct DiscoveryResult {
     pub(crate) workspace_binding: MaintenanceWorkspaceBinding,
     pub(crate) pages: Vec<DiscoveryWorkPage>,
+    /// B-ROUTE seam only (DR-BSEAM-1): projects main wakes so the controlled
+    /// cycle judges the gated Graph Index build. Omitted from the wire when
+    /// empty, so every product discovery response is unchanged.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) wake_project_ids: Vec<String>,
 }
 
 fn work_request(work: DesiredWork) -> MaintenanceWorkRequest {
@@ -69,6 +78,18 @@ fn work_request(work: DesiredWork) -> MaintenanceWorkRequest {
     }
 }
 
+/// [`discover_all_with_product`] without the product publication token (the
+/// seam-only form that the existing B-ROUTE and BSEAM tests use).
+#[cfg(test)]
+pub(crate) fn discover_all(
+    db: &Database,
+    binding: MaintenanceWorkspaceBinding,
+    reason: WakeReason,
+    ci_config: Option<&NarrativeMaintenanceCiConfig>,
+) -> anyhow::Result<DiscoveryResult> {
+    discover_all_with_product(db, binding, reason, ci_config, None)
+}
+
 /// Discover all bounded pages from the exact live Database authority.
 ///
 /// Stable project-id ordering makes the result deterministic. Project ids are
@@ -78,11 +99,57 @@ fn work_request(work: DesiredWork) -> MaintenanceWorkRequest {
 /// non-reentrant Database connection mutex. The `Database` itself remains the
 /// one pinned authority for every planner call, and JavaScript receives the
 /// complete result before any queue mutation occurs.
-pub(crate) fn discover_all(
+///
+/// Under the B-ROUTE seam or the product publication token (DR-PUBG-5-13) a
+/// project can also be returned as a wake (`wake_project_ids`, DR-BSEAM-1):
+/// main then starts an empty-work cycle for it, and that controlled cycle
+/// judges the gated Graph Index build. Without either the list is always empty
+/// and is omitted from the wire.
+///
+/// A project whose own discovery fails for a reason that its state alone
+/// determines (`is_project_local_discovery_failure`: only the typed
+/// `context-unavailable`, DR-PUBG-5-15) does not stop the
+/// others: it is returned as "no work" and logged by code only. If no project
+/// succeeded, the first such error is returned, so a workspace with one
+/// project, or one whose every project fails, keeps the error. The
+/// BeforeCutover flow never contains a failure (a dropped project would let a
+/// cutover proceed), and every other error propagates unchanged.
+///
+/// Production passes `nir1_graph_product::maintenance_product_publication()`.
+pub(crate) fn discover_all_with_product(
     db: &Database,
     binding: MaintenanceWorkspaceBinding,
     reason: WakeReason,
     ci_config: Option<&NarrativeMaintenanceCiConfig>,
+    product: Option<Nir1GraphProductPublication>,
+) -> anyhow::Result<DiscoveryResult> {
+    discover_projects(
+        db,
+        binding,
+        reason,
+        ci_config,
+        &mut |project_id, coordinates| {
+            discover_maintenance_project_for_main_with_product(
+                db,
+                project_id,
+                reason.durable_reason(),
+                Some(coordinates),
+                ci_config,
+                product,
+            )
+        },
+    )
+}
+
+fn discover_projects(
+    db: &Database,
+    binding: MaintenanceWorkspaceBinding,
+    reason: WakeReason,
+    ci_config: Option<&NarrativeMaintenanceCiConfig>,
+    discover_project: &mut dyn FnMut(
+        &str,
+        &MaintenanceContractCoordinates,
+    ) -> anyhow::Result<MaintenanceProjectDiscovery>,
 ) -> anyhow::Result<DiscoveryResult> {
     let project_ids = db.with_conn(|conn| {
         let mut statement = conn.prepare(
@@ -106,20 +173,45 @@ pub(crate) fn discover_all(
 
     let mut pages = Vec::new();
     let mut page_work = Vec::new();
+    let mut wake_project_ids = Vec::new();
+    let mut succeeded = 0usize;
+    let mut first_contained: Option<anyhow::Error> = None;
     let effective_coordinates = effective_maintenance_coordinates(ci_config)?;
     for project_id in project_ids {
         let planned = match reason {
-            WakeReason::BeforeCutover => discover_before_cutover_maintenance_work_with_coordinates(
-                db,
-                &project_id,
-                Some(&effective_coordinates),
-            )?,
-            _ => discover_durable_maintenance_work_with_coordinates(
-                db,
-                &project_id,
-                reason.durable_reason(),
-                Some(&effective_coordinates),
-            )?,
+            WakeReason::BeforeCutover => {
+                succeeded += 1;
+                discover_before_cutover_maintenance_work_with_coordinates(
+                    db,
+                    &project_id,
+                    Some(&effective_coordinates),
+                )?
+            }
+            _ => match discover_project(&project_id, &effective_coordinates) {
+                Ok(MaintenanceProjectDiscovery::Work(work)) => {
+                    succeeded += 1;
+                    Some(work)
+                }
+                Ok(MaintenanceProjectDiscovery::Idle) => {
+                    succeeded += 1;
+                    None
+                }
+                Ok(MaintenanceProjectDiscovery::GraphIndexBuildWake) => {
+                    succeeded += 1;
+                    wake_project_ids.push(project_id.clone());
+                    None
+                }
+                Err(error) if is_project_local_discovery_failure(&error) => {
+                    tracing::warn!(
+                        target: TRACE_TARGET,
+                        code = "context-unavailable",
+                        "NARRATIVE_MAINTENANCE_PROJECT_DISCOVERY_CONTAINED"
+                    );
+                    first_contained.get_or_insert(error);
+                    None
+                }
+                Err(error) => return Err(error),
+            },
         }
         .into_iter()
         .map(work_request)
@@ -136,6 +228,11 @@ pub(crate) fn discover_all(
         }
         page_work.extend(planned);
     }
+    if succeeded == 0 {
+        if let Some(error) = first_contained {
+            return Err(error);
+        }
+    }
 
     if !page_work.is_empty() {
         pages.push(DiscoveryWorkPage { work: page_work });
@@ -143,6 +240,7 @@ pub(crate) fn discover_all(
     Ok(DiscoveryResult {
         workspace_binding: binding,
         pages,
+        wake_project_ids,
     })
 }
 
@@ -150,10 +248,12 @@ pub(crate) fn discover_all(
 mod tests {
     use super::*;
     use grimodex_db::narrative_extraction::maintenance_runtime::NARRATIVE_MAINTENANCE_PRODUCT_JOURNEY_OWNER_TOKEN;
+    use grimodex_db::narrative_extraction::{validation_terminated, ValidationTerminationReason};
     use grimodex_db::narrative_extraction::{
-        run_dependency_verify_for_project, run_incremental_freshness_cycle, run_system_work_cycle,
-        AutomaticRunKind, IncrementalFreshnessCycleOutcome, MaintenanceCycleRequest,
-        NarrativeMaintenanceCiTrigger, RecoveryMode,
+        discover_durable_maintenance_work_with_coordinates, run_dependency_verify_for_project,
+        run_incremental_freshness_cycle, run_system_work_cycle, AutomaticRunKind,
+        IncrementalFreshnessCycleOutcome, MaintenanceCycleRequest, NarrativeMaintenanceCiTrigger,
+        RecoveryMode,
     };
     use serde_json::json;
 
@@ -209,6 +309,172 @@ mod tests {
         })
         .expect("seed completed backfill boundary");
         db
+    }
+
+    fn test_binding() -> MaintenanceWorkspaceBinding {
+        MaintenanceWorkspaceBinding {
+            authority_id: "authority:test".to_string(),
+            generation: 1,
+        }
+    }
+
+    fn ci_seam(trigger: Option<NarrativeMaintenanceCiTrigger>) -> NarrativeMaintenanceCiConfig {
+        NarrativeMaintenanceCiConfig {
+            is_packaged: false,
+            ci: "true".to_string(),
+            owner_token: NARRATIVE_MAINTENANCE_PRODUCT_JOURNEY_OWNER_TOKEN.to_string(),
+            fault: None,
+            trigger,
+            setup: None,
+            freshness_hold_project_id: None,
+            product_journey_barrier_id: None,
+            correlation: None,
+        }
+    }
+
+    /// A project whose durable Backfill -> Verify chain has nothing to do.
+    fn idle_durable_chain_database() -> Database {
+        let db = before_cutover_test_database(true);
+        run_dependency_verify_for_project(&db, "default-project")
+            .expect("baseline Verify must persist durable skip evidence");
+        let product = discover_all(&db, test_binding(), WakeReason::WorkspaceOpened, None)
+            .expect("product discovery");
+        assert!(product.pages.is_empty(), "precondition: idle durable chain");
+        db
+    }
+
+    /// DR-BSEAM-1 (P-0). Main starts a maintenance cycle only for what this
+    /// discovery returns, and the gated Graph Index build (B) is judged only
+    /// inside a cycle. With the B-ROUTE seam and an idle durable chain the
+    /// discovery must therefore still ask main to wake the project, or B is
+    /// never built (missing) or rebuilt (dirty) in that session.
+    #[test]
+    fn b_route_discovery_wakes_an_idle_project_so_the_cycle_judges_the_graph_index() {
+        let db = idle_durable_chain_database();
+        let seam = ci_seam(Some(NarrativeMaintenanceCiTrigger::Nir1GraphIndexBuild));
+        for reason in [
+            WakeReason::WorkspaceOpened,
+            WakeReason::RestoreCompleted,
+            WakeReason::SemanticEpochRotated,
+        ] {
+            let discovered =
+                discover_all(&db, test_binding(), reason, Some(&seam)).expect("B-ROUTE discovery");
+            assert!(
+                discovered.pages.is_empty(),
+                "main never names the gated Graph build work"
+            );
+            let wire = serde_json::to_value(&discovered).expect("serialize discovery");
+            assert_eq!(
+                wire.get("wakeProjectIds"),
+                Some(&json!(["default-project"])),
+                "{reason:?}: {wire}"
+            );
+        }
+    }
+
+    /// Without the B-ROUTE seam the discovery wire stays byte-identical (no
+    /// `wakeProjectIds` key) and an invalid seam is still refused before any
+    /// planner call, so main starts no additional cycle.
+    #[test]
+    fn discovery_wire_is_unchanged_outside_the_b_route_seam() {
+        let db = idle_durable_chain_database();
+        let product = serde_json::to_string(
+            &discover_all(&db, test_binding(), WakeReason::WorkspaceOpened, None)
+                .expect("product discovery"),
+        )
+        .expect("serialize product discovery");
+        assert_eq!(
+            product,
+            r#"{"workspaceBinding":{"authorityId":"authority:test","generation":1},"pages":[]}"#
+        );
+        let mut closed = vec![ci_seam(None)];
+        for trigger in [
+            NarrativeMaintenanceCiTrigger::DependencyGap,
+            NarrativeMaintenanceCiTrigger::ForegroundWorkspaceWake,
+        ] {
+            closed.push(ci_seam(Some(trigger)));
+        }
+        // Coordinate triggers still reach Verify as ordinary work, never a wake.
+        for trigger in [
+            NarrativeMaintenanceCiTrigger::GraphContractDigestChanged,
+            NarrativeMaintenanceCiTrigger::RuleRegistryDigestChanged,
+            NarrativeMaintenanceCiTrigger::ProducerGenerationSetDigestChanged,
+        ] {
+            let discovered = discover_all(
+                &db,
+                test_binding(),
+                WakeReason::WorkspaceOpened,
+                Some(&ci_seam(Some(trigger))),
+            )
+            .expect("coordinate trigger discovery");
+            assert!(!discovered.pages.is_empty(), "{trigger:?}");
+            assert!(discovered.wake_project_ids.is_empty(), "{trigger:?}");
+        }
+        for config in &closed {
+            let wire = serde_json::to_string(
+                &discover_all(
+                    &db,
+                    test_binding(),
+                    WakeReason::WorkspaceOpened,
+                    Some(config),
+                )
+                .expect("seam discovery"),
+            )
+            .expect("serialize seam discovery");
+            assert_eq!(wire, product, "{config:?}");
+        }
+
+        let mut packaged = ci_seam(Some(NarrativeMaintenanceCiTrigger::Nir1GraphIndexBuild));
+        packaged.is_packaged = true;
+        let mut not_ci = ci_seam(Some(NarrativeMaintenanceCiTrigger::Nir1GraphIndexBuild));
+        not_ci.ci = "false".to_string();
+        let mut forged_owner = ci_seam(Some(NarrativeMaintenanceCiTrigger::Nir1GraphIndexBuild));
+        forged_owner.owner_token = "forged-owner".to_string();
+        for config in [&packaged, &not_ci, &forged_owner] {
+            assert!(
+                discover_all(
+                    &db,
+                    test_binding(),
+                    WakeReason::WorkspaceOpened,
+                    Some(config)
+                )
+                .is_err(),
+                "{config:?}"
+            );
+        }
+
+        // The C2-ZC BeforeCutover flow is never a B-ROUTE wake.
+        let seam = ci_seam(Some(NarrativeMaintenanceCiTrigger::Nir1GraphIndexBuild));
+        let before_cutover =
+            discover_all(&db, test_binding(), WakeReason::BeforeCutover, Some(&seam))
+                .expect("before-cutover discovery");
+        assert!(before_cutover.wake_project_ids.is_empty());
+        assert!(serde_json::to_value(&before_cutover)
+            .expect("serialize")
+            .get("wakeProjectIds")
+            .is_none());
+    }
+
+    /// A project with durable work keeps its ordinary work item under the
+    /// B-ROUTE seam; the cycle that runs it judges B after the durable chain.
+    #[test]
+    fn b_route_discovery_keeps_durable_work_as_work_not_as_a_wake() {
+        let db = before_cutover_test_database(true);
+        let seam = ci_seam(Some(NarrativeMaintenanceCiTrigger::Nir1GraphIndexBuild));
+        let product = discover_all(&db, test_binding(), WakeReason::WorkspaceOpened, None)
+            .expect("product discovery");
+        let discovered = discover_all(
+            &db,
+            test_binding(),
+            WakeReason::WorkspaceOpened,
+            Some(&seam),
+        )
+        .expect("B-ROUTE discovery");
+        assert!(!product.pages.is_empty(), "precondition: durable work");
+        assert_eq!(
+            serde_json::to_value(&discovered).expect("serialize"),
+            serde_json::to_value(&product).expect("serialize")
+        );
     }
 
     #[test]
@@ -543,5 +809,229 @@ mod tests {
         );
         assert_eq!(work[0].run_kind, AutomaticRunKind::Verify);
         assert_eq!(work[0].semantic_epoch_id.as_deref(), Some("epoch-1"));
+    }
+
+    // -----------------------------------------------------------------------
+    // DR-PUBG-5-13 (PR-1): the product gate and the containment of one
+    // project's failure.
+    // -----------------------------------------------------------------------
+
+    fn projects_database(ids: &[&str]) -> Database {
+        let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
+        db.migrate().expect("migrate database");
+        db.with_conn(|conn| {
+            for id in ids {
+                conn.execute("INSERT INTO projects(id, title) VALUES (?1, 'p')", [id])?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .expect("seed projects");
+        db
+    }
+
+    fn verify_work(project_id: &str) -> DesiredWork {
+        DesiredWork {
+            project_id: project_id.to_string(),
+            run_kind: AutomaticRunKind::Verify,
+            work_key: "dependency-verify:epoch-1".to_string(),
+            semantic_epoch_id: Some("epoch-1".to_string()),
+            reasons: vec!["workspace-opened".to_string()],
+        }
+    }
+
+    fn work_projects(discovered: &DiscoveryResult) -> Vec<&str> {
+        discovered
+            .pages
+            .iter()
+            .flat_map(|page| page.work.iter())
+            .map(|work| work.project_id.as_str())
+            .collect()
+    }
+
+    /// Discover with a per-project answer injected in place of the planner.
+    fn discover_with(
+        db: &Database,
+        reason: WakeReason,
+        answer: &mut dyn FnMut(&str) -> anyhow::Result<MaintenanceProjectDiscovery>,
+    ) -> anyhow::Result<DiscoveryResult> {
+        discover_projects(db, test_binding(), reason, None, &mut |project, _| {
+            answer(project)
+        })
+    }
+
+    /// A project whose own state fails its discovery (an uncontrolled read of
+    /// its sealed binding) is "no work" for that project; the others are still
+    /// discovered.
+    #[test]
+    fn a_project_local_failure_does_not_stop_the_other_projects_discovery() {
+        let db = projects_database(&["a-project", "b-project", "c-project", "d-project"]);
+        for reason in [
+            WakeReason::WorkspaceOpened,
+            WakeReason::RestoreCompleted,
+            WakeReason::SemanticEpochRotated,
+        ] {
+            let discovered = discover_with(&db, reason, &mut |project| match project {
+                "b-project" => Err(validation_terminated(
+                    ValidationTerminationReason::ContextUnavailable,
+                    "Entity/Relation eligibility requires a caller-owned validation context",
+                )),
+                "c-project" => Err(validation_terminated(
+                    ValidationTerminationReason::ContextUnavailable,
+                    "Entity/Relation eligibility requires a caller-owned validation context",
+                )
+                .context("discovery")),
+                // A migrated database already has its default project.
+                "default-project" => Ok(MaintenanceProjectDiscovery::Idle),
+                other => Ok(MaintenanceProjectDiscovery::Work(verify_work(other))),
+            })
+            .unwrap_or_else(|error| panic!("{reason:?}: {error:#}"));
+            assert_eq!(
+                work_projects(&discovered),
+                ["a-project", "d-project"],
+                "{reason:?}"
+            );
+            // The wire gains nothing: no key for a contained project.
+            assert_eq!(
+                serde_json::to_string(&discovered).expect("serialize"),
+                serde_json::to_string(&DiscoveryResult {
+                    workspace_binding: test_binding(),
+                    pages: vec![DiscoveryWorkPage {
+                        work: vec![
+                            work_request(verify_work("a-project")),
+                            work_request(verify_work("d-project")),
+                        ],
+                    }],
+                    wake_project_ids: Vec::new(),
+                })
+                .expect("serialize"),
+                "{reason:?}"
+            );
+        }
+    }
+
+    /// With no project succeeding, the error is kept (a workspace with one
+    /// project, or a systemic failure, is not turned into "nothing to do").
+    #[test]
+    fn the_error_is_kept_when_no_project_succeeded() {
+        for ids in [&["only-project"][..], &["a-project", "b-project"][..]] {
+            let db = projects_database(ids);
+            let error = discover_with(&db, WakeReason::WorkspaceOpened, &mut |_| {
+                Err(validation_terminated(
+                    ValidationTerminationReason::ContextUnavailable,
+                    "Entity/Relation eligibility requires a caller-owned validation context",
+                ))
+            })
+            .expect_err("no project succeeded");
+            assert!(is_project_local_discovery_failure(&error), "{error:#}");
+        }
+        // An idle project counts as a success.
+        let db = projects_database(&["a-project", "b-project"]);
+        let discovered = discover_with(&db, WakeReason::WorkspaceOpened, &mut |project| {
+            if project == "a-project" {
+                Ok(MaintenanceProjectDiscovery::Idle)
+            } else {
+                Err(validation_terminated(
+                    ValidationTerminationReason::ContextUnavailable,
+                    "test",
+                ))
+            }
+        })
+        .expect("a successful idle project keeps the others");
+        assert!(discovered.pages.is_empty());
+    }
+
+    /// Only the typed `context-unavailable` is contained. A bound's
+    /// `capacity-exceeded`, timing, lifecycle, retryable and unknown failures
+    /// still fail the discovery, so main retries and reports them.
+    #[test]
+    fn every_other_failure_still_fails_the_whole_discovery() {
+        let db = projects_database(&["a-project", "b-project"]);
+        let others: Vec<anyhow::Error> = vec![
+            // Observed only as a cycle's Verify failure, never as main's discovery.
+            validation_terminated(
+                ValidationTerminationReason::CapacityExceeded,
+                "NIR1_GRAPH_CAPACITY_EXCEEDED: stored-edge-rows exceeds 8193",
+            ),
+            validation_terminated(ValidationTerminationReason::Cancelled, "test"),
+            validation_terminated(ValidationTerminationReason::TimedOut, "test"),
+            validation_terminated(ValidationTerminationReason::Closed, "test"),
+            validation_terminated(
+                ValidationTerminationReason::WorkspaceGenerationChanged,
+                "test",
+            ),
+            validation_terminated(ValidationTerminationReason::ForegroundPreempted, "test"),
+            validation_terminated(ValidationTerminationReason::CleanupFailed, "test"),
+            anyhow::anyhow!(
+                "NEX_MAINTENANCE_CONNECTION_PREEMPTED: discovery could not acquire the connection"
+            ),
+            anyhow::anyhow!("NEX_MAINTENANCE_SQLITE_LOCKED: database is locked"),
+            anyhow::anyhow!("no such table: narrative_extraction_runs"),
+        ];
+        for other in others {
+            let text = format!("{other:#}");
+            let mut failing = Some(other);
+            let result = discover_with(&db, WakeReason::WorkspaceOpened, &mut |project| {
+                if project == "b-project" {
+                    Err(failing.take().expect("b-project is asked once"))
+                } else {
+                    Ok(MaintenanceProjectDiscovery::Work(verify_work(project)))
+                }
+            });
+            let error = result.expect_err(&text);
+            assert_eq!(format!("{error:#}"), text);
+        }
+    }
+
+    /// The BeforeCutover flow never asks the injected per-project planner and
+    /// so never contains a failure: a dropped project would let a cutover go
+    /// ahead without that project's maintenance.
+    #[test]
+    fn before_cutover_discovery_does_not_use_the_contained_path() {
+        let db = before_cutover_test_database(true);
+        let mut asked = 0usize;
+        let discovered = discover_with(&db, WakeReason::BeforeCutover, &mut |_| {
+            asked += 1;
+            Ok(MaintenanceProjectDiscovery::Idle)
+        })
+        .expect("before-cutover discovery");
+        assert_eq!(asked, 0);
+        assert!(discovered.wake_project_ids.is_empty());
+    }
+
+    /// Under the product token an idle project is woken for the Graph build
+    /// (W1), except in the BeforeCutover flow; with no token nothing changes.
+    #[test]
+    fn product_gate_discovery_wakes_an_idle_project_like_the_seam() {
+        let db = idle_durable_chain_database();
+        let token = Nir1GraphProductPublication::from_const::<true>();
+        for reason in [
+            WakeReason::WorkspaceOpened,
+            WakeReason::RestoreCompleted,
+            WakeReason::SemanticEpochRotated,
+        ] {
+            let discovered = discover_all_with_product(&db, test_binding(), reason, None, token)
+                .expect("product-gate discovery");
+            assert!(discovered.pages.is_empty(), "{reason:?}");
+            let wire = serde_json::to_value(&discovered).expect("serialize discovery");
+            assert_eq!(
+                wire.get("wakeProjectIds"),
+                Some(&json!(["default-project"])),
+                "{reason:?}: {wire}"
+            );
+            let closed = serde_json::to_string(
+                &discover_all_with_product(&db, test_binding(), reason, None, None)
+                    .expect("closed discovery"),
+            )
+            .expect("serialize closed discovery");
+            assert_eq!(
+                closed,
+                r#"{"workspaceBinding":{"authorityId":"authority:test","generation":1},"pages":[]}"#,
+                "{reason:?}"
+            );
+        }
+        let before_cutover =
+            discover_all_with_product(&db, test_binding(), WakeReason::BeforeCutover, None, token)
+                .expect("before-cutover discovery");
+        assert!(before_cutover.wake_project_ids.is_empty());
     }
 }

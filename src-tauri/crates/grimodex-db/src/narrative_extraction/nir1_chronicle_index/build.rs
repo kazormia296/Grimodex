@@ -7,9 +7,13 @@ use super::super::nir1_entity_relation_index::GraphWorkControl;
 use super::super::{
     c2zc_canonical_cutover::is_generic_freshness_canonical,
     dependency_edges::{canonical_source_object_identity, find_edges_by_consumer, DependencyEdge},
+    material_membership_root::RunProofMemo,
     project_scope_authority::load_live_project_scope_authority,
     retrieval_admission::{
-        build::{finalize_build_candidate_with_control, preflight_build_candidate, BuildCandidate},
+        build::{
+            finalize_build_candidate_with_control, preflight_build_candidate_with_memo,
+            BuildCandidate,
+        },
         ChronicleRetrievalDocument,
     },
     revision_eligibility::pending::{self, FeedSnapshot},
@@ -17,7 +21,8 @@ use super::super::{
 };
 use super::{
     binding::{self, BindingRead, StoredBinding},
-    source, NirChronicleIndexRuntime, NirIndexUnavailableReason as Reason, INDEX_KEY,
+    source, ChronicleReaderAdmission, NirChronicleIndexRuntime,
+    NirIndexUnavailableReason as Reason, INDEX_KEY,
 };
 
 /// A consumed Native capability. No serialization, cloning, or caller fields.
@@ -42,6 +47,7 @@ pub enum NirIndexBuildRead {
     },
 }
 
+#[derive(Debug)]
 pub(super) struct BuildSnapshot {
     pub input_guard: String,
     pub prior: Option<StoredBinding>,
@@ -54,7 +60,7 @@ pub(super) struct BuildSnapshot {
 }
 
 pub fn prepare_chronicle_index_build(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     project: &str,
 ) -> Result<NirIndexBuildRead> {
@@ -63,7 +69,7 @@ pub fn prepare_chronicle_index_build(
 }
 
 pub fn prepare_chronicle_index_build_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     project: &str,
     control: &mut dyn GraphWorkControl,
@@ -104,9 +110,68 @@ pub fn prepare_chronicle_index_build_with_control(
     })
 }
 
+/// DR-IRB-3: prepare on the dedicated read-only reader. Unlike
+/// `prepare_chronicle_index_build_with_control` this never reads or checks the
+/// connection-bound runtime epoch or proof: those belong to the authority's
+/// connection (`chronicle_reader_admission`), and the reader has its own TEMP
+/// connection meta. The plan carries the admission's owner and epoch, so a
+/// reader result is only a candidate: publication re-checks both on the
+/// authority. Everything from `read_snapshot_with_control` on is shared with
+/// the authority path.
+pub fn prepare_chronicle_index_build_on_reader(
+    conn: &mut Connection,
+    runtime: &NirChronicleIndexRuntime,
+    admission: &ChronicleReaderAdmission,
+    project: &str,
+    control: &mut dyn GraphWorkControl,
+) -> Result<NirIndexBuildRead> {
+    control.check(super::super::nir1_entity_relation_index::GraphWorkStage::Source)?;
+    ensure!(
+        !conn.is_autocommit(),
+        "NIR1 preparation requires a read transaction"
+    );
+    ensure!(
+        conn.pragma_query_value(None, "query_only", |row| row.get::<_, i64>(0))? == 1,
+        "NIR1 reader preparation requires a query_only connection"
+    );
+    ensure!(
+        !project.trim().is_empty() && project.trim() == project,
+        "exact project identity required"
+    );
+    ensure!(
+        conn.is_readonly(rusqlite::MAIN_DB)?,
+        "NIR1 reader preparation requires a read-only main database"
+    );
+    ensure!(
+        admission.owner == runtime.owner() && admission.project == project,
+        "NIR1 reader admission belongs to another runtime or project"
+    );
+    if admission.proof_current {
+        return Ok(NirIndexBuildRead::AlreadyUsable);
+    }
+    let snapshot = match read_snapshot_with_control(conn, project, control)? {
+        Ok(value) => value,
+        Err(reason) => return Ok(NirIndexBuildRead::Unavailable { reason }),
+    };
+    let documents = snapshot
+        .candidates
+        .iter()
+        .map(|candidate| candidate.document.clone())
+        .collect();
+    Ok(NirIndexBuildRead::Ready {
+        plan: NirIndexBuildPlan {
+            project: project.into(),
+            owner: admission.owner,
+            runtime_epoch: admission.runtime_epoch,
+            snapshot,
+        },
+        documents,
+    })
+}
+
 #[cfg(test)]
 pub(super) fn read_snapshot(
-    conn: &Connection,
+    conn: &mut Connection,
     project: &str,
 ) -> Result<std::result::Result<BuildSnapshot, Reason>> {
     let mut control = super::super::source_revision::ForegroundValidationControl;
@@ -114,7 +179,7 @@ pub(super) fn read_snapshot(
 }
 
 pub(super) fn read_snapshot_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project: &str,
     control: &mut dyn GraphWorkControl,
 ) -> Result<std::result::Result<BuildSnapshot, Reason>> {
@@ -171,22 +236,34 @@ pub(super) fn read_snapshot_with_control(
     // local. Only preflight-passing candidates contribute to the one global
     // scope preload, so a missing scope row in an ineligible roster entry
     // cannot suppress a valid candidate.
+    //
+    // Roots of one Run share the Run-level receipt, artifact and Snapshot
+    // proofs. This memo is local to this call (one read transaction): it is
+    // dropped before the snapshot is returned and is never part of it. The
+    // roster is counted per Run up front so a Run's proofs are dropped as soon
+    // as its last roster revision is done (the roster order is by proposal id,
+    // so a Run's revisions are spread over the whole walk). The count only
+    // times that drop; a wrong count costs recomputation, not correctness.
     let mut preflights = Vec::new();
+    let mut run_proofs = RunProofMemo::default();
+    run_proofs.expect_revisions(conn, project, &roster.revisions)?;
     for revision in &roster.revisions {
         control.check(super::super::nir1_entity_relation_index::GraphWorkStage::Row)?;
-        if let Ok(preflight) = preflight_build_candidate(conn, project, revision, &authority)? {
+        if let Ok(preflight) = preflight_build_candidate_with_memo(
+            conn,
+            project,
+            revision,
+            &authority,
+            &mut run_proofs,
+        )? {
             preflights.push(preflight);
         }
+        run_proofs.finish_revision(project, revision);
     }
+    drop(run_proofs);
     let material_source_keys = preflights
         .iter()
-        .flat_map(|preflight| {
-            preflight
-                .membership
-                .materials
-                .iter()
-                .map(|material| material.source_key.clone())
-        })
+        .flat_map(|preflight| preflight.material_source_keys.iter().cloned())
         .collect::<Vec<_>>();
     let material_scope_cache = match super::super::scene_scope::preload_material_scene_scopes(
         conn,
@@ -202,7 +279,12 @@ pub(super) fn read_snapshot_with_control(
         }
         Err(_) => return Ok(Err(Reason::ScopeUnavailable)),
     };
+    // The candidates' Freshness reads share the Scope read and the sealed Run
+    // bindings of their Scope-dependency Sources (DR-IRB-6). Like the Run proof
+    // memo, this is a local of this call (one read transaction) and is dropped
+    // before the snapshot is returned; it is never part of it.
     let mut candidates = Vec::new();
+    let mut freshness_reads = super::super::source_revision::CandidateFreshnessReads::default();
     for preflight in preflights {
         control.check(super::super::nir1_entity_relation_index::GraphWorkStage::Row)?;
         if let Ok(candidate) = finalize_build_candidate_with_control(
@@ -212,10 +294,12 @@ pub(super) fn read_snapshot_with_control(
             preflight,
             &material_scope_cache,
             control,
+            Some(&mut freshness_reads),
         )? {
             candidates.push(candidate);
         }
     }
+    drop(freshness_reads);
     let edges = input_edges(project, &roster.digest, &candidates)?;
     let feed = match pending::read(conn, project, &edges)? {
         Ok(value) => value,
@@ -238,7 +322,7 @@ pub(super) fn read_snapshot_with_control(
 /// atomically, then resolve every live Source and the bounded Feed again.
 /// A partial roster or changed dependency can never publish a cached subset.
 pub(super) fn snapshot_current_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     project: &str,
     snapshot: &BuildSnapshot,
     control: &mut dyn GraphWorkControl,

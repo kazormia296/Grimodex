@@ -13,6 +13,7 @@ import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { COLOR_THEMES, DEFAULT_COLOR_THEME } from "@/lib/colorThemes";
 import { clampUiScalePercent, getUiScaleMaxPercent } from "@/lib/uiScale";
+import { agentSettingRange } from "@/../electron/shared/agentSettingCatalog";
 
 const COLOR_THEME_OPTIONS = COLOR_THEMES.map((t) => ({
   value: t.id,
@@ -130,6 +131,19 @@ export function DisplayCategory({
       <SettingSection title={t("settings.display.ui")}>
         <SettingRow label={t("settings.display.uiFont")}>
           <FontFamilySelect settingKey="display.uiFontFamily" />
+        </SettingRow>
+        <SettingRow
+          label={t("settings.display.uiFontWeight")}
+          description={t("settings.display.uiFontWeightDesc")}
+        >
+          <SettingSlider
+            settingKey="display.uiFontWeight"
+            min={100}
+            max={900}
+            step={100}
+            defaultValue={400}
+            format={(v) => String(v)}
+          />
         </SettingRow>
         <SettingRow label={t("settings.display.uiLanguage")}>
           <select
@@ -253,9 +267,7 @@ export function DisplayCategory({
         >
           <SettingSlider
             settingKey="display.codexHighlightOpacity"
-            min={5}
-            max={25}
-            step={1}
+            {...agentSettingRange("display.codexHighlightOpacity")}
             defaultValue={10}
             format={(v) => `${v * 10}%`}
           />

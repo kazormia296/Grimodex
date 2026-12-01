@@ -1,3 +1,4 @@
+import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
 import { useRef, useEffect, useState, useCallback, useMemo } from "react";
 import { createPortal } from "react-dom";
 import type { MutableRefObject } from "react";
@@ -20,6 +21,12 @@ import type { Editor } from "@tiptap/core";
 import { Button } from "@/components/ui/button";
 import { useAiSettingsStore } from "../store";
 import { useChatStore } from "../chatStore";
+import {
+  admitConversationEdit,
+  isEditTargetCurrent,
+  registerPendingCommandReader,
+  snapshotEditTarget,
+} from "../chatEgressClosure";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { resolveModelCapabilities } from "../agent/modelLimits";
 import {
@@ -78,6 +85,10 @@ import {
   getCurrentProjectLanguage,
 } from "@/features/project/projectStore";
 import { buildChatCommandInstruction } from "../extensions/chatCommandInstruction";
+import {
+  useChatInputDraftPersistence,
+  type ChatInputDraftController,
+} from "./useChatInputDraftPersistence";
 
 interface ChatSendOptions {
   overrideAgentMode?: boolean;
@@ -98,6 +109,8 @@ interface ChatInputProps {
   onDetectedEntries?: (entryIds: string[]) => void;
   /** 入力欄にテキストがあるかどうかを親に通知（QuickActionStrip の表示制御用） */
   onHasTextChange?: (hasText: boolean) => void;
+  /** 編集して再送の入口を閉じる（restricted の場面でない会話。DR-DA2B-R6） */
+  editDisabled?: boolean;
 }
 
 interface ChatInputEditorState {
@@ -187,6 +200,7 @@ export function ChatInput({
   editorRef,
   onDetectedEntries,
   onHasTextChange,
+  editDisabled,
 }: ChatInputProps) {
   const { t } = useTranslation();
   const reduced = useReducedMotion();
@@ -375,6 +389,8 @@ export function ChatInput({
   const pendingCommandRef = useRef<string | null>(null);
   const submissionPendingRef = useRef(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  // 書きかけの保存先。送信の受付で消せるよう、submitDraft から参照する。
+  const draftDiscardRef = useRef<ChatInputDraftController | null>(null);
   const buildPendingCommandInstruction = useCallback(
     (commandId: string | null = pendingCommandRef.current) => {
       const lang = getCurrentProjectLanguage().startsWith("en") ? "en" : "ja";
@@ -394,6 +410,7 @@ export function ChatInput({
       setIsSubmitting(true);
       const commandId = pendingCommandRef.current;
       const commandInstruction = buildPendingCommandInstruction(commandId);
+      const draftCapture = draftDiscardRef.current?.captureForSend() ?? null;
       try {
         const accepted = await onSend(markdown, {
           ...options,
@@ -402,7 +419,11 @@ export function ChatInput({
         if (accepted && pendingCommandRef.current === commandId) {
           pendingCommandRef.current = null;
         }
-        return accepted;
+        // 送信を受け付けたら書きかけの保存を消す（失敗時は残して再送できるようにする）。
+        // 返り値は「入力欄を空にしてよいか」。準備中に別の会話へ移り、入力欄がその会話の
+        // 下書きに入れ替わっていたら空にしない。
+        if (!accepted) return false;
+        return draftDiscardRef.current?.discardAfterSend(draftCapture) ?? true;
       } catch {
         return false;
       } finally {
@@ -450,6 +471,16 @@ export function ChatInput({
   const editorViewReady = useEditorViewReady(editor);
   const mountedEditor =
     editorViewReady && isEditorViewReady(editor) ? editor : null;
+
+  // 書きかけを project／session ごとに端末へ保存し、再起動・再 mount 後に戻す。
+  const draftPersistence = useChatInputDraftPersistence(
+    mountedEditor,
+    pendingCommandRef,
+    submissionPendingRef,
+  );
+  useEffect(() => {
+    draftDiscardRef.current = draftPersistence;
+  }, [draftPersistence]);
 
   // editorRef を親に公開
   useEffect(() => {
@@ -504,24 +535,54 @@ export function ChatInput({
   // G18: editLastFnRef を最新の messages/editor に合わせて更新
   useEffect(() => {
     editLastFnRef.current = () => {
-      if (!editor) return;
+      if (!editor || (PROFILE_ACTIVATION_UI_ENABLED && editDisabled)) return;
       const userMessages = messages.filter((m) => m.role === "user");
       const last = userMessages[userMessages.length - 1];
       if (!last) return;
-      const { content, mentionedSceneIds } = editUserMessage(last.id);
-      if (content) {
-        editor.commands.setContent(content);
-        // tiptap-markdown は mention を `@Title` plain text にシリアライズ
-        // してしまうため、metadata に保存していた scene id から chip を
-        // 再構築する。markdown 上の `@Title` 出現箇所を mention ノードに
-        // 置換する形を取る。
-        if (mentionedSceneIds && mentionedSceneIds.length > 0) {
-          restoreSceneMentionChips(editor, mentionedSceneIds);
-        }
-        editor.commands.focus("end");
-      }
+      // 再送が capture に入らないときは、定数に依らず状態を読む（DR-DA2B-R17、R29）。
+      const target = snapshotEditTarget(useChatStore.getState(), last.id, {
+        // 保留中の slash command は再送に付く（R32）。
+        commandInstruction: buildPendingCommandInstruction(),
+      });
+      void admitConversationEdit({
+        target,
+        // 削除の前提：editor が生きていて、空のまま（ArrowUp は空の入力欄でだけ発火する。
+        // 読取の間に打った文字を上書きしない。DR-DA2B-R20、R21）。
+        isCurrent: () =>
+          !editor.isDestroyed &&
+          editor.isEmpty &&
+          isEditTargetCurrent(target, useChatStore.getState()),
+        proceed: () => {
+          const { content, mentionedSceneIds } = editUserMessage(last.id);
+          if (content) {
+            editor.commands.setContent(content);
+            // tiptap-markdown は mention を `@Title` plain text にシリアライズ
+            // してしまうため、metadata に保存していた scene id から chip を
+            // 再構築する。markdown 上の `@Title` 出現箇所を mention ノードに
+            // 置換する形を取る。
+            if (mentionedSceneIds && mentionedSceneIds.length > 0) {
+              restoreSceneMentionChips(editor, mentionedSceneIds);
+            }
+            editor.commands.focus("end");
+          }
+        },
+      });
     };
-  }, [editor, messages, editUserMessage]);
+  }, [
+    editor,
+    editDisabled,
+    messages,
+    editUserMessage,
+    buildPendingCommandInstruction,
+  ]);
+
+  // menu の編集（ChatInput の外）が、この入力欄の保留中の command を読めるようにする（R32）。
+  useEffect(() => {
+    if (!editor) return;
+    return registerPendingCommandReader(editor, () =>
+      buildPendingCommandInstruction(),
+    );
+  }, [editor, buildPendingCommandInstruction]);
 
   // C: エディタ「チャットで調べる」から渡されたテキストを入力欄に pre-fill
   useEffect(() => {
@@ -711,9 +772,10 @@ export function ChatInput({
       // コマンド本文 (/brainstorm) はエディタから削除されるため、次の送信に
       // 適用する指示として id を保持する (consume 時に解決)。
       pendingCommandRef.current = cmd.id;
+      draftPersistence.scheduleSave();
       setCommandPopup(null);
     },
-    [commandPopup],
+    [commandPopup, draftPersistence],
   );
 
   // プロンプトテンプレート挿入: 本文を入力エディタのカーソル位置にテキストとして
@@ -907,11 +969,12 @@ export function ChatInput({
       });
       if (!ok) return;
       editor?.commands.clearContent();
+      draftPersistence.discardCurrent();
       onHasTextChange?.(false);
       setAbChat(null);
       toast.success(t("abTest.adoptedToConversation"));
     },
-    [abChat, appendAdoptedAbTurn, editor, onHasTextChange, t],
+    [abChat, appendAdoptedAbTurn, draftPersistence, editor, onHasTextChange, t],
   );
 
   const canUseTools = agentCaps.supportsTools;

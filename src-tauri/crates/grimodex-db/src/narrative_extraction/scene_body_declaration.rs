@@ -353,7 +353,7 @@ fn null_declaration_columns(conn: &Connection, project_id: &str, scene_id: &str)
 /// reads the cells, so a half-set or unknown-version row is cleared like any
 /// other. Returns the number of rows cleared.
 pub fn clear_all_scene_body_declarations_for_staged_restore(db: &crate::Database) -> Result<usize> {
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         super::task_leases::with_immediate_transaction(conn, |conn| {
             let rows = {
                 let mut statement = conn.prepare(
@@ -576,8 +576,6 @@ pub use limits::{
     SCENE_BODY_READ_MAX_BYTES, SCENE_BODY_READ_PEAK_MAX_BYTES, SCENE_BODY_TITLE_MAX_BYTES,
     SCENE_BODY_VETO_MAX_ROWS, VETO_CONTENT_LIMIT_MARKER, VETO_ROW_LIMIT_MARKER,
 };
-#[cfg(feature = "native-current-human-capture")]
-pub(in crate::narrative_extraction) use veto::scene_body_declaration_veto_records;
 pub use veto::{scene_body_declaration_veto, BodyDeclarationVeto, VetoLimits};
 
 // The writers need the bounded Scene reader, which exists only in the Electron
@@ -608,8 +606,6 @@ pub use commit_outcome::{
     is_scene_body_declaration_quarantined, is_workspace_scene_body_declaration_quarantined,
     DeclarationTerminalEvidence, TerminalKind,
 };
-#[cfg(feature = "native-current-human-capture")]
-pub(in crate::narrative_extraction) use facts::archived_in_chain;
 #[cfg(feature = "native-current-human-capture")]
 pub use facts::{preview_scene_body_declaration, BodyDeclarationPreview};
 #[cfg(feature = "native-current-human-capture")]

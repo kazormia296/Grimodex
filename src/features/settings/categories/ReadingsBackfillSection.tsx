@@ -20,9 +20,14 @@ import {
   needsAiReading,
   type ReadingMap,
 } from "@/features/codex/reading";
-import { inferReadings, YOMI_MAX_ENTRIES } from "@/features/codex/codexYomi";
+import {
+  inferReadings,
+  listYomiHiddenIds,
+  YOMI_MAX_ENTRIES,
+} from "@/features/codex/codexYomi";
 import { listCodexTypes } from "@/features/codex/typeApi";
 import { useCodexStore } from "@/features/codex/codexStore";
+import { isCodexContextModeHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { isJapaneseProjectLanguage } from "@/features/ime/language";
 
@@ -75,6 +80,8 @@ export function ReadingsBackfillSection() {
 
       const work: WorkItem[] = [];
       for (const e of entries as CodexEntry[]) {
+        // AI に秘匿（hidden・不明な mode）の項目は対象外。黙って外す。
+        if (isCodexContextModeHiddenFromAi(e.contextMode)) continue;
         const readings = parseReadings(e.readings);
         const surfaces = surfacesForEntry(e.name, parseAliases(e.aliases));
         const need = surfaces.filter(
@@ -87,6 +94,21 @@ export function ReadingsBackfillSection() {
             surfaces: need,
             readings,
           });
+        }
+      }
+
+      // base は公開でも、Phase が hidden にする項目は `inferReadings` が送信前に黙って落とす
+      // （DR-MP4-41）。件数（total）が合わず、残りが全部該当だと毎回 0 件で終わって同じ項目が
+      // 対象に戻るので、送信前と同じ判定で、先に work から除く。
+      if (work.length > 0) {
+        const hiddenIds = await listYomiHiddenIds(
+          work.map((w) => w.id),
+          projectId,
+        );
+        if (hiddenIds.size > 0) {
+          for (let i = work.length - 1; i >= 0; i--) {
+            if (hiddenIds.has(work[i].id)) work.splice(i, 1);
+          }
         }
       }
 

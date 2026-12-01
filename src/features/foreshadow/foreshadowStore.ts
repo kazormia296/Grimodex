@@ -27,7 +27,7 @@ import { loadSceneContents, saveSceneContent } from "@/features/tree/api";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { rebaselineScenesAtTail } from "@/features/timelapse/rebaseline";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
-import { cmpKeys } from "@/features/tree/fractionalIndex";
+import { listScenesBeforeInReadingOrder } from "@/features/codex/context/sceneTimeIndex";
 import { prosemirrorToText } from "@/lib/prosemirror";
 import {
   refreshForeshadowPayoffMarkVersions,
@@ -35,6 +35,7 @@ import {
   unsetForeshadowPayoffMarksByForeshadowIds,
 } from "./saveAnchors";
 import { createRevision } from "@/features/revision/api";
+import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import { aiAuthorshipAttrs } from "@/features/attribution/aiAuthorship";
 import type { ProposedSetup } from "./api";
 import { safeParseAiEvaluation } from "./types";
@@ -43,6 +44,7 @@ import { deriveLabel } from "./deriveLabel";
 import { getActiveEditor } from "@/features/editor/editorProjection";
 import {
   getActiveTreeSceneId,
+  listTreeNodes,
   listTreeSceneSummaries,
 } from "@/features/tree/treeProjection";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -52,7 +54,7 @@ import {
 } from "@/features/trash-bin/captureHooks";
 import { createInFlightTracker } from "@/lib/inFlightTracker";
 import { createPendingCreateRequestRegistry } from "@/lib/pendingCreateRequestRegistry";
-import { IpcInvokeError, isD2aEgressDenied } from "@/lib/tauri";
+import { IpcInvokeError } from "@/lib/tauri";
 import { getNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
 import { applyUndoJournal } from "@/features/agent-writes/undoJournal";
 import type {
@@ -93,7 +95,7 @@ interface ForeshadowState {
 
   load: (
     projectId: string,
-    options?: { propagateError?: boolean },
+    options?: { propagateError?: boolean; isCurrent?: () => boolean },
   ) => Promise<void>;
   /** Clear project-owned rows and derived caches before a reload. */
   resetForProject: () => void;
@@ -184,6 +186,21 @@ function swallowForeshadowLoadFailure(promise: Promise<void>): Promise<void> {
   return promise.catch(() => undefined);
 }
 
+/** 書き込み前に始まった読み込みを待ち、確定後の行を改めて読む。 */
+export async function reloadForeshadowsAfterCommit(
+  projectId: string,
+  isCurrent: () => boolean,
+  propagateError = true,
+): Promise<void> {
+  const previous = foreshadowLoadTracker.peek(projectId);
+  if (previous) await swallowForeshadowLoadFailure(previous);
+  if (isCurrent()) {
+    await useForeshadowStore
+      .getState()
+      .load(projectId, { propagateError, isCurrent });
+  }
+}
+
 export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
   items: [],
   isLoading: false,
@@ -229,6 +246,10 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         const { items, sceneInfoBySceneId, setupScenesByForeshadowId } =
           await listForeshadowsWithLabels(projectId);
         if (generation !== foreshadowLoadGeneration) return;
+        if (options?.isCurrent && !options.isCurrent()) {
+          set({ isLoading: false });
+          return;
+        }
         set({
           items,
           sceneInfoBySceneId,
@@ -238,15 +259,17 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       } catch (e) {
         if (generation === foreshadowLoadGeneration) {
           set({ isLoading: false });
-          if (!isD2aEgressDenied(e)) {
-            toast.error(
-              i18next.t(
-                "foreshadow.store.loadFailed",
-                "伏線の読み込みに失敗しました",
-              ),
-            );
-            debugLog.error("ForeshadowStore", "load failed", errorDetail(e));
-          }
+          if (options?.isCurrent && !options.isCurrent()) return;
+          // The list is an own-data-read (O-2), so a D2a refusal (activation
+          // stages 2-7, unavailable) is a failure to show, not a silent empty
+          // list (Negative (11); DR-DA2B-R5). The previous items stay.
+          toast.error(
+            i18next.t(
+              "foreshadow.store.loadFailed",
+              "伏線の読み込みに失敗しました",
+            ),
+          );
+          debugLog.error("ForeshadowStore", "load failed", errorDetail(e));
         }
         throw e;
       }
@@ -913,15 +936,13 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       const activeSceneId = getActiveTreeSceneId();
       if (activeSceneId) await saveScene(activeSceneId);
 
-      const nodes = listTreeSceneSummaries();
-      const payoffNode = nodes.find((n) => n.id === foreshadow.payoffSceneId);
-      const sceneNodes = nodes
-        .filter(
-          (n) =>
-            n.id !== foreshadow.payoffSceneId &&
-            (payoffNode ? n.sortOrder < payoffNode.sortOrder : true),
-        )
-        .sort((a, b) => cmpKeys(a.sortOrder, b.sortOrder));
+      // 回収場面より前の場面は読む順（木の DFS 順）で決める。sortOrder は親ごとの
+      // fractional index で、章をまたぐ文字列比較には使えない。
+      // 回収場面が読む順に無い（archived・孤児）ときは空になる。
+      const sceneNodes = listScenesBeforeInReadingOrder(
+        listTreeNodes(),
+        foreshadow.payoffSceneId,
+      );
 
       const selectedSceneNodes = sceneNodes.slice(0, 30);
       const sceneContents = await loadSceneContents([
@@ -941,8 +962,10 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       const payoffContent = sceneContents.get(foreshadow.payoffSceneId) ?? "";
       const payoffText = prosemirrorToText(payoffContent);
 
+      // hidden の判定は回収の場面（payoffSceneId）の Phase 解決後で行う。
       const relatedCodex = await detectRelatedCodex(
         [payoffText, ...pastScenes.map((s) => s.excerpt)].join("\n"),
+        { sceneIds: [foreshadow.payoffSceneId] },
       );
 
       const results = await proposePastSetups({
@@ -1077,6 +1100,9 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
   },
 
   adoptInsertedNewSetup: async (foreshadowId, candidateIdx) => {
+    // The scene's project (the setup is created in the current project) and
+    // the workspace at the start of the adoption (DR-DA2B-R3).
+    const revisionScope = captureWorkspaceWriteScope(getCurrentProjectId());
     const editor = getActiveEditor();
     const activeSceneId = getActiveTreeSceneId();
 
@@ -1166,6 +1192,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       afterContent = JSON.stringify(editor.getJSON());
       await saveSceneContent(activeSceneId, afterContent);
       await createRevision({
+        scope: revisionScope,
         entityType: "scene",
         entityId: activeSceneId,
         content: afterContent,
@@ -1303,8 +1330,10 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         orderIndex,
       }));
 
+      // 章の中のどれかの場面で hidden（Phase 解決後）なら落とす（作者の印を守る側に倒す）。
       const relatedCodex = await detectRelatedCodex(
         scenes.map((s) => s.bodyText).join("\n"),
+        { sceneIds: scenes.map((s) => s.sceneId) },
       );
 
       const { items } = get();

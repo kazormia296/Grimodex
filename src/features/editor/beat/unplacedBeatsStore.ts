@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 import type { BeatType } from "./beatTypes";
 
 export interface UnplacedBeat {
@@ -101,6 +102,7 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
     },
 
     addBeat(sceneId, beat) {
+      if (blockUnplacedBeatEditing(sceneId)) return;
       set((state) => ({
         sceneBeats: {
           ...state.sceneBeats,
@@ -111,6 +113,7 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
     },
 
     removeBeat(sceneId, beatId) {
+      if (blockUnplacedBeatEditing(sceneId)) return;
       set((state) => ({
         sceneBeats: {
           ...state.sceneBeats,
@@ -123,6 +126,7 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
     },
 
     updateBeat(sceneId, beatId, patch) {
+      if (blockUnplacedBeatEditing(sceneId)) return;
       set((state) => ({
         sceneBeats: {
           ...state.sceneBeats,
@@ -135,6 +139,7 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
     },
 
     reorder(sceneId, fromIdx, toIdx) {
+      if (blockUnplacedBeatEditing(sceneId)) return;
       const current = get().sceneBeats[sceneId] ?? [];
       if (fromIdx < 0 || fromIdx >= current.length) return;
       set((state) => ({

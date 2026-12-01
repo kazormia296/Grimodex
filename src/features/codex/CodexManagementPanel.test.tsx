@@ -53,28 +53,22 @@ vi.mock("@tiptap/react", () => {
       </div>
     );
   };
+  // 詳細欄は本文を chain().setMeta().setContent().run() で当てる。
+  const chain = {
+    setMeta: () => chain,
+    setContent: () => chain,
+    run: () => true,
+  };
   return {
     useEditor: (config: { content?: string }) => ({
       getHTML: () => config?.content ?? "",
-      commands: {
-        setContent: vi.fn(),
-      },
+      chain: () => chain,
       setEditable: vi.fn(),
       destroy: vi.fn(),
     }),
     EditorContent,
   };
 });
-
-vi.mock("@tiptap/starter-kit", () => ({
-  default: {
-    configure: () => ({}),
-  },
-}));
-
-vi.mock("@/features/attribution/AuthorshipMark", () => ({
-  AuthorshipMark: {},
-}));
 
 vi.mock("@/features/attribution/useAttribution", () => ({
   useAttribution: vi.fn(),

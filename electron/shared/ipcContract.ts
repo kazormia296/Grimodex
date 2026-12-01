@@ -23,13 +23,31 @@
 // envelope
 // ─────────────────────────────────────────────────────────────────────────────
 
+import {
+  containsAgentSettingKey,
+  findInvalidAgentSettingChanges,
+} from "./agentSettingCatalog.js";
+import { MODEL_CAPABILITY_SNAPSHOT_COMMAND } from "./modelCapabilitySnapshotWire.js";
+import {
+  MASTRA_AGENT_TURN_ANSWER_COMMAND,
+  MASTRA_AGENT_TURN_CANCEL_COMMAND,
+  MASTRA_AGENT_TURN_START_COMMAND,
+} from "./mastraAgentTurnWire.js";
 import { nir1LocalAuditReservedField } from "./nir1LocalAuditNamespace.js";
 import {
-  parseWorkspaceRestoreOutcome,
-} from "./workspaceRestoreOutcome.js";
+  PROFILE_ACTIVATION_REQUEST_COMMAND,
+  PROFILE_EGRESS_STATE_EVENT,
+  PROFILE_EGRESS_STATUS_COMMAND,
+} from "./profileEgressStatusWire.js";
+import {
+  REPORT_UNSAVED_EDITS_COMMAND,
+  UNSAVED_EDITS_RETAINED_EVENT,
+} from "./unsavedEditsWire.js";
+import { parseWorkspaceRestoreOutcome } from "./workspaceRestoreOutcome.js";
 
 export type IpcErrorCode =
   | "WORKSPACE_SWITCHING"
+  | "WORKSPACE_QUARANTINED"
   | "WORKSPACE_SAFE_MODE"
   | "NO_WORKSPACE_OPEN"
   | "RERANKER_BUSY"
@@ -191,6 +209,10 @@ export function classifyKnownIpcError(
   if (message.includes("WORKSPACE_SWITCHING")) {
     return { ...base, code: "WORKSPACE_SWITCHING", retryable: true };
   }
+  // Held until restart: retrying cannot clear it, unlike a workspace switch.
+  if (message.includes("WORKSPACE_QUARANTINED")) {
+    return { ...base, code: "WORKSPACE_QUARANTINED", retryable: false };
+  }
   if (message.includes("WORKSPACE_SAFE_MODE")) {
     return { ...base, code: "WORKSPACE_SAFE_MODE", retryable: false };
   }
@@ -331,11 +353,78 @@ export const BACKEND_EVENT_CHANNEL_ALLOWLIST = [
 ] as const;
 
 /** Electron main 専用のイベント。renderer / backend callback からは送れない。 */
+export const MASTRA_AGENT_TURN_PROGRESS_EVENT = "mastra:agent-turn-progress";
+/** Main asks the renderer to run one UI tool; the event carries its bounded arguments. */
+export const MASTRA_AGENT_TURN_QUESTION_EVENT = "mastra:agent-turn-question";
+/** Main reports a completed write to the originating renderer without its body. */
+export const MASTRA_AGENT_WRITE_COMPLETED_EVENT =
+  "mastra:agent-write-completed";
+
+export interface MastraAgentWriteCompletedEvent {
+  readonly targetId: string;
+  readonly undoId: string;
+}
+
+const MASTRA_AGENT_WRITE_EVENT_ID_UTF16_MAX = 200;
+
+/** Parse the exact identifier-only completion event payload. */
+export function parseMastraAgentWriteCompletedEvent(
+  value: unknown,
+): MastraAgentWriteCompletedEvent | null {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    Array.isArray(value) ||
+    (Object.getPrototypeOf(value) !== Object.prototype &&
+      Object.getPrototypeOf(value) !== null)
+  ) {
+    return null;
+  }
+  const payload = value as Record<string, unknown>;
+  const keys = Object.keys(payload);
+  const validId = (id: unknown): id is string => {
+    if (
+      typeof id !== "string" ||
+      id.length === 0 ||
+      id.length > MASTRA_AGENT_WRITE_EVENT_ID_UTF16_MAX ||
+      id.trim() !== id
+    ) {
+      return false;
+    }
+    for (const character of id) {
+      const code = character.charCodeAt(0);
+      if (code < 32 || code === 127) return false;
+    }
+    return true;
+  };
+  if (
+    keys.length !== 2 ||
+    !keys.includes("targetId") ||
+    !keys.includes("undoId") ||
+    !validId(payload.targetId) ||
+    !validId(payload.undoId)
+  ) {
+    return null;
+  }
+  return { targetId: payload.targetId, undoId: payload.undoId };
+}
+
 export const MAIN_EVENT_CHANNEL_ALLOWLIST = [
+  MASTRA_AGENT_TURN_QUESTION_EVENT,
+  MASTRA_AGENT_WRITE_COMPLETED_EVENT,
+  // Mastra agent turn progress is a numeric / identifier-only main event.
+  MASTRA_AGENT_TURN_PROGRESS_EVENT,
   // electron-updater の byte progress（Phase 4）
   "updater:download-progress",
   // Web Editor handoff deep link: UIを開く合図のみ。path/contentは含めない。
   "web-editor-handoff:requested",
+  // DA-2 (DR-DA2-9): the profile egress state, a closed union without
+  // plaintext or ids. Main sends it itself, so it is not a backend event and
+  // the profile gate's backend-event filter does not apply.
+  PROFILE_EGRESS_STATE_EVENT,
+  // PUB-G #36 (DR-PUBG-36-1): a window whose owner chose "go back" before a
+  // fatal exit is told to show a sticky "copy your text out" notice.
+  UNSAVED_EDITS_RETAINED_EVENT,
 ] as const;
 
 /** listen 用の全イベント一覧。送信元別 allowlist の union。 */
@@ -479,7 +568,143 @@ export interface CancelCurrentChatInputReceipt {
   readonly messageId: string;
 }
 
+export interface IdentityCorrectionSurfaceInput {
+  readonly surface: string;
+  readonly sceneIds: readonly string[];
+}
+
+export type IdentityCorrectionSurfaceOutcome =
+  | {
+      readonly kind: "bound";
+      readonly entryId: string;
+      readonly ruleRevisionId: string;
+      readonly scope: "scene" | "project";
+    }
+  | { readonly kind: "conflict"; readonly ruleRevisionIds: readonly string[] }
+  | { readonly kind: "none" };
+
+export interface IdentityCorrectionSurfaceResolution {
+  readonly byScene: readonly {
+    readonly sceneId: string | null;
+    readonly outcome: IdentityCorrectionSurfaceOutcome;
+  }[];
+}
+
+export interface IdentityCorrectionSurfaceResolveResult {
+  readonly resolutions: readonly IdentityCorrectionSurfaceResolution[];
+  readonly unmatchedRuleCounts: {
+    readonly deletedEntry: number;
+    readonly otherProjectEntry: number;
+  };
+}
+
+export type IdentityCorrectionExtractionApplyOutcome =
+  | "applied"
+  | "unchanged"
+  | "conflict"
+  | "scene-split";
+
+export interface IdentityCorrectionExtractionApplyItemInput {
+  readonly proposalId: string;
+  readonly expectedRevisionId: string;
+  /** The proposal's surface and the scenes the rules were read for; Native re-resolves them. */
+  readonly surface: string;
+  readonly sceneIds: readonly string[];
+  readonly ruleRevisionIds: readonly string[];
+  readonly outcome: IdentityCorrectionExtractionApplyOutcome;
+  readonly reasonCode:
+    | "rule-bound"
+    | "already-bound"
+    | "rule-conflict"
+    | "scene-split";
+  readonly payloadJson?: Readonly<Record<string, unknown>>;
+  readonly inheritReconciliationEnvelope?: {
+    readonly parentRevisionId: string;
+    readonly expectedEnvelopeDigest: string;
+  };
+}
+
+export interface IdentityCorrectionExtractionApplyRequest {
+  readonly projectId: string;
+  readonly runId: string;
+  readonly items: readonly IdentityCorrectionExtractionApplyItemInput[];
+}
+
+export type IdentityCorrectionExtractionApplyItemResult =
+  | {
+      readonly proposalId: string;
+      readonly outcome: "applied";
+      readonly revisionId: string;
+      readonly reconciliationEnvelopeDigest: string;
+    }
+  | {
+      readonly proposalId: string;
+      readonly outcome: "unchanged" | "conflict" | "scene-split" | "stale";
+      readonly revisionId?: never;
+      readonly reconciliationEnvelopeDigest?: never;
+    };
+
+export interface IdentityCorrectionExtractionApplyResult {
+  readonly items: readonly IdentityCorrectionExtractionApplyItemResult[];
+  readonly outcomeCounts: {
+    readonly applied: number;
+    readonly unchanged: number;
+    readonly conflict: number;
+    readonly "scene-split": number;
+    readonly stale: number;
+  };
+}
+
+export interface IdentityCorrectionRuleReapplyPayload {
+  readonly projectId: string;
+  readonly ruleRevisionId: string;
+}
+
+export interface IdentityCorrectionRuleReapplyResult {
+  readonly counts: {
+    readonly bound: number;
+    readonly restored: number;
+    readonly unchanged: number;
+    readonly conflict: number;
+    readonly sceneSplit: number;
+    readonly stale: number;
+    readonly authorEdited: number;
+    readonly heldByAuthor: number;
+    readonly approved: number;
+    readonly relatedDecided: number;
+    readonly entryUnavailable: number;
+    readonly unsupported: number;
+  };
+}
+
 export interface NapiBackendLike {
+  // Main-only AgentRun storage (DR-A3-19). These methods return JSON strings.
+  agentRunStart?(payload: unknown): Promise<string>;
+  agentRunStartSuperseding?(payload: unknown): Promise<string>;
+  agentRunInterrupt?(payload: unknown): Promise<string>;
+  agentRunBeginFinalizing?(payload: unknown): Promise<string>;
+  agentRunFinishFinalizing?(payload: unknown): Promise<string>;
+  agentRunFinishWithoutMessages?(payload: unknown): Promise<string>;
+  agentRunDiscard?(payload: unknown): Promise<string>;
+  agentRunClaim?(payload: unknown): Promise<string>;
+  agentRunAppendToolCalls?(payload: unknown): Promise<string>;
+  agentRunAddAuditExecutionId?(payload: unknown): Promise<string>;
+  agentRunUpdateToolCall?(payload: unknown): Promise<string>;
+  agentRunWriteCheckpoint?(payload: unknown): Promise<string>;
+  agentRunMarkNotResumable?(payload: unknown): Promise<string>;
+  agentRunTouchActivity?(payload: unknown): Promise<string>;
+  agentRunOpenQuestion?(payload: unknown): Promise<string>;
+  agentRunAnswer?(payload: unknown): Promise<string>;
+  agentRunOpenApproval?(payload: unknown): Promise<string>;
+  agentRunDecideApproval?(payload: unknown): Promise<string>;
+  agentRunInvalidateApproval?(payload: unknown): Promise<string>;
+  agentRunGetPendingApproval?(payload: unknown): Promise<string>;
+  agentRunRecover?(payload: unknown): Promise<string>;
+  agentRunRecoverFinalizing?(payload: unknown): Promise<string>;
+  agentRunListOwned?(payload: unknown): Promise<string>;
+  agentRunListFinalizing?(payload: unknown): Promise<string>;
+  agentRunGetStatus?(payload: unknown): Promise<string>;
+  agentRunGetUnfinishedForSession?(payload: unknown): Promise<string>;
   /** Main-only D2a startup barrier; never registered in renderer IPC. */
   initializeProfileEgress?(): Promise<string>;
   /** Main-only registration of a main-issued caller identity. */
@@ -523,6 +748,32 @@ export interface NapiBackendLike {
   ): Promise<string>;
   narrativeRuntimePolicyGet?(): Promise<string>;
   narrativeRuntimePolicySet?(payload: unknown): Promise<string>;
+  // DA-2b typed writers (DR-DA2-50..53). Ordinary `internal` commands; the
+  // CW entries take Main's caller identity as the trailing sidecar.
+  chatMessagesDelete?(
+    payload: unknown,
+    callerIdentity?: string,
+  ): Promise<string>;
+  chatSessionDelete?(
+    payload: unknown,
+    callerIdentity?: string,
+  ): Promise<string>;
+  chatProjectHistoryClear?(
+    payload: unknown,
+    callerIdentity?: string,
+  ): Promise<string>;
+  chatSessionRename?(
+    payload: unknown,
+    callerIdentity?: string,
+  ): Promise<string>;
+  chatMessageMetadataRecord?(
+    payload: unknown,
+    callerIdentity?: string,
+  ): Promise<string>;
+  revisionCreate?(payload: unknown): Promise<string>;
+  revisionPrune?(payload: unknown): Promise<string>;
+  projectSnapshotDelete?(payload: unknown): Promise<string>;
+  impactReviewBaselineUpdateVisibility?(payload: unknown): Promise<string>;
   editorStickyList?(projectId: string, documentKey: string): Promise<string>;
   editorStickyCreate?(payload: unknown): Promise<string>;
   editorStickyUpdate?(payload: unknown): Promise<string>;
@@ -786,6 +1037,14 @@ export interface NapiBackendLike {
     callerIdentity?: string,
   ): Promise<string>;
   /**
+   * chat IR S1-A (DR-CHATIR-S1-27). The approved Chronicle IR of the Scenes
+   * before `currentSceneId` for a query the chat agent wrote, one-shot. Closed:
+   * Main refuses it before this is called, and Native's gate refuses it before
+   * the payload is read. Answers the five keys `{ status, success, items, eventIds,
+   * excludedEventIds }` (S1-A2).
+   */
+  chatAgentIrSelect?(request: unknown): Promise<string>;
+  /**
    * One command for both the wait for the Graph and the renderer's settle
    * declaration (CP-3a D5): `{ operationTicket, rawSceneIds }` or
    * `{ operationTicket, settle }`, mutually exclusive.  `nir1-publication`.
@@ -823,6 +1082,16 @@ export interface NapiBackendLike {
     payload: unknown,
     callerIdentity?: string,
   ): Promise<string>;
+  /** Bounded Codex-ID reader for current, human-approved typed Revisions. */
+  nir1EntityRelationApprovedCodexFilter?(
+    payload: unknown,
+    callerIdentity?: string,
+  ): Promise<string>;
+  /** Read-only typed change review; unavailable results retain their reason. */
+  nir1ChangeReviewRead?(
+    payload: unknown,
+    callerIdentity?: string,
+  ): Promise<string>;
   /** Dedicated typed current-by-review-Run reader for cold reopen. */
   nir1EntityRelationRevisionReadCurrent?(
     payload: unknown,
@@ -842,6 +1111,16 @@ export interface NapiBackendLike {
     callerIdentity?: string,
   ): Promise<string>;
   narrativeSceneScopeRegistryUpdate?(
+    payload: unknown,
+    callerIdentity?: string,
+  ): Promise<string>;
+  /** Project Scene Scope default reader (SDEF/1 MD5, DR-SDEF-25). */
+  narrativeScopeProjectDefaultRead?(
+    payload: unknown,
+    callerIdentity?: string,
+  ): Promise<string>;
+  /** Project Scene Scope default writer (SDEF/1 MD4/MD5, DR-SDEF-25). */
+  narrativeScopeProjectDefaultUpdate?(
     payload: unknown,
     callerIdentity?: string,
   ): Promise<string>;
@@ -891,10 +1170,79 @@ export interface NapiBackendLike {
    * at startup, and only when the evaluation CI seam is active.
    */
   mainOpenPrePublicationGate?(kind: string): void;
+  /**
+   * NIR-1 local generation (DD-1a's six `#[napi]` commands; K5/3 "IPC の
+   * command"). Each answers a JSON string with a `status`; refusals are
+   * `{status, reason}` with a closed reason. Behind Native's gate
+   * (`nir1-local-generation`) and Main's gate (DR-DD1B-3).
+   */
+  nir1LocalGenerationStart?(
+    intent: unknown,
+    mainVerdict: unknown,
+    callerIdentity: string,
+  ): Promise<string>;
+  nir1LocalGenerationContinue?(
+    request: unknown,
+    callerIdentity: string,
+  ): Promise<string>;
+  nir1LocalGenerationCancel?(
+    request: unknown,
+    callerIdentity: string,
+  ): Promise<string>;
+  nir1LocalConversationCreate?(
+    request: unknown,
+    callerIdentity: string,
+  ): Promise<string>;
+  nir1LocalConversationList?(callerIdentity: string): Promise<string>;
+  nir1LocalConversationRead?(
+    request: unknown,
+    callerIdentity: string,
+  ): Promise<string>;
+  /**
+   * Main-only (DR-DD1B-6): stop every local generation the sender started
+   * (not a withdrawal; captures stay). Deliberately absent from the renderer
+   * command map; only `electron/main/nir1LocalGeneration.ts` calls it.
+   */
+  mainNir1LocalGenerationCancelSender?(senderId: number): number;
+  /**
+   * Main-only profile activation (DA-2, DR-DA2-3). Deliberately absent from
+   * the renderer command map: only `electron/main/profileActivation.ts` and
+   * `profileEgress.ts` reference them. The preview answers
+   * `{ previewId, display, disclosureVersion, expiresInMs }`, the issue
+   * `{ grantId }`; the consume (stage 1) is synchronous; the commit runs
+   * stages 4 and 5 and answers the restricted status JSON. Cancellation uses
+   * `mainGrantRevoke` / `mainGrantRevokeSender` (the slot is shared).
+   */
+  profileActivationPreview?(
+    senderId: number,
+    windowId: number,
+  ): Promise<string>;
+  profileActivationIssue?(
+    previewId: string,
+    senderId: number,
+    windowId: number,
+    displayDigest: string,
+  ): Promise<string>;
+  profileActivationConsume?(
+    grantId: string,
+    senderId: number,
+    windowId: number,
+  ): void;
+  profileActivationCommit?(): Promise<string>;
+  /**
+   * Main-only (DR-DA2-24). Synchronous and never throws: while an activation
+   * reservation exists, asks chat, inline, post-effect and the non-stream
+   * legacy AI requests to stop and answers `true`; without one it does
+   * nothing and answers `false`. It does not wait, persist, clear the stop,
+   * or change admissions, the state file or unavailable. Only
+   * `profileEgress.ts` calls it, after a stage 2 or 3 failure.
+   */
+  profileActivationAbortInFlight?(): boolean;
   /** Main lifecycle only; deliberately absent from the renderer command map. */
   relatedScenesReleaseOwner?(ownerKey: string): Promise<string>;
-  /** Main observer only; never a renderer command. */
-  relatedScenesReconcile?(): Promise<string>;
+  /** Main observer only; never a renderer command. `periodic`: timer-driven
+   * round that must not wait for a busy connection (DR-MPS-15); omitted = false. */
+  relatedScenesReconcile?(periodic?: boolean): Promise<string>;
   semanticRerankerShadowScore?(request: unknown): Promise<string>;
   codexIndexEntry?(
     expectedWorkspacePath: string,
@@ -978,6 +1326,23 @@ export interface NapiBackendLike {
   foreshadowCreate(payload: unknown): Promise<string>;
   foreshadowUpdate(id: string, patch: unknown): Promise<string>;
   foreshadowDelete(payload: unknown): Promise<string>;
+  identityCorrectionRuleCreate?(payload: unknown): Promise<string>;
+  identityCorrectionRuleSupersede?(
+    previousRevisionId: string,
+    payload: unknown,
+  ): Promise<string>;
+  identityCorrectionRuleRetire?(payload: unknown): Promise<string>;
+  identityCorrectionRulesList?(projectId: string): Promise<string>;
+  identityCorrectionResolveSurfaces?(
+    projectId: string,
+    inputs: readonly IdentityCorrectionSurfaceInput[],
+  ): Promise<string>;
+  identityCorrectionExtractionApply?(
+    payload: IdentityCorrectionExtractionApplyRequest,
+  ): Promise<string>;
+  identityCorrectionRuleReapply?(
+    payload: IdentityCorrectionRuleReapplyPayload,
+  ): Promise<string>;
   foreshadowListWithLabels(projectId: string): Promise<string>;
   foreshadowListOpenForContext(projectId: string): Promise<string>;
   foreshadowGetSceneInfo(sceneId: string): Promise<string>;
@@ -1049,11 +1414,23 @@ export interface NapiBackendLike {
     workspaceBinding: unknown,
   ): Promise<string>;
   narrativeExtractionGetRun(payload: unknown): Promise<string>;
+  narrativeExtractionResolveCodexCatalogRevision?(
+    payload: unknown,
+    workspaceBinding: unknown,
+  ): Promise<string>;
+  narrativeExtractionCodexCarryoverSource?(
+    payload: unknown,
+    workspaceBinding: unknown,
+  ): Promise<string>;
   narrativeExtractionListResumableRuns(payload: unknown): Promise<string>;
   narrativeExtractionIsRunResumableForReview?(
     payload: unknown,
   ): Promise<string>;
   narrativeExtractionListChronicleTaskResumeCandidates?(
+    payload: unknown,
+  ): Promise<string>;
+  narrativeExtractionListSceneProposals?(payload: unknown): Promise<string>;
+  narrativeExtractionListRedecidableProposals?(
     payload: unknown,
   ): Promise<string>;
   narrativeExtractionCancelRun(
@@ -1083,6 +1460,10 @@ export interface NapiBackendLike {
   narrativeExtractionAppendRevision(payload: unknown): Promise<string>;
   narrativeExtractionAppendDecision(payload: unknown): Promise<string>;
   narrativeExtractionAppendHumanDecision(payload: unknown): Promise<string>;
+  narrativeExtractionChronicleBulkApprove(payload: unknown): Promise<string>;
+  narrativeExtractionReapproveAppliedProposals(
+    payload: unknown,
+  ): Promise<string>;
   narrativeExtractionReviseAndDecide(payload: unknown): Promise<string>;
   narrativeExtractionReviseAndDecideAsHuman(payload: unknown): Promise<string>;
   narrativeExtractionSetHumanFieldLock(payload: unknown): Promise<string>;
@@ -1095,6 +1476,9 @@ export interface NapiBackendLike {
   narrativeMaintenanceAttentionSet?(payload: unknown): Promise<string>;
   narrativeMaintenanceAttentionClear?(payload: unknown): Promise<string>;
   narrativeMaintenanceInboxList?(payload: unknown): Promise<string>;
+  narrativeMaintenanceHealthSummary?(payload: unknown): Promise<string>;
+  narrativeMaintenanceStaleProposalCount?(payload: unknown): Promise<string>;
+  narrativeMaintenanceStaleProposalScenes?(payload: unknown): Promise<string>;
   // Gate C2 Run Kind Policy: the five named operations replacing the old
   // two-value rebuildNarrativeDependencyIndex(mode: verify|repair)
   verifyNarrativeDependencyGraph?(payload: unknown): Promise<string>;
@@ -1237,6 +1621,13 @@ export interface SecretsResolver {
     argProvider: unknown,
     argEndpointId: unknown,
   ): string | null;
+  /**
+   * Whether a key exists for (provider, endpoint): the endpoint's own account,
+   * and for the OpenAI-compatible `default` endpoint also the legacy account
+   * (`keyringUserCandidates`). Store or decryption errors throw. Only the
+   * presence leaves; the plaintext never does (DR-DD1B-5).
+   */
+  hasApiKey?(provider: string, endpointId: string | null): boolean;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1355,6 +1746,128 @@ function requireChronicleTaskResumeCandidatesPayload(
   return { projectId, limit };
 }
 
+/**
+ * The page size cap lives in Native (SCENE_PROPOSALS_PAGE_MAX) and cuts a larger
+ * request down to it; Main only keeps the value a Rust `u32` can hold.
+ */
+const SCENE_PROPOSALS_LIMIT_WIRE_MAX = 0xffff_ffff;
+/**
+ * An identity or cursor longer than this cannot be one of ours. Native counts
+ * UTF-8 bytes (`IDENTITY_MAX_BYTES`) and is the final authority; Main counts the
+ * same unit so a multi-byte id is refused here with the same limit.
+ */
+const SCENE_PROPOSALS_ID_MAX_BYTES = 256;
+
+function requireProposalPagePayload(
+  args: CommandArgs,
+  command:
+    | "narrative_extraction_list_scene_proposals"
+    | "narrative_extraction_list_redecidable_proposals",
+): CommandArgs {
+  const payload = requireRecord(args, "payload", command);
+  const allowedKeys = new Set(["projectId", "cursor", "limit"]);
+  const sceneScoped = command === "narrative_extraction_list_scene_proposals";
+  if (sceneScoped) allowedKeys.add("sceneId");
+  for (const key of Object.keys(payload)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  const exactString = (key: "projectId" | "sceneId" | "cursor") => {
+    const value = requireNonEmptyString(payload, key, command);
+    if (
+      value.trim().length === 0 ||
+      value.trim() !== value ||
+      new TextEncoder().encode(value).length > SCENE_PROPOSALS_ID_MAX_BYTES
+    ) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected a non-empty exact string of at most ${SCENE_PROPOSALS_ID_MAX_BYTES} bytes`,
+      );
+    }
+    return value;
+  };
+  const validated: CommandArgs = {
+    projectId: exactString("projectId"),
+  };
+  if (sceneScoped) validated.sceneId = exactString("sceneId");
+  if (Object.hasOwn(payload, "cursor") && payload.cursor !== undefined) {
+    validated.cursor = exactString("cursor");
+  }
+  if (Object.hasOwn(payload, "limit") && payload.limit !== undefined) {
+    const limit = requireSafeInteger(payload, "limit", command);
+    if (limit < 1 || limit > SCENE_PROPOSALS_LIMIT_WIRE_MAX) {
+      throw new Error(
+        `invalid args \`limit\` for command \`${command}\`: expected a positive integer`,
+      );
+    }
+    validated.limit = limit;
+  }
+  return validated;
+}
+
+function requireReapproveAppliedProposalsPayload(
+  args: CommandArgs,
+): CommandArgs {
+  const command = "narrative_extraction_reapprove_applied_proposals";
+  const payload = requireRecord(args, "payload", command);
+  const allowedKeys = new Set(["projectId", "targets"]);
+  for (const key of Object.keys(payload)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  const exactString = (
+    record: CommandArgs,
+    key: string,
+    path: string,
+  ): string => {
+    const value = requireNonEmptyString(record, key, command);
+    if (value.trim() !== value) {
+      throw new Error(
+        `invalid args \`${path}\` for command \`${command}\`: expected a non-empty exact string`,
+      );
+    }
+    return value;
+  };
+  const projectId = exactString(payload, "projectId", "projectId");
+  const rawTargets = requireArray(payload, "targets", command);
+  if (rawTargets.length < 1 || rawTargets.length > 4096) {
+    throw new Error(
+      `invalid args \`targets\` for command \`${command}\`: expected 1..4096 items`,
+    );
+  }
+  const seenProposalIds = new Set<string>();
+  const targets = rawTargets.map((value, index) => {
+    const path = `targets[${index}]`;
+    const target = requireRecord({ value }, "value", command);
+    if (
+      Object.keys(target).length !== 2 ||
+      !Object.hasOwn(target, "proposalId") ||
+      !Object.hasOwn(target, "revisionId")
+    ) {
+      throw new Error(
+        `invalid args \`${path}\` for command \`${command}\`: expected exactly proposalId and revisionId`,
+      );
+    }
+    const proposalId = exactString(target, "proposalId", `${path}.proposalId`);
+    if (seenProposalIds.has(proposalId)) {
+      throw new Error(
+        `invalid args \`${path}.proposalId\` for command \`${command}\`: duplicate proposalId`,
+      );
+    }
+    seenProposalIds.add(proposalId);
+    return {
+      proposalId,
+      revisionId: exactString(target, "revisionId", `${path}.revisionId`),
+    };
+  });
+  return { projectId, targets };
+}
+
 function requireReviewResumabilityPayload(args: CommandArgs): CommandArgs {
   const command = "narrative_extraction_is_run_resumable_for_review";
   const payload = requireRecord(args, "payload", command);
@@ -1439,6 +1952,73 @@ function requireNarrativeExtractionBoundMutation(
   return [
     requirePresent(args, "payload", command),
     requireNarrativeExtractionWorkspaceBinding(args, command),
+  ];
+}
+
+/**
+ * `narrative_extraction_resolve_codex_catalog_revision` (DR-CSX-1): read-only.
+ * The payload names only the Project; Native derives the Source key and the
+ * token itself, so the renderer cannot ask for any other Source.
+ */
+function requireResolveCodexCatalogRevisionArgs(
+  args: CommandArgs,
+): readonly [CommandArgs, CommandArgs] {
+  const command = "narrative_extraction_resolve_codex_catalog_revision";
+  const [, workspaceBinding] = requireNarrativeExtractionBoundMutation(
+    args,
+    command,
+  );
+  const payload = requireRecord(args, "payload", command);
+  for (const key of Object.keys(payload)) {
+    if (key !== "projectId") {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  const projectId = requireNonEmptyString(payload, "projectId", command);
+  if (projectId.trim() !== projectId) {
+    throw new Error(
+      `invalid args \`projectId\` for command \`${command}\`: expected a non-empty exact string`,
+    );
+  }
+  return [{ projectId }, workspaceBinding];
+}
+
+/**
+ * `narrative_extraction_codex_carryover_source`: read-only. The payload names
+ * the Project and the Codex folder; Native chooses the earlier structure
+ * extraction Runs itself, so the renderer cannot ask for any other record.
+ * confirmedRef=nir1-d2a-codex-carryover-read-proposal/1#caller-profile-egress
+ */
+function requireCodexCarryoverSourceArgs(
+  args: CommandArgs,
+): readonly [CommandArgs, CommandArgs] {
+  const command = "narrative_extraction_codex_carryover_source";
+  const [, workspaceBinding] = requireNarrativeExtractionBoundMutation(
+    args,
+    command,
+  );
+  const payload = requireRecord(args, "payload", command);
+  for (const key of Object.keys(payload)) {
+    if (key !== "projectId" && key !== "folderId") {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  const exact = (key: "projectId" | "folderId"): string => {
+    const value = requireNonEmptyString(payload, key, command);
+    if (value.trim() !== value) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected a non-empty exact string`,
+      );
+    }
+    return value;
+  };
+  return [
+    { projectId: exact("projectId"), folderId: exact("folderId") },
+    workspaceBinding,
   ];
 }
 
@@ -1643,6 +2223,81 @@ function requireNarrativeMaintenanceInboxListPayload(
   }
   requireNonEmptyString(payload, "projectId", command);
   return payload;
+}
+
+function requireNarrativeMaintenanceHealthSummaryPayload(
+  args: CommandArgs,
+): CommandArgs {
+  const command = "narrative_maintenance_health_summary";
+  const payload = requireRecord(args, "payload", command);
+  const allowedKeys = new Set(["projectId"]);
+  for (const key of Object.keys(payload)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  requireNonEmptyString(payload, "projectId", command);
+  return payload;
+}
+
+function requireNarrativeMaintenanceStaleProposalCountPayload(
+  args: CommandArgs,
+): CommandArgs {
+  const command = "narrative_maintenance_stale_proposal_count";
+  const payload = requireRecord(args, "payload", command);
+  const allowedKeys = new Set(["projectId"]);
+  for (const key of Object.keys(payload)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  requireNonEmptyString(payload, "projectId", command);
+  return payload;
+}
+
+function requireNarrativeMaintenanceStaleProposalScenesPayload(
+  args: CommandArgs,
+): CommandArgs {
+  const command = "narrative_maintenance_stale_proposal_scenes";
+  const payload = requireRecord(args, "payload", command);
+  const allowedKeys = new Set(["projectId", "cursor", "limit"]);
+  for (const key of Object.keys(payload)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+  const validated: CommandArgs = {
+    projectId: requireNonEmptyString(payload, "projectId", command),
+  };
+  if (payload.cursor !== undefined) {
+    const cursor = requireNonEmptyString(payload, "cursor", command);
+    if (
+      cursor.trim().length === 0 ||
+      cursor.trim() !== cursor ||
+      new TextEncoder().encode(cursor).byteLength > SCENE_PROPOSALS_ID_MAX_BYTES
+    ) {
+      throw new Error(
+        `invalid args \`cursor\` for command \`${command}\`: expected a non-empty exact string of at most ${SCENE_PROPOSALS_ID_MAX_BYTES} bytes`,
+      );
+    }
+    validated.cursor = cursor;
+  }
+  if (payload.limit !== undefined) {
+    const limit = requireSafeInteger(payload, "limit", command);
+    if (limit < 1) {
+      throw new Error(
+        `invalid args \`limit\` for command \`${command}\`: expected a positive integer`,
+      );
+    }
+    validated.limit = limit;
+  }
+  return validated;
 }
 
 // Gate C2 Run Kind Policy: the five named operations replacing the old
@@ -1926,6 +2581,386 @@ function requireForeshadowVersionedPatch(
     );
   }
   return patch;
+}
+
+const IDENTITY_CORRECTION_WRITE_CONTEXT_KEYS = [
+  "requestId",
+  "sessionId",
+  "writerSessionId",
+  // Main binds this to every renderer write with an authority route.
+  "authoritySessionId",
+  "eventUid",
+  "origin",
+  "authorityRoute",
+  "caller",
+  "controls",
+  "provenance",
+  "writesAuthorityProtectedField",
+  "originalTransactionId",
+  "undoJournalId",
+] as const;
+
+const IDENTITY_CORRECTION_RULE_FIELDS_KEYS = [
+  "kind",
+  "scopeKind",
+  "scopeSceneId",
+  "surfaceText",
+  "entryId",
+  "otherEntryId",
+  "canonicalName",
+  "keepPreviousAsAlias",
+  "reason",
+] as const;
+
+function requireIdentityCorrectionWritePayload(
+  args: CommandArgs,
+  command: string,
+): CommandArgs {
+  requireExactKeys(
+    args,
+    command === "identity_correction_rule_supersede"
+      ? ["previousRevisionId", "payload"]
+      : ["payload"],
+    command,
+  );
+  const payload = requireRecord(args, "payload", command);
+  const isRetire = command === "identity_correction_rule_retire";
+  requireExactKeys(
+    payload,
+    [
+      ...(isRetire
+        ? ["projectId", "previousRevisionId", "context"]
+        : ["projectId", "fields", "context"]),
+      ...IDENTITY_CORRECTION_WRITE_CONTEXT_KEYS,
+    ],
+    command,
+  );
+  requireNonEmptyString(payload, "projectId", command);
+  if (isRetire) {
+    requireNonEmptyString(payload, "previousRevisionId", command);
+  } else {
+    const fields = requireRecord(payload, "fields", command);
+    requireExactKeys(fields, IDENTITY_CORRECTION_RULE_FIELDS_KEYS, command);
+    requireNonEmptyString(fields, "kind", command);
+    requireNonEmptyString(fields, "scopeKind", command);
+    for (const key of [
+      "scopeSceneId",
+      "surfaceText",
+      "entryId",
+      "otherEntryId",
+      "canonicalName",
+      "reason",
+    ]) {
+      if (
+        Object.hasOwn(fields, key) &&
+        fields[key] !== null &&
+        typeof fields[key] !== "string"
+      ) {
+        throw new Error(
+          `invalid args \`${key}\` for command \`${command}\`: expected a string or null`,
+        );
+      }
+    }
+    if (
+      Object.hasOwn(fields, "keepPreviousAsAlias") &&
+      fields.keepPreviousAsAlias !== null &&
+      typeof fields.keepPreviousAsAlias !== "boolean"
+    ) {
+      throw new Error(
+        `invalid args \`keepPreviousAsAlias\` for command \`${command}\`: expected a boolean or null`,
+      );
+    }
+  }
+  const context = requireRecord(payload, "context", command);
+  requireExactKeys(context, ["sessionId"], command);
+  requireNonEmptyString(context, "sessionId", command);
+  if (
+    Object.hasOwn(payload, "sessionId") &&
+    payload.sessionId !== context.sessionId
+  ) {
+    throw new Error(
+      `invalid args \`context.sessionId\` for command \`${command}\`: expected to match \`sessionId\``,
+    );
+  }
+  if (
+    requireString(payload, "origin", command) !== "human" ||
+    requireString(payload, "authorityRoute", command) !== "human-direct"
+  ) {
+    throw new Error(
+      `invalid authority route for command \`${command}\`: only human-direct writes are allowed`,
+    );
+  }
+  if (
+    payload.provenance !== null ||
+    payload.originalTransactionId !== null ||
+    payload.undoJournalId !== null
+  ) {
+    throw new Error(
+      `invalid authority context for command \`${command}\`: revision writes are forward human mutations`,
+    );
+  }
+  requireCanonicalAuthorityContext(payload, command);
+  if (command === "identity_correction_rule_supersede") {
+    requireNonEmptyString(args, "previousRevisionId", command);
+  }
+  return payload;
+}
+
+function requireIdentityCorrectionSurfaceInputs(
+  args: CommandArgs,
+): IdentityCorrectionSurfaceInput[] {
+  const command = "identity_correction_resolve_surfaces";
+  requireExactKeys(args, ["projectId", "inputs"], command);
+  requireNonEmptyString(args, "projectId", command);
+  const inputs = requireArray(args, "inputs", command);
+  if (inputs.length > 2_000) {
+    throw new Error(
+      `invalid args \`inputs\` for command \`${command}\`: maximum length is 2000`,
+    );
+  }
+  return inputs.map((value, index) => {
+    const key = `inputs[${index}]`;
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected an object`,
+      );
+    }
+    const input = value as CommandArgs;
+    requireExactKeys(input, ["surface", "sceneIds"], command);
+    const surface = requireNonEmptyString(input, "surface", command);
+    if (surface.length > 512) {
+      throw new Error(
+        `invalid args \`${key}.surface\` for command \`${command}\`: maximum length is 512`,
+      );
+    }
+    const sceneIds = requireArray(input, "sceneIds", command);
+    if (sceneIds.length > 2_000) {
+      throw new Error(
+        `invalid args \`${key}.sceneIds\` for command \`${command}\`: maximum length is 2000`,
+      );
+    }
+    return {
+      surface,
+      sceneIds: sceneIds.map((sceneId, sceneIndex) => {
+        if (typeof sceneId !== "string") {
+          throw new Error(
+            `invalid args \`${key}.sceneIds[${sceneIndex}]\` for command \`${command}\`: expected a string`,
+          );
+        }
+        return sceneId;
+      }),
+    };
+  });
+}
+
+function requireIdentityCorrectionExtractionApply(
+  args: CommandArgs,
+): IdentityCorrectionExtractionApplyRequest {
+  const command = "identity_correction_extraction_apply";
+  requireExactKeys(args, ["projectId", "runId", "items"], command);
+  const projectId = requireNonEmptyString(args, "projectId", command);
+  const runId = requireNonEmptyString(args, "runId", command);
+  const items = requireArray(args, "items", command);
+  if (items.length > 2_000) {
+    throw new Error(
+      `invalid args \`items\` for command \`${command}\`: maximum length is 2000`,
+    );
+  }
+
+  const seenProposalIds = new Set<string>();
+  const normalizedItems = items.map((value, index) => {
+    const key = `items[${index}]`;
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected an object`,
+      );
+    }
+    const item = value as CommandArgs;
+    requireExactKeys(
+      item,
+      [
+        "proposalId",
+        "expectedRevisionId",
+        "surface",
+        "sceneIds",
+        "ruleRevisionIds",
+        "outcome",
+        "reasonCode",
+        "payloadJson",
+        "inheritReconciliationEnvelope",
+      ],
+      command,
+    );
+    const proposalId = requireNonEmptyString(item, "proposalId", command);
+    if (seenProposalIds.has(proposalId)) {
+      throw new Error(
+        `invalid args \`${key}.proposalId\` for command \`${command}\`: duplicate proposalId`,
+      );
+    }
+    seenProposalIds.add(proposalId);
+    const expectedRevisionId = requireNonEmptyString(
+      item,
+      "expectedRevisionId",
+      command,
+    );
+    const surface = requireNonEmptyString(item, "surface", command);
+    if (surface.length > 512) {
+      throw new Error(
+        `invalid args \`${key}.surface\` for command \`${command}\`: maximum length is 512`,
+      );
+    }
+    const sceneIds = requireArray(item, "sceneIds", command);
+    if (
+      sceneIds.length > 2_000 ||
+      !sceneIds.every(
+        (sceneId): sceneId is string =>
+          typeof sceneId === "string" && sceneId.length > 0,
+      )
+    ) {
+      throw new Error(
+        `invalid args \`${key}.sceneIds\` for command \`${command}\`: expected up to 2000 non-empty strings`,
+      );
+    }
+    const ruleRevisionIds = requireArray(item, "ruleRevisionIds", command);
+    if (ruleRevisionIds.length < 1 || ruleRevisionIds.length > 16) {
+      throw new Error(
+        `invalid args \`${key}.ruleRevisionIds\` for command \`${command}\`: expected 1 to 16 ids`,
+      );
+    }
+    const normalizedRuleRevisionIds = ruleRevisionIds.map(
+      (ruleRevisionId, ruleIndex) => {
+        if (typeof ruleRevisionId !== "string" || ruleRevisionId.length === 0) {
+          throw new Error(
+            `invalid args \`${key}.ruleRevisionIds[${ruleIndex}]\` for command \`${command}\`: expected a non-empty string`,
+          );
+        }
+        return ruleRevisionId;
+      },
+    );
+
+    const outcome = requireString(item, "outcome", command);
+    let expectedReasonCode: IdentityCorrectionExtractionApplyItemInput["reasonCode"];
+    switch (outcome) {
+      case "applied":
+        expectedReasonCode = "rule-bound";
+        break;
+      case "unchanged":
+        expectedReasonCode = "already-bound";
+        break;
+      case "conflict":
+        expectedReasonCode = "rule-conflict";
+        break;
+      case "scene-split":
+        expectedReasonCode = "scene-split";
+        break;
+      case "stale":
+        throw new Error(
+          `invalid args \`${key}.outcome\` for command \`${command}\`: stale is Native-owned`,
+        );
+      default:
+        throw new Error(
+          `invalid args \`${key}.outcome\` for command \`${command}\`: unsupported outcome`,
+        );
+    }
+    const reasonCode = requireString(item, "reasonCode", command);
+    if (expectedReasonCode !== reasonCode) {
+      throw new Error(
+        `invalid args \`${key}.reasonCode\` for command \`${command}\`: does not match outcome`,
+      );
+    }
+
+    const hasPayloadJson = Object.hasOwn(item, "payloadJson");
+    const hasInheritance = Object.hasOwn(item, "inheritReconciliationEnvelope");
+    if (outcome === "applied") {
+      if (!hasPayloadJson || !hasInheritance) {
+        throw new Error(
+          `invalid args \`${key}\` for command \`${command}\`: applied items require payloadJson and inheritReconciliationEnvelope`,
+        );
+      }
+      const payloadJson = requireRecord(item, "payloadJson", command);
+      let payloadBytes: number;
+      try {
+        const encoded = JSON.stringify(payloadJson);
+        if (encoded === undefined) throw new Error("not JSON");
+        payloadBytes = new TextEncoder().encode(encoded).byteLength;
+      } catch {
+        throw new Error(
+          `invalid args \`${key}.payloadJson\` for command \`${command}\`: expected a JSON object`,
+        );
+      }
+      if (payloadBytes > 256 * 1024) {
+        throw new Error(
+          `invalid args \`${key}.payloadJson\` for command \`${command}\`: maximum encoded size is 256 KiB`,
+        );
+      }
+      const inheritance = requireRecord(
+        item,
+        "inheritReconciliationEnvelope",
+        command,
+      );
+      requireExactKeys(
+        inheritance,
+        ["parentRevisionId", "expectedEnvelopeDigest"],
+        command,
+      );
+      const parentRevisionId = requireNonEmptyString(
+        inheritance,
+        "parentRevisionId",
+        command,
+      );
+      if (parentRevisionId !== expectedRevisionId) {
+        throw new Error(
+          `invalid args \`${key}.inheritReconciliationEnvelope.parentRevisionId\` for command \`${command}\`: must match expectedRevisionId`,
+        );
+      }
+      const expectedEnvelopeDigest = requireNonEmptyString(
+        inheritance,
+        "expectedEnvelopeDigest",
+        command,
+      );
+      return {
+        proposalId,
+        expectedRevisionId,
+        surface,
+        sceneIds,
+        ruleRevisionIds: normalizedRuleRevisionIds,
+        outcome,
+        reasonCode: expectedReasonCode,
+        payloadJson,
+        inheritReconciliationEnvelope: {
+          parentRevisionId,
+          expectedEnvelopeDigest,
+        },
+      };
+    }
+    if (hasPayloadJson || hasInheritance) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: only applied items may carry payloadJson or inheritReconciliationEnvelope`,
+      );
+    }
+    return {
+      proposalId,
+      expectedRevisionId,
+      surface,
+      sceneIds,
+      ruleRevisionIds: normalizedRuleRevisionIds,
+      outcome,
+      reasonCode: expectedReasonCode,
+    };
+  });
+
+  return { projectId, runId, items: normalizedItems };
+}
+
+function requireIdentityCorrectionRuleReapply(
+  args: CommandArgs,
+): IdentityCorrectionRuleReapplyPayload {
+  const command = "identity_correction_rule_reapply";
+  requireExactKeys(args, ["projectId", "ruleRevisionId"], command);
+  return {
+    projectId: requireNonEmptyString(args, "projectId", command),
+    ruleRevisionId: requireNonEmptyString(args, "ruleRevisionId", command),
+  };
 }
 
 function requireForeshadowMutationIdentity(
@@ -2871,6 +3906,33 @@ function validateAiAuditRedactions(
   });
 }
 
+/**
+ * `ai_audit_append_batch` of the NAPI table, as a function: the checks of the
+ * arguments (the workspace path, the project, 1..256 events of the exact keys,
+ * the NIR-1 local namespace reservation) and the call into Native.
+ *
+ * Electron main's agent audit sink (MP-3b, DR-MP3-23) appends through this too,
+ * so a batch Main writes passes the same checks as one the renderer sends and
+ * the two cannot drift. It adds no command: the sink calls it with the backend
+ * Main holds, and no renderer reaches it except through the NAPI entry above.
+ */
+export async function runAiAuditAppendBatch(
+  backend: Pick<NapiBackendLike, "aiAuditAppendBatch">,
+  args: CommandArgs,
+): Promise<unknown> {
+  return parseWire(
+    await backend.aiAuditAppendBatch(
+      requireNonEmptyString(
+        args,
+        "expectedWorkspacePath",
+        "ai_audit_append_batch",
+      ),
+      requireAiAuditProjectId(args, "ai_audit_append_batch"),
+      requireAiAuditEvents(args),
+    ),
+  );
+}
+
 function requireAiAuditEvents(args: CommandArgs): CommandArgs[] {
   const command = "ai_audit_append_batch";
   const value = requirePresent(args, "events", command);
@@ -3719,6 +4781,7 @@ function requireEntityTagsSetPayload(args: CommandArgs): CommandArgs {
   const command = "entity_tags_set";
   const payload = requireCanonicalWriterIdentity(args, command, [
     "human-direct",
+    "import-apply",
   ]);
   const kind = requireString(payload, "entityKind", command);
   if (kind !== "codex" && kind !== "snippet") {
@@ -3929,6 +4992,15 @@ function requireProjectCreatePayload(args: CommandArgs): CommandArgs {
     "targetReaders",
   ]) {
     requireNullableStringField(payload, key, command);
+  }
+  // SDEF/1 R12 (DR-SDEF-28): absent, or exactly the closed value "main-line".
+  if (
+    Object.hasOwn(payload, "sceneScopeDefault") &&
+    payload.sceneScopeDefault !== "main-line"
+  ) {
+    throw new Error(
+      `invalid args \`sceneScopeDefault\` for command \`${command}\`: expected "main-line" or no field`,
+    );
   }
   return payload;
 }
@@ -4145,6 +5217,133 @@ function requireAiTreePlanUndoPayload(args: CommandArgs): CommandArgs {
   return payload;
 }
 
+/**
+ * DR-UND-1: the columns a delete's Undo writes after the INSERT. Same keys as
+ * Rust `TreeNodeRestoreState`. The seven `chronicle*` keys are one group (the
+ * Scene's date range): none of them, or all three NOT NULL ones (the two
+ * granularities and the precision).
+ */
+export const TREE_NODE_RESTORE_STATE_KEYS = [
+  "intent",
+  "storyTimeOrder",
+  "storyTimeLabel",
+  "povCharacterId",
+  "locationId",
+  "contextMode",
+  "aliases",
+  "excludedAliases",
+  "unplacedBeatsDoc",
+  "unplacedBeatPreview",
+  "placedBeatPreview",
+  "createdAt",
+  "chronicleStartTime",
+  "chronicleStartMinute",
+  "chronicleStartGranularity",
+  "chronicleEndTime",
+  "chronicleEndMinute",
+  "chronicleEndGranularity",
+  "chroniclePrecision",
+] as const;
+
+export const TREE_NODE_RESTORE_STATE_INTEGER_KEYS: readonly string[] = [
+  "chronicleStartTime",
+  "chronicleStartMinute",
+  "chronicleEndTime",
+  "chronicleEndMinute",
+];
+const TREE_NODE_RESTORE_STATE_CHRONICLE_REQUIRED_KEYS = [
+  "chronicleStartGranularity",
+  "chronicleEndGranularity",
+  "chroniclePrecision",
+] as const;
+
+function requireTreeNodeRestoreState(
+  payload: CommandArgs,
+  command: string,
+): void {
+  if (payload.origin !== "undo") {
+    throw new Error(
+      `invalid args \`restoreState\` for command \`${command}\`: only accepted for undo`,
+    );
+  }
+  const restoreState = requireRecord(payload, "restoreState", command);
+  for (const key of Object.keys(restoreState)) {
+    if (!(TREE_NODE_RESTORE_STATE_KEYS as readonly string[]).includes(key)) {
+      throw new Error(
+        `invalid args \`restoreState.${key}\` for command \`${command}\`: unknown key`,
+      );
+    }
+  }
+  for (const key of TREE_NODE_RESTORE_STATE_KEYS) {
+    if (!Object.hasOwn(restoreState, key)) continue;
+    if (TREE_NODE_RESTORE_STATE_INTEGER_KEYS.includes(key)) {
+      const value = requirePresent(restoreState, key, command);
+      if (value !== null && !Number.isSafeInteger(value)) {
+        throw new Error(
+          `invalid args \`restoreState.${key}\` for command \`${command}\`: expected a safe integer or null`,
+        );
+      }
+    } else {
+      requireNullableStringField(restoreState, key, command);
+    }
+  }
+  // The date range is one group: a range with only some of its parts present
+  // would restore an inconsistent date.
+  const chronicleKeys = TREE_NODE_RESTORE_STATE_KEYS.filter(
+    (key) =>
+      key.startsWith("chronicle") &&
+      restoreState[key] !== undefined &&
+      restoreState[key] !== null,
+  );
+  if (
+    chronicleKeys.length > 0 &&
+    !TREE_NODE_RESTORE_STATE_CHRONICLE_REQUIRED_KEYS.every(
+      (key) => typeof restoreState[key] === "string",
+    )
+  ) {
+    throw new Error(
+      `invalid args \`restoreState\` for command \`${command}\`: the chronicle keys are one group (chronicleStartGranularity, chronicleEndGranularity and chroniclePrecision are required with any of them)`,
+    );
+  }
+  if (chronicleKeys.length > 0) {
+    requireTreeNodeRestoreChronicleWords(restoreState, command);
+  }
+}
+
+/**
+ * The shape of the date range's words (Rust `validate_chronicle_group`): the
+ * known granularities and precision. The range's *consistency* (an end before
+ * the start, a `time` without a day or a minute) is not checked: an Undo puts
+ * back a row that existed, and `tree_node_patch` writes those columns with no
+ * check, so a legacy row can hold such a range and its Undo must not stop.
+ */
+function requireTreeNodeRestoreChronicleWords(
+  restoreState: CommandArgs,
+  command: string,
+): void {
+  const invalid = (message: string): never => {
+    throw new Error(
+      `invalid args \`restoreState\` for command \`${command}\`: chronicle ${message}`,
+    );
+  };
+  const granularities = ["none", "season", "year", "month", "day", "time"];
+  for (const key of [
+    "chronicleStartGranularity",
+    "chronicleEndGranularity",
+  ] as const) {
+    if (!granularities.includes(restoreState[key] as string)) {
+      invalid(`${key} is not a supported granularity`);
+    }
+  }
+  if (
+    !["exact", "approx", "unknown"].includes(
+      restoreState.chroniclePrecision as string,
+    )
+  ) {
+    invalid("chroniclePrecision must be exact, approx, or unknown");
+  }
+}
+
 function requireTreeNodeCreatePayload(args: CommandArgs): CommandArgs {
   const command = "tree_node_create";
   const payload = requireCanonicalWriterIdentity(args, command, [
@@ -4172,6 +5371,9 @@ function requireTreeNodeCreatePayload(args: CommandArgs): CommandArgs {
   ]) {
     if (Object.hasOwn(payload, key))
       requireNullableStringField(payload, key, command);
+  }
+  if (Object.hasOwn(payload, "restoreState")) {
+    requireTreeNodeRestoreState(payload, command);
   }
   return payload;
 }
@@ -5957,41 +7159,29 @@ function validateOptionalSqliteSourceGuard(
     );
   }
   const guard = requireRecord(args, "source_guard", cmd);
-  const allowedKeys = new Set([
-    "kind",
-    "expected_connection_epoch",
-    "expected_total_changes",
-    "expected_data_version",
-  ]);
+  const allowedKeys = new Set(["kind", "expected_lineage", "expected_seq"]);
   if (Object.keys(guard).some((key) => !allowedKeys.has(key))) {
     throw new Error(
       `invalid args \`source_guard\` for command \`${cmd}\`: unexpected key`,
     );
   }
-  if (guard.kind !== "sqlite_revision_v1") {
+  if (guard.kind !== "sqlite_write_clock_v1") {
     throw new Error(
-      `invalid args \`source_guard.kind\` for command \`${cmd}\`: expected sqlite_revision_v1`,
+      `invalid args \`source_guard.kind\` for command \`${cmd}\`: expected sqlite_write_clock_v1`,
     );
   }
   if (
-    typeof guard.expected_connection_epoch !== "string" ||
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
-      guard.expected_connection_epoch,
-    )
+    typeof guard.expected_lineage !== "string" ||
+    !/^[0-9a-f]{32}$/.test(guard.expected_lineage)
   ) {
     throw new Error(
-      `invalid args \`source_guard.expected_connection_epoch\` for command \`${cmd}\`: expected a canonical UUID`,
+      `invalid args \`source_guard.expected_lineage\` for command \`${cmd}\`: expected 32 lowercase hex characters`,
     );
   }
-  for (const key of [
-    "expected_total_changes",
-    "expected_data_version",
-  ] as const) {
-    if (!isCanonicalU64Decimal(guard[key])) {
-      throw new Error(
-        `invalid args \`source_guard.${key}\` for command \`${cmd}\`: expected a canonical u64 decimal string`,
-      );
-    }
+  if (!isCanonicalU64Decimal(guard.expected_seq)) {
+    throw new Error(
+      `invalid args \`source_guard.expected_seq\` for command \`${cmd}\`: expected a canonical u64 decimal string`,
+    );
   }
 }
 
@@ -6523,6 +7713,38 @@ function parseWire(json: string): unknown {
 }
 
 /**
+ * `save_global_settings` は GlobalSettings 全体の read-modify-write で、UI の設定変更も agent の
+ * 「設定変更の提案」の適用も同じ経路を通る。agent に変更を提案させてよい 15 キー
+ * （`agentSettingCatalog`）は、保存済みの値から**変わったもの**だけを、UI と同じ範囲・step・型で
+ * 再検証する。変わっていない値は見ない（旧版の範囲外の値や移行値が 1 つあっても、他の設定の保存を
+ * 妨げない）。font は main に選択肢が無いので、制御文字・200 字超でないかだけを見る。
+ */
+async function assertAgentSettingChangesValid(
+  b: NapiBackendLike,
+  settings: unknown,
+): Promise<void> {
+  const incoming =
+    typeof settings === "object" && settings !== null
+      ? (settings as { userPreferences?: unknown }).userPreferences
+      : undefined;
+  if (!containsAgentSettingKey(incoming)) return;
+  const current = parseWire(await b.getGlobalSettings()) as {
+    userPreferences?: unknown;
+  } | null;
+  const invalid = findInvalidAgentSettingChanges(
+    incoming,
+    current?.userPreferences,
+  );
+  if (invalid.length > 0) {
+    throw new Error(
+      `invalid settings for \`save_global_settings\`: ${invalid
+        .map((entry) => `${entry.key}: ${entry.message}`)
+        .join("; ")}`,
+    );
+  }
+}
+
+/**
  * `reply_to_annotation` commits a local DB row, but Native's read-back row
  * contains the reply body and other annotation plaintext.  Keep the local
  * mutation usable while returning only the opaque generated id over IPC.
@@ -6602,6 +7824,78 @@ export interface NapiCommandSpec {
     args: CommandArgs,
     deps: DispatchDeps,
   ): Promise<unknown>;
+}
+
+/**
+ * The query bound of `chat_agent_ir_select` in UTF-16 code units, the unit of
+ * the contract (§3.2), Related Scenes and `string.length`. Native checks it
+ * again and is the authority (DR-CHATIR-S1-14).
+ */
+export const CHAT_AGENT_IR_QUERY_UTF16_MAX = 500;
+
+/**
+ * The Chronicle event IDs one `chat_agent_ir_select` request carries as
+ * candidates (S1-A2): at most 30 (the year table's own over-fetch bound), each
+ * 1 to 200 UTF-16 code units, none twice. Native checks the same and is the
+ * authority; `chatAgentIrWire.ts` holds the same values for the renderer.
+ */
+export const CHAT_AGENT_IR_CHRONICLE_IDS_MAX = 30;
+export const CHAT_AGENT_IR_CHRONICLE_ID_UTF16_MAX = 200;
+
+function requireChatAgentIrSelectRequest(args: CommandArgs) {
+  const command = "chat_agent_ir_select";
+  requireExactKeys(
+    args,
+    [
+      "query",
+      "projectId",
+      "expectedWorkspacePath",
+      "currentSceneId",
+      "chronicleEventIds",
+    ],
+    command,
+  );
+  const query = requireNonEmptyString(args, "query", command);
+  if (
+    query.trim().length === 0 ||
+    query.length > CHAT_AGENT_IR_QUERY_UTF16_MAX
+  ) {
+    throw new Error(
+      `IPC_INVALID_REQUEST: ${command} query is empty or exceeds ${CHAT_AGENT_IR_QUERY_UTF16_MAX} UTF-16 code units`,
+    );
+  }
+  // The key is required: a missing key is not "no candidate" (an empty array is).
+  const chronicleEventIds = args.chronicleEventIds;
+  // A hole (`[, "a"]`) is refused: `every` skips it, `Object.keys` does not.
+  // An ID of only white space is refused with U+0085 included: Native's Rust
+  // `trim` counts it as white space, JS `trim` does not (the stricter side).
+  if (
+    !Array.isArray(chronicleEventIds) ||
+    chronicleEventIds.length !== Object.keys(chronicleEventIds).length ||
+    chronicleEventIds.length > CHAT_AGENT_IR_CHRONICLE_IDS_MAX ||
+    !chronicleEventIds.every(
+      (id) =>
+        typeof id === "string" &&
+        !/^[\s\u0085]*$/u.test(id) &&
+        id.length <= CHAT_AGENT_IR_CHRONICLE_ID_UTF16_MAX,
+    ) ||
+    new Set(chronicleEventIds).size !== chronicleEventIds.length
+  ) {
+    throw new Error(
+      `IPC_INVALID_REQUEST: ${command} chronicleEventIds is not up to ${CHAT_AGENT_IR_CHRONICLE_IDS_MAX} distinct IDs of 1 to ${CHAT_AGENT_IR_CHRONICLE_ID_UTF16_MAX} UTF-16 code units`,
+    );
+  }
+  return {
+    query,
+    projectId: requireNonEmptyString(args, "projectId", command),
+    expectedWorkspacePath: requireNonEmptyString(
+      args,
+      "expectedWorkspacePath",
+      command,
+    ),
+    currentSceneId: requireNonEmptyString(args, "currentSceneId", command),
+    chronicleEventIds: [...(chronicleEventIds as readonly string[])],
+  };
 }
 
 function requireRelatedScenesBeginRequest(args: CommandArgs) {
@@ -6732,6 +8026,38 @@ function requireNir1EntityRelationRevisionCreateRequest(
   return [payload, workspaceBinding];
 }
 
+function requireNir1ChangeReviewReadRequest(args: CommandArgs): CommandArgs {
+  const command = "nir1_change_review_read";
+  requireExactKeys(
+    args,
+    ["expectedWorkspacePath", "projectId", "revisionId"],
+    command,
+  );
+  const workspacePath = requireNonEmptyString(
+    args,
+    "expectedWorkspacePath",
+    command,
+  );
+  if (workspacePath.trim() !== workspacePath) {
+    throw new Error(
+      `invalid args \`expectedWorkspacePath\` for command \`${command}\`: expected an exact string`,
+    );
+  }
+  for (const key of ["projectId", "revisionId"] as const) {
+    const value = requireNonEmptyString(args, key, command);
+    if (value.trim() !== value || value.length > 512) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected an exact non-empty string of at most 512 characters`,
+      );
+    }
+  }
+  return {
+    expectedWorkspacePath: args.expectedWorkspacePath,
+    projectId: args.projectId,
+    revisionId: args.revisionId,
+  };
+}
+
 function requireNir1EntityRelationRevisionReadRequest(
   args: CommandArgs,
 ): CommandArgs {
@@ -6764,6 +8090,57 @@ function requireNir1EntityRelationRevisionReadRequest(
     expectedWorkspacePath: args.expectedWorkspacePath,
     projectId: args.projectId,
     revisionId: args.revisionId,
+  };
+}
+
+const NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_MAX_IDS = 64;
+const NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_MAX_ID_LENGTH = 512;
+
+function requireNir1EntityRelationApprovedCodexFilterRequest(
+  args: CommandArgs,
+): CommandArgs {
+  const command = "nir1_entity_relation_approved_codex_filter";
+  requireExactKeys(
+    args,
+    ["expectedWorkspacePath", "projectId", "codexEntryIds"],
+    command,
+  );
+  const expectedWorkspacePath = requireNonEmptyString(
+    args,
+    "expectedWorkspacePath",
+    command,
+  );
+  const projectId = requireNonEmptyString(args, "projectId", command);
+  const hasSurroundingWhitespace = (value: string) =>
+    /^[\s\u0085]|[\s\u0085]$/u.test(value);
+  if (
+    hasSurroundingWhitespace(expectedWorkspacePath) ||
+    hasSurroundingWhitespace(projectId)
+  ) {
+    throw new Error(
+      `IPC_INVALID_REQUEST: ${command} requires exact workspace and project IDs`,
+    );
+  }
+  const codexEntryIds = args.codexEntryIds;
+  const idOk = (id: string) =>
+    id.length > 0 &&
+    !hasSurroundingWhitespace(id) &&
+    id.length <= NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_MAX_ID_LENGTH;
+  if (
+    !Array.isArray(codexEntryIds) ||
+    codexEntryIds.length === 0 ||
+    codexEntryIds.length > NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_MAX_IDS ||
+    !codexEntryIds.every((id) => typeof id === "string" && idOk(id)) ||
+    new Set(codexEntryIds).size !== codexEntryIds.length
+  ) {
+    throw new Error(
+      `IPC_INVALID_REQUEST: ${command} expects 1 to ${NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_MAX_IDS} distinct Codex IDs`,
+    );
+  }
+  return {
+    expectedWorkspacePath,
+    projectId,
+    codexEntryIds: [...codexEntryIds],
   };
 }
 
@@ -7054,6 +8431,177 @@ function requireSceneScopeMutationRequest(
   };
 }
 
+const SCOPE_DEFAULT_AXES = ["timeline", "worldline", "narrativeLayer"] as const;
+
+function rejectUnknownKeys(
+  value: CommandArgs,
+  allowed: readonly string[],
+  path: string,
+  command: string,
+): void {
+  for (const key of Object.keys(value)) {
+    if (!allowed.includes(key)) {
+      throw new Error(
+        `invalid args \`${path}${key}\` for command \`${command}\`: unknown field`,
+      );
+    }
+  }
+}
+
+function requireExactScopeDefaultAxes(
+  parent: CommandArgs,
+  key: "queryIdentity" | "materialConstraint",
+  command: string,
+): Record<string, string> {
+  const value = parent[key];
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(
+      `invalid args \`payload.default.${key}\` for command \`${command}\`: expected an object`,
+    );
+  }
+  const axes = value as CommandArgs;
+  rejectUnknownKeys(
+    axes,
+    SCOPE_DEFAULT_AXES,
+    `payload.default.${key}.`,
+    command,
+  );
+  const refs: Record<string, string> = {};
+  for (const axis of SCOPE_DEFAULT_AXES) {
+    const constraint = axes[axis];
+    const path = `payload.default.${key}.${axis}`;
+    if (
+      constraint === null ||
+      typeof constraint !== "object" ||
+      Array.isArray(constraint)
+    ) {
+      throw new Error(
+        `invalid args \`${path}\` for command \`${command}\`: expected an exact constraint`,
+      );
+    }
+    const record = constraint as CommandArgs;
+    rejectUnknownKeys(record, ["kind", "ref"], `${path}.`, command);
+    if (
+      record.kind !== "exact" ||
+      typeof record.ref !== "string" ||
+      record.ref.length === 0
+    ) {
+      throw new Error(
+        `invalid args \`${path}\` for command \`${command}\`: the default must be exact`,
+      );
+    }
+    refs[axis] = record.ref;
+  }
+  return refs;
+}
+
+/**
+ * Main re-validation of the project Scene Scope default reader (SDEF/1 MD5,
+ * DR-SDEF-26). Native checks the same request again.
+ */
+function requireScopeProjectDefaultReadRequest(args: CommandArgs): CommandArgs {
+  const command = "narrative_scope_project_default_read";
+  // `callerIdentity` is Main-only D2a identity; it is never forwarded into
+  // the deny-unknown-fields Native request.
+  rejectUnknownKeys(
+    args,
+    ["expectedWorkspacePath", "projectId", "callerIdentity"],
+    "",
+    command,
+  );
+  return {
+    expectedWorkspacePath: requireNonEmptyString(
+      args,
+      "expectedWorkspacePath",
+      command,
+    ),
+    projectId: requireNonEmptyString(args, "projectId", command),
+  };
+}
+
+/**
+ * Main re-validation of the project Scene Scope default writer (SDEF/1 R2,
+ * MD4, MD5, DR-SDEF-26): exact keys, `baseVersion` >= 0 (the first write of a
+ * project without a row expects 0), and the closed default value.
+ */
+function requireScopeProjectDefaultUpdateRequest(
+  args: CommandArgs,
+): CommandArgs {
+  const command = "narrative_scope_project_default_update";
+  rejectUnknownKeys(
+    args,
+    ["expectedWorkspacePath", "payload", "callerIdentity"],
+    "",
+    command,
+  );
+  const payload = requireRecord(args, "payload", command);
+  const payloadKeys = [
+    "projectId",
+    "requestId",
+    "sessionId",
+    "eventUid",
+    "baseVersion",
+    "updatedAt",
+    "default",
+  ];
+  rejectUnknownKeys(payload, payloadKeys, "payload.", command);
+  for (const key of payloadKeys) requirePresent(payload, key, command);
+  for (const key of [
+    "projectId",
+    "requestId",
+    "sessionId",
+    "eventUid",
+    "updatedAt",
+  ]) {
+    requireNonEmptyString(payload, key, command);
+  }
+  if (
+    typeof payload.baseVersion !== "number" ||
+    !Number.isSafeInteger(payload.baseVersion) ||
+    payload.baseVersion < 0
+  ) {
+    throw new Error(
+      `invalid args \`payload.baseVersion\` for command \`${command}\`: expected a non-negative safe integer`,
+    );
+  }
+  const value = requireRecord(payload, "default", command);
+  if (value.state === "none") {
+    rejectUnknownKeys(value, ["state"], "payload.default.", command);
+  } else if (value.state === "set") {
+    rejectUnknownKeys(
+      value,
+      ["state", "queryIdentity", "materialConstraint"],
+      "payload.default.",
+      command,
+    );
+    const query = requireExactScopeDefaultAxes(value, "queryIdentity", command);
+    const material = requireExactScopeDefaultAxes(
+      value,
+      "materialConstraint",
+      command,
+    );
+    for (const axis of SCOPE_DEFAULT_AXES) {
+      if (query[axis] !== material[axis]) {
+        throw new Error(
+          `invalid args \`payload.default.materialConstraint.${axis}\` for command \`${command}\`: the material constraint must equal the query identity`,
+        );
+      }
+    }
+  } else {
+    throw new Error(
+      `invalid args \`payload.default.state\` for command \`${command}\`: expected "set" or "none"`,
+    );
+  }
+  return {
+    expectedWorkspacePath: requireNonEmptyString(
+      args,
+      "expectedWorkspacePath",
+      command,
+    ),
+    payload,
+  };
+}
+
 /**
  * Key under which Electron main attaches its `own-data-read` classification of
  * a generic DB command to the dispatch args (a `boolean` for `db_execute`, a
@@ -7102,6 +8650,7 @@ function callerIdentityWire(args: CommandArgs): string | undefined {
       `invalid args \`callerIdentity\` for database command: ${
         error instanceof Error ? error.message : String(error)
       }`,
+      { cause: error },
     );
   }
 }
@@ -7426,6 +8975,938 @@ function parseCancelCurrentChatInputReceipt(
   return receipt;
 }
 
+// ── NIR-1 local generation (DD-1b, DR-DD1B-2..5) ─────────────────────────
+// K5/3 "IPC の command": six commands, Main-validated, behind Main's gate and
+// Native's gate (both closed until PUB-L; only the journey seam opens them).
+// Main re-validates the request (exact keys, the bounds of Native's
+// `wire_id`, the purpose enum, the handle form) and Native's answer (closed
+// statuses, closed reasons, the plaintext bounds), and never changes content.
+
+/** The six commands of the route, in K5/3's table order. */
+export const NIR1_LOCAL_GENERATION_COMMANDS = [
+  "nir1_local_generation_start",
+  "nir1_local_generation_continue",
+  "nir1_local_generation_cancel",
+  "nir1_local_conversation_create",
+  "nir1_local_conversation_list",
+  "nir1_local_conversation_read",
+] as const;
+export type Nir1LocalGenerationCommand =
+  (typeof NIR1_LOCAL_GENERATION_COMMANDS)[number];
+
+export function isNir1LocalGenerationCommand(
+  command: string,
+): command is Nir1LocalGenerationCommand {
+  return (NIR1_LOCAL_GENERATION_COMMANDS as readonly string[]).includes(
+    command,
+  );
+}
+
+/**
+ * Main's key verdict for the route's endpoint (DR-DD1B-5), attached by
+ * Electron main as a non-enumerable sidecar under this symbol just before a
+ * start is dispatched. A renderer input cannot carry a symbol key, so a
+ * renderer can neither supply nor forge it.
+ */
+export const NIR1_LOCAL_MAIN_KEY_VERDICT = Symbol(
+  "grimodex.nir1.localMainKeyVerdict",
+);
+
+export type Nir1LocalPurpose = "writing" | "review";
+export type Nir1LocalKeyVerdict = "absent" | "present" | "check-failed";
+
+export interface Nir1LocalMainKeyVerdict {
+  readonly endpointId: string;
+  readonly keyVerdict: Nir1LocalKeyVerdict;
+}
+
+/**
+ * Every closed reason the route returns: Native's `Nir1LocalRefusal::code`
+ * (`electron/native/grimodex-node/src/nir1_local_entry.rs`; a test pins the
+ * two lists together) and the two Main adds (DR-DD1B-3).
+ */
+export const NIR1_LOCAL_REFUSAL_REASONS = [
+  "NIR1_LOCAL_GATE_CLOSED",
+  "NIR1_LOCAL_REQUEST_INVALID",
+  "NIR1_LOCAL_PROFILE_NOT_ADMITTED",
+  "NIR1_LOCAL_WORKSPACE_NOT_READY",
+  "NIR1_LOCAL_KEY_PRESENT",
+  "NIR1_LOCAL_KEY_CHECK_FAILED",
+  "NIR1_LOCAL_STARTUP_GATE_CLOSED",
+  "NIR1_LOCAL_NOT_THIS_ROUTE",
+  "NIR1_LOCAL_CONVERSATION_MISSING",
+  "NIR1_LOCAL_PURPOSE_MISMATCH",
+  "NIR1_LOCAL_SCENE_MISMATCH",
+  "NIR1_LOCAL_CAPTURE_NOT_CURRENT",
+  "NIR1_LOCAL_HANDLE_CAPACITY",
+  "NIR1_LOCAL_START_RECORD_FULL",
+  "NIR1_LOCAL_ALREADY_STARTED",
+  "NIR1_LOCAL_SESSION_BUSY",
+  "NIR1_LOCAL_SAME_SUBMISSION_IN_FLIGHT",
+  "NIR1_LOCAL_SESSION_UNRESOLVED",
+  "NIR1_LOCAL_ALREADY_ATTEMPTED",
+  "NIR1_LOCAL_IN_FLIGHT_CAPACITY",
+  "NIR1_LOCAL_PROFILE_REVOKED",
+  "NIR1_LOCAL_ROUTE_CHANGED",
+  "NIR1_LOCAL_CANCELLED",
+  "NIR1_LOCAL_OWNER_REFUSED",
+  "NIR1_LOCAL_PREPARATION_FAILED",
+  "NIR1_LOCAL_POLICY_DENIED",
+  "NIR1_LOCAL_POLICY_UNREADABLE",
+  "NIR1_LOCAL_STARTER_UNAVAILABLE",
+  "NIR1_LOCAL_HANDLE_NOT_FOUND",
+  "NIR1_LOCAL_CALLER_REVOKED",
+  "NIR1_LOCAL_CANCEL_CAPTURE_FAILED",
+  "NIR1_LOCAL_CONVERSATION_ROW_LIMIT",
+  "NIR1_LOCAL_UNAVAILABLE",
+  // Main (DR-DD1B-3, DR-DD1B-5).
+  "NIR1_LOCAL_SENDER_REFUSED",
+  "NIR1_LOCAL_ENDPOINT_UNAVAILABLE",
+] as const;
+export type Nir1LocalRefusalReason =
+  (typeof NIR1_LOCAL_REFUSAL_REASONS)[number];
+
+/** Native's `MAX_WIRE_ID_BYTES` (the IPC bound for chat IDs). */
+const NIR1_LOCAL_MAX_ID_BYTES = 256;
+/** Native's `NIR1_LOCAL_CONVERSATION_PAGE_ROWS`. */
+export const NIR1_LOCAL_READ_MAX_LIMIT = 64;
+/** Native's `NIR1_LOCAL_CONTINUE_MAX_BYTES` (text and thinking each). */
+const NIR1_LOCAL_CONTINUE_MAX_BYTES = 64 * 1024;
+/**
+ * Native's `NIR1_LOCAL_CONVERSATION_PAGE_BYTES`: the text and thinking bytes
+ * of one read range (Native counts the body and the whole metadata, so the
+ * re-serialized `thinking_blocks` fit inside it).
+ */
+const NIR1_LOCAL_READ_PAGE_BYTES = 4 * 1024 * 1024;
+/** An RFC 3339 instant (the create time Native writes and parses). */
+const NIR1_LOCAL_RFC3339 =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u;
+/** Native's `NIR1_LOCAL_CONVERSATION_LIST_LIMIT`. */
+const NIR1_LOCAL_LIST_LIMIT = 256;
+/** Native's u32 offset. */
+const NIR1_LOCAL_MAX_OFFSET = 0xffff_ffff;
+const NIR1_LOCAL_HANDLE = /^[0-9a-f]{32}$/u;
+const NIR1_LOCAL_CONVERSATION_ID =
+  /^nir1-local-(writing|review)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+/** A closed terminal word (`starter-ended`, `cancelled`, …). */
+const NIR1_LOCAL_CLOSED_WORD = /^[a-z][a-z0-9-]{0,63}$/u;
+/** A closed upper-case code (`NIR1_GENERATION_MESSAGE_BODY_MISMATCH`, …). */
+const NIR1_LOCAL_CLOSED_CODE = /^NIR1_[A-Z0-9_]{1,80}$/u;
+const NIR1_LOCAL_RUN_STATES = [
+  "starting",
+  "running",
+  "succeeded",
+  "failed",
+  "cancelled",
+] as const;
+const UTF8 = new TextEncoder();
+
+function utf8Bytes(value: string): number {
+  return UTF8.encode(value).byteLength;
+}
+
+/** Native's `wire_id`: non-empty, trimmed, ≤256 UTF-8 bytes, no control. */
+export function isNir1LocalWireId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.trim() === value &&
+    utf8Bytes(value) <= NIR1_LOCAL_MAX_ID_BYTES &&
+    // eslint-disable-next-line no-control-regex
+    !/[\u0000-\u001f\u007f-\u009f]/u.test(value)
+  );
+}
+
+function requireNir1LocalId(
+  record: CommandArgs,
+  key: string,
+  command: string,
+): string {
+  const value = requireNonEmptyString(record, key, command);
+  if (!isNir1LocalWireId(value)) {
+    throw new Error(
+      `invalid args \`${key}\` for command \`${command}\`: expected a trimmed id of at most ${NIR1_LOCAL_MAX_ID_BYTES} bytes without control characters`,
+    );
+  }
+  return value;
+}
+
+function requireNir1LocalPurpose(
+  record: CommandArgs,
+  command: string,
+): Nir1LocalPurpose {
+  const value = record.purpose;
+  if (value !== "writing" && value !== "review") {
+    throw new Error(
+      `invalid args \`purpose\` for command \`${command}\`: expected writing or review`,
+    );
+  }
+  return value;
+}
+
+function requireNir1LocalHandle(args: CommandArgs, command: string): string {
+  requireExactKeys(args, ["handle"], command);
+  const handle = requireString(args, "handle", command);
+  if (!NIR1_LOCAL_HANDLE.test(handle)) {
+    throw new Error(
+      `invalid args \`handle\` for command \`${command}\`: expected an opaque handle`,
+    );
+  }
+  return handle;
+}
+
+function requireNir1LocalCaller(args: CommandArgs, command: string): string {
+  const callerIdentity = callerIdentityWire(args);
+  if (!callerIdentity) {
+    throw new Error(
+      `IPC_NIR1_LOCAL_CALLER_IDENTITY_REQUIRED: main-issued caller identity is missing for ${command}`,
+    );
+  }
+  return callerIdentity;
+}
+
+/** Main's verdict sidecar; never a renderer value (DR-DD1B-5). */
+function requireNir1LocalMainKeyVerdict(
+  args: CommandArgs,
+): Nir1LocalMainKeyVerdict {
+  const command = "nir1_local_generation_start";
+  const value = (args as Record<PropertyKey, unknown>)[
+    NIR1_LOCAL_MAIN_KEY_VERDICT
+  ];
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(
+      `IPC_NIR1_LOCAL_KEY_VERDICT_REQUIRED: Main's key verdict is missing for ${command}`,
+    );
+  }
+  const verdict = value as Record<string, unknown>;
+  requireExactKeys(verdict, ["endpointId", "keyVerdict"], command);
+  const keyVerdict = verdict.keyVerdict;
+  if (
+    keyVerdict !== "absent" &&
+    keyVerdict !== "present" &&
+    keyVerdict !== "check-failed"
+  ) {
+    throw new Error(
+      `IPC_NIR1_LOCAL_KEY_VERDICT_REQUIRED: Main's key verdict is malformed for ${command}`,
+    );
+  }
+  return {
+    endpointId: requireNir1LocalId(verdict, "endpointId", command),
+    keyVerdict,
+  };
+}
+
+/** Exact keys of a Native answer; an unknown one is an invalid result. */
+function requireNir1LocalResultKeys(
+  result: CommandArgs,
+  allowedKeys: readonly string[],
+  command: string,
+): void {
+  for (const key of Object.keys(result)) {
+    if (!allowedKeys.includes(key)) {
+      throw nir1LocalResultError(
+        command,
+        `unknown field ${JSON.stringify(key.slice(0, 64))}`,
+      );
+    }
+  }
+}
+
+function nir1LocalResultError(command: string, detail: string): Error {
+  return new Error(`${nir1LocalResultRejectionPrefix(command)} ${detail}`);
+}
+
+function nir1LocalResultRejectionPrefix(command: string): string {
+  return `invalid result for command \`${command}\`:`;
+}
+
+/** Whether `error` is Main's refusal of Native's answer to `command`. */
+export function isNir1LocalResultRejection(
+  command: Nir1LocalGenerationCommand,
+  error: string,
+): boolean {
+  return error.startsWith(nir1LocalResultRejectionPrefix(command));
+}
+
+function nir1LocalResultRecord(raw: string, command: string): CommandArgs {
+  let value: unknown;
+  try {
+    value = parseWire(raw);
+  } catch {
+    // An answer that is not JSON is the same refusal as a malformed one, so
+    // Main stops what Native may have started (DR-DD1B-16).
+    throw nir1LocalResultError(command, "not JSON");
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw nir1LocalResultError(command, "expected an object");
+  }
+  return value as CommandArgs;
+}
+
+function nir1LocalReason(result: CommandArgs, command: string): string {
+  const reason = result.reason;
+  if (
+    typeof reason !== "string" ||
+    !(NIR1_LOCAL_REFUSAL_REASONS as readonly string[]).includes(reason)
+  ) {
+    throw nir1LocalResultError(command, "reason");
+  }
+  return reason;
+}
+
+/** `{status:"refused"|"unavailable", reason}` with a closed reason. */
+function nir1LocalRefusalResult(
+  result: CommandArgs,
+  status: "refused" | "unavailable",
+  command: string,
+): { status: typeof status; reason: string } | null {
+  if (result.status !== status) return null;
+  requireNir1LocalResultKeys(result, ["status", "reason"], command);
+  return { status, reason: nir1LocalReason(result, command) };
+}
+
+function nir1LocalClosedWord(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    (NIR1_LOCAL_CLOSED_WORD.test(value) || NIR1_LOCAL_CLOSED_CODE.test(value))
+  );
+}
+
+/** The value Main's gate answers instead of Native (DR-DD1B-3). */
+export function nir1LocalRefusalValue(
+  command: Nir1LocalGenerationCommand,
+  reason: Nir1LocalRefusalReason,
+): { status: "unavailable" | "refused"; reason: Nir1LocalRefusalReason } {
+  return {
+    status:
+      command === "nir1_local_generation_start" ? "unavailable" : "refused",
+    reason,
+  };
+}
+
+export function requireNir1LocalGenerationStartIntent(args: CommandArgs): {
+  purpose: Nir1LocalPurpose;
+  conversationId: string;
+  sceneId: string;
+} {
+  const command = "nir1_local_generation_start";
+  requireExactKeys(args, ["purpose", "conversationId", "sceneId"], command);
+  return {
+    purpose: requireNir1LocalPurpose(args, command),
+    conversationId: requireNir1LocalId(args, "conversationId", command),
+    sceneId: requireNir1LocalId(args, "sceneId", command),
+  };
+}
+
+function parseNir1LocalStartResult(raw: string): unknown {
+  const command = "nir1_local_generation_start";
+  const result = nir1LocalResultRecord(raw, command);
+  const refused = nir1LocalRefusalResult(result, "unavailable", command);
+  if (refused) return refused;
+  if (result.status !== "started") {
+    throw nir1LocalResultError(command, "status");
+  }
+  requireNir1LocalResultKeys(result, ["status", "handle"], command);
+  if (
+    typeof result.handle !== "string" ||
+    !NIR1_LOCAL_HANDLE.test(result.handle)
+  ) {
+    throw nir1LocalResultError(command, "handle");
+  }
+  return { status: "started", handle: result.handle };
+}
+
+function parseNir1LocalContinueResult(raw: string): unknown {
+  const command = "nir1_local_generation_continue";
+  const result = nir1LocalResultRecord(raw, command);
+  const refused = nir1LocalRefusalResult(result, "refused", command);
+  if (refused) return refused;
+  if (result.status !== "ok") throw nir1LocalResultError(command, "status");
+  requireNir1LocalResultKeys(
+    result,
+    ["status", "text", "thinking", "state", "reason", "drained"],
+    command,
+  );
+  const { text, thinking, state, reason, drained } = result;
+  if (
+    typeof text !== "string" ||
+    typeof thinking !== "string" ||
+    utf8Bytes(text) > NIR1_LOCAL_CONTINUE_MAX_BYTES ||
+    utf8Bytes(thinking) > NIR1_LOCAL_CONTINUE_MAX_BYTES
+  ) {
+    throw nir1LocalResultError(command, "delta");
+  }
+  if (
+    typeof state !== "string" ||
+    !(NIR1_LOCAL_RUN_STATES as readonly string[]).includes(state)
+  ) {
+    throw nir1LocalResultError(command, "state");
+  }
+  if (reason !== undefined && !nir1LocalClosedWord(reason)) {
+    throw nir1LocalResultError(command, "reason");
+  }
+  if (typeof drained !== "boolean") {
+    throw nir1LocalResultError(command, "drained");
+  }
+  return {
+    status: "ok",
+    text,
+    thinking,
+    state,
+    ...(reason === undefined ? {} : { reason }),
+    drained,
+  };
+}
+
+function parseNir1LocalCancelResult(raw: string): unknown {
+  const command = "nir1_local_generation_cancel";
+  const result = nir1LocalResultRecord(raw, command);
+  const refused = nir1LocalRefusalResult(result, "refused", command);
+  if (refused) return refused;
+  if (result.status !== "ok") throw nir1LocalResultError(command, "status");
+  requireNir1LocalResultKeys(result, ["status"], command);
+  return { status: "ok" };
+}
+
+function nir1LocalConversationView(
+  value: unknown,
+  command: string,
+  purpose?: Nir1LocalPurpose,
+): unknown {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw nir1LocalResultError(command, "conversation");
+  }
+  const view = value as CommandArgs;
+  requireNir1LocalResultKeys(view, ["conversationId", "displayName"], command);
+  const id = view.conversationId;
+  const match =
+    typeof id === "string" ? NIR1_LOCAL_CONVERSATION_ID.exec(id) : null;
+  if (!match || (purpose !== undefined && match[1] !== purpose)) {
+    throw nir1LocalResultError(command, "conversationId");
+  }
+  const displayName = view.displayName;
+  if (
+    displayName === null ||
+    typeof displayName !== "object" ||
+    Array.isArray(displayName)
+  ) {
+    throw nir1LocalResultError(command, "displayName");
+  }
+  const name = displayName as CommandArgs;
+  requireNir1LocalResultKeys(name, ["purpose", "createdAt"], command);
+  if (name.purpose !== match[1]) {
+    throw nir1LocalResultError(command, "displayName.purpose");
+  }
+  const createdAt = name.createdAt;
+  if (
+    createdAt !== null &&
+    (typeof createdAt !== "string" || !NIR1_LOCAL_RFC3339.test(createdAt))
+  ) {
+    throw nir1LocalResultError(command, "displayName.createdAt");
+  }
+  return {
+    conversationId: id,
+    displayName: { purpose: name.purpose, createdAt },
+  };
+}
+
+function parseNir1LocalCreateResult(
+  raw: string,
+  purpose: Nir1LocalPurpose,
+): unknown {
+  const command = "nir1_local_conversation_create";
+  const result = nir1LocalResultRecord(raw, command);
+  const refused = nir1LocalRefusalResult(result, "refused", command);
+  if (refused) return refused;
+  if (result.status !== "created") {
+    throw nir1LocalResultError(command, "status");
+  }
+  const { status: _status, ...view } = result;
+  return {
+    status: "created",
+    ...(nir1LocalConversationView(view, command, purpose) as object),
+  };
+}
+
+function parseNir1LocalListResult(raw: string): unknown {
+  const command = "nir1_local_conversation_list";
+  const result = nir1LocalResultRecord(raw, command);
+  const refused = nir1LocalRefusalResult(result, "refused", command);
+  if (refused) return refused;
+  if (result.status !== "ok") throw nir1LocalResultError(command, "status");
+  requireNir1LocalResultKeys(
+    result,
+    ["status", "conversations", "truncated"],
+    command,
+  );
+  const { conversations, truncated } = result;
+  if (
+    !Array.isArray(conversations) ||
+    conversations.length > NIR1_LOCAL_LIST_LIMIT
+  ) {
+    throw nir1LocalResultError(command, "conversations");
+  }
+  if (typeof truncated !== "boolean") {
+    throw nir1LocalResultError(command, "truncated");
+  }
+  return {
+    status: "ok",
+    conversations: conversations.map((view) =>
+      nir1LocalConversationView(view, command),
+    ),
+    truncated,
+  };
+}
+
+export function requireNir1LocalConversationReadRequest(args: CommandArgs): {
+  conversationId: string;
+  offset: number;
+  limit: number;
+} {
+  const command = "nir1_local_conversation_read";
+  requireExactKeys(args, ["conversationId", "offset", "limit"], command);
+  const offset = requireSafeInteger(args, "offset", command);
+  const limit = requireSafeInteger(args, "limit", command);
+  if (offset < 0 || offset > NIR1_LOCAL_MAX_OFFSET) {
+    throw new Error(
+      `invalid args \`offset\` for command \`${command}\`: expected 0 to ${NIR1_LOCAL_MAX_OFFSET}`,
+    );
+  }
+  if (limit < 1 || limit > NIR1_LOCAL_READ_MAX_LIMIT) {
+    throw new Error(
+      `invalid args \`limit\` for command \`${command}\`: expected 1 to ${NIR1_LOCAL_READ_MAX_LIMIT}`,
+    );
+  }
+  return {
+    conversationId: requireNir1LocalId(args, "conversationId", command),
+    offset,
+    limit,
+  };
+}
+
+function parseNir1LocalReadResult(
+  raw: string,
+  request: { readonly limit: number },
+): unknown {
+  const command = "nir1_local_conversation_read";
+  const result = nir1LocalResultRecord(raw, command);
+  const refused = nir1LocalRefusalResult(result, "refused", command);
+  if (refused) return refused;
+  if (result.status !== "ok") throw nir1LocalResultError(command, "status");
+  requireNir1LocalResultKeys(
+    result,
+    ["status", "purpose", "rows", "total", "truncated"],
+    command,
+  );
+  const { purpose, rows, total, truncated } = result;
+  if (purpose !== "writing" && purpose !== "review") {
+    throw nir1LocalResultError(command, "purpose");
+  }
+  if (!Array.isArray(rows) || rows.length > request.limit) {
+    throw nir1LocalResultError(command, "rows");
+  }
+  if (
+    typeof total !== "number" ||
+    !Number.isSafeInteger(total) ||
+    total < 0 ||
+    typeof truncated !== "boolean"
+  ) {
+    throw nir1LocalResultError(command, "page");
+  }
+  let pageBytes = 0;
+  const checkedRows = rows.map((value) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+      throw nir1LocalResultError(command, "row");
+    }
+    const row = value as CommandArgs;
+    requireNir1LocalResultKeys(
+      row,
+      [
+        "messageId",
+        "kind",
+        "createdAtMs",
+        "text",
+        "thinking",
+        "attemptStatus",
+        "unavailable",
+      ],
+      command,
+    );
+    if (
+      typeof row.messageId !== "string" ||
+      row.messageId.length === 0 ||
+      utf8Bytes(row.messageId) > NIR1_LOCAL_MAX_ID_BYTES ||
+      (row.kind !== "input" && row.kind !== "output") ||
+      typeof row.createdAtMs !== "number" ||
+      !Number.isSafeInteger(row.createdAtMs)
+    ) {
+      throw nir1LocalResultError(command, "row");
+    }
+    if (row.unavailable !== undefined) {
+      // A row of stage (a) or (b) that failed its verification: no content.
+      if (
+        !nir1LocalClosedWord(row.unavailable) ||
+        row.text !== undefined ||
+        row.thinking !== undefined ||
+        row.attemptStatus !== undefined
+      ) {
+        throw nir1LocalResultError(command, "row.unavailable");
+      }
+    } else if (typeof row.text !== "string") {
+      throw nir1LocalResultError(command, "row.text");
+    }
+    if (
+      row.attemptStatus !== undefined &&
+      !nir1LocalClosedWord(row.attemptStatus)
+    ) {
+      throw nir1LocalResultError(command, "row.attemptStatus");
+    }
+    // `thinking` is an output's verified `thinking_blocks` (an array) only.
+    if (
+      row.thinking !== undefined &&
+      (row.kind !== "output" || !Array.isArray(row.thinking))
+    ) {
+      throw nir1LocalResultError(command, "row.thinking");
+    }
+    pageBytes +=
+      (typeof row.text === "string" ? utf8Bytes(row.text) : 0) +
+      (row.thinking === undefined
+        ? 0
+        : utf8Bytes(JSON.stringify(row.thinking)));
+    if (pageBytes > NIR1_LOCAL_READ_PAGE_BYTES) {
+      throw nir1LocalResultError(command, "page bytes");
+    }
+    // Only the known fields leave, rebuilt.
+    return {
+      messageId: row.messageId,
+      kind: row.kind,
+      createdAtMs: row.createdAtMs,
+      ...(row.text === undefined ? {} : { text: row.text }),
+      ...(row.thinking === undefined ? {} : { thinking: row.thinking }),
+      ...(row.attemptStatus === undefined
+        ? {}
+        : { attemptStatus: row.attemptStatus }),
+      ...(row.unavailable === undefined
+        ? {}
+        : { unavailable: row.unavailable }),
+    };
+  });
+  return { status: "ok", purpose, rows: checkedRows, total, truncated };
+}
+
+// ── DA-2b typed writers (NIR-1 DA-2b ST4-A, DR-DA2-50..53) ──────────────
+// Main re-validates every request before Native: exact keys, id lengths,
+// array sizes, enums and integer ranges (the same bounds as grimodex-db's
+// `chat_typed_writes`, `revision_writes` and `impact_review_baselines`).
+
+const D2B_MAX_ID_LENGTH = 256;
+const D2B_MAX_PATH_LENGTH = 4096;
+// Not a K3/2 threshold: one atomic deletion of a user message and every
+// later message of its session (DR-DA2-56).
+const D2B_MAX_MESSAGE_IDS = 10_000;
+// The longest renderer key a refusal message names (DR-DA2-56).
+const D2B_MAX_ECHOED_KEY_LENGTH = 64;
+const D2B_MAX_TITLE_LENGTH = 4096;
+const D2B_MAX_RECORD_IDS = 64;
+const D2B_MAX_KEEP_COUNT = 100_000;
+const D2B_MAX_HASH_LENGTH = 64;
+const D2B_MAX_SNAPSHOT_JSON_BYTES = 16 * 1024 * 1024;
+const D2B_RECORD_METADATA_KEYS = [
+  "extractedCodex",
+  "extractedSnippets",
+  "insertedToEditor",
+] as const;
+const D2B_REVISION_ENTITY_TYPES = [
+  "scene",
+  "note",
+  "codex_entry",
+  "snippet",
+] as const;
+
+function requireD2bPayload(
+  args: CommandArgs,
+  keys: readonly string[],
+  command: string,
+): CommandArgs {
+  requireExactKeys(args, ["payload"], command);
+  const payload = requireRecord(args, "payload", command);
+  requireExactKeys(payload, keys, command);
+  return payload;
+}
+
+function requireD2bId(
+  record: CommandArgs,
+  key: string,
+  command: string,
+): string {
+  const value = requireNonEmptyString(record, key, command);
+  if (value.length > D2B_MAX_ID_LENGTH) {
+    throw new Error(
+      `invalid args \`${key}\` for command \`${command}\`: expected at most ${D2B_MAX_ID_LENGTH} characters`,
+    );
+  }
+  return value;
+}
+
+function requireD2bIdArray(
+  record: CommandArgs,
+  key: string,
+  command: string,
+  min: number,
+  max: number,
+): string[] {
+  const values = requireArray(record, key, command);
+  if (values.length < min || values.length > max) {
+    throw new Error(
+      `invalid args \`${key}\` for command \`${command}\`: expected ${min} to ${max} ids`,
+    );
+  }
+  return values.map((value, index) =>
+    requireD2bId({ [`${key}[${index}]`]: value }, `${key}[${index}]`, command),
+  );
+}
+
+function requireD2bWorkspacePath(record: CommandArgs, command: string): string {
+  const value = requireNonEmptyString(record, "expectedWorkspacePath", command);
+  if (value.length > D2B_MAX_PATH_LENGTH) {
+    throw new Error(
+      `invalid args \`expectedWorkspacePath\` for command \`${command}\`: expected at most ${D2B_MAX_PATH_LENGTH} characters`,
+    );
+  }
+  return value;
+}
+
+function requireD2bEnum<T extends string>(
+  record: CommandArgs,
+  key: string,
+  allowed: readonly T[],
+  command: string,
+): T {
+  const value = requireString(record, key, command);
+  if (!(allowed as readonly string[]).includes(value)) {
+    throw new Error(
+      `invalid args \`${key}\` for command \`${command}\`: expected one of ${allowed.join(", ")}`,
+    );
+  }
+  return value as T;
+}
+
+function requireChatMessagesDeletePayload(args: CommandArgs): CommandArgs {
+  const command = "chat_messages_delete";
+  const payload = requireD2bPayload(
+    args,
+    ["expectedWorkspacePath", "projectId", "sessionId", "messageIds"],
+    command,
+  );
+  return {
+    expectedWorkspacePath: requireD2bWorkspacePath(payload, command),
+    projectId: requireD2bId(payload, "projectId", command),
+    sessionId: requireD2bId(payload, "sessionId", command),
+    messageIds: requireD2bIdArray(
+      payload,
+      "messageIds",
+      command,
+      1,
+      D2B_MAX_MESSAGE_IDS,
+    ),
+  };
+}
+
+function requireChatSessionDeletePayload(args: CommandArgs): CommandArgs {
+  const command = "chat_session_delete";
+  const payload = requireD2bPayload(
+    args,
+    ["expectedWorkspacePath", "projectId", "sessionId"],
+    command,
+  );
+  return {
+    expectedWorkspacePath: requireD2bWorkspacePath(payload, command),
+    projectId: requireD2bId(payload, "projectId", command),
+    sessionId: requireD2bId(payload, "sessionId", command),
+  };
+}
+
+function requireChatProjectHistoryClearPayload(args: CommandArgs): CommandArgs {
+  const command = "chat_project_history_clear";
+  const payload = requireD2bPayload(
+    args,
+    ["expectedWorkspacePath", "projectId"],
+    command,
+  );
+  return {
+    expectedWorkspacePath: requireD2bWorkspacePath(payload, command),
+    projectId: requireD2bId(payload, "projectId", command),
+  };
+}
+
+function requireChatSessionRenamePayload(args: CommandArgs): CommandArgs {
+  const command = "chat_session_rename";
+  const payload = requireD2bPayload(
+    args,
+    ["expectedWorkspacePath", "projectId", "sessionId", "title"],
+    command,
+  );
+  const title = requireString(payload, "title", command);
+  if (title.length > D2B_MAX_TITLE_LENGTH) {
+    throw new Error(
+      `invalid args \`title\` for command \`${command}\`: expected at most ${D2B_MAX_TITLE_LENGTH} characters`,
+    );
+  }
+  return {
+    expectedWorkspacePath: requireD2bWorkspacePath(payload, command),
+    projectId: requireD2bId(payload, "projectId", command),
+    sessionId: requireD2bId(payload, "sessionId", command),
+    title,
+  };
+}
+
+function requireChatMessageMetadataRecordPayload(
+  args: CommandArgs,
+): CommandArgs {
+  const command = "chat_message_metadata_record";
+  const payload = requireD2bPayload(
+    args,
+    ["expectedWorkspacePath", "projectId", "messageId", "patch"],
+    command,
+  );
+  const patch = requireRecord(payload, "patch", command);
+  const keys = Object.keys(patch);
+  for (const key of keys) {
+    if (!(D2B_RECORD_METADATA_KEYS as readonly string[]).includes(key)) {
+      // The same typed reason Native gives (CW condition 2). The renderer's
+      // key is echoed only up to a bound.
+      const shown =
+        key.length > D2B_MAX_ECHOED_KEY_LENGTH
+          ? `${key.slice(0, D2B_MAX_ECHOED_KEY_LENGTH)}…`
+          : key;
+      throw new Error(
+        `CHAT_WRITE_REFUSED:metadata-key-not-allowed (invalid args \`patch.${shown}\` for command \`${command}\`)`,
+      );
+    }
+  }
+  if (keys.length === 0) {
+    throw new Error(
+      `invalid args \`patch\` for command \`${command}\`: expected at least one record key`,
+    );
+  }
+  const validated: CommandArgs = {};
+  for (const key of keys) {
+    validated[key] =
+      key === "insertedToEditor"
+        ? requireBoolean(patch, key, command)
+        : requireD2bIdArray(patch, key, command, 0, D2B_MAX_RECORD_IDS);
+  }
+  return {
+    expectedWorkspacePath: requireD2bWorkspacePath(payload, command),
+    projectId: requireD2bId(payload, "projectId", command),
+    messageId: requireD2bId(payload, "messageId", command),
+    patch: validated,
+  };
+}
+
+function requireRevisionCreatePayload(args: CommandArgs): CommandArgs {
+  const command = "revision_create";
+  const payload = requireD2bPayload(
+    args,
+    ["projectId", "entityType", "entityId", "content", "snapshotType"],
+    command,
+  );
+  return {
+    projectId: requireD2bId(payload, "projectId", command),
+    entityType: requireD2bEnum(
+      payload,
+      "entityType",
+      D2B_REVISION_ENTITY_TYPES,
+      command,
+    ),
+    entityId: requireD2bId(payload, "entityId", command),
+    content: requireString(payload, "content", command),
+    snapshotType: requireD2bEnum(
+      payload,
+      "snapshotType",
+      ["auto", "manual"] as const,
+      command,
+    ),
+  };
+}
+
+function requireRevisionPrunePayload(args: CommandArgs): CommandArgs {
+  const command = "revision_prune";
+  const payload = requireD2bPayload(
+    args,
+    ["projectId", "entityType", "entityId", "keepCount"],
+    command,
+  );
+  const keepCount = requireSafeInteger(payload, "keepCount", command);
+  if (keepCount < 0 || keepCount > D2B_MAX_KEEP_COUNT) {
+    throw new Error(
+      `invalid args \`keepCount\` for command \`${command}\`: expected 0 to ${D2B_MAX_KEEP_COUNT}`,
+    );
+  }
+  return {
+    projectId: requireD2bId(payload, "projectId", command),
+    entityType: requireD2bEnum(
+      payload,
+      "entityType",
+      D2B_REVISION_ENTITY_TYPES,
+      command,
+    ),
+    entityId: requireD2bId(payload, "entityId", command),
+    keepCount,
+  };
+}
+
+function requireProjectSnapshotDeletePayload(args: CommandArgs): CommandArgs {
+  const command = "project_snapshot_delete";
+  const payload = requireD2bPayload(args, ["projectId", "snapshotId"], command);
+  return {
+    projectId: requireD2bId(payload, "projectId", command),
+    snapshotId: requireD2bId(payload, "snapshotId", command),
+  };
+}
+
+function requireImpactReviewBaselineUpdateVisibilityPayload(
+  args: CommandArgs,
+): CommandArgs {
+  const command = "impact_review_baseline_update_visibility";
+  const payload = requireD2bPayload(
+    args,
+    [
+      "projectId",
+      "entryId",
+      "expectedContentHash",
+      "snapshotJson",
+      "contentHash",
+    ],
+    command,
+  );
+  const snapshotJson = requireString(payload, "snapshotJson", command);
+  if (
+    new TextEncoder().encode(snapshotJson).byteLength >
+    D2B_MAX_SNAPSHOT_JSON_BYTES
+  ) {
+    throw new Error(
+      `invalid args \`snapshotJson\` for command \`${command}\`: expected at most ${D2B_MAX_SNAPSHOT_JSON_BYTES} bytes`,
+    );
+  }
+  const hash = (key: string): string => {
+    const value = requireNonEmptyString(payload, key, command);
+    if (value.length > D2B_MAX_HASH_LENGTH) {
+      throw new Error(
+        `invalid args \`${key}\` for command \`${command}\`: expected at most ${D2B_MAX_HASH_LENGTH} characters`,
+      );
+    }
+    return value;
+  };
+  return {
+    projectId: requireD2bId(payload, "projectId", command),
+    entryId: requireD2bId(payload, "entryId", command),
+    expectedContentHash: hash("expectedContentHash"),
+    snapshotJson,
+    contentHash: hash("contentHash"),
+  };
+}
+
 /** napi 実装済みコマンドの明示写像（Phase 3 の各バッチで追加）。 */
 export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   db_execute: {
@@ -7482,6 +9963,105 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b.narrativeRuntimePolicySet,
           "narrativeRuntimePolicySet",
         )(requireNarrativeRuntimePolicySetPayload(a)),
+      ),
+  },
+  // DA-2b typed writers (DR-DA2-50..53): `internal` in the D2a route ledger.
+  chat_messages_delete: {
+    run: async (b, a) =>
+      parseWire(
+        await callPublicationEntry1(
+          requireNapiMethod(b, b.chatMessagesDelete, "chatMessagesDelete"),
+          requireChatMessagesDeletePayload(a),
+          callerIdentityWire(a),
+        ),
+      ),
+  },
+  chat_session_delete: {
+    run: async (b, a) =>
+      parseWire(
+        await callPublicationEntry1(
+          requireNapiMethod(b, b.chatSessionDelete, "chatSessionDelete"),
+          requireChatSessionDeletePayload(a),
+          callerIdentityWire(a),
+        ),
+      ),
+  },
+  chat_project_history_clear: {
+    run: async (b, a) =>
+      parseWire(
+        await callPublicationEntry1(
+          requireNapiMethod(
+            b,
+            b.chatProjectHistoryClear,
+            "chatProjectHistoryClear",
+          ),
+          requireChatProjectHistoryClearPayload(a),
+          callerIdentityWire(a),
+        ),
+      ),
+  },
+  chat_session_rename: {
+    run: async (b, a) =>
+      parseWire(
+        await callPublicationEntry1(
+          requireNapiMethod(b, b.chatSessionRename, "chatSessionRename"),
+          requireChatSessionRenamePayload(a),
+          callerIdentityWire(a),
+        ),
+      ),
+  },
+  chat_message_metadata_record: {
+    run: async (b, a) =>
+      parseWire(
+        await callPublicationEntry1(
+          requireNapiMethod(
+            b,
+            b.chatMessageMetadataRecord,
+            "chatMessageMetadataRecord",
+          ),
+          requireChatMessageMetadataRecordPayload(a),
+          callerIdentityWire(a),
+        ),
+      ),
+  },
+  revision_create: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.revisionCreate,
+          "revisionCreate",
+        )(requireRevisionCreatePayload(a)),
+      ),
+  },
+  revision_prune: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.revisionPrune,
+          "revisionPrune",
+        )(requireRevisionPrunePayload(a)),
+      ),
+  },
+  project_snapshot_delete: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.projectSnapshotDelete,
+          "projectSnapshotDelete",
+        )(requireProjectSnapshotDeletePayload(a)),
+      ),
+  },
+  impact_review_baseline_update_visibility: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.impactReviewBaselineUpdateVisibility,
+          "impactReviewBaselineUpdateVisibility",
+        )(requireImpactReviewBaselineUpdateVisibilityPayload(a)),
       ),
   },
   editor_sticky_list: {
@@ -8020,9 +10600,9 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   save_global_settings: {
     // Tauri の unit 返りコマンドは null を resolve する（ワイヤ同形）
     run: async (b, a) => {
-      await b.saveGlobalSettings(
-        requirePresent(a, "settings", "save_global_settings"),
-      );
+      const settings = requirePresent(a, "settings", "save_global_settings");
+      await assertAgentSettingChangesValid(b, settings);
+      await b.saveGlobalSettings(settings);
       return null;
     },
   },
@@ -8136,18 +10716,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     },
   },
   ai_audit_append_batch: {
-    run: async (b, a) =>
-      parseWire(
-        await b.aiAuditAppendBatch(
-          requireNonEmptyString(
-            a,
-            "expectedWorkspacePath",
-            "ai_audit_append_batch",
-          ),
-          requireAiAuditProjectId(a, "ai_audit_append_batch"),
-          requireAiAuditEvents(a),
-        ),
-      ),
+    run: (b, a) => runAiAuditAppendBatch(b, a),
   },
   ai_audit_read_snapshot: {
     run: async (b, a) =>
@@ -8489,6 +11058,16 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
+  chat_agent_ir_select: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.chatAgentIrSelect,
+          "chatAgentIrSelect",
+        )(requireChatAgentIrSelectRequest(a)),
+      ),
+  },
   related_scenes_continue: {
     run: async (b, a) =>
       parseWire(
@@ -8589,6 +11168,16 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       );
     },
   },
+  nir1_change_review_read: {
+    run: async (b, a) =>
+      parseWire(
+        await callPublicationEntry1(
+          requireNapiMethod(b, b.nir1ChangeReviewRead, "nir1ChangeReviewRead"),
+          requireNir1ChangeReviewReadRequest(a),
+          callerIdentityWire(a),
+        ),
+      ),
+  },
   nir1_entity_relation_revision_read: {
     run: async (b, a) =>
       parseWire(
@@ -8599,6 +11188,20 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
             "nir1EntityRelationRevisionRead",
           ),
           requireNir1EntityRelationRevisionReadRequest(a),
+          callerIdentityWire(a),
+        ),
+      ),
+  },
+  nir1_entity_relation_approved_codex_filter: {
+    run: async (b, a) =>
+      parseWire(
+        await callPublicationEntry1(
+          requireNapiMethod(
+            b,
+            b.nir1EntityRelationApprovedCodexFilter,
+            "nir1EntityRelationApprovedCodexFilter",
+          ),
+          requireNir1EntityRelationApprovedCodexFilterRequest(a),
           callerIdentityWire(a),
         ),
       ),
@@ -8709,6 +11312,34 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
             a,
             "narrative_scene_body_declaration_state",
           ),
+          callerIdentityWire(a),
+        ),
+      ),
+  },
+  narrative_scope_project_default_read: {
+    run: async (b, a) =>
+      parseWire(
+        await callPublicationEntry1(
+          requireNapiMethod(
+            b,
+            b.narrativeScopeProjectDefaultRead,
+            "narrativeScopeProjectDefaultRead",
+          ),
+          requireScopeProjectDefaultReadRequest(a),
+          callerIdentityWire(a),
+        ),
+      ),
+  },
+  narrative_scope_project_default_update: {
+    run: async (b, a) =>
+      parseWire(
+        await callPublicationEntry1(
+          requireNapiMethod(
+            b,
+            b.narrativeScopeProjectDefaultUpdate,
+            "narrativeScopeProjectDefaultUpdate",
+          ),
+          requireScopeProjectDefaultUpdateRequest(a),
           callerIdentityWire(a),
         ),
       ),
@@ -9094,6 +11725,111 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         await b.plotThreadListLinks(
           requireString(a, "projectId", "plot_thread_list_links"),
         ),
+      ),
+  },
+  identity_correction_rule_create: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.identityCorrectionRuleCreate,
+          "identityCorrectionRuleCreate",
+        )(
+          requireIdentityCorrectionWritePayload(
+            a,
+            "identity_correction_rule_create",
+          ),
+        ),
+      ),
+  },
+  identity_correction_rule_supersede: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.identityCorrectionRuleSupersede,
+          "identityCorrectionRuleSupersede",
+        )(
+          requireNonEmptyString(
+            a,
+            "previousRevisionId",
+            "identity_correction_rule_supersede",
+          ),
+          requireIdentityCorrectionWritePayload(
+            a,
+            "identity_correction_rule_supersede",
+          ),
+        ),
+      ),
+  },
+  identity_correction_rule_retire: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.identityCorrectionRuleRetire,
+          "identityCorrectionRuleRetire",
+        )(
+          requireIdentityCorrectionWritePayload(
+            a,
+            "identity_correction_rule_retire",
+          ),
+        ),
+      ),
+  },
+  identity_correction_rules_list: {
+    run: async (b, a) => {
+      requireExactKeys(a, ["projectId"], "identity_correction_rules_list");
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.identityCorrectionRulesList,
+          "identityCorrectionRulesList",
+        )(
+          requireNonEmptyString(
+            a,
+            "projectId",
+            "identity_correction_rules_list",
+          ),
+        ),
+      );
+    },
+  },
+  identity_correction_resolve_surfaces: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.identityCorrectionResolveSurfaces,
+          "identityCorrectionResolveSurfaces",
+        )(
+          requireNonEmptyString(
+            a,
+            "projectId",
+            "identity_correction_resolve_surfaces",
+          ),
+          requireIdentityCorrectionSurfaceInputs(a),
+        ),
+      ),
+  },
+  identity_correction_extraction_apply: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.identityCorrectionExtractionApply,
+          "identityCorrectionExtractionApply",
+        )(requireIdentityCorrectionExtractionApply(a)),
+      ),
+  },
+  identity_correction_rule_reapply: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.identityCorrectionRuleReapply,
+          "identityCorrectionRuleReapply",
+        )(requireIdentityCorrectionRuleReapply(a)),
       ),
   },
   // foreshadow 20 コマンド（Phase 3 バッチ1 — grimodex-db::foreshadow を Tauri と
@@ -9733,6 +12469,31 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       );
     },
   },
+  narrative_extraction_resolve_codex_catalog_revision: {
+    run: async (b, a) => {
+      const [payload, workspaceBinding] =
+        requireResolveCodexCatalogRevisionArgs(a);
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeExtractionResolveCodexCatalogRevision,
+          "narrativeExtractionResolveCodexCatalogRevision",
+        )(payload, workspaceBinding),
+      );
+    },
+  },
+  narrative_extraction_codex_carryover_source: {
+    run: async (b, a) => {
+      const [payload, workspaceBinding] = requireCodexCarryoverSourceArgs(a);
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeExtractionCodexCarryoverSource,
+          "narrativeExtractionCodexCarryoverSource",
+        )(payload, workspaceBinding),
+      );
+    },
+  },
   narrative_extraction_get_run: {
     run: async (b, a) =>
       parseWire(
@@ -9771,6 +12532,36 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b.narrativeExtractionListChronicleTaskResumeCandidates,
           "narrativeExtractionListChronicleTaskResumeCandidates",
         )(requireChronicleTaskResumeCandidatesPayload(a)),
+      ),
+  },
+  narrative_extraction_list_scene_proposals: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeExtractionListSceneProposals,
+          "narrativeExtractionListSceneProposals",
+        )(
+          requireProposalPagePayload(
+            a,
+            "narrative_extraction_list_scene_proposals",
+          ),
+        ),
+      ),
+  },
+  narrative_extraction_list_redecidable_proposals: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeExtractionListRedecidableProposals,
+          "narrativeExtractionListRedecidableProposals",
+        )(
+          requireProposalPagePayload(
+            a,
+            "narrative_extraction_list_redecidable_proposals",
+          ),
+        ),
       ),
   },
   narrative_extraction_cancel_run: {
@@ -9889,6 +12680,32 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         ),
       ),
   },
+  narrative_extraction_chronicle_bulk_approve: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeExtractionChronicleBulkApprove,
+          "narrativeExtractionChronicleBulkApprove",
+        )(
+          requireRecord(
+            a,
+            "payload",
+            "narrative_extraction_chronicle_bulk_approve",
+          ),
+        ),
+      ),
+  },
+  narrative_extraction_reapprove_applied_proposals: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeExtractionReapproveAppliedProposals,
+          "narrativeExtractionReapproveAppliedProposals",
+        )(requireReapproveAppliedProposalsPayload(a)),
+      ),
+  },
   narrative_extraction_revise_and_decide: {
     run: async (b, a) =>
       parseWire(
@@ -10004,6 +12821,36 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b.narrativeMaintenanceInboxList,
           "narrativeMaintenanceInboxList",
         )(requireNarrativeMaintenanceInboxListPayload(a)),
+      ),
+  },
+  narrative_maintenance_health_summary: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeMaintenanceHealthSummary,
+          "narrativeMaintenanceHealthSummary",
+        )(requireNarrativeMaintenanceHealthSummaryPayload(a)),
+      ),
+  },
+  narrative_maintenance_stale_proposal_count: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeMaintenanceStaleProposalCount,
+          "narrativeMaintenanceStaleProposalCount",
+        )(requireNarrativeMaintenanceStaleProposalCountPayload(a)),
+      ),
+  },
+  narrative_maintenance_stale_proposal_scenes: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.narrativeMaintenanceStaleProposalScenes,
+          "narrativeMaintenanceStaleProposalScenes",
+        )(requireNarrativeMaintenanceStaleProposalScenesPayload(a)),
       ),
   },
   // Gate C2 Run Kind Policy: the five named operations replacing the old
@@ -10317,6 +13164,95 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       return parseCancelCurrentChatInputReceipt(parseWire(raw), submission);
     },
   },
+  // NIR-1 local generation（DD-1b、DR-DD1B-2）。どれも Main が発行した caller
+  // identity を要し、Main の gate（`nir1LocalGeneration.ts`）と D2a の
+  // `nir1-restricted-only` を通った後にだけ届く。start の key の判定は Main の
+  // symbol sidecar だけから取る。
+  nir1_local_generation_start: {
+    run: async (b, a) => {
+      const intent = requireNir1LocalGenerationStartIntent(a);
+      const verdict = requireNir1LocalMainKeyVerdict(a);
+      const callerIdentity = requireNir1LocalCaller(
+        a,
+        "nir1_local_generation_start",
+      );
+      const raw = await requireNapiMethod(
+        b,
+        b.nir1LocalGenerationStart,
+        "nir1LocalGenerationStart",
+      )(intent, verdict, callerIdentity);
+      return parseNir1LocalStartResult(raw);
+    },
+  },
+  nir1_local_generation_continue: {
+    run: async (b, a) => {
+      const command = "nir1_local_generation_continue";
+      const handle = requireNir1LocalHandle(a, command);
+      const callerIdentity = requireNir1LocalCaller(a, command);
+      const raw = await requireNapiMethod(
+        b,
+        b.nir1LocalGenerationContinue,
+        "nir1LocalGenerationContinue",
+      )({ handle }, callerIdentity);
+      return parseNir1LocalContinueResult(raw);
+    },
+  },
+  nir1_local_generation_cancel: {
+    run: async (b, a) => {
+      const command = "nir1_local_generation_cancel";
+      const handle = requireNir1LocalHandle(a, command);
+      const callerIdentity = requireNir1LocalCaller(a, command);
+      const raw = await requireNapiMethod(
+        b,
+        b.nir1LocalGenerationCancel,
+        "nir1LocalGenerationCancel",
+      )({ handle }, callerIdentity);
+      return parseNir1LocalCancelResult(raw);
+    },
+  },
+  nir1_local_conversation_create: {
+    run: async (b, a) => {
+      const command = "nir1_local_conversation_create";
+      requireExactKeys(a, ["purpose", "sceneId"], command);
+      const purpose = requireNir1LocalPurpose(a, command);
+      const sceneId = requireNir1LocalId(a, "sceneId", command);
+      const callerIdentity = requireNir1LocalCaller(a, command);
+      const raw = await requireNapiMethod(
+        b,
+        b.nir1LocalConversationCreate,
+        "nir1LocalConversationCreate",
+      )({ purpose, sceneId }, callerIdentity);
+      return parseNir1LocalCreateResult(raw, purpose);
+    },
+  },
+  nir1_local_conversation_list: {
+    run: async (b, a) => {
+      const command = "nir1_local_conversation_list";
+      requireExactKeys(a, [], command);
+      const callerIdentity = requireNir1LocalCaller(a, command);
+      const raw = await requireNapiMethod(
+        b,
+        b.nir1LocalConversationList,
+        "nir1LocalConversationList",
+      )(callerIdentity);
+      return parseNir1LocalListResult(raw);
+    },
+  },
+  nir1_local_conversation_read: {
+    run: async (b, a) => {
+      const request = requireNir1LocalConversationReadRequest(a);
+      const callerIdentity = requireNir1LocalCaller(
+        a,
+        "nir1_local_conversation_read",
+      );
+      const raw = await requireNapiMethod(
+        b,
+        b.nir1LocalConversationRead,
+        "nir1LocalConversationRead",
+      )(request, callerIdentity);
+      return parseNir1LocalReadResult(raw, request);
+    },
+  },
   // AI チャット（Phase 3 バッチ3a）。send 系は napi に api キーを持たせない設計:
   // dispatch が getAiSettings で設定を読み、secrets(safeStorage) で実効キーを解決し、
   // 同じ settings スナップショットを第2引数、平文キーを第3引数で注入する。
@@ -10448,8 +13384,21 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "send_agent_message",
       );
       const response = parseWire(await sendAgentMessage(a, settings, apiKey));
+      let authorityArgs = a;
+      if (d.recordLegacyAgentResponse) {
+        // Match Native apply_provider_override using the settings captured for this send.
+        const model =
+          typeof a.model === "string" && a.model !== ""
+            ? a.model
+            : settings && typeof settings === "object" && "model" in settings
+              ? settings.model
+              : undefined;
+        if (!(await d.recordLegacyAgentResponse(a, response, model)))
+          return response;
+        authorityArgs = { ...a, model };
+      }
       return d.issueAgentAuthorityCapabilities
-        ? d.issueAgentAuthorityCapabilities(a, response)
+        ? d.issueAgentAuthorityCapabilities(authorityArgs, response)
         : response;
     },
   },
@@ -10562,8 +13511,11 @@ async function resolvePostEffectAiSnapshot(
  * TOCTOU で「read#1 の provider のキーが read#2 の endpoint へ」流れる事故を防ぐ）。
  * secrets 不在は構成エラーとして明示。キー未設定時は resolveApiKeyForRequest が Tauri と
  * 同じ `No API key configured for <provider>` を throw する。
+ *
+ * MP-3b（DR-MP3-13）: Main の agent 送信も、この関数を共有する（再実装しない。
+ * 設定を 1 回だけ読む規則はここにしかない）。
  */
-async function resolveRequiredAiKeyAndSettings(
+export async function resolveRequiredAiKeyAndSettings(
   backend: NapiBackendLike,
   args: CommandArgs,
   deps: DispatchDeps,
@@ -10776,6 +13728,24 @@ export const SHELL_COMMAND_NAMES: readonly string[] = [
   // Mozkey IbG: official GitHub Release selection, checksum verification,
   // and native installer launch are owned by one stateful main manager.
   "mozkey_download_and_install",
+  // DA-2 (DR-DA2-9, DR-DA2-16): processed by Electron main itself before the
+  // profile gate's invoke check, never forwarded to Native. Both answer
+  // closed codes only.
+  PROFILE_ACTIVATION_REQUEST_COMMAND,
+  PROFILE_EGRESS_STATUS_COMMAND,
+  // PUB-G #36 (DR-PUBG-36-1): the renderer's "has unsaved edits" flag for
+  // the fatal-exit confirmation. Main-local; never reaches Native.
+  REPORT_UNSAVED_EDITS_COMMAND,
+  // モデル能力の registry の写し（PR-C2、Q17）: 採用済みの写し（cache、無ければ同梱）を返す読み取り
+  // 専用の 1 本。main の常駐 manager が持ち、Native へは行かない。取得を始める command は無い。
+  MODEL_CAPABILITY_SNAPSHOT_COMMAND,
+  // Mastra agent turn (MP-3b, DR-MP3-4): a start that settles when the turn
+  // does, and its cancel. Both are Main-owned; the route is closed in every
+  // product launch (`mastraAgentTurnGate.ts`) and never reaches Native.
+  MASTRA_AGENT_TURN_START_COMMAND,
+  MASTRA_AGENT_TURN_CANCEL_COMMAND,
+  // MP-5a: renderer answers one Main-owned UI-tool question.
+  MASTRA_AGENT_TURN_ANSWER_COMMAND,
 ];
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -10797,6 +13767,12 @@ export interface DispatchDeps {
    * 呼出元以外のZustand storeにも即時反映するために使う。
    */
   broadcast?: (channel: string, payload: unknown) => void;
+  /** Only the legacy send records before Main considers issuing tool capabilities. */
+  recordLegacyAgentResponse?: (
+    args: CommandArgs,
+    response: unknown,
+    model: unknown,
+  ) => Promise<boolean>;
   /** Main-owned, turn-scoped capabilities are issued only by Electron main. */
   issueAgentAuthorityCapabilities?: (
     args: CommandArgs,

@@ -7,6 +7,7 @@ import type {
 } from "@tiptap/pm/state";
 import type { EditorView } from "@tiptap/pm/view";
 import { debugLog, errorDetail } from "@/lib/debugLog";
+import { HISTORY_RESET_META } from "../document/historyReset";
 import { reorderUiKey } from "./reorderUiKey";
 
 const TAG = "reorderHistory";
@@ -34,6 +35,19 @@ export function beginReorderHistorySession(
 export function hasActiveReorderHistorySession(state: EditorState): boolean {
   const ui = reorderUiKey.getState(state) as ReorderUiStateSlice | undefined;
   return ui?.historySession != null;
+}
+
+/**
+ * 押下中に分割の相手の本文が届いた（記録を空にする差し替え）ら、起点をその本文へ
+ * 置き換える。押した時点の起点のままだと、離した時の積み直しに相手の文が入り、undo で
+ * 消える。それより前に入れ替えた分は元に戻せなくなる。
+ */
+export function rebaseReorderHistorySession(
+  session: ReorderHistorySession | null,
+  tr: Transaction,
+): ReorderHistorySession | null {
+  if (!session || !tr.getMeta(HISTORY_RESET_META)) return session;
+  return { beforeDoc: tr.doc, selectionBookmark: tr.selection.getBookmark() };
 }
 
 /** 進行中セッションがあるとき、入替え tr を履歴から除外する。 */

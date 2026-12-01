@@ -65,7 +65,7 @@ const ADDON = path.join(
   "grimodex-node.node",
 );
 const require = createRequire(import.meta.url);
-type NativeBackendInstance = NapiBackendLike & Record<string, any>;
+type NativeBackendInstance = NapiBackendLike;
 const { Backend: NativeBackend } = require(ADDON) as {
   Backend: new (appData: string) => NativeBackendInstance;
 };
@@ -122,6 +122,12 @@ interface Rig {
     ReturnType<(typeof import("./profileEgress.js"))["createProfileEgressGate"]>
   >;
   open: boolean;
+  /**
+   * The activation through Main's product path (DA-2): the entry is opened
+   * the way the journey seam opens it, then preview → approved dialog →
+   * issue → consume → stages 2 to 7. Resolves when `activated`.
+   */
+  activate: () => Promise<void>;
   nativeDbExecute: NapiBackendLike["dbExecute"];
   /** Straight into Native, for reading back what a route wrote. */
   nativeForeshadowAnchors: (sceneId: string) => Promise<string>;
@@ -147,10 +153,10 @@ async function startMain(
       if (options.unavailable && property === "initializeProfileEgress") {
         return undefined;
       }
-      if (options.holdActivation && property === "activateProfileEgress") {
+      if (options.holdActivation && property === "profileActivationCommit") {
         return async () => {
           await options.holdActivation;
-          return target.activateProfileEgress!();
+          return target.profileActivationCommit!();
         };
       }
       const value = Reflect.get(target, property, target);
@@ -159,6 +165,9 @@ async function startMain(
   });
   const { createProfileEgressGate, D2A_OWN_DATA_READ_OPEN } =
     await import("./profileEgress.js");
+  // The same module graph as the gate (the consumed token is per module).
+  const { activateThroughMain } =
+    await import("./profileActivation.test.support.js");
   const { registerEventBus } = await import("./events.js");
   const { registerIpcRouter } = await import("./ipc.js");
   const { IPC } = await import("../shared/ipcContract.js");
@@ -187,6 +196,13 @@ async function startMain(
   return {
     gate,
     open: D2A_OWN_DATA_READ_OPEN,
+    activate: async () => {
+      const result = await activateThroughMain(
+        proxied as NapiBackendLike,
+        gate,
+      );
+      expect(result).toEqual({ status: "activated" });
+    },
     route: (cmd, args, senderId = 7) =>
       handler(sender(senderId), cmd, args ?? {}),
     nativeDbExecute: backend.dbExecute.bind(backend),
@@ -247,7 +263,8 @@ async function seedWorkspace(rig: Rig): Promise<Workspace> {
   const seeded = ok<{ path: string; projectId: string }>(
     await rig.route("seed_sample_workspace", {
       language: "ja",
-      aiPolicy: '{"preset":"full"}',
+      aiPolicy:
+        '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}',
     }),
   );
   ok(await rig.route("open_workspace", { path: seeded.path }));
@@ -513,8 +530,33 @@ function readCalls(ws: Workspace): ReadCall[] {
       args: { payload: { projectId: ws.projectId, requestId: "own-request" } },
     },
     {
+      name: "extraction scene proposals",
+      cmd: "narrative_extraction_list_scene_proposals",
+      args: { payload: { projectId: ws.projectId, sceneId: "no-such-scene" } },
+    },
+    {
+      name: "extraction redecidable proposals",
+      cmd: "narrative_extraction_list_redecidable_proposals",
+      args: { payload: { projectId: ws.projectId } },
+    },
+    {
       name: "maintenance inbox",
       cmd: "narrative_maintenance_inbox_list",
+      args: { payload: { projectId: ws.projectId } },
+    },
+    {
+      name: "maintenance health summary",
+      cmd: "narrative_maintenance_health_summary",
+      args: { payload: { projectId: ws.projectId } },
+    },
+    {
+      name: "stale proposal count",
+      cmd: "narrative_maintenance_stale_proposal_count",
+      args: { payload: { projectId: ws.projectId } },
+    },
+    {
+      name: "stale proposal scenes",
+      cmd: "narrative_maintenance_stale_proposal_scenes",
       args: { payload: { projectId: ws.projectId } },
     },
     {
@@ -717,7 +759,7 @@ describe("own-data-read through the real router, gate and Native", () => {
       sqlPolicy: Record<string, unknown>;
     };
     expect(status.sqlPolicy).toEqual({
-      version: 2,
+      version: 3,
       closedTables: [...NATIVE_CLOSED_TABLES],
       readOpenTables: [...NATIVE_READ_OPEN_TABLES],
       readOpenColumns: NATIVE_READ_OPEN_COLUMNS,
@@ -747,7 +789,7 @@ describe("own-data-read through the real router, gate and Native", () => {
       "the unchanged-data check needs node:sqlite (Node 22.13+)",
     ).not.toBeNull();
 
-    await rig.gate.activateFirstRestrictedPublication!();
+    await rig.activate();
     expect(rig.gate.restricted).toBe(true);
     expect(rig.gate.unavailable).toBe(false);
 
@@ -824,7 +866,7 @@ describe("own-data-read through the real router, gate and Native", () => {
     const appData = newAppData();
     const rig = await startMain(appData);
     await seedWorkspace(rig);
-    await rig.gate.activateFirstRestrictedPublication!();
+    await rig.activate();
     ok(
       await rig.route("db_execute", {
         sql: "INSERT INTO app_settings(key, value) VALUES (?, ?)",
@@ -854,7 +896,7 @@ describe("own-data-read through the real router, gate and Native", () => {
         readOutcome(call, await first.route(call.cmd, call.args)),
       );
     }
-    await first.gate.activateFirstRestrictedPublication!();
+    await first.activate();
     first.exit();
 
     const restarted = await startMain(appData);
@@ -887,7 +929,8 @@ describe("own-data-read through the real router, gate and Native", () => {
     });
     const rig = await startMain(appData, { holdActivation: held });
     const ws = await seedWorkspace(rig);
-    const activation = rig.gate.activateFirstRestrictedPublication!();
+    const activation = rig.activate();
+    await vi.waitFor(() => expect(rig.gate.activating).toBe(true));
     expect(rig.gate.restricted).toBe(true);
     for (const call of readCalls(ws)) {
       expect(
@@ -920,7 +963,7 @@ describe("own-data-read through the real router, gate and Native", () => {
     const appData = newAppData();
     const rig = await startMain(appData);
     await seedWorkspace(rig);
-    await rig.gate.activateFirstRestrictedPublication!();
+    await rig.activate();
     const identity = rig.gate.issueCallerIdentity(7);
     // Skipping Main's classification path: a statement Main classified
     // own-data-read is read-only-checked inside Native.
@@ -955,7 +998,7 @@ describe("own-data-read through the real router, gate and Native", () => {
         "the sample has two foreshadows",
       ).toBeTruthy();
       if (restrict) {
-        await rig.gate.activateFirstRestrictedPublication!();
+        await rig.activate();
         expect(rig.gate.restricted).toBe(true);
       }
       const sceneVersion = (

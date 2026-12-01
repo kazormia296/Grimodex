@@ -43,7 +43,7 @@ import type {
 } from "./api";
 
 const KEY = process.env.OPENROUTER_API_KEY;
-const GEN_MODEL = process.env.OPENROUTER_MODEL ?? "openai/gpt-4o-mini";
+const GEN_MODEL = process.env.OPENROUTER_MODEL ?? "openai/gpt-6-luna";
 const JUDGE_MODEL = process.env.OPENROUTER_JUDGE_MODEL ?? "openai/gpt-4o";
 const ENDPOINT = "https://openrouter.ai/api/v1/chat/completions";
 
@@ -144,7 +144,8 @@ function mkEvent(
     endTime: e.endTime ?? null,
     startMinute: e.startMinute ?? null,
     endMinute: e.endMinute ?? null,
-    startGranularity: e.startGranularity ?? "none",
+    startGranularity:
+      e.startGranularity ?? (e.startTime != null ? "day" : "none"),
     endGranularity: e.endGranularity ?? "none",
     precision: e.precision ?? "exact",
     kind: e.kind ?? "generic",

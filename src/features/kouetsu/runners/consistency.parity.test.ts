@@ -68,18 +68,16 @@ vi.mock("@/features/settings/settingsStore", () => ({
   },
 }));
 vi.mock("@/prompts/index", () => ({
-  getPromptCatalog: () => ({
-    postEffect: {
-      typoSystem: "TYPO",
-      reviewSystem: "REVIEW",
-      consistencySystem:
-        "整合性指示。\n以下の形式の JSON オブジェクトだけを返してください: {}",
-      intraSystem:
-        "シーン内矛盾指示。\n以下の形式の JSON オブジェクトだけを返してください: {}",
-      metaStructureSystem: "META",
-      timelineConsistencySystem: "TIMELINE",
-      intentDriftSystem: "INTENT",
-    },
+  loadPostEffectPrompts: async () => ({
+    typoSystem: "TYPO",
+    reviewSystem: "REVIEW",
+    consistencySystem:
+      "整合性指示。\n以下の形式の JSON オブジェクトだけを返してください: {}",
+    intraSystem:
+      "シーン内矛盾指示。\n以下の形式の JSON オブジェクトだけを返してください: {}",
+    metaStructureSystem: "META",
+    timelineConsistencySystem: "TIMELINE",
+    intentDriftSystem: "INTENT",
   }),
 }));
 vi.mock("@/features/post-effect/consistencyPayloadBuilder", () => ({

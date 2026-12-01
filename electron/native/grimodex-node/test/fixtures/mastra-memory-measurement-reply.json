@@ -1,0 +1,18 @@
+{
+  "response": {
+    "blocks": [
+      {
+        "type": "text",
+        "content": "<observations>\nDate: 2026-05-01\n* 🟡 (09:00) 澪奈と遠矢は潮灯文庫で朝鐘、昼舟、宵灯の順に出来事を記録した。\n</observations>"
+      }
+    ],
+    "stopReason": "end_turn",
+    "inputTokens": 30001,
+    "outputTokens": 115,
+    "cacheReadTokens": 2,
+    "cacheWriteTokens": 1,
+    "citations": [],
+    "cost": null
+  },
+  "providerMs": 7
+}

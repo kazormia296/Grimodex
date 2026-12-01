@@ -25,7 +25,6 @@ import {
   createEditorInputScopeKey,
   waitForForegroundEditorInputReady,
 } from "@/features/editor/editorInputReady";
-import { useSettingsStore } from "@/features/settings/settingsStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useSyncUiScale } from "@/features/workspace/useSyncUiScale";
 import type { RuntimeCapabilities } from "@/runtime/runtimeCapabilities";
@@ -41,12 +40,14 @@ import { discardQuiescenceParticipants } from "@/application/lifecycle/quiescenc
 import { discardQuiescenceProviders } from "@/lib/quiescenceProviders";
 import { hasUnresolvedEditorChanges } from "@/lib/editorQuiescence";
 import { useTranslation } from "react-i18next";
-import i18next from "@/lib/i18n";
+import { changeUiLanguage } from "@/lib/i18n";
 import {
   applyCloseFailureToDialogState,
   classifyCloseFailure,
 } from "@/application/lifecycle/closeFailureClassification";
-import { applyApplicationTheme } from "./applicationTheme";
+import { useApplicationTheme } from "./applicationTheme";
+import { useRootDisplaySettings } from "./rootDisplaySettings";
+import { useUnsavedEditsBootstrap } from "./unsavedEditsBootstrap";
 
 export { applyCloseFailureToDialogState, classifyCloseFailure };
 
@@ -89,12 +90,6 @@ export function ApplicationBootstrapHost({
   );
   const currentProjectId = useProjectStore((state) => state.currentProjectId);
   const tabStateHydrated = useTabStore((state) => state.tabStateHydrated);
-  const attributionOpacity = useSettingsStore((state) =>
-    state.getNumber("display.attributionHighlightOpacity", 10),
-  );
-  const uiFontFamily = useSettingsStore((state) =>
-    state.get("display.uiFontFamily"),
-  );
   const toggleDebugLog = useDebugLogStore((state) => state.toggle);
   const { t } = useTranslation();
   const [closeFailures, setCloseFailures] = useState<ReturnType<
@@ -125,6 +120,7 @@ export function ApplicationBootstrapHost({
   useReleaseNotesGate();
   useExternalMountListener();
   useLicenseStateListener();
+  useUnsavedEditsBootstrap();
 
   const foregroundEditorScopeKey = createEditorInputScopeKey({
     projectId: currentProjectId,
@@ -173,8 +169,7 @@ export function ApplicationBootstrapHost({
   ]);
 
   useEffect(() => {
-    if (i18next.language !== uiLanguage)
-      void i18next.changeLanguage(uiLanguage);
+    void changeUiLanguage(uiLanguage);
   }, [uiLanguage]);
 
   useEffect(() => {
@@ -214,32 +209,9 @@ export function ApplicationBootstrapHost({
     };
   }, []);
 
-  useEffect(
-    () => applyApplicationTheme(theme, colorTheme),
-    [theme, colorTheme],
-  );
+  useApplicationTheme(theme, colorTheme);
 
-  useEffect(() => {
-    if (theme !== "system") return;
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const handler = () => applyApplicationTheme("system", colorTheme);
-    media.addEventListener("change", handler);
-    return () => media.removeEventListener("change", handler);
-  }, [theme, colorTheme]);
-
-  useEffect(() => {
-    document.documentElement.style.setProperty(
-      "--attribution-pct",
-      `${attributionOpacity * 2}%`,
-    );
-  }, [attributionOpacity]);
-
-  useEffect(() => {
-    const html = document.documentElement;
-    const value = uiFontFamily.trim();
-    if (value) html.style.setProperty("--ui-font", value);
-    else html.style.removeProperty("--ui-font");
-  }, [uiFontFamily]);
+  useRootDisplaySettings();
 
   useEffect(() => {
     initialize();

@@ -23,7 +23,9 @@ import {
   buildSynopsisFromContentPromptJa,
   buildSessionTitlePromptJa,
 } from "./ja/chatApi";
-import { JA_POST_EFFECT } from "./ja/postEffect";
+// 校閲(postEffect) の指示文は起動時には読まない（`loadPostEffectPrompts` が使う時に読む）。
+// ここに静的な値の import を足すと、起動時の JS の graph に戻る。
+import type { JA_POST_EFFECT } from "./ja/postEffect";
 import { buildCandidateJudgmentPromptJa } from "./ja/codexJudgment";
 import { buildYomiEstimationPromptJa } from "./ja/codexYomi";
 import { EN_CHAT_SYSTEM } from "./en/chatSystem";
@@ -50,7 +52,6 @@ import {
   buildSynopsisFromContentPromptEn,
   buildSessionTitlePromptEn,
 } from "./en/chatApi";
-import { EN_POST_EFFECT } from "./en/postEffect";
 
 const JA_CATALOG = {
   chatSystem: JA_CHAT_SYSTEM,
@@ -91,9 +92,6 @@ const JA_CATALOG = {
   codexYomi: {
     buildYomiEstimationPrompt: buildYomiEstimationPromptJa,
   },
-  // ja/en の postEffect は `as const` で互いに異なる文字列リテラル型になるため、
-  // string 値へ widen してどちらの言語セットも代入可能にする (中身は不変)。
-  postEffect: JA_POST_EFFECT as PostEffectPrompts,
 };
 
 /** postEffect の各 system prompt を string 値に widen した形 (ja/en 共通)。 */
@@ -101,9 +99,8 @@ export type PostEffectPrompts = { [K in keyof typeof JA_POST_EFFECT]: string };
 
 export type PromptCatalog = typeof JA_CATALOG;
 
-// 完全な英語カタログ。チャット/Beat/インライン AI/伏線/chatApi/agentControl/
-// 校閲(postEffect) を英語版に差し替える。typo カテゴリは英語向け(spelling/
-// grammar/punctuation)を ja の5種に union 済 (Rust allow-list / FE TypoCategory)。
+// 完全な英語カタログ。チャット/Beat/インライン AI/伏線/chatApi/agentControl を
+// 英語版に差し替える（校閲(postEffect) は `loadPostEffectPrompts`）。
 const EN_CATALOG: PromptCatalog = {
   chatSystem: EN_CHAT_SYSTEM,
   agentControl: EN_AGENT_CONTROL,
@@ -143,7 +140,6 @@ const EN_CATALOG: PromptCatalog = {
   codexYomi: {
     buildYomiEstimationPrompt: buildYomiEstimationPromptEn,
   },
-  postEffect: EN_POST_EFFECT,
 };
 
 const _warned = new Set<string>();
@@ -156,4 +152,19 @@ export function getPromptCatalog(lang: PromptLang | string): PromptCatalog {
     _warned.add(lang);
   }
   return JA_CATALOG;
+}
+
+/**
+ * 校閲(postEffect) の指示文を、使う時に読む。言語の選び方は `getPromptCatalog` と同じ。
+ * typo カテゴリは英語向け(spelling/grammar/punctuation)を ja の5種に union 済
+ * (Rust allow-list / FE TypoCategory)。
+ */
+export async function loadPostEffectPrompts(
+  lang: PromptLang | string,
+): Promise<PostEffectPrompts> {
+  if (getPromptCatalog(lang) === EN_CATALOG) {
+    return (await import("./en/postEffect")).EN_POST_EFFECT;
+  }
+  // ja/en は `as const` で互いに異なる文字列リテラル型になるため、string へ widen する。
+  return (await import("./ja/postEffect")).JA_POST_EFFECT as PostEffectPrompts;
 }

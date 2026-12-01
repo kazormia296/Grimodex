@@ -172,18 +172,24 @@ fn shape_populated_v40_workspace(conn: &rusqlite::Connection) -> anyhow::Result<
 #[test]
 fn previous_release_shaped_database_migrates_and_preserves_rows() {
     assert_eq!(
-        LAST_PUBLIC_RELEASE_SCHEMA_VERSION, 2,
-        "the published v2.0.10 fixture must remain the public migration floor"
+        SCHEMA_VERSION, 51,
+        "Gate C1 migration target was SCHEMA 22; later schemas through 51 migrate on top -- this guard exists so the next schema bump revisits this fixture too"
     );
     assert_eq!(
-        SCHEMA_VERSION, 43,
-        "Gate C1 migration target was SCHEMA 22; SCHEMA 23-43 (Gate C2/D1/C2A/NIR-1/NIR-1 current Human capture/retirement/Decision lookup indexes/Scene body declaration columns) \
-         migrate further on top -- this guard exists so the next schema bump \
-         revisits this fixture too"
+        LAST_PUBLIC_RELEASE_SCHEMA_VERSION, 2,
+        "the published v2.0.10 fixture must remain the public migration floor"
     );
     let workspace = temp_workspace("release-shaped");
     let db_path = seed_previous_release_workspace(&workspace);
     assert_previous_release_fixture_shape(&db_path);
+
+    rusqlite::Connection::open(&db_path)
+        .expect("open schema 2")
+        .execute(
+            "INSERT INTO events(id, project_id) VALUES ('ced-undated', ?1)",
+            [release_schema_fixture::PROJECT_ID],
+        )
+        .expect("seed an undated release event");
 
     let outcome =
         migration_supervisor::open_or_migrate_workspace_db(&workspace).expect("shadow migrate");
@@ -224,7 +230,71 @@ fn previous_release_shaped_database_migrates_and_preserves_rows() {
     );
     assert_eq!(manifest["targetSchemaVersion"], Value::from(SCHEMA_VERSION));
 
+    let live = rusqlite::Connection::open(&db_path).expect("open migrated release DB");
+    let repaired: bool = live
+        .query_row(
+            "SELECT e.start_time > 42 AND e.start_granularity = 'day' AND e.precision = 'unknown'
+           FROM events e JOIN chronicle_date_migration_events m
+             ON (e.project_id, e.id) = (m.project_id, m.event_id)
+          WHERE e.id = 'ced-undated'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("the public upgrade recorded the repaired event");
+    assert!(repaired);
+    assert!(grimodex_core::workspace_schema::has_chronicle_date_migration_marker(&live).unwrap());
     assert_release_fixture_rows(&db_path);
+    assert_release_scope_vocabulary_without_default(&db_path);
+}
+
+/// SDEF/1 A6 (R13, R15): an upgrade from the last public release gives every
+/// existing project the main-line vocabulary when its registry is first
+/// created, keeps its Scenes `legacy-absent`, and gives no project a default.
+fn assert_release_scope_vocabulary_without_default(db_path: &std::path::Path) {
+    let conn = rusqlite::Connection::open(db_path).expect("open migrated fixture");
+    for project in [
+        release_schema_fixture::PROJECT_ID,
+        release_schema_fixture::SECOND_PROJECT_ID,
+    ] {
+        let refs: (String, String, String) = conn
+            .query_row(
+                "SELECT timeline_refs_json, worldline_refs_json, narrative_layer_refs_json
+                   FROM narrative_scope_registries WHERE project_id = ?1",
+                [project],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("registry row");
+        assert_eq!(
+            refs,
+            (
+                "[\"timeline:main\"]".to_string(),
+                "[\"worldline:prime\"]".to_string(),
+                "[\"layer:manuscript\"]".to_string()
+            ),
+            "{project}"
+        );
+    }
+    for scene in [
+        release_schema_fixture::SCENE_ID,
+        release_schema_fixture::SECOND_SCENE_ID,
+    ] {
+        let marker: String = conn
+            .query_row(
+                "SELECT compatibility_marker FROM narrative_scene_scope_bindings WHERE scene_id = ?1",
+                [scene],
+                |row| row.get(0),
+            )
+            .expect("binding row");
+        assert_eq!(marker, "legacy-absent", "{scene}");
+    }
+    let defaults: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM narrative_scope_project_defaults",
+            [],
+            |row| row.get(0),
+        )
+        .expect("default table");
+    assert_eq!(defaults, 0, "no project gets a default");
 }
 
 #[test]

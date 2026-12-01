@@ -1,10 +1,11 @@
-import { Extension } from "@tiptap/core";
+import { Extension, type Editor } from "@tiptap/core";
 import { Plugin } from "@tiptap/pm/state";
 import type { EditorState } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import type { EditorView } from "@tiptap/pm/view";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { getCurrentProjectLanguage } from "@/features/project/projectStore";
+import { isEditorLockedByInlineAiPeer } from "../inlineAi/inlineAiPeerGuard";
 import type { ReorderGranularity, ReorderUnit } from "./types";
 import {
   flatRangeToPm,
@@ -52,6 +53,7 @@ import { reorderUiKey } from "./reorderUiKey";
 import {
   beginReorderHistorySession,
   commitReorderHistorySession,
+  rebaseReorderHistorySession,
   stampReorderHistoryExclusion,
   type ReorderHistorySession,
 } from "./reorderHistorySession";
@@ -473,6 +475,7 @@ function startUnitDrag(
   blockPos: number,
   units0: ReorderUnit[],
   startSlot: number,
+  editor?: Editor,
 ): void {
   const n = units0.length;
   let order = identityOrder(n);
@@ -484,7 +487,10 @@ function startUnitDrag(
   });
 
   const move = (ev: MouseEvent) => {
-    if (useReorderModifierStore.getState().mode !== "altShift") {
+    if (
+      useReorderModifierStore.getState().mode !== "altShift" ||
+      isEditorLockedByInlineAiPeer(editor)
+    ) {
       end();
       return;
     }
@@ -526,8 +532,10 @@ function startUnitDrag(
 function tryStartUnitDragFromMouse(
   view: EditorView,
   event: MouseEvent,
+  editor: Editor,
 ): boolean {
   if (useReorderModifierStore.getState().mode !== "altShift") return false;
+  if (isEditorLockedByInlineAiPeer(editor)) return false;
   const info = view.posAtCoords({ left: event.clientX, top: event.clientY });
   if (!info) return false;
   const $pos = view.state.doc.resolve(info.pos);
@@ -542,7 +550,7 @@ function tryStartUnitDragFromMouse(
   const flatOffset = pmPosToFlatOffset(resolved.flat, info.pos);
   const startSlot = findUnitIndexAtFlatOffset(units0, flatOffset);
   event.preventDefault();
-  startUnitDrag(view, resolved.pos, units0, startSlot);
+  startUnitDrag(view, resolved.pos, units0, startSlot, editor);
   return true;
 }
 
@@ -578,17 +586,21 @@ function beginHistorySessionIfNeeded(view: EditorView): void {
 function onModifierModeChange(
   view: EditorView,
   mode: ReorderModifierMode,
+  editor: Editor,
 ): void {
   const language = getCurrentProjectLanguage();
   const granularity = effectiveGranularity(view.state, language);
   const prevSession = reorderUiKey.getState(view.state)?.historySession ?? null;
+  const peerLocked = isEditorLockedByInlineAiPeer(editor);
 
   if (mode === "altShift") {
-    if (view.hasFocus()) beginHistorySessionIfNeeded(view);
+    if (!peerLocked && view.hasFocus()) beginHistorySessionIfNeeded(view);
     const freeze = captureSegmentFreeze(view.state, granularity, language);
     dispatchUiMeta(view, { refresh: true, freeze });
   } else {
-    if (prevSession) commitReorderHistorySession(view, prevSession);
+    if (prevSession && !peerLocked) {
+      commitReorderHistorySession(view, prevSession);
+    }
     dispatchUiMeta(view, { refresh: true, freeze: null, historySession: null });
   }
   refreshDecorations(view);
@@ -606,12 +618,16 @@ export const ReorderInteractionExtension = Extension.create({
     useReorderModifierStore
       .getState()
       .setGranularity(readReorderGranularity(this.editor.state));
-    if (useReorderModifierStore.getState().mode === "altShift") {
+    if (
+      useReorderModifierStore.getState().mode === "altShift" &&
+      !isEditorLockedByInlineAiPeer(this.editor)
+    ) {
       beginHistorySessionIfNeeded(this.editor.view);
     }
   },
 
   addProseMirrorPlugins() {
+    const { editor } = this;
     return [
       new Plugin<UiPluginState>({
         key: reorderUiKey,
@@ -651,10 +667,12 @@ export const ReorderInteractionExtension = Extension.create({
               meta && "drag" in meta ? (meta.drag ?? null) : prev.drag;
             let freeze =
               meta && "freeze" in meta ? (meta.freeze ?? null) : prev.freeze;
-            const historySession =
+            const historySession = rebaseReorderHistorySession(
               meta && "historySession" in meta
                 ? (meta.historySession ?? null)
-                : prev.historySession;
+                : prev.historySession,
+              tr,
+            );
 
             if (mode !== "altShift") {
               freeze = null;
@@ -733,7 +751,7 @@ export const ReorderInteractionExtension = Extension.create({
           // まま握りつぶされる不具合があった）。
           const unsub = useReorderModifierStore.subscribe((state, prev) => {
             if (state.mode !== prev.mode) {
-              onModifierModeChange(editorView, state.mode);
+              onModifierModeChange(editorView, state.mode, editor);
             }
           });
           return {
@@ -766,7 +784,11 @@ export const ReorderInteractionExtension = Extension.create({
           },
           handleDOMEvents: {
             mousedown(view, event) {
-              return tryStartUnitDragFromMouse(view, event as MouseEvent);
+              return tryStartUnitDragFromMouse(
+                view,
+                event as MouseEvent,
+                editor,
+              );
             },
           },
         },
