@@ -4653,6 +4653,89 @@ describe("useChatStore", () => {
         },
       );
 
+      it("sends no title when the provider changes while the turn is saving", async () => {
+        const saving = deferred<ChatMessage>();
+        mockAddMessage.mockImplementationOnce(() => saving.promise);
+        const { send, first } = await startPendingTurn();
+        changeSettings({ thinkingEnabled: false });
+        first.resolve(textReply("返答"));
+        await vi.waitFor(() => expect(mockAddMessage).toHaveBeenCalledOnce());
+        changeSettings({ provider: "anthropic" });
+        saving.resolve(msg1);
+        await send;
+
+        expect(stored().map((row) => row.role)).toEqual(["user", "assistant"]);
+        expect(mockGenerateSessionTitle).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ["keeps the previous reply when a changed model cuts it short", false],
+        ["replaces the previous reply when it arrived in full", true],
+      ])("regeneration %s", async (_label, complete) => {
+        useChatStore.setState({ messages: [msg1, msg2] });
+        const first = deferred<AgentReply>();
+        mockSendAgentMessage.mockImplementationOnce(() => first.promise);
+        const run = useChatStore.getState().regenerate(msg2.id);
+        await vi.waitFor(
+          () => expect(mockSendAgentMessage).toHaveBeenCalledOnce(),
+          { timeout: 10_000 },
+        );
+        vi.mocked(chatApi.deleteMessage).mockClear();
+        // 途中で止まる回は、tool が終わった直後にモデルが変わる。
+        const unsubscribe = useChatStore.subscribe((state) => {
+          if (!state.messages.at(-1)?.metadata?.includes("search_codex"))
+            return;
+          unsubscribe();
+          changeSettings({ model: "openrouter/openai/gpt-5.2" });
+        });
+        try {
+          if (complete) {
+            changeSettings({ model: "openrouter/openai/gpt-5.2" });
+            first.resolve(textReply("新しい返答"));
+          } else {
+            first.resolve({
+              blocks: [
+                { type: "text", content: "途中の返答" },
+                ...toolReply.blocks,
+              ],
+              stopReason: "tool_use",
+            });
+          }
+          await run;
+        } finally {
+          unsubscribe();
+        }
+
+        expect(mockSendAgentMessage).toHaveBeenCalledOnce();
+        const reply = stored().find((row) => row.role === "assistant");
+        expect(reply?.content).toBe(complete ? "新しい返答" : "途中の返答");
+        expect(reply?.metadata.includes('"stopped":true')).toBe(!complete);
+        expect(
+          vi.mocked(chatApi.deleteMessage).mock.calls.map((call) => call[0]),
+        ).toEqual(complete ? [msg2.id] : []);
+      });
+
+      it("does not mark the turn stopped after its save failed", async () => {
+        mockAddMessage.mockImplementation(async (_session, role) => {
+          if (role === "assistant") throw new Error("disk full");
+          return msg1;
+        });
+        try {
+          const { send, first } = await startPendingTurn();
+          changeSettings({ model: "openrouter/openai/gpt-5.2" });
+          first.resolve(textReply("返答"));
+          await send.catch(() => undefined);
+
+          const assistant = useChatStore
+            .getState()
+            .messages.find((message) => message.role === "assistant");
+          expect(assistant?.metadata ?? "").not.toContain('"stopped"');
+        } finally {
+          mockAddMessage.mockImplementation(async () => msg1);
+          __discardPendingCompletedChatTurnsForTests();
+        }
+      });
+
       it("stores nothing when the active conversation changes", async () => {
         const { send, first } = await startPendingTurn();
         useChatStore.setState({ activeSessionId: "session-other" });

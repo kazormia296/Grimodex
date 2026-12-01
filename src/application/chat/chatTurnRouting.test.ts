@@ -23,13 +23,13 @@ const SENT: AiSettings = {
 
 function captureSend() {
   return {
-    captured: captureAgentPreflightAuthority(),
-    capturedRouteKey: resolvedChatTurnRouteAuthorityKey(
+    preflightAuthority: captureAgentPreflightAuthority(),
+    turnRouteAuthorityKey: resolvedChatTurnRouteAuthorityKey(
       resolveCurrentChatTurnPolicy({ agentMode: true, ragEnabled: false })
         .route,
     ),
-    agentMode: true,
-    ragEnabled: false,
+    agentModeForThisSend: true,
+    capturedRagEnabled: false,
   };
 }
 

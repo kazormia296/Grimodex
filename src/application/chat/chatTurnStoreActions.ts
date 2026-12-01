@@ -266,7 +266,6 @@ function createChatTurnStoreActions(
         capturedMessages,
         initialMessages,
         replacementAssistantMessageId,
-        preflightAuthority,
         agentModeForThisSend,
         turnAgentToolsSnapshot,
         effectiveSceneId,
@@ -329,22 +328,13 @@ function createChatTurnStoreActions(
         capturedWorkspaceIsCurrent() && capturedProjectIsCurrent();
       const capturedConversationIsCurrent = (): boolean =>
         isTurnConversationCurrent(get(), getCurrentProjectId, {
-          turnProjectId,
+          ...preflight,
           turnSessionId,
-          chatScope,
-          scopeAnchorId,
-          threadFocusOverride,
-          effectiveSceneId,
-          activeSceneId,
         });
+      const sendConditionIsCurrent = (): boolean =>
+        isTurnSendConditionUnchanged(preflight);
       const capturedChatAuthorityIsCurrent = (): boolean =>
-        capturedConversationIsCurrent() &&
-        isTurnSendConditionUnchanged({
-          captured: preflightAuthority,
-          capturedRouteKey: turnRouteAuthorityKey,
-          agentMode: agentModeForThisSend,
-          ragEnabled: capturedRagEnabled,
-        });
+        capturedConversationIsCurrent() && sendConditionIsCurrent();
       let mastraTurnAdmitted = false;
       const capturedTurnAuthorityIsCurrent = (): boolean =>
         mastraTurnAdmitted && transportStarted
@@ -680,14 +670,20 @@ function createChatTurnStoreActions(
           capturedConversationIsCurrent() &&
           !isAiFeatureBlockedByPolicy("chat") &&
           !isWriteRestrictedByLicense();
+        // 条件が変わった回は、返答が最後まで届いたときだけ元の返答を置き換える。
+        let replaceAfterConditionChange = false;
         const commitAgentReplacement = (): Promise<void> =>
           commitAssistantReplacement(
-            () => capturedTurnAuthorityIsCurrent() || mayStoreReceivedTurn(),
+            () =>
+              capturedTurnAuthorityIsCurrent() ||
+              (replaceAfterConditionChange && mayStoreReceivedTurn()),
           );
         const finalizeStoppedAgentTurnAfterTransport = (): Promise<boolean> =>
           recovery.finalizeStoppedAgentTurnAfterTransport({
+            // 保存を始めた後の失敗では、停止の扱いで保存し直さない。
             canFinalize: () =>
-              canFinalizeStoppedAgentTurn() || mayStoreReceivedTurn(),
+              canFinalizeStoppedAgentTurn() ||
+              (sendControl.phase !== "persisting" && mayStoreReceivedTurn()),
             get,
             set,
             assistantMessageId: assistantMsg.id,
@@ -1209,6 +1205,8 @@ function createChatTurnStoreActions(
             );
             return await assistantRow.settleAbandoned(currentAgentModel);
           }
+          replaceAfterConditionChange =
+            sendConditionLost && agentLoopResult.stoppedReason !== "aborted";
 
           const reason = agentContinuationReason(
             {
@@ -1317,7 +1315,10 @@ function createChatTurnStoreActions(
             finalize: async () =>
               recovery.finalizeAgentTurn({
                 // 条件が変わった回は、題の自動生成を新しい接続先へ送らない。
-                generateTitle: !sendConditionLost,
+                // 保存の間に条件が変わった場合も送らない（Mastra は自分の判定）。
+                generateTitle:
+                  !sendConditionLost &&
+                  (mastraTurnAdmitted || sendConditionIsCurrent()),
                 sessionId: sessionIdForPersist,
                 lastMessage: lastMsg,
                 previousMessages: prevMessages,

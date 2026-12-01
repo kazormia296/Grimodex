@@ -378,12 +378,14 @@ const canonicalJson = (value: unknown): string =>
  * 変化は（後で足す項目も含めて）不一致になる。
  */
 export function isTurnSendConditionUnchanged(input: {
-  captured: AgentPreflightAuthority;
-  capturedRouteKey: string | null;
-  agentMode: boolean;
-  ragEnabled: boolean;
+  preflightAuthority: AgentPreflightAuthority;
+  turnRouteAuthorityKey: string | null;
+  agentModeForThisSend: boolean;
+  capturedRagEnabled: boolean;
 }): boolean {
-  const sent = JSON.parse(input.captured.settings) as AiSettings | null;
+  const sent = JSON.parse(
+    input.preflightAuthority.settings,
+  ) as AiSettings | null;
   const pinned: TurnPinnedAiSettings | undefined = sent
     ? {
         thinkingEnabled: sent.thinkingEnabled,
@@ -393,21 +395,21 @@ export function isTurnSendConditionUnchanged(input: {
   const current = captureAgentPreflightAuthority();
   const now = JSON.parse(current.settings) as AiSettings | null;
   const sameSettings = isSameAgentPreflightAuthority(
-    { ...input.captured, settings: canonicalJson(sent) },
+    { ...input.preflightAuthority, settings: canonicalJson(sent) },
     { ...current, settings: canonicalJson(now && { ...now, ...pinned }) },
   );
   if (!sameSettings) return false;
   const routeKey = (key: string | null): string =>
     canonicalJson(key === null ? null : JSON.parse(key));
   const { route } = resolveChatTurnRoutePolicy({
-    agentMode: input.agentMode,
-    ragEnabled: input.ragEnabled,
+    agentMode: input.agentModeForThisSend,
+    ragEnabled: input.capturedRagEnabled,
     resolveRouteForSurface: (surface) =>
       resolveCurrentPreflightRoute(surface, pinned),
   });
   return (
     routeKey(resolvedChatTurnRouteAuthorityKey(route)) ===
-    routeKey(input.capturedRouteKey)
+    routeKey(input.turnRouteAuthorityKey)
   );
 }
 
