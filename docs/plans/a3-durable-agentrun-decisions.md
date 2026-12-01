@@ -260,7 +260,7 @@
   - batch の tool の結果がすべてそろった時点。
   - ask_user の保留を開いた時点。
 - **書けなかったとき**：
-  - 台帳を書けなければ、その応答の変更系の tool を実行しない。読む tool は実行してよい。Run は `resumable` を偽にする。
+  - 台帳を書けなければ、その応答の変更系の tool を実行しない。読む tool は実行してよい。Run は `resumable` を偽にする（Run が `running`・`waiting_user`・`waiting_approval` の間だけ。DR-A3-25）。
     - 台帳の無い変更系の実行は、二重の書込みの元になるため。
   - checkpoint を書けなければ、`resumable` を偽にし、生成は止めない。
 - **生成の途中で落ちたとき**：
@@ -631,7 +631,7 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
   - 記録の側が行う（DR-A3-4）。Gate A は `updateToolCall` だけを呼ぶ。
   - 置き場所は、legacy の `send_agent_message` の応答を受ける閉包（`ipc.ts`）。capability を発行する関数の中には置かない（Mastra の経路も通る）。
   - capability の発行より前に、応答 1 つを 1 tx で追記する。
-  - 追記に失敗した応答には capability を発行せず、Run の `resumable` を偽にする。capability の無い agent の書換えを main と Native が拒むことは、Mastra の担当がコードで確かめた（正直な画面の経路）。
+  - 追記に失敗した応答には capability を発行せず、Run の `resumable` を偽にする（Run が `running`・`waiting_user`・`waiting_approval` の間だけ。DR-A3-25）。capability の無い agent の書換えを main と Native が拒むことは、Mastra の担当がコードで確かめた（正直な画面の経路）。
   - 下位の agent（research）の呼出しは台帳に入れない。その `executionId` は `audit_execution_ids` に足す。
 - **Stop と中断**：
   - 作者の Stop は `cancelled`（`user_stop`）。project の切替の確認で止める場合も、今の「停止」と同じ扱いにする（画面の PR で利用者に見せる）。
@@ -674,7 +674,7 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
 - version は module が Run ごとに持ち、状態を変える呼出しを Run ごとの列で直列にする。port の呼出しも同じ列を通り、`transact` の中からは同じ Run に限る。
 - `resolveRun` が `recorded` を返すのは、Run が `running`・`waiting_user`・`waiting_approval` のときだけ。取得済みの `transact` も、実行する時点で対応と状態を確かめ直す。
 - `finalizing` の Run を中断するときは、保存の読み手の結果を証拠にする（DR-A3-11）。両方の行がそろっていれば予定の終端に進める。読み手が無いか失敗したら未完とする。
-- 空の ID の呼出しは台帳から除き、Run を再開不可にする（DR-A3-23 の訂正）。追記に失敗した応答は `marked_not_resumable` か `failed` で、呼び手は capability を出さない。
+- 空の ID の呼出しは台帳から除き、Run を再開不可にする（DR-A3-23 の訂正。Run が `running`・`waiting_user`・`waiting_approval` の間だけ。DR-A3-25）。追記に失敗した応答は `marked_not_resumable` か `failed` で、呼び手は capability を出さない。
 - workspace の切替は `interruptForSwitch` → `forgetAll`。`interruptForSwitch` は新しい受付を閉じ、進行中の呼出しを待ってから非終端の Run を中断する（「中断してから閉じる」順だと、間に始まった Run が残るため）。`interruptAll`・`interruptSender` は同じ workspace の中で使う。どれも中断できなかった Run の ID を返す。
 - `transact` の中で列を通らない port の呼出しは 1 回だけ（2 回目と、`op` の後の処理からの呼出しは拒む）。`executionId` の対応は、その応答の書込みがすべて成功してから `resolveRun` で引ける。
 - **4c の legacy 応答の接続（2026-11-30）**：Main の `send_agent_message` は記録を使うとき、Native の応答の tool 呼出しを順にまとめ、記録が成功した後に従来の capability を発行する。記録の失敗時も provider の返答は画面に戻す。research の呼出しは監査用の execution ID を記録する。製品の Main は門を閉じて渡す。Run の開始と終端の通知、切替・終了時の中断と回収は次の接続範囲。
@@ -683,6 +683,18 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
   - 記録の呼出しの例外を呼び手が捕まえ、会話の保存と生成を止めないこと。
   - 中断できなかった Run が残るときの owner の lock の扱い。
   - 保存の読み手（`readTurnPersistence`）の実装。
+
+### DR-A3-25 遅れて届いた応答と、別の Run との `executionId` の衝突の扱い（2026-12-02）
+
+要件と合格条件の形で書く（DR-A3-24 の `recordResponse` の規則の補足。担当の技術判断で、保存の範囲・schema・IPC の公開形は変えない）。
+
+- **active の間だけ書く**：Run が `running`・`waiting_user`・`waiting_approval` のどれでもない間（`interrupted`・`finalizing`・終端）は、`recordResponse` はその応答を台帳に追記せず、再開不可の印も付けない。tool 付きの応答には `failed` を返し、呼び手は capability を出さない。tool の無い応答は今まで通り（監査の記録だけ）。
+  - 合格条件：中断または `finalizing` の後に届いた tool 付きの応答で、Native の追記も印も呼ばれず `failed`。追記の途中で Run が active でなくなった場合も、印を付けない。active の Run で台帳の追記が別の理由で失敗したときは、今まで通り印を付ける。
+  - `executionId` の衝突の検査は、台帳への追記を伴う応答（ID が有効な tool を含む応答）では、この判定より先に行う。live の Run が記録済みの ID を持つとき、非 active の Run からの同じ ID の応答でも、その ID の対応は失効する（DR-A3-24 の「衝突は Native の前に拒む」）。ID が空の tool だけの応答は追記を伴わず、衝突の検査の対象にしない（従来どおり。監査の記録だけ）。
+- **衝突の印は、行が無い Run だけに付ける**：別の Run と `executionId` が衝突し、**Native の追記より前に**分かった呼出しは、その呼出しの Run に再開不可の印（理由は既存の `ledger_write_failed`）を付ける。この呼出しで台帳に行を書けていないため。**追記の後に**衝突が分かった呼出しは、行が書けているので、衝突を理由とした印は付けず、`failed` を返す（空の ID を含む応答は、DR-A3-24 の規則で別の理由により印が付く）。他の Run の再開可否には触れない。active でない Run には印を付けない（上の規則）。
+  - 合格条件：(a) 別の Run が記録済みの ID で応答した Run だけに印が付き、元の Run の対応は失効する。(b) 予約の後、追記の前に衝突が分かった両方の Run に印が付く。(c) Native への追記中に衝突が起き、追記の後に分かった側には印が付かない。
+  - 理由の語は増やさない（Rust・N-API・TS の enum は変えない）。鍵を送信者・作品でも分ける案は、挙動が変わるので採らず、必要になれば別に決める。
+- **実 Native**：偽の backend の試験が写している Native の規則は、追記は active の Run だけ、という点まで。印の拒否（終端と状態の不一致）は写していない。実 Native の確認は、実 `.node` の pipeline spec で後続の PR に足す。
 
 ## 4. owner／lifecycle の表（GDX-PRECHECK-001）
 

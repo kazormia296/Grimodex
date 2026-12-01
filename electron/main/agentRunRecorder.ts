@@ -127,10 +127,12 @@ interface Transaction {
 }
 
 class ExecutionCollisionError extends Error {
-  constructor() {
+  constructor(readonly beforeAppend: boolean) {
     super("AGENT_RUN_TOOL_CALL_EXECUTION_MISMATCH");
   }
 }
+
+class RunNotLiveError extends Error {}
 
 function createWorkspace() {
   return {
@@ -511,6 +513,7 @@ export function createAgentRunRecorder({
     run: TrackedRun,
     entries: readonly AgentRunLedgerEntry[],
     publish = true,
+    requireLive = false,
   ) {
     const executionId = entries[0]?.executionId;
     const existing =
@@ -519,7 +522,7 @@ export function createAgentRunRecorder({
     if (executionId !== undefined) {
       if (existing === null || binding.run !== run) {
         scope.executions.set(executionId, null);
-        throw new ExecutionCollisionError();
+        throw new ExecutionCollisionError(true);
       }
       // Reserve before awaiting Native so another Run cannot append the same ID.
       scope.executions.set(executionId, binding);
@@ -530,7 +533,10 @@ export function createAgentRunRecorder({
         executionId !== undefined &&
         scope.executions.get(executionId) === null
       ) {
-        throw new ExecutionCollisionError();
+        throw new ExecutionCollisionError(true);
+      }
+      if (requireLive && !activeStatuses.has(run.state.status)) {
+        throw new RunNotLiveError();
       }
       const { runId } = run.state;
       await mutate(run, async () => {
@@ -545,7 +551,7 @@ export function createAgentRunRecorder({
         executionId !== undefined &&
         scope.executions.get(executionId) === null
       ) {
-        throw new ExecutionCollisionError();
+        throw new ExecutionCollisionError(false);
       }
       if (publish) binding.recorded = true;
       return binding;
@@ -777,20 +783,30 @@ export function createAgentRunRecorder({
                     executionState: "pending",
                   }),
                 );
-                binding = await append(scope, run, entries, false);
+                binding = await append(scope, run, entries, false, true);
               }
             } catch (error) {
+              if (
+                error instanceof RunNotLiveError ||
+                (error instanceof ExecutionCollisionError &&
+                  !error.beforeAppend)
+              ) {
+                return "failed";
+              }
               result =
-                validToolUses.length === 0 ||
-                error instanceof ExecutionCollisionError
-                  ? "failed"
-                  : "marked_not_resumable";
+                validToolUses.length === 0 ? "failed" : "marked_not_resumable";
             }
             if (
               result === "marked_not_resumable" ||
               validToolUses.length !== toolUses.length
             ) {
               await prepare(scope, run);
+              if (
+                toolUses.length > 0 &&
+                !activeStatuses.has(run.state.status)
+              ) {
+                return "failed";
+              }
               await writeState(scope, run, "agentRunMarkNotResumable", {
                 runId: run.state.runId,
                 expectedStatus: run.state.status,

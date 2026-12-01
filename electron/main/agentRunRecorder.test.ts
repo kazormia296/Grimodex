@@ -134,7 +134,13 @@ function fixture(
       }),
     ),
     agentRunGetStatus: wire(({ runId }: Payload) => rows.get(runId) ?? null),
-    agentRunAppendToolCalls: writeVoid(),
+    agentRunAppendToolCalls: wire(({ runId }: Payload) => {
+      const { status } = row(runId);
+      if (!["running", "waiting_user", "waiting_approval"].includes(status)) {
+        throw new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH");
+      }
+      return null;
+    }),
     agentRunAddAuditExecutionId: writeVoid(),
     agentRunMarkNotResumable: wire(({ runId }: Payload) => row(runId)),
     agentRunBeginFinalizing: wire((payload: Payload) => {
@@ -501,6 +507,72 @@ describe("AgentRun recorder", () => {
     expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
   });
 
+  it.each(["interrupted", "finalizing"] as const)(
+    "skips ledger writes for a response received while %s",
+    async (status) => {
+      const { backend, recorder } = fixture();
+      await recorder.start(turn);
+      if (status === "interrupted") {
+        await recorder.interruptSender(turn.senderId, "renderer_lost");
+      } else {
+        await recorder.beginFinalizing(
+          turn,
+          "user_stop",
+          turn.assistantMessageId,
+        );
+      }
+      expect(await recorder.recordResponse(response)).toBe("failed");
+      expect(backend.agentRunAppendToolCalls).not.toHaveBeenCalled();
+      expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+    },
+  );
+
+  it("skips the resumability mark when Native rejects an append after interruption", async () => {
+    const { backend, recorder, rows } = fixture();
+    await recorder.start(turn);
+    const nativeAppend =
+      backend.agentRunAppendToolCalls.getMockImplementation()!;
+    backend.agentRunAppendToolCalls.mockImplementationOnce(async (payload) => {
+      rows.set("run-1", {
+        ...rows.get("run-1")!,
+        version: 1,
+        status: "interrupted",
+      });
+      return nativeAppend(payload);
+    });
+    expect(await recorder.recordResponse(response)).toBe("failed");
+    expect(backend.agentRunAppendToolCalls).toHaveBeenCalledTimes(1);
+    expect(backend.agentRunGetStatus).toHaveBeenCalledExactlyOnceWith({
+      runId: "run-1",
+    });
+    expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+  });
+
+  it("keeps audit writes for blank IDs and tool-free responses after interruption", async () => {
+    const { backend, recorder } = fixture();
+    await recorder.start(turn);
+    await recorder.interruptSender(turn.senderId, "renderer_lost");
+    expect(
+      await recorder.recordResponse({
+        ...response,
+        toolUses: [{ ...response.toolUses[0], id: "" }],
+      }),
+    ).toBe("failed");
+    expect(
+      await recorder.recordResponse({
+        ...response,
+        executionId: "tool-free",
+        toolUses: [],
+      }),
+    ).toBe("recorded");
+    expect(backend.agentRunAddAuditExecutionId.mock.calls).toEqual([
+      [{ runId: "run-1", executionId: response.executionId }],
+      [{ runId: "run-1", executionId: "tool-free" }],
+    ]);
+    expect(backend.agentRunAppendToolCalls).not.toHaveBeenCalled();
+    expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+  });
+
   it.each(["first response", "reused execution ID"])(
     "hides the ledger binding when the non-resumable mark fails on %s",
     async (scenario) => {
@@ -602,41 +674,120 @@ describe("AgentRun recorder", () => {
     const other = { ...turn, operationId: "other", chatSessionId: "other" };
     await recorder.start(other);
     expect(await recorder.recordResponse({ ...response, ...other })).toBe(
+      "marked_not_resumable",
+    );
+    expect(backend.agentRunMarkNotResumable).toHaveBeenCalledExactlyOnceWith({
+      runId: "run-2",
+      expectedStatus: "running",
+      reason: "ledger_write_failed",
+    });
+    expect(backend.agentRunAppendToolCalls).toHaveBeenCalledTimes(1);
+    expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
+    const op = vi.fn();
+    await expect(transact(op)).rejects.toThrow("AGENT_RUN_NOT_FOUND");
+    expect(op).not.toHaveBeenCalled();
+
+    expect(await recorder.recordResponse(response)).toBe(
+      "marked_not_resumable",
+    );
+    expect(backend.agentRunAppendToolCalls).toHaveBeenCalledTimes(1);
+    expect(backend.agentRunMarkNotResumable).toHaveBeenNthCalledWith(2, {
+      runId: "run-1",
+      expectedStatus: "running",
+      reason: "ledger_write_failed",
+    });
+  });
+
+  it("revokes the live Run handle when an interrupted Run submits a colliding execution", async () => {
+    const { backend, recorder, recordedRun } = fixture();
+    const { transact } = await recordedRun();
+    const other = { ...turn, senderId: 8, chatSessionId: "other" };
+    await recorder.start(other);
+    await recorder.interruptSender(other.senderId, "renderer_lost");
+    expect(await recorder.recordResponse({ ...response, ...other })).toBe(
       "failed",
     );
-    expect(await recorder.recordResponse(response)).toBe("failed");
     expect(backend.agentRunAppendToolCalls).toHaveBeenCalledTimes(1);
     expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
     expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
     const op = vi.fn();
-    await expect(transact(op)).rejects.toThrow();
+    await expect(transact(op)).rejects.toThrow("AGENT_RUN_NOT_FOUND");
     expect(op).not.toHaveBeenCalled();
   });
 
-  it("reserves an execution while its first append is in Native", async () => {
+  it("marks both Runs when an execution collides during status refresh", async () => {
     const { backend, recorder } = fixture();
     const other = { ...turn, operationId: "other", chatSessionId: "other" };
     await recorder.start(turn);
     await recorder.start(other);
+    backend.agentRunInterrupt.mockRejectedValueOnce(
+      new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH"),
+    );
+    await expect(recorder.interrupt(turn, "renderer_lost")).rejects.toThrow(
+      "AGENT_RUN_VERSION_OR_STATUS_MISMATCH",
+    );
     const entered = defer();
     const release = defer();
-    const nativeAppend =
-      backend.agentRunAppendToolCalls.getMockImplementation()!;
-    backend.agentRunAppendToolCalls.mockImplementationOnce(async (payload) => {
+    const nativeStatus = backend.agentRunGetStatus.getMockImplementation()!;
+    backend.agentRunGetStatus.mockImplementationOnce(async (payload) => {
       entered.release();
       await release.promise;
-      return nativeAppend(payload);
+      return nativeStatus(payload);
     });
     const first = recorder.recordResponse(response);
     await entered.promise;
-    expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
     const second = await recorder.recordResponse({ ...response, ...other });
     release.release();
-    expect(second).toBe("failed");
-    expect(await first).toBe("failed");
-    expect(backend.agentRunAppendToolCalls).toHaveBeenCalledTimes(1);
-    expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
+    expect(await first).toBe("marked_not_resumable");
+    expect(second).toBe("marked_not_resumable");
+    expect(backend.agentRunAppendToolCalls).not.toHaveBeenCalled();
+    expect(backend.agentRunMarkNotResumable.mock.calls).toEqual(
+      ["run-2", "run-1"].map((runId) => [
+        { runId, expectedStatus: "running", reason: "ledger_write_failed" },
+      ]),
+    );
   });
+
+  it.each(["valid IDs", "mixed IDs"])(
+    "reserves an execution while its first append is in Native with %s",
+    async (ids) => {
+      const { backend, recorder } = fixture();
+      const other = { ...turn, operationId: "other", chatSessionId: "other" };
+      await recorder.start(turn);
+      await recorder.start(other);
+      const entered = defer();
+      const release = defer();
+      const nativeAppend =
+        backend.agentRunAppendToolCalls.getMockImplementation()!;
+      backend.agentRunAppendToolCalls.mockImplementationOnce(
+        async (payload) => {
+          entered.release();
+          await release.promise;
+          return nativeAppend(payload);
+        },
+      );
+      const first = recorder.recordResponse({
+        ...response,
+        toolUses:
+          ids === "valid IDs"
+            ? response.toolUses
+            : [...response.toolUses, { ...response.toolUses[0], id: "" }],
+      });
+      await entered.promise;
+      expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
+      const second = await recorder.recordResponse({ ...response, ...other });
+      release.release();
+      expect(second).toBe("marked_not_resumable");
+      expect(await first).toBe("failed");
+      expect(backend.agentRunAppendToolCalls).toHaveBeenCalledTimes(1);
+      expect(backend.agentRunMarkNotResumable).toHaveBeenCalledExactlyOnceWith({
+        runId: "run-2",
+        expectedStatus: "running",
+        reason: "ledger_write_failed",
+      });
+      expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
+    },
+  );
 
   it("rejects cross-Run port calls inside a transaction before Native", async () => {
     const { backend, recorder, recordedRun } = fixture();
