@@ -673,6 +673,10 @@ describe("snippetStore", () => {
       await useSnippetStore.getState().remove("snippet-1");
 
       expect(stickyMemory.captured).toHaveBeenLastCalledWith("snippet-1");
+      // 読み終える前に取り出すと、付箋が空になる。
+      expect(order(stickyMemory.capture)).toBeLessThan(
+        order(stickyMemory.captured),
+      );
       expect(captureSnippetDeletion).toHaveBeenLastCalledWith(
         expect.objectContaining({ stickies: remembered }),
       );

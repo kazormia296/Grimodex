@@ -597,6 +597,10 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     await useTreeStore.getState().deleteNode(sceneNode.id);
 
     expect(stickyMemory.captured).toHaveBeenLastCalledWith(sceneNode.id);
+    // 読み終える前に取り出すと、付箋が空になる。
+    expect(order(stickyMemory.capture)).toBeLessThan(
+      order(stickyMemory.captured),
+    );
     expect(captureSceneDeletion).toHaveBeenLastCalledWith(
       expect.objectContaining({ stickies: remembered }),
     );
