@@ -191,6 +191,7 @@ import {
   subscribeLiveContentRafCoalesced,
 } from "@/features/editor/sceneContentStore";
 import { applyPeerDocument, resetPeerUndo } from "./document/applyPeerDocument";
+import { blankIfEmptyDoc } from "./document/blankIfEmptyDoc";
 import {
   createSplitLineage,
   isOlderMirror,
@@ -2821,7 +2822,10 @@ export function EditorPane({
             loaded.binding.kind === "tree" || loaded.binding.kind === "codex";
           mutationGate.runProgrammatic(() => {
             markStart(`sceneLoad.setContent.${loaded.binding.kind}`);
-            editor!.commands.setContent(loaded.content, {
+            const body = strictContent
+              ? blankIfEmptyDoc(loaded.content)
+              : loaded.content;
+            editor!.commands.setContent(body, {
               emitUpdate: false,
               ...(strictContent ? { errorOnInvalidContent: true } : {}),
             });
