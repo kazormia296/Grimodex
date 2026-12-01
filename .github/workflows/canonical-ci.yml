@@ -144,6 +144,8 @@ jobs:
         if: inputs.profile == 'full'
         with:
           version: 0.11.29
+          download-from-astral-mirror: false
+          prune-cache: true
           cache-local-path: ${{ env.UV_CACHE_DIR }}
 
       - run: pnpm install --frozen-lockfile
