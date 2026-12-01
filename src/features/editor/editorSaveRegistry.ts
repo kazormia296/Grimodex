@@ -33,6 +33,7 @@ type PersistedBindingHandler = (
   binding: LoadedEditorBinding,
   persistedContent?: object,
   context?: PersistedPeerContext,
+  bodylessFrom?: number,
 ) => void;
 export interface EditorRecoveryDraft {
   documentId: string;
@@ -397,19 +398,24 @@ export function discardDocumentInGroup(
   }
 }
 
-/** Fan out a successful local save to every peer instance except its origin. */
+/**
+ * Fan out a successful local save to every peer instance except its origin.
+ * `bodylessFrom` は本文を運ばない保存（要約・名前・題など）だけが渡す保存前の版。
+ * その版を持つ未保存の受け手は、版だけを進める。本文を書いた保存には渡さない。
+ */
 export function announcePersistedBinding(
   documentKey: DocumentKey,
   originInstanceId: EditorInstanceId,
   binding: LoadedEditorBinding,
   persistedContent?: object,
   context?: PersistedPeerContext,
+  bodylessFrom?: number,
 ): void {
   const bucket = persistedBindingHandlers.get(encodeDocumentKey(documentKey));
   if (!bucket) return;
   for (const [instanceId, handler] of bucket) {
     if (instanceId !== originInstanceId) {
-      handler(binding, persistedContent, context);
+      handler(binding, persistedContent, context, bodylessFrom);
     }
   }
 }

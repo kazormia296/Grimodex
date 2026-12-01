@@ -293,12 +293,13 @@ export function CodexDetailContent({
   }, [documentKey]);
 
   const enqueueVersionedWrite = useCallback(
-    (writer: VersionedWriter) => {
+    (writer: VersionedWriter, writesBody: boolean) => {
       queuedWritesRef.current += 1;
       const saveGeneration = editGenerationRef.current;
+      let baseVersion = loadedVersionRef.current;
       const run = writeTailRef.current
         .catch(() => {})
-        .then(() => writer(loadedVersionRef.current))
+        .then(() => writer((baseVersion = loadedVersionRef.current)))
         .then(
           (outcome) => {
             queuedWritesRef.current -= 1;
@@ -313,6 +314,9 @@ export function CodexDetailContent({
                   phaseId: null,
                   loadedVersion: outcome.version,
                 },
+                undefined,
+                undefined,
+                writesBody ? undefined : baseVersion,
               );
               if (
                 queuedWritesRef.current === 0 &&
@@ -457,7 +461,7 @@ export function CodexDetailContent({
             // （store の早期 return、例外）の release の owner はここと下の finally。
             capture?.release();
           }
-        });
+        }, data.content !== undefined);
         if (!outcome.persisted) {
           throw new AlreadyNotifiedSaveError(
             `codex text save not persisted: ${entry.id}`,
@@ -480,6 +484,10 @@ export function CodexDetailContent({
         ...patch,
       };
       markDirty();
+      // 改名の波及はこの項目の本文も書き換え得るので、名前の保存は本文を運ぶ保存として
+      // 扱う（中央の版を引き継がない）。
+      const writesBody =
+        patch.content !== undefined || patch.name !== undefined;
       const write = enqueueVersionedWrite(async (baseVersion) => {
         const outcome = await update(entry.id, patch, { baseVersion });
         if (outcome.persisted) {
@@ -492,7 +500,7 @@ export function CodexDetailContent({
           pendingStructuralPatchRef.current = pending;
         }
         return outcome;
-      });
+      }, writesBody);
       return trackPendingEditorWrite(write);
     },
     [enqueueVersionedWrite, entry.id, markDirty, update],

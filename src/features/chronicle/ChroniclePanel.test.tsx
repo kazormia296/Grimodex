@@ -9,6 +9,11 @@ import {
 } from "@testing-library/react";
 import type { EventRow } from "./api";
 import type { ChronicleLayout } from "./chronicleLayout";
+import { createEditorInstanceId } from "@/features/editor/document/documentKey";
+import {
+  registerPersistedBindingHandler,
+  unregisterPersistedBindingHandler,
+} from "@/features/editor/editorSaveRegistry";
 
 // ── ./api を丸ごとモック（DB に触らせない）。読み取りのみ。 ──
 const apiMocks = vi.hoisted(() => ({
@@ -1401,6 +1406,68 @@ describe("ChroniclePanel optimistic patch", () => {
       expect(inspectorMocks.draftRejected).toHaveBeenCalledTimes(1);
     });
     expect(toastMocks.error).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("ChroniclePanel の保存の通知", () => {
+  it("本文を運ばない題の保存だけが保存前の版を知らせる", async () => {
+    apiMocks.listEvents.mockResolvedValue([
+      makeEvent({ id: "ea", title: "原題", detail: "旧詳細", version: 5 }),
+    ]);
+    eventMocks.uiUpdateEvent
+      .mockResolvedValueOnce({ version: 6 })
+      .mockResolvedValueOnce({ version: 7 });
+    // 最後の引数は、本文を運ばない保存だけが渡す保存前の版。
+    const from: (number | undefined)[] = [];
+    const key = { kind: "chronicle-event" as const, id: "ea" };
+    const peer = createEditorInstanceId("peer-watch");
+    registerPersistedBindingHandler(key, peer, (...args) => {
+      from.push(args[3]);
+    });
+
+    useProjectStore.setState({ currentProjectId: "p1" });
+    render(<ChroniclePanel />);
+    await screen.findByTestId("viewport");
+    act(() => {
+      useChronicleStore.getState().setSelectedEventId("ea");
+    });
+    fireEvent.click(screen.getByTestId("parallel-patch-btn"));
+
+    await waitFor(() => {
+      expect(from).toEqual([5, undefined]);
+    });
+    unregisterPersistedBindingHandler(key, peer);
+  });
+});
+
+describe("ChroniclePanel の他の面の保存の後", () => {
+  it("再読込みの後の題の保存は、新しい版を基点にする", async () => {
+    apiMocks.listEvents.mockResolvedValue([
+      makeEvent({ id: "ea", title: "原題", version: 5 }),
+    ]);
+    useProjectStore.setState({ currentProjectId: "p1" });
+    render(<ChroniclePanel />);
+    await screen.findByTestId("viewport");
+    act(() => {
+      useChronicleStore.getState().setSelectedEventId("ea");
+    });
+    // 中央の本文の保存（tracked-write）は版を進めて年表の再読込みを起こす。
+    apiMocks.listEvents.mockResolvedValue([
+      makeEvent({ id: "ea", title: "原題", version: 6 }),
+    ]);
+    act(() => {
+      useChronicleStore.getState().bumpRevision();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("insp-version").textContent).toBe("6");
+    });
+    fireEvent.click(screen.getByTestId("patch-btn"));
+    await waitFor(() => {
+      expect(eventMocks.uiUpdateEvent).toHaveBeenCalledWith(
+        { eventId: "ea", baseVersion: 6, title: "新題" },
+        { suppressDocumentNotification: true },
+      );
+    });
   });
 });
 
