@@ -12,7 +12,10 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { AiAuditEventInput } from "../../shared/aiAuditEvents.js";
 import type { NapiBackendLike } from "../../shared/ipcContract.js";
-import type { MastraAgentTurnStartRequest } from "../../shared/mastraAgentTurnWire.js";
+import {
+  parseMastraAgentTurnStartResult,
+  type MastraAgentTurnStartRequest,
+} from "../../shared/mastraAgentTurnWire.js";
 import { M4_READ_TOOL_NAMES } from "../../shared/agentReadToolDefinitions.js";
 import { MASTRA_UI_TOOL_NAMES } from "../../shared/mastraUiToolDefinitions.js";
 import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "../../shared/mastraWriteToolDefinitions.js";
@@ -301,6 +304,26 @@ describe("the real Agent in the third bundle", () => {
       "execution.succeeded",
     ]);
   }, 60_000);
+
+  it.each(["max_tokens", "length"])(
+    "carries %s and the partial reply through the start-result wire",
+    async (stopReason) => {
+      const response = {
+        blocks: [{ type: "text", content: "Unfinished reply." }],
+        stopReason,
+      };
+      const r = rig(async () => JSON.stringify(response));
+      const result = await r.owner.start(r.context(), request());
+
+      expect(parseMastraAgentTurnStartResult(result)).toMatchObject({
+        status: "completed",
+        response,
+        loopResult: { finalText: "Unfinished reply." },
+      });
+      expect(r.sends).toHaveLength(1);
+    },
+    60_000,
+  );
 
   it("a provider failure is not retried: one send, one failed terminal, and no cause text in Mastra's logs", async () => {
     const secret = "SECRET-ORIGIN-TOKEN";
