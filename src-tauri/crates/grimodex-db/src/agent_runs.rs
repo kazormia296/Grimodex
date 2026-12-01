@@ -171,7 +171,27 @@ pub struct RunStart<'a> {
     pub execution_owner: &'a str,
 }
 
-fn insert_run(tx: &Transaction<'_>, run: &RunStart<'_>) -> Result<()> {
+// DR-A3-8 keeps normal Mastra admission and claims closed while the same-Run
+// journey is being proved. Only a Rust unit test can admit its specific M run.
+enum ResumeRoutes {
+    Released,
+    #[cfg(test)]
+    SyntheticMemoryRun(String),
+}
+
+impl ResumeRoutes {
+    fn allows(&self, _run_id: &str, route: &str, _memory_turn: bool) -> bool {
+        match self {
+            Self::Released => route != RunRoute::Mastra.sql(),
+            #[cfg(test)]
+            Self::SyntheticMemoryRun(id) => {
+                route == RunRoute::Mastra.sql() && _memory_turn && id == _run_id
+            }
+        }
+    }
+}
+
+fn insert_run(tx: &Transaction<'_>, run: &RunStart<'_>, routes: &ResumeRoutes) -> Result<()> {
     ensure!(
         run.origin_assistant_message_id != Some(""),
         "AGENT_RUN_ASSISTANT_MESSAGE_ID_INVALID"
@@ -182,9 +202,8 @@ fn insert_run(tx: &Transaction<'_>, run: &RunStart<'_>) -> Result<()> {
         |row| row.get(0),
     )?;
     ensure!(belongs, "AGENT_RUN_SESSION_PROJECT_MISMATCH");
-    // DR-A3-8: Mastra runs cannot resume until MP-9 re-entry is supported.
-    let reason =
-        (run.route == RunRoute::Mastra).then_some(NotResumableReason::RouteUnsupported.sql());
+    let reason = (!routes.allows(run.run_id, run.route.sql(), run.mastra_memory_turn))
+        .then_some(NotResumableReason::RouteUnsupported.sql());
     tx.execute(
         "INSERT INTO agent_runs
             (run_id,root_run_id,project_id,chat_session_id,turn_id,route,
@@ -216,13 +235,21 @@ pub(crate) const UNFINISHED_RUN_EXISTS_SQL: &str =
       AND status IN ('running','waiting_user','waiting_approval','finalizing','interrupted'))";
 
 pub fn start_run(db: &Database, run: &RunStart<'_>) -> Result<RunState> {
+    start_run_with_routes(db, run, &ResumeRoutes::Released)
+}
+
+fn start_run_with_routes(
+    db: &Database,
+    run: &RunStart<'_>,
+    routes: &ResumeRoutes,
+) -> Result<RunState> {
     immediate(db, |tx| {
         let unfinished: bool =
             tx.query_row(UNFINISHED_RUN_EXISTS_SQL, [run.chat_session_id], |row| {
                 row.get(0)
             })?;
         ensure!(!unfinished, "AGENT_RUN_UNFINISHED_SESSION_EXISTS");
-        insert_run(tx, run)?;
+        insert_run(tx, run, routes)?;
         Ok(RunState::new(run.run_id, 0, "running"))
     })
 }
@@ -670,7 +697,7 @@ pub fn start_superseding_run(
             old_version,
             TerminalOutcome::SupersededByNewTurn,
         )?;
-        insert_run(tx, new_run)?;
+        insert_run(tx, new_run, &ResumeRoutes::Released)?;
         Ok(SupersedingRunResult {
             discarded,
             started: RunState::new(new_run.run_id, 0, "running"),
@@ -733,19 +760,21 @@ fn require_claim_target(
     run_id: &str,
     owner: &str,
     version: i64,
+    routes: &ResumeRoutes,
 ) -> Result<(String, String, String)> {
     let target = conn
         .query_row(
-            "SELECT project_id,root_run_id,chat_session_id,resumable AND route<>?4
+            "SELECT project_id,root_run_id,chat_session_id,resumable,route,mastra_memory_turn
                FROM agent_runs WHERE run_id=?1 AND execution_owner=?2
                 AND status='interrupted' AND version=?3",
-            params![run_id, owner, version, RunRoute::Mastra.sql()],
+            params![run_id, owner, version],
             |row| {
                 Ok((
                     row.get(0)?,
                     row.get(1)?,
                     row.get(2)?,
-                    row.get::<_, bool>(3)?,
+                    row.get::<_, bool>(3)?
+                        && routes.allows(run_id, row.get_ref(4)?.as_str()?, row.get(5)?),
                 ))
             },
         )
@@ -757,6 +786,14 @@ fn require_claim_target(
 }
 
 pub fn claim_run(db: &Database, claim: ClaimRequest<'_>) -> Result<Option<ClaimResult>> {
+    claim_run_with_routes(db, claim, &ResumeRoutes::Released)
+}
+
+fn claim_run_with_routes(
+    db: &Database,
+    claim: ClaimRequest<'_>,
+    routes: &ResumeRoutes,
+) -> Result<Option<ClaimResult>> {
     let ClaimRequest {
         run_id,
         old_owner,
@@ -769,7 +806,7 @@ pub fn claim_run(db: &Database, claim: ClaimRequest<'_>) -> Result<Option<ClaimR
     match gate {
         ResumeGate::Blocked(detail) => {
             immediate(db, |tx| {
-                require_claim_target(tx, run_id, old_owner, expected_version)?;
+                require_claim_target(tx, run_id, old_owner, expected_version, routes)?;
                 require_cas(tx, run_id, old_owner, tx.execute(
                     "UPDATE agent_runs SET resume_block_detail=?1,resume_blocked_at=datetime('now')
                       WHERE run_id=?2 AND execution_owner=?3 AND status='interrupted' AND version=?4",
@@ -795,20 +832,20 @@ pub fn claim_run(db: &Database, claim: ClaimRequest<'_>) -> Result<Option<ClaimR
                 if let Some(response) = load_idempotent_response(tx, &request)? {
                     let result: ClaimResult = serde_json::from_value(response)?;
                     ensure!(result.run_id == run_id, "AGENT_RUN_CLAIM_REPLAY_STALE");
-                    let route: String = tx
+                    let route_allowed: bool = tx
                         .query_row(
-                            "SELECT route FROM agent_runs WHERE run_id=?1 AND execution_owner=?2
+                            "SELECT route,mastra_memory_turn FROM agent_runs WHERE run_id=?1 AND execution_owner=?2
                           AND version=?3 AND status=?4",
                             params![run_id, new_owner, result.version, result.status],
-                            |row| row.get(0),
+                            |row| Ok(routes.allows(run_id, row.get_ref(0)?.as_str()?, row.get(1)?)),
                         )
                         .optional()?
                         .context("AGENT_RUN_CLAIM_REPLAY_STALE")?;
-                    ensure!(route != RunRoute::Mastra.sql(), "AGENT_RUN_NOT_RESUMABLE");
+                    ensure!(route_allowed, "AGENT_RUN_NOT_RESUMABLE");
                     return Ok(Some(result));
                 }
                 let (project_id, root_run_id, chat_session_id) =
-                    require_claim_target(tx, run_id, old_owner, expected_version)?;
+                    require_claim_target(tx, run_id, old_owner, expected_version, routes)?;
                 let pending: Option<(String, String)> = tx
                     .query_row(
                         "SELECT interaction_id,kind FROM agent_run_interactions
