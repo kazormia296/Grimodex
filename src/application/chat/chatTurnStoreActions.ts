@@ -15,10 +15,8 @@ import {
 } from "@/features/chat/modelRouting";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import {
-  captureAgentPreflightAuthority,
   getChatApiVariant,
-  isSameAgentPreflightAuthority,
-  resolveCurrentChatTurnPolicy,
+  isTurnSendConditionUnchanged,
 } from "./chatTurnRouting";
 import {
   TURN_PAYLOAD_SAFETY_MARGIN_TOKENS,
@@ -152,9 +150,7 @@ interface ChatTurnStoreActionDependencies {
   getLoadedProjectId: typeof getLoadedProjectId;
   getCurrentProjectId: typeof getCurrentProjectId;
   isCapturedWorkspaceCurrent: typeof isCapturedWorkspaceCurrent;
-  captureAgentPreflightAuthority: typeof captureAgentPreflightAuthority;
-  isSameAgentPreflightAuthority: typeof isSameAgentPreflightAuthority;
-  resolveCurrentChatTurnPolicy: typeof resolveCurrentChatTurnPolicy;
+  isTurnSendConditionUnchanged: typeof isTurnSendConditionUnchanged;
   blockIfPolicyOff: typeof blockIfPolicyOff;
   isAiFeatureBlockedByPolicy: typeof isAiFeatureBlockedByPolicy;
   blockIfUnlicensed: typeof blockIfUnlicensed;
@@ -189,9 +185,7 @@ function createChatTurnStoreActions(
     recordAiUsage,
     getCurrentProjectId,
     isCapturedWorkspaceCurrent,
-    captureAgentPreflightAuthority,
-    isSameAgentPreflightAuthority,
-    resolveCurrentChatTurnPolicy,
+    isTurnSendConditionUnchanged,
     blockIfPolicyOff,
     isAiFeatureBlockedByPolicy,
     blockIfUnlicensed,
@@ -349,16 +343,12 @@ function createChatTurnStoreActions(
           current.scopeAnchorId === scopeAnchorId &&
           sameThreadFocus &&
           sameTemporalAnchor &&
-          isSameAgentPreflightAuthority(
-            preflightAuthority,
-            captureAgentPreflightAuthority(),
-          ) &&
-          resolvedChatTurnRouteAuthorityKey(
-            resolveCurrentChatTurnPolicy({
-              agentMode: agentModeForThisSend,
-              ragEnabled: capturedRagEnabled,
-            }).route,
-          ) === turnRouteAuthorityKey
+          isTurnSendConditionUnchanged({
+            captured: preflightAuthority,
+            capturedRouteKey: turnRouteAuthorityKey,
+            agentMode: agentModeForThisSend,
+            ragEnabled: capturedRagEnabled,
+          })
         );
       };
       let mastraTurnAdmitted = false;
@@ -2441,9 +2431,7 @@ export function createConfiguredChatTurnStoreActions(
     getLoadedProjectId,
     getCurrentProjectId,
     isCapturedWorkspaceCurrent,
-    captureAgentPreflightAuthority,
-    isSameAgentPreflightAuthority,
-    resolveCurrentChatTurnPolicy,
+    isTurnSendConditionUnchanged,
     blockIfPolicyOff,
     isAiFeatureBlockedByPolicy,
     blockIfUnlicensed,

@@ -13,9 +13,10 @@ import {
   isRagCapableProvider,
   useAiSettingsStore,
 } from "@/features/chat/store";
-import type { AiProvider } from "@/features/chat/types";
+import type { AiProvider, AiSettings } from "@/features/chat/types";
 import {
   resolveChatTurnRoute,
+  resolvedChatTurnRouteAuthorityKey,
   type ResolvedChatTurnRoute,
 } from "@/features/chat/turn/resolveTurnRoute";
 import {
@@ -159,22 +160,33 @@ export function resolveConversationPreflightTarget(): AgentPreflightTarget {
   };
 }
 
+/**
+ * 送った回で、送信時の値を引数に固定して送る設定。回の途中で変えても、その回が送る
+ * 内容は変わらない（送信の受け側もこの 2 項目を設定から読まない）。
+ */
+type TurnPinnedAiSettings = Pick<
+  AiSettings,
+  "thinkingEnabled" | "reasoningEffortOverride"
+>;
+
 export function resolveCurrentPreflightRoute(
   surface: "chat" | "agent",
+  pinned?: TurnPinnedAiSettings,
 ): ResolvedChatTurnRoute | null {
   const aiState = useAiSettingsStore.getState();
   if (!aiState.settings) return null;
+  const settings = { ...aiState.settings, ...pinned };
   const crossProvider = getCrossProviderChatOverride();
   const composerModel = aiState.chatModelOverride;
   const role = resolveRolePathConfig(
     surface === "agent" ? "chat_agent_main" : "chat_stream_non_agent",
     undefined,
-    aiState.settings.provider,
+    settings.provider,
   );
   return resolveChatTurnRoute({
     surface,
-    activeSettings: aiState.settings,
-    activeApiVariant: getChatApiVariant(aiState.settings.model),
+    activeSettings: settings,
+    activeApiVariant: getChatApiVariant(settings.model),
     composer: composerModel
       ? {
           model: composerModel,
@@ -197,9 +209,8 @@ export function resolveCurrentPreflightRoute(
       : null,
     taskEffort: getEffortForTask(surface),
     thinkingDisplay: "summarized",
-    thinkingEnabled: aiState.settings.thinkingEnabled,
-    reasoningEffortOverride:
-      aiState.settings.reasoningEffortOverride ?? undefined,
+    thinkingEnabled: settings.thinkingEnabled,
+    reasoningEffortOverride: settings.reasoningEffortOverride ?? undefined,
   });
 }
 
@@ -346,5 +357,55 @@ export function isSameAgentPreflightAuthority(
     left.agentRoleModel === right.agentRoleModel &&
     left.conversationRoleModel === right.conversationRoleModel &&
     left.roleProviders === right.roleProviders
+  );
+}
+
+/** キーの順に依らない比較用の文字列。 */
+const canonicalJson = (value: unknown): string =>
+  JSON.stringify(value, (_key, nested: unknown) =>
+    nested && typeof nested === "object" && !Array.isArray(nested)
+      ? Object.fromEntries(
+          Object.entries(nested).sort(([a], [b]) => (a < b ? -1 : 1)),
+        )
+      : nested,
+  ) ?? "null";
+
+/**
+ * 送った回の途中で、送信時の条件（AI の設定と経路）が保たれているか。
+ * Thinking と推論の強さは送信時の値を引数に固定して送るので、今の設定のこの 2 項目を
+ * 送信時の値に置き換えてから比べる。置き換えるのはこの 2 項目だけで、ほかの項目の
+ * 変化は（後で足す項目も含めて）不一致になる。
+ */
+export function isTurnSendConditionUnchanged(input: {
+  captured: AgentPreflightAuthority;
+  capturedRouteKey: string | null;
+  agentMode: boolean;
+  ragEnabled: boolean;
+}): boolean {
+  const sent = JSON.parse(input.captured.settings) as AiSettings | null;
+  const pinned: TurnPinnedAiSettings | undefined = sent
+    ? {
+        thinkingEnabled: sent.thinkingEnabled,
+        reasoningEffortOverride: sent.reasoningEffortOverride,
+      }
+    : undefined;
+  const current = captureAgentPreflightAuthority();
+  const now = JSON.parse(current.settings) as AiSettings | null;
+  const sameSettings = isSameAgentPreflightAuthority(
+    { ...input.captured, settings: canonicalJson(sent) },
+    { ...current, settings: canonicalJson(now && { ...now, ...pinned }) },
+  );
+  if (!sameSettings) return false;
+  const routeKey = (key: string | null): string =>
+    canonicalJson(key === null ? null : JSON.parse(key));
+  const { route } = resolveChatTurnRoutePolicy({
+    agentMode: input.agentMode,
+    ragEnabled: input.ragEnabled,
+    resolveRouteForSurface: (surface) =>
+      resolveCurrentPreflightRoute(surface, pinned),
+  });
+  return (
+    routeKey(resolvedChatTurnRouteAuthorityKey(route)) ===
+    routeKey(input.capturedRouteKey)
   );
 }
