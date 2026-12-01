@@ -467,13 +467,21 @@ async function waitForSaved() {
   await nextFrame();
 }
 
-/** bundle の応答を止めて、1 回目の保存が native に届くまで進める。 */
-async function startHeldFirstSave(editor: TiptapEditor): Promise<() => void> {
+function holdSaveReply(): () => void {
   let release!: () => void;
   h.holdBundle = {
     release: () => release(),
-    promise: new Promise<void>((r) => (release = r)),
+    promise: new Promise<void>((resolve) => (release = resolve)),
   };
+  return () => {
+    h.holdBundle = null;
+    release();
+  };
+}
+
+/** bundle の応答を止めて、1 回目の保存が native に届くまで進める。 */
+async function startHeldFirstSave(editor: TiptapEditor): Promise<() => void> {
+  const release = holdSaveReply();
   editor.commands.focus("start");
   await nextFrame();
   // 1 打鍵＝1 transaction＝保存 1 回＝伏線の版が 1 進む。2 打鍵（"AB"）だと、負荷で打鍵の間が
@@ -482,10 +490,7 @@ async function startHeldFirstSave(editor: TiptapEditor): Promise<() => void> {
   // 応答を止めるので、続く "XY" は割れない（1 回目の保存が in flight の間は次の保存が走らない）。
   await userEvent.keyboard("A");
   await waitFor(() => expect(h.saves).toHaveLength(1), { timeout: 5_000 });
-  return () => {
-    h.holdBundle = null;
-    release();
-  };
+  return release;
 }
 
 function startComposition(pm: HTMLElement, editor: TiptapEditor) {
@@ -891,13 +896,20 @@ describe("EAR-27 dirty な editor は peer の通知で本文も版も変えな�
       binding(5),
       markedDoc("peer text", h.fs.version),
     );
-    // 変換の途中で本文が変わる（dirty になる）。
-    editor.commands.insertContent("Q");
-    expect(isDirty()).toBe(true);
-    endComposition(pm);
-    await sleep(COMPOSITION_QUIET_MS + 400);
-    expect(editor.state.doc.textContent).toContain("Q");
-    expect(editor.state.doc.textContent).not.toContain("peer");
+    // 変換途中の編集を、退避した通知が処理される間も dirty に保つ。
+    // 保存応答を止めて、二つのタイマーの順序に試験結果が依存しないようにする。
+    const release = holdSaveReply();
+    try {
+      editor.commands.insertContent("Q");
+      expect(isDirty()).toBe(true);
+      endComposition(pm);
+      await sleep(COMPOSITION_QUIET_MS + 400);
+      expect(isDirty()).toBe(true);
+      expect(editor.state.doc.textContent).toContain("Q");
+      expect(editor.state.doc.textContent).not.toContain("peer");
+    } finally {
+      release();
+    }
     await waitForSaved();
     expect(h.saves[0]!.baseVersion).not.toBe(5);
   });

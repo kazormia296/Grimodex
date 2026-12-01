@@ -416,19 +416,37 @@ describe("useLicenseEditableSync lifecycle barrier", () => {
     expect(source).toMatch(
       /getEditor: \(\) =>[\s\S]{0,160}?editorWritableRef\.current[\s\S]{0,100}?inputProjectionReadyRef\.current[\s\S]{0,80}?editorRef\.current/,
     );
-    expect(source).toMatch(
+    const tipTapSource = readFileSync(
+      resolve(process.cwd(), "src/features/editor/useEditorPaneTipTap.ts"),
+      "utf8",
+    );
+    const loadSource = readFileSync(
+      resolve(
+        process.cwd(),
+        "src/features/editor/useEditorPaneDocumentLoad.ts",
+      ),
+      "utf8",
+    );
+    const liveSyncSource = readFileSync(
+      resolve(process.cwd(), "src/features/editor/useEditorPaneLiveSync.ts"),
+      "utf8",
+    );
+    expect(source).toMatch(/useEditorPaneTipTap\(/);
+    expect(source).toMatch(/useEditorPaneDocumentLoad\(/);
+    expect(source).toMatch(/useEditorPaneLiveSync\(/);
+    expect(tipTapSource).toMatch(
       /onFocus\(\) \{[\s\S]{0,1200}?loadedDocumentKeyRef\.current\?\.id === nodeId[\s\S]{0,1200}?setCurrent\(\{ kind, id: nodeId \}, editorRef\.current\)/,
     );
-    expect(source).toMatch(
+    expect(loadSource).toMatch(
       /mutationGate\.failLoad\(\);[\s\S]{0,220}?getFocusedEditor\(\) === editorRef\.current[\s\S]{0,100}?setCurrent\(null, null\)/,
     );
-    expect(source).toMatch(
+    expect(tipTapSource).toMatch(
       /doc changed while unloaded[\s\S]{0,400}?return;[\s\S]{0,200}?editor\.onUpdate/,
     );
-    expect(source).toMatch(
+    expect(liveSyncSource).toMatch(
       /beats changed while unloaded[\s\S]{0,180}?return;[\s\S]{0,120}?schedule\(\)/,
     );
-    expect(source).toMatch(
+    expect(liveSyncSource).toMatch(
       /setIsDirtyRef\.current\(true\);[\s\S]{0,260}?setDocumentDirty\([\s\S]{0,120}?dirtyDocumentKey,[\s\S]{0,80}?true/,
     );
   });
