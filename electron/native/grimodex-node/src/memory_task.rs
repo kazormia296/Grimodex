@@ -1,4 +1,4 @@
-//! Main-only Mastra commands capture the workspace instance at the JS call,
+//! Main-only memory and AgentRun commands capture the workspace instance at the JS call,
 //! before napi-rs can enqueue a future on Tokio. A queued command holds no DB,
 //! WAL lease or lifecycle participant, so Open, Restore and Shutdown can drain.
 //! Once running, the normal workspace snapshot protects the SQL through return.

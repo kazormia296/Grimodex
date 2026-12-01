@@ -49,6 +49,10 @@
 - `delete_event` の判断材料は対象の版と、同じ SELECT で全件を読んだ参加者（役割を含む）・場面との紐付け（incarnation を含む）・両方向の出来事の関係。承認交換は各集合を ID 順に揃えて照合し、Native は承認時の版と子の期待状態を削除と同じ transaction で照合する。対象を識別する `summary` は出来事の種別と ID に限り、子の照合には `target_basis` の digest を使う。付箋と派生索引はこの照合の対象外。[Native の期待状態（DR-A2T-3、#1245）](gate-a2-target-check-decisions.md#dr-a2t-3-出来事の削除の期待状態)
 - 読みと書き込みの間の窓：版つきの対象は Native の版の照合が、版の列が無い 4 本は Native の期待状態の照合が、書き込みの transaction の中で防ぐ。tree plan の挿入位置の兄弟は従来の扱い。
 
+## 承認交換からの読み直し
+
+main の `createMainAgentApprovalExchange` は、応答時に引数の写しと対象を読み、同じ窓・作品・workspace の記録済み Run から開く承認に使う。要求を開く時と回答時には同じ読み口から対象を読み直し、その都度1行の作品方針で必要な書き込み権限をすべて確かめる。あらすじを含む構成案には構成と本文の両方が必要になる。通知と回答を扱う時点でも発行元の窓と main の caller identity を照合する。実接続では、窓の破棄や workspace の切り替えで中断する元の turn の `AbortSignal` を渡す。製品起動への登録と承認画面は後続になる。
+
 ## 呼び手の約束（実接続の変更で守る）
 
 - `observed` には同じ読み口の結果を渡す。`null` のままだと、版つきの 6 本と版の無い 4 本は `target_changed` で拒まれる。
