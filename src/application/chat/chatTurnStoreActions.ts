@@ -1298,20 +1298,9 @@ function createChatTurnStoreActions(
                   finalAgentMetadata,
                 ) ?? lastMsg)
               : lastMsg;
-          const recoverableAgentAssistant =
-            assistantForPersistence?.role === "assistant" &&
-            (assistantForPersistence.content || outputTruncated) &&
-            sessionIdForPersist
-              ? {
-                  ...assistantForPersistence,
-                  sessionId: sessionIdForPersist,
-                  model: agentModel ?? null,
-                  tokensIn: agentTokensIn ?? null,
-                  tokensOut: agentTokensOut ?? null,
-                  metadata: finalAgentMetadata,
-                }
-              : undefined;
-          const persistAgentTurn = recovery.createAgentTurnPersistence({
+          // 表示先から消えた返信は保存用に復元する。
+          // 使用量と題名の確定には、従来どおり表示中の行を使う。
+          await recovery.persistAgentTurn({
             sessionId: sessionIdForPersist,
             userMetadata,
             promptSnapshot,
@@ -1346,14 +1335,6 @@ function createChatTurnStoreActions(
                 contextPlanDigest: agentContextPlanDigest,
                 titleLanguage: projectCtx?.language ?? "ja",
               }),
-          });
-          await persistCompletedTurn({
-            retry: persistAgentTurn,
-            sessionId: sessionIdForPersist,
-            ...(userMetadata ? { userMetadata } : {}),
-            ...(recoverableAgentAssistant
-              ? { assistantMessage: recoverableAgentAssistant }
-              : {}),
           });
         } catch (caught) {
           let e: unknown = caught;
