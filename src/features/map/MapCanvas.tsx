@@ -98,7 +98,11 @@ import {
   pendingEdgeLabelEdits,
 } from "./mapApi";
 import { AINodeDialog } from "./AINodeDialog";
-import { AiBranchEmptyResponseError } from "./mapAiApi";
+import {
+  AiBranchEmptyResponseError,
+  AiBranchStoppedError,
+  blockIfAiBranchStopped,
+} from "./mapAiApi";
 import { useAiSettingsStore } from "@/features/chat/store";
 import {
   collectAiBranchSeeds,
@@ -1566,6 +1570,8 @@ export function MapCanvas() {
   const handleOpenAiBranch = useCallback(
     (explicitSeedNodeId?: string) => {
       if (!boardId) return;
+      // 入力してもらった後で断らないように、開く前に確かめる。
+      if (blockIfAiBranchStopped()) return;
       let authority: AiOperationAuthority;
       try {
         // Seeds are a synchronous snapshot. Capture the board/project/workspace
@@ -1642,6 +1648,7 @@ export function MapCanvas() {
     async (prompt: string, count: 3 | 5 | 8, vsThreshold: number | null) => {
       if (!boardId || !aiBranchDialog) return;
       if (blockIfPolicyOff("chat")) return;
+      if (blockIfAiBranchStopped()) return;
       const dialogState = aiBranchDialog;
       setAiBranchDialog(null);
 
@@ -1700,6 +1707,8 @@ export function MapCanvas() {
           dialogState.authority,
           getCurrentProjectId(),
         );
+        // 生成を待つ間に壊れたら保存しない。
+        if (blockIfAiBranchStopped()) return;
         const result = await createAiBranch(
           dialogState.authority.resourceId,
           prompt,
@@ -1783,6 +1792,7 @@ export function MapCanvas() {
         // 従来 catch が無く、空応答は parseCards の silent-pad で隠れ、ネットワーク/
         // ポリシー失敗も無言だった。空応答(推論モデルの予算枯渇など)は専用文言で、
         // それ以外は汎用文言で必ずトーストする。
+        if (err instanceof AiBranchStoppedError) return;
         if (err instanceof AiBranchEmptyResponseError) {
           toast.error(t("map.toast.aiBranchEmptyResponse"));
         } else if (err instanceof AiBranchHiddenCheckFailedError) {

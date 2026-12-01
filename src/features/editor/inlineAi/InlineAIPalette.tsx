@@ -147,7 +147,7 @@ export function InlineAIPalette({
                 }
                 className="flex-1 rounded border border-border bg-background px-2 py-1.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring"
               />
-              {onSubmitAb && (
+              {onSubmitAb && bodyWriteGate.presentation !== "hidden" && (
                 <button
                   type="button"
                   onClick={handleSubmitAb}
