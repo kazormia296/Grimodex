@@ -13384,8 +13384,21 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "send_agent_message",
       );
       const response = parseWire(await sendAgentMessage(a, settings, apiKey));
+      let authorityArgs = a;
+      if (d.recordLegacyAgentResponse) {
+        // Match Native apply_provider_override using the settings captured for this send.
+        const model =
+          typeof a.model === "string" && a.model !== ""
+            ? a.model
+            : settings && typeof settings === "object" && "model" in settings
+              ? settings.model
+              : undefined;
+        if (!(await d.recordLegacyAgentResponse(a, response, model)))
+          return response;
+        authorityArgs = { ...a, model };
+      }
       return d.issueAgentAuthorityCapabilities
-        ? d.issueAgentAuthorityCapabilities(a, response)
+        ? d.issueAgentAuthorityCapabilities(authorityArgs, response)
         : response;
     },
   },
@@ -13754,6 +13767,12 @@ export interface DispatchDeps {
    * 呼出元以外のZustand storeにも即時反映するために使う。
    */
   broadcast?: (channel: string, payload: unknown) => void;
+  /** Only the legacy send records before Main considers issuing tool capabilities. */
+  recordLegacyAgentResponse?: (
+    args: CommandArgs,
+    response: unknown,
+    model: unknown,
+  ) => Promise<boolean>;
   /** Main-owned, turn-scoped capabilities are issued only by Electron main. */
   issueAgentAuthorityCapabilities?: (
     args: CommandArgs,
