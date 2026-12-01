@@ -10,6 +10,8 @@ use grimodex_ai::{AiProvider, AiSettings};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
+use super::profile_egress::ProfileEgressState;
+
 const POLICY_VERSION: &str = "mastra-memory/1";
 const DENIED: &str = "MASTRA_MEMORY_CONSENT_REQUIRED";
 
@@ -126,6 +128,8 @@ pub(crate) struct ConsentStatus {
 pub(crate) struct Store {
     directory: PathBuf,
     lock: Mutex<()>,
+    #[cfg(test)]
+    lock_waiting: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     observer_generation: watch::Sender<()>,
     reflector_generation: watch::Sender<()>,
 }
@@ -135,6 +139,8 @@ impl Store {
         Self {
             directory: directory.to_owned(),
             lock: Mutex::new(()),
+            #[cfg(test)]
+            lock_waiting: Mutex::new(None),
             observer_generation: watch::channel(()).0,
             reflector_generation: watch::channel(()).0,
         }
@@ -148,6 +154,10 @@ impl Store {
     }
 
     fn locked<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        #[cfg(test)]
+        if let Some(waiting) = self.lock_waiting.lock().unwrap().take() {
+            let _ = waiting.send(());
+        }
         let _guard = self.lock.lock().map_err(|_| anyhow::anyhow!("{DENIED}"))?;
         run()
     }
@@ -242,8 +252,12 @@ impl Store {
 
     // Invalidate before changing the AI settings, so an interrupted settings write
     // cannot revive an older consent after the provider or endpoint changes back.
-    pub fn write_ai_settings(&self, settings: &AiSettings) -> Result<()> {
-        self.locked(|| {
+    pub fn write_ai_settings(
+        &self,
+        settings: &AiSettings,
+        profile_egress: &ProfileEgressState,
+    ) -> Result<()> {
+        let update = || {
             let previous = self.current_settings();
             let mut next = settings.clone();
             next.normalize_openai_compatible();
@@ -280,6 +294,44 @@ impl Store {
                 }
             }
             grimodex_ai::write_ai_settings(&self.directory.join("ai-settings.json"), settings)
-        })
+        };
+        // Background audit can enter SQLite under consent, and DB commits can take profile state.
+        self.locked(|| profile_egress.with_route_update(update))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Backend;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn saving_ai_settings_waits_for_consent_without_holding_profile_locks() {
+        let root =
+            std::env::temp_dir().join(format!("grimodex-settings-lock-{}", uuid::Uuid::new_v4()));
+        let backend = Backend::new(root.to_string_lossy().into_owned(), None, None).unwrap();
+        let consent = &backend.state.mastra_memory_consent;
+        let profile = &backend.state.profile_egress;
+        let (waiting, reached_consent) = oneshot::channel();
+        *consent.lock_waiting.lock().unwrap() = Some(waiting);
+        let settings = serde_json::to_value(AiSettings::default()).unwrap();
+        let mut save = Box::pin(backend.save_ai_settings(settings));
+
+        let admission = {
+            let _consent = consent.lock.lock().unwrap();
+            tokio::select! {
+                reached = reached_consent => reached.unwrap(),
+                result = &mut save => panic!("settings save returned before reaching consent: {result:?}"),
+            }
+            profile.with_route_capture_commit(|| Ok(profile.status()))
+        };
+
+        save.await.unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(
+            admission.is_ok(),
+            "profile locks were held while waiting for consent"
+        );
     }
 }

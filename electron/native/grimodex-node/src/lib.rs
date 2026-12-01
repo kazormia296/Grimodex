@@ -17663,8 +17663,8 @@ impl Backend {
         let state = Arc::clone(&self.state);
         run_blocking(move || {
             state
-                .profile_egress
-                .with_route_update(|| state.mastra_memory_consent.write_ai_settings(&settings))?;
+                .mastra_memory_consent
+                .write_ai_settings(&settings, &state.profile_egress)?;
             Ok(())
         })
         .await
