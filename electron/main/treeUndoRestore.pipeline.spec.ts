@@ -916,3 +916,51 @@ describe("Trash restore brings back the owner's stickies (real Main + Native)", 
     ).toEqual([wanted("断片の付箋", 1)]);
   });
 });
+
+// Opening a Project prunes its expired Trash before the list is read.
+describe("Opening a Project prunes the expired Trash (real Main + Native)", () => {
+  it("removes a record past the retention days and keeps a younger one", async () => {
+    const w = await workspace();
+    const trash = await renderer("@/features/trash-bin/api");
+    const { useTrashBinStore } = await renderer(
+      "@/features/trash-bin/trashBinStore",
+    );
+    const { useSettingsStore } = await renderer(
+      "@/features/settings/settingsStore",
+    );
+    const { loadTrashForProject } = await renderer(
+      "@/features/trash-bin/retention",
+    );
+    const daysAgo = (days: number): string =>
+      new Date(Date.now() - days * 86_400_000).toISOString();
+    const add = async (id: string, deletedAt: string): Promise<void> => {
+      await trash.createTrashItem(
+        {
+          projectId: w.projectId,
+          kind: "text-fragment",
+          subKind: "text-fragment",
+          originSceneId: null,
+          originCodexId: null,
+          previewText: id,
+          previewMeta: null,
+          payload: { text: id, spans: [] },
+        },
+        { id, charCount: id.length, isInteresting: false, deletedAt },
+      );
+    };
+    useTrashBinStore.getState().resetForProject(w.projectId);
+    await add("retention-expired", daysAgo(61));
+    await add("retention-young", daysAgo(1));
+    await useSettingsStore.getState().loadAll(w.projectId);
+
+    await loadTrashForProject(w.projectId);
+
+    const left = (
+      await w.rows<{ id: string }>(
+        "SELECT id FROM trash_items WHERE id LIKE 'retention-%' ORDER BY id",
+      )
+    ).map((row) => row.id);
+    expect(left).toEqual(["retention-young"]);
+    expect(useTrashBinStore.getState().items.has("retention-young")).toBe(true);
+  });
+});
