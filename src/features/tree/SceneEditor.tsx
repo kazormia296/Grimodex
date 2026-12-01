@@ -368,7 +368,11 @@ export function SceneEditor() {
         inlineAiPending ? inlineAiOwnerGroup : null,
       )
     : secondaryGroupOpen
-      ? activeGroupIndex
+      ? // Zen は 1 画面だけ見せる。AI の差分の間は持ち主の側を見せる
+        // （もう片側は読むだけになり、差分の操作も持ち主にしか出ない）。
+        zenMode && inlineAiPending && inlineAiOwnerGroup !== null
+        ? inlineAiOwnerGroup
+        : activeGroupIndex
       : 0;
   const primaryOwnsPhoneProjection =
     phoneProjection && projectedActiveGroup === 0;

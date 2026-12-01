@@ -201,6 +201,7 @@ jobs:
       browser: ${{ steps.scope.outputs.browser }}
       lfm: ${{ steps.scope.outputs.lfm }}
       security: ${{ steps.scope.outputs.security }}
+      frontend: ${{ steps.scope.outputs.frontend }}
       cquery_cross_os: ${{ steps.crossos.outputs.cquery_cross_os }}
     steps:
       - name: Check out the diff
@@ -230,7 +231,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -u
-          lanes="journeys rust native migration windows browser lfm security"
+          lanes="journeys rust native migration windows browser lfm security frontend"
           decision=""
           # A pull request that changes the decision code or a workflow is never judged by that code:
           # git diff exits 1 for a change and 128 for an error, and both leave every lane running.
@@ -243,7 +244,7 @@ jobs:
             count="$(printf '%s\n' "$decision" | grep -Ecx "$lane=(true|false)")" || count=0
             [ "$count" = "1" ] || valid=0
           done
-          [ "$(printf '%s\n' "$decision" | grep -c .)" = "8" ] || valid=0
+          [ "$(printf '%s\n' "$decision" | grep -c .)" = "9" ] || valid=0
           fallback=0
           if [ "$valid" != "1" ]; then
             fallback=1
@@ -496,10 +497,14 @@ jobs:
 
   # frontend は Gate B2 の必須 job 名（Frontend (type-check / lint / test)）を保つ集約 job。
   # 静的検査は frontend-static で 1 回、Vitest は frontend-unit の 3 shard で並列に走る。
+  # frontend lane（docs だけの pull request で skip。scripts/ci-change-scope.json）では
+  # 2 つの子が skip され、この集約も skip される（rust-aggregate と同じ形）。
+  # 子の一方だけが skipped のときは、下の検証 step が fail-closed で赤にする。
+  # Gate B2 は push と workflow_dispatch の run だけを受け、そこでは lane が全部 true なので、この skip は届かない。
   frontend:
     name: Frontend (type-check / lint / test)
     needs: [frontend-static, frontend-unit]
-    if: ${{ !cancelled() && (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks) }}
+    if: ${{ !cancelled() && (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks) && needs.frontend-static.result != 'skipped' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -517,7 +522,8 @@ jobs:
 
   frontend-static:
     name: Frontend static checks (type-check / lint / architecture / web editor)
-    if: github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks) && needs.changes.outputs.frontend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -558,7 +564,8 @@ jobs:
 
   frontend-unit:
     name: Frontend unit tests (shard ${{ matrix.shard }}/3)
-    if: github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'schedule' && !inputs.source_focused && !inputs.source_canonical_contracts && !inputs.canonical_profile && !inputs.candidate_base && !inputs.candidate_head && !inputs.max_parallel_tasks) && needs.changes.outputs.frontend != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -2039,7 +2046,11 @@ jobs:
       # and the integration binaries are the same as the `native-current-human-capture`
       # commands of the impact suite `nir1-entity-relation-review`
       # (scripts/quality/impact-map.mjs), which stays as it is. They are not a
-      # whole-library run (about 2,940 tests, 17-21 minutes). A filter that
+      # whole-library run (about 2,940 tests, 17-21 minutes). The last three filters
+      # (scene_disclosure, related_scenes_requalification, scene_body_declaration)
+      # compile only with the feature and ran in no job before; the K2/5 PR-1
+      # rewrote about 1,400 lines of those tests (about 70 s, 14 s and 54 s).
+      # A filter that
       # matches no test (a renamed module) selects nothing and still succeeds, so
       # the step fails then; each filter is guarded on its own. The run text is
       # pinned by scripts/ci-pause.test.mjs.
@@ -2055,7 +2066,10 @@ jobs:
             narrative_extraction::nir1_history_budget \
             narrative_extraction::nir1_history_adoption \
             nir1_generation::tests::hc1_reads \
-            narrative_extraction::nir1_packing; do
+            narrative_extraction::nir1_packing \
+            narrative_extraction::nir1_graph::scene_disclosure \
+            narrative_extraction::nir1_graph::related_scenes_requalification \
+            narrative_extraction::scene_body_declaration; do
             cargo test -p grimodex-db --features native-current-human-capture --lib "$filter" -- --test-threads=1 2>&1 | tee "$log"
             passed="$(awk '/^test result: /{for(i=2;i<=NF;i++)if($i=="passed;")s+=$(i-1)}END{print s+0}' "$log")"
             echo "$filter: $passed tests passed"
@@ -2113,7 +2127,9 @@ jobs:
         # event, a tag push) keep the three-OS matrix.
         os: ${{ fromJSON(github.event_name == 'schedule' && '["macos-latest","windows-latest"]' || ((inputs.canonical_profile == 'c-query-practical' || inputs.canonical_profile == 'c-query-lifecycle' || github.event_name == 'pull_request' || needs.changes.outputs.cquery_cross_os == 'false') && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]')) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # The macOS leg spends most of its time in the release build; it took 43 to
+    # 45 minutes and once ran out of time (2026-11-29). Only macOS gets 60.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 60 || 45 }}
     steps:
       - name: Validate standalone C-query worker selection
         if: inputs.canonical_profile

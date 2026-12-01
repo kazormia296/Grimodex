@@ -8,28 +8,14 @@ import {
   listPhasesByEntryIds,
 } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
-import { isCodexContextModeHiddenFromAi } from "./codexVisibilityPolicy";
+import {
+  decideCodexAiVisibility,
+  type CodexTextForAi,
+} from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
 import { resolveCodexContexts } from "./resolvedCodexContext";
-import type { TemporalAnchor } from "./sceneTimeIndex";
 
-/** Phase 解決後の、AI へ渡してよい Codex の文（hidden でないものだけ）。 */
-export interface CodexTextForAi {
-  summary: string | null;
-  content: string;
-  /**
-   * base の mode が hidden（または不明）で、Phase 解決後は hidden でないもの。
-   * true のときだけ summary・content・detailValues が Phase 解決後で、false なら base の文
-   * （hidden でない項目の文は今までどおり base のまま返す）。
-   */
-  released: boolean;
-  /** Phase 解決後の mode（解決結果が無ければ base）。 */
-  mode: string;
-  /**
-   * released で `withDetails` のときだけ。Phase 解決後の詳細値（definitionId → 値。null は
-   * Phase による消去）。base の詳細は作者が秘匿した状態の値なので、これを使う。
-   */
-  detailValues?: ReadonlyMap<string, string | null>;
-}
+// 判定の本体は共有の純関数（renderer と read core が同じ関数を呼ぶ）。型はそこへ移し、公開 API は変えない。
+export type { CodexTextForAi };
 
 export interface CodexAiResolution {
   /** hidden・不明な mode・DB に無い id。 */
@@ -44,15 +30,23 @@ export interface CodexAiResolution {
  *
  * 契機を持たない AI 経路（chat の agent tool、beat、インライン AI）が、chat の通常の
  * 文脈と同じ判定で hidden を落とすための共通の入口。判定は chat と同じく、候補を
- * Phase 解決してから `codexVisibilityPolicy` の正本で行う。anchor は
- * `nonSceneContextSource` と同じ規則で、現在の場面があればその場面、なければ base。
+ * Phase 解決してから `codexVisibilityPolicy` の正本で行う。anchor は現在の場面があれば
+ * その場面、なければ base。場面を解決できないときに Phase が hidden にする項目を hidden に
+ * 倒す規則（下の fail-closed）と、起点の場面を失った（NULL・削除・archived）hidden の Phase を
+ * 持つ項目を hidden に倒す規則（DR-MP4-46）は、chat の通常の文脈（`nonSceneContextSource`・
+ * `sceneContextSource`。後者の規則は codex scope の latest も対象）も同じ関数
+ * （`codexAiVisibility.ts` の `listEntryIdsClosedForAi`）で適用する。
  *
  * base が hidden でも現在の場面の Phase で mentioned 等に解除されたものは通すが、
  * その文は base ではなく Phase 解決後（chat の通常の文脈と同じ）を返す（`released`）。
  * base の文は作者が秘匿と印した内容そのものだからである。base が hidden でない項目の
  * 文は置き換えない（`released` が false で base の文のまま）。
  *
- * fail-closed：DB に無い id・不明な mode も hidden に数える。suppress・mentioned・
+ * fail-closed：DB に無い id・不明な mode も hidden に数える。現在の場面が `sceneTimeIndex` に
+ * 無い・場面なし（Phase が解決できない）ときは、Phase が hidden にする項目も hidden に倒す（DR-MP4-41 (a)、
+ * 判定は `decideCodexAiVisibility`）。hidden にする Phase の起点の場面を失った項目も、場面が解決できても
+ * hidden に倒す（DR-MP4-46。resolver はその Phase を skip するため）。判定の途中で project が切り替わったときは、渡された id を
+ * 全部 hidden にする（(b)）。suppress・mentioned・
  * Phase による絞り込みは足さない（全部開示、hidden だけを守る）。
  * `withContent` が false なら本文は DB から読まず空文字で返す（要約だけの経路用）。
  */
@@ -69,6 +63,10 @@ export async function resolveCodexForAi(input: {
   const hidden = new Set<string>();
   const texts = new Map<string, CodexTextForAi>();
   if (ids.length === 0) return { hidden, texts };
+  // DR-MP4-41 (b)：判定は DB の await をまたいで store（index・mode）を読む。その間に project が
+  // 切り替わる（resetForProject で projectEpoch が進む）と、index は空・mode は前の値で、別の
+  // project の判定になる。切替をまたいだら、渡された id を全部 hidden にして返す（fail-closed）。
+  const startEpoch = usePhaseStore.getState().projectEpoch;
 
   const baseColumns = {
     id: codexEntries.id,
@@ -105,38 +103,21 @@ export async function resolveCodexForAi(input: {
   if (entries.length === 0) return { hidden, texts };
 
   const phases = await listPhasesByEntryIds(entries.map((entry) => entry.id));
-  const { sceneTimeIndex, resolutionMode } = usePhaseStore.getState();
-  const sceneId = input.sceneId?.trim();
-  const anchor: TemporalAnchor = sceneId
-    ? { kind: "scene", sceneId }
-    : { kind: "base" };
-  const { resolvedById } = resolveCodexContexts({
+  const phaseState = usePhaseStore.getState();
+  if (phaseState.projectEpoch !== startEpoch) {
+    return { hidden: new Set(ids), texts: new Map() };
+  }
+  const { sceneTimeIndex, resolutionMode } = phaseState;
+  const decision = decideCodexAiVisibility({
     entries,
     phases,
-    anchor,
+    sceneId: input.sceneId,
     sceneTimeIndex,
-    resolutionMode,
+    resolutionMode: { kind: "resolved", mode: resolutionMode },
   });
-  const released: typeof entries = [];
-  for (const entry of entries) {
-    const resolved = resolvedById.get(entry.id);
-    const mode = resolved?.contextMode ?? entry.contextMode;
-    if (isCodexContextModeHiddenFromAi(mode)) {
-      hidden.add(entry.id);
-      continue;
-    }
-    // 置き換えは「base が hidden（または不明）で、解決後が hidden でない」項目だけ。
-    const isReleased =
-      resolved !== undefined &&
-      isCodexContextModeHiddenFromAi(entry.contextMode);
-    if (isReleased) released.push(entry);
-    texts.set(entry.id, {
-      summary: isReleased ? resolved.summary : entry.summary,
-      content: isReleased ? resolved.content : entry.content,
-      released: isReleased,
-      mode,
-    });
-  }
+  for (const id of decision.hidden) hidden.add(id);
+  for (const [id, text] of decision.texts) texts.set(id, text);
+  const { released, anchor } = decision;
   if (input.withDetails && released.length > 0) {
     // 詳細は Phase の override と base の値から解決する（chat の sceneContextSource と同じ形）。
     const releasedIds = released.map((entry) => entry.id);

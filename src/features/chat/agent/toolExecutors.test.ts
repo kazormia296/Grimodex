@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import i18next from "@/lib/i18n";
 
 // Mock deps so executors can be dispatched without a real Tauri / DB runtime.
 const {
   mockInvoke,
-  mockListOpenForeshadows,
+  mockReadOpenForeshadowWire,
+  mockReadForeshadowListWithLabelsWire,
   mockTreeProjectId,
   mockAgentCreateForeshadow,
   mockAgentUpdateForeshadow,
@@ -18,11 +20,13 @@ const {
   mockAgentUnlinkSceneEvent,
   mockAgentAddEventRelation,
   mockAgentRemoveEventRelation,
+  mockAgentProposeSceneBody,
   mockProjectId,
   mockDbRows,
 } = vi.hoisted(() => ({
   mockInvoke: vi.fn(),
-  mockListOpenForeshadows: vi.fn(),
+  mockReadOpenForeshadowWire: vi.fn(),
+  mockReadForeshadowListWithLabelsWire: vi.fn(),
   mockTreeProjectId: vi.fn<() => string | null>(),
   mockAgentCreateForeshadow: vi.fn(),
   mockAgentUpdateForeshadow: vi.fn(),
@@ -37,6 +41,7 @@ const {
   mockAgentUnlinkSceneEvent: vi.fn(),
   mockAgentAddEventRelation: vi.fn(),
   mockAgentRemoveEventRelation: vi.fn(),
+  mockAgentProposeSceneBody: vi.fn(),
   mockProjectId: vi.fn<() => string>(),
   mockDbRows: vi.fn<() => unknown[]>(),
 }));
@@ -48,6 +53,9 @@ vi.mock("@/features/agent-writes/codex", () => ({
 
 vi.mock("@/features/agent-writes/snippet", () => ({
   agentCreateSnippet: mockAgentCreateSnippet,
+}));
+vi.mock("@/features/agent-writes/prose", () => ({
+  agentProposeSceneBody: mockAgentProposeSceneBody,
 }));
 
 vi.mock("@/features/agent-writes/foreshadow", () => ({
@@ -80,10 +88,28 @@ vi.mock("@/features/codex/context/codexHiddenFromAi", () => ({
   }),
 }));
 
+// 4 本の Codex tool（search_codex など）は MP-4b PR-8b で共有 core の判定を通る。core は Phase を
+// renderer の `listPhasesByEntryIds` から読む（loader port）ので、ここでは Phase 無しにする。
+// hidden の判定そのものは toolExecutors.codexHidden.test.ts が検証する。
+vi.mock("@/features/codex/phaseApi", () => ({
+  listPhasesByEntryIds: async () => [],
+  listDetailOverridesByPhaseIds: async () => [],
+}));
+
 vi.mock("@/lib/tauri", () => ({ invoke: mockInvoke }));
 
+const mockStopText = vi.hoisted(() => vi.fn((): string | null => null));
+vi.mock("@/features/ai-policy/policyGuard", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/ai-policy/policyGuard")
+  >()),
+  aiPolicyStopText: mockStopText,
+  cachedAiPolicyWriteFailure: () => null,
+}));
+
 vi.mock("@/features/foreshadow/api", () => ({
-  listOpenForeshadowsForContext: mockListOpenForeshadows,
+  readOpenForeshadowWire: mockReadOpenForeshadowWire,
+  readForeshadowListWithLabelsWire: mockReadForeshadowListWithLabelsWire,
 }));
 
 vi.mock("@/features/tree/treeStore", () => ({
@@ -125,6 +151,7 @@ vi.mock("@/features/codex/prosemirrorTextExtractor", () => ({
   extractPlainText: vi.fn(),
 }));
 vi.mock("../contextBuilder", () => ({
+  ensureTokenizer: async () => {},
   countTokens: (s: string) => (s ? s.length : 0),
 }));
 // propose_setting_change の本体は settingProposalTools.test.ts で検証する。ここは dispatch だけ。
@@ -135,6 +162,7 @@ vi.mock("./settingProposalTools", () => ({
   proposeSettingChangeTool: mockProposeSettingChange,
 }));
 
+import { AiPolicyWriteBlockedError } from "@/features/ai-policy/writeBlockedError";
 import {
   executeTool,
   executeReadOnlyTool,
@@ -143,14 +171,31 @@ import {
   MUTATING_EXECUTORS,
 } from "./toolExecutors";
 import { MUTATING_TOOL_NAMES } from "../toolProtocolParse";
+import { runAgentLoop, type AgentLoopOptions } from "./agentLoop";
+import { AGENT_TOOL_MANIFEST } from "./toolManifest";
 import {
   getDeterministicAgentTools,
   READ_ONLY_TOOL_NAMES,
 } from "./toolDefinitions";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { invalidateChronicleToolCache } from "./chronicleToolCache";
+import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
 
 const TOOL_TEST_WORKSPACE_PATH = "/workspace/tool-executors-test";
+const mainGrant = {
+  capability: "main-capability",
+  chatMessageId: "assistant-1",
+  executionId: "execution-1",
+  mainOwnedProvenanceId: "provenance-1",
+};
+
+function executeWithGrant(
+  name: string,
+  toolCallId: string,
+  params: Record<string, unknown>,
+) {
+  return executeTool(name, toolCallId, params, mainGrant);
+}
 
 beforeEach(() => {
   mockProjectId.mockReturnValue("project-1");
@@ -164,6 +209,138 @@ beforeEach(() => {
 
 afterEach(() => {
   setCurrentWorkspaceIdentity(null);
+  useProseStagingStore.getState().clear();
+});
+
+describe("executeTool — main authorization for protected writes", () => {
+  it("the legacy loop dispatches only the tool call named by the main grant", async () => {
+    const name = "create_snippet";
+    const sendToLLM = vi
+      .fn<AgentLoopOptions["sendToLLM"]>()
+      .mockResolvedValueOnce({
+        blocks: [
+          { type: "tool_use", id: "first", name, input: { title: "Skipped" } },
+          { type: "tool_use", id: "second", name, input: { title: "Kept" } },
+        ],
+        stopReason: "tool_use",
+        agentAuthorityCapabilities: { second: mainGrant },
+      })
+      .mockResolvedValueOnce({ blocks: [], stopReason: "end_turn" });
+    mockAgentCreateSnippet
+      .mockReset()
+      .mockResolvedValue({ id: "snippet-1", title: "Kept" });
+
+    await runAgentLoop({
+      messages: [{ role: "user", content: "Save a note" }],
+      tools: getDeterministicAgentTools().filter((tool) => tool.name === name),
+      tokenBudget: 4000,
+      sendToLLM,
+      executeTool,
+      onProgress: vi.fn(),
+      onTextChunk: vi.fn(),
+      callLimitMessage: "Call limit reached",
+      tokenBudgetMessage: "Token limit reached",
+    });
+
+    expect(mockAgentCreateSnippet).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ title: "Kept" }),
+      mainGrant.chatMessageId,
+      expect.objectContaining({
+        toolCallId: "second",
+        agentAuthorityCapability: mainGrant.capability,
+      }),
+    );
+    expect(sendToLLM.mock.calls[1]![0]).toContainEqual({
+      role: "tool_result",
+      toolUseId: "first",
+      content: "Error: Tool execution requires authorization.",
+      isError: true,
+    });
+  });
+  const protectedTools = AGENT_TOOL_MANIFEST.filter(
+    ({ effect }) => effect === "mutate" || effect === "destructive",
+  );
+  it.each(protectedTools)(
+    "refuses $name before dispatch without a grant",
+    async ({ name }) => {
+      mockProjectId.mockClear();
+      mockInvoke.mockClear();
+      const result = await executeTool(name, "call-1", {
+        approved: true,
+        resolution: "approved",
+        authorization: mainGrant,
+      });
+      expect(result).toEqual({
+        toolCallId: "call-1",
+        name,
+        error:
+          "The tool input contains unsupported fields. Remove fields not listed in the tool schema and try again.",
+        summary: i18next.t("chat.toolInputUnsupported"),
+        tokensUsed: 0,
+        content: null,
+      });
+      expect(mockProjectId).not.toHaveBeenCalled();
+      expect(mockInvoke).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { capability: "main-capability" },
+    { ...mainGrant, capability: " " },
+    { ...mainGrant, executionId: "" },
+    { ...mainGrant, chatMessageId: "" },
+    { ...mainGrant, mainOwnedProvenanceId: "" },
+    { ...mainGrant, toolCallId: "other-call" },
+  ])("refuses an incomplete or mismatched grant", async (authorization) => {
+    mockAgentCreateSnippet.mockClear();
+    const result = await executeTool(
+      "create_snippet",
+      "call-1",
+      { title: "Note" },
+      authorization,
+    );
+    expect(result.error).toBe("Tool execution requires authorization.");
+    expect(mockAgentCreateSnippet).not.toHaveBeenCalled();
+  });
+});
+
+describe("executeTool — propose_scene_body staging", () => {
+  it("stages the proposal without applying scene body content", async () => {
+    mockAgentProposeSceneBody.mockResolvedValue({
+      stagingId: "stage-1",
+      sceneId: "scene-1",
+      status: "proposed",
+    });
+    const result = await executeTool(
+      "propose_scene_body",
+      "call-proposal",
+      { sceneId: "scene-1", text: "New prose", mode: "append" },
+      {
+        capability: "cap-1",
+        chatMessageId: "message-1",
+        toolCallId: "call-proposal",
+        executionId: "execution-1",
+        mainOwnedProvenanceId: "provenance-1",
+      },
+    );
+
+    expect(mockAgentProposeSceneBody).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sceneId: "scene-1",
+        text: "New prose",
+        mode: "append",
+        agentAuthorityCapability: "cap-1",
+      }),
+    );
+    expect(useProseStagingStore.getState().pending).toMatchObject({
+      stagingId: "stage-1",
+      sceneId: "scene-1",
+      text: "New prose",
+      mode: "append",
+    });
+    expect(mockInvoke).not.toHaveBeenCalled();
+    expect(result.error).toBeUndefined();
+  });
 });
 
 // ── read-only allowlist 不変条件 (security review F-2) ───────────────────────
@@ -308,28 +485,108 @@ describe("executeReadOnlyTool — read-only dispatch invariant", () => {
 describe("executeTool — Phase 3 dispatch", () => {
   beforeEach(() => {
     mockInvoke.mockReset();
-    mockListOpenForeshadows.mockReset();
+    mockReadOpenForeshadowWire.mockReset();
+    mockReadForeshadowListWithLabelsWire.mockReset();
     mockTreeProjectId.mockReset();
   });
 
-  it("list_open_foreshadows returns rows from foreshadow API", async () => {
+  // MP-4b PR-5b：port は「wire を返すだけ」（`readOpenForeshadowWire`）で、組み立ては共有 core。
+  // PR-4 の方針（mock の seam を保つ）から外れる（この it と下の「project が無い」の 2 件の mock。DR-MP4-35）。意図は同じ：
+  // 結果の各 field（id・title・intent・loadBearing・setupCount）を確かめ続ける。
+  it("list_open_foreshadows builds its rows from the foreshadow wire", async () => {
     mockTreeProjectId.mockReturnValue("p1");
-    mockListOpenForeshadows.mockResolvedValue([
-      {
-        id: "f1",
-        title: "失われた剣",
-        intent: "勇者の使命",
-        loadBearing: "critical" as const,
-        setupCount: 2,
-      },
-    ]);
+    mockReadOpenForeshadowWire.mockResolvedValue({
+      foreshadows: [
+        {
+          id: "f1",
+          title: "失われた剣",
+          intent: "勇者の使命",
+          load_bearing: "critical",
+          version: 0,
+          payoff_confirmed: 0,
+          abandoned: 0,
+          updated_at: 1_767_225_600_000,
+        },
+      ],
+      setups: [
+        { foreshadow_id: "f1", is_orphan: 0 },
+        { foreshadow_id: "f1", is_orphan: 0 },
+        { foreshadow_id: "f1", is_orphan: 1 },
+      ],
+    });
 
     const result = await executeTool("list_open_foreshadows", "call-1", {});
     expect(result.error).toBeUndefined();
     expect(result.name).toBe("list_open_foreshadows");
-    expect(Array.isArray(result.content)).toBe(true);
-    expect((result.content as unknown[]).length).toBe(1);
-    expect(mockListOpenForeshadows).toHaveBeenCalledWith("p1");
+    expect(result.content).toEqual([
+      {
+        id: "f1",
+        title: "失われた剣",
+        intent: "勇者の使命",
+        loadBearing: "critical",
+        setupCount: 2,
+      },
+    ]);
+    expect(result.summary).toBe("1 open foreshadowing items");
+    expect(mockReadOpenForeshadowWire).toHaveBeenCalledWith("p1");
+  });
+
+  it("list_open_foreshadows uses the settled-list port for includeSettled", async () => {
+    mockTreeProjectId.mockReturnValue("p1");
+    mockReadForeshadowListWithLabelsWire.mockResolvedValue({
+      foreshadows: [
+        {
+          id: "open",
+          title: "未回収",
+          intent: null,
+          load_bearing: "critical",
+          payoff_confirmed: 0,
+          abandoned: 0,
+          updated_at: 1_767_225_600_000,
+        },
+        {
+          id: "settled",
+          title: "回収済み",
+          intent: "回収した",
+          load_bearing: "optional",
+          payoff_confirmed: 1,
+          abandoned: 0,
+          updated_at: 1_767_225_600_001,
+        },
+        {
+          id: "abandoned",
+          title: "放棄",
+          payoff_confirmed: 1,
+          abandoned: 1,
+          updated_at: 1_767_225_600_002,
+        },
+      ],
+      setups: [],
+    });
+
+    const result = await executeTool("list_open_foreshadows", "call-settled", {
+      includeSettled: true,
+    });
+    expect(result.content).toEqual([
+      {
+        id: "open",
+        title: "未回収",
+        intent: "",
+        loadBearing: "critical",
+        setupCount: 0,
+      },
+      {
+        id: "settled",
+        title: "回収済み",
+        intent: "回収した",
+        loadBearing: "optional",
+        setupCount: 0,
+        settled: true,
+      },
+    ]);
+    expect(result.summary).toBe("2 foreshadowing items (1 settled)");
+    expect(mockReadForeshadowListWithLabelsWire).toHaveBeenCalledWith("p1");
+    expect(mockReadOpenForeshadowWire).not.toHaveBeenCalled();
   });
 
   it("list_open_foreshadows returns empty when no project is active", async () => {
@@ -337,7 +594,7 @@ describe("executeTool — Phase 3 dispatch", () => {
     const result = await executeTool("list_open_foreshadows", "call-2", {});
     expect(result.error).toBeUndefined();
     expect(result.summary).toContain("No active project");
-    expect(mockListOpenForeshadows).not.toHaveBeenCalled();
+    expect(mockReadOpenForeshadowWire).not.toHaveBeenCalled();
   });
 
   it("get_foreshadow_detail rejects empty id without throwing", async () => {
@@ -376,49 +633,83 @@ describe("foreshadow write executors", () => {
   });
 
   it("create_foreshadow requires title (error result, no write)", async () => {
-    const result = await executeTool("create_foreshadow", "call-f1", {});
+    const result = await executeWithGrant("create_foreshadow", "call-f1", {});
     expect(result.error).toBeTruthy();
     expect(mockAgentCreateForeshadow).not.toHaveBeenCalled();
   });
 
-  it("create_foreshadow returns id/title/secret on success", async () => {
-    mockAgentCreateForeshadow.mockResolvedValue({
-      id: "f1",
-      title: "刻印の謎",
-      secret: true,
-    });
-    const result = await executeTool("create_foreshadow", "call-f2", {
-      title: "刻印の謎",
-      intent: "後で回収",
-      loadBearing: "critical",
-    });
-    expect(result.error).toBeUndefined();
-    expect(result.content).toMatchObject({
-      id: "f1",
-      title: "刻印の謎",
-      secret: true,
-    });
-    expect(mockAgentCreateForeshadow).toHaveBeenCalledWith(
-      expect.objectContaining({
+  it("create_foreshadow rejects secret=true, string, number, and null without writing", async () => {
+    for (const secret of [true, "true", 1, null]) {
+      const result = await executeWithGrant("create_foreshadow", "call-f2", {
+        title: "刻印の謎",
+        secret,
+      });
+      expect(result.error).toBe(
+        "secret is no longer supported: foreshadows cannot be hidden from the AI. Omit it.",
+      );
+      expect(mockAgentCreateForeshadow).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([{}, { secret: false }])(
+    "create_foreshadow returns id/title and always writes secret=false (%#)",
+    async (secretInput) => {
+      mockAgentCreateForeshadow.mockResolvedValue({
+        id: "f1",
+        title: "刻印の謎",
+        secret: false,
+      });
+      const result = await executeWithGrant("create_foreshadow", "call-f2", {
         title: "刻印の謎",
         intent: "後で回収",
         loadBearing: "critical",
-      }),
-    );
-  });
+        ...secretInput,
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.content).toEqual({
+        id: "f1",
+        title: "刻印の謎",
+      });
+      expect(result.summary).toBe("Created foreshadow '刻印の謎'");
+      expect(mockAgentCreateForeshadow).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "刻印の謎",
+          intent: "後で回収",
+          loadBearing: "critical",
+          secret: false,
+        }),
+        expect.objectContaining({
+          agentAuthorityCapability: mainGrant.capability,
+        }),
+      );
+    },
+  );
 
   it("create_foreshadow wraps agent-write failures as error results", async () => {
     mockAgentCreateForeshadow.mockRejectedValue(
       new Error("knowledgeWrite policy is off"),
     );
-    const result = await executeTool("create_foreshadow", "call-f3", {
+    const result = await executeWithGrant("create_foreshadow", "call-f3", {
       title: "x",
     });
     expect(result.error).toBe("knowledgeWrite policy is off");
   });
 
+  it("shows the stop reason on the result line and keeps the model error", async () => {
+    mockStopText.mockReturnValueOnce("画面の行の理由");
+    mockAgentCreateForeshadow.mockRejectedValue(
+      new AiPolicyWriteBlockedError("knowledgeWrite"),
+    );
+    const result = await executeWithGrant("create_foreshadow", "call-f3b", {
+      title: "x",
+    });
+    expect(mockStopText).toHaveBeenCalledWith("knowledgeWrite");
+    expect(result.summary).toBe("画面の行の理由");
+    expect(result.error).toBe("knowledgeWrite policy is off");
+  });
+
   it("update_foreshadow requires id (error result, no write)", async () => {
-    const result = await executeTool("update_foreshadow", "call-f4", {
+    const result = await executeWithGrant("update_foreshadow", "call-f4", {
       title: "renamed",
     });
     expect(result.error).toBeTruthy();
@@ -432,7 +723,7 @@ describe("foreshadow write executors", () => {
       payoffConfirmed: true,
       abandoned: false,
     });
-    const result = await executeTool("update_foreshadow", "call-f5", {
+    const result = await executeWithGrant("update_foreshadow", "call-f5", {
       id: "f1",
       baseVersion: 3,
       payoffConfirmed: true,
@@ -445,8 +736,29 @@ describe("foreshadow write executors", () => {
         baseVersion: 3,
         payoffConfirmed: true,
       }),
+      expect.objectContaining({
+        agentAuthorityCapability: mainGrant.capability,
+      }),
+    );
+    expect(mockAgentUpdateForeshadow.mock.calls[0]?.[0]).not.toHaveProperty(
+      "secret",
     );
   });
+
+  it.each([true, false])(
+    "update_foreshadow rejects the secret key with value %s without writing",
+    async (secret) => {
+      const result = await executeWithGrant("update_foreshadow", "call-f6", {
+        id: "f1",
+        baseVersion: 3,
+        secret,
+      });
+      expect(result.error).toBe(
+        "secret is no longer supported: foreshadows cannot be hidden from the AI. Omit it.",
+      );
+      expect(mockAgentUpdateForeshadow).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("Codex and Snippet rich-text write executors", () => {
@@ -463,7 +775,7 @@ describe("Codex and Snippet rich-text write executors", () => {
       type: "character",
     });
 
-    const result = await executeTool("create_codex_entry", "call-c1", {
+    const result = await executeWithGrant("create_codex_entry", "call-c1", {
       type: "character",
       name: "Akane",
       content: "# Profile\n\nMain character.",
@@ -486,7 +798,7 @@ describe("Codex and Snippet rich-text write executors", () => {
   });
 
   it("rejects malformed aliases without calling a Codex writer", async () => {
-    const result = await executeTool("update_codex_entry", "call-c2", {
+    const result = await executeWithGrant("update_codex_entry", "call-c2", {
       id: "entry-1",
       aliases: ["valid", 42],
     });
@@ -496,7 +808,7 @@ describe("Codex and Snippet rich-text write executors", () => {
   });
 
   it("rejects excessive aliases without calling a Codex writer", async () => {
-    const result = await executeTool("create_codex_entry", "call-c3", {
+    const result = await executeWithGrant("create_codex_entry", "call-c3", {
       type: "character",
       name: "Akane",
       aliases: Array.from({ length: 101 }, (_, index) => `alias-${index}`),
@@ -512,7 +824,7 @@ describe("Codex and Snippet rich-text write executors", () => {
       title: "Opening",
     });
 
-    const result = await executeTool("create_snippet", "call-s1", {
+    const result = await executeWithGrant("create_snippet", "call-s1", {
       title: "Opening",
       content: "**Storm** at midnight.",
     });
@@ -601,15 +913,15 @@ describe("durable mutation tool request identity", () => {
       },
       {
         name: "create_event",
-        params: { title: "Arrival" },
+        params: { title: "Arrival", startTime: 1, precision: "exact" },
         writer: mockAgentCreateEvent,
       },
     ] as const;
 
     const requestIds = new Set<string>();
     for (const { name, params, writer } of cases) {
-      await executeTool(name, "stable-tool-call", params);
-      await executeTool(name, "stable-tool-call", params);
+      await executeWithGrant(name, "stable-tool-call", params);
+      await executeWithGrant(name, "stable-tool-call", params);
 
       const firstRequestId = writer.mock.calls[0]![0].requestId as string;
       const retryRequestId = writer.mock.calls[1]![0].requestId as string;
@@ -621,7 +933,7 @@ describe("durable mutation tool request identity", () => {
     expect(requestIds.size).toBe(cases.length);
 
     mockProjectId.mockReturnValue("project-2");
-    await executeTool("create_codex_entry", "stable-tool-call", {
+    await executeWithGrant("create_codex_entry", "stable-tool-call", {
       type: "character",
       name: "Akane",
     });
@@ -629,7 +941,7 @@ describe("durable mutation tool request identity", () => {
       mockAgentCreateCodexEntry.mock.calls[0]![0].requestId,
     );
 
-    await executeTool("create_codex_entry", "different-tool-call", {
+    await executeWithGrant("create_codex_entry", "different-tool-call", {
       type: "character",
       name: "Akane",
     });
@@ -649,23 +961,17 @@ describe("durable mutation tool request identity", () => {
       secret: true,
     });
 
-    const commonAuthorization = {
-      capability: "main-capability",
-      chatMessageId: "assistant-1",
-      executionId: "execution-1",
-      mainOwnedProvenanceId: "provenance-1",
-    };
     await executeTool(
       "create_event",
       "event-call",
-      { title: "Arrival" },
-      { ...commonAuthorization, expectedEntityId: "event-from-main" },
+      { title: "Arrival", startTime: 1, precision: "exact" },
+      { ...mainGrant, expectedEntityId: "event-from-main" },
     );
     await executeTool(
       "create_foreshadow",
       "foreshadow-call",
       { title: "The seal" },
-      { ...commonAuthorization, expectedEntityId: "foreshadow-from-main" },
+      { ...mainGrant, expectedEntityId: "foreshadow-from-main" },
     );
 
     expect(mockAgentCreateEvent).toHaveBeenCalledWith(
@@ -746,8 +1052,16 @@ describe("durable mutation tool request identity", () => {
 
     const requestIds = new Set<string>();
     for (const { name, params, writer, requestIdAt } of cases) {
-      const first = await executeTool(name, "stable-chronicle-call", params);
-      const retry = await executeTool(name, "stable-chronicle-call", params);
+      const first = await executeWithGrant(
+        name,
+        "stable-chronicle-call",
+        params,
+      );
+      const retry = await executeWithGrant(
+        name,
+        "stable-chronicle-call",
+        params,
+      );
       expect(first.error).toBeUndefined();
       expect(retry.error).toBeUndefined();
       const firstRequestId = requestIdAt(writer.mock.calls[0] as unknown[]);
@@ -777,7 +1091,7 @@ describe("durable mutation tool request identity", () => {
     });
 
     try {
-      const pending = executeTool("create_codex_entry", "stale-call", {
+      const pending = executeWithGrant("create_codex_entry", "stale-call", {
         type: "character",
         name: "Stale",
       });
@@ -972,12 +1286,22 @@ describe("search_codex hybrid fusion (段階3)", () => {
   });
 
   it("fuses dense and sparse results", async () => {
+    // どの select にも同じ行が返る。core の判定（entries の select）が読む contextMode を持たせ、
+    // dense の hit（e-dense）も DB に在る行にする（DB に無い id は hidden に数えて落ちる）。
     mockDbRows.mockReturnValue([
       {
         id: "e-sparse",
         name: "SparseHit",
         type: "location",
         summary: "s",
+        contextMode: "mentioned",
+      },
+      {
+        id: "e-dense",
+        name: "DenseHit",
+        type: "character",
+        summary: "d",
+        contextMode: "mentioned",
       },
     ]);
     mockInvoke.mockImplementation((cmd: string) => {
@@ -1014,12 +1338,22 @@ describe("search_codex hybrid fusion (段階3)", () => {
   });
 
   it("falls back to sparse-only when dense search rejects", async () => {
+    // どの select にも同じ行が返る。core の判定（entries の select）が読む contextMode を持たせ、
+    // dense の hit（e-dense）も DB に在る行にする（DB に無い id は hidden に数えて落ちる）。
     mockDbRows.mockReturnValue([
       {
         id: "e-sparse",
         name: "SparseHit",
         type: "location",
         summary: "s",
+        contextMode: "mentioned",
+      },
+      {
+        id: "e-dense",
+        name: "DenseHit",
+        type: "character",
+        summary: "d",
+        contextMode: "mentioned",
       },
     ]);
     mockInvoke.mockImplementation((cmd: string) => {

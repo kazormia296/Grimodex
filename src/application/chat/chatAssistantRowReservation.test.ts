@@ -7,10 +7,17 @@ vi.mock("@/features/license/gate", () => ({
 vi.mock("@/application/lifecycle/quiescenceLease", () => ({
   canScheduleQuiescenceMutation: () => gates.quiescent,
 }));
+vi.mock("@/features/ai-policy/policyGuard", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/ai-policy/policyGuard")
+  >()),
+  cachedAiPolicyWriteFailure: () => null,
+}));
 import {
   createAssistantRowReservation,
   sendableHistory,
 } from "./chatAssistantRowReservation";
+import { createGuardedExecuteTool } from "./chatAgentToolHandlers";
 
 type M = {
   id: string;
@@ -136,6 +143,57 @@ describe("createAssistantRowReservation", () => {
     });
     return { reservation, warn };
   };
+
+  it.each(["create_snippet", "create_codex_entry"])(
+    "reserves the source row for %s only with a grant for this message and call",
+    async (name) => {
+      const addMessage = vi.fn().mockResolvedValue({});
+      const listMessages = vi.fn().mockResolvedValue([]);
+      const { reservation } = setup({ addMessage, listMessages });
+      const writer = vi.fn().mockResolvedValue({ name, toolCallId: "t1" });
+      const run = createGuardedExecuteTool({
+        executeTool: writer,
+        assertTurnAuthority: () => {},
+        handleAskUserTool: () => null,
+        runResearchSubagent: () => null,
+        beforeExecute: reservation.before,
+        fullyInjectedIds: new Set(),
+        chatMessageId: "a1",
+      });
+      const grant = {
+        capability: "main-capability",
+        executionId: "exec",
+        chatMessageId: "a1",
+        mainOwnedProvenanceId: "provenance",
+      };
+      const params = { title: "Note", approved: true };
+      for (const authorization of [
+        undefined,
+        { ...grant, chatMessageId: undefined },
+        { ...grant, executionId: "" },
+        { ...grant, chatMessageId: "other-message" },
+        { ...grant, toolCallId: "other-call" },
+      ]) {
+        const result = await run(name, "t1", params, authorization);
+        expect(result.error).toBe(
+          "The tool input contains unsupported fields. Remove fields not listed in the tool schema and try again.",
+        );
+      }
+      expect(addMessage).not.toHaveBeenCalled();
+      expect(listMessages).not.toHaveBeenCalled();
+      expect(writer).not.toHaveBeenCalled();
+      expect(reservation.reserved).toBe(false);
+
+      await run(name, "t1", params, grant);
+      expect(addMessage).toHaveBeenCalledExactlyOnceWith(
+        "s1",
+        "assistant",
+        "",
+        expect.objectContaining({ id: grant.chatMessageId }),
+      );
+      expect(writer).toHaveBeenCalledExactlyOnceWith(name, "t1", params, grant);
+    },
+  );
 
   it("treats the row as reserved when the write failed after the INSERT", async () => {
     const addMessage = vi

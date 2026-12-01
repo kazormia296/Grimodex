@@ -4,8 +4,14 @@
 import initSqlJs from "sql.js/dist/sql-asm.js";
 import type { Database, SqlJsStatic, SqlValue } from "sql.js";
 import { sha256Hex } from "@grimodex/scan-contract";
+import type {
+  GetRunReviewBundleResult,
+  ReapproveAppliedProposalSkipReasonCode,
+  ReapproveAppliedProposalsResult,
+} from "@/application/narrative-extraction/nativeApi";
 import schemaContract from "@/db/generated/schema-contract.json";
 import protectedWriterPolicy from "../../policies/narrative/protected-writers.json";
+import { CHRONICLE_EVENT_DATE_REQUIRED } from "@/../electron/shared/chronicleEventDate";
 import {
   resolveActiveOpenaiCompatibleEndpoint,
   type AiProvider,
@@ -61,6 +67,7 @@ import {
   type RawRow,
   type RestoreScope,
 } from "@/features/revision/projectSnapshotScopes";
+import type { RestoreLossNotice } from "@/features/revision/projectSnapshotNative";
 import sampleProjectJa from "../../src-tauri/resources/sample_project/v1.json";
 import sampleProjectEn from "../../src-tauri/resources/sample_project/v1_en.json";
 import {
@@ -145,6 +152,8 @@ type BrowserPlotBranchTransition = {
 // src/db/schema.contract.test.ts. BrowserMock uses every other canonical
 // CREATE statement so browser editing exercises the same renderer schema.
 const RUST_ONLY_BROWSER_TABLES = new Set([
+  "agent_run_interactions",
+  "agent_runs",
   "fts_meta",
   "codex_fts",
   "codex_fts_en",
@@ -158,8 +167,22 @@ const RUST_ONLY_BROWSER_TABLES = new Set([
   "post_effect_annotations_fts_en",
   "nir1_chat_input_captures",
   "nir1_chat_input_submission_keys",
+  "identity_correction_applications",
+  "identity_correction_rule_revisions",
+  "identity_lineage_mappings",
+  "identity_lineage_operations",
+  "identity_lineage_reference_assignments",
+  // CED/1 I5: the date migration's record of repaired events is Native-owned.
+  "chronicle_date_migration_events",
   // SDEF/1 MD5: the project Scene Scope default is Native-owned (typed commands only).
   "narrative_scope_project_defaults",
+  // MP-7 persistence stays Native-owned; the renderer receives it through typed commands.
+  "mastra_message_parts",
+  "mastra_thread_metadata",
+  "mastra_resources",
+  "mastra_observational_memory",
+  "mastra_memory_vectors",
+  "mastra_memory_vector_indexes",
   // DB stage 1 (DR-DBC-3): the commit sequence and lineage are Native-owned.
   // Every grimodex_clock_* trigger writes grimodex_write_clock, so excluding the
   // table also excludes those triggers below. BrowserMock does not serve a clock
@@ -841,6 +864,13 @@ export interface BrowserMockOptions {
   allowProtectedWriterTestFixtures?: boolean;
   /** Test-only observation point for the single genesis change-event probe. */
   onTimelapseGenesisLedgerReadForTest?: () => void;
+  /** In-memory Native review fixture, scoped to this browser mock instance. */
+  chronicleReviewBundleForTest?: GetRunReviewBundleResult;
+  /** Test-only restore notices; absent injection keeps the mock loss-free. */
+  projectSnapshotRestoreLossNoticesForTest?: {
+    lossNotices?: RestoreLossNotice[];
+    dropped?: RestoreLossNotice[];
+  };
 }
 
 export interface BrowserAiAuthorizationRequest {
@@ -4099,6 +4129,35 @@ export async function createBrowserMock(
     );
   }
 
+  /** True when the project has a snapshot restore (origin restore, source
+   * domain project.snapshot.restore, carrying the project-restored marker)
+   * whose canonical sequence is newer than `sequence`. Mirrors Native. */
+  function browserRestoreMarkerNewerThan(
+    projectId: string,
+    sequence: number,
+  ): boolean {
+    return (
+      queryOne(
+        `SELECT 1 AS found
+           FROM narrative_change_transactions t
+          WHERE t.project_id = ?
+            AND t.source_change_event_sequence > ?
+            AND t.origin = 'restore'
+            AND t.source_domain = 'project.snapshot.restore'
+            AND EXISTS (
+              SELECT 1 FROM narrative_change_events m
+               WHERE m.project_id = t.project_id
+                 AND m.transaction_id = t.id
+                 AND m.canonical_sequence = t.source_change_event_sequence
+                 AND json_extract(m.object_key_json, '$.kind') = 'project'
+                 AND json_extract(m.structural_impact_json, '$.event')
+                     = 'project-restored')
+          LIMIT 1`,
+        [projectId, sequence],
+      ) !== null
+    );
+  }
+
   function insertBrowserNarrativeChange(input: {
     preparedEvent: PreparedBrowserTrackedChangeEvent;
     identity: BrowserCanonicalWriteIdentity;
@@ -4201,6 +4260,41 @@ export async function createBrowserMock(
       } else {
         throw new Error(
           "undo/redo lineage does not identify a replay or typed inverse",
+        );
+      }
+      // A replay older than a project snapshot restore is refused (Native,
+      // DR-SRC-9): the restore replaced rows without recording the change.
+      // Native compares the sequence of the lineage root (the forward
+      // transaction); this compares the named original transaction directly.
+      // A restore writes no undo/redo, so no replay chain can start after one
+      // and both compare the same forward transaction in every reachable state
+      // (edit, undo, restore, redo is refused either way). That equivalence is
+      // reasoned from the mock's own writers, not tested against a lineage
+      // root (DR-SRC-11).
+      //
+      // Known difference from Native (DR-SRC-11, DR-SRC-12): the mock has no
+      // AI-extraction commit, hence no `narrative_extraction_undo_commit` or
+      // `redo_commit` and no exemption for them. Native lets the undo and redo
+      // of a commit of a verified kind through this refusal after a restore
+      // (their own guard and the continuity check decide); the mock would
+      // refuse such a replay. No mock path reaches one today. A path that
+      // does must mirror `replays_an_apply_commit` and its table of verified
+      // kinds (`REPLAY_EXEMPT_ENTITIES`) before it is added.
+      const root = queryOne(
+        `SELECT source_change_event_sequence AS sequence
+           FROM narrative_change_transactions
+          WHERE project_id = ? AND id = ?`,
+        [input.identity.projectId, input.identity.originalTransactionId],
+      );
+      if (
+        root &&
+        browserRestoreMarkerNewerThan(
+          input.identity.projectId,
+          Number(root.sequence),
+        )
+      ) {
+        throw new Error(
+          "NARRATIVE_CHANGE_FEED_REPLAY_SUPERSEDED_BY_RESTORE: the change being replayed predates a project snapshot restore and can no longer be undone or redone",
         );
       }
     }
@@ -4307,12 +4401,15 @@ export async function createBrowserMock(
     type BrowserNarrativeHead = {
       afterVersion: number | null;
       afterDigest: string | null;
+      /** Set only for a head read from the database (not for one an earlier
+       * event of this batch just set). */
+      storedSequence: number | null;
     };
     const heads = new Map<string, BrowserNarrativeHead | null>();
     for (const row of eventRows) {
       if (!heads.has(row.objectIdentity)) {
         const existing = queryOne(
-          `SELECT after_version, after_digest
+          `SELECT after_version, after_digest, canonical_sequence
              FROM narrative_change_object_heads
             WHERE project_id = ? AND object_identity = ?`,
           [input.identity.projectId, row.objectIdentity],
@@ -4327,6 +4424,7 @@ export async function createBrowserMock(
                 existing.after_digest == null
                   ? null
                   : String(existing.after_digest),
+              storedSequence: Number(existing.canonical_sequence),
             }
           : null;
         heads.set(row.objectIdentity, previous);
@@ -4335,11 +4433,23 @@ export async function createBrowserMock(
       const isEpochReset =
         row.event.objectKey.kind === "project" &&
         row.event.structuralImpact?.event === "project-restored";
+      // A snapshot restore replaces rows and writes one project marker but no
+      // object head, so the first write to an object the snapshot changed
+      // cannot chain from its head. It records the row as it is and moves the
+      // head, which makes the next write strict again (mirrors Native,
+      // DR-SRC-6; not narrowed by restored scope, DR-SRC-7).
       if (
         !isEpochReset &&
         previous !== null &&
         (previous.afterVersion !== row.event.beforeVersion ||
-          previous.afterDigest !== row.beforeDigest)
+          previous.afterDigest !== row.beforeDigest) &&
+        !(
+          previous.storedSequence !== null &&
+          browserRestoreMarkerNewerThan(
+            input.identity.projectId,
+            previous.storedSequence,
+          )
+        )
       ) {
         throw new Error(
           `Narrative Change Feed continuity mismatch for ${row.objectIdentity} ` +
@@ -4350,6 +4460,7 @@ export async function createBrowserMock(
       heads.set(row.objectIdentity, {
         afterVersion: row.event.afterVersion,
         afterDigest: row.afterDigest,
+        storedSequence: null,
       });
     }
 
@@ -10165,6 +10276,9 @@ export async function createBrowserMock(
         conflictMarker,
       });
       if (replay) return replay;
+      if (startTime === null || startGranularity === "none") {
+        throw new Error(CHRONICLE_EVENT_DATE_REQUIRED);
+      }
 
       const timestamp = Date.now();
       const now = new Date(timestamp).toISOString();
@@ -10879,6 +10993,42 @@ export async function createBrowserMock(
           throw new Error(
             `event '${eventId}' version conflict: expected ${baseVersion} but database has ${String(before.eventData.version)}`,
           );
+        }
+        const currentStartTime = before.eventData.startTime;
+        const currentStartMinute = before.eventData.startMinute;
+        const currentStartGranularity = before.eventData.startGranularity;
+        const writesStartTime =
+          payload.startTime != null && payload.startTime !== currentStartTime;
+        const writesStartMinute =
+          payload.startMinute != null &&
+          payload.startMinute !== currentStartMinute;
+        const nextStartTime = writesStartTime
+          ? payload.startTime
+          : currentStartTime;
+        const nextStartGranularity =
+          payload.startGranularity ??
+          (writesStartMinute
+            ? "time"
+            : writesStartTime && currentStartGranularity === "none"
+              ? "day"
+              : currentStartGranularity);
+        const touchesChronicleDate = [
+          "startTime",
+          "endTime",
+          "startMinute",
+          "endMinute",
+          "startGranularity",
+          "endGranularity",
+        ].some(
+          (field) =>
+            payload[field] != null &&
+            payload[field] !== before.eventData[field],
+        );
+        if (
+          touchesChronicleDate &&
+          (nextStartTime == null || nextStartGranularity === "none")
+        ) {
+          throw new Error(CHRONICLE_EVENT_DATE_REQUIRED);
         }
         for (const [field, label] of [
           ["primaryCodexId", "primary Codex"],
@@ -15361,7 +15511,10 @@ export async function createBrowserMock(
                   : null,
               source_chat_message_id: row.source_chat_message_id ?? null,
               content: bodyContent(row),
-              source_marker: null,
+              tags_cache: null,
+              content_source: null,
+              usage_count: 0,
+              version: 0,
               created_at: row.created_at,
               updated_at: row.updated_at,
             };
@@ -15472,24 +15625,10 @@ export async function createBrowserMock(
         }),
       );
       push("map_frames", take("map_frames"));
-      push(
-        "map_node_positions",
-        take("map_node_positions").map((row) => ({
-          ...row,
-          tree_node_id:
-            !scopes.has("body") &&
-            typeof row.tree_node_id === "string" &&
-            !liveTreeNodeIds.has(row.tree_node_id)
-              ? null
-              : row.tree_node_id,
-          codex_entry_id:
-            !scopes.has("codex") &&
-            typeof row.codex_entry_id === "string" &&
-            !liveCodexIds.has(row.codex_entry_id)
-              ? null
-              : row.codex_entry_id,
-        })),
-      );
+      // A card is sent as the snapshot has it (the Rust canonical plan does the
+      // same, DR-SRX-27). The mock has no step that leaves out a card whose
+      // scene or Codex entry is gone, so such a restore still fails here.
+      push("map_node_positions", take("map_node_positions"));
       push("map_edges", take("map_edges"));
     }
 
@@ -16104,6 +16243,8 @@ export async function createBrowserMock(
       }));
     return {
       structural,
+      lossNotices:
+        options.projectSnapshotRestoreLossNoticesForTest?.lossNotices ?? [],
       liveTables: queryAll(
         "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
         [],
@@ -16817,6 +16958,7 @@ export async function createBrowserMock(
     changeEventUid: string | null;
     maintenanceTransactionId: string | null;
     noOp: boolean;
+    dropped: RestoreLossNotice[];
   }> {
     const command = "project_snapshot_apply_restore";
     const payload = browserSnapshotPayload(args, command);
@@ -16920,6 +17062,7 @@ export async function createBrowserMock(
       changeEventUid: string | null;
       maintenanceTransactionId: string | null;
       noOp: boolean;
+      dropped: RestoreLossNotice[];
     } | null => {
       const ledger = queryOne(
         `SELECT project_id, payload_hash, tombstone_json
@@ -16977,6 +17120,9 @@ export async function createBrowserMock(
         changeEventUid,
         maintenanceTransactionId,
         noOp,
+        dropped: Array.isArray(response.dropped)
+          ? (response.dropped as RestoreLossNotice[])
+          : [],
       };
     };
     const replay = loadReplay();
@@ -17309,6 +17455,7 @@ export async function createBrowserMock(
           changeEventUid: string | null;
           maintenanceTransactionId: string | null;
           noOp: boolean;
+          dropped: RestoreLossNotice[];
         };
         if (feedEvents.length === 0) {
           const tail = readTimelapseTail(projectId);
@@ -17317,6 +17464,8 @@ export async function createBrowserMock(
             changeEventUid: null,
             maintenanceTransactionId: null,
             noOp: true,
+            dropped:
+              options.projectSnapshotRestoreLossNoticesForTest?.dropped ?? [],
           };
         } else {
           const identity: BrowserCanonicalWriteIdentity = {
@@ -17341,6 +17490,8 @@ export async function createBrowserMock(
             changeEventUid,
             maintenanceTransactionId,
             noOp: false,
+            dropped:
+              options.projectSnapshotRestoreLossNoticesForTest?.dropped ?? [],
           };
         }
         db.run(
@@ -20930,7 +21081,7 @@ export async function createBrowserMock(
       false,
     );
     const abandoned = browserBoolean(command, payload, "abandoned", false);
-    const secret = browserBoolean(command, payload, "secret", true);
+    const secret = browserBoolean(command, payload, "secret", false);
     const loadBearing = nullableBrowserString(command, payload, "loadBearing");
     const codexLinkDirtyAt = nullableBrowserInteger(
       command,
@@ -23529,7 +23680,7 @@ export async function createBrowserMock(
     ) {
       throw new Error(`invalid load_bearing value: ${loadBearing}`);
     }
-    const secret = browserBoolean(command, p, "secret", true);
+    const secret = browserBoolean(command, p, "secret", false);
     const fingerprintPayload = {
       projectId,
       foreshadowId,
@@ -26648,6 +26799,221 @@ export async function createBrowserMock(
     }
   }
 
+  // DR-UND-1: the columns a delete's Undo writes after the INSERT (same keys and
+  // columns as Rust `TreeNodeRestoreState`). The seven `chronicle*` keys are one
+  // group (the Scene's date range): none of them, or all three NOT NULL ones.
+  const BROWSER_TREE_RESTORE_COLUMNS: ReadonlyArray<readonly [string, string]> =
+    [
+      ["intent", "intent"],
+      ["storyTimeOrder", "story_time_order"],
+      ["storyTimeLabel", "story_time_label"],
+      ["povCharacterId", "pov_character_id"],
+      ["locationId", "location_id"],
+      ["contextMode", "context_mode"],
+      ["aliases", "aliases"],
+      ["excludedAliases", "excluded_aliases"],
+      ["unplacedBeatsDoc", "unplaced_beats_doc"],
+      ["unplacedBeatPreview", "unplaced_beat_preview"],
+      ["placedBeatPreview", "placed_beat_preview"],
+      ["createdAt", "created_at"],
+      ["chronicleStartTime", "chronicle_start_time"],
+      ["chronicleStartMinute", "chronicle_start_minute"],
+      ["chronicleStartGranularity", "chronicle_start_granularity"],
+      ["chronicleEndTime", "chronicle_end_time"],
+      ["chronicleEndMinute", "chronicle_end_minute"],
+      ["chronicleEndGranularity", "chronicle_end_granularity"],
+      ["chroniclePrecision", "chronicle_precision"],
+    ];
+  const BROWSER_TREE_RESTORE_INTEGER_KEYS = [
+    "chronicleStartTime",
+    "chronicleStartMinute",
+    "chronicleEndTime",
+    "chronicleEndMinute",
+  ];
+
+  function browserTreeRestoreState(
+    command: string,
+    payload: Record<string, unknown>,
+    origin: string,
+  ): Array<readonly [string, string, string | number]> | null {
+    if (!Object.prototype.hasOwnProperty.call(payload, "restoreState")) {
+      return null;
+    }
+    if (origin !== "undo") {
+      throw new Error(`${command}: restoreState is only accepted for undo`);
+    }
+    const raw = payload.restoreState;
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error(`${command}: restoreState must be an object`);
+    }
+    const state = raw as Record<string, unknown>;
+    for (const key of Object.keys(state)) {
+      if (!BROWSER_TREE_RESTORE_COLUMNS.some(([wire]) => wire === key)) {
+        throw new Error(
+          `${command}: restoreState has unknown field \`${key}\``,
+        );
+      }
+    }
+    const assignments: Array<readonly [string, string, string | number]> = [];
+    for (const [wire, column] of BROWSER_TREE_RESTORE_COLUMNS) {
+      if (BROWSER_TREE_RESTORE_INTEGER_KEYS.includes(wire)) {
+        const raw = state[wire];
+        if (raw === null || raw === undefined) continue;
+        if (typeof raw !== "number" || !Number.isSafeInteger(raw)) {
+          throw new Error(
+            `${command}: restoreState.${wire} must be a safe integer or null`,
+          );
+        }
+        assignments.push([wire, column, raw]);
+        continue;
+      }
+      const value = nullableBrowserString(command, state, wire);
+      if (value === null) continue;
+      assignments.push([wire, column, value]);
+    }
+    validateBrowserTreeRestoreChronicle(command, assignments);
+    for (const [wire, , rawValue] of assignments) {
+      if (typeof rawValue !== "string") continue;
+      const value = rawValue;
+      if (
+        wire === "contextMode" &&
+        !["hidden", "suppress", "mentioned", "always"].includes(value)
+      ) {
+        throw new Error(
+          `${command}: restoreState.contextMode is not supported`,
+        );
+      }
+      if (wire === "aliases" || wire === "excludedAliases") {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(value);
+        } catch {
+          parsed = null;
+        }
+        if (
+          !Array.isArray(parsed) ||
+          !parsed.every((item) => typeof item === "string")
+        ) {
+          throw new Error(
+            `${command}: restoreState.${wire} must be a JSON array of strings`,
+          );
+        }
+      }
+      if (wire === "unplacedBeatsDoc") {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(value);
+        } catch {
+          parsed = null;
+        }
+        if (!Array.isArray(parsed)) {
+          throw new Error(
+            `${command}: restoreState.unplacedBeatsDoc must be a JSON array`,
+          );
+        }
+      }
+      if (
+        wire === "createdAt" &&
+        // Same acceptance as Rust: RFC 3339 (with an offset), or SQLite's
+        // `YYYY-MM-DD HH:MM:SS` (space, no offset).
+        !(
+          /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(
+            value,
+          ) || /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(value)
+        )
+      ) {
+        throw new Error(
+          `${command}: restoreState.createdAt must be a timestamp`,
+        );
+      }
+    }
+    return assignments;
+  }
+
+  // The shape of the date range's words (Rust `validate_chronicle_group`): the
+  // three NOT NULL keys come together, with known granularities and precision.
+  // The range's *consistency* (an end before the start, a `time` without a day
+  // or a minute) is not checked: an Undo puts back a row that existed, and
+  // `tree_node_patch` writes those columns with no check, so a legacy row can
+  // hold such a range and its Undo must not stop.
+  function validateBrowserTreeRestoreChronicle(
+    command: string,
+    assignments: ReadonlyArray<readonly [string, string, string | number]>,
+  ): void {
+    const chronicle = new Map(
+      assignments
+        .filter(([wire]) => wire.startsWith("chronicle"))
+        .map(([wire, , value]) => [wire, value] as const),
+    );
+    if (chronicle.size === 0) return;
+    const fail = (message: string): never => {
+      throw new Error(`${command}: restoreState chronicle ${message}`);
+    };
+    if (
+      ![
+        "chronicleStartGranularity",
+        "chronicleEndGranularity",
+        "chroniclePrecision",
+      ].every((key) => typeof chronicle.get(key) === "string")
+    ) {
+      fail(
+        "keys are one group: chronicleStartGranularity, chronicleEndGranularity and chroniclePrecision are required with any of them",
+      );
+    }
+    for (const key of [
+      "chronicleStartGranularity",
+      "chronicleEndGranularity",
+    ]) {
+      if (
+        !["none", "season", "year", "month", "day", "time"].includes(
+          chronicle.get(key) as string,
+        )
+      ) {
+        fail(`${key} is not a supported granularity`);
+      }
+    }
+    if (
+      !["exact", "approx", "unknown"].includes(
+        chronicle.get("chroniclePrecision") as string,
+      )
+    ) {
+      fail("chroniclePrecision must be exact, approx, or unknown");
+    }
+  }
+
+  function restoreBrowserTreeNodeState(
+    nodeId: string,
+    projectId: string,
+    assignments: ReadonlyArray<readonly [string, string, string | number]>,
+  ): void {
+    if (assignments.length === 0) return;
+    const values: Array<string | number | null> = [];
+    for (const [wire, , value] of assignments) {
+      if (wire === "povCharacterId" || wire === "locationId") {
+        // Same project keeps it; a Codex entry deleted while the node was gone
+        // becomes NULL; another project's entry is refused.
+        const owner = queryOne(
+          "SELECT project_id AS projectId FROM codex_entries WHERE id = ?",
+          [value],
+        );
+        if (owner && owner.projectId !== projectId) {
+          throw new Error(
+            `restoreState.${wire} is not in project '${projectId}'`,
+          );
+        }
+        values.push(owner ? value : null);
+      } else {
+        values.push(value);
+      }
+    }
+    db.run(
+      `UPDATE tree_nodes SET ${assignments
+        .map(([, column]) => `${column} = ?`)
+        .join(", ")} WHERE id = ? AND project_id = ?`,
+      [...values, nodeId, projectId],
+    );
+  }
+
   async function handleCanonicalTreeNodeCreate(
     args: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
@@ -26667,6 +27033,11 @@ export async function createBrowserMock(
     const sourceUri = nullableBrowserString(command, payload, "sourceUri");
     const sourceMtime = nullableBrowserString(command, payload, "sourceMtime");
     const content = nullableBrowserString(command, payload, "content");
+    const restoreState = browserTreeRestoreState(
+      command,
+      payload,
+      identity.origin,
+    );
     const journalId = identity.undoJournalId ?? identity.requestId;
 
     return withAppendLedgerLock(async () => {
@@ -26746,6 +27117,9 @@ export async function createBrowserMock(
         );
         if (db.getRowsModified() !== 1) {
           throw new Error(`tree node '${id}' was not created`);
+        }
+        if (restoreState) {
+          restoreBrowserTreeNodeState(id, identity.projectId, restoreState);
         }
         const row = browserTreeNodeRow(id, identity.projectId);
         if (!row) throw new Error("tree node not found after create");
@@ -28028,11 +28402,108 @@ export async function createBrowserMock(
     });
   }
 
+  const reviewBundle = options.chronicleReviewBundleForTest;
+  const reviewRows = new Map(
+    reviewBundle?.proposals.map(
+      (row) => [row.proposalId, structuredClone(row)] as const,
+    ),
+  );
+
+  function reapproveMockRows(
+    args: Record<string, unknown>,
+  ): ReapproveAppliedProposalsResult {
+    const command = "narrative_extraction_reapprove_applied_proposals";
+    const payload = browserCommandPayload(command, args);
+    const projectId = requiredBrowserString(command, payload, "projectId");
+    if (
+      Object.keys(payload).length !== 2 ||
+      projectId.trim() !== projectId ||
+      !Array.isArray(payload.targets) ||
+      payload.targets.length < 1 ||
+      payload.targets.length > 4096
+    ) {
+      throw new Error(command + ": invalid payload");
+    }
+    const seen = new Set<string>();
+    const targets = payload.targets.map((item: unknown) => {
+      const target = browserCommandPayload(command, { payload: item });
+      const proposalId = requiredBrowserString(command, target, "proposalId");
+      const revisionId = requiredBrowserString(command, target, "revisionId");
+      if (
+        Object.keys(target).length !== 2 ||
+        seen.has(proposalId) ||
+        proposalId.trim() !== proposalId ||
+        revisionId.trim() !== revisionId
+      ) {
+        throw new Error(command + ": invalid target");
+      }
+      seen.add(proposalId);
+      return { proposalId, revisionId };
+    });
+    const approved: ReapproveAppliedProposalsResult["approved"][number][] = [];
+    const skipped: ReapproveAppliedProposalsResult["skipped"][number][] = [];
+    for (const { proposalId, revisionId } of targets) {
+      const row =
+        reviewBundle?.projectId === projectId
+          ? reviewRows.get(proposalId)
+          : undefined;
+      let reason: ReapproveAppliedProposalSkipReasonCode | null = null;
+      if (!row) reason = "proposal-not-found";
+      else if (!row.application) reason = "no-application";
+      else if (
+        row.currentRevisionId !== revisionId ||
+        row.application.revisionId !== revisionId
+      )
+        reason = "revision-changed";
+      else if (row.status === "approved") reason = "already-approved";
+      else if (!row.reapproval?.available)
+        reason = row.reapproval?.reason ?? "not-removal-rejection";
+      if (!row || reason) {
+        skipped.push({ proposalId, reasons: [reason ?? "proposal-not-found"] });
+        continue;
+      }
+      reviewRows.set(proposalId, {
+        ...row,
+        status: "approved",
+        rejectedBy: null,
+        removedVia: null,
+        rejectedAt: null,
+        reapproval: { available: false, reason: "already-approved" },
+      });
+      approved.push({
+        proposalId,
+        revisionId,
+        decisionId: crypto.randomUUID(),
+      });
+    }
+    return { approved, skipped, failed: [], stopped: false };
+  }
+
   async function invoke<T = unknown>(
     cmd: string,
     args: Record<string, unknown> = {},
   ): Promise<T> {
     switch (cmd) {
+      case "narrative_extraction_codex_carryover_source":
+        // Native-less preview には前の解析の判断が無い。
+        return { latestRunId: null, judgments: [], truncated: false } as T;
+      case "narrative_extraction_get_run_review_bundle": {
+        const payload = browserCommandPayload(cmd, args);
+        if (
+          !reviewBundle ||
+          reviewBundle.projectId !==
+            requiredBrowserString(cmd, payload, "projectId") ||
+          reviewBundle.runId !== requiredBrowserString(cmd, payload, "runId")
+        ) {
+          throw new Error(cmd + ": run not found");
+        }
+        return structuredClone({
+          ...reviewBundle,
+          proposals: [...reviewRows.values()],
+        }) as T;
+      }
+      case "narrative_extraction_reapprove_applied_proposals":
+        return reapproveMockRows(args) as T;
       case "get_global_settings":
         return handleGetGlobalSettings() as T;
       case "save_global_settings":
@@ -28739,6 +29210,11 @@ export async function createBrowserMock(
         return "" as T;
       case "external_mount_scan":
         return { dirs: [], files: [] } as T;
+      case "identity_correction_rules_list":
+      case "identity_correction_resolve_surfaces":
+      case "identity_correction_extraction_apply":
+      case "identity_correction_rule_reapply":
+        throw new Error(`[browser-mock] Unknown Tauri command: ${cmd}`);
       default:
         throw new Error(`[browser-mock] Unknown Tauri command: ${cmd}`);
     }

@@ -2,12 +2,13 @@
 
 use anyhow::{Context, Result};
 use grimodex_core::chronicle_time::{
-    normalize_chronicle_timestamp, resolve_chronicle_granularity,
+    normalize_chronicle_timestamp, require_event_date, resolve_chronicle_granularity,
     validate_canonical_chronicle_date_range, validate_chronicle_date_range, ChronicleDateRange,
     ChronicleTimestamp,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::Path;
 
 // ─── Schema types ────────────────────────────────────────────────────────────
@@ -195,16 +196,88 @@ pub fn get_project(conn: &Connection, project_id: &str) -> Result<Project> {
     .with_context(|| format!("Project '{project_id}' not found"))
 }
 
+/// archived（`archived_at IS NOT NULL`。外部 Markdown のマウントが消失・重複で自動 archive した行）を
+/// 除いた一覧。行単位の規則で、祖先は見ない（DR-ARC-2）。木の構造が要る呼び手は
+/// `list_tree_nodes_with_archived` と `collapse_archived_nodes` を使う。
 pub fn list_tree_nodes(
     conn: &Connection,
     project_id: &str,
     filter: &TreeFilter,
 ) -> Result<Vec<TreeNode>> {
+    Ok(list_tree_rows(conn, project_id, filter, false)?
+        .into_iter()
+        .map(|(node, _archived)| node)
+        .collect())
+}
+
+/// archived の行も含めた一覧。bool が archived。木を root から辿る呼び手
+/// （`list_tree`・`get_writing_context`）が、archived の folder の下の live の場面を
+/// 見失わないための入力（`collapse_archived_nodes` に渡す）。
+pub fn list_tree_nodes_with_archived(
+    conn: &Connection,
+    project_id: &str,
+    filter: &TreeFilter,
+) -> Result<Vec<(TreeNode, bool)>> {
+    list_tree_rows(conn, project_id, filter, true)
+}
+
+/// archived の行を出さず、その下にある live の行を木から見失わないようにした一覧に畳む。
+///
+/// **Q-E1（ユーザー決定 2026-11-23）：繰り上げる。** archived の行だけ出さず、その下の live の行は
+/// archived の行の位置に出す（`parent_id` を最も近い live の祖先に付け替え、並びは木の先行順のまま）。
+/// 従来の読む順を保つ。archived の folder の章の概要は出ない。この規則はこの関数 1 つに閉じる。
+/// 別の案に切り替えるときはここだけを変える：木の末尾に並べる（アプリ内の `list_chapters` と同じ。
+/// 読む順が変わる）なら live の子孫を `parent_id = None` で末尾に足し、消すなら子孫ごと落とす。
+///
+/// 返す行は先行順（root から、兄弟は入力の順）で、`TreeNode` の他の欄は変えない。
+/// root から届かない行（親が無い・別 project の親）は、従来どおり返さない。
+pub fn collapse_archived_nodes(rows: Vec<(TreeNode, bool)>) -> Vec<TreeNode> {
+    let mut children: std::collections::HashMap<Option<String>, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, (node, _)) in rows.iter().enumerate() {
+        children.entry(node.parent_id.clone()).or_default().push(i);
+    }
+    let mut slots: Vec<Option<(TreeNode, bool)>> = rows.into_iter().map(Some).collect();
+    // (行の添字, 付け替え先の live の祖先)。スタックなので兄弟を逆順に積む。
+    let mut stack: Vec<(usize, Option<String>)> = children
+        .get(&None)
+        .map(|roots| roots.iter().rev().map(|&i| (i, None)).collect())
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    while let Some((i, live_parent)) = stack.pop() {
+        let Some((mut node, archived)) = slots[i].take() else {
+            continue;
+        };
+        let kids = children.get(&Some(node.id.clone()));
+        if archived {
+            if let Some(kids) = kids {
+                stack.extend(kids.iter().rev().map(|&k| (k, live_parent.clone())));
+            }
+        } else {
+            if let Some(kids) = kids {
+                stack.extend(kids.iter().rev().map(|&k| (k, Some(node.id.clone()))));
+            }
+            node.parent_id = live_parent;
+            out.push(node);
+        }
+    }
+    out
+}
+
+fn list_tree_rows(
+    conn: &Connection,
+    project_id: &str,
+    filter: &TreeFilter,
+    include_archived: bool,
+) -> Result<Vec<(TreeNode, bool)>> {
     let mut sql = String::from(
         "SELECT id, project_id, parent_id, node_type, title, synopsis,
-                sort_order, status, created_at, updated_at
+                sort_order, status, created_at, updated_at, archived_at IS NOT NULL
          FROM tree_nodes WHERE project_id = ?1",
     );
+    if !include_archived {
+        sql.push_str(" AND archived_at IS NULL");
+    }
     if filter.node_type.is_some() {
         sql.push_str(" AND node_type = ?2");
     }
@@ -218,11 +291,12 @@ pub fn list_tree_nodes(
     sql.push_str(" ORDER BY sort_order");
 
     let mut stmt = conn.prepare(&sql)?;
+    let map_row = |row: &rusqlite::Row<'_>| Ok((map_tree_node(row)?, row.get::<_, bool>(10)?));
     let rows = match (&filter.node_type, &filter.status) {
-        (Some(nt), Some(st)) => stmt.query_map(params![project_id, nt, st], map_tree_node)?,
-        (Some(nt), None) => stmt.query_map(params![project_id, nt], map_tree_node)?,
-        (None, Some(st)) => stmt.query_map(params![project_id, st], map_tree_node)?,
-        (None, None) => stmt.query_map(params![project_id], map_tree_node)?,
+        (Some(nt), Some(st)) => stmt.query_map(params![project_id, nt, st], map_row)?,
+        (Some(nt), None) => stmt.query_map(params![project_id, nt], map_row)?,
+        (None, Some(st)) => stmt.query_map(params![project_id, st], map_row)?,
+        (None, None) => stmt.query_map(params![project_id], map_row)?,
     };
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .context("list_tree_nodes query failed")
@@ -249,7 +323,7 @@ pub fn get_scene_meta(conn: &Connection, project_id: &str, scene_id: &str) -> Re
     conn.query_row(
         "SELECT id, project_id, parent_id, node_type, title, synopsis,
                 sort_order, status, created_at, updated_at
-         FROM tree_nodes WHERE id = ?1 AND project_id = ?2",
+         FROM tree_nodes WHERE id = ?1 AND project_id = ?2 AND archived_at IS NULL",
         params![scene_id, project_id],
         map_tree_node,
     )
@@ -259,7 +333,7 @@ pub fn get_scene_meta(conn: &Connection, project_id: &str, scene_id: &str) -> Re
 /// Fetch the raw `content` column (ProseMirror JSON) for a scene.
 pub fn get_scene_content(conn: &Connection, project_id: &str, scene_id: &str) -> Result<String> {
     conn.query_row(
-        "SELECT content FROM tree_nodes WHERE id = ?1 AND project_id = ?2",
+        "SELECT content FROM tree_nodes WHERE id = ?1 AND project_id = ?2 AND archived_at IS NULL",
         params![scene_id, project_id],
         |row| row.get(0),
     )
@@ -276,7 +350,7 @@ pub fn find_scene_by_title(
         "SELECT id, project_id, parent_id, node_type, title, synopsis,
                 sort_order, status, created_at, updated_at
          FROM tree_nodes
-         WHERE project_id = ?1 AND title LIKE ?2
+         WHERE project_id = ?1 AND title LIKE ?2 AND archived_at IS NULL
          ORDER BY sort_order",
     )?;
     let rows = stmt.query_map(params![project_id, pattern], map_tree_node)?;
@@ -418,11 +492,30 @@ pub fn get_codex_entry_full(
         .collect::<rusqlite::Result<Vec<_>>>()
         .context("detail_values query failed")?;
 
-    // Phases
+    // Phases — 項目そのもの（base が公開）は見えるが、「どこかの Phase で hidden」にした
+    // Phase の分は返さない（DR-MP4-45）。外した印は付けない（Phase が元から無い項目と同形）。
+    // - hidden の Phase は行ごと除く。allowlist 形：mode が always／mentioned／suppress の
+    //   Phase だけが公開で、hidden と不明な値は除く（`isCodexContextModeHiddenFromAi` と一致）。
+    // - アプリ内の Phase 解決は「後の Phase の override が NULL なら前の mode を継承」する
+    //   ので、同じ項目に hidden の Phase が 1 つでもあるときは、override が NULL の Phase も
+    //   除く（場面の位置は解決しない保守的な近似。順序は見ない）。
+    // - override が NULL の Phase（本文だけを上書き）は、hidden の Phase が無い項目では返す
+    //   ので `IS NULL` の枝が要る（`IN (…)` だけでは NULL の行が全部落ちる）。
     let mut stmt = conn.prepare(
-        "SELECT id, label, summary_override, content_override, context_mode_override,
-                anchor_node_id, created_at, updated_at
-         FROM codex_entry_phases WHERE entry_id = ?1 ORDER BY created_at",
+        "SELECT p.id, p.label, p.summary_override, p.content_override, p.context_mode_override,
+                p.anchor_node_id, p.created_at, p.updated_at
+         FROM codex_entry_phases p
+         WHERE p.entry_id = ?1
+           AND (
+             p.context_mode_override IN ('always', 'mentioned', 'suppress')
+             OR (p.context_mode_override IS NULL
+                 AND NOT EXISTS (
+                   SELECT 1 FROM codex_entry_phases h
+                   WHERE h.entry_id = p.entry_id
+                     AND h.context_mode_override IS NOT NULL
+                     AND h.context_mode_override NOT IN ('always', 'mentioned', 'suppress')))
+           )
+         ORDER BY p.created_at",
     )?;
     let phases: Vec<CodexPhase> = stmt
         .query_map(params![entry_id], |row| {
@@ -619,7 +712,7 @@ pub fn search_fts(
             let mut stmt = conn.prepare(
                 "SELECT id, title, COALESCE(synopsis, '')
                  FROM tree_nodes
-                 WHERE project_id = ?1 AND node_type = 'scene'
+                 WHERE project_id = ?1 AND node_type = 'scene' AND archived_at IS NULL
                    AND (title LIKE ?2 OR content LIKE ?2)
                  LIMIT ?3",
             )?;
@@ -640,6 +733,7 @@ pub fn search_fts(
                  FROM tree_nodes_fts
                  JOIN tree_nodes tn ON tn.rowid = tree_nodes_fts.rowid
                  WHERE tree_nodes_fts MATCH ?1 AND tn.project_id = ?2 AND tn.node_type = 'scene'
+                   AND tn.archived_at IS NULL
                  ORDER BY rank LIMIT ?3",
             )?;
             let rows = stmt.query_map(params![match_expr, project_id, lim], |row| {
@@ -1300,7 +1394,7 @@ type SceneSummaryRow = (String, Option<String>, String, Option<String>, String);
 pub fn get_chapter_summaries(conn: &Connection, project_id: &str) -> Result<Vec<ChapterSummary>> {
     let mut folder_stmt = conn.prepare(
         "SELECT id, title, sort_order FROM tree_nodes
-         WHERE project_id = ?1 AND node_type = 'folder'
+         WHERE project_id = ?1 AND node_type = 'folder' AND archived_at IS NULL
          ORDER BY sort_order",
     )?;
     let folders: Vec<(String, String, String)> = folder_stmt
@@ -1311,7 +1405,7 @@ pub fn get_chapter_summaries(conn: &Connection, project_id: &str) -> Result<Vec<
 
     let mut scene_stmt = conn.prepare(
         "SELECT id, parent_id, title, synopsis, sort_order FROM tree_nodes
-         WHERE project_id = ?1 AND node_type = 'scene'
+         WHERE project_id = ?1 AND node_type = 'scene' AND archived_at IS NULL
          ORDER BY sort_order",
     )?;
     let scenes: Vec<SceneSummaryRow> = scene_stmt
@@ -1379,7 +1473,7 @@ pub fn get_scene_timeline_neighbors(
     // 他プロジェクトの scene_id を渡してタイムラインを読まれないようにする (XPROJ 防御)。
     let target = conn.query_row(
         "SELECT story_time_order, story_time_label FROM tree_nodes
-         WHERE id = ?1 AND node_type = 'scene' AND project_id = ?2",
+         WHERE id = ?1 AND node_type = 'scene' AND project_id = ?2 AND archived_at IS NULL",
         params![scene_id, project_id],
         |row| {
             Ok((
@@ -1420,7 +1514,7 @@ pub fn get_scene_timeline_neighbors(
 
     let mut prev_stmt = conn.prepare(
         "SELECT id, title, story_time_label, synopsis FROM tree_nodes
-         WHERE project_id = ?1 AND node_type = 'scene' AND id != ?2
+         WHERE project_id = ?1 AND node_type = 'scene' AND id != ?2 AND archived_at IS NULL
            AND story_time_order IS NOT NULL AND story_time_order < ?3
          ORDER BY story_time_order COLLATE BINARY DESC
          LIMIT 3",
@@ -1431,7 +1525,7 @@ pub fn get_scene_timeline_neighbors(
 
     let mut next_stmt = conn.prepare(
         "SELECT id, title, story_time_label, synopsis FROM tree_nodes
-         WHERE project_id = ?1 AND node_type = 'scene' AND id != ?2
+         WHERE project_id = ?1 AND node_type = 'scene' AND id != ?2 AND archived_at IS NULL
            AND story_time_order IS NOT NULL AND story_time_order > ?3
          ORDER BY story_time_order COLLATE BINARY ASC
          LIMIT 3",
@@ -1559,6 +1653,8 @@ pub struct OpenForeshadowSummary {
     /// チャット executor は出力から落とすが、宣言済みツール契約 (toolDefinitions の説明) と
     /// 伏線整理ユースケースに合わせ MCP では返す (意図的な差分・docs に明記)。
     pub derived_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled: Option<bool>,
 }
 
 /// (id, title, intent, load_bearing, payoff_confirmed, abandoned, updated_at, version) for a foreshadow row.
@@ -1573,19 +1669,20 @@ type OpenForeshadowRow = (
     i64,
 );
 
-/// Open foreshadows excluding secret/abandoned/payoff_confirmed.
+/// Unabandoned foreshadows, optionally including payoff-confirmed rows.
 /// derivedLabel はチャット出力では落ちるが、MCP では宣言契約どおり返す (意図的差分)。
 pub fn list_open_foreshadows(
     conn: &Connection,
     project_id: &str,
+    include_settled: bool,
 ) -> Result<Vec<OpenForeshadowSummary>> {
     let mut stmt = conn.prepare(
         "SELECT id, title, intent, load_bearing, payoff_confirmed, abandoned, updated_at, version
          FROM foreshadows
-         WHERE project_id = ?1 AND payoff_confirmed = 0 AND abandoned = 0 AND secret = 0",
+         WHERE project_id = ?1 AND abandoned = 0 AND (payoff_confirmed = 0 OR ?2 = 1)",
     )?;
     let rows: Vec<OpenForeshadowRow> = stmt
-        .query_map(params![project_id], |row| {
+        .query_map(params![project_id, include_settled], |row| {
             Ok((
                 row.get(0)?,
                 row.get(1)?,
@@ -1607,7 +1704,11 @@ pub fn list_open_foreshadows(
     let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
     let setup_sql = format!(
         "SELECT foreshadow_id, is_orphan, strength, ai_strength, ai_reasoning
-         FROM foreshadow_setups WHERE foreshadow_id IN ({placeholders})"
+         FROM foreshadow_setups
+         WHERE foreshadow_id IN ({placeholders})
+           AND NOT EXISTS (
+             SELECT 1 FROM tree_nodes tn
+             WHERE tn.id = foreshadow_setups.scene_id AND tn.archived_at IS NOT NULL)"
     );
     let setup_params: Vec<rusqlite::types::Value> = ids
         .iter()
@@ -1647,7 +1748,7 @@ pub fn list_open_foreshadows(
         }
     };
 
-    let mut summaries: Vec<(OpenForeshadowSummary, i32, i64)> = rows
+    let mut summaries: Vec<(OpenForeshadowSummary, bool, i32, i64)> = rows
         .into_iter()
         .map(
             |(
@@ -1680,15 +1781,24 @@ pub fn list_open_foreshadows(
                     setup_count,
                     version,
                     derived_label: derived.to_string(),
+                    settled: if include_settled && payoff_confirmed {
+                        Some(true)
+                    } else {
+                        None
+                    },
                 };
-                (summary, priority, updated_at)
+                (summary, payoff_confirmed, priority, updated_at)
             },
         )
         .collect();
 
-    summaries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)));
+    summaries.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| b.3.cmp(&a.3))
+    });
 
-    Ok(summaries.into_iter().map(|(s, _, _)| s).collect())
+    Ok(summaries.into_iter().map(|(s, _, _, _)| s).collect())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1771,7 +1881,8 @@ pub fn get_foreshadow_detail(
     // / import bug) cannot leak a foreign scene's title via this gated tool.
     let payoff_scene = if let Some(psid) = payoff_scene_id {
         conn.query_row(
-            "SELECT id, title FROM tree_nodes WHERE id = ?1 AND project_id = ?2",
+            "SELECT id, title FROM tree_nodes
+             WHERE id = ?1 AND project_id = ?2 AND archived_at IS NULL",
             params![psid, project_id],
             |row| {
                 Ok(ForeshadowPayoffScene {
@@ -1790,7 +1901,7 @@ pub fn get_foreshadow_detail(
                 fs.ai_rationale, fs.is_orphan, tn.title
          FROM foreshadow_setups fs
          INNER JOIN tree_nodes tn ON fs.scene_id = tn.id
-         WHERE fs.foreshadow_id = ?1 AND tn.project_id = ?2",
+         WHERE fs.foreshadow_id = ?1 AND tn.project_id = ?2 AND tn.archived_at IS NULL",
     )?;
     let setups: Vec<ForeshadowSetupDetail> = setup_stmt
         .query_map(params![foreshadow_id, project_id], |row| {
@@ -1899,6 +2010,16 @@ pub struct ChronicleEventRow {
     pub precision: String,
     pub kind: String,
     pub version: i64,
+    #[serde(skip_serializing)]
+    pub reveal_scene_id: Option<String>,
+}
+
+impl ChronicleEventRow {
+    pub fn effective_precision(&self) -> &str {
+        grimodex_core::chronicle_time::effective_event_precision(
+            self.start_time, &self.start_granularity, &self.precision,
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1920,24 +2041,7 @@ pub struct ChronicleRelation {
     pub effect_id: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct ChronicleCalendarRaw {
-    pub days_per_year: i64,
-    /// Raw JSON string (`SeasonBoundary[]`).
-    pub season_boundaries: String,
-    /// Calendar start-year label (day 0 = first month/day of start_year).
-    pub start_year: i64,
-    /// Raw JSON string (`MonthDef[]`). '[]' = no month concept.
-    pub months: String,
-    /// Raw JSON string (`string[]` weekday names). '[]' = no weekday concept.
-    pub weekday_names: String,
-    /// Weekday index corresponding to day number 0.
-    pub weekday_start_index: i64,
-    /// Raw JSON string (`LeapRule`). '{"kind":"none"}' = no leap years.
-    pub leap_rule: String,
-    /// Age reckoning. 'full' = 満年齢 (default) / 'counting' = 数え年.
-    pub age_reckoning: String,
-}
+pub use grimodex_db::chronicle_read::{chronicle_get_calendar, ChronicleCalendarRaw};
 
 /// camelCase write result (same shape as foreshadow/codex `AgentWriteResult`).
 // The MCP tool surface now delegates to the canonical agent writers. These
@@ -1970,6 +2074,7 @@ fn map_chronicle_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChronicleEve
         precision: row.get(12)?,
         kind: row.get(13)?,
         version: row.get(14)?,
+        reveal_scene_id: row.get(15)?,
     })
 }
 
@@ -1980,14 +2085,13 @@ pub fn chronicle_list_events(
     conn: &Connection,
     project_id: &str,
 ) -> Result<Vec<ChronicleEventRow>> {
-    // AI 秘匿(fail-closed): MCP は現在シーン(読む順)を持てないため secret=1 を一律除外。
-    // 全 read ツール(list/detail/timeline/state)はこの list を唯一のソースにするので、
-    // ここで除外すれば全経路が塞がる(伏線 list_open_foreshadows と同型)。
+    // The shared source for all Chronicle read tools; scope rows to the active project.
     let mut stmt = conn.prepare(
         "SELECT id, title, note, ordinal, primary_codex_id, location_codex_id,
                 start_time, end_time, start_minute, end_minute,
-                start_granularity, end_granularity, precision, kind, version
-         FROM events WHERE project_id = ?1 AND secret = 0
+                start_granularity, end_granularity, precision, kind, version,
+                reveal_scene_id
+         FROM events WHERE project_id = ?1
          ORDER BY ordinal ASC, id ASC",
     )?;
     let rows = stmt
@@ -1997,10 +2101,28 @@ pub fn chronicle_list_events(
     Ok(rows)
 }
 
+/// Codex entries the Chronicle tools must omit, scoped to the active project.
+pub fn chronicle_hidden_codex_ids(conn: &Connection, project_id: &str) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT e.id FROM codex_entries e
+         WHERE e.project_id = ?1
+           AND (e.context_mode = 'hidden' OR EXISTS (
+               SELECT 1 FROM codex_entry_phases p
+               WHERE p.entry_id = e.id AND p.context_mode_override = 'hidden'
+           ))",
+    )?;
+    let ids = stmt
+        .query_map(params![project_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<HashSet<String>>>()
+        .context("chronicle_hidden_codex_ids failed")?;
+    Ok(ids)
+}
+
 /// Project-scoped participants (INNER JOIN events for project gate).
 pub fn chronicle_list_participants(
     conn: &Connection,
     project_id: &str,
+    hidden_codex_ids: &HashSet<String>,
 ) -> Result<Vec<ChronicleParticipant>> {
     let mut stmt = conn.prepare(
         "SELECT ep.event_id, ep.codex_entry_id, ep.role
@@ -2019,7 +2141,10 @@ pub fn chronicle_list_participants(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()
         .context("chronicle_list_participants failed")?;
-    Ok(rows)
+    Ok(rows
+        .into_iter()
+        .filter(|p| !hidden_codex_ids.contains(&p.codex_entry_id))
+        .collect())
 }
 
 /// Project-scoped scene↔event bridge (INNER JOIN events for project gate).
@@ -2068,39 +2193,11 @@ pub fn chronicle_list_relations(
     Ok(rows)
 }
 
-/// 1-project-1-calendar (optional). None = no calendar configured.
-pub fn chronicle_get_calendar(
-    conn: &Connection,
-    project_id: &str,
-) -> Result<Option<ChronicleCalendarRaw>> {
-    use rusqlite::OptionalExtension;
-    conn.query_row(
-        "SELECT days_per_year, season_boundaries, start_year, months, weekday_names, \
-                weekday_start_index, leap_rule, age_reckoning
-         FROM project_calendar
-         WHERE project_id = ?1",
-        params![project_id],
-        |row| {
-            Ok(ChronicleCalendarRaw {
-                days_per_year: row.get(0)?,
-                season_boundaries: row.get(1)?,
-                start_year: row.get(2)?,
-                months: row.get(3)?,
-                weekday_names: row.get(4)?,
-                weekday_start_index: row.get(5)?,
-                leap_rule: row.get(6)?,
-                age_reckoning: row.get(7)?,
-            })
-        },
-    )
-    .optional()
-    .context("chronicle_get_calendar failed")
-}
-
 /// codex id → display name for the project (XPROJ scoped).
 pub fn chronicle_codex_names(
     conn: &Connection,
     project_id: &str,
+    hidden_codex_ids: &HashSet<String>,
 ) -> Result<std::collections::HashMap<String, String>> {
     let mut stmt = conn.prepare("SELECT id, name FROM codex_entries WHERE project_id = ?1")?;
     let rows = stmt
@@ -2108,7 +2205,10 @@ pub fn chronicle_codex_names(
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows.into_iter().collect())
+    Ok(rows
+        .into_iter()
+        .filter(|(id, _)| !hidden_codex_ids.contains(id))
+        .collect())
 }
 
 /// scene id → title for the project (used to label scene links in detail).
@@ -2127,32 +2227,21 @@ pub fn chronicle_scene_titles(
     Ok(rows.into_iter().collect())
 }
 
-/// Tree nodes reduced to the reading-order fields (`computeGlobalSceneOrder`).
-pub fn chronicle_scene_nodes(
+/// プロジェクト内イベントの id と開示場面 id を返す。
+pub fn chronicle_event_reveal_scene_ids(
     conn: &Connection,
     project_id: &str,
-) -> Result<Vec<crate::chronicle_snapshot::SceneNode>> {
+) -> Result<Vec<(String, String)>> {
     let mut stmt = conn.prepare(
-        "SELECT id, parent_id, node_type, sort_order,
-                chronicle_start_time, chronicle_start_minute,
-                chronicle_start_granularity, chronicle_precision
-         FROM tree_nodes WHERE project_id = ?1",
+        "SELECT id, reveal_scene_id FROM events
+         WHERE project_id = ?1 AND reveal_scene_id IS NOT NULL AND reveal_scene_id <> ''",
     )?;
     let rows = stmt
         .query_map(params![project_id], |row| {
-            Ok(crate::chronicle_snapshot::SceneNode {
-                id: row.get(0)?,
-                parent_id: row.get(1)?,
-                node_type: row.get(2)?,
-                sort_order: row.get(3)?,
-                chronicle_start_time: row.get(4)?,
-                chronicle_start_minute: row.get(5)?,
-                chronicle_start_granularity: row.get(6)?,
-                chronicle_precision: row.get(7)?,
-            })
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()
-        .context("chronicle_scene_nodes failed")?;
+        .context("chronicle_event_reveal_scene_ids failed")?;
     Ok(rows)
 }
 
@@ -2307,9 +2396,7 @@ fn collect_participants_json(
     }))
 }
 
-/// 書込み対象 event の存在ゲート。AI 秘匿(fail-closed): MCP は現在シーンを持てない
-/// ため secret=1 を「存在しない」扱いにし、update/delete/stamp/participants/relation
-/// すべての write-by-id を一律遮断する(存在 oracle 化を防ぐ・spec §2.4.4)。
+/// Return the active-project event version, or `None` if the id is not in the project.
 #[allow(dead_code)]
 fn visible_event_version(
     conn: &Connection,
@@ -2318,7 +2405,7 @@ fn visible_event_version(
 ) -> anyhow::Result<Option<i64>> {
     use rusqlite::OptionalExtension;
     conn.query_row(
-        "SELECT version FROM events WHERE id = ?1 AND project_id = ?2 AND secret = 0",
+        "SELECT version FROM events WHERE id = ?1 AND project_id = ?2",
         params![event_id, project_id],
         |r| r.get(0),
     )
@@ -2335,6 +2422,7 @@ struct VisibleEventDateState {
     end_minute: Option<i64>,
     start_granularity: String,
     end_granularity: String,
+    precision: String,
 }
 
 #[allow(dead_code)]
@@ -2346,9 +2434,9 @@ fn visible_event_date_state(
     use rusqlite::OptionalExtension;
     conn.query_row(
         "SELECT version, start_time, end_time, start_minute, end_minute,
-                start_granularity, end_granularity
+                start_granularity, end_granularity, precision
          FROM events
-         WHERE id = ?1 AND project_id = ?2 AND secret = 0",
+         WHERE id = ?1 AND project_id = ?2",
         params![event_id, project_id],
         |row| {
             Ok(VisibleEventDateState {
@@ -2359,6 +2447,7 @@ fn visible_event_date_state(
                 end_minute: row.get(4)?,
                 start_granularity: row.get(5)?,
                 end_granularity: row.get(6)?,
+                precision: row.get(7)?,
             })
         },
     )
@@ -2472,6 +2561,7 @@ pub fn chronicle_create_event(
     let reveal_scene_id = input.reveal_scene_id.filter(|s| !s.is_empty());
 
     in_immediate_tx(conn, |conn| {
+        require_event_date(input.start_time, start_granularity)?;
         let canonical_start = normalize_chronicle_timestamp(ChronicleTimestamp {
             day: input.start_time,
             minute: input.start_minute,
@@ -2639,23 +2729,17 @@ pub fn chronicle_update_event(
             base_version,
             current.version
         );
-        let touches_chronicle_date = patch.start_time.is_some()
-            || patch.end_time.is_some()
-            || patch.start_minute.is_some()
-            || patch.end_minute.is_some()
-            || patch.start_granularity.is_some()
-            || patch.end_granularity.is_some();
         let start_granularity = resolve_chronicle_granularity(
             patch.start_granularity,
             &current.start_granularity,
-            patch.start_time.is_some(),
-            patch.start_minute.is_some(),
+            patch.start_time.is_some() && patch.start_time != current.start_time,
+            patch.start_minute.is_some() && patch.start_minute != current.start_minute,
         );
         let end_granularity = resolve_chronicle_granularity(
             patch.end_granularity,
             &current.end_granularity,
-            patch.end_time.is_some(),
-            patch.end_minute.is_some(),
+            patch.end_time.is_some() && patch.end_time != current.end_time,
+            patch.end_minute.is_some() && patch.end_minute != current.end_minute,
         );
         let merged_start = ChronicleTimestamp {
             day: patch.start_time.or(current.start_time),
@@ -2667,7 +2751,21 @@ pub fn chronicle_update_event(
             minute: patch.end_minute.or(current.end_minute),
             granularity: end_granularity,
         };
-        let (canonical_start, canonical_end) = if touches_chronicle_date {
+        let touches_chronicle_date = merged_start.day != current.start_time
+            || merged_start.minute != current.start_minute
+            || merged_start.granularity != current.start_granularity
+            || merged_end.day != current.end_time
+            || merged_end.minute != current.end_minute
+            || merged_end.granularity != current.end_granularity;
+        let repair = grimodex_db::chronicle_date_migration::date_repair_if_needed(
+            conn, project_id, event_id, touches_chronicle_date, merged_start,
+            patch.precision, &current.precision,
+        )?;
+        let (canonical_start, canonical_end) = if let Some(repair) = repair {
+            let range = repair.range(merged_end);
+            (range.start, range.end)
+        } else if touches_chronicle_date {
+            require_event_date(merged_start.day, merged_start.granularity)?;
             let start = normalize_chronicle_timestamp(merged_start);
             let end = normalize_chronicle_timestamp(merged_end);
             validate_canonical_chronicle_date_range(ChronicleDateRange { start, end })?;
@@ -2675,10 +2773,12 @@ pub fn chronicle_update_event(
         } else {
             // Preserve legacy coarse+minute rows during unrelated writes while
             // retaining the established range/minute compatibility checks.
-            validate_chronicle_date_range(ChronicleDateRange {
-                start: merged_start,
-                end: merged_end,
-            })?;
+            if require_event_date(merged_start.day, merged_start.granularity).is_ok() {
+                validate_chronicle_date_range(ChronicleDateRange {
+                    start: merged_start,
+                    end: merged_end,
+                })?;
+            }
             (merged_start, merged_end)
         };
         if let Some(codex_id) = patch.primary_codex_id {
@@ -2721,7 +2821,7 @@ pub fn chronicle_update_event(
             vals.push(V::Text(v.to_string()));
             fields.push("locationCodexId");
         }
-        if touches_chronicle_date {
+        if touches_chronicle_date || repair.is_some() {
             if canonical_start.day != current.start_time {
                 sets.push(if let Some(v) = canonical_start.day {
                     vals.push(V::Integer(v));
@@ -2759,17 +2859,17 @@ pub fn chronicle_update_event(
                 fields.push("endMinute");
             }
         }
-        if patch.start_granularity.is_some() || start_granularity != current.start_granularity {
+        if patch.start_granularity.is_some() || canonical_start.granularity != current.start_granularity {
             sets.push("start_granularity = ?".into());
-            vals.push(V::Text(start_granularity.to_string()));
+            vals.push(V::Text(canonical_start.granularity.to_string()));
             fields.push("startGranularity");
         }
-        if patch.end_granularity.is_some() || end_granularity != current.end_granularity {
+        if patch.end_granularity.is_some() || canonical_end.granularity != current.end_granularity {
             sets.push("end_granularity = ?".into());
-            vals.push(V::Text(end_granularity.to_string()));
+            vals.push(V::Text(canonical_end.granularity.to_string()));
             fields.push("endGranularity");
         }
-        if let Some(v) = patch.precision {
+        if let Some(v) = repair.and_then(|repair| repair.precision()).or(patch.precision) {
             sets.push("precision = ?".into());
             vals.push(V::Text(v.to_string()));
             fields.push("precision");
@@ -2809,6 +2909,9 @@ pub fn chronicle_update_event(
             base_version
         );
 
+        if let Some(repair) = repair {
+            repair.record_authority(conn, project_id, event_id, &now)?;
+        }
         let after = collect_event_snapshot(conn, event_id)?.to_string();
         insert_undo_journal_in_tx(
             conn,
@@ -3283,6 +3386,8 @@ pub(crate) mod tests {
     use super::*;
     use rusqlite::Connection;
 
+    mod phase_detail_hidden;
+
     /// Simpler in-memory DB with just enough tables for our tests.
     /// pub(crate): tools/context.rs のテストも同じ fixture を使う（DDL 二重化を避ける）。
     pub(crate) fn make_simple_db() -> Connection {
@@ -3346,9 +3451,13 @@ pub(crate) mod tests {
                 content TEXT NOT NULL DEFAULT '{}',
                 version INTEGER NOT NULL DEFAULT 1,
                 source_uri TEXT,
+                archived_at TEXT,
                 chronicle_start_time INTEGER,
                 chronicle_start_minute INTEGER,
                 chronicle_start_granularity TEXT NOT NULL DEFAULT 'none',
+                chronicle_end_time INTEGER,
+                chronicle_end_minute INTEGER,
+                chronicle_end_granularity TEXT NOT NULL DEFAULT 'none',
                 chronicle_precision TEXT NOT NULL DEFAULT 'exact',
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -3618,6 +3727,7 @@ pub(crate) mod tests {
                 weekday_start_index INTEGER NOT NULL DEFAULT 0,
                 leap_rule TEXT NOT NULL DEFAULT '{\"kind\":\"none\"}',
                 age_reckoning TEXT NOT NULL DEFAULT 'full',
+                reform TEXT NOT NULL DEFAULT 'null',
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
@@ -3728,10 +3838,39 @@ pub(crate) mod tests {
             );",
         )
         .unwrap();
+        add_import_record_tables(&conn);
         // Chronicle cascade tests need FK enforcement (ON DELETE CASCADE);
         // production open_db enables it. The other tests are FK-agnostic.
         conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         conn
+    }
+
+    /// Every event deletion reads the import records (SRD/1 X). Take their
+    /// definitions from the real schema so this fixture cannot drift.
+    fn add_import_record_tables(conn: &Connection) {
+        let current = grimodex_db::Database::new(std::path::Path::new(":memory:")).unwrap();
+        current.migrate().unwrap();
+        current
+            .with_conn(|source| {
+                for table in [
+                    "narrative_extraction_runs",
+                    "narrative_proposal_sets",
+                    "narrative_proposals",
+                    "narrative_proposal_revisions",
+                    "narrative_proposal_decisions",
+                    "narrative_apply_commits",
+                    "narrative_proposal_applications",
+                ] {
+                    let sql: String = source.query_row(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                        [table],
+                        |row| row.get(0),
+                    )?;
+                    conn.execute_batch(&sql)?;
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 
     fn insert_project(conn: &Connection, id: &str, title: &str) {
@@ -4461,9 +4600,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_list_open_foreshadows_filters_and_setup_count() {
+    fn test_list_open_foreshadows_includes_secret_and_filters_closed_rows() {
         let conn = make_simple_db();
         insert_project(&conn, "p1", "Novel");
+        insert_project(&conn, "p2", "Other");
         insert_scene(&conn, "sc1", "p1", "Scene 1", "draft");
         let now = 1_700_000_000_000_i64;
         conn.execute(
@@ -4490,6 +4630,23 @@ pub(crate) mod tests {
         )
         .unwrap();
         conn.execute(
+            "UPDATE foreshadows SET load_bearing = 'critical', updated_at = ?1 WHERE id = 'f-done'",
+            params![now + 1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO foreshadows (id, project_id, title, secret, abandoned, created_at, updated_at)
+             VALUES ('f-abandoned', 'p1', 'Abandoned', 0, 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO foreshadows (id, project_id, title, secret, abandoned, created_at, updated_at)
+             VALUES ('f-other', 'p2', 'Other project', 0, 0, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
             "INSERT INTO foreshadow_setups (id, foreshadow_id, scene_id, kind, is_orphan, created_at, updated_at)
              VALUES ('su1', 'f-open', 'sc1', 'designated_existing', 0, ?1, ?1)",
             params![now],
@@ -4501,12 +4658,49 @@ pub(crate) mod tests {
             params![now],
         )
         .unwrap();
-        let open = list_open_foreshadows(&conn, "p1").unwrap();
-        assert_eq!(open.len(), 1);
-        assert_eq!(open[0].id, "f-open");
-        assert_eq!(open[0].setup_count, 1);
+        conn.execute(
+            "INSERT INTO foreshadow_setups (id, foreshadow_id, scene_id, kind, is_orphan, created_at, updated_at)
+             VALUES ('su3', 'f-done', 'sc1', 'designated_existing', 0, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let open = list_open_foreshadows(&conn, "p1", false).unwrap();
+        assert_eq!(open.len(), 2);
+        assert_eq!(
+            open.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["f-open", "f-secret"]
+        );
+        let ordinary = open.iter().find(|item| item.id == "f-open").unwrap();
+        assert_eq!(ordinary.setup_count, 1);
+        assert!(open.iter().any(|item| item.id == "f-secret"));
+        assert!(!open.iter().any(|item| item.id == "f-done"));
+        assert!(!open.iter().any(|item| item.id == "f-abandoned"));
+        assert!(!open.iter().any(|item| item.id == "f-other"));
+        let open_json = serde_json::to_value(&open).unwrap();
+        assert!(open_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item.get("settled").is_none()));
         // derivedLabel を出力に載せる (critical / setup=1 / 非weak → "seeded")。
-        assert_eq!(open[0].derived_label, "seeded");
+        assert_eq!(ordinary.derived_label, "seeded");
+
+        let all = list_open_foreshadows(&conn, "p1", true).unwrap();
+        assert_eq!(
+            all.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["f-open", "f-secret", "f-done"]
+        );
+        assert_eq!(all.last().unwrap().settled, Some(true));
+        assert_eq!(all.last().unwrap().setup_count, 1);
+        assert_eq!(all.last().unwrap().derived_label, "paid");
+        assert!(all[..2].iter().all(|item| item.settled.is_none()));
+        let all_json = serde_json::to_value(&all).unwrap();
+        assert!(all_json.as_array().unwrap()[..2]
+            .iter()
+            .all(|item| item.get("settled").is_none()));
+        assert!(!all.iter().any(|item| item.id == "f-abandoned"));
+        assert!(!all.iter().any(|item| item.id == "f-other"));
+        assert!(all.iter().any(|item| item.id == "f-secret"));
     }
 
     #[test]
@@ -4650,13 +4844,13 @@ pub(crate) mod tests {
         assert_eq!(abandoned, 0);
         assert_eq!(lb.as_deref(), Some("critical"));
         // Non-secret + unresolved → appears in the open list (coherent round-trip).
-        let open = list_open_foreshadows(&conn, "p1").unwrap();
+        let open = list_open_foreshadows(&conn, "p1", false).unwrap();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].id, res.entity_id);
     }
 
     #[test]
-    fn test_tracked_create_secret_hidden_from_open_list() {
+    fn test_tracked_create_secret_is_in_open_list() {
         let conn = make_simple_db();
         insert_project(&conn, "p1", "Novel");
         grimodex_core::writes::foreshadow::tracked_foreshadow_create(
@@ -4678,8 +4872,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(fs_row(&conn, "f1").unwrap().1, 1); // secret
-                                                       // Secret items are excluded from the open list, but still readable by id.
-        assert!(list_open_foreshadows(&conn, "p1").unwrap().is_empty());
+        let open = list_open_foreshadows(&conn, "p1", false).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, "f1");
         assert!(get_foreshadow_detail(&conn, "p1", "f1").unwrap().is_some());
     }
 
@@ -4727,7 +4922,7 @@ pub(crate) mod tests {
             ),
             (
                 chronicle_create_input("coarse without day", None, None, "day", None, None, "none"),
-                "granularity 'day' requires a day",
+                grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED,
             ),
             (
                 chronicle_create_input(
@@ -4751,7 +4946,7 @@ pub(crate) mod tests {
                     None,
                     "day",
                 ),
-                "end endpoint requires a start endpoint",
+                grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED,
             ),
         ];
 
@@ -4802,7 +4997,7 @@ pub(crate) mod tests {
         insert_project(&conn, "p1", "Novel");
         insert_scene(&conn, "s1", "p1", "Scene", "draft");
         let scene_ids = ["s1".to_string()];
-        let mut input = chronicle_create_input("linked", None, None, "none", None, None, "none");
+        let mut input = chronicle_create_input("linked", Some(0), None, "day", None, None, "none");
         input.scene_ids = &scene_ids;
         let created = chronicle_create_event(&conn, input).expect("create linked event");
         let initial_token: String = conn
@@ -4858,6 +5053,42 @@ pub(crate) mod tests {
             relink_after["incarnationToken"].as_str(),
             Some(replacement_token.as_str())
         );
+    }
+
+    #[test]
+    fn n4a_legacy_mcp_writer_uses_the_project_day_and_preserves_the_lock() {
+        let db = grimodex_db::Database::new(std::path::Path::new(":memory:")).unwrap();
+        db.migrate().unwrap();
+        db.with_conn(|conn| {
+            insert_project(conn, "p1", "Novel");
+            conn.execute("INSERT INTO events (id, project_id, title, start_time, start_granularity, end_time, end_granularity)
+                          VALUES ('dated', 'p1', 'dated', 5, 'day', 12, 'day'),
+                                 ('legacy', 'p1', 'before', NULL, 'none', 80, 'day')", [])?;
+            conn.execute(
+                "INSERT INTO tree_nodes
+                    (id, project_id, node_type, title, sort_order, chronicle_start_time, chronicle_start_granularity, archived_at)
+                 VALUES ('live', 'p1', 'scene', 'live', 'a0', 42, 'day', NULL),
+                        ('archived', 'p1', 'scene', 'archived', 'a1', 100, 'day', '2026-01-01')", [],
+            )?;
+            conn.execute("INSERT INTO narrative_field_authority
+                          (project_id, entity_kind, entity_id, field_path, owner_kind, explicit_lock, version, updated_at)
+                          VALUES ('p1', 'event', 'legacy', '/precision', 'human', 1, 4, 'locked')", [])?;
+            let update = |patch| chronicle_update_event(conn, "p1", "session", "legacy", 0, patch);
+            assert_eq!(update(ChroniclePatch { precision: Some("approx"), ..Default::default() })
+                .unwrap_err().to_string(), grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED);
+            update(ChroniclePatch { title: Some("after"), precision: Some("exact"), ..Default::default() })?
+                .expect("updated event");
+            let repaired: bool = conn.query_row(
+                "SELECT start_time = 43 AND end_time IS NULL AND precision = 'unknown' AND title = 'after'
+                   FROM events WHERE id = 'legacy'", [], |r| r.get(0))?;
+            assert!(repaired);
+            let owners: (i64, i64) = conn.query_row(
+                "SELECT sum(owner_kind = 'system'), sum(field_path = '/precision' AND owner_kind = 'human'
+                     AND explicit_lock = 1 AND version = 4 AND updated_at = 'locked')
+                   FROM narrative_field_authority WHERE entity_id = 'legacy'", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            assert_eq!(owners, (6, 1));
+            Ok(())
+        }).unwrap();
     }
 
     #[test]
@@ -5105,7 +5336,7 @@ pub(crate) mod tests {
             }
         );
 
-        let undated = chronicle_update_event(
+        let error = chronicle_update_event(
             &conn,
             "p1",
             "sess",
@@ -5118,23 +5349,14 @@ pub(crate) mod tests {
                 ..ChroniclePatch::default()
             },
         )
-        .expect("point to undated update")
-        .expect("event exists");
-        assert_eq!(undated.version, 3);
+        .expect_err("cannot clear the start date");
         assert_eq!(
-            chronicle_date_state(&conn, &created.entity_id),
-            ChronicleDateState {
-                start_time: None,
-                end_time: None,
-                start_minute: None,
-                end_minute: None,
-                start_granularity: "none".to_string(),
-                end_granularity: "none".to_string(),
-                version: 3,
-            }
+            error.to_string(),
+            grimodex_core::chronicle_time::CHRONICLE_EVENT_DATE_REQUIRED
         );
-        assert_eq!(table_count(&conn, "undo_journal"), 3);
-        assert_eq!(table_count(&conn, "change_events"), 3);
+        assert_eq!(chronicle_date_state(&conn, &created.entity_id).version, 2);
+        assert_eq!(table_count(&conn, "undo_journal"), 2);
+        assert_eq!(table_count(&conn, "change_events"), 2);
     }
 
     #[test]
@@ -5386,4 +5608,41 @@ pub(crate) mod tests {
             .unwrap()
             .is_empty());
     }
+
+    #[test]
+    fn chronicle_hidden_codex_ids_include_base_and_phase_hidden_in_project_only() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        insert_project(&conn, "p2", "Other");
+        insert_codex_entry(&conn, "base-hidden", "p1", "Base hidden", "character");
+        insert_codex_entry(&conn, "phase-hidden", "p1", "Phase hidden", "character");
+        insert_codex_entry(&conn, "visible", "p1", "Visible", "character");
+        insert_codex_entry(&conn, "foreign-hidden", "p2", "Foreign hidden", "character");
+        conn.execute(
+            "UPDATE codex_entries SET context_mode = 'hidden' WHERE id IN ('base-hidden', 'foreign-hidden')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO codex_entry_phases (id, entry_id, label, context_mode_override)
+             VALUES ('phase-1', 'phase-hidden', '', 'hidden'),
+                    ('phase-foreign', 'foreign-phase', '', 'hidden'),
+                    ('phase-orphan', 'orphan', '', 'hidden')",
+            [],
+        )
+        .unwrap();
+
+        let hidden = chronicle_hidden_codex_ids(&conn, "p1").unwrap();
+        assert_eq!(
+            hidden,
+            HashSet::from(["base-hidden".into(), "phase-hidden".into()])
+        );
+        assert!(!hidden.contains("visible"));
+        assert!(!hidden.contains("foreign-hidden"));
+        assert!(!hidden.contains("foreign-phase"));
+        assert!(!hidden.contains("orphan"));
+    }
+
+    // lane E2-c（DR-ARC-2）：archived の場面・folder を読み系 tool から外す試験群。
+    pub(crate) mod archived_reads;
 }

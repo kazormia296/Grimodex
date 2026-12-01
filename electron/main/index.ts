@@ -40,8 +40,19 @@ import {
   parseBodyDeclarationCiSeam,
   startBodyDeclarationCiSeam,
 } from "./bodyDeclarationCiSeam.js";
-import { nir1LocalGenerationLaunchFromApp, registerIpcRouter } from "./ipc.js";
+import {
+  agentAuthorityRequestId,
+  consumeAndBindAgentAuthorityCapability,
+  issueAgentAuthorityCapabilitiesForSender,
+  nir1LocalGenerationLaunchFromApp,
+  registerIpcRouter,
+} from "./ipc.js";
+import type { CommandArgs } from "./ipc.js";
 import { createMastraAgentLoader } from "./mastraAgentLoader.js";
+import {
+  createMainO200kTokenizer,
+  resolveMainTokenizerAssetPaths,
+} from "./mastraRead/o200kTokenizer.js";
 import {
   openMastraAgentTurnGate,
   parseMastraAgentTurnCiSeam,
@@ -111,6 +122,7 @@ import {
   setWindowTitleLock,
 } from "./windows.js";
 import { createProfileEgressGate } from "./profileEgress.js";
+import type { MainIssuedCallerIdentity } from "./profileEgress.js";
 import {
   applySessionPermissionPolicy,
   registerSecurityHandlers,
@@ -611,9 +623,35 @@ if (!gotSingleInstanceLock) {
     const mastraTurnOwner = createMastraTurnOwner({
       open: mastraAgentTurnOpen,
       backend,
+      tokenizer: createMainO200kTokenizer(() =>
+        resolveMainTokenizerAssetPaths({
+          isPackaged: app.isPackaged,
+          resourcesPath: process.resourcesPath,
+          mainDir: __dirname,
+        }),
+      ),
       secrets: keyStore,
       profile: profileEgress,
       loadRuntime: () => mastraAgentLoader.load(),
+      loadReadBindings: () => import("./mastraTurnReadBindings.js"),
+      issueWriteCapabilities: (
+        senderId,
+        args,
+        response,
+        writer,
+        identity,
+        deferActivation,
+      ) =>
+        issueAgentAuthorityCapabilitiesForSender(
+          senderId,
+          args as unknown as CommandArgs,
+          response,
+          writer,
+          identity as MainIssuedCallerIdentity,
+          deferActivation,
+        ),
+      agentAuthorityRequestId,
+      bindWriteCapability: consumeAndBindAgentAuthorityCapability,
       appVersion: app.getVersion(),
       log: (level, message) => {
         console[level](`[mastra-turn-owner] ${message}`);
@@ -921,6 +959,8 @@ if (!gotSingleInstanceLock) {
       aiStreamTerminals,
       mastraAgentTurnLaunch,
       mastraTurnOwner,
+      // DR-A3-23: keep recording closed until PR 5 and the author approves enabling it.
+      { enabled: false },
     );
     // TSFn 配線（backend.onEvent → 全窓 broadcast）を含む（§7.1、S7）。
     // 登録時に flush される backend:ready は窓生成前のため renderer には

@@ -16,6 +16,7 @@
 // unit tests; a dispatch with a real provider is MP-13's acceptance. A key cannot
 // be given here (headless safeStorage is basic_text, which the key store refuses).
 import assert from "node:assert/strict";
+import process from "node:process";
 import { randomUUID } from "node:crypto";
 
 export const MASTRA_AGENT_TURN_JOURNEY_ID = "mastra-agent-turn-gate-load-audit";
@@ -37,6 +38,10 @@ export function startRequest(overrides = {}) {
   return {
     turnId: randomUUID(),
     chatSessionId: `journey-session-${randomUUID()}`,
+    projectId: `journey-project-${randomUUID()}`,
+    currentSceneId: null,
+    chatMessageId: `journey-message-${randomUUID()}`,
+    writerSessionId: `journey-writer-${randomUUID()}`,
     messages: [
       { role: "system", content: "MASTRA-AGENT-TURN-JOURNEY system" },
       { role: "user", content: "MASTRA-AGENT-TURN-JOURNEY prompt" },
@@ -56,6 +61,21 @@ export function startRequest(overrides = {}) {
     systemCacheSegments: null,
     systemVolatileTail: null,
     tools: [],
+    fullyInjectedIds: [],
+    loop: {
+      tokenBudget: 2000,
+      maxToolCalls: 10,
+      maxUserQuestions: 8,
+      contextWindow: 8000,
+      requestMaxOutputTokens: 4096,
+      language: "ja",
+      controlMessages: {
+        callLimitMessage: "calls",
+        tokenBudgetMessage: "tokens",
+        userQuestionLimitMessage: "questions",
+      },
+      fallbackSystem: "MASTRA-AGENT-TURN-JOURNEY system",
+    },
     ...overrides,
   };
 }
@@ -95,7 +115,7 @@ async function queryAuditRows(harness, page) {
   const result = await harness.invokeOk(page, "db_execute", {
     sql: `SELECT sequence, execution_id, event_type, path_id, payload
             FROM ai_audit_events
-           WHERE scope_id = 'workspace' AND path_id = 'chat_agent_main'
+           WHERE path_id = 'chat_agent_main'
            ORDER BY sequence`,
     params: [],
     method: "all",
@@ -183,6 +203,21 @@ export function createMastraAgentTurnJourney({ configureWorkspace }) {
           "start",
           "unsupported",
         );
+        // The fallback project ID names no project: Main's owner refuses it
+        // (MP-4a), a request that is otherwise valid.
+        assertRefusal(
+          await invoke(
+            START_COMMAND,
+            startRequest({ projectId: "default-project" }),
+          ),
+          "start",
+          "unsupported",
+        );
+        assertRefusal(
+          await invoke(START_COMMAND, startRequest({ projectId: "" })),
+          "start",
+          "invalid",
+        );
         assertRefusal(await invoke(CANCEL_COMMAND, {}), "cancel", "invalid");
         const unknownTurn = randomUUID();
         assert.deepEqual(
@@ -195,16 +230,19 @@ export function createMastraAgentTurnJourney({ configureWorkspace }) {
         );
         assert.deepEqual(await queryAuditRows(harness, gate.page), []);
         harness.recordTimeline(`${ID}/refusals-write-nothing`, {
-          refusals: 6,
+          refusals: 8,
           auditRows: 0,
         });
 
         // An admitted start: the runtime is loaded now (lazy), then the key is
         // resolved. No key is configured, so the start is `ok:false` with that
         // reason before the Agent runs. Twice: nothing is cached or left behind.
-        for (let attempt = 0; attempt < 2; attempt += 1) {
+        // The first declares a read tool, so the lazily imported read bindings
+        // load from the built main bundle too (a failed load would resolve as
+        // `unsupported` instead of rejecting).
+        for (const tools of [["search_codex"], []]) {
           await assert.rejects(
-            invoke(START_COMMAND, startRequest()),
+            invoke(START_COMMAND, startRequest({ tools })),
             /No API key configured for anthropic/,
           );
         }

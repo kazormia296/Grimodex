@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { URL } from "node:url";
 
 import {
   PRODUCT_CONTRACT_REQUIREMENTS,
@@ -94,7 +95,7 @@ test("the seam names and the wire are the product's: the gate file and the wire 
   const wire = read("electron/shared/mastraAgentTurnWire.ts");
   assert.ok(wire.includes(`"${START_COMMAND}"`));
   assert.ok(wire.includes(`"${CANCEL_COMMAND}"`));
-  // The request has exactly the wire's seven keys.
+  // The request has exactly the wire's ten keys.
   const keys = /const START_KEYS = \[([^\]]*)\]/
     .exec(wire)?.[1]
     ?.split(",")
@@ -152,9 +153,10 @@ test("assertRefusal accepts exactly the typed refusal", () => {
   }
 });
 
-test("the journey drives Main's IPC directly (no renderer branch) and sends nothing", () => {
+test("the journey drives Main's IPC directly and reaches key resolution without sending", () => {
   const source = read("electron/scripts/mastra-agent-turn-product-journey.mjs");
   assert.match(source, /harness\.invokeOk\(page, "db_execute"/);
+  assert.match(source, /no-key-no-rows/);
   assert.match(source, /No API key configured for anthropic/);
   const journey = createMastraAgentTurnJourney({
     configureWorkspace: async () => {},

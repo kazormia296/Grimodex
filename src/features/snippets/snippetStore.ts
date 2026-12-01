@@ -24,7 +24,14 @@ import {
 import { notifyIfWorkspaceQuarantined } from "@/features/concurrency/notifyWorkspaceQuarantined";
 import { applyUndoJournal } from "@/features/agent-writes/undoJournal";
 import type { CanonicalWriteReceipt } from "@/features/native-writes/writeContext";
-import type { TimelapseDocumentRef } from "@/features/timelapse/documentCoverage";
+import {
+  createOwnerStickyMemory,
+  snippetStickyKeys,
+} from "@/features/editor/stickies/ownerStickyMemory";
+import type {
+  TimelapseDocumentRef,
+  TimelapseOwnSaveCapture,
+} from "@/features/timelapse/documentCoverage";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
 import {
   blockIfUnlicensed,
@@ -74,7 +81,10 @@ interface SnippetState {
     next: Snippet | null | ((prev: Snippet | null) => Snippet | null),
   ) => void;
 
-  loadEntries: (options?: { propagateError?: boolean }) => Promise<void>;
+  loadEntries: (options?: {
+    propagateError?: boolean;
+    afterWrite?: () => boolean;
+  }) => Promise<void>;
   /** mount 用の dedup 付きロード。同一 projectId のロードが進行中なら
    *  それに相乗りする。settle 後は毎回ロードする (remount での再フェッチ =
    *  外部書き込み追従は維持)。 */
@@ -112,6 +122,8 @@ interface SnippetState {
       baseVersion?: number;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: QuiescenceProviderFlushOptions["preexistingDraft"];
+      /** editor の autosave が開いた capture hold。api が引き取る（EAR-12）。 */
+      ownSaveCapture?: TimelapseOwnSaveCapture;
     },
   ) => Promise<VersionedSaveOutcome>;
   remove: (id: string) => Promise<void>;
@@ -163,7 +175,10 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
   loadEntries: (options) => {
     const projectId = getCurrentProjectId();
     const key = entriesLoadKey(projectId);
-    const inFlight = entriesLoadTracker.peek(key);
+    const afterWrite = options?.afterWrite;
+    const query = afterWrite ? get().searchQuery : "";
+    // A read already in flight can predate the committed write.
+    const inFlight = !afterWrite && entriesLoadTracker.peek(key);
     if (inFlight) {
       return options?.propagateError
         ? inFlight
@@ -173,12 +188,19 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
     const run = (async () => {
       set({ isLoading: true });
       try {
-        const entries = await snippetApi.listSnippets(projectId);
+        const entries = query.trim()
+          ? await searchSnippets(query)
+          : await snippetApi.listSnippets(projectId);
         if (generation !== entriesLoadGeneration) return;
+        if (afterWrite?.() === false) {
+          set({ isLoading: false });
+          return;
+        }
         set({ entries, isLoading: false });
       } catch (e) {
         if (generation === entriesLoadGeneration) {
           set({ isLoading: false });
+          if (afterWrite?.() === false) return;
           if (isIpcLifecycleCancellation(e)) {
             // A workspace/project transition cancelled the read; the new
             // scope reloads its entries, so this is not a user-facing failure.
@@ -206,13 +228,17 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
   },
 
   search: async (query: string) => {
+    const generation = ++entriesLoadGeneration;
+    entriesLoadTracker.clear();
     set({ searchQuery: query, isLoading: true });
     try {
       if (query.trim() === "") {
         const entries = await snippetApi.listSnippets(getCurrentProjectId());
+        if (generation !== entriesLoadGeneration) return;
         set({ entries, isLoading: false });
       } else {
         const entries = await searchSnippets(query);
+        if (generation !== entriesLoadGeneration) return;
         set({ entries, isLoading: false });
         // 成功パスは toast を出さないため、SR には結果件数が無音になる。
         // 呼び出し側 (パネル) が debounce 済みなので確定検索ごとに 1 回だけ、
@@ -224,6 +250,7 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
         }
       }
     } catch (e) {
+      if (generation !== entriesLoadGeneration) return;
       set({ isLoading: false });
       toast.error(i18next.t("snippets.store.searchFailed"));
       debugLog.error("SnippetStore", "search", errorDetail(e));
@@ -245,12 +272,17 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
         const captured = { ...created };
         const journalId = created.__writeReceipt.undoJournalId;
         if (journalId) {
+          const stickies = createOwnerStickyMemory(captured.projectId);
           useGlobalHistoryStore.getState().push({
             kind: "snippets",
             label: i18next.t("history.snippets.created"),
             operationId: journalId,
             entityId: captured.id,
             async undo() {
+              await stickies.capture(
+                captured.id,
+                snippetStickyKeys(captured.id),
+              );
               await applyUndoJournal(journalId, "undo");
               set((state) => ({
                 entries: state.entries.filter((e) => e.id !== captured.id),
@@ -262,6 +294,7 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
             },
             async redo() {
               await applyUndoJournal(journalId, "redo");
+              await stickies.restore(captured.id);
               const restored = await snippetApi.getSnippet(
                 captured.projectId,
                 captured.id,
@@ -325,6 +358,9 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
             ? { timelapseDocument: options.timelapseDocument }
             : {}),
           ...(options?.preexistingDraft ? { preexistingDraft: true } : {}),
+          ...(options?.ownSaveCapture
+            ? { ownSaveCapture: options.ownSaveCapture }
+            : {}),
         },
       );
       // 行なし (スコープ miss / 削除済み) = 保存されていない。
@@ -392,6 +428,10 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
 
   remove: async (id) => {
     const before = get().entries.find((e) => e.id === id);
+    const stickies = createOwnerStickyMemory(getCurrentProjectId());
+    if (before && !useGlobalHistoryStore.getState().isReplaying) {
+      await stickies.capture(id, snippetStickyKeys(id));
+    }
     let deletionReceipt: CanonicalWriteReceipt | undefined;
     try {
       deletionReceipt = await snippetApi.deleteSnippet(
@@ -429,6 +469,7 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
       async undo() {
         cancelPendingTrash(trashTempId);
         await applyUndoJournal(journalId, "undo");
+        await stickies.restore(captured.id);
         const restored = await snippetApi.getSnippet(
           captured.projectId,
           captured.id,
@@ -444,6 +485,7 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
         }));
       },
       async redo() {
+        await stickies.capture(captured.id, snippetStickyKeys(captured.id));
         await applyUndoJournal(journalId, "redo");
         set((state) => ({
           entries: state.entries.filter((e) => e.id !== captured.id),

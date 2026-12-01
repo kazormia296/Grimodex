@@ -42,6 +42,7 @@ import {
   type AgentWireArgs,
   type AgentWireResponse,
   type AgentWireToolDefinition,
+  type AgentWireToolUse,
 } from "./agentWire.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -139,6 +140,7 @@ interface Harness {
 /** `script` を順に返す send。関数なら呼出しごとに評価する（投げる試験用）。 */
 function harness(
   script: (AgentWireResponse | (() => AgentWireResponse))[],
+  priorToolUses?: readonly AgentWireToolUse[],
 ): Harness {
   const sends: AgentWireArgs[] = [];
   const signals: (AbortSignal | undefined)[] = [];
@@ -166,6 +168,7 @@ function harness(
   let call = 0;
   const created = createAgentLanguageModel({
     originalTools: TOOLS,
+    priorToolUses,
     audit,
     send: async (args, context) => {
       order.push("send");
@@ -328,14 +331,17 @@ describe("境界（注入だけ・未配線）", () => {
       /(?:from\s*|import\s*\(\s*|require\s*\(\s*|import\s+)["'`]([^"'`]*\/mastra\/[^"'`]*)["'`]/g;
     // MP-3c：main の owner（sink・方針・型）と lazy loader（runtime の型だけ）。adapter（agentLanguageModel）と
     // runtime の実体は、3 つ目の bundle の中にだけあり、main は `require(変数)` で読む（loader）。
+    // R2-b2：owner は R3 の loop 規則（agentLoopRules、import の無い pure module）も値で読む（下の別の試験で pure を固定）。
     const allowed: Record<string, readonly string[]> = {
       "mastraTurnOwner.ts": [
         "./mastra/agentAuditSink.js",
+        "./mastra/agentLoopRules.js",
         "./mastra/agentModelPolicy.js",
         "./mastra/agentRuntime.js",
         "./mastra/agentWire.js",
       ],
       "mastraAgentLoader.ts": ["./mastra/agentRuntime.js"],
+      "mastraTurnReadBindings.ts": ["./mastra/agentRuntime.js"],
     };
     const found: Record<string, string[]> = {};
     for (const file of files) {
@@ -358,6 +364,16 @@ describe("境界（注入だけ・未配線）", () => {
         Object.entries(allowed).map(([file, list]) => [file, [...list].sort()]),
       ),
     );
+  });
+
+  it("owner が値として読む R3 の loop 規則（agentLoopRules）は pure：import は型だけで、動的 import・require も無い", () => {
+    const text = fs.readFileSync(path.join(HERE, "agentLoopRules.ts"), "utf8");
+    for (const match of text.matchAll(
+      /^import\s+(type\s+)?[^;]*?from\s+"([^"]+)";/gms,
+    )) {
+      expect(match[1], `agentLoopRules.ts: ${match[0]}`).toBe("type ");
+    }
+    expect(text).not.toMatch(/\brequire\s*\(|\bimport\s*\(/);
   });
 });
 
@@ -1408,9 +1424,93 @@ describe("citations と未宣言の tool", () => {
       /^Error: /,
     );
   });
+
+  it("tool execute が throw した失敗は、実物の Mastra adapter から isError=true で次の send に届く", async () => {
+    const h = harness([toolStep("call_failed"), endStep()]);
+    const agent = new kit.Agent({
+      id: "mp2-failure",
+      name: "mp2-failure",
+      instructions: "SYS",
+      model: h.model,
+      tools: {
+        search_events: kit.createTool({
+          id: "search_events",
+          description: "d",
+          inputSchema: kit.jsonSchema<{ query: string }>({
+            type: "object",
+            properties: { query: { type: "string" } },
+            required: ["query"],
+          }),
+          execute: async () => {
+            throw new Error("UI operation failed");
+          },
+        }),
+      },
+      ...AGENT_NO_RETRY_CONFIG,
+    });
+    await agent.generate(USER, {
+      ...AGENT_CALL_OPTIONS,
+      providerOptions: providerOptions(),
+    });
+    const result = h.sends[1]!.messages.find(
+      (message) => message.role === "tool_result",
+    );
+    expect(result).toMatchObject({ toolUseId: "call_failed", isError: true });
+    expect(result?.role === "tool_result" && result.content).toMatch(
+      /^Error: /,
+    );
+  });
 });
 
 describe("再現性（tool_use の input の key 順）", () => {
+  it("同じ呼出しだけ元の順に戻し、不一致・重複があれば SDK の引数を送る", async () => {
+    const original = { query: "a", limit: 1 };
+    const sdk = { limit: 1, query: "a" };
+    const changed = { limit: 1, query: "b" };
+    const previous = [
+      "matched",
+      "renamed",
+      "changed",
+      "duplicate",
+      "duplicate",
+      "duplicate-in-history",
+    ].map((id) => ({ id, name: "search_events", input: original }));
+    const h = harness([endStep()], previous);
+    original.query = "modified after model creation";
+    const uses = [
+      { id: "matched", name: "search_events", input: sdk },
+      { id: "new-id", name: "search_events", input: sdk },
+      { id: "renamed", name: "other_tool", input: sdk },
+      { id: "changed", name: "search_events", input: changed },
+      { id: "duplicate", name: "search_events", input: sdk },
+      { id: "duplicate-in-history", name: "search_events", input: sdk },
+      { id: "duplicate-in-history", name: "search_events", input: sdk },
+    ];
+    await h.model.doGenerate({
+      prompt: [
+        {
+          role: "assistant",
+          content: uses.map(({ id, name, input }) => ({
+            type: "tool-call",
+            toolCallId: id,
+            toolName: name,
+            input,
+          })),
+        },
+      ],
+      providerOptions: providerOptions(),
+    });
+    const assistant = h.sends[0]!.messages[0];
+    expect(
+      JSON.stringify(assistant?.role === "assistant" && assistant.toolUses),
+    ).toBe(
+      JSON.stringify([
+        { ...uses[0], input: { query: "a", limit: 1 } },
+        ...uses.slice(1),
+      ]),
+    );
+  });
+
   it("Rust が返した key 順で次の step に戻す。Mastra が内容を変えたときは変えた後を送る", async () => {
     const h = harness([toolStep("call_k"), endStep()]);
     await makeAgent(h).generate(USER, {

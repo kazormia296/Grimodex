@@ -123,7 +123,7 @@ ADR 002 自身が、AI への spoiler 防止を「読者体験のためではな
 - beat の povName
 - MCP は Phase の override による hidden を見ない（`context.rs` と同じ base の判定）
 
-**IME の読みの一括推定（AI 送信。例外にしない）。** hidden の項目の名前と別名が provider に届いていた（`ReadingsBackfillSection.tsx`。PR #981 本文「残漏れ」）。確認 4（2026-11-20）で「直す（hidden は送らない）」と決まった。一括推定の対象から hidden を外し、読みは作者が手で入れるか個別に推定する（確認文 3）。IME の辞書は、ローカルで AI 送信ではないので、例外の表のままである。
+**IME の読みの一括推定（AI 送信。例外にしない）。** hidden の項目の名前と別名が provider に届いていた（`ReadingsBackfillSection.tsx`。PR #981 本文「残漏れ」）。確認 4 と 2026-11-21 の回答で「直す（hidden は送らない）」と決まった。一括推定の対象から hidden を外す。項目ごとの「AIで推定」も、hidden の項目では使えない（ボタンを無効にする。2026-11-21 の回答、contracts 19605110）。hidden の項目の読みは作者が手で入れる（確認文 3）。送信の直前にも `inferReadings` が hidden を再判定して落とす（base の mode。判定に失敗したら送らない）。IME の辞書は、ローカルで AI 送信ではないので、例外の表のままである。
 
 D2 の「AI に渡さない」は、これらを直すまでは**主な内容の経路**についての約束で、派生情報（件数、名前、tag 数）を含む完全な約束ではない。確認文 4 のとおり、hidden を送らない向き（確認 4 と同じ）で次の PR で直すことを既定とする（integrator の判断）。許容として明記する場合は、その旨を改めて決める。
 
@@ -171,8 +171,9 @@ AI 経路と画面が「場面の前後」をどこから取るかには、**4 �
 
 1. **読む位置の正本**：上の節。
 2. **AI 向けの読み取り口をデータの種類ごとに 1 つ**：Codex＝`resolveCodexContextExposure`（`src/features/codex/context/codexVisibilityPolicy.ts:38`、棚卸し）、年表＝`projectVisibleChronicle`（`src/features/chronicle/chronicleSnapshot.ts:400`、棚卸し）、伏線＝`listOpenForeshadowsForContext`（`src/features/foreshadow/api.ts:644`、棚卸し）、場面本文・あらすじ＝位置の正本の上、recall の位置ラベル。迂回している読取（agent tool、MCP、beat／inline）をここへ寄せ、AI 経路の module が生の API を import しないことを architecture の検査で落とす。
-   - PR #981（merge 済み）は、agent tool の Codex 系、MCP、beat／inline、地図の AI Branch、伏線の提案と章の監査（`detectRelatedCodex`）を、hidden について正本の判定（TS は Phase 解決後の `canIncludeResolvedCodexContext(mode, "explicit-pin")`、MCP は base の `context_mode = 'hidden'`）に寄せる。ここでの「寄せる」は hidden だけで、suppress・mentioned・Phase による絞り込みは足さない（全部開示の方針のため）。
+   - PR #981（merge 済み）は、agent tool の Codex 系、MCP、beat／inline、地図の AI Branch（地図は base の mode だけだった。下の訂正）、伏線の提案と章の監査（`detectRelatedCodex`）を、hidden について正本の判定（TS は Phase 解決後の `canIncludeResolvedCodexContext(mode, "explicit-pin")`、MCP は base の `context_mode = 'hidden'`）に寄せる。ここでの「寄せる」は hidden だけで、suppress・mentioned・Phase による絞り込みは足さない（全部開示の方針のため）。
    - `detectRelatedCodex`（`foreshadow/api.ts:1357-1363`）の迂回も、#981 の対象に入っている。
+   - 地図の AI Branch（種・Spotlight）：#981 の記述は事実と違い、実装は Phase を解決せず base の mode だけで判定していた（訂正。方針・閾値・送信先は変えない）。DR-MP4-43 で、送信の直前に DB で、base が hidden またはどれかの Phase で hidden の Codex を除く（地図は場面を持たないので広く隠す側）。判定に失敗したら送らない。
    - 読み取り口へ寄せる残りの作業（architecture の検査、生 API の import 禁止）は、#981 の後に移行の段 2 で行う。
 3. **経路の宣言**：`AiPathEntry`（`src/features/ai-verification/aiPathRegistry.ts:76`）に「どの知識 profile か、位置を何から取るか、どの読み取り口を通るか」を足す。足し忘れを落とす完全性の試験の型はすでにある（同 `:1-6`、`aiPathRegistry.test.ts:221-`）。欄名と Gate B2 の digest は「実装前の確認事項」に置く。
 4. **ラベルの整形**：項目に「今の位置に対して既知か未開示か、どこで明かされるか」を付ける共通の整形。文面は `grimodex-author` の手順で決める。例：`〈この後・未開示〉第 15 場「回想」で判明：アリスは真犯人。いま書いている場面の読者はまだ知らない。`
@@ -188,7 +189,7 @@ AI 経路と画面が「場面の前後」をどこから取るかには、**4 �
 | 3 | beat／inline の文脈 | 7 | inline_ai_stream、ab_inline、beat_generation、beat_alternative、beats_from_synopsis、synopsis_from_beats、beat_role | TS | `buildBeatContext` は `generateBeatOnce.ts`、`useBeatGeneration.ts`、`generateBeatAlternative.ts` の 3 つだけ。inline は `inlineAiContext.ts` |
 | 4 | post-effect の payload | 10 | post_effect_* 10 件 | TS で組み Rust が送る | `src/features/post-effect/*PayloadBuilder.ts` が 7 つ＋ impact-review の `snapshot.ts` ＋ live reader |
 | 5 | 抽出の文脈 | 24 | narrative_* 18、generic_import_* 4、chronicle_extract、plot_thread_propose | TS | 作者視点でよいと決定済み（D2 の例外） |
-| 6 | 単発の補助（対象は作者が選ぶ） | 9 | synopsis、summarization、foreshadow_audit_chapter、foreshadow_propose_past_setups、foreshadow_evaluate_setup_strength、codex_judgment、codex_yomi、map_branch、tree_scaffold | TS | 伏線の AI 監査は全伏線（secret 含む）の title／intent を送る（`foreshadowStore.ts:1320-1324`、棚卸し）。codex_yomi は IME の読みの推定（確認 4 で hidden を一括推定の対象から外す） |
+| 6 | 単発の補助（対象は作者が選ぶ） | 9 | synopsis、summarization、foreshadow_audit_chapter、foreshadow_propose_past_setups、foreshadow_evaluate_setup_strength、codex_judgment（候補画面の「AI で評価」。既存エントリの id・名前・別名は、base が hidden またはどれかの Phase で hidden のものを除いて送る。場面を持たないので広く隠す側。判定に失敗したら送らない。#998 と DR-CJH〔`nir1-lane-decisions/codex-judgment-hidden-decisions.md`〕）、codex_yomi、map_branch（種・Spotlight の Codex は、base が hidden またはどれかの Phase で hidden のものを除いて送る。場面を持たないので広く隠す側。判定に失敗したら送らない。DR-MP4-43）、tree_scaffold | TS | 伏線の AI 監査は全伏線（secret 含む）の title／intent を送る（`foreshadowStore.ts:1320-1324`、棚卸し）。codex_yomi は IME の読みの推定（確認 4 で hidden を一括推定の対象から外す。個別の「AIで推定」も不可） |
 | 7 | local 生成の Packing | 2 | nir1_local_generation_writing、nir1_local_generation_review | Rust（閉） | D1 の対象外（IR／Graph 由来） |
 | 8 | 作品データを組まない／選別だけ | 9 | session_title、ai_connection_test、agent_call_limit、relation_injection（評価用）、semantic_search、semantic_embedding_index、semantic_reranker、semantic_reranker_shadow、fts_search | — | embedding・recall は #1 に入る候補の選別で、位置ラベルの対象（読む順の関門が無い。`sceneContextSource.ts:1286`） |
 | 外 | MCP | — | （registry の外） | Rust | `grimodex-mcp/src/tools/*.rs`、`db.rs`。位置は DFS |
@@ -266,7 +267,7 @@ AI 経路と画面が「場面の前後」をどこから取るかには、**4 �
 5. **ab_chat・cli・codex_app が chat の文脈を継ぐか**（経路 6 件の割り当て）。
 6. **beat／inline の検出 Codex の上流（`matchedEntryIds` ←`codexMatchOrchestrator.ts`）が hidden を除くか**。#981 は要約の送信側を直すが、上流の確認は本文に無い。
 7. **MCP FTS（`db.rs:677-679`）と pinned Codex（`chatApi.ts:842`）の hidden の扱い**。#981 は MCP の名前・LIKE・FTS を対象に挙げるが、個別には読んでいない。
-8. **IME の読みの推定の hidden の除外**：確認 4 で「一括推定の対象から hidden を外す」と決まった。個別推定での hidden の扱いと、除外の設定の有無は、実装の前に確かめる（IME 設計書 §8 は辞書の設定を挙げる。読みの推定側は未確認）。
+8. **IME の読みの推定の hidden の除外**：確認 4 で「一括推定の対象から hidden を外す」と決まった（個別の「AIで推定」も不可）。個別推定での hidden の扱いは **2026-11-21 に回答済み：送らない**（ボタンでも送らず、読みは作者が手で入れる。contracts 19605110）。実装済み：一括推定は hidden を対象から外し、個別の「AIで推定」は hidden の項目で無効にし、送信の直前にも `inferReadings` が hidden を再判定して落とす（判定に失敗したら送らない）。
 9. **別起案 (b) の前提**：`PublicationGuard.finish` が Graph の返却を覆うか、unrestricted での cache key の意味（決定記録:44）。読みでは確認済みで、click handle と activation をまたぐ operation は draftRef の「実装前の確認事項」に残る。
 10. **AI 経路の registry 全体で、unrestricted の Graph 応答が chat に混ざらないこと**（grep 1 回の根拠を、経路全体に当て直す）。
 
@@ -280,7 +281,7 @@ AI 経路と画面が「場面の前後」をどこから取るかには、**4 �
 
 ### J2 印の強さ（意味）と例外
 - **確認済み（2026-11-20、確認 3 の (b)。範囲は上のとおり）。** Codex の hidden と年表の secret は「どの経路でも AI に渡さない」、伏線の secret と Codex の suppress は「自動では渡さない（作者が尋ねたり tool で開いたりすれば渡る）」。今の挙動の追認で、設計書と UI 文言を実装に合わせる。当場面に紐づく伏線は、その場面の文脈として自動に含める（現状追認。確認の記録の要旨に明記は無く、「今の挙動の追認」に含むと integrator が読んだ）。
-- 例外：抽出の経路（作者視点）、IME の辞書（ローカル）。IME の読みの推定は AI 送信だが例外にせず、確認 4 で hidden を一括推定の対象から外すと決まった（確認文 3）。
+- 例外：抽出の経路（作者視点）、IME の辞書（ローカル）。IME の読みの推定は AI 送信だが例外にせず、確認 4 で hidden を一括推定の対象から外すと決まった（個別の「AIで推定」も不可、確認文 3）。
 - 影響：agent tool が伏線の詳細を secret でも返すこと（`toolExecutors.ts:1442-1444` は project の境界だけを守る）は、この意味なら仕様になる。
 
 ### J3 既定値
@@ -315,7 +316,7 @@ AI 経路と画面が「場面の前後」をどこから取るかには、**4 �
 | 0 | 【J1・記録】`#ai-default-disclosure`：AI への開示の既定は「印の無い作品知識は位置のラベル付きで全部渡し、作者が付けた印（Codex の hidden、年表の secret）と位置の正しさは守る」。ADR 002 の「AI に隠すのが既定」の位置づけをこの範囲で追補する | 回答済み（2026-11-19、(c)） |
 | 1 | 【J1 の範囲】`#ai-default-disclosure-scope`：上の「全部開示」は IR・Graph 由来の応答（新しいデータ分類）を含まない。Graph の応答は画面だけで使い、AI の request・Packing・履歴・書き出しには載せない（経路の契約）。場面の本文などの元データは各経路の読み取り口から AI に渡す。実装計画 A8 の「既存の送信同意を自動で広げない」を維持する | **確認済み（2026-11-20、確認 3 の (a)。記録に無かった点の確認）** |
 | 2 | 【J2】`#ai-author-mark-strength`：Codex の hidden と年表の secret は「AI に渡さない」、伏線の secret と Codex の suppress は「自動では渡さない（明示的に取りに行けば見える。今書いている場面に紐づく伏線は、その場面の文脈として自動に含める）」と定め、抽出の経路と IME の辞書は対象外とし、設計書と UI 文言をこの意味に合わせる | **確認済み（2026-11-20、確認 3 の (b)）。確認の記録の要旨は 2 段の強さと今の挙動の追認で、当場面の伏線の自動の扱いと、抽出の経路・IME の辞書を対象外とすることは要旨に明記が無く、「今の挙動の追認」に含むと integrator が読んだ** |
-| 3 | 【IME の読みの推定】`#ai-ime-reading-inference`：IME の読みの一括推定（AI 送信）が、hidden の項目の名前と別名を provider に送る現状は直す。hidden の項目は一括推定の対象から外し、読みは作者が手で入れるか個別に推定する。例外にしない | **確認済み（2026-11-20、確認 4。直す）** |
+| 3 | 【IME の読みの推定】`#ai-ime-reading-inference`：IME の読みの一括推定（AI 送信）が、hidden の項目の名前と別名を provider に送る現状は直す。hidden の項目は一括推定の対象から外し、読みは作者が手で入れるか個別に推定する。例外にしない | **確認済み（2026-11-20、確認 4。直す）**。確認当時の記録。2026-11-21 の回答で、個別の「AIで推定」も不可に更新（contracts 19605110） |
 | 4 | 【hidden の修正の範囲】`#hidden-leak-fix`：「3・4 辺りは許容していた」は agent tool（3）と MCP（4）を指すと読み、そのうち Codex の hidden の返却だけを許容の外とする。PR #981（merge 済み）がその主な経路を塞いだ。#981 に残る派生情報（年表の参加者名、統計の件数、tag の usageCount、hidden の id への更新の応答、beat の povName、MCP の Phase override）は、hidden を送らない向き（確認 3 と同じ）で次の PR で直すことを既定とする。許容として明記する場合は、その旨を回答してほしい | **未確認**（番号の読みと残漏れの扱い。送信範囲は狭まる方向で、広がらない） |
 | 5 | 【J3 (1)】`#ai-default-secret-foreshadow`：伏線の新規の既定の secret を false にする（既存の印は自動では変えず、見直しの導線を出す）。新規の伏線は未回収一覧で既定で AI に渡る | **別に確認する（未確認）。外部 provider への送信が広がる** |
 | 7 | 【J4】`#ai-unrevealed-auto-injection`：まだ明かされていない情報（Codex の未来の Phase、reveal 前の出来事）は、当面は自動の注入に入れず、開いている経路への位置のラベルだけを足す。入れる場合（J4 (b)）は測定の後に別の確認を求める | 既定は (a)＋ラベルで送信範囲は広がらない。**(b) は別に確認する（未確認）** |
@@ -342,3 +343,104 @@ AI 経路と画面が「場面の前後」をどこから取るかには、**4 �
 - 当場面の secret な伏線を「自動に含める」既定は、本文の生成で必要という【推測】に基づく（確認 3 の (b) の「今の挙動の追認」に含むと integrator が読んだ。要旨に明記は無い）。
 - `matchedEntryIds` の上流、MCP FTS、pinned Codex、IME の読みの推定の個別推定での扱い、ADR 012 との整合、Gate B2 との関係は「実装前の確認事項」に置いた。
 - 確認文 4（番号の読みと残漏れの扱い）、確認文 5（J3(1)）、J4(b) は、ユーザーの確認を受けていない。
+
+## 追補（2026-11-22）：年表の抽出の承認、出来事の日時、位置の印、抽出のときの日時の推定
+
+2026-11-22 に、ユーザーが、次の 4 本の起案を確認した。本 ADR の本文は書き換えない。本 ADR が「別の起案」「別に確認する」と置いた点のうち、この確認で決まったものと、本文の読み替えを、ここに記す。
+
+- 起案：SRA/1（[nir1-chronicle-scene-review-apply-design-draft.md](../plans/nir1-chronicle-scene-review-apply-design-draft.md)）、CED/1（[nir1-chronicle-event-date-required-design-draft.md](../plans/nir1-chronicle-event-date-required-design-draft.md)）、CPL/1（[nir1-chronicle-position-label-design-draft.md](../plans/nir1-chronicle-position-label-design-draft.md)）、EET/1（[nir1-chronicle-extraction-event-time-design-draft.md](../plans/nir1-chronicle-extraction-event-time-design-draft.md)）。
+- 確認の記録：`claude/nir1-contracts` の commit `c42008878f0dacea6e5cc74cb2585407e42a1c8f` の `docs/plans/nir1-pubg-records/user-confirmation-2026-11-22-chronicle-scene-review-apply.md`（最初の記録は `e69df2e16d91b975dd170aaabc732fae374d9253`、追記は `38207868eaf2d6a8c3b6d1431dece9a9b53926a5` と `c42008878f0dacea6e5cc74cb2585407e42a1c8f`）。
+- 台帳：[nir1-l6-l9-execution-plan.md](../plans/nir1-l6-l9-execution-plan.md) の「2026-11-22補足」。
+- 規則の正本は、各起案である。この追補は、本 ADR のどこが読み替わるかを示すだけで、規則を足さない。
+- Status、冒頭、「別起案」の表、末尾の別起案の列挙は、J3 (1) と J4 (b) の扱いを変えない。J3 (2) の見直しは、SRA/1 で済んだ（読み替える点 1）。
+
+### 読み替える点
+
+1. **年表 secret 固定規則（「呼び名」の節、「既存の記述との関係」の表、J3 (2)、「統合者の判断として記録するもの」の J3 (2)）。** J3 (2) が「見直す場合は確認済みの規則の改訂（別起案）」と置いた見直しを、SRA/1 が行った。承認して年表に入れる出来事には、「AI に秘匿」の印を付けない。出来事の印は、承認した版の印に合わせる（SRA/1 の D4・D4a）。「統合者の判断として記録するもの」の J3 (2) の「変更なしの記録」は、「SRA/1 で見直した」と読む。作者が年表で付ける印の意味と守り、古い形式の取り込みの検査は、変えない。
+2. **D7 と、移行の順序（「送信量を増やす変更は測定の後」）。** 次の 2 つは、ユーザーの決定により、測定を待たない。
+   - 承認して年表に入れた出来事を、印なしで、位置で絞らずに、今ある経路（チャットの道具と MCP）のまま AI に渡すこと（SRA/1 の決定 16。確認の記録の確認 13。範囲は SRA/1 の ★7 のとおりで、この変更だけである）。
+   - 年表の出来事に、位置の印と確度を付けること。今の場面の題と作中の日時、視点の人物、暦の要約を渡すこと（CPL/1・CED/1。渡すことの決定は、確認の記録の確認 12・14・27 と、確認 37 の 14 点。測定を待たないと確認されたのは、確認 37 の 14 点の 12 に挙がる、確度、暦の要約、位置の印、今の場面の題と作中の日時、視点の人物である）。
+   - 次は、今までどおり、測定の後に別に確認する。自動のまとめの「これからの出来事」の欄（CPL/1 の M5）。J4 (b)。
+3. **D3（位置の正しさ）と、Context の年表の窓の記述。** 年表の出来事の前後は、裏の並び（ordinal）ではなく、作中の日時で比べる。保存済みの裏の並びは、書き換えない。年表の出来事の比べ方の正本は、画面の側と Native に 1 つずつ置く（CED/1 の K3）。「位置の正本」の節が扱う、場面の読む順は、変えない。年表の出来事には、作る入口で、必ず日時を持たせる。保存の形には、制約を入れない。取り消しや復元で戻った、日時の無い出来事は、位置を「不明」として扱う（CED/1 の N2・B1）。今の場面と同じ頃の出来事（幅が重なるもの）は、「同時進行」として扱う。手前の場面から現在地を借りた場面は除く（CED/1 の K2・K2a）。確度が「不明」の出来事は、前後は日時で比べるが、場面の「作中の現在地」の材料にしない。出来事が全部「不明」で、作中日付のある場面も無い作品に限り、材料にする（CED/1 の C3a）。CED/1 の比べ方の切り替えが入るまでは、チャットの自動のまとめが、D3 に反する場合がある（SRA/1 の §1.8）。
+4. **J4 (a)（開いている経路へのラベル）。** 年表について、具体にした。位置の印は、「これまで」「今の場面」「同時進行」「これから」「不明」の 5 つである。確度と、開示の場面（読者に明かされたかどうか）を添える（CPL/1 の W1〜W8・M1b。開示の場面を AI に渡す決定は、確認の記録の確認 42・44。CPL/1 は、開示の場面を添えることに、測定の条件を付けていない）。J4 (a) の「ラベル文字列のみ」は、年表については、CPL/1 が足す内容（今の場面の題と作中の日時、視点の人物、開示の場面）と、CED/1 の N7 が足す暦の要約まで広がる。開示の場面は、出来事を絞る理由にしない。秘密の印のある出来事は、今までどおり、開示の場面より前を書いているときに、AI から隠す。J4 (b) は、変えない。
+5. **D2 の例外の表の、抽出の経路。** 抽出のときに、AI が出来事の日時を推定する呼び出しを 1 つ足す（EET/1）。この呼び出しが送るのは、次のものである（EET/1 の §3）。提案の候補の題、観測が拾った時間の表現、根拠の引用（どれも、根拠の場面の本文から来る）。暦の要約。前後の場面の作中日付。年表の出来事の題と日時と確度。Codex、出来事のメモ、関わる人物は、送らない。年表の出来事は、次の全部に当たるものだけを見せる。確度が「確定」である。秘密の印が無いか、根拠の場面の時点で開示の後である。題が 3 文字以上で、その呼び出しで送る引用に、そのままの文字で出ている（EET/1 の TE6・TE7）。年表の秘密の印は、この呼び出しの中でも守る。hidden の Codex の名前が、出来事の題を通じて渡る道は、題が引用に出ているものに限ることで狭める。引用に出ている題は、渡る（EET/1 の §5）。抽出の実行の記録に、AI に見せた参照と答えが残る（EET/1 の ▲6）。コードの中の切替で、閉じた状態で入れる。開けるのは、日時の推定の質を測った結果をユーザーが見て判断した後である。要約を作る呼び出しに送る内容は、変えない。
+6. **2026-11-05 の決定と、D2 の例外の表の「抽出の経路」の行（memory `nir-extraction-context-decisions`）。** 2026-11-05 の記録で、Phase やネタバレ保護を迂回して全データを参照し、provider に送ってよいと決まったのは、抽出を取りまとめる agent（回答 D）である。抽出の文脈そのものは「Chat と同じ挙動でよい」で、観測の開示は、Codex の Phase・ネタバレ防止を引き継ぐ、と決まっている。この agent と、本 ADR の D2（Codex の hidden と年表の secret は AI に渡さない）の関係は、整理されていない。この agent は、master に実装が無い。EET/1 は、この agent を使わない。使うときに、決め直す（EET/1 の §10）。
+
+### 変えないもの
+
+- D1・D2（全部開示、作者が付けた印は守る）。Codex の hidden と、年表の秘密の印の意味。
+- J3 (1)（伏線の新規の既定）と J4 (b)。どちらも、今までどおり、別に確認する。
+- IR の admission の規則（PUB-G の後まで変えない）。
+- MCP の年表の一覧に、位置の印を付けること（公開の後に、別に起案する）。
+
+## 追補（2026-11-23）：年表の「AI に秘匿」の廃止（CSR/1）
+
+2026-11-23 に、ユーザーが、年表の「AI に秘匿」をやめて出来事を全部 AI に渡す起案（CSR/1）の、6 つの契約の行を確認した（確認 135）。本 ADR の本文と、2026-11-22 の追補は書き換えない。本 ADR が年表の秘密の印を「AI に渡さない」と置いた点のうち、この確認で読み替わるものを、ここに記す。
+
+- 起案：CSR/1（[nir1-chronicle-event-secret-retire-proposal-1-draft.md](../plans/nir1-chronicle-event-secret-retire-proposal-1-draft.md)。draftRef `nir1-chronicle-event-secret-retire-proposal/1`、下書きの SHA-256 `7eea7040e8b03d66699398af57069ead166ffa6082030e26531698cf331a2759`）。
+- 確認の記録：`claude/nir1-contracts` の commit `2778cf5abbbc25114b40c9ce8e1233543515ddc8` の `docs/plans/nir1-pubg-records/user-confirmation-2026-11-22-chronicle-scene-review-apply.md` の確認 135。もとになった決定は、同じ記録の確認 93〜112・127・128（108・111 は問い返しで、112 が結論）。
+- 契約の行：`nir1-chronicle-event-secret-retire-proposal/1#chronicle-event-secret-retire`（CSR/1-1）、`…#chronicle-apply-secret-projection`（CSR/1-2。CAS/1 の A1・A5 と、A2 の開示の場面の部分）、`…#chronicle-position-label`（CSR/1-3。CPL/1）、`…#chronicle-extraction-event-time`（CSR/1-4。EET/1）、`…#chronicle-scene-review-apply`（CSR/1-5。SRA/1）、`…#chronicle-event-date-required`（CSR/1-6。CED/1）。既存の行は消さず、加算で並ぶ。
+- 規則の正本は、CSR/1 である。この追補は、本 ADR のどこが読み替わるかを示すだけで、規則を足さない。
+
+### 読み替える点
+
+1. **D2・J2・J1 (c) の理由・文 0（年表の secret を「AI に渡さない」とする文）。** 年表の出来事を AI から隠す判定は、アプリ内の AI（自動のまとめ・読む道具・検索）、MCP、取り込みの全部の経路から外す。出来事は全部 AI に渡る。守る印は、Codex の hidden だけである。D2 の「AI に渡さない」は、Codex の hidden だけを指す。J1 (c) の理由のうち「年表の secret を黙って送らない」の分は、確認 135 が名指した「すでに『AI に秘匿』を付けた出来事が、知らせずに（更新の説明にだけ書く）、切り替えの時点から AI（外部の提供者を含む）に渡る」ことの帰結として、明示的に改める。hidden の分は残る。年表の秘密の印の値（`events.secret` の列と既存の値）は残り、移行しない。出来事ごとに AI から隠す手段は無くなる（守りは、AI が指示に従うことだけ）。
+2. **「D2 の例外と残る漏れ」の「年表の参加者名」。** 年表の返り値と自動のまとめを作る入力から、Codex で hidden の項目を、参加者・主な人物・場所・人物の状況の全部の欄から外す。hidden の id の人物の年表は「見つからない」で、存在しない id も同じ答えにする。AI・MCP が参加者を置き換えるときは、見えていない hidden の参加者を残す（CSR/1 の N8）。アプリ内の年表の道具は、場面ごとの切り替え（Phase）まで計算して、その場面で hidden の人物だけを外す（確認 127）。MCP の年表は、Phase を解決せず、もとの設定が hidden の人物と、どこかの場面で hidden を指定した人物を、場面に関係なく外す（確認 109。Phase で解除した人物も、MCP の年表では外れたままになる）。同じ列挙の「MCP は Phase の override による hidden を見ない」は、Codex の MCP の読み出し（base の値だけ）に、そのまま残る。題・メモの文中の名前は、判定せず、そのまま渡る（確認 97）。
+3. **D7・J4 (b)・J5（送信量を増やす変更は測定の後）。** 年表の出来事の分を、「実装と merge は進め、公開版に入れる前に測り、結果を見せる」順番（実装 → 測定 → 公開）に置き換える（確認 99。免除ではない）。測定は、秘匿だった出来事を、(i) 渡さない、(ii)「まだ明かされていない」の印と指示つきで渡す、(iii) 印なしで渡す、の 3 条件で、J5 と同じ形で数える。「結果が悪い」の基準は、測る前に別の文書で見せ、後で変えない。結果を見せるまで、この変更を含む version の更新と tag を作らない。別件の release も、この変更を含むので止まる（起案者がユーザーに伝えた点で、ユーザーが選んだ点ではない。止まったときは、そのときに伺う）。**SRA/1 の決定 16・確認 13 の免除（承認して年表に入れた出来事を、印なしで渡すこと）は、外さない。** 測定が数えるのは、CSR/1 が新しく渡す分（「AI に秘匿」を付けていた出来事と、すでに印が付いていた取り込み済みの出来事の切り替え）である。J4 (b) のうち年表の出来事以外は、変えない。自動のまとめの「これからの出来事」の欄（CPL/1 の M5）は、今までどおり、測定の後に別に確認する。
+4. **開示の場面（reveal）の使い方。** 開示の場面は、出来事を隠す判定には使わない。作者が開示の場面を選んだ出来事にだけ、「読者にはまだ明かされていない」の印として AI に伝える（確認 98。CPL/1 の W6〜W8・M1b）。選ばなかった出来事には、何も付けない。「選んだ」は保存された値（`reveal_scene_id` が空でないこと）で読むので、AI の道具・MCP が付けた値、昔のチェックを外して残った値、取り込み済みの出来事の既存の値にも、同じ印が付く（確認 107・110）。MCP の一覧・詳細・人物の年表・状態にも、同じ開示の場面の印を伝える（確認 101。省略できる `scene_id` を渡したときは、アプリ内と同じ判定を返す。渡さないときは、開示の場面の値と注記だけで、「同じ印」より弱い）。位置の印（これまで・今の場面・同時進行・これから・不明）は、2026-11-22 の追補のとおり、MCP の一覧に付けない。取り込みは、開示の場面を入れない（確認 104）。提案カードの「開示の場面」の欄は外す（確認 112）。
+5. **2026-11-22 の追補の読み替える点 1・4・5 と「変えないもの」の、年表の秘密の印の分。** 追補の 1 の「作者が年表で付ける印の意味と守り」は、年表の印の分を外す。「古い形式の取り込みの検査」は、反転して残す（印つきの出来事を作る操作を拒む）。追補の 4 の「秘密の印のある出来事は、今までどおり、開示の場面より前を書いているときに、AI から隠す」は、対象が無くなる。追補の 5 の「年表の秘密の印は、この呼び出しの中でも守る」は、抽出の日時の推定の呼び出し（EET/1）の守りを、Codex の hidden に絞る。年表の出来事を見せる条件は、確度が「確定」であることと、題が 3 文字以上で、その呼び出しで送る引用にそのままの文字で出ていること、の 2 つになる（hidden の名前が題から渡る道を狭める守りは、変えない）。追補の「変えないもの」の「Codex の hidden と、年表の秘密の印の意味」は、Codex の hidden の意味だけになる。
+6. **「既存の記述との関係」の表の「年表 secret 固定規則」の行と、J3 (2)（「統合者の判断として記録するもの」の J3 (2) を含む）。** 2026-11-22 の追補（SRA/1）が見直した規則は、CSR/1 で、どの取り込みでも出来事に印を付けない、に簡単になる。Chronicle 設計書の「年表の secret は作者の印として残す。『AI に渡さない』と呼ぶ」は、残さない（設計書の側を直す）。台帳（[nir1-l6-l9-execution-plan.md](../plans/nir1-l6-l9-execution-plan.md)）の 3 役の記述と CAS/1 の行（CSR/1 の基点で :275・:281）は、消さず、CSR/1 の経緯として引く。
+
+### 変えないもの
+
+- Codex の hidden の守り。
+- 版の印（`disclosure.secret`）と、IR の admission の規則（PUB-G の後まで変えない）。Scope の開示の軸。本文の宣言の veto のコード（新しい出来事には印が付かないので当たらなくなる。すでに印のある出来事は、K2/5 の PR-2 の撤去まで、拒否の理由として残る）。
+- 作中の時間の窓の規則（CSR/1 は窓を足さない）。先の出来事の題が AI に渡る場合が 2 か所ある（未回収の因果と、物語の冒頭の背景）。確認 135 が名指しした。
+- 伏線の「AI にこの伏線を見せない」は、CSR/1 では変えない（次の追補。FSR/1）。
+- 公開、最後の凍結の開始、閾値・Gold・評価の規則の変更、新しい送信先・保存先。
+
+## 追補（2026-11-23）：伏線の「AI にこの伏線を見せない」の AI 側の廃止（FSR/1）
+
+2026-11-23 に、ユーザーが、伏線の「AI にこの伏線を見せない（ネタバレ防止）」を、AI への渡し方についてだけやめる起案（FSR/1）の、4 つの契約の行を確認した（確認 136）。本 ADR の本文と、これまでの追補は書き換えない。本 ADR が伏線の secret を「自動では渡さない」と置いた点と、J3 (1)・J4 (b) の扱いのうち、この確認で読み替わるものを、ここに記す。
+
+- 起案：FSR/1（[nir1-foreshadow-secret-ai-side-retire-proposal-1-draft.md](../plans/nir1-foreshadow-secret-ai-side-retire-proposal-1-draft.md)。draftRef `nir1-foreshadow-secret-ai-side-retire-proposal/1`、下書きの SHA-256 `eab0567e8af6841590355e95d321e0252ac4e2b8e3681ba1a9cf3850ee552412`）。
+- 確認の記録：`claude/nir1-contracts` の commit `2778cf5abbbc25114b40c9ce8e1233543515ddc8` の `docs/plans/nir1-pubg-records/user-confirmation-2026-11-22-chronicle-scene-review-apply.md` の確認 136。もとになった決定は、同じ記録の確認 102・105・118〜120・123・129・130。
+- 契約の行：`nir1-foreshadow-secret-ai-side-retire-proposal/1#foreshadow-secret-ai-side-retire`（FSR/1-1）、`…#foreshadow-settled-list-on-request`（FSR/1-4。回収済みの伏線を、求めたときに取れること）。加算：`…#ai-default-secret-foreshadow`（FSR/1-2。J3 (1)）、`…#ai-author-mark-strength`（FSR/1-3。J2）。既存の行は消さず、加算で並ぶ。
+- 規則の正本は、FSR/1 である。この追補は、本 ADR のどこが読み替わるかを示すだけで、規則を足さない。
+
+### 読み替える点
+
+1. **D2・J2 の「自動では渡さない」（伏線の secret）。** 伏線の secret は外す。「自動では渡さない」は、Codex の suppress だけになる。未回収・未放棄の伏線は、全部 AI に渡る（自動の文脈、アプリ内の AI の道具、MCP の一覧と書く文脈）。すでに印が付いていた伏線も、画面では知らせず、リリースノートにだけ書いて、切り替えの時点から渡る（確認 102・120 (c)）。J2 の「設計書と UI 文言を実装に合わせる」は、チェック「AI にこの伏線を見せない（ネタバレ防止）」を消すことになる（CSR/1 が同じ文の年表の部分を改めた。2 つの追補は並べて読む）。AI と MCP の道具から、この指定を付け外しする入口は無くなる（確認 118）。回収済み・放棄した伏線は、自動の一覧に含めない。回収済みは、AI が求めたときに、今ある一覧の道具（MCP も）で取れる（確認 119。FSR/1-4。放棄は含めない）。題・意図・メモの文中に作者が書いた、hidden の項目の名前は、そのまま渡る（確認 120 (a)）。
+2. **J3 (1)（伏線の新規の既定）。** FSR/1 の確認が許可する 1 項目である。新しい伏線は、印なしで作る（確認 105）。既存の印は自動で変えない。「作者が見直す導線（一括で外す操作）は移行の段 5 で出す」は、FSR/1 では出さない（既存の印を外す手段は、公開の後の見直しまで、どこにも無い。確認 118）。
+3. **「当場面の secret な伏線の扱い」と、「現状の記述」の伏線の食い違い。** 印の区別が AI への渡し方に無くなるので、「現状を追認する」定義の書き足しは要らなくなる。今の場面の伏線は、今までどおり渡る。MCP の食い違い（アプリ内は渡し、MCP は除く）は解消する。「今のマスクは『守っている』という表示のほうが実態より広い」の食い違いも、伏線については解消する。
+4. **「既存の記述との関係」の表の伏線の 4 行（ADR 002 の「伏線 secret を先行導入」、伏線設計書の「既定が秘匿であるべき理由」と「未明かしの真相を AI に執筆させる場面など」、伏線の secret の画面の文言）。** 「直す」から「廃止」へ読み替える。文言は、直さず、チェックごと消す。ADR 002 には、廃止の注記を足した（ADR 002 の追補）。
+5. **D7・J4 (b)・J5（送信量を増やす変更は測定の後）。** 伏線の一覧の分を、「実装と merge は進め、公開版に入れる前に測り、結果を見せる」順番（実装 → 測定 → 公開）に読み替える（FSR/1 の F7。年表の CSR/1 と同じ順番。確認 102 が J4 (b) の「別の確認」を兼ねる、という読みは、起案者のもの）。公開版に入れる前に、CSR/1 の測定に伏線の条件（J5 の 3 条件の形）を足し、1 つの測定として測って、結果を見せる。結果を見せるまで、この変更を含む version の更新と tag を作らない（確認 136 が名指した）。回収済みの一覧（FSR/1-4）は、測定の条件に足さない（起案者の読み）。J4 (b) のうち伏線の一覧以外（Codex の未来の Phase など）は、今までどおり別に確認する。J4 の行（`#ai-unrevealed-auto-injection`）の確認の状態は、変えない。
+6. **自動の文脈の「未回収の伏線」の節（FSR/1 の F10）。** 約 1000 token の枠は変えない。超えて省いたときは、1 行を、AI に渡す内容に足す。道具を呼べるチャット（Agent モード）は「ほかに n 件あります。一覧の道具で取れます」、道具を呼べないチャット（Agent モードでない設定）は「ほかに n 件あります。」まで（確認 123・130）。AI の動作契約の変更なので、実装の PR は `grimodex-author` と `grimodex-impact-gate` の対象になる。英語の文は、実装の前に決める。
+
+### 変えないもの
+
+- 伏線の列 `secret` を読み続けるもの：関連する過去シーンの判定、本文の宣言の veto（確認 129。撤去は K2/5 の PR-2 で、FSR/1 は先取りしない）、Codex の目のアイコン（すでに印のある伏線にだけ出続ける。確認 105・120 (b)）。関連する過去シーンの判定の見直しは、公開の後（確認 102）。
+- 別の印：版の印（`disclosure.secret`）、Codex の hidden。年表は CSR/1 の範囲で、FSR/1 は変えない。
+- 伏線の列と列の DEFAULT、書き出しの `secret`（値を運ぶだけ。「AI に見えない」という意味ではなくなる）。評価の準備（G-07 など）。自動の文脈の枠（約 1000 token）。
+- 公開、閾値・Gold・凍結・評価の規則の変更、新しい送信先・保存先。
+
+## 追補（2026-11-23）：MCP の Codex の詳細読みは、hidden の Phase の分を返さない（DR-MP4-45）
+
+2026-11-23 に、ユーザーが、standalone MCP の Codex の詳細（`get_codex_entry`）から、どこかの Phase で hidden にしている Phase の分を返さないこと（案 (b)。返さない形は、行ごと除く〔Q-D1〕、同じ項目に hidden の Phase があるときは override が空の Phase も除く〔Q-D2 の B〕）を決め、本 ADR には末尾に追補を 1 項だけ足すこと（Q-D3）を確認した。本 ADR の本文と、これまでの追補は書き換えない。本 ADR が MCP の Codex の読み出しについて置いた記述のうち、この変更で読み替わるものを、ここに記す。
+
+- 記録：DR-MP4-45（[mastra-mp4-decisions.md](../plans/mastra-mp4-decisions.md)。lane D。決定は 45a、実装の判断は 45b〜45d、残る制限は 45f、この追補の確認は 45j）。実装は `src-tauri/crates/grimodex-mcp/src/db.rs` の `get_codex_entry_full` の Phase の SELECT 1 文だけである。
+- 規則の正本は、DR-MP4-45 である。この追補は、本 ADR のどこが読み替わるかを示すだけで、規則を足さない。
+- 方針（D1・D2。全部開示、作者が付けた hidden は守る）、閾値、送信先、保存先は変えない。MCP が返す範囲を狭める向きだけの変更である。
+
+### 読み替える点
+
+1. **MCP の Codex の詳細（`get_codex_entry`。`entry_id` 指定も `name` の部分一致も）。** `phases[]` から、`context_mode_override` が hidden または不明な値の Phase を、行ごと（名前・開始の場面・要約と本文の上書き・mode・anchor の全部）返さない。外した印は付けず、Phase が元から無い項目と同じ形になる。同じ項目に hidden（または不明な mode）の Phase が 1 つでもあるときは、override が空の Phase も返さない（アプリ内の Phase 解決は、空の override が前の mode を継承する。MCP は場面の位置を解決しないので、保守的に除く）。`always`・`mentioned`・`suppress` を明示した Phase と、hidden の Phase が無い項目の、本文だけを上書きする Phase は、今までどおり返す。項目そのもの（名前・要約・本文・タグ・子）と、一覧・検索・関連・書込み用の文脈（`get_writing_context`）は、今までどおり、もとの設定（base の `context_mode`）の判定のままで、Phase が hidden にする項目の名前・要約・本文も、外部の AI に見える（案 (b) の帰結）。
+2. **「MCP は Phase の override による hidden を見ない」（本文 `:124`）と、「閉じている：…MCP の writing context」（本文 `:60`）。** `:124` は、詳細の `phases[]` を除いて、今も当てはまる。`:60` の「閉じている：Codex の未来の Phase と contextMode（chat、MCP の writing context、post-effect）」は、MCP の writing context については実態より広い。実態は、もとの設定の contextMode（hidden・suppress）だけで、Phase は見ない。MCP で Phase による hidden が閉じているのは、この追補の詳細の `phases[]` だけである。
+3. **年表の MCP との食い違い（将来）。** この追補の時点（4d5304c09）の年表の MCP は、Phase も base の mode も見ない。2026-11-23 の追補（CSR/1）が置いた確認 109（年表の lane の予定。未 merge）が入った後は、年表の MCP は Phase を解決せずに、もとの設定が hidden またはどこかの Phase が hidden の人物を外す予定で、そのとき、同じ人物が年表では隠れ、Codex の MCP では人物そのものが読める。この食い違いは、案 (b) を選んだユーザーの決定の帰結として受容する。
+
+### 変えないもの
+
+- D1・D2（全部開示、作者が付けた hidden は守る）。Codex の hidden の意味。もとの設定が hidden の項目は、MCP でも今までどおり「見つからない」（存在しない id と同じ答え）。
+- MCP の件数・タグ名・`usageCount`・`update_codex_entry` の応答（既存の残る漏れ。項目が見えるので、この変更の影響を受けない）。
+- 本文の行（`:60`・`:124`・`:174`）。この追補は、読み替えを示すだけで、本文を直さない。
+- 公開、閾値・Gold・凍結・評価の規則の変更、新しい送信先・保存先。

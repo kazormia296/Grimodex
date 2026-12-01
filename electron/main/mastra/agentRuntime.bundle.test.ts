@@ -12,7 +12,14 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { AiAuditEventInput } from "../../shared/aiAuditEvents.js";
 import type { NapiBackendLike } from "../../shared/ipcContract.js";
-import type { MastraAgentTurnStartRequest } from "../../shared/mastraAgentTurnWire.js";
+import {
+  parseMastraAgentTurnStartResult,
+  type MastraAgentTurnStartRequest,
+} from "../../shared/mastraAgentTurnWire.js";
+import { M4_READ_TOOL_NAMES } from "../../shared/agentReadToolDefinitions.js";
+import { MASTRA_UI_TOOL_NAMES } from "../../shared/mastraUiToolDefinitions.js";
+import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "../../shared/mastraWriteToolDefinitions.js";
+import { createPerCodePointTokenizer } from "../../shared/mastraRead/tokenizer.testSupport.js";
 import { createMastraAgentLoader } from "../mastraAgentLoader.js";
 import { createMastraEnvPin } from "../mastraEnv.js";
 import { createMastraTurnOwner } from "../mastraTurnOwner.js";
@@ -30,6 +37,7 @@ const repoRoot = path.resolve(import.meta.dirname, "..", "..", "..");
 const TURN = "00000000-0000-4000-8000-0000000000a1";
 
 let tmp = "";
+let bundleInputs: string[] = [];
 let guard: NetworkGuard;
 let loader: ReturnType<typeof createMastraAgentLoader>;
 const originalEnv = { ...process.env };
@@ -41,11 +49,13 @@ beforeAll(async () => {
   const config = build.bundleConfigs[2]!;
   expect(String(config.outfile)).toMatch(/mastra-agent\.cjs$/);
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), "grimodex-mp3c-bundle-"));
-  await esbuild.build({
+  const result = await esbuild.build({
     ...config,
     outfile: path.join(tmp, "mastra-agent.cjs"),
+    metafile: true,
     logLevel: "silent",
   });
+  bundleInputs = Object.keys(result.metafile.inputs);
   guard = installNetworkGuard();
   // A pin of this test's own: the shared one is the product's, applied by the loader only.
   const pin = createMastraEnvPin();
@@ -70,23 +80,50 @@ interface Rig {
   readonly owner: ReturnType<typeof createMastraTurnOwner>;
   readonly sends: unknown[];
   readonly rows: AiAuditEventInput[];
+  readonly dbQueries: {
+    sql: string;
+    params: unknown;
+    method: string;
+    callerIdentity: unknown;
+  }[];
   readonly logs: string[];
+  readonly appendProjects: (string | null)[];
   context(): Parameters<ReturnType<typeof createMastraTurnOwner>["start"]>[0];
 }
 
-function rig(send: (args: unknown) => Promise<string>): Rig {
+function rig(
+  send: (args: unknown) => Promise<string>,
+  aiPolicy: unknown = null,
+): Rig {
   const sends: unknown[] = [];
   const rows: AiAuditEventInput[] = [];
+  const dbQueries: Rig["dbQueries"] = [];
   const logs: string[] = [];
+  const appendProjects: (string | null)[] = [];
   const identity = { senderId: 7, workspaceId: "/work/w" };
   const backend = {
     async aiAuditAppendBatch(
       _path: string,
-      _project: string | null,
+      project: string | null,
       events: unknown,
     ): Promise<string> {
+      appendProjects.push(project);
       rows.push(...(events as AiAuditEventInput[]));
       return "{}";
+    },
+    async dbExecute(
+      ...args: Parameters<NapiBackendLike["dbExecute"]>
+    ): Promise<string> {
+      dbQueries.push({
+        sql: args[0],
+        params: args[1],
+        method: args[2],
+        callerIdentity: args[3],
+      });
+      return JSON.stringify({
+        __grimodexDbResultKind: "read",
+        rows: [{ ai_policy: aiPolicy }],
+      });
     },
     async getAiSettings(): Promise<string> {
       return JSON.stringify({ provider: "anthropic" });
@@ -99,6 +136,7 @@ function rig(send: (args: unknown) => Promise<string>): Rig {
   const owner = createMastraTurnOwner({
     open: true,
     backend,
+    tokenizer: createPerCodePointTokenizer(),
     secrets: { resolveApiKeyForRequest: () => "k" },
     profile: {
       restricted: false,
@@ -107,6 +145,7 @@ function rig(send: (args: unknown) => Promise<string>): Rig {
       isIssuedCallerIdentity: (candidate) => candidate === identity,
     },
     loadRuntime: () => loader.load(),
+    loadReadBindings: () => import("../mastraTurnReadBindings.js"),
     appVersion: "0.0.0-test",
     log: (_level, message) => logs.push(message),
   });
@@ -114,7 +153,9 @@ function rig(send: (args: unknown) => Promise<string>): Rig {
     owner,
     sends,
     rows,
+    dbQueries,
     logs,
+    appendProjects,
     context: () => ({
       sender: {
         id: 7,
@@ -139,6 +180,10 @@ const request = (
 ): MastraAgentTurnStartRequest => ({
   turnId: TURN,
   chatSessionId: "s1",
+  writerSessionId: "writer-session-1",
+  projectId: "project-1",
+  currentSceneId: null,
+  chatMessageId: "message-1",
   messages: [
     { role: "system", content: "You write." },
     { role: "user", content: "Continue the scene." },
@@ -157,11 +202,56 @@ const request = (
   },
   systemCacheSegments: null,
   systemVolatileTail: null,
+  fullyInjectedIds: [],
+  loop: {
+    tokenBudget: 2000,
+    maxToolCalls: 10,
+    maxUserQuestions: 8,
+    contextWindow: 8000,
+    requestMaxOutputTokens: 4096,
+    language: "ja",
+    controlMessages: {
+      callLimitMessage: "calls",
+      tokenBudgetMessage: "tokens",
+      userQuestionLimitMessage: "questions",
+    },
+    fallbackSystem: "You write.",
+  },
   tools: [],
   ...extra,
 });
 
 describe("the real Agent in the third bundle", () => {
+  it("runs the real send guard against Main's DB policy before audit begin", async () => {
+    const r = rig(
+      async () => {
+        throw new Error("a denied send reached Native");
+      },
+      JSON.stringify({
+        preset: "off",
+        toggles: { chat: false, bodyWrite: false, analysis: false },
+      }),
+    );
+
+    await expect(r.owner.start(r.context(), request())).rejects.toThrow(
+      /CANCELLED/,
+    );
+    expect(r.dbQueries).toEqual([
+      {
+        sql: "SELECT ai_policy FROM projects WHERE id = ? LIMIT 1",
+        params: ["project-1"],
+        method: "get",
+        callerIdentity: JSON.stringify({
+          senderId: 7,
+          workspaceId: "/work/w",
+        }),
+      },
+    ]);
+    expect(r.sends).toEqual([]);
+    expect(r.rows).toEqual([]);
+    expect(r.appendProjects).toEqual([]);
+  }, 60_000);
+
   it("runs one turn: one send of the wire the legacy route sends, the raw response back, and the rows in order", async () => {
     const r = rig(async () =>
       JSON.stringify({
@@ -189,7 +279,15 @@ describe("the real Agent in the third bundle", () => {
       tools: unknown[];
       provider: string;
       callerIdentity?: unknown;
+      auditContext?: { projectId?: unknown };
+      chatMessageId?: unknown;
     };
+    // MP-4a: the real owner, Agent and adapter carry the wire's project and
+    // chat message to the send, and every row is appended to that project.
+    expect(sent.auditContext).toMatchObject({ projectId: "project-1" });
+    expect(sent.chatMessageId).toBe("message-1");
+    expect(r.appendProjects.length).toBeGreaterThan(0);
+    expect(new Set(r.appendProjects)).toEqual(new Set(["project-1"]));
     expect(sent.messages).toEqual([
       { role: "system", content: "You write." },
       { role: "user", content: "Continue the scene." },
@@ -206,6 +304,26 @@ describe("the real Agent in the third bundle", () => {
       "execution.succeeded",
     ]);
   }, 60_000);
+
+  it.each(["max_tokens", "length"])(
+    "carries %s and the partial reply through the start-result wire",
+    async (stopReason) => {
+      const response = {
+        blocks: [{ type: "text", content: "Unfinished reply." }],
+        stopReason,
+      };
+      const r = rig(async () => JSON.stringify(response));
+      const result = await r.owner.start(r.context(), request());
+
+      expect(parseMastraAgentTurnStartResult(result)).toMatchObject({
+        status: "completed",
+        response,
+        loopResult: { finalText: "Unfinished reply." },
+      });
+      expect(r.sends).toHaveLength(1);
+    },
+    60_000,
+  );
 
   it("a provider failure is not retried: one send, one failed terminal, and no cause text in Mastra's logs", async () => {
     const secret = "SECRET-ORIGIN-TOKEN";
@@ -275,13 +393,55 @@ describe("the real Agent in the third bundle", () => {
     const before = loader.loaded;
     expect(before).toBe(true);
   });
+
+  it("the third bundle contains no main ports, DB adapters, Native bindings, or shared read core", () => {
+    expect(
+      bundleInputs.filter((file) =>
+        /electron\/(?:main\/(?:mastraRead|readDomain)|shared\/(?:mastraRead|readDomain)|native\/)/.test(
+          file,
+        ),
+      ),
+    ).toEqual([]);
+  });
 });
 
 describe("the runtime tool allow-list (DR-MP3-14, layer 2)", () => {
-  it("is empty in MP-3, and a tool outside it is refused by name", () => {
-    expect([...MASTRA_AGENT_TOOL_ALLOWLIST]).toEqual([]);
+  it("matches the M4 and MP-5 shared names, and a tool outside it is refused by name", () => {
+    expect([...MASTRA_AGENT_TOOL_ALLOWLIST]).toEqual([
+      ...M4_READ_TOOL_NAMES,
+      ...MASTRA_UI_TOOL_NAMES,
+      ...MASTRA_AGENT_WRITE_TOOL_NAMES,
+    ]);
+    expect(
+      MASTRA_AGENT_TOOL_ALLOWLIST.some((name) =>
+        name.includes("identity_correction"),
+      ),
+    ).toBe(false);
+    expect(MASTRA_AGENT_TOOL_ALLOWLIST).not.toContain(
+      "identity_correction_extraction_apply",
+    );
+    expect(MASTRA_AGENT_TOOL_ALLOWLIST).not.toContain(
+      "identity_correction_rule_reapply",
+    );
+    expect(MASTRA_AGENT_TOOL_ALLOWLIST).not.toContain(
+      "narrative_extraction_list_redecidable_proposals",
+    );
+    expect(MASTRA_AGENT_TOOL_ALLOWLIST).not.toContain(
+      "narrative_extraction_reapprove_applied_proposals",
+    );
+    expect(() =>
+      assertAgentToolsAllowed([
+        "narrative_extraction_reapprove_applied_proposals",
+      ]),
+    ).toThrow(MastraAgentToolNotAllowedError);
+    expect(() =>
+      assertAgentToolsAllowed(["identity_correction_extraction_apply"]),
+    ).toThrow(MastraAgentToolNotAllowedError);
+    expect(() =>
+      assertAgentToolsAllowed(["identity_correction_rule_reapply"]),
+    ).toThrow(MastraAgentToolNotAllowedError);
     expect(() => assertAgentToolsAllowed([])).not.toThrow();
-    expect(() => assertAgentToolsAllowed(["get_scene"])).toThrow(
+    expect(() => assertAgentToolsAllowed(["not_allowed"])).toThrow(
       MastraAgentToolNotAllowedError,
     );
     expect(() => assertAgentToolsAllowed(["a", "b"], ["a"])).toThrow(/: b$/);

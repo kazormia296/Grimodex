@@ -67,7 +67,7 @@ const failMock = vi.hoisted(() =>
   }),
 );
 const cancelMock = vi.hoisted(() =>
-  vi.fn(async () => {
+  vi.fn(async (_handle: unknown, _details: unknown) => {
     order.push("audit:cancel");
   }),
 );
@@ -94,14 +94,42 @@ vi.mock("@/features/ai-audit/api", () => ({
 }));
 
 import { sendAgentMessage, sendChatMessageStream } from "./chatApi";
+import { startChatMessageStream } from "./chatStreamTransport";
 import { DEFAULT_AI_SETTINGS } from "./types";
 import { useAiSettingsStore } from "./store";
+import { debugLog } from "@/lib/debugLog";
 
 const AGENT_PATHS = [
   "AI audit path: chat_agent_main",
   "AI audit path: agent_research_subagent",
   "AI audit path: context_creator",
 ] as const;
+
+function sendAgentMessageWithSignal(executionId: string, signal: AbortSignal) {
+  return sendAgentMessage(
+    [{ role: "user", content: "review everything" }],
+    [],
+    {
+      projectId: "project-1",
+      pathId: "chat_agent_main",
+      executionId,
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    signal,
+  );
+}
 
 function emitChat(
   channel: "chat:stream-chunk" | "chat:stream-done" | "chat:stream-error",
@@ -182,6 +210,139 @@ describe("chat and Agent audit contracts", () => {
         }),
       }),
     );
+  });
+
+  it("aborts an in-flight agent send and cancels its audit execution", async () => {
+    let rejectSend: ((error: Error) => void) | undefined;
+    invokeMock
+      .mockImplementationOnce((command: string) => {
+        order.push(`invoke:${command}`);
+        return new Promise<Awaited<ReturnType<typeof invokeMock>>>(
+          (_resolve, reject) => {
+            rejectSend = reject;
+          },
+        );
+      })
+      .mockImplementationOnce(async (command: string) => {
+        order.push(`invoke:${command}`);
+        throw new Error("abort request failed");
+      });
+    const controller = new AbortController();
+    const warn = vi.spyOn(debugLog, "warn");
+    const send = sendAgentMessageWithSignal(
+      "execution-agent-stop",
+      controller.signal,
+    );
+    await vi.waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith(
+        "send_agent_message",
+        expect.anything(),
+      ),
+    );
+
+    controller.abort();
+    await vi.waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("abort_chat_stream", {
+        streamId: "execution-agent-stop",
+      }),
+    );
+    rejectSend?.(new Error("AI_REQUEST_STOPPED_BY_USER"));
+    await expect(send).rejects.toThrow("AI_REQUEST_STOPPED_BY_USER");
+
+    expect(cancelMock).toHaveBeenCalledWith(
+      expect.objectContaining({ executionId: "execution-agent-stop" }),
+      expect.objectContaining({
+        reason: "stopped",
+        metadata: expect.objectContaining({
+          transportAbortRequested: true,
+          abortCommandAcknowledged: false,
+          transportTerminationObserved: true,
+          providerAbortReceiptObserved: false,
+        }),
+      }),
+    );
+    expect(warn).toHaveBeenCalledWith(
+      "ChatApi",
+      "abort agent send",
+      "abort command was not acknowledged",
+    );
+    warn.mockRestore();
+    expect(failMock).not.toHaveBeenCalled();
+  });
+
+  it("records a different failure as failed even after Stop", async () => {
+    let rejectSend: ((error: Error) => void) | undefined;
+    invokeMock.mockImplementationOnce(
+      () =>
+        new Promise<Awaited<ReturnType<typeof invokeMock>>>(
+          (_resolve, reject) => {
+            rejectSend = reject;
+          },
+        ),
+    );
+    const controller = new AbortController();
+    const send = sendAgentMessageWithSignal(
+      "execution-stop-then-error",
+      controller.signal,
+    );
+    await vi.waitFor(() => expect(rejectSend).toBeDefined());
+
+    controller.abort();
+    rejectSend?.(new Error("D2A_EGRESS_DENIED: legacy-request-stopped"));
+    await expect(send).rejects.toThrow("D2A_EGRESS_DENIED");
+
+    expect(failMock).toHaveBeenCalledOnce();
+    expect(cancelMock).not.toHaveBeenCalled();
+  });
+
+  it("does not treat a provider error that quotes the stop marker as Stop", async () => {
+    let rejectSend: ((error: Error) => void) | undefined;
+    invokeMock.mockImplementationOnce(
+      () =>
+        new Promise<Awaited<ReturnType<typeof invokeMock>>>(
+          (_resolve, reject) => {
+            rejectSend = reject;
+          },
+        ),
+    );
+    const controller = new AbortController();
+    const send = sendAgentMessageWithSignal(
+      "execution-stop-quoted-marker",
+      controller.signal,
+    );
+    await vi.waitFor(() => expect(rejectSend).toBeDefined());
+
+    controller.abort();
+    rejectSend?.(
+      new Error('API error 400: {"message":"AI_REQUEST_STOPPED_BY_USER"}'),
+    );
+    await expect(send).rejects.toThrow("API error 400");
+
+    expect(failMock).toHaveBeenCalledOnce();
+    expect(cancelMock).not.toHaveBeenCalled();
+  });
+
+  it("requests native cancellation before invoking a send with an aborted signal", async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    await sendAgentMessageWithSignal(
+      "execution-pre-aborted",
+      controller.signal,
+    );
+
+    expect(order).toEqual([
+      "audit:begin",
+      "audit:dispatch",
+      "invoke:abort_chat_stream",
+      "invoke:send_agent_message",
+      "audit:complete",
+    ]);
+    expect(invokeMock).toHaveBeenCalledWith("abort_chat_stream", {
+      streamId: "execution-pre-aborted",
+    });
+    expect(cancelMock).not.toHaveBeenCalled();
+    expect(failMock).not.toHaveBeenCalled();
   });
 
   it("AI audit path: chat_stream_non_agent", async () => {
@@ -487,6 +648,153 @@ describe("chat and Agent audit contracts", () => {
     );
   });
 
+  it("detaches projections without stopping or dropping pending audited history", async () => {
+    const old = {
+      onTextDelta: vi.fn(),
+      onThinkingDelta: vi.fn(),
+      onDone: vi.fn(),
+      onError: vi.fn(),
+    };
+    const other = { ...old, onTextDelta: vi.fn(), onDone: vi.fn() };
+    const next = { ...old, onTextDelta: vi.fn(), onDone: vi.fn() };
+    const stream = await startChatMessageStream(
+      [{ role: "user", content: "stream" }],
+      undefined,
+      old,
+      { projectId: "project-1", pathId: "chat_stream_non_agent" },
+    );
+    const single = stream.subscribe(other);
+    emitChat("chat:stream-chunk", { block_type: "text", delta: "one" });
+    single.unsubscribe();
+    await vi.waitFor(() => expect(old.onTextDelta).toHaveBeenCalledWith("one"));
+    expect(other.onTextDelta).not.toHaveBeenCalled();
+
+    emitChat("chat:stream-chunk", { block_type: "text", delta: "pending" });
+    stream.detach();
+    stream.subscribe(next);
+    emitChat("chat:stream-chunk", { block_type: "text", delta: "new" });
+    emitChat("chat:stream-done", { stop_reason: "end_turn", output_tokens: 3 });
+    expect(await stream.result).toMatchObject({
+      status: "completed",
+      text: "onependingnew",
+      thinking: "",
+      info: { stopReason: "end_turn", outputTokens: 3 },
+    });
+    expect(next.onTextDelta.mock.calls).toEqual([["new"]]);
+    expect(old.onTextDelta.mock.calls).toEqual([["one"]]);
+    expect(old.onDone).not.toHaveBeenCalled();
+    expect(next.onDone).toHaveBeenCalledOnce();
+    expect(invokeMock).not.toHaveBeenCalledWith(
+      "abort_chat_stream",
+      expect.anything(),
+    );
+    expect(recordPartialMock).toHaveBeenCalledTimes(3);
+    expect(completeMock).toHaveBeenCalledOnce();
+  });
+
+  it("keeps an explicit Stop distinct from disposing the projection in the audit", async () => {
+    const active = {
+      onTextDelta: vi.fn(),
+      onThinkingDelta: vi.fn(),
+      onDone: vi.fn(),
+      onError: vi.fn(),
+    };
+    const stream = await startChatMessageStream(
+      [{ role: "user", content: "stream" }],
+      undefined,
+      active,
+      { projectId: "project-1", pathId: "chat_stream_non_agent" },
+    );
+    stream.cancel();
+    emitChat("chat:stream-done", { stop_reason: "stopped" });
+    expect(await stream.result).toMatchObject({ status: "stopped" });
+    expect(active.onDone).toHaveBeenCalledOnce();
+    const details = cancelMock.mock.lastCall?.[1];
+    expect(details).toMatchObject({
+      metadata: {
+        uiDeliveryEnded: false,
+        transportAbortRequested: true,
+      },
+    });
+    expect(details).not.toHaveProperty(
+      "metadata.cleanupReturnedBeforeTerminalAuditDurable",
+    );
+  });
+
+  it("keeps a detached session's deltas and result on its own execution while another session streams", async () => {
+    const bus = new Map<string, Set<Listener>>();
+    await listenMock.withImplementation(
+      async (channel, listener) => {
+        const sinks = bus.get(channel) ?? new Set<Listener>();
+        sinks.add(listener);
+        bus.set(channel, sinks);
+        return () => sinks.delete(listener);
+      },
+      async () => {
+        const sendEvent = (channel: string, streamId: string, body: object) => {
+          for (const listener of bus.get(channel) ?? [])
+            listener({ streamId, ...body });
+        };
+        const start = (
+          executionId: string,
+          onTextDelta: (delta: string) => void,
+        ) =>
+          startChatMessageStream(
+            [{ role: "user", content: "hi" }],
+            undefined,
+            {
+              onTextDelta,
+              onDone: vi.fn(),
+              onThinkingDelta: vi.fn(),
+              onError: vi.fn(),
+            },
+            {
+              projectId: "project-1",
+              pathId: "chat_stream_non_agent",
+              operationId: executionId,
+              executionId,
+            },
+          );
+        const oldUi = vi.fn(),
+          activeUi = vi.fn();
+        const old = await start("execution-a", oldUi);
+        sendEvent("chat:stream-chunk", old.executionId, {
+          block_type: "text",
+          delta: "A pending",
+        });
+        old.detach();
+        const active = await start("execution-b", activeUi);
+        for (const [stream, delta] of [
+          [old, "A detached"],
+          [active, "B only"],
+        ] as const) {
+          sendEvent("chat:stream-chunk", stream.executionId, {
+            block_type: "text",
+            delta,
+          });
+          sendEvent("chat:stream-done", stream.executionId, {
+            stop_reason: "end_turn",
+          });
+        }
+        await expect(old.result).resolves.toMatchObject({
+          status: "completed",
+          text: "A pendingA detached",
+        });
+        await expect(active.result).resolves.toMatchObject({
+          status: "completed",
+          text: "B only",
+        });
+        expect(oldUi).not.toHaveBeenCalled();
+        expect(activeUi.mock.calls).toEqual([["B only"]]);
+        expect(completeMock).toHaveBeenCalledTimes(2);
+        expect(invokeMock).not.toHaveBeenCalledWith(
+          "abort_chat_stream",
+          expect.anything(),
+        );
+      },
+    );
+  });
+
   it("ignores missing and mismatched stream events so an old A stream cannot enter B", async () => {
     const onTextDelta = vi.fn();
     const onDone = vi.fn();
@@ -533,7 +841,7 @@ describe("chat and Agent audit contracts", () => {
     recordPartialMock.mockRejectedValueOnce(new Error("ledger unavailable"));
     const onTextDelta = vi.fn();
     const onError = vi.fn();
-    await sendChatMessageStream(
+    const stream = await startChatMessageStream(
       [{ role: "user", content: "stream" }],
       undefined,
       {
@@ -550,6 +858,11 @@ describe("chat and Agent audit contracts", () => {
     });
 
     await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
+    expect(await stream.result).toEqual({
+      status: "failed",
+      source: "audit",
+      message: expect.stringContaining("ledger unavailable"),
+    });
     expect(onTextDelta).not.toHaveBeenCalled();
     expect(onError).toHaveBeenCalledWith(
       expect.stringContaining("AI audit persistence failed"),

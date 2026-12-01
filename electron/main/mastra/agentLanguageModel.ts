@@ -1,14 +1,14 @@
 /**
  * `send_agent_message`（Rust）を AI SDK の `LanguageModelV4` で包む adapter（Mastra 移行 MP-2）。
  *
- * まだ main のどこからも呼ばない（試験だけが参照する）。境界は注入だけ：
+ * main の agent runtime が turn ごとに作る。送信と監査は呼び手から受け取る。
  * - `send`：Rust への送信。N-API の直接呼出し、callerIdentity の付与、capability の発行は呼び手の側（MP-3 以降、U-4）。
  * - `audit`：doGenerate 1 回ごとの begin／dispatched／complete／fail。writer は呼び手の側。
  *
  * Mastra を通ると変わる request を、adapter が持てる情報だけで元に戻す（spike S6 の「戻し」）：
  * 1. tool 定義：turn 開始時の snapshot の元の定義へ、名前で差し替える（S6 #1、#2）。snapshot に無い名前は投げる。
  * 2. cache の区切り・route：`providerOptions.grimodex` で運ぶ（S6 #5、#6）。
- * 3. tool_use の `input` の key 順：Rust が返した順を `toolCallId` で保持して戻す（S6 #9）。
+ * 3. tool_use の `input` の key 順：同じ呼出しの引数を Rust が返した順に戻す（S6 #9）。
  * 4. tool_result：renderer と同じ整形（`isError` を常に付ける。失敗は `Error: ` を前置。S6 #10〜#12）。
  *    成功の整形（`JSON.stringify(content)`、null は summary、token 上限の切詰め）は呼び手の tool の `execute` が
  *    文字列で返す責務。
@@ -259,6 +259,10 @@ function canonical(value: unknown): string {
   });
 }
 
+export function sameJsonValue(left: unknown, right: unknown): boolean {
+  return canonical(left) === canonical(right);
+}
+
 function toolOutputToContent(
   output: Prompt[number] extends infer M
     ? M extends { role: "tool"; content: (infer P)[] }
@@ -298,15 +302,24 @@ function readSignature(providerOptions: unknown): string {
   return typeof signature === "string" ? signature : "";
 }
 
+/** 同じ ID が複数あれば、どの呼出しに対応するか断定できない。 */
+function indexToolUse(
+  index: Map<string, AgentWireToolUse | null>,
+  use: AgentWireToolUse,
+) {
+  index.set(use.id, index.has(use.id) ? null : use);
+}
+
 /**
  * AI SDK の prompt → renderer が Rust へ渡す正規化メッセージ。
- * `originalInputs`：Rust が返した tool_use の元の input（toolCallId で引く）。
+ * 同じ ID・名前・引数の呼出しだけ、Rust が返した元の key 順に戻す。
  */
 export function promptToWireMessages(
   prompt: Prompt,
-  originalInputs: ReadonlyMap<string, Record<string, unknown>>,
+  originalToolUses: ReadonlyMap<string, AgentWireToolUse | null>,
 ): AgentWireMessage[] {
   const out: AgentWireMessage[] = [];
+  const promptToolUses = new Map<string, AgentWireToolUse | null>();
   for (const message of prompt) {
     if (message.role === "system") {
       out.push({ role: "system", content: message.content });
@@ -336,13 +349,13 @@ export function promptToWireMessages(
             throw invalidPrompt(
               `tool-call ${part.toolCallId}: input is not an object`,
             );
-          const original = originalInputs.get(part.toolCallId);
-          // 意味が同じときだけ元の key 順へ戻す（Mastra が内容を変えたなら、変えた後を送る）。
-          const input =
-            original !== undefined && canonical(original) === canonical(parsed)
-              ? original
-              : parsed;
-          toolUses.push({ id: part.toolCallId, name: part.toolName, input });
+          const use = {
+            id: part.toolCallId,
+            name: part.toolName,
+            input: parsed,
+          };
+          toolUses.push(use);
+          indexToolUse(promptToolUses, use);
         } else if (part.type === "reasoning") {
           // 署名の無い thinking（Chat Completions の reasoning）は会話に戻さない（renderer の extractThinkingBlocks）。
           const signature = readSignature(part.providerOptions);
@@ -371,6 +384,17 @@ export function promptToWireMessages(
           isError,
         });
       }
+    }
+  }
+  for (const [id, use] of promptToolUses) {
+    const original = originalToolUses.get(id);
+    if (
+      use &&
+      original &&
+      use.name === original.name &&
+      sameJsonValue(use.input, original.input)
+    ) {
+      use.input = structuredClone(original.input);
     }
   }
   return out;
@@ -792,16 +816,62 @@ export interface AgentLanguageModelStats {
   doStreamCalls: number;
 }
 
+export interface AgentPreviousSendObservation {
+  readonly stopReason: string;
+  readonly toolNames: readonly string[];
+}
+
+export interface AgentPrepareSendContext {
+  readonly sendIndex: number;
+  readonly previous: AgentPreviousSendObservation | null;
+}
+
+export type AgentSendGuard = (
+  ctx: AgentPrepareSendContext,
+) => void | Promise<void>;
+
+export type AgentPrepareSend = (
+  request: AgentAuditRequest,
+  ctx: AgentPrepareSendContext,
+) => AgentAuditRequest;
+
+type DeepReadonly<T> = T extends object
+  ? { readonly [K in keyof T]: DeepReadonly<T[K]> }
+  : T;
+
+/** 同期例外は turn を失敗させる（audit は complete のまま）。呼び手の失敗を成功扱いしない。 */
+export type AgentObserveResponse = (
+  response: DeepReadonly<AgentWireResponse>,
+) => void;
+
+function assertSynchronousClosureResult(value: unknown, name: string): void {
+  if (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    "then" in value &&
+    typeof value.then === "function"
+  ) {
+    void Promise.resolve(value).catch(() => {});
+    throw new TypeError(`${name} must be synchronous`);
+  }
+}
+
 export interface CreateAgentLanguageModelOptions<H extends AgentAuditHandle> {
   readonly send: AgentSend;
   readonly audit: AgentAuditSink<H>;
   /** main が持つ turn 開始時の tool 定義（`snapshotAgentTools` の結果）。名前で引いて元の定義へ戻す。 */
   readonly originalTools: readonly AgentWireToolDefinition[];
+  /** 同一ターンの完了済み応答で main が観測した tool use。SDK の履歴から失われた引数順だけを補う。 */
+  readonly priorToolUses?: readonly AgentWireToolUse[];
+  readonly prepareSend?: AgentPrepareSend;
+  /** Awaited after request preparation and before the audit begin. */
+  readonly assertSendAllowed?: AgentSendGuard;
+  readonly observeResponse?: AgentObserveResponse;
 }
 
 /**
  * 1 turn に 1 つ作る（tool_use の input と capability を turn の間だけ保持する）。
- * `originalInputs`（tool_use の input の key 順）は turn 内の step をまたいで要るので、寿命は model instance
+ * tool_use の input の key 順は turn 内の step をまたいで要るので、寿命は model instance
  * ＝ turn 単位で、途中で消さない。instance は再利用しない前提（次の turn は新しく作る）。capability は
  * `get` で消える one-shot。
  * Mastra の `Agent` の `model` にそのまま渡せる。
@@ -812,12 +882,18 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
   const snapshot = new Map(
     options.originalTools.map((tool) => [tool.name, tool]),
   );
-  const originalInputs = new Map<string, Record<string, unknown>>();
+  const originalToolUses = new Map<string, AgentWireToolUse | null>();
+  function rememberToolUse({ id, name, input }: AgentWireToolUse) {
+    indexToolUse(originalToolUses, { id, name, input: structuredClone(input) });
+  }
+  for (const use of options.priorToolUses ?? []) rememberToolUse(use);
   const capabilityMap = new Map<string, AgentWireCapabilityGrant>();
   const stats: AgentLanguageModelStats = {
     doGenerateCalls: 0,
     doStreamCalls: 0,
   };
+  let sendIndex = 0;
+  let previous: AgentPreviousSendObservation | null = null;
   const capabilities: AgentCapabilityStore = {
     get: (toolCallId) => {
       const grant = capabilityMap.get(toolCallId);
@@ -835,7 +911,7 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
     const grimodex = parseGrimodexOptions(callOptions.providerOptions);
     const provider = assertSupportedAgentProvider(grimodex.route.provider);
     assertSupportedCallOptions(callOptions);
-    const messages = promptToWireMessages(callOptions.prompt, originalInputs);
+    const messages = promptToWireMessages(callOptions.prompt, originalToolUses);
     const tools = restoreTools(callOptions.tools, snapshot);
 
     const auditRequest = buildAuditRequest({
@@ -843,14 +919,22 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
       tools,
       options: grimodex,
     });
+    const context = { sendIndex, previous };
+    const preparedRequest = options.prepareSend
+      ? options.prepareSend(auditRequest, context)
+      : auditRequest;
+    if (options.prepareSend)
+      assertSynchronousClosureResult(preparedRequest, "prepareSend");
+    await options.assertSendAllowed?.(context);
+    sendIndex += 1;
 
     let handle: H;
     try {
-      handle = await options.audit.begin(auditRequest);
+      handle = await options.audit.begin(preparedRequest);
     } catch (error) {
       throw new AgentModelError("audit-failed", "audit begin failed", error);
     }
-    const args = buildWireArgs(auditRequest, handle);
+    const args = buildWireArgs(preparedRequest, handle);
 
     let raw: AgentWireResponse;
     try {
@@ -895,11 +979,21 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
       throw new AgentModelError("audit-failed", "audit complete failed", error);
     }
 
+    previous = {
+      stopReason: raw.stopReason,
+      toolNames: raw.blocks.flatMap((block) =>
+        block.type === "tool_use" ? [block.name] : [],
+      ),
+    };
+    if (options.observeResponse) {
+      const observed = options.observeResponse(structuredClone(raw));
+      assertSynchronousClosureResult(observed, "observeResponse");
+    }
+
     // tool-call を出すのは stopReason が tool_use のときだけ（responseToContent）。出さない応答の値は保持しない。
     if (raw.stopReason === "tool_use") {
       for (const block of raw.blocks) {
-        if (block.type === "tool_use")
-          originalInputs.set(block.id, structuredClone(block.input));
+        if (block.type === "tool_use") rememberToolUse(block);
       }
       for (const [toolCallId, grant] of Object.entries(
         agentAuthorityCapabilities ?? {},

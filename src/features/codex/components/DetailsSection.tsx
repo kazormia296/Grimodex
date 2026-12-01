@@ -76,6 +76,7 @@ function TextField({
   return (
     <div data-testid={`detail-field-${definition.id}`} className="space-y-1">
       <CodexContentEditor
+        basic
         compact
         content={currentValue || "{}"}
         onContentChange={(val) => {

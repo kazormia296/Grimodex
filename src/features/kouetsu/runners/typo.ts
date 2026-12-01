@@ -3,7 +3,7 @@
  * scene = 単発 runPostEffect / folder|project = buildMultiPayload + runPostEffectMulti。
  */
 
-import { getPromptCatalog } from "@/prompts/index";
+import { loadPostEffectPrompts } from "@/prompts/index";
 import { appendKouetsuGuidance } from "@/features/post-effect/customInstruction";
 import { flushPendingSceneSaves } from "@/features/post-effect/api";
 import { buildMultiPayload } from "@/features/post-effect/consistencyPayloadBuilder";
@@ -32,7 +32,7 @@ export async function runTypoCheck(
   if (!guardsPass()) return BLOCKED;
   const { projectId, lang, model, customKouetsu } = commonParams();
   const systemPrompt = appendKouetsuGuidance(
-    getPromptCatalog(lang).postEffect.typoSystem,
+    (await loadPostEffectPrompts(lang)).typoSystem,
     customKouetsu,
   );
 

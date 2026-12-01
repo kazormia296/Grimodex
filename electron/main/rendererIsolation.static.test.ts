@@ -128,6 +128,19 @@ describe("(a)(b) BrowserWindow と webPreferences", () => {
   });
 });
 
+it("keeps local memory embedding out of renderer IPC", () => {
+  const ipcContract = readFileSync(
+    path.resolve(MAIN_DIR, "../shared/ipcContract.ts"),
+    "utf8",
+  );
+  expect(ipcContract).not.toContain("memoryEmbedTexts");
+  expect(
+    mainSources()
+      .filter(({ text }) => text.includes("memoryEmbedTexts"))
+      .map(({ file }) => file),
+  ).toEqual(["mastra/memoryConfiguration.ts", "mastra/napiMemoryBackend.ts"]);
+});
+
 describe("(c) CSP", () => {
   it("script-src は unsafe-inline・unsafe-eval・外部 origin を含まない", () => {
     const scriptSrc = APP_CONTENT_SECURITY_POLICY.split(";")
@@ -244,6 +257,53 @@ describe("(e) packaged で ELECTRON_RENDERER_URL を見ない", () => {
       readFileSync(path.join(MAIN_DIR, "devRendererUrl.ts"), "utf8"),
     );
     expect(text).toMatch(/if \(input\.isPackaged\) return undefined/);
+  });
+});
+
+describe("Main-only native commands", () => {
+  it("Mastra memory N-API は renderer IPC、preload、MCP に公開しない", () => {
+    const repo = path.resolve(MAIN_DIR, "../..");
+    const commands = [
+      "memoryStepPersist",
+      "memoryStepRead",
+      "memoryThreadRead",
+      "memoryThreadWrite",
+      "memoryThreadDelete",
+      "memoryMessageRead",
+      "memoryMessageWrite",
+      "memoryMessageDelete",
+      "memoryResourceRead",
+      "memoryResourceWrite",
+      "memoryObservationalMemoryRead",
+      "memoryObservationalMemoryWrite",
+      "memoryVectorCreateIndex",
+      "memoryVectorUpsert",
+      "memoryVectorQuery",
+      "memoryVectorListIndexes",
+      "memoryVectorDescribeIndex",
+      "memoryVectorDeleteIndex",
+      "memoryVectorUpdate",
+      "memoryVectorDelete",
+      "memoryVectorDeleteMany",
+    ];
+    for (const surface of [
+      "electron/shared/ipcContract.ts",
+      "electron/preload/index.ts",
+      "src-tauri/crates/grimodex-mcp/src/server.rs",
+    ]) {
+      const source = stripComments(
+        readFileSync(path.join(repo, surface), "utf8"),
+      );
+      for (const command of commands) {
+        const snake = command.replace(
+          /[A-Z]/g,
+          (letter) => `_${letter.toLowerCase()}`,
+        );
+        expect(source, surface).not.toMatch(
+          new RegExp(`\\b(?:${command}|${snake})\\b`),
+        );
+      }
+    }
   });
 });
 
@@ -689,7 +749,7 @@ describe("DA-2: spellchecker、grant を伴わない activation、gate の entry
       "createProfileEgressGate(initializedBackend, { backendConstructionFailure: initializedBackend ? null : getBackendConstructionFailure(), });",
       // The request controller and the router.
       "createProfileActivationController({ backend, gate: profileEgress, inFlight: mainGrantInFlight, confirm: profileActivationCiSeam?.confirm, });",
-      "mainGrant, profileActivation, aiStreamTerminals, mastraAgentTurnLaunch, mastraTurnOwner, );",
+      "mainGrant, profileActivation, aiStreamTerminals, mastraAgentTurnLaunch, mastraTurnOwner, { enabled: false }, );",
       // R-3: the seam refuses the ordinary data directories.
       "defaultUserDataDirs: defaultUserDataDirectoriesForApp(app),",
     ]) {
@@ -794,14 +854,36 @@ describe("DA-2: spellchecker、grant を伴わない activation、gate の entry
     // Native module.
     expect(text).not.toMatch(/@mastra\b/);
     expect(text).not.toMatch(/from\s+["'][^"']*native[^"']*["']/i);
-    // The wire module has no import at all (the renderer compiles it).
+    // The wire imports only the shared M4 names, UI definitions and settings catalog.
     const wire = stripComments(
       readFileSync(
         path.join(REPO, "electron/shared/mastraAgentTurnWire.ts"),
         "utf8",
       ),
     );
-    expect(wire).not.toMatch(/^\s*import\b/m);
+    const wireImports = [
+      ...wire.matchAll(/^\s*import\b[\s\S]*?from\s+["']([^"']+)["']/gm),
+    ].map((match) => match[1]);
+    expect(wireImports).toEqual([
+      "./agentReadToolDefinitions.js",
+      "./mastraUiToolDefinitions.js",
+      "./agentSettingCatalog.js",
+    ]);
+    const toolNames = stripComments(
+      readFileSync(
+        path.join(REPO, "electron/shared/agentReadToolDefinitions.ts"),
+        "utf8",
+      ),
+    );
+    expect(toolNames).not.toMatch(/^\s*import\b/m);
+    const uiDefinitions = stripComments(
+      readFileSync(
+        path.join(REPO, "electron/shared/mastraUiToolDefinitions.ts"),
+        "utf8",
+      ),
+    );
+    expect(uiDefinitions).not.toMatch(/chatAgentIr|chatAgentIR|chat IR/iu);
+    expect(uiDefinitions).not.toMatch(/from\s+["'][^"']*chatAgentIr/iu);
     // Nothing else in the product's Main names the gate or its seam.
     const namers = productSources()
       .filter(

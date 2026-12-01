@@ -9,6 +9,12 @@ const mocks = vi.hoisted(() => ({
   applyUndoJournal: vi.fn(),
   reloadTree: vi.fn(),
   runAuthoritativeMutation: vi.fn(),
+  captureSticky: vi.fn().mockResolvedValue(undefined),
+  restoreSticky: vi.fn().mockResolvedValue(undefined),
+  createOwnerStickyMemory: vi.fn(() => ({
+    capture: vi.fn((...args: unknown[]) => mocks.captureSticky(...args)),
+    restore: vi.fn((...args: unknown[]) => mocks.restoreSticky(...args)),
+  })),
 }));
 
 vi.mock("@/lib/tauri", () => ({ invoke: mocks.invoke }));
@@ -30,6 +36,9 @@ vi.mock("@/features/chronicle/chronicleStore", () => ({
 }));
 vi.mock("@/features/semantic-search/scheduler", () => ({
   scheduleEventIndex: mocks.scheduleEventIndex,
+}));
+vi.mock("@/features/editor/stickies/ownerStickyMemory", () => ({
+  createOwnerStickyMemory: mocks.createOwnerStickyMemory,
 }));
 vi.mock("@/features/concurrency/documentWriteNotification", () => ({
   notifySameRendererDocumentWrite: mocks.notify,
@@ -201,6 +210,25 @@ describe("uiMutateChronicleBulk", () => {
     expect(mocks.push).toHaveBeenCalledTimes(1);
   });
 
+  it("承認を外せず失敗した undo は、失敗をそのまま返し、同じ requestId で再試行する（SRD/1 HK3）", async () => {
+    await uiMutateChronicleBulk([
+      { kind: "eventDelete", eventId: "e1", baseVersion: 2 },
+    ]);
+    const command = mocks.push.mock.calls[0][0];
+    const refused = {
+      code: "NEX_EXISTENCE_SYNC_FAILED",
+      outcome: "failed",
+    };
+    mocks.applyUndoJournal.mockRejectedValueOnce(refused);
+
+    // The history store keeps the entry only if the code survives this path.
+    await expect(command.undo()).rejects.toBe(refused);
+    await command.undo();
+
+    const [first, retried] = mocks.applyUndoJournal.mock.calls;
+    expect(retried[2]).toBe(first[2]);
+  });
+
   it("native成功後のpublication失敗も同じ forward requestId で再開する", async () => {
     const publicationFailure = new Error("history publication failed");
     mocks.push.mockImplementationOnce(() => {
@@ -289,19 +317,43 @@ describe("uiMutateChronicleBulk", () => {
     expect(requestIds[3]).not.toBe(requestIds[1]);
   });
 
-  it("bulk delete の undo は復元した Event の意味索引を再構築する", async () => {
+  it("bulk delete は初回・redo 前に付箋を保存し、undo 後に付箋と索引を戻す", async () => {
     await uiMutateChronicleBulk([
       { kind: "eventDelete", eventId: "e-deleted", baseVersion: 3 },
     ]);
     const command = mocks.push.mock.calls[0][0] as {
       undo: () => Promise<void>;
+      redo: () => Promise<void>;
     };
-    mocks.scheduleEventIndex.mockClear();
+    const stickyKey = { kind: "chronicle-event", id: "e-deleted" };
+
+    expect(mocks.captureSticky).toHaveBeenCalledTimes(1);
+    expect(mocks.captureSticky).toHaveBeenCalledWith("e-deleted", [stickyKey]);
+    expect(mocks.captureSticky.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.invoke.mock.invocationCallOrder[0],
+    );
 
     await command.undo();
 
+    expect(mocks.restoreSticky).toHaveBeenCalledTimes(1);
+    expect(mocks.restoreSticky).toHaveBeenCalledWith("e-deleted");
+    expect(mocks.restoreSticky.mock.invocationCallOrder[0]).toBeGreaterThan(
+      mocks.applyUndoJournal.mock.invocationCallOrder[0],
+    );
     expect(mocks.scheduleEventIndex).toHaveBeenCalledTimes(1);
     expect(mocks.scheduleEventIndex).toHaveBeenCalledWith("e-deleted");
+
+    await command.redo();
+    expect(mocks.captureSticky).toHaveBeenCalledTimes(2);
+    expect(mocks.captureSticky.mock.invocationCallOrder[1]).toBeLessThan(
+      mocks.applyUndoJournal.mock.invocationCallOrder[1],
+    );
+    expect(mocks.restoreSticky).toHaveBeenCalledTimes(1);
+    expect(mocks.scheduleEventIndex).toHaveBeenCalledTimes(1);
+
+    await command.undo();
+    expect(mocks.restoreSticky).toHaveBeenCalledTimes(2);
+    expect(mocks.scheduleEventIndex).toHaveBeenCalledTimes(2);
   });
 
   it("scene replay はreload失敗を伝播し、再開まで同じrequestIdを保持する", async () => {

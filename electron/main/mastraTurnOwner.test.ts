@@ -3,28 +3,89 @@
 // order (begin, dispatched, send, complete or fail) against Main's real audit
 // sink; the real Agent and the third bundle are in `mastra/agentRuntime.bundle.test.ts`.
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const progressDeliveries = vi.hoisted(() => [] as unknown[][]);
+const questionDeliveries = vi.hoisted(() => [] as unknown[][]);
+const knownSenderIds = vi.hoisted(() => new Set<number>());
+vi.mock("../../src/features/chat/contextBuilder", () => ({
+  ensureTokenizer: async () => undefined,
+  countTokens: (text: string) => text.length,
+}));
+vi.mock("../../src/features/chat/agent/toolTurnCache", () => ({
+  beginAgentToolTurn: () => undefined,
+}));
+vi.mock("./events.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./events.js")>();
+  return {
+    ...actual,
+    sendMainEventToWindow: (
+      ...args: Parameters<typeof actual.sendMainEventToWindow>
+    ) => {
+      if (args[1] === "mastra:agent-turn-question") {
+        questionDeliveries.push(args);
+      } else {
+        progressDeliveries.push(args);
+      }
+      return knownSenderIds.has(args[0] as number);
+    },
+  };
+});
+
 import type { AiAuditEventInput } from "../shared/aiAuditEvents.js";
-import { nativeSqlPolicyV2 } from "./d2aSqlPolicyFixture.js";
+import { MAIN_READ_CALLER_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
+import { nativeSqlPolicyV3 } from "./d2aSqlPolicyFixture.js";
 import {
   consumeProfileActivation,
   createProfileEgressGate,
 } from "./profileEgress.js";
-import type { NapiBackendLike } from "../shared/ipcContract.js";
+import type { CommandArgs, NapiBackendLike } from "../shared/ipcContract.js";
+import {
+  agentAuthorityRequestId,
+  consumeAndBindAgentAuthorityCapability,
+  issueAgentAuthorityCapabilitiesForSender,
+} from "./ipc.js";
+import type { CoreReadContext } from "../shared/mastraRead/ports.js";
+import { createReadExecutors } from "../shared/readDomain/core/readExecutors.js";
 import type {
+  MastraAgentTurnAnswerRequest,
   MastraAgentTurnStartRequest,
   MastraAgentTurnStartResult,
+  MastraAgentTurnQuestionPayload,
+  MastraAgentTurnQuestionToolName,
+  MastraAgentTurnUiToolResult,
 } from "../shared/mastraAgentTurnWire.js";
+import {
+  MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS,
+  MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS,
+} from "../shared/mastraAgentTurnWire.js";
+import {
+  ALREADY_INJECTED_CODEX_ENTRY_SUMMARY,
+  alreadyInjectedCodexEntryContent,
+} from "../shared/readDomain/features/codex/alreadyInjectedEntry.js";
 import { AgentModelError } from "./mastra/agentModelPolicy.js";
+import { createMastraAgentTools } from "./mastra/agentToolAdapter.js";
+import { runNativeRead } from "./mastraRead/nativeCall.js";
+import { MemoryRuntimeOwner } from "./mastra/memoryRuntimeOwner.js";
+import type {
+  NativeMemoryBackend,
+  ScopedMemoryBackend,
+} from "./mastra/napiMemoryBackend.js";
 import type {
   MastraAgentRuntimeModule,
   MastraAgentTurnInput,
 } from "./mastra/agentRuntime.js";
-import type { AgentAuditRequest, AgentWireArgs } from "./mastra/agentWire.js";
+import type {
+  AgentAuditRequest,
+  AgentWireArgs,
+  AgentWireResponse,
+} from "./mastra/agentWire.js";
+import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
 import {
   createMastraTurnOwner,
+  MASTRA_TURN_FALLBACK_PROJECT_ID,
   MASTRA_TURN_FORCED_BOUND_MS,
   MASTRA_TURN_PER_SENDER_MAX,
   MASTRA_TURN_QUIT_BOUND_MS,
@@ -78,20 +139,48 @@ function deferred<T>(): Deferred<T> {
 }
 
 const flush = async (): Promise<void> => {
-  for (let i = 0; i < 20; i += 1) await Promise.resolve();
+  for (let i = 0; i < 32; i += 1) await Promise.resolve();
 };
+
+const PROJECT_ID = "project-1";
+const CHAT_POLICY_SQL = "SELECT ai_policy FROM projects WHERE id = ? LIMIT 1";
+const FULL_AI_POLICY_JSON =
+  '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}';
 
 function startRequest(
   turnId: string,
   extra: Partial<MastraAgentTurnStartRequest> = {},
 ): MastraAgentTurnStartRequest {
+  const messages =
+    extra.messages ??
+    ([
+      { role: "system", content: "You write." },
+      { role: "user", content: "Continue." },
+    ] as MastraAgentTurnStartRequest["messages"]);
+  const loop: MastraAgentTurnStartRequest["loop"] = {
+    tokenBudget: 2000,
+    maxToolCalls: 10,
+    maxUserQuestions: 8,
+    contextWindow: 8000,
+    requestMaxOutputTokens: 4096,
+    language: "ja",
+    controlMessages: {
+      callLimitMessage: "calls",
+      tokenBudgetMessage: "tokens",
+      userQuestionLimitMessage: "questions",
+    },
+    ...extra.loop,
+    fallbackSystem:
+      extra.loop?.fallbackSystem ??
+      (messages[0]?.role === "system" ? messages[0].content : "You write."),
+  };
   return {
     turnId,
     chatSessionId: `session-${turnId}`,
-    messages: [
-      { role: "system", content: "You write." },
-      { role: "user", content: "Continue." },
-    ],
+    writerSessionId: `writer-${turnId}`,
+    projectId: PROJECT_ID,
+    currentSceneId: "scene-1",
+    chatMessageId: `message-${turnId}`,
     route: {
       provider: "anthropic",
       model: "claude-x",
@@ -106,12 +195,16 @@ function startRequest(
     },
     systemCacheSegments: null,
     systemVolatileTail: null,
+    fullyInjectedIds: [],
     tools: [],
     ...extra,
+    messages,
+    loop,
   };
 }
 
 let nextTurn = 0;
+let nextToolUseId = 0;
 const uuid = (): string =>
   `00000000-0000-4000-8000-${String(100 + nextTurn++).padStart(12, "0")}`;
 
@@ -123,9 +216,16 @@ interface Harness {
     events: AiAuditEventInput[];
   }[];
   readonly sends: { args: AgentWireArgs; settings: unknown; apiKey: string }[];
+  readonly dbQueries: {
+    sql: string;
+    params: unknown;
+    method: string;
+    callerIdentity: unknown;
+  }[];
   /** Resolves the oldest pending Native send. */
   nativeSends: Deferred<string>[];
   readonly loads: { count: number };
+  readonly readBindingLoads: { count: number };
   readonly settingsReads: { count: number };
   readonly issued: Set<unknown>;
   readonly profile: {
@@ -153,15 +253,48 @@ interface Harness {
  * settles `nativeSends[n]`.
  */
 function harness(
-  overrides: Partial<MastraTurnOwnerOptions> & {
+  overrides: Partial<Omit<MastraTurnOwnerOptions, "loadReadBindings">> & {
+    loadReadBindings?: MastraTurnOwnerOptions["loadReadBindings"] | null;
     native?: "hold" | "immediate";
     loadFails?: boolean;
+    responses?: readonly AgentWireResponse[];
+    /** Runs in the turn after the dispatch row and before the send (a tool's read, as PR-4 will). */
+    runRead?: (owner: MastraTurnOwner) => Promise<unknown>;
+    runTurn?: (input: MastraAgentTurnInput) => Promise<void>;
+    readDbExecute?: NapiBackendLike["dbExecute"];
+    policyDbExecute?: NapiBackendLike["dbExecute"];
+    nativeReadMethods?: Partial<
+      Pick<
+        NapiBackendLike,
+        | "ftsSearch"
+        | "codexSemanticSearch"
+        | "eventsSemanticSearch"
+        | "foreshadowListWithLabels"
+        | "foreshadowListOpenForContext"
+      >
+    >;
+    nativeWriterMethods?: Partial<
+      Pick<
+        NapiBackendLike,
+        | "agentForeshadowCreate"
+        | "agentEventCreate"
+        | "agentEventUpdate"
+        | "eventGetVersion"
+      >
+    >;
   } = {},
 ): Harness {
+  const {
+    loadReadBindings: readBindingsLoaderOverride,
+    policyDbExecute,
+    ...ownerOverrides
+  } = overrides;
   const appended: Harness["appended"] = [];
   const sends: Harness["sends"] = [];
+  const dbQueries: Harness["dbQueries"] = [];
   const nativeSends: Deferred<string>[] = [];
   const loads = { count: 0 };
+  const readBindingLoads = { count: 0 };
   const settingsReads = { count: 0 };
   const issued = new Set<unknown>();
   const logs: string[] = [];
@@ -183,6 +316,28 @@ function harness(
       appended.push({ path, projectId, events: events as AiAuditEventInput[] });
       return JSON.stringify({ insertedCount: 1 });
     },
+    async dbExecute(
+      ...args: Parameters<NapiBackendLike["dbExecute"]>
+    ): Promise<string> {
+      dbQueries.push({
+        sql: args[0],
+        params: args[1],
+        method: args[2],
+        callerIdentity: args[3],
+      });
+      if (args[0] === CHAT_POLICY_SQL) {
+        if (policyDbExecute) return policyDbExecute(...args);
+        return JSON.stringify({
+          __grimodexDbResultKind: "read",
+          rows: [{ ai_policy: FULL_AI_POLICY_JSON }],
+        });
+      }
+      if (overrides.readDbExecute) return overrides.readDbExecute(...args);
+      return JSON.stringify({
+        __grimodexDbResultKind: "read",
+        rows: [],
+      });
+    },
     async getAiSettings(): Promise<string> {
       settingsReads.count += 1;
       return JSON.stringify({ provider: "anthropic" });
@@ -193,32 +348,41 @@ function harness(
       apiKey: string,
     ): Promise<string> {
       sends.push({ args: args as AgentWireArgs, settings, apiKey });
-      if (native === "immediate") return JSON.stringify(RESPONSE);
+      if (native === "immediate")
+        return JSON.stringify(
+          overrides.responses?.[sends.length - 1] ?? RESPONSE,
+        );
       const hold = deferred<string>();
       nativeSends.push(hold);
       return hold.promise;
     },
+    ...overrides.nativeReadMethods,
+    ...overrides.nativeWriterMethods,
   } as unknown as NapiBackendLike;
 
   const runtimeModule: MastraAgentRuntimeModule = {
     createMastraAgentRuntime: () => ({
       async runTurn(input: MastraAgentTurnInput) {
-        const request = {
-          messages: [
-            { role: "system", content: input.instructions },
-            ...input.messages,
-          ],
-          tools: [],
-          ...input.route,
-          systemCacheSegments: input.systemCacheSegments,
-          systemVolatileTail: input.systemVolatileTail,
-        } as unknown as AgentAuditRequest;
-        const handle = await input.audit.begin(request);
+        if (overrides.runTurn) return overrides.runTurn(input);
+        const request = auditRequestFor(input);
+        const preparedRequest = input.prepareSend
+          ? input.prepareSend(request, { sendIndex: 0, previous: null })
+          : request;
+        await input.assertSendAllowed?.({ sendIndex: 0, previous: null });
+        const handle = await input.audit.begin(preparedRequest);
         let raw;
         try {
           await input.audit.dispatched(handle);
+          await overrides.runRead?.(owner);
           raw = await input.send(
-            { ...request, auditContext: handle.auditContext } as AgentWireArgs,
+            {
+              ...preparedRequest,
+              // As the adapter's `buildWireArgs` does.
+              ...(handle.chatMessageId
+                ? { chatMessageId: handle.chatMessageId }
+                : {}),
+              auditContext: handle.auditContext,
+            } as AgentWireArgs,
             { signal: input.signal },
           );
         } catch (error) {
@@ -238,6 +402,7 @@ function harness(
             stopReason: raw.stopReason,
           },
         });
+        input.observeResponse?.(structuredClone(raw));
       },
     }),
   };
@@ -245,6 +410,7 @@ function harness(
   const owner = createMastraTurnOwner({
     open: true,
     backend,
+    tokenizer: createPerCodePointTokenizer(),
     secrets: { resolveApiKeyForRequest: () => "key-1" },
     profile: {
       get restricted() {
@@ -266,10 +432,21 @@ function harness(
       }
       return runtimeModule;
     },
+    ...(readBindingsLoaderOverride === null
+      ? {}
+      : {
+          loadReadBindings: async () => {
+            readBindingLoads.count += 1;
+            return (
+              readBindingsLoaderOverride ??
+              (() => import("./mastraTurnReadBindings.js"))
+            )();
+          },
+        }),
     appVersion: "0.0.0-test",
     log: (_level, message) => logs.push(message),
     randomUUID: uuid,
-    ...overrides,
+    ...ownerOverrides,
   });
 
   let senderSeq = 1;
@@ -277,8 +454,10 @@ function harness(
     owner,
     appended,
     sends,
+    dbQueries,
     nativeSends,
     loads,
+    readBindingLoads,
     settingsReads,
     issued,
     profile,
@@ -286,6 +465,7 @@ function harness(
     appendBehavior,
     hooks,
     newContext(senderId = senderSeq++) {
+      knownSenderIds.add(senderId);
       const sender = new FakeSender(senderId);
       const win = new FakeWindow(senderId + 1000);
       const identity = { senderId, workspaceId: WORKSPACE };
@@ -332,8 +512,480 @@ const refusalReason = (value: unknown): string => {
   return result.reason ?? "";
 };
 
+const UI_TOOL_CALL_ID = "ui-tool-call-1";
+const ASK_USER_ARGS = {
+  questions: [{ question: "Which way?", kind: "single", options: ["A", "B"] }],
+};
+
+function answerForQuestion(
+  question: MastraAgentTurnQuestionPayload,
+): Extract<
+  MastraAgentTurnAnswerRequest,
+  { readonly result: MastraAgentTurnUiToolResult }
+> {
+  return {
+    requestId: question.requestId,
+    result: {
+      toolCallId: question.toolCallId,
+      name: question.toolName,
+      content: { answer: "A" },
+      summary: "answered",
+      tokensUsed: 1,
+    },
+  };
+}
+
+async function startPendingUiQuestion(
+  toolName: MastraAgentTurnQuestionToolName = "get_ui_state",
+  args: Readonly<Record<string, unknown>> = {},
+  ownerOverrides: Partial<Omit<MastraTurnOwnerOptions, "loadReadBindings">> & {
+    policyDbExecute?: NapiBackendLike["dbExecute"];
+  } = {},
+): Promise<{
+  readonly h: Harness;
+  readonly context: MastraTurnInvokeContext;
+  readonly sender: FakeSender;
+  readonly win: FakeWindow;
+  readonly pending: Promise<MastraAgentTurnUiToolResult>;
+  readonly start: Promise<MastraAgentTurnStartResult>;
+  readonly question: MastraAgentTurnQuestionPayload;
+}> {
+  const ownerRef: { owner?: MastraTurnOwner } = {};
+  const pendingReady = deferred<{
+    readonly pending: Promise<MastraAgentTurnUiToolResult>;
+  }>();
+  const h = harness({
+    ...ownerOverrides,
+    runTurn: async (input) => {
+      await sendPreparedRequest(input, auditRequestFor(input), 0);
+      const pending = ownerRef.owner!.requestUiTool(
+        TURN_A,
+        UI_TOOL_CALL_ID,
+        toolName,
+        args,
+      );
+      pendingReady.resolve({ pending });
+      try {
+        await pending;
+      } catch {
+        await sendPreparedRequest(input, auditRequestFor(input), 1);
+      }
+    },
+  });
+  ownerRef.owner = h.owner;
+  const { context, sender, win } = h.newContext();
+  const start = h.owner.start(context, startRequest(TURN_A));
+  void start.catch(() => undefined);
+  const { pending } = await pendingReady.promise;
+  await flush();
+  const delivery = questionDeliveries[questionDeliveries.length - 1];
+  if (!delivery) throw new Error("MP5_QUESTION_NOT_SENT");
+  return {
+    h,
+    context,
+    sender,
+    win,
+    pending,
+    start,
+    question: delivery[2] as MastraAgentTurnQuestionPayload,
+  };
+}
+
+async function startAdapterPendingUiTool(
+  toolName: MastraAgentTurnQuestionToolName,
+  args: Readonly<Record<string, unknown>>,
+  loop: Partial<MastraAgentTurnStartRequest["loop"]> = {},
+  toolContext: Record<string, unknown> = {},
+): Promise<{
+  readonly h: Harness;
+  readonly context: MastraTurnInvokeContext;
+  readonly sender: FakeSender;
+  readonly win: FakeWindow;
+  readonly pending: Promise<string>;
+  readonly start: Promise<MastraAgentTurnStartResult>;
+  readonly question: MastraAgentTurnQuestionPayload;
+}> {
+  const response: AgentWireResponse = {
+    blocks: [
+      {
+        type: "tool_use",
+        id: UI_TOOL_CALL_ID,
+        name: toolName,
+        input: args,
+      },
+    ],
+    stopReason: "tool_use",
+  };
+  const pendingReady = deferred<{ readonly pending: Promise<string> }>();
+  const h = harness({
+    responses: [
+      response,
+      { blocks: [{ type: "text", content: "Done." }], stopReason: "end_turn" },
+    ],
+    runTurn: async (input) =>
+      driveCoreReadOwnerLoop(
+        input,
+        true,
+        (execution) => {
+          const pending = Promise.resolve(execution).then((result) =>
+            String(result),
+          );
+          void pending.catch(() => undefined);
+          pendingReady.resolve({
+            pending,
+          });
+        },
+        toolContext,
+      ),
+  });
+  const { context, sender, win } = h.newContext();
+  const request = startRequest(TURN_A);
+  const start = h.owner.start(context, {
+    ...request,
+    tools: [toolName],
+    loop: { ...request.loop, ...loop },
+  });
+  void start.catch(() => undefined);
+  const { pending } = await pendingReady.promise;
+  await flush();
+  const delivery = questionDeliveries[questionDeliveries.length - 1];
+  if (!delivery) throw new Error("MP5_ADAPTER_QUESTION_NOT_SENT");
+  return {
+    h,
+    context,
+    sender,
+    win,
+    pending,
+    start,
+    question: delivery[2] as MastraAgentTurnQuestionPayload,
+  };
+}
+
+function auditRequestFor(
+  input: MastraAgentTurnInput,
+  messages: AgentAuditRequest["messages"] = [...input.messages],
+): AgentAuditRequest {
+  return {
+    messages: [{ role: "system", content: input.instructions }, ...messages],
+    tools: input.toolDefinitions ?? [],
+    ...input.route,
+    systemCacheSegments: input.systemCacheSegments,
+    systemVolatileTail: input.systemVolatileTail,
+  } as unknown as AgentAuditRequest;
+}
+
+async function sendPreparedRequest(
+  input: MastraAgentTurnInput,
+  request: AgentAuditRequest,
+  sendIndex: number,
+): Promise<{ response: AgentWireResponse; prepared: AgentAuditRequest }> {
+  if (!input.prepareSend) throw new Error("prepareSend missing");
+  const prepared = input.prepareSend(request, { sendIndex, previous: null });
+  await input.assertSendAllowed?.({ sendIndex, previous: null });
+  const handle = await input.audit.begin(prepared);
+  let response: AgentWireResponse;
+  try {
+    await input.audit.dispatched(handle);
+    response = await input.send(
+      {
+        ...prepared,
+        ...(handle.chatMessageId
+          ? { chatMessageId: handle.chatMessageId }
+          : {}),
+        auditContext: handle.auditContext,
+      } as AgentWireArgs,
+      { signal: input.signal },
+    );
+  } catch (error) {
+    await input.audit.fail(handle, error);
+    throw error;
+  }
+  await input.audit.complete(handle, {
+    response,
+    usage: {
+      inputTokens: response.inputTokens ?? null,
+      outputTokens: response.outputTokens ?? null,
+      cacheReadTokens: response.cacheReadTokens ?? null,
+      cacheWriteTokens: response.cacheWriteTokens ?? null,
+      cost: response.cost ?? null,
+      stopReason: response.stopReason,
+    },
+  });
+  input.observeResponse?.(structuredClone(response));
+  return { response, prepared };
+}
+
+function textOf(response: AgentWireResponse): string {
+  return response.blocks
+    .filter((block) => block.type === "text")
+    .map((block) => block.content)
+    .join("\n");
+}
+
+async function driveOwnerLoop(input: MastraAgentTurnInput): Promise<void> {
+  const messages: AgentAuditRequest["messages"] = [...input.messages];
+  for (let sendIndex = 0; sendIndex < 20; sendIndex += 1) {
+    const request = auditRequestFor(input, messages);
+    const { response, prepared } = await sendPreparedRequest(
+      input,
+      request,
+      sendIndex,
+    );
+    if (prepared.messages.length > request.messages.length) return;
+    const toolUses =
+      response.stopReason === "tool_use"
+        ? response.blocks.filter((block) => block.type === "tool_use")
+        : [];
+    if (toolUses.length === 0) return;
+    messages.push({
+      role: "assistant",
+      content: textOf(response),
+      toolUses: toolUses.map(({ id, name, input: params }) => ({
+        id,
+        name,
+        input: params,
+      })),
+    });
+    for (const tool of toolUses) {
+      input.onToolStart?.({
+        toolCallId: tool.id,
+        toolName: tool.name,
+      });
+      input.onToolResult?.({
+        toolCallId: tool.id,
+        tokens: 1,
+        toolName: tool.name,
+        summary: `${tool.name} result`,
+      });
+      messages.push({
+        role: "tool_result",
+        toolUseId: tool.id,
+        content: `${tool.name} result`,
+        isError: false,
+      });
+    }
+  }
+  throw new Error("fake runtime exceeded its send bound");
+}
+
+async function runLegacyLoop(input: {
+  readonly responses: readonly AgentWireResponse[];
+  readonly tokenBudget: number;
+  readonly maxToolCalls: number;
+  readonly maxUserQuestions: number;
+  readonly executeTool?: (
+    name: string,
+    toolCallId: string,
+    params: unknown,
+  ) => Promise<unknown>;
+}): Promise<{
+  readonly result: {
+    readonly finalThinkingBlocks: readonly unknown[];
+    readonly citations: readonly unknown[];
+    readonly toolCallRecords: readonly {
+      readonly name: string;
+      readonly params: Record<string, unknown>;
+      readonly resultSummary: string;
+      readonly tokensUsed: number;
+    }[];
+    readonly stoppedReason: string;
+    readonly tokensIn: number | null;
+    readonly tokensOut: number | null;
+    readonly cost: number | null;
+  };
+  readonly sentMessages: unknown[][];
+  readonly textChunks: string[];
+}> {
+  const legacy = await vi.importActual<{
+    runAgentLoop(options: never): Promise<never>;
+  }>("../../src/features/chat/agent/agentLoop");
+  let responseIndex = 0;
+  const sentMessages: unknown[][] = [];
+  const textChunks: string[] = [];
+  const toolNames = [
+    ...new Set(
+      input.responses.flatMap((response) =>
+        response.blocks.flatMap((block) =>
+          block.type === "tool_use" ? [block.name] : [],
+        ),
+      ),
+    ),
+  ];
+  const result = await legacy.runAgentLoop({
+    messages: [{ role: "user", content: "Continue." }],
+    tools: toolNames.map((name) => ({ name })) as never,
+    tokenBudget: input.tokenBudget,
+    maxToolCalls: input.maxToolCalls,
+    maxUserQuestions: input.maxUserQuestions,
+    sendToLLM: async (messages: unknown[]) => {
+      sentMessages.push(structuredClone(messages));
+      return input.responses[responseIndex++] as never;
+    },
+    executeTool: async (name: string, toolCallId: string, params: unknown) => {
+      if (input.executeTool) return input.executeTool(name, toolCallId, params);
+      return {
+        name,
+        toolCallId,
+        content: null,
+        summary: `${name} result`,
+        tokensUsed: 1,
+        params,
+      } as never;
+    },
+    onProgress: () => undefined,
+    onTextChunk: (text: string) => textChunks.push(text),
+    callLimitMessage: "calls",
+    tokenBudgetMessage: "tokens",
+    userQuestionLimitMessage: "questions",
+  } as never);
+  return { result: result as never, sentMessages, textChunks };
+}
+
+function responseWith(
+  stopReason: string,
+  text: string,
+  toolNames: readonly string[] = [],
+  usage: Partial<AgentWireResponse> = {},
+): AgentWireResponse {
+  return {
+    blocks: [
+      ...(text ? [{ type: "text" as const, content: text }] : []),
+      ...toolNames.map((name, index) => ({
+        type: "tool_use" as const,
+        id: `tool-${nextToolUseId++}-${name}`,
+        name,
+        input: { ordinal: index },
+      })),
+    ],
+    stopReason,
+    ...usage,
+  };
+}
+
+function readAnswer(rows: Record<string, unknown>[] = []): string {
+  return JSON.stringify({ __grimodexDbResultKind: "read", rows });
+}
+
+function mainReadFixture(title: string): NapiBackendLike["dbExecute"] {
+  return async (sql) => {
+    if (sql.includes("phase_resolution_mode"))
+      return readAnswer([{ phase_resolution_mode: "reading" }]);
+    if (sql.includes("tree_nodes") && sql.includes("chronicle_start_time")) {
+      return readAnswer([
+        {
+          id: "scene-1",
+          parent_id: null,
+          node_type: "scene",
+          sort_order: "a0",
+          story_time_order: null,
+          archived_at: null,
+          title,
+          chronicle_start_time: null,
+          chronicle_start_minute: null,
+          chronicle_start_granularity: "minute",
+          chronicle_precision: "minute",
+        },
+      ]);
+    }
+    if (sql.includes("tree_nodes")) {
+      return readAnswer([
+        {
+          id: "scene-1",
+          parent_id: null,
+          node_type: "scene",
+          title,
+          status: "outline",
+          sort_order: "a0",
+        },
+      ]);
+    }
+    return readAnswer();
+  };
+}
+
+/** Drives the real T-a tool adapter and the owner's selected core bindings. */
+async function driveCoreReadOwnerLoop(
+  input: MastraAgentTurnInput,
+  continueAfterControl = false,
+  onToolExecute?: (execution: Promise<unknown>) => void,
+  toolContext: Record<string, unknown> = {},
+): Promise<void> {
+  const tools = createMastraAgentTools({
+    names: (input.toolDefinitions ?? []).map(({ name }) => name),
+    bindings: input.bindings ?? [],
+    tokenBudget: input.tokenBudget ?? 0,
+    countTokens: input.countTokens ?? ((text) => text.length),
+    signal: input.signal,
+    isToolDeclared: input.isToolDeclared,
+    isTurnStopped: input.isTurnStopped,
+    onToolStart: input.onToolStart,
+    onToolResult: input.onToolResult,
+  });
+  const messages: AgentAuditRequest["messages"] = [...input.messages];
+  for (let sendIndex = 0; sendIndex < 20; sendIndex += 1) {
+    const request = auditRequestFor(input, messages);
+    const { response, prepared } = await sendPreparedRequest(
+      input,
+      request,
+      sendIndex,
+    );
+    if (
+      !continueAfterControl &&
+      prepared.messages.length > request.messages.length
+    )
+      return;
+    const toolUses =
+      response.stopReason === "tool_use"
+        ? response.blocks.filter((block) => block.type === "tool_use")
+        : [];
+    if (toolUses.length === 0) return;
+    messages.push({
+      role: "assistant",
+      content: textOf(response),
+      toolUses: toolUses.map(({ id, name, input: params }) => ({
+        id,
+        name,
+        input: params,
+      })),
+    });
+    for (const tool of toolUses) {
+      const adapter = tools[tool.name];
+      if (!adapter?.execute)
+        throw new Error(`fake runtime has no tool: ${tool.name}`);
+      let content: string;
+      let isError = false;
+      try {
+        const execution = Promise.resolve(
+          adapter.execute(tool.input, {
+            agent: { toolCallId: tool.id },
+            abortSignal: input.signal,
+            ...toolContext,
+          } as never),
+        );
+        onToolExecute?.(execution);
+        content = String(await execution);
+      } catch (error) {
+        if (input.signal.aborted) throw error;
+        content = `Error: ${error instanceof Error ? error.message : String(error)}`;
+        isError = true;
+      }
+      messages.push({
+        role: "tool_result",
+        toolUseId: tool.id,
+        content,
+        isError,
+      });
+    }
+  }
+  throw new Error("fake runtime exceeded its send bound");
+}
+
 beforeEach(() => {
   nextTurn = 0;
+  nextToolUseId = 0;
+  progressDeliveries.length = 0;
+  questionDeliveries.length = 0;
+  knownSenderIds.clear();
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -355,11 +1007,14 @@ describe("start: the turn's route and result", () => {
       "response.completed",
       "execution.succeeded",
     ]);
-    // Rows are written to the issued identity's workspace, in the workspace chain.
+    // Rows are written to the issued identity's workspace, in the request's
+    // project chain (the legacy route's `project:<id>`; MP-4a).
     expect(h.appended.every((call) => call.path === identity.workspaceId)).toBe(
       true,
     );
-    expect(h.appended.every((call) => call.projectId === null)).toBe(true);
+    expect(h.appended.every((call) => call.projectId === PROJECT_ID)).toBe(
+      true,
+    );
     // The result's execution ID is the one of the rows.
     expect(h.terminalsOf()[0]?.executionId).toBe(result.executionId);
     expect(h.sends).toHaveLength(1);
@@ -369,13 +1024,85 @@ describe("start: the turn's route and result", () => {
     expect(h.sends[0]?.args).not.toHaveProperty("callerIdentity");
     expect(h.sends[0]?.args.auditContext).toMatchObject({
       expectedWorkspacePath: WORKSPACE,
-      projectId: null,
+      // The send names the scope the rows were appended to: Native's dispatch
+      // precondition compares the two.
+      projectId: PROJECT_ID,
       pathId: "chat_agent_main",
       parentExecutionId: null,
       executionId: result.executionId,
     });
+    // The message ID rides the send's arguments (as in the legacy route), not a row.
+    expect(h.sends[0]?.args.chatMessageId).toBe(`message-${TURN_A}`);
+    expect(JSON.stringify(h.appended)).not.toContain(`message-${TURN_A}`);
     expect(h.owner.activeTurnCount()).toBe(0);
     expect(h.owner.slotsInUse()).toBe(0);
+  });
+
+  it("writes each turn to its own project's chain, and the append and the send name the same scope", async () => {
+    const h = harness();
+    const { context } = h.newContext();
+    const a = completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, { projectId: "project-a" }),
+      ),
+    );
+    const b = completed(
+      await h.owner.start(
+        context,
+        startRequest(uuid(), { projectId: "project-b", currentSceneId: null }),
+      ),
+    );
+    for (const [result, projectId] of [
+      [a, "project-a"],
+      [b, "project-b"],
+    ] as const) {
+      const rows = h.appended.filter((call) =>
+        call.events.some((event) => event.executionId === result.executionId),
+      );
+      expect(rows.length).toBeGreaterThan(0);
+      expect(rows.every((call) => call.projectId === projectId)).toBe(true);
+      const send = h.sends.find(
+        (candidate) =>
+          (candidate.args.auditContext as { executionId?: string })
+            .executionId === result.executionId,
+      );
+      expect(send?.args.auditContext).toMatchObject({ projectId });
+    }
+  });
+
+  it("refuses the fallback project ID as unsupported: no runtime load, no row, no send, no slot", async () => {
+    const h = harness();
+    const { context } = h.newContext();
+    expect(MASTRA_TURN_FALLBACK_PROJECT_ID).toBe("default-project");
+    expect(
+      refusalReason(
+        await h.owner.start(
+          context,
+          startRequest(TURN_A, { projectId: MASTRA_TURN_FALLBACK_PROJECT_ID }),
+        ),
+      ),
+    ).toBe("unsupported");
+    expect(h.loads.count).toBe(0);
+    expect(h.appended).toHaveLength(0);
+    expect(h.sends).toHaveLength(0);
+    expect(h.owner.activeTurnCount()).toBe(0);
+    expect(h.owner.slotsInUse()).toBe(0);
+    // The same turn with a real project is admitted.
+    completed(await h.owner.start(context, startRequest(TURN_A)));
+  });
+
+  it("the fallback literal is the renderer's FALLBACK_PROJECT_ID", () => {
+    const source = readFileSync(
+      new URL(
+        "../../src/application/project/currentProjectAuthority.ts",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    expect(
+      /export const FALLBACK_PROJECT_ID = "([^"]*)"/u.exec(source)?.[1],
+    ).toBe(MASTRA_TURN_FALLBACK_PROJECT_ID);
   });
 
   it("loads the runtime once for many turns, and a failed load is not cached (no rows; the next start tries again)", async () => {
@@ -485,6 +1212,1746 @@ describe("start: the turn's route and result", () => {
   });
 });
 
+describe("per-send payload finalization (R2-b1)", () => {
+  it("sends one ordered send-accepted event per successful send", async () => {
+    const h = harness({
+      runTurn: async (input) => {
+        const request = auditRequestFor(input);
+        await sendPreparedRequest(input, request, 0);
+        await sendPreparedRequest(input, request, 1);
+      },
+    });
+    const deliveriesAtDispatchAppend: number[] = [];
+    h.hooks.onAppend = (eventTypes) => {
+      if (eventTypes.includes("request.dispatched")) {
+        deliveriesAtDispatchAppend.push(progressDeliveries.length);
+      }
+    };
+    const { context } = h.newContext();
+    completed(await h.owner.start(context, startRequest(TURN_A)));
+
+    expect(h.sends).toHaveLength(2);
+    expect(deliveriesAtDispatchAppend).toEqual([0, 1]);
+    const events = progressDeliveries.map(
+      ([, , payload]) =>
+        payload as {
+          sequence: number;
+          event: { kind: string; sendIndex?: number };
+        },
+    );
+    expect(
+      events.map(({ sequence, event }) => [
+        sequence,
+        event.kind,
+        event.sendIndex,
+      ]),
+    ).toEqual([
+      [1, "send-accepted", 1],
+      [2, "send-accepted", 2],
+    ]);
+  });
+
+  it("accepts the exact window boundary and reports one-token overflow before audit begin", async () => {
+    const base = startRequest(TURN_A);
+    const contextWindow =
+      base.loop.fallbackSystem.length +
+      JSON.stringify({ role: "user", content: "Continue." }).length +
+      8 +
+      32;
+    const requestAtBoundary = startRequest(TURN_A, {
+      route: { ...base.route, requestMaxOutputTokens: 8 },
+      loop: {
+        ...base.loop,
+        contextWindow,
+        requestMaxOutputTokens: 8,
+      },
+    });
+    const exact = harness();
+    const exactContext = exact.newContext();
+    completed(await exact.owner.start(exactContext.context, requestAtBoundary));
+    expect(
+      (
+        progressDeliveries[0]?.[2] as {
+          event: { usage: { remainingTokens: number } };
+        }
+      ).event.usage.remainingTokens,
+    ).toBe(0);
+
+    progressDeliveries.length = 0;
+    const over = harness();
+    const overContext = over.newContext();
+    const result = await over.owner.start(
+      overContext.context,
+      startRequest(TURN_A, {
+        route: { ...base.route, requestMaxOutputTokens: 8 },
+        loop: {
+          ...base.loop,
+          contextWindow,
+          requestMaxOutputTokens: 8,
+        },
+        messages: [
+          { role: "system", content: "You write." },
+          { role: "user", content: "Continued." },
+        ],
+      }),
+    );
+    expect(result.status).toBe("context-window-exceeded");
+    if (result.status !== "context-window-exceeded")
+      throw new Error("expected overflow");
+    expect(result.overflowTokens).toBe(1);
+    expect(over.appended).toHaveLength(0);
+    expect(over.sends).toHaveLength(0);
+    const overflowEvents = progressDeliveries.map(
+      ([, , payload]) =>
+        payload as { event: { kind: string; overflowTokens?: number } },
+    );
+    expect(overflowEvents).toHaveLength(1);
+    expect(overflowEvents[0]?.event).toMatchObject({
+      kind: "context-overflow",
+      overflowTokens: 1,
+    });
+  });
+
+  it("reflects a cache budget downgrade in the request before audit begin", async () => {
+    const base = startRequest(TURN_A);
+    const h = harness();
+    const { context } = h.newContext();
+    completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, {
+          route: { ...base.route, requestMaxOutputTokens: 8 },
+          loop: {
+            ...base.loop,
+            contextWindow: 87,
+            requestMaxOutputTokens: 8,
+          },
+          systemCacheSegments: ["x".repeat(40)],
+          systemVolatileTail: "tail",
+        }),
+      ),
+    );
+    expect(h.sends[0]?.args.messages[0]).toEqual({
+      role: "system",
+      content: "You write.",
+    });
+    expect(h.sends[0]?.args.systemCacheSegments).toBeNull();
+    expect(h.sends[0]?.args.systemVolatileTail).toBeNull();
+    expect(
+      (
+        progressDeliveries[0]?.[2] as {
+          event: { cacheDowngradeReason: string | null };
+        }
+      ).event.cacheDowngradeReason,
+    ).toBe("budget");
+  });
+
+  it("returns one overflow terminal after the prior send, with no audit row for the overflowing send", async () => {
+    const base = startRequest(TURN_A);
+    const h = harness({
+      responses: [responseWith("tool_use", "Earlier answer.", ["get_scene"])],
+      runTurn: async (input) => {
+        const request = auditRequestFor(input);
+        await sendPreparedRequest(input, request, 0);
+        input.onToolResult?.({
+          toolCallId: "call-1",
+          tokens: 1,
+          toolName: "get_scene",
+          summary: "get_scene result",
+        });
+        await sendPreparedRequest(
+          input,
+          {
+            ...request,
+            messages: [
+              ...request.messages,
+              { role: "assistant", content: "Earlier answer." },
+              { role: "user", content: "x".repeat(100) },
+            ],
+          },
+          1,
+        );
+      },
+    });
+    const { context } = h.newContext();
+    const result = await h.owner.start(
+      context,
+      startRequest(TURN_A, {
+        route: { ...base.route, requestMaxOutputTokens: 8 },
+        loop: {
+          ...base.loop,
+          contextWindow: 128,
+          requestMaxOutputTokens: 8,
+        },
+        systemCacheSegments: ["a", "b", "c", "d", "e"],
+      }),
+    );
+
+    expect(result.status).toBe("context-window-exceeded");
+    if (result.status !== "context-window-exceeded")
+      throw new Error("expected overflow");
+    expect(result.overflowTokens).toBeGreaterThan(0);
+    expect(h.sends).toHaveLength(1);
+    expect(
+      h.types().filter((type) => type === "request.prepared"),
+    ).toHaveLength(1);
+    expect(
+      h.types().filter((type) => type === "execution.succeeded"),
+    ).toHaveLength(1);
+    const events = progressDeliveries.map(
+      ([, , payload]) =>
+        payload as {
+          sequence: number;
+          event: {
+            kind: string;
+            sendIndex?: number;
+            cacheDowngradeReason?: string | null;
+          };
+        },
+    );
+    expect(events).toHaveLength(2);
+    expect(events.map(({ event }) => event.kind)).toEqual([
+      "send-accepted",
+      "context-overflow",
+    ]);
+    expect(events[0]?.event).toMatchObject({
+      sendIndex: 1,
+      cacheDowngradeReason: "too-many-blocks",
+    });
+    expect(events[1]?.event).toMatchObject({
+      cacheDowngradeReason: "too-many-blocks",
+    });
+  });
+
+  it("refuses an unresolved model as invalid and refuses absent or unready tokenizers as unsupported", async () => {
+    const model = harness();
+    const modelContext = model.newContext();
+    const base = startRequest(TURN_A);
+    expect(
+      refusalReason(
+        await model.owner.start(modelContext.context, {
+          ...base,
+          route: { ...base.route, model: null },
+        }),
+      ),
+    ).toBe("invalid");
+    expect(
+      refusalReason(
+        await model.owner.start(
+          modelContext.context,
+          startRequest(uuid(), {
+            route: { ...base.route, model: "" },
+          }),
+        ),
+      ),
+    ).toBe("invalid");
+    expect(model.loads.count).toBe(0);
+
+    const absent = harness({ tokenizer: undefined });
+    const absentContext = absent.newContext();
+    expect(
+      refusalReason(
+        await absent.owner.start(absentContext.context, startRequest(TURN_A)),
+      ),
+    ).toBe("unsupported");
+    expect(absent.loads.count).toBe(0);
+
+    const ensureReady = vi.fn(() =>
+      Promise.reject(new Error("tokenizer unavailable")),
+    );
+    const unready = harness({
+      tokenizer: {
+        kind: "test-per-code-point",
+        ensureReady,
+        countTokens: (text) => Array.from(text).length,
+      },
+    });
+    const unreadyContext = unready.newContext();
+    expect(
+      refusalReason(
+        await unready.owner.start(unreadyContext.context, startRequest(TURN_A)),
+      ),
+    ).toBe("unsupported");
+    expect(ensureReady).toHaveBeenCalledOnce();
+    expect(unready.loads.count).toBe(0);
+    expect(unready.appended).toHaveLength(0);
+    expect(unready.owner.slotsInUse()).toBe(0);
+  });
+});
+
+describe("turn owner payload and tokenizer guards", () => {
+  it("refuses a system mismatch without reserving the turn, then accepts the corrected request", async () => {
+    const h = harness();
+    const { context } = h.newContext();
+    const valid = startRequest(TURN_A);
+    expect(
+      refusalReason(
+        await h.owner.start(context, {
+          ...valid,
+          loop: { ...valid.loop, fallbackSystem: "not sent" },
+        }),
+      ),
+    ).toBe("invalid");
+    expect(h.appended).toHaveLength(0);
+    expect(h.owner.slotsInUse()).toBe(0);
+
+    completed(await h.owner.start(context, valid));
+    expect(h.owner.slotsInUse()).toBe(0);
+    expect(h.sends).toHaveLength(1);
+  });
+
+  it("finds a cancel while tokenizer readiness is pending and writes no audit row", async () => {
+    const ready = deferred<void>();
+    const h = harness({
+      tokenizer: {
+        ...createPerCodePointTokenizer(),
+        ensureReady: () => ready.promise,
+      },
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(context, startRequest(TURN_A));
+    started.catch(() => undefined);
+    await flush();
+
+    expect(h.owner.cancel(context, { turnId: TURN_A })).toMatchObject({
+      status: "ok",
+      found: true,
+    });
+    expect(h.owner.slotsInUse()).toBe(1);
+    ready.resolve();
+    await expect(started).rejects.toThrow(/MASTRA_AGENT_TURN_CANCELLED/);
+    expect(h.appended).toHaveLength(0);
+    expect(h.sends).toHaveLength(0);
+    expect(h.owner.slotsInUse()).toBe(0);
+  });
+
+  it("aborts a sender destroyed during tokenizer readiness without writing an audit row", async () => {
+    const ready = deferred<void>();
+    const h = harness({
+      tokenizer: {
+        ...createPerCodePointTokenizer(),
+        ensureReady: () => ready.promise,
+      },
+    });
+    const c = h.newContext();
+    const started = h.owner.start(c.context, startRequest(TURN_A));
+    const outcome = started.then(
+      () => "resolved",
+      (error: Error) => error.message,
+    );
+    await flush();
+    c.sender.emit("destroyed");
+    await flush();
+    try {
+      expect(
+        await Promise.race([outcome, Promise.resolve("still waiting")]),
+      ).toMatch(/MASTRA_AGENT_TURN_ABORTED: sender-gone/);
+    } finally {
+      ready.resolve();
+    }
+    expect(h.appended).toHaveLength(0);
+    expect(h.sends).toHaveLength(0);
+    expect(h.owner.slotsInUse()).toBe(0);
+  });
+
+  it("lets user stop win when prepareSend detects a context overflow", async () => {
+    const cancellation: { run?: () => void; result?: unknown } = {};
+    let cancelled = false;
+    const h = harness({
+      tokenizer: {
+        ...createPerCodePointTokenizer(),
+        countTokens(text: string) {
+          if (!cancelled && text.includes("x".repeat(50))) {
+            cancelled = true;
+            cancellation.run?.();
+          }
+          return Array.from(text).length;
+        },
+      },
+    });
+    const { context } = h.newContext();
+    cancellation.run = () => {
+      cancellation.result = h.owner.cancel(context, { turnId: TURN_A });
+    };
+    const base = startRequest(TURN_A);
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, {
+        messages: [
+          { role: "system", content: "You write." },
+          { role: "user", content: "x".repeat(100) },
+        ],
+        loop: {
+          ...base.loop,
+          contextWindow: 128,
+          requestMaxOutputTokens: 8,
+        },
+      }),
+    );
+    await expect(started).rejects.toThrow(/MASTRA_AGENT_TURN_CANCELLED/);
+    expect(cancellation.result).toMatchObject({ status: "ok", found: true });
+    expect(h.appended).toHaveLength(0);
+    expect(
+      progressDeliveries.some(
+        ([, , payload]) =>
+          (payload as { event?: { kind?: string } }).event?.kind ===
+          "context-overflow",
+      ),
+    ).toBe(false);
+    expect(h.owner.slotsInUse()).toBe(0);
+  });
+
+  it("returns a stopped aggregate when Stop races a later context overflow", async () => {
+    const cancellation: { run?: () => void; result?: unknown } = {};
+    let cancelled = false;
+    const h = harness({
+      responses: [responseWith("tool_use", "Earlier answer.", ["get_scene"])],
+      tokenizer: {
+        ...createPerCodePointTokenizer(),
+        countTokens(text: string) {
+          if (!cancelled && text.includes("x".repeat(50))) {
+            cancelled = true;
+            cancellation.run?.();
+          }
+          return Array.from(text).length;
+        },
+      },
+      runTurn: async (input) => {
+        const first = await sendPreparedRequest(
+          input,
+          auditRequestFor(input),
+          0,
+        );
+        const firstToolUse = first.response.blocks.find(
+          (block) => block.type === "tool_use",
+        );
+        if (!firstToolUse) throw new Error("get_scene tool use missing");
+        input.onToolResult?.({
+          toolCallId: firstToolUse.id,
+          tokens: 1,
+          toolName: "get_scene",
+          summary: "get_scene result",
+        });
+        await sendPreparedRequest(
+          input,
+          auditRequestFor(input, [
+            ...input.messages,
+            { role: "assistant", content: textOf(first.response) },
+            {
+              role: "tool_result",
+              toolUseId: firstToolUse.id,
+              content: "result",
+            },
+            { role: "user", content: "x".repeat(100) },
+          ]),
+          1,
+        );
+      },
+    });
+    const { context } = h.newContext();
+    cancellation.run = () => {
+      cancellation.result = h.owner.cancel(context, { turnId: TURN_A });
+    };
+    const base = startRequest(TURN_A);
+    const result = completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, {
+          messages: [
+            { role: "system", content: "You write." },
+            { role: "user", content: "Continue." },
+          ],
+          route: { ...base.route, requestMaxOutputTokens: 8 },
+          loop: {
+            ...base.loop,
+            contextWindow: 128,
+            requestMaxOutputTokens: 8,
+          },
+        }),
+      ),
+    );
+
+    expect(cancellation.result).toMatchObject({ status: "ok", found: true });
+    expect(result.loopResult).toMatchObject({
+      stoppedReason: "aborted",
+      finalText: "Earlier answer.",
+      usage: { totalTokens: 1 },
+      toolCallRecords: [{ name: "get_scene" }],
+    });
+    expect(h.sends).toHaveLength(1);
+    expect(h.types()).toEqual([
+      "execution.started",
+      "request.prepared",
+      "request.dispatched",
+      "response.completed",
+      "execution.succeeded",
+    ]);
+    const events = progressDeliveries.map(
+      ([, , payload]) =>
+        payload as { event: { kind: string; reason?: string } },
+    );
+    expect(events.map(({ event }) => event.kind)).toEqual([
+      "send-accepted",
+      "stopped",
+    ]);
+    expect(events.at(-1)?.event.reason).toBe("user-stop");
+    expect(
+      events.filter(({ event }) => event.kind === "context-overflow"),
+    ).toHaveLength(0);
+    expect(h.terminalsOf()).toHaveLength(1);
+  });
+
+  it("uses a tokenizer method with its receiver intact", async () => {
+    const tokenizer = {
+      kind: "test-per-code-point" as const,
+      table: new Map<string, number>(),
+      ensureReady: () => Promise.resolve(),
+      countTokens(text: string) {
+        return this.table.get(text) ?? Array.from(text).length;
+      },
+    };
+    const h = harness({ tokenizer });
+    const { context } = h.newContext();
+
+    completed(await h.owner.start(context, startRequest(TURN_A)));
+    expect(h.sends).toHaveLength(1);
+  });
+
+  it("refuses an unknown tool name directly without throwing or reserving a slot", async () => {
+    const h = harness();
+    const { context } = h.newContext();
+
+    expect(
+      refusalReason(
+        await h.owner.start(
+          context,
+          startRequest(TURN_A, { tools: ["not_a_tool"] as never }),
+        ),
+      ),
+    ).toBe("invalid");
+    expect(h.appended).toHaveLength(0);
+    expect(h.owner.slotsInUse()).toBe(0);
+  });
+});
+
+describe("M4 read bindings (T-b)", () => {
+  it("refuses a failed read-bindings load before runtime or audit, then retries on the next turn", async () => {
+    let failuresLeft = 1;
+    const h = harness({
+      loadReadBindings: async () => {
+        if (failuresLeft > 0) {
+          failuresLeft -= 1;
+          throw new Error("read bindings unavailable");
+        }
+        return import("./mastraTurnReadBindings.js");
+      },
+    });
+    const { context } = h.newContext();
+    expect(
+      refusalReason(
+        await h.owner.start(
+          context,
+          startRequest(TURN_A, { tools: ["get_scene"] }),
+        ),
+      ),
+    ).toBe("unsupported");
+    expect(h.appended).toEqual([]);
+    expect(h.loads.count).toBe(0);
+
+    completed(
+      await h.owner.start(
+        context,
+        startRequest(uuid(), { tools: ["get_scene"] }),
+      ),
+    );
+    expect(h.readBindingLoads.count).toBe(2);
+    expect(h.loads.count).toBe(1);
+  });
+
+  it("shares one successful loader call across tool turns", async () => {
+    const h = harness();
+    const { context } = h.newContext();
+    completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, { tools: ["get_scene"] }),
+      ),
+    );
+    completed(
+      await h.owner.start(
+        context,
+        startRequest(uuid(), { tools: ["list_chapters"] }),
+      ),
+    );
+    expect(h.readBindingLoads.count).toBe(1);
+  });
+
+  it("does not start when the loader is absent", async () => {
+    const h = harness({ loadReadBindings: null });
+    const { context } = h.newContext();
+    expect(
+      refusalReason(
+        await h.owner.start(
+          context,
+          startRequest(TURN_A, { tools: ["get_scene"] }),
+        ),
+      ),
+    ).toBe("unsupported");
+    expect(h.readBindingLoads.count).toBe(0);
+    expect(h.loads.count).toBe(0);
+    expect(h.appended).toEqual([]);
+  });
+
+  it("checks user Stop after the read-bindings loader settles", async () => {
+    const module = deferred<typeof import("./mastraTurnReadBindings.js")>();
+    const h = harness({ loadReadBindings: () => module.promise });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["get_scene"] }),
+    );
+    await flush();
+    expect(h.owner.cancel(context, { turnId: TURN_A })).toMatchObject({
+      status: "ok",
+      found: true,
+    });
+    module.resolve(await import("./mastraTurnReadBindings.js"));
+    await expect(started).rejects.toThrow(/MASTRA_AGENT_TURN_CANCELLED/);
+    expect(h.loads.count).toBe(0);
+    expect(h.appended).toEqual([]);
+    expect(h.owner.slotsInUse()).toBe(0);
+  });
+
+  it("forced-aborts while the read-bindings loader is pending without writing audit rows", async () => {
+    const module = deferred<typeof import("./mastraTurnReadBindings.js")>();
+    const h = harness({ loadReadBindings: () => module.promise });
+    const { context, sender } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["get_scene"] }),
+    );
+    const outcome = started.then(
+      () => "resolved",
+      (error: Error) => error.message,
+    );
+    await flush();
+    sender.emit("destroyed");
+    await flush();
+    expect(
+      await Promise.race([outcome, Promise.resolve("still waiting")]),
+    ).toMatch(/MASTRA_AGENT_TURN_ABORTED: sender-gone/);
+    module.resolve(await import("./mastraTurnReadBindings.js"));
+    await flush();
+    expect(h.loads.count).toBe(0);
+    expect(h.appended).toEqual([]);
+    expect(h.owner.slotsInUse()).toBe(0);
+  });
+
+  it("runs only selected shared-core tools through the Main adapters, preserves legacy result text and records, and reports batch counters", async () => {
+    const title = `Scene ${"x".repeat(180)}`;
+    const chapterContent = [
+      {
+        id: "scene-1",
+        parentId: null,
+        nodeType: "scene",
+        title,
+        status: "outline",
+      },
+    ];
+    const chapterText = JSON.stringify(chapterContent);
+    const tokenBudget = 400;
+    const truncatedChapterText = `${chapterText.slice(0, 100)}...[truncated: 元 ${chapterText.length} tokens]`;
+    const responses: AgentWireResponse[] = [
+      {
+        blocks: [
+          { type: "text", content: "Reading." },
+          {
+            type: "tool_use",
+            id: "tool-call-scene",
+            name: "get_scene",
+            input: {},
+          },
+          {
+            type: "tool_use",
+            id: "tool-call-chapters",
+            name: "list_chapters",
+            input: {},
+          },
+        ],
+        stopReason: "tool_use",
+        inputTokens: 5,
+        outputTokens: 2,
+        cost: 0.1,
+      },
+      {
+        blocks: [{ type: "text", content: "Done." }],
+        stopReason: "end_turn",
+        inputTokens: 7,
+        outputTokens: 3,
+        cost: 0.2,
+      },
+    ];
+    const h = harness({
+      responses,
+      runTurn: async (input) => {
+        expect(input.bindings?.map(({ name }) => name)).toEqual([
+          "get_scene",
+          "list_chapters",
+        ]);
+        return driveCoreReadOwnerLoop(input);
+      },
+      readDbExecute: mainReadFixture(title),
+    });
+    const { context } = h.newContext();
+    const result = completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, {
+          tools: ["get_scene", "list_chapters"],
+          loop: { ...startRequest(TURN_A).loop, tokenBudget },
+        }),
+      ),
+    );
+    const ownerLoop = result.loopResult;
+    expect(ownerLoop).toBeDefined();
+    expect(ownerLoop?.stoppedReason).toBe("completed");
+    expect(ownerLoop?.finalText).toBe("Reading.Done.");
+    expect(ownerLoop?.toolCallRecords).toEqual([
+      {
+        name: "get_scene",
+        params: {},
+        resultSummary: "No id provided",
+        tokensUsed: 0,
+      },
+      {
+        name: "list_chapters",
+        params: {},
+        resultSummary: "1 nodes (parts/chapters/scenes)",
+        tokensUsed: chapterText.length,
+      },
+    ]);
+    expect(ownerLoop?.usage).toEqual({
+      totalTokens: chapterText.length,
+      tokensIn: 12,
+      tokensOut: 5,
+      cost: 0.1 + 0.2,
+    });
+    expect(
+      h.dbQueries.filter(({ sql }) => sql !== CHAT_POLICY_SQL),
+    ).toHaveLength(3);
+    expect(
+      h.dbQueries.filter(({ sql }) => sql === CHAT_POLICY_SQL),
+    ).toHaveLength(2);
+    expect(h.sends).toHaveLength(2);
+    expect(h.sends[0]?.args.tools?.map(({ name }) => name)).toEqual([
+      "get_scene",
+      "list_chapters",
+    ]);
+    const toolResults = h.sends[1]?.args.messages.filter(
+      (message) => message.role === "tool_result",
+    );
+    expect(toolResults?.map(({ content }) => content)).toEqual([
+      "No id provided",
+      truncatedChapterText,
+    ]);
+    const events = progressDeliveries.map(
+      ([, , payload]) => payload as { event: Record<string, unknown> },
+    );
+    expect(
+      events.map(({ event }) => event).filter((event) => event.kind === "tool"),
+    ).toEqual([
+      {
+        kind: "tool",
+        phase: "started",
+        toolCallId: "tool-call-scene",
+        toolName: "get_scene",
+        totalCalls: 2,
+        maxCalls: 10,
+        tokensUsed: 0,
+        tokenBudget,
+      },
+      {
+        kind: "tool",
+        phase: "finished",
+        toolCallId: "tool-call-scene",
+        toolName: "get_scene",
+        totalCalls: 2,
+        maxCalls: 10,
+        tokensUsed: 0,
+        tokenBudget,
+      },
+      {
+        kind: "tool",
+        phase: "started",
+        toolCallId: "tool-call-chapters",
+        toolName: "list_chapters",
+        totalCalls: 2,
+        maxCalls: 10,
+        tokensUsed: 0,
+        tokenBudget,
+      },
+      {
+        kind: "tool",
+        phase: "finished",
+        toolCallId: "tool-call-chapters",
+        toolName: "list_chapters",
+        totalCalls: 2,
+        maxCalls: 10,
+        tokensUsed: chapterText.length,
+        tokenBudget,
+      },
+    ]);
+
+    const legacy = await runLegacyLoop({
+      responses,
+      tokenBudget,
+      maxToolCalls: 10,
+      maxUserQuestions: 8,
+      executeTool: async (name, toolCallId, params) => ({
+        name,
+        toolCallId,
+        params,
+        content: name === "list_chapters" ? chapterContent : null,
+        summary:
+          name === "list_chapters"
+            ? "1 nodes (parts/chapters/scenes)"
+            : "No id provided",
+        tokensUsed: name === "list_chapters" ? chapterText.length : 0,
+      }),
+    });
+    expect(ownerLoop?.stoppedReason).toBe(legacy.result.stoppedReason);
+    expect(ownerLoop?.toolCallRecords).toEqual(legacy.result.toolCallRecords);
+    expect(ownerLoop?.usage).toEqual({
+      totalTokens: legacy.result.toolCallRecords.reduce(
+        (total, record) => total + record.tokensUsed,
+        0,
+      ),
+      tokensIn: legacy.result.tokensIn,
+      tokensOut: legacy.result.tokensOut,
+      cost: legacy.result.cost,
+    });
+    expect(ownerLoop?.finalText).toBe(legacy.textChunks.join(""));
+    expect(
+      h.sends.map(({ args }) =>
+        args.messages.filter((message) => message.role !== "system"),
+      ),
+    ).toEqual(legacy.sentMessages);
+  });
+
+  it("keeps selected binding order when UI and read tools are interleaved", async () => {
+    const tools = ["run_app_command", "get_scene"] as const;
+    const h = harness({
+      runTurn: async (input) => {
+        expect(input.bindings?.map(({ name }) => name)).toEqual(tools);
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+      },
+    });
+    const { context } = h.newContext();
+    await h.owner.start(context, startRequest(TURN_A, { tools }));
+  });
+
+  it("passes null, array, string, and number tool inputs through like the legacy executor", async () => {
+    // The renderer's legacy dispatcher invokes this shared executor without input normalization.
+    const legacyGetScene = createReadExecutors({
+      getDb: () => {
+        throw new Error("unexpected DB read for an empty id");
+      },
+      getTreeState: () => ({
+        projectId: PROJECT_ID,
+        nodes: [],
+        activeSceneId: "scene-1",
+      }),
+      countTokens: (text: string) => text.length,
+    } as unknown as CoreReadContext).get_scene;
+    const readBindings = await import("./mastraTurnReadBindings.js");
+    const { bindings } = await readBindings.createTurnReadBindings({
+      backend: {
+        async dbExecute() {
+          return readAnswer();
+        },
+      } as unknown as NapiBackendLike,
+      identity: { senderId: 7, workspaceId: WORKSPACE } as never,
+      hooks: {},
+      request: {
+        ...startRequest(TURN_A, { tools: ["get_scene"] }),
+        tools: ["get_scene"],
+      },
+      projectId: PROJECT_ID,
+      currentSceneId: "scene-1",
+      tokenizer: createPerCodePointTokenizer(),
+      toolDefinitions: [{ name: "get_scene", description: "scene" }],
+    });
+    const mainGetScene = bindings[0]!;
+    for (const params of [null, [], "raw", 7]) {
+      const [main, legacy] = await Promise.allSettled([
+        mainGetScene.execute(params, {
+          toolCallId: "input-shape",
+          signal: new AbortController().signal,
+        }),
+        legacyGetScene(params as never),
+      ]);
+      expect(main.status).toBe(legacy.status);
+      if (main.status === "fulfilled" && legacy.status === "fulfilled") {
+        expect(main.value).toEqual({
+          text:
+            legacy.value.content == null
+              ? legacy.value.summary || "No result (not found)."
+              : JSON.stringify(legacy.value.content),
+          tokensUsed: legacy.value.tokensUsed,
+          summary: legacy.value.summary,
+        });
+      } else if (main.status === "rejected" && legacy.status === "rejected") {
+        expect((main.reason as Error).message).toBe(
+          (legacy.reason as Error).message,
+        );
+      }
+    }
+  });
+
+  it("does not let a non-object get_codex_entry input throw in the injected-entry shortcut", async () => {
+    const h = harness({
+      responses: [
+        {
+          blocks: [
+            {
+              type: "tool_use",
+              id: "injected-null",
+              name: "get_codex_entry",
+              input: null as unknown as Record<string, unknown>,
+            },
+          ],
+          stopReason: "tool_use",
+        },
+        {
+          blocks: [{ type: "text", content: "Done." }],
+          stopReason: "end_turn",
+        },
+      ],
+      runTurn: driveCoreReadOwnerLoop,
+    });
+    const { context } = h.newContext();
+    const result = completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, {
+          fullyInjectedIds: ["injected-entry"],
+          tools: ["get_codex_entry"],
+        }),
+      ),
+    );
+
+    expect(result.loopResult?.stoppedReason).toBe("completed");
+    expect(h.sends[1]?.args.messages).toContainEqual({
+      role: "tool_result",
+      toolUseId: "injected-null",
+      content: "No id provided",
+      isError: false,
+    });
+  });
+
+  it("drops a read result when user Stop arrives after execution without recording or finishing it", async () => {
+    let stop = (): void => undefined;
+    let executions = 0;
+    const h = harness({
+      responses: [
+        {
+          blocks: [
+            {
+              type: "tool_use",
+              id: "stop-after-read",
+              name: "get_scene",
+              input: {},
+            },
+          ],
+          stopReason: "tool_use",
+        },
+      ],
+      readDbExecute: mainReadFixture("Scene"),
+      runTurn: async (input) => {
+        const bindings = input.bindings?.map((binding) =>
+          binding.name === "get_scene"
+            ? {
+                ...binding,
+                async execute(
+                  args: unknown,
+                  ctx: {
+                    toolCallId: string;
+                    signal: AbortSignal;
+                  },
+                ) {
+                  executions += 1;
+                  const result = await binding.execute(args, ctx);
+                  stop();
+                  return result;
+                },
+              }
+            : binding,
+        );
+        await driveCoreReadOwnerLoop({ ...input, bindings });
+      },
+    });
+    const { context } = h.newContext();
+    stop = () => h.owner.cancel(context, { turnId: TURN_A } as never);
+
+    const result = completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, { tools: ["get_scene"] }),
+      ),
+    );
+    const toolEvents = progressDeliveries
+      .map(
+        ([, , payload]) =>
+          (payload as { event: Record<string, unknown> }).event,
+      )
+      .filter((event) => event.kind === "tool");
+
+    expect(executions).toBe(1);
+    expect(result.loopResult).toMatchObject({
+      stoppedReason: "aborted",
+      toolCallRecords: [],
+      usage: { totalTokens: 0 },
+    });
+    expect(toolEvents.map(({ phase }) => phase)).toEqual(["started"]);
+    expect(h.sends).toHaveLength(1);
+    expect(JSON.stringify(h.sends)).not.toContain(
+      "Tool execution skipped because the turn stopped.",
+    );
+  });
+
+  it("rejects a tool at the execution boundary after the owner's limit removes its declaration", async () => {
+    const responses: AgentWireResponse[] = [
+      {
+        blocks: [
+          { type: "tool_use", id: "first-call", name: "get_scene", input: {} },
+        ],
+        stopReason: "tool_use",
+      },
+      {
+        blocks: [
+          {
+            type: "tool_use",
+            id: "after-limit-call",
+            name: "get_scene",
+            input: {},
+          },
+        ],
+        stopReason: "tool_use",
+      },
+      { blocks: [{ type: "text", content: "Done." }], stopReason: "end_turn" },
+    ];
+    const h = harness({
+      responses,
+      runTurn: async (input) => {
+        const binding = input.bindings?.find(
+          ({ name }) => name === "get_scene",
+        );
+        if (!binding) throw new Error("get_scene binding missing");
+        const execution = vi.spyOn(binding, "execute");
+        await driveCoreReadOwnerLoop(input, true);
+        expect(execution).toHaveBeenCalledTimes(1);
+      },
+    });
+    const { context } = h.newContext();
+    const result = completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, {
+          tools: ["get_scene"],
+          loop: { ...startRequest(TURN_A).loop, maxToolCalls: 1 },
+        }),
+      ),
+    );
+
+    expect(result.loopResult?.stoppedReason).toBe("limit_calls");
+    expect(
+      h.sends[2]?.args.messages.filter(
+        (message) => message.role === "tool_result",
+      ),
+    ).toContainEqual({
+      role: "tool_result",
+      toolUseId: "after-limit-call",
+      content: "Error: Tool not available this turn: get_scene",
+      isError: true,
+    });
+  });
+
+  it("short-circuits a fully injected entry with the legacy handler result", async () => {
+    const content = alreadyInjectedCodexEntryContent("injected-entry");
+    const legacy = {
+      name: "get_codex_entry",
+      content,
+      summary: ALREADY_INJECTED_CODEX_ENTRY_SUMMARY,
+      tokensUsed: JSON.stringify(content).length,
+    };
+    let toolQueriesAtRun = 0;
+    const toolQueryCount = (): number =>
+      h.dbQueries.filter(({ sql }) => sql !== CHAT_POLICY_SQL).length;
+    const h = harness({
+      responses: [
+        {
+          blocks: [
+            {
+              type: "tool_use",
+              id: "injected-call",
+              name: "get_codex_entry",
+              input: { id: "injected-entry" },
+            },
+          ],
+          stopReason: "tool_use",
+        },
+        {
+          blocks: [{ type: "text", content: "Done." }],
+          stopReason: "end_turn",
+        },
+      ],
+      runTurn: async (input) => {
+        toolQueriesAtRun = toolQueryCount();
+        await driveCoreReadOwnerLoop(input);
+      },
+    });
+    const { context } = h.newContext();
+    const result = completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, {
+          fullyInjectedIds: ["injected-entry"],
+          tools: ["get_codex_entry"],
+        }),
+      ),
+    );
+
+    expect(toolQueryCount()).toBe(toolQueriesAtRun);
+    expect(h.sends[1]?.args.messages).toContainEqual({
+      role: "tool_result",
+      toolUseId: "injected-call",
+      content: JSON.stringify(legacy.content),
+      isError: false,
+    });
+    expect(result.loopResult?.toolCallRecords).toEqual([
+      {
+        name: legacy.name,
+        params: { id: "injected-entry" },
+        resultSummary: legacy.summary,
+        tokensUsed: legacy.tokensUsed,
+      },
+    ]);
+  });
+
+  it("checks chat policy without loading read ports when request.tools is empty", async () => {
+    const h = harness({
+      runTurn: async (input) => {
+        expect(input.bindings).toEqual([]);
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+      },
+    });
+    const { context } = h.newContext();
+    completed(await h.owner.start(context, startRequest(TURN_A)));
+    expect(h.dbQueries.map(({ sql }) => sql)).toEqual([CHAT_POLICY_SQL]);
+    expect(h.readBindingLoads.count).toBe(0);
+  });
+
+  it("applies user Stop to an in-flight Main read without recording a tool error", async () => {
+    let readCallCount = 0;
+    const readStarted = deferred<void>();
+    const nativeRead = deferred<string>();
+    const h = harness({
+      responses: [responseWith("tool_use", "lookup", ["list_chapters"])],
+      runTurn: driveCoreReadOwnerLoop,
+      readDbExecute: async () => {
+        readCallCount += 1;
+        if (readCallCount === 3) {
+          readStarted.resolve();
+          return nativeRead.promise;
+        }
+        return readAnswer();
+      },
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["list_chapters"] }),
+    );
+    await readStarted.promise;
+    expect(h.owner.readsInFlight()).toBe(1);
+    expect(h.owner.cancel(context, { turnId: TURN_A })).toMatchObject({
+      status: "ok",
+      found: true,
+    });
+    nativeRead.resolve(readAnswer());
+    const result = completed(await started);
+    await flush();
+    expect(result.loopResult).toMatchObject({
+      stoppedReason: "aborted",
+      toolCallRecords: [],
+    });
+    const events = progressDeliveries.map(
+      ([, , payload]) => (payload as { event: Record<string, unknown> }).event,
+    );
+    expect(
+      events
+        .filter((event) => event.kind === "tool")
+        .map((event) => event.phase),
+    ).toEqual(["started"]);
+    expect(
+      events.filter(
+        (event) => event.kind === "stopped" && event.reason === "user-stop",
+      ),
+    ).toHaveLength(1);
+    expect(h.sends).toHaveLength(1);
+    expect(h.owner.readsInFlight()).toBe(0);
+  });
+
+  it("applies a forced abort to an in-flight Main read and ignores its late completion", async () => {
+    let readCallCount = 0;
+    const readStarted = deferred<void>();
+    const nativeRead = deferred<string>();
+    const h = harness({
+      responses: [responseWith("tool_use", "lookup", ["list_chapters"])],
+      runTurn: driveCoreReadOwnerLoop,
+      readDbExecute: async () => {
+        readCallCount += 1;
+        if (readCallCount === 3) {
+          readStarted.resolve();
+          return nativeRead.promise;
+        }
+        return readAnswer();
+      },
+    });
+    const { context, sender } = h.newContext();
+    const outcome = h.owner
+      .start(context, startRequest(TURN_A, { tools: ["list_chapters"] }))
+      .then(
+        () => "resolved",
+        (error: Error) => error.message,
+      );
+    await readStarted.promise;
+    expect(h.owner.readsInFlight()).toBe(1);
+    sender.emit("destroyed");
+    expect(await outcome).toMatch(/ABORTED: sender-gone/);
+    const eventCount = progressDeliveries.length;
+    nativeRead.resolve(readAnswer());
+    await flush();
+    expect(h.owner.readsInFlight()).toBe(0);
+    expect(progressDeliveries).toHaveLength(eventCount);
+  });
+
+  it("keeps typed Native hooks through a user Stop and drops the in-flight result", async () => {
+    const readStarted = deferred<void>();
+    const nativeRead = deferred<string>();
+    const h = harness({
+      responses: [
+        {
+          blocks: [
+            {
+              type: "tool_use",
+              id: "native-call",
+              name: "search_events",
+              input: { query: "arrival" },
+            },
+          ],
+          stopReason: "tool_use",
+        },
+      ],
+      nativeReadMethods: {
+        eventsSemanticSearch: async () => {
+          readStarted.resolve();
+          return nativeRead.promise;
+        },
+      },
+      runTurn: driveCoreReadOwnerLoop,
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["search_events"] }),
+    );
+    await readStarted.promise;
+    expect(h.owner.readsInFlight()).toBe(1);
+    expect(h.owner.cancel(context, { turnId: TURN_A })).toMatchObject({
+      status: "ok",
+      found: true,
+    });
+    nativeRead.resolve(JSON.stringify([]));
+    const result = completed(await started);
+
+    expect(result.loopResult).toMatchObject({
+      stoppedReason: "aborted",
+      toolCallRecords: [],
+    });
+    expect(h.owner.readsInFlight()).toBe(0);
+    const events = progressDeliveries.map(
+      ([, , payload]) => (payload as { event: Record<string, unknown> }).event,
+    );
+    expect(
+      events
+        .filter((event) => event.kind === "tool")
+        .map((event) => event.phase),
+    ).toEqual(["started"]);
+  });
+
+  it("keeps typed Native hooks through a forced abort and ignores the late result", async () => {
+    const readStarted = deferred<void>();
+    const nativeRead = deferred<string>();
+    const h = harness({
+      responses: [
+        {
+          blocks: [
+            {
+              type: "tool_use",
+              id: "native-call",
+              name: "search_events",
+              input: { query: "arrival" },
+            },
+          ],
+          stopReason: "tool_use",
+        },
+      ],
+      nativeReadMethods: {
+        eventsSemanticSearch: async () => {
+          readStarted.resolve();
+          return nativeRead.promise;
+        },
+      },
+      runTurn: driveCoreReadOwnerLoop,
+    });
+    const { context, sender } = h.newContext();
+    const outcome = h.owner
+      .start(context, startRequest(TURN_A, { tools: ["search_events"] }))
+      .then(
+        () => "resolved",
+        (error: Error) => error.message,
+      );
+    await readStarted.promise;
+    expect(h.owner.readsInFlight()).toBe(1);
+    sender.emit("destroyed");
+    expect(await outcome).toMatch(/ABORTED: sender-gone/);
+    expect(h.owner.readsInFlight()).toBe(1);
+    const eventCount = progressDeliveries.length;
+    nativeRead.resolve(JSON.stringify([]));
+    await flush();
+
+    expect(h.owner.readsInFlight()).toBe(0);
+    expect(progressDeliveries).toHaveLength(eventCount);
+    expect(h.terminalsOf()).toHaveLength(1);
+  });
+});
+
+describe("loop results (R2-b2)", () => {
+  it("matches legacy stop reasons, records, text, usage, and control-message position", async () => {
+    const cite = {
+      url: "https://example.test/source",
+      title: "source",
+      citedText: "quote",
+    };
+    const scenarios = [
+      {
+        name: "call cap counts an over-limit tool batch and suppresses final tool use",
+        responses: [
+          responseWith("tool_use", "first", ["get_scene", "search_events"], {
+            inputTokens: 2,
+            outputTokens: 3,
+            cost: 0.25,
+            citations: [cite],
+          }),
+          responseWith("tool_use", "last", ["get_scene"], {
+            inputTokens: 4,
+            outputTokens: 5,
+            cost: 0.75,
+            citations: [cite],
+            blocks: [
+              { type: "text", content: "last" },
+              { type: "thinking", content: "final thought", signature: "sig" },
+              {
+                type: "tool_use",
+                id: "tool-final",
+                name: "get_scene",
+                input: {},
+              },
+            ],
+          }),
+        ],
+        limits: { tokenBudget: 100, maxToolCalls: 1, maxUserQuestions: 8 },
+        tools: ["get_scene", "search_events"],
+        stoppedReason: "limit_calls",
+        control: "calls",
+      },
+      {
+        name: "question limit keeps priority when all three caps are reached",
+        responses: [
+          responseWith("tool_use", "question", ["ask_user", "get_scene"]),
+          responseWith("end_turn", "answered"),
+        ],
+        limits: { tokenBudget: 1, maxToolCalls: 1, maxUserQuestions: 1 },
+        tools: ["get_scene"],
+        stoppedReason: "limit_questions",
+        control: "questions",
+      },
+      {
+        name: "completed tool-result tokens select the token control",
+        responses: [
+          responseWith("tool_use", "lookup", ["get_scene"]),
+          responseWith("end_turn", "finished"),
+        ],
+        limits: { tokenBudget: 1, maxToolCalls: 8, maxUserQuestions: 8 },
+        tools: ["get_scene"],
+        stoppedReason: "limit_tokens",
+        control: "tokens",
+      },
+      {
+        name: "a tool-use block on a non-tool stop reason is ignored",
+        responses: [responseWith("end_turn", "text only", ["get_scene"])],
+        limits: { tokenBudget: 100, maxToolCalls: 8, maxUserQuestions: 8 },
+        tools: ["get_scene"],
+        stoppedReason: "completed",
+        control: null,
+      },
+      {
+        name: "a plain text-only answer completes",
+        responses: [responseWith("end_turn", "plain text")],
+        limits: { tokenBudget: 100, maxToolCalls: 8, maxUserQuestions: 8 },
+        tools: [],
+        stoppedReason: "completed",
+        control: null,
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      const h = harness({
+        responses: scenario.responses,
+        runTurn: driveOwnerLoop,
+      });
+      const { context } = h.newContext();
+      const ownerResult = completed(
+        await h.owner.start(
+          context,
+          startRequest(TURN_A, {
+            tools: scenario.tools as MastraAgentTurnStartRequest["tools"],
+            loop: { ...startRequest(TURN_A).loop, ...scenario.limits },
+          }),
+        ),
+      );
+      const ownerLoop = ownerResult.loopResult;
+      expect(ownerLoop, scenario.name).toBeDefined();
+      const legacy = await runLegacyLoop({
+        responses: scenario.responses,
+        ...scenario.limits,
+      });
+
+      expect(ownerLoop?.stoppedReason, scenario.name).toBe(
+        legacy.result.stoppedReason,
+      );
+      expect(ownerLoop?.stoppedReason, scenario.name).toBe(
+        scenario.stoppedReason,
+      );
+      expect(
+        ownerLoop?.toolCallRecords.map(({ name, params }) => ({
+          name,
+          params,
+        })),
+        scenario.name,
+      ).toEqual(
+        legacy.result.toolCallRecords.map(({ name, params }) => ({
+          name,
+          params,
+        })),
+      );
+      expect(ownerLoop?.finalText, scenario.name).toBe(
+        legacy.textChunks.join(""),
+      );
+      expect(ownerLoop?.usage, scenario.name).toEqual({
+        totalTokens: legacy.result.toolCallRecords.reduce(
+          (total, record) => total + record.tokensUsed,
+          0,
+        ),
+        tokensIn: legacy.result.tokensIn,
+        tokensOut: legacy.result.tokensOut,
+        cost: legacy.result.cost,
+      });
+      expect(ownerLoop?.citations, scenario.name).toEqual(
+        legacy.result.citations,
+      );
+      expect(ownerLoop?.finalThinkingBlocks, scenario.name).toEqual(
+        legacy.result.finalThinkingBlocks,
+      );
+      expect(h.sends, scenario.name).toHaveLength(legacy.sentMessages.length);
+      const ownerFinalMessages = h.sends
+        .at(-1)
+        ?.args.messages.filter((message) => message.role !== "system");
+      if (scenario.control === null) {
+        expect(
+          ownerFinalMessages?.some(
+            (message) =>
+              message.role === "user" &&
+              ["calls", "tokens", "questions"].includes(message.content),
+          ),
+        ).toBe(false);
+      } else {
+        const ownerControls = ownerFinalMessages?.filter(
+          (message) =>
+            message.role === "user" && message.content === scenario.control,
+        );
+        const legacyControls = legacy.sentMessages
+          .at(-1)
+          ?.filter(
+            (message): message is { role: string; content: string } =>
+              typeof message === "object" &&
+              message !== null &&
+              "role" in message &&
+              "content" in message,
+          )
+          .filter(
+            (message) =>
+              message.role === "user" && message.content === scenario.control,
+          );
+        expect(ownerControls, scenario.name).toHaveLength(1);
+        expect(
+          ownerFinalMessages?.findIndex(
+            (message) =>
+              message.role === "user" && message.content === scenario.control,
+          ),
+          scenario.name,
+        ).toBe(
+          legacy.sentMessages
+            .at(-1)
+            ?.findIndex(
+              (message) =>
+                typeof message === "object" &&
+                message !== null &&
+                "role" in message &&
+                "content" in message &&
+                message.role === "user" &&
+                message.content === scenario.control,
+            ),
+        );
+        expect(ownerFinalMessages?.at(-1), scenario.name).toMatchObject({
+          role: "user",
+          content: scenario.control,
+        });
+        expect(legacyControls, scenario.name).toHaveLength(1);
+        expect(legacy.sentMessages.at(-1)?.at(-1), scenario.name).toMatchObject(
+          {
+            role: "user",
+            content: scenario.control,
+          },
+        );
+      }
+    }
+  });
+
+  it("adds control once, then keeps later sends tool-free", async () => {
+    const declaredTools: AgentAuditRequest["tools"] = [
+      {
+        name: "get_scene",
+        description: "",
+        inputSchema: { type: "object", properties: {}, required: [] },
+      },
+    ];
+    const responses = [
+      responseWith("tool_use", "first", ["get_scene", "search_events"]),
+      responseWith("tool_use", "after control", ["get_scene"]),
+      responseWith("end_turn", "last"),
+    ];
+    const h = harness({
+      responses,
+      runTurn: async (input) => {
+        let messages: AgentAuditRequest["messages"] = [...input.messages];
+        const request = {
+          ...auditRequestFor(input, messages),
+          tools: declaredTools,
+        };
+        const { response } = await sendPreparedRequest(input, request, 0);
+        messages.push({ role: "assistant", content: textOf(response) });
+        messages.push({
+          role: "tool_result",
+          toolUseId: "used-1",
+          content: "result",
+        });
+        input.onToolResult?.({
+          toolCallId: "call-1",
+          tokens: 0,
+          toolName: "get_scene",
+          summary: "get_scene result",
+        });
+
+        const secondRequest = auditRequestFor(input, messages);
+        const second = await sendPreparedRequest(
+          input,
+          { ...secondRequest, tools: declaredTools },
+          1,
+        );
+        expect(h.sends[0]?.args.tools).toEqual(declaredTools);
+        expect(
+          second.prepared.messages.filter(
+            (message) => message.role === "user" && message.content === "calls",
+          ),
+        ).toHaveLength(1);
+        expect(second.prepared.tools).toEqual([]);
+        messages = second.prepared.messages.slice(1);
+
+        const third = await sendPreparedRequest(
+          input,
+          { ...auditRequestFor(input, messages), tools: declaredTools },
+          2,
+        );
+        expect(
+          third.prepared.messages.filter(
+            (message) => message.role === "user" && message.content === "calls",
+          ),
+        ).toHaveLength(1);
+        expect(third.prepared.tools).toEqual([]);
+      },
+    });
+    const { context } = h.newContext();
+    const result = completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, {
+          tools: ["get_scene", "search_events"],
+          loop: { ...startRequest(TURN_A).loop, maxToolCalls: 1 },
+        }),
+      ),
+    );
+    expect(result.loopResult?.stoppedReason).toBe("limit_calls");
+    expect(h.sends).toHaveLength(3);
+  });
+
+  it("reports a limit reached by the final response even when the runtime ends without another send", async () => {
+    const h = harness({
+      responses: [responseWith("tool_use", "lookup", ["get_scene"])],
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        input.onToolResult?.({
+          toolCallId: "call-1",
+          tokens: 1,
+          toolName: "get_scene",
+          summary: "get_scene result",
+        });
+      },
+    });
+    const { context } = h.newContext();
+    const result = completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, {
+          tools: ["get_scene"],
+          loop: { ...startRequest(TURN_A).loop, tokenBudget: 1 },
+        }),
+      ),
+    );
+
+    expect(result.loopResult).toMatchObject({
+      stoppedReason: "limit_tokens",
+      usage: { totalTokens: 1 },
+    });
+    expect(h.sends).toHaveLength(1);
+  });
+
+  it("rejects invalid tool-result tokens synchronously without changing loop state", async () => {
+    const invalidTokens = [Number.NaN, -1, 0.5, Number.POSITIVE_INFINITY];
+    const h = harness({
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        for (const tokens of invalidTokens) {
+          expect(() =>
+            input.onToolResult?.({
+              toolCallId: "call-1",
+              tokens,
+              toolName: "get_scene",
+              summary: "get_scene result",
+            }),
+          ).toThrow("MASTRA_AGENT_TOOL_RESULT_TOKENS_INVALID");
+        }
+        input.onToolResult?.({
+          toolCallId: "call-1",
+          tokens: 0,
+          toolName: "get_scene",
+          summary: "get_scene result",
+        });
+      },
+    });
+    const { context } = h.newContext();
+    const base = startRequest(TURN_A);
+    const result = completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, {
+          loop: { ...base.loop, tokenBudget: 1 },
+        }),
+      ),
+    );
+
+    expect(result.loopResult).toMatchObject({
+      stoppedReason: "completed",
+      usage: { totalTokens: 0 },
+    });
+  });
+
+  it("records a duplicate callback for one toolCallId only once", async () => {
+    const h = harness({
+      responses: [
+        {
+          blocks: [
+            {
+              type: "tool_use",
+              id: "duplicate-call",
+              name: "get_scene",
+              input: { id: "scene-1" },
+            },
+          ],
+          stopReason: "tool_use",
+        },
+      ],
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        input.onToolStart?.({
+          toolCallId: "duplicate-call",
+          toolName: "get_scene",
+        });
+        input.onToolResult?.({
+          toolCallId: "duplicate-call",
+          toolName: "get_scene",
+          tokens: 7,
+          summary: "first result",
+        });
+        input.onToolResult?.({
+          toolCallId: "duplicate-call",
+          toolName: "get_scene",
+          tokens: 11,
+          summary: "duplicate result",
+        });
+      },
+    });
+    const { context } = h.newContext();
+    const result = completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, { tools: ["get_scene"] }),
+      ),
+    );
+
+    expect(result.loopResult?.toolCallRecords).toEqual([
+      {
+        name: "get_scene",
+        params: { id: "scene-1" },
+        resultSummary: "first result",
+        tokensUsed: 7,
+      },
+    ]);
+    expect(result.loopResult?.usage.totalTokens).toBe(7);
+    const toolEvents = progressDeliveries
+      .map(
+        ([, , payload]) =>
+          (payload as { event: Record<string, unknown> }).event,
+      )
+      .filter((event) => event.kind === "tool");
+    expect(toolEvents.map((event) => event.phase)).toEqual([
+      "started",
+      "finished",
+    ]);
+  });
+});
+
 describe("re-entry and limits (DR-MP3-4)", () => {
   it("one turn per sender and chat session: a second is `busy`; another session of the same sender runs", async () => {
     const h = harness({ native: "hold" });
@@ -571,7 +3038,7 @@ describe("re-entry and limits (DR-MP3-4)", () => {
 });
 
 describe("user-stop (a cancel; DR-MP3-6)", () => {
-  it("before the dispatch: no send, one `execution.cancelled` terminal with no ambiguous mark, and the start ends as cancelled", async () => {
+  it("during the begin append: no accepted progress or send, one unambiguous cancellation, and a cancelled start", async () => {
     const h = harness({ native: "hold" });
     const { context } = h.newContext();
     // The append of the begin batch is held so the cancel lands before the dispatch.
@@ -587,6 +3054,7 @@ describe("user-stop (a cancel; DR-MP3-6)", () => {
     h.appendBehavior.hang.resolve();
     await expect(started).rejects.toThrow(/MASTRA_AGENT_TURN_CANCELLED/);
     expect(h.sends).toHaveLength(0);
+    expect(progressDeliveries).toEqual([]);
     expect(h.types()).toEqual([
       "execution.started",
       "request.prepared",
@@ -633,6 +3101,51 @@ describe("user-stop (a cancel; DR-MP3-6)", () => {
     h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
     completed(await started);
     expect(h.types()).toContain("execution.succeeded");
+  });
+
+  it("returns an aborted aggregate when Stop lands between sends", async () => {
+    const h = harness({
+      native: "hold",
+      runTurn: async (input) => {
+        const request = auditRequestFor(input);
+        await sendPreparedRequest(input, request, 0);
+        await sendPreparedRequest(input, request, 1);
+      },
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(context, startRequest(TURN_A));
+    started.catch(() => undefined);
+    await flush();
+    expect(h.sends).toHaveLength(1);
+    expect(h.owner.cancel(context, { turnId: TURN_A })).toMatchObject({
+      status: "ok",
+      found: true,
+    });
+    const partial = responseWith("tool_use", "partial", ["get_scene"]);
+    h.nativeSends[0]!.resolve(JSON.stringify(partial));
+
+    const result = completed(await started);
+    expect(result.response).toEqual(partial);
+    expect(result.loopResult).toMatchObject({
+      stoppedReason: "aborted",
+      finalText: "partial",
+    });
+    expect(h.sends).toHaveLength(1);
+    expect(
+      h.types().filter((type) => type === "request.prepared"),
+    ).toHaveLength(1);
+    expect(
+      h.types().filter((type) => type === "execution.started"),
+    ).toHaveLength(1);
+    expect(h.terminalsOf()).toHaveLength(1);
+    expect(
+      progressDeliveries
+        .map(
+          ([, , payload]) =>
+            (payload as { event?: { kind?: string } }).event?.kind,
+        )
+        .filter((kind) => kind === "stopped"),
+    ).toHaveLength(1);
   });
 
   it("only the sender that started a turn (in its own window) can stop it", async () => {
@@ -826,7 +3339,16 @@ describe("restricted: the egress participant (DR-MP3-11)", () => {
   });
 
   it("a terminal that cannot be written fails the quiesce (the activation fails closed)", async () => {
-    const h = harness({ native: "hold" });
+    const held = deferred<string>();
+    const memoryOwner = new MemoryRuntimeOwner({
+      memoryMessageWrite: () => held.promise,
+    } as unknown as NativeMemoryBackend);
+    const wait = vi.spyOn(memoryOwner, "waitForIdle");
+    const pending = memoryOwner.withTurn(
+      () => {},
+      (backend) => backend.memoryMessageWrite({}),
+    );
+    const h = harness({ native: "hold", memoryOwner });
     const c = h.newContext();
     const started = h.owner.start(c.context, startRequest(TURN_A));
     started.catch(() => undefined);
@@ -835,6 +3357,12 @@ describe("restricted: the egress participant (DR-MP3-11)", () => {
     await expect(
       h.owner.quiesceForProfileEgress({ abortNativeInFlight: () => true }),
     ).rejects.toThrow();
+    // Terminal failure releases the quiesce's wait, not the Native command.
+    await expect(wait.mock.results[0]!.value.settled).resolves.toBeUndefined();
+    expect(memoryOwner.inFlight).toBe(1);
+    held.resolve("late");
+    await expect(pending).rejects.toThrow("ADAPTER_CLOSED");
+    expect(memoryOwner.inFlight).toBe(0);
   });
 
   it("the profile gate's own state also stops a send: a turn that began is ended at the send", async () => {
@@ -851,6 +3379,413 @@ describe("restricted: the egress participant (DR-MP3-11)", () => {
     h.appendBehavior.hang.resolve();
     expect(await outcome).toMatch(/ABORTED: restricted/);
     expect(h.sends).toHaveLength(0);
+  });
+});
+
+describe("workspace lifecycle with the optional M participant", () => {
+  function memoryRun() {
+    let running = true;
+    return {
+      memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+      memoryRunRecorder: {
+        resolveMastraMemoryRun: () => (running ? "trusted-run" : undefined),
+      },
+      revoke: () => {
+        running = false;
+      },
+    };
+  }
+
+  it.each(["prepare", "policy", "send", "reply", "issuer"] as const)(
+    "stops a superseded M turn at the %s boundary",
+    async (phase) => {
+      const memory = memoryRun();
+      const activate = vi.fn();
+      const stage = vi.fn();
+      const responseConsumed = vi.fn();
+      const issueWriteCapabilities: NonNullable<
+        MastraTurnOwnerOptions["issueWriteCapabilities"]
+      > = vi.fn(async (sender, args, response, backend, identity, defer) => {
+        const issued = await issueAgentAuthorityCapabilitiesForSender(
+          sender,
+          args as never,
+          response,
+          backend,
+          identity as never,
+          (publish) => {
+            stage();
+            defer!(() => {
+              activate();
+              publish();
+            });
+          },
+        );
+        if (phase === "issuer") await Promise.resolve().then(memory.revoke);
+        return issued;
+      });
+      const h = harness({
+        ...memory,
+        native: phase === "reply" ? "hold" : "immediate",
+        responses: [
+          {
+            blocks: [
+              {
+                type: "tool_use",
+                id: "cap",
+                name: "create_foreshadow",
+                input: { title: "Clue" },
+              },
+            ],
+            stopReason: "tool_use",
+          },
+        ],
+        issueWriteCapabilities,
+        policyDbExecute: async () => {
+          if (phase === "policy") await Promise.resolve().then(memory.revoke);
+          return readAnswer([{ ai_policy: FULL_AI_POLICY_JSON }]);
+        },
+        runTurn: async (input) => {
+          if (phase === "prepare") memory.revoke();
+          await sendPreparedRequest(
+            {
+              ...input,
+              send: async (...args) => {
+                if (phase === "send")
+                  await Promise.resolve().then(memory.revoke);
+                return input.send(...args);
+              },
+            },
+            auditRequestFor(input),
+            0,
+          );
+          responseConsumed();
+        },
+      });
+      const result = h.owner.start(
+        h.newContext().context,
+        startRequest(TURN_A),
+      );
+      const refusal = expect(result).rejects.toThrow(
+        "MASTRA_MEMORY_RUN_MISMATCH",
+      );
+      if (phase === "reply") {
+        await vi.waitFor(() => expect(h.nativeSends).toHaveLength(1));
+        memory.revoke();
+        h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
+      }
+      await refusal;
+      expect(h.sends).toHaveLength(
+        phase === "reply" || phase === "issuer" ? 1 : 0,
+      );
+      expect(issueWriteCapabilities).toHaveBeenCalledTimes(
+        phase === "issuer" ? 1 : 0,
+      );
+      expect(stage).toHaveBeenCalledTimes(phase === "issuer" ? 1 : 0);
+      expect(activate).not.toHaveBeenCalled();
+      expect(responseConsumed).not.toHaveBeenCalled();
+      if (phase === "prepare") expect(h.dbQueries).toHaveLength(0);
+    },
+  );
+
+  it("keeps the Native writer closed when M changes during capability binding", async () => {
+    const memory = memoryRun();
+    const write = vi.fn();
+    const tool = {
+      type: "tool_use",
+      id: "write-call",
+      name: "create_foreshadow",
+      input: { title: "clue" },
+    } as const;
+    const bindWriteCapability = vi.fn(
+      async (_command: string, payload: CommandArgs) => {
+        await Promise.resolve().then(memory.revoke);
+        return payload;
+      },
+    );
+    const h = harness({
+      ...memory,
+      responses: [{ blocks: [tool], stopReason: "tool_use" }],
+      issueWriteCapabilities: (
+        sender,
+        args,
+        response,
+        backend,
+        identity,
+        defer,
+      ) =>
+        issueAgentAuthorityCapabilitiesForSender(
+          sender,
+          args as never,
+          response,
+          backend,
+          identity as never,
+          defer,
+        ),
+      agentAuthorityRequestId,
+      bindWriteCapability,
+      nativeWriterMethods: { agentForeshadowCreate: write },
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        await input
+          .bindings!.find((binding) => binding.name === tool.name)!
+          .execute(tool.input, {
+            toolCallId: tool.id,
+            signal: input.signal,
+          });
+      },
+    });
+    await expect(
+      h.owner.start(
+        h.newContext().context,
+        startRequest(TURN_A, { tools: [tool.name] }),
+      ),
+    ).rejects.toThrow("MASTRA_MEMORY_RUN_MISMATCH");
+    expect(bindWriteCapability).toHaveBeenCalledOnce();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("accepts the pending question while its M run is waiting for the user", async () => {
+    let waiting = false;
+    const session = await startPendingUiQuestion("ask_user", ASK_USER_ARGS, {
+      memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+      memoryRunRecorder: {
+        resolveMastraMemoryRun: (_key, allowed) =>
+          !waiting || allowed === "waiting_user" ? "trusted-run" : undefined,
+      },
+    });
+    waiting = true;
+    const resumed = session.pending.then((result) => {
+      waiting = false;
+      return result;
+    });
+    const answer = answerForQuestion(session.question);
+    await expect(
+      session.h.owner.answer(session.context, answer),
+    ).resolves.toMatchObject({ status: "accepted" });
+    await expect(resumed).resolves.toEqual(answer.result);
+    await session.start;
+  });
+
+  it("does not deliver a UI request when M changes during its policy read", async () => {
+    const memory = memoryRun();
+    const sendQuestion = vi.fn(() => true);
+    const h = harness({
+      ...memory,
+      sendQuestion,
+      policyDbExecute: async () => {
+        await Promise.resolve().then(memory.revoke);
+        return readAnswer([{ ai_policy: FULL_AI_POLICY_JSON }]);
+      },
+      runTurn: async () => {
+        await h.owner.requestUiTool(TURN_A, "ui-call", "get_ui_state", {});
+      },
+    });
+    await expect(
+      h.owner.start(h.newContext().context, startRequest(TURN_A)),
+    ).rejects.toThrow("MASTRA_MEMORY_RUN_MISMATCH");
+    expect(sendQuestion).not.toHaveBeenCalled();
+    expect(h.sends).toHaveLength(0);
+  });
+
+  it("uses only the recorder's Run for this turn and rejects a scope that outlives it", async () => {
+    const memoryStepPersist = vi.fn();
+    const memoryOwner = new MemoryRuntimeOwner({
+      memoryStepPersist,
+    } as unknown as NativeMemoryBackend);
+    let currentRun: string | undefined = "trusted-run";
+    const resolveMastraMemoryRun = vi.fn(() => currentRun);
+    const h = harness({
+      memoryOwner,
+      memoryRunRecorder: { resolveMastraMemoryRun },
+      runTurn: async (input) => {
+        expect(input.memory?.durableRun).toEqual({
+          runId: "trusted-run",
+          turnId: TURN_A,
+        });
+        currentRun = "later-run";
+        await input.memory!.backend.memoryStepPersist({} as never);
+      },
+    });
+    const c = h.newContext();
+    const request = startRequest(TURN_A);
+    await expect(h.owner.start(c.context, request)).rejects.toThrow(
+      "MASTRA_MEMORY_RUN_MISMATCH",
+    );
+    expect(resolveMastraMemoryRun).toHaveBeenCalledWith({
+      senderId: c.context.sender.id,
+      operationId: TURN_A,
+      projectId: request.projectId,
+      chatSessionId: request.chatSessionId,
+      assistantMessageId: request.chatMessageId,
+    });
+    currentRun = undefined;
+    await expect(h.owner.start(c.context, request)).rejects.toThrow(
+      "MASTRA_MEMORY_RUN_MISMATCH",
+    );
+    expect(memoryStepPersist).not.toHaveBeenCalled();
+    expect(h.sends).toHaveLength(0);
+  });
+
+  it.each(["switch", "profile", "quit"] as const)(
+    "refuses old commands and waits for Native on %s",
+    async (cause) => {
+      const held = deferred<string>();
+      const started = deferred<ScopedMemoryBackend>();
+      const memoryRead = vi.fn(() => held.promise);
+      const memoryWrite = vi.fn();
+      const memoryOwner = new MemoryRuntimeOwner({
+        memoryResourceRead: memoryRead,
+        memoryMessageWrite: memoryWrite,
+      } as unknown as NativeMemoryBackend);
+      const lateRead = deferred<unknown>();
+      const h = harness({
+        memoryOwner,
+        runTurn: async (input) => {
+          const memory = input.memory!;
+          started.resolve(memory.backend);
+          await memory.backend
+            .memoryResourceRead({
+              operation: "get",
+              projectId: memory.projectId,
+            })
+            .then(lateRead.resolve, lateRead.resolve);
+        },
+      });
+      const first = h.newContext();
+      const outcome = h.owner
+        .start(first.context, startRequest(TURN_A))
+        .catch((e: Error) => e);
+      const old = await started.promise;
+      expect(memoryRead).toHaveBeenCalledOnce();
+      const transition =
+        cause === "switch"
+          ? h.owner.quiesceForWorkspaceSwitch()
+          : cause === "profile"
+            ? h.owner.quiesceForProfileEgress()
+            : h.owner.shutdown();
+      let settled = false;
+      void transition.then(() => {
+        settled = true;
+      });
+      await expect(old.memoryMessageWrite({})).rejects.toThrow(
+        "ADAPTER_CLOSED",
+      );
+      expect(memoryWrite).not.toHaveBeenCalled();
+      expect(settled).toBe(false);
+      expect(memoryOwner.inFlight).toBe(1);
+      held.resolve("old workspace result");
+      expect(await lateRead.promise).toEqual(new Error("ADAPTER_CLOSED"));
+      const lease = await transition;
+      expect(await outcome).toBeInstanceOf(Error);
+      expect(memoryOwner.inFlight).toBe(0);
+      expect(memoryOwner.accepting).toBe(false);
+      if (lease) {
+        await lease.resume(true);
+        expect(memoryOwner.accepting).toBe(true);
+        await expect(old.memoryMessageWrite({})).rejects.toThrow(
+          "ADAPTER_CLOSED",
+        );
+      }
+    },
+  );
+
+  it("checks the workspace binding of an outstanding Native call after the SDK turn returns", async () => {
+    const held = deferred<string>();
+    const nativeResult = deferred<unknown>();
+    const nativeRead = vi.fn(() => held.promise);
+    const memoryOwner = new MemoryRuntimeOwner({
+      memoryThreadRead: nativeRead,
+    } as unknown as NativeMemoryBackend);
+    const h = harness({
+      native: "immediate",
+      memoryOwner,
+      runTurn: async (input) => {
+        void input
+          .memory!.backend.memoryThreadRead({})
+          .then(nativeResult.resolve, nativeResult.resolve);
+        await driveOwnerLoop(input);
+      },
+    });
+    const old = h.newContext();
+    completed(await h.owner.start(old.context, startRequest(TURN_A)));
+    expect(h.owner.activeTurnCount()).toBe(0);
+    h.owner.handleBackendEvent("workspace:lifecycle-state", {});
+    expect(memoryOwner.accepting).toBe(true);
+    h.issued.delete(old.identity);
+    h.owner.handleBackendEvent("workspace:opened", {});
+    const fresh = h.newContext();
+    expect(
+      refusalReason(await h.owner.start(fresh.context, startRequest(uuid()))),
+    ).toBe("busy");
+    expect(nativeRead).toHaveBeenCalledOnce();
+    held.resolve("old");
+    expect(await nativeResult.promise).toEqual(new Error("ADAPTER_CLOSED"));
+    expect(memoryOwner.accepting).toBe(true);
+  });
+
+  it("refuses a Native write when the profile becomes restricted before the participant runs", async () => {
+    const ready = deferred<void>();
+    const proceed = deferred<void>();
+    const memoryWrite = vi.fn();
+    const memoryOwner = new MemoryRuntimeOwner({
+      memoryMessageWrite: memoryWrite,
+    } as unknown as NativeMemoryBackend);
+    const h = harness({
+      memoryOwner,
+      runTurn: async (input) => {
+        ready.resolve();
+        await proceed.promise;
+        await input.memory!.backend.memoryMessageWrite({});
+      },
+    });
+    const turn = h.owner
+      .start(h.newContext().context, startRequest(TURN_A))
+      .catch((e: Error) => e);
+    await ready.promise;
+    h.profile.restricted = true;
+    proceed.resolve();
+    expect(await turn).toBeInstanceOf(Error);
+    expect(memoryWrite).not.toHaveBeenCalled();
+    expect(memoryOwner.inFlight).toBe(0);
+  });
+
+  it("keeps the next M turn closed after the existing switch bound until Native settles", async () => {
+    vi.useFakeTimers();
+    const held = deferred<string>();
+    const memoryRead = vi
+      .fn()
+      .mockReturnValueOnce(held.promise)
+      .mockResolvedValue("new");
+    const memoryOwner = new MemoryRuntimeOwner({
+      memoryResourceRead: memoryRead,
+    } as unknown as NativeMemoryBackend);
+    const h = harness({
+      memoryOwner,
+      native: "immediate",
+      runTurn: async (input) => {
+        await input.memory!.backend.memoryResourceRead({});
+        await driveOwnerLoop(input);
+      },
+    });
+    const c = h.newContext();
+    const first = h.owner
+      .start(c.context, startRequest(TURN_A))
+      .catch((e: Error) => e);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(memoryRead).toHaveBeenCalledTimes(1);
+    const switching = h.owner.quiesceForWorkspaceSwitch();
+    await vi.advanceTimersByTimeAsync(MASTRA_TURN_FORCED_BOUND_MS);
+    await (await switching).resume(true);
+    expect(
+      refusalReason(await h.owner.start(c.context, startRequest(uuid()))),
+    ).toBe("busy");
+    expect(memoryRead).toHaveBeenCalledTimes(1);
+    held.resolve("old");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await first).toBeInstanceOf(Error);
+    completed(await h.owner.start(c.context, startRequest(uuid())));
+    expect(memoryRead).toHaveBeenCalledTimes(2);
+    expect(h.sends).toHaveLength(1);
   });
 });
 
@@ -893,6 +3828,16 @@ describe("workspace switch: the owner's lease (DR-MP3-12)", () => {
     const c = h.newContext();
     await first.resume(false);
     expect(
+      refusalReason(
+        await h.owner.start(
+          c.context,
+          startRequest(uuid(), {
+            messages: [{ role: "user", content: "no system" }],
+          }),
+        ),
+      ),
+    ).toBe("unsupported");
+    expect(
       refusalReason(await h.owner.start(c.context, startRequest(uuid()))),
     ).toBe("busy");
     await second.resume(true);
@@ -922,7 +3867,7 @@ describe("workspace switch: the owner's lease (DR-MP3-12)", () => {
     await (await lease).resume(false);
     expect(
       h.logs.some((m) =>
-        /terminals not written within the switch bound/.test(m),
+        /terminals or reads not settled within the switch bound/.test(m),
       ),
     ).toBe(true);
     h.appendBehavior.hang.resolve();
@@ -1214,7 +4159,7 @@ describe("restricted: the real activation (stage 3 of the egress gate)", () => {
     restricted: false,
     handlesInvalidated: false,
     inFlightStopped: true,
-    sqlPolicy: nativeSqlPolicyV2(),
+    sqlPolicy: nativeSqlPolicyV3(),
   };
   const RESTRICTED = {
     ...UNRESTRICTED,
@@ -1367,5 +4312,2124 @@ describe("restricted: the real activation (stage 3 of the egress gate)", () => {
     });
     expect(gate.unavailable).toBe(true);
     h.appendBehavior.hang.resolve();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// MP-4b PR-2: the read lifecycle (DR-MP4-5, threat model W11). No tool is
+// connected: the tests put the real `runNativeRead` of PR-1 between a fake
+// Native read and the hooks the owner hands out for an attached turn.
+// ---------------------------------------------------------------------------
+
+describe("read lifecycle: the hooks, the count and the waits (DR-MP4-5)", () => {
+  /** A turn held in Native (so it stays attached), and its read hooks. */
+  async function heldTurn(overrides: Parameters<typeof harness>[0] = {}) {
+    const h = harness({ native: "hold", ...overrides });
+    const c = h.newContext();
+    const started = h.owner.start(c.context, startRequest(TURN_A));
+    const outcome = started.then(
+      () => "resolved",
+      (error: Error) => error.message,
+    );
+    await flush();
+    const hooks = h.owner.readHooks(TURN_A);
+    expect(hooks).not.toBeNull();
+    return { h, c, started, outcome, hooks: hooks! };
+  }
+
+  /** One read through PR-1's runner; `native` is the call's own promise. */
+  function read(
+    hooks: NonNullable<ReturnType<MastraTurnOwner["readHooks"]>>,
+    native: Deferred<string>,
+    timeoutMs: number | null = null,
+  ) {
+    const call = vi.fn(() => native.promise);
+    const result = runNativeRead(call, {
+      command: "db_execute",
+      timeoutMs,
+      hooks,
+    }).then(
+      (value) => ({ ok: true as const, value }),
+      (error: Error) => ({ ok: false as const, error }),
+    );
+    return { call, result };
+  }
+
+  it("an unknown turn has no hooks, and with no read the count is 0", async () => {
+    const h = harness();
+    expect(h.owner.readHooks(TURN_A)).toBeNull();
+    expect(h.owner.readsInFlight()).toBe(0);
+  });
+
+  it("counts a read from the send to Native's settle, and goes back to 0", async () => {
+    const { h, hooks, started } = await heldTurn();
+    const native = deferred<string>();
+    const { call, result } = read(hooks, native);
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(h.owner.readsInFlight()).toBe(1);
+    native.resolve("rows");
+    expect(await result).toEqual({ ok: true, value: "rows" });
+    await flush();
+    expect(h.owner.readsInFlight()).toBe(0);
+    for (const hold of h.nativeSends) hold.resolve(JSON.stringify(RESPONSE));
+    completed(await started);
+    expect(h.owner.slotsInUse()).toBe(0);
+  });
+
+  it("a failed read settles the count too", async () => {
+    const { h, hooks, started } = await heldTurn();
+    const native = deferred<string>();
+    const { result } = read(hooks, native);
+    native.reject(new Error("native failed"));
+    expect(await result).toMatchObject({ ok: false });
+    await flush();
+    expect(h.owner.readsInFlight()).toBe(0);
+    for (const hold of h.nativeSends) hold.resolve(JSON.stringify(RESPONSE));
+    await started;
+  });
+
+  it("the slot of an ended turn is held until the read settles", async () => {
+    const { h, hooks, started } = await heldTurn();
+    const native = deferred<string>();
+    const { result } = read(hooks, native);
+    for (const hold of h.nativeSends) hold.resolve(JSON.stringify(RESPONSE));
+    completed(await started);
+    expect(h.owner.activeTurnCount()).toBe(0);
+    expect(h.owner.slotsInUse()).toBe(1);
+    native.resolve("rows");
+    // The turn has ended: the answer is dropped, not returned.
+    expect(await result).toMatchObject({
+      ok: false,
+      error: { message: expect.stringMatching(/READ_AFTER_END/) },
+    });
+    await flush();
+    expect(h.owner.slotsInUse()).toBe(0);
+    expect(h.owner.readsInFlight()).toBe(0);
+  });
+
+  it("a read of a turn that has ended is refused before Native is called", async () => {
+    const { h, hooks, started } = await heldTurn();
+    for (const hold of h.nativeSends) hold.resolve(JSON.stringify(RESPONSE));
+    completed(await started);
+    const { call, result } = read(hooks, deferred<string>());
+    expect(await result).toMatchObject({ ok: false });
+    expect(call).not.toHaveBeenCalled();
+    expect(h.owner.readsInFlight()).toBe(0);
+  });
+
+  describe("assertLive: the same conditions as a send", () => {
+    it("after a forced abort the read throws before Native is called", async () => {
+      const { h, hooks, outcome } = await heldTurn();
+      const lease = await h.owner.quiesceForWorkspaceSwitch();
+      expect(await outcome).toMatch(/ABORTED: workspace-switch/);
+      const { call, result } = read(hooks, deferred<string>());
+      expect(await result).toMatchObject({
+        ok: false,
+        error: { message: expect.stringMatching(/ABORTED: workspace-switch/) },
+      });
+      expect(call).not.toHaveBeenCalled();
+      expect(h.owner.readsInFlight()).toBe(0);
+      await lease.resume(false);
+    });
+
+    it("the three states of the profile close it, and the turn is aborted as restricted", async () => {
+      for (const state of [
+        "restricted",
+        "unavailable",
+        "activating",
+      ] as const) {
+        const { h, hooks, outcome } = await heldTurn();
+        h.profile[state] = true;
+        const { call, result } = read(hooks, deferred<string>());
+        expect(await result).toMatchObject({
+          ok: false,
+          error: { message: expect.stringMatching(/ABORTED: restricted/) },
+        });
+        expect(call).not.toHaveBeenCalled();
+        expect(await outcome).toMatch(/ABORTED: restricted/);
+        nextTurn = 0;
+      }
+    });
+
+    it("an identity Main no longer issues, or a destroyed sender, closes it", async () => {
+      const revoked = await heldTurn();
+      revoked.h.issued.delete(revoked.c.identity);
+      const first = read(revoked.hooks, deferred<string>());
+      expect(await first.result).toMatchObject({
+        ok: false,
+        error: { message: expect.stringMatching(/ABORTED: workspace-switch/) },
+      });
+      expect(first.call).not.toHaveBeenCalled();
+
+      nextTurn = 0;
+      const gone = await heldTurn();
+      gone.c.sender.destroyed = true;
+      const second = read(gone.hooks, deferred<string>());
+      expect(await second.result).toMatchObject({
+        ok: false,
+        error: { message: expect.stringMatching(/ABORTED: sender-gone/) },
+      });
+      expect(second.call).not.toHaveBeenCalled();
+    });
+
+    it("a stop the user asked for closes it too (as for a send)", async () => {
+      const { h, c, hooks } = await heldTurn();
+      h.owner.cancel(c.context, { turnId: TURN_A } as never);
+      const { call, result } = read(hooks, deferred<string>());
+      expect(await result).toMatchObject({ ok: false });
+      expect(call).not.toHaveBeenCalled();
+    });
+
+    it("re-checks after the await: a forced abort while Native answers drops the result", async () => {
+      const { h, hooks, outcome } = await heldTurn();
+      const native = deferred<string>();
+      const { result } = read(hooks, native);
+      const lease = h.owner.quiesceForWorkspaceSwitch();
+      native.resolve("rows");
+      expect(await result).toMatchObject({
+        ok: false,
+        error: { message: expect.stringMatching(/ABORTED: workspace-switch/) },
+      });
+      expect(await outcome).toMatch(/ABORTED: workspace-switch/);
+      await (await lease).resume(false);
+    });
+  });
+
+  describe("the waits count the reads (one bound, no new value)", () => {
+    it("a workspace switch's lease waits for a read Native still holds, then returns", async () => {
+      const { h, hooks } = await heldTurn();
+      const native = deferred<string>();
+      const { result } = read(hooks, native);
+      let leased = false;
+      const lease = h.owner.quiesceForWorkspaceSwitch().then((value) => {
+        leased = true;
+        return value;
+      });
+      await flush();
+      // The terminal is written; only the read holds the lease.
+      expect(h.terminalsOf()).toHaveLength(1);
+      expect(leased).toBe(false);
+      native.resolve("rows");
+      await result;
+      await (await lease).resume(false);
+      expect(leased).toBe(true);
+      expect(h.owner.readsInFlight()).toBe(0);
+    });
+
+    it(`is cut by the forced bound (${MASTRA_TURN_FORCED_BOUND_MS} ms); the count stays until Native settles`, async () => {
+      vi.useFakeTimers();
+      const { h, hooks } = await heldTurn({
+        forcedBoundMs: MASTRA_TURN_FORCED_BOUND_MS,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const native = deferred<string>();
+      const { result } = read(hooks, native);
+      let leased = false;
+      const lease = h.owner.quiesceForWorkspaceSwitch().then((value) => {
+        leased = true;
+        return value;
+      });
+      await vi.advanceTimersByTimeAsync(MASTRA_TURN_FORCED_BOUND_MS - 1);
+      expect(leased).toBe(false);
+      await vi.advanceTimersByTimeAsync(2);
+      expect(leased).toBe(true);
+      expect(
+        h.logs.some((m) =>
+          /terminals or reads not settled within the switch bound/.test(m),
+        ),
+      ).toBe(true);
+      // Not stopped, only no longer waited for.
+      expect(h.owner.readsInFlight()).toBe(1);
+      expect(h.owner.slotsInUse()).toBeGreaterThan(0);
+      await (await lease).resume(false);
+      native.resolve("rows");
+      await result;
+      expect(h.owner.readsInFlight()).toBe(0);
+    });
+
+    it("quit waits for a read Native still holds", async () => {
+      const { h, hooks } = await heldTurn();
+      const native = deferred<string>();
+      const { result } = read(hooks, native);
+      let done = false;
+      const quit = h.owner.shutdown().then(() => {
+        done = true;
+      });
+      await flush();
+      expect(h.terminalsOf()).toHaveLength(1);
+      expect(done).toBe(false);
+      native.resolve("rows");
+      await result;
+      await quit;
+      expect(done).toBe(true);
+    });
+
+    it(`quit is cut by T_quit (${MASTRA_TURN_QUIT_BOUND_MS} ms) and never rejects`, async () => {
+      vi.useFakeTimers();
+      const { h, hooks } = await heldTurn({
+        quitBoundMs: MASTRA_TURN_QUIT_BOUND_MS,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const native = deferred<string>();
+      read(hooks, native);
+      let done = false;
+      const quit = h.owner.shutdown().then(() => {
+        done = true;
+      });
+      await vi.advanceTimersByTimeAsync(MASTRA_TURN_QUIT_BOUND_MS - 1);
+      expect(done).toBe(false);
+      await vi.advanceTimersByTimeAsync(2);
+      await quit;
+      expect(done).toBe(true);
+      expect(h.owner.readsInFlight()).toBe(1);
+    });
+
+    it("the restricted quiesce waits for a read Native still holds (inside the gate's own bound)", async () => {
+      const { h, hooks } = await heldTurn();
+      const native = deferred<string>();
+      const { result } = read(hooks, native);
+      const abortNativeInFlight = vi.fn(() => true);
+      let done = false;
+      const quiesce = h.owner
+        .quiesceForProfileEgress({ abortNativeInFlight })
+        .then(() => {
+          done = true;
+        });
+      await flush();
+      expect(done).toBe(false);
+      native.resolve("rows");
+      await result;
+      await quiesce;
+      expect(done).toBe(true);
+      // Native's stop request is for the AI in flight: the held send asks for
+      // it, the read does not add a second one.
+      expect(abortNativeInFlight).toHaveBeenCalledTimes(1);
+    });
+
+    it("a turn a forced abort detached, whose terminal is written, is still waited for while its read is in Native", async () => {
+      const { h, c, hooks } = await heldTurn();
+      const native = deferred<string>();
+      const { result } = read(hooks, native);
+      c.sender.emit("destroyed");
+      await flush();
+      // The caller left, and the terminal is on the old workspace already.
+      expect(h.owner.activeTurnCount()).toBe(0);
+      expect(h.terminalsOf()).toHaveLength(1);
+      let leased = false;
+      const lease = h.owner.quiesceForWorkspaceSwitch().then((value) => {
+        leased = true;
+        return value;
+      });
+      let quitDone = false;
+      const quit = h.owner.shutdown().then(() => {
+        quitDone = true;
+      });
+      await flush();
+      expect(leased).toBe(false);
+      expect(quitDone).toBe(false);
+      native.resolve("rows");
+      await result;
+      await (await lease).resume(false);
+      await quit;
+      expect(h.terminalsOf()).toHaveLength(1);
+    });
+  });
+
+  describe("a caller timeout does not stop Native (late settle)", () => {
+    it("keeps the count and the slot until the late settle, then goes back to 0", async () => {
+      vi.useFakeTimers();
+      const { h, hooks } = await heldTurn();
+      await vi.advanceTimersByTimeAsync(0);
+      const native = deferred<string>();
+      const { result } = read(hooks, native, 10_000);
+      expect(h.owner.readsInFlight()).toBe(1);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await result).toMatchObject({
+        ok: false,
+        error: { message: expect.stringMatching(/did not answer within/) },
+      });
+      // The caller gave up; Native has not answered.
+      expect(h.owner.readsInFlight()).toBe(1);
+      // A quiesce still has it to wait for.
+      let leased = false;
+      const lease = h.owner.quiesceForWorkspaceSwitch().then((value) => {
+        leased = true;
+        return value;
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(leased).toBe(false);
+      native.resolve("late");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.owner.readsInFlight()).toBe(0);
+      await (await lease).resume(false);
+      expect(leased).toBe(true);
+      for (const hold of h.nativeSends) hold.resolve(JSON.stringify(RESPONSE));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.owner.slotsInUse()).toBe(0);
+    });
+  });
+
+  describe("a turn that ended normally is waited for, never aborted again (reads only)", () => {
+    /** A turn that completed while a read is still in Native; the append can be made to fail first. */
+    async function endedWithLateRead(failAppend = false) {
+      const { h, hooks, started } = await heldTurn();
+      const native = deferred<string>();
+      const { result } = read(hooks, native);
+      if (failAppend) h.appendBehavior.fail = true;
+      for (const hold of h.nativeSends) hold.resolve(JSON.stringify(RESPONSE));
+      if (failAppend) await started.catch(() => undefined);
+      else completed(await started);
+      await flush();
+      expect(h.owner.activeTurnCount()).toBe(0);
+      expect(h.owner.readsInFlight()).toBe(1);
+      return { h, native, result };
+    }
+
+    it("a workspace switch waits for the read and writes no second terminal", async () => {
+      const { h, native, result } = await endedWithLateRead();
+      const before = h.types();
+      let leased = false;
+      const lease = h.owner.quiesceForWorkspaceSwitch().then((value) => {
+        leased = true;
+        return value;
+      });
+      await flush();
+      expect(leased).toBe(false);
+      expect(h.types()).toEqual(before);
+      native.resolve("rows");
+      await result;
+      await (await lease).resume(false);
+      expect(h.types()).toEqual(before);
+      expect(h.terminalsOf()).toHaveLength(1);
+    });
+
+    it("quit waits for the read and writes no second terminal", async () => {
+      const { h, native, result } = await endedWithLateRead();
+      const before = h.types();
+      let done = false;
+      const quit = h.owner.shutdown().then(() => {
+        done = true;
+      });
+      await flush();
+      expect(done).toBe(false);
+      native.resolve("rows");
+      await result;
+      await quit;
+      expect(h.types()).toEqual(before);
+      expect(h.terminalsOf()).toHaveLength(1);
+    });
+
+    it("the restricted quiesce waits for the read, writes no second terminal, and asks Native to stop nothing (no send is in flight)", async () => {
+      const { h, native, result } = await endedWithLateRead();
+      const before = h.types();
+      const abortNativeInFlight = vi.fn(() => true);
+      let done = false;
+      const quiesce = h.owner
+        .quiesceForProfileEgress({ abortNativeInFlight })
+        .then(() => {
+          done = true;
+        });
+      await flush();
+      expect(done).toBe(false);
+      native.resolve("rows");
+      await result;
+      await quiesce;
+      expect(h.types()).toEqual(before);
+      expect(abortNativeInFlight).not.toHaveBeenCalled();
+    });
+
+    it("a turn whose last terminal could not be written is not aborted by the read's wait: the restricted quiesce does not fail on it", async () => {
+      const { h, native, result } = await endedWithLateRead(true);
+      const abortNativeInFlight = vi.fn(() => true);
+      const quiesce = h.owner.quiesceForProfileEgress({ abortNativeInFlight });
+      const settled = quiesce.then(
+        () => "resolved",
+        () => "rejected",
+      );
+      native.resolve("rows");
+      await result;
+      expect(await settled).toBe("resolved");
+      // The failing append was not tried a second time.
+      expect(h.terminalsOf()).toHaveLength(0);
+    });
+
+    it("a read that is refused for an ended turn touches nothing: no abort, no terminal, whatever the profile says", async () => {
+      const { h, hooks, started } = await heldTurn();
+      for (const hold of h.nativeSends) hold.resolve(JSON.stringify(RESPONSE));
+      completed(await started);
+      const before = h.types();
+      h.profile.restricted = true;
+      const { call, result } = read(hooks, deferred<string>());
+      expect(await result).toMatchObject({
+        ok: false,
+        error: { message: expect.stringMatching(/READ_AFTER_END/) },
+      });
+      await flush();
+      expect(call).not.toHaveBeenCalled();
+      expect(h.types()).toEqual(before);
+    });
+  });
+
+  describe("the count follows each read", () => {
+    it("two reads of one turn: the first settling does not release the wait, the second does", async () => {
+      const { h, hooks } = await heldTurn();
+      const first = deferred<string>();
+      const second = deferred<string>();
+      const a = read(hooks, first);
+      const b = read(hooks, second);
+      expect(h.owner.readsInFlight()).toBe(2);
+      let leased = false;
+      const lease = h.owner.quiesceForWorkspaceSwitch().then((value) => {
+        leased = true;
+        return value;
+      });
+      first.resolve("1");
+      await a.result;
+      await flush();
+      expect(h.owner.readsInFlight()).toBe(1);
+      expect(leased).toBe(false);
+      second.resolve("2");
+      await b.result;
+      await (await lease).resume(false);
+      expect(leased).toBe(true);
+      expect(h.owner.readsInFlight()).toBe(0);
+    });
+
+    it("once a read settled, the next switch does not wait for it (no bound is spent)", async () => {
+      vi.useFakeTimers();
+      const { h, c, hooks } = await heldTurn({
+        forcedBoundMs: MASTRA_TURN_FORCED_BOUND_MS,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const native = deferred<string>();
+      const { result } = read(hooks, native);
+      c.sender.emit("destroyed");
+      native.resolve("rows");
+      await vi.advanceTimersByTimeAsync(0);
+      await result;
+      expect(h.owner.readsInFlight()).toBe(0);
+      let leased = false;
+      const lease = h.owner.quiesceForWorkspaceSwitch().then((value) => {
+        leased = true;
+        return value;
+      });
+      // No timer is advanced: nothing is waited for.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(leased).toBe(true);
+      await (await lease).resume(false);
+    });
+  });
+
+  describe("the terminals and the reads share one bound", () => {
+    it(`a switch with a terminal that never lands AND a read that never settles returns at ${MASTRA_TURN_FORCED_BOUND_MS} ms, not later`, async () => {
+      vi.useFakeTimers();
+      const { h, hooks } = await heldTurn({
+        forcedBoundMs: MASTRA_TURN_FORCED_BOUND_MS,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      read(hooks, deferred<string>());
+      h.appendBehavior.hang = deferred<void>();
+      let leased = false;
+      const lease = h.owner.quiesceForWorkspaceSwitch().then((value) => {
+        leased = true;
+        return value;
+      });
+      await vi.advanceTimersByTimeAsync(MASTRA_TURN_FORCED_BOUND_MS - 1);
+      expect(leased).toBe(false);
+      await vi.advanceTimersByTimeAsync(2);
+      expect(leased).toBe(true);
+      await (await lease).resume(false);
+      h.appendBehavior.hang.resolve();
+    });
+
+    it(`quit with both returns at ${MASTRA_TURN_QUIT_BOUND_MS} ms, not later`, async () => {
+      vi.useFakeTimers();
+      const { h, hooks } = await heldTurn({
+        quitBoundMs: MASTRA_TURN_QUIT_BOUND_MS,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      read(hooks, deferred<string>());
+      h.appendBehavior.hang = deferred<void>();
+      let done = false;
+      const quit = h.owner.shutdown().then(() => {
+        done = true;
+      });
+      await vi.advanceTimersByTimeAsync(MASTRA_TURN_QUIT_BOUND_MS - 1);
+      expect(done).toBe(false);
+      await vi.advanceTimersByTimeAsync(2);
+      await quit;
+      expect(done).toBe(true);
+      h.appendBehavior.hang.resolve();
+    });
+
+    it("a terminal that lands late and a read that never settles still return at the one bound (no second bound after the terminal)", async () => {
+      vi.useFakeTimers();
+      const { h, hooks } = await heldTurn({
+        forcedBoundMs: MASTRA_TURN_FORCED_BOUND_MS,
+        quitBoundMs: MASTRA_TURN_QUIT_BOUND_MS,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      read(hooks, deferred<string>());
+      h.appendBehavior.hang = deferred<void>();
+      let leased = false;
+      const lease = h.owner.quiesceForWorkspaceSwitch().then((value) => {
+        leased = true;
+        return value;
+      });
+      await vi.advanceTimersByTimeAsync(MASTRA_TURN_FORCED_BOUND_MS - 10_000);
+      h.appendBehavior.hang.resolve();
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(leased).toBe(false);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(leased).toBe(true);
+      await (await lease).resume(false);
+    });
+
+    it("a read that settles while the terminal still hangs does not end the wait early", async () => {
+      vi.useFakeTimers();
+      const { h, hooks } = await heldTurn({
+        forcedBoundMs: MASTRA_TURN_FORCED_BOUND_MS,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const native = deferred<string>();
+      read(hooks, native);
+      h.appendBehavior.hang = deferred<void>();
+      let leased = false;
+      const lease = h.owner.quiesceForWorkspaceSwitch().then((value) => {
+        leased = true;
+        return value;
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      native.resolve("rows");
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(leased).toBe(false);
+      await vi.advanceTimersByTimeAsync(MASTRA_TURN_FORCED_BOUND_MS);
+      expect(leased).toBe(true);
+      await (await lease).resume(false);
+      h.appendBehavior.hang.resolve();
+    });
+  });
+
+  describe("a user stop inside a read", () => {
+    it("the read throws CANCELLED before Native is called, and the turn ends as cancelled with one execution.cancelled", async () => {
+      const call = vi.fn(() => Promise.resolve("rows"));
+      let readError: Error | null = null;
+      let context: MastraTurnInvokeContext | null = null;
+      const h = harness({
+        native: "hold",
+        runRead: async (owner) => {
+          owner.cancel(context!, { turnId: TURN_A } as never);
+          try {
+            await runNativeRead(call, {
+              command: "db_execute",
+              timeoutMs: null,
+              hooks: owner.readHooks(TURN_A)!,
+            });
+          } catch (error) {
+            readError = error as Error;
+            throw error;
+          }
+        },
+      });
+      const c = h.newContext();
+      context = c.context;
+      const outcome = await h.owner.start(c.context, startRequest(TURN_A)).then(
+        () => "resolved",
+        (error: Error) => error.message,
+      );
+      expect(readError).not.toBeNull();
+      expect((readError as unknown as Error).message).toMatch(/CANCELLED/);
+      expect(call).not.toHaveBeenCalled();
+      expect(outcome).toMatch(/CANCELLED/);
+      expect(h.types().filter((t) => t === "execution.cancelled")).toHaveLength(
+        1,
+      );
+      expect(h.sends).toHaveLength(0);
+    });
+  });
+});
+
+describe("the per-send chat policy check (DR-MP4-26)", () => {
+  const storedPolicy = (chat: boolean): string =>
+    JSON.stringify({
+      preset: "full",
+      toggles: { chat, bodyWrite: true, analysis: true },
+    });
+
+  it("blocks the first send before audit begin and reads with the turn identity", async () => {
+    const h = harness({
+      policyDbExecute: async () =>
+        readAnswer([{ ai_policy: storedPolicy(false) }]),
+    });
+    const c = h.newContext();
+
+    await expect(
+      h.owner.start(c.context, startRequest(TURN_A)),
+    ).rejects.toThrow(/CANCELLED/);
+
+    expect(h.dbQueries).toEqual([
+      {
+        sql: CHAT_POLICY_SQL,
+        params: [PROJECT_ID],
+        method: "get",
+        callerIdentity: JSON.stringify(c.identity),
+      },
+    ]);
+    expect(h.appended).toEqual([]);
+    expect(h.sends).toEqual([]);
+    expect(
+      progressDeliveries.map(
+        ([, , payload]) => (payload as { event: { kind: string } }).event.kind,
+      ),
+    ).not.toContain("send-accepted");
+  });
+
+  it("blocks the next send after a tool round without beginning another audit row", async () => {
+    let reads = 0;
+    const h = harness({
+      responses: [responseWith("tool_use", "", ["probe"])],
+      runTurn: driveOwnerLoop,
+      policyDbExecute: async () =>
+        readAnswer([{ ai_policy: storedPolicy(reads++ === 0) }]),
+    });
+    const { context } = h.newContext();
+
+    const result = completed(
+      await h.owner.start(context, startRequest(TURN_A)),
+    );
+
+    expect(h.sends).toHaveLength(1);
+    expect(
+      h.dbQueries.filter(({ sql }) => sql === CHAT_POLICY_SQL),
+    ).toHaveLength(2);
+    expect(
+      h.types().filter((type) => type === "execution.started"),
+    ).toHaveLength(1);
+    expect(
+      progressDeliveries.filter(
+        ([, , payload]) =>
+          (payload as { event: { kind: string } }).event.kind ===
+          "send-accepted",
+      ),
+    ).toHaveLength(1);
+    expect(result.loopResult?.stoppedReason).toBe("aborted");
+  });
+
+  it("allows NULL and rejects a missing row, malformed row, or unreadable policy", async () => {
+    const allowed = harness({
+      policyDbExecute: async () => readAnswer([{ ai_policy: null }]),
+    });
+    const allowedContext = allowed.newContext();
+    completed(
+      await allowed.owner.start(allowedContext.context, startRequest(TURN_A)),
+    );
+    expect(allowed.sends).toHaveLength(1);
+
+    for (const result of [
+      readAnswer([]),
+      JSON.stringify({ rows: [[null]] }),
+      readAnswer([{}]),
+      readAnswer([{ ai_policy: "not-json" }]),
+    ]) {
+      const h = harness({ policyDbExecute: async () => result });
+      const { context } = h.newContext();
+      await expect(
+        h.owner.start(context, startRequest(uuid())),
+      ).rejects.toThrow(/CANCELLED/);
+      expect(h.appended).toEqual([]);
+      expect(h.sends).toEqual([]);
+    }
+
+    const failed = harness({
+      policyDbExecute: async () => {
+        throw new Error("policy read failed");
+      },
+    });
+    const failedContext = failed.newContext();
+    await expect(
+      failed.owner.start(failedContext.context, startRequest(uuid())),
+    ).rejects.toThrow("policy read failed");
+    expect(failed.appended).toEqual([]);
+    expect(failed.sends).toEqual([]);
+  });
+
+  it("re-checks Stop after the read resolves, before audit begin", async () => {
+    const policyRead = deferred<string>();
+    const h = harness({ policyDbExecute: () => policyRead.promise });
+    const c = h.newContext();
+    const started = h.owner.start(c.context, startRequest(TURN_A));
+
+    await flush();
+    expect(h.dbQueries).toHaveLength(1);
+    h.owner.cancel(c.context, { turnId: TURN_A });
+    policyRead.resolve(readAnswer([{ ai_policy: null }]));
+
+    await expect(started).rejects.toThrow(/CANCELLED/);
+    expect(h.appended).toEqual([]);
+    expect(h.sends).toEqual([]);
+  });
+
+  it("re-checks a forced abort after the read and keeps its slot until Native settles", async () => {
+    const policyRead = deferred<string>();
+    const h = harness({ policyDbExecute: () => policyRead.promise });
+    const c = h.newContext();
+    const started = h.owner.start(c.context, startRequest(TURN_A));
+    const outcome = started.then(
+      () => "resolved",
+      (error: Error) => error.message,
+    );
+
+    await flush();
+    expect(h.dbQueries).toHaveLength(1);
+    c.sender.emit("destroyed");
+    expect(await outcome).toMatch(/ABORTED: sender-gone/);
+    expect(h.owner.slotsInUse()).toBe(1);
+    expect(h.appended).toEqual([]);
+    expect(h.sends).toEqual([]);
+
+    policyRead.resolve(readAnswer([{ ai_policy: null }]));
+    await flush();
+    expect(h.owner.slotsInUse()).toBe(0);
+  });
+
+  it("times out a silent policy read before send and ignores its late answer", async () => {
+    vi.useFakeTimers();
+    const policyRead = deferred<string>();
+    const h = harness({ policyDbExecute: () => policyRead.promise });
+    const { context } = h.newContext();
+    const started = h.owner.start(context, startRequest(TURN_A));
+    let outcome: unknown;
+    let settled = false;
+    void started.then(
+      () => {
+        settled = true;
+      },
+      (error: unknown) => {
+        outcome = error;
+        settled = true;
+      },
+    );
+
+    await flush();
+    expect(h.dbQueries).toHaveLength(1);
+    expect(h.sends).toEqual([]);
+    expect(h.owner.readsInFlight()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(MAIN_READ_CALLER_TIMEOUT_MS.db_execute);
+    await flush();
+    expect(settled).toBe(true);
+    expect(outcome).toMatchObject({
+      message: expect.stringMatching(/did not answer within/),
+    });
+    expect(h.owner.activeTurnCount()).toBe(0);
+    expect(h.sends).toEqual([]);
+    expect(h.owner.readsInFlight()).toBe(1);
+    expect(h.owner.slotsInUse()).toBe(1);
+
+    policyRead.resolve(readAnswer([{ ai_policy: null }]));
+    await flush();
+    expect(h.sends).toEqual([]);
+    expect(h.owner.readsInFlight()).toBe(0);
+    expect(h.owner.slotsInUse()).toBe(0);
+  });
+
+  it("ends on forced abort before the policy read answers and drops the late result", async () => {
+    const policyRead = deferred<string>();
+    const h = harness({ policyDbExecute: () => policyRead.promise });
+    const { context, sender } = h.newContext();
+    const started = h.owner.start(context, startRequest(TURN_A));
+
+    await flush();
+    expect(h.owner.readsInFlight()).toBe(1);
+    sender.emit("destroyed");
+
+    await expect(started).rejects.toThrow(/ABORTED: sender-gone/);
+    expect(h.owner.activeTurnCount()).toBe(0);
+    expect(h.owner.readsInFlight()).toBe(1);
+    expect(h.sends).toEqual([]);
+
+    policyRead.resolve(readAnswer([{ ai_policy: null }]));
+    await flush();
+    expect(h.sends).toEqual([]);
+    expect(h.owner.readsInFlight()).toBe(0);
+    expect(h.owner.slotsInUse()).toBe(0);
+  });
+});
+
+describe("MP-5 main-owned question holds", () => {
+  it("binds the question to its turn, tool call and window, then completes the start once", async () => {
+    const { h, context, pending, start, question } =
+      await startPendingUiQuestion();
+    const [windowId, channel, payload] =
+      questionDeliveries[questionDeliveries.length - 1]!;
+    expect(windowId).toBe(context.sender.id);
+    expect(channel).toBe("mastra:agent-turn-question");
+    expect(payload).toEqual(question);
+    expect(question).toMatchObject({
+      turnId: TURN_A,
+      toolCallId: UI_TOOL_CALL_ID,
+      toolName: "get_ui_state",
+    });
+    expect(question.deadlineAt - Date.now()).toBeLessThanOrEqual(
+      MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS,
+    );
+
+    const answer = answerForQuestion(question);
+    await expect(h.owner.answer(context, answer)).resolves.toEqual({
+      status: "accepted",
+      requestId: question.requestId,
+    });
+    await expect(pending).resolves.toEqual(answer.result);
+    expect(questionDeliveries).toHaveLength(1);
+    expect(questionDeliveries[0]?.[0]).toBe(context.sender.id);
+    expect(await start).toMatchObject({ status: "completed", turnId: TURN_A });
+    expect(h.owner.activeTurnCount()).toBe(0);
+    expect(h.types()).toContain("execution.succeeded");
+  });
+
+  it("rejects answers from another sender or window, unknown IDs, mismatched IDs and late duplicates", async () => {
+    const { h, context, pending, start, question } =
+      await startPendingUiQuestion();
+    await expect(
+      h.owner.requestUiTool(TURN_A, "second-tool-call", "get_ui_state", {}),
+    ).rejects.toThrow("MASTRA_AGENT_TURN_QUESTION_ALREADY_PENDING");
+
+    const strangerSender = h.newContext();
+    await expect(
+      h.owner.answer(
+        { ...context, sender: strangerSender.sender },
+        answerForQuestion(question),
+      ),
+    ).resolves.toEqual({ status: "refused", reason: "no-pending" });
+    const strangerWindow = h.newContext();
+    await expect(
+      h.owner.answer(
+        { ...context, win: strangerWindow.win },
+        answerForQuestion(question),
+      ),
+    ).resolves.toEqual({ status: "refused", reason: "no-pending" });
+    await expect(
+      h.owner.answer(context, {
+        requestId: "00000000-0000-4000-8000-000000000099",
+        refusal: "authority-revoked",
+      }),
+    ).resolves.toEqual({ status: "refused", reason: "no-pending" });
+
+    const answer = answerForQuestion(question);
+    if (!("result" in answer)) throw new Error("test answer missing result");
+    await expect(
+      h.owner.answer(context, {
+        ...answer,
+        result: { ...answer.result, toolCallId: "different-tool-call" },
+      }),
+    ).resolves.toEqual({ status: "refused", reason: "invalid" });
+    await expect(
+      h.owner.answer(context, {
+        ...answer,
+        result: { ...answer.result, name: "ask_user" },
+      }),
+    ).resolves.toEqual({ status: "refused", reason: "invalid" });
+
+    const raced = await Promise.all([
+      h.owner.answer(context, answer),
+      h.owner.answer(context, answer),
+    ]);
+    expect(raced.filter((result) => result.status === "accepted")).toHaveLength(
+      1,
+    );
+    expect(raced.filter((result) => result.status === "refused")).toHaveLength(
+      1,
+    );
+    await expect(pending).resolves.toEqual(answer.result);
+    await expect(h.owner.answer(context, answer)).resolves.toMatchObject({
+      status: "refused",
+      reason: "no-pending",
+    });
+    expect(await start).toMatchObject({ status: "completed", turnId: TURN_A });
+  });
+
+  it("closes immediately when Main cannot send the question event", async () => {
+    const h = harness({
+      sendQuestion: () => false,
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        await h.owner.requestUiTool(
+          TURN_A,
+          UI_TOOL_CALL_ID,
+          "get_ui_state",
+          {},
+        );
+      },
+    });
+    const { context } = h.newContext();
+    await expect(h.owner.start(context, startRequest(TURN_A))).rejects.toThrow(
+      "MASTRA_AGENT_TURN_QUESTION_DELIVERY_FAILED",
+    );
+    expect(questionDeliveries).toHaveLength(0);
+    expect(h.owner.activeTurnCount()).toBe(0);
+    await expect(
+      h.owner.answer(context, {
+        requestId: "00000000-0000-4000-8000-000000000099",
+        refusal: "authority-revoked",
+      }),
+    ).resolves.toEqual({ status: "refused", reason: "no-pending" });
+  });
+
+  it("allows only one same-window question when concurrent requests resume after authority checks", async () => {
+    const authorityGate = deferred<void>();
+    const requests: Promise<MastraAgentTurnUiToolResult>[] = [];
+    const questionsReady = deferred<void>();
+    const ownerRef: { owner?: MastraTurnOwner } = {};
+    let policyChecks = 0;
+    const h = harness({
+      policyDbExecute: async () => {
+        policyChecks += 1;
+        if (policyChecks > 1) await authorityGate.promise;
+        return readAnswer([{ ai_policy: null }]);
+      },
+      runTurn: async (input) => {
+        await sendPreparedRequest(input, auditRequestFor(input), 0);
+        requests.push(
+          ownerRef.owner!.requestUiTool(
+            TURN_A,
+            "first-tool-call",
+            "get_ui_state",
+            {},
+          ),
+          ownerRef.owner!.requestUiTool(
+            TURN_A,
+            "second-tool-call",
+            "get_ui_state",
+            {},
+          ),
+        );
+        void requests[1]!.catch(() => undefined);
+        questionsReady.resolve();
+        await requests[0];
+      },
+    });
+    ownerRef.owner = h.owner;
+    const { context } = h.newContext();
+    const start = h.owner.start(context, startRequest(TURN_A));
+    void start.catch(() => undefined);
+    await questionsReady.promise;
+    await flush();
+    expect(policyChecks).toBe(3);
+
+    authorityGate.resolve();
+    await flush();
+    expect(questionDeliveries).toHaveLength(1);
+    await expect(requests[1]).rejects.toThrow(
+      "MASTRA_AGENT_TURN_QUESTION_ALREADY_PENDING",
+    );
+    const question =
+      questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload;
+    await expect(
+      h.owner.answer(context, answerForQuestion(question)),
+    ).resolves.toEqual({ status: "accepted", requestId: question.requestId });
+    await expect(requests[0]).resolves.toMatchObject({ name: "get_ui_state" });
+    await expect(start).resolves.toMatchObject({
+      status: "completed",
+      turnId: TURN_A,
+    });
+  });
+
+  it.each([
+    ["run_app_command", { command: "openSettings" }],
+    ["apply_layout_preset", { preset: "compact" }],
+    ["propose_setting_change", { key: "editor.fontSize", value: "16" }],
+    ["get_ui_state", {}],
+    ["get_app_help_index", {}],
+    ["get_app_help", { id: "topic:layout.presets" }],
+  ] as const)(
+    "DR-MP5-5: %s timeout is a tool failure and the turn continues",
+    async (toolName, args) => {
+      vi.useFakeTimers();
+      const { h, context, pending, start, question } =
+        await startPendingUiQuestion(toolName, args);
+      await vi.advanceTimersByTimeAsync(MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS);
+      await expect(pending).rejects.toThrow(
+        /outcome is uncertain; do not repeat/,
+      );
+      await expect(start).resolves.toMatchObject({
+        status: "completed",
+        turnId: TURN_A,
+      });
+      await expect(
+        h.owner.answer(context, answerForQuestion(question)),
+      ).resolves.toEqual({
+        status: "refused",
+        reason: "no-pending",
+      });
+      expect(h.sends).toHaveLength(2);
+      expect(h.owner.activeTurnCount()).toBe(0);
+    },
+  );
+
+  it.each([
+    ["run_app_command", { command: "focusScenes" }],
+    ["apply_layout_preset", { preset: "builtin:plan" }],
+    ["propose_setting_change", { key: "editor.fontSize", value: "16" }],
+    ["get_ui_state", {}],
+    ["get_app_help_index", {}],
+    ["get_app_help", { id: "topic:layout.presets" }],
+  ] as const)(
+    "the real tool adapter returns the %s uncertain-timeout error without repeating the operation",
+    async (toolName, args) => {
+      vi.useFakeTimers();
+      const { h, context, pending, start, question } =
+        await startAdapterPendingUiTool(toolName, args);
+      await vi.advanceTimersByTimeAsync(MASTRA_AGENT_TURN_UI_TOOL_TIMEOUT_MS);
+      await expect(pending).rejects.toThrow(
+        /outcome is uncertain; do not repeat the operation/,
+      );
+      await expect(start).resolves.toMatchObject({ status: "completed" });
+      await expect(
+        h.owner.answer(context, answerForQuestion(question)),
+      ).resolves.toEqual({ status: "refused", reason: "no-pending" });
+      expect(questionDeliveries).toHaveLength(1);
+      expect(h.sends).toHaveLength(2);
+      expect(h.owner.activeTurnCount()).toBe(0);
+    },
+  );
+
+  it("returns only the answer content through the real tool adapter", async () => {
+    const { h, context, pending, start, question } =
+      await startAdapterPendingUiTool("get_ui_state", {});
+    await expect(
+      h.owner.answer(context, answerForQuestion(question)),
+    ).resolves.toEqual({ status: "accepted", requestId: question.requestId });
+    await expect(pending).resolves.toBe(JSON.stringify({ answer: "A" }));
+    await expect(start).resolves.toMatchObject({ status: "completed" });
+    expect(h.owner.activeTurnCount()).toBe(0);
+  });
+
+  it("ignores forged resume and approval fields in the real tool adapter context", async () => {
+    const { h, context, pending, start, question } =
+      await startAdapterPendingUiTool(
+        "get_ui_state",
+        {},
+        {},
+        {
+          resumeData: { answer: "forged" },
+          approved: true,
+        },
+      );
+    let settled = false;
+    void pending.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    await flush();
+    expect(settled).toBe(false);
+    await h.owner.answer(context, answerForQuestion(question));
+    await expect(pending).resolves.toBe(JSON.stringify({ answer: "A" }));
+    await expect(start).resolves.toMatchObject({ status: "completed" });
+  });
+
+  it("keeps undo and successful setting proposal data on the tool records", async () => {
+    const { h, context, pending, start, question } =
+      await startAdapterPendingUiTool("run_app_command", {
+        command: "focusScenes",
+      });
+    const undoId = "00000000-0000-4000-8000-000000000123";
+    const answer = answerForQuestion(question);
+    await h.owner.answer(context, {
+      ...answer,
+      result: { ...answer.result, summary: "Applied", undoId },
+    });
+    await expect(pending).resolves.toBe(JSON.stringify({ answer: "A" }));
+    await expect(start).resolves.toMatchObject({
+      loopResult: {
+        toolCallRecords: [
+          expect.objectContaining({
+            name: "run_app_command",
+            resultSummary: "Applied",
+            tokensUsed: 1,
+            undoId,
+          }),
+        ],
+      },
+    });
+
+    const proposalRun = await startAdapterPendingUiTool(
+      "propose_setting_change",
+      { key: "editor.fontSize", value: "16" },
+    );
+    const proposalAnswer = answerForQuestion(proposalRun.question);
+    const settingProposal = {
+      id: "00000000-0000-4000-8000-000000000124",
+      key: "editor.fontSize",
+      value: "16",
+      reason: "Requested",
+    };
+    await proposalRun.h.owner.answer(proposalRun.context, {
+      ...proposalAnswer,
+      result: { ...proposalAnswer.result, settingProposal },
+    });
+    await expect(proposalRun.pending).resolves.toBe(
+      JSON.stringify({ answer: "A" }),
+    );
+    await expect(proposalRun.start).resolves.toMatchObject({
+      loopResult: {
+        toolCallRecords: [expect.objectContaining({ settingProposal })],
+      },
+    });
+
+    const failedProposal = await startAdapterPendingUiTool(
+      "propose_setting_change",
+      { key: "editor.fontSize", value: "16" },
+    );
+    const failedAnswer = answerForQuestion(failedProposal.question);
+    await failedProposal.h.owner.answer(failedProposal.context, {
+      ...failedAnswer,
+      result: {
+        ...failedAnswer.result,
+        error: "Rejected",
+        settingProposal,
+      },
+    });
+    await expect(failedProposal.pending).rejects.toThrow("Rejected");
+    await expect(failedProposal.start).resolves.toMatchObject({
+      loopResult: {
+        toolCallRecords: [expect.not.objectContaining({ settingProposal })],
+      },
+    });
+    expect(failedProposal.h.sends[1]?.args.messages.at(-1)).toMatchObject({
+      role: "tool_result",
+      isError: true,
+    });
+  });
+
+  it("uses the legacy not-found text when a UI result has no content or summary", async () => {
+    const { h, context, pending, start, question } =
+      await startAdapterPendingUiTool("get_ui_state", {});
+    const answer = answerForQuestion(question);
+    await h.owner.answer(context, {
+      ...answer,
+      result: { ...answer.result, content: null, summary: "" },
+    });
+    await expect(pending).resolves.toBe("No result (not found).");
+    await expect(start).resolves.toMatchObject({ status: "completed" });
+  });
+
+  it("the real tool adapter ends ask_user at its deadline without another send", async () => {
+    vi.useFakeTimers();
+    const { h, context, pending, start, question } =
+      await startAdapterPendingUiTool("ask_user", ASK_USER_ARGS);
+    expect(question.deadlineAt - Date.now()).toBe(
+      MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS,
+    );
+    await vi.advanceTimersByTimeAsync(MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS);
+    await expect(pending).resolves.toBe(
+      "Tool execution skipped because the turn stopped.",
+    );
+    await expect(start).resolves.toMatchObject({
+      status: "completed",
+      loopResult: { stoppedReason: "aborted" },
+    });
+    await expect(
+      h.owner.answer(context, answerForQuestion(question)),
+    ).resolves.toEqual({ status: "refused", reason: "no-pending" });
+    expect(h.sends).toHaveLength(1);
+    expect(h.owner.activeTurnCount()).toBe(0);
+  });
+
+  it("ask_user still uses the separate legacy question limit", async () => {
+    const { h, context, pending, start, question } =
+      await startAdapterPendingUiTool("ask_user", ASK_USER_ARGS, {
+        maxUserQuestions: 1,
+      });
+    await h.owner.answer(context, answerForQuestion(question));
+    await expect(pending).resolves.toBe(JSON.stringify({ answer: "A" }));
+    await expect(start).resolves.toMatchObject({
+      status: "completed",
+      loopResult: { stoppedReason: "limit_questions" },
+    });
+    expect(h.sends).toHaveLength(2);
+    expect(
+      h.sends[1]?.args.messages.some((message) =>
+        message.content.includes("questions"),
+      ),
+    ).toBe(true);
+  });
+
+  it("a renderer authority refusal ends the real tool adapter turn", async () => {
+    const { h, context, pending, start, question } =
+      await startAdapterPendingUiTool("ask_user", ASK_USER_ARGS);
+    await h.owner.answer(context, {
+      requestId: question.requestId,
+      refusal: "authority-revoked",
+    });
+    await expect(pending).resolves.toBe(
+      "Tool execution skipped because the turn stopped.",
+    );
+    await expect(start).resolves.toMatchObject({
+      status: "completed",
+      loopResult: { stoppedReason: "aborted" },
+    });
+    expect(h.sends).toHaveLength(1);
+    expect(h.owner.activeTurnCount()).toBe(0);
+  });
+
+  it("limits UI operation attempts to the legacy ten per turn", async () => {
+    let owner: MastraTurnOwner | null = null;
+    let context: MastraTurnInvokeContext | null = null;
+    let answered = 0;
+    const toolUses: AgentWireResponse["blocks"] = Array.from(
+      { length: 11 },
+      (_, index) => {
+        const name =
+          index % 2 === 0 ? "run_app_command" : "apply_layout_preset";
+        return {
+          type: "tool_use" as const,
+          id: `ui-op-${index}`,
+          name,
+          input:
+            name === "run_app_command"
+              ? { command: "focusScenes" }
+              : { preset: "builtin:plan" },
+        };
+      },
+    );
+    const h = harness({
+      responses: [
+        { blocks: toolUses, stopReason: "tool_use" },
+        {
+          blocks: [{ type: "text", content: "Done." }],
+          stopReason: "end_turn",
+        },
+      ],
+      runTurn: async (input) => driveCoreReadOwnerLoop(input, true),
+      sendQuestion: (_senderId, question) => {
+        if (!owner || !context) return false;
+        answered += 1;
+        queueMicrotask(() => {
+          void owner!.answer(context!, {
+            requestId: question.requestId,
+            result: {
+              toolCallId: question.toolCallId,
+              name: question.toolName,
+              content: { ok: true },
+              summary: "ok",
+              tokensUsed: 1,
+            },
+          });
+        });
+        return true;
+      },
+    });
+    owner = h.owner;
+    const caller = h.newContext();
+    context = caller.context;
+    const request = startRequest(TURN_A);
+    const result = completed(
+      await h.owner.start(caller.context, {
+        ...request,
+        tools: ["run_app_command", "apply_layout_preset"],
+        loop: {
+          ...request.loop,
+          tokenBudget: 20_000,
+          contextWindow: 50_000,
+          maxToolCalls: 25,
+        },
+      }),
+    );
+    expect(answered).toBe(10);
+    expect(h.readBindingLoads.count).toBe(0);
+    expect(result.loopResult?.toolCallRecords).toHaveLength(11);
+    expect(result.loopResult?.toolCallRecords.at(-1)?.resultSummary).toContain(
+      "UI operation limit reached (10 per response)",
+    );
+    expect(
+      h.sends[1]?.args.messages.some((message) =>
+        message.content.includes("UI operation limit reached"),
+      ),
+    ).toBe(true);
+    expect(h.sends[1]?.args.messages.at(-1)).toMatchObject({
+      role: "tool_result",
+      toolUseId: "ui-op-10",
+      isError: true,
+    });
+  });
+
+  it("closing the window ends a pending ask_user through the real tool adapter", async () => {
+    const { h, win, pending, start } = await startAdapterPendingUiTool(
+      "ask_user",
+      ASK_USER_ARGS,
+    );
+    win.emit("closed");
+    await expect(pending).resolves.toBe(
+      "Tool execution skipped because the turn stopped.",
+    );
+    await expect(start).rejects.toThrow(
+      /MASTRA_AGENT_TURN_ABORTED: sender-gone/,
+    );
+    expect(h.owner.activeTurnCount()).toBe(0);
+  });
+
+  it("rejects an answer at its absolute deadline even before the timer callback runs", async () => {
+    vi.useFakeTimers();
+    const { h, context, pending, start, question } =
+      await startPendingUiQuestion();
+    vi.setSystemTime(question.deadlineAt);
+    await expect(
+      h.owner.answer(context, answerForQuestion(question)),
+    ).resolves.toEqual({ status: "refused", reason: "no-pending" });
+    await expect(pending).rejects.toThrow(/outcome is uncertain/);
+    await expect(start).resolves.toMatchObject({
+      status: "completed",
+      turnId: TURN_A,
+    });
+    expect(h.owner.activeTurnCount()).toBe(0);
+  });
+
+  it("ends the start at the ask_user deadline with no follow-up send", async () => {
+    vi.useFakeTimers();
+    const { h, context, pending, start, question } =
+      await startPendingUiQuestion("ask_user", ASK_USER_ARGS);
+    expect(question.deadlineAt - Date.now()).toBe(
+      MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS,
+    );
+    await vi.advanceTimersByTimeAsync(MASTRA_AGENT_TURN_ASK_USER_TIMEOUT_MS);
+    await expect(pending).rejects.toThrow("MASTRA_AGENT_LOOP_STOPPED");
+    expect(await start).toMatchObject({
+      status: "completed",
+      turnId: TURN_A,
+      loopResult: { stoppedReason: "aborted" },
+    });
+    await expect(
+      h.owner.answer(context, answerForQuestion(question)),
+    ).resolves.toEqual({
+      status: "refused",
+      reason: "no-pending",
+    });
+    expect(h.sends).toHaveLength(1);
+    expect(h.owner.activeTurnCount()).toBe(0);
+  });
+
+  it("Stop consumes the hold before a late answer", async () => {
+    const { h, context, pending, start, question } =
+      await startPendingUiQuestion();
+    expect(h.owner.cancel(context, { turnId: TURN_A })).toMatchObject({
+      status: "ok",
+      found: true,
+    });
+    await expect(pending).rejects.toThrow("MASTRA_AGENT_LOOP_STOPPED");
+    expect(await start).toMatchObject({ status: "completed", turnId: TURN_A });
+    await expect(
+      h.owner.answer(context, answerForQuestion(question)),
+    ).resolves.toEqual({
+      status: "refused",
+      reason: "no-pending",
+    });
+  });
+
+  it("a renderer authority refusal consumes the hold and ends the start", async () => {
+    const { h, context, pending, start, question } =
+      await startPendingUiQuestion();
+    await expect(
+      h.owner.answer(context, {
+        requestId: question.requestId,
+        refusal: "authority-revoked",
+      }),
+    ).resolves.toEqual({ status: "accepted", requestId: question.requestId });
+    await expect(pending).rejects.toThrow("MASTRA_AGENT_LOOP_STOPPED");
+    expect(await start).toMatchObject({
+      status: "completed",
+      turnId: TURN_A,
+      loopResult: { stoppedReason: "aborted" },
+    });
+    expect(h.sends).toHaveLength(1);
+    expect(h.owner.activeTurnCount()).toBe(0);
+  });
+
+  it("authority loss while accepting an answer stops before another send", async () => {
+    let policyChecks = 0;
+    const { h, context, pending, start, question } =
+      await startPendingUiQuestion(
+        "get_ui_state",
+        {},
+        {
+          policyDbExecute: async () => {
+            policyChecks += 1;
+            if (policyChecks === 3) throw new Error("authority revoked");
+            return readAnswer([{ ai_policy: null }]);
+          },
+        },
+      );
+    await expect(
+      h.owner.answer(context, answerForQuestion(question)),
+    ).resolves.toEqual({ status: "accepted", requestId: question.requestId });
+    await expect(pending).rejects.toThrow("MASTRA_AGENT_LOOP_STOPPED");
+    expect(await start).toMatchObject({
+      status: "completed",
+      loopResult: { stoppedReason: "aborted" },
+    });
+    expect(policyChecks).toBe(3);
+    expect(h.sends).toHaveLength(1);
+  });
+
+  it("rechecks chat policy after the answer and does not pass a revoked result to the tool", async () => {
+    let policyChecks = 0;
+    const { h, context, pending, start, question } =
+      await startPendingUiQuestion(
+        "get_ui_state",
+        {},
+        {
+          policyDbExecute: async () => {
+            policyChecks += 1;
+            return readAnswer([
+              {
+                ai_policy:
+                  policyChecks === 3
+                    ? JSON.stringify({
+                        preset: "off",
+                        toggles: {
+                          chat: false,
+                          bodyWrite: false,
+                          analysis: false,
+                          structureWrite: false,
+                          knowledgeWrite: false,
+                        },
+                      })
+                    : null,
+              },
+            ]);
+          },
+        },
+      );
+    expect(questionDeliveries).toHaveLength(1);
+    await expect(
+      h.owner.answer(context, answerForQuestion(question)),
+    ).resolves.toEqual({ status: "accepted", requestId: question.requestId });
+    await expect(pending).rejects.toThrow("MASTRA_AGENT_LOOP_STOPPED");
+    expect(await start).toMatchObject({
+      status: "completed",
+      loopResult: { stoppedReason: "aborted" },
+    });
+    expect(policyChecks).toBe(3);
+    expect(h.sends).toHaveLength(1);
+  });
+
+  it.each(["profile", "workspace", "quit"] as const)(
+    "forced %s interruption consumes the hold and ends start",
+    async (cause) => {
+      const { h, context, pending, start, question } =
+        await startPendingUiQuestion();
+      if (cause === "profile") await h.owner.quiesceForProfileEgress();
+      if (cause === "workspace") {
+        const lease = await h.owner.quiesceForWorkspaceSwitch();
+        await lease.resume(false);
+      }
+      if (cause === "quit") await h.owner.shutdown();
+      await expect(pending).rejects.toThrow("MASTRA_AGENT_TURN_ABORTED");
+      await expect(start).rejects.toThrow("MASTRA_AGENT_TURN_ABORTED");
+      await expect(
+        h.owner.answer(context, answerForQuestion(question)),
+      ).resolves.toEqual({
+        status: "refused",
+        reason: "no-pending",
+      });
+      expect(h.owner.activeTurnCount()).toBe(0);
+      expect(h.terminalsOf()).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    "destroyed",
+    "render-process-gone",
+    "navigation",
+    "closed",
+  ] as const)(
+    "screen loss (%s) consumes the hold and ends start",
+    async (event) => {
+      const { h, context, sender, win, pending, start, question } =
+        await startPendingUiQuestion();
+      if (event === "destroyed") sender.emit("destroyed");
+      if (event === "render-process-gone") sender.emit("render-process-gone");
+      if (event === "navigation") {
+        sender.emit("did-start-navigation", {
+          isMainFrame: true,
+          isSameDocument: false,
+        });
+      }
+      if (event === "closed") win.emit("closed");
+      await expect(pending).rejects.toThrow("MASTRA_AGENT_TURN_ABORTED");
+      await expect(start).rejects.toThrow("MASTRA_AGENT_TURN_ABORTED");
+      await expect(
+        h.owner.answer(context, answerForQuestion(question)),
+      ).resolves.toEqual({
+        status: "refused",
+        reason: "no-pending",
+      });
+      expect(h.owner.activeTurnCount()).toBe(0);
+    },
+  );
+
+  it("does not read resumeData or approved from tool context or answers", () => {
+    const source = readFileSync(
+      new URL("./mastraTurnOwner.ts", import.meta.url),
+      "utf8",
+    );
+    expect(source).not.toMatch(/\b(?:resumeData|approved)\b/u);
+  });
+
+  it("executes a one-shot foreshadow write before the next read and records its Native result", async () => {
+    const order: string[] = [];
+    const writeReceipt = vi.fn(() => true);
+    const writeResponse: AgentWireResponse = {
+      blocks: [
+        {
+          type: "tool_use",
+          id: "write-call-1",
+          name: "create_foreshadow",
+          input: { title: "A hidden clue" },
+        },
+      ],
+      stopReason: "tool_use",
+    };
+    const readBindings = {
+      clear: () => undefined,
+      createTurnReadBindings: async () => ({
+        clear: () => undefined,
+        bindings: [
+          {
+            name: "get_foreshadow_detail",
+            description: "read",
+            execute: async () => {
+              order.push("read");
+              return { text: "read result", summary: "read", tokensUsed: 1 };
+            },
+          },
+        ],
+      }),
+    };
+    const h = harness({
+      responses: [
+        writeResponse,
+        { blocks: [{ type: "text", content: "done" }], stopReason: "end_turn" },
+      ],
+      loadReadBindings: async () => readBindings as never,
+      nativeWriterMethods: {
+        agentForeshadowCreate: vi.fn(async () => {
+          order.push("write");
+          return JSON.stringify({
+            entityId: "foreshadow-1",
+            version: 0,
+            changeEventUid: "event-1",
+            undoJournalId: "undo-1",
+          });
+        }),
+      },
+      policyDbExecute: async () =>
+        readAnswer([{ ai_policy: FULL_AI_POLICY_JSON }]),
+      issueWriteCapabilities: (senderId, args, response, backend, identity) =>
+        issueAgentAuthorityCapabilitiesForSender(
+          senderId,
+          args as never,
+          response,
+          backend,
+          identity as never,
+        ),
+      agentAuthorityRequestId,
+      bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+      sendWriteCompleted: writeReceipt,
+      runTurn: async (input) => {
+        const first = await sendPreparedRequest(
+          input,
+          auditRequestFor(input),
+          0,
+        );
+        const tool = first.response.blocks.find(
+          (block) => block.type === "tool_use",
+        );
+        if (tool?.type !== "tool_use") throw new Error("write tool missing");
+        const bindings = input.bindings ?? [];
+        const write = bindings.find((binding) => binding.name === tool.name);
+        const read = bindings.find(
+          (binding) => binding.name === "get_foreshadow_detail",
+        );
+        if (!write || !read) throw new Error("write/read binding missing");
+        const writeResult = await write.execute(tool.input, {
+          toolCallId: tool.id,
+          signal: input.signal,
+        });
+        input.onToolResult?.({
+          toolCallId: tool.id,
+          toolName: tool.name,
+          tokens: writeResult.tokensUsed,
+          summary: writeResult.summary,
+        });
+        await read.execute(
+          { id: "foreshadow-1" },
+          {
+            toolCallId: "read-call-1",
+            signal: input.signal,
+          },
+        );
+        await sendPreparedRequest(input, auditRequestFor(input), 1);
+      },
+    });
+    const { context } = h.newContext();
+    const result = completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, {
+          tools: ["create_foreshadow", "get_foreshadow_detail"] as never,
+        }),
+      ),
+    );
+
+    expect(order).toEqual(["write", "read"]);
+    expect(writeReceipt).toHaveBeenCalledExactlyOnceWith(context.sender.id, {
+      targetId: "foreshadow-1",
+      undoId: "undo-1",
+    });
+    expect(result.loopResult?.toolCallRecords[0]).toMatchObject({
+      name: "create_foreshadow",
+      undoId: "undo-1",
+      content: { entityId: "foreshadow-1", undoJournalId: "undo-1" },
+    });
+  });
+
+  it("records and notifies a completed Native write even when Stop arrives during the write", async () => {
+    const nativeStarted = deferred<void>();
+    const nativeResult = deferred<string>();
+    const writeReceipt = vi.fn(() => true);
+    const processSuccessfulWrite = vi.fn();
+    const h = harness({
+      responses: [
+        {
+          blocks: [
+            {
+              type: "tool_use",
+              id: "stop-write-call",
+              name: "create_event",
+              input: { title: "Arrival", startTime: 4, precision: "exact" },
+            },
+          ],
+          stopReason: "tool_use",
+        },
+      ],
+      nativeWriterMethods: {
+        agentEventCreate: vi.fn(() => {
+          nativeStarted.resolve();
+          return nativeResult.promise;
+        }),
+      },
+      policyDbExecute: async () =>
+        readAnswer([{ ai_policy: FULL_AI_POLICY_JSON }]),
+      issueWriteCapabilities: (senderId, args, response, backend, identity) =>
+        issueAgentAuthorityCapabilitiesForSender(
+          senderId,
+          args as never,
+          response,
+          backend,
+          identity as never,
+        ),
+      agentAuthorityRequestId,
+      bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+      sendWriteCompleted: writeReceipt,
+      runTurn: async (input) => {
+        const sent = await sendPreparedRequest(
+          input,
+          auditRequestFor(input),
+          0,
+        );
+        const tool = sent.response.blocks[0];
+        if (tool?.type !== "tool_use") throw new Error("write tool missing");
+        const binding = input.bindings?.find((item) => item.name === tool.name);
+        if (!binding) throw new Error("write binding missing");
+        await binding.execute(tool.input, {
+          toolCallId: tool.id,
+          signal: input.signal,
+        });
+      },
+    });
+    h.owner.setSuccessfulWriteProcessor(processSuccessfulWrite);
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: ["create_event"] as never }),
+    );
+    await nativeStarted.promise;
+    expect(h.owner.cancel(context, { turnId: TURN_A })).toMatchObject({
+      status: "ok",
+      found: true,
+    });
+    nativeResult.resolve(
+      JSON.stringify({ entityId: "event-stop", undoJournalId: "undo-stop" }),
+    );
+
+    await expect(started).rejects.toThrow(/MASTRA_AGENT_TURN_CANCELLED/);
+    expect(writeReceipt).toHaveBeenCalledExactlyOnceWith(context.sender.id, {
+      targetId: "event-stop",
+      undoId: "undo-stop",
+    });
+    expect(processSuccessfulWrite).toHaveBeenCalledExactlyOnceWith(
+      "agent_event_create",
+      expect.objectContaining({ projectId: "project-1" }),
+      expect.objectContaining({ undoJournalId: "undo-stop" }),
+      context.sender.id,
+    );
+  });
+
+  it("executes create_event through the typed writer and records its undo id", async () => {
+    const writeReceipt = vi.fn(() => true);
+    const writeResponse: AgentWireResponse = {
+      blocks: [
+        {
+          type: "tool_use",
+          id: "event-call-1",
+          name: "create_event",
+          input: {
+            title: "Arrival",
+            startTime: 4,
+            precision: "exact",
+            secret: false,
+          },
+        },
+      ],
+      stopReason: "tool_use",
+    };
+    const eventWriter = vi.fn(async (_payload: unknown) =>
+      JSON.stringify({
+        entityId: "event-1",
+        undoJournalId: "undo-event-1",
+      }),
+    );
+    const h = harness({
+      responses: [writeResponse],
+      nativeWriterMethods: { agentEventCreate: eventWriter },
+      policyDbExecute: async () =>
+        readAnswer([{ ai_policy: FULL_AI_POLICY_JSON }]),
+      issueWriteCapabilities: (senderId, args, response, backend, identity) =>
+        issueAgentAuthorityCapabilitiesForSender(
+          senderId,
+          args as never,
+          response,
+          backend,
+          identity as never,
+        ),
+      agentAuthorityRequestId,
+      bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+      sendWriteCompleted: writeReceipt,
+      runTurn: async (input) => {
+        const first = await sendPreparedRequest(
+          input,
+          auditRequestFor(input),
+          0,
+        );
+        const tool = first.response.blocks[0];
+        if (tool?.type !== "tool_use") throw new Error("write tool missing");
+        const binding = input.bindings?.find((item) => item.name === tool.name);
+        if (!binding) throw new Error("write binding missing");
+        const result = await binding.execute(tool.input, {
+          toolCallId: tool.id,
+          signal: input.signal,
+        });
+        input.onToolResult?.({
+          toolCallId: tool.id,
+          toolName: tool.name,
+          tokens: result.tokensUsed,
+          summary: result.summary,
+        });
+      },
+    });
+    const { context } = h.newContext();
+    const result = completed(
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, { tools: ["create_event"] as never }),
+      ),
+    );
+
+    expect(eventWriter).toHaveBeenCalledOnce();
+    expect(eventWriter.mock.calls[0]?.[0]).not.toHaveProperty("secret");
+    expect(writeReceipt).toHaveBeenCalledExactlyOnceWith(context.sender.id, {
+      targetId: "event-1",
+      undoId: "undo-event-1",
+    });
+    expect(result.loopResult?.toolCallRecords[0]).toMatchObject({
+      name: "create_event",
+      undoId: "undo-event-1",
+      content: { entityId: "event-1", undoJournalId: "undo-event-1" },
+    });
+  });
+
+  it.each([
+    {
+      name: "update_foreshadow",
+      input: { id: "foreshadow-1", baseVersion: 4, title: "Revised" },
+      method: "agentForeshadowUpdate",
+      check: (payload: Record<string, unknown>) => {
+        expect(payload).toMatchObject({
+          foreshadowId: "foreshadow-1",
+          baseVersion: 4,
+        });
+        expect(payload).not.toHaveProperty("id");
+      },
+    },
+    {
+      name: "create_codex_entry",
+      input: {
+        type: "character",
+        name: "Mina",
+        content: "# Bio\n\nText",
+        aliases: [" Mina ", ""],
+      },
+      method: "agentCodexCreate",
+      check: (payload: Record<string, unknown>) => {
+        expect(payload).toMatchObject({
+          typeSlug: "character",
+          aliases: '["Mina"]',
+        });
+        expect(payload).not.toHaveProperty("type");
+        expect(JSON.parse(String(payload.content))).toMatchObject({
+          type: "doc",
+        });
+      },
+    },
+    {
+      name: "update_codex_entry",
+      input: { id: "entry-1", name: "Mina" },
+      method: "agentCodexUpdate",
+      check: (payload: Record<string, unknown>) => {
+        expect(payload).toMatchObject({ entryId: "entry-1", baseVersion: 7 });
+        expect(payload).not.toHaveProperty("id");
+      },
+    },
+    {
+      name: "update_event",
+      input: { eventId: "event-1", title: "Arrival" },
+      method: "agentEventUpdate",
+      check: (payload: Record<string, unknown>) => {
+        expect(payload).toMatchObject({
+          eventId: "event-1",
+          title: "Arrival",
+          baseVersion: 3,
+        });
+      },
+    },
+  ] as const)(
+    "normalizes $name before capability binding and Native dispatch",
+    async ({ name, input, method, check }) => {
+      const writer = vi.fn(async (_payload: unknown) =>
+        JSON.stringify({
+          entityId: `${name}-entity`,
+          version: 8,
+          changeEventUid: "write-event",
+          undoJournalId: "write-undo",
+        }),
+      );
+      const response: AgentWireResponse = {
+        blocks: [{ type: "tool_use", id: `call-${name}`, name, input }],
+        stopReason: "tool_use",
+      };
+      const h = harness({
+        responses: [response],
+        nativeWriterMethods: {
+          [method]: writer,
+          eventGetVersion: async () => "3",
+        } as never,
+        readDbExecute: async () =>
+          JSON.stringify({
+            __grimodexDbResultKind: "read",
+            rows: [{ version: 7 }],
+          }),
+        issueWriteCapabilities: (senderId, args, result, backend, identity) =>
+          issueAgentAuthorityCapabilitiesForSender(
+            senderId,
+            args as never,
+            result,
+            backend,
+            identity as never,
+          ),
+        agentAuthorityRequestId,
+        bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+        sendWriteCompleted: vi.fn(() => true),
+        runTurn: async (turn) => {
+          await sendPreparedRequest(turn, auditRequestFor(turn), 0);
+          const binding = turn.bindings?.find(
+            (candidate) => candidate.name === name,
+          );
+          if (!binding) throw new Error("write binding missing");
+          await binding.execute(input, {
+            toolCallId: `call-${name}`,
+            signal: turn.signal,
+          });
+        },
+      });
+      const { context } = h.newContext();
+      await h.owner.start(
+        context,
+        startRequest(TURN_A, { tools: [name] as never }),
+      );
+
+      expect(writer).toHaveBeenCalledOnce();
+      const payload = writer.mock.calls[0]?.[0] as Record<string, unknown>;
+      check(payload);
+      expect(payload).toMatchObject({
+        projectId: "project-1",
+        writerSessionId: expect.any(String),
+      });
+    },
+  );
+});
+
+describe("MP-6 Main bindings for the tree plan and staged scene body", () => {
+  async function startWrite(
+    name: "apply_ai_tree_plan" | "propose_scene_body",
+    args: Record<string, unknown>,
+    sendWriteCompleted: (senderId: number, payload: unknown) => boolean,
+    memory?: Pick<MastraTurnOwnerOptions, "memoryOwner" | "memoryRunRecorder">,
+  ) {
+    const response: AgentWireResponse = {
+      blocks: [{ type: "tool_use", id: `call-${name}`, name, input: args }],
+      stopReason: "tool_use",
+    };
+    const h = harness({
+      ...memory,
+      responses: [response, { blocks: [], stopReason: "end_turn" }],
+      issueWriteCapabilities: (
+        senderId,
+        request,
+        result,
+        backend,
+        identity,
+        defer,
+      ) =>
+        issueAgentAuthorityCapabilitiesForSender(
+          senderId,
+          request as never,
+          result,
+          backend,
+          identity as never,
+          defer,
+        ),
+      agentAuthorityRequestId,
+      bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+      sendWriteCompleted,
+      runTurn: async (input) => {
+        const first = await sendPreparedRequest(
+          input,
+          auditRequestFor(input),
+          0,
+        );
+        const tool = first.response.blocks[0];
+        if (tool?.type !== "tool_use") throw new Error("write tool missing");
+        const binding = input.bindings?.find((item) => item.name === name);
+        if (!binding) throw new Error("write binding missing");
+        const result = await binding.execute(tool.input, {
+          toolCallId: tool.id,
+          signal: input.signal,
+        });
+        input.onToolResult?.({
+          toolCallId: tool.id,
+          toolName: name,
+          tokens: result.tokensUsed,
+          summary: result.summary,
+        });
+        await sendPreparedRequest(input, auditRequestFor(input), 1);
+      },
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(
+      context,
+      startRequest(TURN_A, { tools: [name] as never }),
+    );
+    await vi.waitFor(() => expect(questionDeliveries).toHaveLength(1));
+    return {
+      h,
+      context,
+      started,
+      question: questionDeliveries[0]?.[2] as MastraAgentTurnQuestionPayload,
+    };
+  }
+
+  it("routes propose_scene_body to the renderer staging handler without completing a body write", async () => {
+    const sendWriteCompleted = vi.fn(() => true);
+    const resolveMastraMemoryRun = vi.fn(() => "trusted-run");
+    const { h, context, started, question } = await startWrite(
+      "propose_scene_body",
+      { sceneId: "scene-1", text: "Proposal", mode: "append" },
+      sendWriteCompleted,
+      {
+        memoryOwner: new MemoryRuntimeOwner({} as NativeMemoryBackend),
+        memoryRunRecorder: { resolveMastraMemoryRun },
+      },
+    );
+    expect(question).toMatchObject({
+      toolName: "propose_scene_body",
+      args: { sceneId: "scene-1", text: "Proposal", mode: "append" },
+      authorization: { capability: expect.any(String) },
+    });
+    await h.owner.answer(context, {
+      requestId: question.requestId,
+      result: {
+        toolCallId: question.toolCallId,
+        name: "propose_scene_body",
+        content: {
+          stagingId: "stage-1",
+          sceneId: "scene-1",
+          status: "proposed",
+        },
+        summary: "staged",
+        tokensUsed: 1,
+      },
+    });
+    const result = completed(await started);
+    expect(resolveMastraMemoryRun).toHaveBeenCalledWith(
+      expect.anything(),
+      "waiting_approval",
+    );
+    expect(result.loopResult?.toolCallRecords[0]).toMatchObject({
+      name: "propose_scene_body",
+      content: { stagingId: "stage-1", status: "proposed" },
+    });
+    expect(sendWriteCompleted).not.toHaveBeenCalled();
+  });
+
+  it("records the native tree plan undo id and emits the identifier-only completion", async () => {
+    const sendWriteCompleted = vi.fn(() => true);
+    const { h, context, started, question } = await startWrite(
+      "apply_ai_tree_plan",
+      { kind: "scaffold", ops: [{ op: "create" }] },
+      sendWriteCompleted,
+    );
+    await h.owner.answer(context, {
+      requestId: question.requestId,
+      result: {
+        toolCallId: question.toolCallId,
+        name: "apply_ai_tree_plan",
+        content: {
+          createdIds: ["scene-1"],
+          movedIds: [],
+          renamedIds: [],
+          undoId: "undo-tree-1",
+        },
+        summary: "Applied tree plan",
+        tokensUsed: 4,
+        undoId: "undo-tree-1",
+      },
+    });
+    const result = completed(await started);
+    expect(result.loopResult?.toolCallRecords[0]).toMatchObject({
+      name: "apply_ai_tree_plan",
+      undoId: "undo-tree-1",
+      content: { createdIds: ["scene-1"], undoId: "undo-tree-1" },
+    });
+    expect(sendWriteCompleted).toHaveBeenCalledExactlyOnceWith(
+      context.sender.id,
+      {
+        targetId: "scene-1",
+        undoId: "undo-tree-1",
+      },
+    );
   });
 });

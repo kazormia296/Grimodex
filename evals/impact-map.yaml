@@ -8,8 +8,8 @@ allSuites:
   - narrative-runtime
   - narrative-extraction
   - narrative-semantic-contract
-  - nir1-entity-relation-review
   - nir1-capacity-diagnostics
+  - nir1-entity-relation-review
 rules:
   - id: quality-foundation
     reason: Quality policy, instruction entrypoints, skills, selectors, and evaluation metadata affect every gate.
@@ -156,6 +156,40 @@ rules:
       - src/help/**
       - electron/shared/agentSettingCatalog.ts
       - electron/shared/agentSettingGlobalSettingsIpc.test.ts
+      - electron/shared/ipcCallerTimeouts.ts
+      - electron/shared/ipcCallerTimeouts.test.ts
+      - electron/shared/agentReadToolDefinitions.ts
+      - electron/shared/agentReadToolDefinitions.static.test.ts
+      - electron/shared/readDomain/db/schema.ts
+      - electron/shared/readDomain/core/readExecutors.ts
+      - electron/shared/readDomain/core/treeReadTools.ts
+      - electron/shared/readDomain/core/plotThreadTools.ts
+      - electron/shared/readDomain/core/codexTagTools.ts
+      - electron/shared/readDomain/core/searchTools.ts
+      - electron/shared/readDomain/core/searchHelpers.ts
+      - electron/shared/readDomain/core/foreshadowTools.ts
+      - electron/shared/readDomain/core/chronicleTools.ts
+      - electron/shared/readDomain/core/chronicleSearchTools.ts
+      - electron/shared/readDomain/core/chronicleReadExecutors.ts
+      - electron/shared/readDomain/core/codexTools.ts
+      - electron/shared/readDomain/core/codexReadExecutors.ts
+      - electron/shared/readDomain/core/codexEntryTools.ts
+      - electron/shared/readDomain/core/codexEntryExecutors.ts
+      - electron/shared/readDomain/core/sharedLoader.ts
+      - electron/shared/readDomain/core/readContext.ts
+      - electron/shared/readDomain/core/toolResult.ts
+      - electron/shared/readDomain/core/readExecutors.test.ts
+      - electron/shared/readDomain/core/searchTools.test.ts
+      - electron/shared/readDomain/core/foreshadowTools.test.ts
+      - electron/shared/readDomain/features/foreshadow/readRows.test.ts
+      - electron/shared/readDomain/core/chronicleTools.test.ts
+      - electron/shared/readDomain/core/chronicleSearchTools.test.ts
+      - electron/shared/readDomain/core/codexTools.test.ts
+      - electron/shared/readDomain/core/codexEntryTools.test.ts
+      - electron/shared/readDomain/core/chronicleMainContext.test.ts
+      - electron/shared/readDomain/features/chronicle/readRows.test.ts
+      - electron/shared/readDomain/core/core.static.test.ts
+      - electron/main/mastraReadParity.pipeline.spec.ts
       - src/features/settings/agentSettingApply.ts
       - src/features/settings/agentSettingCatalog.test.ts
       - src/features/chat/components/SettingProposalCard.tsx
@@ -336,8 +370,11 @@ rules:
       - scripts/quality/validate-semantic-core-boundary.mjs
       - scripts/quality/validate-semantic-core-boundary.test.mjs
       - electron/main/ipc.ts
+      - electron/main/agentToolInputDigest.ts
       - electron/main/ipc.test.ts
       - src/lib/tauri.ts
+      - electron/shared/ipcCallerTimeouts.ts
+      - electron/shared/ipcCallerTimeouts.test.ts
       - src/lib/tauri.electron.test.ts
     requirements:
       - GDX-NARR-SEMANTIC-CONTRACT-001
@@ -396,8 +433,11 @@ rules:
       - src/features/related-scenes/nir1RelatedScenesFusion.test.ts
       - src/lib/tauri.electron.test.ts
       - src/lib/tauri.ts
+      - electron/shared/ipcCallerTimeouts.ts
+      - electron/shared/ipcCallerTimeouts.test.ts
       - electron/main/ipc.test.ts
       - electron/main/ipc.ts
+      - electron/main/agentToolInputDigest.ts
       - electron/main/profileEgress.test.ts
       - electron/main/profileEgress.ts
       - electron/native/grimodex-node/index.d.ts
@@ -628,6 +668,8 @@ rules:
       - src/features/layout/adaptive/MobileWorkspaceSurfaces.tsx
       - src/features/layout/adaptive/MobileWorkspaceSurfaces.egress.test.tsx
       - src/lib/tauri.ts
+      - electron/shared/ipcCallerTimeouts.ts
+      - electron/shared/ipcCallerTimeouts.test.ts
       - src/lib/tauri.egressClosure.test.ts
       - src/features/chat/components/ChatInput.editClosed.test.tsx
       - src/features/chat/components/ChatInput.nonSceneEdit.test.tsx
@@ -770,6 +812,7 @@ rules:
       - src/features/revision/projectSnapshotNative.ts
       - src/features/revision/projectSnapshotScopes.ts
       - src/db/schema.ts
+      - electron/shared/readDomain/db/schema.ts
       - src/db/generated/schema-contract.json
       - src/db/projectCalendarSchema.test.ts
       - src/lib/browser-mock.ts
@@ -1355,6 +1398,7 @@ rules:
       - electron/main/narrativeFreshness.ts
       - electron/main/narrativeFreshness.test.ts
       - electron/main/ipc.ts
+      - electron/main/agentToolInputDigest.ts
       - electron/main/ipc.test.ts
       - electron/main/relatedScenesSearchAuthority.ts
       - electron/main/relatedScenesSearchAuthority.test.ts

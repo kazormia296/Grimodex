@@ -378,9 +378,9 @@ test("registered CI exposes only opt-in canonical source contracts without gener
     assert.equal(gate.lane, scopeLane[id], `${id} change-scope lane`);
     if (gate.gated) assert.deepEqual(job.needs, ["changes"], `${id} needs the change scope`);
     // The frontend aggregate adds `!cancelled()` so that a failed split job turns
-    // the required check red instead of leaving it skipped (which branch
-    // protection would read as passing); its admission stays the ordinary one.
-    const aggregateGuard = id === "frontend" ? /^!cancelled\(\) && \((.+)\)$/su.exec(unwrapIf(job.if)) : null;
+    // the check red instead of leaving it skipped; its admission stays the ordinary one. Like
+    // rust-aggregate it is skipped when its first child is (frontend lane off, docs-only pull request).
+    const aggregateGuard = id === "frontend" ? /^!cancelled\(\) && \((.+)\) && needs\.frontend-static\.result != 'skipped'$/su.exec(unwrapIf(job.if)) : null;
     if (id === "frontend") assert.ok(aggregateGuard, "frontend aggregate must run after a failed split job");
     assert.equal(aggregateGuard ? aggregateGuard[1] : unwrapIf(gate.gated ? gate.original : job.if), unwrapIf(PRODUCT_JOURNEY_JOB_IDS.includes(id) || id === "changes"
       ? `\${{ !inputs.source_focused && !inputs.source_canonical_contracts${canonicalExclusion}${independentExclusion} }}`
@@ -846,7 +846,10 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   const workerOnly = { ...defaults, canonical_profile: "c-query-workers" };
   assert.deepEqual(admitted(workerOnly), ["nir1-c-query-worker"]);
   assert.equal(workers["runs-on"], "${{ matrix.os }}");
-  assert.equal(workers["timeout-minutes"], 45);
+  assert.equal(
+    workers["timeout-minutes"],
+    "${{ matrix.os == 'macos-latest' && 60 || 45 }}",
+  );
   const workerSelection = workers.steps[0];
   assert.equal(workerSelection.name, "Validate standalone C-query worker selection");
   assert.equal(workerSelection.if, "inputs.canonical_profile");
@@ -1034,10 +1037,10 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   // filters: its whole run text is pinned (like the failpoint step) and it is
   // represented in the list below by a fixed string, as the graph step is by its
   // `cargo test` line.
-  // The derivation above must see the impact commands as they are written: 6
+  // The derivation above must see the impact commands as they are written: 9
   // library commands and 1 integration command, each with the fixed prefix and
   // (for the library ones) the fixed tail.
-  assert.equal(nativeCaptureImpactLib.length, 6);
+  assert.equal(nativeCaptureImpactLib.length, 9);
   assert.equal(nativeCaptureImpactIntegration.length, 1);
   for (const command of nativeCaptureImpactCommands) assert.deepEqual(command.slice(0, command.indexOf("--features")), nativeCaptureImpactPrefix);
   for (const command of nativeCaptureImpactLib) assert.deepEqual(nativeCaptureImpactTail(command).slice(2), ["--", "--test-threads=1"]);
@@ -1135,7 +1138,7 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   }
   // The product-configuration guard, one filter at a time: a filter that matches
   // no test fails the step (naming it on stderr) and no later filter is called, a
-  // failing cargo keeps its exit code at any position, and the six cargo calls
+  // failing cargo keeps its exit code at any position, and the nine cargo calls
   // carry the feature, `--lib`, the filter and `--test-threads=1`. Run the real
   // step script against a fake cargo.
   const captureBin = await mkdtemp(path.join(tmpdir(), "native-capture-guard-"));

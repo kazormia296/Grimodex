@@ -1,8 +1,12 @@
+import { CHRONICLE_EVENT_DATE_REQUIRED } from "@/../electron/shared/chronicleEventDate";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 const m = vi.hoisted(() => ({
-  agentCreateEvent: vi.fn(async () => ({ id: "e-new", title: "戴冠" })),
-  agentUpdateEvent: vi.fn(async () => undefined),
+  agentCreateEvent: vi.fn(async (_input: Record<string, unknown>) => ({
+    id: "e-new",
+    title: "戴冠",
+  })),
+  agentUpdateEvent: vi.fn(async (_input: Record<string, unknown>) => undefined),
   agentDeleteEvent: vi.fn(async () => undefined),
   agentSetEventParticipants: vi.fn(async () => undefined),
   agentLinkSceneEvent: vi.fn(async () => undefined),
@@ -12,34 +16,45 @@ const m = vi.hoisted(() => ({
 }));
 vi.mock("@/features/agent-writes/event", () => m);
 
-// write-by-id ゲート(isEventVisibleForWrite)の依存をモック。対象 event は
-// 非 secret として可視扱いにし、既存の「対応関数を呼ぶ」契約を維持する。
+// write-by-id は現在 project の出来事を対象にする。
 vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: {
     getState: () => ({ projectId: "p1", nodes: [], activeSceneId: "s1" }),
   },
 }));
 const apiMock = vi.hoisted(() => ({
-  listEvents: vi.fn(async () => [
-    {
-      id: "e1",
-      secret: false,
-      revealSceneId: null as string | null,
-      version: 4,
-    },
-    {
-      id: "a",
-      secret: false,
-      revealSceneId: null as string | null,
-      version: 2,
-    },
-    {
-      id: "b",
-      secret: false,
-      revealSceneId: null as string | null,
-      version: 3,
-    },
-  ]),
+  listEvents: vi.fn(async (projectId: string) =>
+    [
+      {
+        id: "e1",
+        projectId: "p1",
+        secret: true,
+        revealSceneId: null as string | null,
+        version: 4,
+      },
+      {
+        id: "a",
+        projectId: "p1",
+        secret: true,
+        revealSceneId: null as string | null,
+        version: 2,
+      },
+      {
+        id: "b",
+        projectId: "p1",
+        secret: false,
+        revealSceneId: null as string | null,
+        version: 3,
+      },
+      {
+        id: "other-project-event",
+        projectId: "p2",
+        secret: true,
+        revealSceneId: null as string | null,
+        version: 9,
+      },
+    ].filter((event) => event.projectId === projectId),
+  ),
   listSceneEventsForProject: vi.fn(async () => []),
 }));
 vi.mock("@/features/chronicle/api", () => apiMock);
@@ -75,11 +90,38 @@ describe("createEventTool", () => {
     expect(m.agentCreateEvent).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [{ title: "dated" }, CHRONICLE_EVENT_DATE_REQUIRED],
+    [{ title: "dated", startTime: 1 }, "precision is required"],
+    [
+      { title: "dated", startTime: "1", precision: "exact" },
+      CHRONICLE_EVENT_DATE_REQUIRED,
+    ],
+    [
+      { title: "dated", startTime: 1, precision: "certain" },
+      "precision is required",
+    ],
+    [
+      {
+        title: "dated",
+        startTime: 1,
+        precision: "exact",
+        startGranularity: "none",
+      },
+      CHRONICLE_EVENT_DATE_REQUIRED,
+    ],
+  ])("必須日時・確度と粒度を検証する: %j", async (input, error) => {
+    const result = await createEventTool(input);
+    expect(result.error).toContain(error);
+    expect(m.agentCreateEvent).not.toHaveBeenCalled();
+  });
+
   it("入力を parse して agentCreateEvent を呼び id を返す", async () => {
     const r = await createEventTool(
       {
         title: "戴冠",
         kind: "generic",
+        precision: "approx",
         primaryCodexId: "c1",
         startTime: 12,
         participantCodexIds: ["c2", "c3"],
@@ -94,16 +136,40 @@ describe("createEventTool", () => {
         kind: "generic",
         primaryCodexId: "c1",
         startTime: 12,
+        precision: "approx",
         participantCodexIds: ["c2", "c3"],
         sceneIds: ["s1"],
       }),
     );
+    expect(m.agentCreateEvent.mock.calls[0]?.[0]).not.toHaveProperty("secret");
     expect((r.content as { id: string }).id).toBe("e-new");
+  });
+
+  it.each([true, "true", 1, null])(
+    "secret=%j は Native writer を呼ばずに拒否する",
+    async (secret) => {
+      const r = await createEventTool(
+        { title: "x", secret },
+        "event-secret-rejected-request",
+      );
+      expect(r.error).toBe(
+        "secret is no longer supported: events cannot be hidden from the AI. Omit it.",
+      );
+      expect(m.agentCreateEvent).not.toHaveBeenCalled();
+    },
+  );
+
+  it("secret=false は捨てて Native writer に渡さない", async () => {
+    await createEventTool(
+      { title: "x", startTime: 1, precision: "exact", secret: false },
+      "event-secret-false-request",
+    );
+    expect(m.agentCreateEvent.mock.calls[0]?.[0]).not.toHaveProperty("secret");
   });
 
   it("不正 kind は generic に丸める", async () => {
     await createEventTool(
-      { title: "x", kind: "bogus" },
+      { title: "x", kind: "bogus", startTime: 1, precision: "exact" },
       "event-invalid-kind-request",
     );
     expect(m.agentCreateEvent).toHaveBeenCalledWith(
@@ -113,7 +179,10 @@ describe("createEventTool", () => {
 
   it("agentCreateEvent の例外は error として返す（throw しない）", async () => {
     m.agentCreateEvent.mockRejectedValueOnce(new Error("policy off"));
-    const r = await createEventTool({ title: "x" }, "event-error-request");
+    const r = await createEventTool(
+      { title: "x", startTime: 1, precision: "exact" },
+      "event-error-request",
+    );
     expect(r.error).toBe("policy off");
     expect(r.content).toBeNull();
   });
@@ -122,7 +191,7 @@ describe("createEventTool", () => {
 describe("durable Chronicle request identity", () => {
   it("全 mutating tool は Executor 由来 requestId 欠落時に writer を呼ばない", async () => {
     const results = await Promise.all([
-      createEventTool({ title: "x" }),
+      createEventTool({ title: "x", startTime: 1, precision: "exact" }),
       updateEventTool({ eventId: "e1", title: "x" }),
       deleteEventTool({ eventId: "e1" }),
       stampSceneEventTool({ sceneId: "s1", eventId: "e1" }),
@@ -145,7 +214,20 @@ describe("update/delete", () => {
   it("update_event は eventId 必須", async () => {
     expect((await updateEventTool({})).error).toBe("eventId is required");
   });
-  it("update_event は可視性確認時の version を CAS base に渡す", async () => {
+
+  it.each([
+    [{ eventId: "e1", startTime: null }, CHRONICLE_EVENT_DATE_REQUIRED],
+    [
+      { eventId: "e1", startGranularity: "none" },
+      CHRONICLE_EVENT_DATE_REQUIRED,
+    ],
+    [{ eventId: "e1", precision: "certain" }, "precision must be one of"],
+  ])("update_event は日時削除・無効値を拒否する: %j", async (input, error) => {
+    const result = await updateEventTool(input, "event-update-request");
+    expect(result.error).toContain(error);
+    expect(m.agentUpdateEvent).not.toHaveBeenCalled();
+  });
+  it("project 内 event lookup で得た version を CAS base に渡す", async () => {
     await updateEventTool(
       { eventId: "e1", title: "updated" },
       "event-update-request",
@@ -157,6 +239,33 @@ describe("update/delete", () => {
         title: "updated",
       }),
       { requestId: "event-update-request" },
+    );
+    expect(m.agentUpdateEvent.mock.calls[0]?.[0]).not.toHaveProperty("secret");
+  });
+
+  it.each([true, "true", 1, null])(
+    "update_event の secret=%j は Native writer を呼ばずに拒否する",
+    async (secret) => {
+      const r = await updateEventTool(
+        { eventId: "e1", secret },
+        "event-update-secret-rejected-request",
+      );
+      expect(r.error).toBe(
+        "secret is no longer supported: events cannot be hidden from the AI. Omit it.",
+      );
+      expect(m.agentUpdateEvent).not.toHaveBeenCalled();
+    },
+  );
+
+  it("update_event の secret=false は捨てて Native writer に渡さない", async () => {
+    await updateEventTool(
+      { eventId: "e1", precision: "approx", secret: false },
+      "event-update-secret-false-request",
+    );
+    expect(m.agentUpdateEvent.mock.calls[0]?.[0]).not.toHaveProperty("secret");
+    expect(m.agentUpdateEvent.mock.calls[0]?.[0]).toHaveProperty(
+      "precision",
+      "approx",
     );
   });
   it("delete_event は agentDeleteEvent を呼ぶ", async () => {
@@ -174,7 +283,7 @@ describe("scene stamp/unstamp", () => {
       "required",
     );
   });
-  it("stamp/unstamp が対応関数を呼ぶ", async () => {
+  it("stamp/unstamp allow a secret event by id", async () => {
     await stampSceneEventTool(
       { sceneId: "s1", eventId: "e1" },
       "event-stamp-request",
@@ -193,7 +302,7 @@ describe("scene stamp/unstamp", () => {
 });
 
 describe("participants / relations", () => {
-  it("set_event_participants は codex 配列を渡す", async () => {
+  it("set_event_participants allows a secret event by id", async () => {
     await setEventParticipantsTool(
       {
         eventId: "e1",
@@ -207,7 +316,7 @@ describe("participants / relations", () => {
       { baseVersion: 4, requestId: "event-participants-request" },
     );
   });
-  it("relation add/remove は cause+effect 必須＋呼び出し", async () => {
+  it("relation add/remove allow a secret event endpoint", async () => {
     expect((await addEventRelationTool({ causeEventId: "a" })).error).toContain(
       "required",
     );
@@ -229,7 +338,7 @@ describe("participants / relations", () => {
 });
 
 describe("ターン内共有キャッシュ", () => {
-  it("relation add は cause/effect 2 回の可視性チェックで listEvents を 1 回に畳む", async () => {
+  it("relation add は cause/effect の存在確認で listEvents を 1 回に畳む", async () => {
     await addEventRelationTool(
       { causeEventId: "a", effectEventId: "b" },
       "event-relation-cache-request",
@@ -254,22 +363,31 @@ describe("ターン内共有キャッシュ", () => {
   });
 });
 
-describe("AI 秘匿 write-by-id ゲート", () => {
-  it("hidden な secret event への update/delete は呼ばず generic not found", async () => {
-    apiMock.listEvents.mockResolvedValueOnce([
-      { id: "sec", secret: true, revealSceneId: null, version: 5 },
-    ]);
-    const r = await updateEventTool({ eventId: "sec", title: "leak" });
-    expect(r.error).toBe("Event not found");
-    expect(m.agentUpdateEvent).not.toHaveBeenCalled();
+describe("write-by-id project scope", () => {
+  it("allows secret project events and retains the event version for update/delete", async () => {
+    await updateEventTool(
+      { eventId: "e1", title: "updated" },
+      "secret-update-request",
+    );
+    expect(m.agentUpdateEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ eventId: "e1", baseVersion: 4 }),
+      { requestId: "secret-update-request" },
+    );
 
-    // 次ターン相当としてキャッシュを破棄し、2 個目の mockResolvedValueOnce を使わせる。
-    invalidateChronicleToolCache();
-    apiMock.listEvents.mockResolvedValueOnce([
-      { id: "sec", secret: true, revealSceneId: null, version: 5 },
-    ]);
-    const d = await deleteEventTool({ eventId: "sec" });
-    expect(d.error).toBe("Event not found");
-    expect(m.agentDeleteEvent).not.toHaveBeenCalled();
+    await deleteEventTool({ eventId: "e1" }, "secret-delete-request");
+    expect(m.agentDeleteEvent).toHaveBeenCalledWith("e1", {
+      baseVersion: 4,
+      requestId: "secret-delete-request",
+    });
+    expect(apiMock.listSceneEventsForProject).not.toHaveBeenCalled();
+  });
+
+  it("does not find events outside the current project or absent ids", async () => {
+    for (const eventId of ["other-project-event", "missing-event"]) {
+      expect((await updateEventTool({ eventId, title: "updated" })).error).toBe(
+        "Event not found",
+      );
+    }
+    expect(m.agentUpdateEvent).not.toHaveBeenCalled();
   });
 });

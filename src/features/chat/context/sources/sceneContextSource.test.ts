@@ -1,18 +1,31 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
+const { approvedCodexFilterMock } = vi.hoisted(() => ({
+  approvedCodexFilterMock: vi.fn(),
+}));
+vi.mock(
+  "@/features/narrative-semantic-core/nir1EntityRelationRevisionApi",
+  async (importOriginal) => ({
+    ...(await importOriginal()),
+    readApprovedNir1EntityRelationCodexEntryIds: approvedCodexFilterMock,
+  }),
+);
 import type { CodexEntryPhase, CodexPhaseDetailOverride } from "@/db/schema";
 import type { CodexContextEntry } from "@/features/codex/api";
+import { decideCodexAiVisibility } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { PinnedCodexEntryWithData } from "../../chatApi";
 import type { ChatMessage } from "../../chatTypes";
 import { buildSystemPrompt } from "../../contextBuilder";
+import { createApprovedCodexRanker } from "../../context/approvedCodexRank";
 import { createSceneTurnContextRequest } from "../turnContextRequest";
 import { resolveChatTurnRoute } from "../../turn/resolveTurnRoute";
 import { DEFAULT_AI_SETTINGS, type AiSettings } from "../../types";
 import {
   collectSceneContext,
   createSceneContextSourceDeps,
+  type SceneContextSourceDeps,
 } from "./sceneContextSource";
 
 const NOW = "2026-01-01T00:00:00.000Z";
@@ -115,6 +128,8 @@ interface RequestOverrides {
   entries?: CodexContextEntry[];
   sceneContent?: string;
   sceneContentJson?: string;
+  /** A povName already present on the immutable snapshot scene (must never be trusted). */
+  snapshotPovName?: string;
   inputPinnedEntryIds?: string[];
   activeTabId?: string;
   prefetch?: boolean;
@@ -126,6 +141,9 @@ interface RequestOverrides {
   semanticRecallEnabled?: boolean;
   hybridRecallEnabled?: boolean;
   semanticRerankerMode?: "off" | "shadow" | "apply";
+  /** The current scene id of the request (default "scene-1"). */
+  sceneId?: string;
+  chronicleEnabled?: boolean;
   route?: ReturnType<typeof resolveChatTurnRoute> | null;
   workspaceIdentity?: {
     workspaceKey: string;
@@ -142,7 +160,7 @@ function request(overrides: RequestOverrides = {}) {
       ? { workspaceIdentity: overrides.workspaceIdentity }
       : {}),
     sessionId: overrides.sessionId ?? null,
-    sceneId: "scene-1",
+    sceneId: overrides.sceneId ?? "scene-1",
     mode: "chat",
     route: overrides.route ?? null,
     budget: { contextWindow: 16_384, deliveryMode: "plain" },
@@ -160,7 +178,7 @@ function request(overrides: RequestOverrides = {}) {
       : null,
     settings: {
       injectBeats: false,
-      chronicleEnabled: false,
+      chronicleEnabled: overrides.chronicleEnabled ?? false,
       semanticRecallEnabled: overrides.semanticRecallEnabled ?? false,
       episodicRecallEnabled: false,
       hybridRecallEnabled: overrides.hybridRecallEnabled ?? false,
@@ -170,9 +188,12 @@ function request(overrides: RequestOverrides = {}) {
     trackRecallPromote: false,
     sourceSnapshot: {
       scene: {
-        id: "scene-1",
+        id: overrides.sceneId ?? "scene-1",
         title: "Scene",
         content: overrides.sceneContent ?? "Body",
+        ...(overrides.snapshotPovName !== undefined
+          ? { povName: overrides.snapshotPovName }
+          : {}),
         ...(overrides.sceneContentJson
           ? { contentJson: overrides.sceneContentJson }
           : {}),
@@ -260,6 +281,59 @@ function phaseDeps(phases: CodexEntryPhase[], options: PhaseDepsOptions = {}) {
 }
 
 describe("collectSceneContext", () => {
+  it("does not call the approved Codex filter while the rank flag is closed", async () => {
+    approvedCodexFilterMock.mockClear();
+    const alice = entry({ id: "alice", name: "Alice" });
+    const result = await collectSceneContext(
+      request({
+        workspaceIdentity: {
+          workspaceKey: "/workspace",
+          workspaceOpenRevision: 1,
+        },
+        mentionedCodexIds: ["alice"],
+        entries: [alice],
+      }),
+      createSceneContextSourceDeps({ listTreeNodes: () => [sceneNode] }),
+    );
+
+    expect(
+      result.promptInput.codexEntries?.some(
+        (candidate) => candidate.id === "alice",
+      ),
+    ).toBe(true);
+    expect(approvedCodexFilterMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the budget-selected L4 set when ranking from the scene source", async () => {
+    const entries = ["first", "middle", "last"].map((id) =>
+      entry({ id, name: id, summary: "設定".repeat(120) }),
+    );
+    const collected = await collectSceneContext(
+      request({ mentionedCodexIds: entries.map(({ id }) => id), entries }),
+      createSceneContextSourceDeps({ listTreeNodes: () => [sceneNode] }),
+    );
+    const input = {
+      ...collected.promptInput,
+      contextWindow: 1_200,
+      outputReservationTokens: 100,
+      conversationTokens: 0,
+    };
+    const baseline = buildSystemPrompt(input);
+    const baselineKeys = baseline.contextPlan!.items.map((item) => item.key);
+    const approvedId = baselineKeys.at(-1)!.slice("codex:".length);
+    const ranked = buildSystemPrompt({
+      ...input,
+      approvedCodexRanker: createApprovedCodexRanker(new Set([approvedId])),
+    });
+    const rankedKeys = ranked.contextPlan!.items.map((item) => item.key);
+
+    expect(baselineKeys.length).toBeLessThan(entries.length);
+    expect(baselineKeys.length).toBeGreaterThan(1);
+    expect(new Set(rankedKeys)).toEqual(new Set(baselineKeys));
+    expect(rankedKeys[0]).toBe(`codex:${approvedId}`);
+    expect(rankedKeys).not.toEqual(baselineKeys);
+  });
+
   it("uses the request project id and source snapshot without global project lookup", async () => {
     const listCodexEntries = vi.fn(async () => []);
     const result = await collectSceneContext(
@@ -1235,6 +1309,218 @@ describe("collectSceneContext", () => {
   });
 });
 
+describe("collectSceneContext scene POV name (CPL/1 V1・V2)", () => {
+  function povDeps(
+    povCharacterId: string | null,
+    phases: CodexEntryPhase[] = [],
+    node: Partial<TreeNodeData> = {},
+  ) {
+    const povNode: TreeNodeData = { ...sceneNode, povCharacterId, ...node };
+    return {
+      ...phaseDeps(phases),
+      listTreeNodes: () => [povNode],
+      getTemporalResolution: () => ({
+        sceneTimeIndex: buildSceneTimeIndex([povNode]),
+        resolutionMode: "reading" as const,
+      }),
+    };
+  }
+
+  const povNameOf = (result: Awaited<ReturnType<typeof collectSceneContext>>) =>
+    result.promptInput.scene.povName;
+
+  it("names a visible POV character and renders it in L3 between time label and synopsis", async () => {
+    const alice = entry({ id: "alice", name: "Alice" });
+    const result = await collectSceneContext(
+      request({ entries: [alice] }),
+      povDeps("alice", [], { storyTimeLabel: "Dusk", synopsis: "SYN" }),
+    );
+    expect(povNameOf(result)).toBe("Alice");
+    const { prompt } = buildSystemPrompt({
+      ...result.promptInput,
+      scene: {
+        ...result.promptInput.scene,
+        storyTimeLabel: "Dusk",
+        synopsis: "SYN",
+      },
+      lang: "en",
+    });
+    expect(prompt.indexOf("Time: Dusk")).toBeLessThan(
+      prompt.indexOf("POV of this scene: Alice"),
+    );
+    expect(prompt.indexOf("POV of this scene: Alice")).toBeLessThan(
+      prompt.indexOf("Synopsis: SYN"),
+    );
+  });
+
+  it("names an always-mode POV character that is not mentioned in the body", async () => {
+    const alice = entry({ id: "alice", name: "Alice", contextMode: "always" });
+    const result = await collectSceneContext(
+      request({ entries: [alice], sceneContent: "nobody here" }),
+      povDeps("alice"),
+    );
+    expect(povNameOf(result)).toBe("Alice");
+  });
+
+  it("does not name a hidden POV character, and never trusts a povName on the snapshot", async () => {
+    const hidden = entry({
+      id: "alice",
+      name: "Alice",
+      contextMode: "hidden",
+    });
+    const result = await collectSceneContext(
+      request({ entries: [hidden], snapshotPovName: "Injected" }),
+      povDeps("alice"),
+    );
+    expect(povNameOf(result)).toBeUndefined();
+    expect(JSON.stringify(result.promptInput.scene)).not.toContain("Alice");
+    expect(JSON.stringify(result.promptInput.scene)).not.toContain("Injected");
+  });
+
+  it("names a character whose Phase at this scene lifts hidden", async () => {
+    const alice = entry({ id: "alice", name: "Alice", contextMode: "hidden" });
+    const result = await collectSceneContext(
+      request({ entries: [alice] }),
+      povDeps("alice", [
+        phase({
+          id: "phase-1",
+          entryId: alice.id,
+          contextModeOverride: "mentioned",
+        }),
+      ]),
+    );
+    expect(povNameOf(result)).toBe("Alice");
+  });
+
+  it("keeps the Codex name when a Phase at this scene overrides summary, content and mode", async () => {
+    const alice = entry({ id: "alice", name: "Alice", contextMode: "always" });
+    const result = await collectSceneContext(
+      request({ entries: [alice] }),
+      povDeps("alice", [
+        phase({
+          id: "phase-1",
+          entryId: alice.id,
+          summaryOverride: "Phase summary",
+          contentOverride: "Phase content",
+          contextModeOverride: "mentioned",
+        }),
+      ]),
+    );
+    expect(povNameOf(result)).toBe("Alice");
+  });
+
+  it("does not name a character whose Phase at this scene turns hidden", async () => {
+    const alice = entry({ id: "alice", name: "Alice", contextMode: "always" });
+    const result = await collectSceneContext(
+      request({ entries: [alice] }),
+      povDeps("alice", [
+        phase({
+          id: "phase-1",
+          entryId: alice.id,
+          contextModeOverride: "hidden",
+        }),
+      ]),
+    );
+    expect(povNameOf(result)).toBeUndefined();
+  });
+
+  it("does not name a POV id that is absent from the Codex index", async () => {
+    const bob = entry({ id: "bob", name: "Bob" });
+    const result = await collectSceneContext(
+      request({ entries: [bob] }),
+      povDeps("ghost"),
+    );
+    expect(povNameOf(result)).toBeUndefined();
+  });
+
+  it("names a suppress POV character without a pin (name only, no content)", async () => {
+    const alice = entry({
+      id: "alice",
+      name: "Alice",
+      contextMode: "suppress",
+      summary: "Alice private summary",
+    });
+    const result = await collectSceneContext(
+      request({ entries: [alice], sceneContent: "Alice appears" }),
+      povDeps("alice"),
+    );
+    expect(povNameOf(result)).toBe("Alice");
+    expect(JSON.stringify(result.promptInput)).not.toContain(
+      "Alice private summary",
+    );
+    expect(result.promptInput.codexEntries ?? []).toEqual([]);
+  });
+
+  it("names a suppress POV character that also has an explicit pin", async () => {
+    const alice = entry({
+      id: "alice",
+      name: "Alice",
+      contextMode: "suppress",
+    });
+    const result = await collectSceneContext(
+      request({ entries: [alice], sessionId: "session-1" }),
+      {
+        ...povDeps("alice"),
+        listPinnedCodex: async () => [pinnedCodex(alice)],
+      },
+    );
+    expect(povNameOf(result)).toBe("Alice");
+  });
+
+  it("names a POV character the author excluded from automatic context this turn", async () => {
+    const alice = entry({ id: "alice", name: "Alice", contextMode: "always" });
+    const result = await collectSceneContext(
+      request({ entries: [alice], excludedAutoEntryIds: ["alice"] }),
+      povDeps("alice"),
+    );
+    expect(povNameOf(result)).toBe("Alice");
+    expect(result.promptInput.codexEntries ?? []).toEqual([]);
+  });
+
+  it("does not name a POV character whose context mode is unreadable (fail closed)", async () => {
+    const alice = entry({
+      id: "alice",
+      name: "Alice",
+      contextMode: "garbled" as CodexContextEntry["contextMode"],
+    });
+    const result = await collectSceneContext(
+      request({ entries: [alice] }),
+      povDeps("alice"),
+    );
+    expect(povNameOf(result)).toBeUndefined();
+  });
+
+  it("adds nothing for a scene without a POV character", async () => {
+    const alice = entry({ id: "alice", name: "Alice", contextMode: "always" });
+    const withPovNull = await collectSceneContext(
+      request({ entries: [alice] }),
+      povDeps(null),
+    );
+    expect(povNameOf(withPovNull)).toBeUndefined();
+    const { prompt } = buildSystemPrompt(withPovNull.promptInput);
+    expect(prompt).not.toContain("この場面の視点");
+    expect(prompt).not.toContain("POV of this scene");
+  });
+
+  it("does not name a POV character on a non-scene node that shares the id", async () => {
+    const alice = entry({ id: "alice", name: "Alice", contextMode: "always" });
+    const result = await collectSceneContext(
+      request({ entries: [alice] }),
+      povDeps("alice", [], { nodeType: "folder" }),
+    );
+    expect(povNameOf(result)).toBeUndefined();
+  });
+
+  it("does not render a blank Codex name", async () => {
+    const blank = entry({ id: "alice", name: "   ", contextMode: "always" });
+    const result = await collectSceneContext(
+      request({ entries: [blank] }),
+      povDeps("alice"),
+    );
+    expect(povNameOf(result)).toBeUndefined();
+  });
+});
+
 describe("collectSceneContext previousScene reading order", () => {
   function treeNode(
     overrides: Partial<TreeNodeData> &
@@ -1309,5 +1595,480 @@ describe("collectSceneContext previousScene reading order", () => {
 
     expect(result.promptInput.previousScene).toBeUndefined();
     expect(result.promptInput.storySoFar).toBeUndefined();
+  });
+});
+
+describe("collectSceneContext when the current scene cannot be resolved (DR-MP4-41 の向き)", () => {
+  const SCENE_2 = "scene-2";
+  const sceneTwo: TreeNodeData = {
+    ...sceneNode,
+    id: SCENE_2,
+    title: "Scene 2",
+    sortOrder: "a1",
+  };
+  const noteNode: TreeNodeData = {
+    ...sceneNode,
+    id: "n-note",
+    title: "Note",
+    nodeType: "note",
+  };
+
+  /** Each entry that a Phase hides from scene 2 on. `token` is what leaks when it is public. */
+  const ENTRIES = {
+    aria: entry({
+      id: "aria",
+      name: "Aria",
+      summary: "ARIA_SUM",
+      content: doc("ARIA_BODY"),
+    }),
+    borin: entry({
+      id: "borin",
+      name: "Borin",
+      contextMode: "always",
+      summary: "BORIN_SUM",
+      content: doc("BORIN_BODY"),
+    }),
+    cael: entry({
+      id: "cael",
+      name: "Cael",
+      contextMode: "suppress",
+      summary: "CAEL_SUM",
+      content: doc("CAEL_BODY"),
+    }),
+    dara: entry({
+      id: "dara",
+      name: "Dara",
+      contextMode: "suppress",
+      summary: "DARA_SUM",
+      content: doc("DARA_BODY"),
+    }),
+    eli: entry({
+      id: "eli",
+      name: "Elivane",
+      parentId: "dara",
+      summary: "ELI_SUM",
+      content: doc("ELI_BODY"),
+    }),
+    fenn: entry({
+      id: "fenn",
+      name: "Fenn",
+      contextMode: "always",
+      summary: "FENN_SUM",
+    }),
+    gale: entry({
+      id: "gale",
+      name: "Galevane",
+      summary: "GALE_SUM",
+      content: doc("GALE_BODY"),
+    }),
+    hana: entry({
+      id: "hana",
+      name: "Hanavane",
+      summary: "HANA_SUM",
+      content: doc("HANA_BODY"),
+    }),
+    ivor: entry({
+      id: "ivor",
+      name: "Ivorvane",
+      summary: "IVOR_SUM",
+      content: doc("IVOR_BODY"),
+    }),
+    calm: entry({
+      id: "calm",
+      name: "Calm",
+      summary: "CALM_SUM",
+      content: doc("CALM_BODY"),
+    }),
+    soft: entry({
+      id: "soft",
+      name: "Soft",
+      summary: "SOFT_SUM",
+      content: doc("SOFT_BODY"),
+    }),
+    lift: entry({
+      id: "lift",
+      name: "Lift",
+      contextMode: "hidden",
+      summary: "LIFT_SUM",
+      content: doc("LIFT_BODY"),
+    }),
+  };
+  /** The text that proves each entry reached the AI (a name only where the body never shows it). */
+  const TOKEN: Record<keyof typeof ENTRIES, string> = {
+    aria: "ARIA_SUM",
+    borin: "BORIN_SUM",
+    cael: "CAEL_SUM",
+    eli: "ELI_SUM",
+    gale: "Galevane",
+    hana: "HANA_BODY",
+    ivor: "POV of this scene: Ivorvane",
+    calm: "CALM_SUM",
+    soft: "SOFT_SUM",
+    // the next two only carry a parent or a base-hidden state, not a Phase that hides them
+    dara: "DARA_SUM",
+    fenn: "FENN_SUM",
+    lift: "LIFT_SUM",
+  };
+  /** Public at base, hidden by a Phase from scene 2 on. */
+  const PHASE_HIDDEN = [
+    "aria",
+    "borin",
+    "cael",
+    "eli",
+    "gale",
+    "hana",
+    "ivor",
+  ] as const;
+  const PHASES: CodexEntryPhase[] = [
+    ...PHASE_HIDDEN.map((id) =>
+      phase({
+        id: `p-${id}`,
+        entryId: id,
+        anchorNodeId: SCENE_2,
+        contextModeOverride: "hidden",
+      }),
+    ),
+    phase({
+      id: "p-soft",
+      entryId: "soft",
+      anchorNodeId: SCENE_2,
+      contextModeOverride: "suppress",
+    }),
+    phase({
+      id: "p-lift",
+      entryId: "lift",
+      anchorNodeId: "scene-1",
+      contextModeOverride: "mentioned",
+    }),
+  ];
+  const RELATION = {
+    id: "relation-1",
+    projectId: "project-1",
+    fromCodexId: "fenn",
+    toCodexId: "gale",
+    relationType: "ally",
+    label: "ally",
+    directionality: "directed" as const,
+    inverseLabel: null,
+    semanticKey: "project-1|fenn|gale|ally|ally|directed",
+    version: 1,
+    depthHint: null,
+    sourceMapEdgeId: null,
+    createdAt: NOW,
+    updatedAt: NOW,
+  };
+
+  async function collect(
+    sceneId: string,
+    options: {
+      chronicle?: SceneContextSourceDeps["buildChronicleSnapshot"];
+      loadMapBoardMarkdown?: SceneContextSourceDeps["loadMapBoardMarkdown"];
+      sceneContentJson?: string;
+      contextDetails?: PhaseDepsOptions["contextDetails"];
+    } = {},
+  ) {
+    const entries = Object.values(ENTRIES);
+    // The POV is read from the current scene's node, so the scenes that can be current name ivor.
+    const currentNodes: TreeNodeData[] = [
+      { ...sceneNode, povCharacterId: "ivor" },
+      sceneTwo,
+      noteNode,
+      {
+        ...sceneNode,
+        id: "scene-archived",
+        sortOrder: "a2",
+        archivedAt: NOW,
+        povCharacterId: "ivor",
+      },
+    ];
+    const base = phaseDeps(PHASES, { contextDetails: options.contextDetails });
+    const deps = {
+      ...base,
+      listTreeNodes: () => currentNodes,
+      getTemporalResolution: () => ({
+        sceneTimeIndex: buildSceneTimeIndex(currentNodes),
+        resolutionMode: "reading" as const,
+      }),
+      listPinnedCodex: async () => [
+        pinnedCodex(ENTRIES.cael),
+        pinnedCodex(ENTRIES.dara, "manual", true),
+      ],
+      listCodexRelations: async () => [RELATION],
+      ...(options.chronicle
+        ? { buildChronicleSnapshot: options.chronicle }
+        : {}),
+      ...(options.loadMapBoardMarkdown
+        ? { loadMapBoardMarkdown: options.loadMapBoardMarkdown }
+        : {}),
+    };
+    const result = await collectSceneContext(
+      request({
+        sceneId,
+        entries,
+        sessionId: "session-1",
+        sceneContent: "Aria appears with Calm, Soft and Lift.",
+        activeTabId: "hana",
+        chronicleEnabled: options.chronicle !== undefined,
+        ...(options.sceneContentJson
+          ? { sceneContentJson: options.sceneContentJson }
+          : {}),
+      }),
+      deps,
+    );
+    const haystack = `${JSON.stringify(result.promptInput)}\n${
+      buildSystemPrompt(result.promptInput).prompt
+    }`;
+    return {
+      result,
+      haystack,
+      sceneTimeIndex: buildSceneTimeIndex(currentNodes),
+    };
+  }
+
+  it("keeps every path public while the scene is in the reading order (the control: the Phase has not started)", async () => {
+    const { haystack } = await collect("scene-1");
+    for (const id of [...PHASE_HIDDEN, "calm", "soft", "lift"] as const) {
+      expect(haystack, id).toContain(TOKEN[id]);
+    }
+  });
+
+  it.each(["n-note", "no-such-scene", "scene-archived"])(
+    "closes an entry that a later Phase hides on every path (mention, always, pin, child, relation, active tab, POV name) when the scene is %s",
+    async (sceneId) => {
+      const { haystack } = await collect(sceneId);
+      for (const id of PHASE_HIDDEN) {
+        expect(haystack, id).not.toContain(TOKEN[id]);
+        // Neither the summary nor the body of a closed entry is in anything the AI gets.
+        expect(haystack, id).not.toContain(`${id.toUpperCase()}_SUM`);
+        expect(haystack, id).not.toContain(`${id.toUpperCase()}_BODY`);
+        // The name is shown where nothing but the entry shows it (Aria is also in the scene's own text).
+        if (id !== "aria") {
+          expect(haystack, id).not.toContain(ENTRIES[id].name);
+        }
+      }
+    },
+  );
+
+  it.each(["n-note", "no-such-scene", "scene-archived"])(
+    "keeps entries no Phase hides, a suppress-only Phase and a base-hidden entry the same when the scene is %s",
+    async (sceneId) => {
+      const { haystack } = await collect(sceneId);
+      expect(haystack).toContain(TOKEN.calm);
+      expect(haystack).toContain(TOKEN.soft);
+      expect(haystack).toContain(TOKEN.dara);
+      expect(haystack).not.toContain(TOKEN.lift);
+    },
+  );
+
+  it("keeps the closed entries out of the chronicle snapshot's names and seeds (the input of the chronicle block)", async () => {
+    const chronicle = vi.fn<SceneContextSourceDeps["buildChronicleSnapshot"]>(
+      async () => undefined,
+    );
+    await collect("n-note", { chronicle });
+    const input = chronicle.mock.calls[0]![0];
+    // A closed entry's name is not in the lookup (the snapshot then shows its id) and it is no seed.
+    const names = [...input.codexNames.keys()];
+    for (const id of PHASE_HIDDEN) {
+      expect(names, id).not.toContain(id);
+      expect(input.sceneCodexIds, id).not.toContain(id);
+      expect(input.mentionedCodexIds, id).not.toContain(id);
+    }
+    // The entries no Phase hides stay.
+    expect(names).toEqual(expect.arrayContaining(["calm", "soft"]));
+    expect(input.sceneCodexIds).toEqual(
+      expect.arrayContaining(["calm", "soft"]),
+    );
+  });
+
+  it.each(["n-note", "no-such-scene", "scene-archived"])(
+    "keeps a closed entry out of the map reference, a codex_reference detail and a declared semantic link when the scene is %s",
+    async (sceneId) => {
+      const loadMapBoardMarkdown = vi.fn<
+        SceneContextSourceDeps["loadMapBoardMarkdown"]
+      >(async () => undefined);
+      const options = {
+        loadMapBoardMarkdown,
+        sceneContentJson: semanticDoc("The silver witch", "gale", "Old name"),
+        contextDetails: [
+          {
+            entryId: "calm",
+            definitionId: "friend",
+            fieldName: "Friend",
+            fieldType: "codex_reference",
+            value: "borin",
+          },
+        ],
+      };
+      const closed = await collect(sceneId, options);
+      const mapIds = loadMapBoardMarkdown.mock.calls[0]![1].map(
+        (entry) => entry.id,
+      );
+      expect(mapIds).toEqual(expect.arrayContaining(["calm", "soft"]));
+      for (const id of PHASE_HIDDEN) expect(mapIds, id).not.toContain(id);
+      expect(semanticLinksFrom(closed.result)).toEqual([]);
+      // The reference's name is looked up among the entries that may be named, so the detail is dropped.
+      expect(closed.haystack).not.toContain("Friend");
+      expect(closed.haystack).not.toContain("Borin");
+
+      // The control: in the reading order the same input shows all three.
+      loadMapBoardMarkdown.mockClear();
+      const open = await collect("scene-1", options);
+      expect(
+        loadMapBoardMarkdown.mock.calls[0]![1].map((entry) => entry.id),
+      ).toEqual(expect.arrayContaining(["gale", "borin"]));
+      expect(
+        semanticLinksFrom(open.result).map((link) => link.entryId),
+      ).toEqual(["gale"]);
+      expect(open.haystack).toContain("Friend");
+    },
+  );
+
+  it.each(["n-note", "no-such-scene"])(
+    "names what an excluded pin was dropped for as policy-hidden in the decisions (scene %s)",
+    async (sceneId) => {
+      const { result } = await collect(sceneId);
+      expect(result.promptInput.contextDecisions).toEqual([
+        expect.objectContaining({
+          key: "codex:cael",
+          status: "excluded",
+          reason: "policy-hidden",
+        }),
+      ]);
+    },
+  );
+
+  it.each(["scene-1", "n-note", "no-such-scene", "scene-archived"])(
+    "shows an entry that is public at base to the AI exactly when the agent tool's rule (decideCodexAiVisibility) does not hide it (scene %s)",
+    async (sceneId) => {
+      const { haystack, sceneTimeIndex } = await collect(sceneId);
+      const decision = decideCodexAiVisibility({
+        entries: Object.values(ENTRIES),
+        phases: PHASES,
+        sceneId,
+        sceneTimeIndex,
+        resolutionMode: { kind: "resolved", mode: "reading" },
+      });
+      // Base-public entries only: the tool also hides base-hidden and unknown modes (lift is not compared).
+      for (const id of [...PHASE_HIDDEN, "calm", "soft"] as const) {
+        // The POV name is read from the current scene's node; a note or a missing id has none.
+        if (id === "ivor" && ["n-note", "no-such-scene"].includes(sceneId)) {
+          continue;
+        }
+        expect(haystack.includes(TOKEN[id]), id).toBe(!decision.hidden.has(id));
+      }
+    },
+  );
+});
+
+// DR-MP4-46: a Phase that hides an entry but whose anchor scene the resolver cannot place (null,
+// deleted) is skipped, so the entry is closed even while the current scene is in the reading
+// order (before DR-MP4-46 it reached the AI as base).
+describe("collectSceneContext when a Phase that hides an entry lost its anchor (DR-MP4-46)", () => {
+  it("closes it on every path: always, a mention and an input pin, at a scene the reading order has", async () => {
+    const entries = [
+      entry({
+        id: "dangling",
+        name: "Dangling",
+        contextMode: "always",
+        summary: "DANGLING_SUM",
+      }),
+      entry({
+        id: "nullanc",
+        name: "Nullanc",
+        contextMode: "always",
+        summary: "NULLANC_SUM",
+      }),
+      entry({ id: "mentioned", name: "Mentionvane", summary: "MENTIONED_SUM" }),
+      entry({ id: "pinned", name: "Pinnedvane", summary: "PINNED_SUM" }),
+    ];
+    const phases = [
+      phase({
+        id: "p-dangling",
+        entryId: "dangling",
+        anchorNodeId: "deleted-scene",
+        contextModeOverride: "hidden",
+      }),
+      phase({
+        id: "p-nullanc",
+        entryId: "nullanc",
+        anchorNodeId: null,
+        contextModeOverride: "hidden",
+      }),
+      phase({
+        id: "p-mentioned",
+        entryId: "mentioned",
+        anchorNodeId: null,
+        contextModeOverride: "hidden",
+      }),
+      phase({
+        id: "p-pinned",
+        entryId: "pinned",
+        anchorNodeId: "deleted-scene",
+        contextModeOverride: "hidden",
+      }),
+    ];
+    const result = await collectSceneContext(
+      request({
+        sceneId: "scene-1",
+        entries,
+        sessionId: "session-1",
+        sceneContent: "Mentionvane walks in.",
+        mentionedCodexIds: ["mentioned"],
+        inputPinnedEntryIds: ["pinned"],
+      }),
+      phaseDeps(phases),
+    );
+    const haystack = `${JSON.stringify(result.promptInput)}\n${
+      buildSystemPrompt(result.promptInput).prompt
+    }`;
+    for (const token of [
+      "DANGLING_SUM",
+      "NULLANC_SUM",
+      "MENTIONED_SUM",
+      "PINNED_SUM",
+    ]) {
+      expect(haystack, token).not.toContain(token);
+    }
+    for (const body of ["DANGLING_BODY", "PINNED_BODY"]) {
+      expect(haystack, body).not.toContain(body);
+    }
+  });
+
+  it("leaves an entry whose hiding Phase has a placeable anchor as before (the Phase has not started)", async () => {
+    const result = await collectSceneContext(
+      request({
+        sceneId: "scene-1",
+        entries: [
+          entry({
+            id: "ok",
+            name: "Okvane",
+            contextMode: "always",
+            summary: "OK_SUM",
+          }),
+        ],
+        sessionId: "session-1",
+      }),
+      createSceneContextSourceDeps({
+        ...phaseDeps([
+          phase({
+            id: "p-ok",
+            entryId: "ok",
+            anchorNodeId: "scene-2",
+            contextModeOverride: "hidden",
+          }),
+        ]),
+        getTemporalResolution: () => ({
+          sceneTimeIndex: buildSceneTimeIndex([
+            sceneNode,
+            { ...sceneNode, id: "scene-2", sortOrder: "a1" },
+          ]),
+          resolutionMode: "reading" as const,
+        }),
+      }),
+    );
+    const haystack = `${JSON.stringify(result.promptInput)}\n${
+      buildSystemPrompt(result.promptInput).prompt
+    }`;
+    expect(haystack).toContain("OK_SUM");
   });
 });

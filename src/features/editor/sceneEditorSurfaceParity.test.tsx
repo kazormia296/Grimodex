@@ -1,7 +1,16 @@
 // @vitest-environment happy-dom
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { EditorDocumentTarget } from "./document/types";
+import type { useAgentProseStaging } from "./inlineAi/useAgentProseStaging";
 
 const SCENE_ID = "scene-parity";
 const DOCUMENT_KEY = {
@@ -14,7 +23,7 @@ type Surface = "tab" | "linear";
 
 interface AutoSaveController {
   scheduleCalls: number;
-  schedule: () => void;
+  schedule: () => boolean;
   cancel: () => void;
   pause: () => void;
   resume: () => void;
@@ -22,7 +31,6 @@ interface AutoSaveController {
 }
 
 const harness = vi.hoisted(() => ({
-  sceneId: "scene-parity",
   sceneContent: {
     type: "doc",
     content: [
@@ -42,7 +50,7 @@ const harness = vi.hoisted(() => ({
       },
     ],
   } as Record<string, unknown>,
-  storage: "database" as "database" | "file",
+  adoption: null as void | boolean | Promise<boolean> | null,
   activeSurface: "tab" as Surface,
   editors: {
     tab: [] as TiptapEditor[],
@@ -110,12 +118,24 @@ vi.mock("@tiptap/react", async (importOriginal) => {
 });
 
 vi.mock("@/features/editor/extensions", async () => {
-  const [{ default: StarterKit }, { SceneBeatNode }] = await Promise.all([
+  const [
+    { default: StarterKit },
+    { SceneBeatNode },
+    { ForeshadowSetupMark },
+    { ForeshadowPayoffMark },
+  ] = await Promise.all([
     import("@tiptap/starter-kit"),
     import("@/features/editor/SceneBeatNode"),
+    import("@/features/foreshadow/marks/ForeshadowSetupMark"),
+    import("@/features/foreshadow/marks/ForeshadowPayoffMark"),
   ]);
   return {
-    getEditorExtensions: () => [StarterKit, SceneBeatNode],
+    getEditorExtensions: () => [
+      StarterKit,
+      SceneBeatNode,
+      ForeshadowSetupMark,
+      ForeshadowPayoffMark,
+    ],
   };
 });
 
@@ -130,9 +150,10 @@ vi.mock("@/features/external-mount/fileBackedEditorExtensions", async () => {
   };
 });
 
-vi.mock("@/hooks/useAutoSave", async () => {
+vi.mock("@/hooks/useAutoSave", async (importOriginal) => {
   const { useRef } = await import("react");
   return {
+    ...(await importOriginal<typeof import("@/hooks/useAutoSave")>()),
     useAutoSave: (saveFn: () => Promise<void>) => {
       const saveRef = useRef(saveFn);
       saveRef.current = saveFn;
@@ -145,6 +166,7 @@ vi.mock("@/hooks/useAutoSave", async () => {
           schedule() {
             controller.scheduleCalls += 1;
             pendingRef.current = true;
+            return true;
           },
           cancel() {
             pendingRef.current = false;
@@ -176,6 +198,10 @@ vi.mock("@/features/timelapse/recorder", async (importOriginal) => {
   };
 });
 
+vi.mock("@/features/revision/autoRevisionScheduler", () => ({
+  scheduleAutoRevision: vi.fn(),
+}));
+
 vi.mock("@/features/editor/document/loadEditorDocument", () => ({
   targetFromTab: (
     _contentType: string,
@@ -189,18 +215,14 @@ vi.mock("@/features/editor/document/loadEditorDocument", () => ({
     nodeType: options?.tree?.nodeType ?? "scene",
     storage: options?.tree?.storage ?? "database",
   }),
-  loadEditorDocument: vi.fn(async () => ({
-    binding: {
-      kind: "tree",
-      id: harness.sceneId,
-      nodeType: "scene",
-      storage: harness.storage,
-      loadedVersion: 0,
-    },
-    content: harness.sceneContent,
-    unplacedBeatsDoc: "[]",
-    projectId: "project-1",
-  })),
+  loadEditorDocument: vi.fn(
+    async (target: Extract<EditorDocumentTarget, { kind: "tree" }>) => ({
+      binding: { ...target, loadedVersion: 0 },
+      content: harness.sceneContent,
+      unplacedBeatsDoc: "[]",
+      projectId: "project-1",
+    }),
+  ),
 }));
 
 vi.mock("@/features/editor/document/sceneSidecars", () => ({
@@ -214,9 +236,14 @@ vi.mock("@/features/editor/document/sceneSidecars", () => ({
 vi.mock("@/features/editor/document/saveEditorDocument", () => ({
   defaultEditorDocumentServices: {},
   saveEditorDocument: vi.fn(
-    async (binding: unknown, doc: TiptapEditor["state"]["doc"]) => {
+    async (
+      binding: { loadedVersion: number },
+      doc: TiptapEditor["state"]["doc"],
+    ) => {
       harness.persisted.tab.push(doc.toJSON());
-      return { binding };
+      return {
+        binding: { ...binding, loadedVersion: binding.loadedVersion + 1 },
+      };
     },
   ),
 }));
@@ -397,21 +424,14 @@ vi.mock("@/features/editor/useEditorKeyboard", () => ({
   useEditorKeyboard: vi.fn(),
 }));
 
-vi.mock("@/features/editor/inlineAi/useInlineAiDiff", () => ({
-  useInlineAiDiff: () => ({
-    generate: vi.fn(),
-    retry: vi.fn(),
-    showProvidedText: vi.fn(),
-    accept: vi.fn(),
-    reject: vi.fn(),
-    rejectOrAbort: vi.fn(),
-  }),
-}));
-
 vi.mock("@/features/editor/inlineAi/useAgentProseStaging", () => ({
-  useAgentProseStaging: () => ({
-    acceptWithStaging: vi.fn(),
-    rejectWithStaging: vi.fn(),
+  useAgentProseStaging: (
+    _editor: Parameters<typeof useAgentProseStaging>[0],
+    _sceneId: Parameters<typeof useAgentProseStaging>[1],
+    diff: Parameters<typeof useAgentProseStaging>[2],
+  ) => ({
+    acceptWithStaging: diff.accept,
+    rejectWithStaging: diff.rejectOrAbort,
   }),
 }));
 
@@ -442,7 +462,62 @@ vi.mock("@/features/editor/EditorPaneStatusBar", () => ({
   EditorPaneStatusBar: () => null,
 }));
 vi.mock("@/features/editor/EditorPaneOverlays", () => ({
-  EditorPaneOverlays: () => null,
+  EditorPaneOverlays: ({
+    abInline,
+    onSubmitPaletteAb,
+    onAdoptAb,
+    onCloseAb,
+    onAccept,
+    onReject,
+    isInlineAiOwner,
+  }: React.ComponentProps<
+    typeof import("./EditorPaneOverlays").EditorPaneOverlays
+  >) => (
+    <div>
+      <button
+        type="button"
+        onClick={() =>
+          onSubmitPaletteAb(
+            {
+              id: "rewrite",
+              mode: "replace",
+              label: "",
+              description: "",
+              needsSelection: true,
+            },
+            "",
+          )
+        }
+      >
+        Open comparison
+      </button>
+      {abInline && (
+        <>
+          <button
+            type="button"
+            onClick={() => {
+              harness.adoption = onAdoptAb("候補");
+            }}
+          >
+            Adopt result
+          </button>
+          <button type="button" onClick={onCloseAb}>
+            Close comparison
+          </button>
+        </>
+      )}
+      {isInlineAiOwner && (
+        <>
+          <button type="button" onClick={onAccept}>
+            Accept diff
+          </button>
+          <button type="button" onClick={onReject}>
+            Reject diff
+          </button>
+        </>
+      )}
+    </div>
+  ),
 }));
 vi.mock("@/features/editor/PhoneSceneMetaSheet", () => ({
   PhoneSceneMetaSheet: () => null,
@@ -480,8 +555,20 @@ import { EditorPane } from "./EditorPane";
 import { LinearSceneBlock } from "./LinearSceneBlock";
 import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
 import { loadEditorDocument } from "./document/loadEditorDocument";
+import { saveEditorDocument } from "./document/saveEditorDocument";
+import {
+  createEditorInstanceId,
+  encodeDocumentKey,
+} from "./document/documentKey";
+import {
+  registerSaveHandler,
+  unregisterSaveHandler,
+} from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
+import { getSplitSceneEditors } from "./inlineAi/editorDocumentRegistry";
 import { useInlineAiStore } from "./inlineAi/inlineAiStore";
+import { useTabStore } from "./tabStore";
+import { seedWritableProject } from "@/test-utils/writableProject";
 import { useExternalWriteStore } from "../concurrency/externalWriteStore";
 import { useProjectStore } from "../project/projectStore";
 import { useTreeStore, type TreeNodeData } from "../tree/treeStore";
@@ -632,7 +719,7 @@ async function observeSurface(surface: Surface): Promise<SurfaceObservation> {
 beforeEach(() => {
   harness.activeSurface = "tab";
   harness.sceneContent = makeSceneContent("alpha");
-  harness.storage = "database";
+  harness.adoption = null;
   for (const surface of ["tab", "linear"] as const) {
     harness.editors[surface].length = 0;
     harness.autoSave[surface].length = 0;
@@ -656,8 +743,253 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  useTabStore.setState(useTabStore.getInitialState());
   vi.clearAllMocks();
 });
+
+async function openSplitPanes(node = SCENE) {
+  const { id: nodeId } = node;
+  const tab = {
+    nodeId,
+    contentType: "scene",
+    isPreview: false,
+  } as const;
+  useTabStore.setState({
+    tabs: [tab],
+    secondaryTabs: [tab],
+    activeTabId: nodeId,
+    secondaryActiveTabId: nodeId,
+    secondaryGroupOpen: true,
+  });
+  const view = render(
+    <>
+      <div data-testid="left-pane">
+        <EditorPane
+          nodeId={nodeId}
+          contentType="scene"
+          groupIndex={0}
+          inputProjectionAuthority="workspace"
+          onFocus={() => {}}
+        />
+      </div>
+      <EditorPane
+        nodeId={nodeId}
+        contentType="scene"
+        groupIndex={1}
+        inputProjectionAuthority="workspace"
+        onFocus={() => {}}
+      />
+    </>,
+  );
+  const [left, right] = harness.editors.tab;
+  await waitFor(() => {
+    expect(left.isEditable).toBe(true);
+    expect(right.isEditable).toBe(true);
+    expect(left.state.doc.textContent).toContain("alpha");
+    expect(right.getJSON()).toEqual(left.getJSON());
+    expect(
+      getSplitSceneEditors(encodeDocumentKey({ ...DOCUMENT_KEY, id: nodeId })),
+    ).toHaveLength(2);
+  });
+  return { view, left, right };
+}
+
+it("keeps the peer selection on an equal persisted document and advances its save version", async () => {
+  const { left, right } = await openSplitPanes();
+  const [leftSave, rightSave] = harness.autoSave.tab;
+  act(() => {
+    right.commands.insertContentAt(2, "右");
+  });
+  await waitFor(() => expect(left.getJSON()).toEqual(right.getJSON()));
+  act(() => {
+    left.commands.setTextSelection({ from: 2, to: 4 });
+  });
+  const before = left.state;
+  const save = vi.mocked(saveEditorDocument);
+  const savesBefore = save.mock.calls.length;
+  await act(async () => rightSave.flush());
+  expect(save.mock.calls.length).toBeGreaterThan(savesBefore);
+  const rightResult = await save.mock.results.at(-1)?.value;
+  expect(rightResult).toBeDefined();
+  expect(left.state.doc).toBe(before.doc);
+  expect(left.state.selection.eq(before.selection)).toBe(true);
+  const savesAfterRight = save.mock.calls.length;
+  act(() => {
+    left.commands.insertContentAt(2, "左");
+  });
+  await act(async () => leftSave.flush());
+  expect(save.mock.calls[savesAfterRight]?.[1].textContent).toContain("左");
+  expect(save.mock.calls[savesAfterRight]?.[0].loadedVersion).toBe(
+    rightResult?.binding.loadedVersion,
+  );
+});
+
+it("cancels a split A/B adoption when its comparison closes during save", async () => {
+  seedWritableProject();
+  const { view, left } = await openSplitPanes();
+  const pane = within(view.getByTestId("left-pane"));
+  const before = left.state.doc;
+  let finishSave!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    finishSave = resolve;
+  });
+  const save = vi.fn(() => waiting);
+  const id = createEditorInstanceId();
+  registerSaveHandler(DOCUMENT_KEY, id, save);
+  try {
+    fireEvent.click(pane.getByText("Open comparison"));
+    fireEvent.click(await pane.findByText("Adopt result"));
+    await waitFor(() => expect(save).toHaveBeenCalledOnce());
+    expect(useInlineAiStore.getState().status).toBe("idle");
+    fireEvent.click(pane.getByText("Close comparison"));
+    expect(pane.queryByText("Adopt result")).toBeNull();
+    await act(async () => {
+      finishSave();
+      expect(await harness.adoption).toBe(false);
+    });
+    expect(useInlineAiStore.getState().status).toBe("idle");
+    expect(left.state.doc).toBe(before);
+  } finally {
+    finishSave();
+    unregisterSaveHandler(DOCUMENT_KEY, id, save);
+  }
+});
+
+it.each(["before adoption", "during preparation"])(
+  "starts split A/B adoption when a save refreshes foreshadow versions %s",
+  async (when) => {
+    seedWritableProject();
+    const marks = [
+      {
+        type: "foreshadowSetup",
+        attrs: { setupId: "setup-1", foreshadowId: "f-1", baseVersion: 0 },
+      },
+      {
+        type: "foreshadowPayoff",
+        attrs: { foreshadowId: "f-1", baseVersion: 0 },
+      },
+    ];
+    harness.sceneContent = {
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [{ type: "text", text: "alpha", marks }],
+        },
+      ],
+    };
+    const { view, left } = await openSplitPanes();
+    const pane = within(view.getByTestId("left-pane"));
+    act(() => {
+      left.view.dispatch(left.state.tr.insertText("追", 1));
+      left.commands.setTextSelection({ from: 1, to: 2 });
+    });
+    expect(useEditorSessionStore.getState().isDocumentDirty(DOCUMENT_KEY)).toBe(
+      true,
+    );
+    fireEvent.click(pane.getByText("Open comparison"));
+    const adopt = await pane.findByText("Adopt result");
+    vi.mocked(saveEditorDocument).mockImplementationOnce(
+      async (binding, doc) => ({
+        binding: { ...binding, loadedVersion: 1 },
+        persistedSceneBody: {
+          contentJson: JSON.stringify(doc.toJSON()),
+          contentVersion: 1,
+          contentUpdatedAt: "2100-01-01T00:00:00.000Z",
+          foreshadowRows: [
+            {
+              id: "f-1",
+              projectId: "project-1",
+              title: "伏線",
+              intent: null,
+              notes: null,
+              payoffSceneId: SCENE_ID,
+              payoffFromPos: 2,
+              payoffToPos: 7,
+              payoffConfirmed: false,
+              abandoned: false,
+              secret: false,
+              loadBearing: null,
+              version: 1,
+              createdAt: new Date(0),
+              updatedAt: new Date(0),
+            },
+          ],
+        },
+      }),
+    );
+    if (when === "before adoption") {
+      await act(async () => harness.autoSave.tab[0].flush());
+    }
+    await act(async () => {
+      fireEvent.click(adopt);
+      await harness.adoption;
+    });
+    expect(left.state.doc.firstChild?.lastChild?.marks).toMatchObject(
+      marks.map(({ attrs }) => ({ attrs: { ...attrs, baseVersion: 1 } })),
+    );
+    expect(useInlineAiStore.getState().status).toBe("diffShown");
+    expect(useInlineAiStore.getState().activeEditor).toBe(left);
+  },
+);
+
+// ノートも場面と同じ守りに入る（差分の間はもう片側を読むだけにする）。
+it.each([
+  ["Accept diff", "候補"],
+  ["Reject diff", "alpha"],
+])(
+  "keeps the other note pane read-only while a diff is shown, then %s",
+  async (action, ownerText) => {
+    seedWritableProject();
+    const note: TreeNodeData = {
+      ...SCENE,
+      id: "note-parity",
+      nodeType: "note",
+    };
+    useTreeStore.setState({
+      nodes: [note],
+      scenes: [],
+      activeSceneId: note.id,
+    });
+    harness.sceneContent = {
+      type: "doc",
+      content: [
+        { type: "paragraph", content: [{ type: "text", text: "alpha" }] },
+      ],
+    };
+    const { view, left, right } = await openSplitPanes(note);
+    const leftSave = harness.autoSave.tab[0];
+    const pane = within(view.getByTestId("left-pane"));
+    act(() => {
+      left.commands.setTextSelection({ from: 1, to: 6 });
+    });
+    fireEvent.click(pane.getByText("Open comparison"));
+    fireEvent.click(await pane.findByText("Adopt result"));
+    await waitFor(() =>
+      expect(useInlineAiStore.getState()).toMatchObject({
+        status: "diffShown",
+        activeEditor: left,
+      }),
+    );
+
+    act(() => {
+      right.commands.insertContentAt(2, "右の追記");
+    });
+    expect(right.state.doc.textContent).toBe("alpha");
+
+    fireEvent.click(pane.getByText(action));
+    expect(useInlineAiStore.getState().status).toBe("idle");
+    await act(async () => leftSave.flush());
+    const save = vi.mocked(saveEditorDocument);
+    expect(save.mock.calls.at(-1)?.[1].textContent).toBe(ownerText);
+
+    // 差分が終われば、もう片側はまた打てる。
+    act(() => {
+      right.commands.setContent("<p>右で打てる</p>");
+    });
+    expect(right.state.doc.textContent).toBe("右で打てる");
+  },
+);
 
 describe("Editor scene surface parity", () => {
   it("observes identical dirty, save, Timelapse, Beat, and preview results from a real transaction", async () => {
@@ -699,7 +1031,6 @@ describe("Editor scene surface parity", () => {
       ...SCENE,
       sourceUri: "file:///workspace/scene-parity.md",
     };
-    harness.storage = "file";
     harness.sceneContent = makeSceneContent("取り込み前の本文");
     useTreeStore.setState({
       nodes: [fileScene],
