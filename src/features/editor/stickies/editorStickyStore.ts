@@ -373,6 +373,30 @@ async function loadEditorStickiesInternal(
   return load;
 }
 
+/** 持ち主を削除する直前に、書きかけの保存（待ち行列の分）が終わるのを待つ。 */
+export async function settleEditorStickyMutations(
+  projectId: string,
+  documentKey: DocumentKey,
+): Promise<void> {
+  const prefix = `${bucketKey(projectId, documentKey)}\u0000`;
+  await Promise.all(
+    [...pendingMutations]
+      .filter(([key]) => key.startsWith(prefix))
+      .map(([, run]) => run.catch(() => undefined)),
+  );
+}
+
+/** 読み込み済みの document だけを読み直す（削除の前の一覧が残るため）。 */
+export async function reloadLoadedEditorStickies(
+  projectId: string,
+  documentKey: DocumentKey,
+): Promise<void> {
+  const key = bucketKey(projectId, documentKey);
+  if (useEditorStickyStore.getState().loaded[key] || pendingLoads.has(key)) {
+    await reloadEditorStickies(projectId, documentKey);
+  }
+}
+
 export function resetEditorStickyStoreForProject(): void {
   storeGeneration += 1;
   pendingLoads.clear();

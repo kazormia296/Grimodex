@@ -19,7 +19,7 @@ use grimodex_core::narrative_scope_authority_basis::{
 use grimodex_core::{
     canonical_json_digest, canonical_json_string,
     narrative_dependency::{canonicalize_dependency_selector, DependencyRole, DependencySelector},
-    narrative_nir1,
+    narrative_nir1, CanonicalJsonStream,
 };
 use narrative_nir1::{
     validate_entity_relation_bundle, validate_entity_relation_revision_envelope_v2, EntityInput,
@@ -28,12 +28,15 @@ use narrative_nir1::{
     ENTITY_RELATION_INDEX_KEY, ENTITY_RELATION_MATERIAL_CONTRACT_ID, ENTITY_RELATION_PRODUCER,
     ENTITY_RELATION_SOURCE_KIND,
 };
+use rusqlite::types::{FromSqlError, ValueRef};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
 use super::c2zc_canonical_cutover::{
@@ -55,7 +58,7 @@ use super::human_material_basis::{
     MaterialSourceBasisEntry,
 };
 use super::nir1_capacity::{check_active_work, parse_json_with_active_work};
-use super::project_scope_authority::load_live_project_scope_authority;
+use super::project_scope_authority::load_live_project_scope_authority_with_scene_bindings;
 use super::publish_runtime::{
     publish_complete_runless_freshness_in_tx, worst_edge_state_for_consumer,
 };
@@ -67,11 +70,24 @@ use super::repository::{
     REVIEW_RESUMABLE_RUN_PREDICATE_SQL,
 };
 use super::revision_eligibility::pending;
-use super::semantic_epoch::get_current_epoch;
+use super::scene_scope_projection as projection;
+use super::semantic_epoch::{get_current_epoch, CurrentEpoch};
 use super::source_revision::is_validation_terminated;
 use super::task_leases::with_immediate_transaction;
 use crate::narrative_runtime_policy::require_narrative_extraction_allowed;
 use crate::Database;
+
+#[cfg(test)]
+mod a3_axis_reason_tests;
+mod project_reads;
+use project_reads::{load_a3_query_context, A3QueryOutcome, SceneScopes};
+#[cfg(feature = "native-current-human-capture")]
+pub(crate) use project_reads::{
+    load_history_facts, HistoryStoryFact, HistoryViewpointFact, Nir1HistoryFacts,
+};
+#[cfg(all(test, feature = "native-current-human-capture"))]
+pub(crate) use project_reads::{HistoryAutoFacts, HistoryMappingFacts};
+pub(crate) use project_reads::{Nir1ProjectReads, RegistrationProjectReads};
 
 /// Reserved ProposalSet kind. Generic proposal persistence cannot use this
 /// value; the typed adapter below is the only writer for this contract.
@@ -80,6 +96,9 @@ pub const NIR1_ENTITY_RELATION_PROPOSAL_KIND: &str = "nir1.entity-relation@1";
 pub const NIR1_ENTITY_RELATION_REVISION_ORIGIN: &str = "nir1-typed";
 pub const NIR1_ENTITY_RELATION_REVIEW_SURFACE_PATH: &str = "nir1/entity-relation-review";
 pub const NIR1_ENTITY_RELATION_DECISION_LOCKED: &str = "NEX_NIR1_ENTITY_RELATION_DECISION_LOCKED";
+pub const NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_MAX_IDS: usize = 64;
+pub const NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_EDGE_CANDIDATES_PER_ID: usize = 16;
+const NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_MAX_ID_UTF16_UNITS: usize = 512;
 
 type TypedCanonicalFreshnessRow = (
     String,
@@ -89,6 +108,8 @@ type TypedCanonicalFreshnessRow = (
     Option<String>,
     String,
 );
+/// Identity and approval columns of one typed Revision. The payload and the
+/// envelope are deliberately not here: they are the large parts, read later.
 type TypedRevisionCoreRow = (
     String,
     String,
@@ -96,8 +117,6 @@ type TypedRevisionCoreRow = (
     String,
     String,
     String,
-    String,
-    Option<String>,
     Option<String>,
     String,
 );
@@ -151,6 +170,12 @@ pub struct Nir1EntityRelationRevision {
     pub(crate) decision: Option<Nir1EntityRelationDecision>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Nir1EntityRelationHistoricalRevision {
+    pub revision_id: String,
+    pub bundle: EntityRelationBundle,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Nir1EntityRelationFreshness {
@@ -164,16 +189,35 @@ pub struct Nir1EntityRelationFreshness {
     pub feed_head_sequence: i64,
 }
 
+/// How much of the current Decision row a typed read keeps.
+///
+/// The Graph never uses the free-form columns, and `decision_json` can be as
+/// large as a whole Revision may be (2 MiB in the C-query). A reader that only
+/// needs to know who approved asks for [`DecisionRead::Approval`], which selects
+/// the identifying columns and leaves the rest in SQLite; D1 packing asks for
+/// [`DecisionRead::Complete`] because it binds and counts every column.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DecisionRead {
+    Complete,
+    Approval,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Nir1EntityRelationDecision {
     id: String,
     revision_id: String,
     decision: String,
-    decision_json: String,
     created_at: String,
-    created_by: String,
     actor_kind: String,
     actor_id: String,
+    /// The free-form columns; present only for a [`DecisionRead::Complete`] read.
+    detail: Option<Nir1EntityRelationDecisionDetail>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Nir1EntityRelationDecisionDetail {
+    decision_json: String,
+    created_by: String,
     authority_scope: Option<String>,
     override_field_paths_json: String,
 }
@@ -191,16 +235,8 @@ impl Nir1EntityRelationDecision {
         &self.decision
     }
 
-    pub(crate) fn decision_json(&self) -> &str {
-        &self.decision_json
-    }
-
     pub(crate) fn created_at(&self) -> &str {
         &self.created_at
-    }
-
-    pub(crate) fn created_by(&self) -> &str {
-        &self.created_by
     }
 
     pub(crate) fn actor_kind(&self) -> &str {
@@ -209,6 +245,21 @@ impl Nir1EntityRelationDecision {
 
     pub(crate) fn actor_id(&self) -> &str {
         &self.actor_id
+    }
+
+    /// `None` when the read asked only for [`DecisionRead::Approval`].
+    pub(crate) fn detail(&self) -> Option<&Nir1EntityRelationDecisionDetail> {
+        self.detail.as_ref()
+    }
+}
+
+impl Nir1EntityRelationDecisionDetail {
+    pub(crate) fn decision_json(&self) -> &str {
+        &self.decision_json
+    }
+
+    pub(crate) fn created_by(&self) -> &str {
+        &self.created_by
     }
 
     pub(crate) fn authority_scope(&self) -> Option<&str> {
@@ -470,14 +521,143 @@ fn digest_bytes(value: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(value)))
 }
 
+/// The live project Scope authority and the validated Scene bindings of one
+/// read snapshot. A Scene Scope projection resolves from this pair, so an
+/// anchor never costs a read of its own; the token of an anchor is computed
+/// once per snapshot.
+struct LiveScope<'a> {
+    authority: Cow<'a, NarrativeProjectScopeAuthorityV1>,
+    scene_bindings: Cow<'a, BTreeMap<String, NarrativeSceneScopeBindingV1>>,
+    anchor_tokens: RefCell<HashMap<String, String>>,
+}
+
+impl<'a> LiveScope<'a> {
+    fn new(
+        authority: Cow<'a, NarrativeProjectScopeAuthorityV1>,
+        scene_bindings: Cow<'a, BTreeMap<String, NarrativeSceneScopeBindingV1>>,
+    ) -> Self {
+        Self {
+            authority,
+            scene_bindings,
+            anchor_tokens: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn from_read(read: super::project_scope_authority::LiveProjectScopeRead) -> LiveScope<'static> {
+        LiveScope::new(Cow::Owned(read.authority), Cow::Owned(read.scene_bindings))
+    }
+
+    fn authority(&self) -> &NarrativeProjectScopeAuthorityV1 {
+        &self.authority
+    }
+
+    /// The token of the Scene Scope projection of `scene_id`. Failures keep
+    /// the projection's own closed codes (`NEX_SOURCE_MISSING`, `_STALE`,
+    /// `_PROJECT_MISMATCH`, `_KEY_INVALID`).
+    fn projection_token(&self, project_id: &str, scene_id: &str) -> anyhow::Result<String> {
+        anyhow::ensure!(
+            project_id == self.authority.project_id,
+            "NEX_SOURCE_PROJECT_MISMATCH: projection project is not the live authority's project"
+        );
+        if let Some(token) = self.anchor_tokens.borrow().get(scene_id) {
+            return Ok(token.clone());
+        }
+        let key = projection::source_key(scene_id)?;
+        let token = projection::resolve_with_authority(
+            project_id,
+            &key,
+            &self.authority,
+            &self.scene_bindings,
+        )?;
+        self.anchor_tokens
+            .borrow_mut()
+            .insert(scene_id.to_owned(), token.clone());
+        Ok(token)
+    }
+}
+
+/// The component contract version the writer seals new Revisions with.
+/// Version 1 bound the whole project Scope authority; it is read only to be
+/// declared unavailable (see [`classify_typed_material_contract`]).
+const TYPED_MATERIAL_CONTRACT_VERSION: &str = "2";
+#[cfg(test)]
+const TYPED_MATERIAL_CONTRACT_LEGACY_VERSION: &str = "1";
+
+fn typed_component_contract_digest(version: &str) -> anyhow::Result<String> {
+    Ok(canonical_json_digest(&json!({
+        "contractId": ENTITY_RELATION_MATERIAL_CONTRACT_ID,
+        "version": version,
+    }))?)
+}
+
+fn typed_component_contract_dependency_id(version: &str) -> String {
+    format!("nir1:component-contract:{version}")
+}
+
+/// The distinct anchor Scenes of the bundle's Entities: the Scene each
+/// Entity's `scope.reading` names, in Scene id order. An Entity without an
+/// anchor (not `Exact`, or not a Scene) is not a valid typed input.
+fn typed_anchor_scene_ids(bundle: &EntityRelationBundle) -> anyhow::Result<BTreeSet<&str>> {
+    bundle
+        .entities
+        .iter()
+        .map(|entity| {
+            projection::anchor_scene_id(&entity.scope.reading).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "NIR1_SCOPE_ANCHOR_INVALID: Entity '{}' reading does not name a Scene",
+                    entity.entity_id
+                )
+            })
+        })
+        .collect()
+}
+
 fn build_typed_material_basis(
     conn: &Connection,
     project_id: &str,
     bundle: &EntityRelationBundle,
-    authority: &NarrativeProjectScopeAuthorityV1,
+    scope: &LiveScope<'_>,
     observed_at: &str,
 ) -> anyhow::Result<MaterialBasis> {
-    let scope_source_key = authority.source.source_key.clone();
+    let mut anchors = Vec::new();
+    for scene_id in typed_anchor_scene_ids(bundle)? {
+        check_active_work(conn)?;
+        anchors.push((
+            scene_id,
+            projection::source_key(scene_id)?,
+            scope.projection_token(project_id, scene_id)?,
+        ));
+    }
+    let source_basis = typed_source_basis(bundle, observed_at, |source_basis| {
+        for (_, key, token) in &anchors {
+            source_basis.push(MaterialSourceBasisEntry {
+                source_kind: projection::SOURCE_KIND.into(),
+                source_key: key.clone(),
+                revision_token: token.clone(),
+                revision_observed_at: Some(observed_at.into()),
+            });
+        }
+    });
+    let scope_dependencies = anchors
+        .iter()
+        .map(|(scene_id, key, _)| (format!("nir1:scope:{scene_id}"), key.clone()))
+        .collect::<Vec<_>>();
+    assemble_typed_material(
+        conn,
+        bundle,
+        source_basis,
+        scope_dependencies,
+        TYPED_MATERIAL_CONTRACT_VERSION,
+    )
+}
+
+/// The Codex Sources of the bundle plus the Scope Sources `add_scope` pushes,
+/// sorted by Source key.
+fn typed_source_basis(
+    bundle: &EntityRelationBundle,
+    observed_at: &str,
+    add_scope: impl FnOnce(&mut Vec<MaterialSourceBasisEntry>),
+) -> Vec<MaterialSourceBasisEntry> {
     let mut source_basis = bundle
         .entities
         .iter()
@@ -498,15 +678,23 @@ fn build_typed_material_basis(
                     revision_observed_at: Some(observed_at.into()),
                 }),
         )
-        .chain(std::iter::once(MaterialSourceBasisEntry {
-            source_kind: "project-scope-authority".into(),
-            source_key: scope_source_key.clone(),
-            revision_token: authority.source.revision_token.clone(),
-            revision_observed_at: Some(observed_at.into()),
-        }))
         .collect::<Vec<_>>();
+    add_scope(&mut source_basis);
     source_basis.sort_by(|left, right| left.source_key.cmp(&right.source_key));
+    source_basis
+}
 
+/// Seal the Evidence, dependency set and digests of one material basis.
+/// `scope_dependencies` is `(dependency id, Source key)` of every Scope
+/// Source already in `source_basis`; `contract_version` names the component
+/// contract.
+fn assemble_typed_material(
+    conn: &Connection,
+    bundle: &EntityRelationBundle,
+    source_basis: Vec<MaterialSourceBasisEntry>,
+    scope_dependencies: Vec<(String, String)>,
+    contract_version: &str,
+) -> anyhow::Result<MaterialBasis> {
     let mut evidence_set = bundle
         .entities
         .iter()
@@ -559,23 +747,22 @@ fn build_typed_material_basis(
             selector: DependencySelector::WholeSource,
         });
     }
-    dependency_set.push(MaterialDependencyEntry {
-        dependency_id: format!("nir1:scope:{project_id}"),
-        input_ref: scope_source_key,
-        context_ids: vec![context_id.clone()],
-        role: DependencyRole::ScopeResolution,
-        selector: DependencySelector::WholeSource,
-    });
-    let component_contract_digest = canonical_json_digest(&json!({
-        "contractId": ENTITY_RELATION_MATERIAL_CONTRACT_ID,
-        "version": "1",
-    }))?;
+    for (dependency_id, input_ref) in scope_dependencies {
+        dependency_set.push(MaterialDependencyEntry {
+            dependency_id,
+            input_ref,
+            context_ids: vec![context_id.clone()],
+            role: DependencyRole::ScopeResolution,
+            selector: DependencySelector::WholeSource,
+        });
+    }
+    let component_contract_digest = typed_component_contract_digest(contract_version)?;
     let component_input_ref = source_basis
         .first()
         .map(|source| source.source_key.clone())
         .ok_or_else(|| anyhow::anyhow!("NIR1_ENTITY_RELATION_MATERIAL_SOURCE_EMPTY"))?;
     dependency_set.push(MaterialDependencyEntry {
-        dependency_id: "nir1:component-contract:1".into(),
+        dependency_id: typed_component_contract_dependency_id(contract_version),
         input_ref: component_input_ref,
         context_ids: vec![context_id],
         role: DependencyRole::ComponentContract,
@@ -592,14 +779,87 @@ fn build_typed_material_basis(
         "evidenceSet": evidence_set,
         "dependencySet": dependency_set,
     }))?;
-    let material = MaterialBasis {
+    Ok(MaterialBasis {
         source_basis,
         evidence_set,
         dependency_set,
         dependency_set_digest,
         material_basis_digest,
+    })
+}
+
+/// How a stored material basis relates to the component contract this build
+/// writes. Decided from the material alone (the contract dependency, its
+/// selector digest and the envelope's `componentContractDigest`), never
+/// inferred from which Sources the basis happens to hold.
+#[derive(Debug, Eq, PartialEq)]
+enum TypedMaterialContract {
+    /// Version 2: the Scope is bound by one Scene Scope projection per anchor.
+    Current,
+    /// Version 1: the Scope was the whole project Scope authority. It is never
+    /// rewritten and never re-checked against the project token.
+    Superseded,
+    /// The declarations disagree with each other or with the Sources held.
+    Mixed,
+    /// A version, contract id or shape this build does not know.
+    Unsupported,
+}
+
+fn classify_typed_material_contract(
+    material: &MaterialBasis,
+    envelope_component_digest: Option<&str>,
+) -> anyhow::Result<TypedMaterialContract> {
+    let digest_v1 = typed_component_contract_digest("1")?;
+    let digest_v2 = typed_component_contract_digest("2")?;
+    let digest_version = |digest: &str| -> Option<u8> {
+        if digest == digest_v1 {
+            Some(1)
+        } else if digest == digest_v2 {
+            Some(2)
+        } else {
+            None
+        }
     };
-    Ok(material)
+    let mut components = material
+        .dependency_set
+        .iter()
+        .filter(|dependency| dependency.role == DependencyRole::ComponentContract);
+    let (Some(component), None) = (components.next(), components.next()) else {
+        return Ok(TypedMaterialContract::Unsupported);
+    };
+    let id_version = match component.dependency_id.as_str() {
+        "nir1:component-contract:1" => Some(1),
+        "nir1:component-contract:2" => Some(2),
+        _ => None,
+    };
+    let selector_version = match &component.selector {
+        DependencySelector::ComponentContract {
+            contract_id,
+            contract_digest,
+        } if contract_id == ENTITY_RELATION_MATERIAL_CONTRACT_ID => digest_version(contract_digest),
+        _ => None,
+    };
+    let envelope_version = envelope_component_digest.and_then(digest_version);
+    let (Some(id_version), Some(selector_version), Some(envelope_version)) =
+        (id_version, selector_version, envelope_version)
+    else {
+        return Ok(TypedMaterialContract::Unsupported);
+    };
+    if id_version != selector_version || selector_version != envelope_version {
+        return Ok(TypedMaterialContract::Mixed);
+    }
+    let holds = |kind: &str| {
+        material
+            .source_basis
+            .iter()
+            .any(|source| source.source_kind == kind)
+    };
+    Ok(match id_version {
+        1 if holds(projection::SOURCE_KIND) => TypedMaterialContract::Mixed,
+        1 => TypedMaterialContract::Superseded,
+        _ if holds("project-scope-authority") => TypedMaterialContract::Mixed,
+        _ => TypedMaterialContract::Current,
+    })
 }
 
 fn typed_assertion_scope() -> Value {
@@ -625,6 +885,7 @@ fn build_typed_envelope(
     payload: &Value,
     bundle_digest: &str,
     material: &MaterialBasis,
+    component_contract_digest: &str,
 ) -> anyhow::Result<Value> {
     let producer = json!({
         "kind": "reconciler-proposal",
@@ -663,10 +924,6 @@ fn build_typed_envelope(
     let context_set_digest = canonical_json_digest(&json!({
         "version": NIR1_ENTITY_RELATION_CONTEXT_VERSION,
         "entries": context_set,
-    }))?;
-    let component_contract_digest = canonical_json_digest(&json!({
-        "contractId": ENTITY_RELATION_MATERIAL_CONTRACT_ID,
-        "version": "1",
     }))?;
     let value = json!({
         "schemaVersion": 2,
@@ -738,12 +995,12 @@ fn source_basis_rows(material: &MaterialBasis) -> Vec<SourceBasisRow> {
         .collect()
 }
 
-/// The generic Source identity registry intentionally does not know about
-/// this typed family. Entity/Relation source identities therefore stay inside
-/// this adapter and are written verbatim to the existing V1/D1 authorities.
+/// Codex Entity/Relation identities stay inside this adapter and are written
+/// verbatim to the existing V1/D1 authorities; the Scene Scope projection is
+/// a registered Source whose key grammar `scene_scope_projection` owns.
 fn typed_source_identity(
     source: &MaterialSourceBasisEntry,
-    project_id: &str,
+    #[cfg_attr(not(test), allow(unused_variables))] project_id: &str,
 ) -> anyhow::Result<String> {
     let expected = match source.source_kind.as_str() {
         "codex-entry" => {
@@ -762,6 +1019,18 @@ fn typed_source_identity(
             );
             source.source_key.clone()
         }
+        kind if kind == projection::SOURCE_KIND => {
+            let scene_id = projection::scene_id_from_source_key(&source.source_key)
+                .map_err(|_| anyhow::anyhow!("NIR1_ENTITY_RELATION_SCOPE_SOURCE_IDENTITY_INVALID"))?;
+            anyhow::ensure!(
+                projection::source_key(scene_id)? == source.source_key,
+                "NIR1_ENTITY_RELATION_SCOPE_SOURCE_IDENTITY_INVALID"
+            );
+            source.source_key.clone()
+        }
+        // Test only: the version 1 builder that proves a superseded Revision
+        // is read as unavailable. Production never writes or checks this kind.
+        #[cfg(test)]
         "project-scope-authority" => {
             let expected = format!("project:scope-authority:{project_id}");
             anyhow::ensure!(
@@ -859,11 +1128,12 @@ fn record_typed_dependency_edges_in_tx(
 }
 
 fn materialize_typed_authorities_in_tx(
-    conn: &Connection,
+    conn: &mut Connection,
     project_id: &str,
     _run_id: &str,
     revision_id: &str,
     material: &MaterialBasis,
+    scope: &LiveScope<'_>,
     created_at: &str,
 ) -> anyhow::Result<()> {
     let epoch_id = get_current_epoch(conn, project_id)?
@@ -889,7 +1159,7 @@ fn materialize_typed_authorities_in_tx(
         .map(|edge| {
             Ok((
                 edge.id.clone(),
-                evaluate_typed_edge(conn, project_id, edge, None)?,
+                evaluate_typed_edge(conn, project_id, edge, Some(scope))?,
             ))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1021,14 +1291,16 @@ fn canonical_instant(value: &str) -> bool {
     })
 }
 
-/// Resolve only the three source shapes admitted by `nir1.entity-relation@1`.
-/// This intentionally does not register them with the generic Source
-/// resolver; the typed reader is the sole consumer of these identities.
+/// Resolve the Source shapes admitted by `nir1.entity-relation@1`: the two
+/// Codex shapes (not registered with the generic Source resolver; the typed
+/// reader is their sole consumer) and the Scene Scope projection. `scope` is
+/// the caller's read of the same snapshot; without it the projection reads
+/// the Scope authority itself.
 fn resolve_typed_source_token(
     conn: &Connection,
     project_id: &str,
     source_object_identity: &str,
-    scope_authority: Option<&NarrativeProjectScopeAuthorityV1>,
+    scope: Option<&LiveScope<'_>>,
 ) -> anyhow::Result<Option<String>> {
     if let Some(entity_id) = source_object_identity.strip_prefix("codex:") {
         if entity_id.trim().is_empty() {
@@ -1067,18 +1339,28 @@ fn resolve_typed_source_token(
             })
             .map_err(Into::into);
     }
-    let expected_scope = format!("project:scope-authority:{project_id}");
-    if source_object_identity == expected_scope {
-        if let Some(authority) = scope_authority {
-            anyhow::ensure!(
-                authority.project_id.as_str() == project_id
-                    && authority.source.source_key == expected_scope,
-                "NIR1_ENTITY_RELATION_SCOPE_AUTHORITY_BINDING_MISMATCH"
-            );
-            return Ok(Some(authority.source.revision_token.clone()));
-        }
-        return load_live_project_scope_authority(conn, project_id, source_object_identity)
-            .map(|authority| Some(authority.source.revision_token));
+    if source_object_identity.starts_with(projection::SOURCE_PREFIX) {
+        // A Scene that is missing or no longer live has no projection (`None`,
+        // the same "absent Source" the Codex arms return); a malformed key or
+        // a project mismatch stays an error.
+        let resolved = match scope {
+            Some(scope) => projection::scene_id_from_source_key(source_object_identity)
+                .and_then(|scene_id| scope.projection_token(project_id, scene_id)),
+            None => projection::resolve(conn, project_id, source_object_identity),
+        };
+        return projection::token_or_absent(resolved);
+    }
+    // Test only: a version 1 edge still names the whole project Scope
+    // authority. Production does not resolve it: a superseded Revision is
+    // unavailable by its contract, never by the project token.
+    #[cfg(test)]
+    if source_object_identity == format!("project:scope-authority:{project_id}") {
+        return super::project_scope_authority::load_live_project_scope_authority(
+            conn,
+            project_id,
+            source_object_identity,
+        )
+        .map(|authority| Some(authority.source.revision_token));
     }
     Ok(None)
 }
@@ -1087,8 +1369,19 @@ fn evaluate_typed_edge(
     conn: &Connection,
     project_id: &str,
     edge: &DependencyEdge,
-    scope_authority: Option<&NarrativeProjectScopeAuthorityV1>,
+    scope: Option<&LiveScope<'_>>,
 ) -> anyhow::Result<super::evaluator::EdgeObservation> {
+    Ok(evaluate_typed_edge_with_token(conn, project_id, edge, scope)?.0)
+}
+
+/// The edge's observation and the current token it was decided from: one
+/// resolution, so the two cannot disagree.
+fn evaluate_typed_edge_with_token(
+    conn: &Connection,
+    project_id: &str,
+    edge: &DependencyEdge,
+    scope: Option<&LiveScope<'_>>,
+) -> anyhow::Result<(super::evaluator::EdgeObservation, Option<String>)> {
     let read_set: Vec<String> =
         parse_json_with_active_work(conn, &edge.read_set_json).map_err(|error| {
             if is_validation_terminated(&error) {
@@ -1101,19 +1394,16 @@ fn evaluate_typed_edge(
         read_set.len() == 1,
         "NIR1_ENTITY_RELATION_V1_READ_SET_INVALID"
     );
-    let current_revision_token = resolve_typed_source_token(
-        conn,
-        project_id,
-        &edge.source_object_identity,
-        scope_authority,
-    )?;
-    Ok(evaluate_edge(&EdgeComparisonInput {
+    let current_revision_token =
+        resolve_typed_source_token(conn, project_id, &edge.source_object_identity, scope)?;
+    let observation = evaluate_edge(&EdgeComparisonInput {
         stored_revision_token: read_set.into_iter().next(),
         current_revision_token: current_revision_token.clone(),
         current_source_exists: current_revision_token.is_some(),
         comparison_available: current_revision_token.is_some(),
         ..EdgeComparisonInput::default()
-    }))
+    });
+    Ok((observation, current_revision_token))
 }
 
 pub(crate) fn is_typed_revision_edge(
@@ -1141,12 +1431,14 @@ pub(crate) fn is_typed_revision_edge(
     )?)
 }
 
+/// The incremental evaluation of one typed edge and the token it was decided
+/// from. A projection edge reads the Scope authority once for both.
 pub(crate) fn evaluate_typed_edge_for_incremental(
     conn: &Connection,
     project_id: &str,
     edge: &DependencyEdge,
-) -> anyhow::Result<super::evaluator::EdgeObservation> {
-    evaluate_typed_edge(conn, project_id, edge, None)
+) -> anyhow::Result<(super::evaluator::EdgeObservation, Option<String>)> {
+    evaluate_typed_edge_with_token(conn, project_id, edge, None)
 }
 
 pub(crate) fn typed_source_token_for_incremental(
@@ -1157,12 +1449,113 @@ pub(crate) fn typed_source_token_for_incremental(
     resolve_typed_source_token(conn, project_id, source_object_identity, None)
 }
 
+/// The project Scope read one transaction shares across the typed Sources it
+/// resolves. It is loaded by the first projection Source and kept for the
+/// rest, so K anchors cost one authority read, not K. Only a caller that
+/// resolves inside one write or read transaction may hold it: the read is
+/// that transaction's snapshot and must not outlive it.
+#[derive(Default)]
+pub(crate) struct SharedTypedScope(Option<LiveScope<'static>>);
+
+impl SharedTypedScope {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// [`typed_source_token_for_incremental`] for a caller that resolves several
+/// Sources in one transaction. The results are the same; a projection Source
+/// resolves from `shared`, so a malformed key costs no read and a Scene that
+/// is missing or no longer live is `None`, as without it.
+pub(crate) fn typed_source_token_with_shared_scope(
+    conn: &Connection,
+    project_id: &str,
+    source_object_identity: &str,
+    shared: &mut SharedTypedScope,
+) -> anyhow::Result<Option<String>> {
+    if !source_object_identity.starts_with(projection::SOURCE_PREFIX) {
+        return resolve_typed_source_token(conn, project_id, source_object_identity, None);
+    }
+    projection::scene_id_from_source_key(source_object_identity)?;
+    if shared.0.is_none() {
+        match projection::load_scope_read(conn, project_id) {
+            Ok(read) => shared.0 = Some(LiveScope::from_read(read)),
+            // A project that is not found has no projection, as `resolve`.
+            Err(error) => return projection::token_or_absent(Err(error)),
+        }
+    }
+    resolve_typed_source_token(conn, project_id, source_object_identity, shared.0.as_ref())
+}
+
+/// The project's latest Semantic Epoch. A Graph query reads it once for all
+/// its Revisions ([`Nir1ProjectReads`]); every other caller reads it here.
+fn read_current_epoch(conn: &Connection, project_id: &str) -> anyhow::Result<Option<CurrentEpoch>> {
+    #[cfg(test)]
+    super::nir1_capacity::project_read_probe::record(
+        super::nir1_capacity::project_read_probe::Read::CurrentEpoch,
+    );
+    get_current_epoch(conn, project_id)
+}
+
+/// Where a typed read gets the project-level reads (the live Scope authority,
+/// the latest Semantic Epoch, the C2-ZC marker): every one of them is about the
+/// project, not the Revision, so inside one read snapshot they cannot change.
+#[derive(Clone, Copy)]
+enum ProjectReadSource<'a> {
+    /// Read them here, at each use, as every caller but the two below does.
+    Unshared,
+    /// The ones a Graph query read once for all its Revisions.
+    Query(&'a Nir1ProjectReads),
+    /// The ones a Graph registration reads at the first use and keeps for the
+    /// rest of its Revisions (DR-GRW-4).
+    Registration(&'a RegistrationProjectReads<'a>),
+}
+
+impl<'a> From<Option<&'a Nir1ProjectReads>> for ProjectReadSource<'a> {
+    fn from(shared: Option<&'a Nir1ProjectReads>) -> Self {
+        shared.map_or(Self::Unshared, Self::Query)
+    }
+}
+
+/// The marker read of the C2-ZC cutover, behind a name the read probe counts (the
+/// registration's reads and the unshared ones; a query's are not counted).
+fn read_generic_freshness_canonical(conn: &Connection) -> anyhow::Result<bool> {
+    #[cfg(test)]
+    super::nir1_capacity::project_read_probe::record(
+        super::nir1_capacity::project_read_probe::Read::C2zcMarker,
+    );
+    is_generic_freshness_canonical(conn)
+}
+
+/// The live Scope authority and the validated Scene bindings of the project,
+/// read in the caller's snapshot.
+fn read_live_project_scope(
+    conn: &Connection,
+    project_id: &str,
+) -> anyhow::Result<super::project_scope_authority::LiveProjectScopeRead> {
+    load_live_project_scope_authority_with_scene_bindings(
+        conn,
+        project_id,
+        &format!("project:scope-authority:{project_id}"),
+    )
+}
+
 fn typed_run_matches_current_epoch(
     conn: &Connection,
     project_id: &str,
     run_id: &str,
+    shared: ProjectReadSource<'_>,
 ) -> anyhow::Result<bool> {
-    let Some(epoch) = get_current_epoch(conn, project_id)? else {
+    let read_epoch;
+    let epoch = match shared {
+        ProjectReadSource::Query(shared) => shared.epoch(),
+        ProjectReadSource::Registration(reads) => reads.epoch(conn)?.as_ref(),
+        ProjectReadSource::Unshared => {
+            read_epoch = read_current_epoch(conn, project_id)?;
+            read_epoch.as_ref()
+        }
+    };
+    let Some(epoch) = epoch else {
         return Ok(false);
     };
     let run_epoch: Option<String> = conn
@@ -1180,25 +1573,42 @@ fn typed_run_matches_current_epoch(
 /// Read the existing canonical V1/D1 Freshness authority for the typed
 /// consumer. The generic reader is intentionally not called because its
 /// membership and Source resolvers must remain family-scoped deny paths. Reuse
-/// the caller's validated Scope authority for the same SQLite read snapshot.
+/// the caller's validated Scope read for the same SQLite read snapshot.
 fn read_typed_canonical_freshness(
     conn: &Connection,
     project_id: &str,
     run_id: &str,
     revision_id: &str,
     material: &MaterialBasis,
-    scope_authority: &NarrativeProjectScopeAuthorityV1,
+    scope: &LiveScope<'_>,
+    shared: ProjectReadSource<'_>,
 ) -> anyhow::Result<Option<Nir1EntityRelationFreshness>> {
-    if !is_generic_freshness_canonical(conn)? {
+    let canonical = match shared {
+        ProjectReadSource::Registration(reads) => reads.generic_freshness_canonical(conn)?,
+        // A query reads the marker for every Revision, as it always has. Its read
+        // probe does not count it (it is not one of the reads a query shares).
+        ProjectReadSource::Query(_) => is_generic_freshness_canonical(conn)?,
+        ProjectReadSource::Unshared => read_generic_freshness_canonical(conn)?,
+    };
+    if !canonical {
         return Ok(None);
     }
-    let Some(epoch) = get_current_epoch(conn, project_id)? else {
+    let read_epoch;
+    let epoch = match shared {
+        ProjectReadSource::Query(shared) => shared.epoch(),
+        ProjectReadSource::Registration(reads) => reads.epoch(conn)?.as_ref(),
+        ProjectReadSource::Unshared => {
+            read_epoch = read_current_epoch(conn, project_id)?;
+            read_epoch.as_ref()
+        }
+    };
+    let Some(epoch) = epoch else {
         return Ok(None);
     };
     // A restore/migration creates a new Epoch and invalidates every old Run.
     // This check is deliberately tied to the existing Run/Epoch authority,
     // so rebuilding the old rows cannot make this Revision eligible again.
-    if !typed_run_matches_current_epoch(conn, project_id, run_id)? {
+    if !typed_run_matches_current_epoch(conn, project_id, run_id, shared)? {
         return Ok(None);
     }
 
@@ -1328,7 +1738,7 @@ fn read_typed_canonical_freshness(
         if edge.owning_run_id.as_deref() != Some(run_id) {
             return Ok(None);
         }
-        let observation = evaluate_typed_edge(conn, project_id, edge, Some(scope_authority))?;
+        let observation = evaluate_typed_edge(conn, project_id, edge, Some(scope))?;
         if observation.freshness != EvidenceFreshness::Fresh
             || observation.build_action != BuildAction::None
             || observation.reason_code.is_some()
@@ -1337,7 +1747,7 @@ fn read_typed_canonical_freshness(
         }
     }
     Ok(Some(Nir1EntityRelationFreshness {
-        semantic_epoch_id: epoch.id,
+        semantic_epoch_id: epoch.id.clone(),
         dependency_set_digest: expected_digest,
         declaration_set_id: declaration.declaration_set_id,
         declaration_set_digest: declaration.dependency_set_digest,
@@ -1352,7 +1762,7 @@ pub fn create_nir1_entity_relation_revision(
     db: &Database,
     request: Nir1EntityRelationRevisionRequest,
 ) -> anyhow::Result<Value> {
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             require_narrative_extraction_allowed(conn)?;
             create_in_tx(conn, request)
@@ -1360,9 +1770,52 @@ pub fn create_nir1_entity_relation_revision(
     })
 }
 
+/// RB-1 (proposal/7): the writer refuses a typed Revision whose stored
+/// `payload_json` or `reconciliation_envelope_json` is over the same
+/// 6,291,456 B that B's component guard applies to what is stored. The counted
+/// input check in `validate_entity_relation_bundle` stays as it is; this one
+/// measures the stored form, which the counted bytes do not bound (the envelope
+/// repeats Evidence identifiers and quotes). Nothing has been written when it
+/// refuses.
+fn ensure_stored_component_within_limit(
+    code: &str,
+    column: &str,
+    stored_bytes: usize,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        stored_bytes <= narrative_nir1::MAX_GRAPH_INPUT_BYTES,
+        "{code}: stored {column} is {stored_bytes} B, over {} B",
+        narrative_nir1::MAX_GRAPH_INPUT_BYTES
+    );
+    Ok(())
+}
+
 fn create_in_tx(
-    conn: &Connection,
+    conn: &mut Connection,
     request: Nir1EntityRelationRevisionRequest,
+) -> anyhow::Result<Value> {
+    create_in_tx_with(
+        conn,
+        request,
+        build_typed_material_basis,
+        &typed_component_contract_digest(TYPED_MATERIAL_CONTRACT_VERSION)?,
+    )
+}
+
+/// `build_material` and `component_contract_digest` are the writer's material
+/// contract. Production passes the current contract; the test-only version 1
+/// builder passes the superseded one to seal a Revision this reader refuses.
+fn create_in_tx_with(
+    conn: &mut Connection,
+    request: Nir1EntityRelationRevisionRequest,
+    build_material: impl FnOnce(
+        &Connection,
+        &str,
+        &EntityRelationBundle,
+        &LiveScope<'_>,
+        &str,
+    ) -> anyhow::Result<MaterialBasis>,
+    component_contract_digest: &str,
 ) -> anyhow::Result<Value> {
     if request.project_id.trim().is_empty()
         || request.run_id.trim().is_empty()
@@ -1399,7 +1852,7 @@ fn create_in_tx(
     bundle.revision_id = revision_id.clone();
     validate_entity_relation_bundle(&bundle)
         .map_err(|error| anyhow::anyhow!("NIR1_ENTITY_RELATION_INPUT_INVALID: {error}"))?;
-    let authority = validate_live_sources(conn, &request.project_id, &bundle)?;
+    let scope = validate_live_sources(conn, &request.project_id, &bundle, None)?;
 
     let payload = StoredNir1EntityRelationPayload {
         schema_version: 1,
@@ -1411,21 +1864,33 @@ fn create_in_tx(
     };
     let payload_value = serde_json::to_value(&payload)?;
     let payload_json = serde_json::to_string(&payload_value)?;
+    // RB-1: the stored form is what B and the readers later measure, so it is
+    // checked here, before anything is written.
+    ensure_stored_component_within_limit(
+        "NIR1_ENTITY_RELATION_STORED_PAYLOAD_LIMIT",
+        "payload_json",
+        payload_json.len(),
+    )?;
     let payload_digest = canonical_json_digest(&payload_value)?;
     let bundle_digest = canonical_json_digest(&serde_json::to_value(&bundle)?)?;
     let proposal_set_id = Uuid::new_v4().to_string();
     let proposal_id = Uuid::new_v4().to_string();
     let created_at = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    let material =
-        build_typed_material_basis(conn, &request.project_id, &bundle, &authority, &created_at)?;
+    let material = build_material(conn, &request.project_id, &bundle, &scope, &created_at)?;
     let envelope = build_typed_envelope(
         &request.run_id,
         &revision_id,
         &payload_value,
         &bundle_digest,
         &material,
+        component_contract_digest,
     )?;
     let envelope_json = canonical_json_string(&envelope)?;
+    ensure_stored_component_within_limit(
+        "NIR1_ENTITY_RELATION_STORED_ENVELOPE_LIMIT",
+        "reconciliation_envelope_json",
+        envelope_json.len(),
+    )?;
     let envelope_digest = canonical_json_digest(&envelope)?;
     let summary_json = serde_json::to_string(&json!({
         "kind": "nir1.entity-relation.revision-summary@1",
@@ -1498,6 +1963,7 @@ fn create_in_tx(
         &request.run_id,
         &revision_id,
         &material,
+        &scope,
         &created_at,
     )?;
 
@@ -1523,7 +1989,7 @@ pub fn prepare_nir1_entity_relation_revision(
     db: &Database,
     request: Nir1EntityRelationRevisionPrepareRequest,
 ) -> anyhow::Result<Value> {
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             require_narrative_extraction_allowed(conn)?;
             let bundle = build_live_typed_bundle(conn, &request)?;
@@ -1551,16 +2017,21 @@ pub fn prepare_nir1_entity_relation_revision(
                 .get("revisionId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow::anyhow!("NIR1_ENTITY_RELATION_PREPARE_REVISION_MISSING"))?;
-            let result =
-                match read_typed_revision_core(conn, &request.project_id, revision_id, true)? {
-                    Nir1EntityRelationRevisionCurrentRead::Draft(revision) => *revision,
-                    Nir1EntityRelationRevisionCurrentRead::Available(_) => {
-                        anyhow::bail!("NIR1_ENTITY_RELATION_PREPARE_UNEXPECTED_APPROVAL")
-                    }
-                    Nir1EntityRelationRevisionCurrentRead::Unavailable { reason } => {
-                        anyhow::bail!("NIR1_ENTITY_RELATION_PREPARE_READER_REJECTED: {reason}")
-                    }
-                };
+            let result = match read_typed_revision_core(
+                conn,
+                &request.project_id,
+                revision_id,
+                true,
+                DecisionRead::Complete,
+            )? {
+                Nir1EntityRelationRevisionCurrentRead::Draft(revision) => *revision,
+                Nir1EntityRelationRevisionCurrentRead::Available(_) => {
+                    anyhow::bail!("NIR1_ENTITY_RELATION_PREPARE_UNEXPECTED_APPROVAL")
+                }
+                Nir1EntityRelationRevisionCurrentRead::Unavailable { reason } => {
+                    anyhow::bail!("NIR1_ENTITY_RELATION_PREPARE_READER_REJECTED: {reason}")
+                }
+            };
             Ok(json!({
                 "runId": run_id,
                 "status": "draft",
@@ -1578,7 +2049,7 @@ pub fn read_nir1_entity_relation_revision(
     project_id: &str,
     revision_id: &str,
 ) -> anyhow::Result<Nir1EntityRelationRevisionRead> {
-    match read_typed_revision_core(conn, project_id, revision_id, false)? {
+    match read_typed_revision_core(conn, project_id, revision_id, false, DecisionRead::Complete)? {
         Nir1EntityRelationRevisionCurrentRead::Available(revision) => {
             Ok(Nir1EntityRelationRevisionRead::Available(revision))
         }
@@ -1591,6 +2062,114 @@ pub fn read_nir1_entity_relation_revision(
             Ok(Nir1EntityRelationRevisionRead::Unavailable { reason })
         }
     }
+}
+
+/// Return the input Codex IDs which belong to at least one current, human-
+/// approved typed Revision whose persisted Codex dependency token is live.
+pub fn read_nir1_entity_relation_approved_codex_filter(
+    conn: &Connection,
+    project_id: &str,
+    codex_entry_ids: &[String],
+) -> anyhow::Result<Value> {
+    anyhow::ensure!(
+        !conn.is_autocommit(),
+        "NIR1_ENTITY_RELATION_REQUIRES_READ_TRANSACTION"
+    );
+    anyhow::ensure!(
+        !project_id.is_empty() && project_id.trim() == project_id,
+        "NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_INVALID_PROJECT_ID"
+    );
+    anyhow::ensure!(
+        !codex_entry_ids.is_empty()
+            && codex_entry_ids.len() <= NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_MAX_IDS,
+        "NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_INVALID_ID_COUNT"
+    );
+    let mut seen = HashSet::with_capacity(codex_entry_ids.len());
+    for id in codex_entry_ids {
+        anyhow::ensure!(
+            !id.is_empty()
+                && id.trim() == id
+                && id.encode_utf16().count()
+                    <= NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_MAX_ID_UTF16_UNITS,
+            "NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_INVALID_ID"
+        );
+        anyhow::ensure!(
+            seen.insert(id.as_str()),
+            "NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_DUPLICATE_ID"
+        );
+    }
+
+    let mut approved_codex_entry_ids = Vec::new();
+    let mut revision_entities = HashMap::<String, Option<HashSet<String>>>::new();
+    for id in codex_entry_ids {
+        let source_identity = format!("codex:{id}");
+        let Some(current_token) =
+            resolve_typed_source_token(conn, project_id, &source_identity, None)?
+        else {
+            continue;
+        };
+        let candidates = {
+            let mut statement = conn.prepare(
+                "SELECT consumer_key, read_set_json
+                   FROM narrative_dependency_edges
+                  WHERE project_id = ?1
+                    AND source_object_identity = ?2
+                    AND consumer_kind = 'proposal-revision'
+                  ORDER BY created_at DESC, id
+                  LIMIT ?3",
+            )?;
+            let candidates = statement
+                .query_map(
+                    params![
+                        project_id,
+                        source_identity,
+                        NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_EDGE_CANDIDATES_PER_ID as i64
+                    ],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            candidates
+        };
+        for (revision_id, read_set_json) in candidates {
+            let Ok(read_set) = serde_json::from_str::<Vec<String>>(&read_set_json) else {
+                continue;
+            };
+            if read_set.len() != 1 || read_set[0] != current_token {
+                continue;
+            }
+            if !revision_entities.contains_key(&revision_id) {
+                let entities = match read_typed_revision_core(
+                    conn,
+                    project_id,
+                    &revision_id,
+                    false,
+                    DecisionRead::Approval,
+                )? {
+                    Nir1EntityRelationRevisionCurrentRead::Available(revision) => Some(
+                        revision
+                            .bundle
+                            .entities
+                            .into_iter()
+                            .map(|entity| entity.entity_id)
+                            .collect(),
+                    ),
+                    _ => None,
+                };
+                revision_entities.insert(revision_id.clone(), entities);
+            }
+            if revision_entities[&revision_id]
+                .as_ref()
+                .is_some_and(|entities| entities.contains(id))
+            {
+                approved_codex_entry_ids.push(id.clone());
+                break;
+            }
+        }
+    }
+    Ok(json!({
+        "status": "available",
+        "approvedCodexEntryIds": approved_codex_entry_ids,
+    }))
 }
 
 /// Read the current typed Revision for a dedicated Entity/Relation review
@@ -1636,7 +2215,7 @@ pub fn read_nir1_entity_relation_revision_current(
             reason: "revision-not-found".into(),
         });
     };
-    read_typed_revision_core(conn, project_id, &revision_id, true)
+    read_typed_revision_core(conn, project_id, &revision_id, true, DecisionRead::Complete)
 }
 
 /// Read one exact Revision selected by a target-aware restore lookup. The
@@ -1649,18 +2228,43 @@ pub fn read_nir1_entity_relation_revision_current_for_revision(
     project_id: &str,
     revision_id: &str,
 ) -> anyhow::Result<Nir1EntityRelationRevisionCurrentRead> {
-    read_typed_revision_core(conn, project_id, revision_id, true)
+    read_typed_revision_core(conn, project_id, revision_id, true, DecisionRead::Complete)
 }
 
 /// Crate-private projection for the Native Graph Index producer. The exact
 /// A2 reader above remains the qualification authority; this accessor only
 /// attaches the unique latest Decision id that the Graph roster records.
+///
+/// `reads` is `Some` only for the Graph registration: it holds the project-level
+/// reads its Revisions share (DR-GRW-4). Every other caller passes `None` and
+/// reads them itself, at each use.
 pub(crate) fn read_nir1_entity_relation_revision_current_for_graph_index(
     conn: &Connection,
     project_id: &str,
     revision_id: &str,
+    reads: Option<&RegistrationProjectReads<'_>>,
 ) -> anyhow::Result<Option<(Nir1EntityRelationRevision, String)>> {
-    let response = read_typed_revision_core(conn, project_id, revision_id, true)?;
+    let source = match reads {
+        Some(reads) => {
+            anyhow::ensure!(
+                reads.is_for(project_id),
+                "NIR1_ENTITY_RELATION_REGISTRATION_READS_MISMATCH"
+            );
+            ProjectReadSource::Registration(reads)
+        }
+        None => ProjectReadSource::Unshared,
+    };
+    // Registration reads every approved Revision of the project, so the
+    // Decision is read for who approved it only; its free-form body stays in
+    // SQLite.
+    let response = read_typed_revision_core_from(
+        conn,
+        project_id,
+        revision_id,
+        true,
+        source,
+        DecisionRead::Approval,
+    )?;
     let Nir1EntityRelationRevisionCurrentRead::Available(revision) = response else {
         return Ok(None);
     };
@@ -1879,26 +2483,278 @@ fn read_typed_revision_core(
     project_id: &str,
     revision_id: &str,
     allow_draft: bool,
+    decision_read: DecisionRead,
+) -> anyhow::Result<Nir1EntityRelationRevisionCurrentRead> {
+    read_typed_revision_core_from(
+        conn,
+        project_id,
+        revision_id,
+        allow_draft,
+        ProjectReadSource::Unshared,
+        decision_read,
+    )
+}
+
+fn read_typed_revision_core_from(
+    conn: &Connection,
+    project_id: &str,
+    revision_id: &str,
+    allow_draft: bool,
+    source: ProjectReadSource<'_>,
+    decision_read: DecisionRead,
 ) -> anyhow::Result<Nir1EntityRelationRevisionCurrentRead> {
     Ok(read_typed_revision_core_with_scope_authority(
         conn,
         project_id,
         revision_id,
         allow_draft,
-        |revision, _authority| Ok(revision),
+        source,
+        decision_read,
+        |revision, _scope| Ok(revision),
     )?
     .into_current_read())
 }
 
+/// A TEXT column as the bytes SQLite holds for it, with the errors that
+/// `Row::get::<String>` reports for a column of another type or invalid UTF-8.
+fn borrowed_text<'row>(row: &'row rusqlite::Row<'_>, index: usize) -> rusqlite::Result<&'row str> {
+    let value = row.get_ref(index)?;
+    value.as_str().map_err(|error| match error {
+        FromSqlError::InvalidType => rusqlite::Error::InvalidColumnType(
+            index,
+            row.as_ref()
+                .column_name(index)
+                .unwrap_or_default()
+                .to_owned(),
+            value.data_type(),
+        ),
+        FromSqlError::OutOfRange(value) => rusqlite::Error::IntegralValueOutOfRange(index, value),
+        FromSqlError::Utf8Error(error) => rusqlite::Error::Utf8Error(index, error),
+        FromSqlError::Other(error) => {
+            rusqlite::Error::FromSqlConversionFailure(index, value.data_type(), error)
+        }
+        error => {
+            rusqlite::Error::FromSqlConversionFailure(index, value.data_type(), Box::new(error))
+        }
+    })
+}
+
+/// One stored JSON document of a Revision.
+enum StoredDocument<T> {
+    /// The Revision row is gone. It cannot happen inside the caller's snapshot.
+    Missing,
+    /// The column is NULL.
+    Absent,
+    Parsed(anyhow::Result<T>),
+}
+
+const STORED_PAYLOAD_SQL: &str =
+    "SELECT payload_json FROM narrative_proposal_revisions WHERE id = ?1";
+const STORED_ENVELOPE_SQL: &str =
+    "SELECT reconciliation_envelope_json FROM narrative_proposal_revisions WHERE id = ?1";
+
+/// Parse one stored document straight from the bytes SQLite holds for its
+/// column. The text is never copied into a Rust `String`: SQLite's own buffer
+/// and the parsed value exist together, and the buffer is released when this
+/// returns. The two large documents of a Revision are read this way, each only
+/// when the caller needs it.
+fn read_stored_revision_document<T: serde::de::DeserializeOwned>(
+    conn: &Connection,
+    revision_id: &str,
+    sql: &str,
+) -> rusqlite::Result<StoredDocument<T>> {
+    let document = conn
+        .query_row(sql, params![revision_id], |row| {
+            if matches!(row.get_ref(0)?, ValueRef::Null) {
+                return Ok(StoredDocument::Absent);
+            }
+            let text = borrowed_text(row, 0)?;
+            Ok(StoredDocument::Parsed(parse_json_with_active_work(
+                conn, text,
+            )))
+        })
+        .optional()?;
+    Ok(document.unwrap_or(StoredDocument::Missing))
+}
+
+/// Read an approved typed Revision's immutable stored bundle without checking
+/// its current live Scope, sources, or Freshness.
+pub(crate) fn read_nir1_entity_relation_revision_historical(
+    conn: &Connection,
+    project_id: &str,
+    revision_id: &str,
+) -> anyhow::Result<Option<Nir1EntityRelationHistoricalRevision>> {
+    if conn.is_autocommit() {
+        anyhow::bail!("NIR1_ENTITY_RELATION_REQUIRES_READ_TRANSACTION");
+    }
+    if project_id.trim().is_empty() || revision_id.trim().is_empty() {
+        anyhow::bail!("NIR1_ENTITY_RELATION_INVALID_READ_REQUEST");
+    }
+
+    let row: Option<(String, String, String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT proposal_set.run_id, proposal.id, proposal.status, revision.origin_kind,
+                    revision.reconciliation_envelope_digest
+               FROM narrative_proposal_revisions revision
+               JOIN narrative_proposals proposal
+                 ON proposal.id = revision.proposal_id
+               JOIN narrative_proposal_sets proposal_set
+                 ON proposal_set.id = proposal.proposal_set_id
+               JOIN narrative_extraction_runs extraction_run
+                 ON extraction_run.id = proposal_set.run_id
+                AND extraction_run.project_id = proposal_set.project_id
+              WHERE revision.id = ?1
+                AND proposal_set.project_id = ?2
+                AND proposal_set.set_kind = ?3
+                AND extraction_run.surface_path_id = ?4",
+            params![
+                revision_id,
+                project_id,
+                NIR1_ENTITY_RELATION_SET_KIND,
+                NIR1_ENTITY_RELATION_REVIEW_SURFACE_PATH,
+            ],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((run_id, proposal_id, status, origin, envelope_digest)) = row else {
+        return Ok(None);
+    };
+    if origin != NIR1_ENTITY_RELATION_REVISION_ORIGIN || status != "approved" {
+        return Ok(None);
+    }
+
+    let latest_decision_at: Option<String> = conn
+        .query_row(
+            "SELECT MAX(created_at)
+               FROM narrative_proposal_decisions
+              WHERE proposal_id = ?1 AND revision_id = ?2",
+            params![proposal_id, revision_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(created_at) = latest_decision_at else {
+        return Ok(None);
+    };
+    let latest_count: i64 = conn.query_row(
+        "SELECT COUNT(*)
+           FROM narrative_proposal_decisions
+          WHERE proposal_id = ?1 AND revision_id = ?2 AND created_at = ?3",
+        params![proposal_id, revision_id, created_at],
+        |row| row.get(0),
+    )?;
+    if latest_count != 1 {
+        return Ok(None);
+    }
+    let decision: Option<(String, String, String, String)> = conn
+        .query_row(
+            "SELECT revision_id, decision, actor_kind, actor_id
+               FROM narrative_proposal_decisions
+              WHERE proposal_id = ?1 AND revision_id = ?2 AND created_at = ?3",
+            params![proposal_id, revision_id, created_at],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    if !decision.is_some_and(|(decision_revision_id, decision, actor_kind, actor_id)| {
+        decision_revision_id == revision_id
+            && decision == "approved"
+            && actor_kind == "human"
+            && actor_id == "electron:human-review"
+    }) {
+        return Ok(None);
+    }
+    // Restore is the one live authority that invalidates an otherwise immutable revision.
+    if !typed_run_matches_current_epoch(conn, project_id, &run_id, ProjectReadSource::Unshared)? {
+        return Ok(None);
+    }
+
+    let payload: StoredNir1EntityRelationPayload =
+        match read_stored_revision_document(conn, revision_id, STORED_PAYLOAD_SQL)? {
+            StoredDocument::Parsed(Ok(payload)) => payload,
+            StoredDocument::Parsed(Err(error)) if is_validation_terminated(&error) => {
+                return Err(error)
+            }
+            StoredDocument::Parsed(Err(_)) | StoredDocument::Absent | StoredDocument::Missing => {
+                return Ok(None)
+            }
+        };
+    if payload.schema_version != 1
+        || payload.kind != NIR1_ENTITY_RELATION_PROPOSAL_KIND
+        || payload.producer != ENTITY_RELATION_PRODUCER
+        || payload.project_id != project_id
+        || payload.revision_id != revision_id
+        || payload.bundle.project_id != project_id
+        || payload.bundle.revision_id != revision_id
+        || validate_entity_relation_bundle(&payload.bundle).is_err()
+    {
+        return Ok(None);
+    }
+
+    let payload_value = serde_json::to_value(&payload)?;
+    let bundle_value = payload_value
+        .get("bundle")
+        .ok_or_else(|| anyhow::anyhow!("NIR1_ENTITY_RELATION_PAYLOAD_BUNDLE_MISSING"))?;
+    let bundle_digest = canonical_json_digest(bundle_value)?;
+    let payload_digest = canonical_json_digest(&payload_value)?;
+    check_active_work(conn)?;
+    drop(payload_value);
+    let envelope: Value =
+        match read_stored_revision_document(conn, revision_id, STORED_ENVELOPE_SQL)? {
+            StoredDocument::Parsed(Ok(envelope)) => envelope,
+            StoredDocument::Parsed(Err(error)) if is_validation_terminated(&error) => {
+                return Err(error)
+            }
+            StoredDocument::Parsed(Err(_)) | StoredDocument::Absent | StoredDocument::Missing => {
+                return Ok(None)
+            }
+        };
+    if validate_entity_relation_revision_envelope_v2(&envelope).is_err()
+        || envelope
+            .as_object()
+            .is_none_or(|object| validate_v2_nested_digest_fields(object).is_err())
+    {
+        return Ok(None);
+    }
+    check_active_work(conn)?;
+    let expected_envelope_digest = canonical_json_digest(&envelope)?;
+    check_active_work(conn)?;
+    if envelope_digest.as_deref() != Some(expected_envelope_digest.as_str())
+        || envelope.pointer("/assertion/payload/bundleDigest")
+            != Some(&Value::String(bundle_digest))
+        || envelope.pointer("/assertion/payload/revisionId")
+            != Some(&Value::String(revision_id.to_owned()))
+        || envelope.pointer("/projectionBinding/proposalPayloadDigest")
+            != Some(&Value::String(payload_digest))
+    {
+        return Ok(None);
+    }
+    check_active_work(conn)?;
+
+    Ok(Some(Nir1EntityRelationHistoricalRevision {
+        revision_id: revision_id.to_owned(),
+        bundle: payload.bundle,
+    }))
+}
+
+/// The typed current reader. `shared` is the project-level reads a Graph query
+/// made once for all its Revisions; without it this reads them itself, as
+/// every other caller does.
 fn read_typed_revision_core_with_scope_authority<T>(
     conn: &Connection,
     project_id: &str,
     revision_id: &str,
     allow_draft: bool,
-    on_available: impl FnOnce(
-        Box<Nir1EntityRelationRevision>,
-        NarrativeProjectScopeAuthorityV1,
-    ) -> anyhow::Result<T>,
+    shared: ProjectReadSource<'_>,
+    decision_read: DecisionRead,
+    on_available: impl FnOnce(Box<Nir1EntityRelationRevision>, &LiveScope<'_>) -> anyhow::Result<T>,
 ) -> anyhow::Result<TypedRevisionCoreRead<T>> {
     if conn.is_autocommit() {
         anyhow::bail!("NIR1_ENTITY_RELATION_REQUIRES_READ_TRANSACTION");
@@ -1906,13 +2762,16 @@ fn read_typed_revision_core_with_scope_authority<T>(
     if project_id.trim().is_empty() || revision_id.trim().is_empty() {
         anyhow::bail!("NIR1_ENTITY_RELATION_INVALID_READ_REQUEST");
     }
+    // Identity and approval come first, from small columns. The payload and the
+    // envelope are the large parts of a Revision: they are not read until the
+    // Revision is known to be the current typed Revision of this project in a
+    // state this reader accepts, so a rejected, stale or foreign Revision never
+    // costs its body.
     let row: Option<TypedRevisionCoreRow> = conn
         .query_row(
             "SELECT proposal_set.id, proposal_set.run_id, proposal.id,
                     proposal.current_revision_id, proposal.status,
-                    revision.origin_kind, revision.payload_json,
-                    revision.reconciliation_envelope_json,
-                    revision.reconciliation_envelope_digest,
+                    revision.origin_kind, revision.reconciliation_envelope_digest,
                     revision.created_at
                FROM narrative_proposal_revisions revision
                JOIN narrative_proposals proposal
@@ -1942,8 +2801,6 @@ fn read_typed_revision_core_with_scope_authority<T>(
                     row.get(5)?,
                     row.get(6)?,
                     row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
                 ))
             },
         )
@@ -1955,8 +2812,6 @@ fn read_typed_revision_core_with_scope_authority<T>(
         current_revision_id,
         status,
         origin,
-        payload_json,
-        envelope_json,
         envelope_digest,
         revision_created_at,
     )) = row
@@ -1998,28 +2853,54 @@ fn read_typed_revision_core_with_scope_authority<T>(
         if latest_count != 1 {
             return Ok(unavailable("revision-decision-ambiguous"));
         }
-        conn.query_row(
-            "SELECT id, revision_id, decision, decision_json, created_at, created_by,
-                    actor_kind, actor_id, authority_scope, override_field_paths_json
-               FROM narrative_proposal_decisions
-              WHERE proposal_id = ?1 AND revision_id = ?2 AND created_at = ?3",
-            params![proposal_id, revision_id, created_at],
-            |row| {
-                Ok(Nir1EntityRelationDecision {
-                    id: row.get(0)?,
-                    revision_id: row.get(1)?,
-                    decision: row.get(2)?,
-                    decision_json: row.get(3)?,
-                    created_at: row.get(4)?,
-                    created_by: row.get(5)?,
-                    actor_kind: row.get(6)?,
-                    actor_id: row.get(7)?,
-                    authority_scope: row.get(8)?,
-                    override_field_paths_json: row.get(9)?,
-                })
-            },
-        )
-        .optional()?
+        match decision_read {
+            DecisionRead::Complete => conn
+                .query_row(
+                    "SELECT id, revision_id, decision, decision_json, created_at, created_by,
+                            actor_kind, actor_id, authority_scope, override_field_paths_json
+                       FROM narrative_proposal_decisions
+                      WHERE proposal_id = ?1 AND revision_id = ?2 AND created_at = ?3",
+                    params![proposal_id, revision_id, created_at],
+                    |row| {
+                        Ok(Nir1EntityRelationDecision {
+                            id: row.get(0)?,
+                            revision_id: row.get(1)?,
+                            decision: row.get(2)?,
+                            created_at: row.get(4)?,
+                            actor_kind: row.get(6)?,
+                            actor_id: row.get(7)?,
+                            detail: Some(Nir1EntityRelationDecisionDetail {
+                                decision_json: row.get(3)?,
+                                created_by: row.get(5)?,
+                                authority_scope: row.get(8)?,
+                                override_field_paths_json: row.get(9)?,
+                            }),
+                        })
+                    },
+                )
+                .optional()?,
+            // The free-form columns stay in SQLite: `decision_json` alone can be
+            // most of a Revision's 2 MiB, and nothing on this path reads it.
+            DecisionRead::Approval => conn
+                .query_row(
+                    "SELECT id, revision_id, decision, created_at, actor_kind, actor_id
+                       FROM narrative_proposal_decisions
+                      WHERE proposal_id = ?1 AND revision_id = ?2 AND created_at = ?3",
+                    params![proposal_id, revision_id, created_at],
+                    |row| {
+                        Ok(Nir1EntityRelationDecision {
+                            id: row.get(0)?,
+                            revision_id: row.get(1)?,
+                            decision: row.get(2)?,
+                            created_at: row.get(3)?,
+                            actor_kind: row.get(4)?,
+                            actor_id: row.get(5)?,
+                            detail: None,
+                        })
+                    },
+                )
+                .optional()?,
+        }
     } else {
         None
     };
@@ -2036,16 +2917,20 @@ fn read_typed_revision_core_with_scope_authority<T>(
     // Epoch rotation is an irreversible invalidation boundary. Even if an
     // old Freshness row is rebuilt in place and the old decision remains in
     // the ledger, the old Run cannot qualify this Revision after restore.
-    if !typed_run_matches_current_epoch(conn, project_id, &run_id)? {
+    if !typed_run_matches_current_epoch(conn, project_id, &run_id, shared)? {
         return Ok(unavailable("revision-restore-invalidated"));
     }
     let payload: StoredNir1EntityRelationPayload =
-        match parse_json_with_active_work(conn, &payload_json) {
-            Ok(payload) => payload,
-            Err(error) if is_validation_terminated(&error) => return Err(error),
-            Err(_) => return Ok(unavailable("revision-payload-invalid")),
+        match read_stored_revision_document(conn, revision_id, STORED_PAYLOAD_SQL)? {
+            StoredDocument::Parsed(Ok(payload)) => payload,
+            StoredDocument::Parsed(Err(error)) if is_validation_terminated(&error) => {
+                return Err(error)
+            }
+            StoredDocument::Parsed(Err(_)) | StoredDocument::Absent => {
+                return Ok(unavailable("revision-payload-invalid"))
+            }
+            StoredDocument::Missing => return Ok(unavailable("revision-not-found")),
         };
-    drop(payload_json);
     if payload.schema_version != 1
         || payload.kind != NIR1_ENTITY_RELATION_PROPOSAL_KIND
         || payload.producer != ENTITY_RELATION_PRODUCER
@@ -2056,16 +2941,27 @@ fn read_typed_revision_core_with_scope_authority<T>(
     {
         return Ok(unavailable("revision-payload-binding-invalid"));
     }
-    let envelope_json = match envelope_json {
-        Some(envelope_json) => envelope_json,
-        None => return Ok(unavailable("canonical-freshness-unavailable")),
-    };
-    let mut envelope: Value = match parse_json_with_active_work(conn, &envelope_json) {
-        Ok(envelope) => envelope,
-        Err(error) if is_validation_terminated(&error) => return Err(error),
-        Err(_) => return Ok(unavailable("revision-envelope-invalid")),
-    };
-    drop(envelope_json);
+    // The payload's digests are taken now and its value tree is released before
+    // the envelope is read, so the two large trees are never alive together. The
+    // envelope is compared with them below, in the same order as before.
+    let payload_value = serde_json::to_value(&payload)?;
+    let bundle_value = payload_value
+        .get("bundle")
+        .ok_or_else(|| anyhow::anyhow!("NIR1_ENTITY_RELATION_PAYLOAD_BUNDLE_MISSING"))?;
+    let bundle_digest = canonical_json_digest(bundle_value)?;
+    let payload_digest = canonical_json_digest(&payload_value)?;
+    check_active_work(conn)?;
+    drop(payload_value);
+    let mut envelope: Value =
+        match read_stored_revision_document(conn, revision_id, STORED_ENVELOPE_SQL)? {
+            StoredDocument::Parsed(Ok(envelope)) => envelope,
+            StoredDocument::Absent => return Ok(unavailable("canonical-freshness-unavailable")),
+            StoredDocument::Parsed(Err(error)) if is_validation_terminated(&error) => {
+                return Err(error)
+            }
+            StoredDocument::Parsed(Err(_)) => return Ok(unavailable("revision-envelope-invalid")),
+            StoredDocument::Missing => return Ok(unavailable("revision-not-found")),
+        };
     if validate_entity_relation_revision_envelope_v2(&envelope).is_err()
         || envelope
             .as_object()
@@ -2079,14 +2975,6 @@ fn read_typed_revision_core_with_scope_authority<T>(
     if envelope_digest.as_deref() != Some(expected_envelope_digest.as_str()) {
         return Ok(unavailable("revision-envelope-invalid"));
     }
-    let payload_value = serde_json::to_value(&payload)?;
-    let bundle_value = payload_value
-        .get("bundle")
-        .ok_or_else(|| anyhow::anyhow!("NIR1_ENTITY_RELATION_PAYLOAD_BUNDLE_MISSING"))?;
-    let bundle_digest = canonical_json_digest(bundle_value)?;
-    let payload_digest = canonical_json_digest(&payload_value)?;
-    check_active_work(conn)?;
-    drop(payload_value);
     if envelope.pointer("/assertion/payload/bundleDigest")
         != Some(&Value::String(bundle_digest.clone()))
         || envelope.pointer("/assertion/payload/revisionId")
@@ -2097,6 +2985,10 @@ fn read_typed_revision_core_with_scope_authority<T>(
         return Ok(unavailable("revision-payload-binding-invalid"));
     }
     check_active_work(conn)?;
+    let envelope_component_digest = envelope
+        .pointer("/revisionBasis/componentContractDigest")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let material_basis: MaterialBasis = match envelope
         .get_mut("effectiveMaterialBasis")
         .map(Value::take)
@@ -2107,11 +2999,25 @@ fn read_typed_revision_core_with_scope_authority<T>(
     };
     drop(envelope);
     check_active_work(conn)?;
+    // The material's own contract decides how it is read. A Revision sealed
+    // under a superseded contract (version 1 bound the whole project Scope
+    // authority) is never rewritten and never checked against the project
+    // token: it stays unavailable until a new one is prepared and approved.
+    match classify_typed_material_contract(&material_basis, envelope_component_digest.as_deref())? {
+        TypedMaterialContract::Current => {}
+        TypedMaterialContract::Superseded => {
+            return Ok(unavailable("revision-material-contract-superseded"))
+        }
+        TypedMaterialContract::Mixed => return Ok(unavailable("revision-material-contract-mixed")),
+        TypedMaterialContract::Unsupported => {
+            return Ok(unavailable("revision-material-contract-unsupported"))
+        }
+    }
     if validate_entity_relation_bundle(&payload.bundle).is_err() {
         return Ok(unavailable("source-revision-changed"));
     }
-    let authority = match validate_live_sources(conn, project_id, &payload.bundle) {
-        Ok(authority) => authority,
+    let scope = match validate_live_sources_from(conn, project_id, &payload.bundle, shared) {
+        Ok(scope) => scope,
         Err(error) if is_validation_terminated(&error) => return Err(error),
         Err(_) => return Ok(unavailable("source-revision-changed")),
     };
@@ -2119,7 +3025,7 @@ fn read_typed_revision_core_with_scope_authority<T>(
         conn,
         project_id,
         &payload.bundle,
-        &authority,
+        &scope,
         &revision_created_at,
     ) {
         Ok(material) => material,
@@ -2147,7 +3053,8 @@ fn read_typed_revision_core_with_scope_authority<T>(
         &run_id,
         revision_id,
         &expected_material,
-        &authority,
+        &scope,
+        shared,
     )? {
         Some(snapshot) => snapshot,
         None => return Ok(unavailable("canonical-freshness-unavailable")),
@@ -2168,7 +3075,7 @@ fn read_typed_revision_core_with_scope_authority<T>(
     });
     if human_approved {
         Ok(TypedRevisionCoreRead::Available(on_available(
-            revision, authority,
+            revision, &scope,
         )?))
     } else {
         Ok(TypedRevisionCoreRead::Draft { revision })
@@ -2189,6 +3096,55 @@ pub fn evaluate_nir1_entity_relation_disclosure(
     revision_id: &str,
     query_scene_id: &str,
 ) -> anyhow::Result<Nir1EntityRelationDisclosureRead> {
+    evaluate_disclosure(
+        conn,
+        project_id,
+        revision_id,
+        query_scene_id,
+        None,
+        DecisionRead::Complete,
+    )
+}
+
+/// The Graph's A3: the same qualification as
+/// [`evaluate_nir1_entity_relation_disclosure`], with the Revision's Decision
+/// read for who approved it only. The Graph binds the Decision by its id and by
+/// the token over every Decision row, never by the free-form columns. A caller
+/// that evaluates several Revisions against one query Scene in one read
+/// snapshot passes the project-level reads in `shared`, made once, so this
+/// reads only what belongs to the Revision; the result is the one the unshared
+/// evaluation gives.
+pub(crate) fn evaluate_nir1_entity_relation_disclosure_for_graph(
+    conn: &Connection,
+    project_id: &str,
+    revision_id: &str,
+    query_scene_id: &str,
+    shared: Option<&Nir1ProjectReads>,
+) -> anyhow::Result<Nir1EntityRelationDisclosureRead> {
+    if let Some(shared) = shared {
+        anyhow::ensure!(
+            shared.is_for(project_id, query_scene_id),
+            "NIR1_ENTITY_RELATION_A3_SHARED_READS_MISMATCH"
+        );
+    }
+    evaluate_disclosure(
+        conn,
+        project_id,
+        revision_id,
+        query_scene_id,
+        shared,
+        DecisionRead::Approval,
+    )
+}
+
+fn evaluate_disclosure(
+    conn: &Connection,
+    project_id: &str,
+    revision_id: &str,
+    query_scene_id: &str,
+    shared: Option<&Nir1ProjectReads>,
+    decision_read: DecisionRead,
+) -> anyhow::Result<Nir1EntityRelationDisclosureRead> {
     anyhow::ensure!(
         !conn.is_autocommit(),
         "NIR1_ENTITY_RELATION_A3_REQUIRES_READ_TRANSACTION"
@@ -2208,14 +3164,17 @@ pub fn evaluate_nir1_entity_relation_disclosure(
         project_id,
         revision_id,
         false,
-        |revision, authority| {
+        shared.into(),
+        decision_read,
+        |revision, scope| {
             evaluate_nir1_entity_relation_disclosure_with_authority(
                 conn,
                 project_id,
                 revision_id,
                 query_scene_id,
                 revision,
-                authority,
+                scope,
+                shared,
             )
         },
     )?;
@@ -2236,8 +3195,10 @@ fn evaluate_nir1_entity_relation_disclosure_with_authority(
     revision_id: &str,
     query_scene_id: &str,
     revision: Box<Nir1EntityRelationRevision>,
-    authority: NarrativeProjectScopeAuthorityV1,
+    scope: &LiveScope<'_>,
+    shared: Option<&Nir1ProjectReads>,
 ) -> anyhow::Result<Nir1EntityRelationDisclosureRead> {
+    let authority = scope.authority();
     anyhow::ensure!(
         revision.project_id == project_id && revision.revision_id == revision_id,
         "NIR1_ENTITY_RELATION_A3_REVISION_IDENTITY_MISMATCH"
@@ -2251,97 +3212,50 @@ fn evaluate_nir1_entity_relation_disclosure_with_authority(
     // comparator. Recomputing it per pair would both waste work and make it
     // too easy for callers to accidentally mix axes.
     check_active_work(conn)?;
-    let story_statuses = build_a3_story_status_index(&authority);
+    let own_story_statuses;
+    let story_statuses = match shared {
+        Some(shared) => shared.story_statuses(),
+        None => {
+            own_story_statuses = build_a3_story_status_index(authority);
+            &own_story_statuses
+        }
+    };
     check_active_work(conn)?;
 
-    let query_source = match super::retrieval_admission::read_retrieval_scene_source(
-        conn,
-        project_id,
-        query_scene_id,
-    )? {
-        super::retrieval_admission::RetrievalSceneSourceRead::Available(source)
-            if !source.archived =>
-        {
-            source
+    // The gates on the query Scene do not depend on the Revision: a query that
+    // evaluates several of them decided them once, and each meets that outcome
+    // at the place the gates run.
+    let scenes = match shared {
+        Some(shared) => shared.scene_scopes(),
+        None => SceneScopes::Read { conn, project_id },
+    };
+    let own_query;
+    let query = match shared {
+        Some(shared) => shared.query()?,
+        None => {
+            own_query = load_a3_query_context(
+                conn,
+                project_id,
+                query_scene_id,
+                authority,
+                story_statuses,
+                &scenes,
+            )?;
+            &own_query
         }
-        _ => {
+    };
+    let query = match query {
+        A3QueryOutcome::Ready(query) => query,
+        A3QueryOutcome::Unavailable(reason) => {
             return Ok(Nir1EntityRelationDisclosureRead::Unavailable {
-                reason: "a3-query-scene-unavailable".into(),
+                reason: (*reason).into(),
             });
         }
     };
-    let axis = match super::retrieval_admission::scene_axis::resolve(
-        &authority,
-        &query_source.phase_resolution_mode,
-        query_scene_id,
-    ) {
-        Ok(axis) => axis,
-        Err(error) if is_validation_terminated(&error) => return Err(error),
-        Err(_) => {
-            return Ok(Nir1EntityRelationDisclosureRead::Unavailable {
-                reason: "a3-query-axis-unavailable".into(),
-            });
-        }
-    };
-    let Some(effective_axis) = axis.axis_used.as_deref() else {
-        return Ok(Nir1EntityRelationDisclosureRead::Unavailable {
-            reason: "a3-query-axis-unavailable".into(),
-        });
-    };
-    let Some(query_mapping) = authority
-        .mappings
-        .iter()
-        .find(|mapping| mapping.scene_ref == format!("scene:{query_scene_id}"))
-    else {
-        return Ok(Nir1EntityRelationDisclosureRead::Unavailable {
-            reason: "a3-query-scene-unavailable".into(),
-        });
-    };
-    if effective_axis == "story"
-        && !matches!(
-            story_statuses.status(&query_mapping.scene_ref),
-            A3StoryKeyStatus::Resolved(_)
-        )
-    {
-        return Ok(Nir1EntityRelationDisclosureRead::Unavailable {
-            reason: "a3-query-axis-unavailable".into(),
-        });
-    }
-
-    let query_scope =
-        match super::scene_scope::read_narrative_scene_scope(conn, project_id, query_scene_id) {
-            Ok(scope) => scope,
-            Err(error) if is_validation_terminated(&error) => return Err(error),
-            Err(_) => {
-                return Ok(Nir1EntityRelationDisclosureRead::Unavailable {
-                    reason: "a3-query-scope-unavailable".into(),
-                });
-            }
-        };
-    if query_scope.binding.compatibility_marker != NarrativeScopeCompatibilityMarkerV1::Explicit
-        || !query_identity_is_resolved(&query_scope.binding.query_identity)
-    {
-        // Extended profile has no legacy/unknown/unresolved fallback.  In
-        // particular a query Any is never manufactured from a missing value.
-        return Ok(Nir1EntityRelationDisclosureRead::Unavailable {
-            reason: "a3-query-scope-unavailable".into(),
-        });
-    }
-    let query_viewpoint = match read_scene_viewpoint(conn, project_id, query_scene_id) {
-        Ok(viewpoint) => viewpoint,
-        Err(error) if is_validation_terminated(&error) => return Err(error),
-        Err(error)
-            if error.downcast_ref::<rusqlite::Error>().is_some()
-                || error.downcast_ref::<std::io::Error>().is_some() =>
-        {
-            return Err(error)
-        }
-        Err(_) => {
-            return Ok(Nir1EntityRelationDisclosureRead::Unavailable {
-                reason: "a3-query-viewpoint-unavailable".into(),
-            });
-        }
-    };
+    let query_mapping = &authority.mappings[query.mapping_index];
+    let effective_axis = query.effective_axis.as_str();
+    let query_scope = &query.scope;
+    let query_viewpoint = query.viewpoint.as_deref();
     let query_scope_authority_revision = authority.source.revision_token.clone();
     let mut material_scene_proofs = Vec::new();
     let mut proof_by_scene = HashMap::<String, usize>::new();
@@ -2350,12 +3264,20 @@ fn evaluate_nir1_entity_relation_disclosure_with_authority(
 
     for entity in &revision.bundle.entities {
         check_active_work(conn)?;
-        if entity.scope.authority_revision != query_scope_authority_revision {
+        // The Entity's Scope token is the projection of its own anchor Scene,
+        // not the project's token (which is the request's context below).
+        // A2 (`validate_live_sources`) already compares every Entity's token with
+        // the same `LiveScope` snapshot and answers `source-revision-changed`
+        // first, so this branch is a second, defensive gate (DR-X1-3-4).
+        let anchor_matches = projection::anchor_scene_id(&entity.scope.reading)
+            .and_then(|anchor| scope.projection_token(project_id, anchor).ok())
+            .is_some_and(|token| token == entity.scope.authority_revision);
+        if !anchor_matches {
             return Ok(Nir1EntityRelationDisclosureRead::Unavailable {
                 reason: "a3-scope-authority-stale".into(),
             });
         }
-        let Some(source_mapping) = find_reading_mapping(&authority, &entity.scope.reading) else {
+        let Some(source_mapping) = find_reading_mapping(authority, &entity.scope.reading) else {
             return Ok(Nir1EntityRelationDisclosureRead::Unavailable {
                 reason: "a3-reading-scope-unavailable".into(),
             });
@@ -2373,11 +3295,7 @@ fn evaluate_nir1_entity_relation_disclosure_with_authority(
             });
         };
         if !proof_by_scene.contains_key(source_scene_id) {
-            let source_scope = match super::scene_scope::read_narrative_scene_scope(
-                conn,
-                project_id,
-                source_scene_id,
-            ) {
+            let source_scope = match scenes.binding(source_scene_id) {
                 Ok(scope) => scope,
                 Err(error) if is_validation_terminated(&error) => return Err(error),
                 Err(_) => {
@@ -2386,17 +3304,13 @@ fn evaluate_nir1_entity_relation_disclosure_with_authority(
                     });
                 }
             };
-            if source_scope.binding.compatibility_marker
-                != NarrativeScopeCompatibilityMarkerV1::Explicit
-                || !material_constraints_match_query(&source_scope.binding, &query_scope.binding)
+            if source_scope.compatibility_marker != NarrativeScopeCompatibilityMarkerV1::Explicit
+                || !material_constraints_match_query(&source_scope, query_scope)
                 || !principal_matches(
-                    &source_scope.binding.knowledge_holder,
-                    &query_scope.binding.knowledge_holder,
+                    &source_scope.knowledge_holder,
+                    &query_scope.knowledge_holder,
                 )
-                || !principal_matches(
-                    &source_scope.binding.audience,
-                    &query_scope.binding.audience,
-                )
+                || !principal_matches(&source_scope.audience, &query_scope.audience)
             {
                 return Ok(Nir1EntityRelationDisclosureRead::Unavailable {
                     reason: "a3-material-scope-mismatch".into(),
@@ -2405,8 +3319,8 @@ fn evaluate_nir1_entity_relation_disclosure_with_authority(
             let index = material_scene_proofs.len();
             material_scene_proofs.push(Nir1EntityRelationMaterialSceneProof {
                 scene_id: source_scene_id.to_owned(),
-                scene_incarnation_id: source_scope.binding.scene_incarnation_id,
-                scene_scope_token: source_scope.binding.source_token,
+                scene_incarnation_id: source_scope.scene_incarnation_id,
+                scene_scope_token: source_scope.source_token,
             });
             proof_by_scene.insert(source_scene_id.to_owned(), index);
         }
@@ -2415,10 +3329,10 @@ fn evaluate_nir1_entity_relation_disclosure_with_authority(
             conn,
             project_id,
             &entity.entity_id,
-            &authority,
+            authority,
             query_mapping,
             effective_axis,
-            &story_statuses,
+            story_statuses,
         )?;
         if let Some(reason) = reveal.failure_reason {
             return Ok(Nir1EntityRelationDisclosureRead::Unavailable {
@@ -2433,24 +3347,24 @@ fn evaluate_nir1_entity_relation_disclosure_with_authority(
         check_active_work(conn)?;
         let phase_resolution = evaluate_a3_phase(
             &entity.scope.phase,
-            &authority,
+            authority,
             query_mapping,
-            &query_source.phase_resolution_mode,
+            &query.phase_resolution_mode,
             effective_axis,
             &phases,
-            &story_statuses,
+            story_statuses,
         );
         check_active_work(conn)?;
         if let Some(reason) = evaluate_a3_entity_scope(
             conn,
             project_id,
             entity,
-            &authority,
+            authority,
             query_mapping,
-            query_viewpoint.as_deref(),
+            query_viewpoint,
             effective_axis,
             &reveal,
-            &story_statuses,
+            story_statuses,
             &phase_resolution,
         )? {
             return Ok(Nir1EntityRelationDisclosureRead::Unavailable {
@@ -2488,7 +3402,7 @@ fn evaluate_nir1_entity_relation_disclosure_with_authority(
     let reveal_state_token = canonical_json_digest(&json!({
         "projectId": project_id,
         "querySceneId": query_scene_id,
-        "phaseResolutionMode": query_source.phase_resolution_mode,
+        "phaseResolutionMode": query.phase_resolution_mode,
         "effectiveAxis": effective_axis,
         "scopeAuthorityRevision": query_scope_authority_revision,
         "queryViewpoint": query_viewpoint,
@@ -2502,12 +3416,12 @@ fn evaluate_nir1_entity_relation_disclosure_with_authority(
             decision_token,
             freshness_token,
             query_scene_id: query_scene_id.to_owned(),
-            query_scene_source_token: query_source.query_source.revision_token,
-            query_scene_incarnation_id: query_scope.binding.scene_incarnation_id,
-            query_scene_scope_token: query_scope.binding.source_token,
+            query_scene_source_token: query.source_token.clone(),
+            query_scene_incarnation_id: query_scope.scene_incarnation_id.clone(),
+            query_scene_scope_token: query_scope.source_token.clone(),
             scope_authority_revision: query_scope_authority_revision,
             effective_axis: effective_axis.to_owned(),
-            axis_fallback_reason: axis.fallback_reason,
+            axis_fallback_reason: query.axis_fallback_reason.clone(),
             reveal_state_token,
             material_scene_proofs,
         },
@@ -2525,11 +3439,18 @@ pub fn revalidate_nir1_entity_relation_disclosure(
         !conn.is_autocommit(),
         "NIR1_ENTITY_RELATION_A3_REQUIRES_READ_TRANSACTION"
     );
-    let current = evaluate_nir1_entity_relation_disclosure(
+    // The two readings compare equal only if the Decision is read alike.
+    let decision_read = match expected.revision.decision.as_ref() {
+        Some(decision) if decision.detail().is_none() => DecisionRead::Approval,
+        _ => DecisionRead::Complete,
+    };
+    let current = evaluate_disclosure(
         conn,
         &expected.revision.project_id,
         &expected.revision.revision_id,
         &expected.query_scene_id,
+        None,
+        decision_read,
     )?;
     let Nir1EntityRelationDisclosureRead::Eligible(current) = current else {
         return Ok(false);
@@ -2565,11 +3486,30 @@ fn disclosure_identity_matches(
             })
 }
 
+/// The digest of every Decision row of one Revision, in `created_at, id` order.
+///
+/// The canonical form is `{"decisions":[{...}],"proposalId":..,"revisionId":..}`
+/// with each Decision object's keys sorted. It is streamed from the values
+/// SQLite holds for the current row straight into the hasher, so a large
+/// `decision_json` is neither copied into a `String` nor into a JSON value tree,
+/// and no escaped copy of it is made.
 fn read_a3_decision_token(
     conn: &Connection,
     proposal_id: &str,
     revision_id: &str,
 ) -> anyhow::Result<String> {
+    // Result column positions of the SELECT below, in canonical key order.
+    const DECISION_KEYS: [(&str, usize); 9] = [
+        ("actorId", 6),
+        ("actorKind", 5),
+        ("authorityScope", 7),
+        ("createdAt", 3),
+        ("createdBy", 4),
+        ("decision", 1),
+        ("decisionJson", 2),
+        ("id", 0),
+        ("overrideFieldPathsJson", 8),
+    ];
     let mut statement = conn.prepare(
         "SELECT id, decision, decision_json, created_at, created_by,
                 actor_kind, actor_id, authority_scope, override_field_paths_json
@@ -2577,26 +3517,26 @@ fn read_a3_decision_token(
           WHERE proposal_id = ?1 AND revision_id = ?2
           ORDER BY created_at, id",
     )?;
-    let decisions = statement
-        .query_map(params![proposal_id, revision_id], |row| {
-            Ok(json!({
-                "id": row.get::<_, String>(0)?,
-                "decision": row.get::<_, String>(1)?,
-                "decisionJson": row.get::<_, String>(2)?,
-                "createdAt": row.get::<_, String>(3)?,
-                "createdBy": row.get::<_, String>(4)?,
-                "actorKind": row.get::<_, String>(5)?,
-                "actorId": row.get::<_, String>(6)?,
-                "authorityScope": row.get::<_, String>(7)?,
-                "overrideFieldPathsJson": row.get::<_, String>(8)?,
-            }))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(canonical_json_digest(&json!({
-        "proposalId": proposal_id,
-        "revisionId": revision_id,
-        "decisions": decisions,
-    }))?)
+    let mut stream = CanonicalJsonStream::digest();
+    stream.begin_object()?;
+    stream.key("decisions")?;
+    stream.begin_array()?;
+    let mut rows = statement.query(params![proposal_id, revision_id])?;
+    while let Some(row) = rows.next()? {
+        stream.begin_object()?;
+        for (key, column) in DECISION_KEYS {
+            stream.key(key)?;
+            stream.string(borrowed_text(row, column)?)?;
+        }
+        stream.end_object()?;
+    }
+    stream.end_array()?;
+    stream.key("proposalId")?;
+    stream.string(proposal_id)?;
+    stream.key("revisionId")?;
+    stream.string(revision_id)?;
+    stream.end_object()?;
+    Ok(stream.finish_digest()?)
 }
 
 fn query_identity_is_resolved(
@@ -3393,16 +4333,44 @@ fn unavailable<T>(reason: &str) -> TypedRevisionCoreRead<T> {
 /// Bind the typed input to the real current Codex/Relation rows. This is a
 /// source observation, not a new authority: a later edit makes cold reopen
 /// unavailable until a new immutable typed Revision is reviewed.
-fn validate_live_sources(
+fn validate_live_sources<'a>(
     conn: &Connection,
     project_id: &str,
     bundle: &EntityRelationBundle,
-) -> anyhow::Result<NarrativeProjectScopeAuthorityV1> {
-    let authority = load_live_project_scope_authority(
-        conn,
-        project_id,
-        &format!("project:scope-authority:{project_id}"),
-    )?;
+    shared: Option<&'a Nir1ProjectReads>,
+) -> anyhow::Result<LiveScope<'a>> {
+    validate_live_sources_from(conn, project_id, bundle, shared.into())
+}
+
+fn validate_live_sources_from<'a>(
+    conn: &Connection,
+    project_id: &str,
+    bundle: &EntityRelationBundle,
+    source: ProjectReadSource<'a>,
+) -> anyhow::Result<LiveScope<'a>> {
+    let scope = match source {
+        // The query's own read of the same snapshot; the failure to load it is
+        // the failure each Revision would have met loading it itself.
+        ProjectReadSource::Query(shared) => LiveScope::new(
+            Cow::Borrowed(shared.authority().ok_or_else(|| {
+                anyhow::anyhow!("NIR1_ENTITY_RELATION_SCOPE_AUTHORITY_UNAVAILABLE")
+            })?),
+            Cow::Borrowed(shared.scene_bindings()),
+        ),
+        // The registration's read of the same snapshot, made by the first
+        // Revision that got here. A load that failed was not kept, so it is
+        // made again here and fails as it does for any Revision.
+        ProjectReadSource::Registration(reads) => {
+            let read = reads.scope(conn)?;
+            LiveScope::new(
+                Cow::Borrowed(&read.authority),
+                Cow::Borrowed(&read.scene_bindings),
+            )
+        }
+        ProjectReadSource::Unshared => {
+            LiveScope::from_read(read_live_project_scope(conn, project_id)?)
+        }
+    };
     for entity in &bundle.entities {
         check_active_work(conn)?;
         let current: Option<(String, String, Option<String>, String)> = conn
@@ -3437,7 +4405,7 @@ fn validate_live_sources(
             "NIR1_ENTITY_SOURCE_STALE: entity '{}' source token does not match current Codex revision",
             entity.entity_id
         );
-        validate_scope_binding(conn, project_id, &entity.scope, &authority)?;
+        validate_scope_binding(conn, project_id, &entity.scope, &scope)?;
         let canonical_text = summary
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| name.clone());
@@ -3507,27 +4475,37 @@ fn validate_live_sources(
             relation.edge_id
         );
     }
-    Ok(authority)
+    Ok(scope)
 }
 
 fn validate_scope_binding(
     conn: &Connection,
     project_id: &str,
     scope: &ScopeBinding,
-    authority: &grimodex_core::narrative_project_scope_authority::NarrativeProjectScopeAuthorityV1,
+    live: &LiveScope<'_>,
 ) -> anyhow::Result<()> {
+    let authority = live.authority();
     anyhow::ensure!(
         authority.project_id == project_id,
         "NIR1_SCOPE_PROJECT_MISMATCH: live Scope authority belongs to another project"
     );
-    anyhow::ensure!(
-        scope.authority_revision == authority.source.revision_token,
-        "NIR1_SCOPE_AUTHORITY_STALE: Scope binding does not match the current project Scope authority revision"
-    );
-
+    ensure_prepare_scope_shape(scope)?;
     validate_scope_value(&scope.reading, "reading", authority)?;
     validate_scope_value(&scope.story, "story", authority)?;
     validate_scope_value(&scope.auto, "auto", authority)?;
+    // The Scope token is the projection of the Entity's anchor Scene, which
+    // Native resolves here; nothing the caller names is a source of it.
+    let anchor = projection::anchor_scene_id(&scope.reading).ok_or_else(|| {
+        anyhow::anyhow!("NIR1_SCOPE_ANCHOR_INVALID: reading Scope does not name a Scene")
+    })?;
+    let current = live
+        .projection_token(project_id, anchor)
+        .map_err(|error| anyhow::anyhow!("NIR1_SCOPE_ANCHOR_UNAVAILABLE: {error}"))?;
+    anyhow::ensure!(
+        scope.authority_revision == current,
+        "NIR1_SCOPE_AUTHORITY_STALE: Scope binding does not match the current Scene Scope projection of its anchor"
+    );
+
     anyhow::ensure!(
         authority
             .scope_registry
@@ -3555,6 +4533,67 @@ fn validate_scope_binding(
         );
     }
     Ok(())
+}
+
+/// The Scene Scope projection binds one non-secret Scope: the shape
+/// `nir1.entity-relation@1` prepare builds (reading `Exact` Scene, story `Any`,
+/// auto `NotApplicable`, reveal `reader`, no POV). A Scope outside it carries a
+/// story key, a secret reveal or a POV the projection does not bind, so a
+/// version 2 writer rejects it and a version 2 reader declares it unavailable
+/// (the validation failure reads as `source-revision-changed`).
+fn ensure_prepare_scope_shape(scope: &ScopeBinding) -> anyhow::Result<()> {
+    #[cfg(test)]
+    if tests_scope_shape::relaxed() {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        matches!(scope.story, ScopeValue::Any { .. }),
+        "NIR1_SCOPE_SHAPE_UNSUPPORTED: story Scope is not 'any' (the Scene Scope projection binds no story key)"
+    );
+    anyhow::ensure!(
+        matches!(scope.auto, ScopeValue::NotApplicable { .. }),
+        "NIR1_SCOPE_SHAPE_UNSUPPORTED: auto Scope is not 'not applicable'"
+    );
+    anyhow::ensure!(
+        scope.pov.is_none(),
+        "NIR1_SCOPE_SHAPE_UNSUPPORTED: a Scope with a POV is not bound by the Scene Scope projection"
+    );
+    anyhow::ensure!(
+        scope.reveal == projection::REVEAL_READER_REF,
+        "NIR1_SCOPE_SHAPE_UNSUPPORTED: reveal audience is not the reader"
+    );
+    Ok(())
+}
+
+/// Tests that exercise A3's story, auto and POV rules need a Scope outside the
+/// prepare shape; they hold this guard so the shape check stands aside. No
+/// production path can hold it.
+#[cfg(test)]
+pub(crate) mod tests_scope_shape {
+    use std::cell::Cell;
+
+    thread_local! {
+        static RELAXED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn relaxed() -> bool {
+        RELAXED.with(Cell::get)
+    }
+
+    pub(crate) struct RelaxedScopeShape(());
+
+    impl RelaxedScopeShape {
+        pub(crate) fn hold() -> Self {
+            RELAXED.with(|flag| flag.set(true));
+            Self(())
+        }
+    }
+
+    impl Drop for RelaxedScopeShape {
+        fn drop(&mut self) {
+            RELAXED.with(|flag| flag.set(false));
+        }
+    }
 }
 
 fn validate_scope_value(
@@ -3651,11 +4690,12 @@ fn build_live_typed_bundle(
         "NIR1_ENTITY_RELATION_PREPARE_TOO_LARGE"
     );
 
-    let authority = load_live_project_scope_authority(
+    let live = LiveScope::from_read(load_live_project_scope_authority_with_scene_bindings(
         conn,
         &request.project_id,
         &format!("project:scope-authority:{}", request.project_id),
-    )?;
+    )?);
+    let authority = live.authority();
     let scene_ref = format!("scene:{}", request.scene_id);
     anyhow::ensure!(
         authority
@@ -3681,7 +4721,13 @@ fn build_live_typed_bundle(
         phase: "draft".into(),
         reveal,
         pov: None,
-        authority_revision: authority.source.revision_token.clone(),
+        // The anchor is the Scene under review; its projection is the token the
+        // Revision binds (never the project's).
+        authority_revision: live
+            .projection_token(&request.project_id, &request.scene_id)
+            .map_err(|error| {
+                anyhow::anyhow!("NIR1_ENTITY_RELATION_PREPARE_SCENE_UNAVAILABLE: {error}")
+            })?,
     };
 
     let mut relation_rows = Vec::with_capacity(request.relation_ids.len());
@@ -3886,13 +4932,17 @@ pub(super) mod tests {
     use super::{
         create_nir1_entity_relation_revision, evaluate_nir1_entity_relation_disclosure,
         find_nir1_entity_relation_revision_run, prepare_nir1_entity_relation_revision,
-        read_nir1_entity_relation_revision, read_nir1_entity_relation_revision_current,
+        read_nir1_entity_relation_approved_codex_filter, read_nir1_entity_relation_revision,
+        read_nir1_entity_relation_revision_current,
         read_nir1_entity_relation_revision_current_for_revision, resolve_a3_phase_value,
-        revalidate_nir1_entity_relation_disclosure, A3PhaseRow, Nir1EntityRelationDisclosureRead,
-        Nir1EntityRelationRevisionCurrentRead, Nir1EntityRelationRevisionPrepareRequest,
-        Nir1EntityRelationRevisionRead, Nir1EntityRelationRevisionRequest,
-        NIR1_ENTITY_RELATION_DECISION_LOCKED, NIR1_ENTITY_RELATION_PROPOSAL_KIND,
-        NIR1_ENTITY_RELATION_REVISION_ORIGIN, NIR1_ENTITY_RELATION_SET_KIND,
+        resolve_typed_source_token, revalidate_nir1_entity_relation_disclosure, A3PhaseRow,
+        Nir1EntityRelationDisclosureRead, Nir1EntityRelationRevisionCurrentRead,
+        Nir1EntityRelationRevisionPrepareRequest, Nir1EntityRelationRevisionRead,
+        Nir1EntityRelationRevisionRequest,
+        NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_EDGE_CANDIDATES_PER_ID,
+        NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_MAX_IDS, NIR1_ENTITY_RELATION_DECISION_LOCKED,
+        NIR1_ENTITY_RELATION_PROPOSAL_KIND, NIR1_ENTITY_RELATION_REVISION_ORIGIN,
+        NIR1_ENTITY_RELATION_SET_KIND,
     };
     use crate::domain_writes::{tree_node_patch, TreeNodePatchPayload};
     use crate::narrative_extraction::change_feed::get_changes_since;
@@ -3904,7 +4954,11 @@ pub(super) mod tests {
         read_revision_material_membership, MaterialMembershipRead,
     };
     use crate::narrative_extraction::nir1_entity_relation_index;
+    use crate::narrative_extraction::project_scope_authority::{
+        load_live_project_scope_authority, load_live_project_scope_authority_with_scene_bindings,
+    };
     use crate::narrative_extraction::revision_eligibility::RevisionFreshnessReason;
+    use crate::narrative_extraction::scene_scope_projection;
     use crate::narrative_extraction::{
         narrative_extraction_append_human_decision, narrative_extraction_append_revision,
         narrative_extraction_create_run, narrative_extraction_save_proposal_set,
@@ -3929,8 +4983,14 @@ pub(super) mod tests {
         NarrativeScopeCompatibilityMarkerV1, NarrativeScopeConstraintV1, NarrativeScopePrincipalV1,
         NARRATIVE_SCENE_SCOPE_REGISTRY_CONTRACT_ID,
     };
+    use grimodex_core::{canonical_json_digest, canonical_json_string};
     use rusqlite::params;
     use serde_json::{json, Value};
+
+    use super::{
+        build_typed_envelope, build_typed_material_basis, validate_live_sources,
+        StoredNir1EntityRelationPayload, ENTITY_RELATION_PRODUCER,
+    };
 
     fn valid_bundle(project_id: &str, authority_revision: String) -> EntityRelationBundle {
         EntityRelationBundle {
@@ -4040,6 +5100,15 @@ pub(super) mod tests {
                  VALUES ('nir1', 'default-project', 'scene', 'NIR1', '{}', 'a0')",
                 [],
             )?;
+            // A Scene made through a writer has its binding; a typed Revision
+            // anchored here needs one for its Scene Scope projection.
+            super::super::ensure_scene_scope_binding_in_tx(
+                conn,
+                "default-project",
+                "nir1",
+                "2026-09-15T00:00:00.000Z",
+                crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+            )?;
             conn.execute(
                 "INSERT INTO codex_entries (id, project_id, type, name, summary, updated_at)
                  VALUES ('nir1-alice', 'default-project', 'character', 'Alice', 'Alice', '2026-09-12T00:00:00Z')",
@@ -4086,18 +5155,21 @@ pub(super) mod tests {
                 "default-project",
                 "a3-source",
                 "2026-09-17T00:00:00.000Z",
+                crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
             )?;
             super::super::ensure_scene_scope_binding_in_tx(
                 conn,
                 "default-project",
                 "nir1",
                 "2026-09-17T00:00:00.000Z",
+                crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
             )?;
             super::super::ensure_scene_scope_binding_in_tx(
                 conn,
                 "default-project",
                 "a3-future",
                 "2026-09-17T00:00:00.000Z",
+                crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
             )?;
             Ok(())
         })?;
@@ -4175,21 +5247,48 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// The token of the Scene Scope projection of `scene_id`: what a typed
+    /// Revision whose Entities anchor to that Scene binds as its Scope token.
+    pub(crate) fn scene_scope_projection_token_for_test(
+        db: &crate::Database,
+        project_id: &str,
+        scene_id: &str,
+    ) -> anyhow::Result<String> {
+        db.with_read_transaction(|conn| {
+            scene_scope_projection::resolve(
+                conn,
+                project_id,
+                &scene_scope_projection::source_key(scene_id)?,
+            )
+        })
+    }
+
+    /// After a test moved Entities' readings to other Scenes, bind each
+    /// Entity's Scope token to the live projection of the Scene it now names.
+    pub(crate) fn rebind_scope_tokens(
+        db: &crate::Database,
+        request: &mut Nir1EntityRelationRevisionRequest,
+    ) -> anyhow::Result<()> {
+        let project_id = request.project_id.clone();
+        for entity in &mut request.bundle.entities {
+            let anchor = scene_scope_projection::anchor_scene_id(&entity.scope.reading)
+                .expect("the test reading names a Scene")
+                .to_owned();
+            entity.scope.authority_revision =
+                scene_scope_projection_token_for_test(db, &project_id, &anchor)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn request(db: &crate::Database) -> Nir1EntityRelationRevisionRequest {
-        let authority_revision = db
-            .with_read_transaction(|conn| {
-                super::load_live_project_scope_authority(
-                    conn,
-                    "default-project",
-                    "project:scope-authority:default-project",
-                )
-            })
-            .expect("live fixture Scope authority");
+        let authority_revision =
+            scene_scope_projection_token_for_test(db, "default-project", "nir1")
+                .expect("live fixture Scene Scope projection");
         Nir1EntityRelationRevisionRequest {
             run_id: "nir1-run".into(),
             project_id: "default-project".into(),
             proposal_key: "nir1:review:1".into(),
-            bundle: valid_bundle("default-project", authority_revision.source.revision_token),
+            bundle: valid_bundle("default-project", authority_revision),
         }
     }
 
@@ -4250,7 +5349,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    fn append_typed_decision(
+    pub(crate) fn append_typed_decision(
         db: &crate::Database,
         run_id: &str,
         created: &serde_json::Value,
@@ -4276,6 +5375,255 @@ pub(super) mod tests {
         )
     }
 
+    fn approved_codex_fixture() -> anyhow::Result<(Database, Value)> {
+        let db = fresh_migrated_memory()?;
+        seed_run_and_catalog(&db)?;
+        let created = create_nir1_entity_relation_revision(&db, request(&db))?;
+        approve_typed_revision(&db, "nir1-run", &created)?;
+        Ok((db, created))
+    }
+
+    fn filter_codex_ids(db: &Database, project_id: &str, ids: &[String]) -> anyhow::Result<Value> {
+        db.with_read_transaction(|conn| {
+            read_nir1_entity_relation_approved_codex_filter(conn, project_id, ids)
+        })
+    }
+
+    #[test]
+    fn approved_codex_filter_returns_current_human_approved_ids_in_input_order(
+    ) -> anyhow::Result<()> {
+        let (db, _) = approved_codex_fixture()?;
+        let ids = vec![
+            "nir1-bob".to_owned(),
+            "missing-entry".to_owned(),
+            "nir1-alice".to_owned(),
+        ];
+
+        assert_eq!(
+            filter_codex_ids(&db, "default-project", &ids)?,
+            json!({
+                "status": "available",
+                "approvedCodexEntryIds": ["nir1-bob", "nir1-alice"],
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn approved_codex_filter_requires_entity_membership_in_approved_revision() -> anyhow::Result<()>
+    {
+        let (db, created) = approved_codex_fixture()?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_entries (id, project_id, type, name, summary, updated_at)
+                 VALUES ('nir1-carol', 'default-project', 'character', 'Carol', 'Carol',
+                         '2026-09-12T00:00:00Z')",
+                [],
+            )?;
+            let token =
+                resolve_typed_source_token(conn, "default-project", "codex:nir1-carol", None)?
+                    .expect("inserted Carol has a live source token");
+            conn.execute(
+                "INSERT INTO narrative_dependency_edges
+                    (id, project_id, consumer_kind, consumer_key,
+                     source_object_identity, read_set_json, created_at)
+                 VALUES ('carol-edge', 'default-project', 'proposal-revision', ?1,
+                         'codex:nir1-carol', ?2, '9999-12-31T23:59:59.000Z')",
+                params![
+                    created["revisionId"].as_str().unwrap(),
+                    json!([token]).to_string()
+                ],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(
+            filter_codex_ids(&db, "default-project", &["nir1-carol".to_owned()])?,
+            json!({ "status": "available", "approvedCodexEntryIds": [] })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn approved_codex_filter_rejects_unreviewed_and_automated_decisions() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        seed_run_and_catalog(&db)?;
+        let created = create_nir1_entity_relation_revision(&db, request(&db))?;
+        let ids = vec!["nir1-alice".to_owned()];
+        assert_eq!(
+            filter_codex_ids(&db, "default-project", &ids)?,
+            json!({ "status": "available", "approvedCodexEntryIds": [] })
+        );
+
+        approve_typed_revision(&db, "nir1-run", &created)?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE narrative_proposal_decisions
+                    SET actor_kind = 'automated', actor_id = 'electron:automated-review'
+                  WHERE revision_id = ?1",
+                [created["revisionId"].as_str().unwrap()],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(
+            filter_codex_ids(&db, "default-project", &ids)?,
+            json!({ "status": "available", "approvedCodexEntryIds": [] })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn approved_codex_filter_rejects_changed_and_hidden_sources() -> anyhow::Result<()> {
+        for (update, label) in [
+            (
+                "UPDATE codex_entries SET summary = 'Edited', updated_at = '2026-09-18T00:00:00Z' WHERE id = 'nir1-alice'",
+                "changed token",
+            ),
+            (
+                "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = 'nir1-alice'",
+                "hidden source",
+            ),
+        ] {
+            let (db, _) = approved_codex_fixture()?;
+            db.with_conn(|conn| {
+                conn.execute(update, [])?;
+                Ok(())
+            })?;
+            let ids = vec!["nir1-alice".to_owned()];
+            assert_eq!(
+                filter_codex_ids(&db, "default-project", &ids)?,
+                json!({ "status": "available", "approvedCodexEntryIds": [] }),
+                "{label}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn approved_codex_filter_does_not_read_edges_from_another_project() -> anyhow::Result<()> {
+        let (db, _) = approved_codex_fixture()?;
+        db.with_conn(|conn| {
+            conn.execute("INSERT INTO projects (id) VALUES ('other-project')", [])?;
+            for index in 0..NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_EDGE_CANDIDATES_PER_ID {
+                conn.execute(
+                    "INSERT INTO narrative_dependency_edges
+                        (id, project_id, consumer_kind, consumer_key,
+                         source_object_identity, read_set_json, created_at)
+                     VALUES (?1, 'other-project', 'proposal-revision', ?2,
+                             'codex:nir1-alice',
+                             '[\"codex:nir1-alice@2026-09-12T00:00:00Z\"]',
+                             '9999-12-31T23:59:59.000Z')",
+                    params![
+                        format!("foreign-project-edge-{index}"),
+                        format!("foreign-revision-{index}"),
+                    ],
+                )?;
+            }
+            Ok(())
+        })?;
+        let ids = vec!["nir1-alice".to_owned()];
+
+        assert_eq!(
+            filter_codex_ids(&db, "default-project", &ids)?,
+            json!({ "status": "available", "approvedCodexEntryIds": ["nir1-alice"] })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn approved_codex_filter_rejects_empty_duplicate_and_oversized_input() -> anyhow::Result<()> {
+        let (db, _) = approved_codex_fixture()?;
+        let invalid = [
+            Vec::new(),
+            vec!["same".to_owned(), "same".to_owned()],
+            (0..=NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_MAX_IDS)
+                .map(|index| format!("entry-{index}"))
+                .collect(),
+        ];
+
+        for ids in invalid {
+            assert!(
+                filter_codex_ids(&db, "default-project", &ids).is_err(),
+                "accepted {} IDs",
+                ids.len()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn approved_codex_filter_looks_at_only_the_newest_sixteen_edges_per_id() -> anyhow::Result<()> {
+        let (db, _) = approved_codex_fixture()?;
+        db.with_conn(|conn| {
+            for index in 0..NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_EDGE_CANDIDATES_PER_ID {
+                conn.execute(
+                    "INSERT INTO narrative_dependency_edges
+                        (id, project_id, consumer_kind, consumer_key,
+                         source_object_identity, read_set_json, created_at)
+                     VALUES (?1, 'default-project', 'proposal-revision', ?2,
+                             'codex:nir1-alice', ?3, '9999-12-31T23:59:59.000Z')",
+                    params![
+                        format!("newer-edge-{index}"),
+                        format!("missing-revision-{index}"),
+                        r#"["codex:nir1-alice@2026-09-12T00:00:00Z"]"#,
+                    ],
+                )?;
+            }
+            Ok(())
+        })?;
+        let ids = vec!["nir1-alice".to_owned()];
+
+        assert_eq!(
+            filter_codex_ids(&db, "default-project", &ids)?,
+            json!({ "status": "available", "approvedCodexEntryIds": [] })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn approved_codex_filter_includes_the_sixteenth_edge_candidate() -> anyhow::Result<()> {
+        let (db, _) = approved_codex_fixture()?;
+        db.with_conn(|conn| {
+            for index in 0..NIR1_ENTITY_RELATION_APPROVED_CODEX_FILTER_EDGE_CANDIDATES_PER_ID - 1 {
+                conn.execute(
+                    "INSERT INTO narrative_dependency_edges
+                        (id, project_id, consumer_kind, consumer_key,
+                         source_object_identity, read_set_json, created_at)
+                     VALUES (?1, 'default-project', 'proposal-revision', ?2,
+                             'codex:nir1-alice', ?3, '9999-12-31T23:59:59.000Z')",
+                    params![
+                        format!("newer-edge-{index}"),
+                        format!("missing-revision-{index}"),
+                        r#"["codex:nir1-alice@2026-09-12T00:00:00Z"]"#,
+                    ],
+                )?;
+            }
+            Ok(())
+        })?;
+        assert_eq!(
+            filter_codex_ids(&db, "default-project", &["nir1-alice".to_owned()])?,
+            json!({ "status": "available", "approvedCodexEntryIds": ["nir1-alice"] })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn approved_codex_filter_validates_ids_and_project_id() -> anyhow::Result<()> {
+        let (db, _) = approved_codex_fixture()?;
+        for id in [String::new(), " leading".into(), "trailing ".into()] {
+            assert!(filter_codex_ids(&db, "default-project", &[id]).is_err());
+        }
+        assert!(filter_codex_ids(&db, "", &["missing".into()]).is_err());
+        assert!(filter_codex_ids(&db, " default-project", &["missing".into()]).is_err());
+
+        let valid_512 = format!("{}😀", "a".repeat(510));
+        assert_eq!(valid_512.encode_utf16().count(), 512);
+        assert!(filter_codex_ids(&db, "default-project", &[valid_512]).is_ok());
+        let invalid_513 = format!("{}😀", "a".repeat(511));
+        assert_eq!(invalid_513.encode_utf16().count(), 513);
+        assert!(filter_codex_ids(&db, "default-project", &[invalid_513]).is_err());
+        Ok(())
+    }
+
     fn evaluate_a3_with_reloaded_scope_reference(
         conn: &rusqlite::Connection,
         project_id: &str,
@@ -4289,18 +5637,20 @@ pub(super) mod tests {
                     return Ok(Nir1EntityRelationDisclosureRead::Unavailable { reason });
                 }
             };
-        let authority = super::load_live_project_scope_authority(
-            conn,
-            project_id,
-            &format!("project:scope-authority:{project_id}"),
-        )?;
+        let scope =
+            super::LiveScope::from_read(load_live_project_scope_authority_with_scene_bindings(
+                conn,
+                project_id,
+                &format!("project:scope-authority:{project_id}"),
+            )?);
         super::evaluate_nir1_entity_relation_disclosure_with_authority(
             conn,
             project_id,
             revision_id,
             query_scene_id,
             revision,
-            authority,
+            &scope,
+            None,
         )
     }
 
@@ -5608,20 +6958,21 @@ pub(super) mod tests {
         seed_run_and_catalog(&db)?;
         let bundle = request(&db).bundle;
         let observed_at = "2026-09-15T00:00:00.000Z";
-        let (authority, reused_material, reloaded_material) = db.with_read_transaction(|conn| {
-            let authority = super::validate_live_sources(conn, "default-project", &bundle)?;
+        let (reused_material, reloaded_material) = db.with_read_transaction(|conn| {
+            let scope = super::validate_live_sources(conn, "default-project", &bundle, None)?;
             let reused_material = super::build_typed_material_basis(
                 conn,
                 "default-project",
                 &bundle,
-                &authority,
+                &scope,
                 observed_at,
             )?;
-            let independently_loaded = super::load_live_project_scope_authority(
-                conn,
-                "default-project",
-                "project:scope-authority:default-project",
-            )?;
+            let independently_loaded =
+                super::LiveScope::from_read(load_live_project_scope_authority_with_scene_bindings(
+                    conn,
+                    "default-project",
+                    "project:scope-authority:default-project",
+                )?);
             let reloaded_material = super::build_typed_material_basis(
                 conn,
                 "default-project",
@@ -5629,16 +6980,38 @@ pub(super) mod tests {
                 &independently_loaded,
                 observed_at,
             )?;
-            Ok((authority, reused_material, reloaded_material))
+            Ok((reused_material, reloaded_material))
         })?;
 
         assert_eq!(reused_material, reloaded_material);
-        let scope_source = reused_material
+        // Version 2: the Scope is one projection row for the one anchor Scene,
+        // and the project's token is not in the basis at all.
+        let projection_token =
+            scene_scope_projection_token_for_test(&db, "default-project", "nir1")?;
+        assert!(reused_material
             .source_basis
             .iter()
-            .find(|source| source.source_kind == "project-scope-authority")
-            .expect("scope authority is in the material basis");
-        assert_eq!(scope_source.revision_token, authority.source.revision_token);
+            .all(|source| source.source_kind != "project-scope-authority"));
+        let scope_rows = reused_material
+            .source_basis
+            .iter()
+            .filter(|source| source.source_kind == "scene-scope-projection-v1")
+            .collect::<Vec<_>>();
+        assert_eq!(scope_rows.len(), 1);
+        assert_eq!(
+            scope_rows[0].source_key,
+            "project:scene-scope-projection:nir1"
+        );
+        assert_eq!(scope_rows[0].revision_token, projection_token);
+        assert!(reused_material
+            .dependency_set
+            .iter()
+            .any(|dependency| dependency.dependency_id == "nir1:scope:nir1"
+                && dependency.input_ref == "project:scene-scope-projection:nir1"));
+        assert!(reused_material
+            .dependency_set
+            .iter()
+            .any(|dependency| dependency.dependency_id == "nir1:component-contract:2"));
         Ok(())
     }
 
@@ -5735,6 +7108,500 @@ pub(super) mod tests {
         let error = create_nir1_entity_relation_revision(&db, cross_project)
             .expect_err("bundle project must match trusted project");
         assert!(error.to_string().contains("NIR1_ENTITY_PROJECT_MISMATCH"));
+        Ok(())
+    }
+
+    /// Writer-level typed Revision for the proposal/6 limits. The writer counts
+    /// `1 + Entities + Relations + Evidence` records. `alice_evidence` sets
+    /// Alice's Evidence count (Bob keeps one). `id_padding` grows only the last
+    /// Alice Evidence identifier, which no Relation references, so every padding
+    /// byte is counted exactly once. Every quote stays a live Codex anchor.
+    pub(crate) fn bounded_writer_bundle(
+        template: &EntityRelationBundle,
+        alice_evidence: usize,
+        id_padding: usize,
+    ) -> EntityRelationBundle {
+        assert!(
+            alice_evidence >= 2,
+            "the padded Evidence must be unreferenced by any Relation"
+        );
+        let mut bundle = template.clone();
+        // The writer replaces this with a 36-byte UUID before validation.
+        bundle.revision_id = "r".repeat(36);
+        let anchor = bundle.entities[0].evidence[0].clone();
+        let mut evidence: Vec<EvidenceInput> = (0..alice_evidence)
+            .map(|index| EvidenceInput {
+                evidence_id: format!("nir1-evidence-alice-{index}"),
+                ..anchor.clone()
+            })
+            .collect();
+        let unreferenced = alice_evidence - 1;
+        evidence[unreferenced]
+            .evidence_id
+            .push_str(&"p".repeat(id_padding));
+        bundle.relations[0].evidence_ids =
+            vec![evidence[0].evidence_id.clone(), "nir1-evidence-bob".into()];
+        bundle.entities[0].evidence = evidence;
+        bundle
+    }
+
+    /// Mirrors the validator's counted Revision input (proposal/5's counting):
+    /// project, revision, and producer identities, every Entity field and Scope
+    /// value, every Evidence field, and every Relation field.
+    pub(crate) fn writer_input_bytes(bundle: &EntityRelationBundle) -> usize {
+        fn scope_value(value: &ScopeValue) -> usize {
+            match value {
+                ScopeValue::Any { purpose } => purpose.as_deref().map_or(0, str::len),
+                ScopeValue::Exact { value } => value.len(),
+                ScopeValue::NotApplicable { reason } | ScopeValue::Unavailable { reason } => {
+                    reason.len()
+                }
+                ScopeValue::LegacyAbsent | ScopeValue::Unresolved => 0,
+            }
+        }
+        fn scope_binding(scope: &ScopeBinding) -> usize {
+            scope_value(&scope.reading)
+                + scope_value(&scope.story)
+                + scope_value(&scope.auto)
+                + scope.phase.len()
+                + scope.reveal.len()
+                + scope.pov.as_deref().map_or(0, str::len)
+                + scope.authority_revision.len()
+        }
+        let mut total = bundle.project_id.len() + bundle.revision_id.len() + bundle.producer.len();
+        for entity in &bundle.entities {
+            total += entity.entity_id.len()
+                + entity.entity_type.len()
+                + entity.label.len()
+                + entity.source_token.len()
+                + scope_binding(&entity.scope);
+            for item in &entity.evidence {
+                total += item.evidence_id.len() + item.source_ref.len() + item.quote.len();
+            }
+        }
+        for relation in &bundle.relations {
+            total += relation.edge_id.len()
+                + relation.from_entity_id.len()
+                + relation.to_entity_id.len()
+                + relation.relation_type.len()
+                + relation.directionality.len()
+                + relation.source_token.len()
+                + relation.evidence_ids.iter().map(String::len).sum::<usize>();
+        }
+        total
+    }
+
+    /// The validator's record count: the Revision object plus every Entity,
+    /// Relation, and Evidence item.
+    fn writer_record_count(bundle: &EntityRelationBundle) -> usize {
+        1 + bundle.entities.len()
+            + bundle.relations.len()
+            + bundle
+                .entities
+                .iter()
+                .map(|entity| entity.evidence.len())
+                .sum::<usize>()
+    }
+
+    /// Row counts for every user table, so a refused writer call can prove it
+    /// left no partial rows behind.
+    fn writer_table_counts(
+        db: &crate::Database,
+    ) -> anyhow::Result<std::collections::BTreeMap<String, i64>> {
+        db.with_conn(|conn| {
+            let tables: Vec<String> = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master
+                      WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+                      ORDER BY name",
+                )?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut counts = std::collections::BTreeMap::new();
+            for table in tables {
+                let count: i64 =
+                    conn.query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |row| {
+                        row.get(0)
+                    })?;
+                counts.insert(table, count);
+            }
+            Ok(counts)
+        })
+    }
+
+    fn writer_stored_payload(db: &crate::Database, revision_id: &str) -> anyhow::Result<String> {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT payload_json FROM narrative_proposal_revisions WHERE id = ?1",
+                [revision_id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    // proposal/6 RB-1 (G-1): the writer admits exactly 512 records. The counted
+    // 6,291,456 B limit is still checked by `validate_entity_relation_bundle`,
+    // but since proposal/7 (RB-1) a stored payload or envelope over 6,291,456 B
+    // is refused too, and the stored payload is always larger than the counted
+    // bytes, so a Revision at exactly 6,291,456 counted bytes is no longer
+    // stored (`typed_writer_refuses_the_counted_limit_because_the_stored_payload_is_larger`).
+    #[test]
+    fn typed_writer_saves_512_records() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        seed_run_and_catalog(&db)?;
+        let template = request(&db).bundle;
+        let at_limit = bounded_writer_bundle(&template, 507, 0);
+        assert_eq!(writer_record_count(&at_limit), 512);
+        grimodex_core::narrative_nir1::validate_entity_relation_bundle(&at_limit)
+            .expect("512 records are admitted");
+
+        let mut payload = request(&db);
+        payload.bundle = at_limit;
+        let created = create_nir1_entity_relation_revision(&db, payload)
+            .expect("the 512-record typed Revision is saved");
+        let revision_id = created["revisionId"]
+            .as_str()
+            .expect("the 512-record Revision has an identity")
+            .to_owned();
+        approve_typed_revision(&db, "nir1-run", &created)?;
+        let read = db.with_read_transaction(|conn| {
+            read_nir1_entity_relation_revision(conn, "default-project", &revision_id)
+        })?;
+        assert!(
+            matches!(read, Nir1EntityRelationRevisionRead::Available(_)),
+            "the 512-record Revision must be readable by the A2 reader"
+        );
+        Ok(())
+    }
+
+    // proposal/7 RB-1: the counted limit still admits 6,291,456 B in the core
+    // validator, and the writer then refuses the Revision, because the stored
+    // payload (the counted strings plus the JSON around them) is over the same
+    // number. Nothing is written.
+    #[test]
+    fn typed_writer_refuses_the_counted_limit_because_the_stored_payload_is_larger(
+    ) -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        seed_run_and_catalog(&db)?;
+        let template = request(&db).bundle;
+        let base = writer_input_bytes(&bounded_writer_bundle(&template, 507, 0));
+        let at_limit = bounded_writer_bundle(&template, 507, MAX_GRAPH_INPUT_BYTES - base);
+        assert_eq!(writer_record_count(&at_limit), 512);
+        assert_eq!(writer_input_bytes(&at_limit), MAX_GRAPH_INPUT_BYTES);
+        grimodex_core::narrative_nir1::validate_entity_relation_bundle(&at_limit)
+            .expect("512 records at the exact counted limit pass the counted check");
+        let before = writer_table_counts(&db)?;
+
+        let mut payload = request(&db);
+        payload.bundle = at_limit;
+        let error = create_nir1_entity_relation_revision(&db, payload)
+            .expect_err("the counted limit leaves a stored payload over the limit");
+        assert!(
+            error
+                .to_string()
+                .contains("NIR1_ENTITY_RELATION_STORED_PAYLOAD_LIMIT"),
+            "{error}"
+        );
+        assert_eq!(writer_table_counts(&db)?, before);
+        Ok(())
+    }
+
+    // proposal/6 RB-1 (G-1): 513 records, or one counted byte over the limit,
+    // is refused with a typed error. The refused call leaves every table and
+    // the existing typed Revision unchanged.
+    #[test]
+    fn typed_writer_refuses_over_limit_revisions_without_partial_rows() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        seed_run_and_catalog(&db)?;
+        let template = request(&db).bundle;
+        let existing = create_nir1_entity_relation_revision(&db, request(&db))?;
+        let existing_id = existing["revisionId"].as_str().unwrap().to_owned();
+        let existing_payload = writer_stored_payload(&db, &existing_id)?;
+        let before = writer_table_counts(&db)?;
+
+        let over_records = bounded_writer_bundle(&template, 508, 0);
+        assert_eq!(writer_record_count(&over_records), 513);
+        let mut payload = request(&db);
+        payload.bundle = over_records;
+        let error = create_nir1_entity_relation_revision(&db, payload)
+            .expect_err("513 records must not be saved");
+        assert!(
+            error
+                .to_string()
+                .contains("NIR1_ENTITY_RELATION_INPUT_INVALID"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("exceeds the request envelope"),
+            "{error}"
+        );
+
+        let base = writer_input_bytes(&bounded_writer_bundle(&template, 507, 0));
+        let over_bytes = bounded_writer_bundle(&template, 507, MAX_GRAPH_INPUT_BYTES - base + 1);
+        assert_eq!(writer_record_count(&over_bytes), 512);
+        assert_eq!(writer_input_bytes(&over_bytes), MAX_GRAPH_INPUT_BYTES + 1);
+        let mut payload = request(&db);
+        payload.bundle = over_bytes;
+        let error = create_nir1_entity_relation_revision(&db, payload)
+            .expect_err("one counted byte over the input limit must not be saved");
+        assert!(
+            error
+                .to_string()
+                .contains("NIR1_ENTITY_RELATION_INPUT_INVALID"),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("graph input exceeds the request memory envelope"),
+            "{error}"
+        );
+
+        assert_eq!(
+            writer_table_counts(&db)?,
+            before,
+            "a refused writer call leaves no partial rows"
+        );
+        assert_eq!(writer_stored_payload(&db, &existing_id)?, existing_payload);
+        db.with_conn(|conn| {
+            assert!(conn.is_autocommit(), "a refused writer call must roll back");
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The `payload_json` the writer would store for `bundle`: the writer
+    /// replaces the Revision identity with a 36-byte UUID, so a 36-byte stand-in
+    /// has the same length.
+    fn stored_payload_len(bundle: &EntityRelationBundle) -> anyhow::Result<usize> {
+        let mut bundle = bundle.clone();
+        bundle.revision_id = "r".repeat(36);
+        let payload = StoredNir1EntityRelationPayload {
+            schema_version: 1,
+            kind: NIR1_ENTITY_RELATION_PROPOSAL_KIND.into(),
+            producer: ENTITY_RELATION_PRODUCER.into(),
+            project_id: bundle.project_id.clone(),
+            revision_id: bundle.revision_id.clone(),
+            bundle,
+        };
+        Ok(serde_json::to_string(&serde_json::to_value(&payload)?)?.len())
+    }
+
+    /// The `reconciliation_envelope_json` the writer would store for `bundle`
+    /// under `run_id`, built by the writer's own functions.
+    fn stored_envelope_len(
+        db: &crate::Database,
+        run_id: &str,
+        bundle: &EntityRelationBundle,
+    ) -> anyhow::Result<usize> {
+        let mut bundle = bundle.clone();
+        bundle.revision_id = "r".repeat(36);
+        let payload = StoredNir1EntityRelationPayload {
+            schema_version: 1,
+            kind: NIR1_ENTITY_RELATION_PROPOSAL_KIND.into(),
+            producer: ENTITY_RELATION_PRODUCER.into(),
+            project_id: bundle.project_id.clone(),
+            revision_id: bundle.revision_id.clone(),
+            bundle: bundle.clone(),
+        };
+        let payload_value = serde_json::to_value(&payload)?;
+        let bundle_digest = canonical_json_digest(&serde_json::to_value(&bundle)?)?;
+        db.with_conn(|conn| {
+            let authority = validate_live_sources(conn, "default-project", &bundle, None)?;
+            let material = build_typed_material_basis(
+                conn,
+                "default-project",
+                &bundle,
+                &authority,
+                "2026-10-18T00:00:00.000Z",
+            )?;
+            let envelope = build_typed_envelope(
+                run_id,
+                &bundle.revision_id,
+                &payload_value,
+                &bundle_digest,
+                &material,
+                &super::typed_component_contract_digest(super::TYPED_MATERIAL_CONTRACT_VERSION)?,
+            )?;
+            Ok(canonical_json_string(&envelope)?.len())
+        })
+    }
+
+    /// Grows Alice's label by `padding` bytes, and her Codex name with it (the
+    /// writer requires the label to equal the live name). The label is in the
+    /// stored payload and nowhere in the envelope, and every padding byte is
+    /// counted once.
+    fn pad_alice_label(
+        db: &crate::Database,
+        bundle: &mut EntityRelationBundle,
+        padding: usize,
+    ) -> anyhow::Result<()> {
+        bundle.entities[0].label.push_str(&"p".repeat(padding));
+        let (label, entity_id) = (
+            bundle.entities[0].label.clone(),
+            bundle.entities[0].entity_id.clone(),
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE codex_entries SET name = ?1 WHERE id = ?2",
+                params![label, entity_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// A run identity and a bundle whose stored envelope is exactly `target`
+    /// bytes. The padded Evidence identifier is stored twice in the envelope
+    /// (the Evidence reference and the dependency identifier), so a padding step
+    /// moves the envelope by two; the run identity, stored once and outside the
+    /// payload, fixes the parity.
+    pub(crate) fn envelope_bundle_of(
+        db: &crate::Database,
+        template: &EntityRelationBundle,
+        target: usize,
+    ) -> anyhow::Result<(String, EntityRelationBundle)> {
+        create_typed_run(db, "nir1-runx")?;
+        for run_id in ["nir1-run", "nir1-runx"] {
+            let base = stored_envelope_len(db, run_id, &bounded_writer_bundle(template, 2, 0))?;
+            let stepped =
+                stored_envelope_len(db, run_id, &bounded_writer_bundle(template, 2, 1000))?;
+            assert_eq!(
+                stepped - base,
+                2000,
+                "an Evidence identifier is stored twice"
+            );
+            if (target - base).is_multiple_of(2) {
+                let bundle = bounded_writer_bundle(template, 2, (target - base) / 2);
+                assert_eq!(stored_envelope_len(db, run_id, &bundle)?, target);
+                return Ok((run_id.to_owned(), bundle));
+            }
+        }
+        anyhow::bail!("no run identity reaches an envelope of {target} B")
+    }
+
+    fn stored_lengths(db: &crate::Database, revision_id: &str) -> anyhow::Result<(i64, i64)> {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT octet_length(payload_json), octet_length(reconciliation_envelope_json)
+                   FROM narrative_proposal_revisions WHERE id = ?1",
+                [revision_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+    }
+
+    // proposal/7 RB-1 (C1): a stored payload one byte over 6,291,456 B is not
+    // saved, although the counted bytes and records are inside their limits.
+    // The refused call leaves every table and the existing Revision unchanged.
+    #[test]
+    fn writer_rejects_a_stored_payload_over_6291456_bytes() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        seed_run_and_catalog(&db)?;
+        let existing = create_nir1_entity_relation_revision(&db, request(&db))?;
+        let existing_id = existing["revisionId"].as_str().unwrap().to_owned();
+        let existing_payload = writer_stored_payload(&db, &existing_id)?;
+
+        let mut bundle = request(&db).bundle;
+        let base = stored_payload_len(&bundle)?;
+        pad_alice_label(&db, &mut bundle, MAX_GRAPH_INPUT_BYTES + 1 - base)?;
+        assert_eq!(stored_payload_len(&bundle)?, MAX_GRAPH_INPUT_BYTES + 1);
+        assert!(writer_input_bytes(&bundle) <= MAX_GRAPH_INPUT_BYTES);
+        assert!(writer_record_count(&bundle) <= 512);
+        let before = writer_table_counts(&db)?;
+
+        let mut payload = request(&db);
+        payload.bundle = bundle;
+        let error = create_nir1_entity_relation_revision(&db, payload)
+            .expect_err("a stored payload over the limit must not be saved");
+        assert!(
+            error
+                .to_string()
+                .contains("NIR1_ENTITY_RELATION_STORED_PAYLOAD_LIMIT"),
+            "{error}"
+        );
+        assert_eq!(writer_table_counts(&db)?, before, "no partial rows");
+        assert_eq!(writer_stored_payload(&db, &existing_id)?, existing_payload);
+        db.with_conn(|conn| {
+            assert!(conn.is_autocommit(), "a refused writer call must roll back");
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    // proposal/7 RB-1 (C1): a stored envelope one byte over 6,291,456 B is not
+    // saved. The payload of this shape is about half the limit.
+    #[test]
+    fn writer_rejects_a_stored_envelope_over_6291456_bytes() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        seed_run_and_catalog(&db)?;
+        let existing = create_nir1_entity_relation_revision(&db, request(&db))?;
+        let existing_id = existing["revisionId"].as_str().unwrap().to_owned();
+        let existing_payload = writer_stored_payload(&db, &existing_id)?;
+
+        let template = request(&db).bundle;
+        let (run_id, bundle) = envelope_bundle_of(&db, &template, MAX_GRAPH_INPUT_BYTES + 1)?;
+        assert!(stored_payload_len(&bundle)? <= MAX_GRAPH_INPUT_BYTES);
+        assert!(writer_input_bytes(&bundle) <= MAX_GRAPH_INPUT_BYTES);
+        let before = writer_table_counts(&db)?;
+
+        let mut payload = request_for_run(&db, &run_id, "nir1:review:envelope-over");
+        payload.bundle = bundle;
+        let error = create_nir1_entity_relation_revision(&db, payload)
+            .expect_err("a stored envelope over the limit must not be saved");
+        assert!(
+            error
+                .to_string()
+                .contains("NIR1_ENTITY_RELATION_STORED_ENVELOPE_LIMIT"),
+            "{error}"
+        );
+        assert_eq!(writer_table_counts(&db)?, before, "no partial rows");
+        assert_eq!(writer_stored_payload(&db, &existing_id)?, existing_payload);
+        db.with_conn(|conn| {
+            assert!(conn.is_autocommit(), "a refused writer call must roll back");
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    // proposal/7 RB-1 (C2): a Revision whose stored payload and stored envelope
+    // are each exactly 6,291,456 B is saved, and the A2 reader reads it.
+    #[test]
+    fn writer_stores_a_payload_and_envelope_at_exactly_6291456_bytes() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        seed_run_and_catalog(&db)?;
+        let template = request(&db).bundle;
+        let (run_id, mut bundle) = envelope_bundle_of(&db, &template, MAX_GRAPH_INPUT_BYTES)?;
+        let base = stored_payload_len(&bundle)?;
+        assert!(base <= MAX_GRAPH_INPUT_BYTES);
+        pad_alice_label(&db, &mut bundle, MAX_GRAPH_INPUT_BYTES - base)?;
+        assert_eq!(stored_payload_len(&bundle)?, MAX_GRAPH_INPUT_BYTES);
+        assert_eq!(
+            stored_envelope_len(&db, &run_id, &bundle)?,
+            MAX_GRAPH_INPUT_BYTES,
+            "the label is not in the envelope"
+        );
+        assert!(writer_input_bytes(&bundle) <= MAX_GRAPH_INPUT_BYTES);
+
+        let mut payload = request_for_run(&db, &run_id, "nir1:review:exact");
+        payload.bundle = bundle;
+        let created = create_nir1_entity_relation_revision(&db, payload)
+            .expect("a payload and envelope of exactly the limit are saved");
+        let revision_id = created["revisionId"].as_str().unwrap().to_owned();
+        assert_eq!(
+            stored_lengths(&db, &revision_id)?,
+            (
+                i64::try_from(MAX_GRAPH_INPUT_BYTES)?,
+                i64::try_from(MAX_GRAPH_INPUT_BYTES)?
+            )
+        );
+        approve_typed_revision(&db, &run_id, &created)?;
+        let read = db.with_read_transaction(|conn| {
+            read_nir1_entity_relation_revision(conn, "default-project", &revision_id)
+        })?;
+        assert!(
+            matches!(read, Nir1EntityRelationRevisionRead::Available(_)),
+            "the exact-limit Revision must be readable by the A2 reader"
+        );
         Ok(())
     }
 
@@ -5856,41 +7723,638 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// Change one Scene field through the real tree writer (it appends the
+    /// Scope event and advances the Scope generation exactly as production does).
+    fn patch_scene_field(
+        db: &crate::Database,
+        scene_id: &str,
+        tag: &str,
+        field: &str,
+        value: serde_json::Value,
+    ) -> anyhow::Result<()> {
+        let mut patch = serde_json::Map::new();
+        patch.insert(field.to_owned(), value);
+        tree_node_patch(
+            db,
+            TreeNodePatchPayload {
+                project_id: "default-project".into(),
+                request_id: format!("x13-patch-{tag}-request"),
+                session_id: "x13-patch-session".into(),
+                event_uid: format!("x13-patch-{tag}-event"),
+                node_id: scene_id.into(),
+                patch,
+                base_version: None,
+                bump_version: true,
+                updated_at: "2026-10-17T02:00:00.000Z".into(),
+                change_event: None,
+                timelapse_doc_step_coverage: None,
+                origin: NarrativeChangeOrigin::Human,
+                original_transaction_id: None,
+                undo_journal_id: None,
+                source_domain: None,
+                op_type: None,
+                canonical_payload: None,
+            },
+        )?;
+        Ok(())
+    }
+
+    fn approved_revision(db: &crate::Database) -> anyhow::Result<String> {
+        let created = create_nir1_entity_relation_revision(db, request(db))?;
+        approve_typed_revision(db, "nir1-run", &created)?;
+        Ok(created["revisionId"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("typed revision id missing"))?
+            .to_owned())
+    }
+
+    fn a2_reason(db: &crate::Database, revision_id: &str) -> anyhow::Result<Option<String>> {
+        Ok(
+            match db.with_read_transaction(|conn| {
+                read_nir1_entity_relation_revision(conn, "default-project", revision_id)
+            })? {
+                Nir1EntityRelationRevisionRead::Available(_) => None,
+                Nir1EntityRelationRevisionRead::Unavailable { reason } => Some(reason),
+            },
+        )
+    }
+
     #[test]
     fn typed_revision_reopen_is_invalidated_by_scope_authority_change() -> anyhow::Result<()> {
         let db = fresh_migrated_memory()?;
         seed_run_and_catalog(&db)?;
-        let created = create_nir1_entity_relation_revision(&db, request(&db))?;
-        let revision_id = created["revisionId"].as_str().unwrap().to_owned();
-        narrative_extraction_append_human_decision(
+        let revision_id = approved_revision(&db)?;
+        assert_eq!(a2_reason(&db, &revision_id)?, None);
+        // The real writer for the anchor's story key: the anchor's Scope
+        // generation advances, so its projection (and the Revision) moves.
+        patch_scene_field(
             &db,
-            AppendDecisionPayload {
-                run_id: "nir1-run".into(),
-                project_id: "default-project".into(),
-                proposal_id: created["proposalId"].as_str().unwrap().into(),
-                revision_id: revision_id.clone(),
-                decision: "approved".into(),
-                decision_json: None,
-                created_by: Some("renderer-reviewer".into()),
-            },
+            "nir1",
+            "anchor-story",
+            "storyTimeOrder",
+            json!("story-nir1"),
         )?;
+        assert_eq!(
+            a2_reason(&db, &revision_id)?.as_deref(),
+            Some("source-revision-changed")
+        );
+        Ok(())
+    }
+
+    /// Test 16 (other direction): another Scene's story key, and a Scene that
+    /// is not the anchor at all, leave the version 2 Revision available.
+    #[test]
+    fn x13_other_scene_story_change_keeps_v2_revision() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        seed_run_and_catalog(&db)?;
+        prepare_a3_scope_fixture(&db)?;
+        run_incremental_freshness_cycle(&db)?;
+        let revision_id = approved_revision(&db)?;
+        let project_before = db.with_read_transaction(|conn| {
+            Ok(load_live_project_scope_authority(
+                conn,
+                "default-project",
+                "project:scope-authority:default-project",
+            )?
+            .source
+            .revision_token)
+        })?;
+        let projection_before =
+            scene_scope_projection_token_for_test(&db, "default-project", "nir1")?;
+        patch_scene_field(
+            &db,
+            "a3-future",
+            "other-story",
+            "storyTimeOrder",
+            json!("story-other"),
+        )?;
+        let project_after = db.with_read_transaction(|conn| {
+            Ok(load_live_project_scope_authority(
+                conn,
+                "default-project",
+                "project:scope-authority:default-project",
+            )?
+            .source
+            .revision_token)
+        })?;
+        assert_ne!(
+            project_before, project_after,
+            "the project token does move for another Scene's story key"
+        );
+        assert_eq!(
+            projection_before,
+            scene_scope_projection_token_for_test(&db, "default-project", "nir1")?
+        );
+        assert_eq!(a2_reason(&db, &revision_id)?, None);
+        Ok(())
+    }
+
+    /// Test only: seal a Revision under the superseded version 1 contract
+    /// (the whole project Scope authority as the Scope Source). Production has
+    /// no writer or checker for it; this exists to prove the reader refuses it.
+    pub(crate) fn create_version_one_revision_for_test(
+        db: &crate::Database,
+        request: Nir1EntityRelationRevisionRequest,
+    ) -> anyhow::Result<serde_json::Value> {
+        fn build_version_one_material(
+            conn: &rusqlite::Connection,
+            project_id: &str,
+            bundle: &EntityRelationBundle,
+            scope: &super::LiveScope<'_>,
+            observed_at: &str,
+        ) -> anyhow::Result<super::MaterialBasis> {
+            let source = &scope.authority().source;
+            let source_basis = super::typed_source_basis(bundle, observed_at, |rows| {
+                rows.push(super::MaterialSourceBasisEntry {
+                    source_kind: "project-scope-authority".into(),
+                    source_key: source.source_key.clone(),
+                    revision_token: source.revision_token.clone(),
+                    revision_observed_at: Some(observed_at.into()),
+                });
+            });
+            super::assemble_typed_material(
+                conn,
+                bundle,
+                source_basis,
+                vec![(
+                    format!("nir1:scope:{project_id}"),
+                    source.source_key.clone(),
+                )],
+                super::TYPED_MATERIAL_CONTRACT_LEGACY_VERSION,
+            )
+        }
+        db.with_conn_mut(|conn| {
+            super::with_immediate_transaction(conn, |conn| {
+                super::create_in_tx_with(
+                    conn,
+                    request,
+                    build_version_one_material,
+                    &super::typed_component_contract_digest(
+                        super::TYPED_MATERIAL_CONTRACT_LEGACY_VERSION,
+                    )?,
+                )
+            })
+        })
+    }
+
+    /// Every durable row of one Revision that the reader must never rewrite.
+    fn revision_rows_snapshot(
+        db: &crate::Database,
+        revision_id: &str,
+    ) -> anyhow::Result<Vec<Option<String>>> {
+        db.with_read_transaction(|conn| {
+            [
+                "SELECT payload_json || char(10) || COALESCE(reconciliation_envelope_json, '')
+                        || char(10) || COALESCE(reconciliation_envelope_digest, '')
+                   FROM narrative_proposal_revisions WHERE id = ?1",
+                "SELECT group_concat(ordinal || source_kind || source_key || revision_token
+                                     || COALESCE(observed_at, ''), char(10))
+                   FROM (SELECT * FROM narrative_revision_source_basis
+                          WHERE revision_id = ?1 ORDER BY ordinal)",
+                "SELECT group_concat(id || source_object_identity || read_set_json, char(10))
+                   FROM (SELECT * FROM narrative_dependency_edges
+                          WHERE consumer_kind = 'proposal-revision' AND consumer_key = ?1
+                          ORDER BY source_object_identity)",
+                "SELECT group_concat(source_object_identity || dependency_role || selector_json,
+                                     char(10))
+                   FROM (SELECT * FROM narrative_dependency_declaration_entries
+                          WHERE declaration_set_id = (
+                                SELECT active_declaration_set_id
+                                  FROM narrative_dependency_declaration_heads
+                                 WHERE project_id = 'default-project'
+                                   AND consumer_kind = 'proposal-revision'
+                                   AND consumer_key = ?1)
+                          ORDER BY source_object_identity, dependency_role)",
+                "SELECT group_concat(id || decision || created_at || actor_id, char(10))
+                   FROM (SELECT * FROM narrative_proposal_decisions
+                          WHERE revision_id = ?1 ORDER BY id)",
+            ]
+            .into_iter()
+            .map(|sql| {
+                Ok(conn.query_row(sql, [revision_id], |row| row.get::<_, Option<String>>(0))?)
+            })
+            .collect()
+        })
+    }
+
+    fn rewrite_envelope(
+        db: &crate::Database,
+        revision_id: &str,
+        mutate: impl FnOnce(&mut serde_json::Value),
+    ) -> anyhow::Result<()> {
         db.with_conn(|conn| {
+            let stored: String = conn.query_row(
+                "SELECT reconciliation_envelope_json FROM narrative_proposal_revisions
+                  WHERE id = ?1",
+                [revision_id],
+                |row| row.get(0),
+            )?;
+            let mut value: serde_json::Value = serde_json::from_str(&stored)?;
+            mutate(&mut value);
+            // Keep the forged material internally consistent so that only the
+            // contract declarations are what the reader can object to.
+            let material = &mut value["effectiveMaterialBasis"];
+            material["dependencySetDigest"] = json!(grimodex_core::canonical_json_digest(
+                &material["dependencySet"]
+            )?);
+            material["materialBasisDigest"] =
+                json!(grimodex_core::canonical_json_digest(&json!({
+                    "sourceBasis": material["sourceBasis"],
+                    "evidenceSet": material["evidenceSet"],
+                    "dependencySet": material["dependencySet"],
+                }))?);
+            // A sealed envelope is immutable. The test lifts that guard on its
+            // own throwaway database to forge the stored material.
+            conn.execute_batch("DROP TRIGGER narrative_revision_envelope_immutable_update")?;
             conn.execute(
-                "UPDATE tree_nodes
-                    SET story_time_order = 'story-nir1'
-                  WHERE id = 'nir1' AND project_id = 'default-project'",
-                [],
+                "UPDATE narrative_proposal_revisions
+                    SET reconciliation_envelope_json = ?1, reconciliation_envelope_digest = ?2
+                  WHERE id = ?3",
+                params![
+                    grimodex_core::canonical_json_string(&value)?,
+                    grimodex_core::canonical_json_digest(&value)?,
+                    revision_id
+                ],
             )?;
             Ok(())
-        })?;
-        let reopened = db.with_read_transaction(|conn| {
-            read_nir1_entity_relation_revision(conn, "default-project", &revision_id)
+        })
+    }
+
+    /// Test 12: a version 1 Revision is read as unavailable by its contract and
+    /// every row it owns stays byte for byte as it was written.
+    #[test]
+    fn x13_version_one_revision_is_unavailable_and_not_rewritten() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        seed_run_and_catalog(&db)?;
+        let created = create_version_one_revision_for_test(&db, request(&db))?;
+        let revision_id = created["revisionId"].as_str().unwrap().to_owned();
+        // A draft (not yet decided) version 1 Revision is unavailable too.
+        let draft = db.with_read_transaction(|conn| {
+            read_nir1_entity_relation_revision_current_for_revision(
+                conn,
+                "default-project",
+                &revision_id,
+            )
         })?;
         assert!(matches!(
-            reopened,
-            Nir1EntityRelationRevisionRead::Unavailable { ref reason }
-                if reason == "source-revision-changed"
+            draft,
+            Nir1EntityRelationRevisionCurrentRead::Unavailable { ref reason }
+                if reason == "revision-material-contract-superseded"
         ));
+        approve_typed_revision(&db, "nir1-run", &created)?;
+        let before = revision_rows_snapshot(&db, &revision_id)?;
+        assert!(before.iter().all(Option::is_some), "{before:?}");
+
+        assert_eq!(
+            a2_reason(&db, &revision_id)?.as_deref(),
+            Some("revision-material-contract-superseded")
+        );
+        let a3 = db.with_read_transaction(|conn| {
+            evaluate_nir1_entity_relation_disclosure(conn, "default-project", &revision_id, "nir1")
+        })?;
+        assert!(matches!(
+            a3,
+            Nir1EntityRelationDisclosureRead::Unavailable { ref reason }
+                if reason == "revision-material-contract-superseded"
+        ));
+        // The project token moving does not matter and nothing re-checks it.
+        patch_scene_field(
+            &db,
+            "nir1",
+            "v1-anchor",
+            "storyTimeOrder",
+            json!("story-v1"),
+        )?;
+        run_incremental_freshness_cycle(&db)?;
+        assert_eq!(
+            a2_reason(&db, &revision_id)?.as_deref(),
+            Some("revision-material-contract-superseded")
+        );
+        assert_eq!(before, revision_rows_snapshot(&db, &revision_id)?);
+        Ok(())
+    }
+
+    /// Test 12: version 1 and version 2 declarations mixed in one basis, and a
+    /// contract this build does not know, are unavailable and never repaired.
+    #[test]
+    fn x13_mixed_basis_is_unavailable() -> anyhow::Result<()> {
+        for (case, expected) in [
+            (
+                "v2-with-project-scope-row",
+                "revision-material-contract-mixed",
+            ),
+            ("id-one-selector-two", "revision-material-contract-mixed"),
+            ("v1-with-projection-row", "revision-material-contract-mixed"),
+            ("unknown-version", "revision-material-contract-unsupported"),
+        ] {
+            let db = fresh_migrated_memory()?;
+            seed_run_and_catalog(&db)?;
+            let revision_id = approved_revision(&db)?;
+            assert_eq!(a2_reason(&db, &revision_id)?, None, "{case}");
+            let digest_v1 = super::typed_component_contract_digest("1")?;
+            rewrite_envelope(&db, &revision_id, |envelope| {
+                let material = &mut envelope["effectiveMaterialBasis"];
+                match case {
+                    "v2-with-project-scope-row" => {
+                        material["sourceBasis"].as_array_mut().unwrap().push(json!({
+                            "sourceKind": "project-scope-authority",
+                            "sourceKey": "project:scope-authority:default-project",
+                            "revisionToken": "sha256:legacy",
+                            "revisionObservedAt": "2026-09-15T00:00:00.000Z",
+                        }));
+                    }
+                    "id-one-selector-two" => {
+                        for dependency in material["dependencySet"].as_array_mut().unwrap() {
+                            if dependency["role"] == "component-contract" {
+                                dependency["dependencyId"] = json!("nir1:component-contract:1");
+                            }
+                        }
+                    }
+                    "v1-with-projection-row" => {
+                        for dependency in material["dependencySet"].as_array_mut().unwrap() {
+                            if dependency["role"] == "component-contract" {
+                                dependency["dependencyId"] = json!("nir1:component-contract:1");
+                                dependency["selector"]["contractDigest"] = json!(digest_v1);
+                            }
+                        }
+                        envelope["revisionBasis"]["componentContractDigest"] = json!(digest_v1);
+                    }
+                    _ => {
+                        for dependency in material["dependencySet"].as_array_mut().unwrap() {
+                            if dependency["role"] == "component-contract" {
+                                dependency["dependencyId"] = json!("nir1:component-contract:3");
+                            }
+                        }
+                    }
+                }
+            })?;
+            let before = revision_rows_snapshot(&db, &revision_id)?;
+            assert_eq!(
+                a2_reason(&db, &revision_id)?.as_deref(),
+                Some(expected),
+                "{case}"
+            );
+            assert_eq!(before, revision_rows_snapshot(&db, &revision_id)?, "{case}");
+        }
+        Ok(())
+    }
+
+    /// Test 12: an unavailable version 1 Revision is replaced by preparing a
+    /// new Revision and approving it explicitly; the old Decision stays.
+    #[test]
+    fn x13_unavailable_v1_can_be_replaced_by_a_new_prepare_and_approval() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        seed_run_and_catalog(&db)?;
+        let created = create_version_one_revision_for_test(&db, request(&db))?;
+        let v1_id = created["revisionId"].as_str().unwrap().to_owned();
+        approve_typed_revision(&db, "nir1-run", &created)?;
+        let v1_before = revision_rows_snapshot(&db, &v1_id)?;
+        assert_eq!(
+            a2_reason(&db, &v1_id)?.as_deref(),
+            Some("revision-material-contract-superseded")
+        );
+
+        let prepared = prepare_nir1_entity_relation_revision(
+            &db,
+            Nir1EntityRelationRevisionPrepareRequest {
+                project_id: "default-project".into(),
+                scene_id: "nir1".into(),
+                proposal_key: Some("nir1:review:replacement".into()),
+                entity_ids: vec!["nir1-alice".into()],
+                relation_ids: vec!["nir1-edge".into()],
+            },
+        )?;
+        let run_id = prepared["runId"].as_str().unwrap().to_owned();
+        let new_id = prepared["result"]["revisionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(new_id, v1_id);
+        assert_eq!(
+            a2_reason(&db, &new_id)?.as_deref(),
+            Some("revision-not-human-approved")
+        );
+        approve_typed_revision(
+            &db,
+            &run_id,
+            &json!({
+                "proposalId": prepared["result"]["proposalId"],
+                "revisionId": new_id,
+            }),
+        )?;
+        assert_eq!(a2_reason(&db, &new_id)?, None);
+        // The superseded Revision and its Decision are history, untouched.
+        assert_eq!(v1_before, revision_rows_snapshot(&db, &v1_id)?);
+        assert_eq!(
+            a2_reason(&db, &v1_id)?.as_deref(),
+            Some("revision-material-contract-superseded")
+        );
+        Ok(())
+    }
+
+    /// Test 13: nothing the caller names is a source of the Scope token. A
+    /// token from anywhere but the live projection of the anchor, an anchor
+    /// that is not a live Scene of this project, and a reading that is not an
+    /// exact Scene are all refused by the writer.
+    #[test]
+    fn x13_forged_projection_inputs_are_rejected() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        seed_run_and_catalog(&db)?;
+        prepare_a3_scope_fixture(&db)?;
+        let refused = |payload: Nir1EntityRelationRevisionRequest| -> String {
+            create_nir1_entity_relation_revision(&db, payload)
+                .expect_err("the forged Scope input must be refused")
+                .to_string()
+        };
+
+        // Another token: invented, the project's own token, and another
+        // Scene's projection token all differ from the anchor's projection.
+        let project_token = db.with_read_transaction(|conn| {
+            Ok(load_live_project_scope_authority(
+                conn,
+                "default-project",
+                "project:scope-authority:default-project",
+            )?
+            .source
+            .revision_token)
+        })?;
+        let other_scene =
+            scene_scope_projection_token_for_test(&db, "default-project", "a3-source")?;
+        for forged in [
+            format!("sha256:{}", "a".repeat(64)),
+            project_token,
+            other_scene,
+        ] {
+            let mut payload = request(&db);
+            payload.bundle.entities[0].scope.authority_revision = forged;
+            assert!(refused(payload).contains("NIR1_SCOPE_AUTHORITY_STALE"));
+        }
+
+        // An anchor that is not a Scene of this project (never existed).
+        let mut payload = request(&db);
+        payload.bundle.entities[0].scope.reading = ScopeValue::Exact {
+            value: "scene:not-live".into(),
+        };
+        assert!(refused(payload).contains("NIR1_SCOPE_REFERENCE_UNAVAILABLE"));
+
+        // A project key is not a Scene; neither is a reading that is not exact.
+        for reading in [
+            ScopeValue::Exact {
+                value: "project:scene:nir1".into(),
+            },
+            ScopeValue::Exact {
+                value: "scene:".into(),
+            },
+            ScopeValue::Any {
+                purpose: Some("nir1-review".into()),
+            },
+            ScopeValue::NotApplicable {
+                reason: "review-input".into(),
+            },
+            ScopeValue::LegacyAbsent,
+            ScopeValue::Unresolved,
+        ] {
+            let mut payload = request(&db);
+            payload.bundle.entities[0].scope.reading = reading;
+            let message = refused(payload);
+            assert!(
+                message.contains("NIR1_SCOPE_ANCHOR_INVALID")
+                    || message.contains("NIR1_SCOPE_REFERENCE_UNAVAILABLE")
+                    || message.contains("NIR1_ENTITY_RELATION_INPUT_INVALID"),
+                "{message}"
+            );
+        }
+
+        // A Scope outside the prepare shape binds a story key, a secret reveal
+        // or a POV that the projection does not: the writer refuses each.
+        type Reshape = fn(&mut ScopeBinding);
+        let shapes: [(&str, Reshape); 4] = [
+            ("story", |scope| {
+                scope.story = ScopeValue::Exact {
+                    value: "story:a3-future".into(),
+                }
+            }),
+            ("auto", |scope| {
+                scope.auto = ScopeValue::Exact {
+                    value: "scene:a3-source".into(),
+                }
+            }),
+            ("pov", |scope| scope.pov = Some("nir1-alice".into())),
+            ("reveal", |scope| scope.reveal = "author".into()),
+        ];
+        for (field, reshape) in shapes {
+            let mut payload = request(&db);
+            for entity in &mut payload.bundle.entities {
+                reshape(&mut entity.scope);
+            }
+            let message = refused(payload);
+            assert!(
+                message.contains("NIR1_SCOPE_SHAPE_UNSUPPORTED"),
+                "{field}: {message}"
+            );
+        }
+
+        // Another project: the projection resolver refuses the live read.
+        let error = db.with_read_transaction(|conn| {
+            let scope =
+                super::LiveScope::from_read(load_live_project_scope_authority_with_scene_bindings(
+                    conn,
+                    "default-project",
+                    "project:scope-authority:default-project",
+                )?);
+            // The memo of an anchor never answers for another project.
+            scope.projection_token("default-project", "nir1")?;
+            Ok(scope
+                .projection_token("other-project", "nir1")
+                .expect_err("a Scene of another project has no projection here")
+                .to_string())
+        })?;
+        assert!(error.contains("NEX_SOURCE_PROJECT_MISMATCH"), "{error}");
+
+        // The one valid anchor still creates; `reading:<id>` normalizes to the
+        // same anchor and projection.
+        let mut by_reading = request(&db);
+        for entity in &mut by_reading.bundle.entities {
+            entity.scope.reading = ScopeValue::Exact {
+                value: "reading:nir1".into(),
+            };
+        }
+        create_nir1_entity_relation_revision(&db, by_reading)?;
+        Ok(())
+    }
+
+    /// The reader holds the same shape: a Revision whose Scope carries a POV
+    /// (written only while the shape check stood aside) is unavailable, and
+    /// its rows are not rewritten.
+    #[test]
+    fn x13_reader_declares_a_scope_outside_the_prepare_shape_unavailable() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        seed_run_and_catalog(&db)?;
+        prepare_a3_scope_fixture(&db)?;
+        run_incremental_freshness_cycle(&db)?;
+        let created = {
+            let _relaxed = super::tests_scope_shape::RelaxedScopeShape::hold();
+            let mut payload = request(&db);
+            for entity in &mut payload.bundle.entities {
+                entity.scope.pov = Some("nir1-alice".into());
+            }
+            let created = create_nir1_entity_relation_revision(&db, payload)?;
+            approve_typed_revision(&db, "nir1-run", &created)?;
+            let revision_id = created["revisionId"].as_str().unwrap().to_owned();
+            assert_eq!(a2_reason(&db, &revision_id)?, None);
+            created
+        };
+        let revision_id = created["revisionId"].as_str().unwrap().to_owned();
+        let before = revision_rows_snapshot(&db, &revision_id)?;
+        assert_eq!(
+            a2_reason(&db, &revision_id)?.as_deref(),
+            Some("source-revision-changed")
+        );
+        assert_eq!(revision_rows_snapshot(&db, &revision_id)?, before);
+        Ok(())
+    }
+
+    /// A Revision whose Entities anchor to different Scenes binds one
+    /// projection per anchor, and any one of them moving retires all of it.
+    #[test]
+    fn x13_multi_anchor_revision_binds_one_projection_per_anchor() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        seed_run_and_catalog(&db)?;
+        prepare_a3_scope_fixture(&db)?;
+        run_incremental_freshness_cycle(&db)?;
+        let mut payload = request(&db);
+        payload.bundle.entities[1].scope.reading = ScopeValue::Exact {
+            value: "scene:a3-source".into(),
+        };
+        payload.bundle.entities[1].scope.authority_revision =
+            scene_scope_projection_token_for_test(&db, "default-project", "a3-source")?;
+        let created = create_nir1_entity_relation_revision(&db, payload)?;
+        approve_typed_revision(&db, "nir1-run", &created)?;
+        let revision_id = created["revisionId"].as_str().unwrap().to_owned();
+        assert_eq!(a2_reason(&db, &revision_id)?, None);
+        let snapshot = revision_rows_snapshot(&db, &revision_id)?;
+        let sources = snapshot[1].clone().unwrap();
+        assert!(
+            sources.contains("scene-scope-projection-v1project:scene-scope-projection:a3-source")
+        );
+        assert!(sources.contains("scene-scope-projection-v1project:scene-scope-projection:nir1"));
+        assert!(!sources.contains("project-scope-authority"));
+        // 2 Entities + 1 Relation + 2 anchors: one V1 edge per Source.
+        let edges = snapshot[2].clone().unwrap();
+        assert_eq!(edges.lines().count(), 5, "{edges}");
+
+        // Moving the second anchor alone retires the whole Revision.
+        patch_scene_field(
+            &db,
+            "a3-source",
+            "second-anchor",
+            "storyTimeOrder",
+            json!("story-a"),
+        )?;
+        assert_eq!(
+            a2_reason(&db, &revision_id)?.as_deref(),
+            Some("source-revision-changed")
+        );
         Ok(())
     }
 
@@ -6205,7 +8669,7 @@ pub(super) mod tests {
         // tempting but forbidden recovery shortcut. The old Run remains
         // stamped with the pre-restore Epoch, so the typed reader must still
         // reject it.
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             let edges = super::find_edges_by_consumer(
                 conn,
                 "default-project",
@@ -6323,6 +8787,32 @@ pub(super) mod tests {
                 "unexpected batch error for {table}: {error}"
             );
         }
+
+        // 同じ内容（Evidence の識別子と quote）を繰り返す envelope も、typed の run では
+        // review bundle が無い（NIR1_ENTITY_RELATION_REVIEW_BUNDLE_UNAVAILABLE）ので
+        // generic SQL でも読めてはならない（DR-GSQLENV-1）。
+        let envelope_sql =
+            "SELECT reconciliation_envelope_json FROM narrative_proposal_revisions WHERE id = ?1";
+        let error = db
+            .execute_renderer(envelope_sql, &[json!(revision_id)], "get")
+            .expect_err("renderer db_execute must not expose the typed envelope");
+        assert!(
+            error.to_string().contains("RENDERER_SQL_TYPED_PAYLOAD")
+                && error.to_string().contains("reconciliation_envelope_json"),
+            "unexpected single-statement envelope error: {error}"
+        );
+        let error = db
+            .execute_batch_tx_renderer(&[crate::BatchStatement {
+                sql: envelope_sql.to_string(),
+                params: vec![json!(revision_id)],
+                method: "get".into(),
+            }])
+            .expect_err("renderer db_execute_batch must not expose the typed envelope");
+        assert!(
+            error.to_string().contains("RENDERER_SQL_TYPED_PAYLOAD")
+                && error.to_string().contains("reconciliation_envelope_json"),
+            "unexpected batch envelope error: {error}"
+        );
         Ok(())
     }
 
@@ -6662,10 +9152,10 @@ pub(super) mod tests {
             .into_iter()
             .collect()
         );
-        let binding = db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        let binding = db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             let binding = nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx, &runtime, snapshot,
+                &mut tx, &runtime, snapshot,
             )?;
             tx.commit()?;
             Ok(binding)
@@ -6674,10 +9164,10 @@ pub(super) mod tests {
         let repeated = db.with_read_transaction(|conn| {
             nir1_entity_relation_index::prepare_graph_index_build(conn, &runtime, "default-project")
         })?;
-        let repeated_binding = db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        let repeated_binding = db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             let binding = nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx, &runtime, repeated,
+                &mut tx, &runtime, repeated,
             )?;
             tx.commit()?;
             Ok(binding)
@@ -6860,6 +9350,7 @@ pub(super) mod tests {
                 value: "scene:a3-source".into(),
             };
         }
+        rebind_scope_tokens(&db, &mut typed_request)?;
         let created = create_nir1_entity_relation_revision(&db, typed_request)?;
         let revision_id = created["revisionId"]
             .as_str()
@@ -7090,6 +9581,7 @@ pub(super) mod tests {
                 value: "scene:a3-source".into(),
             };
         }
+        rebind_scope_tokens(&db, &mut typed_request)?;
         let created = create_nir1_entity_relation_revision(&db, typed_request)?;
         let revision_id = created["revisionId"]
             .as_str()
@@ -7125,6 +9617,7 @@ pub(super) mod tests {
         typed_request.bundle.entities[1].scope.reading = ScopeValue::Exact {
             value: "scene:a3-future".into(),
         };
+        rebind_scope_tokens(&db, &mut typed_request)?;
         let created = create_nir1_entity_relation_revision(&db, typed_request)?;
         approve_typed_revision(&db, "nir1-run", &created)?;
         let revision_id = created["revisionId"]
@@ -7158,6 +9651,9 @@ pub(super) mod tests {
 
     #[test]
     fn a3_explicit_story_constraint_remains_story_axis_on_reading_fallback() -> anyhow::Result<()> {
+        // A3 reads a Scope the prepare never builds (story key, POV); the shape
+        // check stands aside for this test only.
+        let _relaxed = super::tests_scope_shape::RelaxedScopeShape::hold();
         let db = fresh_migrated_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
@@ -7191,6 +9687,7 @@ pub(super) mod tests {
                 value: "story:a3-source".into(),
             };
         }
+        rebind_scope_tokens(&db, &mut typed_request)?;
         let created = create_nir1_entity_relation_revision(&db, typed_request)?;
         approve_typed_revision(&db, "nir1-run", &created)?;
         let revision_id = created["revisionId"]
@@ -7210,6 +9707,9 @@ pub(super) mod tests {
 
     #[test]
     fn a3_persisted_story_keys_use_canonical_utf16_order() -> anyhow::Result<()> {
+        // A3 reads a Scope the prepare never builds (story key, POV); the shape
+        // check stands aside for this test only.
+        let _relaxed = super::tests_scope_shape::RelaxedScopeShape::hold();
         let db = fresh_migrated_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
@@ -7243,6 +9743,7 @@ pub(super) mod tests {
                 value: "story:a3-source".into(),
             };
         }
+        rebind_scope_tokens(&db, &mut typed_request)?;
         let created = create_nir1_entity_relation_revision(&db, typed_request)?;
         approve_typed_revision(&db, "nir1-run", &created)?;
         let revision_id = created["revisionId"]
@@ -7289,6 +9790,7 @@ pub(super) mod tests {
                 value: "scene:a3-source".into(),
             };
         }
+        rebind_scope_tokens(&db, &mut typed_request)?;
         let created = create_nir1_entity_relation_revision(&db, typed_request)?;
         approve_typed_revision(&db, "nir1-run", &created)?;
         let revision_id = created["revisionId"]
@@ -7332,6 +9834,7 @@ pub(super) mod tests {
         typed_request.bundle.entities[1].scope.reading = ScopeValue::Exact {
             value: "scene:a3-source".into(),
         };
+        rebind_scope_tokens(&db, &mut typed_request)?;
         let created = create_nir1_entity_relation_revision(&db, typed_request)?;
         approve_typed_revision(&db, "nir1-run", &created)?;
         let revision_id = created["revisionId"]
@@ -7441,7 +9944,7 @@ pub(super) mod tests {
         })?;
 
         let authority = db.with_read_transaction(|conn| {
-            super::load_live_project_scope_authority(
+            load_live_project_scope_authority(
                 conn,
                 "default-project",
                 "project:scope-authority:default-project",
@@ -7545,10 +10048,10 @@ pub(super) mod tests {
         let snapshot = db.with_read_transaction(|conn| {
             nir1_entity_relation_index::prepare_graph_index_build(conn, &runtime, "default-project")
         })?;
-        db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx, &runtime, snapshot,
+                &mut tx, &runtime, snapshot,
             )?;
             tx.commit()?;
             Ok(())
@@ -7579,37 +10082,20 @@ pub(super) mod tests {
                 nir1_entity_relation_index::INDEX_KEY,
             )
         })?);
-        let (digest_check, generation_check) = db.with_read_transaction(|conn| {
-            super::super::verify_coverage::verify_semantic_index_checks(conn, "default-project")
-        })?;
-        assert!(
-            !digest_check.is_consistent(),
-            "a post-Decision dirty Graph must remain visible to Verify"
-        );
-        assert!(
-            !generation_check.is_consistent(),
-            "a post-Decision dirty Graph must remain visible to Verify"
-        );
-        assert!(!digest_check.incomplete.is_empty());
-        assert!(!generation_check.incomplete.is_empty());
-        let report = db.with_read_transaction(|conn| {
-            super::super::restore_rebuild::verify_narrative_dependency_graph_for_project(
-                conn,
-                "default-project",
-            )
-        })?;
-        assert!(
-            !report.edge_ids_with_unresolvable_consumer_scope.is_empty(),
-            "a dirty Graph must remain unresolved during dependency Verify"
-        );
+        // GDV/1 (GDV-R7, GDV-R1): a coherent but not-current Graph binding is a
+        // recognized `rebuildable-not-query-usable` binding. Verify counts its
+        // footprint as declared and leaves its Edges out of the unresolvable and
+        // missing-Source checks; it stays visible in the report's
+        // `consumers_excluded_not_current` field.
+        assert_graph_verify_excludes_not_current_graph(&db)?;
 
         let rebuilt = db.with_read_transaction(|conn| {
             nir1_entity_relation_index::prepare_graph_index_build(conn, &runtime, "default-project")
         })?;
-        let rebuilt_binding = db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        let rebuilt_binding = db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             let binding = nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx, &runtime, rebuilt,
+                &mut tx, &runtime, rebuilt,
             )?;
             tx.commit()?;
             Ok(binding)
@@ -7651,10 +10137,10 @@ pub(super) mod tests {
         let initial_source_snapshot = db.with_read_transaction(|conn| {
             nir1_entity_relation_index::prepare_graph_index_build(conn, &runtime, "default-project")
         })?;
-        db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx,
+                &mut tx,
                 &runtime,
                 initial_source_snapshot,
             )?;
@@ -7664,7 +10150,7 @@ pub(super) mod tests {
         let source_snapshot = db.with_read_transaction(|conn| {
             nir1_entity_relation_index::prepare_graph_index_build(conn, &runtime, "default-project")
         })?;
-        let source_before = db.with_read_transaction(graph_surface_snapshot)?;
+        let source_before = db.with_read_transaction(|conn| graph_surface_snapshot(conn))?;
         let event_uid = uuid::Uuid::new_v4().to_string();
         tree_node_patch(
             &db,
@@ -7674,7 +10160,10 @@ pub(super) mod tests {
                 session_id: "graph-source-session".into(),
                 event_uid: event_uid.clone(),
                 node_id: "nir1".into(),
-                patch: json!({"content":"graph source writer mutation"})
+                // A title is outside the body paths, so the patch is not a
+                // body-only transaction and dirties B (X1-5). A content-only
+                // patch leaves B clean (`graph_index_dirty_tests`).
+                patch: json!({"title":"graph source writer mutation"})
                     .as_object()
                     .cloned()
                     .ok_or_else(|| anyhow::anyhow!("source patch must be an object"))?,
@@ -7691,7 +10180,8 @@ pub(super) mod tests {
                 canonical_payload: None,
             },
         )?;
-        let source_after_mutation = db.with_read_transaction(graph_surface_snapshot)?;
+        let source_after_mutation =
+            db.with_read_transaction(|conn| graph_surface_snapshot(conn))?;
         assert_ne!(source_before, source_after_mutation);
         let source_metadata: (i64, i64) = db.with_conn(|conn| {
             conn.query_row(
@@ -7703,11 +10193,11 @@ pub(super) mod tests {
             .map_err(Into::into)
         })?;
         assert_eq!(source_metadata, (1, 1));
-        assert_graph_verify_reports_dirty(&db)?;
-        let source_error = db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        assert_graph_verify_excludes_not_current_graph(&db)?;
+        let source_error = db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             let error = match nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx,
+                &mut tx,
                 &runtime,
                 source_snapshot,
             ) {
@@ -7722,7 +10212,7 @@ pub(super) mod tests {
             "{source_error}"
         );
         assert_eq!(
-            db.with_read_transaction(graph_surface_snapshot)?,
+            db.with_read_transaction(|conn| graph_surface_snapshot(conn))?,
             source_after_mutation,
             "source rejection must roll back Graph writes"
         );
@@ -7736,10 +10226,10 @@ pub(super) mod tests {
         let initial_scope_snapshot = db.with_read_transaction(|conn| {
             nir1_entity_relation_index::prepare_graph_index_build(conn, &runtime, "default-project")
         })?;
-        db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx,
+                &mut tx,
                 &runtime,
                 initial_scope_snapshot,
             )?;
@@ -7749,7 +10239,7 @@ pub(super) mod tests {
         let scope_snapshot = db.with_read_transaction(|conn| {
             nir1_entity_relation_index::prepare_graph_index_build(conn, &runtime, "default-project")
         })?;
-        let scope_before = db.with_read_transaction(graph_surface_snapshot)?;
+        let scope_before = db.with_read_transaction(|conn| graph_surface_snapshot(conn))?;
         let current_scope = db.with_read_transaction(|conn| {
             super::super::scene_scope::read_narrative_scene_scope(conn, "default-project", "nir1")
         })?;
@@ -7777,7 +10267,7 @@ pub(super) mod tests {
                 },
             },
         )?;
-        let scope_after_mutation = db.with_read_transaction(graph_surface_snapshot)?;
+        let scope_after_mutation = db.with_read_transaction(|conn| graph_surface_snapshot(conn))?;
         assert_ne!(scope_before, scope_after_mutation);
         let scope_metadata: (i64, i64) = db.with_conn(|conn| {
             conn.query_row(
@@ -7789,11 +10279,11 @@ pub(super) mod tests {
             .map_err(Into::into)
         })?;
         assert_eq!(scope_metadata, (1, 1));
-        assert_graph_verify_reports_dirty(&db)?;
-        let scope_error = db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        assert_graph_verify_excludes_not_current_graph(&db)?;
+        let scope_error = db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             let error = match nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx,
+                &mut tx,
                 &runtime,
                 scope_snapshot,
             ) {
@@ -7808,7 +10298,7 @@ pub(super) mod tests {
             "{scope_error}"
         );
         assert_eq!(
-            db.with_read_transaction(graph_surface_snapshot)?,
+            db.with_read_transaction(|conn| graph_surface_snapshot(conn))?,
             scope_after_mutation,
             "scope rejection must roll back Graph writes"
         );
@@ -7817,6 +10307,9 @@ pub(super) mod tests {
 
     #[test]
     fn a3_pov_requires_an_explicit_visible_query_viewpoint_match() -> anyhow::Result<()> {
+        // A3 reads a Scope the prepare never builds (story key, POV); the shape
+        // check stands aside for this test only.
+        let _relaxed = super::tests_scope_shape::RelaxedScopeShape::hold();
         let db = fresh_migrated_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
@@ -7838,6 +10331,7 @@ pub(super) mod tests {
             };
             entity.scope.pov = Some("nir1-alice".into());
         }
+        rebind_scope_tokens(&db, &mut typed_request)?;
         let created = create_nir1_entity_relation_revision(&db, typed_request)?;
         approve_typed_revision(&db, "nir1-run", &created)?;
         let revision_id = created["revisionId"]
@@ -7902,7 +10396,7 @@ pub(super) mod tests {
     #[test]
     fn graph_index_rejects_tampered_snapshot_before_generation_write() -> anyhow::Result<()> {
         let (db, runtime, _) = published_graph_fixture()?;
-        let before = db.with_read_transaction(graph_surface_snapshot)?;
+        let before = db.with_read_transaction(|conn| graph_surface_snapshot(conn))?;
 
         for tamper in 0..3 {
             let mut snapshot = db.with_read_transaction(|conn| {
@@ -7937,10 +10431,10 @@ pub(super) mod tests {
             }
             snapshot.replace_edges_for_test(edges);
 
-            let (error, during, after) = db.with_conn(|conn| {
-                let tx = conn.unchecked_transaction()?;
+            let (error, during, after) = db.with_conn_mut(|conn| {
+                let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
                 let error = nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                    &tx, &runtime, snapshot,
+                    &mut tx, &runtime, snapshot,
                 )
                 .expect_err("tampered Graph V1 set must be denied before D1 write")
                 .to_string();
@@ -7959,7 +10453,7 @@ pub(super) mod tests {
     #[test]
     fn graph_index_work_control_cancels_before_d1_publish() -> anyhow::Result<()> {
         let (db, runtime, _) = published_graph_fixture()?;
-        let before = db.with_read_transaction(graph_surface_snapshot)?;
+        let before = db.with_read_transaction(|conn| graph_surface_snapshot(conn))?;
         let snapshot = db.with_read_transaction(|conn| {
             nir1_entity_relation_index::prepare_graph_index_build(conn, &runtime, "default-project")
         })?;
@@ -7978,12 +10472,12 @@ pub(super) mod tests {
             }
         }
 
-        let (error, during, after) = db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        let (error, during, after) = db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             let mut control = StopAt(nir1_entity_relation_index::GraphWorkStage::D1);
             let error =
                 nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx_with_control(
-                    &tx,
+                    &mut tx,
                     &runtime,
                     snapshot,
                     &mut control,
@@ -8013,6 +10507,7 @@ pub(super) mod tests {
                 value: "scene:a3-source".into(),
             };
         }
+        rebind_scope_tokens(&db, &mut typed_request)?;
         let created = create_nir1_entity_relation_revision(&db, typed_request)?;
         approve_typed_revision(&db, "nir1-run", &created)?;
         let revision_id = created["revisionId"]
@@ -8060,6 +10555,7 @@ pub(super) mod tests {
                 value: "scene:a3-source".into(),
             };
         }
+        rebind_scope_tokens(&db, &mut typed_request)?;
         let created = create_nir1_entity_relation_revision(&db, typed_request)?;
         approve_typed_revision(&db, "nir1-run", &created)?;
         let revision_id = created["revisionId"]
@@ -8086,6 +10582,7 @@ pub(super) mod tests {
                 "default-project",
                 "nir1",
                 "2026-09-17T00:00:07.000Z",
+                crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
             )?;
             Ok(())
         })?;
@@ -8119,6 +10616,7 @@ pub(super) mod tests {
                     value: "scene:a3-source".into(),
                 };
             }
+            rebind_scope_tokens(&db, &mut typed_request)?;
             let created = create_nir1_entity_relation_revision(&db, typed_request)?;
             approve_typed_revision(&db, "nir1-run", &created)?;
             let revision_id = created["revisionId"]
@@ -8176,6 +10674,7 @@ pub(super) mod tests {
                     value: "scene:a3-source".into(),
                 };
             }
+            rebind_scope_tokens(&reopened, &mut new_request)?;
             let new_created = create_nir1_entity_relation_revision(&reopened, new_request)?;
             approve_typed_revision(&reopened, "nir1-run", &new_created)?;
             let new_revision_id = new_created["revisionId"]
@@ -8224,15 +10723,15 @@ pub(super) mod tests {
                     "default-project",
                 )
             })?;
-            db.with_conn(|conn| {
-                let tx = conn.unchecked_transaction()?;
+            db.with_conn_mut(|conn| {
+                let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
                 nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                    &tx, &runtime, first,
+                    &mut tx, &runtime, first,
                 )?;
                 tx.commit()?;
                 Ok::<_, anyhow::Error>(())
             })?;
-            let before = db.with_read_transaction(graph_surface_snapshot)?;
+            let before = db.with_read_transaction(|conn| graph_surface_snapshot(conn))?;
             let second = db.with_read_transaction(|conn| {
                 nir1_entity_relation_index::prepare_graph_index_build(
                     conn,
@@ -8255,10 +10754,10 @@ pub(super) mod tests {
                 Ok::<_, anyhow::Error>(())
             })?;
 
-            db.with_conn(|conn| {
-                let tx = conn.unchecked_transaction()?;
+            db.with_conn_mut(|conn| {
+                let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
                 let error = nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                    &tx, &runtime, second,
+                    &mut tx, &runtime, second,
                 )
                 .expect_err("metadata failpoint must abort the publication")
                 .to_string();
@@ -8278,7 +10777,7 @@ pub(super) mod tests {
 
             let cold_db = Database::new(&path)?;
             cold_db.migrate()?;
-            let cold = cold_db.with_read_transaction(graph_surface_snapshot)?;
+            let cold = cold_db.with_read_transaction(|conn| graph_surface_snapshot(conn))?;
             assert_eq!(
                 cold, before,
                 "cold reopen must retain the prior generation only"
@@ -8419,6 +10918,7 @@ pub(super) mod tests {
                     value: "scene:a3-source".into(),
                 };
             }
+            rebind_scope_tokens(&db, &mut typed_request)?;
             let created = create_nir1_entity_relation_revision(&db, typed_request)?;
             let revision_id = created["revisionId"]
                 .as_str()
@@ -9182,10 +11682,10 @@ pub(super) mod tests {
         let snapshot = db.with_read_transaction(|conn| {
             nir1_entity_relation_index::prepare_graph_index_build(conn, &runtime, "default-project")
         })?;
-        db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx, &runtime, snapshot,
+                &mut tx, &runtime, snapshot,
             )?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())
@@ -9211,20 +11711,20 @@ pub(super) mod tests {
         Ok(())
     }
 
-    fn assert_graph_verify_reports_dirty(db: &crate::Database) -> anyhow::Result<()> {
+    /// GDV/1: what Verify reports for a coherent Graph binding that is dirty (or
+    /// whose Freshness is not current). Before GDV/1 it counted such a binding as
+    /// incomplete reserved footprint and put its Edges in
+    /// `edge_ids_with_unresolvable_consumer_scope`.
+    fn assert_graph_verify_excludes_not_current_graph(db: &crate::Database) -> anyhow::Result<()> {
         let (digest_check, generation_check) = db.with_read_transaction(|conn| {
             super::super::verify_coverage::verify_semantic_index_checks(conn, "default-project")
         })?;
         assert!(
-            !digest_check.is_consistent(),
-            "a dirty Graph must remain visible to Verify coverage"
+            digest_check.is_consistent() && generation_check.is_consistent(),
+            "a recognized not-current Graph is a declared footprint (GDV-R7)"
         );
-        assert!(
-            !generation_check.is_consistent(),
-            "a dirty Graph must remain visible to Verify coverage"
-        );
-        assert!(!digest_check.incomplete.is_empty());
-        assert!(!generation_check.incomplete.is_empty());
+        assert!(digest_check.incomplete.is_empty());
+        assert!(generation_check.incomplete.is_empty());
         let report = db.with_read_transaction(|conn| {
             super::super::restore_rebuild::verify_narrative_dependency_graph_for_project(
                 conn,
@@ -9232,8 +11732,30 @@ pub(super) mod tests {
             )
         })?;
         assert!(
-            !report.edge_ids_with_unresolvable_consumer_scope.is_empty(),
-            "a dirty Graph must remain unresolved during dependency Verify"
+            report.edge_ids_with_unresolvable_consumer_scope.is_empty(),
+            "a recognized not-current Graph's Edges are outside the unresolvable-scope check"
+        );
+        assert!(report.edge_ids_with_missing_source.is_empty());
+        // "Visible to Verify" is kept by the excluded-consumer field.
+        let graph_edge_count: i64 = db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM narrative_dependency_edges
+                  WHERE project_id='default-project' AND consumer_kind='semantic-index'
+                    AND consumer_key=?1",
+                [nir1_entity_relation_index::INDEX_KEY],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+        })?;
+        assert!(graph_edge_count > 0);
+        assert_eq!(
+            report.consumers_excluded_not_current,
+            vec![super::super::restore_rebuild::VerifyExcludedConsumer {
+                consumer_kind: "semantic-index".to_string(),
+                consumer_key: nir1_entity_relation_index::INDEX_KEY.to_string(),
+                edge_count: usize::try_from(graph_edge_count)?,
+            }],
+            "the excluded Graph stays visible to Verify"
         );
         Ok(())
     }
@@ -9332,10 +11854,10 @@ pub(super) mod tests {
         })?;
         assert_eq!(before_source_failure, (1, 0));
         append_typed_decision(&db, "nir1-run", &created, "rejected")?;
-        let stale_error = db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        let stale_error = db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             let error = nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx,
+                &mut tx,
                 &runtime,
                 stale_source,
             )
@@ -9369,10 +11891,10 @@ pub(super) mod tests {
             )?;
             Ok::<_, anyhow::Error>(())
         })?;
-        let freshness_error = db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        let freshness_error = db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             let error = nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx,
+                &mut tx,
                 &runtime,
                 freshness_failure,
             )
@@ -9397,10 +11919,10 @@ pub(super) mod tests {
             nir1_entity_relation_index::prepare_graph_index_build(conn, &runtime, "default-project")
         })?;
         runtime.pause()?;
-        let paused_error = db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        let paused_error = db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             let error = nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx, &runtime, paused,
+                &mut tx, &runtime, paused,
             )
             .expect_err("paused runtime must cancel Graph publication");
             tx.rollback()?;
@@ -9415,10 +11937,10 @@ pub(super) mod tests {
         })?;
         runtime.pause()?;
         runtime.resume()?;
-        let resumed_error = db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        let resumed_error = db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             let error = nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx,
+                &mut tx,
                 &runtime,
                 resumed_old,
             )
@@ -9431,10 +11953,10 @@ pub(super) mod tests {
         let resumed_new = db.with_read_transaction(|conn| {
             nir1_entity_relation_index::prepare_graph_index_build(conn, &runtime, "default-project")
         })?;
-        let resumed_binding = db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        let resumed_binding = db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             let binding = nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx,
+                &mut tx,
                 &runtime,
                 resumed_new,
             )?;
@@ -9448,10 +11970,10 @@ pub(super) mod tests {
             nir1_entity_relation_index::prepare_graph_index_build(conn, &runtime, "default-project")
         })?;
         runtime.stop()?;
-        let stopped_error = db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        let stopped_error = db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             let error = nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx, &runtime, stopped,
+                &mut tx, &runtime, stopped,
             )
             .expect_err("stopped runtime must cancel Graph publication");
             tx.rollback()?;
@@ -9465,10 +11987,10 @@ pub(super) mod tests {
             nir1_entity_relation_index::prepare_graph_index_build(conn, &runtime, "default-project")
         })?;
         runtime.bind_embedding_generation(7)?;
-        let embedding_error = db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        let embedding_error = db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             let error = nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx,
+                &mut tx,
                 &runtime,
                 embedding_replaced,
             )
@@ -9485,10 +12007,10 @@ pub(super) mod tests {
         })?;
         let replacement_runtime =
             super::super::nir1_chronicle_index::NirChronicleIndexRuntime::new(&db, 2);
-        let owner_error = db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        let owner_error = db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             let error = nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx,
+                &mut tx,
                 &replacement_runtime,
                 owner_replaced,
             )
@@ -9506,10 +12028,10 @@ pub(super) mod tests {
         let replacement_db = fresh_migrated_memory()?;
         let replacement_connection_runtime =
             super::super::nir1_chronicle_index::NirChronicleIndexRuntime::new(&replacement_db, 1);
-        let cancellation_error = db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        let cancellation_error = db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             let error = nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx,
+                &mut tx,
                 &replacement_connection_runtime,
                 connection_replaced,
             )
@@ -9633,6 +12155,12 @@ pub(super) mod tests {
             Ok::<_, anyhow::Error>(())
         })?;
 
+        // The Revision is approved, so the roster has to account for it. B
+        // cannot read it within the limit, which is a typed capacity refusal of
+        // the whole build (never an ordinary ineligible Revision), whichever
+        // reader of the full roster meets it.
+        let expected =
+            format!("persisted-revision-component-bytes exceeds {MAX_GRAPH_INPUT_BYTES}");
         let prepare_error = match db.with_read_transaction(|conn| {
             nir1_entity_relation_index::prepare_graph_index_build(conn, &runtime, "default-project")
         }) {
@@ -9640,10 +12168,14 @@ pub(super) mod tests {
             Err(error) => error,
         };
         assert!(
-            prepare_error
-                .to_string()
-                .contains("NIR1_GRAPH_PERSISTED_REVISION_INPUT_LIMIT"),
-            "persisted-size overflow must remain distinct from ordinary ineligibility: {prepare_error}"
+            crate::narrative_extraction::source_revision::is_validation_capacity_exceeded(
+                &prepare_error
+            ),
+            "persisted-size overflow must remain distinct from ordinary ineligibility: {prepare_error:#}"
+        );
+        assert!(
+            format!("{prepare_error:#}").contains(&expected),
+            "{prepare_error:#}"
         );
         let source_error = match db.with_read_transaction(|conn| {
             nir1_entity_relation_index::read_eligibility_source(conn, "default-project")
@@ -9652,10 +12184,34 @@ pub(super) mod tests {
             Err(error) => error,
         };
         assert!(
-            source_error
-                .to_string()
-                .contains("NIR1_GRAPH_PERSISTED_REVISION_INPUT_LIMIT"),
-            "source reading must not publish a partial roster: {source_error}"
+            crate::narrative_extraction::source_revision::is_validation_capacity_exceeded(
+                &source_error
+            ),
+            "source reading must not publish a partial roster: {source_error:#}"
+        );
+        assert!(
+            format!("{source_error:#}").contains(&expected),
+            "{source_error:#}"
+        );
+        let registration_error = match db.with_read_transaction(|conn| {
+            nir1_entity_relation_index::is_complete_registered(
+                conn,
+                "default-project",
+                nir1_entity_relation_index::INDEX_KEY,
+            )
+        }) {
+            Ok(_) => anyhow::bail!("an oversized persisted component must abort registration"),
+            Err(error) => error,
+        };
+        assert!(
+            crate::narrative_extraction::source_revision::is_validation_capacity_exceeded(
+                &registration_error
+            ),
+            "registration must refuse the same way as the build: {registration_error:#}"
+        );
+        assert!(
+            format!("{registration_error:#}").contains(&expected),
+            "{registration_error:#}"
         );
         let generation: i64 = db.with_conn(|conn| {
             conn.query_row(
@@ -9683,16 +12239,197 @@ pub(super) mod tests {
         let snapshot = db.with_read_transaction(|conn| {
             nir1_entity_relation_index::prepare_graph_index_build(conn, &runtime, "default-project")
         })?;
-        let binding = db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        let binding = db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             let binding = nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx, &runtime, snapshot,
+                &mut tx, &runtime, snapshot,
             )?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(binding)
         })?;
         assert_eq!(binding.generation, 2);
         assert_graph_binding_usable(&db)
+    }
+
+    // B-GUARD: the roster never holds a Revision that is not approved, so an
+    // oversized draft or rejection must not stop the build or the registration.
+    // The component guard refuses the whole build only for an approved
+    // Revision, and cancelling that approval lifts the refusal.
+    #[test]
+    fn graph_index_builds_around_oversized_drafts_and_rejections_until_one_is_approved(
+    ) -> anyhow::Result<()> {
+        use crate::narrative_extraction::source_revision::is_validation_capacity_exceeded;
+
+        let (db, runtime, _approved) = published_graph_fixture()?;
+        let roster = |db: &crate::Database| {
+            db.with_read_transaction(|conn| {
+                nir1_entity_relation_index::read_eligibility_source(conn, "default-project")
+            })
+        };
+        let rebuild = |db: &crate::Database| -> anyhow::Result<i64> {
+            let snapshot = db.with_read_transaction(|conn| {
+                nir1_entity_relation_index::prepare_graph_index_build(
+                    conn,
+                    &runtime,
+                    "default-project",
+                )
+            })?;
+            db.with_conn_mut(|conn| {
+                let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
+                let binding = nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
+                    &mut tx, &runtime, snapshot,
+                )?;
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(binding.generation)
+            })
+        };
+        // The stored envelope is immutable, so only a payload can be padded.
+        let pad_payload = |revision_id: &str| -> anyhow::Result<()> {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE narrative_proposal_revisions
+                        SET payload_json = payload_json || printf('%.*c', ?1, ' ')
+                      WHERE id = ?2",
+                    params![i64::try_from(MAX_GRAPH_INPUT_BYTES)? + 1, revision_id],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+        };
+        let revision_id = |created: &serde_json::Value| -> anyhow::Result<String> {
+            Ok(created["revisionId"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("typed revision id missing"))?
+                .to_owned())
+        };
+        let baseline = roster(&db)?;
+        assert!(!baseline.roster.is_empty());
+
+        // A draft whose payload is over the component limit, and a rejected
+        // Revision whose stored envelope is over it. Neither is ever
+        // qualified, whatever its size. The writer no longer produces either
+        // shape (RB-1 refuses a stored payload or envelope over the limit), so
+        // both stand for Revisions stored before that check: the payload is
+        // padded by `pad_payload`, and the envelope, which a trigger keeps
+        // immutable, is padded with the trigger removed from this database.
+        let draft = create_nir1_entity_relation_revision(
+            &db,
+            request_for_run(&db, "nir1-run", "nir1:review:oversized-draft"),
+        )?;
+        pad_payload(&revision_id(&draft)?)?;
+        let rejected = create_nir1_entity_relation_revision(
+            &db,
+            request_for_run(&db, "nir1-run", "nir1:review:oversized-rejected"),
+        )?;
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER narrative_revision_envelope_immutable_update")?;
+            conn.execute(
+                "UPDATE narrative_proposal_revisions
+                    SET reconciliation_envelope_json =
+                        reconciliation_envelope_json || printf('%.*c', ?1, ' ')
+                  WHERE id = ?2",
+                params![
+                    i64::try_from(MAX_GRAPH_INPUT_BYTES)? + 1,
+                    revision_id(&rejected)?
+                ],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })?;
+        let (payload_bytes, envelope_bytes): (i64, i64) = db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT octet_length(payload_json), octet_length(reconciliation_envelope_json)
+                   FROM narrative_proposal_revisions WHERE id=?1",
+                [revision_id(&rejected)?],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(Into::into)
+        })?;
+        let limit = i64::try_from(MAX_GRAPH_INPUT_BYTES)?;
+        assert!(
+            payload_bytes <= limit && envelope_bytes > limit,
+            "fixture premise: payload {payload_bytes} B within, envelope {envelope_bytes} B over {limit} B"
+        );
+        append_typed_decision(&db, "nir1-run", &rejected, "rejected")?;
+
+        assert_eq!(
+            roster(&db)?,
+            baseline,
+            "an oversized draft or rejection is not part of the roster"
+        );
+        assert_eq!(rebuild(&db)?, 2);
+        assert_graph_binding_usable(&db)?;
+
+        // Approving the oversized draft makes the roster responsible for it.
+        // The whole build is refused with a typed capacity failure, and the
+        // sealed generation is left alone.
+        approve_typed_revision(&db, "nir1-run", &draft)?;
+        let error = match db.with_read_transaction(|conn| {
+            nir1_entity_relation_index::prepare_graph_index_build(conn, &runtime, "default-project")
+        }) {
+            Ok(_) => anyhow::bail!("an approved oversized Revision must refuse the build"),
+            Err(error) => error,
+        };
+        assert!(is_validation_capacity_exceeded(&error), "{error:#}");
+        let generation: i64 = db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT generation FROM narrative_semantic_index_metadata
+                  WHERE project_id='default-project' AND index_key=?1",
+                [nir1_entity_relation_index::INDEX_KEY],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+        })?;
+        assert_eq!(generation, 2);
+
+        // Cancelling the approval takes the draft out of the roster again.
+        append_typed_decision(&db, "nir1-run", &draft, "rejected")?;
+        assert_eq!(roster(&db)?, baseline);
+        assert_eq!(rebuild(&db)?, 3);
+        assert_graph_binding_usable(&db)
+    }
+
+    // A cancellation recorded in the same millisecond as the approval would
+    // leave the latest Decision ambiguous, and the terminal Revision could
+    // never be decided again. The writer always moves past the latest one.
+    #[test]
+    fn typed_cancellation_is_stamped_after_an_approval_in_the_same_or_a_later_millisecond(
+    ) -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        seed_run_and_catalog(&db)?;
+        let created = create_nir1_entity_relation_revision(&db, request(&db))?;
+        approve_typed_revision(&db, "nir1-run", &created)?;
+        let revision_id = created["revisionId"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("typed revision id missing"))?
+            .to_owned();
+        // The wall clock cannot pass this approval during the test.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE narrative_proposal_decisions
+                    SET created_at = '2999-01-01T00:00:00.000Z'
+                  WHERE revision_id = ?1",
+                [&revision_id],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })?;
+        append_typed_decision(&db, "nir1-run", &created, "rejected")?;
+        let decisions: Vec<(String, String)> = db.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT decision, created_at FROM narrative_proposal_decisions
+                  WHERE revision_id = ?1 ORDER BY rowid",
+            )?;
+            let rows = statement
+                .query_map([&revision_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, anyhow::Error>(rows)
+        })?;
+        assert_eq!(
+            decisions,
+            vec![
+                ("approved".to_owned(), "2999-01-01T00:00:00.000Z".to_owned()),
+                ("rejected".to_owned(), "2999-01-01T00:00:00.001Z".to_owned()),
+            ]
+        );
+        Ok(())
     }
 
     #[test]
@@ -9705,10 +12442,10 @@ pub(super) mod tests {
         let snapshot = db.with_read_transaction(|conn| {
             nir1_entity_relation_index::prepare_graph_index_build(conn, &runtime, "default-project")
         })?;
-        db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
+        db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                &tx, &runtime, snapshot,
+                &mut tx, &runtime, snapshot,
             )?;
             tx.commit()?;
             Ok(())
@@ -9764,10 +12501,10 @@ pub(super) mod tests {
                     "default-project",
                 )
             })?;
-            db.with_conn(|conn| {
-                let tx = conn.unchecked_transaction()?;
+            db.with_conn_mut(|conn| {
+                let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
                 nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                    &tx, &runtime, snapshot,
+                    &mut tx, &runtime, snapshot,
                 )?;
                 tx.commit()?;
                 Ok(())
@@ -9926,8 +12663,8 @@ pub(super) mod tests {
                 "{label} must be surfaced by Restore/Verify consumer scope"
             );
 
-            let error = db.with_conn(|conn| {
-                let tx = conn.unchecked_transaction()?;
+            let error = db.with_conn_mut(|conn| {
+                let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
                 let epoch_id: String = tx.query_row(
                     "SELECT id FROM narrative_semantic_epochs
                       WHERE project_id='default-project'
@@ -9937,7 +12674,7 @@ pub(super) mod tests {
                 )?;
                 let error =
                     super::super::publish_runtime::publish_complete_runless_graph_freshness_in_tx(
-                        &tx,
+                        &mut tx,
                         "default-project",
                         "semantic-index",
                         nir1_entity_relation_index::INDEX_KEY,
@@ -10359,10 +13096,10 @@ pub(super) mod tests {
                     "default-project",
                 )
             })?;
-            db.with_conn(|conn| {
-                let tx = conn.unchecked_transaction()?;
+            db.with_conn_mut(|conn| {
+                let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
                 nir1_entity_relation_index::publish_nir1_entity_relation_index_in_tx(
-                    &tx, &runtime, snapshot,
+                    &mut tx, &runtime, snapshot,
                 )?;
                 tx.commit()?;
                 Ok(())
@@ -10406,5 +13143,611 @@ pub(super) mod tests {
             let _ = std::fs::remove_file(std::path::PathBuf::from(candidate));
         }
         result
+    }
+
+    // ---- CQ-MEM: what the Graph reads of a Revision, and how --------------------
+
+    /// The A3 Decision token as it was computed before it was streamed: every
+    /// column of every Decision row as an owned `String` inside a `json!` tree,
+    /// canonicalized, then hashed.
+    fn legacy_a3_decision_token(
+        conn: &rusqlite::Connection,
+        proposal_id: &str,
+        revision_id: &str,
+    ) -> anyhow::Result<String> {
+        let mut statement = conn.prepare(
+            "SELECT id, decision, decision_json, created_at, created_by,
+                    actor_kind, actor_id, authority_scope, override_field_paths_json
+               FROM narrative_proposal_decisions
+              WHERE proposal_id = ?1 AND revision_id = ?2
+              ORDER BY created_at, id",
+        )?;
+        let decisions = statement
+            .query_map(params![proposal_id, revision_id], |row| {
+                Ok(json!({
+                    "id": row.get::<_, String>(0)?,
+                    "decision": row.get::<_, String>(1)?,
+                    "decisionJson": row.get::<_, String>(2)?,
+                    "createdAt": row.get::<_, String>(3)?,
+                    "createdBy": row.get::<_, String>(4)?,
+                    "actorKind": row.get::<_, String>(5)?,
+                    "actorId": row.get::<_, String>(6)?,
+                    "authorityScope": row.get::<_, String>(7)?,
+                    "overrideFieldPathsJson": row.get::<_, String>(8)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(grimodex_core::canonical_json_digest(&json!({
+            "proposalId": proposal_id,
+            "revisionId": revision_id,
+            "decisions": decisions,
+        }))?)
+    }
+
+    fn insert_decision_row(
+        conn: &rusqlite::Connection,
+        proposal_id: &str,
+        revision_id: &str,
+        id: &str,
+        created_at: &str,
+        decision_json: &str,
+    ) -> anyhow::Result<()> {
+        conn.execute(
+            "INSERT INTO narrative_proposal_decisions
+                (id, proposal_id, revision_id, decision, decision_json, created_at,
+                 created_by, actor_kind, actor_id, authority_scope, override_field_paths_json)
+             VALUES (?1, ?2, ?3, 'approved', ?4, ?5, 'テスト', 'human', 'a\"b',
+                     'scope\\x', '[\"a\"]')",
+            params![id, proposal_id, revision_id, decision_json, created_at],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn a3_decision_token_is_the_legacy_canonical_digest_of_every_decision_row() -> anyhow::Result<()>
+    {
+        let db = fresh_migrated_memory()?;
+        seed_run_and_catalog(&db)?;
+        let created = create_nir1_entity_relation_revision(&db, request(&db))?;
+        approve_typed_revision(&db, "nir1-run", &created)?;
+        let proposal_id = created["proposalId"].as_str().unwrap().to_owned();
+        let revision_id = created["revisionId"].as_str().unwrap().to_owned();
+        let tokens = |db: &Database| {
+            db.with_read_transaction(|conn| {
+                Ok((
+                    super::read_a3_decision_token(conn, &proposal_id, &revision_id)?,
+                    legacy_a3_decision_token(conn, &proposal_id, &revision_id)?,
+                ))
+            })
+        };
+
+        let (streamed, legacy) = tokens(&db)?;
+        assert_eq!(streamed, legacy, "the real approval row");
+
+        // Text that JSON escapes, and one body of about 3 MB. The two rows share a
+        // timestamp, so the id decides their order.
+        let awkward = "line1\nline2\t\"q\" \\ \u{1}\u{1f}\u{7f} 日本語 \u{1F600}";
+        let large = "{\"k\":\"v\\\\\"}\n".repeat(250_000);
+        db.with_conn(|conn| {
+            insert_decision_row(
+                conn,
+                &proposal_id,
+                &revision_id,
+                "z-awkward",
+                "2026-09-16T00:00:00.000Z",
+                awkward,
+            )?;
+            insert_decision_row(
+                conn,
+                &proposal_id,
+                &revision_id,
+                "a-large",
+                "2026-09-16T00:00:00.000Z",
+                &large,
+            )?;
+            Ok(())
+        })?;
+        let (streamed, legacy) = tokens(&db)?;
+        assert_eq!(streamed, legacy);
+
+        // Every column is part of the token, whatever its size.
+        let mut previous = streamed;
+        for (column, value) in [
+            ("decision", "rejected"),
+            ("decision_json", "{}"),
+            ("created_by", "someone else"),
+            ("actor_kind", "automated"),
+            ("actor_id", "x"),
+            ("authority_scope", "other-scope"),
+            ("override_field_paths_json", "[]"),
+        ] {
+            db.with_conn(|conn| {
+                conn.execute(
+                    &format!(
+                        "UPDATE narrative_proposal_decisions SET {column} = ?1
+                          WHERE id = 'z-awkward'"
+                    ),
+                    [value],
+                )?;
+                Ok(())
+            })?;
+            let (streamed, legacy) = tokens(&db)?;
+            assert_eq!(streamed, legacy, "{column}");
+            assert_ne!(streamed, previous, "{column} is part of the token");
+            previous = streamed;
+        }
+
+        // A Revision with no Decision row has the digest of an empty list.
+        let (empty, legacy_empty) = db.with_read_transaction(|conn| {
+            Ok((
+                super::read_a3_decision_token(conn, &proposal_id, "no-such-revision")?,
+                legacy_a3_decision_token(conn, &proposal_id, "no-such-revision")?,
+            ))
+        })?;
+        assert_eq!(empty, legacy_empty);
+        Ok(())
+    }
+
+    // The digest below was produced by an independent implementation (Python's
+    // json.dumps with sorted keys, no ASCII escaping and compact separators), so
+    // the token's canonical form is pinned by more than its own predecessor.
+    #[test]
+    fn a3_decision_token_has_the_pinned_canonical_form() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        db.with_conn(|conn| {
+            for (id, decision, decision_json, created_at, created_by, scope, paths) in [
+                (
+                    "d-1",
+                    "approved",
+                    "{\"note\":\"line1\\nline2 \\\"q\\\" 日本語\"}",
+                    "2026-09-15T00:00:00.000Z",
+                    "renderer-reviewer",
+                    "project/default-project/proposal/p-1/revision/r-1",
+                    "[]",
+                ),
+                (
+                    "d-2",
+                    "rejected",
+                    "{}",
+                    "2026-09-15T00:00:01.000Z",
+                    "テスト\ttab",
+                    "s",
+                    "[\"/entities/0/label\"]",
+                ),
+            ] {
+                conn.execute(
+                    "INSERT INTO narrative_proposal_decisions
+                        (id, proposal_id, revision_id, decision, decision_json, created_at,
+                         created_by, actor_kind, actor_id, authority_scope,
+                         override_field_paths_json)
+                     VALUES (?1, 'p-1', 'r-1', ?2, ?3, ?4, ?5, 'human',
+                             'electron:human-review', ?6, ?7)",
+                    params![
+                        id,
+                        decision,
+                        decision_json,
+                        created_at,
+                        created_by,
+                        scope,
+                        paths
+                    ],
+                )?;
+            }
+            Ok(())
+        })?;
+        let token =
+            db.with_read_transaction(|conn| super::read_a3_decision_token(conn, "p-1", "r-1"))?;
+        assert_eq!(
+            token,
+            "sha256:446601ad118cfb3e37630c049d105b0fee16ca15f2512c684e952a5404e00b98"
+        );
+        Ok(())
+    }
+
+    /// Bytes that are not text: a reader that loads the column as a `String` fails
+    /// on them, one that does not read the column does not.
+    const NOT_TEXT: &str = "X'FF00FE'";
+
+    #[test]
+    fn a2_leaves_the_payload_and_envelope_unread_until_the_revision_is_accepted(
+    ) -> anyhow::Result<()> {
+        let set_up = || -> anyhow::Result<(Database, serde_json::Value)> {
+            let db = fresh_migrated_memory()?;
+            seed_run_and_catalog(&db)?;
+            let created = create_nir1_entity_relation_revision(&db, request(&db))?;
+            db.with_conn(|conn| {
+                conn.execute_batch(
+                    "DROP TRIGGER IF EXISTS narrative_revision_envelope_immutable_update",
+                )?;
+                conn.execute_batch(&format!(
+                    "UPDATE narrative_proposal_revisions
+                        SET payload_json = {NOT_TEXT}, reconciliation_envelope_json = {NOT_TEXT}"
+                ))?;
+                Ok(())
+            })?;
+            Ok((db, created))
+        };
+        let read = |db: &Database, revision_id: &str, allow_draft: bool| {
+            db.with_read_transaction(|conn| {
+                if allow_draft {
+                    read_nir1_entity_relation_revision_current_for_revision(
+                        conn,
+                        "default-project",
+                        revision_id,
+                    )
+                    .map(|read| match read {
+                        Nir1EntityRelationRevisionCurrentRead::Unavailable { reason } => reason,
+                        other => format!("{other:?}"),
+                    })
+                } else {
+                    read_nir1_entity_relation_revision(conn, "default-project", revision_id).map(
+                        |read| match read {
+                            Nir1EntityRelationRevisionRead::Unavailable { reason } => reason,
+                            Nir1EntityRelationRevisionRead::Available(_) => "available".into(),
+                        },
+                    )
+                }
+            })
+        };
+
+        // A draft is not accepted by the plain reader, so its body is never read;
+        // the reader that accepts a draft does read it.
+        let (db, created) = set_up()?;
+        let revision_id = created["revisionId"].as_str().unwrap().to_owned();
+        assert_eq!(
+            read(&db, &revision_id, false)?,
+            "revision-not-human-approved"
+        );
+        assert!(read(&db, &revision_id, true).is_err());
+
+        // A rejected Revision is not accepted by either.
+        append_typed_decision(&db, "nir1-run", &created, "rejected")?;
+        assert_eq!(
+            read(&db, &revision_id, false)?,
+            "revision-not-human-approved"
+        );
+        assert_eq!(
+            read(&db, &revision_id, true)?,
+            "revision-not-human-approved"
+        );
+
+        // A Revision that is not the proposal's current one is not accepted.
+        let (db, created) = set_up()?;
+        let revision_id = created["revisionId"].as_str().unwrap().to_owned();
+        approve_typed_revision(&db, "nir1-run", &created)?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE narrative_proposals SET current_revision_id = 'another-revision'",
+                [],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(read(&db, &revision_id, false)?, "revision-not-current");
+
+        // Control: an approved, current Revision is read, and its payload is then
+        // the first thing that fails.
+        let (db, created) = set_up()?;
+        let revision_id = created["revisionId"].as_str().unwrap().to_owned();
+        approve_typed_revision(&db, "nir1-run", &created)?;
+        assert!(read(&db, &revision_id, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn graph_index_read_leaves_the_decision_body_in_sqlite() -> anyhow::Result<()> {
+        let db = fresh_migrated_memory()?;
+        seed_run_and_catalog(&db)?;
+        let created = create_nir1_entity_relation_revision(&db, request(&db))?;
+        approve_typed_revision(&db, "nir1-run", &created)?;
+        let revision_id = created["revisionId"].as_str().unwrap().to_owned();
+        db.with_conn(|conn| {
+            conn.execute_batch(&format!(
+                "UPDATE narrative_proposal_decisions SET decision_json = {NOT_TEXT}"
+            ))?;
+            Ok(())
+        })?;
+
+        let (revision, decision_id) = db
+            .with_read_transaction(|conn| {
+                super::read_nir1_entity_relation_revision_current_for_graph_index(
+                    conn,
+                    "default-project",
+                    &revision_id,
+                    None,
+                )
+            })?
+            .expect("the approved Revision is read without its decision body");
+        let decision = revision.decision.as_ref().expect("the approving Decision");
+        assert_eq!(decision.id(), decision_id);
+        assert_eq!(decision.decision(), "approved");
+        assert!(decision.detail().is_none());
+
+        // The readers that return the whole Decision need the body, and refuse it.
+        assert!(db
+            .with_read_transaction(|conn| {
+                read_nir1_entity_relation_revision(conn, "default-project", &revision_id)
+            })
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn graph_disclosure_reads_the_decision_for_approval_and_binds_it_by_token() -> anyhow::Result<()>
+    {
+        let db = fresh_migrated_memory()?;
+        seed_run_and_catalog(&db)?;
+        prepare_a3_scope_fixture(&db)?;
+        run_incremental_freshness_cycle(&db)?;
+        let mut typed_request = request(&db);
+        for entity in &mut typed_request.bundle.entities {
+            entity.scope.reading = ScopeValue::Exact {
+                value: "scene:a3-source".into(),
+            };
+        }
+        rebind_scope_tokens(&db, &mut typed_request)?;
+        let created = create_nir1_entity_relation_revision(&db, typed_request)?;
+        let revision_id = created["revisionId"].as_str().unwrap().to_owned();
+        approve_typed_revision(&db, "nir1-run", &created)?;
+        // An approval with a large body: the token covers it, the Revision does not hold it.
+        let body = format!("{{\"note\":\"{}\"}}", "x".repeat(200_000));
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE narrative_proposal_decisions SET decision_json = ?1",
+                [&body],
+            )?;
+            Ok(())
+        })?;
+
+        let (complete, graph) = db.with_read_transaction(|conn| {
+            Ok((
+                evaluate_nir1_entity_relation_disclosure(
+                    conn,
+                    "default-project",
+                    &revision_id,
+                    "nir1",
+                )?,
+                super::evaluate_nir1_entity_relation_disclosure_for_graph(
+                    conn,
+                    "default-project",
+                    &revision_id,
+                    "nir1",
+                    None,
+                )?,
+            ))
+        })?;
+        let (
+            Nir1EntityRelationDisclosureRead::Eligible(complete),
+            Nir1EntityRelationDisclosureRead::Eligible(graph),
+        ) = (complete, graph)
+        else {
+            anyhow::bail!("the positive A3 fixture was unavailable");
+        };
+        let complete_decision = complete.revision.decision.as_ref().unwrap();
+        let graph_decision = graph.revision.decision.as_ref().unwrap();
+        assert_eq!(
+            complete_decision
+                .detail()
+                .map(|detail| detail.decision_json()),
+            Some(body.as_str())
+        );
+        assert!(graph_decision.detail().is_none());
+        assert_eq!(graph_decision.id(), complete_decision.id());
+        assert_eq!(graph_decision.created_at(), complete_decision.created_at());
+        // What the Graph binds is the same either way.
+        assert_eq!(graph.decision_token, complete.decision_token);
+        assert_eq!(graph.freshness_token, complete.freshness_token);
+        assert_eq!(graph.reveal_state_token, complete.reveal_state_token);
+        assert_eq!(
+            graph.revision.bundle_digest,
+            complete.revision.bundle_digest
+        );
+        // Each reading revalidates against itself.
+        assert!(db.with_read_transaction(|conn| {
+            revalidate_nir1_entity_relation_disclosure(conn, &graph)
+        })?);
+        assert!(db.with_read_transaction(|conn| {
+            revalidate_nir1_entity_relation_disclosure(conn, &complete)
+        })?);
+        Ok(())
+    }
+
+    #[test]
+    fn registration_reads_each_revision_in_the_scratch_scope_and_checks_outside_it(
+    ) -> anyhow::Result<()> {
+        use crate::narrative_extraction::nir1_entity_relation_index::{
+            GraphWorkControl, GraphWorkStage,
+        };
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct OutsideScope(Arc<AtomicBool>);
+        impl GraphWorkControl for OutsideScope {
+            fn check(&mut self, _stage: GraphWorkStage) -> anyhow::Result<()> {
+                assert!(
+                    !self.0.load(Ordering::SeqCst),
+                    "owner checks must run in Q, outside the scratch scope"
+                );
+                Ok(())
+            }
+
+            fn allows_full_eligibility(&self) -> bool {
+                true
+            }
+        }
+
+        let db = fresh_migrated_memory()?;
+        seed_run_and_catalog(&db)?;
+        // Three Revisions: the statements of the first three steps are prepared for
+        // the first and reused for the other two (DR-GRW-3), so a prepare-time
+        // authorizer sees only the first. The runtime observer below sees all three.
+        let revisions = 3usize;
+        for serial in 0..revisions {
+            let mut typed = request(&db);
+            typed.proposal_key = format!("nir1:review:scope-{serial}");
+            rebind_scope_tokens(&db, &mut typed)?;
+            let created = create_nir1_entity_relation_revision(&db, typed)?;
+            approve_typed_revision(&db, "nir1-run", &created)?;
+        }
+
+        // Record, for every statement the registration prepares that mentions one
+        // of the two large documents, whether it was prepared inside the scope.
+        let active = Arc::new(AtomicBool::new(false));
+        // And, at every VM step of every statement that mentions one of them, whether
+        // the statement runs inside the scope, with how often that statement has run.
+        let running = Arc::new(Mutex::new(Vec::<(String, bool, i32)>::new()));
+        let db_handle = db.with_conn(|conn| {
+            // SAFETY: the pointer is only used to walk this connection's statement
+            // list from its progress callback, on the thread that runs the read.
+            Ok(unsafe { conn.handle() } as usize)
+        })?;
+        db.with_conn_mut(|conn| {
+            let active = Arc::clone(&active);
+            let running = Arc::clone(&running);
+            crate::narrative_extraction::nir1_capacity::set_progress_owner(
+                conn,
+                1,
+                Some(move || {
+                    use rusqlite::ffi;
+                    let in_scope = active.load(Ordering::SeqCst);
+                    // SAFETY: a read-only walk of the connection's statements while one
+                    // of them is running; SQLite allows it from a progress callback.
+                    unsafe {
+                        let db = db_handle as *mut ffi::sqlite3;
+                        let mut statement = ffi::sqlite3_next_stmt(db, std::ptr::null_mut());
+                        while !statement.is_null() {
+                            if ffi::sqlite3_stmt_busy(statement) != 0 {
+                                let sql = std::ffi::CStr::from_ptr(ffi::sqlite3_sql(statement))
+                                    .to_string_lossy()
+                                    .into_owned();
+                                if sql.contains("payload_json")
+                                    || sql.contains("reconciliation_envelope_json")
+                                {
+                                    let runs = ffi::sqlite3_stmt_status(
+                                        statement,
+                                        ffi::SQLITE_STMTSTATUS_RUN,
+                                        0,
+                                    );
+                                    running.lock().unwrap().push((sql, in_scope, runs));
+                                }
+                            }
+                            statement = ffi::sqlite3_next_stmt(db, statement);
+                        }
+                    }
+                    false
+                }),
+            )?;
+            Ok(())
+        })?;
+        let scopes = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+        db.with_conn_mut(|conn| {
+            let active = Arc::clone(&active);
+            let reads = Arc::clone(&reads);
+            conn.authorizer(Some(move |context: AuthContext<'_>| {
+                if let AuthAction::Read {
+                    table_name: "narrative_proposal_revisions",
+                    column_name,
+                } = context.action
+                {
+                    if matches!(column_name, "payload_json" | "reconciliation_envelope_json") {
+                        reads
+                            .lock()
+                            .unwrap()
+                            .push((column_name.to_owned(), active.load(Ordering::SeqCst)));
+                    }
+                }
+                Authorization::Allow
+            }))?;
+            Ok(())
+        })?;
+        crate::narrative_extraction::nir1_entity_relation_index::take_revision_statements_observation();
+        let source = db.with_read_transaction(|conn| {
+            let mut control = OutsideScope(Arc::clone(&active));
+            let mut scope = |operation: &mut dyn FnMut()| {
+                assert!(
+                    !active.swap(true, Ordering::SeqCst),
+                    "scratch scopes must not nest"
+                );
+                scopes.fetch_add(1, Ordering::SeqCst);
+                operation();
+                active.store(false, Ordering::SeqCst);
+                true
+            };
+            nir1_entity_relation_index::read_eligibility_source_with_control_and_scratch(
+                conn,
+                "default-project",
+                &mut control,
+                &mut scope,
+                None,
+            )
+        })?;
+        db.with_conn_mut(|conn| {
+            conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+            crate::narrative_extraction::nir1_capacity::set_progress_owner(
+                conn,
+                0,
+                None::<fn() -> bool>,
+            )?;
+            Ok(())
+        })?;
+
+        assert_eq!(source.roster.len(), 5 * revisions);
+        // The five statements were prepared once and ran once per Revision.
+        let held = crate::narrative_extraction::nir1_entity_relation_index::take_revision_statements_observation()
+            .expect("the read held its statements");
+        assert_eq!(held.prepares, [1; 5], "{held:?}");
+        assert_eq!(held.runs, [revisions as i32; 5], "{held:?}");
+        assert_eq!(held.reprepares, [0; 5], "{held:?}");
+        // What a statement does at run time is what the scope must cover, not only
+        // where it was prepared: every step of a statement over a large document ran
+        // inside the scope, and the statements reused for the later Revisions did too.
+        let running = running.lock().unwrap();
+        assert!(
+            running.iter().all(|(_, in_scope, _)| *in_scope),
+            "a statement over a large document ran outside the scratch scope: {:?}",
+            running
+                .iter()
+                .filter(|(_, in_scope, _)| !*in_scope)
+                .map(|(sql, _, runs)| (sql.chars().take(60).collect::<String>(), *runs))
+                .collect::<Vec<_>>()
+        );
+        for (name, marker) in [
+            (
+                "input lengths",
+                "COALESCE(octet_length(revision.payload_json), 0)",
+            ),
+            ("input counts", "json_array_length"),
+            ("basis entity", "entity_items"),
+            ("basis relation", "relation_items"),
+        ] {
+            let latest_run = running
+                .iter()
+                .filter(|(sql, _, _)| sql.contains(marker))
+                .map(|(_, _, runs)| *runs)
+                .max();
+            assert_eq!(
+                latest_run,
+                Some(revisions as i32),
+                "{name}: the reused statement must run in the scope for the last Revision too"
+            );
+        }
+        drop(running);
+        assert!(!active.load(Ordering::SeqCst));
+        // The page, its rows, the stats, the source basis and live lengths, and the
+        // A2 read of the one Revision.
+        assert!(scopes.load(Ordering::SeqCst) >= 5);
+        let reads = reads.lock().unwrap();
+        for column in ["payload_json", "reconciliation_envelope_json"] {
+            assert!(
+                reads.iter().any(|(read, _)| read == column),
+                "the registration never touched {column}"
+            );
+        }
+        assert!(
+            reads.iter().all(|(_, in_scope)| *in_scope),
+            "a statement over a large document was prepared outside the scratch scope: {reads:?}"
+        );
+        Ok(())
     }
 }

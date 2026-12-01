@@ -325,6 +325,7 @@ export function refreshForeshadowPayoffMarkVersions(
         }),
       );
     }
+    if (replacements.length > 0) tr.setMeta("foreshadowVersionRefresh", true);
   });
 }
 

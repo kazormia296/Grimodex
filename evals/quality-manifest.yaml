@@ -26,6 +26,7 @@ requirements:
       - src/features/chat/modelRouting.ts
       - src/features/chat/turn/resolveTurnRoute.ts
       - src/application/chat/chatTurnStoreActions.ts
+      - src/application/chat/chatTurnLifecycle.ts
       - src/application/chat/chatAgentToolHandlers.ts
       - src/features/chat/chatContentGeneration.ts
       - src/features/chat/turn/turnCoordinator.ts
@@ -55,6 +56,7 @@ requirements:
       - eval-route-search-scenes
       - eval-route-list-chapters
       - eval-route-character-timeline
+      - eval-route-app-help
   - id: GDX-AI-AUDIT-001
     title: Every observable generative and inference execution is durably audited before dispatch.
     definedIn: policies/quality/iron-laws.md#GDX-AI-AUDIT-001
@@ -66,6 +68,10 @@ requirements:
       - src/features/ai-audit/legacyEvidence.ts
       - src/features/ai-verification/aiPathRegistry.ts
       - src-tauri/crates/grimodex-db/src/ai_audit.rs
+      - src-tauri/crates/grimodex-db/src/nir1_local_audit.rs
+      - src-tauri/crates/grimodex-db/src/nir1_generation/local_audit_writer.rs
+      - electron/native/grimodex-node/src/nir1_local_transport.rs
+      - electron/shared/nir1LocalAuditNamespace.ts
       - src-tauri/crates/grimodex-db/src/migrate.rs
       - electron/shared/ipcContract.ts
       - electron/native/grimodex-node/src/lib.rs
@@ -119,7 +125,10 @@ requirements:
       - src/lib/browser-db/indexedDbStore.test.ts
       - src/lib/browser-db/indexedDbStore.browser.test.ts
       - src-tauri/crates/grimodex-db/tests/ai_audit.rs
+      - src-tauri/crates/grimodex-db/src/nir1_local_audit/tests.rs
+      - electron/native/grimodex-node/src/nir1_local_transport_tests.rs
       - electron/shared/ipcContract.test.ts
+      - electron/shared/nir1LocalAuditNamespace.test.ts
       - electron/native/grimodex-node/test/ai-audit.test.mjs
       - src-tauri/crates/grimodex-post-effect/src/audit_tests.rs
       - src/features/ai-audit/reportCoverage.test.ts
@@ -138,6 +147,8 @@ requirements:
       - scripts/quality/nir1-retrieval/standard-build.mjs
       - scripts/local-ci-process-supervisor.mjs
       - docs/plans/nir1-standard-build-producer.md
+      - docs/plans/nir1-continuation-2026-10.md
+      - docs/plans/maintenance-transient-recovery-matrix.md
       - AGENTS.md
       - CLAUDE.md
       - GLOBAL_CLAUDE.md
@@ -152,6 +163,7 @@ requirements:
       - .agents/skills/rerun-sandbox-eperm/SKILL.md
       - src/features/chat/turn/resolveTurnRoute.ts
       - src/application/chat/chatTurnStoreActions.ts
+      - src/application/chat/chatTurnLifecycle.ts
       - src/features/chat/turn/turnCoordinator.ts
       - src/features/chat/context/chatContextPlanner.ts
       - src/features/chat/semanticRerankerApply.ts
@@ -160,6 +172,7 @@ requirements:
       - src/features/ai-policy/policyGuard.ts
     lightTests:
       - scripts/quality/nir1-retrieval/standard-build.test.mjs
+      - scripts/quality/nir1-retrieval/d2a-mode.test.mjs
       - scripts/local-ci-process-supervisor.test.mjs
       - scripts/quality/quality-workflow.test.mjs
       - src/features/chat/turn/resolveTurnRoute.test.ts
@@ -219,10 +232,64 @@ requirements:
       - agent-tool-manifest.json
       - src/features/chat/agent/toolManifest.ts
       - src/features/chat/agent/toolDefinitions.ts
+      - electron/shared/agentReadToolDefinitions.ts
+      - src/features/chat/agent/appHelpTools.ts
+      - src/help/helpCatalog.ts
+      - src/help/helpDocs.ts
+      - src/help/helpIndex.ts
+      - src/help/helpRefs.ts
+      - src/help/uiState.ts
+      - src/features/chat/agent/appUiTools.ts
+      - src/features/chat/agent/uiOperationTools.ts
+      - src/features/commands/appCommandRegistry.ts
+      - src/features/commands/uiOperationUndo.ts
       - src-tauri/crates/grimodex-ai/build.rs
     lightTests:
       - src/features/chat/agent/toolDefinitions.test.ts
+      - src/features/chat/agent/toolDefinitions.legacyGolden.test.ts
+      - src/features/chat/agent/agentReadToolDefinitions.drift.test.ts
+      - electron/shared/agentReadToolDefinitions.static.test.ts
       - src/features/chat/agent/toolExecutors.test.ts
+      - src/features/chat/agent/toolExecutors.legacyGolden.test.ts
+      - src/features/chat/agent/toolExecutors.legacyNativePort.test.ts
+      - src/features/chat/agent/toolExecutors.searchScenesArchived.test.ts
+      - src/features/chat/agent/readCore.mainAdapter.test.ts
+      - src/features/chat/agent/readOpenForeshadowWire.test.ts
+      - src/features/chat/agent/toolExecutors.chronicleCharacterization.test.ts
+      - src/features/chat/agent/toolExecutors.searchEventsCharacterization.test.ts
+      - src/features/chat/agent/chronicleSearchPort.test.ts
+      - src/features/chat/agent/toolExecutors.codexHidden.test.ts
+      - src/features/chat/agent/toolExecutors.codexCharacterization.test.ts
+      - src/features/chat/agent/toolExecutors.codexEntryCharacterization.test.ts
+      - src/features/chat/agent/toolExecutors.codexCalls.test.ts
+      - src/features/chat/agent/codexEntryReadContext.test.ts
+      - src/features/codex/context/codexHiddenFromAi.test.ts
+      - src/features/codex/context/codexHiddenFromAi.characterization.test.ts
+      - src/features/codex/context/codexHiddenFromAi.coreParity.test.ts
+      - electron/shared/readDomain/core/core.static.test.ts
+      - electron/shared/readDomain/core/readExecutors.test.ts
+      - electron/shared/readDomain/core/searchTools.test.ts
+      - electron/shared/readDomain/core/foreshadowTools.test.ts
+      - electron/shared/readDomain/features/foreshadow/readRows.test.ts
+      - electron/shared/readDomain/core/chronicleTools.test.ts
+      - electron/shared/readDomain/core/chronicleSearchTools.test.ts
+      - electron/shared/readDomain/core/codexTools.test.ts
+      - electron/shared/readDomain/core/codexEntryTools.test.ts
+      - electron/shared/readDomain/core/chronicleReaders.test.ts
+      - electron/shared/readDomain/core/chronicleMainContext.test.ts
+      - electron/shared/readDomain/features/chronicle/readRows.test.ts
+      - electron/shared/readDomain/core/codexVisibility.test.ts
+      - electron/shared/readDomain/core/codexMainContext.test.ts
+      - electron/shared/readDomain/features/codex/context/codexAiVisibility.test.ts
+      - electron/shared/mastraRead/tables.test.ts
+      - electron/main/mastraRead/db.test.ts
+      - electron/main/mastraRead/irClosure.static.test.ts
+      - electron/main/mastraReadParity.pipeline.spec.ts
+      - src/features/chat/agent/appHelpTools.test.ts
+      - src/help/helpIndex.test.ts
+      - src/help/uiState.test.ts
+      - src/features/chat/agent/appUiTools.test.ts
+      - src/features/commands/appCommandRegistry.test.ts
       - scripts/quality/impact-map.mjs
     heavyTests:
       - src/features/chat/agent/agentToolCall.live.test.ts
@@ -231,6 +298,9 @@ requirements:
       - eval-tool-unknown
       - eval-tool-research
       - eval-tool-hermes-write
+      - eval-tool-app-help-hermes
+      - eval-route-app-help
+      - eval-ground-app-help-absent
   - id: GDX-POLICY-001
     title: Mutating and destructive tools enforce policy and confirmation without silent retry.
     definedIn: policies/quality/iron-laws.md#GDX-POLICY-001
@@ -238,6 +308,32 @@ requirements:
       - .agents/skills/rerun-sandbox-eperm/SKILL.md
       - src/features/ai-policy/policyGuard.ts
       - src/features/chat/agent/toolExecutors.ts
+      - electron/shared/readDomain/core/readExecutors.ts
+      - electron/shared/readDomain/core/treeReadTools.ts
+      - electron/shared/readDomain/core/plotThreadTools.ts
+      - electron/shared/readDomain/core/codexTagTools.ts
+      - electron/shared/readDomain/core/searchTools.ts
+      - electron/shared/readDomain/core/searchHelpers.ts
+      - electron/shared/readDomain/core/foreshadowTools.ts
+      - electron/shared/readDomain/features/foreshadow/readRows.ts
+      - electron/shared/readDomain/core/chronicleTools.ts
+      - electron/shared/readDomain/core/chronicleSearchTools.ts
+      - electron/shared/readDomain/core/chronicleReadExecutors.ts
+      - electron/shared/readDomain/core/codexTools.ts
+      - electron/shared/readDomain/core/codexReadExecutors.ts
+      - electron/shared/readDomain/core/codexEntryTools.ts
+      - electron/shared/readDomain/core/codexEntryExecutors.ts
+      - electron/shared/readDomain/core/sharedLoader.ts
+      - electron/shared/readDomain/features/chronicle/readRows.ts
+      - electron/shared/readDomain/core/sceneBody.ts
+      - electron/shared/readDomain/core/readContext.ts
+      - electron/shared/readDomain/core/readDb.ts
+      - electron/shared/readDomain/core/toolResult.ts
+      - src-tauri/crates/grimodex-core/src/nir1_local_send_policy.rs
+      - src-tauri/crates/grimodex-db/src/nir1_generation/project_ai_policy.rs
+      - electron/native/grimodex-node/src/nir1_local_send_policy.rs
+      - electron/native/grimodex-node/src/nir1_local_transport.rs
+      - electron/native/grimodex-node/src/nir1_local_entry.rs
       - agent-tool-manifest.json
       - policies/narrative/narrative-run-kind-policy.json
       - scripts/quality/validate-run-kind-policy.mjs
@@ -263,8 +359,10 @@ requirements:
       - electron/main/narrativeMaintenance.review-fixes.test.ts
       - electron/main/narrativeMaintenance.reacceptance.test.ts
       - electron/main/narrativeMaintenance.reacceptance.wire.test.ts
+      - electron/main/narrativeMaintenance.preemptBackoff.test.ts
       - electron/main/narrativeMaintenance.wiring.test.ts
       - electron/main/narrativeMaintenance.electronRoute.test.ts
+      - electron/main/narrativeMaintenance.wakeOrigin.test.ts
       - scripts/quality/narrative-maintenance-boundary-rule.mjs
       - electron/main/narrativeMaintenanceBootstrap.ts
       - electron/main/narrativeMaintenanceBootstrap.test.ts
@@ -274,6 +372,8 @@ requirements:
       - electron/main/narrativeMaintenanceShutdown.test.ts
       - electron/main/narrativeMaintenanceTriggers.ts
       - electron/main/narrativeMaintenanceTriggers.test.ts
+      - electron/main/narrativeMaintenanceTriggers.stall.test.ts
+      - electron/main/narrativeMaintenanceTriggers.graphDemand.test.ts
       - electron/main/foregroundBarrierRelease.test.ts
       - electron/main/narrativeMaintenanceDelivery.test.ts
       - electron/main/workspaceLifecycleView.test.ts
@@ -299,14 +399,60 @@ requirements:
       - electron/scripts/c2zc-canonical-product-journey.mjs
       - electron/scripts/product-journeys.mjs
       - electron/scripts/product-journey-shards.mjs
+      - electron/scripts/chronicle-extraction-product-journey.mjs
+      - electron/scripts/chronicle-edited-apply-product-journey.mjs
+      - electron/scripts/chronicle-current-scene-product-journey.mjs
       - electron/scripts/codex-entity-relation-product-journey.mjs
+      - electron/scripts/nir1-scene-scope-projection-product-journey.mjs
       - electron/scripts/product-journey-catalog.mjs
+      - scripts/chronicle-extraction-product-journey.test.mjs
+      - scripts/chronicle-edited-apply-product-journey.test.mjs
+      - scripts/chronicle-current-scene-product-journey.test.mjs
       - scripts/codex-entity-relation-product-journey.test.mjs
+      - scripts/nir1-scene-scope-projection-product-journey.test.mjs
       - scripts/product-journey-backlog.test.mjs
       - scripts/product-journey-impact.test.mjs
       - electron/shared/nir1EntityRelationIpcContract.test.ts
       - electron/main/ipc.ts
+      - electron/main/agentToolInputDigest.ts
       - electron/main/profileEgress.ts
+      - electron/main/d2aSqlPolicyFixture.ts
+      - electron/main/devRendererUrl.ts
+      - electron/main/downloadGuard.ts
+      - electron/main/downloadGuardElectron.ts
+      - electron/main/externalMount.ts
+      - electron/main/licenseValidation.ts
+      - electron/main/profileDataGuard.ts
+      - electron/main/profileDataGuardDefault.ts
+      - electron/main/protocol.ts
+      - electron/main/security.ts
+      - electron/main/shellCommands.ts
+      - electron/main/suggestedName.ts
+      - electron/main/windows.ts
+      - electron/scripts/renderer-isolation-probe.mjs
+      - electron/scripts/renderer-isolation-probe-main.mjs
+      - electron/scripts/renderer-isolation-probe-renderer.js
+      - electron/scripts/renderer-isolation-probe.record.json
+      - electron/scripts/renderer-isolation-probe.legacy-control.record.json
+      - electron/main/rendererContainment.ts
+      - electron/main/rendererContainmentListener.ts
+      - electron/main/rendererContainmentStartup.ts
+      - electron/scripts/webrtc-block-probe.mjs
+      - electron/scripts/webrtc-block-probe-candidates.mjs
+      - electron/scripts/webrtc-block-probe-main.mjs
+      - electron/scripts/webrtc-block-probe-nc1.mjs
+      - electron/scripts/webrtc-block-probe-order.mjs
+      - electron/scripts/webrtc-block-probe-order-main.cjs
+      - electron/scripts/webrtc-block-probe-renderer.js
+      - electron/scripts/webrtc-block-probe-verdict.mjs
+      - electron/scripts/webrtc-block-probe-dnslog.c
+      - docs/plans/nir1-lane-decisions/nc1-g-open/SHA256SUMS
+      - electron/native/grimodex-node/src/profile_egress.rs
+      - electron/native/grimodex-node/src/license_mode.rs
+      - electron/native/grimodex-node/src/publication_guard.rs
+      - src-tauri/crates/grimodex-db/src/profile_egress_policy.rs
+      - src-tauri/crates/grimodex-license/src/lib.rs
+      - src/features/license/store.ts
       - src/features/codex/CodexEntityRelationReviewDialog.tsx
       - src/features/codex/CodexEntityRelationReviewSelectors.tsx
       - src/features/codex/CodexEntityRelationRevisionReviewDecisionControls.tsx
@@ -321,7 +467,120 @@ requirements:
       - src-tauri/crates/grimodex-core/src/narrative_nir1.rs
       - src-tauri/crates/grimodex-db/src/execute.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_entity_relation.rs
+      - electron/main/mainGrant.ts
+      - electron/main/bodyDeclarationCiSeam.ts
+      - electron/native/grimodex-node/src/main_grant.rs
+      - electron/native/grimodex-node/src/body_declaration_entry.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/scene_body_declaration/writer.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/scene_body_declaration/revoke.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/scene_body_declaration/state.rs
+      - src/features/editor/sceneMeta/bodyDeclaration/bodyDeclarationApi.ts
+      - src/features/editor/sceneMeta/bodyDeclaration/bodyDeclarationAvailability.ts
+      - src/features/editor/sceneMeta/bodyDeclaration/bodyDeclarationTypes.ts
+      - src/features/editor/sceneMeta/bodyDeclaration/declaredStanding.ts
+      - src/features/editor/sceneMeta/bodyDeclaration/useSceneBodyDeclaration.ts
+      - src/features/editor/sceneMeta/bodyDeclaration/SceneBodyDeclarationSection.tsx
+      - src/features/editor/sceneMeta/bodyDeclaration/useUnsavedSceneEdits.ts
+      - electron/main/profileActivation.ts
+      - electron/main/profileActivationCiSeam.ts
+      - electron/main/aiStreamTerminals.ts
+      - electron/main/backend.ts
+      - electron/main/userData.ts
+      - electron/shared/profileEgressStatusWire.ts
+      - electron/native/grimodex-node/src/profile_activation.rs
+      - src/lib/profileEgressStatus.ts
+      - src/features/profile-egress/profileActivationAvailability.ts
+      - src/features/profile-egress/ProfileActivationGuidance.tsx
+      - src/features/profile-egress/ProfileActivationSettingsSection.tsx
+      - src/features/profile-egress/ProfileEgressStatusIndicator.tsx
+      - src/features/profile-egress/ProfileEgressStatusSlot.tsx
+      - src/features/profile-egress/profileEgressAiStop.ts
+      - src/features/profile-egress/profileEgressAiStopText.ts
+      - src/features/profile-egress/profileEgressTranslations.ts
+      - src/features/profile-egress/useProfileActivationRequest.ts
+      - src/features/profile-egress/useProfileEgressStatus.ts
+      - src/components/ApplicationDialogs.tsx
+      - src/application/chat/chatStoreSupport.ts
+      - src/features/chat/ChatPanel.tsx
+      - src/features/settings/categories/DataCategory.tsx
+      - src-tauri/crates/grimodex-db/src/chat_typed_writes.rs
+      - src-tauri/crates/grimodex-db/src/revision_writes.rs
+      - src-tauri/crates/grimodex-db/src/impact_review_baselines.rs
+      - electron/native/grimodex-node/src/typed_writers.rs
+      - src/application/chat/chatOllamaPreflight.ts
+      - src/application/chat/chatPersistenceStoreActions.ts
+      - src/application/chat/chatSessionStoreActions.ts
+      - src/features/chat/chatHistoryApi.ts
+      - src/features/chat/chatEgressClosure.ts
+      - src/features/chat/chatTypedWrites.ts
+      - src/features/chat/useChatPinsController.ts
+      - src/features/ai-policy/useAiGate.ts
+      - src/features/layout/adaptive/MobileWorkspaceSurfaces.tsx
+      - src/features/chat/closeProfileEgressEntrances.ts
+      - src/features/profile-egress/profileEgressClosure.ts
+      - src/features/chat/components/ChatInput.tsx
+      - src/features/chat/components/ContextCreatorDialog.tsx
+      - src/features/chat/store.ts
+      - src/features/chat/useChatMessageActions.ts
+      - src/features/codex/components/CodexDetailContent.tsx
+      - src/features/codex/components/TagSelector.tsx
+      - src/features/codex/impactBaselineVisibility.ts
+      - src/features/concurrency/externalWriteFeed.ts
+      - src/features/concurrency/externalWriteFeedRead.ts
+      - src/features/concurrency/mutationAuthority.ts
+      - src/features/editor/EditorPane.tsx
+      - src/features/editor/document/sceneSidecars.ts
+      - src/features/editor/editorStore.ts
+      - src/features/export/ExportDialog.tsx
+      - src/features/export/NovelExportDialog.tsx
+      - src/features/export/ZipExportDialog.tsx
+      - src/features/foreshadow/foreshadowStore.ts
+      - src/features/import/chatImportNotice.ts
+      - src/features/import/flows/NovelcrafterImportFlow.tsx
+      - src/features/import/importApi.ts
+      - src/features/kouetsu/fullCheck.ts
+      - src/features/kouetsu/runners/consistency.ts
+      - src/features/kouetsu/runners/shared.ts
+      - src/features/kouetsu/triage/issueActions.ts
+      - src/features/kouetsu/usePseudoCommentRun.ts
+      - src/features/labels/labelApi.ts
+      - src/features/map/MapCanvas.tsx
+      - src/features/map/hooks/useFrameDrawing.ts
+      - src/features/map/hooks/useMapContextMenu.ts
+      - src/features/map/hooks/useMapExport.ts
+      - src/features/map/hooks/useMapPositionPersistence.ts
+      - src/features/map/mapApi.ts
+      - src/features/matrix/MatrixPanel.tsx
+      - src/features/prompt-library/api.ts
+      - src/features/revision/api.ts
+      - src/features/revision/autoRevisionScheduler.ts
+      - src/features/settings/categories/LicenseCategory.tsx
+      - src/features/snippets/SnippetDetailContent.tsx
+      - src/features/trash-bin/trashBinStore.ts
+      - src/features/vivliostyle/CliStatusBanner.tsx
+      - src/features/vivliostyle/VivliostyleExportSection.tsx
+      - src/features/vivliostyle/runStore.ts
+      - src/lib/d2aFailureText.ts
+      - src/lib/debugLog.ts
+      - src/lib/i18n.ts
+      - src/lib/typedWriters.ts
     lightTests:
+      - electron/main/mainGrant.test.ts
+      - electron/main/bodyDeclarationCiSeam.test.ts
+      - electron/main/bodyDeclaration.pipeline.spec.ts
+      - electron/native/grimodex-node/test/body-declaration.test.mjs
+      - electron/native/grimodex-node/src/body_declaration_entry_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/scene_body_declaration/state_tests.rs
+      - src/features/editor/sceneMeta/bodyDeclaration/declaredStanding.test.ts
+      - src/features/editor/sceneMeta/bodyDeclaration/bodyDeclarationApi.test.ts
+      - src/features/editor/sceneMeta/bodyDeclaration/bodyDeclarationAvailability.test.ts
+      - src/features/editor/sceneMeta/bodyDeclaration/useSceneBodyDeclaration.test.tsx
+      - src/features/editor/sceneMeta/bodyDeclaration/useSceneBodyDeclaration.default.test.tsx
+      - src/features/editor/sceneMeta/bodyDeclaration/useSceneBodyDeclaration.revocationNotice.test.tsx
+      - src/features/editor/sceneMeta/bodyDeclaration/SceneBodyDeclarationSection.test.tsx
+      - src/features/editor/sceneMeta/SceneScopeEditor.declaration.default.test.tsx
+      - src/features/editor/sceneMeta/SceneScopeEditor.declaration.enabled.test.tsx
+      - src/features/editor/pendingSynopsisSaves.test.ts
       - scripts/quality/quality-workflow.test.mjs
       - scripts/quality/validate-run-kind-policy.test.mjs
       - scripts/quality/validate-change-feed-writers.test.mjs
@@ -329,19 +588,169 @@ requirements:
       - scripts/quality/narrative-maintenance-boundary.test.mjs
       - electron/main/narrativeFreshness.test.ts
       - src/features/ai-policy/policyGuard.test.ts
+      - src-tauri/crates/grimodex-core/src/nir1_local_send_policy/tests.rs
+      - src-tauri/crates/grimodex-core/src/nir1_local_send_policy/decision_vectors.json
+      - electron/native/grimodex-node/src/nir1_local_send_policy_tests.rs
+      - electron/native/grimodex-node/src/nir1_local_transport_tests.rs
+      - electron/native/grimodex-node/src/nir1_local_entry_tests.rs
       - src/features/chat/agent/toolExecutors.test.ts
       - src-tauri/crates/grimodex-db/tests/narrative_incremental_freshness_runtime.rs
       - src-tauri/crates/grimodex-db/tests/narrative_change_feed.rs
       - src-tauri/crates/grimodex-db/src/execute.rs
       - electron/native/grimodex-node/src/nir1_prepared_request.rs
+      - electron/native/grimodex-node/src/nir1_history_turns_tests.rs
       - scripts/product-journey-phase1.test.mjs
       - scripts/c2-5b-product-journeys.test.mjs
       - scripts/c2zc-product-journeys.test.mjs
       - electron/scripts/product-journey-shards.test.mjs
+      - scripts/chronicle-extraction-product-journey.test.mjs
+      - scripts/chronicle-edited-apply-product-journey.test.mjs
+      - scripts/chronicle-current-scene-product-journey.test.mjs
       - scripts/codex-entity-relation-product-journey.test.mjs
+      - scripts/nir1-scene-scope-projection-product-journey.test.mjs
       - electron/shared/nir1EntityRelationIpcContract.test.ts
       - electron/main/ipc.test.ts
       - electron/main/profileEgress.test.ts
+      - electron/main/d2aRouteClasses.test.ts
+      - electron/main/d2aNirPublication.test.ts
+      - electron/main/devRendererUrl.test.ts
+      - electron/main/downloadGuard.test.ts
+      - electron/main/externalMount.test.ts
+      - electron/main/externalMount.integration.test.ts
+      - electron/main/licenseValidation.test.ts
+      - electron/main/profileDataGuard.test.ts
+      - electron/main/protocol.test.ts
+      - electron/main/rendererIsolation.static.test.ts
+      - electron/main/rendererIsolationProbeRecord.test.ts
+      - electron/main/rendererContainment.test.ts
+      - electron/main/rendererContainmentListener.test.ts
+      - electron/main/rendererContainmentStartup.test.ts
+      - electron/main/rendererContainment.startupOrder.test.ts
+      - electron/main/rendererContainmentGOpenRecord.test.ts
+      - electron/scripts/webrtc-block-probe-verdict.test.mjs
+      - electron/scripts/webrtc-block-probe-nc1.test.mjs
+      - electron/main/security.test.ts
+      - electron/main/shellCommands.test.ts
+      - electron/main/stateFileReach.integration.test.ts
+      - electron/main/suggestedName.test.ts
+      - electron/main/vivliostyle.test.ts
+      - electron/main/windows.test.ts
+      - electron/main/windows.panel.test.ts
+      - electron/main/d2aEgressRows.pipeline.spec.ts
+      - electron/main/d2aOwnDataPaths.pipeline.spec.ts
+      - electron/main/d2aOwnDataRead.pipeline.spec.ts
+      - electron/main/mastraRead/db.ts
+      - electron/main/mastraRead/db.test.ts
+      - electron/main/mastraRead/errors.ts
+      - electron/main/mastraRead/nativeCall.ts
+      - electron/main/mastraRead/nativeCall.test.ts
+      - electron/main/mastraRead/typed.ts
+      - electron/main/mastraRead/typed.test.ts
+      - electron/main/mastraRead/irClosure.static.test.ts
+      - electron/main/mastraMainRead.pipeline.spec.ts
+      - electron/shared/ipcCallerTimeouts.ts
+      - electron/shared/ipcCallerTimeouts.test.ts
+      - electron/shared/mastraRead/sql.ts
+      - electron/shared/mastraRead/sql.test.ts
+      - electron/shared/mastraRead/tables.ts
+      - electron/shared/mastraRead/tables.test.ts
+      - electron/shared/mastraRead/ports.ts
+      - electron/shared/mastraRead/ports.test.ts
+      - electron/shared/mastraRead/tokenizer.ts
+      - electron/shared/mastraRead/tokenizer.testSupport.ts
+      - electron/main/d2aActivation.pipeline.spec.ts
+      - electron/main/profileEgressStateFile.pipeline.spec.ts
+      - electron/main/profileActivation.test.ts
+      - electron/main/profileActivationCiSeam.test.ts
+      - electron/main/aiStreamTerminals.test.ts
+      - electron/main/backend.test.ts
+      - electron/main/userData.test.ts
+      - electron/shared/profileEgressStatusWire.test.ts
+      - electron/native/grimodex-node/src/profile_activation_tests.rs
+      - electron/native/grimodex-node/test/profile-activation.test.mjs
+      - electron/main/d2bTypedWriters.test.ts
+      - electron/main/d2aChatWriters.pipeline.spec.ts
+      - electron/native/grimodex-node/src/typed_writers_tests.rs
+      - src-tauri/crates/grimodex-db/tests/chat_typed_writers.rs
+      - src-tauri/crates/grimodex-db/tests/d2a_m_t_typed_writers.rs
+      - src-tauri/crates/grimodex-db/tests/d2a_restricted_generic_sql_shapes.rs
+      - electron/main/d2bRendererWriters.pipeline.spec.ts
+      - electron/main/pubgRendererWriters.pipeline.spec.ts
+      - src/application/chat/chatOllamaPreflight.test.ts
+      - src/application/chat/chatPersistenceStoreActions.test.ts
+      - src/application/chat/chatStoreSupport.turnErrorText.test.ts
+      - src/features/chat/chatApi.cw.test.ts
+      - src/features/chat/chatEgressClosure.test.ts
+      - src/features/chat/chatEgressClosure.captureRoute.test.ts
+      - src/features/chat/chatEgressScope.test.ts
+      - src/features/chat/ChatPanel.egressScope.test.tsx
+      - src/features/chat/useChatPinsController.test.tsx
+      - src/application/chat/chatEntrances.egressClosure.test.ts
+      - src/features/ai-policy/useAiGate.egressClosure.test.tsx
+      - src/features/layout/adaptive/MobileWorkspaceSurfaces.egress.test.tsx
+      - src/features/profile-egress/profileEgressClosure.test.ts
+      - src/features/profile-egress/ProfileEgressStatusIndicator.closure.test.tsx
+      - src/lib/tauri.egressClosure.test.ts
+      - src/application/chat/nir1LocalGenerationTurn.test.ts
+      - src/features/chat/ChatPanel.nir1Local.test.tsx
+      - src/features/chat/nir1/Nir1LocalDisclosure.test.tsx
+      - src/features/chat/nir1/Nir1LocalGenerationPanel.test.tsx
+      - src/features/chat/nir1/nir1LocalDisclosure.test.ts
+      - src/features/chat/nir1/nir1LocalGenerationApi.test.ts
+      - src/features/chat/nir1/nir1LocalGenerationHosts.test.tsx
+      - src/features/chat/nir1/nir1LocalGenerationMountPoints.static.test.ts
+      - src/features/chat/nir1/nir1LocalGenerationStore.test.ts
+      - src/features/chat/nir1/nir1LocalGenerationApi.held.test.ts
+      - src/features/chat/nir1/nir1LocalPolicyGate.test.ts
+      - src/features/chat/nir1/nir1LocalRoutePreview.test.ts
+      - src/features/chat/components/ChatInput.editClosed.test.tsx
+      - src/features/chat/components/ChatInput.nonSceneEdit.test.tsx
+      - src/features/chat/useChatMessageActions.editClosed.test.tsx
+      - src/features/chat/useChatMessageActions.nonSceneEdit.test.tsx
+      - src/features/chat/useChatMessageActions.record.test.ts
+      - src/features/concurrency/externalWriteFeed.test.ts
+      - src/features/editor/document/sceneSidecars.test.ts
+      - src/features/editor/editorStore.test.ts
+      - src/features/foreshadow/foreshadowStore.revisionRefusal.test.ts
+      - src/features/foreshadow/foreshadowStore.test.ts
+      - src/features/import/chatImportNotice.enabled.test.ts
+      - src/features/import/importChat.restricted.test.ts
+      - src/features/map/hooks/useMapPositionPersistence.test.ts
+      - src/features/map/mapApi.test.ts
+      - src/features/map/restrictedGenericSqlT.test.ts
+      - src/features/post-effect/lensStore.d2a.test.ts
+      - src/features/profile-egress/ProfileEgressChatClosureProbe.test.tsx
+      - src/features/prompt-library/api.test.ts
+      - src/features/revision/api.createRevision.test.ts
+      - src/features/revision/autoRevisionScheduler.test.ts
+      - src/features/revision/projectSnapshotApi.revisionRefusal.test.ts
+      - src/features/settings/categories/OpenaiCompatibleEndpointsManager.test.tsx
+      - src/features/sticky/stickyDraftController.w1.test.ts
+      - src/features/trash-bin/trashBinStore.idempotency.test.ts
+      - src/features/vivliostyle/VivliostyleExportSection.test.tsx
+      - src/lib/d2aFailureText.test.ts
+      - src/lib/debugLog.test.ts
+      - src/lib/typedWriters.test.ts
+      - src/lib/d2aRestrictedGenericSql.testSupport.ts
+      - src/lib/profileEgressStatus.electron.test.ts
+      - src/features/profile-egress/profileActivationAvailability.test.ts
+      - src/features/profile-egress/profileActivationMountPoints.static.test.ts
+      - src/features/profile-egress/ProfileActivationRequest.test.tsx
+      - src/features/profile-egress/ProfileEgressStatusIndicator.test.tsx
+      - src/features/profile-egress/ProfileEgressStatusSlot.test.tsx
+      - src/features/profile-egress/profileEgressAiStop.test.ts
+      - src/features/chat/ChatPanel.test.tsx
+      - src/features/chat/cliApi.test.ts
+      - src/features/chat/codexAppApi.test.ts
+      - src/features/settings/categories/DataCategory.test.tsx
+      - vitest.electron-native.config.ts
+      - electron/native/grimodex-node/test/egress-closure.test.mjs
+      - electron/native/grimodex-node/test/own-data-read.test.mjs
+      - electron/native/grimodex-node/test/main-pipeline-specs.test.mjs
+      - electron/native/grimodex-node/test/nir1-publication.test.mjs
+      - electron/native/grimodex-node/test/profile-egress.test.mjs
+      - src-tauri/crates/grimodex-license/tests/restricted.rs
+      - src/features/license/store.test.ts
       - electron/main/narrativeMaintenanceDelivery.test.ts
       - electron/main/workspaceLifecycleView.test.ts
       - scripts/quality/validate-lifecycle-contract.mjs
@@ -375,6 +784,45 @@ requirements:
     implementedBy:
       - evals/nir1-g01/fixture.v1.json
       - src/features/related-scenes/nir1G01Feasibility.test.ts
+      - src/features/related-scenes/nir1GraphAvailability.ts
+      - src/features/related-scenes/nir1GraphSeed.ts
+      - src/features/related-scenes/nir1GraphFusion.ts
+      - src/features/related-scenes/Nir1GraphRelatedScenes.tsx
+      - src/features/related-scenes/nir1EvidenceConsume.ts
+      - src/features/narrative-semantic-core/nir1GraphApi.ts
+      - evals/nir1-graph/manifest.v1.json
+      - evals/nir1-graph/schema.v1.json
+      - evals/nir1-graph/g02-directed-relation.v1.json
+      - evals/nir1-graph/g03-bounded-two-hop.v1.json
+      - evals/nir1-graph/g04-scope-exact-unknown.v1.json
+      - evals/nir1-graph/g04-scope-exact-unknown.v2.json
+      - evals/nir1-graph/g05-current-revision-freshness.v1.json
+      - evals/nir1-graph/g06-evidence-anchor-path.v1.json
+      - evals/nir1-graph/g07-reading-before-reveal.v1.json
+      - evals/nir1-graph/g08-graph-index-fallback.v1.json
+      - evals/nir1-graph/independent-expectation-review.v1.json
+      - evals/nir1-graph/freeze.v1.json
+      - evals/nir1-graph/freeze.v2.json
+      - scripts/quality/nir1-graph/contract.mjs
+      - scripts/quality/nir1-graph/porter.mjs
+      - evals/nir1-g01/setup-addendum.v1.json
+      - evals/nir1-g01/setup-addendum.v2.json
+      - evals/nir1-g01/setup-addendum.v3.json
+      - evals/nir1-graph/declaration-addendum.v1.json
+      - evals/nir1-graph/declaration-addendum.v2.json
+      - evals/nir1-graph/observation-prep.v1.json
+      - evals/nir1-graph/trace-editing.v1.json
+      - evals/nir1-graph/trace-browsing.v1.json
+      - evals/nir1-graph/observation-prep-author-declaration.v1.json
+      - scripts/quality/nir1-graph-eval/procedure/k64-procedure.draft-2.json
+      - scripts/quality/nir1-graph-eval/procedure/k64-procedure.v1.json
+      - evals/nir1-graph/observation-prep-freeze.v1.json
+      - scripts/quality/nir1-graph-eval/procedure/k64-procedure.draft-3.json
+      - scripts/quality/nir1-graph-eval/procedure/k64-procedure.v2.json
+      - scripts/quality/nir1-graph/observation-prep.mjs
+      - evals/nir1-graph/seed-pin-addendum.v1.json
+      - evals/nir1-graph/seed-pin-addendum.v2.json
+      - scripts/quality/nir1-graph/seed-pin-addendum.mjs
       - test-fixtures/nir1-df06-plain-chat.json
       - src/prompts/ja/chatSystem.ts
       - src/prompts/ja/chatSystemBase.txt
@@ -390,6 +838,7 @@ requirements:
       - evals/nir1-retrieval/corpus.json
       - scripts/quality/nir1-retrieval/contract.mjs
       - scripts/quality/nir1-retrieval/standard-build.mjs
+      - scripts/quality/nir1-retrieval/standard-build-receipt.mjs
       - scripts/quality/nir1-retrieval/paired.mjs
       - scripts/quality/nir1-retrieval/renderer.ts
       - scripts/quality/run-nir1-retrieval.mjs
@@ -403,13 +852,50 @@ requirements:
       - src/features/chat/semanticRerankerShadow.ts
       - scripts/quality/validate-retrieval-fixtures.mjs
       - evals/nir1-packing/fixtures.json
+      - evals/nir1-packing/final-request.v1.json
+      - evals/nir1-packing/final-request.freeze.v1.json
+      - evals/nir1-packing/final-request.expectation-review.v1.json
+      - evals/nir1-packing/final-request.v2.json
+      - evals/nir1-packing/final-request.freeze.v2.json
+      - evals/nir1-packing/final-request.expectation-review.v2.json
+      - evals/nir1-packing/final-request-baseline-parity.v1.json
+      - evals/nir1-packing/final-request-create-session-statement.v1.json
+      - scripts/quality/nir1-packing/final-request/contract.mjs
+      - scripts/quality/nir1-packing/final-request/receipt.mjs
+      - scripts/quality/nir1-packing/final-request/payload.mjs
+      - scripts/quality/nir1-packing/final-request/scorer.mjs
+      - scripts/quality/nir1-packing/final-request/runner.mjs
+      - scripts/quality/nir1-packing/final-request/architecture.mjs
+      - scripts/quality/nir1-packing/final-request/synthetic.mjs
+      - scripts/quality/nir1-packing/final-request/fixture-derive.mjs
+      - scripts/quality/nir1-packing/final-request/fixture-derive.v2.mjs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/mod.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/baseline.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/capture.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/receipt.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/mod.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/fixture.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/freeze.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/output.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/run.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/statement.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/workspace.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/mechanics-fixture.json
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_packing/final_request_eval.rs
+      - electron/scripts/verify-release-native.mjs
       - scripts/quality/nir1-packing/contract.mjs
       - scripts/quality/nir1-packing/runner.mjs
       - scripts/quality/nir1-packing/scorer.mjs
       - src/features/ai-context/nir1Packing.ts
       - electron/native/grimodex-node/src/nir1_prepared_request.rs
+      - electron/native/grimodex-node/src/nir1_graph_dfinal.rs
       - src-tauri/crates/grimodex-core/src/narrative_nir1.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_packing.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_packing/graph_candidates.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_context.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_requalification.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_budget.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_adoption.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/retrieval_admission.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/retrieval_admission/types.rs
       - experiments/lfm25-encoder-phase0/data/public/gate2/chunk-qrels.json
@@ -427,6 +913,16 @@ requirements:
     lightTests:
       - src/features/related-scenes/nir1G01Feasibility.test.ts
       - src/features/related-scenes/nir1RelatedScenesFusion.test.ts
+      - src/features/related-scenes/nir1GraphAvailability.test.ts
+      - src/features/related-scenes/nir1GraphSeed.test.ts
+      - src/features/related-scenes/nir1GraphFusion.test.ts
+      - src/features/related-scenes/Nir1GraphRelatedScenes.test.tsx
+      - src/features/related-scenes/RelatedScenesSection.graph.default.test.tsx
+      - src/features/related-scenes/useNir1EvidenceNavigation.graphOnly.test.tsx
+      - src/features/narrative-semantic-core/nir1GraphApi.test.ts
+      - scripts/quality/nir1-graph/contract.test.mjs
+      - scripts/quality/nir1-graph/observation-prep.test.mjs
+      - scripts/quality/nir1-graph/seed-pin-addendum.test.mjs
       - scripts/quality/nir1-retrieval/contract.test.mjs
       - scripts/quality/nir1-retrieval/standard-build.test.mjs
       - scripts/quality/nir1-retrieval/candidate-policy.test.mjs
@@ -442,10 +938,35 @@ requirements:
       - scripts/quality/nir1-packing/contract.test.mjs
       - scripts/quality/nir1-packing/runner.test.mjs
       - scripts/quality/nir1-packing/scorer.test.mjs
+      - scripts/quality/nir1-packing/final-request/contract.test.mjs
+      - scripts/quality/nir1-packing/final-request/receipt.test.mjs
+      - scripts/quality/nir1-packing/final-request/payload.test.mjs
+      - scripts/quality/nir1-packing/final-request/fixture.test.mjs
+      - scripts/quality/nir1-packing/final-request/fixture.v2.test.mjs
+      - scripts/quality/nir1-packing/final-request/scorer.test.mjs
+      - scripts/quality/nir1-packing/final-request/architecture.test.mjs
+      - scripts/quality/nir1-packing/final-request/runner.test.mjs
+      - src/features/ai-context/nir1PackingBaselineParity.test.ts
+      - src/features/chat/chatApi.createSessionStatement.test.ts
+      - electron/native/grimodex-node/src/nir1_final_request_eval/tests.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/tests.rs
       - src/features/ai-context/nir1Packing.test.ts
       - src/features/ai-context/finalizeTurnPayload.test.ts
       - electron/native/grimodex-node/src/nir1_prepared_request.rs
+      - electron/native/grimodex-node/src/nir1_graph_dfinal_tests.rs
+      - electron/native/grimodex-node/src/nir1_graph_reach_tests.rs
+      - electron/native/grimodex-node/src/nir1_history_turns_tests.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_packing_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_packing_session_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_packing_graph_input_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_context.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_requalification.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_budget.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_adoption.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_budget_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_adoption_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_adoption_session_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_packing_session_tests.rs
       - src-tauri/crates/grimodex-core/tests/narrative_nir1.rs
       - src-tauri/crates/grimodex-db/tests/narrative_nir1_retrieval_admission.rs
       - experiments/lfm25-encoder-phase0/tests/test_reranker_gate2.py
@@ -465,6 +986,7 @@ requirements:
       - eval-ground-get-scene
       - eval-ground-foreshadow
       - eval-tool-research
+      - eval-ground-app-help-absent
   - id: GDX-ARTIFACT-001
     title: Structured and generated outputs pass schema and provenance validation.
     definedIn: policies/quality/iron-laws.md#GDX-ARTIFACT-001
@@ -479,19 +1001,53 @@ requirements:
       - src/prompts/ja/chatSystemDataBoundaryReminder.txt
       - electron/native/grimodex-node/src/nir1_prepared_request.rs
       - src-tauri/crates/grimodex-db/src/nir1_generation.rs
+      - src-tauri/crates/grimodex-db/src/nir1_generation/history_context.rs
+      - src-tauri/crates/grimodex-db/src/nir1_generation/history_reads.rs
       - electron/native/grimodex-node/src/nir1_generation.rs
       - src-tauri/crates/grimodex-db/src/nir1_generation_history.rs
+      - src-tauri/crates/grimodex-db/src/nir1_generation_history/generation_storage_adapter/session_run.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/candidates.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/input.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scenes.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/memory.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/c_query_worker.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/worker_frame.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure/body.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure/click.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure/counters.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure/eligible.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure/judge.rs
+      - src-tauri/crates/grimodex-db/src/bin/nir1-c-query-worker.rs
+      - src-tauri/crates/grimodex-db/src/bin/support/c_query_fixed_allocator.rs
       - policies/narrative/narrative-artifact-authority.json
       - policies/narrative/schemas/narrative-artifact-authority.schema.json
       - policies/narrative/fixtures/artifact-authority.json
       - scripts/quality/validate-semantic-core-boundary.mjs
       - .agents/skills/adversarial-review/SKILL.md
       - src/features/chat/agent/toolExecutors.ts
+      - electron/shared/readDomain/core/readExecutors.ts
+      - electron/shared/readDomain/core/treeReadTools.ts
+      - electron/shared/readDomain/core/plotThreadTools.ts
+      - electron/shared/readDomain/core/codexTagTools.ts
+      - electron/shared/readDomain/core/searchTools.ts
+      - electron/shared/readDomain/core/searchHelpers.ts
+      - electron/shared/readDomain/core/foreshadowTools.ts
+      - electron/shared/readDomain/features/foreshadow/readRows.ts
+      - electron/shared/readDomain/core/chronicleTools.ts
+      - electron/shared/readDomain/core/chronicleSearchTools.ts
+      - electron/shared/readDomain/core/chronicleReadExecutors.ts
+      - electron/shared/readDomain/core/codexTools.ts
+      - electron/shared/readDomain/core/codexReadExecutors.ts
+      - electron/shared/readDomain/core/codexEntryTools.ts
+      - electron/shared/readDomain/core/codexEntryExecutors.ts
+      - electron/shared/readDomain/core/sharedLoader.ts
+      - electron/shared/readDomain/features/chronicle/readRows.ts
+      - electron/shared/readDomain/core/sceneBody.ts
+      - electron/shared/readDomain/core/readContext.ts
+      - electron/shared/readDomain/core/readDb.ts
+      - electron/shared/readDomain/core/toolResult.ts
       - src/features/chat/agent/chronicleWriteTools.ts
       - src/features/post-effect/api.ts
       - src/features/post-effect/canonicalize.ts
@@ -522,6 +1078,10 @@ requirements:
       - src-tauri/crates/grimodex-core/tests/narrative_nir1.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_entity_relation.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_packing.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_context.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_requalification.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_budget.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_adoption.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/retrieval_admission.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/retrieval_admission/types.rs
       - src-tauri/crates/grimodex-db/tests/narrative_nir1_retrieval_admission.rs
@@ -529,12 +1089,29 @@ requirements:
       - scripts/quality/nir1-retrieval/standard-build.test.mjs
       - src-tauri/crates/grimodex-core/tests/narrative_nir1_receipt.rs
       - src-tauri/crates/grimodex-db/src/nir1_generation/tests.rs
+      - src-tauri/crates/grimodex-db/src/nir1_generation/history_context.rs
+      - src-tauri/crates/grimodex-db/src/nir1_generation/history_reads.rs
       - electron/native/grimodex-node/src/nir1_generation.rs
       - electron/native/grimodex-node/src/nir1_prepared_request.rs
+      - electron/native/grimodex-node/src/nir1_history_turns_tests.rs
       - src-tauri/crates/grimodex-db/src/nir1_generation_history.rs
+      - src-tauri/crates/grimodex-db/src/nir1_generation_history/generation_storage_adapter/session_run.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/tests.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/oracle_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure/tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure/body_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure/invalidation_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure/exit_tests.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_packing_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_packing_session_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_context.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_requalification.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_budget.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_adoption.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_budget_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_adoption_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_adoption_session_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_packing_session_tests.rs
       - scripts/quality/validate-semantic-core-boundary.test.mjs
       - scripts/quality/quality-workflow.test.mjs
       - src/features/chat/agent/toolExecutors.test.ts
@@ -560,7 +1137,11 @@ requirements:
       - electron/shared/nir1EntityRelationIpcContract.test.ts
       - electron/shared/nir1GraphIpcContract.test.ts
       - src/features/narrative-semantic-core/nir1PackingApi.test.ts
+      - scripts/chronicle-extraction-product-journey.test.mjs
+      - scripts/chronicle-edited-apply-product-journey.test.mjs
+      - scripts/chronicle-current-scene-product-journey.test.mjs
       - scripts/codex-entity-relation-product-journey.test.mjs
+      - scripts/nir1-scene-scope-projection-product-journey.test.mjs
       - scripts/quality/nir1-packing/contract.test.mjs
       - scripts/quality/nir1-packing/runner.test.mjs
       - scripts/quality/nir1-packing/scorer.test.mjs
@@ -660,6 +1241,7 @@ requirements:
       - src/application/narrative-extraction/aiTasks/runObservationExtractionTask.ts
       - src/application/narrative-extraction/extractionCoordinator.ts
       - src/features/chronicle/extraction/schemas.ts
+      - docs/plans/nir-extraction-artifact-contract.md
       - src/features/narrative-extraction/evidence/resolveEvidence.ts
       - src/features/narrative-extraction/eval/fixtureSnapshot.ts
       - src/features/narrative-extraction/eval/caseSchema.ts
@@ -693,6 +1275,7 @@ requirements:
       - src/application/narrative-extraction/aiTasks/runStructuredRepairTask.test.ts
       - src/application/narrative-extraction/extractionCoordinator.test.ts
       - src/application/narrative-extraction/extractionCoordinator.citation.test.ts
+      - src/features/chronicle/extraction/extractionArtifactContract.test.ts
       - src/features/narrative-extraction/eval/observationAdapter.citation.test.ts
       - src/features/narrative-extraction/eval/productionChronicleAdapter.citation.test.ts
       - src/features/narrative-extraction/evidence/resolveEvidence.test.ts
@@ -721,6 +1304,7 @@ requirements:
     implementedBy:
       - src/features/narrative-extraction/ir/inferences/eventHypothesis.ts
       - src/features/chronicle/extraction/eventSynthesis.ts
+      - src/application/narrative-extraction/aiTasks/runEventSynthesisTask.ts
       - src/features/chronicle/extraction/proposalPlanner.ts
       - src/application/narrative-extraction/extractionCoordinator.ts
       - src/features/narrative-extraction/ir/observations/eventOccurrence.ts
@@ -737,6 +1321,7 @@ requirements:
       - src/features/narrative-extraction/eval/productionChronicleCapabilities.ts
       - src/features/narrative-extraction/eval/chronicle015Reference.ts
       - docs/plans/chronicle-evaluation-contract-v2.md
+      - docs/plans/nir-extraction-artifact-contract.md
       - evals/narrative/contracts/chronicle-v2/actual-gate-collapse.json
       - evals/narrative/contracts/chronicle-v2/contract.schema.json
       - src/features/narrative-extraction/eval/chronicleV2Contract.ts
@@ -755,9 +1340,12 @@ requirements:
       - evals/narrative/reference-predictions/chronicle-015-v1/README.md
     lightTests:
       - src/features/chronicle/extraction/eventSynthesis.test.ts
+      - src/application/narrative-extraction/aiTasks/runStructuredRepairTask.test.ts
+      - src/application/narrative-extraction/extractionCoordinator.test.ts
       - src/features/chronicle/extraction/proposalPlanner.test.ts
       - src/application/narrative-extraction/aiTasks/citationIdObservation.test.ts
       - src/features/chronicle/extraction/observationMerger.test.ts
+      - src/features/chronicle/extraction/extractionArtifactContract.test.ts
       - src/features/narrative-extraction/eval/scorer.test.ts
       - src/features/narrative-extraction/eval/legacyChronicleAdapter.test.ts
       - src/features/narrative-extraction/eval/corpusContract.test.ts
@@ -784,14 +1372,31 @@ requirements:
       - src-tauri/crates/grimodex-core/src/narrative_nir1_receipt.rs
       - src-tauri/crates/grimodex-core/src/lib.rs
       - src-tauri/crates/grimodex-db/src/nir1_generation.rs
+      - src-tauri/crates/grimodex-db/src/nir1_generation/history_context.rs
+      - src-tauri/crates/grimodex-db/src/nir1_generation/history_reads.rs
       - electron/native/grimodex-node/src/nir1_generation.rs
       - src-tauri/crates/grimodex-db/src/nir1_generation_history.rs
+      - src-tauri/crates/grimodex-db/src/nir1_generation_history/generation_storage_adapter/session_run.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/candidates.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/input.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scenes.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/memory.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/c_query_worker.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/worker_frame.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure/body.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure/click.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure/counters.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure/eligible.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure/judge.rs
+      - src-tauri/crates/grimodex-db/src/bin/nir1-c-query-worker.rs
+      - src-tauri/crates/grimodex-db/src/bin/support/c_query_fixed_allocator.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_packing.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_context.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_requalification.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_budget.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_adoption.rs
       - docs/adr/005-narrative-semantic-core-boundary.md
       - docs/adr/006-narrative-mutation-authority-routes.md
       - docs/adr/009-narrative-scope-relation-contract.md
@@ -810,6 +1415,7 @@ requirements:
       - policies/narrative/narrative-scope-relation-contract.json
       - policies/narrative/narrative-dependency-role-registry.json
       - policies/narrative/narrative-dependency-producer-registry.json
+      - policies/narrative/narrative-object-identity-declarations.json
       - policies/narrative/fixtures/dependency-role-contract.json
       - policies/narrative/fixtures/canonical-json-number-parity.json
       - policies/narrative/fixtures/narrative-ir/scope-authority-basis-v2.json
@@ -823,6 +1429,7 @@ requirements:
       - policies/narrative/schemas/narrative-scope-authority-basis-v2.schema.json
       - policies/narrative/schemas/narrative-dependency-role-registry.schema.json
       - policies/narrative/schemas/narrative-dependency-producer-registry.schema.json
+      - policies/narrative/schemas/narrative-object-identity-declarations.schema.json
       - policies/narrative/schemas/narrative-artifact-authority.schema.json
       - policies/narrative/schemas/narrative-ir-contract.schema.json
       - policies/narrative/schemas/narrative-finding-contract.schema.json
@@ -859,6 +1466,7 @@ requirements:
       - docs/plans/narrative-c2zc-canonical-cutover-impact-matrix.md
       - docs/plans/narrative-semantic-core-roadmap.md
       - docs/plans/nir1-l6-l9-execution-plan.md
+      - docs/plans/nir1-post-b-execution-plan.md
       - docs/plans/nir0-d2-impact-matrix.md
       - docs/certification/nir0/NIR0-CERT.md
       - scripts/c2zc-product-journeys.test.mjs
@@ -899,8 +1507,10 @@ requirements:
       - electron/main/narrativeMaintenance.review-fixes.test.ts
       - electron/main/narrativeMaintenance.reacceptance.test.ts
       - electron/main/narrativeMaintenance.reacceptance.wire.test.ts
+      - electron/main/narrativeMaintenance.preemptBackoff.test.ts
       - electron/main/narrativeMaintenance.wiring.test.ts
       - electron/main/narrativeMaintenance.electronRoute.test.ts
+      - electron/main/narrativeMaintenance.wakeOrigin.test.ts
       - electron/main/narrativeMaintenanceBootstrap.ts
       - electron/main/narrativeMaintenanceBootstrap.test.ts
       - electron/main/narrativeMaintenanceCiSeam.ts
@@ -909,6 +1519,8 @@ requirements:
       - electron/main/narrativeMaintenanceShutdown.test.ts
       - electron/main/narrativeMaintenanceTriggers.ts
       - electron/main/narrativeMaintenanceTriggers.test.ts
+      - electron/main/narrativeMaintenanceTriggers.stall.test.ts
+      - electron/main/narrativeMaintenanceTriggers.graphDemand.test.ts
       - electron/main/foregroundBarrierRelease.test.ts
       - scripts/quality/validate-execution-state-authority.mjs
       - src/features/codex/CodexEntityRelationReviewDialog.tsx
@@ -936,21 +1548,46 @@ requirements:
       - electron/shared/nir1EntityRelationIpcContract.test.ts
       - src-tauri/crates/grimodex-core/src/narrative_nir1.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_entity_relation.rs
+      - electron/scripts/chronicle-extraction-product-journey.mjs
+      - electron/scripts/chronicle-edited-apply-product-journey.mjs
+      - electron/scripts/chronicle-current-scene-product-journey.mjs
       - electron/scripts/codex-entity-relation-product-journey.mjs
+      - electron/scripts/nir1-scene-scope-projection-product-journey.mjs
       - electron/scripts/product-journey-catalog.mjs
       - electron/scripts/product-journey-shards.mjs
       - electron/scripts/product-journeys.mjs
+      - scripts/chronicle-extraction-product-journey.test.mjs
+      - scripts/chronicle-edited-apply-product-journey.test.mjs
+      - scripts/chronicle-current-scene-product-journey.test.mjs
       - scripts/codex-entity-relation-product-journey.test.mjs
+      - scripts/nir1-scene-scope-projection-product-journey.test.mjs
       - scripts/product-journey-backlog.test.mjs
       - scripts/product-journey-impact.test.mjs
     lightTests:
       - src-tauri/crates/grimodex-core/tests/narrative_nir1_receipt.rs
       - src-tauri/crates/grimodex-db/src/nir1_generation/tests.rs
+      - src-tauri/crates/grimodex-db/src/nir1_generation/history_context.rs
+      - src-tauri/crates/grimodex-db/src/nir1_generation/history_reads.rs
       - electron/native/grimodex-node/src/nir1_generation.rs
       - src-tauri/crates/grimodex-db/src/nir1_generation_history.rs
+      - src-tauri/crates/grimodex-db/src/nir1_generation_history/generation_storage_adapter/session_run.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/tests.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/oracle_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure/tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure/body_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure/invalidation_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph/scene_disclosure/exit_tests.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_packing_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_packing_session_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_context.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_requalification.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_budget.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_adoption.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_budget_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_adoption_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_adoption_session_tests.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_history_packing_session_tests.rs
+      - electron/native/grimodex-node/src/nir1_history_turns_tests.rs
       - scripts/quality/validate-semantic-core-boundary.test.mjs
       - scripts/quality/validate-narrative-ir-contract.test.mjs
       - scripts/quality/nir1-packing/contract.test.mjs
@@ -1017,7 +1654,11 @@ requirements:
       - electron/shared/nir1EntityRelationIpcContract.test.ts
       - electron/shared/nir1GraphIpcContract.test.ts
       - electron/scripts/product-journey-shards.test.mjs
+      - scripts/chronicle-extraction-product-journey.test.mjs
+      - scripts/chronicle-edited-apply-product-journey.test.mjs
+      - scripts/chronicle-current-scene-product-journey.test.mjs
       - scripts/codex-entity-relation-product-journey.test.mjs
+      - scripts/nir1-scene-scope-projection-product-journey.test.mjs
     heavyTests:
       # Focused Native activation denial is separate from the Light suite.
       - electron/native/grimodex-node/src/nir1_graph_activation_tests.rs
@@ -1041,6 +1682,7 @@ requirements:
       - src/features/narrative-extraction/eval/chronicleV2Evaluator.ts
       - src/features/narrative-extraction/eval/chronicleV2Diagnostics.ts
       - src/features/narrative-extraction/eval/chronicleLlmJudgeOffline.ts
+      - evals/nir1-graph/manifest.v1.json
     lightTests:
       - src/features/narrative-extraction/eval/caseSchema.test.ts
       - src/features/narrative-extraction/eval/scorer.test.ts
@@ -1050,6 +1692,7 @@ requirements:
       - src/features/narrative-extraction/eval/chronicleV2Alignment.test.ts
       - src/features/narrative-extraction/eval/chronicleV2Evaluator.test.ts
       - src/features/narrative-extraction/eval/chronicleV2Diagnostics.test.ts
+      - scripts/quality/nir1-graph/contract.test.mjs
     heavyTests:
       - src/features/narrative-extraction/eval/chronicleLegacy.live.test.ts
       - src/features/narrative-extraction/eval/chronicleProduction.live.test.ts
@@ -1066,6 +1709,7 @@ requirements:
       - src/features/codex/details/presetSemanticBindings.ts
       - src/features/codex/detailPresets.ts
       - src/db/schema.ts
+      - electron/shared/readDomain/db/schema.ts
       - src-tauri/crates/grimodex-db/src/migrate.rs
       - src-tauri/crates/grimodex-db/src/project_snapshots.rs
       - src/features/revision/projectSnapshotApi.ts
@@ -1115,6 +1759,9 @@ requirements:
       - src/features/revision/projectSnapshotNative.ts
       - src/features/revision/projectSnapshotScopes.ts
       - src/db/schema.ts
+      - electron/shared/readDomain/db/schema.ts
+      - electron/shared/readDomain/features/narrative-extraction/temporal/types.ts
+      - electron/shared/readDomain/features/chronicle/eventRows.ts
       - src/lib/browser-mock.ts
       - src-tauri/crates/grimodex-core/src/workspace_schema.rs
       - src-tauri/crates/grimodex-db/src/migrate.rs
@@ -1155,7 +1802,112 @@ requirements:
       - evals/qualifications/live-models.yaml
       - evals/fixtures/routing.yaml
       - evals/nir1-packing/fixtures.json
+      - evals/nir1-packing/final-request.v1.json
+      - evals/nir1-packing/final-request.freeze.v1.json
+      - evals/nir1-packing/final-request.expectation-review.v1.json
+      - evals/nir1-packing/final-request.v2.json
+      - evals/nir1-packing/final-request.freeze.v2.json
+      - evals/nir1-packing/final-request.expectation-review.v2.json
+      - evals/nir1-packing/final-request-baseline-parity.v1.json
+      - evals/nir1-packing/final-request-create-session-statement.v1.json
+      - scripts/quality/nir1-packing/final-request/contract.mjs
+      - scripts/quality/nir1-packing/final-request/receipt.mjs
+      - scripts/quality/nir1-packing/final-request/payload.mjs
+      - scripts/quality/nir1-packing/final-request/scorer.mjs
+      - scripts/quality/nir1-packing/final-request/runner.mjs
+      - scripts/quality/nir1-packing/final-request/architecture.mjs
+      - scripts/quality/nir1-packing/final-request/synthetic.mjs
+      - scripts/quality/nir1-packing/final-request/fixture-derive.mjs
+      - scripts/quality/nir1-packing/final-request/fixture-derive.v2.mjs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/mod.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/baseline.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/capture.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/receipt.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/mod.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/fixture.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/freeze.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/output.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/run.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/statement.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/workspace.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/mechanics-fixture.json
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_packing/final_request_eval.rs
+      - electron/scripts/verify-release-native.mjs
+      - electron/native/grimodex-node/src/nir1_graph_eval/mod.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph_eval.rs
+      - scripts/quality/nir1-graph-eval/native-architecture.mjs
+      - scripts/quality/nir1-graph-eval/eval-native-build.mjs
       - scripts/quality/nir1-packing/runner.mjs
+      - evals/nir1-graph/manifest.v1.json
+      - scripts/quality/nir1-graph/contract.mjs
+      - scripts/quality/nir1-graph-eval/constants.mjs
+      - scripts/quality/nir1-graph-eval/availability.mjs
+      - scripts/quality/nir1-graph-eval/followup.mjs
+      - scripts/quality/nir1-graph-eval/join.mjs
+      - scripts/quality/nir1-graph-eval/stats.mjs
+      - scripts/quality/nir1-graph-eval/admission-facts.mjs
+      - scripts/quality/nir1-graph-eval/receipt.mjs
+      - scripts/quality/nir1-graph-eval/outcome.mjs
+      - scripts/quality/nir1-graph-eval/admission.mjs
+      - scripts/quality/nir1-graph-eval/test-support.mjs
+      - scripts/quality/nir1-graph-eval/native-sample.mjs
+      - scripts/quality/nir1-graph-eval/egress.mjs
+      - scripts/quality/nir1-graph-eval/renderer-build.mjs
+      - scripts/quality/nir1-graph-eval/observer-core.mjs
+      - scripts/quality/nir1-graph-eval/electron-observer.entry.mjs
+      - scripts/quality/nir1-graph-eval/launcher.mjs
+      - scripts/quality/nir1-graph-eval/smoke.mjs
+      - scripts/quality/nir1-graph-eval/renderer/nir1GraphAvailability.eval.ts
+      - scripts/quality/nir1-graph-eval/renderer/smoke.ts
+      - scripts/quality/nir1-graph-eval/dev-fixture.mjs
+      - scripts/quality/nir1-graph-eval/dev-fixtures/dev-lantern.v1.json
+      - scripts/quality/nir1-graph-eval/workspace-db.mjs
+      - scripts/quality/nir1-graph-eval/window.mjs
+      - scripts/quality/nir1-graph-eval/session.mjs
+      - scripts/quality/nir1-graph-eval/run-sample.mjs
+      - scripts/quality/nir1-graph-eval/renderer/cp4-harness.ts
+      - scripts/quality/nir1-graph-eval/renderer/nir1RelatedScenesApi.timing.ts
+      - scripts/quality/nir1-graph-eval/procedure-file.mjs
+      - scripts/quality/nir1-graph-eval/procedure/k64-procedure.draft-1.json
+      - scripts/quality/nir1-graph-eval/procedure/k64-procedure.draft-3.json
+      - scripts/quality/nir1-graph-eval/seed-pin.mjs
+      - scripts/quality/nir1-graph-eval/setup-receipt.mjs
+      - scripts/quality/nir1-graph-eval/frozen-setup-plan.mjs
+      - scripts/quality/nir1-graph-eval/frozen-setup-driver.mjs
+      - scripts/quality/nir1-graph-eval/r5-check-runner.mjs
+      - scripts/quality/nir1-graph-eval/setup-main-build.mjs
+      - scripts/quality/nir1-graph-eval/dev-fixtures/dev-harbor-graph-case.v1.json
+      - scripts/quality/nir1-graph-eval/dev-fixtures/dev-harbor-type-edit.v1.json
+      - scripts/quality/nir1-graph-eval/dev-fixtures/dev-g05-shape.v1.json
+      - scripts/quality/nir1-graph-eval/dev-fixtures/dev-shape-g01.v1.json
+      - scripts/quality/nir1-graph-eval/dev-fixtures/dev-shape-g03.v1.json
+      - scripts/quality/nir1-graph-eval/dev-fixtures/dev-shape-g04.v1.json
+      - scripts/quality/nir1-graph-eval/dev-fixtures/dev-shape-g06.v1.json
+      - scripts/quality/nir1-graph-eval/dev-fixtures/dev-shape-g07.v1.json
+      - scripts/quality/nir1-graph-eval/dev-shape-fixture.mjs
+      - scripts/quality/nir1-graph-eval/keep-test.mjs
+      - scripts/quality/nir1-graph-eval/signal-cleanup.mjs
+      - scripts/quality/nir1-graph-eval/k64-record.mjs
+      - scripts/quality/nir1-graph-eval/q4.mjs
+      - scripts/quality/nir1-graph-eval/renderer/cp4-k64-probe.tsx
+      - scripts/quality/nir1-graph-eval/renderer/fetchRelatedScenes.timing.ts
+      - scripts/quality/nir1-graph-eval/trace-record.mjs
+      - scripts/quality/nir1-graph-eval/trace-runner.mjs
+      - scripts/quality/nir1-graph-eval/build-receipt-check.mjs
+      - scripts/quality/nir1-graph-eval/trace-seal.mjs
+      - scripts/quality/nir1-graph-eval/renderer/trace-cycle.ts
+      - scripts/quality/nir1-graph-eval/renderer/cp4-trace-probe.tsx
+      - scripts/quality/nir1-graph-eval/frozen-diagnostics.mjs
+      - scripts/quality/nir1-graph-eval/trace-frozen.mjs
+      - scripts/quality/nir1-graph-eval/diagnostic-runner.mjs
+      - scripts/quality/nir1-graph-eval/g01-negatives.mjs
+      - scripts/quality/nir1-graph-eval/renderer/cp4-diagnostic-probe.ts
+      - scripts/quality/nir1-graph-eval/g01-negative-preview.mjs
+      - scripts/quality/nir1-graph-eval/g01-negative-run.mjs
+      - scripts/quality/nir1-graph-eval/frozen-k64-admission.mjs
+      - scripts/quality/nir1-graph-eval/frozen-k64-plan.mjs
+      - scripts/quality/nir1-graph-eval/frozen-k64-run.mjs
+      - scripts/quality/nir1-graph-eval/material-revision.mjs
       - experiments/lfm25-encoder-phase0/grimodex_lfm_eval/shadow_corpus.py
       - experiments/lfm25-encoder-phase0/grimodex_lfm_eval/impact_gate4.py
       - experiments/lfm25-encoder-phase0/IMPACT_GATE4_PROTOCOL.md
@@ -1173,12 +1925,74 @@ requirements:
       - src-tauri/crates/grimodex-db/tests/nir1_capacity_boundaries.rs
       - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_capacity_fixtures.rs
       - src-tauri/crates/grimodex-db/tests/nir1_capacity_binary.rs
+      - src-tauri/crates/grimodex-db/src/bin/nir1-c-query-memory.rs
+      - src-tauri/crates/grimodex-db/src/bin/nir1-c-query-linux-probe.rs
+      - src-tauri/crates/grimodex-db/src/bin/support/c_query_allocation_cases.rs
+      - src-tauri/crates/grimodex-db/src/bin/support/c_query_allocator.rs
+      - src-tauri/crates/grimodex-db/src/bin/support/c_query_probe_frame.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph_memory_diagnostics.rs
+      - scripts/quality/nir1-c-query-linux-host-smoke.py
     lightTests:
       - scripts/quality/quality-workflow.test.mjs
       - scripts/quality/eval-fixtures.test.mjs
       - scripts/quality/nir1-packing/contract.test.mjs
       - scripts/quality/nir1-packing/runner.test.mjs
       - scripts/quality/nir1-packing/scorer.test.mjs
+      - scripts/quality/nir1-packing/final-request/contract.test.mjs
+      - scripts/quality/nir1-packing/final-request/receipt.test.mjs
+      - scripts/quality/nir1-packing/final-request/payload.test.mjs
+      - scripts/quality/nir1-packing/final-request/fixture.test.mjs
+      - scripts/quality/nir1-packing/final-request/fixture.v2.test.mjs
+      - scripts/quality/nir1-packing/final-request/scorer.test.mjs
+      - scripts/quality/nir1-packing/final-request/architecture.test.mjs
+      - scripts/quality/nir1-packing/final-request/runner.test.mjs
+      - src/features/ai-context/nir1PackingBaselineParity.test.ts
+      - src/features/chat/chatApi.createSessionStatement.test.ts
+      - electron/native/grimodex-node/src/nir1_final_request_eval/tests.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/tests.rs
+      - electron/native/grimodex-node/src/nir1_graph_eval/tests.rs
+      - scripts/quality/nir1-graph-eval/native-architecture.test.mjs
+      - scripts/quality/nir1-graph-eval/eval-native-build.test.mjs
+      - scripts/quality/nir1-graph/contract.test.mjs
+      - scripts/quality/nir1-graph-eval/availability.test.mjs
+      - scripts/quality/nir1-graph-eval/followup.test.mjs
+      - scripts/quality/nir1-graph-eval/receipt.test.mjs
+      - scripts/quality/nir1-graph-eval/outcome.test.mjs
+      - scripts/quality/nir1-graph-eval/admission.test.mjs
+      - scripts/quality/nir1-graph-eval/native-sample.test.mjs
+      - scripts/quality/nir1-graph-eval/egress.test.mjs
+      - scripts/quality/nir1-graph-eval/renderer-build.test.mjs
+      - scripts/quality/nir1-graph-eval/observer-core.test.mjs
+      - scripts/quality/nir1-graph-eval/launcher.test.mjs
+      - scripts/quality/nir1-graph-eval/run-sample.test.mjs
+      - scripts/quality/nir1-graph-eval/window.test.mjs
+      - scripts/quality/nir1-graph-eval/dev-fixture.test.mjs
+      - scripts/quality/nir1-graph-eval/session.test.mjs
+      - scripts/quality/nir1-graph-eval/procedure-file.test.mjs
+      - scripts/quality/nir1-graph-eval/seed-pin.test.mjs
+      - scripts/quality/nir1-graph-eval/seed-pin-setup.test.mjs
+      - scripts/quality/nir1-graph-eval/frozen-setup-plan.test.mjs
+      - scripts/quality/nir1-graph-eval/frozen-setup-driver.test.mjs
+      - scripts/quality/nir1-graph-eval/r5-check-runner.test.mjs
+      - scripts/quality/nir1-graph-eval/frozen-setup-complete.test.mjs
+      - scripts/quality/nir1-graph-eval/setup-main-build.test.mjs
+      - scripts/quality/nir1-graph-eval/dev-shape-fixture.test.mjs
+      - scripts/quality/nir1-graph-eval/keep-test.test.mjs
+      - scripts/quality/nir1-graph-eval/k64-record.test.mjs
+      - scripts/quality/nir1-graph-eval/trace-record.test.mjs
+      - scripts/quality/nir1-graph-eval/trace-runner.test.mjs
+      - scripts/quality/nir1-graph-eval/build-receipt-check.test.mjs
+      - scripts/quality/nir1-graph-eval/trace-seal.test.mjs
+      - scripts/quality/nir1-graph-eval/trace-cycle.test.mjs
+      - scripts/quality/nir1-graph-eval/frozen-diagnostics.test.mjs
+      - scripts/quality/nir1-graph-eval/trace-frozen.test.mjs
+      - scripts/quality/nir1-graph-eval/sp-p4-branch.test.mjs
+      - scripts/quality/nir1-graph-eval/diagnostic-runner.test.mjs
+      - scripts/quality/nir1-graph-eval/g01-negatives.test.mjs
+      - scripts/quality/nir1-graph-eval/g01-negative-run.test.mjs
+      - scripts/quality/nir1-graph-eval/frozen-k64-plan.test.mjs
+      - scripts/quality/nir1-graph-eval/frozen-k64-admission.test.mjs
+      - scripts/quality/nir1-graph-eval/frozen-k64-run.test.mjs
       - scripts/quality/run-live-model-qualification.test.mjs
       - experiments/lfm25-encoder-phase0/tests/test_shadow_corpus.py
       - experiments/lfm25-encoder-phase0/tests/test_impact_gate4.py
@@ -1232,8 +2046,15 @@ requirements:
       - .agents/skills/debug-issue/SKILL.md
       - .agents/skills/test-feature/SKILL.md
       - docs/local-ci-runner.md
+      - scripts/nir1-c-query-worker-ci.sh
+      - scripts/ci-cross-os-scope.mjs
+      - scripts/ci-cross-os-scope.json
+      - scripts/ci-cross-os-scope.test.mjs
       - scripts/local-ci.mjs
+      - scripts/local-ci-impact-parts.mjs
+      - scripts/local-ci-quick-parts.mjs
       - scripts/local-ci-registry.json
+      - scripts/local-ci-full-workload-allocation.json
       - scripts/local-ci-runner.mjs
       - scripts/local-ci-process-supervisor.mjs
       - scripts/quality/nir1-retrieval/standard-build.mjs
@@ -1251,23 +2072,67 @@ requirements:
       - evals/qualifications/schemas/live-model-qualification-v1.schema.json
       - evals/impact-map.yaml
       - evals/nir1-packing/fixtures.json
+      - evals/nir1-packing/final-request.v1.json
+      - evals/nir1-packing/final-request.freeze.v1.json
+      - evals/nir1-packing/final-request.expectation-review.v1.json
+      - evals/nir1-packing/final-request.v2.json
+      - evals/nir1-packing/final-request.freeze.v2.json
+      - evals/nir1-packing/final-request.expectation-review.v2.json
+      - evals/nir1-packing/final-request-baseline-parity.v1.json
+      - evals/nir1-packing/final-request-create-session-statement.v1.json
+      - scripts/quality/nir1-packing/final-request/contract.mjs
+      - scripts/quality/nir1-packing/final-request/receipt.mjs
+      - scripts/quality/nir1-packing/final-request/payload.mjs
+      - scripts/quality/nir1-packing/final-request/scorer.mjs
+      - scripts/quality/nir1-packing/final-request/runner.mjs
+      - scripts/quality/nir1-packing/final-request/architecture.mjs
+      - scripts/quality/nir1-packing/final-request/synthetic.mjs
+      - scripts/quality/nir1-packing/final-request/fixture-derive.mjs
+      - scripts/quality/nir1-packing/final-request/fixture-derive.v2.mjs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/mod.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/baseline.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/capture.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/receipt.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/mod.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/fixture.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/freeze.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/output.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/run.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/statement.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/workspace.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/mechanics-fixture.json
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_packing/final_request_eval.rs
+      - electron/scripts/verify-release-native.mjs
+      - electron/native/grimodex-node/src/nir1_graph_eval/mod.rs
+      - src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_graph_eval.rs
+      - scripts/quality/nir1-graph-eval/native-architecture.mjs
+      - scripts/quality/nir1-graph-eval/eval-native-build.mjs
       - scripts/quality/nir1-packing/contract.mjs
       - scripts/quality/nir1-packing/runner.mjs
       - scripts/quality/nir1-packing/scorer.mjs
       - src/features/ai-context/nir1Packing.ts
       - electron/scripts/narrative-maintenance-product-journeys.mjs
+      - electron/scripts/chronicle-extraction-product-journey.mjs
+      - electron/scripts/chronicle-edited-apply-product-journey.mjs
+      - electron/scripts/chronicle-current-scene-product-journey.mjs
       - electron/scripts/codex-entity-relation-product-journey.mjs
+      - electron/scripts/nir1-scene-scope-projection-product-journey.mjs
       - electron/scripts/product-journey-catalog.mjs
       - electron/scripts/product-journeys.mjs
       - electron/scripts/product-journey-shards.mjs
       - electron/scripts/product-journey-shards.test.mjs
+      - scripts/chronicle-extraction-product-journey.test.mjs
+      - scripts/chronicle-edited-apply-product-journey.test.mjs
+      - scripts/chronicle-current-scene-product-journey.test.mjs
       - scripts/codex-entity-relation-product-journey.test.mjs
+      - scripts/nir1-scene-scope-projection-product-journey.test.mjs
       - scripts/product-journey-backlog.test.mjs
       - scripts/product-journey-impact.test.mjs
       - electron/scripts/product-journey-impact.mjs
       - scripts/electron-product-journeys.test.mjs
       - package.json
       - scripts/local-ci-registry.json
+      - scripts/local-ci-full-workload-allocation.json
       - src/features/ai-verification/aiPathRegistry.ts
       - docs/Grimodex_Semantic_Reranker_Shadow_Impact_Matrix.md
       - experiments/lfm25-encoder-phase0/PHASE0B_GATE2_RESULTS.md
@@ -1291,6 +2156,21 @@ requirements:
       - scripts/quality/nir1-packing/contract.test.mjs
       - scripts/quality/nir1-packing/runner.test.mjs
       - scripts/quality/nir1-packing/scorer.test.mjs
+      - scripts/quality/nir1-packing/final-request/contract.test.mjs
+      - scripts/quality/nir1-packing/final-request/receipt.test.mjs
+      - scripts/quality/nir1-packing/final-request/payload.test.mjs
+      - scripts/quality/nir1-packing/final-request/fixture.test.mjs
+      - scripts/quality/nir1-packing/final-request/fixture.v2.test.mjs
+      - scripts/quality/nir1-packing/final-request/scorer.test.mjs
+      - scripts/quality/nir1-packing/final-request/architecture.test.mjs
+      - scripts/quality/nir1-packing/final-request/runner.test.mjs
+      - src/features/ai-context/nir1PackingBaselineParity.test.ts
+      - src/features/chat/chatApi.createSessionStatement.test.ts
+      - electron/native/grimodex-node/src/nir1_final_request_eval/tests.rs
+      - electron/native/grimodex-node/src/nir1_final_request_eval/harness/tests.rs
+      - electron/native/grimodex-node/src/nir1_graph_eval/tests.rs
+      - scripts/quality/nir1-graph-eval/native-architecture.test.mjs
+      - scripts/quality/nir1-graph-eval/eval-native-build.test.mjs
       - src/features/ai-context/nir1Packing.test.ts
       - scripts/quality/impact-map.test.mjs
       - scripts/quality/certify-gate-b2.test.mjs
@@ -1362,7 +2242,7 @@ heavyEvaluations:
     reason: Maintainer-local live model qualification for desktop prompt surfaces; requires a billed OpenRouter model, while wording checks remain Light evidence.
   - id: heavy-narrative-chronicle-production
     suiteId: narrative-extraction
-    command: OPENROUTER_MODEL=openai/gpt-5.6-luna OPENROUTER_REASONING_EFFORT=medium pnpm eval:narrative:chronicle:production:live
+    command: OPENROUTER_MODEL=openai/gpt-6-luna OPENROUTER_REASONING_EFFORT=medium pnpm eval:narrative:chronicle:production:live
     reason: Maintainer-local Production Chronicle full seam (observation→evidence→cluster→synthesis→match→proposal). Missing credentials are INCOMPLETE and semantic threshold misses are HOLD.
   - id: heavy-narrative-chronicle-motif-boundary-diagnostic
     suiteId: narrative-extraction
@@ -1370,7 +2250,7 @@ heavyEvaluations:
     reason: Maintainer-local diagnostic-only Production Chronicle run for the five chronicle-motif-boundary-v1 cases. It is not part of Live Model Qualification defaultProfile or formal certification and can never produce certification eligibility.
   - id: heavy-narrative-chronicle-legacy-baseline
     suiteId: narrative-extraction
-    command: OPENROUTER_MODEL=openai/gpt-5.6-luna OPENROUTER_REASONING_EFFORT=medium pnpm eval:narrative:live
+    command: OPENROUTER_MODEL=openai/gpt-6-luna OPENROUTER_REASONING_EFFORT=medium pnpm eval:narrative:live
     reason: Measures the current production Chronicle Prompt and Parser against Human Gold with billed OpenRouter access; the legacy schema lacks exact Evidence and semantic dimensions, so completion is explicitly not certification.
   - id: heavy-web-ai-consent-live
     suiteId: tool-policy

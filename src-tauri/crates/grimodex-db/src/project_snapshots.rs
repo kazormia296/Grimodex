@@ -18,11 +18,22 @@ use crate::idempotency::{
     insert_idempotent_response, load_idempotent_response, payload_fingerprint, IdempotencyRequest,
 };
 use crate::narrative_extraction::change_feed::{
-    append_canonical_and_narrative_change_in_tx, narrative_snapshot_digest,
+    append_snapshot_restore_in_tx, narrative_snapshot_digest,
     AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind, NarrativeChangeEventInput,
     NarrativeChangeOrigin,
 };
 use crate::narrative_extraction::rotate_epoch_for_restore_in_tx;
+use crate::narrative_extraction::{
+    append_event_existence_decisions_in_tx, count_removed_event_proposals, EventExistenceChange,
+    RemovedVia,
+};
+
+mod restore_links;
+mod restore_missing_parents;
+#[cfg(test)]
+mod restore_test_support;
+
+pub use restore_links::LossNotice;
 
 pub type RawRow = Map<String, Value>;
 
@@ -251,6 +262,12 @@ pub struct ApplyProjectSnapshotRestoreResult {
     pub change_event_uid: Option<String>,
     pub maintenance_transaction_id: Option<String>,
     pub no_op: bool,
+    /// Links of the scopes that were not selected whose target the restore
+    /// removed, and rows of the snapshot the restore left out or cleared
+    /// because the parent they name is gone, by kind (DR-SRX-10, DR-SRX-26).
+    /// A result stored by an earlier version has none.
+    #[serde(default)]
+    pub dropped: Vec<LossNotice>,
 }
 
 #[derive(Debug, Serialize)]
@@ -283,6 +300,11 @@ pub struct ProjectSnapshotRestoreContext {
     pub live_snippet_ids: Vec<String>,
     pub live_event_ids: Vec<String>,
     pub live_codex_tag_ids: Vec<String>,
+    /// What a restore of the requested scopes could not give back (live links
+    /// of the other scopes and snapshot rows whose parent is gone), counted
+    /// before anything is written (DR-SRX-10, DR-SRX-26).
+    pub loss_notices: Vec<LossNotice>,
+    pub approval_loss_count: usize,
 }
 
 struct AuxSpec {
@@ -407,8 +429,7 @@ fn query_rows(conn: &Connection, sql: &str, params: &[SqlValue]) -> anyhow::Resu
     let mut statement = conn.prepare(sql)?;
     let column_names: Vec<String> = statement
         .column_names()
-        .iter()
-        .map(|name| (*name).to_string())
+        .map(|name| name.to_string())
         .collect();
     let rows = statement.query_map(params_from_iter(params.iter()), |row| {
         let mut result = RawRow::new();
@@ -1001,7 +1022,7 @@ fn table_columns(conn: &Connection, table: &str) -> anyhow::Result<HashSet<Strin
     Ok(columns.collect::<Result<HashSet<_>, _>>()?)
 }
 
-fn table_primary_key_columns(conn: &Connection, table: &str) -> anyhow::Result<Vec<String>> {
+fn load_primary_key_columns(conn: &Connection, table: &str) -> anyhow::Result<Vec<String>> {
     let sql = format!("PRAGMA table_info(\"{table}\")");
     let mut statement = conn.prepare(&sql)?;
     let mut columns = statement
@@ -1011,11 +1032,98 @@ fn table_primary_key_columns(conn: &Connection, table: &str) -> anyhow::Result<V
         .collect::<Result<Vec<_>, _>>()?;
     columns.retain(|(_, ordinal)| *ordinal > 0);
     columns.sort_by_key(|(_, ordinal)| *ordinal);
+    Ok(columns.into_iter().map(|(name, _)| name).collect())
+}
+
+fn ensure_has_primary_key(table: &str, columns: &[String]) -> anyhow::Result<()> {
     anyhow::ensure!(
         !columns.is_empty(),
         "project snapshot restore table '{table}' has no primary key"
     );
-    Ok(columns.into_iter().map(|(name, _)| name).collect())
+    Ok(())
+}
+
+fn table_primary_key_columns(conn: &Connection, table: &str) -> anyhow::Result<Vec<String>> {
+    let columns = load_primary_key_columns(conn, table)?;
+    ensure_has_primary_key(table, &columns)?;
+    Ok(columns)
+}
+
+/// What one restore needs to know about the shape of a table: whether it
+/// exists, its column set and its primary-key columns. Each is read at most
+/// once per table, on first use, and kept for the rest of that one restore.
+///
+/// The cache is made inside `apply_project_snapshot_restore` and handed down;
+/// it is never global and never outlives the restore, because a restore does
+/// no DDL, so the shape of a table cannot change inside it. Each accessor
+/// fails exactly where, and in the words in which, the uncached function it
+/// replaces fails (a table without a primary key is refused on every use, not
+/// only the first).
+#[derive(Default)]
+struct RestoreTableCache {
+    tables: HashMap<String, CachedTable>,
+}
+
+#[derive(Default)]
+struct CachedTable {
+    exists: Option<bool>,
+    columns: Option<std::rc::Rc<HashSet<String>>>,
+    primary_keys: Option<std::rc::Rc<Vec<String>>>,
+}
+
+impl RestoreTableCache {
+    fn entry(&mut self, table: &str) -> &mut CachedTable {
+        // `HashMap::entry` would allocate a `String` on every call, including every
+        // hit. This is called once per restored row, so look up first and insert
+        // (allocating) only on the first use of a table.
+        if !self.tables.contains_key(table) {
+            self.tables
+                .insert(table.to_string(), CachedTable::default());
+        }
+        self.tables
+            .get_mut(table)
+            .expect("the entry was inserted just above")
+    }
+
+    fn exists(&mut self, conn: &Connection, table: &str) -> anyhow::Result<bool> {
+        let entry = self.entry(table);
+        if let Some(exists) = entry.exists {
+            return Ok(exists);
+        }
+        let exists = table_exists(conn, table)?;
+        entry.exists = Some(exists);
+        Ok(exists)
+    }
+
+    fn columns(
+        &mut self,
+        conn: &Connection,
+        table: &str,
+    ) -> anyhow::Result<std::rc::Rc<HashSet<String>>> {
+        let entry = self.entry(table);
+        if let Some(columns) = &entry.columns {
+            return Ok(columns.clone());
+        }
+        let columns = std::rc::Rc::new(table_columns(conn, table)?);
+        entry.columns = Some(columns.clone());
+        Ok(columns)
+    }
+
+    fn primary_key_columns(
+        &mut self,
+        conn: &Connection,
+        table: &str,
+    ) -> anyhow::Result<std::rc::Rc<Vec<String>>> {
+        let entry = self.entry(table);
+        if let Some(columns) = &entry.primary_keys {
+            ensure_has_primary_key(table, columns)?;
+            return Ok(columns.clone());
+        }
+        let columns = std::rc::Rc::new(load_primary_key_columns(conn, table)?);
+        entry.primary_keys = Some(columns.clone());
+        ensure_has_primary_key(table, &columns)?;
+        Ok(columns)
+    }
 }
 
 fn row_primary_key(row: &RawRow, columns: &[String], table: &str) -> anyhow::Result<String> {
@@ -1094,6 +1202,46 @@ fn live_id_set(conn: &Connection, sql: &str, project_id: &str) -> anyhow::Result
     )
 }
 
+fn removed_event_ids<'a>(
+    before: impl IntoIterator<Item = &'a String>,
+    after: &HashSet<String>,
+) -> Vec<String> {
+    before
+        .into_iter()
+        .filter(|id| !after.contains(*id))
+        .cloned()
+        .collect()
+}
+
+fn record_restore_loss(dropped: &mut BTreeMap<&'static str, i64>, kind: &'static str) {
+    *dropped.entry(kind).or_default() += 1;
+}
+
+fn filter_missing_parent_rows(
+    rows: Vec<RawRow>,
+    owner_selected: bool,
+    field: &str,
+    live_ids: &HashSet<String>,
+    keep_null: bool,
+    kind: &'static str,
+    dropped: &mut BTreeMap<&'static str, i64>,
+) -> Vec<RawRow> {
+    rows.into_iter()
+        .filter(|row| {
+            let id = row.get(field).and_then(Value::as_str);
+            let keep = owner_selected
+                || match id {
+                    Some(id) => live_ids.contains(id),
+                    None => keep_null,
+                };
+            if !keep && id.is_some() {
+                record_restore_loss(dropped, kind);
+            }
+            keep
+        })
+        .collect()
+}
+
 fn snapshot_content(conn: &Connection, row: &RawRow) -> anyhow::Result<Value> {
     let Some(version_id) = nullable_row_id(row, "body_version_id", "body")? else {
         return Ok(Value::String("{}".to_string()));
@@ -1136,6 +1284,7 @@ fn canonical_core_rows(
     scopes: &HashSet<RestoreScope>,
     live_codex_ids: &HashSet<String>,
     live_tree_node_ids: &HashSet<String>,
+    dropped: &mut BTreeMap<&'static str, i64>,
 ) -> anyhow::Result<Vec<SnapshotInsertPlan>> {
     let mut inserts = Vec::new();
     let snapshot_param = [SqlValue::Text(snapshot_id.to_string())];
@@ -1192,6 +1341,13 @@ fn canonical_core_rows(
             let content = snapshot_content(conn, &row)?;
             let pov_id = nullable_row_id(&row, "pov_character_id", "tree_nodes")?;
             let location_id = nullable_row_id(&row, "location_id", "tree_nodes")?;
+            if pov_id.as_ref().is_some_and(|value| {
+                !scopes.contains(&RestoreScope::Codex) && !live_codex_ids.contains(value)
+            }) || location_id.as_ref().is_some_and(|value| {
+                !scopes.contains(&RestoreScope::Codex) && !live_codex_ids.contains(value)
+            }) {
+                record_restore_loss(dropped, "scene_pov_or_location");
+            }
             let safe_pov = if scopes.contains(&RestoreScope::Codex)
                 || pov_id
                     .as_ref()
@@ -1277,6 +1433,11 @@ fn canonical_core_rows(
         .map(|row| {
             let content = snapshot_content(conn, &row)?;
             let scene_id = nullable_row_id(&row, "scene_id", "snippets")?;
+            if scene_id.as_ref().is_some_and(|value| {
+                !scopes.contains(&RestoreScope::Body) && !live_tree_node_ids.contains(value)
+            }) {
+                record_restore_loss(dropped, "snippet_scene_link");
+            }
             let safe_scene = if scopes.contains(&RestoreScope::Body)
                 || scene_id
                     .as_ref()
@@ -1339,12 +1500,17 @@ fn push_aux_scope(
     push_canonical_rows(conn, inserts, table, take_aux_rows(aux_rows, scope), mode)
 }
 
-fn build_canonical_restore_plan(
+pub(crate) struct CanonicalRestorePlan {
+    pub(crate) inserts: Vec<SnapshotInsertPlan>,
+    pub(crate) dropped: BTreeMap<&'static str, i64>,
+}
+
+pub(crate) fn build_canonical_restore_plan(
     conn: &Connection,
     project_id: &str,
     snapshot_id: &str,
     scopes: &HashSet<RestoreScope>,
-) -> anyhow::Result<Vec<SnapshotInsertPlan>> {
+) -> anyhow::Result<CanonicalRestorePlan> {
     let live_codex_ids = live_id_set(
         conn,
         "SELECT id FROM codex_entries WHERE project_id = ?1",
@@ -1377,6 +1543,7 @@ fn build_canonical_restore_plan(
         project_id,
     )?;
 
+    let mut dropped = BTreeMap::new();
     let mut aux_rows = HashMap::<String, Vec<RawRow>>::new();
     for spec in AUX_SPECS.iter().filter(|spec| scopes.contains(&spec.owner)) {
         aux_rows.insert(
@@ -1391,6 +1558,7 @@ fn build_canonical_restore_plan(
         scopes,
         &live_codex_ids,
         &live_tree_node_ids,
+        &mut dropped,
     )?
     .into_iter()
     .fold(
@@ -1462,16 +1630,20 @@ fn build_canonical_restore_plan(
             ("scene_codex_mentions", "codex_entry_id"),
             ("scene_beat_pov_cache", "pov_character_id"),
         ] {
-            let rows = take_aux_rows(&mut aux_rows, scope)
-                .into_iter()
-                .filter(|row| {
-                    scopes.contains(&RestoreScope::Codex)
-                        || row
-                            .get(reference_field)
-                            .and_then(Value::as_str)
-                            .is_none_or(|value| live_codex_ids.contains(value))
-                })
-                .collect();
+            let kind = if scope == "scene_beat_pov_cache" {
+                "scene_pov_or_location"
+            } else {
+                "scene_codex_links"
+            };
+            let rows = filter_missing_parent_rows(
+                take_aux_rows(&mut aux_rows, scope),
+                scopes.contains(&RestoreScope::Codex),
+                reference_field,
+                &live_codex_ids,
+                true,
+                kind,
+                &mut dropped,
+            );
             let table: SnapshotRestoreTable =
                 serde_json::from_value(Value::String(scope.to_string()))?;
             push_canonical_rows(conn, &mut inserts, table, rows, SnapshotInsertMode::Insert)?;
@@ -1493,6 +1665,7 @@ fn build_canonical_restore_plan(
         let event_rows = take_aux_rows(&mut aux_rows, "events")
             .into_iter()
             .map(|mut row| {
+                let mut lost_reference = false;
                 if !scopes.contains(&RestoreScope::Codex) {
                     for field in ["primary_codex_id", "location_codex_id"] {
                         if nullable_row_id(&row, field, "events")?
@@ -1500,8 +1673,12 @@ fn build_canonical_restore_plan(
                             .is_some_and(|value| !live_codex_ids.contains(value))
                         {
                             row.insert(field.to_string(), Value::Null);
+                            lost_reference = true;
                         }
                     }
+                }
+                if lost_reference {
+                    record_restore_loss(&mut dropped, "event_primary_or_location");
                 }
                 Ok(row)
             })
@@ -1520,16 +1697,15 @@ fn build_canonical_restore_plan(
             "scene_events",
             SnapshotInsertMode::Insert,
         )?;
-        let participant_rows = take_aux_rows(&mut aux_rows, "event_participants")
-            .into_iter()
-            .filter(|row| {
-                scopes.contains(&RestoreScope::Codex)
-                    || row
-                        .get("codex_entry_id")
-                        .and_then(Value::as_str)
-                        .is_none_or(|value| live_codex_ids.contains(value))
-            })
-            .collect();
+        let participant_rows = filter_missing_parent_rows(
+            take_aux_rows(&mut aux_rows, "event_participants"),
+            scopes.contains(&RestoreScope::Codex),
+            "codex_entry_id",
+            &live_codex_ids,
+            true,
+            "event_participants",
+            &mut dropped,
+        );
         push_canonical_rows(
             conn,
             &mut inserts,
@@ -1554,16 +1730,15 @@ fn build_canonical_restore_plan(
                 .remove(&SnapshotRestoreTable::Snippets)
                 .unwrap_or_default(),
         );
-        let rows = take_aux_rows(&mut aux_rows, "snippet_entry_tags")
-            .into_iter()
-            .filter(|row| {
-                scopes.contains(&RestoreScope::Codex)
-                    || row
-                        .get("tag_id")
-                        .and_then(Value::as_str)
-                        .is_none_or(|value| live_codex_tag_ids.contains(value))
-            })
-            .collect();
+        let rows = filter_missing_parent_rows(
+            take_aux_rows(&mut aux_rows, "snippet_entry_tags"),
+            scopes.contains(&RestoreScope::Codex),
+            "tag_id",
+            &live_codex_tag_ids,
+            true,
+            "snippet_tags",
+            &mut dropped,
+        );
         push_canonical_rows(
             conn,
             &mut inserts,
@@ -1581,16 +1756,15 @@ fn build_canonical_restore_plan(
             "labels",
             SnapshotInsertMode::Insert,
         )?;
-        let rows = take_aux_rows(&mut aux_rows, "tree_node_labels")
-            .into_iter()
-            .filter(|row| {
-                scopes.contains(&RestoreScope::Body)
-                    || row
-                        .get("node_id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| live_tree_node_ids.contains(value))
-            })
-            .collect();
+        let rows = filter_missing_parent_rows(
+            take_aux_rows(&mut aux_rows, "tree_node_labels"),
+            scopes.contains(&RestoreScope::Body),
+            "node_id",
+            &live_tree_node_ids,
+            false,
+            "scene_labels",
+            &mut dropped,
+        );
         push_canonical_rows(
             conn,
             &mut inserts,
@@ -1604,12 +1778,17 @@ fn build_canonical_restore_plan(
         let rows = take_aux_rows(&mut aux_rows, "foreshadows")
             .into_iter()
             .map(|mut row| {
+                let mut lost_reference = false;
                 if !scopes.contains(&RestoreScope::Body)
                     && nullable_row_id(&row, "payoff_scene_id", "foreshadows")?
                         .as_ref()
                         .is_some_and(|value| !live_tree_node_ids.contains(value))
                 {
                     row.insert("payoff_scene_id".to_string(), Value::Null);
+                    lost_reference = true;
+                }
+                if lost_reference {
+                    record_restore_loss(&mut dropped, "foreshadow_scene_links");
                 }
                 Ok(row)
             })
@@ -1621,16 +1800,15 @@ fn build_canonical_restore_plan(
             rows,
             SnapshotInsertMode::Insert,
         )?;
-        let setup_rows = take_aux_rows(&mut aux_rows, "foreshadow_setups")
-            .into_iter()
-            .filter(|row| {
-                scopes.contains(&RestoreScope::Body)
-                    || row
-                        .get("scene_id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| live_tree_node_ids.contains(value))
-            })
-            .collect::<Vec<_>>();
+        let setup_rows = filter_missing_parent_rows(
+            take_aux_rows(&mut aux_rows, "foreshadow_setups"),
+            scopes.contains(&RestoreScope::Body),
+            "scene_id",
+            &live_tree_node_ids,
+            false,
+            "foreshadow_scene_links",
+            &mut dropped,
+        );
         let restored_setup_ids = setup_rows
             .iter()
             .filter_map(|row| row.get("id").and_then(Value::as_str))
@@ -1643,16 +1821,15 @@ fn build_canonical_restore_plan(
             setup_rows,
             SnapshotInsertMode::Insert,
         )?;
-        let payoff_rows = take_aux_rows(&mut aux_rows, "foreshadow_payoffs")
-            .into_iter()
-            .filter(|row| {
-                scopes.contains(&RestoreScope::Body)
-                    || row
-                        .get("scene_id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| live_tree_node_ids.contains(value))
-            })
-            .collect::<Vec<_>>();
+        let payoff_rows = filter_missing_parent_rows(
+            take_aux_rows(&mut aux_rows, "foreshadow_payoffs"),
+            scopes.contains(&RestoreScope::Body),
+            "scene_id",
+            &live_tree_node_ids,
+            false,
+            "foreshadow_scene_links",
+            &mut dropped,
+        );
         let restored_payoff_ids = payoff_rows
             .iter()
             .filter_map(|row| row.get("id").and_then(Value::as_str))
@@ -1668,13 +1845,19 @@ fn build_canonical_restore_plan(
         let link_rows = take_aux_rows(&mut aux_rows, "foreshadow_setup_payoff_links")
             .into_iter()
             .filter(|row| {
-                row.get("setup_id")
+                let setup_missing = row
+                    .get("setup_id")
                     .and_then(Value::as_str)
-                    .is_some_and(|value| restored_setup_ids.contains(value))
-                    && row
-                        .get("payoff_id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| restored_payoff_ids.contains(value))
+                    .is_some_and(|value| !restored_setup_ids.contains(value));
+                let payoff_missing = row
+                    .get("payoff_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !restored_payoff_ids.contains(value));
+                if setup_missing || payoff_missing {
+                    record_restore_loss(&mut dropped, "foreshadow_scene_links");
+                    return false;
+                }
+                true
             })
             .collect();
         push_canonical_rows(
@@ -1684,16 +1867,15 @@ fn build_canonical_restore_plan(
             link_rows,
             SnapshotInsertMode::Insert,
         )?;
-        let codex_link_rows = take_aux_rows(&mut aux_rows, "foreshadow_codex_links")
-            .into_iter()
-            .filter(|row| {
-                scopes.contains(&RestoreScope::Codex)
-                    || row
-                        .get("codex_entry_id")
-                        .and_then(Value::as_str)
-                        .is_none_or(|value| live_codex_ids.contains(value))
-            })
-            .collect();
+        let codex_link_rows = filter_missing_parent_rows(
+            take_aux_rows(&mut aux_rows, "foreshadow_codex_links"),
+            scopes.contains(&RestoreScope::Codex),
+            "codex_entry_id",
+            &live_codex_ids,
+            true,
+            "foreshadow_codex_links",
+            &mut dropped,
+        );
         push_canonical_rows(
             conn,
             &mut inserts,
@@ -1731,6 +1913,9 @@ fn build_canonical_restore_plan(
                             .and_then(Value::as_str)
                             .is_some_and(|value| !live_ids.contains(value))
                 });
+                if owner_missing {
+                    record_restore_loss(&mut dropped, "editor_stickies");
+                }
                 !owner_missing
             })
             .collect();
@@ -1748,29 +1933,16 @@ fn build_canonical_restore_plan(
             "map_frames",
             SnapshotInsertMode::Insert,
         )?;
-        let position_rows = take_aux_rows(&mut aux_rows, "map_node_positions")
-            .into_iter()
-            .map(|mut row| {
-                for (owner, field, live_ids) in [
-                    (RestoreScope::Body, "tree_node_id", &live_tree_node_ids),
-                    (RestoreScope::Codex, "codex_entry_id", &live_codex_ids),
-                ] {
-                    if !scopes.contains(&owner)
-                        && nullable_row_id(&row, field, "map_node_positions")?
-                            .as_ref()
-                            .is_some_and(|value| !live_ids.contains(value))
-                    {
-                        row.insert(field.to_string(), Value::Null);
-                    }
-                }
-                Ok(row)
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        push_canonical_rows(
+        // A card is sent as the snapshot has it. A card whose scene, Codex
+        // entry or Snippet is gone after the restore cannot be given a NULL
+        // reference (a card names exactly one thing): the restore leaves it out
+        // with the edges that name it, after this plan has been checked
+        // (`restore_missing_parents`, DR-SRX-27).
+        push_aux_scope(
             conn,
             &mut inserts,
-            SnapshotRestoreTable::MapNodePositions,
-            position_rows,
+            &mut aux_rows,
+            "map_node_positions",
             SnapshotInsertMode::Insert,
         )?;
         push_aux_scope(
@@ -1790,16 +1962,15 @@ fn build_canonical_restore_plan(
             "lint_term_dictionary",
             SnapshotInsertMode::Insert,
         )?;
-        let rows = take_aux_rows(&mut aux_rows, "lint_ignored_diagnostics")
-            .into_iter()
-            .filter(|row| {
-                scopes.contains(&RestoreScope::Body)
-                    || row
-                        .get("scene_id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|value| live_tree_node_ids.contains(value))
-            })
-            .collect();
+        let rows = filter_missing_parent_rows(
+            take_aux_rows(&mut aux_rows, "lint_ignored_diagnostics"),
+            scopes.contains(&RestoreScope::Body),
+            "scene_id",
+            &live_tree_node_ids,
+            false,
+            "lint_ignores",
+            &mut dropped,
+        );
         push_canonical_rows(
             conn,
             &mut inserts,
@@ -1809,7 +1980,7 @@ fn build_canonical_restore_plan(
         )?;
     }
 
-    Ok(inserts)
+    Ok(CanonicalRestorePlan { inserts, dropped })
 }
 
 const JS_SAFE_INTEGER_MAX: f64 = 9_007_199_254_740_991.0;
@@ -1855,19 +2026,21 @@ fn ensure_restore_plan_is_snapshot_derived(
     snapshot_id: &str,
     scopes: &HashSet<RestoreScope>,
     inserts: &[SnapshotInsertPlan],
-) -> anyhow::Result<Vec<SnapshotInsertPlan>> {
+    cache: &mut RestoreTableCache,
+) -> anyhow::Result<CanonicalRestorePlan> {
     let canonical = build_canonical_restore_plan(conn, project_id, snapshot_id, scopes)?;
 
     fn normalized_insert(
         conn: &Connection,
+        cache: &mut RestoreTableCache,
         insert: &SnapshotInsertPlan,
     ) -> anyhow::Result<((SnapshotRestoreTable, String), Value)> {
         anyhow::ensure!(
-            table_exists(conn, insert.table.as_str())?,
+            cache.exists(conn, insert.table.as_str())?,
             "project snapshot restore plan contains unavailable table '{}'",
             insert.table.as_str()
         );
-        let primary_keys = table_primary_key_columns(conn, insert.table.as_str())?;
+        let primary_keys = cache.primary_key_columns(conn, insert.table.as_str())?;
         let mut row = insert.row.clone();
         match insert.table {
             SnapshotRestoreTable::SceneEvents => {
@@ -1889,7 +2062,7 @@ fn ensure_restore_plan_is_snapshot_derived(
             _ => {}
         }
         normalize_restore_plan_row(&mut row);
-        let key = row_primary_key(&row, &primary_keys, insert.table.as_str())?;
+        let key = row_primary_key(&row, primary_keys.as_slice(), insert.table.as_str())?;
         Ok((
             (insert.table, key),
             json!({ "mode": insert.mode, "row": row }),
@@ -1897,8 +2070,8 @@ fn ensure_restore_plan_is_snapshot_derived(
     }
 
     let mut expected = HashMap::<(SnapshotRestoreTable, String), Value>::new();
-    for insert in &canonical {
-        let (key, value) = normalized_insert(conn, insert)?;
+    for insert in &canonical.inserts {
+        let (key, value) = normalized_insert(conn, cache, insert)?;
         anyhow::ensure!(
             expected.insert(key, value).is_none(),
             "owned project snapshot contains duplicate canonical rows"
@@ -1906,7 +2079,7 @@ fn ensure_restore_plan_is_snapshot_derived(
     }
     let mut incoming = HashMap::<(SnapshotRestoreTable, String), Value>::new();
     for insert in inserts {
-        let (key, value) = normalized_insert(conn, insert)?;
+        let (key, value) = normalized_insert(conn, cache, insert)?;
         anyhow::ensure!(
             incoming.insert(key, value).is_none(),
             "project snapshot restore plan contains a duplicate '{}' row",
@@ -1945,17 +2118,69 @@ fn ensure_restore_plan_is_snapshot_derived(
     Ok(canonical)
 }
 
-fn ensure_inserted_row_is_project_scoped(
+/// The most rows of one table whose ownership is judged by a single query.
+/// A bound on the size of the statement (each row binds its key columns), not
+/// on time: a longer table is judged chunk after chunk.
+const OWNERSHIP_CHECK_CHUNK_ROWS: usize = 200;
+
+/// Why the ownership check of a chunk stopped before its end.
+enum OwnershipStop {
+    /// The row at `checked` is not in this project's chain of ownership.
+    NotScoped,
+    /// The row at `checked` has no usable key value (`is missing '<column>'`,
+    /// or a value that is not a SQLite scalar).
+    BadKey(anyhow::Error),
+}
+
+/// The outcome of judging the rows of one chunk. Rows `0..checked` are owned;
+/// `stop` says why the row at `checked` is not, or is `None` when every row of
+/// the chunk is owned.
+struct OwnershipVerdict {
+    checked: usize,
+    stop: Option<OwnershipStop>,
+}
+
+/// The same question the single-row check asked of each row -- "is a row with
+/// this primary key in this project's chain of ownership" -- asked once for a
+/// chunk of consecutive rows of one table, answered with the position of the
+/// first row for which it is no.
+///
+/// The key columns are compared as `"<table>"."<column>" = v.<key>` where `v`
+/// lists the chunk's values as bound parameters. A bound parameter and a
+/// column of such a list both carry no affinity, so the comparison applies
+/// exactly the affinity, NULL and type rules that the earlier
+/// `"<column>" = ?` did (the unit test `chunked_ownership_equals_per_row`
+/// holds the two forms to the same answers on every storage class).
+///
+/// What is evaluated before a row's verdict is the same as before: the table
+/// existing, its primary key, the ownership rule, then the key values of each
+/// row in plan order. Whatever fails fails at the same row; rows before it are
+/// returned as owned so the caller can finish them first.
+fn judge_chunk_ownership(
     conn: &Connection,
+    cache: &mut RestoreTableCache,
     project_id: &str,
-    insert: &SnapshotInsertPlan,
-) -> anyhow::Result<()> {
-    let table = insert.table.as_str();
-    if !table_exists(conn, table)? {
-        return Ok(());
+    chunk: &[SnapshotInsertPlan],
+) -> anyhow::Result<OwnershipVerdict> {
+    let table_kind = chunk[0].table;
+    // The caller cuts the chunks. One that is longer than the limit would put
+    // more variables in the question than SQLite allows (and a restore of a
+    // large table would fail), and one that mixes tables would be judged
+    // against the first row's table: both are the caller's bug, not input.
+    debug_assert!(
+        chunk.len() <= OWNERSHIP_CHECK_CHUNK_ROWS
+            && chunk.iter().all(|insert| insert.table == table_kind),
+        "an ownership chunk is at most {OWNERSHIP_CHECK_CHUNK_ROWS} rows of one table"
+    );
+    let table = table_kind.as_str();
+    if !cache.exists(conn, table)? {
+        return Ok(OwnershipVerdict {
+            checked: chunk.len(),
+            stop: None,
+        });
     }
-    let primary_keys = table_primary_key_columns(conn, table)?;
-    let (predicate, project_binds) = match insert.table {
+    let primary_keys = cache.primary_key_columns(conn, table)?;
+    let (predicate, project_binds) = match table_kind {
         SnapshotRestoreTable::TreeNodes
         | SnapshotRestoreTable::CodexEntries
         | SnapshotRestoreTable::Snippets => ("project_id = ?", 1),
@@ -1969,33 +2194,104 @@ fn ensure_inserted_row_is_project_scoped(
             (spec.predicate, spec.binds)
         }
     };
+
+    // Key values, row by row in plan order, up to the first row without a
+    // usable key.
+    let mut key_values = Vec::with_capacity(chunk.len() * primary_keys.len());
+    let mut usable = 0;
+    let mut bad_key = None;
+    'rows: for insert in chunk {
+        let mut row_values = Vec::with_capacity(primary_keys.len());
+        for column in primary_keys.iter() {
+            let value = match insert.row.get(column) {
+                Some(value) => value,
+                None => {
+                    bad_key = Some(anyhow::anyhow!(
+                        "project snapshot insert for '{table}' is missing '{column}'"
+                    ));
+                    break 'rows;
+                }
+            };
+            match sql_value(value, column) {
+                Ok(value) => row_values.push(value),
+                Err(error) => {
+                    bad_key = Some(error);
+                    break 'rows;
+                }
+            }
+        }
+        key_values.extend(row_values);
+        usable += 1;
+    }
+
+    let mut checked = usable;
+    let mut stop = bad_key.map(OwnershipStop::BadKey);
+    if usable > 0 {
+        let first_unowned = first_unowned_row(
+            conn,
+            table,
+            &primary_keys,
+            predicate,
+            project_binds,
+            project_id,
+            &key_values,
+        )?;
+        if let Some(index) = first_unowned {
+            checked = index;
+            stop = Some(OwnershipStop::NotScoped);
+        }
+    }
+    Ok(OwnershipVerdict { checked, stop })
+}
+
+/// The position of the first row among `key_values` (the key columns of each
+/// row, `primary_keys.len()` values per row, in row order) whose key is not in
+/// `table` under the ownership `predicate`; `None` when all are.
+fn first_unowned_row(
+    conn: &Connection,
+    table: &str,
+    primary_keys: &[String],
+    predicate: &str,
+    project_binds: usize,
+    project_id: &str,
+    key_values: &[SqlValue],
+) -> anyhow::Result<Option<usize>> {
+    let key_count = primary_keys.len();
+    let rows = key_values.len() / key_count;
+    let value_columns = (0..key_count)
+        .map(|index| format!("\"__rv_k{index}\""))
+        .collect::<Vec<_>>();
+    let list_columns = std::iter::once("\"__rv_i\"".to_string())
+        .chain(value_columns.iter().cloned())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let row_placeholders = format!("({})", vec!["?"; key_count + 1].join(", "));
+    let list_rows = vec![row_placeholders; rows].join(", ");
     let key_predicate = primary_keys
         .iter()
-        .map(|column| format!("\"{column}\" = ?"))
+        .zip(&value_columns)
+        .map(|(column, value_column)| {
+            format!("\"{table}\".\"{column}\" = \"__rv_v\".{value_column}")
+        })
         .collect::<Vec<_>>()
         .join(" AND ");
     let sql = format!(
-        "SELECT EXISTS(
-            SELECT 1 FROM \"{table}\"
-             WHERE {key_predicate} AND ({predicate})
-         )"
+        "WITH \"__rv_v\"({list_columns}) AS (VALUES {list_rows})
+         SELECT MIN(\"__rv_v\".\"__rv_i\") FROM \"__rv_v\"
+          WHERE NOT EXISTS(
+              SELECT 1 FROM \"{table}\"
+               WHERE {key_predicate} AND ({predicate})
+          )"
     );
-    let mut values = primary_keys
-        .iter()
-        .map(|column| {
-            let value = insert.row.get(column).ok_or_else(|| {
-                anyhow::anyhow!("project snapshot insert for '{table}' is missing '{column}'")
-            })?;
-            sql_value(value, column)
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut values = Vec::with_capacity(rows * (key_count + 1) + project_binds);
+    for (index, row_values) in key_values.chunks(key_count).enumerate() {
+        values.push(SqlValue::Integer(index as i64));
+        values.extend(row_values.iter().cloned());
+    }
     values.extend((0..project_binds).map(|_| SqlValue::Text(project_id.to_string())));
-    let owned: bool = conn.query_row(&sql, params_from_iter(values.iter()), |row| row.get(0))?;
-    anyhow::ensure!(
-        owned,
-        "project snapshot insert for '{table}' is not scoped to project '{project_id}'"
-    );
-    Ok(())
+    let first_unowned: Option<i64> =
+        conn.query_row(&sql, params_from_iter(values.iter()), |row| row.get(0))?;
+    Ok(first_unowned.map(|index| index as usize))
 }
 
 fn insert_record(
@@ -2004,13 +2300,27 @@ fn insert_record(
     row: &RawRow,
     replace: bool,
 ) -> anyhow::Result<()> {
+    insert_record_cached(conn, &mut RestoreTableCache::default(), table, row, replace)
+}
+
+/// `insert_record` for a caller that inserts many rows in one restore and
+/// shares the table shapes between them. The order of the refusals is the
+/// same: an empty row, a table that does not exist (skipped), a column the
+/// table does not have, a value that is not a SQLite scalar, then the insert.
+fn insert_record_cached(
+    conn: &Connection,
+    cache: &mut RestoreTableCache,
+    table: &str,
+    row: &RawRow,
+    replace: bool,
+) -> anyhow::Result<()> {
     if row.is_empty() {
         anyhow::bail!("project snapshot insert for '{table}' must not be empty");
     }
-    if !table_exists(conn, table)? {
+    if !cache.exists(conn, table)? {
         return Ok(());
     }
-    let actual_columns = table_columns(conn, table)?;
+    let actual_columns = cache.columns(conn, table)?;
     let mut columns: Vec<&String> = row.keys().collect();
     columns.sort_unstable();
     for column in &columns {
@@ -2355,6 +2665,40 @@ pub fn project_snapshot_restore_context(
             "SELECT id FROM codex_tags WHERE project_id = ?1",
             &project_param,
         )?;
+        let mut approval_loss_count = 0;
+        let loss_notices = if structural && !requested_scopes.is_empty() {
+            let CanonicalRestorePlan { inserts, dropped } = build_canonical_restore_plan(
+                conn,
+                &project_id,
+                &snapshot_id,
+                &requested_scopes,
+            )?;
+            let plan = restore_links::reshape_authorship_inserts(
+                conn,
+                &snapshot_id,
+                &requested_scopes,
+                inserts,
+            )?;
+            let shape = restore_links::shape(conn, &project_id, &snapshot_id, &requested_scopes)?;
+            if requested_scopes.contains(&RestoreScope::Body) && shape.events_aux {
+                let snapshot_ids = plan
+                    .iter()
+                    .filter(|insert| insert.table == SnapshotRestoreTable::Events)
+                    .map(|insert| {
+                        nullable_row_id(&insert.row, "id", "events")?
+                            .ok_or_else(|| anyhow::anyhow!("project snapshot event has no id"))
+                    })
+                    .collect::<anyhow::Result<HashSet<_>>>()?;
+                let removed = removed_event_ids(&live_event_ids, &snapshot_ids);
+                approval_loss_count = count_removed_event_proposals(conn, &project_id, &removed)?;
+            }
+            // 確認 146 の規則と、手書き filter の件数を同じ経路で集計する。
+            let resolved =
+                restore_missing_parents::resolve_with_dropped(conn, &shape, plan, dropped)?;
+            restore_links::count_losses(conn, &shape, &resolved.plan, &resolved.dropped)?
+        } else {
+            Vec::new()
+        };
         Ok(ProjectSnapshotRestoreContext {
             structural,
             live_tables,
@@ -2369,16 +2713,14 @@ pub fn project_snapshot_restore_context(
             live_snippet_ids,
             live_event_ids,
             live_codex_tag_ids,
+            loss_notices,
+            approval_loss_count,
         })
     })
 }
 
-fn snapshot_has_aux(
-    transaction: &Transaction<'_>,
-    snapshot_id: &str,
-    scope: &str,
-) -> anyhow::Result<bool> {
-    Ok(transaction
+fn snapshot_has_aux(conn: &Connection, snapshot_id: &str, scope: &str) -> anyhow::Result<bool> {
+    Ok(conn
         .query_row(
             "SELECT 1 FROM project_snapshot_aux
               WHERE snapshot_id = ?1 AND scope = ?2",
@@ -2483,135 +2825,6 @@ fn validate_insert_project(
     Ok(())
 }
 
-fn park_map_reference(
-    transaction: &Transaction<'_>,
-    project_id: &str,
-    column: &str,
-    prefix: &str,
-) -> anyhow::Result<()> {
-    let sql = format!(
-        "UPDATE map_node_positions
-            SET \"{column}\" = ?1 || \"{column}\"
-          WHERE \"{column}\" IS NOT NULL
-            AND board_id IN (SELECT id FROM map_boards WHERE project_id = ?2)"
-    );
-    transaction.execute(&sql, params![prefix, project_id])?;
-    Ok(())
-}
-
-fn restore_parked_map_reference(
-    transaction: &Transaction<'_>,
-    project_id: &str,
-    column: &str,
-    target_table: &str,
-    prefix: &str,
-) -> anyhow::Result<()> {
-    let restore_sql = format!(
-        "UPDATE map_node_positions
-            SET \"{column}\" = substr(\"{column}\", length(?1) + 1)
-          WHERE substr(\"{column}\", 1, length(?1)) = ?1
-            AND board_id IN (SELECT id FROM map_boards WHERE project_id = ?2)
-            AND EXISTS (
-                SELECT 1 FROM \"{target_table}\" target
-                 WHERE target.id = substr(map_node_positions.\"{column}\", length(?1) + 1)
-                   AND target.project_id = ?2
-            )"
-    );
-    transaction.execute(&restore_sql, params![prefix, project_id])?;
-    let delete_sql = format!(
-        "DELETE FROM map_node_positions
-          WHERE substr(\"{column}\", 1, length(?1)) = ?1
-            AND board_id IN (SELECT id FROM map_boards WHERE project_id = ?2)"
-    );
-    transaction.execute(&delete_sql, params![prefix, project_id])?;
-    Ok(())
-}
-
-const EDITOR_STICKY_PARK_TABLE: &str = "__grimodex_editor_sticky_restore_park";
-
-/// Protect display-only editor stickies while an owner scope is replaced.
-///
-/// `editor_stickies` is owned by several different scope tables, so deleting
-/// one of those tables' rows can cascade-delete a sticky even when the map
-/// scope is deliberately not being restored. A temporary table keeps the
-/// current rows inside the same transaction; rows whose owner is not rebuilt
-/// are intentionally omitted during restore rather than reintroducing an
-/// orphaned foreign key.
-fn park_editor_stickies(transaction: &Transaction<'_>, project_id: &str) -> anyhow::Result<()> {
-    transaction.execute_batch(&format!(
-        "DROP TABLE IF EXISTS temp.{EDITOR_STICKY_PARK_TABLE};"
-    ))?;
-    let sql = format!(
-        "CREATE TEMP TABLE {EDITOR_STICKY_PARK_TABLE} AS
-         SELECT id, project_id, document_key, body, palette_id, color_slot,
-                inline_offset, block_offset, z_index, version, tree_node_id,
-                codex_entry_id, phase_id, snippet_id, chronicle_event_id,
-                created_at, updated_at
-           FROM editor_stickies
-          WHERE project_id = ?1"
-    );
-    transaction.execute(&sql, params![project_id])?;
-    Ok(())
-}
-
-fn restore_parked_editor_stickies(
-    transaction: &Transaction<'_>,
-    project_id: &str,
-) -> anyhow::Result<()> {
-    let sql = format!(
-        "INSERT OR IGNORE INTO editor_stickies (
-             id, project_id, document_key, body, palette_id, color_slot,
-             inline_offset, block_offset, z_index, version, tree_node_id,
-             codex_entry_id, phase_id, snippet_id, chronicle_event_id,
-             created_at, updated_at
-         )
-         SELECT parked.id, parked.project_id, parked.document_key, parked.body,
-                parked.palette_id, parked.color_slot, parked.inline_offset,
-                parked.block_offset, parked.z_index, parked.version,
-                parked.tree_node_id, parked.codex_entry_id, parked.phase_id,
-                parked.snippet_id, parked.chronicle_event_id, parked.created_at,
-                parked.updated_at
-           FROM temp.{EDITOR_STICKY_PARK_TABLE} AS parked
-          WHERE parked.project_id = ?1
-            AND (
-                (parked.tree_node_id IS NOT NULL AND EXISTS (
-                    SELECT 1 FROM tree_nodes
-                     WHERE tree_nodes.id = parked.tree_node_id
-                       AND tree_nodes.project_id = ?1
-                ))
-                OR
-                (parked.codex_entry_id IS NOT NULL AND EXISTS (
-                    SELECT 1 FROM codex_entries
-                     WHERE codex_entries.id = parked.codex_entry_id
-                       AND codex_entries.project_id = ?1
-                ) AND (
-                    parked.phase_id IS NULL OR EXISTS (
-                        SELECT 1 FROM codex_entry_phases
-                         WHERE codex_entry_phases.id = parked.phase_id
-                           AND codex_entry_phases.entry_id = parked.codex_entry_id
-                    )
-                ))
-                OR
-                (parked.snippet_id IS NOT NULL AND EXISTS (
-                    SELECT 1 FROM snippets
-                     WHERE snippets.id = parked.snippet_id
-                       AND snippets.project_id = ?1
-                ))
-                OR
-                (parked.chronicle_event_id IS NOT NULL AND EXISTS (
-                    SELECT 1 FROM events
-                     WHERE events.id = parked.chronicle_event_id
-                       AND events.project_id = ?1
-                ))
-            )"
-    );
-    transaction.execute(&sql, params![project_id])?;
-    transaction.execute_batch(&format!(
-        "DROP TABLE IF EXISTS temp.{EDITOR_STICKY_PARK_TABLE};"
-    ))?;
-    Ok(())
-}
-
 pub fn apply_project_snapshot_restore(
     db: &Database,
     payload: ApplyProjectSnapshotRestorePayload,
@@ -2681,18 +2894,51 @@ pub fn apply_project_snapshot_restore(
         if !structural {
             anyhow::bail!("legacy project snapshots cannot use structural restore");
         }
-        let canonical_inserts = ensure_restore_plan_is_snapshot_derived(
+        let mut table_cache = RestoreTableCache::default();
+        let CanonicalRestorePlan {
+            inserts: canonical_inserts,
+            dropped: plan_dropped,
+        } = ensure_restore_plan_is_snapshot_derived(
             &transaction,
             &payload.project_id,
             &payload.snapshot_id,
             &scopes,
             &payload.inserts,
+            &mut table_cache,
+        )?;
+        // The provenance of a document belongs to the scope that owns the
+        // document (DR-SRX-7). The plan carries every row of the snapshot, the
+        // restore inserts only those of the selected scopes' documents.
+        let canonical_inserts = restore_links::reshape_authorship_inserts(
+            &transaction,
+            &payload.snapshot_id,
+            &scopes,
+            canonical_inserts,
         )?;
         if let Some(response) = load_idempotent_response(&transaction, &idempotency_request)? {
             let result = serde_json::from_value(response)?;
             transaction.commit()?;
             return Ok(result);
         }
+        // A snapshot row whose parent is gone after the restore is given the
+        // form it would have had if the parent had been deleted after it
+        // (DR-SRX-26). This runs only here, after the renderer's plan has been
+        // compared with the canonical one, so the renderer decides nothing.
+        let link_shape = restore_links::shape(
+            &transaction,
+            &payload.project_id,
+            &payload.snapshot_id,
+            &scopes,
+        )?;
+        let restore_missing_parents::Resolved {
+            plan: canonical_inserts,
+            dropped: plan_dropped,
+        } = restore_missing_parents::resolve_with_dropped(
+            &transaction,
+            &link_shape,
+            canonical_inserts,
+            plan_dropped,
+        )?;
         if scopes.contains(&RestoreScope::Codex) {
             let target_entry_types = canonical_inserts
                 .iter()
@@ -2755,39 +3001,12 @@ pub fn apply_project_snapshot_restore(
             None
         };
 
-        let tree_prefix = format!("__grimodex_snapshot_tree_{}__", payload.snapshot_id);
-        let codex_prefix = format!("__grimodex_snapshot_codex_{}__", payload.snapshot_id);
-        let park_tree = scopes.contains(&RestoreScope::Body)
-            && !scopes.contains(&RestoreScope::Map)
-            && table_exists(&transaction, "map_node_positions")?;
-        let park_codex = scopes.contains(&RestoreScope::Codex)
-            && !scopes.contains(&RestoreScope::Map)
-            && table_exists(&transaction, "map_node_positions")?;
-        let park_editor_stickies_needed = !scopes.contains(&RestoreScope::Map)
-            && (scopes.contains(&RestoreScope::Body)
-                || scopes.contains(&RestoreScope::Codex)
-                || scopes.contains(&RestoreScope::Snippet))
-            && table_exists(&transaction, "editor_stickies")?;
-        if park_tree {
-            park_map_reference(
-                &transaction,
-                &payload.project_id,
-                "tree_node_id",
-                &tree_prefix,
-            )?;
-        }
-        if park_codex {
-            park_map_reference(
-                &transaction,
-                &payload.project_id,
-                "codex_entry_id",
-                &codex_prefix,
-            )?;
-        }
-        if park_editor_stickies_needed {
-            park_editor_stickies(&transaction, &payload.project_id)?;
-        }
+        // Set aside, in place, every link of a scope this restore does not
+        // replace to a row it deletes (DR-SRX-2). They come back, or fall away
+        // as the foreign key would, once the snapshot's rows are in.
+        let parked_links = restore_links::park(&transaction, &link_shape, &canonical_inserts)?;
 
+        let mut event_ids_before = None;
         if scopes.contains(&RestoreScope::Body) {
             delete_for_project(
                 &transaction,
@@ -2802,6 +3021,11 @@ pub fn apply_project_snapshot_restore(
                 &payload.project_id,
             )?;
             if snapshot_has_aux(&transaction, &payload.snapshot_id, "events")? {
+                event_ids_before = Some(live_id_set(
+                    &transaction,
+                    "SELECT id FROM events WHERE project_id = ?1",
+                    &payload.project_id,
+                )?);
                 delete_for_project(
                     &transaction,
                     "events",
@@ -2916,8 +3140,9 @@ pub fn apply_project_snapshot_restore(
                     Value::from(uuid::Uuid::new_v4().to_string()),
                 );
             }
-            insert_record(
+            insert_record_cached(
                 &transaction,
+                &mut table_cache,
                 insert.table.as_str(),
                 &row,
                 insert.mode == SnapshotInsertMode::Replace,
@@ -2928,63 +3153,94 @@ pub fn apply_project_snapshot_restore(
                 mode: insert.mode,
             });
         }
-        for insert in &applied_inserts {
-            ensure_inserted_row_is_project_scoped(&transaction, &payload.project_id, insert)?;
-            if insert.table == SnapshotRestoreTable::TreeNodes
-                && insert.row.get("node_type").and_then(Value::as_str) == Some("scene")
+        // Ownership is judged a chunk of consecutive rows of one table at a
+        // time, and each row's scene binding follows the judgement of the
+        // chunk it is in. The order of refusals is the per-row order: rows
+        // before the first row that is not owned (or has no usable key) are
+        // bound first, in plan order, and only then is that row refused. A
+        // binding writes only the scene-scope tables, none of which is read by
+        // an ownership rule, so judging the rest of a chunk before binding its
+        // earlier rows cannot change a verdict.
+        let mut chunk_start = 0;
+        while chunk_start < applied_inserts.len() {
+            let table = applied_inserts[chunk_start].table;
+            let mut chunk_end = chunk_start + 1;
+            while chunk_end < applied_inserts.len()
+                && chunk_end - chunk_start < OWNERSHIP_CHECK_CHUNK_ROWS
+                && applied_inserts[chunk_end].table == table
             {
-                let scene_id = insert
-                    .row
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow::anyhow!("restored scene row has no id"))?;
-                let updated_at = insert
-                    .row
-                    .get("updated_at")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow::anyhow!("restored scene row has no updated_at"))?;
-                crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
-                    &transaction,
-                    &payload.project_id,
-                    scene_id,
-                    updated_at,
-                )?;
-                // A snapshot may replace an existing scene row. Preserve its
-                // Native incarnation, but bind the restored source timestamp
-                // so the prior eligibility token cannot survive the restore.
-                scene_scope_refresh_events.push(
-                    crate::narrative_extraction::refresh_scene_scope_source_token_in_tx(
+                chunk_end += 1;
+            }
+            let chunk = &applied_inserts[chunk_start..chunk_end];
+            let verdict =
+                judge_chunk_ownership(&transaction, &mut table_cache, &payload.project_id, chunk)?;
+            for insert in &chunk[..verdict.checked] {
+                if insert.table == SnapshotRestoreTable::TreeNodes
+                    && insert.row.get("node_type").and_then(Value::as_str) == Some("scene")
+                {
+                    let scene_id = insert
+                        .row
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow::anyhow!("restored scene row has no id"))?;
+                    let updated_at = insert
+                        .row
+                        .get("updated_at")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow::anyhow!("restored scene row has no updated_at"))?;
+                    crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
                         &transaction,
                         &payload.project_id,
                         scene_id,
                         updated_at,
-                    )?,
-                );
+                        crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+                    )?;
+                    // A snapshot may replace an existing scene row. Preserve its
+                    // Native incarnation, but bind the restored source timestamp
+                    // so the prior eligibility token cannot survive the restore.
+                    scene_scope_refresh_events.push(
+                        crate::narrative_extraction::refresh_scene_scope_source_token_in_tx(
+                            &transaction,
+                            &payload.project_id,
+                            scene_id,
+                            updated_at,
+                        )?,
+                    );
+                }
             }
+            match verdict.stop {
+                None => {}
+                Some(OwnershipStop::NotScoped) => {
+                    anyhow::bail!(
+                        "project snapshot insert for '{}' is not scoped to project '{}'",
+                        chunk[verdict.checked].table.as_str(),
+                        payload.project_id
+                    );
+                }
+                Some(OwnershipStop::BadKey(error)) => return Err(error),
+            }
+            chunk_start = chunk_end;
         }
 
-        if park_editor_stickies_needed {
-            restore_parked_editor_stickies(&transaction, &payload.project_id)?;
-        }
-
-        if park_tree {
-            restore_parked_map_reference(
+        if let Some(before) = event_ids_before {
+            let after = live_id_set(
+                &transaction,
+                "SELECT id FROM events WHERE project_id = ?1",
+                &payload.project_id,
+            )?;
+            let removed = removed_event_ids(&before, &after);
+            append_event_existence_decisions_in_tx(
                 &transaction,
                 &payload.project_id,
-                "tree_node_id",
-                "tree_nodes",
-                &tree_prefix,
+                EventExistenceChange::Removed {
+                    event_ids: &removed,
+                    via: RemovedVia::SnapshotRestore,
+                },
             )?;
         }
-        if park_codex {
-            restore_parked_map_reference(
-                &transaction,
-                &payload.project_id,
-                "codex_entry_id",
-                "codex_entries",
-                &codex_prefix,
-            )?;
-        }
+        let link_dropped = restore_links::restore(&transaction, &link_shape, &parked_links)?;
+        restore_links::ensure_nothing_left_parked(&transaction, &link_shape, &parked_links)?;
+        let dropped = restore_links::merge_dropped(link_dropped.clone(), &plan_dropped);
 
         let feed_after = capture_snapshot_feed_state(
             &transaction,
@@ -2998,7 +3254,39 @@ pub fn apply_project_snapshot_restore(
         let mut feed_events =
             build_snapshot_restore_feed_events(&payload.project_id, &feed_before, &feed_after)?;
         feed_events.extend(scene_scope_refresh_events);
+        // A restore of any scope removes the project's body declarations in
+        // this transaction (CB-1). A Body scope already dropped the rows with
+        // their Scenes (the binding is recreated, so a new incarnation); this
+        // clears what remains. The clear's events join the restore's feed
+        // transaction, but a net no-op restore must stay a no-op (no project
+        // restore marker, no Epoch rotation) for a declaration alone, so the
+        // events are dropped then and only the columns are cleared.
+        let declaration_clear_events =
+            crate::narrative_extraction::scene_body_declaration::clear_scene_body_declarations_in_tx(
+                &transaction,
+                &payload.project_id,
+                crate::narrative_extraction::scene_body_declaration::SceneBodyDeclarationClearScope::Project,
+            )?;
+        if !feed_events.is_empty() {
+            feed_events.extend(declaration_clear_events);
+        }
         if feed_events.is_empty() {
+            // A restore that let a link go is not a net no-op: a link only
+            // falls away when the row it named is gone, and that changes a
+            // Feed object. The two cannot disagree; if they ever do, stop
+            // instead of reporting "nothing changed" over lost links
+            // (DR-SRX-2, the second guard).
+            //
+            // Only the links of the other scopes are compared with the Feed.
+            // A snapshot row left out or cleared because its parent is gone
+            // (`plan_dropped`) says nothing about the live database: the
+            // live row may already be in that form (the parent was deleted
+            // after the snapshot), so the restore can be a net no-op and
+            // still report it (DR-SRX-28).
+            anyhow::ensure!(
+                link_dropped.is_empty(),
+                "project snapshot restore dropped links ({link_dropped:?}) but changed no Feed object"
+            );
             // A net no-op must not manufacture a project restore marker merely
             // to satisfy the non-empty Feed transaction contract.
             // Persist the retry receipt at the current canonical tail instead.
@@ -3014,6 +3302,7 @@ pub fn apply_project_snapshot_restore(
                 change_event_uid: None,
                 maintenance_transaction_id: None,
                 no_op: true,
+                dropped,
             };
             insert_idempotent_response(
                 &transaction,
@@ -3032,7 +3321,7 @@ pub fn apply_project_snapshot_restore(
             "requestId": payload.request_id,
             "scopes": ordered_scopes.iter().map(|scope| scope.as_str()).collect::<Vec<_>>(),
         });
-        let append = append_canonical_and_narrative_change_in_tx(
+        let append = append_snapshot_restore_in_tx(
             &transaction,
             &payload.project_id,
             &payload.session_id,
@@ -3125,6 +3414,7 @@ pub fn apply_project_snapshot_restore(
             change_event_uid: Some(change_event_uid),
             maintenance_transaction_id: Some(append.narrative.transaction_id),
             no_op: false,
+            dropped,
         };
         insert_idempotent_response(
             &transaction,
@@ -3163,6 +3453,7 @@ mod tests {
                     project_id,
                     scene_id,
                     "2026-07-30T00:00:00.000Z",
+                    crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
                 )?;
             }
             conn.execute(
@@ -3257,7 +3548,10 @@ mod tests {
     ) -> ApplyProjectSnapshotRestorePayload {
         let selected = scopes.iter().copied().collect::<HashSet<_>>();
         let inserts = db
-            .with_conn(|conn| build_canonical_restore_plan(conn, "p1", snapshot_id, &selected))
+            .with_conn(|conn| {
+                build_canonical_restore_plan(conn, "p1", snapshot_id, &selected)
+                    .map(|plan| plan.inserts)
+            })
             .expect("build canonical test restore plan");
         ApplyProjectSnapshotRestorePayload {
             request_id: request_id.to_string(),
@@ -3281,6 +3575,7 @@ mod tests {
                 "p1",
                 "t1",
                 "2026-07-30T00:00:00.000Z",
+                crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
             )?;
             conn.execute(
                 "UPDATE narrative_scene_scope_bindings
@@ -3368,6 +3663,101 @@ mod tests {
         .expect("verify rejected Codex-only restores are atomic");
     }
 
+    #[test]
+    fn codex_only_snapshot_restore_preserves_erm_ledgers() {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO identity_correction_rule_revisions
+                    (id, project_id, rule_id, revision_no, state, kind, scope_kind,
+                     surface_text, entry_id, provenance_kind, provenance_ref, actor_id,
+                     created_at, request_id)
+                 VALUES ('rule-r1', 'p1', 'rule-1', 1, 'active', 'must-link-surface', 'any',
+                         'Name', 'entry-1', 'manual', 'manual', 'author', 'now', 'rule-request');
+                 INSERT INTO codex_entries (id, project_id, type, name)
+                 VALUES ('entry-live', 'p1', 'character', 'Live');
+                 INSERT INTO identity_lineage_operations
+                    (id, project_id, op_kind, reason, actor_id, created_at, request_id,
+                     applied_change_sequence)
+                 VALUES ('op-1', 'p1', 'merge', 'reason', 'author', 'now', 'op-request', 1);
+                 INSERT INTO identity_lineage_mappings
+                    (operation_id, ordinal, source_entry_id, target_entry_id, source_disposition)
+                 VALUES ('op-1', 0, 'entry-1', 'entry-2', 'retired');
+                 INSERT INTO identity_lineage_reference_assignments
+                    (operation_id, ordinal, reference_kind, reference_id, from_entry_id, to_entry_id)
+                 VALUES ('op-1', 0, 'codex-entry', 'entry-1', 'entry-1', 'entry-2');
+                 INSERT INTO narrative_extraction_runs
+                    (id, project_id, surface_path_id, scope_json, spec_json, spec_digest, status, created_at)
+                 VALUES ('run-erm', 'p1', 'surface', '{}', '{}', 'digest', 'completed', 'now');
+                 INSERT INTO narrative_proposal_sets
+                    (id, run_id, project_id, set_kind, status, summary_json, created_at, updated_at)
+                 VALUES ('set-erm', 'run-erm', 'p1', 'test', 'draft', '{}', 'now', 'now');
+                 INSERT INTO narrative_proposals
+                    (id, proposal_set_id, proposal_key, kind, payload_json, created_at, updated_at)
+                 VALUES ('proposal-erm', 'set-erm', 'key', 'test', '{}', 'now', 'now');
+                 INSERT INTO narrative_proposal_revisions
+                    (id, proposal_id, revision_number, payload_json, origin_kind, created_at, created_by)
+                 VALUES ('proposal-r1', 'proposal-erm', 1, '{}', 'legacy-unbound', 'now', 'author');
+                 INSERT INTO identity_correction_applications
+                    (id, project_id, origin_proposal_revision_id, input_proposal_revision_id,
+                     rule_revision_id, route, outcome, reason_code, reapply_batch_id, created_at)
+                 VALUES ('application-1', 'p1', 'proposal-r1', 'proposal-r1', 'rule-r1',
+                         'extraction', 'conflict', 'test', 'extraction-run-1', 'now');",
+            )?;
+            Ok(())
+        })
+        .expect("seed immutable ERM history");
+
+        create_project_snapshot(&db, empty_snapshot("s-erm-partial"))
+            .expect("create Codex partial-restore snapshot");
+        apply_project_snapshot_restore(
+            &db,
+            canonical_restore_payload(
+                &db,
+                "restore-erm-codex",
+                "s-erm-partial",
+                vec![RestoreScope::Codex],
+            ),
+        )
+        .expect("Codex restore must not be blocked by ERM history");
+
+        db.with_conn(|conn| {
+            for (table, id_column, id) in [
+                ("identity_correction_rule_revisions", "id", "rule-r1"),
+                ("identity_lineage_operations", "id", "op-1"),
+                ("identity_lineage_mappings", "operation_id", "op-1"),
+                (
+                    "identity_lineage_reference_assignments",
+                    "operation_id",
+                    "op-1",
+                ),
+                ("identity_correction_applications", "id", "application-1"),
+            ] {
+                let count: i64 = conn.query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE {id_column} = ?1"),
+                    [id],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(count, 1, "Codex restore changed {table}");
+            }
+            Ok(())
+        })
+        .expect("verify ERM history survived partial restore");
+        db.with_conn(|conn| {
+            let codex_count: i64 = conn.query_row(
+                "SELECT count(*) FROM codex_entries WHERE id = 'entry-live'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                codex_count, 0,
+                "Codex restore must replace its selected scope"
+            );
+            Ok(())
+        })
+        .expect("verify Codex scope was actually restored");
+    }
+
     fn character_snapshot(snapshot_id: &str) -> CreateProjectSnapshotPayload {
         let mut snapshot = empty_snapshot(snapshot_id);
         snapshot.codex_rows = vec![raw(json!({
@@ -3415,7 +3805,13 @@ mod tests {
                        FROM narrative_scene_scope_bindings
                       WHERE project_id = 'p1' AND scene_id = 't1'",
                     [],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
                 )?)
             })
             .expect("read missing-current corruption");
@@ -3455,8 +3851,7 @@ mod tests {
         let type_db = fixture();
         seed_referenced_character(&type_db);
         let type_snapshot = character_snapshot("s-codex-type-current");
-        create_project_snapshot(&type_db, type_snapshot)
-            .expect("create type-current snapshot");
+        create_project_snapshot(&type_db, type_snapshot).expect("create type-current snapshot");
         type_db
             .with_conn(|conn| {
                 conn.execute(
@@ -3474,7 +3869,13 @@ mod tests {
                        FROM narrative_scene_scope_bindings
                       WHERE project_id = 'p1' AND scene_id = 't1'",
                     [],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
                 )?)
             })
             .expect("read type-current corruption");
@@ -3645,6 +4046,123 @@ mod tests {
             .filter_map(|row| row["id"].as_str())
             .collect::<Vec<_>>();
         assert_eq!(ids, vec!["l1"]);
+    }
+
+    fn raw_binding(db: &Database, scene_id: &str) -> (String, String, i64, String, String) {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT scene_incarnation_id, compatibility_marker, version,
+                        source_token, knowledge_holder_json
+                   FROM narrative_scene_scope_bindings WHERE scene_id = ?1",
+                [scene_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            )?)
+        })
+        .expect("read raw binding")
+    }
+
+    fn tree_body_token(db: &Database, scene_id: &str) -> String {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT 'v' || version || '@' || updated_at FROM tree_nodes WHERE id = ?1",
+                [scene_id],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("read body Source token")
+    }
+
+    /// X1-2 test 10 (binding side). A body restore replaces the Scene rows, so
+    /// the restored Scene's binding is created again by Native: a new
+    /// incarnation, the default (unapproved) A1, generation 1 and then 2 for the
+    /// restore's own refresh. Nothing of the binding before the restore
+    /// survives, so an earlier A1 approval or generation cannot match again.
+    /// The restored row can carry the very body Source token
+    /// (`v{version}@{updated_at}`) it had when it was captured; that is outside
+    /// the monotonic guarantee, which holds inside one restore epoch.
+    #[test]
+    fn snapshot_body_restore_rebuilds_bindings() {
+        let db = fixture();
+        seed_referenced_character(&db);
+        // The captured row is the live row as of the snapshot (version 0, the
+        // snapshot's timestamp), so a restore puts that exact token back.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET updated_at = '2026-07-30T00:00:00.000Z' WHERE id = 't1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("align the live row with the snapshot row");
+        let token_at_capture = tree_body_token(&db, "t1");
+        let before = raw_binding(&db, "t1");
+        assert_eq!(before.1, "explicit");
+        assert!(before.4.contains("c1"));
+        create_project_snapshot(&db, empty_snapshot("s-bindings")).expect("create snapshot");
+
+        // The live Scene moves on: a body-version bump and a title edit.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET title = 'Edited', version = version + 1,
+                        updated_at = '2026-08-01T00:00:00.000Z'
+                  WHERE id = 't1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("edit the live Scene");
+        assert_ne!(tree_body_token(&db, "t1"), token_at_capture);
+
+        let restore = canonical_restore_payload(
+            &db,
+            "restore-bindings",
+            "s-bindings",
+            vec![RestoreScope::Body],
+        );
+        apply_project_snapshot_restore(&db, restore).expect("restore body");
+
+        let after = raw_binding(&db, "t1");
+        assert_ne!(after.0, before.0, "a new Scene incarnation");
+        assert_eq!(after.1, "unknown", "the default A1 marker");
+        assert!(
+            !after.4.contains("c1"),
+            "no character holder survives: {}",
+            after.4
+        );
+        assert_eq!(after.2, 2, "generation 1 plus the restore's own refresh");
+        assert_ne!(after.3, before.3, "a new v1 source token");
+        // The restored row's body Source token is the one it had at capture.
+        assert_eq!(tree_body_token(&db, "t1"), token_at_capture);
+        db.with_conn(|conn| {
+            let epochs: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM narrative_semantic_epochs WHERE reason = 'restore'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(epochs, 1, "the restore rotates the semantic epoch");
+            let scope_events: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM narrative_change_events event
+                   JOIN narrative_change_transactions tx ON tx.id = event.transaction_id
+                  WHERE tx.request_id = 'restore-bindings'
+                    AND json_extract(event.object_key_json, '$.kind') = 'scene-scope'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                scope_events, 1,
+                "one scene-scope event for the restored Scene"
+            );
+            Ok(())
+        })
+        .expect("verify the restore epoch and Feed");
     }
 
     #[test]
@@ -4704,7 +5222,7 @@ mod tests {
                 RestoreScope::Snippet,
             ],
         );
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
                 AuthAction::Insert {
                     table_name: "state_snapshots",
@@ -4717,7 +5235,7 @@ mod tests {
         .expect("install state snapshot insert authorizer");
         let error = apply_project_snapshot_restore(&db, payload)
             .expect_err("state snapshot insert denial must abort the restore");
-        db.with_conn(|conn| {
+        db.with_conn_mut(|conn| {
             conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
             Ok(())
         })
@@ -4761,5 +5279,605 @@ mod tests {
             Ok(())
         })
         .expect("verify complete restore rollback");
+    }
+
+    use crate::narrative_extraction::scene_body_declaration::test_support::{
+        set_raw_declaration_cells_for_test, set_scene_body_declaration_for_test, test_declaration,
+    };
+
+    fn declare_scene(db: &Database, project_id: &str, scene_id: &str) {
+        db.with_conn_mut(|conn| {
+            crate::narrative_extraction::with_immediate_transaction(conn, |conn| {
+                let declaration = test_declaration(conn, project_id, scene_id)?;
+                set_scene_body_declaration_for_test(conn, &declaration)
+            })
+        })
+        .expect("declare the scene");
+    }
+
+    fn declaration_cells(db: &Database, scene_id: &str) -> (Option<String>, Option<String>) {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT body_declaration_json, body_declaration_token
+                   FROM narrative_scene_scope_bindings WHERE scene_id = ?1",
+                [scene_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .expect("read declaration cells")
+    }
+
+    fn v1_columns(db: &Database, scene_id: &str) -> (String, i64, String) {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT scene_incarnation_id, version, source_token
+                   FROM narrative_scene_scope_bindings WHERE scene_id = ?1",
+                [scene_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .expect("read v1 columns")
+    }
+
+    fn declaration_event_count(db: &Database) -> i64 {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM narrative_change_events
+                  WHERE json_extract(object_key_json, '$.kind') = 'scene-body-declaration'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("count declaration events")
+    }
+
+    #[test]
+    fn project_snapshot_restore_clears_declarations_in_every_scope() {
+        for scope in [
+            RestoreScope::Body,
+            RestoreScope::Codex,
+            RestoreScope::Snippet,
+            RestoreScope::Labels,
+        ] {
+            let db = fixture();
+            create_project_snapshot(&db, empty_snapshot("s-decl")).expect("create snapshot");
+            declare_scene(&db, "p1", "t1");
+            declare_scene(&db, "p2", "t2");
+            let v1_before = v1_columns(&db, "t1");
+            let other_project_before = declaration_cells(&db, "t2");
+            assert!(declaration_cells(&db, "t1").0.is_some());
+
+            let payload = canonical_restore_payload(&db, "restore-decl", "s-decl", vec![scope]);
+            apply_project_snapshot_restore(&db, payload).expect("restore");
+
+            assert_eq!(
+                declaration_cells(&db, "t1"),
+                (None, None),
+                "the project's declaration survives a {scope:?} restore"
+            );
+            // The other project's declaration is not this project's to clear.
+            assert_eq!(declaration_cells(&db, "t2"), other_project_before);
+            assert!(other_project_before.0.is_some());
+            let v1_after = v1_columns(&db, "t1");
+            if scope == RestoreScope::Body {
+                // The Scene rows were replaced, so the binding is recreated:
+                // the declaration went with the row (a new incarnation).
+                assert_ne!(v1_after.0, v1_before.0, "a new Scene incarnation");
+            } else {
+                assert_eq!(
+                    v1_after.0, v1_before.0,
+                    "{scope:?}: the binding row is the same row"
+                );
+                assert_eq!(
+                    (v1_after.1, &v1_after.2),
+                    (v1_before.1, &v1_before.2),
+                    "{scope:?}: the clear writes no v1 column"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clear_events_are_declaration_kind_events_and_ride_the_restore_transaction() {
+        let db = fixture();
+        create_project_snapshot(&db, empty_snapshot("s-ride")).expect("create snapshot");
+        db.with_conn(|conn| {
+            conn.execute("UPDATE labels SET name = 'Renamed' WHERE id = 'l1'", [])?;
+            Ok(())
+        })
+        .expect("change the labels after the snapshot");
+        declare_scene(&db, "p1", "t1");
+        let events_before = declaration_event_count(&db);
+
+        let payload =
+            canonical_restore_payload(&db, "restore-ride", "s-ride", vec![RestoreScope::Labels]);
+        let result = apply_project_snapshot_restore(&db, payload).expect("restore labels");
+        assert!(!result.no_op);
+
+        assert_eq!(declaration_cells(&db, "t1"), (None, None));
+        assert_eq!(declaration_event_count(&db), events_before + 1);
+        db.with_conn(|conn| {
+            let events: Vec<(String, Option<String>)> = {
+                let mut statement = conn.prepare(
+                    "SELECT json_extract(e.object_key_json, '$.kind'),
+                            json_extract(e.object_key_json, '$.sceneId')
+                       FROM narrative_change_transactions t
+                       JOIN narrative_change_events e ON e.transaction_id = t.id
+                      WHERE t.request_id = 'restore-ride'
+                      ORDER BY e.event_ordinal",
+                )?;
+                let rows = statement
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            assert!(
+                events
+                    .iter()
+                    .any(|(kind, scene)| kind == "scene-body-declaration"
+                        && scene.as_deref() == Some("t1")),
+                "the clear is announced in the restore's transaction: {events:?}"
+            );
+            // The transaction also holds the restore's own kinds, so it is not
+            // a declaration-only transaction and keeps dirtying the Indexes.
+            assert!(
+                events
+                    .iter()
+                    .any(|(kind, _)| kind != "scene-body-declaration"),
+                "{events:?}"
+            );
+            let origin: String = conn.query_row(
+                "SELECT origin FROM narrative_change_transactions
+                  WHERE request_id = 'restore-ride'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(origin, "restore");
+            Ok(())
+        })
+        .expect("inspect the restore transaction");
+    }
+
+    #[test]
+    fn net_no_op_restore_clears_declaration_columns_without_manufacturing_history() {
+        let db = fixture();
+        create_project_snapshot(&db, empty_snapshot("s-noop-decl")).expect("create snapshot");
+        declare_scene(&db, "p1", "t1");
+        let history = |db: &Database| -> (i64, i64) {
+            db.with_conn(|conn| {
+                Ok((
+                    conn.query_row("SELECT COUNT(*) FROM narrative_change_events", [], |row| {
+                        row.get(0)
+                    })?,
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM narrative_semantic_epochs",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                ))
+            })
+            .expect("count history")
+        };
+        let history_before = history(&db);
+
+        let payload = canonical_restore_payload(
+            &db,
+            "restore-noop-decl",
+            "s-noop-decl",
+            vec![RestoreScope::Labels],
+        );
+        let result = apply_project_snapshot_restore(&db, payload).expect("no-op restore");
+        assert!(result.no_op);
+
+        // The author's declaration still never survives a restore ...
+        assert_eq!(declaration_cells(&db, "t1"), (None, None));
+        // ... but a declaration alone does not turn a net no-op into a
+        // project restore (no project marker, no Epoch rotation).
+        assert_eq!(history(&db), history_before);
+    }
+
+    #[test]
+    fn project_snapshot_restore_clears_corrupted_declaration_rows_without_failing() {
+        use rusqlite::types::Value as SqlValue;
+        let db = fixture();
+        create_project_snapshot(&db, empty_snapshot("s-broken")).expect("create snapshot");
+        db.with_conn(|conn| {
+            set_raw_declaration_cells_for_test(
+                conn,
+                "p1",
+                "t1",
+                SqlValue::Text("{not json".to_string()),
+                SqlValue::Null,
+            )
+        })
+        .expect("half-set corrupted row");
+        let payload =
+            canonical_restore_payload(&db, "restore-broken", "s-broken", vec![RestoreScope::Codex]);
+        apply_project_snapshot_restore(&db, payload)
+            .expect("a broken row does not stop the restore");
+        assert_eq!(declaration_cells(&db, "t1"), (None, None));
+    }
+
+    #[test]
+    fn snapshot_restore_failure_leaves_declarations_untouched() {
+        let db = fixture();
+        seed_all_body_kinds_snapshot(&db, "s-decl-failure");
+        declare_scene(&db, "p1", "t1");
+        let cells_before = declaration_cells(&db, "t1");
+        let v1_before = v1_columns(&db, "t1");
+        let events_before = declaration_event_count(&db);
+        assert!(cells_before.0.is_some());
+        let payload = canonical_restore_payload(
+            &db,
+            "restore-decl-failure",
+            "s-decl-failure",
+            vec![
+                RestoreScope::Body,
+                RestoreScope::Codex,
+                RestoreScope::Snippet,
+            ],
+        );
+        db.with_conn_mut(|conn| {
+            conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Insert {
+                    table_name: "state_snapshots",
+                    ..
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))?;
+            Ok(())
+        })
+        .expect("install state snapshot insert authorizer");
+        apply_project_snapshot_restore(&db, payload)
+            .expect_err("state snapshot insert denial must abort the restore");
+        db.with_conn_mut(|conn| {
+            conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+            Ok(())
+        })
+        .expect("remove state snapshot insert authorizer");
+
+        // The Body scope's row replacement and the clear rolled back with it.
+        assert_eq!(declaration_cells(&db, "t1"), cells_before);
+        assert_eq!(v1_columns(&db, "t1"), v1_before);
+        assert_eq!(declaration_event_count(&db), events_before);
+    }
+
+    /// SDEF/1 A2: a project snapshot body restore rebuilds the bindings as
+    /// `unknown` even when the project has a default (R10), and the default
+    /// itself is not captured or restored.
+    #[test]
+    fn sdef_snapshot_body_restore_does_not_inherit_the_project_default() {
+        let db = fixture();
+        create_project_snapshot(&db, empty_snapshot("s-sdef")).expect("create snapshot");
+        crate::narrative_extraction::scene_scope_default_tests::set_main_line_default(&db, "p1");
+        let restore =
+            canonical_restore_payload(&db, "restore-sdef", "s-sdef", vec![RestoreScope::Body]);
+        apply_project_snapshot_restore(&db, restore).expect("restore body");
+        assert_eq!(raw_binding(&db, "t1").1, "unknown");
+        let default = db
+            .with_read_transaction(|conn| {
+                crate::narrative_extraction::read_narrative_scope_project_default(conn, "p1")
+            })
+            .expect("read default");
+        assert_eq!(default.version, 1, "the restore keeps the current default");
+    }
+
+    /// The chunked ownership question must give, for every key, the answer
+    /// the earlier one-row `"<column>" = ?` gave: affinity, NULL and storage
+    /// class included. Keys of every storage class are tried against columns
+    /// of every affinity, one at a time and in one chunk.
+    #[test]
+    fn chunked_ownership_equals_per_row() {
+        let conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch(
+            "CREATE TABLE t_int (id INTEGER PRIMARY KEY, project_id TEXT);
+             CREATE TABLE t_text (id TEXT PRIMARY KEY, project_id TEXT);
+             CREATE TABLE t_num (id NUMERIC PRIMARY KEY, project_id TEXT);
+             CREATE TABLE t_real (id REAL PRIMARY KEY, project_id TEXT);
+             CREATE TABLE t_none (id PRIMARY KEY, project_id TEXT);
+             CREATE TABLE t_blob (id BLOB PRIMARY KEY, project_id TEXT);
+             CREATE TABLE t_comp (a TEXT, b INTEGER, project_id TEXT, PRIMARY KEY (a, b));
+             CREATE TABLE t_child (id TEXT PRIMARY KEY, parent TEXT);
+             INSERT INTO t_int VALUES (1, 'p1'), (2, 'p2'), (3, 'p1');
+             INSERT INTO t_text VALUES ('1', 'p1'), ('2', 'p2'), ('a', 'p1'), ('1.0', 'p1'), (' 1', 'p1'), (NULL, 'p1');
+             INSERT INTO t_num VALUES (1, 'p1'), (2, 'p2'), (1.5, 'p1');
+             INSERT INTO t_real VALUES (1.0, 'p1'), (2.0, 'p2'), (1.5, 'p1');
+             INSERT INTO t_none VALUES (1, 'p1'), ('1', 'p1'), (2, 'p2'), (x'31', 'p1'), (1.5, 'p1'), (NULL, 'p1');
+             INSERT INTO t_blob VALUES (x'31', 'p1'), (x'32', 'p2'), (1, 'p1'), ('1', 'p1');
+             INSERT INTO t_comp VALUES ('a', 1, 'p1'), ('a', 2, 'p2'), ('1', 1, 'p1'), (NULL, 1, 'p1'), ('a', NULL, 'p1');
+             INSERT INTO t_child VALUES ('c1', '1'), ('c2', '2'), ('c3', '3');",
+        )
+        .expect("schema");
+        let probes = vec![
+            SqlValue::Integer(1),
+            SqlValue::Integer(2),
+            SqlValue::Integer(3),
+            SqlValue::Integer(99),
+            SqlValue::Text("1".to_string()),
+            SqlValue::Text("2".to_string()),
+            SqlValue::Text("3".to_string()),
+            SqlValue::Text("1.0".to_string()),
+            SqlValue::Text(" 1".to_string()),
+            SqlValue::Text("01".to_string()),
+            SqlValue::Text("a".to_string()),
+            SqlValue::Text("c1".to_string()),
+            SqlValue::Text("c2".to_string()),
+            SqlValue::Real(1.0),
+            SqlValue::Real(1.5),
+            SqlValue::Real(2.0),
+            SqlValue::Null,
+            SqlValue::Blob(b"1".to_vec()),
+            SqlValue::Blob(b"2".to_vec()),
+        ];
+
+        fn per_row(
+            conn: &Connection,
+            table: &str,
+            keys: &[&str],
+            predicate: &str,
+            row: &[SqlValue],
+        ) -> bool {
+            let key_predicate = keys
+                .iter()
+                .map(|column| format!("\"{column}\" = ?"))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let sql = format!(
+                "SELECT EXISTS(SELECT 1 FROM \"{table}\" WHERE {key_predicate} AND ({predicate}))"
+            );
+            let mut values = row.to_vec();
+            values.push(SqlValue::Text("p1".to_string()));
+            conn.query_row(&sql, params_from_iter(values.iter()), |r| r.get(0))
+                .expect("per row")
+        }
+
+        let mut owned_seen = 0;
+        let mut refused_seen = 0;
+        let mut check = |table: &str, keys: &[&str], predicate: &str, rows: Vec<Vec<SqlValue>>| {
+            let owned = rows
+                .iter()
+                .map(|row| per_row(&conn, table, keys, predicate, row))
+                .collect::<Vec<_>>();
+            owned_seen += owned.iter().filter(|owned| **owned).count();
+            refused_seen += owned.iter().filter(|owned| !**owned).count();
+            let key_names = keys.iter().map(|key| key.to_string()).collect::<Vec<_>>();
+            let chunked = |rows: &[Vec<SqlValue>]| {
+                let flat = rows.iter().flatten().cloned().collect::<Vec<_>>();
+                first_unowned_row(&conn, table, &key_names, predicate, 1, "p1", &flat)
+                    .expect("chunked")
+            };
+            for (index, row) in rows.iter().enumerate() {
+                let alone = chunked(std::slice::from_ref(row));
+                assert_eq!(alone.is_none(), owned[index], "{table} {row:?} alone");
+            }
+            for start in 0..rows.len() {
+                let expected = owned[start..].iter().position(|owned| !*owned);
+                assert_eq!(chunked(&rows[start..]), expected, "{table} from {start}");
+            }
+        };
+
+        let single = |probes: &[SqlValue]| {
+            probes
+                .iter()
+                .map(|value| vec![value.clone()])
+                .collect::<Vec<_>>()
+        };
+        for table in ["t_int", "t_text", "t_num", "t_real", "t_none", "t_blob"] {
+            check(table, &["id"], "project_id = ?", single(&probes));
+        }
+        check(
+            "t_child",
+            &["id"],
+            "parent IN (SELECT id FROM t_int WHERE project_id = ?)",
+            single(&probes),
+        );
+        let mut pairs = Vec::new();
+        for a in &probes {
+            for b in &probes {
+                pairs.push(vec![a.clone(), b.clone()]);
+            }
+        }
+        check("t_comp", &["a", "b"], "project_id = ?", pairs);
+        assert!(
+            owned_seen > 20 && refused_seen > 20,
+            "the probe must discriminate"
+        );
+    }
+
+    /// The only ownership rule with five binds (`authorship_spans`: an OR over
+    /// five parents) gives, chunked, the answer the one-row question gave. A
+    /// row is owned when any one of its parents belongs to the project.
+    #[test]
+    fn a_five_bind_predicate_chunked_equals_per_row() {
+        let spec = AUX_SPECS
+            .iter()
+            .find(|spec| spec.table == "authorship_spans")
+            .expect("the authorship_spans rule");
+        assert_eq!(spec.binds, 5, "the rule this test is about");
+        let conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch(
+            "CREATE TABLE tree_nodes (id TEXT PRIMARY KEY, project_id TEXT);
+             CREATE TABLE codex_entries (id TEXT PRIMARY KEY, project_id TEXT);
+             CREATE TABLE snippets (id TEXT PRIMARY KEY, project_id TEXT);
+             CREATE TABLE codex_detail_values (id TEXT PRIMARY KEY, entry_id TEXT);
+             CREATE TABLE map_boards (id TEXT PRIMARY KEY, project_id TEXT);
+             CREATE TABLE map_stickies (id TEXT PRIMARY KEY, board_id TEXT);
+             CREATE TABLE authorship_spans (
+                 id TEXT PRIMARY KEY, node_id TEXT, codex_entry_id TEXT, snippet_id TEXT,
+                 detail_value_id TEXT, sticky_id TEXT);
+             INSERT INTO tree_nodes VALUES ('n1', 'p1'), ('n2', 'p2');
+             INSERT INTO codex_entries VALUES ('c1', 'p1'), ('c2', 'p2');
+             INSERT INTO snippets VALUES ('sn1', 'p1'), ('sn2', 'p2');
+             INSERT INTO codex_detail_values VALUES ('d1', 'c1'), ('d2', 'c2');
+             INSERT INTO map_boards VALUES ('b1', 'p1'), ('b2', 'p2');
+             INSERT INTO map_stickies VALUES ('st1', 'b1'), ('st2', 'b2');
+             INSERT INTO authorship_spans VALUES
+                 ('s1', 'n1', NULL, NULL, NULL, NULL),
+                 ('s2', 'n2', NULL, NULL, NULL, NULL),
+                 ('s3', NULL, 'c1', NULL, NULL, NULL),
+                 ('s4', NULL, 'c2', NULL, NULL, NULL),
+                 ('s5', NULL, NULL, 'sn1', NULL, NULL),
+                 ('s6', NULL, NULL, 'sn2', NULL, NULL),
+                 ('s7', NULL, NULL, NULL, 'd1', NULL),
+                 ('s8', NULL, NULL, NULL, 'd2', NULL),
+                 ('s9', NULL, NULL, NULL, NULL, 'st1'),
+                 ('s10', NULL, NULL, NULL, NULL, 'st2'),
+                 ('s11', NULL, NULL, NULL, NULL, NULL),
+                 ('s12', 'n1', 'c2', NULL, NULL, NULL),
+                 ('s13', 'n2', 'c2', 'sn2', 'd2', 'st2');",
+        )
+        .expect("schema");
+
+        let per_row = |key: &str| -> bool {
+            let sql = format!(
+                "SELECT EXISTS(SELECT 1 FROM \"authorship_spans\" WHERE \"id\" = ? AND ({}))",
+                spec.predicate
+            );
+            let mut values = vec![SqlValue::Text(key.to_string())];
+            values.extend((0..spec.binds).map(|_| SqlValue::Text("p1".to_string())));
+            conn.query_row(&sql, params_from_iter(values.iter()), |r| r.get(0))
+                .expect("per row")
+        };
+        let keys = [
+            "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s12", "s13",
+            "nope",
+        ];
+        let owned = keys.iter().map(|key| per_row(key)).collect::<Vec<_>>();
+        assert_eq!(
+            owned,
+            [
+                true, false, true, false, true, false, true, false, true, false, false, true,
+                false, false
+            ],
+            "each of the five parents decides, one that belongs is enough"
+        );
+        let chunked = |keys: &[&str]| {
+            let flat = keys
+                .iter()
+                .map(|key| SqlValue::Text(key.to_string()))
+                .collect::<Vec<_>>();
+            first_unowned_row(
+                &conn,
+                "authorship_spans",
+                &["id".to_string()],
+                spec.predicate,
+                spec.binds,
+                "p1",
+                &flat,
+            )
+            .expect("chunked")
+        };
+        for (index, key) in keys.iter().enumerate() {
+            assert_eq!(chunked(&[key]).is_none(), owned[index], "{key} alone");
+        }
+        for start in 0..keys.len() {
+            let expected = owned[start..].iter().position(|owned| !*owned);
+            assert_eq!(chunked(&keys[start..]), expected, "from {start}");
+        }
+    }
+
+    fn label_plan(row: Value) -> SnapshotInsertPlan {
+        SnapshotInsertPlan {
+            table: SnapshotRestoreTable::Labels,
+            row: raw(row),
+            mode: SnapshotInsertMode::Insert,
+        }
+    }
+
+    /// What a chunk's verdict says: how many rows are owned and why it stops.
+    fn verdict_of(chunk: &[SnapshotInsertPlan]) -> (usize, String) {
+        let db = fixture();
+        db.with_conn(|conn| {
+            let mut cache = RestoreTableCache::default();
+            let verdict = judge_chunk_ownership(conn, &mut cache, "p1", chunk)?;
+            let stop = match verdict.stop {
+                None => "none".to_string(),
+                Some(OwnershipStop::NotScoped) => "not scoped".to_string(),
+                Some(OwnershipStop::BadKey(error)) => format!("bad key: {error}"),
+            };
+            Ok((verdict.checked, stop))
+        })
+        .expect("judge a chunk")
+    }
+
+    /// A chunk is judged up to its first row that is not owned, or has no
+    /// usable key, and says which of the two it is; the rows before it are
+    /// owned. The earlier of two faults is the one named.
+    #[test]
+    fn a_chunk_stops_at_its_first_fault_and_names_it() {
+        let owned = || label_plan(json!({"id": "l1"}));
+        let foreign = || label_plan(json!({"id": "l2"}));
+        let keyless = || label_plan(json!({"name": "no key"}));
+        let scalar = || label_plan(json!({"id": ["l1"]}));
+        assert_eq!(verdict_of(&[owned(), owned()]), (2, "none".to_string()));
+        assert_eq!(
+            verdict_of(&[owned(), foreign(), owned()]),
+            (1, "not scoped".to_string())
+        );
+        assert_eq!(verdict_of(&[foreign()]), (0, "not scoped".to_string()));
+        assert_eq!(
+            verdict_of(&[owned(), keyless(), owned()]),
+            (
+                1,
+                "bad key: project snapshot insert for 'labels' is missing 'id'".to_string()
+            )
+        );
+        assert_eq!(
+            verdict_of(&[owned(), owned(), scalar()]),
+            (
+                2,
+                "bad key: project snapshot row field 'id' is not a SQLite scalar".to_string()
+            )
+        );
+        // An owned-or-not fault in a row before the keyless one comes first,
+        // and one after it does not matter.
+        assert_eq!(
+            verdict_of(&[owned(), foreign(), keyless()]),
+            (1, "not scoped".to_string())
+        );
+        assert_eq!(
+            verdict_of(&[keyless(), foreign()]),
+            (
+                0,
+                "bad key: project snapshot insert for 'labels' is missing 'id'".to_string()
+            )
+        );
+        // Several rows that are not owned: the first is the one named.
+        assert_eq!(
+            verdict_of(&[owned(), owned(), foreign(), owned(), foreign()]),
+            (2, "not scoped".to_string())
+        );
+    }
+
+    /// `insert_record` (which the snapshot builders still call row by row) says
+    /// no to an empty row before it looks at the table, skips a table that is
+    /// not there, and says no to a column the table does not have.
+    #[test]
+    fn insert_record_refuses_an_empty_row_and_skips_a_missing_table() {
+        let db = fixture();
+        db.with_conn(|conn| {
+            let empty = insert_record(conn, "labels", &raw(json!({})), false)
+                .expect_err("an empty row is refused");
+            assert_eq!(
+                empty.to_string(),
+                "project snapshot insert for 'labels' must not be empty"
+            );
+            let empty_for_missing = insert_record(conn, "no_such_table", &raw(json!({})), false)
+                .expect_err("an empty row is refused before the table is looked at");
+            assert_eq!(
+                empty_for_missing.to_string(),
+                "project snapshot insert for 'no_such_table' must not be empty"
+            );
+            insert_record(conn, "no_such_table", &raw(json!({"id": "x"})), false)
+                .expect("a table that does not exist is skipped");
+            let invalid = insert_record(conn, "labels", &raw(json!({"nope": "x"})), false)
+                .expect_err("a column the table lacks is refused");
+            assert_eq!(
+                invalid.to_string(),
+                "project snapshot insert has invalid labels column 'nope'"
+            );
+            Ok(())
+        })
+        .expect("insert_record cases");
     }
 }

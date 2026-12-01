@@ -53,6 +53,8 @@ async function insideNativeBRoot() {
 
 const require = createRequire(import.meta.url);
 const PRODUCT_JOURNEY_AI_ENV = "GRIMODEX_PRODUCT_JOURNEY_FAKE_AI";
+const PRODUCT_JOURNEY_STREAM_GATE_DIR_ENV =
+  "GRIMODEX_PRODUCT_JOURNEY_STREAM_GATE_DIR";
 const PRODUCT_JOURNEY_AI_VERSION = "deterministic-v1";
 const PRODUCT_JOURNEY_FIXTURE_DML_OWNER = "ci-product-journey-harness-v1";
 export const PRODUCT_JOURNEY_FIXTURE_OPERATION_KINDS = Object.freeze([
@@ -2358,24 +2360,7 @@ export const MAIN_PROCESS_NOISE_ALLOWLIST = Object.freeze([
     pattern:
       /^\[\d+:\d+\/\d+\.\d+:ERROR:gpu\/command_buffer\/service\/shared_image\/shared_image_manager\.cc:\d+\] SharedImageManager::ProduceMemory: Trying to Produce a Memory representation from a non-existent mailbox\.\r?\n?$/,
   }),
-  Object.freeze({
-    id: "ubuntu-xvfb-restore-reload-shared-image-skia",
-    phases: Object.freeze([
-      "c2-5b-restore-verify-rebuild-verify/restore",
-      "c2-zc-canonical-authority-cutover/restore",
-      "c2-zc-post-marker-lifecycle/bootstrap-restore",
-    ]),
-    reason:
-      "Temporary CI exception for one observed ProduceSkia warning during a production Settings restore reload on Electron 43.5.0 / Chromium 150.0.7871.250 under Linux Xvfb SwiftShader. It requires a bound main-frame navigation and recovered WebGL pixels and interaction; the GPU root cause and general harmlessness remain unproven.",
-    expiresOn: "2026-10-17",
-    pattern:
-      /^\[\d+:\d+\/\d+\.\d+:ERROR:gpu\/command_buffer\/service\/shared_image\/shared_image_manager\.cc:\d+\] SharedImageManager::ProduceSkia: Trying to Produce a Skia representation from a non-existent mailbox\.\r?\n?$/,
-  }),
 ]);
-
-const RESTORE_RELOAD_ALLOWANCE_ID =
-  "ubuntu-xvfb-restore-reload-shared-image-skia";
-const RESTORE_RELOAD_WARNING_WINDOW_MS = 5_000;
 
 const MAIN_PROCESS_ERROR_PATTERNS = Object.freeze([
   /\b(?:errors?|exceptions?|failed|failure|fatal|panic(?:ked)?|uncaught|unhandled|crash(?:ed)?)\b/i,
@@ -2623,6 +2608,34 @@ export class ProductJourneyLaneAbortError extends Error {
     this.requestId = requestId;
     this.reason = reason;
   }
+}
+
+const MAX_ABORT_REASON_DETAIL_LENGTH = 120;
+
+function abortReasonDetail(value) {
+  const text = String(value ?? "")
+    .replaceAll(/\s+/gu, " ")
+    .trim();
+  return text.length <= MAX_ABORT_REASON_DETAIL_LENGTH
+    ? text
+    : `${text.slice(0, MAX_ABORT_REASON_DETAIL_LENGTH)}…`;
+}
+
+/**
+ * Reason recorded on the abort signal when an operation timeout aborts the
+ * lane. It becomes the lane failure's message ("lane aborted by <reason>"),
+ * which is what the results report shows as the primary failure, so name what
+ * timed out instead of leaving only "timeout". A `waitUntil` timeout supplies
+ * the awaited `label`; an operation timeout carries its own command.
+ */
+export function timeoutAbortReason(error, { label = null } = {}) {
+  let detail = null;
+  if (typeof label === "string" && label.trim() !== "") {
+    detail = `waiting for ${abortReasonDetail(label)}`;
+  } else if (error instanceof ProductJourneyOperationTimeoutError) {
+    detail = `${abortReasonDetail(error.command)} timed out after ${error.timeoutMs}ms`;
+  }
+  return detail === null ? "timeout" : `timeout (${detail})`;
 }
 
 function journalEntry({
@@ -2975,7 +2988,7 @@ export async function waitUntil(
     } requestId=${lastRequestId}`,
   );
   if (typeof onTimeout === "function") {
-    await onTimeout(timeoutError).catch(() => undefined);
+    await onTimeout(timeoutError, { label }).catch(() => undefined);
   }
   throw timeoutError;
 }
@@ -3469,6 +3482,7 @@ export function createProductJourneyHarness({
 
   const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "grimodex-product-"));
   const userDataDir = path.join(tmpRoot, "user-data");
+  const streamGateDir = path.join(tmpRoot, "stream-gates");
   const receiptRoot = narrativeMaintenanceReceiptRoot(userDataDir);
   const retainedRendererPath = path.join(tmpRoot, "last-renderer.png");
   const operationJournalPath =
@@ -4187,8 +4201,9 @@ export function createProductJourneyHarness({
 
   async function handleOperationTimeout(
     error,
-    { phase = null, launchId = null } = {},
+    { phase = null, launchId = null, label = null } = {},
   ) {
+    const abortReason = timeoutAbortReason(error, { label });
     const launchContext = launchId ? launchContexts.get(launchId) : null;
     if (launchContext && !launchContext.app) {
       const failureName = operationPhase(
@@ -4206,11 +4221,11 @@ export function createProductJourneyHarness({
       ).catch(() => undefined);
       if (laneWatchdogController) {
         if (!laneWatchdogController.signal.aborted) {
-          laneWatchdogController.abort("timeout");
+          laneWatchdogController.abort(abortReason);
         }
       } else {
         if (!harnessAbortController.signal.aborted) {
-          harnessAbortController.abort("timeout");
+          harnessAbortController.abort(abortReason);
         }
       }
       void error;
@@ -4218,12 +4233,12 @@ export function createProductJourneyHarness({
     }
     if (laneWatchdogController) {
       if (!laneWatchdogController.signal.aborted) {
-        laneWatchdogController.abort("timeout");
+        laneWatchdogController.abort(abortReason);
       }
       return;
     }
     if (!harnessAbortController.signal.aborted) {
-      harnessAbortController.abort("timeout");
+      harnessAbortController.abort(abortReason);
     }
     await captureFailureWithCleanup(
       operationPhase(lastResources.phase).replaceAll(/[\\/]/gu, "-"),
@@ -4388,8 +4403,6 @@ export function createProductJourneyHarness({
             mainProcessNoiseAllowlist,
           )
         : undefined;
-    const deferredRestoreAllowance =
-      allowance?.id === RESTORE_RELOAD_ALLOWANCE_ID ? allowance : null;
     mainDiagnostics.push({
       at: new Date().toISOString(),
       observedAtMs: Date.now(),
@@ -4398,21 +4411,15 @@ export function createProductJourneyHarness({
       phase,
       message: boundedDiagnosticText(message),
       classification: isError ? "error" : "noise",
-      deferredAllowanceId: deferredRestoreAllowance?.id ?? null,
-      guardReceiptId:
-        deferredRestoreAllowance && launchId
-          ? `restore-reload:${launchId}`
-          : null,
-      allowance:
-        allowance && !deferredRestoreAllowance
-          ? {
-              id: allowance.id,
-              phases: [...allowance.phases],
-              reason: allowance.reason,
-              expiresOn: allowance.expiresOn,
-              pattern: allowance.pattern.toString(),
-            }
-          : null,
+      allowance: allowance
+        ? {
+            id: allowance.id,
+            phases: [...allowance.phases],
+            reason: allowance.reason,
+            expiresOn: allowance.expiresOn,
+            pattern: allowance.pattern.toString(),
+          }
+        : null,
     });
   }
 
@@ -4559,9 +4566,6 @@ export function createProductJourneyHarness({
         "restore reload guard requires one live, unused launch and page",
       );
     }
-    const allowance = mainProcessNoiseAllowlist.find(
-      (entry) => entry.id === RESTORE_RELOAD_ALLOWANCE_ID,
-    );
     const state = {
       id: `restore-reload:${launchId}`,
       launchId,
@@ -4571,11 +4575,8 @@ export function createProductJourneyHarness({
       navigationAtMs: null,
       armedAtMs: null,
       callbackCompletedAtMs: null,
-      armedSequence: null,
-      completedSequence: null,
       previousTimeOrigin: null,
       recoveredTimeOrigin: null,
-      runtime: null,
       proof: null,
     };
     restoreReloadGuards.set(launchId, state);
@@ -4593,28 +4594,6 @@ export function createProductJourneyHarness({
     };
     let listening = false;
     try {
-      try {
-        state.runtime = await runHarnessOperation(
-          "app.evaluate:restore-reload-runtime",
-          () =>
-            app.evaluate(({ app: electronApp }) => ({
-              electron: process.versions.electron,
-              chrome: process.versions.chrome,
-              platform: process.platform,
-              x11Session: process.env.XDG_SESSION_TYPE === "x11",
-              display: Boolean(process.env.DISPLAY),
-              waylandDisplay: Boolean(process.env.WAYLAND_DISPLAY),
-              waylandSocket: Boolean(process.env.WAYLAND_SOCKET),
-              xvfbMarker: process.env.GRIMODEX_LOCAL_CI_XVFB === "1",
-              swiftshader:
-                electronApp.commandLine.getSwitchValue("use-angle") ===
-                "swiftshader",
-            })),
-          { phase, timeoutMs: 5_000, suppressTimeoutCleanup: true },
-        );
-      } catch (error) {
-        state.runtime = { probeError: operationErrorMessage(error) };
-      }
       state.previousTimeOrigin = await runHarnessOperation(
         "page.evaluate:restore-reload-old-time-origin",
         () => page.evaluate(() => performance.timeOrigin),
@@ -4626,10 +4605,8 @@ export function createProductJourneyHarness({
       page.on("framenavigated", onFrameNavigated);
       listening = true;
       state.armedAtMs = Date.now();
-      state.armedSequence = mainDiagnostics.length;
       const reportedProof = await callback();
       state.callbackCompletedAtMs = Date.now();
-      state.completedSequence = mainDiagnostics.length;
       if (!sameLaunch()) {
         throw new Error("restore reload guard lost its bound app or page");
       }
@@ -4767,20 +4744,7 @@ export function createProductJourneyHarness({
       ) {
         throw new Error("restore reload canvas pixels did not recover");
       }
-      state.status =
-        allowance?.phases.includes(phase) &&
-        allowance.expiresOn >= new Date().toISOString().slice(0, 10) &&
-        state.runtime?.electron === "43.5.0" &&
-        state.runtime?.chrome === "150.0.7871.250" &&
-        state.runtime?.platform === "linux" &&
-        state.runtime?.x11Session === true &&
-        state.runtime?.display === true &&
-        state.runtime?.waylandDisplay === false &&
-        state.runtime?.waylandSocket === false &&
-        state.runtime?.xvfbMarker === true &&
-        state.runtime?.swiftshader === true
-          ? "eligible"
-          : "unsupported";
+      state.status = "verified";
       recordTimeline("restore-reload-guard", { ...state });
       return reportedProof;
     } catch (error) {
@@ -4793,52 +4757,7 @@ export function createProductJourneyHarness({
     }
   }
 
-  function refreshRestoreReloadAllowances() {
-    const allowance = mainProcessNoiseAllowlist.find(
-      (entry) => entry.id === RESTORE_RELOAD_ALLOWANCE_ID,
-    );
-    if (!allowance) return;
-    for (const issue of mainDiagnostics) {
-      if (issue.deferredAllowanceId === RESTORE_RELOAD_ALLOWANCE_ID) {
-        issue.allowance = null;
-      }
-    }
-    if (allowance.expiresOn < new Date().toISOString().slice(0, 10)) return;
-    for (const state of restoreReloadGuards.values()) {
-      if (state.status !== "eligible") continue;
-      const matching = mainDiagnostics.filter((issue) => {
-        allowance.pattern.lastIndex = 0;
-        return (
-          issue.launchId === state.launchId &&
-          allowance.pattern.test(issue.message)
-        );
-      });
-      if (matching.length !== 1) continue;
-      const issue = matching[0];
-      if (
-        issue.deferredAllowanceId !== RESTORE_RELOAD_ALLOWANCE_ID ||
-        issue.sequence <= state.armedSequence ||
-        issue.sequence > state.completedSequence ||
-        issue.observedAtMs < state.armedAtMs ||
-        issue.observedAtMs > state.callbackCompletedAtMs ||
-        Math.abs(issue.observedAtMs - state.navigationAtMs) >
-          RESTORE_RELOAD_WARNING_WINDOW_MS
-      )
-        continue;
-      issue.allowance = {
-        id: allowance.id,
-        phases: [...allowance.phases],
-        reason: allowance.reason,
-        expiresOn: allowance.expiresOn,
-        pattern: allowance.pattern.toString(),
-        guardReceiptId: state.id,
-        screenshotSha256: state.proof.screenshotSha256,
-      };
-    }
-  }
-
   function diagnostics() {
-    refreshRestoreReloadAllowances();
     const mainErrors = mainDiagnostics.filter(
       (issue) => issue.classification === "error",
     );
@@ -4861,22 +4780,7 @@ export function createProductJourneyHarness({
     };
     if (restoreReloadGuards.size > 0) {
       summary.restoreReloadGuards = [...restoreReloadGuards.values()].map(
-        (state) => ({
-          ...state,
-          exactWarningCount: mainDiagnostics.filter((issue) => {
-            const allowance = mainProcessNoiseAllowlist.find(
-              (entry) => entry.id === RESTORE_RELOAD_ALLOWANCE_ID,
-            );
-            if (!allowance || issue.launchId !== state.launchId) return false;
-            allowance.pattern.lastIndex = 0;
-            return allowance.pattern.test(issue.message);
-          }).length,
-          allowanceApplied: mainDiagnostics.some(
-            (issue) =>
-              issue.launchId === state.launchId &&
-              issue.allowance?.guardReceiptId === state.id,
-          ),
-        }),
+        (state) => ({ ...state }),
       );
     }
     if (closeDiagnostics.length > 0) {
@@ -5337,6 +5241,7 @@ export function createProductJourneyHarness({
     delete env.ELECTRON_RENDERER_URL;
     env.GRIMODEX_USER_DATA_DIR = userDataDir;
     env[PRODUCT_JOURNEY_AI_ENV] = PRODUCT_JOURNEY_AI_VERSION;
+    env[PRODUCT_JOURNEY_STREAM_GATE_DIR_ENV] = streamGateDir;
     // Xvfb has no hardware GPU. Use Chromium's software GL implementation so
     // WebGL remains testable without relying on expired GPU-noise allowances.
     const softwareGraphicsArgs =
@@ -5919,7 +5824,7 @@ export function createProductJourneyHarness({
       actualSignalCode !== null
     ) {
       throw new Error(
-        `cannot consume a narrative maintenance receipt before the bound process exits with code ${PRODUCT_JOURNEY_INTERRUPTED_EXIT_CODE} and no signal for ${phase}`,
+        `cannot consume a narrative maintenance receipt before the bound process exits with code ${PRODUCT_JOURNEY_INTERRUPTED_EXIT_CODE} and no signal for ${phase} (actual exit code ${actualExitCode}, signal ${actualSignalCode})`,
       );
     }
     if (
@@ -6327,6 +6232,7 @@ export function createProductJourneyHarness({
 
   return {
     tmpRoot,
+    streamGateDir,
     userDataDir,
     receiptRoot,
     journalPath: operationJournalPath,

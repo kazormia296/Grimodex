@@ -30,7 +30,8 @@ interface AbInlineDialogProps {
   /** インライン AI のプロンプト messages (system + user)。generateInlineAi と同形。 */
   messages: AbMessage[];
   /** 採用された本文を呼び出し側で挿入する (editor へのアクセスは持たせない)。 */
-  onAdopt: (text: string) => void;
+  /** false を返すと画面を閉じない（差分を始められなかった）。 */
+  onAdopt: (text: string) => void | boolean | Promise<boolean>;
 }
 
 /**
@@ -107,8 +108,7 @@ export function AbInlineDialog({
     async (slotId: string) => {
       const text = await adopt(slotId);
       if (text !== null) {
-        onAdopt(text);
-        onOpenChange(false);
+        if ((await onAdopt(text)) !== false) onOpenChange(false);
       }
     },
     [adopt, onAdopt, onOpenChange],

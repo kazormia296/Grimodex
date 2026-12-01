@@ -1,19 +1,19 @@
 {
   "version": "full-workload-allocation/1",
-  "registryDigest": "sha256:95522d9f65b09d6e56332648aed3d200a1489d5e3a4a52494199f0e7431a6795",
+  "registryDigest": "sha256:4d7594c626640f164dc840cad20470fd87279bc248c98bcd3271537a0a316b2b",
   "maxParallelTasks": 1,
   "sources": [
     {
       "path": ".github/workflows/canonical-ci.yml",
-      "sha256": "aa69deead673634799a4c0f12131429da3ef07b1ad8d40db9d76cbcae58f6fdc"
+      "sha256": "46dc0fda6ce9ff77ee4cf1535cbebf80de5ca56e26f9568cf55acfdd075db953"
     },
     {
       "path": "scripts/local-ci-registry.json",
-      "sha256": "0febd016bf304396bc5df7ed3e6e5ff1f80d190f0e778e28c35694ff0a5e4934"
+      "sha256": "466bb0483e84a7306736da8898c2c356523ea935f66497daef44e33260c97191"
     },
     {
       "path": "scripts/local-ci-full-admission.mjs",
-      "sha256": "07cf838fa1a8be86a3339a5daae69846f4e4048b3dfb0fd2889cb29fe16b29f8"
+      "sha256": "e3aba8ccbd9ec8c6dec3e163540a3bb2e71fc9ab287eae5b7e14c12a62439895"
     },
     {
       "path": "scripts/local-ci-full-filesystems.py",
@@ -25,7 +25,7 @@
     },
     {
       "path": "scripts/local-ci.mjs",
-      "sha256": "a6e5780c6e1e77e874a7b585b4988176d8d1216e7c7eccb6333e7436781ebb81"
+      "sha256": "74dfba6db3cad1585638e571052d2e629f379a76bc92ee01162c3da01848cb4e"
     },
     {
       "path": "scripts/local-ci-runner.mjs",
@@ -41,27 +41,27 @@
     },
     {
       "path": "package.json",
-      "sha256": "21a2397c0da237019979a63cfef091c42540770175250e3e12cd385121c86065"
+      "sha256": "9577b8d7f476c5404b7fd347c5bc2765dae5243638595f92679f595f3635a7d3"
     },
     {
       "path": "pnpm-lock.yaml",
-      "sha256": "5c4b776186746b635a43ced9c46bb3816360b0a7fe3946876d7e7224a57c3d04"
+      "sha256": "595f8af66ce6865bbb0ce2feeefedc2b61f076a05bc6af823f7a20d085c763d0"
     },
     {
       "path": "src-tauri/Cargo.toml",
-      "sha256": "4cef4a92ff8d6535620286edbf0868781c1584368fcd1705fa3dc09682879108"
+      "sha256": "a8939cb7b0b67e4898fc252d610fc42b2bcf646c1ec5c132a23ca5b46e4cd4a2"
     },
     {
       "path": "src-tauri/Cargo.lock",
-      "sha256": "be6061fb463eefb46cf7e7318f3efbd4dcb00e9a94e934d7de99814d08645c5a"
+      "sha256": "d744509045573dccbb02860b371567a4de5c030829798a60a95eced01fade388"
     },
     {
       "path": "electron/native/grimodex-node/Cargo.toml",
-      "sha256": "90f49fc949531fb26afbf05e1f6c4d7072154f1d17b60ba5325e9841df1981a3"
+      "sha256": "627130901880af04db574489237c3d0841def2a378b75a03028094c55a8317ae"
     },
     {
       "path": "electron/native/grimodex-node/Cargo.lock",
-      "sha256": "ccc1ae70883f4f791059b99d16bf9bb635a976edfb6f57a0a3bcd2b2be5f0994"
+      "sha256": "3594c7c3028558dd0f5838cb299ba6f54b0208561a934da7a2a14ce01313b989"
     },
     {
       "path": "electron/native/grimodex-node/package.json",
@@ -69,7 +69,7 @@
     },
     {
       "path": "src-tauri/crates/grimodex-db/Cargo.toml",
-      "sha256": "d549a3fb1b6ef38bc517412a65105af71fb63a245a870baddc2e3ace34c7546d"
+      "sha256": "e21df6b68adb25b730f664323bc73c9a47f181fcf1fb600208d52c3492db55ff"
     },
     {
       "path": "src-tauri/crates/grimodex-lint/Cargo.toml",
@@ -77,7 +77,7 @@
     },
     {
       "path": "src-tauri/crates/grimodex-semantic/Cargo.toml",
-      "sha256": "60d3afda81fbd2e6b7dfc2b8ff3d365000c669c1a8e77d5099d7e6b46867cdc0"
+      "sha256": "7b5fa9c601fe9baec48d8255170d54c94e4b764ad31909dc4ca9a7d1fda3210a"
     },
     {
       "path": "experiments/lfm25-encoder-phase0/pyproject.toml",
@@ -85,27 +85,27 @@
     },
     {
       "path": "experiments/lfm25-encoder-phase0/uv.lock",
-      "sha256": "77c89f94ff8a7aea8a746ee9711bf4d423aac0fa256418ebe105da2438aab663"
+      "sha256": "cecde8aa0bcbcc4e39714337a191dd97aac91375b1bedd64908f2b7969e27f52"
     },
     {
       "path": "scripts/nir1-c-query-worker-ci.sh",
-      "sha256": "50996734c58ae3889849b59959a9e4cbb851dc3c4bc58604d0dd46226ad1ba4e"
+      "sha256": "e7a96d5cba13cab96fba10a594eb7eefbbdb71c05136f2973b2b86340062a055"
     },
     {
       "path": "src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_capacity_fixtures.rs",
-      "sha256": "c34b1db9287aced4937eca2ac519e75b0a0104c68e9f3517aab93d008871a194"
+      "sha256": "f8760c9cc0017c41b81968a2c7935ab319595dac09626cd77fdc5f4f73a24527"
     },
     {
       "path": "src-tauri/crates/grimodex-db/src/narrative_extraction/c2zc_restore_fixture.rs",
-      "sha256": "eb5748d28bd3553d742c6ffb6a3bae3bea42dfd3c968a12c20f0b5b7043e919c"
+      "sha256": "a5322119c3f3d3b0692049509f2ae783834b43d095a410c86bfbce92e1d28b2c"
     },
     {
       "path": "electron/scripts/product-journey-harness.mjs",
-      "sha256": "881fd14963da74ee0fe481c1a66d92ff349e1520f412b45f8bc9e32d659e61ef"
+      "sha256": "7e00fa53fa79a8c45ab241385ffad80f0ee333b1cdb157b3612883621ee07873"
     },
     {
       "path": "electron/scripts/product-journey-catalog.mjs",
-      "sha256": "d1f9ac3411f8633f3650540689d04ea9fa22588a2345943d436284f66b430869"
+      "sha256": "76ac71ceb1d0da3571b5a53a12489a9d012a46b9ef58e9f55bc77b8321020823"
     },
     {
       "path": "src/features/chat/chatScopeRegistry.json",
@@ -117,15 +117,15 @@
     },
     {
       "path": "src/db/generated/schema-contract.json",
-      "sha256": "fe88b5053b0e8ab71dff423af3aca34f104c4b2244d8471aa705278aba731d0d"
+      "sha256": "d6f087d68483d42a2262522b8c0a94fcd839d54e27099df09a19dedce5acf6cf"
     },
     {
       "path": "docs/pr610-full-workload-risk.md",
-      "sha256": "fd615f7b063fb4ec9cf1deaa885cd412cfdb0568d4f9aefe47313a86c9f5cb49"
+      "sha256": "852aa62cc6a09c0df00a29cc675c8ff7acc1e44060f8211e7b81985bc88dae6c"
     },
     {
       "path": "scripts/local-ci-native-b.py",
-      "sha256": "520f718d65fd391f0dc423cf5b7df07ef3825900282db8524dfd5bfde73e5c56"
+      "sha256": "2b21550b7bfbff12d63dd42c5b5ed4538265500e0a63b380a4785fb600c49138"
     },
     {
       "path": "electron/scripts/product-journey-native-b.mjs",
@@ -133,7 +133,7 @@
     },
     {
       "path": "electron/scripts/product-journey-shards.mjs",
-      "sha256": "2982a3c59c0b3eb01dc18329ba799e440d0436ad14d14b6b0522c65855363e04"
+      "sha256": "7c71afce30d681ca68c266264292b6f560cbcf18db25c5120131c13259147827"
     }
   ],
   "fullMemoryRisk": {
@@ -195,8 +195,8 @@
         "operation": "Review current locked CPU workload and explicit whole-environment working hypothesis; no acquisition replay or free-RAM inference from disk"
       },
       {
-        "component": "other-full-consumers", "kind": "transient", "bytes": "287883264", "sources": [21, 22, 23, 29],
-        "basis": "All7 Q2 plus3 Q512 inventory images plus official C2-ZC fixture as ADDITIONAL full-residency/copy working-set hypotheses. Existing schema-density scenarios and DB38007676893/1 scoped provenance/hashes in risk doc are payload references, not SQLite RSS/cache/step maxima. No file-cache release/alias saving assumed.",
+        "component": "other-full-consumers", "kind": "transient", "bytes": "371859456", "sources": [16, 21, 22, 23, 28, 29],
+        "basis": "All7 Q2 plus3 Q512 inventory images plus official C2-ZC fixture as ADDITIONAL full-residency/copy working-set hypotheses. Existing schema-density scenarios and DB38007676893/1 scoped provenance/hashes in risk doc are payload references, not SQLite RSS/cache/step maxima. No file-cache release/alias saving assumed. SQLite online backup uses a private temporary database that can spill to disk. Its page cache can coexist with the source and destination caches during VACUUM INTO. This fixture scenario has no measured cache high-water mark.",
         "operation": "Review synthetic DB working-image credibility and copy topology; preserve Q2/Q512/fullGold, no unchanged fixture/test replay"
       },
       {
@@ -967,17 +967,17 @@
         2,
         29
       ],
-      "basis": "Official schema DB baseline; source literal140 qualified materials. Per material one independent4KiB leaf page for each of21 Source/Codex table-index/proposal-payload surfaces; per revision one page for each of93 narrative/qualification table-index objects, plus3 actual A3 scope refs. Explicit page-density scenario, NOT391 schema objects per material or page_count observation. WAL/frame headers, SHM, rollback journal and construction images separate; producer owns7/3 copies.",
+      "basis": "Official schema DB baseline; source literal164 qualified materials. Per material one independent4KiB leaf page for each of21 Source/Codex table-index/proposal-payload surfaces; per revision one page for each of93 narrative/qualification table-index objects, plus5 actual A3 scope refs; per materialless filler Scene (60 here) one page for each of20 tree-node/FTS/Scene-binding table-index objects. 5421 pages =679+21*164+93+5+20*60. Explicit page-density scenario, NOT391 schema objects per material or page_count observation. WAL/frame headers, SHM, rollback journal and construction images separate; producer owns7/3 copies.",
       "operation": "Construct declared finite source-grounded scenario from candidate sources and directly bound accepted metadata; not a peak or resource receipt",
       "items": [
         {
           "role": "db",
-          "bytes": "15216640",
+          "bytes": "22204416",
           "inodes": "1"
         },
         {
           "role": "wal",
-          "bytes": "15306752",
+          "bytes": "22335488",
           "inodes": "1"
         },
         {
@@ -987,12 +987,12 @@
         },
         {
           "role": "journal",
-          "bytes": "15216640",
+          "bytes": "22204416",
           "inodes": "1"
         },
         {
           "role": "construction",
-          "bytes": "15216640",
+          "bytes": "22204416",
           "inodes": "1"
         }
       ]
@@ -2023,6 +2023,88 @@
       ]
     },
     {
+      "id": "journey.mastra-agent-turn-gate-load-audit.runtime",
+      "sources": [
+        2,
+        29
+      ],
+      "basis": "Entire mastra-agent-turn-gate-load-audit case/restart/workspace scenario: schema baseline plus Q512 mutation image per owned-tree aggregate, whole desktop/renderer/log image for profile settings/userData and full renderer assets plus RGBA surface image for browser disk/GPU caches, complete log/receipt text images. Cross-case no-sharing forecast, NOT app measurement. Extra workspace/restart image in other; no serial/fail-fast savings.",
+      "operation": "Construct declared finite source-grounded scenario from candidate sources and directly bound accepted metadata; not a peak or resource receipt",
+      "items": [
+        {
+          "role": "db",
+          "bytes": "17997824",
+          "inodes": "2"
+        },
+        {
+          "role": "wal",
+          "bytes": "18104320",
+          "inodes": "1"
+        },
+        {
+          "role": "shm",
+          "bytes": "65536",
+          "inodes": "1"
+        },
+        {
+          "role": "user-data",
+          "bytes": "177168384",
+          "inodes": "785"
+        },
+        {
+          "role": "cache",
+          "bytes": "55279616",
+          "inodes": "778"
+        },
+        {
+          "role": "logs",
+          "bytes": "121315328",
+          "inodes": "3"
+        },
+        {
+          "role": "receipts",
+          "bytes": "121315328",
+          "inodes": "3"
+        },
+        {
+          "role": "other",
+          "bytes": "17997824",
+          "inodes": "2"
+        }
+      ]
+    },
+    {
+      "id": "journey.mastra-agent-turn-gate-load-audit.failure",
+      "sources": [
+        2,
+        29
+      ],
+      "basis": "Official backup image and full receipt/diagnostic text snapshots plus1920x1080 RGBA/PNG scanlines/header image under source-selected Xvfb screen. Full-page/HiDPI screenshot growth remains covered by fixtures.uncertainty; no screenshot suppression. Producer separately charges original+whole artifact copy+renderer.png.",
+      "operation": "Construct declared finite source-grounded scenario from candidate sources and directly bound accepted metadata; not a peak or resource receipt",
+      "items": [
+        {
+          "role": "backup",
+          "bytes": "17997824",
+          "inodes": "2"
+        },
+        {
+          "role": "receipt-snapshot",
+          "bytes": "121315328",
+          "inodes": "3"
+        },
+        {
+          "role": "diagnostics",
+          "bytes": "121315328",
+          "inodes": "3"
+        },
+        {
+          "role": "screenshot",
+          "bytes": "8364032",
+          "inodes": "1"
+        }
+      ]
+    },
+    {
       "id": "journey.editor-pending-project-switch.runtime",
       "sources": [
         2,
@@ -2597,6 +2679,170 @@
       ]
     },
     {
+      "id": "journey.chronicle-extract-edit-approve-apply-reopen.runtime",
+      "sources": [
+        2,
+        29
+      ],
+      "basis": "Entire chronicle-extract-edit-approve-apply-reopen case/restart/workspace scenario: schema baseline plus Q512 mutation image per owned-tree aggregate, whole desktop/renderer/log image for profile settings/userData and full renderer assets plus RGBA surface image for browser disk/GPU caches, complete log/receipt text images. Cross-case no-sharing forecast, NOT app measurement. Extra workspace/restart image in other; no serial/fail-fast savings.",
+      "operation": "Construct declared finite source-grounded scenario from candidate sources and directly bound accepted metadata; not a peak or resource receipt",
+      "items": [
+        {
+          "role": "db",
+          "bytes": "17997824",
+          "inodes": "2"
+        },
+        {
+          "role": "wal",
+          "bytes": "18104320",
+          "inodes": "1"
+        },
+        {
+          "role": "shm",
+          "bytes": "65536",
+          "inodes": "1"
+        },
+        {
+          "role": "user-data",
+          "bytes": "177168384",
+          "inodes": "785"
+        },
+        {
+          "role": "cache",
+          "bytes": "55279616",
+          "inodes": "778"
+        },
+        {
+          "role": "logs",
+          "bytes": "121315328",
+          "inodes": "3"
+        },
+        {
+          "role": "receipts",
+          "bytes": "121315328",
+          "inodes": "3"
+        },
+        {
+          "role": "other",
+          "bytes": "17997824",
+          "inodes": "2"
+        }
+      ]
+    },
+    {
+      "id": "journey.chronicle-extract-edit-approve-apply-reopen.failure",
+      "sources": [
+        2,
+        29
+      ],
+      "basis": "Official backup image and full receipt/diagnostic text snapshots plus1920x1080 RGBA/PNG scanlines/header image under source-selected Xvfb screen. Full-page/HiDPI screenshot growth remains covered by fixtures.uncertainty; no screenshot suppression. Producer separately charges original+whole artifact copy+renderer.png.",
+      "operation": "Construct declared finite source-grounded scenario from candidate sources and directly bound accepted metadata; not a peak or resource receipt",
+      "items": [
+        {
+          "role": "backup",
+          "bytes": "17997824",
+          "inodes": "2"
+        },
+        {
+          "role": "receipt-snapshot",
+          "bytes": "121315328",
+          "inodes": "3"
+        },
+        {
+          "role": "diagnostics",
+          "bytes": "121315328",
+          "inodes": "3"
+        },
+        {
+          "role": "screenshot",
+          "bytes": "8364032",
+          "inodes": "1"
+        }
+      ]
+    },
+    {
+      "id": "journey.chronicle-extract-current-scene-apply-reopen.runtime",
+      "sources": [
+        2,
+        29
+      ],
+      "basis": "Entire chronicle-extract-current-scene-apply-reopen case/restart/workspace scenario: schema baseline plus Q512 mutation image per owned-tree aggregate, whole desktop/renderer/log image for profile settings/userData and full renderer assets plus RGBA surface image for browser disk/GPU caches, complete log/receipt text images. Cross-case no-sharing forecast, NOT app measurement. Extra workspace/restart image in other; no serial/fail-fast savings.",
+      "operation": "Construct declared finite source-grounded scenario from candidate sources and directly bound accepted metadata; not a peak or resource receipt",
+      "items": [
+        {
+          "role": "db",
+          "bytes": "17997824",
+          "inodes": "2"
+        },
+        {
+          "role": "wal",
+          "bytes": "18104320",
+          "inodes": "1"
+        },
+        {
+          "role": "shm",
+          "bytes": "65536",
+          "inodes": "1"
+        },
+        {
+          "role": "user-data",
+          "bytes": "177168384",
+          "inodes": "785"
+        },
+        {
+          "role": "cache",
+          "bytes": "55279616",
+          "inodes": "778"
+        },
+        {
+          "role": "logs",
+          "bytes": "121315328",
+          "inodes": "3"
+        },
+        {
+          "role": "receipts",
+          "bytes": "121315328",
+          "inodes": "3"
+        },
+        {
+          "role": "other",
+          "bytes": "17997824",
+          "inodes": "2"
+        }
+      ]
+    },
+    {
+      "id": "journey.chronicle-extract-current-scene-apply-reopen.failure",
+      "sources": [
+        2,
+        29
+      ],
+      "basis": "Official backup image and full receipt/diagnostic text snapshots plus1920x1080 RGBA/PNG scanlines/header image under source-selected Xvfb screen. Full-page/HiDPI screenshot growth remains covered by fixtures.uncertainty; no screenshot suppression. Producer separately charges original+whole artifact copy+renderer.png.",
+      "operation": "Construct declared finite source-grounded scenario from candidate sources and directly bound accepted metadata; not a peak or resource receipt",
+      "items": [
+        {
+          "role": "backup",
+          "bytes": "17997824",
+          "inodes": "2"
+        },
+        {
+          "role": "receipt-snapshot",
+          "bytes": "121315328",
+          "inodes": "3"
+        },
+        {
+          "role": "diagnostics",
+          "bytes": "121315328",
+          "inodes": "3"
+        },
+        {
+          "role": "screenshot",
+          "bytes": "8364032",
+          "inodes": "1"
+        }
+      ]
+    },
+    {
       "id": "journey.codex-entity-relation-review-apply-reopen.runtime",
       "sources": [
         2,
@@ -2649,6 +2895,88 @@
     },
     {
       "id": "journey.codex-entity-relation-review-apply-reopen.failure",
+      "sources": [
+        2,
+        29
+      ],
+      "basis": "Official backup image and full receipt/diagnostic text snapshots plus1920x1080 RGBA/PNG scanlines/header image under source-selected Xvfb screen. Full-page/HiDPI screenshot growth remains covered by fixtures.uncertainty; no screenshot suppression. Producer separately charges original+whole artifact copy+renderer.png.",
+      "operation": "Construct declared finite source-grounded scenario from candidate sources and directly bound accepted metadata; not a peak or resource receipt",
+      "items": [
+        {
+          "role": "backup",
+          "bytes": "17997824",
+          "inodes": "2"
+        },
+        {
+          "role": "receipt-snapshot",
+          "bytes": "121315328",
+          "inodes": "3"
+        },
+        {
+          "role": "diagnostics",
+          "bytes": "121315328",
+          "inodes": "3"
+        },
+        {
+          "role": "screenshot",
+          "bytes": "8364032",
+          "inodes": "1"
+        }
+      ]
+    },
+    {
+      "id": "journey.nir1-scene-scope-projection-acceptance.runtime",
+      "sources": [
+        2,
+        29
+      ],
+      "basis": "Entire nir1-scene-scope-projection-acceptance case/restart/workspace scenario: schema baseline plus Q512 mutation image per owned-tree aggregate, whole desktop/renderer/log image for profile settings/userData and full renderer assets plus RGBA surface image for browser disk/GPU caches, complete log/receipt text images. Cross-case no-sharing forecast, NOT app measurement. Extra workspace/restart image in other; no serial/fail-fast savings.",
+      "operation": "Construct declared finite source-grounded scenario from candidate sources and directly bound accepted metadata; not a peak or resource receipt",
+      "items": [
+        {
+          "role": "db",
+          "bytes": "17997824",
+          "inodes": "2"
+        },
+        {
+          "role": "wal",
+          "bytes": "18104320",
+          "inodes": "1"
+        },
+        {
+          "role": "shm",
+          "bytes": "65536",
+          "inodes": "1"
+        },
+        {
+          "role": "user-data",
+          "bytes": "177168384",
+          "inodes": "785"
+        },
+        {
+          "role": "cache",
+          "bytes": "55279616",
+          "inodes": "778"
+        },
+        {
+          "role": "logs",
+          "bytes": "121315328",
+          "inodes": "3"
+        },
+        {
+          "role": "receipts",
+          "bytes": "121315328",
+          "inodes": "3"
+        },
+        {
+          "role": "other",
+          "bytes": "17997824",
+          "inodes": "2"
+        }
+      ]
+    },
+    {
+      "id": "journey.nir1-scene-scope-projection-acceptance.failure",
       "sources": [
         2,
         29
@@ -3748,9 +4076,11 @@
       "id": "fixtures.uncertainty",
       "sources": [
         2,
+        16,
+        28,
         29
       ],
-      "basis": "Independent additional full SQLite/WAL replacement image, one extra whole userData/cache/failure-diagnostics image and unsampled DB/log construction image at EACH of worker-temp/Node-temp/artifact devices; no default percentage or borrowing alias capacity.",
+      "basis": "Independent additional full SQLite/WAL replacement image, one extra whole userData/cache/failure-diagnostics image and unsampled DB/log construction image at EACH of worker-temp/Node-temp/artifact devices; no default percentage or borrowing alias capacity. The SQLite replacement image covers a fixture-sized private backup database alongside the scrubbed destination on the charged devices. Automatic backup also stages a compressed output. Schema 51 adds AgentRun and session indexes plus per-step Mastra indexes; the Q2 and Q512 fixtures do not write a Mastra step per narrative revision or material. The SQLite spill device and peak size depend on the host and fixture.",
       "operation": "Construct declared finite source-grounded scenario from candidate sources and directly bound accepted metadata; not a peak or resource receipt",
       "items": [
         {

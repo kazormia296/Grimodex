@@ -3,12 +3,12 @@
 mod c_query_fixed_allocator;
 
 use anyhow::{ensure, Result};
-use c_query_fixed_allocator::WorkerAllocator;
+use c_query_fixed_allocator::{ProductAllocator, WorkerAllocator};
 #[cfg(feature = "nir1-c-query-test-seam")]
 use grimodex_db::narrative_extraction::nir1_graph::c_query_worker::FRAME_BYTES;
 use grimodex_db::narrative_extraction::nir1_graph::{
-    c_query_worker::REQUEST_BYTES, worker_frame, Nir1GraphReader, Nir1GraphRegistrationStage,
-    Nir1GraphRequest,
+    c_query_worker::REQUEST_BYTES, worker_frame, Nir1GraphReader,
+    Nir1GraphRegistrationRevisionInputLimit, Nir1GraphRegistrationStage, Nir1GraphRequest,
 };
 use grimodex_db::{
     state::WorkspaceAuthority, workspace_lease::try_acquire_shared,
@@ -23,7 +23,8 @@ use std::{
 };
 
 #[global_allocator]
-static WORKER_ALLOCATOR: WorkerAllocator = WorkerAllocator::new();
+// SAFETY: the only allocator that uses the product slots.
+static WORKER_ALLOCATOR: ProductAllocator = unsafe { WorkerAllocator::new() };
 
 #[derive(Clone, Copy)]
 enum StartupStage {
@@ -33,6 +34,9 @@ enum StartupStage {
     CanonicalRegistrationSqliteNoMem(Nir1GraphRegistrationStage),
     CanonicalRegistrationSqliteError,
     CanonicalRegistrationRefused,
+    /// An approved Revision's A2 admission bytes exceed the per-Revision
+    /// preflight; registration ends before READY (CQ-LIM-2).
+    CanonicalRegistrationRevisionInputLimit,
     ScratchSeal,
     Ready,
 }
@@ -77,6 +81,9 @@ impl StartupStage {
             Self::CanonicalRegistrationRefused => {
                 Some(b"NIR1_C_QUERY_STARTUP_CANONICAL_REGISTRATION_REFUSED\n")
             }
+            Self::CanonicalRegistrationRevisionInputLimit => {
+                Some(b"NIR1_C_QUERY_STARTUP_REGISTRATION_REVISION_INPUT_LIMIT\n")
+            }
             Self::ScratchSeal => Some(b"NIR1_C_QUERY_STARTUP_SCRATCH_NOT_EMPTY\n"),
             Self::Ready => None,
         }
@@ -87,6 +94,13 @@ fn registration_error_stage(
     error: &anyhow::Error,
     registration_stage: Nir1GraphRegistrationStage,
 ) -> StartupStage {
+    if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<Nir1GraphRegistrationRevisionInputLimit>()
+            .is_some()
+    }) {
+        return StartupStage::CanonicalRegistrationRevisionInputLimit;
+    }
     if error.chain().any(|cause| {
         cause
             .downcast_ref::<rusqlite::Error>()
@@ -195,12 +209,7 @@ fn run(startup_stage: &mut StartupStage) -> Result<()> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(std::time::Duration::ZERO)?;
-    conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;
-        CREATE TEMP TABLE grimodex_connection_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1),epoch TEXT NOT NULL);")?;
-    conn.execute(
-        "INSERT INTO temp.grimodex_connection_meta VALUES(1,?1)",
-        [uuid::Uuid::new_v4().to_string()],
-    )?;
+    conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;")?;
     conn.execute_batch("PRAGMA query_only=ON")?;
     let authority = Arc::new(WorkspaceAuthority::new(
         Database::from_connection(conn),

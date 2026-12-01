@@ -1,18 +1,27 @@
 use super::*;
 use crate::narrative_extraction::incremental_freshness::run_incremental_freshness_cycle;
 use crate::narrative_extraction::nir1_entity_relation::{
-    create_nir1_entity_relation_revision,
-    tests::{approve_typed_revision, prepare_a3_scope_fixture, request, seed_run_and_catalog},
+    create_nir1_entity_relation_revision, read_nir1_entity_relation_revision,
+    tests::{
+        approve_typed_revision, bounded_writer_bundle, envelope_bundle_of,
+        prepare_a3_scope_fixture, request, seed_run_and_catalog, writer_input_bytes,
+    },
+    Nir1EntityRelationRevisionRead,
 };
 use crate::narrative_extraction::nir1_entity_relation_index::{
-    prepare_graph_index_build, publish_nir1_entity_relation_index_in_tx,
+    prepare_graph_index_build, publish_nir1_entity_relation_index_in_tx, read_eligibility_source,
+};
+use crate::narrative_extraction::{
+    narrative_extraction_append_human_decision, AppendDecisionPayload,
 };
 use crate::state::{active_workspace_snapshot, ActiveWorkspace, WorkspaceState};
 use crate::workspace_lifecycle::{
     AdmissionKind, AdmissionOutcome, AdmissionTicket, LiveBinding,
     WorkspaceLifecycleCompatibilityView, WorkspaceLifecycleCore,
 };
-use grimodex_core::narrative_nir1::ScopeValue;
+use grimodex_core::narrative_nir1::{
+    EntityRelationBundle, EvidenceInput, ScopeValue, MAX_GRAPH_RECORDS,
+};
 use std::{
     path::PathBuf,
     sync::{
@@ -26,10 +35,20 @@ use std::{
 const PROJECT: &str = "default-project";
 const STARTUP_REFUSAL_PROJECT_ID: &str = "nir1-project-that-does-not-exist";
 
+mod cq_avail;
+mod a3_axes_fail_closed;
+mod cq_opt;
+mod registration_pinned;
+mod registration_shared_reads;
+mod registration_statements;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Q2WorkerScenario {
     ReaderOnly,
     NativeOwner,
+    #[cfg(target_os = "linux")]
+    ChildEnvironment,
+    ProjectedLease,
     CallerCancellation,
     #[cfg(target_os = "linux")]
     RequestWriteCancellation,
@@ -105,6 +124,34 @@ impl Fixture {
     }
 
     fn with_extra_relation(direction: &str, extra_relation: bool) -> Result<Self> {
+        Self::build(direction, extra_relation, &[])
+    }
+
+    /// Root Scenes ordered after the fixture's own reading order. Scenes are
+    /// part of the live Scope authority, so they precede the typed Revision
+    /// that records it; pins may be added until registration.
+    fn with_scenes(scenes: &[String]) -> Result<Self> {
+        Self::build("directed", false, scenes)
+    }
+
+    fn build(direction: &str, extra_relation: bool, scenes: &[String]) -> Result<Self> {
+        Self::build_shaped(direction, extra_relation, scenes, None)
+    }
+
+    /// The seed Revision as R2-5's payload shape: the typed writer's long string
+    /// (an Evidence identifier no Relation references) makes the writer count
+    /// `counted_bytes`, and the Revision's A2 admission is about three times that,
+    /// split across the payload, the envelope and the approval.
+    fn with_payload_shape(counted_bytes: usize) -> Result<Self> {
+        Self::build_shaped("directed", false, &[], Some(counted_bytes))
+    }
+
+    fn build_shaped(
+        direction: &str,
+        extra_relation: bool,
+        scenes: &[String],
+        payload_counted_bytes: Option<usize>,
+    ) -> Result<Self> {
         let directory = TestDirectory(
             std::env::temp_dir().join(format!("nir1-c-graph-{}", uuid::Uuid::new_v4())),
         );
@@ -126,6 +173,14 @@ impl Fixture {
                     [direction],
                 )?;
             }
+            for (index, scene) in scenes.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO tree_nodes
+                        (id, project_id, node_type, title, content, sort_order, updated_at)
+                     VALUES (?1, ?2, 'scene', 'Pinned', '{}', ?3, '2026-10-13T00:00:00.000Z')",
+                    params![scene, PROJECT, format!("z{index:04}")],
+                )?;
+            }
             Ok(())
         })?;
         run_incremental_freshness_cycle(&db)?;
@@ -144,18 +199,21 @@ impl Fixture {
             relation.source_token = "v1@2026-09-12T00:00:00Z:relation:nir1-edge-b".into();
             typed.bundle.relations.push(relation);
         }
+        if let Some(counted_bytes) = payload_counted_bytes {
+            let base = writer_input_bytes(&bounded_writer_bundle(&typed.bundle, 507, 0));
+            typed.bundle = bounded_writer_bundle(
+                &typed.bundle,
+                507,
+                counted_bytes
+                    .checked_sub(base)
+                    .ok_or_else(|| anyhow::anyhow!("target is below the base count"))?,
+            );
+        }
+        crate::narrative_extraction::nir1_entity_relation::tests::rebind_scope_tokens(&db, &mut typed)?;
         let created = create_nir1_entity_relation_revision(&db, typed)?;
         approve_typed_revision(&db, "nir1-run", &created)?;
         let authority = WorkspaceAuthority::from_database_for_test(db, directory.0.clone())?;
-        let runtime = authority.nir_chronicle_index_runtime();
-        let snapshot = authority
-            .with_read_transaction(|conn| prepare_graph_index_build(conn, runtime, PROJECT))?;
-        authority.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            publish_nir1_entity_relation_index_in_tx(&tx, runtime, snapshot)?;
-            tx.commit()?;
-            Ok(())
-        })?;
+        publish_graph_index(&authority)?;
         Ok(Self {
             authority,
             lifecycle: WorkspaceLifecycleCore::new(),
@@ -177,6 +235,33 @@ impl Fixture {
         Ok(reader)
     }
 
+    fn add_pins(&self, pins: &[(&str, &str)]) -> Result<()> {
+        self.authority.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            for (scene, entry) in pins {
+                tx.execute(
+                    "INSERT INTO scene_codex_pins (scene_id, entry_id, created_at)
+                     VALUES (?1, ?2, '2026-10-13T00:00:01.000Z')",
+                    params![scene, entry],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// The isolated worker's reader state over the authority connection,
+    /// prepared as the worker binary prepares it. The connection is then
+    /// query-only, so fixture writes must precede this call.
+    fn worker_reader(&self) -> Result<Nir1GraphReader> {
+        let mut reader = self.open_worker_reader()?;
+        ensure!(
+            reader.register_with_worker_maintenance(PROJECT, || true)?,
+            "worker registration was refused"
+        );
+        Ok(reader)
+    }
+
     fn add_decoys(&self, count: usize, source: &str) -> Result<()> {
         self.authority.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -190,6 +275,234 @@ impl Fixture {
             Ok(())
         })
     }
+
+    /// Unrelated typed-family Revisions with their own payload and
+    /// reverse-index edge, optionally decided. None names a seed-local entity.
+    fn add_unrelated_payload_revisions(
+        &self,
+        start: usize,
+        count: usize,
+        decided: bool,
+    ) -> Result<()> {
+        self.authority.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let proposal_set: String = tx.query_row(
+                "SELECT proposal.proposal_set_id FROM narrative_proposal_revisions revision
+                   JOIN narrative_proposals proposal ON proposal.id=revision.proposal_id
+                  WHERE revision.id=?1",
+                [&self.revision],
+                |row| row.get(0),
+            )?;
+            for index in start..start + count {
+                let entity = format!("nir1-unrelated-payload-{index}");
+                let proposal = format!("graph-unrelated-proposal-{index}");
+                let revision = format!("graph-unrelated-revision-{index}");
+                let payload = serde_json::json!({
+                    "bundle": {
+                        "entities": [{
+                            "entityId": entity,
+                            "evidence": [{ "quote": "unrelated payload ".repeat(8) }],
+                        }],
+                        "relations": [],
+                    }
+                })
+                .to_string();
+                tx.execute(
+                    "INSERT INTO narrative_proposals
+                        (id, proposal_set_id, proposal_key, kind, status, payload_json,
+                         current_revision_id, created_at, updated_at)
+                     VALUES (?1, ?2, ?1, 'graph-test-unrelated', 'accepted', '{}', ?3,
+                             '2026-09-22T00:00:00Z', '2026-09-22T00:00:00Z')",
+                    params![proposal, proposal_set, revision],
+                )?;
+                tx.execute(
+                    "INSERT INTO narrative_proposal_revisions
+                        (id, proposal_id, revision_number, payload_json, created_at, created_by)
+                     VALUES (?1, ?2, 1, ?3, '2026-09-22T00:00:00Z', 'graph-test')",
+                    params![revision, proposal, payload],
+                )?;
+                if decided {
+                    tx.execute(
+                        "INSERT INTO narrative_proposal_decisions
+                            (id, proposal_id, revision_id, decision, decision_json, created_at,
+                             created_by)
+                         VALUES (?1, ?2, ?3, 'approve', '{}', '2026-09-22T00:00:00Z',
+                                 'graph-test')",
+                        params![
+                            format!("graph-unrelated-decision-{index}"),
+                            proposal,
+                            revision
+                        ],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT INTO narrative_dependency_edges
+                        (id, project_id, consumer_kind, consumer_key, source_object_identity,
+                         read_set_json, created_at)
+                     VALUES (?1, ?2, 'proposal-revision', ?3, ?4, '[]', '2026-09-22T00:00:00Z')",
+                    params![
+                        format!("graph-unrelated-edge-{index}"),
+                        PROJECT,
+                        revision,
+                        format!("codex:{entity}")
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Deterministic A2/A3 usage for the seed Revision: one progress callback
+    /// per SQLite VM instruction, the same unit charged against QUERY_SQL_STEPS.
+    fn seed_a2_a3_usage(&self) -> Result<SeedAdmissionUsage> {
+        let mut conn = rusqlite::Connection::open_with_flags(
+            self._directory.0.join("grimodex.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let steps = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counter = Arc::clone(&steps);
+        crate::set_sqlite_progress_handler(
+            &mut conn,
+            1,
+            Some(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )?;
+        let a2 = super::input::preflight_revision(
+            &conn,
+            PROJECT,
+            &self.revision,
+            MAX_GRAPH_QUERY_RECORDS,
+            MAX_GRAPH_INPUT_BYTES,
+        )?
+        .ok_or_else(|| anyhow::anyhow!("seed Revision did not pass A2"))?;
+        let a2_steps = steps.load(Ordering::Relaxed);
+        // The shared project-level reads and this Revision's own, as a query
+        // that evaluates only this Revision charges them.
+        let a3 = super::input::preflight_disclosure(
+            &conn,
+            PROJECT,
+            &self.revision,
+            "nir1",
+            MAX_GRAPH_QUERY_RECORDS - a2.rows,
+            MAX_GRAPH_INPUT_BYTES - a2.bytes,
+        )?;
+        let total_steps = steps.load(Ordering::Relaxed);
+        crate::set_sqlite_progress_handler(&mut conn, 0, None::<fn() -> bool>)?;
+        Ok(SeedAdmissionUsage {
+            a2_steps,
+            a3_steps: total_steps - a2_steps,
+            a2_rows: a2.rows,
+            a2_bytes: a2.bytes,
+            a3_rows: a3.rows,
+            a3_bytes: a3.bytes,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SeedAdmissionUsage {
+    a2_steps: u64,
+    a3_steps: u64,
+    a2_rows: usize,
+    a2_bytes: usize,
+    a3_rows: usize,
+    a3_bytes: usize,
+}
+
+const UNRELATED_REVISION_STEPS: [usize; 3] = [0, 600, 6_000];
+
+fn seed_usage_with_unrelated_revisions(decided: bool) -> Result<Vec<SeedAdmissionUsage>> {
+    let fixture = Fixture::new()?;
+    let mut added = 0;
+    let mut usage = Vec::new();
+    for target in UNRELATED_REVISION_STEPS {
+        fixture.add_unrelated_payload_revisions(added, target - added, decided)?;
+        added = target;
+        usage.push(fixture.seed_a2_a3_usage()?);
+    }
+    Ok(usage)
+}
+
+// CQ-2: seed-local A2/A3 cost must not follow unrelated workspace growth.
+// The CQ-2 tests here fix the preflights, which neither CQ-OPT shortcut changes
+// (J moves the seed's A2 by 2 steps); `cq_opt` fixes the A3 evaluation and the
+// whole query the same way, at their lower levels.
+#[test]
+fn unrelated_payload_revisions_do_not_change_seed_a2_a3_steps_or_admission() -> Result<()> {
+    let undecided = seed_usage_with_unrelated_revisions(false)?;
+    assert!(undecided[0].a2_steps > 0 && undecided[0].a3_steps > 0);
+    assert_eq!(
+        undecided,
+        vec![undecided[0]; UNRELATED_REVISION_STEPS.len()]
+    );
+
+    let decided = seed_usage_with_unrelated_revisions(true)?;
+    let admission =
+        |usage: &SeedAdmissionUsage| (usage.a2_rows, usage.a2_bytes, usage.a3_rows, usage.a3_bytes);
+    assert_eq!(admission(&decided[0]), admission(&undecided[0]));
+    assert!(decided
+        .iter()
+        .all(|usage| admission(usage) == admission(&decided[0])));
+    Ok(())
+}
+
+// CQ-2 acceptance: SCHEMA 42's Decision Revision index keeps the three
+// Decision charges (A2 length, A3 global rows/bytes 7) on the seed Revision, so
+// decided unrelated Revisions never change admission and steps do not grow with
+// them. The one bounded difference is the B-tree end: a seek that stops at a
+// following unrelated key takes one more loop check than a seek that stops at
+// the end of the index, so the first unrelated Decision may add at most one
+// step per Decision seek, and 600 -> 6,000 adds none.
+#[test]
+fn unrelated_decided_revisions_do_not_change_seed_a2_a3_steps() -> Result<()> {
+    const A2_DECISION_SEEKS: u64 = 1;
+    const A3_DECISION_SEEKS: u64 = 2;
+    let decided = seed_usage_with_unrelated_revisions(true)?;
+    let [none, some, many] = decided.as_slice() else {
+        panic!("three measurements: {decided:?}");
+    };
+    assert!(none.a2_steps > 0 && none.a3_steps > 0);
+    let admission =
+        |usage: &SeedAdmissionUsage| (usage.a2_rows, usage.a2_bytes, usage.a3_rows, usage.a3_bytes);
+    assert!(
+        decided
+            .iter()
+            .all(|usage| admission(usage) == admission(none)),
+        "{decided:?}"
+    );
+    assert_eq!(
+        some, many,
+        "Decision growth must not reach the seed's steps"
+    );
+    assert!(
+        (none.a2_steps..=none.a2_steps + A2_DECISION_SEEKS).contains(&some.a2_steps)
+            && (none.a3_steps..=none.a3_steps + A3_DECISION_SEEKS).contains(&some.a3_steps),
+        "only the index-end boundary may differ: {decided:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "CQ-2 wall measurement only; wall time is not asserted"]
+fn measure_seed_a2_a3_wall_with_unrelated_revisions() -> Result<()> {
+    for decided in [false, true] {
+        let fixture = Fixture::new()?;
+        let mut added = 0;
+        for target in UNRELATED_REVISION_STEPS {
+            fixture.add_unrelated_payload_revisions(added, target - added, decided)?;
+            added = target;
+            let started = Instant::now();
+            let usage = fixture.seed_a2_a3_usage()?;
+            eprintln!(
+                "CQ-2 seed A2/A3: unrelated={target}; decided={decided}; wall={:?}; {usage:?}",
+                started.elapsed()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn graph_request(seed: &str) -> Nir1GraphRequest {
@@ -203,7 +516,11 @@ fn graph_request(seed: &str) -> Nir1GraphRequest {
 // Functional contracts have their own generous deadline; production's 100ms
 // limit is independently tested and deterministic exhaustion stays separate.
 fn query(reader: &mut Nir1GraphReader, seed: &str) -> Result<Nir1GraphResponse> {
-    reader.query_with_deadline(&graph_request(seed), Duration::from_secs(2), 100_000)
+    reader.query_with_deadline(
+        &graph_request(seed),
+        Duration::from_secs(2),
+        QUERY_SQL_STEPS,
+    )
 }
 
 /// Measurement-only probe for the production deadline. Functional fixtures
@@ -230,14 +547,7 @@ fn worker_reader_uses_one_authority_connection_for_registration_and_query() -> R
     fixture.authority.db().with_conn(|conn| {
         conn.busy_timeout(Duration::ZERO)?;
         conn.execute_batch(
-            "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;
-             CREATE TEMP TABLE IF NOT EXISTS grimodex_connection_meta(
-                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch TEXT NOT NULL
-             );",
-        )?;
-        conn.execute(
-            "INSERT OR REPLACE INTO temp.grimodex_connection_meta VALUES(1,?1)",
-            [uuid::Uuid::new_v4().to_string()],
+            "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;",
         )?;
         conn.execute_batch("PRAGMA query_only=ON")?;
         Ok(())
@@ -271,11 +581,7 @@ fn worker_reader_uses_one_authority_connection_for_registration_and_query() -> R
         .is_some_and(|graph| !graph.nodes.is_empty()));
     fixture.authority.db().with_conn(|conn| {
         assert!(conn.is_autocommit());
-        conn.query_row(
-            "SELECT 1 FROM temp.grimodex_connection_meta WHERE singleton=1",
-            [],
-            |_| Ok(()),
-        )?;
+        crate::read_db_clock(conn)?;
         Ok(())
     })?;
     Ok(())
@@ -298,14 +604,7 @@ fn worker_reader_restore_admitted_during_query_read_refuses_result() -> Result<(
     fixture.authority.db().with_conn(|conn| {
         conn.busy_timeout(Duration::ZERO)?;
         conn.execute_batch(
-            "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;
-             CREATE TEMP TABLE IF NOT EXISTS grimodex_connection_meta(
-                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch TEXT NOT NULL
-             );",
-        )?;
-        conn.execute(
-            "INSERT OR REPLACE INTO temp.grimodex_connection_meta VALUES(1,?1)",
-            [uuid::Uuid::new_v4().to_string()],
+            "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;",
         )?;
         conn.execute_batch("PRAGMA query_only=ON")?;
         Ok(())
@@ -325,7 +624,7 @@ fn worker_reader_restore_admitted_during_query_read_refuses_result() -> Result<(
     let triggered_for_authorizer = Arc::clone(&restore_triggered);
     let result_for_authorizer = Arc::clone(&restore_result);
     let lifecycle_for_authorizer = fixture.lifecycle.clone();
-    fixture.authority.db().with_conn(|conn| {
+    fixture.authority.db().with_conn_mut(|conn| {
         conn.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
             if matches!(
                 context.action,
@@ -352,7 +651,7 @@ fn worker_reader_restore_admitted_during_query_read_refuses_result() -> Result<(
         &graph_request("nir1-alice"),
         Duration::from_secs(2),
     );
-    fixture.authority.db().with_conn(|conn| {
+    fixture.authority.db().with_conn_mut(|conn| {
         conn.authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> Authorization>)?;
         ensure!(
             conn.is_autocommit(),
@@ -421,14 +720,7 @@ fn worker_registration_is_not_published_when_scratch_seal_fails() -> Result<()> 
     fixture.authority.db().with_conn(|conn| {
         conn.busy_timeout(Duration::ZERO)?;
         conn.execute_batch(
-            "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;
-             CREATE TEMP TABLE IF NOT EXISTS grimodex_connection_meta(
-                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch TEXT NOT NULL
-             );",
-        )?;
-        conn.execute(
-            "INSERT OR REPLACE INTO temp.grimodex_connection_meta VALUES(1,?1)",
-            [uuid::Uuid::new_v4().to_string()],
+            "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;",
         )?;
         conn.execute_batch("PRAGMA query_only=ON")?;
         Ok(())
@@ -478,14 +770,7 @@ fn worker_registration_observes_cancellation_during_postflight_identity() -> Res
     fixture.authority.db().with_conn(|conn| {
         conn.busy_timeout(Duration::ZERO)?;
         conn.execute_batch(
-            "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;
-             CREATE TEMP TABLE IF NOT EXISTS grimodex_connection_meta(
-                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch TEXT NOT NULL
-             );",
-        )?;
-        conn.execute(
-            "INSERT OR REPLACE INTO temp.grimodex_connection_meta VALUES(1,?1)",
-            [uuid::Uuid::new_v4().to_string()],
+            "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;",
         )?;
         conn.execute_batch("PRAGMA query_only=ON")?;
         Ok(())
@@ -608,6 +893,19 @@ fn ordinary_reader_registers_and_queries_fixed_q2_fixture() -> Result<()> {
 #[ignore = "requires a closed Q2/R1/D0-local preseed and a built normal worker binary"]
 fn native_worker_returns_fixed_q2_frame_from_real_workspace_owner() -> Result<()> {
     q2_reader_fixture(Q2WorkerScenario::NativeOwner)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the official Q2 preseed and a normal worker binary"]
+fn native_worker_child_environment_is_cleared_and_cwd_is_worker_dir() -> Result<()> {
+    q2_reader_fixture(Q2WorkerScenario::ChildEnvironment)
+}
+
+#[test]
+#[ignore = "requires the official Q2 preseed and a normal worker binary"]
+fn native_worker_projects_owned_dto_after_lease_drop() -> Result<()> {
+    q2_reader_fixture(Q2WorkerScenario::ProjectedLease)
 }
 
 #[test]
@@ -1184,6 +1482,11 @@ struct CanonicalGoldBinding {
 // These fixtures have one Codex source per Entity plus Scope authority, no
 // Relations, POV, phases or foreshadows. Derive tokens from their saved inputs
 // and canonical DB rows, never from the production A3 disclosure result.
+// Since X1-3 two Scope tokens are distinct (scene-scope-projection draft,
+// Delta 2(c) and 7): each Entity's `authorityRevision` is its anchor Scene's
+// projection token, saved in the immutable Revision; the request context (the
+// Graph's Scope revision, the binding's `scopeAuthorityRevision` and the
+// reveal state) stays the live project Scope authority token.
 fn fixture_canonical_gold_binding(
     authority: &crate::state::WorkspaceAuthority,
     project: &str,
@@ -1196,6 +1499,18 @@ fn fixture_canonical_gold_binding(
         .first()
         .ok_or_else(|| anyhow::anyhow!("canonical Gold fixture has no Entities"))?;
     authority.with_read_transaction(|conn| {
+        let project_scope_authority_revision =
+            crate::narrative_extraction::project_scope_authority::load_live_project_scope_authority(
+                conn,
+                project,
+                &format!("project:scope-authority:{project}"),
+            )?
+            .source
+            .revision_token;
+        ensure!(
+            project_scope_authority_revision != entity.scope.authority_revision,
+            "canonical Gold fixture conflates the project and anchor Scope tokens"
+        );
         let mut statement = conn.prepare(
             "SELECT id, decision, decision_json, created_at, created_by,
                     actor_kind, actor_id, authority_scope, override_field_paths_json
@@ -1341,7 +1656,7 @@ fn fixture_canonical_gold_binding(
             "querySceneId": query_scene,
             "phaseResolutionMode": phase_resolution_mode,
             "effectiveAxis": "reading",
-            "scopeAuthorityRevision": entity.scope.authority_revision,
+            "scopeAuthorityRevision": project_scope_authority_revision,
             "queryViewpoint": query_viewpoint,
             "phaseState": phase_state,
             "entities": reveal_entities,
@@ -1354,7 +1669,7 @@ fn fixture_canonical_gold_binding(
             decision_id,
             decision_token,
             freshness_token,
-            scope_authority_revision: entity.scope.authority_revision.clone(),
+            scope_authority_revision: project_scope_authority_revision,
             query_scene_source_token,
             query_scene_scope_token,
             query_scene_incarnation_id,
@@ -1409,6 +1724,44 @@ fn q2_gold_scope_value(
     Ok(())
 }
 
+/// The C-resource fixtures query seed-only Graphs: one node, no edges and,
+/// without a reached Entity, no Scene association.
+fn seed_only_frame_graph<'a>(
+    frame: &super::worker_frame::FrameView<'a>,
+    project: &str,
+    query_scene: &str,
+    seed: &str,
+) -> Result<super::worker_frame::GraphView<'a>> {
+    assert_eq!(frame.project(), project);
+    assert_eq!(frame.query_scene(), query_scene);
+    let graph = *frame
+        .graph()
+        .ok_or_else(|| anyhow::anyhow!("seed-only worker frame was unavailable"))?;
+    assert_eq!(graph.seed(), seed);
+    assert!(graph
+        .scope_revision()
+        .is_some_and(|scope| !scope.is_empty()));
+    assert!(graph.generation() > 0);
+    assert_eq!((graph.node_count(), graph.edge_count()), (1, 0));
+    assert_eq!(
+        (graph.scene_count(), graph.diagnostic_scene_total()),
+        (0, 0)
+    );
+    Ok(graph)
+}
+
+/// The only record of a one-record typed projection.
+fn single_record<T>(mut records: impl Iterator<Item = Result<T>>) -> Result<T> {
+    let record = records
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("typed projection is empty"))??;
+    ensure!(
+        records.next().is_none(),
+        "typed projection has more than one record"
+    );
+    Ok(record)
+}
+
 fn canonical_single_node_gold_frame(
     project: &str,
     query_scene: &str,
@@ -1420,27 +1773,32 @@ fn canonical_single_node_gold_frame(
         entity.evidence.len() == 1,
         "official single-node Gold must have one Evidence"
     );
-    let mut frame = b"NQG1".to_vec();
+    let mut frame = b"NQG3".to_vec();
     frame.push(1);
     q2_gold_text(&mut frame, project)?;
     q2_gold_text(&mut frame, query_scene)?;
-    q2_gold_text(&mut frame, &binding.scope_authority_revision)?;
+    // The Scope revision is optional in NQG3: present (1) for a Graph with a node.
+    // It is the request context's project token, not the Entity's anchor token.
+    q2_gold_optional_text(&mut frame, Some(&binding.scope_authority_revision))?;
     frame.extend_from_slice(&generation.to_le_bytes());
     q2_gold_text(&mut frame, &entity.entity_id)?;
     frame.extend_from_slice(&1_u16.to_le_bytes());
     frame.extend_from_slice(&0_u16.to_le_bytes());
 
+    let gold_scope = |frame: &mut Vec<u8>| -> Result<()> {
+        q2_gold_scope_value(frame, &entity.scope.reading)?;
+        q2_gold_scope_value(frame, &entity.scope.story)?;
+        q2_gold_scope_value(frame, &entity.scope.auto)?;
+        q2_gold_text(frame, &entity.scope.phase)?;
+        q2_gold_text(frame, &entity.scope.reveal)?;
+        q2_gold_optional_text(frame, entity.scope.pov.as_deref())?;
+        q2_gold_text(frame, &entity.scope.authority_revision)
+    };
     q2_gold_text(&mut frame, &entity.entity_id)?;
     q2_gold_text(&mut frame, &entity.entity_type)?;
     q2_gold_text(&mut frame, &entity.label)?;
     q2_gold_text(&mut frame, &entity.source_token)?;
-    q2_gold_scope_value(&mut frame, &entity.scope.reading)?;
-    q2_gold_scope_value(&mut frame, &entity.scope.story)?;
-    q2_gold_scope_value(&mut frame, &entity.scope.auto)?;
-    q2_gold_text(&mut frame, &entity.scope.phase)?;
-    q2_gold_text(&mut frame, &entity.scope.reveal)?;
-    q2_gold_optional_text(&mut frame, entity.scope.pov.as_deref())?;
-    q2_gold_text(&mut frame, &entity.scope.authority_revision)?;
+    gold_scope(&mut frame)?;
     frame.extend_from_slice(&u16::try_from(entity.evidence.len())?.to_le_bytes());
     for evidence in &entity.evidence {
         q2_gold_text(&mut frame, &evidence.evidence_id)?;
@@ -1464,7 +1822,22 @@ fn canonical_single_node_gold_frame(
     ] {
         q2_gold_text(&mut frame, value)?;
     }
+    // The binding is followed by the Scope the node's Entity has in its Revision.
+    gold_scope(&mut frame)?;
+    // A seed-only Graph reaches no Entity: scene_total 0 and scene_count 0.
+    frame.extend_from_slice(&0_u16.to_le_bytes());
+    frame.extend_from_slice(&0_u16.to_le_bytes());
     Ok(frame)
+}
+
+/// A live C-query quarantine still refuses same-workspace admission, now with
+/// its own restart-only marker instead of the transient `WORKSPACE_SWITCHING`
+/// (DR-PUBG-36-1). Refusal itself is unchanged; only the reported kind is.
+fn is_quarantine_refusal(error: &crate::AppError) -> bool {
+    let wire = error.to_string();
+    matches!(error, crate::AppError::WorkspaceQuarantined)
+        && wire.contains("WORKSPACE_QUARANTINED")
+        && !wire.contains("WORKSPACE_SWITCHING")
 }
 
 fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
@@ -1484,8 +1857,7 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
     };
     use crate::narrative_extraction::{
         narrative_extraction_append_human_decision,
-        project_scope_authority::load_live_project_scope_authority, AppendDecisionPayload,
-        Nir1EntityRelationRevisionRequest,
+        AppendDecisionPayload, Nir1EntityRelationRevisionRequest,
     };
     use crate::narrative_maintenance_connection::{
         with_narrative_maintenance_graph_control, NarrativeMaintenanceGraphControlConfig,
@@ -1498,7 +1870,7 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
 
     fn maintenance<T>(
         db: &crate::Database,
-        operation: impl FnOnce(&rusqlite::Connection, &mut dyn GraphWorkControl) -> Result<T>,
+        operation: impl FnOnce(&mut rusqlite::Connection, &mut dyn GraphWorkControl) -> Result<T>,
     ) -> Result<T> {
         with_narrative_maintenance_graph_control(
             db,
@@ -1587,17 +1959,26 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
     let current = authority
         .with_read_transaction(|conn| read_narrative_scene_scope(conn, PROJECT, SOURCE_SCENE))?;
     let mut registry = current.registry;
+    // SDEF/1 R13: a new project's registry starts with the main-line
+    // vocabulary; a preseed made before R13 has an empty one. Either way the
+    // variant ends with exactly the main-line vocabulary.
+    let main_line = (
+        vec!["timeline:main".to_owned()],
+        vec!["worldline:prime".to_owned()],
+        vec!["layer:manuscript".to_owned()],
+    );
+    let refs = (
+        registry.timeline_refs.clone(),
+        registry.worldline_refs.clone(),
+        registry.narrative_layer_refs.clone(),
+    );
     ensure!(
-        registry.timeline_refs.is_empty()
-            && registry.worldline_refs.is_empty()
-            && registry.narrative_layer_refs.is_empty(),
+        refs == (Vec::new(), Vec::new(), Vec::new()) || refs == main_line,
         "Q2 preseed registry changed"
     );
-    registry.timeline_refs.push("timeline:main".into());
-    registry.worldline_refs.push("worldline:prime".into());
-    registry
-        .narrative_layer_refs
-        .push("layer:manuscript".into());
+    registry.timeline_refs = main_line.0;
+    registry.worldline_refs = main_line.1;
+    registry.narrative_layer_refs = main_line.2;
     update_narrative_scene_scope_registry(
         &authority,
         NarrativeSceneScopeRegistryUpdatePayload {
@@ -1672,18 +2053,19 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
     // exactly the same Q2 material through the Native typed writer and a new
     // Human Decision; neither Freshness nor registration can revive the old
     // immutable Revision. The original preseed and its approval stay intact.
-    let current_authority = authority.with_read_transaction(|conn| {
-        load_live_project_scope_authority(
-            conn,
-            PROJECT,
-            &format!("project:scope-authority:{PROJECT}"),
-        )
-    })?;
     ensure!(
         bundle.entities.len() == 1 && bundle.relations.is_empty(),
         "Q2 shape changed"
     );
-    bundle.entities[0].scope.authority_revision = current_authority.source.revision_token;
+    let anchor = crate::narrative_extraction::scene_scope_projection::anchor_scene_id(
+        &bundle.entities[0].scope.reading,
+    )
+    .ok_or_else(|| anyhow::anyhow!("Q2 entity reading names no Scene"))?
+    .to_owned();
+    bundle.entities[0].scope.authority_revision =
+        crate::narrative_extraction::nir1_entity_relation::tests::scene_scope_projection_token_for_test(
+            &authority, PROJECT, &anchor,
+        )?;
     let canonical_gold_entity = bundle.entities[0].clone();
     let created = create_nir1_entity_relation_revision(
         &authority,
@@ -1720,19 +2102,22 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
 
     let runtime = authority.nir_chronicle_index_runtime();
     let snapshot = maintenance(&authority, |conn, control| {
-        let tx = conn.unchecked_transaction()?;
-        let snapshot = prepare_graph_index_build_with_control(&tx, runtime, PROJECT, control)?;
+        let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
+        let snapshot = prepare_graph_index_build_with_control(&mut tx, runtime, PROJECT, control)?;
         tx.commit()?;
         Ok(snapshot)
     })?;
     let published = maintenance(&authority, |conn, control| {
-        let tx = conn.unchecked_transaction()?;
+        let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
         let published =
-            publish_nir1_entity_relation_index_in_tx_with_control(&tx, runtime, snapshot, control)?;
+            publish_nir1_entity_relation_index_in_tx_with_control(&mut tx, runtime, snapshot, control)?;
         tx.commit()?;
         Ok(published)
     })?;
-    let canonical_gold_frame = if scenario == Q2WorkerScenario::NativeOwner {
+    let canonical_gold_frame = if matches!(
+        scenario,
+        Q2WorkerScenario::NativeOwner | Q2WorkerScenario::ProjectedLease
+    ) {
         let binding = fixture_canonical_gold_binding(
             &authority,
             PROJECT,
@@ -2074,21 +2459,15 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
                 // Isolate the retained C-query claim from the disposable DB authority.
                 drop(owner);
                 drop(authority);
-                let active = native_state
-                    .inner
-                    .lock()
-                    .expect("workspace lock")
-                    .take();
+                let active = native_state.inner.lock().expect("workspace lock").take();
                 drop(active);
                 ensure!(
                     authority_weak.upgrade().is_none(),
                     "test still retained the W1 DB authority"
                 );
-                let lease_error = crate::workspace_lease::acquire_exclusive(
-                    &workspace_path,
-                    Duration::ZERO,
-                )
-                .expect_err("cleanup-unproved W1 claim must retain its shared file lease");
+                let lease_error =
+                    crate::workspace_lease::acquire_exclusive(&workspace_path, Duration::ZERO)
+                        .expect_err("cleanup-unproved W1 claim must retain its shared file lease");
                 ensure!(
                     lease_error.code() == "WORKSPACE_EXCLUSIVE_LEASE_TIMEOUT",
                     "exclusive lease failed for a reason other than shared-lock contention: {lease_error}"
@@ -2163,7 +2542,7 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
                 Err(error) => error,
             };
             ensure!(
-                immediate_reloan_error.to_string().contains("WORKSPACE_SWITCHING"),
+                is_quarantine_refusal(&immediate_reloan_error),
                 "live quarantine did not fence same-workspace admission: {immediate_reloan_error:#}"
             );
 
@@ -2200,7 +2579,7 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
                 Err(error) => error,
             };
             ensure!(
-                reloan_error.to_string().contains("WORKSPACE_SWITCHING"),
+                is_quarantine_refusal(&reloan_error),
                 "quarantine did not reject same-workspace admission: {reloan_error:#}"
             );
             assert!(
@@ -2367,9 +2746,11 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
             );
             return Ok(());
         }
+        let prepare_started = Instant::now();
         owner
             .prepare(&request.project_id)
             .map_err(|error| anyhow::anyhow!("Native Q2 worker startup diagnostic: {error:#}"))?;
+        let prepare_elapsed = prepare_started.elapsed();
         if let Some(expected_authority_count) = authority_strong_count_before_snapshot {
             ensure!(
                 owner.child_pid_for_test()? > 0,
@@ -2379,6 +2760,72 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
                 Arc::strong_count(&authority) == expected_authority_count,
                 "Native Q2 READY owner retained its Authority Arc"
             );
+        }
+        #[cfg(target_os = "linux")]
+        if scenario == Q2WorkerScenario::ChildEnvironment {
+            let pid = owner.child_pid_for_test()?;
+            ensure!(
+                pid > 0,
+                "accepted READY did not retain a real child session"
+            );
+            let environ = std::fs::read(format!("/proc/{pid}/environ"))?;
+            ensure!(
+                environ.is_empty(),
+                "worker child inherited {} environment bytes",
+                environ.len()
+            );
+            let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))?;
+            let worker_directory = worker_path
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("worker path has no parent directory"))?
+                .canonicalize()?;
+            ensure!(
+                cwd.canonicalize()? == worker_directory,
+                "worker child cwd is not the worker directory"
+            );
+            drop(owner);
+            ensure!(
+                native_state
+                    .switching
+                    .core()
+                    .workspace_participant_count()?
+                    == 0,
+                "worker child retained a workspace participant after owner drop"
+            );
+            return Ok(());
+        }
+        if scenario == Q2WorkerScenario::ProjectedLease {
+            let query_started = Instant::now();
+            let projection = owner.query_projected(&request, &AtomicBool::new(false))?;
+            let query_elapsed = query_started.elapsed();
+            ensure!(
+                owner.retirement() == super::c_query_worker::CQueryRetirement::Retired,
+                "projected query returned before its child was retired"
+            );
+            ensure!(
+                !owner.retirement_pending_for_test(),
+                "projected query returned with a pending retirement"
+            );
+            let claim = authority
+                .claim_c_query_child()
+                .ok_or_else(|| anyhow::anyhow!("retired query did not release its child claim"))?;
+            claim.release();
+            ensure!(
+                projection.elapsed <= QUERY_DEADLINE,
+                "projected query exceeded its deadline: {:?}",
+                projection.elapsed
+            );
+            let expected = canonical_gold_frame
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("independent Q2 worker Gold frame missing"))?;
+            ensure!(
+                super::worker_frame::encode(&projection.into_response())? == expected,
+                "projected Q2 DTO differs from canonical Gold"
+            );
+            eprintln!(
+                "Native Q2 projected lease diagnostic (test instrumentation; diagnostic only): prepare={prepare_elapsed:?}; query_to_dto={query_elapsed:?}"
+            );
+            return Ok(());
         }
         if scenario == Q2WorkerScenario::PostAdmissionCrash {
             let mut busy_owner = super::c_query_worker::CQueryWorkerOwner::new(
@@ -2544,7 +2991,7 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
                 Err(error) => error,
             };
             ensure!(
-                workspace_reloan_error.to_string().contains("WORKSPACE_SWITCHING"),
+                is_quarantine_refusal(&workspace_reloan_error),
                 "request-writer quarantine failed to retain workspace protection: {workspace_reloan_error:#}"
             );
 
@@ -3225,11 +3672,7 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
             );
             {
                 let frame = lease.frame()?;
-                assert_eq!(frame.project, PROJECT);
-                assert_eq!(frame.scene, QUERY_SCENE);
-                assert_eq!(frame.seed, Some(ENTITY));
-                assert_eq!(frame.node_count, 1);
-                assert_eq!(frame.edge_count, 0);
+                seed_only_frame_graph(&frame, PROJECT, QUERY_SCENE, ENTITY)?;
             }
             ensure!(
                 authority.claim_c_query_child().is_none(),
@@ -3275,7 +3718,7 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
                     Err(error) => error,
                 };
                 ensure!(
-                    reloan_error.to_string().contains("WORKSPACE_SWITCHING"),
+                    is_quarantine_refusal(&reloan_error),
                     "same-workspace reloan was not rejected: {reloan_error:#}"
                 );
                 eprintln!(
@@ -3343,7 +3786,7 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
                     Err(error) => error,
                 };
                 ensure!(
-                    reloan_error.to_string().contains("WORKSPACE_SWITCHING"),
+                    is_quarantine_refusal(&reloan_error),
                     "same-workspace reloan was not rejected: {reloan_error:#}"
                 );
                 eprintln!(
@@ -3390,7 +3833,7 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
                     Err(error) => error,
                 };
                 ensure!(
-                    reloan_error.to_string().contains("WORKSPACE_SWITCHING"),
+                    is_quarantine_refusal(&reloan_error),
                     "same-workspace reloan was not rejected: {reloan_error:#}"
                 );
                 eprintln!(
@@ -3435,11 +3878,7 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
             );
             {
                 let frame = lease.frame()?;
-                assert_eq!(frame.project, PROJECT);
-                assert_eq!(frame.scene, QUERY_SCENE);
-                assert_eq!(frame.seed, Some(ENTITY));
-                assert_eq!(frame.node_count, 1);
-                assert_eq!(frame.edge_count, 0);
+                seed_only_frame_graph(&frame, PROJECT, QUERY_SCENE, ENTITY)?;
             }
             lease.wait_for_child_exit_code_for_test(23)?;
             ensure!(
@@ -3505,16 +3944,8 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
         }
         {
             let frame = lease.frame()?;
-            assert_eq!(frame.project, PROJECT);
-            assert_eq!(frame.scene, QUERY_SCENE);
-            assert_eq!(frame.seed, Some(ENTITY));
-            assert!(frame.scope.is_some_and(|scope| !scope.is_empty()));
-            assert!(frame.generation.is_some_and(|generation| generation > 0));
-            assert_eq!(frame.node_count, 1);
-            assert_eq!(frame.edge_count, 0);
-            let node = frame
-                .first_node
-                .ok_or_else(|| anyhow::anyhow!("Q2 worker node missing"))?;
+            let graph = seed_only_frame_graph(&frame, PROJECT, QUERY_SCENE, ENTITY)?;
+            let node = single_record(graph.nodes())?;
             assert_eq!(node.hop, 0);
             assert_eq!(node.entity.id, ENTITY);
             assert_eq!(node.entity.kind, "character");
@@ -3524,24 +3955,22 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
                 format!("codex:{ENTITY}@2026-09-17T00:00:00Z")
             );
             assert!(
-                matches!(node.entity.reading, super::worker_frame::ScopeView::Exact(value) if value == format!("scene:{SOURCE_SCENE}"))
+                matches!(node.entity.scope.reading, super::worker_frame::ScopeView::Exact(value) if value == format!("scene:{SOURCE_SCENE}"))
             );
-            assert_eq!(node.entity.evidence_count, 1);
-            let evidence = node
-                .entity
-                .first_evidence
-                .ok_or_else(|| anyhow::anyhow!("Q2 worker evidence missing"))?;
+            assert_eq!(node.entity.evidence_count(), 1);
+            let evidence = single_record(node.entity.evidence())?;
             assert_eq!(evidence.id, format!("nir1:capacity:evidence:0:{ENTITY}"));
             assert_eq!(evidence.source, format!("codex:{ENTITY}"));
             assert_eq!(evidence.quote, format!("fixture source {ENTITY} 日本語"));
             assert_eq!(evidence.start, 0);
             assert_eq!(evidence.end as usize, evidence.quote.encode_utf16().count());
-            assert_eq!(node.binding_count, 1);
-            let binding = node
-                .first_binding
-                .ok_or_else(|| anyhow::anyhow!("Q2 worker binding missing"))?;
+            assert_eq!(node.binding_count(), 1);
+            let node_binding = single_record(node.bindings())?;
+            let binding = node_binding.binding;
             assert_eq!(binding.revision_id, revision);
             assert!(!binding.decision_id.is_empty());
+            // The Scope the node keeps for its one binding is the Entity's own.
+            assert_eq!(node_binding.scope, node.entity.scope);
         }
         assert!(
             authority.claim_c_query_child().is_none(),
@@ -3599,11 +4028,7 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
         );
         {
             let frame = lease.frame()?;
-            assert_eq!(frame.project, PROJECT);
-            assert_eq!(frame.scene, QUERY_SCENE);
-            assert_eq!(frame.seed, Some(ENTITY));
-            assert_eq!(frame.node_count, 1);
-            assert_eq!(frame.edge_count, 0);
+            seed_only_frame_graph(&frame, PROJECT, QUERY_SCENE, ENTITY)?;
         }
         drop(lease);
         ensure!(
@@ -3760,15 +4185,53 @@ fn q2_reader_fixture(scenario: Q2WorkerScenario) -> Result<()> {
     Ok(())
 }
 
+// The A3 rows of the two official fixtures under the two-part accounting
+// (`input::preflight_project_reads` once, `preflight_disclosure_revision` per
+// Revision). Each fixture is sized so that the seed's candidate rows, its A2
+// rows and these added up to 511 (512 with the traversal's own first row) before
+// DR-CQA-6 (below).
+// Those fixtures were sized for the former query limit of 512 and are bound to
+// their dataset hash, so they stay as they are: a 512-record load is now an
+// ordinary query well inside `MAX_GRAPH_QUERY_RECORDS` (2,048), and the
+// query-side boundary is probed by adding unrelated reverse-index rows to the
+// same project (`unrelated_seed_edges`), not by the fixture's own size.
+// Q512 is a project of 62 Scenes (60 of them hold no material) and 82
+// Entities; the registry33 fixture keeps the two Scenes, a 33-row registry
+// and 144 Entities, the heavier Entity work for the same 512.
+//
+// DR-CQA-6 charges each binding once instead of twice, so the same fixtures
+// now charge fewer rows (the Q512 project has 62 bindings, the registry33 one
+// 2): the shared part is 263 - 62 = 201 and 77 - 2 = 75, the 512 charged rows
+// 450 and 510. DR-CQA-7 charges each tree node once instead of twice (62 nodes
+// and 2) and adds the Codex rows of the principals (none here: the Scenes'
+// principals are readers), and the project row and the query Scene's row twice
+// each, as the query reads them (+2): 201 - 62 + 2 = 141 and 75 - 2 + 2 = 75,
+// the charged rows 390 and 510. The fixtures, the dataset hash and the entity counts are
+// unchanged; only the charge of the tree and binding rows moved. The 512 was
+// the former limit these fixtures were sized to, not a value anything
+// accepts on: what stays is the 2,049 refusal below, whose unrelated edges are
+// packed again so that it is one over the (unchanged) limit of 2,048.
+const Q512_CHARGED_ROWS: usize = 390;
+const REGISTRY33_CHARGED_ROWS: usize = 510;
+const Q512_ENTITIES: usize = 82;
+const Q512_REGISTRY_ROWS: usize = 6;
+const Q512_SHARED_ROWS: usize = 141;
+const Q512_REVISION_ROWS: usize = 1 + Q512_ENTITIES;
+const REGISTRY33_ENTITIES: usize = 144;
+const REGISTRY33_SHARED_ROWS: usize = 75;
+const REGISTRY33_REVISION_ROWS: usize = 1 + REGISTRY33_ENTITIES;
+
 #[test]
 #[ignore = "requires official A3-eligible Q512/R2 shared-material preseed and normal worker binary"]
 fn native_worker_returns_canonical_512_a3_eligible_seed_local_graph() -> Result<()> {
     run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(Canonical512FixtureCase {
         label: "Q512",
-        entity_count: 70,
-        registry_rows: 4,
-        a3_rows: 370,
-        add_unrelated_seed_edge: false,
+        entity_count: Q512_ENTITIES,
+        registry_rows: Q512_REGISTRY_ROWS,
+        shared_rows: Q512_SHARED_ROWS,
+        charged_rows: Q512_CHARGED_ROWS,
+        revision_rows: Q512_REVISION_ROWS,
+        unrelated_seed_edges: 0,
         native_runs: 1,
     })
 }
@@ -3778,36 +4241,43 @@ fn native_worker_returns_canonical_512_a3_eligible_seed_local_graph() -> Result<
 fn native_worker_practical_retention_q512_30x() -> Result<()> {
     run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(Canonical512FixtureCase {
         label: "Q512-retention-30x",
-        entity_count: 70,
-        registry_rows: 4,
-        a3_rows: 370,
-        add_unrelated_seed_edge: false,
+        entity_count: Q512_ENTITIES,
+        registry_rows: Q512_REGISTRY_ROWS,
+        shared_rows: Q512_SHARED_ROWS,
+        charged_rows: Q512_CHARGED_ROWS,
+        revision_rows: Q512_REVISION_ROWS,
+        unrelated_seed_edges: 0,
         native_runs: 30,
     })
 }
 
 #[test]
 #[ignore = "requires official Q512 preseed and normal worker binary"]
-fn native_worker_refuses_exact_513_seed_local_unrelated_reverse_index_edge() -> Result<()> {
+fn native_worker_refuses_exact_2049_seed_local_unrelated_reverse_index_edges() -> Result<()> {
     run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(Canonical512FixtureCase {
-        label: "Q513-unrelated-seed-edge",
-        entity_count: 70,
-        registry_rows: 4,
-        a3_rows: 370,
-        add_unrelated_seed_edge: true,
+        label: "Q2049-unrelated-seed-edges",
+        entity_count: Q512_ENTITIES,
+        registry_rows: Q512_REGISTRY_ROWS,
+        shared_rows: Q512_SHARED_ROWS,
+        charged_rows: Q512_CHARGED_ROWS,
+        revision_rows: Q512_REVISION_ROWS,
+        // 390 charged rows + 1,659 = 2,049: one over the query limit.
+        unrelated_seed_edges: MAX_GRAPH_QUERY_RECORDS + 1 - Q512_CHARGED_ROWS,
         native_runs: 1,
     })
 }
 
 #[test]
-#[ignore = "requires official Q512/R1/E12/registry33 preseed and normal worker binary"]
+#[ignore = "requires official Q512/R1/E144/registry33 preseed and normal worker binary"]
 fn native_worker_returns_canonical_512_a3_eligible_registry33_seed_local_graph() -> Result<()> {
     run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(Canonical512FixtureCase {
         label: "N512-registry33",
-        entity_count: 12,
+        entity_count: REGISTRY33_ENTITIES,
         registry_rows: 33,
-        a3_rows: 486,
-        add_unrelated_seed_edge: false,
+        shared_rows: REGISTRY33_SHARED_ROWS,
+        charged_rows: REGISTRY33_CHARGED_ROWS,
+        revision_rows: REGISTRY33_REVISION_ROWS,
+        unrelated_seed_edges: 0,
         native_runs: 1,
     })
 }
@@ -3817,8 +4287,18 @@ struct Canonical512FixtureCase {
     label: &'static str,
     entity_count: usize,
     registry_rows: usize,
-    a3_rows: usize,
-    add_unrelated_seed_edge: bool,
+    /// A3 rows read once for the query: the project's tree, Scene bindings, the
+    /// Codex rows of their principals and registry (twice), its phase mode, the
+    /// latest Epoch and the query Scene.
+    shared_rows: usize,
+    /// Every row the seed query charges, the traversal's own first row included.
+    charged_rows: usize,
+    /// A3 rows bound to the one Revision: its Decision and its Entities' Codex
+    /// rows.
+    revision_rows: usize,
+    /// Reverse-index rows of a kind no Graph reads, added on the seed's source
+    /// key: each is one more candidate row the query must charge.
+    unrelated_seed_edges: usize,
     native_runs: usize,
 }
 
@@ -3871,8 +4351,7 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
     };
     ensure!(
         !observe_practical
-            || (cfg!(target_os = "linux")
-                && matches!(case.label, "Q512" | "Q512-retention-30x")),
+            || (cfg!(target_os = "linux") && matches!(case.label, "Q512" | "Q512-retention-30x")),
         "practical observation requires Linux and the original Q512 fixture"
     );
 
@@ -3919,6 +4398,17 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
     let mut a2_rows = 0usize;
     let mut a3_rows = 0usize;
     let mut charged_rows = candidate_ids.len();
+    // The reads every Revision of the query shares are charged once, before
+    // the first Revision's own.
+    let shared = super::input::preflight_project_reads(
+        &source_db,
+        PROJECT,
+        QUERY_SCENE,
+        MAX_GRAPH_QUERY_RECORDS - charged_rows,
+        MAX_GRAPH_INPUT_BYTES,
+    )?;
+    assert_eq!(shared.rows, case.shared_rows);
+    charged_rows += shared.rows;
     for revision_id in &candidate_ids {
         let (entities, relations, evidence): (i64, i64, i64) = source_db.query_row(
             "SELECT json_array_length(payload_json,'$.bundle.entities'),
@@ -3943,39 +4433,43 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
             &source_db,
             PROJECT,
             revision_id,
-            MAX_GRAPH_RECORDS - charged_rows,
+            MAX_GRAPH_QUERY_RECORDS - charged_rows,
             MAX_GRAPH_INPUT_BYTES,
         )?
         .ok_or_else(|| anyhow::anyhow!("official {} Revision did not pass A2", case.label))?;
         assert_eq!(a2.rows, entities + relations + evidence);
         a2_rows += a2.rows;
         charged_rows += a2.rows;
-        let a3 = super::input::preflight_disclosure_with_payload_bytes(
+        let a3 = super::input::preflight_disclosure_revision(
             &source_db,
             PROJECT,
             revision_id,
-            QUERY_SCENE,
             a2.payload_bytes,
-            MAX_GRAPH_RECORDS - charged_rows,
-            MAX_GRAPH_INPUT_BYTES - a2.bytes,
+            shared.bytes,
+            MAX_GRAPH_QUERY_RECORDS - charged_rows,
+            MAX_GRAPH_INPUT_BYTES - shared.bytes - a2.bytes,
         )?;
         a3_rows += a3.rows;
         charged_rows += a3.rows;
     }
     assert_eq!(material_rows, 2 * case.entity_count);
     assert_eq!(a2_rows, 2 * case.entity_count);
-    assert_eq!(a3_rows, case.a3_rows);
-    assert_eq!(charged_rows, MAX_GRAPH_RECORDS - 1);
+    assert_eq!(a3_rows, case.revision_rows);
+    // The fixtures charge the former limit's 511 + 1 rows; the limits they now
+    // run under are the query's (2,048 records, 600,000 steps) and the
+    // Revision's own 512 (the one Revision here is well inside it).
+    assert_eq!(charged_rows, case.charged_rows - 1);
+    assert_eq!(MAX_GRAPH_QUERY_RECORDS, 2_048);
     assert_eq!(MAX_GRAPH_RECORDS, 512);
     assert_eq!(MAX_GRAPH_INPUT_BYTES, 6_291_456);
-    assert_eq!(QUERY_SQL_STEPS, 100_000);
+    assert_eq!(QUERY_SQL_STEPS, 600_000);
     assert_eq!(QUERY_DEADLINE, Duration::from_millis(100));
     drop(source_db);
     if observe_practical {
         eprintln!(
-            "Native practical fixture: label={}; os={}; arch={}; source_bytes={}; materials={}; revisions=1; registry_rows={}; charged_rows=512; runs={}; usage_unit=KiB; snapshots_not_peak=true",
+            "Native practical fixture: label={}; os={}; arch={}; source_bytes={}; materials={}; revisions=1; registry_rows={}; charged_rows={}; runs={}; usage_unit=KiB; snapshots_not_peak=true",
             case.label, std::env::consts::OS, std::env::consts::ARCH,
-            std::fs::metadata(&source)?.len(), material_rows, registry_rows, case.native_runs
+            std::fs::metadata(&source)?.len(), material_rows, registry_rows, case.charged_rows, case.native_runs
         );
     }
 
@@ -4051,8 +4545,8 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
         Arc::new(AtomicBool::new(false)),
         NarrativeMaintenanceGraphControlConfig::default(),
         |conn, control| {
-            let tx = conn.unchecked_transaction()?;
-            let snapshot = prepare_graph_index_build_with_control(&tx, runtime, PROJECT, control)?;
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
+            let snapshot = prepare_graph_index_build_with_control(&mut tx, runtime, PROJECT, control)?;
             tx.commit()?;
             Ok(snapshot)
         },
@@ -4066,9 +4560,9 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
         Arc::new(AtomicBool::new(false)),
         NarrativeMaintenanceGraphControlConfig::default(),
         |conn, control| {
-            let tx = conn.unchecked_transaction()?;
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
             let published = publish_nir1_entity_relation_index_in_tx_with_control(
-                &tx, runtime, snapshot, control,
+                &mut tx, runtime, snapshot, control,
             )?;
             tx.commit()?;
             Ok(published)
@@ -4079,7 +4573,7 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
 
     let canonical_gold_frame = if matches!(case.label, "Q512" | "Q512-retention-30x") {
         ensure!(
-            case.native_runs > 0 && !case.add_unrelated_seed_edge,
+            case.native_runs > 0 && case.unrelated_seed_edges == 0,
             "Q512 Gold applies only to the official positive fixture"
         );
         let entity = canonical_gold_bundle
@@ -4122,31 +4616,31 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
         snapshot,
         worker_path.clone(),
     ));
-    if case.add_unrelated_seed_edge {
-        let edge_id = format!("q513-seed-decoy-{}", uuid::Uuid::new_v4());
+    if case.unrelated_seed_edges > 0 {
         let source_identity = format!("codex:{SEED}");
+        let decoy_prefix = format!("q2049-seed-decoy-{}", uuid::Uuid::new_v4());
         authority.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let inserted = tx.execute(
-                "INSERT INTO narrative_dependency_edges
-                    (id,project_id,consumer_kind,consumer_key,source_object_identity,created_at)
-                 VALUES (?1,?2,'graph-test-unrelated',?1,?3,'2026-10-01T00:00:00Z')",
-                rusqlite::params![edge_id, PROJECT, source_identity],
-            )?;
-            ensure!(
-                inserted == 1,
-                "Q513 decoy edge was not inserted exactly once"
-            );
+            for index in 0..case.unrelated_seed_edges {
+                let edge_id = format!("{decoy_prefix}-{index}");
+                let inserted = tx.execute(
+                    "INSERT INTO narrative_dependency_edges
+                        (id,project_id,consumer_kind,consumer_key,source_object_identity,created_at)
+                     VALUES (?1,?2,'graph-test-unrelated',?1,?3,'2026-10-01T00:00:00Z')",
+                    rusqlite::params![edge_id, PROJECT, source_identity],
+                )?;
+                ensure!(inserted == 1, "decoy edge was not inserted exactly once");
+            }
             let count: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM narrative_dependency_edges
-                  WHERE id=?1 AND project_id=?2 AND consumer_kind='graph-test-unrelated'
-                    AND consumer_key=?1 AND source_object_identity=?3",
-                rusqlite::params![edge_id, PROJECT, source_identity],
+                  WHERE project_id=?1 AND consumer_kind='graph-test-unrelated'
+                    AND source_object_identity=?2",
+                rusqlite::params![PROJECT, source_identity],
                 |row| row.get(0),
             )?;
             ensure!(
-                count == 1,
-                "Q513 disposable DB must contain exactly one decoy edge"
+                usize::try_from(count)? == case.unrelated_seed_edges,
+                "the disposable DB must contain exactly the decoy edges"
             );
             tx.commit()?;
             Ok(())
@@ -4162,16 +4656,16 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
             usage.admit(0, super::candidates::source_input_bytes(SEED)?)?;
             // Mirror the production loop: an exhausted record budget ends
             // paging before a zero-row page could repeat forever.
-            if usage.rows == MAX_GRAPH_RECORDS {
+            if usage.rows == MAX_GRAPH_QUERY_RECORDS {
                 break;
             }
-            let page_limit = (MAX_GRAPH_RECORDS - usage.rows).min(16);
+            let page_limit = (MAX_GRAPH_QUERY_RECORDS - usage.rows).min(16);
             let page = super::candidates::read_candidate_page(
                 conn,
                 PROJECT,
                 SEED,
                 cursor,
-                MAX_GRAPH_RECORDS - usage.rows,
+                MAX_GRAPH_QUERY_RECORDS - usage.rows,
                 MAX_GRAPH_INPUT_BYTES - usage.bytes,
             )?;
             let count = page.len();
@@ -4193,6 +4687,9 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
             }
         }
         let mut a2_rows = 0usize;
+        let mut shared_rows = 0usize;
+        let mut shared_bytes = 0usize;
+        let mut shared_charged = false;
         let mut a3_rows = 0usize;
         let mut first_refusal = None;
         for revision_id in candidates.iter() {
@@ -4200,7 +4697,7 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
                 conn,
                 PROJECT,
                 revision_id,
-                MAX_GRAPH_RECORDS - usage.rows,
+                MAX_GRAPH_QUERY_RECORDS - usage.rows,
                 MAX_GRAPH_INPUT_BYTES - usage.bytes,
             ) {
                 Ok(Some(admission)) => admission,
@@ -4218,25 +4715,36 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
                 break;
             }
             a2_rows += a2.rows;
-            if case.add_unrelated_seed_edge {
-                let shape = super::input::preflight_disclosure_with_payload_bytes(
+            if !shared_charged {
+                // The first Revision to reach A3 admits the shared reads.
+                let shared = match super::input::preflight_project_reads(
                     conn,
                     PROJECT,
-                    revision_id,
                     QUERY_SCENE,
-                    a2.payload_bytes,
-                    MAX_GRAPH_RECORDS,
+                    MAX_GRAPH_QUERY_RECORDS - usage.rows,
                     MAX_GRAPH_INPUT_BYTES - usage.bytes,
-                )?;
-                a3_rows += shape.rows;
+                ) {
+                    Ok(admission) => admission,
+                    Err(error) => {
+                        first_refusal = Some(format!("A3 shared: {error}"));
+                        break;
+                    }
+                };
+                if let Err(error) = usage.admit(shared.rows, shared.bytes) {
+                    first_refusal = Some(format!("A3 shared QueryUsage::admit: {error}"));
+                    break;
+                }
+                shared_rows = shared.rows;
+                shared_bytes = shared.bytes;
+                shared_charged = true;
             }
-            let a3 = match super::input::preflight_disclosure_with_payload_bytes(
+            let a3 = match super::input::preflight_disclosure_revision(
                 conn,
                 PROJECT,
                 revision_id,
-                QUERY_SCENE,
                 a2.payload_bytes,
-                MAX_GRAPH_RECORDS - usage.rows,
+                shared_bytes,
+                MAX_GRAPH_QUERY_RECORDS - usage.rows,
                 MAX_GRAPH_INPUT_BYTES - usage.bytes,
             ) {
                 Ok(admission) => admission,
@@ -4251,19 +4759,18 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
             }
             a3_rows += a3.rows;
         }
-        let attempted_rows = candidate_rows + a2_rows + a3_rows;
         Ok((
             candidate_rows,
             candidates.len(),
             a2_rows,
+            shared_rows,
             a3_rows,
             usage.rows,
-            attempted_rows,
             first_refusal,
         ))
     })?;
     eprintln!(
-        "{} post-maintenance preflight: candidate_rows={} canonical_candidates={} A2_rows={} A3_rows={} admitted_rows={} attempted_rows={} first_refusal={:?}",
+        "{} post-maintenance preflight: candidate_rows={} canonical_candidates={} A2_rows={} A3_shared_rows={} A3_revision_rows={} admitted_rows={} first_refusal={:?}",
         case.label,
         post_maintenance.0,
         post_maintenance.1,
@@ -4273,19 +4780,24 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
         post_maintenance.5,
         post_maintenance.6
     );
-    let extra = if case.add_unrelated_seed_edge { 1 } else { 0 };
-    let expected_refusal = case
-        .add_unrelated_seed_edge
-        .then(|| "A3: NIR1_GRAPH_DISCLOSURE_RECORD_LIMIT".to_owned());
+    let extra = case.unrelated_seed_edges;
+    let expected_refusal = (extra > 0).then(|| "A3: NIR1_GRAPH_DISCLOSURE_RECORD_LIMIT".to_owned());
+    // One more candidate row (the decoy) leaves the Revision's own A3 rows one
+    // short of the budget: the shared rows were admitted, the Revision's were
+    // refused, and nothing of them stays admitted.
     assert_eq!(
         post_maintenance,
         (
             2 + extra,
             1,
             2 * case.entity_count,
-            case.a3_rows,
-            if extra == 0 { MAX_GRAPH_RECORDS } else { 143 },
-            MAX_GRAPH_RECORDS + extra,
+            case.shared_rows,
+            if extra == 0 { case.revision_rows } else { 0 },
+            if extra == 0 {
+                case.charged_rows
+            } else {
+                2 + extra + 2 * case.entity_count + case.shared_rows
+            },
             expected_refusal,
         )
     );
@@ -4298,15 +4810,15 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
         query_scene_id: QUERY_SCENE.to_owned(),
         seed_entity_id: SEED.to_owned(),
     };
-    if case.add_unrelated_seed_edge {
+    if case.unrelated_seed_edges > 0 {
         const REFUSAL: &str =
             "query-worker-work-disclosure-record-limit-pre-cleanup-work-failed-disclosure-record-limit";
-        let mut owner = owner.take().expect("initial Q513 worker owner exists");
+        let mut owner = owner.take().expect("initial Q2049 worker owner exists");
         let started = Instant::now();
         let error = match owner.query_once(&request) {
             Ok(lease) => {
                 drop(lease);
-                anyhow::bail!("Q513 worker unexpectedly returned a result lease")
+                anyhow::bail!("Q2049 worker unexpectedly returned a result lease")
             }
             Err(error) => error,
         };
@@ -4316,15 +4828,15 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
             error_text.contains("NIR1_GRAPH_WORKER_UNAVAILABLE")
                 && error_text.contains(REFUSAL)
                 && !error_text.contains("NIR1_GRAPH_WORKER_CLEANUP_UNPROVED"),
-            "Native Q513 refusal cause or cleanup proof changed: {error_text}"
+            "Native Q2049 refusal cause or cleanup proof changed: {error_text}"
         );
         ensure!(
             owner.cleanup_proved_for_test(),
-            "Q513 reloan preceded child exit + stdout EOF + reader join"
+            "Q2049 reloan preceded child exit + stdout EOF + reader join"
         );
         let claim = authority
             .claim_c_query_child()
-            .ok_or_else(|| anyhow::anyhow!("Q513 retirement did not release the child claim"))?;
+            .ok_or_else(|| anyhow::anyhow!("Q2049 retirement did not release the child claim"))?;
         claim.release();
         drop(owner);
         ensure!(
@@ -4333,10 +4845,10 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
                 .core()
                 .workspace_participant_count()?
                 == 0,
-            "Q513 owner retained its workspace participant after retirement"
+            "Q2049 owner retained its workspace participant after retirement"
         );
         eprintln!(
-            "Native Q513 unrelated reverse-index refusal: reason={REFUSAL}; call-including-cleanup={returned_elapsed:?}; retirement=exit+EOF+reader-join"
+            "Native Q2049 unrelated reverse-index refusal: reason={REFUSAL}; call-including-cleanup={returned_elapsed:?}; retirement=exit+EOF+reader-join"
         );
         return Ok(());
     }
@@ -4389,15 +4901,8 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
                 );
             }
             let frame = lease.frame()?;
-            assert_eq!(frame.project, PROJECT);
-            assert_eq!(frame.scene, QUERY_SCENE);
-            assert_eq!(frame.seed, Some(SEED));
-            assert!(frame.scope.is_some_and(|scope| !scope.is_empty()));
-            assert!(frame.generation.is_some_and(|generation| generation > 0));
-            assert_eq!((frame.node_count, frame.edge_count), (1, 0));
-            let node = frame
-                .first_node
-                .ok_or_else(|| anyhow::anyhow!("Q512 worker projection omitted its node"))?;
+            let graph = seed_only_frame_graph(&frame, PROJECT, QUERY_SCENE, SEED)?;
+            let node = single_record(graph.nodes())?;
             assert_eq!(node.hop, 0);
             assert_eq!(node.entity.id, SEED);
             assert_eq!(node.entity.kind, "character");
@@ -4407,26 +4912,23 @@ fn run_native_worker_returns_canonical_512_a3_eligible_seed_local_graph(
                 format!("codex:{SEED}@2026-09-17T00:00:00Z")
             );
             assert!(matches!(
-                node.entity.reading,
+                node.entity.scope.reading,
                 super::worker_frame::ScopeView::Exact(value)
                     if value == "scene:nir1-capacity-scene"
             ));
-            assert_eq!(node.entity.evidence_count, 1);
-            let evidence = node
-                .entity
-                .first_evidence
-                .ok_or_else(|| anyhow::anyhow!("Q512 worker projection omitted Evidence"))?;
+            assert_eq!(node.entity.evidence_count(), 1);
+            let evidence = single_record(node.entity.evidence())?;
             assert_eq!(evidence.id, format!("nir1:capacity:evidence:shared:{SEED}"));
             assert_eq!(evidence.source, format!("codex:{SEED}"));
             assert_eq!(evidence.quote, format!("fixture source {SEED} 日本語"));
             assert_eq!(evidence.start, 0);
             assert_eq!(evidence.end as usize, evidence.quote.encode_utf16().count());
-            assert_eq!(node.binding_count, 1);
-            let binding = node
-                .first_binding
-                .ok_or_else(|| anyhow::anyhow!("Q512 worker projection omitted its binding"))?;
+            assert_eq!(node.binding_count(), 1);
+            let node_binding = single_record(node.bindings())?;
+            let binding = node_binding.binding;
             assert_eq!(binding.revision_id, revision_id);
             assert_eq!(binding.decision_id, decision_id);
+            assert_eq!(node_binding.scope, node.entity.scope);
         }
         assert!(
             authority.claim_c_query_child().is_none(),
@@ -4510,7 +5012,8 @@ fn registered_graph_preserves_multi_edge_order_and_bindings() -> Result<()> {
 fn fixed_worker_arena_replaces_only_the_transient_reader_reserve() -> Result<()> {
     assert_eq!(MAX_GRAPH_INPUT_BYTES, 6_291_456);
     assert_eq!(MAX_GRAPH_RECORDS, 512);
-    assert_eq!(QUERY_SQL_STEPS, 100_000);
+    assert_eq!(MAX_GRAPH_QUERY_RECORDS, 2_048);
+    assert_eq!(QUERY_SQL_STEPS, 600_000);
     assert_eq!(QUERY_DEADLINE, Duration::from_millis(100));
     let estimate = transient_material_reserve(0, 1)?;
     let retained = MAX_GRAPH_INPUT_BYTES - estimate + 1;
@@ -4673,7 +5176,7 @@ fn missing_source_or_decision_cannot_reuse_published_binding() -> Result<()> {
 #[test]
 fn unrelated_reverse_dependencies_do_not_consume_seed_local_budget() -> Result<()> {
     let fixture = Fixture::new()?;
-    fixture.add_decoys(513, "codex:unrelated-entity")?;
+    fixture.add_decoys(MAX_GRAPH_QUERY_RECORDS + 1, "codex:unrelated-entity")?;
     let mut reader = fixture.registered_reader()?;
     let response = query(&mut reader, "nir1-alice")?;
     assert_eq!(response.status, "available", "{:?}", response.reason);
@@ -4684,7 +5187,7 @@ fn unrelated_reverse_dependencies_do_not_consume_seed_local_budget() -> Result<(
 #[test]
 fn oversized_seed_candidate_set_is_refused_without_partial_graph() -> Result<()> {
     let fixture = Fixture::new()?;
-    fixture.add_decoys(513, "codex:nir1-alice")?;
+    fixture.add_decoys(MAX_GRAPH_QUERY_RECORDS + 1, "codex:nir1-alice")?;
     let mut reader = fixture.registered_reader()?;
     assert_unavailable(
         &query(&mut reader, "nir1-alice")?,
@@ -4702,14 +5205,14 @@ fn oversized_seed_candidate_set_is_refused_without_partial_graph() -> Result<()>
 fn oversized_hop1_candidate_set_is_refused_at_a_partial_page_boundary() -> Result<()> {
     // Seed paging plus its A2/A3 admission leaves a charged row count that is
     // not a multiple of the 16-row page, so the hop-1 frontier reaches the
-    // 512-record limit inside a short page. Its remaining rows must still be
+    // 2,048-record limit inside a short page. Its remaining rows must still be
     // probed and refused instead of silently truncating the graph.
     let fixture = Fixture::new()?;
     let mut reader = fixture.registered_reader()?;
     let baseline = query(&mut reader, "nir1-alice")?;
     assert_eq!(baseline.status, "available", "{:?}", baseline.reason);
     drop(reader);
-    fixture.add_decoys(600, "codex:nir1-bob")?;
+    fixture.add_decoys(MAX_GRAPH_QUERY_RECORDS + 88, "codex:nir1-bob")?;
     let mut reader = fixture.registered_reader()?;
     assert_unavailable(
         &query(&mut reader, "nir1-alice")?,
@@ -4723,7 +5226,10 @@ fn oversized_hop1_candidate_set_is_refused_at_a_partial_page_boundary() -> Resul
 fn exhausted_deadline_or_sql_budget_rolls_back_actual_connection() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut reader = fixture.registered_reader()?;
-    for (duration, steps) in [(Duration::ZERO, 100_000), (Duration::from_secs(2), 0)] {
+    for (duration, steps) in [
+        (Duration::ZERO, QUERY_SQL_STEPS),
+        (Duration::from_secs(2), 0),
+    ] {
         let response = reader.query_with_deadline(&graph_request("nir1-alice"), duration, steps)?;
         assert_unavailable(&response, "query-budget-or-validation-failed");
         assert!(reader.connection.as_ref().unwrap().is_autocommit());
@@ -4735,9 +5241,16 @@ fn exhausted_deadline_or_sql_budget_rolls_back_actual_connection() -> Result<()>
 
 #[test]
 fn worker_refusal_reason_is_allowlisted_by_site_cause_and_pre_cleanup_status() {
+    let reason = |site, error: &anyhow::Error, deadline, steps, status| {
+        let reason = worker_refusal_reason(site, error, deadline, steps, status);
+        let text = reason.to_string();
+        // Every composed reason round-trips through the frame allowlist.
+        assert_eq!(UnavailableReason::parse(&text), Some(reason), "{text}");
+        text
+    };
     let deadline = validation_terminated(ValidationTerminationReason::TimedOut, "private detail");
     assert_eq!(
-        worker_refusal_reason(WorkerRefusalSite::Work, &deadline, false, false, None),
+        reason(WorkerSite::Work, &deadline, false, false, None),
         "query-worker-work-deadline"
     );
 
@@ -4746,11 +5259,11 @@ fn worker_refusal_reason_is_allowlisted_by_site_cause_and_pre_cleanup_status() {
         "private detail",
     );
     assert_eq!(
-        worker_refusal_reason(WorkerRefusalSite::PostStamp, &capacity, false, true, None),
+        reason(WorkerSite::PostStamp, &capacity, false, true, None),
         "query-worker-post-stamp-steps"
     );
     assert_eq!(
-        worker_refusal_reason(WorkerRefusalSite::Work, &capacity, true, true, None),
+        reason(WorkerSite::Work, &capacity, true, true, None),
         "query-worker-work-deadline-or-steps"
     );
 
@@ -4759,7 +5272,7 @@ fn worker_refusal_reason_is_allowlisted_by_site_cause_and_pre_cleanup_status() {
         "private detail",
     );
     assert_eq!(
-        worker_refusal_reason(WorkerRefusalSite::PostStamp, &known, false, false, None),
+        reason(WorkerSite::PostStamp, &known, false, false, None),
         "query-worker-post-stamp-validation-workspace-generation-changed"
     );
     let sqlite_nomem: anyhow::Error = rusqlite::Error::SqliteFailure(
@@ -4768,18 +5281,18 @@ fn worker_refusal_reason_is_allowlisted_by_site_cause_and_pre_cleanup_status() {
     )
     .into();
     assert_eq!(
-        worker_refusal_reason(WorkerRefusalSite::Work, &sqlite_nomem, false, false, None),
+        reason(WorkerSite::Work, &sqlite_nomem, false, false, None),
         "query-worker-work-sqlite-nomem"
     );
     let record_limit = anyhow::anyhow!("NIR1_GRAPH_DISCLOSURE_RECORD_LIMIT");
     assert_eq!(
-        worker_refusal_reason(WorkerRefusalSite::Work, &record_limit, false, false, None),
+        reason(WorkerSite::Work, &record_limit, false, false, None),
         "query-worker-work-disclosure-record-limit"
     );
     let record_status = worker_work_status(&Err::<(), _>(record_limit), false, false);
     assert_eq!(
-        worker_refusal_reason(
-            WorkerRefusalSite::Work,
+        reason(
+            WorkerSite::Work,
             &anyhow::anyhow!("NIR1_GRAPH_DISCLOSURE_RECORD_LIMIT"),
             false,
             false,
@@ -4787,9 +5300,89 @@ fn worker_refusal_reason_is_allowlisted_by_site_cause_and_pre_cleanup_status() {
         ),
         "query-worker-work-disclosure-record-limit-pre-cleanup-work-failed-disclosure-record-limit"
     );
+    // A Scene-join resource refusal, even through a shared QueryUsage
+    // marker, is `scene-limit`; steps keep their typed cause.
+    let scene_limit = scene_join_failure(anyhow::anyhow!("NIR1_GRAPH_QUERY_RESOURCE_LIMIT"));
+    let scene_status = worker_work_status(&Err::<(), _>(scene_limit), false, false);
+    assert_eq!(
+        scene_status,
+        PreCleanup::WorkFailed(WorkerCause::SceneLimit)
+    );
+    assert_eq!(
+        reason(
+            WorkerSite::Work,
+            &scene_join_failure(anyhow::anyhow!("NIR1_GRAPH_SCENE_PIN_LIMIT")),
+            false,
+            false,
+            Some(scene_status),
+        ),
+        "query-worker-work-scene-limit-pre-cleanup-work-failed-scene-limit"
+    );
+    let scene_steps = scene_join_failure(validation_terminated(
+        ValidationTerminationReason::CapacityExceeded,
+        "private detail",
+    ));
+    assert_eq!(
+        reason(WorkerSite::Work, &scene_steps, false, true, None),
+        "query-worker-work-steps"
+    );
+    assert_eq!(
+        UnavailableReason::parse(
+            "query-worker-work-scene-limit-pre-cleanup-work-failed-scene-limit"
+        )
+        .map(UnavailableReason::category),
+        Some(super::worker_frame::UnavailableCategory::Limit)
+    );
+    // The semantic Graph limits and the contradiction between Revisions are
+    // typed; they used to be `other`.
+    for (marker, expected, category) in [
+        (
+            "NIR1_GRAPH_NODE_LIMIT",
+            "query-worker-work-node-limit",
+            super::worker_frame::UnavailableCategory::Limit,
+        ),
+        (
+            "NIR1_GRAPH_EDGE_LIMIT",
+            "query-worker-work-edge-limit",
+            super::worker_frame::UnavailableCategory::Limit,
+        ),
+        (
+            "NIR1_GRAPH_ENDPOINT_VERSION_CONFLICT",
+            "query-worker-work-endpoint-version-conflict",
+            super::worker_frame::UnavailableCategory::Failed,
+        ),
+    ] {
+        let error = anyhow::anyhow!(marker);
+        assert_eq!(
+            reason(WorkerSite::Work, &error, false, false, None),
+            expected
+        );
+        // The marker is found under added context, as the Scene join's is.
+        let wrapped = error.context("while evaluating");
+        let status = worker_work_status(&Err::<(), _>(wrapped), false, false);
+        let full = reason(
+            WorkerSite::Work,
+            &anyhow::anyhow!(marker),
+            false,
+            false,
+            Some(status),
+        );
+        assert_eq!(
+            full,
+            format!(
+                "{expected}-pre-cleanup-work-failed-{}",
+                &expected["query-worker-work-".len()..]
+            )
+        );
+        assert_eq!(
+            UnavailableReason::parse(&full).map(UnavailableReason::category),
+            Some(category),
+            "{marker}"
+        );
+    }
     let other = anyhow::anyhow!("private detail");
     assert_eq!(
-        worker_refusal_reason(WorkerRefusalSite::Work, &other, false, false, None),
+        reason(WorkerSite::Work, &other, false, false, None),
         "query-worker-work-other"
     );
     let generic_unavailable = unavailable_response(&graph_request("seed"), "reader-unavailable");
@@ -4802,13 +5395,7 @@ fn worker_refusal_reason_is_allowlisted_by_site_cause_and_pre_cleanup_status() {
     let success = Ok::<(), anyhow::Error>(());
     let work_ok = worker_work_status(&success, false, false);
     assert_eq!(
-        worker_refusal_reason(
-            WorkerRefusalSite::PostStamp,
-            &deadline,
-            true,
-            false,
-            Some(work_ok),
-        ),
+        reason(WorkerSite::PostStamp, &deadline, true, false, Some(work_ok),),
         "query-worker-post-stamp-deadline-pre-cleanup-work-ok"
     );
 
@@ -4818,8 +5405,8 @@ fn worker_refusal_reason_is_allowlisted_by_site_cause_and_pre_cleanup_status() {
     ));
     let work_failed = worker_work_status(&failure, false, true);
     assert_eq!(
-        worker_refusal_reason(
-            WorkerRefusalSite::PostStamp,
+        reason(
+            WorkerSite::PostStamp,
             &deadline,
             true,
             false,
@@ -4830,8 +5417,8 @@ fn worker_refusal_reason_is_allowlisted_by_site_cause_and_pre_cleanup_status() {
 
     let late_work = worker_work_status(&success, true, false);
     assert_eq!(
-        worker_refusal_reason(
-            WorkerRefusalSite::PostStamp,
+        reason(
+            WorkerSite::PostStamp,
             &deadline,
             true,
             false,
@@ -4849,7 +5436,7 @@ fn diagnostic_stage_observation_reports_deadline_and_stamp_flags_only() -> Resul
     let (result, observation) = reader.query_with_stage_observation_and_deadline(
         &graph_request("nir1-alice"),
         Duration::ZERO,
-        100_000,
+        QUERY_SQL_STEPS,
     );
     assert_unavailable(&result?, "query-budget-or-validation-failed");
     assert!(observation.work_result_error);
@@ -4898,4 +5485,2973 @@ fn cancellation_is_sticky_and_close_releases_physical_connection_and_participant
         .expect_err("a closed reader must refuse queries");
     assert!(error.to_string().contains("NIR1_GRAPH_READER_CLOSED"));
     Ok(())
+}
+
+// CP-1: the worker-side Scene pin join. Synthetic paths run against the real
+// schema; the join reads only Codex entries, Scenes, pins and A1 bindings.
+
+const SCENE_UPDATED_AT: &str = "2026-10-13T00:00:00.000Z";
+const PIN_CREATED_AT: &str = "2026-10-13T00:00:01.000Z";
+
+fn synthetic_entity(id: &str) -> Arc<EntityInput> {
+    Arc::new(EntityInput {
+        entity_id: id.into(),
+        entity_type: "character".into(),
+        label: id.into(),
+        source_token: format!("codex:{id}@v1"),
+        scope: grimodex_core::narrative_nir1::ScopeBinding {
+            reading: ScopeValue::LegacyAbsent,
+            story: ScopeValue::LegacyAbsent,
+            auto: ScopeValue::LegacyAbsent,
+            phase: "draft".into(),
+            reveal: "visible".into(),
+            pov: None,
+            authority_revision: "scope-authority".into(),
+        },
+        evidence: Vec::new(),
+    })
+}
+
+fn synthetic_binding() -> Arc<Nir1GraphMaterialBinding> {
+    Arc::new(Nir1GraphMaterialBinding {
+        revision_id: "revision".into(),
+        decision_id: "decision".into(),
+        decision_token: "decision-token".into(),
+        freshness_token: "freshness-token".into(),
+        scope_authority_revision: "scope-authority".into(),
+        query_scene_source_token: "v0@query".into(),
+        query_scene_scope_token: "query-scope".into(),
+        query_scene_incarnation_id: "query-incarnation".into(),
+        reveal_state_token: "reveal".into(),
+    })
+}
+
+fn synthetic_node(id: &str, hop: u8) -> Nir1GraphNode {
+    let entity = synthetic_entity(id);
+    Nir1GraphNode {
+        binding_scopes: vec![Arc::new(entity.scope.clone())],
+        entity,
+        hop,
+        bindings: vec![synthetic_binding()],
+    }
+}
+
+fn synthetic_edge(edge_id: &str, from: &str, to: &str, directionality: &str) -> Nir1GraphEdge {
+    Nir1GraphEdge {
+        relation: Arc::new(GraphEdgeInput {
+            edge_id: edge_id.into(),
+            from_entity_id: from.into(),
+            to_entity_id: to.into(),
+            relation_type: "knows".into(),
+            directionality: directionality.into(),
+            source_token: format!("v1@{edge_id}"),
+            evidence_ids: Vec::new(),
+        }),
+        from: synthetic_entity(from),
+        to: synthetic_entity(to),
+        binding: synthetic_binding(),
+    }
+}
+
+/// Seed s and one reached Entity x.
+fn one_hop_graph() -> (Vec<Nir1GraphNode>, Vec<Nir1GraphEdge>) {
+    (
+        vec![synthetic_node("s", 0), synthetic_node("x", 1)],
+        vec![synthetic_edge("e-sx", "s", "x", "directed")],
+    )
+}
+
+/// b ranks before a (e-1 < e-2); c is at hop 2 through both, and its
+/// minimum path starts with the smaller first edge, through b.
+fn ranked_graph() -> (Vec<Nir1GraphNode>, Vec<Nir1GraphEdge>) {
+    (
+        vec![
+            synthetic_node("s", 0),
+            synthetic_node("a", 1),
+            synthetic_node("b", 1),
+            synthetic_node("c", 2),
+        ],
+        vec![
+            synthetic_edge("e-2", "s", "a", "directed"),
+            synthetic_edge("e-1", "s", "b", "directed"),
+            synthetic_edge("e-3", "a", "c", "directed"),
+            synthetic_edge("e-4", "b", "c", "directed"),
+        ],
+    )
+}
+
+fn pin_workspace(entities: &[&str]) -> Result<crate::Database> {
+    let db = crate::Database::new(std::path::Path::new(":memory:"))?;
+    db.migrate()?;
+    db.with_conn(|conn| {
+        for entity in entities {
+            conn.execute(
+                "INSERT INTO codex_entries (id, project_id, type, name, summary, updated_at)
+                 VALUES (?1, ?2, 'character', ?1, ?1, '2026-10-13T00:00:00Z')",
+                params![entity, PROJECT],
+            )?;
+        }
+        Ok(())
+    })?;
+    Ok(db)
+}
+
+/// Pins in the given order; each new Scene is a live root Scene.
+fn add_scene_pins(db: &crate::Database, pins: &[(&str, &str)]) -> Result<()> {
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        for (scene, entry) in pins {
+            tx.execute(
+                "INSERT OR IGNORE INTO tree_nodes
+                    (id, project_id, node_type, title, content, sort_order, updated_at)
+                 VALUES (?1, ?2, 'scene', 'Pinned', '{}', 'z0', ?3)",
+                params![scene, PROJECT, SCENE_UPDATED_AT],
+            )?;
+            tx.execute(
+                "INSERT INTO scene_codex_pins (scene_id, entry_id, created_at)
+                 VALUES (?1, ?2, ?3)",
+                params![scene, entry, PIN_CREATED_AT],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+fn run_join(
+    db: &crate::Database,
+    nodes: &[Nir1GraphNode],
+    edges: &[Nir1GraphEdge],
+    usage: &mut QueryUsage,
+    control: &mut dyn GraphWorkControl,
+) -> Result<(usize, Vec<Nir1GraphSceneAssociation>)> {
+    db.with_read_transaction(|conn| {
+        join_scene_pins(conn, &graph_request("s"), nodes, edges, usage, control)
+    })
+}
+
+fn join(
+    db: &crate::Database,
+    nodes: &[Nir1GraphNode],
+    edges: &[Nir1GraphEdge],
+) -> Result<(usize, Vec<Nir1GraphSceneAssociation>, QueryUsage)> {
+    let mut usage = QueryUsage::default();
+    let (total, scenes) = run_join(db, nodes, edges, &mut usage, &mut RegistrationOwner)?;
+    Ok((total, scenes, usage))
+}
+
+type SceneTuple = (String, String, Vec<String>);
+
+/// (Scene, representative Entity, traversal-order edge IDs).
+fn scene_tuples(scenes: &[Nir1GraphSceneAssociation], edges: &[Nir1GraphEdge]) -> Vec<SceneTuple> {
+    scenes
+        .iter()
+        .map(|scene| {
+            (
+                scene.scene_id.clone(),
+                scene.pin_entry_id.clone(),
+                scene
+                    .path_edge_indices
+                    .iter()
+                    .map(|index| edges[usize::from(*index)].relation.edge_id.clone())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn scene_tuple(scene: &str, entry: &str, path: &[&str]) -> SceneTuple {
+    (
+        scene.into(),
+        entry.into(),
+        path.iter().map(|edge| (*edge).to_owned()).collect(),
+    )
+}
+
+fn scene_ids(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|index| format!("scene-{index:03}"))
+        .collect()
+}
+
+/// The worker's cause once query_in_snapshot marks a join failure.
+fn join_failure_cause(error: anyhow::Error) -> WorkerCause {
+    worker_refusal_cause(&scene_join_failure(error), false, false)
+}
+
+#[test]
+fn reached_entity_rank_orders_hop_then_edge_ids_then_entity() -> Result<()> {
+    // c and d share their only edge ID (one Relation in two Revisions), so
+    // the Entity ID decides; the seed itself is never ranked.
+    let nodes = vec![
+        synthetic_node("s", 0),
+        synthetic_node("a", 1),
+        synthetic_node("b", 1),
+        synthetic_node("c", 1),
+        synthetic_node("d", 1),
+        synthetic_node("z", 2),
+    ];
+    let edges = vec![
+        synthetic_edge("e-2", "s", "a", "directed"),
+        synthetic_edge("e-1", "s", "b", "directed"),
+        synthetic_edge("e-3", "s", "d", "directed"),
+        synthetic_edge("e-3", "s", "c", "directed"),
+        synthetic_edge("e-0", "a", "z", "directed"),
+    ];
+    let ranked = rank_reached_entities("s", &nodes, &edges)?;
+    assert_eq!(
+        ranked
+            .iter()
+            .map(|entity| (entity.entity_id, entity.hop, entity.path().to_vec()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("b", 1, vec![1]),
+            ("a", 1, vec![0]),
+            ("c", 1, vec![3]),
+            ("d", 1, vec![2]),
+            ("z", 2, vec![0, 4]),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn representative_path_uses_byte_order_and_frame_index_tie_break() -> Result<()> {
+    let nodes = vec![
+        synthetic_node("s", 0),
+        synthetic_node("x", 1),
+        synthetic_node("y", 1),
+        synthetic_node("w", 1),
+        synthetic_node("z", 2),
+    ];
+    let edges = vec![
+        synthetic_edge("e-b", "s", "x", "directed"),
+        synthetic_edge("e-a", "s", "x", "directed"),
+        // The same Relation ID in two Revisions: the lower frame index wins.
+        synthetic_edge("e-y", "s", "y", "directed"),
+        synthetic_edge("e-y", "s", "y", "directed"),
+        // U+FF5E precedes U+1F600 in UTF-8 bytes, not in UTF-16 units.
+        synthetic_edge("\u{1F600}", "s", "w", "directed"),
+        synthetic_edge("\u{FF5E}", "s", "w", "directed"),
+        synthetic_edge("e-z2", "y", "z", "directed"),
+        synthetic_edge("e-z1", "x", "z", "directed"),
+    ];
+    let ranked = rank_reached_entities("s", &nodes, &edges)?;
+    assert_eq!(
+        ranked
+            .iter()
+            .map(|entity| (entity.entity_id, entity.path().to_vec()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("x", vec![1]),
+            ("y", vec![2]),
+            ("w", vec![5]),
+            // (e-a, e-z1) through x precedes (e-y, e-z2) through y.
+            ("z", vec![1, 7]),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn symmetric_edges_traverse_both_ways_for_paths() -> Result<()> {
+    // y is reached through a symmetric edge stored as y->s; the smaller
+    // directed y->s edge is not traversable from the seed.
+    let nodes = vec![
+        synthetic_node("s", 0),
+        synthetic_node("y", 1),
+        synthetic_node("z", 2),
+    ];
+    let edges = vec![
+        synthetic_edge("e-1", "y", "s", "symmetric"),
+        synthetic_edge("e-0", "y", "s", "directed"),
+        synthetic_edge("e-2", "z", "y", "symmetric"),
+    ];
+    let ranked = rank_reached_entities("s", &nodes, &edges)?;
+    assert_eq!(
+        ranked
+            .iter()
+            .map(|entity| (entity.entity_id, entity.path().to_vec()))
+            .collect::<Vec<_>>(),
+        vec![("y", vec![0]), ("z", vec![0, 2])]
+    );
+    // A reached Entity without a traversable path fails closed.
+    let error = rank_reached_entities("s", &nodes[..2], &edges[1..2])
+        .expect_err("a hop-1 node needs an edge from the seed");
+    assert!(error.to_string().contains("NIR1_GRAPH_SCENE_PATH_MISSING"));
+    Ok(())
+}
+
+#[test]
+fn scene_join_enumerates_zero_sixteen_and_seventeen_pins_across_keyset_pages() -> Result<()> {
+    let (nodes, edges) = one_hop_graph();
+    for (pins, pages) in [(0usize, 1usize), (16, 2), (17, 2)] {
+        let db = pin_workspace(&["s", "x"])?;
+        let scenes = scene_ids(pins);
+        add_scene_pins(
+            &db,
+            &scenes
+                .iter()
+                .map(|scene| (scene.as_str(), "x"))
+                .collect::<Vec<_>>(),
+        )?;
+        let (total, associations, usage) = join(&db, &nodes, &edges)?;
+        let returned = pins.min(MAX_GRAPH_SCENES);
+        assert_eq!((total, usage.pages), (pins, pages), "{pins} pins");
+        // Every pin row and each returned Scene row is admitted.
+        assert_eq!(usage.rows, pins + returned, "{pins} pins");
+        assert_eq!(
+            scene_tuples(&associations, &edges),
+            scenes[..returned]
+                .iter()
+                .map(|scene| scene_tuple(scene, "x", &["e-sx"]))
+                .collect::<Vec<_>>()
+        );
+        for association in &associations {
+            assert!(association.pin_rowid > 0);
+            assert_eq!(association.pin_created_at, PIN_CREATED_AT);
+            assert_eq!(
+                association.scene_source_token,
+                format!("v0@{SCENE_UPDATED_AT}")
+            );
+            assert_eq!(
+                (
+                    &association.scene_incarnation_id,
+                    &association.scene_scope_token
+                ),
+                (&None, &None)
+            );
+            assert_eq!(association.path_hop, 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn scene_join_reads_a1_binding_tokens_for_bound_scenes() -> Result<()> {
+    let (nodes, edges) = one_hop_graph();
+    let db = pin_workspace(&["s", "x"])?;
+    add_scene_pins(&db, &[("bound", "x"), ("unbound", "x")])?;
+    db.with_conn(|conn| {
+        crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+            conn,
+            PROJECT,
+            "bound",
+            SCENE_UPDATED_AT,
+            crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+        )
+    })?;
+    let (incarnation, scope): (String, String) = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT scene_incarnation_id, source_token FROM narrative_scene_scope_bindings
+              WHERE project_id=?1 AND scene_id='bound'",
+            [PROJECT],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    })?;
+    let (total, associations, usage) = join(&db, &nodes, &edges)?;
+    assert_eq!(total, 2);
+    assert_eq!(associations[0].scene_id, "bound");
+    assert_eq!(
+        associations[0].scene_incarnation_id.as_deref(),
+        Some(incarnation.as_str())
+    );
+    assert_eq!(
+        associations[0].scene_scope_token.as_deref(),
+        Some(scope.as_str())
+    );
+    assert_eq!(
+        (
+            &associations[1].scene_incarnation_id,
+            &associations[1].scene_scope_token
+        ),
+        (&None, &None)
+    );
+    // Two pins, two Scene rows and one binding row.
+    assert_eq!(usage.rows, 5);
+    Ok(())
+}
+
+#[test]
+fn scene_join_excludes_seed_pins() -> Result<()> {
+    let (nodes, edges) = one_hop_graph();
+    let db = pin_workspace(&["s", "x"])?;
+    add_scene_pins(
+        &db,
+        &[
+            ("seed-only", "s"),
+            ("shared", "s"),
+            ("shared", "x"),
+            ("x-only", "x"),
+        ],
+    )?;
+    let (total, associations, usage) = join(&db, &nodes, &edges)?;
+    assert_eq!(total, 2);
+    assert_eq!(
+        scene_tuples(&associations, &edges),
+        vec![
+            scene_tuple("shared", "x", &["e-sx"]),
+            scene_tuple("x-only", "x", &["e-sx"]),
+        ]
+    );
+    // Only the reached Entity's page is read.
+    assert_eq!(usage.pages, 1);
+
+    // A seed-only Graph contributes nothing and reads no pin.
+    let (total, associations, usage) = join(&db, &nodes[..1], &[])?;
+    assert_eq!(
+        (total, associations.len(), usage.rows, usage.pages),
+        (0, 0, 0, 0)
+    );
+    Ok(())
+}
+
+#[test]
+fn scene_join_dedups_each_scene_to_its_minimum_tuple() -> Result<()> {
+    let (nodes, edges) = ranked_graph();
+    let db = pin_workspace(&["s", "a", "b", "c"])?;
+    // Inserted against the tuple order.
+    add_scene_pins(
+        &db,
+        &[
+            ("all", "c"),
+            ("all", "a"),
+            ("all", "b"),
+            ("a-and-c", "c"),
+            ("a-and-c", "a"),
+            ("c-only", "c"),
+        ],
+    )?;
+    let (total, associations, _) = join(&db, &nodes, &edges)?;
+    assert_eq!(total, 3);
+    assert_eq!(
+        scene_tuples(&associations, &edges),
+        vec![
+            scene_tuple("all", "b", &["e-1"]),
+            scene_tuple("a-and-c", "a", &["e-2"]),
+            scene_tuple("c-only", "c", &["e-1", "e-4"]),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn scene_join_orders_scene_ids_by_utf8_bytes() -> Result<()> {
+    let (nodes, edges) = one_hop_graph();
+    let db = pin_workspace(&["s", "x"])?;
+    add_scene_pins(
+        &db,
+        &[
+            ("\u{1F600}", "x"),
+            ("\u{FF5E}", "x"),
+            ("a", "x"),
+            ("Z", "x"),
+        ],
+    )?;
+    let (_, associations, _) = join(&db, &nodes, &edges)?;
+    assert_eq!(
+        associations
+            .iter()
+            .map(|scene| scene.scene_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Z", "a", "\u{FF5E}", "\u{1F600}"]
+    );
+    Ok(())
+}
+
+#[test]
+fn scene_join_truncates_to_eight_and_reports_scene_total() -> Result<()> {
+    let (nodes, edges) = one_hop_graph();
+    let db = pin_workspace(&["s", "x"])?;
+    let scenes = scene_ids(10);
+    // Reverse insertion: rowid order differs from the byte order.
+    add_scene_pins(
+        &db,
+        &scenes
+            .iter()
+            .rev()
+            .map(|scene| (scene.as_str(), "x"))
+            .collect::<Vec<_>>(),
+    )?;
+    let (total, associations, usage) = join(&db, &nodes, &edges)?;
+    assert_eq!(total, 10);
+    assert_eq!(
+        associations
+            .iter()
+            .map(|scene| scene.scene_id.clone())
+            .collect::<Vec<_>>(),
+        scenes[..MAX_GRAPH_SCENES].to_vec()
+    );
+    // Tokens are read only for the returned eight.
+    assert_eq!(usage.rows, 10 + MAX_GRAPH_SCENES);
+    Ok(())
+}
+
+#[test]
+fn scene_join_budget_is_graph_wide_not_per_entity() -> Result<()> {
+    let nodes = vec![
+        synthetic_node("s", 0),
+        synthetic_node("x", 1),
+        synthetic_node("y", 1),
+    ];
+    let edges = vec![
+        synthetic_edge("e-x", "s", "x", "directed"),
+        synthetic_edge("e-y", "s", "y", "directed"),
+    ];
+    let db = pin_workspace(&["s", "x", "y"])?;
+    let pins = (0..9)
+        .flat_map(|index| [(format!("x-{index}"), "x"), (format!("y-{index}"), "y")])
+        .collect::<Vec<_>>();
+    add_scene_pins(
+        &db,
+        &pins
+            .iter()
+            .map(|(scene, entry)| (scene.as_str(), *entry))
+            .collect::<Vec<_>>(),
+    )?;
+    let (total, _, fresh) = join(&db, &nodes, &edges)?;
+    assert_eq!((total, fresh.rows), (18, 18 + MAX_GRAPH_SCENES));
+    // Each Entity's nine pins fit in 15 rows; together they do not.
+    let mut usage = QueryUsage {
+        rows: MAX_GRAPH_QUERY_RECORDS - 15,
+        ..QueryUsage::default()
+    };
+    let error = run_join(&db, &nodes, &edges, &mut usage, &mut RegistrationOwner)
+        .expect_err("the shared remainder covers both Entities");
+    assert_eq!(join_failure_cause(error), WorkerCause::SceneLimit);
+    Ok(())
+}
+
+#[test]
+fn scene_join_rows_n_available_n_plus_one_limit() -> Result<()> {
+    let (nodes, edges) = one_hop_graph();
+    let db = pin_workspace(&["s", "x"])?;
+    let scenes = scene_ids(20);
+    add_scene_pins(
+        &db,
+        &scenes
+            .iter()
+            .map(|scene| (scene.as_str(), "x"))
+            .collect::<Vec<_>>(),
+    )?;
+    let (_, expected, fresh) = join(&db, &nodes, &edges)?;
+    // Twenty pin rows and the eight returned Scene rows.
+    let needed = fresh.rows;
+    assert_eq!(needed, 20 + MAX_GRAPH_SCENES);
+    let mut usage = QueryUsage {
+        rows: MAX_GRAPH_QUERY_RECORDS - needed,
+        ..QueryUsage::default()
+    };
+    let (total, associations) = run_join(&db, &nodes, &edges, &mut usage, &mut RegistrationOwner)?;
+    assert_eq!((total, associations), (20, expected));
+    assert_eq!(usage.rows, MAX_GRAPH_QUERY_RECORDS);
+    let mut usage = QueryUsage {
+        rows: MAX_GRAPH_QUERY_RECORDS - needed + 1,
+        ..QueryUsage::default()
+    };
+    let error = run_join(&db, &nodes, &edges, &mut usage, &mut RegistrationOwner)
+        .expect_err("one row over the shared remainder");
+    assert_eq!(join_failure_cause(error), WorkerCause::SceneLimit);
+    Ok(())
+}
+
+#[test]
+fn scene_join_pages_n_available_n_plus_one_limit() -> Result<()> {
+    let (nodes, edges) = one_hop_graph();
+    // Sixteen pins need one full page and the has-more probe; seventeen need
+    // a second page.
+    for (pins, pages_needed) in [(16usize, 1usize), (17, 2)] {
+        let db = pin_workspace(&["s", "x"])?;
+        let scenes = scene_ids(pins);
+        add_scene_pins(
+            &db,
+            &scenes
+                .iter()
+                .map(|scene| (scene.as_str(), "x"))
+                .collect::<Vec<_>>(),
+        )?;
+        let mut usage = QueryUsage {
+            pages: QUERY_MAX_PAGES - pages_needed,
+            ..QueryUsage::default()
+        };
+        let (total, _) = run_join(&db, &nodes, &edges, &mut usage, &mut RegistrationOwner)?;
+        assert_eq!((total, usage.pages), (pins, QUERY_MAX_PAGES), "{pins} pins");
+        let mut usage = QueryUsage {
+            pages: QUERY_MAX_PAGES - pages_needed + 1,
+            ..QueryUsage::default()
+        };
+        let error = run_join(&db, &nodes, &edges, &mut usage, &mut RegistrationOwner)
+            .expect_err("one page over the shared 32");
+        assert_eq!(
+            join_failure_cause(error),
+            WorkerCause::SceneLimit,
+            "{pins} pins"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn scene_join_bytes_exhaustion_is_limit() -> Result<()> {
+    let (nodes, edges) = one_hop_graph();
+    let db = pin_workspace(&["s", "x"])?;
+    add_scene_pins(&db, &[("scene-a", "x"), ("scene-b", "x"), ("scene-c", "x")])?;
+    let (_, expected, fresh) = join(&db, &nodes, &edges)?;
+    let needed = fresh.bytes;
+    assert!(needed > 0);
+    let mut usage = QueryUsage {
+        bytes: MAX_GRAPH_INPUT_BYTES - needed,
+        ..QueryUsage::default()
+    };
+    let (_, associations) = run_join(&db, &nodes, &edges, &mut usage, &mut RegistrationOwner)?;
+    assert_eq!(associations, expected);
+    assert_eq!(usage.bytes, MAX_GRAPH_INPUT_BYTES);
+    for mut usage in [
+        QueryUsage {
+            bytes: MAX_GRAPH_INPUT_BYTES - needed + 1,
+            ..QueryUsage::default()
+        },
+        // The retained ledger is the same shared budget.
+        QueryUsage {
+            retained_bytes: MAX_GRAPH_INPUT_BYTES,
+            ..QueryUsage::default()
+        },
+    ] {
+        let error = run_join(&db, &nodes, &edges, &mut usage, &mut RegistrationOwner)
+            .expect_err("bytes over the shared remainder");
+        assert_eq!(join_failure_cause(error), WorkerCause::SceneLimit);
+    }
+    Ok(())
+}
+
+#[test]
+fn scene_join_scene_section_n_available_n_plus_one_limit() -> Result<()> {
+    let without_id = super::worker_frame::SceneAssociationLengths {
+        scene_id: 0,
+        scene_incarnation_id: None,
+        scene_source_token: format!("v0@{SCENE_UPDATED_AT}").len(),
+        scene_scope_token: None,
+        pin_entry_id: "x".len(),
+        pin_created_at: PIN_CREATED_AT.len(),
+        path_edge_count: 1,
+    }
+    .encoded_bytes()
+    .expect("small association");
+    let exact = MAX_SCENE_SECTION_BYTES - SCENE_SECTION_HEADER_BYTES - without_id;
+    for (id_bytes, admitted) in [(exact, true), (exact + 1, false)] {
+        let (nodes, edges) = one_hop_graph();
+        let db = pin_workspace(&["s", "x"])?;
+        let scene = "s".repeat(id_bytes);
+        add_scene_pins(&db, &[(scene.as_str(), "x")])?;
+        let result = join(&db, &nodes, &edges);
+        if !admitted {
+            let Err(error) = result else {
+                panic!("the Scene section is one byte over its cap");
+            };
+            assert!(format!("{error:#}").contains("NIR1_GRAPH_SCENE_FRAME_LIMIT"));
+            assert_eq!(join_failure_cause(error), WorkerCause::SceneLimit);
+            continue;
+        }
+        let (scene_total, scenes, _) = result?;
+        // The worker's pre-check is the encoded size: the frame is exact.
+        let response = Nir1GraphResponse {
+            status: "available",
+            project_id: PROJECT.into(),
+            query_scene_id: "nir1".into(),
+            scope_revision: Some("scope-authority".into()),
+            graph: Some(Nir1QualifiedGraph {
+                seed_entity_id: "s".into(),
+                generation: 1,
+                nodes,
+                edges,
+                scene_total,
+                scenes,
+            }),
+            reason: None,
+        };
+        let frame = super::worker_frame::encode(&response)?;
+        let view = super::worker_frame::validate(&frame)?;
+        assert_eq!(view.graph().map(|graph| graph.scene_count()), Some(1));
+    }
+    Ok(())
+}
+
+/// Stops at the n-th owner check, as a cancellation or deadline would.
+struct StopAtCheck {
+    checks: usize,
+    stop_at: usize,
+}
+
+impl GraphWorkControl for StopAtCheck {
+    fn check(&mut self, _: GraphWorkStage) -> Result<()> {
+        self.checks += 1;
+        if self.checks == self.stop_at {
+            return Err(validation_terminated(
+                ValidationTerminationReason::Cancelled,
+                "test stop",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn scene_join_cancellation_returns_no_partial_result() -> Result<()> {
+    let (nodes, edges) = ranked_graph();
+    let db = pin_workspace(&["s", "a", "b", "c"])?;
+    let scenes = scene_ids(17);
+    add_scene_pins(
+        &db,
+        &scenes
+            .iter()
+            .map(|scene| (scene.as_str(), "c"))
+            .chain([("a-scene", "a"), ("b-scene", "b")])
+            .collect::<Vec<_>>(),
+    )?;
+    let mut complete = StopAtCheck {
+        checks: 0,
+        stop_at: usize::MAX,
+    };
+    let (total, _) = run_join(
+        &db,
+        &nodes,
+        &edges,
+        &mut QueryUsage::default(),
+        &mut complete,
+    )?;
+    assert_eq!(total, 19);
+    assert!(complete.checks > 19, "{}", complete.checks);
+    for stop_at in 1..=complete.checks {
+        let mut control = StopAtCheck { checks: 0, stop_at };
+        let error = run_join(
+            &db,
+            &nodes,
+            &edges,
+            &mut QueryUsage::default(),
+            &mut control,
+        )
+        .expect_err("a stopped join returns no result");
+        // A stop keeps its typed cause; it is never relabelled as a limit.
+        assert_eq!(
+            join_failure_cause(error),
+            WorkerCause::ValidationCancelled,
+            "check {stop_at}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn scene_join_never_reads_scene_body() -> Result<()> {
+    use rusqlite::hooks::{AuthAction, Authorization};
+
+    let (nodes, edges) = ranked_graph();
+    let db = pin_workspace(&["s", "a", "b", "c"])?;
+    add_scene_pins(&db, &[("scene-a", "a"), ("scene-c", "c")])?;
+    db.with_conn(|conn| {
+        crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+            conn,
+            PROJECT,
+            "scene-c",
+            SCENE_UPDATED_AT,
+            crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+        )
+    })?;
+    let reads = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let observed = Arc::clone(&reads);
+    db.with_conn_mut(|conn| {
+        conn.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name,
+                column_name,
+            } = context.action
+            {
+                observed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((table_name.to_owned(), column_name.to_owned()));
+            }
+            Authorization::Allow
+        }))?;
+        Ok(())
+    })?;
+    let joined = join(&db, &nodes, &edges);
+    let control: Option<String> = db.with_conn(|conn| {
+        Ok(conn
+            .query_row(
+                "SELECT content FROM tree_nodes WHERE id='scene-a'",
+                [],
+                |row| row.get(0),
+            )
+            .ok())
+    })?;
+    db.with_conn_mut(|conn| {
+        conn.authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> Authorization>)?;
+        Ok(())
+    })?;
+    let (total, associations, _) = joined?;
+    assert_eq!(total, 2);
+    assert!(associations[1].scene_scope_token.is_some());
+    assert!(control.is_some());
+    let reads = reads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let content_reads = reads
+        .iter()
+        .filter(|(table, column)| table == "tree_nodes" && column == "content")
+        .count();
+    // Only the control statement after the join selected the body.
+    assert_eq!(content_reads, 1, "{reads:?}");
+    assert!(reads
+        .iter()
+        .any(|(table, column)| table == "scene_codex_pins" && column == "entry_id"));
+    assert!(reads.iter().any(
+        |(table, column)| table == "narrative_scene_scope_bindings" && column == "source_token"
+    ));
+    Ok(())
+}
+
+#[test]
+fn scene_join_steps_do_not_follow_unrelated_pins() -> Result<()> {
+    const UNRELATED_PINS: [usize; 3] = [0, 600, 6_000];
+    const UNRELATED_SCENES: usize = 100;
+    let (nodes, edges) = one_hop_graph();
+    // Unrelated Entities sort after the reached one, so every index seek may
+    // meet an unrelated key instead of the end of the index.
+    let unrelated = (0..UNRELATED_PINS[2] / UNRELATED_SCENES)
+        .map(|index| format!("zz-unrelated-{index:02}"))
+        .collect::<Vec<_>>();
+    let mut entities = vec!["s", "x"];
+    entities.extend(unrelated.iter().map(String::as_str));
+    let db = pin_workspace(&entities)?;
+    add_scene_pins(&db, &[("scene-a", "x"), ("scene-b", "x"), ("scene-c", "x")])?;
+    let mut measurements = Vec::new();
+    let mut added = 0;
+    for target in UNRELATED_PINS {
+        let pins = (added..target)
+            .map(|pin| {
+                (
+                    format!("unrelated-scene-{:03}", pin % UNRELATED_SCENES),
+                    unrelated[pin / UNRELATED_SCENES].as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        add_scene_pins(
+            &db,
+            &pins
+                .iter()
+                .map(|(scene, entry)| (scene.as_str(), *entry))
+                .collect::<Vec<_>>(),
+        )?;
+        added = target;
+        let steps = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counter = Arc::clone(&steps);
+        let mut usage = QueryUsage::default();
+        let result = db.with_read_transaction(|conn| {
+            crate::set_sqlite_progress_handler(
+                conn,
+                1,
+                Some(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )?;
+            let result = join_scene_pins(
+                conn,
+                &graph_request("s"),
+                &nodes,
+                &edges,
+                &mut usage,
+                &mut RegistrationOwner,
+            );
+            crate::set_sqlite_progress_handler(conn, 0, None::<fn() -> bool>)?;
+            result
+        })?;
+        measurements.push((
+            steps.load(Ordering::Relaxed),
+            (usage.rows, usage.bytes, usage.pages),
+            result,
+        ));
+    }
+    let [(none, admission, result), (some, some_admission, some_result), (many, many_admission, many_result)] =
+        measurements.as_slice()
+    else {
+        panic!("three measurements");
+    };
+    assert!(*none > 0);
+    assert_eq!(some_admission, admission);
+    assert_eq!(many_admission, admission);
+    assert_eq!(some_result, result);
+    assert_eq!(many_result, result);
+    assert_eq!(some, many, "600 -> 6,000 unrelated pins must not add steps");
+    // The nonpositive-rowid probe and the one page may each compare one
+    // following unrelated key instead of reaching the end of the index.
+    assert!((*none..=*none + 2).contains(some), "{none} -> {some}");
+    Ok(())
+}
+
+#[test]
+fn scene_join_output_is_deterministic() -> Result<()> {
+    let (nodes, edges) = ranked_graph();
+    let pins = [
+        ("all", "c"),
+        ("all", "a"),
+        ("all", "b"),
+        ("a-and-c", "c"),
+        ("a-and-c", "a"),
+        ("c-only", "c"),
+        ("b-only", "b"),
+    ];
+    let forward = pin_workspace(&["s", "a", "b", "c"])?;
+    add_scene_pins(&forward, &pins)?;
+    let reversed = pin_workspace(&["s", "a", "b", "c"])?;
+    add_scene_pins(&reversed, &pins.iter().rev().copied().collect::<Vec<_>>())?;
+
+    let frame = |db: &crate::Database| -> Result<(Vec<u8>, Vec<SceneTuple>)> {
+        let (nodes, edges) = ranked_graph();
+        let (scene_total, scenes, _) = join(db, &nodes, &edges)?;
+        let tuples = scene_tuples(&scenes, &edges);
+        let response = Nir1GraphResponse {
+            status: "available",
+            project_id: PROJECT.into(),
+            query_scene_id: "nir1".into(),
+            scope_revision: Some("scope-authority".into()),
+            graph: Some(Nir1QualifiedGraph {
+                seed_entity_id: "s".into(),
+                generation: 1,
+                nodes,
+                edges,
+                scene_total,
+                scenes,
+            }),
+            reason: None,
+        };
+        Ok((super::worker_frame::encode(&response)?, tuples))
+    };
+    let (first, tuples) = frame(&forward)?;
+    let (second, _) = frame(&forward)?;
+    assert_eq!(
+        first, second,
+        "the same snapshot yields the same frame bytes"
+    );
+    let (_, reversed_tuples) = frame(&reversed)?;
+    // Pin rowids follow insertion; the tuple order does not.
+    assert_eq!(reversed_tuples, tuples);
+    assert_eq!(
+        tuples,
+        vec![
+            scene_tuple("all", "b", &["e-1"]),
+            scene_tuple("b-only", "b", &["e-1"]),
+            scene_tuple("a-and-c", "a", &["e-2"]),
+            scene_tuple("c-only", "c", &["e-1", "e-4"]),
+        ]
+    );
+    let (direct_total, _, _) = join(&forward, &nodes, &edges)?;
+    assert_eq!(direct_total, 4);
+    Ok(())
+}
+
+fn graph_shape(response: &Nir1GraphResponse) -> (Vec<(String, u8)>, Vec<String>) {
+    let graph = response.graph.as_ref().expect("available Graph");
+    (
+        graph
+            .nodes
+            .iter()
+            .map(|node| (node.entity.entity_id.clone(), node.hop))
+            .collect(),
+        graph
+            .edges
+            .iter()
+            .map(|edge| edge.relation.edge_id.clone())
+            .collect(),
+    )
+}
+
+#[test]
+fn reader_and_worker_return_scene_associations_with_the_graph() -> Result<()> {
+    let scenes = ["pinned-b", "pinned-a", "seed-pin"].map(String::from);
+    let fixture = Fixture::with_scenes(&scenes)?;
+    fixture.add_pins(&[
+        ("pinned-b", "nir1-bob"),
+        ("pinned-a", "nir1-bob"),
+        ("seed-pin", "nir1-alice"),
+    ])?;
+    let response = query(&mut fixture.registered_reader()?, "nir1-alice")?;
+    assert_eq!(response.status, "available", "{:?}", response.reason);
+    // Scenes after the reading order leave the Graph's own material as is.
+    let baseline = Fixture::new()?;
+    assert_eq!(
+        graph_shape(&response),
+        graph_shape(&query(&mut baseline.registered_reader()?, "nir1-alice")?)
+    );
+    let graph = response.graph.as_ref().expect("available Graph");
+    assert_eq!(graph.scene_total, 2);
+    assert_eq!(
+        scene_tuples(&graph.scenes, &graph.edges),
+        vec![
+            scene_tuple("pinned-a", "nir1-bob", &["nir1-edge"]),
+            scene_tuple("pinned-b", "nir1-bob", &["nir1-edge"]),
+        ]
+    );
+
+    let mut worker = fixture.worker_reader()?;
+    let worker_response = worker.query_for_worker_with_maintenance_deadline(
+        &graph_request("nir1-alice"),
+        Duration::from_secs(2),
+    )?;
+    assert_eq!(
+        worker_response.status, "available",
+        "{:?}",
+        worker_response.reason
+    );
+    let frame = super::worker_frame::encode(&worker_response)?;
+    let view = super::worker_frame::validate(&frame)?;
+    let projected = view.graph().expect("available frame");
+    assert_eq!(projected.diagnostic_scene_total(), 2);
+    let mut projected_scenes = Vec::new();
+    for scene in projected.scenes() {
+        let scene = scene?;
+        let path = projected.scene_path(&scene)?;
+        let steps = path
+            .steps()
+            .map(|step| {
+                (
+                    step.edge.relation.edge_id.to_owned(),
+                    step.from.to_owned(),
+                    step.to.to_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        projected_scenes.push((scene.scene_id.to_owned(), steps));
+    }
+    let step = || {
+        vec![(
+            "nir1-edge".to_owned(),
+            "nir1-alice".to_owned(),
+            "nir1-bob".to_owned(),
+        )]
+    };
+    assert_eq!(
+        projected_scenes,
+        vec![
+            ("pinned-a".to_owned(), step()),
+            ("pinned-b".to_owned(), step())
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn graph_with_pin_overflow_is_unavailable_without_partial_graph() -> Result<()> {
+    // Seed reverse-index decoys take most of the shared 2,048 rows and 128
+    // pages, so the reached Entity's pins cannot all be enumerated.
+    let scenes = (0..64)
+        .map(|index| format!("overflow-{index:02}"))
+        .collect::<Vec<_>>();
+    let fixture = Fixture::with_scenes(&scenes)?;
+    // The Graph's own admission before the join: both reverse-index pages
+    // and the one Revision's A2/A3 rows (Scenes add A3 rows too).
+    let candidate_rows = fixture.authority.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM narrative_dependency_edges
+              WHERE project_id=?1
+                AND source_object_identity IN ('codex:nir1-alice', 'codex:nir1-bob')",
+            [PROJECT],
+            |row| row.get::<_, i64>(0),
+        )?)
+    })?;
+    let seed = fixture.seed_a2_a3_usage()?;
+    let graph_rows = usize::try_from(candidate_rows)? + seed.a2_rows + seed.a3_rows;
+    const REMAINING_ROWS: usize = 24;
+    fixture.add_decoys(
+        MAX_GRAPH_QUERY_RECORDS - graph_rows - REMAINING_ROWS,
+        "codex:nir1-alice",
+    )?;
+    let baseline = query(&mut fixture.registered_reader()?, "nir1-alice")?;
+    assert_eq!(baseline.status, "available", "{:?}", baseline.reason);
+    fixture.add_pins(
+        &scenes
+            .iter()
+            .map(|scene| (scene.as_str(), "nir1-bob"))
+            .collect::<Vec<_>>(),
+    )?;
+    let mut reader = fixture.registered_reader()?;
+    assert_unavailable(
+        &query(&mut reader, "nir1-alice")?,
+        "query-budget-or-validation-failed",
+    );
+    assert!(reader.connection.as_ref().unwrap().is_autocommit());
+
+    let mut worker = fixture.worker_reader()?;
+    let response = worker.query_for_worker_with_maintenance_deadline(
+        &graph_request("nir1-alice"),
+        Duration::from_secs(2),
+    )?;
+    let reason = response
+        .reason
+        .as_deref()
+        .and_then(UnavailableReason::parse)
+        .expect("an allowlisted worker reason");
+    assert_unavailable(&response, &reason.to_string());
+    assert_eq!(
+        reason,
+        UnavailableReason::Worker {
+            site: WorkerSite::Work,
+            cause: WorkerCause::SceneLimit,
+            pre_cleanup: Some(PreCleanup::WorkFailed(WorkerCause::SceneLimit)),
+        }
+    );
+    assert_eq!(
+        reason.category(),
+        super::worker_frame::UnavailableCategory::Limit
+    );
+    let frame = super::worker_frame::encode(&response)?;
+    assert_eq!(
+        super::worker_frame::validate(&frame)?.unavailable_reason(),
+        Some(reason)
+    );
+    Ok(())
+}
+
+struct JoinMeasurement {
+    steps: u64,
+    wall: Duration,
+    /// (rows, bytes, pages) charged to the QueryUsage.
+    admission: (usize, usize, usize),
+    scene_total: usize,
+}
+
+/// Join steps, admission and wall for one shared QueryUsage, measured on a
+/// fresh read transaction. Steps use a cadence-one progress handler; wall is
+/// a separate run without it.
+fn measure_join(
+    db: &crate::Database,
+    nodes: &[Nir1GraphNode],
+    edges: &[Nir1GraphEdge],
+) -> Result<JoinMeasurement> {
+    let steps = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = Arc::clone(&steps);
+    let mut usage = QueryUsage::default();
+    let (total, _) = db.with_read_transaction(|conn| {
+        crate::set_sqlite_progress_handler(
+            conn,
+            1,
+            Some(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )?;
+        let result = join_scene_pins(
+            conn,
+            &graph_request("s"),
+            nodes,
+            edges,
+            &mut usage,
+            &mut RegistrationOwner,
+        );
+        crate::set_sqlite_progress_handler(conn, 0, None::<fn() -> bool>)?;
+        result
+    })?;
+    let mut wall = Duration::MAX;
+    for _ in 0..5 {
+        let started = Instant::now();
+        run_join(
+            db,
+            nodes,
+            edges,
+            &mut QueryUsage::default(),
+            &mut RegistrationOwner,
+        )?;
+        wall = wall.min(started.elapsed());
+    }
+    Ok(JoinMeasurement {
+        steps: steps.load(Ordering::Relaxed),
+        wall,
+        admission: (usage.rows, usage.bytes, usage.pages),
+        scene_total: total,
+    })
+}
+
+#[test]
+#[ignore = "CP-1 measurement only: Scene-join steps/wall and NQG2 Scene-section bytes"]
+fn measure_scene_join_capacity_and_frame_bytes() -> Result<()> {
+    // Scene section bytes for realistic identifiers: the sample project's
+    // pins and G-01-shaped UUIDs, each bound to an A1 row, behind a 2-hop
+    // path (the largest path encoding).
+    let sample_pins = include_str!("../../../../../resources/sample_project/v2.sql")
+        .lines()
+        .filter_map(|line| {
+            let values = line.strip_prefix(
+                "INSERT OR IGNORE INTO scene_codex_pins (scene_id, entry_id, created_at) VALUES ('",
+            )?;
+            let (scene, rest) = values.split_once("', '")?;
+            let (entry, _) = rest.split_once('\'')?;
+            Some((scene.to_owned(), entry.to_owned()))
+        })
+        .collect::<Vec<_>>();
+    assert!(!sample_pins.is_empty());
+    let uuid_pins = (0..MAX_GRAPH_SCENES)
+        .map(|_| {
+            (
+                uuid::Uuid::new_v4().to_string(),
+                uuid::Uuid::new_v4().to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (label, pins, updated_at) in [
+        // The sample seeder stamps rows with chrono's RFC 3339 nanoseconds.
+        (
+            "sample",
+            &sample_pins,
+            "2026-10-13T00:00:00.123456789+00:00",
+        ),
+        ("uuid", &uuid_pins, "2026-10-13T00:00:00.000Z"),
+    ] {
+        let mut entities = pins
+            .iter()
+            .map(|(_, entry)| entry.as_str())
+            .collect::<Vec<_>>();
+        entities.sort_unstable();
+        entities.dedup();
+        let mut all = vec!["s", "m"];
+        all.extend(entities.iter().copied());
+        let db = pin_workspace(&all)?;
+        db.with_conn(|conn| {
+            for (scene, entry) in pins {
+                conn.execute(
+                    "INSERT OR IGNORE INTO tree_nodes
+                        (id, project_id, node_type, title, content, sort_order, version, updated_at)
+                     VALUES (?1, ?2, 'scene', 'Pinned', '{}', 'z0', 9999, ?3)",
+                    params![scene, PROJECT, updated_at],
+                )?;
+                conn.execute(
+                    "INSERT INTO scene_codex_pins (scene_id, entry_id, created_at)
+                     VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+                    params![scene, entry],
+                )?;
+                crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+                    conn, PROJECT, scene, updated_at,
+                    crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+                )?;
+            }
+            Ok(())
+        })?;
+        let mut nodes = vec![synthetic_node("s", 0), synthetic_node("m", 1)];
+        let mut edges = vec![synthetic_edge(
+            &uuid::Uuid::new_v4().to_string(),
+            "s",
+            "m",
+            "directed",
+        )];
+        for entity in &entities {
+            nodes.push(synthetic_node(entity, 2));
+            edges.push(synthetic_edge(
+                &uuid::Uuid::new_v4().to_string(),
+                "m",
+                entity,
+                "directed",
+            ));
+        }
+        let (total, scenes, _) = join(&db, &nodes, &edges)?;
+        let lengths = scenes
+            .iter()
+            .map(|scene| {
+                super::worker_frame::SceneAssociationLengths::of(scene)
+                    .encoded_bytes()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let max = lengths.iter().copied().max().unwrap_or(0);
+        eprintln!(
+            "CP-1 Scene section: shape={label}; pins={}; scene_total={total}; returned={}; association_bytes_max={max}; section_bytes={}; eight_at_max={}; cap={MAX_SCENE_SECTION_BYTES}",
+            pins.len(),
+            scenes.len(),
+            SCENE_SECTION_HEADER_BYTES + lengths.iter().sum::<usize>(),
+            SCENE_SECTION_HEADER_BYTES + MAX_GRAPH_SCENES * max,
+        );
+    }
+
+    // Steps and wall: pins on one reached Entity, bodies of 200 B and 200 KB,
+    // and the same budget spread over eleven reached Entities.
+    let body = |bytes: usize| {
+        serde_json::json!({
+            "type": "doc",
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": "x".repeat(bytes)}]}]
+        })
+        .to_string()
+    };
+    for body_bytes in [200usize, 200 * 1024] {
+        for pins in [0usize, 16, 17, 256, 496] {
+            let (nodes, edges) = one_hop_graph();
+            let db = pin_workspace(&["s", "x"])?;
+            let content = body(body_bytes);
+            db.with_conn(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                for scene in scene_ids(pins) {
+                    tx.execute(
+                        "INSERT INTO tree_nodes
+                            (id, project_id, node_type, title, content, sort_order, updated_at)
+                         VALUES (?1, ?2, 'scene', 'Pinned', ?3, 'z0', ?4)",
+                        params![scene, PROJECT, content, SCENE_UPDATED_AT],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO scene_codex_pins (scene_id, entry_id, created_at)
+                         VALUES (?1, 'x', ?2)",
+                        params![scene, PIN_CREATED_AT],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })?;
+            let measured = measure_join(&db, &nodes, &edges)?;
+            eprintln!(
+                "CP-1 Scene join: entities=1; pins={pins}; body_bytes={body_bytes}; scene_total={}; steps={}; wall_min_of_5={:?}; (rows, bytes, pages)={:?}",
+                measured.scene_total, measured.steps, measured.wall, measured.admission
+            );
+        }
+    }
+    let mut nodes = vec![synthetic_node("s", 0)];
+    let mut edges = Vec::new();
+    // Eleven: the former Entity limit (12) less the seed. A measurement of the
+    // CP-1 shape, not a boundary, so it does not follow the limit.
+    let entities = (0..11)
+        .map(|index| format!("e{index:02}"))
+        .collect::<Vec<_>>();
+    for entity in &entities {
+        nodes.push(synthetic_node(entity, 1));
+        edges.push(synthetic_edge(
+            &format!("edge-{entity}"),
+            "s",
+            entity,
+            "directed",
+        ));
+    }
+    let mut all = vec!["s"];
+    all.extend(entities.iter().map(String::as_str));
+    let db = pin_workspace(&all)?;
+    let spread = entities
+        .iter()
+        // 31 pins are two pages per Entity: 22 of the shared 32 pages.
+        .flat_map(|entity| {
+            (0..31).map(move |index| (format!("{entity}-scene-{index:02}"), entity.clone()))
+        })
+        .collect::<Vec<_>>();
+    add_scene_pins(
+        &db,
+        &spread
+            .iter()
+            .map(|(scene, entity)| (scene.as_str(), entity.as_str()))
+            .collect::<Vec<_>>(),
+    )?;
+    let measured = measure_join(&db, &nodes, &edges)?;
+    eprintln!(
+        "CP-1 Scene join: entities=11; pins={}; scene_total={}; steps={}; wall_min_of_5={:?}; (rows, bytes, pages)={:?}",
+        spread.len(),
+        measured.scene_total,
+        measured.steps,
+        measured.wall,
+        measured.admission
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// C-resource boundaries (CR-2, proposal/6): G-1 B publish, G-2 per-Revision
+// preflight, G-3 wait 0, and G-4 proposal/5 negatives. They run in-process, on
+// the ordinary reader and on the worker-shaped reader over the authority
+// connection. `worker_query` is the production worker configuration: the
+// maintenance owner and the production SQL step budget. It runs under the
+// ordinary allocator, not the real worker binary's fixed arena, so none of these
+// tests shows what the real worker can process.
+// ---------------------------------------------------------------------------
+
+/// Per-Revision preflight limit: `input::INPUT_BYTES` (proposal/6 RB-2).
+const PER_REVISION_PREFLIGHT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Upper bound for a refused query to return. Against a held write lock a query
+/// meets SQLITE_BUSY at its first read and again at its post-cleanup stamp, so a
+/// busy timeout T costs about 2T. This bound therefore detects a timeout of
+/// about 0.5 s or more, such as SQLite's 5 s default; a short non-zero timeout
+/// still passes.
+const BUSY_WAIT_BOUND: Duration = Duration::from_secs(1);
+
+/// Extra Codex objects and directed Relations added to the seed Revision.
+/// The seed's alice, bob, and nir1-edge are always present.
+#[derive(Default)]
+struct GraphPlan {
+    entities: Vec<String>,
+    relations: Vec<(String, String, String)>,
+}
+
+/// Same scope edits as the seed Revision, so every Entity is A3-eligible for
+/// the `nir1` query scene.
+fn seed_scope_edits(bundle: &mut EntityRelationBundle) {
+    for entity in &mut bundle.entities {
+        entity.scope.reading = ScopeValue::Exact {
+            value: "scene:a3-source".into(),
+        };
+        entity.scope.phase = "draft".into();
+    }
+}
+
+fn publish_graph_index(authority: &WorkspaceAuthority) -> Result<()> {
+    let runtime = authority.nir_chronicle_index_runtime();
+    let snapshot = authority
+        .with_read_transaction(|conn| prepare_graph_index_build(conn, runtime, PROJECT))?;
+    authority.with_conn_mut(|conn| {
+        let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
+        publish_nir1_entity_relation_index_in_tx(&mut tx, runtime, snapshot)?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// The Evidence identifier used for an Entity, e.g. `nir1-alice` ->
+/// `nir1-evidence-alice`, matching the seed Revision.
+fn evidence_id_for(entity: &str) -> String {
+    format!("nir1-evidence-{}", entity.trim_start_matches("nir1-"))
+}
+
+fn worker_query(reader: &mut Nir1GraphReader, seed: &str) -> Result<Nir1GraphResponse> {
+    reader.query_for_worker_with_maintenance_deadline(&graph_request(seed), Duration::from_secs(2))
+}
+
+/// The lease for the large-N tests (records, pages, Entities, edges at their
+/// limits). Whether a limit admits or refuses is decided by counts, never by
+/// time, so a positive at a limit takes a lease long enough that machine load
+/// cannot turn it into a deadline refusal. The production deadline
+/// (`QUERY_DEADLINE`, 100 ms) is not changed.
+const LARGE_N_LEASE: Duration = Duration::from_secs(10);
+
+fn worker_query_large(reader: &mut Nir1GraphReader, seed: &str) -> Result<Nir1GraphResponse> {
+    reader.query_for_worker_with_maintenance_deadline(&graph_request(seed), LARGE_N_LEASE)
+}
+
+fn query_large(
+    reader: &mut Nir1GraphReader,
+    seed: &str,
+    sql_steps: u64,
+) -> Result<Nir1GraphResponse> {
+    reader.query_with_deadline(&graph_request(seed), LARGE_N_LEASE, sql_steps)
+}
+
+fn assert_refused_without_graph(response: &Nir1GraphResponse) {
+    assert_eq!(response.status, "unavailable", "{:?}", response.reason);
+    assert!(
+        response.graph.is_none(),
+        "a refused query must not expose a partial Graph"
+    );
+    assert!(response.scope_revision.is_none());
+}
+
+/// A refusal on the production worker configuration that is not a step or
+/// deadline artifact. The fixtures behind it fit the production step budget, so
+/// the refusal belongs to the limit under test.
+fn assert_refused_within_budget(response: &Nir1GraphResponse) {
+    assert_refused_without_graph(response);
+    let reason = response.reason.as_deref().unwrap_or_default();
+    assert!(
+        !reason.contains("steps") && !reason.contains("deadline"),
+        "the refusal is a budget artifact: {reason}"
+    );
+}
+
+fn hop_map(graph: &Nir1QualifiedGraph) -> BTreeMap<String, u8> {
+    graph
+        .nodes
+        .iter()
+        .map(|node| (node.entity.entity_id.clone(), node.hop))
+        .collect()
+}
+
+fn edge_ids(graph: &Nir1QualifiedGraph) -> Vec<String> {
+    let mut ids: Vec<String> = graph
+        .edges
+        .iter()
+        .map(|edge| edge.relation.edge_id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+impl Fixture {
+    /// The seed Revision plus the objects in `plan`, all in one approved typed
+    /// Revision published once.
+    fn with_graph(plan: &GraphPlan) -> Result<Self> {
+        let directory = TestDirectory(
+            std::env::temp_dir().join(format!("nir1-c-graph-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(&directory.0)?;
+        let db = crate::Database::new(&directory.0.join("grimodex.db"))?;
+        db.migrate()?;
+        seed_run_and_catalog(&db)?;
+        prepare_a3_scope_fixture(&db)?;
+        db.with_conn(|conn| {
+            for entity in &plan.entities {
+                conn.execute(
+                    "INSERT INTO codex_entries (id, project_id, type, name, summary, updated_at)
+                     VALUES (?1, 'default-project', 'character', ?1, ?1, '2026-09-12T00:00:00Z')",
+                    [entity],
+                )?;
+            }
+            for (edge, from, to) in &plan.relations {
+                conn.execute(
+                    "INSERT INTO codex_relations
+                        (id, project_id, from_codex_id, to_codex_id, relation_type,
+                         directionality, version, updated_at)
+                     VALUES (?1, 'default-project', ?2, ?3, 'knows', 'directed', 1,
+                             '2026-09-12T00:00:00Z')",
+                    params![edge, from, to],
+                )?;
+            }
+            Ok(())
+        })?;
+        run_incremental_freshness_cycle(&db)?;
+        let mut typed = request(&db);
+        seed_scope_edits(&mut typed.bundle);
+        let template = typed.bundle.entities[0].clone();
+        for entity in &plan.entities {
+            typed.bundle.entities.push(EntityInput {
+                entity_id: entity.clone(),
+                entity_type: template.entity_type.clone(),
+                label: entity.clone(),
+                source_token: format!("codex:{entity}@2026-09-12T00:00:00Z"),
+                scope: template.scope.clone(),
+                evidence: vec![EvidenceInput {
+                    evidence_id: evidence_id_for(entity),
+                    source_ref: format!("codex:{entity}"),
+                    start_utf16: 0,
+                    end_utf16: entity.encode_utf16().count(),
+                    quote: entity.clone(),
+                }],
+            });
+        }
+        for (edge, from, to) in &plan.relations {
+            typed.bundle.relations.push(GraphEdgeInput {
+                edge_id: edge.clone(),
+                from_entity_id: from.clone(),
+                to_entity_id: to.clone(),
+                relation_type: "knows".into(),
+                directionality: "directed".into(),
+                source_token: format!("v1@2026-09-12T00:00:00Z:relation:{edge}"),
+                evidence_ids: vec![evidence_id_for(from), evidence_id_for(to)],
+            });
+        }
+        crate::narrative_extraction::nir1_entity_relation::tests::rebind_scope_tokens(&db, &mut typed)?;
+        let created = create_nir1_entity_relation_revision(&db, typed)?;
+        approve_typed_revision(&db, "nir1-run", &created)?;
+        let authority = WorkspaceAuthority::from_database_for_test(db, directory.0.clone())?;
+        publish_graph_index(&authority)?;
+        Ok(Self {
+            authority,
+            lifecycle: WorkspaceLifecycleCore::new(),
+            revision: created["revisionId"].as_str().unwrap().to_owned(),
+            _directory: directory,
+        })
+    }
+
+    fn republish_graph_index(&self) -> Result<()> {
+        publish_graph_index(&self.authority)
+    }
+
+    /// A2 admitted bytes for one typed Revision, from the reader's own preflight.
+    /// `Err` is the per-Revision refusal.
+    fn a2_admission(&self, revision: &str) -> Result<usize> {
+        self.authority.with_conn(|conn| {
+            let admission = super::input::preflight_revision(
+                conn,
+                PROJECT,
+                revision,
+                MAX_GRAPH_QUERY_RECORDS,
+                MAX_GRAPH_INPUT_BYTES,
+            )?
+            .ok_or_else(|| anyhow::anyhow!("candidate is not a typed Revision"))?;
+            Ok(admission.bytes)
+        })
+    }
+
+    /// One more approved typed Revision for the seed Entities. The serial has a
+    /// fixed width, so every candidate shares the same base admission bytes.
+    /// `decision_padding` grows the approval's `decision_json`, which A2 counts
+    /// once in the Revision's preflight, so each padding byte is one admitted
+    /// byte. The Graph response does not carry it.
+    fn add_candidate_revision(&self, serial: usize, decision_padding: usize) -> Result<String> {
+        let db = self.authority.db();
+        let mut payload = request(db);
+        payload.proposal_key = format!("nir1:review:candidate-{serial:04}");
+        seed_scope_edits(&mut payload.bundle);
+        crate::narrative_extraction::nir1_entity_relation::tests::rebind_scope_tokens(db, &mut payload)?;
+        let created = create_nir1_entity_relation_revision(db, payload)?;
+        let revision = created["revisionId"].as_str().unwrap().to_owned();
+        narrative_extraction_append_human_decision(
+            db,
+            AppendDecisionPayload {
+                run_id: "nir1-run".into(),
+                project_id: PROJECT.into(),
+                proposal_id: created["proposalId"].as_str().unwrap().into(),
+                revision_id: revision.clone(),
+                decision: "approved".into(),
+                decision_json: Some(serde_json::json!({
+                    "pad": "p".repeat(decision_padding)
+                })),
+                created_by: Some("renderer-reviewer".into()),
+            },
+        )?;
+        Ok(revision)
+    }
+
+    /// One more approved typed Revision whose stored envelope has grown by
+    /// trailing whitespace so that A2 admits exactly `target` bytes. The envelope's
+    /// canonical digest ignores whitespace, so the envelope still verifies; A2
+    /// counts every stored byte once; no SQL statement parses the envelope. What
+    /// grows is the document A2 reads and parses in Rust.
+    fn add_envelope_padded_candidate(&self, serial: usize, target: usize) -> Result<String> {
+        let candidate = self.add_candidate_revision(serial, 0)?;
+        self.authority.with_conn(|conn| {
+            // The envelope is immutable to the product's writers; this test grows it.
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS narrative_revision_envelope_immutable_update",
+            )?;
+            Ok(())
+        })?;
+        let pad = |bytes: usize| -> Result<()> {
+            self.authority.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE narrative_proposal_revisions
+                        SET reconciliation_envelope_json = reconciliation_envelope_json || ?1
+                      WHERE id = ?2",
+                    params![" ".repeat(bytes), candidate],
+                )?;
+                Ok(())
+            })
+        };
+        pad(1_000)?;
+        let admitted = self.a2_admission(&candidate)?;
+        // A2 refuses the admission of anything over the preflight, so a target
+        // past it is built in two steps: pad to the limit and check that exactly
+        // (one padding byte adds one admitted byte), then add the extra bytes.
+        let reached = target.min(PER_REVISION_PREFLIGHT_BYTES);
+        pad(reached
+            .checked_sub(admitted)
+            .ok_or_else(|| anyhow::anyhow!("target is below the base admission"))?)?;
+        ensure!(
+            self.a2_admission(&candidate)? == reached,
+            "one padding byte must add exactly one admitted byte"
+        );
+        pad(target - reached)?;
+        Ok(candidate)
+    }
+
+    /// Decision padding that makes a candidate admit exactly `target` A2 bytes.
+    /// Two probes on a throwaway fixture measure the base and the slope, so the
+    /// fixture under test keeps one candidate beside the seed Revision: every
+    /// further approved Revision costs about 33,400 SQL steps against the
+    /// production budget of 100,000. The probes are approved like the candidate,
+    /// because the approval's bytes are part of the admission.
+    fn candidate_padding_for(target: usize) -> Result<usize> {
+        let calibration = Self::new()?;
+        let probe = calibration.add_candidate_revision(1, 0)?;
+        let base = calibration.a2_admission(&probe)?;
+        let grown = calibration.add_candidate_revision(2, 1000)?;
+        ensure!(
+            calibration.a2_admission(&grown)? - base == 1000,
+            "one decision byte must add exactly one admitted byte"
+        );
+        target
+            .checked_sub(base)
+            .ok_or_else(|| anyhow::anyhow!("target is below the base admission"))
+    }
+}
+
+/// A Relation fan of `count` Entities around alice (proposal/5 Entity 12).
+fn star_plan(count: usize) -> GraphPlan {
+    GraphPlan {
+        entities: (0..count)
+            .map(|index| format!("nir1-n{index:02}"))
+            .collect(),
+        relations: (0..count)
+            .map(|index| {
+                (
+                    format!("nir1-edge-n{index:02}"),
+                    "nir1-alice".to_owned(),
+                    format!("nir1-n{index:02}"),
+                )
+            })
+            .collect(),
+    }
+}
+
+/// `count` parallel Relations from alice to bob, each a distinct edge
+/// (proposal/5 edge expansion 144).
+fn parallel_plan(count: usize) -> GraphPlan {
+    GraphPlan {
+        entities: Vec::new(),
+        relations: (0..count)
+            .map(|index| {
+                (
+                    format!("nir1-par-{index:03}"),
+                    "nir1-alice".to_owned(),
+                    "nir1-bob".to_owned(),
+                )
+            })
+            .collect(),
+    }
+}
+
+/// SQL step budget large enough that the cap never binds. A refusal under it
+/// can only come from a semantic limit; the production budget is
+/// `QUERY_SQL_STEPS`. Only the G-4 Entity and edge limits use it (through
+/// `query_large`): it separates their semantic refusal from the step cap. The
+/// G-1 and G-2 tests stay within the production budget.
+const UNCAPPED_SQL_STEPS: u64 = 10_000_000;
+
+// G-1 (RB-1): a Revision of 2.5 MiB counted bytes, above the C-query preflight
+// (2 MiB) and below the writer limit, is saved, read by the A2 reader, and
+// published by the B build. The C-query refuses any query that reaches it
+// (proposal/6: 2-6 MiB Revisions are stored and read, but not used by the Graph).
+//
+// What decides B here is its per-component guard on the saved documents, not the
+// counted bytes. B reads the stored payload and the stored reconciliation
+// envelope and refuses the whole build when either is over 6,291,456 B and the
+// Revision is approved (a typed capacity refusal, limit
+// persisted-revision-component-bytes; a Revision that is not approved is skipped
+// instead, whatever its size). This padded shape stores an
+// envelope of about 2.07x its counted bytes, so 2.5 MiB counted (envelope about
+// 5.4 MB) is inside the guard. Near the writer limit it is not: 3,145,728
+// counted bytes (payload + envelope about 9.7 MB, inside the 16 MiB whole set) is
+// already refused by the component guard, and the exact writer limit by the
+// whole set. RB-1's B positive for a Revision near the writer limit is therefore
+// not covered by this test.
+#[test]
+fn b_publishes_a_revision_within_its_component_guard_that_the_c_query_refuses() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let db = fixture.authority.db();
+    let template = request(db).bundle;
+    let base = writer_input_bytes(&bounded_writer_bundle(&template, 507, 0));
+    let mut payload = request(db);
+    payload.bundle =
+        bounded_writer_bundle(&template, 507, B_COMPONENT_GUARD_CONTAINED_BYTES - base);
+    assert_eq!(
+        writer_input_bytes(&payload.bundle),
+        B_COMPONENT_GUARD_CONTAINED_BYTES
+    );
+    let created = create_nir1_entity_relation_revision(db, payload)?;
+    approve_typed_revision(db, "nir1-run", &created)?;
+    let revision = created["revisionId"].as_str().unwrap().to_owned();
+    let read = fixture.authority.with_read_transaction(|conn| {
+        read_nir1_entity_relation_revision(conn, PROJECT, &revision)
+    })?;
+    assert!(
+        matches!(read, Nir1EntityRelationRevisionRead::Available(_)),
+        "the Revision must be readable by the A2 reader"
+    );
+    fixture.republish_graph_index()?;
+    let source = fixture
+        .authority
+        .with_read_transaction(|conn| read_eligibility_source(conn, PROJECT))?;
+    assert!(
+        source
+            .roster
+            .iter()
+            .any(|entry| entry.revision_id == revision),
+        "B must publish the Revision's material"
+    );
+    // The refusal below is the per-Revision preflight's: A2's own admission of
+    // this Revision is over the 2 MiB limit, rather than another guard, such as
+    // the record limit, being the one that refuses the query.
+    let refusal = fixture
+        .a2_admission(&revision)
+        .expect_err("a Revision above the per-Revision preflight is refused");
+    assert!(
+        refusal
+            .to_string()
+            .contains("NIR1_GRAPH_REVISION_INPUT_LIMIT"),
+        "{refusal}"
+    );
+    // CQ-LIM-2: the worker's registration counts the Revision's A2 admission bytes
+    // before it parses it, finds them over the per-Revision limit, and ends with
+    // the typed refusal before READY. No query is answered for the project, so
+    // none reaches the Revision: the C-query refuses it earlier than the preflight
+    // (cq-lim-decisions.md, DR-CQL-4).
+    let mut worker = fixture.open_worker_reader()?;
+    let error = worker
+        .register_with_worker_maintenance(PROJECT, || true)
+        .expect_err("a Revision over the per-Revision limit must not register");
+    assert_eq!(
+        registration_input_limit(&error),
+        Some(PER_REVISION_PREFLIGHT_BYTES),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+// proposal/7 RB-1 (G-1): the contract's positive near the upper end. A Revision
+// the writer stores with a reconciliation envelope of exactly 6,291,456 B (the
+// largest the writer now stores; its payload is about half of that for this
+// shape) is read by the A2 reader and published by the B build: B's component
+// guard admits what the writer stores, and the whole set (payload, envelope and
+// the seed Revision together) stays inside 16 MiB.
+#[test]
+fn b_publishes_a_revision_whose_stored_envelope_is_exactly_the_writer_limit() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let db = fixture.authority.db();
+    let mut payload = request(db);
+    seed_scope_edits(&mut payload.bundle);
+    crate::narrative_extraction::nir1_entity_relation::tests::rebind_scope_tokens(
+        db,
+        &mut payload,
+    )?;
+    let (run_id, bundle) = envelope_bundle_of(db, &payload.bundle, MAX_GRAPH_INPUT_BYTES)?;
+    payload.proposal_key = "nir1:review:writer-limit".into();
+    payload.run_id = run_id.clone();
+    payload.bundle = bundle;
+    let created = create_nir1_entity_relation_revision(db, payload)?;
+    let revision = created["revisionId"].as_str().unwrap().to_owned();
+    let envelope_bytes: i64 = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT octet_length(reconciliation_envelope_json)
+               FROM narrative_proposal_revisions WHERE id = ?1",
+            [&revision],
+            |row| row.get(0),
+        )?)
+    })?;
+    assert_eq!(envelope_bytes, i64::try_from(MAX_GRAPH_INPUT_BYTES)?);
+    approve_typed_revision(db, &run_id, &created)?;
+    let read = fixture.authority.with_read_transaction(|conn| {
+        read_nir1_entity_relation_revision(conn, PROJECT, &revision)
+    })?;
+    assert!(
+        matches!(read, Nir1EntityRelationRevisionRead::Available(_)),
+        "the Revision must be readable by the A2 reader"
+    );
+    fixture.republish_graph_index()?;
+    let source = fixture
+        .authority
+        .with_read_transaction(|conn| read_eligibility_source(conn, PROJECT))?;
+    assert!(
+        source
+            .roster
+            .iter()
+            .any(|entry| entry.revision_id == revision),
+        "B must publish the Revision's material"
+    );
+    Ok(())
+}
+
+/// Counted bytes of one Revision that B publishes: above the C-query preflight
+/// (2 MiB), and its stored envelope (about 2.07x the counted bytes for this
+/// padded shape) stays inside B's 6,291,456 B per-component guard.
+const B_COMPONENT_GUARD_CONTAINED_BYTES: usize = 2_621_440;
+
+// B-GUARD: the component refusal of an approved Revision reaches the C-query
+// worker through the roster that the reader's registration resolves again. The
+// worker reports it as a limit (`validation-capacity-exceeded`), not as `other`.
+#[test]
+fn an_approved_revision_over_the_component_limit_is_a_limit_refusal_for_the_worker() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.authority.with_conn(|conn| {
+        conn.execute(
+            "UPDATE narrative_proposal_revisions
+                SET payload_json = payload_json || printf('%.*c', ?1, ' ')
+              WHERE id = ?2",
+            params![i64::try_from(MAX_GRAPH_INPUT_BYTES)? + 1, fixture.revision],
+        )?;
+        Ok(())
+    })?;
+    let error = fixture
+        .authority
+        .with_read_transaction(|conn| read_eligibility_source(conn, PROJECT))
+        .expect_err("an approved Revision over the component limit must refuse the roster");
+    assert_eq!(
+        worker_refusal_cause(&error, false, false),
+        WorkerCause::ValidationCapacityExceeded,
+        "{error:#}"
+    );
+    Ok(())
+}
+
+// G-2 (RB-2): a candidate of exactly the per-Revision preflight limit is an
+// ordinary Graph contribution on the production worker configuration: the
+// maintenance owner and the production SQL step budget (`worker_query`). The
+// fixture is the seed Revision plus this one candidate. Each approved Revision
+// costs about 33,400 SQL steps, so two use about 67,000 of the production
+// budget of 100,000 and four would use about 134,000.
+//
+// This is the in-process allocator. The real worker binary and its fixed query
+// arena (4,718,592 B) run the same construction in the lifecycle lane:
+// `native_worker_uses_a_candidate_at_exactly_the_per_revision_preflight_limit`.
+#[test]
+fn worker_query_admits_a_candidate_at_exactly_the_per_revision_preflight_limit() -> Result<()> {
+    let padding = Fixture::candidate_padding_for(PER_REVISION_PREFLIGHT_BYTES)?;
+    let fixture = Fixture::new()?;
+    let candidate = fixture.add_candidate_revision(1, padding)?;
+    assert_eq!(
+        fixture.a2_admission(&candidate)?,
+        PER_REVISION_PREFLIGHT_BYTES
+    );
+    fixture.republish_graph_index()?;
+    let mut reader = fixture.worker_reader()?;
+    let response = worker_query(&mut reader, "nir1-alice")?;
+    assert_eq!(response.status, "available", "{:?}", response.reason);
+    let graph = response
+        .graph
+        .expect("an available response carries the Graph");
+    for revision in [&fixture.revision, &candidate] {
+        assert!(
+            graph
+                .edges
+                .iter()
+                .any(|edge| &edge.binding.revision_id == revision),
+            "Revision {revision} must contribute its Relation"
+        );
+    }
+    Ok(())
+}
+
+// G-2 (RB-2): one byte over the per-Revision preflight refuses the whole query
+// on the same production worker configuration. The seed-only Graph is available
+// first, and no partial Graph is returned. The same construction admits the
+// exact limit (the test above), so only the one extra byte changes the outcome,
+// and the refusal is the preflight's rather than a step or deadline artifact.
+#[test]
+fn query_refuses_the_whole_graph_when_a_candidate_is_one_byte_over() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut baseline = fixture.registered_reader()?;
+    assert_eq!(query(&mut baseline, "nir1-alice")?.status, "available");
+
+    let padding = Fixture::candidate_padding_for(PER_REVISION_PREFLIGHT_BYTES + 1)?;
+    let candidate = fixture.add_candidate_revision(1, padding)?;
+    let refusal = fixture
+        .a2_admission(&candidate)
+        .expect_err("one byte over the per-Revision preflight is refused");
+    assert!(
+        refusal
+            .to_string()
+            .contains("NIR1_GRAPH_REVISION_INPUT_LIMIT"),
+        "{refusal}"
+    );
+
+    fixture.republish_graph_index()?;
+    let mut worker = fixture.worker_reader()?;
+    assert_refused_within_budget(&worker_query(&mut worker, "nir1-alice")?);
+    Ok(())
+}
+
+// G-2 (RB-2) on the real worker binary and its fixed allocator, through Native's
+// owner and the 100 ms lease. The fixture is built in this process (the seed
+// Revision plus one candidate), so the lifecycle runner's input copy is only its
+// shared argument. A candidate of exactly the per-Revision preflight limit is an
+// ordinary Graph contribution; one byte over refuses the whole query.
+//
+// The candidate pads its approval's `decision_json`, which A2 counts once and the
+// Graph response does not carry. CQ-MEM made this fit the worker's arena: the
+// Graph reads that Decision for who approved it, not for its body, and binds it
+// by a streamed token (see `a3_decision_token_*` and `graph_index_read_*`).
+#[derive(Clone, Copy)]
+enum PaddedDocument {
+    /// The approval's `decision_json`, which the Graph reads for who approved and
+    /// binds by a streamed token.
+    Decision,
+    /// The stored reconciliation envelope, which A2 parses in Rust.
+    Envelope,
+}
+
+fn run_native_worker_candidate_at_preflight_boundary(
+    padded: PaddedDocument,
+    extra_bytes: usize,
+) -> Result<()> {
+    let worker_path = PathBuf::from(
+        std::env::var_os("NIR1_C_QUERY_WORKER_BIN")
+            .ok_or_else(|| anyhow::anyhow!("NIR1_C_QUERY_WORKER_BIN missing"))?,
+    );
+    let target = PER_REVISION_PREFLIGHT_BYTES + extra_bytes;
+    let fixture = Fixture::new()?;
+    let candidate = match padded {
+        PaddedDocument::Decision => {
+            fixture.add_candidate_revision(1, Fixture::candidate_padding_for(target)?)?
+        }
+        PaddedDocument::Envelope => fixture.add_envelope_padded_candidate(1, target)?,
+    };
+    if extra_bytes == 0 {
+        ensure!(
+            fixture.a2_admission(&candidate)? == target,
+            "the candidate must admit exactly the preflight limit"
+        );
+    } else {
+        let refusal = fixture
+            .a2_admission(&candidate)
+            .expect_err("a candidate over the preflight limit must be refused");
+        ensure!(
+            refusal
+                .to_string()
+                .contains("NIR1_GRAPH_REVISION_INPUT_LIMIT"),
+            "{refusal}"
+        );
+    }
+    fixture.republish_graph_index()?;
+
+    let authority = Arc::clone(&fixture.authority);
+    let native_state = WorkspaceState {
+        inner: Mutex::new(Some(ActiveWorkspace::new(Arc::clone(&authority)))),
+        safe_mode: crate::recovery::SafeModeState::default(),
+        switching: WorkspaceLifecycleCompatibilityView::new(false),
+        open_lock: Mutex::new(Default::default()),
+    };
+    native_state.switching.core().set_ready(
+        LiveBinding::new(
+            authority.path().to_string_lossy(),
+            format!("test-workspace:{}", authority.identity()),
+            authority.identity(),
+            0,
+        )
+        .with_main_database_file_identity(authority.main_database_file_identity()?),
+    )?;
+    let mut owner = super::c_query_worker::CQueryWorkerOwner::new(
+        active_workspace_snapshot(&native_state)?,
+        worker_path,
+    );
+    owner.prepare(PROJECT)?;
+    let request = graph_request("nir1-alice");
+    if extra_bytes == 0 {
+        let started = Instant::now();
+        let lease = owner.query_once(&request)?;
+        let returned_elapsed = started.elapsed();
+        let admission_elapsed = lease.elapsed();
+        ensure!(
+            returned_elapsed <= QUERY_DEADLINE && admission_elapsed <= QUERY_DEADLINE,
+            "the real worker missed the 100 ms lease: call={returned_elapsed:?}, admission={admission_elapsed:?}"
+        );
+        eprintln!(
+            "Native real worker, candidate of exactly {target} B: call={returned_elapsed:?}, admission-to-lease={admission_elapsed:?} (diagnostic only)"
+        );
+        {
+            let frame = lease.frame()?;
+            assert_eq!(frame.project(), PROJECT);
+            assert_eq!(frame.query_scene(), "nir1");
+            let graph = *frame
+                .graph()
+                .ok_or_else(|| anyhow::anyhow!("the worker frame was unavailable"))?;
+            assert_eq!(graph.seed(), "nir1-alice");
+            // The seed Revision and the candidate each contribute the Relation and
+            // bind both Entities; the seed-only Graph has one edge.
+            assert_eq!((graph.node_count(), graph.edge_count()), (2, 2));
+            let node = graph
+                .nodes()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("the worker frame omitted its nodes"))??;
+            assert_eq!((node.entity.id, node.hop), ("nir1-alice", 0));
+            assert_eq!(node.binding_count(), 2);
+        }
+        drop(lease);
+    } else {
+        let error = match owner.query_once(&request) {
+            Ok(lease) => {
+                drop(lease);
+                anyhow::bail!("a candidate over the preflight limit returned a Graph")
+            }
+            Err(error) => error,
+        };
+        // The recorded refusal of the whole query. The preflight rejects the
+        // candidate after READY, so the reason is the unclassified one. Memory
+        // exhaustion is a different reason (`sqlite-nomem`; a Rust-side failure
+        // aborts the worker and never reaches a frame), and so are steps and the
+        // deadline: a refusal that only said "unavailable" would pass for any of them.
+        const REFUSAL: &str = "query-worker-work-other-pre-cleanup-work-failed-other";
+        let error_text = format!("{error:#}");
+        ensure!(
+            error_text.contains("NIR1_GRAPH_WORKER_UNAVAILABLE")
+                && error_text.contains(REFUSAL)
+                && !error_text.contains("NIR1_GRAPH_WORKER_CLEANUP_UNPROVED")
+                && !error_text.contains("nomem")
+                && !error_text.contains("oom")
+                && !error_text.contains("steps")
+                && !error_text.contains("deadline"),
+            "the real worker's refusal changed: {error_text}"
+        );
+    }
+    ensure!(
+        owner.cleanup_proved_for_test(),
+        "reloan preceded child exit + stdout EOF + reader join"
+    );
+    let claim = authority
+        .claim_c_query_child()
+        .ok_or_else(|| anyhow::anyhow!("retirement did not release the child claim"))?;
+    claim.release();
+    drop(owner);
+    ensure!(
+        native_state
+            .switching
+            .core()
+            .workspace_participant_count()?
+            == 0,
+        "the owner retained its workspace participant after retirement"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a normal-build worker binary; runs in the lifecycle lane"]
+fn native_worker_uses_a_candidate_at_exactly_the_per_revision_preflight_limit() -> Result<()> {
+    run_native_worker_candidate_at_preflight_boundary(PaddedDocument::Decision, 0)
+}
+
+#[test]
+#[ignore = "requires a normal-build worker binary; runs in the lifecycle lane"]
+fn native_worker_refuses_the_whole_graph_when_a_candidate_is_one_byte_over() -> Result<()> {
+    run_native_worker_candidate_at_preflight_boundary(PaddedDocument::Decision, 1)
+}
+
+// The same limit with the bytes in the stored envelope: A2 parses it from the
+// bytes SQLite holds, without a `String` copy, so the worker's arena holds one
+// copy of it, not two.
+#[test]
+#[ignore = "requires a normal-build worker binary; runs in the lifecycle lane"]
+fn native_worker_uses_a_candidate_whose_envelope_fills_the_per_revision_preflight_limit(
+) -> Result<()> {
+    run_native_worker_candidate_at_preflight_boundary(PaddedDocument::Envelope, 0)
+}
+
+// One byte more in the stored envelope refuses the whole query, as it does for
+// the approval's bytes: the worker reaches READY on the registration, and the
+// query is refused as a whole with no partial Graph.
+#[test]
+#[ignore = "requires a normal-build worker binary; runs in the lifecycle lane"]
+fn native_worker_refuses_the_whole_graph_when_a_candidate_envelope_is_one_byte_over() -> Result<()>
+{
+    run_native_worker_candidate_at_preflight_boundary(PaddedDocument::Envelope, 1)
+}
+
+// G-3 (RB-4): a busy database ends a query at once as an unavailable response
+// on both reader paths: no partial Graph, a return in under a second, and a
+// normal answer again once the lock is released.
+//
+// How SQLITE_BUSY is injected, and what that covers. A WAL reader never waits
+// on another connection's write lock, and an EXCLUSIVE-locking-mode holder
+// cannot be created while reader connections are open, so this fixture
+// switches the database to the rollback journal (journal_mode=DELETE). There a
+// second connection's BEGIN EXCLUSIVE makes readers return SQLITE_BUSY at once.
+// Not covered: busy causes that exist only in WAL (recovery, SQLite's internal
+// WAL retries). The ordinary reader is checked against its own busy timeout of
+// 0. The worker path runs under the production maintenance scope, which sets
+// the busy timeout to 0 itself, so it checks that production setting rather
+// than the borrowed connection's own. The 1 s bound (BUSY_WAIT_BOUND) detects a
+// timeout of about 0.5 s or more.
+#[test]
+fn busy_database_refuses_both_reader_paths_without_waiting() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.authority.db().with_conn(|conn| {
+        let mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
+        anyhow::ensure!(mode == "delete", "journal mode is {mode}");
+        Ok(())
+    })?;
+    let mut ordinary = fixture.registered_reader()?;
+    let mut worker = fixture.worker_reader()?;
+    assert_eq!(query(&mut ordinary, "nir1-alice")?.status, "available");
+    assert_eq!(worker_query(&mut worker, "nir1-alice")?.status, "available");
+
+    let path = fixture.authority.path().join("grimodex.db");
+    let writer = Connection::open(&path)?;
+    writer.busy_timeout(Duration::ZERO)?;
+    writer.execute_batch("BEGIN EXCLUSIVE")?;
+    let probe = Connection::open(&path)?;
+    probe.busy_timeout(Duration::ZERO)?;
+    let busy = probe
+        .query_row("SELECT COUNT(*) FROM codex_entries", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .expect_err("another connection's write lock must make readers busy");
+    assert!(
+        matches!(
+            busy.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        ),
+        "{busy}"
+    );
+    drop(probe);
+
+    let started = Instant::now();
+    let response = query(&mut ordinary, "nir1-alice")?;
+    let elapsed = started.elapsed();
+    assert_refused_without_graph(&response);
+    assert!(
+        elapsed < BUSY_WAIT_BOUND,
+        "the ordinary reader waited {elapsed:?} on a busy database"
+    );
+
+    let started = Instant::now();
+    let response = worker_query(&mut worker, "nir1-alice")?;
+    let elapsed = started.elapsed();
+    assert_refused_without_graph(&response);
+    assert!(
+        elapsed < BUSY_WAIT_BOUND,
+        "the worker reader waited {elapsed:?} on a busy database"
+    );
+
+    writer.execute_batch("ROLLBACK")?;
+    drop(writer);
+    assert_eq!(query(&mut ordinary, "nir1-alice")?.status, "available");
+    assert_eq!(worker_query(&mut worker, "nir1-alice")?.status, "available");
+    Ok(())
+}
+
+// G-4 (RB-8): an unknown seed, and a seed that exists only in another project,
+// are refused as `seed-not-found` on both reader paths. A registered seed still
+// answers afterwards.
+#[test]
+fn unknown_and_foreign_seeds_are_refused_as_seed_not_found_on_both_reader_paths() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.authority.db().with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO projects (id) VALUES ('nir1-foreign-project')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO codex_entries (id, project_id, type, name, summary, updated_at)
+             VALUES ('nir1-foreign', 'nir1-foreign-project', 'character',
+                     'nir1-foreign', 'nir1-foreign', '2026-09-12T00:00:00Z')",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let mut ordinary = fixture.registered_reader()?;
+    assert_unavailable(&query(&mut ordinary, "nir1-missing")?, "seed-not-found");
+    assert_unavailable(&query(&mut ordinary, "nir1-foreign")?, "seed-not-found");
+    let mut worker = fixture.worker_reader()?;
+    assert_unavailable(
+        &worker_query(&mut worker, "nir1-missing")?,
+        "seed-not-found",
+    );
+    assert_unavailable(
+        &worker_query(&mut worker, "nir1-foreign")?,
+        "seed-not-found",
+    );
+    assert_eq!(worker_query(&mut worker, "nir1-alice")?.status, "available");
+    Ok(())
+}
+
+// G-4 (RB-8): proposal/5's two-hop limit. From alice, the third hop (dave) is
+// never reached; from bob, dave is exactly two hops away and is admitted. The
+// ordinary reader checks the traversal logic; the worker-shaped reader repeats it
+// on the production worker configuration (`worker_query`: the maintenance owner
+// and the production SQL step budget), so the multi-hop walk also runs under the
+// worker's stop and progress control. The fixture is one approved Revision and
+// fits the production step budget.
+#[test]
+fn two_hop_limit_stops_before_a_third_hop() -> Result<()> {
+    let fixture = Fixture::with_graph(&GraphPlan {
+        entities: vec!["nir1-carol".into(), "nir1-dave".into()],
+        relations: vec![
+            (
+                "nir1-edge-bc".into(),
+                "nir1-bob".into(),
+                "nir1-carol".into(),
+            ),
+            (
+                "nir1-edge-cd".into(),
+                "nir1-carol".into(),
+                "nir1-dave".into(),
+            ),
+        ],
+    })?;
+    let from_alice_hops = BTreeMap::from([
+        ("nir1-alice".to_owned(), 0),
+        ("nir1-bob".to_owned(), 1),
+        ("nir1-carol".to_owned(), 2),
+    ]);
+    let mut reader = fixture.registered_reader()?;
+
+    let from_alice = query(&mut reader, "nir1-alice")?;
+    assert_eq!(from_alice.status, "available", "{:?}", from_alice.reason);
+    let graph = from_alice.graph.unwrap();
+    assert_eq!(hop_map(&graph), from_alice_hops);
+    assert_eq!(edge_ids(&graph), vec!["nir1-edge", "nir1-edge-bc"]);
+
+    let from_bob = query(&mut reader, "nir1-bob")?;
+    assert_eq!(from_bob.status, "available", "{:?}", from_bob.reason);
+    assert_eq!(hop_map(&from_bob.graph.unwrap()).get("nir1-dave"), Some(&2));
+
+    let mut worker = fixture.worker_reader()?;
+    let worker_from_alice = worker_query(&mut worker, "nir1-alice")?;
+    assert_eq!(
+        worker_from_alice.status, "available",
+        "{:?}",
+        worker_from_alice.reason
+    );
+    let worker_graph = worker_from_alice.graph.unwrap();
+    assert_eq!(hop_map(&worker_graph), from_alice_hops);
+    assert_eq!(edge_ids(&worker_graph), vec!["nir1-edge", "nir1-edge-bc"]);
+
+    let worker_from_bob = worker_query(&mut worker, "nir1-bob")?;
+    assert_eq!(
+        worker_from_bob.status, "available",
+        "{:?}",
+        worker_from_bob.reason
+    );
+    assert_eq!(
+        hop_map(&worker_from_bob.graph.unwrap()).get("nir1-dave"),
+        Some(&2)
+    );
+    Ok(())
+}
+
+// G-4 (RB-8, proposal/7): the discovered-Entity limit is 50 including the seed
+// (it was 12). Fifty are admitted at the production budget. The fifty-first is
+// refused with no partial Graph (never the first fifty), at the production
+// budget and with the step cap uncapped, so it does not depend on the step cap.
+// The ordinary reader checks the limit's logic; the worker-shaped reader repeats
+// both cases on the production worker configuration (`worker_query`), where the
+// fifty-first is refused for a reason other than steps or the deadline. Both
+// fixtures are one approved Revision (50 Entities, 50 Evidence, 49 Relations and
+// the Revision itself are 150 of its 512 records).
+#[test]
+fn graph_entities_at_50_is_available() -> Result<()> {
+    assert_eq!(MAX_GRAPH_NODES, 50);
+    // alice and bob are always there: 48 more make fifty.
+    let fifty = Fixture::with_graph(&star_plan(MAX_GRAPH_NODES - 2))?;
+    let mut reader = fifty.registered_reader()?;
+    let response = query_large(&mut reader, "nir1-alice", QUERY_SQL_STEPS)?;
+    assert_eq!(response.status, "available", "{:?}", response.reason);
+    assert_eq!(response.graph.unwrap().nodes.len(), MAX_GRAPH_NODES);
+    let mut worker = fifty.worker_reader()?;
+    let response = worker_query_large(&mut worker, "nir1-alice")?;
+    assert_eq!(response.status, "available", "{:?}", response.reason);
+    assert_eq!(response.graph.unwrap().nodes.len(), MAX_GRAPH_NODES);
+    Ok(())
+}
+
+#[test]
+fn graph_entities_at_51_refuses_the_whole_graph() -> Result<()> {
+    let fifty_one = Fixture::with_graph(&star_plan(MAX_GRAPH_NODES - 1))?;
+    let mut reader = fifty_one.registered_reader()?;
+    assert_unavailable(
+        &query_large(&mut reader, "nir1-alice", UNCAPPED_SQL_STEPS)?,
+        "query-budget-or-validation-failed",
+    );
+    assert_unavailable(
+        &query_large(&mut reader, "nir1-alice", QUERY_SQL_STEPS)?,
+        "query-budget-or-validation-failed",
+    );
+    let mut worker = fifty_one.worker_reader()?;
+    assert_refused_within_budget(&worker_query_large(&mut worker, "nir1-alice")?);
+    Ok(())
+}
+
+/// A Graph of `edges` distinct edges between alice and bob. One Revision holds
+/// at most 507 Relations (its 512 records less alice, bob, their two Evidence
+/// and itself), so the rest is one Relation per further approved Revision.
+/// Distinct edges are counted per (Revision, edge), so these are all distinct.
+fn distinct_edges_fixture(edges: usize) -> Result<Fixture> {
+    const SEED_REVISION_RELATIONS: usize = 507;
+    let in_seed = edges.min(SEED_REVISION_RELATIONS);
+    // `nir1-edge` is one of the seed Revision's Relations.
+    let fixture = Fixture::with_graph(&parallel_plan(in_seed - 1))?;
+    for serial in 1..=(edges - in_seed) {
+        fixture.add_candidate_revision(serial, 0)?;
+    }
+    if edges > in_seed {
+        fixture.republish_graph_index()?;
+    }
+    Ok(fixture)
+}
+
+// G-4 (RB-8, proposal/7): the distinct-edge limit is 512 (it was 144). The 512th
+// distinct edge is admitted at the production step budget and the 513th refuses
+// the whole Graph with the worker's edge-limit reason; Entities stay at two, so
+// only the edge limit can bind. The worker-shaped reader is the production
+// configuration. The ordinary reader's own transient reserve (8 x the raw bytes
+// + 4 KiB per row) is over the 6,291,456 B ledger for a 507-Relation Revision
+// before the edge limit is reached, and it is not a product path, so the edge
+// limit is not probed on it.
+#[test]
+fn graph_edges_at_512_is_available() -> Result<()> {
+    assert_eq!(MAX_GRAPH_EDGES, 512);
+    let at_limit = distinct_edges_fixture(MAX_GRAPH_EDGES)?;
+    let mut worker = at_limit.worker_reader()?;
+    let response = worker_query_large(&mut worker, "nir1-alice")?;
+    assert_eq!(response.status, "available", "{:?}", response.reason);
+    let graph = response.graph.unwrap();
+    assert_eq!(graph.edges.len(), MAX_GRAPH_EDGES);
+    assert_eq!(graph.nodes.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn graph_edges_at_513_refuses_the_whole_graph() -> Result<()> {
+    let over_limit = distinct_edges_fixture(MAX_GRAPH_EDGES + 1)?;
+    let mut worker = over_limit.worker_reader()?;
+    let response = worker_query_large(&mut worker, "nir1-alice")?;
+    assert_refused_without_graph(&response);
+    assert_eq!(
+        response.reason.as_deref(),
+        Some("query-worker-work-edge-limit-pre-cleanup-work-failed-edge-limit")
+    );
+    Ok(())
+}
+
+// Pages are the query's second budget: 128 of at most 16 rows each (it was 32).
+// Records (2,048) and pages are not one limit. An Entity's reverse-index list of
+// c rows costs `c / 16 + 1` pages (the last, short or empty one included), and
+// every one of the 49 Entities around the seed that the traversal expands costs
+// at least one page of its own, however few rows it has. So a Graph of 50
+// Entities whose seed has a long list reaches 128 pages while the records are
+// still well inside 2,048. The decoys are rows of a kind no Graph reads, on the
+// seed's source key. When the page budget is exhausted the query still reads on
+// if nothing is left to read (the Scene pins here), and refuses the whole Graph
+// if there is: the 49th Entity's own row is what needs the 129th page.
+//
+// Candidate stage pages: 49 for the Entities around the seed, and for the seed
+// `c / 16 + 1`; at most 128, so the seed's list may be up to 16 x 79 - 1 rows.
+const PAGES_SEED_ROWS_AT_LIMIT: usize = 16 * (QUERY_MAX_PAGES - (MAX_GRAPH_NODES - 1)) - 1;
+
+fn pages_fixture(seed_rows: usize) -> Result<Fixture> {
+    let fixture = Fixture::with_graph(&star_plan(MAX_GRAPH_NODES - 2))?;
+    let stored = fixture.authority.with_conn(|conn| {
+        Ok(usize::try_from(conn.query_row(
+            "SELECT COUNT(*) FROM narrative_dependency_edges
+              WHERE project_id=?1 AND source_object_identity='codex:nir1-alice'",
+            [PROJECT],
+            |row| row.get::<_, i64>(0),
+        )?)?)
+    })?;
+    fixture.add_decoys(seed_rows - stored, "codex:nir1-alice")?;
+    Ok(fixture)
+}
+
+#[test]
+fn query_pages_at_128_is_available() -> Result<()> {
+    assert_eq!(QUERY_MAX_PAGES, 128);
+    let fixture = pages_fixture(PAGES_SEED_ROWS_AT_LIMIT)?;
+    let mut worker = fixture.worker_reader()?;
+    LAST_QUERY_PAGES.take();
+    LAST_QUERY_ROWS.take();
+    let response = worker_query_large(&mut worker, "nir1-alice")?;
+    assert_eq!(response.status, "available", "{:?}", response.reason);
+    assert_eq!(response.graph.unwrap().nodes.len(), MAX_GRAPH_NODES);
+    assert_eq!(LAST_QUERY_PAGES.take(), Some(QUERY_MAX_PAGES));
+    // Pages bind alone: a whole further page of records still fits.
+    let rows = LAST_QUERY_ROWS.take().expect("the query recorded its rows");
+    assert!(rows + 16 <= MAX_GRAPH_QUERY_RECORDS, "{rows} rows");
+    Ok(())
+}
+
+#[test]
+fn query_pages_at_129_refuses_the_whole_graph() -> Result<()> {
+    let fixture = pages_fixture(PAGES_SEED_ROWS_AT_LIMIT + 1)?;
+    let mut worker = fixture.worker_reader()?;
+    let response = worker_query_large(&mut worker, "nir1-alice")?;
+    assert_refused_without_graph(&response);
+    assert_eq!(
+        response.reason.as_deref(),
+        Some("query-worker-work-candidate-record-limit-pre-cleanup-work-failed-candidate-record-limit")
+    );
+    Ok(())
+}
+// ---------------------------------------------------------------------------
+// CQ-LIM-2: the worker's registration counts each Revision's A2 admission bytes
+// (the scalar lengths of payload, envelope and metadata, no JSON function)
+// before it parses or loads that Revision into Q. An approved Revision over the
+// per-Revision preflight (2,097,152 B) ends the registration with a typed
+// refusal before READY. It is the fail-safe of proposal/7 "P7 案 4": a Revision
+// that is not loaded cannot contribute to the roster whose digest the stored
+// index is checked against, so the registration cannot be proven without it
+// (cq-lim-decisions.md, DR-CQL-4).
+// ---------------------------------------------------------------------------
+
+/// The registration's limit on a Revision's A2 admission bytes.
+const REGISTRATION_A2_LIMIT: usize = PER_REVISION_PREFLIGHT_BYTES;
+
+/// The writer's counted bytes of R2-5's payload-shaped Revision whose A2
+/// admission is 2,034,294 B (just under the preflight), and one whose A2 is over
+/// the limit and whose registration peak (about 5.8 times its A2) is past what
+/// the worker's Q holds.
+const PAYLOAD_SHAPED_COUNTED_BYTES: usize = 600_000;
+const PAYLOAD_SHAPED_OVER_COUNTED_BYTES: usize = 1_000_000;
+
+impl Fixture {
+    /// The A2 admission bytes the worker's registration counts for `revision`:
+    /// the three scalar lengths of the C-query preflight's first query. They are
+    /// a subset of the preflight's admission (which adds the related rows), so a
+    /// Revision over this count is over the preflight as well.
+    fn registration_a2_bytes(&self, revision: &str) -> Result<usize> {
+        use crate::narrative_extraction::nir1_entity_relation::{
+            NIR1_ENTITY_RELATION_REVIEW_SURFACE_PATH, NIR1_ENTITY_RELATION_SET_KIND,
+        };
+        self.authority.with_conn(|conn| {
+            let (payload, envelope, metadata): (i64, i64, i64) = conn.query_row(
+                super::input::LENGTH_SQL,
+                params![
+                    revision,
+                    PROJECT,
+                    NIR1_ENTITY_RELATION_SET_KIND,
+                    NIR1_ENTITY_RELATION_REVIEW_SURFACE_PATH
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            Ok(usize::try_from(payload + envelope + metadata)?)
+        })
+    }
+
+    /// Decision padding that makes a candidate's registration count exactly
+    /// `target` (one padding byte is one counted byte).
+    fn registration_padding_for(target: usize) -> Result<usize> {
+        let calibration = Self::new()?;
+        let probe = calibration.add_candidate_revision(1, 0)?;
+        let base = calibration.registration_a2_bytes(&probe)?;
+        let grown = calibration.add_candidate_revision(2, 1000)?;
+        ensure!(
+            calibration.registration_a2_bytes(&grown)? - base == 1000,
+            "one decision byte must add exactly one counted byte"
+        );
+        target
+            .checked_sub(base)
+            .ok_or_else(|| anyhow::anyhow!("target is below the base count"))
+    }
+
+    /// A worker reader prepared as the worker binary prepares it, before it
+    /// registers.
+    fn open_worker_reader(&self) -> Result<Nir1GraphReader> {
+        self.authority.db().with_conn(|conn| {
+            conn.busy_timeout(Duration::ZERO)?;
+            conn.execute_batch(
+                "PRAGMA temp_store=MEMORY; PRAGMA cache_size=-128; PRAGMA mmap_size=0;",
+            )?;
+            conn.execute_batch("PRAGMA query_only=ON")?;
+            Ok(())
+        })?;
+        Nir1GraphReader::open_for_worker(
+            Arc::clone(&self.authority),
+            self.lifecycle.begin_workspace_participant()?,
+        )
+    }
+
+    /// One more approved typed Revision for the seed Entities whose payload is
+    /// padded through the typed writer (an evidence identifier no Relation
+    /// references), so that the writer counts `counted_bytes`. The padding is
+    /// split by the writer's copies across the payload, the envelope and the
+    /// approval, which makes the Revision's A2 admission about three times as
+    /// large (R2-5's payload shape).
+    fn add_payload_shaped_candidate(&self, serial: usize, counted_bytes: usize) -> Result<String> {
+        let db = self.authority.db();
+        let template = request(db).bundle;
+        let base = writer_input_bytes(&bounded_writer_bundle(&template, 507, 0));
+        let mut payload = request(db);
+        payload.proposal_key = format!("nir1:review:payload-{serial:04}");
+        payload.bundle = bounded_writer_bundle(
+            &template,
+            507,
+            counted_bytes
+                .checked_sub(base)
+                .ok_or_else(|| anyhow::anyhow!("target is below the base count"))?,
+        );
+        seed_scope_edits(&mut payload.bundle);
+        crate::narrative_extraction::nir1_entity_relation::tests::rebind_scope_tokens(
+            db,
+            &mut payload,
+        )?;
+        let created = create_nir1_entity_relation_revision(db, payload)?;
+        approve_typed_revision(db, "nir1-run", &created)?;
+        Ok(created["revisionId"].as_str().unwrap().to_owned())
+    }
+}
+
+/// The registration refusal an error carries, if it is that one.
+fn registration_input_limit(error: &anyhow::Error) -> Option<usize> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<Nir1GraphRegistrationRevisionInputLimit>())
+        .map(|refusal| refusal.limit)
+}
+
+// B7 (in-process): an approved Revision of exactly the limit registers, and the
+// preflight still refuses the whole query that reaches it (its admission adds
+// the related rows to the counted bytes). One byte more ends the registration
+// before READY with the typed refusal, for the ordinary reader and the worker's.
+#[test]
+fn registration_admits_an_approved_revision_at_exactly_the_a2_registration_limit() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let candidate = fixture
+        .add_candidate_revision(1, Fixture::registration_padding_for(REGISTRATION_A2_LIMIT)?)?;
+    assert_eq!(
+        fixture.registration_a2_bytes(&candidate)?,
+        REGISTRATION_A2_LIMIT
+    );
+    fixture.republish_graph_index()?;
+    let mut reader = fixture.worker_reader()?;
+    // The Revision registered; the query that reaches it is refused as a whole by
+    // the unchanged per-Revision preflight.
+    assert_refused_within_budget(&worker_query(&mut reader, "nir1-alice")?);
+    Ok(())
+}
+
+#[test]
+fn registration_refuses_an_approved_revision_one_byte_over_the_a2_registration_limit() -> Result<()>
+{
+    let fixture = Fixture::new()?;
+    let mut baseline = fixture.registered_reader()?;
+    assert_eq!(query(&mut baseline, "nir1-alice")?.status, "available");
+
+    let candidate = fixture.add_candidate_revision(
+        1,
+        Fixture::registration_padding_for(REGISTRATION_A2_LIMIT + 1)?,
+    )?;
+    assert_eq!(
+        fixture.registration_a2_bytes(&candidate)?,
+        REGISTRATION_A2_LIMIT + 1
+    );
+    // B is unchanged: it builds and publishes with the Revision (it admits a
+    // component up to 6 MiB), and its complete-registration check passes.
+    fixture.republish_graph_index()?;
+    assert!(fixture.authority.with_read_transaction(|conn| {
+        crate::narrative_extraction::nir1_entity_relation_index::is_complete_registered(
+            conn,
+            PROJECT,
+            crate::narrative_extraction::nir1_entity_relation_index::INDEX_KEY,
+        )
+    })?);
+
+    // The worker's registration ends with the typed refusal.
+    let mut worker = fixture.open_worker_reader()?;
+    let error = worker
+        .register_with_worker_maintenance(PROJECT, || true)
+        .expect_err("a Revision over the limit must not register");
+    assert_eq!(
+        registration_input_limit(&error),
+        Some(REGISTRATION_A2_LIMIT),
+        "{error:#}"
+    );
+    // So does the ordinary reader's, which shares the registration.
+    let mut ordinary = fixture.reader()?;
+    let error = ordinary
+        .register_with_control(PROJECT, &mut RegistrationOwner)
+        .expect_err("a Revision over the limit must not register");
+    assert_eq!(
+        registration_input_limit(&error),
+        Some(REGISTRATION_A2_LIMIT)
+    );
+    // A reader that did not register answers no query.
+    assert_refused_without_graph(&worker_query(&mut worker, "nir1-alice")?);
+    Ok(())
+}
+
+// A Revision that is not approved is never part of a roster, whatever its size:
+// the registration skips it before any of it is parsed, as B's component guard
+// does, so it neither refuses nor loads it. A query that reaches it is still
+// refused as a whole by the preflight, which charges every candidate it reads
+// (ineligible ones included) before it knows the Revision is not approved.
+#[test]
+fn registration_skips_a_revision_that_is_not_approved_whatever_its_size() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let db = fixture.authority.db();
+    let mut payload = request(db);
+    payload.proposal_key = "nir1:review:rejected-0001".into();
+    seed_scope_edits(&mut payload.bundle);
+    crate::narrative_extraction::nir1_entity_relation::tests::rebind_scope_tokens(
+        db,
+        &mut payload,
+    )?;
+    let created = create_nir1_entity_relation_revision(db, payload)?;
+    let revision = created["revisionId"].as_str().unwrap().to_owned();
+    narrative_extraction_append_human_decision(
+        db,
+        AppendDecisionPayload {
+            run_id: "nir1-run".into(),
+            project_id: PROJECT.into(),
+            proposal_id: created["proposalId"].as_str().unwrap().into(),
+            revision_id: revision.clone(),
+            decision: "rejected".into(),
+            decision_json: Some(serde_json::json!({
+                "pad": "p".repeat(REGISTRATION_A2_LIMIT + 4096)
+            })),
+            created_by: Some("renderer-reviewer".into()),
+        },
+    )?;
+    assert!(fixture.registration_a2_bytes(&revision)? > REGISTRATION_A2_LIMIT);
+    fixture.republish_graph_index()?;
+    // Registration admits the project: the oversized rejection is not loaded.
+    let mut reader = fixture.worker_reader()?;
+    assert_refused_within_budget(&worker_query(&mut reader, "nir1-alice")?);
+    Ok(())
+}
+
+// B2 (in-process): a payload-shaped Revision (R2-5: the writer's long string, A2
+// about three times the padding) just under the preflight registers and is an
+// ordinary Graph contribution. The registration and the preflight both admit it.
+// The real worker binary runs the same construction in the lifecycle lane
+// (`native_worker_uses_a_payload_shaped_revision_near_the_preflight_limit`).
+#[test]
+fn worker_query_admits_a_payload_shaped_revision_near_the_preflight_limit() -> Result<()> {
+    let fixture = Fixture::with_payload_shape(PAYLOAD_SHAPED_COUNTED_BYTES)?;
+    let admitted = fixture.a2_admission(&fixture.revision)?;
+    assert!(
+        (2_000_000..=PER_REVISION_PREFLIGHT_BYTES).contains(&admitted),
+        "R2-5's 2,034,294 B shape: {admitted}"
+    );
+    assert!(fixture.registration_a2_bytes(&fixture.revision)? <= admitted);
+    let mut reader = fixture.worker_reader()?;
+    let response = worker_query_large(&mut reader, "nir1-alice")?;
+    assert_eq!(response.status, "available", "{:?}", response.reason);
+    let graph = response
+        .graph
+        .expect("an available response carries the Graph");
+    assert!(graph
+        .edges
+        .iter()
+        .any(|edge| edge.binding.revision_id == fixture.revision));
+    Ok(())
+}
+
+// B7 (in-process), the payload shape over the limit: the same construction with
+// the writer counting more is refused by the registration, which counts its A2
+// admission before the JSON functions that reach a registration's peak of about
+// 5.8 times that (R2-5).
+#[test]
+fn registration_refuses_a_payload_shaped_revision_over_the_a2_registration_limit() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let candidate = fixture.add_payload_shaped_candidate(1, PAYLOAD_SHAPED_OVER_COUNTED_BYTES)?;
+    assert!(fixture.registration_a2_bytes(&candidate)? > REGISTRATION_A2_LIMIT);
+    fixture.republish_graph_index()?;
+    let mut worker = fixture.open_worker_reader()?;
+    let error = worker
+        .register_with_worker_maintenance(PROJECT, || true)
+        .expect_err("a payload-shaped Revision over the limit must not register");
+    assert_eq!(
+        registration_input_limit(&error),
+        Some(REGISTRATION_A2_LIMIT)
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// CQ-LIM-2: the real worker binary (Q 16 MiB, Native area 3 MiB) over a project.
+// ---------------------------------------------------------------------------
+
+/// Run `body` over a Native owner for the real worker binary on `fixture`'s
+/// database, then prove the owner's cleanup: child exit, stdout EOF and reader
+/// join before the claim is released, and no participant left behind.
+fn with_real_worker(
+    fixture: &Fixture,
+    body: impl FnOnce(&mut super::c_query_worker::CQueryWorkerOwner) -> Result<()>,
+) -> Result<()> {
+    let worker_path = PathBuf::from(
+        std::env::var_os("NIR1_C_QUERY_WORKER_BIN")
+            .ok_or_else(|| anyhow::anyhow!("NIR1_C_QUERY_WORKER_BIN missing"))?,
+    );
+    let authority = Arc::clone(&fixture.authority);
+    let native_state = WorkspaceState {
+        inner: Mutex::new(Some(ActiveWorkspace::new(Arc::clone(&authority)))),
+        safe_mode: crate::recovery::SafeModeState::default(),
+        switching: WorkspaceLifecycleCompatibilityView::new(false),
+        open_lock: Mutex::new(Default::default()),
+    };
+    native_state.switching.core().set_ready(
+        LiveBinding::new(
+            authority.path().to_string_lossy(),
+            format!("test-workspace:{}", authority.identity()),
+            authority.identity(),
+            0,
+        )
+        .with_main_database_file_identity(authority.main_database_file_identity()?),
+    )?;
+    let mut owner = super::c_query_worker::CQueryWorkerOwner::new(
+        active_workspace_snapshot(&native_state)?,
+        worker_path,
+    );
+    body(&mut owner)?;
+    ensure!(
+        owner.cleanup_proved_for_test(),
+        "the owner returned before child exit, stdout EOF and reader join"
+    );
+    let claim = authority
+        .claim_c_query_child()
+        .ok_or_else(|| anyhow::anyhow!("retirement did not release the child claim"))?;
+    claim.release();
+    drop(owner);
+    ensure!(
+        native_state
+            .switching
+            .core()
+            .workspace_participant_count()?
+            == 0,
+        "the owner retained its workspace participant after retirement"
+    );
+    Ok(())
+}
+
+/// The worker must not reach READY, and must say why with the registration
+/// refusal's closed marker: it ended with exit 1 (the marker is written by the
+/// startup path that returns `ExitCode::FAILURE`; a signal writes nothing), and
+/// the registration did not run out of memory (no NOMEM marker).
+fn run_native_worker_refuses_registration_of_a_revision_over_the_limit(
+    fixture: &Fixture,
+) -> Result<()> {
+    with_real_worker(fixture, |owner| {
+        let error = owner
+            .prepare(PROJECT)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("a Revision over the limit reached READY"))?;
+        let text = format!("{error:#}");
+        ensure!(
+            text.contains("NIR1_GRAPH_WORKER_EXIT_BEFORE_READY")
+                && text.contains("NIR1_C_QUERY_STARTUP_REGISTRATION_REVISION_INPUT_LIMIT"),
+            "the worker's refusal changed: {text}"
+        );
+        ensure!(
+            !text.to_ascii_lowercase().contains("nomem"),
+            "the registration ran out of memory: {text}"
+        );
+        ensure!(
+            super::c_query_worker::classify_c_query_failure(&error)
+                == super::c_query_worker::CQueryFailure::StartupRegistrationRefused,
+            "the refusal is not the closed registration refusal: {text}"
+        );
+        Ok(())
+    })
+}
+
+// B7 (real worker): an approved Revision one byte over the A2 registration limit
+// (counted in the approval's bytes, so the same counted bytes as the in-process
+// test) ends the worker's registration before READY with the typed refusal.
+#[test]
+#[ignore = "requires a normal-build worker binary; runs in the lifecycle lane"]
+fn native_worker_registration_does_not_load_a_revision_over_the_preflight_limit() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.add_candidate_revision(
+        1,
+        Fixture::registration_padding_for(REGISTRATION_A2_LIMIT + 1)?,
+    )?;
+    fixture.republish_graph_index()?;
+    run_native_worker_refuses_registration_of_a_revision_over_the_limit(&fixture)
+}
+
+// B7 (real worker), the payload shape: R2-5's shape past the limit needs a
+// registration peak of about 5.8 times its A2 (more than the 16 MiB Q holds
+// from A2 of about 2.8 MB), which used to end the worker with a NOMEM. The
+// registration now counts the A2 admission first and refuses with the typed
+// refusal, not a NOMEM.
+#[test]
+#[ignore = "requires a normal-build worker binary; runs in the lifecycle lane"]
+fn native_worker_registration_refuses_a_payload_shaped_revision_before_it_runs_out_of_memory(
+) -> Result<()> {
+    let fixture = Fixture::new()?;
+    let candidate = fixture.add_payload_shaped_candidate(1, PAYLOAD_SHAPED_OVER_COUNTED_BYTES)?;
+    eprintln!(
+        "payload-shaped Revision over the limit: counted {PAYLOAD_SHAPED_OVER_COUNTED_BYTES} B, registration count {} B",
+        fixture.registration_a2_bytes(&candidate)?
+    );
+    ensure!(fixture.registration_a2_bytes(&candidate)? > REGISTRATION_A2_LIMIT);
+    fixture.republish_graph_index()?;
+    run_native_worker_refuses_registration_of_a_revision_over_the_limit(&fixture)
+}
+
+// B2 (real worker): R2-5's payload shape just under the limit (A2 about
+// 2.03 MB, a registration peak of about 11.9 MB) reaches READY on Q 16 MiB, which
+// Q 8 MiB could not hold, and answers its query.
+#[test]
+#[ignore = "requires a normal-build worker binary; runs in the lifecycle lane"]
+fn native_worker_uses_a_payload_shaped_revision_near_the_preflight_limit() -> Result<()> {
+    let fixture = Fixture::with_payload_shape(PAYLOAD_SHAPED_COUNTED_BYTES)?;
+    eprintln!(
+        "payload-shaped seed Revision: counted {PAYLOAD_SHAPED_COUNTED_BYTES} B, A2 admission {} B",
+        fixture.a2_admission(&fixture.revision)?
+    );
+    with_real_worker(&fixture, |owner| {
+        owner.prepare(PROJECT)?;
+        let request = graph_request("nir1-alice");
+        let lease = owner.query_once(&request)?;
+        {
+            let frame = lease.frame()?;
+            let graph = *frame
+                .graph()
+                .ok_or_else(|| anyhow::anyhow!("the worker frame was unavailable"))?;
+            assert_eq!(graph.seed(), "nir1-alice");
+            assert_eq!((graph.node_count(), graph.edge_count()), (2, 1));
+        }
+        drop(lease);
+        Ok(())
+    })
+}
+
+// B4 (real worker): a project with several payload-shaped Revisions, each just
+// under the limit, reaches READY on Q 16 MiB. The registration reads one
+// Revision at a time and keeps only its roster in S, so the peak stays that of
+// one Revision. They are not reached by a query here (the candidates carry
+// other content than the seed), so the test is the registration's.
+#[test]
+#[ignore = "requires a normal-build worker binary; runs in the lifecycle lane"]
+fn native_worker_registers_multiple_payload_shaped_revisions() -> Result<()> {
+    let fixture = Fixture::with_payload_shape(PAYLOAD_SHAPED_COUNTED_BYTES)?;
+    for serial in 1..=2 {
+        let candidate =
+            fixture.add_payload_shaped_candidate(serial, PAYLOAD_SHAPED_COUNTED_BYTES)?;
+        ensure!(fixture.a2_admission(&candidate)? <= PER_REVISION_PREFLIGHT_BYTES);
+    }
+    fixture.republish_graph_index()?;
+    with_real_worker(&fixture, |owner| {
+        owner.prepare(PROJECT)?;
+        // The query that reaches the Revisions is a Graph of several Revisions
+        // of one Entity set; whether it is answered is the query's concern
+        // (their A2 sum is over the input ledger), not the registration's. The
+        // worker must have answered with a frame or a typed refusal, and exit.
+        let request = graph_request("nir1-alice");
+        match owner.query_once(&request) {
+            Ok(lease) => drop(lease),
+            // A refusal is typed: a deadline or a closed-set unavailable reason,
+            // never a crash or an unclassified failure.
+            Err(error) => {
+                let failure = super::c_query_worker::classify_c_query_failure(&error);
+                ensure!(
+                    matches!(
+                        failure,
+                        super::c_query_worker::CQueryFailure::Deadline
+                            | super::c_query_worker::CQueryFailure::Unavailable(_)
+                    ),
+                    "query after READY failed untyped ({failure:?}): {error:#}"
+                );
+                eprintln!("query after READY: {error:#}");
+            }
+        }
+        Ok(())
+    })
+}
+
+/// K25P2（2-pre）の後、Graph の本番の reader は本文の宣言の module を参照しない。
+/// 2b2 が `scene_body_declaration` を消すとき、本番のコードに残る依存が無いことを固定する
+/// （試験の file は 2b2 で付け替えるので対象外）。参照を足すと、ここで落ちる。
+#[test]
+fn production_graph_sources_do_not_reference_the_body_declaration_module() {
+    use std::path::{Path, PathBuf};
+    fn is_test_file(path: &Path) -> bool {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        name == "tests.rs"
+            || name.ends_with("_tests.rs")
+            || path.components().any(|c| c.as_os_str() == "tests")
+    }
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read nir1_graph dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") && !is_test_file(&path) {
+                out.push(path);
+            }
+        }
+    }
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/narrative_extraction");
+    let mut files = vec![base.join("nir1_graph.rs")];
+    collect(&base.join("nir1_graph"), &mut files);
+    assert!(files.len() > 5, "scanned {} files", files.len());
+    let offenders: Vec<String> = files
+        .iter()
+        .filter(|path| {
+            std::fs::read_to_string(path)
+                .expect("read source")
+                .contains("scene_body_declaration::")
+        })
+        .map(|path| path.strip_prefix(&base).unwrap_or(path).display().to_string())
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "production Graph sources reference scene_body_declaration: {offenders:?}"
+    );
 }

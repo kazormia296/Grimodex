@@ -1,5 +1,6 @@
-import { useEffect, useCallback } from "react";
+import { useEffect, useCallback, useRef } from "react";
 import type { Editor } from "@tiptap/core";
+import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
@@ -15,23 +16,55 @@ import {
 } from "@/features/agent-writes/autoAcceptGate";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
+import { documentKeyForEditor } from "@/features/editor/document/documentKey";
+import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import {
+  hasPendingOrFailedAutoSaveForDocument,
+  subscribeAutoSaveUnsavedState,
+} from "@/hooks/useAutoSave";
+import { useTabStore, type GroupIndex } from "@/features/editor/tabStore";
 import { debugLog, errorDetail } from "@/lib/debugLog";
+import {
+  isSceneDisplayedInBothGroups,
+  isSceneDisplayedInGroup,
+} from "./editorDocumentRegistry";
 import { useInlineAiStore } from "./inlineAiStore";
+import type { ProvidedTextOptions } from "./useInlineAiDiff";
 
 interface InlineAiDiffApi {
   showProvidedText: (
     text: string,
-    opts: {
-      mode: "insert" | "replace";
-      stagingId?: string;
-      originalRange?: { from: number; to: number };
-      insertPos?: number;
-      model?: string;
-    },
-  ) => void;
+    opts: ProvidedTextOptions,
+  ) => boolean | Promise<boolean>;
   accept: () => void;
   rejectOrAbort: () => void;
   getActiveStagingId: () => string | null;
+}
+
+export function proseStagingRecipient(
+  sceneId: string,
+  tabs: Parameters<typeof isSceneDisplayedInGroup>[2] & {
+    activeGroupIndex: GroupIndex;
+  },
+): GroupIndex | null {
+  const primary = isSceneDisplayedInGroup(sceneId, 0, tabs);
+  const secondary = isSceneDisplayedInGroup(sceneId, 1, tabs);
+  if (primary && secondary) return tabs.activeGroupIndex;
+  if (primary) return 0;
+  return secondary ? 1 : null;
+}
+
+/** 2 画面が同じ場面を出しているときだけ、受け取る画面を 1 つに絞る。 */
+function acceptsStaging(
+  sceneId: string,
+  groupIndex: GroupIndex | undefined,
+  tabs: Parameters<typeof proseStagingRecipient>[1],
+): boolean {
+  if (groupIndex === undefined) return true;
+  return (
+    !isSceneDisplayedInBothGroups(sceneId, tabs) ||
+    proseStagingRecipient(sceneId, tabs) === groupIndex
+  );
 }
 
 /**
@@ -59,10 +92,28 @@ export function useAgentProseStaging(
   editor: Editor | null,
   sceneId: string | null,
   diffApi: InlineAiDiffApi,
+  groupIndex?: GroupIndex,
 ) {
   const pending = useProseStagingStore((s) => s.pending);
   const clearPending = useProseStagingStore((s) => s.clear);
   const enqueue = useProseStagingStore((s) => s.enqueue);
+  const { showProvidedText } = diffApi;
+  const idle = useInlineAiStore((s) => s.status === "idle");
+  const failedAttempt = useRef<{
+    editor: Editor;
+    pending: NonNullable<typeof pending>;
+    doc: ProseMirrorNode;
+    unsaved: boolean;
+  } | null>(null);
+  const isSplit = useTabStore(
+    (s) =>
+      groupIndex !== undefined &&
+      sceneId !== null &&
+      isSceneDisplayedInBothGroups(sceneId, s),
+  );
+  const isRecipient = useTabStore(
+    (s) => sceneId !== null && acceptsStaging(sceneId, groupIndex, s),
+  );
 
   /**
    * シーンの最新 proposed 行を diff UI へ乗せる。mount 時と accept/reject
@@ -123,6 +174,13 @@ export function useAgentProseStaging(
       if (isCancelled?.() || !fresh || fresh.stagingId !== proposal.stagingId) {
         return;
       }
+      if (
+        useProseStagingStore.getState().pending?.stagingId ===
+          fresh.stagingId ||
+        useInlineAiStore.getState().stagingId === fresh.stagingId
+      ) {
+        return;
+      }
       enqueue(fresh);
     },
     [enqueue],
@@ -142,32 +200,130 @@ export function useAgentProseStaging(
   }, [sceneId, surfaceLatestProposal]);
 
   useEffect(() => {
-    if (!editor || !sceneId || !pending || pending.sceneId !== sceneId) return;
-    if (useInlineAiStore.getState().status !== "idle") return;
+    if (!editor || !sceneId || pending?.sceneId !== sceneId || !isRecipient) {
+      return;
+    }
+    if (!idle || useInlineAiStore.getState().status !== "idle") return;
 
     const { stagingId, text, mode, replaceFrom, replaceTo } = pending;
-    clearPending();
-
-    if (mode === "replace" && replaceFrom != null && replaceTo != null) {
-      diffApi.showProvidedText(text, {
-        mode: "replace",
-        stagingId,
-        originalRange: { from: replaceFrom, to: replaceTo },
-      });
+    const originalRange =
+      mode === "replace" && replaceFrom != null && replaceTo != null
+        ? { from: replaceFrom, to: replaceTo }
+        : null;
+    if (!isSplit) {
+      failedAttempt.current = null;
+      clearPending();
+      void showProvidedText(
+        text,
+        originalRange
+          ? { mode: "replace", stagingId, originalRange }
+          : {
+              mode: "insert",
+              stagingId,
+              insertPos:
+                mode === "insert"
+                  ? editor.state.selection.from
+                  : editor.state.doc.content.size,
+            },
+      );
       return;
     }
 
-    const insertPos =
-      mode === "insert"
-        ? editor.state.selection.from
-        : editor.state.doc.content.size;
-
-    diffApi.showProvidedText(text, {
-      mode: "insert",
-      stagingId,
-      insertPos,
-    });
-  }, [editor, sceneId, pending, clearPending, diffApi]);
+    const key = documentKeyForEditor("scene", sceneId);
+    const hasUnsaved = () =>
+      useEditorSessionStore.getState().isDocumentDirty(key) ||
+      hasPendingOrFailedAutoSaveForDocument(key);
+    let cancelled = false;
+    let attempting = false;
+    const isCurrent = () =>
+      !cancelled &&
+      !editor.isDestroyed &&
+      useProseStagingStore.getState().pending === pending &&
+      isSceneDisplayedInBothGroups(sceneId, useTabStore.getState()) &&
+      useTabStore.getState().activeGroupIndex === groupIndex;
+    const finish = (started: boolean) => {
+      attempting = false;
+      if (started && useProseStagingStore.getState().pending === pending) {
+        failedAttempt.current = null;
+        clearPending();
+      } else if (!started && originalRange) {
+        // 置換は座標で当てるので、本文が変わった後に出し直すと別の箇所を指す。
+        // ここで手放し、場面を開き直したときに読み直す。画面の切替や分割の
+        // 終わりでも出し直さない。
+        if (useProseStagingStore.getState().pending === pending) clearPending();
+      } else if (!started && isCurrent()) {
+        failedAttempt.current = {
+          editor,
+          pending,
+          doc: editor.state.doc,
+          unsaved: hasUnsaved(),
+        };
+      }
+    };
+    const tryShow = () => {
+      if (
+        attempting ||
+        !isCurrent() ||
+        useInlineAiStore.getState().status !== "idle"
+      ) {
+        return;
+      }
+      const failed = failedAttempt.current;
+      if (failed?.editor === editor && failed.pending === pending) {
+        const unsaved = hasUnsaved();
+        const recovered = failed.unsaved && !unsaved;
+        failed.unsaved = unsaved;
+        // 保存が失敗し続ける間は、打つたびに保存し直さない。
+        if (!recovered && (unsaved || editor.state.doc.eq(failed.doc))) return;
+      }
+      attempting = true;
+      const started = showProvidedText(
+        text,
+        originalRange
+          ? { mode: "replace", stagingId, isCurrent, originalRange }
+          : {
+              mode: "insert",
+              stagingId,
+              isCurrent,
+              appendAtEnd: mode !== "insert",
+            },
+      );
+      if (typeof started === "boolean") {
+        finish(started);
+      } else {
+        void started.then(finish).catch((error: unknown) => {
+          finish(false);
+          debugLog.warn(
+            "proseStaging",
+            "proposal の表示に失敗",
+            errorDetail(error),
+          );
+        });
+      }
+    };
+    // 保存・transaction の処理中に、別の保存や差分を開始しない。
+    const retry = () => queueMicrotask(tryShow);
+    editor.on("transaction", retry);
+    const unsubscribeDirty = useEditorSessionStore.subscribe(retry);
+    const unsubscribeAutoSave = subscribeAutoSaveUnsavedState(retry);
+    tryShow();
+    return () => {
+      cancelled = true;
+      editor.off("transaction", retry);
+      unsubscribeDirty();
+      unsubscribeAutoSave();
+    };
+  }, [
+    editor,
+    sceneId,
+    pending,
+    clearPending,
+    showProvidedText,
+    groupIndex,
+    idle,
+    isRecipient,
+    isSplit,
+  ]);
 
   // 単一スロット pending は同一シーン複数 blocked のうち 1 件しか保持
   // できない。accept/reject 完了後に次の proposed 行をチェーンで surface し、

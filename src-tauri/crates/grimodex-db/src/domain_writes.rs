@@ -40,6 +40,96 @@ fn event_timestamp(value: &str) -> i64 {
         .unwrap_or_else(|_| chrono::Utc::now().timestamp_millis())
 }
 
+/// Interprets a stored or declared `updated_at` as an instant. Accepts RFC 3339
+/// with any fractional precision (renderer `.000Z`, Native nanoseconds) and the
+/// legacy SQLite `YYYY-MM-DD HH:MM:SS[.fff]` form (UTC). String order is never
+/// used for comparison: `...05:00:00.000Z` sorts after `...05:00:00.000000001Z`
+/// lexically but is earlier in time.
+pub(crate) fn parse_updated_at_instant(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(value) {
+        return Some(parsed.with_timezone(&chrono::Utc));
+    }
+    for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
+        if let Ok(parsed) = chrono::NaiveDateTime::parse_from_str(value, format) {
+            return Some(parsed.and_utc());
+        }
+    }
+    None
+}
+
+/// Latest instant a caller-declared `updated_at` may name. It leaves a day of
+/// headroom below year 9999 so `current + 1ns` can never leave the range that
+/// `parse_updated_at_instant` reads back (chrono renders year 10000 as
+/// `+10000-...`, which no parser here accepts).
+const DECLARED_UPDATED_AT_CEILING: &str = "9999-12-30T00:00:00Z";
+
+/// Renders an instant in the Native `updated_at` form and proves that
+/// `parse_updated_at_instant` reads exactly that instant back. Fails closed
+/// otherwise: a value that cannot be interpreted would later impose no ordering
+/// and let the body Source token return to an earlier value.
+fn render_readable_updated_at(instant: chrono::DateTime<chrono::Utc>) -> anyhow::Result<String> {
+    let rendered = instant.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    if parse_updated_at_instant(&rendered) != Some(instant) {
+        anyhow::bail!("updatedAt '{rendered}' is outside the range this store can order");
+    }
+    Ok(rendered)
+}
+
+/// Returns an `updated_at` that is strictly later, as an instant, than
+/// `current`, for writers that rewrite a Scene row without advancing `version`.
+/// The Scene body Source token is `v{version}@{updated_at}`; it must never
+/// return to a value the row already held in this restore epoch.
+///
+/// - `declared = Some(value)`: `value` must be an interpretable timestamp not
+///   later than `DECLARED_UPDATED_AT_CEILING` (otherwise the write is refused).
+///   It is kept verbatim when it is strictly later than `current`; otherwise
+///   `current + 1ns` is written (never an error for an ordinary clock, so a
+///   clock that moved backwards cannot make a Scene uneditable).
+/// - `declared = None`: `max(now, current + 1ns)`.
+/// - Every value this function returns reads back through
+///   `parse_updated_at_instant`. When `current + 1ns` cannot be rendered in that
+///   form the write is refused (fail closed) rather than writing an
+///   uninterpretable string.
+/// - A `current` that cannot be interpreted (a legacy or foreign format) imposes
+///   no ordering; the declared value (or now) is written. That string can not
+///   repeat later because every value written from here on is interpretable.
+pub(crate) fn strictly_later_updated_at(
+    declared: Option<&str>,
+    current: &str,
+) -> anyhow::Result<String> {
+    let current_instant = parse_updated_at_instant(current);
+    let (candidate, verbatim) = match declared {
+        Some(value) => {
+            let instant = parse_updated_at_instant(value).ok_or_else(|| {
+                anyhow::anyhow!("updatedAt '{value}' is not an interpretable timestamp")
+            })?;
+            let ceiling = parse_updated_at_instant(DECLARED_UPDATED_AT_CEILING)
+                .expect("ceiling is an interpretable timestamp");
+            if instant > ceiling {
+                anyhow::bail!("updatedAt '{value}' is later than {DECLARED_UPDATED_AT_CEILING}");
+            }
+            (instant, Some(value))
+        }
+        None => (chrono::Utc::now(), None),
+    };
+    match current_instant {
+        None => verbatim.map_or_else(
+            || render_readable_updated_at(candidate),
+            |v| Ok(v.to_string()),
+        ),
+        Some(current_instant) if candidate > current_instant => verbatim.map_or_else(
+            || render_readable_updated_at(candidate),
+            |v| Ok(v.to_string()),
+        ),
+        Some(current_instant) => {
+            let next = current_instant
+                .checked_add_signed(chrono::Duration::nanoseconds(1))
+                .ok_or_else(|| anyhow::anyhow!("updatedAt overflow"))?;
+            render_readable_updated_at(next)
+        }
+    }
+}
+
 fn require_non_empty(value: &str, field: &str) -> anyhow::Result<()> {
     if value.is_empty() {
         anyhow::bail!("domain write {field} must not be empty");
@@ -759,7 +849,6 @@ fn apply_codex_rename_updates_in_tx(
         .collect::<anyhow::Result<Vec<_>>>()?;
     keyed_indices.sort_by(|left, right| left.0.cmp(&right.0));
     let mut aggregate_versions: HashMap<String, (i64, i64)> = HashMap::new();
-    let mut changed_scene_ids = BTreeSet::new();
     for (_, index) in keyed_indices {
         let update = &updates[index];
         let (object_key, change_kind, changed_paths) =
@@ -928,13 +1017,6 @@ fn apply_codex_rename_updates_in_tx(
                 update.ref_id, project_id, expected_version
             );
         }
-        if matches!(
-            update.kind.as_str(),
-            "scene-body" | "node-title" | "node-synopsis"
-        ) {
-            changed_scene_ids.insert(update.ref_id.clone());
-        }
-
         match update.kind.as_str() {
             "scene-body" => {
                 crate::narrative_extraction::record_human_field_write(
@@ -1046,17 +1128,10 @@ fn apply_codex_rename_updates_in_tx(
             text_impact: None,
         });
     }
-    // A rename of any scene-owned field changes the scene's retrieval source.
-    // Refresh each binding once after all fields for that scene have been
-    // applied, and carry the paired authority event in this same transaction
-    // so forward, undo, and redo cannot leave a stale scope token behind.
-    for scene_id in changed_scene_ids {
-        feed_events.push(
-            crate::narrative_extraction::refresh_scene_scope_source_token_in_tx(
-                conn, project_id, &scene_id, updated_at,
-            )?,
-        );
-    }
+    // A rename of a scene-owned field (body, title, synopsis) changes only the
+    // scene's body Source token (`version` is advanced above) and is carried by
+    // the `scene` feed events pushed in the loop. It does not touch the Scope
+    // generation, so no Scope binding refresh is made here (X1-2).
     Ok(CodexRenameApplyOutcome {
         versions,
         feed_events,
@@ -1420,6 +1495,20 @@ pub struct ProjectCreatePayload {
     pub target_readers: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// SDEF/1 R12: the only way a project starts with a Scene Scope default.
+    /// Absent (the evaluation harnesses, migration, generic import) means no
+    /// default. Omitted from serialization when absent so the idempotency
+    /// fingerprint of every request without it is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_scope_default: Option<ProjectSceneScopeDefaultInit>,
+}
+
+/// The closed set of project-creation defaults (SDEF/1 R12). Any other value
+/// is refused by deserialization; the renderer cannot carry a Scope value here.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum ProjectSceneScopeDefaultInit {
+    #[serde(rename = "main-line")]
+    MainLine,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1682,6 +1771,19 @@ pub fn project_create(db: &Database, payload: ProjectCreatePayload) -> anyhow::R
         // append so the epoch has an immutable creation-event lineage, and
         // before the idempotency receipt so the entire bootstrap is atomic.
         mint_c2zc_project_birth_epoch_in_tx(&tx, &payload.project_id, &payload.event_uid)?;
+        // SDEF/1 R12: the default is written in the project's own transaction,
+        // after the registry (with the main-line vocabulary, R13) and the project's
+        // own creation event, so `project.create` stays the project's first event.
+        if let Some(ProjectSceneScopeDefaultInit::MainLine) = payload.scene_scope_default {
+            crate::narrative_extraction::write_main_line_project_default_in_tx(
+                &tx,
+                &payload.project_id,
+                &payload.request_id,
+                &payload.session_id,
+                &format!("{}:scene-scope-default", payload.event_uid),
+                &payload.updated_at,
+            )?;
+        }
         let mut response = project;
         response
             .as_object_mut()
@@ -1978,7 +2080,8 @@ pub fn project_delete(db: &Database, payload: ProjectDeletePayload) -> anyhow::R
     // This permit is process-local coordination with the shared lifecycle
     // owner.  The durable running-Run check below remains mandatory because
     // another process may still hold a writer or recovery responsibility.
-    let lifecycle_namespace = crate::narrative_extraction::project_lifecycle_namespace_for_database(db)?;
+    let lifecycle_namespace =
+        crate::narrative_extraction::project_lifecycle_namespace_for_database(db)?;
     crate::narrative_extraction::try_reserve_project_destructive_permit_in_namespace(
         &lifecycle_namespace,
         &payload.project_id,
@@ -2231,7 +2334,7 @@ pub fn publish_scan_staging_project(
         conflict_marker: "SCAN_STAGING_PROJECT_PUBLISH_REQUEST_CONFLICT",
     };
 
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |tx| {
             if let Some(response) = load_idempotent_response(tx, &idempotency_request)? {
                 return Ok(response);
@@ -2392,6 +2495,247 @@ pub struct TreeNodeCreatePayload {
     pub canonical_payload: Option<Value>,
 }
 
+/// DR-UND-1: columns of a deleted tree node that `tree_node_create` does not
+/// write, restored by a delete's Undo. Nested under `restoreState` so an
+/// ordinary create cannot pass them by mistake and an unknown key is rejected
+/// (`deny_unknown_fields`) instead of silently dropped. `null` and a missing
+/// key both mean "leave the column as the INSERT wrote it" (the INSERT's
+/// defaults are NULL, `'none'` and `'exact'`, so a NULL day or minute needs no
+/// write).
+///
+/// The seven `chronicle*` keys are one group (the Scene's date range, with
+/// start, end and precision meaning something only together): either none of
+/// them is present or all three NOT NULL ones (`chronicleStartGranularity`,
+/// `chronicleEndGranularity`, `chroniclePrecision`) are, and the group is
+/// checked for shape (see `validate_chronicle_group`).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TreeNodeRestoreState {
+    #[serde(default)]
+    pub intent: Option<String>,
+    #[serde(default)]
+    pub story_time_order: Option<String>,
+    #[serde(default)]
+    pub story_time_label: Option<String>,
+    #[serde(default)]
+    pub pov_character_id: Option<String>,
+    #[serde(default)]
+    pub location_id: Option<String>,
+    #[serde(default)]
+    pub context_mode: Option<String>,
+    #[serde(default)]
+    pub aliases: Option<String>,
+    #[serde(default)]
+    pub excluded_aliases: Option<String>,
+    #[serde(default)]
+    pub unplaced_beats_doc: Option<String>,
+    #[serde(default)]
+    pub unplaced_beat_preview: Option<String>,
+    #[serde(default)]
+    pub placed_beat_preview: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub chronicle_start_time: Option<i64>,
+    #[serde(default)]
+    pub chronicle_start_minute: Option<i64>,
+    #[serde(default)]
+    pub chronicle_start_granularity: Option<String>,
+    #[serde(default)]
+    pub chronicle_end_time: Option<i64>,
+    #[serde(default)]
+    pub chronicle_end_minute: Option<i64>,
+    #[serde(default)]
+    pub chronicle_end_granularity: Option<String>,
+    #[serde(default)]
+    pub chronicle_precision: Option<String>,
+}
+
+/// Wire shape of `tree_node_create`: the unchanged payload plus the optional
+/// nested `restoreState`. The payload struct itself is not widened (it is built
+/// by name in many tests and lanes). `skip_serializing_if` keeps the request
+/// fingerprint of every create without `restoreState` byte-identical.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeNodeCreateWire {
+    #[serde(flatten)]
+    pub payload: TreeNodeCreatePayload,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_state: Option<TreeNodeRestoreState>,
+}
+
+/// `restoreState` wire key -> `tree_nodes` column, for the columns an Undo of a
+/// delete writes after the INSERT (`version`, `updated_at` and `char_count` are
+/// deliberately not restored: the Source token `v{version}@{updated_at}` must
+/// never return to an earlier value). Same names as `TREE_NODE_PATCH_COLUMNS`.
+pub(crate) const TREE_NODE_RESTORE_COLUMNS: [(&str, &str); 19] = [
+    ("intent", "intent"),
+    ("storyTimeOrder", "story_time_order"),
+    ("storyTimeLabel", "story_time_label"),
+    ("povCharacterId", "pov_character_id"),
+    ("locationId", "location_id"),
+    ("contextMode", "context_mode"),
+    ("aliases", "aliases"),
+    ("excludedAliases", "excluded_aliases"),
+    ("unplacedBeatsDoc", "unplaced_beats_doc"),
+    ("unplacedBeatPreview", "unplaced_beat_preview"),
+    ("placedBeatPreview", "placed_beat_preview"),
+    ("createdAt", "created_at"),
+    ("chronicleStartTime", "chronicle_start_time"),
+    ("chronicleStartMinute", "chronicle_start_minute"),
+    ("chronicleStartGranularity", "chronicle_start_granularity"),
+    ("chronicleEndTime", "chronicle_end_time"),
+    ("chronicleEndMinute", "chronicle_end_minute"),
+    ("chronicleEndGranularity", "chronicle_end_granularity"),
+    ("chroniclePrecision", "chronicle_precision"),
+];
+
+/// Largest magnitude a JavaScript number carries exactly (Main's
+/// `Number.isSafeInteger`); a day or minute beyond it never came from a row.
+const RESTORE_MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+impl TreeNodeRestoreState {
+    fn wire_values(&self) -> Vec<(&'static str, Option<Value>)> {
+        let text = |value: &Option<String>| value.clone().map(Value::String);
+        let number = |value: &Option<i64>| value.map(Value::from);
+        vec![
+            ("intent", text(&self.intent)),
+            ("storyTimeOrder", text(&self.story_time_order)),
+            ("storyTimeLabel", text(&self.story_time_label)),
+            ("povCharacterId", text(&self.pov_character_id)),
+            ("locationId", text(&self.location_id)),
+            ("contextMode", text(&self.context_mode)),
+            ("aliases", text(&self.aliases)),
+            ("excludedAliases", text(&self.excluded_aliases)),
+            ("unplacedBeatsDoc", text(&self.unplaced_beats_doc)),
+            ("unplacedBeatPreview", text(&self.unplaced_beat_preview)),
+            ("placedBeatPreview", text(&self.placed_beat_preview)),
+            ("createdAt", text(&self.created_at)),
+            ("chronicleStartTime", number(&self.chronicle_start_time)),
+            ("chronicleStartMinute", number(&self.chronicle_start_minute)),
+            (
+                "chronicleStartGranularity",
+                text(&self.chronicle_start_granularity),
+            ),
+            ("chronicleEndTime", number(&self.chronicle_end_time)),
+            ("chronicleEndMinute", number(&self.chronicle_end_minute)),
+            (
+                "chronicleEndGranularity",
+                text(&self.chronicle_end_granularity),
+            ),
+            ("chroniclePrecision", text(&self.chronicle_precision)),
+        ]
+    }
+
+    /// The Scene's date range as one group, checked for **shape** only: a day
+    /// or minute is a safe integer, a granularity and the precision are one of
+    /// the known words, and the three NOT NULL keys come together. The range's
+    /// *consistency* (an end before the start, a `time` without a day or a
+    /// minute) is deliberately not checked: an Undo puts back the row that
+    /// existed, and `tree_node_patch` writes those columns with no check at all
+    /// (so a legacy row can hold such a range); refusing it would stop the
+    /// Undo half way through a subtree. This is narrower than `tree_node_patch`
+    /// (which also takes any string as a granularity), so it widens nothing.
+    /// Nothing here looks at another row.
+    fn validate_chronicle_group(&self) -> anyhow::Result<()> {
+        let any = self.chronicle_start_time.is_some()
+            || self.chronicle_start_minute.is_some()
+            || self.chronicle_start_granularity.is_some()
+            || self.chronicle_end_time.is_some()
+            || self.chronicle_end_minute.is_some()
+            || self.chronicle_end_granularity.is_some()
+            || self.chronicle_precision.is_some();
+        if !any {
+            return Ok(());
+        }
+        let (Some(start_granularity), Some(end_granularity), Some(precision)) = (
+            self.chronicle_start_granularity.as_deref(),
+            self.chronicle_end_granularity.as_deref(),
+            self.chronicle_precision.as_deref(),
+        ) else {
+            anyhow::bail!(
+                "restoreState chronicle keys are one group: chronicleStartGranularity, chronicleEndGranularity and chroniclePrecision are required with any of them"
+            );
+        };
+        for (field, granularity) in [
+            ("chronicleStartGranularity", start_granularity),
+            ("chronicleEndGranularity", end_granularity),
+        ] {
+            anyhow::ensure!(
+                matches!(
+                    granularity,
+                    "none" | "season" | "year" | "month" | "day" | "time"
+                ),
+                "restoreState.{field} is not a supported granularity"
+            );
+        }
+        anyhow::ensure!(
+            matches!(precision, "exact" | "approx" | "unknown"),
+            "restoreState.chroniclePrecision must be exact, approx, or unknown"
+        );
+        for (field, value) in [
+            ("chronicleStartTime", self.chronicle_start_time),
+            ("chronicleStartMinute", self.chronicle_start_minute),
+            ("chronicleEndTime", self.chronicle_end_time),
+            ("chronicleEndMinute", self.chronicle_end_minute),
+        ] {
+            if let Some(value) = value {
+                anyhow::ensure!(
+                    value.unsigned_abs() <= RESTORE_MAX_SAFE_INTEGER as u64,
+                    "restoreState.{field} must be a safe integer"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Shape checks that do not need the database.
+    fn validate_shape(&self) -> anyhow::Result<()> {
+        self.validate_chronicle_group()?;
+        if let Some(mode) = self.context_mode.as_deref() {
+            anyhow::ensure!(
+                matches!(mode, "hidden" | "suppress" | "mentioned" | "always"),
+                "restoreState.contextMode must be hidden, suppress, mentioned, or always"
+            );
+        }
+        for (field, value) in [
+            ("aliases", self.aliases.as_deref()),
+            ("excludedAliases", self.excluded_aliases.as_deref()),
+        ] {
+            if let Some(value) = value {
+                let parsed: Value = serde_json::from_str(value).map_err(|_| {
+                    anyhow::anyhow!("restoreState.{field} must be a JSON array of strings")
+                })?;
+                anyhow::ensure!(
+                    parsed
+                        .as_array()
+                        .is_some_and(|items| items.iter().all(Value::is_string)),
+                    "restoreState.{field} must be a JSON array of strings"
+                );
+            }
+        }
+        if let Some(value) = self.unplaced_beats_doc.as_deref() {
+            let parsed: Value = serde_json::from_str(value).map_err(|_| {
+                anyhow::anyhow!("restoreState.unplacedBeatsDoc must be a JSON array")
+            })?;
+            anyhow::ensure!(
+                parsed.is_array(),
+                "restoreState.unplacedBeatsDoc must be a JSON array"
+            );
+        }
+        if let Some(value) = self.created_at.as_deref() {
+            // The store keeps whatever the column holds: RFC 3339 for rows the
+            // writers made, `YYYY-MM-DD HH:MM:SS` for rows SQLite defaulted.
+            anyhow::ensure!(
+                chrono::DateTime::parse_from_rfc3339(value).is_ok()
+                    || chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f").is_ok(),
+                "restoreState.createdAt must be a timestamp"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TreeNodeDeletePayload {
@@ -2540,11 +2884,76 @@ fn validate_tree_replay_target_in_tx(
             undo_journal_id
         );
     };
+    // The journal names the root of a delete (`entity_id`). An Undo re-creates the
+    // root and then every other node that delete removed, all under that one
+    // journal, so only `("create", Undo)` may also name a node the delete
+    // recorded (DR-UND-2). Redo, delete and patch stay bound to `entity_id`. The
+    // root is checked first, so re-creating it never reads the (large) record.
+    let bound = entity_kind == "tree_node"
+        && op_kind == expected_op_kind
+        && (entity_id == node_id
+            || (operation == "create"
+                && origin == NarrativeChangeOrigin::Undo
+                && recorded_subtree_contains(
+                    conn,
+                    project_id,
+                    undo_journal_id,
+                    &entity_id,
+                    node_id,
+                )?));
     anyhow::ensure!(
-        entity_kind == "tree_node" && entity_id == node_id && op_kind == expected_op_kind,
+        bound,
         "tree replay target does not match the named Undo Journal"
     );
     Ok(())
+}
+
+/// What a tree delete wrote into `undo_journal.before_json`
+/// (`{"rootId": ..., "nodes": [<row>, ...]}`): only the keys the binding reads.
+/// The rows carry whole Scene bodies, so every other key is skipped, not kept.
+#[derive(Deserialize)]
+struct RecordedTreeDelete {
+    #[serde(rename = "rootId")]
+    root_id: String,
+    nodes: Vec<RecordedTreeNode>,
+}
+
+#[derive(Deserialize)]
+struct RecordedTreeNode {
+    id: String,
+    #[serde(rename = "projectId")]
+    project_id: String,
+}
+
+/// Whether the delete named by `undo_journal_id` recorded `node_id` as one of the
+/// nodes it removed. Fails closed: a record that is missing, not JSON, of another
+/// shape, for another root, or holding a node of another project names nothing.
+fn recorded_subtree_contains(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    undo_journal_id: &str,
+    root_id: &str,
+    node_id: &str,
+) -> anyhow::Result<bool> {
+    let record = conn
+        .query_row(
+            "SELECT before_json FROM undo_journal WHERE id = ?1 AND project_id = ?2",
+            params![undo_journal_id, project_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(record) = record else {
+        return Ok(false);
+    };
+    let Ok(record) = serde_json::from_str::<RecordedTreeDelete>(&record) else {
+        return Ok(false);
+    };
+    Ok(record.root_id == root_id
+        && record
+            .nodes
+            .iter()
+            .any(|node| node.id == node_id && node.project_id == project_id))
 }
 
 fn tree_write_response(
@@ -2669,12 +3078,11 @@ fn select_tree_subtree(
         .collect()
 }
 
-fn live_scene_subtree_count(
-    conn: &rusqlite::Connection,
-    project_id: &str,
-    root_id: &str,
-) -> anyhow::Result<i64> {
-    let count = conn.query_row(
+/// Recursive walk over the subtree of `?1` in project `?2`. A Scene is live when
+/// neither it nor any node on the path from the root (inclusive) down to it is
+/// archived. Shared by the count and the id list so the two cannot disagree.
+macro_rules! live_scene_subtree_cte {
+    () => {
         "WITH RECURSIVE subtree(id, node_type, ancestor_live, path) AS (
            SELECT id,
                   node_type,
@@ -2691,14 +3099,76 @@ fn live_scene_subtree_count(
              JOIN subtree ON child.parent_id = subtree.id
             WHERE child.project_id = ?2
               AND instr(subtree.path, char(31) || child.id || char(31)) = 0
-         )
+         )"
+    };
+}
+
+fn live_scene_subtree_count(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    root_id: &str,
+) -> anyhow::Result<i64> {
+    let count = conn.query_row(
+        concat!(
+            live_scene_subtree_cte!(),
+            "
          SELECT COUNT(*)
            FROM subtree
-          WHERE node_type = 'scene' AND ancestor_live",
+          WHERE node_type = 'scene' AND ancestor_live"
+        ),
         params![root_id, project_id],
         |row| row.get::<_, i64>(0),
     )?;
     Ok(count)
+}
+
+/// The Scenes `live_scene_subtree_count` counts, in ascending id order. Like the
+/// count it looks only at the root and below, so a folder hidden under an
+/// archived ancestor can yield Scenes that are not live in the project; that
+/// only over-approximates (an extra Scope refresh), it never misses a Scene.
+fn live_scene_subtree_ids(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    root_id: &str,
+) -> anyhow::Result<Vec<String>> {
+    let mut statement = conn.prepare(concat!(
+        live_scene_subtree_cte!(),
+        "
+         SELECT id
+           FROM subtree
+          WHERE node_type = 'scene' AND ancestor_live
+          ORDER BY id"
+    ))?;
+    let ids = statement
+        .query_map(params![root_id, project_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids)
+}
+
+/// True when a tree node's placement or archive state differs between two
+/// snapshots: the fields that decide where the live Scenes below a folder sit
+/// in the project's Reading order.
+fn tree_node_scope_placement_changed(before: &Value, after: &Value) -> bool {
+    ["parentId", "sortOrder", "archivedAt"]
+        .into_iter()
+        .any(|field| before.get(field) != after.get(field))
+}
+
+/// True when a Scene's value for any field that decides its Scope differs
+/// between two snapshots: where it sits in the Reading order (`parentId`,
+/// `sortOrder`, `storyTimeOrder`), whether it is archived (`archivedAt`) and its
+/// POV (`povCharacterId`). Title, synopsis, status, labels, location, Chronicle
+/// range and body are deliberately not Scope fields.
+fn scene_scope_fields_changed(before: &Value, after: &Value) -> bool {
+    [
+        "parentId",
+        "sortOrder",
+        "storyTimeOrder",
+        "archivedAt",
+        "povCharacterId",
+    ]
+    .into_iter()
+    .any(|field| before.get(field) != after.get(field))
 }
 
 fn live_scene_subtree_count_from_snapshots(root_id: &str, snapshots: &[Value]) -> i64 {
@@ -2881,7 +3351,42 @@ fn append_tree_feed(
         .transaction_id)
 }
 
-fn tree_patch_path(key: &str) -> Option<&'static str> {
+/// The wire keys `tree_node_patch` accepts and the columns they write. Every
+/// key also has a feed path in `tree_patch_path`, so a patch cannot write a
+/// column that its feed event does not name (a test pins the one-to-one map;
+/// X1-5 classifies body-only transactions from those paths).
+pub(crate) const TREE_NODE_PATCH_COLUMNS: [(&str, &str); 28] = [
+    ("parentId", "parent_id"),
+    ("title", "title"),
+    ("synopsis", "synopsis"),
+    ("intent", "intent"),
+    ("sortOrder", "sort_order"),
+    ("storyTimeOrder", "story_time_order"),
+    ("storyTimeLabel", "story_time_label"),
+    ("povCharacterId", "pov_character_id"),
+    ("locationId", "location_id"),
+    ("chronicleStartTime", "chronicle_start_time"),
+    ("chronicleStartMinute", "chronicle_start_minute"),
+    ("chronicleStartGranularity", "chronicle_start_granularity"),
+    ("chronicleEndTime", "chronicle_end_time"),
+    ("chronicleEndMinute", "chronicle_end_minute"),
+    ("chronicleEndGranularity", "chronicle_end_granularity"),
+    ("chroniclePrecision", "chronicle_precision"),
+    ("status", "status"),
+    ("content", "content"),
+    ("unplacedBeatsDoc", "unplaced_beats_doc"),
+    ("charCount", "char_count"),
+    ("unplacedBeatPreview", "unplaced_beat_preview"),
+    ("placedBeatPreview", "placed_beat_preview"),
+    ("sourceUri", "source_uri"),
+    ("sourceMtime", "source_mtime"),
+    ("archivedAt", "archived_at"),
+    ("contextMode", "context_mode"),
+    ("aliases", "aliases"),
+    ("excludedAliases", "excluded_aliases"),
+];
+
+pub(crate) fn tree_patch_path(key: &str) -> Option<&'static str> {
     match key {
         "parentId" => Some("/parentId"),
         "title" => Some("/title"),
@@ -3019,6 +3524,68 @@ fn ensure_tree_codex_reference_in_project(
     Ok(())
 }
 
+/// Resolve a restored Codex reference. The same project keeps it; a Codex entry
+/// deleted while the node was gone becomes NULL (what the foreign key's
+/// `ON DELETE SET NULL` would have produced, and it must not leave the subtree
+/// half restored); another project's entry is refused.
+fn restored_codex_reference(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    field: &str,
+    entry_id: &str,
+) -> anyhow::Result<Value> {
+    let owner = conn
+        .query_row(
+            "SELECT project_id FROM codex_entries WHERE id = ?1",
+            params![entry_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    match owner {
+        None => Ok(Value::Null),
+        Some(owner) if owner == project_id => Ok(Value::String(entry_id.to_string())),
+        Some(_) => anyhow::bail!("restoreState.{field} is not in project '{project_id}'"),
+    }
+}
+
+fn restore_tree_node_state_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    node_id: &str,
+    restore_state: &TreeNodeRestoreState,
+) -> anyhow::Result<()> {
+    let mut assignments = Vec::new();
+    let mut params = Vec::new();
+    for (wire_name, value) in restore_state.wire_values() {
+        let Some(value) = value else { continue };
+        let (_, column) = TREE_NODE_RESTORE_COLUMNS
+            .iter()
+            .find(|(wire, _)| *wire == wire_name)
+            .ok_or_else(|| anyhow::anyhow!("restoreState key '{wire_name}' has no column"))?;
+        let bound = match (wire_name, value.as_str()) {
+            ("povCharacterId" | "locationId", Some(entry_id)) => {
+                restored_codex_reference(conn, project_id, wire_name, entry_id)?
+            }
+            _ => value,
+        };
+        assignments.push(format!("{column} = ?{}", params.len() + 1));
+        params.push(bound);
+    }
+    if assignments.is_empty() {
+        return Ok(());
+    }
+    let id_param = params.len() + 1;
+    params.push(Value::String(node_id.to_string()));
+    let project_param = params.len() + 1;
+    params.push(Value::String(project_id.to_string()));
+    let sql = format!(
+        "UPDATE tree_nodes SET {} WHERE id = ?{id_param} AND project_id = ?{project_param}",
+        assignments.join(", ")
+    );
+    Database::execute_with_conn(conn, &sql, &params, "run")?;
+    Ok(())
+}
+
 pub fn tree_node_create(db: &Database, payload: TreeNodeCreatePayload) -> anyhow::Result<Value> {
     tree_node_create_with_authority(db, payload, None)
 }
@@ -3028,6 +3595,38 @@ pub fn tree_node_create_with_authority(
     payload: TreeNodeCreatePayload,
     renderer_context: Option<RendererCanonicalWriteContext>,
 ) -> anyhow::Result<Value> {
+    tree_node_create_wire_with_authority(
+        db,
+        TreeNodeCreateWire {
+            payload,
+            restore_state: None,
+        },
+        renderer_context,
+    )
+}
+
+/// `tree_node_create` including the optional `restoreState` of a delete's Undo
+/// (DR-UND-1). Without `restoreState` this is exactly the plain create.
+pub fn tree_node_create_wire_with_authority(
+    db: &Database,
+    wire: TreeNodeCreateWire,
+    renderer_context: Option<RendererCanonicalWriteContext>,
+) -> anyhow::Result<Value> {
+    let request_hash = canonical_write_payload_fingerprint("tree_node_create", &wire)?;
+    let TreeNodeCreateWire {
+        payload,
+        restore_state,
+    } = wire;
+    if let Some(restore_state) = restore_state.as_ref() {
+        // Only the Undo of a delete may use it (that Undo Journal's op_kind is
+        // checked against the target below). Redo of a create, and every
+        // Human / Import / Restore / Migration create, cannot widen a create.
+        anyhow::ensure!(
+            payload.origin == NarrativeChangeOrigin::Undo,
+            "restoreState is only accepted for undo"
+        );
+        restore_state.validate_shape()?;
+    }
     for (value, field) in [
         (&payload.id, "id"),
         (&payload.project_id, "projectId"),
@@ -3080,7 +3679,6 @@ pub fn tree_node_create_with_authority(
             "tree node create undoJournalId does not match canonical authority context"
         );
     }
-    let request_hash = canonical_write_payload_fingerprint("tree_node_create", &payload)?;
     let idempotency_request = IdempotencyRequest {
         domain: "tree_node_create",
         request_id: Some(&payload.request_id),
@@ -3109,6 +3707,21 @@ pub fn tree_node_create_with_authority(
             &payload.id,
             "create",
         )?;
+        // SDEF/1 MD1: decided by Native after the origin and lineage checks,
+        // from the validated identity only (no renderer field).
+        let scene_scope_init = crate::narrative_extraction::scene_scope_init_for_create(
+            &crate::narrative_extraction::SceneCreateLineage {
+                origin: payload.origin,
+                original_transaction_id: payload.original_transaction_id.as_deref(),
+                undo_journal_id: payload.undo_journal_id.as_deref(),
+                authority_route: renderer_context
+                    .as_ref()
+                    .map(|context| context.authority_route.as_str()),
+                redo: false,
+                source_uri: payload.source_uri.as_deref(),
+                source_mtime: payload.source_mtime.as_deref(),
+            },
+        );
         if let Some(parent_id) = payload.parent_id.as_deref() {
             anyhow::ensure!(
                 parent_id != payload.id,
@@ -3149,12 +3762,18 @@ pub fn tree_node_create_with_authority(
             ],
             "run",
         )?;
+        // DR-UND-1: restore the columns the INSERT does not write, in this same
+        // transaction and before the Scope binding / Feed read the row.
+        if let Some(restore_state) = restore_state.as_ref() {
+            restore_tree_node_state_in_tx(&tx, &payload.project_id, &payload.id, restore_state)?;
+        }
         if payload.node_type == "scene" {
             crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
                 &tx,
                 &payload.project_id,
                 &payload.id,
                 &now,
+                scene_scope_init,
             )?;
         }
         let row = select_tree_node(&tx, &payload.project_id, &payload.id)?;
@@ -3531,36 +4150,7 @@ pub fn tree_node_patch_with_authority(
             "tree node patch undoJournalId does not match canonical authority context"
         );
     }
-    let columns = [
-        ("parentId", "parent_id"),
-        ("title", "title"),
-        ("synopsis", "synopsis"),
-        ("intent", "intent"),
-        ("sortOrder", "sort_order"),
-        ("storyTimeOrder", "story_time_order"),
-        ("storyTimeLabel", "story_time_label"),
-        ("povCharacterId", "pov_character_id"),
-        ("locationId", "location_id"),
-        ("chronicleStartTime", "chronicle_start_time"),
-        ("chronicleStartMinute", "chronicle_start_minute"),
-        ("chronicleStartGranularity", "chronicle_start_granularity"),
-        ("chronicleEndTime", "chronicle_end_time"),
-        ("chronicleEndMinute", "chronicle_end_minute"),
-        ("chronicleEndGranularity", "chronicle_end_granularity"),
-        ("chroniclePrecision", "chronicle_precision"),
-        ("status", "status"),
-        ("content", "content"),
-        ("unplacedBeatsDoc", "unplaced_beats_doc"),
-        ("charCount", "char_count"),
-        ("unplacedBeatPreview", "unplaced_beat_preview"),
-        ("placedBeatPreview", "placed_beat_preview"),
-        ("sourceUri", "source_uri"),
-        ("sourceMtime", "source_mtime"),
-        ("archivedAt", "archived_at"),
-        ("contextMode", "context_mode"),
-        ("aliases", "aliases"),
-        ("excludedAliases", "excluded_aliases"),
-    ];
+    let columns = TREE_NODE_PATCH_COLUMNS;
     let mut assignments = Vec::new();
     let mut params = Vec::new();
     for (wire_name, sql_name) in columns {
@@ -3616,7 +4206,8 @@ pub fn tree_node_patch_with_authority(
             "revision content restore requires a versioned content-only change event"
         );
     }
-    assignments.push(format!("updated_at = ?{}", params.len() + 1));
+    let updated_at_param_index = params.len();
+    assignments.push(format!("updated_at = ?{}", updated_at_param_index + 1));
     params.push(Value::String(payload.updated_at.clone()));
     if payload.bump_version {
         assignments.push("version = version + 1".to_string());
@@ -3656,11 +4247,6 @@ pub fn tree_node_patch_with_authority(
         payload_hash: &request_hash,
         conflict_marker: "TREE_NODE_PATCH_REQUEST_CONFLICT",
     };
-    let timestamp = payload
-        .change_event
-        .as_ref()
-        .map(|event| event.timestamp)
-        .unwrap_or_else(|| event_timestamp(&payload.updated_at));
     let source_domain = if is_restore {
         "content.restore"
     } else if payload.change_event.is_some() {
@@ -3668,7 +4254,7 @@ pub fn tree_node_patch_with_authority(
     } else {
         "tree.node.patch"
     };
-    db.with_conn(|conn| {
+    db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |tx| {
         if let Some(response) = load_idempotent_response(tx, &idempotency_request)? {
             return Ok(response);
@@ -3689,6 +4275,28 @@ pub fn tree_node_patch_with_authority(
             "patch",
         )?;
         let before = select_tree_node(tx, &payload.project_id, &payload.node_id)?;
+        // T guarantee: a Scene rewrite that does not advance `version` must leave
+        // `updated_at` strictly later (as an instant) than the row's current
+        // value, so the body Source token `v{version}@{updated_at}` never
+        // returns to an earlier value. Versioned writes (V) are untouched.
+        let effective_updated_at = if !payload.bump_version
+            && before.get("nodeType").and_then(Value::as_str) == Some("scene")
+        {
+            let current = before
+                .get("updatedAt")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            strictly_later_updated_at(Some(&payload.updated_at), current)?
+        } else {
+            payload.updated_at.clone()
+        };
+        let mut params = params.clone();
+        params[updated_at_param_index] = Value::String(effective_updated_at.clone());
+        let timestamp = payload
+            .change_event
+            .as_ref()
+            .map(|event| event.timestamp)
+            .unwrap_or_else(|| event_timestamp(&effective_updated_at));
         let before_live_scene_subtree_count = if before
             .get("nodeType")
             .and_then(Value::as_str)
@@ -3701,6 +4309,23 @@ pub fn tree_node_patch_with_authority(
             )?)
         } else {
             None
+        };
+        // A folder's parentId / sortOrder / archivedAt decide where every live
+        // Scene below it sits in the project's Reading order, and the project
+        // Scope authority no longer observes the tree's own version/updatedAt.
+        // Remember which Scenes were live below the folder before the write so
+        // their Scope generation can advance in this same transaction.
+        let folder_scope_placement_patch = before_live_scene_subtree_count.is_some()
+            && payload
+                .patch
+                .keys()
+                .any(|key| matches!(key.as_str(), "parentId" | "sortOrder" | "archivedAt"));
+        let before_live_scene_ids = if folder_scope_placement_patch
+            && before_live_scene_subtree_count.unwrap_or(0) > 0
+        {
+            live_scene_subtree_ids(tx, &payload.project_id, &payload.node_id)?
+        } else {
+            Vec::new()
         };
         if payload.change_event.is_some() {
             let already_exists = tx
@@ -3790,15 +4415,21 @@ pub fn tree_node_patch_with_authority(
         }
         let mut scene_scope_refresh_event = None;
         if row.get("nodeType").and_then(Value::as_str) == Some("scene") {
-            if let Some(updated_at) = row.get("updatedAt").and_then(Value::as_str) {
-                scene_scope_refresh_event = Some(
-                    crate::narrative_extraction::refresh_scene_scope_source_token_in_tx(
-                        tx,
-                        &payload.project_id,
-                        &payload.node_id,
-                        updated_at,
-                    )?,
-                );
+            // The Scope generation advances only when a Scope field really
+            // changed (same-transaction before/after comparison). Title, body,
+            // label, location and Chronicle edits advance the body Source token
+            // alone (X1-2).
+            if scene_scope_fields_changed(&before, &row) {
+                if let Some(updated_at) = row.get("updatedAt").and_then(Value::as_str) {
+                    scene_scope_refresh_event = Some(
+                        crate::narrative_extraction::refresh_scene_scope_source_token_in_tx(
+                            tx,
+                            &payload.project_id,
+                            &payload.node_id,
+                            updated_at,
+                        )?,
+                    );
+                }
             }
             let field_paths: Vec<&str> = payload
                 .patch
@@ -3870,6 +4501,28 @@ pub fn tree_node_patch_with_authority(
         } else {
             None
         };
+        // Advance the Scope generation of every Scene that was or is live below
+        // a folder whose placement or archive state really changed.
+        let mut folder_scene_scope_refresh_events = Vec::new();
+        if folder_scope_placement_patch && tree_node_scope_placement_changed(&before, &row) {
+            let mut affected_scene_ids = before_live_scene_ids
+                .into_iter()
+                .collect::<BTreeSet<String>>();
+            if live_scene_subtree_impact.is_some_and(|(_, after_count)| after_count > 0) {
+                affected_scene_ids.extend(live_scene_subtree_ids(
+                    tx,
+                    &payload.project_id,
+                    &payload.node_id,
+                )?);
+            }
+            folder_scene_scope_refresh_events =
+                crate::narrative_extraction::refresh_scene_scope_source_tokens_in_tx(
+                    tx,
+                    &payload.project_id,
+                    &affected_scene_ids,
+                    &effective_updated_at,
+                )?;
+        }
         let canonical_payload = payload
             .canonical_payload
             .clone()
@@ -3923,6 +4576,7 @@ pub fn tree_node_patch_with_authority(
         if let Some(scene_scope_refresh_event) = scene_scope_refresh_event {
             feed_events.push(scene_scope_refresh_event);
         }
+        feed_events.extend(folder_scene_scope_refresh_events);
         let append = append_tree_feed_result(
             tx,
             TreeFeedAppend {
@@ -3946,7 +4600,7 @@ pub fn tree_node_patch_with_authority(
                 entity_id: &payload.node_id,
                 canonical_payload,
                 scene_id: is_scene.then(|| payload.node_id.clone()),
-                occurred_at: &payload.updated_at,
+                occurred_at: &effective_updated_at,
                 timestamp,
                 cause_kind: tree_cause_kind(payload.origin),
                 events: feed_events,
@@ -4395,11 +5049,11 @@ fn tree_order_integer_part(key: &str) -> anyhow::Result<&str> {
     let bytes = key.as_bytes();
     anyhow::ensure!(!bytes.is_empty(), "tree order key is empty");
     let length = tree_order_integer_length(bytes[0])?;
-    anyhow::ensure!(length <= bytes.len(), "invalid tree order key");
-    Ok(&key[..length])
+    key.get(..length)
+        .ok_or_else(|| anyhow::anyhow!("invalid tree order key"))
 }
 
-fn tree_validate_order_key(key: &str) -> anyhow::Result<()> {
+pub(crate) fn validate_order_key(key: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         key != format!("A{}", "0".repeat(26)),
         "invalid tree order key"
@@ -4578,10 +5232,10 @@ fn tree_midpoint(a: &str, b: Option<&str>) -> anyhow::Result<String> {
 
 fn tree_generate_key_between(a: Option<&str>, b: Option<&str>) -> anyhow::Result<String> {
     if let Some(a) = a {
-        tree_validate_order_key(a)?;
+        validate_order_key(a)?;
     }
     if let Some(b) = b {
-        tree_validate_order_key(b)?;
+        validate_order_key(b)?;
     }
     if let (Some(a), Some(b)) = (a, b) {
         anyhow::ensure!(a < b, "tree order bounds are invalid");
@@ -4629,7 +5283,7 @@ fn tree_generate_key_between(a: Option<&str>, b: Option<&str>) -> anyhow::Result
     }
 }
 
-fn tree_generate_n_keys_between(
+pub(crate) fn generate_n_keys_between(
     a: Option<&str>,
     b: Option<&str>,
     count: usize,
@@ -4661,9 +5315,9 @@ fn tree_generate_n_keys_between(
     }
     let middle_count = count / 2;
     let middle = tree_generate_key_between(a, b)?;
-    let mut result = tree_generate_n_keys_between(a, Some(&middle), middle_count)?;
+    let mut result = generate_n_keys_between(a, Some(&middle), middle_count)?;
     result.push(middle.clone());
-    result.extend(tree_generate_n_keys_between(
+    result.extend(generate_n_keys_between(
         Some(&middle),
         b,
         count - middle_count - 1,
@@ -5033,7 +5687,7 @@ fn validate_ai_tree_native_projection_in_tx(
         let inserted_ids: HashSet<String> = inserted.iter().map(|item| item.id.clone()).collect();
         let mut anchors = children_by_parent.remove(&parent).unwrap_or_default();
         anchors.retain(|node| {
-            !moved_ids.contains(&node.id) && tree_validate_order_key(&node.sort_order).is_ok()
+            !moved_ids.contains(&node.id) && validate_order_key(&node.sort_order).is_ok()
         });
         anchors.sort_by(|left, right| left.sort_order.cmp(&right.sort_order));
         let anchor_ids: HashSet<String> = anchors.iter().map(|node| node.id.clone()).collect();
@@ -5102,7 +5756,7 @@ fn validate_ai_tree_native_projection_in_tx(
             } else {
                 None
             };
-            let keys = tree_generate_n_keys_between(before, after, end - index)?;
+            let keys = generate_n_keys_between(before, after, end - index)?;
             for (offset, (id, _)) in ordered[index..end].iter().enumerate() {
                 expected_placements.insert(id.clone(), (parent.clone(), keys[offset].clone()));
             }
@@ -5293,6 +5947,20 @@ pub fn apply_ai_tree_plan(db: &Database, payload: ApplyAiTreePlanPayload) -> any
                 )?;
             }
         }
+        // SDEF/1 MD1: one decision for every Scene this plan creates, from the
+        // validated authority context (origin, lineage, route, redo). AI plan
+        // creates carry no external source.
+        let scene_scope_init = crate::narrative_extraction::scene_scope_init_for_create(
+            &crate::narrative_extraction::SceneCreateLineage {
+                origin: authority_context.origin,
+                original_transaction_id: payload.original_transaction_id.as_deref(),
+                undo_journal_id: payload.undo_journal_id.as_deref(),
+                authority_route: Some(authority_context.authority_route.as_str()),
+                redo: payload.redo,
+                source_uri: None,
+                source_mtime: None,
+            },
+        );
 
         if authority_context.authority_route == "interactive-agent-command" && !payload.redo {
             validate_ai_tree_native_projection_in_tx(&tx, &payload)?;
@@ -5350,6 +6018,24 @@ pub fn apply_ai_tree_plan(db: &Database, payload: ApplyAiTreePlanPayload) -> any
                 );
             }
         }
+        // A folder placement moves every live Scene below it, and the project
+        // Scope authority no longer observes the tree's own version/updatedAt.
+        // Remember who was live there before any write of this plan.
+        let mut before_live_scene_ids = BTreeMap::<String, Vec<String>>::new();
+        for update in &payload.updates {
+            if update.placement.is_some()
+                && before_live_scene_subtree_counts
+                    .get(&update.id)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0
+            {
+                before_live_scene_ids.insert(
+                    update.id.clone(),
+                    live_scene_subtree_ids(&tx, &payload.project_id, &update.id)?,
+                );
+            }
+        }
 
         for create in &payload.creates {
             let existing_project = tx
@@ -5393,6 +6079,7 @@ pub fn apply_ai_tree_plan(db: &Database, payload: ApplyAiTreePlanPayload) -> any
                     &payload.project_id,
                     &create.id,
                     &payload.updated_at,
+                    scene_scope_init,
                 )?;
             }
         }
@@ -5458,21 +6145,6 @@ pub fn apply_ai_tree_plan(db: &Database, payload: ApplyAiTreePlanPayload) -> any
                 "AI_TREE_PLAN_VERSION_MISMATCH: node '{}' changed before apply",
                 update.id
             );
-            if before
-                .get(&update.id)
-                .and_then(|snapshot| snapshot.get("nodeType"))
-                .and_then(Value::as_str)
-                == Some("scene")
-            {
-                scene_scope_refresh_events.push(
-                    crate::narrative_extraction::refresh_scene_scope_source_token_in_tx(
-                        &tx,
-                        &payload.project_id,
-                        &update.id,
-                        &payload.updated_at,
-                    )?,
-                );
-            }
         }
 
         // Authority is recorded only after the corresponding entity mutation
@@ -5498,6 +6170,71 @@ pub fn apply_ai_tree_plan(db: &Database, payload: ApplyAiTreePlanPayload) -> any
                 select_tree_node(&tx, &payload.project_id, id)?,
             );
         }
+        // A Scene this plan updates advances its Scope generation only when a
+        // Scope field really changed (a title-only update does not).
+        let mut refreshed_scene_ids = BTreeSet::<String>::new();
+        for update in &payload.updates {
+            let (Some(before_snapshot), Some(after_snapshot)) =
+                (before.get(&update.id), after.get(&update.id))
+            else {
+                continue;
+            };
+            if before_snapshot.get("nodeType").and_then(Value::as_str) == Some("scene")
+                && scene_scope_fields_changed(before_snapshot, after_snapshot)
+            {
+                scene_scope_refresh_events.push(
+                    crate::narrative_extraction::refresh_scene_scope_source_token_in_tx(
+                        &tx,
+                        &payload.project_id,
+                        &update.id,
+                        &payload.updated_at,
+                    )?,
+                );
+                refreshed_scene_ids.insert(update.id.clone());
+            }
+        }
+        // Advance the Scope generation of every Scene that was or is live below
+        // a folder this plan really re-placed. Scenes already refreshed above
+        // and Scenes it creates (a brand-new binding) are not refreshed again.
+        let mut folder_scene_ids = BTreeSet::<String>::new();
+        for update in &payload.updates {
+            let (Some(before_snapshot), Some(after_snapshot)) =
+                (before.get(&update.id), after.get(&update.id))
+            else {
+                continue;
+            };
+            if update.placement.is_none()
+                || before_snapshot.get("nodeType").and_then(Value::as_str) != Some("folder")
+                || !tree_node_scope_placement_changed(before_snapshot, after_snapshot)
+            {
+                continue;
+            }
+            folder_scene_ids.extend(
+                before_live_scene_ids
+                    .get(&update.id)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+            folder_scene_ids.extend(live_scene_subtree_ids(
+                &tx,
+                &payload.project_id,
+                &update.id,
+            )?);
+        }
+        for id in &refreshed_scene_ids {
+            folder_scene_ids.remove(id);
+        }
+        for create in &payload.creates {
+            folder_scene_ids.remove(&create.id);
+        }
+        scene_scope_refresh_events.extend(
+            crate::narrative_extraction::refresh_scene_scope_source_tokens_in_tx(
+                &tx,
+                &payload.project_id,
+                &folder_scene_ids,
+                &payload.updated_at,
+            )?,
+        );
         let created_ids = payload
             .creates
             .iter()
@@ -5746,9 +6483,27 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
                 );
             }
         }
+        // Restoring a folder's placement moves every live Scene below it, and
+        // the project Scope authority no longer observes the tree's own
+        // version/updatedAt. Remember who is live there before any write.
+        let mut before_live_scene_ids = BTreeMap::<String, Vec<String>>::new();
+        for id in &restored_ids {
+            if before_live_scene_subtree_counts
+                .get(*id)
+                .copied()
+                .unwrap_or(0)
+                > 0
+            {
+                before_live_scene_ids.insert(
+                    (*id).to_string(),
+                    live_scene_subtree_ids(&tx, &payload.project_id, id)?,
+                );
+            }
+        }
 
         let mut after = BTreeMap::<String, Value>::new();
         let mut scene_scope_refresh_events = Vec::new();
+        let mut refreshed_scene_ids = BTreeSet::<String>::new();
         for snapshot in &journal.updated_before {
             let id = snapshot
                 .get("id")
@@ -5786,7 +6541,14 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
                 ],
             )?;
             anyhow::ensure!(changed == 1, "AI_TREE_PLAN_VERSION_MISMATCH during undo");
-            if snapshot.get("nodeType").and_then(Value::as_str) == Some("scene") {
+            let restored_row = select_tree_node(&tx, &payload.project_id, id)?;
+            // A restored Scene advances its Scope generation only when a Scope
+            // field really changed back (a title-only restore does not; X1-2).
+            if snapshot.get("nodeType").and_then(Value::as_str) == Some("scene")
+                && before
+                    .get(id)
+                    .is_some_and(|current| scene_scope_fields_changed(current, &restored_row))
+            {
                 scene_scope_refresh_events.push(
                     crate::narrative_extraction::refresh_scene_scope_source_token_in_tx(
                         &tx,
@@ -5795,11 +6557,9 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
                         &payload.updated_at,
                     )?,
                 );
+                refreshed_scene_ids.insert(id.to_string());
             }
-            after.insert(
-                id.to_string(),
-                select_tree_node(&tx, &payload.project_id, id)?,
-            );
+            after.insert(id.to_string(), restored_row);
         }
         for id in journal.created_ids.iter().rev() {
             let deleted = tx.execute(
@@ -5812,6 +6572,37 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
                 id
             );
         }
+        // Advance the Scope generation of every Scene that was or is live below
+        // a folder this undo really re-placed. Scenes already refreshed above
+        // and nodes the plan created (they no longer exist) are not refreshed again.
+        let mut folder_scene_ids = BTreeSet::<String>::new();
+        for id in &restored_ids {
+            let (Some(before_snapshot), Some(after_snapshot)) = (before.get(*id), after.get(*id))
+            else {
+                continue;
+            };
+            if before_snapshot.get("nodeType").and_then(Value::as_str) != Some("folder")
+                || !tree_node_scope_placement_changed(before_snapshot, after_snapshot)
+            {
+                continue;
+            }
+            folder_scene_ids.extend(before_live_scene_ids.get(*id).cloned().unwrap_or_default());
+            folder_scene_ids.extend(live_scene_subtree_ids(&tx, &payload.project_id, id)?);
+        }
+        for id in &refreshed_scene_ids {
+            folder_scene_ids.remove(id);
+        }
+        for id in &journal.created_ids {
+            folder_scene_ids.remove(id);
+        }
+        scene_scope_refresh_events.extend(
+            crate::narrative_extraction::refresh_scene_scope_source_tokens_in_tx(
+                &tx,
+                &payload.project_id,
+                &folder_scene_ids,
+                &payload.updated_at,
+            )?,
+        );
 
         let mut events = Vec::new();
         for id in &affected_ids {
@@ -5982,6 +6773,246 @@ mod tests {
         }
     }
 
+    #[test]
+    fn strictly_later_updated_at_compares_instants_not_strings() {
+        // Lexically "...00.000Z" sorts after "...00.000000001Z" but is earlier in time.
+        assert_eq!(
+            strictly_later_updated_at(
+                Some("2026-10-14T05:00:00.000000001Z"),
+                "2026-10-14T05:00:00.000Z"
+            )
+            .unwrap(),
+            "2026-10-14T05:00:00.000000001Z"
+        );
+        assert_eq!(
+            strictly_later_updated_at(
+                Some("2026-10-14T05:00:00.000Z"),
+                "2026-10-14T05:00:00.000000001Z"
+            )
+            .unwrap(),
+            "2026-10-14T05:00:00.000000002Z"
+        );
+        // Same instant, different precision and offset.
+        assert_eq!(
+            strictly_later_updated_at(
+                Some("2026-10-14T14:00:00+09:00"),
+                "2026-10-14T05:00:00.000Z"
+            )
+            .unwrap(),
+            "2026-10-14T05:00:00.000000001Z"
+        );
+    }
+
+    #[test]
+    fn strictly_later_updated_at_never_repeats_or_goes_back() {
+        // Equal, earlier, and later declarations.
+        let current = "2026-10-14T05:00:00.123456789Z";
+        assert_eq!(
+            strictly_later_updated_at(Some(current), current).unwrap(),
+            "2026-10-14T05:00:00.123456790Z"
+        );
+        assert_eq!(
+            strictly_later_updated_at(Some("2020-01-01T00:00:00.000Z"), current).unwrap(),
+            "2026-10-14T05:00:00.123456790Z"
+        );
+        // A later declaration is kept verbatim (the renderer adopts the row).
+        assert_eq!(
+            strictly_later_updated_at(Some("2026-10-14T05:00:00.124Z"), current).unwrap(),
+            "2026-10-14T05:00:00.124Z"
+        );
+        // A -> B -> A: the second A cannot reproduce the first A's token.
+        let a = "2026-10-14T05:00:01.000Z";
+        let b = strictly_later_updated_at(Some(a), "2026-10-14T05:00:00.000Z").unwrap();
+        assert_eq!(b, a);
+        let b2 = strictly_later_updated_at(Some("2026-10-14T05:00:02.000Z"), &b).unwrap();
+        let a_again = strictly_later_updated_at(Some(a), &b2).unwrap();
+        assert_ne!(a_again, a);
+        assert!(parse_updated_at_instant(&a_again) > parse_updated_at_instant(&b2));
+        // Native-chosen: max(now, current + 1ns).
+        let far = "2099-01-01T00:00:00.000Z";
+        assert_eq!(
+            strictly_later_updated_at(None, far).unwrap(),
+            "2099-01-01T00:00:00.000000001Z"
+        );
+        let now_based = strictly_later_updated_at(None, "2000-01-01T00:00:00.000Z").unwrap();
+        assert!(parse_updated_at_instant(&now_based).unwrap().timestamp() > 1_700_000_000);
+    }
+
+    #[test]
+    fn strictly_later_updated_at_reads_legacy_sqlite_format_and_refuses_garbage() {
+        assert_eq!(
+            strictly_later_updated_at(Some("2026-07-29T00:00:00.000Z"), "2026-07-29 00:00:00")
+                .unwrap(),
+            "2026-07-29T00:00:00.000000001Z"
+        );
+        assert_eq!(
+            strictly_later_updated_at(Some("2026-07-29T00:00:00.000Z"), "2026-07-29 00:00:00.250")
+                .unwrap(),
+            "2026-07-29T00:00:00.250000001Z"
+        );
+        for declared in ["", "yesterday", "2026-13-01T00:00:00Z", "1700000000"] {
+            assert!(
+                strictly_later_updated_at(Some(declared), "2026-07-29T00:00:00.000Z").is_err(),
+                "{declared:?} must be refused"
+            );
+        }
+        // An uninterpretable stored value imposes no ordering.
+        assert_eq!(
+            strictly_later_updated_at(Some("2026-07-29T00:00:00.000Z"), "not a time").unwrap(),
+            "2026-07-29T00:00:00.000Z"
+        );
+        assert!(strictly_later_updated_at(None, "not a time").is_ok());
+    }
+
+    #[test]
+    fn strictly_later_updated_at_never_writes_an_uninterpretable_value() {
+        // Every returned value reads back as the instant it stands for.
+        let near_end = "9999-12-31T23:59:59.999999999Z";
+        for (declared, current) in [
+            (Some("9999-12-30T00:00:00Z"), "9999-12-29T00:00:00Z"),
+            (Some("9999-12-30T00:00:00Z"), "9999-12-30T00:00:00Z"),
+            (None, "9999-12-30T00:00:00Z"),
+        ] {
+            let written = strictly_later_updated_at(declared, current).unwrap();
+            assert!(parse_updated_at_instant(&written).is_some(), "{written}");
+        }
+        // A declaration past the ceiling is refused.
+        for declared in [
+            near_end,
+            "9999-12-30T00:00:00.000000001Z",
+            "9999-12-31T00:00:00-05:00",
+        ] {
+            assert!(
+                strictly_later_updated_at(Some(declared), "2026-07-29T00:00:00.000Z").is_err(),
+                "{declared} must be refused"
+            );
+        }
+        // current + 1ns that would leave the readable range is refused, for a
+        // declaration and for the Native clock alike (fail closed).
+        for declared in [Some("2026-07-29T00:00:00.000Z"), None] {
+            let error = strictly_later_updated_at(declared, near_end)
+                .expect_err("overflowing current + 1ns is refused");
+            assert!(error.to_string().contains("outside the range"), "{error}");
+        }
+    }
+
+    #[test]
+    fn unversioned_scene_patch_at_the_end_of_the_range_never_returns_the_token() {
+        let db = fixture();
+        tree_node_create(&db, tree_create_payload("s1", "scene", "a0", None)).unwrap();
+        let ceiling = "9999-12-30T00:00:00Z";
+        let patch_title = |title: &str, request: &str, updated_at: &str| {
+            let mut patch = serde_json::Map::new();
+            patch.insert("title".to_string(), json!(title));
+            let mut payload = tree_patch_payload("s1", patch, None, updated_at);
+            payload.request_id = request.to_string();
+            payload.event_uid = format!("{request}-event");
+            tree_node_patch(&db, payload)
+        };
+        let row = || -> String {
+            db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT title || '|' || version || '|' || updated_at FROM tree_nodes WHERE id = 's1'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .unwrap()
+        };
+        // The latest declaration allowed is kept; repeating it moves on by 1ns.
+        patch_title("one", "r1", ceiling).unwrap();
+        let first = row();
+        patch_title("two", "r2", ceiling).unwrap();
+        let second = row();
+        assert_ne!(first, second);
+        assert!(
+            second.ends_with("|9999-12-30T00:00:00.000000001Z"),
+            "{second}"
+        );
+        // A declaration past the ceiling is refused and writes nothing.
+        let before = row();
+        assert!(patch_title("late", "r3", "9999-12-31T23:59:59.999999999Z").is_err());
+        assert_eq!(row(), before);
+        // A row already holding the last representable instant (written by a
+        // versioned writer) cannot be advanced: refuse, do not write `+10000-...`.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET updated_at = '9999-12-31T23:59:59.999999999Z' WHERE id = 's1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let before = row();
+        assert!(patch_title("again", "r4", ceiling).is_err());
+        assert_eq!(row(), before);
+    }
+
+    #[test]
+    fn unversioned_scene_patch_refuses_an_uninterpretable_updated_at_without_writing() {
+        let db = fixture();
+        tree_node_create(&db, tree_create_payload("s1", "scene", "a0", None)).unwrap();
+        let before = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT title || '|' || version || '|' || updated_at FROM tree_nodes WHERE id = 's1'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .unwrap();
+        let mut patch = serde_json::Map::new();
+        patch.insert("title".to_string(), json!("renamed"));
+        let error = tree_node_patch(&db, tree_patch_payload("s1", patch, None, "tomorrow"))
+            .expect_err("uninterpretable updatedAt is refused");
+        assert!(error.to_string().contains("not an interpretable timestamp"));
+        let after = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT title || '|' || version || '|' || updated_at FROM tree_nodes WHERE id = 's1'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn unversioned_scene_patch_returns_the_row_it_wrote_so_the_renderer_adopts_it() {
+        let db = fixture();
+        tree_node_create(&db, tree_create_payload("s1", "scene", "a0", None)).unwrap();
+        let mut first = serde_json::Map::new();
+        first.insert("title".to_string(), json!("one"));
+        let mut payload = tree_patch_payload("s1", first, None, "2099-01-01T00:00:00.000Z");
+        payload.request_id = "r-one".to_string();
+        payload.event_uid = "e-one".to_string();
+        let response = tree_node_patch(&db, payload).unwrap();
+        // A strictly later declaration is kept verbatim (the normal renderer clock).
+        assert_eq!(response["updatedAt"], "2099-01-01T00:00:00.000Z");
+        assert_eq!(response["version"], 0);
+
+        let mut second = serde_json::Map::new();
+        second.insert("title".to_string(), json!("two"));
+        let mut payload = tree_patch_payload("s1", second, None, "2099-01-01T00:00:00.000Z");
+        payload.request_id = "r-two".to_string();
+        payload.event_uid = "e-two".to_string();
+        let response = tree_node_patch(&db, payload).unwrap();
+        // A repeated declaration is not refused: Native writes current + 1ns and
+        // returns that row, so the renderer clock moves on from the returned value.
+        assert_eq!(response["updatedAt"], "2099-01-01T00:00:00.000000001Z");
+        let stored: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT updated_at FROM tree_nodes WHERE id = 's1'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(stored, "2099-01-01T00:00:00.000000001Z");
+    }
+
     fn tree_delete_payload(node_id: &str) -> TreeNodeDeletePayload {
         TreeNodeDeletePayload {
             project_id: "p1".to_string(),
@@ -6038,6 +7069,7 @@ mod tests {
                 "p1",
                 "moved",
                 "2026-08-13T00:00:00.000Z",
+                crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
             )?;
             Ok(())
         })
@@ -6067,6 +7099,63 @@ mod tests {
         .expect("seed AI tree field authority");
     }
 
+    #[test]
+    fn live_scene_subtree_ids_match_the_count_and_skip_archived_branches() {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO tree_nodes
+                   (id, project_id, parent_id, node_type, title, sort_order, archived_at)
+                 VALUES
+                   ('lss-root', 'p1', NULL, 'folder', 'Root', 'b0', NULL),
+                   ('lss-live', 'p1', 'lss-root', 'scene', 'Live', 'a0', NULL),
+                   ('lss-archived-scene', 'p1', 'lss-root', 'scene', 'Archived', 'b0',
+                    '2026-08-13T00:00:00Z'),
+                   ('lss-inner', 'p1', 'lss-root', 'folder', 'Inner', 'c0', NULL),
+                   ('lss-deep', 'p1', 'lss-inner', 'scene', 'Deep', 'a0', NULL),
+                   ('lss-hidden-folder', 'p1', 'lss-root', 'folder', 'Hidden', 'd0',
+                    '2026-08-13T00:00:00Z'),
+                   ('lss-hidden-scene', 'p1', 'lss-hidden-folder', 'scene', 'Hidden scene',
+                    'a0', NULL),
+                   ('lss-note', 'p1', 'lss-root', 'note', 'Note', 'e0', NULL),
+                   ('lss-archived-root', 'p1', NULL, 'folder', 'Archived root', 'c0',
+                    '2026-08-13T00:00:00Z'),
+                   ('lss-under-archived-root', 'p1', 'lss-archived-root', 'scene', 'Under',
+                    'a0', NULL);",
+            )?;
+            Ok(())
+        })
+        .expect("seed a nested tree");
+
+        db.with_conn(|conn| {
+            for (root, expected) in [
+                ("lss-root", vec!["lss-deep", "lss-live"]),
+                ("lss-inner", vec!["lss-deep"]),
+                ("lss-hidden-folder", vec![]),
+                ("lss-archived-root", vec![]),
+                ("lss-note", vec![]),
+                ("missing-node", vec![]),
+            ] {
+                assert_eq!(
+                    live_scene_subtree_ids(conn, "p1", root)?,
+                    expected,
+                    "{root}"
+                );
+                assert_eq!(
+                    live_scene_subtree_count(conn, "p1", root)?,
+                    i64::try_from(expected.len())?,
+                    "the count and the id list share one walk: {root}"
+                );
+            }
+            assert!(
+                live_scene_subtree_ids(conn, "p2", "lss-root")?.is_empty(),
+                "the walk never crosses a project boundary"
+            );
+            Ok(())
+        })
+        .expect("compare the id list with the count");
+    }
+
     fn project_create_payload(project_id: &str, request_id: &str) -> ProjectCreatePayload {
         ProjectCreatePayload {
             project_id: project_id.to_string(),
@@ -6087,6 +7176,7 @@ mod tests {
             target_readers: None,
             created_at: "2026-08-13T00:00:00.000Z".to_string(),
             updated_at: "2026-08-13T00:00:00.000Z".to_string(),
+            scene_scope_default: None,
         }
     }
 
@@ -7854,16 +8944,8 @@ mod tests {
                         1,
                         2,
                     ),
-                    (
-                        json!({"kind": "scene-scope", "sceneId": "moved"}),
-                        json!([
-                            "/binding/sourceToken",
-                            "/binding/updatedAt",
-                            "/binding/version"
-                        ]),
-                        1,
-                        2,
-                    ),
+                    // X1-2: a Codex rename propagating into a Scene advances
+                    // only the body Source token; no `scene-scope` event.
                 ]
             );
 
@@ -8213,10 +9295,13 @@ mod tests {
                 [],
                 |row| row.get(0),
             )?;
-            assert_eq!(scope_version, 4, "forward/undo/redo refreshes scope OCC");
             assert_eq!(
-                scope_event_count, 3,
-                "forward/undo/redo append scope Feed events"
+                scope_version, 1,
+                "forward/undo/redo leave the Scope generation untouched (X1-2)"
+            );
+            assert_eq!(
+                scope_event_count, 0,
+                "forward/undo/redo append no scope Feed events (X1-2)"
             );
             Ok(())
         })
@@ -8560,6 +9645,125 @@ mod tests {
         .expect("inspect atomic scene create");
     }
 
+    /// DR-UND-1 drift guard. Every `tree_nodes` column is written by the
+    /// INSERT, restored by `restoreState`, or deliberately excluded (with the
+    /// reason). A new column (for example from the Chronicle work) fails this
+    /// test until someone decides which it is.
+    #[test]
+    fn every_tree_nodes_column_is_classified_for_the_undo_restore() {
+        const INSERTED: [&str; 14] = [
+            "id",
+            "project_id",
+            "parent_id",
+            "node_type",
+            "title",
+            "sort_order",
+            "synopsis",
+            "status",
+            "source_uri",
+            "source_mtime",
+            "content",
+            "char_count",
+            "created_at",
+            "updated_at",
+        ];
+        // (column, why the Undo does not write it)
+        const EXCLUDED: [(&str, &str); 2] = [
+            (
+                "version",
+                "stays 0 on re-creation so the Source token v{version}@{updated_at} never returns to an earlier value; the renderer takes version/updatedAt from the response",
+            ),
+            (
+                "archived_at",
+                "the tree store only carries rows with archived_at IS NULL, so a node it restores is never archived",
+            ),
+        ];
+        let db = fixture();
+        let columns: Vec<String> = db
+            .with_conn(|conn| {
+                let mut statement =
+                    conn.prepare("SELECT name FROM pragma_table_info('tree_nodes')")?;
+                let names = statement
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(names)
+            })
+            .expect("tree_nodes columns");
+        let restored: Vec<&str> = TREE_NODE_RESTORE_COLUMNS
+            .iter()
+            .map(|(_, column)| *column)
+            .collect();
+        for column in &columns {
+            let column = column.as_str();
+            let classes = [
+                INSERTED.contains(&column),
+                restored.contains(&column),
+                EXCLUDED.iter().any(|(excluded, _)| *excluded == column),
+            ];
+            assert!(
+                classes.iter().any(|class| *class),
+                "tree_nodes.{column} is not classified for the undo restore: add it to the INSERT, TREE_NODE_RESTORE_COLUMNS, or the excluded list with a reason"
+            );
+        }
+        // Nothing is listed that the table does not have.
+        for column in INSERTED
+            .iter()
+            .chain(restored.iter())
+            .chain(EXCLUDED.iter().map(|(column, _)| column))
+        {
+            assert!(
+                columns.iter().any(|name| name == column),
+                "classified column {column} does not exist in tree_nodes"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_state_keys_match_the_restore_columns_and_the_patch_wire_names() {
+        let all_keys: Value = serde_json::Value::Object(
+            TREE_NODE_RESTORE_COLUMNS
+                .iter()
+                .map(|(wire, _)| {
+                    let value = if wire.ends_with("Time") || wire.ends_with("Minute") {
+                        json!(1)
+                    } else {
+                        Value::String("x".to_string())
+                    };
+                    ((*wire).to_string(), value)
+                })
+                .collect(),
+        );
+        // Every restore key is accepted by the typed struct and is read back.
+        let parsed: Result<TreeNodeRestoreState, _> = serde_json::from_value(all_keys);
+        let parsed = parsed.expect("all restore keys deserialize");
+        let read_back: Vec<&str> = parsed
+            .wire_values()
+            .into_iter()
+            .filter(|(_, value)| value.is_some())
+            .map(|(wire, _)| wire)
+            .collect();
+        let mut expected: Vec<&str> = TREE_NODE_RESTORE_COLUMNS
+            .iter()
+            .map(|(wire, _)| *wire)
+            .collect();
+        let mut actual = read_back.clone();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        // Same wire name and column as tree_node_patch, except createdAt, which
+        // only an Undo may write.
+        for (wire, column) in TREE_NODE_RESTORE_COLUMNS {
+            if wire == "createdAt" {
+                assert_eq!(column, "created_at");
+                continue;
+            }
+            assert!(
+                TREE_NODE_PATCH_COLUMNS.contains(&(wire, column)),
+                "{wire} -> {column} differs from TREE_NODE_PATCH_COLUMNS"
+            );
+        }
+    }
+
     #[test]
     fn tree_replay_binds_the_target_to_the_named_undo_journal() {
         let db = fixture();
@@ -8599,6 +9803,140 @@ mod tests {
             .with_conn(|conn| select_tree_node(conn, "p1", "replay-target-a"))
             .expect("first target remains");
         assert_eq!(first_after["id"], "replay-target-a");
+    }
+
+    #[test]
+    fn recorded_subtree_contains_reads_only_what_a_tree_delete_recorded() {
+        let db = fixture();
+        let node = |id: &str, project: &str| json!({"id": id, "projectId": project});
+        let record = |root: &str, nodes: Vec<Value>| {
+            Some(json!({"rootId": root, "nodes": nodes}).to_string())
+        };
+        // (label, before_json, project of the lookup, root asked for, id asked for, expected)
+        type Case<'a> = (&'a str, Option<String>, &'a str, &'a str, &'a str, bool);
+        let cases: Vec<Case> = vec![
+            (
+                "a recorded node",
+                record("root", vec![node("root", "p1"), node("kid", "p1")]),
+                "p1",
+                "root",
+                "kid",
+                true,
+            ),
+            (
+                "an id the record does not hold",
+                record("root", vec![node("root", "p1"), node("kid", "p1")]),
+                "p1",
+                "root",
+                "stranger",
+                false,
+            ),
+            (
+                "the id only inside another node's body, parent and title",
+                Some(
+                    json!({"rootId": "root", "nodes": [
+                        {"id": "root", "projectId": "p1", "content": "{\"id\":\"kid\"}",
+                         "title": "kid", "parentId": "kid"},
+                        {"id": "other", "projectId": "p1", "parentId": "kid"}
+                    ]})
+                    .to_string(),
+                ),
+                "p1",
+                "root",
+                "kid",
+                false,
+            ),
+            (
+                "a record for another root",
+                record("someone-else", vec![node("kid", "p1")]),
+                "p1",
+                "root",
+                "kid",
+                false,
+            ),
+            (
+                "a node of another project",
+                record("root", vec![node("kid", "p2")]),
+                "p1",
+                "root",
+                "kid",
+                false,
+            ),
+            (
+                "a node without a project",
+                Some(json!({"rootId": "root", "nodes": [{"id": "kid"}]}).to_string()),
+                "p1",
+                "root",
+                "kid",
+                false,
+            ),
+            (
+                "a node without an id",
+                Some(json!({"rootId": "root", "nodes": [{"projectId": "p1"}]}).to_string()),
+                "p1",
+                "root",
+                "kid",
+                false,
+            ),
+            (
+                "no nodes",
+                Some(json!({"rootId": "root"}).to_string()),
+                "p1",
+                "root",
+                "kid",
+                false,
+            ),
+            (
+                "not json",
+                Some("not json".to_string()),
+                "p1",
+                "root",
+                "kid",
+                false,
+            ),
+            (
+                "an array",
+                Some("[]".to_string()),
+                "p1",
+                "root",
+                "kid",
+                false,
+            ),
+            ("a null column", None, "p1", "root", "kid", false),
+            (
+                "the lookup is made for another project",
+                record("root", vec![node("kid", "p1")]),
+                "p2",
+                "root",
+                "kid",
+                false,
+            ),
+        ];
+        for (label, before_json, project, root, id, expected) in cases {
+            let journal_id = format!("journal-{label}");
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO undo_journal
+                       (id, project_id, surface, entity_kind, entity_id, op_kind,
+                        before_json, base_version, result_version)
+                     VALUES (?1, 'p1', 'tree', 'tree_node', 'root', 'delete', ?2, 0, 0)",
+                    params![journal_id, before_json],
+                )?;
+                Ok(())
+            })
+            .expect("insert journal");
+            let actual = db
+                .with_conn(|conn| recorded_subtree_contains(conn, project, &journal_id, root, id))
+                .expect("lookup");
+            assert_eq!(actual, expected, "{label}");
+        }
+        // A journal that does not exist names nothing.
+        let missing = db
+            .with_conn(|conn| {
+                recorded_subtree_contains(conn, "p1", "no-such-journal", "root", "kid")
+            })
+            .expect("lookup");
+        assert!(!missing);
     }
 
     #[test]
@@ -9108,7 +10446,9 @@ mod tests {
                     ))
                 },
             )?;
-            assert_eq!(state, ("second".to_string(), 2, 2, 2, 2, 4, 2));
+            // Each content patch appends one `scene` event; none refreshes the Scope
+            // binding (X1-2), so there is no `scene-scope` event.
+            assert_eq!(state, ("second".to_string(), 2, 2, 2, 2, 2, 2));
             Ok(())
         })
         .expect("verify duplicate UID rollback");
@@ -9399,5 +10739,87 @@ mod tests {
             Ok(())
         })
         .expect("verify atomic restore rollback");
+    }
+
+    /// SDEF/1 A1/A2 (AI tree plan): a forward plan's new Scene inherits the
+    /// project default; the redo of the same plan writes `unknown` (R7 (b)).
+    #[test]
+    fn sdef_ai_tree_plan_forward_scene_inherits_and_its_redo_stays_unknown() {
+        let db = fixture();
+        seed_ai_tree_authority(&db, "moved");
+        crate::narrative_extraction::scene_scope_default_tests::set_main_line_default(&db, "p1");
+        let mut create = ai_tree_payload("sdef-ai-create");
+        create.kind = "scaffold".to_string();
+        create.creates[0].id = "sdef-ai-scene".to_string();
+        create.creates[0].node_type = "scene".to_string();
+        create.creates[0].title = "AI Scene".to_string();
+        create.creates[0].temp_id = Some("tmp:scene".to_string());
+        create.updates.clear();
+        create.ops = Some(vec![json!({
+            "op": "create",
+            "tempId": "tmp:scene",
+            "parentRef": "root",
+            "nodeType": "scene",
+            "title": "AI Scene",
+            "pos": {},
+        })]);
+        let forward = apply_ai_tree_plan(&db, create.clone()).expect("AI scene scaffold");
+        let marker = |db: &Database| {
+            crate::narrative_extraction::scene_scope_default_tests::markers(db, "p1")
+                .into_iter()
+                .find(|(scene, _)| scene == "sdef-ai-scene")
+                .map(|(_, marker)| marker)
+        };
+        assert_eq!(marker(&db).as_deref(), Some("explicit"));
+        let original_transaction_id = forward["maintenanceTransactionId"]
+            .as_str()
+            .expect("forward transaction")
+            .to_string();
+        let undo_journal_id = forward["undoJournalId"]
+            .as_str()
+            .expect("undo journal")
+            .to_string();
+        let history_controls = vec![
+            "original-transaction".to_string(),
+            "journal-lineage".to_string(),
+            "typed-writer".to_string(),
+            "occ".to_string(),
+            "change-event".to_string(),
+            "change-feed".to_string(),
+        ];
+        undo_ai_tree_plan(
+            &db,
+            UndoAiTreePlanPayload {
+                request_id: "sdef-ai-undo".to_string(),
+                project_id: "p1".to_string(),
+                session_id: "ai-tree-session".to_string(),
+                updated_at: "2026-08-13T01:01:00Z".to_string(),
+                original_transaction_id: original_transaction_id.clone(),
+                undo_journal_id: undo_journal_id.clone(),
+                authority_route: "history-replay".to_string(),
+                caller: "history-controller".to_string(),
+                controls: history_controls.clone(),
+                provenance: None,
+                writes_authority_protected_field: false,
+                expected_versions: vec![AiTreeNodeVersionInput {
+                    id: "sdef-ai-scene".to_string(),
+                    version: 1,
+                }],
+            },
+        )
+        .expect("undo AI scene scaffold");
+        assert_eq!(marker(&db), None, "the undo removed the Scene");
+        let mut redo = create;
+        redo.request_id = "sdef-ai-redo".to_string();
+        redo.updated_at = "2026-08-13T01:02:00Z".to_string();
+        redo.redo = true;
+        redo.original_transaction_id = Some(original_transaction_id);
+        redo.undo_journal_id = Some(undo_journal_id);
+        redo.authority_route = "history-replay".to_string();
+        redo.caller = "history-controller".to_string();
+        redo.controls = history_controls;
+        redo.provenance = None;
+        apply_ai_tree_plan(&db, redo).expect("redo AI scene scaffold");
+        assert_eq!(marker(&db).as_deref(), Some("unknown"));
     }
 }

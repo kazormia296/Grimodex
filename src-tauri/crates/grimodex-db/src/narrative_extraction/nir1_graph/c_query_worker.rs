@@ -2,7 +2,7 @@
 use std::{
     cell::UnsafeCell,
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread::{self, JoinHandle},
@@ -16,16 +16,17 @@ use anyhow::{anyhow, ensure, Result};
 
 use crate::{
     state::{ActiveWorkspaceSnapshot, CQueryChildClaim, CQueryReadyWorkspace},
-    workspace_lifecycle::{WorkspaceParticipant, WorkspaceQuarantineFence},
+    workspace_lifecycle::{LifecycleError, WorkspaceParticipant, WorkspaceQuarantineFence},
     WorkspaceAuthority,
 };
 
 use super::{
-    worker_frame::{self, FrameView},
+    worker_frame::{self, FrameView, UnavailableReason},
+    worker_projection::Nir1GraphProjection,
     Nir1GraphRequest, QUERY_DEADLINE,
 };
 
-const PARENT_BYTES: usize = 1_572_864;
+const PARENT_BYTES: usize = 3 * 1024 * 1024;
 pub const REQUEST_BYTES: usize = 8_192;
 const REQUEST_CAPACITY_BYTES: usize = REQUEST_BYTES;
 const START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -35,6 +36,54 @@ const POLL_INTERVAL: Duration = Duration::from_millis(1);
 const REQUEST_WRITE_CHUNK_BYTES: usize = 1_024;
 const FRAME_EXIT_POLL_INTERVAL: Duration = Duration::from_micros(100);
 const STARTUP_STDERR_CAPTURE_BYTES: usize = 256;
+
+/// A worker frame that carried an allowlisted unavailable reason. It keeps
+/// the established `NIR1_GRAPH_WORKER_UNAVAILABLE: {reason}` text; callers
+/// downcast it to read the reason and its category.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CQueryWorkerUnavailable {
+    pub reason: UnavailableReason,
+}
+
+impl std::fmt::Display for CQueryWorkerUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "NIR1_GRAPH_WORKER_UNAVAILABLE: {}", self.reason)
+    }
+}
+
+impl std::error::Error for CQueryWorkerUnavailable {}
+
+/// Accept one complete published frame for `request`. Only NQG3 validates;
+/// the project, query Scene and seed must be the request's, and a refusal
+/// becomes a typed [`CQueryWorkerUnavailable`]. Pure: no process state.
+fn accept_published_frame<'a>(
+    bytes: &'a [u8],
+    request: &Nir1GraphRequest,
+) -> Result<FrameView<'a>> {
+    let view = worker_frame::validate(bytes)?;
+    ensure!(
+        view.project() == request.project_id,
+        "NIR1_GRAPH_WORKER_PROJECT_MISMATCH"
+    );
+    ensure!(
+        view.query_scene() == request.query_scene_id,
+        "NIR1_GRAPH_WORKER_SCENE_MISMATCH"
+    );
+    if let Some(reason) = view.unavailable_reason() {
+        return Err(CQueryWorkerUnavailable { reason }.into());
+    }
+    // validate() already proved that a Scope revision, when there is one, is
+    // non-empty (and present whenever the Graph has a node), and a positive
+    // generation.
+    let graph = view
+        .graph()
+        .ok_or_else(|| anyhow!("NIR1_GRAPH_WORKER_FRAME_INVALID"))?;
+    ensure!(
+        graph.seed() == request.seed_entity_id,
+        "NIR1_GRAPH_WORKER_SEED_MISMATCH"
+    );
+    Ok(view)
+}
 
 // ponytail: one process-local owner; use a bounded permit count only if approved capacity grows.
 static C_QUERY_CAPACITY_IN_USE: AtomicBool = AtomicBool::new(false);
@@ -132,6 +181,9 @@ fn startup_exit_error_from_bytes(bytes: &[u8]) -> anyhow::Error {
         b"NIR1_C_QUERY_STARTUP_CANONICAL_REGISTRATION_REFUSED\n" => {
             "NIR1_C_QUERY_STARTUP_CANONICAL_REGISTRATION_REFUSED"
         }
+        b"NIR1_C_QUERY_STARTUP_REGISTRATION_REVISION_INPUT_LIMIT\n" => {
+            "NIR1_C_QUERY_STARTUP_REGISTRATION_REVISION_INPUT_LIMIT"
+        }
         _ => return anyhow!("NIR1_GRAPH_WORKER_EXIT_BEFORE_READY"),
     };
     #[cfg(feature = "nir1-c-query-test-seam")]
@@ -153,6 +205,42 @@ fn startup_exit_error_from_bytes(bytes: &[u8]) -> anyhow::Error {
         }
     }
     anyhow!("NIR1_GRAPH_WORKER_EXIT_BEFORE_READY: {stage}")
+}
+
+/// The worker reads no parent environment (only test seams, re-added below).
+/// Run it from its own directory, never PATH-resolved, with no console window.
+fn configure_worker_process(command: &mut Command, worker: &Path) -> Result<()> {
+    ensure!(worker.is_absolute(), "NIR1_GRAPH_WORKER_PATH");
+    let directory = worker
+        .parent()
+        .filter(|directory| directory.is_absolute())
+        .ok_or_else(|| anyhow!("NIR1_GRAPH_WORKER_PATH"))?;
+    command.env_clear();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            if Path::new(&system_root).is_absolute() {
+                command.env("SystemRoot", system_root);
+            }
+        }
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command.current_dir(directory);
+    Ok(())
+}
+
+/// DR-CP2B-TOCTOU-1: the constructor's check (a regular file) once more, right
+/// before the only spawn. Same strength, no new authority: it does not close the
+/// gap between this check and the exec (that needs an fd-pinned exec or a hash).
+/// A path that stopped being a file fails with the marker, not an OS spawn error.
+fn ensure_worker_is_file(worker: &Path) -> Result<()> {
+    ensure!(
+        std::fs::metadata(worker).is_ok_and(|metadata| metadata.is_file()),
+        "NIR1_GRAPH_WORKER_PATH"
+    );
+    Ok(())
 }
 
 /// Per-query owner state; fixed request/result buffers do not cap other process memory.
@@ -1315,6 +1403,23 @@ impl CQueryWorkerOwner {
         self.query_once_inner(request, Some(cancellation))
     }
 
+    /// One query, projected into an owned DTO while the result lease is held,
+    /// then the lease is dropped (child exit + EOF + reader join, or quarantine)
+    /// before the DTO is returned. Nothing returned borrows the Native region.
+    pub fn query_projected(
+        &mut self,
+        request: &Nir1GraphRequest,
+        cancellation: &AtomicBool,
+    ) -> Result<Nir1GraphProjection> {
+        let lease = self.query_once_with_cancellation(request, cancellation)?;
+        let elapsed = lease.elapsed();
+        let projection = lease
+            .frame()
+            .and_then(|view| Nir1GraphProjection::from_frame(&view, elapsed));
+        drop(lease);
+        projection
+    }
+
     fn query_once_inner<'a>(
         &'a mut self,
         request: &'a Nir1GraphRequest,
@@ -1479,7 +1584,13 @@ impl CQueryWorkerOwner {
             .worker
             .take()
             .ok_or_else(|| anyhow!("NIR1_GRAPH_WORKER_PATH"))?;
-        let mut command = Command::new(worker);
+        ensure!(
+            authority.path().is_absolute(),
+            "NIR1_GRAPH_WORKER_WORKSPACE_PATH"
+        );
+        ensure_worker_is_file(&worker)?;
+        let mut command = Command::new(&worker);
+        configure_worker_process(&mut command, &worker)?;
         command
             .arg(authority.path())
             .arg(project_id)
@@ -1853,28 +1964,7 @@ impl CQueryWorkerOwner {
             if self.region.result_len == 0 && events & READER_FRAME != 0 {
                 let len = native.mailbox.frame_len.load(Ordering::Relaxed);
                 ensure!(len <= FRAME_BYTES, "NIR1_GRAPH_FRAME_LIMIT");
-                let bytes = self.result_bytes(len)?;
-                let view = worker_frame::validate(bytes)?;
-                ensure!(
-                    view.project == request.project_id,
-                    "NIR1_GRAPH_WORKER_PROJECT_MISMATCH"
-                );
-                ensure!(
-                    view.scene == request.query_scene_id,
-                    "NIR1_GRAPH_WORKER_SCENE_MISMATCH"
-                );
-                if let Some(reason) = view.reason {
-                    anyhow::bail!("NIR1_GRAPH_WORKER_UNAVAILABLE: {reason}");
-                }
-                ensure!(
-                    view.scope.is_some()
-                        && view.generation.is_some_and(|generation| generation > 0),
-                    "NIR1_GRAPH_WORKER_FRAME_INVALID"
-                );
-                ensure!(
-                    view.seed == Some(request.seed_entity_id.as_str()),
-                    "NIR1_GRAPH_WORKER_SEED_MISMATCH"
-                );
+                accept_published_frame(self.result_bytes(len)?, request)?;
                 self.check_current_binding()?;
                 let frame_binding_validated_at = admitted_at.elapsed();
                 self.region.elapsed = Some(frame_binding_validated_at);
@@ -2517,17 +2607,19 @@ impl CQueryWorkerOwner {
         let Ok(frame) = worker_frame::validate(&bytes[..len]) else {
             return false;
         };
-        frame.project == request.project_id.as_str()
-            && frame.scene == request.query_scene_id.as_str()
-            && frame.reason.is_none()
-            && frame.scope.is_some()
-            && frame.generation.is_some_and(|generation| generation > 0)
-            && frame.seed == Some(request.seed_entity_id.as_str())
-            && frame.node_count == 1
-            && frame.edge_count == 0
-            && frame
-                .first_node
-                .is_some_and(|node| node.entity.id == request.seed_entity_id.as_str())
+        // validate() proves the scope and positive generation of a Graph.
+        let Some(graph) = frame.graph() else {
+            return false;
+        };
+        frame.project() == request.project_id.as_str()
+            && frame.query_scene() == request.query_scene_id.as_str()
+            && graph.seed() == request.seed_entity_id.as_str()
+            && graph.node_count() == 1
+            && graph.edge_count() == 0
+            && graph.scene_count() == 0
+            && graph.nodes().next().is_some_and(|node| {
+                node.is_ok_and(|node| node.entity.id == request.seed_entity_id.as_str())
+            })
     }
 
     fn result_bytes(&self, len: usize) -> Result<&[u8]> {
@@ -2842,6 +2934,117 @@ impl CQueryWorkerOwner {
     }
 }
 
+/// What a C-query owner still holds. `Quarantined` resources are detached for
+/// the process lifetime; the slot must never start another worker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CQueryRetirement {
+    /// No workspace pin, child, writer, claim, Native region or lease remains.
+    Retired,
+    /// Not yet prepared, READY or mid-query: a workspace pin or child resources are still owned.
+    Holding,
+    /// Cleanup was not proved; resources are detached until process exit.
+    Quarantined,
+}
+
+impl CQueryWorkerOwner {
+    pub fn retirement(&self) -> CQueryRetirement {
+        if self.region.quarantined {
+            CQueryRetirement::Quarantined
+        } else if self.workspace.is_some()
+            || self.session.is_some()
+            || self.request_writer_present()
+            || self.region.claim.is_some()
+            || self.region.storage.is_some()
+            || self.region.lease_held
+        {
+            CQueryRetirement::Holding
+        } else {
+            CQueryRetirement::Retired
+        }
+    }
+
+    /// Retire now and report the outcome; the same proof as Drop (kill, then
+    /// exit + EOF + reader join within the existing 500 ms, else quarantine).
+    pub fn retire(mut self) -> CQueryRetirement {
+        if (self.session.is_some() || self.request_writer_present())
+            && !self.region.quarantined
+            && self.stop_and_reap().is_err()
+        {
+            self.region.quarantined = true;
+        }
+        if self.region.quarantined {
+            self.detach_quarantined_resources();
+            CQueryRetirement::Quarantined
+        } else {
+            self.release_claim_after_retirement();
+            CQueryRetirement::Retired
+        }
+        // Drop then finds nothing left (both helpers are idempotent).
+    }
+}
+
+/// Closed classification of an owner failure for the product owner. Markers
+/// stay private to this module; callers never parse error text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CQueryFailure {
+    /// A frame's allowlisted unavailable reason.
+    Unavailable(UnavailableReason),
+    Deadline,
+    Cancelled,
+    BindingLost,
+    CapacityBusy,
+    CleanupUnproved,
+    StartupRegistrationRefused,
+    WorkerStartup,
+    Other,
+}
+
+/// Order matters: cleanup-unproved wraps other markers, so it is checked first.
+pub fn classify_c_query_failure(error: &anyhow::Error) -> CQueryFailure {
+    let text = format!("{error:#}");
+    if text.contains("NIR1_GRAPH_WORKER_CLEANUP_UNPROVED") {
+        return CQueryFailure::CleanupUnproved;
+    }
+    if let Some(unavailable) = error.downcast_ref::<CQueryWorkerUnavailable>() {
+        return CQueryFailure::Unavailable(unavailable.reason);
+    }
+    if text.contains("NIR1_GRAPH_QUERY_DEADLINE_") {
+        return CQueryFailure::Deadline;
+    }
+    if text.contains("NIR1_GRAPH_WORKER_CALLER_CANCELLED") {
+        return CQueryFailure::Cancelled;
+    }
+    if text.contains("NIR1_GRAPH_WORKER_CAPACITY_BUSY") || text.contains("NIR1_GRAPH_WORKER_BUSY")
+    {
+        return CQueryFailure::CapacityBusy;
+    }
+    if text.contains("NIR1_C_QUERY_STARTUP_CANONICAL_REGISTRATION_REFUSED")
+        || text.contains("NIR1_C_QUERY_STARTUP_REGISTRATION_REVISION_INPUT_LIMIT")
+    {
+        return CQueryFailure::StartupRegistrationRefused;
+    }
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<LifecycleError>().is_some())
+        || text.contains("NEX_WORKSPACE_BINDING_UNAVAILABLE")
+        || text.contains("NIR1_GRAPH_WORKER_OWNER_CLOSED")
+    {
+        return CQueryFailure::BindingLost;
+    }
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<std::io::Error>().is_some())
+        || text.contains("NIR1_GRAPH_WORKER_EXIT_BEFORE_READY")
+        || text.contains("NIR1_GRAPH_WORKER_START_TIMEOUT")
+        || text.contains("NIR1_GRAPH_WORKER_READY_PIPE_CLOSED")
+        || text.contains("NIR1_GRAPH_WORKER_PATH")
+        || text.contains("NIR1_GRAPH_WORKER_WORKSPACE_PATH")
+    {
+        return CQueryFailure::WorkerStartup;
+    }
+    CQueryFailure::Other
+}
+
 impl Drop for CQueryWorkerOwner {
     fn drop(&mut self) {
         if (self.session.is_some() || self.request_writer_present())
@@ -3054,9 +3257,17 @@ mod tests {
     }
     use std::io::Cursor;
 
+    // `query-invalidated` is an allowlisted reason; the old free-text "r"
+    // would now be refused by validate().
+    const TEST_REASON: &str = "query-invalidated";
+
     fn unavailable_test_frame(reason: &str) -> Vec<u8> {
-        let mut frame = b"NQG1\0".to_vec();
-        for value in ["p", "s", reason] {
+        unavailable_test_frame_for("p", reason)
+    }
+
+    fn unavailable_test_frame_for(project: &str, reason: &str) -> Vec<u8> {
+        let mut frame = b"NQG3\0".to_vec();
+        for value in [project, "s", reason] {
             frame.extend_from_slice(&(value.len() as u32).to_le_bytes());
             frame.extend_from_slice(value.as_bytes());
         }
@@ -3064,7 +3275,7 @@ mod tests {
     }
 
     fn read_test_wire(suffix: &[u8]) -> usize {
-        read_test_frame(&unavailable_test_frame("r"), suffix)
+        read_test_frame(&unavailable_test_frame(TEST_REASON), suffix)
     }
 
     fn read_test_frame(frame: &[u8], suffix: &[u8]) -> usize {
@@ -3263,6 +3474,7 @@ mod tests {
             let error = owner.cleanup_error(error);
             assert!(error.to_string().contains("NIR1_GRAPH_WORKER_CLEANUP_UNPROVED"));
             assert!(owner.region.quarantined);
+            assert_eq!(owner.retirement(), CQueryRetirement::Quarantined);
             assert!(!owner.cleanup_proved_for_test());
             assert!(authority.claim_c_query_child().is_none());
             drop(owner);
@@ -3271,6 +3483,101 @@ mod tests {
             // The process owns the intentionally retained claim/participant;
             // no external child, fixture deletion, reloan or replacement here.
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parent_frame_acceptance_rejects_nqg1_and_non_allowlisted_reason() -> Result<()> {
+        use super::super::{Nir1GraphResponse, Nir1QualifiedGraph};
+        use worker_frame::UnavailableCategory;
+
+        let request = Nir1GraphRequest {
+            project_id: "p".into(),
+            query_scene_id: "s".into(),
+            seed_entity_id: "e".into(),
+        };
+        // An allowlisted refusal is typed and keeps the established text.
+        for (reason, expected, category) in [
+            (
+                TEST_REASON,
+                UnavailableReason::QueryInvalidated,
+                UnavailableCategory::Timeout,
+            ),
+            (
+                "query-worker-work-scene-limit-pre-cleanup-work-failed-scene-limit",
+                UnavailableReason::parse(
+                    "query-worker-work-scene-limit-pre-cleanup-work-failed-scene-limit",
+                )
+                .expect("allowlisted"),
+                UnavailableCategory::Limit,
+            ),
+        ] {
+            let error = accept_published_frame(&unavailable_test_frame(reason), &request)
+                .expect_err("an unavailable frame never becomes a result");
+            let unavailable = error
+                .downcast_ref::<CQueryWorkerUnavailable>()
+                .expect("typed worker refusal");
+            assert_eq!(unavailable.reason, expected);
+            assert_eq!(unavailable.reason.category(), category);
+            assert_eq!(
+                error.to_string(),
+                format!("NIR1_GRAPH_WORKER_UNAVAILABLE: {reason}")
+            );
+        }
+        // Free text is refused as a malformed frame and never surfaced.
+        for reason in ["r", "private detail", "query-budget-or-validation-failed"] {
+            let error = accept_published_frame(&unavailable_test_frame(reason), &request)
+                .expect_err("non-allowlisted reason");
+            assert!(error.downcast_ref::<CQueryWorkerUnavailable>().is_none());
+            assert_eq!(error.to_string(), "NIR1_GRAPH_FRAME_REASON");
+        }
+        // Only NQG3 is accepted.
+        for retired_magic in [b"NQG1", b"NQG2"] {
+            let mut retired = unavailable_test_frame(TEST_REASON);
+            retired[..4].copy_from_slice(retired_magic);
+            assert_eq!(
+                accept_published_frame(&retired, &request)
+                    .expect_err("retired frame")
+                    .to_string(),
+                "NIR1_GRAPH_FRAME_VERSION"
+            );
+        }
+        assert_eq!(
+            accept_published_frame(&unavailable_test_frame_for("other", TEST_REASON), &request)
+                .expect_err("another project")
+                .to_string(),
+            "NIR1_GRAPH_WORKER_PROJECT_MISMATCH"
+        );
+
+        // An available frame is bound to the request's seed.
+        let response = Nir1GraphResponse {
+            status: "available",
+            project_id: "p".into(),
+            query_scene_id: "s".into(),
+            scope_revision: Some("scope".into()),
+            graph: Some(Nir1QualifiedGraph {
+                seed_entity_id: "e".into(),
+                generation: 1,
+                nodes: Vec::new(),
+                edges: Vec::new(),
+                scene_total: 0,
+                scenes: Vec::new(),
+            }),
+            reason: None,
+        };
+        let frame = worker_frame::encode(&response)?;
+        let view = accept_published_frame(&frame, &request)?;
+        assert_eq!(view.graph().map(|graph| graph.seed()), Some("e"));
+        let other_seed = Nir1GraphRequest {
+            seed_entity_id: "other".into(),
+            ..request.clone()
+        };
+        assert_eq!(
+            accept_published_frame(&frame, &other_seed)
+                .expect_err("another seed")
+                .to_string(),
+            "NIR1_GRAPH_WORKER_SEED_MISMATCH"
+        );
         Ok(())
     }
 
@@ -3292,7 +3599,7 @@ mod tests {
     #[test]
     fn reader_publication_timestamps_capture_commit_then_eof() {
         let (_, stamps) = read_test_frame_with_timing(
-            &unavailable_test_frame("r"),
+            &unavailable_test_frame(TEST_REASON),
             worker_frame::TERMINAL_SUCCESS_COMMIT,
         );
         assert!(matches!(
@@ -3337,9 +3644,13 @@ mod tests {
         assert_ne!(events & READER_EOF, 0);
         assert!(!result_wire_complete(events));
 
+        // The marker bytes inside a free-text field are payload, not COMMIT.
         let marker_in_payload = worker_frame::TERMINAL_SUCCESS_COMMIT;
         let events = read_test_frame(
-            &unavailable_test_frame(std::str::from_utf8(marker_in_payload).unwrap()),
+            &unavailable_test_frame_for(
+                std::str::from_utf8(marker_in_payload).unwrap(),
+                TEST_REASON,
+            ),
             &[],
         );
         assert_ne!(events & READER_FAILED, 0);
@@ -3433,7 +3744,7 @@ mod tests {
         let request_len = request_len(&request)?;
         let project_prefix = request.project_id.as_bytes();
         let stage_end = project_prefix.len() + LAUNCH_STAGING_BYTES;
-        let frame = unavailable_test_frame("r");
+        let frame = unavailable_test_frame(TEST_REASON);
         let mut wire = vec![b'R'];
         wire.extend_from_slice(&(frame.len() as u32).to_le_bytes());
         wire.extend_from_slice(&frame);
@@ -3551,8 +3862,264 @@ mod tests {
         let bytes = unsafe { native.bytes() };
         assert_eq!(&bytes[..frame.len()], frame.as_slice());
         let view = worker_frame::validate(&bytes[..frame.len()])?;
-        assert_eq!(view.project, request.project_id);
-        assert_eq!(view.scene, request.query_scene_id);
+        assert_eq!(view.project(), request.project_id);
+        assert_eq!(view.query_scene(), request.query_scene_id);
+        Ok(())
+    }
+
+    #[test]
+    fn failure_classification_covers_every_owner_marker() {
+        let unavailable = anyhow::Error::from(CQueryWorkerUnavailable {
+            reason: UnavailableReason::RegistrationDrift,
+        });
+        assert_eq!(
+            classify_c_query_failure(&unavailable),
+            CQueryFailure::Unavailable(UnavailableReason::RegistrationDrift)
+        );
+        let cases = [
+            ("NIR1_GRAPH_QUERY_DEADLINE_NO_TIMELY_FRAME", CQueryFailure::Deadline),
+            ("NIR1_GRAPH_WORKER_CALLER_CANCELLED", CQueryFailure::Cancelled),
+            ("NEX_WORKSPACE_BINDING_UNAVAILABLE", CQueryFailure::BindingLost),
+            ("NIR1_GRAPH_WORKER_OWNER_CLOSED", CQueryFailure::BindingLost),
+            ("NIR1_GRAPH_WORKER_CAPACITY_BUSY", CQueryFailure::CapacityBusy),
+            ("NIR1_GRAPH_WORKER_BUSY", CQueryFailure::CapacityBusy),
+            ("NIR1_GRAPH_WORKER_CLEANUP_UNPROVED", CQueryFailure::CleanupUnproved),
+            (
+                "NIR1_C_QUERY_STARTUP_CANONICAL_REGISTRATION_REFUSED",
+                CQueryFailure::StartupRegistrationRefused,
+            ),
+            ("NIR1_GRAPH_WORKER_EXIT_BEFORE_READY", CQueryFailure::WorkerStartup),
+            ("NIR1_GRAPH_WORKER_START_TIMEOUT", CQueryFailure::WorkerStartup),
+            ("NIR1_GRAPH_WORKER_READY_PIPE_CLOSED", CQueryFailure::WorkerStartup),
+            ("NIR1_GRAPH_WORKER_PATH", CQueryFailure::WorkerStartup),
+            ("NIR1_GRAPH_WORKER_WORKSPACE_PATH", CQueryFailure::WorkerStartup),
+            ("unclassified owner text", CQueryFailure::Other),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(classify_c_query_failure(&anyhow!(text)), expected, "{text}");
+        }
+        assert_eq!(
+            classify_c_query_failure(&startup_exit_error_from_bytes(
+                b"NIR1_C_QUERY_STARTUP_CANONICAL_REGISTRATION_REFUSED\n"
+            )),
+            CQueryFailure::StartupRegistrationRefused
+        );
+        // CQ-LIM-2: a registration that ends before READY because an approved
+        // Revision is over the per-Revision limit is the same closed refusal,
+        // from a fixed marker only: nothing else the worker writes is passed on.
+        let over_limit = startup_exit_error_from_bytes(
+            b"NIR1_C_QUERY_STARTUP_REGISTRATION_REVISION_INPUT_LIMIT\n",
+        );
+        assert!(format!("{over_limit:#}")
+            .contains("NIR1_GRAPH_WORKER_EXIT_BEFORE_READY: NIR1_C_QUERY_STARTUP_REGISTRATION_REVISION_INPUT_LIMIT"));
+        assert_eq!(
+            classify_c_query_failure(&over_limit),
+            CQueryFailure::StartupRegistrationRefused
+        );
+        let forged = startup_exit_error_from_bytes(
+            b"NIR1_C_QUERY_STARTUP_REGISTRATION_REVISION_INPUT_LIMIT secret\n",
+        );
+        assert!(!format!("{forged:#}").contains("secret"));
+        assert_eq!(
+            classify_c_query_failure(&forged),
+            CQueryFailure::WorkerStartup
+        );
+        assert_eq!(
+            classify_c_query_failure(&startup_exit_error_from_bytes(b"")),
+            CQueryFailure::WorkerStartup
+        );
+        let io = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert_eq!(classify_c_query_failure(&io), CQueryFailure::WorkerStartup);
+        let lifecycle = anyhow::Error::from(LifecycleError::InvalidState);
+        assert_eq!(classify_c_query_failure(&lifecycle), CQueryFailure::BindingLost);
+        let wrapped = anyhow!(
+            "NIR1_GRAPH_WORKER_CLEANUP_UNPROVED: NIR1_GRAPH_QUERY_DEADLINE_NO_TIMELY_FRAME"
+        );
+        assert_eq!(
+            classify_c_query_failure(&wrapped),
+            CQueryFailure::CleanupUnproved
+        );
+    }
+
+    #[test]
+    fn worker_command_is_cleared_rooted_and_absolute_only() -> Result<()> {
+        let directory =
+            std::env::temp_dir().join(format!("grimodex-c-query-command-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory)?;
+        let worker = directory.join("nir1-c-query-worker");
+        let mut command = Command::new(&worker);
+        command.env("NIR1_GRAPH_PARENT_ONLY_SENTINEL", "must-not-survive");
+        configure_worker_process(&mut command, &worker)?;
+        assert_eq!(command.get_current_dir(), Some(directory.as_path()));
+        #[cfg(unix)]
+        assert_eq!(command.get_envs().count(), 0);
+        // Windows keeps exactly one name: an absolute SystemRoot copied from the parent.
+        #[cfg(windows)]
+        {
+            let kept: Vec<_> = command.get_envs().collect();
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].0, std::ffi::OsStr::new("SystemRoot"));
+            assert!(kept[0]
+                .1
+                .is_some_and(|value| Path::new(value).is_absolute()));
+        }
+        let kept_before_sentinel = command.get_envs().count();
+        command.env("NIR1_C_QUERY_TEST_SENTINEL", "re-added-after-clear");
+        assert_eq!(command.get_envs().count(), kept_before_sentinel + 1);
+        assert!(configure_worker_process(
+            &mut Command::new("nir1-c-query-worker"),
+            Path::new("nir1-c-query-worker")
+        )
+        .is_err());
+        assert!(configure_worker_process(&mut Command::new("/"), Path::new("/")).is_err());
+        std::fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
+
+    /// DR-CP2B-TOCTOU-1: the path is a regular file when the owner is made and
+    /// something else when it prepares. The failure is the marker (no spawn was
+    /// tried, so no OS error), classified as a startup failure; nothing is left
+    /// holding the process slot.
+    #[test]
+    fn prepare_rechecks_the_worker_file_before_it_spawns() -> Result<()> {
+        let _slot = native_slot_test_guard();
+        use crate::state::{ActiveWorkspace, WorkspaceState};
+        use crate::workspace_lifecycle::{LiveBinding, WorkspaceLifecycleCompatibilityView};
+
+        let root = std::env::temp_dir().join(format!(
+            "grimodex-c-query-recheck-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let worker = root.join("nir1-c-query-worker");
+        std::fs::write(&worker, b"")?;
+        assert!(ensure_worker_is_file(&worker).is_ok());
+        assert!(ensure_worker_is_file(&root).is_err());
+        assert!(ensure_worker_is_file(&root.join("missing")).is_err());
+
+        let workspace = root.join("workspace");
+        let db = crate::Database::new(std::path::Path::new(":memory:"))?;
+        let authority = WorkspaceAuthority::from_database_for_test(db, workspace)?;
+        let binding = LiveBinding::new(
+            authority.path().to_string_lossy().into_owned(),
+            format!("test-workspace:{}", authority.identity()),
+            authority.identity(),
+            0,
+        );
+        let state = WorkspaceState {
+            inner: std::sync::Mutex::new(Some(ActiveWorkspace::new(std::sync::Arc::clone(
+                &authority,
+            )))),
+            safe_mode: crate::recovery::SafeModeState::default(),
+            switching: WorkspaceLifecycleCompatibilityView::new(false),
+            open_lock: std::sync::Mutex::new(Default::default()),
+        };
+        state.lifecycle_core().set_ready(binding)?;
+        for swapped in ["removed", "directory"] {
+            let snapshot = crate::state::active_workspace_snapshot(&state)?;
+            let mut owner = CQueryWorkerOwner::new(snapshot, worker.clone());
+            // The constructor-time check passed; now the path changes.
+            std::fs::remove_file(&worker).ok();
+            std::fs::remove_dir_all(&worker).ok();
+            if swapped == "directory" {
+                std::fs::create_dir(&worker)?;
+            }
+            let error = owner.prepare("project").expect_err(swapped);
+            let text = format!("{error:#}");
+            assert!(text.contains("NIR1_GRAPH_WORKER_PATH"), "{swapped}: {text}");
+            assert!(
+                error
+                    .chain()
+                    .all(|cause| cause.downcast_ref::<std::io::Error>().is_none()),
+                "{swapped}: no spawn was tried: {text}"
+            );
+            assert_eq!(classify_c_query_failure(&error), CQueryFailure::WorkerStartup);
+            assert_eq!(owner.retire(), CQueryRetirement::Retired);
+            assert!(!C_QUERY_CAPACITY_IN_USE.load(Ordering::Acquire));
+            std::fs::remove_dir_all(&worker).ok();
+            std::fs::remove_file(&worker).ok();
+            std::fs::write(&worker, b"")?;
+        }
+        drop(state.inner.lock().expect("workspace lock").take());
+        drop(authority);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// The re-check is the statement right before the one spawn.
+    #[test]
+    fn worker_file_recheck_precedes_the_spawn() {
+        let source = include_str!("c_query_worker.rs");
+        let spawn = source.find("Command::new(&worker)").expect("the spawn");
+        let check = source.find("ensure_worker_is_file(&worker)?;").expect("the re-check");
+        assert!(check < spawn && spawn - check < 100);
+    }
+
+    #[test]
+    fn retirement_reports_holding_then_retired_and_releases_capacity() -> Result<()> {
+        let _slot = native_slot_test_guard();
+        use crate::state::{ActiveWorkspace, WorkspaceState};
+        use crate::workspace_lifecycle::{LiveBinding, WorkspaceLifecycleCompatibilityView};
+
+        let path = std::env::temp_dir().join(format!(
+            "grimodex-c-query-retirement-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = crate::Database::new(std::path::Path::new(":memory:"))?;
+        let authority = WorkspaceAuthority::from_database_for_test(db, path.clone())?;
+        let binding = LiveBinding::new(
+            authority.path().to_string_lossy().into_owned(),
+            format!("test-workspace:{}", authority.identity()),
+            authority.identity(),
+            0,
+        );
+        let state = WorkspaceState {
+            inner: std::sync::Mutex::new(Some(ActiveWorkspace::new(std::sync::Arc::clone(
+                &authority,
+            )))),
+            safe_mode: crate::recovery::SafeModeState::default(),
+            switching: WorkspaceLifecycleCompatibilityView::new(false),
+            open_lock: std::sync::Mutex::new(Default::default()),
+        };
+        let core = state.lifecycle_core();
+        core.set_ready(binding)?;
+
+        // An unprepared owner keeps only its snapshot: Holding until retired.
+        let snapshot = crate::state::active_workspace_snapshot(&state)?;
+        let owner = CQueryWorkerOwner::new(snapshot, PathBuf::new());
+        assert_eq!(owner.retirement(), CQueryRetirement::Holding);
+        assert_eq!(owner.retire(), CQueryRetirement::Retired);
+        assert_eq!(core.workspace_participant_count()?, 0);
+
+        // A READY-like owner keeps the child claim and Native region until retired.
+        let snapshot = crate::state::active_workspace_snapshot(&state)?;
+        let claim = snapshot
+            .authority
+            .claim_c_query_child()
+            .ok_or_else(|| anyhow!("test child claim unavailable"))?;
+        let mut owner = CQueryWorkerOwner::new(snapshot, PathBuf::new());
+        owner.region.claim = Some(claim);
+        owner.region.storage = Some(reserve_storage()?);
+        owner
+            .region
+            .native_region()
+            .ok_or_else(|| anyhow!("test Native region unavailable"))?
+            .mailbox
+            .events
+            .fetch_or(READER_READY, Ordering::Release);
+        drop(state.inner.lock().expect("workspace lock").take());
+        drop(authority);
+        owner.release_authority_after_ready()?;
+        assert_eq!(owner.retirement(), CQueryRetirement::Holding);
+        assert!(C_QUERY_CAPACITY_IN_USE.load(Ordering::Acquire));
+        assert_eq!(owner.retire(), CQueryRetirement::Retired);
+        assert!(!C_QUERY_CAPACITY_IN_USE.load(Ordering::Acquire));
+        assert_eq!(core.workspace_participant_count()?, 0);
+        drop(
+            crate::workspace_lease::acquire_exclusive(&path, Duration::ZERO)
+                .expect("retired claim releases its exact file lease"),
+        );
+        let _ = std::fs::remove_dir_all(path);
         Ok(())
     }
 

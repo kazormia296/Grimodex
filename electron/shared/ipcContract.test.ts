@@ -2,25 +2,33 @@
  * ipcContract の純関数部の単体テスト（設計書 §8 S4:
  * allowlist / envelope / 引数アダプタ）。node 環境（vitest.electron.config.ts）。
  */
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 
 import {
   BACKEND_EVENT_CHANNEL_ALLOWLIST,
+  classifyKnownIpcError,
   clampZoomFactor,
   dispatchInvoke,
   EVENT_CHANNEL_ALLOWLIST,
   IPC_BACKEND_UNAVAILABLE_MARKER,
   IPC_UNIMPLEMENTED_MARKER,
+  MASTRA_AGENT_WRITE_COMPLETED_EVENT,
+  parseMastraAgentWriteCompletedEvent,
   isAllowedBackendEventChannel,
   isAllowedEventChannel,
   isAllowedMainEventChannel,
   isAllowedRendererEventChannel,
   isSafeExternalUrl,
   MAIN_EVENT_CHANNEL_ALLOWLIST,
+  MAIN_GRANT_SIDECAR,
   NAPI_COMMANDS,
   RENDERER_EVENT_CHANNEL_ALLOWLIST,
+  resolveRequiredAiKeyAndSettings,
+  runAiAuditAppendBatch,
   SHELL_COMMAND_NAMES,
   toErrorString,
+  TREE_NODE_RESTORE_STATE_KEYS,
   unimplementedError,
 } from "./ipcContract.js";
 import type { NapiBackendLike } from "./ipcContract.js";
@@ -706,6 +714,12 @@ function fakeBackend(overrides: Partial<NapiBackendLike> = {}): {
         '[{"runId":"r1","projectId":"p1","surfacePathId":"chronicle.extract","status":"completed","snapshotDigest":null,"createdAt":"2026-01-01T00:00:00.000Z","startedAt":null,"completedAt":null}]',
       ),
     ) as never,
+    narrativeExtractionResolveCodexCatalogRevision: record(
+      "narrativeExtractionResolveCodexCatalogRevision",
+      Promise.resolve(
+        '{"sourceKind":"codex-catalog","sourceKey":"project:codex-catalog:p1","revisionToken":"sha256:00"}',
+      ),
+    ) as never,
     narrativeExtractionIsRunResumableForReview: record(
       "narrativeExtractionIsRunResumableForReview",
       Promise.resolve(
@@ -715,6 +729,14 @@ function fakeBackend(overrides: Partial<NapiBackendLike> = {}): {
     narrativeExtractionListChronicleTaskResumeCandidates: record(
       "narrativeExtractionListChronicleTaskResumeCandidates",
       Promise.resolve("[]"),
+    ) as never,
+    narrativeExtractionListSceneProposals: record(
+      "narrativeExtractionListSceneProposals",
+      Promise.resolve('{"items":[],"nextCursor":null,"limit":20}'),
+    ) as never,
+    narrativeExtractionListRedecidableProposals: record(
+      "narrativeExtractionListRedecidableProposals",
+      Promise.resolve('{"items":[],"total":0,"nextCursor":null,"limit":20}'),
     ) as never,
     narrativeExtractionCancelRun: record(
       "narrativeExtractionCancelRun",
@@ -764,6 +786,18 @@ function fakeBackend(overrides: Partial<NapiBackendLike> = {}): {
       "narrativeExtractionAppendHumanDecision",
       Promise.resolve(
         '{"decisionId":"d1","proposalId":"p1","revisionId":"rv1","decision":"approved","status":"approved"}',
+      ),
+    ) as never,
+    narrativeExtractionChronicleBulkApprove: record(
+      "narrativeExtractionChronicleBulkApprove",
+      Promise.resolve(
+        '{"approved":[],"skipped":[],"failed":[],"stopped":false}',
+      ),
+    ) as never,
+    narrativeExtractionReapproveAppliedProposals: record(
+      "narrativeExtractionReapproveAppliedProposals",
+      Promise.resolve(
+        '{"approved":[],"skipped":[],"failed":[],"stopped":false}',
       ),
     ) as never,
     narrativeExtractionReviseAndDecide: record(
@@ -939,8 +973,96 @@ describe("EVENT_CHANNEL_ALLOWLIST", () => {
     // napi Phase 2 実証チャネル
     "backend:ready",
     "workspace:opened",
+    "mastra:agent-turn-progress",
+    "mastra:agent-turn-question",
+    MASTRA_AGENT_WRITE_COMPLETED_EVENT,
+    // CP-3a: Graph owner の通知（backend 発のみ）
+    "related-scenes:graph-ready",
   ])("allows %s", (channel) => {
     expect(isAllowedEventChannel(channel)).toBe(true);
+  });
+
+  it("registers Mastra progress as a main-only event", () => {
+    expect(MAIN_EVENT_CHANNEL_ALLOWLIST).toContain(
+      "mastra:agent-turn-progress",
+    );
+    expect(isAllowedMainEventChannel("mastra:agent-turn-progress")).toBe(true);
+    expect(isAllowedBackendEventChannel("mastra:agent-turn-progress")).toBe(
+      false,
+    );
+    expect(isAllowedRendererEventChannel("mastra:agent-turn-progress")).toBe(
+      false,
+    );
+  });
+
+  it("registers the Mastra UI question as a main-only event", () => {
+    expect(MAIN_EVENT_CHANNEL_ALLOWLIST).toContain(
+      "mastra:agent-turn-question",
+    );
+    expect(isAllowedMainEventChannel("mastra:agent-turn-question")).toBe(true);
+    expect(isAllowedBackendEventChannel("mastra:agent-turn-question")).toBe(
+      false,
+    );
+    expect(isAllowedRendererEventChannel("mastra:agent-turn-question")).toBe(
+      false,
+    );
+  });
+
+  it("registers Mastra write completion as a main-only event", () => {
+    expect(MAIN_EVENT_CHANNEL_ALLOWLIST).toContain(
+      MASTRA_AGENT_WRITE_COMPLETED_EVENT,
+    );
+    expect(isAllowedMainEventChannel(MASTRA_AGENT_WRITE_COMPLETED_EVENT)).toBe(
+      true,
+    );
+    expect(
+      isAllowedBackendEventChannel(MASTRA_AGENT_WRITE_COMPLETED_EVENT),
+    ).toBe(false);
+    expect(
+      isAllowedRendererEventChannel(MASTRA_AGENT_WRITE_COMPLETED_EVENT),
+    ).toBe(false);
+  });
+
+  it("parses only targetId and undoId for Mastra write completion", () => {
+    expect(
+      parseMastraAgentWriteCompletedEvent({
+        targetId: "scene-1",
+        undoId: "undo-1",
+      }),
+    ).toEqual({ targetId: "scene-1", undoId: "undo-1" });
+    expect(
+      parseMastraAgentWriteCompletedEvent({
+        targetId: "scene-1",
+        undoId: "undo-1",
+        content: "private manuscript body",
+      }),
+    ).toBeNull();
+    expect(
+      parseMastraAgentWriteCompletedEvent({
+        targetId: "scene-1",
+        undoId: "undo-1",
+        extra: true,
+      }),
+    ).toBeNull();
+
+    const invalidEvents: unknown[] = [
+      { targetId: "", undoId: "undo-1" },
+      { targetId: "x".repeat(201), undoId: "undo-1" },
+      { targetId: " scene-1", undoId: "undo-1" },
+      { targetId: "scene-1 ", undoId: "undo-1" },
+      { targetId: "scene\n1", undoId: "undo-1" },
+      { targetId: "scene-1" },
+      ["scene-1", "undo-1"],
+      new (class {
+        targetId = "scene-1";
+        undoId = "undo-1";
+      })(),
+      { targetId: ["scene-1"], undoId: "undo-1" },
+      { targetId: "scene-1", undoId: new String("undo-1") },
+    ];
+    for (const event of invalidEvents) {
+      expect(parseMastraAgentWriteCompletedEvent(event)).toBeNull();
+    }
   });
 
   it.each([
@@ -984,6 +1106,26 @@ describe("EVENT_CHANNEL_ALLOWLIST", () => {
       expect(isAllowedBackendEventChannel(channel)).toBe(false);
     },
   );
+
+  it("related-scenes:graph-ready は backend allowlist だけに 1 件属し、renderer 発では送れない", () => {
+    expect(
+      BACKEND_EVENT_CHANNEL_ALLOWLIST.filter(
+        (channel) => channel === "related-scenes:graph-ready",
+      ),
+    ).toHaveLength(1);
+    expect(EVENT_CHANNEL_ALLOWLIST).toContain("related-scenes:graph-ready");
+    expect(isAllowedBackendEventChannel("related-scenes:graph-ready")).toBe(
+      true,
+    );
+    expect(isAllowedRendererEventChannel("related-scenes:graph-ready")).toBe(
+      false,
+    );
+    expect(isAllowedMainEventChannel("related-scenes:graph-ready")).toBe(false);
+    // 近い名前は前方一致で通らない
+    expect(isAllowedBackendEventChannel("related-scenes:graph-ready2")).toBe(
+      false,
+    );
+  });
 
   it("updater event は main allowlist だけに属する", () => {
     expect(isAllowedMainEventChannel("updater:download-progress")).toBe(true);
@@ -1148,6 +1290,147 @@ describe("dispatchInvoke", () => {
         args: [{ projectId: "project-resume", limit: 5 }],
       },
     ]);
+  });
+
+  it("Codex catalog revision forwards only the Project and the workspace binding (DR-CSX-1)", async () => {
+    const { backend, calls } = fakeBackend();
+    const result = await dispatchInvoke(
+      "narrative_extraction_resolve_codex_catalog_revision",
+      {
+        payload: { projectId: "p1" },
+        workspaceBinding: extractionWorkspaceBinding,
+      },
+      { backend, shell: noShell },
+    );
+    expect(result).toEqual({
+      ok: true,
+      value: {
+        sourceKind: "codex-catalog",
+        sourceKey: "project:codex-catalog:p1",
+        revisionToken: "sha256:00",
+      },
+    });
+    expect(calls).toEqual([
+      {
+        method: "narrativeExtractionResolveCodexCatalogRevision",
+        args: [{ projectId: "p1" }, extractionWorkspaceBinding],
+      },
+    ]);
+  });
+
+  it("Codex carryover read forwards only the Project, folder and workspace binding", async () => {
+    const calls: unknown[] = [];
+    const { backend } = fakeBackend();
+    backend.narrativeExtractionCodexCarryoverSource = async (
+      payload: unknown,
+      workspaceBinding: unknown,
+    ) => {
+      calls.push([payload, workspaceBinding]);
+      return JSON.stringify({
+        latestRunId: null,
+        judgments: [],
+        truncated: false,
+      });
+    };
+    const payload = { projectId: "p1", folderId: "f1" };
+    const result = await dispatchInvoke(
+      "narrative_extraction_codex_carryover_source",
+      { payload, workspaceBinding: extractionWorkspaceBinding },
+      { backend, shell: noShell },
+    );
+    expect(result).toEqual({
+      ok: true,
+      value: { latestRunId: null, judgments: [], truncated: false },
+    });
+    expect(calls).toEqual([[payload, extractionWorkspaceBinding]]);
+
+    for (const args of [
+      { workspaceBinding: extractionWorkspaceBinding },
+      { payload },
+      {
+        payload: { projectId: "p1" },
+        workspaceBinding: extractionWorkspaceBinding,
+      },
+      {
+        payload: { projectId: "p1", folderId: "" },
+        workspaceBinding: extractionWorkspaceBinding,
+      },
+      {
+        payload: { projectId: " p1", folderId: "f1" },
+        workspaceBinding: extractionWorkspaceBinding,
+      },
+      {
+        payload: { ...payload, runId: "r1" },
+        workspaceBinding: extractionWorkspaceBinding,
+      },
+      {
+        payload,
+        workspaceBinding: extractionWorkspaceBinding,
+        extra: true,
+      },
+    ]) {
+      const rejected = await dispatchInvoke(
+        "narrative_extraction_codex_carryover_source",
+        args,
+        { backend, shell: noShell },
+      );
+      expect(rejected.ok).toBe(false);
+    }
+    expect(calls).toHaveLength(1);
+  });
+
+  it("Codex catalog revision rejects malformed payloads, bindings and backend skew", async () => {
+    const { backend, calls } = fakeBackend();
+    for (const args of [
+      { workspaceBinding: extractionWorkspaceBinding },
+      { payload: null, workspaceBinding: extractionWorkspaceBinding },
+      { payload: {}, workspaceBinding: extractionWorkspaceBinding },
+      {
+        payload: { projectId: "" },
+        workspaceBinding: extractionWorkspaceBinding,
+      },
+      {
+        payload: { projectId: " p1" },
+        workspaceBinding: extractionWorkspaceBinding,
+      },
+      {
+        payload: { projectId: "p1", sourceKey: "project:scene:s1" },
+        workspaceBinding: extractionWorkspaceBinding,
+      },
+      { payload: { projectId: "p1" } },
+      {
+        payload: { projectId: "p1" },
+        workspaceBinding: extractionWorkspaceBinding,
+        extra: true,
+      },
+    ]) {
+      const result = await dispatchInvoke(
+        "narrative_extraction_resolve_codex_catalog_revision",
+        args,
+        { backend, shell: noShell },
+      );
+      expect(result.ok).toBe(false);
+    }
+    expect(calls).toHaveLength(0);
+
+    const missingMethod = await dispatchInvoke(
+      "narrative_extraction_resolve_codex_catalog_revision",
+      {
+        payload: { projectId: "p1" },
+        workspaceBinding: extractionWorkspaceBinding,
+      },
+      {
+        backend: {
+          ...backend,
+          narrativeExtractionResolveCodexCatalogRevision: undefined,
+        },
+        shell: noShell,
+      },
+    );
+    expect(missingMethod).toMatchObject({
+      ok: false,
+      error: `${IPC_BACKEND_UNAVAILABLE_MARKER} native method narrativeExtractionResolveCodexCatalogRevision`,
+    });
   });
 
   it("exact Review resumability forwards all durable Run coordinates", async () => {
@@ -1344,6 +1627,171 @@ describe("dispatchInvoke", () => {
     expect(missingMethod).toMatchObject({
       ok: false,
       error: `${IPC_BACKEND_UNAVAILABLE_MARKER} native method narrativeExtractionListChronicleTaskResumeCandidates`,
+    });
+  });
+
+  it("Scene proposals read forwards only the strict page query and leaves the cap to Native", async () => {
+    const { backend, calls } = fakeBackend();
+
+    const first = await dispatchInvoke(
+      "narrative_extraction_list_scene_proposals",
+      { payload: { projectId: "project-1", sceneId: "scene-1" } },
+      { backend, shell: noShell },
+    );
+    expect(first).toEqual({
+      ok: true,
+      value: { items: [], nextCursor: null, limit: 20 },
+    });
+
+    // A size above Native's cap is not Main's to refuse: Native cuts it.
+    const paged = {
+      projectId: "project-1",
+      sceneId: "scene-1",
+      cursor: "revision-9",
+      limit: 1000,
+    };
+    await dispatchInvoke(
+      "narrative_extraction_list_scene_proposals",
+      { payload: paged },
+      { backend, shell: noShell },
+    );
+    expect(calls).toEqual([
+      {
+        method: "narrativeExtractionListSceneProposals",
+        args: [{ projectId: "project-1", sceneId: "scene-1" }],
+      },
+      {
+        method: "narrativeExtractionListSceneProposals",
+        args: [paged],
+      },
+    ]);
+  });
+
+  it("Scene proposals read rejects malformed input and backend skew", async () => {
+    const { backend, calls } = fakeBackend();
+    const base = { projectId: "project-1", sceneId: "scene-1" };
+    for (const payload of [
+      null,
+      [],
+      "payload",
+      {},
+      { projectId: "project-1" },
+      { sceneId: "scene-1" },
+      { ...base, projectId: "" },
+      { ...base, projectId: " project-1" },
+      { ...base, sceneId: "scene-1 " },
+      { ...base, sceneId: "   " },
+      { ...base, sceneId: "s".repeat(257) },
+      // 86 x 3 bytes = 258 bytes, though only 86 UTF-16 units.
+      { ...base, sceneId: "場".repeat(86) },
+      { ...base, cursor: "" },
+      { ...base, cursor: " rev" },
+      { ...base, cursor: "c".repeat(257) },
+      { ...base, cursor: 7 },
+      { ...base, limit: 0 },
+      { ...base, limit: -1 },
+      { ...base, limit: 1.5 },
+      { ...base, limit: "5" },
+      { ...base, limit: 0x1_0000_0000 },
+      { ...base, unknown: true },
+    ]) {
+      const result = await dispatchInvoke(
+        "narrative_extraction_list_scene_proposals",
+        { payload },
+        { backend, shell: noShell },
+      );
+      expect(result.ok, JSON.stringify(payload)).toBe(false);
+    }
+    expect(calls).toHaveLength(0);
+
+    const missingMethod = await dispatchInvoke(
+      "narrative_extraction_list_scene_proposals",
+      { payload: base },
+      {
+        backend: {
+          ...backend,
+          narrativeExtractionListSceneProposals: undefined,
+        },
+        shell: noShell,
+      },
+    );
+    expect(missingMethod).toMatchObject({
+      ok: false,
+      error: `${IPC_BACKEND_UNAVAILABLE_MARKER} native method narrativeExtractionListSceneProposals`,
+    });
+  });
+
+  it("forwards only the project-wide redecidable page query to Native", async () => {
+    const { backend, calls } = fakeBackend();
+    const command = "narrative_extraction_list_redecidable_proposals";
+    const projectId = "界".repeat(85) + "x"; // Exactly 256 UTF-8 bytes.
+    const first = { projectId };
+    const paged = { projectId, cursor: projectId, limit: 1000 };
+    for (const payload of [first, paged]) {
+      const result = await dispatchInvoke(
+        command,
+        { payload },
+        { backend, shell: noShell },
+      );
+      expect(result).toEqual({
+        ok: true,
+        value: { items: [], total: 0, nextCursor: null, limit: 20 },
+      });
+    }
+    expect(calls).toEqual(
+      [first, paged].map((payload) => ({
+        method: "narrativeExtractionListRedecidableProposals",
+        args: [payload],
+      })),
+    );
+  });
+
+  it("rejects invalid redecidable queries before Native and reports an old binding", async () => {
+    const { backend, calls } = fakeBackend();
+    const command = "narrative_extraction_list_redecidable_proposals";
+    const base = { projectId: "project-1" };
+    for (const payload of [
+      null,
+      [],
+      "payload",
+      {},
+      { projectId: "" },
+      { projectId: " project-1" },
+      { projectId: "場".repeat(86) },
+      { ...base, cursor: null },
+      { ...base, cursor: "" },
+      { ...base, cursor: "p1 " },
+      { ...base, cursor: "場".repeat(86) },
+      { ...base, limit: 0 },
+      { ...base, limit: -1 },
+      { ...base, limit: 1.5 },
+      { ...base, limit: "1" },
+      { ...base, limit: 0x1_0000_0000 },
+      { ...base, sceneId: "scene-1" },
+      { ...base, unknown: true },
+    ]) {
+      const result = await dispatchInvoke(
+        command,
+        { payload },
+        { backend, shell: noShell },
+      );
+      expect(result.ok, JSON.stringify(payload)).toBe(false);
+    }
+    expect(calls).toHaveLength(0);
+    const missing = await dispatchInvoke(
+      command,
+      { payload: base },
+      {
+        backend: {
+          ...backend,
+          narrativeExtractionListRedecidableProposals: undefined,
+        },
+        shell: noShell,
+      },
+    );
+    expect(missing).toMatchObject({
+      ok: false,
+      error: `${IPC_BACKEND_UNAVAILABLE_MARKER} native method narrativeExtractionListRedecidableProposals`,
     });
   });
 
@@ -1700,6 +2148,119 @@ describe("dispatchInvoke", () => {
 // 引数アダプタ（camelCase → napi シグネチャの明示写像、§5.2）
 // ─────────────────────────────────────────────────────────────────────────────
 
+describe("nir1_change_review_read contract", () => {
+  const request = {
+    expectedWorkspacePath: "/workspace-1",
+    projectId: "project-1",
+    revisionId: "revision-1",
+  };
+
+  it("passes a valid request to the read-only N-API command and parses Unavailable", async () => {
+    const method = vi
+      .fn()
+      .mockResolvedValue(
+        '{"status":"unavailable","result":{"reason":"current-revision-unavailable"}}',
+      );
+    const { backend } = fakeBackend({ nir1ChangeReviewRead: method });
+
+    const env = await dispatchInvoke("nir1_change_review_read", request, {
+      backend,
+      shell: noShell,
+    });
+
+    expect(env).toEqual({
+      ok: true,
+      value: {
+        status: "unavailable",
+        result: { reason: "current-revision-unavailable" },
+      },
+    });
+    expect(method).toHaveBeenCalledExactlyOnceWith(request);
+  });
+
+  it.each([
+    [{ ...request, expectedWorkspacePath: "" }],
+    [{ ...request, expectedWorkspacePath: " /workspace-1" }],
+    [{ ...request, expectedWorkspacePath: 42 }],
+    [{ projectId: "project-1", revisionId: "revision-1" }],
+    [{ ...request, projectId: "" }],
+    [
+      {
+        expectedWorkspacePath: request.expectedWorkspacePath,
+        revisionId: "revision-1",
+      },
+    ],
+    [{ ...request, projectId: 42 }],
+    [{ ...request, revisionId: "" }],
+    [
+      {
+        expectedWorkspacePath: request.expectedWorkspacePath,
+        projectId: "project-1",
+      },
+    ],
+    [{ ...request, revisionId: 42 }],
+    [{ ...request, extra: true }],
+    [{ ...request, projectId: "p".repeat(513) }],
+    [{ ...request, revisionId: "r".repeat(513) }],
+  ])("rejects invalid request before N-API: %j", async (args) => {
+    const method = vi.fn();
+    const { backend } = fakeBackend({ nir1ChangeReviewRead: method });
+
+    const env = await dispatchInvoke("nir1_change_review_read", args, {
+      backend,
+      shell: noShell,
+    });
+
+    expect(env.ok).toBe(false);
+    expect(method).not.toHaveBeenCalled();
+  });
+
+  it("parses the Available result envelope", async () => {
+    const response = {
+      status: "available",
+      result: {
+        revisionId: "revision-1",
+        previousRevisionIds: [],
+        reviewStatus: "unreviewed",
+        objects: [],
+        freshness: {
+          edgeCount: 0,
+          feedHeadSequence: 0,
+          feedAcknowledgedThroughSequence: 0,
+          buildAction: null,
+        },
+      },
+    };
+    const method = vi.fn().mockResolvedValue(JSON.stringify(response));
+    const { backend } = fakeBackend({ nir1ChangeReviewRead: method });
+
+    const env = await dispatchInvoke("nir1_change_review_read", request, {
+      backend,
+      shell: noShell,
+    });
+
+    expect(env).toEqual({ ok: true, value: response });
+    expect(method).toHaveBeenCalledExactlyOnceWith(request);
+  });
+
+  it("reports a missing native backend as IPC_BACKEND_UNAVAILABLE", async () => {
+    const env = await dispatchInvoke("nir1_change_review_read", request, {
+      backend: null,
+      shell: noShell,
+    });
+
+    expect(env).toMatchObject({
+      ok: false,
+      error: `${IPC_BACKEND_UNAVAILABLE_MARKER} nir1_change_review_read`,
+      errorInfo: {
+        code: "IPC_BACKEND_UNAVAILABLE",
+        outcome: "failed",
+        retryable: false,
+      },
+    });
+  });
+});
+
 describe("NAPI_COMMANDS 引数アダプタ", () => {
   it("C2B Human writer は typed payload を専用N-APIへ一度だけ渡す", async () => {
     const method = vi
@@ -1781,6 +2342,242 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     });
   });
 
+  it("まとめて承認は payload をそのまま N-API へ渡し、結果を返す", async () => {
+    const method = vi
+      .fn()
+      .mockResolvedValue(
+        '{"approved":[{"proposalId":"p1","revisionId":"rv2","decisionId":"d1"}],"skipped":[],"failed":[],"stopped":false}',
+      );
+    const { backend } = fakeBackend({
+      narrativeExtractionChronicleBulkApprove: method,
+    });
+    const payload = {
+      projectId: "project-1",
+      runId: "run-1",
+      targets: [{ proposalId: "p1", revisionId: "rv1" }],
+    };
+
+    const env = await dispatchInvoke(
+      "narrative_extraction_chronicle_bulk_approve",
+      { payload },
+      { backend, shell: noShell },
+    );
+
+    expect(env).toEqual({
+      ok: true,
+      value: {
+        approved: [{ proposalId: "p1", revisionId: "rv2", decisionId: "d1" }],
+        skipped: [],
+        failed: [],
+        stopped: false,
+      },
+    });
+    expect(method).toHaveBeenCalledExactlyOnceWith(payload);
+  });
+
+  it.each([{}, { payload: null }, { payload: 42 }])(
+    "まとめて承認は不正payloadをN-APIへ渡さず拒否する: %j",
+    async (args) => {
+      const method = vi.fn();
+      const { backend } = fakeBackend({
+        narrativeExtractionChronicleBulkApprove: method,
+      });
+
+      const env = await dispatchInvoke(
+        "narrative_extraction_chronicle_bulk_approve",
+        args,
+        { backend, shell: noShell },
+      );
+
+      expect(env.ok).toBe(false);
+      expect(method).not.toHaveBeenCalled();
+    },
+  );
+
+  it("まとめて承認は旧native bindingでbackend unavailableを返す", async () => {
+    const { backend } = fakeBackend();
+    delete (backend as Partial<NapiBackendLike>)
+      .narrativeExtractionChronicleBulkApprove;
+
+    const env = await dispatchInvoke(
+      "narrative_extraction_chronicle_bulk_approve",
+      {
+        payload: {
+          projectId: "p1",
+          runId: "r1",
+          targets: [{ proposalId: "p", revisionId: "v" }],
+        },
+      },
+      { backend, shell: noShell },
+    );
+
+    expect(env).toMatchObject({
+      ok: false,
+      error: `${IPC_BACKEND_UNAVAILABLE_MARKER} native method narrativeExtractionChronicleBulkApprove`,
+    });
+  });
+
+  it("取り込み済み提案の再承認はpayloadをN-APIへ渡し、結果を返す", async () => {
+    const method = vi
+      .fn()
+      .mockResolvedValue(
+        '{"approved":[{"proposalId":"p1","revisionId":"rv1","decisionId":"d1"}],"skipped":[{"proposalId":"p2","reasons":["event-missing"]}],"failed":[],"stopped":false}',
+      );
+    const { backend } = fakeBackend({
+      narrativeExtractionReapproveAppliedProposals: method,
+    });
+    const payload = {
+      projectId: "project-1",
+      targets: [{ proposalId: "p1", revisionId: "rv1" }],
+    };
+
+    const env = await dispatchInvoke(
+      "narrative_extraction_reapprove_applied_proposals",
+      { payload },
+      { backend, shell: noShell },
+    );
+
+    expect(env).toEqual({
+      ok: true,
+      value: {
+        approved: [{ proposalId: "p1", revisionId: "rv1", decisionId: "d1" }],
+        skipped: [{ proposalId: "p2", reasons: ["event-missing"] }],
+        failed: [],
+        stopped: false,
+      },
+    });
+    expect(method).toHaveBeenCalledExactlyOnceWith(payload);
+  });
+
+  it.each([
+    null,
+    42,
+    {},
+    {
+      projectId: 42,
+      targets: [{ proposalId: "p1", revisionId: "v1" }],
+    },
+    {
+      projectId: "p1",
+      targets: [{ proposalId: "p1", revisionId: "v1" }],
+      runId: "r1",
+    },
+    { projectId: " ", targets: [{ proposalId: "p1", revisionId: "v1" }] },
+    { projectId: " p1", targets: [{ proposalId: "p1", revisionId: "v1" }] },
+    { projectId: "p1 ", targets: [{ proposalId: "p1", revisionId: "v1" }] },
+    { projectId: "p1", targets: null },
+    { projectId: "p1", targets: "not-an-array" },
+    { projectId: "p1", targets: [] },
+    { projectId: "p1", targets: [null] },
+    { projectId: "p1", targets: [{ proposalId: "p1" }] },
+    { projectId: "p1", targets: [{ revisionId: "v1" }] },
+    {
+      projectId: "p1",
+      targets: [{ proposalId: "p1", revisionId: "v1", extra: true }],
+    },
+    { projectId: "p1", targets: [{ proposalId: "", revisionId: "v1" }] },
+    { projectId: "p1", targets: [{ proposalId: 1, revisionId: "v1" }] },
+    { projectId: "p1", targets: [{ proposalId: " p1", revisionId: "v1" }] },
+    { projectId: "p1", targets: [{ proposalId: "p1 ", revisionId: "v1" }] },
+    { projectId: "p1", targets: [{ proposalId: "p1", revisionId: "" }] },
+    { projectId: "p1", targets: [{ proposalId: "p1", revisionId: 1 }] },
+    { projectId: "p1", targets: [{ proposalId: "p1", revisionId: " v1" }] },
+    { projectId: "p1", targets: [{ proposalId: "p1", revisionId: "v1 " }] },
+    {
+      projectId: "p1",
+      targets: [
+        { proposalId: "p1", revisionId: "v1" },
+        { proposalId: "p1", revisionId: "v2" },
+      ],
+    },
+  ])(
+    "取り込み済み提案の再承認は不正payloadをN-APIへ渡さない: %j",
+    async (payload) => {
+      const method = vi.fn();
+      const { backend } = fakeBackend({
+        narrativeExtractionReapproveAppliedProposals: method,
+      });
+      const env = await dispatchInvoke(
+        "narrative_extraction_reapprove_applied_proposals",
+        { payload },
+        { backend, shell: noShell },
+      );
+
+      expect(env.ok).toBe(false);
+      expect(method).not.toHaveBeenCalled();
+    },
+  );
+
+  it("取り込み済み提案の再承認は最大4096件を受け付ける", async () => {
+    const method = vi
+      .fn()
+      .mockResolvedValue(
+        '{"approved":[],"skipped":[],"failed":[],"stopped":false}',
+      );
+    const { backend } = fakeBackend({
+      narrativeExtractionReapproveAppliedProposals: method,
+    });
+    const payload = {
+      projectId: "p1",
+      targets: Array.from({ length: 4096 }, (_, index) => ({
+        proposalId: `p${index}`,
+        revisionId: `v${index}`,
+      })),
+    };
+    const env = await dispatchInvoke(
+      "narrative_extraction_reapprove_applied_proposals",
+      { payload },
+      { backend, shell: noShell },
+    );
+
+    expect(env.ok).toBe(true);
+    expect(method).toHaveBeenCalledExactlyOnceWith(payload);
+  });
+
+  it("取り込み済み提案の再承認は4096件を超えるpayloadをN-APIへ渡さない", async () => {
+    const method = vi.fn();
+    const { backend } = fakeBackend({
+      narrativeExtractionReapproveAppliedProposals: method,
+    });
+    const payload = {
+      projectId: "p1",
+      targets: Array.from({ length: 4097 }, (_, index) => ({
+        proposalId: `p${index}`,
+        revisionId: `v${index}`,
+      })),
+    };
+    const env = await dispatchInvoke(
+      "narrative_extraction_reapprove_applied_proposals",
+      { payload },
+      { backend, shell: noShell },
+    );
+
+    expect(env.ok).toBe(false);
+    expect(method).not.toHaveBeenCalled();
+  });
+
+  it("取り込み済み提案の再承認は旧native bindingでbackend unavailableを返す", async () => {
+    const { backend } = fakeBackend();
+    delete (backend as Partial<NapiBackendLike>)
+      .narrativeExtractionReapproveAppliedProposals;
+
+    const env = await dispatchInvoke(
+      "narrative_extraction_reapprove_applied_proposals",
+      {
+        payload: {
+          projectId: "p1",
+          targets: [{ proposalId: "p1", revisionId: "v1" }],
+        },
+      },
+      { backend, shell: noShell },
+    );
+
+    expect(env).toMatchObject({
+      ok: false,
+      error: `${IPC_BACKEND_UNAVAILABLE_MARKER} native method narrativeExtractionReapproveAppliedProposals`,
+    });
+  });
+
   it("A1 scene scope read は workspace/project/scene authority を Native へ渡す", async () => {
     const method = vi
       .fn()
@@ -1849,10 +2646,257 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     });
 
     expect(env.ok).toBe(true);
-    expect(method).toHaveBeenCalledExactlyOnceWith({
-      expectedWorkspacePath: args.expectedWorkspacePath,
-      projectId: args.projectId,
-      sceneId: args.sceneId,
+    // The request keeps its deny-unknown-fields shape; the Main-issued
+    // identity is the trailing wire argument (K3/2 Scope Native admission).
+    expect(method).toHaveBeenCalledExactlyOnceWith(
+      {
+        expectedWorkspacePath: args.expectedWorkspacePath,
+        projectId: args.projectId,
+        sceneId: args.sceneId,
+      },
+      JSON.stringify(args.callerIdentity),
+    );
+  });
+
+  describe("project Scene Scope default（SDEF/1 MD5、DR-SDEF-25・26）", () => {
+    const mainLine = {
+      timeline: { kind: "exact", ref: "timeline:main" },
+      worldline: { kind: "exact", ref: "worldline:prime" },
+      narrativeLayer: { kind: "exact", ref: "layer:manuscript" },
+    };
+    const readResult = {
+      projectId: "project-1",
+      default: {
+        state: "set",
+        queryIdentity: mainLine,
+        materialConstraint: mainLine,
+      },
+      version: 1,
+      sourceToken:
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      updatedAt: "2026-11-04T00:00:00.000Z",
+    };
+    const updatePayload = {
+      projectId: "project-1",
+      requestId: "default-request-1",
+      sessionId: "default-session-1",
+      eventUid: "default-event-1",
+      baseVersion: 0,
+      updatedAt: "2026-11-04T00:00:00.000Z",
+      default: {
+        state: "set",
+        queryIdentity: mainLine,
+        materialConstraint: mainLine,
+      },
+    };
+    const callerIdentity = {
+      profileId: "profile-1",
+      callerId: "caller-1",
+      callerEpoch: 2,
+      senderId: 7,
+      workspaceId: null,
+      sessionId: "session-1",
+    };
+
+    it("read は typed request だけを Native へ渡し、caller identity を末尾の引数にする", async () => {
+      const method = vi.fn().mockResolvedValue(JSON.stringify(readResult));
+      const { backend } = fakeBackend({
+        narrativeScopeProjectDefaultRead: method,
+      });
+      const env = await dispatchInvoke(
+        "narrative_scope_project_default_read",
+        {
+          expectedWorkspacePath: "/workspace/project-1",
+          projectId: "project-1",
+          callerIdentity,
+        },
+        { backend, shell: noShell },
+      );
+      expect(env).toEqual({ ok: true, value: readResult });
+      expect(method).toHaveBeenCalledExactlyOnceWith(
+        {
+          expectedWorkspacePath: "/workspace/project-1",
+          projectId: "project-1",
+        },
+        JSON.stringify(callerIdentity),
+      );
+    });
+
+    it("read は未知の key と空の値を Native の前に拒否する", async () => {
+      const method = vi.fn().mockResolvedValue(JSON.stringify(readResult));
+      const { backend } = fakeBackend({
+        narrativeScopeProjectDefaultRead: method,
+      });
+      for (const args of [
+        {
+          expectedWorkspacePath: "/workspace/project-1",
+          projectId: "project-1",
+          sceneId: "scene-1",
+        },
+        { expectedWorkspacePath: "/workspace/project-1", projectId: "" },
+        { projectId: "project-1" },
+      ]) {
+        const env = await dispatchInvoke(
+          "narrative_scope_project_default_read",
+          args,
+          { backend, shell: noShell },
+        );
+        expect(env.ok).toBe(false);
+      }
+      expect(method).not.toHaveBeenCalled();
+      const unavailable = await dispatchInvoke(
+        "narrative_scope_project_default_read",
+        {
+          expectedWorkspacePath: "/workspace/project-1",
+          projectId: "project-1",
+        },
+        { backend: fakeBackend().backend, shell: noShell },
+      );
+      expect(unavailable).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("IPC_BACKEND_UNAVAILABLE"),
+      });
+    });
+
+    it("update は baseVersion 0 の set と none を通し、payload をそのまま一度だけ渡す", async () => {
+      const method = vi.fn().mockResolvedValue(JSON.stringify(readResult));
+      const { backend } = fakeBackend({
+        narrativeScopeProjectDefaultUpdate: method,
+      });
+      const env = await dispatchInvoke(
+        "narrative_scope_project_default_update",
+        {
+          expectedWorkspacePath: "/workspace/project-1",
+          payload: updatePayload,
+          callerIdentity,
+        },
+        { backend, shell: noShell },
+      );
+      expect(env).toEqual({ ok: true, value: readResult });
+      expect(method).toHaveBeenCalledExactlyOnceWith(
+        {
+          expectedWorkspacePath: "/workspace/project-1",
+          payload: updatePayload,
+        },
+        JSON.stringify(callerIdentity),
+      );
+      const none = {
+        ...updatePayload,
+        baseVersion: 3,
+        default: { state: "none" },
+      };
+      await expect(
+        dispatchInvoke(
+          "narrative_scope_project_default_update",
+          { expectedWorkspacePath: "/workspace/project-1", payload: none },
+          { backend, shell: noShell },
+        ),
+      ).resolves.toMatchObject({ ok: true });
+      expect(method).toHaveBeenLastCalledWith({
+        expectedWorkspacePath: "/workspace/project-1",
+        payload: none,
+      });
+    });
+
+    it("update は未知の key・負の version・閉じていない既定を Native の前に拒否する", async () => {
+      const method = vi.fn().mockResolvedValue(JSON.stringify(readResult));
+      const { backend } = fakeBackend({
+        narrativeScopeProjectDefaultUpdate: method,
+      });
+      const flashback = {
+        ...mainLine,
+        timeline: { kind: "exact", ref: "timeline:flashback" },
+      };
+      const { eventUid: _eventUid, ...missingEventUid } = updatePayload;
+      const invalidPayloads: unknown[] = [
+        { ...updatePayload, extra: true },
+        missingEventUid,
+        { ...updatePayload, baseVersion: -1 },
+        { ...updatePayload, baseVersion: 1.5 },
+        { ...updatePayload, requestId: "" },
+        {
+          ...updatePayload,
+          default: { state: "none", queryIdentity: mainLine },
+        },
+        { ...updatePayload, default: { state: "any" } },
+        {
+          ...updatePayload,
+          default: { ...updatePayload.default, extra: 1 },
+        },
+        {
+          ...updatePayload,
+          default: {
+            ...updatePayload.default,
+            queryIdentity: { ...mainLine, timeline: { kind: "any" } },
+          },
+        },
+        // A non-exact kind is refused even when it carries a ref
+        // (PR-2 review: surviving mutant of the `kind` check).
+        {
+          ...updatePayload,
+          default: {
+            ...updatePayload.default,
+            queryIdentity: {
+              ...mainLine,
+              timeline: { kind: "any", ref: "timeline:main" },
+            },
+            materialConstraint: {
+              ...mainLine,
+              timeline: { kind: "any", ref: "timeline:main" },
+            },
+          },
+        },
+        {
+          ...updatePayload,
+          default: {
+            ...updatePayload.default,
+            queryIdentity: {
+              ...mainLine,
+              timeline: { kind: "unresolved", reason: "x" },
+            },
+          },
+        },
+        {
+          ...updatePayload,
+          default: {
+            ...updatePayload.default,
+            queryIdentity: {
+              ...mainLine,
+              timeline: { kind: "exact", ref: "timeline:main", extra: 1 },
+            },
+          },
+        },
+        {
+          ...updatePayload,
+          default: {
+            ...updatePayload.default,
+            queryIdentity: { ...mainLine, holder: { kind: "reader" } },
+          },
+        },
+        {
+          ...updatePayload,
+          default: { ...updatePayload.default, materialConstraint: flashback },
+        },
+      ];
+      for (const payload of invalidPayloads) {
+        const env = await dispatchInvoke(
+          "narrative_scope_project_default_update",
+          { expectedWorkspacePath: "/workspace/project-1", payload },
+          { backend, shell: noShell },
+        );
+        expect(env.ok).toBe(false);
+      }
+      const unknownTop = await dispatchInvoke(
+        "narrative_scope_project_default_update",
+        {
+          expectedWorkspacePath: "/workspace/project-1",
+          payload: updatePayload,
+          sceneId: "scene-1",
+        },
+        { backend, shell: noShell },
+      );
+      expect(unknownTop.ok).toBe(false);
+      expect(method).not.toHaveBeenCalled();
     });
   });
 
@@ -1917,7 +2961,10 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
         binding: { projectId: "project-1", sceneId: "scene-1", version: 2 },
       },
     });
-    expect(method).toHaveBeenCalledExactlyOnceWith(nativeArgs);
+    expect(method).toHaveBeenCalledExactlyOnceWith(
+      nativeArgs,
+      JSON.stringify(args.callerIdentity),
+    );
 
     const rejected = await dispatchInvoke(
       "narrative_scene_scope_update",
@@ -1925,7 +2972,290 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       { backend, shell: noShell },
     );
     expect(rejected.ok).toBe(false);
-    expect(method).toHaveBeenCalledExactlyOnceWith(nativeArgs);
+    expect(method).toHaveBeenCalledExactlyOnceWith(
+      nativeArgs,
+      JSON.stringify(args.callerIdentity),
+    );
+  });
+
+  describe("本文宣言の2つの入口（CB-2）", () => {
+    const values = {
+      story: "independent",
+      auto: "independent",
+      phase: "independent",
+      reveal: "non-secret",
+      pov: "independent",
+    };
+    const declareArgs = () => ({
+      expectedWorkspacePath: "/workspace/project-1",
+      payload: {
+        projectId: "project-1",
+        sceneId: "scene-1",
+        requestId: "request-1",
+        expected: { scopeVersion: 1, scopeToken: "t", declarationToken: null },
+        values,
+      },
+    });
+    const revokeArgs = () => ({
+      expectedWorkspacePath: "/workspace/project-1",
+      payload: {
+        projectId: "project-1",
+        sceneId: "scene-1",
+        requestId: "request-2",
+        declarationToken: "token",
+      },
+    });
+
+    it("declare は closed な payload だけを渡し、grant は symbol sidecar から第3引数にだけ載せる", async () => {
+      const method = vi.fn().mockResolvedValue('{"outcome":"declared"}');
+      const { backend } = fakeBackend({
+        narrativeSceneBodyDeclarationDeclare: method,
+      });
+      const callerIdentity = { callerId: "c" };
+      const args = { ...declareArgs(), callerIdentity };
+      const sidecar = { grantId: "g-1", senderId: 7, windowId: 11 };
+      Object.defineProperty(args, MAIN_GRANT_SIDECAR, {
+        value: sidecar,
+        enumerable: false,
+      });
+      const env = await dispatchInvoke(
+        "narrative_scene_body_declaration_declare",
+        args,
+        { backend, shell: noShell },
+      );
+      expect(env).toEqual({ ok: true, value: { outcome: "declared" } });
+      expect(method).toHaveBeenCalledExactlyOnceWith(
+        declareArgs(),
+        JSON.stringify(callerIdentity),
+        JSON.stringify(sidecar),
+      );
+    });
+
+    it("grant が無ければ trailing 引数を付けない（Native が MAIN_GRANT_REQUIRED で拒否する）", async () => {
+      const method = vi.fn().mockResolvedValue('{"outcome":"declared"}');
+      const { backend } = fakeBackend({
+        narrativeSceneBodyDeclarationDeclare: method,
+      });
+      await dispatchInvoke(
+        "narrative_scene_body_declaration_declare",
+        declareArgs(),
+        { backend, shell: noShell },
+      );
+      expect(method).toHaveBeenCalledExactlyOnceWith(declareArgs());
+    });
+
+    it("enumerable な grant の欄、宣言の ID・時刻・digest、未知の欄を拒否する", async () => {
+      const method = vi.fn().mockResolvedValue("{}");
+      const { backend } = fakeBackend({
+        narrativeSceneBodyDeclarationDeclare: method,
+        narrativeSceneBodyDeclarationRevoke: method,
+      });
+      const bad = [
+        { ...declareArgs(), grant: { grantId: "g" } },
+        { ...declareArgs(), grantId: "g" },
+        { ...declareArgs(), senderId: 1 },
+        { ...declareArgs(), unexpected: true },
+        {
+          ...declareArgs(),
+          payload: { ...declareArgs().payload, declarationId: "d" },
+        },
+        {
+          ...declareArgs(),
+          payload: { ...declareArgs().payload, declaredAt: "2026-10-18" },
+        },
+        {
+          ...declareArgs(),
+          payload: { ...declareArgs().payload, digest: "sha256:x" },
+        },
+        {
+          ...declareArgs(),
+          payload: { ...declareArgs().payload, grant: "g" },
+        },
+        {
+          ...declareArgs(),
+          payload: {
+            ...declareArgs().payload,
+            expected: {
+              scopeVersion: 1,
+              scopeToken: "t",
+              declarationToken: null,
+              extra: 1,
+            },
+          },
+        },
+        { ...declareArgs(), payload: { projectId: "p" } },
+        { expectedWorkspacePath: "/w" },
+      ];
+      for (const args of bad) {
+        const env = await dispatchInvoke(
+          "narrative_scene_body_declaration_declare",
+          args,
+          { backend, shell: noShell },
+        );
+        expect(env.ok, JSON.stringify(args)).toBe(false);
+      }
+      for (const args of [
+        { ...revokeArgs(), grant: { grantId: "g" } },
+        { ...revokeArgs(), payload: { ...revokeArgs().payload, grantId: "g" } },
+        {
+          ...revokeArgs(),
+          payload: { ...revokeArgs().payload, declarationToken: "" },
+        },
+        {
+          ...revokeArgs(),
+          payload: { ...revokeArgs().payload, declarationId: "d" },
+        },
+      ]) {
+        const env = await dispatchInvoke(
+          "narrative_scene_body_declaration_revoke",
+          args,
+          { backend, shell: noShell },
+        );
+        expect(env.ok, JSON.stringify(args)).toBe(false);
+      }
+      expect(method).not.toHaveBeenCalled();
+    });
+
+    it("revoke は grant を受け取らず、caller identity だけを trailing に渡す", async () => {
+      const method = vi.fn().mockResolvedValue('{"outcome":"revoked"}');
+      const { backend } = fakeBackend({
+        narrativeSceneBodyDeclarationRevoke: method,
+      });
+      const callerIdentity = { callerId: "c" };
+      const args = { ...revokeArgs(), callerIdentity };
+      // Even a sidecar on the args is not forwarded by the revoke entry.
+      Object.defineProperty(args, MAIN_GRANT_SIDECAR, {
+        value: { grantId: "g-1", senderId: 7, windowId: 11 },
+        enumerable: false,
+      });
+      const env = await dispatchInvoke(
+        "narrative_scene_body_declaration_revoke",
+        args,
+        { backend, shell: noShell },
+      );
+      expect(env).toEqual({ ok: true, value: { outcome: "revoked" } });
+      expect(method).toHaveBeenCalledExactlyOnceWith(
+        revokeArgs(),
+        JSON.stringify(callerIdentity),
+      );
+    });
+
+    const stateArgs = () => ({
+      expectedWorkspacePath: "/workspace/project-1",
+      payload: { projectId: "project-1", sceneId: "scene-1" },
+    });
+
+    it("state（CB-3）は Scene の2つの key だけを渡し、grant の sidecar は読まない", async () => {
+      const response = {
+        occ: { scopeVersion: 1, scopeToken: "t" },
+        declarationToken: null,
+        state: { kind: "none", blocker: null },
+      };
+      const method = vi.fn().mockResolvedValue(JSON.stringify(response));
+      const { backend } = fakeBackend({
+        narrativeSceneBodyDeclarationState: method,
+      });
+      const callerIdentity = { callerId: "c" };
+      const args = { ...stateArgs(), callerIdentity };
+      Object.defineProperty(args, MAIN_GRANT_SIDECAR, {
+        value: { grantId: "g-1", senderId: 7, windowId: 11 },
+        enumerable: false,
+      });
+      const env = await dispatchInvoke(
+        "narrative_scene_body_declaration_state",
+        args,
+        { backend, shell: noShell },
+      );
+      expect(env).toEqual({ ok: true, value: response });
+      expect(method).toHaveBeenCalledExactlyOnceWith(
+        stateArgs(),
+        JSON.stringify(callerIdentity),
+      );
+      // Without an identity the call keeps its original arity.
+      method.mockClear();
+      await dispatchInvoke(
+        "narrative_scene_body_declaration_state",
+        stateArgs(),
+        {
+          backend,
+          shell: noShell,
+        },
+      );
+      expect(method).toHaveBeenCalledExactlyOnceWith(stateArgs());
+    });
+
+    it("state は grant・request ID・declaration token・未知の欄を dispatch の前に拒否する", async () => {
+      const method = vi.fn().mockResolvedValue("{}");
+      const { backend } = fakeBackend({
+        narrativeSceneBodyDeclarationState: method,
+      });
+      const withPayload = (extra: Record<string, unknown>) => ({
+        ...stateArgs(),
+        payload: { ...stateArgs().payload, ...extra },
+      });
+      const bad = [
+        { ...stateArgs(), grant: { grantId: "g" } },
+        { ...stateArgs(), grantId: "g" },
+        { ...stateArgs(), unexpected: true },
+        withPayload({ requestId: "r" }),
+        withPayload({ declarationToken: "t" }),
+        withPayload({ declarationId: "d" }),
+        withPayload({ grant: "g" }),
+        withPayload({ projectId: "" }),
+        withPayload({ sceneId: 1 }),
+        { ...stateArgs(), payload: { projectId: "p" } },
+        { ...stateArgs(), expectedWorkspacePath: "" },
+        { expectedWorkspacePath: "/w" },
+      ];
+      for (const args of bad) {
+        const env = await dispatchInvoke(
+          "narrative_scene_body_declaration_state",
+          args,
+          { backend, shell: noShell },
+        );
+        expect(env.ok, JSON.stringify(args)).toBe(false);
+      }
+      expect(method).not.toHaveBeenCalled();
+    });
+
+    it("不正な sidecar の形は dispatch の前に拒否する", async () => {
+      const method = vi.fn().mockResolvedValue("{}");
+      const { backend } = fakeBackend({
+        narrativeSceneBodyDeclarationDeclare: method,
+      });
+      for (const value of [
+        null,
+        "g",
+        { grantId: "g" },
+        { grantId: "g", senderId: "7", windowId: 1 },
+        { grantId: "g", senderId: 7, windowId: 1, extra: 1 },
+      ]) {
+        const args = declareArgs();
+        Object.defineProperty(args, MAIN_GRANT_SIDECAR, {
+          value,
+          enumerable: false,
+        });
+        const env = await dispatchInvoke(
+          "narrative_scene_body_declaration_declare",
+          args,
+          { backend, shell: noShell },
+        );
+        expect(env.ok, JSON.stringify(value)).toBe(false);
+      }
+      expect(method).not.toHaveBeenCalled();
+    });
+
+    it("Main 専用の grant と gate の N-API は renderer の command 表に無い", () => {
+      for (const name of [
+        "main_grant_preview",
+        "main_grant_issue",
+        "main_grant_revoke",
+        "main_grant_revoke_sender",
+        "main_open_pre_publication_gate",
+      ]) {
+        expect(NAPI_COMMANDS).not.toHaveProperty(name);
+      }
+    });
   });
 
   it("semantic per-entity commands forward workspace/project authority before the entity id", async () => {
@@ -3286,6 +4616,67 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       ok: false,
       error: expect.stringContaining("IPC_BACKEND_UNAVAILABLE"),
     });
+  });
+
+  it("project_create は sceneScopeDefault を無いか main-line だけ通す（SDEF/1 R12、DR-SDEF-28）", async () => {
+    const projectCreate = vi
+      .fn()
+      .mockResolvedValue(JSON.stringify({ id: "project-1" }));
+    const { backend } = fakeBackend({ projectCreate: projectCreate as never });
+    const payload = {
+      projectId: "project-1",
+      requestId: "project-request-1",
+      sessionId: "project-session-1",
+      eventUid: "project-event-1",
+      origin: "human",
+      authorityRoute: "human-direct",
+      caller: "manual-wrapper",
+      controls: [
+        "runtime-policy",
+        "actor-context",
+        "typed-writer",
+        "occ",
+        "change-event",
+        "change-feed",
+      ],
+      provenance: null,
+      writesAuthorityProtectedField: false,
+      originalTransactionId: null,
+      undoJournalId: null,
+      title: "Novel",
+      genre: null,
+      pov: null,
+      tense: null,
+      language: "ja",
+      styleGuide: null,
+      aiInstructions: null,
+      outline: null,
+      targetReaders: null,
+      createdAt: "2026-11-04T00:00:00.000Z",
+      updatedAt: "2026-11-04T00:00:00.000Z",
+    };
+    const withDefault = { ...payload, sceneScopeDefault: "main-line" };
+    await expect(
+      dispatchInvoke(
+        "project_create",
+        { payload: withDefault },
+        { backend, shell: noShell },
+      ),
+    ).resolves.toMatchObject({ ok: true });
+    expect(projectCreate).toHaveBeenLastCalledWith(withDefault);
+
+    for (const value of [null, "", "any", "Main-Line", 1, { kind: "main" }]) {
+      const env = await dispatchInvoke(
+        "project_create",
+        { payload: { ...payload, sceneScopeDefault: value } },
+        { backend, shell: noShell },
+      );
+      expect(env).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("sceneScopeDefault"),
+      });
+    }
+    expect(projectCreate).toHaveBeenCalledTimes(1);
   });
 
   it("map promotion bundles は relation/position の原子payloadを検証する", async () => {
@@ -5079,6 +6470,222 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     }
   });
 
+  describe("tree_node_create restoreState (DR-UND-1)", () => {
+    const undoIdentity = {
+      ...mutationIdentity("tree-undo-create-1"),
+      origin: "undo",
+      authorityRoute: "history-replay",
+      caller: "undo-redo-command",
+      controls: [
+        "original-transaction",
+        "journal-lineage",
+        "typed-writer",
+        "occ",
+        "change-event",
+        "change-feed",
+      ],
+      originalTransactionId: "transaction-1",
+      undoJournalId: "journal-1",
+    };
+    const node = {
+      id: "scene-1",
+      nodeType: "scene",
+      title: "Scene",
+      sortOrder: "a0",
+      parentId: null,
+      content: "{}",
+    };
+    const restoreState = {
+      intent: "goal",
+      storyTimeOrder: "b3",
+      storyTimeLabel: null,
+      povCharacterId: "pov-1",
+      contextMode: "hidden",
+      unplacedBeatsDoc: "[]",
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+
+    it("passes a valid restoreState of an undo to the native writer unchanged", async () => {
+      const { backend, calls } = fakeBackend();
+      const payload = { ...undoIdentity, ...node, restoreState };
+      const env = await dispatchInvoke(
+        "tree_node_create",
+        { payload },
+        { backend, shell: noShell },
+      );
+      expect(env.ok).toBe(true);
+      expect(calls).toContainEqual({
+        method: "treeNodeCreate",
+        args: [payload],
+      });
+    });
+
+    const chronicle = {
+      chronicleStartTime: 100,
+      chronicleStartMinute: 540,
+      chronicleStartGranularity: "time",
+      chronicleEndTime: 101,
+      chronicleEndGranularity: "day",
+      chroniclePrecision: "approx",
+    };
+
+    it("accepts the chronicle keys as one valid group, a coarse minute and an equal end", async () => {
+      const { backend } = fakeBackend();
+      for (const state of [
+        chronicle,
+        // a non-canonical row that existed (none with a day) comes back too
+        {
+          chronicleStartTime: 5,
+          chronicleStartGranularity: "none",
+          chronicleEndTime: 5,
+          chronicleEndGranularity: "none",
+          chroniclePrecision: "unknown",
+        },
+        {
+          chronicleStartTime: 5,
+          chronicleStartMinute: 30,
+          chronicleStartGranularity: "day",
+          chronicleEndTime: 5,
+          chronicleEndGranularity: "day",
+          chroniclePrecision: "exact",
+        },
+      ]) {
+        const ok = await dispatchInvoke(
+          "tree_node_create",
+          { payload: { ...undoIdentity, ...node, restoreState: state } },
+          { backend, shell: noShell },
+        );
+        expect(ok.ok).toBe(true);
+      }
+    });
+
+    it.each([
+      ["a time without a minute", { ...chronicle, chronicleStartMinute: null }],
+      ["a minute out of range", { ...chronicle, chronicleStartMinute: 1440 }],
+      [
+        "an end before the start",
+        { ...chronicle, chronicleEndTime: 99, chronicleEndGranularity: "day" },
+      ],
+    ])(
+      "accepts an inconsistent legacy range (%s): the Undo puts back the row that existed",
+      async (_label, state) => {
+        const { backend } = fakeBackend();
+        const ok = await dispatchInvoke(
+          "tree_node_create",
+          { payload: { ...undoIdentity, ...node, restoreState: state } },
+          { backend, shell: noShell },
+        );
+        expect(ok.ok).toBe(true);
+      },
+    );
+
+    it.each([
+      ["a day alone", { chronicleStartTime: 5 }],
+      [
+        "a group without precision",
+        {
+          chronicleStartGranularity: "none",
+          chronicleEndGranularity: "none",
+        },
+      ],
+      ["a string day", { ...chronicle, chronicleStartTime: "5" }],
+      ["a fractional day", { ...chronicle, chronicleStartTime: 1.5 }],
+      [
+        "an unsafe day",
+        { ...chronicle, chronicleStartTime: Number.MAX_SAFE_INTEGER + 1 },
+      ],
+      [
+        "an unknown granularity",
+        { ...chronicle, chronicleEndGranularity: "century" },
+      ],
+      ["an unknown precision", { ...chronicle, chroniclePrecision: "roughly" }],
+    ])("rejects a chronicle group with %s", async (_label, state) => {
+      const { backend, calls } = fakeBackend();
+      const env = await dispatchInvoke(
+        "tree_node_create",
+        { payload: { ...undoIdentity, ...node, restoreState: state } },
+        { backend, shell: noShell },
+      );
+      expect(env.ok).toBe(false);
+      expect(calls).toEqual([]);
+    });
+
+    it("accepts every documented key and nothing else", async () => {
+      const { backend } = fakeBackend();
+      const all = Object.fromEntries(
+        TREE_NODE_RESTORE_STATE_KEYS.map((key) => [key, null]),
+      );
+      const ok = await dispatchInvoke(
+        "tree_node_create",
+        { payload: { ...undoIdentity, ...node, restoreState: all } },
+        { backend, shell: noShell },
+      );
+      expect(ok.ok).toBe(true);
+      expect([...TREE_NODE_RESTORE_STATE_KEYS].sort()).toEqual(
+        [
+          "aliases",
+          "chronicleEndGranularity",
+          "chronicleEndMinute",
+          "chronicleEndTime",
+          "chroniclePrecision",
+          "chronicleStartGranularity",
+          "chronicleStartMinute",
+          "chronicleStartTime",
+          "contextMode",
+          "createdAt",
+          "excludedAliases",
+          "intent",
+          "locationId",
+          "placedBeatPreview",
+          "povCharacterId",
+          "storyTimeLabel",
+          "storyTimeOrder",
+          "unplacedBeatPreview",
+          "unplacedBeatsDoc",
+        ].sort(),
+      );
+    });
+
+    it.each([
+      [
+        "a human create",
+        { ...mutationIdentity("tree-human-1"), ...node, restoreState },
+      ],
+      ["a redo", { ...undoIdentity, ...node, origin: "redo", restoreState }],
+      [
+        "an unknown key",
+        { ...undoIdentity, ...node, restoreState: { bogus: "x" } },
+      ],
+      [
+        "archivedAt",
+        { ...undoIdentity, ...node, restoreState: { archivedAt: null } },
+      ],
+      [
+        "a number for a string key",
+        { ...undoIdentity, ...node, restoreState: { intent: 5 } },
+      ],
+      [
+        "an undefined value",
+        { ...undoIdentity, ...node, restoreState: { intent: undefined } },
+      ],
+      [
+        "a non-object restoreState",
+        { ...undoIdentity, ...node, restoreState: "x" },
+      ],
+      ["an array restoreState", { ...undoIdentity, ...node, restoreState: [] }],
+      ["a null restoreState", { ...undoIdentity, ...node, restoreState: null }],
+    ])("rejects %s before the native writer", async (_label, payload) => {
+      const { backend, calls } = fakeBackend();
+      const env = await dispatchInvoke(
+        "tree_node_create",
+        { payload },
+        { backend, shell: noShell },
+      );
+      expect(env.ok).toBe(false);
+      expect(calls).toEqual([]);
+    });
+  });
+
   it("AI audit commands: workspace identityと型検証済みイベントをnativeへ写像する", async () => {
     const { backend, calls } = fakeBackend();
     const events = [
@@ -5206,6 +6813,69 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       expect(result.ok).toBe(false);
     }
     expect(calls).toHaveLength(0);
+  });
+
+  it("ai_audit_append_batch: NIR-1 local生成の予約path IDとID namespaceをbatchごと拒否する", async () => {
+    const { backend, calls } = fakeBackend();
+    const base = {
+      eventId: "event-1",
+      executionId: "execution-1",
+      operationId: "operation-1",
+      parentExecutionId: null,
+      pathId: "chat.direct",
+      eventType: "execution.started",
+      timestamp: 1_700_000_000_000,
+      payload: { captureState: "complete", credentialsExcluded: true },
+    };
+    const reserved = "nir1-local-generation:execution:attempt-1";
+    const bad: Array<[string, Record<string, unknown>]> = [
+      ["pathId", { pathId: "nir1_local_generation_writing" }],
+      ["pathId", { pathId: "nir1_local_generation_review" }],
+      ["pathId", { pathId: " NIR1_LOCAL_GENERATION_REVIEW\t" }],
+      ["eventId", { eventId: reserved }],
+      ["executionId", { executionId: reserved }],
+      ["operationId", { operationId: "nir1-local-generation:operation:a" }],
+      ["parentExecutionId", { parentExecutionId: reserved }],
+      ["executionId", { executionId: "  NIR1-Local-Generation:x" }],
+    ];
+    for (const [field, override] of bad) {
+      // 先頭の正当な event があっても、途中の1件で batch 全体を拒否する。
+      const result = await dispatchInvoke(
+        "ai_audit_append_batch",
+        {
+          projectId: "p1",
+          expectedWorkspacePath: "/workspaces/novel",
+          events: [base, { ...base, eventId: "event-2", ...override }],
+        },
+        { backend, shell: noShell },
+      );
+      expect(result.ok, field).toBe(false);
+      if (!result.ok) {
+        expect(result.error).toContain(`events[1].${field}`);
+      }
+    }
+    expect(calls).toHaveLength(0);
+
+    // 予約に近いだけの ID と、既存の正例は変わらない。
+    const ok = await dispatchInvoke(
+      "ai_audit_append_batch",
+      {
+        projectId: "p1",
+        expectedWorkspacePath: "/workspaces/novel",
+        events: [
+          base,
+          {
+            ...base,
+            eventId: "nir1-local-gen:event-2",
+            executionId: "xnir1-local-generation:1",
+            pathId: "nir1_local_generation_writing2",
+          },
+        ],
+      },
+      { backend, shell: noShell },
+    );
+    expect(ok.ok).toBe(true);
+    expect(calls).toHaveLength(1);
   });
 
   it("ai_audit_append_batch: AI-visible tool schemaとuser contentのcredential同名キーはexactに保持する", async () => {
@@ -5710,10 +7380,16 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "authorship_replace_lane",
       "cancel_current_chat_input",
       "capture_current_chat_input",
+      "chat_agent_ir_select",
       "chat_index_message",
       "chat_index_status",
+      "chat_message_metadata_record",
       "chat_message_search",
+      "chat_messages_delete",
+      "chat_project_history_clear",
       "chat_reindex_all",
+      "chat_session_delete",
+      "chat_session_rename",
       "chronicle_bulk_mutate",
       "codex_create",
       "codex_delete",
@@ -5778,11 +7454,19 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "get_global_settings",
       "get_license_state",
       "get_narrative_backfill_status",
+      "identity_correction_extraction_apply",
+      "identity_correction_resolve_surfaces",
+      "identity_correction_rule_create",
+      "identity_correction_rule_reapply",
+      "identity_correction_rule_retire",
+      "identity_correction_rule_supersede",
+      "identity_correction_rules_list",
       "ime_export_clear_all",
       "ime_export_get_status",
       "ime_export_refresh",
       "ime_export_remove_project",
       "ime_export_set_active_project",
+      "impact_review_baseline_update_visibility",
       "import_web_editor_workspace",
       "integrity_check",
       "lint_ignore_copy",
@@ -5812,7 +7496,9 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "narrative_extraction_apply_commit",
       "narrative_extraction_cancel_run",
       "narrative_extraction_capture_workspace_binding",
+      "narrative_extraction_chronicle_bulk_approve",
       "narrative_extraction_claim_task",
+      "narrative_extraction_codex_carryover_source",
       "narrative_extraction_create_human_derived_revision",
       "narrative_extraction_create_run",
       "narrative_extraction_fail_task",
@@ -5822,9 +7508,13 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "narrative_extraction_get_run_review_bundle",
       "narrative_extraction_is_run_resumable_for_review",
       "narrative_extraction_list_chronicle_task_resume_candidates",
+      "narrative_extraction_list_redecidable_proposals",
       "narrative_extraction_list_resumable_runs",
+      "narrative_extraction_list_scene_proposals",
       "narrative_extraction_prepare_commit",
+      "narrative_extraction_reapprove_applied_proposals",
       "narrative_extraction_redo_commit",
+      "narrative_extraction_resolve_codex_catalog_revision",
       "narrative_extraction_revise_and_decide",
       "narrative_extraction_revise_and_decide_as_human",
       "narrative_extraction_save_proposal_set",
@@ -5832,18 +7522,34 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "narrative_extraction_undo_commit",
       "narrative_maintenance_attention_clear",
       "narrative_maintenance_attention_set",
+      "narrative_maintenance_health_summary",
       "narrative_maintenance_inbox_list",
+      "narrative_maintenance_stale_proposal_count",
+      "narrative_maintenance_stale_proposal_scenes",
       "narrative_runtime_policy_get",
       "narrative_runtime_policy_set",
+      "narrative_scene_body_declaration_declare",
+      "narrative_scene_body_declaration_revoke",
+      "narrative_scene_body_declaration_state",
       "narrative_scene_scope_read",
       "narrative_scene_scope_registry_update",
       "narrative_scene_scope_update",
+      "narrative_scope_project_default_read",
+      "narrative_scope_project_default_update",
+      "nir1_change_review_read",
+      "nir1_entity_relation_approved_codex_filter",
       "nir1_entity_relation_revision_create",
       "nir1_entity_relation_revision_prepare",
       "nir1_entity_relation_revision_read",
       "nir1_entity_relation_revision_read_current",
       "nir1_entity_relation_revision_restore",
       "nir1_evidence_qualify",
+      "nir1_local_conversation_create",
+      "nir1_local_conversation_list",
+      "nir1_local_conversation_read",
+      "nir1_local_generation_cancel",
+      "nir1_local_generation_continue",
+      "nir1_local_generation_start",
       "nir1_pack_context",
       "open_workspace",
       "plot_thread_branch_create",
@@ -5866,11 +7572,13 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "project_patch",
       "project_snapshot_apply_restore",
       "project_snapshot_create",
+      "project_snapshot_delete",
       "project_snapshot_restore_context",
       "quarantine_live_database",
       "rebuild_narrative_derived_state",
       "related_scenes_begin",
       "related_scenes_continue",
+      "related_scenes_graph_continue",
       "related_scenes_release",
       "repair_integrity",
       "repair_narrative_dependency_declarations",
@@ -5880,6 +7588,8 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "retire_current_chat_input",
       "retry_narrative_legacy_backfill",
       "revalidate_license",
+      "revision_create",
+      "revision_prune",
       "revision_scene_restore",
       "runtime_performance_seed",
       "save_ai_settings",
@@ -6364,6 +8074,223 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
 
       expect(env.ok).toBe(false);
       expect(method).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("maintenance health summary", () => {
+    it("passes only projectId to native and parses the response", async () => {
+      const summary = {
+        proposalsChecked: 2,
+        proposalsStale: 1,
+        staleBreakdown: {
+          stale: 1,
+          "source-missing": 0,
+          "anchor-mismatch": 0,
+          "read-set-drift": 0,
+          unknown: 0,
+        },
+        maintenanceStopped: 3,
+        unrecognized: 0,
+      };
+      const method = vi.fn().mockResolvedValue(JSON.stringify(summary));
+      const { backend } = fakeBackend({
+        narrativeMaintenanceHealthSummary: method,
+      });
+      const env = await dispatchInvoke(
+        "narrative_maintenance_health_summary",
+        { payload: { projectId: "project-1" } },
+        { backend, shell: noShell },
+      );
+      expect(env).toEqual({ ok: true, value: summary });
+      expect(method).toHaveBeenCalledExactlyOnceWith({
+        projectId: "project-1",
+      });
+    });
+
+    it.each([
+      {},
+      { payload: {} },
+      { payload: { projectId: "" } },
+      { payload: { projectId: 7 } },
+      { payload: { projectId: "p", extra: true } },
+    ])("rejects invalid args before native call: %j", async (args) => {
+      const method = vi.fn();
+      const { backend } = fakeBackend({
+        narrativeMaintenanceHealthSummary: method,
+      });
+      const env = await dispatchInvoke(
+        "narrative_maintenance_health_summary",
+        args,
+        { backend, shell: noShell },
+      );
+      expect(env.ok).toBe(false);
+      expect(method).not.toHaveBeenCalled();
+    });
+
+    it("returns backend unavailable for an older native binding", async () => {
+      const { backend } = fakeBackend();
+      delete (backend as Partial<NapiBackendLike>)
+        .narrativeMaintenanceHealthSummary;
+      const env = await dispatchInvoke(
+        "narrative_maintenance_health_summary",
+        { payload: { projectId: "p" } },
+        { backend, shell: noShell },
+      );
+      expect(env).toMatchObject({
+        ok: false,
+        error: expect.stringContaining(
+          "native method narrativeMaintenanceHealthSummary",
+        ),
+      });
+    });
+  });
+
+  describe("maintenance stale proposal count", () => {
+    it("projectId を渡し count を parse する", async () => {
+      const method = vi.fn().mockResolvedValue('{"count":7}');
+      const { backend } = fakeBackend({
+        narrativeMaintenanceStaleProposalCount: method,
+      });
+      const env = await dispatchInvoke(
+        "narrative_maintenance_stale_proposal_count",
+        { payload: { projectId: "project-1" } },
+        { backend, shell: noShell },
+      );
+      expect(env).toEqual({ ok: true, value: { count: 7 } });
+      expect(method).toHaveBeenCalledExactlyOnceWith({
+        projectId: "project-1",
+      });
+    });
+
+    it.each([
+      {},
+      { payload: {} },
+      { payload: { projectId: "" } },
+      { payload: { projectId: 7 } },
+    ])("不正な projectId は native 呼出し前に拒否する: %j", async (args) => {
+      const method = vi.fn();
+      const { backend } = fakeBackend({
+        narrativeMaintenanceStaleProposalCount: method,
+      });
+      const env = await dispatchInvoke(
+        "narrative_maintenance_stale_proposal_count",
+        args,
+        { backend, shell: noShell },
+      );
+      expect(env.ok).toBe(false);
+      expect(method).not.toHaveBeenCalled();
+    });
+
+    it("旧 native binding では backend unavailable を返す", async () => {
+      const { backend } = fakeBackend();
+      delete (backend as Partial<NapiBackendLike>)
+        .narrativeMaintenanceStaleProposalCount;
+      const env = await dispatchInvoke(
+        "narrative_maintenance_stale_proposal_count",
+        { payload: { projectId: "project-1" } },
+        { backend, shell: noShell },
+      );
+      expect(env).toMatchObject({
+        ok: false,
+        error: expect.stringContaining(
+          "native method narrativeMaintenanceStaleProposalCount",
+        ),
+      });
+    });
+  });
+
+  describe("maintenance stale proposal scenes", () => {
+    it("passes the bounded page arguments to native and parses the response", async () => {
+      const method = vi
+        .fn()
+        .mockResolvedValue('{"scenes":[],"withoutSceneCount":2}');
+      const { backend } = fakeBackend({
+        narrativeMaintenanceStaleProposalScenes: method,
+      });
+      const env = await dispatchInvoke(
+        "narrative_maintenance_stale_proposal_scenes",
+        {
+          payload: {
+            projectId: "project-1",
+            cursor: "scene-100",
+            limit: 201,
+          },
+        },
+        { backend, shell: noShell },
+      );
+      expect(env).toEqual({
+        ok: true,
+        value: { scenes: [], withoutSceneCount: 2 },
+      });
+      expect(method).toHaveBeenCalledExactlyOnceWith({
+        projectId: "project-1",
+        cursor: "scene-100",
+        limit: 201,
+      });
+    });
+
+    it.each([
+      {},
+      { payload: {} },
+      { payload: { projectId: "" } },
+      { payload: { projectId: 7 } },
+      { payload: { projectId: "p", cursor: "" } },
+      { payload: { projectId: "p", cursor: " " } },
+      { payload: { projectId: "p", cursor: "x".repeat(257) } },
+      { payload: { projectId: "p", limit: 0 } },
+      { payload: { projectId: "p", limit: -1 } },
+      { payload: { projectId: "p", limit: 1.5 } },
+      { payload: { projectId: "p", limit: "10" } },
+      { payload: { projectId: "p", extra: true } },
+    ])("rejects invalid args before native call: %j", async (args) => {
+      const method = vi.fn();
+      const { backend } = fakeBackend({
+        narrativeMaintenanceStaleProposalScenes: method,
+      });
+      const env = await dispatchInvoke(
+        "narrative_maintenance_stale_proposal_scenes",
+        args,
+        { backend, shell: noShell },
+      );
+      expect(env.ok).toBe(false);
+      expect(method).not.toHaveBeenCalled();
+    });
+
+    it("accepts a cursor at the UTF-8 byte limit", async () => {
+      const method = vi
+        .fn()
+        .mockResolvedValue('{"scenes":[],"withoutSceneCount":0}');
+      const { backend } = fakeBackend({
+        narrativeMaintenanceStaleProposalScenes: method,
+      });
+      const cursor = "x".repeat(256);
+      const env = await dispatchInvoke(
+        "narrative_maintenance_stale_proposal_scenes",
+        { payload: { projectId: "p", cursor } },
+        { backend, shell: noShell },
+      );
+      expect(env.ok).toBe(true);
+      expect(method).toHaveBeenCalledExactlyOnceWith({
+        projectId: "p",
+        cursor,
+      });
+    });
+
+    it("returns backend unavailable for an older native binding", async () => {
+      const { backend } = fakeBackend();
+      delete (backend as Partial<NapiBackendLike>)
+        .narrativeMaintenanceStaleProposalScenes;
+      const env = await dispatchInvoke(
+        "narrative_maintenance_stale_proposal_scenes",
+        { payload: { projectId: "p" } },
+        { backend, shell: noShell },
+      );
+      expect(env).toMatchObject({
+        ok: false,
+        error: expect.stringContaining(
+          "native method narrativeMaintenanceStaleProposalScenes",
+        ),
+      });
     });
   });
 
@@ -7685,6 +9612,451 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       if (!env.ok) expect(env.error).toContain("baseVersion");
     },
   );
+
+  it("identity correction rules map strict writes and current-list reads", async () => {
+    const row = { id: "rule-revision-1", project_id: "p1", reason: "spelling" };
+    const create = vi.fn(async () => JSON.stringify(row));
+    const supersede = vi.fn(async () => JSON.stringify(row));
+    const retire = vi.fn(async () => JSON.stringify(row));
+    const list = vi.fn(async () => JSON.stringify([row]));
+    const { backend } = fakeBackend({
+      identityCorrectionRuleCreate: create,
+      identityCorrectionRuleSupersede: supersede,
+      identityCorrectionRuleRetire: retire,
+      identityCorrectionRulesList: list,
+    });
+    const fields = {
+      kind: "must-link-surface",
+      scopeKind: "any",
+      surfaceText: "Mika",
+      entryId: "entry-1",
+    };
+    const createPayload = {
+      ...mutationIdentity("rule-create"),
+      sessionId: "writer-session",
+      writerSessionId: "writer-session",
+      // Main binds this to renderer writes with an authority route.
+      authoritySessionId: "authority-session",
+      fields,
+      context: { sessionId: "writer-session" },
+    };
+
+    expect(
+      await dispatchInvoke(
+        "identity_correction_rule_create",
+        { payload: createPayload },
+        { backend, shell: noShell },
+      ),
+    ).toEqual({ ok: true, value: row });
+    expect(
+      await dispatchInvoke(
+        "identity_correction_rule_supersede",
+        {
+          previousRevisionId: "rule-revision-1",
+          payload: {
+            ...createPayload,
+            ...mutationIdentity("rule-supersede"),
+            sessionId: "writer-session",
+          },
+        },
+        { backend, shell: noShell },
+      ),
+    ).toEqual({ ok: true, value: row });
+    const retirePayload = {
+      ...mutationIdentity("rule-retire"),
+      sessionId: "writer-session",
+      writerSessionId: "writer-session",
+      previousRevisionId: "rule-revision-2",
+      authoritySessionId: "authority-session",
+      context: { sessionId: "writer-session" },
+    };
+    expect(
+      await dispatchInvoke(
+        "identity_correction_rule_retire",
+        { payload: retirePayload },
+        { backend, shell: noShell },
+      ),
+    ).toEqual({ ok: true, value: row });
+    expect(
+      await dispatchInvoke(
+        "identity_correction_rules_list",
+        { projectId: "p1" },
+        { backend, shell: noShell },
+      ),
+    ).toEqual({ ok: true, value: [row] });
+
+    expect(create).toHaveBeenCalledWith(createPayload);
+    expect(supersede).toHaveBeenCalledWith(
+      "rule-revision-1",
+      expect.objectContaining({ fields }),
+    );
+    expect(retire).toHaveBeenCalledWith(retirePayload);
+    expect(list).toHaveBeenCalledWith("p1");
+  });
+
+  it.each([
+    "identity_correction_rule_create",
+    "identity_correction_rule_supersede",
+    "identity_correction_rule_retire",
+  ] as const)("%s rejects a mismatched context sessionId", async (command) => {
+    const create = vi.fn(async () => "{}");
+    const supersede = vi.fn(async () => "{}");
+    const retire = vi.fn(async () => "{}");
+    const { backend } = fakeBackend({
+      identityCorrectionRuleCreate: create,
+      identityCorrectionRuleSupersede: supersede,
+      identityCorrectionRuleRetire: retire,
+    });
+    const payload = {
+      ...mutationIdentity(command),
+      sessionId: "writer-session",
+      writerSessionId: "writer-session",
+      context: { sessionId: "different-session" },
+      ...(command === "identity_correction_rule_retire"
+        ? { previousRevisionId: "rule-revision-1" }
+        : { fields: { kind: "must-link-surface", scopeKind: "any" } }),
+    };
+    const args =
+      command === "identity_correction_rule_supersede"
+        ? { previousRevisionId: "rule-revision-1", payload }
+        : { payload };
+    const result = await dispatchInvoke(command, args, {
+      backend,
+      shell: noShell,
+    });
+
+    expect(result).toMatchObject({ ok: false });
+    if (!result.ok) expect(result.error).toContain("context.sessionId");
+    expect(create).not.toHaveBeenCalled();
+    expect(supersede).not.toHaveBeenCalled();
+    expect(retire).not.toHaveBeenCalled();
+  });
+
+  it("identity correction rules reject invalid and unknown nested arguments", async () => {
+    const { backend, calls } = fakeBackend();
+    const payload = {
+      ...mutationIdentity("rule-invalid"),
+      fields: {
+        kind: "must-link-surface",
+        scopeKind: false,
+      },
+      context: { sessionId: "writer-session" },
+    };
+    const invalid = await dispatchInvoke(
+      "identity_correction_rule_create",
+      { payload },
+      { backend, shell: noShell },
+    );
+    const unknownPayload = await dispatchInvoke(
+      "identity_correction_rule_create",
+      { payload: { ...payload, unexpected: "no" } },
+      { backend, shell: noShell },
+    );
+    const unknownField = await dispatchInvoke(
+      "identity_correction_rule_create",
+      {
+        payload: {
+          ...payload,
+          fields: { kind: "must-link-surface", scopeKind: "any", extra: true },
+        },
+      },
+      { backend, shell: noShell },
+    );
+    const unknownContext = await dispatchInvoke(
+      "identity_correction_rule_create",
+      {
+        payload: {
+          ...payload,
+          fields: { kind: "must-link-surface", scopeKind: "any" },
+          context: { sessionId: "writer-session", extra: true },
+        },
+      },
+      { backend, shell: noShell },
+    );
+    const unknownListArg = await dispatchInvoke(
+      "identity_correction_rules_list",
+      { projectId: "p1", unexpected: true },
+      { backend, shell: noShell },
+    );
+    expect(invalid).toMatchObject({ ok: false });
+    expect(unknownPayload).toMatchObject({ ok: false });
+    expect(unknownField).toMatchObject({ ok: false });
+    expect(unknownContext).toMatchObject({ ok: false });
+    expect(unknownListArg).toMatchObject({ ok: false });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("identity correction rules report backend unavailable for an older binding", async () => {
+    const { backend } = fakeBackend();
+    const result = await dispatchInvoke(
+      "identity_correction_rules_list",
+      { projectId: "p1" },
+      { backend, shell: noShell },
+    );
+    expect(result).toMatchObject({ ok: false });
+    if (!result.ok) expect(result.error).toContain("IPC_BACKEND_UNAVAILABLE");
+  });
+
+  it("identity correction surface resolution validates exact keys and all input bounds", async () => {
+    const resolve = vi.fn(async () =>
+      JSON.stringify({
+        resolutions: [],
+        unmatchedRuleCounts: { deletedEntry: 0, otherProjectEntry: 0 },
+      }),
+    );
+    const { backend } = fakeBackend({
+      identityCorrectionResolveSurfaces: resolve,
+    });
+    const valid = {
+      projectId: "p1",
+      inputs: [{ surface: "Mika", sceneIds: ["scene-1"] }],
+    };
+
+    expect(
+      await dispatchInvoke("identity_correction_resolve_surfaces", valid, {
+        backend,
+        shell: noShell,
+      }),
+    ).toMatchObject({ ok: true });
+    expect(resolve).toHaveBeenCalledWith("p1", valid.inputs);
+
+    for (const args of [
+      { ...valid, unexpected: true },
+      { ...valid, inputs: [{ ...valid.inputs[0], extra: true }] },
+      { ...valid, inputs: [{ surface: "", sceneIds: [] }] },
+      { ...valid, inputs: [{ surface: "x".repeat(513), sceneIds: [] }] },
+      {
+        ...valid,
+        inputs: [{ surface: "x", sceneIds: Array(2_001).fill("s") }],
+      },
+      { ...valid, inputs: Array(2_001).fill(valid.inputs[0]) },
+    ]) {
+      const result = await dispatchInvoke(
+        "identity_correction_resolve_surfaces",
+        args,
+        { backend, shell: noShell },
+      );
+      expect(result).toMatchObject({ ok: false });
+    }
+    expect(resolve).toHaveBeenCalledTimes(1);
+  });
+
+  it("identity correction extraction application maps only bounded Native writer inputs", async () => {
+    const result = {
+      items: [
+        {
+          proposalId: "proposal-1",
+          outcome: "applied",
+          revisionId: "revision-2",
+          reconciliationEnvelopeDigest: "digest-2",
+        },
+        { proposalId: "proposal-2", outcome: "unchanged" },
+        { proposalId: "proposal-3", outcome: "conflict" },
+        { proposalId: "proposal-4", outcome: "scene-split" },
+      ],
+      outcomeCounts: {
+        applied: 1,
+        unchanged: 1,
+        conflict: 1,
+        "scene-split": 1,
+        stale: 0,
+      },
+    };
+    const apply = vi.fn(async () => JSON.stringify(result));
+    const { backend } = fakeBackend({
+      identityCorrectionExtractionApply: apply,
+    });
+    const applied = {
+      proposalId: "proposal-1",
+      expectedRevisionId: "revision-1",
+      surface: "Mira",
+      sceneIds: ["scene-1"],
+      ruleRevisionIds: ["rule-revision-1"],
+      outcome: "applied",
+      reasonCode: "rule-bound",
+      payloadJson: { value: "reconciled" },
+      inheritReconciliationEnvelope: {
+        parentRevisionId: "revision-1",
+        expectedEnvelopeDigest: "expected-digest",
+      },
+    };
+    const unchanged = {
+      proposalId: "proposal-2",
+      expectedRevisionId: "revision-3",
+      surface: "Mira",
+      sceneIds: ["scene-1"],
+      ruleRevisionIds: ["rule-revision-2"],
+      outcome: "unchanged",
+      reasonCode: "already-bound",
+    };
+    const conflict = {
+      proposalId: "proposal-3",
+      expectedRevisionId: "revision-4",
+      surface: "Mira",
+      sceneIds: ["scene-1"],
+      ruleRevisionIds: ["rule-revision-3"],
+      outcome: "conflict",
+      reasonCode: "rule-conflict",
+    };
+    const sceneSplit = {
+      proposalId: "proposal-4",
+      expectedRevisionId: "revision-5",
+      surface: "Mira",
+      sceneIds: ["scene-1"],
+      ruleRevisionIds: ["rule-revision-4"],
+      outcome: "scene-split",
+      reasonCode: "scene-split",
+    };
+    const args = {
+      projectId: "p1",
+      runId: "run-1",
+      items: [applied, unchanged, conflict, sceneSplit],
+    };
+
+    expect(
+      await dispatchInvoke("identity_correction_extraction_apply", args, {
+        backend,
+        shell: noShell,
+      }),
+    ).toEqual({ ok: true, value: result });
+    expect(apply).toHaveBeenCalledWith(args);
+
+    for (const invalidArgs of [
+      { ...args, unexpected: true },
+      { ...args, items: [{ ...unchanged, unexpected: true }] },
+      { ...args, items: [{ ...unchanged, outcome: "stale" }] },
+      { ...args, items: [{ ...unchanged, outcome: "unsupported" }] },
+      { ...args, items: [{ ...unchanged, reasonCode: "rule-bound" }] },
+      { ...args, items: [{ ...unchanged, ruleRevisionIds: [] }] },
+      { ...args, items: [{ ...unchanged, ruleRevisionIds: [""] }] },
+      {
+        ...args,
+        items: [{ ...unchanged, ruleRevisionIds: Array(17).fill("r") }],
+      },
+      { ...args, items: [unchanged, unchanged] },
+      { ...args, items: [{ ...unchanged, surface: "" }] },
+      { ...args, items: [{ ...unchanged, surface: "x".repeat(513) }] },
+      { ...args, items: [{ ...unchanged, sceneIds: "scene-1" }] },
+      { ...args, items: [{ ...unchanged, sceneIds: [""] }] },
+      { ...args, items: [{ ...unchanged, sceneIds: Array(2_001).fill("s") }] },
+      {
+        ...args,
+        items: [
+          {
+            proposalId: applied.proposalId,
+            expectedRevisionId: applied.expectedRevisionId,
+            surface: applied.surface,
+            sceneIds: applied.sceneIds,
+            ruleRevisionIds: applied.ruleRevisionIds,
+            outcome: applied.outcome,
+            reasonCode: applied.reasonCode,
+            inheritReconciliationEnvelope:
+              applied.inheritReconciliationEnvelope,
+          },
+        ],
+      },
+      {
+        ...args,
+        items: [
+          {
+            proposalId: applied.proposalId,
+            expectedRevisionId: applied.expectedRevisionId,
+            surface: applied.surface,
+            sceneIds: applied.sceneIds,
+            ruleRevisionIds: applied.ruleRevisionIds,
+            outcome: applied.outcome,
+            reasonCode: applied.reasonCode,
+            payloadJson: applied.payloadJson,
+          },
+        ],
+      },
+      {
+        ...args,
+        items: [
+          {
+            ...applied,
+            inheritReconciliationEnvelope: {
+              ...applied.inheritReconciliationEnvelope,
+              parentRevisionId: "other-revision",
+            },
+          },
+        ],
+      },
+      {
+        ...args,
+        items: [
+          {
+            ...applied,
+            inheritReconciliationEnvelope: {
+              ...applied.inheritReconciliationEnvelope,
+              unexpected: true,
+            },
+          },
+        ],
+      },
+      { ...args, items: [{ ...applied, payloadJson: [] }] },
+      {
+        ...args,
+        items: [{ ...applied, payloadJson: { body: "x".repeat(256 * 1024) } }],
+      },
+      { ...args, items: [{ ...unchanged, payloadJson: {} }] },
+      { ...args, items: Array(2_001).fill(unchanged) },
+    ]) {
+      const invalid = await dispatchInvoke(
+        "identity_correction_extraction_apply",
+        invalidArgs,
+        { backend, shell: noShell },
+      );
+      expect(invalid).toMatchObject({ ok: false });
+    }
+    expect(apply).toHaveBeenCalledTimes(1);
+  });
+
+  it("identity correction rule reapplication validates its exact Native payload", async () => {
+    const result = {
+      counts: {
+        bound: 1,
+        restored: 2,
+        unchanged: 3,
+        conflict: 4,
+        sceneSplit: 5,
+        stale: 6,
+        authorEdited: 7,
+        heldByAuthor: 8,
+        approved: 9,
+        relatedDecided: 10,
+        entryUnavailable: 11,
+        unsupported: 12,
+      },
+    };
+    const reapply = vi.fn(async () => JSON.stringify(result));
+    const { backend } = fakeBackend({
+      identityCorrectionRuleReapply: reapply,
+    });
+    const args = { projectId: "project-1", ruleRevisionId: "rule-r2" };
+    expect(
+      await dispatchInvoke("identity_correction_rule_reapply", args, {
+        backend,
+        shell: noShell,
+      }),
+    ).toEqual({ ok: true, value: result });
+    expect(reapply).toHaveBeenCalledWith(args);
+
+    for (const invalidArgs of [
+      { ...args, extra: true },
+      { ...args, projectId: "" },
+      { ...args, ruleRevisionId: "" },
+      { projectId: "project-1" },
+    ]) {
+      expect(
+        await dispatchInvoke("identity_correction_rule_reapply", invalidArgs, {
+          backend,
+          shell: noShell,
+        }),
+      ).toMatchObject({ ok: false });
+    }
+    expect(reapply).toHaveBeenCalledTimes(1);
+  });
 
   // ── foreshadow 20 コマンド（Phase 3 バッチ1） ──────────────────────────
   it("foreshadow_create / update / delete: payload・id+patch 写像、unit→null", async () => {
@@ -10556,10 +12928,9 @@ describe("Post-effect Phase 3d コマンド", () => {
       ...multiArgs,
       effect_type: "impact_review",
       source_guard: {
-        kind: "sqlite_revision_v1",
-        expected_connection_epoch: "5c469be0-51e3-4f31-95e0-9bf457806c56",
-        expected_total_changes: "42",
-        expected_data_version: "7",
+        kind: "sqlite_write_clock_v1",
+        expected_lineage: "5c469be051e34f31a95e0bf457806c56",
+        expected_seq: "42",
       },
     };
 
@@ -10585,10 +12956,9 @@ describe("Post-effect Phase 3d コマンド", () => {
     [
       "wrong effect",
       {
-        kind: "sqlite_revision_v1",
-        expected_connection_epoch: "5c469be0-51e3-4f31-95e0-9bf457806c56",
-        expected_total_changes: "1",
-        expected_data_version: "1",
+        kind: "sqlite_write_clock_v1",
+        expected_lineage: "5c469be051e34f31a95e0bf457806c56",
+        expected_seq: "1",
       },
       "timeline_consistency",
     ],
@@ -10596,58 +12966,79 @@ describe("Post-effect Phase 3d コマンド", () => {
       "wrong kind",
       {
         kind: "other",
-        expected_connection_epoch: "5c469be0-51e3-4f31-95e0-9bf457806c56",
-        expected_total_changes: "1",
-        expected_data_version: "1",
+        expected_lineage: "5c469be051e34f31a95e0bf457806c56",
+        expected_seq: "1",
       },
       "impact_review",
     ],
     [
-      "missing epoch",
+      "missing lineage",
       {
-        kind: "sqlite_revision_v1",
-        expected_total_changes: "1",
-        expected_data_version: "1",
+        kind: "sqlite_write_clock_v1",
+        expected_seq: "1",
       },
       "impact_review",
     ],
     [
-      "number total",
+      "number seq",
       {
-        kind: "sqlite_revision_v1",
-        expected_connection_epoch: "5c469be0-51e3-4f31-95e0-9bf457806c56",
-        expected_total_changes: 1,
-        expected_data_version: "1",
+        kind: "sqlite_write_clock_v1",
+        expected_lineage: "5c469be051e34f31a95e0bf457806c56",
+        expected_seq: 1,
       },
       "impact_review",
     ],
     [
       "leading zero",
       {
-        kind: "sqlite_revision_v1",
-        expected_connection_epoch: "5c469be0-51e3-4f31-95e0-9bf457806c56",
-        expected_total_changes: "01",
-        expected_data_version: "1",
+        kind: "sqlite_write_clock_v1",
+        expected_lineage: "5c469be051e34f31a95e0bf457806c56",
+        expected_seq: "01",
       },
       "impact_review",
     ],
     [
       "u64 overflow",
       {
+        kind: "sqlite_write_clock_v1",
+        expected_lineage: "5c469be051e34f31a95e0bf457806c56",
+        expected_seq: "18446744073709551616",
+      },
+      "impact_review",
+    ],
+    [
+      "the retired sqlite_revision_v1 kind",
+      {
         kind: "sqlite_revision_v1",
-        expected_connection_epoch: "5c469be0-51e3-4f31-95e0-9bf457806c56",
-        expected_total_changes: "18446744073709551616",
-        expected_data_version: "1",
+        expected_lineage: "5c469be051e34f31a95e0bf457806c56",
+        expected_seq: "1",
+      },
+      "impact_review",
+    ],
+    [
+      "dashed uuid lineage",
+      {
+        kind: "sqlite_write_clock_v1",
+        expected_lineage: "5c469be0-51e3-4f31-95e0-9bf457806c56",
+        expected_seq: "1",
+      },
+      "impact_review",
+    ],
+    [
+      "uppercase lineage",
+      {
+        kind: "sqlite_write_clock_v1",
+        expected_lineage: "5C469BE051E34F31A95E0BF457806C56",
+        expected_seq: "1",
       },
       "impact_review",
     ],
     [
       "extra key",
       {
-        kind: "sqlite_revision_v1",
-        expected_connection_epoch: "5c469be0-51e3-4f31-95e0-9bf457806c56",
-        expected_total_changes: "1",
-        expected_data_version: "1",
+        kind: "sqlite_write_clock_v1",
+        expected_lineage: "5c469be051e34f31a95e0bf457806c56",
+        expected_seq: "1",
         extra: true,
       },
       "impact_review",
@@ -11052,6 +13443,355 @@ describe("NIR-1 two-result command boundary", () => {
     expect(relatedScenesBegin).not.toHaveBeenCalled();
   });
 
+  it("passes the optional Graph seed only when present, so a seedless begin stays byte-identical", async () => {
+    const relatedScenesBegin = vi
+      .fn()
+      .mockResolvedValue('{"status":"raw-ready"}');
+    const deps = {
+      backend: { relatedScenesBegin } as unknown as NapiBackendLike,
+      shell: {},
+    };
+    await dispatchInvoke("related_scenes_begin", begin, deps);
+    await dispatchInvoke(
+      "related_scenes_begin",
+      { ...begin, graphSeedEntityId: undefined },
+      deps,
+    );
+    for (const call of relatedScenesBegin.mock.calls) {
+      expect(call[0]).toEqual(begin);
+      expect(Object.keys(call[0] as object)).toEqual(Object.keys(begin));
+    }
+    await dispatchInvoke(
+      "related_scenes_begin",
+      { ...begin, graphSeedEntityId: "entity-1" },
+      deps,
+    );
+    expect(relatedScenesBegin).toHaveBeenLastCalledWith({
+      ...begin,
+      graphSeedEntityId: "entity-1",
+    });
+    expect(relatedScenesBegin).toHaveBeenCalledTimes(3);
+  });
+
+  it("rejects an unusable Graph seed before Native execution", async () => {
+    const relatedScenesBegin = vi.fn();
+    const deps = {
+      backend: { relatedScenesBegin } as unknown as NapiBackendLike,
+      shell: {},
+    };
+    for (const graphSeedEntityId of [
+      "",
+      " ",
+      "\t\n",
+      "e".repeat(201),
+      null,
+      7,
+      ["entity"],
+      { id: "entity" },
+    ])
+      expect(
+        (
+          await dispatchInvoke(
+            "related_scenes_begin",
+            { ...begin, graphSeedEntityId },
+            deps,
+          )
+        ).ok,
+        JSON.stringify(graphSeedEntityId),
+      ).toBe(false);
+    expect(relatedScenesBegin).not.toHaveBeenCalled();
+    // The boundary itself still passes.
+    await dispatchInvoke(
+      "related_scenes_begin",
+      { ...begin, graphSeedEntityId: "e".repeat(200) },
+      {
+        backend: {
+          relatedScenesBegin: vi.fn().mockResolvedValue("{}"),
+        } as unknown as NapiBackendLike,
+        shell: {},
+      },
+    );
+  });
+
+  describe("nir1_entity_relation_approved_codex_filter", () => {
+    const command = "nir1_entity_relation_approved_codex_filter";
+    const request = {
+      expectedWorkspacePath: "/workspace/project-1",
+      projectId: "project-1",
+      codexEntryIds: ["codex-b", "codex-a"],
+    };
+    const setup = () => {
+      const nir1EntityRelationApprovedCodexFilter = vi.fn().mockResolvedValue(
+        JSON.stringify({
+          status: "available",
+          approvedCodexEntryIds: ["codex-b"],
+        }),
+      );
+      return {
+        nir1EntityRelationApprovedCodexFilter,
+        deps: {
+          backend: {
+            nir1EntityRelationApprovedCodexFilter,
+          } as unknown as NapiBackendLike,
+          shell: {},
+        },
+      };
+    };
+
+    it("maps the workspace-bound request and parses the approved ID subset", async () => {
+      const { nir1EntityRelationApprovedCodexFilter, deps } = setup();
+      expect(await dispatchInvoke(command, request, deps)).toEqual({
+        ok: true,
+        value: { status: "available", approvedCodexEntryIds: ["codex-b"] },
+      });
+      expect(
+        nir1EntityRelationApprovedCodexFilter,
+      ).toHaveBeenCalledExactlyOnceWith(request);
+    });
+
+    it("accepts 64 IDs and rejects empty, oversized, duplicate, or malformed IDs", async () => {
+      const { nir1EntityRelationApprovedCodexFilter, deps } = setup();
+      const ids = Array.from({ length: 64 }, (_, index) => `codex-${index}`);
+      expect(
+        (
+          await dispatchInvoke(
+            command,
+            { ...request, codexEntryIds: ids },
+            deps,
+          )
+        ).ok,
+      ).toBe(true);
+      for (const codexEntryIds of [
+        [],
+        Array.from({ length: 65 }, (_, index) => `codex-${index}`),
+        ["codex-a", "codex-a"],
+        [""],
+        ["  "],
+        [" codex-a"],
+        ["\u0085codex-a"],
+        ["c".repeat(513)],
+        [null],
+        [7],
+        "codex-a",
+      ]) {
+        expect(
+          (await dispatchInvoke(command, { ...request, codexEntryIds }, deps))
+            .ok,
+        ).toBe(false);
+      }
+      expect(
+        nir1EntityRelationApprovedCodexFilter,
+      ).toHaveBeenCalledExactlyOnceWith({ ...request, codexEntryIds: ids });
+    });
+
+    it("matches Rust whitespace and UTF-16 length boundaries", async () => {
+      const { nir1EntityRelationApprovedCodexFilter, deps } = setup();
+      const id = "a".repeat(512);
+      const boundaryRequest = {
+        ...request,
+        codexEntryIds: ["codex-b", id],
+      };
+      expect((await dispatchInvoke(command, boundaryRequest, deps)).ok).toBe(
+        true,
+      );
+      expect(
+        nir1EntityRelationApprovedCodexFilter,
+      ).toHaveBeenCalledExactlyOnceWith(boundaryRequest);
+      for (const args of [
+        { ...request, projectId: "\u0085p" },
+        { ...request, expectedWorkspacePath: "\u0085/workspace" },
+      ]) {
+        expect((await dispatchInvoke(command, args, deps)).ok).toBe(false);
+      }
+    });
+
+    it("reports an absent Native backend", async () => {
+      const result = await dispatchInvoke(command, request, {
+        backend: {} as unknown as NapiBackendLike,
+        shell: {},
+      });
+      expect(result.ok).toBe(false);
+    });
+  });
+
+  describe("related_scenes_graph_continue", () => {
+    const wait = {
+      ownerKey,
+      operationTicket: "ticket",
+      rawSceneIds: ["a", "b"],
+    };
+    const settle = { ownerKey, operationTicket: "ticket", settle: "used" };
+    const setup = () => {
+      const relatedScenesGraphContinue = vi
+        .fn()
+        .mockResolvedValue('{"status":"unavailable","reason":"warming"}');
+      return {
+        relatedScenesGraphContinue,
+        deps: {
+          backend: {
+            relatedScenesGraphContinue,
+          } as unknown as NapiBackendLike,
+          shell: {},
+        },
+      };
+    };
+
+    it("maps the wait form and the settle form to (ownerKey, request) and nothing else", async () => {
+      const { relatedScenesGraphContinue, deps } = setup();
+      expect(
+        await dispatchInvoke("related_scenes_graph_continue", wait, deps),
+      ).toEqual({
+        ok: true,
+        value: { status: "unavailable", reason: "warming" },
+      });
+      expect(relatedScenesGraphContinue).toHaveBeenLastCalledWith(ownerKey, {
+        operationTicket: "ticket",
+        rawSceneIds: ["a", "b"],
+      });
+      for (const value of ["used", "unused", "cancelled"]) {
+        await dispatchInvoke(
+          "related_scenes_graph_continue",
+          { ...settle, settle: value },
+          deps,
+        );
+        expect(relatedScenesGraphContinue).toHaveBeenLastCalledWith(ownerKey, {
+          operationTicket: "ticket",
+          settle: value,
+        });
+      }
+      // an empty list is a valid wait (no Raw hit selected)
+      await dispatchInvoke(
+        "related_scenes_graph_continue",
+        { ...wait, rawSceneIds: [] },
+        deps,
+      );
+      expect(relatedScenesGraphContinue).toHaveBeenLastCalledWith(ownerKey, {
+        operationTicket: "ticket",
+        rawSceneIds: [],
+      });
+      expect(relatedScenesGraphContinue).toHaveBeenCalledTimes(5);
+    });
+
+    it("keeps the Main-issued identity out of the request and passes it as the trailing argument", async () => {
+      const { relatedScenesGraphContinue, deps } = setup();
+      const args = { ...wait };
+      Object.defineProperty(args, "callerIdentity", {
+        value: { callerId: "main-issued" },
+        enumerable: false,
+      });
+      await dispatchInvoke("related_scenes_graph_continue", args, deps);
+      const call = relatedScenesGraphContinue.mock.calls[0]!;
+      expect(call).toHaveLength(3);
+      expect(call[2]).toBe(JSON.stringify({ callerId: "main-issued" }));
+      expect(Object.keys(call[1] as object)).toEqual([
+        "operationTicket",
+        "rawSceneIds",
+      ]);
+    });
+
+    it("accepts exactly 8 Scene IDs and rejects 9, and enforces the ID bounds", async () => {
+      const { relatedScenesGraphContinue, deps } = setup();
+      const ids = (n: number) => Array.from({ length: n }, (_, i) => `s${i}`);
+      expect(
+        (
+          await dispatchInvoke(
+            "related_scenes_graph_continue",
+            { ...wait, rawSceneIds: ids(8) },
+            deps,
+          )
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await dispatchInvoke(
+            "related_scenes_graph_continue",
+            { ...wait, rawSceneIds: [`${"x".repeat(200)}`] },
+            deps,
+          )
+        ).ok,
+      ).toBe(true);
+      expect(relatedScenesGraphContinue).toHaveBeenCalledTimes(2);
+      for (const invalid of [
+        { ...wait, rawSceneIds: ids(9) },
+        { ...wait, rawSceneIds: ["a", "a"] },
+        { ...wait, rawSceneIds: ["a", ""] },
+        { ...wait, rawSceneIds: ["a", "  "] },
+        { ...wait, rawSceneIds: ["x".repeat(201)] },
+        { ...wait, rawSceneIds: ["a", 7] },
+        { ...wait, rawSceneIds: ["a", null] },
+        { ...wait, rawSceneIds: "a" },
+        { ...wait, rawSceneIds: null },
+        { ...wait, operationTicket: "" },
+        { ...wait, operationTicket: "   " },
+        { ...wait, operationTicket: "t".repeat(201) },
+        { ...wait, operationTicket: 7 },
+        { ...wait, ownerKey: "" },
+        { operationTicket: "ticket", rawSceneIds: [] },
+      ])
+        expect(
+          (await dispatchInvoke("related_scenes_graph_continue", invalid, deps))
+            .ok,
+          JSON.stringify(invalid),
+        ).toBe(false);
+      expect(relatedScenesGraphContinue).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps the 8-ID Raw bound equal to the ranking policy's maxScenes (not duplicated elsewhere)", () => {
+      const policy = JSON.parse(
+        readFileSync(
+          new URL(
+            "../../policies/narrative/nir1-related-scenes-ranking.json",
+            import.meta.url,
+          ),
+          "utf8",
+        ),
+      ) as { fusion: { maxScenes: number } };
+      // The wire accepts exactly `maxScenes` Raw IDs: the boundary test above
+      // (8 accepted, 9 rejected) must move with the policy.
+      expect(policy.fusion.maxScenes).toBe(8);
+    });
+
+    it("rejects both forms together, neither form, a bad settle value and every unknown key", async () => {
+      const { relatedScenesGraphContinue, deps } = setup();
+      for (const invalid of [
+        { ...wait, settle: "used" },
+        { ownerKey, operationTicket: "ticket" },
+        { ...settle, settle: "USED" },
+        { ...settle, settle: "settled" },
+        { ...settle, settle: "" },
+        { ...settle, settle: null },
+        { ...settle, settle: true },
+        { ...wait, projectId: "cannot-rebind" },
+        { ...settle, extra: 1 },
+        { ...wait, queryBinding: "x" },
+      ])
+        expect(
+          (await dispatchInvoke("related_scenes_graph_continue", invalid, deps))
+            .ok,
+          JSON.stringify(invalid),
+        ).toBe(false);
+      expect(relatedScenesGraphContinue).not.toHaveBeenCalled();
+    });
+
+    it("reports backend absence and version skew as explicit errors", async () => {
+      expect(
+        await dispatchInvoke("related_scenes_graph_continue", wait, {
+          backend: null,
+          shell: {},
+        }),
+      ).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("IPC_BACKEND_UNAVAILABLE"),
+      });
+      expect(
+        await dispatchInvoke("related_scenes_graph_continue", wait, {
+          backend: {} as NapiBackendLike,
+          shell: {},
+        }),
+      ).toMatchObject({ ok: false });
+    });
+  });
+
   it("exposes explicit backend/version-skew errors, and never exposes owner release to renderer", async () => {
     for (const command of [
       "related_scenes_begin",
@@ -11073,5 +13813,402 @@ describe("NIR-1 two-result command boundary", () => {
       ).toMatchObject({ ok: false });
     }
     expect(NAPI_COMMANDS).not.toHaveProperty("related_scenes_release_owner");
+  });
+});
+
+describe("DA-2 profile activation contract (DR-DA2-9, DR-DA2-16)", () => {
+  it("Main-only profile activation N-API is absent from NAPI_COMMANDS", () => {
+    const names = Object.keys(NAPI_COMMANDS);
+    for (const forbidden of [
+      "activate_profile_egress",
+      "profile_activation_preview",
+      "profile_activation_issue",
+      "profile_activation_consume",
+      "profile_activation_commit",
+      "profile_activation_abort_in_flight",
+      "main_open_pre_publication_gate",
+      "request_profile_activation",
+      "get_profile_egress_status",
+    ]) {
+      expect(names, forbidden).not.toContain(forbidden);
+    }
+  });
+
+  it("no NAPI_COMMANDS entry calls a Main-only N-API (R-2)", () => {
+    const source = readFileSync(
+      new URL("./ipcContract.ts", import.meta.url),
+      "utf8",
+    )
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/(^|[^:"'`\\])\/\/.*$/gm, "$1");
+    const start = source.indexOf("export const NAPI_COMMANDS");
+    const end = source.indexOf("\n};\n", start);
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const body = source.slice(start, end);
+    const MAIN_ONLY =
+      "profileActivation\\w+|mainOpenPrePublicationGate|mainGrant(?:Preview|Issue|Revoke\\w*)|mainNir1LocalGenerationCancelSender|agentRun[A-Z]\\w*";
+    // A call through the backend argument in any form.
+    expect(
+      [
+        ...body.matchAll(
+          new RegExp(`\\bb\\s*(?:\\?\\.|\\.)\\s*(?:${MAIN_ONLY})\\b`, "g"),
+        ),
+      ].map((match) => match[0]),
+    ).toEqual([]);
+    // Nor by name (`b["…"]`, `requireMethod(…, "…")`).
+    expect(
+      [...body.matchAll(new RegExp(`["'\`](?:${MAIN_ONLY})["'\`]`, "g"))].map(
+        (match) => match[0],
+      ),
+    ).toEqual([]);
+    // In the whole contract, the Main-only names appear only as optional
+    // members of NapiBackendLike (`name?(`), never as a use.
+    const uses = [
+      ...source.matchAll(new RegExp(`\\b(?:${MAIN_ONLY})\\b(?!\\?\\()`, "g")),
+    ].map((match) => match[0]);
+    expect(uses).toEqual([]);
+  });
+
+  it("the request and the state are Main-processed commands; the state event is a Main event only", () => {
+    expect(SHELL_COMMAND_NAMES).toEqual(
+      expect.arrayContaining([
+        "request_profile_activation",
+        "get_profile_egress_status",
+      ]),
+    );
+    expect(MAIN_EVENT_CHANNEL_ALLOWLIST).toContain("profile-egress:state");
+    expect(
+      (BACKEND_EVENT_CHANNEL_ALLOWLIST as readonly string[]).includes(
+        "profile-egress:state",
+      ),
+    ).toBe(false);
+    expect(
+      (RENDERER_EVENT_CHANNEL_ALLOWLIST as readonly string[]).includes(
+        "profile-egress:state",
+      ),
+    ).toBe(false);
+  });
+});
+
+describe("main-only AgentRun N-API (DR-A3-19)", () => {
+  it("registers the Native declarations only in the backend type", () => {
+    const declarations = readFileSync(
+      new URL("../native/grimodex-node/index.d.ts", import.meta.url),
+      "utf8",
+    );
+    const contract = readFileSync(
+      new URL("./ipcContract.ts", import.meta.url),
+      "utf8",
+    );
+    const backendType =
+      /export interface NapiBackendLike \{([\s\S]*?)^\}/mu.exec(contract)?.[1];
+    expect(backendType).toBeDefined();
+    const nativeNames = [
+      ...declarations.matchAll(/^\s+(agentRun\w+)\(/gmu),
+    ].map((match) => match[1]);
+    expect(nativeNames).toEqual(
+      expect.arrayContaining([
+        "agentRunAppendToolCalls",
+        "agentRunAddAuditExecutionId",
+        "agentRunFinishWithoutMessages",
+        "agentRunListOwned",
+      ]),
+    );
+    expect(nativeNames).not.toContain("agentRunAppendToolCall");
+    const registeredNames = [
+      ...backendType!.matchAll(/^\s+(agentRun\w+)\?\(/gmu),
+    ].map((match) => match[1]);
+    expect(registeredNames.sort()).toEqual(nativeNames.sort());
+
+    expect(
+      [...Object.keys(NAPI_COMMANDS), ...SHELL_COMMAND_NAMES].filter((name) =>
+        /^agent(?:_run_|Run[A-Z])/u.test(name),
+      ),
+    ).toEqual([]);
+  });
+});
+
+describe("model-capability snapshot contract (PR-C2, Q17)", () => {
+  it("is one read-only Main command, never a Native one, and starts no fetch", () => {
+    expect(SHELL_COMMAND_NAMES).toContain("get_model_capability_snapshot");
+    expect(Object.keys(NAPI_COMMANDS)).not.toContain(
+      "get_model_capability_snapshot",
+    );
+    // The renderer can read the adopted snapshot only: there is no command
+    // that starts, forces, or configures a fetch.
+    expect(
+      [...SHELL_COMMAND_NAMES, ...Object.keys(NAPI_COMMANDS)].filter((name) =>
+        /model_(capab|info|registry)/u.test(name),
+      ),
+    ).toEqual(["get_model_capability_snapshot"]);
+  });
+
+  it("dispatches to the Main handler and wraps the value in an Envelope", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const result = await dispatchInvoke(
+      "get_model_capability_snapshot",
+      {},
+      {
+        backend: null,
+        shell: {
+          get_model_capability_snapshot: async (args) => {
+            calls.push(args);
+            return { origin: "bundled" };
+          },
+        },
+      },
+    );
+    expect(result).toEqual({ ok: true, value: { origin: "bundled" } });
+    expect(calls).toEqual([{}]);
+  });
+});
+
+describe("PUB-G #36 unsaved-edits guard contract (DR-PUBG-36-1)", () => {
+  it("report_unsaved_edits is a Main-processed command, never a Native one", () => {
+    expect(SHELL_COMMAND_NAMES).toContain("report_unsaved_edits");
+    expect(Object.keys(NAPI_COMMANDS)).not.toContain("report_unsaved_edits");
+  });
+
+  it("the retained notice is a Main event only", () => {
+    expect(MAIN_EVENT_CHANNEL_ALLOWLIST).toContain(
+      "app:unsaved-edits-retained",
+    );
+    expect(
+      (BACKEND_EVENT_CHANNEL_ALLOWLIST as readonly string[]).includes(
+        "app:unsaved-edits-retained",
+      ),
+    ).toBe(false);
+    expect(
+      (RENDERER_EVENT_CHANNEL_ALLOWLIST as readonly string[]).includes(
+        "app:unsaved-edits-retained",
+      ),
+    ).toBe(false);
+  });
+
+  it("WORKSPACE_QUARANTINED is its own non-retryable code, not WORKSPACE_SWITCHING", () => {
+    const quarantined = classifyKnownIpcError(
+      "WORKSPACE_QUARANTINED: workspace is quarantined; DB access is rejected until restart",
+    );
+    expect(quarantined).toMatchObject({
+      code: "WORKSPACE_QUARANTINED",
+      retryable: false,
+      outcome: "failed",
+    });
+    expect(
+      classifyKnownIpcError(
+        "WORKSPACE_SWITCHING: workspace is switching; DB access is temporarily rejected",
+      )?.code,
+    ).toBe("WORKSPACE_SWITCHING");
+  });
+});
+
+describe("Mastra agent turn contract (MP-3b and MP-5a)", () => {
+  it("the three commands are Main-processed, never Native ones, and no Main-only N-API was added", () => {
+    expect(SHELL_COMMAND_NAMES).toEqual(
+      expect.arrayContaining([
+        "mastra_agent_turn_start",
+        "mastra_agent_turn_cancel",
+        "mastra_agent_turn_answer",
+      ]),
+    );
+    expect(
+      Object.keys(NAPI_COMMANDS).filter((name) => /mastra/iu.test(name)),
+    ).toEqual([]);
+    // Gate L is Main's only (DR-MP3-2): the backend contract has no member for it.
+    const source = readFileSync(
+      new URL("./ipcContract.ts", import.meta.url),
+      "utf8",
+    );
+    expect(source).not.toMatch(/mainMastra|mastraAgentTurn\w*\?\(/u);
+    // They are added at the end of the shell list and nowhere else.
+    expect(SHELL_COMMAND_NAMES.slice(-3)).toEqual([
+      "mastra_agent_turn_start",
+      "mastra_agent_turn_cancel",
+      "mastra_agent_turn_answer",
+    ]);
+    expect(
+      SHELL_COMMAND_NAMES.filter((name) => name.startsWith("mastra_")),
+    ).toHaveLength(3);
+  });
+
+  it("dispatches to the Main handler and wraps its value; without a handler it is unimplemented", async () => {
+    const seen: unknown[] = [];
+    const result = await dispatchInvoke(
+      "mastra_agent_turn_start",
+      { turnId: "t" },
+      {
+        backend: null,
+        shell: {
+          mastra_agent_turn_start: async (args) => {
+            seen.push(args);
+            return {
+              status: "refused",
+              command: "start",
+              reason: "gate-closed",
+            };
+          },
+        },
+      },
+    );
+    expect(result).toEqual({
+      ok: true,
+      value: { status: "refused", command: "start", reason: "gate-closed" },
+    });
+    expect(seen).toEqual([{ turnId: "t" }]);
+    const answerSeen: unknown[] = [];
+    const answer = await dispatchInvoke(
+      "mastra_agent_turn_answer",
+      { requestId: "not-yet-validated" },
+      {
+        backend: null,
+        shell: {
+          mastra_agent_turn_answer: async (args) => {
+            answerSeen.push(args);
+            return { status: "refused", reason: "invalid" };
+          },
+        },
+      },
+    );
+    expect(answer).toEqual({
+      ok: true,
+      value: { status: "refused", reason: "invalid" },
+    });
+    expect(answerSeen).toEqual([{ requestId: "not-yet-validated" }]);
+    const missing = await dispatchInvoke(
+      "mastra_agent_turn_cancel",
+      {},
+      { backend: null, shell: {} },
+    );
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) expect(missing.error).toContain(IPC_UNIMPLEMENTED_MARKER);
+  });
+});
+
+describe("runAiAuditAppendBatch (the sink's way into ai_audit_append_batch, MP-3b)", () => {
+  const event = {
+    eventId: "e-1",
+    executionId: "x-1",
+    operationId: "o-1",
+    parentExecutionId: null,
+    pathId: "chat_agent_main",
+    eventType: "execution.started",
+    timestamp: 1,
+    payload: { captureState: "complete" },
+  };
+
+  function appendBackend() {
+    const calls: unknown[][] = [];
+    const backend = {
+      aiAuditAppendBatch: async (...args: unknown[]) => {
+        calls.push(args);
+        return JSON.stringify({
+          insertedCount: 1,
+          tailSequence: 1,
+          tailHash: "h",
+        });
+      },
+    } as unknown as NapiBackendLike;
+    return { backend, calls };
+  }
+
+  it("makes the same call as the NAPI entry for the same arguments", async () => {
+    const args = {
+      expectedWorkspacePath: "/ws",
+      projectId: "p",
+      events: [event],
+    };
+    const viaEntry = appendBackend();
+    const viaHelper = appendBackend();
+    const entry = await NAPI_COMMANDS.ai_audit_append_batch.run(
+      viaEntry.backend,
+      args,
+      { backend: viaEntry.backend, shell: {} },
+    );
+    const helper = await runAiAuditAppendBatch(viaHelper.backend, args);
+    expect(helper).toEqual(entry);
+    expect(viaHelper.calls).toEqual(viaEntry.calls);
+    expect(viaHelper.calls).toEqual([["/ws", "p", [event]]]);
+  });
+
+  it("refuses the same arguments before the backend is called", async () => {
+    for (const args of [
+      { projectId: "p", events: [event] },
+      { expectedWorkspacePath: "/ws", projectId: " p", events: [event] },
+      { expectedWorkspacePath: "/ws", projectId: "p", events: [] },
+      {
+        expectedWorkspacePath: "/ws",
+        projectId: "p",
+        events: [{ ...event, extra: 1 }],
+      },
+      {
+        expectedWorkspacePath: "/ws",
+        projectId: "p",
+        events: [{ ...event, eventType: "x" }],
+      },
+      {
+        expectedWorkspacePath: "/ws",
+        projectId: "p",
+        events: [{ ...event, pathId: "nir1_local_generation_writing" }],
+      },
+    ]) {
+      const viaHelper = appendBackend();
+      const viaEntry = appendBackend();
+      const helperError = await runAiAuditAppendBatch(
+        viaHelper.backend,
+        args,
+      ).then(
+        () => null,
+        (error: unknown) => String(error),
+      );
+      const entryError = await NAPI_COMMANDS.ai_audit_append_batch
+        .run(viaEntry.backend, args, { backend: viaEntry.backend, shell: {} })
+        .then(
+          () => null,
+          (error: unknown) => String(error),
+        );
+      expect(helperError).not.toBeNull();
+      expect(helperError).toBe(entryError);
+      expect(viaHelper.calls).toEqual([]);
+    }
+  });
+});
+
+describe("resolveRequiredAiKeyAndSettings is shared, not copied (MP-3b, DR-MP3-13)", () => {
+  it("reads the settings once and resolves the key from that same snapshot", async () => {
+    const settingsReads: number[] = [];
+    const backend = {
+      getAiSettings: async () => {
+        settingsReads.push(1);
+        return JSON.stringify({ provider: "anthropic" });
+      },
+    } as unknown as NapiBackendLike;
+    const resolved: unknown[][] = [];
+    const result = await resolveRequiredAiKeyAndSettings(
+      backend,
+      { provider: "anthropic", endpointId: null },
+      {
+        backend,
+        shell: {},
+        secrets: {
+          resolveApiKeyForRequest: (...args: unknown[]) => {
+            resolved.push(args);
+            return "k";
+          },
+        } as never,
+      },
+      "send_agent_message",
+    );
+    expect(result).toEqual({
+      settings: { provider: "anthropic" },
+      apiKey: "k",
+    });
+    expect(settingsReads).toHaveLength(1);
+    expect(resolved).toEqual([[{ provider: "anthropic" }, "anthropic", null]]);
+    // Without a secrets resolver it is a configuration error, not a read.
+    await expect(
+      resolveRequiredAiKeyAndSettings(backend, {}, { backend, shell: {} }, "c"),
+    ).rejects.toThrow("IPC_SECRETS_UNAVAILABLE");
+    expect(settingsReads).toHaveLength(1);
   });
 });

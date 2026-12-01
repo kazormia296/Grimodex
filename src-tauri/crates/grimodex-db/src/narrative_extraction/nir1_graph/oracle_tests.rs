@@ -10,7 +10,7 @@ use crate::narrative_extraction::nir1_entity_relation_index::{
 use crate::workspace_lifecycle::WorkspaceLifecycleCore;
 use grimodex_core::canonical_json::canonical_json_digest;
 use grimodex_core::narrative_nir1::{EntityRelationBundle, ScopeValue};
-use rusqlite::params;
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,8 +20,14 @@ const PROJECT: &str = "default-project";
 const UNRELATED_ENTITY: &str = "oracle-unrelated";
 const TWO_HOP_ENTITY: &str = "oracle-third";
 const SEED_KEYSET_DECOYS: usize = 31;
-const UNRELATED_REVERSE_INDEX_DECOYS: usize = 513;
-const STALE_SEED_REVERSE_INDEX_DECOYS: usize = 512;
+// One over the query record limit, and exactly it: the unrelated decoys must not
+// spend the seed's budget, the same-source stale rows must.
+const UNRELATED_REVERSE_INDEX_DECOYS: usize = MAX_GRAPH_QUERY_RECORDS + 1;
+const STALE_SEED_REVERSE_INDEX_DECOYS: usize = MAX_GRAPH_QUERY_RECORDS;
+const SCENE_SEED_ONLY: &str = "oracle-scene-a";
+const SCENE_BOB_ONLY: &str = "oracle-scene-b1";
+const SCENE_SHARED: &str = "oracle-scene-s";
+const SCENE_THIRD_ONLY: &str = "oracle-scene-t1";
 
 struct TestDirectory(PathBuf);
 
@@ -38,6 +44,9 @@ struct OracleFixture {
     expected_bundle: EntityRelationBundle,
     generation: i64,
     two_hop: bool,
+    /// (Scene, representative Entity, frame edge indices), fixed by hand
+    /// from the tuple rule before any query.
+    expected_scene_order: Vec<(&'static str, &'static str, Vec<u16>)>,
     _directory: TestDirectory,
 }
 
@@ -69,14 +78,18 @@ impl OracleFixture {
     }
 
     fn two_hop() -> Result<Self> {
-        Self::build(None, true)
+        Self::build(None, true, false)
+    }
+
+    fn two_hop_with_scene_pins() -> Result<Self> {
+        Self::build(None, true, true)
     }
 
     fn with_denied_bridge(bridge: Option<DeniedBridge>) -> Result<Self> {
-        Self::build(bridge, false)
+        Self::build(bridge, false, false)
     }
 
-    fn build(bridge: Option<DeniedBridge>, two_hop: bool) -> Result<Self> {
+    fn build(bridge: Option<DeniedBridge>, two_hop: bool, scene_pins: bool) -> Result<Self> {
         let directory = TestDirectory(
             std::env::temp_dir().join(format!("nir1-c-graph-oracle-{}", uuid::Uuid::new_v4())),
         );
@@ -119,6 +132,47 @@ impl OracleFixture {
                     [PROJECT],
                 )?;
             }
+            if scene_pins {
+                // Scenes and their A1 bindings enter the live Scope authority,
+                // so they precede the typed Revision that records it. Root
+                // Scenes ordered last keep the fixture's reading order.
+                for (index, scene) in [
+                    SCENE_SEED_ONLY,
+                    SCENE_BOB_ONLY,
+                    SCENE_SHARED,
+                    SCENE_THIRD_ONLY,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    conn.execute(
+                        "INSERT INTO tree_nodes
+                            (id, project_id, node_type, title, content, sort_order)
+                         VALUES (?1, ?2, 'scene', ?1, '{}', ?3)",
+                        params![scene, PROJECT, format!("z{index}")],
+                    )?;
+                }
+                crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+                    conn,
+                    PROJECT,
+                    SCENE_SHARED,
+                    "2026-09-17T00:00:09.000Z",
+                    crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+                )?;
+                for (scene, entity) in [
+                    (SCENE_SEED_ONLY, "nir1-alice"),
+                    (SCENE_BOB_ONLY, "nir1-bob"),
+                    (SCENE_SHARED, TWO_HOP_ENTITY),
+                    (SCENE_SHARED, "nir1-bob"),
+                    (SCENE_THIRD_ONLY, TWO_HOP_ENTITY),
+                ] {
+                    conn.execute(
+                        "INSERT INTO scene_codex_pins (scene_id, entry_id, created_at)
+                         VALUES (?1, ?2, '2026-09-23T00:00:00.000Z')",
+                        params![scene, entity],
+                    )?;
+                }
+            }
             Ok(())
         })?;
         run_incremental_freshness_cycle(&db)?;
@@ -156,6 +210,10 @@ impl OracleFixture {
             second_relation.edge_id
         );
         target.bundle.relations.push(second_relation);
+        crate::narrative_extraction::nir1_entity_relation::tests::rebind_scope_tokens(
+            &db,
+            &mut target,
+        )?;
         let expected_bundle = target.bundle.clone();
         // Storage order differs from the declared output order: sorting the
         // actual result in the assertion would hide an ordering regression.
@@ -187,6 +245,10 @@ impl OracleFixture {
         evidence.end_utf16 = "Unrelated".encode_utf16().count();
         unrelated.bundle.entities.truncate(1);
         unrelated.bundle.relations.clear();
+        crate::narrative_extraction::nir1_entity_relation::tests::rebind_scope_tokens(
+            &db,
+            &mut unrelated,
+        )?;
         let unrelated_entity = unrelated.bundle.entities[0].clone();
         let _unrelated_created = create_nir1_entity_relation_revision(&db, unrelated)?;
         approve_typed_revision(&db, "nir1-run", &_unrelated_created)?;
@@ -220,6 +282,10 @@ impl OracleFixture {
                 "nir1-evidence-bob".into(),
                 "oracle-unrelated-evidence".into(),
             ];
+            crate::narrative_extraction::nir1_entity_relation::tests::rebind_scope_tokens(
+                &db,
+                &mut denied,
+            )?;
             let created = create_nir1_entity_relation_revision(&db, denied)?;
             if matches!(bridge, DeniedBridge::FutureScope) {
                 approve_typed_revision(&db, "nir1-run", &created)?;
@@ -247,9 +313,9 @@ impl OracleFixture {
         let runtime = authority.nir_chronicle_index_runtime();
         let snapshot = authority
             .with_read_transaction(|conn| prepare_graph_index_build(conn, runtime, PROJECT))?;
-        let generation = authority.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            let published = publish_nir1_entity_relation_index_in_tx(&tx, runtime, snapshot)?;
+        let generation = authority.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
+            let published = publish_nir1_entity_relation_index_in_tx(&mut tx, runtime, snapshot)?;
             tx.commit()?;
             Ok(published.generation)
         })?;
@@ -264,8 +330,61 @@ impl OracleFixture {
             expected_bundle,
             generation,
             two_hop,
+            // The seed's own pin never contributes. Bob (hop 1, [nir1-edge])
+            // ranks before Third (hop 2, [nir1-edge, oracle-edge-bc]); the
+            // shared Scene is represented by its minimum tuple, through Bob.
+            expected_scene_order: if scene_pins {
+                vec![
+                    (SCENE_BOB_ONLY, "nir1-bob", vec![0]),
+                    (SCENE_SHARED, "nir1-bob", vec![0]),
+                    (SCENE_THIRD_ONLY, TWO_HOP_ENTITY, vec![0, 1]),
+                ]
+            } else {
+                Vec::new()
+            },
             _directory: directory,
         })
+    }
+
+    /// Each expected association reads only canonical Scene, pin and A1
+    /// binding rows for the declared (Scene, Entity); never reader output.
+    fn expected_scenes(&self, conn: &Connection) -> Result<Vec<Value>> {
+        let mut scenes = Vec::with_capacity(self.expected_scene_order.len());
+        for (scene, entity, path) in &self.expected_scene_order {
+            let (rowid, created_at): (i64, String) = conn.query_row(
+                "SELECT rowid, created_at FROM scene_codex_pins
+                  WHERE scene_id=?1 AND entry_id=?2",
+                params![scene, entity],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let source_token: String = conn.query_row(
+                "SELECT 'v' || version || '@' || updated_at FROM tree_nodes
+                  WHERE id=?1 AND project_id=?2",
+                params![scene, PROJECT],
+                |row| row.get(0),
+            )?;
+            let binding: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT scene_incarnation_id, source_token
+                       FROM narrative_scene_scope_bindings
+                      WHERE project_id=?1 AND scene_id=?2",
+                    params![PROJECT, scene],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            scenes.push(json!({
+                "sceneId": scene,
+                "sceneIncarnationId": binding.as_ref().map(|(incarnation, _)| incarnation),
+                "sceneSourceToken": source_token,
+                "sceneScopeToken": binding.as_ref().map(|(_, scope)| scope),
+                "pinRowid": rowid,
+                "pinEntryId": entity,
+                "pinCreatedAt": created_at,
+                "pathHop": path.len(),
+                "pathEdgeIndices": path,
+            }));
+        }
+        Ok(scenes)
     }
 
     // The roster/material comes from inputs saved before the canonical writer,
@@ -314,7 +433,7 @@ impl OracleFixture {
                     PROJECT,
                     self.target_revision,
                     crate::narrative_extraction::INCREMENTAL_FRESHNESS_CURSOR_CONSUMER_ID,
-                    // One source per Entity/Relation plus Scope authority.
+                    // One source per Entity/Relation plus the one anchor Scene's projection.
                     (self.expected_bundle.entities.len() + self.expected_bundle.relations.len() + 1)
                         as i64,
                 ],
@@ -341,7 +460,15 @@ impl OracleFixture {
                 .iter()
                 .map(|entity| entity.entity_id.as_str())
                 .collect::<Vec<_>>();
-            let authority_revision = &entities[0].scope.authority_revision;
+            // The request's context is the project Scope authority token; the
+            // Entities bind their anchor Scene's projection token instead.
+            let authority_revision = &crate::narrative_extraction::project_scope_authority::load_live_project_scope_authority(
+                conn,
+                PROJECT,
+                &format!("project:scope-authority:{PROJECT}"),
+            )?
+            .source
+            .revision_token;
             // This fixture has no POV, phases or foreshadows; auto falls back
             // to reading order. These expectations do not consult A3 output.
             let reveal = json!({
@@ -386,8 +513,11 @@ impl OracleFixture {
                 .iter()
                 .zip(expected_hops)
                 .map(|(entity, hop)| {
+                    // One Revision carries the node, so one binding and the
+                    // Scope that Revision gives the Entity.
                     json!({
                         "entity": entity, "hop": hop, "bindings": [binding],
+                        "bindingScopes": [entity.scope],
                     })
                 })
                 .collect::<Vec<_>>();
@@ -398,6 +528,8 @@ impl OracleFixture {
                     "seedEntityId": "nir1-alice", "generation": self.generation,
                     "nodes": expected_nodes,
                     "edges": expected_edges,
+                    "sceneTotal": self.expected_scene_order.len(),
+                    "scenes": self.expected_scenes(conn)?,
                 },
             }))
         })
@@ -550,7 +682,7 @@ fn seed_local_query_matches_explicit_roster_with_keyset_decoys() -> Result<()> {
     let response = reader.query_with_deadline(
         &graph_request("nir1-alice"),
         Duration::from_secs(2),
-        100_000,
+        QUERY_SQL_STEPS,
     )?;
     ensure!(
         response.status == "available",
@@ -569,7 +701,7 @@ fn seed_local_two_hop_query_matches_independent_canonical_projection() -> Result
     let response = reader.query_with_deadline(
         &graph_request("nir1-alice"),
         Duration::from_secs(2),
-        100_000,
+        QUERY_SQL_STEPS,
     )?;
     ensure!(
         response.status == "available",
@@ -596,6 +728,70 @@ fn seed_local_two_hop_query_matches_independent_canonical_projection() -> Result
     Ok(())
 }
 
+// Pins enter the Graph only through reached Entities: Bob's and Third's
+// Scenes in tuple order, the shared Scene once through its minimum path, and
+// none of the seed's own pins. The expected frame is fixed from the inputs.
+#[test]
+fn seed_local_two_hop_scene_associations_match_independent_projection() -> Result<()> {
+    let fixture = OracleFixture::two_hop_with_scene_pins()?;
+    let expected = fixture.expected_response()?;
+    assert_eq!(expected["graph"]["sceneTotal"], 3);
+    assert!(expected["graph"]["scenes"][1]["sceneIncarnationId"].is_string());
+    let mut reader = fixture.registered_reader()?;
+    let response = reader.query_with_deadline(
+        &graph_request("nir1-alice"),
+        Duration::from_secs(2),
+        QUERY_SQL_STEPS,
+    )?;
+    ensure!(
+        response.status == "available",
+        "two-hop Scene oracle query unavailable: {:?}",
+        response.reason
+    );
+    assert_eq!(serde_json::to_value(&response)?, expected);
+
+    // The worker frame carries exactly the same associations.
+    let frame = super::worker_frame::encode(&response)?;
+    let view = super::worker_frame::validate(&frame)?;
+    let graph = view
+        .graph()
+        .ok_or_else(|| anyhow::anyhow!("Scene oracle frame was unavailable"))?;
+    assert_eq!(graph.diagnostic_scene_total(), 3);
+    let mut scenes = Vec::new();
+    for scene in graph.scenes() {
+        let scene = scene?;
+        let path = graph.scene_path(&scene)?;
+        scenes.push((
+            scene.scene_id.to_owned(),
+            scene.pin.entry_id.to_owned(),
+            path.steps()
+                .map(|step| step.edge.relation.edge_id.to_owned())
+                .collect::<Vec<_>>(),
+        ));
+    }
+    assert_eq!(
+        scenes,
+        vec![
+            (
+                SCENE_BOB_ONLY.into(),
+                "nir1-bob".into(),
+                vec!["nir1-edge".into()]
+            ),
+            (
+                SCENE_SHARED.into(),
+                "nir1-bob".into(),
+                vec!["nir1-edge".into()]
+            ),
+            (
+                SCENE_THIRD_ONLY.into(),
+                TWO_HOP_ENTITY.into(),
+                vec!["nir1-edge".into(), "oracle-edge-bc".into()]
+            ),
+        ]
+    );
+    Ok(())
+}
+
 #[test]
 fn ineligible_intermediate_bridges_do_not_reach_an_otherwise_qualified_entity() -> Result<()> {
     for bridge in [DeniedBridge::Unapproved, DeniedBridge::FutureScope] {
@@ -607,7 +803,7 @@ fn ineligible_intermediate_bridges_do_not_reach_an_otherwise_qualified_entity() 
         let response = reader.query_with_deadline(
             &graph_request("nir1-alice"),
             Duration::from_secs(2),
-            100_000,
+            QUERY_SQL_STEPS,
         )?;
         assert_eq!(serde_json::to_value(&response)?, expected, "{bridge:?}");
     }
@@ -622,7 +818,7 @@ fn same_source_stale_reverse_rows_are_budgeted_without_partial_graph() -> Result
     let response = reader.query_with_deadline(
         &graph_request("nir1-alice"),
         Duration::from_secs(2),
-        100_000,
+        QUERY_SQL_STEPS,
     )?;
     assert_eq!(response.status, "unavailable");
     assert_eq!(
@@ -649,7 +845,7 @@ fn sealed_semantic_index_rejects_missing_or_wrong_family_seed_reverse_row() -> R
         let response = reader.query_with_deadline(
             &graph_request("nir1-alice"),
             Duration::from_secs(2),
-            100_000,
+            QUERY_SQL_STEPS,
         )?;
         assert_eq!(response.status, "unavailable");
         assert_eq!(response.reason.as_deref(), Some("registration-required"));

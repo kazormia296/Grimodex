@@ -24,8 +24,11 @@ import type {
   ChatSummary,
 } from "@/features/chat/chatTypes";
 import { scopeSessionKeysEqual } from "@/features/chat/chatScope";
-import { isD2aEgressDenied, isIpcLifecycleCancellation } from "@/lib/tauri";
+import { purgeChatInputDrafts } from "@/features/chat/chatInputDraftPurge";
+import { isIpcLifecycleCancellation } from "@/lib/tauri";
 import { isTreeNavigationLeaseActive } from "@/lib/chatNavigationGuard";
+import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
+import { useAiSettingsStore } from "@/features/chat/store";
 
 interface ChatSessionRepository {
   listSessions: (
@@ -98,6 +101,20 @@ export function createChatSessionStoreActions(
     );
     return true;
   };
+  /**
+   * DA-2b の PUB-G 前の必須 3 の C（DR-DA2B-R22）：外部送信の制限で AI の入口が閉じている
+   * 間は、会話を作らない（`createSession` は汎用の INSERT で、Main の gate が拒否する）。
+   * 理由を示して true を返す。定数が false の間は呼出しごと消える。
+   */
+  const refuseNewConversation = (): boolean => {
+    if (useAiSettingsStore.getState().profileEgressClosed !== true) {
+      return false;
+    }
+    runtime.notifyError(
+      runtime.translate("profileEgress.chat.newConversationClosed"),
+    );
+    return true;
+  };
 
   return {
     clearProjectChatHistory: (projectId: string) => {
@@ -137,6 +154,11 @@ export function createChatSessionStoreActions(
           // the destructive statement and the in-memory authority reset.
           quiescenceLease.sealReadsForAuthorityCommit();
           await repository.clearProjectChatHistory(projectId);
+          // 全 session と一緒に、チャット入力の書きかけも消す。
+          purgeChatInputDrafts(
+            authority.workspaceIdentity?.path ?? null,
+            projectId,
+          );
 
           if (!isSessionMutationAuthorityCurrent(authority, get())) {
             failStaleAuthority();
@@ -168,6 +190,7 @@ export function createChatSessionStoreActions(
 
     createLinkedSession: async () => {
       if (blockSessionMutation()) return;
+      if (PROFILE_ACTIVATION_UI_ENABLED && refuseNewConversation()) return;
       const invocationState = get();
       if (invocationState.isStreaming) return;
       const authority = captureSessionMutationAuthority(invocationState);
@@ -326,9 +349,10 @@ export function createChatSessionStoreActions(
           return false;
         }
         set({ isLoadingSessions: false });
-        if (isIpcLifecycleCancellation(error) || isD2aEgressDenied(error)) {
-          return false;
-        }
+        // The history is an own-data-read (O-2): a D2a refusal is shown as
+        // the load failure, never as an empty history (K3/2 "D の扱い";
+        // DR-DA2B-R5).
+        if (isIpcLifecycleCancellation(error)) return false;
         runtime.notifyError(runtime.translate("chat.loadSessionsFailed"));
         runtime.reportError("loadSessions", error);
         return false;
@@ -466,6 +490,7 @@ export function createChatSessionStoreActions(
       snippetAnchorId?: string,
     ) => {
       if (blockSessionMutation()) return;
+      if (PROFILE_ACTIVATION_UI_ENABLED && refuseNewConversation()) return;
       const invocationState = get();
       if (invocationState.isStreaming) return;
       const authority = captureSessionMutationAuthority(invocationState);
@@ -555,6 +580,9 @@ export function createChatSessionStoreActions(
           return null;
         }
         if (capturedSessionId) return capturedSessionId;
+        if (PROFILE_ACTIVATION_UI_ENABLED && refuseNewConversation()) {
+          return null;
+        }
         const { projectId, scopeKey } = authority;
         try {
           const session = await repository.createSession(
@@ -639,6 +667,11 @@ export function createChatSessionStoreActions(
             return;
           }
           await repository.deleteSession(sessionId);
+          purgeChatInputDrafts(
+            workspaceIdentity?.path ?? null,
+            projectId,
+            sessionId,
+          );
           if (!isSessionMutationAuthorityCurrent(authority, get())) return;
           const { activeSessionId } = get();
           set((state) => ({

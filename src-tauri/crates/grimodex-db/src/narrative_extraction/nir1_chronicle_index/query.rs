@@ -10,9 +10,10 @@ use super::super::retrieval_admission::{
     RetrievalSceneSourceBinding, RetrievalSceneSourceRead,
 };
 use super::{
-    canonical::{proof_current, proof_current_with_control},
+    canonical::{proof_current, proof_current_observed, proof_current_with_control},
     evidence::exact_utf16_quote,
-    runtime::IndexProof,
+    read_identity::ReadIdentity,
+    runtime::{IndexProof, ValidatedQueryContext},
     NirChronicleIndexRuntime, NirEmbeddingIdentity, NirIndexUnavailableReason as Reason,
 };
 
@@ -61,8 +62,27 @@ impl From<&RetrievalQueryContext> for QueryBinding {
 pub struct NirQualifiedBatch {
     owner: u64,
     proof: Arc<IndexProof>,
-    query: RetrievalQueryContext,
+    query: Arc<RetrievalQueryContext>,
     documents: Vec<NirQualifiedDocument>,
+    /// Indices into `proof.candidates` (ascending) whose admission for `query`
+    /// failed. Recorded for every candidate, including one without an
+    /// embedding, so `documents` is a subset of the admitted ones and the
+    /// rest is recoverable per proposal (`proposal_admission`).
+    not_admitted: Vec<usize>,
+}
+
+/// How the IR admission rule treated one proposal for one qualified query.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NirProposalAdmission {
+    /// The proposal is in the index proof and passed admission.
+    Admitted,
+    /// The proposal is in the index proof and failed admission for this query
+    /// (source not before the query Scene, scope, material or secret rule).
+    NotAdmitted,
+    /// The proposal is not in the index proof (not approved, not current,
+    /// stale, secret by disclosure, not indexed). Nothing is known about it
+    /// here; it is neither admitted nor excluded by the IR rule.
+    NotIndexed,
 }
 
 pub struct NirQualifiedDocument {
@@ -77,7 +97,8 @@ pub struct NirQualifiedDocument {
 pub struct NirEvidenceHandle {
     owner: u64,
     proof: Arc<IndexProof>,
-    query: QueryBinding,
+    // Shared by every handle of one qualification instead of copied per handle.
+    query: Arc<QueryBinding>,
     candidate: usize,
     evidence: usize,
 }
@@ -97,6 +118,28 @@ impl NirQualifiedBatch {
     }
     pub fn query_context(&self) -> &RetrievalQueryContext {
         &self.query
+    }
+    /// The admission verdict of `proposal_id` for this query, keyed by the
+    /// proposal rather than a revision: the proof's own revision decides, so a
+    /// current revision that moved after the proof was built cannot turn a
+    /// proof verdict into `NotIndexed`. Several candidates of one proposal
+    /// (not produced today) resolve to the stricter verdict.
+    pub fn proposal_admission(&self, proposal_id: &str) -> NirProposalAdmission {
+        let mut found = false;
+        for (index, candidate) in self.proof.candidates.iter().enumerate() {
+            if candidate.verified.proposal_id != proposal_id {
+                continue;
+            }
+            found = true;
+            if self.not_admitted.binary_search(&index).is_ok() {
+                return NirProposalAdmission::NotAdmitted;
+            }
+        }
+        if found {
+            NirProposalAdmission::Admitted
+        } else {
+            NirProposalAdmission::NotIndexed
+        }
     }
 }
 
@@ -148,7 +191,7 @@ pub enum NirQualifiedRead {
 #[allow(clippy::large_enum_variant)]
 pub enum NirQueryStatusRead {
     Available {
-        query_context: RetrievalQueryContext,
+        query_context: Arc<RetrievalQueryContext>,
         index_usable: bool,
         snapshot: Option<NirQuerySnapshot>,
     },
@@ -166,7 +209,7 @@ pub struct NirQuerySnapshot {
 }
 
 pub fn validate_chronicle_query_status_snapshot(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     snapshot: &NirQuerySnapshot,
 ) -> Result<bool> {
@@ -175,7 +218,7 @@ pub fn validate_chronicle_query_status_snapshot(
 }
 
 pub fn validate_chronicle_query_status_snapshot_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     snapshot: &NirQuerySnapshot,
     control: &mut dyn GraphWorkControl,
@@ -205,7 +248,7 @@ pub enum NirEvidenceNavigationRead {
 }
 
 pub(super) fn current_proof(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     project: &str,
 ) -> Result<Option<Arc<IndexProof>>> {
@@ -214,7 +257,7 @@ pub(super) fn current_proof(
 }
 
 pub(super) fn current_proof_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     project: &str,
     control: &mut dyn GraphWorkControl,
@@ -233,7 +276,7 @@ pub(super) fn current_proof_with_control(
 }
 
 pub fn read_chronicle_query_status(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     project: &str,
     scene: &str,
@@ -243,12 +286,22 @@ pub fn read_chronicle_query_status(
 }
 
 pub fn read_chronicle_query_status_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     project: &str,
     scene: &str,
     control: &mut dyn GraphWorkControl,
 ) -> Result<NirQueryStatusRead> {
+    // DR-CP4-V-6: this read is also a DR-CP4-V-1 P2 fill point. Its context is
+    // kept only when the identity before the context read, the identity the
+    // proof check observed and the identity read again after it all match
+    // (a Read transaction; nothing is kept in a Write transaction).
+    // Outside a transaction the context reader below fails exactly as before.
+    let before = if conn.is_autocommit() {
+        None
+    } else {
+        ReadIdentity::read(conn)?
+    };
     let RetrievalQueryContextRead::Available(query_context) =
         read_retrieval_query_context(conn, project, scene)?
     else {
@@ -256,13 +309,21 @@ pub fn read_chronicle_query_status_with_control(
             reason: Reason::QueryUnavailable,
         });
     };
-    let snapshot = current_proof_with_control(conn, runtime, project, control)?.map(|proof| {
-        NirQuerySnapshot {
-            owner: runtime.owner(),
-            proof,
-            query: QueryBinding::from(&query_context),
+    let query_context = Arc::new(query_context);
+    let proof = runtime.lock()?.proofs.get(project).cloned();
+    let mut snapshot = None;
+    if let Some(proof) = proof {
+        if let Some(identity) = proof_current_observed(conn, runtime, &proof, control)? {
+            if let Some(identity) = identity.filter(|identity| before.as_ref() == Some(identity)) {
+                keep_query_context(conn, &proof, identity, project, scene, &query_context)?;
+            }
+            snapshot = Some(NirQuerySnapshot {
+                owner: runtime.owner(),
+                proof,
+                query: QueryBinding::from(&*query_context),
+            });
         }
-    });
+    }
     let index_usable = snapshot.is_some();
     Ok(NirQueryStatusRead::Available {
         query_context,
@@ -272,7 +333,7 @@ pub fn read_chronicle_query_status_with_control(
 }
 
 pub fn qualify_chronicle_index_query(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     project: &str,
     scene: &str,
@@ -290,13 +351,13 @@ pub fn qualify_chronicle_index_query(
         });
     };
     let mut control = super::super::source_revision::ForegroundValidationControl;
-    qualify_proof(runtime, proof, query, &mut control)
+    qualify_proof(runtime, proof, Arc::new(query), &mut control)
 }
 
 /// Lend only the exact capability captured before query embedding. One full
 /// currentness check covers its immutable proof and original S2 binding.
 pub fn qualify_chronicle_index_snapshot(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     snapshot: &NirQuerySnapshot,
 ) -> Result<NirQualifiedRead> {
@@ -305,7 +366,7 @@ pub fn qualify_chronicle_index_snapshot(
 }
 
 pub fn qualify_chronicle_index_snapshot_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     snapshot: &NirQuerySnapshot,
     control: &mut dyn GraphWorkControl,
@@ -329,15 +390,27 @@ pub fn qualify_chronicle_index_snapshot_with_control(
 fn qualify_proof(
     runtime: &NirChronicleIndexRuntime,
     proof: Arc<IndexProof>,
-    query: RetrievalQueryContext,
+    query: Arc<RetrievalQueryContext>,
     control: &mut dyn GraphWorkControl,
 ) -> Result<NirQualifiedRead> {
-    let binding = QueryBinding::from(&query);
+    let binding = Arc::new(QueryBinding::from(&*query));
     let mut documents = Vec::new();
+    let mut not_admitted = Vec::new();
+    // One query, one authority: the pass shares its `projection_revision` answers.
+    let mut revision_memo = super::super::scene_scope::ProjectionRevisionMemo::default();
     for (index, candidate) in proof.candidates.iter().enumerate() {
         control.check(super::super::nir1_entity_relation_index::GraphWorkStage::Row)?;
         // This gate executes before vectors enter any scorer, ranker or limit.
-        if candidate.embedding.is_none() || !candidate.verified.admits(&query) {
+        // Admission is judged for every candidate, with or without an
+        // embedding, and only its failures are recorded; `documents` is the
+        // same set in the same order as before.
+        let admitted = candidate
+            .verified
+            .admits_with_memo(&query, &mut revision_memo);
+        if !admitted {
+            not_admitted.push(index);
+        }
+        if candidate.embedding.is_none() || !admitted {
             continue;
         }
         let evidence = candidate
@@ -347,7 +420,7 @@ fn qualify_proof(
             .map(|(evidence, _)| NirEvidenceHandle {
                 owner: runtime.owner(),
                 proof: proof.clone(),
-                query: binding.clone(),
+                query: Arc::clone(&binding),
                 candidate: index,
                 evidence,
             })
@@ -375,11 +448,12 @@ fn qualify_proof(
         proof,
         query,
         documents,
+        not_admitted,
     }))
 }
 
 pub fn validate_chronicle_query_snapshot(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     batch: &NirQualifiedBatch,
 ) -> Result<bool> {
@@ -388,7 +462,7 @@ pub fn validate_chronicle_query_snapshot(
 }
 
 pub fn validate_chronicle_query_snapshot_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     batch: &NirQualifiedBatch,
     control: &mut dyn GraphWorkControl,
@@ -398,7 +472,7 @@ pub fn validate_chronicle_query_snapshot_with_control(
         runtime,
         batch.owner,
         &batch.proof,
-        &QueryBinding::from(&batch.query),
+        &QueryBinding::from(&*batch.query),
         control,
     )
     .map(|query| query.is_some())
@@ -407,7 +481,7 @@ pub fn validate_chronicle_query_snapshot_with_control(
 /// Equality of private proof/query identities permits one currentness check;
 /// it cannot make a different generation or S2 borrow the original verdict.
 pub fn validate_chronicle_bound_batch(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     original: &NirQuerySnapshot,
     batch: &NirQualifiedBatch,
@@ -417,7 +491,7 @@ pub fn validate_chronicle_bound_batch(
 }
 
 pub fn validate_chronicle_bound_batch_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     original: &NirQuerySnapshot,
     batch: &NirQualifiedBatch,
@@ -425,7 +499,7 @@ pub fn validate_chronicle_bound_batch_with_control(
 ) -> Result<bool> {
     if original.owner != batch.owner
         || !Arc::ptr_eq(&original.proof, &batch.proof)
-        || original.query != QueryBinding::from(&batch.query)
+        || original.query != QueryBinding::from(&*batch.query)
     {
         return Ok(false);
     }
@@ -433,13 +507,13 @@ pub fn validate_chronicle_bound_batch_with_control(
 }
 
 fn validate_binding_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     owner: u64,
     proof: &Arc<IndexProof>,
     expected: &QueryBinding,
     control: &mut dyn GraphWorkControl,
-) -> Result<Option<RetrievalQueryContext>> {
+) -> Result<Option<Arc<RetrievalQueryContext>>> {
     ensure!(
         !conn.is_autocommit(),
         "NIR1 result validation requires a read transaction"
@@ -448,18 +522,21 @@ fn validate_binding_with_control(
         return Ok(None);
     }
     let current = runtime.lock()?.proofs.get(&proof.project).cloned();
-    if current.is_none_or(|current| !Arc::ptr_eq(&current, proof))
-        || !proof_current_with_control(conn, runtime, proof, control)?
-    {
+    if current.is_none_or(|current| !Arc::ptr_eq(&current, proof)) {
         return Ok(None);
     }
-    let RetrievalQueryContextRead::Available(query) =
-        read_retrieval_query_context(conn, &expected.project, &expected.scene)?
+    let Some(identity) = proof_current_observed(conn, runtime, proof, control)? else {
+        return Ok(None);
+    };
+    let Some(query) =
+        validated_query_context(conn, proof, identity, &expected.project, &expected.scene)?
     else {
         return Ok(None);
     };
+    // DR-CP4-V-1 (d): a reused context is still compared with the expected
+    // binding and the runtime epoch, every time, outside the reuse.
     Ok(
-        if QueryBinding::from(&query) == *expected
+        if QueryBinding::from(&*query) == *expected
             && runtime.current_epoch(conn)? == Ok(proof.runtime_epoch)
         {
             Some(query)
@@ -469,8 +546,98 @@ fn validate_binding_with_control(
     )
 }
 
-pub fn read_chronicle_evidence_navigation(
+/// DR-CP4-V-1 (P2): the most contexts one proof keeps for one committed state.
+/// Each holds the project's whole Scope authority. One IR operation reuses one
+/// (its qualify, title read, `continue` and Evidence clicks name the same
+/// Scene), and operations of different Scenes overlap only briefly within one
+/// committed state (a write moves the identity, and the next store drops every
+/// entry of another identity), so a few entries cover the reuse; the oldest
+/// goes first beyond that.
+const QUERY_CONTEXT_REUSE_LIMIT: usize = 8;
+
+/// DR-CP4-V-1 (P2): the query context of `project`/`scene` in this snapshot.
+/// It reuses a context this proof's validation read earlier only for the same
+/// project, Scene and read identity (`identity`, observed by the proof check in
+/// this same transaction; `None` outside a Read transaction, which neither
+/// reuses nor keeps anything). A context read here is kept only when the
+/// identity read again after it still matches, as `validated_read` is
+/// (`canonical.rs`). An unavailable context is never kept.
+fn validated_query_context(
     conn: &Connection,
+    proof: &IndexProof,
+    identity: Option<ReadIdentity>,
+    project: &str,
+    scene: &str,
+) -> Result<Option<Arc<RetrievalQueryContext>>> {
+    let kept = |entries: &[ValidatedQueryContext], identity: &ReadIdentity| {
+        entries
+            .iter()
+            .find(|entry| {
+                entry.identity == *identity && entry.project == project && entry.scene == scene
+            })
+            .map(|entry| Arc::clone(&entry.context))
+    };
+    if let Some(identity) = &identity {
+        let entries = proof
+            .validated_query_contexts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("NIR1 query context lock poisoned"))?;
+        if let Some(context) = kept(&entries, identity) {
+            return Ok(Some(context));
+        }
+    }
+    let RetrievalQueryContextRead::Available(query) =
+        read_retrieval_query_context(conn, project, scene)?
+    else {
+        return Ok(None);
+    };
+    let query = Arc::new(query);
+    if let Some(identity) = identity {
+        keep_query_context(conn, proof, identity, project, scene, &query)?;
+    }
+    Ok(Some(query))
+}
+
+/// Keep `query` for `identity` (observed by the proof check of this same
+/// transaction) only when the identity read again now still matches, as
+/// `validated_read` is (`canonical.rs`).
+fn keep_query_context(
+    conn: &Connection,
+    proof: &IndexProof,
+    identity: ReadIdentity,
+    project: &str,
+    scene: &str,
+    query: &Arc<RetrievalQueryContext>,
+) -> Result<()> {
+    if ReadIdentity::read(conn)?.as_ref() != Some(&identity) {
+        return Ok(());
+    }
+    let mut entries = proof
+        .validated_query_contexts
+        .lock()
+        .map_err(|_| anyhow::anyhow!("NIR1 query context lock poisoned"))?;
+    // An entry of another state can never match again for this
+    // connection state; keep only the current state's contexts.
+    entries.retain(|entry| entry.identity == identity);
+    let known = entries.iter().any(|entry| {
+        entry.identity == identity && entry.project == project && entry.scene == scene
+    });
+    if !known {
+        if entries.len() >= QUERY_CONTEXT_REUSE_LIMIT {
+            entries.remove(0);
+        }
+        entries.push(ValidatedQueryContext {
+            identity,
+            project: project.into(),
+            scene: scene.into(),
+            context: Arc::clone(query),
+        });
+    }
+    Ok(())
+}
+
+pub fn read_chronicle_evidence_navigation(
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     handle: &NirEvidenceHandle,
 ) -> Result<NirEvidenceNavigationRead> {
@@ -479,7 +646,7 @@ pub fn read_chronicle_evidence_navigation(
 }
 
 pub fn read_chronicle_evidence_navigation_with_control(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
     handle: &NirEvidenceHandle,
     control: &mut dyn GraphWorkControl,
@@ -534,7 +701,7 @@ pub fn read_chronicle_evidence_navigation_with_control(
 /// Reconciliation drops unusable proofs and returns projects for synchronous
 /// operation/UI invalidation before a background worker starts rebuilding.
 pub fn reconcile_chronicle_index_runtime(
-    conn: &Connection,
+    conn: &mut Connection,
     runtime: &NirChronicleIndexRuntime,
 ) -> Result<Vec<String>> {
     ensure!(
@@ -560,3 +727,10 @@ pub fn reconcile_chronicle_index_runtime(
     changed.sort();
     Ok(changed)
 }
+
+#[cfg(test)]
+#[path = "audit_only_tests.rs"]
+mod audit_only_tests;
+#[cfg(test)]
+#[path = "query_context_reuse_tests.rs"]
+mod query_context_reuse_tests;

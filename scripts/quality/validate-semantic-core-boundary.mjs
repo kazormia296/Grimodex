@@ -47,7 +47,39 @@ const REPO_ROOT = path.resolve(
 // writer has a separate operation policy. The concern matrix is unchanged.
 // SCHEMA_VERSION 41 moves capture/provenance cleanup behind canonical Native
 // parent-delete triggers and RESTRICT references; semantic authority is unchanged.
-export const EXPECTED_SCHEMA_VERSION = 41;
+// SCHEMA_VERSION 42 only adds two plain narrative_proposal_decisions lookup
+// indexes (by Revision, latest per Proposal). No table, column, row, writer or
+// authority changes, so the concern matrix is unchanged.
+// SCHEMA_VERSION 43 only adds two nullable Scene body declaration columns to
+// narrative_scene_scope_bindings (no row is promoted); the Native declaration
+// writer that fills them is a later change and the concern matrix is unchanged.
+// SCHEMA_VERSION 44 only adds the project Scene Scope default table
+// (narrative_scope_project_defaults, SDEF/1). Its typed Native writer is not a
+// semantic interpreter and generic writes are blocked by the protected-writer
+// registry, so the concern matrix is unchanged.
+// SCHEMA_VERSION 45 adds no table, column or index: it releases the cursor
+// reservation of a Freshness Run dead-lettered by a publication guard race
+// (DR-JF-9 M1), a data repair of rebuildable Freshness state only, so the
+// concern matrix is unchanged.
+// SCHEMA_VERSION 46 adds the Native-owned commit sequence and lineage tables
+// (DR-DBC-3). SCHEMA_VERSION 47 adds closed Mastra memory storage only; neither
+// adds a narrative semantic interpreter, so the concern matrix is unchanged.
+// SCHEMA_VERSION 48 adds the five ERM tables (identity_correction_rule_revisions,
+// identity_lineage_operations, identity_lineage_mappings,
+// identity_lineage_reference_assignments, identity_correction_applications;
+// DR-M3-39). They hold author-declared identity rules and their history, not
+// AI interpretation; only the registered human-direct native writer
+// (identity-correction.rule-revision) writes them, the renderer authorizer
+// rejects generic reads and writes (closed), and nothing applies the rules
+// yet, so the concern matrix is unchanged. Applying them (ERM PR 3-5)
+// revisits this.
+// SCHEMA_VERSION 49 fills legacy Chronicle dates, records the repaired IDs in
+// closed Native storage and marks provisional fields through existing field
+// authority. No new semantic interpreter or concern-matrix entry is introduced.
+// SCHEMA_VERSION 50 adds two Native-closed AgentRun tables (DR-A3). They do
+// not add a semantic interpreter or a renderer write route.
+// SCHEMA_VERSION 51 extends the closed Mastra parts with Run-owned steps.
+export const EXPECTED_SCHEMA_VERSION = 51;
 
 // The manifest may add narrower roots as the architecture evolves, but it
 // may not remove the roots that currently contain semantic interpreters,
@@ -793,7 +825,12 @@ const EXPECTED_CONDITIONAL_CONTROLS = Object.freeze({
   "human-direct": [
     { control: "field-authority", when: "writes-authority-protected-field" },
   ],
-  "interactive-agent-command": [],
+  "interactive-agent-command": [
+    {
+      control: "author-field-override",
+      when: "event-update-or-delete-affects-author-fields",
+    },
+  ],
   "interpreter-projection": [],
   "import-apply": [],
   "history-replay": [],
@@ -1534,6 +1571,36 @@ export function validateSemanticIndexDeclaredBindings(matrix, consumerContract, 
   const producers = producerRegistry?.entries?.filter((entry) => entry?.consumerKind === "semantic-index") ?? [];
   if (!isDeepStrictEqual(producers, APPROVED_NIR1_PRODUCERS)) {
     errors.push("semantic-index producer registry must retain the exact approved NIR-1 Chronicle and Entity/Relation bindings and monotonic D1 generation, never a fixed declarationSetGeneration");
+  }
+}
+
+export function validateObjectIdentityDeclarations(declarations, producerRegistry, errors) {
+  if (!Array.isArray(declarations?.entries)) return;
+  const producerIds = new Set(
+    producerRegistry?.entries?.map((entry) => entry?.id).filter(isNonEmptyString) ?? [],
+  );
+  const declaredProducerIds = new Set();
+  for (const entry of declarations.entries) {
+    const producerId = entry?.producerId;
+    if (!isNonEmptyString(producerId)) continue;
+    if (declaredProducerIds.has(producerId)) {
+      errors.push(`narrative object identity declarations duplicate producerId: ${producerId}`);
+    }
+    declaredProducerIds.add(producerId);
+    if (!producerIds.has(producerId)) {
+      errors.push(`narrative object identity declarations reference unknown producerId: ${producerId}`);
+    }
+    const materialKinds = new Set();
+    for (const object of Array.isArray(entry.objects) ? entry.objects : []) {
+      const materialKind = object?.materialKind;
+      if (!isNonEmptyString(materialKind)) continue;
+      if (materialKinds.has(materialKind)) {
+        errors.push(
+          `narrative object identity declarations duplicate materialKind ${materialKind} for producerId: ${producerId}`,
+        );
+      }
+      materialKinds.add(materialKind);
+    }
   }
 }
 
@@ -7907,6 +7974,10 @@ function validatePolicySchemas(repoRoot, errors) {
       "narrative-dependency-producer-registry.schema.json",
       "narrative-dependency-producer-registry.json",
     ],
+    [
+      "narrative-object-identity-declarations.schema.json",
+      "narrative-object-identity-declarations.json",
+    ],
   ];
   const ajv = new Ajv2020({ allErrors: true, strict: false });
   for (const [schemaName, contractName] of schemaContracts) {
@@ -7960,6 +8031,25 @@ function validateSchemaVersion(repoRoot, errors) {
   if (version !== EXPECTED_SCHEMA_VERSION) {
     errors.push(
       `workspace schema drifted from the version this semantic contract was last ratified against; expected SCHEMA_VERSION ${EXPECTED_SCHEMA_VERSION}, got ${version ?? "unknown"}`,
+    );
+  }
+  const contractPath = path.join(
+    repoRoot,
+    "src/db/generated/schema-contract.json",
+  );
+  if (!existsSync(contractPath)) {
+    return version;
+  }
+  try {
+    const contract = JSON.parse(readFileSync(contractPath, "utf8"));
+    if (version === null || contract.schemaVersion !== version) {
+      errors.push(
+        `generated schema contract version ${contract.schemaVersion ?? "unknown"} does not match SCHEMA_VERSION ${version ?? "unknown"}`,
+      );
+    }
+  } catch (error) {
+    errors.push(
+      `generated workspace schema contract could not be read: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
   return version;
@@ -8042,6 +8132,13 @@ export function validateSemanticCoreBoundary({
   validateConsumerContract(repoRoot, consumerContract, errors);
   const producerRegistry = readJson(repoRoot, "policies/narrative/narrative-dependency-producer-registry.json", errors, "narrative dependency producer registry");
   validateSemanticIndexDeclaredBindings(authorityMatrix, consumerContract, producerRegistry, errors);
+  const objectIdentityDeclarations = readJson(
+    repoRoot,
+    "policies/narrative/narrative-object-identity-declarations.json",
+    errors,
+    "narrative object identity declarations",
+  );
+  validateObjectIdentityDeclarations(objectIdentityDeclarations, producerRegistry, errors);
   const findingContract = readJson(
     repoRoot,
     findingContractPath,

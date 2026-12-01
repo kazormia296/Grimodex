@@ -1,4 +1,8 @@
 import { useState, useCallback, useEffect } from "react";
+import {
+  applyScopeDefaultAfterImport,
+  type ScopeDefaultImportChoice,
+} from "@/features/scene-scope-default/importApply";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import {
@@ -39,6 +43,7 @@ import {
   useImportFailureReset,
 } from "../importShared";
 import { prepareImportTarget, type ImportTarget } from "../importTarget";
+import { chatImportNotice } from "../chatImportNotice";
 import {
   hasAllowedImportExtension,
   importFileLimitViolation,
@@ -90,6 +95,8 @@ interface Props {
   enforceBrowserLimits?: boolean;
   onBusyChange?: (busy: boolean) => void;
   onFailedChange?: (failed: boolean) => void;
+  /** SDEF/1 R14: apply the Scope default to the imported scenes afterwards. */
+  applyScopeDefault?: ScopeDefaultImportChoice;
 }
 
 export function NovelcrafterImportFlow({
@@ -98,6 +105,7 @@ export function NovelcrafterImportFlow({
   enforceBrowserLimits = false,
   onBusyChange,
   onFailedChange,
+  applyScopeDefault = false,
 }: Props) {
   const { t } = useTranslation();
   const [phase, setPhase] = useState<Phase>("idle");
@@ -198,12 +206,25 @@ export function NovelcrafterImportFlow({
         const { imported: snippetsImported, errors: snippetErrors } =
           await importSnippets(parsed.snippets, setProgress);
         allErrors.push(...snippetErrors);
-        const { imported: chaptersImported, errors: chapterErrors } =
-          await importChapters(parsed.chapters, setProgress);
+        const {
+          imported: chaptersImported,
+          errors: chapterErrors,
+          sceneIds: importedSceneIds,
+        } = await importChapters(parsed.chapters, setProgress);
         allErrors.push(...chapterErrors);
-        const { imported: chatsImported, errors: chatErrors } =
-          await importChatSessionsBatch(parsed.chatSessions, setProgress);
+        await applyScopeDefaultAfterImport(applyScopeDefault, importedSceneIds);
+        const {
+          imported: chatsImported,
+          errors: chatErrors,
+          notImported: chatsNotImported,
+        } = await importChatSessionsBatch(parsed.chatSessions, setProgress);
         allErrors.push(...chatErrors);
+        // Not dropped silently (K3/2 "chat の書込みの入口" 9; DR-DA2B-R7).
+        if (chatsNotImported > 0) {
+          const notice = await chatImportNotice(chatsNotImported);
+          allErrors.push(notice);
+          toast.warning(notice);
+        }
         setErrors(allErrors);
         await reloadCodex();
         await reloadSnippets();
@@ -235,6 +256,7 @@ export function NovelcrafterImportFlow({
       reloadTree,
       reloadSessions,
       onFailedChange,
+      applyScopeDefault,
     ],
   );
 

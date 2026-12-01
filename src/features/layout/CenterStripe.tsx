@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { cn } from "@/lib/utils";
 import { CenterStripeBands } from "./CenterStripeBands";
@@ -8,14 +8,23 @@ import { isCenterContentVisible } from "./layoutStateUtils";
 import {
   buildCenterStripeGridTemplateColumns,
   computeLayoutGridMetrics,
+  type OverlayKnobSides,
 } from "./layoutMetrics";
 import { useLayoutStore } from "./layoutStore";
 import { useCenterSegments } from "./useCenterSegments";
 import { useDragDropZonesReady } from "./useDragDropZonesReady";
 import { useRegionSegments } from "./useRegionSegments";
+import { useStripeIconFlip } from "./useStripeIconFlip";
 
 function regionIsOpen(slots: { activePanel: string | null }[]): boolean {
   return slots.some((slot) => slot.activePanel !== null);
+}
+
+const NO_KNOBS: OverlayKnobSides = { left: false, right: false };
+
+interface CenterStripeProps {
+  /** overlay のつまみに角を譲る側（LayoutShell の grid と同じ値を渡す）。 */
+  overlayKnobs?: OverlayKnobSides;
 }
 
 /**
@@ -23,7 +32,7 @@ function regionIsOpen(slots: { activePanel: string | null }[]): boolean {
  *
  * center content 列と同じ segment 順・比率で editor / center tool アイコンを並べる。
  */
-export function CenterStripe() {
+export function CenterStripe({ overlayKnobs = NO_KNOBS }: CenterStripeProps) {
   const segments = useCenterSegments();
   const regionSegments = useRegionSegments();
   const layout = useLayoutStore((s) => s.layout);
@@ -55,8 +64,9 @@ export function CenterStripe() {
       rightSize: layout.regions.right.size,
       bottomSize: layout.regions.bottom.size,
     });
-    return buildCenterStripeGridTemplateColumns(metrics);
+    return buildCenterStripeGridTemplateColumns(metrics, overlayKnobs);
   }, [
+    overlayKnobs,
     bottomOpen,
     centerBandVisible,
     hasBottom,
@@ -80,6 +90,10 @@ export function CenterStripe() {
     [segments],
   );
 
+  const rootRef = useRef<HTMLDivElement>(null);
+  // ⑤ center の band が動く・パネルが移ると、アイコンを直前の位置から滑らせる。
+  useStripeIconFlip(rootRef);
+
   const stripeEndInsertIndex = useMemo(() => {
     if (segments.length === 0) return 0;
     const lastSlotId = segments[segments.length - 1].slotId;
@@ -89,19 +103,34 @@ export function CenterStripe() {
 
   return (
     <div
+      ref={rootRef}
       data-center-stripe
       data-ambient-glass-surface="stripe"
       className="gx-panel relative grid h-full w-full min-w-0 overflow-hidden"
       style={{ gridTemplateColumns: stripeColumns }}
     >
       {/* 9 列構成: stripe / gap / content / splitter。先頭の stripe 列に
-          左ドック開閉トグルを置き、bands セルを下の editor 列と揃える。 */}
-      <div className="flex min-h-0 min-w-0 items-center justify-center">
-        {hasLeft && <SideDockToggle region="left" />}
-      </div>
-      <div aria-hidden className="min-h-0 min-w-0" />
-      <div aria-hidden className="min-h-0 min-w-0" />
-      <div aria-hidden className="min-h-0 min-w-0" />
+          左ドック開閉トグルを置き、bands セルを下の editor 列と揃える。
+          つまみのある側は 4 列が 1 列にまとまり、トグルをその端に置く
+          （幅は buildCenterStripeGridTemplateColumns が 36px 以上を保証する）。 */}
+      {overlayKnobs.left ? (
+        <div className="flex min-h-0 min-w-0 items-center justify-start">
+          {hasLeft && (
+            <div className="flex h-full w-9 shrink-0 items-center justify-center">
+              <SideDockToggle region="left" />
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
+          <div className="flex min-h-0 min-w-0 items-center justify-center">
+            {hasLeft && <SideDockToggle region="left" />}
+          </div>
+          <div aria-hidden className="min-h-0 min-w-0" />
+          <div aria-hidden className="min-h-0 min-w-0" />
+          <div aria-hidden className="min-h-0 min-w-0" />
+        </>
+      )}
       <div
         data-center-stripe-column
         className={cn(
@@ -113,13 +142,25 @@ export function CenterStripe() {
       >
         <CenterStripeBands segments={segments} />
       </div>
-      <div aria-hidden className="min-h-0 min-w-0" />
-      <div aria-hidden className="min-h-0 min-w-0" />
-      <div aria-hidden className="min-h-0 min-w-0" />
       {/* 末尾の stripe 列に右ドック開閉トグルを置く。 */}
-      <div className="flex min-h-0 min-w-0 items-center justify-center">
-        {hasRight && <SideDockToggle region="right" />}
-      </div>
+      {overlayKnobs.right ? (
+        <div className="flex min-h-0 min-w-0 items-center justify-end">
+          {hasRight && (
+            <div className="flex h-full w-9 shrink-0 items-center justify-center">
+              <SideDockToggle region="right" />
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
+          <div aria-hidden className="min-h-0 min-w-0" />
+          <div aria-hidden className="min-h-0 min-w-0" />
+          <div aria-hidden className="min-h-0 min-w-0" />
+          <div className="flex min-h-0 min-w-0 items-center justify-center">
+            {hasRight && <SideDockToggle region="right" />}
+          </div>
+        </>
+      )}
       {showDropZones && (
         <CenterStripeDropOverlay
           segments={dropSegments}

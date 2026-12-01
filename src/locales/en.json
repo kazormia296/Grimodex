@@ -373,12 +373,13 @@
   "launcher": {
     "recentWorkspaces": "Recent Workspaces",
     "noWorkspaces": "No workspaces",
-    "openFolder": "Open Folder",
-    "newWorkspace": "New Workspace"
+    "openFolder": "Open Folder"
   },
   "workspaceMenu": {
-    "openOther": "Open Other Folder…",
-    "newWorkspace": "New Workspace",
+    "openOther": "Open Folder…",
+    "openFolderHint": "Choosing a folder that is not a workspace creates one there.",
+    "currentSection": "This workspace",
+    "otherSection": "Other workspaces",
     "startScreen": "Start Screen",
     "import": "Import…",
     "importNovelcrafter": "Import from Novelcrafter…",
@@ -397,7 +398,7 @@
       "action": "Import…"
     },
     "export": {
-      "action": "Export…"
+      "action": "Export Project as ZIP…"
     },
     "snapshot": {
       "action": "Project Snapshot…"
@@ -416,7 +417,8 @@
       "seedSourceLabel": "Copy from project",
       "seedNoTypes": "No Codex types available to copy",
       "success": "Project created",
-      "failed": "Failed to create project"
+      "failed": "Failed to create project",
+      "sceneScopeMainLine": "Create new scenes in the main line (you can change this later)"
     },
     "delete": {
       "action": "Delete project",
@@ -694,6 +696,8 @@
       "light": "Light",
       "ui": "UI",
       "uiFont": "UI Font",
+      "uiFontWeight": "UI Font Weight",
+      "uiFontWeightDesc": "Base weight for the whole interface (100–900). Elements with their own explicit weight (such as headings) are unchanged; non-variable fonts snap to the nearest available weight.",
       "uiLanguage": "UI Language",
       "uiScale": "UI Scale",
       "uiScaleDesc": "Zoom level for the entire window (80–150%)",
@@ -729,6 +733,8 @@
       "tateChuYoko2": "2-digit numbers",
       "tateChuYokoAll": "2+ digit numbers",
       "font": "Font",
+      "fontWeight": "Font Weight",
+      "fontWeightDesc": "Base weight of the manuscript text (100–900). Variable fonts (Noto Serif JP, M PLUS, Literata) respond in fine steps; other fonts snap to the nearest available weight. Bold text renders heavier than this base.",
       "fontSize": "Font Size",
       "lineHeight": "Line Height",
       "maxWidth": "Max Content Width",
@@ -1159,6 +1165,9 @@
       "fusionCostWarning": "Billed for each panel member plus the judge (roughly 4–5× a single completion with the default setup).",
       "toolProtocolDesc": "Tool-call format for the agent. \"auto\" treats it as Hermes format (in-body <tool_call>) only when the model name contains \"hermes\". Select \"hermes\" explicitly for Qwen, etc.",
       "toolProtocolAuto": "auto (recommended)",
+      "modelInfoAutoUpdate": "Auto-update model information",
+      "modelInfoAutoUpdateDesc": "In the packaged app, fetches public model information (context length, capabilities) from raw.githubusercontent.com (GitHub) shortly after each launch and then every 24 hours while the app is running (if a request fails, it is tried up to 3 times in the same cycle; development builds do not fetch). No manuscript text, settings, or API keys are sent. Turn this off to delete the fetched copy and use only the information bundled with the app.",
+      "modelInfoAutoUpdateSaveFailed": "Could not save the model information auto-update setting: {{message}}",
       "providerPinDirect": "direct"
     },
     "project": {
@@ -1563,6 +1572,14 @@
       "panelsClosed": "Panels are closed",
       "scene": "Scenes",
       "chat": "Chat"
+    },
+    "overlay": {
+      "toggle": "Toggle overlay: {{panel}}",
+      "moveTo": {
+        "left": "To left overlay",
+        "right": "To right overlay"
+      },
+      "restore": "Restore to region"
     },
     "panelToggle": "Toggle panels",
     "panels": "Panels",
@@ -1977,6 +1994,8 @@
     }
   },
   "chat": {
+    "toolAuthorizationRequired": "Tool execution requires authorization.",
+    "toolInputUnsupported": "The tool input format or fields are unsupported.",
     "title": "AI Chat",
     "generating": "Generating…",
     "agentContinue": "Continue",
@@ -2006,6 +2025,24 @@
     "codexApprovalDiff": "Proposed changes",
     "codexApprovalAccept": "Allow",
     "codexApprovalDecline": "Decline",
+    "settingProposal": {
+      "title": "Suggested setting change",
+      "apply": "Apply",
+      "dismiss": "Dismiss",
+      "undo": "Undo",
+      "applied": "Applied.",
+      "dismissed": "Dismissed.",
+      "reverted": "Reverted.",
+      "alreadySet": "The setting already has this value.",
+      "changedSince": "The setting was changed after you applied this, so it cannot be undone here.",
+      "reason": "Reason",
+      "on": "On",
+      "off": "Off",
+      "applyFailed": "Could not change the setting: {{message}}",
+      "fontUnavailable": "The font \"{{font}}\" is not installed on this device, so it could not be applied.",
+      "undoFailed": "Could not undo.",
+      "aria": "Suggested setting change: {{label}}"
+    },
     "sendTitle": "Send / Right-click: copy prompt",
     "stopTitle": "Stop generation (Esc)",
     "stopAriaLabel": "Stop generation",
@@ -2295,6 +2332,7 @@
       "decisionTrimmed": "Trimmed by budget",
       "decisionExcluded": "Excluded by policy",
       "decisionMore": "and {{count}} more",
+      "policyHiddenHint": "An entry may not be sent to the AI because the entry itself is set to hidden, because a hiding Phase has lost its anchor scene, or because it is closed while the scene can't be resolved. Phases that lost their anchor scene can be checked in the Codex Timeline tab.",
       "heading": "Context"
     },
     "conversationSummary": "Conversation summary",
@@ -2338,8 +2376,157 @@
       "allHidden": "{{count}} integrity issue(s) hidden",
       "show": "Show"
     },
+    "structureReview": {
+      "unsupportedLanguage": "Structure extraction currently supports Japanese manuscripts only.",
+      "bindingExisting": "Existing · {{name}}",
+      "safeHintCreate": "Eligible for safe bulk approval",
+      "safeHintBind": "Exact-match binding to an existing entry (expected to be eligible for bulk approval; re-checked against the current Codex just before approving)",
+      "bulkBreakdown": "{{createCount}} new · {{bindCount}} bound to existing",
+      "bulkApproved": "Approved {{count}} ({{createCount}} new, {{bindCount}} bound to existing)",
+      "bulkExcluded": "{{count}} binding(s) no longer meet the bulk conditions in the current Codex and were left for one-by-one review",
+      "bulkCodexUnreadable": "Could not read the current Codex, so {{count}} binding(s) were left out of the bulk approval",
+      "bulkNoLongerSafe": "{{count}} proposal(s) changed just before approval and were left out of the bulk approval",
+      "staleBind": "The bound entry was edited. Approve again against the current version",
+      "staleBindTargetMissing": "The bound entry was not found. This binding cannot be applied; reject it",
+      "errorSave": "Could not save the approval",
+      "sourceStale": "Could not save because the manuscript or Codex changed after the analysis. Run Analyze again.",
+      "carryover": {
+        "mark": "Carried over from the previous analysis",
+        "applied": "Carried over {{count}} judgment(s) from the previous analysis.",
+        "skipped": "{{count}} judgment(s) were not carried over because there is no matching proposal or its content changed.",
+        "failed": "{{count}} judgment(s) were not carried over because they could not be saved or the alias safety check did not pass.",
+        "truncated": "Some judgments from older analyses were not carried over.",
+        "unavailable": "Could not carry over judgments from the previous analysis."
+      },
+      "applyExcluded": "{{count}} binding(s) ({{names}}) were not applied because the bound entry changed after approval. They were set back to deferred; reopen the structure extraction to approve them again against the current version",
+      "boundList": {
+        "title": "Bindings approved in bulk ({{count}})",
+        "hint": "Check that each surface refers to the same person as the bound entry. Select one to reject or defer it. Applying does not rewrite the Codex entry.",
+        "item": "{{surface}} → {{target}}"
+      },
+      "surfaceAlias": {
+        "label": "Also add \"{{surface}}\" as an alias of \"{{name}}\"",
+        "hint": "An alias applies in every scene of the work. In later extractions \"{{surface}}\" is bound to \"{{name}}\" automatically and passes bulk approval. If it is wrong, remove it from the aliases in the Codex editor.",
+        "hintNoBulk": "An alias applies in every scene of the work. In later extractions \"{{surface}}\" is bound to \"{{name}}\" automatically. If it is wrong, remove it from the aliases in the Codex editor.",
+        "saveFailed": "Failed to save the alias setting",
+        "notAllowed": {
+          "sameEntryPatch": "Another proposal already adds aliases or a summary to the same entry, so this one cannot add an alias (the import would fail as a whole)",
+          "exactOther": "This form matches the name or an alias of another entry, so it cannot be added as an alias",
+          "partialOther": "This form partly overlaps the name or an alias of another entry, so it cannot be added as an alias (later extractions could not tell them apart)",
+          "excluded": "An excluded alias of the target contains this form, so adding it would have no effect",
+          "generic": "This form cannot be added as an alias with the current Codex"
+        }
+      },
+      "applyBlocked": {
+        "sameEntryPatch": "Several approvals write aliases or a summary to the same entry, so they cannot be imported ({{names}}). Keep only one and defer or reject the others",
+        "surfaceAlias": "An alias to add is no longer allowed with the current Codex ({{names}}). Uncheck \"also add as an alias\" on the card, then import again",
+        "reviewOnly": "Importing into the Codex is not available for this workspace yet. Approve/reject decisions are still recorded.",
+        "engineDisabled": "Structure extraction is turned off by the app settings."
+      },
+      "foldedDismissed": {
+        "summary": "{{count}} surface(s) you dismissed in the candidate list were not proposed as new entries (surfaces matching a Codex name or alias are still shown)",
+        "restoredCount": "{{count}} of them are no longer dismissed",
+        "restore": "Undismiss",
+        "restoreAll": "Undismiss all",
+        "restored": "Undismissed (will appear from the next extraction)",
+        "more": "Show {{count}} more",
+        "less": "Collapse",
+        "unavailable": "Could not read your dismissed candidates, so dismissed surfaces are shown as well"
+      },
+      "dialog": {
+        "title": "Codex structure extraction",
+        "targetFolder": "Target folder",
+        "selectFolder": "Select a folder",
+        "projectOrFolderRequired": "Select a project and folder",
+        "noScenes": "There are no scenes under this folder",
+        "applied": "Imported {{count}} Codex structure item(s)",
+        "entityTab": "Entity ({{count}})",
+        "relationTab": "Relation ({{count}})",
+        "statesTab": "States & Phases ({{count}})",
+        "close": "Close",
+        "analyze": "Analyze",
+        "applying": "Applying…",
+        "apply": "Apply ({{count}})"
+      },
+      "progress": {
+        "windows": "Analysis {{completed}}/{{total}} Window(s)",
+        "gaps": "{{count}} coverage gap(s)",
+        "proposalCounts": "Entity {{entityCount}} / Relation {{relationCount}}",
+        "unresolvedCount": " / Unresolved {{count}}",
+        "tasks": "Task {{completed}}/{{total}}",
+        "sourceRef": "({{sourceRef}})",
+        "moreSkipped": " and {{count}} more",
+        "skippedRelationalTerms": "{{surfaces}}{{more}} are speaker-dependent names and were not proposed as new people (terms already in Codex names or aliases are bound)"
+      },
+      "entityReview": {
+        "approveFailed": "Could not approve {{count}} proposal(s)",
+        "bulkApproveFailed": "Bulk approval failed",
+        "bulkApproveSafe": "Approve all safe proposals",
+        "noEntities": "No extractable Entities were found.",
+        "details": "Details",
+        "selectProposal": "Select a proposal",
+        "appliedReadonly": "Cannot edit because this was already applied",
+        "saveNameFailed": "Could not save the Entity name",
+        "saveSummaryFailed": "Could not save the Summary",
+        "saveTypeFailed": "Could not save the Type",
+        "selectType": "Select a Type",
+        "resolveBindingFailed": "Could not resolve the Binding"
+      },
+      "entityCard": {
+        "createNew": "Create new",
+        "unresolved": "Unresolved",
+        "needsResolution": "Needs resolution",
+        "appliedReadonly": "Applied (read-only)",
+        "approve": "Approve",
+        "reject": "Reject",
+        "defer": "Defer"
+      },
+      "relationReview": {
+        "title": "Relation proposals",
+        "bulkApproveTitle": "Bulk approval for Relations is disabled in v1",
+        "noBulkApprove": "No bulk approval",
+        "noRelations": "No extractable Relations were found.",
+        "details": "Details",
+        "selectProposal": "Select a proposal",
+        "appliedReadonly": "Cannot edit because this was already applied",
+        "alreadySatisfiedReadonly": "Cannot edit because this matches an existing Relation",
+        "saveFailed": "Could not save the relation"
+      },
+      "relationCard": {
+        "directionality": { "directed": "Directed", "symmetric": "Symmetric" },
+        "unresolvedEndpoints": "Both endpoint Bindings are unresolved",
+        "appliedReadonly": "Applied (read-only)",
+        "approve": "Approve",
+        "reject": "Reject",
+        "defer": "Defer"
+      },
+      "relationEditor": {
+        "title": "Edit Relation",
+        "swapEndpoints": "Swap Subject / Object"
+      },
+      "evidence": {
+        "title": "Evidence quotes",
+        "empty": "No evidence is available",
+        "scene": "Scene",
+        "fragmentBlocked": "Fragment (cannot be applied)",
+        "binding": "Binding",
+        "createNew": "Create new",
+        "existingEntry": "Existing Entry ({{ref}})",
+        "unresolved": "Unresolved",
+        "type": "Type",
+        "alias": "Alias"
+      },
+      "blockedReason": {
+        "evidenceUnresolved": "Evidence is unresolved. Extract again to review the evidence.",
+        "relationExists": "The same Relation is already registered (no import needed)",
+        "entryAmbiguous": "Multiple existing Entry candidates were found, and the Binding is unresolved.",
+        "detailUnmapped": "No Detail definition is assigned.",
+        "phaseAmbiguous": "Multiple existing Phase candidates were found."
+      }
+    },
     "candidates": {
       "title": "Proper-noun candidates",
+      "openStructureExtract": "Review with structure extraction",
       "occurrences": "{{count}}×",
       "accept": "Add to Codex (type editable later)",
       "dismiss": "Dismiss this candidate",
@@ -2358,6 +2545,7 @@
       "acceptAlias": "Register as an alias of \"{{name}}\"",
       "acceptNew": "Create as a new entry instead",
       "aliasHint": "alias of \"{{name}}\"?",
+      "relationalAliasNote": "\"{{surface}}\" refers to different people depending on the speaker, so add aliases from the Codex edit screen instead",
       "type": {
         "character": "Character",
         "location": "Location",
@@ -2547,13 +2735,14 @@
       "estimate": "Estimate with AI",
       "estimateFailed": "Reading estimation failed",
       "estimateNoResult": "AI returned no valid readings. Check the model settings and try again.",
+      "estimateHidden": "Hidden (kept from AI) entries can't be estimated. Enter the readings by hand.",
       "manage": "Manage readings",
       "heroLabel": "Primary reading",
       "heroPlaceholder": "Add reading…",
       "auto": "Auto: {{yomi}}",
       "noSurfaces": "Set a name or aliases to add readings",
       "backfillTitle": "Bulk reading estimation",
-      "backfillDesc": "AI estimates readings for kanji-bearing surfaces that have none. Used for IME dictionary injection, ruby, and kana sorting.",
+      "backfillDesc": "AI estimates readings for kanji-bearing surfaces that have none. Used for IME dictionary injection, ruby, and kana sorting. Entries hidden from AI are excluded.",
       "backfillRun": "Estimate all missing readings",
       "backfillRunning": "Estimating… ({{done}}/{{total}})",
       "backfillNone": "No surfaces need estimation",
@@ -2599,6 +2788,9 @@
       "noCandidates": "No affected scenes were found",
       "sourceChanged": "Settings or scene text changed before launch. Please try again",
       "done": "Impact review complete",
+      "pending_one": "{{count}} change since the last check",
+      "pending_other": "{{count}} changes since the last check",
+      "pendingTab": "Changes not yet checked for impact",
       "error": "Impact check failed"
     },
     "phaseIndicator": {
@@ -2628,7 +2820,27 @@
       "summaryQuoted": "\"{{value}}\"",
       "noAnchorScene": "No anchor scene set",
       "addPhase": "Add phase",
-      "baseState": "Base state"
+      "baseState": "Base state",
+      "orphanNotice": {
+        "title": "This Codex entry is not sent to the in-app AI (chat, agents, beats, etc.).",
+        "phaseName": "\"{{label}}\"",
+        "unnamedPhase": "Unnamed",
+        "join": ", ",
+        "more_one": " and {{count}} more",
+        "more_other": " and {{count}} more",
+        "bannerBody_one": "The Phase {{phases}} is set to hide it from the AI, but its anchor scene can't be found. Choose an anchor scene again and the hiding will apply from that scene on. Delete the Phase to go back to how it was without it.",
+        "bannerBody_other": "The Phases {{phases}} are set to hide it from the AI, but their anchor scenes can't be found. Choose an anchor scene again and the hiding will apply from that scene on. Delete the Phases to go back to how it was without them.",
+        "detailsBody_one": "The Phase {{phases}} is set to hide it from the AI, but its anchor scene can't be found. Choose an anchor scene again in the Timeline tab, or delete the Phase.",
+        "detailsBody_other": "The Phases {{phases}} are set to hide it from the AI, but their anchor scenes can't be found. Choose an anchor scene again in the Timeline tab, or delete the Phases.",
+        "openTimeline": "Open Timeline"
+      },
+      "orphanRow": {
+        "nullHiding": "The anchor scene was cleared (for example, the scene was deleted; restoring the scene does not bring it back). Because this Phase hides the entry from the AI, the entry is not sent to the in-app AI.",
+        "nullOther": "The anchor scene was cleared (restoring the scene does not bring it back). This Phase is not applied.",
+        "missingHiding": "The anchor scene can't be found (it may be archived; if so, unarchiving it brings the anchor scene back). Because this Phase hides the entry from the AI, the entry is not sent to the in-app AI.",
+        "missingOther": "The anchor scene can't be found (it may be archived; if so, unarchiving it brings the anchor scene back). This Phase is not applied.",
+        "recovery": "Pick a new anchor scene with the pencil, or delete the Phase with the trash button."
+      }
     },
     "store": {
       "loadFailed": "Failed to load Codex",
@@ -2675,6 +2887,7 @@
       "deleteTitle": "Delete this phase?",
       "deleteName": "\"{{label}}\"",
       "deleteNameWithScene": "\"{{label}}\" ({{scene}})",
+      "deleteNameSceneMissing": "\"{{label}}\" (scene not found)",
       "deleteDesc": "Deleting {{name}} will lose all of this phase's overrides. This action cannot be undone."
     },
     "rename": {
@@ -3466,8 +3679,6 @@
       "confirmPayoff": "Confirm payoff as resolved",
       "confirmDisabled": "Payoff anchor required",
       "abandonedLabel": "Abandoned",
-      "secretLabel": "Hide this foreshadow from AI (spoiler prevention)",
-      "secretDesc": "When on, this foreshadow is excluded from the AI context during scene generation. Prevents the AI from hinting at the reveal while writing scenes that precede it.",
       "payoffAnchorSection": "Payoff anchor",
       "payoffAnchorNone": "Not set",
       "unsetAnchor": "Remove payoff anchor",
@@ -3678,7 +3889,8 @@
     },
     "errors": {
       "deleteFailed": "Failed to delete node"
-    }
+    },
+    "applyScopeDefaultToChapter": "Apply the default to unset scenes in this chapter"
   },
   "commandPalette": {
     "placeholder": "Search commands…",
@@ -3743,6 +3955,9 @@
   "editor": {
     "placeholder": "Start writing here…",
     "loadingContent": "Loading…",
+    "detailUnreadable": "This text can't be shown in the detail field, so it can't be edited here.",
+    "stickyRestoreFailed": "Some sticky notes couldn't be restored",
+    "linearBlockedUnsaved": "Couldn't switch to linear view because some text isn't saved.",
     "beat": {
       "label": "Beat",
       "collapse": "Collapse",
@@ -4052,7 +4267,40 @@
       "noMatches": "No matches",
       "synopsisChip": "Synopsis",
       "synopsisEmpty": "Empty",
-      "beatsChip": "Beats {{count}}"
+      "beatsChip": "Beats {{count}}",
+      "scope": "Scope",
+      "queryIdentity": "Query",
+      "materialConstraint": "Material",
+      "constraintAny": "Any",
+      "constraintUnresolved": "Unresolved",
+      "axisTimeline": "Timeline",
+      "axisWorldline": "Worldline",
+      "axisLayer": "Layer",
+      "markerExplicit": "Set",
+      "markerUnknown": "Unset",
+      "markerLegacyAbsent": "Earlier scene (unset)",
+      "scopeRegistry": "Scope registry",
+      "holder": "Holder",
+      "audience": "Audience",
+      "principalReader": "Reader",
+      "refTimelineMain": "Main timeline",
+      "refWorldlinePrime": "Main worldline",
+      "refLayerManuscript": "Main narrative",
+      "scopeConflict": "Scene scope changed while you were editing. Review your draft and save again.",
+      "scopeConflictCurrent": "Current Native scope",
+      "scopeConflictCurrentRegistry": "Current Native registry",
+      "scopeMaterialSeparate": "Set the material scope separately",
+      "scopeMaterialMismatch": "This scene's position and its material scope differ. If you save this, scenes in another scope may see this scene as material.",
+      "scopeDefaultBadge": "Project default ({{value}})",
+      "scopeNotMainLine": "This scene is outside the main line. Only interpretations from scenes in the same scope appear.",
+      "scopeApplyDefault": "Apply the default",
+      "scopeApplyConfirm": "This applies the project default scope ({{value}}) to this scene. Approved interpretations tied to this scene are invalidated.",
+      "scopeApplyLegacyWarning": "Once applied, an earlier scene cannot go back to its earlier state.",
+      "scopeApplyRun": "Apply",
+      "scopeRegistryWarning": "Saving a changed vocabulary invalidates every approved interpretation in this project; they must be recreated.",
+      "scopeNotDefault": "This scene's scope differs from the project default ({{value}}). Only interpretations from scenes in the same scope appear.",
+      "scopeApplyUnsavedWarning": "Unsaved changes in the scope field will be discarded.",
+      "scopeLegacyEmptyRegistry": "The scope vocabulary is empty. Saving now records the scene as set with unresolved axes, and approved interpretations stop appearing. Add values under \"Scope registry\" first."
     },
     "layers": {
       "title": "Body layers",
@@ -4106,8 +4354,16 @@
     "accept": "Accept",
     "reject": "Reject",
     "generateFailed": "Generation failed",
+    "splitStartFailed": {
+      "changed": "The text, selection, or editor state changed. The AI diff could not start.",
+      "busy": "Another AI diff is already in progress.",
+      "composition": "The AI diff could not start while text composition was still in progress.",
+      "save": "The AI diff could not start because both panes could not be saved."
+    },
     "proposalAlreadyFinalized": "This AI proposal was already applied or discarded elsewhere. The outdated preview has been dismissed.",
     "pendingBlocked": "You have an unconfirmed AI generation. Press Tab to accept or Esc to discard before continuing.",
+    "peerLocked": "This pane is read-only while the other pane is showing an AI diff.",
+    "unplacedBeatsLocked": "Unplaced beats can’t be changed in either pane while an AI diff is shown.",
     "additionalPrompt": "Additional instructions (optional)",
     "commands": {
       "continue": {
@@ -4203,6 +4459,8 @@
     "focusGrid": "Focus Grid panel",
     "focusMatrix": "Focus Matrix panel",
     "focusWritingStats": "Focus Writing Stats panel",
+    "toggleLeftOverlay": "Toggle left overlay",
+    "toggleRightOverlay": "Toggle right overlay",
     "openSettings": "Open Settings",
     "splitVertical": "Split editor vertically",
     "splitHorizontal": "Split editor horizontally",
@@ -4315,6 +4573,7 @@
     "exportAiAuditBundle": "AI evidence audit ZIP",
     "exportAiAuditBundleTitle": "Export current body attribution, the forward execution ledger, and selected surviving legacy evidence with a structural AI-origin basis. This is not a complete pre-ledger history. The ZIP may contain full prompts, context, responses, other scenes, and secrets typed into model-visible content; review every file before sharing",
     "aiAudit": {
+      "aiRunning": "An AI run is in progress, so the export was not started. Export again after it finishes.",
       "verificationFailed": "The audit ZIP was exported, but hash-chain verification failed. Review its README and manifest.",
       "exportFailed": "The AI use audit ZIP could not be exported."
     },
@@ -4456,6 +4715,7 @@
     "labelPlaceholder": "e.g. After exile / Death / Joined party...",
     "anchorScene": "Anchor scene",
     "anchorSceneDesc": "The scene where this phase begins",
+    "anchorSceneMissing": "This Phase's anchor scene can't be found. Please choose a scene again (if the scene is archived, unarchive it first to keep the original anchor; saving here replaces it).",
     "overrideFields": "Content overrides (optional)",
     "summary": "Summary",
     "summaryPlaceholder": "Overview from this phase onward...",
@@ -4501,6 +4761,8 @@
     "restoreTitle": "Restore Project",
     "restoreDesc": "Restore to \"{{name}}\"?",
     "restoreDescSub": "The current state will be auto-saved as a snapshot.",
+    "approvalLoss": "Imported AI-extracted events will be removed from the chronicle, and {{count}} proposals will no longer be approved.",
+    "approvalLossUnknown": "Could not check whether imported events lose their approval.",
     "restoring": "Restoring…",
     "restoreConfirm": "Restore",
     "deleteTitle": "Delete Snapshot",
@@ -4513,6 +4775,7 @@
     "loadError": "Failed to load snapshots",
     "createError": "Failed to create snapshot",
     "restoreError": "Restore failed",
+    "restoreFlushFailed": "Restore was cancelled because saving your unsaved edits did not complete.",
     "deleteError": "Delete failed",
     "restoreScopeHeading": "What to restore",
     "restoreScopeLegacyNote": "This snapshot is in the legacy format. Only content will be restored.",
@@ -4531,7 +4794,53 @@
     "scopeLint": "Lint settings",
     "scopeLintDesc": "Ignored diagnostics and term dictionary",
     "restoreScopeHint": "Disabling Body & structure will skip foreshadow setups, map links, lint ignores and label assignments that depend on it.",
-    "restoreSkipNote": "{{count}} items were skipped because their dependent scope was not selected."
+    "restoreSkipNote": "{{count}} items were skipped because their dependent scope was not selected.",
+    "loss": {
+      "previewHeading": "Links lost by this restore",
+      "previewResetHeading": "Settings changed by this restore",
+      "resultHeading": "Restore result",
+      "previewNote": "These counts reflect the state when you opened this confirmation. They may change if you edit the project before restoring.",
+      "previewLoading": "Counting…",
+      "previewError": "Could not count these links. You can still restore.",
+      "resultDescription": "These links were dropped by this restore.",
+      "resultNoOp": "No changes were made, but the following references from the snapshot could not be restored.",
+      "resultResetOnlyDescription": "The restore is complete.",
+      "resultOk": "OK",
+      "count_one": "{{count}} item",
+      "count_other": "{{count}} items",
+      "other_one": "Other {{count}} item",
+      "other_other": "Other {{count}} items",
+      "resetPreview_one": "{{count}} scene scope setting will return to its default.",
+      "resetPreview_other": "{{count}} scene scope settings will return to their defaults.",
+      "resetResult_one": "Reset {{count}} scene scope setting to its default.",
+      "resetResult_other": "Reset {{count}} scene scope settings to their defaults.",
+      "kind": {
+        "event_participants": "Event participants",
+        "event_primary_or_location": "Event primary character or location",
+        "event_reveal_scene": "Event reveal scene",
+        "event_scene_links": "Event-scene links",
+        "scene_pov_or_location": "Scene POV character or location",
+        "scene_codex_links": "Scene-Codex links",
+        "foreshadow_codex_links": "Foreshadow-Codex links",
+        "snippet_tags": "Snippet tags",
+        "snippet_scene_link": "Snippet scene",
+        "foreshadow_scene_links": "Foreshadow scenes",
+        "scene_labels": "Scene labels",
+        "phase_anchor": "Phase anchor",
+        "lint_ignores": "Ignored lint settings",
+        "map_placements": "Map node placements",
+        "editor_stickies": "Editor sticky notes",
+        "chat_pins_or_anchors": "Chat pins and anchors",
+        "trash_items": "Trash items whose source scene or Codex entry is removed",
+        "ai_scene_proposals": "Unaccepted AI scene prose proposals",
+        "analysis_records": "Analysis records",
+        "map_edges": "Map edges",
+        "map_source_links": "Map source references",
+        "snippet_source_message": "Snippet source chat messages",
+        "analysis_run_links": "Analysis run links",
+        "analysis_annotations": "Analysis annotations"
+      }
+    }
   },
   "lintSettings": {
     "ignoreList": {
@@ -4571,7 +4880,11 @@
     "failed": "Auto-save failed: {{reason}}",
     "recovered": "Auto-save recovered; your changes are saved",
     "workspaceSwitching": "Could not save while switching workspaces (your changes are kept and will be re-saved automatically)",
+    "workspaceQuarantined": "Cannot save. Changes cannot be written to the database in this state. Copy the text you are editing to keep it, then restart the app.",
     "unresolvedChanges": "The workspace was not switched because some changes are unsaved or still in conflict"
+  },
+  "unsavedEditsGuard": {
+    "retained": "Unsaved edits remain. The app could not shut down safely, so copy the text you are editing to keep it, then quit the app."
   },
   "closeSaveFailure": {
     "title": "Closing was stopped because changes could not be saved",
@@ -4619,12 +4932,67 @@
   "workspace": {
     "invalidPath": "Workspace \"{{path}}\" does not exist or is invalid. Removed from the list.",
     "openInProgress": "A workspace is already being opened. Please wait for it to finish",
+    "leaseTimeoutHint": "Another app is using this workspace, so the operation could not start. Quit any client that uses the Grimodex MCP (such as Claude Desktop), then open the workspace again.",
     "trustTitle": "Do You Trust This Workspace?",
     "trustMessage": "This workspace was not created by you. It may contain content that could run malicious code.",
     "trustPath": "Path: {{path}}",
     "trustWarning": "Only open workspaces from sources you trust.",
     "trustAndOpen": "Trust & Open",
-    "trustCancel": "Cancel"
+    "trustCancel": "Cancel",
+    "recovery": {
+      "band": "Recovery Shell",
+      "title": "Workspace recovery is required",
+      "description": "Grimodex did not publish a normal workspace authority. The editor, Codex, chat, and all normal workspace panels are unavailable until a candidate is restored and the workspace opens successfully.",
+      "noSession": "No recovery session is active.",
+      "info": {
+        "mode": "Mode",
+        "workspace": "Workspace",
+        "reason": "Reason",
+        "errorCode": "Error code",
+        "preferredSnapshot": "Preferred snapshot"
+      },
+      "modes": {
+        "safe-mode": "Safe mode",
+        "recovery-required": "Recovery required"
+      },
+      "actions": {
+        "refresh": "Refresh candidates",
+        "quarantine": "Create quarantine copy",
+        "diagnostics": "Export diagnostics",
+        "retry": "Retry open",
+        "verify": "Verify",
+        "verifying": "Verifying...",
+        "restore": "Restore",
+        "restoring": "Restoring..."
+      },
+      "table": {
+        "kind": "Kind",
+        "created": "Created",
+        "schema": "Schema",
+        "checksum": "Checksum",
+        "actions": "Actions",
+        "unknownSchema": "unknown",
+        "recommended": "Recommended first",
+        "empty": "No recovery candidates were found. Export diagnostics before changing this workspace manually."
+      },
+      "kinds": {
+        "automatic-backup": "Automatic backup",
+        "manual-backup": "Manual backup",
+        "migration-snapshot": "Migration snapshot"
+      },
+      "checksum": {
+        "verified": "verified",
+        "unverified": "unverified",
+        "invalid": "invalid"
+      },
+      "toast": {
+        "refreshed": "Recovery candidates refreshed.",
+        "verified": "Candidate verified.",
+        "restored": "Restore completed. Retry opening the workspace to enter the editor.",
+        "quarantined": "Live database quarantined as {{fileName}}.",
+        "diagnosticsExported": "Diagnostics exported to {{path}}."
+      }
+    }
   },
   "vivliostyle": {
     "title": "Book Export (Vivliostyle)",
@@ -5099,6 +5467,8 @@
     },
     "disabledReason": {
       "policy": "Disabled by AI policy",
+      "invalidPolicy": "Writing was stopped because the AI policy is damaged.",
+      "projectUnavailable": "AI writing was stopped because the project is not loaded.",
       "noModel": "No AI model selected",
       "noProvider": "AI is not configured"
     },
@@ -5125,11 +5495,11 @@
         "slides": {
           "workspace": {
             "title": "Workspace",
-            "body": "A workspace is the place where you manage multiple projects and their settings together. Use the menu at the top left to open another folder or create a new workspace."
+            "body": "A workspace is the place where you manage multiple projects and their settings together. Use the lower part of the menu at the top left to open another folder or create a new workspace."
           },
           "project": {
             "title": "Project",
-            "body": "A project is a single work inside a workspace. Its manuscript, scenes, Codex, and chat history stay organized by project, and you can switch projects from the menu above."
+            "body": "A project is a single work inside a workspace. Its manuscript, scenes, Codex, and chat history stay organized by project, and you can switch projects from the upper part of the same menu."
           }
         }
       },
@@ -5389,7 +5759,8 @@
       "novelty": "Novelty",
       "noveltyStandard": "Standard",
       "noveltyNovel": "Novel",
-      "noveltyBold": "Bold"
+      "noveltyBold": "Bold",
+      "notSentToAi": "Not sent to the AI"
     },
     "nodeType": {
       "scene": "Scene",
@@ -5849,8 +6220,91 @@
     "extract": {
       "reanalysisRequired": "Saved extraction proposals could not be restored. Analyze the source text again.",
       "title": "Extract events from prose",
-      "hint": "AI reads the chapter/folder's prose and proposes in-story events. Importing adds them to the chronicle.",
-      "selectFolder": "Select chapter/folder…",
+      "hint": "AI reads the prose of the selected chapter/folder or the current scene and proposes in-story events. Importing adds them to the chronicle.",
+      "selectFolder": "Select chapter/folder/current scene…",
+      "currentScene": "Current scene: {{title}}",
+      "currentSceneDisabled": "Current scene",
+      "scene": "Scene: {{title}}",
+      "sceneDeleted": "Scene (deleted)",
+      "currentSceneNoActive": "Open a scene in the editor to extract just that scene.",
+      "currentSceneNotScene": "What is open is not a scene, so it cannot be chosen as the current scene (you can still choose a folder).",
+      "currentSceneNotInFolder": "A scene that is not inside a folder cannot be chosen as the current scene (you can still choose a folder).",
+      "sceneEmpty": "This scene has no text, so nothing can be extracted.",
+      "sceneUnavailable": "The selected scene was not found or is no longer in a folder. Select it again.",
+      "noticePendingReview": "{{count}} proposals from the previous batch are still pending. They are not lost. Import or reject every proposal in the new batch to return to the previous one. Approved proposals whose secret mark has been removed may be used for related scenes even if you do not import them.",
+      "noticePendingReview_one": "{{count}} proposal from the previous batch is still pending. It is not lost. Import or reject every proposal in the new batch to return to the previous one. Approved proposals whose secret mark has been removed may be used for related scenes even if you do not import them.",
+      "noticePendingReview_other": "{{count}} proposals from the previous batch are still pending. They are not lost. Import or reject every proposal in the new batch to return to the previous one. Approved proposals whose secret mark has been removed may be used for related scenes even if you do not import them.",
+      "noticeSameSceneApproved": "This scene has approved proposals that have not been imported. If you extract it again, both the earlier and the new proposals may be used for related scenes.",
+      "noticeRestart": "Press \"Analyze\" again to start.",
+      "bulkApprove": "Approve all proposals with nothing to review",
+      "bulkApproveDescription": "Removes the secret mark from {{count}} proposals with no reason to review and approves them. If the scene's Scope is set, the evidence text will appear in related scenes of later scenes. If you only want a proposal in the timeline, approve it one at a time.",
+      "bulkApproveDescription_one": "Removes the secret mark from {{count}} proposal with no reason to review and approves it. If the scene's Scope is set, the evidence text will appear in related scenes of later scenes. If you only want a proposal in the timeline, approve it one at a time.",
+      "bulkApproveDescription_other": "Removes the secret mark from {{count}} proposals with no reason to review and approves them. If the scene's Scope is set, the evidence text will appear in related scenes of later scenes. If you only want a proposal in the timeline, approve it one at a time.",
+      "bulkApproveFailed": "Bulk approval failed. The list was reloaded. Please try again.",
+      "bulkApproveFailedNoRefresh": "Bulk approval failed, and the list could not be reloaded either. Please reopen this screen.",
+      "bulkApproveNone": "There are no proposals to bulk approve.",
+      "bulkApproveLoading": "Checking which proposals can be bulk approved.",
+      "bulkApproveUnknown": "Could not check which proposals can be bulk approved. Please reopen this screen.",
+      "bulkTarget": "Eligible for bulk approval",
+      "bulkResultApproved": "Approved {{count}} proposals.",
+      "bulkResultApproved_one": "Approved {{count}} proposal.",
+      "bulkResultApproved_other": "Approved {{count}} proposals.",
+      "bulkResultSkipped": "Skipped {{count}} ({{reasons}}).",
+      "bulkResultRemaining": "{{count}} proposals are left to decide one by one.",
+      "bulkResultRemaining_one": "{{count}} proposal is left to decide one by one.",
+      "bulkResultRemaining_other": "{{count}} proposals are left to decide one by one.",
+      "bulkResultNotSent": "Over the per-call limit, so {{count}} were not sent. Press again.",
+      "bulkResultStopped": "Stopped partway (shutdown or a workspace switch). The rest were not processed.",
+      "bulkResultNotRefreshed": "The list could not be reloaded and may be out of date. Reopen the timeline.",
+      "reapprove": "Approve again",
+      "reapproveAll": "Approve again all proposals unapproved by event removal",
+      "reapproveFailed": "Could not approve again. The list was reloaded. Please try again.",
+      "reapproveFailedNoRefresh": "Could not approve again, and the list could not be reloaded. Please reopen the screen.",
+      "reapproveResultApproved": "Approved {{count}} again.",
+      "removedRejection": "Rejected (the event was removed)",
+      "removedBy": "Unapproved by {{via}}",
+      "removedUnknown": "Unapproved because the event was removed",
+      "removedDetail": "The imported event was removed from the chronicle, so this proposal is no longer approved. It cannot be edited, decided or re-applied. Approving it again marks it as imported.",
+      "appliedUnverified": "Could not check the imported event",
+      "appliedUnverifiedDetail": "This proposal was imported, but whether its event is still in the chronicle could not be checked. It cannot be edited, decided or re-applied.",
+      "reapproveReason": {
+        "proposalNotFound": "The proposal was not found",
+        "noApplication": "There is no import record",
+        "revisionChanged": "The proposal changed after it was imported",
+        "alreadyApproved": "Already approved",
+        "notRemovalRejection": "Not an approval removed by deleting the event",
+        "eventMissing": "The imported event is not in the chronicle",
+        "unknown": "Could not be checked"
+      },
+      "removedVia": {
+        "screenDelete": "deletion in the chronicle",
+        "undoRedo": "undo/redo",
+        "snapshotRestore": "snapshot restore",
+        "commitUndo": "undoing the import",
+        "mcpDelete": "deletion via MCP",
+        "agentDelete": "deletion by the AI"
+      },
+      "bulkReason": {
+        "r1": "A flashback or hearsay, not an event in the narration",
+        "r2": "An event inside a character's speech or thoughts",
+        "r3": "A major event in the story",
+        "r4": "An attempted or prevented event",
+        "r0": "Could not be checked",
+        "edited": "An edited proposal",
+        "probableDuplicate": "May be the same as an existing event",
+        "planUnavailable": "Could not check for a duplicate of an existing event",
+        "evidenceUnverified": "The evidence quote could not be verified in the text",
+        "alreadyNonsecret": "The secret mark is already removed",
+        "revealSceneUnresolved": "Could not resolve the scene of the evidence document",
+        "scopeAuthorityUnavailable": "The scene's Scope cannot be checked",
+        "semanticEpochMissing": "The project has no semantic-epoch record",
+        "parentSealMissing": "The original revision has no seal record",
+        "proposalNotFound": "The proposal was not found",
+        "revisionChanged": "The proposal changed before approval",
+        "stateChanged": "Already decided or imported",
+        "failed": "A save error occurred",
+        "unknown": "Not eligible for bulk approval"
+      },
       "analyze": "Analyze",
       "none": "No events could be extracted.",
       "import": "Import",
@@ -5920,10 +6374,9 @@
     "sceneDate": "Story date",
     "primaryCodex": "Main",
     "none": "None",
-    "secretLabel": "Hide from AI (spoiler protection)",
-    "secretDesc": "Passed to the AI only when writing at or after the reveal scene. Stays permanently hidden if it has no stamp and no reveal scene.",
     "revealSceneLabel": "Reveal scene",
-    "revealSceneAuto": "Auto (first depicted scene)",
+    "revealSceneNone": "None",
+    "revealSceneMissing": "(Scene not found)",
     "untitledScene": "Untitled scene",
     "kindLabel": "Kind",
     "year": "Year",
@@ -6038,7 +6491,6 @@
       "faction": "Faction",
       "item": "Item"
     },
-    "secretTag": "Secret",
     "lane": "Lane",
     "laneUnassigned": "(Unassigned)",
     "startDateTime": "Start date/time",
@@ -6054,7 +6506,7 @@
     "unset": "Unset",
     "makePoint": "Make point",
     "makeInterval": "Make interval",
-    "secretDescShort": "Passed to the AI only when writing at or after the reveal scene.",
+    "revealSceneDesc": "Once chosen, the AI is told readers don't know this yet in earlier scenes.",
     "selectHint": "Click an event to edit its details here.",
     "totalCount": "{{count}} total",
     "issueCount": "{{count}} issue(s)",
@@ -6339,10 +6791,40 @@
     "title": "Structure health",
     "shortLabel": "Health",
     "openPreview": "Structure health (preview)",
-    "previewNote": "Preview: live counts arrive after the dependency index is wired. Default mode is deterministic maintenance only — AI is never auto-applied.",
-    "foundationOnly": "Only the Change Feed foundation is active. Live health counts appear after the dependency index is wired.",
+    "previewNote": "Preview: counts what maintenance is watching, read once when you open this. Nothing is fixed automatically and AI is not used.",
     "modeLabel": "Mode",
-    "principles": "Detecting change, re-analyzing, and rewriting applied structure are separate stages. Reanchor candidates are computed deterministically but never auto-applied.",
+    "principles": "This screen only reads. It counts; it never changes, re-analyzes, or rewrites anything.",
+    "inbox": {
+      "loading": "Counting…",
+      "noProject": "No project is loaded, so nothing can be counted.",
+      "failed": "Could not load the counts. Close this and open it again to retry.",
+      "empty": "There is nothing to check yet.",
+      "countUnit": "{{value}}",
+      "proposalsChecked": "Proposals checked",
+      "proposalsStale": "Proposals whose evidence is out of date",
+      "staleBreakdown": {
+        "stale": "Evidence text changed",
+        "sourceMissing": "Evidence scene not found",
+        "anchorMismatch": "Evidence position no longer matches",
+        "readSetDrift": "The range that was read changed",
+        "unknown": "Could not be determined"
+      },
+      "maintenanceStopped": "Maintenance stopped partway",
+      "unrecognized": "Items that could not be read",
+      "partialNote": "Only some checks are counted for now (proposals with out-of-date evidence, and stopped maintenance). This does not mean nothing else is wrong."
+    },
+    "scenes": {
+      "heading": "Cited scenes",
+      "loading": "Looking up scenes…",
+      "failed": "Could not load the scene breakdown. Close this and open it again to retry.",
+      "untitled": "Untitled scene",
+      "missing": "Deleted scene",
+      "treeLoading": "Loading scenes…",
+      "without": "Proposals that cite no scene",
+      "more": "Show more",
+      "moreFailed": "Could not load the rest.",
+      "overlapNote": "One proposal can cite several scenes, so the per-scene counts may not add up to the total above."
+    },
     "health": {
       "fresh": "Fresh",
       "reanchorable": "Needs reanchor review",
@@ -6359,7 +6841,18 @@
       "aria": "Focus {{title}}"
     },
     "attention": {
-      "aria": "Attention: {{count}} items"
+      "aria": "Attention: {{count}} items",
+      "ariaPartial": "Attention: {{count}} or more items (some kinds are not counted yet)"
+    },
+    "live": {
+      "candidatesTitle": "Unregistered proper-noun candidates",
+      "staleProposalsTitle": "Proposals with outdated evidence",
+      "count": "{{count}}",
+      "counting": "Counting…",
+      "unavailable": "Could not be counted",
+      "slow": "Counting is taking a while (this will update when it finishes)",
+      "review": "Review",
+      "reviewAria": "Review {{title}}"
     },
     "arrival": {
       "aria": "{{count}} new Attention items"
@@ -6588,5 +7081,53 @@
       "next": "Next: {{title}} →",
       "nextAria": "Next: open {{title}} in {{destination}}"
     }
+  },
+  "help": {
+    "commands": {
+      "focusScenes": "Toggles the Scenes panel (opens it if closed, closes it if open). On a narrow (phone-width) screen it switches to the matching screen instead of toggling.",
+      "focusCodex": "Toggles the Codex panel (opens it if closed, closes it if open). On a narrow (phone-width) screen it switches to the matching screen instead of toggling.",
+      "focusChatHistory": "Toggles the Chat History panel (opens it if closed, closes it if open). On a narrow (phone-width) screen it switches to the matching screen instead of toggling.",
+      "focusChat": "Toggles the Chat panel (opens it if closed, closes it if open). On a narrow (phone-width) screen it switches to the matching screen instead of toggling.",
+      "focusSnippets": "Toggles the Snippets panel (opens it if closed, closes it if open). On a narrow (phone-width) screen it switches to the matching screen instead of toggling.",
+      "focusAttribution": "Toggles the Attribution panel (opens it if closed, closes it if open). On a narrow (phone-width) screen it switches to the matching screen instead of toggling.",
+      "focusCodexQuick": "Opens the Scene Context panel. It stays open if it was already open. On a narrow (phone-width) screen it switches to the matching screen instead of toggling.",
+      "focusTimeline": "Toggles the Timeline panel (opens it if closed, closes it if open). On a narrow (phone-width) screen it switches to the matching screen instead of toggling.",
+      "focusChronicle": "Toggles the Chronicle panel (opens it if closed, closes it if open). On a narrow (phone-width) screen it switches to the matching screen instead of toggling.",
+      "focusMap": "Toggles the Map panel (opens it if closed, closes it if open). On a narrow (phone-width) screen it switches to the matching screen instead of toggling.",
+      "focusKouetsu": "Toggles the Proofread panel (opens it if closed, closes it if open). On a narrow (phone-width) screen it switches to the matching screen instead of toggling.",
+      "focusForeshadow": "Toggles the Foreshadow panel (opens it if closed, closes it if open). On a narrow (phone-width) screen it switches to the matching screen instead of toggling.",
+      "focusTrashBin": "Toggles the Trash panel (opens it if closed, closes it if open). On a narrow (phone-width) screen it switches to the matching screen instead of toggling.",
+      "focusGrid": "Toggles the Grid panel (opens it if closed, closes it if open). On a narrow (phone-width) screen it switches to the matching screen instead of toggling.",
+      "focusMatrix": "Toggles the Matrix panel (opens it if closed, closes it if open). On a narrow (phone-width) screen it switches to the matching screen instead of toggling.",
+      "focusWritingStats": "Toggles the Writing Stats panel (opens it if closed, closes it if open). On a narrow (phone-width) screen it switches to the matching screen instead of toggling.",
+      "toggleLeftOverlay": "Opens or closes the overlay on the left edge of the screen. Does nothing when no panel is placed in that overlay, or on a narrow (phone-width) screen.",
+      "toggleRightOverlay": "Opens or closes the overlay on the right edge of the screen. Does nothing when no panel is placed in that overlay, or on a narrow (phone-width) screen.",
+      "openSettings": "Opens the Settings screen. It opens on the Project category.",
+      "splitVertical": "Splits the editor into left and right. Opens the current tab in a second group on the right (creates an empty group if there is no tab). Does nothing on a narrow (phone-width) screen.",
+      "splitHorizontal": "Splits the editor into top and bottom. Opens the current tab in a second group below (creates an empty group if there is no tab). Does nothing on a narrow (phone-width) screen.",
+      "nextTab": "Moves to the next tab in the current tab group, wrapping from the last tab to the first. Does nothing with fewer than 2 tabs, or on a narrow (phone-width) screen.",
+      "prevTab": "Moves to the previous tab in the current tab group, wrapping from the first tab to the last. Does nothing with fewer than 2 tabs, or on a narrow (phone-width) screen.",
+      "find": "Opens the find bar for the text when the editor has focus. When the Scenes tree has focus, it focuses the scene filter field instead.",
+      "findReplace": "Opens the editor's find-and-replace bar. Windows and Linux only (on macOS the binding is disabled because ⌘H is the OS \"Hide Application\" shortcut).",
+      "save": "Saves what you are editing right now when the editor has focus. For a scene, it also records a manual-save revision.",
+      "inlineAiPalette": "Opens the inline AI palette in the editor. This shortcut can be turned off in Settings > Editor; while off, nothing happens."
+    },
+    "settingsOpenGuide": "Open Settings and pick \"{{category}}\" in the category list. Settings opens with {{shortcut}} (or from the settings button at the top of the screen).",
+    "settingsOpenGuideNoShortcut": "Open Settings and pick \"{{category}}\" in the category list. Settings opens from the settings button at the top of the screen.",
+    "macUnavailable": "Not available on macOS",
+    "unbound": "unassigned",
+    "refUnavailableHere": "not available on this OS",
+    "settingsCategoryRef": "the \"{{category}}\" category in Settings"
+  },
+  "agentUiOps": {
+    "undo": "Undo",
+    "undoAria": "Restore the screen to how it was before this operation",
+    "undone": "Undone",
+    "undoFailed": {
+      "viewport": "Can't undo: the screen width changed",
+      "changed": "Can't undo: the layout was changed after this operation",
+      "layout": "Couldn't undo (the earlier layout can't be restored on this screen now)"
+    },
+    "superseded": "Can't undo: a later operation changed the screen"
   }
 }

@@ -5,7 +5,15 @@ import {
   __resetDynamicModelCapsForTests,
   registerDynamicModelCaps,
 } from "../agent/dynamicModelCaps";
-import { DEFAULT_AI_SETTINGS, ollamaContextLengthSettingKey } from "../types";
+import {
+  __resetRegistryModelCapsForTests,
+  setRegistryModelCaps,
+} from "../agent/registryModelCaps";
+import {
+  DEFAULT_AI_SETTINGS,
+  ollamaContextLengthSettingKey,
+  type AiProvider,
+} from "../types";
 import {
   isLocalInferenceRoute,
   resolveChatTurnRoute,
@@ -15,10 +23,169 @@ import {
 describe("resolveChatTurnRoute", () => {
   beforeEach(() => {
     __resetDynamicModelCapsForTests();
+    __resetRegistryModelCapsForTests();
   });
 
   afterEach(() => {
     __resetDynamicModelCapsForTests();
+    __resetRegistryModelCapsForTests();
+  });
+
+  it("registry の写し（表に無い id）は context と最大出力だけを変え、thinking・effort の送信は変えない（PR-C3）", () => {
+    const cases = [
+      { provider: "openai", model: "gpt-6-astra" },
+      { provider: "openai", model: "gpt-5.6" },
+      { provider: "anthropic", model: "claude-fable-5-2" },
+      { provider: "anthropic", model: "claude-3-7-sonnet-20250219" },
+      { provider: "openrouter", model: "vendor/new-model" },
+    ] as const;
+    const resolve = (provider: AiProvider, model: string) =>
+      resolveChatTurnRoute({
+        surface: "agent",
+        activeSettings: { ...DEFAULT_AI_SETTINGS, provider, model },
+        activeApiVariant: null,
+        taskEffort: "high",
+        thinkingEnabled: true,
+      });
+    const before = cases.map(({ provider, model }) => resolve(provider, model));
+    setRegistryModelCaps({
+      models: Object.fromEntries(
+        cases.map(({ provider, model }) => [
+          `${provider}/${model}`,
+          // 最大出力は、既定の応答の長さ（4,096）より小さい値にする（clamp が wire に届く）。
+          {
+            contextWindow: 333_000,
+            maxOutputTokens: 2_048,
+            toolCall: true,
+            reasoning: true,
+          },
+        ]),
+      ),
+    });
+    cases.forEach(({ provider, model }, index) => {
+      const after = resolve(provider, model);
+      expect(after.thinking, `${provider}/${model}`).toEqual(
+        before[index].thinking,
+      );
+      expect(after.toolProtocol).toBe(before[index].toolProtocol);
+      expect(after.contextWindow, `${provider}/${model}`).toBe(333_000);
+      expect(after.capabilities.contextWindowSource).toBe("registry");
+      // wire の最大出力は、写しの最大出力を超えない。
+      expect(after.outputBudget.requestMaxOutputTokens).toBeLessThanOrEqual(
+        2_048,
+      );
+      expect(after.wireOutputTokens).toBeLessThanOrEqual(2_048);
+    });
+  });
+
+  it("Anthropic 5 系は、chat と agent の出力上限が thinking を含む 32,000 になる（thinking の切替が off でも）", () => {
+    // claude-fable-5-2 は能力表に無い id（同じ family の定義に解決する）。
+    const models = [
+      "claude-haiku-5-5",
+      "claude-sonnet-5-5",
+      "claude-opus-5-5",
+      "claude-fable-5-2",
+    ];
+    for (const model of models) {
+      for (const surface of ["chat", "agent"] as const) {
+        for (const thinkingEnabled of [true, false]) {
+          const route = resolveChatTurnRoute({
+            surface,
+            activeSettings: {
+              ...DEFAULT_AI_SETTINGS,
+              provider: "anthropic",
+              model,
+            },
+            activeApiVariant: null,
+            taskEffort: surface === "agent" ? "high" : "medium",
+            thinkingEnabled,
+          });
+          const label = `${model} ${surface} thinking=${thinkingEnabled}`;
+          expect(route.outputBudget, label).toMatchObject({
+            requestMaxOutputTokens: 32_000,
+            responseReservationTokens: 32_000,
+          });
+          expect(route.wireOutputTokens, label).toBe(32_000);
+        }
+      }
+    }
+  });
+
+  it("adaptive thinking を送る Claude 4.6〜4.8 は、thinking の切替が on のときだけ 32,000 になる", () => {
+    const models = [
+      "claude-opus-4-8",
+      "claude-opus-4-7",
+      "claude-opus-4-6",
+      "claude-sonnet-4-6",
+    ];
+    for (const model of models) {
+      for (const surface of ["chat", "agent"] as const) {
+        for (const thinkingEnabled of [true, false]) {
+          const route = resolveChatTurnRoute({
+            surface,
+            activeSettings: {
+              ...DEFAULT_AI_SETTINGS,
+              provider: "anthropic",
+              model,
+            },
+            activeApiVariant: null,
+            taskEffort: surface === "agent" ? "high" : "medium",
+            thinkingEnabled,
+          });
+          const expected = thinkingEnabled ? 32_000 : 4_096;
+          const label = `${model} ${surface} thinking=${thinkingEnabled}`;
+          expect(route.outputBudget.requestMaxOutputTokens, label).toBe(
+            expected,
+          );
+          expect(route.wireOutputTokens, label).toBe(expected);
+        }
+      }
+    }
+  });
+
+  it("budget_tokens 方式の thinking を送る近似（表に無い Claude 4.5 系の id）は、registry で予算も max_tokens も動かず、max_tokens は予算を上回る（PR-C3）", () => {
+    const ids = [
+      "claude-opus-4-5-preview",
+      "claude-sonnet-4-5-20250929-preview",
+    ];
+    const resolve = (model: string) =>
+      resolveChatTurnRoute({
+        surface: "agent",
+        activeSettings: {
+          ...DEFAULT_AI_SETTINGS,
+          provider: "anthropic",
+          model,
+        },
+        activeApiVariant: null,
+        taskEffort: "high",
+        thinkingEnabled: true,
+      });
+    const before = ids.map(resolve);
+    for (const route of before) {
+      expect(route.thinking).toMatchObject({
+        thinking: { type: "enabled", budget_tokens: 8_000 },
+      });
+    }
+    // 大きい context（予算が増える）と、小さい最大出力・小さい context（clamp が予算以下になる）。
+    for (const entry of [
+      { contextWindow: 1_000_000, maxOutputTokens: 128_000 },
+      { contextWindow: 1_000_000, maxOutputTokens: 2_048 },
+      { contextWindow: 4_096, maxOutputTokens: 1_024 },
+    ]) {
+      setRegistryModelCaps({
+        models: Object.fromEntries(ids.map((id) => [`anthropic/${id}`, entry])),
+      });
+      ids.forEach((id, index) => {
+        const after = resolve(id);
+        expect(after.thinking, id).toEqual(before[index].thinking);
+        expect(after.outputBudget, id).toEqual(before[index].outputBudget);
+        expect(after.wireOutputTokens, id).toBe(before[index].wireOutputTokens);
+        const budget = (
+          after.thinking as { thinking?: { budget_tokens?: number } }
+        ).thinking?.budget_tokens;
+        expect(after.wireOutputTokens, id).toBeGreaterThan(budget ?? 0);
+      });
+    }
   });
 
   it("uses the model visible-output capability instead of an OpenAI provider heuristic", () => {

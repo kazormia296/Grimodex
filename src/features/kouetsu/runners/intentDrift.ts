@@ -11,7 +11,7 @@
  */
 
 import i18next from "i18next";
-import { getPromptCatalog } from "@/prompts/index";
+import { loadPostEffectPrompts } from "@/prompts/index";
 import { resolveRoleSendOverride } from "@/features/chat/modelRouting";
 import {
   appendIntentGuidance,
@@ -100,7 +100,7 @@ export async function runIntentDriftCheck(
     api_variant_override: ov.apiVariant,
     endpoint_id_override: ov.endpointId,
   };
-  const basePrompt = getPromptCatalog(lang).postEffect.intentDriftSystem;
+  const basePrompt = (await loadPostEffectPrompts(lang)).intentDriftSystem;
 
   // intent 非空のシーンだけを対象にする（treeStore ノードの intent フィールド。
   // payload には trim せず生の intent を渡す = current ビューとバイト同等）。

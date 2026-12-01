@@ -24,7 +24,9 @@ import {
   type VivliostyleSaveDialogOptions,
 } from "./vivliostyle.js";
 import { createProfileEgressGate } from "./profileEgress.js";
+import { activateGateForTest } from "./profileActivation.test.support.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
+import { nativeSqlPolicyV3 } from "./d2aSqlPolicyFixture.js";
 
 class FakeRunningProcess implements RunningCliProcess {
   readonly pid = 4242;
@@ -488,7 +490,9 @@ describe("VivliostyleManager build / output token", () => {
         h.events.some((event) => event.channel === "vivliostyle:error"),
       ).toBe(true),
     );
-    expect(existsSync(failedDir ?? "")).toBe(false);
+    // The error event precedes the finally-block temp cleanup; Windows rm
+    // can finish later, so wait for the cleanup itself.
+    await vi.waitFor(() => expect(existsSync(failedDir ?? "")).toBe(false));
 
     const missing = h.runner.enqueue();
     await h.manager.handlers.vivliostyle_build(buildArgs());
@@ -505,7 +509,9 @@ describe("VivliostyleManager build / output token", () => {
         message: expect.stringContaining("生成されませんでした"),
       }),
     );
-    expect(existsSync(missingDir ?? "")).toBe(false);
+    // The error event precedes the finally-block temp cleanup; Windows rm
+    // can finish later, so wait for the cleanup itself.
+    await vi.waitFor(() => expect(existsSync(missingDir ?? "")).toBe(false));
 
     h.runner.startError = new Error("spawn boom");
     await h.manager.handlers.vivliostyle_build(buildArgs("epub"));
@@ -931,13 +937,9 @@ describe("VivliostyleManager preview / lifecycle", () => {
       restricted: false,
       handlesInvalidated: false,
       inFlightStopped: true,
-      sqlPolicy: {
-        version: 1,
-        protectedTables: ["messages"],
-        protectedColumns: [],
-      },
+      sqlPolicy: nativeSqlPolicyV3(),
     };
-    const activateProfileEgress = vi.fn(async () =>
+    const profileActivationCommit = vi.fn(async () =>
       JSON.stringify({
         ...status,
         restricted: true,
@@ -949,16 +951,17 @@ describe("VivliostyleManager preview / lifecycle", () => {
       initializeProfileEgress: async () => JSON.stringify(status),
       registerProfileEgressCaller: vi.fn(),
       invalidateProfileEgressCallers: vi.fn(),
-      activateProfileEgress,
+      profileActivationCommit,
     } as unknown as NapiBackendLike);
     gate.registerMainEgressParticipant("vivliostyle", () =>
       h.manager.quiesceForProfileEgress(),
     );
 
-    await expect(gate.activateFirstRestrictedPublication!()).rejects.toThrow(
-      "main egress participant failed to drain: vivliostyle: Vivliostyle egress transport did not quiesce",
-    );
-    expect(activateProfileEgress).not.toHaveBeenCalled();
+    await expect(activateGateForTest(gate)).resolves.toEqual({
+      state: "unavailable",
+      reason: "participant-failed",
+    });
+    expect(profileActivationCommit).not.toHaveBeenCalled();
     expect(gate.restricted).toBe(true);
     expect(gate.unavailable).toBe(true);
   });
@@ -978,13 +981,9 @@ describe("VivliostyleManager preview / lifecycle", () => {
       restricted: false,
       handlesInvalidated: false,
       inFlightStopped: true,
-      sqlPolicy: {
-        version: 1,
-        protectedTables: ["messages"],
-        protectedColumns: [],
-      },
+      sqlPolicy: nativeSqlPolicyV3(),
     };
-    const activateProfileEgress = vi.fn(async () =>
+    const profileActivationCommit = vi.fn(async () =>
       JSON.stringify({
         ...status,
         restricted: true,
@@ -996,18 +995,19 @@ describe("VivliostyleManager preview / lifecycle", () => {
       initializeProfileEgress: async () => JSON.stringify(status),
       registerProfileEgressCaller: vi.fn(),
       invalidateProfileEgressCallers: vi.fn(),
-      activateProfileEgress,
+      profileActivationCommit,
     } as unknown as NapiBackendLike);
     gate.registerMainEgressParticipant("vivliostyle", () =>
       h.manager.quiesceForProfileEgress(),
     );
 
-    const activation = gate.activateFirstRestrictedPublication!();
+    const activation = activateGateForTest(gate);
     process.finish(null, "SIGKILL");
-    await expect(activation).rejects.toThrow(
-      "main egress participant failed to drain: vivliostyle: child stop failed",
-    );
-    expect(activateProfileEgress).not.toHaveBeenCalled();
+    await expect(activation).resolves.toEqual({
+      state: "unavailable",
+      reason: "participant-failed",
+    });
+    expect(profileActivationCommit).not.toHaveBeenCalled();
     expect(gate.restricted).toBe(true);
     expect(gate.unavailable).toBe(true);
   });

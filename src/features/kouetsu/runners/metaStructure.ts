@@ -3,7 +3,7 @@
  * scene = 単発（storyContext 注入） / folder|project = multi。結果は scene_lens_data。
  */
 
-import { getPromptCatalog } from "@/prompts/index";
+import { loadPostEffectPrompts } from "@/prompts/index";
 import {
   appendKouetsuGuidance,
   appendStoryContextGuidance,
@@ -36,7 +36,7 @@ export async function runMetaStructureCheck(
 ): Promise<KouetsuRunOutcome> {
   if (!guardsPass()) return BLOCKED;
   const { projectId, lang, model, customKouetsu } = commonParams();
-  const metaSystem = getPromptCatalog(lang).postEffect.metaStructureSystem;
+  const metaSystem = (await loadPostEffectPrompts(lang)).metaStructureSystem;
 
   if (scope.type === "scene") {
     const storyContext = selectStoryContext(

@@ -54,9 +54,18 @@ export type AiAuditOwner =
   | "renderer-stream"
   | "renderer-transport"
   | "electron-runtime"
+  /** Electron main が開始する Mastra memory の背景 LLM 呼び出し（MP-10 登録）。 */
+  | "electron-memory"
   | "browser-runtime"
   | "native-post-effect"
   | "native-semantic"
+  /** Electron の local 生成 route（Native の専用 append と sweep だけが監査を書く）。 */
+  | "native-nir1-local-generation"
+  /**
+   * Electron main が `ai_audit_append_batch` で監査を書く agent turn（MP-3b、DR-MP3-23）。
+   * pathId は変えず、{@link AiPathEntry.additionalAuditOwners} で表す。
+   */
+  | "main-agent"
   | "evaluation-harness"
   | "none";
 
@@ -83,6 +92,12 @@ export interface AiPathEntry {
   transport: string;
   /** request/response 監査を所有する一意な境界。 */
   auditOwner: AiAuditOwner;
+  /**
+   * 同じ pathId で別の書き手が監査を書く場合の、追加の owner（MP-3b、DR-MP3-23）。
+   * 新しい pathId や event type は作らない。ここに書いた owner の callsite は
+   * {@link AI_AUDIT_MAIN_CALLSITES} などの表が実ファイルに結線されていることを試験で確かめる。
+   */
+  additionalAuditOwners?: readonly AiAuditOwner[];
   /** その境界が保証する監査粒度。 */
   captureLevel: AiAuditCaptureLevel;
   /** full-observable を証明する deterministic contract test。 */
@@ -147,6 +162,30 @@ export interface AiAuditRendererCallsite {
   dispatchCall: string;
   auditProperty: "pathId" | "auditPathId";
 }
+
+/**
+ * Electron main の書き手（owner `main-agent`）の callsite（MP-3b）。sink は経路の定数を
+ * 1 か所で宣言し、監査の相関（`auditContext.pathId`）にその定数を使う。試験は実ファイルの AST で
+ * 「`pathConstant` が `pathId` の文字列 literal で宣言され、`auditProperty` の property がその
+ * 定数を指す」ことを確かめる（文字列が test にあるだけでは足りない）。
+ */
+export interface AiAuditMainCallsite {
+  pathId: string;
+  owner: AiAuditOwner;
+  sourceRef: string;
+  pathConstant: string;
+  auditProperty: "pathId";
+}
+
+export const AI_AUDIT_MAIN_CALLSITES: readonly AiAuditMainCallsite[] = [
+  {
+    pathId: "chat_agent_main",
+    owner: "main-agent",
+    sourceRef: "electron/main/mastra/agentAuditSink.ts",
+    pathConstant: "MAIN_AGENT_AUDIT_PATH_ID",
+    auditProperty: "pathId",
+  },
+];
 
 export const AI_AUDIT_RENDERER_CALLSITES: readonly AiAuditRendererCallsite[] = [
   {
@@ -501,7 +540,11 @@ const POST_EFFECT_AUDIT_TEST =
   "src-tauri/crates/grimodex-post-effect/src/audit_tests.rs";
 const SEMANTIC_AUDIT_TEST =
   "src-tauri/crates/grimodex-semantic/src/audit_tests.rs";
+const MASTRA_MEMORY_AUDIT_TEST =
+  "src-tauri/crates/grimodex-db/tests/ai_audit.rs";
 const BROWSER_AUDIT_TEST = "src/lib/browser-mock.ai-audit.test.ts";
+const NIR1_LOCAL_AUDIT_TEST =
+  "src-tauri/crates/grimodex-db/src/nir1_local_audit/tests.rs";
 
 /** 生成経路（LLM を実際に叩く層）。n/a が許されない層。 */
 export const GENERATION_LAYERS: AiPathLayer[] = [
@@ -521,6 +564,9 @@ export const AI_PATHS: AiPathEntry[] = [
     layer: "agent",
     transport: "send_agent_message",
     auditOwner: "renderer-agent",
+    // MP-3b：Mastra の turn は Electron main が同じ pathId で監査を書く。tool 0 の閉じた入口で、
+    // gate L が閉の間は書き手は動かない。Native の呼出しは send_agent_message のままなので transport は変えない。
+    additionalAuditOwners: ["main-agent"],
     captureLevel: "full-observable",
     auditTestRef: AGENT_AND_CHAT_AUDIT_TEST,
     auditTestName: "AI audit path: chat_agent_main",
@@ -603,6 +649,51 @@ export const AI_PATHS: AiPathEntry[] = [
     testRef: SINGLE_SHOT_TEST,
     testName: "session_title:",
     note: "本番ビルダー chatApi.buildSessionTitlePrompt + runLiveSingleShot。",
+  },
+  {
+    id: "memory_observer",
+    label: "Mastra memory observer",
+    surface: "Mastra ObservationalMemory observer",
+    layer: "single-shot",
+    transport: "send_chat_message (Mastra memory)",
+    auditOwner: "electron-memory",
+    captureLevel: "full-observable",
+    auditTestRef: MASTRA_MEMORY_AUDIT_TEST,
+    auditTestName: "AI audit path: memory_observer",
+    verifier: "contract",
+    testRef: MASTRA_MEMORY_AUDIT_TEST,
+    testName: "AI audit path: memory_observer",
+    note: "登録のみ。Native はこの pathId の永続 audit begin が無ければ dispatch を拒否する。旗 M が閉じている間は実行しない。",
+  },
+  {
+    id: "memory_reflector",
+    label: "Mastra memory reflector",
+    surface: "Mastra ObservationalMemory reflector",
+    layer: "single-shot",
+    transport: "send_chat_message (Mastra memory)",
+    auditOwner: "electron-memory",
+    captureLevel: "full-observable",
+    auditTestRef: MASTRA_MEMORY_AUDIT_TEST,
+    auditTestName: "AI audit path: memory_reflector",
+    verifier: "contract",
+    testRef: MASTRA_MEMORY_AUDIT_TEST,
+    testName: "AI audit path: memory_reflector",
+    note: "登録のみ。Native はこの pathId の永続 audit begin が無ければ dispatch を拒否する。旗 M が閉じている間は実行しない。",
+  },
+  {
+    id: "memory_title",
+    label: "Mastra memory title",
+    surface: "Mastra memory title generation",
+    layer: "single-shot",
+    transport: "send_chat_message (Mastra memory)",
+    auditOwner: "electron-memory",
+    captureLevel: "full-observable",
+    auditTestRef: MASTRA_MEMORY_AUDIT_TEST,
+    auditTestName: "AI audit path: memory_title",
+    verifier: "contract",
+    testRef: MASTRA_MEMORY_AUDIT_TEST,
+    testName: "AI audit path: memory_title",
+    note: "登録のみ。旗 M が閉じている間は dispatch せず、既存 session_title と二重に送らない。",
   },
   {
     id: "summarization",
@@ -1483,6 +1574,40 @@ export const AI_PATHS: AiPathEntry[] = [
     note: "Grimodex が供給した CLI prompt/model/options と観測 delta は完全保存する。外部 CLI が内部生成する追加 prompt と provider private reasoning は観測不能のため partial とし、外部バイナリ・認証・PATH 依存の実機 smoke gap も明示する。",
   },
 
+  // ── ⑤ Electron の local 生成 route（NIR-1。製品入口 PUB-L は閉じている）──────
+  {
+    id: "nir1_local_generation_writing",
+    label: "local 生成: 本文 Writing（Electron）",
+    surface:
+      "electron/native/grimodex-node nir1_local_generation（DT-5／DD-1 が結線）→ grimodex-db nir1_local_audit",
+    layer: "streaming",
+    transport: "nir1_local_generation_start",
+    auditOwner: "native-nir1-local-generation",
+    captureLevel: "full-observable",
+    auditTestRef: NIR1_LOCAL_AUDIT_TEST,
+    auditTestName: "nir1_local_writing_audit_contract",
+    verifier: "contract",
+    testRef: NIR1_LOCAL_AUDIT_TEST,
+    testName: "nir1_local_writing_audit_contract",
+    note: "Electron の local 生成 route（K5/3、DT-4 の登録）。capability decision：restricted、main が発行した登録済みの caller だけ、接続先は IP literal の loopback route、key は持たない、AI 使用ポリシー（Writing は chat と bodyWrite、Review は chat と analysis）が許可したときだけ送る。製品入口（PUB-L）は閉じており、PUB-L の後でないと製品から到達できない（transport と生成の開始 command は DT-5／DD-1 が足す）。監査は Native の専用 append が start の 3 件と終端を attempt の終端と同じ transaction で書き、汎用の ai_audit_append_batch と Main の IPC 検証は予約 namespace を拒否する。Electron の local route は AI_RUNTIME_ROUTES と同意 registry の対象外。明示の宣言（iron-laws の JSON body receipt）：request.prepared の payload.request.body だけは、D-final の canonical JSON 規則で直列化すると送信した body の bytes と一致する（ほかの event・項目には当てはまらない）。",
+  },
+  {
+    id: "nir1_local_generation_review",
+    label: "local 生成: Review（Electron）",
+    surface:
+      "electron/native/grimodex-node nir1_local_generation（DT-5／DD-1 が結線）→ grimodex-db nir1_local_audit",
+    layer: "streaming",
+    transport: "nir1_local_generation_start",
+    auditOwner: "native-nir1-local-generation",
+    captureLevel: "full-observable",
+    auditTestRef: NIR1_LOCAL_AUDIT_TEST,
+    auditTestName: "nir1_local_review_audit_contract",
+    verifier: "contract",
+    testRef: NIR1_LOCAL_AUDIT_TEST,
+    testName: "nir1_local_review_audit_contract",
+    note: "Electron の local 生成 route（K5/3、DT-4 の登録）。capability decision：restricted、main が発行した登録済みの caller だけ、接続先は IP literal の loopback route、key は持たない、AI 使用ポリシー（Writing は chat と bodyWrite、Review は chat と analysis）が許可したときだけ送る。製品入口（PUB-L）は閉じており、PUB-L の後でないと製品から到達できない（transport と生成の開始 command は DT-5／DD-1 が足す）。監査は Native の専用 append が start の 3 件と終端を attempt の終端と同じ transaction で書き、汎用の ai_audit_append_batch と Main の IPC 検証は予約 namespace を拒否する。Electron の local route は AI_RUNTIME_ROUTES と同意 registry の対象外。明示の宣言（iron-laws の JSON body receipt）：request.prepared の payload.request.body だけは、D-final の canonical JSON 規則で直列化すると送信した body の bytes と一致する（ほかの event・項目には当てはまらない）。",
+  },
+
   // ── ⑥ 埋め込み / 全文検索（LLM 生成ではない）──────────────────────────────
   {
     id: "semantic_search",
@@ -1514,6 +1639,21 @@ export const AI_PATHS: AiPathEntry[] = [
     testRef: SEMANTIC_AUDIT_TEST,
     testName: "AI audit path: semantic_embedding_index",
     note: "自動 background index もper-input session開始後はraw/model-visible text、実際にparseしたtokenizer.jsonのbyte SHA、model fingerprint、成功/失敗/中止をinference単位で保存する。cold artifact loadがsession開始前に失敗したchunkはtokenization/ONNXへ到達せずモデル利用もない一方、試行された高位operationのper-input lifecycleはledgerに残らない。realized token IDs、special-token展開、truncation後token列は保持せず、生vectorもdimension+SHA表現のため partial-observable。",
+  },
+  {
+    id: "memory_embedding",
+    label: "Mastra memory local embedding",
+    surface: "Mastra memory embedding (local ONNX)",
+    layer: "embedding",
+    transport: "memory_embedding (local ONNX)",
+    auditOwner: "native-semantic",
+    captureLevel: "partial-observable",
+    auditTestRef: MASTRA_MEMORY_AUDIT_TEST,
+    auditTestName: "AI audit path: memory_embedding",
+    verifier: "contract",
+    testRef: MASTRA_MEMORY_AUDIT_TEST,
+    testName: "AI audit path: memory_embedding",
+    note: "ローカル ONNX 推論。登録のみで任意 text の N-API は未実装。Native は永続 audit begin が無ければ dispatch を拒否する。",
   },
   {
     id: "semantic_reranker",

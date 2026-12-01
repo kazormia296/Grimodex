@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "cases": [
+    { "id": "japanese", "input": "円明", "expected": "円明" },
+    { "id": "ascii-uppercase", "input": "ALICE", "expected": "alice" },
+    { "id": "ascii-mixed-case", "input": "McDONALD-42", "expected": "mcdonald-42" },
+    { "id": "fullwidth-latin", "input": "ＡＢＣ", "expected": "ＡＢＣ" },
+    { "id": "nfc-accent", "input": "é", "expected": "é" },
+    { "id": "nfc-kana", "input": "ガ", "expected": "ガ" },
+    { "id": "trim-ascii-space", "input": "  Alice  ", "expected": "alice" },
+    { "id": "trim-ideographic-space", "input": "　Bob　", "expected": "bob" },
+    { "id": "trim-bom", "input": "﻿Carol﻿", "expected": "carol" },
+    { "id": "next-line-is-not-trimmed", "input": "Dora", "expected": "dora" },
+    { "id": "trim-no-break-space", "input": " Eve ", "expected": "eve" },
+    { "id": "trim-line-feed", "input": "\nFrank\n", "expected": "frank" },
+    { "id": "trim-crlf", "input": "\r\nGrace\r\n", "expected": "grace" },
+    { "id": "trim-tab", "input": "\tHeidi\t", "expected": "heidi" },
+    { "id": "preserve-internal-space", "input": "Ada Lovelace", "expected": "ada lovelace" },
+    { "id": "preserve-internal-tab", "input": "Ada\tLovelace", "expected": "ada\tlovelace" },
+    { "id": "preserve-internal-line-feed", "input": "Ada\nLovelace", "expected": "ada\nlovelace" },
+    { "id": "non-ascii-uppercase-unchanged", "input": "İstanbul", "expected": "İstanbul" },
+    { "id": "dotless-i-unchanged", "input": "Istanbul ı", "expected": "istanbul ı" },
+    { "id": "trim-line-separator", "input": " Judy ", "expected": "judy" },
+    { "id": "trim-ogham-space", "input": " Mallory ", "expected": "mallory" },
+    { "id": "preserve-zero-width-space", "input": "​Niaj​", "expected": "​niaj​" },
+    { "id": "empty", "input": "", "expected": "" },
+    { "id": "only-trimmable-whitespace", "input": "　\t\n ", "expected": "" }
+  ]
+}

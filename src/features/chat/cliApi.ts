@@ -26,11 +26,19 @@ import {
   beforeIpcDispatchDetails,
   nativeAiAuditContext,
   type AiAuditTransportContext,
+  profileActivationStopAuditMetadata,
 } from "@/features/ai-audit/transportContext";
 import type {
   AiAuditExecutionHandle,
   AiAuditRequestSnapshot,
 } from "@/features/ai-audit/types";
+
+import {
+  createTransportExecution,
+  type CancellationDelivery,
+  type StreamCallbacks,
+  type TransportExecutionHandle,
+} from "./transportExecutionHandle";
 
 interface StreamChunkPayload {
   streamId: string;
@@ -55,16 +63,7 @@ interface StreamAbortReceipt {
   transportTerminationObserved: boolean;
 }
 
-export interface CliStreamCallbacks {
-  onTextDelta: (delta: string) => void;
-  onThinkingDelta: (delta: string) => void;
-  onDone: (info: {
-    stopReason: string;
-    inputTokens?: number;
-    outputTokens?: number;
-  }) => void;
-  onError: (message: string) => void;
-}
+export type CliStreamCallbacks = StreamCallbacks;
 
 export interface CliChatPayload {
   cli: CliKind;
@@ -95,14 +94,14 @@ export function cliAuditRequest(
 
 /**
  * CLI subprocess を起動して stream-chunk / stream-done イベントを発火させる。
- * 戻り値はリスナー解除用の cleanup 関数。
+ * 監査は配信の購読者から切り離し、終端まで受け取る。
  */
-export async function sendCliChatStream(
+async function openCliChatStream(
   payload: CliChatPayload,
   auditContext: AiAuditTransportContext,
   callbacks: CliStreamCallbacks,
   preparedAudit?: AiAuditExecutionHandle,
-): Promise<() => void> {
+) {
   const audit =
     preparedAudit ??
     (await beginAiAuditExecution({
@@ -118,20 +117,13 @@ export async function sendCliChatStream(
       ],
     }));
   const streamId = audit.executionId;
-  let errorDelivered = false;
-  const reportError = (message: string): void => {
-    if (errorDelivered) return;
-    errorDelivered = true;
-    callbacks.onError(message);
-  };
   // CLI 専用のイベント名空間 (cli:stream-*) を使う。
   // HTTP 系チャット (chat:stream-*) と inline AI が同じバスを使っているため、
   // CLI も同じイベント名にすると複数ストリーム同時走行時に混信する。
   let text = "";
   let thinking = "";
   let transportTerminal = false;
-  let uiActive = true;
-  let cleanupRequested = false;
+  let cancellation: CancellationDelivery | undefined;
   let abortCommand: Promise<StreamAbortReceipt> | null = null;
   let streamSequence = 0;
   const unlisteners: Array<() => void> = [];
@@ -142,10 +134,17 @@ export async function sendCliChatStream(
     abortCommand ??= abortCliChatStream(streamId);
     return abortCommand;
   };
+  const execution = createTransportExecution(
+    streamId,
+    callbacks,
+    (delivery) => {
+      if (transportTerminal || cancellation) return;
+      cancellation = delivery;
+      void requestAbort();
+    },
+  );
   const reportAuditFailure = (error: unknown): void => {
-    const deliverToUi = uiActive;
     transportTerminal = true;
-    uiActive = false;
     releaseListeners();
     void requestAbort();
     void attemptAiAuditPersistenceFailureTerminal(audit, {
@@ -157,11 +156,11 @@ export async function sendCliChatStream(
         terminalRecoveryBypassedFailedQueue: true,
       },
     });
-    if (deliverToUi) {
-      reportError(
-        `AI audit persistence failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
+    const message = `AI audit persistence failed: ${error instanceof Error ? error.message : String(error)}`;
+    execution.finish(
+      { status: "failed", source: "audit", message },
+      execution.delivery((subscriber) => subscriber.onError(message)),
+    );
   };
   const auditQueue = createOrderedStreamAuditBatchQueue<AiAuditPartialInput>({
     persistBatch: (items) => recordAiAuditPartials(audit, items),
@@ -171,7 +170,10 @@ export async function sendCliChatStream(
     unlisteners.push(
       await listen<StreamChunkPayload>("cli:stream-chunk", (p) => {
         if (transportTerminal || p.streamId !== streamId) return;
-        const deliverToUi = uiActive;
+        const notify = execution.delivery((subscriber) => {
+          if (p.block_type === "thinking") subscriber.onThinkingDelta(p.delta);
+          else subscriber.onTextDelta(p.delta);
+        });
         streamSequence += 1;
         const sequence = streamSequence;
         if (p.block_type === "thinking") {
@@ -188,14 +190,7 @@ export async function sendCliChatStream(
               delta: p.delta,
             },
           },
-          () => {
-            if (!deliverToUi || !uiActive) return;
-            if (p.block_type === "thinking") {
-              callbacks.onThinkingDelta(p.delta);
-            } else {
-              callbacks.onTextDelta(p.delta);
-            }
-          },
+          notify,
         );
       }),
     );
@@ -203,10 +198,17 @@ export async function sendCliChatStream(
       await listen<StreamDonePayload>("cli:stream-done", (p) => {
         if (transportTerminal || p.streamId !== streamId) return;
         transportTerminal = true;
-        const deliverToUi = uiActive;
+        const info = Object.freeze({
+          stopReason: p.stop_reason,
+          inputTokens: p.input_tokens,
+          outputTokens: p.output_tokens,
+        });
+        const notify = execution.delivery((subscriber) =>
+          subscriber.onDone(info),
+        );
         auditQueue.close(
           async () => {
-            const abortReceipt = cleanupRequested
+            const abortReceipt = cancellation
               ? await requestAbort()
               : {
                   abortCommandAcknowledged: false,
@@ -217,16 +219,15 @@ export async function sendCliChatStream(
                 reason: "stopped",
                 partialResponse: { text, thinking },
                 metadata: {
-                  transportAbortRequested: cleanupRequested,
+                  transportAbortRequested: cancellation !== undefined,
                   abortCommandAcknowledged:
                     abortReceipt.abortCommandAcknowledged,
                   transportTerminationObserved: true,
                   providerAbortReceiptObserved: false,
-                  ...(cleanupRequested
+                  ...(cancellation
                     ? {
-                        uiDeliveryEnded: true,
+                        ...cancellation,
                         auditObservationContinuedUntilTransportTerminal: true,
-                        cleanupReturnedBeforeTerminalAuditDurable: true,
                         hardProcessKillMayLeaveDispatchedWithoutTerminal: true,
                       }
                     : {}),
@@ -243,16 +244,15 @@ export async function sendCliChatStream(
               },
               metadata: {
                 externalRuntimeInternalPromptObserved: false,
-                ...(cleanupRequested
+                ...(cancellation
                   ? {
                       transportAbortRequested: true,
                       abortCommandAcknowledged:
                         abortReceipt.abortCommandAcknowledged,
                       transportTerminationObserved: true,
                       providerAbortReceiptObserved: false,
-                      uiDeliveryEnded: true,
+                      ...cancellation,
                       auditObservationContinuedUntilTransportTerminal: true,
-                      cleanupReturnedBeforeTerminalAuditDurable: true,
                       abortRacedWithProviderCompletion: true,
                     }
                   : {}),
@@ -261,13 +261,15 @@ export async function sendCliChatStream(
           },
           () => {
             releaseListeners();
-            if (deliverToUi && uiActive) {
-              callbacks.onDone({
-                stopReason: p.stop_reason,
-                inputTokens: p.input_tokens,
-                outputTokens: p.output_tokens,
-              });
-            }
+            execution.finish(
+              {
+                status: info.stopReason === "stopped" ? "stopped" : "completed",
+                info,
+                text,
+                thinking,
+              },
+              notify,
+            );
           },
         );
       }),
@@ -276,10 +278,12 @@ export async function sendCliChatStream(
       await listen<StreamErrorPayload>("cli:stream-error", (p) => {
         if (transportTerminal || p.streamId !== streamId) return;
         transportTerminal = true;
-        const deliverToUi = uiActive;
+        const notify = execution.delivery((subscriber) =>
+          subscriber.onError(p.message),
+        );
         auditQueue.close(
           async () => {
-            const abortReceipt = cleanupRequested ? await requestAbort() : null;
+            const abortReceipt = cancellation ? await requestAbort() : null;
             await failAiAuditExecution(audit, {
               error: { name: "CliRuntimeError", message: p.message },
               partialResponse: { text, thinking },
@@ -292,18 +296,22 @@ export async function sendCliChatStream(
                         abortReceipt.abortCommandAcknowledged,
                       transportTerminationObserved: true,
                       providerAbortReceiptObserved: false,
-                      uiDeliveryEnded: true,
+                      ...cancellation,
                       auditObservationContinuedUntilTransportTerminal: true,
-                      cleanupReturnedBeforeTerminalAuditDurable: true,
                       abortRacedWithProviderFailure: true,
                     }
                   : {}),
+                // L-6 (DR-DA2-35): Main's synthesized stage-2 terminal.
+                ...profileActivationStopAuditMetadata(p.message),
               },
             });
           },
           () => {
             releaseListeners();
-            if (deliverToUi && uiActive) reportError(p.message);
+            execution.finish(
+              { status: "failed", source: "transport", message: p.message },
+              notify,
+            );
           },
         );
       }),
@@ -325,13 +333,6 @@ export async function sendCliChatStream(
     unlisteners.forEach((unlisten) => unlisten());
     throw error;
   }
-  const cleanup = () => {
-    if (!uiActive && cleanupRequested) return;
-    uiActive = false;
-    if (transportTerminal) return;
-    cleanupRequested = true;
-    void requestAbort();
-  };
 
   invoke<void>("send_cli_chat_stream", {
     payload,
@@ -341,9 +342,10 @@ export async function sendCliChatStream(
     if (transportTerminal) return;
     transportTerminal = true;
     const msg = e instanceof Error ? e.message : String(e);
+    const notify = execution.delivery((subscriber) => subscriber.onError(msg));
     auditQueue.close(
       async () => {
-        const abortReceipt = cleanupRequested ? await requestAbort() : null;
+        const abortReceipt = cancellation ? await requestAbort() : null;
         await failAiAuditExecution(audit, {
           error: auditErrorSnapshot(e),
           partialResponse: { text, thinking },
@@ -357,9 +359,8 @@ export async function sendCliChatStream(
                   transportTerminationObserved:
                     abortReceipt.transportTerminationObserved,
                   providerAbortReceiptObserved: false,
-                  uiDeliveryEnded: true,
+                  ...cancellation,
                   auditObservationContinuedUntilTransportTerminal: true,
-                  cleanupReturnedBeforeTerminalAuditDurable: true,
                 }
               : {}),
           },
@@ -367,12 +368,27 @@ export async function sendCliChatStream(
       },
       () => {
         releaseListeners();
-        if (uiActive) reportError(msg);
+        execution.finish(
+          { status: "failed", source: "transport", message: msg },
+          notify,
+        );
       },
     );
   });
 
-  return cleanup;
+  return execution;
+}
+
+export async function startCliChatStream(
+  ...args: Parameters<typeof openCliChatStream>
+): Promise<TransportExecutionHandle> {
+  return (await openCliChatStream(...args)).handle;
+}
+
+export async function sendCliChatStream(
+  ...args: Parameters<typeof startCliChatStream>
+): Promise<() => void> {
+  return (await openCliChatStream(...args)).legacyCleanup;
 }
 
 /** 進行中の CLI ストリームを abort する */

@@ -1,13 +1,14 @@
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import type { Editor } from "@tiptap/core";
+import { isEditorLockedByInlineAiPeer } from "./inlineAiPeerGuard";
 import { useInlineAiStore } from "./inlineAiStore";
 
 export const inlineAiDiffKey = new PluginKey<DecorationSet>("inlineAiDiff");
 
 /**
- * グローバル単一 store を複数エディタが共有するとき、このプラグインの装飾と
- * 入力ガードを「生成を所有するエディタ」以外で黙らせる。owner 未指定、または
+ * グローバル単一 store を複数エディタが共有するとき、装飾は所有者にだけ描く。
+ * owner 未指定、または
  * store.activeEditor 未設定 (旧経路) のときはゲートしない。
  */
 function isForeignEditor(ownerEditor: Editor | undefined): boolean {
@@ -25,7 +26,8 @@ function isForeignEditor(ownerEditor: Editor | undefined): boolean {
  *
  * @param ownerEditor このプラグインを載せるエディタ。複数エディタが同じ
  *   グローバル store を共有する場合 (linear / split view)、生成中でない側で
- *   他人のセッションの装飾を描いたり入力を握りつぶしたりしないために渡す。
+ *   他人のセッションの装飾を描かないため、また違う本文の入力を握りつぶさない
+ *   ために渡す。
  */
 export function createInlineAIDiffPlugin(ownerEditor?: Editor): Plugin {
   return new Plugin({
@@ -109,6 +111,13 @@ export function createInlineAIDiffPlugin(ownerEditor?: Editor): Plugin {
      *
      * accept/reject は先に reset()→idle してから tr を投げるので status!==pending と
      * なり、この関数の先頭で素通りする。
+     *
+     * 持ち主でないエディタ: 持ち主と**同じ本文**を開いている間 (分割表示のもう
+     * 片側) は読むだけにする。通すと、持ち主の次の保存がその入力を上書きする。
+     * 通すのは、外からの反映 (preventUpdate の setContent)、履歴に残さない
+     * プログラム的な挿入、伏線の版の更新だけ。履歴に残さない利用者起点の入口
+     * (Beat の生成・配置、並べ替え) は呼び手が isEditorLockedByInlineAiPeer で
+     * 止める。違う本文のエディタ (linear の隣の場面など) は止めない。
      */
     filterTransaction(tr) {
       const aiState = useInlineAiStore.getState();
@@ -119,10 +128,17 @@ export function createInlineAIDiffPlugin(ownerEditor?: Editor): Plugin {
       ) {
         return true;
       }
-      // ペンディングなのが「別エディタ」なら、このエディタの入力は握りつぶさない
-      // (リニアで隣のシーンへのタイプがサイレントに落ちるのを防ぐ)。
-      if (isForeignEditor(ownerEditor)) return true;
       if (!tr.docChanged) return true;
+      if (isForeignEditor(ownerEditor)) {
+        // 違う本文の画面の入力は握りつぶさない
+        // (リニアで隣のシーンへのタイプがサイレントに落ちるのを防ぐ)。
+        if (!isEditorLockedByInlineAiPeer(ownerEditor, aiState)) return true;
+        return (
+          tr.getMeta("addToHistory") === false ||
+          tr.getMeta("preventUpdate") === true ||
+          tr.getMeta("foreshadowVersionRefresh") === true
+        );
+      }
       if (tr.getMeta("inlineAiInsert") === true) return true;
       if (tr.getMeta("addToHistory") === false) return true;
       return false;

@@ -205,7 +205,7 @@ fn rebuild_rechecks_graph_growth_after_the_d1_snapshot() -> Result<()> {
         std::fs::create_dir(&root)?;
         let path = root.join("workspace.db");
         crate::test_support::current_schema_memory()?.with_conn(|conn| {
-            conn.backup("main", &path, None)?;
+            conn.backup("main", &path, None::<fn(rusqlite::backup::Progress)>)?;
             Ok(())
         })?;
         let db = crate::Database::new(&path)?;
@@ -220,9 +220,9 @@ fn rebuild_rechecks_graph_growth_after_the_d1_snapshot() -> Result<()> {
         let runtime = NirChronicleIndexRuntime::new(&db, 1);
         let snapshot =
             db.with_read_transaction(|conn| prepare_graph_index_build(conn, &runtime, "p"))?;
-        db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            publish_nir1_entity_relation_index_in_tx(&tx, &runtime, snapshot)?;
+        db.with_conn_mut(|conn| {
+            let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
+            publish_nir1_entity_relation_index_in_tx(&mut tx, &runtime, snapshot)?;
             tx.commit()?;
             Ok(())
         })?;
@@ -323,9 +323,9 @@ fn source_byte_boundary_and_roster_projection_guard_preserve_prior_generation() 
         );
         prepare_graph_index_build(conn, &runtime, project)
     })?;
-    let binding = db.with_conn(|conn| {
-        let tx = conn.unchecked_transaction()?;
-        let binding = publish_nir1_entity_relation_index_in_tx(&tx, &runtime, snapshot)?;
+    let binding = db.with_conn_mut(|conn| {
+        let mut tx = crate::scoped_tx::ScopedTransaction::begin(conn)?;
+        let binding = publish_nir1_entity_relation_index_in_tx(&mut tx, &runtime, snapshot)?;
         tx.commit()?;
         Ok(binding)
     })?;
@@ -333,7 +333,7 @@ fn source_byte_boundary_and_roster_projection_guard_preserve_prior_generation() 
         let id: String = conn.query_row("SELECT r.id FROM narrative_proposal_revisions r
             JOIN narrative_proposals p ON p.id=r.proposal_id JOIN narrative_proposal_sets s ON s.id=p.proposal_set_id
             WHERE s.run_id='nir1-capacity-qualified-run' LIMIT 1", [], |row| row.get(0))?;
-        let (mut revision, decision) = read_nir1_entity_relation_revision_current_for_graph_index(conn, project, &id)?.expect("qualified Native A2 revision");
+        let (mut revision, decision) = read_nir1_entity_relation_revision_current_for_graph_index(conn, project, &id, None)?.expect("qualified Native A2 revision");
         let mut used = SourceCapacity::default();
         admit_roster_bytes(&mut used, &revision, &decision)?;
         // Exercise the projection's own independent limit, without pretending

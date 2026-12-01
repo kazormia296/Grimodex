@@ -4,19 +4,33 @@
 //! mutable head. It reads one SQLite snapshot, derives the live Scene list in
 //! persisted Reading DFS order, and delegates the three typed axis projections
 //! and aggregate revision token to Core.
+//!
+//! The token deliberately does not fold in `tree_nodes.version` or
+//! `tree_nodes.updated_at` (ADR009: titles, bodies and display labels, and
+//! operations on empty folders and notes, never advance this Source). The live
+//! Scene order and Story keys come from the base projection; monotonicity comes
+//! from the per-Scene Scope binding generation, which a writer that changes
+//! where live Scenes sit advances in the same transaction (a Scene patch
+//! refreshes its own binding, a folder `parentId`/`sortOrder`/`archivedAt`
+//! change refreshes every live Scene below it).
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+
+use std::collections::BTreeMap;
 
 use grimodex_core::narrative_project_scope_authority::{
     build_narrative_project_scope_authority_v1, NarrativeProjectScopeAuthoritySceneInputV1,
     NarrativeProjectScopeAuthorityV1,
 };
+use grimodex_core::narrative_scene_scope::NarrativeSceneScopeBindingV1;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde_json::json;
+
+use super::scene_scope::{ProjectSceneIds, SceneOwnership};
 
 const PROJECT_SCOPE_AUTHORITY_SOURCE_PREFIX: &str = "project:scope-authority:";
-const PROJECT_SCOPE_AUTHORITY_SNAPSHOT: &str = "narrative_project_scope_authority_snapshot";
+pub(crate) const PROJECT_SCOPE_AUTHORITY_SNAPSHOT: &str =
+    "narrative_project_scope_authority_snapshot";
 
 #[derive(Debug)]
 struct PersistedProjectTreeNode {
@@ -25,9 +39,6 @@ struct PersistedProjectTreeNode {
     node_type: String,
     sort_order: String,
     story_time_order: Option<String>,
-    archived_at: Option<String>,
-    version: i64,
-    updated_at: String,
     archived: bool,
 }
 
@@ -185,36 +196,45 @@ fn derive_live_scene_projection(
     Ok(scenes)
 }
 
-fn canonical_tree_source_generation(
-    project_id: &str,
-    nodes: &[PersistedProjectTreeNode],
-) -> anyhow::Result<String> {
-    let rows = nodes
-        .iter()
-        .map(|node| {
-            json!({
-                "id": node.id,
-                "parentId": node.parent_id,
-                "nodeType": node.node_type,
-                "sortOrder": node.sort_order,
-                "storyTimeOrder": node.story_time_order,
-                "archivedAt": node.archived_at,
-                "version": node.version,
-                "updatedAt": node.updated_at,
-            })
-        })
-        .collect::<Vec<_>>();
-    Ok(grimodex_core::canonical_json_digest(&json!({
-        "contractId": "narrative-tree-source-generation/1",
-        "projectId": project_id,
-        "nodes": rows,
-    }))?)
+/// The live Scope authority and, from the same read, the validated binding of
+/// every Scene (see [`load_live_project_scope_authority_with_scene_bindings`]).
+pub(crate) struct LiveProjectScopeRead {
+    pub(crate) authority: NarrativeProjectScopeAuthorityV1,
+    pub(crate) scene_bindings: BTreeMap<String, NarrativeSceneScopeBindingV1>,
+}
+
+/// Which `sceneOwned` rule the extension read runs under: the Scene-id set of
+/// the nodes this read just loaded (production), or, in tests, the join of
+/// `tree_nodes` the extension used before DR-CQA-6.
+#[derive(Clone, Copy)]
+enum ExtensionOwnership {
+    SceneIds,
+    #[cfg(test)]
+    LegacyJoin,
+}
+
+/// The Scene nodes' ids of `nodes`, moved out of them: a Scene node's id is
+/// reused and every other field of every node is freed here, so the set adds
+/// one `Vec` to what the tree read held (DR-CQA-6).
+fn scene_ids_of(nodes: &[PersistedProjectTreeNode]) -> ProjectSceneIds {
+    ProjectSceneIds::from_unsorted(
+        nodes
+            .iter()
+            .filter(|node| node.node_type == "scene")
+            .map(|node| node.id.as_str()),
+    )
 }
 
 fn load_live_project_scope_authority_in_snapshot(
     conn: &Connection,
     project_id: &str,
-) -> anyhow::Result<NarrativeProjectScopeAuthorityV1> {
+    collect_scene_bindings: bool,
+    ownership: ExtensionOwnership,
+) -> anyhow::Result<LiveProjectScopeRead> {
+    #[cfg(test)]
+    super::nir1_capacity::project_read_probe::record(
+        super::nir1_capacity::project_read_probe::Read::AuthorityTree,
+    );
     let project_exists = conn
         .query_row(
             "SELECT 1 FROM projects WHERE id = ?1",
@@ -229,8 +249,7 @@ fn load_live_project_scope_authority_in_snapshot(
     );
 
     let mut statement = conn.prepare(
-        "SELECT id, parent_id, node_type, sort_order, story_time_order,
-                archived_at, version, updated_at
+        "SELECT id, parent_id, node_type, sort_order, story_time_order, archived_at
            FROM tree_nodes
           WHERE project_id = ?1
           ORDER BY id",
@@ -243,26 +262,37 @@ fn load_live_project_scope_authority_in_snapshot(
                 node_type: row.get(2)?,
                 sort_order: row.get(3)?,
                 story_time_order: row.get(4)?,
-                archived_at: row.get(5)?,
-                version: row.get(6)?,
-                updated_at: row.get(7)?,
                 archived: row.get::<_, Option<String>>(5)?.is_some(),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let tree_source_generation = canonical_tree_source_generation(project_id, &nodes)?;
     let scenes = derive_live_scene_projection(&nodes)?;
+    // The tree rows and the scene inputs are not read again; release them
+    // before the extension digest so they are not live at the peak (DR-GRW-5).
+    // What the extension needs of the tree, which ids are the project's
+    // Scenes, stays as one packed copy (DR-CQA-6); the rows are freed.
+    let scene_ids = scene_ids_of(&nodes);
+    drop(nodes);
     let mut authority = build_narrative_project_scope_authority_v1(project_id, &scenes)?;
-    if let Some(extension_digest) =
-        super::scope_extension_digest(conn, project_id, &tree_source_generation)?
-    {
-        authority.source.revision_token =
-            grimodex_core::canonical_json_digest(&serde_json::json!({
-                "baseRevisionToken": authority.source.revision_token,
-                "sceneScopeExtensionDigest": extension_digest,
-            }))?;
-    }
-    Ok(authority)
+    drop(scenes);
+    let extension = super::scene_scope::read_scope_extension(
+        conn,
+        project_id,
+        collect_scene_bindings,
+        match ownership {
+            ExtensionOwnership::SceneIds => SceneOwnership::Set(&scene_ids),
+            #[cfg(test)]
+            ExtensionOwnership::LegacyJoin => SceneOwnership::LegacyJoin,
+        },
+    )?;
+    authority.source.revision_token = grimodex_core::canonical_json_digest(&serde_json::json!({
+        "baseRevisionToken": authority.source.revision_token,
+        "sceneScopeExtensionDigest": extension.digest,
+    }))?;
+    Ok(LiveProjectScopeRead {
+        authority,
+        scene_bindings: extension.scene_bindings,
+    })
 }
 
 pub(crate) fn load_live_project_scope_authority(
@@ -270,6 +300,59 @@ pub(crate) fn load_live_project_scope_authority(
     project_id: &str,
     source_key: &str,
 ) -> anyhow::Result<NarrativeProjectScopeAuthorityV1> {
+    Ok(load_live_project_scope_read(
+        conn,
+        project_id,
+        source_key,
+        false,
+        ExtensionOwnership::SceneIds,
+    )?
+    .authority)
+}
+
+/// [`load_live_project_scope_authority`] that also returns the Scene bindings
+/// its extension digest validated, so the several Scenes' bindings one read
+/// snapshot needs are read once with the authority and not Scene by Scene.
+pub(crate) fn load_live_project_scope_authority_with_scene_bindings(
+    conn: &Connection,
+    project_id: &str,
+    source_key: &str,
+) -> anyhow::Result<LiveProjectScopeRead> {
+    load_live_project_scope_read(
+        conn,
+        project_id,
+        source_key,
+        true,
+        ExtensionOwnership::SceneIds,
+    )
+}
+
+/// [`load_live_project_scope_authority_with_scene_bindings`] with the extension
+/// deciding `sceneOwned` by the join it used before DR-CQA-6. Tests only: the
+/// oracle the production read is checked against.
+#[cfg(test)]
+pub(crate) fn load_live_project_scope_authority_with_legacy_join(
+    conn: &Connection,
+    project_id: &str,
+    source_key: &str,
+    collect_scene_bindings: bool,
+) -> anyhow::Result<LiveProjectScopeRead> {
+    load_live_project_scope_read(
+        conn,
+        project_id,
+        source_key,
+        collect_scene_bindings,
+        ExtensionOwnership::LegacyJoin,
+    )
+}
+
+fn load_live_project_scope_read(
+    conn: &Connection,
+    project_id: &str,
+    source_key: &str,
+    collect_scene_bindings: bool,
+    ownership: ExtensionOwnership,
+) -> anyhow::Result<LiveProjectScopeRead> {
     anyhow::ensure!(
         !project_id.is_empty() && project_id.trim() == project_id,
         "NEX_SOURCE_PROJECT_INVALID: projectId must be trimmed and non-empty"
@@ -288,11 +371,16 @@ pub(crate) fn load_live_project_scope_authority(
     );
 
     conn.execute_batch(&format!("SAVEPOINT {PROJECT_SCOPE_AUTHORITY_SNAPSHOT}"))?;
-    let result = load_live_project_scope_authority_in_snapshot(conn, project_id);
+    let result = load_live_project_scope_authority_in_snapshot(
+        conn,
+        project_id,
+        collect_scene_bindings,
+        ownership,
+    );
     match result {
-        Ok(authority) => {
+        Ok(read) => {
             conn.execute_batch(&format!("RELEASE {PROJECT_SCOPE_AUTHORITY_SNAPSHOT}"))?;
-            Ok(authority)
+            Ok(read)
         }
         Err(error) => {
             let _ = conn.execute_batch(&format!(
@@ -302,3 +390,6 @@ pub(crate) fn load_live_project_scope_authority(
         }
     }
 }
+
+#[cfg(test)]
+mod reading_order_tests;

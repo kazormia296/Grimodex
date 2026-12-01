@@ -1,3 +1,4 @@
+import { CHRONICLE_EVENT_DATE_REQUIRED } from "@/../electron/shared/chronicleEventDate";
 import { countTokens } from "../contextBuilder";
 import {
   agentCreateEvent,
@@ -11,15 +12,18 @@ import {
   type AgentEventCreateInput,
   type TrackedWriteOpts,
 } from "@/features/agent-writes/event";
-import { EVENT_KINDS, EVENT_GRANULARITIES } from "@/db/schema";
-import type { EventKind, EventGranularity } from "@/db/schema";
+import { toolFailureScreenText } from "./toolFailureScreenText";
+import { UNSUPPORTED_EVENT_SECRET_ERROR } from "./toolWriteInputError";
+import {
+  EVENT_KINDS,
+  EVENT_GRANULARITIES,
+  EVENT_PRECISIONS,
+} from "@/db/schema";
+import type { EventKind, EventGranularity, EventPrecision } from "@/db/schema";
 import { useTreeStore } from "@/features/tree/treeStore";
-import { isEventHiddenFromAi } from "@/features/chronicle/chronicleSecrecy";
 import type { EventRow } from "@/features/chronicle/api";
 import {
   getSharedEvents,
-  getSharedSceneEvents,
-  getSharedReadingOrder,
   invalidateChronicleToolCache,
 } from "./chronicleToolCache";
 import type { ToolResult } from "./agentTypes";
@@ -50,13 +54,18 @@ const ok = (name: string, content: unknown, summary: string): ToolReturn => ({
   summary,
   tokensUsed: countTokens(JSON.stringify(content)),
 });
-const fail = (name: string, msg: string): ToolReturn => ({
+const fail = (name: string, msg: string, screen = msg): ToolReturn => ({
   name,
   content: null,
-  summary: msg,
+  summary: screen,
   tokensUsed: 0,
   error: msg,
 });
+/** 例外で失敗した書き込み。方針の壊れた値と未読込では画面の行の文を替える。 */
+const failFrom = (name: string, e: unknown): ToolReturn => {
+  const msg = e instanceof Error ? e.message : String(e);
+  return fail(name, msg, toolFailureScreenText(e, msg));
+};
 
 const str = (v: unknown): string => String(v ?? "").trim();
 function strArray(v: unknown): string[] {
@@ -65,28 +74,12 @@ function strArray(v: unknown): string[] {
 function optNum(v: unknown): number | null {
   return typeof v === "number" ? v : null;
 }
-/**
- * AI 秘匿: 既存 event への write-by-id ゲート（spec §2.4.4）。現在シーン(activeSceneId)
- * で hidden な secret event、または存在しない event を区別せず false にし、呼び出し側は
- * generic not found を返す（存在 oracle 化／秘匿内容の漏洩を防ぐ）。create は対象外。
- */
+/** 現在の project にある出来事なら対象。別 project・存在しない id は見つからない。 */
 async function visibleEventForWrite(eventId: string): Promise<EventRow | null> {
   const projectId = useTreeStore.getState().projectId;
   if (!projectId) return null;
   const events = await getSharedEvents(projectId);
-  const ev = events.find((e) => e.id === eventId);
-  if (!ev) return null;
-  if (!ev.secret) return ev;
-  const readingOrder = getSharedReadingOrder(useTreeStore.getState().nodes);
-  const currentSceneId = useTreeStore.getState().activeSceneId ?? "";
-  // 全件共有キャッシュを使う（判定側が eventId で絞るため結果は filter 版と同一）。
-  const sceneEvents = await getSharedSceneEvents(projectId);
-  return isEventHiddenFromAi(ev, currentSceneId, {
-    readingOrder,
-    sceneEvents,
-  })
-    ? null
-    : ev;
+  return events.find((event) => event.id === eventId) ?? null;
 }
 
 async function isEventVisibleForWrite(eventId: string): Promise<boolean> {
@@ -109,6 +102,12 @@ function coerceGranularity(v: unknown): EventGranularity | undefined {
     ? (s as EventGranularity)
     : undefined;
 }
+function coercePrecision(v: unknown): EventPrecision | undefined {
+  const s = str(v);
+  return (EVENT_PRECISIONS as readonly string[]).includes(s)
+    ? (s as EventPrecision)
+    : undefined;
+}
 
 /** 作中年表に出来事を作成（tracked-write・undo 可）。 */
 export async function createEventTool(
@@ -116,8 +115,30 @@ export async function createEventTool(
   requestId?: string,
   authorization?: import("./agentTypes").AgentToolAuthorization,
 ): Promise<ToolReturn> {
+  if (Object.hasOwn(params, "secret") && params["secret"] !== false) {
+    return fail("create_event", UNSUPPORTED_EVENT_SECRET_ERROR);
+  }
   const title = str(params["title"]);
   if (!title) return fail("create_event", "title is required");
+  if (
+    typeof params["startTime"] !== "number" ||
+    !Number.isFinite(params["startTime"])
+  ) {
+    return fail("create_event", CHRONICLE_EVENT_DATE_REQUIRED);
+  }
+  const precision = coercePrecision(params["precision"]);
+  if (!precision) {
+    return fail(
+      "create_event",
+      "precision is required and must be one of: exact, approx, unknown",
+    );
+  }
+  if (params["startGranularity"] !== undefined) {
+    const granularity = coerceGranularity(params["startGranularity"]);
+    if (!granularity || granularity === "none") {
+      return fail("create_event", CHRONICLE_EVENT_DATE_REQUIRED);
+    }
+  }
   if (!requestId?.trim()) {
     return fail("create_event", "request identity is required");
   }
@@ -134,13 +155,13 @@ export async function createEventTool(
       locationCodexId: params["locationCodexId"]
         ? str(params["locationCodexId"])
         : null,
-      startTime: optNum(params["startTime"]),
+      startTime: params["startTime"],
       endTime: optNum(params["endTime"]),
       startMinute: optNum(params["startMinute"]),
       endMinute: optNum(params["endMinute"]),
       startGranularity: coerceGranularity(params["startGranularity"]),
       endGranularity: coerceGranularity(params["endGranularity"]),
-      secret: params["secret"] === true,
+      precision,
       // 空白のみ入力も null（自動導出）へ正規化（TS 層で契約を明示）。
       revealSceneId: str(params["revealSceneId"]) || null,
       participantCodexIds: strArray(params["participantCodexIds"]),
@@ -158,7 +179,7 @@ export async function createEventTool(
       `Created event '${ev.title}'`,
     );
   } catch (e) {
-    return fail("create_event", e instanceof Error ? e.message : String(e));
+    return failFrom("create_event", e);
   } finally {
     // write 後はターン内共有キャッシュを必ず破棄（stale 読み防止）。
     invalidateChronicleToolCache();
@@ -171,8 +192,34 @@ export async function updateEventTool(
   requestId?: string,
   authorization?: import("./agentTypes").AgentToolAuthorization,
 ): Promise<ToolReturn> {
+  if (Object.hasOwn(params, "secret") && params["secret"] !== false) {
+    return fail("update_event", UNSUPPORTED_EVENT_SECRET_ERROR);
+  }
   const eventId = str(params["eventId"]);
   if (!eventId) return fail("update_event", "eventId is required");
+  if (
+    params["startTime"] !== undefined &&
+    (typeof params["startTime"] !== "number" ||
+      !Number.isFinite(params["startTime"]))
+  ) {
+    return fail("update_event", CHRONICLE_EVENT_DATE_REQUIRED);
+  }
+  if (params["startGranularity"] !== undefined) {
+    const granularity = coerceGranularity(params["startGranularity"]);
+    if (!granularity || granularity === "none") {
+      return fail("update_event", CHRONICLE_EVENT_DATE_REQUIRED);
+    }
+  }
+  const precision =
+    params["precision"] !== undefined
+      ? coercePrecision(params["precision"])
+      : undefined;
+  if (params["precision"] !== undefined && !precision) {
+    return fail(
+      "update_event",
+      "precision must be one of: exact, approx, unknown",
+    );
+  }
   const visibleEvent = await visibleEventForWrite(eventId);
   if (!visibleEvent) return fail("update_event", NOT_FOUND);
   if (!requestId?.trim()) {
@@ -195,7 +242,7 @@ export async function updateEventTool(
           : undefined,
         startTime:
           params["startTime"] !== undefined
-            ? optNum(params["startTime"])
+            ? (params["startTime"] as number)
             : undefined,
         endTime:
           params["endTime"] !== undefined
@@ -217,10 +264,7 @@ export async function updateEventTool(
           params["endGranularity"] !== undefined
             ? coerceGranularity(params["endGranularity"])
             : undefined,
-        secret:
-          params["secret"] !== undefined
-            ? params["secret"] === true
-            : undefined,
+        precision,
         revealSceneId:
           params["revealSceneId"] !== undefined
             ? str(params["revealSceneId"])
@@ -230,7 +274,7 @@ export async function updateEventTool(
     );
     return ok("update_event", { id: eventId }, `Updated event ${eventId}`);
   } catch (e) {
-    return fail("update_event", e instanceof Error ? e.message : String(e));
+    return failFrom("update_event", e);
   } finally {
     invalidateChronicleToolCache();
   }
@@ -256,7 +300,7 @@ export async function deleteEventTool(
     });
     return ok("delete_event", { id: eventId }, `Deleted event ${eventId}`);
   } catch (e) {
-    return fail("delete_event", e instanceof Error ? e.message : String(e));
+    return failFrom("delete_event", e);
   } finally {
     invalidateChronicleToolCache();
   }
@@ -289,10 +333,7 @@ export async function stampSceneEventTool(
       `Stamped event ${eventId} on scene ${sceneId}`,
     );
   } catch (e) {
-    return fail(
-      "stamp_scene_event",
-      e instanceof Error ? e.message : String(e),
-    );
+    return failFrom("stamp_scene_event", e);
   } finally {
     invalidateChronicleToolCache();
   }
@@ -325,10 +366,7 @@ export async function unstampSceneEventTool(
       `Unstamped event ${eventId} from scene ${sceneId}`,
     );
   } catch (e) {
-    return fail(
-      "unstamp_scene_event",
-      e instanceof Error ? e.message : String(e),
-    );
+    return failFrom("unstamp_scene_event", e);
   } finally {
     invalidateChronicleToolCache();
   }
@@ -359,10 +397,7 @@ export async function setEventParticipantsTool(
       `Set ${codexIds.length} participant(s)`,
     );
   } catch (e) {
-    return fail(
-      "set_event_participants",
-      e instanceof Error ? e.message : String(e),
-    );
+    return failFrom("set_event_participants", e);
   } finally {
     invalidateChronicleToolCache();
   }
@@ -401,10 +436,7 @@ export async function addEventRelationTool(
       `Linked ${causeId} → ${effectId}`,
     );
   } catch (e) {
-    return fail(
-      "add_event_relation",
-      e instanceof Error ? e.message : String(e),
-    );
+    return failFrom("add_event_relation", e);
   } finally {
     invalidateChronicleToolCache();
   }
@@ -443,10 +475,7 @@ export async function removeEventRelationTool(
       `Unlinked ${causeId} → ${effectId}`,
     );
   } catch (e) {
-    return fail(
-      "remove_event_relation",
-      e instanceof Error ? e.message : String(e),
-    );
+    return failFrom("remove_event_relation", e);
   } finally {
     invalidateChronicleToolCache();
   }
