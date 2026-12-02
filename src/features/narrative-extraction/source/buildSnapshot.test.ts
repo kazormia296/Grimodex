@@ -98,6 +98,41 @@ describe("buildNarrativeCorpusSnapshot", () => {
     );
   });
 
+  it.each(['{"type":"doc","content":[]}', "{}"])(
+    "seals a corpus with the empty scene body %s using the empty paragraph digests",
+    async (emptyBody) => {
+      const [first, second] = input().documents;
+      const empty = await buildNarrativeCorpusSnapshot(
+        input({
+          documents: [{ ...first, proseMirrorJson: emptyBody }, second],
+        }),
+      );
+      const paragraph = await buildNarrativeCorpusSnapshot(
+        input({
+          documents: [
+            {
+              ...first,
+              proseMirrorJson:
+                '{"type":"doc","content":[{"type":"paragraph"}]}',
+            },
+            second,
+          ],
+        }),
+      );
+
+      expect(empty).toMatchObject({
+        ok: true,
+        snapshot: {
+          documents: [
+            { canonical: { text: "" } },
+            { canonical: { text: "門が開いた。" } },
+          ],
+        },
+      });
+      expect(empty).toEqual(paragraph);
+    },
+  );
+
   it("keeps content digests independent of run identity and changes semantic digests on source changes", async () => {
     const first = await buildNarrativeCorpusSnapshot(input());
     const replay = await buildNarrativeCorpusSnapshot(
