@@ -44,7 +44,6 @@ import {
 } from "@/features/concurrency/externalWriteStore";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { useEditorDocumentSession } from "@/features/editor/document/useEditorDocumentSession";
-import { registerStandaloneKeepMine } from "@/features/editor/standaloneKeepMine";
 import {
   createEditorInstanceId,
   documentKeyForEditor,
@@ -629,17 +628,8 @@ export function EditorPane({
     beginApplyingExternalUpdate,
     runProgrammaticProjectionUpdate,
     groupIndex,
-    autoSaveDelay: editorSettings.autoSaveDelay,
+    phaseIdOverride,
   });
-
-  // Codex パネルの中央（standalone）は、詳細欄の帯の選択も受ける。
-  useEffect(() => {
-    if (phaseIdOverride === undefined || !activeLoadedDocumentKey) return;
-    return registerStandaloneKeepMine(
-      activeLoadedDocumentKey,
-      handleKeepExternalEdit,
-    );
-  }, [activeLoadedDocumentKey, handleKeepExternalEdit, phaseIdOverride]);
 
   const filterSource = useAttributionStore((s) => s.filterSource);
   const showAttribution = useAttributionStore((s) => s.showAttribution);
