@@ -40,6 +40,8 @@ import {
   listCodexIdsHiddenFromAi,
   visibleCodexIdsForAi,
 } from "./codexHiddenFromAi";
+import { usePhaseStore } from "../phaseStore";
+import { projectRuntimeComposition } from "@/application/composition/projectRuntimeComposition";
 import { isCodexContextModeHiddenFromAi } from "./codexVisibilityPolicy";
 
 describe("isCodexContextModeHiddenFromAi", () => {
@@ -77,6 +79,21 @@ describe("listCodexIdsHiddenFromAi", () => {
     const rows = [{ id: "h" }, { id: "m" }];
     expect(await dropCodexHiddenFromAi(rows)).toEqual([{ id: "m" }]);
   });
+
+  it.each(["bogus", "", null])(
+    "shared AI visibility closes entries for a project with Phase mode %j",
+    async (mode) => {
+      projectRuntimeComposition.applyMetadata({
+        language: null,
+        phaseResolutionMode: mode as "reading",
+      });
+      try {
+        expect(await visibleCodexIdsForAi(["m"])).toEqual([]);
+      } finally {
+        usePhaseStore.getState().setResolutionMode("reading");
+      }
+    },
+  );
 
   it("visibleCodexIdsForAi は DB が失敗したら何も渡さない", async () => {
     Object.defineProperty(h, "rows", {

@@ -31,6 +31,7 @@ export interface PhaseState {
   sceneTimeIndex: SceneTimeIndex;
   resolvedStates: Record<string, ResolvedCodexState>; // entryId → resolved (キャッシュ)
   resolutionMode: PhaseResolutionMode;
+  projectResolutionModeMissing?: boolean;
   cachedNodes: TreeNodeData[];
 
   resetForProject(): void;
@@ -1104,7 +1105,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
   },
 
   setResolutionMode(mode) {
-    set({ resolutionMode: mode });
+    set({ resolutionMode: mode, projectResolutionModeMissing: false });
     const order = linearizeSceneTimeIndex(get().sceneTimeIndex, mode);
     set({ globalSceneOrder: order });
   },

@@ -5,6 +5,10 @@ import {
   listDetailOverridesByPhaseIds,
   listPhasesByEntryIds,
 } from "@/features/codex/phaseApi";
+import {
+  readAiPhaseModeValue,
+  resolveAiPhaseMode,
+} from "@/features/codex/context/aiPhaseResolution";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import type { CoreCodexEntryContext } from "@/../electron/shared/mastraRead/ports";
@@ -20,10 +24,10 @@ export const LEGACY_CODEX_ENTRY_CONTEXT: RendererCodexEntryContext = {
   getTreeState: () => useTreeStore.getState(),
   countTokens: (text) => countTokens(text),
   getPhaseState: () => {
-    const { sceneTimeIndex, resolutionMode } = usePhaseStore.getState();
+    const phaseState = usePhaseStore.getState();
     return {
-      sceneTimeIndex,
-      resolutionMode: { kind: "resolved", mode: resolutionMode },
+      sceneTimeIndex: phaseState.sceneTimeIndex,
+      resolutionMode: resolveAiPhaseMode(readAiPhaseModeValue(phaseState)),
     };
   },
   getProjectEpoch: () => usePhaseStore.getState().projectEpoch,

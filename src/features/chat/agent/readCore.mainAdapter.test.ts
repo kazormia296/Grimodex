@@ -1273,12 +1273,8 @@ describe("Codex の hidden 判定（main の DB adapter と turn の入力の上
         );
       const main = await read.chronicle.listHiddenCodexIds("p-main", ids);
       expect([...main].sort()).toEqual([...legacy].sort());
-      expect([...main].sort()).toEqual([
-        "c-aria",
-        "c-secret",
-        "gone",
-        "x-c-aria",
-      ]);
+      // N1: c-aria の hidden Phase は base の可視性を変えない。
+      expect([...main].sort()).toEqual(["c-secret", "gone", "x-c-aria"]);
       expect(main.has("c-released")).toBe(false);
       expect(main.has("c-mage")).toBe(false);
 
@@ -1792,6 +1788,7 @@ describe("共有 core の get_codex_entry（10b）", () => {
     }
   });
 
+  // N1・N6: released の本文は hidden Phase を飛ばした後の累積値。
   it("commit ① の4 caseを main adapter 上で golden と byte 一致させる", async () => {
     setLegacyReadWorkspaceIdentity();
     await seedLegacyReadFixture();
@@ -1937,7 +1934,7 @@ describe("共有 core の get_codex_entry（10b）", () => {
         id: "ge-released-old",
         sceneId: "n-s2",
         visible: true,
-        marker: "SECRET-PHASE-OLD",
+        marker: "SECRET-BASE", // N1・N6: 解除 Phase に本文がなければ base を継承する。
       },
       {
         label: "released の現在 Phase",
@@ -1947,22 +1944,25 @@ describe("共有 core の get_codex_entry（10b）", () => {
         marker: "SECRET-PHASE",
       },
       {
-        label: "解除後に再 hidden",
+        label: "解除を後続 hidden Phase が打ち消さない（N1）",
         id: "ge-released-old",
         sceneId: "n-s3",
-        visible: false,
+        visible: true,
+        marker: "SECRET-BASE",
       },
       {
-        label: "NULL 起点の orphan hidden Phase",
+        label: "NULL 起点の hidden Phase は既存の解除を閉じない（N5）",
         id: "ge-orphan-null-release",
         sceneId: "n-s3",
-        visible: false,
+        visible: true,
+        marker: "PUBLIC-ORPHAN-NULL-RELEASE",
       },
       {
-        label: "読む順に無い orphan hidden Phase",
+        label: "読む順に無い hidden Phase は既存の解除を閉じない（N5）",
         id: "ge-orphan-index-release",
         sceneId: "n-s3",
-        visible: false,
+        visible: true,
+        marker: "PUBLIC-ORPHAN-INDEX-RELEASE",
       },
       {
         label: "orphan の公開 Phase だけ",
@@ -2007,13 +2007,11 @@ describe("共有 core の get_codex_entry（10b）", () => {
           scenario.visible,
         );
         expect(
-          json.includes('"SECRET-BASE'),
+          json.match(/"SECRET-BASE[^"]*"/gu) ?? [],
           `${mode}: ${scenario.label}`,
-        ).toBe(false);
-        expect(
-          json.includes('"SECRET-PHASE-OLD"'),
-          `${mode}: ${scenario.label}`,
-        ).toBe(scenario.marker === "SECRET-PHASE-OLD");
+        ).toEqual(scenario.marker === "SECRET-BASE" ? ['"SECRET-BASE"'] : []);
+        expect(json).not.toContain("SECRET-PHASE-OLD");
+        expect(json).not.toContain("SECRET-PHASE-REHIDE");
         expect(
           json.includes('"SECRET-PHASE"'),
           `${mode}: ${scenario.label}`,

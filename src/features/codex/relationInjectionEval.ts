@@ -55,6 +55,7 @@ export function resolveSummaryAtScene(
     sceneId ? { kind: "scene", sceneId } : { kind: "base" },
     sceneTimeIndex,
     corpus.resolutionMode,
+    { foldForAi: true },
   );
   return resolved.summary;
 }

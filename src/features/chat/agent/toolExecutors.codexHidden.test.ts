@@ -300,7 +300,7 @@ describe("agent tool は hidden の Codex を model に渡さない", () => {
     expect(ids(res.content)).toEqual(["e-visible", "e-suppress"]);
   });
 
-  it("現在の場面の Phase が hidden にした Codex も落とす", async () => {
+  it("現在の場面の hidden Phase を飛ばし、未知の override は場面に従い閉じる（N1・N3）", async () => {
     const now = "2026-01-01T00:00:00.000Z";
     const node = (id: string, sortOrder: string) => ({
       id,
@@ -327,14 +327,14 @@ describe("agent tool は hidden の Codex を model に渡さない", () => {
       ]),
       resolutionMode: "reading",
     });
-    h.entries = [VISIBLE];
+    h.entries = [VISIBLE, entry({ id: "e-unknown" })];
     h.phases = [
       {
         id: "ph-1",
         entryId: "e-visible",
         anchorNodeId: "scene-2",
         label: "後半",
-        summaryOverride: null,
+        summaryOverride: "HIDDEN_PHASE_SUMMARY",
         contentOverride: null,
         contextModeOverride: "hidden",
         version: 0,
@@ -342,6 +342,12 @@ describe("agent tool は hidden の Codex を model に渡さない", () => {
         updatedAt: now,
       },
     ];
+    h.phases.push({
+      ...h.phases[0]!,
+      id: "ph-unknown",
+      entryId: "e-unknown",
+      contextModeOverride: "unknown-mode",
+    });
     h.activeSceneId = "scene-1";
     const turnContext = { currentSceneId: h.activeSceneId };
     h.activeSceneId = "scene-2";
@@ -359,16 +365,60 @@ describe("agent tool は hidden の Codex を model に渡さない", () => {
       undefined,
       turnContext,
     );
-    expect(ids(pinnedList.content)).toEqual(["e-visible"]);
+    expect(ids(pinnedList.content)).toEqual(["e-visible", "e-unknown"]);
     expect(pinnedEntry.summary).not.toBe("Entry not found");
 
     const live = await executeTool("list_codex_by_type", "c", {
       type: "character",
     });
-    expect(ids(live.content)).toEqual([]);
+    expect(ids(live.content)).toEqual(["e-visible"]);
+    expect(JSON.stringify(live.content)).not.toContain("HIDDEN_PHASE_SUMMARY");
   });
 
-  it("起点の場面を失った（NULL・読む順に無い）hidden の Phase を持つ Codex は、場面が解決できても落とす（DR-MP4-46。直す前は公開のまま渡った）", async () => {
+  describe.each([
+    ["bogus", false],
+    ["", false],
+    [null, false],
+    ["reading", true],
+    ["story", true],
+    ["auto", true],
+  ] as const)("Agent Codex reads (mode %j)", (mode, visible) => {
+    it.each([
+      ["search_codex", { query: "公開の人物" }],
+      ["get_codex_entry", { id: VISIBLE.id }],
+      ["list_codex_by_type", { type: "character" }],
+    ] as const)(
+      "%s exposes Base only for a known Phase mode",
+      async (tool, args) => {
+        usePhaseStore.setState({
+          sceneTimeIndex: {
+            ...buildSceneTimeIndex([]),
+            readingOrder: new Map([["scene-1", 0]]),
+          },
+          resolutionMode: mode as "reading",
+        });
+        h.entries = [{ ...VISIBLE, contextMode: "always" }];
+        h.phases = [
+          {
+            id: "phase-hide",
+            entryId: VISIBLE.id,
+            anchorNodeId: "scene-1",
+            label: "Private phase",
+            summaryOverride: "Private Phase summary",
+            contextModeOverride: "hidden",
+          },
+        ];
+
+        const result = await executeTool(tool, "c", args);
+        expect(JSON.stringify(result.content).includes(VISIBLE.name)).toBe(
+          visible,
+        );
+        expect(JSON.stringify(result)).not.toContain("Private Phase summary");
+      },
+    );
+  });
+
+  it("起点を失った hidden Phase を飛ばし、起点を失った未知の override は閉じる（N1・N5）", async () => {
     const now = "2026-01-01T00:00:00.000Z";
     const node = (id: string, sortOrder: string) => ({
       id,
@@ -409,11 +459,16 @@ describe("agent tool は hidden の Codex を model に渡さない", () => {
       updatedAt: now,
     });
     h.entries = [
+      entry({ id: "e-unknown" }),
       entry({ id: "e-null" }),
       entry({ id: "e-gone" }),
       entry({ id: "e-valid" }),
     ];
     h.phases = [
+      {
+        ...orphan("ph-unknown", "e-unknown", null),
+        contextModeOverride: "unknown-mode",
+      },
       orphan("ph-null", "e-null", null),
       orphan("ph-gone", "e-gone", "deleted-scene"),
       orphan("ph-valid", "e-valid", "scene-1"),
@@ -422,9 +477,7 @@ describe("agent tool は hidden の Codex を model に渡さない", () => {
     const res = await executeTool("list_codex_by_type", "c", {
       type: "character",
     });
-    // e-valid の Phase は scene-1 で効いて hidden。起点を失った 2 つは resolver が skip するので
-    // 規則（DR-MP4-46）で落とす。
-    expect(ids(res.content)).toEqual([]);
+    expect(ids(res.content)).toEqual(["e-null", "e-gone", "e-valid"]);
   });
 
   it("Phase が hidden を解除した Codex は base の hidden の文でなく Phase 解決後の文を返す", async () => {

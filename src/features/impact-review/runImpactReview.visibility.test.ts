@@ -19,6 +19,9 @@ import type { CodexSnapshotResult } from "./snapshot";
 vi.mock("./snapshot", () => ({ buildCodexSnapshot: vi.fn() }));
 vi.mock("./baseline", () => ({ getBaseline: vi.fn(), saveBaseline: vi.fn() }));
 vi.mock("./narrowing", () => ({ narrowCandidateScenes: vi.fn() }));
+vi.mock("@/features/codex/context/codexHiddenFromAi", () => ({
+  visibleCodexForAi: vi.fn(),
+}));
 vi.mock("@/features/post-effect/api", () => ({ runPostEffectMulti: vi.fn() }));
 vi.mock("@/features/post-effect/consistencyPayloadBuilder", () => ({
   IMPACT_REVIEW_PROMPT_VERSION: "impact_review_v1.1",
@@ -51,6 +54,7 @@ vi.mock("@/db/client", () => ({
   },
 }));
 
+import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
 import { runImpactReview } from "./runImpactReview";
 import { effectiveRestrictedPhaseIds } from "./impactGate";
 import { buildCodexSnapshot } from "./snapshot";
@@ -70,12 +74,12 @@ const baseSnap: CodexSnapshot = {
   aliases: ["アリー"],
   summary: "15歳。",
   contentPlain: "町に住む。",
-  details: [{ name: "年齢", value: "15" }],
+  details: [{ name: "年齢", value: "15", fieldType: "text" }],
 };
 /** baseSnap との差が detail「年齢」12 → 15 の 1 件だけになる baseline。 */
 const baselineAge12: CodexSnapshot = {
   ...baseSnap,
-  details: [{ name: "年齢", value: "12" }],
+  details: [{ name: "年齢", value: "12", fieldType: "text" }],
 };
 
 const sourceRevision = {
@@ -702,4 +706,69 @@ describe("contextMode の欠落を公開として補わない（型を必須に�
     expectNothingSentToAi();
     expect(saveBaseline).not.toHaveBeenCalled();
   });
+});
+
+it("impact review omits private reference fields and untyped old values before search and dispatch", async () => {
+  const reference = (name: string, value: string) => ({
+    name,
+    value,
+    fieldType: "codex_reference",
+  });
+  vi.mocked(buildCodexSnapshot).mockResolvedValue(
+    built({
+      snapshot: {
+        ...baseSnap,
+        details: [
+          reference("Changed target", "ref-visible"),
+          reference("Public target", "ref-public"),
+        ],
+        phases: [
+          {
+            phaseId: "p1",
+            label: "Later",
+            summary: null,
+            contentPlain: null,
+            details: [reference("Phase target", "ref-foreign")],
+          },
+        ],
+      },
+    }),
+  );
+  vi.mocked(getBaseline).mockResolvedValue({
+    ...baseSnap,
+    details: [
+      reference("Changed target", "ref-hidden"),
+      { name: "Deleted legacy field", value: "ref-untyped" },
+    ],
+  });
+  vi.mocked(visibleCodexForAi).mockResolvedValue({
+    ids: ["ref-visible", "ref-public"],
+    summaries: new Map(),
+    suppressed: new Set(),
+  });
+
+  expect((await runImpactReview("e1")).status).toBe("started");
+  const payload = requestOf().scenes[0]!.codex_payload_json;
+  const query = vi.mocked(narrowCandidateScenes).mock.calls[0]?.[2];
+  for (const id of [
+    "ref-hidden",
+    "ref-foreign",
+    "ref-untyped",
+    "ref-visible",
+  ]) {
+    expect(payload).not.toContain(id);
+    expect(query).not.toContain(id);
+  }
+  expect(payload).toContain("ref-public");
+  expect(query).toContain("ref-public");
+  expect(visibleCodexForAi).toHaveBeenCalledTimes(1);
+  expect(visibleCodexForAi).toHaveBeenCalledWith(
+    expect.arrayContaining([
+      "ref-visible",
+      "ref-public",
+      "ref-foreign",
+      "ref-hidden",
+    ]),
+    { projectId: "p1" },
+  );
 });

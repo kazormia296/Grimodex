@@ -20,7 +20,7 @@ import { unionAll } from "drizzle-orm/sqlite-core";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
 import { detailValueToPlainText } from "@/features/codex/detailCleanup";
 import { parseAliases } from "@/features/codex/codexMatcher";
-import type { CodexSnapshot, PhaseSnapshot } from "./diff";
+import type { CodexSnapshot, CodexSnapshotDetail, PhaseSnapshot } from "./diff";
 import { canIncludeResolvedCodexContext } from "@/features/codex/context/codexVisibilityPolicy";
 import type { SqliteSourceRevisionGuard } from "@/features/post-effect/types";
 
@@ -38,6 +38,7 @@ export interface CodexSnapshotResult {
 
 type SnapshotRowKind = "entry" | "detail" | "phase" | "phase-detail";
 const nullText = sql<string | null>`NULL`;
+const missingFieldType = nullText.as("detail_field_type");
 
 function rowKind(kind: SnapshotRowKind) {
   return sql<SnapshotRowKind>`${kind}`;
@@ -80,6 +81,7 @@ export async function buildCodexSnapshot(
       phaseDetailId: nullText,
       phaseDetailName: nullText,
       phaseDetailValue: nullText,
+      fieldType: missingFieldType,
     })
     .from(codexEntries)
     .where(eq(codexEntries.id, entryId));
@@ -107,6 +109,7 @@ export async function buildCodexSnapshot(
       phaseDetailId: nullText,
       phaseDetailName: nullText,
       phaseDetailValue: nullText,
+      fieldType: sql<string | null>`${codexDetailDefinitions.fieldType}`,
     })
     .from(codexDetailValues)
     .innerJoin(
@@ -143,6 +146,7 @@ export async function buildCodexSnapshot(
       phaseDetailId: nullText,
       phaseDetailName: nullText,
       phaseDetailValue: nullText,
+      fieldType: missingFieldType,
     })
     .from(codexEntryPhases)
     .where(eq(codexEntryPhases.entryId, entryId));
@@ -170,6 +174,7 @@ export async function buildCodexSnapshot(
       phaseDetailId: sql<string | null>`${codexDetailDefinitions.id}`,
       phaseDetailName: sql<string | null>`${codexDetailDefinitions.name}`,
       phaseDetailValue: sql<string | null>`${codexPhaseDetailOverrides.value}`,
+      fieldType: sql<string | null>`${codexDetailDefinitions.fieldType}`,
     })
     .from(codexPhaseDetailOverrides)
     .innerJoin(
@@ -214,7 +219,15 @@ export async function buildCodexSnapshot(
       return [];
     }
     const value = detailValueToPlainText(row.detailValue);
-    return value.trim() === "" ? [] : [{ name: row.detailName, value }];
+    return value.trim() === ""
+      ? []
+      : [
+          {
+            name: row.detailName,
+            value,
+            fieldType: row.fieldType ?? undefined,
+          },
+        ];
   });
 
   const phaseRows = new Map<
@@ -224,7 +237,7 @@ export async function buildCodexSnapshot(
       summary: string | null;
       content: string | null;
       contextMode: string | null;
-      details: Array<{ name: string; value: string }>;
+      details: CodexSnapshotDetail[];
     }
   >();
   for (const row of rows) {
@@ -251,7 +264,11 @@ export async function buildCodexSnapshot(
     if (!phase) continue;
     const value = detailValueToPlainText(row.phaseDetailValue);
     if (value.trim() !== "") {
-      phase.details.push({ name: row.phaseDetailName, value });
+      phase.details.push({
+        name: row.phaseDetailName,
+        value,
+        fieldType: row.fieldType ?? undefined,
+      });
     }
   }
 

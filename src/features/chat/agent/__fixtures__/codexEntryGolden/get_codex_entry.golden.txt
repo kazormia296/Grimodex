@@ -58,14 +58,14 @@
       "result": {
         "name": "get_codex_entry",
         "summary": "解除される項目 (character)",
-        "tokensUsed": 305,
+        "tokensUsed": 300,
         "content": {
           "id": "ge-released-old",
           "name": "解除される項目",
           "type": "character",
           "aliases": [],
           "summary": "解除後の要約",
-          "body": "SECRET-PHASE-OLD",
+          "body": "SECRET-BASE",
           "details": [
             {
               "field": "年齢",
@@ -86,7 +86,7 @@
           ]
         }
       },
-      "contentJson": "{\"id\":\"ge-released-old\",\"name\":\"解除される項目\",\"type\":\"character\",\"aliases\":[],\"summary\":\"解除後の要約\",\"body\":\"SECRET-PHASE-OLD\",\"details\":[{\"field\":\"年齢\",\"value\":\"Phase 解決後の年齢\"},{\"field\":\"秘密の詳細\",\"value\":null}],\"children\":[{\"id\":\"ge-release-child\",\"name\":\"解除される子\",\"type\":\"character\",\"summary\":\"CHILD-PHASE-SUMMARY\"}]}"
+      "contentJson": "{\"id\":\"ge-released-old\",\"name\":\"解除される項目\",\"type\":\"character\",\"aliases\":[],\"summary\":\"解除後の要約\",\"body\":\"SECRET-BASE\",\"details\":[{\"field\":\"年齢\",\"value\":\"Phase 解決後の年齢\"},{\"field\":\"秘密の詳細\",\"value\":null}],\"children\":[{\"id\":\"ge-release-child\",\"name\":\"解除される子\",\"type\":\"character\",\"summary\":\"CHILD-PHASE-SUMMARY\"}]}"
     },
     {
       "case": "released の現在 Phase",

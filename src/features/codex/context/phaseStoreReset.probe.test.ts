@@ -10,10 +10,8 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
  * - 効くのは `resolutionMode` の残りではなく、`sceneTimeIndex` が空であること。現在の場面が
  *   読む順に無いと、Phase は 1 つも効かない（`resolveApplicablePhases` の `current-scene-missing`）ので、
  *   mode が reading でも story でも同じ結果になる。
- * - DR-MP4-41 (a)：場面が与えられているのに読む順に無いとき、Phase が hidden にする項目
- *   （base 公開・Phase hidden）は hidden に倒す。以前は公開と判定されていた（fail-open）。
- * - DR-MP4-41 の Q1：場面なし（null・空・空白だけ・未指定）も場面を解決できないので、同じ規則で
- *   hidden に倒す（以前は base 扱いで公開と判定されていた）。
+ * - DR-MP4-41 (a)・Q1（N4）：場面が読めないときも、既知の hidden Phase だけでは項目を閉じない。
+ *   index が空で起点も読めないときは N5 により同じ結果になる。
  * - base が hidden の項目は、Phase が公開にするものも含めて hidden のまま（今までと同じ）。
  * - `setResolutionMode(B の値)` を足しても、index が空のうちは同じ。`recomputeSceneOrder` で
  *   index が入ると、従来どおり正しい判定に戻る。
@@ -52,7 +50,7 @@ vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 const T1 = "2026-01-01T00:00:00.000Z";
 
 // characterization.test.ts と同じ Phase のうち、この試験が使う 2 つ。
-//  c-aria     : base 公開。n-s2 から Phase が hidden にする。
+//  c-aria     : base 公開。n-s2 に hidden の Phase を持つ。
 //  c-released : base hidden。n-s3 から Phase が公開にする（seed の側の Phase）。
 //  c-secret   : base hidden。Phase なし。
 const PHASES = [
@@ -135,29 +133,29 @@ beforeEach(() => {
 });
 
 describe("resetForProject の直後・場面が index に無いときの hidden の判定（DR-MP4-41 の決定）", () => {
-  it("reset の前（A の mode＝story・index あり）は、3 種とも正しい（hidden／hidden／公開）", async () => {
+  it("reset の前（A の mode＝story・index あり）は、3 種とも正しい（hidden／公開／公開、N1）", async () => {
     expect(await observe()).toEqual({
       baseHidden: true,
-      basePublicPhaseHidden: true,
+      basePublicPhaseHidden: false,
       baseHiddenPhasePublic: false,
     });
   });
 
-  it("reset の直後（index は空、mode は A の story のまま）：Phase だけが hidden にする項目も hidden に倒す（fail-closed）", async () => {
+  it("reset の直後（index は空、mode は A の story のまま）：hidden の孤児 Phase では公開 base を閉じない（N4・N5）", async () => {
     usePhaseStore.getState().resetForProject();
     const state = usePhaseStore.getState();
     expect(state.resolutionMode).toBe("story");
     expect(state.sceneTimeIndex.readingOrder.size).toBe(0);
-    // DR-MP4-41 (a)：base 公開で Phase が hidden の c-aria は hidden（以前は公開と判定された）。
+    // N4・N5：c-aria の既知の hidden Phase では閉じない。
     // base hidden の c-secret・c-released は、今までどおり hidden のまま。
     expect(await observe()).toEqual({
       baseHidden: true,
-      basePublicPhaseHidden: true,
+      basePublicPhaseHidden: false,
       baseHiddenPhasePublic: true,
     });
   });
 
-  it("reset の直後は mode が reading でも同じ（原因は mode の残りではなく index が空なこと）", async () => {
+  it("reset の直後は mode が reading でも同じ（N4・N5 は mode によらない）", async () => {
     usePhaseStore.getState().resetForProject();
     usePhaseStore.getState().setResolutionMode("reading");
     const reading = await observe();
@@ -165,45 +163,43 @@ describe("resetForProject の直後・場面が index に無いときの hidden 
     const auto = await observe();
     const expected = {
       baseHidden: true,
-      basePublicPhaseHidden: true,
+      basePublicPhaseHidden: false,
       baseHiddenPhasePublic: true,
     };
     expect(reading).toEqual(expected);
     expect(auto).toEqual(expected);
   });
 
-  it("B の正しい mode を setResolutionMode しても、index が空のうちは fail-closed のまま", async () => {
+  it("B の正しい mode を setResolutionMode しても、index が空のうちは base で判定する（N4・N5）", async () => {
     usePhaseStore.getState().resetForProject();
     usePhaseStore.getState().setResolutionMode("story");
     expect(await observe()).toEqual({
       baseHidden: true,
-      basePublicPhaseHidden: true,
+      basePublicPhaseHidden: false,
       baseHiddenPhasePublic: true,
     });
   });
 
-  it("index を入れ直す（recomputeSceneOrder）と、3 種とも正しい判定に戻る", async () => {
+  it("index を入れ直す（recomputeSceneOrder）と、公開 Phase の解除が再び効き、hidden の Phase は飛ばす（N1）", async () => {
     usePhaseStore.getState().resetForProject();
     usePhaseStore.getState().recomputeSceneOrder([...FULL_STORY]);
     expect(await observe()).toEqual({
       baseHidden: true,
-      basePublicPhaseHidden: true,
+      basePublicPhaseHidden: false,
       baseHiddenPhasePublic: false,
     });
   });
 
-  it("現在の場面が index に無いとき（reset と無関係に）も、Phase が hidden にする項目は hidden（DR-MP4-41 (a)）", async () => {
+  it("現在の場面が index に無いとき（reset と無関係に）も、hidden の Phase では閉じない（N4）", async () => {
     const { hidden } = await resolveCodexForAi({
       entryIds: [KINDS.basePublicPhaseHidden],
       projectId: "p-main",
       sceneId: "n-not-in-index",
     });
-    expect(hidden.has(KINDS.basePublicPhaseHidden)).toBe(true);
+    expect(hidden.has(KINDS.basePublicPhaseHidden)).toBe(false);
   });
 
-  it("場面なし（sceneId が null・空・空白だけ・未指定）も、場面を解決できないので、Phase が hidden にする項目は hidden に倒す（DR-MP4-41 の Q1）", async () => {
-    // 変わった期待：以前は base 扱い（c-aria は公開、base hidden の 2 つだけ hidden）だった。
-    // いまは c-aria（base 公開・Phase が hidden）も hidden。base hidden の 2 つは今までどおり hidden。
+  it("場面なし（sceneId が null・空・空白だけ・未指定）も、hidden の Phase では公開 base を閉じない（N4・N5）", async () => {
     usePhaseStore.getState().resetForProject();
     for (const sceneId of [null, "", "   ", undefined]) {
       const { hidden } = await resolveCodexForAi({
@@ -212,11 +208,7 @@ describe("resetForProject の直後・場面が index に無いときの hidden 
         ...(sceneId === undefined ? {} : { sceneId }),
       });
       expect([...hidden].sort(), String(sceneId)).toEqual(
-        [
-          KINDS.baseHidden,
-          KINDS.basePublicPhaseHidden,
-          KINDS.baseHiddenPhasePublic,
-        ].sort(),
+        [KINDS.baseHidden, KINDS.baseHiddenPhasePublic].sort(),
       );
     }
   });
@@ -281,14 +273,14 @@ describe("判定の途中で project が切り替わったら、全 id が hidde
     expect(texts.size).toBe(0);
   });
 
-  it("呼ぶ前に済んだ切り替えは、その呼びの epoch で数える（その後の判定は (a) に従う）", async () => {
+  it("呼ぶ前に済んだ切り替えは、その呼びの epoch で数える（その後の判定は N4・N5 に従う）", async () => {
     usePhaseStore.getState().resetForProject();
     const { hidden } = await resolveCodexForAi({
       entryIds: [KINDS.basePublicPhaseHidden],
       projectId: "p-main",
       sceneId: "n-s1",
     });
-    // index は空で n-s1 は読む順に無い：(a) で hidden。
-    expect(hidden.has(KINDS.basePublicPhaseHidden)).toBe(true);
+    // index は空で n-s1 は読む順に無いが、既知の hidden Phase は公開 base を閉じない。
+    expect(hidden.has(KINDS.basePublicPhaseHidden)).toBe(false);
   });
 });
