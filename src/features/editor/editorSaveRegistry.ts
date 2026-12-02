@@ -401,8 +401,8 @@ export function discardDocumentInGroup(
 /**
  * Fan out a successful local save to every peer instance except its origin.
  * `bodylessFrom` は本文を運ばない保存が渡す保存前の版。要約などの項目、題、年表の参加者、
- * 中央の題からの改名（Phase を開いていない時）が渡す。詳細欄の名前の保存は本文を運ばないが
- * 渡さない（理由は CodexDetailContent）。
+ * 中央の題からの改名（Phase を開いていない時）、詳細欄の名前の保存が渡す（改名の波及の
+ * 前に詳細欄の未保存を先に保存するので、名前の保存も渡せる。CodexDetailContent）。
  * その版を持つ未保存の受け手は、版だけを進める。本文を書いた保存には渡さない。
  */
 export function announcePersistedBinding(

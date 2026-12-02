@@ -3,8 +3,8 @@ import {
   useEffect,
   useLayoutEffect,
   useRef,
-  useCallback,
   useMemo,
+  useCallback,
 } from "react";
 import { useTranslation } from "react-i18next";
 import type { useEditor } from "@tiptap/react";
@@ -159,6 +159,7 @@ import {
 } from "./useEditorPaneDocumentLoad";
 import { useEditorPaneLiveSync } from "./useEditorPaneLiveSync";
 import { useEditorPaneTitle } from "./useEditorPaneTitle";
+import { useDocumentTargetKey } from "./useDocumentTargetKey";
 
 /** Read the vertical-mode flag at call time — scroll save/restore runs inside
  *  async effects and editor callbacks where a captured value could be stale. */
@@ -465,17 +466,12 @@ export function EditorPane({
       : null;
   const usesSplitSceneInlineAi =
     inputProjectionAuthority === "workspace" && !phoneWorkspace && !zenMode;
-  const documentTargetKey = useMemo<DocumentKey | null>(
-    () =>
-      isEntryMode
-        ? activeLoadedDocumentKey
-        : {
-            kind: "tree",
-            id: nodeId,
-            storage: isFileBacked ? "file" : "database",
-          },
-    [activeLoadedDocumentKey, isEntryMode, isFileBacked, nodeId],
-  );
+  const documentTargetKey = useDocumentTargetKey({
+    isEntryMode,
+    activeLoadedDocumentKey,
+    nodeId,
+    isFileBacked,
+  });
   // Scene reload temporarily revokes the loaded save binding. Keep the exact
   // notification key stable through that window so one nonce cannot retrigger
   // the same canonical load.

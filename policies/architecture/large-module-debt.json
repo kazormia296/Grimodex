@@ -17,7 +17,7 @@
       "maxLines": 662
     },
     "src/features/editor/EditorPane.tsx": {
-      "maxLines": 1926
+      "maxLines": 1922
     },
     "src/features/project/projectStore.ts": {
       "maxLines": 921
