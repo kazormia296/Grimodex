@@ -3772,6 +3772,7 @@
     "copied": "コピーしました",
     "copyFailed": "コピーに失敗しました",
     "inserted": "挿入しました",
+    "insertUnreadable": "この断片の本文は読めない形式のため、本文に挿入できません",
     "extraction": {
       "title": "Snippetとして保存",
       "titleLabel": "タイトル",

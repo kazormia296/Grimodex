@@ -3782,6 +3782,7 @@
     "copied": "Copied",
     "copyFailed": "Copy failed",
     "inserted": "Inserted",
+    "insertUnreadable": "This snippet's text is in a format that can't be read, so it can't be inserted.",
     "extraction": {
       "title": "Save as Snippet",
       "titleLabel": "Title",

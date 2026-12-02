@@ -25,6 +25,26 @@ let schema: Schema | null = null;
 export const centralSchema = () =>
   (schema ??= getSchema(getEditorExtensions()));
 
+/**
+ * 本文の文字にした時の、leaf node の文字。断片の文字（ごみ箱・本文への挿入）が同じ読みを
+ * 使う。hardBreak は行の区切り、ruby は base だけ（annotation は落ちる）、mention は @名。
+ */
+export function storedBodyLeafText(
+  type: string,
+  attrs: Record<string, unknown> | null | undefined,
+): string {
+  switch (type) {
+    case "hardBreak":
+      return "\n";
+    case "ruby":
+      return String(attrs?.base ?? "");
+    case "mention":
+      return `@${attrs?.label ?? attrs?.id}`;
+    default:
+      return "";
+  }
+}
+
 function plainTextDocument(text: string): JSONContent {
   return {
     type: "doc",

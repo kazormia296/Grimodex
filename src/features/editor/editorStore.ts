@@ -1,7 +1,8 @@
 import { create } from "zustand";
 import type { Editor } from "@tiptap/core";
-import { Fragment, Slice } from "@tiptap/pm/model";
-import { computeAttributedSegments } from "@/features/snippets/snippetDiff";
+import { Selection } from "@tiptap/pm/state";
+import { segmentsToSlice } from "@/features/editor/segmentSlice";
+import { snippetInsertSegments } from "@/features/editor/snippetInsertText";
 import type { AttributedSegment } from "@/lib/clipboardAttribution";
 import { incrementSnippetUsageCount } from "@/features/snippets/api";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -184,6 +185,15 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       const { editor } = get();
       if (!editor) return false;
 
+      // 保存形式（JSON・平文・HTML）は文字の行にしてから入れる。タグや JSON の記号を文字で
+      // 入れない。AI の差分も、原本と現在を同じ読みの文字にして比べる。
+      const segments = snippetInsertSegments(content, source, originalContent);
+      if (segments === "unreadable") {
+        toast.error(i18next.t("snippets.insertUnreadable"));
+        return false;
+      }
+      if (segments === "empty") return false;
+
       const docEnd = editor.state.doc.content.size - 1;
       const insertPos =
         dropPos != null
@@ -193,48 +203,39 @@ export const useEditorStore = create<EditorState>()((set, get) => {
               return from > 0 ? from : Math.max(docEnd, 0);
             })();
 
-      const needsDiff =
-        source === "ai" &&
-        originalContent != null &&
-        content !== originalContent;
-
-      const segments = needsDiff
-        ? computeAttributedSegments(originalContent, content)
-        : [{ text: content, source }];
-
       const now = new Date().toISOString();
-      const contentNodes = segments.map((seg) => ({
-        type: "text" as const,
-        text: seg.text,
-        marks: [
-          {
-            type: "authorship",
-            attrs: {
-              source: seg.source,
-              timestamp: now,
-              originalLength: seg.text.length,
-              chatMessageId:
-                seg.source === "ai" ? (sourceChatMessageId ?? null) : null,
-            },
-          },
-        ],
+      const slice = segmentsToSlice(editor.schema, segments, (seg) => ({
+        source: seg.source,
+        timestamp: now,
+        // 入れた文字数（段落の区切りを除く）
+        originalLength: seg.text.replace(/\n/g, "").length,
+        chatMessageId:
+          seg.source === "ai" ? (sourceChatMessageId ?? null) : null,
       }));
+      if (!slice) return false;
 
+      // 貼り付けと同じ open slice で入れる（選択範囲は置換しない）。
+      const inserted: { to: number | null } = { to: null };
       editor
         .chain()
         .focus()
         .command(({ tr }) => {
           tr.setMeta("programmaticInsert", true);
+          tr.replace(insertPos, insertPos, slice);
+          // 入れる場所が無いと step が増えず、何も起きない。
+          if (tr.docChanged) {
+            inserted.to = tr.mapping.map(insertPos, 1);
+            tr.setSelection(Selection.near(tr.doc.resolve(inserted.to), -1));
+          }
           return true;
         })
-        .insertContentAt(insertPos, contentNodes)
         .run();
+      if (inserted.to === null) return false;
 
-      const to = insertPos + content.length;
       set({
         lastInsertRange: {
           from: insertPos,
-          to,
+          to: inserted.to,
           chatMessageId: `snippet-${snippetId}`,
         },
       });
@@ -260,48 +261,10 @@ export const useEditorStore = create<EditorState>()((set, get) => {
 
       const now = new Date().toISOString();
 
-      // Split each segment on "\n" and build paragraph-aware content.
       // "\n" in a segment marks a paragraph boundary (from block-element
       // separators inserted by extractMixedSegments, or newlines in plain text).
-      type TextNode = {
-        type: "text";
-        text: string;
-        marks: { type: string; attrs: object }[];
-      };
-      const paragraphs: TextNode[][] = [[]];
-
-      for (const seg of segments) {
-        const parts = seg.text.split("\n");
-        for (let i = 0; i < parts.length; i++) {
-          if (i > 0) paragraphs.push([]);
-          const part = parts[i];
-          if (part) {
-            paragraphs[paragraphs.length - 1].push({
-              type: "text",
-              text: part,
-              marks: [
-                {
-                  type: "authorship",
-                  attrs: {
-                    source: seg.source,
-                    timestamp: now,
-                    originalLength: part.length,
-                    // Chat メッセージコピー由来のときだけ非 null (data-model /
-                    // data-message-id 経由)。他 producer では undefined → mark default。
-                    model: seg.model ?? null,
-                    chatMessageId: seg.chatMessageId ?? null,
-                  },
-                },
-              ],
-            });
-          }
-        }
-      }
-
-      // Use ProseMirror Fragment/Slice directly to avoid TipTap's insertContentAt
-      // bug: when cursor is at parentOffset===0 with marked content, TipTap adjusts
-      // from = from - 1, which corrupts document structure by replacing before the
-      // paragraph opening token.
+      // segmentsToSlice builds a Slice directly (see its comment for why not
+      // TipTap's insertContentAt).
       editor
         .chain()
         .focus()
@@ -312,45 +275,20 @@ export const useEditorStore = create<EditorState>()((set, get) => {
           return true;
         })
         .command(({ tr, editor: ed }) => {
-          const { schema } = ed;
-
-          const makeTextNode = (n: TextNode) => {
-            const markType = schema.marks["authorship"];
-            const mark = markType
-              ? markType.create(n.marks[0].attrs)
-              : undefined;
-            return mark ? schema.text(n.text, [mark]) : schema.text(n.text);
-          };
-
-          if (paragraphs.length === 1) {
-            if (paragraphs[0].length > 0) {
-              const inline = Fragment.fromArray(
-                paragraphs[0].map(makeTextNode),
-              );
-              // openStart=0, openEnd=0: inline content, no paragraph boundaries
-              tr.replace(from, to, new Slice(inline, 0, 0));
-            } else if (from !== to) {
-              tr.delete(from, to);
-            }
-          } else {
-            const paragraphNodes = paragraphs.map((para) =>
-              para.length === 0
-                ? schema.nodes.paragraph.create({})
-                : schema.nodes.paragraph.create(
-                    {},
-                    Fragment.fromArray(para.map(makeTextNode)),
-                  ),
-            );
-            // openStart=1, openEnd=1: standard paste — open at paragraph depth so
-            // the first pasted paragraph merges into the host paragraph at cursor,
-            // and the last pasted paragraph merges into the remainder.
-            tr.replace(
-              from,
-              to,
-              new Slice(Fragment.fromArray(paragraphNodes), 1, 1),
-            );
+          const slice = segmentsToSlice(ed.schema, segments, (seg, part) => ({
+            source: seg.source,
+            timestamp: now,
+            originalLength: part.length,
+            // Chat メッセージコピー由来のときだけ非 null (data-model /
+            // data-message-id 経由)。他 producer では undefined → mark default。
+            model: seg.model ?? null,
+            chatMessageId: seg.chatMessageId ?? null,
+          }));
+          if (slice) {
+            tr.replace(from, to, slice);
+          } else if (from !== to) {
+            tr.delete(from, to);
           }
-
           return true;
         })
         .run();

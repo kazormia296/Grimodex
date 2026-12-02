@@ -70,12 +70,15 @@ vi.mock("@/features/tree/treeStore", () => ({
   ) => selector({ nodes: [], setActiveScene: vi.fn() }),
 }));
 
-vi.mock("@/features/editor/editorStore", () => ({
-  useEditorStore: (
-    selector: (s: { insertFromSnippet: () => boolean }) => unknown,
-  ) => selector({ insertFromSnippet: vi.fn(() => true) }),
+const insertFromSnippetMock = vi.hoisted(() => vi.fn(() => true));
+vi.mock("@/features/editor/editorStore", () => {
+  const state = { insertFromSnippet: insertFromSnippetMock };
+  const useEditorStore = (selector: (s: typeof state) => unknown) =>
+    selector(state);
   // Allow getState() calls in keyboard handlers
-}));
+  useEditorStore.getState = () => state;
+  return { useEditorStore };
+});
 
 vi.mock("./snippetStore", async () => {
   const { create } = await import("zustand");
@@ -211,6 +214,56 @@ describe("SnippetPanel", () => {
     await user.keyboard("{ArrowDown}"); // focusedIndex -> 0
     await user.keyboard("{Control>}c{/Control}");
     expect(copyWithAttribution).toHaveBeenCalledWith("コピー対象", "ai");
+  });
+
+  it.each([
+    ["JSON", '{"type":"doc","content":[{"type":"paragraph"}]}'],
+    ["平文", "一行目\n二行目"],
+    ["HTML", "<p>一行目</p><p>二行目</p>"],
+  ])(
+    "Ctrl+Enter は %s の snippet.content を作り替えず、そのまま store へ渡す",
+    async (_form, content) => {
+      useSnippetStore.setState({
+        entries: [
+          fakeSnippet({
+            id: "s1",
+            content,
+            contentSource: "ai",
+            sourceChatMessageId: "msg-1",
+          }),
+        ],
+      });
+      const user = userEvent.setup();
+      render(<SnippetPanel />);
+      screen.getByTestId("snippet-panel").focus();
+      await user.keyboard("{ArrowDown}"); // focusedIndex -> 0
+      await user.keyboard("{Control>}{Enter}{/Control}");
+
+      expect(insertFromSnippetMock).toHaveBeenCalledWith(
+        "s1",
+        content,
+        "ai",
+        null,
+        undefined,
+        "msg-1",
+      );
+      expect(toast.success).toHaveBeenCalledWith("挿入しました");
+    },
+  );
+
+  it("Ctrl+Enter の挿入が拒まれた時（空・読めない）は成功の通知を出さない", async () => {
+    insertFromSnippetMock.mockReturnValueOnce(false);
+    useSnippetStore.setState({
+      entries: [fakeSnippet({ id: "s1", content: "" })],
+    });
+    const user = userEvent.setup();
+    render(<SnippetPanel />);
+    screen.getByTestId("snippet-panel").focus();
+    await user.keyboard("{ArrowDown}");
+    await user.keyboard("{Control>}{Enter}{/Control}");
+
+    expect(insertFromSnippetMock).toHaveBeenCalledTimes(1);
+    expect(toast.success).not.toHaveBeenCalled();
   });
 
   it("renders the header with title and new button", () => {
