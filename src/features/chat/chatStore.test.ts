@@ -28,6 +28,7 @@ import { IpcInvokeError } from "@/lib/tauri";
 import { DrizzleQueryError } from "drizzle-orm/errors";
 import { D2A_RESTRICTED_DB_EXECUTE_DENIAL } from "@/lib/d2aRestrictedGenericSql.testSupport";
 import { rootCause } from "@/lib/debugLog";
+import { AGENT_RUN_NOTIFY_COMMAND } from "@/../electron/shared/agentRunLifecycleWire";
 import {
   LIFECYCLE_TRACE_OPT_IN_KEY,
   activateLifecycleTransition,
@@ -66,6 +67,13 @@ import {
   beginTimelapseGenesisBarrier,
   registerTimelapseGenesisRetry,
 } from "@/features/timelapse/genesisBarrier";
+
+const agentRun = vi.hoisted(() => ({ enabled: false }));
+vi.mock("@/application/chat/agentRunNotifyAvailability", () => ({
+  get AGENT_RUN_NOTIFY_ENABLED() {
+    return agentRun.enabled;
+  },
+}));
 
 vi.mock("sonner", () => ({
   toast: {
@@ -4406,6 +4414,208 @@ describe("useChatStore", () => {
         useAiSettingsStore.setState({ settings: previousSettings });
         vi.unstubAllGlobals();
       }
+    });
+
+    describe("A3 AgentRun wiring", () => {
+      const reply = {
+        blocks: [{ type: "text", content: "agent reply" }],
+        stopReason: "end_turn",
+      } as const;
+      let previousSettings: ReturnType<
+        typeof useAiSettingsStore.getState
+      >["settings"];
+      const notify = vi.fn(async (_args?: Record<string, unknown>) => ({
+        ok: true,
+        value: { status: "recorded" },
+      }));
+
+      beforeEach(() => {
+        previousSettings = useAiSettingsStore.getState().settings;
+        configurePlainCaptureTurn();
+        useChatStore.setState({
+          agentMode: true,
+          sessionAgentToolsSnapshot: null,
+        });
+        agentRun.enabled = true;
+        notify.mockReset();
+        installChatCaptureBridge((command, args) =>
+          command === AGENT_RUN_NOTIFY_COMMAND
+            ? notify(args)
+            : Promise.resolve({ ok: true, value: [] }),
+        );
+      });
+
+      afterEach(() => {
+        agentRun.enabled = false;
+        useChatStore.setState({ agentMode: false, ragEnabled: false });
+        useAiSettingsStore.setState({ settings: previousSettings });
+        vi.unstubAllGlobals();
+      });
+
+      const send = () => useChatStore.getState().sendMessage("Agent question");
+      const sendReply = () =>
+        mockSendAgentMessage.mockResolvedValueOnce({
+          ...reply,
+          blocks: [...reply.blocks],
+        });
+
+      it("starts AgentRun before sending the first legacy request", async () => {
+        sendReply();
+        await send();
+
+        const wire = mockSendAgentMessage.mock.calls[0]!;
+        const [user, assistant] = useChatStore.getState().messages;
+        expect(notify).toHaveBeenNthCalledWith(1, {
+          event: "start",
+          operationId: wire[2].operationId,
+          projectId: wire[2].projectId,
+          chatSessionId: session1.id,
+          expectedWorkspacePath: "/workspace/chat-store-test",
+          userMessageId: user.id,
+          assistantMessageId: assistant.id,
+          model: wire[8],
+          provider: wire[12] ?? wire[9],
+          endpointId: wire[13] ?? wire[10],
+        });
+        expect(notify.mock.invocationCallOrder[0]).toBeLessThan(
+          mockSendAgentMessage.mock.invocationCallOrder[0],
+        );
+      });
+
+      it("passes the AgentRun completion word through persistence", async () => {
+        sendReply();
+        await send();
+
+        expect(notify.mock.calls.map(([args]) => args?.event)).toEqual([
+          "start",
+          "finalizing",
+          "finalized",
+        ]);
+        expect(notify.mock.calls[1]?.[0]).toMatchObject({ word: "completed" });
+        expect(notify.mock.invocationCallOrder[1]).toBeLessThan(
+          mockAddMessage.mock.invocationCallOrder[0],
+        );
+        expect(notify.mock.invocationCallOrder[2]).toBeGreaterThan(
+          mockAddMessage.mock.invocationCallOrder.at(-1)!,
+        );
+      });
+
+      it("excludes public web search from AgentRun recording", async () => {
+        useAiSettingsStore.setState({
+          settings: {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "openrouter",
+            model: "openrouter/anthropic/claude-sonnet-4.6",
+          },
+        });
+        useChatStore.setState({ agentMode: false, ragEnabled: true });
+        sendReply();
+        await send();
+
+        expect(mockSendAgentMessage).toHaveBeenCalledOnce();
+        expect(notify).not.toHaveBeenCalled();
+      });
+
+      it("closes AgentRun on a transport error", async () => {
+        mockSendAgentMessage.mockRejectedValueOnce(
+          new Error("transport error"),
+        );
+        await send();
+
+        expect(notify).toHaveBeenLastCalledWith(
+          expect.objectContaining({ event: "closed", word: "provider_error" }),
+        );
+      });
+
+      it("closes a recorded switch requested while AgentRun is starting", async () => {
+        const starting = deferred<{ ok: true; value: { status: string } }>();
+        notify.mockReturnValueOnce(starting.promise);
+        const pending = send();
+        try {
+          await vi.waitFor(() => expect(notify).toHaveBeenCalledOnce());
+          expect(mockSendAgentMessage).not.toHaveBeenCalled();
+          useChatStore.getState().stopGeneration("workspace_switch");
+        } finally {
+          starting.resolve({ ok: true, value: { status: "recorded" } });
+          await pending;
+        }
+        expect(notify).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            event: "closed",
+            word: "workspace_switch",
+          }),
+        );
+        expect(mockSendAgentMessage).not.toHaveBeenCalled();
+        expect(mockAddMessage).not.toHaveBeenCalled();
+      });
+
+      it("keeps saving an unrecorded switch", async () => {
+        notify.mockResolvedValueOnce({
+          ok: true,
+          value: { status: "not_recording" },
+        });
+        mockSendAgentMessage.mockImplementationOnce(async () => {
+          useChatStore.getState().stopGeneration("project_switch");
+          throw new Error("transport stopped");
+        });
+        await send();
+
+        expect(mockAddMessage.mock.calls.map(([, role]) => role)).toEqual([
+          "user",
+        ]);
+        expect(notify).toHaveBeenCalledOnce();
+      });
+
+      it.each(["project_switch", "window_close", "author_stop"] as const)(
+        "applies AgentRun persistence rules for %s after a transport response",
+        async (cause) => {
+          const response =
+            deferred<Awaited<ReturnType<typeof chatApi.sendAgentMessage>>>();
+          mockSendAgentMessage
+            .mockResolvedValueOnce({
+              blocks: [
+                ...reply.blocks,
+                {
+                  type: "tool_use",
+                  id: "tool",
+                  name: "undeclared_tool",
+                  input: {},
+                },
+              ],
+              stopReason: "tool_use",
+            })
+            .mockReturnValueOnce(response.promise);
+          const pending = send();
+          try {
+            await vi.waitFor(() => {
+              expect(mockSendAgentMessage).toHaveBeenCalledTimes(2);
+              expect(useChatStore.getState().messages.at(-1)?.content).toBe(
+                "agent reply",
+              );
+            });
+            useChatStore.getState().stopGeneration(cause);
+          } finally {
+            response.resolve({ ...reply, blocks: [...reply.blocks] });
+            await pending;
+          }
+
+          if (cause === "author_stop") {
+            expect(mockAddMessage.mock.calls.map(([, role]) => role)).toEqual([
+              "user",
+              "assistant",
+            ]);
+            expect(notify).toHaveBeenNthCalledWith(
+              2,
+              expect.objectContaining({ event: "finalizing", word: cause }),
+            );
+          } else {
+            expect(mockAddMessage).not.toHaveBeenCalled();
+            expect(notify).toHaveBeenLastCalledWith(
+              expect.objectContaining({ event: "closed", word: cause }),
+            );
+          }
+        },
+      );
     });
 
     describe("AI settings changed while an Agent turn is pending", () => {
