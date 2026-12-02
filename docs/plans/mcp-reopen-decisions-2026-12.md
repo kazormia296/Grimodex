@@ -98,17 +98,24 @@ standalone の MCP server（`src-tauri/crates/grimodex-mcp`）は、`server.rs` 
 - 拒否が残る間、router の `call_tool` は handler に届かない。この PR の足場は、`GrimodexServer` の tool メソッドを seed DB（hidden を混ぜる）の上で直接呼ぶ形にする。拒否を外す PR ③で、router 経由（in-process の duplex）に置き換える。
 - 台帳の性質（router の全 tool が分類済みで、分類の無い新しい tool は失敗する）は、この PR でも変えない。
 
-### DR-MCP-8 Native が MCP に状態を出す契約（別 PR ②。この PR には含まない）
+### DR-MCP-8 Native が MCP に状態を出す契約（PR ②で実装。拒否は外さない）
 
 - 出所：問 63 Q2（「許容しない」）、問 65（案 E）、問 66（K3/2 の 5 行の確認）。台帳 K3/2MP-1（draftRef `nir1-d2a-mcp-profile-lease-proposal/1`、SHA-256 `f0e0d8b6cb5567eefdcd48b7286bb33ccbf31f9d50c40be32ad5f019a4a06cb2`）。docs PR #1343。
 - 中身：lock 1 本（`<userData>/.grimodex-profile.lock`）。MCP は呼び出しの間 shared、Native は段 1 で grant の消費の前に排他を `try_lock`（待たない）、取れなければ「MCP の使用中」で断る。消費が成功したら予約（`activation_reserved`）と同じ寿命で保持。共有 crate `grimodex-db` の `profile_lease` に実装を 1 つ置く。
 - Main から renderer への断り：既存の `busy` に写せる（`profileActivationStatusForError` は `lifecycle-busy` と `MAIN_GRANT_BUSY` をすでに `busy` に写す）。renderer の閉じた状態の集合は変わらない。lock を作れない内部の理由は default（`refused`）に落ちる。利用者向けの文言は公開時に別に確認する。
 - **拒否を外す PR ③は、この契約（PR ②）の merge の後**。
+- **PR ②の実装**（4 層）：
+  - `grimodex-db::profile_lease`：`try_acquire_exclusive`／`try_acquire_shared`（待たない）、`ensure_lock_file`、`ProfileLease`（drop で解放）、`ProfileLeaseError::{Busy, Unavailable}`。lock file は truncate しない（中身を壊さない）。呼び出しごとに新しい handle で開く（同じ process の中でも、別の呼び出しが同じ open file description を共有しない）。別 process の排他は、試験 binary を子として起動して確かめる（exclusive・shared・この process が持つ lease・殺された process の lease の 4 件）。
+  - Native（`profile_activation.rs` の `consume`、段 1）：**既存の断り（grant の検証など）を lock の前に置く**（lock の取得は grant の消費の直前。既存の断りの理由が、MCP の使用中に隠れない）。新しい断りは 2 つ：`mcp-in-use`（Main → renderer では `busy`）、`lease-unavailable`（lock を作れない・開けない。renderer では default の `refused`）。消費が成功したら、取れた lock を予約と同じ寿命で保持する。
+  - Main（`mcpSidecar.ts`・`index.ts`）：設定 JSON の `argsPrefix` に `--profile-egress-file <userData>/profile-egress.json`（絶対パス）を**明示**する（ライセンスファイルの隣からの推定〔問 63 Q1〕は、引数が無いときの代替）。`mcp-in-use` を `busy` に写す。
+  - MCP（`profile_gate.rs`・`lib.rs`・`server.rs`）：`call_tool` の入場で、shared lease を取ってから状態ファイルを読む（`admit`）。状態ファイルの場所が決まらない・lease が取れない・状態が Restricted／読めない場合は閉じる。**通っても `deny_tool_call` が残るので、この PR では全 tool が拒否のまま**。
+- 残る点（PR 本文に書く）：(1) 応答の送出の窓（DR-MCP-9）。(2) 公開版 v2.0.10 の sidecar は lock を知らず取らない（旧い MCP を新しい Native と組み合わせると、その呼び出しの最中の activation は断られない。v2.0.10 の MCP は拒否が無く全 tool を開けているので、この窓は今もある。PR ②・③で新しくできる窓ではない）。(3) Native が動いていない間に userData が書き込めないと、MCP は lock を作れず閉じる（`lease-unavailable` 相当。安全側）。(4) network FS 上の userData の lock の意味は保証しない（flock／LockFileEx の意味は OS とファイルシステムに依る）。(5) Main だけの unavailable は閉じない（問 65）。
 
 ### DR-MCP-9 応答の送出の窓（残る窓として進める）
 
 - 出所：draft §3.7・§6、問 66（問い 3 の (1)）、rmcp 3.9.0 の調査（`codex-jobs/mcp-contract-rmcp-survey.out.md`）。標準の `call_tool` と stdio では、応答の stdout への送出（flush）まで lock を保持できない（`CallToolResponse` は guard を載せられない enum。送出は別 task。送出完了の通知が無い）。塞ぐには、rmcp の service と writer の変更、または独自の `Transport<RoleServer>`（要求 ID で guard を受け渡す。複雑さは高い）が要る。
 - 統合の判断（2026-12-02）：**② は残る窓として進める**（窓は「`call_tool` の戻りから stdout の flush まで」。通常 µs〜ms の見込み。実測なし）。独自 Transport で塞ぐ案（②b）を利用者が望むかは、統合が伺う。回答まで着手しない。PR 本文に「見送った」と書く。
+- **利用者の回答（問 67、contracts `2bf2c8a79`）**：この窓は**許容**する。PR 本文に「flush まで保持するには独自の通信層か rmcp の変更が要り、見送った」と明記する。**制限モードを公開する前に再評価する**。②b は作らない。
 - 取消通知や stdin の EOF でも、handler の future は強制 drop されず完了まで走る（EOF 後の drain は最大 5 秒）。同期の DB 処理が長いと lock が長く保持され、activation が断られ続けうる（可用性。安全は損なわない）。PR 本文に書く。
 
 ## 検証（この PR）
