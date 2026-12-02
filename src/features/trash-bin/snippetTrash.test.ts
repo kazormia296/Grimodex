@@ -34,7 +34,11 @@ vi.mock(
   "@/features/editor/stickies/ownerStickyMemory",
   async (importOriginal) => ({
     ...(await importOriginal<object>()),
-    createOwnerStickyMemory: () => ({ capture: vi.fn(), restore: vi.fn() }),
+    createOwnerStickyMemory: () => ({
+      capture: vi.fn(),
+      captured: vi.fn(() => []),
+      restore: vi.fn(),
+    }),
   }),
 );
 
