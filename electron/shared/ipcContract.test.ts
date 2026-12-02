@@ -13913,8 +13913,11 @@ describe("DA-2 profile activation contract (DR-DA2-9, DR-DA2-16)", () => {
     ).toEqual([]);
     // In the whole contract, the Main-only names appear only as optional
     // members of NapiBackendLike (`name?(`), never as a use.
+    // Omit the shared wire's import path from the whole-source name scan.
     const uses = [
-      ...source.matchAll(new RegExp(`\\b(?:${MAIN_ONLY})\\b(?!\\?\\()`, "g")),
+      ...source
+        .replace(/from "\.\/agentRunLifecycleWire\.js";/u, "")
+        .matchAll(new RegExp(`\\b(?:${MAIN_ONLY})\\b(?!\\?\\()`, "g")),
     ].map((match) => match[0]);
     expect(uses).toEqual([]);
   });
@@ -13971,10 +13974,46 @@ describe("main-only AgentRun N-API (DR-A3-19)", () => {
     expect(registeredNames.sort()).toEqual(nativeNames.sort());
 
     expect(
-      [...Object.keys(NAPI_COMMANDS), ...SHELL_COMMAND_NAMES].filter((name) =>
-        /^agent(?:_run_|Run[A-Z])/u.test(name),
-      ),
+      [
+        ...Object.keys(NAPI_COMMANDS),
+        ...SHELL_COMMAND_NAMES.filter((name) => name !== "agent_run_notify"),
+      ].filter((name) => /^agent(?:_run_|Run[A-Z])/u.test(name)),
     ).toEqual([]);
+  });
+});
+
+describe("agent_run_notify shell contract", () => {
+  it("registers exactly one Main command and no Native entry", () => {
+    expect(
+      SHELL_COMMAND_NAMES.filter((name) => name === "agent_run_notify"),
+    ).toEqual(["agent_run_notify"]);
+    expect(Object.keys(NAPI_COMMANDS)).not.toContain("agent_run_notify");
+  });
+
+  it("returns the shell handler's value with no Native backend", async () => {
+    const request = {
+      event: "finalized",
+      projectId: "project",
+      operationId: "operation",
+      expectedWorkspacePath: "/workspace",
+    };
+    const handler = vi.fn(async () => ({ status: "recorded" }) as const);
+    await expect(
+      dispatchInvoke("agent_run_notify", request, {
+        backend: null,
+        shell: { agent_run_notify: handler },
+      }),
+    ).resolves.toEqual({ ok: true, value: { status: "recorded" } });
+    expect(handler).toHaveBeenCalledExactlyOnceWith(request);
+    await expect(
+      dispatchInvoke("agent_run_notify", request, {
+        backend: null,
+        shell: {},
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: expect.stringContaining("IPC_UNIMPLEMENTED"),
+    });
   });
 });
 

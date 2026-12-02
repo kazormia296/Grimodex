@@ -28,6 +28,10 @@ import {
   findInvalidAgentSettingChanges,
 } from "./agentSettingCatalog.js";
 import {
+  AGENT_RUN_NOTIFY_COMMAND,
+  type AgentRunNotifyResponse,
+} from "./agentRunLifecycleWire.js";
+import {
   isAuthorMemorySettingChange,
   type AuthorMemorySettingChange,
 } from "./authorMemorySettings.js";
@@ -13803,7 +13807,11 @@ function restoreLintWireError(e: unknown): unknown {
  * （窓ハンドルへの束縛が要るため ipc ルーターが invoke ごとに組み立てる）。
  */
 export type ShellCommandHandlers = Readonly<
-  Record<string, (args: CommandArgs) => Promise<unknown>>
+  Record<string, (args: CommandArgs) => Promise<unknown>> & {
+    [AGENT_RUN_NOTIFY_COMMAND]?: (
+      args: unknown,
+    ) => Promise<AgentRunNotifyResponse>;
+  }
 >;
 
 /**
@@ -13882,6 +13890,7 @@ export const SHELL_COMMAND_NAMES: readonly string[] = [
   // モデル能力の registry の写し（PR-C2、Q17）: 採用済みの写し（cache、無ければ同梱）を返す読み取り
   // 専用の 1 本。main の常駐 manager が持ち、Native へは行かない。取得を始める command は無い。
   MODEL_CAPABILITY_SNAPSHOT_COMMAND,
+  AGENT_RUN_NOTIFY_COMMAND,
   // Mastra agent turn (MP-3b, DR-MP3-4): a start that settles when the turn
   // does, and its cancel. Both are Main-owned; the route is closed in every
   // product launch (`mastraAgentTurnGate.ts`) and never reaches Native.

@@ -302,6 +302,17 @@ describe("own-data-read ledger (K3/2 区分の構成)", () => {
     expect(ledgers.internal).not.toContain("chat_agent_ir_select");
   });
 
+  it("classifies agent_run_notify as internal", () => {
+    const command = "agent_run_notify";
+    const ledgers = d2aRouteLedgersForTest();
+    expect(ledgers.internal).toContain(command);
+    expect(ledgers.denied).not.toContain(command);
+    expect(ledgers.ownDataRead).not.toContain(command);
+    expect(ledgers.nir1Publication).not.toContain(command);
+    expect(ledgers.stop).not.toContain(command);
+    expect(route(command)).toBe("internal");
+  });
+
   it("classifies the Mastra turn: start is provider-bound, cancel is stop, and answer is internal (MP-3b / MP-5a)", async () => {
     const ledgers = d2aRouteLedgersForTest();
     // The start sends the chat to the user's provider, like send_agent_message.

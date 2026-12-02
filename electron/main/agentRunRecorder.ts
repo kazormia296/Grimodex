@@ -39,12 +39,17 @@ type RunBackend = Required<
   >
 >;
 type Backend = RunBackend &
-  Pick<NapiBackendLike, "agentRunListFinalizing" | "agentRunRecover">;
+  Pick<
+    NapiBackendLike,
+    "agentRunListFinalizing" | "agentRunRecover" | "agentRunListOwned"
+  >;
 
 interface RunKey {
   senderId: number;
   operationId: string;
 }
+
+type LifecycleKey = RunKey & { projectId?: string };
 
 interface RunBinding extends RunKey {
   projectId: string;
@@ -111,10 +116,26 @@ type FinalizingRun = Pick<Recovery, "runId" | "version"> & {
   originAssistantMessageId: string;
   ownedByCaller: boolean;
 };
+type OwnedRun = Pick<
+  StatusRead,
+  "runId" | "version" | "projectId" | "chatSessionId"
+> & {
+  turnId: string;
+  status:
+    | "running"
+    | "waiting_user"
+    | "waiting_approval"
+    | "finalizing"
+    | "interrupted";
+  originUserMessageId: string;
+  originAssistantMessageId?: string | null;
+};
 type WorkspaceRecovery =
   | {
       kind: "done";
       results: Pick<Recovery, "runId" | "outcome">[];
+      // The switch coordinator also accepts recorder implementations without this field.
+      ownLeftovers?: Pick<Recovery, "runId" | "outcome">[];
       ownerFailures: number;
     }
   | {
@@ -203,17 +224,17 @@ interface AgentRunRecorder
   recordResponse(input: ResponseInput): Promise<ResponseResult>;
   recordSubagentExecution(input: ExecutionInput): Promise<void>;
   beginFinalizing(
-    key: RunKey,
+    key: LifecycleKey,
     target: AgentRunTerminalReason,
     assistantMessageId: string,
   ): Promise<AgentRunState | undefined>;
-  finishFinalizing(key: RunKey): Promise<AgentRunState | undefined>;
+  finishFinalizing(key: LifecycleKey): Promise<AgentRunState | undefined>;
   finishWithoutMessages(
-    key: RunKey,
+    key: LifecycleKey,
     target: AgentRunTerminalReason,
   ): Promise<AgentRunState | undefined>;
   interrupt(
-    key: RunKey,
+    key: LifecycleKey,
     reason: InterruptReason,
   ): Promise<AgentRunState | undefined>;
   interruptAll(reason: InterruptReason): Promise<string[]>;
@@ -632,11 +653,19 @@ export function createAgentRunRecorder({
   }
 
   async function lifecycle(
-    key: RunKey,
+    key: LifecycleKey,
     op: (scope: Workspace, run: TrackedRun) => Promise<AgentRunState>,
   ) {
     const scope = workspace;
     if (!scope.quiescing && !isEnabled()) return;
+    const operation = scope.operations.get(operationKey(key));
+    if (
+      operation &&
+      key.projectId !== undefined &&
+      operation.binding.projectId !== key.projectId
+    ) {
+      return;
+    }
     assertAdmission(scope);
     return byOperation(scope, key, (run) => op(scope, run), "transition");
   }
@@ -787,6 +816,15 @@ export function createAgentRunRecorder({
     }
 
     const fallback = "AGENT_RUN_RECOVERY_FAILED";
+    function recoveryErrorCode(error: unknown) {
+      const message = error instanceof Error ? error.message : error;
+      const leadingCode =
+        typeof message === "string"
+          ? /^AGENT_RUN_[A-Z0-9_]+\b/u.exec(message)?.[0]
+          : undefined;
+      return parseAgentRunErrorCode(leadingCode) ?? fallback;
+    }
+
     if (!backend.agentRunListFinalizing || !backend.agentRunRecover) {
       return { kind: "skipped", reason: "native_error", code: fallback };
     }
@@ -854,19 +892,81 @@ export function createAgentRunRecorder({
           }
         }
       }
-      return { kind: "done", results, ownerFailures };
+      const listedOwned = await backend.agentRunListOwned?.({});
+      skipped = recoverySkip();
+      if (skipped) return skipped;
+      const ownRuns =
+        listedOwned === undefined
+          ? []
+          : (JSON.parse(listedOwned) as OwnedRun[]);
+      const ownLeftovers: Pick<Recovery, "runId" | "outcome">[] = [];
+      for (const run of ownRuns) {
+        const { runId, status, version } = run;
+        if (status === "interrupted") continue;
+        // Native can list a new Run before start registers its runId.
+        if (
+          scope.runs.has(runId) ||
+          [...scope.operations.values()].some(
+            ({ binding }) =>
+              binding.chatSessionId === run.chatSessionId &&
+              binding.operationId === run.turnId,
+          )
+        )
+          continue;
+
+        const write = { runId, version, reason: "workspace_switched" };
+        try {
+          let reply: string;
+          if (status === "finalizing") {
+            const assistantMessageId = run.originAssistantMessageId;
+            if (!readTurnPersistence || !assistantMessageId) continue;
+            const persistence = await readTurnPersistence({
+              projectId: run.projectId,
+              chatSessionId: run.chatSessionId,
+              userMessageId: run.originUserMessageId,
+              assistantMessageId,
+            });
+            skipped = recoverySkip();
+            if (skipped) return skipped;
+            const { userMessageComplete, assistantMessageComplete } =
+              persistence ?? {};
+            if (
+              typeof userMessageComplete !== "boolean" ||
+              typeof assistantMessageComplete !== "boolean"
+            )
+              continue;
+            reply = await backend.agentRunRecoverFinalizing({
+              ...write,
+              userMessageComplete,
+              assistantMessageComplete,
+            });
+          } else {
+            reply = await backend.agentRunInterrupt({
+              ...write,
+              expectedStatus: status,
+            });
+          }
+          skipped = recoverySkip();
+          if (skipped) return skipped;
+          const outcome =
+            status === "finalizing"
+              ? (JSON.parse(reply) as Recovery).outcome
+              : "interrupted";
+          ownLeftovers.push({ runId, outcome });
+        } catch (error) {
+          skipped = recoverySkip();
+          if (skipped) return skipped;
+          logger?.warn(recoveryErrorCode(error));
+        }
+      }
+      return { kind: "done", results, ownLeftovers, ownerFailures };
     } catch (error) {
       const skipped = recoverySkip();
       if (skipped) return skipped;
-      const message = error instanceof Error ? error.message : error;
-      const leadingCode =
-        typeof message === "string"
-          ? /^AGENT_RUN_[A-Z0-9_]+\b/u.exec(message)?.[0]
-          : undefined;
       return {
         kind: "skipped",
         reason: "native_error",
-        code: parseAgentRunErrorCode(leadingCode) ?? fallback,
+        code: recoveryErrorCode(error),
       };
     }
   }

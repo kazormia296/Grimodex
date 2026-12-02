@@ -375,6 +375,7 @@ const INTERNAL_COMMANDS = new Set([
   "agent_foreshadow_create",
   "agent_foreshadow_update",
   "agent_propose_scene_body",
+  "agent_run_notify",
   "agent_scene_event_link",
   "agent_scene_event_link_batch",
   "agent_scene_event_unlink",
