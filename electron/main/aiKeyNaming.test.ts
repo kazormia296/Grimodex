@@ -11,6 +11,8 @@ import {
   keyringService,
   keyringUser,
   keyringUserCandidates,
+  OPENAI_COMPAT_ORIGIN_SERVICE,
+  openaiCompatibleAccount,
   resolveApiKey,
   type KeyLookup,
 } from "./aiKeyNaming.js";
@@ -80,33 +82,39 @@ describe("resolveApiKey", () => {
     );
   });
 
-  it("OpenAI 互換は endpoint 単位で解決し、無ければ空文字（任意）", () => {
+  it("OpenAI 互換は endpoint ID と origin が一致した場合だけキーを返す", () => {
+    const origin = "https://example.test";
+    const account = openaiCompatibleAccount("ep1", origin);
     const found = lookup({
-      "grimodex-openai-compatible\x00ep1": "sk-ep1",
+      [`${OPENAI_COMPAT_ORIGIN_SERVICE}\x00${account}`]: "sk-ep1",
     });
-    expect(resolveApiKey("openai-compatible", "ep1", found)).toBe("sk-ep1");
-    // 未設定は空文字（throw しない）。
-    expect(resolveApiKey("openai-compatible", "ep2", found)).toBe("");
+    expect(resolveApiKey("openai-compatible", "ep1", found, origin)).toBe(
+      "sk-ep1",
+    );
+    expect(resolveApiKey("openai-compatible", "ep2", found, origin)).toBe("");
+    expect(
+      resolveApiKey("openai-compatible", "ep1", found, "http://example.test"),
+    ).toBe("");
+    expect(resolveApiKey("openai-compatible", "ep1", found)).toBe("");
   });
 
-  it('"default" エンドポイントは legacy user のキーへフォールバックする', () => {
+  it("互換キーの解決は endpoint ID だけの旧 account を読まない", () => {
     const legacyOnly = lookup({
+      "grimodex-openai-compatible\x00default": "sk-old",
       "grimodex-openai-compatible\x00grimodex-user": "sk-legacy",
     });
-    // "default" 自身のキーは無いが、legacy(grimodex-user) にあるので継続。
-    expect(resolveApiKey("openai-compatible", "default", legacyOnly)).toBe(
-      "sk-legacy",
+    const origin = "https://example.test";
+    expect(
+      resolveApiKey("openai-compatible", "default", legacyOnly, origin),
+    ).toBe("");
+    expect(hasApiKey("openai-compatible", "default", legacyOnly, origin)).toBe(
+      false,
     );
   });
 });
 
 describe("hasApiKey", () => {
-  it("候補のいずれかに在れば true", () => {
-    const legacyOnly = lookup({
-      "grimodex-openai-compatible\x00grimodex-user": "sk",
-    });
-    expect(hasApiKey("openai-compatible", "default", legacyOnly)).toBe(true);
-    expect(hasApiKey("openai-compatible", "ep1", legacyOnly)).toBe(false);
+  it("互換以外の provider は旧来の account を使う", () => {
     expect(hasApiKey("openai", null, lookup({}))).toBe(false);
     expect(
       hasApiKey(

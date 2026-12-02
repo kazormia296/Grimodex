@@ -3,7 +3,7 @@
 // checks, the handle binding, the stops on a destroyed sender, a closed
 // window or a replaced caller, and Main's key verdict — through the real
 // router and the real profile gate with a mocked Native backend.
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -754,18 +754,44 @@ describe("with the seam open (DR-DD1B-2, -5, -6, -7)", () => {
       encryptString: (plain) => Buffer.from(`enc:${plain}`, "utf8"),
       decryptString: (buffer) => buffer.toString("utf8").slice(4),
     };
+    // Keys of an OpenAI-compatible endpoint are bound to the origin of its
+    // saved URL, so the store needs the saved endpoints before it takes a key.
+    const endpoints = ["local-1", "local-2", "default"].map((id, index) => ({
+      id,
+      baseUrl: `http://127.0.0.1:${11434 + index}/v1`,
+    }));
+    const keySettings = { openaiCompatibleEndpoints: endpoints };
     const verdictFor = async (
       endpointId: string,
-      save: (store: ReturnType<typeof createKeyStore>) => void,
+      prepare: {
+        /** A key stored before the origin binding, under the old account. */
+        legacyAccount?: string;
+        save?: (store: ReturnType<typeof createKeyStore>) => void;
+      },
     ): Promise<unknown> => {
-      const store = createKeyStore(journeyDir(), storage, "linux");
-      save(store);
+      const dir = journeyDir();
+      if (prepare.legacyAccount !== undefined) {
+        writeFileSync(
+          path.join(dir, "ai-keys.json"),
+          JSON.stringify({
+            "grimodex-openai-compatible": {
+              [prepare.legacyAccount]: storage
+                .encryptString("sk")
+                .toString("base64"),
+            },
+          }),
+        );
+      }
+      const store = createKeyStore(dir, storage, "linux");
+      await store.migrateOpenaiCompatibleKeys(async () => keySettings);
+      prepare.save?.(store);
       const { native, invoke } = await rig({
         launch: activeLaunch(),
         secrets: store,
       });
       native.settings = {
         provider: "openai-compatible",
+        openaiCompatibleEndpoints: endpoints,
         activeOpenaiCompatibleEndpointId: endpointId,
       };
       await invoke("nir1_local_generation_start", START);
@@ -773,26 +799,25 @@ describe("with the seam open (DR-DD1B-2, -5, -6, -7)", () => {
     };
     // The endpoint's own account.
     expect(
-      await verdictFor("local-1", (store) =>
-        store.saveApiKey("openai-compatible", "local-1", "sk"),
-      ),
+      await verdictFor("local-1", {
+        save: (store) =>
+          store.saveApiKey("openai-compatible", "local-1", "sk", keySettings),
+      }),
     ).toEqual({ endpointId: "local-1", keyVerdict: "present" });
-    // The legacy account counts for `default` only.
+    // The legacy account counts for `default` only: the one-time migration
+    // binds it to the `default` endpoint's origin.
     expect(
-      await verdictFor("default", (store) =>
-        store.saveApiKey("openai-compatible", null, "sk"),
-      ),
+      await verdictFor("default", { legacyAccount: "grimodex-user" }),
     ).toEqual({ endpointId: "default", keyVerdict: "present" });
     expect(
-      await verdictFor("local-1", (store) =>
-        store.saveApiKey("openai-compatible", null, "sk"),
-      ),
+      await verdictFor("local-1", { legacyAccount: "grimodex-user" }),
     ).toEqual({ endpointId: "local-1", keyVerdict: "absent" });
     // Another endpoint's key is not this endpoint's.
     expect(
-      await verdictFor("local-1", (store) =>
-        store.saveApiKey("openai-compatible", "local-2", "sk"),
-      ),
+      await verdictFor("local-1", {
+        save: (store) =>
+          store.saveApiKey("openai-compatible", "local-2", "sk", keySettings),
+      }),
     ).toEqual({ endpointId: "local-1", keyVerdict: "absent" });
   });
 
