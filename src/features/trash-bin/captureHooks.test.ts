@@ -10,6 +10,7 @@ import type { CodexEntry } from "@/features/codex/api";
 import type { Snippet } from "@/features/snippets/api";
 import type { TreeNode } from "@/features/tree/api";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
+import type { EditorSticky } from "@/features/editor/stickies/editorStickyTypes";
 import type {
   CodexEntryPayload,
   ForeshadowPayload,
@@ -408,5 +409,156 @@ describe("空コンテンツのキャプチャは skip される", () => {
       tempId: "tmp",
     });
     expect(enqueueSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("ゴミ箱の記録に付箋を残す", () => {
+  const body = JSON.stringify({
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text: "本文" }] }],
+  });
+  function sticky(over: Partial<EditorSticky> = {}): EditorSticky {
+    return {
+      id: "sticky-1",
+      projectId: "p",
+      documentKey: { kind: "tree", id: "node-1", storage: "database" },
+      body,
+      paletteId: "post-it-playful",
+      colorSlot: 2,
+      inlineOffset: 12.5,
+      blockOffset: 40,
+      zIndex: 3,
+      version: 7,
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+      ...over,
+    };
+  }
+  const kept = {
+    body,
+    paletteId: "post-it-playful",
+    colorSlot: 2,
+    inlineOffset: 12.5,
+    blockOffset: 40,
+    zIndex: 3,
+  };
+  const payloadOf = () =>
+    enqueueSpy.mock.calls.at(-1)![0].payload as Record<string, unknown>;
+
+  it("scene: 本文・色・位置・重なり順だけを残す（database と file の両方）", () => {
+    captureSceneDeletion({
+      projectId: "p",
+      node: makeNode(),
+      content: body,
+      folderHintName: null,
+      tempId: "tmp-s",
+      stickies: [
+        sticky(),
+        sticky({
+          id: "sticky-2",
+          documentKey: { kind: "tree", id: "node-1", storage: "file" },
+        }),
+      ],
+    });
+    expect(payloadOf().stickies).toStrictEqual([kept, kept]);
+  });
+
+  it("codex: phase の付箋は残さない（復元で phase が戻らない）", () => {
+    captureCodexDeletion({
+      projectId: "p",
+      entry: makeCodex(),
+      categoryLabel: null,
+      iconName: null,
+      tempId: "tmp-c",
+      stickies: [
+        sticky({
+          documentKey: { kind: "codex", id: "cx-1", phaseId: "phase-1" },
+        }),
+        sticky({
+          zIndex: 9,
+          documentKey: { kind: "codex", id: "cx-1", phaseId: null },
+        }),
+      ],
+    });
+    expect(payloadOf().stickies).toStrictEqual([{ ...kept, zIndex: 9 }]);
+  });
+
+  it("snippet: 付箋を残す", () => {
+    captureSnippetDeletion({
+      projectId: "p",
+      snippet: makeSnippet(),
+      tempId: "tmp-sn",
+      stickies: [sticky({ documentKey: { kind: "snippet", id: "sn-1" } })],
+    });
+    expect(payloadOf().stickies).toStrictEqual([kept]);
+  });
+
+  it("本文が空でも、付箋があれば保存する", () => {
+    captureSceneDeletion({
+      projectId: "p",
+      node: makeNode(),
+      content: "{}",
+      folderHintName: null,
+      tempId: "tmp-blank-s",
+      stickies: [sticky()],
+    });
+    expect(payloadOf().stickies).toStrictEqual([kept]);
+    captureCodexDeletion({
+      projectId: "p",
+      entry: makeCodex({ summary: "", content: "{}" }),
+      categoryLabel: null,
+      iconName: null,
+      tempId: "tmp-blank-c",
+      stickies: [
+        sticky({
+          documentKey: { kind: "codex", id: "cx-1", phaseId: null },
+        }),
+      ],
+    });
+    captureSnippetDeletion({
+      projectId: "p",
+      snippet: makeSnippet({ content: "{}" }),
+      tempId: "tmp-blank-sn",
+      stickies: [sticky({ documentKey: { kind: "snippet", id: "sn-1" } })],
+    });
+    expect(enqueueSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("本文が読めなかった場面は、復元できる空の本文で保存する", () => {
+    captureSceneDeletion({
+      projectId: "p",
+      node: makeNode(),
+      content: "",
+      folderHintName: null,
+      tempId: "tmp-unread",
+      stickies: [sticky()],
+    });
+    expect(payloadOf().body).toBe("{}");
+  });
+
+  it("本文が空の Codex に Phase の付箋しか無ければ、保存しない", () => {
+    captureCodexDeletion({
+      projectId: "p",
+      entry: makeCodex({ summary: "", content: "{}" }),
+      categoryLabel: null,
+      iconName: null,
+      tempId: "tmp-phase-only",
+      stickies: [
+        sticky({
+          documentKey: { kind: "codex", id: "cx-1", phaseId: "phase-1" },
+        }),
+      ],
+    });
+    expect(enqueueSpy).not.toHaveBeenCalled();
+  });
+
+  it("付箋が無ければ欄を足さない", () => {
+    captureSnippetDeletion({
+      projectId: "p",
+      snippet: makeSnippet(),
+      tempId: "tmp-sn-2",
+      stickies: [],
+    });
+    expect(payloadOf()).not.toHaveProperty("stickies");
   });
 });

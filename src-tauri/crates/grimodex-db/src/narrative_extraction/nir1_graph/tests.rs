@@ -5581,8 +5581,7 @@ fn ranked_graph() -> (Vec<Nir1GraphNode>, Vec<Nir1GraphEdge>) {
 }
 
 fn pin_workspace(entities: &[&str]) -> Result<crate::Database> {
-    let db = crate::Database::new(std::path::Path::new(":memory:"))?;
-    db.migrate()?;
+    let db = crate::test_support::current_schema_memory()?;
     db.with_conn(|conn| {
         for entity in entities {
             conn.execute(

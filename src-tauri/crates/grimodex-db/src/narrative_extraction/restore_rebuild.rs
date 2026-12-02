@@ -6599,7 +6599,6 @@ mod tests {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use rusqlite::params;
     use std::collections::BTreeMap;
-    use std::path::Path;
     use std::sync::atomic::AtomicUsize;
 
     type StoredEdgeState = (String, Option<String>, String, String);
@@ -6638,7 +6637,7 @@ mod tests {
 
     #[test]
     fn preempted_run_cleanup_keeps_the_exact_owner_when_mutex_is_busy() {
-        let db = test_db();
+        let db = current_schema_db();
         let run = db
             .with_conn(|conn| {
                 conn.execute(
@@ -6712,7 +6711,7 @@ mod tests {
 
     #[test]
     fn verify_failure_recorder_cancellation_transfers_the_exact_run() -> anyhow::Result<()> {
-        let db = test_db();
+        let db = current_schema_db();
         let run_id = db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO narrative_semantic_epochs
@@ -6790,7 +6789,7 @@ mod tests {
 
     #[test]
     fn rebuild_failure_recorder_cancellation_transfers_the_exact_run() -> anyhow::Result<()> {
-        let db = test_db();
+        let db = current_schema_db();
         let run_id = db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO narrative_semantic_epochs
@@ -6967,7 +6966,7 @@ mod tests {
 
     #[test]
     fn controlled_coverage_rebuild_and_skip_entrypoints_propagate_stop() -> anyhow::Result<()> {
-        let db = test_db();
+        let db = current_schema_db();
         db.with_conn_mut(|conn| {
             let mut coverage_control = StopAt(GraphWorkStage::Coverage);
             let coverage_error =
@@ -7019,7 +7018,7 @@ mod tests {
 
     #[test]
     fn controlled_rebuild_head_lookup_does_not_normalize_stop_to_diagnostic() {
-        let db = test_db();
+        let db = current_schema_db();
         let error = db
             .with_conn_mut(|conn| {
                 conn.execute("DROP TABLE narrative_dependency_declaration_heads", [])?;
@@ -7155,12 +7154,6 @@ mod tests {
         assert!(is_validation_terminated(&error));
     }
 
-    fn test_db() -> Database {
-        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-        db.migrate().expect("migrate");
-        seed_database(db)
-    }
-
     fn current_schema_db() -> Database {
         seed_database(crate::test_support::current_schema_memory().expect("current-schema fixture"))
     }
@@ -7190,7 +7183,7 @@ mod tests {
 
     #[test]
     fn project_restored_mints_an_epoch_with_reason_restore() {
-        let db = test_db();
+        let db = current_schema_db();
         let epoch_id = db
             .with_conn(|conn| {
                 rotate_epoch_for_restore_in_tx(
@@ -7214,7 +7207,7 @@ mod tests {
 
     #[test]
     fn semantic_epoch_reset_mints_an_epoch_with_reason_migration() {
-        let db = test_db();
+        let db = current_schema_db();
         let epoch_id = db
             .with_conn(|conn| {
                 rotate_epoch_for_restore_in_tx(conn, "project-1", "semantic-epoch-reset", None)
@@ -7232,7 +7225,7 @@ mod tests {
 
     #[test]
     fn unrecognized_structural_impact_event_rotates_nothing() {
-        let db = test_db();
+        let db = current_schema_db();
         let result = db
             .with_conn(|conn| {
                 rotate_epoch_for_restore_in_tx(conn, "project-1", "schema-component-changed", None)
@@ -7251,7 +7244,7 @@ mod tests {
 
     #[test]
     fn two_restores_advance_the_epoch_number_and_keep_it_current() {
-        let db = test_db();
+        let db = current_schema_db();
         db.with_conn(|conn| {
             rotate_epoch_for_restore_in_tx(conn, "project-1", "project-restored", None)
         })
@@ -7323,7 +7316,7 @@ mod tests {
 
     #[test]
     fn installed_restore_identity_mints_each_project_epoch_exactly_once() {
-        let db = test_db();
+        let db = current_schema_db();
         let project_ids = db
             .with_conn(|conn| {
                 let mut statement = conn.prepare("SELECT id FROM projects ORDER BY id ASC")?;
@@ -7356,7 +7349,7 @@ mod tests {
 
     #[test]
     fn system_run_timestamps_are_cross_kind_monotonic_and_project_scoped() {
-        let same_project = test_db();
+        let same_project = current_schema_db();
         let same_project_created = same_project
             .with_conn(|conn| {
                 conn.execute(
@@ -7435,7 +7428,7 @@ mod tests {
             })
             .expect("validate max lifecycle overflow");
 
-        let separate_project = test_db();
+        let separate_project = current_schema_db();
         let current_project_created = separate_project
             .with_conn(|conn| {
                 conn.execute(
@@ -7964,7 +7957,7 @@ mod tests {
 
     #[test]
     fn rebuild_derived_state_fails_closed_with_no_epoch() {
-        let db = test_db();
+        let db = current_schema_db();
         let error = rebuild_narrative_derived_state_for_project(&db, "project-1")
             .expect_err("a project with no epoch must fail closed");
         assert!(error
@@ -7974,7 +7967,7 @@ mod tests {
 
     #[test]
     fn rebuild_derived_state_is_a_no_op_pass_with_zero_edges() {
-        let db = test_db();
+        let db = current_schema_db();
         seed_epoch_for_rebuild(&db, "project-1");
 
         let outcome = rebuild_narrative_derived_state_for_project(&db, "project-1")
@@ -8003,7 +7996,7 @@ mod tests {
 
     #[test]
     fn foreground_rebuild_records_outcome_and_waits_for_exact_barrier_release() {
-        let db = test_db();
+        let db = current_schema_db();
         let epoch_id = seed_epoch_for_rebuild(&db, "project-1");
         let marker = super::super::maintenance_runtime::NarrativeSystemWorkMarker {
             trigger: "workspace-opened".to_string(),
@@ -8065,7 +8058,7 @@ mod tests {
 
     #[test]
     fn controlled_rebuild_stop_after_work_finalizes_run_before_returning() {
-        let db = test_db();
+        let db = current_schema_db();
         seed_epoch_for_rebuild(&db, "project-1");
         let mut control = StopAt(GraphWorkStage::ResultAssembly);
 
@@ -8097,7 +8090,7 @@ mod tests {
 
     #[test]
     fn controlled_rebuild_preserves_typed_stop_when_finalization_sees_epoch_rotation() {
-        let db = test_db();
+        let db = current_schema_db();
         seed_epoch_for_rebuild(&db, "project-1");
         let mut control = RotateEpochThenStop {
             db: &db,
@@ -8140,7 +8133,7 @@ mod tests {
 
     #[test]
     fn rebuild_failure_persists_versioned_evidence_before_failed_status() {
-        let db = test_db();
+        let db = current_schema_db();
         let epoch_id = seed_epoch_for_rebuild(&db, "project-1");
         let edge_id = seed_run_edge(&db, "project-1", "run-1", "project:scene:scene-live");
         db.with_conn(|conn| {
@@ -8194,7 +8187,7 @@ mod tests {
 
     #[test]
     fn rebuild_projection_failure_rolls_back_status_and_terminal_evidence() {
-        let db = test_db();
+        let db = current_schema_db();
         seed_epoch_for_rebuild(&db, "project-1");
         let edge_id = seed_run_edge(&db, "project-1", "run-1", "project:scene:scene-live");
         db.with_conn(|conn| {
@@ -8250,7 +8243,7 @@ mod tests {
 
     #[test]
     fn rebuild_success_never_reports_success_when_finalization_fails() {
-        let db = test_db();
+        let db = current_schema_db();
         seed_epoch_for_rebuild(&db, "project-1");
         db.with_conn(|conn| {
             conn.execute_batch(
@@ -8293,7 +8286,7 @@ mod tests {
 
     #[test]
     fn rebuild_work_and_finalization_failures_return_both_contexts() {
-        let db = test_db();
+        let db = current_schema_db();
         seed_epoch_for_rebuild(&db, "project-1");
         let edge_id = seed_run_edge(&db, "project-1", "run-1", "project:scene:scene-live");
         db.with_conn(|conn| {
@@ -8324,7 +8317,7 @@ mod tests {
 
     #[test]
     fn rebuild_publish_rejects_a_rotated_epoch_before_writing_a_consumer() {
-        let db = test_db();
+        let db = current_schema_db();
         let epoch_id = seed_epoch_for_rebuild(&db, "project-1");
         let run_id = db
             .with_conn_mut(|conn| {
@@ -8380,7 +8373,7 @@ mod tests {
 
     #[test]
     fn rebuild_finalization_after_epoch_rotation_is_failed_and_returns_error() {
-        let db = test_db();
+        let db = current_schema_db();
         let epoch_id = seed_epoch_for_rebuild(&db, "project-1");
         let run_id = db
             .with_conn_mut(|conn| {
@@ -8508,7 +8501,7 @@ mod tests {
 
     #[test]
     fn rebuild_derived_state_reuses_a_still_running_run_but_not_a_completed_one() {
-        let db = test_db();
+        let db = current_schema_db();
         let epoch_id = seed_epoch_for_rebuild(&db, "project-1");
 
         let first = rebuild_narrative_derived_state_for_project(&db, "project-1")
@@ -9773,7 +9766,7 @@ mod tests {
 
     #[test]
     fn rebuild_replaces_old_fresh_authority_when_every_edge_becomes_unresolvable() {
-        let db = test_db();
+        let db = current_schema_db();
         seed_sealed_snapshot_run(&db, "project-1", "run-1");
         seed_sealed_snapshot_run(&db, "project-1", "run-2");
         let edge_id = db
@@ -9932,7 +9925,7 @@ mod tests {
 
     #[test]
     fn rebuild_replaces_existing_freshness_for_an_unknown_consumer_kind() {
-        let db = test_db();
+        let db = current_schema_db();
         let epoch_id = seed_epoch_for_rebuild(&db, "project-1");
         let edge_id = "edge-unknown-consumer-authority";
         let consumer_kind = "application-contribution";
@@ -10024,7 +10017,7 @@ mod tests {
 
     #[test]
     fn rebuild_keeps_an_unresolvable_edge_unknown_when_evaluable_edges_are_mixed_in() {
-        let db = test_db();
+        let db = current_schema_db();
         seed_sealed_snapshot_run(&db, "project-1", "run-1");
         seed_sealed_snapshot_run(&db, "project-1", "run-2");
         let current_token = current_scene_revision_token(&db, "scene-live");
@@ -10822,7 +10815,7 @@ mod tests {
 
     #[test]
     fn a_verify_run_records_its_report_under_a_completed_run() {
-        let db = test_db();
+        let db = current_schema_db();
         seed_run_edge(&db, "project-1", "run-1", "project:scene:scene-live");
         let epoch_id = db
             .with_conn(|conn| create_epoch_in_tx(conn, "project-1", "initial", None))
@@ -10893,7 +10886,7 @@ mod tests {
 
     #[test]
     fn verify_resolution_failure_rolls_back_status_and_outcome() {
-        let db = test_db();
+        let db = current_schema_db();
         let epoch_id = seed_epoch_for_rebuild(&db, "project-1");
         let failure_run_id = db
             .with_conn_mut(|conn| {
@@ -10997,7 +10990,7 @@ mod tests {
 
     #[test]
     fn verify_reused_legacy_running_run_fails_closed_without_duplicate_execution() {
-        let db = test_db();
+        let db = current_schema_db();
         let epoch_id = db
             .with_conn(|conn| create_epoch_in_tx(conn, "project-1", "initial", None))
             .expect("create Verify epoch");
@@ -11039,7 +11032,7 @@ mod tests {
 
     #[test]
     fn a_verify_run_needs_a_semantic_epoch() {
-        let db = test_db();
+        let db = current_schema_db();
         seed_run_edge(&db, "project-1", "run-1", "project:scene:scene-live");
 
         let error = run_dependency_verify_for_project(&db, "project-1")
@@ -11052,7 +11045,7 @@ mod tests {
 
     #[test]
     fn project_verify_detects_an_edge_state_left_over_from_a_prior_epoch() {
-        let db = test_db();
+        let db = current_schema_db();
         let edge_id = seed_run_edge(&db, "project-1", "run-1", "project:scene:scene-live");
         let old_epoch_id = db
             .with_conn(|conn| create_epoch_in_tx(conn, "project-1", "initial", None))
@@ -11132,7 +11125,7 @@ mod tests {
 
     #[test]
     fn project_verify_does_not_dirty_on_durable_terminal_history_from_prior_epoch() {
-        let db = test_db();
+        let db = current_schema_db();
         let old_epoch_id = seed_epoch_for_rebuild(&db, "project-1");
         let current_epoch_id = db
             .with_conn(|conn| {
@@ -11398,7 +11391,7 @@ mod tests {
             "Contribution Verify inputs must include missing Operation closure rows"
         );
 
-        let cursor_db = test_db();
+        let cursor_db = current_schema_db();
         let cursor_epoch = cursor_db
             .with_conn(|conn| create_epoch_in_tx(conn, "project-1", "initial", None))
             .expect("seed current epoch for cursor closure");
@@ -11566,7 +11559,7 @@ mod tests {
 
     #[test]
     fn graph_state_cas_ignores_cursor_bookkeeping_but_binds_semantic_cursor_state() {
-        let db = test_db();
+        let db = current_schema_db();
         let epoch_id = db
             .with_conn(|conn| create_epoch_in_tx(conn, "project-1", "initial", None))
             .expect("seed current epoch for cursor read closure");
@@ -12074,7 +12067,7 @@ mod tests {
             SOURCE_IDENTITY_PREFIXES,
         };
         use crate::narrative_extraction::source_revision::resolve_source_revision;
-        let db = crate::test_support::fresh_migrated_memory().expect("migrated database");
+        let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             conn.execute("INSERT INTO projects (id, title) VALUES ('p1', 'P')", [])?;
             for prefix in SOURCE_IDENTITY_PREFIXES {
@@ -12133,7 +12126,7 @@ mod tests {
         adapter: ControlledSuccessAdapter,
         hold: bool,
     ) -> (String, String, Vec<(String, bool, String)>) {
-        let db = test_db();
+        let db = current_schema_db();
         let epoch_id = seed_epoch_for_rebuild(&db, "project-1");
         let (run_kind, work_key) = match adapter {
             ControlledSuccessAdapter::Verify => (
@@ -12291,7 +12284,7 @@ mod tests {
     fn run_controlled_verify_cancelled_after_creation(
         quarantine: bool,
     ) -> (anyhow::Error, Vec<(String, bool, String)>, Vec<String>) {
-        let db = test_db();
+        let db = current_schema_db();
         let epoch_id = seed_epoch_for_rebuild(&db, "project-1");
         let run_attached = std::sync::atomic::AtomicBool::new(false);
         let hook_calls = std::sync::Mutex::new(Vec::<(String, bool, String)>::new());

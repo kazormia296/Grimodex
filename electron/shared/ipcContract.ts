@@ -27,6 +27,10 @@ import {
   containsAgentSettingKey,
   findInvalidAgentSettingChanges,
 } from "./agentSettingCatalog.js";
+import {
+  isAuthorMemorySettingChange,
+  type AuthorMemorySettingChange,
+} from "./authorMemorySettings.js";
 import { MODEL_CAPABILITY_SNAPSHOT_COMMAND } from "./modelCapabilitySnapshotWire.js";
 import {
   MASTRA_AGENT_TURN_ANSWER_COMMAND,
@@ -905,6 +909,29 @@ export interface NapiBackendLike {
     expectedWorkspacePath: string,
     projectId: string,
   ): Promise<string>;
+  authorMemorySettingsGet?(
+    expectedWorkspacePath: string,
+    projectId: string,
+  ): Promise<string>;
+  authorMemorySettingSet?(
+    expectedWorkspacePath: string,
+    projectId: string,
+    change: AuthorMemorySettingChange,
+  ): Promise<string>;
+  authorMemoryNoteGet?(
+    expectedWorkspacePath: string,
+    projectId: string,
+  ): Promise<string>;
+  authorMemoryNoteSet?(
+    expectedWorkspacePath: string,
+    projectId: string,
+    note: string | null,
+  ): Promise<string>;
+  authorMemoryObservationsClear?(
+    expectedWorkspacePath: string,
+    projectId: string,
+    threadId: string,
+  ): Promise<string>;
   /** Set timelapse.enabled under the exact workspace binding. */
   timelapseEnabledSet?(
     expectedWorkspacePath: string,
@@ -917,6 +944,21 @@ export interface NapiBackendLike {
     projectId: string,
     payload: unknown,
     expectedAnchorSequence: number | null,
+  ): Promise<string>;
+  /** Main-only: no consent publication or background audit entry is exposed to the renderer. */
+  mastraMemoryConsentStatus?(role: string, selection: unknown): Promise<string>;
+  mastraMemoryConsentAccept?(
+    role: string,
+    selection: unknown,
+    displayed: unknown,
+  ): Promise<void>;
+  mastraMemoryConsentRevoke?(role: string): Promise<void>;
+  mastraMemoryAuthorizeSend?(role: string, selection: unknown): Promise<void>;
+  mastraMemoryAppendAuditBatch?(
+    expectedWorkspacePath: string,
+    projectId: string,
+    events: unknown,
+    selection: unknown,
   ): Promise<string>;
   aiAuditAppendBatch(
     expectedWorkspacePath: string,
@@ -3426,6 +3468,26 @@ function requireTimelapseHistoryPurgeArgs(args: CommandArgs): {
     );
   }
   return { expectedWorkspacePath, projectId };
+}
+
+function authorMemoryScope(
+  args: CommandArgs,
+  command: string,
+  extra?: string,
+): [string, string] {
+  const keys = extra
+    ? ["expectedWorkspacePath", "projectId", extra]
+    : ["expectedWorkspacePath", "projectId"];
+  if (
+    Object.keys(args).length !== keys.length ||
+    !keys.every((key) => Object.hasOwn(args, key))
+  ) {
+    throw new Error(`invalid args for command \`${command}\``);
+  }
+  return [
+    requireNonEmptyString(args, "expectedWorkspacePath", command),
+    requireNonEmptyString(args, "projectId", command),
+  ];
 }
 
 function requireTimelapseEnabledSetArgs(args: CommandArgs): {
@@ -10686,6 +10748,83 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       );
     },
   },
+  author_memory_settings_get: {
+    run: async (b, a) => {
+      const scope = authorMemoryScope(a, "author_memory_settings_get");
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.authorMemorySettingsGet,
+          "authorMemorySettingsGet",
+        )(...scope),
+      );
+    },
+  },
+  author_memory_setting_set: {
+    run: async (b, a) => {
+      const scope = authorMemoryScope(a, "author_memory_setting_set", "change");
+      if (!isAuthorMemorySettingChange(a.change))
+        throw new Error("invalid author memory setting");
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.authorMemorySettingSet,
+          "authorMemorySettingSet",
+        )(...scope, a.change),
+      );
+    },
+  },
+  author_memory_note_get: {
+    run: async (b, a) => {
+      const scope = authorMemoryScope(a, "author_memory_note_get");
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.authorMemoryNoteGet,
+          "authorMemoryNoteGet",
+        )(...scope),
+      );
+    },
+  },
+  author_memory_note_set: {
+    run: async (b, a) => {
+      const scope = authorMemoryScope(a, "author_memory_note_set", "note");
+      if (a.note !== null && typeof a.note !== "string")
+        throw new Error("invalid author memory note");
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.authorMemoryNoteSet,
+          "authorMemoryNoteSet",
+        )(...scope, a.note),
+      );
+    },
+  },
+  author_memory_observations_clear: {
+    run: async (b, a, d) => {
+      const scope = authorMemoryScope(
+        a,
+        "author_memory_observations_clear",
+        "threadId",
+      );
+      const threadId = requireNonEmptyString(
+        a,
+        "threadId",
+        "author_memory_observations_clear",
+      );
+      const clear = () =>
+        requireNapiMethod(
+          b,
+          b.authorMemoryObservationsClear,
+          "authorMemoryObservationsClear",
+        )(...scope, threadId);
+      return parseWire(
+        await (d.withObservationClear
+          ? d.withObservationClear(scope[1], threadId, clear)
+          : clear()),
+      );
+    },
+  },
   timelapse_enabled_set: {
     run: async (b, a) => {
       const input = requireTimelapseEnabledSetArgs(a);
@@ -13674,6 +13813,9 @@ export type ShellCommandHandlers = Readonly<
  * 到達不能だった旧 external_mount_list は両ランタイムから撤去済み。
  */
 export const SHELL_COMMAND_NAMES: readonly string[] = [
+  "mastra_memory_consent_status",
+  "mastra_memory_consent_request",
+  "mastra_memory_consent_revoke",
   "export_save_text",
   "export_save_bytes",
   "open_log_dir",
@@ -13753,6 +13895,12 @@ export const SHELL_COMMAND_NAMES: readonly string[] = [
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface DispatchDeps {
+  /** Main's optional memory participant serializes a clear with this conversation's SDK turns. */
+  withObservationClear?: (
+    projectId: string,
+    threadId: string,
+    clear: () => Promise<string>,
+  ) => Promise<string>;
   /** .node ロード失敗時は null（fail-soft: 明示エラー envelope を返す）。 */
   backend: NapiBackendLike | null;
   shell: ShellCommandHandlers;

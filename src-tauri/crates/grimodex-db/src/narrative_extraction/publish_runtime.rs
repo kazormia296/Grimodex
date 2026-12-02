@@ -1180,13 +1180,6 @@ mod tests {
     use crate::narrative_extraction::semantic_index_diagnostics::compute_dependency_set_digest;
     use crate::narrative_extraction::task_leases::with_immediate_transaction;
     use crate::Database;
-    use std::path::Path;
-
-    fn test_db() -> Database {
-        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-        db.migrate().expect("migrate");
-        seed_test_db(db)
-    }
 
     fn current_schema_test_db() -> Database {
         let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
@@ -1397,7 +1390,7 @@ mod tests {
 
     #[test]
     fn publisher_rejects_reserved_semantic_index_before_writing_generic_state() {
-        let db = test_db();
+        let db = current_schema_test_db();
         let edge_id = db
             .with_conn(|conn| {
                 let edge_id = seed_edge(
@@ -1918,7 +1911,7 @@ mod tests {
 
     #[test]
     fn run_and_cursor_transition_together_with_the_freshness_publish() {
-        let db = test_db();
+        let db = current_schema_test_db();
         db.with_conn_mut(|conn| {
             let epoch_id = seed_epoch(conn, "project-1");
             seed_run(conn, "run-1", "project-1", &epoch_id);
@@ -2113,7 +2106,7 @@ mod tests {
     /// is keyed by `edge_id` alone and survives an Epoch rotation.
     #[test]
     fn a_prior_epochs_edge_state_does_not_contribute_to_the_rollup() {
-        let db = test_db();
+        let db = current_schema_test_db();
         db.with_conn_mut(|conn| {
             let old_epoch_id = seed_epoch(conn, "project-1");
             seed_run(conn, "run-1", "project-1", &old_epoch_id);
@@ -2306,7 +2299,7 @@ mod tests {
 
     #[test]
     fn publish_requires_a_caller_owned_transaction() {
-        let db = test_db();
+        let db = current_schema_test_db();
         db.with_conn_mut(|conn| {
             let epoch_id = seed_epoch(conn, "project-1");
             seed_run(conn, "run-1", "project-1", &epoch_id);
@@ -2434,7 +2427,7 @@ mod tests {
     /// reservation or `narrative_consumer_freshness` with E1-era results.
     #[test]
     fn stale_run_from_a_rotated_epoch_cannot_publish_over_a_fresher_reservation() {
-        let db = test_db();
+        let db = current_schema_test_db();
         db.with_conn_mut(|conn| {
             let epoch_e1 = seed_epoch(conn, "project-1");
             seed_run(conn, "run-a", "project-1", &epoch_e1);
@@ -2535,7 +2528,7 @@ mod tests {
 
     #[test]
     fn publish_rejects_when_the_reservation_belongs_to_a_different_run() {
-        let db = test_db();
+        let db = current_schema_test_db();
         db.with_conn_mut(|conn| {
             let epoch_id = seed_epoch(conn, "project-1");
             seed_run(conn, "run-a", "project-1", &epoch_id);
@@ -2577,7 +2570,7 @@ mod tests {
 
     #[test]
     fn publish_rejects_when_through_sequence_does_not_match_the_reservation() {
-        let db = test_db();
+        let db = current_schema_test_db();
         db.with_conn_mut(|conn| {
             let epoch_id = seed_epoch(conn, "project-1");
             seed_run(conn, "run-a", "project-1", &epoch_id);
@@ -2619,7 +2612,7 @@ mod tests {
 
     #[test]
     fn publish_rejects_when_the_run_is_no_longer_running() {
-        let db = test_db();
+        let db = current_schema_test_db();
         db.with_conn_mut(|conn| {
             let epoch_id = seed_epoch(conn, "project-1");
             seed_run(conn, "run-a", "project-1", &epoch_id);

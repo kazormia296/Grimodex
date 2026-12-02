@@ -569,6 +569,39 @@ describe("Browser Mock canonical Tree and Codex writers", () => {
     ).toEqual([{ origin: "import", surface: "import" }]);
   });
 
+  it.each(["a000000000000", "a000000000010"])(
+    "appends after legacy event ordinal %s",
+    async (tail) => {
+      const create = (id: string, ordinal?: string) =>
+        mock.invoke("event_create", {
+          payload: {
+            projectId: "default-project",
+            sessionId: "append-session",
+            surface: "manual",
+            requestId: id,
+            eventId: id,
+            title: id,
+            startTime: 0,
+            startGranularity: "day",
+            ...(ordinal === undefined ? {} : { ordinal }),
+          },
+        });
+      await create("legacy", tail);
+      const created = await create("appended");
+      expect(await create("appended")).toEqual(created);
+      expect(
+        await rows(
+          mock,
+          `SELECT id, ordinal FROM events
+            WHERE id IN ('legacy', 'appended') ORDER BY ordinal`,
+        ),
+      ).toEqual([
+        { id: "legacy", ordinal: tail },
+        { id: "appended", ordinal: "a1" },
+      ]);
+    },
+  );
+
   it("keeps Chronicle create retry/conflict and undo/redo canonical in Browser Mock", async () => {
     const payload = {
       requestId: "event-create-request",

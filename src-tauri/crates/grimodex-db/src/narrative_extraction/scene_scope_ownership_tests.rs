@@ -6,7 +6,6 @@
 //! bindings, the extension digest and the authority's revision token, must be
 //! the same on healthy and on damaged projects.
 
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -44,8 +43,7 @@ fn add_scene(conn: &Connection, project: &str, id: &str, parent: Option<&str>) -
 /// archived, a scene with a character principal's row to join, and a note.
 /// p2: one scene.
 fn fixture() -> Database {
-    let db = Database::new(Path::new(":memory:")).expect("open database");
-    db.migrate().expect("migrate database");
+    let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
     db.with_conn(|conn| {
         for project in ["p1", "p2"] {
             conn.execute(

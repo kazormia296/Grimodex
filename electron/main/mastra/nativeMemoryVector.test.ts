@@ -104,6 +104,30 @@ describe("NativeMemoryVector", () => {
     expect(calls).toEqual([]);
   });
 
+  it("only accepts the bound resource filter in the cross-thread test scope", async () => {
+    const { backend, calls } = mockVector();
+    const scope = { resourceId: "r1", currentThreadId: "s1", minScore: 0.8 };
+    const vector = new NativeMemoryVector(backend, "p1", scope);
+    const query = { indexName: "memory", queryVector: [1, 0], topK: 1 };
+    for (const filter of [
+      undefined,
+      {},
+      { resource_id: "wrong" },
+      { thread_id: "s1" },
+      { resource_id: "r1", extra: "ignored" },
+      { resource_id: { $eq: "r1" } },
+    ]) {
+      await expect(vector.query({ ...query, filter })).rejects.toThrow(
+        "bound resource filter",
+      );
+    }
+    expect(calls).toEqual([]);
+    await vector.query({ ...query, filter: { resource_id: "r1" } });
+    expect(calls).toEqual([
+      ["query", "p1:memory", [1, 0], 1, { ...scope, projectId: "p1" }],
+    ]);
+  });
+
   it.each([undefined, null, {}])(
     "queries the project index with the empty filter %j",
     async (filter) => {

@@ -640,5 +640,11 @@ export function nextEventOrdinal(existing: string[]): string {
   if (existing.length === 0) return generateKeyBetween(null, null);
   let max = existing[0];
   for (const k of existing) if (cmpKeys(k, max) > 0) max = k;
-  return generateKeyBetween(max, null);
+  try {
+    return generateKeyBetween(max, null);
+  } catch {
+    // 旧 Scan の印（`a` ＋ 12 桁で末尾が 0）は検査が拒む。0 でない桁を 1 つ足した値は
+    // 正しい形で後ろに並ぶので、それを境にする。保存済みの印は書き換えない。
+    return generateKeyBetween(`${max}1`, null);
+  }
 }

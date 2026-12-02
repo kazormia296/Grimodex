@@ -434,7 +434,7 @@ mod tests {
         read_nir1_entity_relation_revision_historical, tests as typed_tests,
         Nir1EntityRelationHistoricalRevision,
     };
-    use crate::test_support::fresh_migrated_memory;
+    use crate::test_support::current_schema_memory;
     use crate::Database;
     use grimodex_core::narrative_nir1::{EntityInput, EvidenceInput};
 
@@ -577,7 +577,7 @@ mod tests {
 
     #[test]
     fn typed_change_review_reads_first_and_previous_approved_revision() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         typed_tests::seed_run_and_catalog(&db)?;
         db.with_conn_mut(|conn| {
             conn.execute(
@@ -731,7 +731,7 @@ mod tests {
 
     #[test]
     fn historical_reader_requires_project_approval_and_bound_payload() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         typed_tests::seed_run_and_catalog(&db)?;
         let created = narrative_extraction_create_nir1_entity_relation_revision(
             &db,
@@ -764,7 +764,7 @@ mod tests {
 
     #[test]
     fn bounded_prior_scan_returns_unresolved_instead_of_guessing_added() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         typed_tests::seed_run_and_catalog(&db)?;
         let template = typed_tests::request(&db).bundle;
         create_approved_on_run(
@@ -818,7 +818,7 @@ mod tests {
     #[test]
     fn invalid_latest_prior_revision_is_unavailable_without_skipping_older_history(
     ) -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         typed_tests::seed_run_and_catalog(&db)?;
         let template = typed_tests::request(&db).bundle;
         create_approved_on_run(
@@ -880,7 +880,7 @@ mod tests {
 
     #[test]
     fn first_review_after_epoch_advance_ignores_approved_old_epoch() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         typed_tests::seed_run_and_catalog(&db)?;
         let template = typed_tests::request(&db).bundle;
         create_approved_on_run(
@@ -923,7 +923,7 @@ mod tests {
 
     #[test]
     fn hidden_items_and_relations_with_hidden_endpoints_withhold_evidence() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         typed_tests::seed_run_and_catalog(&db)?;
         let created = narrative_extraction_create_nir1_entity_relation_revision(
             &db,

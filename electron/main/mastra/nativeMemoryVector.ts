@@ -1,5 +1,8 @@
 import { MastraVector } from "@mastra/core/vector";
-import type { NapiMemoryVectorBackendLike } from "./napiMemoryBackend.js";
+import type {
+  MemoryRecallQueryScope,
+  NapiMemoryVectorBackendLike,
+} from "./napiMemoryBackend.js";
 
 function decode<T>(wire: string): T {
   return JSON.parse(wire) as T;
@@ -10,6 +13,8 @@ export class NativeMemoryVector extends MastraVector {
   constructor(
     private readonly backend: NapiMemoryVectorBackendLike,
     private readonly projectId: string,
+    // Supplied only by the closed cross-thread recall tests.
+    private readonly recallScope?: Omit<MemoryRecallQueryScope, "projectId">,
   ) {
     super({ id: `native-memory-vector:${projectId}` });
   }
@@ -55,19 +60,34 @@ export class NativeMemoryVector extends MastraVector {
   }
 
   async query(args: Parameters<MastraVector["query"]>[0]) {
-    if (args.filter && Object.keys(args.filter).length > 0) {
+    const filter = args.filter;
+    let scope: MemoryRecallQueryScope | undefined;
+    if (this.recallScope) {
+      const entries = Object.entries(filter ?? {});
+      if (
+        entries.length !== 1 ||
+        entries[0][0] !== "resource_id" ||
+        entries[0][1] !== this.recallScope.resourceId
+      ) {
+        throw new Error("Mastra recall requires the bound resource filter");
+      }
+      scope = { ...this.recallScope, projectId: this.projectId };
+    } else if (filter && Object.keys(filter).length > 0) {
       throw new Error("Mastra vector query filters are unsupported");
     }
-    return decode<Awaited<ReturnType<MastraVector["query"]>>>(
-      await this.backend.memoryVectorQuery(
-        this.scopedIndex(args.indexName),
-        args.queryVector ??
-          (() => {
-            throw new Error("Mastra vector query requires queryVector");
-          })(),
-        args.topK ?? 10,
-      ),
-    );
+    if (!args.queryVector)
+      throw new Error("Mastra vector query requires queryVector");
+    const index = this.scopedIndex(args.indexName);
+    const topK = args.topK ?? 10;
+    const wire = scope
+      ? await this.backend.memoryVectorQuery(
+          index,
+          args.queryVector,
+          topK,
+          scope,
+        )
+      : await this.backend.memoryVectorQuery(index, args.queryVector, topK);
+    return decode<Awaited<ReturnType<MastraVector["query"]>>>(wire);
   }
 
   async listIndexes() {

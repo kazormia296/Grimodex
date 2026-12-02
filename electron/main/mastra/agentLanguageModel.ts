@@ -824,6 +824,7 @@ export interface AgentPreviousSendObservation {
 export interface AgentPrepareSendContext {
   readonly sendIndex: number;
   readonly previous: AgentPreviousSendObservation | null;
+  readonly effectiveSystem?: string;
 }
 
 export type AgentSendGuard = (
@@ -863,6 +864,8 @@ export interface CreateAgentLanguageModelOptions<H extends AgentAuditHandle> {
   readonly originalTools: readonly AgentWireToolDefinition[];
   /** 同一ターンの完了済み応答で main が観測した tool use。SDK の履歴から失われた引数順だけを補う。 */
   readonly priorToolUses?: readonly AgentWireToolUse[];
+  /** Summary roles receive their route from Main, independent of the SDK call's options. */
+  readonly fixedRequestOptions?: AgentGrimodexOptions;
   readonly prepareSend?: AgentPrepareSend;
   /** Awaited after request preparation and before the audit begin. */
   readonly assertSendAllowed?: AgentSendGuard;
@@ -908,7 +911,9 @@ export function createAgentLanguageModel<H extends AgentAuditHandle>(
     response: AgentWireResponse;
     provider: AgentSupportedProvider;
   }> {
-    const grimodex = parseGrimodexOptions(callOptions.providerOptions);
+    const grimodex =
+      options.fixedRequestOptions ??
+      parseGrimodexOptions(callOptions.providerOptions);
     const provider = assertSupportedAgentProvider(grimodex.route.provider);
     assertSupportedCallOptions(callOptions);
     const messages = promptToWireMessages(callOptions.prompt, originalToolUses);

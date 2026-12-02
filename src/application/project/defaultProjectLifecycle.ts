@@ -26,6 +26,7 @@ import { useResultsPanelStore } from "@/features/commandCenter/store/resultsPane
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { useTimelineStore } from "@/features/timeline/timelineStore";
 import { useTrashBinStore } from "@/features/trash-bin/trashBinStore";
+import { loadTrashForProject } from "@/features/trash-bin/retention";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import {
   applyTreeHydration,
@@ -202,8 +203,7 @@ const participants: readonly ProjectLifecycleParticipant[] = [
   },
   {
     id: "trash-load",
-    hydrateOptional: ({ projectId }) =>
-      useTrashBinStore.getState().loadItems(projectId),
+    hydrateOptional: ({ projectId }) => loadTrashForProject(projectId),
   },
   {
     id: "scene-codex-pins-load",
@@ -227,6 +227,9 @@ const participants: readonly ProjectLifecycleParticipant[] = [
       initializeExternalMounts({ projectId, workspaceOpenRevision }),
   },
 ];
+
+/** 参加者の中身を試験から確かめるための公開。 */
+export const projectLifecycleParticipants = participants;
 
 export const projectLifecycleRegistry = createProjectLifecycleRegistry(
   participants,

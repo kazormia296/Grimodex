@@ -9,7 +9,10 @@ import {
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ReadingsBackfillSection } from "./ReadingsBackfillSection";
-import { listCodexEntries, updateCodexEntry } from "@/features/codex/api";
+import {
+  listCodexEntriesForReadings,
+  updateCodexEntry,
+} from "@/features/codex/api";
 import { inferReadings, listYomiHiddenIds } from "@/features/codex/codexYomi";
 import { listCodexTypes } from "@/features/codex/typeApi";
 
@@ -46,7 +49,7 @@ vi.mock("@/features/settings/settingsStore", () => ({
   ) => selector({ projectLanguage: "ja" }),
 }));
 vi.mock("@/features/codex/api", () => ({
-  listCodexEntries: vi.fn(),
+  listCodexEntriesForReadings: vi.fn(),
   updateCodexEntry: vi.fn(),
 }));
 vi.mock("@/features/codex/codexYomi", () => ({
@@ -101,7 +104,7 @@ describe("ReadingsBackfillSection と hidden の Codex", () => {
   afterEach(() => cleanup());
 
   it("hidden が混在しても、inferReadings には hidden の id を渡さない", async () => {
-    vi.mocked(listCodexEntries).mockResolvedValue([
+    vi.mocked(listCodexEntriesForReadings).mockResolvedValue([
       entry("a", "刹那", "mentioned"),
       entry("secret", "帝都", "hidden"),
       entry("b", "剣聖", "always"),
@@ -114,7 +117,7 @@ describe("ReadingsBackfillSection と hidden の Codex", () => {
   });
 
   it("全件 hidden なら inferReadings を呼ばず、対象なしの toast で終わる", async () => {
-    vi.mocked(listCodexEntries).mockResolvedValue([
+    vi.mocked(listCodexEntriesForReadings).mockResolvedValue([
       entry("s1", "刹那", "hidden"),
       entry("s2", "帝都", "hidden"),
     ] as never);
@@ -128,7 +131,7 @@ describe("ReadingsBackfillSection と hidden の Codex", () => {
   });
 
   it("contextMode が不明値・欠落・null の項目も送らない（fail-closed）", async () => {
-    vi.mocked(listCodexEntries).mockResolvedValue([
+    vi.mocked(listCodexEntriesForReadings).mockResolvedValue([
       entry("unknown", "刹那", "future-mode"),
       entry("missing", "帝都", undefined),
       entry("nullish", "剣聖", null),
@@ -141,7 +144,7 @@ describe("ReadingsBackfillSection と hidden の Codex", () => {
   });
 
   it("suppress・always・mentioned は従来どおり送る", async () => {
-    vi.mocked(listCodexEntries).mockResolvedValue([
+    vi.mocked(listCodexEntriesForReadings).mockResolvedValue([
       entry("s", "刹那", "suppress"),
       entry("a", "帝都", "always"),
       entry("m", "剣聖", "mentioned"),
@@ -154,7 +157,7 @@ describe("ReadingsBackfillSection と hidden の Codex", () => {
   });
 
   it("base は公開で Phase でだけ hidden の項目は、事前判定で対象から除く（DR-MP4-41）", async () => {
-    vi.mocked(listCodexEntries).mockResolvedValue([
+    vi.mocked(listCodexEntriesForReadings).mockResolvedValue([
       entry("a", "刹那", "mentioned"),
       entry("phase-hidden", "帝都", "mentioned"),
       entry("b", "剣聖", "always"),
@@ -175,7 +178,7 @@ describe("ReadingsBackfillSection と hidden の Codex", () => {
   });
 
   it("残りが全部 Phase でだけ hidden なら、inferReadings を呼ばず対象なしの toast で終わる（毎回 0 件の完了にしない）", async () => {
-    vi.mocked(listCodexEntries).mockResolvedValue([
+    vi.mocked(listCodexEntriesForReadings).mockResolvedValue([
       entry("p1", "刹那", "mentioned"),
       entry("p2", "帝都", "always"),
     ] as never);
@@ -191,7 +194,7 @@ describe("ReadingsBackfillSection と hidden の Codex", () => {
   });
 
   it("base が hidden の項目だけなら、Phase の事前判定を呼ばない（対象が無い）", async () => {
-    vi.mocked(listCodexEntries).mockResolvedValue([
+    vi.mocked(listCodexEntriesForReadings).mockResolvedValue([
       entry("s1", "刹那", "hidden"),
     ] as never);
 
@@ -202,7 +205,7 @@ describe("ReadingsBackfillSection と hidden の Codex", () => {
   });
 
   it("事前判定が失敗したら、inferReadings を呼ばず失敗の toast で終わり、実行中の表示が解除される（fail-closed）", async () => {
-    vi.mocked(listCodexEntries).mockResolvedValue([
+    vi.mocked(listCodexEntriesForReadings).mockResolvedValue([
       entry("a", "刹那", "mentioned"),
     ] as never);
     vi.mocked(listYomiHiddenIds).mockRejectedValue(new Error("check down"));

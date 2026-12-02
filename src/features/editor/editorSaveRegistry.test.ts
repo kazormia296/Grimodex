@@ -377,7 +377,12 @@ describe("エディタの save handler 登録 (ソース invariant)", () => {
   // レンダリングせず構造 invariant として gate する。素の saveFn を直接
   // 登録し直すと dirty ゲートが外れて上記の恒久 stale ブロックが再発する。
   it("EditorPane は dirtyGatedSaveHandler 経由で登録する", () => {
-    const src = readFileSync(resolve(__dirname, "./EditorPane.tsx"), "utf-8");
+    const src = readFileSync(
+      resolve(__dirname, "./useEditorPaneSave.ts"),
+      "utf-8",
+    );
+    const pane = readFileSync(resolve(__dirname, "./EditorPane.tsx"), "utf-8");
+    expect(pane).toMatch(/useEditorPaneSave\(/);
     expect(src).toMatch(/dirtyGatedSaveHandler\(/);
     expect(src).not.toMatch(/registerSaveHandler\(nodeId, saveFn\)/);
   });
@@ -436,7 +441,10 @@ describe("エディタの save handler 登録 (ソース invariant)", () => {
   });
 
   it("EditorPane の切替前 save は旧 loaded key の retained draft も掃除する", () => {
-    const src = readFileSync(resolve(__dirname, "./EditorPane.tsx"), "utf-8");
+    const src = readFileSync(
+      resolve(__dirname, "./useEditorPaneSave.ts"),
+      "utf-8",
+    );
     expect(src).toMatch(
       /const saveKey =\s*activeLoadedDocumentKey \?\? loadedDocumentKeyRef\.current/,
     );

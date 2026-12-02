@@ -2112,11 +2112,9 @@ mod tests {
     use crate::Database;
     use rusqlite::{params, Connection};
     use serde_json::json;
-    use std::path::Path;
 
     fn open_db() -> Database {
-        let db = Database::new(Path::new(":memory:")).expect("open database");
-        db.migrate().expect("migrate current schema");
+        let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO projects (id, title) VALUES ('project-1', 'Maintenance')",

@@ -24,7 +24,7 @@ use super::{
     Nir1EntityRelationDisclosureRead,
 };
 use crate::narrative_extraction::incremental_freshness::run_incremental_freshness_cycle;
-use crate::test_support::fresh_migrated_memory;
+use crate::test_support::current_schema_memory;
 use crate::Database;
 
 const PROJECT: &str = "default-project";
@@ -49,7 +49,7 @@ fn approved_revision(
     setup: impl FnOnce(&Connection) -> Result<()>,
     customize: impl Fn(&mut EntityInput),
 ) -> Result<(Database, String)> {
-    let db = fresh_migrated_memory()?;
+    let db = current_schema_memory()?;
     seed_run_and_catalog(&db)?;
     prepare_a3_scope_fixture(&db)?;
     db.with_conn(|conn| setup(conn))?;
