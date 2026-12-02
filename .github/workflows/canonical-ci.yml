@@ -121,7 +121,7 @@ jobs:
           version: 10.33.0
           dest: ${{ env.FULL_PNPM_DEST || '~/setup-pnpm' }}
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: pnpm
@@ -140,10 +140,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential libssl-dev libdbus-1-dev libsecret-1-dev pkg-config xvfb
 
-      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         if: inputs.profile == 'full'
         with:
           version: 0.11.29
+          manifest-file: https://raw.githubusercontent.com/astral-sh/versions/6f1d48626210958814d2d3e0f5af317e0fab41ac/v1/uv.ndjson
+          prune-cache: true
           cache-local-path: ${{ env.UV_CACHE_DIR }}
 
       - run: pnpm install --frozen-lockfile
@@ -234,7 +236,7 @@ jobs:
 
       - name: Upload canonical connection source contracts
         if: always() && inputs.profile == 'contracts' && (steps.setup_observation.outcome != 'skipped' || steps.contracts.outcome != 'skipped')
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: canonical-source-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -252,7 +254,7 @@ jobs:
       # jobs, never only failed ones, or the aggregate refuses the mixed parts.
       - name: Upload Full part evidence
         if: always() && inputs.profile == 'full' && steps.canonical.outcome != 'skipped'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: canonical-full-part-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -273,7 +275,7 @@ jobs:
       # bound to one attempt like Full: re-run ALL jobs, never only failed ones.
       - name: Upload Quick part evidence
         if: always() && inputs.profile == 'quick' && steps.canonical.outcome != 'skipped'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: canonical-quick-part-${{ matrix.part }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -287,7 +289,7 @@ jobs:
 
       - name: Upload existing canonical evidence
         if: always() && (steps.canonical.outcome != 'skipped' || steps.full_setup.outcome != 'skipped')
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.profile == 'full' && format('canonical-full-diagnostics-{0}', matrix.part) || inputs.profile == 'quick' && format('canonical-quick-diagnostics-{0}', matrix.part) || 'canonical-ci' }}-${{ github.run_id }}-${{ github.run_attempt }}
           # Assessment-only attempts publish shaped setup owner/acquisition/close/
@@ -332,7 +334,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: pnpm
@@ -364,7 +366,7 @@ jobs:
 
       - name: Upload existing canonical evidence
         if: always() && steps.aggregate.outcome != 'skipped'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: canonical-ci-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -406,7 +408,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: pnpm
@@ -438,7 +440,7 @@ jobs:
 
       - name: Upload existing canonical evidence
         if: always() && steps.aggregate.outcome != 'skipped'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: canonical-ci-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
