@@ -25,6 +25,17 @@ import {
 } from "@/hooks/useAutoSave";
 import { isWorkspaceQuarantinedError } from "@/features/concurrency/workspaceQuarantined";
 import { CodexDetailContent } from "./CodexDetailContent";
+import { prepareRenamePropagation } from "../rename/renameEngine";
+import {
+  createEditorInstanceId,
+  type DocumentKey,
+} from "@/features/editor/document/documentKey";
+import {
+  registerPersistedBindingHandler,
+  saveDocument,
+  unregisterPersistedBindingHandler,
+} from "@/features/editor/editorSaveRegistry";
+import i18next from "i18next";
 import { toast } from "sonner";
 import { _inspectOwnSaveCapturesForTests } from "@/features/timelapse/recorder";
 
@@ -35,6 +46,23 @@ vi.mock("sonner", () => ({
     info: vi.fn(),
   },
 }));
+
+// 改名の波及の準備は、呼ばれたかどうかと、呼ばれた時点までの順序だけを見る。
+vi.mock("../rename/renameEngine", () => ({
+  prepareRenamePropagation: vi.fn(async () => ({
+    occurrences: [],
+    ambiguous: false,
+  })),
+}));
+
+// 中央（EditorPane）の保存は、実物の登録を通し、失敗させる試験だけ差し替える。
+vi.mock("@/features/editor/editorSaveRegistry", async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import("@/features/editor/editorSaveRegistry")
+    >();
+  return { ...actual, saveDocument: vi.fn(actual.saveDocument) };
+});
 
 vi.mock("../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api")>();
@@ -783,5 +811,182 @@ describe("CodexDetailContent の本文 autosave の capture hold（EAR-12）", (
 
     expect(updateText).toHaveBeenCalledTimes(1);
     expect(updateText.mock.calls[0]?.[2]).not.toHaveProperty("ownSaveCapture");
+  });
+});
+
+describe("CodexDetailContent の改名（名前の確定）の順序", () => {
+  const key: DocumentKey = {
+    kind: "codex",
+    id: INITIAL_ENTRY.id,
+    phaseId: null,
+  };
+  const mockPrepare = vi.mocked(prepareRenamePropagation);
+  const mockSaveDocument = vi.mocked(saveDocument);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useSettingsStore.setState({ projectLanguage: "ja" });
+    useEditorSessionStore.getState().resetForProject();
+    useExternalWriteStore.getState().clear();
+    mockGetCodexEntry.mockResolvedValue(INITIAL_ENTRY);
+  });
+
+  afterEach(() => {
+    discardAllAutoSaves();
+  });
+
+  /** 要約を打ち（未保存の下書き）、名前を変えて確定する。 */
+  async function renameWithSummaryDraft() {
+    render(<CodexDetailContent entry={INITIAL_ENTRY} onDelete={vi.fn()} />);
+    fireEvent.change(screen.getByTestId("draft-summary"), {
+      target: { value: "Local summary" },
+    });
+    fireEvent.change(screen.getByTestId("draft-name"), {
+      target: { value: "Renamed" },
+    });
+    fireEvent.click(screen.getByTestId("commit-name"));
+    await act(async () => {
+      // 名前の保存が例外で終わる試験では、この待ちも reject する。
+      await awaitPendingEditorWrites().catch(() => undefined);
+      await Promise.resolve();
+    });
+  }
+
+  it("名前の保存 → 詳細欄の下書き → 中央の保存 → 波及の準備、の順に進む", async () => {
+    const order: string[] = [];
+    useCodexStore.setState({
+      update: vi.fn(async () => {
+        order.push("name");
+        return { persisted: true as const, version: 2 };
+      }),
+      updateText: vi.fn(async () => {
+        order.push("draft");
+        return { persisted: true as const, version: 3 };
+      }),
+    });
+    mockSaveDocument.mockImplementationOnce(async () => {
+      order.push("center");
+    });
+    mockPrepare.mockImplementationOnce(async () => {
+      order.push("prepare");
+      return { occurrences: [], ambiguous: false };
+    });
+
+    await renameWithSummaryDraft();
+
+    await waitFor(() => expect(mockPrepare).toHaveBeenCalledTimes(1));
+    expect(order).toEqual(["name", "draft", "center", "prepare"]);
+    expect(mockSaveDocument).toHaveBeenCalledWith(key, expect.any(Function));
+    // 下書きの保存は、名前の保存が進めた版の上に載る。
+    expect(vi.mocked(useCodexStore.getState().updateText)).toHaveBeenCalledWith(
+      INITIAL_ENTRY.id,
+      { summary: "Local summary" },
+      expect.objectContaining({ baseVersion: 2 }),
+    );
+    expect(toast.warning).not.toHaveBeenCalled();
+  });
+
+  it("名前の保存は、保存前の版を付けて、中央など同じ文書の別の面に知らせる", async () => {
+    const seen: Array<{ to: number; from: number | undefined }> = [];
+    const instance = createEditorInstanceId("test-center");
+    const handler = (
+      binding: { loadedVersion: number },
+      _content?: object,
+      _context?: unknown,
+      from?: number,
+    ) => seen.push({ to: binding.loadedVersion, from });
+    registerPersistedBindingHandler(key, instance, handler as never);
+    try {
+      render(<CodexDetailContent entry={INITIAL_ENTRY} onDelete={vi.fn()} />);
+      fireEvent.change(screen.getByTestId("draft-name"), {
+        target: { value: "Renamed" },
+      });
+      fireEvent.click(screen.getByTestId("commit-name"));
+      await waitFor(() => expect(mockPrepare).toHaveBeenCalledTimes(1));
+      expect(seen).toEqual([{ to: 2, from: INITIAL_ENTRY.version }]);
+    } finally {
+      unregisterPersistedBindingHandler(key, instance, handler as never);
+    }
+  });
+
+  it("名前の保存が拒まれたら、下書きも中央も保存せず、波及の準備もしない", async () => {
+    const update = vi.fn(async () => ({
+      persisted: false as const,
+      version: 0,
+    }));
+    const updateText = vi.fn(async () => ({
+      persisted: true as const,
+      version: 3,
+    }));
+    useCodexStore.setState({ update, updateText });
+
+    await renameWithSummaryDraft();
+
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(updateText).not.toHaveBeenCalled();
+    expect(mockSaveDocument).not.toHaveBeenCalled();
+    expect(mockPrepare).not.toHaveBeenCalled();
+    expect(toast.warning).not.toHaveBeenCalled();
+  });
+
+  it("名前の保存が例外で終わっても、例外を外へ出さず、波及の準備をしない", async () => {
+    const update = vi.fn(async () => {
+      throw new Error("update exploded");
+    });
+    useCodexStore.setState({ update });
+    const consoleError = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+
+    await renameWithSummaryDraft();
+
+    expect(mockPrepare).not.toHaveBeenCalled();
+    expect(mockSaveDocument).not.toHaveBeenCalled();
+    consoleError.mockRestore();
+  });
+
+  it("詳細欄の下書きが保存できなければ、中央の保存も波及の準備もせず、警告を 1 回出す", async () => {
+    const consoleError = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    useCodexStore.setState({
+      update: vi.fn(async () => ({ persisted: true as const, version: 2 })),
+      // 版の拒否（保存の失敗の通知は保存した側が出す）。
+      updateText: vi.fn(async () => ({
+        persisted: false as const,
+        version: 0,
+      })),
+    });
+
+    await renameWithSummaryDraft();
+
+    expect(mockSaveDocument).not.toHaveBeenCalled();
+    expect(mockPrepare).not.toHaveBeenCalled();
+    expect(toast.warning).toHaveBeenCalledTimes(1);
+    expect(toast.warning).toHaveBeenCalledWith(
+      i18next.t("codex.rename.draftSaveFailed"),
+    );
+    consoleError.mockRestore();
+  });
+
+  it("中央の保存が失敗したら、波及の準備をせず、警告を 1 回出す", async () => {
+    const consoleError = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    useCodexStore.setState({
+      update: vi.fn(async () => ({ persisted: true as const, version: 2 })),
+      updateText: vi.fn(async () => ({ persisted: true as const, version: 3 })),
+    });
+    mockSaveDocument.mockRejectedValueOnce(new Error("center save failed"));
+
+    await renameWithSummaryDraft();
+
+    expect(mockSaveDocument).toHaveBeenCalledWith(key, expect.any(Function));
+    expect(mockPrepare).not.toHaveBeenCalled();
+    expect(toast.warning).toHaveBeenCalledTimes(1);
+    expect(toast.warning).toHaveBeenCalledWith(
+      i18next.t("codex.rename.draftSaveFailed"),
+    );
+    consoleError.mockRestore();
   });
 });

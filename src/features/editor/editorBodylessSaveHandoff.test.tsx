@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 /**
  * 本文を運ばない保存は項目の版を進める。保存前の版を持つ未保存の中央は版だけを引き継ぐ
- * （要約、題、中央の題からの改名など。詳細欄の名前の保存は対象外で、中央の保存は拒まれる）。
+ * （要約、題、詳細欄の名前の保存、中央の題からの改名など）。
  * 引き継がないと以後の保存が拒まれ続け、打った文が DB に入らない。
  * 中央は実物の拡張、native は版の一致を確かめる偽物。
  */
@@ -14,6 +14,7 @@ import {
 } from "@testing-library/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
+import i18next from "i18next";
 import { useCallback, useEffect, useRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -783,23 +784,44 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     },
   );
 
-  it("codex: 詳細欄の名前の保存は版を引き継がない（拒まれた中央の文は画面に残る）", async () => {
+  it("codex: 詳細欄の名前の保存も版を引き継ぐ（未保存の中央の文は残り、保存が通る）", async () => {
     const d = seed("codex");
     const tab = await openTab(d);
     const detail = await openDetail(d);
     await type(tab, "[T1]");
     await renameByBlur(detail, "N2");
-    await sleep(60);
-    expect(await save(d)).toBe(false);
-    expect(bodyText("codex")).toBe("start.");
+    // 名前の確定は、波及の前に自項目の中央の未保存を保存する。版を引き継いでいるので通る。
+    await waitFor(() => expect(bodyText("codex")).toBe("start.[T1]"));
     expect(tab.state.doc.textContent).toBe("start.[T1]");
+    expect(await save(d)).toBe(true);
+    expect(h.row!.name).toBe("N2");
   });
 
-  // 名前の保存に版を引き継がせると、波及の前の保存で中央が通って出現が見つかる。詳細欄の
-  // 本文欄はこの保存の対象外で、その自動保存（2 秒）より早く適用すると、打った文が適用後の
-  // 本文に置き換わって消える。ここは旧名が中央の未保存の文だけにある場合を見る：中央の
-  // 保存が拒まれて旧名が DB に入らず、適用の画面が出ないので、適用は走らない。
-  it("codex: 中央が一度も保存できていない改名では、波及の適用が出ず、詳細欄の文が残る", async () => {
+  // 名前の確定は、波及の準備の前に、詳細欄の未保存の下書き → 自項目の中央の順に保存し切る。
+  // 旧名が中央の未保存の文にだけある場合も、保存した後の DB に旧名が入る（確認画面の出現は
+  // 実 Chromium の codexRenameFlow.browser.test.tsx で見る。この足場の偽物は列を絞った問い合わせに
+  // 答えないので、波及の候補は出ない）。
+  it("codex: 中央が未保存の改名では、波及の前に中央が保存され、旧名が DB に入る", async () => {
+    const d = seed("codex");
+    const tab = await openTab(d);
+    const detail = await openDetail(d);
+    await type(tab, " Alice [T1]");
+    h.row = { ...h.row, name: "Alice" };
+    useCodexStore.setState({
+      entries: [h.row as unknown as CodexEntry],
+      selectedEntry: h.row as unknown as CodexEntry,
+    });
+    h.toasts.length = 0;
+    await renameByBlur(detail, "Bobby");
+    await waitFor(() => expect(bodyText("codex")).toBe("start. Alice [T1]"));
+    expect(h.saves).not.toContainEqual(expect.objectContaining({ ok: false }));
+    expect(h.toasts).toEqual([]);
+  });
+
+  // 中央と詳細欄の本文欄の両方に未保存の本文がある（広い表示では起きない並び）。詳細欄の
+  // 本文の保存が先に版を進め、中央の保存は拒まれる。保存し切れないので、波及は行わず、
+  // 打った文は両方の面に残る（名前は変わっている）。
+  it("codex: 中央と詳細欄の本文が両方未保存なら、中央の保存が拒まれ、波及は行わない", async () => {
     const d = seed("codex");
     const tab = await openTab(d);
     const detail = await openDetail(d);
@@ -810,11 +832,21 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
       entries: [h.row as unknown as CodexEntry],
       selectedEntry: h.row as unknown as CodexEntry,
     });
+    h.toasts.length = 0;
     await renameByBlur(detail, "Bobby");
     await sleep(900);
     expect(useRenamePropagationStore.getState().pending).toBeNull();
-    // 波及の前の保存は走った（中央は版が古く拒まれた）。
-    expect(h.saves).toContainEqual({ fields: ["content"], base: 0, ok: false });
+    expect(h.row!.name).toBe("Bobby");
+    // 中央は版が古く拒まれた。打った文は画面に残る。
+    expect(h.saves).toContainEqual(
+      expect.objectContaining({ fields: ["content"], ok: false }),
+    );
+    expect(tab.state.doc.textContent).toContain("[T1]");
+    // 失敗の通知は保存した側（store の版の衝突）が出し、波及を行わないことを 1 回だけ重ねる。
+    expect(h.toasts).toEqual([
+      i18next.t("codex.store.editConflict"),
+      i18next.t("codex.rename.draftSaveFailed"),
+    ]);
     await sleep(2_600);
     expect(bodyText("codex")).toContain("[T1][D]");
   });
