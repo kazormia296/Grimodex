@@ -428,6 +428,7 @@ const LEGACY_EVIDENCE_DESCRIPTORS: readonly LegacyEvidenceDescriptor[] = [
       "short-text-fragments-may-never-have-been-persisted",
       "trash-content-may-have-been-human-edited-before-deletion",
       "trash-content-does-not-prove-model-dispatch-or-provider-receipt",
+      "editor-sticky-notes-are-removed-from-trash-rows",
     ],
   },
 ] as const;
@@ -1240,6 +1241,25 @@ function classifyTrashRow(row: Readonly<Record<string, unknown>>): {
   return { include: false, malformed };
 }
 
+/**
+ * Editor の付箋は監査の対象外（editor_stickies は書き出さない）。ゴミ箱の記録に
+ * 写した分も、行を選んだ後に payload から除く。
+ */
+function withoutTrashStickies(
+  scopedRow: LegacyEvidenceScopedRow,
+): LegacyEvidenceScopedRow {
+  const parsed = parseJsonSafely(scopedRow.row.payload).parsed;
+  if (!parsed || typeof parsed !== "object" || !("stickies" in parsed)) {
+    return scopedRow;
+  }
+  const rest: Record<string, unknown> = { ...parsed };
+  delete rest.stickies;
+  return {
+    ...scopedRow,
+    row: { ...scopedRow.row, payload: JSON.stringify(rest) },
+  };
+}
+
 function selectEvidenceRows(
   sourceTable: LegacyEvidenceSourceTable,
   rows: readonly LegacyEvidenceScopedRow[],
@@ -1276,7 +1296,7 @@ function selectEvidenceRows(
     for (const scopedRow of rows) {
       const classification = classifyTrashRow(scopedRow.row);
       if (classification.include) {
-        selected.push(scopedRow);
+        selected.push(withoutTrashStickies(scopedRow));
       } else if (classification.malformed) {
         malformedJsonExcludedRowCount += 1;
       } else {

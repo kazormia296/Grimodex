@@ -20,11 +20,7 @@ import {
   registeredSaveHandlerIds,
 } from "@/features/editor/editorSaveRegistry";
 import { listNodes, loadSceneContents } from "@/features/tree/api";
-import {
-  listCodexEntries,
-  listCodexMatchTargets,
-  type CodexEntry,
-} from "../api";
+import { listCodexEntriesForRename, listCodexMatchTargets } from "../api";
 import { listCodexRelations } from "../codexRelationApi";
 import { useCodexStore } from "../codexStore";
 import { enqueueRescan } from "../mentionRescanQueue";
@@ -168,8 +164,8 @@ export async function gatherRenameSources(
   }
 
   // --- codex entries: summary (plain), content & notes (PM docs) ---
-  const entries = await listCodexEntries(projectId);
-  for (const e of entries as CodexEntry[]) {
+  const entries = await listCodexEntriesForRename(projectId);
+  for (const e of entries) {
     if (e.summary) {
       sources.push({
         kind: "codex-summary",

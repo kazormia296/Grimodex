@@ -7,6 +7,12 @@ use crate::test_support::current_schema_memory;
 
 fn fixture() -> Database {
     let db = current_schema_memory().unwrap();
+    seed_sessions(&db);
+    start(&db, "m", "s", RunRoute::Mastra, true);
+    db
+}
+
+fn seed_sessions(db: &Database) {
     db.with_conn(|conn| {
         conn.execute_batch(
             "INSERT INTO projects(id) VALUES ('p'), ('q');
@@ -16,29 +22,32 @@ fn fixture() -> Database {
         Ok(())
     })
     .unwrap();
-    start(&db, "m", "s", RunRoute::Mastra, true);
-    db
 }
 
 fn start(db: &Database, id: &str, session: &str, route: RunRoute, mastra_memory_turn: bool) {
-    start_run(
-        db,
-        &RunStart {
-            run_id: id,
-            project_id: "p",
-            chat_session_id: session,
-            turn_id: "turn",
-            route,
-            mastra_memory_turn,
-            origin_user_message_id: "origin-user",
-            origin_assistant_message_id: None,
-            model_provider_id: "provider",
-            model_id: "model",
-            endpoint_hash: "hash",
-            execution_owner: "owner",
-        },
-    )
-    .unwrap();
+    start_run(db, &run_start(id, session, route, mastra_memory_turn)).unwrap();
+}
+
+fn run_start<'a>(
+    id: &'a str,
+    session: &'a str,
+    route: RunRoute,
+    mastra_memory_turn: bool,
+) -> RunStart<'a> {
+    RunStart {
+        run_id: id,
+        project_id: "p",
+        chat_session_id: session,
+        turn_id: "turn",
+        route,
+        mastra_memory_turn,
+        origin_user_message_id: "origin-user",
+        origin_assistant_message_id: None,
+        model_provider_id: "provider",
+        model_id: "model",
+        endpoint_hash: "hash",
+        execution_owner: "owner",
+    }
 }
 
 fn step(n: i64) -> MastraStepWrite {
@@ -71,6 +80,8 @@ fn scalar<T: rusqlite::types::FromSql>(db: &Database, query: &str) -> T {
     db.with_conn(|conn| Ok(conn.query_row(query, [], |r| r.get(0))?))
         .unwrap()
 }
+
+mod claim;
 
 #[test]
 fn batch_round_trip_matches_wire_order_and_advances_only_once() {

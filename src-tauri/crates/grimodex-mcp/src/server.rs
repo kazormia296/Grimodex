@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use grimodex_db::agent_writes::EventWriteExemption;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ServerCapabilities, ServerConfig,
@@ -93,6 +94,7 @@ pub struct GrimodexServer {
     /// widens the connection to every project in the workspace.
     pub all_projects: bool,
     pub readonly: bool,
+    event_write_exemption: Option<EventWriteExemption<'static>>,
     pub session_id: String,
     /// Resolved once at startup by the trusted launcher. The file contents are
     /// re-read for every write so activation changes apply without restart.
@@ -112,15 +114,15 @@ impl GrimodexServer {
         session_id: String,
         policy: grimodex_core::policy::AiPolicyToggles,
     ) -> Self {
-        Self {
-            conn: grimodex_db::Database::from_connection(conn),
-            current_project: Mutex::new(project_id),
+        Self::new_with_license_file(
+            conn,
+            project_id,
             all_projects,
             readonly,
             session_id,
             policy,
-            license_file_path: None,
-        }
+            None,
+        )
     }
 
     pub fn new_with_license_file(
@@ -132,15 +134,25 @@ impl GrimodexServer {
         policy: grimodex_core::policy::AiPolicyToggles,
         license_file_path: Option<PathBuf>,
     ) -> Self {
+        // License and knowledgeWrite are checked at call time.
+        let event_write_exemption =
+            (!all_projects && !readonly).then(|| EventWriteExemption::McpNoApproval {
+                project_id: project_id.clone(),
+            });
         Self {
             conn: grimodex_db::Database::from_connection(conn),
             current_project: Mutex::new(project_id),
             all_projects,
             readonly,
+            event_write_exemption,
             session_id,
             policy,
             license_file_path,
         }
+    }
+
+    pub(crate) fn event_write_exemption(&self) -> Option<&EventWriteExemption<'static>> {
+        self.event_write_exemption.as_ref()
     }
 
     /// The project id all tools currently scope to. Single source of truth —
@@ -567,7 +579,7 @@ impl GrimodexServer {
 
     /// Update a chronicle event (only provided fields). knowledgeWrite gate.
     #[tool(
-        description = "Update a chronicle event by event_id. base_version is required and must equal the version returned by create/list/detail/the previous write; stale versions fail without mutation. Only provided fields change (title, note, kind, precision (optional: exact|approx|unknown), primary_codex_id, location_codex_id, start_time, end_time, start_minute/end_minute (0-1439, 24h clock), start_granularity/end_granularity ('season'|'year'|'month'|'day'|'time')). start_time cannot be null and start_granularity cannot be 'none'. If the date is uncertain, provide an estimated date and express the uncertainty with precision. Returns the incremented version for the next write. Scoped to the active project. Tracked. Disabled in readonly mode."
+        description = "Update a chronicle event by event_id. base_version is required and must equal the version returned by create/list/detail/the previous write; stale versions fail without mutation. Only provided fields change (title, note, kind, precision (optional: exact|approx|unknown), primary_codex_id, location_codex_id, start_time, end_time, start_minute/end_minute (0-1439, 24h clock), start_granularity/end_granularity ('season'|'year'|'month'|'day'|'time'), reveal_scene_id (disclosure scene ID; omit to keep it or pass an empty string to clear it)). start_time cannot be null and start_granularity cannot be 'none'. If the date is uncertain, provide an estimated date and express the uncertainty with precision. A write-enabled connection pinned to one project can update author-owned fields, including the disclosure scene, without individual approval. Author-owned fields remain protected in all-projects mode. Explicit locks still apply. Returns the incremented version for the next write. Scoped to the active project. Tracked. Cannot be undone through the app's Undo command. Disabled in readonly mode."
     )]
     async fn update_event(
         &self,
@@ -576,9 +588,9 @@ impl GrimodexServer {
         tools::chronicle::update_event(self, params.0).await
     }
 
-    /// Delete a chronicle event (cascade snapshot; undo restores). knowledgeWrite gate.
+    /// Delete a chronicle event (cascade snapshot). knowledgeWrite gate.
     #[tool(
-        description = "Delete a chronicle event by event_id. base_version is required and must equal the latest version returned by create/list/detail/a previous write; stale versions fail without mutation. Its participants, scene links, and causal relations cascade; a full snapshot is captured first so undo restores everything. Scoped to the active project. Tracked. Disabled in readonly mode."
+        description = "Delete a chronicle event by event_id. Author-owned events are protected. base_version is required and must equal the latest version returned by create/list/detail/a previous write; stale versions fail without mutation. Its participants, scene links, and causal relations cascade. A snapshot is recorded before deletion. Scoped to the active project. Tracked. Cannot be undone through the app's Undo command. Disabled in readonly mode."
     )]
     async fn delete_event(
         &self,

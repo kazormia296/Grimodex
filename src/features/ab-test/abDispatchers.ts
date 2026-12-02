@@ -10,7 +10,12 @@
  * いずれも各生成ごとに recordAiUsage を「呼ぶだけ」(本体改変なし)。
  */
 
+import {
+  aiPolicyStopText,
+  isAiFeatureBlockedByPolicy,
+} from "@/features/ai-policy/policyGuard";
 import { sendChatMessageOnceAb } from "@/features/chat/chatApi";
+import i18next from "@/lib/i18n";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import { streamInlineAiText } from "@/features/editor/beat/streamInlineAiText";
 import type { AbDispatcher, AbRunResult } from "./abHarness";
@@ -104,6 +109,15 @@ export function createInlineAbDispatcher(
       projectId,
       slotContext.projectId,
     );
+    // 枠は順番に送るので、前の枠を待つ間に方針が変わったら残りは送らない。
+    if (isAiFeatureBlockedByPolicy("bodyWrite")) {
+      return {
+        ok: false,
+        error:
+          aiPolicyStopText("bodyWrite") ??
+          i18next.t("aiPolicy.disabledReason.policy"),
+      };
+    }
     const res = await streamInlineAiText(messages, {
       model: config.model ?? undefined,
       usageSurface: "inline_ai",

@@ -1045,8 +1045,7 @@ fn graph_build_kind_is_ledgerless_and_outside_the_production_registry() -> Resul
         "narrative-maintenance:v1/nir1-graph-index-build/project-1/nir1-graph-index-build/epoch/epoch-1"
     );
 
-    let db = Database::new(std::path::Path::new(":memory:"))?;
-    db.migrate()?;
+    let db = crate::test_support::current_schema_memory()?;
     db.with_conn(|conn| {
         conn.execute_batch(
             "INSERT INTO projects (id, title) VALUES ('project-1', 'Project');

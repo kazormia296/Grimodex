@@ -797,6 +797,7 @@ ${legacyArtifacts}
 
 Project ambiguous executions (start without one terminal): ${project.coverage.ambiguousExecutionCount}.
 Workspace ambiguous executions: ${workspace.coverage.ambiguousExecutionCount}.
+Main chat-agent executions with a recorded unknown outcome at quit total ${project.coverage.mainAgentQuitAmbiguousExecutionCount} in the project ledger and ${workspace.coverage.mainAgentQuitAmbiguousExecutionCount} in the workspace ledger. The ledger does not record how many calls were active when quit began.
 Project redacted/partial/truncated/unobservable executions: ${project.coverage.affectedExecutions.redacted}/${project.coverage.affectedExecutions.partial}/${project.coverage.affectedExecutions.truncated}/${project.coverage.affectedExecutions.unobservable_provider}.
 Project request.prepared events/application dispatch events: ${project.coverage.requestPreparedCount}/${project.coverage.applicationDispatchEventCount}; application-dispatch executions: ${project.coverage.applicationDispatchExecutionCount}; application-dispatch executions missing request.prepared: ${project.coverage.applicationDispatchMissingRequestPreparedExecutionCount}; skipped/cache-hit without application dispatch: ${project.coverage.noApplicationDispatchTerminalExecutions.skipped}/${project.coverage.noApplicationDispatchTerminalExecutions.cacheHit}.
 Project request.prepared credential-exclusion declaration violations: ${project.coverage.requestPreparedCredentialExclusionViolationCount}.

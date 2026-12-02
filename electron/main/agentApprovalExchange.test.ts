@@ -1041,9 +1041,7 @@ describe("agent approval exchange", () => {
       toolName: "apply_ai_tree_plan",
       input,
       target,
-      isPolicyAllowed: vi.fn(
-        (_request, additionalPolicy) => additionalPolicy !== "bodyWrite",
-      ),
+      isPolicyAllowed: vi.fn((_request, requireBodyWrite) => !requireBodyWrite),
     });
     await policyOff.appendToolCall();
     const policyOffOpen = vi.spyOn(policyOff.port, "openApproval");
@@ -1054,8 +1052,8 @@ describe("agent approval exchange", () => {
 
     let bodyWriteChecks = 0;
     const policy: AgentApprovalExchangeDependencies<TestGrant>["isPolicyAllowed"] =
-      (_request, additionalPolicy) =>
-        additionalPolicy !== "bodyWrite" || ++bodyWriteChecks === 1;
+      (_request, requireBodyWrite) =>
+        !requireBodyWrite || ++bodyWriteChecks === 1;
     const turnsOffWhilePending = makeFixture({
       toolName: "apply_ai_tree_plan",
       input,

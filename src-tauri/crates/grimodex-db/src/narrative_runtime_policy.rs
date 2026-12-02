@@ -645,9 +645,7 @@ mod tests {
     }
 
     fn open_db() -> Database {
-        let db = Database::new(std::path::Path::new(":memory:")).expect("open db");
-        db.migrate().expect("migrate");
-        db
+        crate::test_support::current_schema_memory().expect("current-schema fixture")
     }
 
     #[test]

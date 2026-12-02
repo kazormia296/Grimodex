@@ -2617,7 +2617,6 @@ fn has_credential_shape(value: &str) -> bool {
 mod audit_count_plan_tests {
     use super::{STAGE_RECEIPT_AUDIT_COUNT_SQL, STAGE_RECEIPT_NO_RESPONSE_AUDIT_COUNT_SQL};
     use crate::Database;
-    use std::path::Path;
 
     /// DR-IRB-1: the receipt replay runs once per receipt for every reviewed
     /// revision inside the IR build's prepare, which holds the single native
@@ -2626,8 +2625,7 @@ mod audit_count_plan_tests {
     /// stalled foreground reads past the renderer's 10 s read timeout.
     #[test]
     fn stage_receipt_audit_counts_seek_the_project_scope_index() {
-        let db = Database::new(Path::new(":memory:")).expect("open database");
-        db.migrate().expect("migrate database");
+        let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             for (sql, arity) in [
                 (STAGE_RECEIPT_AUDIT_COUNT_SQL, 7usize),

@@ -1679,7 +1679,7 @@ fn x13_authority_read_time_by_scene_count() -> Result<()> {
     use crate::narrative_extraction::project_scope_authority::load_live_project_scope_authority_with_scene_bindings;
     use crate::narrative_extraction::scene_scope::ensure_scene_scope_binding_in_tx;
     for scenes in [3usize, 64, 512] {
-        let db = crate::test_support::fresh_migrated_memory()?;
+        let db = crate::test_support::current_schema_memory()?;
         db.with_conn(|conn| {
             for index in 0..scenes {
                 let id = format!("m-scene-{index:04}");

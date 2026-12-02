@@ -4968,7 +4968,7 @@ pub(super) mod tests {
         NarrativeSceneScopeUpdatePayload, NativeNir1PackingRequest, NativeNir1RawContextItem,
         SaveProposalSetPayload,
     };
-    use crate::test_support::fresh_migrated_memory;
+    use crate::test_support::current_schema_memory;
     use crate::Database;
     use grimodex_core::narrative_nir1::{
         AtomicPart, ContextItemKind, EntityInput, EntityRelationBundle, EvidenceInput,
@@ -5376,7 +5376,7 @@ pub(super) mod tests {
     }
 
     fn approved_codex_fixture() -> anyhow::Result<(Database, Value)> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
         approve_typed_revision(&db, "nir1-run", &created)?;
@@ -5445,7 +5445,7 @@ pub(super) mod tests {
 
     #[test]
     fn approved_codex_filter_rejects_unreviewed_and_automated_decisions() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
         let ids = vec!["nir1-alice".to_owned()];
@@ -5753,7 +5753,7 @@ pub(super) mod tests {
     #[test]
     fn native_prepare_creates_a_dedicated_draft_and_current_reader_reopens_it() -> anyhow::Result<()>
     {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let prepared = prepare_nir1_entity_relation_revision(
             &db,
@@ -5810,7 +5810,7 @@ pub(super) mod tests {
     #[test]
     fn native_entity_relation_prepare_approve_current_reader_packs_closed_accepted_ir(
     ) -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         run_incremental_freshness_cycle(&db)?;
@@ -6110,7 +6110,7 @@ pub(super) mod tests {
         decision_json: Value,
         created_by: Option<String>,
     ) -> anyhow::Result<(crate::narrative_extraction::NativeNir1PackedContext, String)> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         run_incremental_freshness_cycle(&db)?;
@@ -6213,7 +6213,7 @@ pub(super) mod tests {
     #[test]
     fn native_a2_preserves_duplicate_relation_refs_but_deduplicates_material_projection(
     ) -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         run_incremental_freshness_cycle(&db)?;
@@ -6286,7 +6286,7 @@ pub(super) mod tests {
 
     #[test]
     fn native_a2_budget_rejects_repeated_relation_large_endpoint_evidence() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         run_incremental_freshness_cycle(&db)?;
@@ -6382,7 +6382,7 @@ pub(super) mod tests {
     #[test]
     fn target_lookup_filters_before_newer_unrelated_runs_and_keeps_stale_target_bound(
     ) -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let target = prepare_nir1_entity_relation_revision(
             &db,
@@ -6554,7 +6554,7 @@ pub(super) mod tests {
 
     #[test]
     fn target_lookup_keeps_exact_revision_when_newer_typed_set_shares_run() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let a = create_nir1_entity_relation_revision(
             &db,
@@ -6641,7 +6641,7 @@ pub(super) mod tests {
 
     #[test]
     fn target_lookup_prefers_newest_matching_set_within_one_run() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let old = create_nir1_entity_relation_revision(
             &db,
@@ -6711,7 +6711,7 @@ pub(super) mod tests {
     #[test]
     fn typed_decisions_are_terminal_after_rejection_or_defer() -> anyhow::Result<()> {
         for first_decision in ["rejected", "deferred"] {
-            let db = fresh_migrated_memory()?;
+            let db = current_schema_memory()?;
             seed_run_and_catalog(&db)?;
             let created = create_nir1_entity_relation_revision(&db, request(&db))?;
             append_typed_decision(&db, "nir1-run", &created, first_decision)?;
@@ -6743,7 +6743,7 @@ pub(super) mod tests {
             assert_eq!(decision_count, 1);
         }
 
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let revoked = create_nir1_entity_relation_revision(&db, request(&db))?;
         append_typed_decision(&db, "nir1-run", &revoked, "approved")?;
@@ -6774,7 +6774,7 @@ pub(super) mod tests {
     #[test]
     fn real_codex_update_feed_invalidates_approved_typed_revision_until_incremental_cycle(
     ) -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
         let revision_id = created["revisionId"]
@@ -6908,7 +6908,7 @@ pub(super) mod tests {
     #[test]
     fn native_prepare_rejects_missing_live_input_without_creating_a_review_run(
     ) -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let before = db.with_read_transaction(|conn| {
             Ok(conn.query_row(
@@ -6954,7 +6954,7 @@ pub(super) mod tests {
 
     #[test]
     fn typed_material_basis_matches_independently_loaded_scope_authority() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let bundle = request(&db).bundle;
         let observed_at = "2026-09-15T00:00:00.000Z";
@@ -7017,7 +7017,7 @@ pub(super) mod tests {
 
     #[test]
     fn typed_revision_is_native_bound_and_requires_explicit_human_approval() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
         let revision_id = created["revisionId"]
@@ -7089,7 +7089,7 @@ pub(super) mod tests {
 
     #[test]
     fn typed_revision_rejects_fake_or_cross_project_source_rows() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let mut payload = request(&db);
         payload.bundle.entities[0].source_token = "codex:nir1-alice@stale".into();
@@ -7247,7 +7247,7 @@ pub(super) mod tests {
     // stored (`typed_writer_refuses_the_counted_limit_because_the_stored_payload_is_larger`).
     #[test]
     fn typed_writer_saves_512_records() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let template = request(&db).bundle;
         let at_limit = bounded_writer_bundle(&template, 507, 0);
@@ -7281,7 +7281,7 @@ pub(super) mod tests {
     #[test]
     fn typed_writer_refuses_the_counted_limit_because_the_stored_payload_is_larger(
     ) -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let template = request(&db).bundle;
         let base = writer_input_bytes(&bounded_writer_bundle(&template, 507, 0));
@@ -7311,7 +7311,7 @@ pub(super) mod tests {
     // the existing typed Revision unchanged.
     #[test]
     fn typed_writer_refuses_over_limit_revisions_without_partial_rows() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let template = request(&db).bundle;
         let existing = create_nir1_entity_relation_revision(&db, request(&db))?;
@@ -7495,7 +7495,7 @@ pub(super) mod tests {
     // The refused call leaves every table and the existing Revision unchanged.
     #[test]
     fn writer_rejects_a_stored_payload_over_6291456_bytes() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let existing = create_nir1_entity_relation_revision(&db, request(&db))?;
         let existing_id = existing["revisionId"].as_str().unwrap().to_owned();
@@ -7532,7 +7532,7 @@ pub(super) mod tests {
     // saved. The payload of this shape is about half the limit.
     #[test]
     fn writer_rejects_a_stored_envelope_over_6291456_bytes() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let existing = create_nir1_entity_relation_revision(&db, request(&db))?;
         let existing_id = existing["revisionId"].as_str().unwrap().to_owned();
@@ -7567,7 +7567,7 @@ pub(super) mod tests {
     // are each exactly 6,291,456 B is saved, and the A2 reader reads it.
     #[test]
     fn writer_stores_a_payload_and_envelope_at_exactly_6291456_bytes() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let template = request(&db).bundle;
         let (run_id, mut bundle) = envelope_bundle_of(&db, &template, MAX_GRAPH_INPUT_BYTES)?;
@@ -7607,7 +7607,7 @@ pub(super) mod tests {
 
     #[test]
     fn generic_revision_append_cannot_mutate_a_typed_revision() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
         let error = narrative_extraction_append_revision(
@@ -7632,7 +7632,7 @@ pub(super) mod tests {
 
     #[test]
     fn generic_proposal_writer_cannot_create_the_reserved_typed_set() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         let error = narrative_extraction_save_proposal_set(
             &db,
             SaveProposalSetPayload {
@@ -7653,7 +7653,7 @@ pub(super) mod tests {
 
     #[test]
     fn typed_revision_binds_entity_type_to_the_live_codex_object() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let mut payload = request(&db);
         payload.bundle.entities[0].entity_type = "location".into();
@@ -7665,7 +7665,7 @@ pub(super) mod tests {
 
     #[test]
     fn typed_revision_rejects_a_quote_that_is_not_in_the_live_codex_text() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let mut payload = request(&db);
         payload.bundle.entities[0].evidence[0].quote = "Zebra".into();
@@ -7680,7 +7680,7 @@ pub(super) mod tests {
     #[test]
     fn typed_revision_accepts_nonzero_utf16_evidence_after_a_surrogate_prefix() -> anyhow::Result<()>
     {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         db.with_conn(|conn| {
             conn.execute(
@@ -7701,7 +7701,7 @@ pub(super) mod tests {
 
     #[test]
     fn typed_revision_rejects_unknown_and_stale_scope_bindings() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
 
         let mut unknown_scope = request(&db);
@@ -7781,7 +7781,7 @@ pub(super) mod tests {
 
     #[test]
     fn typed_revision_reopen_is_invalidated_by_scope_authority_change() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let revision_id = approved_revision(&db)?;
         assert_eq!(a2_reason(&db, &revision_id)?, None);
@@ -7805,7 +7805,7 @@ pub(super) mod tests {
     /// is not the anchor at all, leave the version 2 Revision available.
     #[test]
     fn x13_other_scene_story_change_keeps_v2_revision() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         run_incremental_freshness_cycle(&db)?;
@@ -7984,7 +7984,7 @@ pub(super) mod tests {
     /// every row it owns stays byte for byte as it was written.
     #[test]
     fn x13_version_one_revision_is_unavailable_and_not_rewritten() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let created = create_version_one_revision_for_test(&db, request(&db))?;
         let revision_id = created["revisionId"].as_str().unwrap().to_owned();
@@ -8047,7 +8047,7 @@ pub(super) mod tests {
             ("v1-with-projection-row", "revision-material-contract-mixed"),
             ("unknown-version", "revision-material-contract-unsupported"),
         ] {
-            let db = fresh_migrated_memory()?;
+            let db = current_schema_memory()?;
             seed_run_and_catalog(&db)?;
             let revision_id = approved_revision(&db)?;
             assert_eq!(a2_reason(&db, &revision_id)?, None, "{case}");
@@ -8103,7 +8103,7 @@ pub(super) mod tests {
     /// new Revision and approving it explicitly; the old Decision stays.
     #[test]
     fn x13_unavailable_v1_can_be_replaced_by_a_new_prepare_and_approval() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let created = create_version_one_revision_for_test(&db, request(&db))?;
         let v1_id = created["revisionId"].as_str().unwrap().to_owned();
@@ -8158,7 +8158,7 @@ pub(super) mod tests {
     /// exact Scene are all refused by the writer.
     #[test]
     fn x13_forged_projection_inputs_are_rejected() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         let refused = |payload: Nir1EntityRelationRevisionRequest| -> String {
@@ -8288,7 +8288,7 @@ pub(super) mod tests {
     /// its rows are not rewritten.
     #[test]
     fn x13_reader_declares_a_scope_outside_the_prepare_shape_unavailable() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         run_incremental_freshness_cycle(&db)?;
@@ -8318,7 +8318,7 @@ pub(super) mod tests {
     /// projection per anchor, and any one of them moving retires all of it.
     #[test]
     fn x13_multi_anchor_revision_binds_one_projection_per_anchor() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         run_incremental_freshness_cycle(&db)?;
@@ -8361,7 +8361,7 @@ pub(super) mod tests {
     #[test]
     fn typed_reader_rederives_exact_source_edge_d1_and_evidence_sets() -> anyhow::Result<()> {
         for mutation in 0..5 {
-            let db = fresh_migrated_memory()?;
+            let db = current_schema_memory()?;
             seed_run_and_catalog(&db)?;
             let created = create_nir1_entity_relation_revision(&db, request(&db))?;
             let revision_id = created["revisionId"]
@@ -8461,7 +8461,7 @@ pub(super) mod tests {
 
     #[test]
     fn typed_reader_rejects_evidence_substitution_without_new_revision() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
         let revision_id = created["revisionId"].as_str().unwrap().to_owned();
@@ -8493,7 +8493,7 @@ pub(super) mod tests {
     #[test]
     fn typed_reader_invalidation_matrix_never_reuses_stale_approval() -> anyhow::Result<()> {
         for mutation in 0..4 {
-            let db = fresh_migrated_memory()?;
+            let db = current_schema_memory()?;
             seed_run_and_catalog(&db)?;
             let created = create_nir1_entity_relation_revision(&db, request(&db))?;
             let revision_id = created["revisionId"].as_str().unwrap().to_owned();
@@ -8579,7 +8579,7 @@ pub(super) mod tests {
     #[test]
     fn typed_revision_keeps_all_evidence_but_deduplicates_d1_whole_source_declarations(
     ) -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let mut request = request(&db);
         request.bundle.entities[0].evidence.push(EvidenceInput {
@@ -8651,7 +8651,7 @@ pub(super) mod tests {
     #[test]
     fn restore_epoch_invalidates_old_typed_revision_until_new_revision_and_decision(
     ) -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let old = create_nir1_entity_relation_revision(&db, request(&db))?;
         let old_revision_id = old["revisionId"].as_str().unwrap().to_owned();
@@ -8735,7 +8735,7 @@ pub(super) mod tests {
 
     #[test]
     fn generic_review_bundle_does_not_publish_typed_evidence() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
         let error = super::super::repository::get_run_review_bundle(
@@ -8753,7 +8753,7 @@ pub(super) mod tests {
 
     #[test]
     fn renderer_sql_cannot_read_typed_revision_payloads_from_either_table() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
         let revision_id = created["revisionId"].as_str().unwrap().to_owned();
@@ -8818,7 +8818,7 @@ pub(super) mod tests {
 
     #[test]
     fn typed_reader_requires_a_read_transaction() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         let error = db
             .with_conn(|conn| read_nir1_entity_relation_revision(conn, "default-project", "r"))
             .expect_err("autocommit reader must be rejected");
@@ -8830,7 +8830,7 @@ pub(super) mod tests {
 
     #[test]
     fn typed_revision_persists_v2_material_edges_and_canonical_freshness() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
         let revision_id = created["revisionId"].as_str().unwrap().to_owned();
@@ -8914,7 +8914,7 @@ pub(super) mod tests {
 
     #[test]
     fn typed_reader_rejects_missing_canonical_freshness_even_when_approved() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
         let revision_id = created["revisionId"].as_str().unwrap().to_owned();
@@ -8954,7 +8954,7 @@ pub(super) mod tests {
     #[test]
     fn legacy_null_envelope_rows_remain_unavailable_without_retroactive_qualification(
     ) -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let revision_id = "legacy-null-typed-revision";
         let proposal_id = "legacy-null-typed-proposal";
@@ -9049,7 +9049,7 @@ pub(super) mod tests {
 
     #[test]
     fn typed_reader_rejects_ambiguous_same_timestamp_current_decision() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
         let revision_id = created["revisionId"].as_str().unwrap().to_owned();
@@ -9097,7 +9097,7 @@ pub(super) mod tests {
 
     #[test]
     fn a3_extended_disclosure_denies_unknown_scene_scope_without_fallback() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
         let revision_id = created["revisionId"]
@@ -9119,7 +9119,7 @@ pub(super) mod tests {
 
     #[test]
     fn graph_index_publishes_sealed_roster_and_reopens_complete() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         let runtime = super::super::nir1_chronicle_index::NirChronicleIndexRuntime::new(&db, 1);
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
@@ -9225,7 +9225,7 @@ pub(super) mod tests {
 
     #[test]
     fn graph_index_keyset_scans_ineligible_pages_past_512_candidates() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
         approve_typed_revision(&db, "nir1-run", &created)?;
@@ -9339,7 +9339,7 @@ pub(super) mod tests {
 
     #[test]
     fn a3_positive_read_revalidates_exact_revision_scope_and_reveal_state() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         run_incremental_freshness_cycle(&db)?;
@@ -9537,7 +9537,7 @@ pub(super) mod tests {
 
     #[test]
     fn a3_reveal_story_axis_falls_back_to_reading_for_unresolved_pair() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         db.with_conn(|conn| {
@@ -9605,7 +9605,7 @@ pub(super) mod tests {
 
     #[test]
     fn a3_all_material_entities_must_be_strictly_before_query() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         run_incremental_freshness_cycle(&db)?;
@@ -9654,7 +9654,7 @@ pub(super) mod tests {
         // A3 reads a Scope the prepare never builds (story key, POV); the shape
         // check stands aside for this test only.
         let _relaxed = super::tests_scope_shape::RelaxedScopeShape::hold();
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         db.with_conn(|conn| {
@@ -9710,7 +9710,7 @@ pub(super) mod tests {
         // A3 reads a Scope the prepare never builds (story key, POV); the shape
         // check stands aside for this test only.
         let _relaxed = super::tests_scope_shape::RelaxedScopeShape::hold();
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         db.with_conn(|conn| {
@@ -9763,7 +9763,7 @@ pub(super) mod tests {
 
     #[test]
     fn a3_auto_duplicate_story_authority_is_unavailable_at_query() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         db.with_conn(|conn| {
@@ -9809,7 +9809,7 @@ pub(super) mod tests {
 
     #[test]
     fn a3_live_phase_rows_are_bound_to_the_material_entity() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         run_incremental_freshness_cycle(&db)?;
@@ -9919,7 +9919,7 @@ pub(super) mod tests {
     #[test]
     fn a3_saved_foreshadow_state_uses_before_equal_after_and_fail_closed_unknowns(
     ) -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         run_incremental_freshness_cycle(&db)?;
@@ -10040,7 +10040,7 @@ pub(super) mod tests {
 
     #[test]
     fn graph_index_dirty_keeps_generation_and_invalidates_usability() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         let runtime = super::super::nir1_chronicle_index::NirChronicleIndexRuntime::new(&db, 1);
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
@@ -10128,7 +10128,7 @@ pub(super) mod tests {
     #[test]
     fn graph_index_real_source_and_scope_writers_dirty_and_reject_old_snapshot(
     ) -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         let runtime = super::super::nir1_chronicle_index::NirChronicleIndexRuntime::new(&db, 1);
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
@@ -10217,7 +10217,7 @@ pub(super) mod tests {
             "source rejection must roll back Graph writes"
         );
 
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         let runtime = super::super::nir1_chronicle_index::NirChronicleIndexRuntime::new(&db, 1);
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
@@ -10310,7 +10310,7 @@ pub(super) mod tests {
         // A3 reads a Scope the prepare never builds (story key, POV); the shape
         // check stands aside for this test only.
         let _relaxed = super::tests_scope_shape::RelaxedScopeShape::hold();
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         run_incremental_freshness_cycle(&db)?;
@@ -10497,7 +10497,7 @@ pub(super) mod tests {
 
     #[test]
     fn a3_revalidation_tracks_registry_and_scene_incarnation_mutations() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         run_incremental_freshness_cycle(&db)?;
@@ -10545,7 +10545,7 @@ pub(super) mod tests {
             revalidate_nir1_entity_relation_disclosure(conn, &proof)
         })?);
 
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         run_incremental_freshness_cycle(&db)?;
@@ -10858,7 +10858,7 @@ pub(super) mod tests {
     fn a3_fresh_approved_revision_rejects_all_material_scope_axis_mismatches() -> anyhow::Result<()>
     {
         for mismatch in ["timeline", "worldline", "layer", "holder", "audience"] {
-            let db = fresh_migrated_memory()?;
+            let db = current_schema_memory()?;
             seed_run_and_catalog(&db)?;
             prepare_a3_scope_fixture(&db)?;
             run_incremental_freshness_cycle(&db)?;
@@ -11674,7 +11674,7 @@ pub(super) mod tests {
         super::super::nir1_chronicle_index::NirChronicleIndexRuntime,
         serde_json::Value,
     )> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         let runtime = super::super::nir1_chronicle_index::NirChronicleIndexRuntime::new(&db, 1);
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
@@ -12025,7 +12025,7 @@ pub(super) mod tests {
         let connection_replaced = db.with_read_transaction(|conn| {
             nir1_entity_relation_index::prepare_graph_index_build(conn, &runtime, "default-project")
         })?;
-        let replacement_db = fresh_migrated_memory()?;
+        let replacement_db = current_schema_memory()?;
         let replacement_connection_runtime =
             super::super::nir1_chronicle_index::NirChronicleIndexRuntime::new(&replacement_db, 1);
         let cancellation_error = db.with_conn_mut(|conn| {
@@ -12056,7 +12056,7 @@ pub(super) mod tests {
 
     #[test]
     fn graph_index_roster_skips_revoked_ambiguous_and_stale_revisions() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let revoked = create_nir1_entity_relation_revision(&db, request(&db))?;
         approve_typed_revision(&db, "nir1-run", &revoked)?;
@@ -12393,7 +12393,7 @@ pub(super) mod tests {
     #[test]
     fn typed_cancellation_is_stamped_after_an_approval_in_the_same_or_a_later_millisecond(
     ) -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
         approve_typed_revision(&db, "nir1-run", &created)?;
@@ -12434,7 +12434,7 @@ pub(super) mod tests {
 
     #[test]
     fn graph_index_wrong_tuple_or_partial_surface_is_reserved() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         let runtime = super::super::nir1_chronicle_index::NirChronicleIndexRuntime::new(&db, 1);
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
@@ -12489,7 +12489,7 @@ pub(super) mod tests {
     #[test]
     fn graph_index_rejects_wrong_producer_and_partial_d1_v1_or_freshness() -> anyhow::Result<()> {
         let published = || -> anyhow::Result<crate::Database> {
-            let db = fresh_migrated_memory()?;
+            let db = current_schema_memory()?;
             let runtime = super::super::nir1_chronicle_index::NirChronicleIndexRuntime::new(&db, 1);
             seed_run_and_catalog(&db)?;
             let created = create_nir1_entity_relation_revision(&db, request(&db))?;
@@ -12736,7 +12736,7 @@ pub(super) mod tests {
     #[test]
     fn graph_prepare_native_material_admission_is_project_wide() -> anyhow::Result<()> {
         for extra_relation in [false, true] {
-            let db = fresh_migrated_memory()?;
+            let db = current_schema_memory()?;
             seed_run_and_catalog(&db)?;
             let entity_ids = (0..254)
                 .map(|index| format!("nir1-admission-entity-{index:03}"))
@@ -12883,7 +12883,7 @@ pub(super) mod tests {
     #[test]
     fn graph_prepare_counts_ineligible_revision_material_before_qualification() -> anyhow::Result<()>
     {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let entity_ids = (0..254)
             .map(|index| format!("nir1-admission-ineligible-{index:03}"))
@@ -13206,7 +13206,7 @@ pub(super) mod tests {
     #[test]
     fn a3_decision_token_is_the_legacy_canonical_digest_of_every_decision_row() -> anyhow::Result<()>
     {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
         approve_typed_revision(&db, "nir1-run", &created)?;
@@ -13293,7 +13293,7 @@ pub(super) mod tests {
     // the token's canonical form is pinned by more than its own predecessor.
     #[test]
     fn a3_decision_token_has_the_pinned_canonical_form() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         db.with_conn(|conn| {
             for (id, decision, decision_json, created_at, created_by, scope, paths) in [
                 (
@@ -13352,7 +13352,7 @@ pub(super) mod tests {
     fn a2_leaves_the_payload_and_envelope_unread_until_the_revision_is_accepted(
     ) -> anyhow::Result<()> {
         let set_up = || -> anyhow::Result<(Database, serde_json::Value)> {
-            let db = fresh_migrated_memory()?;
+            let db = current_schema_memory()?;
             seed_run_and_catalog(&db)?;
             let created = create_nir1_entity_relation_revision(&db, request(&db))?;
             db.with_conn(|conn| {
@@ -13435,7 +13435,7 @@ pub(super) mod tests {
 
     #[test]
     fn graph_index_read_leaves_the_decision_body_in_sqlite() -> anyhow::Result<()> {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         let created = create_nir1_entity_relation_revision(&db, request(&db))?;
         approve_typed_revision(&db, "nir1-run", &created)?;
@@ -13474,7 +13474,7 @@ pub(super) mod tests {
     #[test]
     fn graph_disclosure_reads_the_decision_for_approval_and_binds_it_by_token() -> anyhow::Result<()>
     {
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         prepare_a3_scope_fixture(&db)?;
         run_incremental_freshness_cycle(&db)?;
@@ -13576,7 +13576,7 @@ pub(super) mod tests {
             }
         }
 
-        let db = fresh_migrated_memory()?;
+        let db = current_schema_memory()?;
         seed_run_and_catalog(&db)?;
         // Three Revisions: the statements of the first three steps are prepared for
         // the first and reused for the other two (DR-GRW-3), so a prepare-time

@@ -80,6 +80,14 @@ export function createOwnerStickyMemory(projectId: string) {
     }
   }
 
+  /**
+   * 直前の `capture` で読めた付箋。ゴミ箱の記録に写すために使う。
+   * 読めなかった時と `capture` していない時は空。
+   */
+  function captured(ownerId: string): readonly EditorSticky[] {
+    return remembered.get(ownerId)?.stickies ?? [];
+  }
+
   /** `remapKey` は、戻した後の持ち主が別の key で表示される時に渡す。 */
   async function restore(
     ownerId: string,
@@ -144,5 +152,5 @@ export function createOwnerStickyMemory(projectId: string) {
     if (failed) toast.error(i18next.t("editor.stickyRestoreFailed"));
   }
 
-  return { capture, restore };
+  return { capture, captured, restore };
 }
