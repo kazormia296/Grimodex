@@ -1,6 +1,9 @@
 //! Typed persistence for Mastra memory. Its tables stay closed to generic
 //! SQL; all access in this module is scoped and validated here.
 
+pub mod author;
+
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 use anyhow::Result;
@@ -359,33 +362,117 @@ pub fn vector_upsert(
     })
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MemoryRecallQueryScope {
+    pub project_id: String,
+    pub resource_id: String,
+    pub current_thread_id: String,
+    pub min_score: f64,
+}
+
 pub fn vector_query(
     db: &Database,
     index_name: &str,
     query: &[f32],
     top_k: usize,
+    scope: Option<&MemoryRecallQueryScope>,
 ) -> Result<Vec<MemoryVectorResult>> {
     require_id(index_name)?;
     valid_vector(query)?;
     if top_k == 0 || top_k > MAX_VECTOR_ROWS {
         return refuse(MemoryRefusal::InvalidRequest);
     }
-    db.with_conn(|conn| {
-        let dimension: usize = conn.query_row("SELECT dimension FROM mastra_memory_vector_indexes WHERE index_name = ?1", [index_name], |row| sql_usize(row, 0)).optional()?.ok_or_else(|| anyhow::Error::new(MemoryRefusal::NotFound))?;
-        if query.len() != dimension { return refuse(MemoryRefusal::InvalidRequest); }
-        let mut statement = conn.prepare("SELECT v.id, v.vector, v.metadata_json, v.message_id FROM mastra_memory_vectors v JOIN chat_messages m ON m.id = v.message_id JOIN chat_sessions s ON s.id = m.session_id WHERE v.index_name = ?1 AND s.id NOT LIKE 'nir1-local-%' LIMIT ?2")?;
-        let mut rows = statement.query(params![index_name, MAX_VECTOR_ROWS as i64 + 1])?;
-        let mut results = Vec::new();
-        while let Some(row) = rows.next()? {
-            if results.len() == MAX_VECTOR_ROWS { return refuse(MemoryRefusal::InvalidRequest); }
-            let vector = vector_values(&row.get::<_, Vec<u8>>(1)?)?;
-            if vector.len() != dimension { return refuse(MemoryRefusal::InvalidRequest); }
-            let dot: f64 = query.iter().zip(&vector).map(|(a,b)| f64::from(*a)*f64::from(*b)).sum();
-            let qn = query.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>().sqrt(); let vn = vector.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>().sqrt();
-            let score = if qn == 0.0 || vn == 0.0 { 0.0 } else { (dot / (qn * vn)) as f32 };
-            results.push(MemoryVectorResult { id: row.get(0)?, score, metadata: serde_json::from_str(&row.get::<_, String>(2)?)?, message_id: row.get(3)? });
+    db.with_read_transaction(|conn| {
+        if let Some(scope) = scope {
+            require_id(&scope.project_id)?;
+            if !(0.0..=1.0).contains(&scope.min_score) {
+                return refuse(MemoryRefusal::InvalidRequest);
+            }
+            if !index_name.starts_with(&format!("{}:", scope.project_id))
+                || resource_project(conn, &scope.resource_id)? != scope.project_id
+                || session_project(conn, &scope.current_thread_id)?.as_deref()
+                    != Some(scope.project_id.as_str())
+            {
+                return refuse(MemoryRefusal::ScopeMismatch);
+            }
         }
-        results.sort_by(|a,b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id))); results.truncate(top_k); Ok(results)
+        let dimension = conn
+            .query_row(
+                "SELECT dimension FROM mastra_memory_vector_indexes WHERE index_name = ?1",
+                [index_name],
+                |row| sql_usize(row, 0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::Error::new(MemoryRefusal::NotFound))?;
+        if query.len() != dimension {
+            return refuse(MemoryRefusal::InvalidRequest);
+        }
+
+        // Build the SDK candidate identity from the message's actual owner. A scoped
+        // query returns only these identifiers, even if an old chunk has stale metadata.
+        let mut statement = conn.prepare(
+            "SELECT v.id, v.vector, v.message_id,
+                    CASE WHEN ?3 IS NULL THEN v.metadata_json
+                    ELSE json_object('message_id', m.id, 'thread_id', s.id, 'resource_id', ?5) END
+             FROM mastra_memory_vectors v
+             JOIN chat_messages m ON m.id = v.message_id
+             JOIN chat_sessions s ON s.id = m.session_id
+             WHERE v.index_name = ?1 AND s.id NOT LIKE 'nir1-local-%'
+               AND (?3 IS NULL OR (s.project_id = ?3 AND s.id <> ?4))
+             LIMIT ?2",
+        )?;
+        let mut rows = statement.query(params![
+            index_name,
+            MAX_VECTOR_ROWS as i64 + 1,
+            scope.map(|s| &s.project_id),
+            scope.map(|s| &s.current_thread_id),
+            scope.map(|s| &s.resource_id),
+        ])?;
+        let mut results = Vec::new();
+        let query_norm = query
+            .iter()
+            .map(|n| f64::from(*n).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let mut scanned = 0;
+        while let Some(row) = rows.next()? {
+            if scanned == MAX_VECTOR_ROWS {
+                return refuse(MemoryRefusal::InvalidRequest);
+            }
+            scanned += 1;
+            let vector = vector_values(&row.get::<_, Vec<u8>>(1)?)?;
+            if vector.len() != dimension {
+                return refuse(MemoryRefusal::InvalidRequest);
+            }
+            let dot: f64 = query
+                .iter()
+                .zip(&vector)
+                .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                .sum();
+            let vector_norm = vector
+                .iter()
+                .map(|n| f64::from(*n).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let score = if query_norm == 0.0 || vector_norm == 0.0 {
+                0.0
+            } else {
+                (dot / (query_norm * vector_norm)) as f32
+            };
+            if scope.is_some_and(|scope| f64::from(score) < scope.min_score) {
+                continue;
+            }
+            results.push(MemoryVectorResult {
+                id: row.get(0)?,
+                score,
+                message_id: row.get(2)?,
+                metadata: serde_json::from_str(&row.get::<_, String>(3)?)?,
+            });
+        }
+        results.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+        results.truncate(top_k);
+        Ok(results)
     })
 }
 
@@ -547,6 +634,8 @@ pub enum ThreadWriteCommand {
         id: String,
         title: Option<String>,
         metadata: Option<Value>,
+        #[serde(rename = "expectedObservationId")]
+        expected_observation_id: Option<String>,
     },
 }
 
@@ -573,11 +662,20 @@ pub enum MessageReadCommand {
     List {
         thread_id: IdList,
         resource_id: Option<String>,
+        #[serde(default)]
+        include: Vec<IncludedMessage>,
         page: Option<usize>,
         per_page: Option<PageLimit>,
         order_by: Option<SortOrder<MessageSortField>>,
         date_range: Option<DateRange>,
         metadata: Option<Map<String, Value>>,
+    },
+    TurnHistory {
+        project_id: String,
+        thread_id: String,
+        resource_id: String,
+        page: usize,
+        per_page: usize,
     },
     ById {
         message_ids: Vec<String>,
@@ -590,6 +688,17 @@ pub enum MessageReadCommand {
         date_range: Option<DateRange>,
         metadata: Option<Map<String, Value>>,
     },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IncludedMessage {
+    id: String,
+    thread_id: Option<String>,
+    #[serde(default)]
+    with_previous_messages: usize,
+    #[serde(default)]
+    with_next_messages: usize,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -634,6 +743,11 @@ pub struct MemoryMessageInput {
     pub content: Value,
     #[serde(default)]
     pub is_injected: bool,
+    #[serde(default)]
+    pub previously_stored: bool,
+    #[serde(default)]
+    pub observation_cycles: HashMap<String, String>,
+    pub expected_seed_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -641,6 +755,9 @@ pub struct MemoryMessageInput {
 pub struct MemoryMessagePatch {
     pub id: String,
     pub content: Option<Value>,
+    #[serde(default)]
+    pub observation_cycles: HashMap<String, String>,
+    pub expected_seed_digest: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -869,11 +986,17 @@ fn update_thread_row(
     id: String,
     title: Option<String>,
     metadata: Option<Value>,
+    expected_observation_id: Option<String>,
 ) -> Result<Value> {
     require_public_session(&id)?;
     let Some(existing) = thread_row(conn, &id)? else {
         return refuse(MemoryRefusal::NotFound);
     };
+    if let Some(record_id) = expected_observation_id {
+        if !observation_generation_exists(conn, &id, &record_id)? {
+            return Ok(existing);
+        }
+    }
     if let Some(title) = title {
         conn.execute(
             "UPDATE chat_sessions SET title = ?1, updated_at = ?2
@@ -908,7 +1031,8 @@ pub fn thread_write(db: &Database, request: ThreadWriteCommand) -> Result<Value>
             id,
             title,
             metadata,
-        } => update_thread_row(conn, id, title, metadata),
+            expected_observation_id,
+        } => update_thread_row(conn, id, title, metadata, expected_observation_id),
     })
 }
 
@@ -1068,6 +1192,195 @@ fn message_value(conn: &Connection, message_id: &str) -> Result<Option<Value>> {
     }))
 }
 
+fn observation_generation_exists(
+    conn: &Connection,
+    thread_id: &str,
+    record_id: &str,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mastra_observational_memory om
+            JOIN mastra_resources r ON r.id=om.resource_id
+            JOIN chat_sessions s ON s.id=?1 AND s.project_id=r.project_id
+            WHERE om.id=?2 AND ((om.scope='thread' AND om.thread_id=s.id)
+                OR (om.scope='resource' AND om.project_id=s.project_id)))",
+        params![thread_id, record_id],
+        |row| row.get(0),
+    )?)
+}
+
+fn marker_generation<'a>(part: &'a Value, cycles: &'a HashMap<String, String>) -> Option<&'a str> {
+    if !is_observation_marker(part) {
+        return None;
+    }
+    part.pointer("/data/recordId").and_then(Value::as_str).or_else(|| {
+        if part["type"] != "data-om-thread-update" {
+            return None;
+        }
+        part.pointer("/data/cycleId").and_then(Value::as_str)
+            .and_then(|id| cycles.get(id).map(String::as_str))
+    })
+}
+
+fn remove_expired_observation_markers(
+    conn: &Connection,
+    thread_id: &str,
+    content: &mut Value,
+    cycles: &HashMap<String, String>,
+) -> Result<bool> {
+    let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
+        return Ok(false);
+    };
+    let mut generations = HashMap::new();
+    for id in parts
+        .iter()
+        .filter_map(|part| marker_generation(part, cycles))
+    {
+        if !generations.contains_key(id) {
+            generations.insert(
+                id.to_owned(),
+                observation_generation_exists(conn, thread_id, id)?,
+            );
+        }
+    }
+    if generations.values().all(|live| *live) {
+        return Ok(false);
+    }
+    parts.retain(|part| {
+        marker_generation(part, cycles).and_then(|id| generations.get(id)) != Some(&false)
+    });
+    Ok(true)
+}
+
+enum ObservationMessageWrite {
+    Write(Option<String>),
+    Keep(Option<Value>),
+}
+
+fn is_observation_marker(part: &Value) -> bool {
+    matches!(
+        part["type"].as_str(),
+        Some(
+            "data-om-observation-start"
+                | "data-om-observation-end"
+                | "data-om-observation-failed"
+                | "data-om-buffering-start"
+                | "data-om-buffering-end"
+                | "data-om-buffering-failed"
+                | "data-om-activation"
+                | "data-om-status"
+                | "data-om-thread-update"
+        )
+    )
+}
+
+// A seed identifies the SDK's reply body. Author metadata has its own typed
+// writer and is carried forward from the authoritative chat row when appending.
+fn ordinary_reply_body(content: &Value) -> Value {
+    let mut body = content.clone();
+    if let Some(object) = body.as_object_mut() {
+        object.remove("metadata");
+        if let Some(parts) = object.get_mut("parts").and_then(Value::as_array_mut) {
+            parts.retain(|part| !is_observation_marker(part));
+        }
+    }
+    body
+}
+
+struct ObservationMessageHints<'a> {
+    cycles: &'a HashMap<String, String>,
+    previously_stored: bool,
+    expected_seed_digest: Option<&'a str>,
+}
+
+fn prepare_observation_message(
+    conn: &Connection,
+    id: &str,
+    thread_id: &str,
+    role: &str,
+    content: &mut Value,
+    hints: ObservationMessageHints<'_>,
+) -> Result<ObservationMessageWrite> {
+    let ObservationMessageHints {
+        cycles,
+        previously_stored,
+        expected_seed_digest,
+    } = hints;
+    let parts = content["parts"].as_array();
+    let has_marker = parts.is_some_and(|parts| parts.iter().any(is_observation_marker));
+    if !has_marker && expected_seed_digest.is_none() {
+        return Ok(ObservationMessageWrite::Write(None));
+    }
+    let start = parts.is_some_and(|parts| {
+        parts.iter().any(|part| {
+            part["type"] == "data-om-observation-start"
+                && part
+                    .pointer("/data/recordId")
+                    .and_then(Value::as_str)
+                    .is_some()
+        })
+    });
+    let expired = remove_expired_observation_markers(conn, thread_id, content, cycles)?;
+    if !expired && !start && expected_seed_digest.is_none() {
+        return Ok(ObservationMessageWrite::Write(None));
+    }
+    let existing = message_value(conn, id)?;
+    let ordinary = ordinary_reply_body(content);
+    let previous = existing
+        .as_ref()
+        .map(|row| ordinary_reply_body(&row["content"]));
+    let matches_seed = expected_seed_digest
+        .zip(previous.as_ref())
+        .is_some_and(|(expected, body)| digest_value(body) == expected);
+    let parts = ordinary["parts"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let empty = parts.is_empty() && text_content(&ordinary).is_empty();
+    // Step zero creates an empty assistant reply. The real model response is later
+    // appended to that same ID, even if the observation between those writes expired.
+    if expired && (previous.is_some() || previously_stored || empty) {
+        let extends_seed = matches_seed
+            && previous
+                .as_ref()
+                .and_then(|body| body["parts"].as_array())
+                .is_some_and(|old| parts.len() > old.len() && parts.starts_with(old));
+        if !extends_seed {
+            return Ok(ObservationMessageWrite::Keep(existing));
+        }
+        // The typed metadata writer updates chat_messages without rewriting the SDK
+        // parts. A delayed SDK snapshot cannot overwrite newer author metadata.
+        let metadata: Option<String> = conn.query_row(
+            "SELECT metadata FROM chat_messages WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        match metadata {
+            Some(metadata) => content["metadata"] = serde_json::from_str(&metadata)?,
+            None => {
+                content
+                    .as_object_mut()
+                    .expect("sanitized message object")
+                    .remove("metadata");
+            }
+        }
+    }
+    let new_seed = !expired
+        && expected_seed_digest.is_none()
+        && role == "assistant"
+        && start
+        && empty
+        && previous.as_ref().is_none_or(|body| body == &ordinary);
+    let digest = (new_seed || matches_seed).then(|| digest_value(&ordinary));
+    Ok(ObservationMessageWrite::Write(digest))
+}
+
+fn with_seed_digest(mut message: Option<Value>, digest: Option<String>) -> Option<Value> {
+    if let (Some(row), Some(digest)) = (message.as_mut(), digest) {
+        row["observationSeedDigest"] = Value::String(digest);
+    }
+    message
+}
+
 fn write_message(conn: &Connection, message: MemoryMessageInput) -> Result<Option<Value>> {
     require_id(&message.id)?;
     require_public_session(&message.thread_id)?;
@@ -1077,10 +1390,7 @@ fn write_message(conn: &Connection, message: MemoryMessageInput) -> Result<Optio
         return Ok(None);
     }
     let created_at = normalized_time(&message.created_at)?;
-    let content = sanitized_content(message.content)?;
-    let content_json = serde_json::to_string(&content)?;
-    let body = text_content(&content);
-    let metadata = content.get("metadata").map(json_object).transpose()?;
+    let mut content = sanitized_content(message.content)?;
     let project_id = session_project(conn, &message.thread_id)?
         .ok_or_else(|| anyhow::Error::new(MemoryRefusal::ScopeMismatch))?;
     let existing = conn
@@ -1095,6 +1405,24 @@ fn write_message(conn: &Connection, message: MemoryMessageInput) -> Result<Optio
             return refuse(MemoryRefusal::ScopeMismatch);
         }
     }
+    let seed_digest = match prepare_observation_message(
+        conn,
+        &message.id,
+        &message.thread_id,
+        &message.role,
+        &mut content,
+        ObservationMessageHints {
+            cycles: &message.observation_cycles,
+            previously_stored: message.previously_stored,
+            expected_seed_digest: message.expected_seed_digest.as_deref(),
+        },
+    )? {
+        ObservationMessageWrite::Write(digest) => digest,
+        ObservationMessageWrite::Keep(current) => return Ok(current),
+    };
+    let content_json = serde_json::to_string(&content)?;
+    let body = text_content(&content);
+    let metadata = content.get("metadata").map(json_object).transpose()?;
     let conflicts_with_step: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM mastra_message_parts
             WHERE sdk_message_id=?1 AND run_id IS NOT NULL
@@ -1146,7 +1474,10 @@ fn write_message(conn: &Connection, message: MemoryMessageInput) -> Result<Optio
     if session_project(conn, &message.thread_id)?.as_deref() != Some(project_id.as_str()) {
         return refuse(MemoryRefusal::ScopeMismatch);
     }
-    message_value(conn, &message.id)
+    Ok(with_seed_digest(
+        message_value(conn, &message.id)?,
+        seed_digest,
+    ))
 }
 
 fn patch_message(conn: &Connection, message: MemoryMessagePatch) -> Result<Option<Value>> {
@@ -1157,7 +1488,25 @@ fn patch_message(conn: &Connection, message: MemoryMessagePatch) -> Result<Optio
     let Some(existing) = message_value(conn, &message.id)? else {
         return Ok(None);
     };
-    let content = sanitized_content(content)?;
+    let mut content = sanitized_content(content)?;
+    let thread_id = existing["threadId"]
+        .as_str()
+        .ok_or(MemoryRefusal::ScopeMismatch)?;
+    let seed_digest = match prepare_observation_message(
+        conn,
+        &message.id,
+        thread_id,
+        existing["role"].as_str().unwrap_or_default(),
+        &mut content,
+        ObservationMessageHints {
+            cycles: &message.observation_cycles,
+            previously_stored: true,
+            expected_seed_digest: message.expected_seed_digest.as_deref(),
+        },
+    )? {
+        ObservationMessageWrite::Write(digest) => digest,
+        ObservationMessageWrite::Keep(current) => return Ok(current),
+    };
     let encoded = serde_json::to_string(&content)?;
     if captured_message(conn, &message.id)? {
         conn.execute(
@@ -1182,7 +1531,10 @@ fn patch_message(conn: &Connection, message: MemoryMessagePatch) -> Result<Optio
             params![message.id, encoded],
         )?;
     }
-    message_value(conn, &message.id).map(|value| value.or(Some(existing)))
+    Ok(with_seed_digest(
+        message_value(conn, &message.id)?.or(Some(existing)),
+        seed_digest,
+    ))
 }
 
 fn date_matches(value: &str, filter: Option<&DateRange>) -> Result<bool> {
@@ -1216,29 +1568,20 @@ fn date_matches(value: &str, filter: Option<&DateRange>) -> Result<bool> {
     Ok(true)
 }
 
-fn message_metadata(message: &Value) -> &Value {
-    &message["content"]["metadata"]
+struct MessagePosition {
+    id: String,
+    thread_id: String,
+    timestamp: Option<i64>,
+    matches_filter: bool,
 }
 
-fn message_matches_metadata(message: &Value, filter: Option<&Map<String, Value>>) -> bool {
-    filter.is_none_or(|filter| {
-        filter.iter().all(|(key, expected)| {
-            message_metadata(message)
-                .get(key)
-                .is_some_and(|actual| scalar_equal(actual, expected))
-        })
-    })
-}
-
-fn list_messages_for_sessions(
+// Select positions without materializing message bodies in Rust.
+fn message_positions(
     conn: &Connection,
     session_ids: &[String],
     date_range: Option<&DateRange>,
-    metadata: Option<&Map<String, Value>>,
-) -> Result<Vec<Value>> {
-    for id in session_ids {
-        require_public_session(id)?;
-    }
+    metadata_filter: Option<&Map<String, Value>>,
+) -> Result<Vec<MessagePosition>> {
     if session_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -1246,29 +1589,76 @@ fn list_messages_for_sessions(
         .map(|i| format!("?{i}"))
         .collect::<Vec<_>>()
         .join(",");
+    // message_value reads metadata from parts when present, otherwise from the chat row.
+    let (join, metadata) = if metadata_filter.is_some() {
+        (
+            "LEFT JOIN mastra_message_parts mp ON mp.message_id = m.id",
+            "CASE WHEN json_valid(mp.parts_json) THEN mp.parts_json -> '$.metadata' ELSE m.metadata END",
+        )
+    } else {
+        ("", "NULL")
+    };
     let query = format!(
-        "SELECT m.id FROM chat_messages m JOIN chat_sessions s ON s.id = m.session_id
-          WHERE s.id NOT LIKE 'nir1-local-%' AND m.session_id IN ({placeholders})"
+        "SELECT m.id, m.session_id, m.created_at, {metadata}
+           FROM chat_messages m JOIN chat_sessions s ON s.id = m.session_id {join}
+          WHERE s.id NOT LIKE 'nir1-local-%' AND s.id IN ({placeholders})"
     );
     let mut statement = conn.prepare(&query)?;
-    let ids = statement
-        .query_map(params_from_iter(session_ids.iter()), |row| {
-            row.get::<_, String>(0)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut messages = Vec::new();
-    for id in ids {
-        if let Some(message) = message_value(conn, &id)? {
-            if date_matches(
-                message["createdAt"].as_str().unwrap_or_default(),
-                date_range,
-            )? && message_matches_metadata(&message, metadata)
-            {
-                messages.push(message);
-            }
-        }
+    let mut rows = statement.query(params_from_iter(session_ids))?;
+    let mut positions = Vec::new();
+    while let Some(row) = rows.next()? {
+        let created_at: String = row.get(2)?;
+        let metadata: Option<String> = row.get(3)?;
+        let metadata = metadata.and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let matches_filter = date_matches(&created_at, date_range)?
+            && metadata_filter.is_none_or(|filter| {
+                filter.iter().all(|(key, expected)| {
+                    metadata
+                        .as_ref()
+                        .and_then(|v| v.get(key))
+                        .is_some_and(|v| scalar_equal(v, expected))
+                })
+            });
+        positions.push(MessagePosition {
+            id: row.get(0)?,
+            thread_id: row.get(1)?,
+            timestamp: parsed_time(&created_at),
+            matches_filter,
+        });
     }
-    Ok(messages)
+    positions.sort_unstable_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
+    Ok(positions)
+}
+
+fn add_included_positions(
+    rows: &[MessagePosition],
+    include: &[IncludedMessage],
+    selected: &mut BTreeSet<usize>,
+) -> Result<()> {
+    let mut by_thread: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_id = HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        let in_thread = by_thread.entry(&row.thread_id).or_default();
+        by_id.insert(row.id.as_str(), (row.thread_id.as_str(), in_thread.len()));
+        in_thread.push(index);
+    }
+    for item in include {
+        require_id(&item.id)?;
+        let Some(&(thread_id, at)) = by_id.get(item.id.as_str()) else {
+            continue;
+        };
+        if item.thread_id.as_deref().is_some_and(|id| id != thread_id) {
+            continue;
+        }
+        let in_thread = &by_thread[thread_id];
+        let start = at.saturating_sub(item.with_previous_messages);
+        let end = at
+            .saturating_add(item.with_next_messages)
+            .saturating_add(1)
+            .min(in_thread.len());
+        selected.extend(&in_thread[start..end]);
+    }
+    Ok(())
 }
 
 fn sort_messages(messages: &mut [Value], direction: SortDirection) {
@@ -1284,12 +1674,77 @@ fn sort_messages(messages: &mut [Value], direction: SortDirection) {
     });
 }
 
+fn unreadable_history_rows(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<rusqlite::Error>() {
+        Some(
+            rusqlite::Error::InvalidColumnType(..) | rusqlite::Error::FromSqlConversionFailure(..),
+        ) => true,
+        Some(rusqlite::Error::SqliteFailure(failure, _)) => matches!(
+            failure.code,
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+        ),
+        _ => false,
+    }
+}
+
+// Order before loading bodies: an unreadable message outside the requested
+// window must neither displace recent history nor mark this turn as degraded.
+fn turn_history_page(
+    conn: &Connection,
+    thread_id: &str,
+    page: usize,
+    per_page: usize,
+) -> Result<Value> {
+    let (offset, count) = page_window(page, Some(per_page))?;
+    let mut query = conn.prepare("SELECT id,created_at FROM chat_messages WHERE session_id=?1")?;
+    let mut keys = query
+        .query_map(params![thread_id], |row| {
+            let created_at: String = row.get(1)?;
+            Ok((parsed_time(&created_at), row.get::<_, String>(0)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Match sort_messages' parsed instant and ID tie-break, newest first.
+    keys.sort_unstable_by(|left, right| right.cmp(left));
+    let mut output = pagination(page, Some(per_page), keys.len());
+    let mut messages = Vec::new();
+    for (_, id) in keys.into_iter().skip(offset).take(count) {
+        match message_value(conn, &id) {
+            Ok(Some(message)) => messages.push(message),
+            Ok(None) => {}
+            Err(error) if unreadable_history_rows(&error) => {
+                output["historyUnavailable"] = json!(true);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    output["messages"] = Value::Array(messages);
+    Ok(output)
+}
+
 pub fn message_read(db: &Database, request: MessageReadCommand) -> Result<Value> {
     db.with_read_transaction(|conn| {
-        let (mut messages, page, limit, direction) = match request {
+        let (session_ids, page, per_page, order_by, date_range, metadata, include) = match request {
+            MessageReadCommand::TurnHistory { project_id, thread_id, resource_id, page, per_page } => {
+                require_id(&project_id)?;
+                if resource_project(conn, &resource_id)? != project_id
+                    || session_project(conn, &thread_id)?.as_deref() != Some(project_id.as_str())
+                {
+                    return refuse(MemoryRefusal::ScopeMismatch);
+                }
+                return match turn_history_page(conn, &thread_id, page, per_page) {
+                    Err(error) if unreadable_history_rows(&error) => {
+                        let mut output = pagination(page, Some(per_page), 0);
+                        output["messages"] = json!([]);
+                        output["historyUnavailable"] = json!(true);
+                        Ok(output)
+                    }
+                    result => result,
+                };
+            }
             MessageReadCommand::List {
                 thread_id,
                 resource_id,
+                include,
                 page,
                 per_page,
                 order_by,
@@ -1311,10 +1766,7 @@ pub fn message_read(db: &Database, request: MessageReadCommand) -> Result<Value>
                         }
                     }
                 }
-                let mut messages = list_messages_for_sessions(conn, &ids, date_range.as_ref(), metadata.as_ref())?;
-                let direction = order_by.and_then(|sort| sort.direction).unwrap_or(SortDirection::Asc);
-                sort_messages(&mut messages, direction);
-                (messages, page.unwrap_or(0), per_page.map(|v| v.resolve(40)).transpose()?.unwrap_or(Some(40)), direction)
+                (ids, page, per_page, order_by, date_range, metadata, include)
             }
             MessageReadCommand::ById { message_ids } => {
                 let mut messages = Vec::new();
@@ -1325,7 +1777,9 @@ pub fn message_read(db: &Database, request: MessageReadCommand) -> Result<Value>
                     }
                 }
                 sort_messages(&mut messages, SortDirection::Asc);
-                (messages, 0, None, SortDirection::Asc)
+                let mut output = pagination(0, None, messages.len());
+                output["messages"] = json!(messages);
+                return Ok(output);
             }
             MessageReadCommand::ByResource {
                 resource_id,
@@ -1342,23 +1796,59 @@ pub fn message_read(db: &Database, request: MessageReadCommand) -> Result<Value>
                 let ids = statement
                     .query_map(params![project_id], |row| row.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                let mut messages = list_messages_for_sessions(conn, &ids, date_range.as_ref(), metadata.as_ref())?;
-                let direction = order_by.and_then(|sort| sort.direction).unwrap_or(SortDirection::Asc);
-                sort_messages(&mut messages, direction);
-                (messages, page.unwrap_or(0), per_page.map(|v| v.resolve(40)).transpose()?.unwrap_or(Some(40)), direction)
+                for id in &ids {
+                    require_public_session(id)?;
+                }
+                (ids, page, per_page, order_by, date_range, metadata, Vec::new())
             }
         };
-        let _ = direction;
-        let total = messages.len();
+        let page = page.unwrap_or(0);
+        let limit = per_page
+            .map(|value| value.resolve(40))
+            .transpose()?
+            .unwrap_or(Some(40));
+        let direction = order_by
+            .and_then(|sort| sort.direction)
+            .unwrap_or(SortDirection::Asc);
         let (offset, count) = page_window(page, limit)?;
-        messages = messages.into_iter().skip(offset).take(count).collect();
-        if limit.is_none() {
-            Ok(json!({ "messages": messages, "total": total, "page": page, "perPage": false, "hasMore": false }))
+        let metadata = metadata.filter(|filter| !filter.is_empty());
+        let rows = message_positions(conn, &session_ids, date_range.as_ref(), metadata.as_ref())?;
+        let mut matching: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| row.matches_filter.then_some(i))
+            .collect();
+        let total = if count == 0 && !include.is_empty() {
+            0
         } else {
-            let mut output = pagination(page, limit, total);
-            output["messages"] = json!(messages);
-            Ok(output)
+            matching.len()
+        };
+        if matches!(direction, SortDirection::Desc) {
+            matching.reverse();
         }
+        let mut selected: BTreeSet<usize> = matching.into_iter().skip(offset).take(count).collect();
+        let mut output = pagination(page, limit, total);
+        if !include.is_empty() {
+            add_included_positions(&rows, &include, &mut selected)?;
+            // With an include, the SDK also considers which history rows are
+            // already returned, except when a metadata filter owns pagination.
+            if metadata.is_none()
+                && selected.iter().filter(|&&i| rows[i].matches_filter).count() >= total
+            {
+                output["hasMore"] = json!(false);
+            }
+        }
+        let mut messages = Vec::with_capacity(selected.len());
+        for i in selected {
+            if let Some(message) = message_value(conn, &rows[i].id)? {
+                messages.push(message);
+            }
+        }
+        if matches!(direction, SortDirection::Desc) {
+            messages.reverse();
+        }
+        output["messages"] = json!(messages);
+        Ok(output)
     })
 }
 
@@ -1462,6 +1952,8 @@ pub enum ObservationalMemoryWriteCommand {
     Save {
         record: Value,
     },
+    Reflect(ReflectionGeneration),
+    Observe(ActiveObservationCommit),
     Update {
         id: String,
         fields: Map<String, Value>,
@@ -1470,6 +1962,41 @@ pub enum ObservationalMemoryWriteCommand {
         thread_id: Option<String>,
         resource_id: String,
     },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReflectionGeneration {
+    id: String,
+    thread_id: Option<String>,
+    resource_id: String,
+    snapshot_observations: String,
+    snapshot_token_count: i64,
+    reflection: String,
+    token_count: i64,
+    new_record_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ActiveObservationCommit {
+    id: String,
+    project_id: String,
+    observations: String,
+    token_count: i64,
+    last_observed_at: String,
+    expected_active_observations: Option<String>,
+    observed_message_ids: Option<Vec<String>>,
+    observed_timezone: Option<String>,
+    #[serde(default)]
+    stored_sources: Vec<StoredObservationSource>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StoredObservationSource {
+    id: String,
+    thread_id: String,
 }
 
 pub fn resource_read(db: &Database, request: ResourceReadCommand) -> Result<Value> {
@@ -1655,15 +2182,21 @@ fn recent_om_records(
     owner: Option<&str>,
     resource_id: &str,
     limit: i64,
+    include_history: bool,
 ) -> Result<Vec<Value>> {
     let predicate = if scope == "thread" {
         "scope='thread' AND thread_id=?1 AND resource_id=?2"
     } else {
         "scope='resource' AND project_id=?1 AND resource_id=?2"
     };
+    let live = if include_history {
+        ""
+    } else {
+        " AND superseded_by IS NULL"
+    };
     let sql = format!(
-        "SELECT {} FROM mastra_observational_memory WHERE {predicate}
-         ORDER BY updated_at DESC,id DESC LIMIT ?3",
+        "SELECT {} FROM mastra_observational_memory WHERE {predicate}{live}
+         ORDER BY generation_count DESC,updated_at DESC,id DESC LIMIT ?3",
         om_json_select(),
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -1694,7 +2227,7 @@ pub fn observational_memory_read(
         let owner = thread.as_deref().or(project.as_deref());
         let limit =
             i64::try_from(limit).map_err(|_| anyhow::Error::new(MemoryRefusal::InvalidRequest))?;
-        let records = recent_om_records(conn, &scope, owner, &resource_id, limit)?;
+        let records = recent_om_records(conn, &scope, owner, &resource_id, limit, history)?;
         if history {
             Ok(Value::Array(records))
         } else {
@@ -1726,7 +2259,9 @@ fn initialize_observational_memory(db: &Database, record: Value) -> Result<Value
             return refuse(MemoryRefusal::ScopeMismatch);
         }
         let owner = thread.as_deref().or(project.as_deref());
-        if let Some(record) = recent_om_records(conn, &scope, owner, &input.resource_id, 1)?.pop() {
+        if let Some(record) =
+            recent_om_records(conn, &scope, owner, &input.resource_id, 1, false)?.pop()
+        {
             return Ok(record);
         }
         let sql = format!(
@@ -1778,11 +2313,197 @@ fn om_json_select() -> String {
     format!("json_object({props})")
 }
 
+fn commit_active_observations(db: &Database, input: ActiveObservationCommit) -> Result<Value> {
+    require_id(&input.id)?;
+    require_id(&input.project_id)?;
+    if input.token_count < 0 {
+        return refuse(MemoryRefusal::InvalidRequest);
+    }
+    let new_cursor = normalized_time(&input.last_observed_at)?;
+    let new_cursor_ms = parsed_time(&new_cursor).ok_or(MemoryRefusal::InvalidRequest)?;
+    let ids = input
+        .observed_message_ids
+        .map(serde_json::to_value)
+        .transpose()?;
+    with_immediate_transaction(db, |conn| {
+        let (thread, resource): (Option<String>, String) = conn
+            .query_row(
+                "SELECT m.thread_id,m.resource_id FROM mastra_observational_memory m
+             JOIN mastra_resources r ON m.resource_id=r.id WHERE m.id=?1 AND r.project_id=?2",
+                params![input.id, input.project_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(MemoryRefusal::NotFound)?;
+        let (scope, thread, project) = observational_scope(conn, thread.as_deref(), &resource)?;
+        let owner = thread.as_deref().or(project.as_deref());
+        let head = recent_om_records(conn, &scope, owner, &resource, 1, false)?.pop();
+        let Some(head) = head.filter(|head| head["id"] == input.id) else {
+            return Ok(json!({"applied":false,"reason":"retired"}));
+        };
+        if !input.stored_sources.is_empty() {
+            // The observer may have been awaiting its model while a message was deleted.
+            // Compare only sources the adapter actually obtained from durable storage.
+            let missing: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM json_each(?1) w
+                 WHERE (?2 IS NULL OR w.value->>'$.threadId'=?2)
+                   AND NOT EXISTS (SELECT 1 FROM chat_messages m JOIN chat_sessions s ON m.session_id=s.id
+                       WHERE m.id=w.value->>'$.id' AND m.session_id=w.value->>'$.threadId' AND s.project_id=?3))",
+                params![serde_json::to_string(&input.stored_sources)?,thread,input.project_id],
+                |row| row.get(0),
+            )?;
+            if missing {
+                return Ok(json!({"applied":false,"reason":"conflict"}));
+            }
+        }
+        if input
+            .expected_active_observations
+            .as_deref()
+            .is_some_and(|expected| head["activeObservations"] != expected)
+        {
+            return Ok(json!({"applied":false,"reason":"conflict"}));
+        }
+        let cursor = match head["lastObservedAt"].as_str() {
+            Some(stored)
+                if parsed_time(stored).ok_or(MemoryRefusal::InvalidRequest)? >= new_cursor_ms =>
+            {
+                stored
+            }
+            _ => &new_cursor,
+        };
+        if head["activeObservations"] == input.observations
+            && head["observationTokenCount"] == input.token_count
+            && head["lastObservedAt"] == cursor
+            && head["pendingMessageTokens"] == 0
+            && ids
+                .as_ref()
+                .is_none_or(|ids| head["observedMessageIds"] == *ids)
+            && input
+                .observed_timezone
+                .as_deref()
+                .is_none_or(|tz| head["observedTimezone"] == tz)
+        {
+            return Ok(json!({"applied": true}));
+        }
+        let total = head["totalTokensObserved"]
+            .as_i64()
+            .and_then(|n| n.checked_add(input.token_count))
+            .ok_or(MemoryRefusal::InvalidRequest)?;
+        conn.execute(
+            "UPDATE mastra_observational_memory SET active_observations=?2, observation_token_count=?3,
+             total_tokens_observed=?4, pending_message_tokens=0, last_observed_at=?5, updated_at=?6,
+             observed_message_ids_json=coalesce(?7,observed_message_ids_json),
+             observed_timezone=coalesce(?8,observed_timezone) WHERE id=?1",
+            params![input.id,input.observations,input.token_count,total,cursor,now_iso(),
+                    ids.as_ref().map(serde_json::to_string).transpose()?,input.observed_timezone],
+        )?;
+        Ok(json!({"applied":true}))
+    })
+}
+
+fn reflect_observations(db: &Database, input: ReflectionGeneration) -> Result<Value> {
+    require_id(&input.id)?;
+    require_id(&input.resource_id)?;
+    let next_id = input
+        .new_record_id
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    require_id(&next_id)?;
+    if next_id == input.id || input.snapshot_token_count < 0 || input.token_count < 0 {
+        return refuse(MemoryRefusal::InvalidRequest);
+    }
+    with_immediate_transaction(db, |conn| {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mastra_observational_memory
+             WHERE id=?1 AND thread_id IS ?2 AND resource_id=?3)",
+            params![input.id, input.thread_id, input.resource_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(Value::Null);
+        }
+        let (scope, thread, project) =
+            observational_scope(conn, input.thread_id.as_deref(), &input.resource_id)?;
+        let owner = thread.as_deref().or(project.as_deref());
+        let Some(head) =
+            recent_om_records(conn, &scope, owner, &input.resource_id, 1, false)?.pop()
+        else {
+            return Ok(Value::Null);
+        };
+        if head["id"] != input.id {
+            return Ok(head);
+        }
+        let stored = head["activeObservations"]
+            .as_str()
+            .ok_or(MemoryRefusal::InvalidRequest)?;
+        let Some(tail) = stored.strip_prefix(&input.snapshot_observations) else {
+            return Ok(head);
+        };
+        // ECMAScript trimStart includes the BOM and excludes NEL.
+        let tail = tail
+            .trim_start_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()));
+        let (observations, tokens) = if tail.is_empty() {
+            (input.reflection, input.token_count)
+        } else {
+            let stored_tokens = head["observationTokenCount"]
+                .as_i64()
+                .ok_or(MemoryRefusal::InvalidRequest)?;
+            let extra_tokens = stored_tokens
+                .saturating_sub(input.snapshot_token_count)
+                .max(0);
+            let tokens = input
+                .token_count
+                .checked_add(extra_tokens)
+                .ok_or(MemoryRefusal::InvalidRequest)?;
+            let observations = if input.reflection.is_empty() {
+                tail.to_owned()
+            } else {
+                format!("{}\n\n{tail}", input.reflection)
+            };
+            (observations, tokens)
+        };
+        let generation = head["generationCount"]
+            .as_i64()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(MemoryRefusal::InvalidRequest)?;
+        let now = now_iso();
+        // Only the committed cursor, observation buffers and durable settings carry over.
+        // Reflection buffers and in-progress flags start clear on the new generation.
+        let sql = format!(
+            "INSERT INTO mastra_observational_memory
+             (id,scope,thread_id,project_id,resource_id,created_at,updated_at,last_observed_at,
+              origin_type,generation_count,active_observations,observation_token_count,
+              buffered_observation_chunks_json,config_json,metadata_json,total_tokens_observed,
+              pending_message_tokens,is_buffering_observation,last_buffered_at_tokens,
+              last_buffered_at_time,observed_timezone)
+             SELECT ?2,scope,thread_id,project_id,resource_id,?3,?3,last_observed_at,
+                    'reflection',?4,?5,?6,
+                    buffered_observation_chunks_json,config_json,coalesce(metadata_json,'{{}}'),total_tokens_observed,
+                    pending_message_tokens,is_buffering_observation,last_buffered_at_tokens,
+                    last_buffered_at_time,observed_timezone
+             FROM mastra_observational_memory WHERE id=?1
+             RETURNING {}", om_json_select()
+        );
+        let raw: String = conn.query_row(
+            &sql,
+            params![input.id, next_id, now, generation, observations, tokens],
+            |row| row.get(0),
+        )?;
+        conn.execute(
+            "UPDATE mastra_observational_memory SET superseded_by=?2, updated_at=?3,
+             buffered_observation_chunks_json=NULL, is_reflecting=0 WHERE id=?1",
+            params![input.id, next_id, now],
+        )?;
+        Ok(serde_json::from_str(&raw)?)
+    })
+}
+
 pub fn observational_memory_write(
     db: &Database,
     request: ObservationalMemoryWriteCommand,
 ) -> Result<Value> {
     match request {
+        ObservationalMemoryWriteCommand::Reflect(input) => reflect_observations(db, input),
+        ObservationalMemoryWriteCommand::Observe(input) => commit_active_observations(db, input),
         ObservationalMemoryWriteCommand::Save { record } => {
             if !record.is_object() {
                 return refuse(MemoryRefusal::InvalidRequest);
@@ -1811,18 +2532,32 @@ pub fn observational_memory_write(
                 let (scope, thread, project) = observational_scope(conn, thread_id, resource_id)?;
                 let existing = conn
                     .query_row(
-                        "SELECT scope,thread_id,project_id,resource_id FROM mastra_observational_memory WHERE id=?1",
+                        "SELECT scope,thread_id,project_id,resource_id,superseded_by IS NOT NULL
+                         FROM mastra_observational_memory WHERE id=?1",
                         params![id],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, String>(3)?)),
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, Option<String>>(1)?,
+                                row.get::<_, Option<String>>(2)?,
+                                row.get::<_, String>(3)?,
+                                row.get::<_, bool>(4)?,
+                            ))
+                        },
                     )
                     .optional()?;
-                if let Some((old_scope, old_thread, old_project, old_resource)) = existing {
+                if let Some((old_scope, old_thread, old_project, old_resource, superseded)) =
+                    existing
+                {
                     if old_scope != scope
                         || old_thread != thread
                         || old_project != project
                         || old_resource != resource_id
                     {
                         return refuse(MemoryRefusal::ScopeMismatch);
+                    }
+                    if superseded {
+                        return refuse(MemoryRefusal::InvalidRequest);
                     }
                 }
                 let insert_cols = OM_COLUMNS
@@ -1901,7 +2636,11 @@ pub fn observational_memory_write(
         ObservationalMemoryWriteCommand::Update { id, fields } => {
             require_id(&id)?;
             with_immediate_transaction(db, |conn| {
-                let raw: String = conn
+                // The SDK releases this flag on the original ID in its finally block.
+                // A late release must not clear a new, independently running reflector.
+                let releasing_reflector = fields.len() == 1
+                    && fields.get("isReflecting").and_then(Value::as_bool) == Some(false);
+                let raw: Option<String> = conn
                     .query_row(
                         &format!(
                             "SELECT {} FROM mastra_observational_memory WHERE id=?1",
@@ -1910,14 +2649,26 @@ pub fn observational_memory_write(
                         params![id],
                         |row| row.get(0),
                     )
-                    .optional()?
-                    .ok_or_else(|| anyhow::Error::new(MemoryRefusal::NotFound))?;
+                    .optional()?;
+                let Some(raw) = raw else {
+                    return if releasing_reflector {
+                        Ok(Value::Null)
+                    } else {
+                        refuse(MemoryRefusal::NotFound)
+                    };
+                };
                 let current: Value = serde_json::from_str(&raw)?;
                 observational_scope(
                     conn,
                     current.get("threadId").and_then(Value::as_str),
                     current["resourceId"].as_str().unwrap_or_default(),
                 )?;
+                if !current["supersededBy"].is_null() {
+                    if releasing_reflector {
+                        return Ok(current);
+                    }
+                    return refuse(MemoryRefusal::InvalidRequest);
+                }
                 let mut assignments = Vec::new();
                 let mut values = Vec::new();
                 for (key, value) in fields {
@@ -2108,8 +2859,7 @@ mod tests {
     const CREATED: &str = "2026-11-01T00:00:00.000Z";
 
     fn db() -> Database {
-        let db = Database::new(Path::new(":memory:")).unwrap();
-        db.migrate().unwrap();
+        let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             conn.execute_batch(
                 "INSERT INTO projects(id) VALUES ('p1'), ('p2');
@@ -2147,6 +2897,9 @@ mod tests {
             created_at: CREATED.into(),
             content: json!({"format": 2, "content": content, "parts": [{"type":"text", "text":content}]}),
             is_injected: false,
+            previously_stored: false,
+            observation_cycles: Default::default(),
+            expected_seed_digest: None,
         }
     }
 
@@ -2527,6 +3280,70 @@ mod tests {
     }
 
     #[test]
+    fn unfiltered_context_window_reads_body_and_parts_only_for_returned_messages() -> Result<()> {
+        use rusqlite::functions::FunctionFlags;
+        use std::sync::{Arc, Mutex};
+
+        let db = db();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<255)
+                 INSERT INTO chat_messages(id,session_id,role,content,created_at)
+                 SELECT printf('m%04d',i),'s1','assistant','body','2026-11-01T00:00:00Z' FROM seq;
+                 INSERT INTO mastra_message_parts(message_id,parts_json)
+                 SELECT id,json_object('format',2,'parts',json_array(json_object('type','text','text',content)))
+                 FROM chat_messages;",
+            )?;
+            let reads = Arc::clone(&reads);
+            conn.create_scalar_function(
+                "record_message_read",
+                3,
+                FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
+                move |ctx| {
+                    let key = (ctx.get::<String>(0)?, ctx.get::<String>(1)?);
+                    reads.lock().unwrap().push(key);
+                    ctx.get::<String>(2)
+                },
+            )?;
+            // SQLite evaluates the recording function only when a payload column is read.
+            conn.execute_batch(
+                "CREATE TEMP VIEW chat_messages AS
+                 SELECT id,session_id,role,record_message_read('body',id,content) AS content,metadata,created_at
+                 FROM main.chat_messages;
+                 CREATE TEMP VIEW mastra_message_parts AS
+                 SELECT message_id,record_message_read('parts',message_id,parts_json) AS parts_json
+                 FROM main.mastra_message_parts;",
+            )?;
+            Ok(())
+        })?;
+        let result = message_read(
+            &db,
+            serde_json::from_value(json!({
+                "operation":"list", "threadId":"s1", "perPage":2,
+                "include":[{"id":"m0128","withPreviousMessages":1,"withNextMessages":1}],
+            }))?,
+        )?;
+        let expected = ["m0000", "m0001", "m0127", "m0128", "m0129"];
+        let ids: Vec<_> = result["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected);
+        let mut actual_reads = reads.lock().unwrap().clone();
+        actual_reads.sort();
+        let expected_reads: Vec<_> = ["body", "parts"]
+            .iter()
+            .flat_map(|column| expected.map(|id| (column.to_string(), id.to_string())))
+            .collect();
+        assert_eq!(actual_reads, expected_reads);
+        assert_eq!(result["total"], 256);
+        Ok(())
+    }
+
+    #[test]
     fn message_reads_tie_break_by_id_and_never_expose_local_sessions() {
         let db = db();
         db.with_conn(|conn| { conn.execute("INSERT INTO chat_messages (id,session_id,role,content,created_at) VALUES ('private','nir1-local-private','user','secret',?1)", [CREATED])?; Ok(()) }).unwrap();
@@ -2545,6 +3362,7 @@ mod tests {
             MessageReadCommand::List {
                 thread_id: IdList::One("s1".into()),
                 resource_id: None,
+                include: Vec::new(),
                 page: None,
                 per_page: None,
                 order_by: None,
@@ -2590,6 +3408,64 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             error.downcast_ref::<MemoryRefusal>(),
+            Some(MemoryRefusal::ScopeMismatch)
+        ));
+    }
+
+    #[test]
+    fn turn_history_preserves_healthy_rows_and_only_marks_failures_in_its_window() {
+        let db = db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO chat_messages(id,session_id,role,content,created_at) VALUES
+                 ('older','s1','user',x'ff','2025-12-31T19:00:00-05:00'),
+                 ('b','s1','user','b','2026-01-01T02:00:00+01:00'),
+                 ('c','s1','assistant','c','2026-01-01 01:00:00');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let read = |project: &str, thread: &str, resource: &str, page, per_page| {
+            message_read(
+                &db,
+                MessageReadCommand::TurnHistory {
+                    project_id: project.to_owned(),
+                    thread_id: thread.to_owned(),
+                    resource_id: resource.to_owned(),
+                    page,
+                    per_page,
+                },
+            )
+        };
+        let newest = read("p1", "s1", "r1", 0, 2).unwrap();
+        assert_eq!(newest["messages"][0]["id"], "c");
+        assert_eq!(newest["messages"][1]["id"], "b");
+        assert_eq!(newest["total"], 3);
+        assert_eq!(newest["hasMore"], true);
+        assert!(newest.get("historyUnavailable").is_none());
+        let all = read("p1", "s1", "r1", 0, 3).unwrap();
+        assert_eq!(all["messages"], newest["messages"]);
+        assert_eq!(all["historyUnavailable"], true);
+        let tail = read("p1", "s1", "r1", 1, 2).unwrap();
+        assert_eq!(tail["messages"], json!([]));
+        assert_eq!(tail["historyUnavailable"], true);
+        assert_eq!(tail["hasMore"], false);
+        for (thread, resource) in [
+            ("s1", "r2"),
+            ("missing", "r1"),
+            ("nir1-local-private", "r1"),
+        ] {
+            assert!(matches!(
+                read("p1", thread, resource, 0, 2)
+                    .unwrap_err()
+                    .downcast_ref(),
+                Some(MemoryRefusal::ScopeMismatch)
+            ));
+        }
+        // This pair belongs together, but not to the accepted turn's project.
+        assert!(read("p2", "s3", "r2", 0, 2).is_ok());
+        assert!(matches!(
+            read("p1", "s3", "r2", 0, 2).unwrap_err().downcast_ref(),
             Some(MemoryRefusal::ScopeMismatch)
         ));
     }
@@ -2806,7 +3682,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let results = vector_query(&db, "memory", &[0.9, 0.1], 2).unwrap();
+        let results = vector_query(&db, "memory", &[0.9, 0.1], 2, None).unwrap();
         assert_eq!(results[0].id, "v1");
         let wrong_project = vector_upsert(
             &db,
@@ -2882,7 +3758,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(vector_query(&db, "memory", &[1.0, 0.0], 10)
+        assert!(vector_query(&db, "memory", &[1.0, 0.0], 10, None)
             .unwrap()
             .is_empty());
     }
@@ -2910,10 +3786,10 @@ mod tests {
         )
         .unwrap();
 
-        let tied = vector_query(&db, "memory", &[1.0, 0.0], 3).unwrap();
+        let tied = vector_query(&db, "memory", &[1.0, 0.0], 3, None).unwrap();
         assert_eq!(tied.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["v-a", "v-b", "v-zero"]);
         assert_eq!(tied[2].score, 0.0);
-        let zero_query = vector_query(&db, "memory", &[0.0, 0.0], 3).unwrap();
+        let zero_query = vector_query(&db, "memory", &[0.0, 0.0], 3, None).unwrap();
         assert!(zero_query.iter().all(|row| row.score == 0.0));
         assert_eq!(zero_query[0].id, "v-a");
     }

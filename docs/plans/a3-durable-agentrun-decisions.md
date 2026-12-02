@@ -260,7 +260,7 @@
   - batch の tool の結果がすべてそろった時点。
   - ask_user の保留を開いた時点。
 - **書けなかったとき**：
-  - 台帳を書けなければ、その応答の変更系の tool を実行しない。読む tool は実行してよい。Run は `resumable` を偽にする。
+  - 台帳を書けなければ、その応答の変更系の tool を実行しない。読む tool は実行してよい。Run は `resumable` を偽にする（Run が `running`・`waiting_user`・`waiting_approval` の間だけ。DR-A3-25）。
     - 台帳の無い変更系の実行は、二重の書込みの元になるため。
   - checkpoint を書けなければ、`resumable` を偽にし、生成は止めない。
 - **生成の途中で落ちたとき**：
@@ -631,7 +631,7 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
   - 記録の側が行う（DR-A3-4）。Gate A は `updateToolCall` だけを呼ぶ。
   - 置き場所は、legacy の `send_agent_message` の応答を受ける閉包（`ipc.ts`）。capability を発行する関数の中には置かない（Mastra の経路も通る）。
   - capability の発行より前に、応答 1 つを 1 tx で追記する。
-  - 追記に失敗した応答には capability を発行せず、Run の `resumable` を偽にする。capability の無い agent の書換えを main と Native が拒むことは、Mastra の担当がコードで確かめた（正直な画面の経路）。
+  - 追記に失敗した応答には capability を発行せず、Run の `resumable` を偽にする（Run が `running`・`waiting_user`・`waiting_approval` の間だけ。DR-A3-25）。capability の無い agent の書換えを main と Native が拒むことは、Mastra の担当がコードで確かめた（正直な画面の経路）。
   - 下位の agent（research）の呼出しは台帳に入れない。その `executionId` は `audit_execution_ids` に足す。
 - **Stop と中断**：
   - 作者の Stop は `cancelled`（`user_stop`）。project の切替の確認で止める場合も、今の「停止」と同じ扱いにする（画面の PR で利用者に見せる）。
@@ -674,14 +674,116 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
 - version は module が Run ごとに持ち、状態を変える呼出しを Run ごとの列で直列にする。port の呼出しも同じ列を通り、`transact` の中からは同じ Run に限る。
 - `resolveRun` が `recorded` を返すのは、Run が `running`・`waiting_user`・`waiting_approval` のときだけ。取得済みの `transact` も、実行する時点で対応と状態を確かめ直す。
 - `finalizing` の Run を中断するときは、保存の読み手の結果を証拠にする（DR-A3-11）。両方の行がそろっていれば予定の終端に進める。読み手が無いか失敗したら未完とする。
-- 空の ID の呼出しは台帳から除き、Run を再開不可にする（DR-A3-23 の訂正）。追記に失敗した応答は `marked_not_resumable` か `failed` で、呼び手は capability を出さない。
+- 空の ID の呼出しは台帳から除き、Run を再開不可にする（DR-A3-23 の訂正。Run が `running`・`waiting_user`・`waiting_approval` の間だけ。DR-A3-25）。追記に失敗した応答は `marked_not_resumable` か `failed` で、呼び手は capability を出さない。
 - workspace の切替は `interruptForSwitch` → `forgetAll`。`interruptForSwitch` は新しい受付を閉じ、進行中の呼出しを待ってから非終端の Run を中断する（「中断してから閉じる」順だと、間に始まった Run が残るため）。`interruptAll`・`interruptSender` は同じ workspace の中で使う。どれも中断できなかった Run の ID を返す。
 - `transact` の中で列を通らない port の呼出しは 1 回だけ（2 回目と、`op` の後の処理からの呼出しは拒む）。`executionId` の対応は、その応答の書込みがすべて成功してから `resolveRun` で引ける。
+- **4c の legacy 応答の接続（2026-11-30）**：Main の `send_agent_message` は記録を使うとき、Native の応答の tool 呼出しを順にまとめ、記録が成功した後に従来の capability を発行する。記録の失敗時も provider の返答は画面に戻す。research の呼出しは監査用の execution ID を記録する。製品の Main は門を閉じて渡す。Run の開始と終端の通知、切替・終了時の中断と回収は次の接続範囲。
 - **4c で確かめること**：
   - 呼び手の認可（置き換えの開始、終端、確認待ちの読みを、どの sender に許すか）。
   - 記録の呼出しの例外を呼び手が捕まえ、会話の保存と生成を止めないこと。
   - 中断できなかった Run が残るときの owner の lock の扱い。
   - 保存の読み手（`readTurnPersistence`）の実装。
+
+### DR-A3-25 遅れて届いた応答と、別の Run との `executionId` の衝突の扱い（2026-12-02）
+
+要件と合格条件の形で書く（DR-A3-24 の `recordResponse` の規則の補足。担当の技術判断で、保存の範囲・schema・IPC の公開形は変えない）。
+
+- **active の間だけ書く**：Run が `running`・`waiting_user`・`waiting_approval` のどれでもない間（`interrupted`・`finalizing`・終端）は、`recordResponse` はその応答を台帳に追記せず、再開不可の印も付けない。tool 付きの応答には `failed` を返し、呼び手は capability を出さない。tool の無い応答は今まで通り（監査の記録だけ）。
+  - 合格条件：中断または `finalizing` の後に届いた tool 付きの応答で、Native の追記も印も呼ばれず `failed`。追記の途中で Run が active でなくなった場合も、印を付けない。active の Run で台帳の追記が別の理由で失敗したときは、今まで通り印を付ける。
+  - `executionId` の衝突の検査は、台帳への追記を伴う応答（ID が有効な tool を含む応答）では、この判定より先に行う。live の Run が記録済みの ID を持つとき、非 active の Run からの同じ ID の応答でも、その ID の対応は失効する（DR-A3-24 の「衝突は Native の前に拒む」）。ID が空の tool だけの応答は追記を伴わず、衝突の検査の対象にしない（従来どおり。監査の記録だけ）。
+- **衝突の印は、行が無い Run だけに付ける**：別の Run と `executionId` が衝突し、**Native の追記より前に**分かった呼出しは、その呼出しの Run に再開不可の印（理由は既存の `ledger_write_failed`）を付ける。この呼出しで台帳に行を書けていないため。**追記の後に**衝突が分かった呼出しは、行が書けているので、衝突を理由とした印は付けず、`failed` を返す（空の ID を含む応答は、DR-A3-24 の規則で別の理由により印が付く）。他の Run の再開可否には触れない。active でない Run には印を付けない（上の規則）。
+  - 合格条件：(a) 別の Run が記録済みの ID で応答した Run だけに印が付き、元の Run の対応は失効する。(b) 予約の後、追記の前に衝突が分かった両方の Run に印が付く。(c) Native への追記中に衝突が起き、追記の後に分かった側には印が付かない。
+  - 理由の語は増やさない（Rust・N-API・TS の enum は変えない）。鍵を送信者・作品でも分ける案は、挙動が変わるので採らず、必要になれば別に決める。
+- **実 Native**：偽の backend の試験が写している Native の規則は、追記は active の Run だけ、という点まで。印の拒否（終端と状態の不一致）は写していない。実 Native の確認は、実 `.node` の pipeline spec で後続の PR に足す。
+
+### DR-A3-26 切替の受付：受付済みの `transact` の通し方と、取りやめでの受付の戻し方（2026-12-02）
+
+要件と合格条件の形で書く（DR-A3-24 の切替の規則の補足。担当の技術判断で、保存の範囲・schema・IPC の公開形は変えない。製品の呼び手は 4c で足す）。
+
+- **受付済みの `transact` は、最初の 1 回の port 呼出しまで通す**：切替の開始前に受け付けた `transact` の、最初の 1 回の port 呼出し（`fromPort`・`getPendingApproval`）は、quiesce 中も通し、drain の中で終える。新しい `transact`、`transact` の外の port 呼出し、同じ `transact` の 2 回目、op の後の継続は拒む。旗が閉じたとき・workspace が変わったときの拒否は変えない。
+  - 合格条件：op が port 呼出しの前に待っている間・別の `transact` の後ろで待っている間・状態の読みの間に切替が始まっても、その port 呼出しが通り、Native の呼出し順が「port の呼出し → 中断」になる。上の拒む 4 つの形は拒まれる。旗が閉じたときは `AGENT_RUN_NOT_RECORDING`。
+  - 「最初の 1 回」を使うのは、`transact` の op の本体から直接呼ぶ port 呼出しとする。op が切り離した非同期の処理（`setTimeout`・待たない Promise）から呼ぶ形は契約の外（DR-A3-24 の「`transact` の中で列を通らない port の呼出しは 1 回だけ」）。
+  - 承認の交換 service の多段の流れ（`updateToolCall` → `transact` → 通知）の途中で切替が始まる窓は、recorder だけでは閉じない。結合試験が終状態を固定している：request・期限切れの最中は interaction が `pending`、承認の確定の最中は interaction が `resolved` のまま capability が `awaiting_approval`、いずれも Run は `interrupted`。**再開の処理（PR 5）は、この台帳を「承認が完了していない」ものとして扱い、実行せずに承認を出し直す**（DR-A3-21 の「承認待ちを記録して出し直す」）。4c の受入れ：承認の signal の abort を記録の中断より先にする。切替の drain の後に、旧 workspace の承認カードを出さない。
+- **切替の lease**：呼び手は `beginSwitch(reason)` で、受付を閉じて非終端の Run を中断し、中断できなかった Run の ID（`unsettled`）と `resume(success)` を持つ lease を受け取る（DR-A3-24 の「`interruptForSwitch` → `forgetAll`」を置き換える形。既存の 2 つは互換のために残す）。
+  - `resume(true)`：Native が新しい workspace を受け入れたことを呼び手が確かめてから渡す（`open_workspace` は未許可でも ok を返すことがある）。旧 workspace の対応を捨てる。
+  - `resume(false)`：切替が取りやめ・失敗になった。対応（operations・runs・executions）を保持したまま受付を戻す。重なった切替が残る間は閉じたままにする。
+  - 1 つの lease の `resume` は 1 回だけ効く。すでに別の workspace になっていれば何もしない。`beginSwitch` の中断処理の途中で、先行の lease が `resume(true)` して workspace が変わったときは、`AGENT_RUN_WORKSPACE_CHANGED` で reject する。
+  - 旧 API（`quiesce()`・`interruptForSwitch()`）は `beginSwitch` と併用しない（4c は `beginSwitch` だけを使う）。lease の保持中に旧 API を呼ぶと、最後の `resume(false)` が受付を開ける。
+  - 閉じていた間に、応答の記録・port 呼出し・`transact` の入口が拒まれた Run は、Run ごとに記録する（start がまだ終わっていない operation への応答の拒否も、受付を戻す時点で Run が決まっていれば同じ）。受付を戻す時点でまだ active の Run にだけ、再開不可の印（`ledger_write_failed`）を付ける。`transact` の中から別の Run を指す port 呼出しは記録しない。印は、await を含まない同期区間で各 Run の列に積んでから受付を戻す（印の完了を待つ間に別の Run の拒否が起きても、印が漏れない）。印の書込みが失敗しても `resume` は失敗せず、Run は次の操作で状態を読み直す。lifecycle・interrupt・start・`resolveRun` の拒否は記録しない（呼び手が再試行する）。
+  - 旗が閉じている間は Native を呼ばない。
+  - 合格条件：取りやめで同じ workspace の対応が残り、置き換え指定つきの start が通る／`resume(true)` で旧 Run の `resolveRun` が `unrecorded`／重なった lease は最後の 1 つで開く／印の書込みの最中でも別の Run の応答は受け付けられる／印の対象は、受付を戻す時点で active で、閉じていた間に拒否が記録された Run だけ。
+  - 4c の呼び手の責務：切替が取りやめになった後、同じ会話の次の turn は、`interrupted` の Run を置き換えて start する（Native は `interrupted` も未完とみなす）。閉じていた間に拒まれた lifecycle・interrupt は、呼び手が再実行する。中断できない Run が残るときに切替を止めるか進めるかは、利用者の判断（DR-A3-24 の確認事項）。
+
+### DR-A3-27 recorder：開始の再通知の照合、応答の chatMessageId の照合、回収の入口 recoverWorkspace（2026-12-02）
+
+要件と合格条件の形で書く（4c の recorder 側。DR-A3-23 の「開始の二重」、DR-A3-24・25 の `recordResponse` の規則、DR-A3-5・11 の回収の規則の補足。担当の技術判断で、保存の範囲・schema・IPC の公開形・Rust と N-API は変えない。DR-A3-25・26 と同じ枝の recorder の変更に同梱する。記録の旗は閉じたままで、`index.ts` が `{ enabled: false }` を渡す間は recorder を作らないので、製品の挙動は変わらない。開始・終了の通知の経路と旗は、この枝にまだ無く、足すときも閉じたまま入れる）。
+
+- **確認の区分**：
+  - 利用者の確認済み（問 60、2026-12-02）：切替・窓を閉じる時に止めた回は保存せず、再開か破棄を選べる／切替は進める／開始・終了の内部通信を新設する／保存の真偽だけを返す Native の読み口を新設する。
+  - 本節が使うのは「切替は進める」（進めた切替の後に残る Run を閉じる入口の要件）と「保存の真偽を返す読み口」（回収の証拠の入力）だけ。(a)・(b)・(c) の規則と、証拠を省く扱いは担当の技術判断。通知の経路・旗・確認文・再開と破棄の画面は本節に含めない。
+  - 暫定・未決（旗を開ける前に利用者に伺う）：回収の活動時刻の下限の値と適用範囲（DR-A3-5 の「既定は 24 時間」は暫定の既定で、DR-A3-16 は「判定と値は PR 4 で決める」とする。同期フォルダかを判定する仕組みは今は無い）、待ち上限の値、ExecutionAuthority の要否、checkpoint の上限、旗を開ける許可。回収中の `start` の扱い（暫定：受け付ける）と、読みに失敗した Run の扱いの差（(c)）も未決。recorder は値を持たない。
+- **(a) `start` の再通知の照合**：DR-A3-23 の「同じ turn の開始が重ねて来たら、記録の持ち主が同じ Run を返す」を、入力が同じときに限る形に狭める。同じ (sender, `operationId`) の再通知は、入力の 10 欄（`route`・`mastraMemoryTurn`・`userMessageId`・`assistantMessageId`・`providerId`・`modelId`・`endpointHash`・`supersede`・`projectId`・`chatSessionId`）が初回と同じときだけ、初回の Run を返す。1 欄でも違えば `unrecorded` で、新しい Run を作らず Native も呼ばず、初回の Run と `resolveRun` の対応を変えない。
+  - 同じ入力とみなすのは、`mastraMemoryTurn` の省略と偽、`supersede` の省略と `undefined`。初回が完了する前の並行の再通知も、同じ入力なら初回の結果を待って同じ Run を返す。route だけが違う同じ `operationId`（Mastra の開始が未完の間の legacy への切替え）は束ねず `unrecorded`。
+  - 従来の順序は変えない：受付を閉じている間は `unrecorded`、旗が閉じていれば `not_recording`。どちらも欄の比較より先に見る。
+  - 合格条件：10 欄を 1 つずつ変えた再通知が `unrecorded` で、`agentRunStart` が 1 回のまま・`agentRunStartSuperseding` が呼ばれず、元の入力の再通知は同じ `runId` を返し、続く応答の記録と `resolveRun` が `recorded` になる。省略と既定値の再通知は同じ `runId`。route だけが違う並行の再通知は `unrecorded`。
+- **(b) `recordResponse` の `chatMessageId` の照合**：応答の `chatMessageId` が、その Run の `assistantMessageId`（`start` の入力）と違えば、何も書かずに `failed` を返す。呼び手は capability を出さない。legacy の assistant の message の ID は turn で 1 つ（DR-A3-23 の確かめた事実）で、4c の renderer 側（DR-A3-29）は `start` の `assistantMessageId` にも応答の `chatMessageId` にも同じ値を渡すので、一致が正常で、旗を開けても全応答が `failed` にはならない。
+  - 照合は、Run ごとの列で順番が来た後の最初の処理とし、`executionId` の対応の更新・衝突の検査（DR-A3-25）・active の判定・Native の呼出しのどれよりも先に行う。DR-A3-25 の衝突の検査（非 active の Run からの同じ ID の応答でも対応が失効する）と active の判定は、この照合を通った応答にだけ働く。tool の有無によらず、台帳の追記・監査の追加・再開不可の印を呼ばず、`executionId` の対応も変えない。
+  - 切替で受付を閉じている間は、`assistantMessageId` が一致した応答だけを、受付を戻す時の再開不可の印の対象に数える（DR-A3-26）。不一致の応答は数えず、印を付けない。
+  - 合格条件：tool 付き（空の ID を含む）と tool 無しの不一致の応答が `failed` で、`agentRunAppendToolCalls`・`agentRunAddAuditExecutionId`・`agentRunMarkNotResumable` が呼ばれず、`resolveRun` が `unrecorded` のまま。既に記録された `executionId` の対応が、不一致の応答（tool 付き・無しとも）で失効せず、`resolveRun` は `recorded` のまま。同じ Run への一致した応答はその後 `recorded`。切替の中断に失敗して閉じている間の不一致の応答の後、`resume(false)` で印が呼ばれない。
+- **(c) 回収の入口 `recoverWorkspace({ minActivityAgeSecs })`**：workspace を開いた後に、他の owner が残した未完の Run を閉じる入口。この枝に製品の呼び手は無い。
+  - 入口の確認は、旗、受付の順（`start`・`recordResponse` は受付を先に見るので、順は揃えない）。旗が閉じていれば `skipped(not_recording)`、受付を閉じている間は `skipped(quiescing)` で、どちらも Native を呼ばない。
+  - 流れ：`agentRunListFinalizing` で `finalizing` の行を得て、`ownedByCaller` が偽の行ごとに、`agentRunGetStatus`（`projectId`・`chatSessionId`）と保存の読み手 `readTurnPersistence` から証拠（`userMessageComplete`・`assistantMessageComplete`）を作り、`agentRunRecover({ minActivityAgeSecs, finalizingEvidence })` に渡す。証拠の鍵は台帳の行（`originUserMessageId`・`originAssistantMessageId`）と状態の読みから作り、呼び手の入力は使わない。証拠は一覧の版つきで、Native が (runId, 版) で突き合わせる。Native の判定は DR-A3-11 のまま。
+  - Native の範囲（Native の実装で確かめた範囲）：`agentRunRecover` は自分の owner の行を対象にせず、生きている owner（lock が取れない）の行にも触れず、活動時刻が下限より新しい行を回収しない。自分の owner が残した Run の回収は本節に含めない。
+  - **読みに失敗した Run には証拠を渡さない**：読み手が無い・例外・真偽でない値・null・状態が無い、のどれでも、その Run の証拠だけを省き、`{false,false}` を渡さない。Native は証拠の無い `finalizing` の行に触れず（`AGENT_RUN_FINALIZING_EVIDENCE_MISSING`）、行は次の回収の呼出しの対象に残る。一過性の読み失敗で、保存済みの回を `interrupted` にしたり、Stop の回を保存の流し直し待ちに止めたりしないため。同じ process の中断は DR-A3-24 のまま（読み手が無いか失敗したら未完とする）。回収は証拠を省く。この差を埋めるかは別の判断として未決。証拠が 1 件も無くても `agentRunRecover` は呼ぶ（他の owner の `running` などの行を閉じるため）。
+  - **drain と変化の確認**：回収は `scope.pending` に登録し、切替の drain は回収が終わるまで待ってから中断を書く。一覧・状態の読み・読み手・`agentRunRecover` の各 await の後と例外の経路で、workspace の変化・受付・旗の順に確かめ、変わっていれば `skipped(workspace_changed／quiescing／not_recording)` を返して以後の呼出しをしない。それより前に済んだ Native の回収は取り消さず、集計だけを捨てる。
+  - **結果と例外**：結果は Run ごとの `runId` と結果（`interrupted`・`finalized`・`needs_stop_message_replay`・`skipped`）、owner の回収の失敗数だけ。本文・path・Native の error 文は返さず、log にも出さない。例外は、メッセージが既知の `AGENT_RUN_*` の符号で始まるときだけその符号、それ以外と Native の呼出しの欠落は `AGENT_RUN_RECOVERY_FAILED` を `skipped(native_error)` で返し、throw しない。
+  - **決めないもの**（後続・未決）：活動時刻の下限の値と適用範囲（呼び手が決める）、待ち上限（recorder は上限を持たず、切替の drain に含まれるので、呼び手が置く）、回収中の `start` を止めるか（暫定：受け付ける）、読み口の述語（どの列を見て完了とみなすか。読み口の PR で、利用者の回答の文言と照合して決める）。
+  - 合格条件：入口で旗が閉じている／受付を閉じている場合は Native の呼出しが 0 件で、回収の途中で旗が閉じると以後の呼出しが無い。`ownedByCaller` が偽の行だけに読み手が呼ばれ、証拠が一覧の版つきで 1 回の `agentRunRecover` に渡る。読み手が無い形では、証拠が空の `finalizingEvidence` で `agentRunRecover` が 1 回呼ばれる。読み手の例外・真偽でない値・欠けた真偽・null・状態無しの各形では、その Run の証拠だけが省かれ、他の Run の証拠は残り、`agentRunRecover` は 1 回呼ばれる（`{false,false}` は渡らない）。一覧・状態の読み・読み手・`agentRunRecover` の各段で workspace が変わると `workspace_changed` で、以後の呼出しが無い。回収の途中で切替が始まると、`agentRunInterrupt` は一覧の読みの後で、回収は `skipped(quiescing)`、状態の読みと `agentRunRecover` は呼ばれない。例外は、先頭が既知の符号ならその符号、未知の符号・他の文字列が先頭なら `AGENT_RUN_RECOVERY_FAILED` で、path が結果にも log にも出ない。4 種の結果と owner の失敗数が集計される。回収の最中の別の Run の `start` は、暫定の挙動として受け付けられ、live の Run の行と対応は変わらない。
+- **検証と範囲**：偽の backend の試験（`agentRunRecorder.test.ts`・`agentRunRecorder.exchange.test.ts`）が通る。偽の backend の `agentRunRecover` は Native の規則（証拠の突合せ・下限・owner の lock）を写さず、試験が確かめるのは recorder が渡す引数と結果の集計まで。実 Native を通す確認は、実 `.node` の pipeline spec（CI で動く）で後続の PR に足す。Rust・N-API・schema・IPC は変えない。製品の呼び手の配線・旗を開ける許可・起動量の測定は本節の外。
+
+### DR-A3-28 4c の main 側：開始・終端の通知の route、切替の受け入れ判定と lease の配線、自分の owner の回収、recording の factory（2026-12-02）
+
+要件と合格条件の形で書く（DR-A3-23・24・26 の補足。schema・保存の範囲・外部への送信は変えない）。記録の旗と通知の旗はどちらも閉じたまま。製品の `index.ts` は `{ enabled: false }` を渡し続け、本 DR の時点では renderer に `agent_run_notify` の呼び手は無い（4c の renderer 側は DR-A3-29）。製品の挙動は変わらない。
+- **確認の区分**：
+  - 利用者の確認済み（問 60、2026-12-02）：(1) 作品の切替・workspace の切替・窓を閉じる時に止めた回は、会話に保存せず、あとで続けるか破棄を選べる。(2) 切替の時に中断できない回が残っても、切替は進める。(3) 画面から main へ「AI の回の開始・終了」を知らせる内部通信を 1 本新設する。(4) 会話の保存が済んだかの真偽だけを返す Native の読み口を 1 本新設する。
+  - 担当の技術判断（上の確認の範囲外）：止めた回の状態を `interrupted` で残すこと。手動の Stop は今のまま `cancelled`／`user_stop` にすること。停止の語の写し、lease・回収・factory の形。「続ける／破棄」の画面と checkpoint の書込みは PR 5、Native の読み口は別の PR。本 DR は recorder の注入口 `readTurnPersistence` を使う側だけを決める。
+- **改める過去の文**：
+  - DR-A3-23「作者の Stop は `cancelled`（`user_stop`）。project の切替の確認で止める場合も、今の「停止」と同じ扱いにする」のうち、project（作品）の切替は `interrupted` で会話に保存しない。同節「4c の前に決める」の「切替と窓の close の Stop は、今は途中の行を会話に保存する。…どちらにするかを決めて」は、`recorded` の回では保存しないと決める。手動の Stop は変えない。
+  - DR-A3-24「workspace の切替は `interruptForSwitch` → `forgetAll`」は、`beginSwitch` の lease を取り、(c) の判定が `retired` のときだけ `resume(true)`（旧対応の破棄）に進む形に置き換える。`interruptForSwitch`・`forgetAll` は互換のため recorder に残すが、main の配線は呼ばない（`forgetAll` は `resume(true)` の内部で使う）。
+  - DR-A3-26「`resume(true)`：Native が新しい workspace を受け入れたことを呼び手が確かめてから」は、「旧 workspace の対応がもう使えないと確かめたとき（`retired`）」に読み替える。同「中断できない Run が残るときに切替を止めるか進めるか」は進める。同「4c の呼び手の責務」の「次の turn は、`interrupted` の Run を置き換えて start する」は採らない（route の `start` は置き換えを指定せず、wire にその欄も無い）。同「4c の受入れ」（承認の signal の abort を記録の中断より先にする／切替の drain の後に旧 workspace の承認カードを出さない）は「承認の接続の受入れ」に読み替え、その接続の受入れ条件として残す（旗が閉じており、製品の挙動は変わらない）。
+  - DR-A3-5「execution_owner：main の起動ごとの ID」は「同じ path が続く間の ID」に読み替える（(e)）。DR-A3-23「workspace を開くたびに、main が自分の owner の行を memory と照らして中断する」も、同じ path が続く間だけ自分の owner の行に当たる。
+- **(a) 停止の語の写し**：表は `electron/shared/agentRunStopReason.ts` の 1 か所。renderer は閉じた語だけを送り、状態と理由への写しは main だけが持つ。policy・license・送信条件の変化・権限喪失・scope の変更の語は未決で、決まるまで renderer は終端を書かない（その Run は sender 喪失の見張り・切替・quit・回収が閉じる）。`project_switch` の理由 `workspace_switched` は暫定（`project_switched` は Rust・N-API・TS の契約が変わるため、語の案を見せるまで足さない）。`recorded` でない回（旗が閉じている間・不明・Run を作らない経路）の切替・close は従来どおり保存して停止する（下の「画面に見える制限」）。
+
+  | 語 | 状態／理由 | 会話への保存 | 通知 |
+  | --- | --- | --- | --- |
+  | `author_stop`（手動の Stop） | `cancelled`／`user_stop` | する | `finalizing` → `finalized`（保存しない出口は `closed`） |
+  | `project_switch`・`workspace_switch`・`window_close` | `interrupted`／`workspace_switched`・`workspace_switched`・`app_shutdown` | しない | `closed`（main が interrupt） |
+  | `completed`・`limit_calls`・`limit_questions`・`limit_tokens`・`output_truncated` | 終端／`completed`・`completed`・`completed`・`limit_tokens`・`output_truncated` | する | `finalizing` → `finalized` |
+  | `context_window_exceeded`・`provider_error`・`record_failed`・`timeout` | 終端／同名の理由 | しない | `closed` |
+
+  - 合格条件：13 語がすべて表を持ち、表に無い語（`__proto__`・`constructor` を含む）は解決されない。表の理由は `agentRunTypes.ts` の理由の集合に含まれる。`finalizing` に指定できるのは保存する語だけ。`recorded` でない回の interrupt 系の語は `author_stop` の写しになる。
+- **(b) 通知 route**（`electron/shared/agentRunLifecycleWire.ts`、`electron/main/agentRunLifecycleRoute.ts`）：内部 command `agent_run_notify` は main の shell command で、Native へ行かず、profile gate の区分は internal。event は `start`／`finalizing`／`finalized`／`closed` の 4 種。引数は strict key の非空・trim 済みの文字列（通常 512 字、workspace の path は 16384 字まで。`start` の `provider`・`model`・`endpointId` は省略か `null` も許す）で、`senderId`・`runId`・`version`・`callerIdentity`・`route`・状態や理由を持つ payload は `invalid`。応答は `{status}` だけで、値は `recorded`／`not_recording`／`unrecorded`／`interrupted`／`invalid`／`refused` の 6 値。**reject しない**：旗の閉・認可・parse・照合・recorder の例外はすべて値で返し、例外は符号 `AGENT_RUN_NOTIFY_ERROR` だけを log に出して `unrecorded`。
+  - **出どころ・認可・照合**：sender は main が `event.sender` から取り、`route` は main が `legacy` を付ける。認可は、本窓の sender が破棄されておらず、main が発行した caller identity の sender と一致し、profile gate の `assertInvoke` を通ること（満たさなければ `refused`）。route が現行と照合するのは、画面が捕捉した workspace の path だけで、違えば `unrecorded`（切替の後に遅れて届いた通知が新しい workspace の Run に当たらない）。終端系の `projectId` は recorder が operation の束縛と、`start` の各欄は最初の `start` と照合する（違えば `unrecorded`）。`start` の provider・model・endpoint の識別は main が注入の解決器で決め、解決できなければ `unrecorded`。認可と workspace の照合は、直列の待ちと解決の await の後にもやり直す。
+  - **順序・冪等・deadline**：同じ（sender、`operationId`）の通知は到着順に、先行の通知が settle するか、その deadline が来た後に処理する（別の key は待たない）。待ちも通知ごとの deadline（暫定 5 秒）に含め、超えたら `unrecorded`。成功した `finalizing`／`finalized`／`closed` は（sender、operation、workspace、project、event の種類）で 256 件まで（暫定）覚え、同じ caller の再通知は recorder を呼ばず `recorded`。deadline の後に `recorded` になった `start` の Run は `finishWithoutMessages`（`record_failed`）で閉じ、失敗は符号だけ log に出す。期限後に終わった終端の残りは回収が閉じる。実 recorder は中断済みの Run の `finalizing` を拒み、route は `unrecorded` を返す（実 `.node` の pipeline spec が固定する）。応答の `interrupted` は wire の値として残すが、実 recorder では返らないので今は使わない。
+  - 合格条件：旗が閉じている間は sender・identity・依存に触れず `not_recording`（製品の組み立てで recorder の呼出し 0 回）。余分な key・継承・accessor・長さ・trim・表に無い語・`finalizing` の保存しない語は `invalid`。認可の欠落と別の caller は `refused`。別の workspace と、解決の後に変わった workspace は recorder を呼ばず `unrecorded`。recorder の throw・reject・未 settle でも reject せず、deadline までに応答が返る。`start` の保留中に届いた `closed`・`finalizing` が到着順に処理される。終端 3 種の再通知は冪等で、`unrecorded` は覚えない。`closed` の後の `finalizing` は `unrecorded`。
+- **(c) 切替の受け入れ判定**（`electron/main/workspaceSwitchOutcome.ts` の `classifyWorkspaceSwitchOutcome`。snapshot の読みを注入で受ける async 関数）：許可リスト型で、下の一覧に無い値・解釈できない値・例外は snapshot の判定に進み、そこでも決まらなければ `unknown`。snapshot の読みの deadline は暫定 5 秒。
+  - `retired`（旧 workspace の対応がもう使えない → `resume(true)`）：`open_workspace` の ok で、`recovery-required`・`safe-mode`（live authority を持たない）、または `ready`・`migrated` で lifecycle が（schemaVersion 1、revision が 0 以上の整数、status と activation が `ready`、`bindingToken` が空でない）。`restore_backup` の ok で `activated`・`restored`・`recovery-required`・`closed`。snapshot が `recovery-required`・`closed`、または `ready` で `bindingToken` が空でなく切替の前と別の値。
+  - `intact`（旧が無傷 → `resume(false)`）：snapshot が `ready` で、空でない `bindingToken` が切替の前と同じ。`not-admitted`・`unchanged`・失敗・`restore_recovery_candidate` の ok（受け入れを意味しない）は、結果だけでは決めず、snapshot の 3 値の判定（`intact`・`retired`・`unknown` のどれにもなる）に従う（`open_workspace` の Native も lifecycle の admission の拒否で `not-admitted` を返すことがあり、`ready`・`migrated` 以外の status として同じく snapshot で決める）。
+  - `unknown`（lease を保持）：snapshot が `transition`・空の token（切替の前の token が空でも）・読めない・時間切れ。
+  - 合格条件：上の全項目（`open_workspace` の例外・不正の分岐、切替の前と snapshot の token がどちらも空の場合を含む）を表の形の試験で固定する。open の条件は `observeWorkspaceOpenResult` の payload の検査に合わせるが、現在の revision との比較は含めない（profile gate は古い revision の応答と、同じ revision で token が違う応答を無視するが、ここでの `retired` は旧 Run の対応を捨てるだけで、Gate A は `recorded` でない `executionId` の交換を開かないので、閉じる側に倒れる）。`not-admitted` と `restore_recovery_candidate` は ok の envelope だけで `retired` にならず、snapshot の結果に従う。snapshot の読みの例外・時間切れで reject せず `unknown`。
+- **(d) lease の配線**（`electron/main/agentRunSwitchCoordinator.ts`、`electron/main/ipc.ts`）：workspace を切り替える 3 command（`open_workspace`・`restore_backup`・`restore_recovery_candidate`）で、Mastra の lease の後、maintenance・freshness の lease の前に `beginSwitch("workspace_switched")` を取る。既存の 3 lease は `resume(envelope.ok)` のまま変えず、recorder の lease だけ (c) の判定で解く。dispatch の前の例外では abort（`resume(false)`、回収なし）。旗が閉じている・切替の設定が無いときは lease を取らず recorder を呼ばない。
+  - **解き方**：`retired` は `resume(true)` の後に回収（(e)）を、open の応答の前に有限の待ちで走らせる（回収の設定が無ければ回収しない）。`intact` は `resume(false)`（対応を保持して受付を戻す。回収なし）。`unknown` は lease を保持し、受付は閉じたままにする。保持した lease は、次の切替が `unknown` 以外で終わるときに読む snapshot を、各 lease が取得時に持つ `bindingToken` で判定し直し、判定が付いた分をそれぞれの向きで解く（付かない分は保持を続ける）。
+  - **並行・待ち・後着**：並行する切替は、先行の調整が終わるまで待つ。待ち・lease の取得・`resume` にそれぞれ上限（暫定 5 秒）を置き、待ちが超過した後続は lease を取らずに進める（recorder に触れない）。この 5 秒は recorder の lease の待ち・取得・解放だけの上限で、切替全体の上限ではない（切替全体と quit の上限は DR-A3 の §4 の表のまま）。取得の失敗・超過でも切替は止めない。遅れて届いた lease（後着）には、決まった向きで必ず `resume` を呼び（`retired` なら回収も）、漏らさない。**中断できない回（`unsettled`）が残っても切替は進める**（確認済み）。log は符号と件数だけで、ID・path・error 文は出さない。残った回は次に開いた時の回収が拾う。
+  - 合格条件：旗が閉じた製品の組み立てで recorder の呼出し 0 回。ready の open の後・既存 lease の `resume` の前に `retired`。`not-admitted` の結果と、切替の前と同じ token の `ready` の snapshot で `intact` になり、既存 lease は ok のまま。dispatch に届かない例外で abort と既存 lease の rollback。lease の取得に失敗しても open の結果は保たれる。後着 lease が決まった結果で解かれる。`unknown` の保持が後の切替で解かれる。`unsettled` が非空でも切替が進む。`resume` が上限を超えても settle が終わる。
+- **(e) 自分の owner の回収**（recorder の `recoverWorkspace`）：Native の `agentRunRecover` は、他の owner の行だけを、lock が取れた行にだけ、活動時刻の下限つきで回収する。owner は同じ path が続く間だけ再利用され、別の path で `agentRun*` が呼ばれると新しい owner になる（元の path に戻っても他の owner）。このため、`forgetAll` の後に残った回は、間に別の path の呼出しが無いときだけ自分の owner の行になる。
+  - **規則**：旗が閉じていれば Native を呼ばない。`agentRunListOwned` の一覧から、`interrupted` と、この process が今も駆動している Run（scope の runs に `runId` がある、または進行中の operation に同じ（`turnId`＝`operationId`、`chatSessionId`）がある。start は Native の insert の後に Run を登録するため）を除き、残る `running`・`waiting_user`・`waiting_approval` を `agentRunInterrupt`（`workspace_switched`、期待する status つき）で中断する。`finalizing` は保存の読み手の証拠が得られたときだけ `agentRunRecoverFinalizing` に渡し、読み手が無い・失敗・不正・assistant の ID が無いときは触らず次に開いた時に再試行する（`{false,false}` を渡して終端を確定しない）。1 行の例外は握って符号だけ log に出し、ほかの行を続ける。結果は他の owner の分と混ぜず返し、旗の閉・quiescing・workspace の変化は `skipped` か捨てる。
+  - **下限**：自分の owner は Native の既存の規則（`agentRunRecoverFinalizing` は自分の owner の行に下限を掛けない）に従い、下限を掛けない。他の owner と同期フォルダの下限の値と適用範囲は未決で、呼び手が注入する（既定値を持たない）。同じ process の中断は DR-A3-24 のまま（読み手が無いか失敗したら未完とする）で、回収は証拠を省く。この差を埋めるかは別の判断として未決。
+  - 合格条件：駆動中の Run、登録前の operation、`interrupted` を除外する試験。証拠の無い `finalizing` に触れない。1 行の失敗で続行する。fake の試験は、下限を引数として渡すところまで確かめる。選んだ下限での挙動と実 Native の再 open は未検証で、下限の決定の後に実 `.node` の pipeline spec で固定する。
+- **(f) recording の factory**（`electron/main/agentRunRecording.ts` の `createAgentRunRecording`）：recorder・lifecycle（route と coordinator が同じ recorder を共有）・`shutdown`・`watchSender` を返す。`index.ts` への組み込みは旗を開ける PR（quit の finalizer の中で、画面の drain と Mastra の終端の後・workspace を閉じる前に `shutdown` を呼ぶ）で、本 DR 時点では未接続。
+  - `shutdown` は冪等（同時の呼出しと finalizer の再試行は同じ結果を返す）。旗が閉じていれば Native を呼ばず終わる。`interruptAll("app_shutdown")` を上限（暫定 5 秒）で待ち、reject せず、符号だけ log に出す（`AGENT_RUN_SHUTDOWN_TIMEOUT`・`_UNSETTLED`・`_FAILED`。件数・ID は出さない）。`watchSender` は、旗が閉じていれば listener も中断も無い。sender ID ごとに 1 つ登録し、`destroyed`・`render-process-gone`・`did-start-navigation`（main frame で same-document でないとき）を見て `interruptSender` を呼ぶ。理由は quit 中なら `app_shutdown`、そうでなければ `renderer_lost`。喪失（`render-process-gone`・`destroyed`）の中断は、どちらが先でも sender ごとに 1 回だけ。navigation は喪失の 1 回に数えず毎回中断し、navigation の後に同じ sender で始まった Run も、その後の喪失で中断される。`destroyed` で listener を全部外して ID を掃除し（ID は再利用されうる）、その sender の再登録を拒む。すでに破棄された sender は listener を付けず 1 回だけ中断する。中断の失敗は握る。recorder の log は「Run の ID と符号」の形なので、logger には符号だけを渡し（符号が無ければ `AGENT_RUN_RECORDER_FAILED`）、logger の例外は呼び手へ出さない。
+  - 合格条件：旗が閉じた間は Native の呼出し 0 回、listener 0。`shutdown` の同時の呼出しと再試行で中断は 1 回。上限超過・例外・lease 保持中の `shutdown` でも resolve し、log に ID・件数・error 文が無い。同じ ID の再登録は、破棄の前は重ねず、後は新しい sender として登録される。subframe と same-document の navigation は中断しない。main frame の navigation を繰り返した後の喪失でも中断が起き、`render-process-gone` と `destroyed` の重複では増えない。
+- **画面に見える制限（未決。PR 5 の前に利用者に伺う）**：(i) 切替・窓を閉じる時に `interrupted` になった Run が残る間（「続ける／破棄」は PR 5）、その会話の新しい `start` は Native が未完の Run として拒み、`unrecorded`（従来どおり保存し、記録しない）になる。(ii) 別の owner になった後に残った Run は、他の owner の下限が過ぎるまで回収されず、その間その会話の新しい `start` も同じ（会話ごとに終わっていない Run は 1 つ）。(iii) `recorded` でない回の切替・close は従来どおり保存して停止するので、回答 (1) の保存しない動作の例外になる。
+- **暫定・未決（旗を開ける前に利用者に伺う）**：回収の活動時刻の下限（他の owner と同期フォルダ。値と適用範囲）、待ち上限の値（route・snapshot・lease・`resume`・回収・`shutdown`。上の 5 秒は仮置き）と再通知の記憶の 256 件、ExecutionAuthority の扱い、checkpoint・台帳の上限、`project_switched` の語、旗を開ける許可。実 Native・実機での切替は未検証。
 
 ## 4. owner／lifecycle の表（GDX-PRECHECK-001）
 

@@ -8,6 +8,11 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentRunErrorCode } from "../shared/agentRunTypes.js";
 import {
+  AGENT_RUN_NOTIFY_COMMAND,
+  type AgentRunNotifyRequest,
+} from "../shared/agentRunLifecycleWire.js";
+import { IPC, type Envelope } from "../shared/ipcContract.js";
+import {
   bindCanonicalAuthorityContext,
   NAPI_COMMANDS,
   type NapiBackendLike,
@@ -17,6 +22,7 @@ import {
   createAgentApprovalExchange,
   type AgentApprovalPendingInfo,
 } from "./agentApprovalExchange.js";
+import { createMainAgentApprovalExchange } from "./agentApprovalMainReads.js";
 import { createAgentApprovalTargetReader } from "./agentApprovalTargetReader.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type {
@@ -30,11 +36,35 @@ import {
   consumeAndBindAgentAuthorityCapability,
   isAgentToolPolicyAllowed,
   prepareAgentAuthorityCapability,
+  recordLegacyAgentResponse,
+  registerIpcRouter,
 } from "./ipc.js";
 import { createMainReadDb } from "./mastraRead/db.js";
 import { createProfileEgressGate } from "./profileEgress.js";
 
-vi.mock("electron", () => ({ dialog: {} }));
+const ipc = vi.hoisted(() => ({
+  getWindow: vi.fn(),
+  handle:
+    vi.fn<
+      (
+        channel: string,
+        handler: (
+          event: { sender: unknown },
+          command: unknown,
+          args: unknown,
+        ) => Promise<Envelope>,
+      ) => void
+    >(),
+}));
+
+vi.mock("electron", () => ({
+  dialog: {},
+  ipcMain: { handle: ipc.handle, on: vi.fn() },
+}));
+vi.mock("./windows.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./windows.js")>()),
+  getWindow: ipc.getWindow,
+}));
 
 type NativeBackendInstance = NapiBackendLike &
   Parameters<typeof createAgentRunRecorder>[0]["backend"] &
@@ -364,6 +394,176 @@ async function saveTurnMessages(
   }
 }
 
+describe("agent_run_notify against the real Native addon", () => {
+  it.each([
+    {
+      word: "completed",
+      status: "completed",
+      terminalReason: "completed",
+      interruptReason: null,
+    },
+    {
+      word: "project_switch",
+      status: "interrupted",
+      terminalReason: null,
+      interruptReason: "workspace_switched",
+    },
+  ] as const)(
+    "records a legacy run through main for $word",
+    async (expected) => {
+      const { native, recorder, turn, openResult, workspacePath } =
+        await openFixture();
+      const profile = await createProfileEgressGate(native);
+      profile.observeWorkspaceOpenResult?.(openResult, workspacePath);
+      const sender = { id: turn.senderId, isDestroyed: () => false };
+      ipc.getWindow.mockReturnValue({
+        id: 1,
+        isDestroyed: () => false,
+        webContents: sender,
+      });
+      registerIpcRouter(
+        native,
+        {},
+        undefined,
+        undefined,
+        undefined,
+        profile,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          enabled: true,
+          recorder,
+          lifecycle: {
+            recorder,
+            workspaceMatches: (expectedPath) => workspacePath === expectedPath,
+            resolveStartBinding: async () => ({
+              providerId: turn.providerId,
+              modelId: turn.modelId,
+              endpointHash: turn.endpointHash,
+            }),
+          },
+        },
+      );
+      const registration = ipc.handle.mock.calls.findLast(
+        ([name]) => name === IPC.invoke,
+      );
+      if (!registration) throw new Error("grim:invoke was not registered");
+      const [, invoke] = registration;
+      const run = {
+        ...turn,
+        chatSessionId: "notify-chat",
+        operationId: "notify-operation",
+        userMessageId: "notify-user",
+        assistantMessageId: "notify-assistant",
+      };
+      await native.dbExecute(
+        "INSERT INTO chat_sessions (id, project_id, title) VALUES (?, ?, ?)",
+        [run.chatSessionId, run.projectId, "Notify Chat"],
+        "run",
+      );
+      const scope = {
+        projectId: run.projectId,
+        operationId: run.operationId,
+        expectedWorkspacePath: workspacePath,
+      };
+      const notify = async (request: AgentRunNotifyRequest) => {
+        expect(
+          await invoke({ sender }, AGENT_RUN_NOTIFY_COMMAND, request),
+        ).toEqual({
+          ok: true,
+          value: { status: "recorded" },
+        });
+      };
+      const start = {
+        ...scope,
+        event: "start",
+        chatSessionId: run.chatSessionId,
+        userMessageId: run.userMessageId,
+        assistantMessageId: run.assistantMessageId,
+      } as const;
+      expect(
+        await invoke(
+          { sender: { ...sender, id: sender.id + 1 } },
+          AGENT_RUN_NOTIFY_COMMAND,
+          start,
+        ),
+      ).toEqual({
+        ok: true,
+        value: { status: "refused" },
+      });
+      expect(
+        await invoke({ sender }, AGENT_RUN_NOTIFY_COMMAND, {
+          ...start,
+          callerIdentity: {},
+        }),
+      ).toEqual({
+        ok: true,
+        value: { status: "invalid" },
+      });
+      await notify(start);
+      expect(ipc.getWindow).toHaveBeenCalledWith("main");
+      expect(
+        await invoke({ sender }, AGENT_RUN_NOTIFY_COMMAND, {
+          ...scope,
+          projectId: "other-project",
+          event: "closed",
+          word: "provider_error",
+        }),
+      ).toEqual({
+        ok: true,
+        value: { status: "unrecorded" },
+      });
+      if (expected.word === "completed") {
+        const finalizing = {
+          ...scope,
+          event: "finalizing",
+          word: expected.word,
+          assistantMessageId: run.assistantMessageId,
+        } as const;
+        await notify(finalizing);
+        await notify(finalizing);
+        await saveTurnMessages(native, run);
+        await notify({ ...scope, event: "finalized" });
+      } else {
+        await notify({ ...scope, event: "closed", word: expected.word });
+        // The real recorder rejects finalizing an interrupted Run, so the route returns unrecorded.
+        expect(
+          await invoke({ sender }, AGENT_RUN_NOTIFY_COMMAND, {
+            ...scope,
+            event: "finalizing",
+            word: "completed",
+            assistantMessageId: run.assistantMessageId,
+          }),
+        ).toEqual({
+          ok: true,
+          value: { status: "unrecorded" },
+        });
+      }
+
+      const { rows } = JSON.parse(
+        await native.dbExecute(
+          "SELECT status, terminal_reason, interrupt_reason FROM agent_runs WHERE project_id = ? AND chat_session_id = ? AND turn_id = ?",
+          [run.projectId, run.chatSessionId, run.operationId],
+          "all",
+        ),
+      ) as { rows: unknown[] };
+      expect(rows).toEqual([
+        {
+          status: expected.status,
+          terminal_reason: expected.terminalReason,
+          interrupt_reason: expected.interruptReason,
+        },
+      ]);
+    },
+  );
+});
+
 describe("AgentRun recorder against the real Native addon", () => {
   it("opens and decides a recorded tool call through the real approval exchange", async () => {
     const { native, recorder, turn, runId, status } = await openFixture({
@@ -453,6 +653,214 @@ describe("AgentRun recorder against the real Native addon", () => {
       await request;
     }
   });
+
+  it.each([
+    "allowed",
+    "body disabled",
+    "invalid policy",
+    "target deleted",
+    "origin closed",
+    "workspace closed",
+    "closed before notification",
+  ])(
+    "rereads the originating project's policy and tree target on approval: %s",
+    async (scenario) => {
+      const fixture = await openFixture({
+        toolInputDigest: agentToolInputDigest,
+      });
+      const { native, recorder, turn, openResult, workspacePath } = fixture;
+      const { senderId, projectId } = turn;
+      const profile = await createProfileEgressGate(native);
+      profile.observeWorkspaceOpenResult?.(openResult, workspacePath);
+      const identity = profile.issueCallerIdentity(senderId);
+      const dbExecute = vi.fn(
+        (...args: Parameters<NapiBackendLike["dbExecute"]>) =>
+          native.dbExecute(...args),
+      );
+      const { rows } = JSON.parse(
+        await native.dbExecute(
+          "SELECT id, version FROM tree_nodes WHERE project_id = ? AND node_type='scene' ORDER BY id LIMIT 1",
+          [projectId],
+          "get",
+        ),
+      ) as { rows: { id: string; version: number }[] };
+      const node = rows[0]!;
+      const modelInput = {
+        kind: "reorganize",
+        ops: [
+          {
+            op: "create",
+            tempId: "tmp:new",
+            nodeType: "scene",
+            parentRef: null,
+            title: "Scene",
+            synopsis: "Synopsis",
+          },
+          { op: "rename", nodeId: node.id, title: "Revised" },
+        ],
+      };
+      const call = {
+        senderId,
+        projectId,
+        executionId: "tree-execution",
+        toolCallId: "tree-call",
+        toolName: "apply_ai_tree_plan",
+        modelInput,
+        chatMessageId: turn.assistantMessageId,
+        model: turn.modelId,
+      };
+      await recordToolCall(fixture, call, modelInput);
+      const run = recorder.resolveRun(call);
+      if (run.kind !== "recorded") throw new Error("expected a recorded Run");
+      let closed = false;
+      let notify!: (value: AgentApprovalPendingInfo) => void;
+      const pending = new Promise<AgentApprovalPendingInfo>((resolve) => {
+        notify = resolve;
+      });
+      if (scenario === "closed before notification") {
+        const originalOpen = recorder.openApproval.bind(recorder);
+        vi.spyOn(recorder, "openApproval").mockImplementation(
+          async (...args) => {
+            const opened = await originalOpen(...args);
+            closed = true;
+            return opened;
+          },
+        );
+      }
+      const exchange = createMainAgentApprovalExchange(
+        {
+          projectId,
+          profile,
+          identity,
+          sender: { id: senderId, isDestroyed: () => closed },
+          backend: { dbExecute },
+        },
+        {
+          port: recorder,
+          onPending: notify,
+          newId: () => "tree-approval",
+          setTimer: () => () => {},
+        },
+      );
+      expect(
+        await exchange.observeResponse({ ...call, projectId: "different" }),
+      ).toBeNull();
+      expect(
+        await exchange.observeResponse({ ...call, senderId: senderId + 1 }),
+      ).toBeNull();
+      expect(dbExecute).not.toHaveBeenCalled();
+      const openApproval = await exchange.observeResponse(call);
+      if (!openApproval) throw new Error("expected an observed tree target");
+      // Mutating the provider's object after the response must never change
+      // the policy axes or the arguments compared against the durable ledger.
+      modelInput.ops.splice(0, 1);
+      const controller = new AbortController();
+      const outcome = openApproval(run, controller.signal);
+      try {
+        if (scenario === "closed before notification") {
+          expect(await Promise.race([pending, outcome])).toEqual({
+            kind: "aborted",
+          });
+          return;
+        }
+        expect(await Promise.race([pending, outcome])).toMatchObject({
+          interactionId: "tree-approval",
+        });
+        if (scenario === "body disabled" || scenario === "invalid policy") {
+          const policy =
+            scenario === "invalid policy"
+              ? "{}"
+              : JSON.stringify({
+                  preset: "custom",
+                  toggles: {
+                    chat: true,
+                    bodyWrite: false,
+                    analysis: true,
+                    structureWrite: true,
+                    knowledgeWrite: true,
+                  },
+                });
+          const { rows } = JSON.parse(
+            await native.dbExecute(
+              "SELECT updated_at FROM projects WHERE id = ?",
+              [projectId],
+              "get",
+            ),
+          ) as { rows: { updated_at: string }[] };
+          await native.projectPatch!(
+            bindCanonicalAuthorityContext(
+              {
+                projectId,
+                requestId: "policy-change",
+                sessionId: "author",
+                writerSessionId: "author",
+                baseUpdatedAt: rows[0]!.updated_at,
+                updatedAt: new Date().toISOString(),
+                patch: { aiPolicy: policy },
+              },
+              "human-direct",
+            ),
+          );
+        } else if (scenario === "target deleted") {
+          await native.treeNodeDelete(
+            bindCanonicalAuthorityContext(
+              {
+                projectId,
+                sessionId: "author",
+                requestId: "author-deletes-target",
+                nodeId: node.id,
+              },
+              "human-direct",
+            ),
+          );
+        } else if (scenario === "origin closed") {
+          closed = true;
+        } else if (scenario === "workspace closed") {
+          await native.shutdownWorkspaceLifecycle();
+          profile.observeBackendEvent?.(
+            "workspace:lifecycle-state",
+            JSON.parse(await native.getWorkspaceLifecycleView!()),
+          );
+          expect(profile.isIssuedCallerIdentity(identity)).toBe(false);
+        }
+        const ownerLost = closed || scenario === "workspace closed";
+        expect(
+          exchange.resolve({
+            senderId,
+            projectId,
+            interactionId: "tree-approval",
+            decision: scenario === "workspace closed" ? "rejected" : "approved",
+          }),
+        ).toBe(ownerLost ? "unknown" : "accepted");
+        const kind = ownerLost
+          ? "aborted"
+          : scenario === "allowed"
+            ? "approved"
+            : "superseded";
+        const decision = await outcome;
+        expect(decision).toMatchObject({ kind });
+        if (decision.kind === "approved") {
+          expect(decision.grant).toMatchObject({
+            capability: expect.any(String),
+            executionId: call.executionId,
+          });
+        } else {
+          expect(decision).not.toHaveProperty("grant");
+        }
+        const policyReads = dbExecute.mock.calls.filter(([sql]) =>
+          sql.includes("SELECT ai_policy"),
+        );
+        expect(policyReads).toHaveLength(ownerLost ? 1 : 2);
+        for (const [, params, , caller] of policyReads) {
+          expect(params).toEqual([projectId]);
+          expect(caller).toBe(JSON.stringify(identity));
+        }
+      } finally {
+        controller.abort();
+        await outcome;
+      }
+    },
+  );
 
   it.each([
     {
@@ -729,6 +1137,71 @@ describe("AgentRun recorder against the real Native addon", () => {
       controller.abort();
       await request;
     }
+  });
+
+  it("writes the observed legacy response and only a child research execution ID to the real ledger", async () => {
+    const { native, recorder, turn, runId } = await openFixture();
+    const call = {
+      type: "tool_use",
+      id: "read",
+      name: "get_scene",
+      input: { sceneId: "s" },
+    };
+    const auditContext = {
+      operationId: turn.operationId,
+      projectId: turn.projectId,
+      executionId: "primary",
+      pathId: "chat_agent_main",
+    };
+    const reply = {
+      blocks: [{ type: "text", text: "assistant text" }, call],
+      stopReason: "tool_use",
+    };
+    expect(
+      await recordLegacyAgentResponse(
+        recorder,
+        turn.senderId,
+        { auditContext, chatMessageId: turn.assistantMessageId },
+        reply,
+        "model",
+      ),
+    ).toBe(true);
+    expect(await readLedger(native, runId)).toEqual([
+      expect.objectContaining({
+        executionId: "primary",
+        toolCallId: "read",
+        name: "get_scene",
+        canonicalArgs: call.input,
+        model: "model",
+      }),
+    ]);
+    expect(
+      await recordLegacyAgentResponse(
+        recorder,
+        turn.senderId,
+        {
+          auditContext: {
+            ...auditContext,
+            pathId: "agent_research_subagent",
+            executionId: "child",
+          },
+        },
+        reply,
+        "model",
+      ),
+    ).toBe(true);
+    expect(await readLedger(native, runId)).toHaveLength(1);
+    const wire = JSON.parse(
+      await native.dbExecute(
+        "SELECT audit_execution_ids FROM agent_runs WHERE run_id = ?",
+        [runId],
+        "all",
+      ),
+    );
+    expect(JSON.parse(wire.rows[0].audit_execution_ids)).toEqual([
+      "primary",
+      "child",
+    ]);
   });
 
   it("records a response, approves its tool, updates the ledger and finalizes", async () => {

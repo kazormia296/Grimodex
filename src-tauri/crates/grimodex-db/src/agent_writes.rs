@@ -871,7 +871,7 @@ fn validate_or_record_agent_field_authority_for_entity(
     paths: &[String],
     updated_at: &str,
     action: AgentFieldAuthorityAction,
-    exemption: Option<&EventWriteExemption<'_>>,
+    exemption: Option<&EventFieldOverride<'_>>,
 ) -> anyhow::Result<()> {
     let (check_legacy_value, record) = match action {
         AgentFieldAuthorityAction::Validate { check_legacy_value } => (check_legacy_value, false),
@@ -984,7 +984,7 @@ fn record_agent_field_authority(
     project_id: &str,
     event: &AppendChangeEvent,
     paths: &[String],
-    exemption: Option<&EventWriteExemption<'_>>,
+    exemption: Option<&EventFieldOverride<'_>>,
 ) -> anyhow::Result<()> {
     let Some(entity_type) = event.entity_type.as_deref() else {
         anyhow::ensure!(
@@ -1132,7 +1132,7 @@ fn append_agent_forward_change_result_in_tx(
     narrative_events: Option<Vec<NarrativeChangeEventInput>>,
     renderer_context: Option<&RendererCanonicalWriteContext>,
     author_paths: Option<&[String]>,
-    exemption: Option<&EventWriteExemption<'_>>,
+    exemption: Option<&EventFieldOverride<'_>>,
 ) -> anyhow::Result<AppendCanonicalNarrativeChangeResult> {
     let is_event_update = canonical_event.op_type == "event.update"
         && canonical_event.entity_type.as_deref() == Some("event");
@@ -1174,16 +1174,15 @@ fn append_agent_forward_change_result_in_tx(
         annotated
     } else if surface == Some("mcp") {
         // MCP is a standalone AI surface, so it cannot provide the renderer
-        // capability context. It still participates in field ownership: the
-        // preflight above protects human/locked fields and successful MCP
-        // writes must establish AI ownership for their changed paths.
+        // capability context. Record only the paths covered by the override
+        // as human-owned, including legacy paths without an authority row.
         let affected_authority_paths = affected_authority_paths();
         record_agent_field_authority(
             conn,
             project_id,
             canonical_event,
             &affected_authority_paths,
-            None,
+            exemption,
         )?;
         if matches!(
             canonical_event.op_type.as_str(),
@@ -1758,6 +1757,7 @@ fn event_create_request_hash(payload: &AgentEventCreatePayload) -> anyhow::Resul
         .as_deref()
         .map(normalize_prosemirror_for_idempotency);
     normalized.title = Some(normalized.title.unwrap_or_default());
+    // Keep the original fingerprint for requests saved before append-on-create.
     normalized.ordinal = Some(normalized.ordinal.unwrap_or_else(|| "a0".to_string()));
     normalized.precision = Some(normalized.precision.unwrap_or_else(|| "exact".to_string()));
     normalized.kind = Some(normalized.kind.unwrap_or_else(|| "generic".to_string()));
@@ -6234,25 +6234,43 @@ fn deserialize_event_update_approval<'de, D: serde::Deserializer<'de>>(
     AgentEventUpdateApproval::deserialize(deserializer).map(Some)
 }
 
-enum EventWriteExemption<'a> {
+pub enum EventWriteExemption<'a> {
+    #[non_exhaustive]
     Approved(&'a AgentEventUpdateApproval),
+    McpNoApproval {
+        project_id: String,
+    },
 }
 
 impl EventWriteExemption<'_> {
-    fn applies_to(&self, operation: &str, entity_type: &str) -> bool {
-        let Self::Approved(approval) = self;
-        operation == approval.operation && entity_type == "event"
+    fn matches_mcp_project(&self, project_id: &str) -> bool {
+        matches!(self, Self::McpNoApproval { project_id: pinned } if pinned == project_id)
     }
+}
 
+struct EventFieldOverride<'a> {
+    exemption: &'a EventWriteExemption<'a>,
+    mcp_paths: &'a [String],
+}
+
+impl EventFieldOverride<'_> {
     fn covers(&self, project_id: &str, entity_type: &str, entity_id: &str, path: &str) -> bool {
-        let Self::Approved(approval) = self;
-        self.applies_to("event.update", entity_type)
-            && approval.project_id == project_id
-            && approval.event_id == entity_id
-            && approval
-                .approved_paths
-                .iter()
-                .any(|field| field.path == path)
+        entity_type == "event"
+            && match self.exemption {
+                EventWriteExemption::Approved(approved) => {
+                    approved.operation == "event.update"
+                        && approved.project_id == project_id
+                        && approved.event_id == entity_id
+                        && approved
+                            .approved_paths
+                            .iter()
+                            .any(|field| field.path == path)
+                }
+                exemption => {
+                    exemption.matches_mcp_project(project_id)
+                        && self.mcp_paths.iter().any(|field| field == path)
+                }
+            }
     }
 }
 
@@ -8297,7 +8315,6 @@ pub fn agent_event_create_with_authority_impl(
     let timestamp = chrono::Utc::now().timestamp_millis();
 
     let title = payload.title.clone().unwrap_or_default();
-    let ordinal = payload.ordinal.clone().unwrap_or_else(|| "a0".to_string());
     let precision = payload
         .precision
         .clone()
@@ -8339,6 +8356,13 @@ pub fn agent_event_create_with_authority_impl(
             }
             // 再送は保存済みの結果を返す。日時の必須化（CED/1 の N3）は新しい作成にだけ当てる。
             require_event_date(payload.start_time, &start_granularity)?;
+            let ordinal = match payload.ordinal.as_deref() {
+                Some(ordinal) => ordinal.to_string(),
+                None => crate::narrative_extraction::next_project_event_ordinal(
+                    conn,
+                    &payload.project_id,
+                )?,
+            };
 
             let created = apply_event_create_in_tx(
                 conn,
@@ -8438,19 +8462,21 @@ pub fn agent_event_update_impl(
     db: &Database,
     payload: AgentEventUpdatePayload,
 ) -> anyhow::Result<Value> {
-    agent_event_update_with_request_impl(db, payload, None)
+    agent_event_update_with_request_impl(db, payload, None, None)
 }
 
 pub fn agent_event_update_with_request_impl(
     db: &Database,
     payload: AgentEventUpdatePayload,
     request_id: Option<&str>,
+    mcp_exemption: Option<&EventWriteExemption<'_>>,
 ) -> anyhow::Result<Value> {
     agent_event_update_with_request_and_authority_impl(
         db,
         payload,
         request_id,
         None,
+        mcp_exemption,
         AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED,
     )
 }
@@ -8466,6 +8492,7 @@ pub fn agent_event_update_with_authority_impl(
         payload,
         Some(&request_id),
         Some(context),
+        None,
         AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED,
     )
 }
@@ -8929,6 +8956,7 @@ fn agent_event_update_with_request_and_authority_impl(
     payload: AgentEventUpdatePayload,
     request_id: Option<&str>,
     renderer_context: Option<RendererCanonicalWriteContext>,
+    mcp_exemption: Option<&EventWriteExemption<'_>>,
     approval_enabled: bool,
 ) -> anyhow::Result<Value> {
     let approval = payload.human_approval.as_ref();
@@ -8947,6 +8975,12 @@ fn agent_event_update_with_request_and_authority_impl(
         .as_ref()
         .is_some_and(|context| context.authority_route == "interactive-agent-command");
     let is_mcp = renderer_context.is_none() && payload.surface.as_deref() == Some("mcp");
+    anyhow::ensure!(
+        mcp_exemption.is_none_or(|exemption| {
+            is_mcp && exemption.matches_mcp_project(&payload.project_id)
+        }),
+        "NEX_FIELD_AUTHORITY_DENIED: MCP event update exemption binding mismatch"
+    );
 
     let request_hash = request_id
         .map(|_| event_update_request_hash(&payload))
@@ -9089,7 +9123,12 @@ fn agent_event_update_with_request_and_authority_impl(
                 );
                 anyhow::bail!("NEX_EVENT_UPDATE_NO_CHANGE: event update must change at least one field");
             }
-            let exemption = if is_interactive {
+            // An MCP call without an exemption (an all-projects connection) is refused on the
+            // same author fields, including the reveal Scene of an author event (F1, M2).
+            let (approved, mcp_override_paths) = if is_interactive
+                || mcp_exemption.is_some()
+                || payload.surface.as_deref() == Some("mcp")
+            {
                 let touched: Vec<_> = authority_paths
                     .iter()
                     .map(|path| AgentEventWriteProbeField {
@@ -9108,18 +9147,28 @@ fn agent_event_update_with_request_and_authority_impl(
                             && approval.approved_paths.iter().all(|field| touched.contains(field)),
                         "NEX_FIELD_AUTHORITY_DENIED: event update approval does not cover the required fields"
                     );
-                    Some(EventWriteExemption::Approved(approval))
+                    (Some(EventWriteExemption::Approved(approval)), Vec::new())
+                } else if mcp_exemption.is_some() {
+                    let paths = required.into_iter().map(|field| field.path).collect();
+                    (None, paths)
                 } else {
                     anyhow::ensure!(
                         required.is_empty(),
                         "NEX_FIELD_AUTHORITY_DENIED: event update touches a human-owned field"
                     );
-                    None
+                    (None, Vec::new())
                 }
             } else {
-                None
+                (None, Vec::new())
             };
-            if is_interactive {
+            let exemption = approved
+                .as_ref()
+                .or(mcp_exemption)
+                .map(|exemption| EventFieldOverride {
+                    exemption,
+                    mcp_paths: &mcp_override_paths,
+                });
+            if is_interactive || exemption.is_some() {
                 validate_or_record_agent_field_authority_for_entity(
                     conn, &payload.project_id, "event", &payload.event_id, &authority_paths,
                     &now, AgentFieldAuthorityAction::Validate { check_legacy_value: true },
@@ -9176,6 +9225,11 @@ fn agent_event_update_with_request_and_authority_impl(
                 },
             )?;
 
+            let mut canonical_payload = json!({ "fields": fields });
+            if !mcp_override_paths.is_empty() {
+                canonical_payload["humanFieldOverride"] = json!("mcp-no-approval");
+                canonical_payload["paths"] = json!(mcp_override_paths);
+            }
             let canonical_event = AppendChangeEvent {
                 event_uid: event_uid.clone(),
                 scene_id: None,
@@ -9183,7 +9237,7 @@ fn agent_event_update_with_request_and_authority_impl(
                 op_type: "event.update".to_string(),
                 entity_type: Some("event".to_string()),
                 entity_id: Some(payload.event_id.clone()),
-                payload: json!({ "fields": fields }).to_string(),
+                payload: canonical_payload.to_string(),
                 timestamp,
             };
             let append_change = || {
@@ -9202,8 +9256,8 @@ fn agent_event_update_with_request_and_authority_impl(
                     exemption.as_ref(),
                 )
             };
-            match (exemption.as_ref(), renderer_context.as_ref()) {
-                (Some(EventWriteExemption::Approved(approval)), Some(context)) => {
+            match (approval, renderer_context.as_ref()) {
+                (Some(approval), Some(context)) => {
                     // 検証を通った承認だけを、Native が文脈に足す。renderer の文脈は型を通すので、
                     // この欄を持ち込めない。変更記録の最後の段が authorityEvidence に写す（R1）。
                     let mut authority = serde_json::to_value(context)?;
@@ -15402,6 +15456,93 @@ mod tests {
     }
 
     #[test]
+    fn agent_event_create_appends_after_legacy_ordinals_and_replays_the_saved_ordinal() {
+        for tail in ["a000000000000", "a000000000010"] {
+            let db = test_db();
+            let project = insert_project(&db);
+            let other_project = insert_project(&db);
+            let mut legacy = empty_create(&project, "Old event");
+            legacy.ordinal = Some(tail.to_string());
+            let legacy = agent_event_create_impl(&db, legacy).expect("save supplied ordinal");
+            let legacy_id = legacy["entityId"].as_str().unwrap();
+            let mut foreign = empty_create(&other_project, "Other project");
+            foreign.ordinal = Some("b00".to_string());
+            agent_event_create_impl(&db, foreign).expect("seed other project");
+
+            let payload = empty_create(&project, "Appended event");
+            let context = renderer_agent_context(&payload.request_id, "appended-agent-event");
+            let created =
+                agent_event_create_with_authority_impl(&db, payload.clone(), Some(context.clone()))
+                    .expect("agent create");
+            let event_id = created["entityId"].as_str().unwrap();
+            let journal_id = created["undoJournalId"].as_str().unwrap();
+            let snapshot_ordinal = |id| -> String {
+                db.with_conn(|conn| {
+                    Ok(collect_event_snapshot(conn, id)?["eventData"]["ordinal"]
+                        .as_str()
+                        .unwrap()
+                        .to_string())
+                })
+                .unwrap()
+            };
+            let ordinal = snapshot_ordinal(event_id);
+            assert_eq!(ordinal, "a1");
+            assert!(ordinal.as_str() > tail);
+            assert_eq!(snapshot_ordinal(legacy_id), tail);
+            db.with_conn(|conn| {
+                let journal_ordinal: String = conn.query_row(
+                    "SELECT json_extract(after_json, '$.eventData.ordinal') FROM undo_journal WHERE id = ?1",
+                    [journal_id],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(journal_ordinal, ordinal);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                agent_event_create_with_authority_impl(&db, payload, Some(context))
+                    .expect("same request replays after tail advanced"),
+                created
+            );
+            assert_eq!(table_count(&db, "events"), 3);
+            let second = agent_event_create_impl(&db, empty_create(&project, "Second append"))
+                .expect("second append");
+            assert_eq!(
+                snapshot_ordinal(second["entityId"].as_str().unwrap()),
+                "a2"
+            );
+            agent_undo_journal_impl(&db, undo_payload(&project, journal_id, "undo")).unwrap();
+            let mut explicit = empty_create(&project, "Explicit ordinal");
+            explicit.ordinal = Some("a9".to_string());
+            agent_event_create_impl(&db, explicit).unwrap();
+            agent_undo_journal_impl(&db, undo_payload(&project, journal_id, "redo")).unwrap();
+            assert_eq!(snapshot_ordinal(event_id), ordinal);
+        }
+    }
+
+    #[test]
+    fn agent_event_create_succeeds_when_the_stored_tail_cannot_be_followed() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let mut unfollowable = empty_create(&project, "Old event");
+        unfollowable.ordinal = Some("zz".to_string());
+        agent_event_create_impl(&db, unfollowable).expect("save supplied ordinal");
+
+        let created = agent_event_create_impl(&db, empty_create(&project, "Appended event"))
+            .expect("create must not fail because of a stored key");
+        let ordinal: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT ordinal FROM events WHERE id = ?1",
+                    [created["entityId"].as_str().unwrap()],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(ordinal, "a0");
+    }
+
+    #[test]
     fn event_create_retries_return_original_result_and_conflict_on_payload_change() {
         let db = test_db();
         let project_id = insert_project(&db);
@@ -15611,7 +15752,7 @@ mod tests {
         first.surface = Some("mcp".to_string());
         first.title = Some("After".to_string());
         let request_id = "event-update-secret-retry";
-        agent_event_update_with_request_impl(&db, first.clone(), Some(request_id))
+        agent_event_update_with_request_impl(&db, first.clone(), Some(request_id), None)
             .expect("initial update without secret");
 
         let side_effect_counts = (
@@ -15620,7 +15761,7 @@ mod tests {
             table_count(&db, "undo_journal"),
         );
         first.secret = Some(true);
-        let error = agent_event_update_with_request_impl(&db, first, Some(request_id))
+        let error = agent_event_update_with_request_impl(&db, first, Some(request_id), None)
             .expect_err("secret-bearing retry must be rejected before replay lookup");
         assert_eq!(error.to_string(), SECRET_ERROR);
         assert_eq!(event_version(&db, &event_id), 2);
@@ -15659,6 +15800,7 @@ mod tests {
             &db,
             update,
             Some("mcp-secret-event-update"),
+            None,
         )
         .expect("MCP can update a secret event");
         let journal_id = updated["undoJournalId"].as_str().expect("update journal");
@@ -15691,7 +15833,7 @@ mod tests {
         update.surface = Some("mcp".to_string());
 
         let error =
-            agent_event_update_with_request_impl(&db, update, Some("mcp-empty-event-update"))
+            agent_event_update_with_request_impl(&db, update, Some("mcp-empty-event-update"), None)
                 .expect_err("MCP empty event updates must not create an ownership claim");
         assert!(error.to_string().contains("NEX_EVENT_UPDATE_NO_CHANGE"));
         assert_eq!(event_version(&db, &event_id), 1);
@@ -15779,6 +15921,31 @@ mod tests {
     }
 
     #[test]
+    fn event_update_mcp_surface_alone_does_not_grant_override() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let (event, _) = create_event(&db, &project, "Before", vec![], vec![]);
+        let mut payload = empty_update(&project, &event);
+        payload.surface = Some("mcp".into());
+        payload.title = Some("Denied".into());
+        let before = event_update_state(&db, &event);
+        for result in [
+            agent_event_update_impl(&db, payload.clone()),
+            agent_event_update_with_authority_impl(
+                &db,
+                payload,
+                renderer_agent_context("mcp-surface", "mcp-surface:event"),
+            ),
+        ] {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("NEX_FIELD_AUTHORITY_DENIED"));
+            assert_eq!(event_update_state(&db, &event), before);
+        }
+    }
+
+    #[test]
     fn event_update_legacy_date_repair_is_system_owned_and_excluded_from_approval() {
         let db = test_db();
         let project = insert_project(&db);
@@ -15814,6 +15981,7 @@ mod tests {
             payload,
             Some("repair-title"),
             Some(renderer_agent_context("repair-title", "repair-title:event")),
+            None,
             true,
         )
         .unwrap();
@@ -15872,6 +16040,7 @@ mod tests {
             payload,
             Some("approved"),
             Some(context),
+            None,
             true,
         )
         .unwrap();
@@ -15923,6 +16092,7 @@ mod tests {
             clear,
             Some("clear"),
             Some(context),
+            None,
             true,
         )
         .unwrap();
@@ -15984,6 +16154,7 @@ mod tests {
                 payload,
                 Some("approval-check"),
                 Some(context.clone()),
+                None,
                 true,
             )
             .unwrap_err();
@@ -16005,6 +16176,7 @@ mod tests {
             original,
             Some("approval-check"),
             Some(context),
+            None,
             true,
         )
         .unwrap_err()
@@ -16024,7 +16196,7 @@ mod tests {
             let write = |mut payload: AgentEventUpdatePayload, request_id: &str| {
                 if is_mcp {
                     payload.surface = Some("mcp".into());
-                    agent_event_update_with_request_impl(&db, payload, Some(request_id))
+                    agent_event_update_with_request_impl(&db, payload, Some(request_id), None)
                 } else {
                     let context = renderer_agent_context(request_id, request_id);
                     agent_event_update_with_authority_impl(&db, payload, context)
@@ -16128,14 +16300,22 @@ mod tests {
         let (update_event_id, _) = create_event(&db, &project_id, "Before", vec![], vec![]);
         let mut update = empty_update(&project_id, &update_event_id);
         update.title = Some("After".to_string());
-        let first_update =
-            agent_event_update_with_request_impl(&db, update.clone(), Some("event-update-retry"))
-                .expect("update");
+        let first_update = agent_event_update_with_request_impl(
+            &db,
+            update.clone(),
+            Some("event-update-retry"),
+            None,
+        )
+        .expect("update");
         let mut update_retry = update;
         update_retry.session_id = "session-after-restart".to_string();
-        let replay_update =
-            agent_event_update_with_request_impl(&db, update_retry, Some("event-update-retry"))
-                .expect("stale update retry");
+        let replay_update = agent_event_update_with_request_impl(
+            &db,
+            update_retry,
+            Some("event-update-retry"),
+            None,
+        )
+        .expect("stale update retry");
         assert_eq!(replay_update, first_update);
 
         let participants = AgentEventParticipantsPayload {
@@ -18316,7 +18496,7 @@ mod tests {
             patch.title = Some("after".into());
             if surface == "mcp" {
                 patch.precision = Some("exact".into());
-                agent_event_update_with_request_impl(&db, patch, Some("update")).unwrap();
+                agent_event_update_with_request_impl(&db, patch, Some("update"), None).unwrap();
             } else {
                 let mut context = renderer_agent_context("update", "event-update");
                 if surface == "manual" {
@@ -19288,8 +19468,9 @@ mod tests {
         update.surface = Some("mcp".to_string());
         update.base_version = 2;
         update.primary_codex_id = Some(requested.clone());
-        let first = agent_event_update_with_request_impl(&db, update.clone(), Some("hidden-retry"))
-            .expect("first update");
+        let first =
+            agent_event_update_with_request_impl(&db, update.clone(), Some("hidden-retry"), None)
+                .expect("first update");
         db.with_conn(|conn| {
             conn.execute(
                 "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = ?1",
@@ -19305,7 +19486,7 @@ mod tests {
         agent_event_update_impl(&db, restore)
             .expect("make a different hidden reference current before retry");
 
-        let retry = agent_event_update_with_request_impl(&db, update, Some("hidden-retry"))
+        let retry = agent_event_update_with_request_impl(&db, update, Some("hidden-retry"), None)
             .expect("successful request retry replays before the hidden-reference check");
         assert_eq!(retry, first);
         assert_eq!(event_primary_codex(&db, &event_id), Some(initial));

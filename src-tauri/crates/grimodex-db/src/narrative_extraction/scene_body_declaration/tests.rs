@@ -1065,7 +1065,7 @@ mod pending_and_indexes {
         Nir1EntityRelationRevisionCurrentRead,
     };
     use crate::narrative_extraction::nir1_entity_relation_index;
-    use crate::test_support::fresh_migrated_memory;
+    use crate::test_support::current_schema_memory;
 
     const PROJECT: &str = "default-project";
     const SCENE: &str = "nir1";
@@ -1079,7 +1079,7 @@ mod pending_and_indexes {
     /// An approved typed Revision, a published Graph Index and a Chronicle
     /// IR Index row, all clean.
     fn publish_fixture() -> Published {
-        let db = fresh_migrated_memory().unwrap();
+        let db = current_schema_memory().unwrap();
         let runtime = NirChronicleIndexRuntime::new(&db, 1);
         seed_run_and_catalog(&db).unwrap();
         // The Scene's binding row is part of the Scope authority; it must

@@ -1431,6 +1431,18 @@ impl Drop for PowerLossDurableCommitGuard<'_> {
     }
 }
 
+fn guard_for_durability(
+    conn: &Connection,
+    durability: AiAuditCommitDurability,
+) -> anyhow::Result<Option<PowerLossDurableCommitGuard<'_>>> {
+    match durability {
+        AiAuditCommitDurability::PowerLossDurable => {
+            PowerLossDurableCommitGuard::enable(conn).map(Some)
+        }
+        AiAuditCommitDurability::ConnectionDefault => Ok(None),
+    }
+}
+
 /// guard があれば戻し、戻せなければ戻し損ねの error を transaction の結果より優先して返す。
 fn finish_durable_commit<T>(
     guard: Option<PowerLossDurableCommitGuard<'_>>,
@@ -1524,12 +1536,7 @@ fn append_ai_audit_events_with_durability_and_busy(
     crate::nir1_local_audit::reject_reserved_events(events)?;
     conn.busy_timeout(busy_timeout)?;
     // BEGIN より前に作り、COMMIT／ROLLBACK の後に戻す。
-    let durable_commit = match durability {
-        AiAuditCommitDurability::PowerLossDurable => {
-            Some(PowerLossDurableCommitGuard::enable(conn)?)
-        }
-        AiAuditCommitDurability::ConnectionDefault => None,
-    };
+    let durable_commit = guard_for_durability(conn, durability)?;
     // DR-CP4-V-6: both states are read under this transaction's write lock
     // (after BEGIN IMMEDIATE, before COMMIT), so no other commit falls between
     // them. A failed read only means nothing is recorded; it never fails the
@@ -1634,13 +1641,60 @@ pub fn claim_cli_ai_audit_dispatch_for_scope(
     path_id: &str,
     expected_request_sha256: &str,
 ) -> anyhow::Result<AiAuditAppendResult> {
+    claim_ai_audit_dispatch_for_scope(
+        conn,
+        project_id,
+        execution_id,
+        operation_id,
+        parent_execution_id,
+        DispatchAuditClaim {
+            path_id,
+            label: "CLI",
+            allowed_paths: CLI_DISPATCH_PATHS,
+            event_id_prefix: "cli-dispatch-claim",
+            boundary: "before_cli_runner_start",
+            expected_request_sha256,
+            read_prepared_digest: cli_request_digest_from_prepared_payload,
+        },
+    )
+}
+
+struct DispatchAuditClaim<'a> {
+    path_id: &'a str,
+    label: &'static str,
+    allowed_paths: &'static [&'static str],
+    event_id_prefix: &'static str,
+    boundary: &'static str,
+    expected_request_sha256: &'a str,
+    read_prepared_digest: fn(&Value) -> anyhow::Result<String>,
+}
+
+fn memory_embedding_digest_from_prepared_payload(payload: &Value) -> anyhow::Result<String> {
+    Ok(payload["request"]["inputSha256"]
+        .as_str()
+        .context("request.prepared memory embedding request.inputSha256 is required")?
+        .to_string())
+}
+
+fn claim_ai_audit_dispatch_for_scope(
+    conn: &Connection,
+    project_id: Option<&str>,
+    execution_id: &str,
+    operation_id: &str,
+    parent_execution_id: Option<&str>,
+    claim: DispatchAuditClaim<'_>,
+) -> anyhow::Result<AiAuditAppendResult> {
+    let path_id = claim.path_id;
+    let expected_request_sha256 = claim.expected_request_sha256;
     anyhow::ensure!(
         project_id.is_some_and(|value| !value.trim().is_empty()),
-        "AI_AUDIT_DISPATCH_PRECONDITION_FAILED: CLI dispatch requires a projectId"
+        "AI_AUDIT_DISPATCH_PRECONDITION_FAILED: {} dispatch requires a projectId",
+        claim.label
     );
     anyhow::ensure!(
-        CLI_DISPATCH_PATHS.contains(&path_id),
-        "AI_AUDIT_DISPATCH_PRECONDITION_FAILED: CLI dispatch path is not allowed"
+        claim.allowed_paths.contains(&path_id),
+        "AI_AUDIT_DISPATCH_PRECONDITION_FAILED: {} dispatch path is not allowed",
+        claim.label
     );
     for (name, value) in [
         ("executionId", execution_id),
@@ -1692,7 +1746,8 @@ pub fn claim_cli_ai_audit_dispatch_for_scope(
         }
         anyhow::ensure!(
             !lifecycle.is_empty(),
-            "AI_AUDIT_DISPATCH_PRECONDITION_FAILED: durable CLI lifecycle is missing"
+            "AI_AUDIT_DISPATCH_PRECONDITION_FAILED: durable {} lifecycle is missing",
+            claim.label
         );
 
         let mut started = None;
@@ -1735,7 +1790,8 @@ pub fn claim_cli_ai_audit_dispatch_for_scope(
         }
         anyhow::ensure!(
             !claimed,
-            "AI_AUDIT_DISPATCH_PRECONDITION_FAILED: execution already has a CLI dispatch claim"
+            "AI_AUDIT_DISPATCH_PRECONDITION_FAILED: execution already has a {} dispatch claim",
+            claim.label
         );
         let started = started
             .context("AI_AUDIT_DISPATCH_PRECONDITION_FAILED: execution.started is not durable")?;
@@ -1745,15 +1801,17 @@ pub fn claim_cli_ai_audit_dispatch_for_scope(
             .context("AI_AUDIT_DISPATCH_PRECONDITION_FAILED: request.dispatched is not durable")?;
         anyhow::ensure!(
             started < prepared_sequence && prepared_sequence < dispatched,
-            "AI_AUDIT_DISPATCH_PRECONDITION_FAILED: CLI audit lifecycle is out of order"
+            "AI_AUDIT_DISPATCH_PRECONDITION_FAILED: {} audit lifecycle is out of order",
+            claim.label
         );
         anyhow::ensure!(
-            cli_request_digest_from_prepared_payload(&prepared_payload)? == expected_request_sha256,
-            "AI_AUDIT_DISPATCH_PRECONDITION_FAILED: CLI request digest does not match request.prepared"
+            (claim.read_prepared_digest)(&prepared_payload)? == expected_request_sha256,
+            "AI_AUDIT_DISPATCH_PRECONDITION_FAILED: {} request digest does not match request.prepared",
+            claim.label
         );
 
         let claim = AppendAiAuditEvent {
-            event_id: format!("cli-dispatch-claim:{execution_id}"),
+            event_id: format!("{}:{execution_id}", claim.event_id_prefix),
             execution_id: execution_id.to_string(),
             operation_id: operation_id.to_string(),
             parent_execution_id: parent_execution_id.map(str::to_string),
@@ -1766,7 +1824,7 @@ pub fn claim_cli_ai_audit_dispatch_for_scope(
                 "captureState": "complete",
                 "credentialsExcluded": true,
                 "claimOwner": "electron-main",
-                "dispatchBoundary": "before_cli_runner_start",
+                "dispatchBoundary": claim.boundary,
                 "providerReceiptObserved": false,
                 "requestSha256": expected_request_sha256,
             }),
@@ -2552,6 +2610,37 @@ impl Database {
         self.quarantine_on_durability_restore_failure(result)
     }
 
+    pub fn claim_memory_embedding_ai_audit_dispatch(
+        &self,
+        project_id: &str,
+        execution_id: &str,
+        operation_id: &str,
+        parent_execution_id: Option<&str>,
+        language: &str,
+        texts: &[String],
+    ) -> anyhow::Result<AiAuditAppendResult> {
+        let expected_request_sha256 = sha256_hex(serde_json::to_vec(&(language, texts))?);
+        let result = self.with_conn(|conn| {
+            claim_ai_audit_dispatch_for_scope(
+                conn,
+                Some(project_id),
+                execution_id,
+                operation_id,
+                parent_execution_id,
+                DispatchAuditClaim {
+                    path_id: "memory_embedding",
+                    label: "memory embedding",
+                    allowed_paths: &["memory_embedding"],
+                    event_id_prefix: "memory-embedding-dispatch-claim",
+                    boundary: "before_local_memory_embedding",
+                    expected_request_sha256: &expected_request_sha256,
+                    read_prepared_digest: memory_embedding_digest_from_prepared_payload,
+                },
+            )
+        });
+        self.quarantine_on_durability_restore_failure(result)
+    }
+
     pub fn validate_ai_audit_dispatch_precondition(
         &self,
         project_id: Option<&str>,
@@ -2623,6 +2712,8 @@ impl Database {
         })
     }
 }
+
+mod mastra_background;
 
 #[cfg(test)]
 mod durability_tests;

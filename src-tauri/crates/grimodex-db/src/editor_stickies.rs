@@ -105,6 +105,21 @@ fn decode_hex(value: u8) -> Option<u8> {
     }
 }
 
+pub(crate) fn encode_component(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    encoded
+}
+
 fn decode_component(value: &str) -> Result<String> {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -298,11 +313,10 @@ pub fn list(db: &Database, project_id: String, document_key: String) -> Result<V
 }
 
 pub fn create(db: &Database, payload: CreatePayload) -> Result<Entry> {
-    if let Some(id) = &payload.id {
-        require_non_empty(id, "id")?;
-    }
-    require_non_empty(&payload.project_id, "projectId")?;
-    require_non_empty(&payload.document_key, "documentKey")?;
+    db.with_conn(|conn| create_with_conn(conn, payload))
+}
+
+pub(crate) fn validate_create_content(payload: &CreatePayload) -> Result<()> {
     require_non_empty(&payload.body, "body")?;
     require_non_empty(&payload.palette_id, "paletteId")?;
     if payload.color_slot < 0 {
@@ -310,38 +324,45 @@ pub fn create(db: &Database, payload: CreatePayload) -> Result<Entry> {
     }
     require_finite(payload.inline_offset, "inlineOffset")?;
     require_finite(payload.block_offset, "blockOffset")?;
-    let owners = owners_for_document_key(&payload.document_key)?;
+    Ok(())
+}
 
-    db.with_conn(|conn| {
-        ensure_owner_in_project(conn, &payload.project_id, &owners)?;
-        let id = payload.id.unwrap_or_else(|| Uuid::new_v4().to_string());
-        Ok(conn.query_row(
-            "INSERT INTO editor_stickies (
+pub(crate) fn create_with_conn(conn: &Connection, payload: CreatePayload) -> Result<Entry> {
+    if let Some(id) = &payload.id {
+        require_non_empty(id, "id")?;
+    }
+    require_non_empty(&payload.project_id, "projectId")?;
+    require_non_empty(&payload.document_key, "documentKey")?;
+    validate_create_content(&payload)?;
+    let owners = owners_for_document_key(&payload.document_key)?;
+    ensure_owner_in_project(conn, &payload.project_id, &owners)?;
+    let id = payload.id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    Ok(conn.query_row(
+        "INSERT INTO editor_stickies (
                  id, project_id, document_key, body, palette_id, color_slot,
                  inline_offset, block_offset, z_index, version,
                  tree_node_id, codex_entry_id, phase_id, snippet_id, chronicle_event_id
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14)
              RETURNING id, project_id, document_key, body, palette_id, color_slot,
                        inline_offset, block_offset, z_index, version, created_at, updated_at",
-            params![
-                id,
-                payload.project_id,
-                payload.document_key,
-                payload.body,
-                payload.palette_id,
-                payload.color_slot,
-                payload.inline_offset,
-                payload.block_offset,
-                payload.z_index,
-                owners.tree_node_id,
-                owners.codex_entry_id,
-                owners.phase_id,
-                owners.snippet_id,
-                owners.chronicle_event_id,
-            ],
-            row_to_entry,
-        )?)
-    })
+        params![
+            id,
+            payload.project_id,
+            payload.document_key,
+            payload.body,
+            payload.palette_id,
+            payload.color_slot,
+            payload.inline_offset,
+            payload.block_offset,
+            payload.z_index,
+            owners.tree_node_id,
+            owners.codex_entry_id,
+            owners.phase_id,
+            owners.snippet_id,
+            owners.chronicle_event_id,
+        ],
+        row_to_entry,
+    )?)
 }
 
 pub fn update(db: &Database, payload: UpdatePayload) -> Result<Entry> {

@@ -156,13 +156,15 @@ struct Audit<'a> {
     backend: &'a Backend,
     context: Value,
     path: String,
+    selection: Value,
 }
 
 impl<'a> Audit<'a> {
-    fn new(backend: &'a Backend, path: &Path, role: MemoryRole) -> Self {
+    fn new(backend: &'a Backend, path: &Path, role: MemoryRole, model: &str) -> Self {
         let path = path.to_string_lossy().into_owned();
         Self {
             backend,
+            selection: json!({"provider": "anthropic", "model": model}),
             context: json!({
                 "expectedWorkspacePath": path,
                 "projectId": PROJECT,
@@ -191,13 +193,33 @@ impl<'a> Audit<'a> {
             })
             .collect();
         self.backend
-            .ai_audit_append_batch(
+            .mastra_memory_append_audit_batch(
                 self.path.clone(),
-                Some(PROJECT.into()),
+                PROJECT.into(),
                 Value::Array(events),
+                self.selection.clone(),
             )
             .await
             .map_err(|_| anyhow::anyhow!("audit append failed"))?;
+        Ok(())
+    }
+
+    // This test-only subprocess has its own temporary app data and a separately
+    // authorized local measurement. Exercise the product consent gate there.
+    async fn admit_measurement(&self) -> anyhow::Result<()> {
+        let role = self.context["pathId"]
+            .as_str()
+            .context("invalid measurement role")?
+            .to_owned();
+        let status: Value = serde_json::from_str(
+            &self
+                .backend
+                .mastra_memory_consent_status(role.clone(), self.selection.clone())
+                .await?,
+        )?;
+        self.backend
+            .mastra_memory_consent_accept(role, self.selection.clone(), status["identity"].clone())
+            .await?;
         Ok(())
     }
 
@@ -315,7 +337,8 @@ async fn execute(op: Operation, root: &Path) -> anyhow::Result<Value> {
             );
             let path = root.join("workspace");
             install_memory_workspace(&backend, &path)?;
-            let audit = Audit::new(&backend, &path, role);
+            let audit = Audit::new(&backend, &path, role, &model);
+            audit.admit_measurement().await?;
             let mut native_messages = vec![json!({"role":"system","content": system})];
             for message in messages {
                 native_messages.push(serde_json::to_value(message)?);
@@ -421,16 +444,17 @@ async fn anonymous_database_checks_both_routes_and_records_terminals_without_htt
             let path = root.join(role.path());
             let backend = backend(&root)?;
             install_memory_workspace(&backend, &path)?;
-            let audit = Audit::new(&backend, &path, role);
+            let audit = Audit::new(&backend, &path, role, "synthetic");
+            audit.admit_measurement().await?;
             let context = serde_json::from_value(audit.context.clone())?;
             ensure!(
-                super::pin_native_ai_audit_workspace(&backend.state, &context).is_err(),
+                super::pin_chat_audit_workspace(&backend.state, &context).is_err(),
                 "missing begin accepted"
             );
             audit
                 .begin(&json!({"model":"synthetic","messages":[],"requestMaxOutputTokens":1}))
                 .await?;
-            super::pin_native_ai_audit_workspace(&backend.state, &context)?;
+            super::pin_chat_audit_workspace(&backend.state, &context)?;
             let response = json!({"blocks":[]});
             audit.finish(succeeded.then_some(&response)).await?;
             let ws = active_workspace_snapshot(&backend.state.ws)?;

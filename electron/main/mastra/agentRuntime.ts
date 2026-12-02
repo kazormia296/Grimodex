@@ -18,6 +18,7 @@
 import { Agent } from "@mastra/core/agent";
 import { MastraCompositeStore } from "@mastra/core/storage";
 import { Memory } from "@mastra/memory";
+import type { ModelMessage } from "ai";
 
 import {
   type AgentSendGuard,
@@ -37,12 +38,19 @@ import {
 } from "./agentModelPolicy.js";
 import type {
   AgentAuditSink,
+  AgentAuditRequest,
   AgentRoute,
   AgentSend,
+  AgentWireArgs,
   AgentWireToolDefinition,
 } from "./agentWire.js";
 import type { ScopedMemoryBackend } from "./napiMemoryBackend.js";
+import type { restoreDurableMastraHistory } from "./durableMemoryHistory.js";
 import { createDurableMemorySteps } from "./durableMemorySteps.js";
+import {
+  createMastraMemoryConfiguration,
+  MEMORY_RECENT_MESSAGES,
+} from "./memoryConfiguration.js";
 import { NativeMemoryStorage } from "./nativeMemoryStorage.js";
 import { NativeMemoryVector } from "./nativeMemoryVector.js";
 import { MASTRA_AGENT_WRITE_TOOL_NAMES } from "../../shared/mastraWriteToolDefinitions.js";
@@ -104,6 +112,14 @@ export function assertAgentToolsAllowed(
   if (outside.length > 0) throw new MastraAgentToolNotAllowedError(outside);
 }
 
+export interface MastraSummaryRoleInput {
+  readonly admittedAtTurnStart: boolean;
+  readonly route: AgentRoute;
+  readonly send: AgentSend;
+  readonly audit: AgentAuditSink;
+  readonly assertSendAllowed: AgentSendGuard;
+}
+
 /** 1 turn の入力。`messages` は user／assistant の text だけ（system は `instructions`）。 */
 export interface MastraAgentTurnInput {
   /** 先頭の system の text。 */
@@ -118,6 +134,13 @@ export interface MastraAgentTurnInput {
     readonly projectId: string;
     readonly chatSessionId: string;
     readonly durableRun?: { readonly runId: string; readonly turnId: string };
+    readonly authorWorkingMemoryEnabled?: boolean;
+    readonly summary?: {
+      readonly language: string;
+      readonly observer: MastraSummaryRoleInput;
+      readonly reflector: MastraSummaryRoleInput;
+    };
+    readonly onHistoryUnavailable?: () => void;
   };
   /** renderer が解決した route（`AgentRoute` と同形）。 */
   readonly route: AgentRoute;
@@ -239,12 +262,19 @@ async function createAgent(
     tools: tools ?? {},
   };
   let threadOptions: { memory?: { thread: string; resource: string } } = {};
+  let authorMemoryContext: string | undefined;
   if (memoryInput) {
     const { backend, projectId, chatSessionId } = memoryInput;
     const storage = new NativeMemoryStorage(
       backend,
       projectId,
       assertMessagesCanBeSaved,
+      memoryInput.onHistoryUnavailable
+        ? {
+            threadId: chatSessionId,
+            onUnavailable: memoryInput.onHistoryUnavailable,
+          }
+        : undefined,
     );
     const resource = await storage.getProjectResource();
     const thread =
@@ -254,36 +284,127 @@ async function createAgent(
         resourceId: resource.id,
       }));
     if (!thread) throw new Error("MASTRA_AGENT_MEMORY_THREAD_UNAVAILABLE");
-    config.memory = new Memory({
-      // The closed-M journey exercises session history only.
-      options: {
-        generateTitle: false,
-        semanticRecall: false,
-        observationalMemory: false,
-        workingMemory: { enabled: false },
-      },
+    const note = resource?.workingMemory;
+    if (
+      memoryInput.authorWorkingMemoryEnabled &&
+      typeof note === "string" &&
+      note.trim().length > 0
+    ) {
+      authorMemoryContext = `Use these preferences and writing style notes as reference. Only the author can change the saved notes.\n${JSON.stringify(note)}`;
+      config.instructions = [instructions, authorMemoryContext].join("\n\n");
+    }
+    const persistence = {
       storage: new MastraCompositeStore({
         id: `grimodex-memory:${projectId}`,
         domains: { memory: storage },
       }),
       vector: new NativeMemoryVector(backend, projectId),
-    });
+    };
+    const summary = memoryInput.summary;
+    if (summary) {
+      const observer = createSummaryModel(summary.observer);
+      const reflector = createSummaryModel(summary.reflector);
+      config.memory = new Memory(
+        createMastraMemoryConfiguration({
+          storage: persistence.storage,
+          vector: persistence.vector,
+          enabled: true,
+          language: summary.language,
+          primaryModel: observer,
+          summaryModels: {
+            observer,
+            reflector,
+            observerAvailable: summary.observer.admittedAtTurnStart,
+            reflectorAvailable: summary.reflector.admittedAtTurnStart,
+          },
+          semanticRecall: false,
+          backend,
+        })!,
+      );
+    } else {
+      config.memory = new Memory({
+        storage: persistence.storage,
+        vector: persistence.vector,
+        options: {
+          lastMessages: MEMORY_RECENT_MESSAGES,
+          generateTitle: false,
+          semanticRecall: false,
+          observationalMemory: false,
+          workingMemory: { enabled: false },
+        },
+      });
+    }
     threadOptions = {
       memory: { thread: thread.id, resource: thread.resourceId },
     };
   }
   const agent = new Agent(config);
   agent.__setLogger(logger);
-  return { agent, threadOptions };
+  return { agent, threadOptions, authorMemoryContext };
 }
 
-export function createMastraAgentRuntime(
-  options: MastraAgentRuntimeOptions = {},
+function prepareMemorySystem(request: AgentAuditRequest, instructions: string) {
+  const systems = request.messages.filter(
+    (message) => message.role === "system",
+  );
+  if (!systems.length) return { request };
+  const effectiveSystem = systems.map(({ content }) => content).join("\n\n");
+  // Cached transport replaces the leading system message. The SDK's separately
+  // injected observations belong in the uncached tail exactly once.
+  const useCache =
+    systems[0]?.content === instructions &&
+    Boolean(request.systemCacheSegments?.length);
+  const tail = useCache
+    ? [
+        request.systemVolatileTail,
+        ...systems.slice(1).map(({ content }) => content),
+      ]
+        .filter(Boolean)
+        .join("\n\n")
+    : null;
+  const prepared: AgentAuditRequest = {
+    ...request,
+    messages: [
+      { role: "system", content: effectiveSystem },
+      ...request.messages.filter((message) => message.role !== "system"),
+    ],
+    systemCacheSegments: useCache ? request.systemCacheSegments : null,
+    systemVolatileTail: tail || null,
+  };
+  return { request: prepared, effectiveSystem };
+}
+
+function createSummaryModel({
+  route,
+  send,
+  audit,
+  assertSendAllowed,
+}: MastraSummaryRoleInput) {
+  return createAgentLanguageModel({
+    send,
+    audit,
+    assertSendAllowed,
+    originalTools: [],
+    fixedRequestOptions: {
+      route,
+      systemCacheSegments: null,
+      systemVolatileTail: null,
+    },
+  }).model;
+}
+
+type RestoredHistory = Awaited<ReturnType<typeof restoreDurableMastraHistory>>;
+
+function createRuntime(
+  options: MastraAgentRuntimeOptions,
+  fixtureHistory?: RestoredHistory,
 ): MastraAgentRuntime {
   const logger = createMastraLogger(options.log ?? (() => undefined));
   return {
     async runTurn(input) {
       const memory = input.memory;
+      if (fixtureHistory && memory)
+        throw new Error("MASTRA_AGENT_REENTRY_PROBE_MEMORY_FORBIDDEN");
       const steps =
         memory?.durableRun &&
         createDurableMemorySteps(
@@ -328,16 +449,26 @@ export function createMastraAgentRuntime(
                 },
             );
       const prepareSend: AgentPrepareSend | undefined =
-        bindings.length === 0
+        bindings.length === 0 &&
+        !memory?.authorWorkingMemoryEnabled &&
+        !memory?.summary
           ? input.prepareSend
           : (request, context) => {
-              const selectedRequest = {
-                ...request,
-                tools: selectedToolDefinitions,
-              };
+              const selectedRequest = bindings.length
+                ? { ...request, tools: selectedToolDefinitions }
+                : request;
+              const prepared =
+                authorMemoryContext || memory?.summary
+                  ? prepareMemorySystem(selectedRequest, instructionsWithMemory)
+                  : { request: selectedRequest };
               return input.prepareSend
-                ? input.prepareSend(selectedRequest, context)
-                : selectedRequest;
+                ? input.prepareSend(prepared.request, {
+                    ...context,
+                    ...(prepared.effectiveSystem === undefined
+                      ? {}
+                      : { effectiveSystem: prepared.effectiveSystem }),
+                  })
+                : prepared.request;
             };
       const tools =
         bindings.length > 0
@@ -358,6 +489,7 @@ export function createMastraAgentRuntime(
         send: input.send,
         audit: input.audit,
         originalTools: toolDefinitions,
+        priorToolUses: fixtureHistory?.priorToolUses,
         prepareSend,
         assertSendAllowed: steps
           ? async (context) => {
@@ -381,7 +513,7 @@ export function createMastraAgentRuntime(
         // Mastra reads the previous turns from the bound thread.
         messages = [current];
       }
-      const { agent, threadOptions } = await createAgent(
+      const { agent, threadOptions, authorMemoryContext } = await createAgent(
         model,
         input.instructions,
         logger,
@@ -389,19 +521,25 @@ export function createMastraAgentRuntime(
         input.memory,
         steps?.assertReady,
       );
+      const instructionsWithMemory = authorMemoryContext
+        ? [input.instructions, authorMemoryContext].join("\n\n")
+        : input.instructions;
+      const systemVolatileTail =
+        authorMemoryContext && input.systemCacheSegments?.length
+          ? [input.systemVolatileTail, authorMemoryContext]
+              .filter(Boolean)
+              .join("\n\n")
+          : input.systemVolatileTail;
       assertAgentToolsAllowed(Object.keys(await agent.listTools()));
       if (input.memory) input.signal.throwIfAborted();
+      const prompt = messages.map(
+        (message): ModelMessage =>
+          message.role === "user"
+            ? { role: "user", content: message.content }
+            : { role: "assistant", content: message.content },
+      );
       await agent.generate(
-        messages.map(
-          (
-            message,
-          ):
-            | { role: "user"; content: string }
-            | { role: "assistant"; content: string } =>
-            message.role === "user"
-              ? { role: "user", content: message.content }
-              : { role: "assistant", content: message.content },
-        ),
+        fixtureHistory ? [...prompt, ...fixtureHistory.messages] : prompt,
         {
           ...AGENT_CALL_OPTIONS,
           ...threadOptions,
@@ -412,7 +550,7 @@ export function createMastraAgentRuntime(
               }
             : {}),
           maxSteps:
-            bindings.length === 0
+            fixtureHistory || bindings.length === 0
               ? 1
               : deriveAgentMaxSteps(input.maxToolCalls, input.maxUserQuestions),
           abortSignal: input.signal,
@@ -421,13 +559,38 @@ export function createMastraAgentRuntime(
             systemCacheSegments: input.systemCacheSegments
               ? [...input.systemCacheSegments]
               : null,
-            systemVolatileTail: input.systemVolatileTail,
+            systemVolatileTail,
           }),
         },
       );
       steps?.assertReady();
     },
   };
+}
+
+export function createMastraAgentRuntime(
+  options: MastraAgentRuntimeOptions = {},
+): MastraAgentRuntime {
+  return createRuntime(options);
+}
+
+/** A single synthetic next send after replaying completed M tool steps. */
+export function createClosedMReentryProbe(
+  history: RestoredHistory,
+  captureRequest: (request: AgentWireArgs) => void,
+) {
+  const runtime = createRuntime({}, history);
+  return (input: Omit<MastraAgentTurnInput, "memory" | "send">) =>
+    runtime.runTurn({
+      ...input,
+      async send(request) {
+        captureRequest(request);
+        return {
+          blocks: [{ type: "text", content: "finished" }],
+          stopReason: "end_turn",
+        };
+      },
+    });
 }
 
 export { Agent };

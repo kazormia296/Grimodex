@@ -1993,6 +1993,8 @@
     }
   },
   "chat": {
+    "toolAuthorizationRequired": "このツールの実行には許可が必要です。",
+    "toolInputUnsupported": "ツールの入力形式または項目に問題があります。",
     "title": "AIチャット",
     "generating": "生成中…",
     "agentContinue": "続行",

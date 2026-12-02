@@ -9,8 +9,6 @@
 //! (`validate_principal_ownership`, `NEX_SCENE_SCOPE_CHARACTER_REFERENCED`) and
 //! only a database written with its checks or foreign keys off can hold.
 
-use std::path::Path;
-
 use anyhow::Result;
 use rusqlite::{params, Connection};
 
@@ -22,8 +20,7 @@ const NOW: &str = "2026-11-12T00:00:00.000Z";
 /// p1: characters `c1` and `c2`, a location `l1`, and eight Scenes `s1`..`s8`
 /// (every principal a reader). p2: a character `x1` and one Scene.
 fn fixture() -> Database {
-    let db = Database::new(Path::new(":memory:")).expect("open database");
-    db.migrate().expect("migrate database");
+    let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
     db.with_conn(|conn| {
         for project in ["p1", "p2"] {
             conn.execute(

@@ -312,6 +312,9 @@ describe("Scan canonical writer origin", () => {
         precision: "unknown",
       }),
     ]);
+    for (const [input] of mocks.createEvent.mock.calls) {
+      expect(input).not.toHaveProperty("ordinal");
+    }
   });
 
   it("年表にも場面にも日付が無ければ暦の起点から始める", async () => {

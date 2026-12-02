@@ -8,6 +8,7 @@ import type { SceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { markEnd, markStart } from "@/lib/perfLog";
+import { readStoredBody } from "../readStoredBody";
 import type { EditorDocumentIdentity, LoadedEditorDocument } from "../types";
 
 export interface CodexDocumentLoadServices {
@@ -45,13 +46,6 @@ const defaultCodexDocumentLoadServices: CodexDocumentLoadServices = {
   getPhasesForEntry: (id) => usePhaseStore.getState().phasesByEntry[id] ?? [],
   getCurrentProjectId,
 };
-
-function parseCodexContent(
-  raw: string | null | undefined,
-): Record<string, unknown> | "" {
-  if (!raw || raw === "{}") return "";
-  return JSON.parse(raw) as Record<string, unknown>;
-}
 
 export async function loadCodexDocument(
   binding: Extract<EditorDocumentIdentity, { kind: "codex" }>,
@@ -120,7 +114,7 @@ export async function loadCodexDocument(
 
   const rawContent = phaseContentOverride ?? entry.content ?? null;
   markStart("sceneLoad.parseContent.codex");
-  const content = parseCodexContent(rawContent);
+  const content = readStoredBody(rawContent);
   markEnd("sceneLoad.parseContent.codex");
 
   return {

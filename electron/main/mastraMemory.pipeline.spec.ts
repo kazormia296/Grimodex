@@ -1,6 +1,8 @@
+import { deferred } from "../test-fixtures/deferred.js";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
+import { DatabaseSync } from "node:sqlite";
 import os from "node:os";
 import path from "node:path";
 
@@ -14,6 +16,7 @@ import {
   vi,
 } from "vitest";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
+import { finalizeTurnPayload } from "../shared/turnPayloadFinalizer.js";
 import type {
   NapiMemoryBackendLike,
   NapiMemoryVectorBackendLike,
@@ -35,7 +38,7 @@ import {
   AGENT_CALL_OPTIONS,
   AGENT_NO_RETRY_CONFIG,
 } from "./mastra/agentModelPolicy.js";
-import type { AgentWireMessage } from "./mastra/agentWire.js";
+import type { AgentWireArgs, AgentWireMessage } from "./mastra/agentWire.js";
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -105,7 +108,7 @@ afterEach(async () => {
   workspaceRoot = undefined;
 });
 
-async function openSampleWorkspace() {
+async function openSampleWorkspace(withMemoryOwner = false) {
   const root = mkdtempSync(path.join(os.tmpdir(), "grimodex-mp8b-native-"));
   workspaceRoot = root;
   const appData = path.join(realpathSync(root), "app-data");
@@ -115,6 +118,22 @@ async function openSampleWorkspace() {
   const { registerIpcRouter } = await import("./ipc.js");
   const { IPC } = await import("../shared/ipcContract.js");
   const gate = await createProfileEgressGate(backend as NapiBackendLike);
+  const memoryOwner = withMemoryOwner
+    ? new MemoryRuntimeOwner(backend)
+    : undefined;
+  const { createMastraTurnOwner } = await import("./mastraTurnOwner.js");
+  const turnOwner =
+    memoryOwner &&
+    createMastraTurnOwner({
+      open: false,
+      backend,
+      memoryOwner,
+      profile: gate,
+      appVersion: "test",
+      loadRuntime: async () => {
+        throw new Error("closed test gate");
+      },
+    });
   registerIpcRouter(
     backend as NapiBackendLike,
     {} as never,
@@ -122,6 +141,14 @@ async function openSampleWorkspace() {
     undefined,
     { active: false } as never,
     gate,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    turnOwner,
   );
   const handler = mocks.handlers.get(IPC.invoke) as (
     event: unknown,
@@ -142,10 +169,209 @@ async function openSampleWorkspace() {
       '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}',
   });
   await route("open_workspace", { path: seeded.path });
-  return { backend, projectId: seeded.projectId as string };
+  const scope = {
+    expectedWorkspacePath: seeded.path as string,
+    projectId: seeded.projectId as string,
+  };
+  return {
+    backend,
+    projectId: scope.projectId,
+    workspacePath: scope.expectedWorkspacePath,
+    scope,
+    route,
+    gate,
+    memoryOwner,
+  };
+}
+
+async function syntheticSummaryEngine(
+  backend: NativeBackendInstance,
+  storage: NativeMemoryStorage,
+  reply: (prompt: string) => Promise<string>,
+) {
+  const { Memory } = await import("@mastra/memory");
+  const { MastraCompositeStore } = await import("@mastra/core/storage");
+  const { createMastraMemoryConfiguration } =
+    await import("./mastra/memoryConfiguration.js");
+  const { MockLanguageModelV3, convertArrayToReadableStream } =
+    await import("ai/test");
+  const model = new MockLanguageModelV3({
+    doStream: async ({ prompt }) => {
+      const summary = await reply(JSON.stringify(prompt));
+      return {
+        stream: convertArrayToReadableStream([
+          { type: "text-start", id: "reply" },
+          {
+            type: "text-delta",
+            id: "reply",
+            delta: "<observations>\n" + summary + "\n</observations>",
+          },
+          { type: "text-end", id: "reply" },
+          {
+            type: "finish",
+            finishReason: { unified: "stop", raw: "end_turn" },
+            usage: {
+              inputTokens: {
+                total: 20,
+                noCache: 20,
+                cacheRead: 0,
+                cacheWrite: 0,
+              },
+              outputTokens: { total: 7, text: 7, reasoning: 0 },
+            },
+          },
+        ]),
+      };
+    },
+  });
+  const config = createMastraMemoryConfiguration({
+    enabled: true,
+    language: "en",
+    primaryModel: model,
+    storage: new MastraCompositeStore({
+      id: "test",
+      domains: { memory: storage },
+    }),
+    vector: false,
+    backend,
+  })!;
+  config.options = { ...config.options, semanticRecall: false };
+  const om = await new Memory(config).omEngine;
+  if (!om) throw new Error("Expected observational memory");
+  return { om, model };
 }
 
 describe("Mastra memory adapters against the real Native addon", () => {
+  it("returns the requested neighbours and history page within their thread", async () => {
+    const { backend, projectId } = await openSampleWorkspace();
+    const native = new NativeMemoryStorage(backend, projectId);
+    const { InMemoryDB, InMemoryMemory } = await import("@mastra/core/storage");
+    const sdk = new InMemoryMemory({ db: new InMemoryDB() });
+    const threadId = "range-thread";
+    const resourceId = "range-resource";
+    const createdAt = new Date("2026-11-29T00:00:00.000Z");
+    for (const store of [native, sdk]) {
+      await store.saveResource({
+        resource: { id: resourceId, createdAt, updatedAt: createdAt },
+      });
+      for (const id of [threadId, "range-other-thread"]) {
+        await store.saveThread({
+          thread: {
+            id,
+            title: id,
+            resourceId,
+            createdAt,
+            updatedAt: createdAt,
+          },
+        });
+      }
+      await store.saveMessages({
+        messages: ["a", "b", "other", "c", "d", "e", "f"].map((id, i) => ({
+          id,
+          threadId: id === "other" ? "range-other-thread" : threadId,
+          resourceId,
+          role: "assistant",
+          createdAt: new Date(createdAt.getTime() + i * 1000),
+          content: {
+            format: 2,
+            parts: [{ type: "text", text: id }],
+            metadata: { picked: id === "f" },
+          },
+        })),
+      });
+    }
+    const aroundB = {
+      id: "b",
+      threadId,
+      withPreviousMessages: 1,
+      withNextMessages: 1,
+    };
+    async function compare(
+      options: Omit<
+        Parameters<typeof native.listMessages>[0],
+        "threadId" | "resourceId"
+      >,
+      ids: string[],
+    ) {
+      const request = { threadId, resourceId, ...options };
+      const [result, expected] = await Promise.all([
+        native.listMessages(request),
+        sdk.listMessages(request),
+      ]);
+      expect(result.messages.map((m) => m.id)).toEqual(ids);
+      expect(result).toMatchObject({
+        messages: expected.messages.map((m) => ({
+          id: m.id,
+          threadId: m.threadId,
+          content: m.content,
+        })),
+        total: expected.total,
+        page: expected.page,
+        perPage: expected.perPage,
+        hasMore: expected.hasMore,
+      });
+    }
+    await compare({}, ["a", "b", "c", "d", "e", "f"]);
+    await compare({ perPage: 2, page: 1 }, ["c", "d"]);
+    await compare(
+      {
+        perPage: 0,
+        include: [aroundB, { ...aroundB, id: "c" }, { id: "missing" }],
+      },
+      ["a", "b", "c", "d"],
+    );
+    await compare(
+      {
+        perPage: 0,
+        include: [
+          { id: "a", withPreviousMessages: 99 },
+          { id: "f", withNextMessages: 99 },
+        ],
+      },
+      ["a", "f"],
+    );
+    await compare(
+      {
+        perPage: 1,
+        page: 1,
+        orderBy: { field: "createdAt", direction: "DESC" },
+        include: [aroundB],
+      },
+      ["e", "c", "b", "a"],
+    );
+    for (const filter of [undefined, { metadata: {} }]) {
+      await compare(
+        {
+          perPage: 1,
+          filter,
+          include: [
+            { id: "c", withPreviousMessages: 99, withNextMessages: 99 },
+          ],
+        },
+        ["a", "b", "c", "d", "e", "f"],
+      );
+    }
+    await compare(
+      {
+        perPage: 1,
+        filter: { metadata: { picked: true } },
+        include: [aroundB],
+      },
+      ["a", "b", "c", "f"],
+    );
+    // An include can add neighbours only from a thread named in the request.
+    const foreign = await native.listMessages({
+      threadId,
+      resourceId,
+      perPage: 0,
+      include: [
+        { ...aroundB, id: "other", threadId: "range-other-thread" },
+        { ...aroundB, threadId: "range-other-thread" },
+      ],
+    });
+    expect(foreign).toMatchObject({ messages: [], total: 0, hasMore: false });
+  });
+
   it("pages Native threads through the SDK without advertising observation history search", async () => {
     const ws = await openSampleWorkspace();
     const { AgentController } = await import("@mastra/core/agent-controller");
@@ -269,6 +495,650 @@ describe("Mastra memory adapters against the real Native addon", () => {
     expect(model.doStreamCalls).toEqual([]);
   });
 
+  it.each([false, true])(
+    "includes stored author and observation context once in the primary request (cached=%s)",
+    async (cached) => {
+      const ws = await openSampleWorkspace();
+      const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+      const now = new Date();
+      const resourceId = "memory-context-resource";
+      const chatSessionId = "memory-context-thread";
+      const observation = "The silver telescope is locked in the west gallery.";
+      const preference = "Use short paragraphs and a restrained voice.";
+      const instructions = "Respond to the author.";
+      await storage.saveResource({
+        resource: {
+          id: resourceId,
+          workingMemory: preference,
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+      await storage.saveThread({
+        thread: {
+          id: chatSessionId,
+          resourceId,
+          title: "Notes",
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+      const initial = await storage.initializeObservationalMemory({
+        threadId: chatSessionId,
+        resourceId,
+        scope: "thread",
+        config: {},
+      });
+      await storage.insertObservationalMemoryRecord({
+        ...initial,
+        id: "stored-observation",
+        activeObservations: `- ${observation}`,
+        observationTokenCount: 14,
+        updatedAt: new Date(initial.updatedAt.getTime() + 1000),
+      });
+
+      const { createMastraAgentRuntime } =
+        await import("./mastra/agentRuntime.js");
+      const route = {
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+        apiVariant: null,
+        endpointId: null,
+        expectedOllamaEndpoint: null,
+        thinking: null,
+        effort: null,
+        reasoningEnabled: null,
+        reasoningEffort: null,
+        webSearch: null,
+      } satisfies MastraAgentTurnInput["route"];
+      const audit = createRecordingAudit({
+        expectedWorkspacePath: "/fixture",
+        projectId: ws.projectId,
+        operationId: chatSessionId,
+        parentExecutionId: null,
+        pathId: "fixture",
+      });
+      const summarySend = vi.fn(async () => {
+        throw new Error("stored context should not require summary generation");
+      });
+      const summaryRole = {
+        admittedAtTurnStart: true,
+        route,
+        audit,
+        send: summarySend,
+        assertSendAllowed: () => undefined,
+      };
+      const requests: AgentWireArgs[] = [];
+      const owner = new MemoryRuntimeOwner(ws.backend);
+      await owner.withTurn(
+        () => undefined,
+        (backend) =>
+          createMastraAgentRuntime().runTurn({
+            instructions,
+            messages: [{ role: "user", content: "Where is it?" }],
+            memory: {
+              backend,
+              projectId: ws.projectId,
+              chatSessionId,
+              authorWorkingMemoryEnabled: true,
+              summary: {
+                language: "en",
+                observer: summaryRole,
+                reflector: summaryRole,
+              },
+            },
+            route,
+            systemCacheSegments: cached ? [instructions] : null,
+            systemVolatileTail: null,
+            signal: new AbortController().signal,
+            audit,
+            prepareSend(request, context) {
+              const system = {
+                fallback: context.effectiveSystem ?? "",
+                cacheSegments: request.systemCacheSegments ?? undefined,
+                volatileTail: request.systemVolatileTail ?? undefined,
+              };
+              const payload = {
+                route: {
+                  surface: "agent" as const,
+                  provider: "anthropic" as const,
+                  model: route.model,
+                  apiVariant: null,
+                  toolProtocol: "native" as const,
+                  contextWindow: 10_000,
+                  wireOutputTokens: 1,
+                },
+                system,
+                messages: request.messages,
+              };
+              const count = (text: string) => text.length;
+              const result = finalizeTurnPayload(payload, count);
+              expect(result.usage.systemTokens).toBeGreaterThan(
+                instructions.length + preference.length + observation.length,
+              );
+              const withoutObservation = finalizeTurnPayload(
+                {
+                  ...payload,
+                  system: {
+                    ...system,
+                    fallback: system.fallback.replace(observation, ""),
+                    volatileTail: system.volatileTail?.replace(observation, ""),
+                  },
+                },
+                count,
+              );
+              expect(() =>
+                finalizeTurnPayload(
+                  {
+                    ...payload,
+                    route: {
+                      ...payload.route,
+                      contextWindow:
+                        withoutObservation.usage.reservedTotalTokens,
+                    },
+                  },
+                  count,
+                ),
+              ).toThrow(/context window exceeded/);
+              return {
+                ...request,
+                systemCacheSegments:
+                  result.transport.systemCacheSegments ?? null,
+                systemVolatileTail: result.transport.systemVolatileTail ?? null,
+              };
+            },
+            async send(request) {
+              requests.push(request);
+              return {
+                blocks: [{ type: "text", content: "A synthetic reply." }],
+                stopReason: "end_turn",
+              };
+            },
+          }),
+      );
+      expect(summarySend).not.toHaveBeenCalled();
+      expect(requests).toHaveLength(1);
+      const sent = requests[0]!;
+      const systemMessages = sent.messages.filter(
+        (message) => message.role === "system",
+      );
+      expect(systemMessages).toHaveLength(1);
+      expect(Boolean(sent.systemCacheSegments)).toBe(cached);
+      const delivered = cached
+        ? sent.systemVolatileTail!
+        : systemMessages[0]!.content;
+      expect(delivered.split(preference)).toHaveLength(2);
+      expect(delivered.split(observation)).toHaveLength(2);
+    },
+  );
+
+  const resetActions = ["message deletion", "manual clear"] as const;
+  async function checkNextTurn(action: (typeof resetActions)[number]) {
+    const ws = await openSampleWorkspace();
+    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const threadId = "purged-observation-thread";
+    const resourceId = "purged-observation-resource";
+    const now = new Date("2026-01-01T00:00:00.000Z");
+    const survivingText = "Keep the chapter outline for the next reply.";
+    const draftText = "An earlier draft in the same conversation.";
+    const staleSummary = "An observation based on the removed draft.";
+    await storage.saveResource({
+      resource: { id: resourceId, createdAt: now, updatedAt: now },
+    });
+    await storage.saveThread({
+      thread: {
+        id: threadId,
+        resourceId,
+        title: "Notes",
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    await storage.saveMessages({
+      messages: [
+        {
+          id: "deleted-draft",
+          threadId,
+          resourceId,
+          role: "user",
+          createdAt: now,
+          content: { format: 2, parts: [{ type: "text", text: draftText }] },
+        },
+        {
+          id: "surviving-outline",
+          threadId,
+          resourceId,
+          role: "assistant",
+          createdAt: new Date(now.getTime() + 1000),
+          content: {
+            format: 2,
+            parts: [
+              { type: "text", text: survivingText },
+              {
+                type: "data-om-observation-end",
+                data: { operationType: "observation", cycleId: "old-cycle" },
+              },
+            ],
+          },
+        },
+      ],
+    });
+    const initial = await storage.initializeObservationalMemory({
+      threadId,
+      resourceId,
+      scope: "thread",
+      config: {},
+    });
+    await storage.insertObservationalMemoryRecord({
+      ...initial,
+      id: "obsolete-observation",
+      activeObservations: staleSummary,
+      lastObservedAt: new Date(now.getTime() + 1000),
+      observationTokenCount: 10,
+      observedMessageIds: ["deleted-draft", "surviving-outline"],
+    });
+    const readOutline = async () =>
+      (await storage.listMessagesById({ messageIds: ["surviving-outline"] }))
+        .messages[0]?.content.parts;
+    expect(await readOutline()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: "data-om-observation-end" }),
+      ]),
+    );
+    if (action === "message deletion") {
+      await ws.route("chat_messages_delete", {
+        payload: {
+          ...ws.scope,
+          sessionId: threadId,
+          messageIds: ["deleted-draft"],
+        },
+      });
+    } else {
+      await ws.route("author_memory_observations_clear", {
+        ...ws.scope,
+        threadId,
+      });
+    }
+    expect(
+      await storage.getObservationalMemoryHistory(threadId, resourceId),
+    ).toEqual([]);
+    expect(await readOutline()).toEqual([
+      { type: "text", text: survivingText },
+    ]);
+
+    const { createMastraAgentRuntime } =
+      await import("./mastra/agentRuntime.js");
+    const route: MastraAgentTurnInput["route"] = {
+      provider: "anthropic",
+      model: "fixture-model",
+      apiVariant: null,
+      endpointId: null,
+      expectedOllamaEndpoint: null,
+      thinking: null,
+      effort: null,
+      reasoningEnabled: null,
+      reasoningEffort: null,
+      webSearch: null,
+    };
+    const audit = createRecordingAudit({
+      expectedWorkspacePath: ws.workspacePath,
+      projectId: ws.projectId,
+      operationId: threadId,
+      parentExecutionId: null,
+      pathId: "fixture",
+    });
+    const summarySend = vi.fn(async () => {
+      throw new Error("unexpected observation call");
+    });
+    const summaryRole = {
+      admittedAtTurnStart: true,
+      route,
+      audit,
+      send: summarySend,
+      assertSendAllowed: () => undefined,
+    };
+    const sent: AgentWireArgs[] = [];
+    const owner = new MemoryRuntimeOwner(ws.backend);
+    await owner.withTurn(
+      () => undefined,
+      (backend) =>
+        createMastraAgentRuntime().runTurn({
+          instructions: "Continue the conversation.",
+          messages: [{ role: "user", content: "Continue the outline." }],
+          memory: {
+            backend,
+            projectId: ws.projectId,
+            chatSessionId: threadId,
+            summary: {
+              language: "en",
+              observer: summaryRole,
+              reflector: summaryRole,
+            },
+          },
+          route,
+          systemCacheSegments: null,
+          systemVolatileTail: null,
+          signal: new AbortController().signal,
+          audit,
+          send: async (request) => {
+            sent.push(request);
+            return {
+              blocks: [{ type: "text", content: "I will continue it." }],
+              stopReason: "end_turn",
+            };
+          },
+        }),
+    );
+    expect(sent).toHaveLength(1);
+    const prompt = JSON.stringify(sent[0].messages);
+    expect(prompt).toContain(survivingText);
+    if (action === "message deletion") expect(prompt).not.toContain(draftText);
+    else expect(prompt).toContain(draftText);
+    expect(prompt).not.toContain(staleSummary);
+    expect(summarySend).not.toHaveBeenCalled();
+  }
+  it.each(resetActions)("the next turn sees history after %s", checkNextTurn);
+
+  it("round-trips project settings and handwritten notes through the real IPC router", async () => {
+    const { route, backend, scope } = await openSampleWorkspace();
+    const { getAuthorMemorySettings } =
+      await import("./mastra/authorMemorySettings.js");
+    const { DEFAULT_AUTHOR_MEMORY_SETTINGS: defaults } =
+      await import("../shared/authorMemorySettings.js");
+    expect(await route("author_memory_settings_get", scope)).toEqual(defaults);
+    await Promise.all([
+      route("author_memory_setting_set", {
+        ...scope,
+        change: { key: "workingMemory", value: true },
+      }),
+      route("author_memory_setting_set", {
+        ...scope,
+        change: { key: "memoryModel", value: "author-selected-id" },
+      }),
+    ]);
+    const persisted = {
+      ...defaults,
+      workingMemory: true,
+      memoryModel: "author-selected-id",
+    };
+    expect(
+      await getAuthorMemorySettings(
+        backend,
+        scope.expectedWorkspacePath,
+        scope.projectId,
+      ),
+    ).toEqual(persisted);
+    await expect(
+      route("author_memory_setting_set", {
+        ...scope,
+        expectedWorkspacePath: path.dirname(scope.expectedWorkspacePath),
+        change: { key: "semanticRecall", value: true },
+      }),
+    ).rejects.toThrow("AUTHOR_MEMORY_WORKSPACE_CHANGED");
+    expect(await route("author_memory_settings_get", scope)).toEqual(persisted);
+    await expect(
+      route("author_memory_note_set", {
+        ...scope,
+        projectId: "missing",
+        note: "unused",
+      }),
+    ).rejects.toThrow("scope-mismatch");
+    const storage = new NativeMemoryStorage(backend, scope.projectId);
+    expect(await storage.getProjectResource()).toBeNull();
+    await route("author_memory_note_set", { ...scope, note: null });
+    expect(await storage.getProjectResource()).toBeNull();
+    expect(await route("author_memory_note_get", scope)).toBeNull();
+    const note = " 改行を残す\n作者の手書きメモ。 ";
+    await route("author_memory_note_set", { ...scope, note });
+    const created = await storage.getProjectResource();
+    expect(created?.workingMemory).toBe(note);
+    await storage.updateResource({
+      resourceId: created!.id,
+      metadata: { other: true },
+    });
+    await route("author_memory_note_set", { ...scope, note: "修正したメモ" });
+    expect(await route("author_memory_note_get", scope)).toBe("修正したメモ");
+    await route("author_memory_setting_set", {
+      ...scope,
+      change: { key: "workingMemory", value: false },
+    });
+    expect(await route("author_memory_note_get", scope)).toBe("修正したメモ");
+    await route("author_memory_note_set", { ...scope, note: null });
+    expect(await route("author_memory_note_get", scope)).toBeNull();
+    expect(await storage.getProjectResource()).toMatchObject({
+      id: created!.id,
+      metadata: { other: true },
+    });
+    expect(
+      await route("author_memory_setting_set", {
+        ...scope,
+        change: { key: "memoryModel", value: "" },
+      }),
+    ).toEqual(defaults);
+  });
+
+  it("denies every author command through the restricted Main router and Native backend", async () => {
+    const { backend, gate, route, scope } = await openSampleWorkspace();
+    const { activateThroughMain } =
+      await import("./profileActivation.test.support.js");
+    await route("author_memory_note_set", {
+      ...scope,
+      note: "retained author note",
+    });
+    expect(await activateThroughMain(backend, gate)).toEqual({
+      status: "activated",
+    });
+    for (const [command, args] of [
+      ["author_memory_settings_get", scope],
+      [
+        "author_memory_setting_set",
+        { ...scope, change: { key: "workingMemory", value: true } },
+      ],
+      ["author_memory_note_get", scope],
+      ["author_memory_note_set", { ...scope, note: null }],
+      ["author_memory_observations_clear", { ...scope, threadId: "unused" }],
+    ] as const) {
+      await expect(route(command, args)).rejects.toThrow(
+        "D2A_EGRESS_DENIED: plaintext-publication",
+      );
+    }
+    await expect(
+      backend.authorMemoryNoteGet!(
+        scope.expectedWorkspacePath,
+        scope.projectId,
+      ),
+    ).rejects.toThrow("D2A_EGRESS_DENIED");
+    await expect(
+      backend.authorMemoryNoteSet!(
+        scope.expectedWorkspacePath,
+        scope.projectId,
+        null,
+      ),
+    ).rejects.toThrow("D2A_EGRESS_DENIED");
+  });
+
+  it("manually clears every generation and SDK cursor for just the selected conversation", async () => {
+    const { route, backend, scope, memoryOwner } =
+      await openSampleWorkspace(true);
+    const storage = new NativeMemoryStorage(backend, scope.projectId);
+    const resourceId = "existing-resource";
+    const now = new Date();
+    await storage.saveResource({
+      resource: {
+        id: resourceId,
+        createdAt: now,
+        updatedAt: now,
+        metadata: { legacy: 1 },
+      },
+    });
+    await route("author_memory_note_set", { ...scope, note: "作者のメモ" });
+    expect(await storage.getProjectResource()).toMatchObject({
+      id: resourceId,
+      workingMemory: "作者のメモ",
+      metadata: { legacy: 1 },
+    });
+    const metadata = {
+      keep: 2,
+      mastra: {
+        sibling: true,
+        om: { extracted: { currentTask: "合成の観測" } },
+      },
+    };
+    for (const threadId of ["chosen", "peer"]) {
+      await storage.saveThread({
+        thread: {
+          id: threadId,
+          resourceId,
+          title: threadId,
+          createdAt: now,
+          updatedAt: now,
+          metadata,
+        },
+      });
+      const initial = await storage.initializeObservationalMemory({
+        scope: "thread",
+        threadId,
+        resourceId,
+        config: {},
+      });
+      await storage.insertObservationalMemoryRecord({
+        ...initial,
+        id: `${threadId}-reflection`,
+        originType: "reflection",
+        generationCount: 1,
+      });
+      expect(
+        await storage.getObservationalMemoryHistory(threadId, resourceId),
+      ).toHaveLength(2);
+    }
+    const otherProject = "other-project";
+    await backend.projectCreate!({
+      projectId: otherProject,
+      requestId: "p",
+      sessionId: "p",
+      eventUid: "pe",
+      origin: "human",
+      title: "Other",
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    });
+    await expect(
+      route("author_memory_observations_clear", {
+        ...scope,
+        projectId: otherProject,
+        threadId: "chosen",
+      }),
+    ).rejects.toThrow("scope-mismatch");
+    await expect(
+      route("author_memory_observations_clear", {
+        ...scope,
+        threadId: "nir1-local-test",
+      }),
+    ).rejects.toThrow("scope-mismatch");
+    expect(
+      await storage.getObservationalMemoryHistory("chosen", resourceId),
+    ).toHaveLength(2);
+    // The SDK writes its thread cursor in a later await after saving observations.
+    // Hold that boundary with the real scoped storage and the real SQLite update.
+    const thread = {
+      threadId: "chosen",
+      projectId: scope.projectId,
+      workspaceId: scope.expectedWorkspacePath,
+    };
+    const cursorRead = deferred<void>();
+    const resumeUpdate = deferred<void>();
+    const lateCursor = {
+      ...metadata,
+      mastra: {
+        ...metadata.mastra,
+        om: {
+          ...metadata.mastra.om,
+          lastObservedMessageCursor: {
+            createdAt: now.toISOString(),
+            id: "late-sdk-cursor",
+          },
+        },
+      },
+    };
+    const turn = memoryOwner!.withTurn(
+      () => {},
+      async (scoped) => {
+        const sdkStorage = new NativeMemoryStorage(scoped, scope.projectId);
+        const observed = await sdkStorage.getThreadById({
+          threadId: thread.threadId,
+          resourceId,
+        });
+        expect(observed?.metadata).toEqual(metadata);
+        cursorRead.resolve();
+        await resumeUpdate.promise;
+        await sdkStorage.patchThread({
+          id: thread.threadId,
+          metadata: lateCursor,
+        });
+        return sdkStorage;
+      },
+      () => true,
+      thread,
+    );
+    await Promise.race([cursorRead.promise, turn]);
+    try {
+      // Native accepts this spelling of the current workspace; the Main lock
+      // uses its issued workspace binding and therefore covers aliases too.
+      await expect(
+        route("author_memory_observations_clear", {
+          ...scope,
+          expectedWorkspacePath: scope.expectedWorkspacePath + "/.",
+          threadId: thread.threadId,
+        }),
+      ).rejects.toThrow("MEMORY_ADMISSION_CLOSED");
+      await expect(
+        route("author_memory_observations_clear", {
+          ...scope,
+          threadId: "missing-peer",
+        }),
+      ).rejects.toThrow("scope-mismatch");
+    } finally {
+      resumeUpdate.resolve();
+    }
+    const oldStorage = await turn;
+    expect(
+      (await storage.getThreadById({ threadId: thread.threadId, resourceId }))
+        ?.metadata,
+    ).toEqual(lateCursor);
+    await route("author_memory_observations_clear", {
+      ...scope,
+      expectedWorkspacePath: scope.expectedWorkspacePath + "/.",
+      threadId: "chosen",
+    });
+    await route("author_memory_observations_clear", {
+      ...scope,
+      threadId: "chosen",
+    });
+    await expect(
+      oldStorage.patchThread({ id: thread.threadId, metadata: lateCursor }),
+    ).rejects.toThrow("ADAPTER_CLOSED");
+    expect(
+      await storage.getObservationalMemoryHistory("chosen", resourceId),
+    ).toEqual([]);
+    expect(
+      await storage.getObservationalMemoryHistory("peer", resourceId),
+    ).toHaveLength(2);
+    expect(
+      (await storage.getThreadById({ threadId: "chosen", resourceId }))
+        ?.metadata,
+    ).toEqual({ keep: 2, mastra: { sibling: true } });
+    expect(
+      (await storage.getThreadById({ threadId: "peer", resourceId }))?.metadata,
+    ).toEqual(metadata);
+    expect(await route("author_memory_note_get", scope)).toBe("作者のメモ");
+    expect(
+      await route("author_memory_note_get", {
+        ...scope,
+        projectId: otherProject,
+      }),
+    ).toBeNull();
+  });
+
   it("reloads only the bound session across two runTurn calls through the closed-M journey seam", async () => {
     const ws = await openSampleWorkspace();
     const memoryOwner = new MemoryRuntimeOwner(ws.backend);
@@ -312,6 +1182,7 @@ describe("Mastra memory adapters against the real Native addon", () => {
       messages: MastraAgentTurnInput["messages"],
       reply: string,
       signal = new AbortController().signal,
+      onHistoryUnavailable?: () => void,
     ) {
       // A fresh runtime for each call makes SQLite the only source of earlier turns.
       const input: MastraAgentTurnInput = {
@@ -352,7 +1223,12 @@ describe("Mastra memory adapters against the real Native addon", () => {
         (backend) =>
           createMastraAgentRuntime().runTurn({
             ...input,
-            memory: { backend, projectId, chatSessionId },
+            memory: {
+              backend,
+              projectId,
+              chatSessionId,
+              onHistoryUnavailable,
+            },
           }),
       );
     }
@@ -442,6 +1318,221 @@ describe("Mastra memory adapters against the real Native addon", () => {
         })
       ).messages,
     ).toEqual(messages);
+
+    // SQLite can store a BLOB in this legacy column. The scoped message read
+    // rejects when it encounters the row while loading history as text.
+    const fixtureDb = new DatabaseSync(
+      path.join(ws.workspacePath, "grimodex.db"),
+    );
+    const onHistoryUnavailable = vi.fn();
+    try {
+      fixtureDb
+        .prepare(
+          "UPDATE chat_messages SET created_at=CAST(created_at AS BLOB) WHERE id=?",
+        )
+        .run(messages[0]!.id);
+      await run(
+        ws.projectId,
+        "journey",
+        [user("renderer history"), user("current")],
+        "saved",
+        undefined,
+        onHistoryUnavailable,
+      );
+      expect(requests.at(-1)).toEqual([system, user("current")]);
+      expect(onHistoryUnavailable).toHaveBeenCalledExactlyOnceWith();
+      await expect(
+        run(
+          ws.projectId,
+          "other-project-thread",
+          [user("must not send")],
+          "unreachable",
+          undefined,
+          onHistoryUnavailable,
+        ),
+      ).rejects.toThrow("MASTRA_AGENT_MEMORY_THREAD_UNAVAILABLE");
+      expect(requests).toHaveLength(5);
+      expect(onHistoryUnavailable).toHaveBeenCalledTimes(1);
+      fixtureDb
+        .prepare(
+          "UPDATE chat_messages SET created_at=CAST(created_at AS TEXT) WHERE id=?",
+        )
+        .run(messages[0]!.id);
+      const after = await first.storage.listMessages({
+        threadId: "journey",
+        resourceId: first.resourceId,
+        perPage: false,
+      });
+      expect(after.messages.map((row) => row.content.content)).toEqual([
+        "first",
+        "one",
+        "second",
+        "two",
+        "current",
+        "saved",
+      ]);
+
+      // The SDK's recent-message window holds ten messages. An older broken
+      // body is never loaded and cannot suppress the intact recent history.
+      const recent = Array.from({ length: 10 }, (_, i) => ({
+        id: `peer-recent-${i}`,
+        threadId: "peer",
+        role: i % 2 === 0 ? ("user" as const) : ("assistant" as const),
+        createdAt: new Date(Date.UTC(2021, 0, 1, 0, 0, i)),
+        content: {
+          format: 2 as const,
+          parts: [{ type: "text" as const, text: `recent ${i}` }],
+        },
+      }));
+      fixtureDb
+        .prepare("UPDATE chat_messages SET created_at=? WHERE session_id=?")
+        .run("2020-01-01T00:00:00.000Z", "peer");
+      const older = await first.storage.listMessages({
+        threadId: "peer",
+        resourceId: first.resourceId,
+      });
+      await first.storage.saveMessages({ messages: recent });
+      fixtureDb
+        .prepare(
+          "UPDATE chat_messages SET content=CAST(content AS BLOB) WHERE id=?",
+        )
+        .run(older.messages[0]!.id);
+      await run(
+        ws.projectId,
+        "peer",
+        [user("next")],
+        "done",
+        undefined,
+        onHistoryUnavailable,
+      );
+      expect(requests.at(-1)).toEqual([
+        system,
+        ...recent.map((row) => ({
+          role: row.role,
+          content: row.content.parts[0]!.text,
+        })),
+        user("next"),
+      ]);
+      expect(onHistoryUnavailable).toHaveBeenCalledTimes(1);
+    } finally {
+      fixtureDb.close();
+    }
+  });
+
+  it("selects other-thread candidates in the bound project before topK, using real message owners", async () => {
+    const { backend, projectId } = await openSampleWorkspace();
+    const createdAt = "2026-11-30T00:00:00.000Z";
+    const otherProject = "recall-foreign";
+    await backend.projectCreate!({
+      projectId: otherProject,
+      title: otherProject,
+      requestId: "recall-create",
+      sessionId: "fixture",
+      eventUid: "recall-created",
+      origin: "human",
+      createdAt,
+      updatedAt: createdAt,
+    });
+    const resourceId = "recall-book";
+    const foreignResource = "recall-other-book";
+    for (const [project, id] of [
+      [projectId, resourceId],
+      [otherProject, foreignResource],
+    ]) {
+      await backend.memoryResourceWrite({
+        operation: "save",
+        id,
+        projectId: project,
+      });
+    }
+    const currentThreadId = "recall-current";
+    for (const [id, resource] of [
+      [currentThreadId, resourceId],
+      ["recall-past", resourceId],
+      ["recall-foreign-thread", foreignResource],
+    ]) {
+      await backend.memoryThreadWrite({
+        operation: "save",
+        thread: { id, resourceId: resource, title: id },
+      });
+    }
+    const index = projectId + ":recall";
+    await backend.memoryVectorCreateIndex(index, 2);
+    const inputs = [
+      { id: "current", threadId: currentThreadId, projectId, vector: [1, 0] },
+      {
+        id: "other-book",
+        threadId: "recall-foreign-thread",
+        projectId: otherProject,
+        vector: [1, 0],
+      },
+      { id: "past", threadId: "recall-past", projectId, vector: [4, 3] },
+      { id: "low", threadId: "recall-past", projectId, vector: [0, 1] },
+    ];
+    for (const { id, threadId, projectId: owner, vector } of inputs) {
+      await backend.memoryMessageWrite({
+        operation: "save",
+        messages: [
+          {
+            id,
+            threadId,
+            role: "user",
+            createdAt,
+            content: { format: 2, parts: [{ type: "text", text: id }] },
+          },
+        ],
+      });
+      // Even mixed-index rows and incorrect optional metadata cannot pick the owner.
+      await backend.memoryVectorUpsert(index, [
+        {
+          id: "v-" + id,
+          messageId: id,
+          projectId: owner,
+          vector,
+          metadata: {
+            message_id: "other-book",
+            thread_id: currentThreadId,
+            resource_id: foreignResource,
+            chunk: "old text",
+          },
+        },
+      ]);
+    }
+    const scope = { resourceId, currentThreadId, minScore: 0.8 };
+    const vector = new NativeMemoryVector(backend, projectId, scope);
+    const query = {
+      indexName: "recall",
+      queryVector: [1, 0],
+      filter: { resource_id: resourceId },
+    };
+    const candidates = [
+      {
+        id: "v-past",
+        messageId: "past",
+        score: expect.closeTo(0.8),
+        metadata: {
+          message_id: "past",
+          thread_id: "recall-past",
+          resource_id: resourceId,
+        },
+      },
+    ];
+    for (const topK of [1, 4]) {
+      await expect(vector.query({ ...query, topK })).resolves.toEqual(
+        candidates,
+      );
+    }
+    for (const mismatched of [
+      { ...scope, currentThreadId: "recall-foreign-thread" },
+      { ...scope, resourceId: foreignResource },
+    ]) {
+      await expect(
+        backend.memoryVectorQuery(index, [1, 0], 1, {
+          ...mismatched,
+          projectId,
+        }),
+      ).rejects.toThrow("scope-mismatch");
+    }
   });
 
   it("initializes one Native observation generation through independent SDK owners", async () => {
@@ -578,6 +1669,734 @@ describe("Mastra memory adapters against the real Native addon", () => {
         },
       }),
     ).rejects.toThrow(/invalid-request/);
+  });
+
+  it("commits a synchronous SDK observation with its cursor and rejects competing or erased observations", async () => {
+    const ws = await openSampleWorkspace();
+    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const resourceId = "observer-resource";
+    const threadId = "observer-thread";
+    const now = new Date("2026-01-01T00:00:00Z");
+    await storage.saveResource({
+      resource: { id: resourceId, createdAt: now, updatedAt: now },
+    });
+    await storage.saveThread({
+      thread: {
+        id: threadId,
+        resourceId,
+        title: "Notes",
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    const text = "The brass key is in the cellar.";
+    const hiddenTool = "synthetic-tool-body";
+    const summary = "* 🟡 The cellar holds the brass key.";
+    const { om, model } = await syntheticSummaryEngine(
+      ws.backend,
+      storage,
+      async (prompt) => {
+        expect(prompt).toContain(text);
+        expect(prompt).not.toContain(hiddenTool);
+        return summary;
+      },
+    );
+    const result = await om.observe({
+      force: true,
+      threadId,
+      resourceId,
+      messages: [
+        {
+          id: "author-note",
+          role: "user",
+          threadId,
+          resourceId,
+          createdAt: now,
+          content: { format: 2, parts: [{ type: "text", text }] },
+        },
+        {
+          id: "tool",
+          role: "assistant",
+          threadId,
+          resourceId,
+          createdAt: now,
+          content: {
+            format: 2,
+            parts: [
+              {
+                type: "tool-invocation",
+                toolInvocation: {
+                  state: "result",
+                  toolCallId: "call",
+                  toolName: "synthetic",
+                  args: {},
+                  result: hiddenTool,
+                },
+              },
+            ],
+          },
+        },
+      ],
+    });
+    expect(model.doStreamCalls).toHaveLength(1);
+    expect(result.observed).toBe(true);
+    const saved = await om.getRecord(threadId, resourceId);
+    if (!saved) throw new Error("Missing saved observation");
+    expect(saved.activeObservations).toContain(summary);
+    expect(saved.activeObservations).not.toContain(hiddenTool);
+    expect(saved.lastObservedAt).toEqual(now);
+    expect(saved.observedMessageIds).toContain("author-note");
+    expect(saved.observationTokenCount).toBeGreaterThan(0);
+    expect(saved.totalTokensObserved).toBe(saved.observationTokenCount);
+    expect(saved.pendingMessageTokens).toBe(0);
+
+    // A new observation reads a durable, newer message. Deleting it during the model call
+    // leaves the settled summary intact and prevents the in-flight text from joining it.
+    const doomed = {
+      id: "newer-message",
+      role: "user" as const,
+      threadId,
+      resourceId,
+      createdAt: new Date(now.getTime() + 1000),
+      content: {
+        format: 2 as const,
+        parts: [
+          { type: "text" as const, text: "The garden letter was misplaced." },
+        ],
+      },
+    };
+    await new NativeMemoryStorage(ws.backend, ws.projectId).saveMessages({
+      messages: [doomed],
+    });
+    const { messages } = await storage.listMessagesById({
+      messageIds: [doomed.id],
+    });
+    const pending = await syntheticSummaryEngine(
+      ws.backend,
+      storage,
+      async (prompt) => {
+        expect(prompt).toContain(doomed.content.parts[0].text);
+        await storage.deleteMessages([doomed.id]);
+        return "* 🟡 The garden letter was lost.";
+      },
+    );
+    const discarded = await pending.om.observe({
+      force: true,
+      threadId,
+      resourceId,
+      messages,
+    });
+    expect(pending.model.doStreamCalls).toHaveLength(1);
+    expect(discarded.observed).toBe(false);
+    expect(await om.getRecord(threadId, resourceId)).toEqual(saved);
+
+    const input = {
+      id: saved.id,
+      expectedActiveObservations: saved.activeObservations,
+      observations: "updated observation",
+      tokenCount: 5,
+      lastObservedAt: new Date(0),
+    };
+    const competing = await Promise.all([
+      storage.commitActiveObservations(input),
+      storage.commitActiveObservations(input),
+    ]);
+    expect(competing).toEqual(
+      expect.arrayContaining([
+        { applied: true },
+        { applied: false, reason: "conflict" },
+      ]),
+    );
+    const updated = await om.getRecord(threadId, resourceId);
+    if (!updated) throw new Error("Missing updated observation");
+    expect(updated.totalTokensObserved).toBe(saved.totalTokensObserved + 5);
+    expect(updated.lastObservedAt).toEqual(now);
+    expect(updated.observedMessageIds).toEqual(saved.observedMessageIds);
+    const reflected = await storage.createReflectionGeneration({
+      currentRecord: updated,
+      reflection: "reflected",
+      tokenCount: 2,
+      newRecordId: "next-generation",
+    });
+    expect(await storage.commitActiveObservations(input)).toEqual({
+      applied: false,
+      reason: "retired",
+    });
+    await expect(storage.updateActiveObservations(input)).rejects.toThrow(
+      /superseded/,
+    );
+    expect(await om.getRecord(threadId, resourceId)).toEqual(reflected);
+    const outside = new NativeMemoryStorage(ws.backend, "another-project");
+    await expect(
+      outside.commitActiveObservations({ ...input, id: reflected.id }),
+    ).rejects.toThrow();
+    await om.clear(threadId, resourceId);
+    await expect(
+      storage.commitActiveObservations({ ...input, id: reflected.id }),
+    ).rejects.toThrow(/not-found/);
+    expect(
+      await storage.getObservationalMemoryHistory(threadId, resourceId),
+    ).toEqual([]);
+  });
+
+  it.each(["edit", "delete"] as const)(
+    "keeps cleared observation cursors and markers from overwriting a concurrent %s",
+    async (action) => {
+      const ws = await openSampleWorkspace();
+      const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+      const threadId = "publication-thread";
+      const resourceId = "publication-resource";
+      const at = new Date("2026-01-01T00:00:00Z");
+      await storage.saveResource({
+        resource: { id: resourceId, createdAt: at, updatedAt: at },
+      });
+      await storage.saveThread({
+        thread: {
+          id: threadId,
+          resourceId,
+          title: "Notes",
+          createdAt: at,
+          updatedAt: at,
+          metadata: { authorTag: "keep" },
+        },
+      });
+      const { messages } = await storage.saveMessages({
+        messages: [
+          {
+            id: "deleted-input",
+            threadId,
+            resourceId,
+            role: "user",
+            createdAt: at,
+            content: {
+              format: 2,
+              parts: [{ type: "text", text: "The fountain is dry." }],
+            },
+          },
+          {
+            id: "kept-reply",
+            threadId,
+            resourceId,
+            role: "assistant",
+            createdAt: new Date(at.getTime() + 1000),
+            content: {
+              format: 2,
+              parts: [{ type: "text", text: "A bird is sheltering there." }],
+            },
+          },
+        ],
+      });
+      const { om, model } = await syntheticSummaryEngine(
+        ws.backend,
+        storage,
+        async () => "* 🟡 The dry fountain shelters a bird.",
+      );
+      const { MessageList } = await import("@mastra/core/agent");
+      const messageList = new MessageList().add(
+        structuredClone(messages),
+        "memory",
+      );
+      const commit = storage.commitActiveObservations.bind(storage);
+      let cycleId: string | undefined;
+      const edited = "The author revised the surviving response.";
+      let erased = false;
+      vi.spyOn(storage, "commitActiveObservations").mockImplementationOnce(
+        async (input) => {
+          const applied = await commit(input);
+          expect(applied).toEqual({ applied: true });
+          const assistant = (
+            await storage.listMessagesById({ messageIds: ["kept-reply"] })
+          ).messages[0];
+          for (const part of assistant.content.parts) {
+            if (part.type === "data-om-observation-start")
+              cycleId = (part.data as { cycleId: string }).cycleId;
+          }
+          await storage.deleteMessages(
+            action === "delete"
+              ? ["deleted-input", "kept-reply"]
+              : ["deleted-input"],
+          );
+          if (action === "edit")
+            await storage.updateMessages({
+              messages: [
+                {
+                  id: "kept-reply",
+                  content: {
+                    format: 2,
+                    parts: [{ type: "text", text: edited }],
+                  },
+                },
+              ],
+            });
+          erased = true;
+          return applied;
+        },
+      );
+      await om.observe({
+        force: true,
+        threadId,
+        resourceId,
+        messages,
+        messageList,
+      });
+      expect(erased).toBe(true);
+      expect(model.doStreamCalls).toHaveLength(1);
+      expect(cycleId).toBeTruthy();
+      // The SDK's title marker names its cycle without repeating the generation ID.
+      // A delayed marker must not restore either old titles or its old enclosing message.
+      await storage.saveMessages({
+        messages: [
+          {
+            ...messages[1],
+            content: {
+              ...messages[1].content,
+              parts: [
+                ...messages[1].content.parts,
+                {
+                  type: "data-om-thread-update",
+                  data: {
+                    cycleId,
+                    oldTitle: "Notes",
+                    newTitle: "Old proposal",
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      });
+      const thread = await storage.getThreadById({ threadId });
+      const kept = await storage.listMessagesById({
+        messageIds: ["deleted-input", "kept-reply"],
+      });
+      expect({
+        cursor: (thread?.metadata?.mastra as { om?: unknown } | undefined)?.om,
+        markers: kept.messages
+          .flatMap((m) =>
+            m.content.parts.filter((part) => part.type.startsWith("data-om-")),
+          )
+          .map((p) => p.type),
+        ids: kept.messages.map((m) => m.id),
+      }).toEqual({
+        cursor: undefined,
+        markers: [],
+        ids: action === "delete" ? [] : ["kept-reply"],
+      });
+      expect(thread?.metadata?.authorTag).toBe("keep");
+      if (action === "edit")
+        expect(kept.messages[0].content.parts).toEqual([
+          { type: "text", text: edited },
+        ]);
+    },
+  );
+
+  it("keeps new model text appended to its own empty SDK reply and preserves an independently edited reply", async () => {
+    const ws = await openSampleWorkspace();
+    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const author = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const resourceId = "empty-reply-resource",
+      threadId = "empty-reply-thread";
+    const at = new Date("2026-01-01T00:00:00Z");
+    await storage.saveResource({
+      resource: { id: resourceId, createdAt: at, updatedAt: at },
+    });
+    await storage.saveThread({
+      thread: {
+        id: threadId,
+        resourceId,
+        title: "Notes",
+        createdAt: at,
+        updatedAt: at,
+      },
+    });
+    const head = await storage.initializeObservationalMemory({
+      threadId,
+      resourceId,
+      scope: "thread",
+      config: {},
+    });
+    const message = (
+      id: string,
+      parts: import("@mastra/core/agent").MastraDBMessage["content"]["parts"],
+    ) => ({
+      id,
+      role: "assistant" as const,
+      threadId,
+      resourceId,
+      createdAt: at,
+      content: { format: 2 as const, parts },
+    });
+    const start = {
+      type: "data-om-observation-start" as const,
+      data: { cycleId: "cycle", recordId: head.id },
+    };
+    const end = {
+      type: "data-om-observation-end" as const,
+      data: { cycleId: "cycle", recordId: head.id },
+    };
+    const normal = {
+      type: "text" as const,
+      text: "The model completed its reply.",
+    };
+    const edited = {
+      type: "text" as const,
+      text: "The author replaced this reply.",
+    };
+    // The fixed SDK writes its step-zero assistant seed, then its end marker, then
+    // appends the primary model output to the very same message ID at turn end.
+    await storage.saveMessages({
+      messages: [message("seed", [start]), message("edited", [start])],
+    });
+    await storage.saveMessages({
+      messages: [
+        message("seed", [start, end]),
+        message("edited", [start, end]),
+      ],
+    });
+    await storage.clearObservationalMemory(threadId, resourceId);
+    await author.updateMessages({
+      messages: [{ id: "edited", content: { format: 2, parts: [edited] } }],
+    });
+    await ws.route("chat_message_metadata_record", {
+      payload: {
+        ...ws.scope,
+        messageId: "seed",
+        patch: { insertedToEditor: true },
+      },
+    });
+    const result = await storage.saveMessages({
+      messages: [
+        message("seed", [start, end, normal]),
+        message("edited", [start, end, normal]),
+      ],
+    });
+    expect(result.messages.map((row) => row.content.parts)).toEqual([
+      [normal],
+      [edited],
+    ]);
+    expect(result.messages[0].content.metadata).toMatchObject({
+      insertedToEditor: true,
+    });
+    const next = { type: "text" as const, text: "A second ordinary part." };
+    await storage.saveMessages({
+      messages: [message("seed", [start, end, normal, next])],
+    });
+    expect(
+      (await author.listMessagesById({ messageIds: ["seed"] })).messages[0]
+        .content,
+    ).toMatchObject({
+      parts: [normal, next],
+      metadata: { insertedToEditor: true },
+    });
+    const custom = {
+      type: "data-om-custom" as const,
+      data: { recordId: head.id },
+    };
+    const fresh = await storage.saveMessages({
+      messages: [message("new-reply", [end, custom, normal])],
+    });
+    expect(fresh.messages[0].content.parts).toEqual([custom, normal]);
+  });
+
+  it("recovers a persisted reflection flag at the next turn and preserves a live reflection", async () => {
+    const ws = await openSampleWorkspace();
+    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const threadId = "reflection-restart-thread";
+    const resourceId = "reflection-restart-resource";
+    const now = new Date("2026-01-01T00:00:00Z");
+    await storage.saveResource({
+      resource: { id: resourceId, createdAt: now, updatedAt: now },
+    });
+    await storage.saveThread({
+      thread: {
+        id: threadId,
+        resourceId,
+        title: "Notes",
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    const initial = await storage.initializeObservationalMemory({
+      scope: "thread",
+      threadId,
+      resourceId,
+      config: {},
+    });
+    // A previous process ended with this generation still marked busy.
+    await storage.insertObservationalMemoryRecord({
+      ...initial,
+      activeObservations: "- A brass key is kept under the window.",
+      observationTokenCount: 50_000,
+      isReflecting: true,
+      isObserving: true,
+      isBufferingObservation: true,
+      isBufferingReflection: true,
+    });
+    const readObservation = () =>
+      storage.getObservationalMemory(threadId, resourceId);
+    expect(await readObservation()).toMatchObject({
+      id: initial.id,
+      isReflecting: true,
+      isObserving: true,
+      isBufferingObservation: true,
+      isBufferingReflection: true,
+    });
+
+    const { createMastraAgentRuntime } =
+      await import("./mastra/agentRuntime.js");
+    const runtime = createMastraAgentRuntime();
+    const route: MastraAgentTurnInput["route"] = {
+      provider: "anthropic",
+      model: "fixture-model",
+      apiVariant: null,
+      endpointId: null,
+      expectedOllamaEndpoint: null,
+      thinking: null,
+      effort: null,
+      reasoningEnabled: null,
+      reasoningEffort: null,
+      webSearch: null,
+    };
+    const owner = new MemoryRuntimeOwner(ws.backend);
+    const reflecting = deferred<void>();
+    const releaseReflection = deferred<void>();
+    const summary = "The brass key is below the window.";
+    const reflector = vi.fn<MastraAgentTurnInput["send"]>(async () => {
+      reflecting.resolve();
+      await releaseReflection.promise;
+      return {
+        blocks: [
+          {
+            type: "text",
+            content: `<observations>\n${summary}\n</observations>`,
+          },
+        ],
+        stopReason: "end_turn",
+      };
+    });
+    const observer = vi.fn(async () => {
+      throw new Error("unexpected observation call");
+    });
+    const send = vi.fn<MastraAgentTurnInput["send"]>(async () => ({
+      blocks: [{ type: "text", content: "I will check the window." }],
+      stopReason: "end_turn",
+    }));
+    const audit = createRecordingAudit({
+      expectedWorkspacePath: ws.workspacePath,
+      projectId: ws.projectId,
+      operationId: threadId,
+      parentExecutionId: null,
+      pathId: "fixture",
+    });
+    const role = {
+      admittedAtTurnStart: true,
+      route,
+      audit,
+      assertSendAllowed: () => undefined,
+    };
+    const duplicate = await syntheticSummaryEngine(
+      ws.backend,
+      new NativeMemoryStorage(ws.backend, ws.projectId),
+      async () => {
+        throw new Error("a second reflector must not start");
+      },
+    );
+    const flagWrites = vi.spyOn(
+      NativeMemoryStorage.prototype,
+      "setReflectingFlag",
+    );
+    const turn = owner.withTurn(
+      () => undefined,
+      (backend) =>
+        runtime.runTurn({
+          instructions: "Continue the conversation.",
+          messages: [
+            { role: "user", content: "Check where the key is stored." },
+          ],
+          memory: {
+            backend,
+            projectId: ws.projectId,
+            chatSessionId: threadId,
+            summary: {
+              language: "en",
+              observer: { ...role, send: observer },
+              reflector: { ...role, send: reflector },
+            },
+          },
+          route,
+          systemCacheSegments: null,
+          systemVolatileTail: null,
+          signal: new AbortController().signal,
+          audit,
+          send,
+        }),
+    );
+    try {
+      await Promise.race([reflecting.promise, turn]);
+      expect(reflector).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+      expect(flagWrites.mock.calls).toEqual([
+        [initial.id, false],
+        [initial.id, true],
+      ]);
+
+      const skipped = await duplicate.om.reflect(threadId, resourceId);
+      expect(skipped.reflected).toBe(false);
+      expect(duplicate.model.doStreamCalls).toHaveLength(0);
+      expect(flagWrites).toHaveBeenCalledTimes(2);
+      expect(await readObservation()).toMatchObject({
+        id: initial.id,
+        generationCount: 0,
+        isReflecting: true,
+      });
+    } finally {
+      flagWrites.mockRestore();
+      releaseReflection.resolve();
+      await turn;
+    }
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(reflector).toHaveBeenCalledTimes(1);
+    expect(observer).not.toHaveBeenCalled();
+    expect(await readObservation()).toMatchObject({
+      generationCount: 1,
+      activeObservations: summary,
+      isReflecting: false,
+    });
+  });
+
+  it("commits a synchronous SDK reflection once and preserves observations appended during its model call", async () => {
+    const ws = await openSampleWorkspace();
+    const storage = new NativeMemoryStorage(ws.backend, ws.projectId);
+    const resourceId = "reflect-resource";
+    const threadId = "reflect-thread";
+    const now = new Date("2026-01-01T00:00:00Z");
+    await storage.saveResource({
+      resource: { id: resourceId, createdAt: now, updatedAt: now },
+    });
+    await storage.saveThread({
+      thread: {
+        id: threadId,
+        resourceId,
+        title: "Notes",
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    const source = await storage.initializeObservationalMemory({
+      scope: "thread",
+      threadId,
+      resourceId,
+      config: {},
+    });
+    const snapshot = {
+      ...source,
+      activeObservations: "The telescope is in the tower.",
+      observationTokenCount: 16,
+    };
+    await storage.insertObservationalMemoryRecord(snapshot);
+    const chunk = {
+      id: "chunk",
+      cycleId: "cycle",
+      observations: "A note awaits activation.",
+      tokenCount: 5,
+      messageIds: ["m"],
+      messageTokens: 9,
+      lastObservedAt: now,
+      createdAt: now,
+    };
+    const tail = "The tower door is locked.";
+    const summary = "The telescope is upstairs.";
+    const { om, model } = await syntheticSummaryEngine(
+      ws.backend,
+      storage,
+      async () => {
+        await storage.insertObservationalMemoryRecord({
+          ...snapshot,
+          isReflecting: true,
+          activeObservations: snapshot.activeObservations + "\n" + tail,
+          observationTokenCount: 23,
+          totalTokensObserved: 71,
+          pendingMessageTokens: 19,
+          lastObservedAt: now,
+          lastBufferedAtTokens: 11,
+          lastBufferedAtTime: now,
+          bufferedObservationChunks: [chunk],
+          isBufferingObservation: true,
+          bufferedReflection: "Superseded preparation",
+          isBufferingReflection: true,
+        });
+        return summary;
+      },
+    );
+    const result = await om.reflect(threadId, resourceId);
+    expect(model.doStreamCalls).toHaveLength(1);
+    expect(result.reflected).toBe(true);
+    expect(result.record).toMatchObject({
+      originType: "reflection",
+      generationCount: 1,
+      activeObservations: summary + "\n\n" + tail,
+      observationTokenCount:
+        om.getTokenCounter().countObservations(summary) + 7,
+      bufferedObservationChunks: [chunk],
+      lastObservedAt: now,
+      pendingMessageTokens: 19,
+      totalTokensObserved: 71,
+      isReflecting: false,
+      isBufferingObservation: true,
+      isBufferingReflection: false,
+      bufferedReflection: null,
+      lastBufferedAtTime: now,
+      lastBufferedAtTokens: 11,
+    });
+    const reflectAgain = (currentRecord: typeof source, newRecordId: string) =>
+      storage.createReflectionGeneration({
+        currentRecord,
+        reflection: "Late result",
+        tokenCount: 2,
+        newRecordId,
+      });
+    expect(await reflectAgain(snapshot, result.record.id)).toEqual(
+      result.record,
+    );
+    expect(await reflectAgain(snapshot, "losing-reflector")).toEqual(
+      result.record,
+    );
+    expect(await om.getRecord(threadId, resourceId)).toEqual(result.record);
+    expect(
+      await storage.getObservationalMemoryHistory(threadId, resourceId),
+    ).toMatchObject([
+      { id: result.record.id },
+      {
+        id: snapshot.id,
+        supersededBy: result.record.id,
+        bufferedObservationChunks: null,
+        activeObservations: snapshot.activeObservations + "\n" + tail,
+      },
+    ]);
+    // A collision cannot retire the live head, and a rewritten snapshot cannot replace it.
+    await expect(reflectAgain(result.record, snapshot.id)).rejects.toThrow();
+    expect(
+      await reflectAgain(
+        { ...result.record, activeObservations: "different" },
+        "rewrite",
+      ),
+    ).toEqual(result.record);
+    expect(await om.getRecord(threadId, resourceId)).toEqual(result.record);
+    const [left, right] = await Promise.all([
+      reflectAgain(result.record, "parallel-left"),
+      reflectAgain(result.record, "parallel-right"),
+    ]);
+    expect(left).toEqual(right);
+    expect(["parallel-left", "parallel-right"]).toContain(left.id);
+    expect(left.generationCount).toBe(2);
+    expect(
+      await storage.getObservationalMemoryHistory(threadId, resourceId),
+    ).toHaveLength(3);
+    await om.clear(threadId, resourceId);
+    expect(await reflectAgain(result.record, "cleared")).toEqual(result.record);
+    expect(
+      await storage.getObservationalMemoryHistory(threadId, resourceId),
+    ).toEqual([]);
   });
 
   it("refuses SDK thread copying and cloning without creating a partial Native thread", async () => {

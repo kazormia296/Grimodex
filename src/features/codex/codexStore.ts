@@ -1026,6 +1026,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         categoryLabel: matchedType?.label ?? null,
         iconName: matchedType?.icon ?? null,
         tempId: trashTempId,
+        stickies: stickies.captured(id),
       });
       useGlobalHistoryStore.getState().push({
         kind: "codex",

@@ -59,6 +59,8 @@ const harness = vi.hoisted(() => ({
   keepMine: new Map<string, () => Promise<void>>(),
   /** pane ごとの本文の回数表（editors と同じ順）。 */
   lineages: [] as { current(): Record<string, number> | undefined }[],
+  /** pane ごとの成功した保存の回数（editors と同じ順）。 */
+  paneSaves: [] as number[],
   /** 成功した保存ごとの、DB の beat-1 の数（本文＋未配置）。 */
   beatTotals: [] as number[],
   /** 実物の useInlineAiDiff（editor ごと）。 */
@@ -99,7 +101,13 @@ vi.mock("@/features/editor/document/splitLineage", async (importOriginal) => {
     ...actual,
     createSplitLineage: (editorId: string) => {
       const lineage = actual.createSplitLineage(editorId);
-      harness.lineages.push(lineage);
+      const pane = harness.lineages.push(lineage) - 1;
+      harness.paneSaves[pane] = 0;
+      const noteSaveResult = lineage.noteSaveResult;
+      lineage.noteSaveResult = (ok) => {
+        if (ok) harness.paneSaves[pane]! += 1;
+        noteSaveResult(ok);
+      };
       return lineage;
     },
   };
@@ -813,6 +821,7 @@ const BLOCKED_MESSAGE =
 beforeEach(() => {
   harness.editors.length = 0;
   harness.lineages.length = 0;
+  harness.paneSaves.length = 0;
   harness.beatTotals.length = 0;
   harness.diffs.clear();
   harness.keepMine.clear();
@@ -1925,30 +1934,39 @@ describe("分割表示の同じ場面：受け手の保存の応答待ちに写�
 });
 
 describe("分割表示の同じ場面：保存をまたいで 左 → 右 → 左 → 右（伏線の印あり）", () => {
-  it("伏線の版で拒まれない", async () => {
+  // 打った画面の保存が済む前に相手の画面へ戻って打つと衝突するのが今の動き（上の
+  // 「右の保存の前に左へ戻って打つと衝突する」が固定）なので、毎回保存が済んでから次を打つ。
+  it("毎回の保存が済んでから反対側で打つと、伏線の版で拒まれない", async () => {
     harness.rows[SCENE_ID] = { content: foreshadowDoc, version: 0 };
     harness.foreshadow = { version: 1, from: 7, to: 11 };
     const split = await openSplit({ text: "start.mark" });
+    const panes = [split.left, split.right] as const;
     const turns = [
-      [split.left, split.right, "[1]"],
-      [split.right, split.left, "[2]"],
-      [split.left, split.right, "[3]"],
-      [split.right, split.left, "[4]"],
+      [0, "[1]"],
+      [1, "[2]"],
+      [0, "[3]"],
+      [1, "[4]"],
     ] as const;
-    let release = holdSaves();
-    for (const [editor, other, text] of turns) {
-      const before = harness.requests;
-      await typeAtStart(editor, other, text);
-      // 前の保存の応答を、次に打った後で返す。
-      const previous = release;
-      release = holdSaves();
-      await previous();
-      await waitFor(() => expect(harness.requests).toBeGreaterThan(before), {
-        timeout: 8_000,
-      });
+    let text = "start.mark";
+    for (const [group, added] of turns) {
+      const before = harness.paneSaves[group]!;
+      await typeAtStart(panes[group], panes[group === 0 ? 1 : 0], added);
+      text = added + text;
+      // 版を取り込んだ相手の画面ももう 1 回保存するので、保存は画面を区別して数える。
+      await waitFor(
+        () => {
+          expect(harness.paneSaves[group]).toBeGreaterThan(before);
+          expect(dbText()).toBe(text);
+          expect(harness.saves.length).toBe(harness.requests);
+          expect([statusOf(split.view, 0), statusOf(split.view, 1)]).toEqual([
+            "saved",
+            "saved",
+          ]);
+        },
+        { timeout: 8_000 },
+      );
+      await waitAllSaved(split.view);
     }
-    await release();
-    await sleep(1_500);
 
     await expectCleanResult(split, "[4][3][2][1]start.mark");
     expect(harness.foreshadow!.from).toBe(7 + "[4][3][2][1]".length);

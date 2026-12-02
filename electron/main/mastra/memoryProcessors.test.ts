@@ -4,6 +4,7 @@ import type { MockLanguageModelV3 } from "ai/test";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { loadMastraForTest } from "./agentModel.testSupport.js";
+import { createAgentLanguageModel } from "./agentLanguageModel.js";
 import { createMastraMemoryConfiguration } from "./memoryConfiguration.js";
 
 async function memoryFixture(
@@ -96,6 +97,113 @@ describe("Mastra memory processors", () => {
   const measuredInstruction =
     "日本語の創作小説の記録です。要約本文は日本語で書き、登場人物の固有名、物語中の出来事の順序、舞台の設定を正確に残してください。SDK指定のタグ名は変更しないでください。";
 
+  it.each(["observer", "reflector"] as const)(
+    "checks %s admission before its audit and sends through its fixed model only",
+    async (role) => {
+      await loadMastraForTest();
+      const { InMemoryStore } = await import("@mastra/core/storage");
+      const { Memory } = await import("@mastra/memory");
+      const events: string[] = [];
+      let admitted = false;
+      const modelFor = (name: "observer" | "reflector") => {
+        const pathId = `memory_${name}`;
+        const { model } = createAgentLanguageModel({
+          originalTools: [],
+          fixedRequestOptions: {
+            route: {
+              provider: "anthropic",
+              model: name,
+              thinking: null,
+              effort: null,
+              reasoningEnabled: null,
+              reasoningEffort: null,
+              apiVariant: null,
+              webSearch: null,
+              endpointId: null,
+              expectedOllamaEndpoint: null,
+            },
+            systemCacheSegments: null,
+            systemVolatileTail: null,
+          },
+          assertSendAllowed() {
+            if (!admitted) throw new Error("MEMORY_CONSENT_REQUIRED");
+            events.push(`${name}:authorized`);
+          },
+          audit: {
+            async begin(request) {
+              expect(request.model).toBe(name);
+              expect(request.tools).toEqual([]);
+              events.push(`${name}:begin`);
+              return {
+                auditContext: {
+                  expectedWorkspacePath: "/synthetic",
+                  projectId: "fiction",
+                  executionId: name,
+                  operationId: name,
+                  parentExecutionId: null,
+                  pathId,
+                },
+              };
+            },
+            async dispatched() {
+              events.push(`${name}:dispatched`);
+            },
+            async complete() {
+              events.push(`${name}:completed`);
+            },
+            async fail() {
+              events.push(`${name}:failed`);
+            },
+          },
+          async send(request) {
+            events.push(`${name}:send`);
+            expect(request.auditContext.pathId).toBe(pathId);
+            expect(JSON.stringify(request.messages)).toContain("blue notebook");
+            return {
+              blocks: [
+                {
+                  type: "text",
+                  content:
+                    "<observations>\n- The blue notebook is in the north office.\n</observations>",
+                },
+              ],
+              stopReason: "end_turn",
+              inputTokens: 15,
+              outputTokens: 12,
+            };
+          },
+        });
+        return model;
+      };
+      const observer = modelFor("observer");
+      const reflector = modelFor("reflector");
+      const config = createMastraMemoryConfiguration({
+        enabled: true,
+        language: "en",
+        primaryModel: observer,
+        summaryModels: { observer, reflector },
+        semanticRecall: false,
+        storage: new InMemoryStore(),
+        vector: false,
+        backend: { memoryEmbedTexts: vi.fn() },
+      });
+      const engine = await new Memory(config!).omEngine;
+      if (!engine) throw new Error("expected observational memory");
+
+      await expect(callSummaryRole(engine, role)).rejects.toThrow(
+        "MEMORY_CONSENT_REQUIRED",
+      );
+      expect(events).toEqual([]);
+      admitted = true;
+      await callSummaryRole(engine, role);
+      expect(events).toEqual(
+        ["authorized", "begin", "dispatched", "send", "completed"].map(
+          (step) => `${role}:${step}`,
+        ),
+      );
+    },
+  );
+
   it.each(["ja", "en", "other"])(
     "resolves both summary role options for %s",
     async (language) => {
@@ -107,6 +215,7 @@ describe("Mastra memory processors", () => {
         engine.getReflectionConfig(),
       ]) {
         expect(role.maxRetries).toBe(0);
+        expect(role.modelSettings).toEqual({});
         expect(role.instruction).toBe(
           language === "ja" ? measuredInstruction : undefined,
         );

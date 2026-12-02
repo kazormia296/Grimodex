@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
-import type { AgentRunState } from "./agentRunRecorderPort.js";
+import type {
+  AgentRunLedgerEntry,
+  AgentRunState,
+} from "./agentRunRecorderPort.js";
 
 vi.mock("electron", () => ({ dialog: {} }));
 
@@ -21,7 +24,7 @@ const turn = {
 const response = {
   ...turn,
   executionId: "execution",
-  chatMessageId: "model-message",
+  chatMessageId: turn.assistantMessageId,
   model: "model",
   toolUses: [
     { id: "write-1", name: "write", input: { title: "private body" } },
@@ -78,12 +81,28 @@ function fixture(
 ) {
   let enabled = true;
   const rows = new Map<string, RunRow>();
+  const toolCalls = new Map<string, Set<string>>();
   function row(id: string) {
     const state = rows.get(id);
     if (!state) throw new Error("AGENT_RUN_NOT_FOUND");
     return state;
   }
   function add({ runId, projectId, chatSessionId }: RunRow) {
+    if (
+      [...rows.values()].some(
+        (run) =>
+          run.chatSessionId === chatSessionId &&
+          [
+            "running",
+            "waiting_user",
+            "waiting_approval",
+            "finalizing",
+            "interrupted",
+          ].includes(run.status),
+      )
+    ) {
+      throw new Error("AGENT_RUN_UNFINISHED_SESSION_EXISTS");
+    }
     const state: RunRow = {
       runId,
       projectId,
@@ -134,7 +153,26 @@ function fixture(
       }),
     ),
     agentRunGetStatus: wire(({ runId }: Payload) => rows.get(runId) ?? null),
-    agentRunAppendToolCalls: writeVoid(),
+    agentRunListFinalizing: wire(() => []),
+    agentRunListOwned: wire(() => []),
+    agentRunRecover: wire(() => []),
+    agentRunAppendToolCalls: wire(
+      ({ runId, entries }: Payload & { entries: AgentRunLedgerEntry[] }) => {
+        const { status } = row(runId);
+        if (!["running", "waiting_user", "waiting_approval"].includes(status)) {
+          throw new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH");
+        }
+        const calls = new Set(toolCalls.get(runId));
+        for (const { executionId, toolCallId } of entries) {
+          const key = JSON.stringify([executionId, toolCallId]);
+          if (calls.has(key))
+            throw new Error("AGENT_RUN_DUPLICATE_TOOL_CALL_ID");
+          calls.add(key);
+        }
+        toolCalls.set(runId, calls);
+        return null;
+      },
+    ),
     agentRunAddAuditExecutionId: writeVoid(),
     agentRunMarkNotResumable: wire(({ runId }: Payload) => row(runId)),
     agentRunBeginFinalizing: wire((payload: Payload) => {
@@ -148,23 +186,28 @@ function fixture(
     agentRunFinishWithoutMessages: wire((payload: Payload) =>
       change(payload, "cancelled"),
     ),
-    agentRunInterrupt: wire((payload: Payload) =>
-      change(payload, "interrupted"),
-    ),
+    agentRunInterrupt: wire((payload: Payload) => {
+      const { runId, version, status } = change(payload, "interrupted");
+      return { runId, version, status };
+    }),
     agentRunRecoverFinalizing: wire((payload: Payload) => {
-      const state = row(payload.runId);
+      const { runId, version, target } = row(payload.runId);
       if (payload.userMessageComplete && payload.assistantMessageComplete) {
+        const next = change(
+          payload,
+          target === "user_stop" ? "cancelled" : "completed",
+        );
         return {
-          ...change(
-            payload,
-            state.target === "user_stop" ? "cancelled" : "completed",
-          ),
+          runId,
+          version: next.version,
+          status: next.status,
           outcome: "finalized",
         };
       }
-      return state.target === "user_stop"
-        ? { ...state, outcome: "needs_stop_message_replay" }
-        : { ...change(payload, "interrupted"), outcome: "interrupted" };
+      if (target === "user_stop")
+        return { runId, version, outcome: "needs_stop_message_replay" };
+      const next = change(payload, "interrupted");
+      return { runId, version: next.version, outcome: "interrupted" };
     }),
     agentRunOpenApproval: wire((payload: Payload) => ({
       ...change(payload, "waiting_approval"),
@@ -196,23 +239,27 @@ function fixture(
   );
   let count = 0;
   const warn = vi.fn();
+  const isEnabled = vi.fn(() => enabled);
   const recorder = createAgentRunRecorder({
     backend,
-    isEnabled: () => enabled,
+    isEnabled,
     toolInputDigest,
     newRunId: () => `run-${++count}`,
     readTurnPersistence,
     logger: { warn },
   });
-  async function recordedRun() {
-    await recorder.start(turn);
-    expect(await recorder.recordResponse(response)).toBe("recorded");
-    const result = recorder.resolveRun(resolveInput);
+  async function recordedRun(
+    input: ReturnType<typeof switchResponse> = response,
+  ) {
+    expect((await recorder.start(input)).kind).toBe("recorded");
+    expect(await recorder.recordResponse(input)).toBe("recorded");
+    const result = recorder.resolveRun(input);
     if (result.kind !== "recorded") throw new Error("expected recorded Run");
     return result;
   }
   return {
     backend,
+    isEnabled,
     recorder,
     recordedRun,
     rows,
@@ -224,7 +271,788 @@ function fixture(
   };
 }
 
+function switchResponse(id: string) {
+  return { ...response, operationId: id, chatSessionId: id, executionId: id };
+}
+
 describe("AgentRun recorder", () => {
+  describe("workspace recovery", () => {
+    const input = { minActivityAgeSecs: 30 };
+    const complete = {
+      userMessageComplete: true,
+      assistantMessageComplete: true,
+    };
+    const partial = { ...complete, assistantMessageComplete: false };
+    const finalizing = ["foreign-1", "foreign-2", "owned"].map(
+      (runId, index) => ({
+        runId,
+        targetStatus: "completed",
+        targetReason: "completed",
+        originUserMessageId: `${runId}-user`,
+        originAssistantMessageId: `${runId}-assistant`,
+        version: index + 4,
+        ownedByCaller: runId === "owned",
+      }),
+    );
+
+    function recoveryFixture(read?: Parameters<typeof fixture>[0]) {
+      const setup = fixture(read);
+      setup.backend.agentRunListFinalizing.mockResolvedValue(
+        JSON.stringify(finalizing),
+      );
+      for (const { runId, version, ownedByCaller } of finalizing) {
+        setup.rows.set(runId, {
+          runId,
+          projectId: `${runId}-project`,
+          chatSessionId: `${runId}-chat`,
+          version,
+          status: "finalizing",
+          ownedByCaller,
+        });
+      }
+      return setup;
+    }
+
+    it("makes no Native call with the flag closed", async () => {
+      const { backend, recorder, disable } = recoveryFixture();
+      disable();
+      expect(await recorder.recoverWorkspace(input)).toEqual({
+        kind: "skipped",
+        reason: "not_recording",
+      });
+      for (const method of Object.values(backend))
+        expect(method).not.toHaveBeenCalled();
+    });
+
+    it("passes complete and partial evidence for foreign Runs only", async () => {
+      const read = vi
+        .fn(async () => complete)
+        .mockResolvedValueOnce(complete)
+        .mockResolvedValueOnce(partial);
+      const { backend, recorder, rows } = recoveryFixture(read);
+      // Recovery evidence is bound to the version from the finalizing list.
+      const status = rows.get("foreign-2")!;
+      rows.set(status.runId, { ...status, version: status.version + 1 });
+
+      await recorder.recoverWorkspace(input);
+
+      expect(backend.agentRunListFinalizing).toHaveBeenCalledExactlyOnceWith(
+        {},
+      );
+      expect(backend.agentRunGetStatus.mock.calls).toEqual([
+        [{ runId: "foreign-1" }],
+        [{ runId: "foreign-2" }],
+      ]);
+      expect(read.mock.calls).toEqual([
+        [
+          {
+            projectId: "foreign-1-project",
+            chatSessionId: "foreign-1-chat",
+            userMessageId: "foreign-1-user",
+            assistantMessageId: "foreign-1-assistant",
+          },
+        ],
+        [
+          {
+            projectId: "foreign-2-project",
+            chatSessionId: "foreign-2-chat",
+            userMessageId: "foreign-2-user",
+            assistantMessageId: "foreign-2-assistant",
+          },
+        ],
+      ]);
+      expect(backend.agentRunRecover).toHaveBeenCalledExactlyOnceWith({
+        ...input,
+        finalizingEvidence: [
+          { runId: "foreign-1", version: 4, ...complete },
+          { runId: "foreign-2", version: 5, ...partial },
+        ],
+      });
+    });
+
+    it.each([
+      [
+        "a reader exception",
+        () => Promise.reject(new Error("private read error")),
+      ],
+      [
+        "non-boolean evidence",
+        async (): Promise<unknown> => ({
+          ...complete,
+          assistantMessageComplete: "false",
+        }),
+      ],
+      [
+        "a missing boolean",
+        async (): Promise<unknown> => ({ assistantMessageComplete: true }),
+      ],
+      ["a null result", async (): Promise<unknown> => null],
+    ] as const)(
+      "omits evidence after %s and keeps other evidence",
+      async (_name, badRead) => {
+        const read = vi
+          .fn<NonNullable<Parameters<typeof fixture>[0]>>()
+          .mockImplementationOnce(
+            badRead as NonNullable<Parameters<typeof fixture>[0]>,
+          )
+          .mockResolvedValue(complete);
+        const { backend, recorder } = recoveryFixture(read);
+
+        await recorder.recoverWorkspace(input);
+
+        expect(backend.agentRunRecover).toHaveBeenCalledExactlyOnceWith({
+          ...input,
+          finalizingEvidence: [{ runId: "foreign-2", version: 5, ...complete }],
+        });
+      },
+    );
+
+    it("recovers without finalizing evidence when the reader is absent", async () => {
+      const { backend, recorder } = recoveryFixture();
+      await recorder.recoverWorkspace(input);
+      expect(backend.agentRunRecover).toHaveBeenCalledExactlyOnceWith({
+        ...input,
+        finalizingEvidence: [],
+      });
+    });
+
+    it("omits evidence for a Run with no status", async () => {
+      const read = vi.fn(async () => complete);
+      const { backend, recorder, rows } = recoveryFixture(read);
+      rows.delete("foreign-1");
+
+      await recorder.recoverWorkspace(input);
+
+      expect(read).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          projectId: "foreign-2-project",
+        }),
+      );
+      expect(backend.agentRunRecover).toHaveBeenCalledExactlyOnceWith({
+        ...input,
+        finalizingEvidence: [{ runId: "foreign-2", version: 5, ...complete }],
+      });
+    });
+
+    it("aggregates Native outcomes and counts owner errors", async () => {
+      const { backend, recorder } = recoveryFixture();
+      backend.agentRunRecover.mockResolvedValueOnce(
+        JSON.stringify([
+          {
+            outcome: "recovered",
+            results: [
+              { runId: "interrupted-run", version: 2, outcome: "interrupted" },
+              {
+                runId: "finalized-run",
+                version: 5,
+                outcome: "finalized",
+                status: "completed",
+              },
+            ],
+          },
+          { outcome: "failed", reason: "AGENT_RUN_OWNER_RECOVERY_FAILED" },
+          {
+            outcome: "recovered",
+            results: [
+              {
+                runId: "stopped-run",
+                version: 6,
+                outcome: "needs_stop_message_replay",
+              },
+              {
+                runId: "unreadable-run",
+                version: 7,
+                outcome: "skipped",
+                reason: "AGENT_RUN_FINALIZING_EVIDENCE_MISSING",
+              },
+            ],
+          },
+          { outcome: "failed", reason: "AGENT_RUN_OWNER_RECOVERY_FAILED" },
+        ]),
+      );
+
+      expect(await recorder.recoverWorkspace(input)).toEqual({
+        kind: "done",
+        results: [
+          { runId: "interrupted-run", outcome: "interrupted" },
+          { runId: "finalized-run", outcome: "finalized" },
+          { runId: "stopped-run", outcome: "needs_stop_message_replay" },
+          { runId: "unreadable-run", outcome: "skipped" },
+        ],
+        ownLeftovers: [],
+        ownerFailures: 2,
+      });
+    });
+
+    it.each([
+      ["agentRunListFinalizing", 0, 0],
+      ["agentRunGetStatus", 0, 0],
+      ["readTurnPersistence", 1, 0],
+      ["agentRunRecover", 2, 1],
+    ] as const)(
+      "discards recovery when the workspace changes during %s",
+      async (step, reads, recoveries) => {
+        const entered = defer();
+        const pending = defer();
+        const pause = async () => {
+          entered.release();
+          await pending.promise;
+        };
+        const read = vi.fn(async () => complete);
+        const { backend, recorder } = recoveryFixture(read);
+        if (step === "readTurnPersistence") {
+          read.mockImplementationOnce(async () => {
+            await pause();
+            return complete;
+          });
+        } else {
+          const method = backend[step];
+          const reply = method.getMockImplementation()!;
+          method.mockImplementationOnce(async (payload) => {
+            const result = await reply(payload);
+            await pause();
+            return result;
+          });
+        }
+
+        const recovery = recorder.recoverWorkspace(input);
+        await Promise.race([entered.promise, recovery]);
+        recorder.forgetAll();
+        pending.release();
+
+        expect(await recovery).toEqual({
+          kind: "skipped",
+          reason: "workspace_changed",
+        });
+        expect(read).toHaveBeenCalledTimes(reads);
+        expect(backend.agentRunRecover).toHaveBeenCalledTimes(recoveries);
+      },
+    );
+
+    it.each([
+      {
+        label: "a leading known code",
+        step: "agentRunListFinalizing",
+        prefix: "AGENT_RUN_OWNER_LOCK_BUSY ",
+        code: "AGENT_RUN_OWNER_LOCK_BUSY",
+      },
+      {
+        label: "an unknown code",
+        step: "agentRunGetStatus",
+        prefix: "AGENT_RUN_UNRECOGNIZED AGENT_RUN_NOT_FOUND ",
+        code: "AGENT_RUN_RECOVERY_FAILED",
+      },
+      {
+        label: "private text",
+        step: "agentRunRecover",
+        prefix: "IO error AGENT_RUN_OWNER_LOCK_BUSY ",
+        code: "AGENT_RUN_RECOVERY_FAILED",
+      },
+    ] as const)(
+      "sanitizes Native errors with $label",
+      async ({ step, prefix, code }) => {
+        const { backend, recorder, warn } = recoveryFixture(
+          async () => complete,
+        );
+        const privatePath = "/private/workspace/lock";
+        backend[step].mockRejectedValueOnce(new Error(prefix + privatePath));
+
+        expect(await recorder.recoverWorkspace(input)).toEqual({
+          kind: "skipped",
+          reason: "native_error",
+          code,
+        });
+        expect(warn.mock.calls.flat().join("\n")).not.toContain(privatePath);
+      },
+    );
+
+    it("skips recovery while quiescing", async () => {
+      const { backend, recorder } = recoveryFixture();
+      await recorder.quiesce();
+      expect(await recorder.recoverWorkspace(input)).toEqual({
+        kind: "skipped",
+        reason: "quiescing",
+      });
+      for (const method of Object.values(backend))
+        expect(method).not.toHaveBeenCalled();
+    });
+
+    it("drains recovery before interrupting for a switch", async () => {
+      const { backend, recorder } = recoveryFixture();
+      expect(await recorder.start(turn)).toEqual({
+        kind: "recorded",
+        runId: "run-1",
+      });
+      const pending = defer();
+      backend.agentRunListFinalizing.mockImplementationOnce(async () => {
+        await pending.promise;
+        return JSON.stringify(finalizing);
+      });
+
+      const recovery = recorder.recoverWorkspace(input);
+      const switching = recorder.beginSwitch("workspace_switched");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const interruptsWhileListing =
+        backend.agentRunInterrupt.mock.calls.length;
+      pending.release();
+      const result = await recovery;
+      await (await switching).resume(false);
+
+      expect(interruptsWhileListing).toBe(0);
+      expect(result).toEqual({ kind: "skipped", reason: "quiescing" });
+      expect(backend.agentRunListFinalizing).toHaveBeenCalledBefore(
+        backend.agentRunInterrupt,
+      );
+      expect(backend.agentRunInterrupt).toHaveBeenCalledTimes(1);
+      expect(backend.agentRunGetStatus).not.toHaveBeenCalled();
+      expect(backend.agentRunRecover).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["the flag closes", false, "not_recording"],
+      [
+        "forgetAll replaces the workspace and the flag closes",
+        true,
+        "workspace_changed",
+      ],
+    ] as const)("stops recovery when %s", async (_, forget, reason) => {
+      const { backend, recorder, disable } = recoveryFixture();
+      const pending = defer();
+      backend.agentRunListFinalizing.mockImplementationOnce(async () => {
+        await pending.promise;
+        return JSON.stringify(finalizing);
+      });
+
+      const recovery = recorder.recoverWorkspace(input);
+      if (forget) recorder.forgetAll();
+      disable();
+      pending.release();
+
+      expect(await recovery).toEqual({ kind: "skipped", reason });
+      expect(backend.agentRunListFinalizing).toHaveBeenCalledTimes(1);
+      expect(backend.agentRunGetStatus).not.toHaveBeenCalled();
+      expect(backend.agentRunRecover).not.toHaveBeenCalled();
+    });
+
+    it("keeps live Runs and admits a start while recovery is pending", async () => {
+      const { backend, recorder, rows } = recoveryFixture();
+      const active = {
+        ...turn,
+        route: "mastra" as const,
+        mastraMemoryTurn: true,
+      };
+      const next = {
+        ...active,
+        operationId: "next",
+        chatSessionId: "next-chat",
+      };
+      expect(await recorder.start(active)).toEqual({
+        kind: "recorded",
+        runId: "run-1",
+      });
+      const previousRow = { ...rows.get("run-1") };
+      const entered = defer();
+      const pending = defer();
+      backend.agentRunRecover.mockImplementationOnce(async () => {
+        entered.release();
+        await pending.promise;
+        return "[]";
+      });
+
+      const recovery = recorder.recoverWorkspace(input);
+      await Promise.race([entered.promise, recovery]);
+      const started = recorder.start(next);
+      try {
+        expect(
+          await Promise.race([
+            started,
+            new Promise<void>((resolve) => setImmediate(resolve)),
+          ]),
+        ).toEqual({ kind: "recorded", runId: "run-2" });
+      } finally {
+        pending.release();
+      }
+
+      expect(await recovery).toEqual({
+        kind: "done",
+        results: [],
+        ownLeftovers: [],
+        ownerFailures: 0,
+      });
+      expect(recorder.resolveMastraMemoryRun(active)).toBe("run-1");
+      expect(recorder.resolveMastraMemoryRun(next)).toBe("run-2");
+      expect(rows.get("run-1")).toEqual(previousRow);
+      expect(backend.agentRunInterrupt).not.toHaveBeenCalled();
+      expect(backend.agentRunRecoverFinalizing).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("own workspace recovery", () => {
+    const input = { minActivityAgeSecs: 30 };
+    const complete = {
+      userMessageComplete: true,
+      assistantMessageComplete: true,
+    };
+
+    function owned(runId: string, status: AgentRunState["status"] = "running") {
+      return {
+        runId,
+        projectId: turn.projectId,
+        chatSessionId: `${runId}-chat`,
+        turnId: `${runId}-turn`,
+        status,
+        version: 4,
+        interruptReason: status === "interrupted" ? "renderer_lost" : null,
+        finalizingTargetStatus: status === "finalizing" ? "completed" : null,
+        originUserMessageId: `${runId}-user`,
+        originAssistantMessageId: `${runId}-assistant` as string | null,
+        activityAt: "2026-12-02 00:00:00",
+      };
+    }
+
+    function listOwned(
+      { backend, rows }: ReturnType<typeof fixture>,
+      ...listed: ReturnType<typeof owned>[]
+    ) {
+      for (const {
+        runId,
+        projectId,
+        chatSessionId,
+        status,
+        version,
+      } of listed) {
+        if (!rows.has(runId))
+          rows.set(runId, {
+            runId,
+            projectId,
+            chatSessionId,
+            status,
+            version,
+            ownedByCaller: true,
+          });
+      }
+      backend.agentRunListOwned.mockResolvedValue(JSON.stringify(listed));
+    }
+
+    it("does not list owned Runs with the flag closed", async () => {
+      const { backend, recorder, disable } = fixture();
+      disable();
+      expect(await recorder.recoverWorkspace(input)).toEqual({
+        kind: "skipped",
+        reason: "not_recording",
+      });
+      expect(backend.agentRunListOwned).not.toHaveBeenCalled();
+    });
+
+    it("interrupts owned leftovers in all active statuses after foreign recovery", async () => {
+      const setup = fixture();
+      const { backend, recorder } = setup;
+      const active = (
+        ["running", "waiting_user", "waiting_approval"] as const
+      ).map((status) => owned(status, status));
+      listOwned(setup, ...active);
+      backend.agentRunRecover.mockResolvedValueOnce(
+        JSON.stringify([
+          {
+            outcome: "recovered",
+            results: [{ runId: "foreign", version: 2, outcome: "interrupted" }],
+          },
+        ]),
+      );
+
+      const result = await recorder.recoverWorkspace(input);
+
+      expect(backend.agentRunListOwned).toHaveBeenCalledExactlyOnceWith({});
+      expect(backend.agentRunRecover).toHaveBeenCalledBefore(
+        backend.agentRunListOwned,
+      );
+      expect(backend.agentRunInterrupt.mock.calls).toEqual(
+        active.map(({ runId, status, version }) => [
+          {
+            runId,
+            expectedStatus: status,
+            version,
+            reason: "workspace_switched",
+          },
+        ]),
+      );
+      expect(result).toEqual({
+        kind: "done",
+        results: [{ runId: "foreign", outcome: "interrupted" }],
+        ownerFailures: 0,
+        ownLeftovers: active.map(({ runId }) => ({
+          runId,
+          outcome: "interrupted",
+        })),
+      });
+    });
+
+    it("leaves interrupted owned Runs untouched", async () => {
+      const setup = fixture();
+      const { backend, recorder } = setup;
+      listOwned(setup, owned("paused", "interrupted"), owned("leftover"));
+
+      await recorder.recoverWorkspace(input);
+
+      expect(backend.agentRunInterrupt.mock.calls).toEqual([
+        [expect.objectContaining({ runId: "leftover" })],
+      ]);
+      expect(backend.agentRunRecoverFinalizing).not.toHaveBeenCalled();
+    });
+
+    it("leaves an owned Run with a tracked runId untouched", async () => {
+      const setup = fixture();
+      const { backend, recorder } = setup;
+      await recorder.start(turn);
+      // Use a different turn to exercise the runId check independently.
+      listOwned(
+        setup,
+        { ...owned("run-1"), chatSessionId: turn.chatSessionId, version: 0 },
+        owned("leftover"),
+      );
+
+      await recorder.recoverWorkspace(input);
+
+      expect(backend.agentRunInterrupt.mock.calls).toEqual([
+        [expect.objectContaining({ runId: "leftover" })],
+      ]);
+    });
+
+    it("leaves a Native insert with a matching pending start untouched", async () => {
+      const setup = fixture();
+      const { backend, recorder } = setup;
+      const inserted = defer();
+      const pending = defer();
+      const insert = backend.agentRunStart.getMockImplementation()!;
+      backend.agentRunStart.mockImplementationOnce(async (payload) => {
+        const result = await insert(payload);
+        inserted.release();
+        await pending.promise;
+        return result;
+      });
+
+      const start = recorder.start(turn);
+      try {
+        await Promise.race([inserted.promise, start]);
+        listOwned(
+          setup,
+          {
+            ...owned("run-1"),
+            chatSessionId: turn.chatSessionId,
+            turnId: turn.operationId,
+            version: 0,
+            originUserMessageId: turn.userMessageId,
+            originAssistantMessageId: turn.assistantMessageId,
+          },
+          { ...owned("leftover"), turnId: turn.operationId },
+        );
+        await recorder.recoverWorkspace(input);
+
+        expect(backend.agentRunInterrupt.mock.calls).toEqual([
+          [expect.objectContaining({ runId: "leftover" })],
+        ]);
+      } finally {
+        pending.release();
+        expect(await start).toEqual({ kind: "recorded", runId: "run-1" });
+      }
+    });
+
+    it("passes stored message identities and evidence for owned finalizing Runs", async () => {
+      const read = vi.fn(async () => complete);
+      const setup = fixture(read);
+      const { backend, recorder } = setup;
+      const run = owned("finishing", "finalizing");
+      listOwned(setup, run);
+
+      const result = await recorder.recoverWorkspace(input);
+
+      expect(read).toHaveBeenCalledExactlyOnceWith({
+        projectId: run.projectId,
+        chatSessionId: run.chatSessionId,
+        userMessageId: run.originUserMessageId,
+        assistantMessageId: run.originAssistantMessageId,
+      });
+      expect(backend.agentRunRecoverFinalizing).toHaveBeenCalledExactlyOnceWith(
+        {
+          runId: run.runId,
+          version: run.version,
+          reason: "workspace_switched",
+          ...complete,
+        },
+      );
+      expect(result).toMatchObject({
+        kind: "done",
+        ownLeftovers: [{ runId: run.runId, outcome: "finalized" }],
+      });
+    });
+
+    it.each([
+      ["no reader", undefined],
+      [
+        "a reader exception",
+        () => Promise.reject(new Error("private reader text")),
+      ],
+      [
+        "non-boolean evidence",
+        () =>
+          Promise.resolve({ ...complete, assistantMessageComplete: "false" }),
+      ],
+      [
+        "a missing boolean",
+        () => Promise.resolve({ assistantMessageComplete: true }),
+      ],
+      ["null evidence", () => Promise.resolve(null)],
+      ["no assistant ID", () => Promise.resolve(complete)],
+    ] as const)(
+      "leaves owned finalizing Runs untouched with %s",
+      async (problem, read) => {
+        const reader =
+          read &&
+          vi
+            .fn<NonNullable<Parameters<typeof fixture>[0]>>()
+            .mockImplementation(
+              read as NonNullable<Parameters<typeof fixture>[0]>,
+            );
+        const setup = fixture(reader);
+        const { backend, recorder, rows } = setup;
+        const run = owned("finishing", "finalizing");
+        if (problem === "no assistant ID") run.originAssistantMessageId = null;
+        listOwned(setup, run, owned("leftover"));
+
+        await recorder.recoverWorkspace(input);
+
+        expect(backend.agentRunInterrupt.mock.calls).toEqual([
+          [expect.objectContaining({ runId: "leftover" })],
+        ]);
+        expect(backend.agentRunRecoverFinalizing).not.toHaveBeenCalled();
+        expect(rows.get(run.runId)?.status).toBe("finalizing");
+        if (reader)
+          expect(reader).toHaveBeenCalledTimes(
+            problem === "no assistant ID" ? 0 : 1,
+          );
+      },
+    );
+
+    it.each([
+      ["agentRunInterrupt", "running"],
+      ["agentRunRecoverFinalizing", "finalizing"],
+    ] as const)(
+      "continues after an owned row error in %s without logging private data",
+      async (method, status) => {
+        const setup = fixture(async () => complete);
+        const { backend, recorder, warn } = setup;
+        const privateRun = "private-run";
+        listOwned(setup, owned(privateRun, status), owned("leftover"));
+        backend[method].mockRejectedValueOnce(
+          new Error(
+            `AGENT_RUN_VERSION_OR_STATUS_MISMATCH private Native text /private/workspace ${privateRun}`,
+          ),
+        );
+
+        expect(await recorder.recoverWorkspace(input)).toEqual({
+          kind: "done",
+          results: [],
+          ownerFailures: 0,
+          ownLeftovers: [{ runId: "leftover", outcome: "interrupted" }],
+        });
+        expect(backend[method]).toHaveBeenCalledWith(
+          expect.objectContaining({ runId: privateRun }),
+        );
+        expect(warn).toHaveBeenCalledExactlyOnceWith(
+          "AGENT_RUN_VERSION_OR_STATUS_MISMATCH",
+        );
+        const log = warn.mock.calls.flat().join("\n");
+        for (const privateText of [
+          "private Native text",
+          "/private/workspace",
+          privateRun,
+        ])
+          expect(log).not.toContain(privateText);
+      },
+    );
+
+    describe.each(["not_recording", "quiescing", "workspace_changed"] as const)(
+      "owned recovery stops with %s",
+      (reason) => {
+        it.each([
+          ["agentRunRecover", 0, 0, 0, 0],
+          ["agentRunListOwned", 1, 0, 0, 0],
+          ["readTurnPersistence", 1, 1, 0, 0],
+          ["agentRunRecoverFinalizing", 1, 1, 1, 0],
+          ["agentRunInterrupt", 1, 1, 1, 1],
+        ] as const)(
+          "after awaiting %s",
+          async (step, lists, reads, finalizes, interrupts) => {
+            const entered = defer();
+            const pending = defer();
+            async function pause() {
+              entered.release();
+              await pending.promise;
+            }
+            const read = vi.fn(async () => complete);
+            const setup = fixture(read);
+            const { backend, recorder, disable } = setup;
+            listOwned(
+              setup,
+              owned("finishing", "finalizing"),
+              owned("first"),
+              owned("next"),
+            );
+            if (step === "readTurnPersistence") {
+              read.mockImplementationOnce(async () => {
+                await pause();
+                return complete;
+              });
+            } else {
+              const method = backend[step];
+              const reply = method.getMockImplementation()!;
+              method.mockImplementationOnce(async (payload) => {
+                const result = await reply(payload);
+                await pause();
+                return result;
+              });
+            }
+
+            const recovery = recorder.recoverWorkspace(input);
+            let drain: Promise<void> | undefined;
+            try {
+              expect(
+                await Promise.race([
+                  entered.promise.then(() => "entered"),
+                  recovery,
+                ]),
+              ).toBe("entered");
+              if (reason === "not_recording") disable();
+              else if (reason === "workspace_changed") recorder.forgetAll();
+              else {
+                drain = recorder.quiesce();
+                expect(
+                  await Promise.race([
+                    drain.then(() => "drained"),
+                    new Promise<string>((resolve) =>
+                      setImmediate(() => resolve("pending")),
+                    ),
+                  ]),
+                ).toBe("pending");
+              }
+            } finally {
+              pending.release();
+            }
+
+            expect(await recovery).toEqual({ kind: "skipped", reason });
+            await drain;
+            expect(backend.agentRunListOwned).toHaveBeenCalledTimes(lists);
+            expect(read).toHaveBeenCalledTimes(reads);
+            expect(backend.agentRunRecoverFinalizing).toHaveBeenCalledTimes(
+              finalizes,
+            );
+            expect(backend.agentRunInterrupt).toHaveBeenCalledTimes(interrupts);
+          },
+        );
+      },
+    );
+  });
+
   it("binds memory only to the admitted live Mastra Run for this sender, turn and conversation", async () => {
     for (const input of [turn, { ...turn, route: "mastra" as const }]) {
       const { recorder } = fixture();
@@ -304,6 +1132,45 @@ describe("AgentRun recorder", () => {
     );
   });
 
+  it.each([
+    ["finalizing", "agentRunBeginFinalizing", "finalizing"],
+    ["finalized", "agentRunFinishFinalizing", "completed"],
+    ["closed terminal", "agentRunFinishWithoutMessages", "cancelled"],
+    ["closed interrupt", "agentRunInterrupt", "interrupted"],
+  ] as const)(
+    "checks the project before %s reaches Native",
+    async (event, nativeMethod, status) => {
+      for (const project of [{ projectId: turn.projectId }, {}]) {
+        const { recorder, backend } = fixture();
+        const key = { senderId: turn.senderId, operationId: turn.operationId };
+        const begin = (run: typeof key & { projectId?: string }) =>
+          recorder.beginFinalizing(run, "completed", turn.assistantMessageId);
+        const invoke = {
+          finalizing: begin,
+          finalized: (run: typeof key) => recorder.finishFinalizing(run),
+          "closed terminal": (run: typeof key) =>
+            recorder.finishWithoutMessages(run, "user_stop"),
+          "closed interrupt": (run: typeof key) =>
+            recorder.interrupt(run, "renderer_lost"),
+        }[event];
+        await recorder.start(turn);
+        if (event === "finalized") await begin(key);
+        for (const method of Object.values(backend)) method.mockClear();
+
+        const otherProject = { ...key, projectId: "other" };
+        await expect(invoke(otherProject)).resolves.toBeUndefined();
+        for (const method of Object.values(backend)) {
+          expect(method).not.toHaveBeenCalled();
+        }
+        await expect(invoke({ ...key, ...project })).resolves.toMatchObject({
+          runId: "run-1",
+          status,
+        });
+        expect(backend[nativeMethod]).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
   it("makes no Native call with the flag closed, including through existing handles", async () => {
     const { backend, recorder, recordedRun, disable } = fixture();
     const { transact } = await recordedRun();
@@ -372,6 +1239,13 @@ describe("AgentRun recorder", () => {
     const recorded = { kind: "recorded", runId: "run-1" };
     expect(await Promise.all([first, second])).toEqual([recorded, recorded]);
     expect(await recorder.start(turn)).toEqual(recorded);
+    expect(
+      await recorder.start({
+        ...turn,
+        mastraMemoryTurn: false,
+        supersede: undefined,
+      }),
+    ).toEqual(recorded);
     expect(backend.agentRunStart).toHaveBeenCalledExactlyOnceWith({
       runId: "run-1",
       projectId: "project",
@@ -384,10 +1258,51 @@ describe("AgentRun recorder", () => {
       modelId: "model",
       endpointHash: "endpoint-hash",
     });
-    expect(await recorder.start({ ...turn, senderId: 8 })).toEqual({
+    expect(
+      await recorder.start({ ...turn, senderId: 8, chatSessionId: "other" }),
+    ).toEqual({
       kind: "recorded",
       runId: "run-2",
     });
+  });
+
+  it.each(
+    Object.entries({
+      route: "legacy",
+      mastraMemoryTurn: true,
+      userMessageId: "other-user",
+      assistantMessageId: "other-assistant",
+      providerId: "other-provider",
+      modelId: "other-model",
+      endpointHash: "other-endpoint-hash",
+      supersede: "other-run",
+      projectId: "other-project",
+      chatSessionId: "other-chat",
+    } as const),
+  )("refuses a start replay with a changed %s", async (field, value) => {
+    const { backend, recorder } = fixture();
+    const input = { ...turn, route: "mastra" } as const;
+    const started = { kind: "recorded", runId: "run-1" };
+    expect(await recorder.start(input)).toEqual(started);
+    expect(await recorder.start({ ...input, [field]: value })).toEqual({
+      kind: "unrecorded",
+    });
+    expect(await recorder.start(input)).toEqual(started);
+    expect(backend.agentRunStart).toHaveBeenCalledTimes(1);
+    expect(backend.agentRunStartSuperseding).not.toHaveBeenCalled();
+    expect(await recorder.recordResponse(response)).toBe("recorded");
+    expect(recorder.resolveRun(resolveInput)).toMatchObject(started);
+  });
+
+  it("refuses a legacy fallback during a pending Mastra start", async () => {
+    const { backend, recorder } = fixture();
+    const mastra = recorder.start({ ...turn, route: "mastra" });
+    const legacy = recorder.start(turn);
+    expect(await Promise.all([mastra, legacy])).toEqual([
+      { kind: "recorded", runId: "run-1" },
+      { kind: "unrecorded" },
+    ]);
+    expect(backend.agentRunStart).toHaveBeenCalledTimes(1);
   });
 
   it("uses the interrupted Run version for a superseding start and closes its old handle", async () => {
@@ -477,6 +1392,94 @@ describe("AgentRun recorder", () => {
     expect(backend.agentRunAppendToolCalls).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    {
+      kind: "with tools",
+      toolUses: [...response.toolUses, { ...response.toolUses[0], id: "" }],
+    },
+    { kind: "without tools", toolUses: [] },
+  ])(
+    "rejects a mismatched chatMessageId $kind without writes",
+    async ({ toolUses }) => {
+      const { backend, recorder } = fixture();
+      expect(await recorder.start(turn)).toEqual({
+        kind: "recorded",
+        runId: "run-1",
+      });
+      expect(
+        await recorder.recordResponse({
+          ...response,
+          chatMessageId: "other-assistant",
+          toolUses,
+        }),
+      ).toBe("failed");
+      expect(backend.agentRunAppendToolCalls).not.toHaveBeenCalled();
+      expect(backend.agentRunAddAuditExecutionId).not.toHaveBeenCalled();
+      expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+      expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
+
+      expect(await recorder.recordResponse(response)).toBe("recorded");
+      expect(recorder.resolveRun(resolveInput)).toMatchObject({
+        kind: "recorded",
+        runId: "run-1",
+      });
+    },
+  );
+
+  it("preserves a recorded execution after a mismatched chatMessageId in the same Run", async () => {
+    const { backend, recorder, recordedRun } = fixture();
+    const { runId } = await recordedRun();
+
+    const result = await recorder.recordResponse({
+      ...response,
+      chatMessageId: "other-assistant",
+    });
+    expect(recorder.resolveRun(resolveInput)).toMatchObject({
+      kind: "recorded",
+      runId,
+    });
+    expect(result).toBe("failed");
+    expect(backend.agentRunAppendToolCalls).toHaveBeenCalledTimes(1);
+    expect(backend.agentRunAddAuditExecutionId).not.toHaveBeenCalled();
+    expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+
+    const nextTool = { ...response.toolUses[0], id: "write-2" };
+    expect(
+      await recorder.recordResponse({ ...response, toolUses: [nextTool] }),
+    ).toBe("recorded");
+    expect(backend.agentRunAppendToolCalls).toHaveBeenNthCalledWith(2, {
+      runId,
+      entries: [
+        expect.objectContaining({
+          executionId: response.executionId,
+          toolCallId: nextTool.id,
+        }),
+      ],
+    });
+  });
+
+  it("preserves a recorded execution after a mismatched chatMessageId in another Run", async () => {
+    const { recorder, recordedRun } = fixture();
+    const { runId } = await recordedRun();
+    const other = {
+      ...turn,
+      operationId: "other",
+      chatSessionId: "other",
+      assistantMessageId: "other-assistant",
+    };
+    expect(await recorder.start(other)).toEqual({
+      kind: "recorded",
+      runId: "run-2",
+    });
+
+    const result = await recorder.recordResponse({ ...response, ...other });
+    expect(recorder.resolveRun(resolveInput)).toMatchObject({
+      kind: "recorded",
+      runId,
+    });
+    expect(result).toBe("failed");
+  });
+
   it("adds only the audit execution ID when all tool call IDs are blank", async () => {
     const { backend, recorder } = fixture();
     await recorder.start(turn);
@@ -499,6 +1502,84 @@ describe("AgentRun recorder", () => {
       reason: "ledger_write_failed",
     });
     expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
+  });
+
+  it.each(["interrupted", "finalizing"] as const)(
+    "skips ledger writes for a response received while %s",
+    async (status) => {
+      const { backend, recorder } = fixture();
+      await recorder.start(turn);
+      if (status === "interrupted") {
+        await recorder.interruptSender(turn.senderId, "renderer_lost");
+      } else {
+        await recorder.beginFinalizing(
+          turn,
+          "user_stop",
+          turn.assistantMessageId,
+        );
+      }
+      expect(await recorder.recordResponse(response)).toBe("failed");
+      expect(backend.agentRunAppendToolCalls).not.toHaveBeenCalled();
+      expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects a repeated tool call in the same execution", async () => {
+    const { recorder, recordedRun, warn } = fixture();
+    const { runId } = await recordedRun();
+
+    expect(await recorder.recordResponse(response)).toBe(
+      "marked_not_resumable",
+    );
+    expect(warn).toHaveBeenCalledWith(
+      `${runId} AGENT_RUN_DUPLICATE_TOOL_CALL_ID`,
+    );
+  });
+
+  it("skips the resumability mark when Native rejects an append after interruption", async () => {
+    const { backend, recorder, rows } = fixture();
+    await recorder.start(turn);
+    const nativeAppend =
+      backend.agentRunAppendToolCalls.getMockImplementation()!;
+    backend.agentRunAppendToolCalls.mockImplementationOnce(async (payload) => {
+      rows.set("run-1", {
+        ...rows.get("run-1")!,
+        version: 1,
+        status: "interrupted",
+      });
+      return nativeAppend(payload);
+    });
+    expect(await recorder.recordResponse(response)).toBe("failed");
+    expect(backend.agentRunAppendToolCalls).toHaveBeenCalledTimes(1);
+    expect(backend.agentRunGetStatus).toHaveBeenCalledExactlyOnceWith({
+      runId: "run-1",
+    });
+    expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+  });
+
+  it("keeps audit writes for blank IDs and tool-free responses after interruption", async () => {
+    const { backend, recorder } = fixture();
+    await recorder.start(turn);
+    await recorder.interruptSender(turn.senderId, "renderer_lost");
+    expect(
+      await recorder.recordResponse({
+        ...response,
+        toolUses: [{ ...response.toolUses[0], id: "" }],
+      }),
+    ).toBe("failed");
+    expect(
+      await recorder.recordResponse({
+        ...response,
+        executionId: "tool-free",
+        toolUses: [],
+      }),
+    ).toBe("recorded");
+    expect(backend.agentRunAddAuditExecutionId.mock.calls).toEqual([
+      [{ runId: "run-1", executionId: response.executionId }],
+      [{ runId: "run-1", executionId: "tool-free" }],
+    ]);
+    expect(backend.agentRunAppendToolCalls).not.toHaveBeenCalled();
+    expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
   });
 
   it.each(["first response", "reused execution ID"])(
@@ -602,41 +1683,120 @@ describe("AgentRun recorder", () => {
     const other = { ...turn, operationId: "other", chatSessionId: "other" };
     await recorder.start(other);
     expect(await recorder.recordResponse({ ...response, ...other })).toBe(
+      "marked_not_resumable",
+    );
+    expect(backend.agentRunMarkNotResumable).toHaveBeenCalledExactlyOnceWith({
+      runId: "run-2",
+      expectedStatus: "running",
+      reason: "ledger_write_failed",
+    });
+    expect(backend.agentRunAppendToolCalls).toHaveBeenCalledTimes(1);
+    expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
+    const op = vi.fn();
+    await expect(transact(op)).rejects.toThrow("AGENT_RUN_NOT_FOUND");
+    expect(op).not.toHaveBeenCalled();
+
+    expect(await recorder.recordResponse(response)).toBe(
+      "marked_not_resumable",
+    );
+    expect(backend.agentRunAppendToolCalls).toHaveBeenCalledTimes(1);
+    expect(backend.agentRunMarkNotResumable).toHaveBeenNthCalledWith(2, {
+      runId: "run-1",
+      expectedStatus: "running",
+      reason: "ledger_write_failed",
+    });
+  });
+
+  it("revokes the live Run handle when an interrupted Run submits a colliding execution", async () => {
+    const { backend, recorder, recordedRun } = fixture();
+    const { transact } = await recordedRun();
+    const other = { ...turn, senderId: 8, chatSessionId: "other" };
+    await recorder.start(other);
+    await recorder.interruptSender(other.senderId, "renderer_lost");
+    expect(await recorder.recordResponse({ ...response, ...other })).toBe(
       "failed",
     );
-    expect(await recorder.recordResponse(response)).toBe("failed");
     expect(backend.agentRunAppendToolCalls).toHaveBeenCalledTimes(1);
     expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
     expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
     const op = vi.fn();
-    await expect(transact(op)).rejects.toThrow();
+    await expect(transact(op)).rejects.toThrow("AGENT_RUN_NOT_FOUND");
     expect(op).not.toHaveBeenCalled();
   });
 
-  it("reserves an execution while its first append is in Native", async () => {
+  it("marks both Runs when an execution collides during status refresh", async () => {
     const { backend, recorder } = fixture();
     const other = { ...turn, operationId: "other", chatSessionId: "other" };
     await recorder.start(turn);
     await recorder.start(other);
+    backend.agentRunInterrupt.mockRejectedValueOnce(
+      new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH"),
+    );
+    await expect(recorder.interrupt(turn, "renderer_lost")).rejects.toThrow(
+      "AGENT_RUN_VERSION_OR_STATUS_MISMATCH",
+    );
     const entered = defer();
     const release = defer();
-    const nativeAppend =
-      backend.agentRunAppendToolCalls.getMockImplementation()!;
-    backend.agentRunAppendToolCalls.mockImplementationOnce(async (payload) => {
+    const nativeStatus = backend.agentRunGetStatus.getMockImplementation()!;
+    backend.agentRunGetStatus.mockImplementationOnce(async (payload) => {
       entered.release();
       await release.promise;
-      return nativeAppend(payload);
+      return nativeStatus(payload);
     });
     const first = recorder.recordResponse(response);
     await entered.promise;
-    expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
     const second = await recorder.recordResponse({ ...response, ...other });
     release.release();
-    expect(second).toBe("failed");
-    expect(await first).toBe("failed");
-    expect(backend.agentRunAppendToolCalls).toHaveBeenCalledTimes(1);
-    expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
+    expect(await first).toBe("marked_not_resumable");
+    expect(second).toBe("marked_not_resumable");
+    expect(backend.agentRunAppendToolCalls).not.toHaveBeenCalled();
+    expect(backend.agentRunMarkNotResumable.mock.calls).toEqual(
+      ["run-2", "run-1"].map((runId) => [
+        { runId, expectedStatus: "running", reason: "ledger_write_failed" },
+      ]),
+    );
   });
+
+  it.each(["valid IDs", "mixed IDs"])(
+    "reserves an execution while its first append is in Native with %s",
+    async (ids) => {
+      const { backend, recorder } = fixture();
+      const other = { ...turn, operationId: "other", chatSessionId: "other" };
+      await recorder.start(turn);
+      await recorder.start(other);
+      const entered = defer();
+      const release = defer();
+      const nativeAppend =
+        backend.agentRunAppendToolCalls.getMockImplementation()!;
+      backend.agentRunAppendToolCalls.mockImplementationOnce(
+        async (payload) => {
+          entered.release();
+          await release.promise;
+          return nativeAppend(payload);
+        },
+      );
+      const first = recorder.recordResponse({
+        ...response,
+        toolUses:
+          ids === "valid IDs"
+            ? response.toolUses
+            : [...response.toolUses, { ...response.toolUses[0], id: "" }],
+      });
+      await entered.promise;
+      expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
+      const second = await recorder.recordResponse({ ...response, ...other });
+      release.release();
+      expect(second).toBe("marked_not_resumable");
+      expect(await first).toBe("failed");
+      expect(backend.agentRunAppendToolCalls).toHaveBeenCalledTimes(1);
+      expect(backend.agentRunMarkNotResumable).toHaveBeenCalledExactlyOnceWith({
+        runId: "run-2",
+        expectedStatus: "running",
+        reason: "ledger_write_failed",
+      });
+      expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
+    },
+  );
 
   it("rejects cross-Run port calls inside a transaction before Native", async () => {
     const { backend, recorder, recordedRun } = fixture();
@@ -714,6 +1874,306 @@ describe("AgentRun recorder", () => {
       version: 1,
     });
     expect(backend.agentRunOpenApproval).toHaveBeenCalledOnce();
+  });
+
+  // Contract-level tests with a fake Native backend.
+  describe("transaction admission during a workspace switch", () => {
+    it("drains an awaiting op before interrupting the Run", async () => {
+      const { backend, recorder, recordedRun } = fixture();
+      const { transact } = await recordedRun();
+      const entered = defer();
+      const release = defer();
+      const opening = transact(async (expectedVersion) => {
+        entered.release();
+        await release.promise;
+        return recorder.openApproval({ ...approval, expectedVersion });
+      });
+      await entered.promise;
+      const switching = recorder.interruptForSwitch("workspace_switched");
+      release.release();
+
+      await expect(opening).resolves.toMatchObject({
+        status: "waiting_approval",
+      });
+      await expect(switching).resolves.toEqual([]);
+      expect(backend.agentRunOpenApproval).toHaveBeenCalledBefore(
+        backend.agentRunInterrupt,
+      );
+      expect(backend.agentRunInterrupt).toHaveBeenCalledExactlyOnceWith({
+        runId: approval.runId,
+        version: 1,
+        expectedStatus: "waiting_approval",
+        reason: "workspace_switched",
+      });
+    });
+
+    it("drains a transaction queued behind another transaction", async () => {
+      const { backend, recorder, recordedRun, rows } = fixture();
+      const { runId, transact } = await recordedRun();
+      const entered = defer();
+      const release = defer();
+      const first = transact(async () => {
+        entered.release();
+        await release.promise;
+        return rows.get(runId)!;
+      });
+      await entered.promise;
+      const queued = vi.fn((expectedVersion: number) =>
+        recorder.openApproval({ ...approval, expectedVersion }),
+      );
+      const opening = transact(queued);
+      const switching = recorder.interruptForSwitch("workspace_switched");
+      expect(queued).not.toHaveBeenCalled();
+      release.release();
+
+      await first;
+      await expect(opening).resolves.toMatchObject({
+        status: "waiting_approval",
+      });
+      await expect(switching).resolves.toEqual([]);
+      expect(backend.agentRunOpenApproval).toHaveBeenCalledBefore(
+        backend.agentRunInterrupt,
+      );
+    });
+
+    it("drains a transaction preparing with a Native status read", async () => {
+      const { backend, recorder, recordedRun } = fixture();
+      const { transact } = await recordedRun();
+      await expect(
+        transact(() => Promise.reject(new Error("refresh required"))),
+      ).rejects.toThrow("refresh required");
+      const entered = defer();
+      const release = defer();
+      const readStatus = backend.agentRunGetStatus.getMockImplementation()!;
+      backend.agentRunGetStatus.mockImplementationOnce(async (payload) => {
+        entered.release();
+        await release.promise;
+        return readStatus(payload);
+      });
+      const opening = transact((expectedVersion) =>
+        recorder.openApproval({ ...approval, expectedVersion }),
+      );
+      await entered.promise;
+      const switching = recorder.interruptForSwitch("workspace_switched");
+      release.release();
+
+      await expect(opening).resolves.toMatchObject({
+        status: "waiting_approval",
+      });
+      await expect(switching).resolves.toEqual([]);
+      expect(backend.agentRunOpenApproval).toHaveBeenCalledBefore(
+        backend.agentRunInterrupt,
+      );
+    });
+
+    it("rejects new transactions and calls outside an admitted transaction", async () => {
+      const { backend, recorder, recordedRun } = fixture();
+      const { runId, transact } = await recordedRun();
+      const switching = recorder.interruptForSwitch("workspace_switched");
+      const op = vi.fn();
+
+      await expect(transact(op)).rejects.toThrow("AGENT_RUN_QUIESCING");
+      await expect(
+        recorder.openApproval({ ...approval, expectedVersion: 0 }),
+      ).rejects.toThrow("AGENT_RUN_QUIESCING");
+      await expect(recorder.getPendingApproval(runId)).rejects.toThrow(
+        "AGENT_RUN_QUIESCING",
+      );
+      await switching;
+      expect(op).not.toHaveBeenCalled();
+      expect(backend.agentRunOpenApproval).not.toHaveBeenCalled();
+      expect(backend.agentRunGetPendingApproval).not.toHaveBeenCalled();
+    });
+
+    it("rejects a second port call after admission closes", async () => {
+      const { backend, recorder, recordedRun } = fixture();
+      const { runId, transact } = await recordedRun();
+      const entered = defer();
+      const release = defer();
+      const transaction = transact(async (expectedVersion) => {
+        const opened = await recorder.openApproval({
+          ...approval,
+          expectedVersion,
+        });
+        entered.release();
+        await release.promise;
+        await expect(recorder.getPendingApproval(runId)).rejects.toThrow(
+          "AGENT_RUN_QUIESCING",
+        );
+        return opened;
+      });
+      await entered.promise;
+      const switching = recorder.interruptForSwitch("workspace_switched");
+      release.release();
+
+      await transaction;
+      await switching;
+      expect(backend.agentRunGetPendingApproval).not.toHaveBeenCalled();
+    });
+
+    it("rejects a continuation after the op has returned", async () => {
+      const { backend, recorder, recordedRun, rows } = fixture();
+      const { runId, transact } = await recordedRun();
+      const resume = defer();
+      let read!: Promise<unknown>;
+      await transact(async () => {
+        read = resume.promise.then(() => recorder.getPendingApproval(runId));
+        return rows.get(runId)!;
+      });
+      const switching = recorder.interruptForSwitch("workspace_switched");
+      resume.release();
+
+      await expect(read).rejects.toThrow("AGENT_RUN_QUIESCING");
+      await switching;
+      expect(backend.agentRunGetPendingApproval).not.toHaveBeenCalled();
+    });
+
+    it("drains the first pending approval read only", async () => {
+      const { backend, recorder, recordedRun } = fixture();
+      const { runId, transact } = await recordedRun();
+      const opened = await recorder.openApproval({
+        ...approval,
+        expectedVersion: 0,
+      });
+      const release = defer();
+      const reading = transact(async () => {
+        await release.promise;
+        await expect(recorder.getPendingApproval(runId)).resolves.toMatchObject(
+          {
+            interactionId: approval.interactionId,
+            version: 2,
+          },
+        );
+        await expect(
+          recorder.decideApproval({
+            runId,
+            interactionId: approval.interactionId,
+            interactionVersion: 2,
+            expectedVersion: opened.version,
+            decision: "approved",
+          }),
+        ).rejects.toThrow("AGENT_RUN_QUIESCING");
+        return opened;
+      });
+      const switching = recorder.interruptForSwitch("workspace_switched");
+      release.release();
+
+      await reading;
+      await switching;
+      expect(backend.agentRunGetPendingApproval).toHaveBeenCalledOnce();
+      expect(backend.agentRunDecideApproval).not.toHaveBeenCalled();
+    });
+
+    it.each(["open", "read"])(
+      "rejects an admitted %s when recording is disabled",
+      async (operation) => {
+        const { backend, recorder, recordedRun, rows, disable } = fixture();
+        const { runId, transact } = await recordedRun();
+        const entered = defer();
+        const release = defer();
+        const transaction = transact(async (expectedVersion) => {
+          entered.release();
+          await release.promise;
+          if (operation === "open")
+            return recorder.openApproval({ ...approval, expectedVersion });
+          await recorder.getPendingApproval(runId);
+          return rows.get(runId)!;
+        });
+        await entered.promise;
+        const switching = recorder.interruptForSwitch("workspace_switched");
+        disable();
+        release.release();
+
+        await expect(transaction).rejects.toThrow("AGENT_RUN_NOT_RECORDING");
+        await expect(switching).resolves.toEqual([]);
+        expect(backend.agentRunGetPendingApproval).not.toHaveBeenCalled();
+        expect(backend.agentRunOpenApproval).not.toHaveBeenCalled();
+        expect(backend.agentRunInterrupt).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["open", "read"])(
+      "rejects a cross-Run %s during a switch before Native",
+      async (operation) => {
+        const { backend, recorder, recordedRun } = fixture();
+        const { transact } = await recordedRun();
+        await recorder.start({
+          ...turn,
+          operationId: "other",
+          chatSessionId: "other",
+        });
+        const release = defer();
+        const transaction = transact(async (expectedVersion) => {
+          await release.promise;
+          if (operation === "open")
+            return recorder.openApproval({
+              ...approval,
+              runId: "run-2",
+              expectedVersion,
+            });
+          await recorder.getPendingApproval("run-2");
+          return {
+            runId: "run-1",
+            version: expectedVersion,
+            status: "running",
+          };
+        });
+        const switching = recorder.interruptForSwitch("workspace_switched");
+        release.release();
+
+        await expect(transaction).rejects.toThrow();
+        await switching;
+        expect(backend.agentRunOpenApproval).not.toHaveBeenCalled();
+        expect(backend.agentRunGetPendingApproval).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it("rejects a stale transaction result when the admitted approval finishes after the callback", async () => {
+    const { backend, recorder, recordedRun, rows } = fixture();
+    const { runId, transact } = await recordedRun();
+    const previous = rows.get(runId)!;
+    const entered = defer();
+    const release = defer();
+    const nativeOpen = backend.agentRunOpenApproval.getMockImplementation()!;
+    backend.agentRunOpenApproval.mockImplementationOnce(async (payload) => {
+      entered.release();
+      await release.promise;
+      return nativeOpen(payload);
+    });
+
+    const transaction = transact(async (expectedVersion) => {
+      void recorder.openApproval({ ...approval, expectedVersion });
+      await entered.promise;
+      return previous;
+    });
+    await entered.promise;
+    const next = recorder.beginFinalizing(
+      turn,
+      "completed",
+      turn.assistantMessageId,
+    );
+    release.release();
+    const [outcome, finalizing] = await Promise.allSettled([transaction, next]);
+    expect(outcome).toMatchObject({
+      status: "rejected",
+      reason: new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH"),
+    });
+    expect(finalizing).toMatchObject({
+      status: "fulfilled",
+      value: { runId, status: "finalizing", version: 2 },
+    });
+    expect(backend.agentRunOpenApproval).toHaveBeenCalledOnce();
+    expect(backend.agentRunGetStatus).toHaveBeenCalledExactlyOnceWith({
+      runId,
+    });
+    expect(backend.agentRunBeginFinalizing).toHaveBeenCalledExactlyOnceWith({
+      runId,
+      version: 1,
+      expectedStatus: "waiting_approval",
+      target: "completed",
+      assistantMessageId: turn.assistantMessageId,
+    });
   });
 
   it("queues finalization behind a standalone openApproval", async () => {
@@ -1096,6 +2556,7 @@ describe("AgentRun recorder", () => {
       "interrupted",
       "interrupted",
     ]);
+    rows.clear();
     recorder.forgetAll();
     expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
     await expect(transact(op)).rejects.toThrow("AGENT_RUN_WORKSPACE_CHANGED");
@@ -1124,8 +2585,482 @@ describe("AgentRun recorder", () => {
     expect(rows.get("run-1")?.status).toBe("interrupted");
   });
 
+  describe("workspace switch lease", () => {
+    it("T1 keeps live Run bindings when a switch is cancelled", async () => {
+      const { backend, recorder, recordedRun } = fixture();
+      const { runId } = await recordedRun();
+      backend.agentRunInterrupt.mockRejectedValueOnce(
+        new Error("AGENT_RUN_OWNER_MISMATCH"),
+      );
+
+      const lease = await recorder.beginSwitch("workspace_switched");
+      expect(lease.unsettled).toEqual([runId]);
+      expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
+      await lease.resume(false);
+
+      expect(recorder.resolveRun(resolveInput)).toMatchObject({
+        kind: "recorded",
+        runId,
+      });
+      expect(await recorder.start(turn)).toEqual({ kind: "recorded", runId });
+      expect(backend.agentRunStart).toHaveBeenCalledTimes(1);
+      expect((await recorder.start(switchResponse("new-chat"))).kind).toBe(
+        "recorded",
+      );
+    });
+
+    it("T2 reopens admission after a switch interrupts every Run", async () => {
+      const { recorder, recordedRun, rows, warn } = fixture();
+      const { runId } = await recordedRun();
+      const lease = await recorder.beginSwitch("workspace_switched");
+      expect(lease.unsettled).toEqual([]);
+      expect(rows.get(runId)?.status).toBe("interrupted");
+      await lease.resume(false);
+      // Native counts interrupted Runs as unfinished and requires supersede.
+      expect(
+        await recorder.start({ ...turn, operationId: "next-turn" }),
+      ).toEqual({ kind: "unrecorded" });
+      expect(warn).toHaveBeenCalledWith(
+        "run-2 AGENT_RUN_UNFINISHED_SESSION_EXISTS",
+      );
+      expect(
+        await recorder.start({
+          ...turn,
+          operationId: "replacement",
+          supersede: runId,
+        }),
+      ).toEqual({ kind: "recorded", runId: "run-3" });
+      expect(rows.get(runId)?.status).toBe("discarded");
+    });
+
+    it.each([false, true])(
+      "T3 discards old bindings on success and ignores stale resume(%s)",
+      async (staleSuccess) => {
+        const { backend, recorder, recordedRun, rows } = fixture();
+        const { runId, transact } = await recordedRun();
+        backend.agentRunInterrupt.mockRejectedValue(
+          new Error("AGENT_RUN_OWNER_MISMATCH"),
+        );
+        const [lease, stale] = await Promise.all([
+          recorder.beginSwitch("workspace_switched"),
+          recorder.beginSwitch("workspace_switched"),
+        ]);
+        expect(lease.unsettled).toEqual([runId]);
+        expect(backend.agentRunInterrupt).toHaveBeenCalledTimes(1);
+        rows.clear();
+        await lease.resume(true);
+        expect(recorder.resolveRun(resolveInput)).toEqual({
+          kind: "unrecorded",
+        });
+        await expect(transact(vi.fn())).rejects.toThrow(
+          "AGENT_RUN_WORKSPACE_CHANGED",
+        );
+        const newRun = await recordedRun();
+        expect(newRun.runId).not.toBe(runId);
+
+        const current = await recorder.beginSwitch("workspace_switched");
+        await stale.resume(staleSuccess);
+        expect((await recorder.start(turn)).kind).toBe("unrecorded");
+        await current.resume(false);
+        expect(recorder.resolveRun(resolveInput)).toMatchObject({
+          kind: "recorded",
+          runId: newRun.runId,
+        });
+      },
+    );
+
+    it("T4 consumes each lease once", async () => {
+      const { recorder } = fixture();
+      const first = await recorder.beginSwitch("workspace_switched");
+      const second = await recorder.beginSwitch("workspace_switched");
+      await first.resume(false);
+      await first.resume(false);
+      expect((await recorder.start(turn)).kind).toBe("unrecorded");
+
+      await second.resume(true);
+      const current = await recorder.beginSwitch("workspace_switched");
+      await second.resume(false);
+      expect((await recorder.start(turn)).kind).toBe("unrecorded");
+      await current.resume(false);
+      expect((await recorder.start(turn)).kind).toBe("recorded");
+    });
+
+    it("T5 waits for the last overlapping lease before reopening", async () => {
+      const { recorder } = fixture();
+      const first = await recorder.beginSwitch("workspace_switched");
+      const second = await recorder.beginSwitch("workspace_switched");
+      await first.resume(false);
+      expect((await recorder.start(turn)).kind).toBe("unrecorded");
+      await second.resume(false);
+      expect((await recorder.start(turn)).kind).toBe("recorded");
+    });
+
+    it.each([
+      "response",
+      "port update",
+      "approval read",
+      "transaction",
+    ] as const)("T6 marks only active Runs refused at %s", async (call) => {
+      const { backend, recorder, recordedRun, rows } = fixture();
+      const { runId, transact } = await recordedRun();
+      await recorder.openApproval({ ...approval, runId, expectedVersion: 0 });
+      const interrupted = switchResponse("interrupted");
+      const finalizing = switchResponse("finalizing");
+      const terminal = switchResponse("terminal");
+      const interruptedRun = await recordedRun(interrupted);
+      const untouched = await recordedRun(switchResponse("untouched"));
+      await recordedRun(finalizing);
+      await recorder.beginFinalizing(finalizing, "user_stop", "assistant");
+      await recordedRun(terminal);
+      await recorder.finishWithoutMessages(terminal, "user_stop");
+      const interrupt = backend.agentRunInterrupt.getMockImplementation()!;
+      backend.agentRunInterrupt.mockImplementation(async (payload) => {
+        if ((payload as Payload).runId === interruptedRun.runId) {
+          return interrupt(payload);
+        }
+        throw new Error("AGENT_RUN_OWNER_MISMATCH");
+      });
+
+      const lease = await recorder.beginSwitch("workspace_switched");
+      const refused = "AGENT_RUN_QUIESCING";
+      const op = vi.fn();
+      switch (call) {
+        case "response":
+          expect(await recorder.recordResponse(response)).toBe("failed");
+          break;
+        case "port update":
+          await expect(
+            recorder.updateToolCall(runId, approval, {}),
+          ).rejects.toThrow(refused);
+          break;
+        case "approval read":
+          await expect(recorder.getPendingApproval(runId)).rejects.toThrow(
+            refused,
+          );
+          break;
+        case "transaction":
+          await expect(transact(op)).rejects.toThrow(refused);
+          expect(op).not.toHaveBeenCalled();
+          break;
+      }
+      for (const input of [interrupted, finalizing, terminal]) {
+        expect(await recorder.recordResponse(input)).toBe("failed");
+      }
+      await expect(
+        recorder.updateToolCall("unknown-run", approval, {}),
+      ).rejects.toThrow(refused);
+      await expect(
+        recorder.recordSubagentExecution(switchResponse("untouched")),
+      ).rejects.toThrow(refused);
+      await expect(
+        recorder.finishFinalizing(switchResponse("untouched")),
+      ).rejects.toThrow(refused);
+      expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+      await lease.resume(false);
+
+      expect(rows.get(untouched.runId)?.status).toBe("running");
+      expect(backend.agentRunMarkNotResumable).toHaveBeenCalledExactlyOnceWith({
+        runId,
+        reason: "ledger_write_failed",
+        expectedStatus: "waiting_approval",
+      });
+    });
+
+    it("does not queue a resume mark for a mismatched chatMessageId during a switch", async () => {
+      const { backend, recorder } = fixture();
+      await recorder.start(turn);
+      backend.agentRunInterrupt.mockRejectedValueOnce(
+        new Error("AGENT_RUN_OWNER_MISMATCH"),
+      );
+      const lease = await recorder.beginSwitch("workspace_switched");
+      expect(lease.unsettled).toEqual(["run-1"]);
+      expect(
+        await recorder.recordResponse({
+          ...response,
+          chatMessageId: "other-assistant",
+        }),
+      ).toBe("failed");
+      await lease.resume(false);
+      expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+      expect(await recorder.recordResponse(response)).toBe("recorded");
+    });
+
+    it("T7 admits another Run while a resume mark is pending", async () => {
+      const { backend, recorder, recordedRun } = fixture();
+      const admitted = switchResponse("admitted");
+      const laterRefused = switchResponse("later-refused");
+      const first = await recordedRun();
+      const other = await recordedRun(admitted);
+      const later = await recordedRun(laterRefused);
+      backend.agentRunInterrupt.mockRejectedValue(
+        new Error("AGENT_RUN_OWNER_MISMATCH"),
+      );
+      const lease = await recorder.beginSwitch("workspace_switched");
+      expect(await recorder.recordResponse(response)).toBe("failed");
+      const entered = defer();
+      const release = defer();
+      const mark = backend.agentRunMarkNotResumable.getMockImplementation()!;
+      backend.agentRunMarkNotResumable.mockImplementationOnce(
+        async (payload) => {
+          entered.release();
+          await release.promise;
+          return mark(payload);
+        },
+      );
+      backend.agentRunAppendToolCalls.mockClear();
+
+      const resuming = lease.resume(false);
+      try {
+        expect(recorder.resolveRun(admitted)).toMatchObject({
+          kind: "recorded",
+        });
+        await entered.promise;
+        expect(
+          await recorder.recordResponse({
+            ...admitted,
+            executionId: "admitted-next",
+            toolUses: [{ ...response.toolUses[0], id: "next-call" }],
+          }),
+        ).toBe("recorded");
+        expect(backend.agentRunAppendToolCalls).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ runId: other.runId }),
+        );
+        const switching = recorder.beginSwitch("workspace_switched");
+        expect(await recorder.recordResponse(laterRefused)).toBe("failed");
+        expect(
+          backend.agentRunMarkNotResumable,
+        ).toHaveBeenCalledExactlyOnceWith({
+          runId: first.runId,
+          reason: "ledger_write_failed",
+          expectedStatus: "running",
+        });
+        release.release();
+        await resuming;
+        await (await switching).resume(false);
+        expect(backend.agentRunMarkNotResumable).toHaveBeenCalledTimes(2);
+        expect(backend.agentRunMarkNotResumable).toHaveBeenLastCalledWith({
+          runId: later.runId,
+          reason: "ledger_write_failed",
+          expectedStatus: "running",
+        });
+      } finally {
+        release.release();
+        await resuming;
+      }
+    });
+
+    it("T8 refreshes status after a resume mark is rejected", async () => {
+      const { backend, recorder, recordedRun, warn } = fixture();
+      const { runId } = await recordedRun();
+      backend.agentRunInterrupt.mockRejectedValueOnce(
+        new Error("AGENT_RUN_OWNER_MISMATCH"),
+      );
+      const lease = await recorder.beginSwitch("workspace_switched");
+      expect(await recorder.recordResponse(response)).toBe("failed");
+      backend.agentRunMarkNotResumable.mockRejectedValueOnce(
+        new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH"),
+      );
+      warn.mockClear();
+
+      await expect(lease.resume(false)).resolves.toBeUndefined();
+      expect(warn).toHaveBeenCalledWith(
+        `${runId} AGENT_RUN_VERSION_OR_STATUS_MISMATCH`,
+      );
+      backend.agentRunGetStatus.mockClear();
+      expect(
+        await recorder.recordResponse({
+          ...response,
+          executionId: "execution-next",
+          toolUses: [{ ...response.toolUses[0], id: "next-call" }],
+        }),
+      ).toBe("recorded");
+      expect(backend.agentRunGetStatus).toHaveBeenCalledExactlyOnceWith({
+        runId,
+      });
+    });
+
+    it("T9 releases admission when switch interruption throws", async () => {
+      const { backend, isEnabled, recorder, recordedRun } = fixture();
+      const { runId } = await recordedRun();
+      const entered = defer();
+      const release = defer();
+      backend.agentRunUpdateToolCall.mockImplementationOnce(async () => {
+        entered.release();
+        await release.promise;
+        return "null";
+      });
+      const writing = recorder.updateToolCall(runId, approval, {});
+      await entered.promise;
+      const switching = recorder.beginSwitch("workspace_switched");
+      const error = new Error("availability check threw");
+      isEnabled.mockImplementationOnce(() => {
+        throw error;
+      });
+      release.release();
+      await expect(switching).rejects.toBe(error);
+      await writing;
+      expect((await recorder.start(turn)).kind).toBe("recorded");
+      const next = await recorder.beginSwitch("workspace_switched");
+      await next.resume(false);
+      expect((await recorder.start(turn)).kind).toBe("recorded");
+    });
+
+    it.each([false, true])(
+      "T10 makes no Native calls with recording disabled and resume(%s)",
+      async (success) => {
+        const { backend, disable, isEnabled, recorder, recordedRun } =
+          fixture();
+        const { runId, transact } = await recordedRun();
+        Object.values(backend).forEach((method) => method.mockClear());
+        disable();
+
+        const lease = await recorder.beginSwitch("workspace_switched");
+        expect(lease.unsettled).toEqual([]);
+        expect(await recorder.recordResponse(response)).toBe("failed");
+        const refused = "AGENT_RUN_QUIESCING";
+        await expect(
+          recorder.updateToolCall(runId, approval, {}),
+        ).rejects.toThrow(refused);
+        await expect(recorder.getPendingApproval(runId)).rejects.toThrow(
+          refused,
+        );
+        await expect(transact(vi.fn())).rejects.toThrow(refused);
+        await lease.resume(success);
+        expect((await recorder.start(turn)).kind).toBe("not_recording");
+        Object.values(backend).forEach((method) =>
+          expect(method).not.toHaveBeenCalled(),
+        );
+
+        if (!success) {
+          const next = await recorder.beginSwitch("workspace_switched");
+          isEnabled.mockReturnValue(true);
+          await next.resume(false);
+          Object.values(backend).forEach((method) =>
+            expect(method).not.toHaveBeenCalled(),
+          );
+          expect(recorder.resolveRun(resolveInput)).toMatchObject({
+            kind: "recorded",
+            runId,
+          });
+        }
+      },
+    );
+
+    it("T11 marks a refusal while the Run is starting", async () => {
+      const { backend, recorder, rows } = fixture();
+      const entered = defer();
+      const release = defer();
+      const nativeStart = backend.agentRunStart.getMockImplementation()!;
+      backend.agentRunStart.mockImplementationOnce(async (payload) => {
+        entered.release();
+        await release.promise;
+        return nativeStart(payload);
+      });
+      backend.agentRunInterrupt.mockRejectedValueOnce(
+        new Error("AGENT_RUN_OWNER_MISMATCH"),
+      );
+
+      const starting = recorder.start(turn);
+      await entered.promise;
+      const switching = recorder.beginSwitch("workspace_switched");
+      const result = await recorder.recordResponse(response);
+      expect(backend.agentRunInterrupt).not.toHaveBeenCalled();
+      release.release();
+      expect(result).toBe("failed");
+      expect(await starting).toEqual({ kind: "recorded", runId: "run-1" });
+      const lease = await switching;
+      expect(lease.unsettled).toEqual(["run-1"]);
+      expect(rows.get("run-1")?.status).toBe("running");
+      await lease.resume(false);
+
+      expect(backend.agentRunMarkNotResumable).toHaveBeenCalledExactlyOnceWith({
+        runId: "run-1",
+        expectedStatus: "running",
+        reason: "ledger_write_failed",
+      });
+    });
+
+    it.each(["open", "read"] as const)(
+      "T12 leaves the other Run unmarked after a cross-Run %s",
+      async (operation) => {
+        const { backend, recorder, recordedRun, rows } = fixture();
+        const { runId, transact } = await recordedRun();
+        const other = await recordedRun(switchResponse("other"));
+        backend.agentRunInterrupt.mockRejectedValue(
+          new Error("AGENT_RUN_OWNER_MISMATCH"),
+        );
+        const entered = defer();
+        const release = defer();
+        const transaction = transact(async (expectedVersion) => {
+          const opened = await recorder.openApproval({
+            ...approval,
+            expectedVersion,
+          });
+          entered.release();
+          await release.promise;
+          const crossRun =
+            operation === "open"
+              ? recorder.openApproval({
+                  ...approval,
+                  runId: other.runId,
+                  expectedVersion: 0,
+                })
+              : recorder.getPendingApproval(other.runId);
+          await expect(crossRun).rejects.toThrow("AGENT_RUN_QUIESCING");
+          await expect(recorder.getPendingApproval(runId)).rejects.toThrow(
+            "AGENT_RUN_QUIESCING",
+          );
+          return opened;
+        });
+        await entered.promise;
+        const switching = recorder.beginSwitch("workspace_switched");
+        release.release();
+        await transaction;
+        const lease = await switching;
+        expect(lease.unsettled).toEqual([runId, other.runId]);
+        expect(rows.get(other.runId)?.status).toBe("running");
+        await lease.resume(false);
+
+        expect(backend.agentRunOpenApproval).toHaveBeenCalledOnce();
+        expect(backend.agentRunGetPendingApproval).not.toHaveBeenCalled();
+        expect(
+          backend.agentRunMarkNotResumable,
+        ).toHaveBeenCalledExactlyOnceWith({
+          runId,
+          expectedStatus: "waiting_approval",
+          reason: "ledger_write_failed",
+        });
+      },
+    );
+
+    it("T13 rejects a lease whose workspace changed during interruption", async () => {
+      const { backend, recorder, recordedRun } = fixture();
+      const { runId } = await recordedRun();
+      backend.agentRunInterrupt.mockRejectedValueOnce(
+        new Error("AGENT_RUN_OWNER_MISMATCH"),
+      );
+      const first = await recorder.beginSwitch("workspace_switched");
+      expect(first.unsettled).toEqual([runId]);
+      const entered = defer();
+      const release = defer();
+      const interrupt = backend.agentRunInterrupt.getMockImplementation()!;
+      backend.agentRunInterrupt.mockImplementationOnce(async (payload) => {
+        entered.release();
+        await release.promise;
+        return interrupt(payload);
+      });
+
+      const switching = recorder.beginSwitch("workspace_switched");
+      await entered.promise;
+      await first.resume(true);
+      release.release();
+
+      await expect(switching).rejects.toThrow("AGENT_RUN_WORKSPACE_CHANGED");
+    });
+  });
+
   it("rejects pending and later transactions using a handle from the old workspace", async () => {
-    const { backend, recorder, recordedRun } = fixture();
+    const { backend, recorder, recordedRun, rows } = fixture();
     const { runId, transact } = await recordedRun();
     const entered = defer();
     const release = defer();
@@ -1137,6 +3072,7 @@ describe("AgentRun recorder", () => {
     await entered.promise;
     const op = vi.fn();
     const queued = transact(op);
+    rows.clear();
     recorder.forgetAll();
     expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
     await expect(recorder.updateToolCall(runId, approval, {})).rejects.toThrow(

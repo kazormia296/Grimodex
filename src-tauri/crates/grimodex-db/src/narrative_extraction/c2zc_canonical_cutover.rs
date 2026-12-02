@@ -1377,12 +1377,9 @@ fn canonical_now() -> String {
 mod tests {
     use super::*;
     use rusqlite::params;
-    use std::path::Path;
 
     fn migrated_db() -> Database {
-        let db = Database::new(Path::new(":memory:")).expect("open database");
-        db.migrate().expect("migrate database");
-        db
+        crate::test_support::current_schema_memory().expect("current-schema fixture")
     }
 
     #[test]

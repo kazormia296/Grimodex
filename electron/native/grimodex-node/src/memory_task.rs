@@ -1,4 +1,4 @@
-//! Main-only Mastra commands capture the workspace instance at the JS call,
+//! Main-only memory and AgentRun commands capture the workspace instance at the JS call,
 //! before napi-rs can enqueue a future on Tokio. A queued command holds no DB,
 //! WAL lease or lifecycle participant, so Open, Restore and Shutdown can drain.
 //! Once running, the normal workspace snapshot protects the SQL through return.
@@ -35,6 +35,49 @@ where
         let value = operation(&snapshot.authority, payload)?;
         Ok(serde_json::to_string(&value).map_err(anyhow::Error::from)?)
     })
+}
+
+/// Pin the requested workspace at admission; serialize the final SQLite commit
+/// with profile revocation. No policy lock is held while acquiring a DB lock.
+pub(super) fn run_author_memory(
+    env: Env,
+    state: &Arc<AppState>,
+    expected_path: String,
+    project_id: String,
+    decode: impl FnOnce() -> AppResult<grimodex_db::mastra_memory::author::Command> + Send + 'static,
+) -> Result<JsObject> {
+    let permit = state.profile_egress.begin_dispatch(None);
+    let owner = Arc::clone(state);
+    env.spawn_future(pending_memory_work(
+        state,
+        move || Ok((permit?, decode()?)),
+        move |workspace, (permit, command)| {
+            owner
+                .profile_egress
+                .reauthorize_dispatch(&permit, None, None)?;
+            let path = std::path::Path::new(&expected_path);
+            anyhow::ensure!(
+                path.is_absolute()
+                    && expected_path.trim() == expected_path
+                    && path
+                        .canonicalize()
+                        .ok()
+                        .zip(workspace.path().canonicalize().ok())
+                        .is_some_and(|(expected, active)| expected == active),
+                "AUTHOR_MEMORY_WORKSPACE_CHANGED"
+            );
+            grimodex_db::mastra_memory::author::execute(
+                workspace.db(),
+                &project_id,
+                command,
+                |tx| {
+                    owner
+                        .profile_egress
+                        .with_authorized_dispatch(&permit, None, None, || Ok(tx.commit()?))
+                },
+            )
+        },
+    ))
 }
 
 pub(super) fn run_memory_operation<T>(

@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
+import { getSchema, type JSONContent } from "@tiptap/core";
+import type { Schema } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 import { useAttribution } from "@/features/attribution/useAttribution";
@@ -10,7 +12,10 @@ import {
 } from "@/features/editor/sceneContentStore";
 import { CodexPopover } from "@/features/editor/CodexPopover";
 import { useTrashBinCapture } from "@/features/editor/useTrashBinCapture";
-import { useFocusedContentEditorStore } from "@/store/focusedContentEditorStore";
+import {
+  getFocusedEditor,
+  useFocusedContentEditorStore,
+} from "@/store/focusedContentEditorStore";
 import { useLicenseEditableSync } from "@/features/license/useLicenseEditableSync";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import type { DocumentKey } from "@/features/editor/document/documentKey";
@@ -21,6 +26,7 @@ import {
   readDetailContent,
   type DetailContent,
 } from "@/features/editor/detailEditorExtensions";
+import { readStoredBody } from "@/features/editor/document/readStoredBody";
 import { useDetailContentGuard } from "@/features/editor/useDetailContentGuard";
 import { DetailUnreadableNotice } from "@/features/editor/DetailUnreadableNotice";
 import {
@@ -59,6 +65,8 @@ interface CodexContentEditorProps {
   compact?: boolean;
   /** 別窓が同一 entry を編集中 → read-only（advisory lock）。 */
   readOnly?: boolean;
+  /** 中央がこの本文を持つ間は、保存・写し・ゴミ箱の挿入先の登録をしない。 */
+  writeBlocked?: boolean;
   /**
    * 中央の記法に対応しない素の欄（カスタム詳細の欄と調査メモ）。中央の本文が入る経路が
    * 無いので、拡張と本文の読み方を StarterKit と帰属だけのままにする。
@@ -66,15 +74,34 @@ interface CodexContentEditorProps {
   basic?: boolean;
 }
 
-/** 素の欄の読み方。JSON でない本文は空になる。 */
+let basicSchema: Schema | null = null;
+
+/**
+ * 素の欄の読み方。本文の doc の JSON はこれまでどおり。ほかは中央と同じ読み方にし、
+ * 素の欄で持てない記法がある時は読めない扱いにする（落として保存しない）。
+ */
 function readBasicContent(raw: string): DetailContent {
   if (!raw || raw === "{}") return { readable: true, content: "" };
   try {
-    return { readable: true, content: JSON.parse(raw) as object };
+    const parsed: unknown = JSON.parse(raw);
+    // 「2026」「[1]」や doc でない object は、JSON として読めても平文。
+    if ((parsed as { type?: unknown } | null)?.type === "doc") {
+      return { readable: true, content: parsed as object };
+    }
   } catch {
-    return { readable: true, content: "" };
+    // JSON でない本文は平文か HTML。
+  }
+  const content = readStoredBody(raw) as JSONContent;
+  try {
+    basicSchema ??= getSchema(basicExtensions());
+    basicSchema.nodeFromJSON(content).check();
+    return { readable: true, content };
+  } catch {
+    return { readable: false };
   }
 }
+
+const basicExtensions = () => [StarterKit.configure(), AuthorshipMark];
 
 export function CodexContentEditor({
   content,
@@ -88,6 +115,7 @@ export function CodexContentEditor({
   compact = false,
   readOnly = false,
   basic = false,
+  writeBlocked = false,
 }: CodexContentEditorProps) {
   const readContent = basic ? readBasicContent : readDetailContent;
   const isCodexEntry = entryKind === "codex";
@@ -109,6 +137,8 @@ export function CodexContentEditor({
   onExternalSyncRef.current = onExternalSync;
   const contentRef = useRef(content);
   contentRef.current = content;
+  const writeBlockedRef = useRef(writeBlocked);
+  writeBlockedRef.current = writeBlocked;
 
   const spellCheck = useSettingsStore((s) =>
     s.getBoolean("editor.spellCheck", false),
@@ -151,9 +181,7 @@ export function CodexContentEditor({
 
   const editor = useEditor(
     {
-      extensions: basic
-        ? [StarterKit.configure(), AuthorshipMark]
-        : getDetailEditorExtensions(),
+      extensions: basic ? basicExtensions() : getDetailEditorExtensions(),
       content: initialContent,
       onCreate: () => {
         loadedTimelapseAuthorityRef.current = timelapseAuthority;
@@ -164,7 +192,11 @@ export function CodexContentEditor({
         setLoadedTimelapseInstanceKey(null);
       },
       onUpdate: ({ editor: e }) => {
-        if (isApplyingExternalUpdate.current || unreadableRef.current) {
+        if (
+          isApplyingExternalUpdate.current ||
+          unreadableRef.current ||
+          writeBlockedRef.current
+        ) {
           return;
         }
         try {
@@ -189,7 +221,9 @@ export function CodexContentEditor({
           transaction,
           authority: loadedTimelapseAuthorityRef.current,
           isApplyingExternalUpdate:
-            isApplyingExternalUpdate.current || unreadableRef.current,
+            isApplyingExternalUpdate.current ||
+            unreadableRef.current ||
+            writeBlockedRef.current,
         });
       },
     },
@@ -229,6 +263,13 @@ export function CodexContentEditor({
     if (!editor || !entryId || !isCodexEntry) return;
     // テスト等で mock された Editor は on/off を持たないことがあるためガード。
     if (typeof editor.on !== "function") return;
+    if (writeBlocked) {
+      // 隠した欄を、ゴミ箱の挿入先に残さない。
+      if (getFocusedEditor() === editor) {
+        useFocusedContentEditorStore.getState().setCurrent(null, null);
+      }
+      return;
+    }
     const handleFocus = () => {
       useFocusedContentEditorStore
         .getState()
@@ -238,7 +279,7 @@ export function CodexContentEditor({
     return () => {
       if (typeof editor.off === "function") editor.off("focus", handleFocus);
     };
-  }, [editor, entryId, isCodexEntry]);
+  }, [editor, entryId, isCodexEntry, writeBlocked]);
 
   // externalContent（フェーズプレビュー）変化時にエディタ内容を更新
   useEffect(() => {

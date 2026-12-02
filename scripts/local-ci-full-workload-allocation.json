@@ -5,7 +5,7 @@
   "sources": [
     {
       "path": ".github/workflows/canonical-ci.yml",
-      "sha256": "46dc0fda6ce9ff77ee4cf1535cbebf80de5ca56e26f9568cf55acfdd075db953"
+      "sha256": "4badf615a1933bfcc6626f44dce07d6709f6eb43e8a7d32044ac50c790bd268f"
     },
     {
       "path": "scripts/local-ci-registry.json",
@@ -41,11 +41,11 @@
     },
     {
       "path": "package.json",
-      "sha256": "8566d0aca4b48fd8129b87c52faad6968d1f3770fc5d7f4f47907b5c7acae21f"
+      "sha256": "270e52e1a882c69a6d9e5a85083844746732a4d08350021684927f383ad8f572"
     },
     {
       "path": "pnpm-lock.yaml",
-      "sha256": "6dd1cde43ceadd8dd815efaad721f87e6beedccf8f6564c5f9659a52b627b633"
+      "sha256": "b3d2bc8e10c9b137b5a355c7c5091f88c67c5150f7d9990ba117588d378ad63d"
     },
     {
       "path": "src-tauri/Cargo.toml",
@@ -53,7 +53,7 @@
     },
     {
       "path": "src-tauri/Cargo.lock",
-      "sha256": "d744509045573dccbb02860b371567a4de5c030829798a60a95eced01fade388"
+      "sha256": "1510fc5dff6eea7aa7a04a676a25c89b7fc32c3de24775606fe859013330df7b"
     },
     {
       "path": "electron/native/grimodex-node/Cargo.toml",
@@ -81,7 +81,7 @@
     },
     {
       "path": "experiments/lfm25-encoder-phase0/pyproject.toml",
-      "sha256": "a505d22c39a93f7861766128a5d6eeb30f758da3434c19d0c7eb04b61cefa5d0"
+      "sha256": "d84c21315285cc81992b110fce6fe51744375b4506e720d5a96133a85efdabb0"
     },
     {
       "path": "experiments/lfm25-encoder-phase0/uv.lock",
