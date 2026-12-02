@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { attachNativeMutationMetadata } from "@/lib/nativeMutationMetadata";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 
 const {
   mockUpdateForeshadow,
@@ -107,6 +108,7 @@ function makeForeshadowRow(version = 0) {
 
 describe("ForeshadowStore.update", () => {
   beforeEach(() => {
+    useGlobalHistoryStore.getState().clear();
     mockUpdateForeshadow.mockClear();
     mockListForeshadowsWithLabels.mockClear();
     mockUnsetPayoffMarks.mockClear();
@@ -143,6 +145,31 @@ describe("ForeshadowStore.update", () => {
     );
     expect(mockListForeshadowsWithLabels).toHaveBeenCalledWith("p-1");
     expect(mockUnsetPayoffMarks).not.toHaveBeenCalled();
+  });
+
+  it("更新の undo は変更した項目だけを元の値に戻す", async () => {
+    await useForeshadowStore
+      .getState()
+      .update(
+        "f-1",
+        { title: "新タイトル", intent: "意図", payoffConfirmed: true },
+        "p-1",
+      );
+
+    await useGlobalHistoryStore.getState().undo();
+
+    expect(mockUpdateForeshadow).toHaveBeenNthCalledWith(
+      2,
+      "f-1",
+      { title: "old title", intent: null, payoffConfirmed: false },
+      1,
+      "p-1",
+      {
+        origin: "undo",
+        originalTransactionId: "foreshadow-test-maintenance-1",
+        undoJournalId: "foreshadow-test-journal-1",
+      },
+    );
   });
 
   it("payoffSceneId=null のとき mark sweep と saveSceneContent を呼ぶ", async () => {

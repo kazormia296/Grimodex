@@ -7,8 +7,10 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use grimodex_db::profile_lease::{lock_path, try_acquire_shared, ProfileLeaseError};
+
 use super::*;
-use crate::main_grant::ConsumedProfileActivation;
+use crate::main_grant::{ConsumedProfileActivation, GrantState};
 use crate::Backend;
 
 const SENDER: u32 = 7;
@@ -118,6 +120,13 @@ impl Rig {
     async fn reserved(&self) {
         let grant = self.issued().await;
         self.consume(&grant).unwrap();
+    }
+
+    fn assert_mcp_blocked(&self) {
+        assert!(matches!(
+            try_acquire_shared(&self.root),
+            Err(ProfileLeaseError::Busy)
+        ));
     }
 
     /// A non-stream legacy request whose transport never answers, returned
@@ -418,6 +427,112 @@ async fn binds_the_dialog_text_digest_to_the_grant() {
     assert_eq!(other.reason, "MAIN_GRANT_MISMATCH");
 }
 
+#[tokio::test]
+async fn mcp_in_use_leaves_the_grant_issued_and_the_profile_unchanged() {
+    let rig = Rig::with_state_file(
+        "mcp-in-use",
+        &serde_json::json!({
+            "schemaVersion": 2,
+            "profileId": "mcp-in-use",
+            "callerEpoch": 12,
+            "restricted": false
+        }),
+    );
+    rig.open_gate();
+    let grant = rig.issued().await;
+    let profile = &rig.state().profile_egress;
+    let before = serde_json::to_value(profile.status()).unwrap();
+    let saved = std::fs::read(rig.state_file()).unwrap();
+    let mcp = try_acquire_shared(&rig.root).unwrap();
+
+    assert_eq!(
+        rig.consume(&grant).unwrap_err(),
+        "PROFILE_ACTIVATION_REFUSED:mcp-in-use"
+    );
+    assert_eq!(
+        rig.state().main_grant.registry.state_for_test(),
+        Some(GrantState::Issued)
+    );
+    assert!(!profile.license_uses_restricted_client());
+    assert_eq!(serde_json::to_value(profile.status()).unwrap(), before);
+    assert_eq!(std::fs::read(rig.state_file()).unwrap(), saved);
+
+    drop(mcp);
+    rig.consume(&grant).unwrap();
+}
+
+// K3/2 stage 1: the existing refusals come before the lock. After a successful activation this
+// process keeps the lease itself; a later consume must not be reported as "MCP in use".
+#[tokio::test]
+async fn a_consume_after_a_successful_activation_keeps_its_existing_refusal() {
+    let rig = Rig::new("after-success");
+    rig.open_gate();
+    let grant = rig.issued().await;
+    rig.consume(&grant).unwrap();
+    rig.backend.profile_activation_commit().await.unwrap();
+    rig.assert_mcp_blocked();
+
+    let refusal = rig.consume(&grant).unwrap_err();
+    assert_ne!(refusal, "PROFILE_ACTIVATION_REFUSED:mcp-in-use");
+    assert_ne!(refusal, "PROFILE_ACTIVATION_REFUSED:lease-unavailable");
+    rig.assert_mcp_blocked();
+}
+
+// An already restricted process refuses with its existing reason even while MCP holds a shared
+// lease (the lock is not even tried).
+#[tokio::test]
+async fn a_restricted_profile_refuses_with_its_existing_reason_while_mcp_runs() {
+    let rig = Rig::with_state_file(
+        "restricted-while-mcp",
+        &serde_json::json!({
+            "schemaVersion": 2,
+            "profileId": "restricted-while-mcp",
+            "callerEpoch": 3,
+            "restricted": true,
+            "handlesInvalidated": true,
+            "inFlightStopped": true
+        }),
+    );
+    rig.open_gate();
+    let mcp = try_acquire_shared(&rig.root).unwrap();
+
+    let refusal = rig.consume("no-such-grant").unwrap_err();
+    assert_ne!(refusal, "PROFILE_ACTIVATION_REFUSED:mcp-in-use");
+    drop(mcp);
+}
+
+#[test]
+fn backend_startup_creates_the_profile_lock_file() {
+    let rig = Rig::new("create-lock");
+    assert!(lock_path(&rig.root).is_file());
+}
+
+#[tokio::test]
+async fn backend_starts_with_a_blocked_lock_path_but_activation_refuses() {
+    let parent = Rig::new("blocked-lock-parent");
+    let root = parent.root.join("blocked");
+    std::fs::create_dir_all(lock_path(&root)).unwrap();
+    let rig = Rig {
+        backend: Backend::new(root.to_string_lossy().into_owned(), None, None).unwrap(),
+        root,
+    };
+    rig.open_gate();
+    let grant = rig.issued().await;
+    assert_eq!(
+        rig.consume(&grant).unwrap_err(),
+        "PROFILE_ACTIVATION_REFUSED:lease-unavailable"
+    );
+    assert_eq!(
+        rig.state().main_grant.registry.state_for_test(),
+        Some(GrantState::Issued)
+    );
+    let profile = &rig.state().profile_egress;
+    assert!(!profile.license_uses_restricted_client());
+    assert!(!profile.status().restricted);
+    assert!(profile.status().unavailable_reason.is_none());
+    assert!(!rig.state_file().exists());
+}
+
 // Positive (3): preview -> issue -> consume -> commit happens once, in order,
 // and leaves a restricted profile whose stop is confirmed.
 #[tokio::test]
@@ -433,8 +548,10 @@ async fn the_whole_path_restricts_the_profile_once() {
     rig.consume(&grant).unwrap();
     assert!(rig.state().profile_egress.license_uses_restricted_client());
     assert!(!rig.state().profile_egress.status().restricted);
+    rig.assert_mcp_blocked();
     // The grant is spent: a second consume is busy (the reservation holds).
     assert_eq!(rig.consume(&grant).unwrap_err(), "MAIN_GRANT_BUSY");
+    rig.assert_mcp_blocked();
 
     let status: serde_json::Value =
         serde_json::from_str(&rig.backend.profile_activation_commit().await.unwrap()).unwrap();
@@ -453,6 +570,7 @@ async fn the_whole_path_restricts_the_profile_once() {
     // The reservation ended with the success; the slot is free again, and a
     // second activation is refused for what it is.
     assert!(!rig.state().main_grant.registry.is_reserved());
+    rig.assert_mcp_blocked();
     assert_eq!(
         rig.preview().await.unwrap_err(),
         "PROFILE_ACTIVATION_REFUSED:already-restricted"
@@ -495,6 +613,7 @@ async fn commit_needs_the_reservation_and_stage_1_refusals_close_nothing() {
         .profile_activation_consume(grant.clone(), SENDER, WINDOW + 1)
         .unwrap_err();
     assert_eq!(other_window.reason, "MAIN_GRANT_MISMATCH");
+    assert!(try_acquire_shared(&rig.root).is_ok());
     assert!(!rig.state_file().exists());
     assert!(!rig.state().profile_egress.license_uses_restricted_client());
     assert_eq!(
@@ -535,6 +654,8 @@ async fn consume_binds_profile_epoch_and_disclosure_digest() {
 
     // Stage 4 re-checks the binding of a real token under the profile mutex.
     let rig = Rig::new("stage-4-binding");
+    rig.open_gate();
+    rig.reserved().await;
     let status = rig.state().profile_egress.status();
     let stale = ConsumedProfileActivation::bound_for_test(
         crate::main_grant::ProfileActivationGrantPayload {
@@ -555,6 +676,7 @@ async fn consume_binds_profile_epoch_and_disclosure_digest() {
         rig.state().profile_egress.status().unavailable_reason,
         Some("activation-failed")
     );
+    rig.assert_mcp_blocked();
     let old_version = ConsumedProfileActivation::bound_for_test(
         crate::main_grant::ProfileActivationGrantPayload {
             profile_id: status.profile_id,
@@ -591,6 +713,7 @@ async fn commit_after_persist_failure_keeps_admissions_closed() {
     assert!(status.restricted, "the process fails closed");
     assert!(!status.in_flight_stopped);
     assert_eq!(status.unavailable_reason, Some("state-file-unwritable"));
+    rig.assert_mcp_blocked();
     assert!(rig.state().profile_egress.begin_dispatch(None).is_err());
     assert!(rig
         .state()

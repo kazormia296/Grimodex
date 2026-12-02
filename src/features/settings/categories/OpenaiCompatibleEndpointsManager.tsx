@@ -15,6 +15,7 @@ import {
   addEndpoint,
   updateEndpoint,
   removeEndpoint,
+  endpointOrigin,
 } from "./openaiCompatibleEndpointsHelpers";
 import { useRuntimeCapabilities } from "@/runtime/runtimeCapabilitiesContext";
 import { NIR1_LOCAL_GENERATION_UI_ENABLED } from "@/features/chat/nir1/nir1LocalGenerationAvailability";
@@ -26,6 +27,11 @@ interface ManagerProps {
   activeId: string | null;
   /** list / activeId が変わったら呼ぶ（呼び出し側が persist する）。 */
   onChange: (list: OpenaiCompatibleEndpoint[], activeId: string | null) => void;
+  /**
+   * onChange で頼んだ保存が main に届くまで待つ。main は API キーを保存済みの
+   * URL の接続先に結び付けるので、キーの保存・照会の前に待つ。
+   */
+  whenSettingsSaved?: () => Promise<void>;
 }
 
 interface EndpointTestState {
@@ -55,6 +61,7 @@ export function OpenaiCompatibleEndpointsManager({
   endpoints,
   activeId,
   onChange,
+  whenSettingsSaved,
 }: ManagerProps) {
   const { t } = useTranslation();
   const { browserDirectAi } = useRuntimeCapabilities();
@@ -82,26 +89,46 @@ export function OpenaiCompatibleEndpointsManager({
   const errMessage = (e: unknown): string =>
     e instanceof Error ? e.message : String(e);
 
-  // キー有無は未取得の id だけ IPC で問い合わせる。endpoints は label 入力などの
-  // per-keystroke で参照が変わるため、id 集合を安定キー化して effect の再発火を
-  // 抑える（同じ id 集合なら再取得しない）。保存/削除の成功時はローカルで直接
-  // keyPresent を更新する。
-  const fetchedIdsRef = useRef<Set<string>>(new Set());
-  const idsKey = endpoints.map((e) => e.id).join("\n");
+  // キー有無は、未取得の id と、接続先（URL の scheme・host・port）が変わった id
+  // だけ IPC で問い合わせる。main はキーを接続先ごとに持つので、接続先を変えると
+  // 同じ id でも有無が変わる。endpoints は label 入力などの per-keystroke で参照が
+  // 変わるため、id と接続先の組を安定キー化して effect の再発火を抑える。
+  // 保存/削除の成功時はローカルで直接 keyPresent を更新する。
+  const fetchedOriginsRef = useRef<Map<string, string>>(new Map());
+  const originsKey = JSON.stringify(
+    endpoints.map((e) => [e.id, endpointOrigin(e.baseUrl)]),
+  );
+  const whenSettingsSavedRef = useRef(whenSettingsSaved);
+  whenSettingsSavedRef.current = whenSettingsSaved;
 
   useEffect(() => {
-    const targets = (idsKey ? idsKey.split("\n") : []).filter(
-      (id) => !fetchedIdsRef.current.has(id),
+    const fetched = fetchedOriginsRef.current;
+    const targets = (JSON.parse(originsKey) as [string, string][]).filter(
+      ([id, origin]) => fetched.get(id) !== origin,
     );
     if (targets.length === 0) return;
-    for (const id of targets) fetchedIdsRef.current.add(id);
+    for (const [id, origin] of targets) fetched.set(id, origin);
     void (async () => {
+      // 接続先の変更が main に保存されてから問い合わせる（保存前だと前の接続先の
+      // 有無が返る）。
+      await whenSettingsSavedRef.current?.();
       const entries = await Promise.all(
-        targets.map(async (id) => [id, await hasApiKey(PROVIDER, id)] as const),
+        targets.map(
+          async ([id, origin]) =>
+            [id, origin, await hasApiKey(PROVIDER, id)] as const,
+        ),
       );
-      setKeyPresent((s) => ({ ...s, ...Object.fromEntries(entries) }));
+      // 問い合わせの間に接続先がまた変わった id の答えは捨てる。
+      const current = entries.filter(
+        ([id, origin]) => fetchedOriginsRef.current.get(id) === origin,
+      );
+      if (current.length === 0) return;
+      setKeyPresent((s) => ({
+        ...s,
+        ...Object.fromEntries(current.map(([id, , present]) => [id, present])),
+      }));
     })();
-  }, [idsKey]);
+  }, [originsKey]);
 
   const patch = (id: string, p: Partial<OpenaiCompatibleEndpoint>): void => {
     onChange(updateEndpoint(endpoints, id, p), activeId);
@@ -126,7 +153,7 @@ export function OpenaiCompatibleEndpointsManager({
       onChange(list, nextActive);
       // 消えた endpoint のローカル状態を掃除（次に同 id が来ることはないが、
       // keyPresent を現存 endpoint のみに保つ）。
-      fetchedIdsRef.current.delete(id);
+      fetchedOriginsRef.current.delete(id);
       setKeyPresent((s) => {
         if (!(id in s)) return s;
         const { [id]: _omit, ...rest } = s;
@@ -143,7 +170,14 @@ export function OpenaiCompatibleEndpointsManager({
     const key = (keyInput[id] ?? "").trim();
     if (!key) return;
     setError(id, null);
+    const endpoint = endpoints.find((e) => e.id === id);
+    if (!endpoint || !endpointOrigin(endpoint.baseUrl)) {
+      // キーは URL の接続先に結び付けて保存するので、URL が先に要る。
+      setError(id, t("settings.ai.apiKeyNeedsEndpointUrl"));
+      return;
+    }
     try {
+      await whenSettingsSaved?.();
       await saveApiKey(PROVIDER, key, id);
       setKeyInput((s) => ({ ...s, [id]: "" }));
       // 保存成功＝キー有りが確定しているので、全件 hasApiKey を撃ち直さない。

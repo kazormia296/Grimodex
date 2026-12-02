@@ -235,7 +235,15 @@ export function buildMcpConfigShellHandlers(
   backend: NapiBackendLike | null,
   licenseFilePath: string,
   resolveSidecar: McpSidecarPathResolver = () => resolveMcpSidecarPath(),
+  profileEgressFilePath?: string,
 ): ShellCommandHandlers {
+  // The profile restriction state file sits in the same userData directory as
+  // the license file. The sidecar reads it on every tool call and closes when
+  // the profile is restricted (K3/2 MCP lease). Without an explicit path, the
+  // file beside the license file is used (the same rule an older config relies on).
+  const stateFilePath =
+    profileEgressFilePath ??
+    path.join(path.dirname(licenseFilePath), "profile-egress.json");
   return {
     get_mcp_config: async () => {
       if (!backend) {
@@ -250,6 +258,11 @@ export function buildMcpConfigShellHandlers(
       if (!path.isAbsolute(licenseFilePath)) {
         throw new Error(
           `MCP license file path must be absolute: ${licenseFilePath}`,
+        );
+      }
+      if (!path.isAbsolute(stateFilePath)) {
+        throw new Error(
+          `MCP profile egress file path must be absolute: ${stateFilePath}`,
         );
       }
 
@@ -267,8 +280,14 @@ export function buildMcpConfigShellHandlers(
         workspace,
         // This prefix is owned by Electron main, not renderer input. The
         // sidecar therefore evaluates the exact license file used by the
-        // active Electron userData directory (including smoke-test overrides).
-        argsPrefix: ["--license-file", licenseFilePath],
+        // active Electron userData directory (including smoke-test overrides),
+        // and the profile restriction state file beside it.
+        argsPrefix: [
+          "--license-file",
+          licenseFilePath,
+          "--profile-egress-file",
+          stateFilePath,
+        ],
       } satisfies McpConfigInfo;
     },
   };

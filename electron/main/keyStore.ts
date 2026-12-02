@@ -27,15 +27,23 @@ import path from "node:path";
 
 import type {
   CommandArgs,
+  NapiBackendLike,
   ShellCommandHandlers,
 } from "../shared/ipcContract.js";
 import {
   effectiveProviderEndpoint,
   findApiKey,
   hasApiKey as hasApiKeyRule,
+  KEYRING_USER,
   keyringService,
   keyringUser,
   keyringUserCandidates,
+  LEGACY_OPENAI_COMPAT_ENDPOINT_ID,
+  OPENAI_COMPAT_ORIGIN_SERVICE,
+  OPENAI_COMPAT_PROVIDER,
+  openaiCompatibleAccount,
+  openaiCompatibleAccountPrefix,
+  openaiCompatibleOrigins,
   resolveApiKey as resolveApiKeyRule,
   type AiSettingsLite,
   type KeyLookup,
@@ -70,9 +78,18 @@ export interface LegacyApiKeyImportResult {
 /** dispatchInvoke / shell ハンドラへ注入する API キーの窓口。 */
 export interface SecretsBridge {
   /** キーの有無だけ返す（平文は返さない）。 */
-  hasApiKey(provider: string, endpointId: string | null): boolean;
+  hasApiKey(
+    provider: string,
+    endpointId: string | null,
+    settings?: AiSettingsLite,
+  ): boolean;
   /** キーを保存（safeStorage 暗号化 → ai-keys.json）。 */
-  saveApiKey(provider: string, endpointId: string | null, key: string): void;
+  saveApiKey(
+    provider: string,
+    endpointId: string | null,
+    key: string,
+    settings?: AiSettingsLite,
+  ): void;
   /** キーを削除（legacy 候補も含めて全消し = 削除が無反応に見える非対称バグ防止）。 */
   deleteApiKey(provider: string, endpointId: string | null): void;
   /** チャット送信の実効キーを解決（napi へ注入する平文。空文字許容）。 */
@@ -91,10 +108,43 @@ export interface SecretsBridge {
   importLegacyApiKeys(
     entries: readonly LegacyApiKeyEntry[],
   ): LegacyApiKeyImportResult;
+  migrateOpenaiCompatibleKeys(readSettings: ReadAiSettings): Promise<void>;
 }
 
 /** 暗号文ストア形: `{ [service]: { [account]: base64(safeStorage ciphertext) } }`。 */
 type KeyFile = Record<string, Record<string, string>>;
+
+type ReadAiSettings = () => Promise<AiSettingsLite>;
+
+const LEGACY_COMPAT_SERVICE = keyringService(OPENAI_COMPAT_PROVIDER);
+const ORIGIN_MIGRATION_SERVICE = "grimodex-openai-compatible:origin-migration";
+
+function newBucket(): Record<string, string> {
+  return Object.create(null) as Record<string, string>;
+}
+
+function originMigration(store: KeyFile): Record<string, string> | undefined {
+  const bucket = store[ORIGIN_MIGRATION_SERVICE];
+  return bucket?.version === "1" ? bucket : undefined;
+}
+
+function migratedEndpointId(
+  account: string,
+  hasEndpoint: (id: string) => boolean,
+): string {
+  return account === KEYRING_USER && !hasEndpoint(account)
+    ? LEGACY_OPENAI_COMPAT_ENDPOINT_ID
+    : account;
+}
+
+function requestOrigin(
+  settings: AiSettingsLite,
+  endpointId: string | null,
+): string | null {
+  return endpointId
+    ? (openaiCompatibleOrigins(settings).get(endpointId) ?? null)
+    : null;
+}
 
 function emptyKeyFile(): KeyFile {
   // OpenAI-compatible endpoint id はユーザー入力であり、"__proto__" 等も文字列として
@@ -152,6 +202,7 @@ export function createKeyStore(
   platform: NodeJS.Platform = process.platform,
 ): SecretsBridge {
   const filePath = path.join(userDataDir, "ai-keys.json");
+  let migration: Promise<void> | undefined;
 
   function load(): KeyFile {
     let raw: string;
@@ -213,14 +264,77 @@ export function createKeyStore(
     }
   };
 
+  async function migrate(readSettings: ReadAiSettings): Promise<void> {
+    if (originMigration(load())) return;
+    const origins = openaiCompatibleOrigins(await readSettings());
+    const store = load();
+    if (originMigration(store)) return;
+    const marker = newBucket();
+    marker.version = "1";
+    for (const [id, origin] of origins)
+      marker[JSON.stringify(id)] = origin ?? "";
+
+    const legacy = store[LEGACY_COMPAT_SERVICE];
+    if (legacy) {
+      for (const [account, cipher] of Object.entries(legacy)) {
+        const id = migratedEndpointId(account, (candidate) =>
+          origins.has(candidate),
+        );
+        const origin = origins.get(id);
+        if (!origin) continue;
+        if (id !== account && Object.hasOwn(legacy, id)) continue;
+        const bound = (store[OPENAI_COMPAT_ORIGIN_SERVICE] ??= newBucket());
+        bound[openaiCompatibleAccount(id, origin)] ??= cipher;
+      }
+      delete store[LEGACY_COMPAT_SERVICE];
+    }
+    store[ORIGIN_MIGRATION_SERVICE] = marker;
+    persist(store);
+  }
+
   return {
-    hasApiKey(provider, endpointId) {
-      return hasApiKeyRule(provider, endpointId, getKey);
+    migrateOpenaiCompatibleKeys(readSettings) {
+      migration ??= migrate(readSettings).finally(() => {
+        migration = undefined;
+      });
+      return migration;
     },
 
-    saveApiKey(provider, endpointId, key) {
-      const service = keyringService(provider);
-      const account = keyringUser(provider, endpointId);
+    hasApiKey(provider, endpointId, settings) {
+      if (provider !== OPENAI_COMPAT_PROVIDER) {
+        return hasApiKeyRule(provider, endpointId, getKey);
+      }
+      if (settings)
+        return hasApiKeyRule(
+          provider,
+          endpointId,
+          getKey,
+          requestOrigin(settings, endpointId),
+        );
+      // The NIR-1 presence-only guard must still refuse an endpoint that has a
+      // stored credential. This branch reads account names only.
+      const store = load();
+      if (!originMigration(store))
+        throw new Error("API キーの移行が完了していません");
+      if (!endpointId) return false;
+      const prefix = openaiCompatibleAccountPrefix(endpointId);
+      return Object.keys(store[OPENAI_COMPAT_ORIGIN_SERVICE] ?? {}).some(
+        (account) => account.startsWith(prefix),
+      );
+    },
+
+    saveApiKey(provider, endpointId, key, settings) {
+      let service = keyringService(provider);
+      let account = keyringUser(provider, endpointId);
+      if (provider === OPENAI_COMPAT_PROVIDER) {
+        const origin = settings ? requestOrigin(settings, endpointId) : null;
+        if (!endpointId || !origin)
+          throw new Error(
+            "OpenAI 互換エンドポイントの origin を取得できません",
+          );
+        service = OPENAI_COMPAT_ORIGIN_SERVICE;
+        account = openaiCompatibleAccount(endpointId, origin);
+      }
       requireSecureStorage();
       const cipher = storage.encryptString(key).toString("base64");
       const store = load();
@@ -234,16 +348,46 @@ export function createKeyStore(
       const service = keyringService(provider);
       const store = load();
       const bucket = store[service];
-      if (!bucket) return;
+      const marker =
+        provider === OPENAI_COMPAT_PROVIDER
+          ? originMigration(store)
+          : undefined;
       let changed = false;
-      for (const account of keyringUserCandidates(provider, endpointId)) {
-        if (Object.hasOwn(bucket, account)) {
-          delete bucket[account];
+      if (bucket) {
+        for (const account of keyringUserCandidates(provider, endpointId)) {
+          if (
+            account === KEYRING_USER &&
+            endpointId === LEGACY_OPENAI_COMPAT_ENDPOINT_ID &&
+            marker &&
+            Object.hasOwn(marker, JSON.stringify(KEYRING_USER))
+          )
+            continue;
+          if (Object.hasOwn(bucket, account)) {
+            delete bucket[account];
+            changed = true;
+          }
+        }
+        if (Object.keys(bucket).length === 0) delete store[service];
+      }
+      if (provider === OPENAI_COMPAT_PROVIDER && endpointId) {
+        const prefix = openaiCompatibleAccountPrefix(endpointId);
+        const bound = store[OPENAI_COMPAT_ORIGIN_SERVICE];
+        if (bound) {
+          for (const account of Object.keys(bound)) {
+            if (account.startsWith(prefix)) {
+              delete bound[account];
+              changed = true;
+            }
+          }
+          if (Object.keys(bound).length === 0)
+            delete store[OPENAI_COMPAT_ORIGIN_SERVICE];
+        }
+        const idAccount = JSON.stringify(endpointId);
+        if (marker?.[idAccount]) {
+          // A retry of the OS keyring import must not restore a deleted key.
+          marker[idAccount] = "";
           changed = true;
         }
-      }
-      if (Object.keys(bucket).length === 0) {
-        delete store[service];
       }
       if (changed) persist(store);
     },
@@ -254,6 +398,7 @@ export function createKeyStore(
       }
       requireSecureStorage();
       const store = load();
+      const marker = originMigration(store);
       const existingAccounts = new Map(
         Object.entries(store).map(([service, bucket]) => [
           service,
@@ -279,13 +424,23 @@ export function createKeyStore(
         }
 
         const endpointId = entry.endpointId || null;
-        const service = keyringService(entry.provider);
+        let service = keyringService(entry.provider);
+        let account = keyringUser(entry.provider, endpointId);
+        let candidates = keyringUserCandidates(entry.provider, endpointId);
+        if (entry.provider === OPENAI_COMPAT_PROVIDER && marker) {
+          const id = migratedEndpointId(account, (candidate) =>
+            Object.hasOwn(marker, JSON.stringify(candidate)),
+          );
+          const origin = marker[JSON.stringify(id)];
+          if (!origin) continue;
+          service = OPENAI_COMPAT_ORIGIN_SERVICE;
+          account = openaiCompatibleAccount(id, origin);
+          candidates = [account];
+        }
         const existingBucket = existingAccounts.get(service);
         if (
           existingBucket &&
-          keyringUserCandidates(entry.provider, endpointId).some((account) =>
-            existingBucket.has(account),
-          )
+          candidates.some((candidate) => existingBucket.has(candidate))
         ) {
           skippedExisting += 1;
           continue;
@@ -304,7 +459,6 @@ export function createKeyStore(
           throw new Error("Legacy API key encryption verification mismatch");
         }
 
-        const account = keyringUser(entry.provider, endpointId);
         (store[service] ??= Object.create(null) as Record<string, string>)[
           account
         ] = encrypted.toString("base64");
@@ -321,7 +475,11 @@ export function createKeyStore(
         argProvider,
         argEndpointId,
       );
-      return resolveApiKeyRule(provider, endpointId, getKey);
+      const origin =
+        provider === OPENAI_COMPAT_PROVIDER
+          ? requestOrigin(settings, endpointId)
+          : null;
+      return resolveApiKeyRule(provider, endpointId, getKey, origin);
     },
 
     getApiKeyForRequest(settings, argProvider, argEndpointId) {
@@ -330,7 +488,11 @@ export function createKeyStore(
         argProvider,
         argEndpointId,
       );
-      return findApiKey(provider, endpointId, getKey);
+      const origin =
+        provider === OPENAI_COMPAT_PROVIDER
+          ? requestOrigin(settings, endpointId)
+          : null;
+      return findApiKey(provider, endpointId, getKey, origin);
     },
   };
 }
@@ -366,19 +528,26 @@ function argString(args: CommandArgs, key: string, cmd: string): string {
  */
 export function buildKeyStoreShellHandlers(
   secrets: SecretsBridge,
+  readSettings: ReadAiSettings,
 ): ShellCommandHandlers {
   return {
-    has_api_key: async (args) =>
-      secrets.hasApiKey(
-        argString(args, "provider", "has_api_key"),
-        argEndpointId(args, "has_api_key"),
-      ),
+    has_api_key: async (args) => {
+      const provider = argString(args, "provider", "has_api_key");
+      const endpointId = argEndpointId(args, "has_api_key");
+      const settings =
+        provider === OPENAI_COMPAT_PROVIDER ? await readSettings() : undefined;
+      return secrets.hasApiKey(provider, endpointId, settings);
+    },
     save_api_key: async (args) => {
-      secrets.saveApiKey(
-        argString(args, "provider", "save_api_key"),
-        argEndpointId(args, "save_api_key"),
-        argString(args, "key", "save_api_key"),
-      );
+      const provider = argString(args, "provider", "save_api_key");
+      const endpointId = argEndpointId(args, "save_api_key");
+      const key = argString(args, "key", "save_api_key");
+      let settings: AiSettingsLite | undefined;
+      if (provider === OPENAI_COMPAT_PROVIDER) {
+        await secrets.migrateOpenaiCompatibleKeys(readSettings);
+        settings = await readSettings();
+      }
+      secrets.saveApiKey(provider, endpointId, key, settings);
       return null;
     },
     delete_api_key: async (args) => {
@@ -389,4 +558,34 @@ export function buildKeyStoreShellHandlers(
       return null;
     },
   };
+}
+
+export function readKeyStoreAiSettings(
+  backend: NapiBackendLike | null,
+): ReadAiSettings {
+  return async () => {
+    if (!backend) throw new Error("Native の AI 設定を読み込めません");
+    const settings: unknown = JSON.parse(await backend.getAiSettings());
+    return isRecord(settings) ? settings : {};
+  };
+}
+
+export function guardAiSettingsSave(
+  backend: NapiBackendLike | null,
+  migrate: () => Promise<void>,
+): NapiBackendLike | null {
+  if (!backend?.saveAiSettings) return backend;
+  const save = backend.saveAiSettings.bind(backend);
+  return new Proxy(backend, {
+    get(target, property) {
+      if (property === "saveAiSettings") {
+        return async (settings: unknown) => {
+          await migrate();
+          await save(settings);
+        };
+      }
+      const value: unknown = Reflect.get(target, property);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
 }
