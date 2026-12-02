@@ -1,5 +1,5 @@
-import { useRef, useMemo, useLayoutEffect } from "react";
-import { type Editor, useEditor } from "@tiptap/react";
+import { useRef, useMemo } from "react";
+import { useEditor } from "@tiptap/react";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { createEditorProjectionGuardExtension } from "@/features/editor/editorProjectionGuard";
 import { getFileBackedEditorExtensions } from "@/features/external-mount/fileBackedEditorExtensions";
@@ -43,21 +43,6 @@ import type { SplitLineage } from "./document/splitLineage";
 import type { EditorCursorState } from "./useEditorPaneDocumentLoad";
 import type { AutoSave } from "@/hooks/useAutoSave";
 import type { EditorDocumentSession } from "./document/useEditorDocumentSession";
-
-export function usePrimaryEditorRegistration(
-  editor: Editor | null,
-  sceneDocumentKey: DocumentKey | null,
-  groupIndex: GroupIndex,
-  phaseIdOverride: string | null | undefined,
-): void {
-  const setGlobalEditor = useEditorStore((s) => s.setEditor);
-  // The live reader also reconciles when the same editor loads a new document.
-  useLayoutEffect(() => {
-    if (groupIndex !== 0 || phaseIdOverride !== undefined) return;
-    setGlobalEditor(editor);
-    return () => setGlobalEditor(null);
-  }, [editor, sceneDocumentKey, setGlobalEditor, groupIndex, phaseIdOverride]);
-}
 
 interface EditorPaneTipTapOptions {
   documentSession: Pick<EditorDocumentSession, "mutationGate" | "setDirtyRef">;

@@ -60,6 +60,7 @@ import {
 import { createRevision } from "@/features/revision/api";
 import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import { useRevisionStore } from "@/features/revision/revisionStore";
+import { useEditorStore } from "@/features/editor/editorStore";
 import { useInsertHighlight } from "@/features/editor/InsertHighlight";
 import { useGhostPreview } from "@/features/editor/useGhostPreview";
 import { useCodexHighlight } from "@/features/editor/useCodexHighlight";
@@ -152,10 +153,7 @@ import {
   INLINE_AI_SAVE_BLOCKED_MESSAGE,
 } from "@/features/editor/document/saveErrors";
 import { useEditorPaneSave } from "./useEditorPaneSave";
-import {
-  useEditorPaneTipTap,
-  usePrimaryEditorRegistration,
-} from "./useEditorPaneTipTap";
+import { useEditorPaneTipTap } from "./useEditorPaneTipTap";
 import {
   useEditorPaneDocumentLoad,
   type EditorCursorState,
@@ -909,12 +907,22 @@ export function EditorPane({
   // Standalone mounts (Codex panel wide mode, identified by phaseIdOverride)
   // are NOT the primary scene editor and must not claim this slot — otherwise
   // two groupIndex=0 panes fight over it and chat inserts misroute.
-  usePrimaryEditorRegistration(
+  const setGlobalEditor = useEditorStore((s) => s.setEditor);
+  useLayoutEffect(() => {
+    if (groupIndex !== 0 || phaseIdOverride !== undefined) return;
+    if (writableMountedEditor) {
+      setGlobalEditor(loadedMountedEditor);
+    } else {
+      setGlobalEditor(null);
+    }
+    return () => setGlobalEditor(null);
+  }, [
+    loadedMountedEditor,
     writableMountedEditor,
-    sceneDocumentKey,
+    setGlobalEditor,
     groupIndex,
     phaseIdOverride,
-  );
+  ]);
   useEffect(() => {
     return () => {
       if (getFocusedEditor() === editor) {
