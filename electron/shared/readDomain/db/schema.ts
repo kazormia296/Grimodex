@@ -1,4 +1,5 @@
 import {
+  type AnySQLiteColumn,
   sqliteTable,
   text,
   integer,
@@ -81,10 +82,10 @@ export const treeNodes = sqliteTable(
     projectId: text("project_id")
       .notNull()
       .references(() => projects.id, { onDelete: "cascade" }),
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    parentId: text("parent_id").references((): any => treeNodes.id, {
-      onDelete: "cascade",
-    }),
+    parentId: text("parent_id").references(
+      (): AnySQLiteColumn => treeNodes.id,
+      { onDelete: "cascade" },
+    ),
     nodeType: text("node_type").notNull(), // CHECK('folder' | 'scene' | 'note') enforced in SQL
     title: text("title").notNull().default("Untitled"),
     synopsis: text("synopsis"), // Scene only: plain text summary for storySoFar context injection
@@ -96,14 +97,13 @@ export const treeNodes = sqliteTable(
     storyTimeLabel: text("story_time_label"),
 
     povCharacterId: text("pov_character_id").references(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (): any => codexEntries.id,
+      (): AnySQLiteColumn => codexEntries.id,
       { onDelete: "set null" },
     ),
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    locationId: text("location_id").references((): any => codexEntries.id, {
-      onDelete: "set null",
-    }),
+    locationId: text("location_id").references(
+      (): AnySQLiteColumn => codexEntries.id,
+      { onDelete: "set null" },
+    ),
     // ── Chronicle（作中暦日付）─────────────────────────────────────────
     // Event エンティティと同じ chronicleTime 日付モデルをシーンにも共有する
     // （events とは統合しない）。読む順 (sortOrder) とは独立した作中時間軸。
@@ -196,10 +196,10 @@ export const codexEntries = sqliteTable(
     projectId: text("project_id")
       .notNull()
       .references(() => projects.id, { onDelete: "cascade" }),
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    parentId: text("parent_id").references((): any => codexEntries.id, {
-      onDelete: "set null",
-    }),
+    parentId: text("parent_id").references(
+      (): AnySQLiteColumn => codexEntries.id,
+      { onDelete: "set null" },
+    ),
     type: text("type").notNull().default("character"), // Composite FK → codex_types(project_id, slug), see foreignKey below
     name: text("name").notNull().default("Untitled"),
     aliases: text("aliases"), // JSON string[]
@@ -482,13 +482,11 @@ export const chatSessions = sqliteTable(
       onDelete: "set null",
     }),
     codexAnchorId: text("codex_anchor_id").references(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- forward ref breaks circular inference
-      (): any => codexEntries.id,
+      (): AnySQLiteColumn => codexEntries.id,
       { onDelete: "set null" },
     ),
     snippetAnchorId: text("snippet_anchor_id").references(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- forward ref breaks circular inference
-      (): any => snippets.id,
+      (): AnySQLiteColumn => snippets.id,
       { onDelete: "set null" },
     ),
     title: text("title").notNull().default("New session"),
@@ -828,13 +826,11 @@ export const authorshipSpans = sqliteTable(
     chatMsgId: text("chat_msg_id"),
     traceId: text("trace_id"),
     phaseId: text("phase_id").references(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (): any => codexEntryPhases.id,
+      (): AnySQLiteColumn => codexEntryPhases.id,
       { onDelete: "cascade" },
     ),
     stickyId: text("sticky_id").references(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (): any => mapStickies.id,
+      (): AnySQLiteColumn => mapStickies.id,
       { onDelete: "cascade" },
     ), // nullable: Map Sticky
     // SQL CHECK: exactly one of nodeId/codexEntryId/snippetId/detailValueId/stickyId is NOT NULL.
@@ -1223,29 +1219,27 @@ export const editorStickies = sqliteTable(
     blockOffset: real("block_offset").notNull().default(0),
     zIndex: integer("z_index").notNull().default(0),
     version: integer("version").notNull().default(0),
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    treeNodeId: text("tree_node_id").references((): any => treeNodes.id, {
-      onDelete: "cascade",
-    }),
-
-    codexEntryId: text("codex_entry_id").references(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (): any => codexEntries.id,
+    treeNodeId: text("tree_node_id").references(
+      (): AnySQLiteColumn => treeNodes.id,
       { onDelete: "cascade" },
     ),
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    phaseId: text("phase_id").references((): any => codexEntryPhases.id, {
-      onDelete: "cascade",
-    }),
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    snippetId: text("snippet_id").references((): any => snippets.id, {
-      onDelete: "cascade",
-    }),
+    codexEntryId: text("codex_entry_id").references(
+      (): AnySQLiteColumn => codexEntries.id,
+      { onDelete: "cascade" },
+    ),
+
+    phaseId: text("phase_id").references(
+      (): AnySQLiteColumn => codexEntryPhases.id,
+      { onDelete: "cascade" },
+    ),
+    snippetId: text("snippet_id").references(
+      (): AnySQLiteColumn => snippets.id,
+      { onDelete: "cascade" },
+    ),
 
     chronicleEventId: text("chronicle_event_id").references(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (): any => events.id,
+      (): AnySQLiteColumn => events.id,
       { onDelete: "cascade" },
     ),
     createdAt: text("created_at").notNull().$defaultFn(nowInstantString),
@@ -2027,8 +2021,7 @@ export const postEffectRuns = sqliteTable(
     // 'scene' | 'folder' | 'project'
     scopeType: text("scope_type").notNull(),
     scopeTargetId: text("scope_target_id").references(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (): any => treeNodes.id,
+      (): AnySQLiteColumn => treeNodes.id,
       { onDelete: "cascade" },
     ),
     model: text("model").notNull(),
@@ -2084,8 +2077,7 @@ export const postEffectAnnotations = sqliteTable(
     // 'ai' | 'user' | 'system'
     authorRole: text("author_role").notNull().default("ai"),
     parentId: text("parent_id").references(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (): any => postEffectAnnotations.id,
+      (): AnySQLiteColumn => postEffectAnnotations.id,
       { onDelete: "cascade" },
     ),
     // 'open' | 'resolved' | 'dismissed'
@@ -3796,13 +3788,11 @@ export const trashItems = sqliteTable(
     kind: text("kind").notNull(), // "text-fragment" | "structure-item"
     subKind: text("sub_kind").notNull(), // "text-fragment" / "scene" / "codex-entry" / ...
     originSceneId: text("origin_scene_id").references(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (): any => treeNodes.id,
+      (): AnySQLiteColumn => treeNodes.id,
       { onDelete: "cascade" },
     ),
     originCodexId: text("origin_codex_id").references(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (): any => codexEntries.id,
+      (): AnySQLiteColumn => codexEntries.id,
       { onDelete: "cascade" },
     ),
     previewText: text("preview_text").notNull(),

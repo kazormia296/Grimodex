@@ -25,6 +25,7 @@
     "src/features/agent-writes/parity/**",
     "src/features/ai-policy/policyDecisionVector.v2.fixture.json",
     "src/features/codex/context/fixtures/reading-order-parity.json",
+    "src/features/chronicle/fixtures/event-append-ordinals.json",
     "src-tauri/resources/sample_project/**"
   ]
 }

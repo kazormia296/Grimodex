@@ -2477,9 +2477,10 @@ fn ensure_chronicle_scene_in_project(
     Ok(())
 }
 
-/// Parameters for `chronicle_create_event` (defaults match
-/// `agent_event_create_impl`: title="", ordinal="a0", precision="exact",
-/// kind="generic"). XPROJ: the event's `project_id` is the server scope.
+/// Parameters for `chronicle_create_event`. Defaults: title="", ordinal="a0",
+/// precision="exact", kind="generic". Only tests call this; the MCP tool uses
+/// `agent_event_create_impl`, which appends after the project's last event.
+/// XPROJ: the event's `project_id` is the server scope.
 #[allow(dead_code)]
 pub struct ChronicleCreateInput<'a> {
     pub project_id: &'a str,

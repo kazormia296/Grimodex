@@ -1757,6 +1757,7 @@ fn event_create_request_hash(payload: &AgentEventCreatePayload) -> anyhow::Resul
         .as_deref()
         .map(normalize_prosemirror_for_idempotency);
     normalized.title = Some(normalized.title.unwrap_or_default());
+    // Keep the original fingerprint for requests saved before append-on-create.
     normalized.ordinal = Some(normalized.ordinal.unwrap_or_else(|| "a0".to_string()));
     normalized.precision = Some(normalized.precision.unwrap_or_else(|| "exact".to_string()));
     normalized.kind = Some(normalized.kind.unwrap_or_else(|| "generic".to_string()));
@@ -8314,7 +8315,6 @@ pub fn agent_event_create_with_authority_impl(
     let timestamp = chrono::Utc::now().timestamp_millis();
 
     let title = payload.title.clone().unwrap_or_default();
-    let ordinal = payload.ordinal.clone().unwrap_or_else(|| "a0".to_string());
     let precision = payload
         .precision
         .clone()
@@ -8356,6 +8356,13 @@ pub fn agent_event_create_with_authority_impl(
             }
             // 再送は保存済みの結果を返す。日時の必須化（CED/1 の N3）は新しい作成にだけ当てる。
             require_event_date(payload.start_time, &start_granularity)?;
+            let ordinal = match payload.ordinal.as_deref() {
+                Some(ordinal) => ordinal.to_string(),
+                None => crate::narrative_extraction::next_project_event_ordinal(
+                    conn,
+                    &payload.project_id,
+                )?,
+            };
 
             let created = apply_event_create_in_tx(
                 conn,
@@ -15446,6 +15453,93 @@ mod tests {
             .expect_err("empty relation request id")
             .to_string()
             .contains("requestId"));
+    }
+
+    #[test]
+    fn agent_event_create_appends_after_legacy_ordinals_and_replays_the_saved_ordinal() {
+        for tail in ["a000000000000", "a000000000010"] {
+            let db = test_db();
+            let project = insert_project(&db);
+            let other_project = insert_project(&db);
+            let mut legacy = empty_create(&project, "Old event");
+            legacy.ordinal = Some(tail.to_string());
+            let legacy = agent_event_create_impl(&db, legacy).expect("save supplied ordinal");
+            let legacy_id = legacy["entityId"].as_str().unwrap();
+            let mut foreign = empty_create(&other_project, "Other project");
+            foreign.ordinal = Some("b00".to_string());
+            agent_event_create_impl(&db, foreign).expect("seed other project");
+
+            let payload = empty_create(&project, "Appended event");
+            let context = renderer_agent_context(&payload.request_id, "appended-agent-event");
+            let created =
+                agent_event_create_with_authority_impl(&db, payload.clone(), Some(context.clone()))
+                    .expect("agent create");
+            let event_id = created["entityId"].as_str().unwrap();
+            let journal_id = created["undoJournalId"].as_str().unwrap();
+            let snapshot_ordinal = |id| -> String {
+                db.with_conn(|conn| {
+                    Ok(collect_event_snapshot(conn, id)?["eventData"]["ordinal"]
+                        .as_str()
+                        .unwrap()
+                        .to_string())
+                })
+                .unwrap()
+            };
+            let ordinal = snapshot_ordinal(event_id);
+            assert_eq!(ordinal, "a1");
+            assert!(ordinal.as_str() > tail);
+            assert_eq!(snapshot_ordinal(legacy_id), tail);
+            db.with_conn(|conn| {
+                let journal_ordinal: String = conn.query_row(
+                    "SELECT json_extract(after_json, '$.eventData.ordinal') FROM undo_journal WHERE id = ?1",
+                    [journal_id],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(journal_ordinal, ordinal);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                agent_event_create_with_authority_impl(&db, payload, Some(context))
+                    .expect("same request replays after tail advanced"),
+                created
+            );
+            assert_eq!(table_count(&db, "events"), 3);
+            let second = agent_event_create_impl(&db, empty_create(&project, "Second append"))
+                .expect("second append");
+            assert_eq!(
+                snapshot_ordinal(second["entityId"].as_str().unwrap()),
+                "a2"
+            );
+            agent_undo_journal_impl(&db, undo_payload(&project, journal_id, "undo")).unwrap();
+            let mut explicit = empty_create(&project, "Explicit ordinal");
+            explicit.ordinal = Some("a9".to_string());
+            agent_event_create_impl(&db, explicit).unwrap();
+            agent_undo_journal_impl(&db, undo_payload(&project, journal_id, "redo")).unwrap();
+            assert_eq!(snapshot_ordinal(event_id), ordinal);
+        }
+    }
+
+    #[test]
+    fn agent_event_create_succeeds_when_the_stored_tail_cannot_be_followed() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let mut unfollowable = empty_create(&project, "Old event");
+        unfollowable.ordinal = Some("zz".to_string());
+        agent_event_create_impl(&db, unfollowable).expect("save supplied ordinal");
+
+        let created = agent_event_create_impl(&db, empty_create(&project, "Appended event"))
+            .expect("create must not fail because of a stored key");
+        let ordinal: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT ordinal FROM events WHERE id = ?1",
+                    [created["entityId"].as_str().unwrap()],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(ordinal, "a0");
     }
 
     #[test]
