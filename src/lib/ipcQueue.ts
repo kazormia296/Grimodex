@@ -1,3 +1,4 @@
+import type { AGENT_RUN_NOTIFY_COMMAND } from "@/../electron/shared/agentRunLifecycleWire";
 import {
   createQuiescenceProviderId,
   registerQuiescenceProvider,
@@ -221,9 +222,12 @@ export function enqueueIpc<T>(
   });
 }
 
-/** Run a turn-control mutation without taking a queue slot, while retaining it in mutation drains. */
+/** Run a tracked mutation without taking a queue slot, while retaining it in mutation drains. */
 export function enqueueTrackedMutationIpc<T>(
-  cmd: "mastra_agent_turn_answer" | "mastra_agent_turn_cancel",
+  cmd:
+    | "mastra_agent_turn_answer"
+    | "mastra_agent_turn_cancel"
+    | typeof AGENT_RUN_NOTIFY_COMMAND,
   run: () => Promise<T>,
 ): Promise<T> {
   if (mutationAdmissionBarrierCount > 0) {

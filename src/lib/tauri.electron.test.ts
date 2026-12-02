@@ -430,6 +430,89 @@ describe("caller timeout policy（electron 分岐）", () => {
     expect(drained).toBe(true);
   });
 
+  it("AgentRun notify bypasses full queue slots and remains in the mutation drain without caller timeout", async () => {
+    vi.useFakeTimers();
+    vi.doMock("@/application/chat/agentRunNotifyAvailability", () => ({
+      AGENT_RUN_NOTIFY_ENABLED: true,
+    }));
+    const { AGENT_RUN_NOTIFY_COMMAND } =
+      await import("@/../electron/shared/agentRunLifecycleWire");
+    const { invoke } = await import("./tauri");
+    const { flushQuiescenceProviderStage } =
+      await import("./quiescenceProviders");
+    let finishBusy!: () => void;
+    const busyReply = new Promise((resolve) => {
+      finishBusy = () => resolve({ ok: true, value: null });
+    });
+    let finishNotify!: () => void;
+    const notifyReply = new Promise((resolve) => {
+      finishNotify = () => resolve({ ok: true, value: { status: "recorded" } });
+    });
+    const bridge = installBridge({
+      invoke: vi.fn((cmd: string) =>
+        cmd === AGENT_RUN_NOTIFY_COMMAND ? notifyReply : busyReply,
+      ),
+    });
+    const busy = Array.from({ length: 4 }, () => invoke("busy_mutation"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bridge.invoke).toHaveBeenCalledTimes(4);
+    const debug = vi.spyOn(console, "debug");
+    const settled = vi.fn();
+    const request = {
+      event: "closed",
+      operationId: "op",
+      projectId: "project",
+      expectedWorkspacePath: "/workspace",
+      word: "author_stop",
+    };
+    const notify = invoke(AGENT_RUN_NOTIFY_COMMAND, request).then(
+      settled,
+      settled,
+    );
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridge.invoke).toHaveBeenLastCalledWith(
+        AGENT_RUN_NOTIFY_COMMAND,
+        request,
+      );
+      expect(debug).not.toHaveBeenCalled();
+      finishBusy();
+      await Promise.all(busy);
+      const drained = vi.fn();
+      const drain =
+        flushQuiescenceProviderStage("ipc-actual-tasks").then(drained);
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(drained).not.toHaveBeenCalled();
+      expect(settled).not.toHaveBeenCalled();
+      finishNotify();
+      await notify;
+      await drain;
+      expect(settled).toHaveBeenCalledWith({ status: "recorded" });
+      expect(drained).toHaveBeenCalledOnce();
+    } finally {
+      finishBusy();
+      finishNotify();
+      await notify;
+      debug.mockRestore();
+      vi.doUnmock("@/application/chat/agentRunNotifyAvailability");
+    }
+  });
+
+  it("AgentRun wrapper keeps IPC closed under the production flag", async () => {
+    const bridge = installBridge();
+    const { notifyAgentRun } = await import("./agentRunNotifyApi");
+    await expect(
+      notifyAgentRun({
+        event: "closed",
+        operationId: "op",
+        projectId: "project",
+        expectedWorkspacePath: "/workspace",
+        word: "author_stop",
+      }),
+    ).resolves.toBe("not_recording");
+    expect(bridge.invoke).not.toHaveBeenCalled();
+  });
+
   it("drain 開始後に来た Mastra answer も実際の応答完了まで待つ", async () => {
     vi.useFakeTimers();
     let resolveStart!: (value: { ok: true; value: unknown }) => void;

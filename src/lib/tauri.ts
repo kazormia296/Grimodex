@@ -1,4 +1,6 @@
 import type { BrowserMock } from "./browser-mock";
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import { AGENT_RUN_NOTIFY_COMMAND } from "@/../electron/shared/agentRunLifecycleWire";
 import { enqueueIpc, enqueueTrackedMutationIpc } from "./ipcQueue";
 import { electronBridge, isElectron } from "./shell";
 import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
@@ -617,7 +619,8 @@ function enqueueCommand<T>(
   }
   if (
     cmd === "mastra_agent_turn_answer" ||
-    cmd === "mastra_agent_turn_cancel"
+    cmd === "mastra_agent_turn_cancel" ||
+    (AGENT_RUN_NOTIFY_ENABLED && cmd === AGENT_RUN_NOTIFY_COMMAND)
   ) {
     return enqueueTrackedMutationIpc(cmd, run);
   }
@@ -642,8 +645,11 @@ async function invokeCommand<T = unknown>(
       throw new IpcInvokeError(cmd, classifyLegacyIpcError(refusal));
     }
   }
+  const agentRunNotify =
+    AGENT_RUN_NOTIFY_ENABLED && cmd === AGENT_RUN_NOTIFY_COMMAND;
+  urgentMutation ||= agentRunNotify;
   if (isTauri()) {
-    console.debug(`[tauri] invoke: ${cmd} (native)`);
+    if (!agentRunNotify) console.debug(`[tauri] invoke: ${cmd} (native)`);
     const { invoke: tauriInvoke } = await import("@tauri-apps/api/core");
     const ms = callerTimeoutForCommand(cmd, args);
     try {
@@ -661,7 +667,7 @@ async function invokeCommand<T = unknown>(
     }
   }
   if (isElectron()) {
-    console.debug(`[tauri] invoke: ${cmd} (electron)`);
+    if (!agentRunNotify) console.debug(`[tauri] invoke: ${cmd} (electron)`);
     const bridge = electronBridge();
     const ms = callerTimeoutForCommand(cmd, args);
     const lateBeginCleanup =
