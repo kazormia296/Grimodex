@@ -12,8 +12,7 @@ const RESOLVE: &str = "codex-structure-extract";
 const CARRYOVER: &str = "codex-structure-carryover";
 
 fn fixture(seed: impl FnOnce(&Connection) -> anyhow::Result<()>) -> Database {
-    let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
-    db.migrate().expect("migrate database");
+    let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
     db.with_conn(|conn| {
         conn.execute(
             "INSERT INTO projects (id, title) VALUES (?1, 'One'), ('project-2', 'Two')",

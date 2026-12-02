@@ -124,7 +124,7 @@ fn list(
 
 #[test]
 fn history_enumeration_lists_only_the_session_attempts_in_the_total_order() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     // A chat session ID is globally unique, so another project's attempts
     // sit under another session ID.
     add_session(&db, OTHER_PROJECT, OTHER_PROJECT_SESSION);
@@ -202,7 +202,7 @@ fn history_enumeration_lists_only_the_session_attempts_in_the_total_order() {
 
 #[test]
 fn history_enumeration_ignores_caller_session_and_renderer_selection() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     add_session(&db, "generation-project", OTHER_SESSION);
     let (project, session) = ("generation-project", "generation-session");
     // The caller's process-local session is a different field of the binding.
@@ -237,7 +237,7 @@ fn history_enumeration_ignores_caller_session_and_renderer_selection() {
 
 #[test]
 fn history_enumeration_rejects_over_limit_before_materializing() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let (project, session) = ("generation-project", "generation-session");
     for (index, id) in ["one", "two", "three"].into_iter().enumerate() {
         insert_row(&db, id, 1_000 + index as i64, project, session, vec![]);
@@ -288,7 +288,7 @@ fn history_enumeration_rejects_over_limit_before_materializing() {
 
 #[test]
 fn history_enumeration_debits_the_shared_ledger_once_per_turn() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let (project, session) = ("generation-project", "generation-session");
     for (index, id) in ["e1", "e2", "e3"].into_iter().enumerate() {
         insert_row(&db, id, 1_000 + index as i64, project, session, vec![]);
@@ -325,7 +325,7 @@ fn reader_steps(budget: &GenerationHistoryReadBudget) -> u64 {
 
 #[test]
 fn history_legacy_v1_binding_is_excluded_not_a_snapshot_failure() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let (project, session) = ("generation-project", "generation-session");
     let human_version = human(&db, "hc1-legacy-human", "legacy turn");
     let legacy_human = human(&db, "hc1-known-human", "known turn");
@@ -424,7 +424,7 @@ fn history_legacy_v1_binding_is_excluded_not_a_snapshot_failure() {
 
 #[test]
 fn history_unsupported_binding_version_is_excluded_with_a_closed_reason() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let (project, session) = ("generation-project", "generation-session");
     let human_version = human(&db, "hc1-future-human", "future turn");
     insert_row(
@@ -485,7 +485,7 @@ fn history_unsupported_binding_version_is_excluded_with_a_closed_reason() {
 /// refusing it, and a known or legacy row keeps its receipt.
 #[test]
 fn history_terminal_of_an_unknown_binding_version_is_no_receipt_not_a_snapshot_failure() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let future = create_attempt(&db, request(vec![], vec![])).expect("future");
     finish_success(&db, &future, "hc1-future-message", "answer");
     let known = create_attempt(&db, request(vec![], vec![])).expect("known");
@@ -535,7 +535,7 @@ fn history_terminal_of_an_unknown_binding_version_is_no_receipt_not_a_snapshot_f
 /// project-wide scan and no scan of `binding_json`.
 #[test]
 fn history_enumeration_statements_search_the_session_index() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let plans = db
         .with_read_transaction(|conn| {
             let mut plans = Vec::new();
@@ -574,7 +574,7 @@ fn history_enumeration_statements_search_the_session_index() {
 
 #[test]
 fn history_malformed_binding_still_aborts_the_whole_read() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let (project, session) = ("generation-project", "generation-session");
     insert_row(&db, "good", 1_000, project, session, vec![]);
     insert_row(&db, "bad", 2_000, project, session, vec![]);
@@ -620,7 +620,7 @@ fn history_malformed_binding_still_aborts_the_whole_read() {
 
 #[test]
 fn session_recreated_with_same_id_lists_old_attempts_but_message_versions_are_invalidated() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let (project, session) = ("generation-project", "generation-session");
     let old_human = human(
         &db,
@@ -665,7 +665,7 @@ fn session_recreated_with_same_id_lists_old_attempts_but_message_versions_are_in
 
 #[test]
 fn ordinal_zero_attempt_count_reads_only_listed_attempts() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     add_session(&db, "generation-project", OTHER_SESSION);
     let (project, session) = ("generation-project", "generation-session");
     let target = human(&db, "hc1-ordinal-target", "the counted Human");
@@ -793,7 +793,7 @@ fn ordinal_zero_attempt_count_reads_only_listed_attempts() {
 fn ordinal_zero_count_includes_gated_and_legacy_attempts_and_marks_unknown_versions_ambiguous() {
     // K4/3 section 6, the exactly-one rule: one gated (or legacy) attempt and
     // one known attempt holding the same Human at ordinal 0 are two attempts.
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let project = "generation-project";
     let human_version = human(&db, "hc1-ordinal-count", "counted");
     // The legacy fixture binding fixes the default session.
@@ -891,7 +891,7 @@ fn ordinal_zero_count_includes_gated_and_legacy_attempts_and_marks_unknown_versi
 
 #[test]
 fn history_reads_write_nothing() {
-    let db = database(Path::new(":memory:"));
+    let db = memory_database();
     let (project, session) = ("generation-project", "generation-session");
     let target = human(&db, "hc1-write-zero", "read only");
     insert_row(

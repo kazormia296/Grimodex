@@ -318,9 +318,13 @@ describe("handleSceneEditorTransaction", () => {
   });
 
   it("keeps both EditorPane and LinearSceneBlock wired to the canonical pipeline", async () => {
-    const [tabSource, linearSource] = await Promise.all([
+    const [paneSource, tabSource, linearSource] = await Promise.all([
       readFile(
         resolve(process.cwd(), "src/features/editor/EditorPane.tsx"),
+        "utf8",
+      ),
+      readFile(
+        resolve(process.cwd(), "src/features/editor/useEditorPaneTipTap.ts"),
         "utf8",
       ),
       readFile(
@@ -329,6 +333,7 @@ describe("handleSceneEditorTransaction", () => {
       ),
     ]);
 
+    expect(paneSource).toMatch(/const editor = useEditorPaneTipTap\(/);
     for (const source of [tabSource, linearSource]) {
       expect(source).toContain(
         'from "@/features/editor/sceneEditorTransactionPipeline"',
