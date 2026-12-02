@@ -426,6 +426,22 @@ fn map_codex_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodexEntrySumm
     })
 }
 
+pub fn codex_entry_is_base_hidden(
+    conn: &Connection,
+    project_id: &str,
+    entry_id: &str,
+) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM codex_entries e
+             WHERE e.id = ?1 AND e.project_id = ?2 AND e.context_mode = 'hidden'
+         )",
+        params![entry_id, project_id],
+        |row| row.get(0),
+    )
+    .context("codex_entry_is_base_hidden query failed")
+}
+
 pub fn get_codex_entry_full(
     conn: &Connection,
     project_id: &str,

@@ -440,10 +440,19 @@ pub async fn update_codex_entry(
             None,
         ));
     }
+    let project_id = server.project_id();
+    {
+        let conn = server.conn.lock().map_err(internal_err)?;
+        if db::codex_entry_is_base_hidden(&conn, &project_id, &params.entry_id)
+            .map_err(internal_err)?
+        {
+            return Err(internal_err("Codex entry not found"));
+        }
+    }
     let write = grimodex_db::agent_writes::agent_codex_update_with_request_impl(
         &server.conn,
         grimodex_db::agent_writes::AgentCodexUpdatePayload {
-            project_id: server.project_id(),
+            project_id,
             session_id: server.session_id.clone(),
             surface: Some("mcp".to_string()),
             entry_id: params.entry_id.clone(),
@@ -642,6 +651,111 @@ mod tests {
             )
             .unwrap();
         assert_eq!(name, "Before");
+    }
+
+    fn codex_update_params(entry_id: &str) -> UpdateCodexEntryParams {
+        UpdateCodexEntryParams {
+            request_id: format!("mcp-codex-update-{entry_id}"),
+            entry_id: entry_id.to_string(),
+            base_version: 1,
+            name: Some("Updated name".to_string()),
+            aliases: None,
+            summary: Some("Updated summary".to_string()),
+            content: Some("Updated body".to_string()),
+            tags: None,
+        }
+    }
+
+    fn seed_updatable_codex_entry(server: &GrimodexServer, context_mode: &str) {
+        let conn = server.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO codex_entries
+                 (id, project_id, name, summary, content, context_mode, version)
+             VALUES ('entry', 'p1', 'Original name', 'Original summary', ?1, ?2, 1)",
+            rusqlite::params![
+                sanitize::markdown_to_prosemirror("Original body"),
+                context_mode
+            ],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO narrative_field_authority
+                 (project_id, entity_kind, entity_id, field_path, owner_kind, updated_at)
+             VALUES ('p1', 'codex-entry', 'entry', '/name', 'ai', datetime('now')),
+                    ('p1', 'codex-entry', 'entry', '/summary', 'ai', datetime('now')),
+                    ('p1', 'codex-entry', 'entry', '/content', 'ai', datetime('now'));",
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_codex_entry_missing_id_returns_internal_error() {
+        let server = make_writable_server();
+        let error = update_codex_entry(&server, codex_update_params("missing"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert_eq!(error.message, "internal error");
+        assert_eq!(error.data, None);
+    }
+
+    #[tokio::test]
+    async fn update_codex_entry_base_hidden_matches_missing_and_preserves_entry() {
+        let server = make_writable_server();
+        seed_updatable_codex_entry(&server, "hidden");
+        let read_entry = || -> (i64, String, String, String) {
+            server
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT version, name, summary, content FROM codex_entries WHERE id = 'entry'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap()
+        };
+        let before = read_entry();
+        let missing_error = update_codex_entry(&server, codex_update_params("missing"))
+            .await
+            .unwrap_err();
+        let hidden_error = update_codex_entry(&server, codex_update_params("entry"))
+            .await
+            .unwrap_err();
+        assert_eq!(hidden_error.code, missing_error.code);
+        assert_eq!(hidden_error.message, missing_error.message);
+        assert_eq!(hidden_error.data, missing_error.data);
+        assert_eq!(read_entry(), before);
+    }
+
+    #[tokio::test]
+    async fn update_codex_entry_allows_hidden_phase_with_visible_base() {
+        let server = make_writable_server();
+        seed_updatable_codex_entry(&server, "mentioned");
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO codex_entry_phases (id, entry_id, label, context_mode_override)
+                 VALUES ('hidden-phase', 'entry', 'Private phase', 'hidden')",
+                [],
+            )
+            .unwrap();
+        update_codex_entry(&server, codex_update_params("entry"))
+            .await
+            .unwrap();
+        let updated: (i64, String) = server
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT version, name FROM codex_entries WHERE id = 'entry'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(updated, (2, "Updated name".to_string()));
     }
 
     #[tokio::test]
