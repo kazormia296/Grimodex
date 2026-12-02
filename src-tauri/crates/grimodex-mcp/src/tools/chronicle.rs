@@ -2431,6 +2431,50 @@ mod tests {
     // ── tracked write round-trip ─────────────────────────────────────────────
 
     #[tokio::test]
+    async fn create_event_appends_after_legacy_scan_ordinals() {
+        for tail in ["a000000000000", "a000000000010"] {
+            let server = make_server(false);
+            seed_event(&server, "p1", "legacy", "Old event", tail);
+            seed_event(&server, "p2", "foreign", "Other project", "b00");
+            let params = || {
+                serde_json::from_value::<CreateEventParams>(serde_json::json!({
+                    "request_id": "append-event",
+                    "title": "Appended",
+                    "start_time": 10,
+                    "precision": "exact"
+                }))
+                .unwrap()
+            };
+            let created = result_json(&create_event(&server, params()).await.unwrap());
+            assert_eq!(
+                result_json(&create_event(&server, params()).await.unwrap()),
+                created
+            );
+            let conn = server.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT id, ordinal FROM events WHERE project_id = 'p1' ORDER BY ordinal")
+                .unwrap();
+            let events = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(
+                events,
+                [
+                    ("legacy".to_string(), tail.to_string()),
+                    (
+                        created["id"].as_str().unwrap().to_string(),
+                        "a1".to_string()
+                    ),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn create_event_is_tracked_with_mcp_surface() {
         let server = make_server(false);
         let res = create_event(

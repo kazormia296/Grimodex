@@ -17,6 +17,7 @@ pub mod c2zc_restore_fixture;
 pub mod change_feed;
 mod chronicle_approval_date;
 mod chronicle_operations;
+pub(crate) use chronicle_operations::next_project_event_ordinal;
 mod codex_carryover;
 pub use codex_carryover::{
     narrative_extraction_codex_carryover_source, CodexCarryoverSourcePayload,

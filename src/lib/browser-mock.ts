@@ -12,6 +12,7 @@ import type {
 import schemaContract from "@/db/generated/schema-contract.json";
 import protectedWriterPolicy from "../../policies/narrative/protected-writers.json";
 import { CHRONICLE_EVENT_DATE_REQUIRED } from "@/../electron/shared/chronicleEventDate";
+import { nextEventOrdinal } from "@/features/chronicle/chronicleTime";
 import {
   resolveActiveOpenaiCompatibleEndpoint,
   type AiProvider,
@@ -9879,9 +9880,9 @@ export async function createBrowserMock(
         : browserCodexRequiredPayloadString(payload, "title");
     const note = browserCodexOptionalPayloadString(payload.note, "note");
     const detail = browserCodexOptionalPayloadString(payload.detail, "detail");
-    const ordinal =
+    const suppliedOrdinal =
       payload.ordinal == null
-        ? "a0"
+        ? null
         : browserCodexRequiredPayloadString(payload, "ordinal");
     const primaryCodexId = browserCodexOptionalPayloadString(
       payload.primaryCodexId,
@@ -9955,7 +9956,7 @@ export async function createBrowserMock(
       title,
       note,
       detail,
-      ordinal,
+      ordinal: suppliedOrdinal ?? "a0",
       primaryCodexId,
       laneGroup,
       locationCodexId,
@@ -10074,6 +10075,14 @@ export async function createBrowserMock(
           }
         }
 
+        const ordinal =
+          suppliedOrdinal ??
+          nextEventOrdinal(
+            queryAll(
+              "SELECT ordinal FROM events WHERE project_id = ? ORDER BY ordinal DESC, id DESC LIMIT 1",
+              [identity.projectId],
+            ).map((row) => row.ordinal as string),
+          );
         db.run(
           `INSERT INTO events
             (id, project_id, title, note, detail, ordinal, primary_codex_id,
