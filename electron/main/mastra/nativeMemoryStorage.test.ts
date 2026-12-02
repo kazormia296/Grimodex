@@ -18,6 +18,11 @@ function mockedStorage() {
   const method = (name: string) =>
     vi.fn(async (payload: unknown) => {
       calls.push([name, payload]);
+      if (
+        name === "omWrite" &&
+        (payload as { operation?: string }).operation === "observe"
+      )
+        return json({ applied: true });
       return json(result);
     });
   const backend = {
@@ -36,6 +41,61 @@ function mockedStorage() {
 }
 
 describe("NativeMemoryStorage", () => {
+  it("only degrades the bound history list and keeps writes and other refusals terminal", async () => {
+    const { backend } = mockedStorage();
+    const onUnavailable = vi.fn();
+    const storage = new NativeMemoryStorage(backend, "p1", undefined, {
+      threadId: "t1",
+      onUnavailable,
+    });
+    const read = {
+      threadId: "t1",
+      resourceId: "r1",
+      includeTotal: false,
+      orderBy: { field: "createdAt", direction: "DESC" },
+    } as const;
+    const nativePage = {
+      messages: [],
+      page: 0,
+      perPage: 10,
+      total: 1,
+      hasMore: false,
+    };
+    const bounded = { ...read, perPage: 10 };
+    const refused = new Error("CHAT_WRITE_REFUSED:scope-mismatch");
+    vi.mocked(backend.memoryMessageRead).mockRejectedValue(refused);
+    for (const change of [
+      { threadId: "other" },
+      { resourceId: undefined },
+      { includeTotal: true },
+      { filter: { metadata: { pinned: true } } },
+    ]) {
+      await expect(
+        storage.listMessages({ ...bounded, ...change }),
+      ).rejects.toBe(refused);
+      expect(backend.memoryMessageRead).toHaveBeenLastCalledWith(
+        expect.objectContaining({ operation: "list" }),
+      );
+    }
+    await expect(storage.listMessages(bounded)).rejects.toBe(refused);
+    vi.mocked(backend.memoryMessageWrite).mockRejectedValue(refused);
+    await expect(storage.saveMessages({ messages: [] })).rejects.toBe(refused);
+    expect(onUnavailable).not.toHaveBeenCalled();
+    vi.mocked(backend.memoryMessageRead).mockResolvedValue(
+      json({ ...nativePage, historyUnavailable: true }),
+    );
+    await expect(storage.listMessages(bounded)).resolves.toEqual(nativePage);
+    expect(backend.memoryMessageRead).toHaveBeenLastCalledWith({
+      operation: "turnHistory",
+      projectId: "p1",
+      threadId: "t1",
+      resourceId: "r1",
+      page: 0,
+      perPage: 10,
+    });
+    expect(onUnavailable).toHaveBeenCalledExactlyOnceWith();
+  });
+
   it("preserves tool arguments, results and metadata bytes when rebuilding the next SDK prompt", async () => {
     const { storage, backend } = mockedStorage();
     const message: MastraDBMessage = {
@@ -364,8 +424,10 @@ describe("NativeMemoryStorage", () => {
     } as never);
     await storage.updateActiveObservations({
       id: "om1",
-      activeObservations: "active",
-    } as never);
+      observations: "active",
+      tokenCount: 5,
+      lastObservedAt: new Date(0),
+    });
     await storage.setObservingFlag("om1", true as never);
     await storage.clearObservationalMemory(null, "r1");
     expect(calls).toEqual([
@@ -388,9 +450,15 @@ describe("NativeMemoryStorage", () => {
       [
         "omWrite",
         {
-          operation: "update",
+          operation: "observe",
+          projectId: "p1",
           id: "om1",
-          fields: { activeObservations: "active" },
+          observations: "active",
+          tokenCount: 5,
+          lastObservedAt: new Date(0).toISOString(),
+          expectedActiveObservations: undefined,
+          observedMessageIds: undefined,
+          observedTimezone: undefined,
         },
       ],
       [
@@ -411,15 +479,23 @@ describe("NativeMemoryStorage", () => {
     const record = { id: "om1", resourceId: "r1" };
     await storage.getObservationalMemory(null, "r1");
     await storage.getObservationalMemoryHistory(null, "r1", 10);
-    await storage.initializeObservationalMemory(record as never);
-    await storage.updateActiveObservations({
+    const initial = await storage.initializeObservationalMemory({
+      scope: "resource",
+      threadId: null,
+      resourceId: "r1",
+      config: {},
+    });
+    const observation = {
       id: "om1",
-      activeObservations: "a",
-    } as never);
-    await storage.commitActiveObservations({
-      id: "om1",
-      activeObservations: "a",
-    } as never);
+      observations: "a",
+      tokenCount: 1,
+      lastObservedAt: new Date(0),
+      expectedActiveObservations: "",
+    };
+    await storage.updateActiveObservations(observation);
+    expect(await storage.commitActiveObservations(observation)).toEqual({
+      applied: true,
+    });
     await storage.updateBufferedObservations({
       id: "om1",
       bufferedObservations: "b",
@@ -433,9 +509,16 @@ describe("NativeMemoryStorage", () => {
       activeObservations: "b",
     } as never);
     await storage.createReflectionGeneration({
-      id: "om1",
-      generationCount: 2,
-    } as never);
+      currentRecord: {
+        ...initial,
+        ...record,
+        activeObservations: "a",
+        observationTokenCount: 3,
+      },
+      reflection: "r",
+      tokenCount: 1,
+      newRecordId: "next",
+    });
     await storage.updateBufferedReflection({
       id: "om1",
       bufferedReflection: "r",
@@ -459,6 +542,20 @@ describe("NativeMemoryStorage", () => {
     expect(calls).toHaveLength(19);
     expect(calls.filter(([name]) => name === "omRead")).toHaveLength(2);
     expect(calls.filter(([name]) => name === "omWrite")).toHaveLength(17);
+    expect(calls).toContainEqual([
+      "omWrite",
+      {
+        operation: "reflect",
+        id: "om1",
+        resourceId: "r1",
+        threadId: undefined,
+        snapshotObservations: "a",
+        snapshotTokenCount: 3,
+        reflection: "r",
+        tokenCount: 1,
+        newRecordId: "next",
+      },
+    ]);
     expect(
       calls.every(([name]) => name === "omRead" || name === "omWrite"),
     ).toBe(true);

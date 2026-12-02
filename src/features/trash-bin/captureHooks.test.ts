@@ -246,6 +246,43 @@ describe("captureSnippetDeletion", () => {
   });
 });
 
+describe("captureSnippetDeletion: 本文の読み手が未登録", () => {
+  it("HTML の本文は退避し、中身を失わない", () => {
+    captureSnippetDeletion({
+      projectId: "p",
+      snippet: makeSnippet({ content: "<p>本文</p>" }),
+      tempId: "tmp",
+    });
+    expect(enqueueSpy).toHaveBeenCalledTimes(1);
+    expect((enqueueSpy.mock.calls[0][0].payload as SnippetPayload).body).toBe(
+      "<p>本文</p>",
+    );
+  });
+
+  it("JSON の本文は、登録がある時と同じ文字を使う", () => {
+    captureSnippetDeletion({
+      projectId: "p",
+      snippet: makeSnippet({
+        content:
+          '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"JSON 本文"}]}]}',
+      }),
+      tempId: "tmp",
+    });
+    expect(enqueueSpy.mock.calls[0][0].previewMeta).toMatchObject({
+      bodyPreview: "JSON 本文",
+    });
+  });
+
+  it("空の doc は退避しない", () => {
+    captureSnippetDeletion({
+      projectId: "p",
+      snippet: makeSnippet({ content: '{"type":"doc","content":[]}' }),
+      tempId: "tmp",
+    });
+    expect(enqueueSpy).not.toHaveBeenCalled();
+  });
+});
+
 describe("captureForeshadowDeletion", () => {
   it("restorable state axes and dirty timestamp are kept in the durable snapshot", () => {
     const foreshadow: ForeshadowRow = {

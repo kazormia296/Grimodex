@@ -1097,3 +1097,179 @@ fn ai_audit_pre_dispatch_commit_durability_probe() {
         })
     );
 }
+
+fn memory_model_events(role: &str, execution: &str) -> Vec<AppendAiAuditEvent> {
+    let mut events: Vec<_> = [
+        "execution.started",
+        "request.prepared",
+        "request.dispatched",
+        "response.completed",
+        "execution.succeeded",
+    ]
+    .iter()
+    .map(|kind| {
+        let mut row = event(&format!("{execution}/{kind}"), kind, 1_000);
+        row.path_id = role.to_owned();
+        row.execution_id = execution.to_owned();
+        row
+    })
+    .collect();
+    events[1].payload["request"] = json!({"provider":"fixture-provider","model":"fixture-model","messages":[{"content":"fiction"}]});
+    events
+}
+
+#[test]
+fn mastra_background_charges_each_success_once_and_only_from_the_main_entry() {
+    let db = migrated_db();
+    let append = |events: &[AppendAiAuditEvent]| {
+        db.append_mastra_background_audit_events("project-1", events)
+            .unwrap()
+    };
+    let mut metered = memory_model_events("memory_observer", "measured");
+    metered[4].payload["usage"] = json!({
+        "inputTokens":41, "outputTokens":8, "cacheReadTokens":9, "cacheWriteTokens":3, "cost":0.025
+    });
+    append(&metered[..2]);
+    append(&metered[2..3]);
+    assert_eq!(append(&metered[3..]).inserted_count, 2);
+    assert_eq!(append(&metered[3..]).inserted_count, 0);
+    append(&memory_model_events("memory_reflector", "unmetered"));
+    db.append_external_ai_audit_events(
+        "project-1",
+        &memory_model_events("memory_observer", "generic"),
+    )
+    .unwrap();
+    db.with_conn(|conn| {
+        let metered: String = conn.query_row(
+            "SELECT json_array(surface, provider, model, tokens_in, tokens_out, cache_read_tokens,
+                    cache_write_tokens, cost_usd, created_at, metadata) FROM ai_usage WHERE trace_id='measured'",
+            [], |row| row.get(0),
+        )?;
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&metered).unwrap(), json!([
+            "memory_observer", "fixture-provider","fixture-model",41,8,9,3,0.025,
+            "1970-01-01T00:00:01.000Z",null
+        ]));
+        let (calls, unmetered): (i64, i64) = conn.query_row(
+            "SELECT count(*), count(*) FILTER (WHERE surface='memory_reflector' AND cost_usd IS NULL
+                    AND tokens_in IS NULL AND tokens_out IS NULL) FROM ai_usage WHERE project_id='project-1'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!((calls, unmetered), (2,1));
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn mastra_background_rechecks_project_policy_and_still_records_a_terminal_after_close() {
+    let db = migrated_db();
+    let events = memory_model_events("memory_reflector", "background");
+    let append =
+        |batch: &[AppendAiAuditEvent]| db.append_mastra_background_audit_events("project-1", batch);
+    for policy in [
+        "{}",
+        r#"{"preset":"off","toggles":{"chat":false,"bodyWrite":false,"analysis":false}}"#,
+    ] {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE projects SET ai_policy=?1 WHERE id='project-1'",
+                [policy],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(append(&events[..2])
+            .unwrap_err()
+            .to_string()
+            .contains("PROJECT_POLICY_DENIED"));
+    }
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE projects SET ai_policy=?1 WHERE id='project-1'",
+            [r#"{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true}}"#],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    append(&events[..2]).unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE projects SET ai_policy='{}' WHERE id='project-1'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(append(&events[2..3])
+        .unwrap_err()
+        .to_string()
+        .contains("PROJECT_POLICY_DENIED"));
+    let mut failed = events[4].clone();
+    failed.event_type = "execution.failed".into();
+    assert_eq!(append(&[failed]).unwrap().inserted_count, 1);
+    assert!(append(&memory_model_events("agent.turn", "other")).is_err());
+    let mut mixed = memory_model_events("memory_observer", "mixed");
+    mixed[1].path_id = "memory_reflector".to_string();
+    assert!(append(&mixed)
+        .unwrap_err()
+        .to_string()
+        .contains("ROLE_INVALID"));
+    let mut reserved = memory_model_events("memory_observer", "other");
+    reserved[0].operation_id = "nir1-local-generation:operation:reserved".into();
+    assert!(append(&reserved)
+        .unwrap_err()
+        .downcast_ref::<grimodex_db::nir1_local_audit::Nir1LocalAuditReservedError>()
+        .is_some());
+    db.with_conn(|conn| {
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM ai_usage", [], |r| r.get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn mastra_background_preserves_the_audit_if_usage_is_temporarily_unavailable() {
+    let db = migrated_db();
+    let events = memory_model_events("memory_observer", "repair");
+    db.append_mastra_background_audit_events("project-1", &events[..3])
+        .unwrap();
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_usage BEFORE INSERT ON main.ai_usage
+                            BEGIN SELECT RAISE(ABORT,'usage temporarily unavailable'); END",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        db.append_mastra_background_audit_events("project-1", &events[3..])
+            .unwrap()
+            .inserted_count,
+        2
+    );
+    db.with_conn(|conn| {
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM ai_usage", [], |r| r.get::<_, i64>(0))?,
+            0
+        );
+        conn.execute_batch("DROP TRIGGER temp.fail_usage")?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        db.append_mastra_background_audit_events("project-1", &events[3..])
+            .unwrap()
+            .inserted_count,
+        0
+    );
+    db.with_conn(|conn| {
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM ai_usage", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+        Ok(())
+    })
+    .unwrap();
+}

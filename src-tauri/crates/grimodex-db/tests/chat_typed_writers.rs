@@ -1139,7 +1139,19 @@ fn deletions_check_pending_attempts_inside_their_immediate_transaction() {
     let source = writer_source();
     let helper = function_body(&source, "with_immediate_transaction").to_string();
     assert!(helper.contains("BEGIN IMMEDIATE"), "{helper}");
-    for name in ["delete_messages", "delete_session", "clear_project_history"] {
+    let message_delete = function_body(&source, "delete_session_messages");
+    assert!(message_delete.contains("conn.execute("), "{message_delete}");
+    assert!(
+        message_delete.contains("DELETE FROM chat_messages"),
+        "{message_delete}"
+    );
+    assert!(!message_delete.contains("with_immediate_transaction("));
+    for (name, delete_marker) in [
+        ("delete_messages", "delete_session_messages(conn,"),
+        ("delete_messages_by_ids", "delete_session_messages(conn,"),
+        ("delete_session", "DELETE FROM chat_sessions"),
+        ("clear_project_history", "DELETE FROM chat_sessions"),
+    ] {
         let body = function_body(&source, name);
         let transaction = body
             .find("with_immediate_transaction(db, |conn| {")
@@ -1148,8 +1160,8 @@ fn deletions_check_pending_attempts_inside_their_immediate_transaction() {
             .find("_has_pending_attempt(conn,")
             .unwrap_or_else(|| panic!("{name}: no pending-attempt check"));
         let delete = body
-            .find("DELETE FROM")
-            .unwrap_or_else(|| panic!("{name}: no DELETE"));
+            .find(delete_marker)
+            .unwrap_or_else(|| panic!("{name}: no {delete_marker}"));
         assert!(
             transaction < check && check < delete,
             "{name}: the check must run inside the transaction, before the DELETE"

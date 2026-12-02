@@ -6302,6 +6302,50 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     },
   );
 
+  it("rejects invalid author controls and an absent Native implementation", async () => {
+    const scope = { expectedWorkspacePath: "/workspace", projectId: "p" };
+    const { backend } = fakeBackend();
+    for (const [command, args] of [
+      ["author_memory_settings_get", { ...scope, resourceId: "r" }],
+      [
+        "author_memory_setting_set",
+        { ...scope, change: { key: "workingMemory", value: "yes" } },
+      ],
+      [
+        "author_memory_setting_set",
+        { ...scope, change: { key: "authorConsent", value: true } },
+      ],
+      [
+        "author_memory_setting_set",
+        { ...scope, change: { key: "memoryModel", value: " padded" } },
+      ],
+      [
+        "author_memory_setting_set",
+        { ...scope, change: { key: "memoryModel", value: "ok", extra: 1 } },
+      ],
+      ["author_memory_note_get", { projectId: "p" }],
+      ["author_memory_note_set", { ...scope, note: 234 }],
+      ["author_memory_note_set", scope],
+      ["author_memory_observations_clear", { ...scope, threadId: "" }],
+    ] as const) {
+      expect(
+        await dispatchInvoke(command, args, { backend, shell: noShell }),
+      ).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/invalid/i),
+      });
+    }
+    expect(
+      await dispatchInvoke("author_memory_settings_get", scope, {
+        backend,
+        shell: noShell,
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("authorMemorySettingsGet"),
+    });
+  });
+
   it("timelapse_history_purge: exact workspace/project maps to atomic Native command", async () => {
     const { backend, calls } = fakeBackend();
     const env = await dispatchInvoke(
@@ -7377,6 +7421,11 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "ai_audit_verify",
       "ai_tree_plan_apply",
       "ai_tree_plan_undo",
+      "author_memory_note_get",
+      "author_memory_note_set",
+      "author_memory_observations_clear",
+      "author_memory_setting_set",
+      "author_memory_settings_get",
       "authorship_replace_lane",
       "cancel_current_chat_input",
       "capture_current_chat_input",
@@ -14028,8 +14077,15 @@ describe("Mastra agent turn contract (MP-3b and MP-5a)", () => {
       "mastra_agent_turn_answer",
     ]);
     expect(
-      SHELL_COMMAND_NAMES.filter((name) => name.startsWith("mastra_")),
-    ).toHaveLength(3);
+      SHELL_COMMAND_NAMES.filter((name) => name.startsWith("mastra_")).sort(),
+    ).toEqual([
+      "mastra_agent_turn_answer",
+      "mastra_agent_turn_cancel",
+      "mastra_agent_turn_start",
+      "mastra_memory_consent_request",
+      "mastra_memory_consent_revoke",
+      "mastra_memory_consent_status",
+    ]);
   });
 
   it("dispatches to the Main handler and wraps its value; without a handler it is unimplemented", async () => {

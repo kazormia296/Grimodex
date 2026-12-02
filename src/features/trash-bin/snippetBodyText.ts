@@ -1,0 +1,50 @@
+/**
+ * 断片の本文の文字。ごみ箱への退避（captureHooks。`snippetBodyReader` への登録
+ * 越し）と、エディタへ戻す側（editorInsert）が同じ読み方をする。空白だけの本文は ""。
+ *
+ * - ProseMirror の doc の JSON は、空白を畳んだ 1 行
+ * - 平文と保存済み HTML は `readStoredBody` で読み、行を "\n" で区切る
+ */
+import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
+import {
+  centralSchema,
+  readStoredBody,
+} from "@/features/editor/document/readStoredBody";
+import { tiptapContentFromDb } from "@/lib/prosemirror";
+import { registerSnippetBodyReader } from "./snippetBodyReader";
+
+export function snippetBodyText(raw: string | null | undefined): string {
+  const content = tiptapContentFromDb(raw);
+  if (typeof content !== "string" && content.type === "doc") {
+    return extractPlainText(raw!);
+  }
+  try {
+    return storedBodyText(raw);
+  } catch {
+    // 読めない本文でも退避を落とさず、削除の後の処理（元に戻すの記録）を止めない。
+    return raw?.trim() ? raw : "";
+  }
+}
+
+function storedBodyText(raw: string | null | undefined): string {
+  const body = readStoredBody(raw);
+  if (!body) return "";
+  const doc = centralSchema().nodeFromJSON(body);
+  const text = doc.textBetween(0, doc.content.size, "\n", (leaf) => {
+    switch (leaf.type.name) {
+      case "hardBreak":
+        return "\n";
+      case "ruby":
+        return leaf.attrs.base as string;
+      case "mention":
+        return `@${leaf.attrs.label ?? leaf.attrs.id}`;
+      default:
+        return "";
+    }
+  });
+  return text.trim() ? text : "";
+}
+
+export function installSnippetBodyReader(): void {
+  registerSnippetBodyReader(snippetBodyText);
+}

@@ -35,6 +35,7 @@ export declare class Backend {
   agentRunListFinalizing(payload: any): Promise<string>
   /** Returns JSON null or a run status with `ownedByCaller`. */
   agentRunGetStatus(payload: any): Promise<string>
+  agentRunReadTurnPersistence(payload: any): Promise<string>
   /** Returns JSON null or the session's unfinished run status with `ownedByCaller`. */
   agentRunGetUnfinishedForSession(payload: any): Promise<string>
   /**
@@ -337,7 +338,7 @@ export declare class Backend {
   /** Main-only typed Mastra memory access. This is intentionally absent from renderer IPC. */
   memoryVectorUpsert(indexName: string, vectors: any): Promise<string>
   /** Main-only typed Mastra memory access. This is intentionally absent from renderer IPC. */
-  memoryVectorQuery(indexName: string, query: Array<number>, topK: number): Promise<string>
+  memoryVectorQuery(indexName: string, query: Array<number>, topK: number, scope?: { projectId: string, resourceId: string, currentThreadId: string, minScore: number }): Promise<string>
   /** Main-only typed Mastra memory access. This is intentionally absent from renderer IPC. */
   memoryVectorListIndexes(): Promise<string>
   /** Main-only typed Mastra memory access. This is intentionally absent from renderer IPC. */
@@ -588,6 +589,11 @@ export declare class Backend {
    * count hidden by the new cutoff and the snapshots deleted.
    */
   timelapseHistoryPurge(expectedWorkspacePath: string, projectId: string): Promise<string>
+  authorMemorySettingsGet(expectedWorkspacePath: string, projectId: string): Promise<string>
+  authorMemorySettingSet(expectedWorkspacePath: string, projectId: string, change: any): Promise<string>
+  authorMemoryNoteGet(expectedWorkspacePath: string, projectId: string): Promise<string>
+  authorMemoryNoteSet(expectedWorkspacePath: string, projectId: string, note?: string | undefined | null): Promise<string>
+  authorMemoryObservationsClear(expectedWorkspacePath: string, projectId: string, threadId: string): Promise<string>
   /**
    * Set `timelapse.enabled` under the same exact workspace binding used by
    * the protected timelapse writers. This prevents a switch from redirecting
@@ -600,6 +606,14 @@ export declare class Backend {
    * and checks the optional observed canonical tail.
    */
   timelapseLayoutSnapshotRecord(expectedWorkspacePath: string, projectId: string, payload: any, expectedAnchorSequence?: number | undefined | null): Promise<string>
+  /** Read the exact disclosure tuple for Main's author confirmation. */
+  mastraMemoryConsentStatus(role: string, selection: any): Promise<string>
+  /** Main-only: the renderer can request the author confirmation, but cannot publish a grant. */
+  mastraMemoryConsentAccept(role: string, selection: any, displayed: any): Promise<void>
+  mastraMemoryConsentRevoke(role: string): Promise<void>
+  mastraMemoryAuthorizeSend(role: string, selection: any): Promise<void>
+  /** Only Main's background sink uses this entry. A terminal event still closes an admitted attempt after consent is revoked. */
+  mastraMemoryAppendAuditBatch(expectedWorkspacePath: string, projectId: string, events: any, selection: any): Promise<string>
   /**
    * Append a durable batch to the complete AI-use audit ledger. The
    * renderer snapshots `expected_workspace_path` before dispatch; every

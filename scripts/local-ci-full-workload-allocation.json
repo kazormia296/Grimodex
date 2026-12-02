@@ -5,7 +5,7 @@
   "sources": [
     {
       "path": ".github/workflows/canonical-ci.yml",
-      "sha256": "46dc0fda6ce9ff77ee4cf1535cbebf80de5ca56e26f9568cf55acfdd075db953"
+      "sha256": "4badf615a1933bfcc6626f44dce07d6709f6eb43e8a7d32044ac50c790bd268f"
     },
     {
       "path": "scripts/local-ci-registry.json",
@@ -45,7 +45,7 @@
     },
     {
       "path": "pnpm-lock.yaml",
-      "sha256": "518889a44ebf28b6592369a46399632d97c8eee848aa3e6636f8500a87ed1154"
+      "sha256": "2c6250c19541e3a120c7be53015f6bebb71355a5eba051bd618555711e022636"
     },
     {
       "path": "src-tauri/Cargo.toml",
