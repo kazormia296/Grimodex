@@ -366,12 +366,15 @@ pub fn list_codex_entries(
     project_id: &str,
     filter: &CodexFilter,
 ) -> Result<Vec<CodexEntrySummary>> {
+    let parent_visible = codex_visible_without_scene_for("parent");
     let mut sql = format!(
-        "SELECT e.id, e.project_id, e.parent_id, COALESCE(ct.slug, e.type) as type_slug,
-                e.name, e.aliases, e.summary, e.tags_cache, e.context_mode,
+        "SELECT e.id, e.project_id, parent.id AS parent_id,
+                COALESCE(ct.slug, e.type) as type_slug, e.name, e.aliases,
+                e.summary, e.tags_cache, e.context_mode,
                 e.created_at, e.updated_at, e.version
          FROM codex_entries e
          LEFT JOIN codex_types ct ON ct.project_id = e.project_id AND ct.slug = e.type
+         LEFT JOIN codex_entries parent ON parent.id = e.parent_id AND {parent_visible}
          WHERE e.project_id = ?1 AND {CODEX_VISIBLE_WITHOUT_SCENE}"
     );
     if filter.type_slug.is_some() {
@@ -446,18 +449,23 @@ pub fn get_codex_entry_full(
     project_id: &str,
     entry_id: &str,
 ) -> Result<CodexEntryFull> {
+    let parent_visible = codex_visible_without_scene_for("parent");
     // Main entry。`e.project_id` でスコープしないと、別プロジェクトの entry_id を
     // 渡すだけでクロスプロジェクト読み取りができてしまう。ここで早期 return する
     // ため、後続の detail_values/phases/tags サブクエリもまとめてゲートされる。
     let summary = conn
         .query_row(
-            "SELECT e.id, e.project_id, e.parent_id, COALESCE(ct.slug, e.type) as type_slug,
-                    e.name, e.aliases, e.summary, e.tags_cache, e.context_mode,
-                    e.created_at, e.updated_at, e.content, e.notes, e.icon,
-                    e.children_budget, e.source_chat_message_id, e.version
-             FROM codex_entries e
-             LEFT JOIN codex_types ct ON ct.project_id = e.project_id AND ct.slug = e.type
-             WHERE e.id = ?1 AND e.project_id = ?2 AND e.context_mode != 'hidden'",
+            &format!(
+                "SELECT e.id, e.project_id, parent.id AS parent_id,
+                        COALESCE(ct.slug, e.type) as type_slug, e.name, e.aliases,
+                        e.summary, e.tags_cache, e.context_mode, e.created_at, e.updated_at,
+                        e.content, e.notes, e.icon, e.children_budget, e.source_chat_message_id,
+                        e.version
+                 FROM codex_entries e
+                 LEFT JOIN codex_types ct ON ct.project_id = e.project_id AND ct.slug = e.type
+                 LEFT JOIN codex_entries parent ON parent.id = e.parent_id AND {parent_visible}
+                 WHERE e.id = ?1 AND e.project_id = ?2 AND e.context_mode != 'hidden'"
+            ),
             params![entry_id, project_id],
             |row| {
                 Ok((
@@ -1175,6 +1183,11 @@ const CODEX_VISIBLE_WITHOUT_SCENE: &str = "e.context_mode IN ('always', 'mention
           AND p.context_mode_override IS NOT NULL
           AND p.context_mode_override NOT IN ('always', 'mentioned', 'suppress')
     )";
+
+// SQL 内の固定の別名を受け取る。Phase の別名 `p` と重複させない。
+fn codex_visible_without_scene_for(alias: &str) -> String {
+    CODEX_VISIBLE_WITHOUT_SCENE.replace("e.", &format!("{alias}."))
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -5459,6 +5472,51 @@ pub(crate) mod tests {
             codex_ids(&entries),
             ["inherited", "no-phase", "visible-phase", "e-parent"]
         );
+    }
+
+    #[test]
+    fn codex_entry_parent_id_requires_visible_parent() {
+        let server = seed_hidden_codex_counts();
+        let conn = server.conn.lock().unwrap();
+        let cases = [
+            ("base-hidden-child", Some("hidden-base"), None),
+            ("phase-hidden-child", Some("hidden-phase"), None),
+            ("base-unknown-child", Some("unknown-base"), None),
+            ("phase-unknown-child", Some("unknown-phase"), None),
+            ("visible-parent-child", Some("visible-phase"), Some("visible-phase")),
+            ("root-entry", None, None),
+        ];
+        for (id, parent_id, _) in cases {
+            insert_codex_entry(&conn, id, "p1", id, "character");
+            conn.execute(
+                "UPDATE codex_entries SET parent_id = ?1 WHERE id = ?2",
+                params![parent_id, id],
+            )
+            .unwrap();
+        }
+
+        let parent = get_codex_entry_full(&conn, "p1", "hidden-phase").unwrap();
+        assert_eq!(parent.summary.id, "hidden-phase");
+        assert_eq!(codex_ids(&parent.children), ["phase-hidden-child"]);
+        assert_eq!(parent.children[0].parent_id.as_deref(), Some("hidden-phase"));
+
+        let listed = list_codex_entries(&conn, "p1", &CodexFilter::default()).unwrap();
+        for (id, _, expected_parent_id) in cases {
+            let summary = listed.iter().find(|entry| entry.id == id).unwrap();
+            let by_id = get_codex_entry_full(&conn, "p1", id).unwrap();
+            let matches = find_codex_by_name(&conn, "p1", id).unwrap();
+            assert_eq!(codex_ids(&matches), [id]);
+            let by_name = get_codex_entry_full(&conn, "p1", &matches[0].id).unwrap();
+            assert_eq!(
+                (
+                    summary.parent_id.as_deref(),
+                    by_id.summary.parent_id.as_deref(),
+                    by_name.summary.parent_id.as_deref(),
+                ),
+                (expected_parent_id, expected_parent_id, expected_parent_id),
+                "parent_id for {id} in list, detail by id, and detail by name"
+            );
+        }
     }
 
     #[test]
