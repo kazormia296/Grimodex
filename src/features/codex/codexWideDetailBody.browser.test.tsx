@@ -536,6 +536,44 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
   );
 
   it(
+    "中央に未保存の本文がある間に、詳細欄の要約が保存されても、中央の本文は保存される",
+    async () => {
+      // 中央の自動保存を 8 秒にして、要約の自動保存（1 秒）が必ず先に届くようにする
+      // （負荷で入力が遅れても、順が入れ替わらない）。
+      const key = "editor.autoSaveDelay";
+      const before = useSettingsStore.getState().cache[key];
+      useSettingsStore.setState((state) => ({
+        cache: { ...state.cache, [key]: "8000" },
+      }));
+      try {
+        const s = await setup(WIDE);
+        await s.centralReady("start.");
+        await s.typeAtEnd(s.central()!, "(T1)");
+        await userEvent.type(s.view.getByTestId("codex-detail-summary"), "S1");
+        // 要約の保存が先に届いて版が進み、中央はまだ保存していない。
+        await waitFor(() => expect(h.row!.summary).toBe("S1"), SAVED);
+        expect(s.contentSaves()).toEqual([]);
+        // 版を引き継いだ中央は、その後の保存が拒まれず、打った文が残る。
+        await waitFor(() => expect(dbText()).toBe("start.(T1)"), {
+          timeout: 20_000,
+        });
+        await sleep(2500);
+        expect(h.row!.summary).toBe("S1");
+        expect(dbText()).toBe("start.(T1)");
+        expect(s.contentSaves().every((save) => save.ok)).toBe(true);
+      } finally {
+        useSettingsStore.setState((state) => {
+          const cache = { ...state.cache };
+          if (before === undefined) delete cache[key];
+          else cache[key] = before;
+          return { cache };
+        });
+      }
+    },
+    T,
+  );
+
+  it(
     "要約の未保存も、中央が出る前に保存する",
     async () => {
       const s = await setup(NARROW);

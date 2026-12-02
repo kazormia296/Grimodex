@@ -144,6 +144,74 @@ describe("createAssistantRowReservation", () => {
     return { reservation, warn };
   };
 
+  it.each([false, true])(
+    "closes after settling the reserved assistant row (notification rejects: %s)",
+    async (rejects) => {
+      const order: string[] = [];
+      const addMessage = vi
+        .fn()
+        .mockResolvedValueOnce({})
+        .mockImplementationOnce(async () => {
+          await Promise.resolve();
+          order.push("settle");
+        });
+      const { reservation } = setup({ addMessage });
+      await reservation.before("create_snippet", "t1", true);
+      reservation.observeText("partial answer");
+      const agentRun = {
+        start: vi.fn(),
+        recorded: vi.fn(),
+        finalizing: vi.fn(),
+        finalized: vi.fn(),
+        closed: vi.fn(async (word) => {
+          order.push(word);
+          if (rejects) throw new Error("notifier unavailable");
+        }),
+      };
+
+      await reservation.finalizeAfterFailure(
+        new Error("request error"),
+        "provider rejected",
+        "model-x",
+        agentRun,
+      );
+
+      expect(order).toEqual(["settle", "provider_error"]);
+      expect(agentRun.closed).toHaveBeenCalledOnce();
+      expect(addMessage).toHaveBeenLastCalledWith(
+        "s1",
+        "assistant",
+        "partial answer",
+        expect.objectContaining({
+          metadata: JSON.stringify({ runtime_error: "provider rejected" }),
+          replaceReservedAssistant: true,
+        }),
+      );
+    },
+  );
+
+  it("settles the reserved assistant row without a notifier", async () => {
+    const addMessage = vi.fn().mockResolvedValue({});
+    const { reservation } = setup({ addMessage });
+    await reservation.before("create_snippet", "t1", true);
+
+    await reservation.finalizeAfterFailure(
+      new Error("request error"),
+      "provider rejected",
+      "model-x",
+    );
+
+    expect(addMessage).toHaveBeenLastCalledWith(
+      "s1",
+      "assistant",
+      "",
+      expect.objectContaining({
+        metadata: JSON.stringify({ runtime_error: "provider rejected" }),
+        replaceReservedAssistant: true,
+      }),
+    );
+  });
+
   it.each(["create_snippet", "create_codex_entry"])(
     "reserves the source row for %s only with a grant for this message and call",
     async (name) => {

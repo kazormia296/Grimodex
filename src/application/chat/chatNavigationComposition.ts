@@ -40,6 +40,6 @@ export function installChatNavigationBlockers(input: {
   // 終了や切替の前の確認（chatStopConfirm）が使う。
   registerActiveTurnStopper({
     isActive: () => input.getState().isStreaming,
-    stop: () => input.getState().stopGeneration(),
+    stop: (cause) => input.getState().stopGeneration(cause),
   });
 }

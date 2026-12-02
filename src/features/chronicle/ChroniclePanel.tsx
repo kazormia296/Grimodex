@@ -379,6 +379,9 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
                   id: input.eventId,
                   loadedVersion: result.version,
                 },
+                undefined,
+                undefined,
+                input.detail === undefined ? baseVersion : undefined,
               );
               return result;
             },
@@ -413,6 +416,9 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
                   id: eventId,
                   loadedVersion: result.version,
                 },
+                undefined,
+                undefined,
+                baseVersion,
               );
               return result;
             },

@@ -20,12 +20,23 @@ import type {
   InputTokenRouteSnapshot,
 } from "@/features/ai-usage/inputTokenDrift";
 import { useAiSettingsStore } from "@/features/chat/store";
+import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
+import { terminalWordForStop } from "./agentRunTerminalWord";
+import type { AgentRunTurnHooks } from "./agentRunTurnHooks";
 import {
   ChatTurnPersistenceError,
   createRetryableCompletedTurnPersistence,
 } from "./chatTurnPersistence";
 
 type ChatApi = typeof import("@/features/chat/chatApi");
+type FinalizingWord = Parameters<AgentRunTurnHooks["finalizing"]>[0];
+type CompletedTurn = {
+  retry: () => Promise<void>;
+  sessionId: string;
+  userMetadata?: string;
+  assistantMessage?: ChatMessage;
+  terminalWord?: FinalizingWord;
+};
 
 export function createTurnRecovery(input: {
   runtime: ChatTurnRuntime;
@@ -75,6 +86,7 @@ export function createTurnRecovery(input: {
     warn: (scope: string, operation: string, detail: string) => void;
   };
   errorDetail: (error: unknown) => string;
+  agentRun?: AgentRunTurnHooks;
 }): {
   persistAgentTurn: (input: {
     sessionId: string;
@@ -91,6 +103,7 @@ export function createTurnRecovery(input: {
     agentTokensOut: number | null;
     metadata: string;
     outputTruncated: boolean;
+    terminalWord?: FinalizingWord;
     commitAssistantReplacement: () => Promise<void>;
     finalize: () => Promise<void>;
   }) => Promise<void>;
@@ -114,12 +127,7 @@ export function createTurnRecovery(input: {
     contextPlanDigest: string | null;
     titleLanguage: string;
   }) => void;
-  persistCompletedTurn: (input: {
-    retry: () => Promise<void>;
-    sessionId: string;
-    userMetadata?: string;
-    assistantMessage?: ChatMessage;
-  }) => Promise<void>;
+  persistCompletedTurn: (input: CompletedTurn) => Promise<void>;
   preserveFailedAnchoredTurn: (error: unknown) => Promise<boolean>;
   hasManualSessionTitleInStore: (sessionId: string) => boolean;
   hasManualSessionTitle: (
@@ -143,12 +151,9 @@ export function createTurnRecovery(input: {
     route: ResolvedChatTurnRoute | null;
     chatApi: Pick<ChatApi, "addMessage" | "saveMessagePrompt">;
     assistantRow: AssistantRowReservation;
-    persistCompletedTurn: (input: {
-      retry: () => Promise<void>;
-      sessionId: string;
-      userMetadata?: string;
-      assistantMessage?: ChatMessage;
-    }) => Promise<void>;
+    agentRun?: AgentRunTurnHooks;
+    getStopCause?: () => ChatStopCause | undefined;
+    persistCompletedTurn: (input: CompletedTurn) => Promise<void>;
     commitAssistantReplacement: () => Promise<void>;
     turnCoordinator: {
       transition: (control: TurnControl, state: "persisting") => boolean;
@@ -169,13 +174,10 @@ export function createTurnRecovery(input: {
     content,
     chatApi,
     get,
+    agentRun,
   } = input;
-  const persistCompletedTurn = async (turn: {
-    retry: () => Promise<void>;
-    sessionId: string;
-    userMetadata?: string;
-    assistantMessage?: ChatMessage;
-  }): Promise<void> => {
+  const persistCompletedTurn = async (turn: CompletedTurn): Promise<void> => {
+    const { terminalWord } = turn;
     await runtime.persistCompletedTurn({
       turnId,
       workspaceIdentity,
@@ -228,6 +230,13 @@ export function createTurnRecovery(input: {
         // A completed turn can predate a later retrying lifecycle. Emit both
         // durability boundaries in whichever transition drains the retained payload.
         advanceActiveLifecycleTransition("old-stream-completed");
+        if (agentRun && terminalWord) {
+          try {
+            await agentRun.finalizing(terminalWord);
+          } catch {
+            // The notification must not prevent saving the turn.
+          }
+        }
         try {
           await turn.retry();
         } catch (error) {
@@ -236,6 +245,13 @@ export function createTurnRecovery(input: {
             : new ChatTurnPersistenceError(error);
         }
         advanceActiveLifecycleTransition("old-scope-persisted");
+        if (agentRun && terminalWord) {
+          try {
+            await agentRun.finalized();
+          } catch {
+            // The saved turn must not be retried because of a notification.
+          }
+        }
       },
     });
   };
@@ -393,12 +409,9 @@ export function createTurnRecovery(input: {
     route: ResolvedChatTurnRoute | null;
     chatApi: Pick<ChatApi, "addMessage" | "saveMessagePrompt">;
     assistantRow: AssistantRowReservation;
-    persistCompletedTurn: (input: {
-      retry: () => Promise<void>;
-      sessionId: string;
-      userMetadata?: string;
-      assistantMessage?: ChatMessage;
-    }) => Promise<void>;
+    agentRun?: AgentRunTurnHooks;
+    getStopCause?: () => ChatStopCause | undefined;
+    persistCompletedTurn: (input: CompletedTurn) => Promise<void>;
     commitAssistantReplacement: () => Promise<void>;
     turnCoordinator: {
       transition: (control: TurnControl, state: "persisting") => boolean;
@@ -410,6 +423,18 @@ export function createTurnRecovery(input: {
     errorDetail: (error: unknown) => string;
   }): Promise<boolean> => {
     if (!args.canFinalize()) return false;
+    if (args.agentRun) {
+      const word = terminalWordForStop(args.getStopCause?.());
+      if (word !== "author_stop" && args.agentRun.recorded()) {
+        try {
+          await args.agentRun.closed(word);
+        } catch {
+          // A rejected notification does not authorize saving a recorded stop.
+        }
+        // Returning false would let the caller settle the reserved assistant row.
+        return true;
+      }
+    }
     const sessionId = args.getSessionId();
     const assistant = args
       .get()
@@ -497,6 +522,8 @@ export function createTurnRecovery(input: {
       await args.persistCompletedTurn({
         retry,
         sessionId: sessionId!,
+        // The wire accepts author_stop for saved stops, including unrecorded switches.
+        ...(args.agentRun ? { terminalWord: "author_stop" } : {}),
         ...(userMetadata ? { userMetadata } : {}),
         ...(recoverableStoppedAssistant
           ? { assistantMessage: recoverableStoppedAssistant }
@@ -584,6 +611,7 @@ export function createTurnRecovery(input: {
       return persistCompletedTurn({
         retry,
         sessionId: turn.sessionId,
+        ...(turn.terminalWord ? { terminalWord: turn.terminalWord } : {}),
         ...(turn.userMetadata ? { userMetadata: turn.userMetadata } : {}),
         ...(assistantMessage ? { assistantMessage } : {}),
       });

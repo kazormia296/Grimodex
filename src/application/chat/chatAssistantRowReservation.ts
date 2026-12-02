@@ -6,6 +6,8 @@ import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { ChatTurnPersistenceError } from "./chatTurnPersistence";
 import { parseMetadataRecord } from "./chatMessageMetadata";
+import { failureWord } from "./agentRunTerminalWord";
+import type { AgentRunTurnHooks } from "./agentRunTurnHooks";
 
 export { parseMetadataRecord } from "./chatMessageMetadata";
 
@@ -74,6 +76,7 @@ export interface AssistantRowReservation {
     error: unknown,
     failure: string,
     model: string,
+    agentRun?: AgentRunTurnHooks,
   ): Promise<void>;
   /**
    * 確定も失敗の確定もせずに turn を抜けるとき（停止の後に turn が current でない、
@@ -203,9 +206,16 @@ export function createAssistantRowReservation(deps: {
     observeText(text) {
       observedText += text;
     },
-    async finalizeAfterFailure(error, failure, model) {
+    async finalizeAfterFailure(error, failure, model, agentRun) {
       if (error instanceof ChatTurnPersistenceError) return;
       await settle(model, { runtime_error: failure });
+      if (agentRun) {
+        try {
+          await agentRun.closed(failureWord(error));
+        } catch {
+          // The notification must not affect failure handling.
+        }
+      }
     },
     async settleAbandoned(model) {
       const writable =

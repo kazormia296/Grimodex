@@ -17,7 +17,11 @@ import {
 } from "@/hooks/useAutoSave";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
-import { announcePersistedBinding } from "@/features/editor/editorSaveRegistry";
+import {
+  announcePersistedBinding,
+  registerPersistedBindingHandler,
+  unregisterPersistedBindingHandler,
+} from "@/features/editor/editorSaveRegistry";
 import { createEditorInstanceId } from "@/features/editor/document/documentKey";
 
 vi.mock("./CodexContentEditor", () => ({
@@ -263,6 +267,17 @@ describe("DetailsTab Phase preview", () => {
         onContentChange={vi.fn()}
       />,
     );
+    // 最後の引数は、本文を運ばない保存だけが渡す保存前の版。
+    const from: (number | undefined)[] = [];
+    const phaseKey = {
+      kind: "codex" as const,
+      id: entry.id,
+      phaseId: phase.id,
+    };
+    const peer = createEditorInstanceId("peer-watch");
+    registerPersistedBindingHandler(phaseKey, peer, (...args) => {
+      from.push(args[3]);
+    });
 
     fireEvent.change(screen.getByDisplayValue("Preview summary"), {
       target: { value: "phase summary changed" },
@@ -287,6 +302,8 @@ describe("DetailsTab Phase preview", () => {
       { contentOverride: "phase content changed" },
       { baseVersion: 4, onFailure: expect.any(Function) },
     );
+    expect(from).toEqual([3, undefined]);
+    unregisterPersistedBindingHandler(phaseKey, peer);
   });
 
   it("uses the exact Phase DocumentKey for live sync and dirty tracking", async () => {
