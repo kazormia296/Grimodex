@@ -339,6 +339,7 @@ describe("境界（注入だけ・未配線）", () => {
         "./mastra/agentModelPolicy.js",
         "./mastra/agentRuntime.js",
         "./mastra/agentWire.js",
+        "./mastra/authorMemorySettings.js",
       ],
       "mastraAgentLoader.ts": ["./mastra/agentRuntime.js"],
       "mastraTurnReadBindings.ts": ["./mastra/agentRuntime.js"],

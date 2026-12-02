@@ -1399,6 +1399,85 @@ describe("Agent approval capability exchange helpers", () => {
   });
 });
 
+describe("MP-12 background memory consent", () => {
+  it("admits only the author's live main frame and reserves the transport for Main", async () => {
+    const { BrowserWindow } = await import("electron");
+    const fromWebContents = vi.mocked(BrowserWindow.fromWebContents);
+    const original = fromWebContents.getMockImplementation() ?? (() => null);
+    const win = { isDestroyed: () => false } as InstanceType<
+      typeof BrowserWindow
+    >;
+    const role = "memory_observer";
+    const identity = {
+      route: role,
+      policyVersion: "mastra-memory/1",
+      provider: "ollama",
+      destination: "http://localhost:11434/v1/chat/completions",
+    };
+    let accepted = false;
+    const status = vi.fn(async () => JSON.stringify({ identity, accepted }));
+    const accept = vi.fn(async () => {
+      accepted = true;
+    });
+    const sendChatMessage = vi.fn();
+    const confirm = vi.fn(async () => true);
+    const frame = { detached: false };
+    const sender = { id: 52, mainFrame: frame, isDestroyed: () => false };
+    const owner = { sender, senderFrame: frame };
+    const request = { role, selection: { provider: "ollama" } };
+    try {
+      fromWebContents.mockReturnValue(win);
+      registerIpcRouter(
+        {
+          mastraMemoryConsentStatus: status,
+          mastraMemoryConsentAccept: accept,
+          sendChatMessage,
+        } as unknown as NapiBackendLike,
+        {},
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        confirm,
+      );
+      const invoke = invokeHandler();
+      const stale = { sender, senderFrame: { detached: true } };
+      expect(
+        await invoke(stale, "mastra_memory_consent_request", request),
+      ).toMatchObject({ ok: false });
+      expect(status).not.toHaveBeenCalled();
+      expect(
+        await invoke(owner, "mastra_memory_consent_request", request),
+      ).toMatchObject({
+        ok: true,
+        value: { identity, accepted: true },
+      });
+      expect(confirm).toHaveBeenCalledExactlyOnceWith(win, identity);
+      expect(accept).toHaveBeenCalledOnce();
+      expect(
+        await invoke(owner, "send_chat_message", {
+          auditContext: { pathId: role },
+        }),
+      ).toEqual({
+        ok: false,
+        error: "MASTRA_MEMORY_MAIN_TRANSPORT_REQUIRED",
+      });
+      expect(sendChatMessage).not.toHaveBeenCalled();
+    } finally {
+      fromWebContents.mockImplementation(original);
+    }
+  });
+});
+
 describe("registerIpcRouter fail-soft logging", () => {
   it("binds Scan staging publication only to the import authority route", () => {
     const bound = bindRendererAuthorityForIpc("scan_staging_project_publish", {
