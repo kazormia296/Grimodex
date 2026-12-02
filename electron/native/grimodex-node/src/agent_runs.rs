@@ -18,7 +18,11 @@ use napi_derive::napi;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{from_wire, memory_task::pending_memory_work, Backend};
+use crate::{
+    from_wire,
+    memory_task::{pending_memory_work, run_memory_payload},
+    Backend,
+};
 
 pub(crate) struct WorkspaceOwner {
     path: PathBuf,
@@ -1097,6 +1101,11 @@ impl Backend {
             Ok(db_runs::get_run_status(db, &input.run_id)?
                 .map(|run| RunStatusWire::from_run(run, &owner.id)))
         })
+    }
+
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_read_turn_persistence(&self, env: Env, payload: Value) -> Result<JsObject> {
+        run_memory_payload(env, &self.state, payload, db_runs::read_turn_persistence)
     }
 
     /// Returns JSON null or the session's unfinished run status with `ownedByCaller`.
