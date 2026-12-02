@@ -17,20 +17,43 @@ export async function filterImpactReferenceDetails(
   baseline: CodexSnapshot | null,
   current: CodexSnapshot,
 ) {
-  const fields = [baseline, current].flatMap((snapshot) =>
-    snapshot
-      ? [
-          ...snapshot.details.map((detail) => ({ phaseId: null, detail })),
-          ...(snapshot.phases ?? []).flatMap(({ phaseId, details }) =>
-            details.map((detail) => ({ phaseId, detail })),
-          ),
-        ]
-      : [],
+  const fieldKey = (phaseId: string | null, name: string) =>
+    JSON.stringify([phaseId, name]);
+  const snapshotFields = (snapshot: CodexSnapshot) => [
+    ...snapshot.details.map((detail) => ({ phaseId: null, detail })),
+    ...(snapshot.phases ?? []).flatMap(({ phaseId, details }) =>
+      details.map((detail) => ({ phaseId, detail })),
+    ),
+  ];
+  // A baseline saved before field types were recorded has none. The definition of a field keeps its type, so the
+  // current snapshot's type for the same field (same Phase scope and name) tells what the old value was. A field
+  // the current snapshot no longer has cannot be proven to be plain text, so it stays blocked (fail closed).
+  const currentTypes = new Map<string, string | undefined>(
+    snapshotFields(current).map(({ phaseId, detail }) => [
+      fieldKey(phaseId, detail.name),
+      detail.fieldType,
+    ]),
   );
+  const fields = [
+    ...(baseline
+      ? snapshotFields(baseline).map(({ phaseId, detail }) => ({
+          phaseId,
+          detail,
+          fieldType:
+            detail.fieldType ??
+            currentTypes.get(fieldKey(phaseId, detail.name)),
+        }))
+      : []),
+    ...snapshotFields(current).map(({ phaseId, detail }) => ({
+      phaseId,
+      detail,
+      fieldType: detail.fieldType,
+    })),
+  ];
   const referenceIds = [
     ...new Set(
       fields
-        .filter(({ detail }) => detail.fieldType === "codex_reference")
+        .filter(({ fieldType }) => fieldType === "codex_reference")
         .map(({ detail }) => detail.value),
     ),
   ];
@@ -38,15 +61,13 @@ export async function filterImpactReferenceDetails(
     projectId,
     referenceIds,
   );
-  const fieldKey = (phaseId: string | null, name: string) =>
-    JSON.stringify([phaseId, name]);
   const blocked = new Set<string>();
-  for (const { phaseId, detail } of fields) {
-    // An old baseline without field types cannot prove a value was plain text.
+  for (const { phaseId, detail, fieldType } of fields) {
+    // A value without a provable type could be a reference id, so it is not sent.
     const safe =
-      detail.fieldType === "codex_reference"
+      fieldType === "codex_reference"
         ? visibleReferences.has(detail.value)
-        : detail.fieldType === "text" || detail.fieldType === "dropdown";
+        : fieldType === "text" || fieldType === "dropdown";
     if (!safe) blocked.add(fieldKey(phaseId, detail.name));
   }
 
