@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { copyWithAttribution } from "@/lib/clipboardAttribution";
 import { SnippetContextMenu } from "./SnippetContextMenu";
 import type { Snippet } from "./api";
+import { useEditorStore } from "@/features/editor/editorStore";
 
 vi.mock("./snippetStore", () => ({
   useSnippetStore: (selector: (s: unknown) => unknown) =>
@@ -184,6 +185,70 @@ describe("SnippetContextMenu", () => {
       </div>,
     );
     await user.click(screen.getByTestId("outside"));
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it.each([
+    ["JSON", '{"type":"doc","content":[{"type":"paragraph"}]}'],
+    ["平文", "一行目\n二行目"],
+    ["HTML", "<p>一行目</p><p>二行目</p>"],
+  ])(
+    "挿入は %s の snippet.content を作り替えず、そのまま store へ渡す（読みは store 側）",
+    async (_form, content) => {
+      const insert = (
+        useEditorStore.getState() as unknown as {
+          insertFromSnippet: ReturnType<typeof vi.fn>;
+        }
+      ).insertFromSnippet;
+      const onClose = vi.fn();
+      const user = userEvent.setup();
+      render(
+        <SnippetContextMenu
+          snippet={fakeSnippet({
+            content,
+            contentSource: "ai",
+            sourceChatMessageId: "msg-1",
+          })}
+          {...baseProps}
+          onClose={onClose}
+        />,
+      );
+
+      await user.click(screen.getByTestId("snippet-context-insert"));
+
+      expect(insert).toHaveBeenCalledWith(
+        "s1",
+        content,
+        "ai",
+        null,
+        undefined,
+        "msg-1",
+      );
+      expect(toast.success).toHaveBeenCalledWith("挿入しました");
+      expect(onClose).toHaveBeenCalled();
+    },
+  );
+
+  it("挿入が拒まれた時（空・読めない）は成功の通知を出さず、閉じる", async () => {
+    const insert = (
+      useEditorStore.getState() as unknown as {
+        insertFromSnippet: ReturnType<typeof vi.fn>;
+      }
+    ).insertFromSnippet;
+    insert.mockReturnValueOnce(false);
+    const onClose = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <SnippetContextMenu
+        snippet={fakeSnippet()}
+        {...baseProps}
+        onClose={onClose}
+      />,
+    );
+
+    await user.click(screen.getByTestId("snippet-context-insert"));
+
+    expect(toast.success).not.toHaveBeenCalled();
     expect(onClose).toHaveBeenCalled();
   });
 });

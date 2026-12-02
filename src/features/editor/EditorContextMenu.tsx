@@ -12,6 +12,7 @@ import {
 } from "@/features/codex/codexMatcher";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { useEditorStore } from "@/features/editor/editorStore";
+import { snippetOneLine } from "@/features/editor/snippetInsertText";
 import { useSceneStore } from "@/features/tree/store";
 import { useLayoutStore } from "@/features/layout/layoutStore";
 import {
@@ -102,6 +103,19 @@ export function EditorContextMenu({
   const [snippetSearch, setSnippetSearch] = useState("");
   const snippetPickerRef = useRef<HTMLDivElement>(null);
 
+  // preview と検索は、保存形式の生の文字ではなく本文の文字。読むのは picker が開いて
+  // 表示・検索する時だけ（常時 mount なので、閉じている間は読まない）。
+  const snippetTextCache = useRef(
+    new Map<string, { content: string; text: string }>(),
+  );
+  const readSnippetText = useCallback((s: { id: string; content: string }) => {
+    const hit = snippetTextCache.current.get(s.id);
+    if (hit?.content === s.content) return hit.text;
+    const text = snippetOneLine(s.content);
+    snippetTextCache.current.set(s.id, { content: s.content, text });
+    return text;
+  }, []);
+
   const filteredSnippets = useMemo(() => {
     const q = snippetSearch.trim().toLowerCase();
     if (!q) return snippetEntries.slice(0, 50);
@@ -109,10 +123,10 @@ export function EditorContextMenu({
       .filter(
         (s) =>
           s.title.toLowerCase().includes(q) ||
-          s.content.toLowerCase().includes(q),
+          readSnippetText(s).toLowerCase().includes(q),
       )
       .slice(0, 50);
-  }, [snippetEntries, snippetSearch]);
+  }, [snippetEntries, snippetSearch, readSnippetText]);
 
   const close = useCallback(() => {
     setPos(null);
@@ -446,7 +460,7 @@ export function EditorContextMenu({
               >
                 <span className="truncate font-medium">{s.title}</span>
                 <span className="line-clamp-1 text-[10px] text-muted-foreground">
-                  {s.content.slice(0, 80)}
+                  {readSnippetText(s).slice(0, 80)}
                 </span>
               </button>
             ))
