@@ -40,6 +40,26 @@ afterEach(() => {
 });
 
 describe("createCloseQuiescenceController", () => {
+  it("passes window_close when the default close confirmation is accepted", async () => {
+    const stop = vi.fn();
+    registerActiveTurnStopper({ isActive: () => true, stop });
+    const close = vi.fn(async () => {});
+    const controller = createCloseQuiescenceController({
+      hasImmediateVeto: () => false,
+      flush: vi.fn(async () => {}),
+      close,
+      onFailure: vi.fn(),
+    });
+
+    controller.handleCloseRequest({ preventDefault: vi.fn() });
+    const request = useChatStopConfirmStore.getState().request;
+    expect(request?.kind).toBe("close");
+    request?.answer(true);
+
+    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    expect(stop).toHaveBeenCalledExactlyOnceWith("window_close");
+  });
+
   it("asks again after a declined close without flushing or closing", async () => {
     registerActiveTurnStopper({ isActive: () => true, stop: vi.fn() });
     const flush = vi.fn(async () => {});

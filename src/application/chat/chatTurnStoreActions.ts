@@ -20,8 +20,9 @@ import {
   isTurnSendConditionUnchanged,
 } from "./chatTurnRouting";
 import {
-  TURN_PAYLOAD_SAFETY_MARGIN_TOKENS,
   finalizeChatTurnPayload,
+  finalizeConversationTurnPayload,
+  finalizedChatTurnContextFields,
   flattenMessagesForCli,
   materializeSystemDeliverySnapshot,
   snapshotInputTokenRoute,
@@ -56,7 +57,10 @@ import {
   turnErrorText,
 } from "./chatStoreSupport";
 import {
-  countTokens,
+  createTurnAgentRun,
+  terminalWordForAgentLoop,
+} from "./agentRunTurnWiring";
+import {
   allocateLayerBudgets,
   ensureTokenizer,
   getTokenEstimatorFamily,
@@ -75,11 +79,7 @@ import {
   resolveModelCapabilities,
 } from "@/features/chat/agent/modelLimits";
 import { useAiSettingsStore } from "@/features/chat/store";
-import { finalizeTurnPayload } from "@/features/ai-context/finalizeTurnPayload";
-import {
-  contextWindowUsageFromError,
-  contextWindowUsageFromTurnPayloadUsage,
-} from "@/features/ai-context/contextWindowUsage";
+import { contextWindowUsageFromError } from "@/features/ai-context/contextWindowUsage";
 import {
   resolvedChatTurnRouteAuthorityKey,
   createTurnControl,
@@ -584,6 +584,16 @@ function createChatTurnStoreActions(
           })
         : null;
       mastraTurnAdmitted = Boolean(mastraTurnAttempt);
+      const runHooks = createTurnAgentRun({
+        agentPath: useAgentPath && !publicWebSearchPath,
+        operationId: sendTurnId,
+        projectId: turnProjectId,
+        chatSessionId: sessionIdForPersist,
+        userMessageId: userMsg.id,
+        assistantMessageId: assistantMsg.id,
+        workspacePath: turnWorkspaceIdentity?.path,
+      });
+      const agentRun = runHooks.enabled ? runHooks : undefined;
       // Scope changes clear the live session list while the captured turn still
       // owns its persisted session and may need to finish its first title.
       const recovery = createTurnRecovery({
@@ -608,6 +618,7 @@ function createChatTurnStoreActions(
         scopeAnchorId,
         options,
         assistantMessage: assistantMsg,
+        agentRun,
         getObservedResponseText: () => observedResponseText,
         model: chatModelEarly,
         routeModel: turnRoute?.model,
@@ -680,6 +691,8 @@ function createChatTurnStoreActions(
           );
         const finalizeStoppedAgentTurnAfterTransport = (): Promise<boolean> =>
           recovery.finalizeStoppedAgentTurnAfterTransport({
+            agentRun,
+            getStopCause: () => sendControl.stopCause,
             // 保存を始めた後の失敗では、停止の扱いで保存し直さない。
             canFinalize: () =>
               canFinalizeStoppedAgentTurn() ||
@@ -1076,19 +1089,7 @@ function createChatTurnStoreActions(
                     sentSystemPromptForAgent =
                       materializeSystemDeliverySnapshot(finalized);
                     sentAgentContextTokenCount = finalized.usage.inputTokens;
-                    set({
-                      contextTokenCount: finalized.usage.inputTokens,
-                      contextWindowUsage:
-                        contextWindowUsageFromTurnPayloadUsage(finalized.usage),
-                      contextWindowSize: finalized.route.contextWindow,
-                      contextModel: finalized.route.model,
-                      contextProvider: finalized.route.provider,
-                      contextRouteAuthorityKey:
-                        resolvedChatTurnRouteAuthorityKey(turnRoute),
-                      ...(finalized.cacheDowngradeReason === "budget"
-                        ? { cacheInvalidatedReason: "budget" as const }
-                        : {}),
-                    });
+                    set(finalizedChatTurnContextFields(finalized, turnRoute));
                   }
                   captureTurn.notifyAccepted(options?._onAccepted);
                   assertTurnAuthority();
@@ -1096,6 +1097,25 @@ function createChatTurnStoreActions(
                   transportStarted = true;
                   sendControl.transportStarted = true;
                   const executionId = crypto.randomUUID();
+                  const overrides = {
+                    model:
+                      turnRoute?.model ??
+                      (xprov
+                        ? xprov.model
+                        : (agentRole?.model ?? chatModelOverride ?? null)),
+                    provider: turnRoute
+                      ? turnRoute.providerOverride
+                      : (xprov?.provider ?? agentRole?.provider ?? null),
+                    endpointId: turnRoute
+                      ? turnRoute.endpointId
+                      : (xprov?.endpointId ?? agentRole?.endpointId ?? null),
+                  };
+                  if (agentRun) {
+                    await agentRun.start(overrides, turnRoute);
+                    if (!canScheduleQuiescenceMutation() || shouldAbortTurn()) {
+                      throw new Error("CHAT_TURN_CANCELLED_BEFORE_TRANSPORT");
+                    }
+                  }
                   const response = await chatApi.sendAgentMessage(
                     msgs,
                     tools,
@@ -1116,16 +1136,9 @@ function createChatTurnStoreActions(
                     finalized
                       ? finalized.transport.systemVolatileTail
                       : systemVolatileTailForAgent,
-                    turnRoute?.model ??
-                      (xprov
-                        ? xprov.model
-                        : (agentRole?.model ?? chatModelOverride ?? null)),
-                    turnRoute
-                      ? turnRoute.providerOverride
-                      : (xprov?.provider ?? agentRole?.provider ?? null),
-                    turnRoute
-                      ? turnRoute.endpointId
-                      : (xprov?.endpointId ?? agentRole?.endpointId ?? null),
+                    overrides.model,
+                    overrides.provider,
+                    overrides.endpointId,
                     turnRoute?.outputBudget.requestMaxOutputTokens ?? null,
                     turnRoute?.provider ?? null,
                     turnRoute?.resolvedEndpointId ?? null,
@@ -1193,9 +1206,14 @@ function createChatTurnStoreActions(
             tokensIn: agentTokensIn,
             tokensOut: agentTokensOut,
             outputTruncated,
+            stoppedReason,
           } = agentLoopResult;
 
           const stoppedAgentTurnCanFinalize = canFinalizeStoppedAgentTurn();
+          if (stoppedAgentTurnCanFinalize && agentRun?.recorded()) {
+            await finalizeStoppedAgentTurnAfterTransport();
+            return;
+          }
           const sendConditionLost =
             !stoppedAgentTurnCanFinalize && shouldAbortTurn();
           if (sendConditionLost && !mayStoreReceivedTurn()) {
@@ -1297,7 +1315,11 @@ function createChatTurnStoreActions(
               : lastMsg;
           // 表示先から消えた返信は保存用に復元する。
           // 使用量と題名の確定には、従来どおり表示中の行を使う。
+          const terminalWord =
+            agentRun &&
+            terminalWordForAgentLoop({ stoppedReason, outputTruncated });
           await recovery.persistAgentTurn({
+            ...(terminalWord && { terminalWord }),
             sessionId: sessionIdForPersist,
             userMetadata,
             promptSnapshot,
@@ -1346,7 +1368,10 @@ function createChatTurnStoreActions(
           ) {
             throw e;
           }
-          if (shouldAbortTurn()) {
+          if (
+            shouldAbortTurn() &&
+            !(agentRun?.recorded() && sendControl.phase === "persisting")
+          ) {
             try {
               if (await finalizeStoppedAgentTurnAfterTransport()) {
                 return;
@@ -1369,7 +1394,12 @@ function createChatTurnStoreActions(
           const kind = classifyError(e);
           const msg = e instanceof Error ? e.message : String(e);
           if (!transportStarted) removeOwnedTurnMessages();
-          await assistantRow.finalizeAfterFailure(e, msg, currentAgentModel);
+          await assistantRow.finalizeAfterFailure(
+            e,
+            msg,
+            currentAgentModel,
+            agentRun,
+          );
           if (kind === "auth") {
             toast.error(i18next.t("chat.invalidApiKey"));
           } else if (kind === "network") {
@@ -1588,31 +1618,14 @@ function createChatTurnStoreActions(
         let estimatedChatInputTokens: number | null = null;
         let chatSafetyMarginTokens: number | null = null;
         if (turnRoute) {
-          const finalized =
-            turnTransport === "cli-exec"
-              ? finalizeTurnPayload(
-                  {
-                    route: turnRoute,
-                    system: { fallback: "" },
-                    messages: [],
-                    renderedToolPayloads: [flattenMessagesForCli(apiPayload)],
-                    envelopeTokens: 0,
-                    safetyMarginTokens: TURN_PAYLOAD_SAFETY_MARGIN_TOKENS,
-                  },
-                  countTokens,
-                )
-              : finalizeChatTurnPayload({
-                  route: turnRoute,
-                  fallbackSystemPrompt:
-                    sentSystemPrompt ||
-                    apiPayload
-                      .filter((message) => message.role === "system")
-                      .map((message) => message.content)
-                      .join("\n"),
-                  cacheSegments: systemCacheSegments,
-                  volatileTail: systemVolatileTail,
-                  messages: apiPayload,
-                });
+          const finalized = finalizeConversationTurnPayload({
+            route: turnRoute,
+            transport: turnTransport,
+            fallbackSystemPrompt: sentSystemPrompt,
+            cacheSegments: systemCacheSegments,
+            volatileTail: systemVolatileTail,
+            messages: apiPayload,
+          });
           systemCacheSegments = finalized.transport.systemCacheSegments;
           systemVolatileTail = finalized.transport.systemVolatileTail;
           estimatedChatInputTokens = finalized.usage.inputTokens;
@@ -1621,20 +1634,7 @@ function createChatTurnStoreActions(
           if (turnTransport !== "cli-exec") {
             sentSystemPrompt = materializeSystemDeliverySnapshot(finalized);
           }
-          set({
-            contextTokenCount: finalized.usage.inputTokens,
-            contextWindowUsage: contextWindowUsageFromTurnPayloadUsage(
-              finalized.usage,
-            ),
-            contextWindowSize: finalized.route.contextWindow,
-            contextModel: finalized.route.model,
-            contextProvider: finalized.route.provider,
-            contextRouteAuthorityKey:
-              resolvedChatTurnRouteAuthorityKey(turnRoute),
-            ...(finalized.cacheDowngradeReason === "budget"
-              ? { cacheInvalidatedReason: "budget" as const }
-              : {}),
-          });
+          set(finalizedChatTurnContextFields(finalized, turnRoute));
         }
         if (cancelBeforeTransport()) return;
         const chatStartTime = performance.now();

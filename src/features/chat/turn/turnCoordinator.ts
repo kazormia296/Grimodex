@@ -1,3 +1,5 @@
+import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
+
 export type TurnSurface = "chat" | "agent";
 
 export type TurnTransport = "http" | "cli-exec" | "codex-app-server";
@@ -45,6 +47,7 @@ export interface TurnControl {
   transport: TurnTransport;
   transportStarted: boolean;
   aborted: boolean;
+  stopCause?: ChatStopCause;
   /** Hold admission until captured authority is kept/cancelled or prior authority retired. */
   preTransportAdmissionPending: boolean;
   phase: TurnPhase;

@@ -104,7 +104,7 @@ export function createWorkspaceOpenHandler(
     let nativeOpenRequested = false;
     try {
       // 生成中の応答があれば、静止の lease の前に中断を確認する（断れば開かない）。
-      const stopDecision = confirmStopActiveTurn("switch");
+      const stopDecision = confirmStopActiveTurn("switch", "workspace_switch");
       if (stopDecision !== true && !(await stopDecision)) {
         trace.fail();
         return "blocked";

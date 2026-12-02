@@ -16,7 +16,7 @@ afterEach(() => {
 });
 
 describe("installChatNavigationBlockers", () => {
-  it("registers the generating turn for the close and switch confirmation", () => {
+  it("registers the generating turn and forwards the confirmed stop cause", () => {
     const stopGeneration = vi.fn();
     installChatNavigationBlockers({
       getState: () => ({
@@ -30,8 +30,8 @@ describe("installChatNavigationBlockers", () => {
     });
 
     expect(getActiveTurnStopper()?.isActive()).toBe(true);
-    getActiveTurnStopper()?.stop();
-    expect(stopGeneration).toHaveBeenCalledOnce();
+    getActiveTurnStopper()?.stop("workspace_switch");
+    expect(stopGeneration).toHaveBeenCalledExactlyOnceWith("workspace_switch");
   });
 
   it("uses the accepted turn surface when Agent is an override", () => {
