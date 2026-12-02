@@ -314,14 +314,24 @@ describe("インライン AI の送信経路は hidden 判定を通る", () => {
     it(`${file} は buildInlineAiContext を直接呼ばず、buildInlineAiContextForSend を使う`, () => {
       const source = readFileSync(resolve(root, file), "utf8");
       expect(source).not.toMatch(/\bbuildInlineAiContext\(/);
-      expect(source).toMatch(/\bbuildInlineAiContextForSend\(/);
+      // EditorPane は 3 か所の読み方を 1 つの helper（buildInlineAiContextForPane）にまとめ、helper が ForSend を呼ぶ。
+      expect(source).toMatch(/\bbuildInlineAiContextFor(Send|Pane)\(/);
       // 非同期の context は、送る前の鮮度の検査と reject の処理（sendWhenFresh）を通す。
       expect(source).not.toMatch(
-        /buildInlineAiContextForSend\([\s\S]*?\}\)\.then\(/,
+        /buildInlineAiContextFor(Send|Pane)\([\s\S]*?\}\)\.then\(/,
       );
       expect(source).toMatch(/\bsendWhenFresh\(/);
     });
   }
+
+  it("EditorPane の helper（buildInlineAiContextForPane）は buildInlineAiContextForSend だけを呼ぶ", () => {
+    const source = readFileSync(
+      resolve(root, "editor/inlineAi/buildInlineAiContextForPane.ts"),
+      "utf8",
+    );
+    expect(source).not.toMatch(/\bbuildInlineAiContext\(/);
+    expect(source).toMatch(/\bbuildInlineAiContextForSend\(/);
+  });
 });
 
 describe("編集中の本文のインライン AI 送信", () => {
