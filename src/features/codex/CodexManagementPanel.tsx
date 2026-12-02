@@ -524,6 +524,9 @@ export function CodexManagementPanel({
   const [searchQuery, setSearchQuery] = useState("");
   const [isStackMode, setIsStackMode] = useState(initialStackMode);
   const [isWideMode, setIsWideMode] = useState(false);
+  // 幅は 1200px 以上。詳細欄があれば、その保存の後に isWideMode にする。
+  const [fitsWide, setFitsWide] = useState(false);
+  const fitsWideRef = useRef(false);
   const [showDetail, setShowDetail] = useState(false);
   const [codexTypes, setCodexTypes] = useState<CodexType[]>([]);
   // Keep the detail tab shared while the selected Codex entry changes.
@@ -634,11 +637,23 @@ export function CodexManagementPanel({
     const observer = new ResizeObserver(([entry]) => {
       const width = entry.contentRect.width;
       setIsStackMode(width < 400);
-      setIsWideMode(width >= 1200);
+      const wide = width >= 1200;
+      fitsWideRef.current = wide;
+      setFitsWide(wide);
+      if (!wide) setIsWideMode(false);
     });
     observer.observe(container);
     return () => observer.disconnect();
   }, [initialStackMode]);
+
+  // 詳細欄が無ければ、保存を待たずに広い表示にする。
+  useEffect(() => {
+    if (fitsWide && !selectedEntry) setIsWideMode(true);
+  }, [fitsWide, selectedEntry]);
+  const handleCenterReady = useCallback(() => {
+    if (fitsWideRef.current) setIsWideMode(true);
+  }, []);
+  const detailCenter = isWideMode ? "mounted" : fitsWide ? "preparing" : "none";
 
   const initiateDelete = useCallback((id: string) => {
     setDeleteConfirmId(id);
@@ -1087,6 +1102,8 @@ export function CodexManagementPanel({
   const detailPanelContent = selectedEntry ? (
     <CodexDetailContent
       key={selectedEntry.id}
+      center={detailCenter}
+      onCenterReady={handleCenterReady}
       entry={selectedEntry}
       onDelete={handleDelete}
       onBack={isStackMode ? handleBack : undefined}
@@ -1137,73 +1154,66 @@ export function CodexManagementPanel({
             )}
           </div>
         </>
-      ) : isWideMode ? (
+      ) : (
+        // 幅が 1200px をまたいでも詳細欄を作り直さないように、key で位置を固定する。
+        // 作り直すと、古い欄の unmount の保存と中央の読込みが競り合う。
         <ResizablePanelGroup
           orientation="horizontal"
           className="flex-1 overflow-hidden"
         >
-          <ResizablePanel defaultSize={22} minSize={15}>
+          <ResizablePanel
+            key="list"
+            defaultSize={isWideMode ? 22 : 40}
+            minSize={isWideMode ? 15 : 25}
+          >
             <div className="flex h-full flex-col">
               {header}
               <div className="min-h-0 flex-1">{listPanelContent}</div>
             </div>
           </ResizablePanel>
 
-          <ResizableHandle withHandle />
+          <ResizableHandle key="list-handle" withHandle />
+
+          {isWideMode && (
+            <ResizablePanel
+              key="center"
+              defaultSize={50}
+              minSize={30}
+              className="flex flex-col"
+            >
+              {selectedEntry ? (
+                <div className="flex h-full flex-col">
+                  {!canEditSelected && <CodexEditLockBanner />}
+                  <div className="min-h-0 flex-1">
+                    <EditorPane
+                      nodeId={selectedEntry.id}
+                      contentType="codex"
+                      groupIndex={0}
+                      onFocus={() => {}}
+                      phaseIdOverride={
+                        previewPhaseByEntry[selectedEntry.id] ?? null
+                      }
+                      readOnly={!canEditSelected}
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="flex h-full items-center justify-center">
+                  <p className="text-xs text-muted-foreground">
+                    {t("codex.selectPrompt")}
+                  </p>
+                </div>
+              )}
+            </ResizablePanel>
+          )}
+
+          {isWideMode && <ResizableHandle key="center-handle" withHandle />}
 
           <ResizablePanel
-            defaultSize={50}
-            minSize={30}
-            className="flex flex-col"
+            key="detail"
+            defaultSize={isWideMode ? 28 : 60}
+            minSize={isWideMode ? 20 : 30}
           >
-            {selectedEntry ? (
-              <div className="flex h-full flex-col">
-                {!canEditSelected && <CodexEditLockBanner />}
-                <div className="min-h-0 flex-1">
-                  <EditorPane
-                    nodeId={selectedEntry.id}
-                    contentType="codex"
-                    groupIndex={0}
-                    onFocus={() => {}}
-                    phaseIdOverride={
-                      previewPhaseByEntry[selectedEntry.id] ?? null
-                    }
-                    readOnly={!canEditSelected}
-                  />
-                </div>
-              </div>
-            ) : (
-              <div className="flex h-full items-center justify-center">
-                <p className="text-xs text-muted-foreground">
-                  {t("codex.selectPrompt")}
-                </p>
-              </div>
-            )}
-          </ResizablePanel>
-
-          <ResizableHandle withHandle />
-
-          <ResizablePanel defaultSize={28} minSize={20}>
-            <div data-testid="codex-detail-panel" className="h-full">
-              {detailPanelContent}
-            </div>
-          </ResizablePanel>
-        </ResizablePanelGroup>
-      ) : (
-        <ResizablePanelGroup
-          orientation="horizontal"
-          className="flex-1 overflow-hidden"
-        >
-          <ResizablePanel defaultSize={40} minSize={25}>
-            <div className="flex h-full flex-col">
-              {header}
-              <div className="min-h-0 flex-1">{listPanelContent}</div>
-            </div>
-          </ResizablePanel>
-
-          <ResizableHandle withHandle />
-
-          <ResizablePanel defaultSize={60} minSize={30}>
             <div data-testid="codex-detail-panel" className="h-full">
               {detailPanelContent}
             </div>

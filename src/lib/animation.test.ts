@@ -69,12 +69,17 @@ describe("ZEN_AMBIENT_DURATIONS", () => {
   });
 });
 
+type MotionSettings = Pick<
+  ReturnType<typeof useSettingsStore.getState>,
+  "getBoolean"
+>;
+type SelectMotionSetting = <T>(selector: (settings: MotionSettings) => T) => T;
+
 describe("useReducedMotion", () => {
   beforeEach(() => {
     vi.mocked(useOsReducedMotion).mockReturnValue(false);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    vi.mocked(useSettingsStore).mockImplementation((selector: any) =>
-      selector({ getBoolean: (_k: string, def: boolean) => def }),
+    vi.mocked<SelectMotionSetting>(useSettingsStore).mockImplementation(
+      (selector) => selector({ getBoolean: (_k, def) => def! }),
     );
   });
 
@@ -84,9 +89,8 @@ describe("useReducedMotion", () => {
   });
 
   it("returns true when app setting is true", () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    vi.mocked(useSettingsStore).mockImplementation((selector: any) =>
-      selector({ getBoolean: () => true }),
+    vi.mocked<SelectMotionSetting>(useSettingsStore).mockImplementation(
+      (selector) => selector({ getBoolean: () => true }),
     );
     const { result } = renderHook(() => useReducedMotion());
     expect(result.current).toBe(true);

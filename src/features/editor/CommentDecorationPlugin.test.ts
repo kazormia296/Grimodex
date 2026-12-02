@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, beforeEach } from "vitest";
 import { Editor } from "@tiptap/core";
+import type { Decoration, DecorationAttrs } from "@tiptap/pm/view";
 import StarterKit from "@tiptap/starter-kit";
 import { CommentMark } from "./CommentMark";
 import {
@@ -32,9 +33,11 @@ function addComment(editor: Editor, from: number, to: number, text: string) {
 }
 
 // ProseMirror inline Decoration stores attrs in type.attrs
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function getDecoAttrs(deco: any): Record<string, string> {
-  return deco.type?.attrs ?? {};
+function getDecoAttrs(deco: Decoration): DecorationAttrs {
+  return (
+    (deco as Decoration & { type?: { attrs?: DecorationAttrs } }).type?.attrs ??
+    {}
+  );
 }
 
 describe("CommentDecorationPlugin SR attributes", () => {

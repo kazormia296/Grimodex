@@ -628,7 +628,7 @@ export function EditorPane({
     beginApplyingExternalUpdate,
     runProgrammaticProjectionUpdate,
     groupIndex,
-    autoSaveDelay: editorSettings.autoSaveDelay,
+    phaseIdOverride,
   });
 
   const filterSource = useAttributionStore((s) => s.filterSource);

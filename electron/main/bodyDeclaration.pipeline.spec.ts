@@ -27,6 +27,15 @@ import path from "node:path";
 
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type {
+  BodyDeclarationDeclareResult,
+  BodyDeclarationOcc,
+  BodyDeclarationReadResult,
+  BodyDeclarationScene,
+  BodyDeclarationSnapshot,
+  ConfirmedAxes,
+} from "../../src/features/editor/sceneMeta/bodyDeclaration/bodyDeclarationTypes.js";
+import type { setCurrentWorkspaceIdentity } from "../../src/runtime/workspaceIdentity.js";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 
 const mocks = vi.hoisted(() => ({
@@ -74,15 +83,13 @@ const ADDON = path.join(
 );
 const require = createRequire(import.meta.url);
 // The addon's methods are called by name; its generated types are not imported.
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type NativeBackendInstance = NapiBackendLike & Record<string, any>;
 const { Backend: NativeBackend } = require(ADDON) as {
-  Backend: new (appData: string) => NativeBackendInstance;
+  Backend: new (appData: string) => NapiBackendLike;
 };
 
-const backends: NativeBackendInstance[] = [];
+const backends: NapiBackendLike[] = [];
 /** Backends standing for a process that has exited (see d2aOwnDataRead). */
-const exited = new Set<NativeBackendInstance>();
+const exited = new Set<NapiBackendLike>();
 const roots: string[] = [];
 afterAll(async () => {
   for (const backend of backends) {
@@ -265,7 +272,7 @@ interface SeamEnvOptions {
 }
 
 interface Launch {
-  readonly backend: NativeBackendInstance;
+  readonly backend: NapiBackendLike;
   readonly workspace: string;
   readonly userData: string;
   readonly gate: Awaited<
@@ -986,16 +993,31 @@ describe("DL the declaration's confirmation dialog while it is open (PUB-G #41)"
   }
 
   // The renderer's own modules, through the `@` alias of the config.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  type Renderer = Record<string, any>;
-  const rendererModule = (specifier: string) =>
-    import(/* @vite-ignore */ specifier) as Promise<Renderer>;
-
-  interface Snapshot {
-    occ: { scopeVersion: number; scopeToken: string };
-    declarationToken: string | null;
-    state: { kind: string; effective?: boolean; expiredBy?: string[] };
+  interface RendererModules {
+    "@/runtime/workspaceIdentity": {
+      setCurrentWorkspaceIdentity: typeof setCurrentWorkspaceIdentity;
+    };
+    "@/features/editor/sceneMeta/bodyDeclaration/bodyDeclarationApi": {
+      readBodyDeclarationState(
+        scene: BodyDeclarationScene,
+      ): Promise<BodyDeclarationReadResult>;
+      declareBody(input: {
+        scene: BodyDeclarationScene;
+        occ: BodyDeclarationOcc;
+        declarationToken: string | null;
+        confirmed: ConfirmedAxes;
+      }): Promise<BodyDeclarationDeclareResult>;
+    };
+    "@/features/tree/api": {
+      saveSceneContent(sceneId: string, content: string): Promise<unknown>;
+    };
+    "@/lib/ipcQueue": {
+      awaitPendingIpcActualTasks(): Promise<void>;
+    };
   }
+  const rendererModule = <K extends keyof RendererModules>(specifier: K) =>
+    import(/* @vite-ignore */ specifier) as Promise<RendererModules[K]>;
+
   interface Outcome {
     ok: boolean;
     code?: string;
@@ -1025,16 +1047,17 @@ describe("DL the declaration's confirmation dialog while it is open (PUB-G #41)"
       projectId: PROJECT,
       sceneId: SCENE,
     };
-    const read = async (): Promise<Snapshot> => {
+    const read = async (): Promise<BodyDeclarationSnapshot> => {
       const result = await api.readBodyDeclarationState(scene);
       expect(result.ok).toBe(true);
-      return result.snapshot as Snapshot;
+      return (result as Extract<BodyDeclarationReadResult, { ok: true }>)
+        .snapshot;
     };
     const declare = async (): Promise<Outcome> => {
       const snapshot = await read();
       return api.declareBody({
         scene,
-        occ: snapshot.occ,
+        occ: snapshot.occ!,
         declarationToken: snapshot.declarationToken,
         confirmed: {
           story: true,

@@ -154,6 +154,7 @@ function fixture(
     ),
     agentRunGetStatus: wire(({ runId }: Payload) => rows.get(runId) ?? null),
     agentRunListFinalizing: wire(() => []),
+    agentRunListOwned: wire(() => []),
     agentRunRecover: wire(() => []),
     agentRunAppendToolCalls: wire(
       ({ runId, entries }: Payload & { entries: AgentRunLedgerEntry[] }) => {
@@ -185,23 +186,28 @@ function fixture(
     agentRunFinishWithoutMessages: wire((payload: Payload) =>
       change(payload, "cancelled"),
     ),
-    agentRunInterrupt: wire((payload: Payload) =>
-      change(payload, "interrupted"),
-    ),
+    agentRunInterrupt: wire((payload: Payload) => {
+      const { runId, version, status } = change(payload, "interrupted");
+      return { runId, version, status };
+    }),
     agentRunRecoverFinalizing: wire((payload: Payload) => {
-      const state = row(payload.runId);
+      const { runId, version, target } = row(payload.runId);
       if (payload.userMessageComplete && payload.assistantMessageComplete) {
+        const next = change(
+          payload,
+          target === "user_stop" ? "cancelled" : "completed",
+        );
         return {
-          ...change(
-            payload,
-            state.target === "user_stop" ? "cancelled" : "completed",
-          ),
+          runId,
+          version: next.version,
+          status: next.status,
           outcome: "finalized",
         };
       }
-      return state.target === "user_stop"
-        ? { ...state, outcome: "needs_stop_message_replay" }
-        : { ...change(payload, "interrupted"), outcome: "interrupted" };
+      if (target === "user_stop")
+        return { runId, version, outcome: "needs_stop_message_replay" };
+      const next = change(payload, "interrupted");
+      return { runId, version: next.version, outcome: "interrupted" };
     }),
     agentRunOpenApproval: wire((payload: Payload) => ({
       ...change(payload, "waiting_approval"),
@@ -473,6 +479,7 @@ describe("AgentRun recorder", () => {
           { runId: "stopped-run", outcome: "needs_stop_message_replay" },
           { runId: "unreadable-run", outcome: "skipped" },
         ],
+        ownLeftovers: [],
         ownerFailures: 2,
       });
     });
@@ -669,6 +676,7 @@ describe("AgentRun recorder", () => {
       expect(await recovery).toEqual({
         kind: "done",
         results: [],
+        ownLeftovers: [],
         ownerFailures: 0,
       });
       expect(recorder.resolveMastraMemoryRun(active)).toBe("run-1");
@@ -677,6 +685,372 @@ describe("AgentRun recorder", () => {
       expect(backend.agentRunInterrupt).not.toHaveBeenCalled();
       expect(backend.agentRunRecoverFinalizing).not.toHaveBeenCalled();
     });
+  });
+
+  describe("own workspace recovery", () => {
+    const input = { minActivityAgeSecs: 30 };
+    const complete = {
+      userMessageComplete: true,
+      assistantMessageComplete: true,
+    };
+
+    function owned(runId: string, status: AgentRunState["status"] = "running") {
+      return {
+        runId,
+        projectId: turn.projectId,
+        chatSessionId: `${runId}-chat`,
+        turnId: `${runId}-turn`,
+        status,
+        version: 4,
+        interruptReason: status === "interrupted" ? "renderer_lost" : null,
+        finalizingTargetStatus: status === "finalizing" ? "completed" : null,
+        originUserMessageId: `${runId}-user`,
+        originAssistantMessageId: `${runId}-assistant` as string | null,
+        activityAt: "2026-12-02 00:00:00",
+      };
+    }
+
+    function listOwned(
+      { backend, rows }: ReturnType<typeof fixture>,
+      ...listed: ReturnType<typeof owned>[]
+    ) {
+      for (const {
+        runId,
+        projectId,
+        chatSessionId,
+        status,
+        version,
+      } of listed) {
+        if (!rows.has(runId))
+          rows.set(runId, {
+            runId,
+            projectId,
+            chatSessionId,
+            status,
+            version,
+            ownedByCaller: true,
+          });
+      }
+      backend.agentRunListOwned.mockResolvedValue(JSON.stringify(listed));
+    }
+
+    it("does not list owned Runs with the flag closed", async () => {
+      const { backend, recorder, disable } = fixture();
+      disable();
+      expect(await recorder.recoverWorkspace(input)).toEqual({
+        kind: "skipped",
+        reason: "not_recording",
+      });
+      expect(backend.agentRunListOwned).not.toHaveBeenCalled();
+    });
+
+    it("interrupts owned leftovers in all active statuses after foreign recovery", async () => {
+      const setup = fixture();
+      const { backend, recorder } = setup;
+      const active = (
+        ["running", "waiting_user", "waiting_approval"] as const
+      ).map((status) => owned(status, status));
+      listOwned(setup, ...active);
+      backend.agentRunRecover.mockResolvedValueOnce(
+        JSON.stringify([
+          {
+            outcome: "recovered",
+            results: [{ runId: "foreign", version: 2, outcome: "interrupted" }],
+          },
+        ]),
+      );
+
+      const result = await recorder.recoverWorkspace(input);
+
+      expect(backend.agentRunListOwned).toHaveBeenCalledExactlyOnceWith({});
+      expect(backend.agentRunRecover).toHaveBeenCalledBefore(
+        backend.agentRunListOwned,
+      );
+      expect(backend.agentRunInterrupt.mock.calls).toEqual(
+        active.map(({ runId, status, version }) => [
+          {
+            runId,
+            expectedStatus: status,
+            version,
+            reason: "workspace_switched",
+          },
+        ]),
+      );
+      expect(result).toEqual({
+        kind: "done",
+        results: [{ runId: "foreign", outcome: "interrupted" }],
+        ownerFailures: 0,
+        ownLeftovers: active.map(({ runId }) => ({
+          runId,
+          outcome: "interrupted",
+        })),
+      });
+    });
+
+    it("leaves interrupted owned Runs untouched", async () => {
+      const setup = fixture();
+      const { backend, recorder } = setup;
+      listOwned(setup, owned("paused", "interrupted"), owned("leftover"));
+
+      await recorder.recoverWorkspace(input);
+
+      expect(backend.agentRunInterrupt.mock.calls).toEqual([
+        [expect.objectContaining({ runId: "leftover" })],
+      ]);
+      expect(backend.agentRunRecoverFinalizing).not.toHaveBeenCalled();
+    });
+
+    it("leaves an owned Run with a tracked runId untouched", async () => {
+      const setup = fixture();
+      const { backend, recorder } = setup;
+      await recorder.start(turn);
+      // Use a different turn to exercise the runId check independently.
+      listOwned(
+        setup,
+        { ...owned("run-1"), chatSessionId: turn.chatSessionId, version: 0 },
+        owned("leftover"),
+      );
+
+      await recorder.recoverWorkspace(input);
+
+      expect(backend.agentRunInterrupt.mock.calls).toEqual([
+        [expect.objectContaining({ runId: "leftover" })],
+      ]);
+    });
+
+    it("leaves a Native insert with a matching pending start untouched", async () => {
+      const setup = fixture();
+      const { backend, recorder } = setup;
+      const inserted = defer();
+      const pending = defer();
+      const insert = backend.agentRunStart.getMockImplementation()!;
+      backend.agentRunStart.mockImplementationOnce(async (payload) => {
+        const result = await insert(payload);
+        inserted.release();
+        await pending.promise;
+        return result;
+      });
+
+      const start = recorder.start(turn);
+      try {
+        await Promise.race([inserted.promise, start]);
+        listOwned(
+          setup,
+          {
+            ...owned("run-1"),
+            chatSessionId: turn.chatSessionId,
+            turnId: turn.operationId,
+            version: 0,
+            originUserMessageId: turn.userMessageId,
+            originAssistantMessageId: turn.assistantMessageId,
+          },
+          { ...owned("leftover"), turnId: turn.operationId },
+        );
+        await recorder.recoverWorkspace(input);
+
+        expect(backend.agentRunInterrupt.mock.calls).toEqual([
+          [expect.objectContaining({ runId: "leftover" })],
+        ]);
+      } finally {
+        pending.release();
+        expect(await start).toEqual({ kind: "recorded", runId: "run-1" });
+      }
+    });
+
+    it("passes stored message identities and evidence for owned finalizing Runs", async () => {
+      const read = vi.fn(async () => complete);
+      const setup = fixture(read);
+      const { backend, recorder } = setup;
+      const run = owned("finishing", "finalizing");
+      listOwned(setup, run);
+
+      const result = await recorder.recoverWorkspace(input);
+
+      expect(read).toHaveBeenCalledExactlyOnceWith({
+        projectId: run.projectId,
+        chatSessionId: run.chatSessionId,
+        userMessageId: run.originUserMessageId,
+        assistantMessageId: run.originAssistantMessageId,
+      });
+      expect(backend.agentRunRecoverFinalizing).toHaveBeenCalledExactlyOnceWith(
+        {
+          runId: run.runId,
+          version: run.version,
+          reason: "workspace_switched",
+          ...complete,
+        },
+      );
+      expect(result).toMatchObject({
+        kind: "done",
+        ownLeftovers: [{ runId: run.runId, outcome: "finalized" }],
+      });
+    });
+
+    it.each([
+      ["no reader", undefined],
+      [
+        "a reader exception",
+        () => Promise.reject(new Error("private reader text")),
+      ],
+      [
+        "non-boolean evidence",
+        () =>
+          Promise.resolve({ ...complete, assistantMessageComplete: "false" }),
+      ],
+      [
+        "a missing boolean",
+        () => Promise.resolve({ assistantMessageComplete: true }),
+      ],
+      ["null evidence", () => Promise.resolve(null)],
+      ["no assistant ID", () => Promise.resolve(complete)],
+    ] as const)(
+      "leaves owned finalizing Runs untouched with %s",
+      async (problem, read) => {
+        const reader =
+          read &&
+          vi
+            .fn<NonNullable<Parameters<typeof fixture>[0]>>()
+            .mockImplementation(
+              read as NonNullable<Parameters<typeof fixture>[0]>,
+            );
+        const setup = fixture(reader);
+        const { backend, recorder, rows } = setup;
+        const run = owned("finishing", "finalizing");
+        if (problem === "no assistant ID") run.originAssistantMessageId = null;
+        listOwned(setup, run, owned("leftover"));
+
+        await recorder.recoverWorkspace(input);
+
+        expect(backend.agentRunInterrupt.mock.calls).toEqual([
+          [expect.objectContaining({ runId: "leftover" })],
+        ]);
+        expect(backend.agentRunRecoverFinalizing).not.toHaveBeenCalled();
+        expect(rows.get(run.runId)?.status).toBe("finalizing");
+        if (reader)
+          expect(reader).toHaveBeenCalledTimes(
+            problem === "no assistant ID" ? 0 : 1,
+          );
+      },
+    );
+
+    it.each([
+      ["agentRunInterrupt", "running"],
+      ["agentRunRecoverFinalizing", "finalizing"],
+    ] as const)(
+      "continues after an owned row error in %s without logging private data",
+      async (method, status) => {
+        const setup = fixture(async () => complete);
+        const { backend, recorder, warn } = setup;
+        const privateRun = "private-run";
+        listOwned(setup, owned(privateRun, status), owned("leftover"));
+        backend[method].mockRejectedValueOnce(
+          new Error(
+            `AGENT_RUN_VERSION_OR_STATUS_MISMATCH private Native text /private/workspace ${privateRun}`,
+          ),
+        );
+
+        expect(await recorder.recoverWorkspace(input)).toEqual({
+          kind: "done",
+          results: [],
+          ownerFailures: 0,
+          ownLeftovers: [{ runId: "leftover", outcome: "interrupted" }],
+        });
+        expect(backend[method]).toHaveBeenCalledWith(
+          expect.objectContaining({ runId: privateRun }),
+        );
+        expect(warn).toHaveBeenCalledExactlyOnceWith(
+          "AGENT_RUN_VERSION_OR_STATUS_MISMATCH",
+        );
+        const log = warn.mock.calls.flat().join("\n");
+        for (const privateText of [
+          "private Native text",
+          "/private/workspace",
+          privateRun,
+        ])
+          expect(log).not.toContain(privateText);
+      },
+    );
+
+    describe.each(["not_recording", "quiescing", "workspace_changed"] as const)(
+      "owned recovery stops with %s",
+      (reason) => {
+        it.each([
+          ["agentRunRecover", 0, 0, 0, 0],
+          ["agentRunListOwned", 1, 0, 0, 0],
+          ["readTurnPersistence", 1, 1, 0, 0],
+          ["agentRunRecoverFinalizing", 1, 1, 1, 0],
+          ["agentRunInterrupt", 1, 1, 1, 1],
+        ] as const)(
+          "after awaiting %s",
+          async (step, lists, reads, finalizes, interrupts) => {
+            const entered = defer();
+            const pending = defer();
+            async function pause() {
+              entered.release();
+              await pending.promise;
+            }
+            const read = vi.fn(async () => complete);
+            const setup = fixture(read);
+            const { backend, recorder, disable } = setup;
+            listOwned(
+              setup,
+              owned("finishing", "finalizing"),
+              owned("first"),
+              owned("next"),
+            );
+            if (step === "readTurnPersistence") {
+              read.mockImplementationOnce(async () => {
+                await pause();
+                return complete;
+              });
+            } else {
+              const method = backend[step];
+              const reply = method.getMockImplementation()!;
+              method.mockImplementationOnce(async (payload) => {
+                const result = await reply(payload);
+                await pause();
+                return result;
+              });
+            }
+
+            const recovery = recorder.recoverWorkspace(input);
+            let drain: Promise<void> | undefined;
+            try {
+              expect(
+                await Promise.race([
+                  entered.promise.then(() => "entered"),
+                  recovery,
+                ]),
+              ).toBe("entered");
+              if (reason === "not_recording") disable();
+              else if (reason === "workspace_changed") recorder.forgetAll();
+              else {
+                drain = recorder.quiesce();
+                expect(
+                  await Promise.race([
+                    drain.then(() => "drained"),
+                    new Promise<string>((resolve) =>
+                      setImmediate(() => resolve("pending")),
+                    ),
+                  ]),
+                ).toBe("pending");
+              }
+            } finally {
+              pending.release();
+            }
+
+            expect(await recovery).toEqual({ kind: "skipped", reason });
+            await drain;
+            expect(backend.agentRunListOwned).toHaveBeenCalledTimes(lists);
+            expect(read).toHaveBeenCalledTimes(reads);
+            expect(backend.agentRunRecoverFinalizing).toHaveBeenCalledTimes(
+              finalizes,
+            );
+            expect(backend.agentRunInterrupt).toHaveBeenCalledTimes(interrupts);
+          },
+        );
+      },
+    );
   });
 
   it("binds memory only to the admitted live Mastra Run for this sender, turn and conversation", async () => {
@@ -757,6 +1131,45 @@ describe("AgentRun recorder", () => {
       "run-1",
     );
   });
+
+  it.each([
+    ["finalizing", "agentRunBeginFinalizing", "finalizing"],
+    ["finalized", "agentRunFinishFinalizing", "completed"],
+    ["closed terminal", "agentRunFinishWithoutMessages", "cancelled"],
+    ["closed interrupt", "agentRunInterrupt", "interrupted"],
+  ] as const)(
+    "checks the project before %s reaches Native",
+    async (event, nativeMethod, status) => {
+      for (const project of [{ projectId: turn.projectId }, {}]) {
+        const { recorder, backend } = fixture();
+        const key = { senderId: turn.senderId, operationId: turn.operationId };
+        const begin = (run: typeof key & { projectId?: string }) =>
+          recorder.beginFinalizing(run, "completed", turn.assistantMessageId);
+        const invoke = {
+          finalizing: begin,
+          finalized: (run: typeof key) => recorder.finishFinalizing(run),
+          "closed terminal": (run: typeof key) =>
+            recorder.finishWithoutMessages(run, "user_stop"),
+          "closed interrupt": (run: typeof key) =>
+            recorder.interrupt(run, "renderer_lost"),
+        }[event];
+        await recorder.start(turn);
+        if (event === "finalized") await begin(key);
+        for (const method of Object.values(backend)) method.mockClear();
+
+        const otherProject = { ...key, projectId: "other" };
+        await expect(invoke(otherProject)).resolves.toBeUndefined();
+        for (const method of Object.values(backend)) {
+          expect(method).not.toHaveBeenCalled();
+        }
+        await expect(invoke({ ...key, ...project })).resolves.toMatchObject({
+          runId: "run-1",
+          status,
+        });
+        expect(backend[nativeMethod]).toHaveBeenCalledOnce();
+      }
+    },
+  );
 
   it("makes no Native call with the flag closed, including through existing handles", async () => {
     const { backend, recorder, recordedRun, disable } = fixture();

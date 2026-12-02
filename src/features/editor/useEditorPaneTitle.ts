@@ -128,6 +128,9 @@ export function useEditorPaneTitle({
             documentKeyFromBinding(binding),
             editorInstanceIdRef.current,
             binding,
+            undefined,
+            undefined,
+            snapshot.binding.loadedVersion,
           );
         } else {
           const binding = {
@@ -166,6 +169,9 @@ export function useEditorPaneTitle({
           documentKeyFromBinding(binding),
           editorInstanceIdRef.current,
           binding,
+          undefined,
+          undefined,
+          snapshot.binding.loadedVersion,
         );
       } else if (isChronicleEventMode) {
         if (
@@ -194,6 +200,9 @@ export function useEditorPaneTitle({
           documentKeyFromBinding(binding),
           editorInstanceIdRef.current,
           binding,
+          undefined,
+          undefined,
+          snapshot.binding.loadedVersion,
         );
         if (
           loadedDocumentKeyRef.current?.kind === "chronicle-event" &&

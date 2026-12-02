@@ -12,7 +12,10 @@ import {
 } from "@/features/editor/sceneContentStore";
 import { CodexPopover } from "@/features/editor/CodexPopover";
 import { useTrashBinCapture } from "@/features/editor/useTrashBinCapture";
-import { useFocusedContentEditorStore } from "@/store/focusedContentEditorStore";
+import {
+  getFocusedEditor,
+  useFocusedContentEditorStore,
+} from "@/store/focusedContentEditorStore";
 import { useLicenseEditableSync } from "@/features/license/useLicenseEditableSync";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import type { DocumentKey } from "@/features/editor/document/documentKey";
@@ -62,6 +65,8 @@ interface CodexContentEditorProps {
   compact?: boolean;
   /** 別窓が同一 entry を編集中 → read-only（advisory lock）。 */
   readOnly?: boolean;
+  /** 中央がこの本文を持つ間は、保存・写し・ゴミ箱の挿入先の登録をしない。 */
+  writeBlocked?: boolean;
   /**
    * 中央の記法に対応しない素の欄（カスタム詳細の欄と調査メモ）。中央の本文が入る経路が
    * 無いので、拡張と本文の読み方を StarterKit と帰属だけのままにする。
@@ -110,6 +115,7 @@ export function CodexContentEditor({
   compact = false,
   readOnly = false,
   basic = false,
+  writeBlocked = false,
 }: CodexContentEditorProps) {
   const readContent = basic ? readBasicContent : readDetailContent;
   const isCodexEntry = entryKind === "codex";
@@ -131,6 +137,8 @@ export function CodexContentEditor({
   onExternalSyncRef.current = onExternalSync;
   const contentRef = useRef(content);
   contentRef.current = content;
+  const writeBlockedRef = useRef(writeBlocked);
+  writeBlockedRef.current = writeBlocked;
 
   const spellCheck = useSettingsStore((s) =>
     s.getBoolean("editor.spellCheck", false),
@@ -184,7 +192,11 @@ export function CodexContentEditor({
         setLoadedTimelapseInstanceKey(null);
       },
       onUpdate: ({ editor: e }) => {
-        if (isApplyingExternalUpdate.current || unreadableRef.current) {
+        if (
+          isApplyingExternalUpdate.current ||
+          unreadableRef.current ||
+          writeBlockedRef.current
+        ) {
           return;
         }
         try {
@@ -209,7 +221,9 @@ export function CodexContentEditor({
           transaction,
           authority: loadedTimelapseAuthorityRef.current,
           isApplyingExternalUpdate:
-            isApplyingExternalUpdate.current || unreadableRef.current,
+            isApplyingExternalUpdate.current ||
+            unreadableRef.current ||
+            writeBlockedRef.current,
         });
       },
     },
@@ -249,6 +263,13 @@ export function CodexContentEditor({
     if (!editor || !entryId || !isCodexEntry) return;
     // テスト等で mock された Editor は on/off を持たないことがあるためガード。
     if (typeof editor.on !== "function") return;
+    if (writeBlocked) {
+      // 隠した欄を、ゴミ箱の挿入先に残さない。
+      if (getFocusedEditor() === editor) {
+        useFocusedContentEditorStore.getState().setCurrent(null, null);
+      }
+      return;
+    }
     const handleFocus = () => {
       useFocusedContentEditorStore
         .getState()
@@ -258,7 +279,7 @@ export function CodexContentEditor({
     return () => {
       if (typeof editor.off === "function") editor.off("focus", handleFocus);
     };
-  }, [editor, entryId, isCodexEntry]);
+  }, [editor, entryId, isCodexEntry, writeBlocked]);
 
   // externalContent（フェーズプレビュー）変化時にエディタ内容を更新
   useEffect(() => {

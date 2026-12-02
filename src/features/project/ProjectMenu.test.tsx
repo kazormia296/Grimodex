@@ -171,7 +171,7 @@ describe("ProjectMenu (in the unified WorkspaceMenu)", () => {
       useChatStopConfirmStore.getState().request?.answer(accept);
       if (accept) {
         await waitFor(() => expect(loadProject).toHaveBeenCalledWith("proj-b"));
-        expect(stop).toHaveBeenCalledOnce();
+        expect(stop).toHaveBeenCalledExactlyOnceWith("project_switch");
       } else {
         await Promise.resolve();
         expect(loadProject).not.toHaveBeenCalled();

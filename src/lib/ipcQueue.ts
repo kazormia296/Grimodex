@@ -1,3 +1,4 @@
+import type { AGENT_RUN_NOTIFY_COMMAND } from "@/../electron/shared/agentRunLifecycleWire";
 import {
   createQuiescenceProviderId,
   registerQuiescenceProvider,
@@ -44,6 +45,7 @@ let mutationAdmissionBarrierCount = 0;
 let auditExportSafeReadAllowanceCount = 0;
 let auditExportActualTaskTrackingCount = 0;
 const auditExportActualTaskFailures = new Set<unknown>();
+const TRACKED_MUTATION_TIMEOUT = Symbol();
 const mutationActualTasks = new Map<Promise<unknown>, string>();
 const allActualTasks = new Map<
   Promise<unknown>,
@@ -221,31 +223,51 @@ export function enqueueIpc<T>(
   });
 }
 
-/** Run a turn-control mutation without taking a queue slot, while retaining it in mutation drains. */
+/** Run outside the queue slots and track until settlement or the notification deadline. */
 export function enqueueTrackedMutationIpc<T>(
-  cmd: "mastra_agent_turn_answer" | "mastra_agent_turn_cancel",
+  cmd:
+    | "mastra_agent_turn_answer"
+    | "mastra_agent_turn_cancel"
+    | typeof AGENT_RUN_NOTIFY_COMMAND,
   run: () => Promise<T>,
+  timeoutMs?: number,
 ): Promise<T> {
   if (mutationAdmissionBarrierCount > 0) {
     return Promise.reject(mutationCancellationError(cmd));
   }
   const actualTask = Promise.resolve().then(run);
-  allActualTasks.set(actualTask, { cmd, category: "mutation" });
-  mutationActualTasks.set(actualTask, cmd);
-  void actualTask.then(
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const trackedTask =
+    timeoutMs === undefined
+      ? actualTask
+      : Promise.race([
+          actualTask,
+          new Promise<typeof TRACKED_MUTATION_TIMEOUT>((resolve) => {
+            timer = setTimeout(resolve, timeoutMs, TRACKED_MUTATION_TIMEOUT);
+          }),
+        ]).finally(() => clearTimeout(timer));
+  allActualTasks.set(trackedTask, { cmd, category: "mutation" });
+  mutationActualTasks.set(trackedTask, cmd);
+  void trackedTask.then(
     () => {
-      allActualTasks.delete(actualTask);
-      mutationActualTasks.delete(actualTask);
+      allActualTasks.delete(trackedTask);
+      mutationActualTasks.delete(trackedTask);
     },
     (error) => {
-      allActualTasks.delete(actualTask);
-      mutationActualTasks.delete(actualTask);
+      allActualTasks.delete(trackedTask);
+      mutationActualTasks.delete(trackedTask);
       if (auditExportActualTaskTrackingCount > 0) {
         auditExportActualTaskFailures.add(error);
       }
     },
   );
-  return actualTask;
+  if (timeoutMs === undefined) return actualTask;
+  return trackedTask.then((value) => {
+    if (value === TRACKED_MUTATION_TIMEOUT) {
+      throw new Error(`IPC timeout after ${timeoutMs}ms: ${cmd}`);
+    }
+    return value;
+  });
 }
 
 /**
@@ -375,7 +397,8 @@ export function cancelDerivedIpcCallersForLifecycle(): void {
  * Wait for native mutation work, including work whose renderer-facing promise
  * already timed out. Read-only work is excluded: it cannot affect persistence,
  * may be unabortable at the transport boundary, and has its own three-slot
- * lane so it cannot starve lifecycle mutations.
+ * lane so it cannot starve lifecycle mutations. AgentRun notifications release
+ * their drain entry at the caller deadline.
  */
 export async function awaitPendingIpcActualTasks(): Promise<void> {
   const failures: unknown[] = [];
@@ -427,8 +450,8 @@ export async function awaitPendingIpcActualTasks(): Promise<void> {
  * Audit export must retain, rather than detach, pre-existing read/derived
  * callers because native inference can append its audit terminal inside those
  * tasks. The audit-export lease has already closed new background admission;
- * wait every queued/active category to its real transport settlement before
- * opening the frozen report-read phase.
+ * wait every queued/active category before opening the frozen report-read
+ * phase. AgentRun notifications release their drain entry at the caller deadline.
  */
 export async function awaitPendingIpcActualTasksForAuditExport(): Promise<void> {
   const failures = new Set<unknown>(auditExportActualTaskFailures);

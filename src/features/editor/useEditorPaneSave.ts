@@ -38,6 +38,7 @@ import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { isInlineAiSaveBlocked } from "@/features/editor/editorEventPolicy";
 import { type LoadedTimelapseDescriptor } from "@/features/editor/sceneEditorTransactionPipeline";
 import { useSettingsStore } from "@/features/settings/settingsStore";
+import { useEditorSettings } from "@/features/settings/hooks/useEditorSettings";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { peerPersistedBindingDisposition } from "@/features/editor/inlineAi/inlineAiPeerGuard";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
@@ -57,6 +58,7 @@ import {
   type PersistedPeerContext,
 } from "@/features/editor/editorSaveRegistry";
 import { applyPeerDocument, resetPeerUndo } from "./document/applyPeerDocument";
+import { registerStandaloneKeepMine } from "./standaloneKeepMine";
 import { peerSaveStep } from "./document/splitLineage";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import {
@@ -111,7 +113,8 @@ interface EditorPaneSaveOptions {
   beginApplyingExternalUpdate: () => () => void;
   runProgrammaticProjectionUpdate: (update: () => void) => void;
   groupIndex: GroupIndex;
-  autoSaveDelay: number;
+  /** undefined 以外なら Codex パネルの中央（standalone）。 */
+  phaseIdOverride?: string | null;
 }
 
 export function useEditorPaneSave({
@@ -128,8 +131,9 @@ export function useEditorPaneSave({
   beginApplyingExternalUpdate,
   runProgrammaticProjectionUpdate,
   groupIndex,
-  autoSaveDelay,
+  phaseIdOverride,
 }: EditorPaneSaveOptions) {
+  const { autoSaveDelay } = useEditorSettings();
   const {
     mutationGate,
     isDirty,
@@ -496,6 +500,7 @@ export function useEditorPaneSave({
       binding: Parameters<typeof mutationGate.advancePeerSave>[0],
       persistedContent?: object,
       context?: PersistedPeerContext,
+      bodylessFrom?: number,
     ) => {
       if (!inputProjectionReadyRef.current) return;
       const currentBinding = mutationGate.captureSave()?.binding;
@@ -522,6 +527,16 @@ export function useEditorPaneSave({
             editor: currentEditor,
           }),
       });
+      // 本文を運ばない保存は本文を変えていない。保存前の版が自分の版なら、未保存でも
+      // 版だけを引き継ぐ（本文、未保存の印、予約は変えない）。引き継がないと、以後の
+      // 保存が拒まれ続ける。
+      if (
+        disposition === "ignore" &&
+        bodylessFrom !== undefined &&
+        currentBinding?.loadedVersion === bodylessFrom
+      ) {
+        mutationGate.advancePeerSave(binding);
+      }
       if (disposition === "ignore") return;
       if (disposition === "defer" && currentEditor) {
         deferredInlineAiPeerWrite = {
@@ -765,6 +780,15 @@ export function useEditorPaneSave({
     splitLineage.edited();
     schedule();
   }, [mutationGate, schedule, splitLineage]);
+
+  // Codex パネルの中央（standalone）は、詳細欄の帯の選択も受ける。
+  useEffect(() => {
+    if (phaseIdOverride === undefined || !activeLoadedDocumentKey) return;
+    return registerStandaloneKeepMine(
+      activeLoadedDocumentKey,
+      handleKeepExternalEdit,
+    );
+  }, [activeLoadedDocumentKey, handleKeepExternalEdit, phaseIdOverride]);
 
   const handleReloadExternalEdit = useCallback(() => {
     cancel();

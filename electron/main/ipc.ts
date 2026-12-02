@@ -25,6 +25,17 @@ import {
   isNir1LocalGenerationCommand,
   toErrorString,
 } from "../shared/ipcContract.js";
+import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
+import {
+  notifyAgentRun,
+  type AgentRunLifecycle,
+} from "./agentRunLifecycleRoute.js";
+import {
+  createAgentRunSwitchCoordinator,
+  type AgentRunSwitchHandle,
+  type WorkspaceSwitchCommand,
+} from "./agentRunSwitchCoordinator.js";
+import { classifyWorkspaceSwitchOutcome } from "./workspaceSwitchOutcome.js";
 import { classifyAiPolicy } from "../shared/aiPolicy/classifyAiPolicy.js";
 import {
   hasMastraAgentTurnForbiddenKey,
@@ -46,6 +57,7 @@ import {
 } from "./shellCommands.js";
 import {
   focusPanelWindow,
+  getWindow,
   hasPanelWindow,
   openPanelWindow,
 } from "./windows.js";
@@ -142,11 +154,11 @@ const MANUAL_LICENSE_COMMANDS = new Set([
   "deactivate_license",
 ]);
 
-const WORKSPACE_SWITCH_COMMANDS = new Set([
+const WORKSPACE_SWITCH_COMMANDS = new Set<string>([
   "open_workspace",
   "restore_backup",
   "restore_recovery_candidate",
-]);
+] satisfies WorkspaceSwitchCommand[]);
 
 const MANUAL_NARRATIVE_MAINTENANCE_COMMANDS = new Set([
   "verify_narrative_dependency_graph",
@@ -1292,7 +1304,11 @@ type LegacyReplyRecorder = Pick<
 
 export type LegacyRunRecording =
   | { readonly enabled: false }
-  | { readonly enabled: true; readonly recorder: LegacyReplyRecorder };
+  | {
+      readonly enabled: true;
+      readonly recorder: LegacyReplyRecorder;
+      readonly lifecycle?: AgentRunLifecycle;
+    };
 
 /** DR-A3-23: only the legacy provider loop passes through this hook. */
 export async function recordLegacyAgentResponse(
@@ -2004,6 +2020,9 @@ export function registerIpcRouter(
     ...args: Parameters<ConfirmBackgroundMemory>
   ) => Promise<boolean>,
 ): void {
+  const agentRunSwitchCoordinator = legacyRunRecording.enabled
+    ? createAgentRunSwitchCoordinator(() => legacyRunRecording.lifecycle)
+    : undefined;
   // NIR-1 local generation (DD-1b): Main's gate is open only when the journey
   // seam opened Native's gate at this registration (DR-DD1B-3, DR-DD1B-4).
   const nir1LocalGeneration = createNir1LocalGenerationRoute({
@@ -2064,6 +2083,7 @@ export function registerIpcRouter(
         ? performance.now()
         : null;
       let workspaceOpenResult: "success" | "failure" = "failure";
+      let agentRunSwitch: AgentRunSwitchHandle | undefined;
       let workspaceSwitchLeases: Array<
         | NarrativeMaintenanceQuiesceLease
         | NarrativeFreshnessQuiesceLease
@@ -2096,6 +2116,34 @@ export function registerIpcRouter(
         // the same reason, nothing of the invoke is reached while it is closed.
         const mastraAgentTurnRefusal = mastraAgentTurn.gateRefusal(cmd);
         if (mastraAgentTurnRefusal) return mastraAgentTurnRefusal;
+        if (cmd === AGENT_RUN_NOTIFY_COMMAND) {
+          // Keep the original payload for the exact-key parser. The sender
+          // and its identity are read only if lifecycle recording is wired.
+          const shell: ShellCommandHandlers = {
+            [AGENT_RUN_NOTIFY_COMMAND]: (raw) =>
+              notifyAgentRun(
+                raw,
+                legacyRunRecording.enabled
+                  ? legacyRunRecording.lifecycle
+                  : undefined,
+                () => {
+                  const { sender } = event;
+                  return {
+                    sender,
+                    win: getWindow("main") ?? null,
+                    callerIdentity: profileEgress?.issueCallerIdentity(
+                      sender.id,
+                    ),
+                  };
+                },
+                profileEgress,
+              ),
+          };
+          return dispatchInvoke(cmd, args as CommandArgs, {
+            backend: null,
+            shell,
+          });
+        }
         if (
           cmd === "capture_current_chat_input" &&
           event.sender.isDestroyed()
@@ -2368,6 +2416,15 @@ export function registerIpcRouter(
               const mastraLease =
                 await mastraTurnOwner?.quiesceForWorkspaceSwitch?.();
               if (mastraLease) acquired.push(mastraLease);
+              if (agentRunSwitchCoordinator) {
+                agentRunSwitch =
+                  (await agentRunSwitchCoordinator.begin(
+                    cmd as WorkspaceSwitchCommand,
+                    (pending) => {
+                      agentRunSwitch = pending;
+                    },
+                  )) ?? agentRunSwitch;
+              }
               const maintenanceLease =
                 await narrativeMaintenance?.quiesceForWorkspaceSwitch?.();
               if (
@@ -2396,6 +2453,10 @@ export function registerIpcRouter(
               }
               workspaceSwitchLeases = acquired;
             } catch (error) {
+              if (agentRunSwitch) {
+                await agentRunSwitch.abort();
+                agentRunSwitch = undefined;
+              }
               await Promise.all(
                 acquired.map((lease) =>
                   Promise.resolve(lease.resume(false)).catch(() => undefined),
@@ -2553,21 +2614,38 @@ export function registerIpcRouter(
             }
           }
         }
-        if (cmd === "open_workspace" && envelope.ok && "path" in dispatchArgs) {
-          // Consume Native's exact terminal proof before renderer hydration;
-          // the nonblocking Opened/Ready callbacks may still be queued.
-          profileEgress?.observeWorkspaceOpenResult?.(
-            envelope.value,
-            dispatchArgs.path as string,
-          );
-        }
-        if (cmd === "restore_backup" && envelope.ok) {
-          // The renderer also consumes this operation-scoped result, but the
-          // main profile gate must see the trusted Native proof first.  A
-          // failed Restore may return `unchanged` without another
-          // `workspace:opened`; feed that proof into the same authorization
-          // owner before the next renderer invoke can mint a caller.
-          profileEgress?.observeWorkspaceLifecycleResult?.(envelope.value);
+        try {
+          if (
+            cmd === "open_workspace" &&
+            envelope.ok &&
+            "path" in dispatchArgs
+          ) {
+            // Consume Native's exact terminal proof before renderer hydration;
+            // the nonblocking Opened/Ready callbacks may still be queued.
+            profileEgress?.observeWorkspaceOpenResult?.(
+              envelope.value,
+              dispatchArgs.path as string,
+            );
+          }
+          if (cmd === "restore_backup" && envelope.ok) {
+            // The renderer also consumes this operation-scoped result, but the
+            // main profile gate must see the trusted Native proof first.  A
+            // failed Restore may return `unchanged` without another
+            // `workspace:opened`; feed that proof into the same authorization
+            // owner before the next renderer invoke can mint a caller.
+            profileEgress?.observeWorkspaceLifecycleResult?.(envelope.value);
+          }
+        } finally {
+          if (agentRunSwitch) {
+            const { command, before, readSnapshot } = agentRunSwitch;
+            const outcome = await classifyWorkspaceSwitchOutcome({
+              command,
+              envelope,
+              before,
+              readSnapshot,
+            });
+            await agentRunSwitch.settle(outcome, command);
+          }
         }
         if (
           manualMaintenanceAttemptId !== null &&

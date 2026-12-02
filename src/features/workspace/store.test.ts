@@ -457,12 +457,13 @@ describe("useWorkspaceStore", () => {
     it("stops the active turn before acquiring the lease and opening the Workspace", async () => {
       const order: string[] = [];
       let active = true;
+      const stop = vi.fn(() => {
+        order.push("stop");
+        active = false;
+      });
       registerActiveTurnStopper({
         isActive: () => active,
-        stop: () => {
-          order.push("stop");
-          active = false;
-        },
+        stop,
       });
       useWorkspaceStore.setState({
         view: "editor",
@@ -505,6 +506,7 @@ describe("useWorkspaceStore", () => {
         request?.answer(true);
         await opening;
 
+        expect(stop).toHaveBeenCalledExactlyOnceWith("workspace_switch");
         expect(order.indexOf("stop")).toBeLessThan(
           order.indexOf("workspace-lease"),
         );

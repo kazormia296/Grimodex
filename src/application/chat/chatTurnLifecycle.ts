@@ -15,6 +15,15 @@ import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
 import type { TurnControl } from "@/features/chat/turn/turnCoordinator";
 import type { ChatScope } from "@/features/chat/chatScope";
+import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
+
+// 型だけを shared から取り、起動時の graph に語の一覧を増やさない。
+const CHAT_STOP_CAUSES: readonly ChatStopCause[] = [
+  "author_stop",
+  "project_switch",
+  "workspace_switch",
+  "window_close",
+];
 
 type SendOptions = NonNullable<Parameters<ChatState["sendMessage"]>[2]>;
 
@@ -486,7 +495,7 @@ export function createChatTurnLifecycle(
     };
   };
 
-  const stopGeneration = (): void => {
+  const stopGeneration = (cause: ChatStopCause = "author_stop"): void => {
     stopGenerationVersion += 1;
     // A send may still be waiting for Ollama metadata before placeholders are
     // published. Invalidate that claim so Stop (or a new authority) can recover
@@ -505,6 +514,11 @@ export function createChatTurnLifecycle(
       get().activeProjectId ??
       getCurrentProjectId();
     if (stoppedControl) {
+      if (!stoppedControl.abortController.signal.aborted) {
+        stoppedControl.stopCause ??= CHAT_STOP_CAUSES.includes(cause)
+          ? cause
+          : "author_stop";
+      }
       turnCoordinator.abort(stoppedControl);
       if (!stoppedControl.transportStarted) {
         const preserveCapturedHuman =
