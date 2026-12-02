@@ -128,24 +128,15 @@ describe("インライン AI への Phase 本文の送信判定", () => {
     ["hidden", "hidden"],
     ["不明な値", "unknown"],
   ])(
-    "起点を解決できず、%s の別 Phase に本文があれば送れない",
+    "起点を解決できないときは、編集画面と同じく項目のベース本文を出すので、%s の別 Phase に本文があっても送れる",
     (_label, mode) => {
       setPhases(
         { ...publicPhase, anchorNodeId: "missing" },
         { ...hiddenPhase, contextModeOverride: mode },
       );
-      expectBlocked(inheritedHiddenToast);
+      expectAllowed();
     },
   );
-
-  it("起点を解決できなくても、非公開の本文の候補がなければ送れる", () => {
-    setPhases(
-      { ...publicPhase, anchorNodeId: "missing" },
-      { ...hiddenPhase, contentOverride: null },
-      phase("S2", "scene-2", "always", "公開の本文"),
-    );
-    expectAllowed();
-  });
 
   it("起点を解決できなくても、公開 Phase 自身が本文を持てば送れる", () => {
     setPhases(hiddenPhase, {

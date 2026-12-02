@@ -4344,7 +4344,7 @@
     "reject": "Reject",
     "generateFailed": "Generation failed",
     "phaseBodyHidden": "The body of a hidden Phase can't be sent to the AI. To let the AI edit it, turn off hidden temporarily.",
-    "phaseBodyInheritedHidden": "This Phase's body is inherited from a hidden Phase, so it can't be sent to the AI. To have the AI revise it, temporarily turn hidden off.",
+    "phaseBodyInheritedHidden": "This Phase's body is inherited from a hidden Phase (or one whose AI exposure setting can't be verified), so it can't be sent to the AI. To have the AI revise it, temporarily turn hidden off on the Phase it inherits from.",
     "phaseVisibilityUnavailable": "The Phase body can't be sent because its AI exposure setting couldn't be verified.",
     "splitStartFailed": {
       "changed": "The text, selection, or editor state changed. The AI diff could not start.",

@@ -4336,7 +4336,7 @@
     "reject": "破棄",
     "generateFailed": "生成に失敗しました",
     "phaseBodyHidden": "hidden の Phase の本文は AI に送れません。AI に直させたいときは、hidden を一時的に外してください。",
-    "phaseBodyInheritedHidden": "この Phase の本文は、hidden の Phase から引き継いでいるため AI に送れません。AI に直させたいときは、hidden を一時的に外してください。",
+    "phaseBodyInheritedHidden": "この Phase の本文は、hidden（または AI への露出設定を確認できない）Phase から引き継いでいるため、AI に送れません。AI に直させたいときは、引き継ぎ元の Phase の hidden を一時的に外してください。",
     "phaseVisibilityUnavailable": "Phase の AI 露出設定を確認できないため、本文を送れません。",
     "splitStartFailed": {
       "changed": "本文や選択範囲、編集状態が変わったため、AIの差分を開始できませんでした",

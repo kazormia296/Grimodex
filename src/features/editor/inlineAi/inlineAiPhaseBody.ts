@@ -24,6 +24,8 @@ export function assertInlineAiPhaseBodyCanSend(
     blockPhaseBody("inlineAi.phaseBodyHidden");
   }
 
+  // 編集画面の読み込み（loadCodexDocument）と同じ解決で、表示本文の出所を確かめる。
+  // 先行 Phase から継承した本文が hidden・不明な値の Phase のものなら送らない。
   const resolution = resolveApplicablePhases({
     phases,
     index: sceneTimeIndex,
@@ -35,20 +37,6 @@ export function assertInlineAiPhaseBodyCanSend(
     source &&
     source.id !== phase.id &&
     isHiddenOrUnknownPhaseOverride(source.contextModeOverride)
-  ) {
-    blockPhaseBody("inlineAi.phaseBodyInheritedHidden");
-  }
-
-  // 起点を解決できない場合、編集中の本文に継承元の内容が残っている可能性がある。
-  if (
-    phase.contentOverride === null &&
-    !resolution.applicablePhases.some(({ id }) => id === phase.id) &&
-    phases.some(
-      (candidate) =>
-        candidate.id !== phase.id &&
-        candidate.contentOverride !== null &&
-        isHiddenOrUnknownPhaseOverride(candidate.contextModeOverride),
-    )
   ) {
     blockPhaseBody("inlineAi.phaseBodyInheritedHidden");
   }
