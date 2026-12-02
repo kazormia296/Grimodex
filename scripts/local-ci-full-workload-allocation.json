@@ -41,11 +41,11 @@
     },
     {
       "path": "package.json",
-      "sha256": "9577b8d7f476c5404b7fd347c5bc2765dae5243638595f92679f595f3635a7d3"
+      "sha256": "270e52e1a882c69a6d9e5a85083844746732a4d08350021684927f383ad8f572"
     },
     {
       "path": "pnpm-lock.yaml",
-      "sha256": "2c6250c19541e3a120c7be53015f6bebb71355a5eba051bd618555711e022636"
+      "sha256": "b3d2bc8e10c9b137b5a355c7c5091f88c67c5150f7d9990ba117588d378ad63d"
     },
     {
       "path": "src-tauri/Cargo.toml",
@@ -53,7 +53,7 @@
     },
     {
       "path": "src-tauri/Cargo.lock",
-      "sha256": "d744509045573dccbb02860b371567a4de5c030829798a60a95eced01fade388"
+      "sha256": "1510fc5dff6eea7aa7a04a676a25c89b7fc32c3de24775606fe859013330df7b"
     },
     {
       "path": "electron/native/grimodex-node/Cargo.toml",
@@ -81,7 +81,7 @@
     },
     {
       "path": "experiments/lfm25-encoder-phase0/pyproject.toml",
-      "sha256": "a505d22c39a93f7861766128a5d6eeb30f758da3434c19d0c7eb04b61cefa5d0"
+      "sha256": "d84c21315285cc81992b110fce6fe51744375b4506e720d5a96133a85efdabb0"
     },
     {
       "path": "experiments/lfm25-encoder-phase0/uv.lock",
