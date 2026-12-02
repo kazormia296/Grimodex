@@ -10,6 +10,9 @@ import type { MapAiBranch, MapBoard, MapSticky } from "@/db/schema";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { useProjectStore } from "@/features/project/projectStore";
+import type { Project } from "@/features/project/api";
+import i18next from "@/lib/i18n";
 import { useMapStore } from "./mapStore";
 
 const h = vi.hoisted(() => ({
@@ -68,6 +71,7 @@ vi.mock("./mapApi", async (orig) => ({
 }));
 
 import { MapCanvas } from "./MapCanvas";
+import { AiBranchStoppedError } from "./mapAiApi";
 
 const NOW = "2026-01-01T00:00:00.000Z";
 
@@ -172,6 +176,34 @@ async function openDialogAndType(user: ReturnType<typeof userEvent.setup>) {
   await user.type(textarea, PROMPT);
 }
 
+function toggles(bodyWrite: boolean, writes: boolean) {
+  return {
+    chat: true,
+    bodyWrite,
+    analysis: true,
+    structureWrite: writes,
+    knowledgeWrite: writes,
+  };
+}
+/** 新しく作る作品の既定（構成と知識の書き込みはオフ）。 */
+const NEW_PROJECT_POLICY = JSON.stringify({
+  preset: "custom",
+  toggles: toggles(true, false),
+});
+const ASSIST_OFF_POLICY = JSON.stringify({
+  preset: "assist-off",
+  toggles: toggles(false, true),
+});
+const BROKEN_POLICY = "{broken";
+
+/** undefined は「一覧に無い（未読込の）作品」。 */
+function setProjectPolicy(aiPolicy: string | null | undefined) {
+  useProjectStore.setState({
+    projects:
+      aiPolicy === undefined ? [] : [{ id: h.projectId, aiPolicy } as Project],
+  });
+}
+
 async function renderOnBoardA() {
   const user = userEvent.setup();
   render(
@@ -186,6 +218,7 @@ async function renderOnBoardA() {
 }
 
 beforeEach(() => {
+  setProjectPolicy(NEW_PROJECT_POLICY);
   h.boards.clear();
   h.boards.set("board-a", board("board-a"));
   h.boards.set("board-b", board("board-b"));
@@ -366,5 +399,85 @@ describe("MapCanvas AI Branch — 確認中の board 切替", () => {
     expect(h.runAiBranchGeneration).not.toHaveBeenCalled();
     expect(h.createAiBranch).not.toHaveBeenCalled();
     expect(renderedNodeIds()).toEqual(["sticky:sb"]);
+  });
+});
+
+describe("MapCanvas AI Branch — 利用方針が壊れた作品と未読込の停止", () => {
+  const cards = [{ title: "NEW-STICKY", body: "{}" }];
+  const PLACEHOLDER = "アイデアを展開してください…";
+
+  it.each([
+    ["方針が壊れた作品", BROKEN_POLICY, "invalidPolicy"],
+    ["未読込の作品", undefined, "projectUnavailable"],
+  ])("%s では確認画面を開かない", async (_name, raw, reason) => {
+    const user = await renderOnBoardA();
+    act(() => setProjectPolicy(raw));
+    await user.click(await screen.findByRole("button", { name: /AI Branch/ }));
+    expect(screen.queryByPlaceholderText(PLACEHOLDER)).toBeNull();
+    expect(toast.error).toHaveBeenCalledWith(
+      i18next.t(`aiPolicy.disabledReason.${reason}`),
+    );
+    expect(h.runAiBranchGeneration).not.toHaveBeenCalled();
+  });
+
+  it("確認画面を開いた後で壊れたら生成しない", async () => {
+    h.runAiBranchGeneration.mockResolvedValue(cards);
+    const user = await renderOnBoardA();
+    await openDialogAndType(user);
+    act(() => setProjectPolicy(BROKEN_POLICY));
+    await user.click(screen.getByRole("button", { name: "生成" }));
+    expect(h.runAiBranchGeneration).not.toHaveBeenCalled();
+    expect(h.createAiBranch).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(
+      i18next.t("aiPolicy.disabledReason.invalidPolicy"),
+    );
+  });
+
+  it("生成の待ちの間に壊れたら保存せず、理由だけを出す", async () => {
+    const generation = deferred<typeof cards>();
+    h.runAiBranchGeneration.mockReturnValue(generation.promise);
+    h.createAiBranch.mockResolvedValue(newBranchResult("board-a"));
+    const user = await renderOnBoardA();
+    await openDialogAndType(user);
+    await user.click(screen.getByRole("button", { name: "生成" }));
+    await waitFor(() =>
+      expect(h.runAiBranchGeneration).toHaveBeenCalledTimes(1),
+    );
+    act(() => setProjectPolicy(BROKEN_POLICY));
+    await act(async () => {
+      generation.resolve(cards);
+    });
+    expect(h.createAiBranch).not.toHaveBeenCalled();
+    expect(vi.mocked(toast.error).mock.calls).toEqual([
+      [i18next.t("aiPolicy.disabledReason.invalidPolicy")],
+    ]);
+  });
+
+  it("送信の直前で止まった時は、失敗の文を重ねて出さない", async () => {
+    // 理由は送信側の確認が知らせる（ここでは送信側を差し替えているので 0 回）。
+    h.runAiBranchGeneration.mockRejectedValue(new AiBranchStoppedError());
+    const user = await renderOnBoardA();
+    await openDialogAndType(user);
+    await user.click(screen.getByRole("button", { name: "生成" }));
+    await waitFor(() =>
+      expect(h.runAiBranchGeneration).toHaveBeenCalledTimes(1),
+    );
+    expect(h.createAiBranch).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["新しく作る作品の既定", NEW_PROJECT_POLICY],
+    ["チャットと分析のみの作品", ASSIST_OFF_POLICY],
+    ["方針が未設定の作品", null],
+  ])("%s は今どおり保存まで進む", async (_name, raw) => {
+    setProjectPolicy(raw);
+    h.runAiBranchGeneration.mockResolvedValue(cards);
+    h.createAiBranch.mockResolvedValue(newBranchResult("board-a"));
+    const user = await renderOnBoardA();
+    await openDialogAndType(user);
+    await user.click(screen.getByRole("button", { name: "生成" }));
+    await waitFor(() => expect(h.createAiBranch).toHaveBeenCalledTimes(1));
+    expect(toast.error).not.toHaveBeenCalled();
   });
 });

@@ -14,6 +14,13 @@ vi.mock("@/features/chat/chatApi", () => ({
 vi.mock("@/features/ai-usage/recordAiUsage", () => ({
   recordAiUsage: h.recordAiUsage,
 }));
+// ここでは引き渡しだけを見る。利用方針の確認は abInlinePolicy.test.tsx。
+vi.mock("@/features/ai-policy/policyGuard", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/ai-policy/policyGuard")
+  >()),
+  isAiFeatureBlockedByPolicy: () => false,
+}));
 vi.mock("@/features/editor/beat/streamInlineAiText", () => ({
   streamInlineAiText: h.streamInlineAiText,
 }));
