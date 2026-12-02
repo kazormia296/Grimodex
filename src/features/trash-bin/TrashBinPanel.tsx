@@ -9,32 +9,15 @@ import {
 } from "./TrashBinPhysicsView";
 import { TrashBinStirButton } from "./TrashBinStirButton";
 import { PanelHeader } from "@/features/layout/PanelHeader";
-import { pruneTrashItems } from "./api";
+import { pruneExpiredTrash } from "./retention";
 import { useReducedMotion } from "@/lib/animation";
-import { useSettingsStore } from "@/features/settings/settingsStore";
 import { useConfirmDialog } from "./ConfirmDialog";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 
 // 設計書 §3.4: 文字屑 50 件 + 構造 50 件 = 物理ビュー最大 100 body
 const PHYSICS_DISPLAY_LIMIT = 100;
-// セーフティバルブ (10000 text + 500 structure ≒ 10500)
-const PRUNE_MAX_COUNT = 10_500;
-const DEFAULT_RETENTION_DAYS = 60;
-// 「無期限」を表す sentinel 値 (設定 UI でこの値を使う)。
-// pruneTrashItems の retentionDays に巨大値を渡せば実質的にスキップできる。
-const RETENTION_UNLIMITED = -1;
-const RETENTION_UNLIMITED_DAYS = 365_000; // 約 1000 年 → 実質 prune しない
 // 1 時間おきのバックグラウンド prune
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
-
-function resolveRetentionDays(): number {
-  const raw = useSettingsStore
-    .getState()
-    .getNumber("trashBin.retentionDays", DEFAULT_RETENTION_DAYS);
-  if (raw === RETENTION_UNLIMITED) return RETENTION_UNLIMITED_DAYS;
-  if (!Number.isFinite(raw) || raw <= 0) return DEFAULT_RETENTION_DAYS;
-  return raw;
-}
 
 export function TrashBinPanel() {
   const { t } = useTranslation();
@@ -56,11 +39,7 @@ export function TrashBinPanel() {
     // 起動時 prune → loadItems の順 (古い物が残ったまま表示されないように)
     void (async () => {
       try {
-        await pruneTrashItems(
-          getCurrentProjectId(),
-          resolveRetentionDays(),
-          PRUNE_MAX_COUNT,
-        );
+        await pruneExpiredTrash(getCurrentProjectId());
       } catch {
         /* prune 失敗は致命的ではない */
       }
@@ -70,11 +49,9 @@ export function TrashBinPanel() {
     // 1 時間おきのバックグラウンド prune (設計書 §3.4)
     // パネル mount 中のみ動作 — フォアグラウンド時のみという要件を満たす。
     const intervalId = setInterval(() => {
-      void pruneTrashItems(
-        getCurrentProjectId(),
-        resolveRetentionDays(),
-        PRUNE_MAX_COUNT,
-      ).then(() => loadItems(getCurrentProjectId()).catch(() => {}));
+      void pruneExpiredTrash(getCurrentProjectId()).then(() =>
+        loadItems(getCurrentProjectId()).catch(() => {}),
+      );
     }, PRUNE_INTERVAL_MS);
     return () => clearInterval(intervalId);
   }, [loadItems]);
