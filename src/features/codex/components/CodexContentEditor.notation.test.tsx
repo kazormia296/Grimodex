@@ -4,7 +4,7 @@
  * 読めない本文を上書きしないことを固定する。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { Editor, type JSONContent } from "@tiptap/core";
 import { CodexContentEditor } from "./CodexContentEditor";
 import { useSceneContentStore } from "@/features/editor/sceneContentStore";
@@ -17,7 +17,10 @@ import {
   NOTATION_DOC,
   RUBY_NODE,
   SINGLE_NOTATION_DOCS,
+  PLAIN_BODIES,
   STRING_BODIES,
+  expectedShape,
+  lineShape,
   TYPED,
   UNREADABLE_DOC,
   normalizeDoc,
@@ -299,19 +302,21 @@ describe("読めない本文の守り", () => {
     expect(savedDoc(saved.at(-1)!)).toEqual(normalizeDoc(base));
   });
 
-  it.each([
-    ["平文", "一行目の平文\n\n二行目の平文", ["一行目の平文", "二行目の平文"]],
-    ["{ で始まる壊れた JSON", "{壊れた本文", ["{壊れた本文"]],
-    ["HTML", "<p>HTML の本文</p>", ["HTML の本文"]],
-  ])(
-    "%s の本文は空にならず、打っても消えない",
-    async (_name, content, lines) => {
-      const { saved } = await open(content);
+  it.each(PLAIN_BODIES)(
+    "平文: $name は行ごとの段落で開き、打っても行と文字が残る",
+    async ({ raw, lines }) => {
+      const { saved } = await open(raw);
+      expect(lineShape(currentEditor().getJSON())).toEqual(
+        expectedShape(lines),
+      );
 
       typeAtStart();
 
-      const flat = JSON.stringify(savedDoc(saved.at(-1)!));
-      for (const line of lines) expect(flat).toContain(line);
+      expect(
+        lineShape(savedDoc(saved.at(-1)!)).map((line) =>
+          typeof line === "string" ? line : line.join(""),
+        ),
+      ).toEqual(lines);
       expect(currentEditor().isEditable).toBe(true);
     },
   );
@@ -426,6 +431,17 @@ describe("リンク", () => {
   });
 });
 
+describe("詳細欄の保存済み HTML", () => {
+  it("打っても HTML の本文は消えない", async () => {
+    const { saved } = await open("<p>HTML の本文</p><p>二段落目</p>");
+
+    typeAtStart();
+
+    expect(saved.at(-1)).toContain("HTML の本文");
+    expect(saved.at(-1)).toContain("二段落目");
+  });
+});
+
 describe("素の欄（basic）", () => {
   it("拡張、読み方、打鍵、守りは StarterKit と帰属だけのまま", async () => {
     const { saved } = await open(JSON.stringify(docOf(para("元の本文"))), {
@@ -445,14 +461,41 @@ describe("素の欄（basic）", () => {
     expect(saved.at(-1)).toContain("｜親《おや》");
   });
 
-  it.each(["平文の本文", "<p>HTML の本文</p>", "{壊れた本文"])(
-    "JSON でない %j はこれまでどおり空で開く",
-    async (content) => {
-      await open(content, { basic: true });
+  it.each(PLAIN_BODIES)(
+    "平文: $name は行ごとの段落で開き、打って開き直しても同じ",
+    async ({ raw, lines }) => {
+      const { saved } = await open(raw, { basic: true });
+      expect(lineShape(currentEditor().getJSON())).toEqual(
+        expectedShape(lines),
+      );
 
-      expect(currentEditor().state.doc.textContent).toBe("");
-      expect(currentEditor().isEditable).toBe(true);
-      expect(screen.queryByText(UNREADABLE_MESSAGE)).toBeNull();
+      typeAtStart();
+      const kept = [`${TYPED}${lines[0]}`, ...lines.slice(1)];
+      const written = saved.at(-1)!;
+      cleanup();
+      await open(written, { basic: true });
+
+      expect(
+        lineShape(currentEditor().getJSON()).map((line) =>
+          typeof line === "string" ? line : line.join(""),
+        ),
+      ).toEqual(kept);
     },
   );
+
+  it("保存済み HTML は HTML として開く", async () => {
+    await open("<p>HTML の本文</p><p>二段落目</p>", { basic: true });
+
+    expect(lineShape(currentEditor().getJSON())).toEqual(
+      expectedShape(["HTML の本文", "二段落目"]),
+    );
+  });
+
+  it("素の欄で持てない記法の HTML は、読めない扱いにして上書きしない", async () => {
+    const { saved } = await open(STRING_BODIES[2].raw, { basic: true });
+
+    expect(screen.queryByText(UNREADABLE_MESSAGE)).not.toBeNull();
+    expect(currentEditor().isEditable).toBe(false);
+    expect(saved).toEqual([]);
+  });
 });
