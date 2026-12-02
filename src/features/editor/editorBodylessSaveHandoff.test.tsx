@@ -1,0 +1,1313 @@
+// @vitest-environment happy-dom
+/**
+ * 本文を運ばない保存は項目の版を進める。保存前の版を持つ未保存の中央は版だけを引き継ぐ
+ * （要約、題、中央の題からの改名など。詳細欄の名前の保存は対象外で、中央の保存は拒まれる）。
+ * 引き継がないと以後の保存が拒まれ続け、打った文が DB に入らない。
+ * 中央は実物の拡張、native は版の一致を確かめる偽物。
+ */
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
+import type { Editor as TiptapEditor } from "@tiptap/core";
+import { getTableColumns } from "drizzle-orm";
+import { useCallback, useEffect, useRef } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const PROJECT_ID = "project-1";
+
+const h = vi.hoisted(() => ({
+  editors: [] as unknown[],
+  autoSaveDelay: 600_000,
+  row: null as null | Record<string, unknown>,
+  panelWidth: 0,
+  /** 版の照合の後、応答を返す前に待たせる（中央の本文の保存の応答待ち）。 */
+  holdReply: null as null | Promise<void>,
+  /** 次の保存を、版の照合の前（DB に届く前）で待たせる。 */
+  holdArrival: null as null | Promise<void>,
+  /** Phase の行（版は項目と別）。 */
+  phase: null as null | Record<string, unknown>,
+  /** 次の行の読込みを、呼ばれた時の行のまま待たせる。 */
+  holdRead: null as null | Promise<void>,
+  saves: [] as { fields: string[]; base: number; ok: boolean }[],
+  toasts: [] as string[],
+  /** 面ごとの、題の欄に渡る props。 */
+  titles: [] as {
+    handleTitleEditStart: () => void;
+    setTitleDraft: (value: string) => void;
+    handleTitleSave: () => Promise<void>;
+  }[],
+}));
+
+vi.mock("sonner", () => {
+  const record = (message: unknown) => {
+    h.toasts.push(String(message));
+  };
+  const toast = Object.assign(record, {
+    error: record,
+    info: record,
+    warning: record,
+    success: record,
+    message: record,
+    loading: record,
+    custom: () => {},
+    dismiss: () => {},
+  });
+  return { toast, Toaster: () => null };
+});
+
+vi.mock("@tiptap/react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@tiptap/react")>();
+  const { useEffect } = await import("react");
+  return {
+    ...actual,
+    useEditor: (config: Record<string, unknown>, deps?: unknown[]) => {
+      const editor = actual.useEditor(config as never, deps as never);
+      useEffect(() => {
+        if (editor && !h.editors.includes(editor)) h.editors.push(editor);
+      }, [editor]);
+      return editor;
+    },
+  };
+});
+
+vi.mock(
+  "@/features/settings/hooks/useEditorSettings",
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
+        typeof import("@/features/settings/hooks/useEditorSettings")
+      >();
+    return {
+      ...actual,
+      useEditorSettings: () => ({
+        ...actual.useEditorSettings(),
+        autoSaveDelay: h.autoSaveDelay,
+        verticalMode: false,
+      }),
+    };
+  },
+);
+
+vi.mock("@/features/revision/api", () => ({
+  createRevision: vi.fn(() => Promise.resolve(null)),
+  pruneRevisions: vi.fn(() => Promise.resolve()),
+}));
+vi.mock("@/features/license/useLicenseEditableSync", () => ({
+  useLicenseEditableSync: (
+    editor: TiptapEditor | null,
+    forceReadOnly = false,
+  ) => {
+    editor?.setEditable(!forceReadOnly, false);
+  },
+}));
+vi.mock("@/runtime/workspaceViewportContext", () => ({
+  useWorkspaceViewportProfile: () => "wide",
+}));
+vi.mock("@/features/editor/useEditorViewReady", () => ({
+  useEditorViewReady: (editor: TiptapEditor | null) => Boolean(editor),
+}));
+vi.mock("@/features/editor/isEditorViewReady", () => ({
+  isEditorViewReady: (editor: TiptapEditor | null) =>
+    Boolean(editor && !editor.isDestroyed),
+}));
+vi.mock("@/features/editor/useBeatDragDrop", () => ({
+  useBeatDragDrop: () => ({
+    sensors: [],
+    collisionDetection: vi.fn(),
+    draggingBeat: null,
+    onDragStart: vi.fn(),
+    onDragEnd: vi.fn(),
+  }),
+}));
+vi.mock("@/features/editor/reorder/useParagraphReorderOverlay", () => ({
+  useParagraphReorderOverlay: () => ({
+    open: false,
+    closeOverlay: vi.fn(),
+    toggleOverlay: vi.fn(),
+    units: [],
+    order: [],
+    setOrder: vi.fn(),
+    granularity: "paragraph",
+    setGranularity: vi.fn(),
+    loading: false,
+    errorMessage: null,
+    canConfirm: false,
+    confirm: vi.fn(),
+  }),
+}));
+vi.mock("@/features/trash-bin/useDropTarget", async () => {
+  const { createRef } = await import("react");
+  return { useDropTarget: () => createRef<HTMLDivElement>() };
+});
+vi.mock("@/features/editor/useRequestedEditorFocus", () => ({
+  useRequestedEditorFocus: vi.fn(),
+}));
+vi.mock("@/features/editor/useGhostPreview", () => ({
+  useGhostPreview: vi.fn(),
+}));
+vi.mock("@/features/editor/useCodexHighlight", () => ({
+  useCodexHighlight: vi.fn(),
+}));
+vi.mock("@/features/attribution/useAttribution", () => ({
+  useAttribution: vi.fn(),
+}));
+vi.mock("@/features/editor/useCursorOverlay", () => ({
+  useCursorOverlay: vi.fn(),
+}));
+vi.mock("@/features/editor/useImeDiagnostics", () => ({
+  useImeDiagnostics: vi.fn(),
+}));
+vi.mock("@/features/editor/useCharacterFade", () => ({
+  useCharacterFade: vi.fn(),
+}));
+vi.mock("@/features/editor/useTateChuYoko", () => ({
+  useTateChuYoko: vi.fn(),
+}));
+vi.mock("@/features/editor/useShowInvisibles", () => ({
+  useShowInvisibles: vi.fn(),
+}));
+vi.mock("@/features/editor/codexCompletion/useCodexCompletion", () => ({
+  useCodexCompletion: vi.fn(),
+}));
+vi.mock("@/features/editor/useFocusMode", () => ({ useFocusMode: vi.fn() }));
+vi.mock("@/features/editor/useTypewriterScroll", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/editor/useTypewriterScroll")
+  >()),
+  useTypewriterScroll: vi.fn(),
+}));
+vi.mock("@/features/lint/useLinter", () => ({ useLinter: vi.fn() }));
+vi.mock("@/features/editor/useTrashBinCapture", () => ({
+  useTrashBinCapture: vi.fn(),
+}));
+vi.mock("@/features/editor/useEditorKeyboard", () => ({
+  useEditorKeyboard: vi.fn(),
+}));
+vi.mock("@/features/editor/useLinearInlineAi", () => ({
+  useLinearInlineAi: () => ({
+    generate: vi.fn(),
+    accept: vi.fn(),
+    rejectOrAbort: vi.fn(),
+    retry: vi.fn(),
+    paletteOpen: false,
+    palettePreselect: null,
+    closePalette: vi.fn(),
+    submitPalette: vi.fn(),
+    toolbarVisible: false,
+  }),
+}));
+vi.mock("@/features/editor/Toolbar", () => ({ Toolbar: () => null }));
+vi.mock("@/features/editor/EditorPaneRibbon", () => ({
+  EditorPaneRibbon: () => null,
+}));
+vi.mock("@/features/editor/EditorPaneViewport", () => ({
+  EditorPaneViewport: (props: { contentAreaProps: unknown }) => {
+    h.titles.push(props.contentAreaProps as (typeof h.titles)[number]);
+    return <div />;
+  },
+}));
+vi.mock("@/features/editor/EditorPaneStatusBar", () => ({
+  EditorPaneStatusBar: ({
+    isDirty,
+    isSaving,
+  }: {
+    isDirty: boolean;
+    isSaving: boolean;
+  }) => (
+    <div data-testid="status">
+      {isSaving ? "saving" : isDirty ? "unsaved" : "saved"}
+    </div>
+  ),
+}));
+vi.mock("@/features/editor/EditorPaneOverlays", () => ({
+  EditorPaneOverlays: () => null,
+}));
+vi.mock("@/features/editor/PhoneSceneMetaSheet", () => ({
+  PhoneSceneMetaSheet: () => null,
+}));
+vi.mock("@/features/editor/SceneMetaPanel", () => ({
+  SceneMetaPanel: () => null,
+}));
+vi.mock("@/features/editor/EditorContentSkeleton", () => ({
+  EditorContentSkeleton: () => null,
+}));
+vi.mock("@/features/editor/inlineAi/InlineAIToolbar", () => ({
+  InlineAIToolbar: () => null,
+}));
+vi.mock("@/features/editor/inlineAi/InlineAIPalette", () => ({
+  InlineAIPalette: () => null,
+}));
+vi.mock("@/features/editor/CodexPopover", () => ({ CodexPopover: () => null }));
+vi.mock("@/features/codex/components/DetailTabs", () => ({
+  DetailTabs: () => null,
+}));
+vi.mock("@/features/codex/components/DetailsSection", () => ({
+  DetailsSection: () => null,
+}));
+vi.mock("@/features/codex/components/TagSelector", () => ({
+  TagSelector: () => null,
+}));
+vi.mock("@/features/codex/components/TagsChip", () => ({
+  TagsChip: () => null,
+}));
+
+vi.mock("@/features/codex/CodexCandidatesReport", () => ({
+  CodexCandidatesReport: () => null,
+}));
+
+class StubResizeObserver {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
+vi.stubGlobal("ResizeObserver", StubResizeObserver);
+
+import { EditorPane } from "./EditorPane";
+import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
+import {
+  createEditorInstanceId,
+  type DocumentKey,
+} from "./document/documentKey";
+import type { LoadedEditorBinding } from "./document/types";
+import {
+  _resetRetainedEditorRecoveryDraftsForTests,
+  announcePersistedBinding,
+  registerPersistedBindingHandler,
+  saveScene,
+  unregisterPersistedBindingHandler,
+} from "./editorSaveRegistry";
+import { useEditorSessionStore } from "./editorSessionStore";
+import { useSceneContentStore } from "./sceneContentStore";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { CodexDetailContent } from "@/features/codex/components/CodexDetailContent";
+import { SnippetDetailContent } from "@/features/snippets/SnippetDetailContent";
+import { useRenamePropagationStore } from "@/features/codex/rename/renamePropagationStore";
+import { DraftTextField } from "@/features/chronicle/ChronicleInspector";
+import { uiUpdateEvent } from "@/features/agent-writes/event";
+import type { EventRow } from "@/features/chronicle/api";
+import { useCodexStore } from "@/features/codex/codexStore";
+import { DetailsTab } from "@/features/codex/components/DetailsTab";
+import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
+import type { CodexEntryPhase } from "@/features/codex/phaseApi";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import { useTreeStore } from "@/features/tree/treeStore";
+import type { CodexEntry } from "@/features/codex/api";
+import { useSnippetStore } from "@/features/snippets/snippetStore";
+import type { Snippet } from "@/features/snippets/api";
+import { useProjectStore } from "@/features/project/projectStore";
+import { codexEntries, codexEntryPhases, events, snippets } from "@/db/schema";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
+
+type Kind = "codex" | "snippet" | "event";
+
+const pmDoc = (text: string) =>
+  JSON.stringify({
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+  });
+
+function bodyText(kind: Kind): string {
+  const raw = h.row![kind === "event" ? "detail" : "content"] as string;
+  if (kind === "snippet") return raw.replace(/<[^>]+>/g, "");
+  const walk = (n: { text?: string; content?: unknown[] }): string =>
+    n.text ?? (n.content ?? []).map((c) => walk(c as never)).join("");
+  return walk(JSON.parse(raw));
+}
+
+function installBridge(kind: Kind) {
+  const table =
+    kind === "codex" ? codexEntries : kind === "snippet" ? snippets : events;
+  const tableName =
+    kind === "codex"
+      ? "codex_entries"
+      : kind === "snippet"
+        ? "snippets"
+        : "events";
+  const command =
+    kind === "codex"
+      ? /^codex_update$/
+      : kind === "snippet"
+        ? /^snippet_update$/
+        : /^(agent_)?event_update$/;
+  const rowsNow = () => {
+    const row: Record<string, unknown> = {};
+    for (const [key, column] of Object.entries(getTableColumns(table))) {
+      row[column.name] = key in h.row! ? h.row![key] : null;
+    }
+    return { ok: true, value: { rows: [row] } };
+  };
+  (window as unknown as { grimodex: unknown }).grimodex = {
+    shell: "electron",
+    emit: async () => {},
+    listen: async () => () => {},
+    invoke: async (
+      cmd: string,
+      args?: { sql?: string; payload?: Record<string, unknown> },
+    ) => {
+      if (cmd === "db_execute") {
+        // 行は列の順で読まれるので、1 列だけの問合せには 1 列で返す。
+        if (/^select "project_id" from "codex_entries"/.test(args?.sql ?? "")) {
+          return {
+            ok: true,
+            value: { rows: [{ project_id: PROJECT_ID }] },
+          };
+        }
+        if (h.phase && /from "codex_entry_phases"/.test(args?.sql ?? "")) {
+          const row: Record<string, unknown> = {};
+          for (const [key, column] of Object.entries(
+            getTableColumns(codexEntryPhases),
+          )) {
+            row[column.name] = h.phase[key] ?? null;
+          }
+          return { ok: true, value: { rows: [row] } };
+        }
+        if (!new RegExp(`from "${tableName}"`).test(args?.sql ?? "")) {
+          return { ok: true, value: { rows: [] } };
+        }
+        const reply = rowsNow();
+        const gate = h.holdRead;
+        h.holdRead = null;
+        if (gate) await gate;
+        return reply;
+      }
+      if (cmd === "timelapse_append_batch") {
+        return { ok: true, value: { tailSequence: 1 } };
+      }
+      if (
+        cmd === "codex_mutate" &&
+        args!.payload!.operation === "phase.update"
+      ) {
+        const payload = args!.payload!;
+        const base = Number(payload.baseVersion);
+        const version = Number(h.phase!.version);
+        const fields = ["summaryOverride", "contentOverride"].filter(
+          (k) => payload[k] !== undefined,
+        );
+        const ok = base === version;
+        h.saves.push({ fields, base, ok });
+        if (!ok) return { ok: false, error: "PHASE_VERSION_CONFLICT" };
+        const next: Record<string, unknown> = {
+          ...h.phase,
+          version: version + 1,
+        };
+        for (const key of fields) next[key] = payload[key];
+        h.phase = next;
+        return { ok: true, value: null };
+      }
+      if (command.test(cmd)) {
+        const payload = args!.payload!;
+        const arrival = h.holdArrival;
+        h.holdArrival = null;
+        if (arrival) await arrival;
+        const base = Number(payload.baseVersion);
+        const version = Number(h.row!.version);
+        const fields = ["name", "title", "summary", "content", "detail"].filter(
+          (k) => payload[k] !== undefined,
+        );
+        const ok = base === version;
+        h.saves.push({ fields, base, ok });
+        if (ok) {
+          const next: Record<string, unknown> = {
+            ...h.row,
+            version: version + 1,
+          };
+          for (const key of fields) next[key] = payload[key];
+          h.row = next;
+        }
+        const gate = h.holdReply;
+        h.holdReply = null;
+        if (gate) await gate;
+        if (!ok) {
+          return {
+            ok: false,
+            error: `version conflict: expected ${base} but database has ${version}`,
+          };
+        }
+        return {
+          ok: true,
+          value: {
+            entityId: h.row!.id,
+            version: version + 1,
+            changeEventUid: `ev-${version}`,
+            maintenanceTransactionId: `tx-${version}`,
+            undoJournalId: `undo-${version}`,
+          },
+        };
+      }
+      return { ok: true, value: null };
+    },
+  };
+}
+
+const panelOrigin = createEditorInstanceId("test-panel");
+
+/**
+ * ChroniclePanel の版の持ち方と通知の写し（送り手は ChroniclePanel.test で見る）。
+ * 中央の保存の版は、保存が返った後に知る（実物は再読込み、ここでは通知）。
+ * 偽の host なので、実物が版を得る再読込みの経路（uiUpdateEvent が年表の revision を進め、
+ * ChroniclePanel が読み直す）は通らない。その経路は ChroniclePanel.test で見る。
+ */
+function EventHost({ id }: { id: string }) {
+  const row = h.row as unknown as EventRow;
+  const versionRef = useRef(row.version);
+  useEffect(() => {
+    const instance = createEditorInstanceId("test-panel-version");
+    const handler = (binding: LoadedEditorBinding) => {
+      versionRef.current = (binding as { loadedVersion: number }).loadedVersion;
+    };
+    const key = { kind: "chronicle-event" as const, id };
+    registerPersistedBindingHandler(key, instance, handler);
+    return () => unregisterPersistedBindingHandler(key, instance, handler);
+  }, [id]);
+  const patchTitle = useCallback(
+    async (title: string) => {
+      const baseVersion = versionRef.current;
+      const result = await uiUpdateEvent(
+        { eventId: id, baseVersion, title },
+        { suppressDocumentNotification: true },
+      );
+      versionRef.current = result.version;
+      announcePersistedBinding(
+        { kind: "chronicle-event", id },
+        panelOrigin,
+        { kind: "chronicle-event", id, loadedVersion: result.version },
+        undefined,
+        undefined,
+        baseVersion,
+      );
+    },
+    [id],
+  );
+  return (
+    <DraftTextField
+      value={row.title}
+      documentKey={{ kind: "chronicle-event", id }}
+      onCommit={patchTitle}
+      className="x"
+    />
+  );
+}
+
+function SnippetHost({ id }: { id: string }) {
+  const snippet = useSnippetStore((s) => s.entries.find((e) => e.id === id));
+  const update = useSnippetStore((s) => s.update);
+  const onSave = useCallback(
+    (
+      i: string,
+      data: Partial<{ title: string; content: string }>,
+      options: { baseVersion: number },
+    ) => update(i, data, options),
+    [update],
+  );
+  return snippet ? (
+    <SnippetDetailContent
+      key={snippet.id}
+      snippet={snippet}
+      onSave={onSave}
+      onDelete={() => {}}
+    />
+  ) : null;
+}
+
+function CodexHost() {
+  const entry = useCodexStore((s) => s.selectedEntry);
+  return entry ? (
+    <CodexDetailContent key={entry.id} entry={entry} onDelete={() => {}} />
+  ) : null;
+}
+
+const sleep = (ms: number) =>
+  act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  });
+
+/** 試験が途中で失敗しても、待たせた応答を残さない（後の試験を巻き込む）。 */
+const opens: (() => void)[] = [];
+
+function gate() {
+  let open!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  opens.push(open);
+  return { promise, open };
+}
+
+let counter = 0;
+
+function seed(kind: Kind) {
+  counter += 1;
+  const id = `${kind}-${counter}`;
+  h.editors.length = 0;
+  h.titles.length = 0;
+  h.saves.length = 0;
+  h.holdRead = null;
+  h.holdReply = null;
+  h.holdArrival = null;
+  h.phase = null;
+  const common = {
+    id,
+    projectId: PROJECT_ID,
+    version: 0,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+  const row: Record<string, unknown> =
+    kind === "event"
+      ? { ...common, title: "E", detail: pmDoc("start."), ordinal: "a0" }
+      : kind === "codex"
+        ? {
+            ...common,
+            type: "character",
+            name: "N",
+            summary: "",
+            content: pmDoc("start."),
+            aliases: "[]",
+            excludedAliases: "[]",
+            contextMode: "mentioned",
+            childrenBudget: "compact",
+          }
+        : { ...common, title: "S", content: "<p>start.</p>", usageCount: 0 };
+  h.row = row;
+  publishCurrentProjectId(PROJECT_ID);
+  setCurrentWorkspaceIdentity({ path: "/test.gdx", openRevision: 1 });
+  useEditorSessionStore.getState().resetForProject();
+  useSceneContentStore.getState().resetForProject();
+  useProjectStore.setState({ currentProjectId: PROJECT_ID });
+  if (kind === "codex") {
+    useCodexStore.setState({
+      entries: [row as unknown as CodexEntry],
+      selectedEntry: row as unknown as CodexEntry,
+    });
+  } else if (kind === "snippet") {
+    useSnippetStore.setState({ entries: [row as unknown as Snippet] });
+  }
+  installBridge(kind);
+  const key: DocumentKey =
+    kind === "codex"
+      ? { kind: "codex", id, phaseId: null }
+      : kind === "snippet"
+        ? { kind: "snippet", id }
+        : { kind: "chronicle-event", id };
+  return { kind, id, key };
+}
+
+type Doc = ReturnType<typeof seed>;
+
+async function editorAfter(before: number, expected: string | null) {
+  await waitFor(
+    () => {
+      const e = h.editors[before] as TiptapEditor | undefined;
+      expect(e?.isEditable).toBe(true);
+      if (expected !== null) expect(e!.state.doc.textContent).toBe(expected);
+    },
+    { timeout: 10_000 },
+  );
+  await sleep(80);
+  return h.editors[before] as TiptapEditor;
+}
+
+const pane = (d: Doc, groupIndex: 0 | 1 = 0) => (
+  <EditorPane
+    nodeId={d.id}
+    contentType={d.kind === "event" ? "chronicle_event" : d.kind}
+    groupIndex={groupIndex}
+    onFocus={() => {}}
+  />
+);
+
+async function openTab(d: Doc, groupIndex: 0 | 1 = 0) {
+  const before = h.editors.length;
+  render(pane(d, groupIndex));
+  return editorAfter(before, bodyText(d.kind));
+}
+
+async function openDetail(d: Doc) {
+  const before = h.editors.length;
+  const view = render(
+    d.kind === "codex" ? (
+      <CodexHost />
+    ) : d.kind === "snippet" ? (
+      <SnippetHost id={d.id} />
+    ) : (
+      <EventHost id={d.id} />
+    ),
+  );
+  const editor =
+    d.kind === "event"
+      ? undefined
+      : await editorAfter(before, bodyText(d.kind));
+  return { view, editor };
+}
+
+type Detail = Awaited<ReturnType<typeof openDetail>>;
+
+async function type(editor: TiptapEditor, text: string) {
+  act(() => {
+    editor.view.dom.dispatchEvent(new FocusEvent("focus"));
+  });
+  act(() => {
+    editor.commands.insertContentAt(editor.state.doc.content.size - 1, text);
+  });
+  await sleep(60);
+}
+
+/** 詳細欄の本文を運ばない保存を起こす。 */
+function changeField(d: Doc, detail: Detail, value: string, shown?: string) {
+  const el =
+    d.kind === "codex"
+      ? detail.view.getByTestId("codex-detail-summary")
+      : detail.view.getByDisplayValue(
+          shown ?? (d.kind === "snippet" ? "S" : "E"),
+        );
+  act(() => {
+    fireEvent.change(el, { target: { value } });
+  });
+}
+const field = (d: Doc) =>
+  h.row![d.kind === "codex" ? "summary" : "title"] as string;
+
+const waitField = (d: Doc, value: string) =>
+  waitFor(() => expect(field(d)).toBe(value), { timeout: 8_000 });
+
+/** 実物の欄の離脱（handleNameBlur）で改名する。 */
+async function renameByBlur(detail: Detail, name: string) {
+  const el = detail.view.getByTestId("codex-detail-name");
+  act(() => {
+    fireEvent.focus(el);
+    fireEvent.change(el, { target: { value: name } });
+  });
+  await act(async () => {
+    fireEvent.blur(el);
+  });
+  await waitFor(() => expect(h.row!.name).toBe(name));
+}
+
+/** 詳細欄の欄に今入っている値。 */
+function shownField(d: Doc, detail: Detail, value: string) {
+  return d.kind === "codex"
+    ? (detail.view.getByTestId("codex-detail-summary") as HTMLTextAreaElement)
+        .value
+    : (detail.view.getByDisplayValue(value) as HTMLInputElement).value;
+}
+
+/** 中央の保存を始める。応答や到着を待たせている間は done が false のまま。 */
+function startSave(d: Doc) {
+  const state = { done: false, failed: false, finished: Promise.resolve() };
+  act(() => {
+    state.finished = saveScene(d.id)
+      .catch(() => {
+        state.failed = true;
+      })
+      .then(() => {
+        state.done = true;
+      });
+  });
+  return state;
+}
+
+/** 本文を運ぶ保存の欄の名前。 */
+const bodyField = (kind: Kind) => (kind === "event" ? "detail" : "content");
+
+async function save(d: Doc) {
+  let failed = false;
+  await act(async () => {
+    await saveScene(d.id).catch(() => {
+      failed = true;
+    });
+  });
+  return !failed;
+}
+
+/** 同じ文書の通知を覗く（最後の引数が「本文を運ばない保存」の保存前の版）。 */
+function watch(key: DocumentKey) {
+  const seen: { to: number; from: number | undefined }[] = [];
+  const handler = (
+    binding: LoadedEditorBinding,
+    _content?: object,
+    _context?: unknown,
+    from?: number,
+  ) => {
+    seen.push({
+      to: (binding as { loadedVersion: number }).loadedVersion,
+      from,
+    });
+  };
+  const instance = createEditorInstanceId("test-watch");
+  registerPersistedBindingHandler(key, instance, handler);
+  return {
+    seen,
+    stop: () => unregisterPersistedBindingHandler(key, instance, handler),
+  };
+}
+
+afterEach(async () => {
+  opens.splice(0).forEach((open) => open());
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  discardAllAutoSaves();
+  cleanup();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  _resetDocumentSaveCoordinatorForTests();
+  _resetRetainedEditorRecoveryDraftsForTests();
+  useExternalWriteStore.setState({ conflicts: [] });
+  useRenamePropagationStore.getState().close();
+});
+
+const KINDS: Kind[] = ["codex", "snippet", "event"];
+
+describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, () => {
+  it.each(KINDS)(
+    "%s: 中央が未保存の時に詳細欄の保存が入っても、中央の次の保存が通る",
+    async (kind) => {
+      const d = seed(kind);
+      const tab = await openTab(d);
+      const detail = await openDetail(d);
+      await type(tab, "[T1]");
+      changeField(d, detail, "meta");
+      await waitField(d, "meta");
+      await sleep(60);
+      // 版だけの引継ぎ。本文と未保存の印は変えない。
+      expect(tab.state.doc.textContent).toContain("[T1]");
+      expect(useEditorSessionStore.getState().isDocumentDirty(d.key)).toBe(
+        true,
+      );
+      expect(await save(d)).toBe(true);
+      expect(bodyText(kind)).toBe("start.[T1]");
+      expect(field(d)).toBe("meta");
+    },
+  );
+
+  it("codex: 詳細欄の名前の保存は版を引き継がない（拒まれた中央の文は画面に残る）", async () => {
+    const d = seed("codex");
+    const tab = await openTab(d);
+    const detail = await openDetail(d);
+    await type(tab, "[T1]");
+    await renameByBlur(detail, "N2");
+    await sleep(60);
+    expect(await save(d)).toBe(false);
+    expect(bodyText("codex")).toBe("start.");
+    expect(tab.state.doc.textContent).toBe("start.[T1]");
+  });
+
+  // 名前の保存に版を引き継がせると、波及の前の保存で中央が通って出現が見つかる。詳細欄の
+  // 本文欄はこの保存の対象外で、その自動保存（2 秒）より早く適用すると、打った文が適用後の
+  // 本文に置き換わって消える。ここは旧名が中央の未保存の文だけにある場合を見る：中央の
+  // 保存が拒まれて旧名が DB に入らず、適用の画面が出ないので、適用は走らない。
+  it("codex: 中央が一度も保存できていない改名では、波及の適用が出ず、詳細欄の文が残る", async () => {
+    const d = seed("codex");
+    const tab = await openTab(d);
+    const detail = await openDetail(d);
+    await type(tab, " Alice [T1]");
+    await type(detail.editor!, "[D]");
+    h.row = { ...h.row, name: "Alice" };
+    useCodexStore.setState({
+      entries: [h.row as unknown as CodexEntry],
+      selectedEntry: h.row as unknown as CodexEntry,
+    });
+    await renameByBlur(detail, "Bobby");
+    await sleep(900);
+    expect(useRenamePropagationStore.getState().pending).toBeNull();
+    // 波及の前の保存は走った（中央は版が古く拒まれた）。
+    expect(h.saves).toContainEqual({ fields: ["content"], base: 0, ok: false });
+    await sleep(2_600);
+    expect(bodyText("codex")).toContain("[T1][D]");
+  });
+
+  it.each(["codex", "snippet"] as Kind[])(
+    "%s: 中央が先に保存した後の、詳細欄の本文を運ばない保存が通る",
+    async (kind) => {
+      const d = seed(kind);
+      const tab = await openTab(d);
+      const detail = await openDetail(d);
+      // 詳細欄に下書きがある間に、中央が保存する。
+      changeField(d, detail, "meta");
+      await type(tab, "[T1]");
+      expect(await save(d)).toBe(true);
+      await waitField(d, "meta");
+      expect(bodyText(kind)).toBe("start.[T1]");
+      expect(h.saves.every((s) => s.ok)).toBe(true);
+    },
+  );
+
+  it.each(KINDS)(
+    "%s: 中央の保存の応答待ちに詳細欄が保存しても、文は残り次の保存が通る",
+    async (kind) => {
+      const d = seed(kind);
+      const tab = await openTab(d);
+      const detail = await openDetail(d);
+      await type(tab, "[T1]");
+      changeField(d, detail, "meta");
+      await waitField(d, "meta");
+      await sleep(60);
+      // 中央の保存を版の照合の後で待たせ、その間に詳細欄がもう 1 度保存する。
+      const reply = gate();
+      h.holdReply = reply.promise;
+      const central = startSave(d);
+      await waitFor(() => expect(h.saves).toHaveLength(2));
+      // 待たせたのは中央の本文の保存。
+      expect(h.holdReply).toBeNull();
+      expect(h.saves[1]!.fields).toEqual([bodyField(kind)]);
+      changeField(d, detail, "meta2", "meta");
+      await waitFor(() => expect(h.saves).toHaveLength(3), { timeout: 8_000 });
+      // 詳細欄はまだ中央の版を知らないので 1 回拒まれる。
+      expect(h.saves[2]!.ok).toBe(false);
+      expect(central.done).toBe(false);
+      await act(async () => {
+        reply.open();
+        await central.finished;
+      });
+      await sleep(80);
+      expect(bodyText(kind)).toBe("start.[T1]");
+      await type(tab, "[T2]");
+      expect(await save(d)).toBe(true);
+      expect(bodyText(kind)).toBe("start.[T1][T2]");
+      changeField(d, detail, "meta3", "meta2");
+      await waitField(d, "meta3");
+      // 拒否は通知だけで、衝突の帯は積まない（自動保存は止まらない）。
+      expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    },
+  );
+
+  it.each(KINDS)(
+    "%s: 詳細欄の通知が中央の拒否より先に届いても、次の保存が通る",
+    async (kind) => {
+      const d = seed(kind);
+      const tab = await openTab(d);
+      const detail = await openDetail(d);
+      await type(tab, "[T1]");
+      const detailReply = gate();
+      h.holdReply = detailReply.promise;
+      const peer = watch(d.key);
+      changeField(d, detail, "meta");
+      await waitFor(() => expect(h.saves).toHaveLength(1), { timeout: 8_000 });
+      expect(h.holdReply).toBeNull();
+      const tabReply = gate();
+      h.holdReply = tabReply.promise;
+      const central = startSave(d);
+      await waitFor(() => expect(h.saves).toHaveLength(2));
+      // 詳細欄の通知はまだ出ていない。2 つ目の hold は中央の本文の保存が取った。
+      expect(h.holdReply).toBeNull();
+      expect(h.saves[1]!.fields).toEqual([bodyField(kind)]);
+      expect(peer.seen).toEqual([]);
+      await act(async () => {
+        detailReply.open();
+      });
+      await sleep(80);
+      // 詳細欄の通知が届いた時、中央はまだ応答待ち。
+      expect(peer.seen).toEqual([{ to: 1, from: 0 }]);
+      expect(central.done).toBe(false);
+      peer.stop();
+      await act(async () => {
+        tabReply.open();
+        await central.finished;
+      });
+      expect(central.failed).toBe(true);
+      expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+      expect(tab.state.doc.textContent).toBe("start.[T1]");
+      expect(await save(d)).toBe(true);
+      expect(bodyText(kind)).toBe("start.[T1]");
+      expect(field(d)).toBe("meta");
+    },
+  );
+
+  it.each(KINDS)(
+    "%s: 詳細欄の保存の応答待ちに中央が保存して拒まれても、次の保存が通る",
+    async (kind) => {
+      const d = seed(kind);
+      const tab = await openTab(d);
+      const detail = await openDetail(d);
+      await type(tab, "[T1]");
+      const reply = gate();
+      h.holdReply = reply.promise;
+      const peer = watch(d.key);
+      changeField(d, detail, "meta");
+      await waitFor(() => expect(h.saves).toHaveLength(1), { timeout: 8_000 });
+      expect(h.holdReply).toBeNull();
+      // DB は先に進んでいる。中央の保存は 1 回だけ拒まれる。
+      h.toasts.length = 0;
+      expect(await save(d)).toBe(false);
+      // 拒まれた時、詳細欄はまだ応答待ち（通知が出ていない）。
+      expect(h.saves[1]).toMatchObject({
+        fields: [bodyField(kind)],
+        ok: false,
+      });
+      expect(peer.seen).toEqual([]);
+      expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+      // 拒否は今までと同じ通知だけ（年表は保存の失敗を呼び手に返すだけ）。
+      expect(h.toasts).toHaveLength(kind === "event" ? 0 : 1);
+      await act(async () => {
+        reply.open();
+      });
+      await sleep(80);
+      expect(peer.seen).toEqual([{ to: 1, from: 0 }]);
+      peer.stop();
+      expect(tab.state.doc.textContent).toBe("start.[T1]");
+      expect(await save(d)).toBe(true);
+      expect(bodyText(kind)).toBe("start.[T1]");
+      expect(field(d)).toBe("meta");
+    },
+  );
+
+  it.each(KINDS)(
+    "%s: 中央の保存が DB に届く前に詳細欄の保存が届いても、次の保存が通る",
+    async (kind) => {
+      const d = seed(kind);
+      const tab = await openTab(d);
+      const detail = await openDetail(d);
+      await type(tab, "[T1]");
+      const arrival = gate();
+      h.holdArrival = arrival.promise;
+      const central = startSave(d);
+      await waitFor(() => expect(h.holdArrival).toBeNull());
+      changeField(d, detail, "meta");
+      await waitField(d, "meta");
+      await sleep(60);
+      // 詳細欄の保存が通った時、中央の保存は DB に届いていない。
+      expect(central.done).toBe(false);
+      expect(h.saves.map((x) => x.fields)).not.toContainEqual([
+        bodyField(kind),
+      ]);
+      expect(h.saves).toHaveLength(1);
+      await act(async () => {
+        arrival.open();
+        await central.finished;
+      });
+      expect(h.saves[1]!.fields).toEqual([bodyField(kind)]);
+      // 中央の拒否はこの 1 回だけ。
+      expect(central.failed).toBe(true);
+      expect(h.saves.map((x) => x.ok)).toEqual([true, false]);
+      expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+      expect(tab.state.doc.textContent).toBe("start.[T1]");
+      expect(await save(d)).toBe(true);
+      expect(bodyText(kind)).toBe("start.[T1]");
+      expect(field(d)).toBe("meta");
+    },
+  );
+
+  it.each(KINDS)(
+    "%s: 詳細欄の保存が 1 回拒まれても、打った値が欄に残り、次の保存が通る",
+    async (kind) => {
+      const d = seed(kind);
+      const tab = await openTab(d);
+      const detail = await openDetail(d);
+      await type(tab, "[T1]");
+      const reply = gate();
+      h.holdReply = reply.promise;
+      const central = startSave(d);
+      await waitFor(() => expect(h.saves).toHaveLength(1));
+      expect(h.holdReply).toBeNull();
+      expect(h.saves[0]!.fields).toEqual([bodyField(kind)]);
+      changeField(d, detail, "meta");
+      await waitFor(() => expect(h.saves).toHaveLength(2), { timeout: 8_000 });
+      expect(h.saves[1]!.ok).toBe(false);
+      expect(central.done).toBe(false);
+      await act(async () => {
+        reply.open();
+        await central.finished;
+      });
+      await sleep(80);
+      expect(shownField(d, detail, "meta")).toBe("meta");
+      expect(field(d)).not.toBe("meta");
+      // 打ち直さずに、次の保存（切替や終了の flush）を起こす。中央に残る予約の
+      // 再保存（本文は DB と同じ）が同じ flush に並ぶと、そちらは拒まれ得る。
+      await act(async () => {
+        await flushAllAutoSaves().catch(() => {});
+      });
+      await sleep(80);
+      expect(field(d)).toBe("meta");
+      expect(shownField(d, detail, "meta")).toBe("meta");
+      await type(tab, "[T2]");
+      expect(await save(d)).toBe(true);
+      expect(bodyText(kind)).toBe("start.[T1][T2]");
+      expect(field(d)).toBe("meta");
+    },
+  );
+
+  it.each(KINDS)(
+    "%s: 分割の 2 面がどちらも未保存なら、両方が版を引き継ぐ",
+    async (kind) => {
+      const d = seed(kind);
+      const left = await openTab(d, 0);
+      const right = await openTab(d, 1);
+      const detail = await openDetail(d);
+      await type(left, "[L]");
+      await sleep(80);
+      await type(right, "[R]");
+      await sleep(80);
+      changeField(d, detail, "meta");
+      await waitField(d, "meta");
+      await sleep(60);
+      await save(d);
+      // 2 面とも詳細欄の保存の後の版で保存する。片方が先に通った後の 2 面の衝突は、
+      // 詳細欄の保存が無い時の分割と同じで、この直しの外。
+      expect(h.saves.slice(1)).toEqual([
+        expect.objectContaining({ base: 1, ok: true }),
+        expect.objectContaining({ base: 1, ok: false }),
+      ]);
+      expect(bodyText(kind)).toContain("[L]");
+      expect(right.state.doc.textContent).toContain("[R]");
+      expect(field(d)).toBe("meta");
+    },
+  );
+
+  it.each(KINDS)(
+    "%s: 中央の題の保存は、分割の未保存の相手にも版を引き継ぐ",
+    async (kind) => {
+      const d = seed(kind);
+      await openTab(d, 0);
+      await sleep(60);
+      const leftTitle = () => h.titles.at(-1)!;
+      const leftProps = leftTitle();
+      const right = await openTab(d, 1);
+      await type(right, "[R]");
+      act(() => {
+        leftProps.handleTitleEditStart();
+      });
+      act(() => {
+        leftProps.setTitleDraft("meta");
+      });
+      await act(async () => {
+        await leftProps.handleTitleSave();
+      });
+      const titleKey = kind === "codex" ? "name" : "title";
+      expect(h.row![titleKey]).toBe("meta");
+      expect(await save(d)).toBe(true);
+      expect(bodyText(kind)).toBe("start.[R]");
+    },
+  );
+
+  it.each(KINDS)(
+    "%s: 本文を書いた保存の通知では、未保存の中央の版を進めない",
+    async (kind) => {
+      const d = seed(kind);
+      const tab = await openTab(d);
+      await type(tab, "[T1]");
+      const bodyKey = kind === "event" ? "detail" : "content";
+      h.row = {
+        ...h.row,
+        [bodyKey]: kind === "snippet" ? "<p>peer.</p>" : pmDoc("peer."),
+        version: 1,
+      };
+      act(() => {
+        announcePersistedBinding(d.key, panelOrigin, {
+          ...(d.key as object),
+          loadedVersion: 1,
+        } as LoadedEditorBinding);
+      });
+      expect(await save(d)).toBe(false);
+      expect(bodyText(kind)).toBe("peer.");
+    },
+  );
+
+  it("読込み中に届いた版は引き継がない（拒まれ、詳細欄の保存が残る）", async () => {
+    const d = seed("snippet");
+    const detail = await openDetail(d);
+    const read = gate();
+    h.holdRead = read.promise;
+    const before = h.editors.length;
+    render(pane(d));
+    await sleep(80);
+    // 待たせたのは中央の読込み。
+    expect(h.holdRead).toBeNull();
+    changeField(d, detail, "meta");
+    await waitField(d, "meta");
+    await sleep(60);
+    // 詳細欄の保存が届いた時、中央はまだ本文を読み終えていない。
+    expect(
+      (h.editors[before] as TiptapEditor | undefined)?.state.doc.textContent ??
+        "",
+    ).toBe("");
+    await act(async () => {
+      read.open();
+    });
+    const tab = await editorAfter(before, "start.");
+    await type(tab, "[T1]");
+    expect(await save(d)).toBe(false);
+    expect(h.row!.version).toBe(1);
+    expect(bodyText("snippet")).toBe("start.");
+  });
+
+  it.each(KINDS)(
+    "%s: 外の書込みで中央が古い時は引き継がず、外の本文は消えない",
+    async (kind) => {
+      const d = seed(kind);
+      const tab = await openTab(d);
+      await type(tab, "[T1]");
+      const bodyKey = kind === "event" ? "detail" : "content";
+      h.row = {
+        ...h.row,
+        [bodyKey]: kind === "snippet" ? "<p>outside.</p>" : pmDoc("outside."),
+        version: 1,
+      };
+      // 詳細欄が外の版を読んだ後の、本文を運ばない保存。
+      announcePersistedBinding(
+        d.key,
+        panelOrigin,
+        {
+          ...(d.key as object),
+          loadedVersion: 2,
+        } as LoadedEditorBinding,
+        undefined,
+        undefined,
+        1,
+      );
+      h.row = { ...h.row, version: 2 };
+      expect(await save(d)).toBe(false);
+      expect(bodyText(kind)).toBe("outside.");
+    },
+  );
+
+  it("codex: 詳細欄の本文の保存は印を持たず、要約の保存だけが保存前の版を知らせる", async () => {
+    const d = seed("codex");
+    const detail = await openDetail(d);
+    const peer = watch(d.key);
+    await type(detail.editor!, "[D]");
+    await waitFor(() => expect(bodyText("codex")).toContain("[D]"), {
+      timeout: 8_000,
+    });
+    await sleep(60);
+    changeField(d, detail, "meta");
+    await waitField(d, "meta");
+    await sleep(60);
+    peer.stop();
+    expect(peer.seen).toEqual([
+      { to: 1, from: undefined },
+      { to: 2, from: 1 },
+    ]);
+  });
+
+  it("snippet: 詳細欄の本文の保存は印を持たず、題の保存だけが保存前の版を知らせる", async () => {
+    const d = seed("snippet");
+    const detail = await openDetail(d);
+    const peer = watch(d.key);
+    await type(detail.editor!, "[D]");
+    await waitFor(() => expect(bodyText("snippet")).toContain("[D]"), {
+      timeout: 8_000,
+    });
+    await sleep(60);
+    changeField(d, detail, "meta");
+    await waitField(d, "meta");
+    await sleep(60);
+    peer.stop();
+    expect(peer.seen).toEqual([
+      { to: 1, from: undefined },
+      { to: 2, from: 1 },
+    ]);
+  });
+
+  it("snippet: 詳細欄が保存後の本文を持たない時は、題の下書きの版を進めない", async () => {
+    const d = seed("snippet");
+    const detail = await openDetail(d);
+    changeField(d, detail, "meta");
+    // 写しが届いていない（詳細欄の本文は古い）まま、本文の保存の通知が届く。
+    h.row = { ...h.row, content: "<p>newer.</p>", version: 1 };
+    useSnippetStore.setState({ entries: [h.row as unknown as Snippet] });
+    act(() => {
+      announcePersistedBinding(d.key, panelOrigin, {
+        kind: "snippet",
+        id: d.id,
+        loadedVersion: 1,
+      });
+    });
+    await sleep(2_600);
+    expect(h.saves).toEqual([{ fields: ["title"], base: 0, ok: false }]);
+    expect(bodyText("snippet")).toBe("newer.");
+  });
+
+  it("snippet: 相手が題を変えた保存では、題の下書きの版を進めない", async () => {
+    const d = seed("snippet");
+    const detail = await openDetail(d);
+    changeField(d, detail, "meta");
+    h.row = { ...h.row, title: "peer", version: 1 };
+    useSnippetStore.setState({ entries: [h.row as unknown as Snippet] });
+    act(() => {
+      announcePersistedBinding(d.key, panelOrigin, {
+        kind: "snippet",
+        id: d.id,
+        loadedVersion: 1,
+      });
+    });
+    await sleep(2_600);
+    expect(field(d)).toBe("peer");
+  });
+
+  it("codex: 中央が Phase の本文を未保存で開いている時に、詳細欄の Phase の要約を保存しても、中央の保存が通る", async () => {
+    const d = seed("codex");
+    h.phase = {
+      id: "phase-1",
+      entryId: d.id,
+      label: "P",
+      anchorNodeId: "scene-1",
+      summaryOverride: "s0",
+      contentOverride: pmDoc("phase."),
+      contextModeOverride: null,
+      version: 0,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    useTreeStore.setState({ activeSceneId: "scene-1" });
+    usePhaseStore.setState({
+      phasesByEntry: { [d.id]: [h.phase as unknown as CodexEntryPhase] },
+      sceneTimeIndex: buildSceneTimeIndex([
+        {
+          id: "scene-1",
+          projectId: PROJECT_ID,
+          parentId: null,
+          nodeType: "scene",
+          sortOrder: "a0",
+          storyTimeOrder: null,
+        } as never,
+      ]),
+      resolutionMode: "reading",
+    });
+    const phaseBody = () =>
+      (
+        JSON.parse(h.phase!.contentOverride as string) as {
+          content: { content: { text: string }[] }[];
+        }
+      ).content[0]!.content[0]!.text;
+    const before = h.editors.length;
+    render(
+      <EditorPane
+        nodeId={d.id}
+        contentType="codex"
+        groupIndex={0}
+        phaseIdOverride="phase-1"
+        onFocus={() => {}}
+      />,
+    );
+    const tab = await editorAfter(before, "phase.");
+    const view = render(
+      <DetailsTab
+        entry={h.row as unknown as CodexEntry}
+        summary=""
+        onSummaryChange={() => {}}
+        onContentChange={() => {}}
+      />,
+    );
+    await editorAfter(before + 1, "phase.");
+    await type(tab, "[T1]");
+    act(() => {
+      fireEvent.change(view.getByDisplayValue("s0"), {
+        target: { value: "meta" },
+      });
+    });
+    await waitFor(() => expect(h.phase!.summaryOverride).toBe("meta"), {
+      timeout: 8_000,
+    });
+    await sleep(60);
+    expect(tab.state.doc.textContent).toBe("phase.[T1]");
+    expect(await save(d)).toBe(true);
+    expect(phaseBody()).toBe("phase.[T1]");
+    expect(h.phase!.summaryOverride).toBe("meta");
+    expect(h.saves.every((x) => x.ok)).toBe(true);
+    // 項目の版は変わらない。
+    expect(h.row!.version).toBe(0);
+  });
+});

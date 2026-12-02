@@ -363,9 +363,10 @@ export function DetailsTab({
         .catch(() => {})
         .then(async () => {
           let failureCause: unknown;
+          const baseVersion =
+            phaseVersionsRef.current.get(phaseId) ?? initialVersion;
           const updated = await updatePhase(phaseId, data, {
-            baseVersion:
-              phaseVersionsRef.current.get(phaseId) ?? initialVersion,
+            baseVersion,
             ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
             onFailure: (cause) => {
               failureCause = cause;
@@ -392,6 +393,9 @@ export function DetailsTab({
               phaseId,
               loadedVersion: updated.version ?? 0,
             },
+            undefined,
+            undefined,
+            data.contentOverride === undefined ? baseVersion : undefined,
           );
           return updated;
         })
