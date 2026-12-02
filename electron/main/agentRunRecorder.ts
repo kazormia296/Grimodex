@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   parseAgentRunErrorCode,
+  type AgentRunErrorCode,
   type AgentRunInterruptReason,
   type AgentRunStatus,
   type AgentRunTerminalReason,
@@ -16,7 +17,7 @@ import type {
 } from "./agentRunRecorderPort.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 
-type Backend = Required<
+type RunBackend = Required<
   Pick<
     NapiBackendLike,
     | "agentRunStart"
@@ -37,6 +38,8 @@ type Backend = Required<
     | "agentRunUpdateToolCall"
   >
 >;
+type Backend = RunBackend &
+  Pick<NapiBackendLike, "agentRunListFinalizing" | "agentRunRecover">;
 
 interface RunKey {
   senderId: number;
@@ -96,9 +99,33 @@ type StatusRead = AgentRunState & {
 };
 type Recovery = Pick<AgentRunState, "runId" | "version"> &
   (
-    | { outcome: "interrupted" | "needs_stop_message_replay" | "skipped" }
+    | { outcome: "interrupted" | "needs_stop_message_replay" }
     | { outcome: "finalized"; status: AgentRunStatus }
+    | { outcome: "skipped"; reason: string }
   );
+type OwnerRecovery =
+  | { outcome: "recovered"; results: Recovery[] }
+  | { outcome: "failed"; reason: string };
+type FinalizingRun = Pick<Recovery, "runId" | "version"> & {
+  originUserMessageId: string;
+  originAssistantMessageId: string;
+  ownedByCaller: boolean;
+};
+type WorkspaceRecovery =
+  | {
+      kind: "done";
+      results: Pick<Recovery, "runId" | "outcome">[];
+      ownerFailures: number;
+    }
+  | {
+      kind: "skipped";
+      reason: "not_recording" | "workspace_changed" | "quiescing";
+    }
+  | {
+      kind: "skipped";
+      reason: "native_error";
+      code: AgentRunErrorCode | "AGENT_RUN_RECOVERY_FAILED";
+    };
 
 interface TrackedRun {
   binding: RunBinding;
@@ -170,6 +197,9 @@ interface AgentRunSwitchLease {
 interface AgentRunRecorder
   extends AgentRunApprovalPort, AgentRunResolver, MastraMemoryRunLookup {
   start(input: StartInput): Promise<StartResult>;
+  recoverWorkspace(input: {
+    minActivityAgeSecs: number;
+  }): Promise<WorkspaceRecovery>;
   recordResponse(input: ResponseInput): Promise<ResponseResult>;
   recordSubagentExecution(input: ExecutionInput): Promise<void>;
   beginFinalizing(
@@ -263,7 +293,7 @@ export function createAgentRunRecorder({
 
   async function native<T>(
     scope: Workspace,
-    method: keyof Backend,
+    method: keyof RunBackend,
     payload: unknown,
     id: string,
   ): Promise<T> {
@@ -405,7 +435,7 @@ export function createAgentRunRecorder({
   function writeState<T extends AgentRunState = AgentRunState>(
     scope: Workspace,
     run: TrackedRun,
-    method: keyof Backend,
+    method: keyof RunBackend,
     payload: unknown,
   ): Promise<T> {
     return mutate(run, async () =>
@@ -731,7 +761,119 @@ export function createAgentRunRecorder({
     workspace = createWorkspace();
   }
 
+  async function recoverWorkspace({
+    minActivityAgeSecs,
+  }: {
+    minActivityAgeSecs: number;
+  }): Promise<WorkspaceRecovery> {
+    if (!isEnabled()) return { kind: "skipped", reason: "not_recording" };
+    const scope = workspace;
+    if (scope.quiescing) return { kind: "skipped", reason: "quiescing" };
+
+    return track(scope, recover(scope, minActivityAgeSecs));
+  }
+
+  async function recover(
+    scope: Workspace,
+    minActivityAgeSecs: number,
+  ): Promise<WorkspaceRecovery> {
+    function recoverySkip() {
+      if (scope !== workspace)
+        return { kind: "skipped", reason: "workspace_changed" } as const;
+      if (scope.quiescing)
+        return { kind: "skipped", reason: "quiescing" } as const;
+      if (!isEnabled())
+        return { kind: "skipped", reason: "not_recording" } as const;
+    }
+
+    const fallback = "AGENT_RUN_RECOVERY_FAILED";
+    if (!backend.agentRunListFinalizing || !backend.agentRunRecover) {
+      return { kind: "skipped", reason: "native_error", code: fallback };
+    }
+
+    try {
+      const listed = await backend.agentRunListFinalizing({});
+      let skipped = recoverySkip();
+      if (skipped) return skipped;
+      const finalizing = JSON.parse(listed) as FinalizingRun[];
+
+      const finalizingEvidence: (Pick<Recovery, "runId" | "version"> &
+        TurnPersistence)[] = [];
+      for (const run of finalizing) {
+        if (run.ownedByCaller) continue;
+        const { runId, version } = run;
+        const statusJson = await backend.agentRunGetStatus({ runId });
+        skipped = recoverySkip();
+        if (skipped) return skipped;
+        const status = JSON.parse(statusJson) as StatusRead | null;
+        if (!status || !readTurnPersistence) continue;
+
+        let persistence: TurnPersistence | undefined;
+        try {
+          persistence = await readTurnPersistence({
+            projectId: status.projectId,
+            chatSessionId: status.chatSessionId,
+            userMessageId: run.originUserMessageId,
+            assistantMessageId: run.originAssistantMessageId,
+          });
+        } catch {
+          // Leave unreadable Runs eligible for recovery on the next workspace open.
+        }
+        skipped = recoverySkip();
+        if (skipped) return skipped;
+        const { userMessageComplete, assistantMessageComplete } =
+          persistence ?? {};
+        if (
+          typeof userMessageComplete === "boolean" &&
+          typeof assistantMessageComplete === "boolean"
+        ) {
+          finalizingEvidence.push({
+            runId,
+            version,
+            userMessageComplete,
+            assistantMessageComplete,
+          });
+        }
+      }
+
+      const recovered = await backend.agentRunRecover({
+        minActivityAgeSecs,
+        finalizingEvidence,
+      });
+      skipped = recoverySkip();
+      if (skipped) return skipped;
+      const owners = JSON.parse(recovered) as OwnerRecovery[];
+
+      const results: Pick<Recovery, "runId" | "outcome">[] = [];
+      let ownerFailures = 0;
+      for (const owner of owners) {
+        if (owner.outcome === "failed") ownerFailures++;
+        else {
+          for (const { runId, outcome } of owner.results) {
+            results.push({ runId, outcome });
+          }
+        }
+      }
+      return { kind: "done", results, ownerFailures };
+    } catch (error) {
+      const skipped = recoverySkip();
+      if (skipped) return skipped;
+      const message = error instanceof Error ? error.message : error;
+      const leadingCode =
+        typeof message === "string"
+          ? /^AGENT_RUN_[A-Z0-9_]+\b/u.exec(message)?.[0]
+          : undefined;
+      return {
+        kind: "skipped",
+        reason: "native_error",
+        code: parseAgentRunErrorCode(leadingCode) ?? fallback,
+      };
+    }
+  }
+
   return {
+    recoverWorkspace,
+
     resolveMastraMemoryRun(key, waiting) {
       if (!isEnabled() || workspace.quiescing) return undefined;
       const run = workspace.operations.get(operationKey(key))?.run;

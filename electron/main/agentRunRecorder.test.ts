@@ -153,6 +153,8 @@ function fixture(
       }),
     ),
     agentRunGetStatus: wire(({ runId }: Payload) => rows.get(runId) ?? null),
+    agentRunListFinalizing: wire(() => []),
+    agentRunRecover: wire(() => []),
     agentRunAppendToolCalls: wire(
       ({ runId, entries }: Payload & { entries: AgentRunLedgerEntry[] }) => {
         const { status } = row(runId);
@@ -268,6 +270,415 @@ function switchResponse(id: string) {
 }
 
 describe("AgentRun recorder", () => {
+  describe("workspace recovery", () => {
+    const input = { minActivityAgeSecs: 30 };
+    const complete = {
+      userMessageComplete: true,
+      assistantMessageComplete: true,
+    };
+    const partial = { ...complete, assistantMessageComplete: false };
+    const finalizing = ["foreign-1", "foreign-2", "owned"].map(
+      (runId, index) => ({
+        runId,
+        targetStatus: "completed",
+        targetReason: "completed",
+        originUserMessageId: `${runId}-user`,
+        originAssistantMessageId: `${runId}-assistant`,
+        version: index + 4,
+        ownedByCaller: runId === "owned",
+      }),
+    );
+
+    function recoveryFixture(read?: Parameters<typeof fixture>[0]) {
+      const setup = fixture(read);
+      setup.backend.agentRunListFinalizing.mockResolvedValue(
+        JSON.stringify(finalizing),
+      );
+      for (const { runId, version, ownedByCaller } of finalizing) {
+        setup.rows.set(runId, {
+          runId,
+          projectId: `${runId}-project`,
+          chatSessionId: `${runId}-chat`,
+          version,
+          status: "finalizing",
+          ownedByCaller,
+        });
+      }
+      return setup;
+    }
+
+    it("makes no Native call with the flag closed", async () => {
+      const { backend, recorder, disable } = recoveryFixture();
+      disable();
+      expect(await recorder.recoverWorkspace(input)).toEqual({
+        kind: "skipped",
+        reason: "not_recording",
+      });
+      for (const method of Object.values(backend))
+        expect(method).not.toHaveBeenCalled();
+    });
+
+    it("passes complete and partial evidence for foreign Runs only", async () => {
+      const read = vi
+        .fn(async () => complete)
+        .mockResolvedValueOnce(complete)
+        .mockResolvedValueOnce(partial);
+      const { backend, recorder, rows } = recoveryFixture(read);
+      // Recovery evidence is bound to the version from the finalizing list.
+      const status = rows.get("foreign-2")!;
+      rows.set(status.runId, { ...status, version: status.version + 1 });
+
+      await recorder.recoverWorkspace(input);
+
+      expect(backend.agentRunListFinalizing).toHaveBeenCalledExactlyOnceWith(
+        {},
+      );
+      expect(backend.agentRunGetStatus.mock.calls).toEqual([
+        [{ runId: "foreign-1" }],
+        [{ runId: "foreign-2" }],
+      ]);
+      expect(read.mock.calls).toEqual([
+        [
+          {
+            projectId: "foreign-1-project",
+            chatSessionId: "foreign-1-chat",
+            userMessageId: "foreign-1-user",
+            assistantMessageId: "foreign-1-assistant",
+          },
+        ],
+        [
+          {
+            projectId: "foreign-2-project",
+            chatSessionId: "foreign-2-chat",
+            userMessageId: "foreign-2-user",
+            assistantMessageId: "foreign-2-assistant",
+          },
+        ],
+      ]);
+      expect(backend.agentRunRecover).toHaveBeenCalledExactlyOnceWith({
+        ...input,
+        finalizingEvidence: [
+          { runId: "foreign-1", version: 4, ...complete },
+          { runId: "foreign-2", version: 5, ...partial },
+        ],
+      });
+    });
+
+    it.each([
+      [
+        "a reader exception",
+        () => Promise.reject(new Error("private read error")),
+      ],
+      [
+        "non-boolean evidence",
+        async (): Promise<unknown> => ({
+          ...complete,
+          assistantMessageComplete: "false",
+        }),
+      ],
+      [
+        "a missing boolean",
+        async (): Promise<unknown> => ({ assistantMessageComplete: true }),
+      ],
+      ["a null result", async (): Promise<unknown> => null],
+    ] as const)(
+      "omits evidence after %s and keeps other evidence",
+      async (_name, badRead) => {
+        const read = vi
+          .fn<NonNullable<Parameters<typeof fixture>[0]>>()
+          .mockImplementationOnce(
+            badRead as NonNullable<Parameters<typeof fixture>[0]>,
+          )
+          .mockResolvedValue(complete);
+        const { backend, recorder } = recoveryFixture(read);
+
+        await recorder.recoverWorkspace(input);
+
+        expect(backend.agentRunRecover).toHaveBeenCalledExactlyOnceWith({
+          ...input,
+          finalizingEvidence: [{ runId: "foreign-2", version: 5, ...complete }],
+        });
+      },
+    );
+
+    it("recovers without finalizing evidence when the reader is absent", async () => {
+      const { backend, recorder } = recoveryFixture();
+      await recorder.recoverWorkspace(input);
+      expect(backend.agentRunRecover).toHaveBeenCalledExactlyOnceWith({
+        ...input,
+        finalizingEvidence: [],
+      });
+    });
+
+    it("omits evidence for a Run with no status", async () => {
+      const read = vi.fn(async () => complete);
+      const { backend, recorder, rows } = recoveryFixture(read);
+      rows.delete("foreign-1");
+
+      await recorder.recoverWorkspace(input);
+
+      expect(read).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          projectId: "foreign-2-project",
+        }),
+      );
+      expect(backend.agentRunRecover).toHaveBeenCalledExactlyOnceWith({
+        ...input,
+        finalizingEvidence: [{ runId: "foreign-2", version: 5, ...complete }],
+      });
+    });
+
+    it("aggregates Native outcomes and counts owner errors", async () => {
+      const { backend, recorder } = recoveryFixture();
+      backend.agentRunRecover.mockResolvedValueOnce(
+        JSON.stringify([
+          {
+            outcome: "recovered",
+            results: [
+              { runId: "interrupted-run", version: 2, outcome: "interrupted" },
+              {
+                runId: "finalized-run",
+                version: 5,
+                outcome: "finalized",
+                status: "completed",
+              },
+            ],
+          },
+          { outcome: "failed", reason: "AGENT_RUN_OWNER_RECOVERY_FAILED" },
+          {
+            outcome: "recovered",
+            results: [
+              {
+                runId: "stopped-run",
+                version: 6,
+                outcome: "needs_stop_message_replay",
+              },
+              {
+                runId: "unreadable-run",
+                version: 7,
+                outcome: "skipped",
+                reason: "AGENT_RUN_FINALIZING_EVIDENCE_MISSING",
+              },
+            ],
+          },
+          { outcome: "failed", reason: "AGENT_RUN_OWNER_RECOVERY_FAILED" },
+        ]),
+      );
+
+      expect(await recorder.recoverWorkspace(input)).toEqual({
+        kind: "done",
+        results: [
+          { runId: "interrupted-run", outcome: "interrupted" },
+          { runId: "finalized-run", outcome: "finalized" },
+          { runId: "stopped-run", outcome: "needs_stop_message_replay" },
+          { runId: "unreadable-run", outcome: "skipped" },
+        ],
+        ownerFailures: 2,
+      });
+    });
+
+    it.each([
+      ["agentRunListFinalizing", 0, 0],
+      ["agentRunGetStatus", 0, 0],
+      ["readTurnPersistence", 1, 0],
+      ["agentRunRecover", 2, 1],
+    ] as const)(
+      "discards recovery when the workspace changes during %s",
+      async (step, reads, recoveries) => {
+        const entered = defer();
+        const pending = defer();
+        const pause = async () => {
+          entered.release();
+          await pending.promise;
+        };
+        const read = vi.fn(async () => complete);
+        const { backend, recorder } = recoveryFixture(read);
+        if (step === "readTurnPersistence") {
+          read.mockImplementationOnce(async () => {
+            await pause();
+            return complete;
+          });
+        } else {
+          const method = backend[step];
+          const reply = method.getMockImplementation()!;
+          method.mockImplementationOnce(async (payload) => {
+            const result = await reply(payload);
+            await pause();
+            return result;
+          });
+        }
+
+        const recovery = recorder.recoverWorkspace(input);
+        await Promise.race([entered.promise, recovery]);
+        recorder.forgetAll();
+        pending.release();
+
+        expect(await recovery).toEqual({
+          kind: "skipped",
+          reason: "workspace_changed",
+        });
+        expect(read).toHaveBeenCalledTimes(reads);
+        expect(backend.agentRunRecover).toHaveBeenCalledTimes(recoveries);
+      },
+    );
+
+    it.each([
+      {
+        label: "a leading known code",
+        step: "agentRunListFinalizing",
+        prefix: "AGENT_RUN_OWNER_LOCK_BUSY ",
+        code: "AGENT_RUN_OWNER_LOCK_BUSY",
+      },
+      {
+        label: "an unknown code",
+        step: "agentRunGetStatus",
+        prefix: "AGENT_RUN_UNRECOGNIZED AGENT_RUN_NOT_FOUND ",
+        code: "AGENT_RUN_RECOVERY_FAILED",
+      },
+      {
+        label: "private text",
+        step: "agentRunRecover",
+        prefix: "IO error AGENT_RUN_OWNER_LOCK_BUSY ",
+        code: "AGENT_RUN_RECOVERY_FAILED",
+      },
+    ] as const)(
+      "sanitizes Native errors with $label",
+      async ({ step, prefix, code }) => {
+        const { backend, recorder, warn } = recoveryFixture(
+          async () => complete,
+        );
+        const privatePath = "/private/workspace/lock";
+        backend[step].mockRejectedValueOnce(new Error(prefix + privatePath));
+
+        expect(await recorder.recoverWorkspace(input)).toEqual({
+          kind: "skipped",
+          reason: "native_error",
+          code,
+        });
+        expect(warn.mock.calls.flat().join("\n")).not.toContain(privatePath);
+      },
+    );
+
+    it("skips recovery while quiescing", async () => {
+      const { backend, recorder } = recoveryFixture();
+      await recorder.quiesce();
+      expect(await recorder.recoverWorkspace(input)).toEqual({
+        kind: "skipped",
+        reason: "quiescing",
+      });
+      for (const method of Object.values(backend))
+        expect(method).not.toHaveBeenCalled();
+    });
+
+    it("drains recovery before interrupting for a switch", async () => {
+      const { backend, recorder } = recoveryFixture();
+      expect(await recorder.start(turn)).toEqual({
+        kind: "recorded",
+        runId: "run-1",
+      });
+      const pending = defer();
+      backend.agentRunListFinalizing.mockImplementationOnce(async () => {
+        await pending.promise;
+        return JSON.stringify(finalizing);
+      });
+
+      const recovery = recorder.recoverWorkspace(input);
+      const switching = recorder.beginSwitch("workspace_switched");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const interruptsWhileListing =
+        backend.agentRunInterrupt.mock.calls.length;
+      pending.release();
+      const result = await recovery;
+      await (await switching).resume(false);
+
+      expect(interruptsWhileListing).toBe(0);
+      expect(result).toEqual({ kind: "skipped", reason: "quiescing" });
+      expect(backend.agentRunListFinalizing).toHaveBeenCalledBefore(
+        backend.agentRunInterrupt,
+      );
+      expect(backend.agentRunInterrupt).toHaveBeenCalledTimes(1);
+      expect(backend.agentRunGetStatus).not.toHaveBeenCalled();
+      expect(backend.agentRunRecover).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["the flag closes", false, "not_recording"],
+      [
+        "forgetAll replaces the workspace and the flag closes",
+        true,
+        "workspace_changed",
+      ],
+    ] as const)("stops recovery when %s", async (_, forget, reason) => {
+      const { backend, recorder, disable } = recoveryFixture();
+      const pending = defer();
+      backend.agentRunListFinalizing.mockImplementationOnce(async () => {
+        await pending.promise;
+        return JSON.stringify(finalizing);
+      });
+
+      const recovery = recorder.recoverWorkspace(input);
+      if (forget) recorder.forgetAll();
+      disable();
+      pending.release();
+
+      expect(await recovery).toEqual({ kind: "skipped", reason });
+      expect(backend.agentRunListFinalizing).toHaveBeenCalledTimes(1);
+      expect(backend.agentRunGetStatus).not.toHaveBeenCalled();
+      expect(backend.agentRunRecover).not.toHaveBeenCalled();
+    });
+
+    it("keeps live Runs and admits a start while recovery is pending", async () => {
+      const { backend, recorder, rows } = recoveryFixture();
+      const active = {
+        ...turn,
+        route: "mastra" as const,
+        mastraMemoryTurn: true,
+      };
+      const next = {
+        ...active,
+        operationId: "next",
+        chatSessionId: "next-chat",
+      };
+      expect(await recorder.start(active)).toEqual({
+        kind: "recorded",
+        runId: "run-1",
+      });
+      const previousRow = { ...rows.get("run-1") };
+      const entered = defer();
+      const pending = defer();
+      backend.agentRunRecover.mockImplementationOnce(async () => {
+        entered.release();
+        await pending.promise;
+        return "[]";
+      });
+
+      const recovery = recorder.recoverWorkspace(input);
+      await Promise.race([entered.promise, recovery]);
+      const started = recorder.start(next);
+      try {
+        expect(
+          await Promise.race([
+            started,
+            new Promise<void>((resolve) => setImmediate(resolve)),
+          ]),
+        ).toEqual({ kind: "recorded", runId: "run-2" });
+      } finally {
+        pending.release();
+      }
+
+      expect(await recovery).toEqual({
+        kind: "done",
+        results: [],
+        ownerFailures: 0,
+      });
+      expect(recorder.resolveMastraMemoryRun(active)).toBe("run-1");
+      expect(recorder.resolveMastraMemoryRun(next)).toBe("run-2");
+      expect(rows.get("run-1")).toEqual(previousRow);
+      expect(backend.agentRunInterrupt).not.toHaveBeenCalled();
+      expect(backend.agentRunRecoverFinalizing).not.toHaveBeenCalled();
+    });
+  });
+
   it("binds memory only to the admitted live Mastra Run for this sender, turn and conversation", async () => {
     for (const input of [turn, { ...turn, route: "mastra" as const }]) {
       const { recorder } = fixture();
