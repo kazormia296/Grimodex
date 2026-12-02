@@ -758,6 +758,45 @@ describe("AgentRun recorder", () => {
     );
   });
 
+  it.each([
+    ["finalizing", "agentRunBeginFinalizing", "finalizing"],
+    ["finalized", "agentRunFinishFinalizing", "completed"],
+    ["closed terminal", "agentRunFinishWithoutMessages", "cancelled"],
+    ["closed interrupt", "agentRunInterrupt", "interrupted"],
+  ] as const)(
+    "checks the project before %s reaches Native",
+    async (event, nativeMethod, status) => {
+      for (const project of [{ projectId: turn.projectId }, {}]) {
+        const { recorder, backend } = fixture();
+        const key = { senderId: turn.senderId, operationId: turn.operationId };
+        const begin = (run: typeof key & { projectId?: string }) =>
+          recorder.beginFinalizing(run, "completed", turn.assistantMessageId);
+        const invoke = {
+          finalizing: begin,
+          finalized: (run: typeof key) => recorder.finishFinalizing(run),
+          "closed terminal": (run: typeof key) =>
+            recorder.finishWithoutMessages(run, "user_stop"),
+          "closed interrupt": (run: typeof key) =>
+            recorder.interrupt(run, "renderer_lost"),
+        }[event];
+        await recorder.start(turn);
+        if (event === "finalized") await begin(key);
+        for (const method of Object.values(backend)) method.mockClear();
+
+        const otherProject = { ...key, projectId: "other" };
+        await expect(invoke(otherProject)).resolves.toBeUndefined();
+        for (const method of Object.values(backend)) {
+          expect(method).not.toHaveBeenCalled();
+        }
+        await expect(invoke({ ...key, ...project })).resolves.toMatchObject({
+          runId: "run-1",
+          status,
+        });
+        expect(backend[nativeMethod]).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
   it("makes no Native call with the flag closed, including through existing handles", async () => {
     const { backend, recorder, recordedRun, disable } = fixture();
     const { transact } = await recordedRun();

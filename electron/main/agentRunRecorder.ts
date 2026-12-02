@@ -46,6 +46,8 @@ interface RunKey {
   operationId: string;
 }
 
+type LifecycleKey = RunKey & { projectId?: string };
+
 interface RunBinding extends RunKey {
   projectId: string;
   chatSessionId: string;
@@ -203,17 +205,17 @@ interface AgentRunRecorder
   recordResponse(input: ResponseInput): Promise<ResponseResult>;
   recordSubagentExecution(input: ExecutionInput): Promise<void>;
   beginFinalizing(
-    key: RunKey,
+    key: LifecycleKey,
     target: AgentRunTerminalReason,
     assistantMessageId: string,
   ): Promise<AgentRunState | undefined>;
-  finishFinalizing(key: RunKey): Promise<AgentRunState | undefined>;
+  finishFinalizing(key: LifecycleKey): Promise<AgentRunState | undefined>;
   finishWithoutMessages(
-    key: RunKey,
+    key: LifecycleKey,
     target: AgentRunTerminalReason,
   ): Promise<AgentRunState | undefined>;
   interrupt(
-    key: RunKey,
+    key: LifecycleKey,
     reason: InterruptReason,
   ): Promise<AgentRunState | undefined>;
   interruptAll(reason: InterruptReason): Promise<string[]>;
@@ -632,11 +634,19 @@ export function createAgentRunRecorder({
   }
 
   async function lifecycle(
-    key: RunKey,
+    key: LifecycleKey,
     op: (scope: Workspace, run: TrackedRun) => Promise<AgentRunState>,
   ) {
     const scope = workspace;
     if (!scope.quiescing && !isEnabled()) return;
+    const operation = scope.operations.get(operationKey(key));
+    if (
+      operation &&
+      key.projectId !== undefined &&
+      operation.binding.projectId !== key.projectId
+    ) {
+      return;
+    }
     assertAdmission(scope);
     return byOperation(scope, key, (run) => op(scope, run), "transition");
   }

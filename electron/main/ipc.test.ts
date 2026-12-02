@@ -8,6 +8,7 @@ import StarterKit from "@tiptap/starter-kit";
 
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 import { IPC } from "../shared/ipcContract.js";
+import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
 import {
   createNarrativeMaintenanceScheduler,
   NARRATIVE_MAINTENANCE_BACKLOG_DELAY_MS,
@@ -302,6 +303,59 @@ afterEach(() => {
   delete process.env.GRIMODEX_WORKSPACE_OPEN_TRACE;
   vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+describe("agent_run_notify IPC", () => {
+  const recorder = {
+    recordResponse: vi.fn(),
+    recordSubagentExecution: vi.fn(),
+  };
+
+  it.each([
+    { enabled: false },
+    { enabled: true, recorder },
+  ] satisfies LegacyRunRecording[])(
+    "returns not_recording without a lifecycle port ($enabled)",
+    async (recording) => {
+      const getAiSettings = vi.fn();
+      const issueCallerIdentity = vi.fn();
+      const gate = await createProfileEgressGate(null);
+      const issue = vi
+        .spyOn(gate, "issueCallerIdentity")
+        .mockImplementation(issueCallerIdentity);
+      registerIpcRouter(
+        { getAiSettings } as unknown as NapiBackendLike,
+        {},
+        undefined,
+        undefined,
+        undefined,
+        gate,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        recording,
+      );
+      const event = {
+        get sender(): never {
+          throw new Error("closed recording must leave the sender untouched");
+        },
+      };
+      await expect(
+        invokeHandler()(event, AGENT_RUN_NOTIFY_COMMAND, null),
+      ).resolves.toEqual({
+        ok: true,
+        value: { status: "not_recording" },
+      });
+      expect(issue).not.toHaveBeenCalled();
+      expect(getAiSettings).not.toHaveBeenCalled();
+      expect(recorder.recordResponse).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("Agent approval capability exchange helpers", () => {
