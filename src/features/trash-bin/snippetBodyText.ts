@@ -9,6 +9,7 @@ import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
 import {
   centralSchema,
   readStoredBody,
+  storedBodyLeafText,
 } from "@/features/editor/document/readStoredBody";
 import { tiptapContentFromDb } from "@/lib/prosemirror";
 import { registerSnippetBodyReader } from "./snippetBodyReader";
@@ -30,18 +31,9 @@ function storedBodyText(raw: string | null | undefined): string {
   const body = readStoredBody(raw);
   if (!body) return "";
   const doc = centralSchema().nodeFromJSON(body);
-  const text = doc.textBetween(0, doc.content.size, "\n", (leaf) => {
-    switch (leaf.type.name) {
-      case "hardBreak":
-        return "\n";
-      case "ruby":
-        return leaf.attrs.base as string;
-      case "mention":
-        return `@${leaf.attrs.label ?? leaf.attrs.id}`;
-      default:
-        return "";
-    }
-  });
+  const text = doc.textBetween(0, doc.content.size, "\n", (leaf) =>
+    storedBodyLeafText(leaf.type.name, leaf.attrs),
+  );
   return text.trim() ? text : "";
 }
 

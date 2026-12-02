@@ -647,7 +647,8 @@ export function SnippetDetailContent({
   function handleInsertAtCursor() {
     // 読めない原文は本文へ挿し込めない（文字のまま入ってしまう）。
     if (unreadableRef.current) return;
-    const content = editor?.getHTML() ?? snippet.content;
+    // 保存形式の HTML（<p> のタグ）ではなく doc の JSON を渡す。読むのは store 側。
+    const content = editor ? JSON.stringify(editor.getJSON()) : snippet.content;
     const source = (snippet.contentSource as "ai" | "human") ?? "human";
     const success = insertFromSnippet(
       snippet.id,

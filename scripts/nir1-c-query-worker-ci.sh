@@ -524,3 +524,22 @@ cargo test --locked --release --manifest-path src-tauri/Cargo.toml \
 cargo test --locked --release --manifest-path src-tauri/Cargo.toml \
   -p grimodex-db --bin nir1-c-query-worker q_s_origins_no_fallback_failed_realloc_and_zero_live_seal \
   -- --nocapture --test-threads=1
+
+# The Native <-> MCP profile lease (grimodex-db `profile_lease`) locks the same
+# file from two processes. The lock call differs per OS (flock on Linux and
+# macOS, LockFileEx on Windows) and no other job runs these tests on macOS or
+# Windows. The test binary is already built above, so this adds only the run.
+# A name filter that matches nothing is a success for cargo, so require the
+# cross-process cases by name instead of only "some test passed". The output is
+# not captured (`--nocapture` is left out) so each `test ... ok` is on one line.
+cargo test --locked --release --manifest-path src-tauri/Cargo.toml \
+  -p grimodex-db --lib profile_lease:: \
+  -- --test-threads=1 2>&1 | tee "$ignored_log"
+assert_ignored_test_ran
+for lease_test in \
+  an_exclusive_lease_in_another_process_blocks_every_other_lease \
+  a_shared_lease_in_another_process_blocks_exclusive_but_not_shared \
+  leases_held_by_this_process_are_busy_for_another_process \
+  a_killed_process_releases_its_lease; do
+  grep -Eq "^test profile_lease::tests::${lease_test} \.\.\. ok\$" "$ignored_log"
+done
