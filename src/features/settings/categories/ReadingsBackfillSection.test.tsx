@@ -8,7 +8,10 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ReadingsBackfillSection } from "./ReadingsBackfillSection";
-import { listCodexEntries, updateCodexEntry } from "@/features/codex/api";
+import {
+  listCodexEntriesForReadings,
+  updateCodexEntry,
+} from "@/features/codex/api";
 import { inferReadings } from "@/features/codex/codexYomi";
 import { listCodexTypes } from "@/features/codex/typeApi";
 
@@ -44,7 +47,7 @@ vi.mock("@/features/settings/settingsStore", () => ({
 }));
 
 vi.mock("@/features/codex/api", () => ({
-  listCodexEntries: vi.fn(),
+  listCodexEntriesForReadings: vi.fn(),
   updateCodexEntry: vi.fn(),
 }));
 
@@ -68,17 +71,16 @@ describe("ReadingsBackfillSection", () => {
     storeState.entries = [];
     storeState.selectedEntry = null;
     storeState.loadEntries.mockResolvedValue(undefined);
-    vi.mocked(listCodexEntries).mockResolvedValue([
+    vi.mocked(listCodexEntriesForReadings).mockResolvedValue([
       {
         id: "entry-1",
-        projectId: "project-1",
         type: "character",
         name: "刹那",
         aliases: null,
         readings: null,
         contextMode: "mentioned",
       },
-    ] as never);
+    ]);
     vi.mocked(listCodexTypes).mockResolvedValue([
       { slug: "character", label: "人物" },
     ] as never);
