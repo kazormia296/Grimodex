@@ -175,6 +175,50 @@ function mockConsistencyDb(
     .mockReturnValueOnce(detailsChain);
 }
 
+const baseCodex = {
+  id: "entry-1",
+  projectId: "proj-1",
+  type: "character",
+  name: "Alice",
+  summary: "Base summary",
+  content: "Base body",
+  contextMode: "always",
+};
+
+const baseCodexPayload = [
+  {
+    id: baseCodex.id,
+    name: baseCodex.name,
+    type: baseCodex.type,
+    summary: baseCodex.summary,
+    content_plain: baseCodex.content,
+    detail_values: [],
+  },
+];
+
+const hiddenPhase = (
+  anchorNodeId: string | null,
+  contextModeOverride: string | null = "hidden",
+) => ({
+  id: "phase-hide",
+  entryId: baseCodex.id,
+  anchorNodeId,
+  label: "Hidden Phase label",
+  summaryOverride: "Hidden Phase summary",
+  contentOverride: "Hidden Phase body",
+  contextModeOverride,
+  version: 0,
+  createdAt: "2026-01-01",
+  updatedAt: "2026-01-01",
+});
+
+async function mockWithRealPhaseResolver() {
+  const { resolveCodexState } = await vi.importActual<
+    typeof import("@/features/codex/phaseResolver")
+  >("@/../electron/shared/readDomain/features/codex/phaseResolver");
+  mockResolveCodexState.mockImplementation(resolveCodexState);
+}
+
 // ---------------------------------------------------------------------------
 // getSceneIdsForScope
 // ---------------------------------------------------------------------------
@@ -281,7 +325,7 @@ describe("buildMultiPayload", () => {
     mockDb.select.mockReturnValue(chainMock);
   });
 
-  it("consistency は対象 scene の TemporalAnchor と store の index/mode で Phase 解決する", async () => {
+  it("consistency は対象 scene の TemporalAnchor と store の index/mode で AI 向けに Phase 解決する（N1）", async () => {
     const sceneTimeIndex = buildSceneTimeIndex([makeNode("scene-1", "scene")]);
     mockPhaseGetState.mockReturnValue({
       sceneTimeIndex,
@@ -327,6 +371,7 @@ describe("buildMultiPayload", () => {
       { kind: "scene", sceneId: "scene-1" },
       sceneTimeIndex,
       "auto",
+      { foldForAi: true },
     );
   });
 
@@ -367,44 +412,9 @@ describe("buildMultiPayload", () => {
     },
   );
 
-  // DR-MP4-46 (and DR-MP4-41, which the consistency check did not have): the same rule as chat's
-  // context and the agent tools. The mocked resolver returns what the real one returns for these
-  // inputs: a Phase that the resolver skips (no anchor, or an anchor the reading order does not
-  // have) and an unresolvable scene both apply no Phase, so the entry keeps its base mode. The
-  // entry is then closed before the selection. Before DR-MP4-46 each of these still put the entry
-  // into the payload and the hash input (the known hole).
-  describe("a Phase that hides the entry, which the resolver does not apply (DR-MP4-46)", () => {
-    const hidingPhase = (
-      anchorNodeId: string | null,
-      contextModeOverride: string | null = "hidden",
-    ) => ({
-      id: "phase-hide",
-      entryId: "entry-1",
-      anchorNodeId,
-      label: "hide",
-      summaryOverride: null,
-      contentOverride: null,
-      contextModeOverride,
-      version: 0,
-      createdAt: "2026-01-01",
-      updatedAt: "2026-01-01",
-    });
-    const baseEntry = (contextMode: string) => ({
-      id: "entry-1",
-      projectId: "proj-1",
-      type: "character",
-      name: "Alice",
-      summary: "Base secret",
-      content: "Base secret body",
-      contextMode,
-    });
-    const resolvedAsBase = (contextMode: string) =>
-      mockResolveCodexState.mockReturnValue({
-        summary: "Base secret",
-        content: "Base secret body",
-        contextMode,
-        detailValues: new Map(),
-      });
+  describe("hidden Phase の起点や対象場面を解決できない場合（N4・N5）", () => {
+    beforeEach(mockWithRealPhaseResolver);
+
     const oneSceneIndex = (id: string) =>
       mockPhaseGetState.mockReturnValue({
         sceneTimeIndex: buildSceneTimeIndex([makeNode(id, "scene")]),
@@ -415,12 +425,11 @@ describe("buildMultiPayload", () => {
       ["a null anchor", null],
       ["an anchor the reading order does not have", "deleted-scene"],
     ])(
-      "%s: the entry goes into neither the payload nor the hash input at a scene the reading order has",
+      "%s: the payload and hash input keep Base and exclude the hidden Phase (N5)",
       async (_label, anchorNodeId) => {
         oneSceneIndex("scene-1");
-        mockListPhases.mockResolvedValue([hidingPhase(anchorNodeId)]);
-        resolvedAsBase("always");
-        mockConsistencyDb(baseEntry("always"));
+        mockListPhases.mockResolvedValue([hiddenPhase(anchorNodeId)]);
+        mockConsistencyDb(baseCodex);
 
         const result = await buildConsistencyPayload(
           "proj-1",
@@ -428,21 +437,18 @@ describe("buildMultiPayload", () => {
           "gpt-4o-mini",
         );
 
-        expect(result.codexPayload).toEqual([]);
-        expect(result.codexPayloadJson).toBe("[]");
-        expect(result.codexPayloadJson).not.toContain("Base secret");
-        expect(mockComputeInputHash.mock.calls[0]![0]).toMatchObject({
-          codex: [],
-        });
+        expect(result.codexPayloadJson).toBe(JSON.stringify(baseCodexPayload));
+        const hashInput = mockComputeInputHash.mock.calls[0]![0];
+        expect(hashInput.codex).toEqual(baseCodexPayload);
+        expect(JSON.stringify(hashInput)).not.toContain("Hidden Phase");
       },
     );
 
-    it("a mentioned entry does not reach the matcher either", async () => {
+    it("the matcher, payload and hash input keep mentioned Base without the orphaned hidden Phase (N5)", async () => {
       oneSceneIndex("scene-1");
-      mockListPhases.mockResolvedValue([hidingPhase(null)]);
-      resolvedAsBase("mentioned");
+      mockListPhases.mockResolvedValue([hiddenPhase(null)]);
       mockFindMentioned.mockImplementation(async (_text, entries) => entries);
-      mockConsistencyDb(baseEntry("mentioned"));
+      mockConsistencyDb({ ...baseCodex, contextMode: "mentioned" });
 
       const result = await buildConsistencyPayload(
         "proj-1",
@@ -450,15 +456,24 @@ describe("buildMultiPayload", () => {
         "gpt-4o-mini",
       );
 
-      expect(mockFindMentioned).toHaveBeenCalledWith("", []);
-      expect(result.codexPayload).toEqual([]);
+      expect(mockFindMentioned).toHaveBeenCalledWith("", [
+        expect.objectContaining({
+          id: baseCodex.id,
+          summary: baseCodex.summary,
+          content: baseCodex.content,
+          contextMode: "mentioned",
+        }),
+      ]);
+      expect(result.codexPayloadJson).toBe(JSON.stringify(baseCodexPayload));
+      const hashInput = mockComputeInputHash.mock.calls[0]![0];
+      expect(hashInput.codex).toEqual(baseCodexPayload);
+      expect(JSON.stringify(hashInput)).not.toContain("Hidden Phase");
     });
 
-    it("the scene is not in the reading order: the entry that a (placeable) Phase hides is closed too (DR-MP4-41)", async () => {
+    it("an unresolved scene sends and hashes only Base when the Phase is hidden (N4)", async () => {
       oneSceneIndex("scene-2");
-      mockListPhases.mockResolvedValue([hidingPhase("scene-2")]);
-      resolvedAsBase("always");
-      mockConsistencyDb(baseEntry("always"));
+      mockListPhases.mockResolvedValue([hiddenPhase("scene-2")]);
+      mockConsistencyDb(baseCodex);
 
       const result = await buildConsistencyPayload(
         "proj-1",
@@ -466,10 +481,10 @@ describe("buildMultiPayload", () => {
         "gpt-4o-mini",
       );
 
-      expect(result.codexPayload).toEqual([]);
-      expect(mockComputeInputHash.mock.calls[0]![0]).toMatchObject({
-        codex: [],
-      });
+      expect(result.codexPayloadJson).toBe(JSON.stringify(baseCodexPayload));
+      const hashInput = mockComputeInputHash.mock.calls[0]![0];
+      expect(hashInput.codex).toEqual(baseCodexPayload);
+      expect(JSON.stringify(hashInput)).not.toContain("Hidden Phase");
     });
 
     it.each([
@@ -495,10 +510,9 @@ describe("buildMultiPayload", () => {
           resolutionMode: "reading",
         });
         mockListPhases.mockResolvedValue([
-          hidingPhase(anchorNodeId, contextModeOverride),
+          hiddenPhase(anchorNodeId, contextModeOverride),
         ]);
-        resolvedAsBase("always");
-        mockConsistencyDb(baseEntry("always"));
+        mockConsistencyDb(baseCodex);
 
         const result = await buildConsistencyPayload(
           "proj-1",
@@ -804,7 +818,7 @@ describe("buildMultiPayload", () => {
     expect(ids).toContain("s2");
   });
 
-  it("multi consistency は各 payload をその scene anchor で解決する", async () => {
+  it("multi consistency は各 payload をその scene anchor で AI 向けに解決する（N1）", async () => {
     const nodes = [makeNode("s1", "scene"), makeNode("s2", "scene")];
     mockGetState.mockReturnValue({ nodes });
     const sceneTimeIndex = buildSceneTimeIndex(nodes);
@@ -860,21 +874,20 @@ describe("buildMultiPayload", () => {
     expect(mockResolveCodexState.mock.calls[0]?.slice(5)).toEqual([
       sceneTimeIndex,
       "story",
+      { foldForAi: true },
     ]);
     expect(mockResolveCodexState.mock.calls[1]?.slice(5)).toEqual([
       sceneTimeIndex,
       "story",
+      { foldForAi: true },
     ]);
   });
 
-  // DR-MP4-46: the multi-scene path (folder・project scope) builds each scene's payload with the
-  // same buildCodexPayload, so an entry closed by the rule goes into none of them. Its hash input
-  // has no `codex` (existing design), so unlike the scene scope the hash does not change.
   it.each([
-    ["a hiding Phase with a null anchor", null],
-    ["a hiding Phase whose anchor the reading order does not have", "deleted"],
+    ["a hidden Phase with a null anchor", null],
+    ["a hidden Phase whose anchor the reading order does not have", "deleted"],
   ])(
-    "multi consistency: %s closes the entry in every scene's codex_payload_json",
+    "multi consistency: %s leaves only Base in each scene's payload (N5)",
     async (_label, anchorNodeId) => {
       const nodes = [makeNode("s1", "scene"), makeNode("s2", "scene")];
       mockGetState.mockReturnValue({ nodes });
@@ -882,57 +895,10 @@ describe("buildMultiPayload", () => {
         sceneTimeIndex: buildSceneTimeIndex(nodes),
         resolutionMode: "reading",
       });
-      mockListPhases.mockResolvedValue([
-        {
-          id: "phase-hide",
-          entryId: "entry-1",
-          anchorNodeId,
-          label: "hide",
-          summaryOverride: null,
-          contentOverride: null,
-          contextModeOverride: "hidden",
-          version: 0,
-          createdAt: "2026-01-01",
-          updatedAt: "2026-01-01",
-        },
-      ]);
-      mockResolveCodexState.mockReturnValue({
-        summary: "Base secret",
-        content: "Base secret body",
-        contextMode: "always",
-        detailValues: new Map(),
-      });
-      const sceneChain = () => ({
-        from: vi.fn().mockReturnThis(),
-        where: vi.fn().mockResolvedValue([{ content: "{}" }]),
-      });
-      const entriesChain = () => ({
-        from: vi.fn().mockReturnThis(),
-        where: vi.fn().mockResolvedValue([
-          {
-            id: "entry-1",
-            projectId: "proj-1",
-            type: "character",
-            name: "Alice",
-            summary: "Base secret",
-            content: "Base secret body",
-            contextMode: "always",
-          },
-        ]),
-      });
-      const detailsChain = () => ({
-        from: vi.fn().mockReturnThis(),
-        innerJoin: vi.fn().mockReturnThis(),
-        leftJoin: vi.fn().mockReturnThis(),
-        where: vi.fn().mockResolvedValue([]),
-      });
-      mockDb.select
-        .mockReturnValueOnce(sceneChain())
-        .mockReturnValueOnce(entriesChain())
-        .mockReturnValueOnce(detailsChain())
-        .mockReturnValueOnce(sceneChain())
-        .mockReturnValueOnce(entriesChain())
-        .mockReturnValueOnce(detailsChain());
+      mockListPhases.mockResolvedValue([hiddenPhase(anchorNodeId)]);
+      await mockWithRealPhaseResolver();
+      mockConsistencyDb(baseCodex);
+      mockConsistencyDb(baseCodex);
 
       const result = await buildMultiPayload(
         "proj-1",
@@ -947,8 +913,14 @@ describe("buildMultiPayload", () => {
         "s2",
       ]);
       for (const entry of result.scenes) {
-        expect(entry.codex_payload_json, entry.scene_id).toBe("[]");
+        expect(entry.codex_payload_json, entry.scene_id).toBe(
+          JSON.stringify(baseCodexPayload),
+        );
       }
+      // The multi-scene hash does not include Codex.
+      expect(
+        JSON.stringify(mockComputeInputHash.mock.calls[0]![0]),
+      ).not.toContain("Hidden Phase");
       expect(mockComputeInputHash.mock.calls[0]![0]).not.toHaveProperty(
         "codex",
       );

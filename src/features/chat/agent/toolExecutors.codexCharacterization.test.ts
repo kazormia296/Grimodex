@@ -5,8 +5,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
  * MP-4b PR-8b：Codex の hidden を通る read tool 4 本（search_codex・list_codex_by_type・
  * search_codex_by_tags・find_related_entries）の、PR-0 の golden が覆わない legacy の挙動の特性試験。
  * **共有 core へ移す前に未変更の legacy で通し、移した後も無変更で通る**ことが「結果を 1 byte も
- * 変えない」の証拠になる（DR-MP4-40）。基準は DR-MP4-41 の後の挙動（場面を解決できないときは、
- * Phase が hidden にする項目を hidden に倒す）。
+ * 変えない」の証拠になる（DR-MP4-40）。Phase の可視性に関する期待は N1・N4 に追従する。
  *
  * 実 sql.js（browser-mock）の `@/db/client` に、PR-0 の seed（`legacyReadSeed.ts`。触らない）と、この
  * file の中で足す行（entry・tag・Phase）を入れ、`executeTool` で 4 本を呼ぶ。
@@ -15,7 +14,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
  * - （送った呼出しの列の固定は、seed だけの world で流す必要があるので `toolExecutors.codexCalls.test.ts`。）
  * - store の読取り位置：search_codex_by_tags・find_related_entries（起点の判定と結果落としの 2 回）で、
  *   DB の最中に場面を切り替える。起点が無いとき場面は読まない。
- * - Phase の解決：reading・story・auto、base 公開を Phase が hidden にする、場面が null・空・空白だけ・
+ * - Phase の解決：reading・story・auto、hidden の Phase を飛ばす、場面が null・空・空白だけ・
  *   読む順に無い id・前後に空白（DR-MP4-41）。
  * - scope あり（projectId は store、場面は scope）・なし（store の activeSceneId）。
  * - 判定の途中で project が切り替わると、全部 hidden（DR-MP4-41 (b)）。tool 自身の DB の最中の切替は
@@ -77,7 +76,7 @@ interface ExtraEntry {
 }
 
 const EXTRA_ENTRIES: readonly ExtraEntry[] = [
-  // base 公開。Phase が n-s2 から hidden にする（reading では s2 で隠れ、s1 では出る）。魔法タグ。
+  // base 公開で、n-s2 に hidden の Phase を持つ。魔法タグ。
   {
     id: "cx-late",
     name: "遅れの客",
@@ -85,13 +84,21 @@ const EXTRA_ENTRIES: readonly ExtraEntry[] = [
     tags: '[{"name":"魔法","color":null}]',
     tag: "t-magic",
   },
-  // base 公開。Phase が n-s3 から hidden にする（読む順で s2 の後ろ、物語時間では s2 の前）。
+  // base 公開で、n-s3 に hidden の Phase を持つ。
   { id: "cx-story", name: "物語の客", summary: "物語時間の例" },
-  // find_related の起点。Phase が n-s2 から hidden にする。
+  // find_related の起点。n-s2 に hidden の Phase を持つ。
   { id: "cx-src", name: "起点甲", summary: "起点の要約" },
   { id: "cx-rel-a", name: "友人", summary: "起点甲の友" },
-  // 関連の 1 件。Phase が n-s2 から hidden にする。
+  // 関連の 1 件。n-s2 に hidden の Phase を持つ。
   { id: "cx-rel-hid", name: "影", summary: "起点甲の影" },
+  // N1: hidden Phase が時点を区別しなくなるので、公開 Phase の解除で場面の読取位置を検証する。
+  {
+    id: "cx-release",
+    name: "証人",
+    summary: "起点甲の証人",
+    mode: "hidden",
+    tag: "t-magic",
+  },
   // aliases の癖。
   {
     id: "cx-alias-broken",
@@ -145,6 +152,13 @@ const EXTRA_PHASES: ReadonlyArray<{
     anchor: "n-s2",
     mode: "hidden",
     at: "2026-01-01T00:00:04.000Z",
+  },
+  {
+    id: "ph-release-s2",
+    entry: "cx-release",
+    anchor: "n-s2",
+    mode: "mentioned",
+    at: "2026-01-01T00:00:05.000Z",
   },
 ];
 
@@ -246,61 +260,64 @@ const switchScene = (sceneId: string | null) => () =>
 // ---------------------------------------------------------------------------
 
 describe("store の読取り位置（場面は DB と dense の await の後で読む）", () => {
-  it("search_codex_by_tags：場面はタグの join の DB の読みの後で読む（最中に n-s2 へ切り替えると、n-s2 から hidden の cx-late が落ちる）", async () => {
+  it("search_codex_by_tags：場面はタグの join の DB の読みの後で読む（N1、n-s2 で公開 Phase が解除）", async () => {
     await setWorld(MAIN_S1);
     const control = await run("search_codex_by_tags", { tags: ["魔法"] });
-    expect(idsOf(control)).toContain("cx-late");
+    expect(idsOf(control)).not.toContain("cx-release");
     await setWorld(MAIN_S1);
     const hook = onFirstSql(/codex_entry_tags/iu, switchScene("n-s2"));
     const switched = await run("search_codex_by_tags", { tags: ["魔法"] });
     expect(hook.fired()).toBe(1);
-    expect(idsOf(switched)).not.toContain("cx-late");
+    expect(idsOf(switched)).toContain("cx-release");
+    expect(idsOf(switched)).toContain("cx-late");
     expect(idsOf(switched)).toContain("c-aria");
   });
 
-  it("list_codex_by_type：場面は DB の読みの後で読む（最中に n-s2 へ切り替えると cx-late が落ちる）", async () => {
+  it("list_codex_by_type：場面は DB の読みの後で読む（N1、n-s2 で公開 Phase が解除）", async () => {
     await setWorld(MAIN_S1);
     expect(
       idsOf(await run("list_codex_by_type", { type: "character" })),
-    ).toContain("cx-late");
+    ).not.toContain("cx-release");
     await setWorld(MAIN_S1);
     const hook = onFirstSql(/from "codex_entries"/iu, switchScene("n-s2"));
     const switched = await run("list_codex_by_type", { type: "character" });
     expect(hook.fired()).toBe(1);
-    expect(idsOf(switched)).not.toContain("cx-late");
+    expect(idsOf(switched)).toContain("cx-release");
+    expect(idsOf(switched)).toContain("cx-late");
   });
 
-  it("find_related_entries：起点の判定の場面は起点の select の後で読む（最中に n-s2 へ切り替えると、n-s2 から hidden の起点は Entry not found）", async () => {
+  it("find_related_entries：起点の判定の場面は起点の select の後で読む（N1、n-s2 で公開 Phase が解除）", async () => {
     await setWorld(MAIN_S1);
-    const control = await run("find_related_entries", { id: "cx-src" });
-    expect(idsOf(control)).toEqual(["cx-rel-a", "cx-rel-hid"]);
+    const control = await run("find_related_entries", { id: "cx-release" });
+    expect(control.summary).toBe("Entry not found");
     await setWorld(MAIN_S1);
     const hook = onFirstSql(
       /"codex_entries"\."id" = \?/iu,
       switchScene("n-s2"),
     );
-    const switched = await run("find_related_entries", { id: "cx-src" });
+    const switched = await run("find_related_entries", { id: "cx-release" });
     expect(hook.fired()).toBe(1);
-    expect(switched.summary).toBe("Entry not found");
+    expect(switched.summary).toBe("0 related to 証人");
     expect(switched.content).toEqual([]);
   });
 
-  it("find_related_entries：結果を落とす場面は、関連の select の後に読み直す（起点の判定は n-s1 のまま。最中に n-s2 へ切り替えると cx-rel-hid だけが落ちる）", async () => {
+  it("find_related_entries：結果を落とす場面は、関連の select の後に読み直す（N1、n-s2 に切り替わると関連の cx-release が解除）", async () => {
     await setWorld(MAIN_S1);
-    // 起点は c-mage（Phase なし）。cx-rel-hid は c-mage に関連しないので、起点 cx-src の関連で見る：
-    // 起点 cx-src は n-s2 から hidden だが、起点の判定は n-s1 で済んでいる。
+    const control = await run("find_related_entries", { id: "cx-src" });
+    expect(idsOf(control)).toEqual(["cx-rel-a", "cx-rel-hid"]);
+    await setWorld(MAIN_S1);
     const hook = onFirstSql(/like/iu, switchScene("n-s2"));
     const switched = await run("find_related_entries", { id: "cx-src" });
     expect(hook.fired()).toBe(1);
-    expect(idsOf(switched)).toEqual(["cx-rel-a"]);
-    expect(switched.summary).toBe("1 related to 起点甲");
+    expect(idsOf(switched)).toEqual(["cx-rel-a", "cx-rel-hid", "cx-release"]);
+    expect(switched.summary).toBe("3 related to 起点甲");
   });
 
-  it("search_codex：場面は dense の await の後で読む（dense の最中に n-s2 へ切り替えると cx-late が落ちる）", async () => {
+  it("search_codex：場面は dense の await の後で読む（N1、n-s2 で公開 Phase が解除）", async () => {
     await setWorld(MAIN_S1);
     legacyReadInvokeBridge.override("codex_semantic_search", () => []);
-    expect(idsOf(await run("search_codex", { query: "遅れの客" }))).toContain(
-      "cx-late",
+    expect(idsOf(await run("search_codex", { query: "証人" }))).not.toContain(
+      "cx-release",
     );
     await setWorld(MAIN_S1);
     legacyReadInvokeBridge.override("codex_semantic_search", () => []);
@@ -311,9 +328,9 @@ describe("store の読取り位置（場面は DB と dense の await の後で�
         useTreeStore.setState({ activeSceneId: "n-s2" });
       }
     });
-    const switched = await run("search_codex", { query: "遅れの客" });
+    const switched = await run("search_codex", { query: "証人" });
     expect(fired).toBe(1);
-    expect(idsOf(switched)).not.toContain("cx-late");
+    expect(idsOf(switched)).toContain("cx-release");
   });
 
   it("find_related_entries：起点が存在しない id のときは、場面を読まず、判定の SQL も打たない（store は project の 1 回だけ。SQL は起点の select 1 本）", async () => {
@@ -368,78 +385,89 @@ describe("Phase の解決（reading・story・auto、場面が解決できない
     return idsOf(await run("list_codex_by_type", { type: "character" }));
   };
 
-  it("reading：base 公開で Phase が n-s2 から hidden にする cx-late は、n-s1 で出て n-s2・n-s3 で落ちる。base hidden の c-released は n-s3 で出る", async () => {
+  it("reading：base 公開で hidden の Phase を持つ cx-late は公開のまま、c-released は n-s3 で解除（N1）", async () => {
     const s1 = await listCharacters(MAIN_S1);
     const s2 = await listCharacters(MAIN_S2);
     const s3 = await listCharacters(MAIN_S3);
     expect(s1).toContain("cx-late");
-    expect(s2).not.toContain("cx-late");
-    expect(s3).not.toContain("cx-late");
+    expect(s2).toContain("cx-late");
+    expect(s3).toContain("cx-late");
     expect(s1).not.toContain("c-released");
     expect(s2).not.toContain("c-released");
     expect(s3).toContain("c-released");
     expect(s1).toContain("c-aria");
   });
 
-  it("n-s3 の Phase が hidden にする cx-story：reading では n-s2 で出る（n-s3 は n-s2 の後ろ）、story では n-s2 で落ちる（物語時間で n-s3 が先）。auto は seed の全場面に物語時間が無いので reading に退く", async () => {
+  it("n-s2 で c-released を解除するのは story のみ。auto は reading に退き、cx-story の hidden Phase はどの軸でも飛ばす（N1）", async () => {
     const reading = await listCharacters({
       ...MAIN_S2,
       resolutionMode: "reading",
     });
     const story = await listCharacters({ ...MAIN_S2, resolutionMode: "story" });
     const auto = await listCharacters({ ...MAIN_S2, resolutionMode: "auto" });
-    expect(reading).toContain("cx-story");
-    expect(story).not.toContain("cx-story");
-    expect(auto).toContain("cx-story");
+    for (const ids of [reading, story, auto]) expect(ids).toContain("cx-story");
+    expect(story).toContain("c-released");
+    expect(reading).not.toContain("c-released");
+    expect(auto).not.toContain("c-released");
   });
 
-  it("場面が null・空・空白だけ・読む順に無い id のとき、Phase が hidden にする項目は hidden に倒す。Phase を持たない項目と、base hidden が Phase で解除される c-released は、結果が変わる（DR-MP4-41）", async () => {
+  it("場面が null・空・空白だけ・読む順に無い id のとき、既知の hidden Phase は base を閉じず、base hidden は解除されない（N4）", async () => {
     for (const sceneId of [null, "", "   ", "n-not-in-index"]) {
       await setWorld(MAIN_S1);
       useTreeStore.setState({ activeSceneId: sceneId as string });
       const ids = idsOf(await run("list_codex_by_type", { type: "character" }));
       expect(ids, String(sceneId)).toContain("c-aria");
-      expect(ids, String(sceneId)).not.toContain("cx-late");
-      expect(ids, String(sceneId)).not.toContain("cx-story");
+      expect(ids, String(sceneId)).toContain("cx-late");
+      expect(ids, String(sceneId)).toContain("cx-story");
       expect(ids, String(sceneId)).not.toContain("c-released");
       expect(ids, String(sceneId)).not.toContain("c-secret");
     }
   });
 
-  it("前後に空白のある activeSceneId は trim されて n-s2 になる", async () => {
+  it("前後に空白のある activeSceneId は trim され、n-s2 の公開 Phase で解除される（N1）", async () => {
     await setWorld(MAIN_S1);
     useTreeStore.setState({ activeSceneId: "  n-s2  " });
     const ids = idsOf(await run("list_codex_by_type", { type: "character" }));
-    expect(ids).not.toContain("cx-late");
+    expect(ids).toContain("cx-release");
+    expect(ids).toContain("cx-late");
     expect(ids).toContain("c-aria");
   });
 
-  it("4 本とも同じ判定を通る：n-s2 では cx-late が search_codex・tags・find_related（起点 c-mage）のどれにも出ない", async () => {
+  it("4 本とも n-s2 の hidden Phase を飛ばし、公開 base を返す（N1・N6）", async () => {
     await setWorld(MAIN_S2);
-    expect(idsOf(await run("search_codex", { query: "遅れの客" }))).toEqual([]);
+    const search = await run("search_codex", { query: "遅れの客" });
+    expect(search.content).toEqual([
+      expect.objectContaining({ id: "cx-late", summary: "老魔術師の客" }),
+    ]);
+    expect(
+      idsOf(await run("list_codex_by_type", { type: "character" })),
+    ).toContain("cx-late");
     expect(
       idsOf(await run("search_codex_by_tags", { tags: ["魔法"] })),
-    ).not.toContain("cx-late");
+    ).toContain("cx-late");
     expect(
       idsOf(await run("find_related_entries", { id: "c-mage" })),
-    ).not.toContain("cx-late");
+    ).toContain("cx-late");
     await setWorld(MAIN_S1);
     expect(
       idsOf(await run("find_related_entries", { id: "c-mage" })),
     ).toContain("cx-late");
   });
 
-  it("find_related_entries の起点：Phase が n-s2 から hidden にする起点は、n-s1 では使え、n-s2 と場面なしでは Entry not found（存在しない id と同じ応答）", async () => {
+  it("find_related_entries の起点：公開 base を起点にできる（n-s2 は N1、場面なしは N4）", async () => {
     await setWorld(MAIN_S1);
     expect((await run("find_related_entries", { id: "cx-src" })).summary).toBe(
       "2 related to 起点甲",
     );
-    for (const world of [MAIN_S2, { projectId: "p-main" }]) {
+    for (const [world, expectedCount] of [
+      [MAIN_S2, 3],
+      [{ projectId: "p-main" }, 2],
+    ] as const) {
       await setWorld(world);
       const result = await run("find_related_entries", { id: "cx-src" });
-      expect(result.summary).toBe("Entry not found");
-      expect(result.content).toEqual([]);
-      expect(result.tokensUsed).toBe(0);
+      expect(result.summary).toBe(`${expectedCount} related to 起点甲`);
+      expect(idsOf(result)).toHaveLength(expectedCount);
+      expect(idsOf(result)).toContain("cx-rel-hid");
     }
   });
 });
@@ -452,21 +480,21 @@ describe("scope あり（projectId は store、場面は scope）／なし（sto
   const SCOPE_S3 = { scope: { projectId: "p-other", currentSceneId: "n-s3" } };
   const SCOPE_NULL = { scope: { projectId: "p-other", currentSceneId: null } };
 
-  it("scope の場面が使われ、store の場面は無視される。projectId は scope でなく store（p-main の行が出る）", async () => {
+  it("scope の場面が使われ、store の場面は無視される。projectId は scope でなく store（p-main の行が出る、N1）", async () => {
     await setWorld(MAIN_S1);
     for (const [tool, params] of [
       ["list_codex_by_type", { type: "character" }],
       ["search_codex_by_tags", { tags: ["魔法"] }],
-      ["find_related_entries", { id: "c-mage" }],
+      ["find_related_entries", { id: "cx-src" }],
     ] as const) {
       const plain = idsOf(await run(tool, params));
       const scoped = idsOf(await run(tool, params, SCOPE_S3));
-      // n-s1 では cx-late が出る。scope の n-s3 では落ちる（n-s2 から hidden）。
-      expect(plain, tool).toContain("cx-late");
-      expect(scoped, tool).not.toContain("cx-late");
-      expect(scoped, tool).toContain(
-        tool === "find_related_entries" ? "c-aria" : "c-aria",
-      );
+      const publicId =
+        tool === "find_related_entries" ? "cx-rel-hid" : "cx-late";
+      expect(plain, tool).toContain(publicId);
+      expect(scoped, tool).toContain(publicId);
+      expect(plain, tool).not.toContain("cx-release");
+      expect(scoped, tool).toContain("cx-release");
     }
     // c-released は n-s3 の Phase で解除される（store は n-s1 なので scope なしでは出ない）。
     expect(
@@ -477,13 +505,14 @@ describe("scope あり（projectId は store、場面は scope）／なし（sto
     ).toContain("c-released");
   });
 
-  it("scope の場面が null なら base（場面なし）で、Phase が hidden にする項目は hidden。store の場面は読まない", async () => {
-    await setWorld(MAIN_S1);
+  it("scope の場面が null なら base（場面なし）で、hidden の Phase だけでは閉じず、store の場面も使わない（N4）", async () => {
+    await setWorld(MAIN_S3);
     const ids = idsOf(
       await run("list_codex_by_type", { type: "character" }, SCOPE_NULL),
     );
     expect(ids).toContain("c-aria");
-    expect(ids).not.toContain("cx-late");
+    expect(ids).toContain("cx-late");
+    expect(ids).not.toContain("c-released");
   });
 
   it("search_codex も scope の場面を dense の後に使い、projectId は store。呼出しの途中で store の場面を変えても見ない", async () => {
@@ -548,7 +577,7 @@ describe("scope あり（projectId は store、場面は scope）／なし（sto
     expect(idsOf(result as Result)).toContain("cx-late");
   });
 
-  it("scope は read-only 経路（executeReadOnlyTool）でも同じ", async () => {
+  it("scope は read-only 経路（executeReadOnlyTool）でも同じ（N1）", async () => {
     await setWorld(MAIN_S1);
     const result = await executeReadOnlyTool(
       "list_codex_by_type",
@@ -558,7 +587,7 @@ describe("scope あり（projectId は store、場面は scope）／なし（sto
     );
     const ids = (result.content as Array<{ id: string }>).map((r) => r.id);
     expect(ids).toContain("c-released");
-    expect(ids).not.toContain("cx-late");
+    expect(ids).toContain("cx-late");
   });
 
   it("scope があっても project が store に無ければ No active project（scope の projectId は使わない）", async () => {
@@ -631,14 +660,15 @@ describe("判定の途中で project が切り替わったら、全部 hidden（
     expect(result.summary).toBe("0 related to 老魔術師");
   });
 
-  it("tool 自身の DB の読みの最中の切替は、判定の前に済むので (b) の対象でなく、その後の判定は (a) に従う（index が空で場面が読む順に無い：Phase が hidden にする項目は hidden、Phase を持たない公開の項目は残る）", async () => {
+  it("tool 自身の DB の読みの最中の切替は、判定の前に済むので (b) の対象でなく、その後は N4・N5 に従う（index が空でも公開 base は残る）", async () => {
     await setWorld(MAIN_S1);
     const hook = onFirstSql(/from "codex_entries"/iu, reset);
     const result = await run("list_codex_by_type", { type: "character" });
     expect(hook.fired()).toBe(1);
     const ids = idsOf(result);
     expect(ids).toContain("c-aria");
-    expect(ids).not.toContain("cx-late");
+    expect(ids).toContain("cx-late");
+    expect(ids).not.toContain("c-released");
     expect(ids).not.toContain("c-secret");
   });
 });

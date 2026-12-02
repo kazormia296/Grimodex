@@ -120,6 +120,10 @@ export const CODEX_ENTRY_SEED: readonly SeedTable[] = [
         parentId: "ge-scene-parent",
         summary: "場面切替前の子要約",
       }),
+      entry("ge-scene-release-child", "場面切替で解除される子", {
+        parentId: "ge-scene-parent",
+        mode: "hidden",
+      }),
       entry("ge-released-old", "解除される項目", {
         aliases: null,
         summary: "SECRET-BASE-SUMMARY",
@@ -257,6 +261,7 @@ export const CODEX_ENTRY_SEED: readonly SeedTable[] = [
         mode: "mentioned",
       }),
       phase("ge-phase-rehide", "ge-released-old", "n-s3", {
+        body: "SECRET-PHASE-REHIDE",
         mode: "hidden",
       }),
       phase("ge-phase-release-child", "ge-release-child", "n-s2", {
@@ -280,6 +285,10 @@ export const CODEX_ENTRY_SEED: readonly SeedTable[] = [
       phase("ge-phase-scene-hide", "ge-scene-child", "n-s2", {
         mode: "hidden",
       }),
+      phase("ge-phase-scene-release-child", "ge-scene-release-child", "n-s2", {
+        summary: "場面切替後の公開要約",
+        mode: "mentioned",
+      }),
       phase("ge-phase-orphan-null", "ge-orphan-null", null, {
         body: "SECRET-PHASE-ORPHAN-NULL",
         mode: "hidden",
@@ -289,19 +298,21 @@ export const CODEX_ENTRY_SEED: readonly SeedTable[] = [
         mode: "hidden",
       }),
       phase("ge-phase-orphan-null-release", "ge-orphan-null-release", "n-s1", {
-        body: "SECRET-PHASE-ORPHAN-NULL-RELEASE",
+        body: "PUBLIC-ORPHAN-NULL-RELEASE",
         mode: "mentioned",
       }),
       phase("ge-phase-orphan-null-hide", "ge-orphan-null-release", null, {
+        body: "SECRET-PHASE-ORPHAN-NULL-HIDE",
         mode: "hidden",
       }),
       phase(
         "ge-phase-orphan-index-release",
         "ge-orphan-index-release",
         "n-s1",
-        { body: "SECRET-PHASE-ORPHAN-INDEX-RELEASE", mode: "mentioned" },
+        { body: "PUBLIC-ORPHAN-INDEX-RELEASE", mode: "mentioned" },
       ),
       phase("ge-phase-orphan-index-hide", "ge-orphan-index-release", "x-s1", {
+        body: "SECRET-PHASE-ORPHAN-INDEX-HIDE",
         mode: "hidden",
       }),
       phase("ge-phase-orphan-public", "ge-orphan-public", null, {

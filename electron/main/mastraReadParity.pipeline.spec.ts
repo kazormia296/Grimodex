@@ -1664,32 +1664,43 @@ describe("the Codex visibility decision of the read core (PR-8a) on Main's adapt
     ).rejects.toBeInstanceOf(CoreProjectRequiredError);
   });
 
-  it("two phases of one entry at one scene with the same created_at are ordered by id (K-4: the real database gives them in the order the resolver then fixes)", async () => {
-    // `c-mage` is public. `ph-tie-b` hides it and `ph-tie-a` shows it, both at n-s1
-    // with the same time: the resolver orders them by id, so the later id (b) wins.
+  it("same-time Phases are ordered by id (K-4) and the last hidden Phase is skipped for AI (N1)", async () => {
+    // At n-s1 the last public override (b) wins after the hidden Phase (c) is skipped.
     const phase = (id: string, mode: string) => ({
-      sql: "INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, label, context_mode_override, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      sql: "INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, label, summary_override, content_override, context_mode_override, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
       params: [
         id,
         "c-mage",
         "n-s1",
-        id,
+        mode === "hidden" ? "Hidden Phase label" : id,
+        mode === "hidden" ? "Hidden Phase summary" : null,
+        mode === "hidden" ? "Hidden Phase body" : null,
         mode,
         "2026-01-02T00:00:00.000Z",
         "2026-01-02T00:00:00.000Z",
       ],
     });
     const ws = await startSeededWorkspace([
-      phase("ph-tie-b", "hidden"),
-      phase("ph-tie-a", "mentioned"),
+      phase("ph-tie-c", "hidden"),
+      phase("ph-tie-b", "always"),
+      phase("ph-tie-a", "suppress"),
     ]);
     const { ports } = await visibilityPorts(ws, "p-main", "n-s1");
     const atS1 = await resolveCodexAiVisibility(ports, {
       projectId: "p-main",
       entryIds: ["c-mage"],
       sceneId: "n-s1",
+      withContent: true,
     });
-    expect([...atS1.hidden]).toEqual(["c-mage"]);
+    expect([...atS1.hidden]).toEqual([]);
+    const text = atS1.texts.get("c-mage");
+    expect(text).toEqual({
+      summary: "塔に住む魔術師",
+      content: expect.stringContaining("塔に住む老魔術師。"),
+      released: false,
+      mode: "always",
+    });
+    expect(JSON.stringify(text)).not.toContain("Hidden Phase");
   });
 });
 

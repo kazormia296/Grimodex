@@ -292,7 +292,7 @@ describe("buildBeatContextForGeneration — hidden の Codex", () => {
     editor.destroy();
   });
 
-  it("起点の場面を失った（NULL）hidden の Phase を持つ項目は、場面が読む順に有っても要約を渡さない（DR-MP4-46。直す前は渡した）", async () => {
+  it("起点を失った hidden Phase を飛ばし、ビートには base の要約だけを渡す（N5）", async () => {
     const now = "2026-01-01T00:00:00.000Z";
     usePhaseStore.setState({
       sceneTimeIndex: buildSceneTimeIndex([
@@ -322,9 +322,9 @@ describe("buildBeatContextForGeneration — hidden の Codex", () => {
         id: "ph-akane",
         entryId: "char-akane",
         anchorNodeId: null,
-        label: "起点なし",
-        summaryOverride: null,
-        contentOverride: null,
+        label: "秘匿 Phase の名前",
+        summaryOverride: "秘匿 Phase の要約",
+        contentOverride: "秘匿 Phase の本文",
         contextModeOverride: "hidden",
         version: 0,
         createdAt: now,
@@ -341,7 +341,8 @@ describe("buildBeatContextForGeneration — hidden の Codex", () => {
     );
     expect(result.ok).toBe(true);
     if (result.ok) {
-      expect(result.ctx.codexSummaries).toBe("");
+      expect(result.ctx.codexSummaries).toBe("- 朱音: 主人公。雨を嫌う。");
+      expect(JSON.stringify(result.ctx)).not.toContain("秘匿 Phase");
     }
     editor.destroy();
   });

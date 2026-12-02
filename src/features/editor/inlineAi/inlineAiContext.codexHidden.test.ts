@@ -238,8 +238,8 @@ describe("Phase が hidden を解除した Codex", () => {
   });
 });
 
-describe("起点の場面を失った hidden の Phase（DR-MP4-46。直す前は公開のまま渡った）", () => {
-  it("NULL の起点の hidden の Phase を持つ項目は、場面が読む順に有っても要約を渡さない", async () => {
+describe("起点の場面を失った hidden の Phase", () => {
+  it("起点を失った hidden Phase を飛ばし、インライン AI には base の要約だけを渡す（N5）", async () => {
     const now = "2026-01-01T00:00:00.000Z";
     usePhaseStore.setState({
       sceneTimeIndex: buildSceneTimeIndex([
@@ -274,9 +274,9 @@ describe("起点の場面を失った hidden の Phase（DR-MP4-46。直す前�
         id: "ph-a",
         entryId: "a",
         anchorNodeId: null,
-        label: "起点なし",
-        summaryOverride: null,
-        contentOverride: null,
+        label: "秘匿 Phase の名前",
+        summaryOverride: "秘匿 Phase の要約",
+        contentOverride: "秘匿 Phase の本文",
         contextModeOverride: "hidden",
         version: 0,
         createdAt: now,
@@ -292,7 +292,8 @@ describe("起点の場面を失った hidden の Phase（DR-MP4-46。直す前�
       projectId: "p1",
       sceneId: "scene-1",
     });
-    expect(ctx.codexSummaries).toBe("");
+    expect(ctx.codexSummaries).toBe("- Alice: 勇敢な騎士");
+    expect(JSON.stringify(ctx)).not.toContain("秘匿 Phase");
     h.phases = [];
   });
 });

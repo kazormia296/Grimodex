@@ -199,14 +199,14 @@ describe("inferReadings × 実物の hidden 判定 × 実物の DB 層", () => {
     expect(h.send).not.toHaveBeenCalled();
   });
 
-  it("base が mentioned で Phase の override が hidden なら、inferReadings は送らない（場面を渡さない＝場面を解決できないので、Phase が hidden にする項目は hidden に倒す。DR-MP4-41 の Q1・Q3）", async () => {
+  it("場面なしでも hidden の孤児 Phase は base の読み推定を妨げない（N4・N5）", async () => {
     await putEntry("mentioned", "mentioned");
     const now = new Date().toISOString();
     await db.insert(codexEntryPhases).values({
       id: "phase-hide-1",
       entryId: ENTRIES.mentioned.id,
       anchorNodeId: null,
-      label: "hide",
+      label: "HIDDEN-PHASE-LABEL",
       contextModeOverride: "hidden",
       createdAt: now,
       updatedAt: now,
@@ -219,8 +219,10 @@ describe("inferReadings × 実物の hidden 判定 × 実物の DB 層", () => {
 
     const result = await inferReadings([yomiEntry("mentioned")]);
 
-    expect(h.send).not.toHaveBeenCalled();
-    expect(result.size).toBe(0);
+    expect(h.send).toHaveBeenCalledTimes(1);
+    expect(sentPrompt()).toContain(ENTRIES.mentioned.surface);
+    expect(sentPrompt()).not.toContain("HIDDEN-PHASE-LABEL");
+    expect(result.size).toBe(1);
   });
 
   it("Phase が hidden にしない（suppress の override だけ）項目は、場面を渡さなくても今までどおり送る（Q1 は Phase が hidden にする項目だけ）", async () => {
@@ -263,7 +265,7 @@ describe("listCodexIdsHiddenFromAi（実物）の判定の基準", () => {
     ).toEqual([...ids].sort());
   });
 
-  it("sceneId を渡さない（場面を解決できない）と、Phase が hidden にする項目は hidden に倒し、base が hidden の項目は解除の Phase があっても hidden のまま（DR-MP4-41 の Q1・Q3。codexYomi の入口）", async () => {
+  it("場面なしでは hidden の Phase を持つ公開 base は開き、解除 Phase のある hidden の base は閉じる（N4・N5）", async () => {
     await putEntry("mentioned", "mentioned");
     await putEntry("hidden", "hidden");
     const now = new Date().toISOString();
@@ -292,12 +294,12 @@ describe("listCodexIdsHiddenFromAi（実物）の判定の基準", () => {
       projectId: P1,
     });
 
-    expect([...hidden].sort()).toEqual([...ids].sort());
+    expect([...hidden]).toEqual([ENTRIES.hidden.id]);
   });
 });
 
 describe("listYomiHiddenIds（実物。単体推定・一括の事前判定）", () => {
-  it("base が mentioned で Phase だけが hidden にする項目と、base が hidden の項目を返し、公開の項目は返さない（DR-MP4-41）", async () => {
+  it("base が hidden の項目だけを返す（場面なし・hidden の孤児 Phase は閉鎖しない、N4・N5）", async () => {
     await putEntry("mentioned", "mentioned");
     await putEntry("always", "always");
     await putEntry("hidden", "hidden");
@@ -318,8 +320,6 @@ describe("listYomiHiddenIds（実物。単体推定・一括の事前判定）",
       ENTRIES.hidden.id,
     ]);
 
-    expect([...hidden].sort()).toEqual(
-      [ENTRIES.mentioned.id, ENTRIES.hidden.id].sort(),
-    );
+    expect([...hidden]).toEqual([ENTRIES.hidden.id]);
   });
 });
