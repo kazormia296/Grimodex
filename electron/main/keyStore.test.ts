@@ -12,11 +12,14 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { dispatchInvoke, type NapiBackendLike } from "../shared/ipcContract.js";
 import {
   buildKeyStoreShellHandlers,
   createKeyStore,
+  guardAiSettingsSave,
+  readKeyStoreAiSettings,
   type SafeStorageLike,
 } from "./keyStore.js";
 
@@ -86,33 +89,17 @@ describe("createKeyStore", () => {
     expect(ks2.hasApiKey("anthropic", null)).toBe(true);
   });
 
-  it("delete は legacy 候補も含めて全消しする（default→grimodex-user 対称）", () => {
-    const ks = createKeyStore(dir, fakeStorage());
-    // "default" と legacy(grimodex-user) の両方にキーがある状態を作る。
-    ks.saveApiKey("openai-compatible", "default", "sk-default");
-    ks.saveApiKey("openai-compatible", null, "sk-legacy"); // account=grimodex-user
-    expect(ks.hasApiKey("openai-compatible", "default")).toBe(true);
-    ks.deleteApiKey("openai-compatible", "default");
-    // 両候補が消え、has は false（無反応バグの回帰ガード）。
-    expect(ks.hasApiKey("openai-compatible", "default")).toBe(false);
-  });
-
   it("OpenAI 互換の endpoint 別キーは独立、未設定は空文字（任意）", () => {
     const ks = createKeyStore(dir, fakeStorage());
-    ks.saveApiKey("openai-compatible", "ep1", "sk-ep1");
-    const settings = {
-      provider: "openai-compatible",
-      openaiCompatibleEndpoints: [{ id: "ep1" }, { id: "ep2" }],
-      activeOpenaiCompatibleEndpointId: "ep1",
-    };
+    const settings = compatibleSettings([
+      { id: "ep1", baseUrl: ORIGINAL_URL },
+      { id: "ep2", baseUrl: ORIGINAL_URL },
+    ]);
+    ks.saveApiKey(COMPAT, "ep1", "sk-ep1", settings);
     expect(ks.resolveApiKeyForRequest(settings, undefined, undefined)).toBe(
       "sk-ep1",
     );
-    // active を ep2 へ（未設定）→ 任意なので空文字。
-    const settings2 = { ...settings, activeOpenaiCompatibleEndpointId: "ep2" };
-    expect(ks.resolveApiKeyForRequest(settings2, undefined, undefined)).toBe(
-      "",
-    );
+    expect(ks.resolveApiKeyForRequest(settings, undefined, "ep2")).toBe("");
   });
 
   it("必須プロバイダのキー未設定は resolve が throw する", () => {
@@ -164,21 +151,13 @@ describe("createKeyStore", () => {
   it("復号失敗は伝播し、legacy キーへ無言フォールバックしない", () => {
     const storage = fakeStorage();
     const ks = createKeyStore(dir, storage);
-    ks.saveApiKey("openai-compatible", "default", "sk-primary");
-    ks.saveApiKey("openai-compatible", null, "sk-legacy");
+    writeLegacyKeys({ "grimodex-user": "sk-legacy" });
+    ks.saveApiKey(COMPAT, "default", "sk-primary", defaultSettings());
     storage.decryptString = () => {
       throw new Error("decrypt failed");
     };
     expect(() =>
-      ks.resolveApiKeyForRequest(
-        {
-          provider: "openai-compatible",
-          openaiCompatibleEndpoints: [{ id: "default" }],
-          activeOpenaiCompatibleEndpointId: "default",
-        },
-        undefined,
-        undefined,
-      ),
+      ks.resolveApiKeyForRequest(defaultSettings(), undefined, undefined),
     ).toThrow("保存済み API キーを復号できません");
   });
 
@@ -227,10 +206,10 @@ describe("createKeyStore", () => {
     expect(JSON.stringify(stored)).not.toContain("sk-openai");
   });
 
-  it("existing safeStorage values win, including the default legacy fallback", () => {
+  it("existing safeStorage values win, including the default legacy fallback", async () => {
     const ks = createKeyStore(dir, fakeStorage());
+    writeLegacyKeys({ "grimodex-user": "safe-legacy" });
     ks.saveApiKey("openai", null, "safe-existing");
-    ks.saveApiKey("openai-compatible", null, "safe-legacy");
 
     expect(
       ks.importLegacyApiKeys([
@@ -242,23 +221,16 @@ describe("createKeyStore", () => {
         },
       ]),
     ).toEqual({ imported: 0, skippedExisting: 2 });
+    await ks.migrateOpenaiCompatibleKeys(async () => defaultSettings());
     expect(
       ks.resolveApiKeyForRequest({ provider: "openai" }, undefined, undefined),
     ).toBe("safe-existing");
     expect(
-      ks.resolveApiKeyForRequest(
-        {
-          provider: "openai-compatible",
-          openaiCompatibleEndpoints: [{ id: "default" }],
-          activeOpenaiCompatibleEndpointId: "default",
-        },
-        undefined,
-        undefined,
-      ),
+      ks.resolveApiKeyForRequest(defaultSettings(), undefined, undefined),
     ).toBe("safe-legacy");
   });
 
-  it("preserves a default-specific key when the same migration batch also has the legacy fallback", () => {
+  it("preserves a default-specific key when the same migration batch also has the legacy fallback", async () => {
     const ks = createKeyStore(dir, fakeStorage());
 
     expect(
@@ -275,16 +247,9 @@ describe("createKeyStore", () => {
         },
       ]),
     ).toEqual({ imported: 2, skippedExisting: 0 });
+    await ks.migrateOpenaiCompatibleKeys(async () => defaultSettings());
     expect(
-      ks.resolveApiKeyForRequest(
-        {
-          provider: "openai-compatible",
-          openaiCompatibleEndpoints: [{ id: "default" }],
-          activeOpenaiCompatibleEndpointId: "default",
-        },
-        undefined,
-        undefined,
-      ),
+      ks.resolveApiKeyForRequest(defaultSettings(), undefined, undefined),
     ).toBe("default-new");
   });
 
@@ -323,7 +288,7 @@ describe("createKeyStore", () => {
 describe("buildKeyStoreShellHandlers", () => {
   it("has/save/delete を keyStore へ委譲する", async () => {
     const ks = createKeyStore(dir, fakeStorage());
-    const handlers = buildKeyStoreShellHandlers(ks);
+    const handlers = buildKeyStoreShellHandlers(ks, async () => ({}));
     expect(await handlers.save_api_key({ provider: "openai", key: "sk" })).toBe(
       null,
     );
@@ -335,6 +300,7 @@ describe("buildKeyStoreShellHandlers", () => {
   it("必須文字列と endpointId の型違いを空文字/null に丸めず reject する", async () => {
     const handlers = buildKeyStoreShellHandlers(
       createKeyStore(dir, fakeStorage()),
+      async () => ({}),
     );
     await expect(
       handlers.save_api_key({ provider: "openai", key: 123 }),
@@ -345,5 +311,408 @@ describe("buildKeyStoreShellHandlers", () => {
     await expect(handlers.has_api_key({})).rejects.toThrow(
       /`provider`.*expected a string/,
     );
+  });
+});
+
+const COMPAT = "openai-compatible";
+const ORIGINAL_URL = "https://trusted.example/v1";
+const CHANGED_URL = "https://changed.example/v1";
+const LEGACY_SERVICE = "grimodex-openai-compatible";
+const MIGRATION_SERVICE = "grimodex-openai-compatible:origin-migration";
+
+function compatibleSettings(
+  openaiCompatibleEndpoints: { id: string; baseUrl: string }[],
+) {
+  return {
+    provider: COMPAT,
+    openaiCompatibleEndpoints,
+    activeOpenaiCompatibleEndpointId: openaiCompatibleEndpoints[0]?.id,
+  };
+}
+
+function defaultSettings(baseUrl = ORIGINAL_URL) {
+  return compatibleSettings([{ id: "default", baseUrl }]);
+}
+
+function readKeyFile(): Record<string, Record<string, string>> {
+  return JSON.parse(readFileSync(path.join(dir, "ai-keys.json"), "utf8"));
+}
+
+function writeLegacyKeys(keys: Record<string, string>) {
+  const file = path.join(dir, "ai-keys.json");
+  const existing = existsSync(file) ? readKeyFile() : {};
+  writeFileSync(
+    file,
+    JSON.stringify({
+      ...existing,
+      [LEGACY_SERVICE]: Object.fromEntries(
+        Object.entries(keys).map(([account, key]) => [
+          account,
+          fakeStorage().encryptString(key).toString("base64"),
+        ]),
+      ),
+    }),
+  );
+}
+
+function nativeSettings(initialSettings = defaultSettings()) {
+  let settings: unknown = initialSettings;
+  const native = {
+    getAiSettings: vi.fn(async () => JSON.stringify(settings)),
+    saveAiSettings: vi.fn(async (next: unknown) => {
+      settings = next;
+    }),
+    sendChatMessage: vi.fn(async () => "[]"),
+    sendChatMessageStream: vi.fn(async () => undefined),
+    sendInlineAiStream: vi.fn(async () => undefined),
+    sendAgentMessage: vi.fn(async () => "[]"),
+    listAiModels: vi.fn(async () => "[]"),
+    testAiConnection: vi.fn(async () => true),
+  };
+  const backend = native as unknown as NapiBackendLike;
+  const readSettings = readKeyStoreAiSettings(backend);
+  const secrets = createKeyStore(dir, fakeStorage());
+  const migrate = () => secrets.migrateOpenaiCompatibleKeys(readSettings);
+  const shell = buildKeyStoreShellHandlers(secrets, readSettings);
+  const guarded = guardAiSettingsSave(backend, migrate);
+  const deps = { backend: guarded, shell, secrets };
+  const saveSettings = (next: unknown) =>
+    dispatchInvoke("save_ai_settings", { settings: next }, deps);
+  return { native, secrets, shell, deps, migrate, saveSettings };
+}
+
+describe("OpenAI 互換キーの origin 結び付け", () => {
+  it.each([
+    ["host", CHANGED_URL],
+    ["scheme", "http://trusted.example/v1"],
+    ["port", "https://trusted.example:8443/v1"],
+  ])("%s が変わるとキーを引けず、元に戻すと引ける", async (_part, url) => {
+    const h = nativeSettings();
+    const args = { provider: COMPAT, endpointId: "default" };
+    await h.shell.save_api_key({ ...args, key: "fake-origin-key" });
+    expect(await h.saveSettings(defaultSettings(url))).toEqual({
+      ok: true,
+      value: null,
+    });
+    expect(
+      h.secrets.resolveApiKeyForRequest(
+        defaultSettings(url),
+        COMPAT,
+        "default",
+      ),
+    ).toBe("");
+    expect(
+      h.secrets.getApiKeyForRequest(defaultSettings(url), COMPAT, "default"),
+    ).toBeNull();
+    expect(await h.shell.has_api_key(args)).toBe(false);
+    await h.saveSettings(defaultSettings());
+    expect(
+      h.secrets.getApiKeyForRequest(defaultSettings(), COMPAT, "default"),
+    ).toBe("fake-origin-key");
+    expect(await h.shell.has_api_key(args)).toBe(true);
+  });
+
+  it("path、host の大文字、既定ポートの表記が変わっても同じ origin で引ける", async () => {
+    const h = nativeSettings();
+    const args = { provider: COMPAT, endpointId: "default" };
+    await h.shell.save_api_key({ ...args, key: "fake-same-origin" });
+    const changedPath = defaultSettings(
+      "HTTPS://TRUSTED.EXAMPLE:443/other/path",
+    );
+    await h.saveSettings(changedPath);
+    expect(
+      h.secrets.resolveApiKeyForRequest(changedPath, COMPAT, "default"),
+    ).toBe("fake-same-origin");
+    expect(await h.shell.has_api_key(args)).toBe(true);
+  });
+
+  it("IPC の追加引数を無視し、保存・照会とも Native の設定を使う", async () => {
+    const h = nativeSettings();
+    const args = { provider: COMPAT, endpointId: "default" };
+    await h.shell.save_api_key({
+      ...args,
+      key: "fake-snapshot-key",
+      origin: CHANGED_URL,
+      baseUrl: CHANGED_URL,
+      url: CHANGED_URL,
+    });
+    expect(await h.shell.has_api_key(args)).toBe(true);
+    await h.saveSettings(defaultSettings(CHANGED_URL));
+    expect(
+      await h.shell.has_api_key({
+        ...args,
+        origin: ORIGINAL_URL,
+        baseUrl: ORIGINAL_URL,
+        url: ORIGINAL_URL,
+      }),
+    ).toBe(false);
+    await h.shell.delete_api_key({
+      ...args,
+      origin: CHANGED_URL,
+      baseUrl: CHANGED_URL,
+      url: CHANGED_URL,
+    });
+    await h.saveSettings(defaultSettings());
+    expect(await h.shell.has_api_key(args)).toBe(false);
+  });
+
+  it("区切り文字、引用符、__proto__ を含む ID と origin の組を区別する", async () => {
+    const firstId = 'a|https://trusted.example,"__proto__"';
+    const secondId = "__proto__";
+    const settings = compatibleSettings([
+      { id: firstId, baseUrl: ORIGINAL_URL },
+      { id: secondId, baseUrl: CHANGED_URL },
+    ]);
+    const h = nativeSettings(settings);
+    await h.shell.save_api_key({
+      provider: COMPAT,
+      endpointId: firstId,
+      key: "fake-a",
+    });
+    expect(
+      h.secrets.getApiKeyForRequest(settings, COMPAT, secondId),
+    ).toBeNull();
+    await h.shell.save_api_key({
+      provider: COMPAT,
+      endpointId: secondId,
+      key: "fake-b",
+    });
+    expect(h.secrets.getApiKeyForRequest(settings, COMPAT, firstId)).toBe(
+      "fake-a",
+    );
+    expect(h.secrets.getApiKeyForRequest(settings, COMPAT, secondId)).toBe(
+      "fake-b",
+    );
+    const swapped = compatibleSettings([
+      { id: firstId, baseUrl: CHANGED_URL },
+      { id: secondId, baseUrl: ORIGINAL_URL },
+    ]);
+    expect(h.secrets.getApiKeyForRequest(swapped, COMPAT, firstId)).toBeNull();
+    expect(h.secrets.getApiKeyForRequest(swapped, COMPAT, secondId)).toBeNull();
+  });
+
+  it.each(["", "not-a-url", "ftp://trusted.example", "missing"])(
+    "origin が得られない設定で保存を拒否する (%s)",
+    async (baseUrl) => {
+      const settings =
+        baseUrl === "missing"
+          ? compatibleSettings([])
+          : defaultSettings(baseUrl);
+      const h = nativeSettings(settings);
+      const args = { provider: COMPAT, endpointId: "default" };
+      await expect(
+        h.shell.save_api_key({ ...args, key: "fake-invalid" }),
+      ).rejects.toThrow(/origin/);
+      expect(await h.shell.has_api_key(args)).toBe(false);
+      expect(
+        h.secrets.resolveApiKeyForRequest(settings, COMPAT, "default"),
+      ).toBe("");
+      expect(
+        h.secrets.getApiKeyForRequest(settings, COMPAT, "default"),
+      ).toBeNull();
+    },
+  );
+
+  it("削除は選んだ ID の全 origin と旧 account に適用される", async () => {
+    const settings = (baseUrl: string) =>
+      compatibleSettings([
+        { id: "default", baseUrl },
+        { id: "other", baseUrl: ORIGINAL_URL },
+      ]);
+    const h = nativeSettings(settings(ORIGINAL_URL));
+    const args = { provider: COMPAT, endpointId: "default" };
+    await h.shell.save_api_key({ ...args, key: "fake-first" });
+    await h.shell.save_api_key({
+      ...args,
+      endpointId: "other",
+      key: "fake-other",
+    });
+    await h.saveSettings(settings(CHANGED_URL));
+    await h.shell.save_api_key({ ...args, key: "fake-second" });
+    writeLegacyKeys({
+      default: "fake-old",
+      "grimodex-user": "fake-older",
+      other: "fake-other-old",
+    });
+    await h.shell.delete_api_key(args);
+    expect(
+      h.secrets.getApiKeyForRequest(settings(ORIGINAL_URL), COMPAT, "default"),
+    ).toBeNull();
+    expect(
+      h.secrets.getApiKeyForRequest(settings(CHANGED_URL), COMPAT, "default"),
+    ).toBeNull();
+    expect(
+      h.secrets.getApiKeyForRequest(settings(ORIGINAL_URL), COMPAT, "other"),
+    ).toBe("fake-other");
+    expect(Object.keys(readKeyFile()[LEGACY_SERVICE])).toEqual(["other"]);
+  });
+
+  it.each([
+    ["send_chat_message", "sendChatMessage"],
+    ["send_chat_message_stream", "sendChatMessageStream"],
+    ["send_inline_ai_stream", "sendInlineAiStream"],
+    ["send_agent_message", "sendAgentMessage"],
+    ["list_ai_models", "listAiModels"],
+    ["test_ai_connection", "testAiConnection"],
+  ] as const)(
+    "%s は origin 変更後に空のキーを Native に渡す",
+    async (cmd, method) => {
+      const h = nativeSettings();
+      const args = { provider: COMPAT, endpointId: "default" };
+      const request = {
+        ...args,
+        model: "fake-model",
+        messages: [],
+        tools: [],
+        streamId: "execution-1",
+        auditContext: {
+          expectedWorkspacePath: dir,
+          projectId: null,
+          operationId: "operation-1",
+          executionId: "execution-1",
+          parentExecutionId: null,
+          pathId: "test",
+        },
+        origin: ORIGINAL_URL,
+        baseUrl: ORIGINAL_URL,
+        url: ORIGINAL_URL,
+      };
+      await h.shell.save_api_key({ ...args, key: "fake-for-native" });
+      expect(await dispatchInvoke(cmd, request, h.deps)).toMatchObject({
+        ok: true,
+      });
+      expect(h.native[method]).toHaveBeenLastCalledWith(
+        request,
+        defaultSettings(),
+        "fake-for-native",
+      );
+      const changed = defaultSettings(CHANGED_URL);
+      await h.saveSettings(changed);
+      h.native.getAiSettings.mockClear();
+      expect(await dispatchInvoke(cmd, request, h.deps)).toMatchObject({
+        ok: true,
+      });
+      expect(h.native[method]).toHaveBeenLastCalledWith(request, changed, "");
+      expect(h.native.getAiSettings).toHaveBeenCalledOnce();
+    },
+  );
+});
+
+describe("OpenAI 互換の旧キー移行", () => {
+  it("保存済みの有効 origin に一度だけ移し、存在しない ID と無効な origin の旧キーを消す", async () => {
+    const initial = compatibleSettings([
+      { id: "__proto__", baseUrl: ORIGINAL_URL },
+      { id: "invalid", baseUrl: "file:///tmp/example" },
+    ]);
+    const h = nativeSettings(initial);
+    writeLegacyKeys(
+      Object.fromEntries([
+        ["__proto__", "fake-legacy"],
+        ["missing", "fake-missing"],
+        ["invalid", "fake-invalid"],
+      ]),
+    );
+    expect(
+      h.secrets.getApiKeyForRequest(initial, COMPAT, "__proto__"),
+    ).toBeNull();
+    await h.migrate();
+    expect(h.secrets.getApiKeyForRequest(initial, COMPAT, "__proto__")).toBe(
+      "fake-legacy",
+    );
+    expect(readKeyFile()[LEGACY_SERVICE]).toBeUndefined();
+    expect(readKeyFile()[MIGRATION_SERVICE].version).toBe("1");
+    const changed = compatibleSettings([
+      { id: "__proto__", baseUrl: CHANGED_URL },
+    ]);
+    await h.saveSettings(changed);
+    writeLegacyKeys(Object.fromEntries([["__proto__", "fake-after-marker"]]));
+    const reopened = createKeyStore(dir, fakeStorage());
+    const reread = vi.fn(async () => changed);
+    await reopened.migrateOpenaiCompatibleKeys(reread);
+    expect(reread).not.toHaveBeenCalled();
+    expect(
+      reopened.getApiKeyForRequest(changed, COMPAT, "__proto__"),
+    ).toBeNull();
+    expect(reopened.getApiKeyForRequest(initial, COMPAT, "__proto__")).toBe(
+      "fake-legacy",
+    );
+  });
+
+  it("Native が既定値を返すと互換の旧キーだけをすべて削除し、印を保存する", async () => {
+    const h = nativeSettings(compatibleSettings([]));
+    h.native.getAiSettings.mockResolvedValue(
+      JSON.stringify({
+        provider: "openrouter",
+        openaiCompatibleEndpoints: [],
+        activeOpenaiCompatibleEndpointId: null,
+      }),
+    );
+    writeLegacyKeys({
+      default: "fake-default",
+      "grimodex-user": "fake-legacy",
+      other: "fake-other",
+    });
+    for (const provider of ["openai", "anthropic", "openrouter"]) {
+      h.secrets.saveApiKey(provider, null, `fake-${provider}`);
+    }
+    await h.migrate();
+    expect(readKeyFile()[LEGACY_SERVICE]).toBeUndefined();
+    expect(readKeyFile()[MIGRATION_SERVICE]).toEqual({ version: "1" });
+    const reopened = createKeyStore(dir, fakeStorage());
+    for (const provider of ["openai", "anthropic", "openrouter"]) {
+      expect(
+        reopened.resolveApiKeyForRequest({ provider }, undefined, undefined),
+      ).toBe(`fake-${provider}`);
+    }
+  });
+
+  it.each(["default", "grimodex-user"])(
+    "getAiSettings の例外中は設定保存を拒否し、旧 account %s は使わない",
+    async (account) => {
+      const h = nativeSettings();
+      writeLegacyKeys({ [account]: "fake-old" });
+      h.native.getAiSettings.mockRejectedValue(
+        new Error("fake native read failure"),
+      );
+      await expect(h.migrate()).rejects.toThrow("fake native read failure");
+      expect(readKeyFile()[MIGRATION_SERVICE]).toBeUndefined();
+      expect(
+        h.secrets.getApiKeyForRequest(defaultSettings(), COMPAT, "default"),
+      ).toBeNull();
+      expect(await h.saveSettings(defaultSettings(CHANGED_URL))).toMatchObject({
+        ok: false,
+        error: "fake native read failure",
+      });
+      expect(h.native.saveAiSettings).not.toHaveBeenCalled();
+      h.native.getAiSettings.mockResolvedValue(
+        JSON.stringify(defaultSettings()),
+      );
+      expect(await h.saveSettings(defaultSettings(CHANGED_URL))).toEqual({
+        ok: true,
+        value: null,
+      });
+      expect(
+        h.secrets.getApiKeyForRequest(defaultSettings(), COMPAT, "default"),
+      ).toBe("fake-old");
+      expect(
+        h.secrets.getApiKeyForRequest(
+          defaultSettings(CHANGED_URL),
+          COMPAT,
+          "default",
+        ),
+      ).toBeNull();
+    },
+  );
+
+  it("キーのファイルを読み取れない間は設定保存を拒否する", async () => {
+    const h = nativeSettings();
+    const file = path.join(dir, "ai-keys.json");
+    writeFileSync(file, "{");
+    await expect(h.migrate()).rejects.toThrow(/破損/);
+    expect(await h.saveSettings(defaultSettings(CHANGED_URL))).toMatchObject({
+      ok: false,
+    });
+    expect(h.native.saveAiSettings).not.toHaveBeenCalled();
+    expect(readFileSync(file, "utf8")).toBe("{");
   });
 });

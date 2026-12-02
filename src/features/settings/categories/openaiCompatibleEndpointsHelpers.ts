@@ -39,6 +39,23 @@ export function updateEndpoint(
 }
 
 /**
+ * baseUrl の接続先（scheme・host・port）。API キーは main がこの単位で保存する
+ * ので、画面はこの値が変わったらキーの有無を問い合わせ直す。http／https として
+ * 読めない URL は ""（main はその間キーを保存せず、引いても見つからない）。
+ */
+export function endpointOrigin(baseUrl: string): string {
+  let url: URL;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    return "";
+  }
+  return url.protocol === "http:" || url.protocol === "https:"
+    ? url.origin
+    : "";
+}
+
+/**
  * id のエンドポイントを除いた新 list と、削除後の activeId を返す。
  * 削除したのが active だった場合は残りの先頭へフォールバック（無ければ null）。
  */
