@@ -60,6 +60,7 @@ export function createAgentRunRecording({
   });
   const lifecycle: AgentRunLifecycle = { ...lifecycleDeps, recorder };
   const watchedSenderIds = new Set<number>();
+  const destroyedSenders = new WeakSet<SenderLike>();
   let shutdownResult: Promise<void> | undefined;
 
   function shutdown(): Promise<void> {
@@ -71,6 +72,7 @@ export function createAgentRunRecording({
           shutdownDeadlineMs,
         );
         if (result === TIMED_OUT) warn("AGENT_RUN_SHUTDOWN_TIMEOUT");
+        else if (result.length > 0) warn("AGENT_RUN_SHUTDOWN_UNSETTLED");
       } catch {
         warn("AGENT_RUN_SHUTDOWN_FAILED");
       }
@@ -80,10 +82,16 @@ export function createAgentRunRecording({
 
   function watchSender(sender: SenderLike): void {
     const { id } = sender;
-    if (!recorderDeps.isEnabled() || watchedSenderIds.has(id)) return;
-    watchedSenderIds.add(id);
+    if (
+      !recorderDeps.isEnabled() ||
+      watchedSenderIds.has(id) ||
+      destroyedSenders.has(sender)
+    )
+      return;
+    let interruptionRequested = false;
 
-    async function onSenderGone(): Promise<void> {
+    async function interruptSender(): Promise<void> {
+      interruptionRequested = true;
       try {
         await recorder.interruptSender(
           id,
@@ -94,10 +102,16 @@ export function createAgentRunRecording({
       }
     }
 
+    function onSenderGone(): void {
+      if (!interruptionRequested) void interruptSender();
+    }
+
     if (sender.isDestroyed()) {
-      void onSenderGone();
+      destroyedSenders.add(sender);
+      onSenderGone();
       return;
     }
+    watchedSenderIds.add(id);
 
     function onNavigation(
       details?: NavigationDetails,
@@ -107,13 +121,15 @@ export function createAgentRunRecording({
     ): void {
       const mainFrame = details?.isMainFrame ?? isMainFrame;
       const sameDocument = details?.isSameDocument ?? isInPlace;
-      if (mainFrame === true && sameDocument === false) void onSenderGone();
+      if (mainFrame === true && sameDocument === false) void interruptSender();
     }
     function onDestroyed(): void {
       sender.removeListener("destroyed", onDestroyed);
       sender.removeListener("render-process-gone", onSenderGone);
       sender.removeListener("did-start-navigation", onNavigation);
-      void onSenderGone();
+      watchedSenderIds.delete(id);
+      destroyedSenders.add(sender);
+      onSenderGone();
     }
 
     sender.on("destroyed", onDestroyed);

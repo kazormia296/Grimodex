@@ -145,6 +145,23 @@ describe("shutdown", () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
+  it("warns with only the unsettled shutdown code", async () => {
+    const { recorder, shutdown, warn } = fixture();
+    vi.spyOn(recorder, "interruptAll").mockResolvedValue([
+      "private-run",
+      "other-private-run",
+    ]);
+    await shutdown();
+    expect(warn.mock.calls).toEqual([["AGENT_RUN_SHUTDOWN_UNSETTLED"]]);
+  });
+
+  it("does not warn for an empty shutdown result", async () => {
+    const { recorder, shutdown, warn } = fixture();
+    vi.spyOn(recorder, "interruptAll").mockResolvedValue([]);
+    await shutdown();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it.each([
     { shutdownDeadlineMs: undefined, deadline: 5_000 },
     { shutdownDeadlineMs: 25, deadline: 25 },
@@ -197,7 +214,7 @@ describe("shutdown", () => {
     }
   });
 
-  it("logs only the recorder code when a Native interruption rejects", async () => {
+  it("logs only codes when a Native interruption rejects", async () => {
     const { backend, recorder, shutdown, warn } = fixture();
     backend.agentRunInterrupt.mockRejectedValueOnce(privateError);
     await expect(recorder.start(turn)).resolves.toEqual({
@@ -208,7 +225,10 @@ describe("shutdown", () => {
     expect(backend.agentRunInterrupt).toHaveBeenCalledWith(
       expect.objectContaining({ reason: "app_shutdown" }),
     );
-    expect(warn.mock.calls).toEqual([["AGENT_RUN_RECORDER_FAILED"]]);
+    expect(warn.mock.calls).toEqual([
+      ["AGENT_RUN_RECORDER_FAILED"],
+      ["AGENT_RUN_SHUTDOWN_UNSETTLED"],
+    ]);
   });
 });
 
@@ -236,7 +256,69 @@ describe("watchSender", () => {
     }
   });
 
-  it("interrupts on both forms of main frame navigation and each process loss", () => {
+  it("interrupts once across process loss and destruction", () => {
+    const { recorder, watchSender } = fixture();
+    const interruptSender = vi.spyOn(recorder, "interruptSender");
+    const sender = makeSender();
+    watchSender(sender);
+    sender.emit("render-process-gone");
+    sender.emit("render-process-gone");
+    sender.emit("destroyed");
+    expect(interruptSender.mock.calls).toEqual([[sender.id, "renderer_lost"]]);
+    expect(sender.eventNames()).toEqual([]);
+  });
+
+  it("interrupts once when destruction comes first", () => {
+    const { recorder, watchSender } = fixture();
+    const interruptSender = vi.spyOn(recorder, "interruptSender");
+    const sender = makeSender();
+    watchSender(sender);
+    sender.emit("destroyed");
+    sender.emit("render-process-gone");
+    sender.emit("did-start-navigation", {}, "private-url", false, true);
+    expect(interruptSender.mock.calls).toEqual([[sender.id, "renderer_lost"]]);
+    expect(sender.eventNames()).toEqual([]);
+  });
+
+  it("registers a reused sender ID after destruction", () => {
+    const { recorder, watchSender } = fixture();
+    const interruptSender = vi.spyOn(recorder, "interruptSender");
+    const sender = makeSender();
+    watchSender(sender);
+    sender.emit("destroyed");
+
+    const replacement = makeSender(sender.id);
+    watchSender(replacement);
+    for (const event of senderEvents) {
+      expect(replacement.listenerCount(event)).toBe(1);
+    }
+    replacement.emit("render-process-gone");
+    expect(interruptSender.mock.calls).toEqual([
+      [sender.id, "renderer_lost"],
+      [replacement.id, "renderer_lost"],
+    ]);
+  });
+
+  it("interrupts on every main frame navigation before process loss", () => {
+    const { recorder, watchSender } = fixture();
+    const interruptSender = vi.spyOn(recorder, "interruptSender");
+    const sender = makeSender();
+    watchSender(sender);
+    sender.emit("did-start-navigation", {
+      isMainFrame: true,
+      isSameDocument: false,
+    });
+    sender.emit("did-start-navigation", {}, "private-url", false, true);
+    expect(interruptSender.mock.calls).toEqual([
+      [sender.id, "renderer_lost"],
+      [sender.id, "renderer_lost"],
+    ]);
+    sender.emit("render-process-gone");
+    sender.emit("destroyed");
+    expect(interruptSender).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a destroyed sender unwatched after main frame navigation", () => {
     const { recorder, watchSender } = fixture();
     const interruptSender = vi.spyOn(recorder, "interruptSender");
     const sender = makeSender();
@@ -250,7 +332,7 @@ describe("watchSender", () => {
     sender.emit("render-process-gone");
     sender.emit("destroyed");
     expect(interruptSender.mock.calls).toEqual(
-      Array.from({ length: 5 }, () => [sender.id, "renderer_lost"]),
+      Array.from({ length: 2 }, () => [sender.id, "renderer_lost"]),
     );
     expect(sender.eventNames()).toEqual([]);
     watchSender(sender);
