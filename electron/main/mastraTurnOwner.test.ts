@@ -1,3 +1,4 @@
+import { deferred, type Deferred } from "../test-fixtures/deferred.js";
 // MP-3c (DR-MP3-4, -5, -6, -7, -10, -11, -12, -13): Main's turn owner. The
 // runtime here is a stand-in that makes the adapter's calls in the adapter's
 // order (begin, dispatched, send, complete or fail) against Main's real audit
@@ -65,6 +66,7 @@ import {
   ALREADY_INJECTED_CODEX_ENTRY_SUMMARY,
   alreadyInjectedCodexEntryContent,
 } from "../shared/readDomain/features/codex/alreadyInjectedEntry.js";
+import { createAgentLanguageModel } from "./mastra/agentLanguageModel.js";
 import { AgentModelError } from "./mastra/agentModelPolicy.js";
 import { createMastraAgentTools } from "./mastra/agentToolAdapter.js";
 import { runNativeRead } from "./mastraRead/nativeCall.js";
@@ -121,21 +123,6 @@ class FakeWindow extends EventEmitter {
   isDestroyed(): boolean {
     return this.destroyed;
   }
-}
-
-interface Deferred<T> {
-  readonly promise: Promise<T>;
-  resolve(value: T): void;
-  reject(error: unknown): void;
-}
-function deferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
 }
 
 const flush = async (): Promise<void> => {
@@ -261,6 +248,7 @@ function harness(
     /** Runs in the turn after the dispatch row and before the send (a tool's read, as PR-4 will). */
     runRead?: (owner: MastraTurnOwner) => Promise<unknown>;
     runTurn?: (input: MastraAgentTurnInput) => Promise<void>;
+    beforeModel?: (input: MastraAgentTurnInput) => Promise<void>;
     readDbExecute?: NapiBackendLike["dbExecute"];
     policyDbExecute?: NapiBackendLike["dbExecute"];
     nativeReadMethods?: Partial<
@@ -280,6 +268,15 @@ function harness(
         | "agentEventCreate"
         | "agentEventUpdate"
         | "eventGetVersion"
+      >
+    >;
+    nativeMemoryMethods?: Partial<
+      Pick<
+        NapiBackendLike,
+        | "authorMemorySettingsGet"
+        | "mastraMemoryAuthorizeSend"
+        | "mastraMemoryAppendAuditBatch"
+        | "sendChatMessage"
       >
     >;
   } = {},
@@ -358,12 +355,14 @@ function harness(
     },
     ...overrides.nativeReadMethods,
     ...overrides.nativeWriterMethods,
+    ...overrides.nativeMemoryMethods,
   } as unknown as NapiBackendLike;
 
   const runtimeModule: MastraAgentRuntimeModule = {
     createMastraAgentRuntime: () => ({
       async runTurn(input: MastraAgentTurnInput) {
         if (overrides.runTurn) return overrides.runTurn(input);
+        await overrides.beforeModel?.(input);
         const request = auditRequestFor(input);
         const preparedRequest = input.prepareSend
           ? input.prepareSend(request, { sendIndex: 0, previous: null })
@@ -3396,6 +3395,350 @@ describe("workspace lifecycle with the optional M participant", () => {
     };
   }
 
+  it.each(["missing", "revoked", "observer-only", "current"] as const)(
+    "admits scoped background sends only with current consent (%s)",
+    async (consent) => {
+      let allowed = consent !== "missing";
+      const authorize = vi.fn(async (role: string) => {
+        if (
+          !allowed ||
+          (consent === "observer-only" && role === "memory_reflector")
+        )
+          throw new Error("MASTRA_MEMORY_CONSENT_REQUIRED");
+      });
+      const append = vi.fn(async () => JSON.stringify({ insertedCount: 1 }));
+      const send = vi.fn(async () => JSON.stringify(RESPONSE));
+      const h = harness({
+        ...memoryRun(),
+        nativeMemoryMethods: {
+          authorMemorySettingsGet: vi.fn(async () =>
+            JSON.stringify({
+              observationalMemory: true,
+              semanticRecall: false,
+              workingMemory: true,
+              memoryModel: "background-model",
+            }),
+          ),
+          mastraMemoryAuthorizeSend: authorize,
+          mastraMemoryAppendAuditBatch: append,
+          sendChatMessage: send,
+        },
+        async beforeModel(input) {
+          expect(input.memory?.authorWorkingMemoryEnabled).toBe(true);
+          const summary = input.memory?.summary;
+          if (consent === "missing") {
+            expect(summary).toBeUndefined();
+            return;
+          }
+          if (!summary) throw new Error("expected summary models");
+          if (consent === "revoked") allowed = false;
+          for (const [name, role] of [
+            ["observer", summary.observer],
+            ["reflector", summary.reflector],
+          ] as const) {
+            const context = { sendIndex: 0, previous: null };
+            if (
+              consent === "revoked" ||
+              (consent === "observer-only" && name === "reflector")
+            ) {
+              await expect(role.assertSendAllowed(context)).rejects.toThrow();
+              continue;
+            }
+            await role.assertSendAllowed(context);
+            const request = auditRequestFor({ ...input, route: role.route });
+            const handle = await role.audit.begin(request);
+            expect(handle.auditContext.pathId).toBe(`memory_${name}`);
+            await role.audit.dispatched(handle);
+            const response = await role.send(
+              { ...request, auditContext: handle.auditContext },
+              { signal: input.signal },
+            );
+            await role.audit.complete(handle, {
+              response,
+              usage: {
+                inputTokens: 1,
+                outputTokens: 1,
+                cacheReadTokens: null,
+                cacheWriteTokens: null,
+                cost: null,
+                stopReason: response.stopReason,
+              },
+            });
+          }
+        },
+      });
+      const { context, identity } = h.newContext();
+      completed(await h.owner.start(context, startRequest(TURN_A)));
+
+      expect(h.sends).toHaveLength(1);
+      if (consent === "current" || consent === "observer-only") {
+        const expectedSends = consent === "current" ? 2 : 1;
+        expect(append).toHaveBeenCalledTimes(3 * expectedSends);
+        expect(send).toHaveBeenCalledTimes(expectedSends);
+        expect(send).toHaveBeenCalledWith(
+          expect.objectContaining({
+            model: "background-model",
+            callerIdentity: identity,
+            auditContext: expect.objectContaining({
+              pathId: "memory_observer",
+              projectId: PROJECT_ID,
+              expectedWorkspacePath: WORKSPACE,
+            }),
+          }),
+          { provider: "anthropic" },
+          "key-1",
+        );
+        expect(authorize).toHaveBeenCalledWith(
+          "memory_reflector",
+          expect.objectContaining({ model: "background-model" }),
+        );
+      } else {
+        expect(append).not.toHaveBeenCalled();
+        expect(send).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each(["observer", "reflector"] as const)(
+    "quit closes a dispatched %s send exactly once before its response returns",
+    async (name) => {
+      const dispatched = deferred<void>();
+      const response = deferred<string>();
+      const runtimeSettled = deferred<unknown>();
+      const rows: AiAuditEventInput[] = [];
+      const h = harness({
+        ...memoryRun(),
+        nativeMemoryMethods: {
+          authorMemorySettingsGet: async () =>
+            JSON.stringify({
+              observationalMemory: true,
+              semanticRecall: false,
+              workingMemory: false,
+              memoryModel: "",
+            }),
+          mastraMemoryAuthorizeSend: async () => undefined,
+          async mastraMemoryAppendAuditBatch(_workspace, _project, events) {
+            const batch = events as AiAuditEventInput[];
+            rows.push(...batch);
+            return JSON.stringify({ insertedCount: batch.length });
+          },
+          sendChatMessage: () => {
+            dispatched.resolve();
+            return response.promise;
+          },
+        },
+        async runTurn(input) {
+          try {
+            const role = input.memory?.summary?.[name];
+            if (!role) throw new Error("expected summary model");
+            const { model } = createAgentLanguageModel({
+              audit: role.audit,
+              send: role.send,
+              assertSendAllowed: role.assertSendAllowed,
+              originalTools: [],
+              fixedRequestOptions: {
+                route: role.route,
+                systemCacheSegments: null,
+                systemVolatileTail: null,
+              },
+            });
+            await model.doGenerate({
+              prompt: [
+                {
+                  role: "user",
+                  content: [{ type: "text", text: "synthetic" }],
+                },
+              ],
+              abortSignal: input.signal,
+            });
+            runtimeSettled.resolve(null);
+          } catch (error) {
+            runtimeSettled.resolve(error);
+            throw error;
+          }
+        },
+      });
+      const turn = h.owner.start(h.newContext().context, startRequest(TURN_A));
+      const ended = turn.catch((error: Error) => error.message);
+      try {
+        await Promise.race([
+          dispatched.promise,
+          ended.then((value) => {
+            throw new Error(
+              "turn ended before the send: " + JSON.stringify(value),
+            );
+          }),
+        ]);
+        await h.owner.shutdown();
+        expect(await ended).toContain("ABORTED: quit");
+        expect(rows.map((row) => row.eventType)).toEqual([
+          "execution.started",
+          "request.prepared",
+          "request.dispatched",
+          "execution.failed",
+        ]);
+        expect(
+          rows.every(
+            (row) =>
+              row.pathId === `memory_${name}` &&
+              row.executionId === rows[0]!.executionId,
+          ),
+        ).toBe(true);
+        expect(rows.at(-1)?.payload).toMatchObject({
+          remoteOutcome: "unknown",
+          responseObserved: false,
+        });
+      } finally {
+        response.resolve(JSON.stringify(RESPONSE));
+      }
+      expect(await runtimeSettled.promise).toMatchObject({
+        kind: "send-failed",
+        origin: { message: "MASTRA_AGENT_TURN_ABORTED: quit" },
+      });
+      expect(rows).toHaveLength(4);
+    },
+  );
+
+  it("keeps both terminal writes owned when the chat append fails during a forced stop", async () => {
+    const begun = deferred<void>();
+    const finishRuntime = deferred<void>();
+    const finishBackgroundTerminal = deferred<void>();
+    const writingBackgroundTerminal = deferred<void>();
+    const h = harness({
+      ...memoryRun(),
+      nativeMemoryMethods: {
+        authorMemorySettingsGet: async () =>
+          JSON.stringify({
+            observationalMemory: true,
+            semanticRecall: false,
+            workingMemory: false,
+            memoryModel: "",
+          }),
+        mastraMemoryAuthorizeSend: async () => undefined,
+        async mastraMemoryAppendAuditBatch(_workspace, _project, events) {
+          if (
+            (events as AiAuditEventInput[]).some(
+              (e) => e.eventType === "execution.failed",
+            )
+          ) {
+            writingBackgroundTerminal.resolve();
+            await finishBackgroundTerminal.promise;
+          }
+          return JSON.stringify({ insertedCount: 1 });
+        },
+      },
+      async runTurn(input) {
+        const summary = input.memory?.summary;
+        if (!summary) throw new Error("expected summary models");
+        await input.audit.begin(auditRequestFor(input));
+        await summary.observer.audit.begin(auditRequestFor(input));
+        begun.resolve();
+        await finishRuntime.promise;
+      },
+    });
+    const { context } = h.newContext();
+    const started = h.owner.start(context, startRequest(TURN_A));
+    const ended = started.catch((error: Error) => error.message);
+    await begun.promise;
+    h.appendBehavior.fail = true;
+    const quiesce = h.owner.quiesceForProfileEgress();
+    const outcome = quiesce.catch((error: Error) => error.message);
+    try {
+      await writingBackgroundTerminal.promise;
+      finishRuntime.resolve();
+      const settled = vi.fn();
+      void outcome.then(settled);
+      await flush();
+      expect(settled).not.toHaveBeenCalled();
+    } finally {
+      finishRuntime.resolve();
+      finishBackgroundTerminal.resolve();
+    }
+    expect(await outcome).toContain("append failed");
+    expect(await ended).toContain("ABORTED: restricted");
+  });
+
+  it("the admitted SDK turn holds this conversation against an author clear from another window", async () => {
+    const h = harness({ native: "hold", ...memoryRun() });
+    const context = h.newContext().context;
+    const otherWindow = h.newContext().context;
+    const request = startRequest(TURN_A);
+    const turn = h.owner.start(context, request);
+    await vi.waitFor(() => expect(h.nativeSends).toHaveLength(1));
+    const clear = vi.fn(async () => "cleared");
+    await expect(
+      h.owner.withObservationClear!(
+        otherWindow.callerIdentity,
+        request.projectId,
+        request.chatSessionId,
+        clear,
+      ),
+    ).rejects.toThrow("MEMORY_ADMISSION_CLOSED");
+    expect(clear).not.toHaveBeenCalled();
+    h.nativeSends[0]!.resolve(JSON.stringify(RESPONSE));
+    await expect(turn).resolves.toMatchObject({ status: "completed" });
+    await expect(
+      h.owner.withObservationClear!(
+        otherWindow.callerIdentity,
+        request.projectId,
+        request.chatSessionId,
+        clear,
+      ),
+    ).resolves.toBe("cleared");
+  });
+
+  it.each([false, true])(
+    "sender loss releases the SDK scope while preserving an issued Native write (%s)",
+    async (hasNativeWrite) => {
+      const model = deferred<void>();
+      const entered = deferred<ScopedMemoryBackend>();
+      const native = deferred<string>();
+      const write = vi.fn(() => native.promise);
+      const h = harness({
+        memoryOwner: new MemoryRuntimeOwner({
+          memoryMessageWrite: write,
+        } as unknown as NativeMemoryBackend),
+        runTurn: async (input) => {
+          entered.resolve(input.memory!.backend);
+          await model.promise;
+        },
+      });
+      const first = h.newContext();
+      const peer = h.newContext().context;
+      const request = startRequest(TURN_A);
+      const started = h.owner.start(first.context, request);
+      const backend = await entered.promise;
+      const pending = hasNativeWrite
+        ? backend.memoryMessageWrite({})
+        : undefined;
+      first.sender.emit("destroyed");
+      await expect(started).rejects.toThrow("sender-gone");
+      const clear = vi.fn(async () => "cleared");
+      const clearFromPeer = () =>
+        h.owner.withObservationClear!(
+          peer.callerIdentity,
+          request.projectId,
+          request.chatSessionId,
+          clear,
+        );
+      try {
+        if (pending) {
+          await expect(clearFromPeer()).rejects.toThrow(
+            "MEMORY_ADMISSION_CLOSED",
+          );
+          expect(clear).not.toHaveBeenCalled();
+          native.resolve("old write committed");
+          await expect(pending).rejects.toThrow();
+        }
+        await expect(clearFromPeer()).resolves.toBe("cleared");
+        await expect(backend.memoryMessageWrite({})).rejects.toThrow();
+        expect(write).toHaveBeenCalledTimes(hasNativeWrite ? 1 : 0);
+      } finally {
+        model.resolve();
+      }
+    },
+  );
+
   it.each(["prepare", "policy", "send", "reply", "issuer"] as const)(
     "stops a superseded M turn at the %s boundary",
     async (phase) => {
@@ -3585,6 +3928,38 @@ describe("workspace lifecycle with the optional M participant", () => {
     ).rejects.toThrow("MASTRA_MEMORY_RUN_MISMATCH");
     expect(sendQuestion).not.toHaveBeenCalled();
     expect(h.sends).toHaveLength(0);
+  });
+
+  it("sends a body-free history failure once to this turn's window and rejects late reports", async () => {
+    const memory = memoryRun();
+    let report: (() => void) | undefined;
+    const h = harness({
+      ...memory,
+      runTurn: async (input) => {
+        report = input.memory!.onHistoryUnavailable!;
+        report();
+        report();
+        await driveOwnerLoop(input);
+      },
+    });
+    const context = h.newContext().context;
+    await h.owner.start(context, startRequest(TURN_A));
+    expect(() => report!()).toThrow("ADAPTER_CLOSED");
+    const events = progressDeliveries.filter(
+      ([, , raw]) =>
+        (raw as { event: { kind: string } }).event.kind === "memory-degraded",
+    );
+    expect(events).toEqual([
+      [
+        context.sender.id,
+        "mastra:agent-turn-progress",
+        {
+          turnId: TURN_A,
+          sequence: 1,
+          event: { kind: "memory-degraded", source: "history" },
+        },
+      ],
+    ]);
   });
 
   it("uses only the recorder's Run for this turn and rejects a scope that outlives it", async () => {

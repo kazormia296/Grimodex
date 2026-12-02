@@ -62,6 +62,14 @@ const RENDERER_DENIED_COMMANDS: ReadonlyArray<readonly [string, string]> = [
   ["chat_agent_ir_select", "plaintext-publication"],
   // Mastra agent turn (MP-3b, DR-MP3-11): Main の台帳と同じ。cancel は停止なので台帳の外。
   ["mastra_agent_turn_start", "old-external-ai"],
+  ["mastra_memory_consent_status", "external-url"],
+  ["mastra_memory_consent_request", "external-url"],
+  ["mastra_memory_consent_revoke", "external-url"],
+  ["author_memory_settings_get", "plaintext-publication"],
+  ["author_memory_setting_set", "plaintext-publication"],
+  ["author_memory_note_get", "plaintext-publication"],
+  ["author_memory_note_set", "plaintext-publication"],
+  ["author_memory_observations_clear", "plaintext-publication"],
 ];
 
 let deniedRoutes: Map<string, string> | null = null;

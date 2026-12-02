@@ -272,7 +272,7 @@ describe("own-data-read ledger (K3/2 区分の構成)", () => {
     }
   });
 
-  it("leaves plaintext-publication with exactly the commands K3/2 keeps closed, plus the chat IR one-shot", () => {
+  it("keeps the exact plaintext-publication command ledger closed under a restricted profile", () => {
     // claim_task and nir1_pack_context (K3/2): the six NIR commands moved to
     // nir1-publication with their Native re-authorization (ST4).
     // chat_agent_ir_select (chat IR S1-A, DR-CHATIR-S1-27): the confirmed
@@ -285,6 +285,11 @@ describe("own-data-read ledger (K3/2 区分の構成)", () => {
       .sort();
     expect(plaintext).toEqual(
       [
+        "author_memory_note_get",
+        "author_memory_note_set",
+        "author_memory_observations_clear",
+        "author_memory_setting_set",
+        "author_memory_settings_get",
         "chat_agent_ir_select",
         "narrative_extraction_claim_task",
         "nir1_pack_context",

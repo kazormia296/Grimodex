@@ -3327,6 +3327,9 @@ pub(crate) fn seed_snapshot_contents(path: &Path) -> Database {
                     ]
                 }),
                 is_injected: false,
+                previously_stored: false,
+                observation_cycles: Default::default(),
+                expected_seed_digest: None,
             }],
         },
     )

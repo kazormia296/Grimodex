@@ -971,7 +971,7 @@ impl ProfileEgressState {
 }
 
 #[cfg(unix)]
-fn sync_parent_directory(parent: &Path) -> anyhow::Result<()> {
+pub(crate) fn sync_parent_directory(parent: &Path) -> anyhow::Result<()> {
     // `Path::parent()` for a relative filename is an empty path.  The
     // profile path is normally absolute, but syncing `.` keeps the durability
     // contract intact for tests and direct embedders as well.
@@ -987,7 +987,7 @@ fn sync_parent_directory(parent: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn sync_parent_directory(_parent: &Path) -> anyhow::Result<()> {
+pub(crate) fn sync_parent_directory(_parent: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
