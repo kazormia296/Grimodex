@@ -8,6 +8,18 @@ import {
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import type { DocumentKey } from "../document/documentKey";
 
+// 同じ文書でも、読み込みごとに表示本文の出所を記録する。
+const loadedBodySources = new WeakMap<DocumentKey, string | null>();
+
+export function recordLoadedPhaseBodySource(
+  key: DocumentKey,
+  sourcePhaseId: string | null | undefined,
+): void {
+  if (sourcePhaseId !== undefined) {
+    loadedBodySources.set(key, sourcePhaseId);
+  }
+}
+
 /** 現在の Phase 設定で本文を AI に送れることを確認する。 */
 export function assertInlineAiPhaseBodyCanSend(
   documentKey: DocumentKey | null | undefined,
@@ -23,6 +35,7 @@ export function assertInlineAiPhaseBodyCanSend(
   if (phase.contextModeOverride === "hidden") {
     blockPhaseBody("inlineAi.phaseBodyHidden");
   }
+  if (phase.contentOverride !== null) return;
 
   // 編集画面の読み込み（loadCodexDocument）と同じ解決で、表示本文の出所を確かめる。
   // 先行 Phase から継承した本文が hidden・不明な値の Phase のものなら送らない。
@@ -33,12 +46,20 @@ export function assertInlineAiPhaseBodyCanSend(
     anchor: { kind: "phase", phaseId: phase.id },
   });
   const source = findEffectiveOverridePhase(resolution, "contentOverride");
-  if (
-    source &&
-    source.id !== phase.id &&
-    isHiddenOrUnknownPhaseOverride(source.contextModeOverride)
-  ) {
+  if (source && isHiddenOrUnknownPhaseOverride(source.contextModeOverride)) {
     blockPhaseBody("inlineAi.phaseBodyInheritedHidden");
+  }
+
+  // 別画面で Phase が変わっても、読み込んだ本文が表示され続けることがある。
+  const loadedSourceId = loadedBodySources.get(documentKey);
+  if (loadedSourceId != null) {
+    const loadedSource = phases.find(({ id }) => id === loadedSourceId);
+    if (
+      !loadedSource ||
+      isHiddenOrUnknownPhaseOverride(loadedSource.contextModeOverride)
+    ) {
+      blockPhaseBody("inlineAi.phaseBodyInheritedHidden");
+    }
   }
 }
 

@@ -5,9 +5,14 @@ import { usePhaseStore } from "@/features/codex/phaseStore";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import type { TreeNodeData } from "@/features/tree/types";
 import {
+  documentKeyFromBinding,
+  type DocumentKey,
+} from "../document/documentKey";
+import {
   assertInlineAiPhaseBodyCanSend,
   InlineAiPhaseBodyBlockedError,
   isInlineAiPhaseBodyBlocked,
+  recordLoadedPhaseBodySource,
 } from "./inlineAiPhaseBody";
 
 const documentKey = { kind: "codex", id: "entry", phaseId: "P" } as const;
@@ -71,19 +76,19 @@ function setPhases(...phases: CodexEntryPhase[]) {
   });
 }
 
-function expectBlocked(toastKey: string) {
+function expectBlocked(toastKey: string, key: DocumentKey = documentKey) {
   const notify = vi.spyOn(toast, "info").mockReturnValue(1);
-  expect(() => assertInlineAiPhaseBodyCanSend(documentKey)).toThrow(
+  expect(() => assertInlineAiPhaseBodyCanSend(key)).toThrow(
     InlineAiPhaseBodyBlockedError,
   );
-  expect(isInlineAiPhaseBodyBlocked(documentKey)).toBe(true);
+  expect(isInlineAiPhaseBodyBlocked(key)).toBe(true);
   expect(notify).toHaveBeenCalledWith(expect.any(String), { id: toastKey });
 }
 
-function expectAllowed() {
+function expectAllowed(key: DocumentKey = documentKey) {
   const notify = vi.spyOn(toast, "info").mockReturnValue(1);
-  expect(() => assertInlineAiPhaseBodyCanSend(documentKey)).not.toThrow();
-  expect(isInlineAiPhaseBodyBlocked(documentKey)).toBe(false);
+  expect(() => assertInlineAiPhaseBodyCanSend(key)).not.toThrow();
+  expect(isInlineAiPhaseBodyBlocked(key)).toBe(false);
   expect(notify).not.toHaveBeenCalled();
 }
 
@@ -158,5 +163,84 @@ describe("インライン AI への Phase 本文の送信判定", () => {
   it("編集中の Phase がストアになければ送れない", () => {
     setPhases(hiddenPhase);
     expectBlocked("inlineAi.phaseVisibilityUnavailable");
+  });
+
+  it.each([
+    {
+      change: "H の本文が消されても",
+      phases: [{ ...hiddenPhase, contentOverride: null }],
+    },
+    { change: "H が削除されても", phases: [] },
+    {
+      change: "H の起点が編集中の Phase より後ろへ移っても",
+      phases: [{ ...hiddenPhase, anchorNodeId: "scene-4" }],
+    },
+    {
+      change: "H と編集中の Phase の間に本文を持つ公開 Phase が追加されても",
+      phases: [hiddenPhase, phase("S", "scene-2", "always", "公開の本文")],
+    },
+  ])("$change、読み込み元の hidden Phase の本文は送れない", ({ phases }) => {
+    const key = documentKeyFromBinding(documentKey);
+    setPhases(hiddenPhase, publicPhase);
+    recordLoadedPhaseBodySource(key, hiddenPhase.id);
+
+    setPhases(...phases, publicPhase);
+    expectBlocked(inheritedHiddenToast, key);
+  });
+
+  it.each(["hidden", "unknown"])(
+    "読み込み元の Phase が公開の間は送れ、後から %s になると送れない",
+    (mode) => {
+      const key = documentKeyFromBinding(documentKey);
+      const source = phase("S", "scene-1", "always", "読み込んだ公開の本文");
+      setPhases(source, publicPhase);
+      recordLoadedPhaseBodySource(key, source.id);
+      expectAllowed(key);
+
+      setPhases(
+        { ...source, contextModeOverride: mode },
+        phase("S2", "scene-2", "always", "後から追加された公開の本文"),
+        publicPhase,
+      );
+      expectBlocked(inheritedHiddenToast, key);
+    },
+  );
+
+  it("読み込み元が hidden でも編集中の公開 Phase に本文を保存した後は送れる", () => {
+    const key = documentKeyFromBinding(documentKey);
+    setPhases(hiddenPhase, publicPhase);
+    recordLoadedPhaseBodySource(key, hiddenPhase.id);
+
+    setPhases(hiddenPhase, { ...publicPhase, contentOverride: "" });
+    expectAllowed(key);
+  });
+
+  it("同じ文書から作り直した未記録のキーは再計算した出所だけで判定する", () => {
+    const key = documentKeyFromBinding(documentKey);
+    setPhases(hiddenPhase, publicPhase);
+    recordLoadedPhaseBodySource(key, hiddenPhase.id);
+    const unrecordedKey = documentKeyFromBinding(documentKey);
+
+    setPhases({ ...hiddenPhase, contentOverride: null }, publicPhase);
+    expectAllowed(unrecordedKey);
+
+    setPhases(hiddenPhase, publicPhase);
+    expectBlocked(inheritedHiddenToast, unrecordedKey);
+  });
+
+  it("読み込み元が項目のベースなら再計算した出所が公開のときは送れる", () => {
+    const key = documentKeyFromBinding(documentKey);
+    setPhases(publicPhase);
+    recordLoadedPhaseBodySource(key, null);
+
+    setPhases(
+      hiddenPhase,
+      phase("S", "scene-2", "always", "公開の本文"),
+      publicPhase,
+    );
+    expectAllowed(key);
+
+    setPhases(hiddenPhase, publicPhase);
+    expectBlocked(inheritedHiddenToast, key);
   });
 });
