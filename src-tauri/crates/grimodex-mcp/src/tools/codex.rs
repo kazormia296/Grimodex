@@ -933,8 +933,6 @@ mod tests {
         assert_eq!(n, 0);
     }
 
-    /// get_codex_entry（entry_id・name の両方）が返す JSON の `phases`（案 (b)）。
-    /// 項目そのものは見え続け、hidden の Phase の中身だけが JSON に出ない。
     fn seed_phase_entry(server: &GrimodexServer) {
         let conn = server.conn.lock().unwrap();
         conn.execute_batch(
@@ -978,36 +976,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_codex_entry_omits_hidden_phases_by_id_and_by_name() {
+    async fn get_codex_entry_omits_hidden_phases_by_id_and_excludes_the_entry_by_name() {
         let server = make_writable_server();
         seed_phase_entry(&server);
-        for json in [
-            get_codex_json(&server, Some("e-aria"), None).await,
-            get_codex_json(&server, None, Some("Ari")).await,
+        let json = get_codex_json(&server, Some("e-aria"), None).await;
+        // 項目そのもの（base）は今までどおり見える。
+        assert!(json.contains("aria-base-summary"), "{json}");
+        // 公開の Phase は返り、hidden の Phase と、hidden を継承しうる NULL の Phase は返らない。
+        assert!(json.contains("visible-phase"), "{json}");
+        for leaked in [
+            "secret-phase-label",
+            "secret-phase-summary",
+            "secret-phase-content",
+            "scene-secret-anchor",
+            "null-phase-label",
+            "null-phase-content",
         ] {
-            // 項目そのもの（base）は今までどおり見える。
-            assert!(json.contains("aria-base-summary"), "{json}");
-            // 公開の Phase は返り、hidden の Phase と、hidden を継承しうる NULL の Phase は返らない。
-            assert!(json.contains("visible-phase"), "{json}");
-            for leaked in [
-                "secret-phase-label",
-                "secret-phase-summary",
-                "secret-phase-content",
-                "scene-secret-anchor",
-                "null-phase-label",
-                "null-phase-content",
-            ] {
-                assert!(!json.contains(leaked), "{leaked} leaked: {json}");
-            }
-            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-            let ids: Vec<&str> = v[0]["phases"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|p| p["id"].as_str().unwrap())
-                .collect();
-            assert_eq!(ids, vec!["ph-ok"]);
+            assert!(!json.contains(leaked), "{leaked} leaked: {json}");
         }
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let ids: Vec<&str> = v[0]["phases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["ph-ok"]);
+
+        let json = get_codex_json(&server, None, Some("Ari")).await;
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v, serde_json::json!([]));
     }
 
     #[tokio::test]

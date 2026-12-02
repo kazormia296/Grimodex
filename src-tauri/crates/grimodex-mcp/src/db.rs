@@ -358,22 +358,21 @@ pub fn find_scene_by_title(
         .context("find_scene_by_title query failed")
 }
 
-/// Codex の読み出しは、作者が AI に秘匿と印した（`context_mode = 'hidden'`）entry を
-/// 返さない。判定は get_writing_context（tools/context.rs の `collect_codex_layer`）と同じ
-/// base 値で、一覧・名前検索・タグ検索・全文検索・関連・子の列挙のすべてに掛ける。
-/// id 指定の取得（`get_codex_entry_full`）は存在しない id と同じ「not found」にする。
+/// 一覧・名前検索・タグ検索・全文検索・関連・子の列挙では、base またはいずれかの
+/// Phase が hidden／不明値の entry を除く。id 指定の取得では base hidden を
+/// 存在しない id と同じ「not found」にする。
 pub fn list_codex_entries(
     conn: &Connection,
     project_id: &str,
     filter: &CodexFilter,
 ) -> Result<Vec<CodexEntrySummary>> {
-    let mut sql = String::from(
+    let mut sql = format!(
         "SELECT e.id, e.project_id, e.parent_id, COALESCE(ct.slug, e.type) as type_slug,
                 e.name, e.aliases, e.summary, e.tags_cache, e.context_mode,
                 e.created_at, e.updated_at, e.version
          FROM codex_entries e
          LEFT JOIN codex_types ct ON ct.project_id = e.project_id AND ct.slug = e.type
-         WHERE e.project_id = ?1 AND e.context_mode != 'hidden'",
+         WHERE e.project_id = ?1 AND {CODEX_VISIBLE_WITHOUT_SCENE}"
     );
     if filter.type_slug.is_some() {
         sql.push_str(" AND e.type = ?2");
@@ -561,14 +560,14 @@ pub fn get_codex_entry_full(
         .context("tags query failed")?;
 
     // Children
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT e.id, e.project_id, e.parent_id, COALESCE(ct.slug, e.type),
                 e.name, e.aliases, e.summary, e.tags_cache, e.context_mode,
                 e.created_at, e.updated_at, e.version
          FROM codex_entries e
          LEFT JOIN codex_types ct ON ct.project_id = e.project_id AND ct.slug = e.type
-         WHERE e.parent_id = ?1 AND e.context_mode != 'hidden' ORDER BY e.name",
-    )?;
+         WHERE e.parent_id = ?1 AND {CODEX_VISIBLE_WITHOUT_SCENE} ORDER BY e.name"
+    ))?;
     let children: Vec<CodexEntrySummary> = stmt
         .query_map(params![entry_id], map_codex_summary)?
         .collect::<rusqlite::Result<Vec<_>>>()
@@ -594,15 +593,15 @@ pub fn find_codex_by_name(
     name: &str,
 ) -> Result<Vec<CodexEntrySummary>> {
     let pattern = format!("%{name}%");
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT e.id, e.project_id, e.parent_id, COALESCE(ct.slug, e.type),
                 e.name, e.aliases, e.summary, e.tags_cache, e.context_mode,
                 e.created_at, e.updated_at, e.version
          FROM codex_entries e
          LEFT JOIN codex_types ct ON ct.project_id = e.project_id AND ct.slug = e.type
-         WHERE e.project_id = ?1 AND e.name LIKE ?2 AND e.context_mode != 'hidden'
-         ORDER BY e.name",
-    )?;
+         WHERE e.project_id = ?1 AND e.name LIKE ?2 AND {CODEX_VISIBLE_WITHOUT_SCENE}
+         ORDER BY e.name"
+    ))?;
     let rows = stmt.query_map(params![project_id, pattern], map_codex_summary)?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .context("find_codex_by_name query failed")
@@ -768,13 +767,13 @@ pub fn search_fts(
 
     if scope == "all" || scope == "codex" {
         if use_like {
-            let mut stmt = conn.prepare(
-                "SELECT id, name, COALESCE(summary, '')
-                 FROM codex_entries
-                 WHERE project_id = ?1 AND context_mode != 'hidden'
-                   AND (name LIKE ?2 OR aliases LIKE ?2 OR summary LIKE ?2 OR content LIKE ?2)
-                 LIMIT ?3",
-            )?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT e.id, e.name, COALESCE(e.summary, '')
+                 FROM codex_entries e
+                 WHERE e.project_id = ?1 AND {CODEX_VISIBLE_WITHOUT_SCENE}
+                   AND (e.name LIKE ?2 OR e.aliases LIKE ?2 OR e.summary LIKE ?2 OR e.content LIKE ?2)
+                 LIMIT ?3"
+            ))?;
             let rows = stmt.query_map(params![project_id, like_pattern, lim], |row| {
                 Ok(SearchResult {
                     source_type: "codex".to_string(),
@@ -787,13 +786,13 @@ pub fn search_fts(
                 results.push(r.context("search codex (like)")?);
             }
         } else {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT e.id, e.name, COALESCE(e.summary, '')
                  FROM codex_fts
                  JOIN codex_entries e ON e.rowid = codex_fts.rowid
-                 WHERE codex_fts MATCH ?1 AND e.project_id = ?2 AND e.context_mode != 'hidden'
-                 ORDER BY rank LIMIT ?3",
-            )?;
+                 WHERE codex_fts MATCH ?1 AND e.project_id = ?2 AND {CODEX_VISIBLE_WITHOUT_SCENE}
+                 ORDER BY rank LIMIT ?3"
+            ))?;
             let rows = stmt.query_map(params![match_expr, project_id, lim], |row| {
                 Ok(SearchResult {
                     source_type: "codex".to_string(),
@@ -1234,11 +1233,11 @@ pub fn search_codex_by_tags(
 
     let placeholders = tags.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
     let sql = format!(
-        "SELECT DISTINCT ce.id, ce.name, ce.type, ce.summary
-         FROM codex_entries ce
-         JOIN codex_entry_tags cet ON ce.id = cet.entry_id
+        "SELECT DISTINCT e.id, e.name, e.type, e.summary
+         FROM codex_entries e
+         JOIN codex_entry_tags cet ON e.id = cet.entry_id
          JOIN codex_tags ct ON cet.tag_id = ct.id
-         WHERE ce.project_id = ? AND ce.context_mode != 'hidden'
+         WHERE e.project_id = ? AND {CODEX_VISIBLE_WITHOUT_SCENE}
            AND ct.name IN ({placeholders})"
     );
 
@@ -1319,8 +1318,10 @@ pub fn find_related_entries(
     type_filter: Option<&str>,
 ) -> Result<Vec<RelatedCodexEntry>> {
     let source = conn.query_row(
-        "SELECT name, aliases FROM codex_entries
-         WHERE id = ?1 AND project_id = ?2 AND context_mode != 'hidden'",
+        &format!(
+            "SELECT e.name, e.aliases FROM codex_entries e
+             WHERE e.id = ?1 AND e.project_id = ?2 AND {CODEX_VISIBLE_WITHOUT_SCENE}"
+        ),
         params![entry_id, project_id],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
     );
@@ -1342,12 +1343,12 @@ pub fn find_related_entries(
         return Ok(Vec::new());
     }
 
-    let columns = ["name", "summary", "aliases", "tags_cache"];
+    let columns = ["e.name", "e.summary", "e.aliases", "e.tags_cache"];
     let (like_clause, like_params) = build_like_or_clause(&terms, &columns);
 
     let mut sql = format!(
-        "SELECT id, name, type, summary FROM codex_entries
-         WHERE project_id = ? AND id != ? AND context_mode != 'hidden' AND ({like_clause})"
+        "SELECT e.id, e.name, e.type, e.summary FROM codex_entries e
+         WHERE e.project_id = ? AND e.id != ? AND {CODEX_VISIBLE_WITHOUT_SCENE} AND ({like_clause})"
     );
     let mut query_params: Vec<rusqlite::types::Value> = vec![
         rusqlite::types::Value::Text(project_id.to_string()),
@@ -1358,7 +1359,7 @@ pub fn find_related_entries(
     }
     if let Some(tf) = type_filter {
         if !tf.trim().is_empty() {
-            sql.push_str(" AND type = ?");
+            sql.push_str(" AND e.type = ?");
             query_params.push(rusqlite::types::Value::Text(tf.to_string()));
         }
     }
@@ -5433,6 +5434,102 @@ pub(crate) mod tests {
 
     fn codex_ids(entries: &[CodexEntrySummary]) -> Vec<&str> {
         entries.iter().map(|e| e.id.as_str()).collect()
+    }
+
+    const VISIBLE_CODEX_READ_IDS: [&str; 3] = ["inherited", "no-phase", "visible-phase"];
+
+    fn seed_hidden_codex_reads() -> crate::server::GrimodexServer {
+        let server = seed_hidden_codex_counts();
+        {
+            let conn = server.conn.lock().unwrap();
+            // 各項目を関連検索の起点にした場合にも、共通の別名で候補が見つかるようにする。
+            conn.execute(
+                "UPDATE codex_entries SET name = 'Lore ' || id, parent_id = 'e-parent',
+                    aliases = '[\"Lore\"]', summary = 'Mentions Parent'",
+                [],
+            )
+            .unwrap();
+            insert_codex_entry(&conn, "e-parent", "p1", "Parent", "location");
+        }
+        server
+    }
+
+    #[test]
+    fn list_codex_entries_excludes_hidden_and_unknown_modes() {
+        let server = seed_hidden_codex_reads();
+        let conn = server.conn.lock().unwrap();
+        let entries = list_codex_entries(&conn, "p1", &CodexFilter::default()).unwrap();
+        assert_eq!(
+            codex_ids(&entries),
+            ["inherited", "no-phase", "visible-phase", "e-parent"]
+        );
+    }
+
+    #[test]
+    fn codex_children_exclude_hidden_and_unknown_modes() {
+        let server = seed_hidden_codex_reads();
+        let conn = server.conn.lock().unwrap();
+        let parent = get_codex_entry_full(&conn, "p1", "e-parent").unwrap();
+        assert_eq!(codex_ids(&parent.children), VISIBLE_CODEX_READ_IDS);
+    }
+
+    #[test]
+    fn find_codex_by_name_excludes_hidden_and_unknown_modes() {
+        let server = seed_hidden_codex_reads();
+        let conn = server.conn.lock().unwrap();
+        let entries = find_codex_by_name(&conn, "p1", "ore").unwrap();
+        assert_eq!(codex_ids(&entries), VISIBLE_CODEX_READ_IDS);
+    }
+
+    #[test]
+    fn search_codex_like_excludes_hidden_and_unknown_modes() {
+        let server = seed_hidden_codex_reads();
+        let conn = server.conn.lock().unwrap();
+        let hits = search_fts(&conn, "p1", "Lo", "codex", 20).unwrap();
+        let mut ids: Vec<_> = hits.iter().map(|hit| hit.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, VISIBLE_CODEX_READ_IDS);
+    }
+
+    #[test]
+    fn search_codex_fts_excludes_hidden_and_unknown_modes() {
+        let server = seed_hidden_codex_reads();
+        let conn = server.conn.lock().unwrap();
+        seed_codex_fts(&conn);
+        let hits = search_fts(&conn, "p1", "Lore", "codex", 20).unwrap();
+        let mut ids: Vec<_> = hits.iter().map(|hit| hit.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, VISIBLE_CODEX_READ_IDS);
+    }
+
+    #[test]
+    fn search_codex_by_tags_excludes_hidden_and_unknown_modes() {
+        let server = seed_hidden_codex_reads();
+        let conn = server.conn.lock().unwrap();
+        let hits = search_codex_by_tags(&conn, "p1", &["shared".into()]).unwrap();
+        let mut ids: Vec<_> = hits.iter().map(|hit| hit.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, VISIBLE_CODEX_READ_IDS);
+    }
+
+    #[test]
+    fn related_codex_candidates_exclude_hidden_and_unknown_modes() {
+        let server = seed_hidden_codex_reads();
+        let conn = server.conn.lock().unwrap();
+        let related = find_related_entries(&conn, "p1", "e-parent", None).unwrap();
+        let mut ids: Vec<_> = related.iter().map(|entry| entry.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, VISIBLE_CODEX_READ_IDS);
+    }
+
+    #[test]
+    fn related_codex_returns_nothing_for_sources_with_hidden_or_unknown_modes() {
+        let server = seed_hidden_codex_reads();
+        let conn = server.conn.lock().unwrap();
+        for id in ["hidden-base", "hidden-phase", "unknown-phase", "unknown-base"] {
+            let related = find_related_entries(&conn, "p1", id, None).unwrap();
+            assert!(related.is_empty(), "{id}: {related:?}");
+        }
     }
 
     #[test]
