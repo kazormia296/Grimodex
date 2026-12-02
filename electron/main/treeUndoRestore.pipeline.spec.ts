@@ -26,6 +26,13 @@ import path from "node:path";
 
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
+import type { publishCurrentProjectId } from "../../src/application/project/currentProjectAuthority.js";
+import type {
+  TrashItemData,
+  TrashItemInput,
+  TrashStickyPayload,
+} from "../../src/features/trash-bin/types.js";
+import type { setCurrentWorkspaceIdentity } from "../../src/runtime/workspaceIdentity.js";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 import type { MainIssuedCallerIdentity } from "./profileEgress.js";
 import { createCoreReadDb } from "../shared/readDomain/core/readDb.js";
@@ -82,12 +89,10 @@ const ADDON = path.join(
   "grimodex-node.node",
 );
 const require = createRequire(import.meta.url);
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type NativeBackendInstance = NapiBackendLike & Record<string, any>;
 const { Backend: NativeBackend } = require(ADDON) as {
-  Backend: new (appData: string) => NativeBackendInstance;
+  Backend: new (appData: string) => NapiBackendLike;
 };
-const backends: NativeBackendInstance[] = [];
+const backends: NapiBackendLike[] = [];
 const roots: string[] = [];
 
 afterAll(async () => {
@@ -101,7 +106,7 @@ afterAll(async () => {
 
 interface Rig {
   route: (cmd: string, args?: Record<string, unknown>) => Promise<Envelope>;
-  backend: NativeBackendInstance;
+  backend: NapiBackendLike;
   /**
    * Issues Main's caller identity for the sender. It must be called after
    * `open_workspace`: the identity names the open workspace, and opening one
@@ -157,17 +162,168 @@ function ok<T>(envelope: Envelope): T {
  * `tsc -p electron/tsconfig.json` (Node types, no DOM, no alias) does not
  * type-check the renderer tree; the renderer's own `tsc` does.
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type RendererModule = Record<string, any>;
-function renderer(specifier: string): Promise<RendererModule> {
-  return import(/* @vite-ignore */ specifier) as Promise<RendererModule>;
+type StickyDocumentKey =
+  | { kind: "tree"; id: string; storage: "database" | "file" }
+  | { kind: "codex"; id: string; phaseId: string | null }
+  | { kind: "snippet"; id: string };
+
+interface CodexEntryFixture {
+  id: string;
+  projectId: string;
+  type: string;
+  name: string;
+  summary: string;
+  content: string;
+  contextMode: string;
+  childrenBudget: string;
+}
+
+interface SnippetFixture {
+  id: string;
+  projectId: string;
+  title: string;
+  content: string;
+}
+
+interface StickyCapture {
+  projectId: string;
+  tempId: string;
+  stickies: readonly TrashStickyPayload[];
+}
+
+interface TrashStoreState {
+  resetForProject(projectId: string): void;
+  items: ReadonlyMap<string, TrashItemData>;
+}
+
+interface RendererModules {
+  "@/runtime/workspaceIdentity": {
+    setCurrentWorkspaceIdentity: typeof setCurrentWorkspaceIdentity;
+  };
+  "@/application/project/currentProjectAuthority": {
+    publishCurrentProjectId: typeof publishCurrentProjectId;
+  };
+  "@/features/tree/api": TreeApiShape;
+  "@/features/editor/stickies/editorStickyApi": {
+    listEditorStickies(
+      projectId: string,
+      key: StickyDocumentKey,
+    ): Promise<TrashStickyPayload[]>;
+    createEditorSticky(
+      input: TrashStickyPayload & {
+        projectId: string;
+        documentKey: StickyDocumentKey;
+      },
+    ): Promise<TrashStickyPayload>;
+  };
+  "@/features/editor/stickies/ownerStickyMemory": {
+    createOwnerStickyMemory(projectId: string): {
+      capture(
+        ownerId: string,
+        keys: StickyDocumentKey[] | Promise<StickyDocumentKey[]>,
+      ): Promise<void>;
+      captured(ownerId: string): readonly TrashStickyPayload[];
+    };
+    treeStickyKeys(nodeId: string): StickyDocumentKey[];
+    snippetStickyKeys(snippetId: string): StickyDocumentKey[];
+  };
+  "@/features/trash-bin/captureHooks": {
+    captureSceneDeletion(
+      input: StickyCapture & {
+        node: {
+          id: string;
+          projectId: string;
+          title: string;
+          parentId: string | null;
+          nodeType: string;
+          synopsis: string | null;
+          status: string | null;
+          sortOrder: string;
+          storyTimeOrder: string | null;
+          storyTimeLabel: string | null;
+          povCharacterId: string | null;
+          locationId: string | null;
+          charCount: number;
+        };
+        content: string;
+        folderHintName: string | null;
+      },
+    ): void;
+    captureCodexDeletion(
+      input: StickyCapture & {
+        entry: CodexEntryFixture;
+        categoryLabel: string | null;
+        iconName: string | null;
+      },
+    ): void;
+    captureSnippetDeletion(
+      input: StickyCapture & { snippet: SnippetFixture },
+    ): void;
+  };
+  "@/features/trash-bin/trashBinStore": {
+    useTrashBinStore: { getState(): TrashStoreState };
+    flushPendingTrashItemsStrict(): Promise<void>;
+  };
+  "@/features/trash-bin/api": {
+    listTrashItems(projectId: string): Promise<TrashItemData[]>;
+    restoreStructuralTrashItem(
+      item: TrashItemData,
+    ): Promise<{ newId: string; brokenLinks: string[] }>;
+    createTrashItem(
+      input: TrashItemInput,
+      options: {
+        id: string;
+        charCount: number;
+        isInteresting: boolean;
+        deletedAt: string;
+      },
+    ): Promise<unknown>;
+  };
+  "@/features/codex/api": {
+    createCodexEntry(entry: CodexEntryFixture): Promise<unknown>;
+    deleteCodexEntry(projectId: string, id: string): Promise<void>;
+  };
+  "@/features/codex/codexStickyKeys": {
+    codexStickyKeys(entryId: string): Promise<StickyDocumentKey[]>;
+  };
+  "@/features/snippets/api": {
+    createSnippet(snippet: SnippetFixture): Promise<unknown>;
+    deleteSnippet(projectId: string, id: string): Promise<void>;
+  };
+  "@/features/settings/settingsStore": {
+    useSettingsStore: {
+      getState(): { loadAll(projectId: string): Promise<void> };
+    };
+  };
+  "@/features/trash-bin/retention": {
+    scheduledTrashPrune(): Promise<void>;
+  };
+  "@/application/project/defaultProjectLifecycle": {
+    projectLifecycleParticipants: Array<{
+      id: string;
+      hydrateOptional?: (context: {
+        projectId: string;
+        workspaceOpenRevision: number;
+      }) => Promise<void>;
+    }>;
+  };
+  "@/application/lifecycle/quiescenceLease": {
+    acquireQuiescenceLease(reason: "project-load"): {
+      openTargetReadPhase(): void;
+      release(): void;
+    };
+  };
+}
+function renderer<K extends keyof RendererModules>(
+  specifier: K,
+): Promise<RendererModules[K]> {
+  return import(/* @vite-ignore */ specifier) as Promise<RendererModules[K]>;
 }
 
 /**
  * The part of the renderer's `src/features/tree/api.ts` this spec calls, with
- * the signatures that file declares (`renderer()` returns an untyped record, so
- * a wrong argument list is otherwise not caught by tsc and fails only at run
- * time). Keep it in step with the file: createNode(data, options),
+ * the signatures that file declares. Keep it in step with the file:
+ * createNode(data, options),
  * updateNode(id, data, options), updateTemporalScene(projectId, sceneId, patch,
  * options), getNode(id), deleteNode(id, projectId, options),
  * loadTreeNodeRestoreSnapshot(id), historyWriteContext(origin, receipt).
@@ -221,7 +377,7 @@ interface TreeApiShape {
   historyWriteContext(origin: "undo" | "redo", receipt: unknown): unknown;
 }
 async function treeApi(): Promise<TreeApiShape> {
-  return (await renderer("@/features/tree/api")) as unknown as TreeApiShape;
+  return await renderer("@/features/tree/api");
 }
 
 interface Workspace {
@@ -749,23 +905,20 @@ describe("Trash restore brings back the owner's stickies (real Main + Native)", 
   ): Promise<{ newId: string; brokenLinks: string[] }> {
     const { store, trash } = await modules();
     await store.flushPendingTrashItemsStrict();
-    const items = (await trash.listTrashItems(projectId)) as {
-      payload: { originalId?: string };
-    }[];
+    const items = (await trash.listTrashItems(projectId)) as Array<
+      TrashItemData & { payload: { originalId?: string } }
+    >;
     const item = items.find((it) => it.payload.originalId === originalId);
     expect(item).toBeDefined();
-    return trash.restoreStructuralTrashItem(item);
+    return trash.restoreStructuralTrashItem(item!);
   }
 
   async function listShapes(
     projectId: string,
-    key: Record<string, unknown>,
+    key: StickyDocumentKey,
   ): Promise<StickyShape[]> {
     const { stickyApi } = await modules();
-    const rows = (await stickyApi.listEditorStickies(
-      projectId,
-      key,
-    )) as StickyShape[];
+    const rows = await stickyApi.listEditorStickies(projectId, key);
     return rows.map(shape);
   }
 
@@ -774,7 +927,7 @@ describe("Trash restore brings back the owner's stickies (real Main + Native)", 
     const loaded = await modules();
     loaded.store.useTrashBinStore.getState().resetForProject(w.projectId);
     const add = async (
-      key: Record<string, unknown>,
+      key: StickyDocumentKey,
       sticky: StickyShape,
     ): Promise<void> => {
       await loaded.stickyApi.createEditorSticky({
@@ -966,12 +1119,9 @@ describe("Opening a Project prunes the expired Trash (real Main + Native)", () =
           "SELECT id FROM trash_items WHERE id LIKE 'retention-%' ORDER BY id",
         )
       ).map((row) => row.id);
-    const trashLoad = (
-      projectLifecycleParticipants as {
-        id: string;
-        hydrateOptional?: (context: unknown) => Promise<void>;
-      }[]
-    ).find((participant) => participant.id === "trash-load")!;
+    const trashLoad = projectLifecycleParticipants.find(
+      (participant) => participant.id === "trash-load",
+    )!;
 
     const lease = acquireQuiescenceLease("project-load");
     lease.openTargetReadPhase();
