@@ -48,6 +48,7 @@ async function runRoleInference(
   instructions: string,
   auditAuthority: AiOperationAuthority,
   documentKey: DocumentKey | null,
+  isDocumentCurrent?: () => boolean,
 ): Promise<void> {
   const settings = useSettingsStore.getState();
   if (!settings.getBoolean("beat.inferRoles", true)) return;
@@ -86,6 +87,7 @@ async function runRoleInference(
     mentions,
     auditAuthority,
     documentKey,
+    isDocumentCurrent,
   });
 
   // Apply confidence threshold and exclude same-role / hallucinated suggestions.
@@ -158,6 +160,7 @@ export function useBeatGeneration(
   beatId: string,
   sceneId: string | null,
   documentKey: DocumentKey | null = null,
+  isDocumentCurrent?: (key: DocumentKey | null) => boolean,
 ) {
   const [state, setState] = useState<BeatGenerationState>(INITIAL_STATE);
   // Single source of truth for the active stream's cleanup. Held in a ref so
@@ -362,6 +365,7 @@ export function useBeatGeneration(
               instructions,
               auditAuthority,
               documentKey,
+              isDocumentCurrent && (() => isDocumentCurrent(documentKey)),
             ).catch((err) => {
               console.warn("role inference failed", err);
             });
@@ -379,7 +383,7 @@ export function useBeatGeneration(
       const msg = err instanceof Error ? err.message : String(err);
       reportError(msg, err);
     }
-  }, [editor, beatId, sceneId, documentKey, releaseCleanup]);
+  }, [editor, beatId, sceneId, documentKey, isDocumentCurrent, releaseCleanup]);
 
   const reset = useCallback(() => {
     releaseCleanup();

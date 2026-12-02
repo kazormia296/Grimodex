@@ -80,6 +80,7 @@ export function SceneBeatNodeView({
     beatId ?? "",
     sceneId,
     documentKey,
+    ctx?.isDocumentCurrent,
   );
   const generating = state.status === "generating";
   const bodyWriteGate = useAiGate("bodyWrite");

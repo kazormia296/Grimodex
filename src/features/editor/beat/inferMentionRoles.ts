@@ -7,7 +7,10 @@ import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getProject } from "@/features/project/api";
 import type { DocumentKey } from "../document/documentKey";
-import { assertInlineAiPhaseBodyCanSend } from "../inlineAi/inlineAiPhaseBody";
+import {
+  InlineAiPhaseBodyBlockedError,
+  isInlineAiPhaseBodyBlocked,
+} from "../inlineAi/inlineAiPhaseBody";
 import {
   aiAuditContextForOperation,
   captureAiOperationAuthority,
@@ -20,6 +23,7 @@ export interface RoleInferenceInput {
   mentions: { codexId: string; name: string; currentRole: MentionRole }[];
   auditAuthority?: AiOperationAuthority;
   documentKey?: DocumentKey | null;
+  isDocumentCurrent?: () => boolean;
 }
 
 export interface RoleSuggestion {
@@ -71,6 +75,13 @@ export async function inferMentionRoles(
     captureAiOperationAuthority(useTreeStore.getState().projectId, "beat_role");
   const lang = await getPromptLang(auditAuthority.projectId);
   const prompt = buildPrompt(input, lang);
+  const { documentKey, isDocumentCurrent } = input;
+  const allowPhaseBody =
+    documentKey?.kind === "codex" && documentKey.phaseId !== null
+      ? () =>
+          (isDocumentCurrent?.() ?? true) &&
+          !isInlineAiPhaseBodyBlocked(documentKey)
+      : undefined;
 
   let responseText: string;
   try {
@@ -80,12 +91,16 @@ export async function inferMentionRoles(
       {
         ...aiAuditContextForOperation(auditAuthority, "beat_role"),
         pathId: "beat_role",
-        ...(input.documentKey?.kind === "codex" &&
-        input.documentKey.phaseId !== null
+        ...(allowPhaseBody
           ? {
               onResolvedRouteMetadata: () => {
-                assertInlineAiPhaseBodyCanSend(input.documentKey);
+                if (!allowPhaseBody())
+                  throw new InlineAiPhaseBodyBlockedError();
                 return {};
+              },
+              ipcDispatchGuard: {
+                allow: allowPhaseBody,
+                cancellationReason: "inline-ai-phase-body-blocked",
               },
             }
           : {}),
