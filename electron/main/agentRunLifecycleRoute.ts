@@ -5,13 +5,14 @@ import {
   type AgentRunNotifyResponse,
 } from "../shared/agentRunLifecycleWire.js";
 import { resolveAgentRunStopWord } from "../shared/agentRunStopReason.js";
+import type { WorkspaceRestoreLifecycleSnapshot } from "../shared/workspaceRestoreOutcome.js";
 import type { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type { MastraAgentTurnInvokeContext } from "./mastraAgentTurnGate.js";
 import type { ProfileEgressGate } from "./profileEgress.js";
 
 const AGENT_RUN_NOTIFY_DEADLINE_MS = 5_000;
 
-export interface AgentRunLifecycle {
+interface AgentRunNotificationLifecycle {
   readonly recorder: Pick<
     ReturnType<typeof createAgentRunRecorder>,
     | "start"
@@ -28,6 +29,22 @@ export interface AgentRunLifecycle {
   >;
   workspaceMatches(expectedWorkspacePath: string): boolean;
   readonly deadlineMs?: number;
+}
+
+export interface AgentRunLifecycle extends AgentRunNotificationLifecycle {
+  readonly recorder: AgentRunNotificationLifecycle["recorder"] &
+    Pick<
+      ReturnType<typeof createAgentRunRecorder>,
+      "beginSwitch" | "recoverWorkspace"
+    >;
+  readonly switching?: {
+    currentBindingToken(): string | null;
+    readLifecycleSnapshot(): Promise<
+      WorkspaceRestoreLifecycleSnapshot | undefined
+    >;
+    leaseDeadlineMs?: number;
+    recovery?: { minActivityAgeSecs: number; deadlineMs: number };
+  };
 }
 
 type CallerGate = Pick<
@@ -64,7 +81,7 @@ function admitsCaller(
 
 export async function notifyAgentRun(
   args: unknown,
-  lifecycle: AgentRunLifecycle | undefined,
+  lifecycle: AgentRunNotificationLifecycle | undefined,
   getContext: () => MastraAgentTurnInvokeContext,
   gate: CallerGate | undefined,
 ): Promise<AgentRunNotifyResponse> {

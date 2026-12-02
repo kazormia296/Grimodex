@@ -30,6 +30,12 @@ import {
   notifyAgentRun,
   type AgentRunLifecycle,
 } from "./agentRunLifecycleRoute.js";
+import {
+  createAgentRunSwitchCoordinator,
+  type AgentRunSwitchHandle,
+  type WorkspaceSwitchCommand,
+} from "./agentRunSwitchCoordinator.js";
+import { classifyWorkspaceSwitchOutcome } from "./workspaceSwitchOutcome.js";
 import { classifyAiPolicy } from "../shared/aiPolicy/classifyAiPolicy.js";
 import {
   hasMastraAgentTurnForbiddenKey,
@@ -148,11 +154,11 @@ const MANUAL_LICENSE_COMMANDS = new Set([
   "deactivate_license",
 ]);
 
-const WORKSPACE_SWITCH_COMMANDS = new Set([
+const WORKSPACE_SWITCH_COMMANDS = new Set<string>([
   "open_workspace",
   "restore_backup",
   "restore_recovery_candidate",
-]);
+] satisfies WorkspaceSwitchCommand[]);
 
 const MANUAL_NARRATIVE_MAINTENANCE_COMMANDS = new Set([
   "verify_narrative_dependency_graph",
@@ -2014,6 +2020,9 @@ export function registerIpcRouter(
     ...args: Parameters<ConfirmBackgroundMemory>
   ) => Promise<boolean>,
 ): void {
+  const agentRunSwitchCoordinator = legacyRunRecording.enabled
+    ? createAgentRunSwitchCoordinator(() => legacyRunRecording.lifecycle)
+    : undefined;
   // NIR-1 local generation (DD-1b): Main's gate is open only when the journey
   // seam opened Native's gate at this registration (DR-DD1B-3, DR-DD1B-4).
   const nir1LocalGeneration = createNir1LocalGenerationRoute({
@@ -2074,6 +2083,7 @@ export function registerIpcRouter(
         ? performance.now()
         : null;
       let workspaceOpenResult: "success" | "failure" = "failure";
+      let agentRunSwitch: AgentRunSwitchHandle | undefined;
       let workspaceSwitchLeases: Array<
         | NarrativeMaintenanceQuiesceLease
         | NarrativeFreshnessQuiesceLease
@@ -2406,6 +2416,15 @@ export function registerIpcRouter(
               const mastraLease =
                 await mastraTurnOwner?.quiesceForWorkspaceSwitch?.();
               if (mastraLease) acquired.push(mastraLease);
+              if (agentRunSwitchCoordinator) {
+                agentRunSwitch =
+                  (await agentRunSwitchCoordinator.begin(
+                    cmd as WorkspaceSwitchCommand,
+                    (pending) => {
+                      agentRunSwitch = pending;
+                    },
+                  )) ?? agentRunSwitch;
+              }
               const maintenanceLease =
                 await narrativeMaintenance?.quiesceForWorkspaceSwitch?.();
               if (
@@ -2434,6 +2453,10 @@ export function registerIpcRouter(
               }
               workspaceSwitchLeases = acquired;
             } catch (error) {
+              if (agentRunSwitch) {
+                await agentRunSwitch.abort();
+                agentRunSwitch = undefined;
+              }
               await Promise.all(
                 acquired.map((lease) =>
                   Promise.resolve(lease.resume(false)).catch(() => undefined),
@@ -2591,21 +2614,38 @@ export function registerIpcRouter(
             }
           }
         }
-        if (cmd === "open_workspace" && envelope.ok && "path" in dispatchArgs) {
-          // Consume Native's exact terminal proof before renderer hydration;
-          // the nonblocking Opened/Ready callbacks may still be queued.
-          profileEgress?.observeWorkspaceOpenResult?.(
-            envelope.value,
-            dispatchArgs.path as string,
-          );
-        }
-        if (cmd === "restore_backup" && envelope.ok) {
-          // The renderer also consumes this operation-scoped result, but the
-          // main profile gate must see the trusted Native proof first.  A
-          // failed Restore may return `unchanged` without another
-          // `workspace:opened`; feed that proof into the same authorization
-          // owner before the next renderer invoke can mint a caller.
-          profileEgress?.observeWorkspaceLifecycleResult?.(envelope.value);
+        try {
+          if (
+            cmd === "open_workspace" &&
+            envelope.ok &&
+            "path" in dispatchArgs
+          ) {
+            // Consume Native's exact terminal proof before renderer hydration;
+            // the nonblocking Opened/Ready callbacks may still be queued.
+            profileEgress?.observeWorkspaceOpenResult?.(
+              envelope.value,
+              dispatchArgs.path as string,
+            );
+          }
+          if (cmd === "restore_backup" && envelope.ok) {
+            // The renderer also consumes this operation-scoped result, but the
+            // main profile gate must see the trusted Native proof first.  A
+            // failed Restore may return `unchanged` without another
+            // `workspace:opened`; feed that proof into the same authorization
+            // owner before the next renderer invoke can mint a caller.
+            profileEgress?.observeWorkspaceLifecycleResult?.(envelope.value);
+          }
+        } finally {
+          if (agentRunSwitch) {
+            const { command, before, readSnapshot } = agentRunSwitch;
+            const outcome = await classifyWorkspaceSwitchOutcome({
+              command,
+              envelope,
+              before,
+              readSnapshot,
+            });
+            await agentRunSwitch.settle(outcome, command);
+          }
         }
         if (
           manualMaintenanceAttemptId !== null &&

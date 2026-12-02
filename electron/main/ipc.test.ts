@@ -32,6 +32,8 @@ import {
   createAgentApprovalExchange,
 } from "./agentApprovalExchange.js";
 import { FakeAgentRunApprovalPort } from "./agentRunApprovalPort.fake.js";
+import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
+import type { WorkspaceRestoreLifecycleSnapshot } from "../shared/workspaceRestoreOutcome.js";
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<
@@ -4872,6 +4874,284 @@ describe("registerIpcRouter workspace-open main trace", () => {
 
     expect(envelope.ok).toBe(true);
     expect(info).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("registerIpcRouter AgentRun workspace switch", () => {
+  const ready = {
+    status: "ready",
+    lifecycle: {
+      schemaVersion: 1,
+      revision: 6,
+      status: "ready",
+      bindingToken: "new-binding",
+      activation: "ready",
+    },
+  };
+
+  async function fixture({
+    enabled = true,
+    dormantPorts = false,
+    value = ready as unknown,
+    failBeforeDispatch = false,
+  } = {}) {
+    const order: string[] = [];
+    const resume = vi.fn(async (retired: boolean) => {
+      order.push(`recorder-resume:${retired}`);
+    });
+    const recorder = {
+      recordResponse: vi.fn(),
+      recordSubagentExecution: vi.fn(),
+      start: vi.fn(),
+      beginFinalizing: vi.fn(),
+      finishFinalizing: vi.fn(),
+      finishWithoutMessages: vi.fn(),
+      interrupt: vi.fn(),
+      beginSwitch: vi.fn(async () => {
+        order.push("recorder-begin");
+        return { unsettled: [], resume };
+      }),
+      recoverWorkspace: vi.fn<
+        AgentRunLifecycle["recorder"]["recoverWorkspace"]
+      >(async () => {
+        order.push("recover");
+        return { kind: "done", results: [], ownerFailures: 0 };
+      }),
+    };
+    const lifecycle = {
+      recorder,
+      resolveStartBinding: vi.fn(),
+      workspaceMatches: vi.fn(),
+      switching: {
+        currentBindingToken: vi.fn(() => "old-binding"),
+        readLifecycleSnapshot: vi.fn(
+          async (): Promise<WorkspaceRestoreLifecycleSnapshot | undefined> =>
+            undefined,
+        ),
+        leaseDeadlineMs: 25,
+        recovery: { minActivityAgeSecs: 42, deadlineMs: 30 },
+      },
+    };
+    const recording: LegacyRunRecording = enabled
+      ? { enabled: true, recorder, lifecycle }
+      : { enabled: false };
+    if (!enabled && dormantPorts) {
+      // Fakes behind the closed flag expose accidental accesses to either port.
+      Object.assign(recording, { recorder, lifecycle });
+    }
+    const mastra = {
+      open: false,
+      start: vi.fn(),
+      cancel: vi.fn(),
+      requestUiTool: vi.fn(),
+      answer: vi.fn(),
+      quiesceForProfileEgress: vi.fn(),
+      forceStopForProfileEgress: vi.fn(),
+      shutdown: vi.fn(),
+      setSuccessfulWriteProcessor: vi.fn(),
+      handleBackendEvent: vi.fn(),
+      activeTurnCount: vi.fn(),
+      slotsInUse: vi.fn(),
+      readHooks: vi.fn(),
+      readsInFlight: vi.fn(),
+      quiesceForWorkspaceSwitch: vi.fn(async () => {
+        order.push("mastra");
+        return { resume: mastraResume };
+      }),
+    };
+    const mastraResume = vi.fn(async () => {
+      order.push("mastra-resume");
+    });
+    const maintenanceResume = vi.fn(() => {
+      order.push("maintenance-resume");
+    });
+    const freshnessResume = vi.fn(() => {
+      order.push("freshness-resume");
+    });
+    const openWorkspace = vi.fn(async () => {
+      order.push("dispatch");
+      return JSON.stringify(value);
+    });
+    const gate = await createProfileEgressGate(null);
+    vi.spyOn(gate, "assertInvoke").mockImplementation(() => undefined);
+    const observe = vi
+      .spyOn(gate, "observeWorkspaceOpenResult")
+      .mockImplementation(() => {
+        order.push("observe");
+      });
+    registerIpcRouter(
+      { openWorkspace } as unknown as NapiBackendLike,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      gate,
+      undefined,
+      {
+        quiesceForWorkspaceSwitch: async () => ({ resume: maintenanceResume }),
+        reconcileRecoveryBeforeWorkspaceOpen: async () => {
+          if (failBeforeDispatch) throw new Error("reconcile failed");
+        },
+      },
+      { quiesceForWorkspaceSwitch: async () => ({ resume: freshnessResume }) },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      mastra,
+      recording,
+    );
+    return {
+      invoke: () =>
+        invokeHandler()({ sender: {} }, "open_workspace", { path: "/target" }),
+      openWorkspace,
+      observe,
+      order,
+      recorder,
+      resume,
+      switching: lifecycle.switching,
+      existingResumes: [mastraResume, maintenanceResume, freshnessResume],
+    };
+  }
+
+  it.each([false, true])(
+    "leaves all recorder methods untouched with disabled recording (dormant ports: %s)",
+    async (dormantPorts) => {
+      const { invoke, recorder, switching, existingResumes } = await fixture({
+        enabled: false,
+        dormantPorts,
+      });
+      await expect(invoke()).resolves.toEqual({ ok: true, value: ready });
+      for (const method of Object.values(recorder))
+        expect(method).not.toHaveBeenCalled();
+      expect(switching.currentBindingToken).not.toHaveBeenCalled();
+      expect(switching.readLifecycleSnapshot).not.toHaveBeenCalled();
+      for (const resume of existingResumes)
+        expect(resume).toHaveBeenCalledExactlyOnceWith(true);
+    },
+  );
+
+  it("retires AgentRun after an observed ready Open and before the existing leases resume", async () => {
+    const { invoke, order, recorder, existingResumes } = await fixture();
+    await expect(invoke()).resolves.toEqual({ ok: true, value: ready });
+    expect(order).toEqual([
+      "mastra",
+      "recorder-begin",
+      "dispatch",
+      "observe",
+      "recorder-resume:true",
+      "recover",
+      "mastra-resume",
+      "maintenance-resume",
+      "freshness-resume",
+    ]);
+    expect(recorder.recoverWorkspace).toHaveBeenCalledExactlyOnceWith({
+      minActivityAgeSecs: 42,
+    });
+    for (const resume of existingResumes)
+      expect(resume).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
+  it("keeps AgentRun intact on not-admitted while the existing leases see ok", async () => {
+    const value = { status: "not-admitted" };
+    const { invoke, resume, recorder, switching, existingResumes } =
+      await fixture({ value });
+    switching.readLifecycleSnapshot.mockResolvedValueOnce({
+      ...ready.lifecycle,
+      schemaVersion: 1,
+      status: "ready",
+      activation: "ready",
+      bindingToken: "old-binding",
+    });
+    await expect(invoke()).resolves.toEqual({ ok: true, value });
+    expect(switching.readLifecycleSnapshot).toHaveBeenCalledExactlyOnceWith();
+    expect(resume).toHaveBeenCalledExactlyOnceWith(false);
+    expect(recorder.recoverWorkspace).not.toHaveBeenCalled();
+    for (const existing of existingResumes)
+      expect(existing).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
+  it("aborts AgentRun and rolls back the existing leases if dispatch is not reached", async () => {
+    const {
+      invoke,
+      openWorkspace,
+      resume,
+      recorder,
+      switching,
+      existingResumes,
+    } = await fixture({ failBeforeDispatch: true });
+    await expect(invoke()).resolves.toEqual({
+      ok: false,
+      error: expect.stringContaining("reconcile failed"),
+    });
+    expect(openWorkspace).not.toHaveBeenCalled();
+    expect(resume).toHaveBeenCalledExactlyOnceWith(false);
+    expect(recorder.recoverWorkspace).not.toHaveBeenCalled();
+    expect(switching.readLifecycleSnapshot).not.toHaveBeenCalled();
+    for (const existing of existingResumes)
+      expect(existing).toHaveBeenCalledExactlyOnceWith(false);
+  });
+
+  it("classifies a failed Open without changing the existing leases' false argument", async () => {
+    const { invoke, openWorkspace, resume, switching, existingResumes } =
+      await fixture();
+    openWorkspace.mockRejectedValueOnce(new Error("native open failed"));
+    switching.readLifecycleSnapshot.mockResolvedValueOnce({
+      schemaVersion: 1,
+      revision: 5,
+      status: "ready",
+      bindingToken: "old-binding",
+      activation: "ready",
+    });
+    await expect(invoke()).resolves.toEqual({
+      ok: false,
+      error: expect.stringContaining("native open failed"),
+    });
+    expect(resume).toHaveBeenCalledExactlyOnceWith(false);
+    expect(switching.readLifecycleSnapshot).toHaveBeenCalledExactlyOnceWith();
+    for (const existing of existingResumes)
+      expect(existing).toHaveBeenCalledExactlyOnceWith(false);
+  });
+
+  it("preserves the Open envelope when recorder lease acquisition fails", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { invoke, recorder, resume, existingResumes } = await fixture();
+    recorder.beginSwitch.mockRejectedValueOnce(new Error("/private/run-id"));
+    await expect(invoke()).resolves.toEqual({ ok: true, value: ready });
+    expect(warn).toHaveBeenCalledExactlyOnceWith(
+      "AGENT_RUN_SWITCH_BEGIN_FAILED",
+    );
+    expect(resume).not.toHaveBeenCalled();
+    expect(recorder.recoverWorkspace).toHaveBeenCalledExactlyOnceWith({
+      minActivityAgeSecs: 42,
+    });
+    for (const existing of existingResumes)
+      expect(existing).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
+  it("settles a late recorder lease using the completed Open result", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { invoke, recorder, resume, switching } = await fixture();
+    type Lease = Awaited<ReturnType<typeof recorder.beginSwitch>>;
+    let deliver!: (lease: Lease) => void;
+    recorder.beginSwitch.mockReturnValueOnce(
+      new Promise<Lease>((resolve) => {
+        deliver = resolve;
+      }),
+    );
+    const invocation = invoke();
+    await vi.advanceTimersByTimeAsync(switching.leaseDeadlineMs);
+    await expect(invocation).resolves.toEqual({ ok: true, value: ready });
+    expect(resume).not.toHaveBeenCalled();
+    expect(recorder.recoverWorkspace).not.toHaveBeenCalled();
+
+    deliver({ resume, unsettled: [] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resume).toHaveBeenCalledExactlyOnceWith(true);
+    expect(recorder.recoverWorkspace).toHaveBeenCalledExactlyOnceWith({
+      minActivityAgeSecs: 42,
+    });
   });
 });
 
