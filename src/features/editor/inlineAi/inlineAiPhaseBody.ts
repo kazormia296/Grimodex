@@ -28,6 +28,18 @@ export class InlineAiPhaseBodyBlockedError extends Error {
   }
 }
 
+export function isInlineAiPhaseBodyBlocked(
+  documentKey: DocumentKey | null | undefined,
+): boolean {
+  try {
+    assertInlineAiPhaseBodyCanSend(documentKey);
+    return false;
+  } catch (error) {
+    if (error instanceof InlineAiPhaseBodyBlockedError) return true;
+    throw error;
+  }
+}
+
 function blockPhaseBody(key: string): never {
   toast.info(i18next.t(key), { id: key });
   throw new InlineAiPhaseBodyBlockedError();
@@ -48,9 +60,13 @@ export function assertInlineAiPromptCanSend(
   messages: readonly object[],
   requireBinding: boolean,
 ): void {
-  const documentKey = promptDocuments.get(messages[0]);
+  const documentKey = inlineAiPromptDocument(messages);
   if (requireBinding && documentKey === undefined) {
     blockPhaseBody("inlineAi.phaseVisibilityUnavailable");
   }
   assertInlineAiPhaseBodyCanSend(documentKey);
+}
+
+export function inlineAiPromptDocument(messages: readonly object[]) {
+  return promptDocuments.get(messages[0]);
 }

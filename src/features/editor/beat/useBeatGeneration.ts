@@ -2,6 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { Editor } from "@tiptap/core";
 import { sendInlineAiStream } from "@/features/editor/inlineAi/inlineAiStreamLoader";
 import { isEditorLockedByInlineAiPeer } from "../inlineAi/inlineAiPeerGuard";
+import type { DocumentKey } from "../document/documentKey";
+import {
+  bindInlineAiPrompt,
+  InlineAiPhaseBodyBlockedError,
+  isInlineAiPhaseBodyBlocked,
+} from "../inlineAi/inlineAiPhaseBody";
 import i18next from "@/lib/i18n";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
@@ -41,6 +47,7 @@ async function runRoleInference(
   beatId: string,
   instructions: string,
   auditAuthority: AiOperationAuthority,
+  documentKey: DocumentKey | null,
 ): Promise<void> {
   const settings = useSettingsStore.getState();
   if (!settings.getBoolean("beat.inferRoles", true)) return;
@@ -63,6 +70,7 @@ async function runRoleInference(
   const allMentions = extractBeatMentions(editor.state.doc);
   const beatMentions = allMentions.filter((m) => m.beatId === beatId);
   if (beatMentions.length === 0) return;
+  if (isInlineAiPhaseBodyBlocked(documentKey)) return;
 
   // Resolve character names from codex.
   const codexEntries = useCodexStore.getState().entries;
@@ -77,6 +85,7 @@ async function runRoleInference(
     generatedProse,
     mentions,
     auditAuthority,
+    documentKey,
   });
 
   // Apply confidence threshold and exclude same-role / hallucinated suggestions.
@@ -148,6 +157,7 @@ export function useBeatGeneration(
   editor: Editor | null,
   beatId: string,
   sceneId: string | null,
+  documentKey: DocumentKey | null = null,
 ) {
   const [state, setState] = useState<BeatGenerationState>(INITIAL_STATE);
   // Single source of truth for the active stream's cleanup. Held in a ref so
@@ -183,7 +193,9 @@ export function useBeatGeneration(
     // hide されるが、その判定とは独立に実アクションを最上部でゲートする。
     if (blockIfPolicyOff("bodyWrite")) return;
     if (blockIfUnlicensed()) return;
+    if (isInlineAiPhaseBodyBlocked(documentKey)) return;
 
+    const doc = editor.state.doc;
     const auditAuthority = captureAiOperationAuthority(
       useTreeStore.getState().projectId,
       sceneId,
@@ -217,7 +229,7 @@ export function useBeatGeneration(
     if (injectEnabled) {
       const unplacedBeats = useUnplacedBeatsStore.getState().getBeats(sceneId);
       pendingBeatsSection = buildPendingBeatsSection({
-        sceneDocJson: editor.state.doc.toJSON(),
+        sceneDocJson: doc.toJSON(),
         unplacedBeats,
         resolveCharacterName: (id) =>
           codexEntries.find((e) => e.id === id)?.name ?? null,
@@ -240,7 +252,10 @@ export function useBeatGeneration(
         .getState()
         .get("aiPrompt.custom.beat", ""),
     };
-    const messages = buildBeatMessages(promptInput);
+    const messages = bindInlineAiPrompt(
+      buildBeatMessages(promptInput),
+      documentKey,
+    );
 
     assertAiOperationAuthorityCurrent(
       auditAuthority,
@@ -274,6 +289,14 @@ export function useBeatGeneration(
     inFlightRef.current = true;
     setState({ status: "generating", error: null, cleanup: null });
     let orphaned = false;
+    const reportError = (message: string, cause?: unknown) => {
+      releaseCleanup();
+      setState({
+        status: "error",
+        error: cause instanceof InlineAiPhaseBodyBlockedError ? null : message,
+        cleanup: null,
+      });
+    };
 
     try {
       const cleanup = await sendInlineAiStream(
@@ -338,14 +361,12 @@ export function useBeatGeneration(
               beatId,
               instructions,
               auditAuthority,
+              documentKey,
             ).catch((err) => {
               console.warn("role inference failed", err);
             });
           },
-          onError: (message) => {
-            releaseCleanup();
-            setState({ status: "error", error: message, cleanup: null });
-          },
+          onError: reportError,
         },
         inlineAiOptions,
       );
@@ -355,11 +376,10 @@ export function useBeatGeneration(
       // and we'd just be storing a no-op. Still safe.
       setState((s) => (s.status === "generating" ? { ...s, cleanup } : s));
     } catch (err) {
-      releaseCleanup();
       const msg = err instanceof Error ? err.message : String(err);
-      setState({ status: "error", error: msg, cleanup: null });
+      reportError(msg, err);
     }
-  }, [editor, beatId, sceneId, releaseCleanup]);
+  }, [editor, beatId, sceneId, documentKey, releaseCleanup]);
 
   const reset = useCallback(() => {
     releaseCleanup();

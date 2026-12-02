@@ -36,6 +36,7 @@ import {
   unplaceBeat,
 } from "./beat/beatOperations";
 import { generateBeatAlternative } from "./beat/generateBeatAlternative";
+import { isInlineAiPhaseBodyBlocked } from "./inlineAi/inlineAiPhaseBody";
 import { findGeneratedBlockForBeat } from "./beat/insertBeatStream";
 import { RoleSuggestionBadges } from "./beat/RoleSuggestionBadges";
 import { useRoleSuggestionsStore } from "./beat/roleSuggestionsStore";
@@ -58,6 +59,7 @@ export function SceneBeatNodeView({
 
   const ctx = useSceneBeatEditorContext();
   const sceneId = ctx?.sceneId ?? null;
+  const documentKey = ctx?.documentKey ?? null;
 
   // Resolve POV id → codex character name (Slice 3c-i).
   const povName = useCodexStore((s) =>
@@ -73,7 +75,12 @@ export function SceneBeatNodeView({
       ? (s.nodes.find((n) => n.id === sceneId)?.povCharacterId ?? null)
       : null,
   );
-  const { state, generate } = useBeatGeneration(editor, beatId ?? "", sceneId);
+  const { state, generate } = useBeatGeneration(
+    editor,
+    beatId ?? "",
+    sceneId,
+    documentKey,
+  );
   const generating = state.status === "generating";
   const bodyWriteGate = useAiGate("bodyWrite");
   const generateDisabled =
@@ -195,6 +202,7 @@ export function SceneBeatNodeView({
   const handleRegenerate = () => {
     runMenuAction(() => {
       if (!editor || !beatId) return;
+      if (isInlineAiPhaseBodyBlocked(documentKey)) return;
       const block = findGeneratedBlockForBeat(editor, beatId);
       if (block) {
         const blockNode = editor.state.doc.nodeAt(block.blockPos);
@@ -217,8 +225,9 @@ export function SceneBeatNodeView({
   };
 
   const handleActionBarRetry = () => {
-    setShowActionBar(false);
     if (!editor || !beatId) return;
+    if (isInlineAiPhaseBodyBlocked(documentKey)) return;
+    setShowActionBar(false);
     replaceBeatBlock(editor, beatId);
     void generate();
   };
@@ -244,16 +253,16 @@ export function SceneBeatNodeView({
     runMenuAction(() => {
       if (!editor || !beatId || !sceneId || isGeneratingAlternative) return;
       setIsGeneratingAlternative(true);
-      void generateBeatAlternative(editor, beatId, sceneId, {
-        onDone: () => {
-          setIsGeneratingAlternative(false);
-          toast.success(t("editor.beat.alternativeSaved"));
+      void generateBeatAlternative(
+        editor,
+        beatId,
+        sceneId,
+        {
+          onDone: () => toast.success(t("editor.beat.alternativeSaved")),
+          onError: (msg) => toast.error(msg),
         },
-        onError: (msg) => {
-          setIsGeneratingAlternative(false);
-          toast.error(msg);
-        },
-      });
+        documentKey,
+      ).finally(() => setIsGeneratingAlternative(false));
     });
   };
 

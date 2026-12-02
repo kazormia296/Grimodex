@@ -6,6 +6,8 @@ import { getPromptCatalog } from "@/prompts/index";
 import { extractJsonObject } from "@/prompts/shared/jsonContract";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getProject } from "@/features/project/api";
+import type { DocumentKey } from "../document/documentKey";
+import { assertInlineAiPhaseBodyCanSend } from "../inlineAi/inlineAiPhaseBody";
 import {
   aiAuditContextForOperation,
   captureAiOperationAuthority,
@@ -17,6 +19,7 @@ export interface RoleInferenceInput {
   generatedProse: string;
   mentions: { codexId: string; name: string; currentRole: MentionRole }[];
   auditAuthority?: AiOperationAuthority;
+  documentKey?: DocumentKey | null;
 }
 
 export interface RoleSuggestion {
@@ -77,6 +80,15 @@ export async function inferMentionRoles(
       {
         ...aiAuditContextForOperation(auditAuthority, "beat_role"),
         pathId: "beat_role",
+        ...(input.documentKey?.kind === "codex" &&
+        input.documentKey.phaseId !== null
+          ? {
+              onResolvedRouteMetadata: () => {
+                assertInlineAiPhaseBodyCanSend(input.documentKey);
+                return {};
+              },
+            }
+          : {}),
       },
       undefined, // thinkingParams
       undefined, // systemCacheSegments

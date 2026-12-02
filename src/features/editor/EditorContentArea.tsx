@@ -239,7 +239,9 @@ export function EditorContentArea({
                 verticalMode={editorSettings.verticalMode}
                 visible={editorSettings.showStickies}
               >
-                <SceneBeatEditorContextProvider value={{ sceneId: sceneId }}>
+                <SceneBeatEditorContextProvider
+                  value={{ sceneId, documentKey }}
+                >
                   <EditorContent editor={editor} />
                 </SceneBeatEditorContextProvider>
                 <CodexPopover editor={editor} />
