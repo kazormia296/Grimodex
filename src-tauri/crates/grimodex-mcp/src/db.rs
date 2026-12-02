@@ -2114,14 +2114,10 @@ pub fn chronicle_list_events(
 
 /// Codex entries the Chronicle tools must omit, scoped to the active project.
 pub fn chronicle_hidden_codex_ids(conn: &Connection, project_id: &str) -> Result<HashSet<String>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT e.id FROM codex_entries e
-         WHERE e.project_id = ?1
-           AND (e.context_mode = 'hidden' OR EXISTS (
-               SELECT 1 FROM codex_entry_phases p
-               WHERE p.entry_id = e.id AND p.context_mode_override = 'hidden'
-           ))",
-    )?;
+         WHERE e.project_id = ?1 AND NOT ({CODEX_VISIBLE_WITHOUT_SCENE})"
+    ))?;
     let ids = stmt
         .query_map(params![project_id], |row| row.get(0))?
         .collect::<rusqlite::Result<HashSet<String>>>()
