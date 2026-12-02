@@ -8,9 +8,8 @@ import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import {
-  listCodexEntries,
+  listCodexEntriesForReadings,
   updateCodexEntry,
-  type CodexEntry,
 } from "@/features/codex/api";
 import { parseAliases } from "@/features/codex/codexMatcher";
 import {
@@ -73,13 +72,13 @@ export function ReadingsBackfillSection() {
     setProgress({ done: 0, total: 0 });
     try {
       const [entries, types] = await Promise.all([
-        listCodexEntries(projectId),
+        listCodexEntriesForReadings(projectId),
         listCodexTypes(projectId),
       ]);
       const labelBySlug = new Map(types.map((ty) => [ty.slug, ty.label]));
 
       const work: WorkItem[] = [];
-      for (const e of entries as CodexEntry[]) {
+      for (const e of entries) {
         // AI に秘匿（hidden・不明な mode）の項目は対象外。黙って外す。
         if (isCodexContextModeHiddenFromAi(e.contextMode)) continue;
         const readings = parseReadings(e.readings);
