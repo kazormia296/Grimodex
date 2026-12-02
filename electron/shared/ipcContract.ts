@@ -13481,6 +13481,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         a,
         d,
         "send_inline_ai_stream",
+        true,
       );
       await sendInlineAiStream(a, settings, apiKey);
       return null;
@@ -13526,6 +13527,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         a,
         d,
         "send_agent_message",
+        true,
       );
       const response = parseWire(await sendAgentMessage(a, settings, apiKey));
       let authorityArgs = a;
@@ -13576,6 +13578,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         a,
         d,
         "test_ai_connection",
+        true,
       );
       return testAiConnection(a, settings, apiKey);
     },
@@ -13773,6 +13776,7 @@ async function resolveOptionalAiKeyAndSettings(
     throw new Error(`IPC_SECRETS_UNAVAILABLE: ${cmd}`);
   }
   const settings = parseWire(await backend.getAiSettings());
+  assertExplicitOpenaiCompatibleEndpointConfigured(settings, args, cmd);
   const apiKey =
     getApiKey.call(deps.secrets, settings, args.provider, args.endpointId) ??
     "";
