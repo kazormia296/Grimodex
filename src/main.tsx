@@ -12,6 +12,7 @@ import "./features/editor/stickies/editorStickyCard.css";
 import { installSuppressSystemMenuOnAlt } from "./lib/suppressSystemMenuOnAlt";
 import { isElectron, isTauri, listen } from "./lib/tauri";
 import { installDefaultEditorNavigation } from "./features/editor/editorNavigationPorts";
+import { installSnippetBodyReader } from "./features/trash-bin/snippetBodyText";
 import { RuntimeCapabilitiesProvider } from "./runtime/runtimeCapabilitiesContext";
 import { AiDataConsentGate } from "./features/ai-policy/AiDataConsentGate";
 import { requestWebEditorHandoffImport } from "./features/import/webEditorHandoffRequest";
@@ -20,6 +21,7 @@ import { installSelectedBundledFontLoading } from "./features/settings/bundledFo
 performance.mark("grimodex:renderer-bootstrap");
 
 installDefaultEditorNavigation();
+installSnippetBodyReader();
 installSelectedBundledFontLoading();
 
 // Electron シェル判定フラグ。S6 の drag-region CSS
