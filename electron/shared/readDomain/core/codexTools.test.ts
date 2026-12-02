@@ -30,6 +30,7 @@ import {
   searchCodexByTags,
 } from "./codexTools.js";
 import { createMainCodexVisibilityPorts } from "./codexMainContext.js";
+import { listCodexTags } from "./codexTagTools.js";
 import { createCoreReadDb } from "./readDb.js";
 import { buildReadInputs } from "./readInputs.js";
 import { CORE_READ_TOOL_NAMES } from "./readExecutors.js";
@@ -234,6 +235,39 @@ function harness(
 
 const ids = (result: { content: unknown }): string[] =>
   (result.content as Array<{ id: string }>).map((r) => r.id);
+
+describe("list_codex_tags", () => {
+  it.each([undefined, "char"])(
+    "counts only visible project entries and keeps zero-use tags (type=%s)",
+    async (type) => {
+      const h = harness({ scene: "s2" });
+      h.sqlite.exec(`
+      insert into codex_tags values
+        ('t-unused', 'p-a', 'unused', null, null, '${T}'),
+        ('t-location', 'p-a', 'location', null, '["location"]', '${T}'),
+        ('t-hidden', 'p-a', 'hidden-only', null, '["character"]', '${T}');
+      insert into codex_entry_tags values
+        ('hid', 't-hidden'), ('hide-later', 't-hidden'),
+        ('b-pub', 't-hidden'), ('b-pub', 't-magic'), ('pub', 't-location');
+    `);
+      const result = await listCodexTags(h.ctx, { type });
+      expect(result.content).toEqual([
+        { id: "t-magic", name: "magic", usageCount: 1 },
+        ...(type
+          ? []
+          : [{ id: "t-location", name: "location", usageCount: 1 }]),
+        { id: "t-unused", name: "unused", usageCount: 0 },
+        { id: "t-hidden", name: "hidden-only", usageCount: 0 },
+      ]);
+      expect(
+        h.sent.filter(({ sql }) => sql.includes('from "codex_entries"')),
+      ).toHaveLength(1);
+      expect(
+        h.sent.filter(({ sql }) => sql.includes('from "codex_entry_phases"')),
+      ).toHaveLength(1);
+    },
+  );
+});
 
 describe("the order of the checks: arguments, then the project, then the reads", () => {
   it("an empty query, tag list or id is answered before the project is looked at (no tree read, nothing sent)", async () => {
@@ -760,6 +794,7 @@ describe("createCodexReadExecutors", () => {
     for (const [name, params] of [
       ["search_codex", { query: "" }],
       ["list_codex_by_type", { type: "character" }],
+      ["list_codex_tags", {}],
       ["search_codex_by_tags", { tags: ["magic"] }],
       ["find_related_entries", { id: "pub" }],
     ] as const) {
