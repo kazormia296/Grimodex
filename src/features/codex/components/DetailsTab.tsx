@@ -41,6 +41,7 @@ import {
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
+import { keepMineInStandaloneEditor } from "@/features/editor/standaloneKeepMine";
 import { rootCause } from "@/lib/debugLog";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
 import type { TimelapseDocumentRef } from "@/features/timelapse/documentCoverage";
@@ -59,6 +60,15 @@ interface DetailsTabProps {
   readOnly?: boolean;
   /** Switches to the Timeline tab (the notice about a lost Phase anchor links there). */
   onOpenTimeline?: () => void;
+  /** 本文欄だけを mount したまま隠す（広い表示の中央が本文を持つ）。 */
+  bodyHidden?: boolean;
+  /** 本文欄から本文を書かない。 */
+  bodyWriteBlocked?: boolean;
+  /** 中央が閉じた後に DB を読み直した回数。本文欄を作り直す。 */
+  bodyReloadToken?: number;
+  /** この tab が持つ Phase の未保存を、親が保存し切るための口。 */
+  phaseBodyFlushes?: Set<() => Promise<void>>;
+  onBodySaved?: () => void;
 }
 
 export function DetailsTab({
@@ -70,6 +80,11 @@ export function DetailsTab({
   contentReloadToken = 0,
   readOnly = false,
   onOpenTimeline,
+  bodyHidden = false,
+  bodyWriteBlocked = false,
+  bodyReloadToken = 0,
+  phaseBodyFlushes,
+  onBodySaved,
 }: DetailsTabProps) {
   const { t } = useTranslation();
   const emptyContent = !entry.content || entry.content === "{}";
@@ -412,12 +427,24 @@ export function DetailsTab({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activePhase?.id]);
 
+  // 中央が閉じて読み直した行は、版と要約を組で受ける。要約の下書き（未保存、
+  // 失敗中）がある間は欄を残し、版も進めない（保存は版の拒否になり、通知が出る）。
+  useEffect(() => {
+    if (!bodyReloadToken || !activePhase || !activePhaseId) return;
+    if (pendingPhaseSummariesRef.current.has(activePhaseId)) return;
+    phaseVersionsRef.current.set(activePhaseId, activePhase.version ?? 0);
+    setPhaseSummaryLocal(activePhaseEditState?.summary ?? "");
+    // intentional: only when the body was re-read
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bodyReloadToken]);
+
   // Phase summaryの自動保存（1秒デバウンス）
   const {
     schedule: schedulePhaseSummarySave,
     cancel: cancelPhaseSummarySave,
     pause: pausePhaseSummarySave,
     resume: resumePhaseSummarySave,
+    flush: flushPhaseSummarySave,
   } = useAutoSave(
     useCallback(
       async (context?: QuiescenceProviderFlushOptions) => {
@@ -449,6 +476,7 @@ export function DetailsTab({
     cancel: cancelPhaseContentSave,
     pause: pausePhaseContentSave,
     resume: resumePhaseContentSave,
+    flush: flushPhaseContentSave,
   } = useAutoSave(
     useCallback(
       async (context?: QuiescenceProviderFlushOptions) => {
@@ -466,12 +494,30 @@ export function DetailsTab({
             pendingPhaseContentsRef.current.delete(phaseId);
           }
           clearPhaseDirtyIfSettled(phaseId);
+          onBodySaved?.();
         }
       },
-      [clearPhaseDirtyIfSettled, persistPhasePatch],
+      [clearPhaseDirtyIfSettled, onBodySaved, persistPhasePatch],
     ),
     2000,
   );
+
+  useEffect(() => {
+    if (!phaseBodyFlushes) return;
+    const flush = async () => {
+      await Promise.allSettled([flushPhaseSummarySave()]);
+      await flushPhaseContentSave();
+    };
+    phaseBodyFlushes.add(flush);
+    return () => {
+      // unmount の保存が走行中の間は親が待てるように残し、決着したら外す
+      // （失敗した下書きは AutoSave が持ち続ける）。
+      void Promise.allSettled([
+        flushPhaseSummarySave(),
+        flushPhaseContentSave(),
+      ]).then(() => phaseBodyFlushes.delete(flush));
+    };
+  }, [flushPhaseContentSave, flushPhaseSummarySave, phaseBodyFlushes]);
 
   useEffect(() => {
     if (hasEntryPhaseConflict) {
@@ -588,6 +634,23 @@ export function DetailsTab({
   const handlePhaseKeepMine = useCallback(async () => {
     if (!phaseSessionId) return;
     await refreshPhaseBinding(phaseSessionId);
+    if (bodyWriteBlocked && phaseSessionDocumentKey) {
+      // base の帯と同じ順：要約を書き切ってから、中央に版を取り直させる。
+      const summaryDraft = pendingPhaseSummariesRef.current.get(phaseSessionId);
+      if (summaryDraft) {
+        await persistPhasePatch(phaseSessionId, summaryDraft.initialVersion, {
+          summaryOverride: summaryDraft.value,
+        });
+        const pending = pendingPhaseSummariesRef.current;
+        if (pending.get(phaseSessionId) === summaryDraft) {
+          pending.delete(phaseSessionId);
+        }
+        if (pending.size === 0) cancelPhaseSummarySave();
+        clearPhaseDirtyIfSettled(phaseSessionId);
+      }
+      await keepMineInStandaloneEditor(phaseSessionDocumentKey);
+      return;
+    }
     if (pendingPhaseSummariesRef.current.has(phaseSessionId)) {
       schedulePhaseSummarySave();
     }
@@ -595,6 +658,11 @@ export function DetailsTab({
       schedulePhaseContentSave();
     }
   }, [
+    bodyWriteBlocked,
+    cancelPhaseSummarySave,
+    clearPhaseDirtyIfSettled,
+    persistPhasePatch,
+    phaseSessionDocumentKey,
     phaseSessionId,
     refreshPhaseBinding,
     schedulePhaseContentSave,
@@ -621,11 +689,13 @@ export function DetailsTab({
   // - activePhaseContentMode: フェーズのcontentOverrideで初期化、フェーズ変更時に再マウント
   // - previewMode: ベースcontentで初期化、externalContentでオーバーライド
   // - base: entry.content
-  const contentEditorKey = isActivePhaseContentMode
-    ? `phase-${activePhase?.id ?? "none"}-${phaseContentReloadToken}`
-    : isPreviewMode
-      ? `preview-${previewPhaseId}`
-      : `base-${contentReloadToken}`;
+  const contentEditorKey = `${
+    isActivePhaseContentMode
+      ? `phase-${activePhase?.id ?? "none"}-${phaseContentReloadToken}`
+      : isPreviewMode
+        ? `preview-${previewPhaseId}`
+        : `base-${contentReloadToken}`
+  }-${bodyReloadToken}`;
 
   const contentForEditor = isActivePhaseContentMode
     ? (activePhaseEditState?.content ?? "")
@@ -855,6 +925,7 @@ export function DetailsTab({
         </div>
         {/* フェーズによるcontentOverrideがある場合は左ボーダーで強調 */}
         <div
+          hidden={bodyHidden}
           className={
             isActivePhaseContentMode || contentExternalContent != null
               ? "border-l-2 border-primary pl-2"
@@ -871,6 +942,7 @@ export function DetailsTab({
             onExternalSync={contentExternalSync}
             externalContent={contentExternalContent}
             readOnly={readOnly || isPreviewMode}
+            writeBlocked={bodyWriteBlocked}
           />
         </div>
 

@@ -38,6 +38,7 @@ import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { isInlineAiSaveBlocked } from "@/features/editor/editorEventPolicy";
 import { type LoadedTimelapseDescriptor } from "@/features/editor/sceneEditorTransactionPipeline";
 import { useSettingsStore } from "@/features/settings/settingsStore";
+import { useEditorSettings } from "@/features/settings/hooks/useEditorSettings";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { peerPersistedBindingDisposition } from "@/features/editor/inlineAi/inlineAiPeerGuard";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
@@ -57,6 +58,7 @@ import {
   type PersistedPeerContext,
 } from "@/features/editor/editorSaveRegistry";
 import { applyPeerDocument, resetPeerUndo } from "./document/applyPeerDocument";
+import { registerStandaloneKeepMine } from "./standaloneKeepMine";
 import { peerSaveStep } from "./document/splitLineage";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import {
@@ -111,7 +113,8 @@ interface EditorPaneSaveOptions {
   beginApplyingExternalUpdate: () => () => void;
   runProgrammaticProjectionUpdate: (update: () => void) => void;
   groupIndex: GroupIndex;
-  autoSaveDelay: number;
+  /** undefined 以外なら Codex パネルの中央（standalone）。 */
+  phaseIdOverride?: string | null;
 }
 
 export function useEditorPaneSave({
@@ -128,8 +131,9 @@ export function useEditorPaneSave({
   beginApplyingExternalUpdate,
   runProgrammaticProjectionUpdate,
   groupIndex,
-  autoSaveDelay,
+  phaseIdOverride,
 }: EditorPaneSaveOptions) {
+  const { autoSaveDelay } = useEditorSettings();
   const {
     mutationGate,
     isDirty,
@@ -765,6 +769,15 @@ export function useEditorPaneSave({
     splitLineage.edited();
     schedule();
   }, [mutationGate, schedule, splitLineage]);
+
+  // Codex パネルの中央（standalone）は、詳細欄の帯の選択も受ける。
+  useEffect(() => {
+    if (phaseIdOverride === undefined || !activeLoadedDocumentKey) return;
+    return registerStandaloneKeepMine(
+      activeLoadedDocumentKey,
+      handleKeepExternalEdit,
+    );
+  }, [activeLoadedDocumentKey, handleKeepExternalEdit, phaseIdOverride]);
 
   const handleReloadExternalEdit = useCallback(() => {
     cancel();
