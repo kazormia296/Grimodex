@@ -2810,7 +2810,7 @@
       "exposureAiChars": "(〜{{chars}} 文字)",
       "exposureTitle": "Phase の AI 露出",
       "exposureDesc": "always は常時注入され、mentioned は現在シーン・現在ターンで検出された時、Spotlight / Codex スコープで明示選択した時、またはアクティブタブ表示時に注入されます。suppress は Spotlight / Codex スコープで明示選択した時だけ注入されます。hidden にした Phase の内容はどの経路でも AI に渡りません。",
-      "exposureCostWarning": "AI 露出 summary が {{chars}} 文字と重めです。長い公開要約を短くすると、通常ターンの AI 出力が軽くなります。",
+      "exposureCostWarning": "AI 露出 summary が {{chars}} 文字と重めです。長い公開要約を短くすると、通常ターンで AI に渡す文脈が軽くなります。",
       "summaryQuoted": "「{{value}}」",
       "noAnchorScene": "アンカーシーン未設定",
       "addPhase": "フェーズを追加",
@@ -4336,6 +4336,7 @@
     "reject": "破棄",
     "generateFailed": "生成に失敗しました",
     "phaseBodyHidden": "hidden の Phase の本文は AI に送れません。AI に直させたいときは、hidden を一時的に外してください。",
+    "phaseBodyInheritedHidden": "この Phase の本文は、hidden の Phase から引き継いでいるため AI に送れません。AI に直させたいときは、hidden を一時的に外してください。",
     "phaseVisibilityUnavailable": "Phase の AI 露出設定を確認できないため、本文を送れません。",
     "splitStartFailed": {
       "changed": "本文や選択範囲、編集状態が変わったため、AIの差分を開始できませんでした",

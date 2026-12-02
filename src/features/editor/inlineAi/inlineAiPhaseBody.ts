@@ -1,6 +1,10 @@
 import i18next from "i18next";
 import { toast } from "sonner";
 import { isUnknownPhaseOverride } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
+import {
+  findEffectiveOverridePhase,
+  resolveApplicablePhases,
+} from "@/features/codex/context/resolveApplicablePhases";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import type { DocumentKey } from "../document/documentKey";
 
@@ -9,17 +13,49 @@ export function assertInlineAiPhaseBodyCanSend(
   documentKey: DocumentKey | null | undefined,
 ): void {
   if (documentKey?.kind !== "codex" || documentKey.phaseId === null) return;
-  const phase = usePhaseStore
-    .getState()
-    .phasesByEntry[
-      documentKey.id
-    ]?.find(({ id }) => id === documentKey.phaseId);
+  const { phasesByEntry, sceneTimeIndex, resolutionMode } =
+    usePhaseStore.getState();
+  const phases = phasesByEntry[documentKey.id] ?? [];
+  const phase = phases.find(({ id }) => id === documentKey.phaseId);
   if (!phase || isUnknownPhaseOverride(phase.contextModeOverride)) {
     blockPhaseBody("inlineAi.phaseVisibilityUnavailable");
   }
   if (phase.contextModeOverride === "hidden") {
     blockPhaseBody("inlineAi.phaseBodyHidden");
   }
+
+  const resolution = resolveApplicablePhases({
+    phases,
+    index: sceneTimeIndex,
+    mode: resolutionMode,
+    anchor: { kind: "phase", phaseId: phase.id },
+  });
+  const source = findEffectiveOverridePhase(resolution, "contentOverride");
+  if (
+    source &&
+    source.id !== phase.id &&
+    isHiddenOrUnknownPhaseOverride(source.contextModeOverride)
+  ) {
+    blockPhaseBody("inlineAi.phaseBodyInheritedHidden");
+  }
+
+  // 起点を解決できない場合、編集中の本文に継承元の内容が残っている可能性がある。
+  if (
+    phase.contentOverride === null &&
+    !resolution.applicablePhases.some(({ id }) => id === phase.id) &&
+    phases.some(
+      (candidate) =>
+        candidate.id !== phase.id &&
+        candidate.contentOverride !== null &&
+        isHiddenOrUnknownPhaseOverride(candidate.contextModeOverride),
+    )
+  ) {
+    blockPhaseBody("inlineAi.phaseBodyInheritedHidden");
+  }
+}
+
+function isHiddenOrUnknownPhaseOverride(mode: string | null): boolean {
+  return mode === "hidden" || isUnknownPhaseOverride(mode);
 }
 
 export class InlineAiPhaseBodyBlockedError extends Error {

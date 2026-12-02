@@ -2817,7 +2817,7 @@
       "exposureAiChars": "(~{{chars}} chars)",
       "exposureTitle": "Phase AI exposure",
       "exposureDesc": "always is injected continuously. mentioned is injected when detected in the current scene/current turn, explicitly selected via Spotlight/Codex scope, or open in the active tab. suppress is injected only through an explicit Spotlight/Codex-scope selection. A hidden Phase's content never reaches the AI through any path.",
-      "exposureCostWarning": "The AI-visible summary is {{chars}} characters long. Shortening long visible summaries reduces the amount of AI output in normal turns.",
+      "exposureCostWarning": "The AI-visible summary is {{chars}} characters long. Shortening long visible summaries reduces the context sent to the AI in normal turns.",
       "summaryQuoted": "\"{{value}}\"",
       "noAnchorScene": "No anchor scene set",
       "addPhase": "Add phase",
@@ -4344,6 +4344,7 @@
     "reject": "Reject",
     "generateFailed": "Generation failed",
     "phaseBodyHidden": "The body of a hidden Phase can't be sent to the AI. To let the AI edit it, turn off hidden temporarily.",
+    "phaseBodyInheritedHidden": "This Phase's body is inherited from a hidden Phase, so it can't be sent to the AI. To have the AI revise it, temporarily turn hidden off.",
     "phaseVisibilityUnavailable": "The Phase body can't be sent because its AI exposure setting couldn't be verified.",
     "splitStartFailed": {
       "changed": "The text, selection, or editor state changed. The AI diff could not start.",

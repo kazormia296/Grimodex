@@ -1,6 +1,9 @@
 import type { InlineAiCommand, InlineAiContext } from "./inlineAiTypes";
 import type { DocumentKey } from "../document/documentKey";
-import { bindInlineAiPrompt } from "./inlineAiPhaseBody";
+import {
+  bindInlineAiPrompt,
+  InlineAiPhaseBodyBlockedError,
+} from "./inlineAiPhaseBody";
 import { sendInlineAiStream } from "./inlineAiStreamLoader";
 import { getPromptCatalog } from "@/prompts/index";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
@@ -127,9 +130,13 @@ export async function generateInlineAi(
             cost: info.cost ?? null,
           });
         },
-        onError: (message) => {
+        onError: (message, cause) => {
           signal?.removeEventListener("abort", onAbort);
-          rejectOnce(new Error(message));
+          rejectOnce(
+            cause instanceof InlineAiPhaseBodyBlockedError
+              ? cause
+              : new Error(message),
+          );
         },
       },
       {
