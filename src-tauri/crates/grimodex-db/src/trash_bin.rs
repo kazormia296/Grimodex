@@ -175,6 +175,17 @@ pub fn create(db: &Database, payload: TrashBinCreatePayload) -> anyhow::Result<V
             conflict_marker: "TRASH_BIN_CREATE_IDEMPOTENCY_CONFLICT",
         },
         |conn| {
+            anyhow::ensure!(char_count >= 0, "charCount must be non-negative");
+            serde_json::from_str::<Value>(&item_payload)
+                .map_err(|error| anyhow::anyhow!("payload must be valid JSON: {error}"))?;
+            // List and prune compare timestamps as text. Keep the UTC forms
+            // used by the Native default and existing explicit timestamps.
+            anyhow::ensure!(
+                deleted_at.as_bytes().get(10) == Some(&b'T')
+                    && (deleted_at.ends_with('Z') || deleted_at.ends_with("+00:00"))
+                    && chrono::DateTime::parse_from_rfc3339(&deleted_at).is_ok(),
+                "deletedAt must be an RFC 3339 UTC timestamp"
+            );
             Database::execute_with_conn(
                 conn,
                 "INSERT INTO trash_items
@@ -1362,6 +1373,47 @@ mod tests {
             Ok(())
         })
         .expect("inspect rollback");
+    }
+
+    #[test]
+    fn create_rejects_invalid_values_without_persisting_rows_or_receipts() {
+        let db = test_db();
+        let mut valid = payload("消した文字屑", "2026-07-10T00:00:00.123Z");
+        valid.id = Some("trash-invalid-value-request".to_string());
+        let mut invalid_count = valid.clone();
+        invalid_count.char_count = -1;
+        let mut invalid_json = valid.clone();
+        invalid_json.payload = "{".to_string();
+        let mut invalid_date = valid.clone();
+        invalid_date.deleted_at = Some("2026-02-30T00:00:00Z".to_string());
+        let mut non_utc_date = valid.clone();
+        non_utc_date.deleted_at = Some("2026-07-10T09:00:00+09:00".to_string());
+
+        for (request, field) in [
+            (invalid_count, "charCount"),
+            (invalid_json, "payload"),
+            (invalid_date, "deletedAt"),
+            (non_utc_date, "deletedAt"),
+        ] {
+            let err = create(&db, request).expect_err("invalid create");
+            assert!(err.to_string().contains(field), "{err}");
+            assert!(list(&db, PROJECT.to_string(), None).unwrap().is_empty());
+            let receipts = db
+                .execute(
+                    "SELECT request_id FROM idempotency_requests WHERE domain = 'trash_bin_create'",
+                    &[],
+                    "all",
+                )
+                .expect("read ledger");
+            assert!(receipts.is_empty());
+        }
+
+        let created = create(&db, valid.clone()).expect("valid create");
+        assert_eq!(created["deleted_at"], "2026-07-10T00:00:00.123Z");
+        let retry = create(&db, valid).expect("retry valid create");
+        assert_eq!(retry["id"], created["id"]);
+        assert_eq!(retry["__idempotency"]["replayed"], true);
+        assert_eq!(list(&db, PROJECT.to_string(), None).unwrap().len(), 1);
     }
 
     #[test]

@@ -140,6 +140,18 @@ function keepModelInfoAutoUpdate(
 
 let settingsWriteGeneration = 0;
 let settingsSaveTail: Promise<void> = Promise.resolve();
+
+/**
+ * 進行中の AI 設定の保存が全部終わるまで待つ。main は API キーを「保存済みの
+ * 設定」の接続先に結び付けるので、キーの保存・照会はこの後に行う。
+ */
+export async function whenAiSettingsSaveSettled(): Promise<void> {
+  let barrier: Promise<void>;
+  do {
+    barrier = settingsSaveTail;
+    await barrier;
+  } while (barrier !== settingsSaveTail);
+}
 let ollamaObservationRequestGeneration = 0;
 // Rust 側は cold model の preload を最大 60 秒待ってから runner allocation を
 // 再取得する。renderer が先に打ち切って観測結果を捨てないよう、境界側に余裕を持たせる。

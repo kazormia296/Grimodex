@@ -12,6 +12,7 @@ use rmcp::service::RequestContext;
 use rmcp::{tool, tool_handler, tool_router, ErrorData};
 use rusqlite::Connection;
 
+use crate::profile_gate::{self, AdmissionDenied, ProfilePaths};
 use crate::tools;
 
 /// All standalone MCP tool calls remain disabled until the later D2b-2
@@ -99,6 +100,7 @@ pub struct GrimodexServer {
     /// Resolved once at startup by the trusted launcher. The file contents are
     /// re-read for every write so activation changes apply without restart.
     license_file_path: Option<PathBuf>,
+    profile_paths: Option<ProfilePaths>,
     /// Startup snapshot only; mutating tools call `reload_policy()`.
     #[allow(dead_code)]
     pub policy: grimodex_core::policy::AiPolicyToggles,
@@ -148,7 +150,13 @@ impl GrimodexServer {
             session_id,
             policy,
             license_file_path,
+            profile_paths: None,
         }
+    }
+
+    pub(crate) fn with_profile_paths(mut self, paths: Option<ProfilePaths>) -> Self {
+        self.profile_paths = paths;
+        self
     }
 
     pub(crate) fn event_write_exemption(&self) -> Option<&EventWriteExemption<'static>> {
@@ -663,6 +671,15 @@ impl rmcp::ServerHandler for GrimodexServer {
         request: CallToolRequestParams,
         _context: RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let _lease = match profile_gate::admit(self.profile_paths.as_ref()) {
+            Ok(lease) => lease,
+            Err(denied) => {
+                if let AdmissionDenied::Profile(reason) = denied {
+                    tracing::debug!(?reason, "MCP profile state denied admission");
+                }
+                return deny_tool_call(request).map(CallToolResponse::from);
+            }
+        };
         deny_tool_call(request).map(CallToolResponse::from)
     }
 
@@ -739,6 +756,7 @@ mod license_tests {
 #[cfg(test)]
 mod tool_route_tests {
     use super::{GrimodexServer, D2A_EGRESS_DENIED_MARKER, PROFILE_TOOL_LEDGER};
+    use crate::profile_gate::ProfilePaths;
     use rmcp::model::{
         ClientJsonRpcMessage, ClientRequest, ErrorCode, Implementation, InitializeRequestParams,
         RequestId,
@@ -767,7 +785,34 @@ mod tool_route_tests {
 
     #[tokio::test]
     async fn every_routed_tool_is_denied_before_handler_dispatch() {
-        let server = fixture_server();
+        assert_every_routed_tool_is_denied(fixture_server()).await;
+    }
+
+    #[tokio::test]
+    async fn profile_gate_keeps_every_routed_tool_denied_for_open_and_closed_profiles() {
+        for restricted in [false, true] {
+            let user_data =
+                std::env::temp_dir().join(format!("grimodex-mcp-routes-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&user_data).expect("create profile test directory");
+            let state_file = user_data.join("profile-egress.json");
+            let state = serde_json::json!({
+                "schemaVersion": 2,
+                "profileId": "profile",
+                "callerEpoch": 1,
+                "restricted": restricted,
+            });
+            std::fs::write(&state_file, state.to_string()).expect("write profile state");
+            let lock_path = grimodex_db::profile_lease::lock_path(&user_data);
+            let server = fixture_server().with_profile_paths(Some(ProfilePaths {
+                state_file,
+                user_data,
+            }));
+            assert_every_routed_tool_is_denied(server).await;
+            assert!(lock_path.is_file(), "tool calls must attempt profile admission");
+        }
+    }
+
+    async fn assert_every_routed_tool_is_denied(server: GrimodexServer) {
         let (server_io, _client_io) = tokio::io::duplex(64 * 1024);
         let (server_read, server_write) = tokio::io::split(server_io);
         let server_transport =

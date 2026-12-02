@@ -428,6 +428,10 @@ describe("refusals (Negative (4)(5))", () => {
     // Native lifecycle / slot busy, expired at issue.
     for (const [error, status] of [
       ["PROFILE_ACTIVATION_REFUSED:lifecycle-busy", "busy"],
+      // K3/2 MCP lease: an MCP call is running → the existing `busy`; a lock that
+      // cannot be created is an internal reason → the default `refused`.
+      ["PROFILE_ACTIVATION_REFUSED:mcp-in-use", "busy"],
+      ["PROFILE_ACTIVATION_REFUSED:lease-unavailable", "refused"],
       ["MAIN_GRANT_BUSY", "busy"],
       ["PROFILE_ACTIVATION_REFUSED:already-restricted", "already-restricted"],
       ["PROFILE_EGRESS_UNAVAILABLE:state-file-unwritable", "unavailable"],

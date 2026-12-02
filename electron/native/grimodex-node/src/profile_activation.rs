@@ -10,8 +10,9 @@
 //!    caller epoch, the disclosure version and the digest of that text.
 //! 2. `issue`: Main passes the digest of the strings it actually showed; a
 //!    difference revokes the grant (P2-3).
-//! 3. `consume` (stage 1, synchronous): the grant becomes the activation's
-//!    reservation. Nothing is closed by a refusal.
+//! 3. `consume` (stage 1, synchronous): Native tries the exclusive profile
+//!    lease, then consumes the grant into the reservation and keeps the lease.
+//!    Nothing is closed by a refusal.
 //! 4. `commit` (stages 4 and 5): the durable restriction, then the bounded
 //!    stop barrier. Only a successful commit ends the reservation.
 //!
@@ -25,6 +26,7 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use grimodex_core::canonical_json_digest;
+use grimodex_db::profile_lease::{try_acquire_exclusive, ProfileLeaseError};
 use grimodex_db::workspace_lifecycle::LifecycleState;
 use grimodex_db::AppError;
 use napi::{Error, Result};
@@ -129,6 +131,8 @@ pub(crate) enum ActivationRefusal {
     AlreadyRestricted,
     /// Native's profile gate is unavailable in this process.
     Unavailable,
+    McpInUse,
+    LeaseUnavailable,
     /// The workspace lifecycle is in a transition, recovery, closed, or the
     /// app is shutting down (D-3).
     LifecycleBusy,
@@ -142,6 +146,8 @@ impl ActivationRefusal {
             Self::GateClosed => "PROFILE_ACTIVATION_REFUSED:gate-closed",
             Self::AlreadyRestricted => "PROFILE_ACTIVATION_REFUSED:already-restricted",
             Self::Unavailable => "PROFILE_ACTIVATION_REFUSED:unavailable",
+            Self::McpInUse => "PROFILE_ACTIVATION_REFUSED:mcp-in-use",
+            Self::LeaseUnavailable => "PROFILE_ACTIVATION_REFUSED:lease-unavailable",
             Self::LifecycleBusy => "PROFILE_ACTIVATION_REFUSED:lifecycle-busy",
             Self::DisplayMismatch => "PROFILE_ACTIVATION_REFUSED:display-mismatch",
         }
@@ -298,9 +304,29 @@ pub(crate) fn consume(
     let revision = state.workspace_lifecycle.lifecycle_snapshot()?.revision;
     let status = state.profile_egress.status();
     let current_digest = display_digest(&display()).map_err(AppError::Anyhow)?;
-    state
-        .main_grant
-        .registry
+    let registry = &state.main_grant.registry;
+    if registry.is_reserved() {
+        return grant_error(GrantRefusal::Busy);
+    }
+    // The existing refusals (a restricted or unavailable profile) come before the lock. Taking the
+    // lock first would report "MCP in use" for a lease this process itself keeps after an
+    // activation, or while MCP runs in an already restricted process (K3/2 stage 1: the existing
+    // checks stay as they were). Without the lock the closure below refuses as it always did.
+    let lease = if status.unavailable_reason.is_none() && !status.restricted {
+        let Some(dir) = state.profile_egress.user_data_dir() else {
+            return refuse(ActivationRefusal::LeaseUnavailable);
+        };
+        match try_acquire_exclusive(dir) {
+            Ok(lease) => Some(lease),
+            Err(ProfileLeaseError::Busy) => return refuse(ActivationRefusal::McpInUse),
+            Err(ProfileLeaseError::Unavailable(_)) => {
+                return refuse(ActivationRefusal::LeaseUnavailable);
+            }
+        }
+    } else {
+        None
+    };
+    registry
         .consume_profile_activation(grant_id, sender_id, window_id, revision, |bound| {
             status.unavailable_reason.is_none()
                 && !status.restricted
@@ -310,7 +336,11 @@ pub(crate) fn consume(
                 && bound.disclosure_digest == current_digest
         })
         .or_else(grant_error)?;
-    state.profile_egress.mark_activation_reserved();
+    // The closure accepts only when the lock was taken, so a consumed grant always has its lease.
+    let Some(lease) = lease else {
+        return grant_error(GrantRefusal::StateChanged);
+    };
+    state.profile_egress.mark_activation_reserved(lease);
     Ok(())
 }
 
