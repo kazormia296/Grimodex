@@ -714,6 +714,33 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
   - 合格条件：取りやめで同じ workspace の対応が残り、置き換え指定つきの start が通る／`resume(true)` で旧 Run の `resolveRun` が `unrecorded`／重なった lease は最後の 1 つで開く／印の書込みの最中でも別の Run の応答は受け付けられる／印の対象は、受付を戻す時点で active で、閉じていた間に拒否が記録された Run だけ。
   - 4c の呼び手の責務：切替が取りやめになった後、同じ会話の次の turn は、`interrupted` の Run を置き換えて start する（Native は `interrupted` も未完とみなす）。閉じていた間に拒まれた lifecycle・interrupt は、呼び手が再実行する。中断できない Run が残るときに切替を止めるか進めるかは、利用者の判断（DR-A3-24 の確認事項）。
 
+### DR-A3-27 recorder：開始の再通知の照合、応答の chatMessageId の照合、回収の入口 recoverWorkspace（2026-12-02）
+
+要件と合格条件の形で書く（4c の recorder 側。DR-A3-23 の「開始の二重」、DR-A3-24・25 の `recordResponse` の規則、DR-A3-5・11 の回収の規則の補足。担当の技術判断で、保存の範囲・schema・IPC の公開形・Rust と N-API は変えない。DR-A3-25・26 と同じ枝の recorder の変更に同梱する。記録の旗は閉じたままで、`index.ts` が `{ enabled: false }` を渡す間は recorder を作らないので、製品の挙動は変わらない。開始・終了の通知の経路と旗は、この枝にまだ無く、足すときも閉じたまま入れる）。
+
+- **確認の区分**：
+  - 利用者の確認済み（問 60、2026-12-02）：切替・窓を閉じる時に止めた回は保存せず、再開か破棄を選べる／切替は進める／開始・終了の内部通信を新設する／保存の真偽だけを返す Native の読み口を新設する。
+  - 本節が使うのは「切替は進める」（進めた切替の後に残る Run を閉じる入口の要件）と「保存の真偽を返す読み口」（回収の証拠の入力）だけ。(a)・(b)・(c) の規則と、証拠を省く扱いは担当の技術判断。通知の経路・旗・確認文・再開と破棄の画面は本節に含めない。
+  - 暫定・未決（旗を開ける前に利用者に伺う）：回収の活動時刻の下限の値と適用範囲（DR-A3-5 の「既定は 24 時間」は暫定の既定で、DR-A3-16 は「判定と値は PR 4 で決める」とする。同期フォルダかを判定する仕組みは今は無い）、待ち上限の値、ExecutionAuthority の要否、checkpoint の上限、旗を開ける許可。回収中の `start` の扱い（暫定：受け付ける）と、読みに失敗した Run の扱いの差（(c)）も未決。recorder は値を持たない。
+- **(a) `start` の再通知の照合**：DR-A3-23 の「同じ turn の開始が重ねて来たら、記録の持ち主が同じ Run を返す」を、入力が同じときに限る形に狭める。同じ (sender, `operationId`) の再通知は、入力の 10 欄（`route`・`mastraMemoryTurn`・`userMessageId`・`assistantMessageId`・`providerId`・`modelId`・`endpointHash`・`supersede`・`projectId`・`chatSessionId`）が初回と同じときだけ、初回の Run を返す。1 欄でも違えば `unrecorded` で、新しい Run を作らず Native も呼ばず、初回の Run と `resolveRun` の対応を変えない。
+  - 同じ入力とみなすのは、`mastraMemoryTurn` の省略と偽、`supersede` の省略と `undefined`。初回が完了する前の並行の再通知も、同じ入力なら初回の結果を待って同じ Run を返す。route だけが違う同じ `operationId`（Mastra の開始が未完の間の legacy への切替え）は束ねず `unrecorded`。
+  - 従来の順序は変えない：受付を閉じている間は `unrecorded`、旗が閉じていれば `not_recording`。どちらも欄の比較より先に見る。
+  - 合格条件：10 欄を 1 つずつ変えた再通知が `unrecorded` で、`agentRunStart` が 1 回のまま・`agentRunStartSuperseding` が呼ばれず、元の入力の再通知は同じ `runId` を返し、続く応答の記録と `resolveRun` が `recorded` になる。省略と既定値の再通知は同じ `runId`。route だけが違う並行の再通知は `unrecorded`。
+- **(b) `recordResponse` の `chatMessageId` の照合**：応答の `chatMessageId` が、その Run の `assistantMessageId`（`start` の入力）と違えば、何も書かずに `failed` を返す。呼び手は capability を出さない。legacy の assistant の message の ID は turn で 1 つ（DR-A3-23 の確かめた事実）で、4c の renderer 側（DR-A3-29）は `start` の `assistantMessageId` にも応答の `chatMessageId` にも同じ値を渡すので、一致が正常で、旗を開けても全応答が `failed` にはならない。
+  - 照合は、Run ごとの列で順番が来た後の最初の処理とし、`executionId` の対応の更新・衝突の検査（DR-A3-25）・active の判定・Native の呼出しのどれよりも先に行う。DR-A3-25 の衝突の検査（非 active の Run からの同じ ID の応答でも対応が失効する）と active の判定は、この照合を通った応答にだけ働く。tool の有無によらず、台帳の追記・監査の追加・再開不可の印を呼ばず、`executionId` の対応も変えない。
+  - 切替で受付を閉じている間は、`assistantMessageId` が一致した応答だけを、受付を戻す時の再開不可の印の対象に数える（DR-A3-26）。不一致の応答は数えず、印を付けない。
+  - 合格条件：tool 付き（空の ID を含む）と tool 無しの不一致の応答が `failed` で、`agentRunAppendToolCalls`・`agentRunAddAuditExecutionId`・`agentRunMarkNotResumable` が呼ばれず、`resolveRun` が `unrecorded` のまま。既に記録された `executionId` の対応が、不一致の応答（tool 付き・無しとも）で失効せず、`resolveRun` は `recorded` のまま。同じ Run への一致した応答はその後 `recorded`。切替の中断に失敗して閉じている間の不一致の応答の後、`resume(false)` で印が呼ばれない。
+- **(c) 回収の入口 `recoverWorkspace({ minActivityAgeSecs })`**：workspace を開いた後に、他の owner が残した未完の Run を閉じる入口。この枝に製品の呼び手は無い。
+  - 入口の確認は、旗、受付の順（`start`・`recordResponse` は受付を先に見るので、順は揃えない）。旗が閉じていれば `skipped(not_recording)`、受付を閉じている間は `skipped(quiescing)` で、どちらも Native を呼ばない。
+  - 流れ：`agentRunListFinalizing` で `finalizing` の行を得て、`ownedByCaller` が偽の行ごとに、`agentRunGetStatus`（`projectId`・`chatSessionId`）と保存の読み手 `readTurnPersistence` から証拠（`userMessageComplete`・`assistantMessageComplete`）を作り、`agentRunRecover({ minActivityAgeSecs, finalizingEvidence })` に渡す。証拠の鍵は台帳の行（`originUserMessageId`・`originAssistantMessageId`）と状態の読みから作り、呼び手の入力は使わない。証拠は一覧の版つきで、Native が (runId, 版) で突き合わせる。Native の判定は DR-A3-11 のまま。
+  - Native の範囲（Native の実装で確かめた範囲）：`agentRunRecover` は自分の owner の行を対象にせず、生きている owner（lock が取れない）の行にも触れず、活動時刻が下限より新しい行を回収しない。自分の owner が残した Run の回収は本節に含めない。
+  - **読みに失敗した Run には証拠を渡さない**：読み手が無い・例外・真偽でない値・null・状態が無い、のどれでも、その Run の証拠だけを省き、`{false,false}` を渡さない。Native は証拠の無い `finalizing` の行に触れず（`AGENT_RUN_FINALIZING_EVIDENCE_MISSING`）、行は次の回収の呼出しの対象に残る。一過性の読み失敗で、保存済みの回を `interrupted` にしたり、Stop の回を保存の流し直し待ちに止めたりしないため。同じ process の中断は DR-A3-24 のまま（読み手が無いか失敗したら未完とする）。回収は証拠を省く。この差を埋めるかは別の判断として未決。証拠が 1 件も無くても `agentRunRecover` は呼ぶ（他の owner の `running` などの行を閉じるため）。
+  - **drain と変化の確認**：回収は `scope.pending` に登録し、切替の drain は回収が終わるまで待ってから中断を書く。一覧・状態の読み・読み手・`agentRunRecover` の各 await の後と例外の経路で、workspace の変化・受付・旗の順に確かめ、変わっていれば `skipped(workspace_changed／quiescing／not_recording)` を返して以後の呼出しをしない。それより前に済んだ Native の回収は取り消さず、集計だけを捨てる。
+  - **結果と例外**：結果は Run ごとの `runId` と結果（`interrupted`・`finalized`・`needs_stop_message_replay`・`skipped`）、owner の回収の失敗数だけ。本文・path・Native の error 文は返さず、log にも出さない。例外は、メッセージが既知の `AGENT_RUN_*` の符号で始まるときだけその符号、それ以外と Native の呼出しの欠落は `AGENT_RUN_RECOVERY_FAILED` を `skipped(native_error)` で返し、throw しない。
+  - **決めないもの**（後続・未決）：活動時刻の下限の値と適用範囲（呼び手が決める）、待ち上限（recorder は上限を持たず、切替の drain に含まれるので、呼び手が置く）、回収中の `start` を止めるか（暫定：受け付ける）、読み口の述語（どの列を見て完了とみなすか。読み口の PR で、利用者の回答の文言と照合して決める）。
+  - 合格条件：入口で旗が閉じている／受付を閉じている場合は Native の呼出しが 0 件で、回収の途中で旗が閉じると以後の呼出しが無い。`ownedByCaller` が偽の行だけに読み手が呼ばれ、証拠が一覧の版つきで 1 回の `agentRunRecover` に渡る。読み手が無い形では、証拠が空の `finalizingEvidence` で `agentRunRecover` が 1 回呼ばれる。読み手の例外・真偽でない値・欠けた真偽・null・状態無しの各形では、その Run の証拠だけが省かれ、他の Run の証拠は残り、`agentRunRecover` は 1 回呼ばれる（`{false,false}` は渡らない）。一覧・状態の読み・読み手・`agentRunRecover` の各段で workspace が変わると `workspace_changed` で、以後の呼出しが無い。回収の途中で切替が始まると、`agentRunInterrupt` は一覧の読みの後で、回収は `skipped(quiescing)`、状態の読みと `agentRunRecover` は呼ばれない。例外は、先頭が既知の符号ならその符号、未知の符号・他の文字列が先頭なら `AGENT_RUN_RECOVERY_FAILED` で、path が結果にも log にも出ない。4 種の結果と owner の失敗数が集計される。回収の最中の別の Run の `start` は、暫定の挙動として受け付けられ、live の Run の行と対応は変わらない。
+- **検証と範囲**：偽の backend の試験（`agentRunRecorder.test.ts`・`agentRunRecorder.exchange.test.ts`）が通る。偽の backend の `agentRunRecover` は Native の規則（証拠の突合せ・下限・owner の lock）を写さず、試験が確かめるのは recorder が渡す引数と結果の集計まで。実 Native を通す確認は、実 `.node` の pipeline spec（CI で動く）で後続の PR に足す。Rust・N-API・schema・IPC は変えない。製品の呼び手の配線・旗を開ける許可・起動量の測定は本節の外。
+
 ## 4. owner／lifecycle の表（GDX-PRECHECK-001）
 
 | 場面                | 持ち主                                            | 受付を閉じる点                                           | 取り消し                                      | 待ちの上限                          | 終わった証拠                          | 再起動の後                     |

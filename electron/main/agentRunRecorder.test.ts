@@ -1013,6 +1013,60 @@ describe("AgentRun recorder", () => {
     },
   );
 
+  it("preserves a recorded execution after a mismatched chatMessageId in the same Run", async () => {
+    const { backend, recorder, recordedRun } = fixture();
+    const { runId } = await recordedRun();
+
+    const result = await recorder.recordResponse({
+      ...response,
+      chatMessageId: "other-assistant",
+    });
+    expect(recorder.resolveRun(resolveInput)).toMatchObject({
+      kind: "recorded",
+      runId,
+    });
+    expect(result).toBe("failed");
+    expect(backend.agentRunAppendToolCalls).toHaveBeenCalledTimes(1);
+    expect(backend.agentRunAddAuditExecutionId).not.toHaveBeenCalled();
+    expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+
+    const nextTool = { ...response.toolUses[0], id: "write-2" };
+    expect(
+      await recorder.recordResponse({ ...response, toolUses: [nextTool] }),
+    ).toBe("recorded");
+    expect(backend.agentRunAppendToolCalls).toHaveBeenNthCalledWith(2, {
+      runId,
+      entries: [
+        expect.objectContaining({
+          executionId: response.executionId,
+          toolCallId: nextTool.id,
+        }),
+      ],
+    });
+  });
+
+  it("preserves a recorded execution after a mismatched chatMessageId in another Run", async () => {
+    const { recorder, recordedRun } = fixture();
+    const { runId } = await recordedRun();
+    const other = {
+      ...turn,
+      operationId: "other",
+      chatSessionId: "other",
+      assistantMessageId: "other-assistant",
+    };
+    expect(await recorder.start(other)).toEqual({
+      kind: "recorded",
+      runId: "run-2",
+    });
+
+    const result = await recorder.recordResponse({ ...response, ...other });
+    expect(recorder.resolveRun(resolveInput)).toMatchObject({
+      kind: "recorded",
+      runId,
+    });
+    expect(result).toBe("failed");
+  });
+
   it("adds only the audit execution ID when all tool call IDs are blank", async () => {
     const { backend, recorder } = fixture();
     await recorder.start(turn);
