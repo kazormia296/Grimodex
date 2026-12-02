@@ -95,6 +95,8 @@ export function createTurnRecovery(input: {
     finalize: () => Promise<void>;
   }) => Promise<void>;
   finalizeAgentTurn: (input: {
+    /** false なら題の自動生成（追加の AI 送信）をしない。 */
+    generateTitle?: boolean;
     sessionId: string | null;
     lastMessage: ChatMessage | undefined;
     previousMessages: readonly ChatMessage[];
@@ -628,7 +630,13 @@ export function createTurnRecovery(input: {
       const currentSession = get().sessions.find(
         (session) => session.id === turn.sessionId,
       );
-      if (!firstAgentResponse || currentSession?.titleManual !== 0) return;
+      if (
+        turn.generateTitle === false ||
+        !firstAgentResponse ||
+        currentSession?.titleManual !== 0
+      ) {
+        return;
+      }
       const titleModel = useAiSettingsStore.getState().settings?.model ?? "";
       const titleGeneration = chatApi
         .generateSessionTitle(

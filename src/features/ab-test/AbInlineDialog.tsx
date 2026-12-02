@@ -8,6 +8,7 @@ import {
   DialogDescription,
   DialogFooter,
 } from "@/components/ui/dialog";
+import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { AbConfigForm } from "./AbConfigForm";
@@ -95,6 +96,8 @@ export function AbInlineDialog({
   );
 
   const handleRun = useCallback(() => {
+    // 開いた後に方針が変わっても、本文の生成と同じ条件で送らない。
+    if (blockIfPolicyOff("bodyWrite")) return;
     void run(
       { messages },
       slots.map((s) => ({
