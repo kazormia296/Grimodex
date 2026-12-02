@@ -520,12 +520,14 @@ describe("agent_run_notify against the real Native addon", () => {
         value: { status: "unrecorded" },
       });
       if (expected.word === "completed") {
-        await notify({
+        const finalizing = {
           ...scope,
           event: "finalizing",
           word: expected.word,
           assistantMessageId: run.assistantMessageId,
-        });
+        } as const;
+        await notify(finalizing);
+        await notify(finalizing);
         await saveTurnMessages(native, run);
         await notify({ ...scope, event: "finalized" });
       } else {

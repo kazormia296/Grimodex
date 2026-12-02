@@ -11,6 +11,7 @@ import type { MastraAgentTurnInvokeContext } from "./mastraAgentTurnGate.js";
 import type { ProfileEgressGate } from "./profileEgress.js";
 
 const AGENT_RUN_NOTIFY_DEADLINE_MS = 5_000;
+const RECORDED_EVENT_LIMIT = 256;
 
 interface AgentRunNotificationLifecycle {
   readonly recorder: Pick<
@@ -52,6 +53,14 @@ type CallerGate = Pick<
   "isIssuedCallerIdentity" | "assertInvoke"
 >;
 type Status = AgentRunNotifyResponse["status"];
+
+const notificationState = new WeakMap<
+  AgentRunNotificationLifecycle,
+  {
+    pending: Map<string, Promise<void>>;
+    recorded: Map<string, MastraAgentTurnInvokeContext["callerIdentity"]>;
+  }
+>();
 
 function admitsCaller(
   { sender, win, callerIdentity }: MastraAgentTurnInvokeContext,
@@ -101,6 +110,16 @@ export async function notifyAgentRun(
     const key = { senderId, operationId };
     const projectKey = { ...key, projectId };
     const { recorder } = lifecycle;
+    let state = notificationState.get(lifecycle);
+    if (!state) {
+      state = { pending: new Map(), recorded: new Map() };
+      notificationState.set(lifecycle, state);
+    }
+    const { pending, recorded } = state;
+    const operationKey = JSON.stringify([senderId, operationId]);
+    const previous = pending.get(operationKey);
+    const deadlineMs = lifecycle.deadlineMs ?? AGENT_RUN_NOTIFY_DEADLINE_MS;
+    const deadlineAt = performance.now() + deadlineMs;
     let expired = false;
     const run = async (): Promise<Status> => {
       switch (request.event) {
@@ -167,16 +186,61 @@ export async function notifyAgentRun(
         }
       }
     };
+    const process = async (): Promise<Status> => {
+      if (expired) return "unrecorded";
+      if (previous) {
+        if (
+          performance.now() >= deadlineAt ||
+          !lifecycle.workspaceMatches(expectedWorkspacePath)
+        ) {
+          return "unrecorded";
+        }
+        if (!admitsCaller(context, gate)) return "refused";
+      }
+      if (request.event === "start") return run();
+
+      // Replays may only acknowledge the original workspace, project and caller.
+      const eventKey = JSON.stringify([
+        senderId,
+        operationId,
+        expectedWorkspacePath,
+        projectId,
+        request.event,
+      ]);
+      if (recorded.get(eventKey) === context.callerIdentity) return "recorded";
+      const status = await run();
+      if (!expired && status === "recorded") {
+        recorded.set(eventKey, context.callerIdentity);
+        if (recorded.size > RECORDED_EVENT_LIMIT) {
+          const oldest = recorded.keys().next().value;
+          if (oldest !== undefined) recorded.delete(oldest);
+        }
+      }
+      return status;
+    };
     // End notifications may complete after the deadline. Recovery closes any remaining unfinished Runs.
     let timeout: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<Status>((resolve) => {
       timeout = setTimeout(() => {
         expired = true;
         resolve("unrecorded");
-      }, lifecycle.deadlineMs ?? AGENT_RUN_NOTIFY_DEADLINE_MS);
+      }, deadlineMs);
     });
     try {
-      return { status: await Promise.race([deadline, run()]) };
+      const ready = previous ?? Promise.resolve();
+      const result = Promise.race([deadline, ready.then(process)]);
+      // A queued deadline can settle before its predecessor. Preserve the order for later arrivals.
+      const tail = ready
+        .then(() => result)
+        .then(
+          () => undefined,
+          () => undefined,
+        );
+      pending.set(operationKey, tail);
+      void tail.then(() => {
+        if (pending.get(operationKey) === tail) pending.delete(operationKey);
+      });
+      return { status: await result };
     } finally {
       clearTimeout(timeout);
     }

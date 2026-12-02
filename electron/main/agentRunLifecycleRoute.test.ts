@@ -24,6 +24,7 @@ const finalizing = {
   word: "author_stop",
 };
 const finalized = { ...scope, event: "finalized" };
+const closed = { ...scope, event: "closed", word: "provider_error" };
 const key = { senderId: 7, operationId: scope.operationId };
 const projectKey = { ...key, projectId: scope.projectId };
 const binding = {
@@ -382,6 +383,243 @@ describe("agent_run_notify route", () => {
     } else {
       expect(recorder.finishWithoutMessages).not.toHaveBeenCalled();
     }
+  });
+
+  it.each([
+    ["closed", closed, "finishWithoutMessages"],
+    ["finalizing", finalizing, "beginFinalizing"],
+  ] as const)(
+    "waits for start before processing %s",
+    async (_event, request, method) => {
+      vi.useFakeTimers();
+      const { notify, recorder } = fixture();
+      const pending = deferred<void>();
+      let started = false;
+      recorder.start.mockImplementation(async () => {
+        await pending.promise;
+        started = true;
+        return { kind: "recorded", runId: "private-run" };
+      });
+      const transition = recorder[method];
+      const state = {
+        runId: "private-run",
+        version: 1,
+        status: method === "finishWithoutMessages" ? "cancelled" : "finalizing",
+      } as const;
+      transition.mockImplementation(async () => (started ? state : undefined));
+
+      const starting = notify(start);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(recorder.start).toHaveBeenCalledOnce();
+      const ending = notify(request);
+      await vi.advanceTimersByTimeAsync(0);
+      const callsBeforeStart = transition.mock.calls.length;
+      pending.resolve(undefined);
+
+      await expect(starting).resolves.toEqual({ status: "recorded" });
+      await expect(ending).resolves.toEqual({ status: "recorded" });
+      expect(callsBeforeStart).toBe(0);
+      expect(transition).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["operation", "sender"] as const)(
+    "does not block a different %s",
+    async (different) => {
+      vi.useFakeTimers();
+      const { notify, recorder, context, getContext } = fixture();
+      const pending = deferred<{ kind: "unrecorded" }>();
+      recorder.start.mockReturnValue(pending.promise);
+      const starting = notify(start);
+      await vi.advanceTimersByTimeAsync(0);
+      if (different === "sender") {
+        const sender = { ...context.sender, id: key.senderId + 1 };
+        getContext.mockReturnValueOnce({
+          sender,
+          win: { ...context.win, webContents: sender },
+          callerIdentity: { senderId: sender.id },
+        });
+      }
+      const settled = vi.fn();
+      const ending = notify(
+        different === "operation"
+          ? { ...closed, operationId: "other" }
+          : closed,
+      ).then(settled);
+      await vi.advanceTimersByTimeAsync(0);
+      const earlyResult = settled.mock.calls.slice();
+      pending.resolve({ kind: "unrecorded" });
+      await Promise.all([starting, ending]);
+      expect(earlyResult).toEqual([[{ status: "recorded" }]]);
+    },
+  );
+
+  it("includes the queue wait in the deadline and releases the next notification after the previous deadline", async () => {
+    vi.useFakeTimers();
+    const { notify, recorder, lifecycle } = fixture();
+    const pending = deferred<{ kind: "unrecorded" }>();
+    recorder.start.mockReturnValue(pending.promise);
+    lifecycle.deadlineMs = 50;
+    const starting = notify(start);
+    lifecycle.deadlineMs = 25;
+    const ending = notify(closed);
+    await vi.advanceTimersByTimeAsync(25);
+    await expect(ending).resolves.toEqual({ status: "unrecorded" });
+    expect(recorder.finishWithoutMessages).not.toHaveBeenCalled();
+
+    lifecycle.deadlineMs = 50;
+    const next = notify(finalizing);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recorder.beginFinalizing).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(25);
+    await expect(starting).resolves.toEqual({ status: "unrecorded" });
+    await expect(next).resolves.toEqual({ status: "recorded" });
+    pending.resolve({ kind: "unrecorded" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recorder.finishWithoutMessages).not.toHaveBeenCalled();
+  });
+
+  it("removes the queue after the last notification settles", async () => {
+    vi.useFakeTimers();
+    const { notify, recorder } = fixture();
+    const deleteEntry = vi.spyOn(Map.prototype, "delete");
+    const pending = deferred<undefined>();
+    recorder.finishFinalizing.mockReturnValue(pending.promise);
+    const first = notify(finalized);
+    const last = notify(closed);
+    const queueKey = JSON.stringify([key.senderId, key.operationId]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(deleteEntry).not.toHaveBeenCalledWith(queueKey);
+    pending.resolve(undefined);
+    await Promise.all([first, last]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(deleteEntry).toHaveBeenCalledExactlyOnceWith(queueKey);
+  });
+
+  it.each(["workspace", "caller"] as const)(
+    "rechecks the %s after waiting for a prior notification",
+    async (changed) => {
+      vi.useFakeTimers();
+      const { notify, recorder, lifecycle, context } = fixture();
+      const pending = deferred<undefined>();
+      recorder.finishFinalizing.mockReturnValue(pending.promise);
+      const first = notify(finalized);
+      const last = notify(closed);
+      await vi.advanceTimersByTimeAsync(0);
+      if (changed === "workspace") {
+        lifecycle.workspaceMatches.mockReturnValue(false);
+      } else {
+        context.sender.isDestroyed.mockReturnValue(true);
+      }
+      pending.resolve(undefined);
+      await first;
+      await expect(last).resolves.toEqual({
+        status: changed === "workspace" ? "unrecorded" : "refused",
+      });
+      expect(recorder.finishWithoutMessages).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not replay events that record after the deadline", async () => {
+    vi.useFakeTimers();
+    const { notify, recorder, lifecycle } = fixture();
+    const pending = deferred<{
+      runId: string;
+      version: number;
+      status: "cancelled";
+    }>();
+    recorder.finishWithoutMessages.mockReturnValueOnce(pending.promise);
+    const closing = notify(closed);
+    await vi.advanceTimersByTimeAsync(lifecycle.deadlineMs);
+    await expect(closing).resolves.toEqual({ status: "unrecorded" });
+    pending.resolve({ runId: "private-run", version: 1, status: "cancelled" });
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(notify(closed)).resolves.toEqual({ status: "recorded" });
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["finalizing", finalizing, "beginFinalizing"],
+    ["finalized", finalized, "finishFinalizing"],
+    ["closed", closed, "finishWithoutMessages"],
+  ] as const)(
+    "replays a recorded %s without the recorder",
+    async (_event, request, method) => {
+      const { notify, recorder } = fixture();
+      const first = notify(request);
+      const duplicate = notify(request);
+      await expect(first).resolves.toEqual({ status: "recorded" });
+      await expect(duplicate).resolves.toEqual({ status: "recorded" });
+      expect(recorder[method]).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("keeps recorded events independent by sender, operation, and event", async () => {
+    const { notify, recorder, context, getContext } = fixture();
+    await expect(notify(closed)).resolves.toEqual({ status: "recorded" });
+    recorder.finishFinalizing.mockResolvedValue(undefined);
+    await expect(notify(finalized)).resolves.toEqual({ status: "unrecorded" });
+    expect(recorder.finishFinalizing).toHaveBeenCalledOnce();
+
+    const sender = { ...context.sender, id: key.senderId + 1 };
+    getContext.mockReturnValueOnce({
+      sender,
+      win: { ...context.win, webContents: sender },
+      callerIdentity: { senderId: sender.id },
+    });
+    await expect(notify(closed)).resolves.toEqual({ status: "recorded" });
+    await expect(notify({ ...closed, operationId: "other" })).resolves.toEqual({
+      status: "recorded",
+    });
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledTimes(3);
+  });
+
+  it("checks the project, workspace, and caller before replaying a recorded event", async () => {
+    const { notify, recorder, lifecycle, context, getContext } = fixture();
+    await expect(notify(closed)).resolves.toEqual({ status: "recorded" });
+    recorder.finishWithoutMessages.mockResolvedValue(undefined);
+    await expect(notify({ ...closed, projectId: "other" })).resolves.toEqual({
+      status: "unrecorded",
+    });
+    lifecycle.workspaceMatches.mockImplementation((path) => path === "/other");
+    await expect(
+      notify({ ...closed, expectedWorkspacePath: "/other" }),
+    ).resolves.toEqual({ status: "unrecorded" });
+    lifecycle.workspaceMatches.mockReturnValue(true);
+    getContext.mockReturnValueOnce({
+      ...context,
+      callerIdentity: { senderId: key.senderId },
+    });
+    await expect(notify(closed)).resolves.toEqual({ status: "unrecorded" });
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledTimes(4);
+  });
+
+  it("evicts the oldest recorded event at capacity", async () => {
+    const { notify, recorder } = fixture();
+    const at = (index: number) => ({ ...closed, operationId: `op-${index}` });
+    for (let index = 0; index < 256; index += 1) {
+      await expect(notify(at(index))).resolves.toEqual({ status: "recorded" });
+    }
+    await expect(notify(at(0))).resolves.toEqual({ status: "recorded" });
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledTimes(256);
+
+    await expect(notify(at(256))).resolves.toEqual({ status: "recorded" });
+    await expect(notify(at(1))).resolves.toEqual({ status: "recorded" });
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledTimes(257);
+    recorder.finishWithoutMessages.mockResolvedValue(undefined);
+    await expect(notify(at(0))).resolves.toEqual({ status: "unrecorded" });
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledTimes(258);
+  });
+
+  it("calls the recorder again for an unrecorded event and a duplicate start", async () => {
+    const { notify, recorder } = fixture();
+    recorder.beginFinalizing.mockResolvedValueOnce(undefined);
+    await expect(notify(start)).resolves.toEqual({ status: "recorded" });
+    await expect(notify(start)).resolves.toEqual({ status: "recorded" });
+    await expect(notify(finalizing)).resolves.toEqual({ status: "unrecorded" });
+    await expect(notify(finalizing)).resolves.toEqual({ status: "recorded" });
+    expect(recorder.start).toHaveBeenCalledTimes(2);
+    expect(recorder.beginFinalizing).toHaveBeenCalledTimes(2);
   });
 
   it.each(["throws", "rejects"])(
