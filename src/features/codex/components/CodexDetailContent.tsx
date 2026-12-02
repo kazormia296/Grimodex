@@ -70,6 +70,7 @@ import type { LoadedEditorBinding } from "@/features/editor/document/types";
 import {
   announcePersistedBinding,
   registerPersistedBindingHandler,
+  saveDocument,
   unregisterPersistedBindingHandler,
 } from "@/features/editor/editorSaveRegistry";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
@@ -507,12 +508,12 @@ export function CodexDetailContent({
         ...patch,
       };
       markDirty();
-      // 名前の保存は中央の版を引き継がない。改名の波及の前の保存は詳細欄の本文欄に
-      // 届かないので、中央が保存できて適用まで通ると、詳細欄の未保存の本文が上書き
-      // されうる。名前を除いても、要約の保存をはさむと同じ順に届く：要約の保存で中央が
-      // 版を引き継ぎ、改名の前に中央が保存できると、適用まで通る。
-      const writesBody =
-        patch.content !== undefined || patch.name !== undefined;
+      // 本文を運ぶ保存だけが、保存前の版を渡さない。名前の保存も本文を運ばないので渡し、
+      // その版を持つ未保存の中央は版だけを引き継ぐ。引き継がないと、名前の確定の直後から
+      // 中央の保存が拒まれ続ける。改名の波及の前に、詳細欄の未保存（要約・メモ・本文）を
+      // 先に保存し切る（handleNameBlur）ので、詳細欄の本文が中央の保存より後に版を進めて、
+      // 波及が詳細欄の未保存の本文を上書きする、という並びは成り立たない。
+      const writesBody = patch.content !== undefined;
       const write = enqueueVersionedWrite(async (baseVersion) => {
         const outcome = await update(entry.id, patch, { baseVersion });
         if (outcome.persisted) {
@@ -806,6 +807,28 @@ export function CodexDetailContent({
     await persistStructuralPatch({ type: newType });
   };
 
+  /**
+   * 改名の波及の前に、保存し切るもの。1 つでも失敗したら reject する。
+   * - 詳細欄の要約・メモ・本文の下書き。本文は、中央が書く間（bodyWriteBlocked）は詳細欄が
+   *   書かない。`flushOwnDrafts`（中央への受け渡し）は要約とメモの失敗を捨て、
+   *   `writeTailRef` は失敗を飲むので、どちらも使わず、各 flush の結果を見る。
+   * - 自項目の中央（EditorPane）の未保存。登録が無ければ何もしない。失敗は reject する。
+   *   canSave を渡す形（AutoSave の flush を通る形）で呼ぶ：渡さない形は保存の後も debounce
+   *   の timer を残し、波及の適用の後の再読込でその timer が古い版の保存を撃って拒否される。
+   *   波及の準備（prepareRenamePropagation）自身の flush は、場面など他の面の失敗を捨てる。
+   */
+  const saveDraftsBeforeRenamePropagation = async () => {
+    const drafts = await Promise.allSettled([
+      flushSummarySave(),
+      flushNotesSave(),
+      bodyWriteBlockedRef.current ? Promise.resolve() : flushContentSave(),
+    ]);
+    for (const draft of drafts) {
+      if (draft.status === "rejected") throw draft.reason;
+    }
+    await saveDocument(documentKey, () => true);
+  };
+
   const handleNameBlur = async () => {
     nameDraftRef.current = false;
     const trimmed = name.trim();
@@ -845,11 +868,35 @@ export function CodexDetailContent({
       );
       const readingsChanged =
         serializeReadings(reconciled) !== serializeReadings(readings);
-      await persistStructuralPatch({
-        name: trimmed,
-        ...(readingsChanged ? { readings: serializeReadings(reconciled) } : {}),
-      });
+      let named: VersionedSaveOutcome;
+      try {
+        named = await persistStructuralPatch({
+          name: trimmed,
+          ...(readingsChanged
+            ? { readings: serializeReadings(reconciled) }
+            : {}),
+        });
+      } catch (e) {
+        console.error("[codexRename] name save failed", e);
+        return;
+      }
+      // 名前が保存されていない（版の拒否など。通知は update が出している）。旧名のままの
+      // 項目を、新名の波及の対象にしない。`pendingStructuralPatchRef` の name・readings は
+      // 残す：別の保存は自分の欄だけを送るので、名前が黙って通るのは Keep Mine の再送
+      // （作者が選ぶ）だけで、外すと画面の新名が保存される道を失う。
+      if (!named.persisted) return;
       if (readingsChanged) setReadings(reconciled);
+      // 波及の前に、詳細欄と自項目の中央の未保存を保存し切る。DB が今の画面の本文に
+      // 追いついていないと、旧名の出現を取りこぼし、適用が打った文を置き換えて消す。
+      try {
+        await saveDraftsBeforeRenamePropagation();
+      } catch (e) {
+        console.error("[codexRename] draft save failed", e);
+        // 保存の失敗の通知は保存した側が出している。名前は変わっているので、波及だけ
+        // 行わないことを 1 回伝える。
+        toast.warning(i18next.t("codex.rename.draftSaveFailed"));
+        return;
+      }
       // Offer to propagate the rename to plain-text occurrences (Item C).
       // id-keyed references (@mentions, relations, pins, AI context) already
       // follow automatically; this covers prose / free-text the matcher finds.

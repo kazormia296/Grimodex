@@ -4,7 +4,7 @@ import { Node as ProseMirrorNode, type Schema } from "@tiptap/pm/model";
 import { eq } from "drizzle-orm";
 import { db } from "@/db/client";
 import { codexDetailValues, codexDetailDefinitions } from "@/db/schema";
-import { invoke } from "@/lib/tauri";
+import { invoke, IpcInvokeError } from "@/lib/tauri";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { flattenDocForCodex } from "@/features/editor/codexDocFlatten";
 import { countSceneBodyCharsFromJson } from "@/features/editor/charCountForBody";
@@ -42,6 +42,8 @@ import {
   type DocumentKey,
 } from "@/features/editor/document/documentKey";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
+import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
+import { getCurrentProjectId } from "@/features/project/projectStore";
 import { runTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode";
 
 /**
@@ -65,6 +67,28 @@ import { runTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode"
 // Sentinel source-group for setLiveContent: out of band of every real editor
 // group (panes use 0/1), so no open editor filters our resync out as "its own".
 const RESYNC_GROUP = -1;
+
+/**
+ * 項目（codex_entries）の版を進める更新の種別。native は項目の集約で版を数え、要約・本文・
+ * メモの 1 件ごとに +1 する。詳細値と関係ラベルは別の行・別の版なので含めない。
+ */
+const ENTRY_VERSIONED_KINDS: ReadonlySet<RenameSourceText["kind"]> = new Set([
+  "codex-summary",
+  "codex-content",
+  "codex-notes",
+]);
+
+/**
+ * 適用が、準備時から対象の版が進んでいて拒否された（native の
+ * `CODEX_RENAME_VERSION_MISMATCH`。何も書き換わっていない）。コロンの有無は
+ * browser-mock と native で揺れるので message の包含で見る。
+ */
+export function isRenameVersionMismatch(error: unknown): boolean {
+  return (
+    error instanceof IpcInvokeError &&
+    error.message.includes("CODEX_RENAME_VERSION_MISMATCH")
+  );
+}
 
 let cachedSchema: Schema | null = null;
 function getDocSchema(): Schema {
@@ -404,6 +428,14 @@ export async function applyRenamePropagation(
 
   if (forward.length === 0) return { applied: 0 };
 
+  const writtenEntryIds = [
+    ...new Set(
+      forward
+        .filter((update) => ENTRY_VERSIONED_KINDS.has(update.kind))
+        .map((update) => update.refId),
+    ),
+  ];
+
   const resync = async (
     live: Map<string, { key: DocumentKey; content: object }>,
   ) => {
@@ -417,8 +449,29 @@ export async function applyRenamePropagation(
     } catch (e) {
       console.error("[codexRename] codex reload failed (change committed)", e);
     }
+    // 書いた項目の面（中央・詳細欄）へ知らせる。保存済みの面は DB を読み直して版を取り、
+    // 未保存の面は本文を保ったまま衝突の帯を出す（Agent の書込みと同じ契約）。この適用は
+    // 自分の recorder session の書込みで、外部書込みの feed に載らないので直接知らせる。
+    const conflicted = new Set<string>();
+    if (getCurrentProjectId() === projectId) {
+      for (const id of writtenEntryIds) {
+        const key: DocumentKey = { kind: "codex", id, phaseId: null };
+        try {
+          const outcome = notifySameRendererDocumentWrite(key, {
+            domain: "codex",
+            opType: "entry.update",
+            entityId: id,
+          });
+          if (outcome === "conflict") conflicted.add(encodeDocumentKey(key));
+        } catch (e) {
+          console.error("[codexRename] notify failed (change committed)", e);
+        }
+      }
+    }
     const setLive = useSceneContentStore.getState().setLiveContent;
-    for (const { key, content } of live.values()) {
+    for (const [encoded, { key, content }] of live) {
+      // 未保存の面に写しを当てると、打った文が適用後の本文に置き換わって消える。
+      if (conflicted.has(encoded)) continue;
       setLive(key, content, RESYNC_GROUP);
     }
     // Re-establish body-mention rows/highlights stripped by the rename commit's
