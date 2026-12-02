@@ -240,7 +240,11 @@ export function profileActivationStatusForError(
       return "already-restricted";
     case "PROFILE_ACTIVATION_REFUSED:unavailable":
       return "unavailable";
+    // `mcp-in-use` (an MCP call is running; K3/2 MCP lease) maps to the same
+    // closed status, so the renderer's set does not change. `lease-unavailable`
+    // (an internal reason) falls to the default `refused`.
     case "PROFILE_ACTIVATION_REFUSED:lifecycle-busy":
+    case "PROFILE_ACTIVATION_REFUSED:mcp-in-use":
     case "MAIN_GRANT_BUSY":
       return "busy";
     case "MAIN_GRANT_EXPIRED":

@@ -401,6 +401,7 @@ if (!gotSingleInstanceLock) {
       backend,
       path.join(configuredUserDataDir, "license.json"),
       resolveMcpSidecar,
+      path.join(configuredUserDataDir, "profile-egress.json"),
     );
     // external_mount（§2 バッチ2）: registry + chokidar watcher を持つ常駐
     // マネージャを 1 個生成し、その shell コマンドハンドラを invoke ルーターへ

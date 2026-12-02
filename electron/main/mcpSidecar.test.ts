@@ -408,7 +408,13 @@ describe("buildMcpConfigShellHandlers", () => {
     ).resolves.toEqual({
       command: "/opt/grimodex-mcp",
       workspace: "/workspace/novel",
-      argsPrefix: ["--license-file", licenseFile],
+      // Without an explicit path, the state file beside the license file.
+      argsPrefix: [
+        "--license-file",
+        licenseFile,
+        "--profile-egress-file",
+        path.join(path.dirname(licenseFile), "profile-egress.json"),
+      ],
     });
     expect(resolveSidecar).toHaveBeenCalledTimes(1);
     expect(backend.getActiveWorkspacePath).toHaveBeenCalledTimes(1);
@@ -444,6 +450,49 @@ describe("buildMcpConfigShellHandlers", () => {
         async () => "/opt/grimodex-mcp",
       ).get_mcp_config({}),
     ).rejects.toThrow(/workspace path.*absolute/i);
+  });
+
+  it("uses an explicit profile egress path over the one beside the license file", async () => {
+    const backend = {
+      getActiveWorkspacePath: vi.fn(async () => "/workspace/novel"),
+    } as unknown as NapiBackendLike;
+    const explicit = "/profile-dir/profile-egress.json";
+
+    await expect(
+      buildMcpConfigShellHandlers(
+        backend,
+        "/electron-user-data/license.json",
+        async () => "/opt/grimodex-mcp",
+        explicit,
+      ).get_mcp_config({}),
+    ).resolves.toEqual({
+      command: "/opt/grimodex-mcp",
+      workspace: "/workspace/novel",
+      argsPrefix: [
+        "--license-file",
+        "/electron-user-data/license.json",
+        "--profile-egress-file",
+        explicit,
+      ],
+    });
+  });
+
+  it("rejects a relative profile egress path before resolving the sidecar", async () => {
+    const backend = {
+      getActiveWorkspacePath: vi.fn(async () => "/workspace/novel"),
+    } as unknown as NapiBackendLike;
+    const resolveSidecar = vi.fn(async () => "/opt/grimodex-mcp");
+
+    await expect(
+      buildMcpConfigShellHandlers(
+        backend,
+        "/electron-user-data/license.json",
+        resolveSidecar,
+        "relative/profile-egress.json",
+      ).get_mcp_config({}),
+    ).rejects.toThrow(/profile egress file path.*absolute/i);
+    expect(resolveSidecar).not.toHaveBeenCalled();
+    expect(backend.getActiveWorkspacePath).not.toHaveBeenCalled();
   });
 
   it("rejects a relative main-process license path before resolving the sidecar", async () => {
