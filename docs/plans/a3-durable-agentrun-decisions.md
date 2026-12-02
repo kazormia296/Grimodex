@@ -276,7 +276,7 @@
   - lock を握るのは Native。既存の `workspace_lease`（`workspace_lease.rs:63・110`）と同じ Rust の std の `File::try_lock` を使い、main の process の中で file を閉じずに持ち続ける。
   - 順序：lock を握る → owner ID を行に書く。手放すのは、自分の Run を interrupted にした後。
   - 同期フォルダの上の workspace で、lock が効かないことがある。
-    - 回収は、行の `activity_at` が十分に古い（既定は 24 時間）owner だけに行う。
+    - 回収は、行の `activity_at` が十分に古い（既定は 24 時間）owner だけに行う。（DR-A3-30：活動時刻は main が 30 秒ごとに進め、他の PC からの引き継ぎの下限は 30 分〔案 1〕。適用範囲は未決。）
     - 画面に「中断の検出が遅れることがある」と出す。
     - 孤児の行が active の index を塞いで、その会話で新しい turn を始められなくなることを避けるため。
 - **すべての書込みの CAS に `execution_owner` を入れる**（B2）。
@@ -744,6 +744,7 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
 ### DR-A3-28 4c の main 側：開始・終端の通知の route、切替の受け入れ判定と lease の配線、自分の owner の回収、recording の factory（2026-12-02）
 
 要件と合格条件の形で書く（DR-A3-23・24・26 の補足。schema・保存の範囲・外部への送信は変えない）。記録の旗と通知の旗はどちらも閉じたまま。製品の `index.ts` は `{ enabled: false }` を渡し続け、本 DR の時点では renderer に `agent_run_notify` の呼び手は無い（4c の renderer 側は DR-A3-29）。製品の挙動は変わらない。
+
 - **確認の区分**：
   - 利用者の確認済み（問 60、2026-12-02）：(1) 作品の切替・workspace の切替・窓を閉じる時に止めた回は、会話に保存せず、あとで続けるか破棄を選べる。(2) 切替の時に中断できない回が残っても、切替は進める。(3) 画面から main へ「AI の回の開始・終了」を知らせる内部通信を 1 本新設する。(4) 会話の保存が済んだかの真偽だけを返す Native の読み口を 1 本新設する。
   - 担当の技術判断（上の確認の範囲外）：止めた回の状態を `interrupted` で残すこと。手動の Stop は今のまま `cancelled`／`user_stop` にすること。停止の語の写し、lease・回収・factory の形。「続ける／破棄」の画面と checkpoint の書込みは PR 5、Native の読み口は別の PR。本 DR は recorder の注入口 `readTurnPersistence` を使う側だけを決める。
@@ -754,14 +755,14 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
   - DR-A3-5「execution_owner：main の起動ごとの ID」は「同じ path が続く間の ID」に読み替える（(e)）。DR-A3-23「workspace を開くたびに、main が自分の owner の行を memory と照らして中断する」も、同じ path が続く間だけ自分の owner の行に当たる。
 - **(a) 停止の語の写し**：表は `electron/shared/agentRunStopReason.ts` の 1 か所。renderer は閉じた語だけを送り、状態と理由への写しは main だけが持つ。policy・license・送信条件の変化・権限喪失・scope の変更の語は未決で、決まるまで renderer は終端を書かない（その Run は sender 喪失の見張り・切替・quit・回収が閉じる）。`project_switch` の理由 `workspace_switched` は暫定（`project_switched` は Rust・N-API・TS の契約が変わるため、語の案を見せるまで足さない）。`recorded` でない回（旗が閉じている間・不明・Run を作らない経路）の切替・close は従来どおり保存して停止する（下の「画面に見える制限」）。
 
-  | 語 | 状態／理由 | 会話への保存 | 通知 |
-  | --- | --- | --- | --- |
-  | `author_stop`（手動の Stop） | `cancelled`／`user_stop` | する | `finalizing` → `finalized`（保存しない出口は `closed`） |
-  | `project_switch`・`workspace_switch`・`window_close` | `interrupted`／`workspace_switched`・`workspace_switched`・`app_shutdown` | しない | `closed`（main が interrupt） |
-  | `completed`・`limit_calls`・`limit_questions`・`limit_tokens`・`output_truncated` | 終端／`completed`・`completed`・`completed`・`limit_tokens`・`output_truncated` | する | `finalizing` → `finalized` |
-  | `context_window_exceeded`・`provider_error`・`record_failed`・`timeout` | 終端／同名の理由 | しない | `closed` |
-
+  | 語                                                                                | 状態／理由                                                                      | 会話への保存 | 通知                                                    |
+  | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ------------ | ------------------------------------------------------- |
+  | `author_stop`（手動の Stop）                                                      | `cancelled`／`user_stop`                                                        | する         | `finalizing` → `finalized`（保存しない出口は `closed`） |
+  | `project_switch`・`workspace_switch`・`window_close`                              | `interrupted`／`workspace_switched`・`workspace_switched`・`app_shutdown`       | しない       | `closed`（main が interrupt）                           |
+  | `completed`・`limit_calls`・`limit_questions`・`limit_tokens`・`output_truncated` | 終端／`completed`・`completed`・`completed`・`limit_tokens`・`output_truncated` | する         | `finalizing` → `finalized`                              |
+  | `context_window_exceeded`・`provider_error`・`record_failed`・`timeout`           | 終端／同名の理由                                                                | しない       | `closed`                                                |
   - 合格条件：13 語がすべて表を持ち、表に無い語（`__proto__`・`constructor` を含む）は解決されない。表の理由は `agentRunTypes.ts` の理由の集合に含まれる。`finalizing` に指定できるのは保存する語だけ。`recorded` でない回の interrupt 系の語は `author_stop` の写しになる。
+
 - **(b) 通知 route**（`electron/shared/agentRunLifecycleWire.ts`、`electron/main/agentRunLifecycleRoute.ts`）：内部 command `agent_run_notify` は main の shell command で、Native へ行かず、profile gate の区分は internal。event は `start`／`finalizing`／`finalized`／`closed` の 4 種。引数は strict key の非空・trim 済みの文字列（通常 512 字、workspace の path は 16384 字まで。`start` の `provider`・`model`・`endpointId` は省略か `null` も許す）で、`senderId`・`runId`・`version`・`callerIdentity`・`route`・状態や理由を持つ payload は `invalid`。応答は `{status}` だけで、値は `recorded`／`not_recording`／`unrecorded`／`interrupted`／`invalid`／`refused` の 6 値。**reject しない**：旗の閉・認可・parse・照合・recorder の例外はすべて値で返し、例外は符号 `AGENT_RUN_NOTIFY_ERROR` だけを log に出して `unrecorded`。
   - **出どころ・認可・照合**：sender は main が `event.sender` から取り、`route` は main が `legacy` を付ける。認可は、本窓の sender が破棄されておらず、main が発行した caller identity の sender と一致し、profile gate の `assertInvoke` を通ること（満たさなければ `refused`）。route が現行と照合するのは、画面が捕捉した workspace の path だけで、違えば `unrecorded`（切替の後に遅れて届いた通知が新しい workspace の Run に当たらない）。終端系の `projectId` は recorder が operation の束縛と、`start` の各欄は最初の `start` と照合する（違えば `unrecorded`）。`start` の provider・model・endpoint の識別は main が注入の解決器で決め、解決できなければ `unrecorded`。認可と workspace の照合は、直列の待ちと解決の await の後にもやり直す。
   - **順序・冪等・deadline**：同じ（sender、`operationId`）の通知は到着順に、先行の通知が settle するか、その deadline が来た後に処理する（別の key は待たない）。待ちも通知ごとの deadline（暫定 5 秒）に含め、超えたら `unrecorded`。成功した `finalizing`／`finalized`／`closed` は（sender、operation、workspace、project、event の種類）で 256 件まで（暫定）覚え、同じ caller の再通知は recorder を呼ばず `recorded`。deadline の後に `recorded` になった `start` の Run は `finishWithoutMessages`（`record_failed`）で閉じ、失敗は符号だけ log に出す。期限後に終わった終端の残りは回収が閉じる。実 recorder は中断済みの Run の `finalizing` を拒み、route は `unrecorded` を返す（実 `.node` の pipeline spec が固定する）。応答の `interrupted` は wire の値として残すが、実 recorder では返らないので今は使わない。
@@ -822,25 +823,38 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
   - 合格条件：`validate:architecture` が上限を変えずに通る。`test:quality` の通過と起動時 graph の前後の比較は 4c の renderer 側の受入れ条件。
 - **範囲外**：確認文と帯の文言は本 DR で変えない（記録された回で保存されない旨を伝える文面は、旗を開ける前に画面の形で利用者に伺う）。main の受け口と語の表は DR-A3-28、recorder の照合と回収の入口は DR-A3-27、checkpoint と続ける／破棄は PR 5。
 
+### DR-A3-30 heartbeat：動いている Run の活動時刻を、main が 30 秒ごとに更新する（2026-12-03）
+
+要件と合格条件の形で書く（DR-A3-5 の「回収は活動時刻が十分に古い owner だけ」の、活動時刻を進める側の補足。担当の技術判断で、schema・保存の範囲・IPC の公開形・Native（Rust）は変えない。記録の旗は閉じたままで、旗が閉じている間は Run が追跡に入らないのでタイマーも作られず、製品の挙動は変わらない。実装は #1362）。
+
+- **利用者の確認済み（問 72 の回答、contracts `962b218fa`、案 1）**：動いている Run について 30 秒ごとに更新し、別の PC からの引き継ぎは、更新が 30 分以上無いときだけ。利用者は同期したワークスペースを交互に使い、2 台で同時には使わない。
+- **更新する Run**：recorder が追跡する Run のうち、`running`・`waiting_user`・`waiting_approval`。呼ぶのは Native の `agentRunTouchActivity`（`activity_at` だけを進め、version を上げない。Run ごとの直列〔`enqueue`〕を通さない）。呼び出しは `scope.pending` に載せ、切替の `quiesce` が発行済みの更新を待つ。
+- **更新しない Run・時**：遷移中（`pendingTransitions > 0`。`resolveMastraMemoryRun` と同じ条件。遷移が SQLite で確定してから main が応答を受け取るまでの間に、古い `running` を見て `finalizing`／`interrupted` を触らないため）、中断を試みた Run（`interruptRequested`。中断の書込みが一時的に失敗して `running` のまま残っても、止めると決めた Run を生かし続けない。印は戻さない：中断を求める経路は画面側も止めに入る〔DR-A3-29 の `closed`〕ので、中断が書けなかった Run が実際には動き続ける経路は無い）、切替中（`quiesce`）、`forgetAll()` の後、旗が閉じているとき、backend に `agentRunTouchActivity` が無いとき。
+- **周期の規則**：30 秒（`AGENT_RUN_HEARTBEAT_INTERVAL_MS`）。前の周期が終わっていなければ重ねない。タイマーは `unref()` で process を止めず、対象が空になった周期で自動停止する（未解決の更新があっても止まる）。`stop()` で世代を進め、旧 workspace の未完了の更新が新しい周期を塞がない。同じ失敗の警告は（Run・符号の単位で）1 回だけ、成功すると記録を消す。Native の例外は符号だけにして出す（本文が含まれうる）。
+- **回収側の下限**：`AGENT_RUN_TAKEOVER_STALE_SECS = 1800`（30 分）は定数として置くだけで、`recoverWorkspace` の `minActivityAgeSecs` には**配線していない**（呼び手の組み立ては旗を開ける PR）。1,799／1,800 秒の境界の試験は、その PR で配線と一緒に入れる。
+- **未決（利用者に伺う）**：30 分を「別の PC からの引き継ぎだけ」に使うか、「同じ PC の異常終了の後の再起動」にも使うか（後者だと、再起動してから最大 30 分は前の Run を回収できず、その間その会話の新しい `start` も `unrecorded` になる）。旗を開ける前の実機確認の項目：更新が実際に 30 秒ごとに進むこと、アプリを閉じて 30 分未満では別の PC が回収しないこと。
+- **採用しなかった独立点検の指摘**：切替が並行したとき、旧 Run ID が新しい workspace の Native へ touch される（切替の coordinator の既存の設計。新しい DB に行が無ければ失敗して警告が 1 回出るだけ）。
+- **合格条件（試験で固定済み）**：30 秒ごとに全ての動いている Run を更新し、終端・中断済み・遷移中・切替中・旗が閉じているときは更新しない。周期が重ならない。1 つの Run の失敗が他を止めず、同じ失敗の警告は 1 回。対象が空でタイマーが止まる。`interruptSender` の中断の書込みが失敗しても更新しない。
+
 ## 4. owner／lifecycle の表（GDX-PRECHECK-001）
 
-| 場面                | 持ち主                                            | 受付を閉じる点                                           | 取り消し                                      | 待ちの上限                          | 終わった証拠                          | 再起動の後                     |
-| ------------------- | ------------------------------------------------- | -------------------------------------------------------- | --------------------------------------------- | ----------------------------------- | ------------------------------------- | ------------------------------ |
-| Run の開始の記録    | main（port）                                      | admission の後、transport の前。active が 1 つあれば拒む | なし                                          | 同期                                | 行の作成                              | 回収の対象                     |
-| 台帳の書込み        | main                                              | provider の応答の受信時。書けなければ変更系を実行しない  | —                                             | 同期                                | 台帳の行                              | 残る                           |
-| checkpoint の書込み | 画面の loop → IPC → main                          | 終端の後は拒む。束縛や台帳と合わなければ拒む             | 失敗したら `resumable` を偽にし、生成は続ける | 同期（枠を待たない）                | 戻り値と `checkpoint_step`            | 残る                           |
-| 活動の更新          | main                                              | 終端の後は拒む                                           | なし                                          | なし（間引く）                      | なし                                  | —                              |
-| Interaction を開く  | 経路の owner（legacy は画面→IPC、Mastra は main） | Run が終端なら拒む。pending は 1 件                      | Run の終端で `cancelled`                      | live の期限のまま（legacy は無し）  | 行の状態                              | pending のまま残り、再表示する |
-| 回答の受理（live）  | 経路の owner、記録は main                         | 受理の前に OCC で pending を消費                         | 二重・遅い回答は拒む                          | 即時                                | 戻り値と行の状態                      | —                              |
-| 同じ起動の中の中断  | main の見張り                                     | 当たった時点で transport と tool を止める                | transport の abort                            | 既存の上限（切替 30 秒、quit 5 秒） | transport の終端の後に `interrupted`  | 残る                           |
-| 回収                | main（workspace を開いた後）                      | lock が取れた owner の行だけ                             | —                                             | 開く処理の中で有限                  | 更新した件数                          | —                              |
-| 途中再開の門        | main                                              | 状態を変えない                                           | —                                             | 即時                                | 門の結果                              | —                              |
-| 途中再開の claim    | main                                              | 門の後、OCC で 1 つだけ勝つ。active が 1 つあれば拒む    | —                                             | 即時                                | 行の `execution_owner` と version     | —                              |
-| finalizing と終端   | main と画面                                       | `finalizing` を CAS で 1 つだけ取る                      | —                                             | 同期                                | 保存した message と `terminal_reason` | `finalizing` は回収で判定      |
-| 破棄                | 作者 → main                                       | `interrupted` だけ                                       | —                                             | 即時                                | `discarded` と checkpoint の削除      | —                              |
-| backup              | main の自動 backup                                | 写しの slim で checkpoint を空にする                     | —                                             | 既存                                | 写しの列が空                          | 戻すと続けられない             |
-| detach（R1）        | 画面の projection                                 | —                                                        | 配信だけ止める                                | 即時                                | なし（実行は続く）                    | —                              |
-| cancel（R1）        | main（abort の command）                          | 終端の後は no-op                                         | provider と process の停止                    | 既存の SIGTERM→SIGKILL              | result の終端                         | —                              |
+| 場面                   | 持ち主                                            | 受付を閉じる点                                                                                    | 取り消し                                      | 待ちの上限                              | 終わった証拠                          | 再起動の後                                  |
+| ---------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------- | --------------------------------------------- | --------------------------------------- | ------------------------------------- | ------------------------------------------- |
+| Run の開始の記録       | main（port）                                      | admission の後、transport の前。active が 1 つあれば拒む                                          | なし                                          | 同期                                    | 行の作成                              | 回収の対象                                  |
+| 台帳の書込み           | main                                              | provider の応答の受信時。書けなければ変更系を実行しない                                           | —                                             | 同期                                    | 台帳の行                              | 残る                                        |
+| checkpoint の書込み    | 画面の loop → IPC → main                          | 終端の後は拒む。束縛や台帳と合わなければ拒む                                                      | 失敗したら `resumable` を偽にし、生成は続ける | 同期（枠を待たない）                    | 戻り値と `checkpoint_step`            | 残る                                        |
+| 活動の更新（DR-A3-30） | main（recorder のタイマー）                       | 動いている Run だけ。遷移中・中断を試みた Run・切替中・forgetAll 後・旗が閉じているときは触らない | なし（`stop()` でタイマーを止める）           | 30 秒ごと。前の周期が終わるまで重ねない | なし                                  | —（再起動で止まる。別の PC は 30 分で回収） |
+| Interaction を開く     | 経路の owner（legacy は画面→IPC、Mastra は main） | Run が終端なら拒む。pending は 1 件                                                               | Run の終端で `cancelled`                      | live の期限のまま（legacy は無し）      | 行の状態                              | pending のまま残り、再表示する              |
+| 回答の受理（live）     | 経路の owner、記録は main                         | 受理の前に OCC で pending を消費                                                                  | 二重・遅い回答は拒む                          | 即時                                    | 戻り値と行の状態                      | —                                           |
+| 同じ起動の中の中断     | main の見張り                                     | 当たった時点で transport と tool を止める                                                         | transport の abort                            | 既存の上限（切替 30 秒、quit 5 秒）     | transport の終端の後に `interrupted`  | 残る                                        |
+| 回収                   | main（workspace を開いた後）                      | lock が取れた owner の行だけ                                                                      | —                                             | 開く処理の中で有限                      | 更新した件数                          | —                                           |
+| 途中再開の門           | main                                              | 状態を変えない                                                                                    | —                                             | 即時                                    | 門の結果                              | —                                           |
+| 途中再開の claim       | main                                              | 門の後、OCC で 1 つだけ勝つ。active が 1 つあれば拒む                                             | —                                             | 即時                                    | 行の `execution_owner` と version     | —                                           |
+| finalizing と終端      | main と画面                                       | `finalizing` を CAS で 1 つだけ取る                                                               | —                                             | 同期                                    | 保存した message と `terminal_reason` | `finalizing` は回収で判定                   |
+| 破棄                   | 作者 → main                                       | `interrupted` だけ                                                                                | —                                             | 即時                                    | `discarded` と checkpoint の削除      | —                                           |
+| backup                 | main の自動 backup                                | 写しの slim で checkpoint を空にする                                                              | —                                             | 既存                                    | 写しの列が空                          | 戻すと続けられない                          |
+| detach（R1）           | 画面の projection                                 | —                                                                                                 | 配信だけ止める                                | 即時                                    | なし（実行は続く）                    | —                                           |
+| cancel（R1）           | main（abort の command）                          | 終端の後は no-op                                                                                  | provider と process の停止                    | 既存の SIGTERM→SIGKILL                  | result の終端                         | —                                           |
 
 ## 5. 脅威モデルへの影響
 
