@@ -797,6 +797,47 @@ describe("collectNonSceneContext", () => {
     ).rejects.toThrow("required project context is unavailable");
   });
 
+  it.each([
+    ["bogus", false],
+    ["", false],
+    [null, false],
+    ["reading", true],
+    ["story", true],
+    ["auto", true],
+  ] as const)(
+    "non-scene chat applies only known Phase modes (mode %j)",
+    async (mode, visible) => {
+      const alice = codexEntry("Phase mode entry", { contextMode: "always" });
+      const result = await collectNonSceneContext(
+        request(),
+        createNonSceneContextSourceDeps({
+          fetchProjectContext: async () => ({
+            title: "Project",
+            language: "en",
+          }),
+          listCodexEntries: async () => [alice],
+          getTemporalResolution: () => ({
+            sceneTimeIndex: buildSceneTimeIndex([scene("scene-1", "a0")]),
+            resolutionMode: mode,
+          }),
+          listPhases: async () => [
+            phase("phase-hide", alice.id, "scene-1", {
+              contextModeOverride: "hidden",
+              summaryOverride: "Private Phase summary",
+            }),
+          ],
+          buildAggregatedScene: async () => ({
+            aggregatedScene: { id: "project-1", title: "Project", content: "" },
+            aggregatedDetected: [],
+          }),
+        }),
+      );
+      const prompt = buildSystemPrompt(result.promptInput).prompt;
+      expect(prompt.includes(alice.name)).toBe(visible);
+      expect(prompt).not.toContain("Private Phase summary");
+    },
+  );
+
   it("preserves always priority and active-scene temporal provenance", async () => {
     const always = codexEntry("always-1", { contextMode: "always" });
     const deps = createNonSceneContextSourceDeps({

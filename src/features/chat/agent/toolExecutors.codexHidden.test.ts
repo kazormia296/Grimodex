@@ -375,6 +375,49 @@ describe("agent tool は hidden の Codex を model に渡さない", () => {
     expect(JSON.stringify(live.content)).not.toContain("HIDDEN_PHASE_SUMMARY");
   });
 
+  describe.each([
+    ["bogus", false],
+    ["", false],
+    [null, false],
+    ["reading", true],
+    ["story", true],
+    ["auto", true],
+  ] as const)("Agent Codex reads (mode %j)", (mode, visible) => {
+    it.each([
+      ["search_codex", { query: "公開の人物" }],
+      ["get_codex_entry", { id: VISIBLE.id }],
+      ["list_codex_by_type", { type: "character" }],
+    ] as const)(
+      "%s exposes Base only for a known Phase mode",
+      async (tool, args) => {
+        usePhaseStore.setState({
+          sceneTimeIndex: {
+            ...buildSceneTimeIndex([]),
+            readingOrder: new Map([["scene-1", 0]]),
+          },
+          resolutionMode: mode as "reading",
+        });
+        h.entries = [{ ...VISIBLE, contextMode: "always" }];
+        h.phases = [
+          {
+            id: "phase-hide",
+            entryId: VISIBLE.id,
+            anchorNodeId: "scene-1",
+            label: "Private phase",
+            summaryOverride: "Private Phase summary",
+            contextModeOverride: "hidden",
+          },
+        ];
+
+        const result = await executeTool(tool, "c", args);
+        expect(JSON.stringify(result.content).includes(VISIBLE.name)).toBe(
+          visible,
+        );
+        expect(JSON.stringify(result)).not.toContain("Private Phase summary");
+      },
+    );
+  });
+
   it("起点を失った hidden Phase を飛ばし、起点を失った未知の override は閉じる（N1・N5）", async () => {
     const now = "2026-01-01T00:00:00.000Z";
     const node = (id: string, sortOrder: string) => ({

@@ -46,13 +46,13 @@ vi.mock("@/db/client", () => ({
 
 vi.mock("@/db/schema", () => ({
   treeNodes: {},
-  codexEntries: {},
+  codexEntries: { projectId: "projectId" },
   codexDetailValues: {},
   codexDetailDefinitions: {},
 }));
 
 vi.mock("drizzle-orm", () => ({
-  eq: vi.fn((_a: unknown, _b: unknown) => ({})),
+  eq: vi.fn((column: unknown, value: unknown) => ({ column, value })),
   and: vi.fn((...args: unknown[]) => args),
   inArray: vi.fn((_a: unknown, _b: unknown) => ({})),
 }));
@@ -152,8 +152,10 @@ function mockConsistencyDb(
     definitionId: string;
     value: string | null;
     name: string;
+    fieldType?: string;
   }> = [],
   sceneContent = "{}",
+  otherEntries: Array<typeof entry> = [],
 ): void {
   const sceneChain = {
     from: vi.fn().mockReturnThis(),
@@ -161,7 +163,13 @@ function mockConsistencyDb(
   };
   const entriesChain = {
     from: vi.fn().mockReturnThis(),
-    where: vi.fn().mockResolvedValue([entry]),
+    where: vi.fn(async ({ column, value }) =>
+      column === "projectId"
+        ? [entry, ...otherEntries].filter(
+            ({ projectId }) => projectId === value,
+          )
+        : [entry, ...otherEntries],
+    ),
   };
   const detailsChain = {
     from: vi.fn().mockReturnThis(),
@@ -323,6 +331,112 @@ describe("buildMultiPayload", () => {
       where: vi.fn().mockResolvedValue([]),
     };
     mockDb.select.mockReturnValue(chainMock);
+  });
+
+  it.each([
+    ["bogus", false],
+    ["", false],
+    [null, false],
+    ["reading", true],
+    ["story", true],
+    ["auto", true],
+  ] as const)(
+    "consistency exposes Base only for a known Phase mode (mode %j)",
+    async (mode, visible) => {
+      await mockWithRealPhaseResolver();
+      mockPhaseGetState.mockReturnValue({
+        sceneTimeIndex: buildSceneTimeIndex([makeNode("scene-1", "scene")]),
+        resolutionMode: mode,
+      });
+      mockListPhases.mockResolvedValue([hiddenPhase("scene-1")]);
+      mockConsistencyDb(baseCodex);
+
+      const result = await buildConsistencyPayload(
+        "proj-1",
+        "scene-1",
+        "model",
+      );
+
+      expect(result.codexPayload).toEqual(visible ? baseCodexPayload : []);
+      expect(mockComputeInputHash).toHaveBeenCalledWith(
+        expect.objectContaining({ codex: visible ? baseCodexPayload : [] }),
+      );
+    },
+  );
+
+  it("consistency omits invisible reference fields from JSON and hash input in detail order", async () => {
+    await mockWithRealPhaseResolver();
+    const details = [
+      ["Before", "text", "ordinary first"],
+      ["Hidden", "codex_reference", "ref-hidden"],
+      ["Visible", "codex_reference", "ref-visible"],
+      ["Unknown", "codex_reference", "ref-unknown"],
+      ["Absent", "codex_reference", "ref-absent"],
+      ["Foreign", "codex_reference", "ref-foreign"],
+      ["Cleared", "codex_reference", null],
+      ["After", "text", "ordinary last"],
+      ["Phase reference", "codex_reference", null],
+    ] as const;
+    const phase = {
+      ...hiddenPhase("scene-1", null),
+      contentOverride: null,
+      summaryOverride: null,
+    };
+    mockPhaseGetState.mockReturnValue({
+      sceneTimeIndex: buildSceneTimeIndex([makeNode("scene-1", "scene")]),
+      resolutionMode: "reading",
+    });
+    mockListPhases.mockResolvedValue([phase]);
+    mockListOverrides.mockResolvedValue([
+      {
+        phaseId: phase.id,
+        definitionId: "Phase reference",
+        value: "ref-phase-private",
+      },
+    ]);
+    mockConsistencyDb(
+      baseCodex,
+      details.map(([name, fieldType, value]) => ({
+        entryId: baseCodex.id,
+        definitionId: name,
+        name,
+        fieldType,
+        value,
+      })),
+      "{}",
+      [
+        { ...baseCodex, id: "ref-visible", contextMode: "mentioned" },
+        { ...baseCodex, id: "ref-hidden", contextMode: "hidden" },
+        { ...baseCodex, id: "ref-unknown", contextMode: "invalid" },
+        { ...baseCodex, id: "ref-phase-private", contextMode: "hidden" },
+        { ...baseCodex, id: "ref-foreign", projectId: "proj-2" },
+      ],
+    );
+    const result = await buildConsistencyPayload("proj-1", "scene-1", "model");
+    const hashInput = mockComputeInputHash.mock.calls[0]?.[0];
+    for (const hiddenId of [
+      "ref-hidden",
+      "ref-unknown",
+      "ref-absent",
+      "ref-foreign",
+      "ref-phase-private",
+    ]) {
+      expect(result.codexPayloadJson).not.toContain(hiddenId);
+      expect(JSON.stringify(hashInput)).not.toContain(hiddenId);
+    }
+    const expected = [
+      {
+        ...baseCodexPayload[0],
+        detail_values: [
+          { name: "Before", value: "ordinary first" },
+          { name: "Visible", value: "ref-visible" },
+          { name: "After", value: "ordinary last" },
+        ],
+      },
+    ];
+    expect(JSON.parse(result.codexPayloadJson)).toEqual(expected);
+    expect(hashInput?.codex).toEqual(expected);
+    expect(mockDb.select).toHaveBeenCalledTimes(3);
   });
 
   it("consistency は対象 scene の TemporalAnchor と store の index/mode で AI 向けに Phase 解決する（N1）", async () => {

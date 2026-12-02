@@ -10,7 +10,6 @@ import type {
 } from "@/features/codex/phaseApi";
 import type { CodexRelationRow } from "@/features/codex/codexRelationApi";
 import type {
-  PhaseResolutionMode,
   ResolvedCodexState,
   SceneTimeIndex,
   TemporalAnchor,
@@ -112,7 +111,7 @@ export interface SceneContextSourceDeps {
   listTreeNodes: (projectId: string) => TreeNodeData[];
   getTemporalResolution: (projectId: string) => {
     sceneTimeIndex: SceneTimeIndex;
-    resolutionMode: PhaseResolutionMode;
+    resolutionMode: unknown;
   };
   listPhases: (entryIds: string[]) => Promise<CodexEntryPhase[]>;
   listPhaseDetailOverrides: (

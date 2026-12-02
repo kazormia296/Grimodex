@@ -9,7 +9,6 @@ import type {
   CodexPhaseDetailOverride,
 } from "@/features/codex/phaseApi";
 import type {
-  PhaseResolutionMode,
   ResolvedCodexState,
   SceneTimeIndex,
   TemporalAnchor,
@@ -125,7 +124,7 @@ export interface NonSceneContextSourceDeps {
   ) => Promise<CodexContextEntry[]>;
   getTemporalResolution: (projectId: string) => {
     sceneTimeIndex: SceneTimeIndex;
-    resolutionMode: PhaseResolutionMode;
+    resolutionMode: unknown;
   };
   listPhases: (entryIds: string[]) => Promise<CodexEntryPhase[]>;
   listPhaseDetailOverrides: (

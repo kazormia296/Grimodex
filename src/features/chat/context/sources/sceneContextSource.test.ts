@@ -1296,6 +1296,43 @@ describe("collectSceneContext", () => {
     expect(prompt).not.toContain("Related secret body");
   });
 
+  it.each([
+    ["bogus", false],
+    ["", false],
+    [null, false],
+    ["reading", true],
+    ["story", true],
+    ["auto", true],
+  ] as const)(
+    "scene chat applies only known Phase modes (mode %j)",
+    async (mode, visible) => {
+      const alice = entry({
+        id: "phase-mode-entry",
+        name: "Phase mode entry",
+        contextMode: "always",
+      });
+      const deps = phaseDeps([
+        phase({
+          id: "phase-hide",
+          entryId: alice.id,
+          summaryOverride: "Private Phase summary",
+          contextModeOverride: "hidden",
+        }),
+      ]);
+      const result = await collectSceneContext(request({ entries: [alice] }), {
+        ...deps,
+        getTemporalResolution: (projectId) => ({
+          ...deps.getTemporalResolution(projectId),
+          resolutionMode: mode,
+        }),
+      });
+      const prompt = buildSystemPrompt(result.promptInput).prompt;
+
+      expect(prompt.includes(alice.name)).toBe(visible);
+      expect(prompt).not.toContain("Private Phase summary");
+    },
+  );
+
   it("uses the base body for an active tab with a hidden Phase (N1)", async () => {
     const alice = entry({ id: "alice", name: "Alice" });
     const result = await collectSceneContext(
