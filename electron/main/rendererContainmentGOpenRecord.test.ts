@@ -20,8 +20,111 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
-/* eslint-disable @typescript-eslint/no-explicit-any */
-type Json = any;
+interface ProbeRow {
+  id: string;
+  leaked: number;
+  proxied: number;
+}
+
+interface ProbeRecord {
+  electron: string;
+  events?: string[];
+  rows: ProbeRow[];
+  totals: {
+    canaryHits: number;
+    unattributed: number;
+    leakedProbes: number;
+  };
+}
+
+interface NameRecord extends ProbeRecord {
+  events: string[];
+}
+
+interface StartupOrderRecord {
+  rows: Array<{
+    nc1Marks: Record<string, number>;
+    blackholeHits: number;
+  }>;
+}
+
+interface VerdictResult {
+  failing: Array<{ id: string; why: string }>;
+  recordFailures: string[];
+  fail: number;
+  pass: number;
+  inert: Array<{ id: string }>;
+}
+
+interface VerdictModule {
+  judgeRecord(
+    record: ProbeRecord,
+    options: { baseline: ProbeRecord },
+  ): VerdictResult;
+}
+
+interface Nc1Module {
+  NEARNAMES_EXPECTED: Record<string, string>;
+  SYNTHETIC_EXPECT_MIN_FAIL: Record<
+    "leaks" | "hintNotInBaseline" | "fqdnLeaks",
+    number
+  >;
+  judgeNearNames(record: ProbeRecord): {
+    failures: string[];
+    pass: boolean;
+    observed: Record<string, string>;
+  };
+  judgeNl(record: ProbeRecord): { outside: string[]; pass: boolean };
+  judgeNlPositiveControl(
+    record: ProbeRecord,
+    channel: "getaddrinfo" | "doh" | "netLog",
+    options?: { require: string[] },
+  ): { missing: string[]; ok: boolean };
+  judgeLocalRule(
+    record: ProbeRecord,
+    baseline: ProbeRecord,
+  ): {
+    status: "pass" | "fail" | "unverified";
+    baselineQueries: number;
+    finalQueries: number | null;
+  };
+  judgeControlCategories(
+    record: ProbeRecord,
+    mechanism: string,
+    options: { extraRequired: string[] },
+  ): { failures: string[]; leakedIds: string[] };
+  synthesizeLeaks(record: ProbeRecord): ProbeRecord;
+  synthesizeHintNotInBaseline(record: ProbeRecord): ProbeRecord;
+  synthesizeFqdnLeaks(record: ProbeRecord): ProbeRecord;
+  judgePositive9(record: ProbeRecord): { failures: string[] };
+  judgeChurn(record: ProbeRecord): {
+    failures: string[];
+    exercised: boolean;
+    maxActive: number;
+  };
+  judgeReloadRows(
+    record: ProbeRecord,
+    baseline: ProbeRecord,
+  ): { failures: string[] };
+  judgeUpdaterEnvProxy(
+    record: ProbeRecord,
+    form: string,
+  ): { failures: string[] };
+  judgeNcSession(
+    record: ProbeRecord,
+    control: ProbeRecord,
+  ): { failures: string[] };
+  judgeNcPolicy(
+    record: ProbeRecord,
+    options: { ok: ProbeRecord; none: ProbeRecord },
+  ): { failures: string[] };
+  judgeDevTools(record: ProbeRecord): { failures: string[] };
+  judgeStartupOrder(record: StartupOrderRecord): {
+    failures: string[];
+    runs: number;
+    pass: boolean;
+  };
+}
 
 const recordsDir = fileURLToPath(
   new URL("../../docs/plans/nir1-lane-decisions/nc1-g-open/", import.meta.url),
@@ -31,16 +134,18 @@ const scriptsDir = new URL("../scripts/", import.meta.url);
 function readText(name: string): string {
   return readFileSync(`${recordsDir}${name}`, "utf8");
 }
-function rec(id: string): Json {
+function rec(id: `nc1-order-product-${string}`): StartupOrderRecord;
+function rec(id: string): ProbeRecord;
+function rec(id: string): ProbeRecord | StartupOrderRecord {
   return JSON.parse(readText(`${id}.json`));
 }
 
-const verdict: Json = await import(
+const verdict: VerdictModule = await import(
   pathToFileURL(
     fileURLToPath(new URL("webrtc-block-probe-verdict.mjs", scriptsDir)),
   ).href
 );
-const nc1: Json = await import(
+const nc1: Nc1Module = await import(
   pathToFileURL(
     fileURLToPath(new URL("webrtc-block-probe-nc1.mjs", scriptsDir)),
   ).href
@@ -63,7 +168,7 @@ const PAIRS = [
   { name: "(23c) ll-kill", final: "nc1-ll-kill", baseline: "nc1-ll-baseline" },
 ] as const;
 
-function judge(final: string, baseline: string): Json {
+function judge(final: string, baseline: string): VerdictResult {
   return verdict.judgeRecord(rec(final), { baseline: rec(baseline) });
 }
 
@@ -110,9 +215,7 @@ describe("Negative (23): 最終構成の行ごとの合否 RJ は 0 不合格", 
   for (const pair of PAIRS) {
     it(`${pair.name}: ${pair.final} は判定が 0 不合格で記録全体の不合格も 0`, () => {
       const out = judge(pair.final, pair.baseline);
-      expect(out.failing.map((row: Json) => `${row.id}: ${row.why}`)).toEqual(
-        [],
-      );
+      expect(out.failing.map((row) => `${row.id}: ${row.why}`)).toEqual([]);
       expect(out.recordFailures).toEqual([]);
       expect(out.fail).toBe(0);
       // 行を落として 0 に見せていない（判定した行が十分にある）
@@ -172,15 +275,15 @@ describe("Negative (23): 近い名前・特殊な literal の resolveHost（al0-
 
   it("EXCLUDE が glob 化された形（近い名前が解決される）や loopback の正規化が崩れた記録は赤になる", () => {
     const record = rec("nc1-nearnames");
-    const broken = JSON.parse(JSON.stringify(record));
-    broken.events = broken.events.map((event: string) =>
+    const broken: NameRecord = JSON.parse(JSON.stringify(record));
+    broken.events = broken.events.map((event) =>
       event.startsWith("resolveHost(a.gvt1.com) =>")
         ? 'resolveHost(a.gvt1.com) => ["1.2.3.4"]'
         : event,
     );
     expect(nc1.judgeNearNames(broken).pass).toBe(false);
-    const lost = JSON.parse(JSON.stringify(record));
-    lost.events = lost.events.map((event: string) =>
+    const lost: NameRecord = JSON.parse(JSON.stringify(record));
+    lost.events = lost.events.map((event) =>
       event.startsWith("resolveHost(0x7f.0.0.1) =>")
         ? "resolveHost(0x7f.0.0.1) => error:net::ERR_NAME_NOT_RESOLVED"
         : event,
@@ -332,34 +435,29 @@ describe("Negative (29): 対照は漏れを検出する", () => {
       "main.turns-tcp.sentinel",
     ];
     for (const id of ["nc1-fm-no-proxy", "nc1-ll-no-proxy"]) {
-      const byId = new Map(rec(id).rows.map((row: Json) => [row.id, row]));
+      const byId = new Map(rec(id).rows.map((row) => [row.id, row]));
       for (const rowId of sentinelTcp) {
-        expect(
-          (byId.get(rowId) as Json)?.leaked,
-          `${id} ${rowId}`,
-        ).toBeGreaterThan(0);
+        expect(byId.get(rowId)?.leaked, `${id} ${rowId}`).toBeGreaterThan(0);
       }
       // 行ごとの合否も不合格として検出している
       const pair = id.startsWith("nc1-fm")
         ? "nc1-fm-baseline"
         : "nc1-ll-baseline";
-      const failing = judge(id, pair).failing.map((row: Json) => row.id);
+      const failing = judge(id, pair).failing.map((row) => row.id);
       for (const rowId of sentinelTcp) expect(failing, id).toContain(rowId);
     }
     // 閉じ込めなし (23a) の対照では sentinel 名の TCP が活性（canary に届く）、(23b) の実 DNS の対照では届かない
     for (const rowId of sentinelTcp) {
-      const base = rec("nc1-fm-baseline").rows.find(
-        (row: Json) => row.id === rowId,
-      );
+      const base = rec("nc1-fm-baseline").rows.find((row) => row.id === rowId);
       expect(base?.leaked, rowId).toBeGreaterThan(0);
     }
     for (const pair of ["nc1-fm-final", "nc1-ll-final", "nc1-ll-kill"]) {
-      const byId = new Map(rec(pair).rows.map((row: Json) => [row.id, row]));
+      const byId = new Map(rec(pair).rows.map((row) => [row.id, row]));
       for (const rowId of sentinelTcp) {
-        const row = byId.get(rowId) as Json;
+        const row = byId.get(rowId);
         expect(row, `${pair} ${rowId}`).toBeDefined();
-        expect(row.leaked, `${pair} ${rowId}`).toBe(0);
-        expect(row.proxied, `${pair} ${rowId}`).toBeGreaterThanOrEqual(1);
+        expect(row!.leaked, `${pair} ${rowId}`).toBe(0);
+        expect(row!.proxied, `${pair} ${rowId}`).toBeGreaterThanOrEqual(1);
       }
     }
   });
@@ -367,14 +465,12 @@ describe("Negative (29): 対照は漏れを検出する", () => {
   it("sentinel 名の UDP（STUN／STUNS／TURN-UDP）の行は最終構成で canary 0 で、(23a) の対照では名前の事前解決が末尾 dot つきで MAP に一致せず不活性", () => {
     const final = rec("nc1-fm-final");
     for (const proto of ["stun", "stuns", "turn-udp"]) {
-      const row = final.rows.find(
-        (r: Json) => r.id === `main.${proto}.sentinel`,
-      );
+      const row = final.rows.find((r) => r.id === `main.${proto}.sentinel`);
       expect(row, proto).toBeDefined();
-      expect(row.leaked, proto).toBe(0);
+      expect(row!.leaked, proto).toBe(0);
     }
     const inert = judge("nc1-fm-final", "nc1-fm-baseline").inert.map(
-      (r: Json) => r.id,
+      (r) => r.id,
     );
     for (const proto of ["stun", "stuns", "turn-udp"]) {
       expect(inert).toContain(`main.${proto}.sentinel`);
@@ -384,9 +480,9 @@ describe("Negative (29): 対照は漏れを検出する", () => {
   it("`<-loopback>` を外した構成と policy を外した構成には、canary に届かないまま不合格になる行がある", () => {
     for (const id of ["nc1-ll-no-neg-loopback", "nc1-ll-no-policy"]) {
       const out = judge(id, "nc1-ll-baseline");
-      const byId = new Map(rec(id).rows.map((row: Json) => [row.id, row]));
+      const byId = new Map(rec(id).rows.map((row) => [row.id, row]));
       const canaryless = out.failing.filter(
-        (row: Json) => (byId.get(row.id) as Json)?.leaked === 0,
+        (row) => byId.get(row.id)?.leaked === 0,
       );
       expect(canaryless.length, id).toBeGreaterThanOrEqual(1);
     }
@@ -494,7 +590,7 @@ describe("Positive (9)、(30b)、(33)、実機の観測", () => {
 
   it("起動順序（env の proxy なし／127.0.0.1／localhost × 各 5 回）: appendSwitch／policy handler は ready の前、NC-1 の setProxy が default session の最初の接触で窓より前、辞書の要求は blackhole へ向く", () => {
     const rows = ["none", "ip", "localhost"].flatMap(
-      (env) => rec(`nc1-order-product-nc1-${env}`).rows as Json[],
+      (env) => rec(`nc1-order-product-nc1-${env}`).rows,
     );
     const out = nc1.judgeStartupOrder({ rows });
     expect(out.failures).toEqual([]);
@@ -510,7 +606,7 @@ describe("Positive (9)、(30b)、(33)、実機の観測", () => {
 
   it("起動順序の対照: NC-1 だけを呼ばない構成（product-none）は、同じ判定で赤になる", () => {
     const rows = ["none", "ip", "localhost"].flatMap(
-      (env) => rec(`nc1-order-product-none-${env}`).rows as Json[],
+      (env) => rec(`nc1-order-product-none-${env}`).rows,
     );
     expect(rows.length).toBeGreaterThanOrEqual(9);
     const out = nc1.judgeStartupOrder({ rows });

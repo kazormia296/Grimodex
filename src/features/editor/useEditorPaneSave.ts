@@ -500,6 +500,7 @@ export function useEditorPaneSave({
       binding: Parameters<typeof mutationGate.advancePeerSave>[0],
       persistedContent?: object,
       context?: PersistedPeerContext,
+      bodylessFrom?: number,
     ) => {
       if (!inputProjectionReadyRef.current) return;
       const currentBinding = mutationGate.captureSave()?.binding;
@@ -526,6 +527,16 @@ export function useEditorPaneSave({
             editor: currentEditor,
           }),
       });
+      // 本文を運ばない保存は本文を変えていない。保存前の版が自分の版なら、未保存でも
+      // 版だけを引き継ぐ（本文、未保存の印、予約は変えない）。引き継がないと、以後の
+      // 保存が拒まれ続ける。
+      if (
+        disposition === "ignore" &&
+        bodylessFrom !== undefined &&
+        currentBinding?.loadedVersion === bodylessFrom
+      ) {
+        mutationGate.advancePeerSave(binding);
+      }
       if (disposition === "ignore") return;
       if (disposition === "defer" && currentEditor) {
         deferredInlineAiPeerWrite = {

@@ -69,12 +69,10 @@ const ADDON = path.join(
   "grimodex-node.node",
 );
 const require = createRequire(import.meta.url);
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type NativeBackendInstance = NapiBackendLike & Record<string, any>;
 const { Backend: NativeBackend } = require(ADDON) as {
-  Backend: new (appData: string) => NativeBackendInstance;
+  Backend: new (appData: string) => NapiBackendLike;
 };
-const backends: NativeBackendInstance[] = [];
+const backends: NapiBackendLike[] = [];
 const roots: string[] = [];
 
 afterAll(async () => {

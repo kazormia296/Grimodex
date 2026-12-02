@@ -1,0 +1,439 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
+import { createAgentRunNotifier } from "./agentRunNotifier";
+
+type Deps = Parameters<typeof createAgentRunNotifier>[0];
+type Status = Awaited<ReturnType<Deps["notify"]>>;
+
+const identity = {
+  operationId: "op-1",
+  projectId: "project",
+  chatSessionId: "session",
+  userMessageId: "user",
+  assistantMessageId: "assistant",
+};
+const scope = {
+  operationId: identity.operationId,
+  projectId: identity.projectId,
+  expectedWorkspacePath: "/workspace",
+};
+
+function setup(enabled = true) {
+  const notify = vi.fn<Deps["notify"]>().mockResolvedValue("recorded");
+  const workspacePath = vi.fn(() => scope.expectedWorkspacePath);
+  const { forTurn } = createAgentRunNotifier({
+    enabled,
+    notify,
+    workspacePath,
+    waitMs: { start: 20, terminal: 30 },
+  });
+  return { forTurn, turn: forTurn(identity), notify, workspacePath };
+}
+
+function heldReply() {
+  let resolve!: (value: Status) => void;
+  const promise = new Promise<Status>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function events(notify: ReturnType<typeof setup>["notify"]) {
+  return notify.mock.calls.map(([request]) => request.event);
+}
+
+afterEach(() => vi.useRealTimers());
+
+describe("createAgentRunNotifier", () => {
+  it("is inert with the production flag closed", async () => {
+    expect(AGENT_RUN_NOTIFY_ENABLED).toBe(false);
+    const { turn, notify, workspacePath } = setup(AGENT_RUN_NOTIFY_ENABLED);
+
+    await expect(turn.start()).resolves.toBeUndefined();
+    await expect(turn.finalizing("completed")).resolves.toBeUndefined();
+    await expect(turn.finalized()).resolves.toBeUndefined();
+    await expect(turn.closed("provider_error")).resolves.toBeUndefined();
+    expect(turn.recorded()).toBe(false);
+    expect(notify).not.toHaveBeenCalled();
+    expect(workspacePath).not.toHaveBeenCalled();
+  });
+
+  it("sends start, finalizing and finalized with only their wire fields", async () => {
+    const { turn, notify, workspacePath } = setup();
+    expect(turn.recorded()).toBe(false);
+    await turn.start();
+    expect(turn.recorded()).toBe(true);
+    workspacePath.mockReturnValue("/next-workspace");
+    await turn.finalizing("completed");
+    await turn.finalized();
+
+    expect(notify.mock.calls).toEqual([
+      [{ ...identity, ...scope, event: "start" }],
+      [
+        {
+          ...scope,
+          event: "finalizing",
+          assistantMessageId: identity.assistantMessageId,
+          word: "completed",
+        },
+      ],
+      [{ ...scope, event: "finalized" }],
+    ]);
+  });
+
+  it("sends start and closed, including only the supplied overrides on start", async () => {
+    const { forTurn, notify } = setup();
+    const turn = forTurn({
+      ...identity,
+      provider: "provider",
+      model: null,
+      endpointId: "endpoint",
+    });
+    await turn.start();
+    await turn.closed("provider_error");
+
+    expect(notify.mock.calls).toEqual([
+      [
+        {
+          ...identity,
+          ...scope,
+          event: "start",
+          provider: "provider",
+          endpointId: "endpoint",
+        },
+      ],
+      [{ ...scope, event: "closed", word: "provider_error" }],
+    ]);
+  });
+
+  it.each<Status>([
+    "not_recording",
+    "unrecorded",
+    "refused",
+    "invalid",
+    "interrupted",
+  ])("suppresses all terminals after start returns %s", async (status) => {
+    const { turn, notify } = setup();
+    notify.mockResolvedValueOnce(status);
+    await turn.start();
+    await turn.finalizing("completed");
+    await turn.finalized();
+    await turn.closed("provider_error");
+
+    expect(turn.recorded()).toBe(false);
+    expect(events(notify)).toEqual(["start"]);
+  });
+
+  it.each([
+    ["error", "error"],
+    ["unexpected", "unexpected" as Status],
+  ] as const)(
+    "attempts each terminal once after an unknown start (%s)",
+    async (_, status) => {
+      const { turn, notify } = setup();
+      notify.mockResolvedValueOnce(status);
+      await turn.start();
+      expect(turn.recorded()).toBe(false);
+      await turn.finalizing("completed");
+      await turn.finalized();
+      await turn.closed("provider_error");
+      await turn.closed("provider_error");
+      expect(events(notify)).toEqual([
+        "start",
+        "finalizing",
+        "finalized",
+        "closed",
+      ]);
+    },
+  );
+
+  it.each<Status>(["interrupted", "unrecorded"])(
+    "suppresses later terminals after finalizing returns %s",
+    async (status) => {
+      const { turn, notify } = setup();
+      notify.mockResolvedValueOnce("recorded").mockResolvedValueOnce(status);
+      await turn.start();
+      await Promise.all([
+        turn.finalizing("completed"),
+        turn.finalized(),
+        turn.closed("provider_error"),
+      ]);
+      expect(events(notify)).toEqual(["start", "finalizing"]);
+    },
+  );
+
+  it("bounds the start and terminal waits even when IPC stays pending", async () => {
+    vi.useFakeTimers();
+    const { turn, notify } = setup();
+    const startReply = heldReply();
+    const terminalReply = heldReply();
+    notify
+      .mockReturnValueOnce(startReply.promise)
+      .mockReturnValueOnce(terminalReply.promise);
+
+    const onStart = vi.fn();
+    const started = turn.start().then(onStart);
+    await vi.advanceTimersByTimeAsync(19);
+    expect(onStart).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onStart).toHaveBeenCalledOnce();
+    await started;
+    expect(turn.recorded()).toBe(false);
+
+    const onClosed = vi.fn();
+    const closed = turn.closed("timeout").then(onClosed);
+    await vi.advanceTimersByTimeAsync(29);
+    expect(onClosed).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onClosed).toHaveBeenCalledOnce();
+    await closed;
+    expect(events(notify)).toEqual(["start", "closed"]);
+
+    startReply.resolve("recorded");
+    terminalReply.resolve("recorded");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(turn.recorded()).toBe(false);
+  });
+
+  it("absorbs synchronous and asynchronous notification exceptions", async () => {
+    const { turn, notify } = setup();
+    notify
+      .mockImplementationOnce(() => {
+        throw new Error("synchronous");
+      })
+      .mockRejectedValueOnce(new Error("asynchronous"));
+    await expect(turn.start()).resolves.toBeUndefined();
+    await expect(turn.finalizing("completed")).resolves.toBeUndefined();
+    await expect(turn.finalized()).resolves.toBeUndefined();
+    expect(events(notify)).toEqual(["start", "finalizing", "finalized"]);
+  });
+
+  it("coalesces duplicate events and ignores terminals called before start", async () => {
+    const { turn, notify } = setup();
+    await turn.finalizing("completed");
+    await turn.finalized();
+    await turn.closed("provider_error");
+    expect(notify).not.toHaveBeenCalled();
+
+    await Promise.all([turn.start(), turn.start()]);
+    await turn.finalized();
+    expect(events(notify)).toEqual(["start"]);
+    await Promise.all([
+      turn.finalizing("completed"),
+      turn.finalizing("completed"),
+      turn.finalized(),
+      turn.finalized(),
+      turn.closed("provider_error"),
+      turn.closed("provider_error"),
+    ]);
+    expect(events(notify)).toEqual([
+      "start",
+      "finalizing",
+      "finalized",
+      "closed",
+    ]);
+  });
+
+  it("validates the actual wire before sending terminal words", async () => {
+    const { turn, notify } = setup();
+    await turn.start();
+
+    // @ts-expect-error Exercise the runtime wire check behind the narrowed type.
+    await turn.finalizing("provider_error");
+    await turn.finalized();
+    // @ts-expect-error Exercise the runtime wire check with an unknown word.
+    await turn.closed("invented");
+    expect(events(notify)).toEqual(["start"]);
+  });
+
+  it("serializes turns in the same session while another session proceeds", async () => {
+    vi.useFakeTimers();
+    const { turn, forTurn, notify } = setup();
+    await turn.start();
+    const reply = heldReply();
+    notify.mockImplementation(async (request) =>
+      request.event === "closed" ? reply.promise : "recorded",
+    );
+    const closed = turn.closed("timeout");
+    const next = forTurn({ ...identity, operationId: "op-2" }).start();
+    const other = forTurn({
+      ...identity,
+      chatSessionId: "other-session",
+      operationId: "op-other",
+    }).start();
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(
+      notify.mock.calls.map(([request]) => request.operationId).sort(),
+    ).toEqual(["op-1", "op-1", "op-other"]);
+    reply.resolve("recorded");
+    await Promise.all([closed, next, other]);
+    expect(notify.mock.lastCall?.[0]).toMatchObject({
+      event: "start",
+      operationId: "op-2",
+    });
+  });
+
+  it.each(["error", "timeout"] as const)(
+    "keeps an unknown terminal until a retry returns a status (%s)",
+    async (outcome) => {
+      vi.useFakeTimers();
+      const { turn, forTurn, notify, workspacePath } = setup();
+      const reply = heldReply();
+      await turn.start();
+      if (outcome === "error") {
+        notify.mockResolvedValueOnce("error");
+      } else {
+        notify.mockReturnValueOnce(reply.promise);
+      }
+      const closed = turn.closed("timeout");
+      await vi.advanceTimersByTimeAsync(30);
+      await closed;
+
+      notify.mockResolvedValueOnce("error");
+      workspacePath.mockReturnValue("/next-workspace");
+      await forTurn({ ...identity, operationId: "op-2" }).start();
+      const terminal = notify.mock.calls[1]?.[0];
+      expect(terminal).toMatchObject({ expectedWorkspacePath: "/workspace" });
+      expect(notify.mock.calls[2]?.[0]).toEqual(terminal);
+      expect(notify.mock.calls[3]?.[0]).toMatchObject({
+        event: "start",
+        expectedWorkspacePath: "/next-workspace",
+      });
+      await forTurn({ ...identity, operationId: "op-3" }).start();
+      expect(notify.mock.calls[4]?.[0]).toEqual(terminal);
+      await forTurn({ ...identity, operationId: "op-4" }).start();
+      expect(events(notify)).toEqual([
+        "start",
+        "closed",
+        "closed",
+        "start",
+        "closed",
+        "start",
+        "start",
+      ]);
+      reply.resolve("recorded");
+    },
+  );
+
+  it.each([
+    ["recorded", 30],
+    ["unrecorded", 20],
+  ] as const)(
+    "replays finalizing and queued finalized in order before start (%s)",
+    async (status, replyAt) => {
+      vi.useFakeTimers();
+      const { turn, forTurn, notify } = setup();
+      const first = heldReply();
+      const replay = heldReply();
+      await turn.start();
+      notify
+        .mockReturnValueOnce(first.promise)
+        .mockReturnValueOnce(replay.promise);
+      const finalizing = turn.finalizing("completed");
+      const finalized = turn.finalized();
+      await vi.advanceTimersByTimeAsync(0);
+      const next = forTurn({ ...identity, operationId: "op-2" }).start();
+
+      await vi.advanceTimersByTimeAsync(replyAt);
+      expect(events(notify)).toEqual(["start", "finalizing", "finalizing"]);
+      replay.resolve(status);
+      await vi.advanceTimersByTimeAsync(30 - replyAt);
+      await Promise.all([finalizing, finalized, next]);
+      await forTurn({ ...identity, operationId: "op-3" }).start();
+      expect(
+        notify.mock.calls.map(([request]) => [
+          request.operationId,
+          request.event,
+        ]),
+      ).toEqual([
+        ["op-1", "start"],
+        ["op-1", "finalizing"],
+        ["op-1", "finalizing"],
+        ["op-1", "finalized"],
+        ["op-2", "start"],
+        ["op-3", "start"],
+      ]);
+      first.resolve("recorded");
+    },
+  );
+
+  it.each(["forTurn", "start", "terminal"] as const)(
+    "expires retained terminals and removes their empty session on %s",
+    async (entry) => {
+      vi.useFakeTimers();
+      const { turn, forTurn, notify } = setup();
+      const other = { ...identity, chatSessionId: "other-session" };
+      const otherTurn = forTurn(other);
+      await turn.start();
+      notify.mockResolvedValueOnce("error");
+      await turn.closed("timeout");
+      await vi.advanceTimersByTimeAsync(5 * 60_000 - 1);
+
+      const deleteSession = vi.spyOn(Map.prototype, "delete");
+      try {
+        forTurn(other);
+        expect(deleteSession).not.toHaveBeenCalledWith(identity.chatSessionId);
+        await vi.advanceTimersByTimeAsync(2);
+        if (entry === "forTurn") forTurn(other);
+        if (entry === "start") await otherTurn.start();
+        if (entry === "terminal") await turn.closed("timeout");
+        expect(deleteSession).toHaveBeenCalledWith(identity.chatSessionId);
+      } finally {
+        deleteSession.mockRestore();
+      }
+
+      await forTurn({ ...identity, operationId: "op-2" }).start();
+      expect(
+        notify.mock.calls.filter(([request]) => request.event === "closed"),
+      ).toHaveLength(1);
+    },
+  );
+
+  it("suppresses terminals when start is refused after the caller wait ends", async () => {
+    vi.useFakeTimers();
+    const { turn, forTurn, notify } = setup();
+    const replay = heldReply();
+    await turn.start();
+    notify.mockResolvedValueOnce("error");
+    await turn.closed("timeout");
+    notify.mockReturnValueOnce(replay.promise).mockResolvedValueOnce("refused");
+    const nextTurn = forTurn({ ...identity, operationId: "op-2" });
+    const started = nextTurn.start();
+    await vi.advanceTimersByTimeAsync(20);
+    await started;
+    replay.resolve("recorded");
+    await nextTurn.finalizing("completed");
+    expect(events(notify)).toEqual(["start", "closed", "closed", "start"]);
+    expect(nextTurn.recorded()).toBe(false);
+  });
+
+  it("bounds both the predecessor wait and the retry before dispatching the next start", async () => {
+    vi.useFakeTimers();
+    const { turn, forTurn, notify } = setup();
+    await turn.start();
+    const reply = heldReply();
+    const retry = heldReply();
+    notify
+      .mockReturnValueOnce(reply.promise)
+      .mockReturnValueOnce(retry.promise);
+    const closed = turn.closed("timeout");
+    await vi.advanceTimersByTimeAsync(0);
+    const onNext = vi.fn();
+    const next = forTurn({ ...identity, operationId: "op-2" })
+      .start()
+      .then(onNext);
+
+    await vi.advanceTimersByTimeAsync(19);
+    expect(events(notify)).toEqual(["start", "closed"]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onNext).toHaveBeenCalledOnce();
+    await next;
+    expect(events(notify)).toEqual(["start", "closed", "closed"]);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(events(notify)).toEqual(["start", "closed", "closed", "start"]);
+    await closed;
+    reply.resolve("recorded");
+    retry.resolve("recorded");
+  });
+});

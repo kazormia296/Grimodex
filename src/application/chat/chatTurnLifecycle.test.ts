@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AiSettings } from "@/features/chat/types";
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
+import {
+  createTurnControl,
+  createTurnRequest,
+} from "@/features/chat/turn/turnCoordinator";
 import { createChatTurnLifecycle } from "./chatTurnLifecycle";
+import { createChatTurnRuntime } from "./chatTurnRuntime";
 
 vi.mock("@/lib/tauri", () => ({
   cancelCurrentChatInput: vi.fn(),
@@ -10,17 +15,41 @@ vi.mock("@/lib/tauri", () => ({
   retireCurrentChatInput: vi.fn(),
 }));
 
-function lifecycle() {
+function lifecycle(turnRuntime = {}) {
   return createChatTurnLifecycle({
     set: vi.fn(),
-    get: vi.fn(),
-    turnRuntime: {},
+    get: () => ({ _cancelPendingUserQuestion: vi.fn() }),
+    turnRuntime,
     isCapturedWorkspaceCurrent: vi.fn(),
     getCurrentProjectId: vi.fn(),
     codexAppApi: {},
     debugLog: vi.fn(),
     errorDetail: vi.fn(),
   } as unknown as Parameters<typeof createChatTurnLifecycle>[0]);
+}
+
+function activeAgentTurn() {
+  const runtime = createChatTurnRuntime();
+  const control = createTurnControl({
+    request: createTurnRequest({
+      requestId: "turn-1",
+      workspace: null,
+      projectId: "project-1",
+      sceneId: "scene-1",
+      sessionId: "session-1",
+      scope: "scene",
+      scopeAnchorId: null,
+      routeAuthorityKey: null,
+    }),
+    surface: "agent",
+    transport: "http",
+    userMessageId: "user-1",
+    assistantMessageId: "assistant-1",
+  });
+  expect(runtime.coordinator.claim(control)).toBe(true);
+  control.transportStarted = true;
+  expect(runtime.coordinator.transition(control, "agent-running")).toBe(true);
+  return { control, runtime, ...lifecycle(runtime) };
 }
 
 function eligibilityInput(baseUrl: string) {
@@ -101,5 +130,45 @@ describe("captureRouteIsEligible", () => {
         false,
       );
     }
+  });
+});
+
+describe("stopGeneration", () => {
+  it("records project_switch before abort and keeps it on a second stop", () => {
+    const { control, runtime, stopGeneration } = activeAgentTurn();
+    const causeAtAbort = vi.fn();
+    control.abortController.signal.addEventListener("abort", () => {
+      causeAtAbort(control.stopCause);
+    });
+
+    stopGeneration("project_switch");
+    expect(causeAtAbort).toHaveBeenCalledExactlyOnceWith("project_switch");
+    expect(control.stopCause).toBe("project_switch");
+
+    expect(runtime.coordinator.current()).toBe(control);
+    stopGeneration("window_close");
+    expect(control.stopCause).toBe("project_switch");
+  });
+
+  it("does not record a stop cause for an already aborted turn", () => {
+    const { control, runtime, stopGeneration } = activeAgentTurn();
+    expect(runtime.coordinator.abort(control)).toBe(true);
+    expect(runtime.coordinator.current()).toBe(control);
+
+    stopGeneration("project_switch");
+
+    expect(control.stopCause).toBeUndefined();
+  });
+
+  it.each([
+    ["missing cause", undefined],
+    ["click event", new Event("click")],
+    ["non-renderer stop word", "completed"],
+  ] as const)("defaults to author_stop for a %s", (_label, input) => {
+    const { control, stopGeneration } = activeAgentTurn();
+
+    stopGeneration(input as never);
+
+    expect(control.stopCause).toBe("author_stop");
   });
 });

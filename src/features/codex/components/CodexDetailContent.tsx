@@ -316,12 +316,13 @@ export function CodexDetailContent({
   }, [documentKey]);
 
   const enqueueVersionedWrite = useCallback(
-    (writer: VersionedWriter) => {
+    (writer: VersionedWriter, writesBody: boolean) => {
       queuedWritesRef.current += 1;
       const saveGeneration = editGenerationRef.current;
+      let baseVersion = loadedVersionRef.current;
       const run = writeTailRef.current
         .catch(() => {})
-        .then(() => writer(loadedVersionRef.current))
+        .then(() => writer((baseVersion = loadedVersionRef.current)))
         .then(
           (outcome) => {
             queuedWritesRef.current -= 1;
@@ -336,6 +337,9 @@ export function CodexDetailContent({
                   phaseId: null,
                   loadedVersion: outcome.version,
                 },
+                undefined,
+                undefined,
+                writesBody ? undefined : baseVersion,
               );
               if (
                 queuedWritesRef.current === 0 &&
@@ -480,7 +484,7 @@ export function CodexDetailContent({
             // （store の早期 return、例外）の release の owner はここと下の finally。
             capture?.release();
           }
-        });
+        }, data.content !== undefined);
         if (!outcome.persisted) {
           throw new AlreadyNotifiedSaveError(
             `codex text save not persisted: ${entry.id}`,
@@ -503,6 +507,12 @@ export function CodexDetailContent({
         ...patch,
       };
       markDirty();
+      // 名前の保存は中央の版を引き継がない。改名の波及の前の保存は詳細欄の本文欄に
+      // 届かないので、中央が保存できて適用まで通ると、詳細欄の未保存の本文が上書き
+      // されうる。名前を除いても、要約の保存をはさむと同じ順に届く：要約の保存で中央が
+      // 版を引き継ぎ、改名の前に中央が保存できると、適用まで通る。
+      const writesBody =
+        patch.content !== undefined || patch.name !== undefined;
       const write = enqueueVersionedWrite(async (baseVersion) => {
         const outcome = await update(entry.id, patch, { baseVersion });
         if (outcome.persisted) {
@@ -515,7 +525,7 @@ export function CodexDetailContent({
           pendingStructuralPatchRef.current = pending;
         }
         return outcome;
-      });
+      }, writesBody);
       return trackPendingEditorWrite(write);
     },
     [enqueueVersionedWrite, entry.id, markDirty, update],

@@ -358,22 +358,24 @@ pub fn find_scene_by_title(
         .context("find_scene_by_title query failed")
 }
 
-/// Codex の読み出しは、作者が AI に秘匿と印した（`context_mode = 'hidden'`）entry を
-/// 返さない。判定は get_writing_context（tools/context.rs の `collect_codex_layer`）と同じ
-/// base 値で、一覧・名前検索・タグ検索・全文検索・関連・子の列挙のすべてに掛ける。
-/// id 指定の取得（`get_codex_entry_full`）は存在しない id と同じ「not found」にする。
+/// 一覧・名前検索・タグ検索・全文検索・関連・子の列挙では、base またはいずれかの
+/// Phase が hidden／不明値の entry を除く。id 指定の取得では base hidden を
+/// 存在しない id と同じ「not found」にする。
 pub fn list_codex_entries(
     conn: &Connection,
     project_id: &str,
     filter: &CodexFilter,
 ) -> Result<Vec<CodexEntrySummary>> {
-    let mut sql = String::from(
-        "SELECT e.id, e.project_id, e.parent_id, COALESCE(ct.slug, e.type) as type_slug,
-                e.name, e.aliases, e.summary, e.tags_cache, e.context_mode,
+    let parent_visible = codex_visible_without_scene_for("parent");
+    let mut sql = format!(
+        "SELECT e.id, e.project_id, parent.id AS parent_id,
+                COALESCE(ct.slug, e.type) as type_slug, e.name, e.aliases,
+                e.summary, e.tags_cache, e.context_mode,
                 e.created_at, e.updated_at, e.version
          FROM codex_entries e
          LEFT JOIN codex_types ct ON ct.project_id = e.project_id AND ct.slug = e.type
-         WHERE e.project_id = ?1 AND e.context_mode != 'hidden'",
+         LEFT JOIN codex_entries parent ON parent.id = e.parent_id AND {parent_visible}
+         WHERE e.project_id = ?1 AND {CODEX_VISIBLE_WITHOUT_SCENE}"
     );
     if filter.type_slug.is_some() {
         sql.push_str(" AND e.type = ?2");
@@ -426,23 +428,47 @@ fn map_codex_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodexEntrySumm
     })
 }
 
+pub fn codex_entry_is_base_hidden(
+    conn: &Connection,
+    project_id: &str,
+    entry_id: &str,
+) -> Result<bool> {
+    // 許可値の allowlist の否定（hidden と不明な値の両方が閉じる。`CODEX_BASE_VISIBLE` と対）。
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS (
+                 SELECT 1 FROM codex_entries e
+                 WHERE e.id = ?1 AND e.project_id = ?2 AND NOT COALESCE({CODEX_BASE_VISIBLE}, 0)
+             )"
+        ),
+        params![entry_id, project_id],
+        |row| row.get(0),
+    )
+    .context("codex_entry_is_base_hidden query failed")
+}
+
 pub fn get_codex_entry_full(
     conn: &Connection,
     project_id: &str,
     entry_id: &str,
 ) -> Result<CodexEntryFull> {
+    let parent_visible = codex_visible_without_scene_for("parent");
     // Main entry。`e.project_id` でスコープしないと、別プロジェクトの entry_id を
     // 渡すだけでクロスプロジェクト読み取りができてしまう。ここで早期 return する
     // ため、後続の detail_values/phases/tags サブクエリもまとめてゲートされる。
     let summary = conn
         .query_row(
-            "SELECT e.id, e.project_id, e.parent_id, COALESCE(ct.slug, e.type) as type_slug,
-                    e.name, e.aliases, e.summary, e.tags_cache, e.context_mode,
-                    e.created_at, e.updated_at, e.content, e.notes, e.icon,
-                    e.children_budget, e.source_chat_message_id, e.version
-             FROM codex_entries e
-             LEFT JOIN codex_types ct ON ct.project_id = e.project_id AND ct.slug = e.type
-             WHERE e.id = ?1 AND e.project_id = ?2 AND e.context_mode != 'hidden'",
+            &format!(
+                "SELECT e.id, e.project_id, parent.id AS parent_id,
+                        COALESCE(ct.slug, e.type) as type_slug, e.name, e.aliases,
+                        e.summary, e.tags_cache, e.context_mode, e.created_at, e.updated_at,
+                        e.content, e.notes, e.icon, e.children_budget, e.source_chat_message_id,
+                        e.version
+                 FROM codex_entries e
+                 LEFT JOIN codex_types ct ON ct.project_id = e.project_id AND ct.slug = e.type
+                 LEFT JOIN codex_entries parent ON parent.id = e.parent_id AND {parent_visible}
+                 WHERE e.id = ?1 AND e.project_id = ?2 AND {CODEX_BASE_VISIBLE}"
+            ),
             params![entry_id, project_id],
             |row| {
                 Ok((
@@ -473,16 +499,26 @@ pub fn get_codex_entry_full(
     let (base_summary, content, notes, icon, children_budget, source_chat_message_id) = summary;
 
     // Detail values — チャット注入/アプリ内 Agent ツールと同じく
-    // include_in_context=1 のみ公開する
-    let mut stmt = conn.prepare(
+    // include_in_context=1 のみ公開する。
+    // `codex_reference` の値は参照先の項目 id なので、参照先が見えない（base／Phase が hidden・
+    // 不明な値・存在しない・別プロジェクト）行は返さない。アプリ内の文脈（sceneContextSource の
+    // `if (!referenced) continue`）と同じ。返すと可視の項目の応答から hidden の id が出て、
+    // id 指定の `get_codex_entry` で、Phase だけ hidden の項目の見せてよい部分まで取れてしまう。
+    let ref_visible = codex_visible_without_scene_for("rf");
+    let mut stmt = conn.prepare(&format!(
         "SELECT d.name, d.field_type, v.value
          FROM codex_detail_values v
          JOIN codex_detail_definitions d ON d.id = v.definition_id
          WHERE v.entry_id = ?1 AND d.include_in_context = 1
-         ORDER BY d.sort_order",
-    )?;
+           AND (d.field_type != 'codex_reference'
+                OR EXISTS (
+                    SELECT 1 FROM codex_entries rf
+                    WHERE rf.id = v.value AND rf.project_id = ?2 AND {ref_visible}
+                ))
+         ORDER BY d.sort_order"
+    ))?;
     let detail_values: Vec<CodexDetailValue> = stmt
-        .query_map(params![entry_id], |row| {
+        .query_map(params![entry_id, project_id], |row| {
             Ok(CodexDetailValue {
                 definition_name: row.get(0)?,
                 field_type: row.get(1)?,
@@ -545,14 +581,14 @@ pub fn get_codex_entry_full(
         .context("tags query failed")?;
 
     // Children
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT e.id, e.project_id, e.parent_id, COALESCE(ct.slug, e.type),
                 e.name, e.aliases, e.summary, e.tags_cache, e.context_mode,
                 e.created_at, e.updated_at, e.version
          FROM codex_entries e
          LEFT JOIN codex_types ct ON ct.project_id = e.project_id AND ct.slug = e.type
-         WHERE e.parent_id = ?1 AND e.context_mode != 'hidden' ORDER BY e.name",
-    )?;
+         WHERE e.parent_id = ?1 AND {CODEX_VISIBLE_WITHOUT_SCENE} ORDER BY e.name"
+    ))?;
     let children: Vec<CodexEntrySummary> = stmt
         .query_map(params![entry_id], map_codex_summary)?
         .collect::<rusqlite::Result<Vec<_>>>()
@@ -578,15 +614,15 @@ pub fn find_codex_by_name(
     name: &str,
 ) -> Result<Vec<CodexEntrySummary>> {
     let pattern = format!("%{name}%");
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT e.id, e.project_id, e.parent_id, COALESCE(ct.slug, e.type),
                 e.name, e.aliases, e.summary, e.tags_cache, e.context_mode,
                 e.created_at, e.updated_at, e.version
          FROM codex_entries e
          LEFT JOIN codex_types ct ON ct.project_id = e.project_id AND ct.slug = e.type
-         WHERE e.project_id = ?1 AND e.name LIKE ?2 AND e.context_mode != 'hidden'
-         ORDER BY e.name",
-    )?;
+         WHERE e.project_id = ?1 AND e.name LIKE ?2 AND {CODEX_VISIBLE_WITHOUT_SCENE}
+         ORDER BY e.name"
+    ))?;
     let rows = stmt.query_map(params![project_id, pattern], map_codex_summary)?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .context("find_codex_by_name query failed")
@@ -752,13 +788,13 @@ pub fn search_fts(
 
     if scope == "all" || scope == "codex" {
         if use_like {
-            let mut stmt = conn.prepare(
-                "SELECT id, name, COALESCE(summary, '')
-                 FROM codex_entries
-                 WHERE project_id = ?1 AND context_mode != 'hidden'
-                   AND (name LIKE ?2 OR aliases LIKE ?2 OR summary LIKE ?2 OR content LIKE ?2)
-                 LIMIT ?3",
-            )?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT e.id, e.name, COALESCE(e.summary, '')
+                 FROM codex_entries e
+                 WHERE e.project_id = ?1 AND {CODEX_VISIBLE_WITHOUT_SCENE}
+                   AND (e.name LIKE ?2 OR e.aliases LIKE ?2 OR e.summary LIKE ?2 OR e.content LIKE ?2)
+                 LIMIT ?3"
+            ))?;
             let rows = stmt.query_map(params![project_id, like_pattern, lim], |row| {
                 Ok(SearchResult {
                     source_type: "codex".to_string(),
@@ -771,13 +807,13 @@ pub fn search_fts(
                 results.push(r.context("search codex (like)")?);
             }
         } else {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(&format!(
                 "SELECT e.id, e.name, COALESCE(e.summary, '')
                  FROM codex_fts
                  JOIN codex_entries e ON e.rowid = codex_fts.rowid
-                 WHERE codex_fts MATCH ?1 AND e.project_id = ?2 AND e.context_mode != 'hidden'
-                 ORDER BY rank LIMIT ?3",
-            )?;
+                 WHERE codex_fts MATCH ?1 AND e.project_id = ?2 AND {CODEX_VISIBLE_WITHOUT_SCENE}
+                 ORDER BY rank LIMIT ?3"
+            ))?;
             let rows = stmt.query_map(params![match_expr, project_id, lim], |row| {
                 Ok(SearchResult {
                     source_type: "codex".to_string(),
@@ -1052,28 +1088,34 @@ pub fn get_attribution_report(
          JOIN tree_nodes tn ON tn.id = a.node_id
          WHERE a.node_id = ?1 AND tn.project_id = ?2
          GROUP BY a.source ORDER BY char_count DESC"
+            .to_string()
     } else {
-        "SELECT source, SUM(char_count) as char_count, COUNT(*) as span_count
-         FROM (
-           SELECT a.source, (a.to_pos - a.from_pos) as char_count
-           FROM authorship_spans a
-           JOIN tree_nodes tn ON tn.id = a.node_id
-           WHERE tn.project_id = ?1 AND a.node_id IS NOT NULL
-           UNION ALL
-           SELECT a.source, (a.to_pos - a.from_pos) as char_count
-           FROM authorship_spans a
-           JOIN codex_entries ce ON ce.id = a.codex_entry_id
-           WHERE ce.project_id = ?1
-           UNION ALL
-           SELECT a.source, (a.to_pos - a.from_pos) as char_count
-           FROM authorship_spans a
-           JOIN snippets s ON s.id = a.snippet_id
-           WHERE s.project_id = ?1
-         )
-         GROUP BY source ORDER BY char_count DESC"
+        // Codex の分は、見えない項目（base／Phase が hidden・不明な値）の span を数えない
+        // （件数・文字数も hidden の派生情報。`get_project_stats` の件数と同じ基準）。
+        let codex_visible = codex_visible_without_scene_for("ce");
+        format!(
+            "SELECT source, SUM(char_count) as char_count, COUNT(*) as span_count
+             FROM (
+               SELECT a.source, (a.to_pos - a.from_pos) as char_count
+               FROM authorship_spans a
+               JOIN tree_nodes tn ON tn.id = a.node_id
+               WHERE tn.project_id = ?1 AND a.node_id IS NOT NULL
+               UNION ALL
+               SELECT a.source, (a.to_pos - a.from_pos) as char_count
+               FROM authorship_spans a
+               JOIN codex_entries ce ON ce.id = a.codex_entry_id
+               WHERE ce.project_id = ?1 AND {codex_visible}
+               UNION ALL
+               SELECT a.source, (a.to_pos - a.from_pos) as char_count
+               FROM authorship_spans a
+               JOIN snippets s ON s.id = a.snippet_id
+               WHERE s.project_id = ?1
+             )
+             GROUP BY source ORDER BY char_count DESC"
+        )
     };
 
-    let mut stmt = conn.prepare(sql_global)?;
+    let mut stmt = conn.prepare(&sql_global)?;
     let rows: Vec<AttributionSourceSummary> = if let Some(sid) = scene_id {
         stmt.query_map(params![sid, project_id], |row| {
             Ok(AttributionSourceSummary {
@@ -1151,6 +1193,26 @@ pub fn get_attribution_report(
 
 // ─── Chat executor parity reads ─────────────────────────────────────────────
 
+/// 項目そのもの（base）の許可値（`isCodexContextModeHiddenFromAi` と一致する allowlist。hidden と
+/// 不明な値は閉じる）。id 指定の読み書きの判定に使う（Phase は見ない。DR-MCP-4）。
+/// 下の `CODEX_VISIBLE_WITHOUT_SCENE` の先頭と同じ許可値。
+const CODEX_BASE_VISIBLE: &str = "e.context_mode IN ('always', 'mentioned', 'suppress')";
+
+/// `isCodexContextModeHiddenFromAi` の許可値で、場面を持たない一覧・件数を絞り込む。
+/// 場面を持つ `get_writing_context` の Phase 解決は別の作業。
+const CODEX_VISIBLE_WITHOUT_SCENE: &str = "e.context_mode IN ('always', 'mentioned', 'suppress')
+    AND NOT EXISTS (
+        SELECT 1 FROM codex_entry_phases p
+        WHERE p.entry_id = e.id
+          AND p.context_mode_override IS NOT NULL
+          AND p.context_mode_override NOT IN ('always', 'mentioned', 'suppress')
+    )";
+
+// SQL 内の固定の別名を受け取る。Phase の別名 `p` と重複させない。
+fn codex_visible_without_scene_for(alias: &str) -> String {
+    CODEX_VISIBLE_WITHOUT_SCENE.replace("e.", &format!("{alias}."))
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexTagSummary {
@@ -1165,42 +1227,23 @@ pub fn list_codex_tags(
     project_id: &str,
     type_filter: Option<&str>,
 ) -> Result<Vec<CodexTagSummary>> {
-    let (sql, filter_pattern) = if let Some(tf) = type_filter {
-        (
-            "SELECT ct.id, ct.name, COUNT(cet.entry_id) as usage_count
-             FROM codex_tags ct
-             LEFT JOIN codex_entry_tags cet ON ct.id = cet.tag_id
-             WHERE ct.project_id = ?1 AND (ct.type_filter IS NULL OR ct.type_filter LIKE ?2)
-             GROUP BY ct.id
-             ORDER BY usage_count DESC",
-            Some(format!("%{tf}%")),
-        )
-    } else {
-        (
-            "SELECT ct.id, ct.name, COUNT(cet.entry_id) as usage_count
-             FROM codex_tags ct
-             LEFT JOIN codex_entry_tags cet ON ct.id = cet.tag_id
-             WHERE ct.project_id = ?1
-             GROUP BY ct.id
-             ORDER BY usage_count DESC",
-            None,
-        )
-    };
-
-    let mut stmt = conn.prepare(sql)?;
-    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<CodexTagSummary> {
+    let filter_pattern = type_filter.map(|tf| format!("%{tf}%"));
+    let mut stmt = conn.prepare(&format!(
+        "SELECT ct.id, ct.name, COUNT(e.id) AS usage_count
+         FROM codex_tags ct
+         LEFT JOIN codex_entry_tags cet ON ct.id = cet.tag_id
+         LEFT JOIN codex_entries e ON e.id = cet.entry_id AND {CODEX_VISIBLE_WITHOUT_SCENE}
+         WHERE ct.project_id = ?1 AND (?2 IS NULL OR ct.type_filter IS NULL OR ct.type_filter LIKE ?2)
+         GROUP BY ct.id
+         ORDER BY usage_count DESC"
+    ))?;
+    let rows = stmt.query_map(params![project_id, filter_pattern], |row| {
         Ok(CodexTagSummary {
             id: row.get(0)?,
             name: row.get(1)?,
             usage_count: row.get(2)?,
         })
-    };
-    let rows = if let Some(pattern) = filter_pattern {
-        stmt.query_map(params![project_id, pattern], map_row)?
-    } else {
-        stmt.query_map(params![project_id], map_row)?
-    };
-
+    })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .context("list_codex_tags query failed")
 }
@@ -1227,11 +1270,11 @@ pub fn search_codex_by_tags(
 
     let placeholders = tags.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
     let sql = format!(
-        "SELECT DISTINCT ce.id, ce.name, ce.type, ce.summary
-         FROM codex_entries ce
-         JOIN codex_entry_tags cet ON ce.id = cet.entry_id
+        "SELECT DISTINCT e.id, e.name, e.type, e.summary
+         FROM codex_entries e
+         JOIN codex_entry_tags cet ON e.id = cet.entry_id
          JOIN codex_tags ct ON cet.tag_id = ct.id
-         WHERE ce.project_id = ? AND ce.context_mode != 'hidden'
+         WHERE e.project_id = ? AND {CODEX_VISIBLE_WITHOUT_SCENE}
            AND ct.name IN ({placeholders})"
     );
 
@@ -1312,8 +1355,10 @@ pub fn find_related_entries(
     type_filter: Option<&str>,
 ) -> Result<Vec<RelatedCodexEntry>> {
     let source = conn.query_row(
-        "SELECT name, aliases FROM codex_entries
-         WHERE id = ?1 AND project_id = ?2 AND context_mode != 'hidden'",
+        &format!(
+            "SELECT e.name, e.aliases FROM codex_entries e
+             WHERE e.id = ?1 AND e.project_id = ?2 AND {CODEX_VISIBLE_WITHOUT_SCENE}"
+        ),
         params![entry_id, project_id],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
     );
@@ -1335,12 +1380,12 @@ pub fn find_related_entries(
         return Ok(Vec::new());
     }
 
-    let columns = ["name", "summary", "aliases", "tags_cache"];
+    let columns = ["e.name", "e.summary", "e.aliases", "e.tags_cache"];
     let (like_clause, like_params) = build_like_or_clause(&terms, &columns);
 
     let mut sql = format!(
-        "SELECT id, name, type, summary FROM codex_entries
-         WHERE project_id = ? AND id != ? AND context_mode != 'hidden' AND ({like_clause})"
+        "SELECT e.id, e.name, e.type, e.summary FROM codex_entries e
+         WHERE e.project_id = ? AND e.id != ? AND {CODEX_VISIBLE_WITHOUT_SCENE} AND ({like_clause})"
     );
     let mut query_params: Vec<rusqlite::types::Value> = vec![
         rusqlite::types::Value::Text(project_id.to_string()),
@@ -1351,7 +1396,7 @@ pub fn find_related_entries(
     }
     if let Some(tf) = type_filter {
         if !tf.trim().is_empty() {
-            sql.push_str(" AND type = ?");
+            sql.push_str(" AND e.type = ?");
             query_params.push(rusqlite::types::Value::Text(tf.to_string()));
         }
     }
@@ -1945,7 +1990,10 @@ pub fn get_project_stats(conn: &Connection, project_id: &str) -> Result<ProjectS
         |row| row.get(0),
     )?;
     let codex_entry_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM codex_entries WHERE project_id = ?1",
+        &format!(
+            "SELECT COUNT(*) FROM codex_entries e
+             WHERE e.project_id = ?1 AND {CODEX_VISIBLE_WITHOUT_SCENE}"
+        ),
         params![project_id],
         |row| row.get(0),
     )?;
@@ -1961,13 +2009,13 @@ pub fn get_project_stats(conn: &Connection, project_id: &str) -> Result<ProjectS
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     // Codex by type
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT COALESCE(ct.label, e.type), COUNT(*)
          FROM codex_entries e
          LEFT JOIN codex_types ct ON ct.project_id = e.project_id AND ct.slug = e.type
-         WHERE e.project_id = ?1
-         GROUP BY e.type ORDER BY COUNT(*) DESC",
-    )?;
+         WHERE e.project_id = ?1 AND {CODEX_VISIBLE_WITHOUT_SCENE}
+         GROUP BY e.type ORDER BY COUNT(*) DESC"
+    ))?;
     let codex_by_type: Vec<(String, i64)> = stmt
         .query_map(params![project_id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2103,14 +2151,10 @@ pub fn chronicle_list_events(
 
 /// Codex entries the Chronicle tools must omit, scoped to the active project.
 pub fn chronicle_hidden_codex_ids(conn: &Connection, project_id: &str) -> Result<HashSet<String>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT e.id FROM codex_entries e
-         WHERE e.project_id = ?1
-           AND (e.context_mode = 'hidden' OR EXISTS (
-               SELECT 1 FROM codex_entry_phases p
-               WHERE p.entry_id = e.id AND p.context_mode_override = 'hidden'
-           ))",
-    )?;
+         WHERE e.project_id = ?1 AND NOT ({CODEX_VISIBLE_WITHOUT_SCENE})"
+    ))?;
     let ids = stmt
         .query_map(params![project_id], |row| row.get(0))?
         .collect::<rusqlite::Result<HashSet<String>>>()
@@ -4284,6 +4328,113 @@ pub(crate) mod tests {
         assert_eq!(stats.codex_entry_count, 1);
     }
 
+    fn seed_hidden_codex_counts() -> crate::server::GrimodexServer {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        insert_scene(&conn, "s1", "p1", "S1", "draft");
+        insert_scene(&conn, "s2", "p1", "S2", "draft");
+        insert_scene(&conn, "s3", "p1", "S3", "outline");
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type) VALUES ('f1', 'p1', 'folder');
+             INSERT INTO codex_types (id, project_id, slug, label) VALUES
+                ('c', 'p1', 'character', 'Character'),
+                ('l', 'p1', 'location', 'Location'),
+                ('s', 'p1', 'secret', 'Secret');
+             INSERT INTO codex_entries (id, project_id, type, context_mode) VALUES
+                ('inherited', 'p1', 'character', 'mentioned'),
+                ('visible-phase', 'p1', 'character', 'always'),
+                ('no-phase', 'p1', 'location', 'suppress'),
+                ('hidden-base', 'p1', 'secret', 'hidden'),
+                ('hidden-phase', 'p1', 'character', 'always'),
+                ('unknown-phase', 'p1', 'location', 'mentioned'),
+                ('unknown-base', 'p1', 'character', 'future-mode');
+             INSERT INTO codex_entry_phases (id, entry_id, context_mode_override) VALUES
+                ('inherits', 'inherited', NULL),
+                ('visible-1', 'visible-phase', 'always'),
+                ('visible-2', 'visible-phase', 'mentioned'),
+                ('visible-3', 'visible-phase', 'suppress'),
+                ('base-override', 'hidden-base', 'always'),
+                ('phase-visible', 'hidden-phase', 'always'),
+                ('phase-hidden', 'hidden-phase', 'hidden'),
+                ('phase-unknown', 'unknown-phase', 'future-mode');
+             INSERT INTO codex_tags (id, project_id, name, type_filter) VALUES
+                ('shared', 'p1', 'shared', NULL),
+                ('location', 'p1', 'location', 'location'),
+                ('hidden-only', 'p1', 'hidden-only', 'character'),
+                ('unused', 'p1', 'unused', NULL);
+             INSERT INTO codex_entry_tags (entry_id, tag_id)
+                SELECT id, 'shared' FROM codex_entries;
+             INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES
+                ('no-phase', 'location'),
+                ('hidden-base', 'hidden-only'),
+                ('hidden-phase', 'hidden-only'),
+                ('unknown-phase', 'hidden-only'),
+                ('unknown-base', 'hidden-only');",
+        )
+        .unwrap();
+        crate::server::GrimodexServer::new(
+            conn,
+            "p1".to_string(),
+            false,
+            true,
+            "test-hidden-counts".to_string(),
+            grimodex_core::policy::ParsedAiPolicy::missing().toggles,
+        )
+    }
+
+    #[tokio::test]
+    async fn list_codex_tags_excludes_hidden_entries_from_usage_counts() {
+        use crate::tools::codex::{list_codex_tags, ListCodexTagsParams};
+
+        let server = seed_hidden_codex_counts();
+        for type_filter in [None, Some("char")] {
+            let result = list_codex_tags(
+                &server,
+                ListCodexTagsParams {
+                    type_filter: type_filter.map(str::to_string),
+                },
+            )
+            .await
+            .unwrap();
+            let tags: Vec<CodexTagSummary> =
+                serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+            assert!(tags
+                .windows(2)
+                .all(|w| w[0].usage_count >= w[1].usage_count));
+            let mut counts: Vec<_> = tags
+                .iter()
+                .map(|tag| (tag.name.as_str(), tag.usage_count))
+                .collect();
+            counts.sort_unstable();
+            let mut expected = vec![("hidden-only", 0), ("shared", 3), ("unused", 0)];
+            if type_filter.is_none() {
+                expected.insert(1, ("location", 1));
+            }
+            assert_eq!(counts, expected, "type_filter = {type_filter:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_project_stats_excludes_hidden_entries_from_codex_counts() {
+        let server = seed_hidden_codex_counts();
+        let result = crate::tools::project::get_project_stats(&server)
+            .await
+            .unwrap();
+        let stats: ProjectStats =
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(stats.scene_count, 3);
+        assert_eq!(stats.folder_count, 1);
+        assert_eq!(
+            stats.status_distribution,
+            vec![("draft".to_string(), 2), ("outline".to_string(), 1)]
+        );
+        assert_eq!(stats.codex_entry_count, 3);
+        assert_eq!(
+            stats.codex_by_type,
+            vec![("Character".to_string(), 2), ("Location".to_string(), 1)]
+        );
+    }
+
     // ── Chat executor parity reads ───────────────────────────────────────────
 
     #[test]
@@ -5316,6 +5467,306 @@ pub(crate) mod tests {
 
     fn codex_ids(entries: &[CodexEntrySummary]) -> Vec<&str> {
         entries.iter().map(|e| e.id.as_str()).collect()
+    }
+
+    const VISIBLE_CODEX_READ_IDS: [&str; 3] = ["inherited", "no-phase", "visible-phase"];
+
+    fn seed_hidden_codex_reads() -> crate::server::GrimodexServer {
+        let server = seed_hidden_codex_counts();
+        {
+            let conn = server.conn.lock().unwrap();
+            // 各項目を関連検索の起点にした場合にも、共通の別名で候補が見つかるようにする。
+            conn.execute(
+                "UPDATE codex_entries SET name = 'Lore ' || id, parent_id = 'e-parent',
+                    aliases = '[\"Lore\"]', summary = 'Mentions Parent'",
+                [],
+            )
+            .unwrap();
+            insert_codex_entry(&conn, "e-parent", "p1", "Parent", "location");
+        }
+        server
+    }
+
+    #[test]
+    fn list_codex_entries_excludes_hidden_and_unknown_modes() {
+        let server = seed_hidden_codex_reads();
+        let conn = server.conn.lock().unwrap();
+        let entries = list_codex_entries(&conn, "p1", &CodexFilter::default()).unwrap();
+        assert_eq!(
+            codex_ids(&entries),
+            ["inherited", "no-phase", "visible-phase", "e-parent"]
+        );
+    }
+
+    #[test]
+    fn codex_entry_parent_id_requires_visible_parent() {
+        let server = seed_hidden_codex_counts();
+        let conn = server.conn.lock().unwrap();
+        let cases = [
+            ("base-hidden-child", Some("hidden-base"), None),
+            ("phase-hidden-child", Some("hidden-phase"), None),
+            ("base-unknown-child", Some("unknown-base"), None),
+            ("phase-unknown-child", Some("unknown-phase"), None),
+            ("visible-parent-child", Some("visible-phase"), Some("visible-phase")),
+            ("root-entry", None, None),
+        ];
+        for (id, parent_id, _) in cases {
+            insert_codex_entry(&conn, id, "p1", id, "character");
+            conn.execute(
+                "UPDATE codex_entries SET parent_id = ?1 WHERE id = ?2",
+                params![parent_id, id],
+            )
+            .unwrap();
+        }
+
+        let parent = get_codex_entry_full(&conn, "p1", "hidden-phase").unwrap();
+        assert_eq!(parent.summary.id, "hidden-phase");
+        assert_eq!(codex_ids(&parent.children), ["phase-hidden-child"]);
+        assert_eq!(parent.children[0].parent_id.as_deref(), Some("hidden-phase"));
+
+        let listed = list_codex_entries(&conn, "p1", &CodexFilter::default()).unwrap();
+        for (id, _, expected_parent_id) in cases {
+            let summary = listed.iter().find(|entry| entry.id == id).unwrap();
+            let by_id = get_codex_entry_full(&conn, "p1", id).unwrap();
+            let matches = find_codex_by_name(&conn, "p1", id).unwrap();
+            assert_eq!(codex_ids(&matches), [id]);
+            let by_name = get_codex_entry_full(&conn, "p1", &matches[0].id).unwrap();
+            assert_eq!(
+                (
+                    summary.parent_id.as_deref(),
+                    by_id.summary.parent_id.as_deref(),
+                    by_name.summary.parent_id.as_deref(),
+                ),
+                (expected_parent_id, expected_parent_id, expected_parent_id),
+                "parent_id for {id} in list, detail by id, and detail by name"
+            );
+        }
+    }
+
+    /// `codex_reference` の詳細欄（値は参照先の項目 id）を、`holder` に集める。
+    /// 参照先が見える 2 件と、見えない 6 件（base hidden・Phase hidden・不明な base／Phase・
+    /// 存在しない・別プロジェクト）と、値が NULL の欄と、文脈に含めない欄。
+    fn seed_codex_reference_details(conn: &Connection) {
+        insert_project(conn, "p2", "Other");
+        conn.execute_batch(
+            "INSERT INTO codex_entries (id, project_id, name, type, context_mode) VALUES
+                ('holder', 'p1', 'Holder', 'character', 'always'),
+                ('other-project-entry', 'p2', 'Other', 'character', 'always');
+             INSERT INTO codex_detail_definitions
+                (id, project_id, type_slug, name, field_type, include_in_context, sort_order) VALUES
+                ('d-text', 'p1', 'character', 'text', 'text', 1, 0),
+                ('d-ok-phase', 'p1', 'character', 'ref-ok-phase', 'codex_reference', 1, 1),
+                ('d-ok-inherited', 'p1', 'character', 'ref-ok-inherited', 'codex_reference', 1, 2),
+                ('d-hidden-base', 'p1', 'character', 'ref-hb', 'codex_reference', 1, 3),
+                ('d-hidden-phase', 'p1', 'character', 'ref-hp', 'codex_reference', 1, 4),
+                ('d-unknown-base', 'p1', 'character', 'ref-ub', 'codex_reference', 1, 5),
+                ('d-unknown-phase', 'p1', 'character', 'ref-up', 'codex_reference', 1, 6),
+                ('d-missing', 'p1', 'character', 'ref-missing', 'codex_reference', 1, 7),
+                ('d-other-project', 'p1', 'character', 'ref-other', 'codex_reference', 1, 8),
+                ('d-null', 'p1', 'character', 'ref-null', 'codex_reference', 1, 9),
+                ('d-excluded', 'p1', 'character', 'ref-excluded', 'codex_reference', 0, 10);
+             INSERT INTO codex_detail_values (id, entry_id, definition_id, value) VALUES
+                ('v-text', 'holder', 'd-text', 'plain'),
+                ('v-ok-phase', 'holder', 'd-ok-phase', 'visible-phase'),
+                ('v-ok-inherited', 'holder', 'd-ok-inherited', 'inherited'),
+                ('v-hidden-base', 'holder', 'd-hidden-base', 'hidden-base'),
+                ('v-hidden-phase', 'holder', 'd-hidden-phase', 'hidden-phase'),
+                ('v-unknown-base', 'holder', 'd-unknown-base', 'unknown-base'),
+                ('v-unknown-phase', 'holder', 'd-unknown-phase', 'unknown-phase'),
+                ('v-missing', 'holder', 'd-missing', 'missing-ref'),
+                ('v-other-project', 'holder', 'd-other-project', 'other-project-entry'),
+                ('v-null', 'holder', 'd-null', NULL),
+                ('v-excluded', 'holder', 'd-excluded', 'visible-phase');",
+        )
+        .unwrap();
+    }
+
+    const CODEX_REFERENCE_LEAK_MARKERS: [&str; 6] = [
+        "hidden-base",
+        "hidden-phase",
+        "unknown-base",
+        "unknown-phase",
+        "missing-ref",
+        "other-project-entry",
+    ];
+
+    #[test]
+    fn codex_reference_details_omit_references_to_entries_that_are_not_visible() {
+        let server = seed_hidden_codex_counts();
+        let conn = server.conn.lock().unwrap();
+        seed_codex_reference_details(&conn);
+
+        let entry = get_codex_entry_full(&conn, "p1", "holder").unwrap();
+        let shown: Vec<(&str, Option<&str>)> = entry
+            .detail_values
+            .iter()
+            .map(|v| (v.definition_name.as_str(), v.value.as_deref()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("text", Some("plain")),
+                ("ref-ok-phase", Some("visible-phase")),
+                ("ref-ok-inherited", Some("inherited")),
+            ]
+        );
+        let json = serde_json::to_string(&entry).unwrap();
+        for marker in CODEX_REFERENCE_LEAK_MARKERS {
+            assert!(!json.contains(marker), "{marker} leaked: {json}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_codex_entry_tool_omits_references_to_entries_that_are_not_visible() {
+        use crate::tools::codex::{get_codex_entry, GetCodexParams};
+
+        let server = seed_hidden_codex_counts();
+        seed_codex_reference_details(&server.conn.lock().unwrap());
+
+        for params in [
+            GetCodexParams {
+                entry_id: Some("holder".to_string()),
+                name: None,
+            },
+            GetCodexParams {
+                entry_id: None,
+                name: Some("Holder".to_string()),
+            },
+        ] {
+            let result = get_codex_entry(&server, params).await.unwrap();
+            let text = &result.content[0].as_text().unwrap().text;
+            assert!(text.contains("visible-phase"), "{text}");
+            assert!(text.contains("ref-ok-inherited"), "{text}");
+            for marker in CODEX_REFERENCE_LEAK_MARKERS {
+                assert!(!text.contains(marker), "{marker} leaked: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn get_attribution_report_excludes_spans_on_entries_that_are_not_visible() {
+        let server = seed_hidden_codex_counts();
+        let conn = server.conn.lock().unwrap();
+        // 見える項目の span は ai、見えない項目の span は human。hidden の分が混ざれば
+        // human の行が出るか、ai の件数・文字数が増える。
+        let spans = [
+            ("inherited", "ai", 10),
+            ("visible-phase", "ai", 20),
+            ("hidden-base", "human", 30),
+            ("hidden-phase", "human", 40),
+            ("unknown-base", "human", 50),
+            ("unknown-phase", "human", 60),
+        ];
+        for (i, (entry_id, source, to_pos)) in spans.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO authorship_spans (id, codex_entry_id, from_pos, to_pos, source)
+                 VALUES (?1, ?2, 0, ?3, ?4)",
+                params![format!("a{i}"), entry_id, to_pos, source],
+            )
+            .unwrap();
+        }
+
+        let report = get_attribution_report(&conn, "p1", None).unwrap();
+        assert_eq!(report.total_char_count, 30);
+        assert_eq!(report.by_source.len(), 1);
+        assert_eq!(report.by_source[0].source, "ai");
+        assert_eq!(report.by_source[0].char_count, 30);
+        assert_eq!(report.by_source[0].span_count, 2);
+    }
+
+    #[test]
+    fn id_specified_codex_reads_close_hidden_and_unknown_base_but_stay_base_only() {
+        let server = seed_hidden_codex_counts();
+        let conn = server.conn.lock().unwrap();
+        // base が hidden／不明な値：id 指定でも閉じる（allowlist。不明な値は閉じる）。
+        for id in ["hidden-base", "unknown-base"] {
+            assert!(codex_entry_is_base_hidden(&conn, "p1", id).unwrap(), "{id}");
+            assert!(get_codex_entry_full(&conn, "p1", id).is_err(), "{id}");
+        }
+        // base が見える項目：Phase だけ hidden／不明でも、id 指定は base だけで判定する
+        // （DR-MCP-4。得られるのは見せてよい部分）。
+        for id in [
+            "inherited",
+            "no-phase",
+            "visible-phase",
+            "hidden-phase",
+            "unknown-phase",
+        ] {
+            assert!(
+                !codex_entry_is_base_hidden(&conn, "p1", id).unwrap(),
+                "{id}"
+            );
+            assert!(get_codex_entry_full(&conn, "p1", id).is_ok(), "{id}");
+        }
+        // 存在しない id は「hidden」ではない（呼び出し側が存在しない id として扱う）。
+        assert!(!codex_entry_is_base_hidden(&conn, "p1", "no-such-id").unwrap());
+    }
+
+    #[test]
+    fn codex_children_exclude_hidden_and_unknown_modes() {
+        let server = seed_hidden_codex_reads();
+        let conn = server.conn.lock().unwrap();
+        let parent = get_codex_entry_full(&conn, "p1", "e-parent").unwrap();
+        assert_eq!(codex_ids(&parent.children), VISIBLE_CODEX_READ_IDS);
+    }
+
+    #[test]
+    fn find_codex_by_name_excludes_hidden_and_unknown_modes() {
+        let server = seed_hidden_codex_reads();
+        let conn = server.conn.lock().unwrap();
+        let entries = find_codex_by_name(&conn, "p1", "ore").unwrap();
+        assert_eq!(codex_ids(&entries), VISIBLE_CODEX_READ_IDS);
+    }
+
+    #[test]
+    fn search_codex_like_excludes_hidden_and_unknown_modes() {
+        let server = seed_hidden_codex_reads();
+        let conn = server.conn.lock().unwrap();
+        let hits = search_fts(&conn, "p1", "Lo", "codex", 20).unwrap();
+        let mut ids: Vec<_> = hits.iter().map(|hit| hit.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, VISIBLE_CODEX_READ_IDS);
+    }
+
+    #[test]
+    fn search_codex_fts_excludes_hidden_and_unknown_modes() {
+        let server = seed_hidden_codex_reads();
+        let conn = server.conn.lock().unwrap();
+        seed_codex_fts(&conn);
+        let hits = search_fts(&conn, "p1", "Lore", "codex", 20).unwrap();
+        let mut ids: Vec<_> = hits.iter().map(|hit| hit.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, VISIBLE_CODEX_READ_IDS);
+    }
+
+    #[test]
+    fn search_codex_by_tags_excludes_hidden_and_unknown_modes() {
+        let server = seed_hidden_codex_reads();
+        let conn = server.conn.lock().unwrap();
+        let hits = search_codex_by_tags(&conn, "p1", &["shared".into()]).unwrap();
+        let mut ids: Vec<_> = hits.iter().map(|hit| hit.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, VISIBLE_CODEX_READ_IDS);
+    }
+
+    #[test]
+    fn related_codex_candidates_exclude_hidden_and_unknown_modes() {
+        let server = seed_hidden_codex_reads();
+        let conn = server.conn.lock().unwrap();
+        let related = find_related_entries(&conn, "p1", "e-parent", None).unwrap();
+        let mut ids: Vec<_> = related.iter().map(|entry| entry.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, VISIBLE_CODEX_READ_IDS);
+    }
+
+    #[test]
+    fn related_codex_returns_nothing_for_sources_with_hidden_or_unknown_modes() {
+        let server = seed_hidden_codex_reads();
+        let conn = server.conn.lock().unwrap();
+        for id in ["hidden-base", "hidden-phase", "unknown-phase", "unknown-base"] {
+            let related = find_related_entries(&conn, "p1", id, None).unwrap();
+            assert!(related.is_empty(), "{id}: {related:?}");
+        }
     }
 
     #[test]

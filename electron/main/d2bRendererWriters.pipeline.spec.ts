@@ -19,6 +19,7 @@ import path from "node:path";
 
 import { afterAll, describe, expect, it, vi } from "vitest";
 
+import type { setCurrentWorkspaceIdentity } from "../../src/runtime/workspaceIdentity.js";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 
 const mocks = vi.hoisted(() => ({
@@ -72,12 +73,10 @@ const ADDON = path.join(
   "grimodex-node.node",
 );
 const require = createRequire(import.meta.url);
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type NativeBackendInstance = NapiBackendLike & Record<string, any>;
 const { Backend: NativeBackend } = require(ADDON) as {
-  Backend: new (appData: string) => NativeBackendInstance;
+  Backend: new (appData: string) => NapiBackendLike;
 };
-const backends: NativeBackendInstance[] = [];
+const backends: NapiBackendLike[] = [];
 const roots: string[] = [];
 
 afterAll(async () => {
@@ -153,10 +152,72 @@ function ok<T>(envelope: Envelope): T {
  * `tsc -p electron/tsconfig.json` (Node types, no DOM, no alias) does not
  * type-check the renderer tree; the renderer's own `tsc` does.
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type RendererModule = Record<string, any>;
-function renderer(specifier: string): Promise<RendererModule> {
-  return import(/* @vite-ignore */ specifier) as Promise<RendererModule>;
+interface RendererModules {
+  "@/runtime/workspaceIdentity": {
+    setCurrentWorkspaceIdentity: typeof setCurrentWorkspaceIdentity;
+  };
+  "@/features/map/mapApi": {
+    createBoard(projectId: string, title: string): Promise<{ id: string }>;
+    renameBoard(
+      id: string,
+      title: string,
+    ): Promise<{ title: string } | undefined>;
+    createSticky(data: {
+      boardId: string;
+      x: number;
+      y: number;
+      title: string;
+    }): Promise<{ sticky: { id: string }; position: { id: string } }>;
+    updateSticky(
+      id: string,
+      data: { title: string },
+    ): Promise<{ title: string | null } | undefined>;
+    upsertNodePosition(data: {
+      boardId: string;
+      nodeRefType: "sticky";
+      stickyId: string;
+      x: number;
+      y: number;
+    }): Promise<{ id: string; x: number; y: number }>;
+  };
+  "@/features/labels/labelApi": {
+    createLabel(data: {
+      id: string;
+      projectId: string;
+      name: string;
+      color: string;
+    }): Promise<{ name: string }>;
+    updateLabel(
+      id: string,
+      data: { name: string },
+    ): Promise<{ name: string } | undefined>;
+  };
+  "@/features/prompt-library/api": {
+    createPromptTemplate(data: {
+      id: string;
+      projectId: string;
+      title: string;
+      content: string;
+    }): Promise<{ title: string }>;
+    updatePromptTemplate(
+      projectId: string,
+      id: string,
+      data: { title: string },
+    ): Promise<{ title: string } | undefined>;
+  };
+  "@/features/chat/chatApi": {
+    togglePinChildren(
+      sessionId: string,
+      codexEntryId: string,
+      withChildren: boolean,
+    ): Promise<void>;
+    deleteSession(id: string): Promise<void>;
+  };
+}
+function renderer<K extends keyof RendererModules>(
+  specifier: K,
+): Promise<RendererModules[K]> {
+  return import(/* @vite-ignore */ specifier) as Promise<RendererModules[K]>;
 }
 
 /** The renderer bridge, as the preload exposes it, onto Main's handler. */
