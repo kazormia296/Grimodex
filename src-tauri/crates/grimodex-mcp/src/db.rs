@@ -1151,6 +1151,16 @@ pub fn get_attribution_report(
 
 // ─── Chat executor parity reads ─────────────────────────────────────────────
 
+/// `isCodexContextModeHiddenFromAi` の許可値で、場面を持たない一覧・件数を絞り込む。
+/// 場面を持つ `get_writing_context` の Phase 解決は別の作業。
+const CODEX_VISIBLE_WITHOUT_SCENE: &str = "e.context_mode IN ('always', 'mentioned', 'suppress')
+    AND NOT EXISTS (
+        SELECT 1 FROM codex_entry_phases p
+        WHERE p.entry_id = e.id
+          AND p.context_mode_override IS NOT NULL
+          AND p.context_mode_override NOT IN ('always', 'mentioned', 'suppress')
+    )";
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexTagSummary {
@@ -1165,42 +1175,23 @@ pub fn list_codex_tags(
     project_id: &str,
     type_filter: Option<&str>,
 ) -> Result<Vec<CodexTagSummary>> {
-    let (sql, filter_pattern) = if let Some(tf) = type_filter {
-        (
-            "SELECT ct.id, ct.name, COUNT(cet.entry_id) as usage_count
-             FROM codex_tags ct
-             LEFT JOIN codex_entry_tags cet ON ct.id = cet.tag_id
-             WHERE ct.project_id = ?1 AND (ct.type_filter IS NULL OR ct.type_filter LIKE ?2)
-             GROUP BY ct.id
-             ORDER BY usage_count DESC",
-            Some(format!("%{tf}%")),
-        )
-    } else {
-        (
-            "SELECT ct.id, ct.name, COUNT(cet.entry_id) as usage_count
-             FROM codex_tags ct
-             LEFT JOIN codex_entry_tags cet ON ct.id = cet.tag_id
-             WHERE ct.project_id = ?1
-             GROUP BY ct.id
-             ORDER BY usage_count DESC",
-            None,
-        )
-    };
-
-    let mut stmt = conn.prepare(sql)?;
-    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<CodexTagSummary> {
+    let filter_pattern = type_filter.map(|tf| format!("%{tf}%"));
+    let mut stmt = conn.prepare(&format!(
+        "SELECT ct.id, ct.name, COUNT(e.id) AS usage_count
+         FROM codex_tags ct
+         LEFT JOIN codex_entry_tags cet ON ct.id = cet.tag_id
+         LEFT JOIN codex_entries e ON e.id = cet.entry_id AND {CODEX_VISIBLE_WITHOUT_SCENE}
+         WHERE ct.project_id = ?1 AND (?2 IS NULL OR ct.type_filter IS NULL OR ct.type_filter LIKE ?2)
+         GROUP BY ct.id
+         ORDER BY usage_count DESC"
+    ))?;
+    let rows = stmt.query_map(params![project_id, filter_pattern], |row| {
         Ok(CodexTagSummary {
             id: row.get(0)?,
             name: row.get(1)?,
             usage_count: row.get(2)?,
         })
-    };
-    let rows = if let Some(pattern) = filter_pattern {
-        stmt.query_map(params![project_id, pattern], map_row)?
-    } else {
-        stmt.query_map(params![project_id], map_row)?
-    };
-
+    })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .context("list_codex_tags query failed")
 }
@@ -1945,7 +1936,10 @@ pub fn get_project_stats(conn: &Connection, project_id: &str) -> Result<ProjectS
         |row| row.get(0),
     )?;
     let codex_entry_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM codex_entries WHERE project_id = ?1",
+        &format!(
+            "SELECT COUNT(*) FROM codex_entries e
+             WHERE e.project_id = ?1 AND {CODEX_VISIBLE_WITHOUT_SCENE}"
+        ),
         params![project_id],
         |row| row.get(0),
     )?;
@@ -1961,13 +1955,13 @@ pub fn get_project_stats(conn: &Connection, project_id: &str) -> Result<ProjectS
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     // Codex by type
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT COALESCE(ct.label, e.type), COUNT(*)
          FROM codex_entries e
          LEFT JOIN codex_types ct ON ct.project_id = e.project_id AND ct.slug = e.type
-         WHERE e.project_id = ?1
-         GROUP BY e.type ORDER BY COUNT(*) DESC",
-    )?;
+         WHERE e.project_id = ?1 AND {CODEX_VISIBLE_WITHOUT_SCENE}
+         GROUP BY e.type ORDER BY COUNT(*) DESC"
+    ))?;
     let codex_by_type: Vec<(String, i64)> = stmt
         .query_map(params![project_id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -4282,6 +4276,113 @@ pub(crate) mod tests {
         assert_eq!(stats.scene_count, 2);
         assert_eq!(stats.folder_count, 1);
         assert_eq!(stats.codex_entry_count, 1);
+    }
+
+    fn seed_hidden_codex_counts() -> crate::server::GrimodexServer {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        insert_scene(&conn, "s1", "p1", "S1", "draft");
+        insert_scene(&conn, "s2", "p1", "S2", "draft");
+        insert_scene(&conn, "s3", "p1", "S3", "outline");
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type) VALUES ('f1', 'p1', 'folder');
+             INSERT INTO codex_types (id, project_id, slug, label) VALUES
+                ('c', 'p1', 'character', 'Character'),
+                ('l', 'p1', 'location', 'Location'),
+                ('s', 'p1', 'secret', 'Secret');
+             INSERT INTO codex_entries (id, project_id, type, context_mode) VALUES
+                ('inherited', 'p1', 'character', 'mentioned'),
+                ('visible-phase', 'p1', 'character', 'always'),
+                ('no-phase', 'p1', 'location', 'suppress'),
+                ('hidden-base', 'p1', 'secret', 'hidden'),
+                ('hidden-phase', 'p1', 'character', 'always'),
+                ('unknown-phase', 'p1', 'location', 'mentioned'),
+                ('unknown-base', 'p1', 'character', 'future-mode');
+             INSERT INTO codex_entry_phases (id, entry_id, context_mode_override) VALUES
+                ('inherits', 'inherited', NULL),
+                ('visible-1', 'visible-phase', 'always'),
+                ('visible-2', 'visible-phase', 'mentioned'),
+                ('visible-3', 'visible-phase', 'suppress'),
+                ('base-override', 'hidden-base', 'always'),
+                ('phase-visible', 'hidden-phase', 'always'),
+                ('phase-hidden', 'hidden-phase', 'hidden'),
+                ('phase-unknown', 'unknown-phase', 'future-mode');
+             INSERT INTO codex_tags (id, project_id, name, type_filter) VALUES
+                ('shared', 'p1', 'shared', NULL),
+                ('location', 'p1', 'location', 'location'),
+                ('hidden-only', 'p1', 'hidden-only', 'character'),
+                ('unused', 'p1', 'unused', NULL);
+             INSERT INTO codex_entry_tags (entry_id, tag_id)
+                SELECT id, 'shared' FROM codex_entries;
+             INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES
+                ('no-phase', 'location'),
+                ('hidden-base', 'hidden-only'),
+                ('hidden-phase', 'hidden-only'),
+                ('unknown-phase', 'hidden-only'),
+                ('unknown-base', 'hidden-only');",
+        )
+        .unwrap();
+        crate::server::GrimodexServer::new(
+            conn,
+            "p1".to_string(),
+            false,
+            true,
+            "test-hidden-counts".to_string(),
+            grimodex_core::policy::ParsedAiPolicy::missing().toggles,
+        )
+    }
+
+    #[tokio::test]
+    async fn list_codex_tags_excludes_hidden_entries_from_usage_counts() {
+        use crate::tools::codex::{list_codex_tags, ListCodexTagsParams};
+
+        let server = seed_hidden_codex_counts();
+        for type_filter in [None, Some("char")] {
+            let result = list_codex_tags(
+                &server,
+                ListCodexTagsParams {
+                    type_filter: type_filter.map(str::to_string),
+                },
+            )
+            .await
+            .unwrap();
+            let tags: Vec<CodexTagSummary> =
+                serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+            assert!(tags
+                .windows(2)
+                .all(|w| w[0].usage_count >= w[1].usage_count));
+            let mut counts: Vec<_> = tags
+                .iter()
+                .map(|tag| (tag.name.as_str(), tag.usage_count))
+                .collect();
+            counts.sort_unstable();
+            let mut expected = vec![("hidden-only", 0), ("shared", 3), ("unused", 0)];
+            if type_filter.is_none() {
+                expected.insert(1, ("location", 1));
+            }
+            assert_eq!(counts, expected, "type_filter = {type_filter:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_project_stats_excludes_hidden_entries_from_codex_counts() {
+        let server = seed_hidden_codex_counts();
+        let result = crate::tools::project::get_project_stats(&server)
+            .await
+            .unwrap();
+        let stats: ProjectStats =
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(stats.scene_count, 3);
+        assert_eq!(stats.folder_count, 1);
+        assert_eq!(
+            stats.status_distribution,
+            vec![("draft".to_string(), 2), ("outline".to_string(), 1)]
+        );
+        assert_eq!(stats.codex_entry_count, 3);
+        assert_eq!(
+            stats.codex_by_type,
+            vec![("Character".to_string(), 2), ("Location".to_string(), 1)]
+        );
     }
 
     // ── Chat executor parity reads ───────────────────────────────────────────
