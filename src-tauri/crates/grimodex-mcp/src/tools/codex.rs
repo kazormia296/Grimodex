@@ -976,21 +976,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_codex_entry_omits_hidden_phases_by_id_and_excludes_the_entry_by_name() {
+    async fn get_codex_entry_omits_hidden_phases_and_keeps_null_phases_by_id_and_name() {
         let server = make_writable_server();
         seed_phase_entry(&server);
         let json = get_codex_json(&server, Some("e-aria"), None).await;
         // 項目そのもの（base）は今までどおり見える。
         assert!(json.contains("aria-base-summary"), "{json}");
-        // 公開の Phase は返り、hidden の Phase と、hidden を継承しうる NULL の Phase は返らない。
+        // hidden の Phase だけ除き、NULL override の Phase は返す。
         assert!(json.contains("visible-phase"), "{json}");
+        assert!(json.contains("null-phase-label"), "{json}");
+        assert!(json.contains("null-phase-content"), "{json}");
         for leaked in [
             "secret-phase-label",
             "secret-phase-summary",
             "secret-phase-content",
             "scene-secret-anchor",
-            "null-phase-label",
-            "null-phase-content",
         ] {
             assert!(!json.contains(leaked), "{leaked} leaked: {json}");
         }
@@ -1001,11 +1001,17 @@ mod tests {
             .iter()
             .map(|p| p["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, vec!["ph-ok"]);
+        assert_eq!(ids, vec!["ph-ok", "ph-null"]);
 
         let json = get_codex_json(&server, None, Some("Ari")).await;
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(v, serde_json::json!([]));
+        let ids: Vec<&str> = v[0]["phases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["ph-ok", "ph-null"]);
     }
 
     #[tokio::test]
