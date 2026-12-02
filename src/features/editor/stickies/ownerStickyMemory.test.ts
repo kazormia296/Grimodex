@@ -85,6 +85,20 @@ beforeEach(() => {
 });
 
 describe("createOwnerStickyMemory", () => {
+  it("hands out what it read before the delete, and nothing when the read failed", async () => {
+    put(sticky("a", snippetKey));
+    const memory = createOwnerStickyMemory("p1");
+    expect(memory.captured("snippet-1")).toEqual([]);
+
+    await memory.capture("snippet-1", snippetStickyKeys("snippet-1"));
+    dropOwner();
+    expect(memory.captured("snippet-1")).toEqual([sticky("a", snippetKey)]);
+
+    h.list.mockRejectedValueOnce(new Error("unreadable"));
+    await memory.capture("snippet-1", snippetStickyKeys("snippet-1"));
+    expect(memory.captured("snippet-1")).toEqual([]);
+  });
+
   it("re-creates the deleted owner's stickies with the same ids and fields", async () => {
     put(sticky("b", snippetKey, "second"));
     put(sticky("a", snippetKey, "first"));

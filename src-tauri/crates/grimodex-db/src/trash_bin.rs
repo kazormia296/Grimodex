@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use super::{
     change_events::AppendChangeEvent,
+    editor_stickies,
     idempotency::{
         insert_idempotent_response, load_idempotent_response, load_row, payload_fingerprint,
         run_atomic_create, IdempotencyRequest,
@@ -289,6 +290,67 @@ struct RestoredStructure {
     change_kind: &'static str,
     snapshot: Value,
     scene_id: Option<String>,
+}
+
+fn restored_sticky_payload(
+    value: &Value,
+    item_id: &str,
+    index: usize,
+    project_id: &str,
+    document_key: &str,
+) -> Option<editor_stickies::CreatePayload> {
+    Some(editor_stickies::CreatePayload {
+        body: optional_string(value, "body")?,
+        palette_id: optional_string(value, "paletteId")?,
+        color_slot: optional_i64(value, "colorSlot")?,
+        inline_offset: value.get("inlineOffset")?.as_f64()?,
+        block_offset: value.get("blockOffset")?.as_f64()?,
+        z_index: optional_i64(value, "zIndex")?,
+        id: Some(format!("restored-sticky:{item_id}:{index:04}")),
+        project_id: project_id.to_string(),
+        document_key: document_key.to_string(),
+    })
+}
+
+fn restore_editor_stickies_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    item_id: &str,
+    sub_kind: &str,
+    item_payload: &Value,
+    restored: &mut RestoredStructure,
+) -> anyhow::Result<()> {
+    let (key_prefix, key_suffix) = match sub_kind {
+        "scene" => ("tree:database:", ""),
+        "codex-entry" => ("codex:", ":base"),
+        "snippet" => ("snippet:", ""),
+        _ => return Ok(()),
+    };
+    let stickies = match item_payload.get("stickies") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Array(stickies)) => stickies,
+        Some(_) => {
+            restored.broken_links.push("stickies".to_string());
+            return Ok(());
+        }
+    };
+    let encoded_id = editor_stickies::encode_component(&restored.new_id);
+    let document_key = format!("{key_prefix}{encoded_id}{key_suffix}");
+    let mut has_broken_sticky = false;
+    for (index, value) in stickies.iter().enumerate() {
+        let Some(sticky) =
+            restored_sticky_payload(value, item_id, index, project_id, &document_key)
+                .filter(|sticky| editor_stickies::validate_create_content(sticky).is_ok())
+        else {
+            has_broken_sticky = true;
+            continue;
+        };
+        editor_stickies::create_with_conn(conn, sticky)?;
+    }
+    if has_broken_sticky {
+        restored.broken_links.push("stickies".to_string());
+    }
+    Ok(())
 }
 
 fn restore_scene_in_tx(
@@ -833,7 +895,7 @@ pub fn restore(
             "text-fragment restore is editor-local and cannot use trash_bin_restore"
         );
         let item_payload: Value = serde_json::from_str(&trash_row.2)?;
-        let restored = match trash_row.1.as_str() {
+        let mut restored = match trash_row.1.as_str() {
             "scene" => {
                 restore_scene_in_tx(&tx, &payload.project_id, &payload.item_id, &item_payload)?
             }
@@ -861,6 +923,14 @@ pub fn restore(
             }
             other => anyhow::bail!("unsupported structural Trash subKind '{other}'"),
         };
+        restore_editor_stickies_in_tx(
+            &tx,
+            &payload.project_id,
+            &payload.item_id,
+            &trash_row.1,
+            &item_payload,
+            &mut restored,
+        )?;
         let occurred_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let timestamp = Utc::now().timestamp_millis();
         let change_event_uid = uuid::Uuid::new_v4().to_string();
@@ -1015,6 +1085,8 @@ pub fn prune(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod stickies;
 
     fn test_db() -> Database {
         crate::test_support::current_schema_memory().expect("current-schema fixture")

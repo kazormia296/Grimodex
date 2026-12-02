@@ -458,6 +458,7 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
       projectId: captured.projectId,
       snippet: captured,
       tempId: trashTempId,
+      stickies: stickies.captured(id),
     });
     const journalId = deletionReceipt.undoJournalId;
     if (!journalId) return;
