@@ -6,6 +6,7 @@ import {
   updateEndpoint,
   removeEndpoint,
   applyEndpointsToSettings,
+  endpointOrigin,
 } from "./openaiCompatibleEndpointsHelpers";
 import {
   DEFAULT_AI_SETTINGS,
@@ -111,5 +112,37 @@ describe("openaiCompatibleEndpointsHelpers", () => {
     expect(out.openaiCompatible.baseUrl).toBe("");
     // 既存のサブフィールドは温存（downgrade で baseUrl だけ消える）。
     expect(out.openaiCompatible.customMaxContext).toBe(1234);
+  });
+});
+
+describe("endpointOrigin", () => {
+  it("scheme・host・port だけを見る（path・末尾の / は同じ接続先）", () => {
+    expect(endpointOrigin("http://localhost:1234/v1")).toBe(
+      "http://localhost:1234",
+    );
+    expect(endpointOrigin("http://localhost:1234/other/")).toBe(
+      "http://localhost:1234",
+    );
+    expect(endpointOrigin("https://API.example.com:443/v1")).toBe(
+      "https://api.example.com",
+    );
+  });
+
+  it("scheme・host・port のどれかが違えば別の接続先", () => {
+    const base = endpointOrigin("http://localhost:1234/v1");
+    expect(endpointOrigin("https://localhost:1234/v1")).not.toBe(base);
+    expect(endpointOrigin("http://127.0.0.1:1234/v1")).not.toBe(base);
+    expect(endpointOrigin("http://localhost:1235/v1")).not.toBe(base);
+  });
+
+  it("http／https として読めない URL は空", () => {
+    for (const url of [
+      "",
+      "localhost:1234",
+      "ftp://example.com",
+      "not a url",
+    ]) {
+      expect(endpointOrigin(url), url).toBe("");
+    }
   });
 });
