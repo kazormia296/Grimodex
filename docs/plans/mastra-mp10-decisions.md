@@ -16,7 +16,7 @@
 - memory factory は `bufferTokens:false`、`bufferOnIdle:false`、`agentManaged:false`、`observeAttachments:false` を明示する（`electron/main/mastra/memoryConfiguration.ts`）。
 - SDK の既定では tool 本文が同 turn の step 間 observer と題名 prompt に入る場合がある。MP-10 の memory factory では observer に渡す直前に除外する（第 6 節）。同意・保持・prompt の要件は第 7 節の 2026-11-29 更新を参照。
 
-問45の同一 thread 内の前後取得では、`NativeMemoryStorage.listMessages` が SDK の `include` で指定された message ID と前後の件数を Native に渡す。Native は要求した thread 内で通常ページと前後の範囲を合わせ、重複を除いて時系列に返す。逆順指定にも従う。`perPage:0` は前後の範囲だけを返す。通常の前後取得では、チャット本文と Mastra の message parts を読むのは返す行だけ。metadata フィルタを指定した場合は、SQLite が候補の parts から metadata を抽出し、該当判定に使う metadata だけを Rust に渡す。実 SDK のメモリ内ストアとの照合は `electron/main/mastraMemory.pipeline.spec.ts` に置く。ベクトル検索に対する thread 条件の配線は別途扱う。
+前後取得の現行実装は同じ会話の中だけを読む。別の会話も対象とする過去の会話検索につなぐ前に、取得範囲を修正する必要がある。`NativeMemoryStorage.listMessages` が SDK の `include` で指定された message ID と前後の件数を Native に渡す。Native は要求した thread 内で通常ページと前後の範囲を合わせ、重複を除いて時系列に返す。逆順指定にも従う。`perPage:0` は前後の範囲だけを返す。通常の前後取得では、チャット本文と Mastra の message parts を読むのは返す行だけ。metadata フィルタを指定した場合は、SQLite が候補の parts から metadata を抽出し、該当判定に使う metadata だけを Rust に渡す。実 SDK のメモリ内ストアとの照合は `electron/main/mastraMemory.pipeline.spec.ts` に置く。ベクトル検索に対する thread 条件の配線は別途扱う。
 
 ### 2026-11-30 の手元測定
 

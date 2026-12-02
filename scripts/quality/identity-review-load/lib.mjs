@@ -398,6 +398,14 @@ export function assertOutputClean(output, scenesTexts) {
  * 停止だけの abort_* は含めない。一覧と source の一致は lib.test.mjs が検査する。
  */
 export const EXTERNAL_COMMANDS = Object.freeze([
+  "author_memory_note_get",
+  "author_memory_note_set",
+  "author_memory_observations_clear",
+  "author_memory_setting_set",
+  "author_memory_settings_get",
+  "mastra_memory_consent_request",
+  "mastra_memory_consent_revoke",
+  "mastra_memory_consent_status",
   "narrative_extraction_claim_task",
   "nir1_entity_relation_approved_codex_filter",
   "nir1_pack_context",

@@ -58,19 +58,38 @@ describe("Mastra memory configuration", () => {
 
   it("sets the active memory options explicitly", () => {
     const options = memoryConfig("ja").options!;
+    expect(options.lastMessages).toBe(10);
     expect(options.generateTitle).toBe(false);
     expect(options.observationalMemory).toMatchObject({
       model: { modelId: "primary" },
       retrieval: false,
+      scope: "thread",
+      shareTokenBudget: false,
       observation: {
+        messageTokens: 30_000,
+        maxTokensPerBatch: 10_000,
         bufferTokens: false,
         bufferOnIdle: false,
         observeAttachments: false,
+        observeOnContextOverflow: true,
         manageWorkingMemory: false,
         threadTitle: false,
+        maxRetries: 0,
+        continuationHints: true,
+        failurePolicy: "abort",
+      },
+      reflection: {
+        observationTokens: 40_000,
+        maxRetries: 0,
+        continuationHints: true,
+        failurePolicy: "abort",
       },
     });
-    expect(options.semanticRecall).toMatchObject({ scope: "thread" });
+    expect(options.semanticRecall).toEqual({
+      scope: "thread",
+      topK: 4,
+      messageRange: { before: 1, after: 1 },
+    });
     expect(options.workingMemory).toMatchObject({
       enabled: false,
       scope: "resource",
@@ -80,11 +99,20 @@ describe("Mastra memory configuration", () => {
   });
 
   it.each([
-    ["ja", "ruri_v3_30m_golden.json"],
-    ["en", "bge_small_en_v15_golden.json"],
+    ["ja", "ja"],
+    ["ja-JP", "ja"],
+    ["fr", "ja"],
+    ["", "ja"],
+    ["EN-US", "ja"],
+    ["en", "en"],
+    ["en-GB", "en"],
   ])(
-    "returns the Native %s vectors in input order at the configured dimension",
-    async (language, fixture) => {
+    "embeds project language %j with the scene index's %s model and dimension",
+    async (language, embeddingLanguage) => {
+      const fixture =
+        embeddingLanguage === "en"
+          ? "bge_small_en_v15_golden.json"
+          : "ruri_v3_30m_golden.json";
       const golden = JSON.parse(
         readFileSync(path.resolve("src-tauri/tests/fixtures", fixture), "utf8"),
       ) as {
@@ -109,10 +137,13 @@ describe("Mastra memory configuration", () => {
         );
       const config = memoryConfig(language, native);
       expect(config.embeddingDimension).toBe(golden.embedding_dim);
+      expect(config.embedder).toMatchObject({
+        modelId: `grimodex-local-memory-${embeddingLanguage}`,
+      });
       await expect(embed(config, values)).resolves.toMatchObject({
         embeddings: vectors,
       });
-      expect(native).toHaveBeenCalledExactlyOnceWith(language, values);
+      expect(native).toHaveBeenCalledExactlyOnceWith(embeddingLanguage, values);
     },
   );
 
@@ -131,16 +162,6 @@ describe("Mastra memory configuration", () => {
       );
     },
   );
-
-  it("keeps memory configurable for other languages and does not embed with another model", async () => {
-    const native = vi.fn<NapiMemoryBackendLike["memoryEmbedTexts"]>();
-    const config = memoryConfig("other", native);
-    expect(config.embeddingDimension).toBeUndefined();
-    await expect(embed(config, ["texte"])).rejects.toThrow(
-      "MEMORY_EMBED_INVALID_LANGUAGE",
-    );
-    expect(native).not.toHaveBeenCalled();
-  });
 
   it("preserves the Native model-unavailable error", async () => {
     const missing = new Error("MEMORY_EMBED_MODEL_UNAVAILABLE");

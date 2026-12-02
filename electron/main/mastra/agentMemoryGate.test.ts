@@ -138,4 +138,44 @@ describe("Mastra Memory flag M seam", () => {
       expect.objectContaining({ memory: { thread: "s1", resource: "r1" } }),
     );
   });
+
+  it.each([false, true])(
+    "uses the scoped author notes only when enabled (%s)",
+    async (authorWorkingMemoryEnabled) => {
+      const native = mockBackend();
+      const note = "Use short paragraphs.\nThe voice is restrained.";
+      vi.mocked(native.memoryResourceRead).mockResolvedValue(
+        JSON.stringify({ id: "r1", workingMemory: note }),
+      );
+      await new MemoryRuntimeOwner(native).withTurn(
+        () => {},
+        (backend) =>
+          createMastraAgentRuntime().runTurn({
+            ...turn({
+              backend,
+              projectId: "p1",
+              chatSessionId: "s1",
+              authorWorkingMemoryEnabled,
+            }),
+            systemCacheSegments: ["system"],
+            systemVolatileTail: "current context",
+          }),
+      );
+
+      const instructions = mocks.configs[0]?.instructions as string;
+      const tail = mocks.generate.mock.calls[0]?.[1]?.providerOptions.grimodex
+        .systemVolatileTail as string;
+      if (authorWorkingMemoryEnabled) {
+        expect(instructions).toContain(JSON.stringify(note));
+        expect(instructions).toContain("Only the author can change");
+        expect(tail).toContain(JSON.stringify(note));
+        expect(tail).toContain("current context");
+      } else {
+        expect(instructions).toBe("system");
+        expect(tail).toBe("current context");
+      }
+      expect(mocks.configs[0]?.tools).toEqual({});
+      expect(native.memoryResourceWrite).not.toHaveBeenCalled();
+    },
+  );
 });
