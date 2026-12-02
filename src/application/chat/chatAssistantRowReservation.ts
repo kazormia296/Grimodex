@@ -217,3 +217,30 @@ export function createAssistantRowReservation(deps: {
     },
   };
 }
+
+/**
+ * 再生成した返答を残せたら、置き換える元の返答を消す（1 回だけ）。
+ * `mayReplace` はその時点で書き込んでよいかを返す。
+ */
+export function createAssistantReplacement(deps: {
+  replacementMessageId: string | null;
+  defaultMayReplace: () => boolean;
+  deleteMessage: (messageId: string) => Promise<unknown>;
+  removeFromView: (messageId: string) => void;
+  logFailure: (error: unknown) => void;
+  notifyFailure: () => void;
+}): (mayReplace?: () => boolean) => Promise<void> {
+  let committed = false;
+  return async (mayReplace = deps.defaultMayReplace) => {
+    const messageId = deps.replacementMessageId;
+    if (!messageId || committed || !mayReplace()) return;
+    try {
+      await deps.deleteMessage(messageId);
+      committed = true;
+      if (mayReplace()) deps.removeFromView(messageId);
+    } catch (error) {
+      deps.logFailure(error);
+      if (mayReplace()) deps.notifyFailure();
+    }
+  };
+}
