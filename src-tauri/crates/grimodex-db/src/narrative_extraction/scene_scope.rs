@@ -2583,8 +2583,7 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    fn seed_migrated_db(db: &Database) {
-        db.migrate().expect("migrate database");
+    fn seed_db(db: &Database) {
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO projects (id, title) VALUES ('p1', 'Project')",
@@ -2614,12 +2613,15 @@ mod tests {
 
     fn migrated_db_at(path: &Path) -> Database {
         let db = Database::new(path).expect("open database");
-        seed_migrated_db(&db);
+        db.migrate().expect("migrate database");
+        seed_db(&db);
         db
     }
 
     fn migrated_db() -> Database {
-        migrated_db_at(Path::new(":memory:"))
+        let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
+        seed_db(&db);
+        db
     }
 
     fn scope_digest(db: &Database) -> String {

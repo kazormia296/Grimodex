@@ -381,7 +381,7 @@ pub(in crate::narrative_extraction) mod tests {
         update_narrative_scene_scope_registry, NarrativeSceneScopeRegistryUpdatePayload,
         NarrativeSceneScopeUpdatePayload, NarrativeSceneScopeUpdateV1,
     };
-    use crate::test_support::fresh_migrated_memory;
+    use crate::test_support::current_schema_memory;
     use crate::Database;
     use grimodex_core::narrative_project_scope_authority::{
         build_narrative_project_scope_authority_v1, NarrativeProjectScopeAuthoritySceneInputV1,
@@ -818,7 +818,7 @@ pub(in crate::narrative_extraction) mod tests {
     /// f1 and s3 at the root; a note n1; a character c1; a second project p2
     /// with its own Scene sp2. Every Scene is bound.
     pub(in crate::narrative_extraction) fn fixture() -> Database {
-        let db = fresh_migrated_memory().expect("migrated database");
+        let db = current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             for project in ["p1", "p2"] {
                 conn.execute(

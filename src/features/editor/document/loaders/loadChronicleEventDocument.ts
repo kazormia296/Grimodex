@@ -1,6 +1,6 @@
 import * as chronicleApi from "@/features/chronicle/api";
 import { getCurrentProjectId } from "@/features/project/projectStore";
-import { tiptapContentFromDb } from "@/lib/prosemirror";
+import { readStoredBody } from "../readStoredBody";
 import type { EditorDocumentIdentity, LoadedEditorDocument } from "../types";
 
 export interface ChronicleEventDocumentLoadServices {
@@ -38,7 +38,7 @@ export async function loadChronicleEventDocument(
   }
   return {
     binding: { ...binding, loadedVersion: event.version },
-    content: tiptapContentFromDb(event.detail),
+    content: readStoredBody(event.detail),
     title: event.title ?? "",
   };
 }

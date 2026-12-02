@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
+import { getSchema, type JSONContent } from "@tiptap/core";
+import type { Schema } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 import { useAttribution } from "@/features/attribution/useAttribution";
@@ -21,6 +23,7 @@ import {
   readDetailContent,
   type DetailContent,
 } from "@/features/editor/detailEditorExtensions";
+import { readStoredBody } from "@/features/editor/document/readStoredBody";
 import { useDetailContentGuard } from "@/features/editor/useDetailContentGuard";
 import { DetailUnreadableNotice } from "@/features/editor/DetailUnreadableNotice";
 import {
@@ -66,15 +69,34 @@ interface CodexContentEditorProps {
   basic?: boolean;
 }
 
-/** 素の欄の読み方。JSON でない本文は空になる。 */
+let basicSchema: Schema | null = null;
+
+/**
+ * 素の欄の読み方。本文の doc の JSON はこれまでどおり。ほかは中央と同じ読み方にし、
+ * 素の欄で持てない記法がある時は読めない扱いにする（落として保存しない）。
+ */
 function readBasicContent(raw: string): DetailContent {
   if (!raw || raw === "{}") return { readable: true, content: "" };
   try {
-    return { readable: true, content: JSON.parse(raw) as object };
+    const parsed: unknown = JSON.parse(raw);
+    // 「2026」「[1]」や doc でない object は、JSON として読めても平文。
+    if ((parsed as { type?: unknown } | null)?.type === "doc") {
+      return { readable: true, content: parsed as object };
+    }
   } catch {
-    return { readable: true, content: "" };
+    // JSON でない本文は平文か HTML。
+  }
+  const content = readStoredBody(raw) as JSONContent;
+  try {
+    basicSchema ??= getSchema(basicExtensions());
+    basicSchema.nodeFromJSON(content).check();
+    return { readable: true, content };
+  } catch {
+    return { readable: false };
   }
 }
+
+const basicExtensions = () => [StarterKit.configure(), AuthorshipMark];
 
 export function CodexContentEditor({
   content,
@@ -151,9 +173,7 @@ export function CodexContentEditor({
 
   const editor = useEditor(
     {
-      extensions: basic
-        ? [StarterKit.configure(), AuthorshipMark]
-        : getDetailEditorExtensions(),
+      extensions: basic ? basicExtensions() : getDetailEditorExtensions(),
       content: initialContent,
       onCreate: () => {
         loadedTimelapseAuthorityRef.current = timelapseAuthority;

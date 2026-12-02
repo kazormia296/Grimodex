@@ -1,3 +1,4 @@
+import type { ChatState } from "./chatStoreTypes";
 import { resolveAgentPrivacyPlan } from "@/features/chat/agent/agentPrivacy";
 import { getEffortForTask } from "@/features/chat/agent/modelLimits";
 import type { WebSearchConfig } from "@/features/chat/agent/agentTypes";
@@ -13,9 +14,10 @@ import {
   isRagCapableProvider,
   useAiSettingsStore,
 } from "@/features/chat/store";
-import type { AiProvider } from "@/features/chat/types";
+import type { AiProvider, AiSettings } from "@/features/chat/types";
 import {
   resolveChatTurnRoute,
+  resolvedChatTurnRouteAuthorityKey,
   type ResolvedChatTurnRoute,
 } from "@/features/chat/turn/resolveTurnRoute";
 import {
@@ -159,22 +161,33 @@ export function resolveConversationPreflightTarget(): AgentPreflightTarget {
   };
 }
 
+/**
+ * 送った回で、送信時の値を引数に固定して送る設定。回の途中で変えても、その回が送る
+ * 内容は変わらない（送信の受け側もこの 2 項目を設定から読まない）。
+ */
+type TurnPinnedAiSettings = Pick<
+  AiSettings,
+  "thinkingEnabled" | "reasoningEffortOverride"
+>;
+
 export function resolveCurrentPreflightRoute(
   surface: "chat" | "agent",
+  pinned?: TurnPinnedAiSettings,
 ): ResolvedChatTurnRoute | null {
   const aiState = useAiSettingsStore.getState();
   if (!aiState.settings) return null;
+  const settings = { ...aiState.settings, ...pinned };
   const crossProvider = getCrossProviderChatOverride();
   const composerModel = aiState.chatModelOverride;
   const role = resolveRolePathConfig(
     surface === "agent" ? "chat_agent_main" : "chat_stream_non_agent",
     undefined,
-    aiState.settings.provider,
+    settings.provider,
   );
   return resolveChatTurnRoute({
     surface,
-    activeSettings: aiState.settings,
-    activeApiVariant: getChatApiVariant(aiState.settings.model),
+    activeSettings: settings,
+    activeApiVariant: getChatApiVariant(settings.model),
     composer: composerModel
       ? {
           model: composerModel,
@@ -197,9 +210,8 @@ export function resolveCurrentPreflightRoute(
       : null,
     taskEffort: getEffortForTask(surface),
     thinkingDisplay: "summarized",
-    thinkingEnabled: aiState.settings.thinkingEnabled,
-    reasoningEffortOverride:
-      aiState.settings.reasoningEffortOverride ?? undefined,
+    thinkingEnabled: settings.thinkingEnabled,
+    reasoningEffortOverride: settings.reasoningEffortOverride ?? undefined,
   });
 }
 
@@ -346,5 +358,118 @@ export function isSameAgentPreflightAuthority(
     left.agentRoleModel === right.agentRoleModel &&
     left.conversationRoleModel === right.conversationRoleModel &&
     left.roleProviders === right.roleProviders
+  );
+}
+
+/** キーの順に依らない比較用の文字列。 */
+const canonicalJson = (value: unknown): string =>
+  JSON.stringify(value, (_key, nested: unknown) =>
+    nested && typeof nested === "object" && !Array.isArray(nested)
+      ? Object.fromEntries(
+          Object.entries(nested).sort(([a], [b]) => (a < b ? -1 : 1)),
+        )
+      : nested,
+  ) ?? "null";
+
+/**
+ * 送った回の途中で、送信時の条件（AI の設定と経路）が保たれているか。
+ *
+ * agent の回で送信を始めた後は、Thinking と推論の強さを送信時の値に置き換えて比べる
+ * （各回はこの 2 項目を送信時の値で引数に固定して送る）。置き換えるのはこの 2 項目
+ * だけで、ほかの項目の変化は（後で足す項目も含めて）不一致になる。送信を始める前と
+ * agent でない回は、そのまま比べる（要約などが今の値を読むため）。
+ */
+export function isTurnSendConditionUnchanged(
+  input: {
+    preflightAuthority: AgentPreflightAuthority;
+    turnRouteAuthorityKey: string | null;
+    agentModeForThisSend: boolean;
+    capturedRagEnabled: boolean;
+    useAgentPath: boolean;
+  },
+  transportStarted: boolean,
+): boolean {
+  const current = captureAgentPreflightAuthority();
+  const sent = JSON.parse(
+    input.preflightAuthority.settings,
+  ) as AiSettings | null;
+  if (!(input.useAgentPath && transportStarted && sent)) {
+    return (
+      isSameAgentPreflightAuthority(input.preflightAuthority, current) &&
+      resolvedChatTurnRouteAuthorityKey(
+        resolveCurrentChatTurnPolicy({
+          agentMode: input.agentModeForThisSend,
+          ragEnabled: input.capturedRagEnabled,
+        }).route,
+      ) === input.turnRouteAuthorityKey
+    );
+  }
+  const pinned: TurnPinnedAiSettings = {
+    thinkingEnabled: sent.thinkingEnabled,
+    reasoningEffortOverride: sent.reasoningEffortOverride,
+  };
+  const now = JSON.parse(current.settings) as AiSettings | null;
+  const sameSettings = isSameAgentPreflightAuthority(
+    { ...input.preflightAuthority, settings: canonicalJson(sent) },
+    { ...current, settings: canonicalJson(now && { ...now, ...pinned }) },
+  );
+  if (!sameSettings) return false;
+  const routeKey = (key: string | null): string =>
+    canonicalJson(key === null ? null : JSON.parse(key));
+  const { route } = resolveChatTurnRoutePolicy({
+    agentMode: input.agentModeForThisSend,
+    ragEnabled: input.capturedRagEnabled,
+    resolveRouteForSurface: (surface) =>
+      resolveCurrentPreflightRoute(surface, pinned),
+  });
+  return (
+    routeKey(resolvedChatTurnRouteAuthorityKey(route)) ===
+    routeKey(input.turnRouteAuthorityKey)
+  );
+}
+
+type TurnConversationState = Pick<
+  ChatState,
+  | "activeProjectId"
+  | "activeSessionId"
+  | "chatScope"
+  | "scopeAnchorId"
+  | "threadFocusOverride"
+  | "activeSceneId"
+>;
+
+/** 送信開始時の会話（作品・会話・範囲・時点）。 */
+export interface CapturedTurnConversation {
+  turnProjectId: string;
+  turnSessionId: string | null;
+  chatScope: ChatState["chatScope"];
+  scopeAnchorId: ChatState["scopeAnchorId"];
+  threadFocusOverride: ChatState["threadFocusOverride"];
+  effectiveSceneId: string | null;
+  activeSceneId: ChatState["activeSceneId"];
+}
+
+/** この回の会話のままか。 */
+export function isTurnConversationCurrent(
+  current: TurnConversationState,
+  fallbackProjectId: () => string | null,
+  captured: CapturedTurnConversation,
+): boolean {
+  const currentProjectId = current.activeProjectId ?? fallbackProjectId();
+  const sameThreadFocus =
+    current.threadFocusOverride?.threadId ===
+    captured.threadFocusOverride?.threadId;
+  const sameScene = current.activeSceneId === captured.activeSceneId;
+  const sameTemporalAnchor =
+    captured.effectiveSceneId !== null
+      ? captured.turnSessionId !== null || sameScene
+      : sameScene;
+  return (
+    currentProjectId === captured.turnProjectId &&
+    current.activeSessionId === captured.turnSessionId &&
+    current.chatScope === captured.chatScope &&
+    current.scopeAnchorId === captured.scopeAnchorId &&
+    sameThreadFocus &&
+    sameTemporalAnchor
   );
 }

@@ -1649,7 +1649,11 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       isReplaying: () => useGlobalHistoryStore.getState().isReplaying,
       pushHistory: (command) => useGlobalHistoryStore.getState().push(command),
       closeTabs: closeEditorDocumentTabs,
-      captureTrash: (input) => captureSceneDeletion(input),
+      captureTrash: (input) =>
+        captureSceneDeletion({
+          ...input,
+          stickies: stickies.captured(input.node.id),
+        }),
       cancelTrash: cancelPendingTrash,
       makeTrashTempId: (node) =>
         `trash-${node.nodeType}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${node.id}`,

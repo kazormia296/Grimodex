@@ -13,9 +13,12 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import { serializeSnippet } from "@/features/editor/document/saveEditorDocument";
 import {
   NOTATION_DOC,
+  PLAIN_BODIES,
   STRING_BODIES,
   UNREADABLE_DOC,
   centralSchema,
+  expectedShape,
+  lineShape,
   normalizeDoc,
   typeText,
 } from "@/test-utils/detailNotationFixture";
@@ -304,26 +307,22 @@ describe("本文の読み方", () => {
     expect(readDetailContent(raw)).toEqual({ readable: true, content: "" });
   });
 
-  it.each([
-    "平文の本文",
-    "一行目\n二行目\n\n三行目",
-    "# 見出し\n- 項目\n\n**強調**",
-    "<p>HTML</p><p>二段落目</p>",
-    "{壊れた JSON",
-    "[1]",
-  ])("JSON の object でない %j は master と同じ HTML の読み方になる", (raw) => {
-    const master = new Editor({
-      extensions: [StarterKit.configure(), AuthorshipMark],
-      content: raw,
-    });
-    const editor = openRaw(raw);
+  it.each(PLAIN_BODIES)(
+    "平文: $name は行ごとの段落にして文字を保つ",
+    ({ raw, lines }) => {
+      const editor = openRaw(raw);
 
-    expect(
-      typeof (readDetailContent(raw) as { content: unknown }).content,
-    ).toBe("object");
-    expect(editor.getText()).toBe(master.getText());
-    expect(editor.state.doc.childCount).toBe(master.state.doc.childCount);
-    master.destroy();
+      expect(lineShape(editor.getJSON())).toEqual(expectedShape(lines));
+      editor.destroy();
+    },
+  );
+
+  it("保存済み HTML は HTML として読む", () => {
+    const editor = openRaw("<p>HTML</p><p>二段落目</p>");
+
+    expect(lineShape(editor.getJSON())).toEqual(
+      expectedShape(["HTML", "二段落目"]),
+    );
     editor.destroy();
   });
 
@@ -363,11 +362,20 @@ describe("本文の読み方", () => {
       "置けない場所の node",
       { type: "doc", content: [{ type: "text", text: "a" }] },
     ],
-    ["doc でない object", { type: "paragraph" }],
-    ["別の形の JSON", { foo: 1 }],
   ])("%s は読めない", (_name, content) => {
     expect(readDetailContent(JSON.stringify(content))).toEqual({
       readable: false,
     });
+  });
+
+  it.each([
+    ["doc でない node の object", { type: "paragraph" }],
+    ["別の形の JSON", { foo: 1 }],
+  ])("%s は本文の JSON ではないので、文字のまま読む", (_name, content) => {
+    const raw = JSON.stringify(content);
+    const editor = openRaw(raw);
+
+    expect(lineShape(editor.getJSON())).toEqual(expectedShape([raw]));
+    editor.destroy();
   });
 });

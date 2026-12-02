@@ -465,9 +465,8 @@ pub fn rebuild_en_fts_sql(conn: &Connection) -> rusqlite::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::{to_fts_match, Database};
+    use crate::test_support::current_schema_memory;
 
     #[test]
     fn quotes_tokens_and_joins_with_or() {
@@ -501,8 +500,7 @@ mod tests {
 
     #[test]
     fn chat_history_search_is_project_scoped_and_excludes_system_messages() {
-        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-        db.migrate().expect("migrate");
+        let db = current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             conn.execute_batch(
                 "INSERT INTO projects (id, title, language, created_at, updated_at)
@@ -597,8 +595,7 @@ mod tests {
 
     #[test]
     fn scenes_scope_returns_archived_scenes_on_the_fts_arm() {
-        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-        db.migrate().expect("migrate");
+        let db = current_schema_memory().expect("current-schema fixture");
         seed_scene_search(&db, "ja", "lighthouse");
         let rows = db
             .search_fts("lp", "lighthouse", "scenes", 50)
@@ -611,8 +608,7 @@ mod tests {
 
     #[test]
     fn scenes_scope_returns_archived_scenes_on_the_like_arm() {
-        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-        db.migrate().expect("migrate");
+        let db = current_schema_memory().expect("current-schema fixture");
         // 3 codepoint 未満の語は LIKE の arm に落ちる。
         seed_scene_search(&db, "ja", "灯台");
         let rows = db
@@ -626,8 +622,7 @@ mod tests {
 
     #[test]
     fn scenes_scope_returns_archived_scenes_on_the_en_fts_arm() {
-        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-        db.migrate().expect("migrate");
+        let db = current_schema_memory().expect("current-schema fixture");
         seed_scene_search(&db, "en", "lighthouse");
         let rows = db
             .search_fts("lp", "lighthouse", "scenes", 50)
@@ -640,8 +635,7 @@ mod tests {
 
     #[test]
     fn scenes_scope_limit_is_filled_by_archived_scenes_that_rank_above_live_ones() {
-        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-        db.migrate().expect("migrate");
+        let db = current_schema_memory().expect("current-schema fixture");
         seed_scene_search(&db, "ja", "lighthouse");
         let rows = db
             .search_fts("lp", "lighthouse", "scenes", 2)
@@ -657,8 +651,7 @@ mod tests {
 
     #[test]
     fn all_scope_returns_archived_scenes() {
-        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-        db.migrate().expect("migrate");
+        let db = current_schema_memory().expect("current-schema fixture");
         seed_scene_search(&db, "ja", "lighthouse");
         let rows = db
             .search_fts("lp", "lighthouse", "all", 50)
@@ -673,8 +666,7 @@ mod tests {
     fn an_unknown_scope_answers_an_empty_list_not_an_error() {
         // 不明な scope を拒む分岐は無い（他の呼び手の前提。scenes_live の綴りの違いは
         // 空の結果になる）。この PR は変えない。
-        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-        db.migrate().expect("migrate");
+        let db = current_schema_memory().expect("current-schema fixture");
         seed_scene_search(&db, "ja", "lighthouse");
         let rows = db
             .search_fts("lp", "lighthouse", "scenes_liv", 50)
@@ -692,8 +684,7 @@ mod tests {
 
     #[test]
     fn scenes_live_drops_archived_scenes_on_the_fts_arm() {
-        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-        db.migrate().expect("migrate");
+        let db = current_schema_memory().expect("current-schema fixture");
         seed_scene_search(&db, "ja", "lighthouse");
         assert_eq!(
             sorted(live_ids(&db, "lighthouse", 50)),
@@ -703,16 +694,14 @@ mod tests {
 
     #[test]
     fn scenes_live_drops_archived_scenes_on_the_like_arm() {
-        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-        db.migrate().expect("migrate");
+        let db = current_schema_memory().expect("current-schema fixture");
         seed_scene_search(&db, "ja", "灯台");
         assert_eq!(sorted(live_ids(&db, "灯台", 50)), ["live-1", "live-2"]);
     }
 
     #[test]
     fn scenes_live_drops_archived_scenes_on_the_en_fts_arm() {
-        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-        db.migrate().expect("migrate");
+        let db = current_schema_memory().expect("current-schema fixture");
         seed_scene_search(&db, "en", "lighthouse");
         assert_eq!(
             sorted(live_ids(&db, "lighthouse", 50)),
@@ -726,8 +715,7 @@ mod tests {
         // なる。除いた後に効くので live の上位 2 件が返る。FTS の arm の ja・en の両表と、
         // LIKE の arm（rank が無い。rowid の順で archived が先に並ぶ形）で確かめる。
         for (language, word) in [("ja", "lighthouse"), ("en", "lighthouse"), ("ja", "灯台")] {
-            let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-            db.migrate().expect("migrate");
+            let db = current_schema_memory().expect("current-schema fixture");
             seed_scene_search(&db, language, word);
             assert_eq!(
                 sorted(live_ids(&db, word, 2)),
@@ -741,8 +729,7 @@ mod tests {
     #[test]
     fn scenes_live_ranks_the_live_scenes_in_the_same_order_as_scenes() {
         // live の中の順は scenes と同じ（絞りは順を変えない）。
-        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-        db.migrate().expect("migrate");
+        let db = current_schema_memory().expect("current-schema fixture");
         seed_scene_search(&db, "ja", "lighthouse");
         let all_scenes = ids(&db
             .search_fts("lp", "lighthouse", "scenes", 50)
@@ -756,8 +743,7 @@ mod tests {
 
     #[test]
     fn scenes_live_keeps_projects_apart() {
-        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-        db.migrate().expect("migrate");
+        let db = current_schema_memory().expect("current-schema fixture");
         seed_scene_search(&db, "ja", "lighthouse");
         let live = live_ids(&db, "lighthouse", 50);
         assert!(!live.iter().any(|id| id == "other-1"));
@@ -771,8 +757,7 @@ mod tests {
     fn scenes_live_keeps_a_live_scene_under_an_archived_folder() {
         // 行単位：場面自身の archived_at だけを見る。祖先の folder が archived でも、
         // 場面が live なら出る（core の search_scenes と同じ）。
-        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-        db.migrate().expect("migrate");
+        let db = current_schema_memory().expect("current-schema fixture");
         seed_scene_search(&db, "ja", "lighthouse");
         db.with_conn(|conn| {
             conn.execute(
@@ -795,8 +780,7 @@ mod tests {
 
     #[test]
     fn scenes_and_all_stay_unchanged_after_scenes_live_exists() {
-        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-        db.migrate().expect("migrate");
+        let db = current_schema_memory().expect("current-schema fixture");
         seed_scene_search(&db, "ja", "lighthouse");
         for scope in ["scenes", "all"] {
             let rows = db
@@ -812,8 +796,7 @@ mod tests {
 
     #[test]
     fn short_codex_and_snippet_search_preserves_tags_cache_matches() {
-        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-        db.migrate().expect("migrate");
+        let db = current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             conn.execute_batch(
                 "INSERT INTO codex_entries

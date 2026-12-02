@@ -4408,6 +4408,399 @@ describe("useChatStore", () => {
       }
     });
 
+    describe("AI settings changed while an Agent turn is pending", () => {
+      type AgentReply = Awaited<ReturnType<typeof chatApi.sendAgentMessage>>;
+      const textReply = (content: string): AgentReply => ({
+        blocks: [{ type: "text", content }],
+        stopReason: "end_turn",
+      });
+      const toolReply: AgentReply = {
+        blocks: [
+          {
+            type: "tool_use",
+            id: "call-1",
+            name: "search_codex",
+            input: { query: "灯台" },
+          },
+        ],
+        stopReason: "tool_use",
+      };
+      let useLicenseStore: Awaited<
+        typeof import("@/features/license/store")
+      >["useLicenseStore"];
+      let previousSettings: ReturnType<
+        typeof useAiSettingsStore.getState
+      >["settings"];
+      let prepare: ReturnType<
+        typeof useChatStore.getState
+      >["refreshContextLayers"];
+
+      beforeEach(async () => {
+        const { AGENT_TOOLS } = await import("./agent/toolDefinitions");
+        ({ useLicenseStore } = await import("@/features/license/store"));
+        previousSettings = useAiSettingsStore.getState().settings;
+        prepare = useChatStore.getState().refreshContextLayers;
+        useAiSettingsStore.setState({
+          settings: {
+            ...DEFAULT_AI_SETTINGS,
+            provider: "openrouter",
+            model: "openrouter/anthropic/claude-sonnet-4.6",
+            thinkingEnabled: true,
+          },
+        });
+        useChatStore.setState({
+          sessions: [session1],
+          activeSessionId: session1.id,
+          messages: [],
+          agentMode: true,
+          ragEnabled: false,
+          sessionAgentToolsSnapshot: AGENT_TOOLS.filter(
+            (tool) => tool.name === "search_codex",
+          ),
+          refreshContextLayers: vi
+            .fn()
+            .mockResolvedValue({ prompt: "test", layers: [], totalTokens: 1 }),
+        });
+        mockSendAgentMessage.mockReset();
+        mockGenerateSessionTitle.mockClear();
+      });
+
+      afterEach(() => {
+        useChatStore.setState({
+          agentMode: false,
+          sessionAgentToolsSnapshot: null,
+          refreshContextLayers: prepare,
+        });
+        useAiSettingsStore.setState({ settings: previousSettings });
+      });
+
+      async function startPendingTurn() {
+        const first = deferred<AgentReply>();
+        mockSendAgentMessage.mockImplementationOnce(() => first.promise);
+        const send = useChatStore
+          .getState()
+          .sendMessage("設定を変える前の依頼");
+        await vi.waitFor(
+          () => expect(mockSendAgentMessage).toHaveBeenCalledOnce(),
+          { timeout: 10_000 },
+        );
+        return { send, first };
+      }
+      const changeSettings = (
+        patch: Partial<NonNullable<typeof previousSettings>>,
+      ) =>
+        useAiSettingsStore.setState((state) => ({
+          settings: { ...state.settings!, ...patch },
+        }));
+      const stored = () =>
+        mockAddMessage.mock.calls.map((call) => ({
+          role: call[1],
+          content: call[2],
+          metadata: String(
+            (call[3] as { metadata?: string } | undefined)?.metadata ?? "",
+          ),
+        }));
+
+      it.each([
+        ["Thinking", { thinkingEnabled: false }],
+        ["reasoning effort", { reasoningEffortOverride: "high" as const }],
+      ])("stores the whole turn when %s changes", async (_label, patch) => {
+        const { send, first } = await startPendingTurn();
+        changeSettings(patch);
+        first.resolve(textReply("返答"));
+        await send;
+
+        expect(stored().map((row) => [row.role, row.content])).toEqual([
+          ["user", "設定を変える前の依頼"],
+          ["assistant", "返答"],
+        ]);
+        expect(stored()[1]!.metadata).not.toContain('"stopped"');
+        expect(mockGenerateSessionTitle).toHaveBeenCalledOnce();
+      });
+
+      it("sends the next call with the turn-start thinking after Thinking changes", async () => {
+        const { send, first } = await startPendingTurn();
+        mockSendAgentMessage.mockResolvedValueOnce(textReply("続きの返答"));
+        changeSettings({ thinkingEnabled: false });
+        first.resolve(toolReply);
+        await send;
+
+        expect(mockSendAgentMessage).toHaveBeenCalledTimes(2);
+        expect(mockSendAgentMessage.mock.calls[1]![3]).toEqual(
+          mockSendAgentMessage.mock.calls[0]![3],
+        );
+        expect(stored().map((row) => row.role)).toEqual(["user", "assistant"]);
+        expect(stored()[1]!.content).toBe("続きの返答");
+      });
+
+      it.each([
+        [
+          "the model",
+          () => changeSettings({ model: "openrouter/openai/gpt-5.2" }),
+        ],
+        [
+          "the composer model",
+          () =>
+            useAiSettingsStore.setState({
+              chatModelOverride: "openrouter/openai/gpt-5.2",
+            }),
+        ],
+        ["the provider", () => changeSettings({ provider: "anthropic" })],
+      ])(
+        "stores what arrived without a new send after %s changes",
+        async (_label, change) => {
+          const { send, first } = await startPendingTurn();
+          change();
+          first.resolve(textReply("返答"));
+          await send;
+
+          expect(mockSendAgentMessage).toHaveBeenCalledOnce();
+          expect(mockGenerateSessionTitle).not.toHaveBeenCalled();
+          expect(stored().map((row) => [row.role, row.content])).toEqual([
+            ["user", "設定を変える前の依頼"],
+            ["assistant", "返答"],
+          ]);
+        },
+      );
+
+      it("stops before the tool and the next send after the model changes, keeping the request", async () => {
+        const { send, first } = await startPendingTurn();
+        changeSettings({ model: "openrouter/openai/gpt-5.2" });
+        first.resolve(toolReply);
+        await send;
+
+        expect(mockSendAgentMessage).toHaveBeenCalledOnce();
+        expect(stored()[0]).toMatchObject({
+          role: "user",
+          content: "設定を変える前の依頼",
+        });
+        const assistant = useChatStore
+          .getState()
+          .messages.find((message) => message.role === "assistant");
+        expect(
+          JSON.parse(assistant?.metadata ?? "{}").tool_calls ?? [],
+        ).toEqual([]);
+        expect(mockGenerateSessionTitle).not.toHaveBeenCalled();
+      });
+
+      it("stores nothing when AI use for chat is turned off", async () => {
+        useProjectStore.setState({
+          currentProjectId: "proj-1",
+          projects: [{ id: "proj-1", aiPolicy: null }] as never,
+        });
+        const { send, first } = await startPendingTurn();
+        useProjectStore.setState({
+          projects: [
+            {
+              id: "proj-1",
+              aiPolicy: JSON.stringify({
+                preset: "review-only",
+                toggles: { chat: false, bodyWrite: false, analysis: true },
+              }),
+            },
+          ] as never,
+        });
+        changeSettings({ model: "openrouter/openai/gpt-5.2" });
+        first.resolve(textReply("返答"));
+        await send;
+
+        expect(stored()).toEqual([]);
+      });
+
+      it("keeps the request when the send fails after the model changed", async () => {
+        const { send, first } = await startPendingTurn();
+        changeSettings({ model: "openrouter/openai/gpt-5.2" });
+        first.reject(new Error("provider unavailable"));
+        await send;
+
+        expect(mockSendAgentMessage).toHaveBeenCalledOnce();
+        expect(stored().map((row) => [row.role, row.content])).toEqual([
+          ["user", "設定を変える前の依頼"],
+        ]);
+      });
+
+      it.each([
+        [
+          "the project",
+          () => useChatStore.setState({ activeProjectId: "project-other" }),
+        ],
+        [
+          "the license",
+          () =>
+            useLicenseStore.setState({
+              licensingEnabled: true,
+              status: "revoked",
+            }),
+        ],
+      ])(
+        "stores nothing when %s changes along with the model",
+        async (_label, change) => {
+          const previousLicense = useLicenseStore.getState();
+          const previousProject = useChatStore.getState().activeProjectId;
+          try {
+            const { send, first } = await startPendingTurn();
+            changeSettings({ model: "openrouter/openai/gpt-5.2" });
+            change();
+            first.resolve(textReply("返答"));
+            await send;
+
+            expect(mockSendAgentMessage).toHaveBeenCalledOnce();
+            expect(stored()).toEqual([]);
+          } finally {
+            useLicenseStore.setState(previousLicense);
+            useChatStore.setState({ activeProjectId: previousProject });
+          }
+        },
+      );
+
+      it("sends no title when the provider changes while the turn is saving", async () => {
+        const saving = deferred<ChatMessage>();
+        mockAddMessage.mockImplementationOnce(() => saving.promise);
+        const { send, first } = await startPendingTurn();
+        changeSettings({ thinkingEnabled: false });
+        first.resolve(textReply("返答"));
+        await vi.waitFor(() => expect(mockAddMessage).toHaveBeenCalledOnce());
+        changeSettings({ provider: "anthropic" });
+        saving.resolve(msg1);
+        await send;
+
+        expect(stored().map((row) => row.role)).toEqual(["user", "assistant"]);
+        expect(mockGenerateSessionTitle).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ["keeps the previous reply when a changed model cuts it short", false],
+        ["replaces the previous reply when it arrived in full", true],
+      ])("regeneration %s", async (_label, complete) => {
+        useChatStore.setState({ messages: [msg1, msg2] });
+        const first = deferred<AgentReply>();
+        mockSendAgentMessage.mockImplementationOnce(() => first.promise);
+        const run = useChatStore.getState().regenerate(msg2.id);
+        await vi.waitFor(
+          () => expect(mockSendAgentMessage).toHaveBeenCalledOnce(),
+          { timeout: 10_000 },
+        );
+        vi.mocked(chatApi.deleteMessage).mockClear();
+        // 途中で止まる回は、tool が終わった直後にモデルが変わる。
+        const unsubscribe = useChatStore.subscribe((state) => {
+          if (!state.messages.at(-1)?.metadata?.includes("search_codex"))
+            return;
+          unsubscribe();
+          changeSettings({ model: "openrouter/openai/gpt-5.2" });
+        });
+        try {
+          if (complete) {
+            changeSettings({ model: "openrouter/openai/gpt-5.2" });
+            first.resolve(textReply("新しい返答"));
+          } else {
+            first.resolve({
+              blocks: [
+                { type: "text", content: "途中の返答" },
+                ...toolReply.blocks,
+              ],
+              stopReason: "tool_use",
+            });
+          }
+          await run;
+        } finally {
+          unsubscribe();
+        }
+
+        expect(mockSendAgentMessage).toHaveBeenCalledOnce();
+        const reply = stored().find((row) => row.role === "assistant");
+        expect(reply?.content).toBe(complete ? "新しい返答" : "途中の返答");
+        expect(reply?.metadata.includes('"stopped":true')).toBe(!complete);
+        expect(
+          vi.mocked(chatApi.deleteMessage).mock.calls.map((call) => call[0]),
+        ).toEqual(complete ? [msg2.id] : []);
+      });
+
+      it("keeps the previous reply when the model is switched back while saving", async () => {
+        useChatStore.setState({ messages: [msg1, msg2] });
+        const saving = deferred<ChatMessage>();
+        const first = deferred<AgentReply>();
+        mockSendAgentMessage.mockImplementationOnce(() => first.promise);
+        const run = useChatStore.getState().regenerate(msg2.id);
+        await vi.waitFor(
+          () => expect(mockSendAgentMessage).toHaveBeenCalledOnce(),
+          { timeout: 10_000 },
+        );
+        vi.mocked(chatApi.deleteMessage).mockClear();
+        mockAddMessage.mockImplementationOnce(() => saving.promise);
+        const unsubscribe = useChatStore.subscribe((state) => {
+          if (!state.messages.at(-1)?.metadata?.includes("search_codex"))
+            return;
+          unsubscribe();
+          changeSettings({ model: "openrouter/openai/gpt-5.2" });
+        });
+        try {
+          first.resolve({
+            blocks: [
+              { type: "text", content: "途中の返答" },
+              ...toolReply.blocks,
+            ],
+            stopReason: "tool_use",
+          });
+          await vi.waitFor(() => expect(mockAddMessage).toHaveBeenCalledOnce());
+          changeSettings({ model: "openrouter/anthropic/claude-sonnet-4.6" });
+          saving.resolve(msg1);
+          await run;
+        } finally {
+          unsubscribe();
+        }
+
+        expect(stored().map((row) => row.role)).toContain("assistant");
+        expect(chatApi.deleteMessage).not.toHaveBeenCalled();
+      });
+
+      it("does not mark the turn stopped after its save failed", async () => {
+        mockAddMessage.mockImplementation(async (_session, role) => {
+          if (role === "assistant") throw new Error("disk full");
+          return msg1;
+        });
+        try {
+          const { send, first } = await startPendingTurn();
+          changeSettings({ model: "openrouter/openai/gpt-5.2" });
+          first.resolve(textReply("返答"));
+          await send.catch(() => undefined);
+
+          const assistant = useChatStore
+            .getState()
+            .messages.find((message) => message.role === "assistant");
+          expect(assistant?.metadata ?? "").not.toContain('"stopped"');
+        } finally {
+          mockAddMessage.mockImplementation(async () => msg1);
+          __discardPendingCompletedChatTurnsForTests();
+        }
+      });
+
+      it("does not send when Thinking changes before the first send", async () => {
+        const preparing = deferred<unknown>();
+        const refresh = vi.fn().mockReturnValue(preparing.promise);
+        useChatStore.setState({ refreshContextLayers: refresh });
+        const send = useChatStore.getState().sendMessage("送る前に変える");
+        await vi.waitFor(() => expect(refresh).toHaveBeenCalled(), {
+          timeout: 10_000,
+        });
+        changeSettings({ thinkingEnabled: false });
+        preparing.resolve({ prompt: "test", layers: [], totalTokens: 1 });
+        await send;
+
+        expect(mockSendAgentMessage).not.toHaveBeenCalled();
+        expect(stored()).toEqual([]);
+        expect(useChatStore.getState().messages).toEqual([]);
+      });
+
+      it("stores nothing when the active conversation changes", async () => {
+        const { send, first } = await startPendingTurn();
+        useChatStore.setState({ activeSessionId: "session-other" });
+        first.resolve(textReply("返答"));
+        await send;
+
+        expect(stored()).toEqual([]);
+      });
+    });
+
     it("does not offer Agent continuation when the user stops during a truncated response", async () => {
       const previousSettings = useAiSettingsStore.getState().settings;
       configurePlainCaptureTurn();

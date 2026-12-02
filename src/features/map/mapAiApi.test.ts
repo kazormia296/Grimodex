@@ -11,6 +11,7 @@ vi.mock("@/lib/tauri", () => ({
 
 vi.mock("@/features/ai-policy/policyGuard", () => ({
   blockIfPolicyOff: mockBlockIfPolicyOff,
+  aiPolicyStopText: () => null,
 }));
 
 // N4: recordAiUsage は db.insert 経由で invoke("db_execute") を発火する。

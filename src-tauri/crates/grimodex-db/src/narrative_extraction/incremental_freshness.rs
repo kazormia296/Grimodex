@@ -4651,6 +4651,7 @@ mod tests {
     };
     use super::super::dependency_edges::record_dependency_edge_in_tx;
     use super::*;
+    use crate::test_support::current_schema_memory;
     use grimodex_core::narrative_dependency::{DependencyRole, DependencySelector};
 
     const PROJECT_ID: &str = "project-c2-1-phase-cas";
@@ -4667,17 +4668,7 @@ mod tests {
     const SOURCE_UPDATED_AT: &str = "2026-08-19T00:00:02.000Z";
 
     fn fixture_db() -> Database {
-        let db = Database::new(std::path::Path::new(":memory:")).expect("open test database");
-        db.migrate().expect("migrate test database");
-        seed_fixture_db(db)
-    }
-
-    fn current_schema_fixture_db() -> Database {
-        let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
-        seed_fixture_db(db)
-    }
-
-    fn seed_fixture_db(db: Database) -> Database {
+        let db = current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO projects (id, title) VALUES (?1, 'C2-1 phase CAS')",
@@ -6095,8 +6086,7 @@ mod tests {
     }
 
     fn empty_epoch_db() -> Database {
-        let db = Database::new(std::path::Path::new(":memory:")).expect("open empty test database");
-        db.migrate().expect("migrate empty test database");
+        let db = current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO projects (id, title) VALUES ('project-empty', 'Empty')",
@@ -6154,8 +6144,7 @@ mod tests {
 
     #[test]
     fn idle_checkpoint_processes_one_empty_project_per_wake_in_id_order() {
-        let db = Database::new(std::path::Path::new(":memory:")).expect("open multi-project db");
-        db.migrate().expect("migrate multi-project db");
+        let db = current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             for (project_id, epoch_id) in [
                 ("project-idle-a", "epoch-idle-a"),
@@ -6205,8 +6194,7 @@ mod tests {
 
     #[test]
     fn idle_checkpoint_suppresses_missing_epoch_and_unclean_cursor_candidates() {
-        let missing_epoch = Database::new(std::path::Path::new(":memory:")).expect("open db");
-        missing_epoch.migrate().expect("migrate db");
+        let missing_epoch = current_schema_memory().expect("current-schema fixture");
         missing_epoch
             .with_conn(|conn| {
                 conn.execute(
@@ -7707,7 +7695,7 @@ mod tests {
 
     #[test]
     fn publish_rejects_a_scene_source_token_changed_after_evaluation() {
-        let db = current_schema_fixture_db();
+        let db = fixture_db();
         let (batch, plan) = reserve_and_evaluate(&db);
 
         db.with_conn(|conn| {
@@ -7955,7 +7943,7 @@ mod tests {
 
     #[test]
     fn evaluation_deduplicates_source_state_guards_for_shared_proposal_revisions() {
-        let db = current_schema_fixture_db();
+        let db = fixture_db();
         db.with_conn(|conn| {
             use super::super::dependency_edges::{
                 record_dependency_edge_in_tx, PROPOSAL_REVISION_CONSUMER_KIND,
@@ -7995,7 +7983,7 @@ mod tests {
 
     #[test]
     fn publish_rejects_an_edge_redeclared_after_evaluation() {
-        let db = current_schema_fixture_db();
+        let db = fixture_db();
         let (batch, plan) = reserve_and_evaluate(&db);
 
         db.with_conn(|conn| {
@@ -8026,7 +8014,7 @@ mod tests {
 
     #[test]
     fn publish_rejects_an_unknown_consumer_edge_redeclared_after_evaluation() {
-        let db = current_schema_fixture_db();
+        let db = fixture_db();
         db.with_conn(|conn| {
             conn.execute(
                 "UPDATE narrative_dependency_edges
@@ -8066,7 +8054,7 @@ mod tests {
 
     #[test]
     fn publish_commits_v1_and_discards_shadow_when_a_new_affected_v2_head_appears() {
-        let db = current_schema_fixture_db();
+        let db = fixture_db();
         let (batch, plan) = reserve_and_evaluate(&db);
         seed_shadow_head(
             &db,
@@ -8102,7 +8090,7 @@ mod tests {
 
     #[test]
     fn publish_commits_v1_and_discards_shadow_when_an_affected_v2_head_changes() {
-        let db = current_schema_fixture_db();
+        let db = fixture_db();
         seed_shadow_head(
             &db,
             CONSUMER_RUN_ID,
@@ -8145,7 +8133,7 @@ mod tests {
 
     #[test]
     fn publish_commits_v1_and_discards_shadow_on_new_project_wide_v2_head() {
-        let db = current_schema_fixture_db();
+        let db = fixture_db();
         mark_component_schema_change(&db);
         let (batch, plan) = reserve_and_evaluate(&db);
         assert_eq!(
@@ -8180,7 +8168,7 @@ mod tests {
 
     #[test]
     fn publish_commits_v1_and_discards_shadow_on_changed_project_wide_v2_head() {
-        let db = current_schema_fixture_db();
+        let db = fixture_db();
         mark_component_schema_change(&db);
         seed_component_shadow_head(&db, PROJECT_ID, CONSUMER_RUN_ID, 0, 1);
         let (batch, plan) = reserve_and_evaluate(&db);
@@ -8212,7 +8200,7 @@ mod tests {
 
     #[test]
     fn unrelated_project_v2_head_drift_does_not_block_component_schema_publication() {
-        let db = current_schema_fixture_db();
+        let db = fixture_db();
         mark_component_schema_change(&db);
         db.with_conn(|conn| {
             conn.execute(
@@ -8248,7 +8236,7 @@ mod tests {
 
     #[test]
     fn unrelated_v2_head_change_does_not_block_v1_publication() {
-        let db = current_schema_fixture_db();
+        let db = fixture_db();
         let (batch, plan) = reserve_and_evaluate(&db);
         seed_shadow_head(
             &db,

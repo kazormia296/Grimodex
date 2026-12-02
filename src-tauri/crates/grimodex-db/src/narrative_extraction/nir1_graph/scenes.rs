@@ -1175,8 +1175,7 @@ mod tests {
     // than trusting row counts from a small fixture.
     #[test]
     fn pin_sqls_use_entry_index_keyset_without_scan_or_temp_btree() {
-        let db = crate::Database::new(std::path::Path::new(":memory:")).unwrap();
-        db.migrate().unwrap();
+        let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             let plan = |sql: &str| -> Vec<String> {
                 let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
