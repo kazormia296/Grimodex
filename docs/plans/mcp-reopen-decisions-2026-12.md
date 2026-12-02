@@ -16,12 +16,13 @@ standalone の MCP server（`src-tauri/crates/grimodex-mcp`）は、`server.rs` 
 | 63 | `d42f499b6` | Q1「ライセンスファイルの隣から推定」、Q2「許容しない」、Q3「5 件とも塞ぎ、広く隠す」、Q4「Aってなんでしたっけ？」（回答になっていない） | Q1〜Q3 の方針まで |
 | 64 | `3f4e0781b` | 差「そのまま開ける」、脅威モデル「この範囲でよい」、文言「足さない」 | 3 点の方針まで。実装の着手・契約の中身は含まない |
 | 65 | `bb112e264` | 案 E、「3 点とも進める」、Main だけの unavailable は「閉じない」、準備 PR ① は「始めてよい」 | 案 E の選択、E に付く 3 点、準備 PR ① の着手まで。**K3/2 の改訂の本文、契約の実装の着手、拒否を外すこと、版の作成と公開は含まない** |
+| 66 | `0691cdb1b` | K3/2 の改訂 draft の行の確認 3 問とも「確認する (推奨)」。H3 は「H3 は完全解決（別 PR）、一覧も広く隠す (推奨)」 | draft の 5 行の確認、H3 の方針、一覧の隠し方まで。契約の実装の着手は台帳に載せた後（台帳 K3/2MP-1）。断りの理由の利用者向けの文言、拒否を外すこと、版・公開は含まない |
 
 ## この PR（準備 PR ①）の範囲
 
-- **やる**：profile の状態ファイルの読み（純関数、まだ呼ばれない）、hidden の Codex の 5 件の穴、router 経由の試験の足場、この文書。
+- **やる**：profile の状態ファイルの読み（純関数、まだ呼ばれない）、hidden の Codex の穴のうち H1・H2・H4・H5、既存の一覧・検索・関連・子・名前指定を「広く隠す」形にすること（問 66）、router 経由の試験の足場、この文書。**H3（`get_writing_context` の Phase 解決）は別 PR ①b**（問 66。完全解決）。
 - **やらない**：**拒否は外さない**（`call_tool` は `deny_tool_call` のまま。外すのは契約が merge された後の PR ③）。lock（Native が MCP に状態を出す契約）、CLI の引数と main の `argsPrefix`、K3/2 の改訂、旗・権限・閾値、新しい送信先・保存範囲、README・設定・設計書の文言。
-- 契約（lock 1 本・待たない）は問 65 で案 E が選ばれたが、K3/2 の改訂の行の確認が済むまで実装を始めない。
+- 契約（lock 1 本・待たない）は問 65 で案 E が選ばれ、K3/2 の改訂の行は問 66 で確認済み（台帳 K3/2MP-1）。契約の実装は別の PR ②（DR-MCP-8）。
 
 ## 脅威モデル（問 64 で確認。契約の追加分は、契約の確認で再確認する）
 
@@ -60,8 +61,9 @@ standalone の MCP server（`src-tauri/crates/grimodex-mcp`）は、`server.rs` 
 
 - **読む順**：版と profileId を `restricted` より先に検証する（壊れた file に `restricted: false` が入っていても開かない。Native の行 5 と同じ順）。
 - Native との対応のずれは、行ごとの試験と、この表で見張る。Native 側に同じ入力の表を読ませる試験を足すかは契約（PR ②）で決める。
+- **Native との非対称（安全側）**：未知の欄の中の不正な UTF-8 を、MCP は壊れた file として閉じる（Native は `serde_json::from_slice` に任せるため、受理しうる）。MCP の方が閉じる側に倒れる。
 
-### DR-MCP-4 hidden の Codex の穴 5 件を塞ぐ。規則は「広く隠す」
+### DR-MCP-4 hidden の Codex の穴を塞ぐ。規則は「広く隠す」
 
 - 出所：問 63 Q3。対象は ADR 013 の「残る漏れ」のうち MCP に関わる 5 件：
   - **H1** `list_codex_tags` の `usage_count` が hidden を数える。
@@ -69,11 +71,11 @@ standalone の MCP server（`src-tauri/crates/grimodex-mcp`）は、`server.rs` 
   - **H3** `get_writing_context` が Phase の override による hidden を見ない（base の `context_mode` だけ）。
   - **H4** hidden の id への `update_codex_entry` の応答。
   - **H5** 年表の参加者名（除外済みの見込み。既存の試験 `chronicle_tools_omit_hidden_codex_ids_and_names` があり、足りなければ試験を足す）。
-- **「広く隠す」**＝場面を持たない一覧・件数では、base が hidden、または**どれかの Phase の override が hidden（または不明値）**の項目を除く（ADR 013 の DR-MP4-43 の先例。正本は `codexVisibilityPolicy.ts`・`codexAiVisibility.ts`。判定は「hidden または不明値なら閉じる」）。共通の SQL 部品を 1 か所に置き、5 件で使う。
-- **範囲の解釈（起案者の読み。利用者の言葉ではない）**：問 63 Q3 の「5 件」の塞ぎ方に、この規則を使う。**既存の一覧系**（`list_codex_entries`、`find_related_entries`、`search_codex_by_tags`、`search_project` の Codex 検索など。今は base の `context_mode != 'hidden'` だけ）は**変えない**。変えると v2.0.10 から見える一覧が減り、5 件の範囲を超えるため。一覧系にも広げるかは統合を通して利用者に伺う（未確認）。
+- **「広く隠す」**＝場面を持たない一覧・件数では、base が hidden、または**どれかの Phase の override が hidden（または不明値）**の項目を除く（ADR 013 の DR-MP4-43 の先例。正本は `codexVisibilityPolicy.ts`・`codexAiVisibility.ts`。判定は「hidden または不明値なら閉じる」）。共通の SQL 部品 `CODEX_VISIBLE_WITHOUT_SCENE`（`db.rs`。別名 `e`）を 1 か所に置いて使う。
+- **範囲（問 66 で確定）**：「既存の一覧 tool も『どれかの Phase で hidden』まで広く隠す」（回答「H3 は完全解決（別 PR）、一覧も広く隠す」）。実装した対象（`db.rs`）：`list_codex_entries`、`get_codex_entry` の子の取得と**名前指定**（`find_codex_by_name`）、`search_fts`（Codex の LIKE と FTS）、`search_codex_by_tags`、`find_related_entries`（関連を探す起点と候補）。**id 指定の個別取得（`get_codex_entry` の `entry_id`）と `update_codex_entry`（H4）は base の判定のまま**。名前・検索・関連・子を入れ、id 指定を外したのは**起案者の読み**（問 66 の文言は「既存の一覧 tool（`list_codex_entries`・`find_related_entries` など）」。名前は推測しやすい識別子で、Phase だけ hidden の項目の存在を当てられる。id は推測しにくく、一覧から得る）。v2.0.10 から、Phase だけが hidden の項目は一覧・検索・関連・子・名前指定に出なくなる。**PR 本文に差を書く**。既存の試験 `get_codex_entry_omits_hidden_phases_by_id_and_by_name` の名前指定の期待を、「その項目は返らない（空）」に直した。
 - **タグ名の一覧は変えない**：H1 は `usage_count` の数え方だけを直す。hidden の項目にしか付かないタグも一覧には出て、`usage_count` は 0 になる（未使用のタグと区別できない）。タグ名を隠すかは別の判断（問われていない）。
-- **H3**：場面を持つ tool。Phase の完全な解決（場面の位置と Phase の anchor による継承）が正本で、保守的に「どれかの Phase で hidden を除く」と、現在の場面で見えるはずの項目まで隠す（執筆の文脈が欠ける）。実装の前に、TS の正本の解決規則と MCP の `context.rs` の選び方を read-only で調べ、Rust での最小の実装を決める（この文書に追記する）。
-- **H4**：hidden の id への応答は、`get_codex_entry` の not-found と同じ形にする（存在を示さない）。hidden の項目は更新しない。
+- **H3**：場面を持つ tool。問 66 で「完全解決（別 PR ①b）」。Codex の read-only 調査（`codex-jobs/mcp-prep-h3-survey-r2.out.md`）の要点：正本（`decideCodexAiVisibility`）は、項目の base と全 Phase、現在の場面、場面の位置（読む順・作中順・`projects.phase_resolution_mode`）を入力に、現在位置以前の Phase を base から順に上書き（NULL は継承）して最終の mode を決め、現在の場面が読む順に無いとき・秘匿の Phase の anchor が無いときは閉じる。MCP の `get_writing_context`（`collect_codex_layer`）は base の `context_mode` だけで、Phase の取得経路が無い。`get_codex_entry_full` の Phase の SQL は詳細の公開フィルタ用で再利用できない。Rust で場面ごとに有効な mode を解決する（木と全 Phase を読み、軸の選択・継承・解決不能時の秘匿を Rust で行う）。正本との parity の fixture が要る。別 PR ①b で設計・実装する。
+- **H4**：base が hidden の項目の `update_codex_entry` は、更新せず、**存在しない id への `update_codex_entry` と完全に同じ応答**（`Err`、code `-32603`、message "internal error"、data なし。実測）を返す。判定は `get_codex_entry` の id 指定と同じ base（`context_mode = 'hidden'`）。gate と入力検証の後、DB の更新の前。Phase だけ hidden の項目は従来どおり更新できる。**訂正**：この文書の前の版と Codex への依頼文は「`get_codex_entry` は不在・hidden の id に空配列を返す」としたが誤り。id 指定の不在は `internal_err`、名前指定の不在が空配列。**残る点**：判定と更新が別の DB 操作で、作者が同時に hidden へ切り替える競合は未検証（稀。更新自体は AI が普通にできた操作）。
 
 ### DR-MCP-5 文言は足さない
 
@@ -87,6 +89,19 @@ standalone の MCP server（`src-tauri/crates/grimodex-mcp`）は、`server.rs` 
 
 - 拒否が残る間、router の `call_tool` は handler に届かない。この PR の足場は、`GrimodexServer` の tool メソッドを seed DB（hidden を混ぜる）の上で直接呼ぶ形にする。拒否を外す PR ③で、router 経由（in-process の duplex）に置き換える。
 - 台帳の性質（router の全 tool が分類済みで、分類の無い新しい tool は失敗する）は、この PR でも変えない。
+
+### DR-MCP-8 Native が MCP に状態を出す契約（別 PR ②。この PR には含まない）
+
+- 出所：問 63 Q2（「許容しない」）、問 65（案 E）、問 66（K3/2 の 5 行の確認）。台帳 K3/2MP-1（draftRef `nir1-d2a-mcp-profile-lease-proposal/1`、SHA-256 `f0e0d8b6cb5567eefdcd48b7286bb33ccbf31f9d50c40be32ad5f019a4a06cb2`）。docs PR #1343。
+- 中身：lock 1 本（`<userData>/.grimodex-profile.lock`）。MCP は呼び出しの間 shared、Native は段 1 で grant の消費の前に排他を `try_lock`（待たない）、取れなければ「MCP の使用中」で断る。消費が成功したら予約（`activation_reserved`）と同じ寿命で保持。共有 crate `grimodex-db` の `profile_lease` に実装を 1 つ置く。
+- Main から renderer への断り：既存の `busy` に写せる（`profileActivationStatusForError` は `lifecycle-busy` と `MAIN_GRANT_BUSY` をすでに `busy` に写す）。renderer の閉じた状態の集合は変わらない。lock を作れない内部の理由は default（`refused`）に落ちる。利用者向けの文言は公開時に別に確認する。
+- **拒否を外す PR ③は、この契約（PR ②）の merge の後**。
+
+### DR-MCP-9 応答の送出の窓（残る窓として進める）
+
+- 出所：draft §3.7・§6、問 66（問い 3 の (1)）、rmcp 3.9.0 の調査（`codex-jobs/mcp-contract-rmcp-survey.out.md`）。標準の `call_tool` と stdio では、応答の stdout への送出（flush）まで lock を保持できない（`CallToolResponse` は guard を載せられない enum。送出は別 task。送出完了の通知が無い）。塞ぐには、rmcp の service と writer の変更、または独自の `Transport<RoleServer>`（要求 ID で guard を受け渡す。複雑さは高い）が要る。
+- 統合の判断（2026-12-02）：**② は残る窓として進める**（窓は「`call_tool` の戻りから stdout の flush まで」。通常 µs〜ms の見込み。実測なし）。独自 Transport で塞ぐ案（②b）を利用者が望むかは、統合が伺う。回答まで着手しない。PR 本文に「見送った」と書く。
+- 取消通知や stdin の EOF でも、handler の future は強制 drop されず完了まで走る（EOF 後の drain は最大 5 秒）。同期の DB 処理が長いと lock が長く保持され、activation が断られ続けうる（可用性。安全は損なわない）。PR 本文に書く。
 
 ## 検証（この PR）
 
