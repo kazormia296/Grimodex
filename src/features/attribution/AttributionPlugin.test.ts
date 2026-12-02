@@ -2,6 +2,7 @@
 import { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { Editor, type Content } from "@tiptap/core";
+import type { Decoration, DecorationAttrs } from "@tiptap/pm/view";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "./AuthorshipMark";
 import { attributionKey, createAttributionPlugin } from "./AttributionPlugin";
@@ -41,9 +42,11 @@ function insertAiText(editor: Editor, text: string) {
 }
 
 // ProseMirror inline Decoration stores attrs in type.attrs
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function getDecoAttrs(deco: any): Record<string, string> {
-  return deco.type?.attrs ?? {};
+function getDecoAttrs(deco: Decoration): DecorationAttrs {
+  return (
+    (deco as Decoration & { type?: { attrs?: DecorationAttrs } }).type?.attrs ??
+    {}
+  );
 }
 
 describe("AttributionPlugin", () => {
@@ -252,9 +255,8 @@ describe("AttributionPlugin", () => {
     editor.view.dispatch(tr2);
 
     const decoSet = attributionKey.getState(editor.state);
-    const decos = decoSet.find();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const overrideDeco = decos.find((d: any) => {
+    const decos: Decoration[] = decoSet.find();
+    const overrideDeco = decos.find((d) => {
       const attrs = getDecoAttrs(d);
       return attrs["data-manual-override"] === "true";
     });

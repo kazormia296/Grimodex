@@ -12508,6 +12508,16 @@ describe("AI チャットコマンド", () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe("AI Phase 3b コマンド", () => {
+  const compatibleSettings = {
+    provider: "openai-compatible",
+    model: "local-model",
+    openaiCompatibleEndpoints: [
+      { id: "ep1", baseUrl: "http://first.invalid/v1" },
+      { id: "ep2", baseUrl: "http://second.invalid/v1" },
+    ],
+    activeOpenaiCompatibleEndpointId: "ep1",
+  };
+
   function makeBackend() {
     const base = fakeBackend();
     const methods = {
@@ -12539,6 +12549,78 @@ describe("AI Phase 3b コマンド", () => {
     };
   }
 
+  describe.each([
+    ["send_inline_ai_stream", "sendInlineAiStream"],
+    ["send_agent_message", "sendAgentMessage"],
+    ["list_ai_models", "listAiModels"],
+    ["test_ai_connection", "testAiConnection"],
+  ] as const)("%s の endpoint 照合", (command, method) => {
+    const request = {
+      messages: [{ role: "user", content: "continue" }],
+      tools: [],
+      model: "local-model",
+      streamId: nativeAiAuditContext.executionId,
+      auditContext: nativeAiAuditContext,
+    };
+
+    it("削除済みの互換 endpoint をキー解決と送信の前に拒否する", async () => {
+      const { backend, methods } = makeBackend();
+      vi.spyOn(backend, "getAiSettings").mockResolvedValue(
+        JSON.stringify(compatibleSettings),
+      );
+      const keyStore = secrets();
+      const env = await dispatchInvoke(
+        command,
+        { ...request, provider: "openai-compatible", endpointId: "removed" },
+        { backend, shell: noShell, secrets: keyStore },
+      );
+
+      expect(env).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/endpoint.*configured/i),
+      });
+      expect(keyStore.resolveApiKeyForRequest).not.toHaveBeenCalled();
+      expect(keyStore.getApiKeyForRequest).not.toHaveBeenCalled();
+      expect(methods[method]).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { provider: "openai-compatible", endpointId: "ep2" },
+      { provider: "openai-compatible" },
+      { provider: "openai-compatible", endpointId: "" },
+      { provider: "openai-compatible", endpointId: "  " },
+      { provider: "openai", endpointId: "removed" },
+    ])("従来どおり許可する ($provider, $endpointId)", async (route) => {
+      const { backend, methods } = makeBackend();
+      vi.spyOn(backend, "getAiSettings").mockResolvedValue(
+        JSON.stringify(compatibleSettings),
+      );
+      const keyStore = secrets("sk-required", "sk-optional");
+      const args = { ...request, ...route };
+      const env = await dispatchInvoke(command, args, {
+        backend,
+        shell: noShell,
+        secrets: keyStore,
+      });
+
+      const listsModels = command === "list_ai_models";
+      const lookup = listsModels
+        ? keyStore.getApiKeyForRequest
+        : keyStore.resolveApiKeyForRequest;
+      expect(env.ok).toBe(true);
+      expect(lookup).toHaveBeenCalledExactlyOnceWith(
+        compatibleSettings,
+        route.provider,
+        route.endpointId,
+      );
+      expect(methods[method]).toHaveBeenCalledExactlyOnceWith(
+        args,
+        compatibleSettings,
+        listsModels ? "sk-optional" : "sk-required",
+      );
+    });
+  });
+
   it("save_ai_settings は渡された設定を保存し、secrets を要求しない", async () => {
     const { backend, methods } = makeBackend();
     const settings = { provider: "openai", model: "gpt-x" };
@@ -12564,7 +12646,10 @@ describe("AI Phase 3b コマンド", () => {
   });
 
   it("send_inline_ai_stream は1回の設定snapshotと必須キーを注入する", async () => {
-    const { backend, calls, methods } = makeBackend();
+    const { backend, methods } = makeBackend();
+    const getAiSettings = vi
+      .spyOn(backend, "getAiSettings")
+      .mockResolvedValue(JSON.stringify(compatibleSettings));
     const keyStore = secrets("sk-inline");
     const args = {
       messages: [{ role: "user", content: "continue" }],
@@ -12578,19 +12663,18 @@ describe("AI Phase 3b コマンド", () => {
       shell: noShell,
       secrets: keyStore,
     });
-    const settings = { provider: "openai", model: "gpt-x" };
     expect(env).toEqual({ ok: true, value: null });
     expect(keyStore.resolveApiKeyForRequest).toHaveBeenCalledWith(
-      settings,
+      compatibleSettings,
       "openai-compatible",
       "ep2",
     );
     expect(methods.sendInlineAiStream).toHaveBeenCalledWith(
       args,
-      settings,
+      compatibleSettings,
       "sk-inline",
     );
-    expect(calls.filter((c) => c.method === "getAiSettings")).toHaveLength(1);
+    expect(getAiSettings).toHaveBeenCalledTimes(1);
   });
 
   it("abort_inline_ai_stream は専用 backend メソッドを呼ぶ", async () => {
@@ -12739,6 +12823,9 @@ describe("AI Phase 3b コマンド", () => {
 
   it("test_ai_connection は必須キーを注入し、文字列をそのまま返す", async () => {
     const { backend, methods } = makeBackend();
+    vi.spyOn(backend, "getAiSettings").mockResolvedValue(
+      JSON.stringify(compatibleSettings),
+    );
     const keyStore = secrets("sk-test");
     const args = {
       provider: "openai-compatible",
@@ -12755,7 +12842,7 @@ describe("AI Phase 3b コマンド", () => {
     expect(env).toEqual({ ok: true, value: "Connection OK" });
     expect(methods.testAiConnection).toHaveBeenCalledWith(
       args,
-      { provider: "openai", model: "gpt-x" },
+      compatibleSettings,
       "sk-test",
     );
   });

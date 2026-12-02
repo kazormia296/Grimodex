@@ -7,6 +7,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
  * 目的：後続の PR が read 部分を共有 core へ移す（legacy の re-point）とき、legacy の結果が
  * 1 byte も変わらないことの oracle にする。golden は **未変更の legacy** から生成した
  * （`__fixtures__/legacyReadGolden/<tool>.golden.txt`。content と、model に渡る JSON の bytes）。
+ * `list_codex_tags` の使用数は P-2c で可視項目だけを数える共有 core の出力に更新した。
  *
  * 前提と覆えない範囲（PR 本文にも書く）：
  * - 実 sql.js（browser-mock）の `@/db/client` に対して `executeTool` を呼ぶ。`countTokens` は
@@ -239,11 +240,7 @@ const SCENARIOS: Record<string, readonly LegacyReadScenario[]> = {
     sc("order: type 欠落でも no-project が先に判定される", NO_PROJECT, {}),
   ],
   list_codex_tags: [
-    sc(
-      "rows: usageCount の降順（hidden の c-secret の分も数える）",
-      MAIN_S1,
-      {},
-    ),
+    sc("rows: usageCount の降順（hidden の c-secret を除く）", MAIN_S1, {}),
     sc(
       "rows: type=location（typeFilter が null か location を含む）",
       MAIN_S1,
