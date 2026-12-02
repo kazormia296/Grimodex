@@ -16,6 +16,9 @@
     "src/features/concurrency/externalWriteFeed.ts": {
       "maxLines": 662
     },
+    "src/features/editor/EditorPane.tsx": {
+      "maxLines": 1926
+    },
     "src/features/project/projectStore.ts": {
       "maxLines": 921
     },

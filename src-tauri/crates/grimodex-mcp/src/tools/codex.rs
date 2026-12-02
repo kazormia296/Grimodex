@@ -613,6 +613,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn update_codex_entry_pinned_does_not_override_author_ownership() {
+        let server = make_writable_server();
+        assert!(server.event_write_exemption().is_some());
+        server.conn.lock().unwrap().execute(
+            "INSERT INTO codex_entries (id, project_id, name) VALUES ('author', 'p1', 'Before')",
+            [],
+        ).unwrap();
+        let error = update_codex_entry(
+            &server,
+            serde_json::from_value(serde_json::json!({
+                "request_id": "author-codex-update", "entry_id": "author",
+                "base_version": 0, "name": "Denied",
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.message, "internal error");
+        let name: String = server
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT name FROM codex_entries WHERE id = 'author'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(name, "Before");
+    }
+
+    #[tokio::test]
     async fn update_codex_entry_uses_client_occ_and_deduplicates_retry() {
         let server = make_writable_server();
         create_codex_entry(

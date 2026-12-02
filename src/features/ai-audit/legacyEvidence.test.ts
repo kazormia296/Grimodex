@@ -668,6 +668,48 @@ describe("legacy AI evidence collection", () => {
     );
   });
 
+  it("leaves the Editor stickies kept with a trashed item out of the export", async () => {
+    const aiPm = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "text",
+          text: "AI",
+          marks: [{ type: "authorship", attrs: { source: "ai" } }],
+        },
+      ],
+    });
+    const collection = await loadLegacyEvidence("project-1", {
+      querySource: querySource({
+        trash_items: [
+          {
+            scopeProjectId: "project-1",
+            row: {
+              id: "scene-ai",
+              kind: "structure-item",
+              subKind: "scene",
+              payload: JSON.stringify({
+                body: aiPm,
+                stickies: [{ body: "sticky-text-not-for-export" }],
+              }),
+            },
+          },
+        ],
+      }),
+      assertWorkspaceUnchanged: () => undefined,
+    });
+    const artifact = collection.artifacts.find(
+      (candidate) => candidate.sourceTable === "trash_items",
+    )!;
+
+    expect(artifact.jsonl).not.toContain("sticky-text-not-for-export");
+    const [row] = artifactRows(artifact.jsonl);
+    expect(JSON.parse(String(row.payload))).toEqual({ body: aiPm });
+    expect(artifact.limitations).toContain(
+      "editor-sticky-notes-are-removed-from-trash-rows",
+    );
+  });
+
   it("preserves model-visible content exactly while sanitizing legacy diagnostics", async () => {
     const source = querySource({
       chat_messages: [

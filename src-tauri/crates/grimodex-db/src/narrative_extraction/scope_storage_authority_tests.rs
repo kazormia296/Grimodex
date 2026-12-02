@@ -46,7 +46,7 @@ use crate::narrative_extraction::semantic_epoch::get_current_epoch;
 use crate::narrative_extraction::DependencyDeclarationSetRequest;
 use crate::narrative_extraction::{write_dependency_declaration_set, DependencyDeclaration};
 use crate::scene_body::{save_scene_body_bundle, SaveSceneBodyBundlePayload};
-use crate::test_support::fresh_migrated_memory;
+use crate::test_support::current_schema_memory;
 use crate::Database;
 use grimodex_core::narrative_dependency::{DependencyRole, DependencySelector};
 
@@ -119,7 +119,7 @@ pub(super) fn roster(db: &Database) -> Result<nir1_entity_relation_index::GraphE
 
 /// A typed Revision anchored at `a3-source`, approved, with every Scene bound.
 pub(super) fn approved_fixture() -> Result<(Database, String)> {
-    approved_fixture_in(fresh_migrated_memory()?)
+    approved_fixture_in(current_schema_memory()?)
 }
 
 /// `approved_fixture` on a database the caller opened (a file for cold reopen).

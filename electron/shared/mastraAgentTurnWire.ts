@@ -1818,7 +1818,13 @@ export interface MastraAgentTurnProgressUsage {
   readonly overflowTokens: number;
 }
 
+const MASTRA_MEMORY_DEGRADATION_SOURCES = ["history"] as const;
+
 export type MastraAgentTurnProgressEvent =
+  | {
+      readonly kind: "memory-degraded";
+      readonly source: (typeof MASTRA_MEMORY_DEGRADATION_SOURCES)[number];
+    }
   | {
       readonly kind: "send-accepted";
       readonly sendIndex: number;
@@ -1994,6 +2000,14 @@ function parseProgressEvent(
         cacheDowngradeReason === "budget" ||
         cacheDowngradeReason === "too-many-blocks")
       ? (value as MastraAgentTurnProgressEvent)
+      : null;
+  }
+  if (kind === "memory-degraded") {
+    const source = MASTRA_MEMORY_DEGRADATION_SOURCES.find(
+      (known) => known === entries.get("source"),
+    );
+    return source && sameKeys(entries, ["kind", "source"])
+      ? { kind, source }
       : null;
   }
   if (kind === "stopped") {

@@ -1030,8 +1030,6 @@ fn event_removal_sql_and_cascade_callers_are_accounted_for() {
             "grimodex-db/src/project_snapshots.rs",
             "apply_project_snapshot_restore",
         ),
-        // Legacy MCP helper. The standalone tool dispatches to the shared single delete.
-        ("grimodex-mcp/src/db.rs", "chronicle_delete_event"),
     ]
     .into_iter()
     .map(|(path, name)| (format!("src-tauri/crates/{path}"), name.to_owned()))
@@ -1043,9 +1041,9 @@ fn event_removal_sql_and_cascade_callers_are_accounted_for() {
     let mut callers = Vec::new();
     for source in &sources {
         for (index, line) in source.lines.iter().enumerate() {
+            // 古い MCP の削除の関数は消した（AWA/1）。同じ名前の呼び出しが戻らないことを確かめる。
             assert!(
-                !line.contains("chronicle_delete_event(")
-                    || line.contains("fn chronicle_delete_event("),
+                !line.contains("chronicle_delete_event("),
                 "legacy MCP deletion bypasses existence sync at {}:{}",
                 source.path,
                 index + 1

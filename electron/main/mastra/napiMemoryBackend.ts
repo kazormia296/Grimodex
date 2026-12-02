@@ -29,7 +29,17 @@ export interface MemoryStepInput extends MemoryStepRead {
 export interface NapiMemoryBackendLike {
   memoryStepPersist(payload: MemoryStepInput): Promise<string>;
   memoryStepRead(payload: MemoryStepRead): Promise<string>;
-  memoryEmbedTexts(language: string, texts: string[]): Promise<string>;
+  memoryEmbedTexts(
+    language: string,
+    texts: string[],
+    audit?: {
+      readonly expectedWorkspacePath: string;
+      readonly projectId: string;
+      readonly executionId: string;
+      readonly operationId: string;
+      readonly parentExecutionId?: string | null;
+    },
+  ): Promise<string>;
   memoryThreadRead(payload: unknown): Promise<string>;
   memoryThreadWrite(payload: unknown): Promise<string>;
   memoryThreadDelete(payload: unknown): Promise<string>;
@@ -40,6 +50,14 @@ export interface NapiMemoryBackendLike {
   memoryResourceWrite(payload: unknown): Promise<string>;
   memoryObservationalMemoryRead(payload: unknown): Promise<string>;
   memoryObservationalMemoryWrite(payload: unknown): Promise<string>;
+}
+
+/** Derived from the current test turn by Main, never from vector metadata. */
+export interface MemoryRecallQueryScope {
+  readonly projectId: string;
+  readonly resourceId: string;
+  readonly currentThreadId: string;
+  readonly minScore: number;
 }
 
 /** Main-only typed Mastra vector commands exposed by the Native backend. */
@@ -53,6 +71,7 @@ export interface NapiMemoryVectorBackendLike {
     indexName: string,
     query: number[],
     topK: number,
+    scope?: MemoryRecallQueryScope,
   ): Promise<string>;
   memoryVectorListIndexes(): Promise<string>;
   memoryVectorDescribeIndex(indexName: string): Promise<string>;

@@ -70,6 +70,7 @@ vi.mock("@/features/timelapse/recorder", async (importOriginal) => ({
 }));
 vi.mock("@/features/semantic-search/scheduler", () => ({
   scheduleChatIndex: vi.fn(),
+  scheduleCodexIndex: vi.fn(),
 }));
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -693,5 +694,301 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
     expect(during.scheduledSceneCount).toBe(before.scheduledSceneCount - 1);
     await undoLikeTheStore(w, "undo-scene-5", deleted);
     expect(await read()).toEqual(before);
+  });
+});
+
+// A structure item restored from the Trash gets its Editor stickies back. The
+// calls are made in the order the stores make them: read the stickies before the
+// delete, delete, capture to the Trash, restore from the Trash, then list the
+// stickies by the key the Editor of the restored item uses.
+describe("Trash restore brings back the owner's stickies (real Main + Native)", () => {
+  interface StickyShape {
+    body: string;
+    paletteId: string;
+    colorSlot: number;
+    inlineOffset: number;
+    blockOffset: number;
+    zIndex: number;
+  }
+  const doc = (text: string): string =>
+    JSON.stringify({
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+    });
+  const wanted = (text: string, zIndex: number): StickyShape => ({
+    body: doc(text),
+    paletteId: "post-it-playful",
+    colorSlot: 2,
+    inlineOffset: 12.5,
+    blockOffset: 40,
+    zIndex,
+  });
+  const shape = (sticky: StickyShape): StickyShape => ({
+    body: sticky.body,
+    paletteId: sticky.paletteId,
+    colorSlot: sticky.colorSlot,
+    inlineOffset: sticky.inlineOffset,
+    blockOffset: sticky.blockOffset,
+    zIndex: sticky.zIndex,
+  });
+
+  async function modules() {
+    const [stickyApi, memory, hooks, store, trash] = await Promise.all([
+      renderer("@/features/editor/stickies/editorStickyApi"),
+      renderer("@/features/editor/stickies/ownerStickyMemory"),
+      renderer("@/features/trash-bin/captureHooks"),
+      renderer("@/features/trash-bin/trashBinStore"),
+      renderer("@/features/trash-bin/api"),
+    ]);
+    return { stickyApi, memory, hooks, store, trash };
+  }
+
+  async function restoreFromTrash(
+    projectId: string,
+    originalId: string,
+  ): Promise<{ newId: string; brokenLinks: string[] }> {
+    const { store, trash } = await modules();
+    await store.flushPendingTrashItemsStrict();
+    const items = (await trash.listTrashItems(projectId)) as {
+      payload: { originalId?: string };
+    }[];
+    const item = items.find((it) => it.payload.originalId === originalId);
+    expect(item).toBeDefined();
+    return trash.restoreStructuralTrashItem(item);
+  }
+
+  async function listShapes(
+    projectId: string,
+    key: Record<string, unknown>,
+  ): Promise<StickyShape[]> {
+    const { stickyApi } = await modules();
+    const rows = (await stickyApi.listEditorStickies(
+      projectId,
+      key,
+    )) as StickyShape[];
+    return rows.map(shape);
+  }
+
+  async function prepare() {
+    const w = await workspace();
+    const loaded = await modules();
+    loaded.store.useTrashBinStore.getState().resetForProject(w.projectId);
+    const add = async (
+      key: Record<string, unknown>,
+      sticky: StickyShape,
+    ): Promise<void> => {
+      await loaded.stickyApi.createEditorSticky({
+        projectId: w.projectId,
+        documentKey: key,
+        ...sticky,
+      });
+    };
+    return { w, add, ...loaded };
+  }
+
+  it("a Scene: database and file stickies come back on the restored Scene", async () => {
+    const { w, add, memory, hooks } = await prepare();
+    const api = await treeApi();
+    const id = "trash-sticky-scene";
+    await api.createNode({
+      id,
+      projectId: w.projectId,
+      nodeType: "scene",
+      title: "付箋つきの場面",
+      content: doc("本文"),
+      sortOrder: "c1",
+    });
+    await add({ kind: "tree", id, storage: "database" }, wanted("一枚目", 1));
+    await add({ kind: "tree", id, storage: "database" }, wanted("二枚目", 2));
+    await add({ kind: "tree", id, storage: "file" }, wanted("三枚目", 3));
+
+    const stickies = memory.createOwnerStickyMemory(w.projectId);
+    await stickies.capture(id, memory.treeStickyKeys(id));
+    await api.deleteNode(id, w.projectId);
+    hooks.captureSceneDeletion({
+      projectId: w.projectId,
+      node: {
+        id,
+        projectId: w.projectId,
+        title: "付箋つきの場面",
+        parentId: null,
+        nodeType: "scene",
+        synopsis: null,
+        status: null,
+        sortOrder: "c1",
+        storyTimeOrder: null,
+        storyTimeLabel: null,
+        povCharacterId: null,
+        locationId: null,
+        charCount: 2,
+      },
+      content: doc("本文"),
+      folderHintName: null,
+      tempId: "trash-sticky-scene-item",
+      stickies: stickies.captured(id),
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    expect(restored.brokenLinks).not.toContain("stickies");
+    expect(
+      await listShapes(w.projectId, {
+        kind: "tree",
+        id: restored.newId,
+        storage: "database",
+      }),
+    ).toEqual([wanted("一枚目", 1), wanted("二枚目", 2), wanted("三枚目", 3)]);
+  });
+
+  it("a Codex entry: the base sticky comes back on the restored entry", async () => {
+    const { w, add, memory, hooks } = await prepare();
+    const codex = await renderer("@/features/codex/api");
+    const { codexStickyKeys } = await renderer(
+      "@/features/codex/codexStickyKeys",
+    );
+    const id = "trash-sticky-codex";
+    const [{ slug }] = await w.rows<{ slug: string }>(
+      "SELECT slug FROM codex_types WHERE project_id = ? ORDER BY slug LIMIT 1",
+      [w.projectId],
+    );
+    const entry = {
+      id,
+      projectId: w.projectId,
+      type: slug,
+      name: "付箋つきの項目",
+      summary: "概要",
+      content: doc("本文"),
+      contextMode: "mentioned",
+      childrenBudget: "compact",
+    };
+    await codex.createCodexEntry(entry);
+    await add({ kind: "codex", id, phaseId: null }, wanted("項目の付箋", 1));
+
+    const stickies = memory.createOwnerStickyMemory(w.projectId);
+    await stickies.capture(id, codexStickyKeys(id));
+    await codex.deleteCodexEntry(w.projectId, id);
+    hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-sticky-codex-item",
+      stickies: stickies.captured(id),
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    expect(restored.brokenLinks).not.toContain("stickies");
+    expect(
+      await listShapes(w.projectId, {
+        kind: "codex",
+        id: restored.newId,
+        phaseId: null,
+      }),
+    ).toEqual([wanted("項目の付箋", 1)]);
+  });
+
+  it("a Snippet: the sticky comes back on the restored Snippet", async () => {
+    const { w, add, memory, hooks } = await prepare();
+    const snippets = await renderer("@/features/snippets/api");
+    const id = "trash-sticky-snippet";
+    const snippet = {
+      id,
+      projectId: w.projectId,
+      title: "付箋つきの断片",
+      content: doc("本文"),
+    };
+    await snippets.createSnippet(snippet);
+    await add({ kind: "snippet", id }, wanted("断片の付箋", 1));
+
+    const stickies = memory.createOwnerStickyMemory(w.projectId);
+    await stickies.capture(id, memory.snippetStickyKeys(id));
+    await snippets.deleteSnippet(w.projectId, id);
+    hooks.captureSnippetDeletion({
+      projectId: w.projectId,
+      snippet,
+      tempId: "trash-sticky-snippet-item",
+      stickies: stickies.captured(id),
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    expect(restored.brokenLinks).not.toContain("stickies");
+    expect(
+      await listShapes(w.projectId, { kind: "snippet", id: restored.newId }),
+    ).toEqual([wanted("断片の付箋", 1)]);
+  });
+});
+
+// Opening a Project prunes its expired Trash. The open holds a quiescence lease
+// while it loads, so the prune must run after writes are admitted again.
+describe("Opening a Project prunes the expired Trash (real Main + Native)", () => {
+  it("removes a record past the retention days and keeps a younger one", async () => {
+    const w = await workspace();
+    const trash = await renderer("@/features/trash-bin/api");
+    const { useTrashBinStore } = await renderer(
+      "@/features/trash-bin/trashBinStore",
+    );
+    const { useSettingsStore } = await renderer(
+      "@/features/settings/settingsStore",
+    );
+    const { scheduledTrashPrune } = await renderer(
+      "@/features/trash-bin/retention",
+    );
+    const { projectLifecycleParticipants } = await renderer(
+      "@/application/project/defaultProjectLifecycle",
+    );
+    const { acquireQuiescenceLease } = await renderer(
+      "@/application/lifecycle/quiescenceLease",
+    );
+    const daysAgo = (days: number): string =>
+      new Date(Date.now() - days * 86_400_000).toISOString();
+    const add = async (id: string, deletedAt: string): Promise<void> => {
+      await trash.createTrashItem(
+        {
+          projectId: w.projectId,
+          kind: "text-fragment",
+          subKind: "text-fragment",
+          originSceneId: null,
+          originCodexId: null,
+          previewText: id,
+          previewMeta: null,
+          payload: { text: id, spans: [] },
+        },
+        { id, charCount: id.length, isInteresting: false, deletedAt },
+      );
+    };
+    useTrashBinStore.getState().resetForProject(w.projectId);
+    await add("retention-expired", daysAgo(61));
+    await add("retention-young", daysAgo(1));
+    await useSettingsStore.getState().loadAll(w.projectId);
+
+    const left = async (): Promise<string[]> =>
+      (
+        await w.rows<{ id: string }>(
+          "SELECT id FROM trash_items WHERE id LIKE 'retention-%' ORDER BY id",
+        )
+      ).map((row) => row.id);
+    const trashLoad = (
+      projectLifecycleParticipants as {
+        id: string;
+        hydrateOptional?: (context: unknown) => Promise<void>;
+      }[]
+    ).find((participant) => participant.id === "trash-load")!;
+
+    const lease = acquireQuiescenceLease("project-load");
+    lease.openTargetReadPhase();
+    try {
+      await trashLoad.hydrateOptional!({
+        projectId: w.projectId,
+        workspaceOpenRevision: 1,
+      });
+      expect(await left()).toEqual(["retention-expired", "retention-young"]);
+    } finally {
+      lease.release();
+    }
+    await scheduledTrashPrune();
+
+    expect(await left()).toEqual(["retention-young"]);
+    const listed = useTrashBinStore.getState().items;
+    expect(listed.has("retention-young")).toBe(true);
+    expect(listed.has("retention-expired")).toBe(false);
   });
 });

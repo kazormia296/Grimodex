@@ -107,6 +107,13 @@ export function McpIntegrationSection() {
         <p className="mb-3 text-xs text-muted-foreground">
           {t("settings.ai.mcp.description")}
         </p>
+        {/* ja.json is loaded at startup, so the Japanese text lives here (DR-AWA-8). */}
+        <p className="mb-3 text-xs text-muted-foreground">
+          {t(
+            "settings.ai.mcp.authorEventNote",
+            "「この作品」を「ポリシー準拠（書込可）」で接続した外部の AI は、あなたが年表の出来事に書いた内容も、確認なしで書き換えられます。「全作品」の接続では、あなたが書いた内容は書き換えられません。",
+          )}
+        </p>
         <SettingRow
           label={t("settings.ai.mcp.scopeProject")}
           description={t("settings.ai.mcp.scopeProjectDesc")}

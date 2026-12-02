@@ -999,6 +999,42 @@ fn prepare_seals_prepared_commit_row() {
 }
 
 #[test]
+fn prepared_apply_appends_after_legacy_scan_ordinals() -> anyhow::Result<()> {
+    for tail in ["a000000000000", "a000000000010"] {
+        let db = migrated_db();
+        let (run_id, set_id, proposal_id, revision_id) = seed_one_approved(&db);
+        enable_manual_apply(&db);
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO events (id, project_id, title, ordinal)
+                 VALUES ('legacy', 'project-1', 'Old event', ?1)",
+                [tail],
+            )?;
+            Ok(())
+        })?;
+        let mut plan = build_prepare(&run_id, &set_id, &proposal_id, &revision_id);
+        plan.expected_tail_ordinal = Some(tail.to_string());
+        let prepared = narrative_extraction::narrative_extraction_prepare_commit(&db, plan)?;
+        let applied = apply_prepared(&db, &prepared)?;
+        assert_eq!(applied["status"], "applied");
+        let replay = apply_prepared(&db, &prepared)?;
+        assert_eq!(replay["idempotentReplay"], true);
+        assert_eq!(replay["created"], applied["created"]);
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT ordinal FROM events WHERE project_id = 'project-1' ORDER BY ordinal",
+            )?;
+            let keys = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(keys, [tail, "a1"]);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn supplied_apply_context_succeeds_and_stopped_context_preserves_prepared_commit() {
     use narrative_extraction::{GraphWorkControl, GraphWorkStage};
     struct Context {

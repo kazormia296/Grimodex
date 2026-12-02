@@ -563,7 +563,7 @@ pub(crate) fn build_request(
     endpoints: ProviderEndpoints<'_>,
     body: &Value,
 ) -> reqwest::RequestBuilder {
-    let url = format!("{}/responses", provider.base_url(endpoints));
+    let url = provider.responses_url(endpoints);
     let mut req = client.post(url).header("content-type", "application/json");
     let needs_auth = match provider {
         AiProvider::OpenaiCompatible => !api_key.is_empty(),
@@ -586,7 +586,14 @@ pub async fn send(
     params: &ChatParams<'_>,
     messages: &[(&str, &str)],
 ) -> anyhow::Result<ChatResponse> {
-    let client = reqwest::Client::new();
+    send_using(&reqwest::Client::new(), params, messages).await
+}
+
+pub(crate) async fn send_using(
+    client: &reqwest::Client,
+    params: &ChatParams<'_>,
+    messages: &[(&str, &str)],
+) -> anyhow::Result<ChatResponse> {
     let (instructions, input) = build_chat_input(messages);
     let mut body = base_body(params.model, &instructions, input, None);
     apply_reasoning(
@@ -603,7 +610,7 @@ pub async fn send(
         params.openrouter_provider_pin,
     );
 
-    let result = send_and_parse_json(&client, params, &body).await?;
+    let result = send_and_parse_json(client, params, &body).await?;
     parse_output(
         &result,
         &ParseResponsesOptions {

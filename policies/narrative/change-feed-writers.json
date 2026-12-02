@@ -198,6 +198,9 @@
           "create_event_is_tracked_with_mcp_surface",
           "update_event_changes_calendar_fields",
           "update_event_rejects_empty_patch",
+          "update_event_pinned_preserves_author_ownership_and_audits_only_overrides",
+          "update_event_all_projects_never_gets_override_even_after_select",
+          "update_event_pinned_override_is_project_bound_and_respects_locks",
           "delete_event_cascades_and_snapshots_associations",
           "stamp_and_unstamp_scene_event",
           "set_participants_replaces_and_tracks"
@@ -235,7 +238,10 @@
         "operationId": "mcp.event.update",
         "symbols": [
           "update_event_changes_calendar_fields",
-          "update_event_rejects_empty_patch"
+          "update_event_rejects_empty_patch",
+          "update_event_pinned_preserves_author_ownership_and_audits_only_overrides",
+          "update_event_all_projects_never_gets_override_even_after_select",
+          "update_event_pinned_override_is_project_bound_and_respects_locks"
         ]
       },
       {

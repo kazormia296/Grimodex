@@ -449,7 +449,6 @@ import {
   sceneEvents,
   treeNodes,
 } from "@/db/schema";
-import { cmpKeys } from "@/features/tree/fractionalIndex";
 import {
   normalizeEvent,
   listEvents,
@@ -707,24 +706,19 @@ describe("deleteEvent (fail-closed scoping)", () => {
 });
 
 describe("createEvent", () => {
-  it("連続生成で ordinal が単調増加する", async () => {
-    const a = await createEvent({ projectId: "p1" });
-    const b = await createEvent({ projectId: "p1" });
-    const c = await createEvent({ projectId: "p1" });
-    expect(cmpKeys(a.ordinal, b.ordinal)).toBeLessThan(0);
-    expect(cmpKeys(b.ordinal, c.ordinal)).toBeLessThan(0);
-    expect(new Set([a.ordinal, b.ordinal, c.ordinal]).size).toBe(3);
+  it("ordinal が省略されたら renderer で採番せず Native に委ねる", async () => {
+    await seed("existing", "p1", "a000000000010");
+    await createEvent({ projectId: "p1" });
+    const call = vi
+      .mocked(invokeTauri)
+      .mock.calls.find(([cmd]) => cmd === "event_create");
+    expect(call?.[1]?.payload).toBeDefined();
+    expect(call?.[1]?.payload).toHaveProperty("ordinal", undefined);
   });
 
   it("明示 ordinal はそのまま使う", async () => {
     const e = await createEvent({ projectId: "p1", ordinal: "z9" });
     expect(e.ordinal).toBe("z9");
-  });
-
-  it("ordinal 採番は projectId ごとに独立", async () => {
-    await seed("hi", "p2", "z0"); // p2 に大きい ordinal があっても p1 は影響なし
-    const e = await createEvent({ projectId: "p1" });
-    expect(e.ordinal).toBe("a0");
   });
 });
 

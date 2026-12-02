@@ -50,7 +50,11 @@ describe("summarizeTransactionSteps", () => {
 
 describe("editor logging architecture", () => {
   it("does not serialize raw transaction steps in editor surfaces", () => {
-    const files = ["EditorPane.tsx", "LinearSceneBlock.tsx"];
+    const files = [
+      "EditorPane.tsx",
+      "useEditorPaneTipTap.ts",
+      "LinearSceneBlock.tsx",
+    ];
     for (const file of files) {
       const source = readFileSync(resolve(__dirname, file), "utf8");
       expect(source).not.toMatch(

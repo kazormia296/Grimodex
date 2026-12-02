@@ -1,4 +1,8 @@
-import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
+import { toast } from "sonner";
+import {
+  aiPolicyStopText,
+  blockIfPolicyOff,
+} from "@/features/ai-policy/policyGuard";
 import {
   blockIfUnlicensed,
   LICENSE_WRITE_RESTRICTED_ERROR,
@@ -42,6 +46,26 @@ export class AiBranchEmptyResponseError extends Error {
   constructor() {
     super("AI returned an empty response (no idea text was produced).");
     this.name = "AiBranchEmptyResponseError";
+  }
+}
+
+/**
+ * 利用方針が壊れた作品と未読込の作品では AI 分岐を止め、理由を知らせる。
+ * 設定どおりのオフは止めない（AI 分岐は会話の許可で動く）。
+ */
+export function blockIfAiBranchStopped(): boolean {
+  // 停止の文は壊れた値と未読込の時だけ返り、書き込みのどの軸でも同じ。
+  const stopText = aiPolicyStopText("knowledgeWrite");
+  if (!stopText) return false;
+  toast.error(stopText);
+  return true;
+}
+
+/** `blockIfAiBranchStopped` で止めた送信。理由は知らせ済みで、重ねて出さない。 */
+export class AiBranchStoppedError extends Error {
+  constructor() {
+    super("AI branch stopped by the project AI policy state");
+    this.name = "AiBranchStoppedError";
   }
 }
 
@@ -408,6 +432,9 @@ export async function generateAiBranchCards(
 ): Promise<AiBranchCard[]> {
   if (blockIfPolicyOff("chat")) {
     throw new Error("chat policy is off");
+  }
+  if (blockIfAiBranchStopped()) {
+    throw new AiBranchStoppedError();
   }
   if (blockIfUnlicensed()) {
     throw new Error(LICENSE_WRITE_RESTRICTED_ERROR);

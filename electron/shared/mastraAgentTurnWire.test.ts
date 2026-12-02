@@ -1869,7 +1869,7 @@ describe("parseMastraAgentTurnLoopResult", () => {
 });
 
 describe("parseMastraAgentTurnProgressPayload", () => {
-  it("accepts the four numeric / identifier-only event variants", () => {
+  it("accepts bounded progress events without arbitrary text", () => {
     const events = [
       {
         kind: "send-accepted",
@@ -1907,6 +1907,23 @@ describe("parseMastraAgentTurnProgressPayload", () => {
         String(event.kind),
       ).toMatchObject({
         ok: true,
+      });
+    }
+  });
+
+  it("accepts only the closed history degradation fact", () => {
+    const event = { kind: "memory-degraded", source: "history" };
+    expect(parseMastraAgentTurnProgressPayload(progress(event))).toMatchObject({
+      ok: true,
+      value: { event },
+    });
+    for (const raw of [
+      { ...event, text: "private" },
+      { ...event, source: "private" },
+      { kind: event.kind },
+    ]) {
+      expect(parseMastraAgentTurnProgressPayload(progress(raw))).toMatchObject({
+        ok: false,
       });
     }
   });
