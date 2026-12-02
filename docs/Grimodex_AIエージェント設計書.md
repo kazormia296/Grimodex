@@ -477,7 +477,7 @@ Snippetを検索する。
 ツールは **読み取り専用ツール**（検索・一覧・取得系。`READ_ONLY_EXECUTORS`）と **書き込みツール**（`MUTATING_EXECUTORS`: `update_event` / `delete_event` / `create_codex_entry` / `update_codex_entry` / `create_foreshadow` / `update_foreshadow` / `create_snippet` / `apply_ai_tree_plan` / `propose_scene_body`）に分かれる。当初の「全ツール read-only」設計から、AiPolicy ゲート付きの書き込みツールへ拡張された（前述「書き込み系」参照）。
 
 - 書き込みツールは実行前に `blockIfPolicyOff(feature)` で対応 policy（`knowledgeWrite` / `structureWrite` / `bodyWrite`）を確認し、OFF なら何も変更せず例外を tool_result 化して返す（fail-closed）。
-- AWA/1 では、出来事の更新・削除は Native の判定にも従う。`allow` は個別承認不要、`denied` は実行不可。`needs-approval` では main が承認を保持し、policy・版・指紋・承認した欄を照合して一回限りの capability に交換する。固定作品 MCP の免除はアプリ内から使えない。2026-11-23 の確認 141（`nir1-agent-event-write-approval-proposal/1#agent-event-write-approval`）・確認 142（`nir1-agent-event-write-approval-proposal/1#mcp-author-event-write`）。
+- AWA/1 では、出来事の更新・削除は Native の判定にも従う。`allow` は個別承認不要、`denied` は実行不可。`needs-approval` では main が承認を保持し、policy・版・指紋・承認した欄を照合して一回限りの capability に交換する。書き込みを許可された固定作品の MCP 接続では、作者所有の出来事の欄（開示の場面を含む）を個別承認なしで更新できる。更新した作者欄の持ち主は作者のままで、アプリ内 AI がその欄を更新する場合は個別承認を求める。この免除は全作品の MCP 接続には適用されず、作者所有の出来事の削除は有効化まで拒否する。2026-11-23 の確認 141（`nir1-agent-event-write-approval-proposal/1#agent-event-write-approval`）・確認 142（`nir1-agent-event-write-approval-proposal/1#mcp-author-event-write`）。
 - 本文への書き込みは `propose_scene_body` のみで、**即時適用ではなくステージング**（ユーザーが accept するまで反映しない）。
 - `run_research` サブエージェントには読み取りツールしか宣言せず、`executeReadOnlyTool` で dispatch するため、子は書き込み・質問・再帰を構造的に行えない。
 - `agentLoop.ts` の `declaredToolNames` ゲートにより、そのターンで宣言されていないツールは（`EXECUTORS` に存在しても）実行されない（security review F-2）。

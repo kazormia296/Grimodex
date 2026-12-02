@@ -2351,24 +2351,6 @@ fn collect_event_snapshot(conn: &Connection, event_id: &str) -> anyhow::Result<s
 }
 
 #[allow(dead_code)]
-fn event_snapshot_related_ids(snapshot: &serde_json::Value) -> Vec<String> {
-    let mut related = std::collections::BTreeSet::new();
-    for key in ["asCause", "asEffect"] {
-        if let Some(relations) = snapshot["relations"][key].as_array() {
-            for relation in relations {
-                if let Some(id) = relation["effectEventId"]
-                    .as_str()
-                    .or_else(|| relation["causeEventId"].as_str())
-                {
-                    related.insert(id.to_string());
-                }
-            }
-        }
-    }
-    related.into_iter().collect()
-}
-
-#[allow(dead_code)]
 fn collect_participants_json(
     conn: &Connection,
     event_id: &str,
@@ -2947,98 +2929,6 @@ pub fn chronicle_update_event(
         Ok(Some(EventWriteResult {
             entity_id: event_id.to_string(),
             version: result_version,
-            change_event_uid: event_uid.clone(),
-            undo_journal_id: undo_id.clone(),
-        }))
-    })
-}
-
-/// `Ok(None)` = event not found in this project. Cascade snapshot is captured
-/// BEFORE the DELETE fires ON DELETE CASCADE so undo can fully restore.
-#[allow(dead_code)]
-pub fn chronicle_delete_event(
-    conn: &Connection,
-    project_id: &str,
-    session_id: &str,
-    event_id: &str,
-    base_version: i64,
-) -> Result<Option<EventWriteResult>> {
-    use grimodex_core::change_events::{append_change_events_in_tx, AppendChangeEvent};
-    use grimodex_core::undo_journal::{insert_undo_journal_in_tx, UndoJournalInsert};
-    use serde_json::json;
-
-    let undo_id = uuid::Uuid::new_v4().to_string();
-    let event_uid = uuid::Uuid::new_v4().to_string();
-    let timestamp = chrono::Utc::now().timestamp_millis();
-
-    in_immediate_tx(conn, |conn| {
-        let Some(current_version) = visible_event_version(conn, project_id, event_id)? else {
-            return Ok(None);
-        };
-        anyhow::ensure!(
-            base_version == current_version,
-            "event '{}' version conflict: expected {}, found {}",
-            event_id,
-            base_version,
-            current_version
-        );
-        let before_value = collect_event_snapshot(conn, event_id)?;
-        let title = before_value["eventData"]["title"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
-        let related_event_ids = event_snapshot_related_ids(&before_value);
-        let before = before_value.to_string();
-
-        let deleted = conn.execute(
-            "DELETE FROM events WHERE id = ?1 AND project_id = ?2 AND version = ?3",
-            params![event_id, project_id, base_version],
-        )?;
-        anyhow::ensure!(
-            deleted == 1,
-            "event '{}' version conflict: expected {}",
-            event_id,
-            base_version
-        );
-
-        insert_undo_journal_in_tx(
-            conn,
-            UndoJournalInsert {
-                id: &undo_id,
-                project_id,
-                surface: "mcp",
-                entity_kind: "event",
-                entity_id: event_id,
-                op_kind: "delete",
-                before_json: Some(&before),
-                after_json: None,
-                base_version,
-                result_version: 0,
-                change_event_uid: Some(&event_uid),
-            },
-        )?;
-        append_change_events_in_tx(
-            conn,
-            project_id,
-            session_id,
-            &[AppendChangeEvent {
-                event_uid: event_uid.clone(),
-                scene_id: None,
-                domain: "event".to_string(),
-                op_type: "event.delete".to_string(),
-                entity_type: Some("event".to_string()),
-                entity_id: Some(event_id.to_string()),
-                payload: json!({
-                    "title": title,
-                    "relatedEventIds": related_event_ids,
-                })
-                .to_string(),
-                timestamp,
-            }],
-        )?;
-        Ok(Some(EventWriteResult {
-            entity_id: event_id.to_string(),
-            version: 0,
             change_event_uid: event_uid.clone(),
             undo_journal_id: undo_id.clone(),
         }))
@@ -5357,62 +5247,6 @@ pub(crate) mod tests {
         assert_eq!(chronicle_date_state(&conn, &created.entity_id).version, 2);
         assert_eq!(table_count(&conn, "undo_journal"), 2);
         assert_eq!(table_count(&conn, "change_events"), 2);
-    }
-
-    #[test]
-    fn test_chronicle_delete_event_reports_cascade_relation_counterparts() {
-        let conn = make_simple_db();
-        insert_project(&conn, "p1", "Novel");
-        conn.execute(
-            "INSERT INTO events (id, project_id, title, version)
-             VALUES ('deleted', 'p1', 'Deleted', 1),
-                    ('cause', 'p1', 'Cause', 1),
-                    ('effect', 'p1', 'Effect', 1)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO event_relations (project_id, cause_event_id, effect_event_id)
-             VALUES ('p1', 'cause', 'deleted'),
-                    ('p1', 'deleted', 'effect')",
-            [],
-        )
-        .unwrap();
-
-        let result = chronicle_delete_event(&conn, "p1", "sess", "deleted", 1)
-            .unwrap()
-            .expect("event exists");
-        let payload: String = conn
-            .query_row(
-                "SELECT payload FROM change_events WHERE event_uid = ?1",
-                params![result.change_event_uid],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
-
-        assert_eq!(
-            payload["relatedEventIds"],
-            serde_json::json!(["cause", "effect"])
-        );
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM event_relations", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap(),
-            0,
-            "both relation directions must be cascaded"
-        );
-        assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM events WHERE id IN ('cause', 'effect')",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-            2,
-            "counterpart events survive the delete"
-        );
     }
 
     #[test]
