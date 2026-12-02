@@ -336,6 +336,123 @@ describe("get_codex_entry の共有 core", () => {
     ]);
   });
 
+  it.each([
+    ["visible", "e-public", true],
+    ["base hidden", "e-hidden", false],
+    ["Phase hidden", "e-child", false],
+    ["missing", "e-missing", false],
+    ["other project", "e-other", false],
+    ["null", null, false],
+  ])("keeps only visible references (%s)", async (_label, target, visible) => {
+    const h = harness();
+    h.sqlite.exec(`
+      insert into codex_entries (id, project_id, context_mode)
+        values ('e-other', 'p-other', 'mentioned');
+      insert into codex_detail_definitions
+        (id, project_id, type_slug, name, field_type, sort_order, include_in_context, version)
+        values ('d-ref', 'p-main', 'character', '参照', 'codex_reference', 3, 1, 1);
+    `);
+    h.sqlite
+      .prepare(
+        "insert into codex_detail_values values ('v-ref', 'e-public', 'd-ref', ?, 3, null, null)",
+      )
+      .run(target);
+
+    const result = await getCodexEntry(h.ctx, { id: "e-public" }, true);
+    expect(result.content).toMatchObject({
+      details: [
+        { field: "年齢", value: "18" },
+        ...(visible ? [{ field: "参照", value: target }] : []),
+      ],
+    });
+    expect(
+      result.sourceBasis?.filter((row) => row.sourceId === "v-ref"),
+    ).toEqual(
+      visible
+        ? [
+            {
+              sourceKind: "codex_detail_value",
+              sourceId: "v-ref",
+              version: "3",
+            },
+          ]
+        : [],
+    );
+    if (!visible) {
+      expect(result.sourceBasis?.map((row) => row.sourceId)).not.toContain(
+        "d-ref",
+      );
+    }
+  });
+
+  it.each([
+    ["base", "e-public", "18"],
+    ["released", "e-release", "Phase 解決後の年齢"],
+  ])(
+    "batches mixed references and preserves the remaining detail order (%s)",
+    async (mode, id, age) => {
+      const h = harness();
+      h.sqlite.exec(`
+      insert into codex_detail_definitions
+        (id, project_id, type_slug, name, field_type, sort_order, include_in_context, version)
+        values
+          ('d-hide', 'p-main', 'character', '非公開の参照', 'codex_reference', 3, 1, 1),
+          ('d-show', 'p-main', 'character', '公開の参照', 'codex_reference', 4, 1, 1),
+          ('d-missing', 'p-main', 'character', '欠落した参照', 'codex_reference', 5, 1, 1),
+          ('d-note', 'p-main', 'character', '備考', 'text', 6, 1, 1);
+      insert into codex_phase_detail_overrides values
+        ('ph-release', 'd-hide', 'e-hidden'),
+        ('ph-release', 'd-show', 'e-public'),
+        ('ph-release', 'd-missing', 'e-missing');
+    `);
+      const insert = h.sqlite.prepare(
+        "insert into codex_detail_values values (?, ?, ?, ?, 3, null, null)",
+      );
+      insert.run(
+        "v-hide",
+        id,
+        "d-hide",
+        mode === "released" ? "e-public" : "e-hidden",
+      );
+      insert.run(
+        "v-show",
+        id,
+        "d-show",
+        mode === "released" ? "e-hidden" : "e-public",
+      );
+      insert.run(
+        "v-missing",
+        id,
+        "d-missing",
+        mode === "released" ? "e-public" : "e-missing",
+      );
+      insert.run("v-note", id, "d-note", "文章");
+
+      const result = await getCodexEntry(h.ctx, { id }, true);
+      expect(result.content).toMatchObject({
+        details: [
+          { field: "年齢", value: age },
+          { field: "公開の参照", value: "e-public" },
+          { field: "備考", value: "文章" },
+        ],
+      });
+      expect(
+        result.sourceBasis
+          ?.filter((row) => row.sourceKind === "codex_detail_value")
+          .map((row) => row.sourceId),
+      ).toEqual(mode === "released" ? [] : ["v-public", "v-show", "v-note"]);
+      const referenceReads = h.sent.filter(
+        ({ sql, params }) =>
+          sql.includes('from "codex_entries"') &&
+          (params as unknown[]).includes("e-missing"),
+      );
+      expect(referenceReads).toHaveLength(1);
+      expect(referenceReads[0]?.params).toEqual(
+        expect.arrayContaining(["e-hidden", "e-public", "e-missing"]),
+      );
+    },
+  );
+
   it("released の本文と詳細だけを使い、hidden・missing は詳細表を読まない", async () => {
     const released = harness();
     const result = await getCodexEntry(released.ctx, { id: "e-release" });

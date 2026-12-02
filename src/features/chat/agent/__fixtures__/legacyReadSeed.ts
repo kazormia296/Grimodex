@@ -359,7 +359,7 @@ export const LEGACY_READ_SEED: readonly SeedTable[] = [
     ],
   },
   {
-    // usageCount は 魔法 3（hidden の c-secret を含む）> 主人公 2 > 場所 1 > 未使用 0。同数を作らない。
+    // 可視の usageCount は 魔法 2・主人公 2 > 場所 1 > 未使用 0。hidden の c-secret は除く。
     table: "codex_entry_tags",
     rows: [
       { entry_id: "c-aria", tag_id: "t-prot" },

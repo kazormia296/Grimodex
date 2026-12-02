@@ -408,8 +408,10 @@ function codexEntrySeedStatements(): Array<{
 }
 
 describe("the read core on Main's adapter over the real Native addon gives the renderer's results (PR-0 golden)", () => {
+  const tools = [...CORE_READ_TOOL_NAMES, "list_codex_tags"] as const;
+
   it("covers exactly the eleven tools of groups B1, B2, B3 and B4, each with a golden", () => {
-    expect([...CORE_READ_TOOL_NAMES].sort()).toEqual(
+    expect([...tools].sort()).toEqual(
       [
         "get_chapter_summaries",
         "get_foreshadow_detail",
@@ -424,7 +426,7 @@ describe("the read core on Main's adapter over the real Native addon gives the r
         "search_snippets",
       ].sort(),
     );
-    for (const tool of CORE_READ_TOOL_NAMES) {
+    for (const tool of tools) {
       expect(goldenOf(tool).length, tool).toBeGreaterThan(0);
     }
   });
@@ -478,19 +480,40 @@ describe("the read core on Main's adapter over the real Native addon gives the r
 
     const compared: Record<string, number> = {};
     const ftsCases: Record<string, number> = {};
-    for (const tool of CORE_READ_TOOL_NAMES) {
+    for (const tool of tools) {
       const cases = goldenOf(tool);
       let done = 0;
       let noProject = 0;
       for (const golden of cases) {
         world = golden.world;
+        const run =
+          tool === "list_codex_tags"
+            ? createCodexReadExecutors(
+                createMainCodexReadContext({
+                  db: mainDb,
+                  inputs: world.projectId
+                    ? await readReadInputs(mainDb, {
+                        projectId: world.projectId,
+                        currentSceneId: world.activeSceneId ?? null,
+                      })
+                    : buildReadInputs({
+                        projectId: "",
+                        treeRows: [],
+                        project: null,
+                        currentSceneId: null,
+                      }),
+                  native: realReads,
+                  countTokens: ctx.countTokens,
+                }),
+              ).list_codex_tags
+            : executors[tool];
         ws.dbExecute.mockClear();
         ftsCalls.length = 0;
         foreshadowCalls.length = 0;
         const label = `${tool} / ${golden.case}`;
-        let actual: Awaited<ReturnType<(typeof executors)[typeof tool]>>;
+        let actual: Awaited<ReturnType<typeof run>>;
         try {
-          actual = await executors[tool](golden.params);
+          actual = await run(golden.params);
         } catch (error) {
           // An empty project: the core stops before it reads anything (the
           // renderer's thin layer makes the `No active project` result, which
@@ -603,9 +626,7 @@ describe("the read core on Main's adapter over the real Native addon gives the r
       expect(done, tool).toBeGreaterThan(0);
       compared[tool] = done;
     }
-    expect(Object.keys(compared).sort()).toEqual(
-      [...CORE_READ_TOOL_NAMES].sort(),
-    );
+    expect(Object.keys(compared).sort()).toEqual([...tools].sort());
     // The FTS-arm comparison above is not vacuous, per tool: the golden cases
     // that reach `fts` (search_scenes: アリア, 外部ファイル, 親フォルダ, 旅立ち,
     // 存在しない語, 他作品; search_snippets: 老魔術師, 存在しない語, 他作品).
@@ -1819,8 +1840,12 @@ describe("the four Codex tools of the read core (PR-8b) on Main's adapter over t
   const byId = (a: { id: string }, b: { id: string }) =>
     a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 
-  it("is the fourth table of names, disjoint from the other three (twenty tools), and each of the four has a golden and a recorded call sequence", () => {
-    expect([...CODEX_READ_TOOL_NAMES].sort()).toEqual(
+  const toolsWithRecordedCalls = CODEX_READ_TOOL_NAMES.filter(
+    (tool) => tool !== "list_codex_tags",
+  );
+
+  it("is the fourth table of names, disjoint from the other three (twenty tools), and each of the original four has a golden and a recorded call sequence", () => {
+    expect([...toolsWithRecordedCalls].sort()).toEqual(
       [
         "find_related_entries",
         "list_codex_by_type",
@@ -1840,7 +1865,7 @@ describe("the four Codex tools of the read core (PR-8b) on Main's adapter over t
       readFileSync(CODEX_CALLS_FIXTURE, "utf8"),
     ) as Record<string, Record<string, unknown[]>>;
     let cases = 0;
-    for (const tool of CODEX_READ_TOOL_NAMES) {
+    for (const tool of toolsWithRecordedCalls) {
       expect(Object.keys(calls[tool] ?? {}), tool).toEqual(
         goldenOf(tool).map((c) => c.case),
       );
@@ -1856,7 +1881,7 @@ describe("the four Codex tools of the read core (PR-8b) on Main's adapter over t
     ) as Record<string, Record<string, Array<Record<string, unknown>>>>;
     const compared: Record<string, number> = {};
     const ftsCases: Record<string, number> = {};
-    for (const tool of CODEX_READ_TOOL_NAMES) {
+    for (const tool of toolsWithRecordedCalls) {
       const cases = goldenOf(tool);
       let done = 0;
       for (const golden of cases) {
@@ -2030,7 +2055,7 @@ describe("the four Codex tools of the read core (PR-8b) on Main's adapter over t
       expect(done, tool).toBeGreaterThan(0);
     }
     expect(Object.keys(compared).sort()).toEqual(
-      [...CODEX_READ_TOOL_NAMES].sort(),
+      [...toolsWithRecordedCalls].sort(),
     );
     // The full-text comparison is not vacuous: the golden's `search_codex` cases that reach `fts` (老魔術師,
     // アリア trimmed, 存在しない語, 他作品 in the main project, アリア in the other project).

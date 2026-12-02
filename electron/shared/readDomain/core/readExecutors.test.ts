@@ -91,14 +91,14 @@ function makeCtx(
 }
 
 describe("createReadExecutors", () => {
-  it("builds the eleven tools of groups B1, B2, B3 and B4, in a frozen table, and reads no port", () => {
+  it("builds the ten tools of groups B1, B2, B3 and B4, in a frozen table, and reads no port", () => {
     const { ctx, getDb, getTreeState, countTokens, fts, foreshadowOpen } =
       makeCtx();
     const executors = createReadExecutors(ctx);
     expect(Object.keys(executors).sort()).toEqual(
       [...CORE_READ_TOOL_NAMES].sort(),
     );
-    expect(CORE_READ_TOOL_NAMES).toHaveLength(11);
+    expect(CORE_READ_TOOL_NAMES).toHaveLength(10);
     expect(Object.isFrozen(executors)).toBe(true);
     expect(fts).not.toHaveBeenCalled();
     expect(foreshadowOpen).not.toHaveBeenCalled();
@@ -462,8 +462,6 @@ describe("createReadExecutors", () => {
       ),
     );
     expect([...tables].sort()).toEqual([
-      "codex_entry_tags",
-      "codex_tags",
       "foreshadow_setups",
       "foreshadows",
       "plot_thread_branches",

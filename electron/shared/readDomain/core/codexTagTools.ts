@@ -1,14 +1,19 @@
-import { and, count, desc, eq, isNull, like, or } from "drizzle-orm";
+import { and, desc, eq, isNull, like, or } from "drizzle-orm";
 
-import type { CoreReadContext } from "../../mastraRead/ports.js";
+import type {
+  CoreCodexVisibilityPorts,
+  CoreReadContext,
+} from "../../mastraRead/ports.js";
 import { codexEntryTags, codexTags } from "../db/schema.js";
+import { resolveCodexAiVisibility } from "./codexVisibility.js";
 import { requireCoreProjectId } from "./readContext.js";
 import type { CoreToolResult } from "./toolResult.js";
 
 /** The codex tag read tool of the shared core (Mastra migration MP-4b, PR-4). */
 
 export async function listCodexTags(
-  ctx: CoreReadContext,
+  ctx: CoreCodexVisibilityPorts &
+    Pick<CoreReadContext, "getTreeState" | "countTokens">,
   params: Record<string, unknown>,
 ): Promise<CoreToolResult> {
   const typeFilter = params["type"] ? String(params["type"]) : undefined;
@@ -16,12 +21,11 @@ export async function listCodexTags(
   const projectId = requireCoreProjectId(ctx);
   const db = ctx.getDb();
 
-  const usageCount = count(codexEntryTags.entryId);
   const rows = await db
     .select({
       id: codexTags.id,
       name: codexTags.name,
-      usageCount,
+      entryId: codexEntryTags.entryId,
     })
     .from(codexTags)
     .leftJoin(codexEntryTags, eq(codexTags.id, codexEntryTags.tagId))
@@ -36,14 +40,30 @@ export async function listCodexTags(
           : undefined,
       ),
     )
-    .groupBy(codexTags.id)
-    .orderBy(desc(usageCount));
+    .orderBy(desc(codexTags.id));
 
-  const content = rows.map((row) => ({
-    id: row.id,
-    name: row.name,
-    usageCount: row.usageCount,
-  }));
+  const { texts } = await resolveCodexAiVisibility(ctx, {
+    entryIds: [
+      ...new Set(
+        rows.flatMap(({ entryId }) => (entryId === null ? [] : [entryId])),
+      ),
+    ],
+    projectId,
+    sceneId: ctx.getTreeState().activeSceneId,
+  });
+  const tags = new Map<
+    string,
+    { id: string; name: string; usageCount: number }
+  >();
+  for (const { id, name, entryId } of rows) {
+    const tag = tags.get(id) ?? { id, name, usageCount: 0 };
+    if (entryId !== null && texts.has(entryId)) tag.usageCount++;
+    tags.set(id, tag);
+  }
+  // Stable sort keeps the previous SQLite tie order by descending tag id.
+  const content = [...tags.values()].sort(
+    (a, b) => b.usageCount - a.usageCount,
+  );
   const json = JSON.stringify(content);
   return {
     name: "list_codex_tags",
