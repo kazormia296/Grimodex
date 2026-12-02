@@ -536,6 +536,25 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
   );
 
   it(
+    "中央に未保存の本文がある間に、詳細欄の要約が保存されても、中央の本文は保存される",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      await s.typeAtEnd(s.central()!, "(T1)");
+      // 要約の自動保存（1 秒）は、中央の自動保存（2 秒）より先に届き、版を進める。
+      await userEvent.type(s.view.getByTestId("codex-detail-summary"), "S1");
+      await waitFor(() => expect(h.row!.summary).toBe("S1"), SAVED);
+      // 版を引き継いだ中央は、その後の保存が拒まれず、打った文が残る。
+      await waitFor(() => expect(dbText()).toBe("start.(T1)"), SAVED);
+      await sleep(2500);
+      expect(h.row!.summary).toBe("S1");
+      expect(dbText()).toBe("start.(T1)");
+      expect(s.contentSaves().every((save) => save.ok)).toBe(true);
+    },
+    T,
+  );
+
+  it(
     "要約の未保存も、中央が出る前に保存する",
     async () => {
       const s = await setup(NARROW);
