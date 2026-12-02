@@ -433,11 +433,14 @@ pub fn codex_entry_is_base_hidden(
     project_id: &str,
     entry_id: &str,
 ) -> Result<bool> {
+    // 許可値の allowlist の否定（hidden と不明な値の両方が閉じる。`CODEX_BASE_VISIBLE` と対）。
     conn.query_row(
-        "SELECT EXISTS (
-             SELECT 1 FROM codex_entries e
-             WHERE e.id = ?1 AND e.project_id = ?2 AND e.context_mode = 'hidden'
-         )",
+        &format!(
+            "SELECT EXISTS (
+                 SELECT 1 FROM codex_entries e
+                 WHERE e.id = ?1 AND e.project_id = ?2 AND NOT COALESCE({CODEX_BASE_VISIBLE}, 0)
+             )"
+        ),
         params![entry_id, project_id],
         |row| row.get(0),
     )
@@ -464,7 +467,7 @@ pub fn get_codex_entry_full(
                  FROM codex_entries e
                  LEFT JOIN codex_types ct ON ct.project_id = e.project_id AND ct.slug = e.type
                  LEFT JOIN codex_entries parent ON parent.id = e.parent_id AND {parent_visible}
-                 WHERE e.id = ?1 AND e.project_id = ?2 AND e.context_mode != 'hidden'"
+                 WHERE e.id = ?1 AND e.project_id = ?2 AND {CODEX_BASE_VISIBLE}"
             ),
             params![entry_id, project_id],
             |row| {
@@ -496,16 +499,26 @@ pub fn get_codex_entry_full(
     let (base_summary, content, notes, icon, children_budget, source_chat_message_id) = summary;
 
     // Detail values — チャット注入/アプリ内 Agent ツールと同じく
-    // include_in_context=1 のみ公開する
-    let mut stmt = conn.prepare(
+    // include_in_context=1 のみ公開する。
+    // `codex_reference` の値は参照先の項目 id なので、参照先が見えない（base／Phase が hidden・
+    // 不明な値・存在しない・別プロジェクト）行は返さない。アプリ内の文脈（sceneContextSource の
+    // `if (!referenced) continue`）と同じ。返すと可視の項目の応答から hidden の id が出て、
+    // id 指定の `get_codex_entry` で、Phase だけ hidden の項目の見せてよい部分まで取れてしまう。
+    let ref_visible = codex_visible_without_scene_for("rf");
+    let mut stmt = conn.prepare(&format!(
         "SELECT d.name, d.field_type, v.value
          FROM codex_detail_values v
          JOIN codex_detail_definitions d ON d.id = v.definition_id
          WHERE v.entry_id = ?1 AND d.include_in_context = 1
-         ORDER BY d.sort_order",
-    )?;
+           AND (d.field_type != 'codex_reference'
+                OR EXISTS (
+                    SELECT 1 FROM codex_entries rf
+                    WHERE rf.id = v.value AND rf.project_id = ?2 AND {ref_visible}
+                ))
+         ORDER BY d.sort_order"
+    ))?;
     let detail_values: Vec<CodexDetailValue> = stmt
-        .query_map(params![entry_id], |row| {
+        .query_map(params![entry_id, project_id], |row| {
             Ok(CodexDetailValue {
                 definition_name: row.get(0)?,
                 field_type: row.get(1)?,
@@ -1075,28 +1088,34 @@ pub fn get_attribution_report(
          JOIN tree_nodes tn ON tn.id = a.node_id
          WHERE a.node_id = ?1 AND tn.project_id = ?2
          GROUP BY a.source ORDER BY char_count DESC"
+            .to_string()
     } else {
-        "SELECT source, SUM(char_count) as char_count, COUNT(*) as span_count
-         FROM (
-           SELECT a.source, (a.to_pos - a.from_pos) as char_count
-           FROM authorship_spans a
-           JOIN tree_nodes tn ON tn.id = a.node_id
-           WHERE tn.project_id = ?1 AND a.node_id IS NOT NULL
-           UNION ALL
-           SELECT a.source, (a.to_pos - a.from_pos) as char_count
-           FROM authorship_spans a
-           JOIN codex_entries ce ON ce.id = a.codex_entry_id
-           WHERE ce.project_id = ?1
-           UNION ALL
-           SELECT a.source, (a.to_pos - a.from_pos) as char_count
-           FROM authorship_spans a
-           JOIN snippets s ON s.id = a.snippet_id
-           WHERE s.project_id = ?1
-         )
-         GROUP BY source ORDER BY char_count DESC"
+        // Codex の分は、見えない項目（base／Phase が hidden・不明な値）の span を数えない
+        // （件数・文字数も hidden の派生情報。`get_project_stats` の件数と同じ基準）。
+        let codex_visible = codex_visible_without_scene_for("ce");
+        format!(
+            "SELECT source, SUM(char_count) as char_count, COUNT(*) as span_count
+             FROM (
+               SELECT a.source, (a.to_pos - a.from_pos) as char_count
+               FROM authorship_spans a
+               JOIN tree_nodes tn ON tn.id = a.node_id
+               WHERE tn.project_id = ?1 AND a.node_id IS NOT NULL
+               UNION ALL
+               SELECT a.source, (a.to_pos - a.from_pos) as char_count
+               FROM authorship_spans a
+               JOIN codex_entries ce ON ce.id = a.codex_entry_id
+               WHERE ce.project_id = ?1 AND {codex_visible}
+               UNION ALL
+               SELECT a.source, (a.to_pos - a.from_pos) as char_count
+               FROM authorship_spans a
+               JOIN snippets s ON s.id = a.snippet_id
+               WHERE s.project_id = ?1
+             )
+             GROUP BY source ORDER BY char_count DESC"
+        )
     };
 
-    let mut stmt = conn.prepare(sql_global)?;
+    let mut stmt = conn.prepare(&sql_global)?;
     let rows: Vec<AttributionSourceSummary> = if let Some(sid) = scene_id {
         stmt.query_map(params![sid, project_id], |row| {
             Ok(AttributionSourceSummary {
@@ -1173,6 +1192,11 @@ pub fn get_attribution_report(
 }
 
 // ─── Chat executor parity reads ─────────────────────────────────────────────
+
+/// 項目そのもの（base）の許可値（`isCodexContextModeHiddenFromAi` と一致する allowlist。hidden と
+/// 不明な値は閉じる）。id 指定の読み書きの判定に使う（Phase は見ない。DR-MCP-4）。
+/// 下の `CODEX_VISIBLE_WITHOUT_SCENE` の先頭と同じ許可値。
+const CODEX_BASE_VISIBLE: &str = "e.context_mode IN ('always', 'mentioned', 'suppress')";
 
 /// `isCodexContextModeHiddenFromAi` の許可値で、場面を持たない一覧・件数を絞り込む。
 /// 場面を持つ `get_writing_context` の Phase 解決は別の作業。
@@ -5517,6 +5541,165 @@ pub(crate) mod tests {
                 "parent_id for {id} in list, detail by id, and detail by name"
             );
         }
+    }
+
+    /// `codex_reference` の詳細欄（値は参照先の項目 id）を、`holder` に集める。
+    /// 参照先が見える 2 件と、見えない 6 件（base hidden・Phase hidden・不明な base／Phase・
+    /// 存在しない・別プロジェクト）と、値が NULL の欄と、文脈に含めない欄。
+    fn seed_codex_reference_details(conn: &Connection) {
+        insert_project(conn, "p2", "Other");
+        conn.execute_batch(
+            "INSERT INTO codex_entries (id, project_id, name, type, context_mode) VALUES
+                ('holder', 'p1', 'Holder', 'character', 'always'),
+                ('other-project-entry', 'p2', 'Other', 'character', 'always');
+             INSERT INTO codex_detail_definitions
+                (id, project_id, type_slug, name, field_type, include_in_context, sort_order) VALUES
+                ('d-text', 'p1', 'character', 'text', 'text', 1, 0),
+                ('d-ok-phase', 'p1', 'character', 'ref-ok-phase', 'codex_reference', 1, 1),
+                ('d-ok-inherited', 'p1', 'character', 'ref-ok-inherited', 'codex_reference', 1, 2),
+                ('d-hidden-base', 'p1', 'character', 'ref-hb', 'codex_reference', 1, 3),
+                ('d-hidden-phase', 'p1', 'character', 'ref-hp', 'codex_reference', 1, 4),
+                ('d-unknown-base', 'p1', 'character', 'ref-ub', 'codex_reference', 1, 5),
+                ('d-unknown-phase', 'p1', 'character', 'ref-up', 'codex_reference', 1, 6),
+                ('d-missing', 'p1', 'character', 'ref-missing', 'codex_reference', 1, 7),
+                ('d-other-project', 'p1', 'character', 'ref-other', 'codex_reference', 1, 8),
+                ('d-null', 'p1', 'character', 'ref-null', 'codex_reference', 1, 9),
+                ('d-excluded', 'p1', 'character', 'ref-excluded', 'codex_reference', 0, 10);
+             INSERT INTO codex_detail_values (id, entry_id, definition_id, value) VALUES
+                ('v-text', 'holder', 'd-text', 'plain'),
+                ('v-ok-phase', 'holder', 'd-ok-phase', 'visible-phase'),
+                ('v-ok-inherited', 'holder', 'd-ok-inherited', 'inherited'),
+                ('v-hidden-base', 'holder', 'd-hidden-base', 'hidden-base'),
+                ('v-hidden-phase', 'holder', 'd-hidden-phase', 'hidden-phase'),
+                ('v-unknown-base', 'holder', 'd-unknown-base', 'unknown-base'),
+                ('v-unknown-phase', 'holder', 'd-unknown-phase', 'unknown-phase'),
+                ('v-missing', 'holder', 'd-missing', 'missing-ref'),
+                ('v-other-project', 'holder', 'd-other-project', 'other-project-entry'),
+                ('v-null', 'holder', 'd-null', NULL),
+                ('v-excluded', 'holder', 'd-excluded', 'visible-phase');",
+        )
+        .unwrap();
+    }
+
+    const CODEX_REFERENCE_LEAK_MARKERS: [&str; 6] = [
+        "hidden-base",
+        "hidden-phase",
+        "unknown-base",
+        "unknown-phase",
+        "missing-ref",
+        "other-project-entry",
+    ];
+
+    #[test]
+    fn codex_reference_details_omit_references_to_entries_that_are_not_visible() {
+        let server = seed_hidden_codex_counts();
+        let conn = server.conn.lock().unwrap();
+        seed_codex_reference_details(&conn);
+
+        let entry = get_codex_entry_full(&conn, "p1", "holder").unwrap();
+        let shown: Vec<(&str, Option<&str>)> = entry
+            .detail_values
+            .iter()
+            .map(|v| (v.definition_name.as_str(), v.value.as_deref()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("text", Some("plain")),
+                ("ref-ok-phase", Some("visible-phase")),
+                ("ref-ok-inherited", Some("inherited")),
+            ]
+        );
+        let json = serde_json::to_string(&entry).unwrap();
+        for marker in CODEX_REFERENCE_LEAK_MARKERS {
+            assert!(!json.contains(marker), "{marker} leaked: {json}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_codex_entry_tool_omits_references_to_entries_that_are_not_visible() {
+        use crate::tools::codex::{get_codex_entry, GetCodexParams};
+
+        let server = seed_hidden_codex_counts();
+        seed_codex_reference_details(&server.conn.lock().unwrap());
+
+        for params in [
+            GetCodexParams {
+                entry_id: Some("holder".to_string()),
+                name: None,
+            },
+            GetCodexParams {
+                entry_id: None,
+                name: Some("Holder".to_string()),
+            },
+        ] {
+            let result = get_codex_entry(&server, params).await.unwrap();
+            let text = &result.content[0].as_text().unwrap().text;
+            assert!(text.contains("visible-phase"), "{text}");
+            assert!(text.contains("ref-ok-inherited"), "{text}");
+            for marker in CODEX_REFERENCE_LEAK_MARKERS {
+                assert!(!text.contains(marker), "{marker} leaked: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn get_attribution_report_excludes_spans_on_entries_that_are_not_visible() {
+        let server = seed_hidden_codex_counts();
+        let conn = server.conn.lock().unwrap();
+        // 見える項目の span は ai、見えない項目の span は human。hidden の分が混ざれば
+        // human の行が出るか、ai の件数・文字数が増える。
+        let spans = [
+            ("inherited", "ai", 10),
+            ("visible-phase", "ai", 20),
+            ("hidden-base", "human", 30),
+            ("hidden-phase", "human", 40),
+            ("unknown-base", "human", 50),
+            ("unknown-phase", "human", 60),
+        ];
+        for (i, (entry_id, source, to_pos)) in spans.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO authorship_spans (id, codex_entry_id, from_pos, to_pos, source)
+                 VALUES (?1, ?2, 0, ?3, ?4)",
+                params![format!("a{i}"), entry_id, to_pos, source],
+            )
+            .unwrap();
+        }
+
+        let report = get_attribution_report(&conn, "p1", None).unwrap();
+        assert_eq!(report.total_char_count, 30);
+        assert_eq!(report.by_source.len(), 1);
+        assert_eq!(report.by_source[0].source, "ai");
+        assert_eq!(report.by_source[0].char_count, 30);
+        assert_eq!(report.by_source[0].span_count, 2);
+    }
+
+    #[test]
+    fn id_specified_codex_reads_close_hidden_and_unknown_base_but_stay_base_only() {
+        let server = seed_hidden_codex_counts();
+        let conn = server.conn.lock().unwrap();
+        // base が hidden／不明な値：id 指定でも閉じる（allowlist。不明な値は閉じる）。
+        for id in ["hidden-base", "unknown-base"] {
+            assert!(codex_entry_is_base_hidden(&conn, "p1", id).unwrap(), "{id}");
+            assert!(get_codex_entry_full(&conn, "p1", id).is_err(), "{id}");
+        }
+        // base が見える項目：Phase だけ hidden／不明でも、id 指定は base だけで判定する
+        // （DR-MCP-4。得られるのは見せてよい部分）。
+        for id in [
+            "inherited",
+            "no-phase",
+            "visible-phase",
+            "hidden-phase",
+            "unknown-phase",
+        ] {
+            assert!(
+                !codex_entry_is_base_hidden(&conn, "p1", id).unwrap(),
+                "{id}"
+            );
+            assert!(get_codex_entry_full(&conn, "p1", id).is_ok(), "{id}");
+        }
+        // 存在しない id は「hidden」ではない（呼び出し側が存在しない id として扱う）。
+        assert!(!codex_entry_is_base_hidden(&conn, "p1", "no-such-id").unwrap());
     }
 
     #[test]
