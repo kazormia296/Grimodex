@@ -1,6 +1,6 @@
 import type { BrowserMock } from "./browser-mock";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
-import { AGENT_RUN_NOTIFY_COMMAND } from "@/../electron/shared/agentRunLifecycleWire";
+import type { AGENT_RUN_NOTIFY_COMMAND as SharedAgentRunNotifyCommand } from "@/../electron/shared/agentRunLifecycleWire";
 import { enqueueIpc, enqueueTrackedMutationIpc } from "./ipcQueue";
 import { electronBridge, isElectron } from "./shell";
 import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
@@ -9,6 +9,15 @@ import {
   IPC_TIMEOUT_MS,
 } from "@/../electron/shared/ipcCallerTimeouts";
 export type { BrowserMock };
+
+/**
+ * The lane check below only needs the command's name. Importing the shared
+ * wire module for a runtime value would keep its parser and word table in the
+ * startup graph even while the notify flag is closed, so mirror the literal and
+ * let `satisfies` fail the build if the shared name ever changes.
+ */
+const AGENT_RUN_NOTIFY_COMMAND =
+  "agent_run_notify" satisfies typeof SharedAgentRunNotifyCommand;
 
 /** Check at call time, not module-load time, to avoid race with Tauri bridge injection. */
 export function isTauri(): boolean {
