@@ -75,6 +75,21 @@ describe("migrateLegacyKeyringToSafeStorage", () => {
       ),
     ).toBe("sk-openai");
 
+    const settings = {
+      provider: "openai-compatible",
+      activeOpenaiCompatibleEndpointId: "endpoint-a",
+      openaiCompatibleEndpoints: [
+        { id: "endpoint-a", baseUrl: "https://initial.example/v1" },
+      ],
+    };
+    expect(
+      keyStore.getApiKeyForRequest(settings, undefined, undefined),
+    ).toBeNull();
+    await keyStore.migrateOpenaiCompatibleKeys(async () => settings);
+    expect(keyStore.getApiKeyForRequest(settings, undefined, undefined)).toBe(
+      "sk-compatible",
+    );
+
     await expect(
       migrateLegacyKeyringToSafeStorage(backend, keyStore, root, now),
     ).resolves.toEqual({ status: "already-complete" });
@@ -102,6 +117,64 @@ describe("migrateLegacyKeyringToSafeStorage", () => {
         undefined,
       ),
     ).toBe("safe-new");
+  });
+
+  it("binds credentials imported on the next launch to the initial origin", async () => {
+    const provider = "openai-compatible";
+    const settings = (host: string) => ({
+      provider,
+      activeOpenaiCompatibleEndpointId: "default",
+      openaiCompatibleEndpoints: [
+        { id: "default", baseUrl: `https://${host}/v1` },
+        { id: "deleted", baseUrl: `https://${host}/v1` },
+      ],
+    });
+    const firstLaunch = createKeyStore(root, storage());
+    await expect(
+      migrateLegacyKeyringToSafeStorage(
+        nativeExport([], false),
+        firstLaunch,
+        root,
+      ),
+    ).resolves.toEqual({ status: "unavailable" });
+    const initial = settings("initial.example");
+    await firstLaunch.migrateOpenaiCompatibleKeys(async () => initial);
+    firstLaunch.deleteApiKey(provider, "deleted");
+
+    const nextLaunch = createKeyStore(root, storage());
+    const changed = settings("changed.example");
+    const nextExport = nativeExport([
+      { provider, endpointId: null, key: "fake-legacy-default" },
+      { provider, endpointId: "deleted", key: "fake-deleted" },
+      { provider, endpointId: "new", key: "fake-unconfigured" },
+    ]);
+    await expect(
+      migrateLegacyKeyringToSafeStorage(nextExport, nextLaunch, root),
+    ).resolves.toMatchObject({ status: "migrated", imported: 1 });
+    const readSettings = vi.fn(async () => changed);
+    await nextLaunch.migrateOpenaiCompatibleKeys(readSettings);
+    expect(readSettings).not.toHaveBeenCalled();
+    expect(
+      nextLaunch.getApiKeyForRequest(changed, provider, "default"),
+    ).toBeNull();
+    expect(nextLaunch.getApiKeyForRequest(initial, provider, "default")).toBe(
+      "fake-legacy-default",
+    );
+    expect(
+      nextLaunch.getApiKeyForRequest(initial, provider, "deleted"),
+    ).toBeNull();
+    const added = {
+      ...changed,
+      openaiCompatibleEndpoints: [
+        ...changed.openaiCompatibleEndpoints,
+        { id: "new", baseUrl: "https://changed.example/v1" },
+      ],
+    };
+    expect(nextLaunch.getApiKeyForRequest(added, provider, "new")).toBeNull();
+    const file = JSON.parse(
+      readFileSync(path.join(root, "ai-keys.json"), "utf8"),
+    );
+    expect(file["grimodex-openai-compatible"]).toBeUndefined();
   });
 
   it("does not write a marker when the native release feature is unavailable", async () => {

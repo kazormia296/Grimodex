@@ -71,7 +71,12 @@ import {
   parseProfileActivationCiSeam,
   startProfileActivationCiSeam,
 } from "./profileActivationCiSeam.js";
-import { buildKeyStoreShellHandlers, createKeyStore } from "./keyStore.js";
+import {
+  buildKeyStoreShellHandlers,
+  createKeyStore,
+  guardAiSettingsSave,
+  readKeyStoreAiSettings,
+} from "./keyStore.js";
 import {
   createLicenseValidationScheduler,
   shouldStartLicenseValidation,
@@ -356,14 +361,13 @@ if (!gotSingleInstanceLock) {
       ),
       profile: profileEgress,
     });
-    const backend = modelCapability.backend;
     // Phase 4: final Tauri releaseのOS keyringかsafeStorageへ、1回だけ
     // copyする。旧keyringはrollback用に残し、plaintextはmainから出さない。
     // 全キーの暗号化・復号検証が成功するまでmarker/暗号文を確定しない。
     const keyStore = createKeyStore(configuredUserDataDir, safeStorage);
     try {
       const migration = await migrateLegacyKeyringToSafeStorage(
-        backend,
+        modelCapability.backend,
         keyStore,
         configuredUserDataDir,
       );
@@ -392,6 +396,21 @@ if (!gotSingleInstanceLock) {
         noLink: true,
       });
     }
+    const readAiSettings = readKeyStoreAiSettings(modelCapability.backend);
+    const migrateKeyOrigins = () =>
+      keyStore.migrateOpenaiCompatibleKeys(readAiSettings);
+    try {
+      await migrateKeyOrigins();
+    } catch (error) {
+      console.error(
+        "[grimodex-electron] API key origin migration failed",
+        error,
+      );
+    }
+    const backend = guardAiSettingsSave(
+      modelCapability.backend,
+      migrateKeyOrigins,
+    );
     // Packaged Linux copies the MCP binary out of a transient AppImage mount.
     // Resolution is lazy and singleflight so it cannot delay first window paint.
     const resolveMcpSidecar = prepareMcpSidecarForStartup(app.isPackaged, () =>
@@ -878,7 +897,7 @@ if (!gotSingleInstanceLock) {
     // shell ハンドラ、チャット送信のキー解決は dispatchInvoke へ secrets として注入。
     const sharedShellHandlers = {
       ...externalMount.handlers,
-      ...buildKeyStoreShellHandlers(keyStore),
+      ...buildKeyStoreShellHandlers(keyStore, readAiSettings),
       ...cliAi.handlers,
       ...vivliostyle.handlers,
       ...updater.handlers,

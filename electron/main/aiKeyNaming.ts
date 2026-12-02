@@ -2,10 +2,8 @@
  * API キーの service/account 命名 + 解決規則（Electron 移行 Phase 3 バッチ3a）。
  *
  * Grimodex は Tauri 版で API キーを OS keyring に `(service, account)` で保存する。
- * Electron 版はキー保管を safeStorage へ移すが、**命名規則と解決規則は Tauri と
- * 完全一致**させる（`src-tauri/crates/grimodex-ai/src/lib.rs` の keyring_service /
- * keyring_user / keyring_user_candidates と `commands/ai.rs` の resolve_api_key の
- * TS 移植）。これにより将来 keyring→safeStorage 移行ツールを書くときの対応も自明になる。
+ * Electron 版は safeStorage に保存する。OpenAI 互換の現行キーは endpoint ID と
+ * origin に結び付ける。旧キーの取込みと他の provider は Tauri の命名に従う。
  *
  * このモジュールは electron / node 組み込みに依存しない純関数のみ（keyStore.ts が
  * safeStorage と暗号文ストアを与える）。node 環境の単体テスト対象。
@@ -16,6 +14,21 @@ export const KEYRING_USER = "grimodex-user";
 
 /** OpenAI 互換の移行既定エンドポイント id。legacy フォールバックの対象。 */
 export const LEGACY_OPENAI_COMPAT_ENDPOINT_ID = "default";
+
+export const OPENAI_COMPAT_PROVIDER = "openai-compatible";
+export const OPENAI_COMPAT_ORIGIN_SERVICE =
+  "grimodex-openai-compatible:origin-v1";
+
+export function openaiCompatibleAccount(
+  endpointId: string,
+  origin: string,
+): string {
+  return JSON.stringify([endpointId, origin]);
+}
+
+export function openaiCompatibleAccountPrefix(endpointId: string): string {
+  return `[${JSON.stringify(endpointId)},`;
+}
 
 /** provider 単位の service 名（Rust keyring_service と一致）。 */
 const KEYRING_SERVICES: Readonly<Record<string, string>> = {
@@ -89,7 +102,16 @@ export function findApiKey(
   provider: string,
   endpointId: string | null,
   getKey: KeyLookup,
+  origin: string | null = null,
 ): string | null {
+  if (provider === OPENAI_COMPAT_PROVIDER) {
+    return endpointId && origin
+      ? getKey(
+          OPENAI_COMPAT_ORIGIN_SERVICE,
+          openaiCompatibleAccount(endpointId, origin),
+        )
+      : null;
+  }
   const service = keyringService(provider);
   for (const account of keyringUserCandidates(provider, endpointId)) {
     const key = getKey(service, account);
@@ -110,13 +132,14 @@ export function resolveApiKey(
   provider: string,
   endpointId: string | null,
   getKey: KeyLookup,
+  origin: string | null = null,
 ): string {
   if (provider === "ollama" || provider === "cli") {
     return "";
   }
   // OpenaiCompatible のみ endpoint 単位、他は None 相当（get_api_key の endpoint 引数に一致）。
   const lookupEndpoint = provider === "openai-compatible" ? endpointId : null;
-  const key = findApiKey(provider, lookupEndpoint, getKey);
+  const key = findApiKey(provider, lookupEndpoint, getKey, origin);
   if (key !== null) return key;
   if (provider === "openai-compatible") {
     return ""; // 任意（未設定は空文字）
@@ -133,8 +156,9 @@ export function hasApiKey(
   provider: string,
   endpointId: string | null,
   getKey: KeyLookup,
+  origin: string | null = null,
 ): boolean {
-  return findApiKey(provider, endpointId, getKey) !== null;
+  return findApiKey(provider, endpointId, getKey, origin) !== null;
 }
 
 /** 最小限の AiSettings 形（effective provider/endpoint 解決に必要な部分のみ）。 */
@@ -142,6 +166,25 @@ export interface AiSettingsLite {
   provider?: unknown;
   openaiCompatibleEndpoints?: unknown;
   activeOpenaiCompatibleEndpointId?: unknown;
+}
+
+export function openaiCompatibleOrigins(
+  settings: AiSettingsLite,
+): Map<string, string | null> {
+  const origins = new Map<string, string | null>();
+  if (!Array.isArray(settings.openaiCompatibleEndpoints)) return origins;
+  for (const candidate of settings.openaiCompatibleEndpoints as unknown[]) {
+    if (typeof candidate !== "object" || candidate === null) continue;
+    const { id, baseUrl } = candidate as { id?: unknown; baseUrl?: unknown };
+    if (typeof id !== "string" || !id || origins.has(id)) continue;
+    const url = typeof baseUrl === "string" ? URL.parse(baseUrl) : null;
+    if (url?.protocol === "http:" || url?.protocol === "https:") {
+      origins.set(id, url.origin);
+    } else {
+      origins.set(id, null);
+    }
+  }
+  return origins;
 }
 
 /**
