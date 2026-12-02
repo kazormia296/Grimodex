@@ -3,7 +3,7 @@
 状態：起案。行の確認の前なので効力は無い。実装しない。
 
 - 作成：2026-12-02。基点：master `712da564e`、contracts `392f23829`。
-- 更新：2026-12-02（回答の反映）。(1) 作品の切替・workspace の切替・窓を閉じる時に止めた回は、A3 の問 60（回答 12:07 JST、contracts `957be965e`）で「保存せず、再開か破棄を選べる」と決まりました。(2) 3A の表の訂正を踏まえた再確認で、利用者は「A：ほかに揃える」を選びました（2026-12-02 23:32 JST。監視役の会話記録 `eaaaeb2c-040e-4d6a-bebf-380dd0f60d91.jsonl` の 6807 行目の AskUserQuestion〔tool_use `toolu_01ALfbSjSzCcDn2xmCoHpBWj`〕と、6808 行目の回答〔tool_result、uuid `207089f0-7297-4672-a77f-397cda1903c4`〕。起案者が原文を機械的に取り出して確かめました。統合が contracts に原文を残します）。
+- 更新：2026-12-02（回答の反映）。(1) 作品の切替・workspace の切替・窓を閉じる時に止めた回は、A3 の問 60（回答 12:07 JST、contracts `957be965e`）で「保存せず、再開か破棄を選べる」と決まりました。(2) 3A の表の訂正を踏まえた再確認で、利用者は「A：ほかに揃える」を選びました（2026-12-02 23:32 JST。監視役の会話記録 `eaaaeb2c-040e-4d6a-bebf-380dd0f60d91.jsonl` の 6807 行目の AskUserQuestion〔tool_use `toolu_01ALfbSjSzCcDn2xmCoHpBWj`〕と、6808 行目の回答〔tool_result、uuid `207089f0-7297-4672-a77f-397cda1903c4`〕。起案者が原文を機械的に取り出して確かめました。統合が contracts の問 74〔`e64339a3f`〕に原文を記録しています）。
 - 改める対象：[nir1-agent-event-write-approval-proposal/1](nir1-agent-event-write-approval-proposal-1-draft.md)（以下 AWA/1）のうち `#agent-event-write-approval`（アプリ内の AI の承認。確認 141。下書きの SHA-256 `1dd0fdf64700393b0b8d6a9e5c7034f14edddf7be9dcf6dc87a4f8b31a650d0e`）と、その後の改訂 [DR-AWA-2](nir1-lane-decisions/awa1-decisions.md)。`#mcp-author-event-write`（MCP。確認 142）は変えない。
 - 元の下書きの file は書き換えない。この差分が確認された後は、食い違う所はこの差分を正とする。
 - 揃える先：[A2 の判断記録](gate-a2-approval-decisions.md)、[A3 の判断記録](a3-durable-agentrun-decisions.md)。
