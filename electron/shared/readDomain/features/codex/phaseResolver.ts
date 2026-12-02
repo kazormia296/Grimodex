@@ -73,6 +73,10 @@ export interface LegacyResolveCodexStateOptions {
   applyAllPhases?: boolean;
 }
 
+interface ResolveCodexStateOptions {
+  foldForAi?: boolean;
+}
+
 /**
  * Base state + フェーズを順番に適用してResolvedCodexStateを計算する。
  */
@@ -84,6 +88,7 @@ export function resolveCodexState(
   anchor: TemporalAnchor,
   sceneTimeIndex: SceneTimeIndex,
   resolutionMode: PhaseResolutionMode,
+  options?: ResolveCodexStateOptions,
 ): ResolvedCodexState;
 /** @deprecated Migrate callers to TemporalAnchor + SceneTimeIndex. */
 export function resolveCodexState(
@@ -103,6 +108,7 @@ export function resolveCodexState(
   anchorOrSceneId: TemporalAnchor | string | null,
   indexOrOrder: SceneTimeIndex | Map<string, number>,
   modeOrOptions?: PhaseResolutionMode | LegacyResolveCodexStateOptions,
+  foldOptions?: ResolveCodexStateOptions,
 ): ResolvedCodexState {
   // Base stateから初期化
   const state: ResolvedCodexState = {
@@ -118,6 +124,10 @@ export function resolveCodexState(
   };
 
   const applyPhase = (phase: CodexEntryPhase): void => {
+    // Keep hidden anchors in position resolution, including story fallback.
+    if (foldOptions?.foldForAi && phase.contextModeOverride === "hidden")
+      return;
+
     // summaryOverrideがnon-null → summaryを上書き
     if (phase.summaryOverride !== null) {
       state.summary = phase.summaryOverride;

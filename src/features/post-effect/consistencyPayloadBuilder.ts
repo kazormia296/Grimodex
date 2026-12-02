@@ -20,17 +20,15 @@ import {
 import {
   canIncludeResolvedCodexContext,
   materializeResolvedCodexContext,
-  resolveCodexContexts,
 } from "@/features/codex/context/resolvedCodexContext";
+import { resolveCodexContextsForAi } from "@/features/codex/context/resolveCodexContextsForAi";
 import {
   closeResolvedCodexForUnresolvableScene,
   listEntryIdsClosedForAi,
 } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
+import { readAiPhaseModeValue } from "@/features/codex/context/aiPhaseResolution";
 import { usePhaseStore } from "@/features/codex/phaseStore";
-import type {
-  PhaseResolutionMode,
-  SceneTimeIndex,
-} from "@/features/codex/phaseResolver";
+import type { SceneTimeIndex } from "@/features/codex/phaseResolver";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
 import { detailValueToPlainText } from "@/features/codex/detailCleanup";
 import { getCodexSemanticLinkEntryIds } from "@/features/codex/semanticLinks";
@@ -210,7 +208,7 @@ async function buildCodexPayload(
   semanticEntryIds: readonly string[],
   temporal: {
     sceneTimeIndex: SceneTimeIndex;
-    resolutionMode: PhaseResolutionMode;
+    resolutionMode: unknown;
   },
 ): Promise<CodexPayloadEntry[]> {
   // プロジェクトの全 Codex エントリを取得
@@ -238,6 +236,7 @@ async function buildCodexPayload(
       definitionId: codexDetailDefinitions.id,
       value: codexDetailValues.value,
       name: codexDetailDefinitions.name,
+      fieldType: codexDetailDefinitions.fieldType,
     })
     .from(codexEntries)
     .innerJoin(
@@ -259,11 +258,11 @@ async function buildCodexPayload(
 
   const detailsByEntry = new Map<
     string,
-    Map<string, { value: string | null; name: string }>
+    Map<string, (typeof rawDetails)[number]>
   >();
   for (const row of rawDetails) {
     const m = detailsByEntry.get(row.entryId) ?? new Map();
-    m.set(row.definitionId, { value: row.value, name: row.name });
+    m.set(row.definitionId, row);
     detailsByEntry.set(row.entryId, m);
   }
 
@@ -276,7 +275,7 @@ async function buildCodexPayload(
   }
 
   const anchor = { kind: "scene" as const, sceneId };
-  const resolvedRaw = resolveCodexContexts({
+  const resolvedRaw = resolveCodexContextsForAi({
     entries: allEntries,
     phases: allPhases,
     phaseDetailOverrides: allOverrides,
@@ -359,14 +358,20 @@ async function buildCodexPayload(
     const detailValues: Array<{ name: string; value: string }> = [];
     for (const [defId, resolvedVal] of resolved.detailValues) {
       const meta = detailsByEntry.get(entry.id)?.get(defId);
-      const name = meta?.name ?? defId;
+      if (!meta) continue;
       // null is an explicit Phase clear. Only undefined means the resolved map
       // has no value and may fall back to Base metadata.
-      const val =
-        resolvedVal === undefined ? (meta?.value ?? null) : resolvedVal;
+      const val = resolvedVal === undefined ? meta.value : resolvedVal;
+      if (
+        meta.fieldType === "codex_reference" &&
+        (val === null || !detectableIds.has(val))
+      ) {
+        continue;
+      }
       // text 値は PM JSON で保存されている。生 JSON を payload に入れない
       const plain = detailValueToPlainText(val);
-      if (plain.trim() !== "") detailValues.push({ name, value: plain });
+      if (plain.trim() !== "")
+        detailValues.push({ name: meta.name, value: plain });
     }
 
     const rawEntry: CodexPayloadEntry = {
@@ -399,9 +404,10 @@ async function buildCodexPayload(
 
 function captureTemporalResolution(): {
   sceneTimeIndex: SceneTimeIndex;
-  resolutionMode: PhaseResolutionMode;
+  resolutionMode: unknown;
 } {
-  const { sceneTimeIndex, resolutionMode } = usePhaseStore.getState();
+  const phaseState = usePhaseStore.getState();
+  const { sceneTimeIndex } = phaseState;
   return {
     sceneTimeIndex: {
       ...sceneTimeIndex,
@@ -409,7 +415,7 @@ function captureTemporalResolution(): {
       explicitStoryOrder: new Map(sceneTimeIndex.explicitStoryOrder),
       inheritedStoryOrder: new Map(sceneTimeIndex.inheritedStoryOrder),
     },
-    resolutionMode,
+    resolutionMode: readAiPhaseModeValue(phaseState),
   };
 }
 

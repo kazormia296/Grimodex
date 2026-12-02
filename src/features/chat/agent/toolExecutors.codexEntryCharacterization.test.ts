@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-/** MP-4b 10b commit ①：共有 core 化の前の get_codex_entry の結果と読み取り順を固定する。 */
+/** MP-4b 10b commit ① の読み取り順を保ち、get_codex_entry の結果は N1・N5・N6 に追従する。 */
 vi.mock("@/lib/tauri", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/tauri")>();
   const { legacyReadInvokeBridge } =
@@ -97,6 +97,7 @@ beforeEach(() => {
 });
 
 describe("get_codex_entry の legacy 特性", () => {
+  // N1・N6: released の本文は hidden Phase を飛ばした後の累積値。
   it("通常・released・aliases の結果 bytes を専用 golden に固定する", async () => {
     const cases: Array<{
       case: string;
@@ -167,7 +168,7 @@ describe("get_codex_entry の legacy 特性", () => {
     );
   });
 
-  it("released は Phase 解決後の本文・要約・詳細を使い、null と非公開詳細を出さない", async () => {
+  it("released は hidden Phase を飛ばした累積値を使い、null と非公開詳細を出さない（N1・N6）", async () => {
     await setWorld(MAIN_S2);
     const result = await run("ge-released-old");
     const content = result.content as {
@@ -176,12 +177,13 @@ describe("get_codex_entry の legacy 特性", () => {
       details: Array<{ field: string; value: string | null }>;
     };
     expect(content.summary).toBe("解除後の要約");
-    expect(content.body).toBe("SECRET-PHASE-OLD");
+    expect(content.body).toBe("SECRET-BASE");
     expect(content.details).toEqual([
       { field: "年齢", value: "Phase 解決後の年齢" },
       { field: "秘密の詳細", value: null },
     ]);
-    expect(resultJson(result)).not.toContain("SECRET-BASE");
+    expect(resultJson(result)).not.toContain("SECRET-BASE-SUMMARY");
+    expect(resultJson(result)).not.toContain("SECRET-PHASE-OLD");
     expect(resultJson(result)).not.toContain("SECRET-PHASE-OLD-DETAIL");
     expect(resultJson(result)).not.toContain("PRIVATE-BASE-DETAIL");
   });
@@ -282,7 +284,7 @@ describe("get_codex_entry の legacy 特性", () => {
         id: "ge-released-old",
         sceneId: "n-s2",
         visible: true,
-        marker: "SECRET-PHASE-OLD",
+        marker: "SECRET-BASE", // N1・N6: 解除 Phase に本文がなければ base を継承する。
       },
       {
         label: "released の現在 Phase",
@@ -292,22 +294,26 @@ describe("get_codex_entry の legacy 特性", () => {
         marker: "SECRET-PHASE",
       },
       {
-        label: "解除後に再 hidden",
+        label: "解除を後続 hidden Phase が打ち消さない（N1）",
         id: "ge-released-old",
         sceneId: "n-s3",
-        visible: false,
+        visible: true,
+        marker: "SECRET-BASE",
+        storyBeforeRelease: true, // 物語順では n-s3 が公開 Phase の n-s2 より先。
       },
       {
-        label: "NULL 起点の orphan hidden Phase",
+        label: "NULL 起点の hidden Phase は既存の解除を閉じない（N5）",
         id: "ge-orphan-null-release",
         sceneId: "n-s3",
-        visible: false,
+        visible: true,
+        marker: "PUBLIC-ORPHAN-NULL-RELEASE",
       },
       {
-        label: "読む順に無い orphan hidden Phase",
+        label: "読む順に無い hidden Phase は既存の解除を閉じない（N5）",
         id: "ge-orphan-index-release",
         sceneId: "n-s3",
-        visible: false,
+        visible: true,
+        marker: "PUBLIC-ORPHAN-INDEX-RELEASE",
       },
       {
         label: "orphan の公開 Phase だけ",
@@ -339,26 +345,24 @@ describe("get_codex_entry の legacy 特性", () => {
         });
         const result = await run(scenario.id);
         const json = resultJson(result);
+        const beforeRelease = mode === "story" && scenario.storyBeforeRelease;
+        const marker = beforeRelease ? undefined : scenario.marker;
         expect(result.content !== null, `${mode}: ${scenario.label}`).toBe(
-          scenario.visible,
+          scenario.visible && !beforeRelease,
         );
         expect(
-          json.includes('"SECRET-BASE'),
+          json.match(/"SECRET-BASE[^"]*"/gu) ?? [],
           `${mode}: ${scenario.label}`,
-        ).toBe(false);
-        expect(
-          json.includes('"SECRET-PHASE-OLD"'),
-          `${mode}: ${scenario.label}`,
-        ).toBe(scenario.marker === "SECRET-PHASE-OLD");
+        ).toEqual(marker === "SECRET-BASE" ? ['"SECRET-BASE"'] : []);
+        expect(json).not.toContain("SECRET-PHASE-OLD");
+        expect(json).not.toContain("SECRET-PHASE-REHIDE");
         expect(
           json.includes('"SECRET-PHASE"'),
           `${mode}: ${scenario.label}`,
-        ).toBe(scenario.marker === "SECRET-PHASE");
+        ).toBe(marker === "SECRET-PHASE");
         expect(json).not.toContain("SECRET-PHASE-PUBLIC");
         expect(json).not.toContain("SECRET-PHASE-ORPHAN");
-        if (scenario.marker) expect(json).toContain(scenario.marker);
-        if (scenario.label === "released")
-          expect(json).not.toContain("SECRET-BASE");
+        if (marker) expect(json).toContain(marker);
         if (scenario.label === "base 公開・Phase に本文上書き") {
           expect(json).not.toContain("SECRET-PHASE-PUBLIC");
         }
@@ -401,7 +405,7 @@ describe("get_codex_entry の legacy 特性", () => {
     }
   });
 
-  it("scope がないと場面を 2 回読む。details の読みの間の切替は children の判定にだけ反映する", async () => {
+  it("details の読みの間の切替は children に反映し、hidden Phase は飛ばす（N1）", async () => {
     await setWorld(MAIN_S1);
     const control = await run("ge-scene-parent");
     expect(
@@ -429,7 +433,13 @@ describe("get_codex_entry の legacy 特性", () => {
       expect(spy).toHaveBeenCalledTimes(3);
       expect(
         (result.content as { children: Array<{ id: string }> }).children,
-      ).toEqual([]);
+      ).toEqual([
+        expect.objectContaining({ id: "ge-scene-child" }),
+        expect.objectContaining({
+          id: "ge-scene-release-child",
+          summary: "場面切替後の公開要約",
+        }),
+      ]);
     } finally {
       spy.mockRestore();
     }
@@ -468,8 +478,9 @@ describe("get_codex_entry の legacy 特性", () => {
       }
     });
     const afterDecision = await run("ge-released-old");
+    // N1・N6: 解除の本文は hidden Phase ではなく base から継承する。
     expect((afterDecision.content as { body: string }).body).toBe(
-      "SECRET-PHASE-OLD",
+      "SECRET-BASE",
     );
     expect(afterDecision.summary).toBe("解除される項目 (character)");
   });

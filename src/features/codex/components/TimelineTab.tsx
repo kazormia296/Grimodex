@@ -28,8 +28,6 @@ import {
 } from "@/components/ui/popover";
 import { TimelineItemSkeletonList } from "@/components/ui/skeleton-patterns";
 import { resolveApplicablePhases } from "../context/resolveApplicablePhases";
-import { getOrphanedHidingPhaseDisplay } from "../orphanedHidingPhase";
-import { OrphanedHidingPhaseNotice } from "./OrphanedHidingPhaseNotice";
 
 interface TimelineTabProps {
   entry: CodexEntry;
@@ -181,22 +179,6 @@ export function TimelineTab({ entry }: TimelineTabProps) {
     };
   }, [activeSceneId, currentPhaseResolution, sortedPhases]);
 
-  // A hiding Phase that lost its anchor scene: the entry is closed to the AI
-  // (DR-MP4-46). Derived from the same function as that rule, never re-derived here.
-  const orphanDisplay = useMemo(
-    () =>
-      getOrphanedHidingPhaseDisplay({
-        entryContextMode: entry.contextMode,
-        phases,
-        index: sceneTimeIndex,
-      }),
-    [entry.contextMode, phases, sceneTimeIndex],
-  );
-  const orphanedHidingById = useMemo(
-    () => new Map(orphanDisplay.orphaned.map((o) => [o.id, o])),
-    [orphanDisplay],
-  );
-
   const exposure = useMemo(
     () =>
       computePhaseExposureBreakdown({
@@ -222,26 +204,10 @@ export function TimelineTab({ entry }: TimelineTabProps) {
 
   // Only scenes in the reading order can anchor a Phase (the resolver skips the
   // rest). Not narrowed while the scene order cannot be resolved (no choice left).
-  const isSelectableAnchor = orphanDisplay.sceneResolvable
+  const sceneResolvable = sceneTimeIndex.readingOrder.size > 0;
+  const isSelectableAnchor = sceneResolvable
     ? (nodeId: string) => sceneTimeIndex.readingOrder.has(nodeId)
     : undefined;
-
-  // The row text of a Phase the resolver skipped. Claims "not sent to the AI" only
-  // for a Phase that hides the entry; nothing is claimed while the scene order
-  // cannot be resolved (then the old neutral text stays).
-  const orphanRowKey = (phase: CodexEntryPhase): string | null => {
-    if (!orphanDisplay.sceneResolvable) return null;
-    const hiding = orphanedHidingById.get(phase.id);
-    const nullAnchor = phase.anchorNodeId === null;
-    if (hiding) {
-      return hiding.cause === "anchor-null"
-        ? "codex.timeline.orphanRow.nullHiding"
-        : "codex.timeline.orphanRow.missingHiding";
-    }
-    return nullAnchor
-      ? "codex.timeline.orphanRow.nullOther"
-      : "codex.timeline.orphanRow.missingOther";
-  };
 
   const handleEdit = (phase: CodexEntryPhase) => {
     setEditingPhase(phase);
@@ -336,9 +302,8 @@ export function TimelineTab({ entry }: TimelineTabProps) {
         : "codex.timeline.orderModeAutoDesc";
 
   const COST_WARN_THRESHOLD = 600;
-  // The warning says the entry is closed; "AI 露出: n" next to it would contradict it.
   const exposureBadge =
-    exposure.total > 0 && orphanDisplay.warned.length === 0 ? (
+    exposure.total > 0 ? (
       <Popover>
         <PopoverTrigger asChild>
           <button
@@ -448,11 +413,6 @@ export function TimelineTab({ entry }: TimelineTabProps) {
 
   return (
     <div className="space-y-0">
-      <OrphanedHidingPhaseNotice
-        phases={orphanDisplay.warned}
-        variant="timeline"
-      />
-
       {/* Exposure breakdown + Order mode badge + Scene 文脈なし pill */}
       <div className="mb-2 flex flex-wrap items-center gap-1">
         {exposureBadge}
@@ -588,7 +548,7 @@ export function TimelineTab({ entry }: TimelineTabProps) {
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
                 <p className="text-xs font-semibold">{phase.label}</p>
-                {orphanRowKey(phase) === null ? (
+                {!sceneResolvable ? (
                   <p className="text-[10px] text-muted-foreground">
                     {t("codex.timeline.noAnchorScene")}
                   </p>
@@ -598,7 +558,11 @@ export function TimelineTab({ entry }: TimelineTabProps) {
                       className="text-[10px] leading-relaxed text-muted-foreground"
                       data-testid="orphaned-phase-row-reason"
                     >
-                      {t(orphanRowKey(phase) ?? "")}
+                      {t(
+                        phase.anchorNodeId === null
+                          ? "codex.timeline.orphanRow.nullOther"
+                          : "codex.timeline.orphanRow.missingOther",
+                      )}
                     </p>
                     <p className="text-[10px] leading-relaxed text-muted-foreground">
                       {t("codex.timeline.orphanRow.recovery")}

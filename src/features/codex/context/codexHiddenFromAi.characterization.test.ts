@@ -4,7 +4,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 /**
  * MP-4b PR-8a：`resolveCodexForAi`（と、それを呼ぶ `dropCodexHiddenFromAi`・`visibleCodexForAi`）の、
  * 既存の試験が覆わない挙動の特性試験。**判定の本体を共有の純関数へ載せ替える前に、未変更の legacy で通し、
- * 載せ替えた後も無変更で通る**ことが「結果を 1 byte も変えない」の証拠になる。
+ * 載せ替えた後も無変更で通る**ことが当時の互換性の証拠だった。可視性の期待は N1・N4・N5 に追従する。
  *
  * 実 sql.js（browser-mock）の `@/db/client` に、PR-0 の seed（`legacyReadSeed.ts`。触らない）と、この
  * file の中で足す Phase の行を入れ、公開関数だけを呼ぶ。新しい module は import しない。
@@ -13,10 +13,8 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
  * - 送った SQL（sql・params。`withContent` の有無、falsy な projectId で project 条件が消えること、
  *   `withDetails` の追加の 2 文、ids が 0 件なら 0 文、entries が 0 件なら 1 文で phases を読まない）。
  * - `usePhaseStore` を読む位置（`listPhasesByEntryIds` の await の最中に書き換えた値が使われる）。
- * - Phase の解決：reading・story・auto（Phase が読む順の後ろ・物語時間の前にある例）、base 公開で Phase が
- *   hidden にする、場面が null・空・空白だけのとき・読む順に無い id のとき（DR-MP4-41 で fail-closed に変更）
- *   Phase が hidden にする項目は hidden、前後に空白のある
- *   sceneId は trim される、不明な mode は hidden。
+ * - Phase の解決：reading・story・auto（Phase が読む順の後ろ・物語時間の前にある例）、場面なしと
+ *   読む順に無い id での base 判定、sceneId の trim、hidden Phase の除外、不明な mode の閉鎖。
  * - `hidden`・`texts` の挿入順（DB に無い id が先、次に DB の返した entry の順）。
  * - `dropCodexHiddenFromAi` の summary の置換（released で、`summary` キーを持つ行だけ）、
  *   `visibleCodexForAi` の summaries・suppressed。
@@ -70,15 +68,17 @@ const PHASES: ReadonlyArray<{
   content?: string | null;
   at: string;
 }> = [
-  // base 公開（c-aria）を、n-s2 から hidden にする。
+  // base 公開（c-aria）の n-s2 にある hidden の Phase。
   {
     id: "ph-aria-hide-s2",
     entry: "c-aria",
     anchor: "n-s2",
     mode: "hidden",
+    summary: "HIDDEN-ARIA-PHASE-SUMMARY",
+    content: "HIDDEN-ARIA-PHASE-CONTENT",
     at: "2026-01-01T00:00:01.000Z",
   },
-  // base 公開（c-mage）を、n-s3 から hidden にする。n-s3 は読む順で n-s2 の後ろ、物語時間では n-s2 の前。
+  // base 公開（c-mage）の n-s3 にある hidden の Phase。n-s3 は読む順で n-s2 の後ろ、物語時間では n-s2 の前。
   {
     id: "ph-mage-hide-s3",
     entry: "c-mage",
@@ -406,8 +406,8 @@ describe("resolveCodexForAi が送る SQL", () => {
 describe("resolveCodexForAi が usePhaseStore を読む位置", () => {
   it("phases の読みの await の最中に書き換えた値が使われる（entries の読みより後で、phases の後）", async () => {
     // 読み始めの store は「Phase が効かない reading・s1」。phases の読みが始まった瞬間に story へ書き換える。
-    // c-mage の Phase は n-s3（読む順では n-s2 の後ろ、物語時間では前）。現在の場面は n-s2。
-    // store を reading のまま読めば visible、書き換え後の story を読めば hidden。
+    // N1: hidden Phase に代え、c-released の公開 Phase で軸の違いを検証する。
+    // n-s2 では reading なら解除前、story なら n-s3 が先なので解除後。
     let fired = false;
     legacyReadInvokeBridge.setOnCall(({ cmd, args }) => {
       if (
@@ -420,15 +420,15 @@ describe("resolveCodexForAi が usePhaseStore を読む位置", () => {
       }
     });
     const { hidden } = await resolveCodexForAi({
-      entryIds: ["c-mage"],
+      entryIds: ["c-released"],
       projectId: "p-main",
       sceneId: "n-s2",
     });
     expect(fired).toBe(true);
-    expect([...hidden]).toEqual(["c-mage"]);
+    expect([...hidden]).toEqual([]);
   });
 
-  it("entries の読みの await の最中に書き換えた値も、phases の後に読むので使われる", async () => {
+  it("entries の読みの間の更新も、判定時に c-released を解除する（N1、公開 Phase で軸を検証）", async () => {
     let fired = false;
     legacyReadInvokeBridge.setOnCall(({ cmd, args }) => {
       if (
@@ -441,16 +441,15 @@ describe("resolveCodexForAi が usePhaseStore を読む位置", () => {
       }
     });
     const { hidden } = await resolveCodexForAi({
-      entryIds: ["c-mage"],
+      entryIds: ["c-released"],
       projectId: "p-main",
       sceneId: "n-s2",
     });
     expect(fired).toBe(true);
-    expect([...hidden]).toEqual(["c-mage"]);
+    expect([...hidden]).toEqual([]);
   });
 
   it("全 id が DB に無いときは、冒頭に projectEpoch を控える 1 回だけで、index・mode は読まない（DR-MP4-41 (b)）", async () => {
-    // 変わった期待：以前は 0 回と 1 回。(b) の epoch の控え（関数の冒頭）で、どちらも 1 回増える。
     // 値（index・mode）を読む回は変わらない：全 id が DB に無ければ、その読みは無い。
     const spy = vi.spyOn(usePhaseStore, "getState");
     try {
@@ -509,11 +508,12 @@ async function observeIds(sceneId: string | null | undefined) {
 }
 
 describe("resolveCodexForAi の Phase の解決", () => {
-  it("reading：base 公開の c-aria は、Phase が hidden にする n-s2 から hidden（n-s1 では公開）", async () => {
+  it("reading：hidden の Phase を飛ばし、c-aria は n-s2 以降も base のまま（N1・N6）", async () => {
     const atS1 = await resolveCodexForAi({
       entryIds: ["c-aria"],
       projectId: "p-main",
       sceneId: "n-s1",
+      withContent: true,
     });
     expect([...atS1.hidden]).toEqual([]);
     expect(atS1.texts.get("c-aria")).toMatchObject({
@@ -526,9 +526,12 @@ describe("resolveCodexForAi の Phase の解決", () => {
         entryIds: ["c-aria"],
         projectId: "p-main",
         sceneId,
+        withContent: true,
       });
-      expect([...after.hidden], sceneId).toEqual(["c-aria"]);
-      expect(after.texts.size, sceneId).toBe(0);
+      expect([...after.hidden], sceneId).toEqual([]);
+      expect(after.texts.get("c-aria"), sceneId).toEqual(
+        atS1.texts.get("c-aria"),
+      );
     }
   });
 
@@ -567,13 +570,14 @@ describe("resolveCodexForAi の Phase の解決", () => {
     );
   });
 
-  it("場面なし（null・未指定・空・空白だけ）は、場面が読む順に無いときと同じく、Phase が hidden にする項目を hidden に倒す（DR-MP4-41 の Q1）", async () => {
-    // 変わった期待：以前は base で解決した（hidden＝c-released だけ、texts＝c-aria・c-mage。fail-open）。
-    // いまは Phase が hidden にする c-aria・c-mage も hidden（texts は空）。base hidden の c-released は今までどおり。
+  it("場面なし（null・未指定・空・空白だけ）では、hidden の Phase を持つ公開 base を閉じない（N4）", async () => {
     for (const sceneId of [undefined, null, "", "   "]) {
       expect(await observeIds(sceneId), String(sceneId)).toEqual({
-        hidden: ["c-aria", "c-mage", "c-released"],
-        texts: [],
+        hidden: ["c-released"],
+        texts: [
+          ["c-aria", false],
+          ["c-mage", false],
+        ],
       });
     }
   });
@@ -591,9 +595,7 @@ describe("resolveCodexForAi の Phase の解決", () => {
     }
   });
 
-  it("場面が与えられているのに読む順に無い（archived・trash・削除済み・別 project の id）とき、Phase が hidden にする項目は hidden に倒す（DR-MP4-41 (a)）", async () => {
-    // 変わった期待：以前は base と同じ結果（c-aria・c-mage は公開、fail-open）だった。
-    // いまは Phase が hidden にする c-aria・c-mage も hidden。base hidden の c-released は今までどおり hidden。
+  it("場面が読む順に無いときも、hidden の Phase を持つ公開 base を閉じない（N4）", async () => {
     for (const sceneId of [
       "n-archived",
       "no-such-scene",
@@ -601,8 +603,11 @@ describe("resolveCodexForAi の Phase の解決", () => {
       "  no-such-scene  ",
     ]) {
       expect(await observeIds(sceneId), String(sceneId)).toEqual({
-        hidden: ["c-aria", "c-mage", "c-released"],
-        texts: [],
+        hidden: ["c-released"],
+        texts: [
+          ["c-aria", false],
+          ["c-mage", false],
+        ],
       });
     }
   });
@@ -618,58 +623,59 @@ describe("resolveCodexForAi の Phase の解決", () => {
     expect(r.texts.get("c-item")).toMatchObject({ released: false });
   });
 
-  it("sceneId は前後の空白を取り除いて使う", async () => {
+  it("sceneId は前後の空白を取り除いて使う（N1、公開 Phase の解除で検証）", async () => {
     const trimmed = await resolveCodexForAi({
-      entryIds: ["c-aria"],
+      entryIds: ["c-released"],
       projectId: "p-main",
-      sceneId: "  n-s2  ",
+      sceneId: "  n-s3  ",
     });
-    expect([...trimmed.hidden]).toEqual(["c-aria"]);
+    expect([...trimmed.hidden]).toEqual([]);
+    expect(trimmed.texts.get("c-released")?.released).toBe(true);
   });
 
-  it("story：Phase が物語時間で現在の場面より前なら、読む順で後ろでも効く。reading では効かない", async () => {
+  it("story：公開 Phase が物語時間で現在の場面より前なら、読む順で後ろでも効く。reading では効かない（N1、hidden の Phase は軸の検証に使わない）", async () => {
     setPhaseStore(FULL_STORY, "reading");
     const reading = await resolveCodexForAi({
-      entryIds: ["c-mage"],
+      entryIds: ["c-released"],
       projectId: "p-main",
       sceneId: "n-s2",
     });
-    expect([...reading.hidden]).toEqual([]);
+    expect([...reading.hidden]).toEqual(["c-released"]);
 
     setPhaseStore(FULL_STORY, "story");
     const story = await resolveCodexForAi({
-      entryIds: ["c-mage"],
+      entryIds: ["c-released"],
       projectId: "p-main",
       sceneId: "n-s2",
     });
-    expect([...story.hidden]).toEqual(["c-mage"]);
+    expect([...story.hidden]).toEqual([]);
   });
 
-  it("auto：全場面に物語時間が揃っていれば story、揃っていなければ reading に退く", async () => {
+  it("auto：全場面に物語時間が揃っていれば story、揃っていなければ reading に退く（N1、公開 Phase の解除で検証）", async () => {
     setPhaseStore(FULL_STORY, "auto");
     const full = await resolveCodexForAi({
-      entryIds: ["c-mage"],
+      entryIds: ["c-released"],
       projectId: "p-main",
       sceneId: "n-s2",
     });
-    expect([...full.hidden]).toEqual(["c-mage"]);
+    expect([...full.hidden]).toEqual([]);
 
     setPhaseStore(PARTIAL_STORY, "auto");
     const partial = await resolveCodexForAi({
-      entryIds: ["c-mage"],
+      entryIds: ["c-released"],
       projectId: "p-main",
       sceneId: "n-s2",
     });
-    expect([...partial.hidden]).toEqual([]);
+    expect([...partial.hidden]).toEqual(["c-released"]);
 
     // story は s4 が s3 の値を引き継ぐので、揃っていなくても story で解決する。
     setPhaseStore(PARTIAL_STORY, "story");
     const story = await resolveCodexForAi({
-      entryIds: ["c-mage"],
+      entryIds: ["c-released"],
       projectId: "p-main",
       sceneId: "n-s2",
     });
-    expect([...story.hidden]).toEqual(["c-mage"]);
+    expect([...story.hidden]).toEqual([]);
   });
 
   it("suppress・always は hidden でなく、Phase 解決後の mode が texts に出る（base の文のまま、released は false）", async () => {
@@ -698,8 +704,8 @@ describe("resolveCodexForAi の Phase の解決", () => {
   });
 });
 
-describe("起点の場面を失った hidden の Phase（DR-MP4-46。直す前は公開のままだった）", () => {
-  it("n-s2・n-s3 が読む順に無い（archived）と、それらを起点にした hidden の Phase は resolver が skip する。c-aria・c-mage は n-s1 でも n-s4 でも hidden に倒す", async () => {
+describe("起点の場面を失った hidden の Phase（DR-MP4-46、N5）", () => {
+  it("起点が archived の hidden Phase は項目を閉じず、c-aria・c-mage の base を使う（N5）", async () => {
     setPhaseStore(
       [
         sceneNode("n-s1", "a0", "a1"),
@@ -715,8 +721,8 @@ describe("起点の場面を失った hidden の Phase（DR-MP4-46。直す前�
         projectId: "p-main",
         sceneId,
       });
-      expect(sorted(r.hidden), sceneId).toEqual(["c-aria", "c-mage"]);
-      expect(r.texts.size, sceneId).toBe(0);
+      expect(sorted(r.hidden), sceneId).toEqual([]);
+      expect(sorted(r.texts.keys()), sceneId).toEqual(["c-aria", "c-mage"]);
     }
   });
 });
@@ -744,7 +750,7 @@ describe("resolveCodexForAi の hidden・texts の挿入順", () => {
 });
 
 describe("resolveCodexForAi の hidden・texts の挿入順（場面なし。DR-MP4-41 の Q1）", () => {
-  it("場面なし 4 値でも、hidden は DB に無い id が先（渡した順）、次に DB が返した entry の順。texts は公開のものだけ（Phase が hidden にする c-aria・c-mage は hidden）", async () => {
+  it("場面なし 4 値でも、hidden は DB に無い id が先（渡した順）、次に DB が返した entry の順。texts は公開のものだけ（c-aria・c-mage は base が公開、N4）", async () => {
     for (const sceneId of [undefined, null, "", "   "]) {
       const r = await resolveCodexForAi({
         entryIds: [
@@ -765,13 +771,15 @@ describe("resolveCodexForAi の hidden・texts の挿入順（場面なし。DR-
           method: "all",
         })) as { rows: Array<{ id: string }> }
       ).rows.map((row) => row.id);
-      const hiddenIds = ["c-aria", "c-secret", "c-mage"];
+      const hiddenIds = ["c-secret"];
       expect([...r.hidden], String(sceneId)).toEqual([
         "gone-1",
         "gone-2",
         ...dbOrder.filter((id) => hiddenIds.includes(id)),
       ]);
-      expect([...r.texts.keys()], String(sceneId)).toEqual(["c-tower"]);
+      expect([...r.texts.keys()], String(sceneId)).toEqual(
+        dbOrder.filter((id) => !hiddenIds.includes(id)),
+      );
     }
   });
 });
@@ -788,9 +796,10 @@ describe("dropCodexHiddenFromAi・visibleCodexForAi", () => {
       projectId: "p-main",
       sceneId: "n-s3",
     });
-    // n-s3：c-aria は Phase（n-s2 から hidden）で hidden。c-released は解除され、summary は Phase 解決後。
+    // N1・N6：c-aria は base のまま、c-released の summary は Phase 解決後。
     expect(dropped).toEqual([
       { id: "c-released", summary: "n-s3 で正体が明らかになる騎士。" },
+      { id: "c-aria", summary: "老魔術師を訪ねる旅の少女" },
     ]);
     const before = await dropCodexHiddenFromAi(rows, {
       projectId: "p-main",
@@ -823,7 +832,8 @@ describe("dropCodexHiddenFromAi・visibleCodexForAi", () => {
       ["c-tower", "c-released", "c-aria", "c-secret", "gone"],
       { projectId: "p-main", sceneId: "n-s3" },
     );
-    expect(visible.ids).toEqual(["c-tower", "c-released"]);
+    // N1・N6：c-aria の hidden Phase は飛ばし、要約の差し替えは released のみ。
+    expect(visible.ids).toEqual(["c-tower", "c-released", "c-aria"]);
     expect([...visible.summaries.entries()]).toEqual([
       ["c-released", "n-s3 で正体が明らかになる騎士。"],
     ]);

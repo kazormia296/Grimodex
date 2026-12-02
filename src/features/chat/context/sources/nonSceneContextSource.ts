@@ -9,7 +9,6 @@ import type {
   CodexPhaseDetailOverride,
 } from "@/features/codex/phaseApi";
 import type {
-  PhaseResolutionMode,
   ResolvedCodexState,
   SceneTimeIndex,
   TemporalAnchor,
@@ -19,8 +18,8 @@ import {
   canExposeResolvedCodexIdentity,
   canIncludeResolvedCodexContext,
   materializeResolvedCodexContext,
-  resolveCodexContexts,
 } from "@/features/codex/context/resolvedCodexContext";
+import { resolveCodexContextsForAi } from "@/features/codex/context/resolveCodexContextsForAi";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import {
   closeResolvedCodexForUnresolvableScene,
@@ -125,7 +124,7 @@ export interface NonSceneContextSourceDeps {
   ) => Promise<CodexContextEntry[]>;
   getTemporalResolution: (projectId: string) => {
     sceneTimeIndex: SceneTimeIndex;
-    resolutionMode: PhaseResolutionMode;
+    resolutionMode: unknown;
   };
   listPhases: (entryIds: string[]) => Promise<CodexEntryPhase[]>;
   listPhaseDetailOverrides: (
@@ -348,7 +347,7 @@ async function resolveEntriesForContext(
   const { sceneTimeIndex, resolutionMode } = deps.getTemporalResolution(
     request.projectId,
   );
-  const resolved = resolveCodexContexts({
+  const resolved = resolveCodexContextsForAi({
     entries,
     phases,
     phaseDetailOverrides: overrides,

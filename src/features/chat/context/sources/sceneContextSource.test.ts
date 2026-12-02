@@ -734,7 +734,7 @@ describe("collectSceneContext", () => {
   });
 
   it.each(["hidden", "suppress"])(
-    "excludes Base-mentioned entries after Phase %s resolution",
+    "folds Phase %s for Base-mentioned entries (N1 skips hidden, suppress still applies)",
     async (mode) => {
       const alice = entry({ id: "alice", name: "Alice" });
       const result = await collectSceneContext(
@@ -753,9 +753,18 @@ describe("collectSceneContext", () => {
         ]),
       );
 
-      expect(result.promptInput.codexEntries).toEqual([]);
+      if (mode === "hidden") {
+        expect(result.promptInput.codexEntries).toEqual([
+          expect.objectContaining({ id: alice.id, summary: "Base summary" }),
+        ]);
+        expect(result.detectedEntries.map((entry) => entry.id)).toEqual([
+          alice.id,
+        ]);
+      } else {
+        expect(result.promptInput.codexEntries).toEqual([]);
+        expect(result.detectedEntries).toEqual([]);
+      }
       expect(result.promptInput.pinnedCodexEntries).toEqual([]);
-      expect(result.detectedEntries).toEqual([]);
       expect(JSON.stringify(result.promptInput)).not.toContain("Phase secret");
     },
   );
@@ -1287,7 +1296,44 @@ describe("collectSceneContext", () => {
     expect(prompt).not.toContain("Related secret body");
   });
 
-  it("does not expose an effective hidden Codex through active-tab content", async () => {
+  it.each([
+    ["bogus", false],
+    ["", false],
+    [null, false],
+    ["reading", true],
+    ["story", true],
+    ["auto", true],
+  ] as const)(
+    "scene chat applies only known Phase modes (mode %j)",
+    async (mode, visible) => {
+      const alice = entry({
+        id: "phase-mode-entry",
+        name: "Phase mode entry",
+        contextMode: "always",
+      });
+      const deps = phaseDeps([
+        phase({
+          id: "phase-hide",
+          entryId: alice.id,
+          summaryOverride: "Private Phase summary",
+          contextModeOverride: "hidden",
+        }),
+      ]);
+      const result = await collectSceneContext(request({ entries: [alice] }), {
+        ...deps,
+        getTemporalResolution: (projectId) => ({
+          ...deps.getTemporalResolution(projectId),
+          resolutionMode: mode,
+        }),
+      });
+      const prompt = buildSystemPrompt(result.promptInput).prompt;
+
+      expect(prompt.includes(alice.name)).toBe(visible);
+      expect(prompt).not.toContain("Private Phase summary");
+    },
+  );
+
+  it("uses the base body for an active tab with a hidden Phase (N1)", async () => {
     const alice = entry({ id: "alice", name: "Alice" });
     const result = await collectSceneContext(
       request({
@@ -1304,7 +1350,11 @@ describe("collectSceneContext", () => {
       ]),
     );
 
-    expect(result.promptInput.activeTabContent).toBeUndefined();
+    expect(result.promptInput.activeTabContent).toEqual({
+      type: "codex",
+      title: "Alice",
+      content: "Base body",
+    });
     expect(result.promptInput.pinnedCodexEntries).toEqual([]);
   });
 });
@@ -1409,7 +1459,7 @@ describe("collectSceneContext scene POV name (CPL/1 V1・V2)", () => {
     expect(povNameOf(result)).toBe("Alice");
   });
 
-  it("does not name a character whose Phase at this scene turns hidden", async () => {
+  it("names a public POV character when its hidden Phase is skipped (N1)", async () => {
     const alice = entry({ id: "alice", name: "Alice", contextMode: "always" });
     const result = await collectSceneContext(
       request({ entries: [alice] }),
@@ -1421,7 +1471,7 @@ describe("collectSceneContext scene POV name (CPL/1 V1・V2)", () => {
         }),
       ]),
     );
-    expect(povNameOf(result)).toBeUndefined();
+    expect(povNameOf(result)).toBe("Alice");
   });
 
   it("does not name a POV id that is absent from the Codex index", async () => {
@@ -1613,7 +1663,7 @@ describe("collectSceneContext when the current scene cannot be resolved (DR-MP4-
     nodeType: "note",
   };
 
-  /** Each entry that a Phase hides from scene 2 on. `token` is what leaks when it is public. */
+  /** Base entries used to distinguish the different context paths. */
   const ENTRIES = {
     aria: entry({
       id: "aria",
@@ -1709,7 +1759,7 @@ describe("collectSceneContext when the current scene cannot be resolved (DR-MP4-
     fenn: "FENN_SUM",
     lift: "LIFT_SUM",
   };
-  /** Public at base, hidden by a Phase from scene 2 on. */
+  /** Public at base, with a hidden Phase anchored at scene 2. */
   const PHASE_HIDDEN = [
     "aria",
     "borin",
@@ -1725,6 +1775,9 @@ describe("collectSceneContext when the current scene cannot be resolved (DR-MP4-
         id: `p-${id}`,
         entryId: id,
         anchorNodeId: SCENE_2,
+        label: `HIDDEN_PHASE_${id}`,
+        summaryOverride: `HIDDEN_SUM_${id}`,
+        contentOverride: doc(`HIDDEN_BODY_${id}`),
         contextModeOverride: "hidden",
       }),
     ),
@@ -1833,18 +1886,22 @@ describe("collectSceneContext when the current scene cannot be resolved (DR-MP4-
   });
 
   it.each(["n-note", "no-such-scene", "scene-archived"])(
-    "closes an entry that a later Phase hides on every path (mention, always, pin, child, relation, active tab, POV name) when the scene is %s",
+    "keeps the base visible across context paths when the scene is %s (N4)",
     async (sceneId) => {
       const { haystack } = await collect(sceneId);
       for (const id of PHASE_HIDDEN) {
-        expect(haystack, id).not.toContain(TOKEN[id]);
-        // Neither the summary nor the body of a closed entry is in anything the AI gets.
-        expect(haystack, id).not.toContain(`${id.toUpperCase()}_SUM`);
-        expect(haystack, id).not.toContain(`${id.toUpperCase()}_BODY`);
-        // The name is shown where nothing but the entry shows it (Aria is also in the scene's own text).
-        if (id !== "aria") {
-          expect(haystack, id).not.toContain(ENTRIES[id].name);
+        // Only the archived scene has a POV source node in this matrix.
+        if (id !== "ivor" || sceneId === "scene-archived") {
+          expect(haystack, id).toContain(TOKEN[id]);
         }
+      }
+      for (const marker of [
+        "HIDDEN_PHASE_",
+        "HIDDEN_SUM_",
+        "HIDDEN_BODY_",
+        "LIFT_SUM",
+      ]) {
+        expect(haystack).not.toContain(marker);
       }
     },
   );
@@ -1860,28 +1917,26 @@ describe("collectSceneContext when the current scene cannot be resolved (DR-MP4-
     },
   );
 
-  it("keeps the closed entries out of the chronicle snapshot's names and seeds (the input of the chronicle block)", async () => {
+  it("keeps public base names and eligible seeds in the chronicle snapshot input (N4)", async () => {
     const chronicle = vi.fn<SceneContextSourceDeps["buildChronicleSnapshot"]>(
       async () => undefined,
     );
     await collect("n-note", { chronicle });
     const input = chronicle.mock.calls[0]![0];
-    // A closed entry's name is not in the lookup (the snapshot then shows its id) and it is no seed.
     const names = [...input.codexNames.keys()];
-    for (const id of PHASE_HIDDEN) {
-      expect(names, id).not.toContain(id);
-      expect(input.sceneCodexIds, id).not.toContain(id);
-      expect(input.mentionedCodexIds, id).not.toContain(id);
-    }
-    // The entries no Phase hides stay.
-    expect(names).toEqual(expect.arrayContaining(["calm", "soft"]));
-    expect(input.sceneCodexIds).toEqual(
-      expect.arrayContaining(["calm", "soft"]),
+    expect(names).toEqual(
+      expect.arrayContaining([...PHASE_HIDDEN, "calm", "soft"]),
     );
+    expect(names).not.toContain("lift");
+    expect(input.sceneCodexIds).toEqual(
+      expect.arrayContaining(["aria", "calm", "soft"]),
+    );
+    expect(input.sceneCodexIds).not.toContain("lift");
+    expect(input.mentionedCodexIds).not.toContain("lift");
   });
 
   it.each(["n-note", "no-such-scene", "scene-archived"])(
-    "keeps a closed entry out of the map reference, a codex_reference detail and a declared semantic link when the scene is %s",
+    "keeps a public base eligible for map references, detail references and semantic links when the scene is %s (N4)",
     async (sceneId) => {
       const loadMapBoardMarkdown = vi.fn<
         SceneContextSourceDeps["loadMapBoardMarkdown"]
@@ -1899,41 +1954,33 @@ describe("collectSceneContext when the current scene cannot be resolved (DR-MP4-
           },
         ],
       };
-      const closed = await collect(sceneId, options);
+      const { result, haystack } = await collect(sceneId, options);
       const mapIds = loadMapBoardMarkdown.mock.calls[0]![1].map(
         (entry) => entry.id,
       );
-      expect(mapIds).toEqual(expect.arrayContaining(["calm", "soft"]));
-      for (const id of PHASE_HIDDEN) expect(mapIds, id).not.toContain(id);
-      expect(semanticLinksFrom(closed.result)).toEqual([]);
-      // The reference's name is looked up among the entries that may be named, so the detail is dropped.
-      expect(closed.haystack).not.toContain("Friend");
-      expect(closed.haystack).not.toContain("Borin");
-
-      // The control: in the reading order the same input shows all three.
-      loadMapBoardMarkdown.mockClear();
-      const open = await collect("scene-1", options);
-      expect(
-        loadMapBoardMarkdown.mock.calls[0]![1].map((entry) => entry.id),
-      ).toEqual(expect.arrayContaining(["gale", "borin"]));
-      expect(
-        semanticLinksFrom(open.result).map((link) => link.entryId),
-      ).toEqual(["gale"]);
-      expect(open.haystack).toContain("Friend");
+      expect(mapIds).toEqual(
+        expect.arrayContaining(["borin", "gale", "calm", "soft"]),
+      );
+      expect(mapIds).not.toContain("cael");
+      expect(mapIds).not.toContain("lift");
+      expect(semanticLinksFrom(result).map((link) => link.entryId)).toEqual([
+        "gale",
+      ]);
+      expect(haystack).toContain("Friend");
+      expect(haystack).toContain("Borin");
     },
   );
 
   it.each(["n-note", "no-such-scene"])(
-    "names what an excluded pin was dropped for as policy-hidden in the decisions (scene %s)",
+    "keeps the explicit pin eligible when the scene is %s (N4)",
     async (sceneId) => {
       const { result } = await collect(sceneId);
-      expect(result.promptInput.contextDecisions).toEqual([
-        expect.objectContaining({
-          key: "codex:cael",
-          status: "excluded",
-          reason: "policy-hidden",
-        }),
-      ]);
+      expect(result.promptInput.pinnedCodexEntries).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: "cael", summary: "CAEL_SUM" }),
+        ]),
+      );
+      expect(result.promptInput.contextDecisions ?? []).toEqual([]);
     },
   );
 
@@ -1960,11 +2007,8 @@ describe("collectSceneContext when the current scene cannot be resolved (DR-MP4-
   );
 });
 
-// DR-MP4-46: a Phase that hides an entry but whose anchor scene the resolver cannot place (null,
-// deleted) is skipped, so the entry is closed even while the current scene is in the reading
-// order (before DR-MP4-46 it reached the AI as base).
-describe("collectSceneContext when a Phase that hides an entry lost its anchor (DR-MP4-46)", () => {
-  it("closes it on every path: always, a mention and an input pin, at a scene the reading order has", async () => {
+describe("collectSceneContext with orphaned hidden Phases (DR-MP4-46)", () => {
+  it("keeps public bases eligible for always, mention and explicit pin when hidden Phases are orphaned (N5)", async () => {
     const entries = [
       entry({
         id: "dangling",
@@ -1986,24 +2030,32 @@ describe("collectSceneContext when a Phase that hides an entry lost its anchor (
         id: "p-dangling",
         entryId: "dangling",
         anchorNodeId: "deleted-scene",
+        summaryOverride: "ORPHAN_HIDDEN_SUM",
+        contentOverride: doc("ORPHAN_HIDDEN_BODY"),
         contextModeOverride: "hidden",
       }),
       phase({
         id: "p-nullanc",
         entryId: "nullanc",
         anchorNodeId: null,
+        summaryOverride: "ORPHAN_HIDDEN_SUM",
+        contentOverride: doc("ORPHAN_HIDDEN_BODY"),
         contextModeOverride: "hidden",
       }),
       phase({
         id: "p-mentioned",
         entryId: "mentioned",
         anchorNodeId: null,
+        summaryOverride: "ORPHAN_HIDDEN_SUM",
+        contentOverride: doc("ORPHAN_HIDDEN_BODY"),
         contextModeOverride: "hidden",
       }),
       phase({
         id: "p-pinned",
         entryId: "pinned",
         anchorNodeId: "deleted-scene",
+        summaryOverride: "ORPHAN_HIDDEN_SUM",
+        contentOverride: doc("ORPHAN_HIDDEN_BODY"),
         contextModeOverride: "hidden",
       }),
     ];
@@ -2027,9 +2079,9 @@ describe("collectSceneContext when a Phase that hides an entry lost its anchor (
       "MENTIONED_SUM",
       "PINNED_SUM",
     ]) {
-      expect(haystack, token).not.toContain(token);
+      expect(haystack, token).toContain(token);
     }
-    for (const body of ["DANGLING_BODY", "PINNED_BODY"]) {
+    for (const body of ["ORPHAN_HIDDEN_SUM", "ORPHAN_HIDDEN_BODY"]) {
       expect(haystack, body).not.toContain(body);
     }
   });

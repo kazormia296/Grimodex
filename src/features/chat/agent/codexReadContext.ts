@@ -1,6 +1,10 @@
 import { invoke } from "@/lib/tauri";
 import { db } from "@/db/client";
 import { useTreeStore } from "@/features/tree/treeStore";
+import {
+  readAiPhaseModeValue,
+  resolveAiPhaseMode,
+} from "@/features/codex/context/aiPhaseResolution";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { listPhasesByEntryIds } from "@/features/codex/phaseApi";
 import { codexSemanticSearch } from "@/features/semantic-search/api";
@@ -18,8 +22,7 @@ import { countTokens } from "../contextBuilder";
  *
  * - Phase は loader port：renderer の `listPhasesByEntryIds` をそのまま呼ぶ（`toolExecutors.codexHidden.test.ts`
  *   が phaseApi を mock する seam を保つ）。entries は `getDb()` で読む。
- * - `getPhaseState` は phase store を呼出しの時点（Phase の読みの後）で読む。legacy は `resolutionMode` が
- *   常に在る（unresolved が無い）ので `resolved` で渡す。
+ * - `getPhaseState` は phase store を呼出しの時点（Phase の読みの後）で読み、解決モードを検証する。
  * - `getProjectEpoch` は phase store の `projectEpoch`。判定の途中で project が切り替わったら全部 hidden
  *   にする検査（DR-MP4-41 (b)）が、legacy の `resolveCodexForAi` から core の判定へ移っても保たれる。
  * - fts は args を加工せずそのまま渡す（command・引数・scope・limit は core が決める）。
@@ -32,10 +35,10 @@ export const LEGACY_CODEX_READ_CONTEXT: CoreCodexReadContext = {
   getTreeState: () => useTreeStore.getState(),
   countTokens: (text) => countTokens(text),
   getPhaseState: () => {
-    const { sceneTimeIndex, resolutionMode } = usePhaseStore.getState();
+    const phaseState = usePhaseStore.getState();
     return {
-      sceneTimeIndex,
-      resolutionMode: { kind: "resolved", mode: resolutionMode },
+      sceneTimeIndex: phaseState.sceneTimeIndex,
+      resolutionMode: resolveAiPhaseMode(readAiPhaseModeValue(phaseState)),
     };
   },
   getProjectEpoch: () => usePhaseStore.getState().projectEpoch,

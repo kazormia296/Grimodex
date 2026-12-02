@@ -53,7 +53,7 @@ const base: CodexSnapshot = {
   aliases: ["アリー"],
   summary: "15歳。",
   contentPlain: "町に住む。",
-  details: [{ name: "年齢", value: "15" }],
+  details: [{ name: "年齢", value: "15", fieldType: "text" }],
   phases: [],
   visibilityProvenanceVersion: 1,
   allPhaseIds: [],
@@ -73,7 +73,7 @@ const withPhase: CodexSnapshot = {
 };
 const aged = (s: CodexSnapshot): CodexSnapshot => ({
   ...s,
-  details: [{ name: "年齢", value: "17" }],
+  details: [{ name: "年齢", value: "17", fieldType: "text" }],
 });
 const legacyWithPhase = (() => {
   const s: CodexSnapshot = { ...base, phases: [phase] };

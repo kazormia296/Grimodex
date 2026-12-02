@@ -2331,7 +2331,7 @@
       "decisionTrimmed": "予算により除外",
       "decisionExcluded": "ポリシーにより対象外",
       "decisionMore": "他 {{count}} 件",
-      "policyHiddenHint": "AI に渡らない Codex は、Codex 自身が『AI に見せない』設定のもの、起点の場面を失った『AI に見せない』Phase を持つもの、場面を解決できない間に閉じているものがあります。起点を失った Phase は、Codex の『タイムライン』タブで確認できます。",
+      "policyHiddenHint": "AI に渡らない Codex は、Codex 自身が『AI に見せない』設定のものです。",
       "heading": "コンテキスト"
     },
     "conversationSummary": "会話要約",
@@ -2815,20 +2815,8 @@
       "noAnchorScene": "アンカーシーン未設定",
       "addPhase": "フェーズを追加",
       "baseState": "基本状態",
-      "orphanNotice": {
-        "title": "この Codex は、アプリ内の AI（チャット・エージェント・ビートなど）に渡りません。",
-        "phaseName": "「{{label}}」",
-        "unnamedPhase": "名称なし",
-        "join": "、",
-        "more_other": " ほか {{count}} 件",
-        "bannerBody_other": "『AI に見せない』設定の Phase {{phases}} の起点の場面が見つからないためです。起点の場面を選び直すと、その場面から『AI に見せない』が適用されます。Phase を削除すると、この Phase が無い状態に戻ります。",
-        "detailsBody_other": "『AI に見せない』設定の Phase {{phases}} の起点の場面が見つかりません。『タイムライン』タブで起点の場面を選び直すか、Phase を削除してください。",
-        "openTimeline": "タイムラインを開く"
-      },
       "orphanRow": {
-        "nullHiding": "起点の場面が外れています（場面の削除など。場面を戻しても自動では戻りません）。『AI に見せない』設定のため、この Codex はアプリ内の AI に渡りません。",
         "nullOther": "起点の場面が外れています（場面を戻しても自動では戻りません）。この Phase は適用されていません。",
-        "missingHiding": "起点の場面が見つかりません（アーカイブ中の可能性があります。アーカイブ中なら、解除すると起点の場面が戻ります）。『AI に見せない』設定のため、この Codex はアプリ内の AI に渡りません。",
         "missingOther": "起点の場面が見つかりません（アーカイブ中の可能性があります。アーカイブ中なら、解除すると起点の場面が戻ります）。この Phase は適用されていません。",
         "recovery": "鉛筆で起点の場面を選び直すか、ごみ箱で Phase を削除してください。"
       }

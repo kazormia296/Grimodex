@@ -31,6 +31,7 @@ interface SnapshotProxyRow {
   phaseDetailId: string | null;
   phaseDetailName: string | null;
   phaseDetailValue: string | null;
+  fieldType: string | null;
 }
 
 const proxyColumns: Array<keyof SnapshotProxyRow> = [
@@ -55,6 +56,7 @@ const proxyColumns: Array<keyof SnapshotProxyRow> = [
   "phaseDetailId",
   "phaseDetailName",
   "phaseDetailValue",
+  "fieldType",
 ];
 
 function proxyRow(
@@ -143,6 +145,7 @@ describe("buildCodexSnapshot", () => {
           detailId: "detail-age",
           detailName: "年齢",
           detailValue: "15",
+          fieldType: "text",
         }),
         proxyRow({
           kind: "phase",
@@ -163,7 +166,8 @@ describe("buildCodexSnapshot", () => {
           phaseId: "phase-secret",
           phaseDetailId: "detail-role",
           phaseDetailName: "役職",
-          phaseDetailValue: "王女",
+          phaseDetailValue: "reference-id",
+          fieldType: "codex_reference",
         }),
       ],
     });
@@ -207,14 +211,20 @@ describe("buildCodexSnapshot", () => {
         aliases: ["アリー"],
         summary: "主人公。",
         contentPlain: "町に住んでいる。",
-        details: [{ name: "年齢", value: "15" }],
+        details: [{ name: "年齢", value: "15", fieldType: "text" }],
         phases: [
           {
             phaseId: "phase-secret",
             label: "秘密期",
             summary: "正体を隠している。",
             contentPlain: null,
-            details: [{ name: "役職", value: "王女" }],
+            details: [
+              {
+                name: "役職",
+                value: "reference-id",
+                fieldType: "codex_reference",
+              },
+            ],
           },
           {
             phaseId: "phase-later",

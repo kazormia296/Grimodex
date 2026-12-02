@@ -67,7 +67,7 @@ function makeDb(extra?: (sqlite: DatabaseSync) => void): Seeded {
     insert into codex_entry_phases
       (id, entry_id, anchor_node_id, label, summary_override, content_override, context_mode_override, created_at, updated_at) values
       ('ph-rel', 'rel', 's3', 'revealed', 'phase summary', 'phase content', 'mentioned', '${T}', '${T}'),
-      ('ph-hide', 'hide-later', 's2', 'hidden from s2', null, null, 'hidden', '${T}', '${T}'),
+      ('ph-hide', 'hide-later', 's2', 'hidden Phase', null, null, 'hidden', '${T}', '${T}'),
       ('ph-b', 'b-hid', 's1', 'another project', null, null, 'mentioned', '${T}', '${T}');
   `);
   extra?.(sqlite);
@@ -220,10 +220,12 @@ describe("resolveCodexAiVisibility", () => {
     expect([...s1.texts.keys()].sort()).toEqual(["hide-later", "pub"]);
 
     const s2 = await ask(ports, ids, "s2");
-    expect([...s2.hidden].sort()).toEqual(["gone", "hid", "hide-later", "rel"]);
+    // N1: the hidden Phase leaves the base entry visible.
+    expect([...s2.hidden].sort()).toEqual(["gone", "hid", "rel"]);
+    expect(s2.texts.get("hide-later")?.summary).toBe("hl summary");
 
     const s3 = await ask(ports, ids, "s3");
-    expect([...s3.hidden].sort()).toEqual(["gone", "hid", "hide-later"]);
+    expect([...s3.hidden].sort()).toEqual(["gone", "hid"]);
     expect(s3.texts.get("rel")).toEqual({
       summary: "phase summary",
       // Not asked for the body, a released entry still has the phase's text.
@@ -233,23 +235,21 @@ describe("resolveCodexAiVisibility", () => {
     });
   });
 
-  it("a scene id that the reading order does not have, and no scene, hide an entry that a phase hides (DR-MP4-41, Q1)", async () => {
+  it("missing or absent scenes keep a public base with a hidden Phase visible (N4)", async () => {
     const { ports } = setup();
     const ids = ["pub", "hid", "rel", "hide-later"];
 
     // Archived, in the trash, deleted, or another project's scene: given, but not in the reading order.
     for (const sceneId of ["s-archived", "  s-archived  "]) {
       const missing = await ask(ports, ids, sceneId);
-      expect([...missing.hidden].sort(), sceneId).toEqual([
-        "hid",
+      expect([...missing.hidden].sort(), sceneId).toEqual(["hid", "rel"]);
+      expect([...missing.texts.keys()].sort(), sceneId).toEqual([
         "hide-later",
-        "rel",
+        "pub",
       ]);
-      expect([...missing.texts.keys()], sceneId).toEqual(["pub"]);
     }
 
-    // No scene cannot be resolved either (DR-MP4-41 Q1): the phase that hides `hide-later` is not
-    // applied, so `hide-later` is hidden too. (Before Q1: hidden = [hid, rel], texts = [hide-later, pub].)
+    // N4: absent scenes use the same base-only visibility.
     // (`ask` defaults an undefined scene to "s1", so undefined goes through the function directly.)
     for (const sceneId of [null, undefined, "", "   "]) {
       const none = await resolveCodexAiVisibility(ports, {
@@ -258,12 +258,11 @@ describe("resolveCodexAiVisibility", () => {
         sceneId,
         withContent: false,
       });
-      expect([...none.hidden].sort(), String(sceneId)).toEqual([
-        "hid",
+      expect([...none.hidden].sort(), String(sceneId)).toEqual(["hid", "rel"]);
+      expect([...none.texts.keys()].sort(), String(sceneId)).toEqual([
         "hide-later",
-        "rel",
+        "pub",
       ]);
-      expect([...none.texts.keys()], String(sceneId)).toEqual(["pub"]);
     }
 
     // `listHiddenCodexIds` is the same decision.
@@ -272,13 +271,13 @@ describe("resolveCodexAiVisibility", () => {
       entryIds: ids,
       sceneId: "s-archived",
     });
-    expect(hiddenIds.has("hide-later")).toBe(true);
+    expect([...hiddenIds].sort()).toEqual(["hid", "rel"]);
     const hiddenIdsNoScene = await listHiddenCodexIds(ports, {
       projectId: "p-a",
       entryIds: ids,
       sceneId: null,
     });
-    expect([...hiddenIdsNoScene].sort()).toEqual(["hid", "hide-later", "rel"]);
+    expect([...hiddenIdsNoScene].sort()).toEqual(["hid", "rel"]);
   });
 
   it("reads the body only when asked, and a released entry then has the phase's text", async () => {
@@ -307,7 +306,10 @@ describe("resolveCodexAiVisibility", () => {
       withContent: true,
     });
 
-    expect([...result.hidden].sort()).toEqual(["hid", "hide-later"]);
+    expect([...result.hidden]).toEqual(["hid"]);
+    // N1: a skipped hidden Phase leaves the public base without released details.
+    expect(result.texts.get("hide-later")?.released).toBe(false);
+    expect(result.texts.get("hide-later")?.detailValues).toBeUndefined();
     expect(calls.overrides).toEqual([["ph-rel"]]);
     expect(calls.values).toEqual([["rel"]]);
     expect(result.texts.get("rel")?.detailValues?.get("d-value")).toBe(
@@ -408,15 +410,16 @@ describe("resolveCodexAiVisibility", () => {
         "insert into codex_entries values (?, 'p-a', 's', 'mentioned', '')",
       );
       for (let i = 0; i < 1100; i += 1) insert.run(`bulk-${i}`);
-      // The last entry's phase hides it from s1.
+      // The last entry has an applicable hidden Phase (N1).
       sqlite.exec(
         `insert into codex_entry_phases (id, entry_id, anchor_node_id, context_mode_override, created_at, updated_at) values ('ph-bulk', 'bulk-1099', 's1', 'hidden', '${T}', '${T}')`,
       );
     });
     const ids = Array.from({ length: 1100 }, (_, i) => `bulk-${i}`);
     const r = await ask(logged(ports, log), [...ids, "gone"], "s1");
-    expect([...r.hidden].sort()).toEqual(["bulk-1099", "gone"]);
-    expect(r.texts.size).toBe(1099);
+    expect([...r.hidden]).toEqual(["gone"]);
+    expect(r.texts.size).toBe(1100);
+    expect(r.texts.get("bulk-1099")?.mode).toBe("mentioned");
     const entrySql = sent.filter((s) => s.sql.includes("codex_entries"));
     const phaseSql = sent.filter((s) => s.sql.includes("codex_entry_phases"));
     expect(entrySql.map((s) => s.params.length - 1)).toEqual([500, 500, 101]);
@@ -479,8 +482,7 @@ describe("resolveCodexAiVisibility", () => {
 
   describe("the phase state's project", () => {
     it("refuses a phase state that belongs to another project", async () => {
-      // `hide-later` is public and a phase hides it from s2. The reading order of
-      // another project would skip that phase and leave it public.
+      // `hide-later` has a Phase placed using the project's reading order.
       const { ports } = setup("p-b");
       await expect(ask(ports, ["hide-later"], "s2", "p-a")).rejects.toThrow(
         /different project/u,
@@ -511,18 +513,20 @@ describe("resolveCodexAiVisibility", () => {
 
     it("accepts a phase state of the same project, and one that names no project (the renderer's)", async () => {
       const { ports } = setup("p-a");
-      expect([...(await ask(ports, ["hide-later"], "s2")).hidden]).toEqual([
-        "hide-later",
-      ]);
+      // N1: either valid state skips the hidden Phase and retains the base.
+      expect(
+        (await ask(ports, ["hide-later"], "s2")).texts.get("hide-later")?.mode,
+      ).toBe("mentioned");
       const { projectId: _omitted, ...stateWithoutProject } =
         ports.getPhaseState();
       const anonymous: CoreCodexVisibilityPorts = {
         ...ports,
         getPhaseState: () => stateWithoutProject,
       };
-      expect([...(await ask(anonymous, ["hide-later"], "s2")).hidden]).toEqual([
-        "hide-later",
-      ]);
+      expect(
+        (await ask(anonymous, ["hide-later"], "s2")).texts.get("hide-later")
+          ?.mode,
+      ).toBe("mentioned");
     });
 
     it("does not read the phase state at all when no entry was found (nothing to decide)", async () => {
@@ -575,10 +579,8 @@ describe("resolveCodexAiVisibility", () => {
   });
 });
 
-// DR-MP4-46: a Phase that hides an entry but whose anchor the resolver cannot place (null, or a
-// scene the reading order does not have) is skipped, so the entry is closed at every scene
-// (before DR-MP4-46 it was read as base, public, at a scene the reading order has).
-describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
+// N5: orphaned hidden Phases leave the public base visible.
+describe("hidden Phases that lost their anchors (N5)", () => {
   const withOrphans = (sqlite: DatabaseSync) => {
     sqlite.exec(`
       insert into codex_entries values
@@ -591,25 +593,25 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
     `);
   };
 
-  it("hides both entries at every scene the reading order has, in resolveCodexAiVisibility, listHiddenCodexIds and dropHiddenCodexRows", async () => {
+  it("keeps both public bases in all three visibility APIs at each readable scene", async () => {
     const { ports } = setup("p-a", undefined, withOrphans);
     const ids = ["orph-gone", "orph-null"];
     for (const sceneId of ["s1", "s2", "s3"]) {
       const r = await ask(ports, ids, sceneId);
-      expect([...r.hidden].sort(), sceneId).toEqual(ids);
-      expect([...r.texts.keys()], sceneId).toEqual([]);
+      expect(r.hidden.size, sceneId).toBe(0);
+      expect([...r.texts.keys()].sort(), sceneId).toEqual(ids);
       const hidden = await listHiddenCodexIds(ports, {
         projectId: "p-a",
         entryIds: ids,
         sceneId,
       });
-      expect([...hidden].sort(), sceneId).toEqual(ids);
+      expect(hidden.size, sceneId).toBe(0);
       const rows = await dropHiddenCodexRows(
         ports,
         ids.map((id) => ({ id })),
         { projectId: "p-a", sceneId },
       );
-      expect(rows, sceneId).toEqual([]);
+      expect(rows, sceneId).toEqual(ids.map((id) => ({ id })));
     }
   });
 });
@@ -640,8 +642,9 @@ describe("listHiddenCodexIds", () => {
         sceneId,
       });
     expect([...(await at("s1"))].sort()).toEqual(["rel"]);
-    expect([...(await at("s2"))].sort()).toEqual(["hide-later", "rel"]);
-    expect([...(await at("s3"))].sort()).toEqual(["hide-later"]);
+    // N1: hide-later remains visible while rel still releases at s3.
+    expect([...(await at("s2"))]).toEqual(["rel"]);
+    expect([...(await at("s3"))]).toEqual([]);
   });
 });
 

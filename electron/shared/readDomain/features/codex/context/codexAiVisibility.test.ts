@@ -155,7 +155,7 @@ describe("decideCodexAiVisibility", () => {
     expect(r.released[0]).toBe(hid);
   });
 
-  it("a phase that hides a public entry hides it from its scene on, and not before", () => {
+  it("keeps a public entry visible before, at, and after a hidden Phase (N1)", () => {
     const phases = [
       phase("ph", "pub", "s2", { contextModeOverride: "hidden" }),
     ];
@@ -164,10 +164,10 @@ describe("decideCodexAiVisibility", () => {
     ]).toEqual([]);
     expect([
       ...decide({ entries: [PUBLIC], phases, sceneId: "s2" }).hidden,
-    ]).toEqual(["pub"]);
+    ]).toEqual([]);
     expect([
       ...decide({ entries: [PUBLIC], phases, sceneId: "s3" }).hidden,
-    ]).toEqual(["pub"]);
+    ]).toEqual([]);
   });
 
   it("a visible entry whose phase changes the text but not the mode is not released (the base text stays)", () => {
@@ -232,20 +232,17 @@ describe("decideCodexAiVisibility", () => {
       phase("ph-rel", "hid", "s2", { contextModeOverride: "mentioned" }),
     ];
 
-    it("no scene (null, undefined, empty, only spaces) is the base anchor, and the scene cannot be resolved: no phase applies, so `pub` (which a phase hides) is hidden too (DR-MP4-41, Q1)", () => {
-      // Before Q1 the result was hidden = [hid], visible = [pub] (fail open).
+    it("no scene uses the base anchor and only the hidden base stays closed (N4)", () => {
       for (const sceneId of [null, undefined, "", "   "]) {
         const r = decide({ entries: [PUBLIC, HIDDEN], phases, sceneId });
-        expect([...r.hidden].sort(), String(sceneId)).toEqual(["hid", "pub"]);
-        expect([...r.texts.keys()], String(sceneId)).toEqual([]);
+        expect([...r.hidden], String(sceneId)).toEqual(["hid"]);
+        expect([...r.texts.keys()], String(sceneId)).toEqual(["pub"]);
         expect(r.released, String(sceneId)).toEqual([]);
         expect(r.anchor, String(sceneId)).toEqual({ kind: "base" });
       }
     });
 
     it("a scene that is not in the reading order: the anchor is still that scene, and no phase applies", () => {
-      // DR-MP4-41 changed the visibility result for this input (see the next describe);
-      // the anchor handed back to the caller is unchanged.
       const r = decide({
         entries: [PUBLIC, HIDDEN],
         phases,
@@ -257,22 +254,24 @@ describe("decideCodexAiVisibility", () => {
       });
       // `hid` stays hidden: it is hidden at base and its phase (which would release it) does not apply.
       expect(r.hidden.has("hid")).toBe(true);
-      // `pub` is hidden too: a phase hides it and the scene cannot be resolved (DR-MP4-41).
-      expect(r.hidden.has("pub")).toBe(true);
+      // N4: a hidden Phase leaves the public base visible.
+      expect(r.texts.get("pub")?.summary).toBe(PUBLIC.summary);
       expect(r.released).toEqual([]);
     });
 
     it("the scene id is trimmed", () => {
       const r = decide({ entries: [PUBLIC, HIDDEN], phases, sceneId: "  s2 " });
-      expect([...r.hidden]).toEqual(["pub"]);
+      // N1: the hidden Phase is skipped at the trimmed scene.
+      expect(r.hidden.size).toBe(0);
+      expect(r.released).toEqual([HIDDEN]);
       expect(r.anchor).toEqual({ kind: "scene", sceneId: "s2" });
     });
   });
 
   describe("the resolution mode", () => {
-    // The phase is at s3: after s2 in reading order, before it in story time.
+    // The unknown override (N3) is after s2 in reading order and before it in story time.
     const phases = [
-      phase("ph", "pub", "s3", { contextModeOverride: "hidden" }),
+      phase("ph", "pub", "s3", { contextModeOverride: "not-a-mode" }),
     ];
     const at = (mode: "reading" | "story" | "auto", nodes: TreeNodeData[]) => [
       ...decide({
@@ -306,25 +305,25 @@ describe("decideCodexAiVisibility", () => {
   });
 
   // DR-MP4-41 (a): a scene id is given but the reading order does not have it, so no
-  // phase can be resolved. An entry that one of its phases hides is hidden (fail closed).
+  // Phase applies. An entry with an unknown Phase override is closed (N4).
   describe("a scene that cannot be resolved (DR-MP4-41)", () => {
     const MISSING = "archived-or-missing";
     const hideLater = phase("ph-hide", "pub", "s2", {
       contextModeOverride: "hidden",
     });
 
-    it("hides a public entry that a phase hides (it was visible before DR-MP4-41)", () => {
+    it("returns the public base when the only Phase is hidden (N4)", () => {
       const r = decide({
         entries: [PUBLIC],
         phases: [hideLater],
         sceneId: MISSING,
       });
-      expect([...r.hidden]).toEqual(["pub"]);
-      expect(r.texts.size).toBe(0);
+      expect(r.hidden.size).toBe(0);
+      expect(r.texts.get("pub")?.summary).toBe(PUBLIC.summary);
       expect(r.released).toEqual([]);
     });
 
-    it("hides it when the phase that hides it is not the only phase (any phase that hides)", () => {
+    it("keeps the entry visible with a hidden Phase among other known overrides (N4)", () => {
       const r = decide({
         entries: [PUBLIC],
         phases: [
@@ -334,7 +333,8 @@ describe("decideCodexAiVisibility", () => {
         ],
         sceneId: MISSING,
       });
-      expect([...r.hidden]).toEqual(["pub"]);
+      expect(r.hidden.size).toBe(0);
+      expect(r.texts.get("pub")?.mode).toBe(PUBLIC.contextMode);
     });
 
     it("hides it when the phase turns the mode to an unknown value (an unknown mode is hidden)", () => {
@@ -389,22 +389,28 @@ describe("decideCodexAiVisibility", () => {
       });
     });
 
-    it("only the entry whose phase hides is hidden, the others in the same call are not", () => {
+    it("only closes the entry with an unknown override (N4)", () => {
       const other = entry("other", "always");
+      const unknown = entry("unknown-phase", "mentioned");
       const r = decide({
-        entries: [PUBLIC, other],
-        phases: [hideLater],
+        entries: [PUBLIC, other, unknown],
+        phases: [
+          hideLater,
+          phase("ph-unknown", unknown.id, "s2", {
+            contextModeOverride: "not-a-mode",
+          }),
+        ],
         sceneId: MISSING,
       });
-      expect([...r.hidden]).toEqual(["pub"]);
-      expect([...r.texts.keys()]).toEqual(["other"]);
+      expect([...r.hidden]).toEqual([unknown.id]);
+      expect([...r.texts.keys()]).toEqual(["pub", "other"]);
     });
 
-    it("is decided by the scene being absent from the index, in every resolution mode", () => {
+    it("closes unknown overrides for a missing scene in every resolution mode (N4)", () => {
       for (const mode of ["reading", "story", "auto"] as const) {
         const r = decide({
           entries: [PUBLIC],
-          phases: [hideLater],
+          phases: [{ ...hideLater, contextModeOverride: "not-a-mode" }],
           sceneId: MISSING,
           nodes: FULL_STORY,
           resolutionMode: resolved(mode),
@@ -413,36 +419,34 @@ describe("decideCodexAiVisibility", () => {
       }
     });
 
-    it("trims the scene id first: a padded id of a scene in the index is resolved, and a padded missing one is not", () => {
+    it("trims the scene id before testing the unknown-override rule (N4)", () => {
+      const unknown = { ...hideLater, contextModeOverride: "not-a-mode" };
       const inIndex = decide({
         entries: [PUBLIC],
-        phases: [hideLater],
+        phases: [unknown],
         sceneId: "  s1  ",
       });
       expect([...inIndex.hidden]).toEqual([]);
       const missing = decide({
         entries: [PUBLIC],
-        phases: [hideLater],
+        phases: [unknown],
         sceneId: "  nope  ",
       });
       expect([...missing.hidden]).toEqual(["pub"]);
     });
 
-    it("a phase whose anchor scene no longer exists (dangling) counts as a phase that hides", () => {
-      // The anchor scene is deleted, so the phase never applies; the entry is hidden when
-      // the scene cannot be resolved (which phases would apply is unknown), and, since
-      // DR-MP4-46, at a scene that is in the reading order too (the resolver skips the
-      // phase, so base alone must not be read as public). Before DR-MP4-46 "s1" was [].
+    it("keeps the entry visible even if the hidden Phase anchor is deleted (N4 and N5)", () => {
       const dangling = phase("ph-dangling", "pub", "deleted-scene", {
         contextModeOverride: "hidden",
       });
       for (const sceneId of [MISSING, null, "s1"]) {
         const r = decide({ entries: [PUBLIC], phases: [dangling], sceneId });
-        expect([...r.hidden], String(sceneId)).toEqual(["pub"]);
+        expect(r.hidden.size, String(sceneId)).toBe(0);
+        expect(r.texts.get("pub")?.summary).toBe(PUBLIC.summary);
       }
     });
 
-    it("a scene that is in the index is unchanged: the phases are resolved as before", () => {
+    it("at scenes in the index, a hidden Phase is skipped and a public Phase can release (N1)", () => {
       const before = decide({
         entries: [PUBLIC],
         phases: [hideLater],
@@ -454,7 +458,7 @@ describe("decideCodexAiVisibility", () => {
         phases: [hideLater],
         sceneId: "s2",
       });
-      expect([...after.hidden]).toEqual(["pub"]);
+      expect(after.hidden.size).toBe(0);
       const released = decide({
         entries: [HIDDEN],
         phases: [
@@ -466,10 +470,10 @@ describe("decideCodexAiVisibility", () => {
       expect(released.released).toEqual([HIDDEN]);
     });
 
-    it("an empty reading order (index just reset) with a scene id is the unresolved case", () => {
+    it("an empty reading order with a scene id closes an unknown override (N4)", () => {
       const r = decide({
         entries: [PUBLIC],
-        phases: [hideLater],
+        phases: [{ ...hideLater, contextModeOverride: "not-a-mode" }],
         sceneId: "s2",
         nodes: [],
       });
@@ -495,9 +499,9 @@ describe("decideCodexAiVisibility", () => {
         contextModeOverride: "hidden",
       });
 
-    it("hides every kind of entry that a phase hides, and only those", () => {
+    it("keeps public bases with hidden Phases visible and closes hidden or unknown bases (N4)", () => {
       const entries = [
-        entry("pub-phase-hide", "mentioned"), // base public x phase hidden -> hidden (changed by Q1)
+        entry("pub-phase-hide", "mentioned"), // base public x phase hidden -> public (N4)
         entry("hid-phase-hide", "hidden"), // base hidden x phase hidden -> hidden (as before)
         entry("hid-phase-pub", "hidden"), // base hidden x phase public -> hidden (as before)
         entry("pub-no-phase", "mentioned"), // no phase -> public (as before)
@@ -523,10 +527,10 @@ describe("decideCodexAiVisibility", () => {
           "hid-phase-hide",
           "hid-phase-pub",
           "odd-phase-pub",
-          "pub-phase-hide",
         ]);
         expect([...r.texts.keys()].sort(), String(sceneId)).toEqual([
           "pub-no-phase",
+          "pub-phase-hide",
           "pub-phase-pub",
         ]);
         expect(r.released, String(sceneId)).toEqual([]);
@@ -549,7 +553,7 @@ describe("decideCodexAiVisibility", () => {
       });
     });
 
-    it("is the same in every resolution mode and for an empty reading order", () => {
+    it("keeps a public base with a hidden Phase in every mode and for an empty index (N4)", () => {
       for (const mode of ["reading", "story", "auto"] as const) {
         for (const nodes of [FULL_STORY, NO_STORY, []]) {
           const r = decide({
@@ -559,7 +563,7 @@ describe("decideCodexAiVisibility", () => {
             nodes,
             resolutionMode: resolved(mode),
           });
-          expect([...r.hidden], mode).toEqual(["pub"]);
+          expect(r.hidden.size, mode).toBe(0);
         }
       }
     });
@@ -580,7 +584,7 @@ describe("decideCodexAiVisibility", () => {
     });
   });
 
-  it("an entry with several phases is resolved with all of them (the order is the resolver's)", () => {
+  it("a later hidden Phase preserves the release from an earlier public Phase (N1)", () => {
     const phases = [
       phase("ph-2", "hid", "s2", { contextModeOverride: "hidden" }),
       phase("ph-1", "hid", "s1", { contextModeOverride: "mentioned" }),
@@ -590,13 +594,13 @@ describe("decideCodexAiVisibility", () => {
     ]).toEqual([]);
     expect([
       ...decide({ entries: [HIDDEN], phases, sceneId: "s2" }).hidden,
-    ]).toEqual(["hid"]);
+    ]).toEqual([]);
   });
 
-  it("the tie of two phases at one scene and one time is broken by id, so the later id wins", () => {
+  it("breaks same-scene and same-time ties by id with an unknown override (N3)", () => {
     // The same created_at and the same anchor: ordered by id with localeCompare (K-4).
     const phases = [
-      phase("ph-b", "hid", "s1", { contextModeOverride: "hidden" }),
+      phase("ph-b", "hid", "s1", { contextModeOverride: "not-a-mode" }),
       phase("ph-a", "hid", "s1", { contextModeOverride: "mentioned" }),
     ];
     expect([
@@ -604,7 +608,7 @@ describe("decideCodexAiVisibility", () => {
     ]).toEqual(["hid"]);
     const reversed = [
       phase("ph-b", "hid", "s1", { contextModeOverride: "mentioned" }),
-      phase("ph-a", "hid", "s1", { contextModeOverride: "hidden" }),
+      phase("ph-a", "hid", "s1", { contextModeOverride: "not-a-mode" }),
     ];
     expect([
       ...decide({ entries: [HIDDEN], phases: reversed, sceneId: "s1" }).hidden,
@@ -652,7 +656,8 @@ describe("listEntryIdsClosedWhenSceneUnresolvable (the rule chat's context share
     phase("p-a", "multi", "s1", { contextModeOverride: "mentioned" }),
     phase("p-b", "multi", "s3", { contextModeOverride: "hidden" }),
   ];
-  const CLOSED = ["hide", "odd-mode", "dangling", "null-anchor", "multi"];
+  // N4: only an unknown override closes the entry at an unresolvable scene.
+  const CLOSED = ["odd-mode"];
   const closed = (anchor: TemporalAnchor, rows = KINDS) =>
     [
       ...listEntryIdsClosedWhenSceneUnresolvable({
@@ -662,7 +667,7 @@ describe("listEntryIdsClosedWhenSceneUnresolvable (the rule chat's context share
       }),
     ].sort();
 
-  it("names the entries one of whose Phases hides them (hidden, an unknown mode, a dangling or null anchor) when the anchor is base", () => {
+  it("names only entries with an unknown override when the anchor is base (N4)", () => {
     expect(closed({ kind: "base" })).toEqual([...CLOSED].sort());
   });
 
@@ -694,9 +699,9 @@ describe("listEntryIdsClosedWhenSceneUnresolvable (the rule chat's context share
     expect([...ids].sort()).toEqual([...CLOSED].sort());
   });
 
-  it("does not name an entry with no Phase, only visible or text-only Phases, or only suppress and always", () => {
+  it("leaves known overrides and text-only Phases out of the closure set (N4)", () => {
     const names = closed({ kind: "base" });
-    for (const id of ["pub-phase", "suppress", "always", "text-only"]) {
+    for (const id of ["pub-phase", "suppress", "always", "text-only", "hide"]) {
       expect(names).not.toContain(id);
     }
   });
@@ -777,7 +782,7 @@ describe("closeResolvedCodexForUnresolvableScene", () => {
 // for every anchor, so base alone would be read as public. The AI visibility closes such an
 // entry (fail closed, over-hiding on purpose: where the Phase would have applied cannot be told).
 // Before DR-MP4-46 the first test below expected the entry to stay public (the known hole).
-describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
+describe("a Phase that lost its anchor (DR-MP4-46 / N5)", () => {
   const folderArchived = {
     ...scene("f-arch", "a8"),
     nodeType: "folder" as const,
@@ -792,6 +797,7 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
   ];
   const index = buildSceneTimeIndex(NODES);
   const hide = { contextModeOverride: "hidden" } as const;
+  const unknown = { contextModeOverride: "not-a-mode" } as const;
   const ORPHANS: Array<[string, CodexEntryPhase]> = [
     ["anchor is null", phase("ph-null", "pub", null, hide)],
     ["anchor scene is deleted", phase("ph-gone", "pub", "deleted-scene", hide)],
@@ -801,10 +807,7 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
       phase("ph-under", "pub", "s-under", hide),
     ],
     ["anchor is a note", phase("ph-note", "pub", "n-note", hide)],
-    [
-      "an unknown mode",
-      phase("ph-odd", "pub", null, { contextModeOverride: "not-a-mode" }),
-    ],
+    ["an unknown mode", phase("ph-odd", "pub", null, unknown)],
   ];
   const MODES = ["reading", "story", "auto"] as const;
   const byEntry = (rows: CodexEntryPhase[]) => {
@@ -816,8 +819,9 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
   };
 
   it.each(ORPHANS)(
-    "%s: the entry is hidden at every scene the reading order has, in every resolution mode",
+    "%s: only unknown overrides close the entry, at every readable scene and in every mode (N5)",
     (_label, orphan) => {
+      const closed = orphan.contextModeOverride === unknown.contextModeOverride;
       for (const mode of MODES) {
         for (const sceneId of ["s1", "s2", "s3"]) {
           const r = decide({
@@ -827,15 +831,17 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
             nodes: NODES,
             resolutionMode: resolved(mode),
           });
-          expect([...r.hidden], `${mode} ${sceneId}`).toEqual(["pub"]);
-          expect(r.texts.size, `${mode} ${sceneId}`).toBe(0);
+          expect([...r.hidden], `${mode} ${sceneId}`).toEqual(
+            closed ? ["pub"] : [],
+          );
+          expect(r.texts.size, `${mode} ${sceneId}`).toBe(closed ? 0 : 1);
           expect(r.released, `${mode} ${sceneId}`).toEqual([]);
         }
       }
     },
   );
 
-  it("closes an entry that has an orphaned hiding Phase and a placeable public Phase too (over-hide, fixed as the rule)", () => {
+  it("keeps a public entry visible with an orphaned hidden Phase and a placeable public Phase (N5)", () => {
     const r = decide({
       entries: [PUBLIC],
       phases: [
@@ -845,7 +851,8 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
       sceneId: "s3",
       nodes: NODES,
     });
-    expect([...r.hidden]).toEqual(["pub"]);
+    expect(r.hidden.size).toBe(0);
+    expect(r.texts.get("pub")?.mode).toBe("always");
   });
 
   it("does not close an entry whose hiding Phases all have a placeable anchor (the resolver applies them), nor one whose orphaned Phase does not hide", () => {
@@ -879,7 +886,7 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
     }
   });
 
-  it("keeps a base-hidden entry hidden when an orphaned hiding Phase and a placeable Phase would release it (nothing is released)", () => {
+  it("releases a base-hidden entry despite an orphaned hidden Phase (N5)", () => {
     const r = decide({
       entries: [HIDDEN],
       phases: [
@@ -889,19 +896,20 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
       sceneId: "s2",
       nodes: NODES,
     });
-    expect([...r.hidden]).toEqual(["hid"]);
-    expect(r.released).toEqual([]);
-    expect(r.texts.size).toBe(0);
+    expect(r.hidden.size).toBe(0);
+    expect(r.released).toEqual([HIDDEN]);
+    expect(r.texts.get("hid")?.mode).toBe("mentioned");
   });
 
-  it("an empty reading order (the index was just reset) closes the entry for any scene id (also by DR-MP4-41)", () => {
+  it("an empty reading order skips a hidden Phase without closing the public base (N5)", () => {
     const r = decide({
       entries: [PUBLIC],
       phases: [phase("ph-gone", "pub", "s2", hide)],
       sceneId: "s1",
       nodes: [],
     });
-    expect([...r.hidden]).toEqual(["pub"]);
+    expect(r.hidden.size).toBe(0);
+    expect(r.texts.get("pub")?.mode).toBe(PUBLIC.contextMode);
   });
 
   it("an unresolved resolution state hides everything, as before", () => {
@@ -978,8 +986,8 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
     });
   });
 
-  describe("no hiding Phase is dropped silently", () => {
-    it("whenever decide does not hide an entry, none of its hiding Phases is in skippedPhaseIds (a new reason for the resolver to skip must reach the rule)", () => {
+  describe("unknown-override closure", () => {
+    it("an unknown override in skippedPhaseIds closes the entry (N5)", () => {
       const phases = [
         ...ORPHANS.map(([, p]) => p).map((p, i) => ({
           ...p,
@@ -1012,13 +1020,14 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
           );
           for (const p of phases) {
             if (decision.hidden.has(p.entryId)) continue;
-            const hides =
+            const unknownOverride =
               p.contextModeOverride !== null &&
+              p.contextModeOverride !== "hidden" &&
               p.contextModeOverride !== "mentioned" &&
               p.contextModeOverride !== "always" &&
               p.contextModeOverride !== "suppress";
             expect(
-              hides && skipped.has(p.id),
+              unknownOverride && skipped.has(p.id),
               `${mode} ${sceneId} ${p.id}`,
             ).toBe(false);
           }
@@ -1033,6 +1042,8 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
       phase("a-gone", "gone-hide", "deleted-scene", hide),
       phase("a-arch", "arch-hide", "s-arch", hide),
       phase("a-odd", "odd-mode", null, { contextModeOverride: "not-a-mode" }),
+      phase("a-odd-gone", "odd-gone", "deleted-scene", unknown),
+      phase("a-odd-live", "odd-live", "s2", unknown),
       phase("a-sup", "suppress", null, { contextModeOverride: "suppress" }),
       phase("a-men", "mentioned", "deleted-scene", {
         contextModeOverride: "mentioned",
@@ -1051,13 +1062,11 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
         }),
       ].sort();
 
-    it("names the entries with a hiding Phase (hidden or an unknown mode) whose anchor is null or not in the reading order", () => {
-      expect(named()).toEqual(
-        ["arch-hide", "gone-hide", "multi", "null-hide", "odd-mode"].sort(),
-      );
+    it("names only unknown overrides with a null or missing anchor (N5)", () => {
+      expect(named()).toEqual(["odd-gone", "odd-mode"]);
     });
 
-    it("does not name suppress, mentioned, always, text-only or a placeable hiding Phase", () => {
+    it("leaves out known overrides, text-only Phases and placeable unknown overrides (N5)", () => {
       const names = named();
       for (const id of [
         "suppress",
@@ -1065,22 +1074,19 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
         "always",
         "text-only",
         "placeable",
+        "null-hide",
+        "odd-live",
       ]) {
         expect(names).not.toContain(id);
       }
     });
 
-    it("does not depend on any anchor or scene: an empty reading order names every entry with a hiding Phase", () => {
-      expect(named(buildSceneTimeIndex([]))).toEqual(
-        [
-          "arch-hide",
-          "gone-hide",
-          "multi",
-          "null-hide",
-          "odd-mode",
-          "placeable",
-        ].sort(),
-      );
+    it("an empty reading order names every entry with an unknown override (N5)", () => {
+      expect(named(buildSceneTimeIndex([]))).toEqual([
+        "odd-gone",
+        "odd-live",
+        "odd-mode",
+      ]);
     });
 
     it("names nothing for no Phases and for an entry with an empty list", () => {
@@ -1101,7 +1107,7 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
       ["a placeable scene", "s2", false],
     ];
     const modes: [string, string | null, boolean][] = [
-      ["hidden", "hidden", true],
+      ["hidden", "hidden", false], // N5: a hidden Phase is skipped.
       ["an unknown mode", "not-a-mode", true],
       ["suppress", "suppress", false],
       ["mentioned", "mentioned", false],
@@ -1131,12 +1137,12 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
       }
     }
 
-    it("keeps the Phases' order and tells the two causes apart", () => {
+    it("keeps unknown-override Phases in order and reports both anchor causes (N5)", () => {
       const out = listOrphanedHidingPhases(
         [
-          phase("b", "e", "deleted-scene", { contextModeOverride: "hidden" }),
-          phase("ok", "e", "s1", { contextModeOverride: "hidden" }),
-          phase("a", "e", null, { contextModeOverride: "hidden", label: "L" }),
+          phase("b", "e", "deleted-scene", unknown),
+          phase("ok", "e", "s1", unknown),
+          phase("a", "e", null, { ...unknown, label: "L" }),
         ],
         index,
       );
@@ -1170,37 +1176,40 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
 
   describe("isEntryClosedByOrphanedHidingPhase", () => {
     const sets: Array<[string, CodexEntryPhase[]]> = [
-      ["only an orphaned hiding Phase", [phase("o", "e", null, hide)]],
       [
-        "orphaned hiding + a placeable always",
+        "only an orphaned hidden Phase is skipped (N5)",
+        [phase("o", "e", null, hide)],
+      ],
+      [
+        "orphaned hidden is skipped with a placeable always (N5)",
         [
           phase("o", "e", null, hide),
           phase("a", "e", "s2", { contextModeOverride: "always" }),
         ],
       ],
       [
-        "orphaned hiding + placeable mentioned and suppress",
+        "orphaned unknown + placeable mentioned and suppress (N5)",
         [
-          phase("o", "e", "deleted-scene", hide),
+          phase("o", "e", "deleted-scene", unknown),
           phase("m", "e", "s1", { contextModeOverride: "mentioned" }),
           phase("s", "e", "s3", { contextModeOverride: "suppress" }),
         ],
       ],
       [
-        "orphaned hiding + a placeable hiding Phase",
-        [phase("o", "e", null, hide), phase("h", "e", "s2", hide)],
+        "orphaned unknown + a placeable hidden Phase (N5)",
+        [phase("o", "e", null, unknown), phase("h", "e", "s2", hide)],
       ],
       [
-        "orphaned hiding + a placeable text-only Phase",
+        "orphaned unknown + a placeable text-only Phase (N5)",
         [
-          phase("o", "e", null, hide),
+          phase("o", "e", null, unknown),
           phase("t", "e", "s1", { summaryOverride: "x" }),
         ],
       ],
       [
-        "orphaned hiding + an always Phase that is itself orphaned",
+        "orphaned unknown + an always Phase that is itself orphaned (N5)",
         [
-          phase("o", "e", null, hide),
+          phase("o", "e", null, unknown),
           phase("a", "e", "gone", { contextModeOverride: "always" }),
         ],
       ],
@@ -1256,9 +1265,9 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
       }
     }
 
-    it("a hidden base with a placeable public Phase and an orphaned hiding Phase is closed by the orphan rule", () => {
+    it("an orphaned unknown override blocks a public Phase from releasing a hidden base (N5)", () => {
       const phases = [
-        phase("o", "e", null, hide),
+        phase("o", "e", null, unknown),
         phase("a", "e", "s2", { contextModeOverride: "always" }),
       ];
       expect(
@@ -1282,9 +1291,10 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
 
   describe("listEntryIdsClosedForAi", () => {
     const rows: CodexEntryPhase[] = [
-      phase("p-ok", "placeable", "s2", hide),
-      phase("p-gone", "orphaned", "deleted-scene", hide),
-      phase("p-null", "null-anchor", null, hide),
+      phase("p-ok", "placeable", "s2", unknown),
+      phase("p-gone", "orphaned", "deleted-scene", unknown),
+      phase("p-null", "null-anchor", null, unknown),
+      phase("p-hidden", "orphan-hidden", null, hide),
       phase("p-pub", "orphan-public", null, {
         contextModeOverride: "mentioned",
       }),
@@ -1298,14 +1308,14 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
         }),
       ].sort();
 
-    it("is the union of the two rules: base and a scene the reading order lacks close every entry with a hiding Phase", () => {
+    it("combines both rules: an unresolvable scene closes all unknown overrides (N4 and N5)", () => {
       const all = ["null-anchor", "orphaned", "placeable"];
       expect(closed({ kind: "base" })).toEqual(all);
       expect(closed({ kind: "scene", sceneId: "no-such-scene" })).toEqual(all);
       expect(closed({ kind: "scene", sceneId: "n-note" })).toEqual(all);
     });
 
-    it("closes only the entries whose hiding Phase lost its anchor while the scene can be resolved", () => {
+    it("closes only orphaned unknown overrides when the scene can be resolved (N5)", () => {
       expect(closed({ kind: "scene", sceneId: "s1" })).toEqual([
         "null-anchor",
         "orphaned",
@@ -1316,7 +1326,7 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
       ]);
     });
 
-    it("closes them for latest (the codex scope) and for a Phase preview too (Q-G1)", () => {
+    it("closes orphaned unknown overrides for latest and for a Phase preview (N5)", () => {
       expect(closed({ kind: "latest" })).toEqual(["null-anchor", "orphaned"]);
       expect(closed({ kind: "phase", phaseId: "p-ok" })).toEqual([
         "null-anchor",
@@ -1344,8 +1354,7 @@ describe("a hiding Phase that lost its anchor (DR-MP4-46)", () => {
           phasesByEntry: byEntry(KIND_ROWS),
         });
         if (sceneId === "s2" || sceneId === "s3") {
-          // The placeable Phases (hide at s2, odd-mode at s2, hide at s3) apply here and hide
-          // more than the rule closes; what the rule closes is always hidden.
+          // The placeable unknown override applies here and adds a closed entry.
           for (const id of named)
             expect(decision.hidden.has(id), id).toBe(true);
         } else {
