@@ -180,7 +180,8 @@ export function createCloseQuiescenceController(
       event.preventDefault();
       if (inFlight || confirming || options.hasImmediateVeto()) return;
       const decision = (
-        options.confirmClose ?? (() => confirmStopActiveTurn("close"))
+        options.confirmClose ??
+        (() => confirmStopActiveTurn("close", "window_close"))
       )();
       if (decision === true) {
         start();

@@ -1,5 +1,8 @@
 import { create } from "zustand";
-import { getActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
+import {
+  getActiveTurnStopper,
+  type ChatStopCause,
+} from "@/lib/activeTurnStopRegistry";
 
 export type ChatStopConfirmKind = "close" | "switch";
 
@@ -20,6 +23,7 @@ let pending: Promise<boolean> | null = null;
  */
 export function confirmStopActiveTurn(
   kind: ChatStopConfirmKind,
+  cause?: ChatStopCause,
 ): true | Promise<boolean> {
   // 確認が出ている間は、応答が自然に終わっていても、その確認の扱いに従う。
   if (!pending && !getActiveTurnStopper()?.isActive()) return true;
@@ -36,7 +40,7 @@ export function confirmStopActiveTurn(
           useChatStopConfirmStore.setState({ request: null });
           pending = null;
           const stopper = getActiveTurnStopper();
-          if (ok && stopper?.isActive()) stopper.stop();
+          if (ok && stopper?.isActive()) stopper.stop(cause);
           resolve(ok);
         },
       },
