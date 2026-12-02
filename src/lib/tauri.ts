@@ -229,7 +229,7 @@ function normalizeIpcFailure(command: string, error: unknown): unknown {
 }
 
 /**
- * Caller-side timeout is safe only for commands verified to be read-only.
+ * Caller-side timeouts default to commands verified to be read-only.
  * Mutating and unknown commands await their actual native result because a
  * timeout cannot cancel native work and retrying an unknown outcome can
  * duplicate a write or publish the wrong workspace authority.
@@ -617,10 +617,14 @@ function enqueueCommand<T>(
       : run;
     return enqueueIpc(cmd, dispatch, timeoutMs, category, pair);
   }
+  if (AGENT_RUN_NOTIFY_ENABLED && cmd === AGENT_RUN_NOTIFY_COMMAND) {
+    // This idempotent mutation can ignore late replies. Give main's 5 s
+    // deadline time to settle before releasing the caller and drain at 10 s.
+    return enqueueTrackedMutationIpc(cmd, run, IPC_TIMEOUT_MS);
+  }
   if (
     cmd === "mastra_agent_turn_answer" ||
-    cmd === "mastra_agent_turn_cancel" ||
-    (AGENT_RUN_NOTIFY_ENABLED && cmd === AGENT_RUN_NOTIFY_COMMAND)
+    cmd === "mastra_agent_turn_cancel"
   ) {
     return enqueueTrackedMutationIpc(cmd, run);
   }

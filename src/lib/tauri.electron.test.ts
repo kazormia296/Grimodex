@@ -3,7 +3,7 @@
  * Electron 分岐（設計書 §3.4 / §5.2、Phase 2 S5）:
  * ① isTauri → isElectron → browser-mock のディスパッチ順
  * ② envelope 解封が typed error になりつつ旧文字列表示を保つこと
- * ③ read-only allowlist だけに caller timeout が適用されること
+ * ③ read-only allowlist と AgentRun 通知に caller timeout が適用されること
  * ④ listen / emit のブリッジ写像
  */
 import { readFileSync } from "node:fs";
@@ -430,7 +430,7 @@ describe("caller timeout policy（electron 分岐）", () => {
     expect(drained).toBe(true);
   });
 
-  it("AgentRun notify bypasses full queue slots and remains in the mutation drain without caller timeout", async () => {
+  it("AgentRun notify bypasses full queue slots and releases the mutation drain at 10 seconds", async () => {
     vi.useFakeTimers();
     vi.doMock("@/application/chat/agentRunNotifyAvailability", () => ({
       AGENT_RUN_NOTIFY_ENABLED: true,
@@ -438,6 +438,7 @@ describe("caller timeout policy（electron 分岐）", () => {
     const { AGENT_RUN_NOTIFY_COMMAND } =
       await import("@/../electron/shared/agentRunLifecycleWire");
     const { invoke } = await import("./tauri");
+    const { notifyAgentRun } = await import("./agentRunNotifyApi");
     const { flushQuiescenceProviderStage } =
       await import("./quiescenceProviders");
     let finishBusy!: () => void;
@@ -464,11 +465,8 @@ describe("caller timeout policy（electron 分岐）", () => {
       projectId: "project",
       expectedWorkspacePath: "/workspace",
       word: "author_stop",
-    };
-    const notify = invoke(AGENT_RUN_NOTIFY_COMMAND, request).then(
-      settled,
-      settled,
-    );
+    } as const;
+    const notify = notifyAgentRun(request).then(settled);
     try {
       await vi.advanceTimersByTimeAsync(0);
       expect(bridge.invoke).toHaveBeenLastCalledWith(
@@ -479,16 +477,21 @@ describe("caller timeout policy（electron 分岐）", () => {
       finishBusy();
       await Promise.all(busy);
       const drained = vi.fn();
-      const drain =
-        flushQuiescenceProviderStage("ipc-actual-tasks").then(drained);
-      await vi.advanceTimersByTimeAsync(600_000);
+      const drain = flushQuiescenceProviderStage("ipc-actual-tasks").then(
+        drained,
+        drained,
+      );
+      await vi.advanceTimersByTimeAsync(9_999);
       expect(drained).not.toHaveBeenCalled();
       expect(settled).not.toHaveBeenCalled();
-      finishNotify();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledWith("error");
+      expect(drained).toHaveBeenCalledExactlyOnceWith(undefined);
       await notify;
       await drain;
-      expect(settled).toHaveBeenCalledWith({ status: "recorded" });
-      expect(drained).toHaveBeenCalledOnce();
+      finishNotify();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toHaveBeenCalledExactlyOnceWith("error");
     } finally {
       finishBusy();
       finishNotify();
@@ -497,6 +500,42 @@ describe("caller timeout policy（electron 分岐）", () => {
       vi.doUnmock("@/application/chat/agentRunNotifyAvailability");
     }
   });
+
+  it.each(["mastra_agent_turn_answer", "mastra_agent_turn_cancel"] as const)(
+    "%s keeps waiting for the bridge past the notification timeout",
+    async (command) => {
+      vi.useFakeTimers();
+      let finish!: () => void;
+      const reply = new Promise((resolve) => {
+        finish = () => resolve({ ok: true, value: "reply" });
+      });
+      const bridge = installBridge({ invoke: vi.fn(() => reply) });
+      const { invokeMastraAgentTurnControl } = await import("./tauri");
+      const { flushQuiescenceProviderStage } =
+        await import("./quiescenceProviders");
+      const settled = vi.fn();
+      const drained = vi.fn();
+      const result = invokeMastraAgentTurnControl(command).then(
+        settled,
+        settled,
+      );
+      const drain = flushQuiescenceProviderStage("ipc-actual-tasks").then(
+        drained,
+        drained,
+      );
+      try {
+        await vi.advanceTimersByTimeAsync(600_000);
+        expect(bridge.invoke).toHaveBeenCalledOnce();
+        expect(settled).not.toHaveBeenCalled();
+        expect(drained).not.toHaveBeenCalled();
+      } finally {
+        finish();
+        await Promise.all([result, drain]);
+      }
+      expect(settled).toHaveBeenCalledExactlyOnceWith("reply");
+      expect(drained).toHaveBeenCalledExactlyOnceWith(undefined);
+    },
+  );
 
   it("AgentRun wrapper keeps IPC closed under the production flag", async () => {
     const bridge = installBridge();

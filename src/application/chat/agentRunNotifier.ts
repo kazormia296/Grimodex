@@ -28,6 +28,7 @@ type TerminalFields = {
 
 // 暫定の待ち上限。開始・保存に見える遅延を測ってから確定する。
 const DEFAULT_WAIT_MS = { start: 2_000, terminal: 3_000 } as const;
+const TERMINAL_RETRY_TTL_MS = 5 * 60_000;
 
 type Deps = {
   enabled: boolean;
@@ -44,9 +45,16 @@ export type TurnNotifier = {
   closed(word: AgentRunStopWord): Promise<void>;
 };
 
+type PendingTerminal = {
+  expiresAt: number;
+  claimed: boolean;
+  retry(): Promise<void>;
+};
+
 type Session = {
   tail?: Promise<void>;
-  retries: Set<() => Promise<void>>;
+  startTail?: Promise<void>;
+  terminals: Set<PendingTerminal>;
 };
 
 const noop = async () => {};
@@ -76,6 +84,26 @@ export function createAgentRunNotifier({
 }: Deps) {
   const sessions = new Map<string, Session>();
 
+  function forgetIdleSession(id: string, session: Session) {
+    if (
+      !session.tail &&
+      session.terminals.size === 0 &&
+      sessions.get(id) === session
+    ) {
+      sessions.delete(id);
+    }
+  }
+
+  function expireTerminals() {
+    const now = Date.now();
+    for (const [id, session] of sessions) {
+      for (const terminal of session.terminals) {
+        if (terminal.expiresAt <= now) session.terminals.delete(terminal);
+      }
+      forgetIdleSession(id, session);
+    }
+  }
+
   async function send(
     request: AgentRunNotifyRequest,
   ): Promise<Status | undefined> {
@@ -98,6 +126,7 @@ export function createAgentRunNotifier({
           closed: noop,
         };
       }
+      expireTerminals();
 
       const {
         operationId,
@@ -116,46 +145,51 @@ export function createAgentRunNotifier({
       let stopped = false;
       let turnTail: Promise<void> | undefined;
 
-      function forgetIdleSession(session: Session) {
-        if (
-          !session.tail &&
-          session.retries.size === 0 &&
-          sessions.get(chatSessionId) === session
-        ) {
-          sessions.delete(chatSessionId);
-        }
-      }
-
-      function queue<T>(event: Event, run: (session: Session) => Promise<T>) {
+      function getSession() {
         const session = sessions.get(chatSessionId) ?? {
-          retries: new Set<() => Promise<void>>(),
+          terminals: new Set<PendingTerminal>(),
         };
         sessions.set(chatSessionId, session);
+        return session;
+      }
+
+      function queue<T>(session: Session, event: Event, run: () => Promise<T>) {
         const previous = session.tail;
+        const previousStart = session.startTail;
         const previousForTurn = turnTail;
+        const beforeStart = event === "start" ? [...session.terminals] : [];
         const task = Promise.resolve()
           .then(async () => {
             if (event === "start") {
-              if (previous) await waitFor(previous, waitMs.start);
-              for (const retry of [...session.retries]) {
-                if (session.retries.delete(retry)) await retry();
+              await previousStart;
+              if (previous && previous !== previousStart) {
+                await waitFor(previous, waitMs.start);
               }
+              const retained = beforeStart.filter((terminal) =>
+                session.terminals.has(terminal),
+              );
+              // Claim queued terminals before awaiting a retry so their initial queue jobs cannot overtake it.
+              for (const terminal of retained) terminal.claimed = true;
+              for (const terminal of retained) await terminal.retry();
             } else {
               await previous;
               if (previousForTurn !== previous) await previousForTurn;
             }
-            return run(session);
+            return run();
           })
           .catch(() => undefined);
         const tail = task.then(() => {
+          if (session.startTail === tail) session.startTail = undefined;
           if (session.tail === tail) session.tail = undefined;
-          forgetIdleSession(session);
+          forgetIdleSession(chatSessionId, session);
         });
         session.tail = turnTail = tail;
+        if (event === "start") session.startTail = tail;
         return task;
       }
 
       function terminal(fields: TerminalFields): Promise<void> {
+        expireTerminals();
         const { event } = fields;
         if (
           !calls.start ||
@@ -164,42 +198,54 @@ export function createAgentRunNotifier({
         ) {
           return noop();
         }
-        const request = { ...scope, ...fields };
-        return (calls[event] ??= waitFor(
-          queue(event, async (session) => {
-            await calls.start;
-            if (stopped || (event === "finalized" && !finalizingSent)) return;
-            const parsed = parseAgentRunNotifyRequest(request);
-            if (!parsed.ok) return;
+        if (calls[event]) return calls[event];
+        const parsed = parseAgentRunNotifyRequest({ ...scope, ...fields });
+        if (!parsed.ok) return (calls[event] = noop());
 
-            async function transmit(ms: number, value: AgentRunNotifyRequest) {
-              const actual = send(value).then((status) => {
-                if (status !== undefined) session.retries.delete(retry);
-                if (
-                  event === "finalizing" &&
-                  (status === "interrupted" || status === "unrecorded")
-                ) {
-                  stopped = true;
-                }
-                forgetIdleSession(session);
-              });
-              await waitFor(actual, ms);
+        const session = getSession();
+        const request = parsed.value;
+        let sent = false;
+        const pending: PendingTerminal = {
+          expiresAt: Date.now() + TERMINAL_RETRY_TTL_MS,
+          claimed: false,
+          retry: () => transmit(true),
+        };
+
+        async function transmit(replay: boolean) {
+          await calls.start;
+          if (replay ? !session.terminals.has(pending) : pending.claimed)
+            return;
+          if (stopped || (event === "finalized" && !finalizingSent)) {
+            session.terminals.delete(pending);
+            return;
+          }
+          const first = !sent;
+          sent = true;
+          if (event === "finalizing") finalizingSent = true;
+          const actual = send(request).then((status) => {
+            if (status !== undefined) session.terminals.delete(pending);
+            if (
+              first &&
+              event === "finalizing" &&
+              (status === "interrupted" || status === "unrecorded")
+            ) {
+              stopped = true;
             }
+            forgetIdleSession(chatSessionId, session);
+          });
+          await waitFor(actual, replay ? waitMs.start : waitMs.terminal);
+        }
 
-            const retry = () =>
-              stopped ? noop() : transmit(waitMs.start, parsed.value);
-
-            // Keep an in-flight terminal eligible if the next start exhausts its wait.
-            session.retries.add(retry);
-            if (event === "finalizing") finalizingSent = true;
-            await transmit(waitMs.terminal, parsed.value);
-          }),
+        session.terminals.add(pending);
+        return (calls[event] = waitFor(
+          queue(session, event, () => transmit(false)),
           waitMs.terminal,
         ).then(() => undefined));
       }
 
       return {
         start() {
+          expireTerminals();
           if (calls.start) return calls.start;
           try {
             scope = {
@@ -221,18 +267,19 @@ export function createAgentRunNotifier({
             ...(endpointId == null ? {} : { endpointId }),
           };
           return (calls.start = waitFor(
-            queue("start", async () => {
+            queue(getSession(), "start", async () => {
               const parsed = parseAgentRunNotifyRequest(request);
               if (!parsed.ok) {
                 stopped = true;
                 return;
               }
-              return waitFor(send(parsed.value), waitMs.start);
+              const status = await waitFor(send(parsed.value), waitMs.start);
+              if (status !== undefined && status !== "recorded") stopped = true;
+              return status;
             }),
             waitMs.start,
           ).then((status) => {
             startResult = status;
-            if (status !== undefined && status !== "recorded") stopped = true;
           }));
         },
         recorded: () => startResult === "recorded",
