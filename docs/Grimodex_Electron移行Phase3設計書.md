@@ -7,8 +7,8 @@
 - 積み先: ブランチ `codex/electron-migration-complete`
 
 > 2026-07-11 追記: §0〜5 は移行当時の段階計画を記録した履歴であり、
-> 「Tauriと並走する」という記述は現行運用ではない。現在のサポート対象は
-> Electronで、Tauri root shellはv1移行確認用のfrozen legacyである。
+> 当時は Electron への移行検証用に Tauri root shell を残した。
+> 2026-12-01 に root shell を撤去した。テストの移設先は §9 に記載する。
 
 ## 0. スコープ（TL;DR）
 
@@ -571,3 +571,20 @@ will-quit時のactive解除と旧Tauri `userData`互換も維持した。root Ta
 削除し、凍結legacy shellへは追加しない。5 IPCはPhase 5後の追加なので、本書のPhase 3完了と
 生成時点の静的Tauri inventory 145件は再集計しない。#328のChat Context Pipeline計画も、
 現役`grimodex-ai` / N-API / typed IPCを実装先とするElectron境界へ更新した。
+
+## 9. Tauri root shell の撤去（2026-12-01）
+
+`src-tauri/Cargo.toml` を共有 crates の仮想 workspace に切り替えた。
+撤去時点の shell には81件のテストがあり、現在の実行経路で次のように扱う。
+
+| 旧 shell の対象 | 件数 | 現行の検証先 |
+| --- | ---: | --- |
+| 外部マウントと Markdown 取り込み | 31 | Electron main の externalMount・externalMountFs と renderer の markdownFolderReader。Rust 専用の Windows 拡張パス変換は実装とともに撤去した。 |
+| Vivliostyle | 26 | Electron main の vivliostyle。引数、ファイル名、成果物、プレビュー・ビルドの終了を検証する。 |
+| CLI プロバイダー | 17 | Electron main の cliAdapters・cliAi。ストリームの解釈、モデル一覧、CLI の探索を検証する。 |
+| API キー不要のプロバイダー | 2 | N-API の post_effect_runtime で Ollama と CLI を検証する。 |
+| OpenRouter 実モデル評価 | 4 | `grimodex-post-effect` の `post_effect_live` 統合テスト。qualification から明示実行する。 |
+| timelapse の Tauri IPC 登録 | 1 | Tauri 登録テストは撤去。6コマンドの現行契約は Electron の ipcContract テストで検証する。 |
+
+リリース復旧時に既存タグと照合する `src-tauri/tauri.conf.json`、v1 更新署名鍵、
+インストーラー、userData、資格情報移行は引き続き利用する。

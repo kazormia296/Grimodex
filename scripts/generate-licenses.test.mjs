@@ -75,9 +75,12 @@ describe("third-party license generation", () => {
         "serde@1.0.0",
       ],
     );
-    assert.deepEqual(generator.CARGO_MANIFEST_RELATIVE_PATHS, [
-      "src-tauri/Cargo.toml",
-      "electron/native/grimodex-node/Cargo.toml",
+    assert.deepEqual(generator.CARGO_RELEASE_GRAPHS, [
+      { manifest: "src-tauri/Cargo.toml", features: "grimodex-mcp/licensing" },
+      {
+        manifest: "electron/native/grimodex-node/Cargo.toml",
+        features: "licensing,legacy-keyring-migration",
+      },
     ]);
   });
 
@@ -509,11 +512,19 @@ describe("third-party license generation", () => {
       assert.ok(!npmNames.has(excludedDependency), excludedDependency);
     }
 
-    for (const crate of ["napi", "napi-build", "napi-derive", "napi-sys"]) {
+    for (const crate of [
+      "napi",
+      "napi-build",
+      "napi-derive",
+      "napi-sys",
+      "keyring",
+      "dbus-secret-service",
+    ]) {
       const headings = markdown.match(
         new RegExp(`^### ${crate.replace("-", "\\-")} \\(`, "gm"),
       );
       assert.equal(headings?.length, 1, crate);
     }
+    assert.doesNotMatch(markdown, /^### tauri \(/m);
   });
 });

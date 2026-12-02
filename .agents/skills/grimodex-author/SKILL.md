@@ -22,7 +22,6 @@ AI の振る舞いを決める資産と、その requirement・consumer・評価
 - AI 経路・model role: `src/features/ai-verification/aiPathRegistry.ts`、`src/features/chat/modelRouting.ts`、`docs/AI経路検証.md`。verifier と実在する test reference
 - 品質要件・fixture・差分評価: `policies/quality/iron-laws.md`、`evals/quality-manifest.yaml`、`evals/impact-map.yaml`。requirement ID・failure class・ケース分離
 
-`src-tauri/capabilities/**` は凍結された Tauri v1 shell の設定で、現行 AI capability の正本ではない。
 一般アプリ機能は `implement-feature`、新規 IPC は `add-electron-command`、既存経路の境界再編は
 `refactor-cross-boundaries` を主フローにし、本スキルは AI behavior asset の部分だけを担当する。
 

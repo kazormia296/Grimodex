@@ -37,6 +37,3 @@ Electron IPC コマンド「$1」を追加する。次の境界を漏れなく�
    - `pnpm exec tsc -p electron/tsconfig.json --noEmit`
    - renderer を変更した場合は `pnpm test:node --run` と `pnpm exec tsc --noEmit`
    - Rust を変更した場合は対象 crate の `cargo test` / `cargo clippy`
-
-Tauri の `generate_handler!` や capabilities は更新しない。既存 Tauri v1 コードは
-凍結した移行元であり、新機能の実装先ではない。

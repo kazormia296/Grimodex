@@ -7,8 +7,7 @@ publish.workspace = true
 description = "Shared Grimodex write primitives (change_events, policy, undo-journal)"
 
 [dependencies]
-# Codex 名寄せマッチャの Aho-Corasick（Electron 移行 Phase 3 で src-tauri から
-# 抽出。src-tauri 本体と同バージョン表記に揃える）。
+# Codex 名寄せマッチャ用。
 aho-corasick = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

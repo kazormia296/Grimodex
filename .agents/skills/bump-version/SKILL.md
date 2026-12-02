@@ -21,9 +21,7 @@ electron-builder、`app.getVersion()`、v2 release workflow の tag gate は、�
 
 次は変更しない。
 
-- `src-tauri/Cargo.toml`
 - `src-tauri/tauri.conf.json`
-- `src-tauri/Cargo.lock` 内の `grimodex` version
 - shared Rust crate と N-API crate の `0.1.0`
 
 これらは凍結済み Tauri v1 の履歴・移行契約、またはアプリ版とは独立した crate version である。

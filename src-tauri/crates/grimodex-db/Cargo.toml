@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license-file.workspace = true
 publish.workspace = true
-description = "Grimodex workspace DB layer shared by the Electron N-API backend, MCP server, and frozen Tauri compatibility shell"
+description = "Grimodex workspace DB layer shared by the Electron N-API backend and MCP server"
 
 [dependencies]
 rusqlite = { version = "0.41", features = ["bundled", "hooks", "limits", "backup"] }

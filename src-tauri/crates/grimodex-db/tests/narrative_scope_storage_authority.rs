@@ -695,7 +695,6 @@ fn scan_roots(root: &Path) -> Vec<PathBuf> {
             roots.push(src);
         }
     }
-    roots.push(root.join("src-tauri/src"));
     roots.push(root.join("electron/native/grimodex-node/src"));
     for scan_root in &roots {
         assert!(scan_root.is_dir(), "missing scan root {scan_root:?}");

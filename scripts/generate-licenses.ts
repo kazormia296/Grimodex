@@ -478,9 +478,13 @@ interface CargoMetadata {
   workspace_members: string[];
 }
 
-export const CARGO_MANIFEST_RELATIVE_PATHS = [
-  "src-tauri/Cargo.toml",
-  "electron/native/grimodex-node/Cargo.toml",
+// Match the features enabled for the packaged MCP server and Electron addon.
+export const CARGO_RELEASE_GRAPHS = [
+  { manifest: "src-tauri/Cargo.toml", features: "grimodex-mcp/licensing" },
+  {
+    manifest: "electron/native/grimodex-node/Cargo.toml",
+    features: "licensing,legacy-keyring-migration",
+  },
 ] as const;
 
 /**
@@ -561,38 +565,29 @@ export function buildCargoLicenseEntries(
 }
 
 function gatherCargoLicenses(): LicenseEntry[] {
-  const metadataList: CargoMetadata[] = [];
-
-  for (const relativeManifestPath of CARGO_MANIFEST_RELATIVE_PATHS) {
-    const manifestPath = join(ROOT, relativeManifestPath);
-    if (!existsSync(manifestPath)) {
-      console.warn(
-        `Warning: ${relativeManifestPath} not found, skipping its Cargo licenses`,
-      );
-      continue;
-    }
-
-    try {
+  const metadataList = CARGO_RELEASE_GRAPHS.map(
+    ({ manifest, features }): CargoMetadata => {
       const metadataJson = execFileSync(
         "cargo",
-        ["metadata", "--format-version", "1", "--manifest-path", manifestPath],
+        [
+          "metadata",
+          "--locked",
+          "--format-version",
+          "1",
+          "--manifest-path",
+          join(ROOT, manifest),
+          "--features",
+          features,
+        ],
         {
           cwd: ROOT,
           encoding: "utf-8",
           maxBuffer: 50 * 1024 * 1024,
         },
       );
-      const metadata = JSON.parse(metadataJson) as Partial<CargoMetadata>;
-      metadataList.push({
-        packages: metadata.packages ?? [],
-        workspace_members: metadata.workspace_members ?? [],
-      });
-    } catch {
-      console.warn(
-        `Warning: cargo metadata failed for ${relativeManifestPath}, skipping its Cargo licenses`,
-      );
-    }
-  }
+      return JSON.parse(metadataJson) as CargoMetadata;
+    },
+  );
 
   return buildCargoLicenseEntries(metadataList);
 }
@@ -1009,7 +1004,7 @@ function gatherAssetLicenses(): LicenseEntry[] {
     {
       // Semantic Search 用の日本語テキスト埋め込みモデル。int8 ONNX は同梱せず、
       // 初回利用時に app_data へオンデマンド DL する (GitHub Release
-      // semantic-models-v1 から取得。src-tauri/src/semantic/spec.rs の
+      // semantic-models-v1 から取得。grimodex-semantic/src/spec.rs の
       // artifact_url/sha256 で pin)。我々が再配布する以上ライセンス収録が必要。
       // Authors: Hayato Tsukagoshi and Ryohei Sasano (arXiv:2409.07737)。
       name: "Ruri v3 (cl-nagoya/ruri-v3-30m, Japanese text embedding model, embedded as ONNX for semantic search)",
@@ -1152,7 +1147,7 @@ export function gatherReferenceImplementations(): LicenseEntry[] {
     },
     {
       // AI のべりすと API クライアントの仕様 (エンドポイント、リクエスト/レスポンス
-      // フォーマット、認証ヘッダ等) を src-tauri/src/ai.rs の send_chat_ainoverist
+      // フォーマット、認証ヘッダ等) を grimodex-ai の send_chat_ainoverist
       // 実装時に参照した。コード自体はコピーしておらず、API プロトコルの事実情報を
       // 元に独立実装した。MIT は「コピー時に著作権表記を含める」義務であり厳密には
       // 不要だが、出典明示と礼儀のために掲載する。

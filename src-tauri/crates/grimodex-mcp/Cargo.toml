@@ -14,8 +14,7 @@ name = "grimodex-mcp"
 path = "src/main.rs"
 
 [features]
-# ライセンスゲート (ライセンス認証設計書 §9.1)。ルート crate の licensing
-# feature から伝搬される。無効 (ベータ) では write ツールのゲートが素通り。
+# mcp:build:release が有効にする write ツールのライセンスゲート。
 licensing = []
 
 [dependencies]

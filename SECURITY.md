@@ -83,9 +83,9 @@ If you do not receive a reply within 14 days, please re-send via the other chann
 - Dependency vulnerabilities that are actually exploitable in Grimodex's usage
   - Grimodex の使用形態で実際に悪用可能な依存関係の脆弱性
 
-The Tauri app package at the `src-tauri` root is retained as frozen legacy compatibility code, not as the supported desktop runtime. Shared Rust crates under `src-tauri/crates/` and the MCP server remain active and are in scope. Vulnerabilities that affect only an older, unsupported Tauri release without affecting the current Electron runtime or its migration path follow the older-version policy above.
+The Electron runtime, the shared Rust crates under `src-tauri/crates/`, the standalone MCP server, and migration from Tauri v1 are in scope. Vulnerabilities that affect only an older, unsupported Tauri release without affecting the current Electron runtime or its migration path follow the older-version policy above.
 
-`src-tauri` 直下の Tauri app package は frozen legacy 互換コードであり、サポート対象のデスクトップランタイムではありません。`src-tauri/crates/` の共有 Rust crates と MCP サーバーは現役で対象範囲に含まれます。古い未サポート Tauri リリースだけに影響し、現行 Electron または移行経路へ影響しない問題は、上記の旧版ポリシーに従います。
+Electron ランタイム、`src-tauri/crates/` の共有 Rust crates、standalone MCP サーバー、Tauri v1 からの移行経路が対象です。古い未サポート Tauri リリースだけに影響し、現行 Electron または移行経路へ影響しない問題は、上記の旧版ポリシーに従います。
 
 ### Out of scope / 対象外
 

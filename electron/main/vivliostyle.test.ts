@@ -260,10 +260,10 @@ describe("VivliostyleManager detect / validation", () => {
     const h = createHarness({ maxInputBytes: 32 });
     await expect(
       h.manager.handlers.vivliostyle_build({
-        files: [{ name: "../book.html", contents: "x" }],
+        files: [],
         format: "pdf",
       }),
-    ).rejects.toThrow(/許可されていないファイル名/);
+    ).rejects.toThrow(/ビルド対象ファイルがありません/);
     await expect(
       h.manager.handlers.vivliostyle_build({
         files: [
@@ -285,9 +285,31 @@ describe("VivliostyleManager detect / validation", () => {
         format: "pdf",
       }),
     ).rejects.toThrow(/上限/);
+    for (const format of ["html", "PDF", ""]) {
+      await expect(
+        h.manager.handlers.vivliostyle_build({ files, format }),
+      ).rejects.toThrow(/未対応の出力形式/);
+    }
+    expect(h.runner.startCalls).toHaveLength(0);
+  });
+
+  it.each([
+    "../book.html",
+    "..\\book.html",
+    "sub/book.html",
+    "/book.html",
+    "C:\\Windows\\book.html",
+    "Book.html",
+    "evil.js",
+    "",
+  ])("入力名 %j は book.html と一緒に渡しても拒否する", async (name) => {
+    const h = createHarness();
     await expect(
-      h.manager.handlers.vivliostyle_build({ files, format: "html" }),
-    ).rejects.toThrow(/未対応の出力形式/);
+      h.manager.handlers.vivliostyle_build({
+        format: "pdf",
+        files: [files[0], { name, contents: "" }],
+      }),
+    ).rejects.toThrow(/許可されていないファイル名|files\[1\]\.name/);
     expect(h.runner.startCalls).toHaveLength(0);
   });
 
@@ -476,6 +498,62 @@ describe("VivliostyleManager build / output token", () => {
     await expect(
       h.manager.handlers.vivliostyle_save_output({ outputToken: "id-2" }),
     ).rejects.toThrow(/成果物が見つかりません/);
+  });
+
+  it("並行buildの成果物は次のbuildで全て失効し、完了済みのchildを再度停止しない", async () => {
+    const h = createHarness();
+    const first = h.runner.enqueue();
+    const second = h.runner.enqueue();
+    const pdfRun = await h.manager.handlers.vivliostyle_build(buildArgs());
+    await waitForStarts(h.runner, 1);
+    const epubRun = await h.manager.handlers.vivliostyle_build({
+      files: [files[0]],
+      format: "epub",
+    });
+    await waitForStarts(h.runner, 2);
+    const [pdfSpec, epubSpec] = h.runner.startCalls;
+    expect(epubSpec.args).toEqual([
+      "build",
+      "book.html",
+      "-f",
+      "epub",
+      "-o",
+      "output.epub",
+    ]);
+    await h.manager.handlers.vivliostyle_abort_build({ runId: "unknown" });
+    writeFileSync(outputPath(pdfSpec), "PDF");
+    writeFileSync(outputPath(epubSpec, "epub"), "EPUB");
+    first.finish();
+    await vi.waitFor(() =>
+      expect(h.events).toContainEqual({
+        channel: "vivliostyle:done",
+        payload: { runId: pdfRun, outputToken: "id-3" },
+      }),
+    );
+    second.finish();
+    await vi.waitFor(() =>
+      expect(h.events).toContainEqual({
+        channel: "vivliostyle:done",
+        payload: { runId: epubRun, outputToken: "id-4" },
+      }),
+    );
+
+    const third = h.runner.enqueue();
+    await h.manager.handlers.vivliostyle_build(buildArgs());
+    await waitForStarts(h.runner, 3);
+    expect(existsSync(outputPath(pdfSpec))).toBe(false);
+    expect(existsSync(outputPath(epubSpec, "epub"))).toBe(false);
+    for (const outputToken of ["id-3", "id-4"]) {
+      await expect(
+        h.manager.handlers.vivliostyle_save_output({ outputToken }),
+      ).rejects.toThrow(/成果物が見つかりません/);
+    }
+    await h.manager.handlers.vivliostyle_abort_build({ runId: pdfRun });
+    h.manager.disposeAll();
+    expect(first.terminate).not.toHaveBeenCalled();
+    expect(second.terminate).not.toHaveBeenCalled();
+    expect(third.terminate).toHaveBeenCalledWith("SIGKILL");
+    third.finish(null, "SIGKILL");
   });
 
   it("異常終了・成果物欠落・spawn失敗はいずれもerror終端してtempを掃除する", async () => {

@@ -48,6 +48,16 @@ describe("CLI NDJSON adapters", () => {
     ]);
   });
 
+  it("Claudeのsystemとuser行をチャットの出力に含めない", () => {
+    const adapter = createCliLineAdapter("claude");
+    expect(adapter.parseLine('{"type":"system","subtype":"init"}')).toEqual([]);
+    expect(
+      adapter.parseLine(
+        '{"type":"user","message":{"content":[{"type":"text","text":"prompt"}]}}',
+      ),
+    ).toEqual([]);
+  });
+
   it("Codexはmessage差分とreasoningを分離しusageを集約する", () => {
     const adapter = createCliLineAdapter("codex");
     expect(
@@ -94,6 +104,15 @@ describe("CLI NDJSON adapters", () => {
         stopReason: "error",
       },
     ]);
+  });
+
+  it("Codexのitem.typeがagent_messageの場合も本文を返す", () => {
+    const adapter = createCliLineAdapter("codex");
+    expect(
+      adapter.parseLine(
+        '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Hi"}}',
+      ),
+    ).toEqual([{ type: "text", delta: "Hi" }]);
   });
 
   it("OpenCodeはtextを差分化し、tool-calls途中Doneを無視する", () => {

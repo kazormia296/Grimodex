@@ -2107,6 +2107,23 @@ describe("createNodeCliProcessRunner", () => {
 });
 
 describe("detectCliBinaryMain", () => {
+  it.each(["claude.exe", "claude"])(
+    "WindowsのPATH未登録でもホームの.local/binにある%sを検出する",
+    async (fileName) => {
+      const homeDir = "C:\\Users\\writer";
+      const installed = path.win32.join(homeDir, ".local", "bin", fileName);
+      await expect(
+        detectCliBinaryMain("claude", {
+          runner: new FakeRunner(),
+          platform: "win32",
+          env: { PATH: "" },
+          homeDir,
+          isFile: async (candidate) => candidate === installed,
+        }),
+      ).resolves.toBe(installed);
+    },
+  );
+
   it("固定Cli名だけをshell argvへ渡し、実在する検出pathだけ返す", async () => {
     const runner = new FakeRunner();
     runner.runResult.stdout = "/custom/bin/claude\n";

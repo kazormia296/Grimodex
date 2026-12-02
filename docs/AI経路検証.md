@@ -206,9 +206,8 @@ API key、Authorization header、生環境一覧、credential付きURL、HTTP du
 
 毎PR、毎push、定期scheduleでは実行しない。個別の`.live.test.ts` commandはfocusedな
 開発診断用に維持するが、資格情報不足によるVitestのSKIPをQualification成功とは扱わない。
-Rust post-effectは引き続き`--no-default-features`で実行する。default featuresを有効にすると
-環境によって`libort_sys`のglibc symbol mismatchが起きるためである。テスト本体は
-[`post_effect.rs`末尾の`post_effect_live_tests`](../src-tauri/src/commands/post_effect.rs)。
+Rust の `heavy-rust-post-effect-live` は共有 crate の統合テストを `--ignored` で明示的に実行する。
+代表プロンプト4件の定義は [post_effect_live.rs](../src-tauri/crates/grimodex-post-effect/tests/post_effect_live.rs) にある。
 
 ### 完全性メタテスト（キー不要・通常スイート）
 
@@ -238,7 +237,7 @@ Local LLM／BYOK runtime route について通常 contract と consent contract 
    verifier / testRef / auditOwner / captureLevel / auditTestRef / note）。
 3. verifier に応じて検証を追加:
    - `js-live` → 単発なら `singleShot.live.test.ts` に 1 ケース（本番ビルダー＋パーサ）。
-   - `rust-live` → `post_effect_live_tests` に 1 ケース。
+   - `rust-live` → `post_effect_live.rs` に 1 ケース。
    - `covered-by-agent-loop` → agent ループの構成違いなら testRef を既存 E2E に。
    - `stub` → 自動検証不可の理由を note に明示。
 4. `aiPathRegistry.test.ts` が green であることを確認（穴・参照切れを検出）。

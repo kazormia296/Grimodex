@@ -107,7 +107,7 @@ test("paths no worker input reaches skip the macOS and Windows legs", async () =
     ["src/features/x.ts"],
     ["electron/main/index.ts"],
     ["src-tauri/crates/grimodex-ai/src/lib.rs"],
-    ["src-tauri/src/lib.rs"],
+    ["src-tauri/tauri.conf.json"],
     ["scripts/quality/nir1-retrieval/contract.mjs", ".agents/skills/x/SKILL.md"],
   ]) {
     const result = await decide(changedPaths);

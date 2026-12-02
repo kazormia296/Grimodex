@@ -175,8 +175,8 @@ pnpm test:node --run  # renderer の Vitest（node）
 pnpm test:electron --run
 pnpm napi:build       # feature 無しの開発用 .node を用意
 pnpm --dir electron/native/grimodex-node test
-cargo check --manifest-path src-tauri/Cargo.toml --workspace --exclude grimodex --features grimodex-semantic/semantic-embedding
-cargo test --manifest-path src-tauri/Cargo.toml --workspace --exclude grimodex --features grimodex-semantic/semantic-embedding
+cargo check --manifest-path src-tauri/Cargo.toml --workspace --features grimodex-semantic/semantic-embedding
+cargo test --manifest-path src-tauri/Cargo.toml --workspace --features grimodex-semantic/semantic-embedding
 ```
 
 ---
@@ -254,9 +254,8 @@ Windows NSISの最終compileだけはrelease-onlyとして明示され、手動F
 3. Electron main process が IPC allowlist と入力を検証する
 4. `electron/native/grimodex-node/` の N-API module が `src-tauri/crates/` の共有 Rust 実装を呼ぶ
 
-`src-tauri` 直下の Tauri app shell は Tauri v1 互換・移行検証用の frozen legacy です。
-ファイルは残っていますが、通常の開発起動・リリース・新機能追加には使いません。
-`src-tauri/crates/` の共有 crates と standalone MCP は引き続きサポート対象です。
+`src-tauri/Cargo.toml` は共有 crates と standalone MCP をまとめる仮想 workspace です。
+`src-tauri/tauri.conf.json` は v1 からの更新に使う署名鍵とアプリ識別子の照合用に保持します。
 
 ### 前提
 
@@ -299,8 +298,6 @@ pnpm electron:package         # 現在の OS 向け配布パッケージを作�
   なる環境は安全でないため拒否します。
 - release build は初回起動時に既知の Tauri v1 keyring から safeStorage へ best-effort で
   コピーします。legacy 側の資格情報は rollback のため削除しません。
-- frozen Tauri shell と同一 workspace を同時に開かないでください。legacy shell は比較・
-  移行検証以外では起動しないでください。
 - IPC を追加するときは `electron/shared/ipcContract.ts`、main dispatch、preload 公開型、
   N-API binding、境界テストを一組で更新してください。
 
@@ -326,8 +323,8 @@ pnpm electron:package         # 現在の OS 向け配布パッケージを作�
 | `pnpm lint:fix`                                                                                                                   | ESLint自動修正                                          |
 | `npx tsc --noEmit`                                                                                                                | TypeScript型チェック                                    |
 | `cargo check --manifest-path electron/native/grimodex-node/Cargo.toml`                                                            | N-API Rustコンパイルチェック                            |
-| `cargo check --manifest-path src-tauri/Cargo.toml --workspace --exclude grimodex --features grimodex-semantic/semantic-embedding` | 共有Rust crates / MCPチェック（frozen Tauri shell除外） |
-| `cargo test --manifest-path src-tauri/Cargo.toml --workspace --exclude grimodex --features grimodex-semantic/semantic-embedding`  | Electron active featuresを含む共有Rustテスト            |
+| `cargo check --manifest-path src-tauri/Cargo.toml --workspace --features grimodex-semantic/semantic-embedding` | 共有Rust crates / MCPチェック |
+| `cargo test --manifest-path src-tauri/Cargo.toml --workspace --features grimodex-semantic/semantic-embedding`  | Electron active featuresを含む共有Rustテスト            |
 
 ---
 
