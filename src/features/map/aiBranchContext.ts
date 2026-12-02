@@ -18,7 +18,7 @@ import { prosemirrorToText } from "@/lib/prosemirror";
 import { fetchProjectContext } from "@/features/project/contextAtoms";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { isCodexContextModeHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
-import { listCodexIdsHiddenFromAiInAnyPhase } from "@/features/codex/context/codexHiddenAnyPhase";
+import { listCodexIdsClosedForAiWithoutScene } from "@/features/codex/context/codexHiddenAnyPhase";
 import type { AiOperationAuthority } from "@/features/ai-audit/projectScope";
 import type { VsOptions } from "@/lib/verbalizedSampling";
 import { debugLog, errorDetail } from "@/lib/debugLog";
@@ -236,7 +236,7 @@ function stripSource(seed: AiBranchSeedSource): AiBranchSeed {
 /**
  * 「AI に送られない Codex」の判定の部品。送信の直前の判定（`prepareAiBranchSendContext`）と、
  * 確認ダイアログの注記（`listAiBranchCodexIdsNotSent`）が同じここを通る（規則を 2 か所に書かない）。
- * 規則の正本は `listCodexIdsHiddenFromAiInAnyPhase`（base が hidden、どれかの Phase で hidden、
+ * 規則の正本は `listCodexIdsClosedForAiWithoutScene`（base が hidden・不明、Phase に不明な override がある、
  * DB に無い・この project でない）。id が 1 件も無ければ DB を読まない。DB の読みの失敗は reject する。
  */
 async function findHiddenCodexIds(
@@ -244,7 +244,7 @@ async function findHiddenCodexIds(
   entryIds: ReadonlySet<string>,
 ): Promise<Set<string>> {
   if (entryIds.size === 0) return new Set<string>();
-  return listCodexIdsHiddenFromAiInAnyPhase({
+  return listCodexIdsClosedForAiWithoutScene({
     entryIds: [...entryIds],
     projectId,
   });
@@ -291,8 +291,8 @@ export function buildAiBranchSeedChipMeta(
 /**
  * 送信の直前に、種・Spotlight の Codex を DB で判定して hidden を除く。
  *
- * 地図は場面を持たないので、base が hidden、またはどれかの Phase で hidden（不明な mode を含む）、
- * DB に無い・この project でない Codex は送らない（`listCodexIdsHiddenFromAiInAnyPhase`。DR-MP4-43）。
+ * 地図は場面を持たないので、base が hidden・不明、Phase に不明な override がある、
+ * DB に無い・この project でない Codex は送らない（`listCodexIdsClosedForAiWithoutScene`。DR-MP4-43）。
  * 判定に失敗したら `AiBranchHiddenCheckFailedError` で reject し、何も送らない（fail-closed）。
  * Codex が 1 件も無いときは DB を読まず、失敗もしない。Codex 以外の種は無条件に残り、順序は保つ。
  */

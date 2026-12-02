@@ -1,4 +1,5 @@
 import { invoke, listen } from "@/lib/tauri";
+import { assertInlineAiPromptCanSend } from "./inlineAiPhaseBody";
 import {
   attemptAiAuditPersistenceFailureTerminal,
   beginAiAuditExecution,
@@ -76,6 +77,8 @@ export async function sendInlineAiStream(
     endpointId?: string | null;
   },
 ): Promise<() => void> {
+  const requireBinding = auditContext.pathId === "ab_inline";
+  assertInlineAiPromptCanSend(messages, requireBinding);
   const args: Record<string, unknown> = {
     messages,
     thinking: null,
@@ -322,6 +325,16 @@ export async function sendInlineAiStream(
     void requestAbort();
   };
 
+  try {
+    assertInlineAiPromptCanSend(messages, requireBinding);
+  } catch (error) {
+    releaseListeners();
+    await cancelAiAuditExecution(audit, {
+      reason: "inline-ai-phase-body-blocked",
+      metadata: { phase: "before-ipc-dispatch", providerDispatched: false },
+    });
+    throw error;
+  }
   invoke<void>("send_inline_ai_stream", args).catch((e: unknown) => {
     if (transportTerminal) return;
     transportTerminal = true;

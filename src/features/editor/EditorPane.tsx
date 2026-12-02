@@ -26,6 +26,7 @@ import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
+import { bindInlineAiPrompt } from "./inlineAi/inlineAiPhaseBody";
 import { buildInlineAiContextForSend } from "@/features/editor/inlineAi/inlineAiContext";
 import {
   captureEditorSendSnapshot,
@@ -381,6 +382,7 @@ export function EditorPane({
       keyRef: inputProjectionKeyRef,
       readyRef: inputProjectionReadyRef,
       writableRef: editorWritableRef,
+      documentKeyRef: loadedDocumentKeyRef,
     }),
     [],
   );
@@ -1352,10 +1354,7 @@ export function EditorPane({
   useCodexCompletion(mountedEditor, !isEntryMode && !readOnly);
   useAttribution(dbNativeEditor);
 
-  // インライン AI コマンドの起動を1箇所に集約する。slash メニュー(下の
-  // CustomEvent 経路)とバブルメニューの AI サブメニュー(EditorContentArea 経由で
-  // prop 注入)の両方から呼ばれる。分岐は従来 onSlashCommand が持っていたもの:
-  // insert-node は構造挿入 / needsArg はパレットへ委譲 / それ以外は即 generate。
+  // slash とバブルメニューは同じ入口。insert-node は構造挿入、needsArg はパレットへ渡す。
   const handleInlineAiCommand = useCallback(
     (cmd: InlineAiCommand) => {
       const ed = dbNativeEditor;
@@ -1386,17 +1385,17 @@ export function EditorPane({
           projectionKey: inputProjectionKeyRef.current,
         }),
         build: () => {
-          const node = useTreeStore
-            .getState()
-            .nodes.find((n) => n.id === nodeId);
+          const { nodes, projectId } = useTreeStore.getState();
+          const node = nodes.find((n) => n.id === nodeId);
           return buildInlineAiContextForSend({
+            documentKey: loadedDocumentKeyRef.current,
             editor: ed,
             projectTitle:
               useWorkspaceStore.getState().activeWorkspaceName ?? "",
             sceneTitle: node?.title ?? "",
             matchedCodexIds: useCodexHighlightStore.getState().matchedEntryIds,
             codexEntries: useCodexStore.getState().entries,
-            projectId: useTreeStore.getState().projectId,
+            projectId,
             sceneId: node?.id ?? null,
           });
         },
@@ -1604,10 +1603,10 @@ export function EditorPane({
           projectionKey: inputProjectionKeyRef.current,
         }),
         build: () => {
-          const node = useTreeStore
-            .getState()
-            .nodes.find((candidate) => candidate.id === nodeId);
+          const { nodes, projectId } = useTreeStore.getState();
+          const node = nodes.find((candidate) => candidate.id === nodeId);
           return buildInlineAiContextForSend({
+            documentKey: loadedDocumentKeyRef.current,
             editor,
             projectTitle:
               useWorkspaceStore.getState().activeWorkspaceName ?? "",
@@ -1615,7 +1614,7 @@ export function EditorPane({
             matchedCodexIds: useCodexHighlightStore.getState().matchedEntryIds,
             codexEntries: useCodexStore.getState().entries,
             arg: prompt || undefined,
-            projectId: useTreeStore.getState().projectId,
+            projectId,
             sceneId: node?.id ?? null,
           });
         },
@@ -1655,10 +1654,10 @@ export function EditorPane({
           projectionKey: inputProjectionKeyRef.current,
         }),
         build: () => {
-          const node = useTreeStore
-            .getState()
-            .nodes.find((candidate) => candidate.id === nodeId);
+          const { nodes, projectId } = useTreeStore.getState();
+          const node = nodes.find((candidate) => candidate.id === nodeId);
           return buildInlineAiContextForSend({
+            documentKey: loadedDocumentKeyRef.current,
             editor,
             projectTitle:
               useWorkspaceStore.getState().activeWorkspaceName ?? "",
@@ -1666,7 +1665,7 @@ export function EditorPane({
             matchedCodexIds: useCodexHighlightStore.getState().matchedEntryIds,
             codexEntries: useCodexStore.getState().entries,
             arg: prompt || undefined,
-            projectId: useTreeStore.getState().projectId,
+            projectId,
             sceneId: node?.id ?? null,
           });
         },
@@ -1692,6 +1691,7 @@ export function EditorPane({
             },
           ];
           const isReplace = command.mode === "replace" && from !== to;
+          bindInlineAiPrompt(messages, loadedDocumentKeyRef.current);
           setAbInline({
             messages,
             mode: isReplace ? "replace" : "insert",

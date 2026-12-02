@@ -22,6 +22,9 @@ vi.mock("@/features/project/api", () => ({
   getProject: vi.fn(() => Promise.resolve({ language: "ja" })),
 }));
 
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import type { CodexEntryPhase } from "@/features/codex/phaseApi";
+import type { DocumentKey } from "../document/documentKey";
 import { generateInlineAi } from "./inlineAiApi";
 import { useInlineAiDiff } from "./useInlineAiDiff";
 import { useInlineAiStore } from "./inlineAiStore";
@@ -77,6 +80,7 @@ describe("useInlineAiDiff", () => {
   });
 
   afterEach(() => {
+    usePhaseStore.setState({ phasesByEntry: {} });
     hookUnmounts.splice(0).forEach((unmount) => unmount());
     createdEditors.splice(0).forEach((editor) => {
       if (!editor.isDestroyed) editor.destroy();
@@ -248,6 +252,71 @@ describe("useInlineAiDiff", () => {
         promptFull: "[system]\nSYS\n\n[user]\nUSR",
       }),
     );
+  });
+
+  it("公開 Phase を hidden に変えた後は再試行で保持済み本文を送らない", async () => {
+    const editor = makeEditor("<p>Phase body</p>");
+    const projection = {
+      keyRef: { current: "codex:entry:phase:phase" },
+      readyRef: { current: true },
+      documentKeyRef: {
+        current: {
+          kind: "codex",
+          id: "entry",
+          phaseId: "phase",
+        } as DocumentKey,
+      },
+    };
+    const phase = {
+      id: "phase",
+      entryId: "entry",
+      contextModeOverride: "mentioned",
+    } as CodexEntryPhase;
+    usePhaseStore.setState({ phasesByEntry: { entry: [phase] } });
+    vi.mocked(generateInlineAi).mockResolvedValue({
+      text: "",
+      model: "test",
+      stopReason: "end_turn",
+      promptText: "Phase body",
+    });
+    const { result, unmount } = renderHook(() =>
+      useInlineAiDiff(editor, null, projection),
+    );
+    hookUnmounts.push(unmount);
+
+    await act(() =>
+      result.current.generate(
+        {
+          id: "continue",
+          label: "Continue",
+          description: "",
+          mode: "insert",
+          needsSelection: false,
+        },
+        {
+          projectTitle: "",
+          sceneTitle: "",
+          sceneText: "Phase body",
+          codexSummaries: "",
+        },
+      ),
+    );
+    expect(generateInlineAi).toHaveBeenCalledTimes(1);
+    usePhaseStore.setState({
+      phasesByEntry: { entry: [{ ...phase, contextModeOverride: "hidden" }] },
+    });
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        await result.current.retry();
+        await vi.runAllTimersAsync();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(generateInlineAi).toHaveBeenCalledTimes(1);
+    expect(useInlineAiStore.getState().status).toBe("idle");
   });
 
   it("policy bypass: bodyWrite=off blocks generate before any API call", async () => {

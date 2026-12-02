@@ -11,9 +11,8 @@ import * as phaseApi from "./phaseApi";
 // （in-memory の sql.js）で通す。mock するのは AI へ出る境界（sendChatMessageWithThinking）と、
 // 試験環境で無関係な gate・使用量の記録・project の言語だけ。
 //
-// 候補画面は場面を持たないので、base が hidden の項目に加えて、Phase でだけ hidden の項目
-// （base は公開）も送らないことを固定する（listCodexIdsHiddenFromAi を sceneId なしで呼ぶと
-// base だけの判定になり、後者が漏れる）。
+// 候補画面は場面を持たない。照合に使う base の ID・名前・別名は、base が公開で
+// 不明な Phase override がない項目から送る。
 
 const h = vi.hoisted(() => ({ send: vi.fn() }));
 
@@ -63,6 +62,12 @@ const E = {
   },
 } as const;
 
+const HIDDEN_PHASE = {
+  label: "伏せた候補評価フェーズの名",
+  summary: "伏せた候補評価フェーズの概要",
+  body: "伏せた候補評価フェーズの本文",
+};
+
 const cand = (surface: string): CodexCandidate => ({
   surface,
   lemma: surface,
@@ -89,7 +94,20 @@ async function putPhase(entryId: string, id: string, mode: string) {
     id,
     entryId,
     anchorNodeId: null,
-    label: id,
+    label: mode === "hidden" ? HIDDEN_PHASE.label : id,
+    summaryOverride: mode === "hidden" ? HIDDEN_PHASE.summary : null,
+    contentOverride:
+      mode === "hidden"
+        ? JSON.stringify({
+            type: "doc",
+            content: [
+              {
+                type: "paragraph",
+                content: [{ type: "text", text: HIDDEN_PHASE.body }],
+              },
+            ],
+          })
+        : null,
     contextModeOverride: mode,
     createdAt: now,
     updatedAt: now,
@@ -138,7 +156,7 @@ beforeEach(async () => {
 });
 
 describe("judgeCandidates × 実物の hidden 判定 × 実物の DB 層", () => {
-  it("base が hidden・Phase でだけ hidden の項目の id・名前・別名は送られず、公開の項目は送られる", async () => {
+  it("公開 base の id・名前・別名を送り、hidden Phase の label・概要・本文は送らない", async () => {
     await put(E.baseHidden);
     await put(E.phaseHidden);
     await put(E.phaseReleased);
@@ -162,14 +180,19 @@ describe("judgeCandidates × 実物の hidden 判定 × 実物の DB 層", () =>
       pathId: "codex_judgment",
     });
     const prompt = sentPrompt();
-    for (const hidden of [E.baseHidden, E.phaseHidden, E.phaseReleased]) {
+    for (const hidden of [E.baseHidden, E.phaseReleased]) {
       expect(prompt).not.toContain(hidden.id);
       expect(prompt).not.toContain(hidden.name);
       expect(prompt).not.toContain(hidden.alias);
     }
-    expect(prompt).toContain(E.open.id);
-    expect(prompt).toContain(E.open.name);
-    expect(prompt).toContain(E.open.alias);
+    for (const visible of [E.phaseHidden, E.open]) {
+      expect(prompt).toContain(visible.id);
+      expect(prompt).toContain(visible.name);
+      expect(prompt).toContain(visible.alias);
+    }
+    for (const secret of Object.values(HIDDEN_PHASE)) {
+      expect(prompt).not.toContain(secret);
+    }
     // 公開の項目への別名判定は活きる。
     expect(result.get("新顔")?.aliasOfId).toBe(E.open.id);
   });
@@ -342,8 +365,19 @@ describe("judgeCandidates × 実物の hidden 判定 × 実物の DB 層", () =>
     );
 
     const prompt = sentPrompt();
-    expect(prompt).not.toContain(rows[1150].id);
-    expect(prompt).not.toContain(rows[700].id);
     expect(prompt).toContain(rows[0].id);
+    expect(prompt).not.toContain(rows[1150].id);
+    // 後ろの chunk の可否は、プロンプトの件数上限に埋もれないよう単独で観測する。
+    h.send.mockClear();
+    await judgeCandidates(
+      [cand("新顔")],
+      [rows[1150], rows[700]].map((r) => ({
+        id: r.id,
+        name: r.name,
+        aliases: null,
+      })),
+    );
+    expect(sentPrompt()).not.toContain(rows[1150].id);
+    expect(sentPrompt()).toContain(rows[700].id);
   });
 });
