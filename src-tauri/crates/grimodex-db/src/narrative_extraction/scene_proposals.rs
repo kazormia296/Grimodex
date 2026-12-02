@@ -551,8 +551,7 @@ mod tests {
 
     #[test]
     fn page_query_starts_from_the_scene_edge_index_and_scans_no_table() {
-        let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
-        db.migrate().expect("create current schema");
+        let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             let lines = plan(conn, SCENE_PROPOSALS_SQL);
             assert!(
@@ -586,8 +585,7 @@ mod tests {
 
     #[test]
     fn page_query_sorts_the_scenes_matches_and_the_applied_query_scans_the_applications_once() {
-        let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
-        db.migrate().expect("create current schema");
+        let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             // The Edge index has no order, so the page sorts what the Scene
             // matched before it cuts the page (the cost the module doc names).

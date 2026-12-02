@@ -1519,6 +1519,10 @@ mod tests {
         Database::new(std::path::Path::new(":memory:")).expect("open in-memory database")
     }
 
+    fn current_schema_db() -> Database {
+        crate::test_support::current_schema_memory().expect("current-schema fixture")
+    }
+
     fn temp_sqlite_path(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "grimodex-renderer-sql-{label}-{}.db",
@@ -1671,8 +1675,7 @@ mod tests {
 
     #[test]
     fn renderer_parent_deletes_cleanup_captures_through_native_triggers() -> anyhow::Result<()> {
-        let db = test_db();
-        db.migrate().expect("migrate real SQLite schema to v41");
+        let db = current_schema_db();
         let schema_version: i32 = db
             .with_conn(|conn| Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?))
             .expect("read migrated version");
@@ -1931,10 +1934,7 @@ mod tests {
             .expect("run foreign_key_check after parent cleanup");
         assert_eq!(fk_violations, 0);
 
-        let observer_db = test_db();
-        observer_db
-            .migrate()
-            .expect("migrate observer SQLite schema");
+        let observer_db = current_schema_db();
         let (_, observed_message, _) =
             seed_renderer_current_capture(&observer_db, "observer-trigger");
         let (_, _, direct_capture) = seed_renderer_current_capture(&observer_db, "observer-direct");
@@ -1958,8 +1958,7 @@ mod tests {
 
     #[test]
     fn renderer_v40_chat_insert_allows_only_canonical_capture_state_retirement() {
-        let db = test_db();
-        db.migrate().expect("migrate schema v41");
+        let db = current_schema_db();
         let schema_version: i32 = db
             .with_conn(|conn| Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?))
             .expect("schema version");
@@ -2136,8 +2135,7 @@ mod tests {
     /// しないこと、NIR-1 の user INSERT trigger（capture の superseded）に触れないことを固定する。
     #[test]
     fn renderer_reserved_assistant_row_upsert_passes_generic_sql_without_the_user_trigger() {
-        let db = test_db();
-        db.migrate().expect("migrate schema");
+        let db = current_schema_db();
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO projects(id,title) VALUES ('reserved-project','Project')",
@@ -2348,7 +2346,7 @@ mod tests {
 
     #[test]
     fn profile_egress_protects_plaintext_replicas_in_the_idempotency_ledger() {
-        let db = crate::test_support::current_schema_memory().expect("current schema fixture");
+        let db = current_schema_db();
         let project_id = "idempotency-protected-project";
         let foreshadow_id = "idempotency-protected-foreshadow";
         db.execute(
@@ -2735,8 +2733,7 @@ mod tests {
 
     #[test]
     fn profile_egress_protects_denied_route_tables_and_fts_shadow_content_in_migrated_db() {
-        let db = test_db();
-        db.migrate().expect("migrate current schema");
+        let db = current_schema_db();
 
         let existing_tables = db
             .with_conn(|conn| {
@@ -3116,8 +3113,7 @@ mod tests {
 
     #[test]
     fn typed_project_delete_cascades_protected_rows_and_retains_ai_audit_events() {
-        let db = test_db();
-        db.migrate().expect("migrate database");
+        let db = current_schema_db();
         db.execute(
             "INSERT INTO projects (id, title, created_at, updated_at)
              VALUES ('project-1', 'Project', datetime('now'), datetime('now'))",
@@ -3437,7 +3433,7 @@ mod tests {
     /// and MCP can neither set nor change them, whatever the statement shape.
     #[test]
     fn generic_sql_and_renderer_cannot_write_declaration_columns() {
-        let db = crate::test_support::current_schema_memory().expect("current schema");
+        let db = current_schema_db();
         db.execute(
             "INSERT INTO projects (id, title) VALUES ('p1', 'P')",
             &[],
@@ -3718,8 +3714,7 @@ mod tests {
 
     #[test]
     fn renderer_rejects_project_insert_delete_and_metadata_update() {
-        let db = test_db();
-        db.migrate().expect("migrate");
+        let db = current_schema_db();
 
         for sql in [
             "INSERT INTO projects (id, title) VALUES ('forged-project', 'Forged')",
@@ -3754,8 +3749,7 @@ mod tests {
 
     #[test]
     fn renderer_and_mcp_generic_sql_cannot_mutate_maintenance_feed_tables() {
-        let db = test_db();
-        db.migrate().expect("migrate");
+        let db = current_schema_db();
         db.execute(
             "INSERT INTO projects (id, title) VALUES ('feed-project', 'Feed')",
             &[],
@@ -3829,8 +3823,7 @@ mod tests {
 
     #[test]
     fn active_domain_tables_reject_renderer_mutations_after_gate_b2_cutover() {
-        let db = test_db();
-        db.migrate().expect("migrate");
+        let db = current_schema_db();
         db.execute(
             "INSERT INTO projects (id, title, created_at, updated_at)
              VALUES ('p1', 'P', datetime('now'), datetime('now'))",
@@ -3856,8 +3849,7 @@ mod tests {
 
     #[test]
     fn renderer_and_mcp_generic_sql_cannot_update_tree_titles() {
-        let db = test_db();
-        db.migrate().expect("migrate");
+        let db = current_schema_db();
         db.execute(
             "INSERT INTO projects (id, title, created_at, updated_at)
              VALUES ('tree-authority-project', 'Tree', datetime('now'), datetime('now'))",
@@ -3902,8 +3894,7 @@ mod tests {
 
     #[test]
     fn untrusted_read_only_sql_does_not_churn_reserved_project_setting_guard() {
-        let db = test_db();
-        db.migrate().expect("migrate database");
+        let db = current_schema_db();
         db.with_conn(|conn| {
             conn.execute_batch(
                 "CREATE TEMP TRIGGER grimodex_guard_reserved_project_setting_insert
@@ -3987,8 +3978,7 @@ mod tests {
 
     #[test]
     fn untrusted_sql_cannot_mutate_reserved_scan_marker_but_trusted_can() {
-        let db = test_db();
-        db.migrate().expect("migrate database");
+        let db = current_schema_db();
         for (name, operation) in [
             (RESERVED_PROJECT_SETTING_INSERT_TRIGGER, "AFTER INSERT"),
             (RESERVED_PROJECT_SETTING_UPDATE_TRIGGER, "AFTER UPDATE"),
@@ -4240,8 +4230,7 @@ mod tests {
 
     #[test]
     fn untrusted_sql_cannot_mutate_native_timelapse_settings_in_single_or_batch_dml() {
-        let db = test_db();
-        db.migrate().expect("migrate database");
+        let db = current_schema_db();
         db.execute(
             "INSERT OR IGNORE INTO projects (id, title, created_at, updated_at)
              VALUES ('timelapse-setting-guard', 'Timelapse setting guard', datetime('now'), datetime('now'))",
@@ -4686,8 +4675,7 @@ mod tests {
     /// A migrated database with one project / session / message so that the
     /// own-data reads and the DML probes have rows to touch.
     fn d2a_seeded_db() -> Database {
-        let db = test_db();
-        db.migrate().expect("migrate current schema");
+        let db = current_schema_db();
         // The legacy closed table is not created by the migrations; create it
         // as the older tests do so DML/read probes reach the authorizer.
         db.execute("CREATE TABLE messages (content TEXT NOT NULL)", &[], "run")
@@ -4858,8 +4846,7 @@ mod tests {
 
     #[test]
     fn profile_egress_ledger_declares_every_schema_table_or_pins_it_as_unlisted() {
-        let db = test_db();
-        db.migrate().expect("migrate current schema");
+        let db = current_schema_db();
         let existing = migrated_table_names(&db);
 
         // Every ledger entry names a table of the current schema, except the

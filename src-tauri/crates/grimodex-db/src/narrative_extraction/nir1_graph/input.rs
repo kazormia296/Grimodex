@@ -2487,8 +2487,7 @@ mod plan_tests {
     // of trusting row counts from a small fixture.
     #[test]
     fn a2_a3_plans_seek_the_seed_revision_without_table_scans_or_temp_sorts() {
-        let db = crate::Database::new(std::path::Path::new(":memory:")).unwrap();
-        db.migrate().unwrap();
+        let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             let statements = a2_a3_statements();
             assert_eq!(statements.len(), 3 + 10 + 8 + 1 + 8 + 5);
@@ -2554,8 +2553,7 @@ mod relation_bytes_tests {
     /// production ones. Foreign keys are off: only the two tables the statement
     /// reads are filled.
     fn migrated() -> crate::Database {
-        let db = crate::Database::new(std::path::Path::new(":memory:")).unwrap();
-        db.migrate().unwrap();
+        let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             conn.execute_batch("PRAGMA foreign_keys=OFF")?;
             Ok(())

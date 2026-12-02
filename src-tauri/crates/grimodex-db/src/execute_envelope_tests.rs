@@ -16,8 +16,7 @@ struct Seeded {
 }
 
 fn seeded_db() -> (Database, Seeded) {
-    let db = Database::new(std::path::Path::new(":memory:")).expect("open in-memory database");
-    db.migrate().expect("migrate database");
+    let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
     db.execute(
         "INSERT INTO projects (id, title, created_at, updated_at)
          VALUES ('project-1', 'Project', datetime('now'), datetime('now'))",
