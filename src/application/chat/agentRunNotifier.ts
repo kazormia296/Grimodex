@@ -36,7 +36,7 @@ type Deps = {
   waitMs?: { start: number; terminal: number };
 };
 
-type TurnNotifier = {
+export type TurnNotifier = {
   start(): Promise<void>;
   recorded(): boolean;
   finalizing(word: FinalizingWord): Promise<void>;
