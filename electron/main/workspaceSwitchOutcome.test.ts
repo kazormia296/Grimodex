@@ -279,6 +279,12 @@ describe("classifyWorkspaceSwitchOutcome", () => {
       before,
       "unknown",
     ],
+    [
+      "ready with an empty token while the previous token is also empty",
+      { ...opened, bindingToken: "" },
+      { bindingToken: "" },
+      "unknown",
+    ],
     ["recovery-required", recovery, before, "retired"],
     ["closed", closed, before, "retired"],
     ["transition", transition, before, "unknown"],

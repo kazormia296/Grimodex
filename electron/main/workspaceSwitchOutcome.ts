@@ -47,9 +47,12 @@ export function classifyFromSnapshot(
   if (!snapshot) return "unknown";
   const { status, bindingToken } = snapshot;
   if (status === "recovery-required" || status === "closed") return "retired";
-  if (status === "ready" && typeof bindingToken === "string") {
-    if (bindingToken === before.bindingToken) return "intact";
-    if (bindingToken !== "") return "retired";
+  if (
+    status === "ready" &&
+    typeof bindingToken === "string" &&
+    bindingToken !== ""
+  ) {
+    return bindingToken === before.bindingToken ? "intact" : "retired";
   }
   return "unknown";
 }
