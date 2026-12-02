@@ -31,6 +31,12 @@ import path from "node:path";
 
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
+import type { publishCurrentProjectId } from "../../src/application/project/currentProjectAuthority.js";
+import type {
+  ImportedNode,
+  ParsedChapter,
+} from "../../src/features/import/importTypes.js";
+import type { setCurrentWorkspaceIdentity } from "../../src/runtime/workspaceIdentity.js";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 
 const mocks = vi.hoisted(() => ({
@@ -92,12 +98,10 @@ const ADDON = path.join(
   "grimodex-node.node",
 );
 const require = createRequire(import.meta.url);
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type NativeBackendInstance = NapiBackendLike & Record<string, any>;
 const { Backend: NativeBackend } = require(ADDON) as {
-  Backend: new (appData: string) => NativeBackendInstance;
+  Backend: new (appData: string) => NapiBackendLike;
 };
-const backends: NativeBackendInstance[] = [];
+const backends: NapiBackendLike[] = [];
 const roots: string[] = [];
 
 afterAll(async () => {
@@ -178,10 +182,110 @@ function refusedBy(envelope: Envelope): string {
  * `tsc -p electron/tsconfig.json` (Node types, no DOM, no alias) does not
  * type-check the renderer tree; the renderer's own `tsc` does.
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type RendererModule = Record<string, any>;
-function renderer(specifier: string): Promise<RendererModule> {
-  return import(/* @vite-ignore */ specifier) as Promise<RendererModule>;
+type ImportResult = { imported: number; errors: string[] };
+type TreeImportResult = ImportResult & { sceneIds: string[] };
+type ImportProgress = { total: number; done: number; currentName: string };
+
+interface ImportedChatSession {
+  id: string;
+  title: string;
+  titleFromFrontmatter: boolean;
+  createdAt: string;
+  messages: Array<{ role: "user" | "assistant"; content: string }>;
+}
+
+interface ImportedCodexEntry {
+  id: string;
+  ncId: string;
+  type: string;
+  name: string;
+  aliases: string[];
+  summary: string;
+  content: string;
+  contextMode: "always" | "mentioned" | "hidden";
+  tagsCache: string;
+}
+
+interface ImportedSnippet {
+  id: string;
+  ncId: string;
+  title: string;
+  content: string;
+}
+
+interface RendererModules {
+  "@/runtime/workspaceIdentity": {
+    setCurrentWorkspaceIdentity: typeof setCurrentWorkspaceIdentity;
+  };
+  "@/application/project/currentProjectAuthority": {
+    publishCurrentProjectId: typeof publishCurrentProjectId;
+  };
+  "@/features/tree/api": {
+    updateNode(id: string, data: { content: string }): Promise<unknown>;
+  };
+  "@/features/chat/chatApi": {
+    deleteMessage(id: string): Promise<void>;
+    deleteMessages(ids: string[]): Promise<void>;
+  };
+  "@/features/codex/impactBaselineVisibility": {
+    markImpactBaselinePhasesRestricted(entryId: string): Promise<void>;
+    markImpactBaselinePhaseVisible(
+      entryId: string,
+      phaseId: string,
+    ): Promise<void>;
+    markImpactBaselinePhaseVisibleDeleted(
+      entryId: string,
+      phaseId: string,
+      overrideRestriction: boolean,
+    ): Promise<void>;
+  };
+  "@/features/impact-review/baseline": {
+    getBaseline(entryId: string): Promise<typeof snapshotFixture | null>;
+    saveBaseline(
+      projectId: string,
+      entryId: string,
+      snapshot: typeof snapshotFixture,
+      expectedContentHash?: string | null,
+    ): Promise<string>;
+  };
+  "@/features/revision/projectSnapshotApi": {
+    createProjectSnapshot(params: {
+      name: string;
+      description?: string;
+    }): Promise<{ id: string; entryCount: number }>;
+    deleteProjectSnapshot(id: string): Promise<void>;
+    listProjectSnapshots(): Promise<
+      Array<{ id: string; name: string; isStructural: boolean }>
+    >;
+    restoreProjectSnapshot(
+      id: string,
+      name: string,
+    ): Promise<{
+      format: "structural" | "legacy";
+      restoredCount: number;
+      safetySnapshotId: string;
+      noOp: boolean;
+    }>;
+  };
+  "@/features/import/importApi": {
+    importChatSessionsBatch(
+      sessions: ImportedChatSession[],
+      onProgress?: (progress: ImportProgress) => void,
+    ): Promise<ImportResult & { notImported: number }>;
+    importChapters(chapters: ParsedChapter[]): Promise<TreeImportResult>;
+    importCodexEntries(entries: ImportedCodexEntry[]): Promise<ImportResult>;
+    importSnippets(snippets: ImportedSnippet[]): Promise<ImportResult>;
+    importTree(roots: ImportedNode[]): Promise<TreeImportResult>;
+    importMemoNote(title: string, body: string): Promise<void>;
+  };
+  "@/features/import/chatImportNotice": {
+    chatImportNotice(notImported: number): Promise<string>;
+  };
+}
+function renderer<K extends keyof RendererModules>(
+  specifier: K,
+): Promise<RendererModules[K]> {
+  return import(/* @vite-ignore */ specifier) as Promise<RendererModules[K]>;
 }
 
 /** The renderer bridge, as the preload exposes it, onto Main's handler. */
@@ -375,7 +479,7 @@ const importedChapters = (prefix: string) => [
 ];
 
 const importedSessions = (prefix: string) =>
-  ["a", "b", "c"].map((id) => ({
+  ["a", "b", "c"].map<ImportedChatSession>((id) => ({
     id: `${prefix}-${id}`,
     title: `Chat ${id}`,
     titleFromFrontmatter: true,
@@ -936,7 +1040,7 @@ describe("PUB-G 34: renderer typed writers through the real router, gate and Nat
     const rowCount = async (sql: string, id: string) =>
       Number((await w.rows<{ n: number }>(sql, [id]))[0].n);
     const sentBefore = w.rig.sent.length;
-    const entry = (id: string, tagsCache: string) => ({
+    const entry = (id: string, tagsCache: string): ImportedCodexEntry => ({
       id,
       ncId: `nc-${id}`,
       type: "character",
