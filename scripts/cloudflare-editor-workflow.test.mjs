@@ -178,7 +178,7 @@ test("Cloudflare Pages deploy waits for successful master CI", async () => {
   );
   assert.equal(
     setupNode.uses,
-    "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
+    "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
   );
   assert.equal(setupNode.with["node-version"], 22);
 

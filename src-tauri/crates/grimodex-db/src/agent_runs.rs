@@ -1,6 +1,6 @@
 //! Native-owned durable AgentRun operations. No renderer SQL is accepted here.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 
@@ -508,6 +508,77 @@ pub fn get_run_status(db: &Database, run_id: &str) -> Result<Option<RunStatus>> 
                 RunStatus::from_row,
             )
             .optional()?)
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(try_from = "BTreeMap<String, String>")]
+pub struct TurnPersistenceRequest {
+    project_id: String,
+    chat_session_id: String,
+    user_message_id: String,
+    assistant_message_id: String,
+}
+
+impl TryFrom<BTreeMap<String, String>> for TurnPersistenceRequest {
+    type Error = anyhow::Error;
+
+    fn try_from(mut fields: BTreeMap<String, String>) -> Result<Self> {
+        let mut id = |name| {
+            fields
+                .remove(name)
+                .filter(|value| !value.is_empty() && value.trim() == value)
+                .with_context(|| format!("{name} must be a non-empty, trimmed string"))
+        };
+        let request = Self {
+            project_id: id("projectId")?,
+            chat_session_id: id("chatSessionId")?,
+            user_message_id: id("userMessageId")?,
+            assistant_message_id: id("assistantMessageId")?,
+        };
+        if let Some((name, _)) = fields.first_key_value() {
+            anyhow::bail!("unknown field `{name}`");
+        }
+        Ok(request)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnPersistence {
+    pub user_message_complete: bool,
+    pub assistant_message_complete: bool,
+}
+
+pub fn read_turn_persistence(
+    db: &Database,
+    request: TurnPersistenceRequest,
+) -> Result<TurnPersistence> {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "WITH scoped_session AS (
+                 SELECT id FROM chat_sessions WHERE project_id=?1 AND id=?2
+             )
+             SELECT EXISTS(
+                 SELECT 1 FROM chat_messages m JOIN scoped_session s ON s.id=m.session_id
+                 WHERE m.id=?3 AND m.role='user'
+             ), EXISTS(
+                 SELECT 1 FROM chat_messages m JOIN scoped_session s ON s.id=m.session_id
+                 WHERE m.id=?4 AND m.role='assistant' AND (m.content<>'' OR m.metadata IS NOT NULL)
+             )",
+            params![
+                request.project_id,
+                request.chat_session_id,
+                request.user_message_id,
+                request.assistant_message_id,
+            ],
+            |row| {
+                Ok(TurnPersistence {
+                    user_message_complete: row.get(0)?,
+                    assistant_message_complete: row.get(1)?,
+                })
+            },
+        )?)
     })
 }
 

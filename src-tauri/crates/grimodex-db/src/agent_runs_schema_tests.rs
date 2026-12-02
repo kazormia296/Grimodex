@@ -52,6 +52,109 @@ fn start<'a>(run_id: &'a str, session: &'a str, owner: &'a str) -> RunStart<'a> 
     }
 }
 
+#[test]
+fn read_turn_persistence_checks_legacy_messages_without_writing() {
+    let db = current_schema_memory().expect("schema");
+    seed(&db, &["s", "other"]);
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO projects (id) VALUES ('other-project');
+             INSERT INTO chat_messages (id,session_id,role,content,metadata) VALUES
+                ('user-message','s','user','',NULL),
+                ('reserved','s','assistant','',NULL),
+                ('body','s','assistant','answer',NULL),
+                ('metadata','s','assistant','','{}');",
+        )?;
+        Ok(())
+    })
+    .expect("seed messages");
+    agent_runs::start_run(&db, &start("r", "s", "owner")).expect("seed run");
+
+    let snapshot = || {
+        db.with_conn(|conn| {
+            let clock = crate::read_db_clock(conn)?;
+            let mut stmt = conn.prepare("SELECT * FROM agent_runs WHERE run_id='r'")?;
+            let column_count = stmt.column_count();
+            let run = stmt.query_row([], |row| {
+                (0..column_count)
+                    .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })?;
+            Ok((clock, run))
+        })
+        .expect("clock and run snapshot")
+    };
+    let before = snapshot();
+
+    for (project, session, user, assistant, expected) in [
+        ("p", "s", "user-message", "body", (true, true)),
+        ("p", "s", "user-message", "metadata", (true, true)),
+        ("p", "s", "user-message", "reserved", (true, false)),
+        ("p", "s", "user-message", "missing", (true, false)),
+        ("p", "s", "missing", "body", (false, true)),
+        ("p", "s", "missing-u", "missing-a", (false, false)),
+        ("p", "s", "body", "user-message", (false, false)),
+        ("p", "other", "user-message", "body", (false, false)),
+        ("other-project", "s", "user-message", "body", (false, false)),
+    ] {
+        let request = serde_json::from_value(json!({
+            "projectId": project,
+            "chatSessionId": session,
+            "userMessageId": user,
+            "assistantMessageId": assistant,
+        }))
+        .expect("valid request");
+        let actual = agent_runs::read_turn_persistence(&db, request).expect("read persistence");
+        assert_eq!(
+            serde_json::to_value(actual).expect("serialize persistence"),
+            json!({
+                "userMessageComplete": expected.0,
+                "assistantMessageComplete": expected.1,
+            }),
+            "{project}/{session}/{user}/{assistant}"
+        );
+    }
+    assert_eq!(snapshot(), before);
+}
+
+#[test]
+fn read_turn_persistence_rejects_invalid_payloads() {
+    let valid = json!({
+        "projectId": "p",
+        "chatSessionId": "s",
+        "userMessageId": "u",
+        "assistantMessageId": "a",
+    });
+    let parse = serde_json::from_value::<agent_runs::TurnPersistenceRequest>;
+    assert!(parse(valid.clone()).is_ok());
+    for field in [
+        "projectId",
+        "chatSessionId",
+        "userMessageId",
+        "assistantMessageId",
+    ] {
+        for invalid in [
+            json!(""),
+            json!(" "),
+            json!(" id"),
+            json!("id "),
+            json!(1),
+            json!(null),
+        ] {
+            let mut payload = valid.clone();
+            payload[field] = invalid;
+            assert!(parse(payload.clone()).is_err(), "{payload}");
+        }
+        let mut payload = valid.clone();
+        payload.as_object_mut().unwrap().remove(field);
+        assert!(parse(payload).is_err(), "missing {field}");
+    }
+    let mut unknown = valid;
+    unknown["route"] = json!("legacy");
+    assert!(parse(unknown).is_err());
+    assert!(parse(json!(["p", "s", "u", "a"])).is_err());
+}
+
 const EXECUTION_ID: &str = "execution";
 
 fn ledger_entry(id: &str) -> LedgerEntry {

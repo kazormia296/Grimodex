@@ -35,6 +35,7 @@ export declare class Backend {
   agentRunListFinalizing(payload: any): Promise<string>
   /** Returns JSON null or a run status with `ownedByCaller`. */
   agentRunGetStatus(payload: any): Promise<string>
+  agentRunReadTurnPersistence(payload: any): Promise<string>
   /** Returns JSON null or the session's unfinished run status with `ownedByCaller`. */
   agentRunGetUnfinishedForSession(payload: any): Promise<string>
   /**

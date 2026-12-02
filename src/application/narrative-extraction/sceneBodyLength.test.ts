@@ -104,6 +104,18 @@ describe("measureSceneCanonicalBodyLength", () => {
     expect(result.canonicalLength).toBe(await sealedLength(content, sourceUri));
   });
 
+  it.each(["{}", '{"type":"doc","content":[]}'])(
+    "reports 0 for the stored empty body %s",
+    async (content) => {
+      const result = await measureSceneCanonicalBodyLength(
+        "project-a",
+        "scene-a",
+        { loadSourceRows: async () => [row({ content })] },
+      );
+      expect(result.canonicalLength).toBe(0);
+    },
+  );
+
   it("reports 0 for an empty body", async () => {
     const empty = JSON.stringify({
       type: "doc",
