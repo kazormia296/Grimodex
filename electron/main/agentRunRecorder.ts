@@ -111,6 +111,8 @@ interface TrackedRun {
 
 interface Operation {
   binding: RunBinding;
+  startFingerprint: string;
+  assistantMessageId: string;
   ready: Promise<TrackedRun | undefined>;
   run?: TrackedRun;
 }
@@ -750,17 +752,36 @@ export function createAgentRunRecorder({
       if (scope.quiescing) return { kind: "unrecorded" };
       if (!isEnabled()) return { kind: "not_recording" };
       const { senderId, operationId, projectId, chatSessionId } = input;
+      const fields = {
+        projectId,
+        chatSessionId,
+        route: input.route,
+        mastraMemoryTurn: input.mastraMemoryTurn ?? false,
+        userMessageId: input.userMessageId,
+        assistantMessageId: input.assistantMessageId,
+        providerId: input.providerId,
+        modelId: input.modelId,
+        endpointHash: input.endpointHash,
+        supersede: input.supersede,
+      };
+      const startFingerprint = JSON.stringify(fields);
       const key = operationKey(input);
       let operation = scope.operations.get(key);
       if (!operation) {
         const binding = { senderId, operationId, projectId, chatSessionId };
         const pending: Operation = {
           binding,
+          startFingerprint,
+          assistantMessageId: fields.assistantMessageId,
           ready: track(
             scope,
             Promise.resolve()
               .then(async () => {
-                const run = await startRun(scope, input, binding);
+                const run = await startRun(
+                  scope,
+                  { senderId, operationId, ...fields },
+                  binding,
+                );
                 pending.run = run;
                 return run;
               })
@@ -770,10 +791,7 @@ export function createAgentRunRecorder({
         operation = pending;
         scope.operations.set(key, operation);
       }
-      if (
-        operation.binding.projectId !== projectId ||
-        operation.binding.chatSessionId !== chatSessionId
-      ) {
+      if (operation.startFingerprint !== startFingerprint) {
         return { kind: "unrecorded" };
       }
       const run = await operation.ready;
@@ -789,6 +807,7 @@ export function createAgentRunRecorder({
         if (
           operation &&
           operation.binding.projectId === input.projectId &&
+          operation.assistantMessageId === input.chatMessageId &&
           isEnabled()
         ) {
           scope.refused.add(operation.run ?? operation);
@@ -802,6 +821,8 @@ export function createAgentRunRecorder({
           scope,
           input,
           async (run) => {
+            if (chatMessageId !== run.persistenceKey.assistantMessageId)
+              return "failed";
             const validToolUses = toolUses.filter(
               ({ id }) =>
                 typeof id === "string" && id !== "" && id === id.trim(),

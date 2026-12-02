@@ -32,7 +32,12 @@ const turn = {
 const call = { executionId: "execution", toolCallId: "call" };
 const toolName = "update_event";
 const modelInput = { eventId: "event-1", title: "Updated" };
-const response = { ...turn, ...call, chatMessageId: "message", model: "model" };
+const response = {
+  ...turn,
+  ...call,
+  chatMessageId: turn.assistantMessageId,
+  model: "model",
+};
 const target: AgentApprovalTarget = {
   summary: "Update event event-1",
   basis: [{ sourceKind: "event", sourceId: "event-1", version: "v1" }],

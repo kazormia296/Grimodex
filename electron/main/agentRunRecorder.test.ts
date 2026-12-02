@@ -24,7 +24,7 @@ const turn = {
 const response = {
   ...turn,
   executionId: "execution",
-  chatMessageId: "model-message",
+  chatMessageId: turn.assistantMessageId,
   model: "model",
   toolUses: [
     { id: "write-1", name: "write", input: { title: "private body" } },
@@ -415,6 +415,13 @@ describe("AgentRun recorder", () => {
     const recorded = { kind: "recorded", runId: "run-1" };
     expect(await Promise.all([first, second])).toEqual([recorded, recorded]);
     expect(await recorder.start(turn)).toEqual(recorded);
+    expect(
+      await recorder.start({
+        ...turn,
+        mastraMemoryTurn: false,
+        supersede: undefined,
+      }),
+    ).toEqual(recorded);
     expect(backend.agentRunStart).toHaveBeenCalledExactlyOnceWith({
       runId: "run-1",
       projectId: "project",
@@ -433,6 +440,45 @@ describe("AgentRun recorder", () => {
       kind: "recorded",
       runId: "run-2",
     });
+  });
+
+  it.each(
+    Object.entries({
+      route: "legacy",
+      mastraMemoryTurn: true,
+      userMessageId: "other-user",
+      assistantMessageId: "other-assistant",
+      providerId: "other-provider",
+      modelId: "other-model",
+      endpointHash: "other-endpoint-hash",
+      supersede: "other-run",
+      projectId: "other-project",
+      chatSessionId: "other-chat",
+    } as const),
+  )("refuses a start replay with a changed %s", async (field, value) => {
+    const { backend, recorder } = fixture();
+    const input = { ...turn, route: "mastra" } as const;
+    const started = { kind: "recorded", runId: "run-1" };
+    expect(await recorder.start(input)).toEqual(started);
+    expect(await recorder.start({ ...input, [field]: value })).toEqual({
+      kind: "unrecorded",
+    });
+    expect(await recorder.start(input)).toEqual(started);
+    expect(backend.agentRunStart).toHaveBeenCalledTimes(1);
+    expect(backend.agentRunStartSuperseding).not.toHaveBeenCalled();
+    expect(await recorder.recordResponse(response)).toBe("recorded");
+    expect(recorder.resolveRun(resolveInput)).toMatchObject(started);
+  });
+
+  it("refuses a legacy fallback during a pending Mastra start", async () => {
+    const { backend, recorder } = fixture();
+    const mastra = recorder.start({ ...turn, route: "mastra" });
+    const legacy = recorder.start(turn);
+    expect(await Promise.all([mastra, legacy])).toEqual([
+      { kind: "recorded", runId: "run-1" },
+      { kind: "unrecorded" },
+    ]);
+    expect(backend.agentRunStart).toHaveBeenCalledTimes(1);
   });
 
   it("uses the interrupted Run version for a superseding start and closes its old handle", async () => {
@@ -521,6 +567,40 @@ describe("AgentRun recorder", () => {
     }
     expect(backend.agentRunAppendToolCalls).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    {
+      kind: "with tools",
+      toolUses: [...response.toolUses, { ...response.toolUses[0], id: "" }],
+    },
+    { kind: "without tools", toolUses: [] },
+  ])(
+    "rejects a mismatched chatMessageId $kind without writes",
+    async ({ toolUses }) => {
+      const { backend, recorder } = fixture();
+      expect(await recorder.start(turn)).toEqual({
+        kind: "recorded",
+        runId: "run-1",
+      });
+      expect(
+        await recorder.recordResponse({
+          ...response,
+          chatMessageId: "other-assistant",
+          toolUses,
+        }),
+      ).toBe("failed");
+      expect(backend.agentRunAppendToolCalls).not.toHaveBeenCalled();
+      expect(backend.agentRunAddAuditExecutionId).not.toHaveBeenCalled();
+      expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+      expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
+
+      expect(await recorder.recordResponse(response)).toBe("recorded");
+      expect(recorder.resolveRun(resolveInput)).toMatchObject({
+        kind: "recorded",
+        runId: "run-1",
+      });
+    },
+  );
 
   it("adds only the audit execution ID when all tool call IDs are blank", async () => {
     const { backend, recorder } = fixture();
@@ -1806,6 +1886,25 @@ describe("AgentRun recorder", () => {
         reason: "ledger_write_failed",
         expectedStatus: "waiting_approval",
       });
+    });
+
+    it("does not queue a resume mark for a mismatched chatMessageId during a switch", async () => {
+      const { backend, recorder } = fixture();
+      await recorder.start(turn);
+      backend.agentRunInterrupt.mockRejectedValueOnce(
+        new Error("AGENT_RUN_OWNER_MISMATCH"),
+      );
+      const lease = await recorder.beginSwitch("workspace_switched");
+      expect(lease.unsettled).toEqual(["run-1"]);
+      expect(
+        await recorder.recordResponse({
+          ...response,
+          chatMessageId: "other-assistant",
+        }),
+      ).toBe("failed");
+      await lease.resume(false);
+      expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+      expect(await recorder.recordResponse(response)).toBe("recorded");
     });
 
     it("T7 admits another Run while a resume mark is pending", async () => {
