@@ -18,8 +18,8 @@ import {
   canExposeResolvedCodexIdentity,
   canIncludeResolvedCodexContext,
   materializeResolvedCodexContext,
-  resolveCodexContexts,
 } from "@/features/codex/context/resolvedCodexContext";
+import { resolveCodexContextsForAi } from "@/features/codex/context/resolveCodexContextsForAi";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import {
   closeResolvedCodexForUnresolvableScene,
@@ -347,7 +347,7 @@ async function resolveEntriesForContext(
   const { sceneTimeIndex, resolutionMode } = deps.getTemporalResolution(
     request.projectId,
   );
-  const resolved = resolveCodexContexts({
+  const resolved = resolveCodexContextsForAi({
     entries,
     phases,
     phaseDetailOverrides: overrides,

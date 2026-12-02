@@ -245,19 +245,23 @@ describe("list_codex_tags", () => {
       insert into codex_tags values
         ('t-unused', 'p-a', 'unused', null, null, '${T}'),
         ('t-location', 'p-a', 'location', null, '["location"]', '${T}'),
-        ('t-hidden', 'p-a', 'hidden-only', null, '["character"]', '${T}');
+        ('t-hidden', 'p-a', 'hidden-only', null, '["character"]', '${T}'),
+        ('t-hid-only', 'p-a', 'hid-only', null, null, '${T}');
       insert into codex_entry_tags values
-        ('hid', 't-hidden'), ('hide-later', 't-hidden'),
+        ('hid', 't-hidden'), ('hide-later', 't-hidden'), ('hid', 't-hid-only'),
         ('b-pub', 't-hidden'), ('b-pub', 't-magic'), ('pub', 't-location');
     `);
       const result = await listCodexTags(h.ctx, { type });
+      // hide-later has a hidden Phase at s2: only that Phase's content is skipped (N1), so the entry is visible and counts.
+      // hid is hidden at base and b-pub is another project's: neither counts, and a tag used only by them stays at 0.
       expect(result.content).toEqual([
-        { id: "t-magic", name: "magic", usageCount: 1 },
+        { id: "t-magic", name: "magic", usageCount: 2 },
         ...(type
           ? []
           : [{ id: "t-location", name: "location", usageCount: 1 }]),
+        { id: "t-hidden", name: "hidden-only", usageCount: 1 },
         { id: "t-unused", name: "unused", usageCount: 0 },
-        { id: "t-hidden", name: "hidden-only", usageCount: 0 },
+        { id: "t-hid-only", name: "hid-only", usageCount: 0 },
       ]);
       expect(
         h.sent.filter(({ sql }) => sql.includes('from "codex_entries"')),

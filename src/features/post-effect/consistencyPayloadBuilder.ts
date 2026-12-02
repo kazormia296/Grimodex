@@ -20,8 +20,8 @@ import {
 import {
   canIncludeResolvedCodexContext,
   materializeResolvedCodexContext,
-  resolveCodexContexts,
 } from "@/features/codex/context/resolvedCodexContext";
+import { resolveCodexContextsForAi } from "@/features/codex/context/resolveCodexContextsForAi";
 import {
   closeResolvedCodexForUnresolvableScene,
   listEntryIdsClosedForAi,
@@ -275,7 +275,7 @@ async function buildCodexPayload(
   }
 
   const anchor = { kind: "scene" as const, sceneId };
-  const resolvedRaw = resolveCodexContexts({
+  const resolvedRaw = resolveCodexContextsForAi({
     entries: allEntries,
     phases: allPhases,
     phaseDetailOverrides: allOverrides,

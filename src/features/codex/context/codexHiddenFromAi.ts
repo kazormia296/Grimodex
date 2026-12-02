@@ -13,7 +13,7 @@ import {
   type CodexTextForAi,
 } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
 import { readAiPhaseModeValue, resolveAiPhaseMode } from "./aiPhaseResolution";
-import { resolveCodexContexts } from "./resolvedCodexContext";
+import { resolveCodexContextsForAi } from "./resolveCodexContextsForAi";
 
 // 判定の本体は共有の純関数（renderer と read core が同じ関数を呼ぶ）。型はそこへ移し、公開 API は変えない。
 export type { CodexTextForAi };
@@ -138,7 +138,7 @@ export async function resolveCodexForAi(input: {
       values.set(detail.definitionId, detail.value);
       baseDetailsByEntry.set(detail.entryId, values);
     }
-    const detailResolved = resolveCodexContexts({
+    const detailResolved = resolveCodexContextsForAi({
       entries: released,
       phases: releasedPhases,
       phaseDetailOverrides: overrides,

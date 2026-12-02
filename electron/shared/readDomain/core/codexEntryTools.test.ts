@@ -346,7 +346,8 @@ describe("get_codex_entry の共有 core", () => {
   it.each([
     ["visible", "e-public", true],
     ["base hidden", "e-hidden", false],
-    ["Phase hidden", "e-child", false],
+    // A hidden Phase hides only its own content (N1): the entry is still a visible reference target.
+    ["Phase hidden", "e-child", true],
     ["missing", "e-missing", false],
     ["other project", "e-other", false],
     ["null", null, false],
