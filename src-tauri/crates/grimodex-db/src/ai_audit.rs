@@ -1431,6 +1431,18 @@ impl Drop for PowerLossDurableCommitGuard<'_> {
     }
 }
 
+fn guard_for_durability(
+    conn: &Connection,
+    durability: AiAuditCommitDurability,
+) -> anyhow::Result<Option<PowerLossDurableCommitGuard<'_>>> {
+    match durability {
+        AiAuditCommitDurability::PowerLossDurable => {
+            PowerLossDurableCommitGuard::enable(conn).map(Some)
+        }
+        AiAuditCommitDurability::ConnectionDefault => Ok(None),
+    }
+}
+
 /// guard があれば戻し、戻せなければ戻し損ねの error を transaction の結果より優先して返す。
 fn finish_durable_commit<T>(
     guard: Option<PowerLossDurableCommitGuard<'_>>,
@@ -1524,12 +1536,7 @@ fn append_ai_audit_events_with_durability_and_busy(
     crate::nir1_local_audit::reject_reserved_events(events)?;
     conn.busy_timeout(busy_timeout)?;
     // BEGIN より前に作り、COMMIT／ROLLBACK の後に戻す。
-    let durable_commit = match durability {
-        AiAuditCommitDurability::PowerLossDurable => {
-            Some(PowerLossDurableCommitGuard::enable(conn)?)
-        }
-        AiAuditCommitDurability::ConnectionDefault => None,
-    };
+    let durable_commit = guard_for_durability(conn, durability)?;
     // DR-CP4-V-6: both states are read under this transaction's write lock
     // (after BEGIN IMMEDIATE, before COMMIT), so no other commit falls between
     // them. A failed read only means nothing is recorded; it never fails the
@@ -2705,6 +2712,8 @@ impl Database {
         })
     }
 }
+
+mod mastra_background;
 
 #[cfg(test)]
 mod durability_tests;

@@ -2630,6 +2630,7 @@ pub struct AppState {
     /// AI 設定ファイル `<app_data>/ai-settings.json`（Tauri の `AiSettingsPath` 相当）。
     /// キーは含まず、renderer に返して安全（keyring/safeStorage と分離）。
     pub ai_settings_path: PathBuf,
+    pub mastra_memory_consent: crate::mastra_background_consent::Store,
     /// Profile-wide D2a gate. This file is independent of workspace SQLite
     /// and is loaded before any renderer or workspace event is published.
     pub profile_egress: ProfileEgressState,
@@ -2873,6 +2874,7 @@ impl AppState {
             events,
             codex_matcher: Mutex::new(None),
             ai_settings_path: dir.join("ai-settings.json"),
+            mastra_memory_consent: crate::mastra_background_consent::Store::new(&dir),
             profile_egress: ProfileEgressState::new(dir.join("profile-egress.json"))?,
             chat_streams: StreamAbortRegistry::new(),
             agent_sends: StreamAbortRegistry::new(),

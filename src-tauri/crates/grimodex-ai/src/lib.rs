@@ -195,6 +195,67 @@ impl AiProvider {
         }
     }
 
+    /// The endpoint used by single-shot chat. Keep the provider request and the
+    /// disclosure for an automatic memory send bound to the same URL.
+    fn chat_url(
+        &self,
+        endpoints: ProviderEndpoints<'_>,
+        model: &str,
+        variant: Option<&str>,
+    ) -> String {
+        if matches!(self, Self::AiNovelist) && !ai_novelist::is_v1_variant(variant, model) {
+            return self.base_url(endpoints);
+        }
+        if ai_responses::uses_responses_api(self, variant) {
+            return self.responses_url(endpoints);
+        }
+        if matches!(self, Self::Anthropic) {
+            return self.anthropic_messages_url(endpoints);
+        }
+        self.chat_completions_url(endpoints, variant)
+    }
+
+    fn chat_completions_url(
+        &self,
+        endpoints: ProviderEndpoints<'_>,
+        variant: Option<&str>,
+    ) -> String {
+        format!(
+            "{}/chat/completions",
+            self.openai_compat_base_url(endpoints, variant)
+        )
+    }
+
+    fn anthropic_messages_url(&self, endpoints: ProviderEndpoints<'_>) -> String {
+        format!("{}/messages", self.base_url(endpoints))
+    }
+
+    fn responses_url(&self, endpoints: ProviderEndpoints<'_>) -> String {
+        format!("{}/responses", self.base_url(endpoints))
+    }
+
+    pub fn disclosed_chat_destination(
+        &self,
+        endpoints: ProviderEndpoints<'_>,
+        model: &str,
+        variant: Option<&str>,
+    ) -> anyhow::Result<String> {
+        anyhow::ensure!(!matches!(self, Self::Cli), "MEMORY_DESTINATION_UNAVAILABLE");
+        let raw = self.chat_url(endpoints, model, variant);
+        let url = reqwest::Url::parse(&raw)
+            .map_err(|_| anyhow::anyhow!("MEMORY_DESTINATION_UNAVAILABLE"))?;
+        anyhow::ensure!(
+            matches!(url.scheme(), "https" | "http")
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "MEMORY_DESTINATION_UNAVAILABLE"
+        );
+        Ok(url.to_string())
+    }
+
     /// Models endpoint URL.
     pub fn models_url(&self, ep: ProviderEndpoints<'_>, api_variant: Option<&str>) -> String {
         match self {
@@ -2889,27 +2950,52 @@ pub async fn send_chat(
     messages: &[(&str, &str)],
 ) -> anyhow::Result<ChatResponse> {
     let client = reqwest::Client::new();
+    send_chat_using(&client, params, messages).await
+}
+
+/// Background memory may contact only the disclosed endpoint and may submit
+/// one request. Interactive chat retains its regular transport settings.
+pub async fn send_background_memory_chat(
+    params: &ChatParams<'_>,
+    messages: &[(&str, &str)],
+) -> anyhow::Result<ChatResponse> {
+    anyhow::ensure!(!params.retry_429, "background memory retry is not allowed");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()?;
+    send_chat_using(&client, params, messages).await
+}
+
+async fn send_chat_using(
+    client: &reqwest::Client,
+    params: &ChatParams<'_>,
+    messages: &[(&str, &str)],
+) -> anyhow::Result<ChatResponse> {
     log_ai_route("send_chat", params, 0);
 
     // AI のべりすと legacy は独自フォーマット。v1 は OpenAI 互換分岐へ合流。
     if matches!(params.provider, AiProvider::AiNovelist) && !is_ainoverist_v1(params) {
-        return send_chat_ainoverist(&client, params, messages).await;
+        return send_chat_ainoverist(client, params, messages).await;
     }
 
     // OpenAI Responses API (/v1/responses) 経路。OpenAI 直 / 互換 gateway で
     // api_variant=="responses" のとき chat/completions ではなく Responses 形式で送る。
     if crate::ai_responses::uses_responses_api(params.provider, params.api_variant.as_deref()) {
-        return crate::ai_responses::send(params, messages).await;
+        return crate::ai_responses::send_using(client, params, messages).await;
     }
 
     match params.provider {
         AiProvider::Anthropic => {
             #[cfg(feature = "local-memory-measurement")]
-            let client = MP10_LOCAL_CLIENT.try_with(Clone::clone).unwrap_or(client);
+            let local_client = MP10_LOCAL_CLIENT.try_with(Clone::clone).ok();
+            #[cfg(feature = "local-memory-measurement")]
+            let client = local_client.as_ref().unwrap_or(client);
             let body = build_anthropic_chat_body(params, messages, false);
 
             let resp = anthropic_send(
-                anthropic_request(&client, params, &body),
+                anthropic_request(client, params, &body),
                 params.http_retry_observer.as_deref(),
             )
             .await?;
@@ -2956,7 +3042,7 @@ pub async fn send_chat(
                 params.fusion,
             );
 
-            let req = openai_compat_request(&client, params, &body);
+            let req = openai_compat_request(client, params, &body);
             let resp = send_with_429_retry(
                 req,
                 params.retry_429,
@@ -3869,7 +3955,7 @@ fn anthropic_request(
     params: &ChatParams<'_>,
     body: &serde_json::Value,
 ) -> reqwest::RequestBuilder {
-    let url = format!("{}/messages", params.provider.base_url(params.endpoints));
+    let url = params.provider.anthropic_messages_url(params.endpoints);
     let mut req = client
         .post(url)
         .header("x-api-key", params.api_key)
@@ -3918,12 +4004,9 @@ fn openai_compat_request(
     params: &ChatParams<'_>,
     body: &serde_json::Value,
 ) -> reqwest::RequestBuilder {
-    let url = format!(
-        "{}/chat/completions",
-        params
-            .provider
-            .openai_compat_base_url(params.endpoints, params.api_variant.as_deref())
-    );
+    let url = params
+        .provider
+        .chat_completions_url(params.endpoints, params.api_variant.as_deref());
     let mut req = client.post(url).header("content-type", "application/json");
     let needs_auth = match params.provider {
         AiProvider::Ollama => false,
