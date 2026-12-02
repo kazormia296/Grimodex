@@ -279,6 +279,170 @@ mod tests {
         let _shared = try_acquire_shared(&dir.0).unwrap();
     }
 
+    // ─── 別 process との排他 ────────────────────────────────────────────────
+    // 契約は Native と MCP という別 process の間の排他。同じ process の試験では、OS ごとの
+    // lock の意味（flock／LockFileEx）と、process の死亡で lock が解ける性質が見えないので、
+    // この試験の binary を子として起動し、lease を保持させる。
+
+    const CHILD_DIR_ENV: &str = "GRIMODEX_PROFILE_LEASE_CHILD_DIR";
+    const CHILD_MODE_ENV: &str = "GRIMODEX_PROFILE_LEASE_CHILD_MODE";
+    const CHILD_MARKER: &str = "PROFILE_LEASE_CHILD:";
+
+    /// 別 process の子として起動されたときだけ働く（普通の実行では何もしない）。lease を取り、
+    /// 結果を 1 行で知らせ、取れたなら親が stdin を閉じる（または子を殺す）まで保持する。
+    #[test]
+    fn lease_child_helper() {
+        use std::io::{Read, Write};
+
+        let Some(dir) = std::env::var_os(CHILD_DIR_ENV) else {
+            return;
+        };
+        let mode = std::env::var(CHILD_MODE_ENV).expect("child mode");
+        let lease = match mode.as_str() {
+            "shared" => try_acquire_shared(Path::new(&dir)),
+            "exclusive" => try_acquire_exclusive(Path::new(&dir)),
+            other => panic!("unknown child mode {other}"),
+        };
+        let status = match &lease {
+            Ok(_) => "HELD",
+            Err(ProfileLeaseError::Busy) => "BUSY",
+            Err(ProfileLeaseError::Unavailable(_)) => "UNAVAILABLE",
+        };
+        // libtest は `test <name> ... ` を先に出すので、改行から始めて印を行頭に置く。
+        let mut stdout = io::stdout();
+        writeln!(stdout, "\n{CHILD_MARKER}{status}").unwrap();
+        stdout.flush().unwrap();
+        if lease.is_ok() {
+            let mut sink = Vec::new();
+            let _ = io::stdin().read_to_end(&mut sink);
+        }
+    }
+
+    /// 別 process の lease の保持者。`status` は子が知らせた "HELD"／"BUSY"／"UNAVAILABLE"。
+    struct ChildLease {
+        child: std::process::Child,
+        // 子の最後の出力（libtest の結果行）が壊れた pipe に当たらないよう、終了まで開けておく。
+        _stdout: std::io::BufReader<std::process::ChildStdout>,
+        status: String,
+    }
+
+    impl ChildLease {
+        fn spawn(dir: &Path, mode: &str) -> Self {
+            use std::io::BufRead;
+            use std::process::{Command, Stdio};
+
+            // 試験 binary の中の名前は crate 名を含まない（`profile_lease::tests::…`）。
+            let test_name = format!(
+                "{}::lease_child_helper",
+                module_path!().split_once("::").expect("crate prefix").1
+            );
+            let mut child = Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", &test_name, "--nocapture", "--test-threads=1"])
+                .env(CHILD_DIR_ENV, dir)
+                .env(CHILD_MODE_ENV, mode)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn the lease child");
+            let mut stdout = std::io::BufReader::new(child.stdout.take().expect("child stdout"));
+            let mut status = None;
+            loop {
+                let mut line = String::new();
+                if stdout.read_line(&mut line).expect("read child output") == 0 {
+                    break;
+                }
+                // 行頭でなくても拾う（印を見失うと、lease を保持する子と親が互いを待って止まる）。
+                if let Some(at) = line.find(CHILD_MARKER) {
+                    status = Some(line[at + CHILD_MARKER.len()..].trim().to_string());
+                    break;
+                }
+            }
+            Self {
+                child,
+                _stdout: stdout,
+                status: status.expect("the child reported its lease status"),
+            }
+        }
+
+        /// stdin を閉じて子を正常に終わらせる（保持していた lease は子の終了で解ける）。
+        fn release(mut self) {
+            drop(self.child.stdin.take());
+            assert!(self.child.wait().expect("wait for the child").success());
+        }
+
+        /// 子を強制終了する（process の死亡で lock が解けることの確認用）。
+        fn kill(mut self) {
+            self.child.kill().expect("kill the child");
+            let _ = self.child.wait();
+        }
+    }
+
+    #[test]
+    fn an_exclusive_lease_in_another_process_blocks_every_other_lease() {
+        let dir = TempDir::new();
+        let holder = ChildLease::spawn(&dir.0, "exclusive");
+        assert_eq!(holder.status, "HELD");
+        assert!(matches!(
+            try_acquire_shared(&dir.0),
+            Err(ProfileLeaseError::Busy)
+        ));
+        assert!(matches!(
+            try_acquire_exclusive(&dir.0),
+            Err(ProfileLeaseError::Busy)
+        ));
+        holder.release();
+        drop(try_acquire_exclusive(&dir.0).unwrap());
+    }
+
+    #[test]
+    fn a_shared_lease_in_another_process_blocks_exclusive_but_not_shared() {
+        let dir = TempDir::new();
+        let holder = ChildLease::spawn(&dir.0, "shared");
+        assert_eq!(holder.status, "HELD");
+        assert!(matches!(
+            try_acquire_exclusive(&dir.0),
+            Err(ProfileLeaseError::Busy)
+        ));
+        drop(try_acquire_shared(&dir.0).unwrap());
+        holder.release();
+        drop(try_acquire_exclusive(&dir.0).unwrap());
+    }
+
+    #[test]
+    fn leases_held_by_this_process_are_busy_for_another_process() {
+        let dir = TempDir::new();
+        {
+            let _exclusive = try_acquire_exclusive(&dir.0).unwrap();
+            for mode in ["shared", "exclusive"] {
+                let child = ChildLease::spawn(&dir.0, mode);
+                assert_eq!(child.status, "BUSY", "{mode} while exclusive is held here");
+                child.release();
+            }
+        }
+        let _shared = try_acquire_shared(&dir.0).unwrap();
+        let exclusive_child = ChildLease::spawn(&dir.0, "exclusive");
+        assert_eq!(exclusive_child.status, "BUSY");
+        exclusive_child.release();
+        let shared_child = ChildLease::spawn(&dir.0, "shared");
+        assert_eq!(shared_child.status, "HELD");
+        shared_child.release();
+    }
+
+    #[test]
+    fn a_killed_process_releases_its_lease() {
+        let dir = TempDir::new();
+        let holder = ChildLease::spawn(&dir.0, "exclusive");
+        assert_eq!(holder.status, "HELD");
+        assert!(matches!(
+            try_acquire_shared(&dir.0),
+            Err(ProfileLeaseError::Busy)
+        ));
+        holder.kill();
+        // MCP が異常終了しても、Native の activation を塞ぎ続けない。
+        drop(try_acquire_exclusive(&dir.0).unwrap());
+    }
+
     #[test]
     fn error_codes_are_stable() {
         assert_eq!(ProfileLeaseError::Busy.code(), "PROFILE_LEASE_BUSY");
