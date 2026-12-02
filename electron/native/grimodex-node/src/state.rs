@@ -2832,6 +2832,9 @@ impl AppState {
         // best-effort。失敗しても global-settings の read は default へ
         // フォールバックし、write 時に改めてエラーになる。
         let _ = std::fs::create_dir_all(&dir);
+        if let Err(error) = grimodex_db::profile_lease::ensure_lock_file(&dir) {
+            tracing::warn!(code = error.code(), "profile lease lock file was not initialized");
+        }
         // resource rootは存在を要求しない。パッケージ不備/モデル未DLでもBackend全体は
         // 起動し、semantic invokeだけが明示的なmodel missing errorになる契約。
         let events = EventQueue::new();
