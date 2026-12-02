@@ -2,6 +2,9 @@ mod chronicle_snapshot;
 mod convert;
 mod db;
 mod license_gate;
+// Used by the PR that lifts the MCP tool denial.
+#[cfg_attr(not(test), allow(dead_code))]
+mod profile_state;
 mod sanitize;
 mod server;
 mod tools;

@@ -4364,6 +4364,168 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chronicle_tools_omit_codex_ids_and_names_with_unknown_context_modes() {
+        let server = make_server(false);
+        seed_scene(&server, "p1", "s1");
+        seed_event(&server, "p1", "event-base", "Event", "a0");
+        seed_event(&server, "p1", "event-phase", "Event", "a1");
+        seed_event(&server, "p1", "event-visible", "Event", "a2");
+        {
+            let conn = server.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO codex_entries (id, project_id, name, context_mode)
+                 VALUES ('unknown-base', 'p1', 'Unknown Base Person', 'future-mode'),
+                        ('unknown-phase', 'p1', 'Unknown Phase Person', 'mentioned'),
+                        ('hero', 'p1', 'Hero', 'always'),
+                        ('companion', 'p1', 'Companion', 'mentioned'),
+                        ('place', 'p1', 'Visible Place', 'suppress');
+                 INSERT INTO codex_entry_phases (id, entry_id, label, context_mode_override)
+                 VALUES ('unknown-phase-row', 'unknown-phase', '', 'future-mode'),
+                        ('place-phase-row', 'place', '', 'always');
+                 UPDATE events SET primary_codex_id = 'unknown-base',
+                     location_codex_id = 'unknown-phase', start_time = 1, start_granularity = 'day'
+                 WHERE id = 'event-base';
+                 UPDATE events SET primary_codex_id = 'unknown-phase',
+                     location_codex_id = 'unknown-base', start_time = 2, start_granularity = 'day'
+                 WHERE id = 'event-phase';
+                 UPDATE events SET primary_codex_id = 'hero',
+                     location_codex_id = 'place', start_time = 3, start_granularity = 'day'
+                 WHERE id = 'event-visible';
+                 INSERT INTO event_participants (event_id, codex_entry_id, role)
+                 VALUES ('event-base', 'unknown-phase', 'supporting'),
+                        ('event-phase', 'unknown-base', 'supporting'),
+                        ('event-visible', 'companion', 'supporting');
+                 INSERT INTO scene_events (scene_id, event_id) VALUES ('s1', 'event-visible');",
+            )
+            .unwrap();
+        }
+
+        let list = result_json(
+            &list_events(&server, ListEventsParams { kind: None, scene_id: None })
+                .await
+                .unwrap(),
+        );
+        let events = list["events"].as_array().unwrap();
+        let missing_timeline = result_json(
+            &get_character_timeline(
+                &server,
+                GetCharacterTimelineParams {
+                    codex_id: "missing-codex".into(),
+                    scene_id: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(missing_timeline.is_null());
+        let mut outputs = Vec::new();
+        for (event_id, codex_id) in [("event-base", "unknown-base"), ("event-phase", "unknown-phase")] {
+            let listed = events.iter().find(|event| event["id"] == event_id).unwrap();
+            assert_eq!(
+                listed["primaryCharacter"],
+                serde_json::Value::Null,
+                "{event_id}"
+            );
+
+            let detail = result_json(
+                &get_event_detail(
+                    &server,
+                    GetEventDetailParams {
+                        event_id: event_id.into(),
+                        scene_id: None,
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(detail["primaryCharacter"], serde_json::Value::Null);
+            assert_eq!(detail["location"], serde_json::Value::Null);
+            assert!(detail["participants"].as_array().unwrap().is_empty());
+
+            let timeline = result_json(
+                &get_character_timeline(
+                    &server,
+                    GetCharacterTimelineParams {
+                        codex_id: codex_id.into(),
+                        scene_id: None,
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(timeline, missing_timeline);
+            outputs.extend([detail, timeline]);
+        }
+
+        let listed = events
+            .iter()
+            .find(|event| event["id"] == "event-visible")
+            .unwrap();
+        assert_eq!(listed["primaryCharacter"], "Hero");
+        let detail = result_json(
+            &get_event_detail(
+                &server,
+                GetEventDetailParams {
+                    event_id: "event-visible".into(),
+                    scene_id: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(detail["primaryCharacter"], "Hero");
+        assert_eq!(detail["location"], "Visible Place");
+        assert_eq!(
+            detail["participants"],
+            serde_json::json!([{"codexId": "companion", "name": "Companion", "role": "supporting"}])
+        );
+        let timeline = result_json(
+            &get_character_timeline(
+                &server,
+                GetCharacterTimelineParams {
+                    codex_id: "hero".into(),
+                    scene_id: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(timeline["character"], "Hero");
+        assert_eq!(timeline["events"][0]["id"], "event-visible");
+
+        let state = result_json(
+            &get_chronicle_state(
+                &server,
+                GetChronicleStateParams {
+                    scene_id: Some("s1".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let characters = state["characters"].as_array().unwrap();
+        let hero = characters
+            .iter()
+            .find(|character| character["codexId"] == "hero")
+            .unwrap();
+        assert_eq!(hero["name"], "Hero");
+        assert_eq!(hero["location"], "Visible Place");
+
+        outputs.extend([list, detail, timeline, state]);
+        for output in outputs {
+            let json = output.to_string();
+            for hidden in [
+                "unknown-base",
+                "unknown-phase",
+                "Unknown Base Person",
+                "Unknown Phase Person",
+            ] {
+                assert!(!json.contains(hidden), "{hidden} leaked in {json}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn chronicle_state_null_without_events() {
         let server = make_server(false);
         seed_scene(&server, "p1", "s1");
