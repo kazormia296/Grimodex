@@ -1,0 +1,1946 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "id": "R1-unresolved-mode-closes-every-entry",
+      "scenes": [
+        {
+          "sceneId": "s1",
+          "sortOrder": "a1",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s2",
+          "sortOrder": "a2",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s3",
+          "sortOrder": "a3",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s4",
+          "sortOrder": "a4",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s5",
+          "sortOrder": "a5",
+          "rawStoryKey": null
+        }
+      ],
+      "entries": [
+        {
+          "id": "knight",
+          "contextMode": "mentioned",
+          "summary": "黒衣の騎士。素性は不明",
+          "content": "knightの本文"
+        },
+        {
+          "id": "alto",
+          "contextMode": "hidden",
+          "summary": "王弟の秘密",
+          "content": "altoの本文"
+        }
+      ],
+      "phases": [
+        {
+          "id": "identity",
+          "entryId": "knight",
+          "anchorNodeId": "s3",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "正体判明",
+          "contextModeOverride": "hidden",
+          "summaryOverride": "正体は王弟アルト"
+        },
+        {
+          "id": "release",
+          "entryId": "alto",
+          "anchorNodeId": "s2",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "release",
+          "contextModeOverride": "always",
+          "summaryOverride": "騎士団を率いる王弟"
+        }
+      ],
+      "queries": [
+        {
+          "sceneId": "s4",
+          "resolution": {
+            "kind": "unresolved"
+          },
+          "expectedTs": {
+            "hidden": ["knight", "alto"],
+            "chat": {},
+            "agent": {}
+          }
+        },
+        {
+          "sceneId": null,
+          "resolution": {
+            "kind": "unresolved"
+          },
+          "expectedTs": {
+            "hidden": ["knight", "alto"],
+            "chat": {},
+            "agent": {}
+          }
+        }
+      ],
+      "expectedMcp": {
+        "list": ["knight"],
+        "get": {
+          "knight": [],
+          "alto": null
+        }
+      }
+    },
+    {
+      "id": "R2-example-4-orphaned-hidden-phases",
+      "scenes": [
+        {
+          "sceneId": "s1",
+          "sortOrder": "a1",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s2",
+          "sortOrder": "a2",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s3",
+          "sortOrder": "a3",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s4",
+          "sortOrder": "a4",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s5",
+          "sortOrder": "a5",
+          "rawStoryKey": null
+        }
+      ],
+      "entries": [
+        {
+          "id": "knight",
+          "contextMode": "mentioned",
+          "summary": "黒衣の騎士。素性は不明",
+          "content": "knightの本文"
+        }
+      ],
+      "phases": [
+        {
+          "id": "deleted",
+          "entryId": "knight",
+          "anchorNodeId": "deleted-scene",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "deleted",
+          "contextModeOverride": "hidden",
+          "summaryOverride": "削除済みの起点の秘密"
+        },
+        {
+          "id": "null",
+          "entryId": "knight",
+          "anchorNodeId": null,
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "null",
+          "contextModeOverride": "hidden",
+          "summaryOverride": "起点未設定の秘密"
+        }
+      ],
+      "queries": [
+        {
+          "sceneId": "s4",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "黒衣の騎士。素性は不明"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        },
+        {
+          "sceneId": null,
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "黒衣の騎士。素性は不明"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        }
+      ],
+      "expectedMcp": {
+        "list": ["knight"],
+        "get": {
+          "knight": []
+        }
+      }
+    },
+    {
+      "id": "R3-example-1-missing-or-absent-scene",
+      "scenes": [
+        {
+          "sceneId": "s1",
+          "sortOrder": "a1",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s2",
+          "sortOrder": "a2",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s3",
+          "sortOrder": "a3",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s4",
+          "sortOrder": "a4",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s5",
+          "sortOrder": "a5",
+          "rawStoryKey": null
+        }
+      ],
+      "entries": [
+        {
+          "id": "knight",
+          "contextMode": "mentioned",
+          "summary": "黒衣の騎士。素性は不明",
+          "content": "knightの本文"
+        }
+      ],
+      "phases": [
+        {
+          "id": "identity",
+          "entryId": "knight",
+          "anchorNodeId": "s3",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "正体判明",
+          "contextModeOverride": "hidden",
+          "summaryOverride": "正体は王弟アルト"
+        }
+      ],
+      "queries": [
+        {
+          "sceneId": null,
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "黒衣の騎士。素性は不明"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        },
+        {
+          "sceneId": "missing",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "黒衣の騎士。素性は不明"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        }
+      ],
+      "expectedMcp": {
+        "list": ["knight"],
+        "get": {
+          "knight": []
+        }
+      }
+    },
+    {
+      "id": "R4-example-1-before-hidden-phase",
+      "scenes": [
+        {
+          "sceneId": "s1",
+          "sortOrder": "a1",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s2",
+          "sortOrder": "a2",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s3",
+          "sortOrder": "a3",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s4",
+          "sortOrder": "a4",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s5",
+          "sortOrder": "a5",
+          "rawStoryKey": null
+        }
+      ],
+      "entries": [
+        {
+          "id": "knight",
+          "contextMode": "mentioned",
+          "summary": "黒衣の騎士。素性は不明",
+          "content": "knightの本文"
+        }
+      ],
+      "phases": [
+        {
+          "id": "identity",
+          "entryId": "knight",
+          "anchorNodeId": "s3",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "正体判明",
+          "contextModeOverride": "hidden",
+          "summaryOverride": "正体は王弟アルト"
+        }
+      ],
+      "queries": [
+        {
+          "sceneId": "s1",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "黒衣の騎士。素性は不明"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        },
+        {
+          "sceneId": "s2",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "黒衣の騎士。素性は不明"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        }
+      ],
+      "expectedMcp": {
+        "list": ["knight"],
+        "get": {
+          "knight": []
+        }
+      }
+    },
+    {
+      "id": "R5-example-1-at-and-after-hidden-phase",
+      "scenes": [
+        {
+          "sceneId": "s1",
+          "sortOrder": "a1",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s2",
+          "sortOrder": "a2",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s3",
+          "sortOrder": "a3",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s4",
+          "sortOrder": "a4",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s5",
+          "sortOrder": "a5",
+          "rawStoryKey": null
+        }
+      ],
+      "entries": [
+        {
+          "id": "knight",
+          "contextMode": "mentioned",
+          "summary": "黒衣の騎士。素性は不明",
+          "content": "knightの本文"
+        }
+      ],
+      "phases": [
+        {
+          "id": "identity",
+          "entryId": "knight",
+          "anchorNodeId": "s3",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "正体判明",
+          "contextModeOverride": "hidden",
+          "summaryOverride": "正体は王弟アルト"
+        }
+      ],
+      "queries": [
+        {
+          "sceneId": "s3",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "黒衣の騎士。素性は不明"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        },
+        {
+          "sceneId": "s4",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "黒衣の騎士。素性は不明"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        }
+      ],
+      "expectedMcp": {
+        "list": ["knight"],
+        "get": {
+          "knight": []
+        }
+      }
+    },
+    {
+      "id": "R5-chat-keeps-prior-public-fold-agent-keeps-base",
+      "scenes": [
+        {
+          "sceneId": "s1",
+          "sortOrder": "a1",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s2",
+          "sortOrder": "a2",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s3",
+          "sortOrder": "a3",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s4",
+          "sortOrder": "a4",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s5",
+          "sortOrder": "a5",
+          "rawStoryKey": null
+        }
+      ],
+      "entries": [
+        {
+          "id": "knight",
+          "contextMode": "mentioned",
+          "summary": "黒衣の騎士。素性は不明",
+          "content": "knightの本文"
+        }
+      ],
+      "phases": [
+        {
+          "id": "identity",
+          "entryId": "knight",
+          "anchorNodeId": "s3",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "正体判明",
+          "contextModeOverride": "hidden",
+          "summaryOverride": "正体は王弟アルト"
+        },
+        {
+          "id": "public",
+          "entryId": "knight",
+          "anchorNodeId": "s2",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "public",
+          "contextModeOverride": "always",
+          "summaryOverride": "騎士団の指揮官"
+        }
+      ],
+      "queries": [
+        {
+          "sceneId": "s2",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "騎士団の指揮官"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        },
+        {
+          "sceneId": "s4",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "騎士団の指揮官"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        },
+        {
+          "sceneId": null,
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "黒衣の騎士。素性は不明"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        },
+        {
+          "sceneId": "missing",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "黒衣の騎士。素性は不明"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        }
+      ],
+      "expectedMcp": {
+        "list": ["knight"],
+        "get": {
+          "knight": ["public"]
+        }
+      }
+    },
+    {
+      "id": "R6-example-2-null-mode-inherits-before-hidden",
+      "scenes": [
+        {
+          "sceneId": "s1",
+          "sortOrder": "a1",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s2",
+          "sortOrder": "a2",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s3",
+          "sortOrder": "a3",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s4",
+          "sortOrder": "a4",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s5",
+          "sortOrder": "a5",
+          "rawStoryKey": null
+        }
+      ],
+      "entries": [
+        {
+          "id": "knight",
+          "contextMode": "mentioned",
+          "summary": "黒衣の騎士。素性は不明",
+          "content": "knightの本文"
+        }
+      ],
+      "phases": [
+        {
+          "id": "identity",
+          "entryId": "knight",
+          "anchorNodeId": "s3",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "正体判明",
+          "contextModeOverride": "hidden",
+          "summaryOverride": "正体は王弟アルト"
+        },
+        {
+          "id": "after",
+          "entryId": "knight",
+          "anchorNodeId": "s5",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "after",
+          "contextModeOverride": null,
+          "summaryOverride": "王弟アルトとして玉座を奪った"
+        }
+      ],
+      "queries": [
+        {
+          "sceneId": "s3",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "黒衣の騎士。素性は不明"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        },
+        {
+          "sceneId": "s4",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "黒衣の騎士。素性は不明"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        },
+        {
+          "sceneId": "s5",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "王弟アルトとして玉座を奪った"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        }
+      ],
+      "expectedMcp": {
+        "list": ["knight"],
+        "get": {
+          "knight": ["after"]
+        }
+      }
+    },
+    {
+      "id": "R7-public-mode-after-hidden",
+      "scenes": [
+        {
+          "sceneId": "s1",
+          "sortOrder": "a1",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s2",
+          "sortOrder": "a2",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s3",
+          "sortOrder": "a3",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s4",
+          "sortOrder": "a4",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s5",
+          "sortOrder": "a5",
+          "rawStoryKey": null
+        }
+      ],
+      "entries": [
+        {
+          "id": "knight",
+          "contextMode": "mentioned",
+          "summary": "黒衣の騎士。素性は不明",
+          "content": "knightの本文"
+        }
+      ],
+      "phases": [
+        {
+          "id": "identity",
+          "entryId": "knight",
+          "anchorNodeId": "s3",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "正体判明",
+          "contextModeOverride": "hidden",
+          "summaryOverride": "正体は王弟アルト"
+        },
+        {
+          "id": "reopen",
+          "entryId": "knight",
+          "anchorNodeId": "s4",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "reopen",
+          "contextModeOverride": "mentioned",
+          "summaryOverride": "王宮に姿を現す"
+        }
+      ],
+      "queries": [
+        {
+          "sceneId": "s3",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "黒衣の騎士。素性は不明"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        },
+        {
+          "sceneId": "s4",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "王宮に姿を現す"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        }
+      ],
+      "expectedMcp": {
+        "list": ["knight"],
+        "get": {
+          "knight": ["reopen"]
+        }
+      }
+    },
+    {
+      "id": "R8-example-3-hidden-phase-after-release",
+      "scenes": [
+        {
+          "sceneId": "s1",
+          "sortOrder": "a1",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s2",
+          "sortOrder": "a2",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s3",
+          "sortOrder": "a3",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s4",
+          "sortOrder": "a4",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s5",
+          "sortOrder": "a5",
+          "rawStoryKey": null
+        }
+      ],
+      "entries": [
+        {
+          "id": "alto",
+          "contextMode": "hidden",
+          "summary": "王弟の秘密",
+          "content": "altoの本文"
+        }
+      ],
+      "phases": [
+        {
+          "id": "release",
+          "entryId": "alto",
+          "anchorNodeId": "s2",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "release",
+          "contextModeOverride": "always",
+          "summaryOverride": "騎士団を率いる王弟"
+        },
+        {
+          "id": "rehide",
+          "entryId": "alto",
+          "anchorNodeId": "s4",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "rehide",
+          "contextModeOverride": "hidden",
+          "summaryOverride": "黒衣の騎士の正体"
+        }
+      ],
+      "queries": [
+        {
+          "sceneId": "s1",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": ["alto"],
+            "chat": {},
+            "agent": {}
+          }
+        },
+        {
+          "sceneId": "s2",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "alto": "騎士団を率いる王弟"
+            },
+            "agent": {
+              "alto": {
+                "summary": "騎士団を率いる王弟",
+                "released": true
+              }
+            }
+          }
+        },
+        {
+          "sceneId": "s3",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "alto": "騎士団を率いる王弟"
+            },
+            "agent": {
+              "alto": {
+                "summary": "騎士団を率いる王弟",
+                "released": true
+              }
+            }
+          }
+        },
+        {
+          "sceneId": "s4",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "alto": "騎士団を率いる王弟"
+            },
+            "agent": {
+              "alto": {
+                "summary": "騎士団を率いる王弟",
+                "released": true
+              }
+            }
+          }
+        },
+        {
+          "sceneId": "s5",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "alto": "騎士団を率いる王弟"
+            },
+            "agent": {
+              "alto": {
+                "summary": "騎士団を率いる王弟",
+                "released": true
+              }
+            }
+          }
+        },
+        {
+          "sceneId": null,
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": ["alto"],
+            "chat": {},
+            "agent": {}
+          }
+        },
+        {
+          "sceneId": "missing",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": ["alto"],
+            "chat": {},
+            "agent": {}
+          }
+        }
+      ],
+      "expectedMcp": {
+        "list": [],
+        "get": {
+          "alto": null
+        }
+      }
+    },
+    {
+      "id": "R9-hidden-base-without-release",
+      "scenes": [
+        {
+          "sceneId": "s1",
+          "sortOrder": "a1",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s2",
+          "sortOrder": "a2",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s3",
+          "sortOrder": "a3",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s4",
+          "sortOrder": "a4",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s5",
+          "sortOrder": "a5",
+          "rawStoryKey": null
+        }
+      ],
+      "entries": [
+        {
+          "id": "alto",
+          "contextMode": "hidden",
+          "summary": "王弟の秘密",
+          "content": "altoの本文"
+        }
+      ],
+      "phases": [
+        {
+          "id": "still-secret",
+          "entryId": "alto",
+          "anchorNodeId": "s2",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "still-secret",
+          "contextModeOverride": "hidden",
+          "summaryOverride": "秘密"
+        },
+        {
+          "id": "inherit",
+          "entryId": "alto",
+          "anchorNodeId": "s3",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "inherit",
+          "contextModeOverride": null,
+          "summaryOverride": "本文の追記"
+        }
+      ],
+      "queries": [
+        {
+          "sceneId": "s1",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": ["alto"],
+            "chat": {},
+            "agent": {}
+          }
+        },
+        {
+          "sceneId": "s3",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": ["alto"],
+            "chat": {},
+            "agent": {}
+          }
+        },
+        {
+          "sceneId": null,
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": ["alto"],
+            "chat": {},
+            "agent": {}
+          }
+        }
+      ],
+      "expectedMcp": {
+        "list": [],
+        "get": {
+          "alto": null
+        }
+      }
+    },
+    {
+      "id": "R10-example-6-latest-skips-hidden-phase-history",
+      "scenes": [
+        {
+          "sceneId": "s1",
+          "sortOrder": "a1",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s2",
+          "sortOrder": "a2",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s3",
+          "sortOrder": "a3",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s4",
+          "sortOrder": "a4",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s5",
+          "sortOrder": "a5",
+          "rawStoryKey": null
+        }
+      ],
+      "entries": [
+        {
+          "id": "alto",
+          "contextMode": "hidden",
+          "summary": "王弟の秘密",
+          "content": "altoの本文"
+        }
+      ],
+      "phases": [
+        {
+          "id": "secret",
+          "entryId": "alto",
+          "anchorNodeId": "s2",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "秘密の見出し",
+          "contextModeOverride": "hidden",
+          "summaryOverride": "秘密"
+        },
+        {
+          "id": "public",
+          "entryId": "alto",
+          "anchorNodeId": "s4",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "public",
+          "contextModeOverride": "always",
+          "summaryOverride": null
+        }
+      ],
+      "queries": [
+        {
+          "sceneId": "s2",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": ["alto"],
+            "chat": {},
+            "agent": {}
+          }
+        },
+        {
+          "sceneId": "s4",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "alto": "王弟の秘密"
+            },
+            "agent": {
+              "alto": {
+                "summary": "王弟の秘密",
+                "released": true
+              }
+            }
+          }
+        }
+      ],
+      "expectedMcp": {
+        "list": [],
+        "get": {
+          "alto": null
+        }
+      }
+    },
+    {
+      "id": "R11-unknown-override-closes-until-replaced",
+      "scenes": [
+        {
+          "sceneId": "s1",
+          "sortOrder": "a1",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s2",
+          "sortOrder": "a2",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s3",
+          "sortOrder": "a3",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s4",
+          "sortOrder": "a4",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s5",
+          "sortOrder": "a5",
+          "rawStoryKey": null
+        }
+      ],
+      "entries": [
+        {
+          "id": "knight",
+          "contextMode": "mentioned",
+          "summary": "黒衣の騎士。素性は不明",
+          "content": "knightの本文"
+        }
+      ],
+      "phases": [
+        {
+          "id": "unknown",
+          "entryId": "knight",
+          "anchorNodeId": "s2",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "unknown",
+          "contextModeOverride": "unknown",
+          "summaryOverride": "不明なモードの内容"
+        },
+        {
+          "id": "inherit",
+          "entryId": "knight",
+          "anchorNodeId": "s3",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "inherit",
+          "contextModeOverride": null,
+          "summaryOverride": "不明なモードを継承"
+        },
+        {
+          "id": "allow",
+          "entryId": "knight",
+          "anchorNodeId": "s4",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "allow",
+          "contextModeOverride": "always",
+          "summaryOverride": "既知のモード"
+        }
+      ],
+      "queries": [
+        {
+          "sceneId": "s1",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "黒衣の騎士。素性は不明"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        },
+        {
+          "sceneId": "s2",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": ["knight"],
+            "chat": {},
+            "agent": {}
+          }
+        },
+        {
+          "sceneId": "s3",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": ["knight"],
+            "chat": {},
+            "agent": {}
+          }
+        },
+        {
+          "sceneId": "s4",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "既知のモード"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        },
+        {
+          "sceneId": null,
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": ["knight"],
+            "chat": {},
+            "agent": {}
+          }
+        },
+        {
+          "sceneId": "missing",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": ["knight"],
+            "chat": {},
+            "agent": {}
+          }
+        }
+      ]
+    },
+    {
+      "id": "R12-release-inherits-null-phase-and-excludes-hidden-override",
+      "scenes": [
+        {
+          "sceneId": "s1",
+          "sortOrder": "a1",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s2",
+          "sortOrder": "a2",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s3",
+          "sortOrder": "a3",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s4",
+          "sortOrder": "a4",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s5",
+          "sortOrder": "a5",
+          "rawStoryKey": null
+        }
+      ],
+      "entries": [
+        {
+          "id": "alto",
+          "contextMode": "hidden",
+          "summary": "王弟の秘密",
+          "content": "altoの本文"
+        }
+      ],
+      "phases": [
+        {
+          "id": "secret",
+          "entryId": "alto",
+          "anchorNodeId": "s2",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "secret",
+          "contextModeOverride": "hidden",
+          "summaryOverride": "適用しない要約"
+        },
+        {
+          "id": "text-only",
+          "entryId": "alto",
+          "anchorNodeId": "s3",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "text-only",
+          "contextModeOverride": null,
+          "summaryOverride": "公開時に継承する要約"
+        },
+        {
+          "id": "release",
+          "entryId": "alto",
+          "anchorNodeId": "s4",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "release",
+          "contextModeOverride": "always",
+          "summaryOverride": null
+        }
+      ],
+      "queries": [
+        {
+          "sceneId": "s3",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": ["alto"],
+            "chat": {},
+            "agent": {}
+          }
+        },
+        {
+          "sceneId": "s4",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "alto": "公開時に継承する要約"
+            },
+            "agent": {
+              "alto": {
+                "summary": "公開時に継承する要約",
+                "released": true
+              }
+            }
+          }
+        }
+      ],
+      "expectedMcp": {
+        "list": [],
+        "get": {
+          "alto": null
+        }
+      }
+    },
+    {
+      "id": "R13-unknown-base-released-by-public-phase",
+      "scenes": [
+        {
+          "sceneId": "s1",
+          "sortOrder": "a1",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s2",
+          "sortOrder": "a2",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s3",
+          "sortOrder": "a3",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s4",
+          "sortOrder": "a4",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s5",
+          "sortOrder": "a5",
+          "rawStoryKey": null
+        }
+      ],
+      "entries": [
+        {
+          "id": "odd",
+          "contextMode": "unknown",
+          "summary": "記録にない人物",
+          "content": "oddの本文"
+        }
+      ],
+      "phases": [
+        {
+          "id": "known",
+          "entryId": "odd",
+          "anchorNodeId": "s2",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "known",
+          "contextModeOverride": "always",
+          "summaryOverride": "公開された記録"
+        }
+      ],
+      "queries": [
+        {
+          "sceneId": "s1",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": ["odd"],
+            "chat": {},
+            "agent": {}
+          }
+        },
+        {
+          "sceneId": "s2",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "odd": "公開された記録"
+            },
+            "agent": {
+              "odd": {
+                "summary": "公開された記録",
+                "released": true
+              }
+            }
+          }
+        },
+        {
+          "sceneId": null,
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": ["odd"],
+            "chat": {},
+            "agent": {}
+          }
+        },
+        {
+          "sceneId": "missing",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": ["odd"],
+            "chat": {},
+            "agent": {}
+          }
+        }
+      ]
+    },
+    {
+      "id": "example-5-separate-public-phase-at-same-scene",
+      "scenes": [
+        {
+          "sceneId": "s1",
+          "sortOrder": "a1",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s2",
+          "sortOrder": "a2",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s3",
+          "sortOrder": "a3",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s4",
+          "sortOrder": "a4",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s5",
+          "sortOrder": "a5",
+          "rawStoryKey": null
+        }
+      ],
+      "entries": [
+        {
+          "id": "knight",
+          "contextMode": "mentioned",
+          "summary": "黒衣の騎士。素性は不明",
+          "content": "knightの本文"
+        }
+      ],
+      "phases": [
+        {
+          "id": "a-always",
+          "entryId": "knight",
+          "anchorNodeId": "s3",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "a-always",
+          "contextModeOverride": "always",
+          "summaryOverride": null
+        },
+        {
+          "id": "b-hidden",
+          "entryId": "knight",
+          "anchorNodeId": "s3",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "b-hidden",
+          "contextModeOverride": "hidden",
+          "summaryOverride": "公開しない内容"
+        },
+        {
+          "id": "c-inherit",
+          "entryId": "knight",
+          "anchorNodeId": "s3",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "c-inherit",
+          "contextModeOverride": null,
+          "summaryOverride": "公開の追記"
+        }
+      ],
+      "queries": [
+        {
+          "sceneId": "s2",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "黒衣の騎士。素性は不明"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        },
+        {
+          "sceneId": "s3",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "公開の追記"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        }
+      ],
+      "expectedMcp": {
+        "list": ["knight"],
+        "get": {
+          "knight": ["a-always", "c-inherit"]
+        }
+      }
+    },
+    {
+      "id": "A1-hidden-anchor-without-story-time-keeps-reading-fallback",
+      "scenes": [
+        {
+          "sceneId": "s1",
+          "sortOrder": "a1",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s2",
+          "sortOrder": "a2",
+          "rawStoryKey": "a4"
+        },
+        {
+          "sceneId": "s3",
+          "sortOrder": "a3",
+          "rawStoryKey": "a3"
+        },
+        {
+          "sceneId": "s4",
+          "sortOrder": "a4",
+          "rawStoryKey": "a2"
+        },
+        {
+          "sceneId": "s5",
+          "sortOrder": "a5",
+          "rawStoryKey": "a5"
+        }
+      ],
+      "entries": [
+        {
+          "id": "knight",
+          "contextMode": "mentioned",
+          "summary": "黒衣の騎士。素性は不明",
+          "content": "knightの本文"
+        }
+      ],
+      "phases": [
+        {
+          "id": "hidden",
+          "entryId": "knight",
+          "anchorNodeId": "s1",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "hidden",
+          "contextModeOverride": "hidden",
+          "summaryOverride": "作中時刻のない秘密"
+        },
+        {
+          "id": "earlier-in-reading",
+          "entryId": "knight",
+          "anchorNodeId": "s2",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "earlier-in-reading",
+          "contextModeOverride": "always",
+          "summaryOverride": "読む順で適用"
+        },
+        {
+          "id": "earlier-in-story",
+          "entryId": "knight",
+          "anchorNodeId": "s4",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "earlier-in-story",
+          "contextModeOverride": "always",
+          "summaryOverride": "作中順で適用"
+        }
+      ],
+      "queries": [
+        {
+          "sceneId": "s3",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "story"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "読む順で適用"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        },
+        {
+          "sceneId": "s3",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "auto"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "読む順で適用"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        },
+        {
+          "sceneId": "s3",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": [],
+            "chat": {
+              "knight": "読む順で適用"
+            },
+            "agent": {
+              "knight": {
+                "summary": "黒衣の騎士。素性は不明",
+                "released": false
+              }
+            }
+          }
+        }
+      ],
+      "expectedMcp": {
+        "list": ["knight"],
+        "get": {
+          "knight": ["earlier-in-reading", "earlier-in-story"]
+        }
+      }
+    },
+    {
+      "id": "DR-MP4-46-orphaned-unknown-override-closes-even-with-release",
+      "scenes": [
+        {
+          "sceneId": "s1",
+          "sortOrder": "a1",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s2",
+          "sortOrder": "a2",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s3",
+          "sortOrder": "a3",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s4",
+          "sortOrder": "a4",
+          "rawStoryKey": null
+        },
+        {
+          "sceneId": "s5",
+          "sortOrder": "a5",
+          "rawStoryKey": null
+        }
+      ],
+      "entries": [
+        {
+          "id": "alto",
+          "contextMode": "hidden",
+          "summary": "王弟の秘密",
+          "content": "altoの本文"
+        },
+        {
+          "id": "knight",
+          "contextMode": "mentioned",
+          "summary": "黒衣の騎士。素性は不明",
+          "content": "knightの本文"
+        }
+      ],
+      "phases": [
+        {
+          "id": "release",
+          "entryId": "alto",
+          "anchorNodeId": "s2",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "release",
+          "contextModeOverride": "always",
+          "summaryOverride": "騎士団を率いる王弟"
+        },
+        {
+          "id": "missing-unknown",
+          "entryId": "alto",
+          "anchorNodeId": "missing",
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "missing-unknown",
+          "contextModeOverride": "unknown",
+          "summaryOverride": null
+        },
+        {
+          "id": "null-unknown",
+          "entryId": "knight",
+          "anchorNodeId": null,
+          "createdAt": "2026-01-01T00:00:00.000Z",
+          "label": "null-unknown",
+          "contextModeOverride": "unknown",
+          "summaryOverride": null
+        }
+      ],
+      "queries": [
+        {
+          "sceneId": "s4",
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": ["alto", "knight"],
+            "chat": {},
+            "agent": {}
+          }
+        },
+        {
+          "sceneId": null,
+          "resolution": {
+            "kind": "resolved",
+            "mode": "reading"
+          },
+          "expectedTs": {
+            "hidden": ["alto", "knight"],
+            "chat": {},
+            "agent": {}
+          }
+        }
+      ]
+    }
+  ]
+}

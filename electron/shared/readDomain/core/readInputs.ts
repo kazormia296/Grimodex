@@ -116,13 +116,11 @@ export interface ReadInputs {
    * archived scene, a folder or a note, or a live scene whose ancestor is
    * archived (it is not in the reading order either). The Codex side decides
    * the same way for null and for an id the reading order does not have: no
-   * phase applies, and
-   * `decideCodexAiVisibility` hides an entry that one of its phases hides (fail
-   * closed; DR-MP4-41, which also covers "no scene"; DR-MP4-46 additionally
-   * hides an entry whose hiding phase lost its anchor scene, whatever the scene
-   * is). So passing the normalized
-   * null or the raw id gives the same Codex result; only the fallback reason
-   * differs, which the decision does not read (K-20 (1) for Codex, PR-8a,
+   * phase applies, and `decideCodexAiVisibility` closes an entry with an unknown
+   * Phase override (DR-MP4-41, which also covers "no scene"). DR-MP4-46 closes
+   * an entry at any scene when its unknown override lost its anchor. Passing
+   * the normalized null or raw id gives the same Codex result. Only the fallback
+   * reason differs, which the decision does not read (K-20 (1) for Codex, PR-8a,
    * DR-MP4-39).
    */
   readonly currentSceneId: string | null;
