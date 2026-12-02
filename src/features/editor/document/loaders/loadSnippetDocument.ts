@@ -1,6 +1,6 @@
 import * as snippetsApi from "@/features/snippets/api";
 import { getCurrentProjectId } from "@/features/project/projectStore";
-import { tiptapContentFromDb } from "@/lib/prosemirror";
+import { readStoredBody } from "../readStoredBody";
 import type { EditorDocumentIdentity, LoadedEditorDocument } from "../types";
 
 export interface SnippetDocumentLoadServices {
@@ -29,6 +29,6 @@ export async function loadSnippetDocument(
   }
   return {
     binding: { ...binding, loadedVersion: snippet.version },
-    content: tiptapContentFromDb(snippet.content),
+    content: readStoredBody(snippet.content),
   };
 }

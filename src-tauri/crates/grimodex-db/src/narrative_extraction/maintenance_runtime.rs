@@ -5425,6 +5425,7 @@ mod tests {
     use crate::narrative_extraction::restore_rebuild::DependencyGraphVerifyReport;
     use crate::narrative_extraction::run_dependency_verify_for_project;
     use crate::narrative_extraction::INCREMENTAL_FRESHNESS_CURSOR_CONSUMER_ID;
+    use crate::test_support::current_schema_memory;
     use crate::Database;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use rusqlite::params;
@@ -5474,8 +5475,7 @@ mod tests {
     }
 
     fn open_pending_recovery_db() -> Database {
-        let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
-        db.migrate().expect("migrate database");
+        let db = current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO projects (id, title) VALUES ('project-1', 'Project')",
@@ -5497,8 +5497,7 @@ mod tests {
     }
 
     fn open_backfill_cycle_db(project_ids: &[&str]) -> Arc<Database> {
-        let db = Arc::new(Database::new(std::path::Path::new(":memory:")).expect("open database"));
-        db.migrate().expect("migrate database");
+        let db = Arc::new(current_schema_memory().expect("current-schema fixture"));
         db.with_conn(|conn| {
             for project_id in project_ids {
                 conn.execute(
@@ -5532,8 +5531,7 @@ mod tests {
     }
 
     fn open_epoch_normalization_db() -> Arc<Database> {
-        let db = Arc::new(Database::new(std::path::Path::new(":memory:")).expect("open database"));
-        db.migrate().expect("migrate database");
+        let db = Arc::new(current_schema_memory().expect("current-schema fixture"));
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO projects (id, title) VALUES ('project-1', 'Project')",
@@ -5553,8 +5551,7 @@ mod tests {
     }
 
     fn open_clean_before_cutover_db() -> Database {
-        let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
-        db.migrate().expect("migrate database");
+        let db = current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO projects (id, title) VALUES ('project-1', 'Project')",
@@ -6119,8 +6116,7 @@ mod tests {
 
     #[test]
     fn new_project_feed_without_cursor_waits_for_freshness_before_manual_finding() {
-        let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
-        db.migrate().expect("migrate database");
+        let db = current_schema_memory().expect("current-schema fixture");
         seed_project_feed_event_without_cursor(&db);
 
         let incomplete = run_dependency_verify_for_project(&db, "project-1")
@@ -6194,8 +6190,7 @@ mod tests {
 
     #[test]
     fn pre_marker_visible_project_enters_backfill_on_before_cutover_without_reopen() {
-        let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
-        db.migrate().expect("migrate database");
+        let db = current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO projects (id, title) VALUES ('pre-marker-project', 'Visible')",
@@ -6215,8 +6210,7 @@ mod tests {
 
     #[test]
     fn hidden_scan_staging_project_is_not_discovered_until_marker_is_removed() {
-        let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
-        db.migrate().expect("migrate database");
+        let db = current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO projects (id, title) VALUES ('scan-staging-project', 'Hidden')",
@@ -6565,8 +6559,7 @@ mod tests {
 
     #[test]
     fn unrelated_running_run_cannot_satisfy_exact_foreground_barrier() {
-        let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
-        db.migrate().expect("migrate database");
+        let db = current_schema_memory().expect("current-schema fixture");
         let config = NarrativeMaintenanceCiConfig {
             is_packaged: false,
             ci: "true".to_string(),
@@ -6631,8 +6624,7 @@ mod tests {
 
     #[test]
     fn preempted_foreground_marker_does_not_consume_the_barrier_slot() {
-        let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
-        db.migrate().expect("migrate database");
+        let db = current_schema_memory().expect("current-schema fixture");
         let config = NarrativeMaintenanceCiConfig {
             is_packaged: false,
             ci: "true".to_string(),
@@ -6731,8 +6723,7 @@ mod tests {
 
     #[test]
     fn foreground_verify_stays_running_until_exact_release_then_seals_skip_evidence() {
-        let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
-        db.migrate().expect("migrate database");
+        let db = current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO projects (id, title) VALUES ('project-1', 'Project')",
@@ -7031,8 +7022,7 @@ mod tests {
 
     #[test]
     fn rediscovery_orders_new_terminal_run_after_imported_future_run() {
-        let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
-        db.migrate().expect("migrate database");
+        let db = current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO projects (id, title) VALUES ('project-1', 'Project')",
@@ -7200,8 +7190,7 @@ mod tests {
 
     #[test]
     fn ci_coordinate_mismatch_reaches_discovery_after_baseline_evidence() {
-        let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
-        db.migrate().expect("migrate database");
+        let db = current_schema_memory().expect("current-schema fixture");
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO projects (id, title) VALUES ('project-1', 'Project')",
@@ -8319,9 +8308,7 @@ mod tests {
                 "NEX_MAINTENANCE_LEDGER_SELECTOR_INVALID",
             ),
         ] {
-            let db = Database::new(std::path::Path::new(":memory:"))
-                .expect("open selector-projection database");
-            db.migrate().expect("migrate selector-projection database");
+            let db = current_schema_memory().expect("current-schema fixture");
             db.with_conn(|conn| {
                 conn.execute(
                     "INSERT INTO projects (id, title) VALUES ('project-1', 'Project')",

@@ -132,9 +132,7 @@ mod tests {
     use crate::Database;
 
     fn test_db() -> Database {
-        let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
-        db.migrate().expect("create current schema");
-        db
+        crate::test_support::current_schema_memory().expect("current-schema fixture")
     }
 
     #[test]

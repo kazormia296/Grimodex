@@ -219,6 +219,34 @@ export async function listCodexContentsForBaseline(
     .where(eq(codexEntries.projectId, projectId));
 }
 
+export async function listCodexEntriesForReadings(projectId: string) {
+  return db
+    .select({
+      id: codexEntries.id,
+      type: codexEntries.type,
+      name: codexEntries.name,
+      aliases: codexEntries.aliases,
+      readings: codexEntries.readings,
+      contextMode: codexEntries.contextMode,
+    })
+    .from(codexEntries)
+    .where(eq(codexEntries.projectId, projectId));
+}
+
+export async function listCodexEntriesForRename(projectId: string) {
+  return db
+    .select({
+      id: codexEntries.id,
+      name: codexEntries.name,
+      version: codexEntries.version,
+      summary: codexEntries.summary,
+      content: codexEntries.content,
+      notes: codexEntries.notes,
+    })
+    .from(codexEntries)
+    .where(eq(codexEntries.projectId, projectId));
+}
+
 export async function getCodexEntry(
   projectId: string,
   id: string,

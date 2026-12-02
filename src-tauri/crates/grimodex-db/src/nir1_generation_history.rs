@@ -2420,9 +2420,7 @@ mod generation_storage_adapter {
             WorkspaceAuthority, WorkspaceState,
         };
         use crate::workspace_lifecycle::{LiveBinding, WorkspaceLifecycleCompatibilityView};
-        use crate::Database;
         use serde_json::json;
-        use std::path::Path;
         use std::sync::{
             atomic::{AtomicBool, Ordering},
             Arc, Mutex,
@@ -2544,8 +2542,7 @@ mod generation_storage_adapter {
                 "grimodex-generation-history-adapter-{}",
                 uuid::Uuid::new_v4()
             ));
-            let db = Database::new(Path::new(":memory:")).expect("database");
-            db.migrate().expect("migrate");
+            let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
             let authority =
                 WorkspaceAuthority::from_database_for_test(db, path).expect("test authority");
             let state = WorkspaceState {

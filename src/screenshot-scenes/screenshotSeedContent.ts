@@ -1,7 +1,7 @@
 /**
  * LP／マーケ用 撮影ステージのデモ・コンテンツ（言語別の唯一の正本）。
  *
- * - DB シード本体は `src/lib/browser-mock.ts` の seedScreenshotWorkspace /
+ * - DB シード本体は `src/lib/browser-mock/screenshotSeed.ts` の seedScreenshotWorkspace /
  *   getScreenshotAnnotations / getScreenshotTrashItems が消費する。
  * - 校閲（lint）／疑似コメントのデモ状態は
  *   `src/screenshot-scenes/screenshotBootstrap.ts` が消費する。

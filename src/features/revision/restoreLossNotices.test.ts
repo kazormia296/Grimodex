@@ -2,8 +2,8 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import en from "../../locales/en.json";
-import ja from "../../locales/ja.json";
+import en from "@/locales/en.json";
+import ja from "@/locales/ja.json";
 import {
   describeRestoreLoss,
   KNOWN_RESTORE_LOSS_KINDS,
