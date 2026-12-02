@@ -17383,6 +17383,9 @@ impl Backend {
     pub async fn save_ai_settings(&self, settings: serde_json::Value) -> Result<()> {
         let settings: grimodex_ai::AiSettings =
             from_wire("settings", settings).map_err(app_err_to_napi)?;
+        settings
+            .validate_openai_compatible_endpoint_ids()
+            .map_err(|error| app_err_to_napi(AppError::Anyhow(error)))?;
         let state = Arc::clone(&self.state);
         run_blocking(move || {
             state

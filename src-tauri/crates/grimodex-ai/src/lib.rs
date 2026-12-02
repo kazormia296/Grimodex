@@ -1,6 +1,6 @@
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::{atomic::Ordering, Arc};
@@ -452,6 +452,28 @@ pub struct AiSettings {
 }
 
 impl AiSettings {
+    /// Validate endpoint IDs before persisting a settings update.
+    pub fn validate_openai_compatible_endpoint_ids(&self) -> anyhow::Result<()> {
+        let mut ids = BTreeSet::new();
+        for endpoint in &self.openai_compatible_endpoints {
+            anyhow::ensure!(
+                !endpoint.id.trim().is_empty(),
+                "openaiCompatibleEndpoints IDs must not be blank"
+            );
+            anyhow::ensure!(
+                ids.insert(endpoint.id.as_str()),
+                "openaiCompatibleEndpoints IDs must be unique"
+            );
+        }
+        if let Some(active_id) = self.active_openai_compatible_endpoint_id.as_deref() {
+            anyhow::ensure!(
+                ids.is_empty() || ids.contains(active_id),
+                "activeOpenaiCompatibleEndpointId must refer to a configured endpoint"
+            );
+        }
+        Ok(())
+    }
+
     pub fn endpoints(&self) -> ProviderEndpoints<'_> {
         ProviderEndpoints {
             ollama: &self.ollama_endpoint,
@@ -5390,6 +5412,90 @@ mod tests {
     // ── 複数 OpenAI 互換エンドポイント (Approach B) ──────────────────────────
 
     #[test]
+    fn validate_endpoint_ids_rejects_blank_ids() {
+        for id in ["", " \t\n"] {
+            let settings = AiSettings {
+                openai_compatible_endpoints: vec![OpenaiCompatibleEndpoint {
+                    id: id.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            assert_eq!(
+                settings
+                    .validate_openai_compatible_endpoint_ids()
+                    .unwrap_err()
+                    .to_string(),
+                "openaiCompatibleEndpoints IDs must not be blank"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_endpoint_ids_rejects_duplicates() {
+        let endpoint = OpenaiCompatibleEndpoint {
+            id: "same".into(),
+            ..Default::default()
+        };
+        let settings = AiSettings {
+            openai_compatible_endpoints: vec![endpoint.clone(), endpoint],
+            ..Default::default()
+        };
+        assert_eq!(
+            settings
+                .validate_openai_compatible_endpoint_ids()
+                .unwrap_err()
+                .to_string(),
+            "openaiCompatibleEndpoints IDs must be unique"
+        );
+    }
+
+    #[test]
+    fn validate_endpoint_ids_rejects_active_id_outside_nonempty_list() {
+        for active_id in ["missing", ""] {
+            let settings = AiSettings {
+                openai_compatible_endpoints: vec![OpenaiCompatibleEndpoint {
+                    id: "configured".into(),
+                    ..Default::default()
+                }],
+                active_openai_compatible_endpoint_id: Some(active_id.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                settings
+                    .validate_openai_compatible_endpoint_ids()
+                    .unwrap_err()
+                    .to_string(),
+                "activeOpenaiCompatibleEndpointId must refer to a configured endpoint"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_endpoint_ids_accepts_valid_endpoint_lists() {
+        for (ids, active_id) in [
+            (&[][..], None),
+            (&[][..], Some("old-active")),
+            (&["a"][..], Some("a")),
+            (&["a"][..], None),
+            (&["a", "b"][..], Some("b")),
+        ] {
+            let settings = AiSettings {
+                openai_compatible_endpoints: ids
+                    .iter()
+                    .map(|&id| OpenaiCompatibleEndpoint {
+                        id: id.into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                active_openai_compatible_endpoint_id: active_id.map(str::to_owned),
+                ..Default::default()
+            };
+            assert!(settings.validate_openai_compatible_endpoint_ids().is_ok());
+        }
+    }
+
+    #[test]
     fn normalize_migrates_legacy_single_endpoint() {
         let mut s = AiSettings {
             openai_compatible: OpenaiCompatibleSettings {
@@ -5401,6 +5507,7 @@ mod tests {
             ..Default::default()
         };
         s.normalize_openai_compatible();
+        assert!(s.validate_openai_compatible_endpoint_ids().is_ok());
         assert_eq!(s.openai_compatible_endpoints.len(), 1);
         let ep = &s.openai_compatible_endpoints[0];
         assert_eq!(ep.id, LEGACY_OPENAI_COMPAT_ENDPOINT_ID);
