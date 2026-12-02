@@ -88,10 +88,11 @@ export function createAgentRunRecording({
       destroyedSenders.has(sender)
     )
       return;
-    let interruptionRequested = false;
+    // Only a lost renderer process or destruction is once-only. A main frame
+    // navigation can start new Runs on the same sender, so it never latches.
+    let lossHandled = false;
 
     async function interruptSender(): Promise<void> {
-      interruptionRequested = true;
       try {
         await recorder.interruptSender(
           id,
@@ -103,7 +104,9 @@ export function createAgentRunRecording({
     }
 
     function onSenderGone(): void {
-      if (!interruptionRequested) void interruptSender();
+      if (lossHandled) return;
+      lossHandled = true;
+      void interruptSender();
     }
 
     if (sender.isDestroyed()) {

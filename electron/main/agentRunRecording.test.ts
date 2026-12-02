@@ -299,7 +299,7 @@ describe("watchSender", () => {
     ]);
   });
 
-  it("interrupts on every main frame navigation before process loss", () => {
+  it("interrupts on every main frame navigation and again once on process loss", () => {
     const { recorder, watchSender } = fixture();
     const interruptSender = vi.spyOn(recorder, "interruptSender");
     const sender = makeSender();
@@ -313,9 +313,10 @@ describe("watchSender", () => {
       [sender.id, "renderer_lost"],
       [sender.id, "renderer_lost"],
     ]);
+    // Runs started after a navigation still need the process-loss interrupt.
     sender.emit("render-process-gone");
     sender.emit("destroyed");
-    expect(interruptSender).toHaveBeenCalledTimes(2);
+    expect(interruptSender).toHaveBeenCalledTimes(3);
   });
 
   it("keeps a destroyed sender unwatched after main frame navigation", () => {
@@ -332,7 +333,7 @@ describe("watchSender", () => {
     sender.emit("render-process-gone");
     sender.emit("destroyed");
     expect(interruptSender.mock.calls).toEqual(
-      Array.from({ length: 2 }, () => [sender.id, "renderer_lost"]),
+      Array.from({ length: 3 }, () => [sender.id, "renderer_lost"]),
     );
     expect(sender.eventNames()).toEqual([]);
     watchSender(sender);
