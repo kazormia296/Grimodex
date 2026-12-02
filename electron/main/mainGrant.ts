@@ -116,9 +116,12 @@ export interface GrantSender {
     listener: (details?: { isMainFrame?: boolean }) => void,
   ): unknown;
   removeListener(
-    event: string,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    listener: (...args: any[]) => void,
+    event: "destroyed" | "render-process-gone",
+    listener: () => void,
+  ): unknown;
+  removeListener(
+    event: "did-start-navigation",
+    listener: (details?: { isMainFrame?: boolean }) => void,
   ): unknown;
 }
 
@@ -126,11 +129,7 @@ export interface GrantWindow {
   readonly id: number;
   isDestroyed(): boolean;
   on(event: "closed", listener: () => void): unknown;
-  removeListener(
-    event: string,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    listener: (...args: any[]) => void,
-  ): unknown;
+  removeListener(event: "closed", listener: () => void): unknown;
 }
 
 export interface MainGrantRunContext {
