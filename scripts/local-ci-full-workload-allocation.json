@@ -89,7 +89,7 @@
     },
     {
       "path": "scripts/nir1-c-query-worker-ci.sh",
-      "sha256": "e7a96d5cba13cab96fba10a594eb7eefbbdb71c05136f2973b2b86340062a055"
+      "sha256": "543a7b4783401f874d3245e03c9625b94453bb7a296f292420fdc9b8c2845877"
     },
     {
       "path": "src-tauri/crates/grimodex-db/src/narrative_extraction/nir1_capacity_fixtures.rs",
