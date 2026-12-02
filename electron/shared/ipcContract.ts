@@ -13105,12 +13105,26 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     // FE は snake_case キーを `args` にネストして送る（ReplyToAnnotationArgs は
     // rename_all 無し）。Nativeのread-back rowは本文を含むため、返り値は
     // opaqueな生成済みIDだけに絞る。
-    run: async (b, a) =>
-      parseOpaqueReplyToAnnotation(
-        await b.replyToAnnotation(
-          requirePresent(a, "args", "reply_to_annotation"),
-        ),
-      ),
+    run: async (b, a) => {
+      const command = "reply_to_annotation";
+      const args = requireRecord(a, "args", command);
+      const parentId = requireString(args, "parent_id", command);
+      const projectId = requireString(args, "project_id", command);
+      const content = requireString(args, "content", command);
+      if (content.trim().length === 0) {
+        throw new Error(
+          "invalid args `content` for command `reply_to_annotation`: expected non-blank text",
+        );
+      }
+      return parseOpaqueReplyToAnnotation(
+        await b.replyToAnnotation({
+          parent_id: parentId,
+          project_id: projectId,
+          content,
+          author_role: "user",
+        }),
+      );
+    },
   },
   save_post_effect_annotations: {
     // unit 返り（annotations は raw snake_case 配列を素通し）

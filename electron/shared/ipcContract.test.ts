@@ -11725,21 +11725,44 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     expect(upd).toEqual({ ok: true, value: { id: "a1", status: "dismissed" } });
   });
 
-  it("reply_to_annotation: snake_case の {args} を渡し、返り値は opaque id に絞る", async () => {
+  it.each(["user", "ai", "system", "unknown"])(
+    "reply_to_annotation: author_role が %s でも user を渡し、opaque id を返す",
+    async (authorRole) => {
+      const { backend, calls } = fakeBackend();
+      const args = {
+        parent_id: "a1",
+        content: " 返信 ",
+        author_role: authorRole,
+        project_id: "p1",
+      };
+      const env = await dispatchInvoke(
+        "reply_to_annotation",
+        { args },
+        { backend, shell: noShell },
+      );
+      expect(calls).toEqual([
+        { method: "replyToAnnotation", args: [{ ...args, author_role: "user" }] },
+      ]);
+      expect(env).toEqual({ ok: true, value: { id: "a2" } });
+    },
+  );
+
+  it.each([
+    { parent_id: 1 },
+    { project_id: null },
+    { content: ["返信"] },
+    { content: " \t\n　" },
+  ])("reply_to_annotation: 不正な項目 %j を拒否する", async (invalid) => {
     const { backend, calls } = fakeBackend();
-    const args = {
-      parent_id: "a1",
-      content: "返信",
-      author_role: "human",
-      project_id: "p1",
-    };
     const env = await dispatchInvoke(
       "reply_to_annotation",
-      { args },
+      {
+        args: { parent_id: "a1", project_id: "p1", content: "返信", ...invalid },
+      },
       { backend, shell: noShell },
     );
-    expect(calls).toEqual([{ method: "replyToAnnotation", args: [args] }]);
-    expect(env).toEqual({ ok: true, value: { id: "a2" } });
+    expect(env.ok).toBe(false);
+    expect(calls).toEqual([]);
   });
 
   it("save_post_effect_annotations: unit 返りは null（annotations 配列を素通し）", async () => {
