@@ -1,7 +1,11 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from "vitest";
 import type { JSONContent } from "@tiptap/core";
-import { centralSchema } from "@/features/editor/document/readStoredBody";
+import { readDetailContent } from "@/features/editor/detailEditorExtensions";
+import {
+  centralSchema,
+  readCheckedStoredBody,
+} from "@/features/editor/document/readStoredBody";
 import { serializeSnippet } from "@/features/editor/document/saveEditorDocument";
 import { snippetBodyText } from "@/features/trash-bin/snippetBodyText";
 import {
@@ -151,6 +155,68 @@ describe("snippetInsertText: 保存形式 3 つを同じ文字にする", () => 
   it("「{」で始まっても doc でない JSON は平文として読む", () => {
     expect(snippetInsertText('{"a":1}')).toBe('{"a":1}');
   });
+});
+
+describe("snippetInsertText: 「読めない」の判定は、詳細欄の readDetailContent と一致する", () => {
+  const json = (value: unknown) => JSON.stringify(value);
+  // 第 2 要素が期待（読める）。表が一方向に偏っていないことも固定する。
+  const CASES: Array<[string, string | null | undefined, boolean]> = [
+    ["読める doc", json(docOf("一", "", "三")), true],
+    ["全記法の doc", json(NOTATION_DOC), true],
+    ["空の doc（content なし）", json({ type: "doc" }), true],
+    ["空の doc（content: []）", json({ type: "doc", content: [] }), true],
+    ["schema に無い node を含む doc", json(UNREADABLE_DOC), false],
+    [
+      "schema に無い mark を含む doc",
+      json({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: "未来", marks: [{ type: "futureMark" }] },
+            ],
+          },
+        ],
+      }),
+      false,
+    ],
+    [
+      "型は既知だが並びが不正な doc（doc 直下に text）",
+      json({ type: "doc", content: [{ type: "text", text: "裸" }] }),
+      false,
+    ],
+    [
+      "型は既知だが並びが不正な doc（段落の中に段落）",
+      json({
+        type: "doc",
+        content: [{ type: "paragraph", content: [para("入れ子")] }],
+      }),
+      false,
+    ],
+    ["doc でない JSON（別の type）", json({ type: "paragraph" }), true],
+    ["doc でない JSON オブジェクト", '{"a":1}', true],
+    ["空の JSON オブジェクト", "{}", true],
+    ["壊れた JSON", '{"type":"doc","content":[', true],
+    ["平文", "一行目\n二行目", true],
+    [
+      "HTML",
+      serializeSnippet(centralSchema().nodeFromJSON(docOf("一", "二"))),
+      true,
+    ],
+    ["空文字列", "", true],
+    ["null", null, true],
+    ["undefined", undefined, true],
+  ];
+
+  for (const [name, raw, readable] of CASES) {
+    it(`${name}: 読める＝${readable}（詳細欄と同じ）`, () => {
+      expect(readDetailContent(raw).readable).toBe(readable);
+      expect(snippetInsertText(raw) === null).toBe(!readable);
+      // 判定だけでなく、読んだ本文も詳細欄と同じ。
+      expect(readCheckedStoredBody(raw)).toEqual(readDetailContent(raw));
+    });
+  }
 });
 
 describe("snippetOneLine: picker の preview と検索の文字", () => {

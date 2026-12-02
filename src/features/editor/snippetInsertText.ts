@@ -2,17 +2,18 @@
  * 断片の保存された本文を、本文（中央のエディタ）へ入れる文字にする。
  *
  * 保存形式は 3 つ混在する（JSON の doc・平文・人が詳細欄で保存した HTML）。読み方は
- * `readStoredBody`（詳細欄・ごみ箱と同じ）。「読めない」の判定も詳細欄と同じ
- * `readDetailContent` で、詳細欄が開けない本文は挿入もしない。
+ * `readStoredBody`（詳細欄・ごみ箱と同じ）。「読めない」の判定も詳細欄の `readDetailContent`
+ * と同じ規則（`readCheckedStoredBody`。中央の schema で行い、起動時 graph に詳細欄の部品を
+ * 入れない）で、詳細欄が開けない本文は挿入もしない。
  *
  * 文字は段落と hardBreak を "\n" で区切った行の並び（`textBetween("\n")` と同じ形）。
  * ruby は base、mention は @名。書式と ruby の annotation は落ちる。共有の
  * `extractPlainText`（空白を畳んだ 1 行）とは別で、複数段落を 1 行にしない。
  */
 import type { JSONContent } from "@tiptap/core";
-import { readDetailContent } from "@/features/editor/detailEditorExtensions";
 import {
   centralSchema,
+  readCheckedStoredBody,
   storedBodyLeafText,
 } from "@/features/editor/document/readStoredBody";
 import {
@@ -77,7 +78,7 @@ export function snippetInsertText(
   raw: string | null | undefined,
 ): string | null {
   try {
-    const read = readDetailContent(raw);
+    const read = readCheckedStoredBody(raw);
     if (!read.readable) return null;
     return read.content ? docJsonText(read.content) : "";
   } catch {

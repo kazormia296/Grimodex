@@ -192,7 +192,10 @@ export const useEditorStore = create<EditorState>()((set, get) => {
         toast.error(i18next.t("snippets.insertUnreadable"));
         return false;
       }
-      if (segments === "empty") return false;
+      if (segments === "empty") {
+        toast.info(i18next.t("snippets.insertEmpty"));
+        return false;
+      }
 
       const docEnd = editor.state.doc.content.size - 1;
       const insertPos =
@@ -216,6 +219,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
 
       // 貼り付けと同じ open slice で入れる（選択範囲は置換しない）。
       const inserted: { to: number | null } = { to: null };
+      const docBefore = editor.state.doc;
       editor
         .chain()
         .focus()
@@ -231,6 +235,9 @@ export const useEditorStore = create<EditorState>()((set, get) => {
         })
         .run();
       if (inserted.to === null) return false;
+      // transaction が filterTransaction に拒まれた（書込権限が無い・Inline AI の途中など）と、
+      // 本文は変わらないまま dispatch が終わる。成功として数えない。
+      if (editor.state.doc === docBefore) return false;
 
       set({
         lastInsertRange: {

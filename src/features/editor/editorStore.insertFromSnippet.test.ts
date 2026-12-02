@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Editor, type JSONContent } from "@tiptap/core";
 import { undoDepth } from "@tiptap/pm/history";
+import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { getDetailEditorExtensions } from "@/features/editor/detailEditorExtensions";
 import { serializeSnippet } from "@/features/editor/document/saveEditorDocument";
@@ -10,6 +11,7 @@ import {
   NOTATION_DOC,
   UNREADABLE_DOC,
 } from "@/test-utils/detailNotationFixture";
+import { getFileBackedEditorExtensions } from "@/features/external-mount/fileBackedEditorExtensions";
 import { createAiEditedPlugin } from "@/features/attribution/AiEditedPlugin";
 import { createAttributionPlugin } from "@/features/attribution/AttributionPlugin";
 import { useAttributionStore } from "@/features/attribution/attributionStore";
@@ -26,6 +28,7 @@ import {
 const h = vi.hoisted(() => ({
   increment: vi.fn(() => Promise.resolve()),
   toastError: vi.fn(),
+  toastInfo: vi.fn(),
 }));
 
 vi.mock("@/features/snippets/api", async (importOriginal) => ({
@@ -33,7 +36,7 @@ vi.mock("@/features/snippets/api", async (importOriginal) => ({
   incrementSnippetUsageCount: h.increment,
 }));
 vi.mock("sonner", () => ({
-  toast: { success: vi.fn(), error: h.toastError },
+  toast: { success: vi.fn(), info: h.toastInfo, error: h.toastError },
 }));
 
 const para = (text: string): JSONContent =>
@@ -120,6 +123,7 @@ function insert(
 beforeEach(() => {
   h.increment.mockClear();
   h.toastError.mockClear();
+  h.toastInfo.mockClear();
   useEditorStore.setState({ editor: null, lastInsertRange: null });
 });
 afterEach(() => {
@@ -469,13 +473,26 @@ describe("insertFromSnippet: 入れないもの", () => {
     expect(h.toastError).toHaveBeenCalledTimes(1);
   });
 
+  it("型は schema にあっても並びが不正な本文（doc 直下に text）も、読めない本文として何も入れない", () => {
+    host(HOST, 3);
+    const before = editor.getJSON();
+    const invalid = { type: "doc", content: [{ type: "text", text: "裸" }] };
+
+    expect(insert(JSON.stringify(invalid))).toBe(false);
+
+    expect(editor.getJSON()).toEqual(before);
+    expect(useEditorStore.getState().lastInsertRange).toBeNull();
+    expect(h.increment).not.toHaveBeenCalled();
+    expect(h.toastError).toHaveBeenCalledTimes(1);
+  });
+
   for (const [name, content] of [
     ["空文字", ""],
     ["空の段落だけの JSON", JSON.stringify(docOf(["", ""]))],
     ["空行だけの平文", "\n\n"],
     ["空の段落だけの HTML", "<p></p><p></p>"],
   ] as const) {
-    it(`空の本文（${name}）は、何も入れず false を返す`, () => {
+    it(`空の本文（${name}）は、何も入れず false を返し、入れなかった理由を 1 回だけ伝える`, () => {
       host(HOST, 3);
       const before = editor.getJSON();
 
@@ -485,8 +502,64 @@ describe("insertFromSnippet: 入れないもの", () => {
       expect(useEditorStore.getState().lastInsertRange).toBeNull();
       expect(h.increment).not.toHaveBeenCalled();
       expect(undoDepth(editor.state)).toBe(0);
+      expect(h.toastInfo).toHaveBeenCalledTimes(1);
+      expect(h.toastError).not.toHaveBeenCalled();
     });
   }
+
+  it("空白だけの本文は文字そのままなので入る（空の通知は出ない）", () => {
+    host(HOST, 3);
+
+    expect(insert("  ")).toBe(true);
+
+    expect(lines()).toEqual(["前半  後半"]);
+    expect(h.toastInfo).not.toHaveBeenCalled();
+    expect(h.increment).toHaveBeenCalledTimes(1);
+  });
+
+  it("transaction が拒まれた時は、入ったことにせず false を返す（本文・範囲・使用回数・履歴は変わらない）", () => {
+    host(HOST, 3);
+    // host() の選択の設定は通してから、doc を変える transaction だけを拒む plugin を載せる
+    // （書込権限が無い・projection の切替中・Inline AI の generating と同じ形）。
+    const key = new PluginKey("rejectDocChange");
+    editor.registerPlugin(
+      new Plugin({
+        key,
+        filterTransaction: (transaction) => !transaction.docChanged,
+      }),
+    );
+    const before = editor.getJSON();
+    const docBefore = editor.state.doc;
+
+    expect(insert("あ\nい")).toBe(false);
+
+    expect(editor.state.doc).toBe(docBefore);
+    expect(editor.getJSON()).toEqual(before);
+    expect(useEditorStore.getState().lastInsertRange).toBeNull();
+    expect(h.increment).not.toHaveBeenCalled();
+    expect(undoDepth(editor.state)).toBe(0);
+    expect(h.toastError).not.toHaveBeenCalled();
+    expect(h.toastInfo).not.toHaveBeenCalled();
+
+    // 対照: plugin を外せば、同じ入力が入って true になる。
+    editor.unregisterPlugin(key);
+    expect(insert("あ\nい")).toBe(true);
+    expect(lines()).toEqual(["前半あ", "い後半"]);
+    expect(useEditorStore.getState().lastInsertRange).not.toBeNull();
+    expect(h.increment).toHaveBeenCalledTimes(1);
+  });
+
+  it("filterTransaction がすべての transaction を拒んでも、例外を出さず false を返す", () => {
+    host(HOST, 3);
+    editor.registerPlugin(new Plugin({ filterTransaction: () => false }));
+    const docBefore = editor.state.doc;
+
+    expect(insert("あ")).toBe(false);
+
+    expect(editor.state.doc).toBe(docBefore);
+    expect(useEditorStore.getState().lastInsertRange).toBeNull();
+    expect(h.increment).not.toHaveBeenCalled();
+  });
 
   it("editor が無ければ false", () => {
     expect(insert("あ")).toBe(false);
@@ -499,6 +572,49 @@ describe("insertFromSnippet: 入れないもの", () => {
 
     expect(h.increment).toHaveBeenCalledTimes(1);
     expect(h.increment).toHaveBeenCalledWith(expect.anything(), "s1");
+  });
+});
+
+describe("insertFromSnippet: 帰属の mark が無い schema（file-backed の編集欄）", () => {
+  function fileBackedHost(selection: number) {
+    editor = new Editor({
+      extensions: getFileBackedEditorExtensions(),
+      content: docOf(["前半後半"]),
+    });
+    editor.commands.setTextSelection(selection);
+    useEditorStore.getState().setEditor(editor);
+    return editor;
+  }
+  const marksOf = () => JSON.stringify(editor.getJSON()).includes('"marks"');
+
+  it("schema に authorship が無い（この試験の前提）", () => {
+    fileBackedHost(3);
+
+    expect(editor.schema.marks["authorship"]).toBeUndefined();
+  });
+
+  it("複数行は mark 無しの段落で入り、true を返し、例外を出さない", () => {
+    fileBackedHost(3);
+
+    let result: boolean | undefined;
+    expect(() => {
+      result = insert("あ\nい", "ai");
+    }).not.toThrow();
+
+    expect(result).toBe(true);
+    expect(lines()).toEqual(["前半あ", "い後半"]);
+    expect(marksOf()).toBe(false);
+    expect(useEditorStore.getState().lastInsertRange).not.toBeNull();
+    expect(h.increment).toHaveBeenCalledTimes(1);
+  });
+
+  it("1 行も mark 無しで、その場の文字として入る", () => {
+    fileBackedHost(3);
+
+    expect(insert("あ")).toBe(true);
+
+    expect(lines()).toEqual(["前半あ後半"]);
+    expect(marksOf()).toBe(false);
   });
 });
 
