@@ -524,13 +524,20 @@ export async function applyRenamePropagation(
           Number.isSafeInteger((item as { version: number }).version),
       )
     ) {
+      // Native numbers the versions in its own sort-key order but returns them
+      // by payload index, so an aggregate's last payload index is not
+      // necessarily its newest version.  One aggregate advances by exactly one
+      // per update, so its maximum is the version after the commit.
       const finalVersions = new Map<string, number>();
       for (let index = 0; index < inverseUpdates.length; index += 1) {
         const appliedUpdate = appliedUpdates[index];
         if (!appliedUpdate) continue;
+        const key = renameAggregateKey(appliedUpdate);
+        const version = (versions[index] as { version: number }).version;
+        const previous = finalVersions.get(key);
         finalVersions.set(
-          renameAggregateKey(appliedUpdate),
-          (versions[index] as { version: number }).version,
+          key,
+          previous === undefined ? version : Math.max(previous, version),
         );
       }
       for (const inverseUpdate of inverseUpdates) {

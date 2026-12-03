@@ -856,11 +856,7 @@ describe("改名の波及が場面を書いた後の、中央の場面の保存"
       await withAutoSaveDelay("300", async () => {
         const spies = spyToasts();
         // 1 つの場面に 1 種類（本文だけ）の更新にする。同じ場面の複数種（題・概要・本文）を一度に
-        // 適用した後の undo は、通知とは別の理由で CODEX_RENAME_VERSION_MISMATCH になる：
-        // renameEngine の setInverseVersions は aggregate ごとに payload の最後の index の版を
-        // 採るが、native（と browser-mock）は sort key 順（本文 < 概要 < 題）に処理して版を
-        // 数えるので、payload 順（題・概要・本文）では古い版（適用 bases [0,0,0] → DB 3 に対し
-        // undo bases [1,1,1]）になる。この試験の対象外。
+        // 適用した後の undo／redo は U3 が見る。
         const s = await setup({
           scene: { title: "Scene S", body: `${OLD} walked.` },
           entryContent: "start.",
@@ -932,6 +928,80 @@ describe("改名の波及が場面を書いた後の、中央の場面の保存"
           treeWrites().map((w) => [w.ok, w.base]),
           logOf(),
         ).toEqual([[true, 3]]);
+        expect(saveFailureToasts(spies), logOf()).toEqual([]);
+        expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+      });
+    },
+    T,
+  );
+
+  it(
+    "U3 同じ場面の題・概要・本文を 1 回で適用した後の undo／redo が、版の不一致にならず通る（版は +3 ずつ進む）",
+    async () => {
+      await withAutoSaveDelay("300", async () => {
+        const spies = spyToasts();
+        // payload は題 → 概要 → 本文。native（と browser-mock）は sort key 順（本文 < 概要 < 題）に
+        // 1 件ごと +1 するので、versions は payload の index 順に [3,2,1]。undo の baseVersion は
+        // payload の最後の index の版（1）ではなく、集約の最大（3）でなければならない。
+        const s = await setup({
+          scene: {
+            title: `${OLD} chapter`,
+            synopsis: `${OLD} arrives.`,
+            body: `${OLD} walked.`,
+          },
+          entryContent: "start.",
+          open: SCENE_ID,
+        });
+        await s.sceneReady(`${OLD} walked.`);
+        await commitName(s, NEW);
+        expect(await waitDialog(8_000), logOf()).toBe(true);
+        expect(await pressApply(), logOf()).toBe(true);
+        await s.sceneReady(`${NEW} walked.`);
+        const applied = await sceneRow(SCENE_ID);
+        expect(applied.version, logOf()).toBe(3);
+
+        await replayHistory("undo");
+        const undone = await sceneRow(SCENE_ID);
+        expect(undone, logOf()).toEqual({
+          title: `${OLD} chapter`,
+          synopsis: `${OLD} arrives.`,
+          text: `${OLD} walked.`,
+          version: 6,
+        });
+        await s.sceneReady(`${OLD} walked.`);
+
+        await replayHistory("redo");
+        const redone = await sceneRow(SCENE_ID);
+        expect(redone, logOf()).toEqual({
+          title: `${NEW} chapter`,
+          synopsis: `${NEW} arrives.`,
+          text: `${NEW} walked.`,
+          version: 9,
+        });
+        await s.sceneReady(`${NEW} walked.`);
+
+        // 適用（0）→ undo（3）→ redo（6）の baseVersion が、直前の書込み後の版になっている。
+        expect(
+          h.log
+            .filter(
+              (e) =>
+                e.ev === "codex_rename_apply" || e.ev === "codex_rename_undo",
+            )
+            .map((e) => [e.ev, e.ok, e.bases]),
+          logOf(),
+        ).toEqual([
+          ["codex_rename_apply", true, [0, 0, 0]],
+          ["codex_rename_undo", true, [3, 3, 3]],
+          ["codex_rename_apply", true, [6, 6, 6]],
+        ]);
+
+        // redo の後に打った文の保存も、その時の版（9）で通る。
+        await s.typeAtEnd(s.scene()!, " (X)");
+        await waitSceneText(`${NEW} walked. (X)`);
+        expect(
+          treeWrites().map((w) => [w.ok, w.base]),
+          logOf(),
+        ).toEqual([[true, 9]]);
         expect(saveFailureToasts(spies), logOf()).toEqual([]);
         expect(useExternalWriteStore.getState().conflicts).toEqual([]);
       });

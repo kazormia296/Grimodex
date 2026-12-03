@@ -372,6 +372,8 @@ interface SetupOptions {
   name?: string;
   content?: string;
   summary?: string;
+  /** メモの文（doc で包んで保存する）。省略は null。 */
+  notes?: string;
 }
 
 async function setup(width: number, options: SetupOptions = {}) {
@@ -392,7 +394,7 @@ async function setup(width: number, options: SetupOptions = {}) {
     contextMode: "mentioned",
     childrenBudget: "compact",
     sourceChatMessageId: null,
-    notes: null,
+    notes: options.notes !== undefined ? doc(options.notes) : null,
     parentId: null,
     version: 0,
     createdAt: stamp,
@@ -858,6 +860,81 @@ describe("改名の波及の後の保存", () => {
         await useGlobalHistoryStore.getState().redo();
       });
       expect(dbText(), logOf()).toBe(`start. ${NEW}`);
+      expectCleanRun(spies);
+    },
+    T,
+  );
+
+  it(
+    "T9 狭い表示・要約・本文・メモを 1 回で適用した後の undo／redo：版の不一致にならず、全部が旧名／新名に戻る",
+    async () => {
+      const spies = spyToasts();
+      // payload は要約 → 本文 → メモ（gatherRenameSources の順）。native の sort key 順は
+      // 本文 < メモ < 要約なので、versions は payload の index 順に [4,2,3]（名前の保存で版は 1）。
+      // undo の baseVersion は payload の最後の index の版（3）ではなく、集約の最大（4）でなければならない。
+      const s = await setup(NARROW, {
+        summary: `${OLD} met`,
+        notes: `note ${OLD}`,
+      });
+      await s.detailReady(`start. ${OLD}`);
+      await commitName(s, NEW);
+      expect(await waitDialog(8_000), logOf()).toBe(true);
+      expect(await pressApply(), logOf()).toBe(true);
+      expect(
+        renameApplyCalls().map((c) =>
+          (c.updates as Array<{ kind: string }>).map((u) => u.kind),
+        ),
+        logOf(),
+      ).toEqual([["codex-summary", "codex-content", "codex-notes"]]);
+      const state = () => ({
+        summary: h.row!.summary,
+        content: dbText(),
+        notes: textOf(h.row!.notes),
+        version: h.row!.version,
+      });
+      expect(state(), logOf()).toEqual({
+        summary: `${NEW} met`,
+        content: `start. ${NEW}`,
+        notes: `note ${NEW}`,
+        version: 4,
+      });
+
+      await act(async () => {
+        await useGlobalHistoryStore.getState().undo();
+      });
+      expect(state(), logOf()).toEqual({
+        summary: `${OLD} met`,
+        content: `start. ${OLD}`,
+        notes: `note ${OLD}`,
+        version: 7,
+      });
+      await act(async () => {
+        await useGlobalHistoryStore.getState().redo();
+      });
+      expect(state(), logOf()).toEqual({
+        summary: `${NEW} met`,
+        content: `start. ${NEW}`,
+        notes: `note ${NEW}`,
+        version: 10,
+      });
+      // 適用（1）→ undo（4）→ redo（7）の baseVersion が、直前の書込み後の版になっている。
+      expect(
+        h.log
+          .filter(
+            (e) =>
+              e.ev === "codex_rename_apply" || e.ev === "codex_rename_undo",
+          )
+          .map((e) => [
+            e.ev,
+            e.ok,
+            (e.updates as Array<{ base: number }>).map((u) => u.base),
+          ]),
+        logOf(),
+      ).toEqual([
+        ["codex_rename_apply", true, [1, 1, 1]],
+        ["codex_rename_undo", true, [4, 4, 4]],
+        ["codex_rename_apply", true, [7, 7, 7]],
+      ]);
       expectCleanRun(spies);
     },
     T,
