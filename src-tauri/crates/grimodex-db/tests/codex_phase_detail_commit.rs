@@ -914,7 +914,11 @@ fn undo_of_a_phase_commit_after_a_snapshot_restore_is_refused_and_changes_nothin
 
 /// 既存の phase（SQL で入れた、version 2）を NIR の commit で patch し、その commit を Undo する。
 /// 返すのは、commit の id と、Undo の後の phase の live の version。
-fn patch_a_phase_by_commit_then_undo(db: &Database, tag: &str) -> (String, i64) {
+fn patch_a_phase_by_commit_then_undo(
+    db: &Database,
+    tag: &str,
+    with_override: bool,
+) -> (String, i64) {
     db.execute(
         "INSERT INTO codex_entries
             (id, project_id, type, name, aliases, summary, content, parent_id, version, created_at, updated_at)
@@ -932,11 +936,24 @@ fn patch_a_phase_by_commit_then_undo(db: &Database, tag: &str) -> (String, i64) 
         "run",
     )
     .unwrap();
+    let overrides = if with_override {
+        seed_definition(db, "def-status", "状態");
+        db.execute(
+            "INSERT INTO codex_phase_detail_overrides (phase_id, definition_id, value)
+             VALUES ('phase-existing', 'def-status', '旧値')",
+            &[],
+            "run",
+        )
+        .unwrap();
+        json!([{ "definitionId": "def-status", "value": "新値" }])
+    } else {
+        json!([])
+    };
     let patch = json!({
         "phaseId": "phase-existing",
         "baseVersion": 2,
         "label": "更新ラベル",
-        "detailOverrides": [],
+        "detailOverrides": overrides,
     });
     let pairs = seed_approved_proposals(
         db,
@@ -1003,15 +1020,39 @@ fn phase_update_payload(
 }
 
 /// R1：NIR の commit で patch した phase を Undo した後、その phase を通常の書き手で更新できること。
-/// Undo の台帳の after が、戻した行の実際の状態（version・updated_at）と食い違えば、
+/// Undo の台帳の after が、戻した行の実際の状態（version と内容）と食い違えば、
 /// 次の事象が NARRATIVE_CHANGE_FEED_DISCONTINUITY で拒否される。
 #[test]
 fn phase_update_after_undoing_a_phase_patch_commit_keeps_the_change_feed_continuous() {
     let db = migrated_db();
-    let (_, live_version) = patch_a_phase_by_commit_then_undo(&db, "r1-update");
+    let (_, live_version) = patch_a_phase_by_commit_then_undo(&db, "r1-update", false);
     grimodex_db::codex_writes::agent_codex_mutate_impl(
         &db,
         phase_update_payload("r1-update-after", live_version),
     )
     .expect("the phase must update after the undo without a feed discontinuity");
+}
+
+/// R1：詳細の値（detailOverrides）を持つ phase を patch した commit の Undo の後でも、phase の更新が台帳の不連続にならないこと。
+/// Undo は値も元に戻す（旧値に戻る）ので、台帳の after が値まで含む live と一致する必要がある。
+#[test]
+fn phase_update_after_undoing_a_phase_patch_commit_with_values_keeps_the_change_feed_continuous() {
+    let db = migrated_db();
+    let (_, live_version) = patch_a_phase_by_commit_then_undo(&db, "r1-values", true);
+    let restored: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT value FROM codex_phase_detail_overrides
+                  WHERE phase_id = 'phase-existing' AND definition_id = 'def-status'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(restored, "旧値", "the undo restores the phase value");
+    grimodex_db::codex_writes::agent_codex_mutate_impl(
+        &db,
+        phase_update_payload("r1-values-after", live_version),
+    )
+    .expect("the phase with values must update after the undo without a feed discontinuity");
 }

@@ -251,8 +251,8 @@ fn mutate_commit(
                                 obj.insert("beforeSnapshot".to_string(), live);
                             }
                         } else if kind == "codex_phase" && op_kind == "patch" {
-                            // restore_phase_patch advances the row's version and
-                            // updated_at, so the journal's pre-commit snapshot is no
+                            // restore_phase_patch advances the row's version, so the
+                            // journal's pre-commit snapshot (the old version) is no
                             // longer the live state. The Undo's change-feed `after`
                             // is this beforeSnapshot: without the live state here the
                             // next write to the phase (or a delete of its entry)
