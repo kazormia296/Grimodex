@@ -45,6 +45,8 @@ import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { runTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode";
+import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
+import { collectRenameWriteTargets } from "./renameWriteTargets";
 
 /**
  * Rename propagation engine (Item C apply layer).
@@ -67,16 +69,6 @@ import { runTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode"
 // Sentinel source-group for setLiveContent: out of band of every real editor
 // group (panes use 0/1), so no open editor filters our resync out as "its own".
 const RESYNC_GROUP = -1;
-
-/**
- * 項目（codex_entries）の版を進める更新の種別。native は項目の集約で版を数え、要約・本文・
- * メモの 1 件ごとに +1 する。詳細値と関係ラベルは別の行・別の版なので含めない。
- */
-const ENTRY_VERSIONED_KINDS: ReadonlySet<RenameSourceText["kind"]> = new Set([
-  "codex-summary",
-  "codex-content",
-  "codex-notes",
-]);
 
 /**
  * 適用が、準備時から対象の版が進んでいて拒否された（native の
@@ -428,13 +420,13 @@ export async function applyRenamePropagation(
 
   if (forward.length === 0) return { applied: 0 };
 
-  const writtenEntryIds = [
-    ...new Set(
-      forward
-        .filter((update) => ENTRY_VERSIONED_KINDS.has(update.kind))
-        .map((update) => update.refId),
-    ),
-  ];
+  // 場面の面の DocumentKey は EditorPane と同じく、file-backed の場面だけ "file"。
+  const treeStorageOf = (id: string): "database" | "file" =>
+    isFileBackedNode(
+      useTreeStore.getState().nodes.find((node) => node.id === id)?.sourceUri,
+    )
+      ? "file"
+      : "database";
 
   const resync = async (
     live: Map<string, { key: DocumentKey; content: object }>,
@@ -449,19 +441,18 @@ export async function applyRenamePropagation(
     } catch (e) {
       console.error("[codexRename] codex reload failed (change committed)", e);
     }
-    // 書いた項目の面（中央・詳細欄）へ知らせる。保存済みの面は DB を読み直して版を取り、
+    // 書いた項目・場面の面（中央・詳細欄）へ知らせる。保存済みの面は DB を読み直して版を取り、
     // 未保存の面は本文を保ったまま衝突の帯を出す（Agent の書込みと同じ契約）。この適用は
     // 自分の recorder session の書込みで、外部書込みの feed に載らないので直接知らせる。
+    // forward／undo／redo は同じ行を書くので、対象は forward の更新から集めれば足りる。
     const conflicted = new Set<string>();
     if (getCurrentProjectId() === projectId) {
-      for (const id of writtenEntryIds) {
-        const key: DocumentKey = { kind: "codex", id, phaseId: null };
+      for (const { key, notification } of collectRenameWriteTargets(
+        forward,
+        treeStorageOf,
+      )) {
         try {
-          const outcome = notifySameRendererDocumentWrite(key, {
-            domain: "codex",
-            opType: "entry.update",
-            entityId: id,
-          });
+          const outcome = notifySameRendererDocumentWrite(key, notification);
           if (outcome === "conflict") conflicted.add(encodeDocumentKey(key));
         } catch (e) {
           console.error("[codexRename] notify failed (change committed)", e);
@@ -533,13 +524,20 @@ export async function applyRenamePropagation(
           Number.isSafeInteger((item as { version: number }).version),
       )
     ) {
+      // Native numbers the versions in its own sort-key order but returns them
+      // by payload index, so an aggregate's last payload index is not
+      // necessarily its newest version.  One aggregate advances by exactly one
+      // per update, so its maximum is the version after the commit.
       const finalVersions = new Map<string, number>();
       for (let index = 0; index < inverseUpdates.length; index += 1) {
         const appliedUpdate = appliedUpdates[index];
         if (!appliedUpdate) continue;
+        const key = renameAggregateKey(appliedUpdate);
+        const version = (versions[index] as { version: number }).version;
+        const previous = finalVersions.get(key);
         finalVersions.set(
-          renameAggregateKey(appliedUpdate),
-          (versions[index] as { version: number }).version,
+          key,
+          previous === undefined ? version : Math.max(previous, version),
         );
       }
       for (const inverseUpdate of inverseUpdates) {
