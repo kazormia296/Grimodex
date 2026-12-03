@@ -8210,7 +8210,10 @@ mod tests {
                 [],
                 |row| row.get(0),
             )?;
-            assert_eq!(events, 1, "the phase whose anchor was cleared has a feed event");
+            assert_eq!(
+                events, 1,
+                "the phase whose anchor was cleared has a feed event"
+            );
             Ok(())
         })
         .expect("verify the phase feed event");
