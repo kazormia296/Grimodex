@@ -2021,6 +2021,12 @@ fn merge_codex_authorship_spans(
         chat_msg_id,
         trace_id,
     } = merge;
+    for span in spans {
+        anyhow::ensure!(
+            0 <= span.from_pos && span.from_pos <= span.to_pos,
+            "codex authorship span must satisfy 0 <= fromPos <= toPos"
+        );
+    }
     if update_summary && update_content {
         conn.execute(
             "DELETE FROM authorship_spans WHERE codex_entry_id = ?1",
@@ -13477,6 +13483,66 @@ mod tests {
                 trace_id: None,
             }],
         }
+    }
+
+    #[test]
+    fn invalid_codex_authorship_spans_roll_back_create_and_update() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let entry_id = "codex-span-validation";
+        let create = tracked_codex_create_payload(&project, entry_id, "before", 0);
+        for (from, to) in [(-1, 1), (0, -1), (5, 2)] {
+            let mut rejected = create.clone();
+            let mut span = rejected.authorship_spans[0].clone();
+            span.from_pos = from;
+            span.to_pos = to;
+            rejected.authorship_spans.push(span);
+            let error = agent_codex_create_impl(&db, rejected)
+                .expect_err("invalid span must roll back the whole creation");
+            assert!(
+                error.to_string().contains("codex authorship span"),
+                "{error}"
+            );
+            assert_eq!(table_count(&db, "codex_entries"), 0);
+            assert_eq!(table_count(&db, "authorship_spans"), 0);
+            assert!(codex_journal_tokens(&db, entry_id).is_empty());
+        }
+        agent_codex_create_impl(&db, create).expect("zero-width span must be accepted");
+        let before = codex_root_and_spans(&db, entry_id);
+        let journal = codex_journal_tokens(&db, entry_id);
+        let stored_range = || {
+            db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT from_pos, to_pos FROM authorship_spans WHERE codex_entry_id = ?1",
+                    [entry_id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )?)
+            })
+            .expect("stored authorship range")
+        };
+        assert_eq!(stored_range(), (0, 0));
+        let update = tracked_codex_update_payload(&project, entry_id, 1, "after", 1);
+        for (from, to) in [(-1, 1), (0, -1), (5, 2)] {
+            let mut rejected = update.clone();
+            let spans = rejected.authorship_spans.as_mut().expect("spans");
+            let mut span = spans[0].clone();
+            span.from_pos = from;
+            span.to_pos = to;
+            spans.push(span);
+            let error = agent_codex_update_impl(&db, rejected)
+                .expect_err("invalid span must roll back the whole update");
+            assert!(
+                error.to_string().contains("codex authorship span"),
+                "{error}"
+            );
+            assert_eq!(codex_root_and_spans(&db, entry_id), before);
+            assert_eq!(stored_range(), (0, 0));
+            assert_eq!(codex_journal_tokens(&db, entry_id), journal);
+        }
+        let result = agent_codex_update_impl(&db, update).expect("ordered span is accepted");
+        assert_eq!(result["version"], 2);
+        assert_eq!(codex_root_and_spans(&db, entry_id)["name"], "after");
+        assert_eq!(stored_range(), (1, 1));
     }
 
     #[test]
