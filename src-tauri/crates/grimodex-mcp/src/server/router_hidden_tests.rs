@@ -6,7 +6,7 @@ use super::tool_route_tests::{
 use rmcp::model::CallToolResponse;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const HB_NAME: &str = "HB_LEAKMARKER_K7";
 const UB_NAME: &str = "UB_LEAKMARKER_L8";
@@ -55,6 +55,18 @@ fn router_fixture() -> (std::path::PathBuf, std::path::PathBuf) {
         )
         .expect("seed Codex entry");
     }
+    conn.execute_batch(
+        "INSERT INTO codex_tags (id, project_id, name, type_filter) VALUES
+             ('tag-shared', 'p1', 'shared', NULL),
+             ('tag-hidden-only', 'p1', 'hidden-only', NULL);
+         INSERT INTO codex_entry_tags (entry_id, tag_id)
+             SELECT id, 'tag-shared' FROM codex_entries;
+         INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES
+             ('hb', 'tag-hidden-only'),
+             ('ub', 'tag-hidden-only'),
+             ('uo', 'tag-hidden-only');",
+    )
+    .expect("seed Codex tags");
     conn.execute_batch(
         "INSERT INTO tree_nodes (id, project_id, node_type, title) VALUES
              ('hp-secret-anchor', 'p1', 'scene', 'Secret phase anchor'),
@@ -301,6 +313,32 @@ async fn router_reads_hide_hidden_and_unknown_codex_data() {
         .map(|entry| entry["id"].as_str().expect("Codex id").to_string())
         .collect();
     assert_eq!(ids, BTreeSet::from(["pub".into(), "hp".into(), "child".into()]));
+    // Counts and tag usage are numbers, so the marker scan below cannot see a
+    // leaked row: they are asserted exactly (visible entries are pub, hp, child).
+    let stats = response_json(&outcomes[9].1);
+    assert_eq!(stats["codex_entry_count"], 3);
+    let counted_by_type: i64 = stats["codex_by_type"]
+        .as_array()
+        .expect("codex_by_type array")
+        .iter()
+        .map(|row| row[1].as_i64().expect("type count"))
+        .sum();
+    assert_eq!(counted_by_type, 3);
+    let tag_usage: BTreeMap<String, i64> = response_json(&outcomes[10].1)
+        .as_array()
+        .expect("tag array")
+        .iter()
+        .map(|tag| {
+            (
+                tag["name"].as_str().expect("tag name").to_string(),
+                tag["usageCount"].as_i64().expect("tag usage count"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tag_usage,
+        BTreeMap::from([("shared".to_string(), 3), ("hidden-only".to_string(), 0)])
+    );
     for outcome in &outcomes[6..11] {
         no_leaks(&response_text(&outcome.1));
     }
