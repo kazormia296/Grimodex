@@ -1,15 +1,14 @@
+import { AGENT_RUN_USER_MESSAGE_MAX_BYTES } from "./agentRunLimits.js";
 import {
   resolveAgentRunStopWord,
   type AGENT_RUN_STOP_WORD_TABLE,
   type AgentRunStopWord,
 } from "./agentRunStopReason.js";
 
-export { AGENT_RUN_USER_MESSAGE_MAX_BYTES } from "./agentRunLimits.js";
+export { AGENT_RUN_USER_MESSAGE_MAX_BYTES };
 
 export const AGENT_RUN_NOTIFY_COMMAND = "agent_run_notify";
 export const AGENT_RUN_ID_MAX_LENGTH = 512;
-// 暫定値。上限は 5-1b で確定する。
-export const AGENT_RUN_USER_MESSAGE_MAX_BYTES = 256 * 1024;
 
 type AgentRunFinalizingWord = {
   [Word in AgentRunStopWord]: (typeof AGENT_RUN_STOP_WORD_TABLE)[Word]["savesRows"] extends true
