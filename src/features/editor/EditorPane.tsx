@@ -1454,7 +1454,7 @@ export function EditorPane({
     runProgrammaticProjectionUpdate,
   });
 
-  useEditorPaneDocumentLoad({
+  const loadFailure = useEditorPaneDocumentLoad({
     documentSession,
     editor,
     nodeId,
@@ -1510,14 +1510,7 @@ export function EditorPane({
       ? (codexPhases?.find((p) => p.id === loadedPhaseId)?.label ?? null)
       : null;
 
-  const {
-    titleEditing,
-    titleDraft,
-    setTitleDraft,
-    handleTitleSave,
-    handleTitleCancel,
-    handleTitleEditStart,
-  } = useEditorPaneTitle({
+  const titleProps = useEditorPaneTitle({
     editor,
     editorTitle,
     t,
@@ -1527,6 +1520,7 @@ export function EditorPane({
     loadedDocumentKeyRef,
     editorInstanceIdRef,
     mutationGate,
+    loadFailure,
     flush,
     setChronicleEventTitle,
   });
@@ -1565,12 +1559,8 @@ export function EditorPane({
     editorSettings,
     editorTitle,
     loadedPhaseLabel,
-    titleEditing,
-    titleDraft,
-    setTitleDraft,
-    handleTitleSave,
-    handleTitleCancel,
-    handleTitleEditStart,
+    ...titleProps,
+    loadFailure,
     isSceneContentLoading,
     sceneId: nodeId,
     documentKey: activeLoadedDocumentKey,

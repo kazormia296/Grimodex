@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { useEditor } from "@tiptap/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
@@ -34,6 +34,10 @@ import { useTabStore } from "@/features/editor/tabStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { announcePersistedBinding } from "@/features/editor/editorSaveRegistry";
 import { blankIfEmptyDoc } from "./document/blankIfEmptyDoc";
+import {
+  isSameDocumentAsShown,
+  type DocumentLoadFailure,
+} from "./document/loadFailure";
 import { getDocText } from "@/features/editor/RubyNode";
 import { useForeshadowNavStore } from "@/features/foreshadow/foreshadowNavStore";
 import { useSemanticNavStore } from "@/features/semantic-search/semanticNavStore";
@@ -172,6 +176,11 @@ export function useEditorPaneDocumentLoad({
   );
 
   const preserveCurrentLoadedDocumentRef = useRef<string | null>(null);
+  // 失敗した文書の画面。editor に残る本文は、最後に読込みを確定した文書のもの。
+  const [failure, setFailure] = useState<DocumentLoadFailure | null>(null);
+  const shownRef = useRef<{ editor: TiptapEditor; key: DocumentKey } | null>(
+    null,
+  );
   const loadedCodexTabOverrideRef = useRef<string | null>(null);
   const externalReloadRef = useRef({
     key: activeDocumentStateKey,
@@ -190,6 +199,7 @@ export function useEditorPaneDocumentLoad({
 
     let cancelled = false;
     setIsSceneContentLoading(true);
+    setFailure(null);
     const loadWorkspacePath = activeWorkspacePath;
     const loadWorkspaceRevision = workspaceOpenRevision;
     const loadProjectId = activeTreeProjectId;
@@ -214,10 +224,20 @@ export function useEditorPaneDocumentLoad({
       };
     }
 
+    const target = targetFromTab(contentType, nodeId, {
+      tree: {
+        nodeType: treeNodeType,
+        storage: isFileBacked ? "file" : "database",
+      },
+      phaseIdOverride: overridePhaseId,
+      sceneId: phaseResolutionSceneId,
+    });
+
     async function switchScene() {
       markStart("editor.switchScene");
       const prevId = prevSceneIdRef.current;
       let loadStarted = false;
+      let attemptedKey: DocumentKey | null = null;
       try {
         if (preserveCurrentLoadedDocumentRef.current === nodeId) {
           preserveCurrentLoadedDocumentRef.current = null;
@@ -288,14 +308,6 @@ export function useEditorPaneDocumentLoad({
         // would persist a doc with no setup marks and orphan every setup row.
         const finishExternalUpdate = beginApplyingExternalUpdate();
         try {
-          const target = targetFromTab(contentType, nodeId, {
-            tree: {
-              nodeType: treeNodeType,
-              storage: isFileBacked ? "file" : "database",
-            },
-            phaseIdOverride: overridePhaseId,
-            sceneId: phaseResolutionSceneId,
-          });
           const phaseContext =
             target.kind !== "codex"
               ? { mode: "base" as const }
@@ -312,23 +324,23 @@ export function useEditorPaneDocumentLoad({
             },
           });
           if (isLoadStale()) return;
+          attemptedKey = documentKeyFromBinding(loaded.binding);
           let loadedBinding = loaded.binding;
           if (loaded.title !== undefined) {
             setChronicleEventTitle(loaded.title);
           }
-          const strictContent =
-            loaded.binding.kind === "tree" || loaded.binding.kind === "codex";
+          // どの種類も、schema で読めない本文は読込み失敗にする。失敗にしないと TipTap が
+          // 空の文書にし、打った後の自動保存が原文を上書きする。
           mutationGate.runProgrammatic(() => {
             markStart(`sceneLoad.setContent.${loaded.binding.kind}`);
-            const body = strictContent
-              ? blankIfEmptyDoc(loaded.content)
-              : loaded.content;
-            editor!.commands.setContent(body, {
+            editor!.commands.setContent(blankIfEmptyDoc(loaded.content), {
               emitUpdate: false,
-              ...(strictContent ? { errorOnInvalidContent: true } : {}),
+              errorOnInvalidContent: true,
             });
             markEnd(`sceneLoad.setContent.${loaded.binding.kind}`);
           });
+          // editor の本文が入れ替わったのはここ。後の段で失敗しても、残る本文はこの文書のもの。
+          shownRef.current = { editor: editor!, key: attemptedKey };
           if (loaded.binding.kind === "tree") {
             const contentLength =
               typeof loaded.content === "string"
@@ -639,6 +651,15 @@ export function useEditorPaneDocumentLoad({
             useFocusedContentEditorStore.getState().setCurrent(null, null);
           }
           setIsSceneContentLoading(false);
+          const shown = shownRef.current;
+          setFailure({
+            nodeId,
+            hideBody: !isSameDocumentAsShown(
+              shown?.editor === editor ? shown.key : null,
+              attemptedKey,
+              target,
+            ),
+          });
           // mutation gate は未ロード状態のまま = この doc は保存されない。無言で
           // rethrow すると「空のエディタが出て本文が消えた」ようにしか見えない
           // ため、ログ + トーストで可視化する。
@@ -710,4 +731,6 @@ export function useEditorPaneDocumentLoad({
     setLoadedProjection,
     wasEmptyRef,
   ]);
+
+  return failure?.nodeId === nodeId ? failure : null;
 }

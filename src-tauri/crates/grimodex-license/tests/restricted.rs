@@ -1,6 +1,6 @@
 //! D2a `license-control` while the profile is restricted (NIR-1 DA-1 ST2,
 //! K3/2 L-1 / N-1): exact key grammar, fixed request fields, no proxy, no
-//! redirect. The unrestricted client is covered by `polar.rs` and unchanged.
+//! redirect. Normal Polar requests are covered by `polar.rs`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -435,7 +435,7 @@ fn restricted_client_builder_pins_no_proxy_no_redirect_and_https() {
     assert_eq!(source.matches("build_restricted_client(true)").count(), 1);
     assert_eq!(source.matches("build_restricted_client(false)").count(), 1);
 
-    // Fixed origin and the unrestricted client is untouched.
+    // Both clients reject redirects. Only the restricted client disables proxies.
     assert!(source.contains("const POLAR_BASE_URL: &str = \"https://api.polar.sh\";"));
     let unrestricted = source
         .find("fn polar_http_client()")
@@ -443,5 +443,5 @@ fn restricted_client_builder_pins_no_proxy_no_redirect_and_https() {
     let unrestricted = &source[unrestricted..];
     let unrestricted = &unrestricted[..unrestricted.find("\n}\n").unwrap()];
     assert!(!unrestricted.contains("no_proxy"));
-    assert!(!unrestricted.contains("redirect"));
+    assert!(unrestricted.contains("redirect::Policy::none()"));
 }
