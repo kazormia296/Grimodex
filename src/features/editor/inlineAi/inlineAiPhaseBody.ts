@@ -1,6 +1,8 @@
 import i18next from "i18next";
 import { toast } from "sonner";
 import { isUnknownPhaseOverride } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
+import { useCodexStore } from "@/features/codex/codexStore";
+import { isCodexContextModeHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
 import {
   findEffectiveOverridePhase,
   resolveApplicablePhases,
@@ -20,11 +22,21 @@ export function recordLoadedPhaseBodySource(
   }
 }
 
-/** 現在の Phase 設定で本文を AI に送れることを確認する。 */
+/** 現在の基本設定と Phase 設定で本文を AI に送れることを確認する。 */
 export function assertInlineAiPhaseBodyCanSend(
   documentKey: DocumentKey | null | undefined,
 ): void {
-  if (documentKey?.kind !== "codex" || documentKey.phaseId === null) return;
+  if (documentKey?.kind !== "codex") return;
+  const contextMode = useCodexStore
+    .getState()
+    .completionTargets.find(({ id }) => id === documentKey.id)?.contextMode;
+  if (contextMode == null) {
+    blockPhaseBody("inlineAi.entryVisibilityUnavailable");
+  }
+  if (isCodexContextModeHiddenFromAi(contextMode)) {
+    blockPhaseBody("inlineAi.entryBodyHidden");
+  }
+  if (documentKey.phaseId === null) return;
   const { phasesByEntry, sceneTimeIndex, resolutionMode } =
     usePhaseStore.getState();
   const phases = phasesByEntry[documentKey.id] ?? [];

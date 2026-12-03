@@ -83,6 +83,7 @@ vi.mock("@/features/ai-audit/api", () => ({
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 import { applyPromptVariant } from "@/features/ab-test/abHarness";
+import { useCodexStore } from "@/features/codex/codexStore";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import { bindInlineAiPrompt } from "./inlineAiPhaseBody";
@@ -123,6 +124,7 @@ describe("inline stream audit contracts", () => {
   });
 
   afterEach(() => {
+    useCodexStore.setState({ completionTargets: [] });
     usePhaseStore.setState({ phasesByEntry: {} });
   });
 
@@ -135,6 +137,18 @@ describe("inline stream audit contracts", () => {
   };
 
   function setPhaseMode(contextModeOverride: string) {
+    useCodexStore.setState({
+      completionTargets: [
+        {
+          id: phaseKey.id,
+          name: "項目",
+          type: "character",
+          aliases: null,
+          excludedAliases: null,
+          contextMode: "always",
+        },
+      ],
+    });
     usePhaseStore.setState({
       phasesByEntry: {
         entry: [
