@@ -639,9 +639,13 @@ pub fn read_resume_state(db: &Database, run_id: &str, caller: Option<&str>) -> R
                     .map(serde_json::from_str)
                     .transpose()
                     .map_err(|_| anyhow::anyhow!("AGENT_RUN_CHECKPOINT_INVALID"))?;
+                ensure!(
+                    checkpoint.as_ref().is_none_or(Value::is_object),
+                    "AGENT_RUN_CHECKPOINT_INVALID"
+                );
                 let ledger: String = row.get(8)?;
                 let ledger = serde_json::from_str(&ledger)
-                    .map_err(|_| anyhow::anyhow!("AgentRun の台帳の形式が不正です"))?;
+                    .map_err(|_| anyhow::anyhow!("AGENT_RUN_CHECKPOINT_INVALID"))?;
                 (checkpoint, ledger)
             };
         Ok(ResumeState {

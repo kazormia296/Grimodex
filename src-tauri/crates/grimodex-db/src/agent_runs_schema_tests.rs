@@ -394,20 +394,61 @@ fn 壊れたチェックポイントのエラーに値を含めない() {
     let db = current_schema_memory().expect("スキーマ");
     seed(&db, &["s"]);
     agent_runs::start_run(&db, &start("回の印", "s", "owner")).expect("開始");
-    db.with_conn(|conn| {
-        conn.execute("UPDATE agent_runs SET checkpoint='壊れた本文の印'", [])?;
-        Ok(())
-    })
-    .expect("壊れた JSON を準備");
-    assert_eq!(
-        format!(
-            "{:#}",
-            agent_runs::read_resume_state(&db, "回の印", Some("owner"))
-                .err()
-                .expect("壊れた JSON を拒否")
-        ),
-        "AGENT_RUN_CHECKPOINT_INVALID"
-    );
+    for checkpoint in ["壊れた本文の印", "[]", "1", r#""x""#] {
+        db.with_conn(|conn| {
+            conn.execute("UPDATE agent_runs SET checkpoint=?1", [checkpoint])?;
+            Ok(())
+        })
+        .expect("不正なチェックポイントを準備");
+        let error = agent_runs::read_resume_state(&db, "回の印", Some("owner"))
+            .err()
+            .expect("不正なチェックポイントを拒否");
+        assert_eq!(format!("{error:#}"), "AGENT_RUN_CHECKPOINT_INVALID");
+    }
+}
+
+#[test]
+fn 空のオブジェクトと未保存のチェックポイントを読む() {
+    let db = current_schema_memory().expect("スキーマ");
+    seed(&db, &["s"]);
+    agent_runs::start_run(&db, &start("r", "s", "owner")).expect("開始");
+    for (checkpoint, expected) in [(None, json!(null)), (Some("{}"), json!({}))] {
+        db.with_conn(|conn| {
+            conn.execute("UPDATE agent_runs SET checkpoint=?1", [checkpoint])?;
+            Ok(())
+        })
+        .expect("チェックポイントを準備");
+        let resume =
+            agent_runs::read_resume_state(&db, "r", Some("owner")).expect("再開状態を読む");
+        assert_eq!(
+            serde_json::to_value(resume).expect("再開状態を JSON にする")["checkpoint"],
+            expected
+        );
+    }
+}
+
+#[test]
+fn 壊れた台帳のエラーはチェックポイントと同じ符号だけを返す() {
+    let db = current_schema_memory().expect("スキーマ");
+    seed(&db, &["s"]);
+    agent_runs::start_run(&db, &start("回の印", "s", "owner")).expect("開始");
+    let errors = ["[{}]", "壊れた台帳の印"].map(|ledger| {
+        db.with_conn(|conn| {
+            if ledger != "[{}]" {
+                conn.execute_batch("PRAGMA ignore_check_constraints=ON")?;
+            }
+            let updated = conn.execute("UPDATE agent_runs SET tool_call_ledger=?1", [ledger]);
+            conn.execute_batch("PRAGMA ignore_check_constraints=OFF")?;
+            updated?;
+            Ok(())
+        })
+        .expect("不正な台帳を準備");
+        let error = agent_runs::read_resume_state(&db, "回の印", Some("owner"))
+            .err()
+            .expect("不正な台帳を拒否");
+        format!("{error:#}")
+    });
+    assert_eq!(errors, ["AGENT_RUN_CHECKPOINT_INVALID"; 2]);
 }
 
 #[test]
@@ -436,7 +477,7 @@ fn 終端と写しとマストラの概要および再開状態を読む() {
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE agent_runs SET resumable=1,not_resumable_reason=NULL,
-                    checkpoint='マストラの本文の印',checkpoint_step=3,checkpoint_digest='mastra-digest'
+                    checkpoint_step=3,checkpoint_digest='mastra-digest'
               WHERE run_id='mastra'",
             [],
         )?;
@@ -471,6 +512,15 @@ fn 終端と写しとマストラの概要および再開状態を読む() {
             assert_eq!(view["checkpointBytes"], 0);
             assert_eq!(view["interruptReason"], "copied_snapshot");
         }
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE agent_runs SET checkpoint='壊れた本文の印',tool_call_ledger='[{}]'
+                  WHERE run_id=?1",
+                [id],
+            )?;
+            Ok(())
+        })
+        .expect("壊れた保存状態を準備");
         let resume = serde_json::to_value(
             agent_runs::read_resume_state(&db, id, Some("owner")).expect("再開状態を読む"),
         )
