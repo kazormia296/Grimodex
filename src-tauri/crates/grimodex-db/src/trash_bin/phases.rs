@@ -1,0 +1,155 @@
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+
+use super::project_row_exists;
+use crate::narrative_extraction::{
+    change_feed::{narrative_object_key, narrative_snapshot_digest, NarrativeChangeEventInput},
+    collect_phase_snapshot,
+};
+
+fn context_mode(value: Option<&Value>) -> Option<&str> {
+    match value.and_then(Value::as_str) {
+        Some(mode @ ("always" | "mentioned" | "suppress" | "hidden")) => Some(mode),
+        _ => None,
+    }
+}
+
+fn add_broken_link(broken_links: &mut Vec<String>, link: &str) {
+    if !broken_links.iter().any(|existing| existing == link) {
+        broken_links.push(link.to_string());
+    }
+}
+
+pub(super) fn entry_context_mode<'a>(
+    payload: &'a Value,
+    broken_links: &mut Vec<String>,
+) -> &'a str {
+    let incomplete_phases = payload
+        .get("phasesUnreadable")
+        .is_some_and(|flag| flag.as_bool() != Some(false))
+        || match payload.get("phases") {
+            None => false,
+            Some(Value::Array(phases)) => phases.iter().any(|phase| !phase.is_object()),
+            Some(_) => true,
+        };
+    let mode = context_mode(payload.get("contextMode"));
+    if incomplete_phases || mode.is_none() {
+        add_broken_link(broken_links, "entryHidden");
+    }
+    if incomplete_phases {
+        add_broken_link(broken_links, "phases");
+        "hidden"
+    } else {
+        mode.unwrap_or("hidden")
+    }
+}
+
+pub(super) fn restore_in_tx(
+    conn: &Connection,
+    project_id: &str,
+    item_id: &str,
+    entry_id: &str,
+    payload: &Value,
+    broken_links: &mut Vec<String>,
+) -> anyhow::Result<Vec<NarrativeChangeEventInput>> {
+    let Some(phases) = payload.get("phases").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut events = Vec::new();
+    for (index, phase) in phases.iter().enumerate() {
+        let Some(phase) = phase.as_object() else {
+            continue;
+        };
+        let id = format!("restored-phase:{item_id}:{index}");
+        let anchor = match phase.get("anchorNodeId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id))
+                if project_row_exists(conn, "tree_nodes", "id", id, project_id)? =>
+            {
+                Some(id.as_str())
+            }
+            Some(_) => {
+                add_broken_link(broken_links, "phaseAnchor");
+                None
+            }
+        };
+        let context_override = match phase.get("contextModeOverride") {
+            Some(Value::Null) => None,
+            raw => Some(context_mode(raw).unwrap_or_else(|| {
+                add_broken_link(broken_links, "phaseHidden");
+                "hidden"
+            })),
+        };
+        let version = phase.get("version").and_then(Value::as_i64).unwrap_or(0);
+        conn.execute(
+            "INSERT INTO codex_entry_phases
+                (id, entry_id, anchor_node_id, label, summary_override, content_override,
+                 context_mode_override, version, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                     coalesce(?9, datetime('now')), coalesce(?10, datetime('now')))",
+            params![
+                id,
+                entry_id,
+                anchor,
+                phase.get("label").and_then(Value::as_str).unwrap_or(""),
+                phase.get("summaryOverride").and_then(Value::as_str),
+                phase.get("contentOverride").and_then(Value::as_str),
+                context_override,
+                version,
+                phase.get("createdAt").and_then(Value::as_str),
+                phase.get("updatedAt").and_then(Value::as_str),
+            ],
+        )?;
+        if let Some(details) = phase.get("detailOverrides") {
+            restore_values_in_tx(conn, project_id, &id, details, broken_links)?;
+        }
+        // The normal phase writer uses this same persisted shape for its before digest.
+        let snapshot = collect_phase_snapshot(conn, &id)?;
+        events.push(NarrativeChangeEventInput {
+            object_key: narrative_object_key("codex_phase", &id),
+            change_kind: "metadata".to_string(),
+            mutation_kind: "restore".to_string(),
+            before_version: None,
+            before_digest: None,
+            after_version: snapshot.get("version").and_then(Value::as_i64),
+            after_digest: Some(narrative_snapshot_digest(&snapshot)?),
+            changed_paths: vec!["/".to_string()],
+            text_impact: None,
+            structural_impact: Some(json!({ "changedPaths": ["/"] })),
+        });
+    }
+    Ok(events)
+}
+
+fn restore_values_in_tx(
+    conn: &Connection,
+    project_id: &str,
+    phase_id: &str,
+    details: &Value,
+    broken_links: &mut Vec<String>,
+) -> anyhow::Result<()> {
+    let Some(details) = details.as_array() else {
+        add_broken_link(broken_links, "phaseValues");
+        return Ok(());
+    };
+    for detail in details {
+        let (Some(definition_id), Some(value)) = (
+            detail.get("definitionId").and_then(Value::as_str),
+            detail
+                .get("value")
+                .filter(|value| value.is_null() || value.is_string()),
+        ) else {
+            add_broken_link(broken_links, "phaseValues");
+            continue;
+        };
+        let inserted = conn.execute(
+            "INSERT INTO codex_phase_detail_overrides (phase_id, definition_id, value)
+             SELECT ?1, id, ?2 FROM codex_detail_definitions WHERE id = ?3 AND project_id = ?4",
+            params![phase_id, value.as_str(), definition_id, project_id],
+        )?;
+        if inserted == 0 {
+            add_broken_link(broken_links, "phaseValues");
+        }
+    }
+    Ok(())
+}

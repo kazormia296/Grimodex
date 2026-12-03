@@ -254,6 +254,8 @@ interface RendererModules {
         entry: CodexEntryFixture;
         categoryLabel: string | null;
         iconName: string | null;
+        /** 削除の前に読んだフェーズ（読めなかった時は "unreadable"）。 */
+        phases?: unknown;
       },
     ): void;
     captureSnippetDeletion(
@@ -285,6 +287,39 @@ interface RendererModules {
   };
   "@/features/codex/codexStickyKeys": {
     codexStickyKeys(entryId: string): Promise<StickyDocumentKey[]>;
+  };
+  "@/features/codex/phaseApi": {
+    createPhase(data: {
+      id: string;
+      entryId: string;
+      anchorNodeId?: string | null;
+      label: string;
+      summaryOverride?: string | null;
+      contentOverride?: string | null;
+      contextModeOverride?: string | null;
+    }): Promise<{ id: string; version: number }>;
+    upsertDetailOverride(
+      phaseId: string,
+      definitionId: string,
+      value: string | null,
+    ): Promise<unknown>;
+    updatePhase(
+      id: string,
+      data: { label?: string; contextModeOverride?: string | null },
+      opts: { baseVersion: number },
+    ): Promise<{ id: string; version: number } | undefined>;
+    deletePhase(id: string): Promise<boolean>;
+  };
+  "@/features/codex/detailApi": {
+    createDefinition(data: {
+      id: string;
+      projectId: string;
+      typeSlug: string;
+      name: string;
+    }): Promise<unknown>;
+  };
+  "@/features/trash-bin/codexPhaseSnapshot": {
+    readCodexPhasesForTrash(entryId: string): Promise<unknown>;
   };
   "@/features/snippets/api": {
     createSnippet(snippet: SnippetFixture): Promise<unknown>;
@@ -1140,5 +1175,368 @@ describe("Opening a Project prunes the expired Trash (real Main + Native)", () =
     const listed = useTrashBinStore.getState().items;
     expect(listed.has("retention-young")).toBe(true);
     expect(listed.has("retention-expired")).toBe(false);
+  });
+});
+
+// A Codex entry's phases (the hidden ones included) come back from the Trash with the
+// entry (DR-M2R-19, first stage). The calls are made in the order the store makes them:
+// read the phases before the delete, delete, capture to the Trash, restore from the Trash.
+describe("Trash restore brings back the Codex phases (real Main + Native)", () => {
+  interface PhaseRow {
+    id: string;
+    anchor_node_id: string | null;
+    label: string;
+    summary_override: string | null;
+    content_override: string | null;
+    context_mode_override: string | null;
+    version: number;
+  }
+  const doc = (text: string): string =>
+    JSON.stringify({
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+    });
+
+  async function modules() {
+    const [hooks, store, trash, codex, phases, details, snapshot] =
+      await Promise.all([
+        renderer("@/features/trash-bin/captureHooks"),
+        renderer("@/features/trash-bin/trashBinStore"),
+        renderer("@/features/trash-bin/api"),
+        renderer("@/features/codex/api"),
+        renderer("@/features/codex/phaseApi"),
+        renderer("@/features/codex/detailApi"),
+        renderer("@/features/trash-bin/codexPhaseSnapshot"),
+      ]);
+    return { hooks, store, trash, codex, phases, details, snapshot };
+  }
+
+  async function seed() {
+    const w = await workspace();
+    const m = await modules();
+    m.store.useTrashBinStore.getState().resetForProject(w.projectId);
+    const [{ slug }] = await w.rows<{ slug: string }>(
+      "SELECT slug FROM codex_types WHERE project_id = ? ORDER BY slug LIMIT 1",
+      [w.projectId],
+    );
+    const entryOf = (id: string, over: Partial<CodexEntryFixture> = {}) => ({
+      id,
+      projectId: w.projectId,
+      type: slug,
+      name: "フェーズつきの項目",
+      summary: "概要",
+      content: doc("本文"),
+      contextMode: "mentioned",
+      childrenBudget: "compact",
+      ...over,
+    });
+    return { w, m, slug, entryOf };
+  }
+
+  async function restoreFromTrash(
+    projectId: string,
+    originalId: string,
+  ): Promise<{ newId: string; brokenLinks: string[] }> {
+    const { store, trash } = await modules();
+    await store.flushPendingTrashItemsStrict();
+    const items = (await trash.listTrashItems(projectId)) as Array<
+      TrashItemData & { payload: { originalId?: string } }
+    >;
+    const item = items.find((it) => it.payload.originalId === originalId);
+    expect(item).toBeDefined();
+    return trash.restoreStructuralTrashItem(item!);
+  }
+
+  async function phaseRows(
+    w: Awaited<ReturnType<typeof workspace>>,
+    entryId: string,
+  ): Promise<PhaseRow[]> {
+    return w.rows<PhaseRow>(
+      `SELECT id, anchor_node_id, label, summary_override, content_override,
+              context_mode_override, version
+         FROM codex_entry_phases WHERE entry_id = ? ORDER BY label`,
+      [entryId],
+    );
+  }
+
+  async function entryMode(
+    w: Awaited<ReturnType<typeof workspace>>,
+    entryId: string,
+  ): Promise<string | undefined> {
+    const [row] = await w.rows<{ context_mode: string }>(
+      "SELECT context_mode FROM codex_entries WHERE id = ?",
+      [entryId],
+    );
+    return row?.context_mode;
+  }
+
+  it("a visible entry with a hidden phase: both phases, the hidden mark, the values and the anchor come back", async () => {
+    const { w, m, slug, entryOf } = await seed();
+    const id = "trash-phase-entry";
+    const scene = "trash-phase-scene";
+    await (
+      await treeApi()
+    ).createNode({
+      id: scene,
+      projectId: w.projectId,
+      nodeType: "scene",
+      title: "アンカーの場面",
+      content: doc("本文"),
+      sortOrder: "c11",
+    });
+    const entry = entryOf(id);
+    await m.codex.createCodexEntry(entry);
+    await m.details.createDefinition({
+      id: "trash-phase-def",
+      projectId: w.projectId,
+      typeSlug: slug,
+      name: "段階の値",
+    });
+    await m.phases.createPhase({
+      id: "trash-phase-open",
+      entryId: id,
+      anchorNodeId: scene,
+      label: "前半",
+      summaryOverride: "前半の概要",
+      contextModeOverride: null,
+    });
+    await m.phases.createPhase({
+      id: "trash-phase-hidden",
+      entryId: id,
+      anchorNodeId: null,
+      label: "後半",
+      contentOverride: doc("後半だけの内容"),
+      contextModeOverride: "hidden",
+    });
+    await m.phases.upsertDetailOverride(
+      "trash-phase-hidden",
+      "trash-phase-def",
+      "後半の値",
+    );
+    const before = await phaseRows(w, id);
+    expect(before).toHaveLength(2);
+
+    const phases = await m.snapshot.readCodexPhasesForTrash(id);
+    await m.codex.deleteCodexEntry(w.projectId, id);
+    expect(await phaseRows(w, id)).toHaveLength(0);
+    m.hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-phase-entry-item",
+      stickies: [],
+      phases,
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    expect(restored.brokenLinks).toEqual([]);
+    const after = await phaseRows(w, restored.newId);
+    expect(after).toHaveLength(2);
+    // Every copied column matches except the id (derived for the new entry).
+    const strip = (rows: PhaseRow[]) =>
+      rows.map(({ id: _id, ...rest }) => rest);
+    expect(strip(after)).toEqual(strip(before));
+    const hidden = after.find((row) => row.label === "後半")!;
+    expect(hidden.context_mode_override).toBe("hidden");
+    expect(
+      await w.rows(
+        "SELECT definition_id, value FROM codex_phase_detail_overrides WHERE phase_id = ?",
+        [hidden.id],
+      ),
+    ).toEqual([{ definition_id: "trash-phase-def", value: "後半の値" }]);
+    // The entry itself stays visible; only the phase's own content is hidden.
+    expect(await entryMode(w, restored.newId)).toBe("mentioned");
+    // `createPhase` marks the Impact baseline fail-closed before it makes a hidden
+    // phase. A restored entry has a new id and the old baseline went with the delete
+    // (ON DELETE CASCADE), so there is no row for the mark to land on (DR-M2R-19).
+    expect(
+      await w.rows(
+        "SELECT entry_id FROM impact_review_baselines WHERE entry_id IN (?, ?)",
+        [id, restored.newId],
+      ),
+    ).toEqual([]);
+  });
+
+  it("an anchor Scene deleted after the capture: the phase comes back with no anchor and is still hidden", async () => {
+    const { w, m, entryOf } = await seed();
+    const id = "trash-phase-anchor-entry";
+    const scene = "trash-phase-anchor-scene";
+    const tree = await treeApi();
+    await tree.createNode({
+      id: scene,
+      projectId: w.projectId,
+      nodeType: "scene",
+      title: "消える場面",
+      content: doc("本文"),
+      sortOrder: "c12",
+    });
+    const entry = entryOf(id);
+    await m.codex.createCodexEntry(entry);
+    await m.phases.createPhase({
+      id: "trash-phase-anchor-phase",
+      entryId: id,
+      anchorNodeId: scene,
+      label: "後半",
+      contextModeOverride: "hidden",
+    });
+    const phases = await m.snapshot.readCodexPhasesForTrash(id);
+    await m.codex.deleteCodexEntry(w.projectId, id);
+    m.hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-phase-anchor-item",
+      stickies: [],
+      phases,
+    });
+    await tree.deleteNode(scene, w.projectId);
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    expect(restored.brokenLinks).toContain("phaseAnchor");
+    const [row] = await phaseRows(w, restored.newId);
+    expect(row.anchor_node_id).toBeNull();
+    expect(row.context_mode_override).toBe("hidden");
+  });
+
+  it("phases the Renderer could not read: the entry comes back hidden and says so", async () => {
+    const { w, m, entryOf } = await seed();
+    const id = "trash-phase-unreadable";
+    const entry = entryOf(id);
+    await m.codex.createCodexEntry(entry);
+    await m.codex.deleteCodexEntry(w.projectId, id);
+    m.hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-phase-unreadable-item",
+      stickies: [],
+      phases: "unreadable",
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    expect(restored.brokenLinks).toContain("entryHidden");
+    expect(await entryMode(w, restored.newId)).toBe("hidden");
+  });
+
+  it("a Trash row from before phases were kept (no phases): restored as before, nothing hidden", async () => {
+    const { w, m, entryOf } = await seed();
+    const id = "trash-phase-legacy";
+    const entry = entryOf(id);
+    await m.codex.createCodexEntry(entry);
+    await m.codex.deleteCodexEntry(w.projectId, id);
+    // No `phases` option: the payload has neither `phases` nor `phasesUnreadable`.
+    m.hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-phase-legacy-item",
+      stickies: [],
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    expect(restored.brokenLinks).toEqual([]);
+    expect(await phaseRows(w, restored.newId)).toHaveLength(0);
+    expect(await entryMode(w, restored.newId)).toBe("mentioned");
+  });
+
+  it("an entry hidden as a whole stays hidden, with its phase", async () => {
+    const { w, m, entryOf } = await seed();
+    const id = "trash-phase-whole-hidden";
+    const entry = entryOf(id, { contextMode: "hidden" });
+    await m.codex.createCodexEntry(entry);
+    await m.phases.createPhase({
+      id: "trash-phase-whole-hidden-phase",
+      entryId: id,
+      anchorNodeId: null,
+      label: "前半",
+      contextModeOverride: null,
+    });
+    const phases = await m.snapshot.readCodexPhasesForTrash(id);
+    await m.codex.deleteCodexEntry(w.projectId, id);
+    m.hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-phase-whole-hidden-item",
+      stickies: [],
+      phases,
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    expect(restored.brokenLinks).toEqual([]);
+    expect(await entryMode(w, restored.newId)).toBe("hidden");
+    expect(await phaseRows(w, restored.newId)).toHaveLength(1);
+  });
+
+  it("an entry with no text but a phase is kept in the Trash, and its phase comes back", async () => {
+    const { w, m, entryOf } = await seed();
+    const id = "trash-phase-text-less";
+    const entry = entryOf(id, { summary: "", content: "{}" });
+    await m.codex.createCodexEntry(entry);
+    await m.phases.createPhase({
+      id: "trash-phase-text-less-phase",
+      entryId: id,
+      anchorNodeId: null,
+      label: "後半",
+      contextModeOverride: "hidden",
+    });
+    const phases = await m.snapshot.readCodexPhasesForTrash(id);
+    await m.codex.deleteCodexEntry(w.projectId, id);
+    m.hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-phase-text-less-item",
+      stickies: [],
+      phases,
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    const [row] = await phaseRows(w, restored.newId);
+    expect(row.context_mode_override).toBe("hidden");
+  });
+
+  it("the restored phase can be updated and deleted by the real writers", async () => {
+    const { w, m, entryOf } = await seed();
+    const id = "trash-phase-writers";
+    const entry = entryOf(id);
+    await m.codex.createCodexEntry(entry);
+    await m.phases.createPhase({
+      id: "trash-phase-writers-phase",
+      entryId: id,
+      anchorNodeId: null,
+      label: "後半",
+      contextModeOverride: "hidden",
+    });
+    const phases = await m.snapshot.readCodexPhasesForTrash(id);
+    await m.codex.deleteCodexEntry(w.projectId, id);
+    m.hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-phase-writers-item",
+      stickies: [],
+      phases,
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    const [row] = await phaseRows(w, restored.newId);
+    // No NARRATIVE_CHANGE_FEED_DISCONTINUITY: the restored row looks like one the
+    // writers made themselves.
+    const updated = await m.phases.updatePhase(
+      row.id,
+      { label: "改名した後半" },
+      { baseVersion: row.version },
+    );
+    expect(updated?.id).toBe(row.id);
+    expect(await m.phases.deletePhase(row.id)).toBe(true);
+    expect(await phaseRows(w, restored.newId)).toHaveLength(0);
   });
 });

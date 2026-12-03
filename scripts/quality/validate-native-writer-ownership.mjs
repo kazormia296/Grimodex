@@ -332,6 +332,8 @@ const WRITER_TO_MODULES = {
     "src-tauri/crates/grimodex-db/src/narrative_extraction/phase_snapshots.rs",
     "src-tauri/crates/grimodex-db/src/narrative_extraction/undo.rs",
     "src-tauri/crates/grimodex-db/src/tests.rs",
+    // ゴミ箱の復元（codex-entry）が、項目と同じ transaction でフェーズを戻す（DR-M2R-19）。
+    "src-tauri/crates/grimodex-db/src/trash_bin/phases.rs",
   ],
   "codex.detail": [
     "src-tauri/crates/grimodex-db/src/agent_writes.rs",
