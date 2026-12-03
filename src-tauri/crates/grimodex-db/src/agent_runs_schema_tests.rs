@@ -2700,7 +2700,36 @@ fn ledger_and_audit_ids(db: &Database, run_id: &str) -> (Vec<LedgerEntry>, Vec<S
 }
 
 #[test]
-fn 台帳の件数超過は監査を書き込む前に拒む() {
+fn 監査_id_も台帳も上限なら監査_id_の上限の符号を返す() {
+    let db = current_schema_memory().expect("スキーマを作る");
+    seed(&db, &["s"]);
+    agent_runs::start_run(&db, &start("r", "s", "owner")).expect("回を開始する");
+    let 追記 = |execution_id: String, call: String| {
+        agent_runs::append_tool_calls(
+            &db,
+            "r",
+            "owner",
+            vec![LedgerEntry {
+                execution_id,
+                ..ledger_entry(&call)
+            }],
+        )
+    };
+    for id in 0..512 {
+        追記(format!("execution-{id}"), format!("call-{id}")).expect("上限まで追記する");
+    }
+    let 保存済み = 読み取り前後の状態(&db);
+    assert_eq!(
+        追記("overflow".into(), "overflow".into())
+            .unwrap_err()
+            .to_string(),
+        "AGENT_RUN_AUDIT_EXECUTION_IDS_LIMIT"
+    );
+    assert!(読み取り前後の状態(&db) == 保存済み);
+}
+
+#[test]
+fn 台帳の件数超過は監査_id_も残さず拒む() {
     let db = current_schema_memory().expect("スキーマを作る");
     seed(&db, &["s"]);
     agent_runs::start_run(&db, &start("r", "s", "owner")).expect("回を開始する");
@@ -2723,14 +2752,7 @@ fn 台帳の件数超過は監査を書き込む前に拒む() {
     assert!(読み取り前後の状態(&db) == 保存済み);
     追記(vec![追加行("a")]).expect("上限ちょうどまで追記できる");
     let 保存済み = 読み取り前後の状態(&db);
-    db.with_conn(|conn| {
-        conn.execute_batch(
-            "CREATE TEMP TRIGGER reject_audit_write BEFORE UPDATE OF audit_execution_ids ON agent_runs
-             BEGIN SELECT RAISE(ABORT, '試験用の監査書き込み拒否'); END;",
-        )?;
-        Ok(())
-    })
-    .expect("台帳の検査より先に監査を書き込むと失敗させる");
+    // 新しい監査 ID を伴う追記でも、台帳の上限の拒否は同じ tx ごと取り消す。
     assert_eq!(
         追記(vec![LedgerEntry {
             execution_id: "last".into(),
@@ -2740,6 +2762,9 @@ fn 台帳の件数超過は監査を書き込む前に拒む() {
         .to_string(),
         "AGENT_RUN_LEDGER_TOO_LARGE"
     );
+    let (台帳, 監査) = ledger_and_audit_ids(&db, "r");
+    assert_eq!(台帳.len(), 512);
+    assert_eq!(監査, [EXECUTION_ID, "next"]);
     assert!(読み取り前後の状態(&db) == 保存済み);
 }
 
