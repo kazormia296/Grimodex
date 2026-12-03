@@ -28,6 +28,8 @@ use super::{
     Database,
 };
 
+mod phases;
+
 /// `trash_bin_create` の引数 (FE は camelCase で送る — Tauri の引数
 /// deserialize と napi 側 `from_wire` の両方が serde の rename_all で受ける)。
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -558,6 +560,7 @@ fn restore_codex_in_tx(
     project_id: &str,
     item_id: &str,
     payload: &Value,
+    phase_events: &mut Vec<NarrativeChangeEventInput>,
 ) -> anyhow::Result<RestoredStructure> {
     let new_id = restore_id("codex-entry", item_id);
     let mut broken_links = Vec::new();
@@ -587,6 +590,7 @@ fn restore_codex_in_tx(
         broken_links.push("category".to_string());
         "lore"
     };
+    let context_mode = phases::entry_context_mode(payload, &mut broken_links);
     conn.execute(
         "INSERT INTO codex_entries (
              id, project_id, parent_id, type, name, aliases, excluded_aliases,
@@ -603,16 +607,21 @@ fn restore_codex_in_tx(
             optional_string(payload, "summary"),
             payload.get("body").and_then(Value::as_str).unwrap_or("{}"),
             optional_string(payload, "icon"),
-            payload
-                .get("contextMode")
-                .and_then(Value::as_str)
-                .unwrap_or("mentioned"),
+            context_mode,
             payload
                 .get("childrenBudget")
                 .and_then(Value::as_str)
                 .unwrap_or("compact"),
             optional_string(payload, "notes"),
         ],
+    )?;
+    *phase_events = phases::restore_in_tx(
+        conn,
+        project_id,
+        item_id,
+        &new_id,
+        payload,
+        &mut broken_links,
     )?;
     let snapshot = Database::execute_with_conn(
         conn,
@@ -906,6 +915,7 @@ pub fn restore(
             "text-fragment restore is editor-local and cannot use trash_bin_restore"
         );
         let item_payload: Value = serde_json::from_str(&trash_row.2)?;
+        let mut phase_events = Vec::new();
         let mut restored = match trash_row.1.as_str() {
             "scene" => {
                 restore_scene_in_tx(&tx, &payload.project_id, &payload.item_id, &item_payload)?
@@ -916,9 +926,13 @@ pub fn restore(
                 &payload.item_id,
                 &item_payload,
             )?,
-            "codex-entry" => {
-                restore_codex_in_tx(&tx, &payload.project_id, &payload.item_id, &item_payload)?
-            }
+            "codex-entry" => restore_codex_in_tx(
+                &tx,
+                &payload.project_id,
+                &payload.item_id,
+                &item_payload,
+                &mut phase_events,
+            )?,
             "snippet" => {
                 restore_snippet_in_tx(&tx, &payload.project_id, &payload.item_id, &item_payload)?
             }
@@ -979,7 +993,7 @@ pub fn restore(
                 undo_journal_id: None,
                 application_ids: Vec::new(),
                 occurred_at,
-                events: vec![NarrativeChangeEventInput {
+                events: std::iter::once(NarrativeChangeEventInput {
                     object_key: narrative_object_key(restored.entity_kind, &restored.new_id),
                     change_kind: restored.change_kind.to_string(),
                     mutation_kind: "restore".to_string(),
@@ -990,7 +1004,9 @@ pub fn restore(
                     changed_paths: vec!["/".to_string()],
                     text_impact: None,
                     structural_impact: Some(json!({ "changedPaths": ["/"] })),
-                }],
+                })
+                .chain(phase_events)
+                .collect(),
             },
         )?;
         let deleted = tx.execute(
@@ -1097,6 +1113,7 @@ pub fn prune(
 mod tests {
     use super::*;
 
+    mod phases;
     mod stickies;
 
     fn test_db() -> Database {

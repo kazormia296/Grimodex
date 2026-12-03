@@ -179,6 +179,41 @@ function refreshAfterRestore(target: DropTarget): void {
   }
 }
 
+/** Native の `brokenLinks` のうち、「AI から除外」に倒して戻したことを表すキー。 */
+const HIDDEN_FALLBACK_LINKS: ReadonlySet<string> = new Set([
+  "entryHidden",
+  "phaseHidden",
+]);
+
+/** 復元の結果を toast で知らせる。 */
+export function notifyRestoreOutcome(result: RestoreOutcome): void {
+  if (!result.ok) {
+    toast.error(
+      i18next.t("trashBin.pickupFailed") +
+        (result.message ? `: ${result.message}` : ""),
+    );
+    return;
+  }
+  // Native が「AI から除外（hidden）」に倒して戻した時は、専用の知らせを出す
+  // （項目全体、またはフェーズ。情報を戻せなかったので隠す側に倒した、DR-M2R-19）。
+  const hiddenFallback = result.brokenLinks.some((link) =>
+    HIDDEN_FALLBACK_LINKS.has(link),
+  );
+  const links = result.brokenLinks.filter(
+    (link) => !HIDDEN_FALLBACK_LINKS.has(link),
+  );
+  if (hiddenFallback) {
+    toast.warning(i18next.t("trashBin.restoredHiddenWarning"));
+  }
+  if (links.length > 0) {
+    toast.warning(
+      i18next.t("trashBin.brokenLinkWarning") + ` (${links.join(", ")})`,
+    );
+  } else if (!hiddenFallback) {
+    toast.success(i18next.t("trashBin.pickupSuccess"));
+  }
+}
+
 export async function pickupAndDispatch(
   item: TrashItemData,
   target: DropTarget,
@@ -188,18 +223,6 @@ export async function pickupAndDispatch(
   if (result.ok) {
     refreshAfterRestore(target);
   }
-  if (!result.ok) {
-    toast.error(
-      i18next.t("trashBin.pickupFailed") +
-        (result.message ? `: ${result.message}` : ""),
-    );
-  } else if (result.brokenLinks.length > 0) {
-    toast.warning(
-      i18next.t("trashBin.brokenLinkWarning") +
-        ` (${result.brokenLinks.join(", ")})`,
-    );
-  } else {
-    toast.success(i18next.t("trashBin.pickupSuccess"));
-  }
+  notifyRestoreOutcome(result);
   return result;
 }

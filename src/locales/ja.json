@@ -3723,6 +3723,7 @@
     "pickupFailed": "復元に失敗しました",
     "pickupSuccess": "復元しました",
     "brokenLinkWarning": "復元しましたが一部のリンクが切れています",
+    "restoredHiddenWarning": "一部の情報を戻せなかったため、「AI から除外」の設定で復元しました。内容を確認してください",
     "noDropTarget": "拾い上げ先が開いていません",
     "copyToClipboard": "クリップボードにコピー",
     "copied": "コピーしました",
@@ -4880,7 +4881,8 @@
     "exportFailed": "復旧用ファイルを書き出せませんでした"
   },
   "sceneLoad": {
-    "failed": "本文の読み込みに失敗しました（このシーンの保存は停止中）: {{reason}}"
+    "failed": "本文の読み込みに失敗しました（この本文の保存は停止中）: {{reason}}",
+    "failedNotice": "本文を読み込めませんでした。保存されている内容を守るため、この画面では本文の表示と編集、題名の変更を止めています。"
   },
   "debugLog": {
     "logCopied": "ログをコピーしました",
