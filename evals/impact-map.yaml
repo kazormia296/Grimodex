@@ -77,6 +77,7 @@ rules:
       - src/features/chat/modelRouting.ts
       - src/features/chat/modelRouting.test.ts
       - src/application/chat/chatTurnStoreActions.ts
+      - src/application/chat/chatTurnStoreComposition.ts
       - src/application/chat/chatAgentSendToLLM.ts
       - src/application/chat/chatTurnLifecycle.ts
       - src/application/chat/chatAgentToolHandlers.ts

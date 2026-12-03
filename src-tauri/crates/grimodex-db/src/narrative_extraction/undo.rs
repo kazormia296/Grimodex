@@ -167,6 +167,19 @@ fn mutate_commit(
                         preflight_undo_entity(conn, &payload.project_id, entity)?;
                     }
 
+                    // phase は commit の後に、詳細定義・シーンの削除で値・anchor が変わりうる
+                    // （version は上がらず、変更台帳には update の事象が残る）。Undo の事象の before を
+                    // journal の写しにすると、台帳の head と食い違って Undo が拒否される。
+                    // Undo の直前の live の写しを、事象の before に使う。
+                    let mut phase_before_undo = std::collections::BTreeMap::<String, Value>::new();
+                    for entity in &entities {
+                        if entity_kind(entity)? == "codex_phase" {
+                            let id = entity_id(entity)?;
+                            phase_before_undo
+                                .insert(id.to_string(), collect_phase_snapshot(conn, id)?);
+                        }
+                    }
+
                     // Legacy commits may not yet have their root Forward
                     // maintenance transaction. Materialize it while the
                     // post-apply objects are still live so Feed ownership
@@ -304,8 +317,21 @@ fn mutate_commit(
                         canonical_append.inserted_count == 1,
                         "NEX_CHANGE_EVENT_CORRELATION_FAILED: canonical undo event was not appended"
                     );
+                    // journal には redo の対象（`snapshot`）をそのまま残し、事象にだけ live の写しを使う。
+                    let mut event_entities = after_entities.clone();
+                    for row in &mut event_entities {
+                        if entity_kind(row)? != "codex_phase" {
+                            continue;
+                        }
+                        let id = entity_id(row)?.to_string();
+                        if let (Some(live), Some(obj)) =
+                            (phase_before_undo.get(&id), row.as_object_mut())
+                        {
+                            obj.insert("snapshot".to_string(), live.clone());
+                        }
+                    }
                     let mut maintenance_events = events_from_journal_entities(
-                        &after_entities,
+                        &event_entities,
                         NarrativeChangeCauseKind::Undo,
                     )?;
                     maintenance_events.extend(scene_scope_refresh_events);
