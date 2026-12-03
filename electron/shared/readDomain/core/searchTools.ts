@@ -10,6 +10,7 @@ import {
   orderByIds,
   parseTagsCacheNames,
   plainTextExcerpt,
+  snippetBodyExcerpt,
 } from "./searchHelpers.js";
 import type { CoreToolResult } from "./toolResult.js";
 
@@ -232,7 +233,7 @@ export async function searchSnippets(
     id: row.id,
     title: row.title,
     tags: parseTagsCacheNames(row.tagsCache),
-    preview: plainTextExcerpt(row.content, tokens),
+    preview: snippetBodyExcerpt(row.content, tokens),
   }));
   const json = JSON.stringify(content);
   return {
