@@ -840,6 +840,43 @@ describe("停止の保存の流し直し", () => {
     },
   );
 
+  it("読み直しで未保存の発言を残し、同じ ID の発言は DB の内容で時刻順に表示する", async () => {
+    const { useChatStore, button } = await openReplay();
+    const unsaved = {
+      id: "unsaved",
+      sessionId: "chat-a",
+      role: "assistant",
+      content: "メモリにだけ残った返答",
+      createdAt: "2026-12-04T00:00:00.500Z",
+    } as const;
+    act(() => {
+      useChatStore.setState({
+        messages: [
+          unsaved,
+          {
+            id: replayUser.id,
+            sessionId: "chat-a",
+            role: "user",
+            content: "古い表示",
+            createdAt: replayUser.createdAt,
+          },
+        ],
+      });
+    });
+
+    fireEvent.click(button);
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: title })).toBeNull(),
+    );
+    expect(
+      useChatStore.getState().messages.map(({ id, content }) => [id, content]),
+    ).toEqual([
+      [replayUser.id, replayUser.content],
+      [unsaved.id, unsaved.content],
+      [stoppedAssistant.id, ""],
+    ]);
+  });
+
   it("制限プロファイルで保存を拒否されたら理由を表示し、回を残す", async () => {
     const { toast } = await import("sonner");
     const failure = vi.spyOn(toast, "error");
@@ -874,46 +911,63 @@ describe("停止の保存の流し直し", () => {
     expect(failure).not.toHaveBeenCalled();
   });
 
-  it.each(["依頼文", "停止行", "セッションの更新"] as const)(
+  it.each([
+    ["依頼文", replayUser.id],
+    ["停止行", stoppedAssistant.id],
+    ["セッションの更新", null],
+    ["回収待ちに変わるセッションの更新", null],
+    ["版が変わるセッションの更新", null],
+  ] as const)(
     "%s の保存が失敗したら close せず保存済みの会話を反映する",
-    async (stage) => {
+    async (stage, messageId) => {
       const { toast } = await import("sonner");
       const failure = vi.spyOn(toast, "error");
       const committed = await watchChronicle();
       closeRun = () => ({ status: "needs_preserve" });
       beforeSql = (statement, params) => {
         if (
-          (/^insert/i.test(statement) &&
-            params[0] ===
-              (stage === "依頼文"
-                ? replayUser.id
-                : stage === "停止行"
-                  ? stoppedAssistant.id
-                  : null)) ||
-          (stage === "セッションの更新" &&
-            /^update "chat_sessions"/i.test(statement))
+          messageId !== null &&
+          /^insert/i.test(statement) &&
+          params[0] === messageId
         ) {
-          if (stage === "セッションの更新") {
-            readStatus = () => ({ ...replayRun, userMessageComplete: true });
-          }
+          throw new Error("保存失敗");
+        }
+        if (messageId === null && /^update "chat_sessions"/i.test(statement)) {
+          readStatus = () => ({
+            ...replayRun,
+            userMessageComplete: true,
+            contentAvailable: false,
+            ...(stage === "回収待ちに変わるセッションの更新"
+              ? {
+                  phase: "waiting_for_recovery",
+                  reason: { kind: "fixed", code: "waiting_for_recovery" },
+                }
+              : {}),
+            ...(stage === "版が変わるセッションの更新"
+              ? { version: replayRun.version + 1 }
+              : {}),
+          });
           throw new Error("保存失敗");
         }
       };
       const { button, useChatStore } = await openReplay();
       fireEvent.click(button);
-      await waitFor(() => expect(statusCalls()).toHaveLength(3));
-      await waitFor(() => expect(button).toBeEnabled());
+      await waitFor(() =>
+        expect(failure).toHaveBeenCalledExactlyOnceWith(
+          "停止した回の保存を確認できませんでした。",
+        ),
+      );
+      expect(statusCalls()).toHaveLength(3);
       expect(closeCalls()).toHaveLength(0);
       expect(messageWrites()).toHaveLength(stage === "停止行" ? 2 : 1);
       expect(committed.mock.calls).toEqual(
-        stage === "依頼文" ? [] : [[[replayUser.id]]],
+        stage === "依頼文" || stage === "版が変わるセッションの更新"
+          ? []
+          : [[[replayUser.id]]],
       );
       expect(contentCalls()).toHaveLength(1);
       expect(useChatStore.getState().messages.map(({ id }) => id)).toEqual(
         stage === "依頼文" ? [] : [replayUser.id],
-      );
-      expect(failure).toHaveBeenCalledExactlyOnceWith(
-        "停止した回の保存を確認できませんでした。",
       );
     },
   );

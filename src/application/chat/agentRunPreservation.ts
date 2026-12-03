@@ -16,12 +16,14 @@ export async function replayStoppedTurn(input: {
   request: AgentRunResumeRequests["agent_run_interrupted_status"];
   run: AgentRunInterruptedStatus;
   canWrite: () => boolean;
+  canConfirmSavedUser: () => boolean;
   refresh: () => Promise<
     AgentRunInterruptedStatus | "none" | "unknown" | undefined
   >;
   showMessages: (messages: ChatMessage[]) => void;
 }): Promise<boolean> {
-  const { request, run, canWrite, refresh, showMessages } = input;
+  const { request, run, canWrite, canConfirmSavedUser, refresh, showMessages } =
+    input;
   const sessionId = request.chatSessionId;
   let writeAttempted = false;
   let pendingUser:
@@ -120,7 +122,7 @@ export async function replayStoppedTurn(input: {
       // INSERT 後のセッション更新だけが失敗した場合も、確定した依頼文は記録する。
       if (
         pendingUser &&
-        canWrite() &&
+        canConfirmSavedUser() &&
         typeof status === "object" &&
         status.runId === run.runId &&
         status.version === run.version &&
@@ -128,7 +130,7 @@ export async function replayStoppedTurn(input: {
         (await listMessages(sessionId).catch(() => undefined))?.some(
           pendingUser.matches,
         ) &&
-        canWrite()
+        canConfirmSavedUser()
       ) {
         pendingUser.event.commit();
         pendingUser = undefined;

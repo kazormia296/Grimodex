@@ -99,29 +99,33 @@ export function observeInterruptedRuns({
         get().activeSessionId === selection.request.chatSessionId &&
         !get().isLoadingMessages;
       let stopped = false;
-      const matchesRun = () => {
+      const getCurrentRun = () => {
+        if (
+          stopped ||
+          !isCurrent() ||
+          !canScheduleQuiescenceMutation() ||
+          get().isStreaming ||
+          turnRuntime.coordinator.current() ||
+          turnRuntime.hasPendingCompletedTurnPersistence({
+            kind: "session-id",
+            sessionId: selection.request.chatSessionId,
+          }) ||
+          isWriteRestrictedByLicense()
+        )
+          return;
+
         const current = useAgentRunInterruptionStore
           .getState()
           .byConversation.get(selection.key);
-        return (
+        if (
           typeof current === "object" &&
-          current.phase === "waiting_for_save_replay" &&
           current.runId === run.runId &&
           current.version === run.version
-        );
+        )
+          return current;
       };
       const canWrite = () =>
-        !stopped &&
-        isCurrent() &&
-        matchesRun() &&
-        canScheduleQuiescenceMutation() &&
-        !get().isStreaming &&
-        !turnRuntime.coordinator.current() &&
-        !turnRuntime.hasPendingCompletedTurnPersistence({
-          kind: "session-id",
-          sessionId: selection.request.chatSessionId,
-        }) &&
-        !isWriteRestrictedByLicense();
+        getCurrentRun()?.phase === "waiting_for_save_replay";
       if (
         useAgentRunInterruptionStore.getState().saving ||
         run.phase !== "waiting_for_save_replay" ||
@@ -152,8 +156,23 @@ export function observeInterruptedRuns({
             request: selection.request,
             run,
             canWrite,
+            canConfirmSavedUser: () => getCurrentRun() !== undefined,
             refresh: refreshCurrent,
-            showMessages: (messages) => set({ messages }),
+            showMessages: (storedMessages) => {
+              const storedIds = new Set(storedMessages.map(({ id }) => id));
+              set(({ messages }) => ({
+                messages: [
+                  ...storedMessages,
+                  ...messages.filter(({ id }) => !storedIds.has(id)),
+                ].sort((left, right) =>
+                  left.createdAt < right.createdAt
+                    ? -1
+                    : left.createdAt > right.createdAt
+                      ? 1
+                      : 0,
+                ),
+              }));
+            },
           });
         } catch (error) {
           return isD2aEgressDenied(error) ? "profile_restricted" : false;
