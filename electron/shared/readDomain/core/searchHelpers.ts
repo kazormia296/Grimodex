@@ -1,6 +1,7 @@
 import { like, or, type AnyColumn, type SQL } from "drizzle-orm";
 
 import { prosemirrorToText } from "../lib/prosemirror.js";
+import { storedBodyPreviewText } from "../lib/storedBodyText.js";
 
 /**
  * The helpers the search tools of the shared core use (Mastra migration MP-4b,
@@ -10,8 +11,8 @@ import { prosemirrorToText } from "../lib/prosemirror.js";
  * `buildLikeOrCondition`, `orderByIds` and `parseTagsCacheNames` are shared
  * with the Codex tools (PR-8b moved four of them to the core; the renderer's
  * `get_codex_entry` stays), so the renderer imports what it still uses from
- * here instead of keeping a copy (DR-MP4-32a). `plainTextExcerpt` and `EXCERPT_MAX_CHARS` are used by the two
- * search tools only and are not exported to the renderer.
+ * here instead of keeping a copy (DR-MP4-32a). `plainTextExcerpt`, `snippetBodyExcerpt` and
+ * `EXCERPT_MAX_CHARS` are used by the two search tools only and are not exported to the renderer.
  */
 
 /**
@@ -52,7 +53,23 @@ export const EXCERPT_MAX_CHARS = 200;
 export function plainTextExcerpt(content: unknown, tokens: string[]): string {
   const raw = typeof content === "string" ? content : "";
   if (!raw) return "";
-  const plain = prosemirrorToText(raw).replace(/\s+/g, " ").trim();
+  return cutExcerpt(prosemirrorToText(raw), tokens);
+}
+
+/**
+ * The same excerpt of a snippet body, which is stored as a doc JSON, a plain text or an
+ * HTML (`storedBodyPreviewText` reads each; a doc JSON gives what `plainTextExcerpt` gives).
+ * Only `search_snippets` reads a body this way: `search_scenes` keeps `plainTextExcerpt`.
+ */
+export function snippetBodyExcerpt(content: unknown, tokens: string[]): string {
+  const raw = typeof content === "string" ? content : "";
+  if (!raw) return "";
+  return cutExcerpt(storedBodyPreviewText(raw), tokens);
+}
+
+/** The white space folded, then cut to `EXCERPT_MAX_CHARS` around the first token that is found. */
+function cutExcerpt(text: string, tokens: string[]): string {
+  const plain = text.replace(/\s+/g, " ").trim();
   if (plain.length <= EXCERPT_MAX_CHARS) return plain;
   let hit = -1;
   for (const t of tokens) {
