@@ -18,6 +18,7 @@
   - `judgeCandidates` の中、prompt を組む前に、hidden の項目を `entries` から除く。除いた一覧から `knownIds`（AI が返す `aliasOfId` の照合先）と `existingEntries`（先頭 `MAX_ENTRIES`＝200 件）を作る。窓は除いた後に数える（hidden が窓を占めて公開の項目が落ちない）。
   - 判定は送信の直前に DB で行う。呼び側の `entries` は store の写しで古いことがあり、hidden へ変えた直後の項目も守る。
 - **DR-CJH-2（hidden の範囲：広く隠す側）**
+  > **注記（2026-12-03、Phase hidden の直し）**：Phase hidden だけを理由に候補項目を除く扱いは、DR-PHC-1・6 で内容の単位に置き換わる。base hidden・不明、存在しない id、別 project の id は引き続き閉じる。
   - 「base が hidden（不明な mode を含む）、DB に無い id、project が合わない id、またはどれかの Phase の `contextModeOverride` が hidden（不明を含む）」の項目を全部除く。
   - 理由：この画面は場面を持たない。`listCodexIdsHiddenFromAi` を sceneId なしで呼ぶと anchor が base になり、base の mode だけの判定になる。base は公開で Phase でだけ hidden の項目が、公開と判定されて漏れる。時点が決まらない経路では、いつか hidden になる項目も送らない側に倒す。逆に、base が hidden で Phase で解除される項目も除く（時点が決まらないので、解除後の姿を送る根拠がない）。
   - 実装：`context/codexHiddenAnyPhase.ts` の `listCodexIdsHiddenFromAiInAnyPhase`（新しい小さな helper）。`listCodexIdsHiddenFromAi` の結果に、base の mode と全 Phase の override を直接読んだ判定を足す（正本の判定より狭くならない）。`codexHiddenFromAi.ts` は変えない。suppress は hidden ではない（#998 と同じ。送る）。

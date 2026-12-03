@@ -1099,6 +1099,8 @@ Mod は macOS では Cmd、Windows/Linux では Ctrl に置き換わります。
 | **Chronicle AI 注入** | 作中時刻の世界状態スナップショットを `<chronicle_snapshot>` で注入（設定 `aiPrompt.chronicle.enabled`） | `chronicleSnapshot.ts`, agent read/write tools |
 | **Phase AI 露出 / 手動のみ / 非公開** | `always` は常時、`mentioned` は現在シーン / 現在ターンの検出または明示選択時、`suppress` は Spotlight / Codex スコープの明示選択時のみ注入し、`hidden` は全経路で除外 | `phaseResolver.ts` |
 
+> **注記（2026-12-03、Phase hidden の直し）**：base と公開 Phase による項目の判定は変わらず、Phase が hidden の場合はその Phase の内容だけを AI に出さない（DR-PHC-1、ADR 013 追補）。
+
 詳細: [`docs/superpowers/specs/2026-06-26-chronicle-timeline-design.md`](superpowers/specs/2026-06-26-chronicle-timeline-design.md)、[`CONTEXT_INJECTION.md`](CONTEXT_INJECTION.md)。
 
 ---

@@ -981,6 +981,8 @@ PR-8（B5 Codex hidden）の前半の PR-8a の、mutation の前の判断（実
 
 ### DR-MP4-41 現在の場面を Phase が解決できないとき（場面なし・読む順に無い）は、Phase が hidden にする Codex を hidden に倒す（ユーザー決定。2026-11-23）
 
+> **注記（2026-12-03、Phase hidden の直し）**：この節の場面を解決できないときに hidden Phase を持つ項目全体を閉じる旧扱いは、DR-PHC-1 により、base が公開なら項目を返して Phase を適用しない扱いに置き換わる。この文脈で base hidden・不明値は引き続き閉じる（DR-PHC-1、A4）。
+
 PR-8a の特性試験（`phaseStoreReset.probe.test.ts`。「既知の疑い」）が固定していた fail-open を、ユーザーが 2026-11-23 に決定して直す。最初の決定は「(a)＋(b) を実装する。B（場面なし）は今回の範囲外」だった。**同日の追加決定で、B（場面なし）も範囲に入った**：Q1「場面なし（`sceneId` が null・undefined・空・空白だけ）のときも、(a) と同じ規則で hidden に倒す」、Q3「`codexYomi` は止める（Q1 の規則により、Phase でだけ hidden になる項目の名前・別名を AI に送らなくなる）」、Q2「chat の通常の文脈と地図は別の PR で揃える（この PR では触らない）」。ユーザー決定なので NIR-1 の事前委任は使わない。新しい契約・authority・送信先・保存範囲・閾値の緩和は伴わない。AI に渡る文言・tool の schema・tool 集合は変えない（**AI に見える項目が減る向きの挙動の変更**は 2 に書く）。
 **番号について**：DR-MP4-40 は PR-8b が使う予定なので、この記録は 41 のまま置く（枝は 8a の head から切り、8a の merge の後に、この枝の commit だけを master へ cherry-pick し直す）。
 
@@ -1047,6 +1049,8 @@ PR-8（B5 Codex hidden）の後半の PR-8b の、mutation の前の判断（実
 
 ### DR-MP4-42 chat の通常の文脈も、場面を解決できないときは Phase が hidden にする Codex を hidden に倒す（MP-4b。ユーザー決定 2026-11-23 Q2。技術判断。2026-11-23）
 
+> **注記（2026-12-03、Phase hidden の直し）**：この節の「どれかの Phase が hidden なら項目全体を閉じる」は、DR-PHC-1 により置き換わる。場面が解決できないときは base hidden・不明値を閉じ、公開 base の項目では Phase を適用しない（ADR 013 追補）。
+
 DR-MP4-41 の「残る入口」の最初の項目（chat の通常の文脈。`nonSceneContextSource`・`sceneContextSource`）を、DR-MP4-41 と同じ規則・同じ向きに揃える。ユーザー決定 Q1（場面なし・読む順に無い場面のとき、Phase が hidden にする項目は hidden）と Q2（chat の通常の文脈と地図は別の PR で揃える）の範囲内で、**AI に見える項目が減る向きだけ**の変更。新しい契約・authority・送信先・保存範囲・閾値の緩和・IPC の変更は無い。AI に渡る文言・tool の schema・tool 集合は変えない。main はまだ core を呼ばない（旗 L は閉）。NIR-1 の事前委任は使わない。
 **番号について**：DR-MP4-42 は PR を作る前に `origin/master` の decisions の最大番号を確かめて決める（他の lane〔地図・impact-review・MCP〕も 42 以降を主張している）。衝突したら最後に merge する側が振り直す。本文中の参照は、`docs/plans/mastra-mp4-decisions.md` の中の `DR-MP4-42`（この DR の見出し・枝番 42a〜42h・DR-MP4-41 の「残る入口」の chat の行）だけなので、一括置換すればよい（コード・試験・他の docs には書いていない）。
 
@@ -1081,6 +1085,8 @@ DR-MP4-41 の「残る入口」の最初の項目（chat の通常の文脈。`n
 8. **DR-MP4-42h 検証・範囲外・申し送り。** main の 3 bundle の sha256 は変更の前後で同じ（`main.cjs` 9efeca2b…、`preload.cjs` 46d054ca…、`mastra-agent.cjs` 041f5ac4…。main はまだ core を呼ばない）。merge の候補（master 取り込み後の head `cb8814e41`）で、`verify:quality`（Node 22）・browser suite（635 件）・実 addon の spec（107 件）・`test:electron` の shared＋mastraRead（1666 件）・chat／agent／chronicle／codex の vitest（6942 件）を回して、すべて成功した。impact-map・quality-manifest は、新しい試験 file を足していないので追従は無い（評価範囲は狭めていない）。`vi.mock` の洗い出し：`codexAiVisibility`・2 つの source・`resolvedCodexContext` を mock する試験は src 全体（`*.browser.test.tsx` を含む）で 0 件。browser の試験でこれらを import するものも無い。**範囲外（変えない）**：地図の AI 枝（`map/aiBranchContext.ts`）・impact-review・standalone MCP・候補画面（#1031）・post-effect の `consistencyPayloadBuilder`。resolver 本体、IPC・DB・Rust、AI に渡る文言・tool の schema・tool 集合、`ReadInputs` の契約。**DR-MP4-41 の「残る入口」の chat の行は、この DR で揃えた（codex scope の latest を除く）旨を追記した**。**P3 の取捨（反証）**：1（行番号の誤差）＝採った（本文は現物の行に直した）。2（import の道）＝採った（上）。3（適用関数の置き場）＝採らなかった（2 つの source が共有するので readDomain の同じ file。新しい module と gate の追従を増やさない）。4（`validate:architecture`）＝採った（実行する）。5（同じ述語の重複〔`codexHiddenAnyPhase.ts`〕）＝採らなかった（#1031 の領分。この lane で統合しない。ずれを防ぐ試験は足していない）。6（場面が index に載る時期）＝create・move・delete・undo の復元は `recomputeSceneOrder` を呼ぶことを確かめた。取り込み・複製・AI による場面作成が呼ばない経路は**未確認で、残る制限**（その直後の chat は、Phase hidden を持つ項目だけが閉じる安全側）。7（prompt cache）＝記録のみ（Phase hidden を持つ項目は `stableCodexIds` から外れ、場面を選び直すと戻るので L4 が揺れうる。漏れではない）。8（先に知らせる点）＝M3（grimodex-c7）は後で同じ 2 source を触る。差し替え点は `resolveEntriesForContext` の末尾。統合者へは、PR の枠（同時 2 本）と、`codexAiVisibility.ts` を触る PR が Quick を全 suite にすること、年表・伏線の lane（CSR/1）へは `sceneContextSource.ts` の年表 snapshot の呼出し（`buildChronicleSnapshot` の入力）の近くを同じ file で触ること。CSR/1 が先に入れば名前表の段は判定が二重になる（結果は同じ向き。後の側が rebase して重複を外す）。
 
 ### DR-MP4-46 起点の場面を失った hidden の Phase を持つ Codex を、AI に見せる判定の側で hidden に倒す（MP-4b。ユーザー決定 2026-11-23。技術判断。2026-11-23）
+
+> **注記（2026-12-03、Phase hidden の直し）**：起点を失った hidden Phase を理由に項目全体を閉じる旧規則は、DR-PHC-1・7 で置き換わる。位置の解決で適用されないため、その Phase の内容は出ず、項目は base と公開情報から判定する。
 
 Codex の Phase で `context_mode_override` が hidden の項目について、その Phase の起点の場面（`anchor_node_id`）が NULL、または `sceneTimeIndex.readingOrder` に無い（場面の削除・archived・祖先の folder が archived など）と、resolver がその Phase を skip して hidden が効かず、**現在の場面が解決できる通常の編集中でも AI にその Codex が見える**穴を塞ぐ。ユーザー決定（2026-11-23）：「別の PR で直す。AI に見せる判定の側で、起点が NULL・読む順に無い hidden の Phase を持つ項目を保守的に hidden 扱いにする。resolver 本体（`resolveApplicablePhases`・`resolveCodexContexts`・`resolveCodexState`）は触らない」。**AI に見える項目が減る向きだけ**の変更で、新しい契約・authority・送信先・保存範囲・閾値の緩和・IPC・schema は無い。AI に渡る文言・tool の schema・tool 集合は変えない。DR-MP4-41（場面を解決できないとき）・DR-MP4-42（chat の通常の文脈）の続きで、42d(4) が「既存の窓」と書いた穴がこれに当たる。
 
@@ -1164,6 +1170,8 @@ DR-MP4-36（#1027）の 4 (b)(f) が「別 lane」として持ち越した残件
 
 ### DR-MP4-44 影響確認（impact-review）は Codex の hidden を AI に渡さない：今の fail-closed を試験で固定する（挙動は変えない。技術判断。2026-11-23）
 
+> **注記（2026-12-03、Phase hidden の直し）**：hidden の Phase による全体停止は、DR-PHC-6 で内容の単位に見直す対象（P-3）。suppress など残る制限の扱いは別途維持する。置き換え方は P-3 の実装と DR を正とする。
+
 影響確認（手動ボタン「この変更の影響をチェック」。呼び手は `ImpactCheckButton.tsx` の `runImpactReview(entryId)` だけ）が AI に送る Codex のデータと止まる条件を、コードで確かめて記録し、無試験だった門を試験で固定する。**案 A（現状維持＋試験固定）だけ**で、AI に送る内容・止まる条件・画面は 1 byte も変えない（新しい契約・authority・送信先・保存範囲・閾値の緩和・IPC・Rust・schema・確定文書の改訂は無い）。suppress を送るか（Q-A）・Phase が 1 つ非公開のときに非公開の Phase だけ外して続けるか（Q-B）・止まった理由を表示するか（Q-C）は**ユーザー確認が未了で、実装しない**（既定は現状維持）。NIR-1 の事前委任は根拠にしない。
 **番号について**：この記録は 44 とする（chat 42・map 43・MCP 45 と並行）。PR を作る前に `origin/master` の decisions の最大番号を確かめ、衝突したら最後に merge する側が振り直す。本文中の自分への参照は、この見出しとこの 1 行だけで、DR-MP4-41 項 4 の「impact-review」の行は番号を書かずに節の題で指す（一括置換はこの 2 か所）。
 
@@ -1186,6 +1194,8 @@ DR-MP4-36（#1027）の 4 (b)(f) が「別 lane」として持ち越した残件
 9. **gate・検証（実行した範囲と、していない範囲）。** gate の追従は無い：新しい source module を足さず、`impact-map` に `src/features/impact-review/` の rule は無く（unmatched は全 suite の default）、新しい試験 file の登録は要らない（`impact-map.test.mjs`・`ci-change-scope.test.mjs` 104 件 pass）。AI 指示・prompt・policy・eval の変更なし。**`verify:quality`・Quick・全体の vitest は回していない**（親が回す）。
 
 ### DR-MP4-45 standalone MCP の Codex の詳細（get_codex_entry）は、hidden の Phase の分を phases に返さない（lane D。技術判断＋ユーザー決定 2026-11-23〔案 b〕・2026-11-23〔Q-D1・Q-D2〕）
+
+> **注記（2026-12-03、Phase hidden の直し）**：同じ項目に hidden の Phase があるため override が NULL の Phase 行も落とす扱いは、DR-PHC-10・設計書 §7（共通 fixture で固定。起案者の読み）で置き換わる。NULL override の行は返し、hidden または不明な override の Phase 行を返さない点は変わらない。
 
 standalone MCP（`src-tauri/crates/grimodex-mcp`）の Codex の詳細読みの、mutation の前の判断。MCP は今も全 tool が dispatch 前に拒否される（休眠中。`server.rs` の `D2A_EGRESS_DENIED_MARKER`、試験 `every_routed_tool_is_denied_before_handler_dispatch`）ので、**今の利用者の動作は変わらず、再開したときの挙動を決める変更**。新しい契約・authority・送信先・保存範囲・閾値の緩和・IPC・TS・schema の変更は無い（Rust の SQL 1 文と試験と docs だけ）。tool の name・description・input schema・出力の key は変えない。
 **番号について**：`origin/master`（`4d5304c09`）の最大は DR-MP4-41。42〜44 は並行の lane（chat の文脈・地図の AI 枝・影響確認）の予約で、本記録は 45 を使う。PR の時点で最大番号を確かめ、衝突したら最後に merge する側が振り直す。参照（コード・docs のコメントの `DR-MP4-45`）はこの番号の文字列だけを一括置換すればよい形にしてある。
@@ -1216,6 +1226,8 @@ standalone MCP（`src-tauri/crates/grimodex-mcp`。外部の AI クライアン�
 8. **DR-ARC-2h 信頼境界と検証の記録。** 外部の AI クライアントは信頼しない actor で、変更は露出を狭める向きだけ（GDX-PRECHECK-001 の送信先・保存範囲・subprocess・lifecycle・IPC は増えない。脅威モデルの改訂は無い）。`Cargo.toml`／`Cargo.lock`・`grimodex-db`・`electron/`・`src/`・`evals/`・`scripts/`・`server.rs`（`PROFILE_TOOL_LEDGER` と拒否の試験）は変えない。`impact-map.yaml` に `grimodex-mcp` の rule が無く、PR の選択は全 suite になる（rule は足さない。品質規則の変更になるため）。docs は `Grimodex_MCPサーバー設計書.md` §7 データアクセスに 1 項。`cargo fmt` は CI に無いので、手元で `cargo fmt -p grimodex-mcp -- --check` を回して確認した（PR 本文に書く）。実行した検証は PR 本文に書く。
 
 ### DR-MP4-43 地図の AI 枝（AI Branch の種・Spotlight）は、Phase で hidden になる Codex を送らない（ユーザー決定の実装。技術判断を含む。2026-11-23）
+
+> **注記（2026-12-03、Phase hidden の直し）**：地図の種・Spotlight で Phase hidden だけを理由に Codex 項目を除く扱いは、DR-PHC-1 により base の判定へ置き換わる。この場面のない経路では base hidden・不明値は引き続き閉じる（DR-PHC-1、A4）。
 
 **番号について**：この記録は DR-MP4-43 として置く。chat の通常の文脈・影響確認・MCP の各 lane の DR も、同じ挿入点（DR-MP4-40 の直後、`## 5.` の前）に足す。merge の順に番号と位置を確定し、docs の番号参照はこの見出し・この行・ADR 013 の 2 行に限る（コード・試験の注と commit の題名にも番号があり、一括置換できる）。**DR-MP4-41 の項 4（残る入口の列挙）の「地図の AI 枝」の行は、この PR では書き換えない**（隣接する行を別 lane の PR も直すので競合する。全 lane の merge 後の docs だけの小さな PR で「DR-MP4-43 で済」に直す）。
 
@@ -1797,6 +1809,8 @@ C-5・C-12 を技術判断・報告に移したことに伴う計画書の記載
 
 ### DR-MP4-48 `get_codex_entry` の詳細値を共有 read core で解決する準備（MP-4b PR-10a。技術判断。2026-11-24）
 
+> **注記（2026-12-03、Phase hidden の直し）**：hidden Phase の `content_override` を解除後の累積に含める扱いは、DR-PHC-1 で置き換わる。NULL mode の Phase は hidden Phase を適用せず、その前の公開状態から継承する。
+
 PR-10a は可視性判定の詳細値用入口・port・reader・Main context と、3 表の Main read allowlist を足す。tool の移設・呼出しは PR-10b に残し、この PR では tool definition／schema／result bytes、既存の `resolveCodexAiVisibility`・`dropHiddenCodexRows`・`listHiddenCodexIds` の契約、`M4_READ_TOOL_NAMES`（20）を変えない。既存 read tool は従来どおり `resolveCodexAiVisibility` を使い、新しい `resolveCodexAiVisibilityWithDetails` と Main entry context には非 test caller がないため、10a による表示挙動の変更はない。
 
 **番号**：作業時点のローカル decisions の最大は DR-MP4-47。依頼の network 禁止に従い remote を fetch しての再確認はしていない。
@@ -1826,6 +1840,8 @@ PR-10a は可視性判定の詳細値用入口・port・reader・Main context �
    14 files の diff は 707 insertions／50 deletions。production は 208 additions／24 deletions、test は 472 additions／26 deletions、DR は 27 additions。計画 §4 の推測（production 約 250〜350、test 約 700〜1,000）より小さい。既存 `resolveCodexContexts`・reader port・同じ test file の fixture を使い、新しい source file と重複 fixture を作らなかったため。tool の実出力・golden・main adapter の同値試験は 10b の担当としてここには入れない。Rust、N-API、IPC、tool、golden、ORDER BY、formal threat model は変更しない。
 
 ### DR-MP4-49 `get_codex_entry` を共有 read core に移す（MP-4b PR-10b。技術判断。2026-11-24）
+
+> **注記（2026-12-03、Phase hidden の直し）**：DR-MP4-48 と同じく、released の本文の累積から hidden Phase の `content_override` を除く（DR-PHC-1）。
 
 PR-10b は、agent tool `get_codex_entry` を renderer 専用の実装（`toolExecutors.ts` の `getCodexEntry`）から共有の read core へ移し、renderer は薄い層から core を呼ぶ。**結果の bytes・AI に渡る内容・tool の定義（`toolDefinitions.ts`・`agentReadToolDefinitions`）・`M4_READ_TOOL_NAMES`（20）・Rust・N-API・IPC・脅威モデルは変えない。旗 L は閉じたまま**（main は read core をまだ呼ばない）。DR-MP4-48（10a）の判定の入口・port・reader・3 表の allowlist を使う。
 **受け入れ条件**：移す前の legacy で通した特性試験（commit ①。`toolExecutors.codexEntryCharacterization.test.ts` 13 件と、結果の bytes・送った SQL の列と順序の golden）が、**無変更で**移設後の実装に対して通ること。13 件が無変更で通った。
