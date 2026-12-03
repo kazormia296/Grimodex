@@ -1,4 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  AGENT_RUN_START_COMMAND_MAX_BYTES,
+  AGENT_RUN_START_LIMIT_CEILINGS,
+  AGENT_RUN_START_MAX_MENTIONED_IDS,
+  AGENT_RUN_USER_MESSAGE_MAX_BYTES,
+} from "@/../electron/shared/agentRunLimits";
 import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
 import { createAgentRunNotifier } from "./agentRunNotifier";
 
@@ -16,6 +22,18 @@ const scope = {
   operationId: identity.operationId,
   projectId: identity.projectId,
   expectedWorkspacePath: "/workspace",
+};
+const w0 = {
+  userCreatedAt: "2026-12-03T00:00:00.000Z",
+  assistantCreatedAt: "2026-12-03T00:00:00.001Z",
+  turn: {
+    activeSceneId: null,
+    effectiveSceneId: null,
+    mentionedSceneIds: [],
+    mentionedCodexIds: [],
+    commandInstruction: null,
+  },
+  limits: { tokenBudget: 37_000, maxToolCalls: 16, maxUserQuestions: 8 },
 };
 
 function setup(enabled = true) {
@@ -58,8 +76,10 @@ describe("createAgentRunNotifier", () => {
     expect(workspacePath).not.toHaveBeenCalled();
   });
 
-  it("sends start, finalizing and finalized with only their wire fields", async () => {
-    const { turn, notify, workspacePath } = setup();
+  it("本文と w0 は開始要求にだけ入れる", async () => {
+    const { forTurn, notify, workspacePath } = setup();
+    const startFields = { userMessage: "  作者の発言\n続き  ", w0 };
+    const turn = forTurn({ ...identity, ...startFields });
     expect(turn.recorded()).toBe(false);
     await turn.start();
     expect(turn.recorded()).toBe(true);
@@ -68,7 +88,7 @@ describe("createAgentRunNotifier", () => {
     await turn.finalized();
 
     expect(notify.mock.calls).toEqual([
-      [{ ...identity, ...scope, event: "start" }],
+      [{ ...identity, ...scope, event: "start", ...startFields }],
       [
         {
           ...scope,
@@ -80,6 +100,76 @@ describe("createAgentRunNotifier", () => {
       [{ ...scope, event: "finalized" }],
     ]);
   });
+
+  it.each([
+    [
+      "本文の UTF-8 バイト数",
+      {
+        userMessage: "猫".repeat(
+          Math.floor(AGENT_RUN_USER_MESSAGE_MAX_BYTES / 3) + 1,
+        ),
+      },
+    ],
+    [
+      "命令の UTF-8 バイト数",
+      {
+        w0: {
+          ...w0,
+          turn: {
+            ...w0.turn,
+            commandInstruction: "猫".repeat(
+              Math.floor(AGENT_RUN_START_COMMAND_MAX_BYTES / 3) + 1,
+            ),
+          },
+        },
+      },
+    ],
+    [
+      "言及 ID の数",
+      {
+        w0: {
+          ...w0,
+          turn: {
+            ...w0.turn,
+            mentionedSceneIds: Array.from(
+              { length: AGENT_RUN_START_MAX_MENTIONED_IDS + 1 },
+              (_, index) => `scene-${index}`,
+            ),
+          },
+        },
+      },
+    ],
+    [
+      "ループ上限",
+      {
+        w0: {
+          ...w0,
+          limits: {
+            ...w0.limits,
+            tokenBudget: AGENT_RUN_START_LIMIT_CEILINGS.tokenBudget + 1,
+          },
+        },
+      },
+    ],
+  ] as const)(
+    "%s が上限を超えた回は切り詰めず記録を見送る",
+    async (_, patch) => {
+      const { forTurn, notify } = setup();
+      const turn = forTurn({
+        ...identity,
+        userMessage: "作者の発言",
+        w0,
+        ...patch,
+      });
+      await turn.start();
+      await turn.finalizing("completed");
+      await turn.finalized();
+      await turn.closed("author_stop");
+
+      expect(turn.recorded()).toBe(false);
+      expect(notify).not.toHaveBeenCalled();
+    },
+  );
 
   it("sends start and closed, including only the supplied overrides on start", async () => {
     const { forTurn, notify } = setup();
@@ -112,17 +202,45 @@ describe("createAgentRunNotifier", () => {
     "refused",
     "invalid",
     "interrupted",
-  ])("suppresses all terminals after start returns %s", async (status) => {
+  ])("開始が %s なら終端も通知しない", async (status) => {
     const { turn, notify } = setup();
     notify.mockResolvedValueOnce(status);
     await turn.start();
     await turn.finalizing("completed");
     await turn.finalized();
+    await turn.closeUnconfirmed("provider_error");
     await turn.closed("provider_error");
 
     expect(turn.recorded()).toBe(false);
     expect(events(notify)).toEqual(["start"]);
   });
+
+  it.each([
+    ["author_stop", false],
+    ["provider_error", false],
+    ["record_failed", false],
+    ["project_switch", true],
+    ["workspace_switch", true],
+    ["window_close", true],
+  ] as const)(
+    "開始結果が不明な回を %s で閉じるのは中断語の場合だけ",
+    async (word, interrupt) => {
+      const { turn, notify } = setup();
+      notify.mockResolvedValueOnce("error");
+      await turn.start();
+      await turn.closeUnconfirmed(word);
+
+      if (interrupt) {
+        expect(notify).toHaveBeenLastCalledWith({
+          ...scope,
+          event: "closed",
+          word,
+        });
+      } else {
+        expect(events(notify)).toEqual(["start"]);
+      }
+    },
+  );
 
   it.each([
     ["error", "error"],

@@ -15,16 +15,19 @@ const loopWords = {
   aborted: undefined,
 } satisfies Record<AgentStoppedReason, FinalizingWord | undefined>;
 
-export function terminalWordForAgentLoop({
-  stoppedReason,
-  outputTruncated,
-}: {
-  stoppedReason: AgentStoppedReason;
-  outputTruncated: boolean;
-}): FinalizingWord | undefined {
+export function terminalWordForAgentLoop(
+  {
+    stoppedReason,
+    outputTruncated,
+  }: { stoppedReason: AgentStoppedReason; outputTruncated: boolean },
+  savedStopCause?: ChatStopCause,
+): FinalizingWord | undefined {
   const word = loopWords[stoppedReason];
+  if (word === undefined) {
+    return savedStopCause === "author_stop" ? "author_stop" : undefined;
+  }
   // agentLoop は上限後の最終応答も打ち切りとして返す。停止した応答は対象外。
-  return word !== undefined && outputTruncated ? "output_truncated" : word;
+  return outputTruncated ? "output_truncated" : word;
 }
 
 export function terminalWordForStop(

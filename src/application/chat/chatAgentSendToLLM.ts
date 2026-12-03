@@ -8,7 +8,7 @@ import type { ThinkingParams } from "@/features/chat/agent/modelLimits";
 import type * as chatApi from "@/features/chat/chatApi";
 import type { RolePathModel } from "@/features/chat/modelRouting";
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
-import type { createTurnAgentRun } from "./agentRunTurnWiring";
+import type { StartAgentRun } from "./agentRunTurnWiring";
 import type { ChatStoreSet } from "./chatStoreActionPorts";
 import {
   finalizeChatTurnPayload,
@@ -43,7 +43,7 @@ interface AgentSendToLLMDeps {
   notifyAccepted: () => void;
   transitionToAgentRunning: () => void;
   markTransportStarted: () => void;
-  startAgentRun?: ReturnType<typeof createTurnAgentRun>["start"];
+  startAgentRun?: StartAgentRun;
   canScheduleQuiescenceMutation: () => boolean;
   shouldAbortTurn: () => boolean;
   getParentAuditExecutionId: () => string | null;
