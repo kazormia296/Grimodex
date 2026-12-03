@@ -143,7 +143,7 @@ function isAnchorUnresolvable(
  * Both Phase closure rules treat unknown overrides as fail closed.
  * A known hidden override is handled by the AI fold.
  */
-function isUnknownPhaseOverride(mode: string | null): mode is string {
+export function isUnknownPhaseOverride(mode: string | null): mode is string {
   return (
     mode !== null && mode !== "hidden" && isCodexContextModeHiddenFromAi(mode)
   );

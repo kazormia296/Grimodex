@@ -420,6 +420,8 @@ kind は作者向けの固定 id で、表名にしない（`restore_links::KIND
 
 ### DR-SRX-33　hidden の Phase の既存の穴（この PR は直さない）
 
+> **注記（2026-12-03、Phase hidden の直し）**：起点を失った hidden Phase を持つ Codex を項目全体で閉じる扱いは、DR-PHC-1・7 で置き換わる。位置の解決でその Phase は適用されないが、base と公開情報は AI に返りうる。
+
 P1 の復元で `codex_entry_phases.anchor_node_id` が NULL になった Phase は、場面を削除して `SET NULL` になった行と、DB の上で区別できない（`version`・`updated_at` を変えず、他の列は元のスナップショットのまま）。読み手は、Rust も TS も、起点が NULL の Phase を一貫して飛ばす。したがって、この PR は hidden を弱める**新しい性質を足さない**。ただし、既存の穴として、**hidden の Phase の起点の場面を消すと、場面を解決できる状況では、その Phase の hidden が効かなくなる**（`resolveApplicablePhases.ts` の `validRankedPhases` が `skippedPhaseIds` に入れる。場面を解決できないときだけ、`hasPhaseHiddenFromAi` が起点を見ずに hiding 側へ倒す〔DR-MP4-41〕）。復元は、場面削除と同じ経路に、もう 1 つ入口を足すだけである。この穴は、閉じる側の変更だが AI への開示契約に触れるので、この PR では直さない（resolver に触らない）。Mastra の lane が別件として扱う（DR-MP4-46、枝 `claude/hidden-orphan-phase`。この PR の時点では未 merge。merge の順は問わず、どちらが先でも、この PR の挙動・試験は変わらない。後から merge された側で、上の「入口が 1 つ増える」記述が古くなるので、その PR で読み直す）。PR-B の確認画面の文面で、`phase_anchor` のうち hidden の Phase を区別して示すかは、画面の起案のときに伺う（この PR の通知は kind 単位で、hidden かどうかを持たない）。推測：作者が起点の場面を消したときの意図は見ていない。
 
 ### DR-SRX-34　残る制限（直さない・確かめていないもの）
@@ -466,6 +468,8 @@ P1 の復元で `codex_entry_phases.anchor_node_id` が NULL になった Phase 
 - `describeRestoreLoss` は、外れたもの（`lostCount`）と、初期値に戻る設定（`resetCount`）を分けて数え、表示の見出し・説明・段落の切り替えに使う。
 
 ### DR-SRX-39　`phase_anchor` は、hidden を区別しない（確認 152）
+
+> **注記（2026-12-03、Phase hidden の直し）**：起点を失った hidden Phase があっても項目全体を AI から隠す旧規則は、DR-PHC-1・7 で置き換わる。その Phase の内容は適用されないが、base と公開情報は返りうる。
 
 「Phase の起点」として、他の行と同じ形で出す。理由：(1) Native の通知は `phase_anchor` の 1 つの kind で数え、hidden かどうかを持たない。区別するには、通知の形を足す Rust の別の PR が先に要る。(2) hidden の Phase の起点が空になる入口は、32 の #1057（DR-MP4-46）が閉じた：起点を失った hidden の Phase を持つ Codex は AI に渡らず、作者向けの表示もある。画面は、作者に外れたことを知らせるだけで、AI への開示の判定には関わらない。
 

@@ -17,10 +17,7 @@ import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { useChatStore } from "@/features/chat/chatStore";
 import * as chatApi from "@/features/chat/chatApi";
 
-// 特性試験（実装の前に、今の挙動を固定する）。地図の AI Branch が AI へ送る種（seed）と
-// Spotlight の形、prompt に載るもの、そして「base が hidden でなく Phase でだけ hidden の Codex は、
-// 種にも pin にも入り、そのまま AI へ送られる」現状の穴を、送信の境界（invokeSingleShotChat）で固定する。
-// 実装の commit（DR-MP4-43）で、穴の期待を反転した（呼び先も、旧来の合成から runAiBranchGeneration に替えた）。
+// AI へ送る地図の種と Spotlight の形を送信境界（invokeSingleShotChat）で固定する。
 
 const h = vi.hoisted(() => ({ send: vi.fn() }));
 
@@ -280,10 +277,8 @@ describe("prompt の組み立て（渡した seed の type・title・body だけ
   });
 });
 
-// 穴（DR-MP4-43 で閉じた）：base が公開（mentioned）で、Phase の override が hidden の Codex は、
-// 同期の層（collectAiBranchSeeds・fetchActiveSessionSpotlight）では今も種・pin に入る（store の
-// base の mode しか見ない）。送信の直前の判定（runAiBranchGeneration）で除かれ、AI へ送られない。
-describe("Phase でだけ hidden の Codex（実 DB）：同期の層には残り、送信では除かれる", () => {
+// 地図の種と Spotlight は公開 base を使う。
+describe("Phase でだけ hidden の Codex（実 DB）：base を送る", () => {
   const E = {
     phaseHidden: {
       id: "id-char-phase-hidden-9d2e",
@@ -371,7 +366,7 @@ describe("Phase でだけ hidden の Codex（実 DB）：同期の層には残�
     });
   });
 
-  it("同期の層には残るが、runAiBranchGeneration の送信には Phase でだけ hidden の項目の名前・概要が載らない", async () => {
+  it("runAiBranchGeneration は Phase でだけ hidden の項目の base の名前・概要を送る", async () => {
     const seeds = collectAiBranchSeeds(
       nodesOf(`codex:${E.phaseHidden.id}`, `codex:${E.open.id}`),
       [],
@@ -402,8 +397,8 @@ describe("Phase でだけ hidden の Codex（実 DB）：同期の層には残�
       content: string;
     }>;
     const sent = messages.map((m) => m.content).join("\n");
-    expect(sent).not.toContain(E.phaseHidden.name);
-    expect(sent).not.toContain(E.phaseHidden.summary);
+    expect(sent).toContain(E.phaseHidden.name);
+    expect(sent).toContain(E.phaseHidden.summary);
     expect(sent).toContain(E.open.name);
     expect(sent).toContain(E.open.summary);
   });

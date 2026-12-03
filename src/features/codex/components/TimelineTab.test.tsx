@@ -443,7 +443,7 @@ describe("TimelineTab", () => {
       });
     });
 
-    it("Phase に hidden override があると Wiki 限定件数が反映される", async () => {
+    it("hidden Phase だけを自動除外として数え、その次の Phase は AI 露出に数える", async () => {
       mockPhaseState.globalSceneOrder = new Map([
         ["scene-1", 0],
         ["scene-2", 1],
@@ -458,9 +458,9 @@ describe("TimelineTab", () => {
       };
       render(<TimelineTab entry={mockEntry} />);
       await waitFor(() => {
-        expect(screen.getByTestId("phase-exposure-ai")).toHaveTextContent("1");
+        expect(screen.getByTestId("phase-exposure-ai")).toHaveTextContent("2");
         expect(screen.getByTestId("phase-exposure-wiki")).toHaveTextContent(
-          "2",
+          "1",
         );
       });
     });

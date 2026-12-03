@@ -59,6 +59,7 @@ export interface EditorContentAreaProps {
   sceneId: string;
   /** The exact loaded document identity, including file-backed/Codex phase. */
   documentKey?: DocumentKey | null;
+  isDocumentCurrent?: (key: DocumentKey | null) => boolean;
   /** DB-backed sceneでのみ、選択範囲からCodex明示リンクを編集できる。 */
   canEditCodexSemanticLink?: boolean;
   zenMode?: boolean;
@@ -98,6 +99,7 @@ export function EditorContentArea({
   isSceneContentLoading,
   sceneId,
   documentKey = null,
+  isDocumentCurrent,
   canEditCodexSemanticLink = false,
   zenMode = false,
   onInlineAiCommand,
@@ -239,7 +241,9 @@ export function EditorContentArea({
                 verticalMode={editorSettings.verticalMode}
                 visible={editorSettings.showStickies}
               >
-                <SceneBeatEditorContextProvider value={{ sceneId: sceneId }}>
+                <SceneBeatEditorContextProvider
+                  value={{ sceneId, documentKey, isDocumentCurrent }}
+                >
                   <EditorContent editor={editor} />
                 </SceneBeatEditorContextProvider>
                 <CodexPopover editor={editor} />

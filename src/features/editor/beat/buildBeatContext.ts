@@ -94,7 +94,8 @@ export async function buildBeatContextForGeneration(
   const beat = findBeatById(editor, beatId);
   if (!beat) return { ok: false, reason: "no-beat" };
 
-  const beatNode = editor.state.doc.nodeAt(beat.beatPos);
+  const doc = editor.state.doc;
+  const beatNode = doc.nodeAt(beat.beatPos);
   if (!beatNode) return { ok: false, reason: "no-beat" };
 
   const instructions = extractBeatTextFromNode(beatNode);
@@ -129,17 +130,12 @@ export async function buildBeatContextForGeneration(
     ? (codexEntries.find((e) => e.id === povCharId)?.name ?? null)
     : null;
 
-  const sceneTextSoFar = editor.state.doc.textBetween(
-    0,
-    beat.beatPos,
-    "\n",
-    " ",
-  );
+  const sceneTextSoFar = doc.textBetween(0, beat.beatPos, "\n", " ");
 
   // 検出 codex = シーン本文の自動検出 (inline AI と同じソース) ∪ この beat の
   // @mention（mention は atom で本文検出に乗らないため明示的に拾う）。
   const matchedIds = new Set(useCodexHighlightStore.getState().matchedEntryIds);
-  for (const mention of extractBeatMentions(editor.state.doc)) {
+  for (const mention of extractBeatMentions(doc)) {
     if (mention.beatId === beatId) matchedIds.add(mention.codexId);
   }
   // 作者が hidden（AI に秘匿）と印した Codex は、検出・@mention のどちらでも要約を渡さない。

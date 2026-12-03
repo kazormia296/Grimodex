@@ -1,5 +1,11 @@
 import { invoke, listen } from "@/lib/tauri";
 import {
+  assertInlineAiPromptCanSend,
+  inlineAiPromptDocument,
+  InlineAiPhaseBodyBlockedError,
+  isInlineAiPhaseBodyBlocked,
+} from "./inlineAiPhaseBody";
+import {
   attemptAiAuditPersistenceFailureTerminal,
   beginAiAuditExecution,
   cancelAiAuditExecution,
@@ -56,7 +62,7 @@ export interface InlineAiStreamCallbacks {
     outputTokens: number | null;
     cost?: number | null;
   }) => void;
-  onError: (message: string) => void;
+  onError: (message: string, cause?: InlineAiPhaseBodyBlockedError) => void;
 }
 
 /**
@@ -76,6 +82,8 @@ export async function sendInlineAiStream(
     endpointId?: string | null;
   },
 ): Promise<() => void> {
+  const requireBinding = auditContext.pathId === "ab_inline";
+  assertInlineAiPromptCanSend(messages, requireBinding);
   const args: Record<string, unknown> = {
     messages,
     thinking: null,
@@ -322,39 +330,76 @@ export async function sendInlineAiStream(
     void requestAbort();
   };
 
-  invoke<void>("send_inline_ai_stream", args).catch((e: unknown) => {
-    if (transportTerminal) return;
-    transportTerminal = true;
-    const msg = e instanceof Error ? e.message : String(e);
-    auditQueue.close(
-      async () => {
-        const abortReceipt = cleanupRequested ? await requestAbort() : null;
-        await failAiAuditExecution(audit, {
-          error: auditErrorSnapshot(e),
-          partialResponse: { text, thinking },
-          ...(abortReceipt
-            ? {
-                metadata: {
-                  transportAbortRequested: true,
-                  abortCommandAcknowledged:
-                    abortReceipt.abortCommandAcknowledged,
-                  transportTerminationObserved:
-                    abortReceipt.transportTerminationObserved,
-                  providerAbortReceiptObserved: false,
-                  uiDeliveryEnded: true,
-                  auditObservationContinuedUntilTransportTerminal: true,
-                  cleanupReturnedBeforeTerminalAuditDurable: true,
-                },
-              }
-            : {}),
-        });
-      },
-      () => {
-        releaseListeners();
-        if (uiActive) callbacks.onError(msg);
-      },
-    );
-  });
+  const cancelPhaseDispatch = () => {
+    releaseListeners();
+    return cancelAiAuditExecution(audit, {
+      reason: "inline-ai-phase-body-blocked",
+      metadata: { phase: "before-ipc-dispatch", providerDispatched: false },
+    });
+  };
+  try {
+    assertInlineAiPromptCanSend(messages, requireBinding);
+  } catch (error) {
+    await cancelPhaseDispatch();
+    throw error;
+  }
+
+  const documentKey = inlineAiPromptDocument(messages);
+  const phaseBlocked = Symbol("Phase body blocked");
+  const dispatch =
+    documentKey?.kind === "codex" && documentKey.phaseId !== null
+      ? invoke<void | typeof phaseBlocked>("send_inline_ai_stream", args, {
+          allow: () => !isInlineAiPhaseBodyBlocked(documentKey),
+          cancelledValue: phaseBlocked,
+        })
+      : invoke<void>("send_inline_ai_stream", args);
+  void dispatch.then(
+    async (result) => {
+      if (result !== phaseBlocked) return;
+      transportTerminal = true;
+      try {
+        await cancelPhaseDispatch();
+      } catch (error) {
+        if (uiActive) callbacks.onError(auditErrorSnapshot(error).message);
+        return;
+      }
+      const error = new InlineAiPhaseBodyBlockedError();
+      if (uiActive) callbacks.onError(error.message, error);
+    },
+    (e: unknown) => {
+      if (transportTerminal) return;
+      transportTerminal = true;
+      const msg = e instanceof Error ? e.message : String(e);
+      auditQueue.close(
+        async () => {
+          const abortReceipt = cleanupRequested ? await requestAbort() : null;
+          await failAiAuditExecution(audit, {
+            error: auditErrorSnapshot(e),
+            partialResponse: { text, thinking },
+            ...(abortReceipt
+              ? {
+                  metadata: {
+                    transportAbortRequested: true,
+                    abortCommandAcknowledged:
+                      abortReceipt.abortCommandAcknowledged,
+                    transportTerminationObserved:
+                      abortReceipt.transportTerminationObserved,
+                    providerAbortReceiptObserved: false,
+                    uiDeliveryEnded: true,
+                    auditObservationContinuedUntilTransportTerminal: true,
+                    cleanupReturnedBeforeTerminalAuditDurable: true,
+                  },
+                }
+              : {}),
+          });
+        },
+        () => {
+          releaseListeners();
+          if (uiActive) callbacks.onError(msg);
+        },
+      );
+    },
+  );
 
   return cleanup;
 }

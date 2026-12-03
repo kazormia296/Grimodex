@@ -1,4 +1,6 @@
 import type { Editor } from "@tiptap/core";
+import { assertInlineAiPhaseBodyCanSend } from "./inlineAiPhaseBody";
+import type { DocumentKey } from "../document/documentKey";
 import type { InlineAiContext } from "./inlineAiTypes";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
@@ -97,17 +99,20 @@ export function buildInlineAiContext(
 export async function buildInlineAiContextForSend(
   input: BuildInlineAiContextInput & {
     projectId?: string | null;
+    documentKey?: DocumentKey | null;
     /** 現在の場面。Codex・Snippet の編集中など場面でないときは null。 */
     sceneId?: string | null;
   },
 ): Promise<InlineAiContext> {
-  const { projectId, sceneId, ...rest } = input;
+  const { projectId, sceneId, documentKey, ...rest } = input;
+  assertInlineAiPhaseBodyCanSend(documentKey);
   const base = buildInlineAiContext({ ...rest, matchedCodexIds: [] });
   // Phase で hidden を解除された Codex は、base ではなく Phase 解決後の要約を渡す。
   const visible = await visibleCodexForAi(rest.matchedCodexIds, {
     projectId,
     sceneId,
   });
+  assertInlineAiPhaseBodyCanSend(documentKey);
   return {
     ...base,
     codexSummaries: buildCodexSummaries(
