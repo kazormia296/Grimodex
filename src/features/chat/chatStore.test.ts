@@ -29,6 +29,7 @@ import { DrizzleQueryError } from "drizzle-orm/errors";
 import { D2A_RESTRICTED_DB_EXECUTE_DENIAL } from "@/lib/d2aRestrictedGenericSql.testSupport";
 import { rootCause } from "@/lib/debugLog";
 import { AGENT_RUN_NOTIFY_COMMAND } from "@/../electron/shared/agentRunLifecycleWire";
+import { DEFAULT_MAX_USER_QUESTIONS } from "@/features/chat/agent/agentLoopDefaults";
 import {
   LIFECYCLE_TRACE_OPT_IN_KEY,
   activateLifecycleTransition,
@@ -4476,6 +4477,23 @@ describe("useChatStore", () => {
           model: wire[8],
           provider: wire[12] ?? wire[9],
           endpointId: wire[13] ?? wire[10],
+          userMessage: "Agent question",
+          w0: {
+            userCreatedAt: user.createdAt,
+            assistantCreatedAt: assistant.createdAt,
+            turn: {
+              activeSceneId: "scene-1",
+              effectiveSceneId: "scene-1",
+              mentionedSceneIds: [],
+              mentionedCodexIds: [],
+              commandInstruction: null,
+            },
+            limits: {
+              tokenBudget: expect.any(Number),
+              maxToolCalls: expect.any(Number),
+              maxUserQuestions: DEFAULT_MAX_USER_QUESTIONS,
+            },
+          },
         });
         expect(notify.mock.invocationCallOrder[0]).toBeLessThan(
           mockSendAgentMessage.mock.invocationCallOrder[0],
