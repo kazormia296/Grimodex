@@ -855,14 +855,18 @@ pub fn search_fts(
     }
 
     if scope == "all" || scope == "chat" {
+        let session_visibility = chat_session_codex_visible();
+        let message_visibility = chat_message_not_hidden_source("m");
         if use_like {
-            let mut stmt = conn.prepare(
+            let sql = format!(
                 "SELECT m.id, cs.title, substr(m.content, 1, 300)
                  FROM chat_messages m
                  JOIN chat_sessions cs ON cs.id = m.session_id
-                 WHERE cs.project_id = ?1 AND m.content LIKE ?2
-                 LIMIT ?3",
-            )?;
+                 WHERE cs.project_id = ?1 AND m.content LIKE ?2 AND {session_visibility}
+                   AND {message_visibility}
+                 LIMIT ?3"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![project_id, like_pattern, lim], |row| {
                 Ok(SearchResult {
                     source_type: "chat".to_string(),
@@ -875,14 +879,16 @@ pub fn search_fts(
                 results.push(r.context("search chat (like)")?);
             }
         } else {
-            let mut stmt = conn.prepare(
+            let sql = format!(
                 "SELECT m.id, cs.title, substr(m.content, 1, 300)
                  FROM chat_messages_fts
                  JOIN chat_messages m ON m.rowid = chat_messages_fts.rowid
                  JOIN chat_sessions cs ON cs.id = m.session_id
-                 WHERE chat_messages_fts MATCH ?1 AND cs.project_id = ?2
-                 ORDER BY rank LIMIT ?3",
-            )?;
+                 WHERE chat_messages_fts MATCH ?1 AND cs.project_id = ?2 AND {session_visibility}
+                   AND {message_visibility}
+                 ORDER BY rank LIMIT ?3"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![match_expr, project_id, lim], |row| {
                 Ok(SearchResult {
                     source_type: "chat".to_string(),
@@ -905,25 +911,27 @@ pub fn list_chat_sessions(
     project_id: &str,
     node_id: Option<&str>,
 ) -> Result<Vec<ChatSession>> {
+    let session_visibility = chat_session_codex_visible();
+    let message_visibility = chat_message_not_hidden_source("cm");
     let sql = if node_id.is_some() {
-        "SELECT cs.id, cs.project_id, cs.node_id, tn.title, cs.title, cs.model,
+        format!("SELECT cs.id, cs.project_id, cs.node_id, tn.title, cs.title, cs.model,
                 COUNT(cm.id) as message_count, cs.created_at, cs.updated_at
          FROM chat_sessions cs
          LEFT JOIN tree_nodes tn ON tn.id = cs.node_id
-         LEFT JOIN chat_messages cm ON cm.session_id = cs.id
-         WHERE cs.project_id = ?1 AND cs.node_id = ?2
-         GROUP BY cs.id ORDER BY cs.updated_at DESC"
+         LEFT JOIN chat_messages cm ON cm.session_id = cs.id AND {message_visibility}
+         WHERE cs.project_id = ?1 AND cs.node_id = ?2 AND {session_visibility}
+         GROUP BY cs.id ORDER BY cs.updated_at DESC")
     } else {
-        "SELECT cs.id, cs.project_id, cs.node_id, tn.title, cs.title, cs.model,
+        format!("SELECT cs.id, cs.project_id, cs.node_id, tn.title, cs.title, cs.model,
                 COUNT(cm.id) as message_count, cs.created_at, cs.updated_at
          FROM chat_sessions cs
          LEFT JOIN tree_nodes tn ON tn.id = cs.node_id
-         LEFT JOIN chat_messages cm ON cm.session_id = cs.id
-         WHERE cs.project_id = ?1
-         GROUP BY cs.id ORDER BY cs.updated_at DESC"
+         LEFT JOIN chat_messages cm ON cm.session_id = cs.id AND {message_visibility}
+         WHERE cs.project_id = ?1 AND {session_visibility}
+         GROUP BY cs.id ORDER BY cs.updated_at DESC")
     };
 
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare(&sql)?;
     let map_row = |row: &rusqlite::Row<'_>| {
         Ok(ChatSession {
             id: row.get(0)?,
@@ -962,12 +970,28 @@ pub fn get_chat_messages(
     //
     // limit は「直近 N 件」: 内側で新しい順に切ってから時系列順へ並べ直す。
     // 古い順に LIMIT すると長い会話で直近のやり取りが欠落する。
+    let session_visibility = chat_session_codex_visible();
+    let visible = conn.query_row(
+        &format!(
+            "SELECT EXISTS(
+                SELECT 1 FROM chat_sessions cs
+                WHERE cs.id = ?1 AND cs.project_id = ?2 AND {session_visibility}
+            )"
+        ),
+        params![session_id, project_id],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !visible {
+        return Ok(vec![]);
+    }
+    let message_visibility = chat_message_not_hidden_source("m");
     let sql = if anchors_only {
-        "SELECT * FROM (
+        format!("SELECT * FROM (
            SELECT m.id, m.session_id, m.role, m.content, m.model, m.metadata, m.is_starred, m.created_at
            FROM chat_messages m
            JOIN chat_sessions cs ON cs.id = m.session_id
-           WHERE cs.project_id = ?1 AND m.session_id = ?2 AND (
+           WHERE cs.project_id = ?1 AND m.session_id = ?2 AND {session_visibility}
+             AND {message_visibility} AND (
              m.role = 'user'
              OR json_extract(m.metadata, '$.insertedToEditor') = 1
              OR json_extract(m.metadata, '$.insertedToEditor') = 'true'
@@ -977,17 +1001,18 @@ pub fn get_chat_messages(
                  AND json_array_length(json_extract(m.metadata, '$.extractedSnippets')) > 0)
            )
            ORDER BY m.created_at DESC, m.id DESC LIMIT ?3
-         ) ORDER BY created_at, id"
+         ) ORDER BY created_at, id")
     } else {
-        "SELECT * FROM (
+        format!("SELECT * FROM (
            SELECT m.id, m.session_id, m.role, m.content, m.model, m.metadata, m.is_starred, m.created_at
            FROM chat_messages m
            JOIN chat_sessions cs ON cs.id = m.session_id
-           WHERE cs.project_id = ?1 AND m.session_id = ?2
+           WHERE cs.project_id = ?1 AND m.session_id = ?2 AND {session_visibility}
+             AND {message_visibility}
            ORDER BY m.created_at DESC, m.id DESC LIMIT ?3
-         ) ORDER BY created_at, id"
+         ) ORDER BY created_at, id")
     };
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare(&sql)?;
     let lim = limit.min(200) as i64;
     let rows = stmt.query_map(params![project_id, session_id, lim], |row| {
         Ok(ChatMessage {
@@ -1001,8 +1026,31 @@ pub fn get_chat_messages(
             created_at: row.get(7)?,
         })
     })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .context("get_chat_messages query failed")
+    let messages = rows
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .context("get_chat_messages query failed")?;
+    drop_internal_tool_calls(messages)
+}
+
+fn drop_internal_tool_calls(mut messages: Vec<ChatMessage>) -> Result<Vec<ChatMessage>> {
+    for message in &mut messages {
+        let Some(raw) = message.metadata.as_deref() else {
+            continue;
+        };
+        let Ok(mut metadata) = serde_json::from_str::<serde_json::Value>(raw) else {
+            continue;
+        };
+        let removed = metadata
+            .as_object_mut()
+            .is_some_and(|object| object.remove("tool_calls").is_some());
+        if removed {
+            message.metadata = Some(
+                serde_json::to_string(&metadata)
+                    .context("serialize chat metadata without tool_calls")?,
+            );
+        }
+    }
+    Ok(messages)
 }
 
 pub fn list_snippets(
@@ -1200,6 +1248,49 @@ pub(crate) const CODEX_VISIBLE_WITHOUT_SCENE: &str = "e.context_mode IN ('always
 // SQL 内の固定の別名を受け取る。Phase の別名 `p` と重複させない。
 fn codex_visible_without_scene_for(alias: &str) -> String {
     CODEX_VISIBLE_WITHOUT_SCENE.replace("e.", &format!("{alias}."))
+}
+
+fn chat_session_codex_visible() -> String {
+    format!(
+        "(cs.codex_anchor_id IS NULL OR EXISTS (
+            SELECT 1 FROM codex_entries ae
+            WHERE ae.id = cs.codex_anchor_id AND ae.project_id = cs.project_id
+              AND {}
+        ))",
+        codex_visible_without_scene_for("ae")
+    )
+}
+
+/// hidden（共通条件を通らない）の Codex 項目の抽出元のメッセージを除く。アプリのクイック抽出は、
+/// メッセージの全文を項目の summary にし、`source_chat_message_id` と `metadata.extractedCodex`
+/// にその出所を残す。2 つの腕は、索引（`idx_codex_entries_src_msg`）と主キーで引けるよう、
+/// 別の `NOT EXISTS` に分ける（`OR` で 1 つにすると、メッセージごとに項目を全走査する）。
+/// 2 つ目は `CROSS JOIN` で、要素（`json_each`）を外側、項目の主キー引きを内側に固定する
+/// （固定しないと planner が項目を外側にして、メッセージごとに作品の全項目を走査した）。
+/// `CASE` は、壊れた JSON の metadata でも `json_type` がエラーにならないよう評価順を固定する。
+fn chat_message_not_hidden_source(alias: &str) -> String {
+    let hidden = codex_visible_without_scene_for("hx");
+    format!(
+        "(NOT EXISTS (
+            SELECT 1 FROM codex_entries hx
+            WHERE hx.source_chat_message_id = {alias}.id
+              AND hx.project_id = cs.project_id
+              AND NOT COALESCE(({hidden}), 0)
+        ) AND NOT (CASE
+            WHEN json_valid({alias}.metadata) THEN (
+                json_type({alias}.metadata, '$.extractedCodex') = 'array'
+                AND EXISTS (
+                    SELECT 1 FROM json_each({alias}.metadata, '$.extractedCodex') jx
+                    CROSS JOIN codex_entries hx
+                    WHERE hx.id = (CASE WHEN jx.type = 'object'
+                                        THEN json_extract(jx.value, '$.id')
+                                        ELSE jx.value END)
+                      AND hx.project_id = cs.project_id
+                      AND NOT COALESCE(({hidden}), 0)
+                )
+            )
+            ELSE 0 END))"
+    )
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -3474,6 +3565,7 @@ pub(crate) mod tests {
                 id TEXT PRIMARY KEY,
                 project_id TEXT NOT NULL,
                 node_id TEXT,
+                codex_anchor_id TEXT,
                 title TEXT NOT NULL DEFAULT 'New session',
                 title_manual INTEGER NOT NULL DEFAULT 0,
                 model TEXT NOT NULL DEFAULT 'claude-sonnet-4-6',

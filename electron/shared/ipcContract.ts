@@ -31,6 +31,10 @@ import {
   AGENT_RUN_NOTIFY_COMMAND,
   type AgentRunNotifyResponse,
 } from "./agentRunLifecycleWire.js";
+import type {
+  AgentRunResumeCommand,
+  AgentRunResumeShellResponse,
+} from "./agentRunResumeWire.js";
 import {
   isAuthorMemorySettingChange,
   type AuthorMemorySettingChange,
@@ -13831,6 +13835,10 @@ export type ShellCommandHandlers = Readonly<
     [AGENT_RUN_NOTIFY_COMMAND]?: (
       args: unknown,
     ) => Promise<AgentRunNotifyResponse>;
+  } & {
+    [Command in AgentRunResumeCommand]?: (
+      args: unknown,
+    ) => Promise<AgentRunResumeShellResponse>;
   }
 >;
 
@@ -13911,6 +13919,10 @@ export const SHELL_COMMAND_NAMES: readonly string[] = [
   // 専用の 1 本。main の常駐 manager が持ち、Native へは行かない。取得を始める command は無い。
   MODEL_CAPABILITY_SNAPSHOT_COMMAND,
   AGENT_RUN_NOTIFY_COMMAND,
+  "agent_run_interrupted_status" satisfies AgentRunResumeCommand,
+  "agent_run_interrupted_content" satisfies AgentRunResumeCommand,
+  "agent_run_close_after_preserve" satisfies AgentRunResumeCommand,
+  "agent_run_resume" satisfies AgentRunResumeCommand,
   // Mastra agent turn (MP-3b, DR-MP3-4): a start that settles when the turn
   // does, and its cancel. Both are Main-owned; the route is closed in every
   // product launch (`mastraAgentTurnGate.ts`) and never reaches Native.

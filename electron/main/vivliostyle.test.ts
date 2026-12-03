@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -18,6 +19,7 @@ import type {
   CliProcessRunner,
   RunningCliProcess,
 } from "./cliAi.js";
+import { defaultHashFile } from "./cliAi.js";
 import {
   createVivliostyleManager,
   type VivliostyleManager,
@@ -137,6 +139,9 @@ function createHarness(
   overrides: {
     detectBinary?: () => Promise<string | null>;
     isFile?: (candidate: string) => Promise<boolean>;
+    realPath?: (candidate: string) => Promise<string>;
+    hashFile?: (candidate: string) => Promise<string | null>;
+    platform?: NodeJS.Platform;
     maxInputBytes?: number;
     authorize?: boolean;
   } = {},
@@ -156,14 +161,15 @@ function createHarness(
     (channel, payload) => events.push({ channel, payload }),
     {
       runner,
-      platform: "linux",
+      platform: overrides.platform ?? "linux",
       tempRoot,
       detectBinary,
       isFile:
         overrides.isFile ??
         (async (candidate) =>
           path.basename(candidate) === "vivliostyle" || existsSync(candidate)),
-      realPath: async (candidate) => candidate,
+      realPath: overrides.realPath ?? (async (candidate) => candidate),
+      hashFile: overrides.hashFile ?? (async () => "original-hash"),
       authorizeExecutable,
       pickSavePath,
       randomId: () => `id-${++nextId}`,
@@ -316,6 +322,133 @@ describe("VivliostyleManager detect / validation", () => {
     );
     expect(h.runner.startCalls).toHaveLength(0);
   });
+});
+
+describe.each(["custom", "PATH"] as const)(
+  "%s executable approval",
+  (source) => {
+    it.each(["build", "preview_start", "detect"] as const)(
+      "%s rejects a changed hash or symlink and invalidates the approval",
+      async (command) => {
+        for (const change of ["contents", "symlink"] as const) {
+          let requestedPath = "";
+          let target = "";
+          const h = createHarness({
+            platform: process.platform,
+            detectBinary: async () => requestedPath,
+            isFile: async (candidate) => existsSync(candidate),
+            realPath: async (candidate) =>
+              candidate === requestedPath ? target : candidate,
+            hashFile: defaultHashFile,
+          });
+          requestedPath = path.join(h.baseDir, "vivliostyle");
+          target = requestedPath;
+          writeFileSync(requestedPath, "original contents");
+          const binaryPath = source === "custom" ? requestedPath : null;
+          const detect = () =>
+            h.manager.handlers.vivliostyle_detect({ binaryPath });
+
+          await expect(detect()).resolves.toEqual({
+            path: requestedPath,
+            version: "vivliostyle 9.1.0",
+          });
+          // An unchanged identity remains usable without a fresh dialog.
+          await expect(detect()).resolves.toMatchObject({
+            path: requestedPath,
+          });
+          const probeCount = h.runner.runCalls.length;
+          const expectedApprovals = source === "custom" ? 1 : 0;
+          expect(h.authorizeExecutable).toHaveBeenCalledTimes(
+            expectedApprovals,
+          );
+
+          if (change === "contents") {
+            writeFileSync(requestedPath, "different contents");
+          } else {
+            // Fake realpath so the case also runs on Windows without symlink privileges.
+            target = path.join(h.baseDir, "different-target");
+            writeFileSync(target, "original contents");
+          }
+
+          if (command === "build") {
+            const runId = await h.manager.handlers.vivliostyle_build({
+              ...buildArgs(),
+              binaryPath,
+            });
+            await vi.waitFor(() =>
+              expect(h.events).toContainEqual({
+                channel: "vivliostyle:error",
+                payload: {
+                  runId,
+                  message: expect.stringMatching(/re-approval is required/i),
+                },
+              }),
+            );
+            await expect(
+              h.manager.handlers.vivliostyle_abort_build({ runId }),
+            ).resolves.toBeNull();
+          } else {
+            await expect(
+              command === "detect"
+                ? detect()
+                : h.manager.handlers.vivliostyle_preview_start({
+                    files,
+                    binaryPath,
+                  }),
+            ).rejects.toThrow(/re-approval is required/i);
+          }
+          expect(h.runner.startCalls).toHaveLength(0);
+          expect(h.runner.runCalls).toHaveLength(probeCount);
+          expect(h.authorizeExecutable).toHaveBeenCalledTimes(
+            expectedApprovals,
+          );
+          await vi.waitFor(() => {
+            expect(
+              existsSync(h.tempRoot) ? readdirSync(h.tempRoot) : [],
+            ).toEqual([]);
+          });
+
+          // A later request can use the replacement only after resolving it anew.
+          const previousDetections = h.detectBinary.mock.calls.length;
+          await expect(detect()).resolves.toMatchObject({
+            path: requestedPath,
+          });
+          expect(h.runner.runCalls.at(-1)?.spec.executable).toBe(target);
+          if (source === "custom") {
+            expect(h.authorizeExecutable).toHaveBeenCalledTimes(2);
+            expect(h.authorizeExecutable).toHaveBeenLastCalledWith(target);
+          } else {
+            expect(h.detectBinary).toHaveBeenCalledTimes(
+              previousDetections + 1,
+            );
+            expect(h.authorizeExecutable).not.toHaveBeenCalled();
+          }
+        }
+      },
+    );
+  },
+);
+
+it("preview は旧 child の終了待ち後に executable を照合する", async () => {
+  let bytes = "first";
+  const h = createHarness({ hashFile: async () => bytes });
+  const original = h.runner.enqueue();
+  const { vivliostyle_preview_start: start } = h.manager.handlers;
+  await start({ files });
+
+  const replacement = start({ files });
+  const rejected = expect(replacement).rejects.toThrow(
+    /re-approval is required/i,
+  );
+  await vi.waitFor(() =>
+    expect(original.terminate).toHaveBeenCalledWith("SIGKILL"),
+  );
+  bytes = "replacement";
+  original.finish(null, "SIGKILL");
+
+  await rejected;
+  expect(h.runner.startCalls).toHaveLength(1);
+  expect(readdirSync(h.tempRoot)).toEqual([]);
 });
 
 describe("VivliostyleManager build / output token", () => {

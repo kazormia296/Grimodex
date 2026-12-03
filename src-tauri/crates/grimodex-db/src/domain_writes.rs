@@ -3962,6 +3962,10 @@ pub fn tree_node_delete_with_authority(
             deleted_ids.len() == before_nodes.len(),
             "tree subtree snapshot contains a node without an id"
         );
+        // シーンの削除は、そのシーンを anchor にする phase の anchor を NULL にする（SET NULL）。
+        // phase の台帳の after は anchor を含むので、変わった phase の事象を同じ transaction に残す。
+        let phase_cascade =
+            crate::phase_cascade_feed::collect_anchored_in(&tx, &payload.project_id, &deleted_ids)?;
         for node in &before_nodes {
             if node.get("nodeType").and_then(Value::as_str) == Some("scene") {
                 let node_id = node
@@ -3989,6 +3993,8 @@ pub fn tree_node_delete_with_authority(
             params![payload.node_id, payload.project_id],
         )?;
         anyhow::ensure!(deleted == 1, "tree node '{}' not found", payload.node_id);
+        let phase_cascade_events =
+            crate::phase_cascade_feed::update_events(&tx, phase_cascade, "/anchorNodeId")?;
         let journal_id = payload
             .undo_journal_id
             .clone()
@@ -4083,6 +4089,7 @@ pub fn tree_node_delete_with_authority(
                             ),
                         )
                     })
+                    .chain(phase_cascade_events.into_iter().map(Ok))
                     .collect::<anyhow::Result<Vec<_>>>()?,
             },
         )?;
@@ -6561,6 +6568,14 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
             }
             after.insert(id.to_string(), restored_row);
         }
+        // 作ったノードの削除は、その部分木のシーンを anchor にする phase の anchor を NULL にする
+        // （SET NULL）。phase の台帳の after は anchor を含むので、変わった phase の事象を同じ
+        // transaction に残す（残さないと、その phase の次の書き込みや、項目の削除が不連続で拒否される）。
+        let phase_cascade = crate::phase_cascade_feed::collect_anchored_in(
+            &tx,
+            &payload.project_id,
+            &journal.created_ids,
+        )?;
         for id in journal.created_ids.iter().rev() {
             let deleted = tx.execute(
                 "DELETE FROM tree_nodes WHERE id = ?1 AND project_id = ?2 AND version = ?3",
@@ -6664,6 +6679,11 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
                 _ => anyhow::bail!("AI tree plan undo produced an incomplete state"),
             }
         }
+        events.extend(crate::phase_cascade_feed::update_events(
+            &tx,
+            phase_cascade,
+            "/anchorNodeId",
+        )?);
         events.extend(scene_scope_refresh_events);
         let entity_id: String = tx.query_row(
             "SELECT entity_id FROM undo_journal WHERE id = ?1 AND project_id = ?2",
@@ -8114,6 +8134,89 @@ mod tests {
             Ok(())
         })
         .expect("verify legacy tree denial is atomic");
+    }
+
+    /// AI の構成案の Undo が、作ったノードの部分木を消す時、そのシーンを anchor にする phase の
+    /// anchor が NULL になる。その phase の事象が台帳に残ること（残らないと、その phase の次の
+    /// 書き込みや、項目の削除が不連続で拒否される）。
+    #[test]
+    fn ai_tree_plan_undo_records_a_feed_event_for_a_phase_anchored_below_a_created_node() {
+        let db = fixture();
+        seed_ai_tree_authority(&db, "moved");
+        let forward = apply_ai_tree_plan(&db, ai_tree_payload("ai-tree-phase-forward"))
+            .expect("apply AI tree plan");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO tree_nodes (id, project_id, node_type, title, parent_id, sort_order)
+                   VALUES ('scene-under-ai-folder', 'p1', 'scene', 'Below', 'ai-folder', 'a0');
+                 INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, label)
+                   VALUES ('phase-below', 'c1', 'scene-under-ai-folder', 'Below');",
+            )?;
+            Ok(())
+        })
+        .expect("anchor a phase below the created folder");
+        let controls = [
+            "original-transaction",
+            "journal-lineage",
+            "typed-writer",
+            "occ",
+            "change-event",
+            "change-feed",
+        ];
+        undo_ai_tree_plan(
+            &db,
+            UndoAiTreePlanPayload {
+                request_id: "ai-tree-phase-undo".to_string(),
+                project_id: "p1".to_string(),
+                session_id: "ai-tree-session".to_string(),
+                updated_at: "2026-08-13T01:01:00Z".to_string(),
+                original_transaction_id: forward["maintenanceTransactionId"]
+                    .as_str()
+                    .expect("forward transaction")
+                    .to_string(),
+                undo_journal_id: "ai-tree-phase-forward".to_string(),
+                authority_route: "history-replay".to_string(),
+                caller: "history-controller".to_string(),
+                controls: controls.iter().map(|control| control.to_string()).collect(),
+                provenance: None,
+                writes_authority_protected_field: false,
+                expected_versions: vec![
+                    AiTreeNodeVersionInput {
+                        id: "ai-folder".to_string(),
+                        version: 1,
+                    },
+                    AiTreeNodeVersionInput {
+                        id: "moved".to_string(),
+                        version: 1,
+                    },
+                ],
+            },
+        )
+        .expect("undo AI tree plan");
+        db.with_conn(|conn| {
+            let anchor: Option<String> = conn.query_row(
+                "SELECT anchor_node_id FROM codex_entry_phases WHERE id = 'phase-below'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(anchor, None, "the cascade clears the anchor");
+            let events: i64 = conn.query_row(
+                "SELECT COUNT(*)
+                   FROM narrative_change_events event
+                   JOIN narrative_change_transactions tx ON tx.id = event.transaction_id
+                  WHERE tx.request_id = 'ai-tree-phase-undo'
+                    AND event.object_key_json LIKE '%codex-phase%'
+                    AND event.object_key_json LIKE '%phase-below%'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                events, 1,
+                "the phase whose anchor was cleared has a feed event"
+            );
+            Ok(())
+        })
+        .expect("verify the phase feed event");
     }
 
     #[test]

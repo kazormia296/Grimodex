@@ -1,23 +1,23 @@
-import { toast } from "sonner";
-import i18next from "@/lib/i18n";
-import {
+import type { toast } from "sonner";
+import type i18next from "@/lib/i18n";
+import type {
   blockIfPolicyOff,
   isAiFeatureBlockedByPolicy,
 } from "@/features/ai-policy/policyGuard";
-import {
+import type {
   blockIfUnlicensed,
   isWriteRestrictedByLicense,
 } from "@/features/license/gate";
-import * as chatApi from "@/features/chat/chatApi";
-import {
+import type * as chatApi from "@/features/chat/chatApi";
+import type {
   resolveModelForPath,
   resolveRolePathConfig,
 } from "@/features/chat/modelRouting";
-import { debugLog, errorDetail } from "@/lib/debugLog";
+import type { debugLog, errorDetail } from "@/lib/debugLog";
 import {
-  getChatApiVariant,
+  type getChatApiVariant,
   isTurnConversationCurrent,
-  isTurnSendConditionUnchanged,
+  type isTurnSendConditionUnchanged,
 } from "./chatTurnRouting";
 import {
   buildAgentPayloadMessages,
@@ -40,7 +40,7 @@ import {
 } from "./chatAgentToolHandlers";
 import {
   isCapturedProjectCurrent,
-  isCapturedWorkspaceCurrent,
+  type isCapturedWorkspaceCurrent,
 } from "./chatSessionAuthority";
 import {
   ChatTurnPersistenceError,
@@ -51,8 +51,8 @@ import {
   createAssistantRowReservation,
   createRetryableCompletedTurnPersistence,
   createTurnRecovery,
-  createSessionForCurrentRuntime,
-  fetchRequiredProjectContext,
+  type createSessionForCurrentRuntime,
+  type fetchRequiredProjectContext,
   isTruncatedStopReason,
   agentContinuationReason,
   streamAssistantMetadata,
@@ -70,7 +70,7 @@ import {
 } from "@/features/chat/contextBuilder";
 import type { LayerBreakdown } from "@/features/chat/contextBuilder";
 import { runAgentLoop } from "@/features/chat/agent/agentLoop";
-import {
+import type {
   executeTool,
   executeReadOnlyTool,
 } from "@/features/chat/agent/toolExecutors";
@@ -81,13 +81,13 @@ import {
   getEffortForTask,
   resolveModelCapabilities,
 } from "@/features/chat/agent/modelLimits";
-import { useAiSettingsStore } from "@/features/chat/store";
+import type { useAiSettingsStore } from "@/features/chat/store";
 import {
   resolvedChatTurnRouteAuthorityKey,
   createTurnControl,
   createTurnRequest,
 } from "@/features/chat/turn/resolveTurnRoute";
-import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
+import type { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import {
   accumulateInputTokenDrift,
   buildInputTokenDriftMetadata,
@@ -103,11 +103,11 @@ import {
 } from "@/features/chat/historyRevision";
 import { createAgentTextBatcher } from "@/features/chat/agent/agentTextBatcher";
 import type { ToolCallRecord } from "@/features/chat/agent/agentTypes";
-import {
+import type {
   getCurrentProjectId,
   getLoadedProjectId,
 } from "@/application/project/currentProjectAuthority";
-import { getTreeProjectId } from "@/features/tree/treeProjection";
+import type { getTreeProjectId } from "@/features/tree/treeProjection";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { StreamCallbacks } from "@/features/chat/chatApi";
 import type {
@@ -115,7 +115,7 @@ import type {
   CodexAppStreamCallbacks,
 } from "@/features/chat/codexAppApi";
 import { resolveScopeSessionKey } from "@/features/chat/chatScope";
-import { getPromptCatalog } from "@/prompts/index";
+import type { getPromptCatalog } from "@/prompts/index";
 import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
 import type { ChatState } from "./chatStoreTypes";
 import type {
@@ -125,14 +125,11 @@ import type {
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
-import { cliApi, codexAppApi } from "@/features/chat/lazyRuntimeApi";
-import {
-  createChatTurnLifecycle,
-  withChatTurnAdmission,
-} from "./chatTurnLifecycle";
+import type { cliApi, codexAppApi } from "@/features/chat/lazyRuntimeApi";
+import { createChatTurnLifecycle } from "./chatTurnLifecycle";
 import type { CaptureCurrentChatInputSubmission } from "@/lib/tauri";
 
-interface ChatTurnStoreActionCompositionPorts extends ChatTurnStorePorts {
+export interface ChatTurnStoreActionCompositionPorts extends ChatTurnStorePorts {
   prepareChatTurn: (input: ChatTurnPreflightInput) => ChatTurnPreflightDecision;
   turnRuntime: ChatTurnRuntime;
   userQuestionRuntime: ChatUserQuestionRuntime;
@@ -167,7 +164,7 @@ interface ChatTurnStoreActionDependencies {
   i18next: typeof i18next;
 }
 
-function createChatTurnStoreActions(
+export function createChatTurnStoreActions(
   ports: ChatTurnStoreActionCompositionPorts & ChatTurnStoreActionDependencies,
 ): Pick<ChatState, "sendMessage" | "stopGeneration"> {
   const {
@@ -2363,43 +2360,5 @@ function createChatTurnStoreActions(
     },
 
     stopGeneration: turnLifecycle.stopGeneration,
-  };
-}
-
-export function createConfiguredChatTurnStoreActions(
-  ports: ChatTurnStoreActionCompositionPorts,
-): Pick<ChatState, "sendMessage" | "stopGeneration"> {
-  const actions = createChatTurnStoreActions({
-    ...ports,
-    chatApi,
-    cliApi,
-    codexAppApi,
-    useAiSettingsStore,
-    executeTool,
-    executeReadOnlyTool,
-    recordAiUsage,
-    getTreeProjectId,
-    getLoadedProjectId,
-    getCurrentProjectId,
-    isCapturedWorkspaceCurrent,
-    isTurnSendConditionUnchanged,
-    blockIfPolicyOff,
-    isAiFeatureBlockedByPolicy,
-    blockIfUnlicensed,
-    isWriteRestrictedByLicense,
-    createSessionForCurrentRuntime,
-    fetchRequiredProjectContext,
-    resolveModelForPath,
-    resolveRolePathConfig,
-    getChatApiVariant,
-    getPromptCatalog,
-    debugLog,
-    errorDetail,
-    toast,
-    i18next,
-  });
-  return {
-    ...actions,
-    sendMessage: withChatTurnAdmission(actions.sendMessage, ports.turnRuntime),
   };
 }

@@ -16,7 +16,7 @@ export {
 export { createChatSessionStoreActions } from "./chatSessionStoreActions";
 export { createChatTurnRuntime } from "./chatTurnRuntime";
 export { createChatTurnPreflight } from "./chatTurnPreflight";
-export { createConfiguredChatTurnStoreActions } from "./chatTurnStoreActions";
+export { createConfiguredChatTurnStoreActions } from "./chatTurnStoreComposition";
 export {
   createChatUserQuestionRuntime,
   createChatUserQuestionStoreActions,

@@ -14023,10 +14023,10 @@ describe("DA-2 profile activation contract (DR-DA2-9, DR-DA2-16)", () => {
     ).toEqual([]);
     // In the whole contract, the Main-only names appear only as optional
     // members of NapiBackendLike (`name?(`), never as a use.
-    // Omit the shared wire's import path from the whole-source name scan.
+    // 共有 wire の import パスを Native メソッド名の検査から除く。
     const uses = [
       ...source
-        .replace(/from "\.\/agentRunLifecycleWire\.js";/u, "")
+        .replace(/from "\.\/agentRun(?:Lifecycle|Resume)Wire\.js";/gu, "")
         .matchAll(new RegExp(`\\b(?:${MAIN_ONLY})\\b(?!\\?\\()`, "g")),
     ].map((match) => match[0]);
     expect(uses).toEqual([]);
@@ -14083,12 +14083,16 @@ describe("main-only AgentRun N-API (DR-A3-19)", () => {
     ].map((match) => match[1]);
     expect(registeredNames.sort()).toEqual(nativeNames.sort());
 
-    expect(
-      [
-        ...Object.keys(NAPI_COMMANDS),
-        ...SHELL_COMMAND_NAMES.filter((name) => name !== "agent_run_notify"),
-      ].filter((name) => /^agent(?:_run_|Run[A-Z])/u.test(name)),
-    ).toEqual([]);
+    const isAgentRunCommand = (name: string) =>
+      /^agent(?:_run_|Run[A-Z])/u.test(name);
+    expect(Object.keys(NAPI_COMMANDS).filter(isAgentRunCommand)).toEqual([]);
+    expect(SHELL_COMMAND_NAMES.filter(isAgentRunCommand).sort()).toEqual([
+      "agent_run_close_after_preserve",
+      "agent_run_interrupted_content",
+      "agent_run_interrupted_status",
+      "agent_run_notify",
+      "agent_run_resume",
+    ]);
   });
 });
 
@@ -14125,6 +14129,23 @@ describe("agent_run_notify shell contract", () => {
       error: expect.stringContaining("IPC_UNIMPLEMENTED"),
     });
   });
+});
+
+it.each([
+  "agent_run_interrupted_status",
+  "agent_run_interrupted_content",
+  "agent_run_close_after_preserve",
+  "agent_run_resume",
+] as const)("%s を Native なしで shell に渡す", async (command) => {
+  const request = { projectId: "project" };
+  const handler = vi.fn(async () => ({ status: "not_recording" }) as const);
+  await expect(
+    dispatchInvoke(command, request, {
+      backend: null,
+      shell: { [command]: handler },
+    }),
+  ).resolves.toEqual({ ok: true, value: { status: "not_recording" } });
+  expect(handler).toHaveBeenCalledExactlyOnceWith(request);
 });
 
 describe("model-capability snapshot contract (PR-C2, Q17)", () => {
