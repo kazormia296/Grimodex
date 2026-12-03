@@ -66,6 +66,7 @@ interface StartInput extends RunBinding {
   /** Main marks only turns admitted to the Mastra memory route. */
   mastraMemoryTurn?: boolean;
   userMessageId: string;
+  userMessage?: string;
   assistantMessageId: string;
   providerId: string;
   modelId: string;
@@ -1057,7 +1058,14 @@ export function createAgentRunRecorder({
         endpointHash: input.endpointHash,
         supersede: input.supersede,
       };
-      const startFingerprint = JSON.stringify(fields);
+      const startFingerprint = JSON.stringify({
+        ...fields,
+        // JSON 化してからハッシュ化し、単独のサロゲートも置換文字と区別する。
+        userMessage:
+          input.userMessage === undefined
+            ? undefined
+            : sha256Hex(JSON.stringify(input.userMessage)),
+      });
       const key = operationKey(input);
       let operation = scope.operations.get(key);
       if (!operation) {

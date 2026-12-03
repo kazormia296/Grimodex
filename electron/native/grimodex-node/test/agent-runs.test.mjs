@@ -186,6 +186,47 @@ test("a queued AgentRun cannot attach its operation to a replacement workspace",
   );
 });
 
+test("AgentRun の初期チェックポイントを検証して開始と同時に保存する", async (t) => {
+  const backend = await openWorkspace(t);
+  const marker = "エラーに出さないチェックポイント本文";
+  const checkpoint = { body: marker };
+  const digest = "fixture-checkpoint-digest";
+  for (const initialCheckpoint of [
+    marker,
+    null,
+    [checkpoint, digest],
+    { checkpoint },
+    { checkpoint, digest, unexpected: true },
+    { checkpoint: marker, digest },
+  ]) {
+    await assert.rejects(
+      backend.agentRunStart({ ...startPayload, initialCheckpoint }),
+      (error) => {
+        assert.match(error.message, /AGENT_RUN_CHECKPOINT_INVALID/);
+        assert.equal(error.message.includes(marker), false);
+        assert.equal(error.message.includes(digest), false);
+        return true;
+      },
+    );
+  }
+  assert.equal(JSON.parse(await backend.agentRunGetStatus({ runId })), null);
+  assert.deepEqual(
+    JSON.parse(await backend.agentRunStart({
+      ...startPayload,
+      initialCheckpoint: { checkpoint, digest },
+    })),
+    runState(0, "running"),
+  );
+  assert.deepEqual(JSON.parse(await backend.agentRunReadResumeState({ runId })), {
+    ...runState(0, "running"),
+    ownedByCaller: true,
+    checkpointStep: 1,
+    checkpointDigest: digest,
+    checkpoint,
+    ledger: [],
+  });
+});
+
 test("AgentRun の概要と再開状態を Native owner で読む", async (t) => {
   const root = tempRoot();
   const backend = await openWorkspace(t, root);

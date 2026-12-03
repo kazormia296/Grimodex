@@ -13223,6 +13223,113 @@ mod tests {
         .expect("the restored phase must update without a feed discontinuity");
     }
 
+    /// 項目を renderer 経由で削除する（phase を持つ項目の削除が台帳の連続性で拒否されないことの確認用）。
+    fn delete_entry_through_the_renderer(
+        db: &Database,
+        project_id: &str,
+        entry_id: &str,
+        request: &str,
+    ) -> anyhow::Result<Value> {
+        let mut context = renderer_agent_context(request, &format!("{request}-event"));
+        context.canonical_payload = Some(json!({ "name": "Root", "type": "character" }));
+        renderer_codex_delete_impl(
+            db,
+            AgentCodexDeletePayload {
+                project_id: project_id.to_string(),
+                session_id: format!("{request}-session"),
+                surface: Some("manual".to_string()),
+                entry_id: entry_id.to_string(),
+                base_version: 1,
+            },
+            context,
+        )
+    }
+
+    /// 詳細定義の削除が phase の値を cascade で消した後でも、その phase を持つ項目を削除できること。
+    /// 削除の before は phase の live の写しで、台帳に残る前の after と食い違えば
+    /// NARRATIVE_CHANGE_FEED_DISCONTINUITY で拒否される。
+    #[test]
+    fn entry_with_a_phase_deletes_after_its_detail_definition_was_deleted() {
+        use crate::codex_writes::agent_codex_mutate_impl;
+        let db = test_db();
+        let project_id = insert_project(&db);
+        tracked_codex_create(&db, &project_id, "cascade-def-root", "Root", 4);
+        grant_agent_codex_authority(&db, &project_id, "cascade-def-root");
+        seed_hidden_writer_phase_with_value(
+            &db,
+            &project_id,
+            "cascade-def-root",
+            "cascade-def-phase",
+        );
+        agent_codex_mutate_impl(
+            &db,
+            writer_phase_mutation(
+                &project_id,
+                "detail.definition.delete",
+                "cascade-def-delete",
+                "cascade-def-phase",
+                json!({ "definitionId": "cascade-def-phase-definition" }),
+            ),
+        )
+        .expect("delete the detail definition");
+        delete_entry_through_the_renderer(
+            &db,
+            &project_id,
+            "cascade-def-root",
+            "cascade-def-entry",
+        )
+        .expect("the entry must delete after its phase lost a value");
+    }
+
+    /// シーンの削除が phase の anchor を NULL にした後でも、その phase を持つ項目を削除できること。
+    #[test]
+    fn entry_with_a_phase_deletes_after_its_anchor_scene_was_deleted() {
+        use crate::codex_writes::agent_codex_mutate_impl;
+        let db = test_db();
+        let project_id = insert_project(&db);
+        tracked_codex_create(&db, &project_id, "cascade-scene-root", "Root", 4);
+        grant_agent_codex_authority(&db, &project_id, "cascade-scene-root");
+        let scene_id = insert_scene(&db, &project_id);
+        agent_codex_mutate_impl(
+            &db,
+            writer_phase_mutation(
+                &project_id,
+                "phase.create",
+                "cascade-scene-create",
+                "cascade-scene-phase",
+                json!({
+                    "entryId": "cascade-scene-root",
+                    "anchorNodeId": scene_id,
+                    "label": "Anchored",
+                    "detailOverrides": [],
+                }),
+            ),
+        )
+        .expect("create the anchored phase");
+        crate::domain_writes::tree_node_delete(
+            &db,
+            crate::domain_writes::TreeNodeDeletePayload {
+                project_id: project_id.clone(),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                session_id: "cascade-scene-session".to_string(),
+                event_uid: uuid::Uuid::new_v4().to_string(),
+                origin: NarrativeChangeOrigin::Human,
+                original_transaction_id: None,
+                undo_journal_id: None,
+                node_id: scene_id,
+                canonical_payload: None,
+            },
+        )
+        .expect("delete the anchor scene");
+        delete_entry_through_the_renderer(
+            &db,
+            &project_id,
+            "cascade-scene-root",
+            "cascade-scene-entry",
+        )
+        .expect("the entry must delete after its phase lost its anchor");
+    }
+
     #[test]
     fn renderer_codex_update_invalidates_linked_foreshadows_atomically_in_id_order() {
         let db = test_db();

@@ -25,11 +25,8 @@ import {
   isNir1LocalGenerationCommand,
   toErrorString,
 } from "../shared/ipcContract.js";
-import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
-import {
-  notifyAgentRun,
-  type AgentRunLifecycle,
-} from "./agentRunLifecycleRoute.js";
+import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
+import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import {
   createAgentRunSwitchCoordinator,
   type AgentRunSwitchHandle,
@@ -57,7 +54,6 @@ import {
 } from "./shellCommands.js";
 import {
   focusPanelWindow,
-  getWindow,
   hasPanelWindow,
   openPanelWindow,
 } from "./windows.js";
@@ -2116,34 +2112,14 @@ export function registerIpcRouter(
         // the same reason, nothing of the invoke is reached while it is closed.
         const mastraAgentTurnRefusal = mastraAgentTurn.gateRefusal(cmd);
         if (mastraAgentTurnRefusal) return mastraAgentTurnRefusal;
-        if (cmd === AGENT_RUN_NOTIFY_COMMAND) {
-          // Keep the original payload for the exact-key parser. The sender
-          // and its identity are read only if lifecycle recording is wired.
-          const shell: ShellCommandHandlers = {
-            [AGENT_RUN_NOTIFY_COMMAND]: (raw) =>
-              notifyAgentRun(
-                raw,
-                legacyRunRecording.enabled
-                  ? legacyRunRecording.lifecycle
-                  : undefined,
-                () => {
-                  const { sender } = event;
-                  return {
-                    sender,
-                    win: getWindow("main") ?? null,
-                    callerIdentity: profileEgress?.issueCallerIdentity(
-                      sender.id,
-                    ),
-                  };
-                },
-                profileEgress,
-              ),
-          };
-          return dispatchInvoke(cmd, args as CommandArgs, {
-            backend: null,
-            shell,
-          });
-        }
+        const agentRunInvoke = dispatchAgentRunInvoke(
+          cmd,
+          args,
+          event,
+          legacyRunRecording,
+          profileEgress,
+        );
+        if (agentRunInvoke) return agentRunInvoke;
         if (
           cmd === "capture_current_chat_input" &&
           event.sender.isDestroyed()

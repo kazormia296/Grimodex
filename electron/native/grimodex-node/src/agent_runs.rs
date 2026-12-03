@@ -187,6 +187,44 @@ impl StartPayload {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InitialCheckpointPayload {
+    checkpoint: Value,
+    digest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(try_from = "Value")]
+struct StartWithCheckpointPayload {
+    run: StartPayload,
+    initial_checkpoint: Option<InitialCheckpointPayload>,
+}
+
+impl TryFrom<Value> for StartWithCheckpointPayload {
+    type Error = anyhow::Error;
+
+    fn try_from(mut payload: Value) -> anyhow::Result<Self> {
+        let initial_checkpoint = payload
+            .as_object_mut()
+            .and_then(|object| object.remove("initialCheckpoint"));
+        let run = serde_json::from_value(payload)?;
+        let initial_checkpoint = initial_checkpoint
+            .map(|value| {
+                match value {
+                    Value::Object(_) => serde_json::from_value(value).ok(),
+                    _ => None,
+                }
+                .context("AGENT_RUN_CHECKPOINT_INVALID")
+            })
+            .transpose()?;
+        Ok(Self {
+            run,
+            initial_checkpoint,
+        })
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SupersedingPayload {
     old_run_id: String,
@@ -715,9 +753,23 @@ impl Backend {
 
     #[napi(ts_return_type = "Promise<string>")]
     pub fn agent_run_start(&self, env: Env, payload: Value) -> Result<JsObject> {
-        self.agent_run_operation(env, payload, |db, owner, input: StartPayload| {
-            db_runs::start_run(db, &input.with_owner(&owner.id)).map(RunStateWire::from)
-        })
+        self.agent_run_operation(
+            env,
+            payload,
+            |db, owner, input: StartWithCheckpointPayload| {
+                let run = input.run.with_owner(&owner.id);
+                match input.initial_checkpoint {
+                    Some(initial) => db_runs::start_run_with_checkpoint(
+                        db,
+                        &run,
+                        &initial.checkpoint,
+                        &initial.digest,
+                    ),
+                    None => db_runs::start_run(db, &run),
+                }
+                .map(RunStateWire::from)
+            },
+        )
     }
 
     #[napi(ts_return_type = "Promise<string>")]
