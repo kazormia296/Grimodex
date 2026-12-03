@@ -730,7 +730,7 @@ pub async fn polar_activate_at(
 fn reject_polar_redirect(status: reqwest::StatusCode) -> anyhow::Result<u16> {
     anyhow::ensure!(
         !status.is_redirection(),
-        "HTTP {status}: ライセンスの接続先が別の場所への転送を返しました。接続先の URL を転送先に設定し直す必要があります"
+        "HTTP {status}: ライセンスの接続先が別の場所への転送を返したため、通信を中止しました（転送先には何も送っていません）"
     );
     Ok(status.as_u16())
 }

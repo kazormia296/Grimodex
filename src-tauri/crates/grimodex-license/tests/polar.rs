@@ -130,13 +130,15 @@ mod polar_tests {
         let base = initial.uri();
         let errors = [
             polar_activate_at(&base, ORG, KEY).await.err(),
-            polar_validate_at(&base, ORG, "benefit-v1", KEY, ACT).await.err(),
+            polar_validate_at(&base, ORG, "benefit-v1", KEY, ACT)
+                .await
+                .err(),
             polar_deactivate_at(&base, ORG, KEY, ACT).await.err(),
         ];
         for error in errors {
             let message = error.expect("redirect must fail").to_string();
             assert!(message.contains("HTTP 307"), "{message}");
-            assert!(message.contains("転送先に設定し直"), "{message}");
+            assert!(message.contains("通信を中止しました"), "{message}");
             assert!(!message.contains("test-query"), "{message}");
         }
         assert!(destination.received_requests().await.unwrap().is_empty());

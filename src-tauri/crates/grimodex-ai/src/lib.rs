@@ -37,7 +37,7 @@ impl std::fmt::Display for RedirectResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "HTTP {}: the endpoint returned a redirect. Update the endpoint URL to the redirect destination",
+            "HTTP {}: the endpoint returned a redirect, so the request was stopped and nothing was sent to the redirect destination. If you set this endpoint URL yourself, check that it is correct",
             self.0
         )
     }
@@ -8414,13 +8414,7 @@ mod tests {
             if let Some(header) = expected_header {
                 assert!(request.to_ascii_lowercase().contains(header), "{request}");
             }
-            write_test_http_response(
-                &mut stream,
-                &status,
-                &[("Location", &location)],
-                "",
-            )
-            .await
+            write_test_http_response(&mut stream, &status, &[("Location", &location)], "").await
         };
 
         let (result, served) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -8431,7 +8425,9 @@ mod tests {
         let error = result.expect_err("redirect must fail");
         assert!(error.to_string().contains(&expected_status), "{error}");
         assert!(
-            error.to_string().contains("Update the endpoint URL"),
+            error
+                .to_string()
+                .contains("nothing was sent to the redirect destination"),
             "{error}"
         );
         let target = if same_origin { &listener } else { &destination };
@@ -8543,85 +8539,101 @@ mod tests {
             ("ollama_models", "GET /api/tags ", None),
             ("ollama_metadata", "GET /api/ps ", None),
         ] {
-            check_redirect("307 Temporary Redirect", false, request, header, |base| async move {
-                let compatible_url = format!("{base}/v1");
-                let mut settings = AiSettings {
-                    provider: match route {
-                        "anthropic" => AiProvider::Anthropic,
-                        "ollama" | "ollama_models" => AiProvider::Ollama,
-                        _ => AiProvider::OpenaiCompatible,
-                    },
-                    ollama_endpoint: base.clone(),
-                    ..Default::default()
-                };
-                settings.openai_compatible.base_url = compatible_url.clone();
-                if route == "post_effect_responses" {
-                    settings.openai_compatible_endpoints.push(OpenaiCompatibleEndpoint {
-                        id: "test".into(),
-                        base_url: compatible_url.clone(),
-                        api_variant: Some("responses".into()),
+            check_redirect(
+                "307 Temporary Redirect",
+                false,
+                request,
+                header,
+                |base| async move {
+                    let compatible_url = format!("{base}/v1");
+                    let mut settings = AiSettings {
+                        provider: match route {
+                            "anthropic" => AiProvider::Anthropic,
+                            "ollama" | "ollama_models" => AiProvider::Ollama,
+                            _ => AiProvider::OpenaiCompatible,
+                        },
+                        ollama_endpoint: base.clone(),
                         ..Default::default()
-                    });
-                    settings.active_openai_compatible_endpoint_id = Some("test".into());
-                }
-                let mut params = anthropic_audit_test_params(&settings, "test-model");
-                params.provider = &settings.provider;
-                params.api_key = "test-key";
-                let messages = [("user", "test author content")];
-                let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                match route {
-                    "chat" | "ollama" => send_chat(&params, &messages).await.map(|_| ()),
-                    "anthropic" => {
-                        // Anthropic’s production URL is fixed. Repoint its real request
-                        // to loopback before calling the normal Anthropic sender.
-                        let client = ai_http_client()?;
-                        let body = build_anthropic_chat_body(&params, &messages, false);
-                        let mut request = anthropic_request(&client, &params, &body).build()?;
-                        *request.url_mut() = format!("{compatible_url}/messages").parse()?;
-                        anthropic_send(reqwest::RequestBuilder::from_parts(client, request), None)
+                    };
+                    settings.openai_compatible.base_url = compatible_url.clone();
+                    if route == "post_effect_responses" {
+                        settings
+                            .openai_compatible_endpoints
+                            .push(OpenaiCompatibleEndpoint {
+                                id: "test".into(),
+                                base_url: compatible_url.clone(),
+                                api_variant: Some("responses".into()),
+                                ..Default::default()
+                            });
+                        settings.active_openai_compatible_endpoint_id = Some("test".into());
+                    }
+                    let mut params = anthropic_audit_test_params(&settings, "test-model");
+                    params.provider = &settings.provider;
+                    params.api_key = "test-key";
+                    let messages = [("user", "test author content")];
+                    let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    match route {
+                        "chat" | "ollama" => send_chat(&params, &messages).await.map(|_| ()),
+                        "anthropic" => {
+                            // Anthropic’s production URL is fixed. Repoint its real request
+                            // to loopback before calling the normal Anthropic sender.
+                            let client = ai_http_client()?;
+                            let body = build_anthropic_chat_body(&params, &messages, false);
+                            let mut request = anthropic_request(&client, &params, &body).build()?;
+                            *request.url_mut() = format!("{compatible_url}/messages").parse()?;
+                            anthropic_send(
+                                reqwest::RequestBuilder::from_parts(client, request),
+                                None,
+                            )
                             .await
                             .map(|_| ())
-                    }
-                    "stream" | "responses_stream" => {
-                        if route == "responses_stream" {
-                            params.api_variant = Some("responses".to_string());
                         }
-                        send_chat_stream(&params, &messages, abort, &RedirectTestEmitter, "chat").await
-                    }
-                    "responses" => ai_responses::send(&params, &messages).await.map(|_| ()),
-                    "agent" | "responses_agent" => {
-                        if route == "responses_agent" {
-                            params.api_variant = Some("responses".to_string());
+                        "stream" | "responses_stream" => {
+                            if route == "responses_stream" {
+                                params.api_variant = Some("responses".to_string());
+                            }
+                            send_chat_stream(
+                                &params,
+                                &messages,
+                                abort,
+                                &RedirectTestEmitter,
+                                "chat",
+                            )
+                            .await
                         }
-                        send_chat_with_tools(&params, &[], &[]).await.map(|_| ())
-                    }
-                    "connection" => test_connection(
-                        &settings.provider,
-                        params.model,
-                        params.api_key,
-                        params.endpoints,
-                        None,
-                    )
-                    .await
-                    .map(|_| ()),
-                    "models" | "ollama_models" => fetch_models_for(
-                        &settings.provider,
-                        params.api_key,
-                        params.endpoints,
-                        None,
-                    )
-                    .await
-                    .map(|_| ()),
-                    "ollama_metadata" => enrich_ollama_models(
-                        &ai_http_client()?,
-                        &base,
-                        &serde_json::json!({ "models": [] }),
-                        None,
-                    )
-                    .await
-                    .map(|_| ()),
-                    "post_effect" | "post_effect_responses" => {
-                        call_post_effect_api(
+                        "responses" => ai_responses::send(&params, &messages).await.map(|_| ()),
+                        "agent" | "responses_agent" => {
+                            if route == "responses_agent" {
+                                params.api_variant = Some("responses".to_string());
+                            }
+                            send_chat_with_tools(&params, &[], &[]).await.map(|_| ())
+                        }
+                        "connection" => test_connection(
+                            &settings.provider,
+                            params.model,
+                            params.api_key,
+                            params.endpoints,
+                            None,
+                        )
+                        .await
+                        .map(|_| ()),
+                        "models" | "ollama_models" => fetch_models_for(
+                            &settings.provider,
+                            params.api_key,
+                            params.endpoints,
+                            None,
+                        )
+                        .await
+                        .map(|_| ()),
+                        "ollama_metadata" => enrich_ollama_models(
+                            &ai_http_client()?,
+                            &base,
+                            &serde_json::json!({ "models": [] }),
+                            None,
+                        )
+                        .await
+                        .map(|_| ()),
+                        "post_effect" | "post_effect_responses" => call_post_effect_api(
                             &settings,
                             params.api_key,
                             "test system prompt",
@@ -8629,11 +8641,11 @@ mod tests {
                             "test author content",
                         )
                         .await
-                        .map(|_| ())
+                        .map(|_| ()),
+                        _ => unreachable!(),
                     }
-                    _ => unreachable!(),
-                }
-            })
+                },
+            )
             .await?;
         }
         Ok(())
@@ -9219,7 +9231,8 @@ mod tests {
         let url = format!("http://{}/v1/models", listener.local_addr()?);
         drop(listener);
         let models =
-            super::anthropic_models_or_fallback(&super::anthropic_models_client()?, &url, "k").await?;
+            super::anthropic_models_or_fallback(&super::anthropic_models_client()?, &url, "k")
+                .await?;
         assert_eq!(models.len(), super::anthropic_fallback_models().len());
         Ok(())
     }
