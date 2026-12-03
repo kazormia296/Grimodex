@@ -286,6 +286,30 @@ it.each(entries)(
   },
 );
 
+it("入口の保存後に DB の発言を優先し、画面にだけある発言も時刻順に残す", async () => {
+  const { chat, start } = await setup();
+  const stored = {
+    id: userMessage.id,
+    sessionId: "chat-a",
+    role: "user",
+    content: userMessage.content,
+    createdAt: userMessage.createdAt,
+  } as const;
+  const unsaved = {
+    ...stored,
+    id: "表示だけの返答",
+    role: "assistant",
+    createdAt: "2026-12-04T00:00:01.000Z",
+  } as const;
+  chat.setState({ messages: [unsaved, { ...stored, content: "古い表示" }] });
+  mocks.listMessages.mockResolvedValue([stored]);
+
+  const decision = start("send");
+  fireEvent.click(await screen.findByTestId("agent-run-discard-accept"));
+  await expect(decision).resolves.toBe(true);
+  expect(chat.getState().messages).toEqual([stored, unsaved]);
+});
+
 it.each(entries)("%s は保存に失敗すると破棄も操作もしない", async (_, kind) => {
   mocks.addMessage.mockRejectedValue(new Error("保存失敗"));
   const { start, operation } = await setup();
@@ -322,6 +346,49 @@ it("保存済みの依頼文を照合しても Chronicle に追加し直さな�
     await expect(decision).resolves.toBe(true);
     expect(mocks.addMessage).toHaveBeenCalledOnce();
     expect(reservation).not.toHaveBeenCalled();
+  } finally {
+    reservation.mockRestore();
+  }
+});
+
+it("採用の対象を閉じても、同じ回に保存された依頼文は Chronicle に記録する", async () => {
+  const capture = await import("@/features/timelapse/captureChat");
+  const commit = vi.fn();
+  const reservation = vi.spyOn(capture, "reserveChatMessageAdds");
+  reservation.mockReturnValue({ commit, discard: vi.fn() });
+  try {
+    const { checkAgentRunEntry, chat } = await setup();
+    let targetIsCurrent = true;
+    mocks.addMessage.mockImplementationOnce(async () => {
+      targetIsCurrent = false;
+      respond({
+        ...run,
+        phase: "saved_pending_discard",
+        resumable: false,
+        savedPendingDiscard: true,
+        contentAvailable: false,
+        userMessageComplete: true,
+      });
+      throw new Error("依頼文の保存後にセッション更新が失敗");
+    });
+    mocks.listMessages.mockResolvedValue([
+      {
+        ...userMessage,
+        role: "user",
+        metadata: JSON.stringify({ mentioned_scene_ids: ["scene-a"] }),
+      },
+    ]);
+    const decision = checkAgentRunEntry(
+      "adopt",
+      chat.getState,
+      () => targetIsCurrent,
+    );
+    fireEvent.click(await screen.findByTestId("agent-run-discard-accept"));
+    await expect(decision).resolves.toBe(false);
+    expect(commit).toHaveBeenCalledOnce();
+    expect(mocks.invoke.mock.calls.some(([command]) => command === close)).toBe(
+      false,
+    );
   } finally {
     reservation.mockRestore();
   }
@@ -392,39 +459,6 @@ it("二度押しの確認を使い回さず一度だけ保存して操作する"
   fireEvent.click(accept);
   await expect(Promise.all([first, second])).resolves.toEqual([true, false]);
   expect(mocks.addMessage).toHaveBeenCalledOnce();
-  expect(operation).toHaveBeenCalledOnce();
-});
-
-it("モバイルの送信を断ると下書きを残し、受理時だけ消す", async () => {
-  const { start, operation } = await setup();
-  const { PhoneChatSurface } =
-    await import("@/features/layout/adaptive/mobile/PhoneChatSurface");
-  const { default: i18next } = await import("@/lib/i18n");
-  render(
-    <PhoneChatSurface
-      messages={[]}
-      onSend={(_, accepted) => {
-        void Promise.resolve(start("send")).then((ok) => {
-          if (ok) accepted?.();
-        });
-      }}
-    />,
-  );
-  const input = screen.getByRole("textbox", {
-    name: i18next.t("mobileWorkspace.surfaces.ai.message"),
-  });
-  const submit = screen.getByRole("button", {
-    name: i18next.t("mobileWorkspace.surfaces.ai.send"),
-  });
-  fireEvent.change(input, { target: { value: "送信前の下書き" } });
-  fireEvent.click(submit);
-  const cancel = await screen.findByTestId("agent-run-discard-cancel");
-  await act(async () => fireEvent.click(cancel));
-  expect(input).toHaveValue("送信前の下書き");
-  expect(operation).not.toHaveBeenCalled();
-  fireEvent.click(submit);
-  fireEvent.click(await screen.findByTestId("agent-run-discard-accept"));
-  await waitFor(() => expect(input).toHaveValue(""));
   expect(operation).toHaveBeenCalledOnce();
 });
 

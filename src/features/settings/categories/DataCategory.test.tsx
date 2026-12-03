@@ -148,6 +148,29 @@ describe("DataCategory Chat history lifecycle admission", () => {
     await waitFor(() => expect(button).toBeEnabled());
   });
 
+  it.each(["unavailable", "error"])(
+    "全チャット履歴の削除は状態を確かめられない場合も注記する（%s）",
+    async (status) => {
+      interruption.enabled = true;
+      interruption.read.mockResolvedValue(status);
+      publishCurrentProjectId("project-1");
+      setCurrentWorkspaceIdentity({ path: "/workspace", openRevision: 1 });
+      render(<DataCategory />);
+      const button = screen.getByTestId("clear-chat-history-button");
+      fireEvent.click(button);
+      await waitFor(() =>
+        expect(button).toHaveTextContent(
+          "settings.data.clearChatConfirm 中断した実行がある場合は、それも残しません。",
+        ),
+      );
+      expect(chatMock.clearProjectChatHistory).not.toHaveBeenCalled();
+      await act(async () => fireEvent.click(button));
+      expect(chatMock.clearProjectChatHistory).toHaveBeenCalledExactlyOnceWith(
+        "project-1",
+      );
+    },
+  );
+
   it.each([false, true])(
     "全チャット履歴削除の確認後にプロジェクトが変わった場合は中止する（切替=%s）",
     async (switchProject) => {

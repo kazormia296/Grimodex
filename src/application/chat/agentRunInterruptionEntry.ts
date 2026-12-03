@@ -37,17 +37,20 @@ export function captureAgentRunEntryAuthority(get: () => ChatState) {
   const workspace = getCurrentWorkspaceIdentity();
   const projectId = getLoadedProjectId();
   const sessionId = state.activeSessionId;
+  const isConversationCurrent = () =>
+    getLoadedProjectId() === projectId &&
+    (workspace
+      ? isCurrentWorkspaceIdentity(workspace)
+      : getCurrentWorkspaceIdentity() === null) &&
+    isSessionMutationAuthorityCurrent(authority, get()) &&
+    sessionId === get().activeSessionId;
   return {
     projectId,
     workspace,
     sessionId,
+    isConversationCurrent,
     isCurrent: () =>
-      getLoadedProjectId() === projectId &&
-      (workspace
-        ? isCurrentWorkspaceIdentity(workspace)
-        : getCurrentWorkspaceIdentity() === null) &&
-      isSessionMutationAuthorityCurrent(authority, get()) &&
-      sessionId === get().activeSessionId &&
+      isConversationCurrent() &&
       canScheduleQuiescenceMutation() &&
       !isTreeNavigationLeaseActive() &&
       !isChatSceneTransitionBlocked() &&

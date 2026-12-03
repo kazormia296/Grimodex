@@ -112,36 +112,44 @@ export function observeInterruptedRuns({
         isCurrentWorkspaceIdentity(selection.workspace) &&
         getLoadedProjectId() === selection.request.projectId &&
         get().activeSessionId === selection.request.chatSessionId &&
-        !get().isLoadingMessages &&
-        (targetIsCurrent?.() ?? true);
+        !get().isLoadingMessages;
       let stopped = false;
-      const matchesRun = () => {
+      const getCurrentRun = () => {
+        if (
+          stopped ||
+          !isCurrent() ||
+          !canScheduleQuiescenceMutation() ||
+          get().isStreaming ||
+          turnRuntime.coordinator.current() ||
+          turnRuntime.hasPendingCompletedTurnPersistence({
+            kind: "session-id",
+            sessionId: selection.request.chatSessionId,
+          }) ||
+          isWriteRestrictedByLicense()
+        )
+          return;
+
         const current = useAgentRunInterruptionStore
           .getState()
           .byConversation.get(selection.key);
-        return (
+        if (
           typeof current === "object" &&
-          current.phase === run.phase &&
-          current.contentAvailable === run.contentAvailable &&
           current.runId === run.runId &&
           current.version === run.version
+        )
+          return current;
+      };
+      const canWrite = () => {
+        const current = getCurrentRun();
+        return (
+          current?.phase === run.phase &&
+          current.contentAvailable === run.contentAvailable &&
+          (targetIsCurrent?.() ?? true) &&
+          !isChatSceneTransitionBlocked() &&
+          !isTreeNavigationLeaseActive() &&
+          !hasPendingSessionMutations()
         );
       };
-      const canWrite = () =>
-        !stopped &&
-        isCurrent() &&
-        matchesRun() &&
-        canScheduleQuiescenceMutation() &&
-        !isChatSceneTransitionBlocked() &&
-        !isTreeNavigationLeaseActive() &&
-        !hasPendingSessionMutations() &&
-        !get().isStreaming &&
-        !turnRuntime.coordinator.current() &&
-        !turnRuntime.hasPendingCompletedTurnPersistence({
-          kind: "session-id",
-          sessionId: selection.request.chatSessionId,
-        }) &&
-        !isWriteRestrictedByLicense();
       if (
         useAgentRunInterruptionStore.getState().saving ||
         run.phase === "waiting_for_recovery" ||
@@ -174,23 +182,24 @@ export function observeInterruptedRuns({
             run,
             confirmed: targetIsCurrent !== undefined,
             canWrite,
+            canConfirmSavedUser: () => getCurrentRun() !== undefined,
             refresh: refreshCurrent,
-            showMessages: (messages, saved) => {
-              if (messages) {
-                set({ messages });
-              } else if (saved.length) {
-                set((state) => {
-                  const byId = new Map(
-                    state.messages.map((message) => [message.id, message]),
-                  );
-                  for (const message of saved) byId.set(message.id, message);
-                  return {
-                    messages: [...byId.values()].sort((a, b) =>
-                      a.createdAt.localeCompare(b.createdAt),
-                    ),
-                  };
-                });
-              }
+            showMessages: (storedMessages, saved) => {
+              const persisted = storedMessages ?? saved;
+              if (!storedMessages && saved.length === 0) return;
+              const storedIds = new Set(persisted.map(({ id }) => id));
+              set(({ messages }) => ({
+                messages: [
+                  ...persisted,
+                  ...messages.filter(({ id }) => !storedIds.has(id)),
+                ].sort((left, right) =>
+                  left.createdAt < right.createdAt
+                    ? -1
+                    : left.createdAt > right.createdAt
+                      ? 1
+                      : 0,
+                ),
+              }));
             },
           });
         } catch (error) {

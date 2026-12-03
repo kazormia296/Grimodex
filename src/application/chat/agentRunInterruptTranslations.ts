@@ -26,12 +26,16 @@ const translations = {
       },
       discardFailed: "中断した実行の破棄を確認できませんでした。",
       deleteNotice: "中断した実行は残しません。",
+      // 状態を確認できない場合の文言案。
+      deleteNoticeUnverified: "中断した実行がある場合は、それも残しません。",
       resumable:
         "途中まで出ていた返答は生成し直します。AI に再送信し、費用がかかることがあります。",
       interrupted_during_save: "返答の保存中に止まりました。",
       saved_pending_discard: "内容は会話に残っています。",
       waiting_for_save_replay: "停止した回は会話への保存を待っています。",
       retrySave: "保存をやり直す",
+      adoptConversationChanged:
+        "比較を始めた会話が変わったため、採用できません。もとの会話を開いてください。",
       savingStoppedTurn: "停止した回を保存しています…",
       saveReplayFailed: "停止した回の保存を確認できませんでした。",
       saveReplayProfileRestricted:
@@ -92,6 +96,7 @@ const translations = {
       discardFailed:
         "Could not confirm that the interrupted run was discarded.",
       deleteNotice: "The interrupted run will also be deleted.",
+      deleteNoticeUnverified: "Any interrupted runs will also be deleted.",
       resumable:
         "The partial response will be regenerated. Your request will be sent to the AI again and may incur a charge.",
       interrupted_during_save: "Saving the response was interrupted.",
@@ -99,6 +104,8 @@ const translations = {
       waiting_for_save_replay:
         "The stopped turn is waiting to be saved to the conversation.",
       retrySave: "Retry saving",
+      adoptConversationChanged:
+        "The conversation changed. Open the original conversation to adopt this response.",
       savingStoppedTurn: "Saving the stopped turn…",
       saveReplayFailed: "Could not confirm that the stopped turn was saved.",
       saveReplayProfileRestricted:

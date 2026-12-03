@@ -17,6 +17,7 @@ export async function preserveInterruptedRun(input: {
   run: AgentRunInterruptedStatus;
   confirmed: boolean;
   canWrite: () => boolean;
+  canConfirmSavedUser: () => boolean;
   refresh: () => Promise<
     AgentRunInterruptedStatus | "none" | "unknown" | undefined
   >;
@@ -25,7 +26,15 @@ export async function preserveInterruptedRun(input: {
     saved: ChatMessage[],
   ) => void;
 }): Promise<boolean> {
-  const { request, run, confirmed, canWrite, refresh, showMessages } = input;
+  const {
+    request,
+    run,
+    confirmed,
+    canWrite,
+    canConfirmSavedUser,
+    refresh,
+    showMessages,
+  } = input;
   const sessionId = request.chatSessionId;
   const replay = run.phase === "waiting_for_save_replay";
   const saved: ChatMessage[] = [];
@@ -139,7 +148,7 @@ export async function preserveInterruptedRun(input: {
       // INSERT 後のセッション更新だけが失敗した場合も、確定した依頼文は記録する。
       if (
         pendingUser &&
-        canWrite() &&
+        canConfirmSavedUser() &&
         typeof status === "object" &&
         status.runId === run.runId &&
         status.version === run.version &&
@@ -147,7 +156,7 @@ export async function preserveInterruptedRun(input: {
         (await listMessages(sessionId).catch(() => undefined))?.some(
           pendingUser.matches,
         ) &&
-        canWrite()
+        canConfirmSavedUser()
       ) {
         pendingUser.event.commit();
         pendingUser = undefined;

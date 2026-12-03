@@ -122,8 +122,9 @@ export async function interruptedDeletionNote(
     // 全履歴の削除対象には、表示中のスコープ以外の会話も含まれる。
     const sessions = sessionId
       ? [{ id: sessionId }]
-      : await listSessions(projectId);
-    for (const { id } of sessions) {
+      : await listSessions(projectId).catch(() => undefined);
+    let note = sessions ? "" : "deleteNoticeUnverified";
+    for (const { id } of sessions ?? []) {
       if (!isCurrent()) return null;
       const status = await invokeAgentRunInterruptedStatus({
         projectId,
@@ -135,11 +136,16 @@ export async function interruptedDeletionNote(
         typeof status === "object" &&
         status.phase !== "waiting_for_recovery"
       ) {
-        ensureAgentRunInterruptTranslations();
-        return i18next.t("agentRunInterrupt.deleteNotice");
+        note = "deleteNotice";
+        break;
       }
+      if (typeof status !== "object" && status !== "none")
+        note = "deleteNoticeUnverified";
     }
-    return isCurrent() ? "" : null;
+    if (!isCurrent()) return null;
+    if (!note) return "";
+    ensureAgentRunInterruptTranslations();
+    return i18next.t(`agentRunInterrupt.${note}`);
   } finally {
     checkingDeletion = false;
   }

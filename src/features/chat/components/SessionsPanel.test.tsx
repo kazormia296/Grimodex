@@ -367,6 +367,16 @@ describe("SessionsPanel — snippet スコープのセッションキー伝播",
   it.each([
     ["中断あり", { phase: "resumable" }, "\n中断した実行は残しません。"],
     ["中断なし", "none", ""],
+    [
+      "状態を取得できない",
+      "unavailable",
+      "\n中断した実行がある場合は、それも残しません。",
+    ],
+    [
+      "通信に失敗した",
+      "error",
+      "\n中断した実行がある場合は、それも残しません。",
+    ],
   ])("%s の会話削除は既存の確認と削除を使う", async (_, status, note) => {
     interruption.enabled = true;
     interruption.read.mockResolvedValue(status);
@@ -379,6 +389,7 @@ describe("SessionsPanel — snippet スコープのセッションキー伝播",
       fireEvent.click(screen.getByText("common.delete"));
     };
     requestDelete();
+    await act(async () => vi.dynamicImportSettled());
     await waitFor(() =>
       expect(confirm).toHaveBeenCalledWith(`chat.sessionDeleteConfirm${note}`),
     );
