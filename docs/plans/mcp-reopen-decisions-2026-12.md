@@ -136,7 +136,7 @@ standalone の MCP server（`src-tauri/crates/grimodex-mcp`）は、`server.rs` 
 
 #### v2.0.10（公開版）との差（DR-MCP-2・問 64・問 77）
 
-基準は v2.0.10（tag の commit `772add8aa`）と、この PR の後の master。
+基準は v2.0.10（commit `eeaf8b14f`。`772add8aa` は annotated tag のオブジェクトの hash で、以前の版のこの行は取り違えていた）と、この PR の後の master。
 
 | 項目 | v2.0.10 | この PR の後 |
 |---|---|---|
@@ -168,7 +168,7 @@ standalone の MCP server（`src-tauri/crates/grimodex-mcp`）は、`server.rs` 
 - (13) `db.rs` の古い年表の書き込み関数（`chronicle_create_event` など。`#[allow(dead_code)]`、呼び手は `lib.rs` の試験だけで router から届かない）には hidden の参照検査が無い（`ensure_chronicle_codex_in_project` は存在の確認だけ）。**router に将来つなぐなら、hidden の参照検査が要る**。
 - (14) **hidden の項目に紐づく会話（別 PR ③b〔DR-MCP-11〕で除いた。版を切る前の必須だった）**：`list_chat_sessions`・`read_chat_history`・`search_project`（scope chat）は、`chat_sessions.codex_anchor_id` が hidden（不明な base を含む）の項目に紐づく会話の題名と全文を絞らず、`metadata.extractedCodex` に保存された実 id（base が hidden の項目の id を含む）も返す（v2.0.10 にもあった経路）。利用者の方針（問 62〜69：守る印は Codex の hidden だけ・hidden の項目の情報は外部 AI に渡さない）と同じ向きで、**会話の読みから除く**（`codex_anchor_id` が hidden／不明な base の会話を一覧・読み・検索から除く。`extractedCodex` の hidden の id を除く）。閉じる側だけの変更で、既存の方針の範囲と統合が判断した（2026-12-03。利用者への再確認はしない）。拒否を外した master が版を切るまでの間に外へ出ることは無いので、③の merge は先でよい。
 - (15) #1377 の点検が読み切れなかった範囲のうち、**③b の点検で読んだもの**：`grimodex_core` の foreshadow の update（`project_id`・`base_version` で WHERE。再生の照合も project と entity）・create（INSERT に `project_id`）、snippet の create（場面と抽出元の会話を作品で絞り、MCP は抽出元を渡さない。MCP に snippet の更新・削除の tool は無い）、年表の event の作成の transaction（primary・location・参加者を `BEGIN IMMEDIATE` の中で `ensure_codex_referenceable` にかけ、失敗は ROLLBACK）、`lib.rs` の 1〜100 行（`resolve_profile_paths` はパスが無い・相対・親が無いと None で全拒否）、`db/tests/` の 3 ファイル（本番の関数と本番の schema を使い、hidden の規則と矛盾する期待は無い。弱い点：`is_err()` だけの期待、`phase_hidden_fixture.rs` が親の無い Phase を `eprintln` だけで飛ばす）。**まだ読めていない範囲**：`phase_detail_hidden.rs` の seed の部分、`archived_reads.rs` の本体、fixture JSON の `expectedMcp`、event の update・delete・participants・scene link・relation の再生の後の本体（冪等性の鍵の部分だけ読んだ）。
-- (16) **`request_id` の再生が surface をまたぐ**（③b の点検の P3。**別 PR の候補**）：再生の鍵は `undo_journal.id = request_id`、または `idempotency_requests` の `(domain, request_id)`（`project_id` の列はあるが照合に使わない）。hash は作品を含むので、別の作品の要求とは一致せず conflict になるが、surface は hash から外れている（または payload に無い）ため、同じ作品で同じ payload なら、アプリ内の要求の結果（id・version）を MCP が再生できる。request_id（UUID）を知ることが前提で、MCP の応答に undo_journal の id は出ない（grep で確認）。共有の層（`grimodex-db`・`grimodex-core`）の性質で、MCP だけでは直せない。
+- (16) **`request_id` の再生が surface をまたぐ**（③b の点検の P3。**DR-MCP-13 で直した**）：再生の鍵は `undo_journal.id = request_id`、または `idempotency_requests` の `(domain, request_id)`（`project_id` の列はあるが照合に使わない）。hash は作品を含むので、別の作品の要求とは一致せず conflict になるが、surface は hash から外れている（または payload に無い）ため、同じ作品で同じ payload なら、アプリ内の要求の結果（id・version）を MCP が再生できる。request_id（UUID）を知ることが前提で、MCP の応答に undo_journal の id は出ない（grep で確認）。共有の層（`grimodex-db`・`grimodex-core`）の性質で、MCP だけでは直せない。
 
 ### DR-MCP-11 hidden の項目に紐づく会話と、hidden の項目の抽出元のメッセージを、MCP の会話の読みから除く（PR ③b）
 
@@ -192,6 +192,14 @@ standalone の MCP server（`src-tauri/crates/grimodex-mcp`）は、`server.rs` 
 - 台帳・試験：catalog の名前・説明を直し、契約 `mcp:external-write:open` を足した（`d2a:mcp:pre-dispatch-denial` は残す）。`electron-product-journeys.test.mjs` は 3 つの timeline と、実 main の設定・状態ファイルの操作を要求する（`prose_staging` の禁止は、戻した helper が結果の確認に読むので外した）。catalog の sizing digest（`local-ci-full-workload-allocation.json`）を更新した。
 - 確認の範囲：実機の journey は CI の `ci.yml` でだけ走る。
 - **含めない**：DR-MCP-8 の「activation と MCP の競合の実機確認」。統合の決定（2026-12-03）：今の版の必須にしない（制限モードへ入る画面は閉じていて〔`PROFILE_ACTIVATION_UI_ENABLED=false`〕到達せず、lease は 3 OS の別 process の試験〔#1359 以降の master push〕で確認済み）。**制限モードの公開前の確認項目**（応答の送出の窓の再評価〔DR-MCP-9〕、Windows の UNC の実機、外部マウントのネットワーク共有、activation と MCP の競合の実機）に入れる。
+
+### DR-MCP-13 MCP の再送は、元の要求も MCP のときだけ前の結果を返す
+
+- 出所：DR-MCP-10 (16)。統合の依頼（2026-12-04：閉じる側だけの小さい直し。共有の層の性質の確認が先）。
+- **性質の確認**：request の hash は作品を含むが surface を外している（理由のコメントは無い。アプリの中に、同じ `request_id` を MCP に切り替えて再送する経路は無い。既存の試験の「既定 → manual」の再送は MCP を含まない）。元の surface は `undo_journal.surface`（NOT NULL）に残る。gate（readonly・license・AI 方針・secret の入力の拒否）は再生より前、年表の hidden の参照検査は再生より後（自分の再送に同じ結果を返すため）。
+- **規則**：再送の surface が `mcp` のとき、元の要求の journal の surface が `mcp` でなければ（journal が無い場合も）、今の「同じ `request_id` を別の中身で使った」と同じ conflict にし、何も書かない・receipt を返さない。mcp → mcp の再送と、mcp でない surface の再送は今のまま。schema・文面・IPC は変えない。
+- **実装**：`undo_journal` を照合する経路（`grimodex-db` の `existing_request_result`、`grimodex-core` の伏線の `existing_request_result`・`existing_update_request_result`）は `uj.surface` を読んで確かめる。`idempotency_requests` を照合する経路（Codex の更新、年表の更新・削除・参加者）は、receipt の `undoJournalId` から journal を引く（`ensure_mcp_replay_surface`）。MCP の書き込み tool はすべて surface に `mcp` を渡している。MCP から届かない照合（renderer の経路の Codex の作成・削除、prose の承認、undo の適用）は変えない。
+- **残る点**：MCP が書いた要求の journal が prune された後の同じ再送は conflict になる（二重の書き込みはしない側）。
 
 ## 検証（この PR）
 
