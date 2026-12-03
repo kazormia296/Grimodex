@@ -78,7 +78,25 @@ describe("replayEditorSteps", () => {
     editor.destroy();
   });
 
-  it("reports failedAt on malformed payload", () => {
+  it.each(["null", "1", '"x"', "[]"])(
+    "skips non-object payload %s and replays the following event",
+    (payload) => {
+      const initial = "<p>x</p>";
+      const { captured, finalJson } = captureInserts(initial, ["y"]);
+      const editor = makeEditor(initial);
+      const result = replayEditorSteps(editor.schema, editor.state.doc, [
+        { domain: "editor", opType: "doc.step", payload, sequence: 1 },
+        { ...captured[0]!, sequence: 2 },
+      ]);
+      expect(result.failedAt).toBeUndefined();
+      expect(result.appliedSteps).toBe(1);
+      expect(result.doc.toJSON()).toEqual(finalJson);
+      editor.destroy();
+    },
+  );
+
+  it("stops at malformed JSON without replaying the following event", () => {
+    const { captured } = captureInserts("<p>x</p>", ["y"]);
     const editor = makeEditor("<p>x</p>");
     const result = replayEditorSteps(editor.schema, editor.state.doc, [
       {
@@ -87,8 +105,11 @@ describe("replayEditorSteps", () => {
         payload: "not json",
         sequence: 7,
       },
+      { ...captured[0]!, sequence: 8 },
     ]);
     expect(result.failedAt).toBe(7);
+    expect(result.reason).toMatch(/^payload not JSON:/);
+    expect(result.appliedSteps).toBe(0);
     editor.destroy();
   });
 
