@@ -23,6 +23,50 @@ import { getTableColumns } from "drizzle-orm";
 import i18next from "i18next";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+/** 帯の「自分の版を残す」の届き先の観測。登録に通し番号を振る。 */
+const keepMine = vi.hoisted(() => ({
+  registered: 0,
+  delivered: [] as number[],
+}));
+vi.mock("./standaloneKeepMine", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./standaloneKeepMine")>();
+  return {
+    ...actual,
+    registerStandaloneKeepMine: (
+      ...[key, handler, ...rest]: Parameters<
+        typeof actual.registerStandaloneKeepMine
+      >
+    ) => {
+      const registration = (keepMine.registered += 1);
+      return actual.registerStandaloneKeepMine(
+        key,
+        () => {
+          keepMine.delivered.push(registration);
+          return handler();
+        },
+        ...rest,
+      );
+    },
+  };
+});
+
+/** 項目の読みに、残り回数だけ古い行を返す。 */
+const oldEntry = vi.hoisted(() => ({ row: null as unknown, left: 0 }));
+vi.mock("@/features/codex/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/features/codex/api")>();
+  return {
+    ...actual,
+    getCodexEntry: async (
+      ...args: Parameters<typeof actual.getCodexEntry>
+    ): ReturnType<typeof actual.getCodexEntry> => {
+      const latest = await actual.getCodexEntry(...args);
+      if (oldEntry.left === 0) return latest;
+      oldEntry.left -= 1;
+      return oldEntry.row as typeof latest;
+    },
+  };
+});
+
 /** 中央が外れる時の順の観測（retire は AutoSave が退く登録、drain は解除の前の待ち）。 */
 const lifecycle = vi.hoisted(() => ({ order: [] as string[] }));
 
@@ -79,6 +123,10 @@ import { codexEntries, codexEntryPhases } from "@/db/schema";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import {
+  isCenterBodyClaimed,
+  subscribeCenterBodyClaims,
+} from "./centerBodyClaims";
 
 const PROJECT_ID = "project-1";
 
@@ -400,6 +448,7 @@ afterEach(async () => {
   for (const open of opens.splice(0)) open();
   h.failBody = false;
   h.holdArrival = null;
+  oldEntry.left = 0;
   await new Promise((resolve) => setTimeout(resolve, 80));
   discardAllAutoSaves();
   cleanup();
@@ -412,6 +461,75 @@ afterEach(async () => {
   useTreeStore.setState({ activeSceneId: undefined });
   usePhaseStore.setState({ phasesByEntry: {} });
 });
+
+/** Codex パネルの広い表示の中央（CodexManagementPanel と同じ指定）。 */
+const wideElement = (id: string) => (
+  <EditorPane
+    nodeId={id}
+    contentType="codex"
+    groupIndex={0}
+    onFocus={() => {}}
+    phaseIdOverride={null}
+  />
+);
+
+/** 中央の面を開き、その面が登録した帯の届け先の番号を返す。 */
+async function openCenter(element: ReturnType<typeof tabElement>) {
+  const before = h.editors.length;
+  const first = keepMine.registered + 1;
+  render(element);
+  await waitTab(() => h.editors[before] as TiptapEditor | undefined, "start.");
+  const registrations = Array.from(
+    { length: keepMine.registered - first + 1 },
+    (_, index) => first + index,
+  );
+  expect(registrations).not.toEqual([]);
+  return { editor: h.editors[before] as TiptapEditor, registrations };
+}
+
+/** 外の書込みで版が進み、衝突の帯が出た状態にする。 */
+function pushOutsideWrite(d: ReturnType<typeof seed>) {
+  const outside = {
+    ...h.rows.get(d.a)!,
+    content: pmDoc("outside."),
+    version: 1,
+  };
+  h.rows.set(d.a, outside);
+  act(() => {
+    useCodexStore.setState({
+      entries: [...h.rows.values()] as unknown as CodexEntry[],
+    });
+    useExternalWriteStore.getState().pushConflict({
+      documentKey: d.key,
+      sceneId: d.a,
+      domain: "codex",
+      opType: "update",
+      entityId: d.a,
+    });
+  });
+}
+
+/** 詳細欄の帯の「自分の版を残す」を押し、帯が閉じるまで待つ。 */
+async function keepMineFrom(view: View) {
+  const keep = view.container.querySelector(
+    '[data-testid="external-edit-keep"]',
+  ) as HTMLButtonElement;
+  await act(async () => {
+    fireEvent.click(keep);
+  });
+  await waitFor(
+    () => expect(useExternalWriteStore.getState().conflicts).toEqual([]),
+    { timeout: 8_000 },
+  );
+}
+
+/** 本文欄の末尾に、入力でない変更を入れる（欄の readOnly を通らない経路の代わり）。 */
+function insertIgnoringReadOnly(view: View, text: string) {
+  const editor = bodyEditor(view);
+  act(() => {
+    editor.commands.insertContentAt(editor.state.doc.content.size - 1, text);
+  });
+}
 
 /** 指定の項目に、いまの場面で有効な Phase（本文の上書きあり）を置く。 */
 function seedPhase(entryId: string) {
@@ -715,34 +833,8 @@ describe(
       const detail = await openDetail(d.a);
       const tab = await openTab(d.a);
       await type(tab.editor, "[T]");
-      const outside = {
-        ...h.rows.get(d.a)!,
-        content: pmDoc("outside."),
-        version: 1,
-      };
-      h.rows.set(d.a, outside);
-      act(() => {
-        useCodexStore.setState({
-          entries: [...h.rows.values()] as unknown as CodexEntry[],
-        });
-        useExternalWriteStore.getState().pushConflict({
-          documentKey: d.key,
-          sceneId: d.a,
-          domain: "codex",
-          opType: "update",
-          entityId: d.a,
-        });
-      });
-      const keep = detail.container.querySelector(
-        '[data-testid="external-edit-keep"]',
-      ) as HTMLButtonElement;
-      await act(async () => {
-        fireEvent.click(keep);
-      });
-      await waitFor(
-        () => expect(useExternalWriteStore.getState().conflicts).toEqual([]),
-        { timeout: 8_000 },
-      );
+      pushOutsideWrite(d);
+      await keepMineFrom(detail);
       // 中央は版を取り直して保存を予約する（この試験の自動保存は発火しないので流す）。
       // 届いていなければ、古い版の保存は拒まれる。
       await act(async () => {
@@ -790,5 +882,177 @@ describe(
       expect(dbBody(d.a)).toBe("start.[D]");
       expect(h.saves.every((s) => s.ok)).toBe(true);
     });
+
+    it.each(["広い表示が先", "タブが先"])(
+      "帯の「自分の版を残す」は、広い表示の中央があればそちらに届く（%s）",
+      async (order) => {
+        const d = seed();
+        const detail = render(
+          <CodexDetailContent
+            entry={useCodexStore.getState().entries[0]!}
+            onDelete={() => {}}
+            center="mounted"
+          />,
+        );
+        const first = await openCenter(
+          order === "タブが先" ? tabElement(d.a) : wideElement(d.a),
+        );
+        const second = await openCenter(
+          order === "タブが先" ? wideElement(d.a) : tabElement(d.a),
+        );
+        const wide = order === "タブが先" ? second : first;
+        await type(wide.editor, "[W]");
+        keepMine.delivered.length = 0;
+        const registered = keepMine.registered;
+        pushOutsideWrite(d);
+        await keepMineFrom(detail);
+        // 押すまでの間に、どの面も登録し直していない。
+        expect(keepMine.registered).toBe(registered);
+        expect(keepMine.delivered).toHaveLength(1);
+        expect(wide.registrations).toContain(keepMine.delivered[0]);
+        await act(async () => {
+          await saveScene(d.a);
+        });
+        expect(dbBody(d.a)).toBe("start.[W]");
+        expect(h.saves.every((s) => s.ok)).toBe(true);
+      },
+    );
+
+    it("pane を mount した直後（読込みの前）から詳細欄は止まり、変更が入っても保存しない", async () => {
+      const d = seed();
+      const detail = await openDetail(d.a);
+      const body = bodyEditor(detail);
+      // 登録の通知の中（React の再描画の前）の可否を控え、そこで入力でない変更も
+      // 入れる。本文欄の購読より後に足す。
+      const duringNotify: boolean[] = [];
+      const stop = subscribeCenterBodyClaims(() => {
+        if (duringNotify.length > 0) return;
+        duringNotify.push(body.isEditable);
+        body.commands.insertContentAt(body.state.doc.content.size - 1, "[N]");
+      });
+      const tab = mountTab(d.a);
+      stop();
+      // ここまで同期。中央はまだ読んでいない。
+      expect(tab.editor()?.state.doc.textContent ?? "").toBe("");
+      expect(isCenterBodyClaimed("codex", d.a)).toBe(true);
+      expect(duringNotify[0]).toBe(false);
+      expect(body.isEditable).toBe(false);
+      expect(noticeIn(detail)).not.toBeNull();
+      insertIgnoringReadOnly(detail, "[X]");
+      await waitTab(tab.editor, "start.");
+      await sleep(2_300);
+      expect(bodySaves()).toEqual([]);
+      expect(dbBody(d.a)).toBe("start.");
+    });
+
+    it("詳細欄の保存を待つ間にタブを切り替えても、古い読込みは後の項目の登録を下ろさない", async () => {
+      const d = seed();
+      const detail = await openDetail(d.a);
+      const other = await openDetail(d.b, "other.");
+      await type(bodyEditor(detail), "[D]");
+      const arrival = gate();
+      h.holdArrival = arrival.promise;
+      const tab = mountTab(d.a);
+      await sleep(300);
+      expect(bodySaves()).toEqual([]);
+      act(() => {
+        tab.view.rerender(tabElement(d.b));
+      });
+      await waitTab(tab.editor, "other.");
+      await waitDetail(other, "other.", false);
+      // 古い試行が待っていた保存が着地する。
+      await act(async () => {
+        arrival.open();
+      });
+      await sleep(500);
+      expect(isCenterBodyClaimed("codex", d.b)).toBe(true);
+      expect(bodyEditor(other).isEditable).toBe(false);
+      expect(noticeIn(other)).not.toBeNull();
+      expect(isCenterBodyClaimed("codex", d.a)).toBe(false);
+      expect(tab.editor()!.state.doc.textContent).toBe("other.");
+      await waitDetail(detail, "start.[D]", true);
+      expect(dbBody(d.a)).toBe("start.[D]");
+      expect(dbBody(d.b)).toBe("other.");
+    });
+
+    it("帯の「自分の版を残す」の後に詳細欄の項目を切り替えても、詳細欄は本文を保存しない", async () => {
+      const d = seed();
+      const detail = await openDetail(d.a);
+      const tab = await openTab(d.a);
+      await type(tab.editor, "[T]");
+      pushOutsideWrite(d);
+      await keepMineFrom(detail);
+      // 欄が外れる（unmount の保存）。
+      act(() => {
+        detail.rerender(<CodexHost id={d.b} />);
+      });
+      await sleep(600);
+      expect(bodySaves()).toEqual([]);
+      expect(dbBody(d.a)).toBe("outside.");
+      await act(async () => {
+        await saveScene(d.a);
+      });
+      expect(dbBody(d.a)).toBe("start.[T]");
+      expect(h.saves.every((s) => s.ok)).toBe(true);
+    });
+
+    it.each(["base", "Phase"])(
+      "中央が持つ項目の詳細欄に入力でない変更が入っても、項目の切替えで本文（%s）を保存しない",
+      async (which) => {
+        const d = seed();
+        if (which === "Phase") seedPhase(d.a);
+        const text = which === "Phase" ? "phase." : "start.";
+        const detail = await openDetail(d.a, text);
+        await openTab(d.a, text);
+        await waitDetail(detail, text, false);
+        insertIgnoringReadOnly(detail, "[X]");
+        act(() => {
+          detail.rerender(<CodexHost id={d.b} />);
+        });
+        await sleep(600);
+        expect(bodySaves()).toEqual([]);
+        expect(dbBody(d.a)).toBe("start.");
+        if (which === "Phase") {
+          expect(plainText(h.phase!.contentOverride as string)).toBe("phase.");
+          expect(h.phase!.version).toBe(0);
+        }
+      },
+    );
+
+    it.each([2, 3])(
+      "タブを閉じた後の読み直しも、手元より古い行は 3 回まで読み直して当てない（古い読み %i 回）",
+      async (stale) => {
+        const d = seed();
+        oldEntry.row = { ...useCodexStore.getState().entries[0]! };
+        const detail = await openDetail(d.a);
+        const tab = await openTab(d.a);
+        await type(tab.editor, "[T]");
+        await act(async () => {
+          await saveScene(d.a);
+        });
+        h.toasts.length = 0;
+        oldEntry.left = stale;
+        tab.view.unmount();
+        if (stale < 3) {
+          await waitDetail(detail, "start.[T]", true);
+          expect(h.toasts).toEqual([]);
+        } else {
+          await waitFor(
+            () =>
+              expect(h.toasts).toEqual([i18next.t("codex.store.loadFailed")]),
+            { timeout: 8_000 },
+          );
+          // 古い行は当てない。本文の保存は 2 件ともタブのもの（直接の保存と、タブが
+          // 外れる時の保存）で、詳細欄は書いていない。
+          expect(bodyEditor(detail).state.doc.textContent).toBe("start.[T]");
+          expect(bodySaves().map((s) => s.body)).toEqual([
+            "start.[T]",
+            "start.[T]",
+          ]);
+        }
+        expect(oldEntry.left).toBe(0);
+        expect(dbBody(d.a)).toBe("start.[T]");
+      },
+    );
   },
 );

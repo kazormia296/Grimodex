@@ -146,4 +146,32 @@ describe("帯の「自分の版を残す」の届き先", () => {
     await keepMineInStandaloneEditor(key);
     expect([left.mock.calls.length, right.mock.calls.length]).toEqual([1, 1]);
   });
+
+  it("広い表示の中央があれば、登録の順に依らずそちらに届き、外れたらタブに戻る", async () => {
+    const key = { kind: "codex", id: "keep-wide", phaseId: null } as const;
+    const calls: string[] = [];
+    const face = (name: string) => async () => {
+      calls.push(name);
+    };
+    const delivered = async () => {
+      calls.length = 0;
+      await keepMineInStandaloneEditor(key);
+      return calls.join();
+    };
+    const stopWide = registerStandaloneKeepMine(key, face("wide"), true);
+    const stopTab = registerStandaloneKeepMine(key, face("tab"));
+    expect(await delivered()).toBe("wide");
+    // タブが後から登録し直しても同じ。
+    stopTab();
+    const stopTabAgain = registerStandaloneKeepMine(key, face("tab"));
+    expect(await delivered()).toBe("wide");
+    stopWide();
+    expect(await delivered()).toBe("tab");
+    // 広い表示が後から登録した順。
+    const stopWideAgain = registerStandaloneKeepMine(key, face("wide"), true);
+    expect(await delivered()).toBe("wide");
+    stopWideAgain();
+    stopTabAgain();
+    expect(await delivered()).toBe("");
+  });
 });

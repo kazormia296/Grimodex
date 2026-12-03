@@ -64,7 +64,6 @@ import {
 } from "./inlineAi/inlineAiPhaseBody";
 import { useInlineAiStore } from "./inlineAi/inlineAiStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
-import { isCenterBodyClaimed } from "./centerBodyClaims";
 import { CodexDetailContent } from "@/features/codex/components/CodexDetailContent";
 import { CodexContentEditor } from "@/features/codex/components/CodexContentEditor";
 import { SnippetDetailContent } from "@/features/snippets/SnippetDetailContent";
@@ -425,7 +424,11 @@ async function openTab(d: Doc, groupIndex: 0 | 1 = 0) {
   return editorAfter(before, bodyText(d.kind));
 }
 
-async function openDetail(d: Doc) {
+/**
+ * 詳細欄を開く。本文欄が編集できるかは呼び手が期待を渡す（中央のタブが持つ Codex
+ * 項目では読むだけ。event には本文欄が無いので使わない）。
+ */
+async function openDetail(d: Doc, { bodyEditable }: { bodyEditable: boolean }) {
   const before = h.editors.length;
   const view = render(
     d.kind === "codex" ? (
@@ -436,12 +439,10 @@ async function openDetail(d: Doc) {
       <EventHost id={d.id} />
     ),
   );
-  // 中央が開いている Codex 項目の本文欄は読むだけになる。
-  const editable = !(d.kind === "codex" && isCenterBodyClaimed("codex", d.id));
   const editor =
     d.kind === "event"
       ? undefined
-      : await editorAfter(before, bodyText(d.kind), editable);
+      : await editorAfter(before, bodyText(d.kind), bodyEditable);
   return { view, editor };
 }
 
@@ -942,7 +943,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     async (kind) => {
       const d = seed(kind);
       const tab = await openTab(d);
-      const detail = await openDetail(d);
+      const detail = await openDetail(d, { bodyEditable: d.kind !== "codex" });
       await type(tab, "[T1]");
       changeField(d, detail, "meta");
       await waitField(d, "meta");
@@ -961,7 +962,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
   it("codex: 詳細欄の名前の保存も版を引き継ぐ（未保存の中央の文は残り、保存が通る）", async () => {
     const d = seed("codex");
     const tab = await openTab(d);
-    const detail = await openDetail(d);
+    const detail = await openDetail(d, { bodyEditable: false });
     await type(tab, "[T1]");
     await renameByBlur(detail, "N2");
     // 名前の確定は、波及の前に自項目の中央の未保存を保存する。版を引き継いでいるので通る。
@@ -978,7 +979,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
   it("codex: 中央が未保存の改名では、波及の前に中央が保存され、旧名が DB に入る", async () => {
     const d = seed("codex");
     const tab = await openTab(d);
-    const detail = await openDetail(d);
+    const detail = await openDetail(d, { bodyEditable: false });
     await type(tab, " Alice [T1]");
     h.row = { ...h.row, name: "Alice" };
     useCodexStore.setState({
@@ -998,7 +999,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
   it("codex: 中央の本文の保存が拒まれたら、波及は行わず、打った文は残る（詳細欄の本文は読むだけ）", async () => {
     const d = seed("codex");
     const tab = await openTab(d);
-    const detail = await openDetail(d);
+    const detail = await openDetail(d, { bodyEditable: false });
     expect(detail.editor!.isEditable).toBe(false);
     await type(tab, " Alice [T1]");
     h.row = { ...h.row, name: "Alice" };
@@ -1036,7 +1037,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     async (kind) => {
       const d = seed(kind);
       const tab = await openTab(d);
-      const detail = await openDetail(d);
+      const detail = await openDetail(d, { bodyEditable: d.kind !== "codex" });
       // 詳細欄に下書きがある間に、中央が保存する。
       changeField(d, detail, "meta");
       await type(tab, "[T1]");
@@ -1052,7 +1053,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     async (kind) => {
       const d = seed(kind);
       const tab = await openTab(d);
-      const detail = await openDetail(d);
+      const detail = await openDetail(d, { bodyEditable: d.kind !== "codex" });
       await type(tab, "[T1]");
       changeField(d, detail, "meta");
       await waitField(d, "meta");
@@ -1091,7 +1092,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     async (kind) => {
       const d = seed(kind);
       const tab = await openTab(d);
-      const detail = await openDetail(d);
+      const detail = await openDetail(d, { bodyEditable: d.kind !== "codex" });
       await type(tab, "[T1]");
       const detailReply = gate();
       h.holdReply = detailReply.promise;
@@ -1133,7 +1134,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     async (kind) => {
       const d = seed(kind);
       const tab = await openTab(d);
-      const detail = await openDetail(d);
+      const detail = await openDetail(d, { bodyEditable: d.kind !== "codex" });
       await type(tab, "[T1]");
       const reply = gate();
       h.holdReply = reply.promise;
@@ -1171,7 +1172,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     async (kind) => {
       const d = seed(kind);
       const tab = await openTab(d);
-      const detail = await openDetail(d);
+      const detail = await openDetail(d, { bodyEditable: d.kind !== "codex" });
       await type(tab, "[T1]");
       const arrival = gate();
       h.holdArrival = arrival.promise;
@@ -1207,7 +1208,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     async (kind) => {
       const d = seed(kind);
       const tab = await openTab(d);
-      const detail = await openDetail(d);
+      const detail = await openDetail(d, { bodyEditable: d.kind !== "codex" });
       await type(tab, "[T1]");
       const reply = gate();
       h.holdReply = reply.promise;
@@ -1247,7 +1248,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
       const d = seed(kind);
       const left = await openTab(d, 0);
       const right = await openTab(d, 1);
-      const detail = await openDetail(d);
+      const detail = await openDetail(d, { bodyEditable: d.kind !== "codex" });
       await type(left, "[L]");
       await sleep(80);
       await type(right, "[R]");
@@ -1319,7 +1320,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
 
   it("読込み中に届いた版は引き継がない（拒まれ、詳細欄の保存が残る）", async () => {
     const d = seed("snippet");
-    const detail = await openDetail(d);
+    const detail = await openDetail(d, { bodyEditable: true });
     const read = gate();
     h.holdRead = read.promise;
     const before = h.editors.length;
@@ -1377,7 +1378,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
 
   it("codex: 詳細欄の本文の保存は印を持たず、要約の保存だけが保存前の版を知らせる", async () => {
     const d = seed("codex");
-    const detail = await openDetail(d);
+    const detail = await openDetail(d, { bodyEditable: true });
     const peer = watch(d.key);
     await type(detail.editor!, "[D]");
     await waitFor(() => expect(bodyText("codex")).toContain("[D]"), {
@@ -1396,7 +1397,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
 
   it("snippet: 詳細欄の本文の保存は印を持たず、題の保存だけが保存前の版を知らせる", async () => {
     const d = seed("snippet");
-    const detail = await openDetail(d);
+    const detail = await openDetail(d, { bodyEditable: true });
     const peer = watch(d.key);
     await type(detail.editor!, "[D]");
     await waitFor(() => expect(bodyText("snippet")).toContain("[D]"), {
@@ -1415,7 +1416,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
 
   it("snippet: 詳細欄が保存後の本文を持たない時は、題の下書きの版を進めない", async () => {
     const d = seed("snippet");
-    const detail = await openDetail(d);
+    const detail = await openDetail(d, { bodyEditable: true });
     changeField(d, detail, "meta");
     // 写しが届いていない（詳細欄の本文は古い）まま、本文の保存の通知が届く。
     h.row = { ...h.row, content: "<p>newer.</p>", version: 1 };
@@ -1434,7 +1435,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
 
   it("snippet: 相手が題を変えた保存では、題の下書きの版を進めない", async () => {
     const d = seed("snippet");
-    const detail = await openDetail(d);
+    const detail = await openDetail(d, { bodyEditable: true });
     changeField(d, detail, "meta");
     h.row = { ...h.row, title: "peer", version: 1 };
     useSnippetStore.setState({ entries: [h.row as unknown as Snippet] });

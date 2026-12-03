@@ -793,6 +793,7 @@ export function useEditorPaneSave({
     return registerStandaloneKeepMine(
       activeLoadedDocumentKey,
       handleKeepExternalEdit,
+      phaseIdOverride !== undefined,
     );
   }, [activeLoadedDocumentKey, handleKeepExternalEdit, phaseIdOverride]);
 
