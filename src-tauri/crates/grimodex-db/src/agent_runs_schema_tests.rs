@@ -53,49 +53,37 @@ fn start<'a>(run_id: &'a str, session: &'a str, owner: &'a str) -> RunStart<'a> 
 }
 
 #[test]
-fn read_turn_persistence_checks_legacy_messages_without_writing() {
+fn 保存の証拠と返答本文の有無を読み取り専用で区別する() {
     let db = current_schema_memory().expect("schema");
     seed(&db, &["s", "other"]);
     db.with_conn(|conn| {
         conn.execute_batch(
             "INSERT INTO projects (id) VALUES ('other-project');
              INSERT INTO chat_messages (id,session_id,role,content,metadata) VALUES
-                ('user-message','s','user','',NULL),
+                ('user-message','s','user','user text',NULL),
+                ('empty-user','s','user','',NULL),
                 ('reserved','s','assistant','',NULL),
                 ('body','s','assistant','answer',NULL),
-                ('metadata','s','assistant','','{}');",
+                ('stopped','s','assistant','','{\"stopped\":true}');",
         )?;
         Ok(())
     })
     .expect("seed messages");
     agent_runs::start_run(&db, &start("r", "s", "owner")).expect("seed run");
 
-    let snapshot = || {
-        db.with_conn(|conn| {
-            let clock = crate::read_db_clock(conn)?;
-            let mut stmt = conn.prepare("SELECT * FROM agent_runs WHERE run_id='r'")?;
-            let column_count = stmt.column_count();
-            let run = stmt.query_row([], |row| {
-                (0..column_count)
-                    .map(|column| row.get::<_, rusqlite::types::Value>(column))
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })?;
-            Ok((clock, run))
-        })
-        .expect("clock and run snapshot")
-    };
-    let before = snapshot();
+    let before = 読み取り前後の状態(&db);
 
     for (project, session, user, assistant, expected) in [
-        ("p", "s", "user-message", "body", (true, true)),
-        ("p", "s", "user-message", "metadata", (true, true)),
-        ("p", "s", "user-message", "reserved", (true, false)),
-        ("p", "s", "user-message", "missing", (true, false)),
-        ("p", "s", "missing", "body", (false, true)),
-        ("p", "s", "missing-u", "missing-a", (false, false)),
-        ("p", "s", "body", "user-message", (false, false)),
-        ("p", "other", "user-message", "body", (false, false)),
-        ("other-project", "s", "user-message", "body", (false, false)),
+        ("p", "s", "user-message", "body", (true, true, true)),
+        ("p", "s", "empty-user", "body", (true, true, true)),
+        ("p", "s", "user-message", "stopped", (true, true, false)),
+        ("p", "s", "user-message", "reserved", (true, false, false)),
+        ("p", "s", "user-message", "missing", (true, false, false)),
+        ("p", "s", "missing", "body", (false, true, true)),
+        ("p", "s", "missing-u", "missing-a", (false, false, false)),
+        ("p", "s", "body", "user-message", (false, false, false)),
+        ("p", "other", "user-message", "body", (false, false, false)),
+        ("other-project", "s", "user-message", "body", (false, false, false)),
     ] {
         let request = serde_json::from_value(json!({
             "projectId": project,
@@ -110,15 +98,16 @@ fn read_turn_persistence_checks_legacy_messages_without_writing() {
             json!({
                 "userMessageComplete": expected.0,
                 "assistantMessageComplete": expected.1,
+                "assistantContentPresent": expected.2,
             }),
             "{project}/{session}/{user}/{assistant}"
         );
     }
-    assert_eq!(snapshot(), before);
+    assert!(読み取り前後の状態(&db) == before);
 }
 
 #[test]
-fn read_turn_persistence_rejects_invalid_payloads() {
+fn 保存の読み取りは不正な入力を拒む() {
     let valid = json!({
         "projectId": "p",
         "chatSessionId": "s",
@@ -387,6 +376,280 @@ fn 再開状態は回の状態と呼び手の所有権を照合する() {
         読み取り前後の状態(&db) == before,
         "再開状態の読み取りで状態が変わった"
     );
+}
+
+#[test]
+fn 停止の起点は自分の回か活動下限を満たしロックが空いた回からだけ読める() {
+    let db = current_schema_memory().expect("スキーマ");
+    let workspace = temp_workspace();
+    let owner = "owner";
+    let holder = agent_runs::try_lock_owner(&workspace, owner).expect("別接続でロックを保持");
+    let origin = 停止の起点を準備(&db);
+    let read = |caller, age| agent_runs::read_finalizing_origin(&db, &workspace, "r", caller, age);
+    let expected = json!({"runId": "r", "version": 1, "origin": origin});
+    let before = 読み取り前後の状態(&db);
+    assert_eq!(
+        serde_json::to_value(read(Some(owner), u32::MAX).expect("自 owner は読める")).unwrap(),
+        expected
+    );
+    assert_eq!(
+        read(Some("other"), 0)
+            .err()
+            .expect("別接続がロック中")
+            .to_string(),
+        "AGENT_RUN_OWNER_LOCK_BUSY"
+    );
+    assert!(読み取り前後の状態(&db) == before);
+    drop(holder);
+
+    // 秒が切り替わった測定はやり直し、活動下限とその 1 秒手前を固定する。
+    let measured = (0..3).find_map(|_| {
+        let set_activity = |update: bool| {
+            db.with_conn(|conn| {
+                if update {
+                    conn.execute(
+                        "UPDATE agent_runs SET activity_at=datetime('now','-1 day')",
+                        [],
+                    )?;
+                }
+                Ok(conn.query_row(
+                    "SELECT unixepoch('now')-unixepoch(activity_at) FROM agent_runs",
+                    [],
+                    |row| row.get::<_, u32>(0),
+                )?)
+            })
+            .expect("活動からの経過秒数")
+        };
+        let age = set_activity(true);
+        let before = 読み取り前後の状態(&db);
+        let too_recent = read(Some("other"), age + 1);
+        let at_limit = read(None, age);
+        assert!(読み取り前後の状態(&db) == before);
+        (set_activity(false) == age).then_some((too_recent, at_limit))
+    });
+    let (too_recent, at_limit) = measured.expect("同じ秒で活動下限を測定");
+    assert_eq!(
+        too_recent.err().expect("活動下限の 1 秒手前").to_string(),
+        "AGENT_RUN_ACTIVITY_TOO_RECENT"
+    );
+    assert_eq!(
+        serde_json::to_value(at_limit.expect("活動下限と同じ秒数")).unwrap(),
+        expected
+    );
+    assert!(agent_runs::try_lock_owner(&workspace, owner).is_ok());
+    assert_eq!(
+        agent_runs::read_resume_state(&db, "r", Some("other"))
+            .err()
+            .expect("従来の再開状態は他 owner を拒む")
+            .to_string(),
+        "AGENT_RUN_OWNER_MISMATCH"
+    );
+}
+
+fn 停止の起点を準備(db: &Database) -> serde_json::Value {
+    seed(db, &["s"]);
+    agent_runs::start_run(db, &start("r", "s", "owner")).expect("開始");
+    let origin = json!({
+        "user": {"id": "user-message", "content": "依頼文", "createdAt": "1", "mentionedSceneIds": ["s"]},
+        "assistant": {"id": "assistant-message", "createdAt": "2"},
+    });
+    let mut checkpoint = json!({
+        "v": 1, "origin": origin, "turn": {}, "limits": {},
+        "conversation": ["返答"], "question": {}, "ledger": [],
+    });
+    checkpoint["origin"]["user"]["metadata"] = json!("余分な情報");
+    checkpoint["origin"]["assistant"]["content"] = json!("返答");
+    agent_runs::write_checkpoint(db, "r", "owner", 1, &checkpoint, "digest").expect("起点を保存");
+    record_tools(db, "r", "owner", &["tool"]);
+    agent_runs::begin_finalizing(
+        db,
+        "r",
+        "owner",
+        ActiveStatus::Running,
+        0,
+        TerminalOutcome::UserStop,
+        "assistant-message",
+    )
+    .expect("停止の保存を開始");
+    origin
+}
+
+#[test]
+fn 停止の起点はロック取得後の所有者変更と終端化を拒む() {
+    for (update, code) in [
+        (
+            "UPDATE agent_runs SET execution_owner='caller' WHERE run_id='r'",
+            "AGENT_RUN_OWNER_MISMATCH",
+        ),
+        (
+            "UPDATE agent_runs SET status='cancelled',terminal_reason='user_stop' WHERE run_id='r'",
+            "AGENT_RUN_TERMINAL",
+        ),
+    ] {
+        let db = current_schema_memory().expect("スキーマ");
+        let workspace = temp_workspace();
+        停止の起点を準備(&db);
+        drop(agent_runs::try_lock_owner(&workspace, "owner").expect("ロックファイルを準備"));
+
+        let result =
+            agent_runs::read_finalizing_origin_with(&db, &workspace, "r", Some("caller"), 0, || {
+                assert!(
+                    !agent_runs::owner_lock_is_available(&workspace, "owner").expect("ロックを確認")
+                );
+                let changed = db
+                    .with_conn(|conn| Ok(conn.execute(update, [])?))
+                    .expect("再読前に行を更新");
+                assert_eq!(changed, 1);
+            });
+        assert_eq!(result.err().expect(code).to_string(), code);
+    }
+}
+
+#[test]
+fn 停止の起点は対象外の状態と写しからの復元を拒みロックファイルを作らない() {
+    let db = current_schema_memory().expect("スキーマ");
+    let workspace = temp_workspace();
+    停止の起点を準備(&db);
+    let read = |caller| agent_runs::read_finalizing_origin(&db, &workspace, "r", caller, 0);
+    let before = 読み取り前後の状態(&db);
+    assert_eq!(
+        read(None)
+            .err()
+            .expect("既存のロックファイルがない")
+            .to_string(),
+        "AGENT_RUN_OWNER_LOCK_BUSY"
+    );
+    assert!(read(Some("owner")).is_ok());
+    assert!(!workspace.join(".grimodex").exists());
+    assert!(読み取り前後の状態(&db) == before);
+
+    for (status, target, reason, terminal, code) in [
+        (
+            "finalizing",
+            "completed",
+            "completed",
+            None,
+            "AGENT_RUN_VERSION_OR_STATUS_MISMATCH",
+        ),
+        (
+            "finalizing",
+            "cancelled",
+            "policy_revoked",
+            None,
+            "AGENT_RUN_VERSION_OR_STATUS_MISMATCH",
+        ),
+        (
+            "finalizing",
+            "completed",
+            "user_stop",
+            None,
+            "AGENT_RUN_VERSION_OR_STATUS_MISMATCH",
+        ),
+        (
+            "interrupted",
+            "cancelled",
+            "user_stop",
+            None,
+            "AGENT_RUN_VERSION_OR_STATUS_MISMATCH",
+        ),
+        (
+            "running",
+            "cancelled",
+            "user_stop",
+            None,
+            "AGENT_RUN_VERSION_OR_STATUS_MISMATCH",
+        ),
+        (
+            "cancelled",
+            "cancelled",
+            "user_stop",
+            Some("user_stop"),
+            "AGENT_RUN_TERMINAL",
+        ),
+    ] {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE agent_runs SET status=?1,finalizing_target_status=?2,
+                    finalizing_target_reason=?3,terminal_reason=?4",
+                rusqlite::params![status, target, reason, terminal],
+            )?;
+            Ok(())
+        })
+        .expect("対象外の状態を準備");
+        let before = 読み取り前後の状態(&db);
+        assert_eq!(
+            read(Some("owner")).err().expect("読取を拒否").to_string(),
+            code
+        );
+        assert!(読み取り前後の状態(&db) == before);
+    }
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE agent_runs SET status='finalizing',terminal_reason=NULL,
+                     not_resumable_reason='restored_from_copy',resumable=0",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("写しの印を準備");
+    assert_eq!(
+        read(Some("owner"))
+            .err()
+            .expect("写しの本文を拒否")
+            .to_string(),
+        "AGENT_RUN_NOT_RESUMABLE"
+    );
+    db.with_conn_mut(agent_runs::scrub_snapshot_copy_on_connection)
+        .expect("写しの本文を消去");
+    let before = 読み取り前後の状態(&db);
+    assert_eq!(
+        read(Some("owner"))
+            .err()
+            .expect("消去後の写しを拒否")
+            .to_string(),
+        "AGENT_RUN_NOT_RESUMABLE"
+    );
+    assert!(読み取り前後の状態(&db) == before);
+}
+
+#[test]
+fn 停止の起点は未保存や不正な形や識別子の不一致で空になる() {
+    let db = current_schema_memory().expect("スキーマ");
+    let workspace = temp_workspace();
+    let origin = 停止の起点を準備(&db);
+    let mut wrong_user = origin.clone();
+    wrong_user["user"]["id"] = json!("別のユーザー発言 ID");
+    let mut wrong_assistant = origin.clone();
+    wrong_assistant["assistant"]["id"] = json!("別のアシスタント発言 ID");
+    let mut wrong_type = origin.clone();
+    wrong_type["user"]["mentionedSceneIds"] = json!([1]);
+    let mut positional_user = origin.clone();
+    positional_user["user"] = json!(["user-message", "依頼文", "1", []]);
+    for checkpoint in [
+        None,
+        Some("壊れた JSON".into()),
+        Some(json!({"v": 2, "origin": origin}).to_string()),
+        Some(json!({"v": 1}).to_string()),
+        Some(json!({"v": 1, "origin": wrong_user}).to_string()),
+        Some(json!({"v": 1, "origin": wrong_assistant}).to_string()),
+        Some(json!({"v": 1, "origin": wrong_type}).to_string()),
+        Some(json!([1, origin]).to_string()),
+        Some(json!({"v": 1, "origin": positional_user}).to_string()),
+    ] {
+        db.with_conn(|conn| {
+            conn.execute("UPDATE agent_runs SET checkpoint=?1", [checkpoint])?;
+            Ok(())
+        })
+        .expect("読めないチェックポイントを準備");
+        let before = 読み取り前後の状態(&db);
+        let actual = agent_runs::read_finalizing_origin(&db, &workspace, "r", Some("owner"), 0)
+            .expect("起点なしの状態を取得");
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            json!({"runId": "r", "version": 1, "origin": null})
+        );
+        assert!(読み取り前後の状態(&db) == before);
+    }
 }
 
 #[test]

@@ -718,6 +718,7 @@ export interface NapiBackendLike {
   agentRunGetStatus?(payload: unknown): Promise<string>;
   agentRunGetRunView?(payload: unknown): Promise<string>;
   agentRunReadResumeState?(payload: unknown): Promise<string>;
+  agentRunReadFinalizingOrigin?(payload: unknown): Promise<string>;
   agentRunReadTurnPersistence?(payload: unknown): Promise<string>;
   agentRunGetUnfinishedForSession?(payload: unknown): Promise<string>;
   /** Main-only D2a startup barrier; never registered in renderer IPC. */

@@ -5,7 +5,9 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{
+    named_params, params, Connection, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -683,6 +685,126 @@ pub fn read_resume_state(db: &Database, run_id: &str, caller: Option<&str>) -> R
     })
 }
 
+#[derive(Deserialize, Serialize)]
+struct FinalizingOrigin {
+    user: OriginUserMessage,
+    assistant: OriginAssistantMessage,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OriginUserMessage {
+    id: String,
+    content: String,
+    created_at: String,
+    mentioned_scene_ids: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OriginAssistantMessage {
+    id: String,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinalizingOriginState {
+    run_id: String,
+    version: i64,
+    origin: Option<FinalizingOrigin>,
+}
+
+const FINALIZING_ACTIVITY_OLD_ENOUGH_SQL: &str =
+    "COALESCE(:min_age IS NULL OR unixepoch(activity_at)<=unixepoch('now')-:min_age,0)";
+
+pub fn read_finalizing_origin(
+    db: &Database,
+    workspace: &Path,
+    run_id: &str,
+    caller: Option<&str>,
+    min_activity_age_secs: u32,
+) -> Result<FinalizingOriginState> {
+    read_finalizing_origin_with(db, workspace, run_id, caller, min_activity_age_secs, || {})
+}
+
+pub(super) fn read_finalizing_origin_with(
+    db: &Database,
+    workspace: &Path,
+    run_id: &str,
+    caller: Option<&str>,
+    min_activity_age_secs: u32,
+    after_lock: impl FnOnce(),
+) -> Result<FinalizingOriginState> {
+    let (owner, _) = db
+        .with_conn(|conn| read_owned_state(conn, run_id))?
+        .context("AGENT_RUN_NOT_FOUND")?;
+    let (min_age, _lock) = if caller == Some(owner.as_str()) {
+        (None, None)
+    } else {
+        // 書き手と同じ既存ファイルをロックし、読み取りのためにファイルは作らない。
+        let lock =
+            acquire_owner_lock(workspace, &owner, false)?.context("AGENT_RUN_OWNER_LOCK_BUSY")?;
+        (Some(min_activity_age_secs), Some(lock))
+    };
+    after_lock();
+    db.with_conn(|conn| {
+        // ロック取得前に変わりうる所有者と状態を、本文と同じ行から確認する。
+        let mut stmt = conn.prepare(&format!(
+            "SELECT execution_owner,status,finalizing_target_status,finalizing_target_reason,
+                    not_resumable_reason,{FINALIZING_ACTIVITY_OLD_ENOUGH_SQL},version,
+                    origin_user_message_id,origin_assistant_message_id,checkpoint
+               FROM agent_runs WHERE run_id=:run_id"
+        ))?;
+        let mut rows = stmt.query(named_params! { ":run_id": run_id, ":min_age": min_age })?;
+        let row = rows.next()?.context("AGENT_RUN_NOT_FOUND")?;
+        ensure!(
+            row.get::<_, String>(0)? == owner,
+            "AGENT_RUN_OWNER_MISMATCH"
+        );
+        let status: String = row.get(1)?;
+        ensure!(!is_terminal_status(&status), "AGENT_RUN_TERMINAL");
+        ensure!(
+            row.get::<_, Option<String>>(4)?.as_deref() != Some("restored_from_copy"),
+            "AGENT_RUN_NOT_RESUMABLE"
+        );
+        ensure!(
+            status == "finalizing"
+                && row.get::<_, Option<String>>(2)?.as_deref() == Some("cancelled")
+                && row.get::<_, Option<String>>(3)?.as_deref() == Some("user_stop"),
+            "AGENT_RUN_VERSION_OR_STATUS_MISMATCH"
+        );
+        ensure!(row.get::<_, bool>(5)?, "AGENT_RUN_ACTIVITY_TOO_RECENT");
+
+        let user_id: String = row.get(7)?;
+        let assistant_id: Option<String> = row.get(8)?;
+        let origin = row
+            .get_ref(9)?
+            .as_str()
+            .ok()
+            .and_then(|json| serde_json::from_str::<Value>(json).ok())
+            .and_then(|mut checkpoint| {
+                if checkpoint.get("v")?.as_u64()? != 1 {
+                    return None;
+                }
+                let origin = checkpoint.get_mut("origin")?.take();
+                if !origin.get("user")?.is_object() || !origin.get("assistant")?.is_object() {
+                    return None;
+                }
+                serde_json::from_value::<FinalizingOrigin>(origin).ok()
+            })
+            .filter(|origin| {
+                origin.user.id == user_id
+                    && assistant_id.as_deref() == Some(origin.assistant.id.as_str())
+            });
+        Ok(FinalizingOriginState {
+            run_id: run_id.into(),
+            version: row.get(6)?,
+            origin,
+        })
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(try_from = "BTreeMap<String, String>")]
 pub struct TurnPersistenceRequest {
@@ -720,6 +842,7 @@ impl TryFrom<BTreeMap<String, String>> for TurnPersistenceRequest {
 pub struct TurnPersistence {
     pub user_message_complete: bool,
     pub assistant_message_complete: bool,
+    pub assistant_content_present: bool,
 }
 
 pub fn read_turn_persistence(
@@ -737,6 +860,9 @@ pub fn read_turn_persistence(
              ), EXISTS(
                  SELECT 1 FROM chat_messages m JOIN scoped_session s ON s.id=m.session_id
                  WHERE m.id=?4 AND m.role='assistant' AND (m.content<>'' OR m.metadata IS NOT NULL)
+             ), EXISTS(
+                 SELECT 1 FROM chat_messages m JOIN scoped_session s ON s.id=m.session_id
+                 WHERE m.id=?4 AND m.role='assistant' AND m.content<>''
              )",
             params![
                 request.project_id,
@@ -748,6 +874,7 @@ pub fn read_turn_persistence(
                 Ok(TurnPersistence {
                     user_message_complete: row.get(0)?,
                     assistant_message_complete: row.get(1)?,
+                    assistant_content_present: row.get(2)?,
                 })
             },
         )?)
@@ -2046,16 +2173,19 @@ pub fn recover_finalizing(
     immediate(db, |tx| {
         let target = tx
             .query_row(
-                "SELECT finalizing_target_status='cancelled',
-                        COALESCE(?4 IS NULL OR unixepoch(activity_at)<=unixepoch('now')-?4,0)
-                   FROM agent_runs
-                  WHERE run_id=?1 AND execution_owner=?2 AND status='finalizing' AND version=?3",
-                params![
-                    evidence.run_id,
-                    owner,
-                    evidence.version,
-                    min_activity_age_secs
-                ],
+                &format!(
+                    "SELECT finalizing_target_status='cancelled',
+                            {FINALIZING_ACTIVITY_OLD_ENOUGH_SQL}
+                       FROM agent_runs
+                      WHERE run_id=:run_id AND execution_owner=:owner
+                        AND status='finalizing' AND version=:version"
+                ),
+                named_params! {
+                    ":run_id": evidence.run_id,
+                    ":owner": owner,
+                    ":version": evidence.version,
+                    ":min_age": min_activity_age_secs,
+                },
                 |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
             )
             .optional()?;
@@ -2088,7 +2218,7 @@ pub fn recover_owner(
     min_activity_age_secs: u32,
     finalizing_evidence: &[FinalizingEvidence<'_>],
 ) -> Result<Vec<RecoveryResult>> {
-    let Some(_lock) = acquire_owner_lock(workspace, owner)? else {
+    let Some(_lock) = acquire_owner_lock(workspace, owner, true)? else {
         return Ok(Vec::new());
     };
     immediate(db, |tx| {
@@ -2147,19 +2277,22 @@ fn owner_lock_path(workspace: &Path, owner: &str) -> Result<std::path::PathBuf> 
         .join(format!("{owner}.lock")))
 }
 
-fn open_owner_lock(workspace: &Path, owner: &str) -> Result<File> {
+fn acquire_owner_lock(workspace: &Path, owner: &str, create: bool) -> Result<Option<File>> {
     let path = owner_lock_path(workspace, owner)?;
-    std::fs::create_dir_all(path.parent().context("AGENT_RUN_LOCK_PATH_INVALID")?)?;
-    Ok(OpenOptions::new()
+    if create {
+        std::fs::create_dir_all(path.parent().context("AGENT_RUN_LOCK_PATH_INVALID")?)?;
+    }
+    let file = match OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
+        .create(create)
         .truncate(false)
-        .open(path)?)
-}
-
-fn acquire_owner_lock(workspace: &Path, owner: &str) -> Result<Option<File>> {
-    let file = open_owner_lock(workspace, owner)?;
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
@@ -2169,12 +2302,12 @@ fn acquire_owner_lock(workspace: &Path, owner: &str) -> Result<Option<File>> {
 
 /// The returned file is the lease. Keep it open until this owner's runs are interrupted.
 pub fn try_lock_owner(workspace: &Path, owner: &str) -> Result<File> {
-    acquire_owner_lock(workspace, owner)?.context("AGENT_RUN_OWNER_LOCK_BUSY")
+    acquire_owner_lock(workspace, owner, true)?.context("AGENT_RUN_OWNER_LOCK_BUSY")
 }
 
 /// An informational probe. Recovery acquires and holds its own lock.
 pub fn owner_lock_is_available(workspace: &Path, owner: &str) -> Result<bool> {
-    Ok(acquire_owner_lock(workspace, owner)?.is_some())
+    Ok(acquire_owner_lock(workspace, owner, true)?.is_some())
 }
 
 /// Scrub a disposable SQLite copy, removing it on failure so unsanitized data cannot be retained.
