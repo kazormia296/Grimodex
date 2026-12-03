@@ -16,6 +16,7 @@ import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
 import i18next from "i18next";
 import { useCallback, useEffect, useRef } from "react";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const PROJECT_ID = "project-1";
@@ -32,12 +33,15 @@ const h = vi.hoisted(() => ({
   holdArrival: null as null | Promise<void>,
   /** Phase の行（版は項目と別）。 */
   phase: null as null | Record<string, unknown>,
+  inheritedPhase: null as null | CodexEntryPhase,
   /** 次の行の読込みを、呼ばれた時の行のまま待たせる。 */
   holdRead: null as null | Promise<void>,
   saves: [] as { fields: string[]; base: number; ok: boolean }[],
   toasts: [] as string[],
   /** 面ごとの、題の欄に渡る props。 */
   titles: [] as {
+    editor: TiptapEditor | null;
+    documentKey: DocumentKey | null;
     handleTitleEditStart: () => void;
     setTitleDraft: (value: string) => void;
     handleTitleSave: () => Promise<void>;
@@ -288,8 +292,17 @@ import {
 } from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
 import { useSceneContentStore } from "./sceneContentStore";
+import * as codexDocumentLoader from "./document/loaders/loadCodexDocument";
+import * as splitLineage from "./document/splitLineage";
+import {
+  isInlineAiPhaseBodyBlocked,
+  readLoadedPhaseBodySource,
+  UNTRACKED_PEER_BODY_SOURCE,
+} from "./inlineAi/inlineAiPhaseBody";
+import { useInlineAiStore } from "./inlineAi/inlineAiStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { CodexDetailContent } from "@/features/codex/components/CodexDetailContent";
+import { CodexContentEditor } from "@/features/codex/components/CodexContentEditor";
 import { SnippetDetailContent } from "@/features/snippets/SnippetDetailContent";
 import { useRenamePropagationStore } from "@/features/codex/rename/renamePropagationStore";
 import { DraftTextField } from "@/features/chronicle/ChronicleInspector";
@@ -365,13 +378,16 @@ function installBridge(kind: Kind) {
           };
         }
         if (h.phase && /from "codex_entry_phases"/.test(args?.sql ?? "")) {
-          const row: Record<string, unknown> = {};
-          for (const [key, column] of Object.entries(
-            getTableColumns(codexEntryPhases),
-          )) {
-            row[column.name] = h.phase[key] ?? null;
-          }
-          return { ok: true, value: { rows: [row] } };
+          const columns = Object.entries(getTableColumns(codexEntryPhases));
+          const phases = h.inheritedPhase
+            ? [h.inheritedPhase, h.phase]
+            : [h.phase];
+          const rows = phases.map((phase: Record<string, unknown>) =>
+            Object.fromEntries(
+              columns.map(([key, column]) => [column.name, phase[key] ?? null]),
+            ),
+          );
+          return { ok: true, value: { rows } };
         }
         if (!new RegExp(`from "${tableName}"`).test(args?.sql ?? "")) {
           return { ok: true, value: { rows: [] } };
@@ -557,6 +573,7 @@ function seed(kind: Kind) {
   h.holdReply = null;
   h.holdArrival = null;
   h.phase = null;
+  h.inheritedPhase = null;
   const common = {
     id,
     projectId: PROJECT_ID,
@@ -767,6 +784,381 @@ afterEach(async () => {
 });
 
 const KINDS: Kind[] = ["codex", "snippet", "event"];
+
+describe("分割ペインで同期した Phase 本文の出所", () => {
+  const sourceText = "継承した本文";
+  const baseText = "start.";
+  const suffix = "[追記]";
+
+  function seedPhase(sourceId = "H") {
+    const d = seed("codex");
+    const phase = {
+      id: "P",
+      entryId: d.id,
+      label: "P",
+      anchorNodeId: "phase-anchor",
+      summaryOverride: null,
+      contentOverride: null,
+      contextModeOverride: "always",
+      version: 0,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    h.phase = phase;
+    h.inheritedPhase = {
+      ...phase,
+      id: sourceId,
+      label: sourceId,
+      anchorNodeId: "source-anchor",
+      contextModeOverride: sourceId === "H" ? "hidden" : "always",
+      contentOverride: pmDoc(sourceText),
+    };
+    usePhaseStore.setState({
+      sceneTimeIndex: {
+        ...buildSceneTimeIndex([]),
+        liveSceneCount: 2,
+        readingOrder: new Map([
+          ["source-anchor", 0],
+          ["phase-anchor", 1],
+        ]),
+      },
+      resolutionMode: "reading",
+    });
+    return d;
+  }
+
+  async function openPhase(d: Doc, groupIndex: 0 | 1, text: string) {
+    const before = h.editors.length;
+    render(
+      <EditorPane
+        nodeId={d.id}
+        contentType="codex"
+        groupIndex={groupIndex}
+        phaseIdOverride="P"
+        onFocus={() => {}}
+      />,
+    );
+    const editor = await editorAfter(before, text);
+    const key = h.titles
+      .filter((props) => props.editor === editor)
+      .at(-1)?.documentKey;
+    expect(key).toEqual({ kind: "codex", id: d.id, phaseId: "P" });
+    return { editor, key: key! };
+  }
+
+  function clearInheritedBody() {
+    h.inheritedPhase = { ...h.inheritedPhase!, contentOverride: null };
+    return act(async () => {
+      await usePhaseStore
+        .getState()
+        .loadPhasesForEntry(h.inheritedPhase!.entryId);
+    });
+  }
+
+  function append(editor: TiptapEditor) {
+    editor.commands.insertContentAt(editor.state.doc.content.size - 1, suffix);
+  }
+
+  async function openMini(key: DocumentKey) {
+    const before = h.editors.length;
+    render(
+      <CodexContentEditor
+        content={pmDoc(baseText)}
+        liveDocumentKey={key}
+        onContentChange={vi.fn()}
+      />,
+    );
+    return editorAfter(before, baseText);
+  }
+
+  function stubLineages(...lineages: splitLineage.Lineage[]) {
+    const create = splitLineage.createSplitLineage;
+    const spy = vi.spyOn(splitLineage, "createSplitLineage");
+    for (const lineage of lineages) {
+      spy.mockImplementationOnce((id) => ({
+        ...create(id),
+        current: () => lineage,
+      }));
+    }
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    useInlineAiStore.getState().reset();
+    usePhaseStore.getState().resetForProject();
+  });
+
+  it("hidden の Phase 由来の全文を受け取ったペインはインライン AI への送信を止める", async () => {
+    const d = seedPhase();
+    const a = await openPhase(d, 0, sourceText);
+    await clearInheritedBody();
+    const b = await openPhase(d, 1, baseText);
+    expect(a.key).not.toBe(b.key);
+    expect(isInlineAiPhaseBodyBlocked(b.key)).toBe(false);
+    const notify = vi.spyOn(toast, "info");
+
+    await type(a.editor, suffix);
+
+    expect(b.editor.state.doc.textContent).toBe(sourceText + suffix);
+    expect(readLoadedPhaseBodySource(b.key)).toBe("H");
+    expect(isInlineAiPhaseBodyBlocked(b.key)).toBe(true);
+    expect(notify).toHaveBeenCalledWith(expect.any(String), {
+      id: "inlineAi.phaseBodyInheritedHidden",
+    });
+  });
+
+  it.each([
+    ["非公開 Phase の出所", "H"],
+    ["出所不明の印", UNTRACKED_PEER_BODY_SOURCE],
+  ])(
+    "全文の取り込みで生成ブロックが補正されても%sを記録する",
+    async (_, source) => {
+      const d = seedPhase();
+      await clearInheritedBody();
+      const b = await openPhase(d, 1, baseText);
+      expect(readLoadedPhaseBodySource(b.key)).toBeNull();
+      expect(isInlineAiPhaseBodyBlocked(b.key)).toBe(false);
+
+      // 末尾の見出しに段落を補う処理が、生成ブロックの編集済み判定も起こす。
+      const sent = b.editor.schema.nodeFromJSON({
+        type: "doc",
+        content: [
+          {
+            type: "generatedProseBlock",
+            attrs: { modified: false },
+            content: [
+              {
+                type: "paragraph",
+                content: [{ type: "text", text: sourceText }],
+              },
+            ],
+          },
+          { type: "heading", content: [{ type: "text", text: suffix }] },
+        ],
+      });
+      sent.check();
+      const senderVersion =
+        source === "H"
+          ? Object.assign(() => 0, { bodySourcePhaseId: source })
+          : undefined;
+      act(() => {
+        useSceneContentStore
+          .getState()
+          .setLiveContent(b.key, sent.toJSON(), -1, senderVersion);
+      });
+
+      await waitFor(() => {
+        expect(b.editor.state.doc.textContent).toBe(sourceText + suffix);
+      });
+      expect(b.editor.state.doc.firstChild?.attrs.modified).toBe(true);
+      expect(b.editor.state.doc.eq(sent)).toBe(false);
+      expect(readLoadedPhaseBodySource(b.key)).toBe(source);
+      expect(isInlineAiPhaseBodyBlocked(b.key)).toBe(true);
+    },
+  );
+
+  it("AI 差分を表示中のペインが全文置換を拒んだときは本文の出所を保つ", async () => {
+    const d = seedPhase();
+    const a = await openPhase(d, 0, sourceText);
+    await clearInheritedBody();
+    const b = await openPhase(d, 1, baseText);
+    expect(readLoadedPhaseBodySource(b.key)).toBeNull();
+    act(() => {
+      useInlineAiStore.setState({
+        status: "diffShown",
+        activeEditor: b.editor,
+      });
+    });
+
+    await type(a.editor, suffix);
+
+    expect(a.editor.state.doc.textContent).toBe(sourceText + suffix);
+    expect(b.editor.state.doc.textContent).toBe(baseText);
+    expect(readLoadedPhaseBodySource(b.key)).toBeNull();
+    expect(isInlineAiPhaseBodyBlocked(b.key)).toBe(false);
+  });
+
+  it("公開 Phase 由来の全文を受け取ったペインはインライン AI へ送れる", async () => {
+    const d = seedPhase("S");
+    const a = await openPhase(d, 0, sourceText);
+    await clearInheritedBody();
+    const b = await openPhase(d, 1, baseText);
+
+    await type(a.editor, suffix);
+
+    expect(b.editor.state.doc.textContent).toBe(sourceText + suffix);
+    expect(readLoadedPhaseBodySource(b.key)).toBe("S");
+    expect(isInlineAiPhaseBodyBlocked(b.key)).toBe(false);
+  });
+
+  it("送り手の出所が未記録なら全文を当てても受け手の記録を保つ", async () => {
+    const d = seedPhase();
+    const load = codexDocumentLoader.loadCodexDocument;
+    const loadWithoutSource = vi
+      .spyOn(codexDocumentLoader, "loadCodexDocument")
+      .mockImplementation(async (...args) => ({
+        ...(await load(...args)),
+        codexContentSourcePhaseId: undefined,
+      }));
+    const a = await openPhase(d, 0, sourceText);
+    loadWithoutSource.mockRestore();
+    expect(readLoadedPhaseBodySource(a.key)).toBeUndefined();
+    const b = await openPhase(d, 1, sourceText);
+    await clearInheritedBody();
+
+    await type(a.editor, suffix);
+
+    expect(b.editor.state.doc.textContent).toBe(sourceText + suffix);
+    expect(readLoadedPhaseBodySource(b.key)).toBe("H");
+    expect(isInlineAiPhaseBodyBlocked(b.key)).toBe(true);
+  });
+
+  it("同じ本文の写しを当てなかったときは受け手の記録を保つ", async () => {
+    const d = seedPhase();
+    const a = await openPhase(d, 0, sourceText);
+    h.row!.content = pmDoc(sourceText + suffix);
+    await clearInheritedBody();
+    const b = await openPhase(d, 1, sourceText + suffix);
+    const before = b.editor.state.doc;
+
+    await type(a.editor, suffix);
+
+    expect(before.eq(b.editor.schema.nodeFromJSON(a.editor.getJSON()))).toBe(
+      true,
+    );
+    expect(b.editor.state.doc).toBe(before);
+    expect(readLoadedPhaseBodySource(b.key)).toBeNull();
+    expect(isInlineAiPhaseBodyBlocked(b.key)).toBe(false);
+    act(() => {
+      useSceneContentStore
+        .getState()
+        .setLiveContent(b.key, b.editor.getJSON(), -1);
+    });
+    await sleep(60);
+    expect(readLoadedPhaseBodySource(b.key)).toBeNull();
+  });
+
+  it.each(["保存版", "lineage"] as const)(
+    "受け手が %s の古い写しを捨てるときは出所を保つ",
+    async (older) => {
+      if (older === "lineage") stubLineages({}, { receiver: 1 });
+      const d = seedPhase();
+      const a = await openPhase(d, 0, sourceText);
+      await clearInheritedBody();
+      if (older === "保存版") h.phase!.version = 1;
+      const b = await openPhase(d, 1, baseText);
+
+      await type(a.editor, suffix);
+
+      expect(b.editor.state.doc.textContent).toBe(baseText);
+      expect(readLoadedPhaseBodySource(b.key)).toBeNull();
+      expect(isInlineAiPhaseBodyBlocked(b.key)).toBe(false);
+    },
+  );
+
+  it("受け手の本文が未保存で写しを当てないときは出所を保つ", async () => {
+    const d = seedPhase();
+    const a = await openPhase(d, 0, sourceText);
+    await clearInheritedBody();
+    const b = await openPhase(d, 1, baseText);
+
+    act(() => {
+      append(b.editor);
+      append(a.editor);
+    });
+    await sleep(60);
+
+    expect(b.editor.state.doc.textContent).toBe(baseText + suffix);
+    expect(readLoadedPhaseBodySource(b.key)).toBeNull();
+    expect(isInlineAiPhaseBodyBlocked(b.key)).toBe(false);
+    act(() => {
+      useSceneContentStore
+        .getState()
+        .setLiveContent(b.key, a.editor.getJSON(), -1);
+    });
+    await sleep(60);
+    expect(b.editor.state.doc.textContent).toBe(baseText + suffix);
+    expect(readLoadedPhaseBodySource(b.key)).toBeNull();
+  });
+
+  it("後から開いたペインへの再発行でも本文の出所を運ぶ", async () => {
+    // Codex は通常 lineage を持たないので、再発行の既存の条件だけ試験で満たす。
+    stubLineages({});
+    const d = seedPhase();
+    const a = await openPhase(d, 0, sourceText);
+    await type(a.editor, suffix);
+    await clearInheritedBody();
+
+    const b = await openPhase(d, 1, sourceText + suffix);
+
+    expect(isInlineAiPhaseBodyBlocked(b.key)).toBe(true);
+  });
+
+  it("同じフレームで小さい編集欄の写しを当てても出所を取り違えない", async () => {
+    const d = seedPhase();
+    const a = await openPhase(d, 0, sourceText);
+    await clearInheritedBody();
+    const b = await openPhase(d, 1, baseText);
+    const mini = await openMini(b.key);
+
+    act(() => {
+      append(a.editor);
+      append(mini);
+    });
+    await sleep(60);
+
+    expect(b.editor.state.doc.textContent).toBe(baseText + suffix);
+    expect(readLoadedPhaseBodySource(b.key)).toBe(UNTRACKED_PEER_BODY_SOURCE);
+    expect(isInlineAiPhaseBodyBlocked(b.key)).toBe(true);
+  });
+
+  it("小さい編集欄を経由した Phase 本文は出所不明として止め、再発行でもその印を運ぶ", async () => {
+    const d = seedPhase();
+    const a = await openPhase(d, 0, sourceText);
+    await clearInheritedBody();
+    const mini = await openMini(a.key);
+    await type(a.editor, suffix);
+    expect(mini.state.doc.textContent).toBe(sourceText + suffix);
+
+    // 後から開いたペインへの再発行に必要な回数表を B に持たせる。
+    stubLineages({});
+    const b = await openPhase(d, 1, baseText);
+    expect(isInlineAiPhaseBodyBlocked(b.key)).toBe(false);
+
+    await type(mini, suffix);
+
+    expect(b.editor.state.doc.textContent).toBe(sourceText + suffix.repeat(2));
+    expect(isInlineAiPhaseBodyBlocked(b.key)).toBe(true);
+    expect(readLoadedPhaseBodySource(b.key)).toBe(UNTRACKED_PEER_BODY_SOURCE);
+
+    await type(b.editor, suffix);
+    const c = await openPhase(d, 0, sourceText + suffix.repeat(3));
+    expect(readLoadedPhaseBodySource(c.key)).toBe(UNTRACKED_PEER_BODY_SOURCE);
+    expect(isInlineAiPhaseBodyBlocked(c.key)).toBe(true);
+
+    h.phase!.contentOverride = pmDoc("P 自身の本文");
+    await act(async () => {
+      await usePhaseStore.getState().loadPhasesForEntry(d.id);
+    });
+    expect(readLoadedPhaseBodySource(b.key)).toBe(UNTRACKED_PEER_BODY_SOURCE);
+    expect(isInlineAiPhaseBodyBlocked(b.key)).toBe(false);
+  });
+
+  it("小さい編集欄の写しをベースに当てても出所の記録は変えない", async () => {
+    const d = seed("codex");
+    const editor = await openTab(d);
+    const key = h.titles.at(-1)!.documentKey!;
+    expect(key).toEqual(d.key);
+    const before = readLoadedPhaseBodySource(key);
+    const mini = await openMini(key);
+
+    await type(mini, suffix);
+
+    expect(editor.state.doc.textContent).toBe(baseText + suffix);
+    expect(readLoadedPhaseBodySource(key)).toBe(before);
+    expect(isInlineAiPhaseBodyBlocked(key)).toBe(false);
+  });
+});
 
 describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, () => {
   it.each(KINDS)(

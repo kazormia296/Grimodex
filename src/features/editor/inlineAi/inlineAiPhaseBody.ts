@@ -8,6 +8,8 @@ import {
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import type { DocumentKey } from "../document/documentKey";
 
+export const UNTRACKED_PEER_BODY_SOURCE = "untracked-peer-body";
+
 // 同じ文書でも、読み込みごとに表示本文の出所を記録する。
 const loadedBodySources = new WeakMap<DocumentKey, string | null>();
 
@@ -18,6 +20,25 @@ export function recordLoadedPhaseBodySource(
   if (sourcePhaseId !== undefined) {
     loadedBodySources.set(key, sourcePhaseId);
   }
+}
+
+export function adoptPeerBodySource(
+  key: DocumentKey,
+  senderVersion: { bodySourcePhaseId?: string | null } | undefined,
+): void {
+  if (key.kind !== "codex" || key.phaseId === null) return;
+  recordLoadedPhaseBodySource(
+    key,
+    senderVersion === undefined
+      ? UNTRACKED_PEER_BODY_SOURCE
+      : senderVersion.bodySourcePhaseId,
+  );
+}
+
+export function readLoadedPhaseBodySource(
+  key: DocumentKey | null | undefined,
+): string | null | undefined {
+  return key ? loadedBodySources.get(key) : undefined;
 }
 
 /** 現在の Phase 設定で本文を AI に送れることを確認する。 */
