@@ -1,6 +1,9 @@
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { deferred } from "../test-fixtures/deferred.js";
-import { buildInitialAgentRunCheckpoint } from "./agentRunCheckpoint.js";
+import {
+  buildAgentRunResponseCheckpoint,
+  buildInitialAgentRunCheckpoint,
+} from "./agentRunCheckpoint.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type { ProfileEgressGate } from "./profileEgress.js";
@@ -487,6 +490,72 @@ it.each([
       }),
     );
     expect(f.backend.agentRunRecover).not.toHaveBeenCalled();
+  },
+);
+
+const responseToolUse = { id: "tool" };
+
+it.each([
+  ["テキスト応答", "terminal", [], false],
+  ["ツール使用のある応答", "batch", [responseToolUse], false],
+  ["台帳に記録したツール使用のある応答", "batch", [responseToolUse], true],
+] as const)(
+  "%s の中断は再開不可とし、作者の発言を返す",
+  async (_name, phase, toolUses, hasLedger) => {
+    const executionId = "execution";
+    const response = buildAgentRunResponseCheckpoint(checkpoint, {
+      executionId,
+      responseBlocks: [{ type: "text", content: "返答本文" }],
+      toolUses,
+    })!;
+    expect(response.checkpoint.phase).toBe(phase);
+    const ledger = hasLedger
+      ? [
+          {
+            toolCallId: responseToolUse.id,
+            name: "list_scenes",
+            canonicalArgs: {},
+            argsDigest: "args-digest",
+            executionId,
+            chatMessageId: assistant.id,
+            mainOwnedProvenanceId: "",
+            model: "model",
+            capabilityState: "not_issued",
+            executionState: "pending",
+          },
+        ]
+      : [];
+    const f = fixture({
+      checkpointStep: 2,
+      checkpointBytes: Buffer.byteLength(JSON.stringify(response.checkpoint)),
+      ledgerEntryCount: ledger.length,
+    });
+    f.backend.agentRunReadResumeState.mockResolvedValue(
+      JSON.stringify({
+        ...f.readState,
+        checkpoint: response.checkpoint,
+        checkpointDigest: response.digest,
+        ledger,
+      }),
+    );
+    const statusResult = await f.invoke();
+    const contentResult = await f.invoke(contentCommand, target);
+    expect(statusResult).toMatchObject(
+      value("found", {
+        phase: "not_resumable",
+        resumable: false,
+        contentAvailable: true,
+        reason: { kind: "interrupt", code: "app_shutdown" },
+      }),
+    );
+    expect(contentResult).toEqual(
+      value("found", {
+        next: "discard",
+        scope: "user_only",
+        userMessage: user,
+        assistantMessage: null,
+      }),
+    );
   },
 );
 

@@ -59,10 +59,7 @@ import {
   sendableHistory,
   turnErrorText,
 } from "./chatStoreSupport";
-import {
-  createTurnAgentRun,
-  terminalWordForAgentLoop,
-} from "./agentRunTurnWiring";
+import { createTurnAgentRun } from "./agentRunTurnWiring";
 import {
   allocateLayerBudgets,
   ensureTokenizer,
@@ -579,16 +576,15 @@ export function createChatTurnStoreActions(
           })
         : null;
       mastraTurnAdmitted = Boolean(mastraTurnAttempt);
-      const runHooks = createTurnAgentRun({
+      const agentRun = createTurnAgentRun({
         agentPath: useAgentPath && !publicWebSearchPath,
         operationId: sendTurnId,
         projectId: turnProjectId,
         chatSessionId: sessionIdForPersist,
-        userMessageId: userMsg.id,
-        assistantMessageId: assistantMsg.id,
+        preflight,
+        commandInstruction,
         workspacePath: turnWorkspaceIdentity?.path,
       });
-      const agentRun = runHooks.enabled ? runHooks : undefined;
       // Scope changes clear the live session list while the captured turn still
       // owns its persisted session and may need to finish its first title.
       const recovery = createTurnRecovery({
@@ -761,14 +757,14 @@ export function createChatTurnStoreActions(
               !message.isSummarized,
           );
 
-          let fullyInjectedIds: Set<string> = new Set();
+          const mentions = agentRun?.captureMentions(options) ?? options;
           const prepared = await get().refreshContextLayers({
             purpose: "send",
             conversationMessages: [...summarizedAgentHistory, userMsg],
             outgoingUserMessage: content,
             commandInstruction,
-            mentionedSceneIds: options?.mentionedSceneIds,
-            mentionedCodexIds: options?.mentionedCodexIds,
+            mentionedSceneIds: mentions?.mentionedSceneIds,
+            mentionedCodexIds: mentions?.mentionedCodexIds,
             agentModeOverride: useAgentPath,
             turnRoute: turnRoute ?? undefined,
             privacy: publicWebSearchPath ? "public-web" : "private",
@@ -788,7 +784,7 @@ export function createChatTurnStoreActions(
             ...layer,
           }));
           sentAgentContextTokenCount = prepared?.totalTokens ?? null;
-          fullyInjectedIds = new Set(prepared?.fullyInjectedIds ?? []);
+          const fullyInjectedIds = new Set(prepared?.fullyInjectedIds ?? []);
 
           const agentMsgs = buildAgentPayloadMessages({
             systemPrompt: systemPromptForAgent,
@@ -852,12 +848,12 @@ export function createChatTurnStoreActions(
             effectiveContextWindow,
           );
           // model-aware なツール呼び出し上限。大窓モデルほど多段探索を許す。
-          const parentMaxToolCalls = getAgentToolCallBudgetForContext(
+          const maxToolCalls = getAgentToolCallBudgetForContext(
             effectiveContextWindow,
           );
           // run_research（サブエージェント）の 1 ターンあたり呼び出し上限。
           // 各サブエージェントは独立したループ（高コスト）なので、親予算とは別枠で
-          // 厳しめに絞る。各呼び出しは parentMaxToolCalls も 1 消費する。
+          // 厳しめに絞る。各呼び出しは maxToolCalls も 1 消費する。
           let parentAuditExecutionId: string | null = null;
           const agentThinkingParams =
             turnRoute?.thinking ??
@@ -929,7 +925,7 @@ export function createChatTurnStoreActions(
             apiVariant: agentApiVariant,
             thinkingParams: agentThinkingParams,
             tokenBudget,
-            parentMaxToolCalls,
+            parentMaxToolCalls: maxToolCalls,
             systemPrompt: agentControl.researchSubagentSystem,
             limitMessage: agentControl.researchLimitMessage,
           });
@@ -989,7 +985,7 @@ export function createChatTurnStoreActions(
                   systemVolatileTail: systemVolatileTailForAgent ?? null,
                   fullyInjectedIds,
                   tokenBudget,
-                  maxToolCalls: parentMaxToolCalls,
+                  maxToolCalls,
                   contextWindow: effectiveContextWindow,
                   language: projectCtxLang === "en" ? "en" : "ja",
                   callLimitMessage: agentControl.callLimitMessage,
@@ -1043,7 +1039,7 @@ export function createChatTurnStoreActions(
                 messages: agentMsgs,
                 tools: agentTools,
                 tokenBudget,
-                maxToolCalls: parentMaxToolCalls,
+                maxToolCalls,
                 shouldAbort: shouldAbortTurn,
                 callLimitMessage: agentControl.callLimitMessage,
                 tokenBudgetMessage: agentControl.tokenBudgetMessage,
@@ -1083,9 +1079,7 @@ export function createChatTurnStoreActions(
                     transportStarted = true;
                     sendControl.transportStarted = true;
                   },
-                  startAgentRun: agentRun
-                    ? (overrides, route) => agentRun.start(overrides, route)
-                    : undefined,
+                  startAgentRun: agentRun?.startFor(tokenBudget, maxToolCalls),
                   canScheduleQuiescenceMutation,
                   shouldAbortTurn,
                   getParentAuditExecutionId: () => parentAuditExecutionId,
@@ -1142,7 +1136,6 @@ export function createChatTurnStoreActions(
             tokensIn: agentTokensIn,
             tokensOut: agentTokensOut,
             outputTruncated,
-            stoppedReason,
           } = agentLoopResult;
 
           const stoppedAgentTurnCanFinalize = canFinalizeStoppedAgentTurn();
@@ -1251,9 +1244,10 @@ export function createChatTurnStoreActions(
               : lastMsg;
           // 表示先から消えた返信は保存用に復元する。
           // 使用量と題名の確定には、従来どおり表示中の行を使う。
-          const terminalWord =
-            agentRun &&
-            terminalWordForAgentLoop({ stoppedReason, outputTruncated });
+          const terminalWord = agentRun?.terminalWordForLoop(
+            agentLoopResult,
+            stoppedAgentTurnCanFinalize ? sendControl.stopCause : undefined,
+          );
           await recovery.persistAgentTurn({
             ...(terminalWord && { terminalWord }),
             sessionId: sessionIdForPersist,
@@ -1375,6 +1369,7 @@ export function createChatTurnStoreActions(
           } else {
             turnCoordinator.release(sendControl);
           }
+          if (agentRun) await agentRun.closeUnconfirmed(sendControl.stopCause);
         }
         return;
       }
