@@ -9,8 +9,11 @@ import {
   within,
 } from "@testing-library/react";
 import { StrictMode } from "react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { AgentRunInterruptedStatus } from "@/../electron/shared/agentRunResumeWire";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  parseAgentRunResumeRequest,
+  type AgentRunInterruptedStatus,
+} from "@/../electron/shared/agentRunResumeWire";
 import type { ChatSession } from "./chatTypes";
 
 const mocks = vi.hoisted(() => ({
@@ -22,6 +25,7 @@ const mocks = vi.hoisted(() => ({
   loadBar: vi.fn(),
   loadPreview: vi.fn(),
   loadTranslations: vi.fn(),
+  loadPreservation: vi.fn(),
 }));
 vi.mock("@/application/chat/agentRunNotifyAvailability", () => ({
   get AGENT_RUN_NOTIFY_ENABLED() {
@@ -57,6 +61,15 @@ vi.mock("./components/ChatInput", () => ({
 vi.mock("./useChatSessionLifecycle", () => ({
   useChatSessionLifecycle: vi.fn(),
 }));
+vi.mock("@/features/semantic-search/scheduler", { spy: true });
+vi.mock("@/features/timelapse/captureChat", async (original) => {
+  const actual =
+    await original<typeof import("@/features/timelapse/captureChat")>();
+  return {
+    ...actual,
+    recordChatMessageAdd: vi.fn(actual.recordChatMessageAdd),
+  };
+});
 
 const title = "この返答は途中で止まりました";
 const request = "一時表示する依頼文";
@@ -87,6 +100,7 @@ const found: AgentRunInterruptedStatus = {
 };
 const statusCommand = "agent_run_interrupted_status";
 const contentCommand = "agent_run_interrupted_content";
+const closeCommand = "agent_run_close_after_preserve";
 const statusCalls = () =>
   mocks.invoke.mock.calls.filter(([command]) => command === statusCommand);
 const contentCalls = () =>
@@ -107,6 +121,7 @@ const lazyModules = [
   ["./components/InterruptedRunBar", mocks.loadBar],
   ["./components/InterruptedRunPreview", mocks.loadPreview],
   ["@/application/chat/agentRunInterruptTranslations", mocks.loadTranslations],
+  ["@/application/chat/agentRunPreservation", mocks.loadPreservation],
 ] as const;
 
 beforeEach(() => {
@@ -163,7 +178,7 @@ async function setup() {
       });
     });
   };
-  const select = (sessionId: string) =>
+  const select = (sessionId: string | null) =>
     act(async () => {
       await useChatStore.getState().selectSession(sessionId);
     });
@@ -182,6 +197,17 @@ it("旗が閉じていると追加の IPC と遅延読込がなく、空会話�
   const { ChatPanel, open, select, useChatStore } = await setup();
   open(1);
   await select("chat-a");
+  const { InterruptedRunEmptySlot, InterruptedRunSlot } =
+    await import("./components/InterruptedRunSlot");
+  const slot = render(
+    <>
+      <InterruptedRunEmptySlot>空の案内</InterruptedRunEmptySlot>
+      <InterruptedRunSlot />
+    </>,
+  );
+  await vi.dynamicImportSettled();
+  expect(mocks.invoke).not.toHaveBeenCalled();
+  slot.unmount();
   render(<ChatPanel />);
   await act(async () => {
     await useChatStore.getState().sendMessage("");
@@ -195,10 +221,17 @@ it("旗が閉じていると追加の IPC と遅延読込がなく、空会話�
   expect(screen.queryByRole("region", { name: title })).toBeNull();
   expect(statusCalls()).toHaveLength(0);
   expect(contentCalls()).toHaveLength(0);
+  // ChatPanel が既存のピンを読む IPC だけが発生する。
+  expect(mocks.invoke.mock.calls.map(([command]) => command)).toEqual([
+    "db_execute",
+    "db_execute",
+    "db_execute",
+  ]);
   expect(mocks.loadStore).not.toHaveBeenCalled();
   expect(mocks.loadBar).not.toHaveBeenCalled();
   expect(mocks.loadPreview).not.toHaveBeenCalled();
   expect(mocks.loadTranslations).not.toHaveBeenCalled();
+  expect(mocks.loadPreservation).not.toHaveBeenCalled();
 }, 15_000);
 
 it.each([
@@ -239,8 +272,14 @@ it.each([
     const band = await region();
     expect(band).toHaveTextContent(label);
     expect(
-      within(band).queryByRole("button", { name: /破棄|再開|保存をやり直す/ }),
+      within(band).queryByRole("button", { name: /破棄|再開/ }),
     ).toBeNull();
+    const retry = within(band).queryByRole("button", {
+      name: "保存をやり直す",
+    });
+    if (phase === "waiting_for_save_replay") expect(retry).toBeEnabled();
+    else expect(retry).toBeNull();
+    expect(mocks.loadPreservation).not.toHaveBeenCalled();
     expect(input).toHaveFocus();
     expect(
       screen.getByTestId("chat-scroll-container").compareDocumentPosition(band),
@@ -565,4 +604,529 @@ it("閉じた preview の応答を開き直した preview に反映しない", a
     current.resolve(requestContent);
   });
   expect(within(band).getByText(request)).toBeInTheDocument();
+});
+
+const replayRun: AgentRunInterruptedStatus = {
+  ...found,
+  phase: "waiting_for_save_replay",
+  runStatus: "finalizing",
+  contentAvailable: true,
+  userMessageComplete: false,
+  resumable: false,
+};
+const replayUser = {
+  ...requestContent.userMessage,
+  mentionedSceneIds: ["scene-b", "scene-a"],
+};
+const stoppedAssistant = {
+  id: "assistant-a",
+  createdAt: "2026-12-04T00:00:01.000Z",
+};
+const replayPlan = {
+  ...requestContent,
+  userMessage: replayUser,
+  next: "finish_replay",
+  stoppedAssistant,
+};
+const replayRequest = {
+  projectId: "project-a",
+  chatSessionId: "chat-a",
+  expectedWorkspacePath: "/workspace-a",
+};
+const replayIdentity = {
+  ...replayRequest,
+  runId: replayRun.runId,
+  expectedVersion: replayRun.version,
+};
+const messageWrites = () =>
+  mocks.invoke.mock.calls.filter(
+    ([command, args]) =>
+      command === "db_execute" &&
+      /^insert into "chat_messages"/i.test(args.sql),
+  );
+const closeCalls = () =>
+  mocks.invoke.mock.calls.filter(([command]) => command === closeCommand);
+
+const startReplay = async () => {
+  const { default: InterruptedRunBar } =
+    await import("./components/InterruptedRunBar");
+  render(<InterruptedRunBar />);
+  return screen.findByRole("button", { name: "保存をやり直す" });
+};
+
+describe("停止の保存の流し直し", () => {
+  let browser: import("@/lib/browser-mock").PersistentBrowserMock;
+  let readStatus: () => unknown;
+  let readPlan: () => unknown;
+  let closeRun: () => unknown;
+  let beforeSql: (sql: string, params: unknown[]) => void | Promise<void>;
+  const sql = (statement: string, params: unknown[] = []) =>
+    browser.invoke("db_execute", { sql: statement, params, method: "run" });
+
+  beforeEach(async () => {
+    const { createBrowserMock } = await import("@/lib/browser-mock");
+    browser = await createBrowserMock({
+      allowProtectedWriterTestFixtures: true,
+    });
+    await sql(
+      "INSERT INTO projects (id, title, language, created_at, updated_at) VALUES ('project-a', '試験', 'ja', ?, ?)",
+      [replayUser.createdAt, replayUser.createdAt],
+    );
+    await sql(
+      "INSERT INTO chat_sessions (id, project_id) VALUES ('chat-a', 'project-a')",
+    );
+    readStatus = () => replayRun;
+    readPlan = () => replayPlan;
+    closeRun = () => {
+      readStatus = () => ({ status: "none" });
+      return { status: "finished" };
+    };
+    beforeSql = () => {};
+    const realChatApi =
+      await vi.importActual<typeof import("./chatApi")>("./chatApi");
+    mocks.listMessages.mockImplementation(realChatApi.listMessages);
+    mocks.invoke.mockImplementation(async (command, args) => {
+      if (command === statusCommand) return readStatus();
+      if (command === contentCommand) return readPlan();
+      if (command === closeCommand) {
+        if (!parseAgentRunResumeRequest(closeCommand, args))
+          return { status: "refused" };
+        return closeRun();
+      }
+      if (command === "db_execute") {
+        await beforeSql(args.sql, args.params);
+        return browser.invoke(command, args);
+      }
+      return otherIpcResponse(command);
+    });
+  });
+
+  afterEach(() => {
+    browser?.close();
+    vi.restoreAllMocks();
+  });
+
+  async function openReplay() {
+    const context = await setup();
+    context.open(1);
+    await context.select("chat-a");
+    const button = await startReplay();
+    expect(mocks.loadPreservation).not.toHaveBeenCalled();
+    return { ...context, button };
+  }
+
+  async function watchChronicle() {
+    const capture = await import("@/features/timelapse/captureChat");
+    const reserve = capture.reserveChatMessageAdds;
+    const committed = vi.fn();
+    vi.spyOn(capture, "reserveChatMessageAdds").mockImplementation((events) => {
+      const reservation = reserve(events);
+      return {
+        commit() {
+          committed(events.map(({ messageId }) => messageId));
+          reservation.commit();
+        },
+        discard: reservation.discard,
+      };
+    });
+    return committed;
+  }
+
+  it.each([true, false])(
+    "予約行の有無が %s でも元の ID と時刻で保存し DB 順で反映する",
+    async (reserved) => {
+      if (reserved) {
+        await sql(
+          "INSERT INTO chat_messages (id, session_id, role, content, created_at) VALUES (?, 'chat-a', 'assistant', '', ?)",
+          [stoppedAssistant.id, stoppedAssistant.createdAt],
+        );
+      }
+      await sql(
+        "INSERT INTO chat_messages (id, session_id, role, content, created_at) VALUES ('later', 'chat-a', 'user', '後の依頼', '2026-12-04T00:00:02.000Z')",
+      );
+      const committed = await watchChronicle();
+      const { scheduleChatIndex } =
+        await import("@/features/semantic-search/scheduler");
+      const { useChatStore, button } = await openReplay();
+      fireEvent.click(button);
+      await waitFor(() =>
+        expect(screen.queryByRole("region", { name: title })).toBeNull(),
+      );
+
+      const writes = messageWrites();
+      expect(writes).toHaveLength(2);
+      expect(writes[0]?.[1].params).toEqual([
+        replayUser.id,
+        "chat-a",
+        "user",
+        replayUser.content,
+        null,
+        null,
+        null,
+        null,
+        JSON.stringify({ mentioned_scene_ids: replayUser.mentionedSceneIds }),
+        0,
+        0,
+        replayUser.createdAt,
+      ]);
+      expect(writes[1]?.[1].params.slice(0, 12)).toEqual([
+        stoppedAssistant.id,
+        "chat-a",
+        "assistant",
+        "",
+        null,
+        null,
+        null,
+        null,
+        '{"stopped":true}',
+        0,
+        0,
+        stoppedAssistant.createdAt,
+      ]);
+      expect(writes[1]?.[1].sql).toMatch(/on conflict .* do update/i);
+      expect(
+        mocks.invoke.mock.calls
+          .filter(
+            ([command, args]) =>
+              [statusCommand, contentCommand, closeCommand].includes(command) ||
+              (command === "db_execute" &&
+                /^insert into "chat_messages"/i.test(args.sql)),
+          )
+          .map(([command]) => command),
+      ).toEqual([
+        statusCommand,
+        statusCommand,
+        contentCommand,
+        "db_execute",
+        "db_execute",
+        closeCommand,
+        statusCommand,
+      ]);
+      expect(contentCalls()).toEqual([[contentCommand, replayIdentity]]);
+      expect(closeCalls()).toEqual([
+        [closeCommand, { ...replayIdentity, operationId: expect.any(String) }],
+      ]);
+      expect(committed.mock.calls).toEqual([[[replayUser.id]]]);
+      const { recordChatMessageAdd } =
+        await import("@/features/timelapse/captureChat");
+      expect(recordChatMessageAdd).not.toHaveBeenCalled();
+      expect(vi.mocked(scheduleChatIndex).mock.calls).toEqual([
+        [replayUser.id],
+      ]);
+      const messages = useChatStore.getState().messages;
+      expect(messages.map(({ id }) => id)).toEqual([
+        replayUser.id,
+        stoppedAssistant.id,
+        "later",
+      ]);
+      expect(messages[1]).toMatchObject({
+        content: "",
+        metadata: '{"stopped":true}',
+      });
+      const { visibleChatRows } = await import("./chatMessageRows");
+      const { sendableHistory } =
+        await import("@/application/chat/chatAssistantRowReservation");
+      expect(visibleChatRows(messages, false).map(({ id }) => id)).toEqual([
+        replayUser.id,
+        "later",
+      ]);
+      expect(sendableHistory(messages).map(({ id }) => id)).toEqual([
+        replayUser.id,
+        "later",
+      ]);
+    },
+  );
+
+  it.each(["依頼文", "停止行", "セッションの更新"] as const)(
+    "%s の保存が失敗したら close せず保存済みの会話を反映する",
+    async (stage) => {
+      const committed = await watchChronicle();
+      closeRun = () => ({ status: "needs_preserve" });
+      beforeSql = (statement, params) => {
+        if (
+          (/^insert/i.test(statement) &&
+            params[0] ===
+              (stage === "依頼文"
+                ? replayUser.id
+                : stage === "停止行"
+                  ? stoppedAssistant.id
+                  : null)) ||
+          (stage === "セッションの更新" &&
+            /^update "chat_sessions"/i.test(statement))
+        ) {
+          if (stage === "セッションの更新") {
+            readStatus = () => ({ ...replayRun, userMessageComplete: true });
+          }
+          throw new Error("保存失敗");
+        }
+      };
+      const { button, useChatStore } = await openReplay();
+      fireEvent.click(button);
+      await waitFor(() => expect(statusCalls()).toHaveLength(3));
+      await waitFor(() => expect(button).toBeEnabled());
+      expect(closeCalls()).toHaveLength(0);
+      expect(messageWrites()).toHaveLength(stage === "停止行" ? 2 : 1);
+      expect(committed.mock.calls).toEqual(
+        stage === "依頼文" ? [] : [[[replayUser.id]]],
+      );
+      expect(contentCalls()).toHaveLength(1);
+      expect(useChatStore.getState().messages.map(({ id }) => id)).toEqual(
+        stage === "依頼文" ? [] : [replayUser.id],
+      );
+    },
+  );
+
+  it.each(["needs_preserve", "conflict", "終端後の時間切れ"] as const)(
+    "%s の close を成功扱いせず、保存済みの会話を反映する",
+    async (result) => {
+      const { toast } = await import("sonner");
+      const failure = vi.spyOn(toast, "error");
+      closeRun = () => {
+        if (result === "終端後の時間切れ") {
+          readStatus = () => ({ status: "none" });
+          throw new Error("IPC が時間切れになった");
+        }
+        return { status: result };
+      };
+      const { button, useChatStore } = await openReplay();
+      fireEvent.click(button);
+      await waitFor(() => expect(statusCalls()).toHaveLength(3));
+      await waitFor(() =>
+        expect(failure).toHaveBeenCalledWith(
+          "停止した回の保存を確認できませんでした。",
+        ),
+      );
+      if (result === "終端後の時間切れ") {
+        expect(screen.queryByRole("region", { name: title })).toBeNull();
+      } else {
+        expect(button).toBeEnabled();
+      }
+      expect(closeCalls()).toHaveLength(1);
+      expect(contentCalls()).toHaveLength(1);
+      const messages = useChatStore.getState().messages;
+      expect(messages.map(({ id }) => id)).toEqual([
+        replayUser.id,
+        stoppedAssistant.id,
+      ]);
+      const { sendableHistory } =
+        await import("@/application/chat/chatAssistantRowReservation");
+      expect(sendableHistory(messages).map(({ id }) => id)).toEqual([
+        replayUser.id,
+      ]);
+    },
+  );
+
+  it("会話の読み直しに失敗しても close の成功を返す", async () => {
+    const { button } = await openReplay();
+    mocks.listMessages.mockRejectedValueOnce(new Error("読込みに失敗した"));
+    const { useAgentRunInterruptionStore } =
+      await import("@/application/chat/agentRunInterruptionStore");
+    const { selection, retrySave } = useAgentRunInterruptionStore.getState();
+    if (!selection) throw new Error("会話が選ばれていない");
+    await act(async () => {
+      await expect(retrySave(selection, replayRun)).resolves.toBe(true);
+    });
+    expect(button).not.toBeInTheDocument();
+  });
+
+  it("手動でやり直しても保存済みの依頼文を記録し直さない", async () => {
+    const committed = await watchChronicle();
+    closeRun = () => ({ status: "needs_preserve" });
+    const { button, useChatStore } = await openReplay();
+    fireEvent.click(button);
+    await waitFor(() => expect(closeCalls()).toHaveLength(1));
+    await waitFor(() => expect(button).toBeEnabled());
+    readStatus = () => ({
+      ...replayRun,
+      contentAvailable: false,
+      userMessageComplete: true,
+    });
+    readPlan = () => ({ ...replayPlan, scope: "none", userMessage: null });
+    closeRun = () => {
+      readStatus = () => ({ status: "none" });
+      return { status: "finished" };
+    };
+    fireEvent.click(button);
+    await waitFor(() =>
+      expect(useChatStore.getState().messages).toHaveLength(2),
+    );
+    expect(messageWrites().map(([, args]) => args.params[0])).toEqual([
+      replayUser.id,
+      stoppedAssistant.id,
+      stoppedAssistant.id,
+    ]);
+    expect(committed.mock.calls).toEqual([[[replayUser.id]]]);
+  });
+
+  it("流し直し以外の計画では保存しない", async () => {
+    readPlan = () => requestContent;
+    const { button } = await openReplay();
+    fireEvent.click(button);
+    await waitFor(() => expect(statusCalls()).toHaveLength(3));
+    expect(messageWrites()).toHaveLength(0);
+    expect(closeCalls()).toHaveLength(0);
+  });
+
+  it("帯の版が古い場合は依頼文を取得せず、新しい状態を表示する", async () => {
+    const { button } = await openReplay();
+    readStatus = () => ({
+      ...replayRun,
+      version: replayRun.version + 1,
+      phase: "interrupted_during_save",
+      runStatus: "interrupted",
+    });
+    fireEvent.click(button);
+    expect(
+      await screen.findByText("返答の保存中に止まりました。"),
+    ).toBeInTheDocument();
+    expect(contentCalls()).toHaveLength(0);
+    expect(messageWrites()).toHaveLength(0);
+    expect(closeCalls()).toHaveLength(0);
+  });
+
+  it("異なる確定行とは衝突し、上書きも close もしない", async () => {
+    await sql(
+      "INSERT INTO chat_messages (id, session_id, role, content, created_at) VALUES (?, 'chat-a', 'assistant', '確定済みの返答', ?)",
+      [stoppedAssistant.id, stoppedAssistant.createdAt],
+    );
+    const { button } = await openReplay();
+    fireEvent.click(button);
+    await waitFor(() => expect(statusCalls()).toHaveLength(3));
+    expect(closeCalls()).toHaveLength(0);
+    const { listMessages } =
+      await vi.importActual<typeof import("./chatApi")>("./chatApi");
+    expect(
+      (await listMessages("chat-a")).map(({ content }) => content),
+    ).toEqual([replayUser.content, "確定済みの返答"]);
+  });
+
+  it("同じ ID に別の依頼文が保存された競合では Chronicle に記録しない", async () => {
+    const committed = await watchChronicle();
+    readPlan = async () => {
+      await sql(
+        "INSERT INTO chat_messages (id, session_id, role, content, created_at) VALUES (?, 'chat-a', 'user', '別の依頼文', ?)",
+        [replayUser.id, replayUser.createdAt],
+      );
+      readStatus = () => ({ ...replayRun, userMessageComplete: true });
+      return replayPlan;
+    };
+    const { button } = await openReplay();
+    fireEvent.click(button);
+    await waitFor(() => expect(statusCalls()).toHaveLength(3));
+    await waitFor(() => expect(button).toBeEnabled());
+    expect(committed).not.toHaveBeenCalled();
+    expect(closeCalls()).toHaveLength(0);
+  });
+
+  it.each([
+    "会話",
+    "プロジェクト",
+    "作業領域",
+    "生成開始",
+    "停止開始",
+  ] as const)("計画を待つ途中の %s の変化で書き込まない", async (change) => {
+    const plan = deferred<unknown>();
+    readPlan = () => plan.promise;
+    const { open, select, useChatStore, button } = await openReplay();
+    const { publishCurrentProjectId } =
+      await import("@/application/project/currentProjectAuthority");
+    const { acquireQuiescenceLease } =
+      await import("@/application/lifecycle/quiescenceLease");
+    const { flushQuiescenceProviderStage } =
+      await import("@/lib/quiescenceProviders");
+    fireEvent.click(button);
+    await waitFor(() => expect(contentCalls()).toHaveLength(1));
+    let release: (() => void) | undefined;
+    if (change === "会話") await select(null);
+    if (change === "プロジェクト") publishCurrentProjectId("project-b");
+    if (change === "作業領域") open(2);
+    if (change === "生成開始")
+      act(() => useChatStore.setState({ isStreaming: true }));
+    if (change === "停止開始")
+      release = acquireQuiescenceLease("window-close").release;
+    try {
+      await act(async () => {
+        plan.resolve(replayPlan);
+        await flushQuiescenceProviderStage("scoped-mutations");
+      });
+      expect(messageWrites()).toHaveLength(0);
+      expect(closeCalls()).toHaveLength(0);
+    } finally {
+      await act(async () => release?.());
+    }
+  });
+
+  it.each(["生成中", "停止中"] as const)(
+    "%s に押しても新しい保存を始めない",
+    async (state) => {
+      const { button, useChatStore } = await openReplay();
+      const { acquireQuiescenceLease } =
+        await import("@/application/lifecycle/quiescenceLease");
+      let release: (() => void) | undefined;
+      // ボタンが消える前に操作が届いても開始しない。
+      await act(async () => {
+        if (state === "生成中") useChatStore.setState({ isStreaming: true });
+        else release = acquireQuiescenceLease("window-close").release;
+        fireEvent.click(button);
+        await vi.dynamicImportSettled();
+      });
+      expect(contentCalls()).toHaveLength(0);
+      expect(messageWrites()).toHaveLength(0);
+      expect(closeCalls()).toHaveLength(0);
+      await act(async () => release?.());
+    },
+  );
+
+  it("停止の drain が進行中の保存を待ち、後続の停止行と close は実行しない", async () => {
+    const committed = await watchChronicle();
+    const inserted = deferred<void>();
+    beforeSql = (statement, params) =>
+      /^insert/i.test(statement) && params[0] === replayUser.id
+        ? inserted.promise
+        : undefined;
+    const { button } = await openReplay();
+    const { acquireQuiescenceLease } =
+      await import("@/application/lifecycle/quiescenceLease");
+    const { flushQuiescenceProviderStage } =
+      await import("@/lib/quiescenceProviders");
+    fireEvent.click(button);
+    await waitFor(() => expect(messageWrites()).toHaveLength(1));
+    const lease = acquireQuiescenceLease("window-close");
+    try {
+      const drained = vi.fn();
+      const flush =
+        flushQuiescenceProviderStage("scoped-mutations").then(drained);
+      await act(async () => {});
+      expect(drained).not.toHaveBeenCalled();
+      await act(async () => {
+        inserted.resolve();
+        await flush;
+      });
+      expect(drained).toHaveBeenCalledOnce();
+      expect(messageWrites()).toHaveLength(1);
+      expect(closeCalls()).toHaveLength(0);
+      expect(committed.mock.calls).toEqual([[[replayUser.id]]]);
+    } finally {
+      inserted.resolve();
+      await act(async () => lease.release());
+    }
+  });
+
+  it("二度押ししても一度だけ保存し、処理中のボタンを無効にする", async () => {
+    const plan = deferred<unknown>();
+    readPlan = () => plan.promise;
+    const { button } = await openReplay();
+    act(() => {
+      fireEvent.click(button);
+      fireEvent.click(button);
+    });
+    await waitFor(() => expect(contentCalls()).toHaveLength(1));
+    expect(button).toBeDisabled();
+    expect(await region()).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByText("停止した回を保存しています…")).toBeInTheDocument();
+    await act(async () => plan.resolve(replayPlan));
+    await waitFor(() => expect(closeCalls()).toHaveLength(1));
+    expect(contentCalls()).toHaveLength(1);
+    expect(messageWrites()).toHaveLength(2);
+  });
 });

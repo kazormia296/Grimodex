@@ -1,8 +1,12 @@
 import { Suspense, lazy, useId, useMemo } from "react";
 import { atom, useAtom } from "jotai";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import { ensureAgentRunInterruptTranslations } from "@/application/chat/agentRunInterruptTranslations";
-import type { InterruptedConversation } from "@/application/chat/agentRunInterruptionStore";
+import {
+  useAgentRunInterruptionStore,
+  type InterruptedConversation,
+} from "@/application/chat/agentRunInterruptionStore";
 import { useInterruptedRun } from "../useInterruptedRun";
 
 const InterruptedRunPreview = lazy(() => import("./InterruptedRunPreview"));
@@ -23,6 +27,8 @@ export default function InterruptedRunBar({
 }: InterruptedRunBarProps) {
   const { t } = useTranslation();
   const interruption = useInterruptedRun();
+  const saving = useAgentRunInterruptionStore((state) => state.saving);
+  const retrySave = useAgentRunInterruptionStore((state) => state.retrySave);
   const headingId = useId();
   const previewId = useId();
   const [opened, setOpened] = useAtom(
@@ -30,6 +36,7 @@ export default function InterruptedRunBar({
   );
   if (!interruption) return null;
   const { run, selection } = interruption;
+  const waitingForSave = run.phase === "waiting_for_save_replay";
   const expanded =
     opened?.selection === selection &&
     opened.runId === run.runId &&
@@ -37,6 +44,8 @@ export default function InterruptedRunBar({
   let message;
   if (isResuming) {
     message = "agentRunInterrupt.resuming";
+  } else if (saving && waitingForSave) {
+    message = "agentRunInterrupt.savingStoppedTurn";
   } else if (run.phase === "blocked" || run.phase === "not_resumable") {
     message =
       run.reason?.kind === "blocked" || run.reason?.kind === "not_resumable"
@@ -50,13 +59,29 @@ export default function InterruptedRunBar({
     <section
       role="region"
       aria-labelledby={headingId}
-      aria-busy={isResuming}
+      aria-busy={isResuming || (waitingForSave && saving)}
       className="min-w-0 shrink-0 border-t border-border bg-muted/30 px-4 py-2 text-sm"
     >
       <h3 id={headingId} className="font-medium">
         {t("agentRunInterrupt.title")}
       </h3>
       <p className="text-muted-foreground">{t(message)}</p>
+      {waitingForSave && !isResuming && (
+        <button
+          type="button"
+          disabled={saving}
+          aria-busy={saving}
+          className="mt-1 text-xs underline disabled:opacity-50"
+          onClick={() => {
+            void retrySave(selection, run).then((saved) => {
+              if (saved === false)
+                toast.error(t("agentRunInterrupt.saveReplayFailed"));
+            });
+          }}
+        >
+          {t("agentRunInterrupt.retrySave")}
+        </button>
+      )}
       {run.contentAvailable && !isResuming && (
         <>
           <button

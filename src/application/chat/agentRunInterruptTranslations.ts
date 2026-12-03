@@ -10,6 +10,9 @@ const translations = {
       interrupted_during_save: "返答の保存中に止まりました。",
       saved_pending_discard: "内容は会話に残っています。",
       waiting_for_save_replay: "停止した回は会話への保存を待っています。",
+      retrySave: "保存をやり直す",
+      savingStoppedTurn: "停止した回を保存しています…",
+      saveReplayFailed: "停止した回の保存を確認できませんでした。",
       resuming: "再開しています…",
       stateUnavailable: "再開に必要な記録を確認できませんでした。",
       showRequest: "依頼文を表示",
@@ -45,6 +48,9 @@ const translations = {
       saved_pending_discard: "The saved content is in the conversation.",
       waiting_for_save_replay:
         "The stopped turn is waiting to be saved to the conversation.",
+      retrySave: "Retry saving",
+      savingStoppedTurn: "Saving the stopped turn…",
+      saveReplayFailed: "Could not confirm that the stopped turn was saved.",
       resuming: "Resuming…",
       stateUnavailable:
         "The information needed to resume could not be verified.",

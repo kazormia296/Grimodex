@@ -4,12 +4,15 @@ import type {
   AgentRunResumeRequests,
 } from "@/../electron/shared/agentRunResumeWire";
 import {
+  canScheduleQuiescenceMutation,
   isQuiescenceLeaseActive,
   isRendererTeardownStarted,
   subscribeQuiescenceLease,
 } from "@/application/lifecycle/quiescenceLease";
 import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
 import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
+import type { ChatTurnRuntime } from "./chatTurnRuntime";
+import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { invokeAgentRunInterruptedStatus } from "@/lib/agentRunResumeApi";
 import {
@@ -30,20 +33,33 @@ export interface InterruptedConversation {
 interface AgentRunInterruptionState {
   selection: InterruptedConversation | null;
   byConversation: ReadonlyMap<string, InterruptionStatus>;
+  saving: boolean;
+  retrySave: (
+    selection: InterruptedConversation,
+    run: AgentRunInterruptedStatus,
+  ) => Promise<boolean | undefined>;
 }
 
 export const useAgentRunInterruptionStore = create<AgentRunInterruptionState>(
-  () => ({ selection: null, byConversation: new Map() }),
+  () => ({
+    selection: null,
+    byConversation: new Map(),
+    saving: false,
+    retrySave: async () => undefined,
+  }),
 );
 
 export function observeInterruptedRuns({
   get,
+  set,
   subscribe,
-}: Pick<ChatTurnStorePorts, "get" | "subscribe">) {
+  turnRuntime,
+}: ChatTurnStorePorts & { turnRuntime: ChatTurnRuntime }) {
   let workspace = getCurrentWorkspaceIdentity();
-  let inFlight: Promise<void> | null = null;
+  let inFlight: Promise<InterruptionStatus | undefined> | null = null;
+  let stopReplay: (() => void) | undefined;
 
-  function refresh(): Promise<void> | undefined {
+  function refresh(): Promise<InterruptionStatus | undefined> | undefined {
     const { selection } = useAgentRunInterruptionStore.getState();
     if (
       !selection ||
@@ -66,11 +82,89 @@ export function observeInterruptedRuns({
           selection: typeof status === "object" ? selection : { ...selection },
           byConversation: new Map(byConversation).set(selection.key, status),
         }));
+        return status;
       },
     );
     inFlight = read;
     return read;
   }
+
+  useAgentRunInterruptionStore.setState({
+    async retrySave(selection, run) {
+      const isCurrent = () =>
+        useAgentRunInterruptionStore.getState().selection === selection &&
+        isCurrentWorkspaceIdentity(selection.workspace) &&
+        getLoadedProjectId() === selection.request.projectId &&
+        get().activeSessionId === selection.request.chatSessionId &&
+        !get().isLoadingMessages;
+      let stopped = false;
+      const matchesRun = () => {
+        const current = useAgentRunInterruptionStore
+          .getState()
+          .byConversation.get(selection.key);
+        return (
+          typeof current === "object" &&
+          current.phase === "waiting_for_save_replay" &&
+          current.runId === run.runId &&
+          current.version === run.version
+        );
+      };
+      const canWrite = () =>
+        !stopped &&
+        isCurrent() &&
+        matchesRun() &&
+        canScheduleQuiescenceMutation() &&
+        !get().isStreaming &&
+        !turnRuntime.coordinator.current() &&
+        !turnRuntime.hasPendingCompletedTurnPersistence({
+          kind: "session-id",
+          sessionId: selection.request.chatSessionId,
+        }) &&
+        !isWriteRestrictedByLicense();
+      if (
+        useAgentRunInterruptionStore.getState().saving ||
+        run.phase !== "waiting_for_save_replay" ||
+        !canWrite()
+      )
+        return;
+
+      stopReplay = () => {
+        stopped = true;
+      };
+      useAgentRunInterruptionStore.setState({ saving: true });
+      const replay = async () => {
+        const refreshCurrent = async () => {
+          if (!isCurrent()) return;
+          inFlight = null;
+          return refresh();
+        };
+        try {
+          const preservation = await import("./agentRunPreservation").catch(
+            () => null,
+          );
+          if (!preservation) {
+            await refreshCurrent();
+            return false;
+          }
+          if (!canWrite()) return;
+          return await preservation.replayStoppedTurn({
+            request: selection.request,
+            run,
+            canWrite,
+            refresh: refreshCurrent,
+            showMessages: (messages) => set({ messages }),
+          });
+        } catch {
+          return false;
+        } finally {
+          stopReplay = undefined;
+          useAgentRunInterruptionStore.setState({ saving: false });
+        }
+      };
+      // 進行中の addMessage は drain で待ち、保存の再試行には登録しない。
+      return turnRuntime.trackTurn(replay());
+    },
+  });
 
   function observeSelection(): void {
     const { activeWorkspacePath, workspaceOpenRevision, workspaceHydrated } =
@@ -127,6 +221,7 @@ export function observeInterruptedRuns({
   subscribeQuiescenceLease((change) => {
     if (change.active) {
       inFlight = null;
+      stopReplay?.();
     } else if (change.releaseDisposition !== "renderer-teardown") {
       void refresh();
     }
