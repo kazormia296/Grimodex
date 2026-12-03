@@ -13,6 +13,7 @@ import {
   assertInlineAiPhaseBodyCanSend,
   InlineAiPhaseBodyBlockedError,
   isInlineAiPhaseBodyBlocked,
+  readLoadedPhaseBodySource,
   recordLoadedPhaseBodySource,
 } from "./inlineAiPhaseBody";
 
@@ -170,6 +171,22 @@ describe("インライン AI への項目本文の送信判定", () => {
 describe("インライン AI への Phase 本文の送信判定", () => {
   beforeEach(() => {
     setBaseMode("always");
+  });
+
+  it("読み込んだ本文の出所を未記録、項目のベース、Phase の ID に区別する", () => {
+    const key = documentKeyFromBinding(documentKey);
+
+    expect(readLoadedPhaseBodySource(key)).toBeUndefined();
+    expect(readLoadedPhaseBodySource(null)).toBeUndefined();
+    expect(readLoadedPhaseBodySource(undefined)).toBeUndefined();
+    recordLoadedPhaseBodySource(key, null);
+    expect(readLoadedPhaseBodySource(key)).toBeNull();
+    recordLoadedPhaseBodySource(key, hiddenPhase.id);
+    recordLoadedPhaseBodySource(key, undefined);
+    expect(readLoadedPhaseBodySource(key)).toBe(hiddenPhase.id);
+    expect(
+      readLoadedPhaseBodySource(documentKeyFromBinding(documentKey)),
+    ).toBeUndefined();
   });
 
   it("基本設定も Phase も公開なら Phase の本文を送れる", () => {

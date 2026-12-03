@@ -21,6 +21,7 @@ import {
   type SceneBeatIndexState,
 } from "@/features/editor/sceneEditorTransactionPipeline";
 import { setLogicalScrollOffset } from "@/features/editor/editorLayout";
+import { readLoadedPhaseBodySource } from "@/features/editor/inlineAi/inlineAiPhaseBody";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { useTabStore } from "@/features/editor/tabStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
@@ -369,7 +370,13 @@ export function useEditorPaneTipTap({
                 documentKey,
                 e.getJSON(),
                 editorInstanceIdRef.current,
-                createSenderVersionReader(mutationGate, splitLineage.current()),
+                createSenderVersionReader(
+                  mutationGate,
+                  splitLineage.current(),
+                  documentKey.kind === "codex"
+                    ? readLoadedPhaseBodySource(documentKey)
+                    : undefined,
+                ),
               );
             markEnd("editor.setLiveContent");
           }
