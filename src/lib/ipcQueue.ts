@@ -1,4 +1,5 @@
 import type { AGENT_RUN_NOTIFY_COMMAND } from "@/../electron/shared/agentRunLifecycleWire";
+import type { AgentRunResumeWriteCommand } from "@/../electron/shared/agentRunResumeWire";
 import {
   createQuiescenceProviderId,
   registerQuiescenceProvider,
@@ -228,7 +229,8 @@ export function enqueueTrackedMutationIpc<T>(
   cmd:
     | "mastra_agent_turn_answer"
     | "mastra_agent_turn_cancel"
-    | typeof AGENT_RUN_NOTIFY_COMMAND,
+    | typeof AGENT_RUN_NOTIFY_COMMAND
+    | AgentRunResumeWriteCommand,
   run: () => Promise<T>,
   timeoutMs?: number,
 ): Promise<T> {
