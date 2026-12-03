@@ -36,7 +36,7 @@ type InterruptedOperation = InterruptedTarget & { operationId: string };
 export type AgentRunResumeRequests = {
   [interruptedStatus]: InterruptedScope;
   [interruptedContent]: InterruptedTarget;
-  [closeAfterPreserve]: InterruptedOperation;
+  [closeAfterPreserve]: InterruptedOperation & { historyCutMessageId?: string };
   [resume]: InterruptedOperation & {
     requestId: string;
     provider?: string | null;
@@ -356,7 +356,12 @@ export function parseAgentRunResumeRequest<C extends AgentRunResumeCommand>(
   if (prototype !== Object.prototype && prototype !== null) return;
 
   const required = REQUIRED_KEYS[command];
-  const optional = command === resume ? OVERRIDE_KEYS : [];
+  const optional =
+    command === resume
+      ? OVERRIDE_KEYS
+      : command === closeAfterPreserve
+        ? ["historyCutMessageId"]
+        : [];
   const keys = [...required, ...optional];
   if (
     Reflect.ownKeys(value).some(
@@ -370,11 +375,16 @@ export function parseAgentRunResumeRequest<C extends AgentRunResumeCommand>(
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
     if (descriptor && !Object.hasOwn(descriptor, "value")) return;
     const field: unknown = descriptor?.value;
-    if ((field === undefined || field === null) && optional.includes(key)) {
+    if (key === "historyCutMessageId") {
+      if (!descriptor) continue;
+      if (!isBoundedId(field)) return;
+    } else if (
+      (field === undefined || field === null) &&
+      optional.includes(key)
+    ) {
       if (field === null) request[key] = field;
       continue;
-    }
-    if (key === "expectedVersion") {
+    } else if (key === "expectedVersion") {
       if (
         typeof field !== "number" ||
         !Number.isSafeInteger(field) ||

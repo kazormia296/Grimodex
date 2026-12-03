@@ -107,3 +107,53 @@ it("読み取りの operationId と再開以外の requestId を拒む", () => {
     parseAgentRunResumeRequest("agent_run_close_after_preserve", resume),
   ).toBeUndefined();
 });
+
+it("履歴切断の対象 ID は close に限って省略または有効な文字列を受け付ける", () => {
+  const command = "agent_run_close_after_preserve";
+  const input = { ...operation, historyCutMessageId: "x".repeat(512) };
+  expect(parseAgentRunResumeRequest(command, operation)).toEqual(operation);
+  expect(parseAgentRunResumeRequest(command, input)).toEqual(input);
+  for (const historyCutMessageId of [
+    null,
+    undefined,
+    1,
+    {},
+    "",
+    " id",
+    "id ",
+    "x".repeat(513),
+  ]) {
+    expect(
+      parseAgentRunResumeRequest(command, {
+        ...operation,
+        historyCutMessageId,
+      }),
+    ).toBeUndefined();
+  }
+  const get = vi.fn(() => "cut");
+  expect(
+    parseAgentRunResumeRequest(
+      command,
+      Object.defineProperty({ ...operation }, "historyCutMessageId", { get }),
+    ),
+  ).toBeUndefined();
+  expect(get).not.toHaveBeenCalled();
+  expect(
+    parseAgentRunResumeRequest(command, {
+      ...input,
+      originUserCreatedAt: "時刻",
+    }),
+  ).toBeUndefined();
+  for (const [other, request] of [
+    ["agent_run_interrupted_status", scope],
+    ["agent_run_interrupted_content", target],
+    ["agent_run_resume", resume],
+  ] as const) {
+    expect(
+      parseAgentRunResumeRequest(other, {
+        ...request,
+        historyCutMessageId: "cut",
+      }),
+    ).toBeUndefined();
+  }
+});
