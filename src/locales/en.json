@@ -2620,6 +2620,7 @@
       "summaryLabel": "Summary",
       "empty": "(empty)",
       "contentLabel": "Description",
+      "bodyOpenInCentralEditor": "The body is read-only here because it is open in the central editor.",
       "customDetailsTitle": "Custom Details",
       "showBaseContent": "Show base description",
       "selectPlaceholder": "— Select —",

@@ -1401,6 +1401,11 @@ describe("読み直しと版の組", () => {
       const stored = () =>
         phase ? textOf(h.phase!.contentOverride) : dbText();
       await s.centralReady(initial);
+      let release!: () => void;
+      h.holdPhaseReadOnce = new Promise<void>((resolve) => (release = resolve));
+      s.resize(NARROW);
+      await sleep(400);
+      // 読み直しの応答待ちに、タブを開いて打つ。
       const tabView = render(
         <div style={{ width: 600, height: 400 }}>
           <EditorPane
@@ -1420,15 +1425,76 @@ describe("読み直しと版の組", () => {
         expect(tabEditor()!.state.doc.textContent).toBe(initial);
       }, SAVED);
       await sleep(300);
-      let release!: () => void;
-      h.holdPhaseReadOnce = new Promise<void>((resolve) => (release = resolve));
-      s.resize(NARROW);
-      await sleep(400);
       await s.typeAtEnd(tabEditor()!, "(T1)");
       await waitFor(() => expect(stored()).toBe(`${initial}(T1)`), SAVED);
       await sleep(300);
       release();
-      await waitFor(() => expect(s.detailVisible()).toBe(true), SAVED);
+      // タブが開いている間、詳細欄の本文は見えて読むだけ。
+      await waitFor(() => {
+        expect(s.detailVisible()).toBe(true);
+        expect(s.detail()!.isEditable).toBe(false);
+      }, SAVED);
+      tabView.unmount();
+      await waitFor(() => {
+        expect(s.detail()!.isEditable).toBe(true);
+        expect(s.detail()!.state.doc.textContent).toBe(`${initial}(T1)`);
+      }, SAVED);
+      await sleep(500);
+      await s.typeAtEnd(s.detail()!, "(D1)");
+      await waitFor(() => expect(stored()).toContain("(D1)"), SAVED);
+      expect(stored()).toBe(`${initial}(T1)(D1)`);
+    },
+    T,
+  );
+
+  it.each(["base", "Phase"])(
+    "広い表示でエディタ領域のタブを開いたまま狭くすると %s の本文欄は読むだけで、閉じた後の入力はタブの文の上に保存する",
+    async (kind) => {
+      const phase = kind === "Phase";
+      const s = await setup(WIDE, { phase });
+      const initial = phase ? "phase." : "start.";
+      const stored = () =>
+        phase ? textOf(h.phase!.contentOverride) : dbText();
+      await s.centralReady(initial);
+      const tabView = render(
+        <div style={{ width: 600, height: 400 }}>
+          <EditorPane
+            nodeId={s.id}
+            contentType="codex"
+            groupIndex={1}
+            onFocus={() => {}}
+          />
+        </div>,
+      );
+      const tabEditor = () =>
+        (h.editors as TiptapEditor[]).find(
+          (e) => !e.isDestroyed && tabView.container.contains(e.view.dom),
+        );
+      await waitFor(() => {
+        expect(tabEditor()?.isEditable).toBe(true);
+        expect(tabEditor()!.state.doc.textContent).toBe(initial);
+      }, SAVED);
+      await sleep(300);
+      s.resize(NARROW);
+      await waitFor(() => {
+        expect(s.detailVisible()).toBe(true);
+        expect(s.detail()!.isEditable).toBe(false);
+      }, SAVED);
+      expect(
+        s.view.getByTestId("codex-body-center-notice").getClientRects().length,
+      ).toBeGreaterThan(0);
+      expect(s.detail()!.state.doc.textContent).toBe(initial);
+      await s.typeAtEnd(tabEditor()!, "(T1)");
+      await waitFor(() => expect(stored()).toBe(`${initial}(T1)`), SAVED);
+      await sleep(500);
+      expect(s.detail()!.isEditable).toBe(false);
+      expect(s.detail()!.state.doc.textContent).toBe(`${initial}(T1)`);
+      tabView.unmount();
+      await waitFor(() => {
+        expect(s.detail()!.isEditable).toBe(true);
+        expect(s.detail()!.state.doc.textContent).toBe(`${initial}(T1)`);
+      }, SAVED);
+      expect(s.view.queryByTestId("codex-body-center-notice")).toBeNull();
       await sleep(500);
       await s.typeAtEnd(s.detail()!, "(D1)");
       await waitFor(() => expect(stored()).toContain("(D1)"), SAVED);
@@ -1615,6 +1681,60 @@ describe("読み直しと版の組", () => {
         screen: reading().value,
         db: String(h.row!.readings).includes(`${typed}い`),
       }).toEqual({ screen: `${typed}い`, db: true });
+    },
+    T,
+  );
+});
+
+describe("狭い表示の詳細欄と、同じ項目を開いた中央のタブ", () => {
+  it(
+    "中央を開く前に詳細欄を保存し、開いている間は本文欄に打てず、閉じると読み直して打てる",
+    async () => {
+      const s = await setup(NARROW);
+      await s.detailReady("start.");
+      await waitFor(() => expect(s.detail()!.isEditable).toBe(true));
+      await s.typeAtEnd(s.detail()!, "(D1)");
+      expect(s.contentSaves()).toEqual([]);
+      const tab = render(
+        <div style={{ width: 600, height: 500 }}>
+          <EditorPane
+            nodeId={s.id}
+            contentType="codex"
+            groupIndex={0}
+            onFocus={() => {}}
+          />
+        </div>,
+      );
+      await s.centralReady("start.(D1)");
+      const notice = () => s.view.queryByTestId("codex-body-center-notice");
+      expect(notice()!.getClientRects().length).toBeGreaterThan(0);
+      expect(notice()!.textContent).toBe(
+        i18next.t("codex.detail.bodyOpenInCentralEditor"),
+      );
+      expect(s.detailVisible()).toBe(true);
+      const locked = s.detail()!;
+      expect(locked.view.dom.getAttribute("contenteditable")).toBe("false");
+      await userEvent.click(locked.view.dom);
+      await userEvent.keyboard("(X)");
+      expect(locked.state.doc.textContent).not.toContain("(X)");
+      await s.typeAtEnd(s.central()!, "(T1)");
+      await waitFor(() => expect(dbText()).toBe("start.(D1)(T1)"), SAVED);
+      await s.typeAtEnd(s.central()!, "(T2)");
+      tab.unmount();
+      await waitFor(
+        () => {
+          expect(s.detail()!.isEditable).toBe(true);
+          expect(s.detail()!.state.doc.textContent).toBe("start.(D1)(T1)(T2)");
+        },
+        { timeout: 10_000 },
+      );
+      expect(notice()).toBeNull();
+      await s.typeAtEnd(s.detail()!, "(D2)");
+      await waitFor(
+        () => expect(dbText()).toBe("start.(D1)(T1)(T2)(D2)"),
+        SAVED,
+      );
+      expect(s.contentSaves().every((save) => save.ok)).toBe(true);
     },
     T,
   );

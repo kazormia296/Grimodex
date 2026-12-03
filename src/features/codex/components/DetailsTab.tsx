@@ -62,6 +62,10 @@ interface DetailsTabProps {
   bodyHidden?: boolean;
   /** 本文欄から本文を書かない。 */
   bodyWriteBlocked?: boolean;
+  /** タブの中央がある間と、その後の読み直しまで。欄は見せて入力を止める。 */
+  bodyReadOnly?: boolean;
+  /** タブの中央がこの項目を持つ。読むだけの理由を表示する。 */
+  openInCentralTab?: boolean;
   /** 中央が閉じた後に DB を読み直した回数。本文欄を作り直す。 */
   bodyReloadToken?: number;
   /** この tab が持つ Phase の未保存を、親が保存し切るための口。 */
@@ -79,6 +83,8 @@ export function DetailsTab({
   readOnly = false,
   bodyHidden = false,
   bodyWriteBlocked = false,
+  bodyReadOnly = false,
+  openInCentralTab = false,
   bodyReloadToken = 0,
   phaseBodyFlushes,
   onBodySaved,
@@ -909,6 +915,15 @@ export function DetailsTab({
             {t("codex.detail.openInEditor")}
           </button>
         </div>
+        {openInCentralTab && (
+          <p
+            role="status"
+            data-testid="codex-body-center-notice"
+            className="mb-1 text-[11px] text-muted-foreground"
+          >
+            {t("codex.detail.bodyOpenInCentralEditor")}
+          </p>
+        )}
         {/* フェーズによるcontentOverrideがある場合は左ボーダーで強調 */}
         <div
           hidden={bodyHidden}
@@ -927,8 +942,9 @@ export function DetailsTab({
             liveDocumentKey={contentLiveDocumentKey}
             onExternalSync={contentExternalSync}
             externalContent={contentExternalContent}
-            readOnly={readOnly || isPreviewMode}
+            readOnly={readOnly || isPreviewMode || bodyReadOnly}
             writeBlocked={bodyWriteBlocked}
+            centerClaimEntryId={entry.id}
           />
         </div>
 

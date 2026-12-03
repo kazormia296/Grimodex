@@ -62,6 +62,10 @@ import type { SceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import type { DeferredPeerPersist } from "./useEditorPaneSave";
 import type { AutoSave } from "@/hooks/useAutoSave";
 import type { EditorDocumentSession } from "./document/useEditorDocumentSession";
+import {
+  useCenterBodyPaneClaims,
+  type CenterBodyAttempt,
+} from "./useCenterBodyPaneClaims";
 
 export interface EditorCursorState {
   from: number;
@@ -182,6 +186,8 @@ export function useEditorPaneDocumentLoad({
     null,
   );
   const loadedCodexTabOverrideRef = useRef<string | null>(null);
+  // この呼び出しは useAutoSave（useEditorPaneSave）より後。順を変えない。
+  const beginCenterBody = useCenterBodyPaneClaims();
   const externalReloadRef = useRef({
     key: activeDocumentStateKey,
     nonce: externalReloadNonce,
@@ -238,12 +244,18 @@ export function useEditorPaneDocumentLoad({
       const prevId = prevSceneIdRef.current;
       let loadStarted = false;
       let attemptedKey: DocumentKey | null = null;
+      let centerBody: CenterBodyAttempt | undefined;
       try {
         if (preserveCurrentLoadedDocumentRef.current === nodeId) {
           preserveCurrentLoadedDocumentRef.current = null;
           setIsSceneContentLoading(false);
           return;
         }
+        // タブの中央がこの項目を持つことを、最初の await より前に登録する（詳細欄の
+        // 本文はここから読むだけ）。広い表示の中央（phaseIdOverride）は別の受け渡し。
+        centerBody = beginCenterBody(
+          isCodexMode && phaseIdOverride === undefined ? nodeId : null,
+        );
         // The render-time key reset above keeps this ref aligned with the
         // currently loaded canonical document without making this load effect
         // re-run merely because commitLoad published its key.
@@ -281,6 +293,18 @@ export function useEditorPaneDocumentLoad({
           await flush();
         }
         if (isLoadStale()) return;
+        // 中央が DB を読む前に、詳細欄の未保存の本文を保存する。codex のタブ以外は
+        // ここで await しない。
+        const detailSave = centerBody.saveDetailDrafts();
+        if (detailSave) {
+          const saved = await detailSave;
+          if (isLoadStale()) return;
+          if (!saved) {
+            centerBody.giveUpUnsavedDetail();
+            return;
+          }
+        }
+        centerBody.commit();
         cancel();
         saveSceneIdRef.current = nodeId;
         // Invalidate the save binding before loading the next document. The
@@ -646,6 +670,7 @@ export function useEditorPaneDocumentLoad({
           }
           loadedTimelapseDescriptorRef.current = null;
           mutationGate.failLoad();
+          centerBody?.fail();
           setLoadedProjection(null, null, "", "");
           if (getFocusedEditor() === editorRef.current) {
             useFocusedContentEditorStore.getState().setCurrent(null, null);
@@ -674,6 +699,7 @@ export function useEditorPaneDocumentLoad({
         }
         throw err;
       } finally {
+        centerBody?.abandon();
         markEnd("editor.switchScene");
       }
     }
@@ -694,6 +720,7 @@ export function useEditorPaneDocumentLoad({
     cancel,
     isCodexMode,
     isEntryMode,
+    beginCenterBody,
     isFileBacked,
     treeNodeType,
     contentType,

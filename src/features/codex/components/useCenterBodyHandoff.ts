@@ -2,6 +2,13 @@ import i18next from "i18next";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  isCenterBodyClaimed,
+  subscribeCenterBodyClaims,
+  isCenterBodyTakenOver,
+  useCenterBodyClaimed,
+  useCenterBodyTakenOver,
+} from "@/features/editor/centerBodyClaims";
 import { flushAutoSavesForEntity } from "@/hooks/useAutoSave";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 
@@ -39,6 +46,11 @@ function hasCodexConflict(
 /**
  * 同じ本文を中央と詳細欄の 2 か所から書かないための受け渡し。欄は mount した
  * まま隠す（unmount の保存が古い本文を書き戻さないようにする）。
+ *
+ * 中央はもう 1 つあり得る。Codex のタブ（centerBodyClaims の登録）がこの項目を
+ * 持つ間は、欄を隠さずに読むだけにする。中央が読んだ後は、どちらの場合も、本文を
+ * 書くのは DB を読み直した後から。タブの中央が読まずに登録を下ろした時（詳細欄の
+ * 保存の失敗など）は、読み直さずに欄の下書きを残す。
  */
 export function useCenterBodyHandoff({
   entryId,
@@ -48,9 +60,27 @@ export function useCenterBodyHandoff({
   loadBodyAfterCenter,
   onCenterReady,
 }: Options) {
-  // 中央があった後は、DB を読み直すまで欄の本文は古いかもしれない。
-  const [stale, setStale] = useState(false);
-  if (center === "mounted" && !stale) setStale(true);
+  const claimed = useCenterBodyClaimed("codex", entryId);
+  const takenOver = useCenterBodyTakenOver("codex", entryId);
+  // 中央があった後は、DB を読み直すまで欄の本文は古いかもしれない。読み直すまで、
+  // 広い表示の中央の後は欄を隠し、タブの中央の後は読むだけにする。
+  const [staleAfter, setStaleAfter] = useState<"wide" | "tab" | null>(null);
+  if (center === "mounted") {
+    if (staleAfter !== "wide") setStaleAfter("wide");
+  } else if (takenOver && staleAfter !== "tab") {
+    setStaleAfter("tab");
+  }
+  const stale = staleAfter !== null;
+  // 再描画の前に解けた登録も、読み直しの対象にする（欄の入力を止めたままにしない）。
+  useEffect(
+    () =>
+      subscribeCenterBodyClaims(() => {
+        if (isCenterBodyTakenOver("codex", entryId)) {
+          setStaleAfter((current) => current ?? "tab");
+        }
+      }),
+    [entryId],
+  );
 
   const conflictCount = useExternalWriteStore((state) =>
     hasCodexConflict(state.conflicts, entryId),
@@ -62,7 +92,7 @@ export function useCenterBodyHandoff({
   const [failedAttempt, setFailedAttempt] = useState<string | null>(null);
   if (center !== "preparing" && failedAttempt !== null) setFailedAttempt(null);
   const preparing = center === "preparing" && failedAttempt !== attempt;
-  const bodyWriteBlocked = center === "mounted" || stale;
+  const bodyWriteBlocked = center === "mounted" || claimed || stale;
 
   const callbacksRef = useRef({
     flushOwnDrafts,
@@ -93,7 +123,7 @@ export function useCenterBodyHandoff({
   }, [preparing, attempt, entryId]);
 
   useEffect(() => {
-    if (!stale || center === "mounted") return;
+    if (!stale || center === "mounted" || claimed) return;
     let cancelled = false;
     void (async () => {
       const warn = (step: string) => (error: unknown) => {
@@ -115,21 +145,28 @@ export function useCenterBodyHandoff({
         if (!cancelled) toast.error(i18next.t("codex.store.loadFailed"));
         return;
       }
-      if (cancelled) return;
+      // 読む間に中央がまた開いたら、当てない（次に閉じた時に読み直す）。
+      if (cancelled || isCenterBodyClaimed("codex", entryId)) return;
       apply();
-      setStale(false);
+      setStaleAfter(null);
     })();
     return () => {
       cancelled = true;
     };
-  }, [stale, center, entryId, reloadToken]);
+  }, [stale, center, claimed, entryId, reloadToken]);
 
   const notifyBodySaved = useCallback(() => {
     if (failedRef.current) setSavedWhileBlocked((count) => count + 1);
   }, []);
 
+  const bodyHidden = preparing || center === "mounted" || staleAfter === "wide";
+
   return {
-    bodyHidden: preparing || bodyWriteBlocked,
+    bodyHidden,
+    /** タブの中央の分。欄は見せたまま入力を止める。 */
+    bodyReadOnly: claimed || staleAfter === "tab",
+    // 欄が隠れている間（広い表示の中央）は、読むだけの理由を出さない。
+    openInCentralTab: claimed && !bodyHidden,
     bodyWriteBlocked,
     bodyWriteBlockedRef,
     notifyBodySaved,

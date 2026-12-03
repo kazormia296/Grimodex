@@ -5,6 +5,8 @@
  * 引き継がないと以後の保存が拒まれ続け、打った文が DB に入らない。
  * 中央は実物の拡張、native は版の一致を確かめる偽物。
  */
+// 共通の mock。ほかの import より先に読む。
+import { paneMockState } from "./editorPaneMocks.testSupport";
 import {
   act,
   cleanup,
@@ -21,12 +23,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const PROJECT_ID = "project-1";
 
-const h = vi.hoisted(() => ({
-  editors: [] as unknown[],
-  autoSaveDelay: 600_000,
+const h = Object.assign(paneMockState, {
   row: null as null | Record<string, unknown>,
-  panelWidth: 0,
-  sceneMetaPanelOpen: false,
   /** 版の照合の後、応答を返す前に待たせる（中央の本文の保存の応答待ち）。 */
   holdReply: null as null | Promise<void>,
   /** 次の保存を、版の照合の前（DB に届く前）で待たせる。 */
@@ -36,245 +34,10 @@ const h = vi.hoisted(() => ({
   inheritedPhase: null as null | CodexEntryPhase,
   /** 次の行の読込みを、呼ばれた時の行のまま待たせる。 */
   holdRead: null as null | Promise<void>,
+  /** 本文を運ぶ保存を、版の衝突として拒む。 */
+  rejectContent: false,
   saves: [] as { fields: string[]; base: number; ok: boolean }[],
-  toasts: [] as string[],
-  /** 面ごとの、題の欄に渡る props。 */
-  titles: [] as {
-    editor: TiptapEditor | null;
-    documentKey: DocumentKey | null;
-    handleTitleEditStart: () => void;
-    setTitleDraft: (value: string) => void;
-    handleTitleSave: () => Promise<void>;
-  }[],
-}));
-
-vi.mock("sonner", () => {
-  const record = (message: unknown) => {
-    h.toasts.push(String(message));
-  };
-  const toast = Object.assign(record, {
-    error: record,
-    info: record,
-    warning: record,
-    success: record,
-    message: record,
-    loading: record,
-    custom: () => {},
-    dismiss: () => {},
-  });
-  return { toast, Toaster: () => null };
 });
-
-vi.mock("@tiptap/react", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@tiptap/react")>();
-  const { useEffect } = await import("react");
-  return {
-    ...actual,
-    useEditor: (config: Record<string, unknown>, deps?: unknown[]) => {
-      const editor = actual.useEditor(config as never, deps as never);
-      useEffect(() => {
-        if (editor && !h.editors.includes(editor)) h.editors.push(editor);
-      }, [editor]);
-      return editor;
-    },
-  };
-});
-
-vi.mock(
-  "@/features/settings/hooks/useEditorSettings",
-  async (importOriginal) => {
-    const actual =
-      await importOriginal<
-        typeof import("@/features/settings/hooks/useEditorSettings")
-      >();
-    return {
-      ...actual,
-      useEditorSettings: () => ({
-        ...actual.useEditorSettings(),
-        autoSaveDelay: h.autoSaveDelay,
-        verticalMode: false,
-        sceneMetaPanelOpen: h.sceneMetaPanelOpen,
-      }),
-    };
-  },
-);
-
-vi.mock("@/features/revision/api", () => ({
-  createRevision: vi.fn(() => Promise.resolve(null)),
-  pruneRevisions: vi.fn(() => Promise.resolve()),
-}));
-vi.mock("@/features/license/useLicenseEditableSync", () => ({
-  useLicenseEditableSync: (
-    editor: TiptapEditor | null,
-    forceReadOnly = false,
-  ) => {
-    editor?.setEditable(!forceReadOnly, false);
-  },
-}));
-vi.mock("@/runtime/workspaceViewportContext", () => ({
-  useWorkspaceViewportProfile: () => "wide",
-}));
-vi.mock("@/features/editor/useEditorViewReady", () => ({
-  useEditorViewReady: (editor: TiptapEditor | null) => Boolean(editor),
-}));
-vi.mock("@/features/editor/isEditorViewReady", () => ({
-  isEditorViewReady: (editor: TiptapEditor | null) =>
-    Boolean(editor && !editor.isDestroyed),
-}));
-vi.mock("@/features/editor/useBeatDragDrop", () => ({
-  useBeatDragDrop: () => ({
-    sensors: [],
-    collisionDetection: vi.fn(),
-    draggingBeat: null,
-    onDragStart: vi.fn(),
-    onDragEnd: vi.fn(),
-  }),
-}));
-vi.mock("@/features/editor/reorder/useParagraphReorderOverlay", () => ({
-  useParagraphReorderOverlay: () => ({
-    open: false,
-    closeOverlay: vi.fn(),
-    toggleOverlay: vi.fn(),
-    units: [],
-    order: [],
-    setOrder: vi.fn(),
-    granularity: "paragraph",
-    setGranularity: vi.fn(),
-    loading: false,
-    errorMessage: null,
-    canConfirm: false,
-    confirm: vi.fn(),
-  }),
-}));
-vi.mock("@/features/trash-bin/useDropTarget", async () => {
-  const { createRef } = await import("react");
-  return { useDropTarget: () => createRef<HTMLDivElement>() };
-});
-vi.mock("@/features/editor/useRequestedEditorFocus", () => ({
-  useRequestedEditorFocus: vi.fn(),
-}));
-vi.mock("@/features/editor/useGhostPreview", () => ({
-  useGhostPreview: vi.fn(),
-}));
-vi.mock("@/features/editor/useCodexHighlight", () => ({
-  useCodexHighlight: vi.fn(),
-}));
-vi.mock("@/features/attribution/useAttribution", () => ({
-  useAttribution: vi.fn(),
-}));
-vi.mock("@/features/editor/useCursorOverlay", () => ({
-  useCursorOverlay: vi.fn(),
-}));
-vi.mock("@/features/editor/useImeDiagnostics", () => ({
-  useImeDiagnostics: vi.fn(),
-}));
-vi.mock("@/features/editor/useCharacterFade", () => ({
-  useCharacterFade: vi.fn(),
-}));
-vi.mock("@/features/editor/useTateChuYoko", () => ({
-  useTateChuYoko: vi.fn(),
-}));
-vi.mock("@/features/editor/useShowInvisibles", () => ({
-  useShowInvisibles: vi.fn(),
-}));
-vi.mock("@/features/editor/codexCompletion/useCodexCompletion", () => ({
-  useCodexCompletion: vi.fn(),
-}));
-vi.mock("@/features/editor/useFocusMode", () => ({ useFocusMode: vi.fn() }));
-vi.mock("@/features/editor/useTypewriterScroll", async (importOriginal) => ({
-  ...(await importOriginal<
-    typeof import("@/features/editor/useTypewriterScroll")
-  >()),
-  useTypewriterScroll: vi.fn(),
-}));
-vi.mock("@/features/lint/useLinter", () => ({ useLinter: vi.fn() }));
-vi.mock("@/features/editor/useTrashBinCapture", () => ({
-  useTrashBinCapture: vi.fn(),
-}));
-vi.mock("@/features/editor/useEditorKeyboard", () => ({
-  useEditorKeyboard: vi.fn(),
-}));
-vi.mock("@/features/editor/useLinearInlineAi", () => ({
-  useLinearInlineAi: () => ({
-    generate: vi.fn(),
-    accept: vi.fn(),
-    rejectOrAbort: vi.fn(),
-    retry: vi.fn(),
-    paletteOpen: false,
-    palettePreselect: null,
-    closePalette: vi.fn(),
-    submitPalette: vi.fn(),
-    toolbarVisible: false,
-  }),
-}));
-vi.mock("@/features/editor/Toolbar", () => ({ Toolbar: () => null }));
-vi.mock("@/features/editor/EditorPaneRibbon", () => ({
-  EditorPaneRibbon: () => null,
-}));
-vi.mock("@/features/editor/EditorPaneViewport", () => ({
-  EditorPaneViewport: (props: {
-    contentAreaProps: unknown;
-    isPanelVisible: boolean;
-  }) => {
-    h.titles.push(props.contentAreaProps as (typeof h.titles)[number]);
-    return props.isPanelVisible ? <div data-testid="scene-meta-panel" /> : null;
-  },
-}));
-vi.mock("@/features/editor/EditorPaneStatusBar", () => ({
-  EditorPaneStatusBar: ({
-    isDirty,
-    isSaving,
-  }: {
-    isDirty: boolean;
-    isSaving: boolean;
-  }) => (
-    <div data-testid="status">
-      {isSaving ? "saving" : isDirty ? "unsaved" : "saved"}
-    </div>
-  ),
-}));
-vi.mock("@/features/editor/EditorPaneOverlays", () => ({
-  EditorPaneOverlays: () => null,
-}));
-vi.mock("@/features/editor/PhoneSceneMetaSheet", () => ({
-  PhoneSceneMetaSheet: () => null,
-}));
-vi.mock("@/features/editor/SceneMetaPanel", () => ({
-  SceneMetaPanel: () => null,
-}));
-vi.mock("@/features/editor/EditorContentSkeleton", () => ({
-  EditorContentSkeleton: () => null,
-}));
-vi.mock("@/features/editor/inlineAi/InlineAIToolbar", () => ({
-  InlineAIToolbar: () => null,
-}));
-vi.mock("@/features/editor/inlineAi/InlineAIPalette", () => ({
-  InlineAIPalette: () => null,
-}));
-vi.mock("@/features/editor/CodexPopover", () => ({ CodexPopover: () => null }));
-vi.mock("@/features/codex/components/DetailTabs", () => ({
-  DetailTabs: () => null,
-}));
-vi.mock("@/features/codex/components/DetailsSection", () => ({
-  DetailsSection: () => null,
-}));
-vi.mock("@/features/codex/components/TagSelector", () => ({
-  TagSelector: () => null,
-}));
-vi.mock("@/features/codex/components/TagsChip", () => ({
-  TagsChip: () => null,
-}));
-
-vi.mock("@/features/codex/CodexCandidatesReport", () => ({
-  CodexCandidatesReport: () => null,
-}));
-
-class StubResizeObserver {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-}
-vi.stubGlobal("ResizeObserver", StubResizeObserver);
 
 import { EditorPane } from "./EditorPane";
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
@@ -301,6 +64,7 @@ import {
 } from "./inlineAi/inlineAiPhaseBody";
 import { useInlineAiStore } from "./inlineAi/inlineAiStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { isCenterBodyClaimed } from "./centerBodyClaims";
 import { CodexDetailContent } from "@/features/codex/components/CodexDetailContent";
 import { CodexContentEditor } from "@/features/codex/components/CodexContentEditor";
 import { SnippetDetailContent } from "@/features/snippets/SnippetDetailContent";
@@ -432,7 +196,9 @@ function installBridge(kind: Kind) {
         const fields = ["name", "title", "summary", "content", "detail"].filter(
           (k) => payload[k] !== undefined,
         );
-        const ok = base === version;
+        const ok =
+          base === version &&
+          !(h.rejectContent && payload.content !== undefined);
         h.saves.push({ fields, base, ok });
         if (ok) {
           const next: Record<string, unknown> = {
@@ -572,6 +338,7 @@ function seed(kind: Kind) {
   h.holdRead = null;
   h.holdReply = null;
   h.holdArrival = null;
+  h.rejectContent = false;
   h.phase = null;
   h.inheritedPhase = null;
   const common = {
@@ -626,11 +393,15 @@ function seed(kind: Kind) {
 
 type Doc = ReturnType<typeof seed>;
 
-async function editorAfter(before: number, expected: string | null) {
+async function editorAfter(
+  before: number,
+  expected: string | null,
+  editable = true,
+) {
   await waitFor(
     () => {
       const e = h.editors[before] as TiptapEditor | undefined;
-      expect(e?.isEditable).toBe(true);
+      expect(e?.isEditable).toBe(editable);
       if (expected !== null) expect(e!.state.doc.textContent).toBe(expected);
     },
     { timeout: 10_000 },
@@ -665,10 +436,12 @@ async function openDetail(d: Doc) {
       <EventHost id={d.id} />
     ),
   );
+  // 中央が開いている Codex 項目の本文欄は読むだけになる。
+  const editable = !(d.kind === "codex" && isCenterBodyClaimed("codex", d.id));
   const editor =
     d.kind === "event"
       ? undefined
-      : await editorAfter(before, bodyText(d.kind));
+      : await editorAfter(before, bodyText(d.kind), editable);
   return { view, editor };
 }
 
@@ -1219,26 +992,27 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     expect(h.toasts).toEqual([]);
   });
 
-  // 中央と詳細欄の本文欄の両方に未保存の本文がある（広い表示では起きない並び）。詳細欄の
-  // 本文の保存が先に版を進め、中央の保存は拒まれる。保存し切れないので、波及は行わず、
-  // 打った文は両方の面に残る（名前は変わっている）。
-  it("codex: 中央と詳細欄の本文が両方未保存なら、中央の保存が拒まれ、波及は行わない", async () => {
+  // 中央が開いている間、詳細欄の本文は読むだけなので、両面の本文が未保存になる並びは
+  // 作れない。中央の本文の保存が版の衝突で拒まれた場合は、保存し切れないので波及を
+  // 行わず、打った文は画面に残り、後の保存で DB に入る（名前は変わっている）。
+  it("codex: 中央の本文の保存が拒まれたら、波及は行わず、打った文は残る（詳細欄の本文は読むだけ）", async () => {
     const d = seed("codex");
     const tab = await openTab(d);
     const detail = await openDetail(d);
+    expect(detail.editor!.isEditable).toBe(false);
     await type(tab, " Alice [T1]");
-    await type(detail.editor!, "[D]");
     h.row = { ...h.row, name: "Alice" };
     useCodexStore.setState({
       entries: [h.row as unknown as CodexEntry],
       selectedEntry: h.row as unknown as CodexEntry,
     });
     h.toasts.length = 0;
+    h.rejectContent = true;
     await renameByBlur(detail, "Bobby");
     await sleep(900);
     expect(useRenamePropagationStore.getState().pending).toBeNull();
     expect(h.row!.name).toBe("Bobby");
-    // 中央は版が古く拒まれた。打った文は画面に残る。
+    // 中央の保存は拒まれた。打った文は画面に残る。
     expect(h.saves).toContainEqual(
       expect.objectContaining({ fields: ["content"], ok: false }),
     );
@@ -1248,8 +1022,13 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
       i18next.t("codex.store.editConflict"),
       i18next.t("codex.rename.draftSaveFailed"),
     ]);
-    await sleep(2_600);
-    expect(bodyText("codex")).toContain("[T1][D]");
+    h.rejectContent = false;
+    expect(await save(d)).toBe(true);
+    expect(bodyText("codex")).toBe("start. Alice [T1]");
+    // 本文を運んだ保存は中央のものだけ（詳細欄は書かない）。
+    expect(
+      h.saves.filter((x) => x.fields.includes("content")).map((x) => x.ok),
+    ).toEqual([false, true]);
   });
 
   it.each(["codex", "snippet"] as Kind[])(

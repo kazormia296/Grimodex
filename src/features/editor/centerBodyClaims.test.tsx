@@ -1,0 +1,149 @@
+// @vitest-environment happy-dom
+import { act, renderHook } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import {
+  claimCenterBody,
+  isCenterBodyClaimed,
+  isCenterBodyTakenOver,
+  registerDetailBodySave,
+  saveDetailBodies,
+  subscribeCenterBodyClaims,
+} from "./centerBodyClaims";
+import { useCenterBodyPaneClaims } from "./useCenterBodyPaneClaims";
+import {
+  keepMineInStandaloneEditor,
+  registerStandaloneKeepMine,
+} from "./standaloneKeepMine";
+
+const claimed = (id: string) => isCenterBodyClaimed("codex", id);
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+describe("中央の登録", () => {
+  it("面ごとに数え、全部解けるまで残る。解除は 1 回だけ数える", () => {
+    const listener = vi.fn();
+    const stop = subscribeCenterBodyClaims(listener);
+    const first = claimCenterBody("codex", "count");
+    const second = claimCenterBody("codex", "count");
+    first.release();
+    first.release();
+    expect(claimed("count")).toBe(true);
+    second.release();
+    expect(claimed("count")).toBe(false);
+    expect(listener).toHaveBeenCalledTimes(4);
+    stop();
+  });
+
+  it("読み始めた中央の数は別に持つ。読まずに下ろした登録は数えない", () => {
+    const takenOver = () => isCenterBodyTakenOver("codex", "take");
+    const unread = claimCenterBody("codex", "take");
+    const reading = claimCenterBody("codex", "take");
+    expect(takenOver()).toBe(false);
+    unread.release();
+    unread.takeOver();
+    expect(takenOver()).toBe(false);
+    reading.takeOver();
+    reading.takeOver();
+    expect(takenOver()).toBe(true);
+    reading.release();
+    expect(takenOver()).toBe(false);
+  });
+});
+
+describe("詳細欄の保存の登録", () => {
+  it("登録が無ければ待たない", () => {
+    expect(saveDetailBodies("codex", "none")).toBeNull();
+  });
+
+  it("外れた欄の保存は、決着するまで待てる。失敗は呼び手に伝える", async () => {
+    let fail!: (error: Error) => void;
+    const save = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          fail = reject;
+        }),
+    );
+    const retire = registerDetailBodySave("codex", "retired", save);
+    retire();
+    const waiting = saveDetailBodies("codex", "retired");
+    expect(waiting).not.toBeNull();
+    // 外れた後は、始めた保存を待つだけで、もう一度は保存しない。
+    expect(save).toHaveBeenCalledTimes(1);
+    fail(new Error("disk is full"));
+    await expect(waiting).rejects.toThrow("disk is full");
+    await settle();
+    expect(saveDetailBodies("codex", "retired")).toBeNull();
+  });
+});
+
+describe("pane の読込みの試行ごとの登録", () => {
+  const claimsOf = () => renderHook(() => useCenterBodyPaneClaims());
+
+  it("古い試行は、後の試行が扱った登録を下ろさない", () => {
+    const hook = claimsOf();
+    const older = hook.result.current("same");
+    const newer = hook.result.current("same");
+    older.abandon();
+    older.fail();
+    expect(claimed("same")).toBe(true);
+    newer.abandon();
+    expect(claimed("same")).toBe(false);
+    hook.unmount();
+  });
+
+  it("次の項目に進むまで前の項目を持ち、戻った試行は前の登録を残す", () => {
+    const hook = claimsOf();
+    hook.result.current("previous").commit();
+    const next = hook.result.current("next");
+    expect(claimed("previous")).toBe(true);
+    // 切替え前の保存が失敗した。
+    next.abandon();
+    expect(claimed("previous")).toBe(true);
+    expect(claimed("next")).toBe(false);
+    hook.result.current(null).commit();
+    expect(claimed("previous")).toBe(false);
+    hook.unmount();
+  });
+
+  it("読み込まないと決めた時と、読込みの失敗では、登録を下ろす", () => {
+    const hook = claimsOf();
+    hook.result.current("kept").commit();
+    const blocked = hook.result.current("blocked");
+    blocked.giveUpUnsavedDetail();
+    expect(claimed("kept")).toBe(false);
+    expect(claimed("blocked")).toBe(false);
+    const broken = hook.result.current("broken");
+    broken.commit();
+    broken.abandon();
+    expect(claimed("broken")).toBe(true);
+    broken.fail();
+    expect(claimed("broken")).toBe(false);
+    hook.unmount();
+  });
+
+  it("pane が外れた時は、保存を待ってから下ろす", async () => {
+    const hook = claimsOf();
+    hook.result.current("unmounted").commit();
+    hook.unmount();
+    expect(claimed("unmounted")).toBe(true);
+    await act(settle);
+    expect(claimed("unmounted")).toBe(false);
+  });
+});
+
+describe("帯の「自分の版を残す」の届き先", () => {
+  it("最後に登録した面に届き、その面が外れたら残る面に戻る", async () => {
+    const key = { kind: "codex", id: "keep", phaseId: null } as const;
+    const left = vi.fn(async () => {});
+    const right = vi.fn(async () => {});
+    const stopLeft = registerStandaloneKeepMine(key, left);
+    const stopRight = registerStandaloneKeepMine(key, right);
+    await keepMineInStandaloneEditor(key);
+    expect([left.mock.calls.length, right.mock.calls.length]).toEqual([0, 1]);
+    stopRight();
+    await keepMineInStandaloneEditor(key);
+    expect([left.mock.calls.length, right.mock.calls.length]).toEqual([1, 1]);
+    stopLeft();
+    await keepMineInStandaloneEditor(key);
+    expect([left.mock.calls.length, right.mock.calls.length]).toEqual([1, 1]);
+  });
+});

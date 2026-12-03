@@ -80,6 +80,7 @@ import {
 } from "@/features/concurrency/externalWriteStore";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import { keepMineInStandaloneEditor } from "@/features/editor/standaloneKeepMine";
+import { registerDetailBodySave } from "@/features/editor/centerBodyClaims";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
 import {
@@ -683,64 +684,88 @@ export function CodexDetailContent({
     resumeSummarySave,
   ]);
 
-  const { bodyHidden, bodyWriteBlocked, bodyWriteBlockedRef, notifyBodySaved } =
-    useCenterBodyHandoff({
-      entryId: entry.id,
-      center,
-      reloadToken: contentReloadToken,
-      flushOwnDrafts: async () => {
-        // 要約とメモは失敗しても中央の本文を上書きしないので、待つだけ。
-        await Promise.allSettled([flushSummarySave(), flushNotesSave()]);
-        await flushContentSave();
-        for (const flushPhase of phaseBodyFlushesRef.current) {
-          await flushPhase();
-        }
+  // 中央が DB を読む前の保存（広い表示の中央と、タブの中央）。
+  const flushOwnDrafts = async () => {
+    // 外れた直後の DetailsTab の分は決着で集合から抜けるので、先に控える。
+    const earlier = [...phaseBodyFlushesRef.current];
+    // 要約とメモは失敗しても中央の本文を上書きしないので、待つだけ。
+    await Promise.allSettled([flushSummarySave(), flushNotesSave()]);
+    await flushContentSave();
+    for (const flushPhase of new Set([
+      ...earlier,
+      ...phaseBodyFlushesRef.current,
+    ])) {
+      await flushPhase();
+    }
+    await writeTailRef.current;
+  };
+  const flushOwnDraftsRef = useRef(flushOwnDrafts);
+  flushOwnDraftsRef.current = flushOwnDrafts;
+  // タブの中央が読む前に待つ口。欄が外れた後の保存も、決着まで残る。
+  useEffect(
+    () =>
+      registerDetailBodySave("codex", entry.id, () =>
+        flushOwnDraftsRef.current(),
+      ),
+    [entry.id],
+  );
+
+  const {
+    bodyHidden,
+    bodyReadOnly,
+    openInCentralTab,
+    bodyWriteBlocked,
+    bodyWriteBlockedRef,
+    notifyBodySaved,
+  } = useCenterBodyHandoff({
+    entryId: entry.id,
+    center,
+    reloadToken: contentReloadToken,
+    flushOwnDrafts,
+    loadBodyAfterCenter: async () => {
+      // 遅れて保存する欄を書き切ってから読む。未保存の印は、ほかの項目の保存が
+      // 着地すると消えるので当てにしない。
+      const generation = editGenerationRef.current;
+      const flushed = await Promise.allSettled([
+        flushSummarySave(),
+        flushNotesSave(),
+      ]);
+      // 手元の版より古い行は、本文にも欄にも当てずに読み直す。
+      let latest: Awaited<ReturnType<typeof getCodexEntry>>;
+      for (let attempt = 1; ; attempt += 1) {
         await writeTailRef.current;
-      },
-      loadBodyAfterCenter: async () => {
-        // 遅れて保存する欄を書き切ってから読む。未保存の印は、ほかの項目の保存が
-        // 着地すると消えるので当てにしない。
-        const generation = editGenerationRef.current;
-        const flushed = await Promise.allSettled([
-          flushSummarySave(),
-          flushNotesSave(),
-        ]);
-        // 手元の版より古い行は、本文にも欄にも当てずに読み直す。
-        let latest: Awaited<ReturnType<typeof getCodexEntry>>;
-        for (let attempt = 1; ; attempt += 1) {
-          await writeTailRef.current;
-          latest = await getCodexEntry(getCurrentProjectId(), entry.id);
-          await usePhaseStore.getState().loadPhasesForEntry(entry.id);
-          if (!latest || latest.version >= loadedVersionRef.current) break;
-          if (attempt === MAX_BODY_RELOADS) {
-            throw new Error("codex entry stayed behind the editor version");
-          }
+        latest = await getCodexEntry(getCurrentProjectId(), entry.id);
+        await usePhaseStore.getState().loadPhasesForEntry(entry.id);
+        if (!latest || latest.version >= loadedVersionRef.current) break;
+        if (attempt === MAX_BODY_RELOADS) {
+          throw new Error("codex entry stayed behind the editor version");
         }
-        return () => {
-          if (!latest) return;
-          // 詳細欄自身の印だけを見る（同じ本文を開くほかの editor は数えない）。
-          const dirty =
-            useEditorSessionStore.getState().dirtyEditorInstances[
-              encodeDocumentKey(documentKey)
-            ];
-          // 書けなかった下書き、読む間に打った分、確定前の名前は DB に無い。
-          const unsaved =
-            nameDraftRef.current ||
-            flushed.some((result) => result.status === "rejected") ||
-            generation !== editGenerationRef.current;
-          if (unsaved || dirty?.has(editorInstanceIdRef.current)) {
-            // 欄を残して本文だけ替える。版は進めない（版は保存の通知で進む）。
-            contentRef.current =
-              !latest.content || latest.content === "{}" ? "" : latest.content;
-          } else {
-            // 版だけ進めて、ほかの欄の古い下書きで上書きしない。
-            replaceDraftFromEntry(latest);
-          }
-          setBodyReloadToken((token) => token + 1);
-        };
-      },
-      onCenterReady,
-    });
+      }
+      return () => {
+        if (!latest) return;
+        // 詳細欄自身の印だけを見る（同じ本文を開くほかの editor は数えない）。
+        const dirty =
+          useEditorSessionStore.getState().dirtyEditorInstances[
+            encodeDocumentKey(documentKey)
+          ];
+        // 書けなかった下書き、読む間に打った分、確定前の名前は DB に無い。
+        const unsaved =
+          nameDraftRef.current ||
+          flushed.some((result) => result.status === "rejected") ||
+          generation !== editGenerationRef.current;
+        if (unsaved || dirty?.has(editorInstanceIdRef.current)) {
+          // 欄を残して本文だけ替える。版は進めない（版は保存の通知で進む）。
+          contentRef.current =
+            !latest.content || latest.content === "{}" ? "" : latest.content;
+        } else {
+          // 版だけ進めて、ほかの欄の古い下書きで上書きしない。
+          replaceDraftFromEntry(latest);
+        }
+        setBodyReloadToken((token) => token + 1);
+      };
+    },
+    onCenterReady,
+  });
   bodySavedRef.current = notifyBodySaved;
 
   const handleKeepMine = useCallback(async () => {
@@ -1244,6 +1269,8 @@ export function CodexDetailContent({
             onOpenTimeline={() => handleTabChange("timeline")}
             bodyHidden={bodyHidden}
             bodyWriteBlocked={bodyWriteBlocked}
+            bodyReadOnly={bodyReadOnly}
+            openInCentralTab={openInCentralTab}
             bodyReloadToken={bodyReloadToken}
             phaseBodyFlushes={phaseBodyFlushesRef.current}
             onBodySaved={notifyBodySaved}
