@@ -101,7 +101,7 @@ S1：出ない（同じ）。S2・S3：P1 の状態（同じ）。S4・S5：今�
 
 **v2.0.10 との差**（詳細は DR-PHC-10）：
 - 本体：v2.0.10 は、hidden の Phase を畳み込みの mode として扱い、hidden に着いたら項目全体を閉じる（`phaseResolver.ts` の `contextModeOverride` の上書き、`codexVisibilityPolicy.ts`「hidden は全 trigger で閉じる」）。場面なし・読む順に無い・起点喪失の扱い（DR-MP4-41・46）は日付から v2.0.10（2026-08-01）の後に足されたもので、**v2.0.10 のコードでの扱いは未読**。新しい規則は、場面が分かる文脈では v2.0.10 より緩い（R5〜R8）。
-- MCP：v2.0.10 は `get_codex_entry` が**全 Phase の行**（hidden の Phase の content_override を含む）を返し（`db.rs` の `FROM codex_entry_phases WHERE entry_id = ?1`、確認済み）、一覧は base だけで判定していた。新しい規則では hidden の Phase の行を返さず（DR-MP4-45。今の master ですでに）、一覧は base だけで判定する。→ 一覧は v2.0.10 と同じ、`phases[]` は v2.0.10 より狭い。
+- MCP：v2.0.10 は Codex の `context_mode` を WHERE に使わず、base が hidden の項目も一覧・検索・取得で返していた（#1347 で塞いだ）。`get_codex_entry` は hidden の Phase の `content_override` を含む全 Phase 行を返していた。P-4 後は base の判定に加えて hidden でない不明な override の Phase を持つ項目を閉じ、`phases[]` から hidden Phase の行を返さないため、MCP は v2.0.10 より厳しいか同じ。
 - Codex スコープの履歴：過去の hidden の Phase の label・summary・解除時の累積本文が出なくなる（R10・R12）。これは今の master も同じ。
 
 ## 6. 影響する文書・契約・経路（調査 A・B・C から。行は `007ad071b`）

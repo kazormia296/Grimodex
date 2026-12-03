@@ -65,6 +65,8 @@ standalone の MCP server（`src-tauri/crates/grimodex-mcp`）は、`server.rs` 
 
 ### DR-MCP-4 hidden の Codex の穴を塞ぐ。規則は「広く隠す」
 
+> **注記（2026-12-03）**：「広く隠す」は問 63 Q3・問 66 で選ばれた暫定の厳しい規則で、問 68・69 の方針（DR-PHC-1・5・10）により、P-4（#1363）で「base の判定＋hidden でない不明な override の Phase を持つ項目は閉じる」に置き換わる。id 指定の get／update は引き続き base だけで判定し、base hidden・不明の項目は閉じたまま。
+
 - 出所：問 63 Q3。対象は ADR 013 の「残る漏れ」のうち MCP に関わる 5 件：
   - **H1** `list_codex_tags` の `usage_count` が hidden を数える。
   - **H2** `get_project_stats` の Codex の件数（`codex_entry_count`、`codex_by_type`）が hidden を数える。

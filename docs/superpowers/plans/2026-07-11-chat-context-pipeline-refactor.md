@@ -6,6 +6,8 @@
 
 **Status:** Planned
 
+> **注記（2026-12-03、Phase hidden の直し）**：この計画の「Base mentioned → Phase hidden: 除外」は、DR-PHC-1・3 により hidden Phase の内容だけを除き項目は返す扱いに置き換わる。base と公開 Phase による項目の判定は変わらない。
+
 **Goal:** Chat のコンテキスト収集・時点解決・可視性判定・予算選択・
 provider payload 構築を、型付き `ContextPlan` パイプラインへ段階移行する。
 実送信 payload のコンテキスト上限を保証し、preview / copy / send / Agent、
