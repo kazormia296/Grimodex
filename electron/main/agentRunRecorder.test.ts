@@ -6,6 +6,7 @@ import type {
   AgentRunLedgerEntry,
   AgentRunState,
 } from "./agentRunRecorderPort.js";
+import { canonicalJson, sha256Hex } from "./mainGrant.js";
 
 vi.mock("electron", () => ({ dialog: {} }));
 
@@ -293,6 +294,398 @@ function fixture(
 function switchResponse(id: string) {
   return { ...response, operationId: id, chatSessionId: id, executionId: id };
 }
+
+describe("応答直後のチェックポイント", () => {
+  const text = { type: "text", content: "本文の固有マーカー b933d4" };
+  const thinking = {
+    type: "thinking",
+    content: "思考の固有マーカー 33fd9e",
+    signature: "署名の固有マーカー 567f2b",
+    summary: "要約",
+  };
+  const secondThinking = {
+    ...thinking,
+    content: "続く思考",
+    signature: "別の署名",
+  };
+  const first = {
+    ...response,
+    responseBlocks: [text, thinking, secondThinking],
+  };
+  const last = { ...first, executionId: "last", toolUses: [] };
+
+  it("台帳の後に応答を順に保存し、終端の保存を finalizing より先に確定する", async () => {
+    const { recorder, backend } = fixture();
+    const terminalWrite = defer();
+    backend.agentRunWriteCheckpoint
+      .mockResolvedValueOnce("null")
+      .mockImplementationOnce(async () => {
+        await terminalWrite.promise;
+        return "null";
+      });
+    expect(await recorder.start(checkpointTurn)).toEqual({
+      kind: "recorded",
+      runId: "run-1",
+    });
+    const firstRecording = recorder.recordResponse(first);
+    const lastRecording = recorder.recordResponse(last);
+    let finalizing: ReturnType<typeof recorder.beginFinalizing>;
+    try {
+      expect(await firstRecording).toBe("recorded");
+      await vi.waitFor(() =>
+        expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledTimes(2),
+      );
+      finalizing = recorder.beginFinalizing(
+        turn,
+        "completed",
+        turn.assistantMessageId,
+      );
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(backend.agentRunBeginFinalizing).not.toHaveBeenCalled();
+    } finally {
+      terminalWrite.release();
+    }
+    expect(await lastRecording).toBe("recorded");
+    await finalizing;
+
+    const [{ initialCheckpoint }] = backend.agentRunStart.mock.calls[0] as [
+      { initialCheckpoint: { checkpoint: object } },
+    ];
+    const entry = {
+      executionId: response.executionId,
+      text: text.content,
+      thinkingBlocks: [thinking, secondThinking],
+      toolUseIds: ["write-1", "read-1"],
+      results: [],
+    };
+    const batch = {
+      ...initialCheckpoint.checkpoint,
+      phase: "batch",
+      conversation: [entry],
+    };
+    const terminal = {
+      ...batch,
+      phase: "terminal",
+      conversation: [entry, { ...entry, executionId: "last", toolUseIds: [] }],
+    };
+    expect(backend.agentRunWriteCheckpoint.mock.calls).toEqual(
+      [batch, terminal].map((checkpoint, index) => [
+        {
+          runId: "run-1",
+          step: index + 2,
+          checkpoint,
+          digest: sha256Hex(canonicalJson(checkpoint)),
+        },
+      ]),
+    );
+    const [batchOrder, terminalOrder] =
+      backend.agentRunWriteCheckpoint.mock.invocationCallOrder;
+    expect(
+      backend.agentRunAppendToolCalls.mock.invocationCallOrder[0],
+    ).toBeLessThan(batchOrder);
+    expect(
+      backend.agentRunAddAuditExecutionId.mock.invocationCallOrder[0],
+    ).toBeLessThan(terminalOrder);
+    expect(terminalOrder).toBeLessThan(
+      backend.agentRunBeginFinalizing.mock.invocationCallOrder[0],
+    );
+  });
+
+  it.each(["中断の予約", "静止開始"])(
+    "監査の書込み待ちに%sがあっても、終端の応答を保存する",
+    async (scenario) => {
+      const { recorder, backend } = fixture();
+      const audit = defer();
+      backend.agentRunAddAuditExecutionId.mockImplementationOnce(async () => {
+        await audit.promise;
+        return "null";
+      });
+      await recorder.start(checkpointTurn);
+      const recording = recorder.recordResponse(last);
+      let transition: Promise<unknown>;
+      try {
+        await vi.waitFor(() =>
+          expect(backend.agentRunAddAuditExecutionId).toHaveBeenCalledOnce(),
+        );
+        transition =
+          scenario === "中断の予約"
+            ? recorder.interruptSender(turn.senderId, "renderer_lost")
+            : recorder.quiesce();
+      } finally {
+        audit.release();
+      }
+      expect(await recording).toBe("recorded");
+      await transition;
+      expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          step: 2,
+          checkpoint: expect.objectContaining({
+            phase: "terminal",
+            conversation: [expect.objectContaining({ executionId: "last" })],
+          }),
+        }),
+      );
+      if (scenario === "中断の予約") {
+        expect(backend.agentRunInterrupt).toHaveBeenCalledOnce();
+        expect(
+          backend.agentRunWriteCheckpoint.mock.invocationCallOrder[0],
+        ).toBeLessThan(backend.agentRunInterrupt.mock.invocationCallOrder[0]);
+      }
+      expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+    },
+  );
+
+  it("中断が失敗して Run が稼働中なら、終端の応答を保存する", async () => {
+    const { recorder, backend } = fixture();
+    await recorder.start(checkpointTurn);
+    backend.agentRunInterrupt.mockRejectedValueOnce(
+      new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH"),
+    );
+    await expect(recorder.interrupt(turn, "renderer_lost")).rejects.toThrow(
+      "AGENT_RUN_VERSION_OR_STATUS_MISMATCH",
+    );
+    expect(await recorder.recordResponse(last)).toBe("recorded");
+    expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledOnce();
+  });
+
+  it("同じ executionId の再記録では応答を足さず step も進めない", async () => {
+    const { recorder, backend } = fixture();
+    await recorder.start(checkpointTurn);
+    expect(await recorder.recordResponse(last)).toBe("recorded");
+    expect(await recorder.recordResponse(last)).toBe("recorded");
+    expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledOnce();
+    expect(
+      await recorder.recordResponse({ ...last, executionId: "next" }),
+    ).toBe("recorded");
+    expect(backend.agentRunWriteCheckpoint).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        step: 3,
+        checkpoint: expect.objectContaining({
+          conversation: [
+            expect.objectContaining({ executionId: "last" }),
+            expect.objectContaining({ executionId: "next" }),
+          ],
+        }),
+      }),
+    );
+  });
+
+  it("同じ executionId でツールが違う再送は、欠けた会話を作らず再開不可にする", async () => {
+    const { recorder, backend } = fixture();
+    await recorder.start(checkpointTurn);
+    expect(await recorder.recordResponse(last)).toBe("recorded");
+    expect(
+      await recorder.recordResponse({
+        ...last,
+        toolUses: [{ id: "added", name: "create_snippet", input: {} }],
+      }),
+    ).toBe("recorded");
+    expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledOnce();
+    expect(backend.agentRunMarkNotResumable).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ reason: "checkpoint_write_failed" }),
+    );
+    await recorder.recordResponse({ ...last, executionId: "next" });
+    expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledOnce();
+  });
+
+  it.each(["Mastra", "直接開始", "置き換え", "旗が閉じている"])(
+    "%s では応答チェックポイントを書かない",
+    async (scenario) => {
+      const { recorder, backend, disable } = fixture();
+      if (scenario === "旗が閉じている") {
+        disable();
+        expect(await recorder.start(checkpointTurn)).toEqual({
+          kind: "not_recording",
+        });
+        expect(await recorder.recordResponse(first)).toBe("not_recording");
+        for (const method of Object.values(backend))
+          expect(method).not.toHaveBeenCalled();
+        return;
+      }
+      let start: Parameters<typeof recorder.start>[0] = turn;
+      if (scenario === "Mastra")
+        start = { ...turn, route: "mastra", mastraMemoryTurn: true };
+      if (scenario === "置き換え") {
+        const previous = { ...checkpointTurn, operationId: "previous" };
+        await recorder.start(previous);
+        await recorder.interrupt(previous, "renderer_lost");
+        start = { ...turn, supersede: "run-1" };
+      }
+      expect((await recorder.start(start)).kind).toBe("recorded");
+      expect(await recorder.recordResponse(first)).toBe("recorded");
+      expect(backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    "上限超過",
+    "Native の上限拒否",
+    "Native の例外",
+    "再開不可の記録にも失敗",
+  ])("%s でも台帳を使え、再開不可の記録を一度だけ試す", async (scenario) => {
+    const { recorder, backend, warn } = fixture();
+    await recorder.start(checkpointTurn);
+    const tooLarge = scenario === "上限超過";
+    if (!tooLarge) {
+      backend.agentRunWriteCheckpoint.mockRejectedValueOnce(
+        new Error(
+          [
+            scenario === "Native の上限拒否"
+              ? "AGENT_RUN_CHECKPOINT_TOO_LARGE"
+              : "保存エラー",
+            text.content,
+            thinking.content,
+            thinking.signature,
+          ].join(" "),
+        ),
+      );
+    }
+    if (scenario === "再開不可の記録にも失敗")
+      backend.agentRunMarkNotResumable.mockRejectedValueOnce(
+        new Error(text.content),
+      );
+    const input = tooLarge
+      ? {
+          ...first,
+          responseBlocks: [
+            {
+              ...text,
+              content: "あ".repeat(
+                Math.ceil(
+                  deriveCheckpointByteCap(
+                    checkpointTurn.w0.limits.tokenBudget,
+                  ) / 3,
+                ),
+              ),
+            },
+          ],
+        }
+      : first;
+    expect(await recorder.recordResponse(input)).toBe("recorded");
+    expect(recorder.resolveRun(resolveInput)).toMatchObject({
+      kind: "recorded",
+    });
+    expect(await recorder.recordResponse(last)).toBe("recorded");
+    expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledTimes(
+      tooLarge ? 0 : 1,
+    );
+    expect(backend.agentRunMarkNotResumable).toHaveBeenCalledExactlyOnceWith({
+      runId: "run-1",
+      expectedStatus: "running",
+      reason: "checkpoint_write_failed",
+    });
+    const log = JSON.stringify(warn.mock.calls);
+    for (const value of [text.content, thinking.content, thinking.signature])
+      expect(log).not.toContain(value);
+  });
+
+  it.each([
+    ["中断の予約", "AGENT_RUN_CHECKPOINT_TOO_LARGE"],
+    ["中断の予約", "AGENT_RUN_CHECKPOINT_INVALID"],
+    ["中断の予約", "保存エラー"],
+    ["静止開始", "AGENT_RUN_CHECKPOINT_TOO_LARGE"],
+  ])(
+    "%s中に Native が %s を返したら再開不可にする",
+    async (scenario, error) => {
+      const { recorder, backend } = fixture();
+      await recorder.start(checkpointTurn);
+      let transition: Promise<unknown> | undefined;
+      backend.agentRunWriteCheckpoint.mockImplementationOnce(async () => {
+        transition =
+          scenario === "中断の予約"
+            ? recorder.interrupt(turn, "renderer_lost")
+            : recorder.quiesce();
+        throw new Error(error);
+      });
+      expect(await recorder.recordResponse(last)).toBe("recorded");
+      await transition;
+      expect(backend.agentRunMarkNotResumable).toHaveBeenCalledExactlyOnceWith({
+        runId: "run-1",
+        expectedStatus: "running",
+        reason: "checkpoint_write_failed",
+      });
+      if (scenario === "中断の予約") {
+        expect(backend.agentRunInterrupt).toHaveBeenCalledOnce();
+        expect(
+          backend.agentRunMarkNotResumable.mock.invocationCallOrder[0],
+        ).toBeLessThan(backend.agentRunInterrupt.mock.invocationCallOrder[0]);
+      }
+    },
+  );
+
+  it.each([
+    "abort",
+    "中断済み",
+    "workspace 失効",
+    "Native の workspace 切替拒否",
+    "Native の取消し符号",
+    "Native 側で終端済み",
+  ])("%s をチェックポイントの失敗に数えない", async (scenario) => {
+    const { recorder, backend } = fixture();
+    await recorder.start(checkpointTurn);
+    backend.agentRunWriteCheckpoint.mockImplementationOnce(async () => {
+      if (scenario === "abort")
+        throw new DOMException(text.content, "AbortError");
+      if (scenario === "Native の workspace 切替拒否")
+        throw new Error("WORKSPACE_SWITCHING: workspace is switching");
+      if (scenario === "Native の取消し符号")
+        throw new Error("AGENT_RUN_CHECKPOINT_CANCELLED");
+      if (scenario === "Native 側で終端済み")
+        throw new Error("AGENT_RUN_TERMINAL");
+      recorder.forgetAll();
+      return "null";
+    });
+    if (scenario === "中断済み")
+      await recorder.interrupt(turn, "renderer_lost");
+    expect(await recorder.recordResponse(last)).toBe("recorded");
+    expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledTimes(
+      scenario === "中断済み" ? 0 : 1,
+    );
+    expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "AGENT_RUN_CHECKPOINT_STEP_MISMATCH",
+    "AGENT_RUN_VERSION_OR_STATUS_MISMATCH",
+  ])(
+    "%s は状態を読み直し、非 active を確認できたときだけ失敗に数えない",
+    async (code) => {
+      const { recorder, backend, rows } = fixture();
+      await recorder.start(checkpointTurn);
+      backend.agentRunWriteCheckpoint
+        .mockImplementationOnce(async () => {
+          rows.set("run-1", { ...rows.get("run-1")!, status: "interrupted" });
+          throw new Error(code);
+        })
+        .mockImplementationOnce(async () => {
+          rows.set("run-2", { ...rows.get("run-2")!, status: "waiting_user" });
+          throw new Error(code);
+        });
+      expect(await recorder.recordResponse(last)).toBe("recorded");
+      expect(backend.agentRunGetStatus).toHaveBeenCalledExactlyOnceWith({
+        runId: "run-1",
+      });
+      expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+
+      await recorder.start({
+        ...checkpointTurn,
+        operationId: "next",
+        chatSessionId: "next",
+      });
+      expect(
+        await recorder.recordResponse({ ...last, operationId: "next" }),
+      ).toBe("recorded");
+      expect(backend.agentRunGetStatus).toHaveBeenLastCalledWith({
+        runId: "run-2",
+      });
+      expect(backend.agentRunMarkNotResumable).toHaveBeenCalledExactlyOnceWith({
+        runId: "run-2",
+        expectedStatus: "waiting_user",
+        reason: "checkpoint_write_failed",
+      });
+    },
+  );
+});
 
 describe("AgentRun recorder", () => {
   describe("workspace recovery", () => {

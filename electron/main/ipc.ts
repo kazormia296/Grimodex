@@ -1343,8 +1343,13 @@ export async function recordLegacyAgentResponse(
     )
       return false;
     const toolUses = [];
+    const responseBlocks = [];
     for (const block of response.blocks) {
       if (!isRecord(block)) return false;
+      if (block.type === "text" || block.type === "thinking") {
+        responseBlocks.push(block);
+        continue;
+      }
       if (block.type !== "tool_use") continue;
       if (
         typeof block.id !== "string" ||
@@ -1360,6 +1365,7 @@ export async function recordLegacyAgentResponse(
         chatMessageId,
         model,
         toolUses,
+        responseBlocks,
       })) === "recorded"
     );
   } catch {

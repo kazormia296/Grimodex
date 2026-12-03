@@ -1,5 +1,8 @@
 import { expect, it } from "vitest";
-import { buildInitialAgentRunCheckpoint } from "./agentRunCheckpoint.js";
+import {
+  buildInitialAgentRunCheckpoint,
+  ledgerCoveredByCheckpoint,
+} from "./agentRunCheckpoint.js";
 
 const input = {
   userMessageId: "user",
@@ -109,3 +112,84 @@ it("入力のキー順を変えても digest が一致する", () => {
   };
   expect(buildInitialAgentRunCheckpoint(reversed)?.digest).toBe(digest);
 });
+
+const w0 = buildInitialAgentRunCheckpoint(input)!.checkpoint;
+const entry = {
+  executionId: "batch",
+  text: "応答",
+  thinkingBlocks: [],
+  toolUseIds: ["tool"],
+  results: [],
+};
+const w1 = {
+  ...w0,
+  phase: "terminal",
+  conversation: [entry, { ...entry, executionId: "terminal", toolUseIds: [] }],
+};
+
+it.each([
+  ["台帳が空で有効な W0", [], w0, true],
+  ["実行中の batch", ["batch"], { ...w1, phase: "batch" }, true],
+  ["台帳の全 ID を含む", ["terminal", "batch", "batch"], w1, true],
+  ["台帳の一部の ID が欠ける", ["batch", "missing"], w1, false],
+  ["台帳の ID があるが応答が空", ["batch"], w0, false],
+  ["台帳もチェックポイントも空", [], undefined, false],
+  ["バージョンが異なる", ["batch"], { ...w1, v: 2 }, false],
+  ["経路が異なる", ["batch"], { ...w1, route: "mastra" }, false],
+  ["起点がない", ["batch"], { ...w1, origin: null }, false],
+  [
+    "起点のユーザー ID が空",
+    ["batch"],
+    { ...w1, origin: { ...w0.origin, user: { id: "" } } },
+    false,
+  ],
+  [
+    "起点のアシスタント ID が文字列でない",
+    ["batch"],
+    { ...w1, origin: { ...w0.origin, assistant: { id: 1 } } },
+    false,
+  ],
+  ["段階が認識できない", ["batch"], { ...w1, phase: "unknown" }, false],
+  ["応答一覧が配列でない", [], { ...w1, conversation: {} }, false],
+  [
+    "応答の ID が文字列でない",
+    [],
+    { ...w1, conversation: [{ ...entry, executionId: 1 }] },
+    false,
+  ],
+  [
+    "応答の形が異なる",
+    ["batch"],
+    { ...w1, conversation: [{ executionId: "batch" }] },
+    false,
+  ],
+  [
+    "思考の要素の形が異なる",
+    ["batch"],
+    { ...w1, conversation: [{ ...entry, thinkingBlocks: [{ type: "text" }] }] },
+    false,
+  ],
+  [
+    "ツール ID の要素が文字列でない",
+    ["batch"],
+    { ...w1, conversation: [{ ...entry, toolUseIds: [1] }] },
+    false,
+  ],
+  [
+    "ツール結果が配列でない",
+    ["batch"],
+    { ...w1, conversation: [{ ...entry, results: null }] },
+    false,
+  ],
+  [
+    "ツール結果の要素が object でない",
+    ["batch"],
+    { ...w1, conversation: [{ ...entry, results: [null] }] },
+    false,
+  ],
+] as const)(
+  "%s 場合の台帳との突合せ",
+  (_name, ledger, checkpoint, expected) => {
+    expect(ledgerCoveredByCheckpoint(ledger, checkpoint)).toBe(expected);
+  },
+);
