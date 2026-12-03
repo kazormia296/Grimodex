@@ -342,7 +342,9 @@ export function useEditorPaneTitle({
     };
   }
 
-  // 読込みが済んだ文書の題名は保存先がある。入力欄を離れて待っていたものは、もう捨てない。
+  // 読込みが成功したら、待っている下書きの一覧を空にする（捨てるのは読込みが失敗した時だけ）。
+  // 一覧から外すだけで、下書き自体は participant に残り、通常の保存の道に任せる。読込み中に
+  // 打った題名のように保存先が決まらないものが保存できない件は、この変更の外（元から）。
   useEffect(() => {
     if (titleDocumentKey) detachedDraftsRef.current.clear();
   }, [titleDocumentKey]);
