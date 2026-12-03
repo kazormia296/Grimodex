@@ -265,6 +265,40 @@ fn restored_foreshadow_can_be_deleted() {
     foreshadow::delete(&db, delete).expect("author can delete the restored foreshadow");
 }
 
+// 復元した伏線を、場面の本文保存（伏線の sidecar つき）で場面に付けられる。この経路は台帳の
+// before を正規の写しから作るので、復元の after が行の写しのままだと拒否される。
+#[test]
+fn restored_foreshadow_can_be_anchored_by_a_scene_body_save() {
+    let db = db();
+    let scene_id = restore_scene(&db);
+    let foreshadow_id = restore_foreshadow(&db);
+    let foreshadow_version = version(&db, "foreshadows", &foreshadow_id);
+    let mut base_versions = serde_json::Map::new();
+    base_versions.insert(foreshadow_id.clone(), json!(foreshadow_version));
+    let save: SaveSceneBodyBundlePayload = serde_json::from_value(json!({
+        "projectId": PROJECT_ID, "requestId": "probe-anchor", "sessionId": "session-1",
+        "eventUid": "probe-anchor-event", "origin": "human", "sceneId": scene_id,
+        "baseVersion": version(&db, "tree_nodes", &scene_id),
+        "updatedAt": "2026-11-22T00:00:00.000Z",
+        "contentJson": json!({
+            "type": "doc", "content": [{
+                "type": "paragraph", "content": [{ "type": "text", "text": "Edited" }]
+            }]
+        }).to_string(),
+        "charCount": 6, "docContentSize": 8, "unplacedBeatsDoc": "[]", "includeSidecars": true,
+        "authorshipSpans": [],
+        "foreshadowSetups": [{
+            "id": "probe-setup", "foreshadowId": foreshadow_id,
+            "baseVersion": foreshadow_version, "fromPos": 1, "toPos": 7
+        }],
+        "foreshadowPayoffs": [],
+        "foreshadowBaseVersions": base_versions, "annotationAnchors": [], "beatMentions": [],
+        "beatPovOverrides": []
+    }))
+    .expect("scene body payload");
+    save_scene_body_bundle(&db, save).expect("author can anchor the restored foreshadow");
+}
+
 // 復元した Grid の章のタイトルをツリーの更新 API で変更できる。
 #[test]
 fn restored_grid_chapter_can_be_patched() {
