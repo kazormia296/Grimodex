@@ -280,7 +280,7 @@ fn drops_missing_and_cross_project_references() {
 }
 
 #[test]
-fn hides_phases_with_invalid_or_missing_context_override() {
+fn hides_entry_and_phases_with_invalid_or_missing_context_override() {
     let db = test_db();
     let mut fields = codex_payload();
     fields["phases"] = json!([
@@ -289,13 +289,76 @@ fn hides_phases_with_invalid_or_missing_context_override() {
         { "label": "Missing mode" }
     ]);
     let result = restore_codex(&db, "broken-phase-modes", fields);
-    assert_eq!(result.broken_links, ["phaseHidden"]);
-    assert_eq!(entry_context_mode(&db, &result.new_id), json!("mentioned"));
+    assert_eq!(result.broken_links, ["entryHidden", "phaseHidden"]);
+    assert_eq!(entry_context_mode(&db, &result.new_id), json!("hidden"));
     let rows = phase_rows(&db, &result.new_id);
     assert_eq!(rows.len(), 3);
     assert!(rows
         .iter()
         .all(|row| row["context_mode_override"] == json!("hidden")));
+}
+
+#[test]
+fn one_invalid_phase_override_hides_the_entry_but_keeps_the_other_overrides() {
+    let db = test_db();
+    let mut fields = codex_payload();
+    fields["contextMode"] = json!("always");
+    fields["phases"] = json!([
+        { "label": "Valid", "contextModeOverride": "suppress" },
+        { "label": "No override", "contextModeOverride": null },
+        { "label": "Wrong case", "contextModeOverride": "Hidden" }
+    ]);
+    let result = restore_codex(&db, "one-broken-phase", fields);
+    assert_eq!(result.broken_links, ["entryHidden", "phaseHidden"]);
+    assert_eq!(entry_context_mode(&db, &result.new_id), json!("hidden"));
+    let rows = phase_rows(&db, &result.new_id);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["context_mode_override"], json!("suppress"));
+    assert!(rows[1]["context_mode_override"].is_null());
+    assert_eq!(rows[2]["context_mode_override"], json!("hidden"));
+}
+
+#[test]
+fn null_phase_override_is_a_valid_no_override() {
+    let db = test_db();
+    let mut fields = codex_payload();
+    fields["contextMode"] = json!("always");
+    fields["phases"] = json!([{ "label": "No override", "contextModeOverride": null }]);
+    let result = restore_codex(&db, "null-override", fields);
+    assert!(result.broken_links.is_empty());
+    assert_eq!(entry_context_mode(&db, &result.new_id), json!("always"));
+    let rows = phase_rows(&db, &result.new_id);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["context_mode_override"].is_null());
+}
+
+#[test]
+fn duplicate_values_and_negative_versions_do_not_break_the_restore() {
+    let db = test_db();
+    seed_references(&db);
+    let mut fields = codex_payload();
+    fields["phases"] = json!([{
+        "label": "Odd",
+        "contextModeOverride": null,
+        "version": -5,
+        "detailOverrides": [
+            { "definitionId": "local-text", "value": "first" },
+            { "definitionId": "local-text", "value": "second" }
+        ]
+    }]);
+    let result = restore_codex(&db, "duplicate-values", fields);
+    assert_eq!(result.broken_links, ["phaseValues"]);
+    let rows = phase_rows(&db, &result.new_id);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["version"], json!(0));
+    assert_eq!(
+        phase_values(&db, &result.new_id),
+        vec![json!({
+            "phase_id": "restored-phase:duplicate-values:0",
+            "definition_id": "local-text",
+            "value": "first"
+        })]
+    );
 }
 
 #[test]

@@ -37,6 +37,8 @@ import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 import type { MainIssuedCallerIdentity } from "./profileEgress.js";
 import { createCoreReadDb } from "../shared/readDomain/core/readDb.js";
 import { readReadInputs } from "../shared/readDomain/core/readInputsReader.js";
+import { createMainCodexVisibilityPorts } from "../shared/readDomain/core/codexMainContext.js";
+import { resolveCodexAiVisibility } from "../shared/readDomain/core/codexVisibility.js";
 import { createMainReadDb } from "./mastraRead/db.js";
 
 const mocks = vi.hoisted(() => ({
@@ -1270,6 +1272,40 @@ describe("Trash restore brings back the Codex phases (real Main + Native)", () =
     return row?.context_mode;
   }
 
+  /**
+   * What the AI is allowed to read of one entry at one scene, decided by the read core's own
+   * `resolveCodexAiVisibility` over the real database (the path Mastra and the main process use).
+   */
+  async function aiView(
+    w: Awaited<ReturnType<typeof workspace>>,
+    entryId: string,
+    sceneId: string | null,
+  ) {
+    const db = createCoreReadDb(
+      createMainReadDb({ backend: w.readBackend, identity: w.identity }),
+    );
+    const inputs = await readReadInputs(db, {
+      projectId: w.projectId,
+      currentSceneId: sceneId,
+    });
+    const result = await resolveCodexAiVisibility(
+      createMainCodexVisibilityPorts({ db, inputs }),
+      {
+        projectId: w.projectId,
+        entryIds: [entryId],
+        sceneId,
+        withContent: true,
+      },
+    );
+    const text = result.texts.get(entryId);
+    return {
+      hidden: result.hidden.has(entryId),
+      summary: text?.summary ?? null,
+      content: text?.content ?? null,
+      mode: text?.mode ?? null,
+    };
+  }
+
   it("a visible entry with a hidden phase: both phases, the hidden mark, the values and the anchor come back", async () => {
     const { w, m, slug, entryOf } = await seed();
     const id = "trash-phase-entry";
@@ -1419,6 +1455,8 @@ describe("Trash restore brings back the Codex phases (real Main + Native)", () =
     const restored = await restoreFromTrash(w.projectId, id);
     expect(restored.brokenLinks).toContain("entryHidden");
     expect(await entryMode(w, restored.newId)).toBe("hidden");
+    // The AI cannot read it (it could read the entry before: its mode was "mentioned").
+    expect((await aiView(w, restored.newId, null)).hidden).toBe(true);
   });
 
   it("a Trash row from before phases were kept (no phases): restored as before, nothing hidden", async () => {
@@ -1538,5 +1576,138 @@ describe("Trash restore brings back the Codex phases (real Main + Native)", () =
     expect(updated?.id).toBe(row.id);
     expect(await m.phases.deletePhase(row.id)).toBe(true);
     expect(await phaseRows(w, restored.newId)).toHaveLength(0);
+  });
+
+  it("what the AI may read at each scene after the restore is what it could read before the delete (the hidden phase's text stays out)", async () => {
+    const { w, m, entryOf } = await seed();
+    const tree = await treeApi();
+    const scenes = ["trash-ai-s1", "trash-ai-s2", "trash-ai-s3"];
+    for (const [index, sceneId] of scenes.entries()) {
+      await tree.createNode({
+        id: sceneId,
+        projectId: w.projectId,
+        nodeType: "scene",
+        title: `場面${index + 1}`,
+        content: doc("本文"),
+        sortOrder: `c2${index + 1}`,
+      });
+    }
+    // Hidden as a whole, released from the first scene on by a phase. A later phase hides
+    // its own text: the AI folds over it and reads the released text. If the restore
+    // dropped the hidden mark, the later phase's text would be read from the second scene.
+    const entry = entryOf("trash-ai-entry", {
+      contextMode: "hidden",
+      summary: "基本の概要",
+      content: doc("基本の本文"),
+    });
+    await m.codex.createCodexEntry(entry);
+    await m.phases.createPhase({
+      id: "trash-ai-phase-releasing",
+      entryId: entry.id,
+      anchorNodeId: scenes[0],
+      label: "解禁",
+      summaryOverride: "解禁後の概要",
+      contentOverride: doc("解禁後の本文"),
+      contextModeOverride: "always",
+    });
+    await m.phases.createPhase({
+      id: "trash-ai-phase-hiding",
+      entryId: entry.id,
+      anchorNodeId: scenes[1],
+      label: "秘匿",
+      summaryOverride: "秘匿の概要",
+      contentOverride: doc("秘匿の本文"),
+      contextModeOverride: "hidden",
+    });
+
+    const queries: Array<string | null> = [null, ...scenes];
+    type View = Awaited<ReturnType<typeof aiView>>;
+    const read = async (entryId: string): Promise<Map<string | null, View>> => {
+      const views = new Map<string | null, View>();
+      for (const sceneId of queries)
+        views.set(sceneId, await aiView(w, entryId, sceneId));
+      return views;
+    };
+    const before = await read(entry.id);
+    // The fixture does exercise the phases: no scene reads nothing, the first scene reads
+    // the released text, and the hidden phase's text is never read.
+    expect(before.get(null)?.hidden).toBe(true);
+    expect(before.get(scenes[0])?.hidden).toBe(false);
+    expect(before.get(scenes[0])?.summary).toBe("解禁後の概要");
+    for (const view of before.values())
+      expect(JSON.stringify(view)).not.toContain("秘匿");
+
+    const phases = await m.snapshot.readCodexPhasesForTrash(entry.id);
+    await m.codex.deleteCodexEntry(w.projectId, entry.id);
+    m.hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-ai-item",
+      stickies: [],
+      phases,
+    });
+    const restored = await restoreFromTrash(w.projectId, entry.id);
+    expect(restored.brokenLinks).toEqual([]);
+
+    const after = await read(restored.newId);
+    for (const sceneId of queries) {
+      expect(after.get(sceneId), String(sceneId)).toEqual(before.get(sceneId));
+      expect(JSON.stringify(after.get(sceneId))).not.toContain("秘匿");
+    }
+  });
+
+  it("a phase whose mode override is unknown: the entry comes back hidden at every scene, and says so", async () => {
+    const { w, m, entryOf } = await seed();
+    const id = "trash-ai-unknown-override";
+    const scene = "trash-ai-unknown-scene";
+    await (
+      await treeApi()
+    ).createNode({
+      id: scene,
+      projectId: w.projectId,
+      nodeType: "scene",
+      title: "場面",
+      content: doc("本文"),
+      sortOrder: "c25",
+    });
+    const entry = entryOf(id, { contextMode: "always" });
+    await m.codex.createCodexEntry(entry);
+    await m.phases.createPhase({
+      id: "trash-ai-unknown-phase",
+      entryId: id,
+      anchorNodeId: scene,
+      label: "後半",
+      contextModeOverride: "hidden",
+    });
+    // The Renderer is not trusted: a record whose override is a value Native does not know
+    // (it may have been "hidden") must not bring the entry back readable.
+    const read = await m.snapshot.readCodexPhasesForTrash(id);
+    const tampered = (read as Array<Record<string, unknown>>).map((phase) => ({
+      ...phase,
+      contextModeOverride: "public",
+    }));
+    await m.codex.deleteCodexEntry(w.projectId, id);
+    m.hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-ai-unknown-item",
+      stickies: [],
+      phases: tampered,
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    expect(restored.brokenLinks).toEqual(
+      expect.arrayContaining(["entryHidden", "phaseHidden"]),
+    );
+    expect(await entryMode(w, restored.newId)).toBe("hidden");
+    for (const sceneId of [null, scene])
+      expect(
+        (await aiView(w, restored.newId, sceneId)).hidden,
+        String(sceneId),
+      ).toBe(true);
   });
 });

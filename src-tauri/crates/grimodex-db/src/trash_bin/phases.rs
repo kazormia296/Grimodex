@@ -32,12 +32,27 @@ pub(super) fn entry_context_mode<'a>(
             Some(Value::Array(phases)) => phases.iter().any(|phase| !phase.is_object()),
             Some(_) => true,
         };
+    // フェーズの contextModeOverride が欠落・未知の時も、どの値だったか分からない（hidden だったかもしれない）。
+    // 利用者が確認した要件（DR-M2R-19）は「hidden に関わる値が欠落・未知・壊れている時は項目全体を hidden にする」。
+    // null は「上書きなし」という正規の値なので、ここには含めない。
+    let invalid_phase_override =
+        payload
+            .get("phases")
+            .and_then(Value::as_array)
+            .is_some_and(|phases| {
+                phases.iter().filter_map(Value::as_object).any(|phase| {
+                    let raw = phase.get("contextModeOverride");
+                    !matches!(raw, Some(Value::Null)) && context_mode(raw).is_none()
+                })
+            });
     let mode = context_mode(payload.get("contextMode"));
-    if incomplete_phases || mode.is_none() {
+    if incomplete_phases || invalid_phase_override || mode.is_none() {
         add_broken_link(broken_links, "entryHidden");
     }
     if incomplete_phases {
         add_broken_link(broken_links, "phases");
+    }
+    if incomplete_phases || invalid_phase_override {
         "hidden"
     } else {
         mode.unwrap_or("hidden")
@@ -80,7 +95,11 @@ pub(super) fn restore_in_tx(
                 "hidden"
             })),
         };
-        let version = phase.get("version").and_then(Value::as_i64).unwrap_or(0);
+        let version = phase
+            .get("version")
+            .and_then(Value::as_i64)
+            .filter(|version| *version >= 0)
+            .unwrap_or(0);
         conn.execute(
             "INSERT INTO codex_entry_phases
                 (id, entry_id, anchor_node_id, label, summary_override, content_override,
@@ -143,7 +162,7 @@ fn restore_values_in_tx(
             continue;
         };
         let inserted = conn.execute(
-            "INSERT INTO codex_phase_detail_overrides (phase_id, definition_id, value)
+            "INSERT OR IGNORE INTO codex_phase_detail_overrides (phase_id, definition_id, value)
              SELECT ?1, id, ?2 FROM codex_detail_definitions WHERE id = ?3 AND project_id = ?4",
             params![phase_id, value.as_str(), definition_id, project_id],
         )?;

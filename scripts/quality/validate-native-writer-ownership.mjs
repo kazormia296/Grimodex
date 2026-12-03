@@ -332,8 +332,6 @@ const WRITER_TO_MODULES = {
     "src-tauri/crates/grimodex-db/src/narrative_extraction/phase_snapshots.rs",
     "src-tauri/crates/grimodex-db/src/narrative_extraction/undo.rs",
     "src-tauri/crates/grimodex-db/src/tests.rs",
-    // ゴミ箱の復元（codex-entry）が、項目と同じ transaction でフェーズを戻す（DR-M2R-19）。
-    "src-tauri/crates/grimodex-db/src/trash_bin/phases.rs",
   ],
   "codex.detail": [
     "src-tauri/crates/grimodex-db/src/agent_writes.rs",
@@ -418,6 +416,10 @@ const TABLE_EXACT_WRITERS = {
   ],
   // rekey での finding_key の付け替え。
   narrative_maintenance_attention: ["src-tauri/crates/grimodex-db/src/narrative_extraction/c2zb_application_rekey.rs"],
+  // ゴミ箱の復元（codex-entry）が、項目と同じ transaction でフェーズとフェーズごとの値を戻す（DR-M2R-19）。
+  // `phases.rs` は同名の file に広がらないよう、WRITER_TO_MODULES ではなくここに完全一致の path で登録する。
+  codex_entry_phases: ["src-tauri/crates/grimodex-db/src/trash_bin/phases.rs"],
+  codex_phase_detail_overrides: ["src-tauri/crates/grimodex-db/src/trash_bin/phases.rs"],
   // 整合性の修復と undo／redo の復元。
   codex_entries: [
     "src-tauri/crates/grimodex-db/src/integrity.rs",
