@@ -326,6 +326,106 @@ describe("search_snippets", () => {
   });
 });
 
+describe("search_snippets: the preview of each stored form of a body", () => {
+  /** The preview of one snippet whose body is `content`. */
+  async function previewOf(
+    content: string,
+    query = "老魔術師",
+  ): Promise<string> {
+    const { executors } = makeCtx({
+      fts: async () => [{ sourceType: "snippet", id: "s1" }],
+      answers: { snippets: [["s1", "題", null, content]] },
+    });
+    const result = await executors.search_snippets({ query });
+    return (result.content as Array<{ preview: string }>)[0]!.preview;
+  }
+
+  it("a doc JSON: the text of its paragraphs, as before", async () => {
+    expect(await previewOf(doc("老魔術師は言った。"))).toBe(
+      "老魔術師は言った。",
+    );
+    const rich = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "前" },
+            { type: "ruby", attrs: { base: "漢字", annotation: "かんじ" } },
+            { type: "text", text: "後" },
+            { type: "hardBreak" },
+            { type: "mention", attrs: { id: "e2", label: "人物" } },
+          ],
+        },
+        { type: "paragraph", content: [{ type: "text", text: "<b>x</b>" }] },
+      ],
+    });
+    // Same as before: ruby, hardBreak and mention have no text in a doc JSON, and the text of a
+    // doc is not read as HTML.
+    expect(await previewOf(rich)).toBe("前後 <b>x</b>");
+  });
+
+  it("a plain text: its lines, folded into one line", async () => {
+    expect(await previewOf("老魔術師は言った。\n\n「待て」\r\n終わり")).toBe(
+      "老魔術師は言った。 「待て」 終わり",
+    );
+  });
+
+  it("a stored HTML: its text, with no tag and no character reference", async () => {
+    const html =
+      `<h2>老魔術師</h2><p>前<ruby data-base="漢字" data-annotation="かんじ">漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby>後<br>` +
+      `<span class="mention" data-entry-id="e2" data-role="mentioned">@人物</span></p>` +
+      `<p>&lt;言った&gt; &amp; 去った &quot;&#39;</p>`;
+    expect(await previewOf(html)).toBe(
+      `老魔術師 前漢字後 @人物 <言った> & 去った "'`,
+    );
+  });
+
+  it("a stored HTML is cut on its text, never in the middle of a tag", async () => {
+    const long = `<p class="x">${"あ".repeat(300)}老魔術師${"い".repeat(300)}</p>`;
+    const preview = await previewOf(long);
+    expect(preview.startsWith("...")).toBe(true);
+    expect(preview.endsWith("...")).toBe(true);
+    expect(preview).toContain("老魔術師");
+    expect(preview.length).toBe(EXCERPT_MAX_CHARS + 6);
+    expect(preview).not.toMatch(/[<>]/u);
+
+    const tagged = await previewOf(`<p><b>x</b></p>`.repeat(150), "ない語");
+    // 200 characters of "x x x ...", cut after a space.
+    expect(tagged).toBe(`${"x ".repeat(100)}...`);
+  });
+
+  it("a body that only looks like JSON is given as it is, not as an empty preview", async () => {
+    for (const raw of ["2024", "true", "null", `{"a":1}`, "[1]", `"text"`]) {
+      expect(await previewOf(raw), raw).toBe(raw);
+    }
+    // {} is an empty body, as it always was.
+    expect(await previewOf("{}")).toBe("");
+  });
+
+  it("an empty body gives an empty preview", async () => {
+    expect(await previewOf("")).toBe("");
+  });
+
+  it("search_scenes does not read a body this way: its excerpt is what it was", async () => {
+    const scenes = async (content: string): Promise<string> => {
+      const { executors } = makeCtx({
+        fts: async () => [{ sourceType: "scene", id: "n1" }],
+        answers: { tree_nodes: [["n1", "場面", content]] },
+      });
+      const result = await executors.search_scenes({ query: "アリア" });
+      return (result.content as Array<{ excerpt: string }>)[0]!.excerpt;
+    };
+    // The same bodies as above, in the scene's reading (prosemirrorToText): a body that is not a
+    // doc JSON is passed as it is, tags included, and a JSON that is not a doc gives nothing.
+    expect(await scenes("<p>前<br>後</p>")).toBe("<p>前<br>後</p>");
+    expect(await scenes("2024")).toBe("");
+    expect(await scenes("true")).toBe("");
+    expect(await scenes(`{"a":1}`)).toBe("");
+    expect(await scenes(doc("本文"))).toBe("本文");
+  });
+});
+
 describe("the project of a search is taken once, before fts is asked", () => {
   it.each([
     ["search_scenes", "アリア", "scene"],
