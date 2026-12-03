@@ -34,8 +34,13 @@ export default function InterruptedRunBar({
   const [opened, setOpened] = useAtom(
     useMemo(() => atom<OpenPreview | null>(null), []),
   );
+  // 制限で保存を拒まれた回。会話と回の組で覚え、別の回には持ち越さない。
+  const [restricted, setRestricted] = useAtom(
+    useMemo(() => atom<string | null>(null), []),
+  );
   if (!interruption) return null;
   const { run, selection } = interruption;
+  const restrictedKey = JSON.stringify([selection.key, run.runId]);
   const waitingForSave = run.phase === "waiting_for_save_replay";
   const expanded =
     opened?.selection === selection &&
@@ -66,6 +71,11 @@ export default function InterruptedRunBar({
         {t("agentRunInterrupt.title")}
       </h3>
       <p className="text-muted-foreground">{t(message)}</p>
+      {restricted === restrictedKey && (
+        <p role="status" className="text-muted-foreground">
+          {t("agentRunInterrupt.saveReplayProfileRestricted")}
+        </p>
+      )}
       {waitingForSave && !isResuming && (
         <button
           type="button"
@@ -73,8 +83,10 @@ export default function InterruptedRunBar({
           aria-busy={saving}
           className="mt-1 text-xs underline disabled:opacity-50"
           onClick={() => {
-            void retrySave(selection, run).then((saved) => {
-              if (saved === false)
+            setRestricted(null);
+            void retrySave(selection, run).then((result) => {
+              if (result === "profile_restricted") setRestricted(restrictedKey);
+              else if (result === false)
                 toast.error(t("agentRunInterrupt.saveReplayFailed"));
             });
           }}

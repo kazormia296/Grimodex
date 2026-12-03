@@ -15,6 +15,7 @@ import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { invokeAgentRunInterruptedStatus } from "@/lib/agentRunResumeApi";
+import { isD2aEgressDenied } from "@/lib/tauri";
 import {
   getCurrentWorkspaceIdentity,
   isCurrentWorkspaceIdentity,
@@ -37,7 +38,7 @@ interface AgentRunInterruptionState {
   retrySave: (
     selection: InterruptedConversation,
     run: AgentRunInterruptedStatus,
-  ) => Promise<boolean | undefined>;
+  ) => Promise<boolean | "profile_restricted" | undefined>;
 }
 
 export const useAgentRunInterruptionStore = create<AgentRunInterruptionState>(
@@ -154,8 +155,8 @@ export function observeInterruptedRuns({
             refresh: refreshCurrent,
             showMessages: (messages) => set({ messages }),
           });
-        } catch {
-          return false;
+        } catch (error) {
+          return isD2aEgressDenied(error) ? "profile_restricted" : false;
         } finally {
           stopReplay = undefined;
           useAgentRunInterruptionStore.setState({ saving: false });

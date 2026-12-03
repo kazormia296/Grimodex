@@ -735,6 +735,8 @@ describe("停止の保存の流し直し", () => {
   it.each([true, false])(
     "予約行の有無が %s でも元の ID と時刻で保存し DB 順で反映する",
     async (reserved) => {
+      const { toast } = await import("sonner");
+      const failure = vi.spyOn(toast, "error");
       if (reserved) {
         await sql(
           "INSERT INTO chat_messages (id, session_id, role, content, created_at) VALUES (?, 'chat-a', 'assistant', '', ?)",
@@ -834,12 +836,49 @@ describe("停止の保存の流し直し", () => {
         replayUser.id,
         "later",
       ]);
+      expect(failure).not.toHaveBeenCalled();
     },
   );
+
+  it("制限プロファイルで保存を拒否されたら理由を表示し、回を残す", async () => {
+    const { toast } = await import("sonner");
+    const failure = vi.spyOn(toast, "error");
+    const bridge = window.grimodex;
+    if (!bridge) throw new Error("IPC の試験用ブリッジがない");
+    const invoke = bridge.invoke;
+    vi.spyOn(bridge, "invoke").mockImplementation(async (command, args) => {
+      if (
+        command === "db_execute" &&
+        /^insert into "chat_messages"/i.test(String(args?.sql))
+      ) {
+        return {
+          ok: false,
+          error:
+            "D2A_EGRESS_DENIED: plaintext-publication: route db_execute is unavailable in profile local-only mode",
+        };
+      }
+      return invoke(command, args);
+    });
+    const { button, useChatStore } = await openReplay();
+    fireEvent.click(button);
+    const region = screen.getByRole("region", { name: title });
+    // 制限は解けるまで続くので、消えるトーストではなく帯の中に理由を残す。
+    expect(
+      await within(region).findByText(
+        "現在のプロファイルでは会話に保存できないため、この回はこのまま残ります。",
+      ),
+    ).toBeInTheDocument();
+    expect(button).toBeEnabled();
+    expect(closeCalls()).toHaveLength(0);
+    expect(useChatStore.getState().messages).toEqual([]);
+    expect(failure).not.toHaveBeenCalled();
+  });
 
   it.each(["依頼文", "停止行", "セッションの更新"] as const)(
     "%s の保存が失敗したら close せず保存済みの会話を反映する",
     async (stage) => {
+      const { toast } = await import("sonner");
+      const failure = vi.spyOn(toast, "error");
       const committed = await watchChronicle();
       closeRun = () => ({ status: "needs_preserve" });
       beforeSql = (statement, params) => {
@@ -872,6 +911,9 @@ describe("停止の保存の流し直し", () => {
       expect(contentCalls()).toHaveLength(1);
       expect(useChatStore.getState().messages.map(({ id }) => id)).toEqual(
         stage === "依頼文" ? [] : [replayUser.id],
+      );
+      expect(failure).toHaveBeenCalledExactlyOnceWith(
+        "停止した回の保存を確認できませんでした。",
       );
     },
   );
