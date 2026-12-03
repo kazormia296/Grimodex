@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -15,13 +16,15 @@ import {
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   EXTERNAL_MOUNT_RESTRICTED_EXTENSION_CODE,
+  EXTERNAL_MOUNT_RESTRICTED_NETWORK_CODE,
   ExternalMountManager,
 } from "./externalMount.js";
 import type { MountWatcher, WatcherFactory } from "./externalMount.js";
+import { classifyMountLocation } from "./externalMountNetwork.js";
 import {
   PROFILE_DATA_GUARD_ERROR_CODE,
   createProfileDataGuard,
@@ -65,7 +68,10 @@ function makeFactory(): { factory: WatcherFactory; watchers: FakeWatcher[] } {
 const created: string[] = [];
 
 function tempDir(name: string): string {
-  const dir = mkdtempSync(path.join(os.tmpdir(), `gmx-em-${name}-`));
+  // Windows の 8.3 の短い名前や macOS の /private を、manager が使う native の realpath と揃える。
+  const dir = realpathSync.native(
+    mkdtempSync(path.join(os.tmpdir(), `gmx-em-${name}-`)),
+  );
   created.push(dir);
   return dir;
 }
@@ -359,6 +365,34 @@ function buildWithProfile(
   });
 }
 
+function buildWithLocation(
+  isProfileRestricted: () => boolean,
+  classifyLocation: (
+    absPath: string,
+  ) => Promise<"local" | "network" | "unknown">,
+  debounceMs = 5,
+): {
+  manager: ExternalMountManager;
+  events: Captured[];
+  watchers: FakeWatcher[];
+} {
+  const events: Captured[] = [];
+  const { factory, watchers } = makeFactory();
+  const profileDir = tempDir("location-profile");
+  const manager = new ExternalMountManager(
+    (channel, payload) =>
+      events.push({ channel, payload: payload as Captured["payload"] }),
+    {
+      watcherFactory: factory,
+      debounceMs,
+      profileDataGuard: createProfileDataGuard(() => profileDir),
+      isProfileRestricted,
+      classifyLocation,
+    },
+  );
+  return { manager, events, watchers };
+}
+
 describe("SF-1: profile data directory に届かない", () => {
   it("等しい／含む／含まれる root は登録できず、registry と scan に残らない", async () => {
     const parent = tempDir("sf1-parent");
@@ -534,5 +568,376 @@ describe("E-3: restricted の間の read／write／mtime は .md に限る", () 
       "chapter/01.md",
     ]);
     expect((await manager.scan("r")).files).toHaveLength(2);
+  });
+});
+
+describe("DR-EMN: restricted profile の network mount guard", () => {
+  it("unrestricted では location 判定を呼ばず既存の操作を通す", async () => {
+    const classifyLocation = vi.fn(async () => "network" as const);
+    const dir = withFiles("network-unrestricted");
+    const { manager, watchers, events } = buildWithLocation(
+      () => false,
+      classifyLocation,
+    );
+    await manager.register("r", dir, "R");
+    expect(await manager.readFile("r", "a.md")).toBe("alpha");
+    await manager.writeFile("r", "a.md", "changed");
+    expect(await manager.fileMtime("r", "a.md")).toMatch(/^\d{4}-/);
+    expect((await manager.scan("r")).files).toHaveLength(2);
+    watchers[0].fire("add", path.join(dir, "a.md"));
+    await tick(30);
+    expect(events).toHaveLength(1);
+    expect(classifyLocation).not.toHaveBeenCalled();
+    await manager.disposeAll();
+  });
+
+  it.each(["network", "unknown", "throw"] as const)(
+    "restricted registration rejects %s before filesystem checks, scan, watcher, or registry",
+    async (result) => {
+      const classifyLocation = vi.fn(async () => {
+        if (result === "throw") throw new Error("classifier detail");
+        return result as "network" | "unknown";
+      });
+      const missing = path.join(tempDir("network-missing"), "secret-share");
+      const { manager, watchers } = buildWithLocation(
+        () => true,
+        classifyLocation,
+      );
+      const error = await manager.register("r", missing, "R").then(
+        () => null,
+        (cause: unknown) => cause as Error,
+      );
+      expect(error?.message).toContain(EXTERNAL_MOUNT_RESTRICTED_NETWORK_CODE);
+      expect(error?.message).not.toContain(missing);
+      expect(error?.message).not.toContain("classifier detail");
+      expect(classifyLocation).toHaveBeenCalledTimes(1);
+      expect(watchers).toHaveLength(0);
+      await expect(manager.scan("r")).rejects.toThrow(/unknown external root/);
+      await manager.disposeAll();
+    },
+  );
+
+  it("registers unrestricted roots without caching classification across the restriction transition", async () => {
+    let restricted = false;
+    let location: "local" | "network" = "local";
+    const classifyLocation = vi.fn(async () => location);
+    const { manager } = buildWithLocation(() => restricted, classifyLocation);
+    const root = withFiles("network-transition");
+    await manager.register("r", root, "R");
+    expect(classifyLocation).not.toHaveBeenCalled();
+
+    restricted = true;
+    location = "network";
+    const pattern = new RegExp(EXTERNAL_MOUNT_RESTRICTED_NETWORK_CODE);
+    await expect(manager.readFile("r", "a.md")).rejects.toThrow(pattern);
+    await expect(manager.writeFile("r", "a.md", "changed")).rejects.toThrow(
+      pattern,
+    );
+    await expect(manager.fileMtime("r", "a.md")).rejects.toThrow(pattern);
+    await expect(manager.scan("r")).rejects.toThrow(pattern);
+    expect(readFileSync(path.join(root, "a.md"), "utf8")).toBe("alpha");
+
+    location = "local";
+    expect(await manager.readFile("r", "a.md")).toBe("alpha");
+    await manager.writeFile("r", "a.md", "changed");
+    expect(await manager.fileMtime("r", "a.md")).toMatch(/^\d{4}-/);
+    await manager.scan("r");
+    expect(readFileSync(path.join(root, "a.md"), "utf8")).toBe("changed");
+    await manager.disposeAll();
+  });
+
+  it("rechecks the canonical root after the preflight classification", async () => {
+    let calls = 0;
+    const classifyLocation = async (): Promise<"local" | "network"> =>
+      ++calls === 1 ? "local" : "network";
+    const { manager, watchers } = buildWithLocation(
+      () => true,
+      classifyLocation,
+    );
+    const root = withFiles("network-register-recheck");
+    await expect(manager.register("r", root, "R")).rejects.toThrow(
+      new RegExp(EXTERNAL_MOUNT_RESTRICTED_NETWORK_CODE),
+    );
+    expect(calls).toBe(2);
+    expect(watchers).toHaveLength(0);
+    await expect(manager.scan("r")).rejects.toThrow(/unknown external root/);
+    await manager.disposeAll();
+  });
+
+  it("allows a local root to register while restricted", async () => {
+    const classifyLocation = vi.fn(async () => "local" as const);
+    const { manager, watchers } = buildWithLocation(
+      () => true,
+      classifyLocation,
+    );
+    const root = withFiles("network-local-register");
+    const scan = await manager.register("r", root, "R");
+    expect(scan.files).toHaveLength(2);
+    expect(watchers).toHaveLength(1);
+    expect(classifyLocation).toHaveBeenCalled();
+    await manager.disposeAll();
+  });
+
+  it("denies a network root before resolving the file (read／write／mtime)", async () => {
+    let network = false;
+    let root = "";
+    const classifyLocation = async (absPath: string) =>
+      network && absPath === root ? ("network" as const) : ("local" as const);
+    const { manager } = buildWithLocation(() => true, classifyLocation);
+    root = withFiles("network-root-first");
+    await manager.register("r", root, "R");
+    network = true;
+    // 存在しない file でも、root の判定が先に拒む（resolveUnderRoot は file
+    // system に触れるので、UNC の root には届かせない）。
+    const denied = new RegExp(EXTERNAL_MOUNT_RESTRICTED_NETWORK_CODE);
+    await expect(manager.readFile("r", "missing.md")).rejects.toThrow(denied);
+    await expect(
+      manager.writeFile("r", "missing.md", "changed"),
+    ).rejects.toThrow(denied);
+    await expect(manager.fileMtime("r", "missing.md")).rejects.toThrow(denied);
+    await manager.disposeAll();
+  });
+
+  const DENIED = new RegExp(EXTERNAL_MOUNT_RESTRICTED_NETWORK_CODE);
+
+  it.each([
+    String.raw`\??\UNC\host\share`,
+    String.raw`\\host\share`,
+    "//host/share",
+    "relative/dir",
+  ])(
+    "restricted registration with the Windows classifier rejects %s as given",
+    async (raw) => {
+      const { manager, watchers } = buildWithLocation(
+        () => true,
+        (absPath) =>
+          classifyMountLocation(absPath, {
+            platform: "win32",
+            readMountInfo: async () => "",
+          }),
+      );
+      await expect(manager.register("r", raw, "R")).rejects.toThrow(DENIED);
+      expect(watchers).toHaveLength(0);
+    },
+  );
+
+  it("classifies the registration path as given, before normalizing it", async () => {
+    // path.resolve は Windows の `\??\UNC\…` を drive の path に畳むので、生の文字列を先に判定する。
+    const raw = String.raw`\??\UNC\host\share`;
+    const { manager, watchers } = buildWithLocation(
+      () => true,
+      async (absPath) => (absPath === raw ? "network" : "local"),
+    );
+    await expect(manager.register("r", raw, "R")).rejects.toThrow(DENIED);
+    expect(watchers).toHaveLength(0);
+  });
+
+  it("refuses a symlink into a network location before following it", async () => {
+    const target = tempDir("network-target");
+    writeFileSync(path.join(target, "a.md"), "remote");
+    const classifyLocation = async (absPath: string) =>
+      absPath === target || absPath.startsWith(`${target}${path.sep}`)
+        ? ("network" as const)
+        : ("local" as const);
+    const { manager, watchers } = buildWithLocation(
+      () => true,
+      classifyLocation,
+    );
+    const root = withFiles("network-link-root");
+    await manager.register("r", root, "R");
+    symlinkSync(target, path.join(root, "nas"), "dir");
+    // 存在しない名前でも realpath の前に拒む。
+    await expect(manager.readFile("r", "nas/missing.md")).rejects.toThrow(
+      DENIED,
+    );
+    await expect(manager.writeFile("r", "nas/missing.md", "x")).rejects.toThrow(
+      DENIED,
+    );
+    await expect(manager.fileMtime("r", "nas/missing.md")).rejects.toThrow(
+      DENIED,
+    );
+    const link = path.join(tempDir("network-link-parent"), "share");
+    symlinkSync(target, link, "dir");
+    await expect(
+      manager.register("s", path.join(link, "missing"), "S"),
+    ).rejects.toThrow(DENIED);
+    expect(watchers).toHaveLength(1);
+    await manager.disposeAll();
+  });
+
+  it("stops before the watcher when restriction begins during registration", async () => {
+    // register の中の判定は順に 4 回まで制限なしを見て、監視の直前の再確認だけが制限中を見る。
+    let calls = 0;
+    const { manager, watchers } = buildWithLocation(
+      () => ++calls > 4,
+      async () => "network" as const,
+    );
+    await expect(
+      manager.register("r", withFiles("network-mid-register"), "R"),
+    ).rejects.toThrow(DENIED);
+    expect(watchers).toHaveLength(0);
+  });
+
+  it("scan skips a network file and a directory whose classification fails", async () => {
+    let restricted = false;
+    const root = withFiles("network-file-filter");
+    const classifyLocation = async (absPath: string) => {
+      if (absPath === path.join(root, "chapter")) throw new Error("unreadable");
+      return absPath === path.join(root, "a.md")
+        ? ("network" as const)
+        : ("local" as const);
+    };
+    const { manager } = buildWithLocation(() => restricted, classifyLocation);
+    await manager.register("r", root, "R");
+    restricted = true;
+    const scan = await manager.scan("r");
+    expect(scan.files).toEqual([]);
+    expect(scan.dirs).toEqual([]);
+    await manager.disposeAll();
+  });
+
+  it("rejects a file after its containing mount changes to network", async () => {
+    let replaced = false;
+    let root = "";
+    const classifyLocation = async (absPath: string) =>
+      replaced && absPath !== root ? ("network" as const) : ("local" as const);
+    const { manager } = buildWithLocation(() => true, classifyLocation);
+    root = withFiles("network-child-mount");
+    await manager.register("r", root, "R");
+    replaced = true;
+    await expect(manager.readFile("r", "a.md")).rejects.toThrow(
+      new RegExp(EXTERNAL_MOUNT_RESTRICTED_NETWORK_CODE),
+    );
+    await expect(manager.writeFile("r", "a.md", "changed")).rejects.toThrow(
+      new RegExp(EXTERNAL_MOUNT_RESTRICTED_NETWORK_CODE),
+    );
+    expect(readFileSync(path.join(root, "a.md"), "utf8")).toBe("alpha");
+    await manager.disposeAll();
+  });
+
+  it("scan skips a network directory and its markdown without listing the directory", async () => {
+    let restricted = false;
+    let networkDir = "";
+    const classifyLocation = async (absPath: string) =>
+      absPath === networkDir || absPath.startsWith(`${networkDir}${path.sep}`)
+        ? ("network" as const)
+        : ("local" as const);
+    const { manager } = buildWithLocation(() => restricted, classifyLocation);
+    const root = withFiles("network-scan");
+    networkDir = path.join(root, "network");
+    mkdirSync(networkDir);
+    writeFileSync(path.join(networkDir, "secret.md"), "secret");
+    await manager.register("r", root, "R");
+
+    restricted = true;
+    const scan = await manager.scan("r");
+    expect(scan.files.map((file) => file.relPath).sort()).toEqual([
+      "a.md",
+      "chapter/01.md",
+    ]);
+    expect(scan.dirs.map((dir) => dir.relPath)).not.toContain("network");
+    await manager.disposeAll();
+  });
+
+  it("watcher drops network notifications and broadcasts local ones", async () => {
+    const classifyLocation = async (absPath: string) =>
+      absPath.endsWith("blocked.md")
+        ? ("network" as const)
+        : ("local" as const);
+    const { manager, events, watchers } = buildWithLocation(
+      () => true,
+      classifyLocation,
+    );
+    const root = withFiles("network-watch");
+    await manager.register("r", root, "R");
+    watchers[0].fire("add", "blocked.md");
+    watchers[0].fire("add", "a.md");
+    await tick(40);
+    expect(events.map((event) => event.payload.relPath)).toEqual(["a.md"]);
+    await manager.disposeAll();
+  });
+
+  it("keeps watcher event insertion order when location checks finish out of order", async () => {
+    let delayRemoved = false;
+    const classifyLocation = async (absPath: string) => {
+      if (delayRemoved && absPath.endsWith("old.md")) await tick(15);
+      return "local" as const;
+    };
+    const { manager, events, watchers } = buildWithLocation(
+      () => true,
+      classifyLocation,
+    );
+    await manager.register("r", withFiles("network-watch-check-order"), "R");
+    delayRemoved = true;
+    watchers[0].fire("unlink", "old.md");
+    watchers[0].fire("add", "new.md");
+    await tick(50);
+    expect(events.map((event) => event.channel)).toEqual([
+      "external-mount://file-removed",
+      "external-mount://file-added",
+    ]);
+    await manager.disposeAll();
+  });
+
+  it("serializes same-root flushes while a location check is pending", async () => {
+    let firstPathChecks = 0;
+    const classifyLocation = async (absPath: string) => {
+      if (absPath.endsWith("first.md") && ++firstPathChecks === 2) {
+        await tick(80);
+      }
+      return "local" as const;
+    };
+    const { manager, events, watchers } = buildWithLocation(
+      () => true,
+      classifyLocation,
+      30,
+    );
+    await manager.register("r", withFiles("network-watch-flush-order"), "R");
+    watchers[0].fire("add", "first.md");
+    await tick(40);
+    watchers[0].fire("add", "second.md");
+    await tick(130);
+    expect(events.map((event) => event.payload.relPath)).toEqual([
+      "first.md",
+      "second.md",
+    ]);
+    await manager.disposeAll();
+  });
+
+  it("onFsEvent discards an event classified as network even if it becomes local before flush", async () => {
+    let location: "local" | "network" = "local";
+    const classifyLocation = async () => location;
+    const { manager, events, watchers } = buildWithLocation(
+      () => true,
+      classifyLocation,
+      30,
+    );
+    await manager.register("r", withFiles("network-watch-on-event"), "R");
+    location = "network";
+    watchers[0].fire("add", "a.md");
+    await tick(0);
+    location = "local";
+    await tick(50);
+    expect(events).toHaveLength(0);
+    await manager.disposeAll();
+  });
+
+  it("flush rechecks queued events after the profile becomes restricted", async () => {
+    let restricted = false;
+    let location: "local" | "network" = "local";
+    const classifyLocation = async () => location;
+    const { manager, events, watchers } = buildWithLocation(
+      () => restricted,
+      classifyLocation,
+      30,
+    );
+    await manager.register("r", withFiles("network-watch-flush"), "R");
+    watchers[0].fire("add", "a.md");
+    await tick(0);
+    restricted = true;
+    location = "network";
+    await tick(50);
+    expect(events).toHaveLength(0);
+    await manager.disposeAll();
   });
 });
