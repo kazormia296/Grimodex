@@ -3962,6 +3962,10 @@ pub fn tree_node_delete_with_authority(
             deleted_ids.len() == before_nodes.len(),
             "tree subtree snapshot contains a node without an id"
         );
+        // シーンの削除は、そのシーンを anchor にする phase の anchor を NULL にする（SET NULL）。
+        // phase の台帳の after は anchor を含むので、変わった phase の事象を同じ transaction に残す。
+        let phase_cascade =
+            crate::phase_cascade_feed::collect_anchored_in(&tx, &payload.project_id, &deleted_ids)?;
         for node in &before_nodes {
             if node.get("nodeType").and_then(Value::as_str) == Some("scene") {
                 let node_id = node
@@ -3989,6 +3993,8 @@ pub fn tree_node_delete_with_authority(
             params![payload.node_id, payload.project_id],
         )?;
         anyhow::ensure!(deleted == 1, "tree node '{}' not found", payload.node_id);
+        let phase_cascade_events =
+            crate::phase_cascade_feed::update_events(&tx, phase_cascade, "/anchorNodeId")?;
         let journal_id = payload
             .undo_journal_id
             .clone()
@@ -4083,6 +4089,7 @@ pub fn tree_node_delete_with_authority(
                             ),
                         )
                     })
+                    .chain(phase_cascade_events.into_iter().map(Ok))
                     .collect::<anyhow::Result<Vec<_>>>()?,
             },
         )?;
