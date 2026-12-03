@@ -162,6 +162,7 @@ function completionTarget(entry: CodexEntry): CodexMatchRow {
     aliases: entry.aliases,
     excludedAliases: entry.excludedAliases,
     readings: entry.readings,
+    contextMode: entry.contextMode,
   };
 }
 
@@ -751,20 +752,27 @@ describe("codexStore", () => {
       );
     });
 
-    it("updates contextMode via store", async () => {
-      const updated = { ...mockEntry, contextMode: "always" };
+    it("基本設定の露出モードだけを変更しても作品全体の補完候補に反映する", async () => {
+      useCodexStore.setState({
+        completionTargets: [completionTarget(mockEntry)],
+      });
+      const updated = { ...mockEntry, contextMode: "hidden" };
       mockUpdateCodexEntry.mockResolvedValue(updated);
 
       await useCodexStore
         .getState()
-        .update("codex-1", { contextMode: "always" });
+        .update("codex-1", { contextMode: "hidden" });
 
       expect(mockUpdateCodexEntry).toHaveBeenCalledWith(
         "default-project",
         "codex-1",
         {
-          contextMode: "always",
+          contextMode: "hidden",
         },
+      );
+      expect(useCodexStore.getState().completionTargets[0]).toHaveProperty(
+        "contextMode",
+        "hidden",
       );
     });
 
