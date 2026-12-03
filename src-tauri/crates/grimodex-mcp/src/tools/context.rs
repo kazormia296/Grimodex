@@ -21,7 +21,10 @@ use schemars;
 use serde::{Deserialize, Serialize};
 
 use crate::convert::prosemirror_to_markdown;
-use crate::db::{self, OpenForeshadowSummary, SceneTimelineNeighbors, TreeFilter, TreeNode};
+use crate::db::{
+    self, OpenForeshadowSummary, SceneTimelineNeighbors, TreeFilter, TreeNode,
+    CODEX_VISIBLE_WITHOUT_SCENE,
+};
 use crate::server::{internal_err, GrimodexServer};
 
 /// Hard caps so a large project cannot balloon the payload (same philosophy
@@ -412,10 +415,12 @@ fn collect_codex_layer(
     // 全エントリ分を毎回 String にマテリアライズするとコーパスサイズに比例
     // した無駄な読み出しになる。必要になった行だけ to_context_entry が
     // PK 指定で個別に引く。
-    let mut stmt = conn.prepare(
-        "SELECT id, name, type, aliases, excluded_aliases, summary, context_mode
-         FROM codex_entries WHERE project_id = ?1 ORDER BY name",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT e.id, e.name, e.type, e.aliases, e.excluded_aliases, e.summary, e.context_mode
+         FROM codex_entries e
+         WHERE e.project_id = ?1 AND {CODEX_VISIBLE_WITHOUT_SCENE}
+         ORDER BY e.name"
+    ))?;
     let rows = stmt.query_map(rusqlite::params![project_id], |row| {
         Ok(CodexScanRow {
             id: row.get(0)?,
@@ -1446,5 +1451,121 @@ mod tests {
         seed_setup(&conn, "su2", "f1", "a-s2");
         let ctx = build_writing_context(&conn, "p1", "s5").unwrap().unwrap();
         assert_eq!(ctx.open_foreshadows[0].setup_count, 1);
+    }
+
+    fn visibility_mode_fixture() -> Connection {
+        let conn = make_simple_db();
+        seed_project(&conn, "p1", "N");
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON")
+            .unwrap();
+        seed_codex(
+            &conn,
+            "unknown-base",
+            "p1",
+            "UnknownBaseToken",
+            None,
+            None,
+            Some("unknown base"),
+            "{}",
+            "bogus",
+        );
+        seed_codex(
+            &conn,
+            "unknown-override",
+            "p1",
+            "UnknownOverrideAlways",
+            None,
+            None,
+            Some("unknown override"),
+            "{}",
+            "always",
+        );
+        conn.execute(
+            "INSERT INTO codex_entry_phases (id, entry_id, context_mode_override)
+             VALUES ('unknown-override-phase', 'unknown-override', 'bogus')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints = OFF")
+            .unwrap();
+        seed_codex(
+            &conn,
+            "public-hidden-phase",
+            "p1",
+            "PublicBaseHiddenPhase",
+            None,
+            None,
+            Some("public base"),
+            "{}",
+            "mentioned",
+        );
+        conn.execute(
+            "INSERT INTO codex_entry_phases (id, entry_id, context_mode_override)
+             VALUES ('hidden-phase', 'public-hidden-phase', 'hidden')",
+            [],
+        )
+        .unwrap();
+        seed_codex(
+            &conn,
+            "hidden-base",
+            "p1",
+            "HiddenBaseToken",
+            None,
+            None,
+            Some("hidden base"),
+            "{}",
+            "hidden",
+        );
+        seed_codex(
+            &conn,
+            "suppress-base",
+            "p1",
+            "SuppressBaseToken",
+            None,
+            None,
+            Some("suppressed base"),
+            "{}",
+            "suppress",
+        );
+        conn
+    }
+
+    #[test]
+    fn writing_context_excludes_unknown_base_mode_from_mentioned_and_always() {
+        let conn = visibility_mode_fixture();
+        let layer = collect_codex_layer(
+            &conn,
+            "p1",
+            "UnknownBaseToken PublicBaseHiddenPhase HiddenBaseToken SuppressBaseToken",
+        )
+        .unwrap();
+        assert!(!layer.mentioned.iter().any(|entry| entry.id == "unknown-base"));
+        assert!(!layer.always.iter().any(|entry| entry.id == "unknown-base"));
+    }
+
+    #[test]
+    fn writing_context_excludes_unknown_phase_override_from_always() {
+        let conn = visibility_mode_fixture();
+        let layer = collect_codex_layer(&conn, "p1", "").unwrap();
+        assert!(!layer.always.iter().any(|entry| entry.id == "unknown-override"));
+    }
+
+    #[test]
+    fn writing_context_keeps_public_base_with_hidden_phase_but_skips_hidden_and_suppress() {
+        let conn = visibility_mode_fixture();
+        let layer = collect_codex_layer(
+            &conn,
+            "p1",
+            "PublicBaseHiddenPhase HiddenBaseToken SuppressBaseToken",
+        )
+        .unwrap();
+        assert!(layer
+            .mentioned
+            .iter()
+            .any(|entry| entry.id == "public-hidden-phase"));
+        for id in ["hidden-base", "suppress-base"] {
+            assert!(!layer.mentioned.iter().any(|entry| entry.id == id));
+            assert!(!layer.always.iter().any(|entry| entry.id == id));
+        }
     }
 }

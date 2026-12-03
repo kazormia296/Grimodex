@@ -778,12 +778,12 @@ mod tool_route_tests {
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
-    type Arguments = serde_json::Map<String, serde_json::Value>;
-    type CallOutcome = Result<CallToolResponse, rmcp::ErrorData>;
+    pub(super) type Arguments = serde_json::Map<String, serde_json::Value>;
+    pub(super) type CallOutcome = Result<CallToolResponse, rmcp::ErrorData>;
 
     const FULL_POLICY: &str = r#"{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}"#;
 
-    fn test_database() -> (PathBuf, PathBuf) {
+    pub(super) fn test_database() -> (PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!(
             "grimodex-mcp-router-{}",
             uuid::Uuid::new_v4()
@@ -805,9 +805,19 @@ mod tool_route_tests {
         (root, db_path)
     }
 
-    fn fixture_server(db_path: &Path, readonly: bool) -> GrimodexServer {
-        GrimodexServer::new(
+    pub(super) fn fixture_server(db_path: &Path, readonly: bool) -> GrimodexServer {
+        fixture_server_with_connection(
             rusqlite::Connection::open(db_path).expect("open test database connection"),
+            readonly,
+        )
+    }
+
+    fn fixture_server_with_connection(
+        connection: rusqlite::Connection,
+        readonly: bool,
+    ) -> GrimodexServer {
+        GrimodexServer::new(
+            connection,
             "p1".to_string(),
             false,
             readonly,
@@ -822,7 +832,7 @@ mod tool_route_tests {
         )
     }
 
-    fn profile_paths(root: &Path, name: &str) -> ProfilePaths {
+    pub(super) fn profile_paths(root: &Path, name: &str) -> ProfilePaths {
         let user_data = root.join(name);
         std::fs::create_dir_all(&user_data).expect("create profile test directory");
         ProfilePaths {
@@ -831,7 +841,7 @@ mod tool_route_tests {
         }
     }
 
-    fn write_profile_state(paths: &ProfilePaths, restricted: bool) {
+    pub(super) fn write_profile_state(paths: &ProfilePaths, restricted: bool) {
         let state = serde_json::json!({
             "schemaVersion": 2,
             "profileId": "profile",
@@ -841,7 +851,7 @@ mod tool_route_tests {
         std::fs::write(&paths.state_file, state.to_string()).expect("write profile state");
     }
 
-    fn write_tool_arguments(name: &str) -> Arguments {
+    pub(super) fn write_tool_arguments(name: &str) -> Arguments {
         let (_, payload) = WRITE_TOOL_PAYLOADS
             .iter()
             .find(|(tool_name, _)| *tool_name == name)
@@ -853,7 +863,7 @@ mod tool_route_tests {
             .clone()
     }
 
-    async fn call_tool_requests(
+    pub(super) async fn call_tool_requests(
         server: GrimodexServer,
         requests: impl IntoIterator<Item = (String, Arguments)>,
     ) -> Vec<(String, CallOutcome)> {
@@ -906,7 +916,7 @@ mod tool_route_tests {
             .expect("count Codex entries")
     }
 
-    fn database_snapshot(db_path: &Path) -> Vec<(String, Vec<String>)> {
+    pub(super) fn database_snapshot(db_path: &Path) -> Vec<(String, Vec<String>)> {
         let conn = rusqlite::Connection::open(db_path).expect("open database snapshot");
         let table_names = {
             let mut statement = conn
@@ -946,7 +956,7 @@ mod tool_route_tests {
             .collect()
     }
 
-    fn assert_unadmitted_error(name: &str, result: CallOutcome) {
+    pub(super) fn assert_unadmitted_error(name: &str, result: CallOutcome) {
         let error = result.expect_err("unadmitted tool call must be stopped");
         assert_eq!(error.code, ErrorCode::INVALID_PARAMS, "{name}");
         assert_eq!(error.message.as_ref(), D2A_EGRESS_DENIED_MARKER, "{name}");
@@ -1082,6 +1092,78 @@ mod tool_route_tests {
             .1
             .expect("create_codex_entry succeeds");
         assert_eq!(codex_entry_count(&db_path), 1, "write reaches database");
+        std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admitted_call_holds_profile_lease_while_handler_waits_for_database_lock() {
+        use std::time::Duration;
+
+        let (root, db_path) = test_database();
+        let paths = profile_paths(&root, "open");
+        let user_data = paths.user_data.clone();
+        let connection = rusqlite::Connection::open(&db_path).expect("open server connection");
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .expect("wait for SQLite writer lock");
+        let server = fixture_server_with_connection(connection, false)
+            .with_profile_paths(Some(paths));
+        let writer = rusqlite::Connection::open(&db_path).expect("open lock-holding connection");
+        writer
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("hold SQLite writer lock");
+        let lock_probe = rusqlite::Connection::open(&db_path).expect("open lock probe");
+        lock_probe
+            .busy_timeout(Duration::ZERO)
+            .expect("make lock probe nonblocking");
+        assert!(
+            lock_probe.execute_batch("BEGIN IMMEDIATE").is_err(),
+            "test writer lock blocks a second SQLite writer"
+        );
+
+        let mut call = tokio::spawn(call_tool_requests(
+            server,
+            [(
+                "create_codex_entry".to_string(),
+                write_tool_arguments("create_codex_entry"),
+            )],
+        ));
+        // The call is admitted within milliseconds and then waits on the SQLite writer lock
+        // (busy_timeout 5 s). Probe only after that settling time: an earlier exclusive probe
+        // could itself make the call's shared admission fail.
+        let early_result = tokio::time::timeout(Duration::from_millis(1000), &mut call).await;
+        let handler_stayed_pending = early_result.is_err();
+        let lease_busy_during_handler = matches!(
+            try_acquire_exclusive(&user_data),
+            Err(grimodex_db::profile_lease::ProfileLeaseError::Busy)
+        );
+
+        writer
+            .execute_batch("COMMIT")
+            .expect("release SQLite writer lock");
+        let outcomes = match early_result {
+            Ok(result) => result.expect("join tool call"),
+            Err(_) => tokio::time::timeout(Duration::from_secs(5), call)
+                .await
+                .expect("handler completes after writer lock release")
+                .expect("join tool call"),
+        };
+
+        outcomes[0]
+            .1
+            .as_ref()
+            .expect("create_codex_entry succeeds after lock release");
+        assert!(
+            lease_busy_during_handler,
+            "profile lease stays held while the routed handler is active"
+        );
+        assert!(
+            handler_stayed_pending,
+            "handler waits for the held SQLite writer lock until commit"
+        );
+        let exclusive = try_acquire_exclusive(&user_data)
+            .expect("profile lease is released after handler completion");
+        drop(exclusive);
         std::fs::remove_dir_all(root).expect("remove test directory");
     }
 
@@ -1320,3 +1402,6 @@ mod tool_route_tests {
         assert!(properties.contains_key("include_settled"));
     }
 }
+
+#[cfg(test)]
+mod router_hidden_tests;
