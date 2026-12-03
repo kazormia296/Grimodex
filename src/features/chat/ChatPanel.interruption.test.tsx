@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => ({
   loadPreview: vi.fn(),
   loadTranslations: vi.fn(),
   loadPreservation: vi.fn(),
+  saveDocuments: vi.fn(),
 }));
 vi.mock("@/application/chat/agentRunNotifyAvailability", () => ({
   get AGENT_RUN_NOTIFY_ENABLED() {
@@ -55,8 +56,23 @@ vi.mock("./contextBuilder", async (original) => ({
   ensureTokenizer: mocks.ensureTokenizer,
 }));
 vi.mock("./components/ChatInput", () => ({
-  ChatInput: () => <textarea aria-label="チャット入力" />,
+  ChatInput: ({ onSend }: { onSend: (text: string) => Promise<boolean> }) => (
+    <textarea
+      aria-label="チャット入力"
+      onKeyDown={(event) => {
+        if (event.key !== "Enter") return;
+        const input = event.currentTarget;
+        void onSend(input.value).then((accepted) => {
+          if (accepted) input.value = "";
+        });
+      }}
+    />
+  ),
   restoreSceneMentionChips: vi.fn(),
+}));
+vi.mock("@/features/editor/editorSaveRegistry", async (original) => ({
+  ...(await original<typeof import("@/features/editor/editorSaveRegistry")>()),
+  saveDocumentsForKind: mocks.saveDocuments,
 }));
 vi.mock("./useChatSessionLifecycle", () => ({
   useChatSessionLifecycle: vi.fn(),
@@ -234,6 +250,57 @@ it("旗が閉じていると追加の IPC と遅延読込がなく、空会話�
   expect(mocks.loadPreservation).not.toHaveBeenCalled();
 }, 15_000);
 
+it("デスクトップの送信を断ると原稿の保存も送信の受理もせず、下書きを残す", async () => {
+  mocks.invoke.mockImplementation(async (command) =>
+    command === statusCommand ? found : otherIpcResponse(command),
+  );
+  const { ChatPanel, open, select } = await setup();
+  const { AgentRunDiscardConfirmHost } =
+    await import("./components/AgentRunDiscardConfirmHost");
+  const { isChatNavigationBlocked } = await import("@/lib/chatNavigationGuard");
+  open(1);
+  await select("chat-a");
+  render(
+    <>
+      <ChatPanel />
+      <AgentRunDiscardConfirmHost />
+    </>,
+  );
+  await region();
+  const input = screen.getByRole("textbox", { name: "チャット入力" });
+  fireEvent.change(input, { target: { value: "送信前の下書き" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  const cancel = await screen.findByTestId("agent-run-discard-cancel");
+  expect(isChatNavigationBlocked()).toBe(false);
+  expect(mocks.saveDocuments).not.toHaveBeenCalled();
+  await act(async () => fireEvent.click(cancel));
+  expect(input).toHaveValue("送信前の下書き");
+  expect(mocks.saveDocuments).not.toHaveBeenCalled();
+  expect(contentCalls()).toHaveLength(0);
+});
+
+it("帯の破棄を断ると帯が残り保存計画を読まない", async () => {
+  mocks.invoke.mockImplementation(async (command) =>
+    command === statusCommand ? found : otherIpcResponse(command),
+  );
+  const { ChatPanel, open, select } = await setup();
+  const { AgentRunDiscardConfirmHost } =
+    await import("./components/AgentRunDiscardConfirmHost");
+  open(1);
+  await select("chat-a");
+  render(
+    <>
+      <ChatPanel />
+      <AgentRunDiscardConfirmHost />
+    </>,
+  );
+  const band = await region();
+  fireEvent.click(within(band).getByRole("button", { name: "破棄" }));
+  fireEvent.click(await screen.findByTestId("agent-run-discard-cancel"));
+  expect(band).toBeInTheDocument();
+  expect(contentCalls()).toHaveLength(0);
+});
+
 it.each([
   ["resumable", "途中まで出ていた返答は生成し直します。"],
   ["interrupted_during_save", "返答の保存中に止まりました。"],
@@ -272,8 +339,11 @@ it.each([
     const band = await region();
     expect(band).toHaveTextContent(label);
     expect(
-      within(band).queryByRole("button", { name: /破棄|再開/ }),
+      within(band).queryByRole("button", { name: "続きから再開" }),
     ).toBeNull();
+    const discard = within(band).queryByRole("button", { name: "破棄" });
+    if (phase === "waiting_for_save_replay") expect(discard).toBeNull();
+    else expect(discard).toBeEnabled();
     const retry = within(band).queryByRole("button", {
       name: "保存をやり直す",
     });
@@ -459,7 +529,7 @@ it("同じ会話の読取を共有し、依頼文は開いた間だけ表示す�
     within(band)
       .getAllByRole("button")
       .map((button) => button.textContent),
-  ).toEqual(["依頼文を閉じる"]);
+  ).toEqual(["破棄", "依頼文を閉じる"]);
   expect(contentCalls()).toEqual([
     [
       contentCommand,
@@ -989,9 +1059,8 @@ describe("停止の保存の流し直し", () => {
       return { status: "finished" };
     };
     fireEvent.click(button);
-    await waitFor(() =>
-      expect(useChatStore.getState().messages).toHaveLength(2),
-    );
+    await waitFor(() => expect(closeCalls()).toHaveLength(2));
+    expect(useChatStore.getState().messages).toHaveLength(2);
     expect(messageWrites().map(([, args]) => args.params[0])).toEqual([
       replayUser.id,
       stoppedAssistant.id,

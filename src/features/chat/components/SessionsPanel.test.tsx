@@ -17,6 +17,20 @@ import {
 } from "@/application/lifecycle/quiescenceParticipants";
 import { setCurrentImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import { toast } from "sonner";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+
+const interruption = vi.hoisted(() => ({
+  enabled: false,
+  read: vi.fn(),
+}));
+vi.mock("@/application/chat/agentRunNotifyAvailability", () => ({
+  get AGENT_RUN_NOTIFY_ENABLED() {
+    return interruption.enabled;
+  },
+}));
+vi.mock("@/lib/agentRunResumeApi", () => ({
+  invokeAgentRunInterruptedStatus: interruption.read,
+}));
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (k: string) => k }),
@@ -116,6 +130,8 @@ describe("SessionsPanel — snippet スコープのセッションキー伝播",
   afterEach(() => {
     _resetQuiescenceParticipantsForTests();
     setCurrentImeWorkspaceIdentity(null);
+    publishCurrentProjectId(null);
+    interruption.enabled = false;
   });
 
   function renderPanel(onClose = vi.fn()) {
@@ -346,6 +362,37 @@ describe("SessionsPanel — snippet スコープのセッションキー伝播",
     });
 
     expect(mockLoadSessions).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["中断あり", { phase: "resumable" }, "\n中断した実行は残しません。"],
+    ["中断なし", "none", ""],
+  ])("%s の会話削除は既存の確認と削除を使う", async (_, status, note) => {
+    interruption.enabled = true;
+    interruption.read.mockResolvedValue(status);
+    publishCurrentProjectId("proj-1");
+    const confirm = vi.fn(() => false);
+    window.confirm = confirm;
+    renderPanel();
+    const requestDelete = () => {
+      fireEvent.click(screen.getByRole("button", { name: "chat.sessionMenu" }));
+      fireEvent.click(screen.getByText("common.delete"));
+    };
+    requestDelete();
+    await waitFor(() =>
+      expect(confirm).toHaveBeenCalledWith(`chat.sessionDeleteConfirm${note}`),
+    );
+    expect(mockDeleteSession).not.toHaveBeenCalled();
+    expect(interruption.read).toHaveBeenCalledWith({
+      projectId: "proj-1",
+      chatSessionId: "session-1",
+      expectedWorkspacePath: "/workspace/sessions-panel-a",
+    });
+    confirm.mockReturnValue(true);
+    requestDelete();
+    await waitFor(() =>
+      expect(mockDeleteSession).toHaveBeenCalledExactlyOnceWith("session-1"),
+    );
   });
 
   it("scope A create 完了後に scope B を旧キーで再ロード・closeしない", async () => {

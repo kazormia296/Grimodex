@@ -1,15 +1,35 @@
 // @vitest-environment happy-dom
 import type { ReactNode } from "react";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   _resetQuiescenceLeasesForTests,
   acquireQuiescenceLease,
 } from "@/application/lifecycle/quiescenceLease";
 import { DataCategory } from "./DataCategory";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 
 const chatMock = vi.hoisted(() => ({
   clearProjectChatHistory: vi.fn(async () => {}),
+}));
+const interruption = vi.hoisted(() => ({ enabled: false, read: vi.fn() }));
+vi.mock("@/application/chat/agentRunNotifyAvailability", () => ({
+  get AGENT_RUN_NOTIFY_ENABLED() {
+    return interruption.enabled;
+  },
+}));
+vi.mock("@/lib/agentRunResumeApi", () => ({
+  invokeAgentRunInterruptedStatus: interruption.read,
+}));
+vi.mock("@/features/chat/chatApi", () => ({
+  listSessions: async () => [{ id: "chat-1" }],
 }));
 
 vi.mock("sonner", () => ({
@@ -28,8 +48,10 @@ vi.mock("@/features/workspace/store", () => ({
   ) => selector({ activeWorkspacePath: "/workspace" }),
 }));
 vi.mock("@/features/chat/chatStore", () => ({
-  useChatStore: (selector: (state: typeof chatMock) => unknown) =>
-    selector(chatMock),
+  useChatStore: Object.assign(
+    (selector: (state: typeof chatMock) => unknown) => selector(chatMock),
+    { getState: () => ({ chatScope: "project" }) },
+  ),
 }));
 vi.mock("@/features/codex/mentionRescanQueue", () => ({
   enqueueRescan: vi.fn(),
@@ -104,6 +126,9 @@ describe("DataCategory Chat history lifecycle admission", () => {
 
   afterEach(() => {
     _resetQuiescenceLeasesForTests();
+    interruption.enabled = false;
+    publishCurrentProjectId(null);
+    setCurrentWorkspaceIdentity(null);
   });
 
   it("disables the clear action while a destructive lifecycle is active", async () => {
@@ -122,4 +147,31 @@ describe("DataCategory Chat history lifecycle admission", () => {
     act(() => lease.release());
     await waitFor(() => expect(button).toBeEnabled());
   });
+
+  it.each([false, true])(
+    "全チャット履歴削除の確認後にプロジェクトが変わった場合は中止する（切替=%s）",
+    async (switchProject) => {
+      interruption.enabled = true;
+      interruption.read.mockResolvedValue({ phase: "waiting_for_save_replay" });
+      publishCurrentProjectId("project-1");
+      setCurrentWorkspaceIdentity({ path: "/workspace", openRevision: 1 });
+      render(<DataCategory />);
+      const button = screen.getByTestId("clear-chat-history-button");
+      fireEvent.click(button);
+      await waitFor(() =>
+        expect(button).toHaveTextContent(
+          "settings.data.clearChatConfirm 中断した実行は残しません。",
+        ),
+      );
+      expect(chatMock.clearProjectChatHistory).not.toHaveBeenCalled();
+      if (switchProject) publishCurrentProjectId("project-2");
+      await act(async () => fireEvent.click(button));
+      if (switchProject)
+        expect(chatMock.clearProjectChatHistory).not.toHaveBeenCalled();
+      else
+        expect(
+          chatMock.clearProjectChatHistory,
+        ).toHaveBeenCalledExactlyOnceWith("project-1");
+    },
+  );
 });

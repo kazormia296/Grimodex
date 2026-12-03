@@ -10,6 +10,11 @@ import {
   subscribeQuiescenceLease,
 } from "@/application/lifecycle/quiescenceLease";
 import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  isChatSceneTransitionBlocked,
+  isTreeNavigationLeaseActive,
+} from "@/lib/chatNavigationGuard";
+import { hasPendingSessionMutations } from "./chatSessionAuthority";
 import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import { isWriteRestrictedByLicense } from "@/features/license/gate";
@@ -35,9 +40,12 @@ interface AgentRunInterruptionState {
   selection: InterruptedConversation | null;
   byConversation: ReadonlyMap<string, InterruptionStatus>;
   saving: boolean;
+  refresh: () => Promise<InterruptionStatus | undefined> | undefined;
+  isIdle: () => boolean;
   retrySave: (
     selection: InterruptedConversation,
     run: AgentRunInterruptedStatus,
+    targetIsCurrent?: () => boolean,
   ) => Promise<boolean | "profile_restricted" | undefined>;
 }
 
@@ -46,6 +54,8 @@ export const useAgentRunInterruptionStore = create<AgentRunInterruptionState>(
     selection: null,
     byConversation: new Map(),
     saving: false,
+    refresh: () => undefined,
+    isIdle: () => false,
     retrySave: async () => undefined,
   }),
 );
@@ -90,14 +100,20 @@ export function observeInterruptedRuns({
     return read;
   }
 
+  const isIdle = () =>
+    !turnRuntime.hasPendingTurns() && !turnRuntime.coordinator.current();
+
   useAgentRunInterruptionStore.setState({
-    async retrySave(selection, run) {
+    refresh,
+    isIdle,
+    async retrySave(selection, run, targetIsCurrent) {
       const isCurrent = () =>
         useAgentRunInterruptionStore.getState().selection === selection &&
         isCurrentWorkspaceIdentity(selection.workspace) &&
         getLoadedProjectId() === selection.request.projectId &&
         get().activeSessionId === selection.request.chatSessionId &&
-        !get().isLoadingMessages;
+        !get().isLoadingMessages &&
+        (targetIsCurrent?.() ?? true);
       let stopped = false;
       const matchesRun = () => {
         const current = useAgentRunInterruptionStore
@@ -105,7 +121,8 @@ export function observeInterruptedRuns({
           .byConversation.get(selection.key);
         return (
           typeof current === "object" &&
-          current.phase === "waiting_for_save_replay" &&
+          current.phase === run.phase &&
+          current.contentAvailable === run.contentAvailable &&
           current.runId === run.runId &&
           current.version === run.version
         );
@@ -115,6 +132,9 @@ export function observeInterruptedRuns({
         isCurrent() &&
         matchesRun() &&
         canScheduleQuiescenceMutation() &&
+        !isChatSceneTransitionBlocked() &&
+        !isTreeNavigationLeaseActive() &&
+        !hasPendingSessionMutations() &&
         !get().isStreaming &&
         !turnRuntime.coordinator.current() &&
         !turnRuntime.hasPendingCompletedTurnPersistence({
@@ -124,7 +144,8 @@ export function observeInterruptedRuns({
         !isWriteRestrictedByLicense();
       if (
         useAgentRunInterruptionStore.getState().saving ||
-        run.phase !== "waiting_for_save_replay" ||
+        run.phase === "waiting_for_recovery" ||
+        !isIdle() ||
         !canWrite()
       )
         return;
@@ -148,12 +169,29 @@ export function observeInterruptedRuns({
             return false;
           }
           if (!canWrite()) return;
-          return await preservation.replayStoppedTurn({
+          return await preservation.preserveInterruptedRun({
             request: selection.request,
             run,
+            confirmed: targetIsCurrent !== undefined,
             canWrite,
             refresh: refreshCurrent,
-            showMessages: (messages) => set({ messages }),
+            showMessages: (messages, saved) => {
+              if (messages) {
+                set({ messages });
+              } else if (saved.length) {
+                set((state) => {
+                  const byId = new Map(
+                    state.messages.map((message) => [message.id, message]),
+                  );
+                  for (const message of saved) byId.set(message.id, message);
+                  return {
+                    messages: [...byId.values()].sort((a, b) =>
+                      a.createdAt.localeCompare(b.createdAt),
+                    ),
+                  };
+                });
+              }
+            },
           });
         } catch (error) {
           return isD2aEgressDenied(error) ? "profile_restricted" : false;

@@ -5,6 +5,11 @@ import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
 import { useAiSettingsStore } from "@/features/chat/store";
+import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
+import {
+  captureAgentRunEntryAuthority,
+  checkAgentRunEntry,
+} from "./agentRunInterruptionEntry";
 
 interface ChatPersistenceRepository {
   addMessage: (
@@ -167,10 +172,21 @@ export function createChatPersistenceStoreActions(
 
     deleteMessage: async (messageId) => {
       if (blockForPendingCompletedTurn()) return;
-      const { activeSessionId, messages } = get();
+      let { activeSessionId, messages } = get();
       const index = messages.findIndex((message) => message.id === messageId);
       if (index === -1) return;
       const message = messages[index];
+      let isCurrent: (() => boolean) | undefined;
+      if (AGENT_RUN_NOTIFY_ENABLED && message.role === "assistant") {
+        ({ isCurrent } = captureAgentRunEntryAuthority(get));
+        const decision = checkAgentRunEntry("deleteReply", get, () =>
+          get().messages.some(
+            (row) => row.id === messageId && row.role === "assistant",
+          ),
+        );
+        if (decision !== true && !(await decision)) return;
+        ({ activeSessionId, messages } = get());
+      }
       try {
         if (message.role === "user") {
           const toDelete = messages
@@ -185,6 +201,10 @@ export function createChatPersistenceStoreActions(
         } else {
           if (activeSessionId) {
             await repository.deleteMessages([messageId]);
+          }
+          if (AGENT_RUN_NOTIFY_ENABLED && isCurrent) {
+            if (!isCurrent()) return;
+            messages = get().messages;
           }
           set({
             messages: messages.filter(

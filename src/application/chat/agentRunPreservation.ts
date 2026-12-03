@@ -12,17 +12,23 @@ import {
   invokeAgentRunInterruptedStatus,
 } from "@/lib/agentRunResumeApi";
 
-export async function replayStoppedTurn(input: {
+export async function preserveInterruptedRun(input: {
   request: AgentRunResumeRequests["agent_run_interrupted_status"];
   run: AgentRunInterruptedStatus;
+  confirmed: boolean;
   canWrite: () => boolean;
   refresh: () => Promise<
     AgentRunInterruptedStatus | "none" | "unknown" | undefined
   >;
-  showMessages: (messages: ChatMessage[]) => void;
+  showMessages: (
+    messages: ChatMessage[] | undefined,
+    saved: ChatMessage[],
+  ) => void;
 }): Promise<boolean> {
-  const { request, run, canWrite, refresh, showMessages } = input;
+  const { request, run, confirmed, canWrite, refresh, showMessages } = input;
   const sessionId = request.chatSessionId;
+  const replay = run.phase === "waiting_for_save_replay";
+  const saved: ChatMessage[] = [];
   let writeAttempted = false;
   let pendingUser:
     | {
@@ -34,7 +40,8 @@ export async function replayStoppedTurn(input: {
     const status = await invokeAgentRunInterruptedStatus(request);
     if (
       typeof status !== "object" ||
-      status.phase !== "waiting_for_save_replay" ||
+      status.phase !== run.phase ||
+      (confirmed && status.contentAvailable !== run.contentAvailable) ||
       status.runId !== run.runId ||
       status.version !== run.version ||
       !canWrite()
@@ -50,71 +57,83 @@ export async function replayStoppedTurn(input: {
     if (
       typeof plan !== "object" ||
       plan.status !== "found" ||
-      plan.next !== "finish_replay" ||
+      plan.next !== (replay ? "finish_replay" : "discard") ||
+      (plan.scope === "user_only") !== status.contentAvailable ||
       !canWrite()
     )
       return false;
 
-    const { userMessage, stoppedAssistant } = plan;
+    const { userMessage } = plan;
     if (userMessage) {
       const { id, content, createdAt, mentionedSceneIds } = userMessage;
       const metadata =
         mentionedSceneIds.length > 0
           ? JSON.stringify({ mentioned_scene_ids: mentionedSceneIds })
           : undefined;
-      // 通常の停止保存と同じく、書込み前に Chronicle の順序を予約する。
-      pendingUser = {
-        event: reserveChatMessageAdds([
-          {
-            projectId: request.projectId,
-            sessionId,
-            messageId: id,
-            role: "user",
-            text: content,
-            createdAt,
-          },
-        ]),
-        matches: (message) =>
-          message.id === id &&
-          message.role === "user" &&
-          message.content === content &&
-          message.createdAt === createdAt &&
-          isRetryCompatibleMetadata(metadata ?? null, message.metadata ?? null),
-      };
+      if (!status.userMessageComplete) {
+        // 新しい行は書込み前に Chronicle の順序を予約する。
+        pendingUser = {
+          event: reserveChatMessageAdds([
+            {
+              projectId: request.projectId,
+              sessionId,
+              messageId: id,
+              role: "user",
+              text: content,
+              createdAt,
+            },
+          ]),
+          matches: (message) =>
+            message.id === id &&
+            message.role === "user" &&
+            message.content === content &&
+            message.createdAt === createdAt &&
+            isRetryCompatibleMetadata(
+              metadata ?? null,
+              message.metadata ?? null,
+            ),
+        };
+      }
       writeAttempted = true;
-      await addMessage(sessionId, "user", content, {
-        id,
-        createdAt,
-        recordTimelapse: false,
-        ...(metadata ? { metadata } : {}),
-      });
-      pendingUser.event.commit();
+      saved.push(
+        await addMessage(sessionId, "user", content, {
+          id,
+          createdAt,
+          recordTimelapse: false,
+          ...(metadata ? { metadata } : {}),
+        }),
+      );
+      pendingUser?.event.commit();
       pendingUser = undefined;
     }
 
-    if (!canWrite()) return false;
-    // 通常の停止保存でも、本文が空の assistant は Chronicle に予約しない。
-    writeAttempted = true;
-    await addMessage(sessionId, "assistant", "", {
-      ...stoppedAssistant,
-      metadata: JSON.stringify({ stopped: true }),
-      recordTimelapse: false,
-      replaceReservedAssistant: true,
-    });
+    if (plan.next === "finish_replay") {
+      if (!canWrite()) return false;
+      // 通常の停止保存でも、本文が空の assistant は Chronicle に予約しない。
+      writeAttempted = true;
+      saved.push(
+        await addMessage(sessionId, "assistant", "", {
+          ...plan.stoppedAssistant,
+          metadata: JSON.stringify({ stopped: true }),
+          recordTimelapse: false,
+          replaceReservedAssistant: true,
+        }),
+      );
+    }
 
     if (!canWrite()) return false;
     return (
       (await invokeAgentRunCloseAfterPreserve({
         ...identity,
         operationId: crypto.randomUUID(),
-      })) === "finished"
+      })) === (replay ? "finished" : "discarded")
     );
   } finally {
     try {
       // 終端の再確認で対象の回が消える前に、保存済みの行を反映する。
       if (writeAttempted && canWrite()) {
         const messages = await listMessages(sessionId).catch(() => undefined);
-        if (messages && canWrite()) showMessages(messages);
+        if (canWrite()) showMessages(messages, saved);
       }
       const status = await refresh();
       // INSERT 後のセッション更新だけが失敗した場合も、確定した依頼文は記録する。

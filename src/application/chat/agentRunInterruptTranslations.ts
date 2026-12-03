@@ -5,6 +5,27 @@ const translations = {
   ja: {
     agentRunInterrupt: {
       title: "この返答は途中で止まりました",
+      discard: "破棄",
+      confirmTitle: "中断した実行の確認",
+      keepsRequest: "依頼文は会話に残します。",
+      confirmDiscard: {
+        send: "中断した実行を破棄してから、送信します。",
+        regenerate: "中断した実行を破棄してから、返答を再生成します。",
+        continue: "中断した実行を破棄してから、続行します。",
+        deleteReply: "中断した実行を破棄してから、この返答を削除します。",
+        adopt: "中断した実行を破棄してから、選んだ返答を採用します。",
+        discard: "中断した実行を破棄します。",
+      },
+      confirmReplay: {
+        send: "停止した回を会話に保存してから、送信します。",
+        regenerate: "停止した回を会話に保存してから、返答を再生成します。",
+        continue: "停止した回を会話に保存してから、続行します。",
+        deleteReply: "停止した回を会話に保存してから、この返答を削除します。",
+        adopt: "停止した回を会話に保存してから、選んだ返答を採用します。",
+        discard: "停止した回を会話に保存します。",
+      },
+      discardFailed: "中断した実行の破棄を確認できませんでした。",
+      deleteNotice: "中断した実行は残しません。",
       resumable:
         "途中まで出ていた返答は生成し直します。AI に再送信し、費用がかかることがあります。",
       interrupted_during_save: "返答の保存中に止まりました。",
@@ -44,6 +65,33 @@ const translations = {
   en: {
     agentRunInterrupt: {
       title: "This response was interrupted.",
+      discard: "Discard",
+      confirmTitle: "Interrupted run",
+      keepsRequest: "Your request will remain in the conversation.",
+      confirmDiscard: {
+        send: "Discard the interrupted run, then send your request.",
+        regenerate:
+          "Discard the interrupted run, then regenerate the response.",
+        continue: "Discard the interrupted run, then continue.",
+        deleteReply: "Discard the interrupted run, then delete this response.",
+        adopt: "Discard the interrupted run, then keep the selected response.",
+        discard: "Discard the interrupted run.",
+      },
+      confirmReplay: {
+        send: "Save the stopped turn to the conversation before sending your request.",
+        regenerate:
+          "Save the stopped turn to the conversation before regenerating the response.",
+        continue:
+          "Save the stopped turn to the conversation before continuing.",
+        deleteReply:
+          "Save the stopped turn to the conversation before deleting this response.",
+        adopt:
+          "Save the stopped turn to the conversation before keeping the selected response.",
+        discard: "Save the stopped turn to the conversation.",
+      },
+      discardFailed:
+        "Could not confirm that the interrupted run was discarded.",
+      deleteNotice: "The interrupted run will also be deleted.",
       resumable:
         "The partial response will be regenerated. Your request will be sent to the AI again and may incur a charge.",
       interrupted_during_save: "Saving the response was interrupted.",

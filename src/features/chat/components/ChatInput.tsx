@@ -21,6 +21,11 @@ import type { Editor } from "@tiptap/core";
 import { Button } from "@/components/ui/button";
 import { useAiSettingsStore } from "../store";
 import { useChatStore } from "../chatStore";
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import {
+  captureAgentRunEntryAuthority,
+  checkAgentRunEntry,
+} from "@/application/chat/agentRunInterruptionEntry";
 import {
   admitConversationEdit,
   isEditTargetCurrent,
@@ -1260,6 +1265,24 @@ export function ChatInput({
           }}
           projectId={abChat.projectId}
           basePrompt={abChat.basePrompt}
+          beforeAdopt={
+            AGENT_RUN_NOTIFY_ENABLED
+              ? (targetIsCurrent) => {
+                  const { isCurrent } = captureAgentRunEntryAuthority(
+                    useChatStore.getState,
+                  );
+                  const canAdopt = () => isCurrent() && targetIsCurrent();
+                  return {
+                    isCurrent: canAdopt,
+                    decision: checkAgentRunEntry(
+                      "adopt",
+                      useChatStore.getState,
+                      canAdopt,
+                    ),
+                  };
+                }
+              : undefined
+          }
           onAdopt={handleAdoptAb}
         />
       )}

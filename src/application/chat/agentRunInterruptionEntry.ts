@@ -1,0 +1,106 @@
+import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
+import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  isChatSceneTransitionBlocked,
+  isTreeNavigationLeaseActive,
+} from "@/lib/chatNavigationGuard";
+import {
+  getCurrentWorkspaceIdentity,
+  isCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
+import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
+import {
+  captureSessionMutationAuthority,
+  hasPendingSessionMutations,
+  isSessionMutationAuthorityCurrent,
+} from "./chatSessionAuthority";
+import type { ChatState } from "./chatStoreTypes";
+
+export type AgentRunEntry =
+  | "send"
+  | "regenerate"
+  | "continue"
+  | "deleteReply"
+  | "adopt"
+  | "discard";
+
+export type AgentRunSendOptions = NonNullable<
+  Parameters<ChatState["sendMessage"]>[2]
+> & {
+  interruptedContinuation?: () => boolean;
+  beforeAdmittedSend?: () => Promise<boolean>;
+};
+
+export function captureAgentRunEntryAuthority(get: () => ChatState) {
+  const state = get();
+  const authority = captureSessionMutationAuthority(state);
+  const workspace = getCurrentWorkspaceIdentity();
+  const projectId = getLoadedProjectId();
+  const sessionId = state.activeSessionId;
+  return {
+    projectId,
+    workspace,
+    sessionId,
+    isCurrent: () =>
+      getLoadedProjectId() === projectId &&
+      (workspace
+        ? isCurrentWorkspaceIdentity(workspace)
+        : getCurrentWorkspaceIdentity() === null) &&
+      isSessionMutationAuthorityCurrent(authority, get()) &&
+      sessionId === get().activeSessionId &&
+      canScheduleQuiescenceMutation() &&
+      !isTreeNavigationLeaseActive() &&
+      !isChatSceneTransitionBlocked() &&
+      !hasPendingSessionMutations() &&
+      !get().isStreaming &&
+      !get().isLoadingSessions &&
+      !get().isLoadingMessages,
+  };
+}
+
+export type AgentRunEntryAuthority = ReturnType<
+  typeof captureAgentRunEntryAuthority
+>;
+
+let gate: typeof import("./agentRunInterruptionGate") | undefined;
+let loadingGate: Promise<NonNullable<typeof gate>> | undefined;
+
+export function loadAgentRunInterruptionGate() {
+  return (loadingGate ??= import("./agentRunInterruptionGate").then(
+    (module) => (gate = module),
+    (error: unknown) => {
+      loadingGate = undefined;
+      throw error;
+    },
+  ));
+}
+
+export function checkAgentRunEntry(
+  entry: AgentRunEntry,
+  get: () => ChatState,
+  targetIsCurrent: () => boolean = () => true,
+): true | Promise<boolean> {
+  if (AGENT_RUN_NOTIFY_ENABLED) {
+    const authority = captureAgentRunEntryAuthority(get);
+    const check = (module: NonNullable<typeof gate>) =>
+      module.checkSelectedRun(entry, authority, targetIsCurrent);
+    if (gate) return check(gate);
+    return loadAgentRunInterruptionGate().then(check, () => false);
+  }
+  return true;
+}
+
+export function checkAgentRunDeletion(
+  authority: AgentRunEntryAuthority,
+  projectId: string,
+  sessionId?: string,
+): "" | Promise<string | null> {
+  if (AGENT_RUN_NOTIFY_ENABLED) {
+    return loadAgentRunInterruptionGate()
+      .then((module) =>
+        module.interruptedDeletionNote(authority, projectId, sessionId),
+      )
+      .catch(() => null);
+  }
+  return "";
+}
