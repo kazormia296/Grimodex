@@ -501,6 +501,94 @@ describe("caller timeout policy（electron 分岐）", () => {
     }
   });
 
+  it.each(["agent_run_close_after_preserve", "agent_run_resume"])(
+    "%s は通常の枠が埋まっていても送信し、期限まで drain に残る",
+    async (command) => {
+      vi.useFakeTimers();
+      vi.doMock("@/application/chat/agentRunNotifyAvailability", () => ({
+        AGENT_RUN_NOTIFY_ENABLED: true,
+      }));
+      const { invoke } = await import("./tauri");
+      const { awaitPendingIpcActualTasks } = await import("./ipcQueue");
+      const reply = { ok: true, value: { status: "not_recording" } };
+      let release!: (value: typeof reply) => void;
+      const pending = new Promise<typeof reply>((resolve) => {
+        release = resolve;
+      });
+      let finishBusy!: (value: typeof reply) => void;
+      const busyReply = new Promise<typeof reply>((resolve) => {
+        finishBusy = resolve;
+      });
+      const bridge = installBridge({
+        invoke: vi.fn((cmd: string) => (cmd === command ? pending : busyReply)),
+      });
+      const busy = Array.from({ length: 4 }, () => invoke("busy_mutation"));
+      const settled = vi.fn();
+      const sent = invoke(command).then(settled, settled);
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(bridge.invoke).toHaveBeenCalledTimes(5);
+        expect(bridge.invoke).toHaveBeenLastCalledWith(command, undefined);
+        finishBusy(reply);
+        await Promise.all(busy);
+        const drained = vi.fn();
+        const drain = awaitPendingIpcActualTasks().then(drained);
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(drained).not.toHaveBeenCalled();
+        expect(settled).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(drained).toHaveBeenCalledOnce();
+        expect(settled).toHaveBeenCalledWith(
+          expect.objectContaining({ code: "IPC_TIMEOUT" }),
+        );
+        await drain;
+      } finally {
+        finishBusy(reply);
+        release(reply);
+        await sent;
+        vi.doUnmock("@/application/chat/agentRunNotifyAvailability");
+      }
+    },
+  );
+
+  it.each(["agent_run_interrupted_status", "agent_run_interrupted_content"])(
+    "%s の実通信が保留中でも mutation drain を終えられる",
+    async (command) => {
+      vi.useFakeTimers();
+      vi.doMock("@/application/chat/agentRunNotifyAvailability", () => ({
+        AGENT_RUN_NOTIFY_ENABLED: true,
+      }));
+      const { invoke } = await import("./tauri");
+      const { awaitPendingIpcActualTasks } = await import("./ipcQueue");
+      let release!: (value: unknown) => void;
+      const pending = new Promise((resolve) => {
+        release = resolve;
+      });
+      const bridge = installBridge({ invoke: vi.fn(() => pending) });
+      const called = vi.fn();
+      const sent = invoke(command).then(called, called);
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(bridge.invoke).toHaveBeenCalledExactlyOnceWith(
+          command,
+          undefined,
+        );
+        const drained = vi.fn();
+        const drain = awaitPendingIpcActualTasks().then(drained);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(drained).toHaveBeenCalledOnce();
+        expect(called).toHaveBeenCalledWith(
+          expect.objectContaining({ code: "IPC_READ_CANCELLED" }),
+        );
+        await drain;
+      } finally {
+        release({ ok: true, value: { status: "not_recording" } });
+        await sent;
+        vi.doUnmock("@/application/chat/agentRunNotifyAvailability");
+      }
+    },
+  );
+
   it.each(["mastra_agent_turn_answer", "mastra_agent_turn_cancel"] as const)(
     "%s keeps waiting for the bridge past the notification timeout",
     async (command) => {
