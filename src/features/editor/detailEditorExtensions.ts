@@ -3,8 +3,9 @@
  *
  * schema は中央のエディタと同じ配列（getEditorExtensions）から作る。別の一覧を持つと、
  * 中央にしか無い node／mark を含む本文が空になり、次の保存で上書きされる。除くのは
- * schema を持たない振る舞いだけ: 中央の画面（Toolbar、popover、余白、全体の store）を
- * 前提にするものと、打鍵の自動変換（Typography と約物の補完）。
+ * schema を持たない振る舞いのうち、中央の画面（Toolbar、popover、余白、全体の store）を
+ * 前提にするものだけ。打鍵の自動変換（Typography と約物の補完 autoPairBrackets）と
+ * 青空記法の入力規則は、中央と同じ設定で詳細欄にも効かせる。
  * 詳細欄の部品（遅延側）だけが import する。
  */
 import { getSchema, type Extensions, type JSONContent } from "@tiptap/core";
@@ -27,9 +28,6 @@ export const DETAIL_REMOVED_EXTENSIONS: ReadonlySet<string> = new Set([
   "commentDecoration",
   "annotationDecoration",
   "gutterMarks",
-  "typography",
-  "typographySettings",
-  "autoPairBrackets",
 ]);
 
 let extensions: Extensions | null = null;

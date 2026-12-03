@@ -4,7 +4,13 @@
  * 読めない本文を上書きしないことを固定する。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
 import { Editor, type JSONContent } from "@tiptap/core";
 import { SnippetDetailContent } from "./SnippetDetailContent";
 import type { Snippet } from "./api";
@@ -12,6 +18,7 @@ import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { useSceneContentStore } from "@/features/editor/sceneContentStore";
+import { useSettingsStore } from "@/features/settings/settingsStore";
 import { serializeSnippet } from "@/features/editor/document/saveEditorDocument";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { copyWithAttribution } from "@/lib/clipboardAttribution";
@@ -268,6 +275,133 @@ describe("断片の詳細欄の記法", () => {
 
     expect(savedContents().at(-1)).toContain("一行目の平文");
     expect(savedContents().at(-1)).toContain("二行目の平文");
+  });
+});
+
+describe("断片の詳細欄の打鍵の自動変換（中央と同じ設定）", () => {
+  const originalCache = useSettingsStore.getState().cache;
+  const setSettings = (values: Record<string, string>) =>
+    useSettingsStore.setState((s) => ({ cache: { ...s.cache, ...values } }));
+  const plain = (html: string) => html.replace(/<[^>]*>/g, "");
+  const type = (value: string) =>
+    act(() => {
+      typeText(currentEditor(), value);
+    });
+  const pressBackspace = () =>
+    act(() => {
+      const view = currentEditor().view;
+      const event = new KeyboardEvent("keydown", { key: "Backspace" });
+      view.someProp("handleKeyDown", (f) => f(view, event));
+    });
+  const savedText = async (savedContents: () => string[]) => {
+    await flush();
+    return plain(savedContents().at(-1)!);
+  };
+
+  beforeEach(() => {
+    setSettings({
+      "editor.autoPairBrackets": "true",
+      "editor.smartQuotes": "false",
+      "editor.smartDashes": "false",
+    });
+  });
+  afterEach(() => {
+    useSettingsStore.setState({ cache: originalCache });
+  });
+
+  it("「 を打つと「」が HTML で保存され、キャレットは間に置かれる", async () => {
+    const { savedContents } = await open("");
+
+    type("「");
+
+    expect(await savedText(savedContents)).toBe("「」");
+    expect(savedContents().at(-1)).toContain("<p>");
+    expect(currentEditor().state.selection.from).toBe(2);
+    type("あ");
+    expect(await savedText(savedContents)).toBe("「あ」");
+  });
+
+  it("閉じを打つと通過して重ならず、空ペアの Backspace は両方消える", async () => {
+    const { savedContents } = await open("");
+
+    type("「あ」");
+    expect(await savedText(savedContents)).toBe("「あ」");
+    expect(currentEditor().state.selection.from).toBe(4);
+
+    type("『");
+    expect(await savedText(savedContents)).toBe("「あ」『』");
+    pressBackspace();
+    expect(await savedText(savedContents)).toBe("「あ」");
+  });
+
+  it.each([
+    ["...", "…"],
+    ["->", "→"],
+    ["(c)", "©"],
+  ])("%s は %s になり、保存にも入る", async (input, converted) => {
+    const { savedContents } = await open("");
+
+    type(input);
+
+    expect(await savedText(savedContents)).toBe(converted);
+    expect(savedContents().at(-1)).toContain(converted);
+  });
+
+  it("Typography は直後の Backspace で打った文字に戻る", async () => {
+    const { savedContents } = await open("");
+
+    type("...");
+    expect(await savedText(savedContents)).toBe("…");
+    pressBackspace();
+
+    expect(await savedText(savedContents)).toBe("...");
+  });
+
+  it("editor.autoPairBrackets が false なら補完しない（設定が詳細欄に効く）", async () => {
+    setSettings({ "editor.autoPairBrackets": "false" });
+    const { savedContents } = await open("");
+
+    type("「");
+
+    expect(await savedText(savedContents)).toBe("「");
+  });
+
+  it("smartQuotes／smartDashes は既定 OFF で引用符もダッシュも変わらず、ON にすると変わる", async () => {
+    const { savedContents } = await open("");
+
+    type('"a"--');
+    expect(await savedText(savedContents)).toBe('"a"--');
+
+    cleanup();
+    discardAllAutoSaves();
+    setSettings({ "editor.smartQuotes": "true", "editor.smartDashes": "true" });
+    const turnedOn = await open("");
+    type('"b"--');
+    expect(await savedText(turnedOn.savedContents)).toBe("“b”—");
+  });
+
+  it("青空記法のルビは、約物の補完の中でも効き、閉じは重ならない", async () => {
+    const { savedContents } = await open("");
+
+    type("「｜漢字《かん》」");
+
+    await flush();
+    const html = savedContents().at(-1)!;
+    expect(html).toContain('data-base="漢字"');
+    expect(html).toContain('data-annotation="かん"');
+    expect(html.match(/」/g)).toHaveLength(1);
+    expect(html.match(/「/g)).toHaveLength(1);
+  });
+
+  it("読めない本文の欄は、打鍵の変換を保存しない", async () => {
+    const { onSave } = await open(JSON.stringify(UNREADABLE_DOC));
+
+    type("「...");
+    await flush();
+
+    expect(currentEditor().isEditable).toBe(false);
+    expect(onSave).not.toHaveBeenCalled();
+    expect(broadcasts).toEqual([]);
   });
 });
 
