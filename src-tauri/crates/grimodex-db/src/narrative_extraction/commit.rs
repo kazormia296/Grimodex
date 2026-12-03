@@ -17,7 +17,7 @@ use super::c2zc_canonical_cutover::{
     is_generic_freshness_canonical, write_application_dependencies_in_tx,
 };
 use super::change_feed::{
-    append_narrative_change_transaction_in_tx, events_from_journal_entities,
+    append_narrative_change_transaction_in_tx,
     journal_op_kind_wrote_nothing, AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind,
     NarrativeChangeOrigin, JOURNAL_OP_KIND_BIND,
 };
@@ -25,6 +25,10 @@ use super::chronicle_operations::{
     apply_chronicle_event_create, ensure_event_id_available, ensure_order_neighbor,
     ensure_scene_versions, generate_append_ordinals, parse_event_create_payload,
     ChronicleEventCreateContext,
+};
+use super::nir_feed_canonical::{
+    current_state, events_with_canonical_state, state_before_operation, uses_canonical_feed_state,
+    FeedTransition,
 };
 use super::codex_operations::{
     apply_codex_entity_bind_existing, apply_codex_entry_create, apply_codex_entry_patch,
@@ -1115,6 +1119,8 @@ pub fn narrative_extraction_apply_commit_with_control(
 
             let mut created = Vec::new();
             let mut after_snapshots = Vec::new();
+            // 通常の書き手と写しの形が違う種類の、操作の直前と直後の状態（`nir_feed_canonical`）。
+            let mut feed_transitions = Vec::with_capacity(payload.operations.len());
             let mut scene_scope_refresh_events = Vec::new();
             let mut application_ids = Vec::with_capacity(payload.applications.len());
             let repair_ids = date_repairs.values().map(String::as_str).collect();
@@ -1131,6 +1137,13 @@ pub fn narrative_extraction_apply_commit_with_control(
 
             for (index, op) in payload.operations.iter().enumerate() {
                 ensure_operation_kind(&op.kind)?;
+                let feed_before = state_before_operation(
+                    conn,
+                    &payload.project_id,
+                    &op.kind,
+                    &op.payload,
+                    &commit_map,
+                )?;
                 let (entity_kind, entity_id, version, snapshot, before_snapshot, op_kind) = match op
                     .kind
                     .as_str()
@@ -1607,6 +1620,14 @@ pub fn narrative_extraction_apply_commit_with_control(
                     entity_row["beforeSnapshot"] = before;
                 }
                 after_snapshots.push(entity_row);
+                feed_transitions.push(if uses_canonical_feed_state(entity_kind) {
+                    Some(FeedTransition {
+                        before: feed_before,
+                        after: current_state(conn, &payload.project_id, entity_kind, &entity_id)?,
+                    })
+                } else {
+                    None
+                });
                 created.push(json!({
                     "operationIndex": index,
                     "entityKind": entity_kind,
@@ -1913,11 +1934,12 @@ pub fn narrative_extraction_apply_commit_with_control(
                 }
             }
 
-            let mut maintenance_events = events_from_journal_entities(
+            let mut maintenance_events = events_with_canonical_state(
                 after_json["entities"]
                     .as_array()
                     .ok_or_else(|| anyhow::anyhow!("commit journal entities are missing"))?,
                 NarrativeChangeCauseKind::Forward,
+                &feed_transitions,
             )?;
             maintenance_events.extend(scene_scope_refresh_events);
             let maintenance_transaction = if maintenance_events.is_empty() {

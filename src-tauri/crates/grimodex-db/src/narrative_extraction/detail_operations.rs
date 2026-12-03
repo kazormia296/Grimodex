@@ -46,7 +46,7 @@ pub(crate) fn parse_detail_value_set_payload(
         .map_err(|err| anyhow::anyhow!("invalid codex.detail.value.set payload: {err}"))
 }
 
-fn resolve_entry_id(
+pub(crate) fn resolve_entry_id(
     payload: &CodexDetailValueSetPayload,
     commit_map: &CommitMap,
 ) -> anyhow::Result<String> {
@@ -85,7 +85,7 @@ pub(crate) fn collect_detail_value_snapshot(
     serde_json::from_str(&raw).map_err(Into::into)
 }
 
-fn load_detail_value_row(
+pub(crate) fn load_detail_value_row(
     conn: &Connection,
     entry_id: &str,
     definition_id: &str,
