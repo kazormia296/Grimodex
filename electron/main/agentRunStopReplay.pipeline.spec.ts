@@ -21,8 +21,13 @@ import {
 import type { WorkspaceRestoreLifecycleSnapshot } from "../shared/workspaceRestoreOutcome.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import { agentToolInputDigest } from "./agentToolInputDigest.js";
+import { registerEventBus } from "./events.js";
 import { registerIpcRouter } from "./ipc.js";
-import { createProfileEgressGate } from "./profileEgress.js";
+import { activateThroughMain } from "./profileActivation.test.support.js";
+import {
+  createProfileEgressGate,
+  D2A_EGRESS_DENIED_MARKER,
+} from "./profileEgress.js";
 
 const ipc = vi.hoisted(() => ({
   getWindow: vi.fn(),
@@ -40,7 +45,7 @@ const ipc = vi.hoisted(() => ({
 }));
 
 vi.mock("electron", () => ({
-  BrowserWindow: { fromWebContents: ipc.getWindow },
+  BrowserWindow: { fromWebContents: ipc.getWindow, getAllWindows: () => [] },
   dialog: {},
   ipcMain: { handle: ipc.handle, on: vi.fn() },
 }));
@@ -110,7 +115,7 @@ afterEach(async () => {
   }
 });
 
-async function openFixture() {
+async function openFixture(withProfileActivation: boolean) {
   root = await mkdtemp(
     path.join(await realpath(os.tmpdir()), "grimodex-stop-replay-"),
   );
@@ -125,6 +130,7 @@ async function openFixture() {
     ),
   ) as { path: string; projectId: string };
   const gate = await createProfileEgressGate(native);
+  if (withProfileActivation) registerEventBus(native, undefined, gate);
   const opened = await native.openWorkspace(workspacePath);
   const { status, lifecycle: snapshot } = JSON.parse(opened) as {
     status: string;
@@ -227,7 +233,14 @@ async function openFixture() {
       },
     ): Promise<unknown>;
   };
-  return { native, invoke, addMessage, loseRenderer, scope, runId };
+  async function activate() {
+    expect(await activateThroughMain(native, gate)).toEqual({
+      status: "activated",
+    });
+    expect(gate.statusView()).toEqual({ state: "restricted" });
+  }
+
+  return { native, invoke, addMessage, loseRenderer, activate, scope, runId };
 }
 
 function ok<T>(value: T) {
@@ -235,13 +248,18 @@ function ok<T>(value: T) {
 }
 
 it.each([
-  { label: "予約行がない場合", reserved: false },
-  { label: "予約行が先にある場合", reserved: true },
+  { label: "予約行がない場合", reserved: false, restrictProfile: false },
+  { label: "予約行が先にある場合", reserved: true, restrictProfile: false },
+  {
+    label: "保存の流し直し待ちになってからプロファイルを制限した場合",
+    reserved: false,
+    restrictProfile: true,
+  },
 ])(
-  "実 Native と main IPC で停止の保存をやり直す（$label）",
-  async ({ reserved }) => {
-    const { native, invoke, addMessage, loseRenderer, scope, runId } =
-      await openFixture();
+  "実 Native と Main IPC で停止の流し直しを確かめる（$label）",
+  async ({ reserved, restrictProfile }) => {
+    const { native, invoke, addMessage, loseRenderer, activate, scope, runId } =
+      await openFixture(restrictProfile);
     const { projectId, chatSessionId, expectedWorkspacePath } = scope;
     await expect(
       invoke("db_execute", {
@@ -294,7 +312,8 @@ it.each([
 
     const version = 1;
     const target = { ...scope, runId, expectedVersion: version };
-    await expect(invoke(interruptedStatus, scope)).resolves.toMatchObject(
+    const statusBefore = await invoke(interruptedStatus, scope);
+    expect(statusBefore).toMatchObject(
       ok({
         status: "found",
         runId,
@@ -304,6 +323,8 @@ it.each([
         userMessageComplete: false,
       }),
     );
+    if (restrictProfile) await activate();
+
     const response = await invoke(interruptedContent, target);
     expect(response).toEqual(
       ok({
@@ -325,11 +346,37 @@ it.each([
       throw new Error("停止の保存計画を取得できなかった");
     }
     const { id, content, createdAt } = plan.userMessage;
-    await addMessage(chatSessionId, "user", content, {
-      id,
-      createdAt,
-      recordTimelapse: false,
-    });
+    const saveUser = () =>
+      addMessage(chatSessionId, "user", content, {
+        id,
+        createdAt,
+        recordTimelapse: false,
+      });
+    const close = () =>
+      invoke(closeAfterPreserve, { ...target, operationId: randomUUID() });
+    const readMessages = () =>
+      invoke("db_execute", {
+        sql: "SELECT id, role, content, metadata, created_at FROM chat_messages WHERE session_id = ? ORDER BY created_at, id",
+        params: [chatSessionId],
+        method: "all",
+      });
+
+    if (restrictProfile) {
+      // chat_messages は制限中も読めるため、汎用 SQL の書き込み拒否を行の再読取で確かめる。
+      await expect(readMessages()).resolves.toEqual(ok({ rows: [] }));
+      await expect(saveUser()).rejects.toHaveProperty(
+        "cause.message",
+        expect.stringContaining(D2A_EGRESS_DENIED_MARKER),
+      );
+      await expect(close()).resolves.toEqual(ok({ status: "needs_preserve" }));
+      await expect(invoke(interruptedStatus, scope)).resolves.toEqual(
+        statusBefore,
+      );
+      await expect(readMessages()).resolves.toEqual(ok({ rows: [] }));
+      return;
+    }
+
+    await saveUser();
     await addMessage(chatSessionId, "assistant", "", {
       ...plan.stoppedAssistant,
       metadata: '{"stopped":true}',
@@ -337,9 +384,7 @@ it.each([
       replaceReservedAssistant: true,
     });
 
-    await expect(
-      invoke(closeAfterPreserve, { ...target, operationId: randomUUID() }),
-    ).resolves.toEqual(ok({ status: "finished" }));
+    await expect(close()).resolves.toEqual(ok({ status: "finished" }));
     await expect(invoke(interruptedStatus, scope)).resolves.toEqual(
       ok({ status: "none" }),
     );
@@ -351,13 +396,7 @@ it.each([
         version: version + 1,
       },
     );
-    await expect(
-      invoke("db_execute", {
-        sql: "SELECT id, role, content, metadata, created_at FROM chat_messages WHERE session_id = ? ORDER BY created_at, id",
-        params: [chatSessionId],
-        method: "all",
-      }),
-    ).resolves.toEqual(
+    await expect(readMessages()).resolves.toEqual(
       ok({
         rows: [
           {
