@@ -190,7 +190,7 @@ export const AI_AUDIT_MAIN_CALLSITES: readonly AiAuditMainCallsite[] = [
 export const AI_AUDIT_RENDERER_CALLSITES: readonly AiAuditRendererCallsite[] = [
   {
     pathId: "chat_agent_main",
-    sourceRef: "src/application/chat/chatTurnStoreActions.ts",
+    sourceRef: "src/application/chat/chatAgentSendToLLM.ts",
     dispatchCall: "chatApi.sendAgentMessage",
     auditProperty: "pathId",
   },
