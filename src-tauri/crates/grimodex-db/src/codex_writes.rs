@@ -761,7 +761,20 @@ where
             }
             let mut target = codex_feed_target(&payload, operation)?;
             let before = codex_feed_snapshot(conn, &payload, operation)?;
+            // 詳細定義の削除は、その定義の値を持つ phase の値を cascade で消す。
+            // phase の台帳の after は値を含むので、変わった phase の事象を同じ transaction に残す。
+            let phase_cascade = if operation == "detail.definition.delete" {
+                crate::phase_cascade_feed::collect_for_definition(
+                    conn,
+                    &payload.project_id,
+                    &required_string(&payload.fields, "definitionId")?,
+                )?
+            } else {
+                Vec::new()
+            };
             let (entity_id, version) = mutate(conn, &payload, &event_uid)?;
+            let phase_cascade_events =
+                crate::phase_cascade_feed::update_events(conn, phase_cascade, "/detailOverrides")?;
             if operation == "detail.value.upsert" {
                 target.object_key = json!({
                     "kind": "codex-detail-value",
@@ -818,7 +831,7 @@ where
                     undo_journal_id: payload.undo_journal_id.clone(),
                     application_ids: Vec::new(),
                     occurred_at: now.clone(),
-                    events: vec![NarrativeChangeEventInput {
+                    events: [NarrativeChangeEventInput {
                         object_key: target.object_key,
                         change_kind: target.change_kind.to_string(),
                         mutation_kind: mutation_kind.to_string(),
@@ -834,7 +847,10 @@ where
                         structural_impact: Some(json!({
                             "changedPaths": target.changed_paths,
                         })),
-                    }],
+                    }]
+                    .into_iter()
+                    .chain(phase_cascade_events)
+                    .collect(),
                 },
             )?;
             let response = write_result(
@@ -1994,6 +2010,321 @@ mod tests {
             .expect("read the updated phase");
         assert_eq!(state.0, ("renamed".to_string(), 2));
         assert_eq!(state.1.as_deref(), Some("changed"));
+    }
+
+    /// R2：詳細定義の削除は、その定義を使う phase の値（codex_phase_detail_overrides）を cascade で消す。
+    /// 台帳に残る phase の after は値を含むので、削除の後の phase の更新が不連続にならないこと。
+    #[test]
+    fn phase_update_after_its_detail_definition_is_deleted_keeps_the_change_feed_continuous() {
+        let db = test_db();
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.create",
+                json!({
+                    "phaseId": "phase-r2",
+                    "entryId": "e1",
+                    "anchorNodeId": "scene1",
+                    "label": "winner",
+                    "detailOverrides": [{ "definitionId": "d1", "value": "kept" }],
+                }),
+            ),
+        )
+        .expect("create the phase");
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "detail.definition.delete",
+                json!({ "definitionId": "d1" }),
+            ),
+        )
+        .expect("delete the detail definition");
+        let remaining: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM codex_phase_detail_overrides WHERE phase_id = 'phase-r2'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("count the phase values");
+        assert_eq!(
+            remaining, 0,
+            "the definition delete cascades to the phase value"
+        );
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.update",
+                json!({ "phaseId": "phase-r2", "baseVersion": 0, "label": "renamed" }),
+            ),
+        )
+        .expect("the phase must update after its definition was deleted");
+    }
+
+    /// R3：シーンの削除は、そのシーンを anchor にする phase の anchor を NULL にする（SET NULL）。
+    /// 台帳に残る phase の after は anchor を含むので、削除の後の phase の更新が不連続にならないこと。
+    #[test]
+    fn phase_update_after_its_anchor_scene_is_deleted_keeps_the_change_feed_continuous() {
+        let db = test_db();
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.create",
+                json!({
+                    "phaseId": "phase-r3",
+                    "entryId": "e1",
+                    "anchorNodeId": "scene1",
+                    "label": "winner",
+                    "detailOverrides": [],
+                }),
+            ),
+        )
+        .expect("create the phase");
+        crate::domain_writes::tree_node_delete(
+            &db,
+            crate::domain_writes::TreeNodeDeletePayload {
+                project_id: "p1".to_string(),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                session_id: "session".to_string(),
+                event_uid: uuid::Uuid::new_v4().to_string(),
+                origin: NarrativeChangeOrigin::Human,
+                original_transaction_id: None,
+                undo_journal_id: None,
+                node_id: "scene1".to_string(),
+                canonical_payload: None,
+            },
+        )
+        .expect("delete the anchor scene");
+        let anchor: Option<String> = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT anchor_node_id FROM codex_entry_phases WHERE id = 'phase-r3'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("read the phase anchor");
+        assert_eq!(anchor, None, "the scene delete nulls the phase anchor");
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.update",
+                json!({ "phaseId": "phase-r3", "baseVersion": 0, "label": "renamed" }),
+            ),
+        )
+        .expect("the phase must update after its anchor scene was deleted");
+    }
+
+    /// phase の台帳の事象（mutation_kind と変わった項目の path）を、古い順に返す。
+    fn phase_feed_events(db: &Database, phase_id: &str) -> Vec<(String, String)> {
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT mutation_kind, changed_paths_json FROM narrative_change_events
+                  WHERE project_id = 'p1' AND json_extract(object_key_json, '$.phaseId') = ?1
+                  ORDER BY canonical_sequence, event_ordinal",
+            )?;
+            let rows = stmt
+                .query_map([phase_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .expect("read the phase feed events")
+    }
+
+    fn create_phase(db: &Database, phase_id: &str, extra: serde_json::Value) {
+        let mut fields = json!({
+            "phaseId": phase_id,
+            "entryId": "e1",
+            "label": "winner",
+            "detailOverrides": [],
+        });
+        for (key, value) in extra.as_object().expect("extra fields") {
+            fields[key] = value.clone();
+        }
+        agent_codex_mutate_impl(db, mutation("p1", "phase.create", fields))
+            .expect("create the phase");
+    }
+
+    /// 詳細定義の削除は、その定義の値を持つ phase の事象だけを残す。別の phase には事象を足さない。
+    #[test]
+    fn definition_delete_records_feed_events_only_for_phases_that_lose_a_value() {
+        let db = test_db();
+        create_phase(
+            &db,
+            "with-value",
+            json!({ "detailOverrides": [{ "definitionId": "d1", "value": "kept" }] }),
+        );
+        create_phase(&db, "without-value", json!({}));
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "detail.definition.delete",
+                json!({ "definitionId": "d1" }),
+            ),
+        )
+        .expect("delete the detail definition");
+        assert_eq!(
+            phase_feed_events(&db, "with-value"),
+            vec![
+                ("create".to_string(), "[\"/\"]".to_string()),
+                ("update".to_string(), "[\"/detailOverrides\"]".to_string()),
+            ]
+        );
+        assert_eq!(
+            phase_feed_events(&db, "without-value"),
+            vec![("create".to_string(), "[\"/\"]".to_string())],
+            "a phase that loses nothing gets no event"
+        );
+        for (phase_id, request) in [("with-value", "u1"), ("without-value", "u2")] {
+            agent_codex_mutate_impl(
+                &db,
+                mutation(
+                    "p1",
+                    "phase.update",
+                    json!({ "phaseId": phase_id, "baseVersion": 0, "label": request }),
+                ),
+            )
+            .expect("both phases update without a feed discontinuity");
+        }
+    }
+
+    /// フォルダ（部分木）の削除は、その中のシーンを anchor にする phase の anchor を NULL にする。
+    #[test]
+    fn folder_delete_records_a_feed_event_for_a_phase_anchored_in_its_scene() {
+        let db = test_db();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tree_nodes SET parent_id = 'folder1' WHERE id = 'scene1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("nest the scene in the folder");
+        create_phase(&db, "nested", json!({ "anchorNodeId": "scene1" }));
+        create_phase(&db, "elsewhere", json!({}));
+        crate::domain_writes::tree_node_delete(
+            &db,
+            crate::domain_writes::TreeNodeDeletePayload {
+                project_id: "p1".to_string(),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                session_id: "session".to_string(),
+                event_uid: uuid::Uuid::new_v4().to_string(),
+                origin: NarrativeChangeOrigin::Human,
+                original_transaction_id: None,
+                undo_journal_id: None,
+                node_id: "folder1".to_string(),
+                canonical_payload: None,
+            },
+        )
+        .expect("delete the folder with its scene");
+        assert_eq!(
+            phase_feed_events(&db, "nested"),
+            vec![
+                ("create".to_string(), "[\"/\"]".to_string()),
+                ("update".to_string(), "[\"/anchorNodeId\"]".to_string()),
+            ]
+        );
+        assert_eq!(
+            phase_feed_events(&db, "elsewhere"),
+            vec![("create".to_string(), "[\"/\"]".to_string())]
+        );
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.update",
+                json!({ "phaseId": "nested", "baseVersion": 0, "label": "renamed" }),
+            ),
+        )
+        .expect("the phase must update after its scene went with the folder");
+    }
+
+    /// 台帳に入るのは digest と version だけで、hidden の phase の本文や値は、どの台帳の表にも入らない。
+    /// 検索が空振りしないことを、phase の表（本文が入る場所）で確かめてから、台帳の表を見る。
+    #[test]
+    fn cascade_feed_events_never_store_phase_text() {
+        let db = test_db();
+        create_phase(
+            &db,
+            "hidden-phase",
+            json!({
+                "anchorNodeId": "scene1",
+                "label": "LEAKMARK-LABEL",
+                "contentOverride": "LEAKMARK-BODY",
+                "contextModeOverride": "hidden",
+                "detailOverrides": [{ "definitionId": "d1", "value": "LEAKMARK-VALUE" }],
+            }),
+        );
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "detail.definition.delete",
+                json!({ "definitionId": "d1" }),
+            ),
+        )
+        .expect("delete the detail definition");
+        crate::domain_writes::tree_node_delete(
+            &db,
+            crate::domain_writes::TreeNodeDeletePayload {
+                project_id: "p1".to_string(),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                session_id: "session".to_string(),
+                event_uid: uuid::Uuid::new_v4().to_string(),
+                origin: NarrativeChangeOrigin::Human,
+                original_transaction_id: None,
+                undo_journal_id: None,
+                node_id: "scene1".to_string(),
+                canonical_payload: None,
+            },
+        )
+        .expect("delete the anchor scene");
+        let count_matches = |table: &str| -> i64 {
+            db.with_conn(|conn| {
+                let columns: Vec<String> = conn
+                    .prepare(&format!("PRAGMA table_info(\"{table}\")"))?
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let predicate = columns
+                    .iter()
+                    .map(|column| format!("CAST(\"{column}\" AS TEXT) LIKE '%LEAKMARK%'"))
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                Ok(conn.query_row(
+                    &format!("SELECT COUNT(*) FROM \"{table}\" WHERE {predicate}"),
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("search the table")
+        };
+        assert!(
+            count_matches("codex_entry_phases") > 0,
+            "the search finds the text where it is stored"
+        );
+        let ledger_tables: Vec<String> = db
+            .with_conn(|conn| {
+                Ok(conn
+                    .prepare(
+                        "SELECT name FROM sqlite_master
+                          WHERE type = 'table'
+                            AND (name LIKE 'narrative_change%' OR name = 'change_events')",
+                    )?
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .expect("list the ledger tables");
+        assert!(ledger_tables.len() >= 4, "the ledger tables were found");
+        for table in &ledger_tables {
+            assert_eq!(count_matches(table), 0, "no phase text in {table}");
+        }
     }
 
     #[test]
